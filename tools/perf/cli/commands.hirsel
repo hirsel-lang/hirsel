@@ -584,23 +584,85 @@ pub fn nightly(env: Env, dry: bool) -> Result[Report, Fail] waits {
     }
 }
 
-/// Probes every remote measurement host the flight needs. A host that does not answer, or
-/// whose receive role refuses, fails the night with its reason; BASE does not advance.
-fn fly(env: Env, d: control.plan.Deployment, f: control.nightly.Flight) -> Option[String] waits {
-    for h in d.hosts {
-        if !h.decl.enabled || h.decl.class != "i9" {
+/// Every host class the selected rows need, with those rows, in catalog order.
+pub fn classes(
+    rows: List[model.catalog.Row],
+    picked: List[String],
+) -> List[(String, List[String])] {
+    let mut out: List[(String, List[String])] = list.new()
+    for r in rows {
+        if !list.contains(picked, r.id) {
             continue
         }
-        let Some(r) = h.remote else {
-            return Some("\(h.decl.id) has no remote transport for timed windows")
+        let mut found = false
+        for i in 0u64 .. list.len(out) {
+            if out[i].0 == r.host_class {
+                list.push(mut out[i].1, clone(r.id))
+                found = true
+            }
         }
-        let body = string.into_bytes("{\"day\":\(f.day),\"head\":\"\(f.head)\"}")
-        match probe(env, r, body) {
-            Ok(reply) => return Some("\(h.decl.id): \(reply)"),
-            Error(why) => return Some("\(h.decl.id): \(why)"),
+        if !found {
+            list.push(mut out, (clone(r.host_class), [clone(r.id)]))
         }
     }
-    Some(string.from("no enabled i9 host in the deployment"))
+    out
+}
+
+/// A receive role answers `ok` when it took the rows; anything else (`blocked: ...`,
+/// `refused: ...` or an unknown answer) fails the flight with that answer.
+pub fn answered(host_id: String, reply: String) -> Option[String] {
+    if reply == "ok" || string.starts_with(reply, "ok:") {
+        None
+    } else {
+        Some("\(host_id): \(reply)")
+    }
+}
+
+fn rows_json(rows: List[String]) -> String {
+    let mut out = string.from("[")
+    for i in 0u64 .. list.len(rows) {
+        if i > 0u64 {
+            string.push_char(mut out, ',')
+        }
+        string.push(mut out, "\"\(rows[i])\"")
+    }
+    string.push_char(mut out, ']')
+    out
+}
+
+/// Sends each host class's selected rows to one enabled remote host of that class. A class
+/// with no such host, a host that does not answer, or a receive role that does not take the
+/// rows fails the flight with its reason; BASE does not advance.
+fn fly(env: Env, d: control.plan.Deployment, f: control.nightly.Flight) -> Option[String] waits {
+    let need = classes(registry.rows(), f.rows)
+    if list.is_empty(need) {
+        return Some(string.from("no selected row to measure"))
+    }
+    for (class, rows) in need {
+        let mut sent = false
+        for h in d.hosts {
+            if sent || !h.decl.enabled || h.decl.class != class {
+                continue
+            }
+            let Some(r) = h.remote else {
+                return Some("\(h.decl.id) has no remote transport for timed windows")
+            }
+            let body = string.into_bytes(
+                "{\"day\":\(f.day),\"head\":\"\(f.head)\",\"rows\":\(rows_json(rows))}",
+            )
+            match probe(env, r, body) {
+                Ok(reply) => if let Some(why) = answered(h.decl.id, reply) {
+                    return Some(why)
+                },
+                Error(why) => return Some("\(h.decl.id): \(why)"),
+            }
+            sent = true
+        }
+        if !sent {
+            return Some("no enabled \(class) host in the deployment")
+        }
+    }
+    None
 }
 
 fn probe(env: Env, r: control.plan.Remote, body: Bytes) -> Result[String, String] waits {
@@ -1199,45 +1261,212 @@ pub fn budget(env: Env, base: String, head: String) -> Result[Report, Fail] wait
 
 // ---- comparison and history -----------------------------------------------------------------
 
-fn cells_at(s: ledger.fold.State, commit: String) -> Map[String, ledger.history.Cell] {
+/// The series a cell belongs to: two cells compare only when all of these match.
+fn series_key(c: ledger.history.Cell) -> String {
+    "\(c.row)/\(c.metric) method \(c.contract) host \(c.host_id) engine \(c.engine) arm \(c.arm)"
+}
+
+/// The newest verified cell of each series at one commit.
+pub fn cells_at(s: ledger.fold.State, commit: String) -> Map[String, ledger.history.Cell] {
     let mut out: Map[String, ledger.history.Cell] = map.new()
     for c in ledger.history.accepted(s) {
         if c.commit == commit {
-            map.insert(mut out, "\(c.row)/\(c.metric)", clone(c))
+            map.insert(mut out, series_key(c), clone(c))
         }
     }
     out
 }
 
-/// Compares the verified observations of two commits. Instructions and other integer costs
-/// use the exact widened gate `200 * head > 201 * base`.
+/// How a head cell stands against the base cell of its series. A cell with no partner
+/// under the same method, host, engine and arm, or one that cannot be compared, is
+/// unavailable with the reason; it is never dropped or compared across series.
+pub type Standing: key = Held | Improved | Regressed | Unscored(String)
+
+pub type Delta: key {
+    series: String,
+    base: Option[String],
+    head: Option[String],
+    unit: String,
+    standing: Standing
+}
+
+/// An exact non-negative decimal as (digits, places), e.g. "12.50" is (1250, 2).
+fn decimal(v: String) -> Option[(u64, u64)] {
+    let mut n = 0u64
+    let mut places = 0u64
+    let mut point = false
+    let mut digits = 0u64
+    for b in string.as_bytes(v) {
+        if b == 46u8 && !point {
+            point = true
+            continue
+        }
+        if b < 48u8 || b > 57u8 {
+            return None
+        }
+        let Some(m) = int.checked_mul(n, 10u64) else {
+            return None
+        }
+        let Some(x) = int.checked_add(m, int.widen(b - 48u8)) else {
+            return None
+        }
+        n = x
+        digits += 1u64
+        if point {
+            places += 1u64
+        }
+    }
+    if digits == 0u64 {
+        return None
+    }
+    Some((n, places))
+}
+
+fn scaled(n: u64, by: u64) -> Option[u64] {
+    let mut x = n
+    for _ in 0u64 .. by {
+        x = int.checked_mul(x, 10u64)?
+    }
+    Some(x)
+}
+
+/// Both values at one scale, or None when either is not an exact decimal in range.
+fn aligned(a: String, b: String) -> Option[(u64, u64)] {
+    let (x, px) = decimal(a)?
+    let (y, py) = decimal(b)?
+    let p = order.max(px, py)
+    Some((scaled(x, p - px)?, scaled(y, p - py)?))
+}
+
+fn declared(
+    rows: List[model.catalog.Row],
+    row: String,
+    metric: String,
+) -> Option[model.wire.MetricDecl] {
+    for r in rows {
+        if r.id == row {
+            return model.wire.find_decl(r.metrics, metric)
+        }
+    }
+    None
+}
+
+/// Head against base by the metric's direction: a cost (time, cycles, instructions) that
+/// grows past the widened gate `200 * head > 201 * base` regresses; a rate (throughput)
+/// regresses when it falls past the mirrored gate.
+fn judge(
+    rows: List[model.catalog.Row],
+    b: ledger.history.Cell,
+    h: ledger.history.Cell,
+) -> Standing {
+    let Some(d) = declared(rows, h.row, h.metric) else {
+        return Unscored("\(h.row) declares no metric \(h.metric)")
+    }
+    if b.unit != h.unit {
+        return Unscored("unit \(b.unit) became \(h.unit)")
+    }
+    let Some((x, y)) = aligned(b.value, h.value) else {
+        return Unscored(string.from("a value is not an exact decimal in range"))
+    }
+    let up = int.mul_wide(200u64, y) > int.mul_wide(201u64, x)
+    let down = int.mul_wide(201u64, y) < int.mul_wide(200u64, x)
+    let (worse, better) = match d.direction {
+        Cost => (up, down),
+        Rate => (down, up),
+    }
+    if worse {
+        Regressed
+    } else if better {
+        Improved
+    } else {
+        Held
+    }
+}
+
+/// Every series of either commit: matched series are judged, the rest are unavailable.
+pub fn diff(
+    rows: List[model.catalog.Row],
+    base: Map[String, ledger.history.Cell],
+    head: Map[String, ledger.history.Cell],
+) -> List[Delta] {
+    let mut out: List[Delta] = list.new()
+    for (k, h) in head {
+        let (b, standing) = match map.get(base, k) {
+            Some(b) => (Some(clone(b.value)), judge(rows, b, h)),
+            None => (None, Unscored(string.from("no base cell in this series"))),
+        }
+        list.push(
+            mut out,
+            Delta(
+                series: clone(k),
+                base: b,
+                head: Some(clone(h.value)),
+                unit: clone(h.unit),
+                standing: standing,
+            ),
+        )
+    }
+    for (k, b) in base {
+        if !map.contains(head, k) {
+            list.push(
+                mut out,
+                Delta(
+                    series: clone(k),
+                    base: Some(clone(b.value)),
+                    head: None,
+                    unit: clone(b.unit),
+                    standing: Unscored(string.from("no head cell in this series")),
+                ),
+            )
+        }
+    }
+    list.sort(
+        mut out,
+        fn(a: Delta, b: Delta) -> Order {
+            order.compare(a.series, b.series)
+        },
+    )
+    out
+}
+
+fn shown(v: Option[String]) -> String {
+    match v {
+        Some(x) => clone(x),
+        None => string.from("-"),
+    }
+}
+
+/// Compares the verified observations of two commits series by series.
 pub fn compare(env: Env, base: String, head: String) -> Result[Report, Fail] waits {
     let l = read(env)?
-    let a = cells_at(l.state, base)
-    let b = cells_at(l.state, head)
+    let ds = diff(registry.rows(), cells_at(l.state, base), cells_at(l.state, head))
     let mut text = string.new()
-    let mut shared = 0u64
+    let mut compared = 0u64
     let mut worse = 0u64
-    for (k, hc) in b {
-        let Some(bc) = map.get(a, k) else {
-            continue
+    for d in ds {
+        let tag = match d.standing {
+            Held => string.from("ok  "),
+            Improved => string.from("good"),
+            Regressed => string.from("FAIL"),
+            Unscored(why) => "n/a  (\(why))",
         }
-        let (
-            Some(x),
-            Some(y),
-        ) = (ledger.segment.parse_u64(bc.value), ledger.segment.parse_u64(hc.value)) else {
-            continue
+        match d.standing {
+            Unscored(_) => (),
+            Regressed => {
+                compared += 1u64
+                worse += 1u64
+            },
+            _ => {
+                compared += 1u64
+            },
         }
-        shared += 1u64
-        let over = int.mul_wide(200u64, y) > int.mul_wide(201u64, x)
-        if over {
-            worse += 1u64
-        }
-        string.push(mut text, "\(pick(over, "FAIL", "ok  ")) \(k): \(x) -> \(y) \(hc.unit)\n")
+        string.push(
+            mut text, "\(tag) \(d.series): \(shown(d.base)) -> \(shown(d.head)) \(d.unit)\n",
+        )
     }
-    if shared == 0u64 {
+    if compared == 0u64 {
         return Error(Unavailable(
-            "no verified integer observation is shared by \(base) and \(head)",
+            "no series is shared by \(base) and \(head) under one method, host, engine and arm\n\(text)",
         ))
     }
     if worse > 0u64 {
@@ -1311,7 +1540,241 @@ pub fn qualify(env: Env, rows: Option[String], windows: u64) -> Result[Report, F
     }
 }
 
-pub fn run(env: Env, suite: String, rows: Option[String]) -> Result[Report, Fail] waits {
+/// One selected Store row's local evidence: its build response, workload name and perf
+/// COUNTS file.
+pub type StoreRun: key {
+    row: String,
+    workload: String,
+    response: String,
+    counts: String
+}
+
+fn unit_text(u: model.wire.Unit) -> String {
+    match u {
+        Count => string.from("count"),
+        ByteCount => string.from("bytes"),
+        Nanoseconds => string.from("ns"),
+        Ratio => string.from("ratio"),
+    }
+}
+
+fn number_text(n: model.wire.Number) -> String {
+    match n {
+        Int(v) => "\(v)",
+        Dec(s) => clone(s),
+    }
+}
+
+fn text_in(doc: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.opt_text_field(doc, k) {
+        Ok(Some(s)) => Ok(string.from(s)),
+        _ => Error("build response field \(k) is missing or not text"),
+    }
+}
+
+/// What a build response says was built: a successful, linked native image's backend,
+/// profile and runtime policy.
+pub fn built(workload: String, response: String) -> Result[suites.sr.Build, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, response) else {
+            return Error(string.from("build response is not JSON"))
+        }
+        let ok = match std.json.field(doc, "exit") {
+            Some(v) => std.json.as_u64(v) == Some(0u64),
+            None => false,
+        }
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error(string.from("build response has no result"))
+        }
+        let Some(native) = std.json.field(result, "native") else {
+            return Error(string.from("build produced no native executable"))
+        }
+        let linked = match std.json.field(native, "linked") {
+            Some(v) => std.json.as_bool(v) == Some(true),
+            None => false,
+        }
+        if !ok || !linked {
+            return Error(string.from("build did not succeed with a linked executable"))
+        }
+        let Some(plan) = std.json.field(native, "plan") else {
+            return Error(string.from("build response has no native plan"))
+        }
+        Ok(suites.sr.Build(
+            workload: clone(workload),
+            profile: text_in(plan, "profile")?,
+            backend: text_in(native, "backend")?,
+            runtime: text_in(plan, "runtime")?,
+        ))
+    }
+}
+
+/// The ledger records that make each verified Store run a published sample of its own
+/// ordinary attempt at `commit` on `host_id`. A row that is not selected, whose build is
+/// not a live Direct or archived build of that row, or whose counters do not match the row's
+/// declarations refuses the whole batch; a selected row without evidence does too.
+pub fn store_records(
+    s: ledger.fold.State,
+    catalog: String,
+    rows: List[model.catalog.Row],
+    picked: List[String],
+    d: control.plan.Deployment,
+    commit: String,
+    host_id: String,
+    now: u64,
+    runs: List[StoreRun],
+) -> Result[List[List[String]], String] {
+    for id in picked {
+        let mut found = false
+        for x in runs {
+            found = found || x.row == id
+        }
+        if !found {
+            return Error("no evidence for selected row \(id)")
+        }
+    }
+    let at = control.publish.stamp(now)
+    let ticket = "run-\(commit)-\(now)"
+    let mut out: List[List[String]] = list.new()
+    if !map.contains(s.catalogs, catalog) {
+        list.push(mut out, ["catalog", clone(catalog), clone(catalog)])
+    }
+    list.push(mut out, ["ticket", clone(ticket), "operator", clone(catalog), "run", clone(at)])
+    let mut order = s.last_order
+    let mut opened: List[String] = list.new()
+    for x in runs {
+        if !list.contains(picked, x.row) {
+            return Error("\(x.row) is not a selected row")
+        }
+        let Some(r) = declared_row(rows, x.row) else {
+            return Error("\(x.row) is not a declared row")
+        }
+        let mut host_ok = false
+        for h in d.hosts {
+            host_ok = host_ok
+                || (h.decl.id == host_id && h.decl.enabled && h.decl.class == r.host_class)
+        }
+        if !host_ok {
+            return Error("\(host_id) is not an enabled \(r.host_class) host for \(x.row)")
+        }
+        let b = built(x.workload, x.response)?
+        let (_, m) = suites.sr.method(x.row, b)?
+        let method = match model.identity.method_digest(m, commit) {
+            Ok(h) => h,
+            Error(_) => return Error("\(x.row) has no method digest at \(commit)"),
+        }
+        let metrics = suites.sr.counters(x.row, x.counts)?
+        let suite = string.from("store")
+        let scope = ledger.fold.scope_key(suite, r.shard, r.host_class)
+        let epoch = match map.get(s.scopes, scope) {
+            Some(sc) => sc.epoch,
+            None => 1u64,
+        }
+        if !map.contains(s.scopes, scope) && !list.contains(opened, scope) {
+            list.push(
+                mut out,
+                ["scope", clone(suite), clone(r.shard), clone(r.host_class), "1", "0", ""],
+            )
+            list.push(mut opened, clone(scope))
+        }
+        order += 1u64
+        let attempt = "\(ticket)-\(order)"
+        list.push(
+            mut out,
+            [
+                "select",
+                clone(attempt),
+                clone(ticket),
+                clone(suite),
+                clone(r.shard),
+                clone(commit),
+                clone(catalog),
+                clone(r.owner),
+                ledger.fold.ORDINARY,
+                clone(r.host_class),
+                "",
+                "0",
+                "head",
+                clone(at),
+                "",
+                "", "\(order)",
+            ],
+        )
+        let mut sample: List[
+            String,
+        ] = [
+            "sample", "\(attempt)-s",
+            clone(x.row),
+            "hirsel",
+            "",
+            ledger.fold.COMPLETE,
+            "",
+            clone(host_id),
+            "head", "=\(at)",
+            clone(at),
+            std.sha256.hex(string.as_bytes(x.counts)),
+            clone(method),
+        ]
+        for mv in metrics {
+            let Some(dl) = model.wire.find_decl(r.metrics, mv.name) else {
+                return Error("\(x.row) declares no metric \(mv.name)")
+            }
+            list.push(mut sample, clone(mv.name))
+            list.push(mut sample, unit_text(dl.unit))
+            list.push(mut sample, number_text(mv.value))
+        }
+        let digest = std.sha256.hex(string.as_bytes(line(sample)))
+        list.push(
+            mut out,
+            [
+                "event", "\(attempt)-s",
+                clone(attempt),
+                "sample",
+                clone(digest),
+                "operator",
+                clone(ticket),
+                clone(at),
+            ],
+        )
+        list.push(mut out, take sample)
+        list.push(mut out, ["publish", clone(attempt), clone(x.row), "hirsel", "", "\(epoch)"])
+        list.push(
+            mut out,
+            [
+                "event", "\(attempt)-f",
+                clone(attempt),
+                "finish",
+                clone(digest),
+                "operator",
+                clone(ticket),
+                clone(at),
+            ],
+        )
+        list.push(
+            mut out,
+            ["finish", "\(attempt)-f", clone(at), ledger.fold.COMPLETE, "", "\(attempt)-s"],
+        )
+    }
+    Ok(out)
+}
+
+fn declared_row(rows: List[model.catalog.Row], id: String) -> Option[model.catalog.Row] {
+    for r in rows {
+        if r.id == id {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+/// An ad hoc run validates its selection before any build or lease. With local evidence,
+/// each selected Store row is verified and recorded into history; otherwise the rows go to
+/// the leased measurement path the nightly flight uses.
+pub fn run(
+    env: Env,
+    suite: String,
+    rows: Option[String],
+    evidence: Option[args.Evidence],
+) -> Result[Report, Fail] waits {
     let (d, p) = load(env)?
     let mut prefix = clone(suite)
     if let Some(r) = rows {
@@ -1321,6 +1784,54 @@ pub fn run(env: Env, suite: String, rows: Option[String]) -> Result[Report, Fail
         prefix = clone(r)
     }
     let picked = selected(p, Some(prefix))?
+    if let Some(ev) = evidence {
+        if suite != "store" {
+            return Error(Invalid("run \(suite) takes no local evidence; only store rows do"))
+        }
+        let base = match std.dir.narrow(env.data, ev.dir) {
+            Ok(x) => x,
+            Error(_) => return Error(Invalid("cannot open evidence \(ev.dir)")),
+        }
+        let mut runs: List[StoreRun] = list.new()
+        for id in picked {
+            let dir = match std.dir.narrow(base, id) {
+                Ok(x) => x,
+                Error(
+                    _,
+                ) => return Error(Invalid("no evidence for selected row \(id) in \(ev.dir)")),
+            }
+            let workload = string.trim(need_text(dir, "workload", 256u64)?)
+            list.push(
+                mut runs,
+                StoreRun(
+                    row: clone(id),
+                    workload: string.from(workload),
+                    response: need_text(dir, "response.json", 67108864u64)?,
+                    counts: need_text(dir, "counts", 1048576u64)?,
+                ),
+            )
+        }
+        let l = read(env)?
+        let records = store_records(
+            l.state,
+            p.hash,
+            registry.rows(),
+            picked,
+            d,
+            ev.commit,
+            ev.host,
+            env.now,
+            runs,
+        )
+            ?=> |why| Invalid("run store: \(why)")
+        let mut planned: List[List[String]] = list.new()
+        let mut scratch = clone(l.state)
+        fold(mut scratch, records, mut planned)?
+        let generation = commit(env, planned)?
+        return Ok(said(
+            "recorded \(list.len(picked)) store rows at \(ev.commit) on \(ev.host), generation \(generation)\n",
+        ))
+    }
     let f = control.nightly.Flight(
         day: control.nightly.day_of(env.now),
         base: string.new(),
