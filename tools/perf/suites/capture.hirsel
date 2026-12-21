@@ -1,0 +1,535 @@
+// A Store diagnostic capture admitted against its timed twin. A diagnostic run is a
+// separate build with passive observations compiled in. It answers what made an operation
+// expensive and never feeds the ledger.
+//
+// It is read only when all of these hold:
+//  - the readback came from the pinned `hirsel prof` reader;
+//  - the capture is of the diagnostic image and of the row's workload;
+//  - the ordinary and diagnostic builds did the same verified work under the row's
+//    workload controls;
+//  - every request carries its queue, run and Store interval;
+//  - every loss is located and bounded.
+// Losses are carried into the answer, never dropped from it.
+//
+// The answers are `hirsel prof summary|losses|stages FILE --json`, each
+// `{"exit_class":"ok","result":{"quality":{..},"result":{..}}}`. Counts above 2^53 arrive
+// as decimal text.
+
+/// The loaded-latency workload controls fixed by the Store read bench: 8192 keys over a
+/// 65536-row fixture, split into 8192 / batch operations.
+pub const LOADED_KEYS: u64 = 8192u64
+
+pub const LOADED_ROWS: u64 = 65536u64
+
+/// The request intervals the Store read bench marks around every loaded operation.
+pub fn marked_stages() -> List[String] {
+    ["head_queue", "head_run", "store"]
+}
+
+/// One build of the row's workload: the image's SHA-256 and its bench report.
+pub type Side: key {
+    image_sha256: String,
+    report: String
+}
+
+/// The three readback answers of one capture.
+pub type Readback: key {
+    summary: String,
+    losses: String,
+    stages: String
+}
+
+/// The request intervals of one marked stage.
+pub type Stage: key {
+    stage: String,
+    intervals: u64,
+    total_ns: u64,
+    max_ns: u64
+}
+
+/// What the capture lost, all located and within bounds. The open intervals are slices whose
+/// end the capture never saw: their time is unknown, never zero.
+pub type Losses: key {
+    samples_lost: u64,
+    samples_total: u64,
+    events_lost: u64,
+    events_attempted: u64,
+    memory_lost: u64,
+    open_intervals: u64
+}
+
+pub type Diagnosis: key {
+    row: String,
+    ops: u64,
+    stages: List[Stage],
+    losses: Losses
+}
+
+/// Loss above 1% of what was attempted is unbounded: totals no longer describe the run.
+const LOSS_PCT: u64 = 1u64
+
+/// The (mode, batch) of a loaded-latency read row, the only Store rows whose bench marks
+/// every request.
+fn loaded(row: String) -> Result[(String, u64), String] {
+    let Some(rest) = string.strip_prefix(row, "store/read/loaded-latency/v1/") else {
+        return Error(
+            "\(row) has no Store marker contract: only loaded-latency read rows mark every request",
+        )
+    }
+    let Some((mode, tail)) = string.split_once(rest, "/") else {
+        return Error("\(row) is not a loaded-latency read row")
+    }
+    let Some((batch, profile)) = string.split_once(tail, "/") else {
+        return Error("\(row) is not a loaded-latency read row")
+    }
+    let cell = "loaded-latency/v1/\(mode)/\(batch)"
+    if profile != "release" || !list.contains(sr.read_cells(), cell) {
+        return Error("\(row) is not a declared loaded-latency release row")
+    }
+    let b: Result[u64, ParseError] = int.parse(string.from(batch))
+    let Ok(n) = b else {
+        return Error("\(row) has a non-numeric batch")
+    }
+    if n == 0u64 || LOADED_KEYS % n != 0u64 {
+        return Error("\(row) has a batch that does not divide \(LOADED_KEYS) keys")
+    }
+    Ok((string.from(mode), n))
+}
+
+fn words_of(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(line, at, " ") {
+        if !string.is_empty(w) {
+            list.push(mut out, string.from(w))
+        }
+        at = next
+    }
+    out
+}
+
+/// The verified work of one report: its DONE digest and its WORK line, after the row's own
+/// report check.
+fn work(row: String, what: String, report: String) -> Result[(String, String), String] {
+    let _ = sr.read_report(row, report) ?=> |e| "parity: the \(what) report: \(e)"
+    let mut digest: Option[String] = None
+    let mut line: Option[String] = None
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(report, at) {
+        at = next
+        let ws = words_of(string.from(string.trim(raw)))
+        if list.len(ws) >= 2u64 && ws[0u64] == "DONE" {
+            digest = Some(clone(ws[1u64]))
+        } else if list.len(ws) >= 1u64 && ws[0u64] == "WORK" {
+            line = Some(string.from(string.trim(raw)))
+        }
+    }
+    let (Some(d), Some(w)) = (digest, line) else {
+        return Error("parity: the \(what) report lacks DONE or WORK")
+    }
+    Ok((d, w))
+}
+
+fn work_value(line: String, name: String) -> Option[u64] {
+    let ws = words_of(line)
+    for i in 1u64 .. list.len(ws) {
+        if ws[i - 1u64] == name {
+            let v: Result[u64, ParseError] = int.parse(ws[i])
+            return result.ok(v)
+        }
+    }
+    None
+}
+
+/// The ordinary and diagnostic builds must be distinct images that did the same verified work
+/// under the row's workload controls. Returns the operation count.
+pub fn parity(row: String, ordinary: Side, diagnostic: Side) -> Result[u64, String] {
+    let (_, batch) = loaded(row)?
+    for (what, s) in [("ordinary", clone(ordinary)), ("diagnostic", clone(diagnostic))] {
+        if !model.wire.is_hex(s.image_sha256, 64u64) {
+            return Error("parity: the \(what) image digest is not a SHA-256")
+        }
+    }
+    if ordinary.image_sha256 == diagnostic.image_sha256 {
+        return Error(
+            "parity: the ordinary and diagnostic builds are one image, so either the ordinary build kept its probes or the diagnostic build has none",
+        )
+    }
+    let (od, ow) = work(row, "ordinary", ordinary.report)?
+    let (dd, dw) = work(row, "diagnostic", diagnostic.report)?
+    let ops = LOADED_KEYS / batch
+    for (what, w) in [("ordinary", clone(ow)), ("diagnostic", clone(dw))] {
+        if work_value(w, "ops") != Some(ops)
+            || work_value(w, "keys") != Some(LOADED_KEYS)
+            || work_value(w, "rows") != Some(LOADED_ROWS) {
+            return Error(
+                "parity: the \(what) run broke the workload controls of \(row): `\(w)` is not \(ops) ops of \(LOADED_KEYS) keys over \(LOADED_ROWS) rows",
+            )
+        }
+    }
+    if od != dd || ow != dw {
+        return Error(
+            "parity: the diagnostic run did other work than the ordinary run (DONE \(dd) `\(dw)` against DONE \(od) `\(ow)`)",
+        )
+    }
+    Ok(ops)
+}
+
+/// A count cell: an unsigned integer, or decimal text above 2^53.
+fn count(x: std.json.Json) -> Option[u64] {
+    if let Some(n) = std.json.as_u64(x) {
+        return Some(n)
+    }
+    let Some(t) = std.json.as_text(x) else {
+        return None
+    }
+    let v: Result[u64, ParseError] = int.parse(string.from(t))
+    result.ok(v)
+}
+
+fn need(x: std.json.Json, k: String, what: String) -> Result[u64, String] {
+    let Some(v) = std.json.field(x, k) else {
+        return Error("\(what): \(k) is missing")
+    }
+    let Some(n) = count(v) else {
+        return Error("\(what): \(k) is not a count")
+    }
+    Ok(n)
+}
+
+fn optional(x: std.json.Json, k: String, what: String) -> Result[u64, String] {
+    match std.json.field(x, k) {
+        Some(_) => need(x, k, what),
+        None => Ok(0u64),
+    }
+}
+
+/// The columns of a reader table, refusing a table cut by the query limit: a hidden row may
+/// be the loss or the stage that decides admission.
+fn columns(t: std.json.Json, what: String) -> Result[List[String], String] {
+    let truncated = match std.json.field(t, "truncated") {
+        Some(v) => std.json.as_bool(v),
+        None => None,
+    }
+    if truncated != Some(false) {
+        return Error("\(what) is truncated or unbounded, so unseen rows could decide it")
+    }
+    let Some(cv) = std.json.field(t, "columns") else {
+        return Error("\(what) has no columns")
+    }
+    let Some(n) = std.json.array_len(cv) else {
+        return Error("\(what) columns are not an array")
+    }
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. n {
+        let Some(c) = std.json.array_get(cv, i) else {
+            return Error("\(what) column \(i) is missing")
+        }
+        let Some(name) = std.json.as_text(c) else {
+            return Error("\(what) column \(i) is not text")
+        }
+        list.push(mut out, string.from(name))
+    }
+    Ok(out)
+}
+
+fn at(cols: List[String], name: String, what: String) -> Result[u64, String] {
+    for i in 0u64 .. list.len(cols) {
+        if cols[i] == name {
+            return Ok(i)
+        }
+    }
+    Error("\(what) has no \(name) column")
+}
+
+fn rows_of(t: std.json.Json, what: String) -> Result[u64, String] {
+    let Some(rv) = std.json.field(t, "rows") else {
+        return Error("\(what) has no rows")
+    }
+    let Some(n) = std.json.array_len(rv) else {
+        return Error("\(what) rows are not an array")
+    }
+    Ok(n)
+}
+
+fn cell_text(t: std.json.Json, r: u64, c: u64, what: String) -> Result[String, String] {
+    let Some(v) = std.json.pointer(t, "/rows/\(r)/\(c)") else {
+        return Error("\(what) row \(r) is short")
+    }
+    let Some(s) = std.json.as_text(v) else {
+        return Error("\(what) row \(r) column \(c) is not text")
+    }
+    Ok(string.from(s))
+}
+
+fn cell_count(t: std.json.Json, r: u64, c: u64, what: String) -> Result[u64, String] {
+    let Some(v) = std.json.pointer(t, "/rows/\(r)/\(c)") else {
+        return Error("\(what) row \(r) is short")
+    }
+    let Some(n) = count(v) else {
+        return Error("\(what) row \(r) column \(c) is not a count")
+    }
+    Ok(n)
+}
+
+/// The JSON of `answer` must be an ok readback with a quality and a result object.
+fn envelope(answer: String, what: String) -> Result[(), String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, answer) else {
+            return Error("capture: the \(what) readback is not JSON")
+        }
+        let class = std.json.text_field(doc, "exit_class")
+            ?=> |_| "capture: the \(what) readback has no exit_class"
+        if class != "ok" {
+            return Error("capture: the \(what) readback answered \(class), not ok")
+        }
+        for p in ["/result/quality", "/result/result"] {
+            let Some(_) = std.json.pointer(doc, p) else {
+                return Error("capture: the \(what) readback has no \(p)")
+            }
+        }
+        Ok(())
+    }
+}
+
+fn pct_over(lost: u64, attempted: u64) -> bool {
+    int.saturating_mul(lost, 100u64) > int.saturating_mul(attempted, LOSS_PCT)
+}
+
+/// The capture's own identity and its sampled-loss bound, from the summary quality.
+fn quality(cell: String, image: String, summary: String) -> Result[(u64, u64, u64), String] {
+    envelope(summary, "summary")?
+    region g {
+        let Ok(doc) = std.json.parse(g, summary) else {
+            return Error("capture: the summary readback is not JSON")
+        }
+        let Some(q) = std.json.pointer(doc, "/result/quality") else {
+            return Error("capture: the summary has no quality")
+        }
+        let w = "capture: summary quality"
+        if need(q, "hprof_version", w)? != 1u64 {
+            return Error("capture: HPROF version is not 1")
+        }
+        let digest = std.json.text_field(q, "image_digest") ?=> |_| "\(w): image_digest is missing"
+        if digest != image {
+            return Error(
+                "capture: the capture is of image \(digest), not the diagnostic build \(image)",
+            )
+        }
+        let cmd = std.json.text_field(q, "cmdline") ?=> |_| "\(w): cmdline is missing"
+        let want = sr.read_argv(cell)?
+        region h {
+            let Ok(argv) = std.json.parse(h, cmd) else {
+                return Error("\(w): cmdline is not a JSON array")
+            }
+            let Some(n) = std.json.array_len(argv) else {
+                return Error("\(w): cmdline is not a JSON array")
+            }
+            let k = list.len(want)
+            let mut same = n > k
+            for i in 0u64 .. k {
+                if !same {
+                    break
+                }
+                let got = match std.json.array_get(argv, n - k + i) {
+                    Some(v) => std.json.as_text(v),
+                    None => None,
+                }
+                same = match got {
+                    Some(a) => string.from(a) == want[i],
+                    None => false,
+                }
+            }
+            if !same {
+                return Error("capture: the capture ran \(cmd), not the \(cell) workload")
+            }
+        }
+        if optional(q, "rolling_window", w)? != 0u64 {
+            return Error("capture: a rolling window is not a complete run")
+        }
+        if need(q, "tasks_enabled", w)? != 1u64 {
+            return Error("capture: runtime observations were off, so no Store interval can be read")
+        }
+        if need(q, "runtime_trace_complete", w)? != 1u64 {
+            return Error("loss: the runtime trace is incomplete, so its totals are not the run's")
+        }
+        let unpaired = need(q, "runtime_unpaired_events", w)?
+        if unpaired > 0u64 {
+            return Error(
+                "markers: \(unpaired) runtime events have no matching edge, so a marker was dropped",
+            )
+        }
+        let lost = need(q, "samples_lost", w)?
+        let total = need(q, "samples_total", w)?
+        if pct_over(lost, int.saturating_add(total, lost)) {
+            return Error("loss: \(lost) of \(total + lost) samples lost, over \(LOSS_PCT)%")
+        }
+        Ok((lost, total, need(q, "runtime_memory_lost", w)?))
+    }
+}
+
+/// The loss ledger and per-writer footers: every loss located, bounded and carried.
+/// Returns (events lost, events attempted, open intervals).
+fn ledger(answer: String) -> Result[(u64, u64, u64), String] {
+    envelope(answer, "losses")?
+    region g {
+        let Ok(doc) = std.json.parse(g, answer) else {
+            return Error("capture: the losses readback is not JSON")
+        }
+        let Some(t) = std.json.pointer(doc, "/result/result/ledger") else {
+            return Error("capture: the losses readback has no ledger")
+        }
+        let w = "loss: the ledger"
+        let cols = columns(t, w)?
+        let (src, cause, n) = (at(cols, "source", w)?, at(cols, "cause", w)?, at(cols, "count", w)?)
+        let mut open = 0u64
+        for r in 0u64 .. rows_of(t, w)? {
+            let s = cell_text(t, r, src, w)?
+            let c = cell_text(t, r, cause, w)?
+            let k = cell_count(t, r, n, w)?
+            if s == "footer" && c == "unlocated" {
+                return Error(
+                    "loss: \(k) runtime events lost with no located writer gap, so the loss is unattributed",
+                )
+            } else if s == "stream" {
+                return Error("loss: the event stream is \(c) (\(k)), so its totals are unbounded")
+            } else if s == "interval" {
+                return Error(
+                    "markers: \(k) stage intervals lack their \(c) boundary, so a marker was dropped",
+                )
+            } else if c == "open" && (s == "unit" || s == "unit_time" || s == "wait") {
+                open = int.saturating_add(open, k)
+            } else if s != "writer" {
+                return Error("loss: unknown loss \(s)/\(c) (\(k)) cannot be bounded")
+            }
+        }
+        let Some(wt) = std.json.pointer(doc, "/result/result/workers") else {
+            return Error("capture: the losses readback has no workers")
+        }
+        let ww = "loss: the writer footers"
+        let wcols = columns(wt, ww)?
+        let (lc, ac) = (at(wcols, "lost", ww)?, at(wcols, "attempted", ww)?)
+        let mut lost = 0u64
+        let mut attempted = 0u64
+        for r in 0u64 .. rows_of(wt, ww)? {
+            lost = int.saturating_add(lost, cell_count(wt, r, lc, ww)?)
+            attempted = int.saturating_add(attempted, cell_count(wt, r, ac, ww)?)
+        }
+        if attempted == 0u64 {
+            return Error("markers: no writer attempted a runtime event, so no marker was recorded")
+        }
+        if pct_over(lost, attempted) {
+            return Error("loss: \(lost) of \(attempted) runtime events lost, over \(LOSS_PCT)%")
+        }
+        Ok((lost, attempted, open))
+    }
+}
+
+/// One complete request interval per operation for every marked stage.
+fn intervals(answer: String, ops: u64) -> Result[List[Stage], String] {
+    envelope(answer, "stages")?
+    region g {
+        let Ok(doc) = std.json.parse(g, answer) else {
+            return Error("capture: the stages readback is not JSON")
+        }
+        let Some(t) = std.json.pointer(doc, "/result/result/durations") else {
+            return Error("capture: the stages readback has no durations")
+        }
+        let w = "markers: the stage durations"
+        let cols = columns(t, w)?
+        let sc = at(cols, "stage", w)?
+        let ec = at(cols, "entity_kind", w)?
+        let ic = at(cols, "intervals", w)?
+        let tc = at(cols, "total_ns", w)?
+        let mc = at(cols, "max_ns", w)?
+        let bc = at(cols, "boundary_intervals", w)?
+        let n = rows_of(t, w)?
+        let mut out: List[Stage] = list.new()
+        for want in marked_stages() {
+            let mut found: Option[Stage] = None
+            for r in 0u64 .. n {
+                if cell_text(t, r, sc, w)? != want || cell_text(t, r, ec, w)? != "request" {
+                    continue
+                }
+                let got = cell_count(t, r, ic, w)?
+                let open = cell_count(t, r, bc, w)?
+                if open > 0u64 {
+                    return Error(
+                        "markers: \(open) \(want) request intervals have no end, so a marker was dropped",
+                    )
+                }
+                if got != ops {
+                    return Error(
+                        "markers: \(want) has \(got) request intervals for \(ops) operations, so a marker was dropped or invented",
+                    )
+                }
+                found = Some(Stage(
+                    stage: clone(want),
+                    intervals: got,
+                    total_ns: cell_count(t, r, tc, w)?,
+                    max_ns: cell_count(t, r, mc, w)?,
+                ))
+            }
+            let Some(s) = found else {
+                return Error(
+                    "markers: no \(want) interval on any request, so the marker is missing",
+                )
+            }
+            list.push(mut out, take s)
+        }
+        Ok(out)
+    }
+}
+
+/// Admits one diagnostic capture of `row`. Parity comes first, so a capture is never read
+/// for a run that did other work. Then the capture's identity, its losses and its markers.
+pub fn admit(
+    row: String,
+    ordinary: Side,
+    diagnostic: Side,
+    r: Readback,
+) -> Result[Diagnosis, String] {
+    let ops = parity(row, ordinary, diagnostic)?
+    let cell = string
+        .from(option
+        .unwrap(string.strip_suffix(
+        option.unwrap(string.strip_prefix(row, "store/read/")),
+        "/release",
+    )))
+    let (
+        samples_lost,
+        samples_total,
+        memory_lost,
+    ) = quality(cell, diagnostic.image_sha256, r.summary)?
+    let (events_lost, events_attempted, open) = ledger(r.losses)?
+    let stages = intervals(r.stages, ops)?
+    Ok(Diagnosis(
+        row: clone(row),
+        ops: ops,
+        stages: stages,
+        losses: Losses(
+            samples_lost: samples_lost,
+            samples_total: samples_total,
+            events_lost: events_lost,
+            events_attempted: events_attempted,
+            memory_lost: memory_lost,
+            open_intervals: open,
+        ),
+    ))
+}
+
+/// The diagnosis as text: the marked stages, then every loss, so no total is read without
+/// what it is missing.
+pub fn text(d: Diagnosis) -> String {
+    let mut out = "\(d.row): \(d.ops) operations, diagnostic only (never recorded)\n"
+    for s in d.stages {
+        string.push(
+            mut out, "\(s.stage) \(s.intervals) intervals total_ns \(s.total_ns) max_ns \(s.max_ns)\n",
+        )
+    }
+    let l = d.losses
+    string.push(
+        mut out, "losses: samples \(l.samples_lost) of \(l.samples_total + l.samples_lost), runtime events \(l.events_lost) of \(l.events_attempted), memory \(l.memory_lost), open intervals \(l.open_intervals) (unknown time)\n",
+    )
+    out
+}

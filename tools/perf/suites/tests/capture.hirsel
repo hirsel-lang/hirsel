@@ -1,0 +1,298 @@
+// Store diagnostic captures read against their timed twin. The bench report is a real
+// loaded-latency/v1/disjoint-read/1 run: 8192 keys at batch 1, so 8192 operations. The
+// readbacks follow the reader's envelope and table shapes.
+
+const ROW: String = "store/read/loaded-latency/v1/disjoint-read/1/release"
+
+const ORDINARY: String = "1111111111111111111111111111111111111111111111111111111111111111"
+
+const DIAGNOSTIC: String = "2222222222222222222222222222222222222222222222222222222222222222"
+
+fn report(digest: String, ops: u64) -> String {
+    "READY\nDONE \(digest) 1891280527\nWORK ops \(ops) keys 8192 hits 8192 rows 65536\nTRAFFIC ops 34887\nWAIT queue_p50 197772 queue_p99 235157 service_p50 9682 service_p99 12535\nLAT 211795 311369 351884\nPEAK_KB 40248\n"
+}
+
+fn side(image: String, digest: String, ops: u64) -> capture.Side {
+    capture.Side(image_sha256: clone(image), report: report(digest, ops))
+}
+
+fn ok(result: String) -> String {
+    "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"verdict\":\"healthy\"},\"result\":\(result)\n}}"
+}
+
+fn summary(
+    image: String,
+    cell: String,
+    tasks: u64,
+    complete: u64,
+    unpaired: u64,
+    lost: u64,
+) -> String {
+    "{\"exit_class\":\"ok\",\"result\":{\"quality\":{\"cmdline\":\"[\\\"./read_bench\\\",\\\"\(cell)\\\",\\\"disjoint-read\\\",\\\"1\\\"]\",\"hprof_version\":1,\"image_digest\":\"\(image)\",\"runtime_memory_lost\":4,\"runtime_trace_complete\":\(complete),\"runtime_unpaired_events\":\(unpaired),\"samples_lost\":\(lost),\"samples_total\":998,\"tasks_enabled\":\(tasks),\"verdict\":\"degraded\"},\"result\":{\"hotspots\":{}}\n}}"
+}
+
+fn table(columns: String, rows: String, truncated: bool) -> String {
+    "{\"columns\":[\(columns)],\"rows\":[\(rows)],\"limit\":100000,\"returned_rows\":0,\"truncated\":\(truncated)}"
+}
+
+const LEDGER: String = "\"source\",\"cause\",\"tid\",\"count\",\"first_ns\",\"last_ns\""
+
+const WORKERS: String = "\"sequence\",\"tid\",\"lost\",\"attempted\""
+
+fn losses(ledger_rows: String, cut: bool, worker_rows: String) -> String {
+    ok(
+        "{\"ledger\":\(table(LEDGER, ledger_rows, cut)),\"gaps\":\(table("\"id\"", "", false)),\"footers\":\(table("\"stream_id\"", "", false)),\"workers\":\(table(WORKERS, worker_rows, false))}",
+    )
+}
+
+/// Located writer loss (3) and two open unit slices; footers attempted 400 events, lost 3.
+fn good_losses() -> String {
+    losses(
+        "[\"unit\",\"open\",7,2,10,20],[\"writer\",\"lost\",7,3,30,40]",
+        false,
+        "[0,7,1,300],[1,8,2,100]",
+    )
+}
+
+const DURATIONS: String =
+    "\"stage\",\"entity_kind\",\"intervals\",\"items\",\"bytes\",\"total_ns\",\"min_ns\",\"p50_ns\",\"p95_ns\",\"p99_ns\",\"max_ns\",\"per_item_ns\",\"per_interval_ns\",\"boundary_intervals\""
+
+fn duration(
+    stage: String,
+    kind: String,
+    intervals: u64,
+    total: u64,
+    max: u64,
+    open: u64,
+) -> String {
+    "[\"\(stage)\",\"\(kind)\",\(intervals),\(intervals),0,\(total),1,2,3,4,\(max),1.0,1.0,\(open)]"
+}
+
+fn stages(rows: String) -> String {
+    ok("{\"join_window_ns\":5,\"durations\":\(table(DURATIONS, rows, false))}")
+}
+
+fn good_stages() -> String {
+    stages(
+        "\(duration("head_queue", "request", 8192, 1620000000, 400000, 0)),\(duration("head_run", "request", 8192, 79000000, 20000, 0)),\(duration("store", "request", 8192, 70000000, 18000, 0)),\(duration("store", "unit", 3, 9, 4, 0))",
+    )
+}
+
+fn readback(summary: String, losses: String, stages: String) -> capture.Readback {
+    capture.Readback(summary: clone(summary), losses: clone(losses), stages: clone(stages))
+}
+
+fn good() -> capture.Readback {
+    readback(summary(DIAGNOSTIC, "loaded-latency/v1", 1, 1, 0, 2), good_losses(), good_stages())
+}
+
+fn refused(r: capture.Readback, part: String) -> bool {
+    match capture.admit(ROW, side(ORDINARY, "77", 8192), side(DIAGNOSTIC, "77", 8192), r) {
+        Ok(_) => false,
+        Error(why) => string.contains(why, part),
+    }
+}
+
+@test
+fn a_complete_capture_reads_each_marked_stage_and_carries_every_loss() -> Result[(), String] {
+    let d = capture.admit(ROW, side(ORDINARY, "77", 8192), side(DIAGNOSTIC, "77", 8192), good())?
+    assert(d.ops == 8192u64)
+    let want: List[
+        capture.Stage,
+    ] = [
+        capture.Stage(stage: "head_queue", intervals: 8192, total_ns: 1620000000, max_ns: 400000),
+        capture.Stage(stage: "head_run", intervals: 8192, total_ns: 79000000, max_ns: 20000),
+        capture.Stage(stage: "store", intervals: 8192, total_ns: 70000000, max_ns: 18000),
+    ]
+    assert(d.stages == want)
+    // 2 of 1000 samples and 3 of 400 events are within 1%; both are carried, as are the
+    // 4 lost memory records and the 2 open unit slices of unknown time.
+    assert(
+        d.losses
+            == capture.Losses(
+                samples_lost: 2,
+                samples_total: 998,
+                events_lost: 3,
+                events_attempted: 400,
+                memory_lost: 4,
+                open_intervals: 2,
+            ),
+    )
+    // A row whose bench marks no request has no contract to read a capture against.
+    let fit = "store/read/fetch-many/v1/fit/64/serial/release"
+    let Error(
+        why,
+    ) = capture.admit(fit, side(ORDINARY, "77", 8192), side(DIAGNOSTIC, "77", 8192), good()) else {
+        return Error("a fetch-many row was diagnosed")
+    }
+    assert(string.contains(why, "no Store marker contract"))
+    Ok(())
+}
+
+@test
+fn a_diagnostic_run_that_differs_from_its_ordinary_twin_is_refused() -> Result[(), ()] {
+    let cases: List[(capture.Side, capture.Side, String)] = [
+        // One image for both builds: probes kept in the ordinary build or absent from the
+        // diagnostic one.
+        (side(DIAGNOSTIC, "77", 8192), side(DIAGNOSTIC, "77", 8192), "one image"),
+        // The diagnostic run verified other work.
+        (side(ORDINARY, "77", 8192), side(DIAGNOSTIC, "78", 8192), "other work"),
+        // Both ran 64-key batches, not the row's batch of 1.
+        (side(ORDINARY, "77", 128), side(DIAGNOSTIC, "77", 128), "workload controls"),
+        // The ordinary report fails the row's own check (zero work digest).
+        (side(ORDINARY, "0", 8192), side(DIAGNOSTIC, "0", 8192), "ordinary report"),
+        (
+            capture.Side(image_sha256: "abc", report: report("77", 8192)),
+            side(DIAGNOSTIC, "77", 8192),
+            "not a SHA-256",
+        ),
+    ]
+    for (o, d, part) in cases {
+        match capture.admit(ROW, o, d, good()) {
+            Ok(_) => return Error(()),
+            Error(why) => if !string.contains(why, part) {
+                return Error(())
+            },
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_capture_of_another_image_workload_or_without_observations_is_refused() -> Result[(), ()] {
+    let cases: List[
+        (String, String),
+    ] = [
+        (summary(ORDINARY, "loaded-latency/v1", 1, 1, 0, 2), "not the diagnostic build"),
+        (
+            summary(DIAGNOSTIC, "loaded-latency/v2", 1, 1, 0, 2),
+            "not the loaded-latency/v1/disjoint-read/1 workload",
+        ),
+        (summary(DIAGNOSTIC, "loaded-latency/v1", 0, 1, 0, 2), "observations were off"),
+        ("{\"exit_class\":\"failed\",\"result\":{}}", "answered failed"),
+    ]
+    for (s, part) in cases {
+        if !refused(readback(s, good_losses(), good_stages()), part) {
+            return Error(())
+        }
+    }
+    Ok(())
+}
+
+@test
+fn unattributed_or_unbounded_loss_is_refused_and_never_dropped() -> Result[(), ()] {
+    let sum = summary(DIAGNOSTIC, "loaded-latency/v1", 1, 1, 0, 2)
+    let cases: List[(capture.Readback, String)] = [
+        // Lost events no writer gap accounts for.
+        (
+            readback(
+                sum,
+                losses("[\"footer\",\"unlocated\",7,5,null,null]", false, "[0,7,5,400]"),
+                good_stages(),
+            ),
+            "unattributed",
+        ),
+        (
+            readback(
+                sum,
+                losses("[\"stream\",\"truncated\",null,1,null,null]", false, "[0,7,0,400]"),
+                good_stages(),
+            ),
+            "unbounded",
+        ),
+        // A ledger cut by the query limit could hide either.
+        (readback(sum, losses("", true, "[0,7,0,400]"), good_stages()), "truncated"),
+        // 5 of 400 events is over 1%.
+        (
+            readback(
+                sum,
+                losses("[\"writer\",\"lost\",7,5,1,2]", false, "[0,7,5,400]"),
+                good_stages(),
+            ),
+            "5 of 400 runtime events",
+        ),
+        // 11 of 1009 samples is over 1%.
+        (
+            readback(
+                summary(DIAGNOSTIC, "loaded-latency/v1", 1, 1, 0, 11),
+                good_losses(),
+                good_stages(),
+            ),
+            "11 of 1009 samples",
+        ),
+        (
+            readback(
+                summary(DIAGNOSTIC, "loaded-latency/v1", 1, 0, 0, 2),
+                good_losses(),
+                good_stages(),
+            ),
+            "trace is incomplete",
+        ),
+    ]
+    for (r, part) in cases {
+        if !refused(r, part) {
+            return Error(())
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_missing_or_dropped_store_marker_is_refused() -> Result[(), ()] {
+    let sum = summary(DIAGNOSTIC, "loaded-latency/v1", 1, 1, 0, 2)
+    let q = duration("head_queue", "request", 8192, 1, 1, 0)
+    let run = duration("head_run", "request", 8192, 1, 1, 0)
+    let cases: List[(capture.Readback, String)] = [
+        // The Store interval appears only on a unit, never on a request.
+        (
+            readback(
+                sum,
+                good_losses(),
+                stages("\(q),\(run),\(duration("store", "unit", 8192, 1, 1, 0))"),
+            ),
+            "no store interval on any request",
+        ),
+        // One request lost its run interval.
+        (
+            readback(
+                sum,
+                good_losses(),
+                stages(
+                    "\(q),\(duration("head_run", "request", 8191, 1, 1, 0)),\(duration("store", "request", 8192, 1, 1, 0))",
+                ),
+            ),
+            "head_run has 8191",
+        ),
+        // A Store interval without its end edge.
+        (
+            readback(
+                sum,
+                good_losses(),
+                stages("\(q),\(run),\(duration("store", "request", 8192, 1, 1, 1))"),
+            ),
+            "have no end",
+        ),
+        (
+            readback(
+                summary(DIAGNOSTIC, "loaded-latency/v1", 1, 1, 6, 2),
+                good_losses(),
+                good_stages(),
+            ),
+            "no matching edge",
+        ),
+        (
+            readback(
+                sum,
+                losses("[\"interval\",\"end\",7,1,5,5]", false, "[0,7,0,400]"),
+                good_stages(),
+            ),
+            "end boundary",
+        ),
+    ]
+    for (r, part) in cases {
+        if !refused(r, part) {
+            return Error(())
+        }
+    }
+    Ok(())
+}
