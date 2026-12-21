@@ -414,6 +414,11 @@ fn runtime3(
 
 type Reduction {
     limit: u64,
+    // None when the base case returns its input, else the constant it returns.
+    leaf: Option[u64],
+    // The recursive arm, and its edge to the join block when the arms meet there.
+    body: u32,
+    exit: Option[(u32, ir.EdgeId)],
     first_step: u64,
     second_step: u64,
     initial: ir.ValueId,
@@ -424,12 +429,13 @@ type Reduction {
 
 fn decreasing_call(
     l: Lower,
+    body: u32,
     id: u32,
     x: ir.ValueId,
     ty: ir.Int,
     at: u64,
 ) -> Option[(u64, ir.ValueId, ir.ValueId)] {
-    let code = view l.drafts[2].insts
+    let code = view l.drafts[int.widen(body)].insts
     let ir.Const(result: step, bits: n) = code[at] else {
         return None
     }
@@ -461,75 +467,160 @@ fn decreasing_call(
     Some((n, arg, l.pool[int.widen(row.results.start)]))
 }
 
+// The one value an arm returns or passes to its join block.
+fn arm_value(l: Lower, term: ir.Terminator) -> Option[(ir.ValueId, Option[(u32, ir.EdgeId)])] {
+    match term {
+        ir.Return(r) if r.len == 1 => Some((l.pool[int.widen(r.start)], None)),
+        ir.Jump(e) => {
+            let edge = l.edges[int.widen(e.id)]
+            if edge.args.len != 1 {
+                return None
+            }
+            Some((l.pool[int.widen(edge.args.start)], Some((edge.target.id, e))))
+        },
+        _ => None,
+    }
+}
+
 // Only pure self calls with no cleanup: a second call on the same word
-// must return the same result if the first one succeeded.
+// must return the same result if the first one succeeded. The function is
+// `if x < k` (or `<=`, `>=`, `>`) choosing between a base arm returning x or
+// a constant and an arm returning `f(x - a) op f(x - b)`, either directly or
+// through one join block.
+// MEM-30: a task build takes a step at each call the source makes, and only a
+// task build can open a step bound, so only other builds share recursive calls.
 fn recursive_reduction(l: Lower, id: u32) -> Option[Reduction] {
-    if list.len(l.drafts) != 4
-        || l.propagate != Some(ir.BlockId(id: 3))
+    let blocks = list.len(l.drafts)
+    let Some(stop) = l.propagate else {
+        return None
+    }
+    let s = stop.id
+    if (blocks != 4 && blocks != 5)
+        || int.widen(s) >= blocks
         || l.fail != None
         || l.cleaning
-        || !list.is_empty(l.drafts[3].insts)
-        || l.drafts[3].term != ir.Propagate {
+        || !list.is_empty(l.drafts[int.widen(s)].insts)
+        || l.drafts[int.widen(s)].term != ir.Propagate {
         return None
     }
     let entry = view l.drafts[0]
-    let base = view l.drafts[1]
-    let body = view l.drafts[2]
-    if entry.params.len != 1
-        || base.params.len != 0
-        || body.params.len != 0
-        || list.len(entry.insts) != 2
-        || !list.is_empty(base.insts)
-        || list.len(body.insts) != 7 {
+    if entry.params.len != 1 || list.len(entry.insts) != 2 {
         return None
     }
     let x = l.pool[int.widen(entry.params.start)]
-    let ir.Const(result: bound, bits: limit) = entry.insts[0] else {
+    let ir.Const(result: bound, bits: written) = entry.insts[0] else {
         return None
     }
-    let ir.Compare(op: ir.Lt, ty: ty, result: cond, left: input, right: rhs) = entry.insts[1] else {
+    let ir.Compare(
+        op: test_op,
+        ty: ty,
+        result: cond,
+        left: input,
+        right: rhs,
+    ) = entry.insts[1] else {
         return None
     }
     let ir.Branch(condition: test, yes: y, no: n) = entry.term else {
         return None
     }
-    let ir.Return(leaf) = base.term else {
+    // `x <= k` is `x < k + 1`; `x >= k` and `x > k` reach the base case on no.
+    let (inclusive, base_on_yes) = match test_op {
+        ir.Lt => (false, true),
+        ir.Le => (true, true),
+        ir.Ge => (false, false),
+        ir.Gt => (true, false),
+        _ => return None,
+    }
+    if inclusive && written == 18446744073709551615 {
         return None
     }
-    let ir.Return(out) = body.term else {
+    let limit = if inclusive {
+        written + 1
+    } else {
+        written
+    }
+    let yes = l.edges[int.widen(y.id)]
+    let no = l.edges[int.widen(n.id)]
+    let (b, r) = if base_on_yes {
+        (yes.target.id, no.target.id)
+    } else {
+        (no.target.id, yes.target.id)
+    }
+    if yes.args.len != 0 || no.args.len != 0 || b == 0 || r == 0 || b == r || b == s || r == s {
         return None
+    }
+    let base = view l.drafts[int.widen(b)]
+    let body = view l.drafts[int.widen(r)]
+    if base.params.len != 0
+        || body.params.len != 0
+        || list.len(base.insts) > 1
+        || list.len(body.insts) != 7 {
+        return None
+    }
+    let (returned, base_exit) = arm_value(l, base.term)?
+    let (out, exit) = arm_value(l, body.term)?
+    match (base_exit, exit) {
+        (None, None) if blocks == 4 => {},
+        (
+            Some((j, _)),
+            Some((k, _))
+        ) if blocks == 5 && j == k && j != 0 && j != b && j != r && j != s => {
+            let join = view l.drafts[int.widen(j)]
+            let ir.Return(result) = join.term else {
+                return None
+            }
+            if join.params.len != 1
+                || !list.is_empty(join.insts)
+                || result.len != 1
+                || l.pool[int.widen(result.start)] != l.pool[int.widen(join.params.start)] {
+                return None
+            }
+        },
+        _ => return None,
     }
     if rw_extend(limit, ty) != limit
         || (rw_signed(ty) && limit > 0x7fffffffffffffff)
         || input != x
         || rhs != bound
-        || test != cond
-        || l.edges[int.widen(y.id)].target.id != 1
-        || l.edges[int.widen(n.id)].target.id != 2
-        || leaf.len != 1
-        || l.pool[int.widen(leaf.start)] != x
-        || out.len != 1 {
+        || test != cond {
         return None
     }
-    let (a, initial, left) = decreasing_call(l, id, x, ty, 0)?
-    let (b, _, right) = decreasing_call(l, id, x, ty, 3)?
-    let ir.Binary(op: op, ty: t, left: u, right: v, result: r, fail: f) = body.insts[6] else {
+    let constant_leaf = if list.is_empty(base.insts) {
+        if returned != x {
+            return None
+        }
+        None
+    } else {
+        let ir.Const(result: k, bits: bits) = base.insts[0] else {
+            return None
+        }
+        if k != returned {
+            return None
+        }
+        Some(bits)
+    }
+    let (a, initial, left) = decreasing_call(l, r, id, x, ty, 0)?
+    let (b_step, _, right) = decreasing_call(l, r, id, x, ty, 3)?
+    let ir.Binary(op: op, ty: t, left: u, right: v, result: joined, fail: f) = body.insts[6] else {
         return None
     }
     if (f != None && f != l.propagate)
         || t != int_type(l.result)
         || a == 0
-        || a > b
-        || b > limit
+        || a > b_step
+        || b_step > limit
         || u != left
         || v != right
-        || l.pool[int.widen(out.start)] != r {
+        || out != joined {
         return None
     }
     Some(Reduction(
         limit: limit,
+        leaf: constant_leaf,
+        body: r,
+        exit: exit,
         first_step: a,
-        second_step: b,
+        second_step: b_step,
         initial: initial,
         op: op,
         site: body.origins[6].site,
@@ -549,26 +640,36 @@ fn reduction_join(mut l: Lower, r: Reduction, left: ir.ValueId, right: ir.ValueI
     result
 }
 
-fn reduction_return(mut l: Lower, r: Reduction, left: ir.ValueId, right: ir.ValueId) {
+// Leave the arm as it did: return, or pass the value to the join block. The
+// first exit reuses the arm's own edge, so no edge is left without a jump.
+fn reduction_return(mut l: Lower, r: Reduction, left: ir.ValueId, right: ir.ValueId, first: bool) {
     let v = reduction_join(mut l, r, left, right)
     let start: u32 = ir.narrow(list.len(l.pool))
     ir.push(mut l.pool, v)
-    close(mut l, ir.Return(ir.Range(start: start, len: 1)))
+    match r.exit {
+        None => close(mut l, ir.Return(ir.Range(start: start, len: 1))),
+        Some((_, e)) if first => {
+            l.edges[int.widen(e.id)].args = ir.Range(start: start, len: 1)
+            close(mut l, ir.Jump(e))
+        },
+        Some((join, _)) => jump(mut l, join, [v]),
+    }
 }
 
 // With 0 < a <= b <= limit, the checked x-a bounds every subsequent
 // subtraction. If x-b also recurses, both children need f(x-a-b).
 // Inline one level, sharing that call without reassociating either join.
 fn share_recursive_calls(mut l: Lower, id: u32, r: Reduction) {
-    ir.truncate(mut l.drafts[2].insts, 2)
-    ir.truncate(mut l.drafts[2].origins, 2)
+    let at: u64 = int.widen(r.body)
+    ir.truncate(mut l.drafts[at].insts, 2)
+    ir.truncate(mut l.drafts[at].origins, 2)
     list.clear(mut l.calls)
     list.clear(mut l.args)
-    l.cur = Some(2)
+    l.cur = Some(r.body)
     let y = r.initial
     if r.first_step == r.second_step {
         let common = reduction_part(mut l, id, y)
-        reduction_return(mut l, r, common, common)
+        reduction_return(mut l, r, common, common, true)
         return
     }
     let gap = constant(mut l, r.second_step - r.first_step)
@@ -580,7 +681,11 @@ fn share_recursive_calls(mut l: Lower, id: u32, r: Reduction) {
     branch(mut l, leaf, shallow, deep)
     l.cur = Some(shallow)
     let part = reduction_part(mut l, id, y)
-    reduction_return(mut l, r, part, z)
+    let base = match r.leaf {
+        Some(bits) => constant(mut l, bits),
+        None => z,
+    }
+    reduction_return(mut l, r, part, base, true)
     l.cur = Some(deep)
     let a = constant(mut l, r.first_step)
     let yy = wrap(mut l, ir.Sub, y, a)
@@ -592,7 +697,7 @@ fn share_recursive_calls(mut l: Lower, id: u32, r: Reduction) {
     let zz = wrap(mut l, ir.Sub, z, b)
     let last = reduction_part(mut l, id, zz)
     let right = reduction_join(mut l, r, common, last)
-    reduction_return(mut l, r, left, right)
+    reduction_return(mut l, r, left, right, false)
 }
 
 fn single_result(a: ir.ValueId) -> Result[Values, String] {
