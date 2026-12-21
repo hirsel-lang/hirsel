@@ -1,0 +1,496 @@
+// The launcher has directory access, but no authority to run Git or repository hooks.
+const OBJECT_LIMIT: u64 = 134217728
+
+pub opaque type Repository {
+    head: Dir,
+    common: Dir,
+    width: u64,
+    format: object.Format,
+    indexes: Option[List[Index]],
+}
+
+pub type Object {
+    kind: object.Kind,
+    body: Bytes,
+}
+
+fn text(d: Dir, path: String) -> Result[Option[String], String] waits {
+    let mut value = string.new()
+    match std.file.read_string_bounded(d, mut value, path, 1048576) {
+        Error(ReadError(Io(NotFound))) => Ok(None),
+        Error(_) => Error("cannot read Git \(path)"),
+        Ok(()) => Ok(Some(clone(string.trim_ascii(value)))),
+    }
+}
+
+fn oid(width: u64, value: String) -> bool {
+    string.byte_len(value) == width * 2 && result.is_ok(std.hex.decode_string(value))
+}
+
+fn ref_id(repo: Repository, name: String) -> Result[Option[String], String] waits {
+    let mut path = clone(name)
+    for _ in 0u64 .. 16 {
+        if path != "HEAD" && (!string.starts_with(path, "refs/") || !std.path.is_valid(path)) {
+            return Error("invalid Git reference")
+        }
+        let private_ref = path == "HEAD"
+            || string.starts_with(path, "refs/bisect/")
+            || string.starts_with(path, "refs/rewritten/")
+            || string.starts_with(path, "refs/worktree/")
+        let dir = if private_ref {
+            repo.head
+        } else {
+            repo.common
+        }
+        if let Some(take raw) = text(dir, path)? {
+            if let Some(next) = string.strip_prefix(raw, "ref: ") {
+                path = clone(next)
+                continue
+            }
+            if oid(repo.width, raw) {
+                return Ok(Some(take raw))
+            }
+            return Error("invalid Git reference \(path)")
+        }
+        if private_ref {
+            return Ok(None)
+        }
+        let mut packed = string.new()
+        match std.file.read_string_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT) {
+            Error(ReadError(Io(NotFound))) => return Ok(None),
+            Error(_) => return Error("cannot read Git packed references"),
+            Ok(()) => (),
+        }
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(packed, at) {
+            at = next
+            if let Some(
+                (id, key),
+            ) = string.split_once(line, " ") && key == path && oid(repo.width, id) {
+                return Ok(Some(clone(id)))
+            }
+        }
+        return Ok(None)
+    }
+    Error("too many symbolic Git references")
+}
+
+fn resolve(mut repo: Repository, name: String) -> Result[String, String] waits {
+    if oid(repo.width, name) {
+        let mut canonical = clone(name)
+        string.make_ascii_lower(mut canonical)
+        return Ok(take canonical)
+    }
+    if name == "HEAD" || string.starts_with(name, "refs/") {
+        if let Some(take value) = ref_id(repo, name)? {
+            return Ok(take value)
+        }
+        return Error("unknown revision")
+    }
+    for prefix in ["refs/", "refs/tags/", "refs/heads/", "refs/remotes/"] {
+        if let Some(take value) = ref_id(repo, "\(prefix)\(name)")? {
+            return Ok(take value)
+        }
+    }
+    let n = string.byte_len(name)
+    if n < 4 || n >= repo.width * 2 {
+        return Error("unknown revision")
+    }
+    let mut prefix = clone(name)
+    string.make_ascii_lower(mut prefix)
+    for b in string.as_bytes(prefix) {
+        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f') {
+            return Error("unknown revision")
+        }
+    }
+    let mut answer: Option[String] = None
+    let fan = string.slice(prefix, 0, 2)
+    let mut files: List[std.dir.Entry] = []
+    match std.dir.list(repo.common, mut files, Some("objects/\(fan)")) {
+        Ok(()) | Error(Io(NotFound)) => (),
+        Error(_) => return Error("cannot list Git objects"),
+    }
+    for file in files {
+        let id = "\(fan)\(file.name)"
+        if string.starts_with(id, prefix) && oid(repo.width, id) {
+            if answer != None {
+                return Error("ambiguous revision")
+            }
+            answer = Some(take id)
+        }
+    }
+    ensure_indexes(mut repo)?
+    let Some(available) = view repo.indexes else {
+        return Error("cannot list Git packs")
+    }
+    for index in available {
+        let start = prefix_start(index, repo.width, prefix)
+        for i in start .. index.count {
+            let id = index_name(index, repo.width, i)
+            if !string.starts_with(id, prefix) {
+                break
+            }
+            if let Some(old) = view answer && old != id {
+                return Error("ambiguous revision")
+            }
+            answer = Some(take id)
+        }
+    }
+    if let Some(take id) = take answer {
+        return Ok(take id)
+    }
+    Error("unknown revision")
+}
+
+fn verified(width: u64, id: String, take obj: Object) -> Result[Object, String] {
+    let format: object.Format = if width == 20 {
+        Sha1
+    } else {
+        Sha256
+    }
+    let actual = object.hex(object.identify(format, obj.kind, obj.body))
+    if id != actual {
+        return Error("Git object identity mismatch")
+    }
+    Ok(take obj)
+}
+
+type LoadFault = Unavailable(String) | Invalid(String)
+
+fn load(mut repo: Repository, id: String) -> Result[Object, String] waits {
+    match load_once(mut repo, id, 0) {
+        Ok(take obj) => Ok(take obj),
+        Error(Invalid(why)) => Error(clone(why)),
+        Error(Unavailable(_)) => {
+            // Repack may have replaced the pack set between listing and opening.
+            // Reopen once using the same ID, never by resolving a mutable ref again.
+            repo.indexes = None
+            let obj = load_once(mut repo, id, 0)
+                ?=> |error| match error {
+                    Invalid(why) | Unavailable(why) => clone(why),
+                }
+            Ok(take obj)
+        }
+    }
+}
+
+fn load_once(mut repo: Repository, id: String, depth: u64) -> Result[Object, LoadFault] waits {
+    if depth > 128 || !oid(repo.width, id) {
+        return Error(Invalid("invalid Git object reference"))
+    }
+    let path = "objects/\(string.slice(id, 0, 2))/\(string.slice(id, 2, string.byte_len(id)))"
+    let mut compressed: Bytes = []
+    match std.file.read_bounded(repo.common, mut compressed, path, OBJECT_LIMIT) {
+        Ok(()) => {
+            let mut raw: Bytes = []
+            std.flate.decode(mut raw, Zlib, compressed, OBJECT_LIMIT)
+                ?=> |_| Invalid("invalid loose Git object")
+            let Some(end) = std.list.find_slice(raw, b"\0") else {
+                return Error(Invalid("missing Git header"))
+            }
+            let Some(header) = string.view_utf8(list.slice(raw, 0, end)) else {
+                return Error(Invalid("bad Git header"))
+            }
+            let Some((kind, size)) = string.split_once(header, " ") else {
+                return Error(Invalid("bad Git header"))
+            }
+            if size != "\(list.len(raw) - end - 1)" {
+                return Error(Invalid("wrong Git object size"))
+            }
+            let obj = verified(
+                repo.width,
+                id,
+                Object(
+                    kind: match kind {
+                        "blob" => Blob,
+                        "tree" => Tree,
+                        "commit" => Commit,
+                        "tag" => Tag,
+                        _ => return Error(Invalid("unsupported Git object type")),
+                    },
+                    body: clone(list.slice(raw, end + 1, list.len(raw))),
+                ),
+            )
+                ?=> |why| Invalid(clone(why))
+            Ok(take obj)
+        }
+        Error(ReadError(Io(NotFound))) => {
+            ensure_indexes(mut repo) ?=> |why| Invalid(clone(why))
+            let (path, pos) = locate(repo, id)?
+            let obj = packed_object(mut repo, path, pos, depth)?
+            let checked = verified(repo.width, id, take obj) ?=> |why| Invalid(clone(why))
+            Ok(take checked)
+        }
+        Error(_) => Error(Invalid("cannot read Git object \(id)")),
+    }
+}
+
+fn field(data: Bytes, key: String, number: u64) -> Result[String, String] {
+    let mut seen = 0u64
+    let mut start = 0u64
+    for i in 0u64 .. list.len(data) {
+        if data[i] != b'\n' {
+            continue
+        }
+        if i == start {
+            break
+        }
+        if let Some(line) = string.view_utf8(list.slice(data, start, i)) {
+            if let Some(value) = string.strip_prefix(line, key) {
+                seen += 1
+                if seen == number {
+                    return Ok(clone(value))
+                }
+            }
+        }
+        start = i + 1
+    }
+    Error("missing Git \(key)record")
+}
+
+fn commit(mut repo: Repository, revision: String) -> Result[(String, String), String] waits {
+    let raw = string.as_bytes(revision)
+    let mut at = 0u64
+    while at < list.len(raw) && raw[at] != b'^' && raw[at] != b'~' {
+        at += 1
+    }
+    let mut id = resolve(mut repo, string.slice(revision, 0, at))?
+    let mut obj = load(mut repo, id)?
+    for _ in 0u64 .. 16 {
+        if obj.kind != Tag {
+            break
+        }
+        id = field(obj.body, "object ", 1)?
+        obj = load(mut repo, id)?
+    }
+    if obj.kind != Commit {
+        return Error("revision does not name a commit")
+    }
+    while at < list.len(raw) {
+        let op = raw[at]
+        if op != b'^' && op != b'~' {
+            return Error("unsupported revision suffix")
+        }
+        at += 1
+        let first = at
+        while at < list.len(raw) && raw[at] >= b'0' && raw[at] <= b'9' {
+            at += 1
+        }
+        let n = if at == first {
+            1u64
+        } else {
+            int.parse::[u64](string.slice(revision, first, at)) ?=> |_| "invalid parent count"
+        }
+        if n == 0 {
+            continue
+        }
+        let steps = if op == b'~' {
+            n
+        } else {
+            1u64
+        }
+        for _ in 0u64 .. steps {
+            id = field(
+                obj.body,
+                "parent ",
+                if op == b'^' {
+                    n
+                } else {
+                    1u64
+                },
+            )?
+            obj = load(mut repo, id)?
+            if obj.kind != Commit {
+                return Error("invalid parent commit")
+            }
+        }
+    }
+    Ok((take id, field(obj.body, "tree ", 1)?))
+}
+
+pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
+    let mut config = option.unwrap_or(text(common, "config")?, "")
+    string.make_ascii_lower(mut config)
+    let mut width = 20u64
+    let mut at = 0u64
+    let mut extensions = false
+    while let Some((line, next)) = string.next_line(config, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.starts_with(row, "[") {
+            extensions = row == "[extensions]"
+        } else if extensions {
+            if let Some(
+                (key, value),
+            ) = string.split_once(row, "=") && string.trim_ascii(key) == "objectformat" {
+                width = match string.trim_ascii(value) {
+                    "sha256" => 32,
+                    "sha1" => 20,
+                    _ => return Error("unsupported Git object format"),
+                }
+            }
+        }
+    }
+    let format: object.Format = if width == 20 {
+        Sha1
+    } else {
+        Sha256
+    }
+    Ok(Repository(head, common, width, format, indexes: None))
+}
+
+pub fn format(repo: Repository) -> object.Format {
+    repo.format
+}
+
+pub fn read(mut repo: Repository, id: object.Id) -> Result[Object, String] waits {
+    if object.format(id) != repo.format {
+        return Error("wrong Git object format")
+    }
+    load(mut repo, object.hex(id))
+}
+
+pub type Revision: key + send {
+    id: object.Id,
+    tree: object.Id,
+}
+
+pub fn revision(mut repo: Repository, name: String) -> Result[Revision, String] waits {
+    let (commit_id, root) = commit(mut repo, name)?
+    let Some(take id) = object.parse(repo.format, commit_id) else {
+        return Error("invalid Git commit")
+    }
+    let Some(take tree) = object.parse(repo.format, root) else {
+        return Error("invalid Git tree")
+    }
+    Ok(Revision(id: take id, tree: take tree))
+}
+
+pub fn lookup(
+    mut repo: Repository,
+    root: object.Id,
+    path: object.Path,
+) -> Result[Option[tree.Entry], String] waits {
+    let raw = object.path_bytes(path)
+    let mut start = 0u64
+    let mut id = clone(root)
+    for _ in 0u64 .. 129 {
+        let obj = read(mut repo, id)?
+        if obj.kind != Tree {
+            return Error("invalid Git tree")
+        }
+        let end = option.unwrap_or(
+            std.list.find_byte(raw, start, list.len(raw), b'/'),
+            list.len(raw),
+        )
+        let name = list.slice(raw, start, end)
+        let rows = tree.decode(repo.format, obj.body) ?=> |_| "invalid Git tree"
+        let mut found = false
+        for take row in rows {
+            if row.name != name {
+                continue
+            }
+            if end == list.len(raw) {
+                return Ok(Some(take row))
+            }
+            if row.mode != Directory {
+                return Ok(None)
+            }
+            id = clone(row.id)
+            found = true
+            break
+        }
+        if !found {
+            return Ok(None)
+        }
+        start = end + 1
+    }
+    Error("Git tree nesting limit")
+}
+
+fn repository_at(
+    root: Dir,
+    path: String,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+) -> Result[Option[(Dir, Dir)], String] waits {
+    if let Ok(git) = host.open_dir(root, ".git") {
+        return Ok(Some((git, git)))
+    }
+    let mut raw = string.new()
+    match std.file.read_string_bounded(root, mut raw, ".git", 8192) {
+        Error(ReadError(Io(NotFound))) => return Ok(None),
+        Error(_) => return Error("cannot read .git"),
+        Ok(()) => (),
+    }
+    let Some(target) = string.strip_prefix(string.trim_ascii(raw), "gitdir: ") else {
+        return Error("invalid Git directory pointer")
+    }
+    let head_path = if string.starts_with(target, "/") {
+        clone(target)
+    } else {
+        "\(path)/\(target)"
+    }
+    let head = open_dir(head_path)?
+    let mut shared = string.new()
+    match std.file.read_string_bounded(head, mut shared, "commondir", 8192) {
+        Error(ReadError(Io(NotFound))) => Ok(Some((head, head))),
+        Error(_) => Error("cannot read Git common directory"),
+        Ok(()) => {
+            let name = string.trim_ascii(shared)
+            let common = if string.starts_with(name, "/") {
+                clone(name)
+            } else {
+                "\(head_path)/\(name)"
+            }
+            Ok(Some((head, open_dir(common)?)))
+        }
+    }
+}
+
+pub fn find(
+    d: Dir,
+    path: String,
+    open_dir: scoped fn(String) -> Result[Dir, String] waits,
+    current: scoped fn() -> Result[String, String] waits,
+) -> Result[(Repository, String), String] waits {
+    let mut relative = string.new()
+    let mut parent = clone(path)
+    loop {
+        let root = if parent == "." {
+            d
+        } else {
+            open_dir(parent)?
+        }
+        if let Some((head, common)) = repository_at(root, parent, open_dir)? {
+            return Ok((
+                open(head, common)?,
+                if string.is_empty(relative) {
+                    "."
+                } else {
+                    take relative
+                },
+            ))
+        }
+        if parent == "." {
+            parent = current()?
+        }
+        let name = clone(std.path.name(parent))
+        if string.is_empty(name) {
+            return Error("no enclosing Git repository")
+        }
+        relative = if string.is_empty(relative) {
+            take name
+        } else {
+            "\(name)/\(relative)"
+        }
+        let next = if let Some(prefix) = std.path.parent(parent) {
+            if string.is_empty(prefix) {
+                return Error("no enclosing Git repository")
+            }
+            clone(prefix)
+        } else {
+            "."
+        }
+        parent = take next
+    }
+}

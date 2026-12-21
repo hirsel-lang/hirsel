@@ -2,6 +2,7 @@ type Index {
     path: String,
     raw: Bytes,
     count: u64,
+    v1: bool,
 }
 
 fn be32(b: Bytes, offset: u64) -> u64 {
@@ -27,20 +28,106 @@ fn indexes(d: Dir, width: u64) -> Result[List[Index], String] waits {
         let mut raw: Bytes = []
         std.file.read_bounded(pack, mut raw, file.name, OBJECT_LIMIT)
             ?=> |_| "cannot read Git pack index"
-        if list.len(raw) < 1032 || be32(raw, 0) != 0xff744f63 || be32(raw, 4) != 2 {
-            return Error("unsupported Git pack index")
-        }
-        let count = be32(raw, 1028)
-        if 1032 + count * (width + 8) + width * 2 > list.len(raw) {
-            return Error("truncated Git pack index")
-        }
-        list.push(mut out, Index(path: "objects/pack/\(stem).pack", raw: take raw, count))
+        list.push(mut out, decode_index("objects/pack/\(stem).pack", take raw, width)?)
     }
     Ok(take out)
 }
 
+fn decode_index(path: String, take raw: Bytes, width: u64) -> Result[Index, String] {
+    let n = list.len(raw)
+    if n < 1024 + width * 2 {
+        return Error("truncated Git pack index")
+    }
+    let v1 = be32(raw, 0) != 0xff744f63
+    if !v1 && be32(raw, 4) != 2 {
+        return Error("unsupported Git pack index")
+    }
+    let start = if v1 {
+        0u64
+    } else {
+        8u64
+    }
+    let count = be32(raw, start + 1020)
+    let extra = if v1 {
+        4u64
+    } else {
+        8u64
+    }
+    let size = start + 1024 + count * (width + extra) + width * 2
+    if size > n || (v1 && n != size) || (n - size) % 8 != 0 {
+        return Error("invalid Git pack index size")
+    }
+    {
+        let content = list.slice(raw, 0, n - width)
+        let sum = if width == 20 {
+            std.sha1.hex(content)
+        } else {
+            std.sha256.hex(content)
+        }
+        if sum != std.hex.encode_slice(raw, n - width, n) {
+            return Error("wrong Git pack index checksum")
+        }
+    }
+    let index = Index(path: clone(path), raw: take raw, count, v1)
+    let mut at = 0u64
+    for fan in 0u64 .. 256 {
+        let next = be32(index.raw, start + fan * 4)
+        if next < at || next > count {
+            return Error("invalid Git pack fanout")
+        }
+        while at < next {
+            let name = index_offset(index, width, at)
+            if int.widen::[u8, u64](index.raw[name]) != fan {
+                return Error("invalid Git pack fanout")
+            }
+            if at > 0 {
+                let prior = index_offset(index, width, at - 1)
+                if order.compare(
+                    list.slice(index.raw, prior, prior + width),
+                    list.slice(index.raw, name, name + width),
+                )
+                    != Less {
+                    return Error("unsorted Git pack index")
+                }
+            }
+            at += 1
+        }
+    }
+    Ok(take index)
+}
+
+fn index_offset(idx: Index, width: u64, i: u64) -> u64 {
+    if idx.v1 {
+        1028 + (width + 4) * i
+    } else {
+        1032 + width * i
+    }
+}
+
+fn ensure_indexes(mut repo: Repository) -> Result[(), String] waits {
+    if option.is_none(repo.indexes) {
+        repo.indexes = Some(indexes(repo.common, repo.width)?)
+    }
+    Ok(())
+}
+
+fn locate(repo: Repository, id: String) -> Result[(String, u64), LoadFault] {
+    if let Some(available) = view repo.indexes {
+        for index in available {
+            let i = prefix_start(index, repo.width, id)
+            if i < index.count && index_name(index, repo.width, i) == id {
+                return Ok((
+                    clone(index.path),
+                    pack_position(index, repo.width, i) ?=> |why| Invalid(clone(why)),
+                ))
+            }
+        }
+    }
+    Error(Unavailable("missing Git object \(id)"))
+}
+
 fn index_name(idx: Index, width: u64, i: u64) -> String {
-    let at = 1032 + width * i
+    let at = index_offset(idx, width, i)
     std.hex.encode_slice(idx.raw, at, at + width)
 }
 
@@ -59,6 +146,9 @@ fn prefix_start(idx: Index, width: u64, name: String) -> u64 {
 }
 
 fn pack_position(idx: Index, width: u64, i: u64) -> Result[u64, String] {
+    if idx.v1 {
+        return Ok(be32(idx.raw, index_offset(idx, width, i) - 4))
+    }
     let offsets = 1032 + idx.count * (width + 4)
     let offset = be32(idx.raw, offsets + i * 4)
     if offset < 2147483648 {
@@ -71,7 +161,7 @@ fn pack_position(idx: Index, width: u64, i: u64) -> Result[u64, String] {
     Ok(list.word_be(idx.raw, at))
 }
 
-type Base = Full(String) | Back(u64) | ById(String)
+type Base = Full(object.Kind) | Back(u64) | ById(String)
 
 fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), String] {
     if list.is_empty(b) {
@@ -93,10 +183,10 @@ fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), Strin
         return Error("Git record too large")
     }
     let base = match kind {
-        1 => Full("commit"),
-        2 => Full("tree"),
-        3 => Full("blob"),
-        4 => Full("tag"),
+        1 => Full(Commit),
+        2 => Full(Tree),
+        3 => Full(Blob),
+        4 => Full(Tag),
         6 => {
             let mut distance = 0u64
             loop {
@@ -162,31 +252,37 @@ fn read_record(mut file: HostFile, pos: u64, width: u64) -> Result[(Base, Bytes)
 }
 
 fn packed_object(
-    repo: Repository,
-    idx: Index,
+    mut repo: Repository,
+    path: String,
     pos: u64,
     depth: u64,
-) -> Result[Object, String] waits {
+) -> Result[Object, LoadFault] waits {
     if depth > 128 {
-        return Error("Git delta chain too deep")
+        return Error(Invalid("Git delta chain too deep"))
     }
-    let mut file = host.open(repo.common, clone(idx.path), Read) ?=> |_| "cannot open Git pack"
+    let mut file = match host.open(repo.common, clone(path), Read) {
+        Ok(take handle) => take handle,
+        Error(NotFound) => return Error(Unavailable("Git pack disappeared")),
+        Error(_) => return Error(Invalid("cannot open Git pack")),
+    }
     let read = read_record(mut file, pos, repo.width)
     let _ = host.close(take file)
-    let (base, take data) = take read?
+    let (base, take data) = take read ?=> |why| Invalid(clone(why))
     let source = match base {
         Full(kind) => return Ok(Object(kind: clone(kind), body: take data)),
-        Back(offset) => packed_object(repo, idx, offset, depth + 1)?,
-        ById(id) => object(repo, id, depth + 1)?,
+        Back(offset) => packed_object(mut repo, path, offset, depth + 1)?,
+        ById(id) => load_once(mut repo, id, depth + 1)?,
     }
-    let body = git.delta.apply(source.body, data, OBJECT_LIMIT)
-        ?=> |why| match why {
-            Size => "invalid Git delta size",
-            Base => "wrong Git delta base",
-            Insertion => "invalid Git delta insertion",
-            Truncated => "truncated Git delta",
-            Copy => "invalid Git delta copy",
-            Short => "short Git delta",
-        }
+    let body = delta.apply(source.body, data, OBJECT_LIMIT)
+        ?=> |why| Invalid(
+            match why {
+                Size => "invalid Git delta size",
+                Base => "wrong Git delta base",
+                Insertion => "invalid Git delta insertion",
+                Truncated => "truncated Git delta",
+                Copy => "invalid Git delta copy",
+                Short => "short Git delta",
+            },
+        )
     Ok(Object(kind: clone(source.kind), body: take body))
 }
