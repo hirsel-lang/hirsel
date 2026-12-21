@@ -2940,7 +2940,22 @@
     cause 2, 0x6d6954664f74754f, 9    # OutOfTime
     cause 3, 0x73646e756f42, 6        # Bounds
     cause 4, 0x706172776e55, 6        # Unwrap
-    cause 5, 0x6c696146, 4            # Fail
+    cmp edx, 5
+    jne .Lnot_fail
+    mov eax, 0x3ff000
+    mov rax, [rax+2240]               # native.FAIL_TEXT
+    test rax, rax
+    je .Lplain_fail
+    mov rsi, [rax]
+    mov rdx, [rax+8]
+    mov edi, 2
+    jmp .Lcause_write
+.Lplain_fail:
+    mov eax, 0x6c696146               # Fail
+    mov [rsp], rax
+    mov edx, 4
+    jmp .Lcause_name
+.Lnot_fail:
     cmp edx, 6
     jne .Lother_cause
     # Fail("assert"). Only the uncaught continuation reads the suffix,

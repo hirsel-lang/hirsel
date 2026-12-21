@@ -182,10 +182,16 @@
     lsr x21, x1, #8
     and x10, x1, #255
     mov x22, #0
-    cmp x10, #6
+    load_state x12
+    cmp x10, #5
+    b.ne 2f
+    ldr x13, [x12, #2240]           // native.FAIL_TEXT
+    cbz x13, .Lcause
+    ldp x23, x24, [x13]
+    b .Lreport
+2:  cmp x10, #6
     b.ne .Lcause
-    load_state x22
-    add x22, x22, #2048             // native.ASSERTION
+    add x22, x12, #2048             // native.ASSERTION
 .Lcause:
     adr x23, .Lcauses
 1:  ldrb w24, [x23], #1
