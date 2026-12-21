@@ -35,17 +35,147 @@ pub fn remote_exact_key(
 
 pub type RemoteAction[T] = RestoreRemote(String, Bytes) | SendRemote(T)
 
+fn cached_executable(
+    target: String,
+    take found: Option[(Bytes, String)],
+) -> Result[Option[Bytes], String] {
+    if let Some((take image, _)) = take found {
+        if !executable_header(target, image) {
+            return Error("invalid cached remote executable")
+        }
+        return Ok(Some(take image))
+    }
+    Ok(None)
+}
+
 pub fn remote_prepare[T](
     target: String,
     output: String,
     take found: Option[(Bytes, String)],
     prepare: scoped fn() -> Result[T, String],
 ) -> Result[RemoteAction[T], String] {
-    if let Some((take image, _)) = take found {
-        if !executable_header(target, image) {
-            return Error("invalid cached remote executable")
-        }
+    if let Some(take image) = cached_executable(target, take found)? {
         return Ok(RestoreRemote(clone(output), take image))
     }
     Ok(SendRemote(prepare()?))
+}
+
+// The lookup helper receives only the compiler, effective plan, captured action
+// and transfer ceiling. It scopes the action to the authorized Depot and signer.
+pub type ReleaseQuery = (Bytes, Bytes, Bytes, u64)
+
+pub fn release_query(
+    commands: List[table.Command],
+    request: parse.Request,
+    build: PackageBuild,
+    member: String,
+    capture: Bytes,
+    standard: Bytes,
+    limit: u64,
+    eligible: scoped fn(Bytes, String, Bytes, bool, bool) -> Result[bool, String],
+) -> Result[Option[ReleaseQuery], String] {
+    let plan = view build.native
+    if commands[request.command].name != "build"
+        || !list.is_empty(request.arguments)
+        || !plan.release
+        || plan.from_recipe
+        || plan.emit_evidence
+        || plan.triple != "x86_64-unknown-linux-gnu"
+        || plan.abi != "sysv-amd64"
+        || plan.engine != "direct"
+        || plan.linker != "direct"
+        || plan.runtime_path != None
+        || plan.runtime != "checked-reach" && plan.runtime != "freestanding"
+        || plan.workers != None
+        || build.instance_limit != None
+        || build.n_place != None
+        || build.charge_report != None
+        || build.inputs != None
+        || build.libraries != None
+        || build.report.phases
+        || build.report.frames
+        || string.is_empty(plan.build_request)
+        || list.is_empty(capture)
+        || limit == 0 {
+        return Ok(None)
+    }
+    let mut compiler: Bytes = []
+    let mut pins: List[String] = []
+    for (name, value) in plan.tools {
+        let Ok(take pin) = std.hex.decode_string(value) else {
+            return Ok(None)
+        }
+        if list.len(pin) != 32 || list.contains(pins, name) {
+            return Ok(None)
+        }
+        list.push(mut pins, clone(name))
+        if name == "driver" {
+            compiler = take pin
+        }
+    }
+    for required in ["driver", "std@1", "shell", "tasks-shell", "descriptor"] {
+        if !list.contains(pins, required) {
+            return Ok(None)
+        }
+    }
+    let mut key = b"hirsel.release.executable.v1"
+    let effective: std.codec.Codec[(Option[String], List[String], Option[u64])] = std.codec.of()
+    std.codec.encode(
+        effective,
+        mut key,
+        (clone(build.entry), clone(build.grants), build.root_limit),
+    )
+        ?=> |_| "cannot bind release options"
+    put_str(mut key, member)
+    list.put_word_le(mut key, plan.page)
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "-o" || flag == "--package-store" || flag == "--json" || flag == "--store" {
+            continue
+        }
+        if !list.contains(
+            ["--release", "--target", "--backend", "--locked", "--entry", "--grant", "--set"],
+            flag,
+        ) {
+            return Ok(None)
+        }
+        put_build_option(mut key, flag, opt.value)
+    }
+    for g in build.grants {
+        if !list.contains(["Clock", "Random", "Stdin", "Stdout", "Stderr", "Args", "Tasks"], g) {
+            return Ok(None)
+        }
+    }
+    if !eligible(capture, member, standard, build.entry != None, !list.is_empty(build.grants))? {
+        return Ok(None)
+    }
+    let std_hash = remote_digest(standard)
+    for (name, value) in plan.tools {
+        if !list.is_empty(standard) && name == "std@1" && value != std.hex.encode(std_hash) {
+            return Ok(None)
+        }
+    }
+    list.append(mut key, remote_digest(capture))
+    list.append(mut key, std_hash)
+    let native = remote_digest(string.as_bytes(native_identity(plan)))
+    Ok(Some((take compiler, take native, remote_digest(key), limit)))
+}
+
+pub fn prepare_release[T](
+    build: PackageBuild,
+    take local: Option[(Bytes, String)],
+    query: scoped fn() -> Result[Option[ReleaseQuery], String],
+    depot: scoped fn(ReleaseQuery, String) -> Result[Option[T], String] waits,
+    save_exe: scoped fn(String, Bytes) -> Result[T, String] waits,
+    prepare: scoped fn() -> Result[T, String] waits,
+) -> Result[T, String] waits {
+    if let Some(take image) = cached_executable(build.native.triple, take local)? {
+        return save_exe(build.output, image)
+    }
+    if let Some(key) = query()? {
+        if let Some(take restored) = depot(key, build.output)? {
+            return Ok(take restored)
+        }
+    }
+    prepare()
 }

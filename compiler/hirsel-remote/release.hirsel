@@ -1,0 +1,307 @@
+pub type ReleaseTrust {
+    origin: String,
+    builder: attempts.Worker,
+    policy: Bytes,
+    audience: Bytes,
+}
+
+pub opaque type ReleaseAction {
+    signer: Bytes,
+    origin: String,
+    name: Bytes,
+    limit: u64,
+    audience: Bytes,
+}
+
+fn digest(raw: Bytes) -> Bytes {
+    let h = std.sha256.hash(raw)
+    clone(bytebuf.view_inline(h, 0, 32))
+}
+
+pub fn release_action(
+    trust: ReleaseTrust,
+    query: (Bytes, Bytes, Bytes, u64),
+) -> Result[ReleaseAction, String] {
+    let (compiler, plan, inputs, limit) = view query
+    let w = view trust.builder
+    if w.role != attempts.Build
+        || w.target != "x86_64-unknown-linux-gnu"
+        || !string.starts_with(trust.origin, "https://")
+        || string.byte_len(trust.origin) <= 8
+        || list.len(trust.policy) != 32
+        || list.len(trust.audience) != 32
+        || !wire.hex(w.identity, 64)
+        || !wire.hex(w.compiler, 64)
+        || w.compiler != std.hex.encode(compiler)
+        || list.len(plan) != 32
+        || list.len(inputs) != 32
+        || limit == 0
+        || limit > MAX_RECORD {
+        return Error("incompatible release authority or build plan")
+    }
+    let signer = std.hex.decode_string(w.identity) ?=> |_| "invalid release signer"
+    if ed25519.weak_point(signer) {
+        return Error("invalid release signer")
+    }
+    let mut scoped_key = b"hirsel.depot.release.v1/x86_64-unknown-linux-gnu/executable/no-evidence"
+    list.append(mut scoped_key, digest(string.as_bytes(trust.origin)))
+    list.append(mut scoped_key, signer)
+    list.append(mut scoped_key, trust.policy)
+    list.append(mut scoped_key, trust.audience)
+    list.append(mut scoped_key, compiler)
+    list.append(mut scoped_key, plan)
+    list.append(mut scoped_key, inputs)
+    list.put_word_le(mut scoped_key, limit)
+    Ok(ReleaseAction(
+        signer: take signer,
+        origin: clone(trust.origin),
+        name: digest(scoped_key),
+        limit,
+        audience: clone(trust.audience),
+    ))
+}
+
+type ObjectRef {
+    size: u64,
+    hash: Bytes,
+}
+
+pub opaque type Release {
+    action: Bytes,
+    image: Bytes,
+    checkpoint: Option[ObjectRef],
+}
+
+fn object_ref(data: Bytes, at: u64, limit: u64) -> Result[Option[ObjectRef], String] {
+    let size: u64 = list.word_le(data, at)
+    let hash = list.slice(data, at + 8, at + 40)
+    if size == 0 {
+        for byte in hash {
+            if byte != 0 {
+                return Error("invalid absent release object")
+            }
+        }
+        return Ok(None)
+    }
+    if size > limit {
+        return Error("release object exceeds transfer limit")
+    }
+    Ok(Some(ObjectRef(size, hash: clone(hash))))
+}
+
+fn object_name(action: ReleaseAction, kind: u8, hash: Bytes) -> Bytes {
+    let mut raw = b"hirsel.depot.release.object.v1"
+    list.append(mut raw, action.name)
+    list.push(mut raw, kind)
+    list.append(mut raw, hash)
+    digest(raw)
+}
+
+fn read_object(
+    action: ReleaseAction,
+    kind: u8,
+    object: ObjectRef,
+    read: scoped fn(Bytes, u64) -> Result[Option[depot.pack_index.Record], String] waits,
+) -> Result[Option[Bytes], String] waits {
+    let name = object_name(action, kind, object.hash)
+    let Some(take record) = read(name, object.size)? else {
+        return Ok(None)
+    }
+    if list.len(record.payload) != object.size
+        || !depot.pack_index.verify_record(record, name, action.signer)
+        || digest(record.payload) != object.hash {
+        return Error("invalid release object")
+    }
+    let depot.pack_index.Record(payload: take payload, ..) = take record
+    Ok(Some(take payload))
+}
+
+// ET_DYN alone also admits a shared library. Require a file-backed entry in
+// an executable load segment, and check every load span before publication.
+fn linux_executable(image: Bytes) -> bool {
+    let n = list.len(image)
+    if n < 64
+        || list.slice(image, 0, 7) != b"\x7fELF\x02\x01\x01"
+        || list.word_le::[u16](image, 16) != 3
+        || list.word_le::[u16](image, 18) != 62
+        || list.word_le::[u32](image, 20) != 1
+        || list.word_le::[u16](image, 52) != 64
+        || list.word_le::[u16](image, 54) != 56 {
+        return false
+    }
+    let entry: u64 = list.word_le(image, 24)
+    let table: u64 = list.word_le(image, 32)
+    let count: u64 = int.widen(list.word_le::[u16](image, 56))
+    if entry == 0 || table < 64 || table > n || count > (n - table) / 56 {
+        return false
+    }
+    let mut mapped = false
+    for i in 0u64 .. count {
+        let p = table + 56 * i
+        if list.word_le::[u32](image, p) != 1 {
+            continue
+        }
+        let offset: u64 = list.word_le(image, p + 8)
+        let base: u64 = list.word_le(image, p + 16)
+        let size: u64 = list.word_le(image, p + 32)
+        let memory: u64 = list.word_le(image, p + 40)
+        if offset > n || size > n - offset || size > memory || memory > int.U64_MAX - base {
+            return false
+        }
+        if list.word_le::[u32](image, p + 4) & 1 != 0 && entry >= base && entry - base < size {
+            mapped = true
+        }
+    }
+    mapped
+}
+
+// HIRREL v1 binds one Linux executable and an optional private page index.
+// The action commits to the target, pins, authority and absence of evidence.
+pub fn read_release(
+    action: ReleaseAction,
+    read: scoped fn(Bytes, u64) -> Result[Option[depot.pack_index.Record], String] waits,
+) -> Result[Option[Release], String] waits {
+    let Some(record) = read(action.name, 120)? else {
+        return Ok(None)
+    }
+    let raw = view record.payload
+    if list.len(raw) != 120
+        || !depot.pack_index.verify_record(record, action.name, action.signer)
+        || list.slice(raw, 0, 8) != b"HIRREL\x01\x01"
+        || list.slice(raw, 8, 40) != action.name {
+        return Error("invalid signed release manifest")
+    }
+    let Some(binary) = object_ref(raw, 40, action.limit)? else {
+        return Error("release has no executable")
+    }
+    let checkpoint = object_ref(raw, 80, order.min(88u64, action.limit))?
+    let Some(take image) = read_object(action, 0, binary, read)? else {
+        return Error("missing release executable")
+    }
+    if !linux_executable(image) {
+        return Error("invalid release executable")
+    }
+    Ok(Some(Release(action: clone(action.name), image: take image, checkpoint: take checkpoint)))
+}
+
+pub fn lookup_release(
+    s: client.Session,
+    action: ReleaseAction,
+) -> Result[Option[Release], String] waits {
+    if action.origin != "https://\(s.peer.authority)" {
+        return Error("unexpected release origin")
+    }
+    read_release(
+        action,
+        scoped fn(name: Bytes, size: u64) -> Result[Option[depot.pack_index.Record], String] waits {
+            client.lookup_record(s, action.signer, std.hex.encode(name), name, size)
+        },
+    )
+}
+
+pub type Page = Dependencies | LinkState
+
+pub opaque type PageIndex {
+    action: Bytes,
+    dependencies: Option[ObjectRef],
+    link: Option[ObjectRef],
+}
+
+pub fn page_index(
+    action: ReleaseAction,
+    release: Release,
+    source_access: scoped fn() -> Result[Option[Bytes], String] waits,
+    read_private: scoped fn(Bytes, u64) -> Result[Option[depot.pack_index.Record], String] waits,
+) -> Result[Option[PageIndex], String] waits {
+    if action.name != release.action || source_access()? != Some(clone(action.audience)) {
+        return Error("source access required")
+    }
+    let Some(index) = view release.checkpoint else {
+        return Ok(None)
+    }
+    let Some(data) = read_object(action, 1, index, read_private)? else {
+        return Ok(None)
+    }
+    if list.len(data) != 88 || list.slice(data, 0, 8) != b"HIRPAGE\x01" {
+        return Error("invalid release page index")
+    }
+    Ok(Some(PageIndex(
+        action: clone(action.name),
+        dependencies: object_ref(data, 8, action.limit)?,
+        link: object_ref(data, 48, action.limit)?,
+    )))
+}
+
+pub fn read_page(
+    action: ReleaseAction,
+    index: PageIndex,
+    page: Page,
+    source_access: scoped fn() -> Result[Option[Bytes], String] waits,
+    read_private: scoped fn(Bytes, u64) -> Result[Option[depot.pack_index.Record], String] waits,
+) -> Result[Option[Bytes], String] waits {
+    if action.name != index.action || source_access()? != Some(clone(action.audience)) {
+        return Error("source access required")
+    }
+    match page {
+        Dependencies => {
+            let Some(dep) = view index.dependencies else {
+                return Ok(None)
+            }
+            read_object(action, 2, dep, read_private)
+        },
+        LinkState => {
+            let Some(link) = view index.link else {
+                return Ok(None)
+            }
+            read_object(action, 3, link, read_private)
+        },
+    }
+}
+
+pub opaque type ReleaseFlight {
+    action: Bytes,
+    waiting: Map[u64, String],
+    next: u64,
+}
+
+pub fn start_release(action: ReleaseAction, destination: String) -> ReleaseFlight {
+    let mut waiting: Map[u64, String] = map.new()
+    map.insert(mut waiting, 0, clone(destination))
+    ReleaseFlight(action: clone(action.name), waiting: take waiting, next: 1)
+}
+
+pub fn join_release(
+    mut flight: ReleaseFlight,
+    current: ReleaseAction,
+    destination: String,
+) -> Result[u64, String] {
+    if flight.action != current.name || map.is_empty(flight.waiting) {
+        return Error("incompatible release flight")
+    }
+    let id = flight.next
+    flight.next += 1
+    map.insert(mut flight.waiting, id, clone(destination))
+    Ok(id)
+}
+
+pub fn cancel_release(mut flight: ReleaseFlight, id: u64, stop: scoped fn() -> () waits) waits {
+    if let Some(_) = map.remove(mut flight.waiting, id) && map.is_empty(flight.waiting) {
+        stop()
+    }
+}
+
+pub fn install_release(
+    mut flight: ReleaseFlight,
+    id: u64,
+    current: ReleaseAction,
+    release: Release,
+    save_exe: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    if flight.action != current.name || release.action != current.name {
+        return Error("release authority changed")
+    }
+    let Some(destination) = map.remove(mut flight.waiting, id) else {
+        return Error("inactive release waiter")
+    }
+    save_exe(destination, release.image)
+}
