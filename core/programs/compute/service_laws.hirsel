@@ -1,0 +1,180 @@
+fn reviewed() -> Review {
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let d = session.Descriptor(
+        action: clone(hash),
+        caller: "caller",
+        principal: "owner",
+        attempt: "1",
+        role: Build,
+        compiler: "release",
+        kit: clone(hash),
+        target: "linux",
+        identity: "builder",
+        profile: "isolated",
+        grants: [],
+        trust: "signed",
+        audience: "cluster",
+        options: [1],
+        source: hash,
+        isolation: "approved",
+        input_bytes: 4096,
+        output_bytes: 8192,
+        retry: Effectful,
+    )
+    let policy = dispatcher.ReleasePolicy(
+        no_grants: true,
+        deterministic: true,
+        tolerates_duplicates: true,
+        sinks_deduplicate: false,
+        single_handle: true,
+        has_net: false,
+    )
+    Review(
+        expected: take d,
+        caller: "caller",
+        principal: "owner",
+        attempt: protocol.Attempt(caller: 1, principal: 2, session: 3, seq: 1, digest: (1, 2)),
+        policy,
+        class_id: 0,
+        deadline: 100,
+        pin: session.Pin(
+            worker: "node",
+            run: "7",
+            generation: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        ),
+        host: 2,
+        run: 7,
+        desk: 0,
+    )
+}
+
+fn running() -> Worker {
+    let mut pool = fleet_resources.vector.zero()
+    pool.starts = 1
+    pool.metadata_bytes = 4096
+    let cfg: worker.Config[
+        u64,
+    ] = worker.Config(
+        host: 2,
+        pool,
+        classes: [
+            worker.Class(shard: 0, cost: pool, warm_cost: fleet_resources.vector.zero(), window: 1),
+        ],
+        owners: [worker.DeskOwner(member: 0, session: 5)],
+        escrows: [worker.Escrow(principal: 2, rights: 1, epoch: 1, installed_transfer: None)],
+        max_sessions: 1,
+        max_attempts: 1,
+    )
+    let w: Worker = worker.init(take cfg, 7)
+    let (a, _) = worker.step(take w, LauncherFenced(7, 1))
+    let (b, _) = worker.step(take a, CustodyEmpty(7, 1))
+    let (c, _) = worker.step(take b, OpenSession(7, worker.Session(caller: 1, principal: 2, id: 3)))
+    take c
+}
+
+@test
+fn pinned_attempt_rejects_changed_inputs_and_recovers_one_receipt() -> Result[(), ()] {
+    let r = reviewed()
+    let mut w = running()
+    let mut changed = clone(r.expected)
+    changed.options = [2]
+    let Error(DigestConflict) = mint(mut w, r, changed, 0, 10) else {
+        fail("foreign options")
+    }
+    assert(w.last_credit == 0)
+    let stale = result.unwrap(mint(mut w, r, r.expected, 1, 10))
+    let (mut again, _) = expire(take w, stale, 11)
+    assert(again.available == again.config.pool)
+    let denied = result.unwrap(mint(mut again, r, r.expected, 12, 10))
+    let (mut restored, actions) = redeem(take again, denied, changed, denied.offer.credit, 13)
+    let Redeemed(Refused(Denied)) = actions[list.len(actions) - 1] else {
+        fail("accepted changed declaration")
+    }
+    assert(restored.available == restored.config.pool)
+    let lease = result.unwrap(mint(mut restored, r, r.expected, 14, 10))
+    let c = lease.offer.credit
+    let (fresh, _) = expire(take restored, stale, 15)
+    assert(fresh.available.starts == 0 && c.serial > denied.offer.credit.serial)
+    let initial = result.unwrap(begin(r, r.expected, 14))
+    let (pending, message) = pin(take initial, c, 15)
+    let Some(Reserve(d, credit)) = view message else {
+        fail("no pin")
+    }
+    let (busy, launch) = redeem(take fresh, lease, d, credit, 16)
+    let Launch(checkout, true) = launch[1] else {
+        fail("expected inert launch")
+    }
+    let (started, _) = worker.step(take busy, Started(checkout))
+    assert(worker.occupied(started) == 1)
+    let (mut placed, event) = confirm(take pending, checkout, 17)
+    let Placed(_) = event else {
+        fail("unconfirmed")
+    }
+    let Rejected(Denied) = published(mut placed, checkout, false, [42]) else {
+        fail("unverified receipt")
+    }
+    let Terminal(_) = published(mut placed, checkout, true, [42]) else {
+        fail("lost receipt")
+    }
+    let query: session.Request = Status("caller", "owner", "1")
+    let Rejected(Denied) = status(mut placed, "other", "owner", query) else {
+        fail("foreign lookup")
+    }
+    let Terminal(receipt) = status(mut placed, "caller", "owner", query) else {
+        fail("missing status")
+    }
+    assert(receipt == [42])
+    let Rejected(Denied) = status(mut placed, "caller", "owner", query) else {
+        fail("unbounded lookup")
+    }
+    let (free, _) = worker.step(take started, Retire(checkout))
+    assert(free.available == free.config.pool)
+    Ok(())
+}
+
+@test
+fn host_sample_can_only_reduce_a_disjoint_compute_grant() -> Result[(), ()] {
+    let r = reviewed()
+    let mut w = running()
+    let empty = fleet_resources.vector.zero()
+    let mut pools = fleet_resources.vector.Pools(
+        infrastructure: empty,
+        recovery: empty,
+        place: w.config.pool,
+        compute: w.config.pool,
+    )
+    assert(option.is_none(budget(w, w.config.pool, pools, 1, 10)))
+    pools.place = empty
+    let mut b = option.unwrap(budget(w, w.config.pool, pools, 1, 10))
+    let mut s = Observation(
+        host: 2,
+        run: 7,
+        revision: 1,
+        sequence: 1,
+        free: w.config.pool,
+        safety: empty,
+        promised: empty,
+        cordoned: false,
+        hard_pressure: false,
+    )
+    s.promised.starts = 1
+    assert(observe(mut b, w, s, 1))
+    let Error(Capacity) = reserve(mut b, mut w, r, r.expected, 1, 5) else {
+        fail("ignored earlier promises")
+    }
+    s.promised = empty
+    assert(!observe(mut b, w, s, 2))
+    s.sequence = 2
+    assert(observe(mut b, w, s, 2))
+    assert(!eligible(b, w, 1) && !eligible(b, w, 12))
+    let l = result.unwrap(reserve(mut b, mut w, r, r.expected, 3, 5))
+    let (mut free, _) = expire(take w, l, 8)
+    let Error(Capacity) = reserve(mut b, mut free, r, r.expected, 9, 5) else {
+        fail("reused old observation")
+    }
+    s.sequence = 3
+    s.cordoned = true
+    assert(observe(mut b, free, s, 9) && !eligible(b, free, 9))
+    assert(free.last_credit == 1 && free.available == free.config.pool)
+    Ok(())
+}

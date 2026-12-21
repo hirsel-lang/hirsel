@@ -1,0 +1,442 @@
+/// Local review and peer identity are supplied by the authenticated host.
+/// Neither the class price nor the principal's escrow index comes off the stream.
+pub type Review {
+    expected: session.Descriptor,
+    caller: String,
+    principal: String,
+    attempt: protocol.Attempt,
+    policy: dispatcher.ReleasePolicy,
+    class_id: u64,
+    deadline: u64,
+    pin: session.Pin,
+    host: u64,
+    run: u64,
+    desk: u64
+}
+
+pub type Credit = protocol.Credit[u64, u64]
+
+pub type Checkout = protocol.Checkout[u64, u64]
+
+pub type Worker = worker.State[u64, u64]
+
+pub type Desk = desk.State[u64, u64]
+
+pub type Dispatch = dispatcher.State[u64, u64, u64]
+
+pub type Message: codec + send =
+    Seek(session.Descriptor)
+    | Offered(protocol.Offer[u64, u64])
+    | Return(Credit)
+    | Demand(session.Descriptor)
+    | Assigned(Credit)
+    | Reserve(session.Descriptor, Credit)
+    | Confirm(Checkout)
+    | Refusal(protocol.Refusal)
+
+pub opaque type Lease {
+    review: Review,
+    offer: protocol.Offer[u64, u64],
+    expires: u64
+}
+
+pub opaque type Reservation {
+    review: Review,
+    dispatch: Dispatch,
+    credit: Option[Credit],
+    confirmed: bool,
+    closed: bool,
+    recovery_used: bool,
+    outcome: Option[session.Event]
+}
+
+fn verify(review: Review, d: session.Descriptor, now: u64) -> Result[(), protocol.Refusal] {
+    if now >= review.deadline
+        || !session.digest(review.pin.generation)
+        || string.is_empty(review.pin.worker)
+        || string.is_empty(review.pin.run) {
+        return Error(Denied)
+    }
+    session.authorize(
+        Declare(clone(d)),
+        review.expected,
+        review.caller,
+        review.principal,
+        review.policy,
+    )
+}
+
+pub fn begin(
+    review: Review,
+    d: session.Descriptor,
+    now: u64,
+) -> Result[Reservation, protocol.Refusal] {
+    verify(review, d, now)?
+    let dispatch: Dispatch = dispatcher.init(
+        review.desk,
+        review.class_id,
+        review.attempt,
+        review.policy,
+        false,
+    )
+    let (active, actions) = dispatcher.step(take dispatch, Begin)
+    let Find(_, 1, _, _, _) = actions[0] else {
+        return Error(Capacity)
+    }
+    Ok(Reservation(
+        review: clone(review),
+        dispatch: take active,
+        credit: None,
+        confirmed: false,
+        closed: false,
+        recovery_used: false,
+        outcome: None,
+    ))
+}
+
+/// One authenticated demand drives one mint. The caller schedules expire at
+/// the returned deadline, including when a peer never reads its offer.
+fn mint(
+    mut state: Worker,
+    review: Review,
+    d: session.Descriptor,
+    now: u64,
+    ttl: u64,
+) -> Result[Lease, protocol.Refusal] {
+    verify(review, d, now)?
+    if ttl == 0
+        || state.config.host != review.host
+        || state.run != review.run
+        || review.class_id >= list.len(state.config.classes) {
+        return Error(Denied)
+    }
+    let profile = state.config.classes[review.class_id]
+    if state.owners[profile.shard].desk.member != review.desk {
+        return Error(Denied)
+    }
+    let out = worker.request(mut state, review.class_id, review.attempt.principal)?
+    for action in out {
+        if let Offer(_, offer) = action {
+            return Ok(Lease(
+                review: clone(review),
+                offer: protocol.Offer(
+                    credit: offer.credit,
+                    class_id: offer.class_id,
+                    principals: [review.attempt.principal],
+                ),
+                expires: order.min(review.deadline, int.saturating_add(now, ttl)),
+            ))
+        }
+    }
+    Error(Capacity)
+}
+
+pub fn expire(
+    take state: Worker,
+    lease: Lease,
+    now: u64,
+) -> (Worker, List[worker.Action[u64, u64]]) {
+    if now < lease.expires {
+        return (take state, [])
+    }
+    worker.step(take state, OfferExpired(lease.offer.credit))
+}
+
+pub fn demand(
+    take state: Desk,
+    review: Review,
+    d: session.Descriptor,
+    connection: u64,
+    now: u64,
+) -> (Desk, List[desk.Action[u64, u64]]) {
+    if let Error(why) = verify(review, d, now) {
+        return (take state, [Refused(why)])
+    }
+    let ask = desk.Ask(
+        connection,
+        class_id: review.class_id,
+        principal: review.attempt.principal,
+        version: review.attempt.seq,
+        count: 1,
+    )
+    desk.step(take state, Demand(ask))
+}
+
+pub fn pin(take state: Reservation, credit: Credit, now: u64) -> (Reservation, Option[Message]) {
+    let mut s = take state
+    if s.closed
+        || s.credit != None
+        || now >= s.review.deadline
+        || credit.host != s.review.host
+        || credit.run != s.review.run {
+        return (take s, None)
+    }
+    let (next, actions) = dispatcher.step(take s.dispatch, Placed(1, credit))
+    s.dispatch = take next
+    if list.is_empty(actions) {
+        return (take s, None)
+    }
+    let Send(1, target, attempt, _) = actions[0] else {
+        return (take s, None)
+    }
+    if target != credit || attempt != s.review.attempt {
+        return (take s, None)
+    }
+    s.credit = Some(credit)
+    let message: Message = Reserve(clone(s.review.expected), credit)
+    (take s, Some(take message))
+}
+
+pub fn redeem(
+    take state: Worker,
+    lease: Lease,
+    d: session.Descriptor,
+    credit: Credit,
+    now: u64,
+) -> (Worker, List[worker.Action[u64, u64]]) {
+    let review = view lease.review
+    if credit != lease.offer.credit
+        || credit.host != review.host
+        || credit.run != review.run
+        || lease.offer.class_id != review.class_id {
+        return (take state, [Redeemed(Refused(Denied))])
+    }
+    if now >= lease.expires {
+        let (next, mut out) = expire(take state, lease, now)
+        list.push(mut out, Redeemed(Refused(UnknownCredit)))
+        return (take next, take out)
+    }
+    let allowed = result.is_ok(verify(review, d, now))
+    worker.step(
+        take state,
+        Redeem(credit, review.attempt, review.expected.retry, Authenticated(allowed)),
+    )
+}
+
+pub fn confirm(
+    take state: Reservation,
+    checkout: Checkout,
+    now: u64,
+) -> (Reservation, session.Event) {
+    let mut s = take state
+    if s.closed
+        || s.confirmed
+        || now >= s.review.deadline
+        || s.credit != Some(checkout.credit)
+        || checkout.principal != s.review.attempt.principal
+        || checkout.generation != checkout.credit.serial {
+        return (take s, Rejected(Denied))
+    }
+    let (
+        next,
+        actions,
+    ) = dispatcher.step(
+        take s.dispatch,
+        WorkerReply(1, Answer(Admitted(checkout, s.review.expected.retry))),
+    )
+    s.dispatch = take next
+    if !list.is_empty(actions) {
+        if let Finish(Created(_)) = actions[0] {
+            s.confirmed = true
+            let placed: session.Event = Placed(clone(s.review.pin))
+            return (take s, take placed)
+        }
+    }
+    s.closed = true
+    (take s, Undecided)
+}
+
+pub fn status(
+    mut state: Reservation,
+    caller_peer: String,
+    owner: String,
+    request: session.Request,
+) -> session.Event {
+    let Status(caller, principal, id) = view request else {
+        return Rejected(Denied)
+    }
+    let review = view state.review
+    if state.recovery_used
+        || caller_peer != review.caller
+        || owner != review.principal
+        || caller != review.caller
+        || principal != review.principal
+        || id != review.expected.attempt {
+        return Rejected(Denied)
+    }
+    state.recovery_used = true
+    state.closed = true
+    if let Some(result) = view state.outcome {
+        return clone(result)
+    }
+    Undecided
+}
+
+pub fn offered(lease: Lease) -> protocol.Offer[u64, u64] {
+    clone(lease.offer)
+}
+
+pub fn expires(lease: Lease) -> u64 noalloc {
+    lease.expires
+}
+
+/// Only the host's verified publisher receipt can complete a pinned exchange.
+/// The signed envelope is forwarded intact for independent client verification.
+pub fn published(
+    mut state: Reservation,
+    checkout: Checkout,
+    verified: bool,
+    take receipt: Bytes,
+) -> session.Event {
+    if !verified
+        || !state.confirmed
+        || state.closed
+        || state.credit != Some(checkout.credit)
+        || checkout.principal != state.review.attempt.principal
+        || checkout.generation != checkout.credit.serial
+        || list.is_empty(receipt) {
+        return Rejected(Denied)
+    }
+    let event: session.Event = Terminal(take receipt)
+    let c: std.codec.Codec[session.Event] = std.codec.of()
+    if let Error(why) = session.frame(c, event) {
+        return Rejected(why)
+    }
+    state.closed = true
+    state.outcome = Some(clone(event))
+    take event
+}
+
+pub fn dispatcher_peer(lease: Lease) -> u64 noalloc {
+    lease.review.attempt.caller
+}
+
+pub fn desk_peer(state: Reservation) -> u64 noalloc {
+    state.review.desk
+}
+
+type Vector = fleet_resources.vector.Vector
+
+/// A host-local ceiling. A sample can reduce the grant and never raise it.
+/// New offers debit this observation until another fresh measurement arrives.
+pub opaque type Budget {
+    host: u64,
+    run: u64,
+    revision: u64,
+    sequence: u64,
+    received: u64,
+    valid_ns: u64,
+    funded: Vector,
+    remaining: Vector,
+    open: bool
+}
+
+pub type Observation {
+    host: u64,
+    run: u64,
+    revision: u64,
+    sequence: u64,
+    free: Vector,
+    safety: Vector,
+    promised: Vector,
+    cordoned: bool,
+    hard_pressure: bool
+}
+
+pub fn budget(
+    state: Worker,
+    parent: Vector,
+    pools: fleet_resources.vector.Pools,
+    revision: u64,
+    valid_ns: u64,
+) -> Option[Budget] {
+    if pools.compute != state.config.pool || valid_ns == 0 || revision == 0 {
+        return None
+    }
+    let _ = fleet_resources.vector.partition(parent, pools)?
+    Some(Budget(
+        host: state.config.host,
+        run: state.run,
+        revision,
+        sequence: 0,
+        received: 0,
+        valid_ns,
+        funded: pools.compute,
+        remaining: fleet_resources.vector.zero(),
+        open: false,
+    ))
+}
+
+pub fn observe(mut b: Budget, state: Worker, sample: Observation, received: u64) -> bool {
+    if sample.host != b.host
+        || sample.run != b.run
+        || sample.revision != b.revision
+        || state.run != b.run
+        || state.config.host != b.host
+        || state.config.pool != b.funded
+        || sample.sequence <= b.sequence
+        || received < b.received {
+        return false
+    }
+    b.received = received
+    b.sequence = sample.sequence
+    b.open = false
+    b.remaining = fleet_resources.vector.zero()
+    if sample.cordoned || sample.hard_pressure {
+        return true
+    }
+    let Some(charged) = fleet_resources.vector.debit(b.funded, state.available) else {
+        return false
+    }
+    let Some(
+        free,
+    ) = fleet_resources.vector.margin(
+        b.funded,
+        charged,
+        sample.free,
+        sample.safety,
+        sample.promised,
+    ) else {
+        return true
+    }
+    b.remaining = free
+    b.open = true
+    true
+}
+
+pub fn eligible(b: Budget, state: Worker, now: u64) -> bool {
+    b.open
+        && state.config.host == b.host
+        && state.run == b.run
+        && state.config.pool == b.funded
+        && now >= b.received
+        && now - b.received < b.valid_ns
+}
+
+pub fn reserve(
+    mut b: Budget,
+    mut state: Worker,
+    review: Review,
+    d: session.Descriptor,
+    now: u64,
+    ttl: u64,
+) -> Result[Lease, protocol.Refusal] {
+    if !eligible(b, state, now) {
+        return Error(Capacity)
+    }
+    if review.class_id >= list.len(state.config.classes) {
+        return Error(Denied)
+    }
+    let class = state.config.classes[review.class_id]
+    let cost = if state.stock[review.class_id] > 0 {
+        option.unwrap(fleet_resources.vector.debit(class.cost, class.warm_cost))
+    } else {
+        class.cost
+    }
+    let Some(next) = fleet_resources.vector.debit(b.remaining, cost) else {
+        return Error(Capacity)
+    }
+    let l = mint(mut state, review, d, now, ttl)?
+    b.remaining = next
+    Ok(take l)
+}

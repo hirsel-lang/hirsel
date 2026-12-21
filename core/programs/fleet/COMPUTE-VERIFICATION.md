@@ -2,6 +2,14 @@
 
 The [Compute specification](../../../docs/spec/compute.md) defines COMP-1 through COMP-10.
 
+## Reservation and observation boundaries
+
+The [session codec](../compute/session.hirsel) frames each declaration or event with a little-endian 32-bit length. The maximum payload is 65536 bytes. The host supplies the authenticated caller, principal, policy, budget revision and verified publisher result. A dispatcher can query an uncertain attempt once under the original identity. That query closes the attempt to further placement.
+
+[Compute hosts](compute_host.hirsel) use three bidirectional Fleet streams. The dispatcher sends a reviewed demand to the desk. The desk seeks one expiring worker offer, then commits the grant after the dispatcher stream accepts it. The dispatcher pins the credit and sends the declaration on the worker exchange. Only a confirmed checkout authorizes transfer. The host must drive the Fleet links, deliver reset events, poll the offer at its deadline and retain running charges through publisher and child drain. Each worker sample can shrink the hard grant. Consumed observed margin stays spent until a fresh sample.
+
+[The dashboard publisher](feed.hirsel) takes a directory grant for the feed directory and replaces `fleet.json` atomically. Each file contains a complete version 1 base and up to 32 contiguous deltas within 256 KiB. Readers use the latest delta's timestamp and sequence. Attempts expose an eight-digit hexadecimal display identifier derived from the reviewed declaration. This identifier carries no authority.
+
 ## Deterministic safety obligations
 
 The verification obligations cover one worker with unbounded requests and placement grants.
@@ -9,13 +17,13 @@ Each invariant names the rule it follows from:
 
 | Component | Invariant | Statement | Follows from |
 |---|---|---|---|
-| Worker admission | `NoOverAdmit` | `residual[d] >= 0` for every dimension; every hold, occupancy, and start term is charged until its single return | COMP-2 physical ledger; COMP-3 slot machine |
+| Worker admission | `NoOverAdmit` | `residual[d] >= 0` for every dimension; every hold, occupancy, and start term is charged until its single return | COMP-2 physical ledger; COMP-3 credit transitions |
 | Worker admission | `EscrowBalance` | `free[p] + count(charged[p]) + frozen[p] = assigned[p]` at every stable state of a run | COMP-2 spending ledger, donor surrender |
 | Worker admission | `NoOverLimit` | live executions of `p` in cell `c` `<=` effective `allocation[p][c]` | `EscrowBalance` and `EscrowConservation` |
-| Worker custody | `RetireOnce` | each Redeem charge and each Mint hold is returned exactly once, by the event matching `(host, run, slot, generation, principal)` | COMP-3 retirement table |
-| Worker custody | `ActivateOnce` | user code holding grants starts at most once per `(run, slot, generation)` | COMP-3 **Activate**; COMP-4 inert create |
+| Worker custody | `RetireOnce` | each Redeem charge and each Mint hold is returned exactly once, by the event matching `(host, run, serial, owner epoch, desk session, generation, principal)` | COMP-3 retirement table |
+| Worker custody | `ActivateOnce` | user code holding grants starts at most once per `(run, serial, generation)` | COMP-3 **Activate**; COMP-4 inert create |
 | Worker custody | `AccountBeforeMint` (by `ReapBeforeMint`) | no Mint in a `run` before the empty-custody acknowledgement of that run's own launcher session | COMP-5 |
-| Worker custody | `HandleFresh` | the worker accepts a checkout only for the authorized principal and the live credit and slot generation | COMP-6 |
+| Worker custody | `HandleFresh` | the worker accepts a checkout only for the authorized principal and the live credit and checkout generation | COMP-6 |
 | Attempts | attempt deduplication, `LateUnknownId` | a repeated attempt replays its outcome; one below the retirement floor never runs | COMP-4 attempt identity |
 | Attempts | `RunFence` | no attempt, credit, or handle of an earlier `run` acts in a later one | COMP-4 restart fence; COMP-5 step 1 |
 | Placement | `OneLiveCredit`, `SingleUse`, `OrdinalFresh`, `GrantExclusive`, `WithdrawIsFinal` | as stated in COMP-3 | COMP-3 credit protocol, desk sessions |

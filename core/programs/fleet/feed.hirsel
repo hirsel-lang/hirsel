@@ -1,0 +1,379 @@
+pub type Resource: codec {
+    funded: u64,
+    reserved: u64,
+    measured: u64
+}
+
+pub opaque type Worker: codec {
+    name: String,
+    at_ms: u64,
+    status: String,
+    holder: String,
+    reason: String,
+    build_fit: u64,
+    test_fit: u64,
+    build_limit: String,
+    test_limit: String,
+    load100: u64,
+    pressure100: u64,
+    cpu: Resource,
+    memory: Resource,
+    scratch: Resource,
+    disk_read: Resource,
+    disk_write: Resource,
+    rx: Resource,
+    tx: Resource
+}
+
+pub opaque type Attempt: codec {
+    id: String,
+    host: String,
+    role: String,
+    generation: String,
+    phase: String,
+    start_ms: u64,
+    at_ms: u64,
+    occupied: bool,
+    duration_ms: u64
+}
+
+pub type Distribution: codec {
+    count: u64,
+    p50: u64,
+    p95: u64,
+    p99: u64
+}
+
+pub type Stats: codec {
+    starts: u64,
+    completed: u64,
+    cpu_ms: u64,
+    denials: u64,
+    rights_exhausted: u64,
+    expired_credits: u64,
+    queue: Distribution,
+    first_byte: Distribution,
+    transfer: Distribution,
+    compute: Distribution,
+    verify: Distribution,
+    drain: Distribution,
+    duration: Distribution
+}
+
+pub type Delta: codec {
+    sequence: u64,
+    at_ms: u64,
+    hosts: List[Worker],
+    removed: List[String],
+    attempts: List[Attempt],
+    stats: Stats
+}
+
+pub type Fleet: codec {
+    version: u64,
+    boot: String,
+    invocation: String,
+    generation: String,
+    sequence: u64,
+    at_ms: u64,
+    hosts: List[Worker],
+    attempts: List[Attempt],
+    stats: Stats,
+    deltas: List[Delta]
+}
+
+pub type Phase =
+    Queued
+    | Reserved
+    | Admitted
+    | Starting
+    | Running
+    | Publishing
+    | Draining
+    | Terminal
+    | Unresolved
+
+fn phase_name(phase: Phase) -> String {
+    match phase {
+        Queued => "queued",
+        Reserved => "reserved",
+        Admitted => "admitted",
+        Starting => "starting",
+        Running => "running",
+        Publishing => "publishing",
+        Draining => "draining",
+        Terminal => "terminal",
+        Unresolved => "unresolved",
+    }
+}
+
+fn label(name: String) -> bool {
+    if string.is_empty(name) || string.byte_len(name) > 48 {
+        return false
+    }
+    for ch in string.as_bytes(name) {
+        if !int.is_ascii_digit(ch)
+            && !(ch >= b'a' && ch <= b'z')
+            && !(ch >= b'A' && ch <= b'Z')
+            && ch != b'-'
+            && ch != b'.'
+            && ch != b'_'
+            && ch != b' ' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn attempt(
+    d: compute.session.Descriptor,
+    pin: compute.session.Pin,
+    phase: Phase,
+    start_ms: u64,
+    at_ms: u64,
+    occupied: bool,
+) -> Option[Attempt] {
+    if !label(pin.worker)
+        || !compute.session.digest(pin.generation)
+        || start_ms == 0
+        || at_ms < start_ms
+        || at_ms - start_ms >= 1000000000000000 {
+        return None
+    }
+    let c: std.codec.Codec[compute.session.Request] = std.codec.of()
+    let Ok(data) = compute.session.frame(c, Declare(clone(d))) else {
+        return None
+    }
+    let hash = std.sha256.hash(data)
+    let id = std.hex.encode(bytebuf.view_inline(hash, 0, 4))
+    let role = match d.role {
+        Build => "build",
+        Test => "test"
+    }
+    Some(Attempt(
+        id: take id,
+        host: clone(pin.worker),
+        role: take role,
+        generation: clone(pin.generation),
+        phase: phase_name(phase),
+        start_ms,
+        at_ms,
+        occupied,
+        duration_ms: at_ms - start_ms,
+    ))
+}
+
+type Vector = fleet_resources.vector.Vector
+
+pub type Sample {
+    name: String,
+    at_ms: u64,
+    holder: String,
+    reason: String,
+    load100: u64,
+    pressure100: u64,
+    funded: Vector,
+    reserved: Vector,
+    measured: Vector,
+    observed_margin: Vector
+}
+
+pub fn worker(sample: Sample, build: Vector, test_cost: Vector) -> Option[Worker] {
+    let (a, b, c) = (sample.funded, sample.reserved, sample.measured)
+    if !label(sample.name)
+        || sample.at_ms == 0
+        || a.cpu == 0
+        || a.memory_bytes == 0
+        || sample.load100 >= 10000000
+        || sample.pressure100 > 10000
+        || !string.is_empty(sample.reason) && !label(sample.reason)
+        || !string.is_empty(sample.holder) && !label(sample.holder) {
+        return None
+    }
+    let residual = fleet_resources.vector.debit(a, b)
+    let eligible = option.is_some(residual)
+        && string.is_empty(sample.holder)
+        && string.is_empty(sample.reason)
+    let headroom = if eligible {
+        fleet_resources.vector.minimum(option.unwrap(residual), sample.observed_margin)
+    } else {
+        fleet_resources.vector.zero()
+    }
+    let (build_fit, build_limit) = fleet_resources.vector.fit(headroom, build)
+    let (test_fit, test_limit) = fleet_resources.vector.fit(headroom, test_cost)
+    if build_fit >= 1000000 || test_fit >= 1000000 {
+        return None
+    }
+    Some(Worker(
+        name: clone(sample.name),
+        at_ms: sample.at_ms,
+        status: if eligible {
+            "eligible"
+        } else {
+            "shielded"
+        },
+        holder: clone(sample.holder),
+        reason: clone(sample.reason),
+        build_fit,
+        test_fit,
+        build_limit: take build_limit,
+        test_limit: take test_limit,
+        load100: sample.load100,
+        pressure100: sample.pressure100,
+        cpu: gauge(a.cpu, b.cpu, c.cpu)?,
+        memory: gauge(a.memory_bytes, b.memory_bytes, c.memory_bytes)?,
+        scratch: gauge(a.scratch_bytes, b.scratch_bytes, c.scratch_bytes)?,
+        disk_read: gauge(a.disk_read_bps, b.disk_read_bps, c.disk_read_bps)?,
+        disk_write: gauge(a.disk_write_bps, b.disk_write_bps, c.disk_write_bps)?,
+        rx: gauge(a.rx_bps, b.rx_bps, c.rx_bps)?,
+        tx: gauge(a.tx_bps, b.tx_bps, c.tx_bps)?,
+    ))
+}
+
+fn gauge(funded: u64, reserved: u64, measured: u64) -> Option[Resource] {
+    if order.max(funded, order.max(reserved, measured)) >= 1000000000000000 {
+        return None
+    }
+    Some(Resource(funded, reserved, measured))
+}
+
+pub opaque type State {
+    current: Fleet,
+    pending: Fleet
+}
+
+pub type Error = Invalid | Exhausted | WriteFailed
+
+pub fn open(
+    boot: String,
+    invocation: String,
+    generation: String,
+    stats: Stats,
+) -> Result[State, Error] {
+    if !label(boot) || !label(invocation) || !compute.session.digest(generation) {
+        return Error(Invalid)
+    }
+    let current = Fleet(
+        version: 1,
+        boot: clone(boot),
+        invocation: clone(invocation),
+        generation: clone(generation),
+        sequence: 0,
+        at_ms: 0,
+        hosts: [],
+        attempts: [],
+        stats: clone(stats),
+        deltas: [],
+    )
+    Ok(State(current: clone(current), pending: take current))
+}
+
+fn encode(snapshot: Fleet) -> Result[String, Error] {
+    let format: std.json.Format[Fleet] = std.json.typed() ?=> |_| Invalid
+    let mut line = string.new()
+    let mut scratch: Bytes = list.new()
+    std.json.push_typed(mut line, format, snapshot, mut scratch) ?=> |_| Invalid
+    if string.byte_len(line) > 262144 {
+        return Error(Exhausted)
+    }
+    Ok(take line)
+}
+
+// Each write includes a complete base. Collapse at the delta or byte bound,
+// or when a completed attempt leaves the retained window.
+pub fn publish(
+    dir: Dir,
+    mut state: State,
+    now: u64,
+    take hosts: List[Worker],
+    take attempts: List[Attempt],
+    take stats: Stats,
+) -> Result[(), Error] waits {
+    if now == 0 || now < state.current.at_ms || list.len(hosts) > 32 || list.len(attempts) > 128 {
+        return Error(Invalid)
+    }
+    let mut names: Map[String, bool] = map.new()
+    for row in hosts {
+        if row.at_ms > now || now - row.at_ms > 6000 || map.contains(names, row.name) {
+            return Error(Invalid)
+        }
+        map.insert(mut names, clone(row.name), true)
+        for old in state.current.hosts {
+            if old.name == row.name && old.at_ms > row.at_ms {
+                return Error(Invalid)
+            }
+        }
+    }
+    let mut removed: List[String] = list.new()
+    for old in state.current.hosts {
+        if !map.contains(names, old.name) {
+            list.push(mut removed, clone(old.name))
+        }
+    }
+    let mut ids: Map[(String, String, String), bool] = map.new()
+    for row in attempts {
+        let key = (clone(row.role), clone(row.id), clone(row.generation))
+        if row.at_ms > now || map.contains(ids, key) {
+            return Error(Invalid)
+        }
+        map.insert(mut ids, take key, true)
+    }
+    let mut collapse = state.current.sequence == 0 || list.len(state.pending.deltas) >= 32
+    for old in state.current.attempts {
+        if !map.contains(ids, (clone(old.role), clone(old.id), clone(old.generation))) {
+            if old.phase != "terminal" {
+                return Error(Invalid)
+            }
+            collapse = true
+        }
+        for row in attempts {
+            if old.role == row.role
+                && old.id == row.id
+                && old.generation == row.generation
+                && (
+                    old.start_ms != row.start_ms
+                        || old.at_ms > row.at_ms
+                        || old.phase == "terminal" && row.phase != "terminal"
+                ) {
+                return Error(Invalid)
+            }
+        }
+    }
+    let sequence = int.checked_add(state.current.sequence, 1) ?=> |_| Exhausted
+    let mut latest = clone(state.current)
+    latest.sequence = sequence
+    latest.at_ms = now
+    latest.hosts = take hosts
+    latest.attempts = take attempts
+    latest.stats = take stats
+    let mut next = if collapse {
+        clone(latest)
+    } else {
+        clone(state.pending)
+    }
+    if !collapse {
+        list.push(
+            mut next.deltas,
+            Delta(
+                sequence,
+                at_ms: now,
+                hosts: clone(latest.hosts),
+                removed: take removed,
+                attempts: clone(latest.attempts),
+                stats: clone(latest.stats),
+            ),
+        )
+    }
+    let line = match encode(next) {
+        Ok(take text) => take text,
+        Error(Exhausted) => {
+            next = clone(latest)
+            encode(next)?
+        },
+        Error(e) => return Error(e),
+    }
+    std.file.replace(dir, "fleet.json", string.as_bytes(line)) ?=> |_| WriteFailed
+    state.current = take latest
+    state.pending = take next
+    Ok(())
+}

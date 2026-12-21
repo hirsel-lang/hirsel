@@ -60,9 +60,9 @@ its [own manifest](../compute/hirsel.hdata). Run them with
 Run the whole lab package with `hirsel test --all core/programs/compute_lab --rerun --json`.
 The `selection` module checks the different Compute contract. A waiting
 request competes by exact weight and class first. The exhaustive two-worker
-case covers seeds 1 through 16 and all 15 nonempty subsets of four slots.
+case covers seeds 1 through 16 and all 15 nonempty subsets of four credits.
 Other laws check exclusivity after refusal, redraw after both workers leave,
-slot repair, path and dispatcher isolation, stream replacement, transit and
+ready-index repair, path and dispatcher isolation, stream replacement, transit and
 change ties, age expiry, cold cost, saturation and upward rounding. Compute
 decays toward a measured baseline and uses a positive class cost while cold.
 The Fleet placement simulator supplies completed exchanges to the same desk.

@@ -14,7 +14,7 @@ pub type SimConfig: send {
     partitions: u64,
     rounds: u64,
     script: std.sim.world.Script,
-    lose_slot_delta: Option[u64]
+    lose_charge_delta: Option[u64]
 }
 
 pub fn default_config(hosts: u64, take script: std.sim.world.Script) -> SimConfig {
@@ -31,7 +31,7 @@ pub fn default_config(hosts: u64, take script: std.sim.world.Script) -> SimConfi
         partitions: partitions,
         rounds: 12u64,
         script: take script,
-        lose_slot_delta: None,
+        lose_charge_delta: None,
     )
 }
 
@@ -62,12 +62,12 @@ pub type SimReport: codec + key + send {
     allocations: Allocations
 }
 
-// Placement slots are (node, Place) units from the controller's slot
+// Metadata bytes are charged per (node, Place) by the controller's trace
 // producer. Kernel entries are list rows held in per-Place kernel state.
 pub type Footprint: codec + key + send {
-    spent_slots: u64,
-    reserved_slots: u64,
-    busiest_node_slots: u64,
+    spent_metadata_bytes: u64,
+    reserved_metadata_bytes: u64,
+    busiest_node_metadata_bytes: u64,
     open_permits: u64,
     outbox_entries: u64,
     settled_entries: u64
@@ -76,7 +76,7 @@ pub type Footprint: codec + key + send {
 // `peak` and `steady` take each field's maximum separately, over the
 // whole run and over the steady move rounds. `settled` is the final state.
 pub type Allocations: codec + key + send {
-    slot_deltas: u64,
+    charge_deltas: u64,
     peak: Footprint,
     steady: Footprint,
     settled: Footprint
@@ -84,9 +84,9 @@ pub type Allocations: codec + key + send {
 
 fn no_footprint() -> Footprint {
     Footprint(
-        spent_slots: 0,
-        reserved_slots: 0,
-        busiest_node_slots: 0,
+        spent_metadata_bytes: 0,
+        reserved_metadata_bytes: 0,
+        busiest_node_metadata_bytes: 0,
         open_permits: 0,
         outbox_entries: 0,
         settled_entries: 0,
@@ -102,21 +102,29 @@ fn kernel_rows(state: fleet_kernel.move_kernel.State) -> Footprint {
 }
 
 fn raise(mut high: Footprint, now: Footprint) {
-    high.spent_slots = order.max(high.spent_slots, now.spent_slots)
-    high.reserved_slots = order.max(high.reserved_slots, now.reserved_slots)
-    high.busiest_node_slots = order.max(high.busiest_node_slots, now.busiest_node_slots)
+    high.spent_metadata_bytes = order.max(high.spent_metadata_bytes, now.spent_metadata_bytes)
+    high
+        .reserved_metadata_bytes = order.max(
+        high.reserved_metadata_bytes,
+        now.reserved_metadata_bytes,
+    )
+    high
+        .busiest_node_metadata_bytes = order.max(
+        high.busiest_node_metadata_bytes,
+        now.busiest_node_metadata_bytes,
+    )
     high.open_permits = order.max(high.open_permits, now.open_permits)
     high.outbox_entries = order.max(high.outbox_entries, now.outbox_entries)
     high.settled_entries = order.max(high.settled_entries, now.settled_entries)
 }
 
 fn show_footprint(f: Footprint) -> String {
-    "spent=\(f.spent_slots) reserved=\(f.reserved_slots) busiest=\(f.busiest_node_slots) permits=\(f.open_permits) outbox=\(f.outbox_entries) settled=\(f.settled_entries)"
+    "spent=\(f.spent_metadata_bytes) reserved=\(f.reserved_metadata_bytes) busiest=\(f.busiest_node_metadata_bytes) permits=\(f.open_permits) outbox=\(f.outbox_entries) settled=\(f.settled_entries)"
 }
 
 type Ledger {
-    trace: live.SlotTrace,
-    node_slots: Map[u64, u64],
+    trace: live.ChargeTrace,
+    node_metadata_bytes: Map[u64, u64],
     now: Footprint,
     peak: Footprint,
     steady: Option[Footprint],
@@ -127,8 +135,8 @@ type Ledger {
 
 fn new_ledger(take funded: Map[u64, u64], lose: Option[u64]) -> Ledger {
     Ledger(
-        trace: live.slot_trace(take funded),
-        node_slots: map.new(),
+        trace: live.charge_trace(take funded),
+        node_metadata_bytes: map.new(),
         now: no_footprint(),
         peak: no_footprint(),
         steady: None,
@@ -146,56 +154,56 @@ fn miss(mut ledger: Ledger, take reason: String) {
 
 fn moved(count: u64, up: bool) -> Option[u64] {
     if up {
-        Some(count + 1)
-    } else if count == 0 {
+        int.checked_add(count, fleet_resources.vector.PLACE_METADATA_BYTES)
+    } else if count < fleet_resources.vector.PLACE_METADATA_BYTES {
         None
     } else {
-        Some(count - 1)
+        Some(count - fleet_resources.vector.PLACE_METADATA_BYTES)
     }
 }
 
 fn shift_state(mut ledger: Ledger, state: compute.pool.State, up: bool, place: u64) {
     match state {
-        Spent => match moved(ledger.now.spent_slots, up) {
+        Spent => match moved(ledger.now.spent_metadata_bytes, up) {
             Some(n) => {
-                ledger.now.spent_slots = n
+                ledger.now.spent_metadata_bytes = n
             },
-            None => miss(mut ledger, "slot ledger: spent slots underflow at Place \(place)"),
+            None => miss(mut ledger, "metadata ledger: spent bytes underflow at Place \(place)"),
         },
-        Reserved => match moved(ledger.now.reserved_slots, up) {
+        Reserved => match moved(ledger.now.reserved_metadata_bytes, up) {
             Some(n) => {
-                ledger.now.reserved_slots = n
+                ledger.now.reserved_metadata_bytes = n
             },
-            None => miss(mut ledger, "slot ledger: reserved slots underflow at Place \(place)"),
+            None => miss(mut ledger, "metadata ledger: reserved bytes underflow at Place \(place)"),
         },
         _ => (),
     }
 }
 
-fn apply_delta(mut ledger: Ledger, delta: live.SlotDelta) -> u64 {
+fn apply_delta(mut ledger: Ledger, delta: live.ChargeDelta) -> u64 {
     let node = delta.pool.node
     let place = delta.reservation_id.place
     shift_state(mut ledger, delta.from_state, false, place)
     shift_state(mut ledger, delta.to_state, true, place)
-    let held = map.get_or(ledger.node_slots, node, 0u64)
+    let held = map.get_or(ledger.node_metadata_bytes, node, 0u64)
     let next = if delta.from_state == Available {
-        Some(held + 1)
+        moved(held, true)
     } else if delta.to_state == Available {
         moved(held, false)
     } else {
         Some(held)
     }
     let Some(count) = next else {
-        miss(mut ledger, "slot ledger: node \(node) released a slot it did not hold")
+        miss(mut ledger, "metadata ledger: node \(node) released uncharged metadata")
         return 0
     }
-    map.insert(mut ledger.node_slots, node, count)
+    map.insert(mut ledger.node_metadata_bytes, node, count)
     count
 }
 
 fn rows_moved(mut ledger: Ledger, total: u64, was: u64, now: u64, place: u64) -> u64 {
     if total < was {
-        miss(mut ledger, "slot ledger: kernel rows underflow at Place \(place)")
+        miss(mut ledger, "metadata ledger: kernel rows underflow at Place \(place)")
         return now
     }
     total - was + now
@@ -209,7 +217,7 @@ fn observe(
     state: fleet_kernel.move_kernel.State,
 ) {
     let start = list.len(ledger.trace.deltas)
-    live.slot_transition(mut ledger.trace, place, before, live.kernel_slots(state), PlaceWrite)
+    live.charge_transition(mut ledger.trace, place, before, live.kernel_charges(state), PlaceWrite)
     let mut busiest = 0u64
     let mut at = start
     while at < list.len(ledger.trace.deltas) {
@@ -249,7 +257,7 @@ fn observe(
     ledger.now.outbox_entries = outbox
     ledger.now.settled_entries = settled
     let mut now = ledger.now
-    now.busiest_node_slots = busiest
+    now.busiest_node_metadata_bytes = busiest
     raise(mut ledger.peak, now)
     let steady_high = ledger.steady
     if let Some(high) = steady_high {
@@ -269,7 +277,7 @@ fn busiest_node(nodes: Map[u64, u64]) -> u64 {
 
 fn begin_steady(mut ledger: Ledger) {
     let mut now = ledger.now
-    now.busiest_node_slots = busiest_node(ledger.node_slots)
+    now.busiest_node_metadata_bytes = busiest_node(ledger.node_metadata_bytes)
     ledger.steady = Some(now)
 }
 
@@ -285,13 +293,21 @@ fn audit_ledger(
     let mut occupied: Map[u64, u64] = map.new()
     let mut spent: Map[u64, u64] = map.new()
     for p in places {
-        for (node, state) in live.kernel_slots(p.state) {
-            map.insert(mut occupied, node, map.get_or(occupied, node, 0u64) + 1)
+        for (node, state) in live.kernel_charges(p.state) {
+            map.insert(
+                mut occupied,
+                node,
+                map.get_or(occupied, node, 0u64) + fleet_resources.vector.PLACE_METADATA_BYTES,
+            )
             if state == Spent {
-                map.insert(mut spent, node, map.get_or(spent, node, 0u64) + 1)
-                scan.spent_slots += 1
+                map.insert(
+                    mut spent,
+                    node,
+                    map.get_or(spent, node, 0u64) + fleet_resources.vector.PLACE_METADATA_BYTES,
+                )
+                scan.spent_metadata_bytes += fleet_resources.vector.PLACE_METADATA_BYTES
             } else if state == Reserved {
-                scan.reserved_slots += 1
+                scan.reserved_metadata_bytes += fleet_resources.vector.PLACE_METADATA_BYTES
             }
         }
         let rows = kernel_rows(p.state)
@@ -299,19 +315,19 @@ fn audit_ledger(
         scan.outbox_entries += rows.outbox_entries
         scan.settled_entries += rows.settled_entries
     }
-    scan.busiest_node_slots = busiest_node(occupied)
+    scan.busiest_node_metadata_bytes = busiest_node(occupied)
     let mut counted = ledger.now
-    counted.busiest_node_slots = busiest_node(ledger.node_slots)
+    counted.busiest_node_metadata_bytes = busiest_node(ledger.node_metadata_bytes)
     if counted != scan {
         return Error(
-            "slot ledger disagrees with the kernel scan: ledger \(show_footprint(counted)) scan \(show_footprint(scan))",
+            "metadata ledger disagrees with the kernel scan: ledger \(show_footprint(counted)) scan \(show_footprint(scan))",
         )
     }
-    let mut recovered: List[live.SlotBalance] = list.new()
+    let mut recovered: List[live.ChargeBalance] = list.new()
     for (node, _) in ledger.trace.funded {
         list.push(
             mut recovered,
-            live.slot_balance(
+            live.charge_balance(
                 node,
                 funded,
                 map.get_or(occupied, node, 0u64),
@@ -321,14 +337,14 @@ fn audit_ledger(
         )
     }
     ledger.trace.recovered = take recovered
-    if !slots_match(ledger.trace) {
-        return Error("slot replay disagrees with the kernel scan")
+    if !charges_match(ledger.trace) {
+        return Error("metadata replay disagrees with the kernel scan")
     }
     let Some(steady) = ledger.steady else {
-        return Error("slot ledger: steady rounds were not observed")
+        return Error("metadata ledger: steady rounds were not observed")
     }
     Ok(Allocations(
-        slot_deltas: list.len(ledger.trace.deltas),
+        charge_deltas: list.len(ledger.trace.deltas),
         peak: ledger.peak,
         steady,
         settled: scan,
@@ -580,7 +596,7 @@ fn step_place(
     ev: fleet_kernel.move_kernel.Event,
     mut checks: PlaceChecks,
 ) -> List[fleet_kernel.move_kernel.Action] {
-    let before = live.kernel_slots(p.state)
+    let before = live.kernel_charges(p.state)
     let was = kernel_rows(p.state)
     let (next, actions) = fleet_kernel.move_kernel.step(p.state, ev)
     p.state = take next
@@ -740,15 +756,16 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
         )
     }
     let (placement_target, placement_fallback) = compare_placement(hosts)
-    // A node holds at most one slot per Place; the scenario configures no slot capacity.
+    let budget = int.checked_mul(cfg.places, fleet_resources.vector.PLACE_METADATA_BYTES)
+        ?=> |_| "metadata budget overflow"
     let mut funded: Map[u64, u64] = map.new()
     for host in hosts {
-        map.insert(mut funded, host.node_id, cfg.places)
+        map.insert(mut funded, host.node_id, budget)
     }
     let mut checks = PlaceChecks(
         script: clone(script_text),
         steps: 0,
-        ledger: new_ledger(take funded, cfg.lose_slot_delta),
+        ledger: new_ledger(take funded, cfg.lose_charge_delta),
     )
     let mut places: List[SimPlace] = list.with_capacity(cfg.places)
     for i in 0 .. cfg.places {
@@ -1447,7 +1464,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             fail("scale_sim SM1 ITF seed mismatch")
         }
     }
-    let allocations = audit_ledger(mut checks.ledger, places, cfg.places)?
+    let allocations = audit_ledger(mut checks.ledger, places, budget)?
     Ok(SimReport(
         allocations,
         placement_target,

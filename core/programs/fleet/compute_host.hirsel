@@ -1,0 +1,427 @@
+pub opaque type Channel {
+    peer: u64,
+    generation: u64,
+    stream: quic.StreamId,
+    kind: host_links.ComputeStreamKind,
+    initiator: bool,
+    opening: bool,
+    input: Bytes,
+    closed: bool
+}
+
+pub type Failure = Lost | WrongPeer | Protocol | Blocked | Refused(compute.protocol.Refusal)
+
+fn allowed(
+    kind: host_links.ComputeStreamKind,
+    request: bool,
+    message: compute.service.Message,
+) -> bool {
+    match message {
+        Seek(_) | Return(_) => request && kind == DeskSession,
+        Offered(_) => !request && kind == DeskSession,
+        Demand(_) => request && kind == DispatcherSession,
+        Assigned(_) => !request && kind == DispatcherSession,
+        Reserve(_, _) => request && kind == Exchange,
+        Confirm(_) => !request && kind == Exchange,
+        Refusal(_) => !request,
+    }
+}
+
+fn channel(
+    peer: u64,
+    generation: u64,
+    stream: quic.StreamId,
+    kind: host_links.ComputeStreamKind,
+    initiator: bool,
+) -> Channel {
+    Channel(
+        peer,
+        generation,
+        stream,
+        kind,
+        initiator,
+        opening: true,
+        input: list.with_capacity(compute.session.MAX_PAYLOAD + 5),
+        closed: false,
+    )
+}
+
+pub fn accept(
+    h: host_links.HostLinks,
+    expected: u64,
+    kind: host_links.ComputeStreamKind,
+    e: host_links.ComputeEvent,
+) -> Result[Channel, Failure] {
+    let ComputeOpened(node: peer, generation, stream) = e else {
+        return Error(Protocol)
+    }
+    if peer != expected {
+        return Error(WrongPeer)
+    }
+    if host_links.compute_generation(h, peer) != Some(generation) {
+        return Error(Lost)
+    }
+    Ok(channel(peer, generation, stream, kind, false))
+}
+
+pub fn close(mut h: host_links.HostLinks, mut ch: Channel) {
+    if !ch.closed {
+        ch.closed = true
+        let _ = host_links.compute_reset(mut h, ch.peer, ch.generation, ch.stream, 1)
+    }
+}
+
+pub fn send(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+    message: compute.service.Message,
+) -> Result[(), Failure] {
+    if ch.closed || !allowed(ch.kind, ch.initiator, message) || ch.opening && !ch.initiator {
+        return Error(Protocol)
+    }
+    if host_links.compute_generation(h, ch.peer) != Some(ch.generation) {
+        return Error(Lost)
+    }
+    let c: std.codec.Codec[compute.service.Message] = std.codec.of()
+    let prefix = if ch.opening {
+        Some(ch.kind)
+    } else {
+        None
+    }
+    let frame = host_links.encode_compute_frame(c, message, 65536, prefix) ?=> |_| Protocol
+    host_links.compute_send(mut h, ch.peer, ch.generation, ch.stream, take frame) ?=> |_| Blocked
+    ch.opening = false
+    Ok(())
+}
+
+pub fn open(
+    mut h: host_links.HostLinks,
+    peer: u64,
+    kind: host_links.ComputeStreamKind,
+    message: compute.service.Message,
+) -> Result[Channel, Failure] {
+    let Some(g) = host_links.compute_generation(h, peer) else {
+        return Error(Lost)
+    }
+    let stream = host_links.compute_open(mut h, peer, g) ?=> |_| Blocked
+    let mut ch = channel(peer, g, stream, kind, true)
+    if let Error(why) = send(mut h, mut ch, message) {
+        close(mut h, mut ch)
+        return Error(why)
+    }
+    Ok(take ch)
+}
+
+fn receive(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+) -> Result[Option[compute.service.Message], Failure] {
+    if ch.closed || host_links.compute_generation(h, ch.peer) != Some(ch.generation) {
+        return Error(Lost)
+    }
+    let (
+        _,
+        ended,
+    ) = host_links.compute_read(mut h, ch.peer, ch.generation, ch.stream, mut ch.input) ?=> |_| Lost
+    if ended {
+        return Error(Lost)
+    }
+    if list.is_empty(ch.input) {
+        return Ok(None)
+    }
+    let mut offset: u64 = 0
+    if ch.opening {
+        if result.ok(host_links.compute_stream_kind(ch.input[0])) != Some(ch.kind) {
+            return Error(Protocol)
+        }
+        offset = 1
+    }
+    let c: std.codec.Codec[compute.service.Message] = std.codec.of()
+    let decoded = host_links.decode_compute_frame(
+        c,
+        list.slice(ch.input, offset, list.len(ch.input)),
+        65536,
+    )
+        ?=> |_| Protocol
+    let Some((take msg, n)) = take decoded else {
+        return Ok(None)
+    }
+    if !allowed(ch.kind, !ch.initiator, msg) {
+        return Error(Protocol)
+    }
+    ch.opening = false
+    let mut next: Bytes = list.with_capacity(compute.session.MAX_PAYLOAD + 5)
+    list.append(mut next, list.slice(ch.input, offset + n, list.len(ch.input)))
+    ch.input = take next
+    Ok(Some(take msg))
+}
+
+pub fn read(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+) -> Result[Option[compute.service.Message], Failure] {
+    match receive(mut h, mut ch) {
+        Ok(take value) => Ok(take value),
+        Error(why) => {
+            close(mut h, mut ch)
+            Error(why)
+        },
+    }
+}
+
+pub opaque type LiveLease {
+    held: compute.service.Lease,
+    peer: u64,
+    generation: u64,
+    stream: quic.StreamId
+}
+
+pub fn deadline(lease: LiveLease) -> u64 noalloc {
+    compute.service.expires(lease.held)
+}
+
+/// A worker mints only for a demand on its authenticated owner's stream.
+/// A blocked offer is retired locally before control returns to the pump.
+pub fn serve_seek(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+    take state: compute.service.Worker,
+    review: compute.service.Review,
+    mut budget: compute.service.Budget,
+    ttl: u64,
+) -> (compute.service.Worker, Result[Option[LiveLease], Failure]) {
+    let mut w = take state
+    if host_links.local_node(h) != review.host
+        || ch.peer != review.desk
+        || ch.kind != DeskSession
+        || ch.initiator {
+        return (take w, Error(WrongPeer))
+    }
+    let request = match read(mut h, mut ch) {
+        Ok(Some(Seek(take d))) => take d,
+        Ok(None) => return (take w, Ok(None)),
+        Ok(_) => return (take w, Error(Protocol)),
+        Error(e) => return (take w, Error(e)),
+    }
+    let lease = match compute.service.reserve(
+        mut budget,
+        mut w,
+        review,
+        request,
+        host_links.boot_now(h),
+        ttl,
+    ) {
+        Ok(take l) => take l,
+        Error(why) => {
+            let _ = send(mut h, mut ch, Refusal(why))
+            return (take w, Error(Refused(why)))
+        },
+    }
+    let offer = compute.service.offered(lease)
+    if let Error(e) = send(mut h, mut ch, Offered(clone(offer))) {
+        let (next, _) = compute.worker.step(take w, Withdraw(offer.credit))
+        return (take next, Error(e))
+    }
+    (
+        take w,
+        Ok(Some(LiveLease(
+            held: take lease,
+            peer: ch.peer,
+            generation: ch.generation,
+            stream: ch.stream,
+        ))),
+    )
+}
+
+/// Poll on a desk event, pressure change or lease deadline. Withdrawing
+/// the offer cannot retire a child that already owns the checkout.
+pub fn maintain(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+    budget: compute.service.Budget,
+    take state: compute.service.Worker,
+    lease: LiveLease,
+) -> (compute.service.Worker, List[compute.worker.Action[u64, u64]]) {
+    let now = host_links.boot_now(h)
+    let c = compute.service.offered(lease.held).credit
+    if !compute.service.eligible(budget, state, now)
+        || ch.closed
+        || ch.peer != lease.peer
+        || ch.generation != lease.generation
+        || ch.stream != lease.stream
+        || host_links.compute_generation(h, ch.peer) != Some(ch.generation) {
+        return compute.worker.step(take state, Withdraw(c))
+    }
+    match read(mut h, mut ch) {
+        Ok(None) => compute.service.expire(take state, lease.held, now),
+        Ok(Some(Return(credit))) if credit == c => compute.worker.step(take state, Withdraw(c)),
+        _ => {
+            close(mut h, mut ch)
+            compute.worker.step(take state, Withdraw(c))
+        },
+    }
+}
+
+pub fn serve_exchange(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+    mut owner: Channel,
+    budget: compute.service.Budget,
+    take worker: compute.service.Worker,
+    lease: LiveLease,
+) -> (compute.service.Worker, Result[List[compute.worker.Action[u64, u64]], Failure]) {
+    if ch.peer != compute.service.dispatcher_peer(lease.held)
+        || ch.kind != Exchange
+        || ch.initiator {
+        return (take worker, Error(WrongPeer))
+    }
+    let (state, dropped) = maintain(mut h, mut owner, budget, take worker, lease)
+    if !list.is_empty(dropped) {
+        let _ = send(mut h, mut ch, Refusal(UnknownCredit))
+        return (take state, Ok(take dropped))
+    }
+    match read(mut h, mut ch) {
+        Ok(Some(Reserve(d, c))) => {
+            let (
+                next,
+                out,
+            ) = compute.service.redeem(take state, lease.held, d, c, host_links.boot_now(h))
+            for a in out {
+                if let Redeemed(Refused(why)) = a {
+                    let _ = send(mut h, mut ch, Refusal(why))
+                }
+            }
+            (take next, Ok(take out))
+        },
+        Ok(None) => (take state, Ok([])),
+        Ok(_) => (take state, Error(Protocol)),
+        Error(e) => (take state, Error(e)),
+    }
+}
+
+pub fn serve_demand(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+    take state: compute.service.Desk,
+    review: compute.service.Review,
+    connection: u64,
+) -> (compute.service.Desk, Result[Option[Channel], Failure]) {
+    if ch.peer != review.attempt.caller
+        || host_links.local_node(h) != review.desk
+        || ch.kind != DispatcherSession
+        || ch.initiator {
+        return (take state, Error(WrongPeer))
+    }
+    let d = match read(mut h, mut ch) {
+        Ok(Some(Demand(take d))) => take d,
+        Ok(None) => return (take state, Ok(None)),
+        Ok(_) => return (take state, Error(Protocol)),
+        Error(e) => return (take state, Error(e)),
+    }
+    let (
+        active,
+        actions,
+    ) = compute.service.demand(take state, review, d, connection, host_links.boot_now(h))
+    for a in actions {
+        if let Refused(why) = a {
+            let _ = send(mut h, mut ch, Refusal(why))
+            return (take active, Error(Refused(why)))
+        }
+    }
+    match open(mut h, review.host, DeskSession, Seek(take d)) {
+        Ok(take next) => (take active, Ok(Some(take next))),
+        Error(e) => {
+            let (next, _) = compute.desk.step(take active, Disconnect(connection))
+            (take next, Error(e))
+        },
+    }
+}
+
+/// The desk must commit a grant only after its bounded stream accepted it.
+/// A different eligible ask cannot consume this declaration's worker hold.
+pub fn forward_offer(
+    mut h: host_links.HostLinks,
+    mut ch: Channel,
+    mut source: Channel,
+    take state: compute.service.Desk,
+    review: compute.service.Review,
+    connection: u64,
+    stream: u64,
+) -> (compute.service.Desk, Result[bool, Failure]) {
+    if source.peer != review.host
+        || ch.peer != review.attempt.caller
+        || host_links.local_node(h) != review.desk
+        || ch.kind != DispatcherSession
+        || source.kind != DeskSession
+        || !source.initiator
+        || ch.initiator {
+        return (take state, Error(WrongPeer))
+    }
+    let offer = match read(mut h, mut source) {
+        Ok(Some(Offered(take offer))) => take offer,
+        Ok(Some(Refusal(why))) => {
+            let _ = send(mut h, mut ch, Refusal(why))
+            return (take state, Error(Refused(why)))
+        },
+        Ok(None) => return (take state, Ok(false)),
+        Ok(_) => return (take state, Error(Protocol)),
+        Error(e) => return (take state, Error(e)),
+    }
+    let c = offer.credit
+    let now = host_links.boot_now(h)
+    if c.host != review.host
+        || c.run != review.run
+        || offer.class_id != review.class_id
+        || now >= review.deadline
+        || !std.list.contains(offer.principals, review.attempt.principal) {
+        return (take state, Error(Protocol))
+    }
+    let (indexed, out) = compute.desk.step(take state, Offer(take offer, stream))
+    if !list.is_empty(out) {
+        let _ = send(mut h, mut source, Return(c))
+        return (take indexed, Error(Refused(BoundExhausted)))
+    }
+    let principal = review.attempt.principal
+    let ask = compute.desk.Ask(
+        connection,
+        class_id: review.class_id,
+        principal,
+        version: review.attempt.seq,
+        count: 1,
+    )
+    if compute.desk.selected(indexed, now, ask, c)
+        && result.is_ok(send(mut h, mut ch, Assigned(c))) {
+        let (granted, _) = compute.desk.step(take indexed, Pop(review.class_id, principal, now))
+        return (take granted, Ok(true))
+    }
+    let _ = send(mut h, mut source, Return(c))
+    let (clean, _) = compute.desk.step(take indexed, Withdraw(c, stream))
+    (take clean, Error(Blocked))
+}
+
+pub fn dispatch(
+    mut h: host_links.HostLinks,
+    mut from: Channel,
+    take state: compute.service.Reservation,
+) -> (compute.service.Reservation, Result[Option[Channel], Failure]) {
+    if from.peer != compute.service.desk_peer(state)
+        || from.kind != DispatcherSession
+        || !from.initiator {
+        return (take state, Error(WrongPeer))
+    }
+    let credit = match read(mut h, mut from) {
+        Ok(Some(Assigned(c))) => c,
+        Ok(Some(Refusal(why))) => return (take state, Error(Refused(why))),
+        Ok(None) => return (take state, Ok(None)),
+        Ok(_) => return (take state, Error(Protocol)),
+        Error(e) => return (take state, Error(e)),
+    }
+    let (pending, message) = compute.service.pin(take state, credit, host_links.boot_now(h))
+    let Some(take reserve) = take message else {
+        return (take pending, Error(Protocol))
+    }
+    match open(mut h, credit.host, Exchange, reserve) {
+        Ok(take next) => (take pending, Ok(Some(take next))),
+        Error(e) => (take pending, Error(e)),
+    }
+}

@@ -117,7 +117,7 @@ pub fn placement_command() -> platform.operator.Placement {
 }
 
 fn compare_placement(hosts: List[SimHost]) -> (u64, u64) {
-    simulate_slots(hosts)
+    simulate_charges(hosts)
     let mut views: List[fleet_kernel.placement.ScoreView] = list.new()
     let mut targets: List[fleet_kernel.survival.Target] = list.new()
     for host in hosts {
@@ -160,6 +160,7 @@ fn compare_placement(hosts: List[SimHost]) -> (u64, u64) {
     }
     plan
         .domains = Some(fleet_kernel.placement.DomainGoal(
+        eligible_targets: [],
         mandatory: clone(mandatory),
         simultaneous: [],
         recovery: fleet_kernel.resources.recover_places(floor + 1),
@@ -170,6 +171,7 @@ fn compare_placement(hosts: List[SimHost]) -> (u64, u64) {
     let missing = option.unwrap(fleet_kernel.roster.parse_domain("missing"))
     plan
         .domains = Some(fleet_kernel.placement.DomainGoal(
+        eligible_targets: [],
         mandatory: [missing],
         simultaneous: [],
         recovery: fleet_kernel.resources.recover_places(0),
@@ -179,6 +181,7 @@ fn compare_placement(hosts: List[SimHost]) -> (u64, u64) {
     }
     plan
         .domains = Some(fleet_kernel.placement.DomainGoal(
+        eligible_targets: [],
         mandatory: take mandatory,
         simultaneous: [],
         recovery: fleet_kernel.resources.recover_places(floor),
@@ -222,14 +225,14 @@ fn compare_placement(hosts: List[SimHost]) -> (u64, u64) {
 
 // Independently replay each identity, then count its last state. This never
 // reads the controller's load index or its charge/uncharge routines.
-pub fn slots_match(trace: live.SlotTrace) -> bool {
-    let mut slots: Map[(u64, u64), compute.pool.State] = map.new()
+pub fn charges_match(trace: live.ChargeTrace) -> bool {
+    let mut charges: Map[(u64, u64), compute.pool.State] = map.new()
     let mut available = clone(trace.funded)
     for delta in trace.deltas {
         let key = (delta.pool.node, delta.reservation_id.place)
-        if delta.units != 1
+        if delta.units != fleet_resources.vector.PLACE_METADATA_BYTES
             || !map.contains(trace.funded, key.0)
-            || map.get_or(slots, key, Available) != delta.from_state {
+            || map.get_or(charges, key, Available) != delta.from_state {
             return false
         }
         let free = map.get_or(available, key.0, 0u64)
@@ -237,17 +240,17 @@ pub fn slots_match(trace: live.SlotTrace) -> bool {
             return false
         }
         if delta.from_state == Available {
-            if free == 0 {
+            if free < delta.units {
                 return false
             }
-            map.insert(mut available, key.0, free - 1)
+            map.insert(mut available, key.0, free - delta.units)
         } else if delta.to_state == Available {
-            if free >= map.get_or(trace.funded, key.0, 0u64) {
+            if delta.units > int.saturating_sub(map.get_or(trace.funded, key.0, 0u64), free) {
                 return false
             }
-            map.insert(mut available, key.0, free + 1)
+            map.insert(mut available, key.0, free + delta.units)
         }
-        map.insert(mut slots, key, delta.to_state)
+        map.insert(mut charges, key, delta.to_state)
     }
     let mut nodes: Map[u64, bool] = map.new()
     for balance in trace.recovered {
@@ -260,18 +263,18 @@ pub fn slots_match(trace: live.SlotTrace) -> bool {
         let mut reserved = 0u64
         let mut spent = 0u64
         let mut stranded = 0u64
-        for (key, state) in slots {
+        for (key, state) in charges {
             if key.0 == node {
                 match state {
                     Available => (),
                     Spent => {
-                        spent += 1
+                        spent += fleet_resources.vector.PLACE_METADATA_BYTES
                     },
                     Reserved => {
-                        reserved += 1
+                        reserved += fleet_resources.vector.PLACE_METADATA_BYTES
                     },
                     Stranded => {
-                        stranded += 1
+                        stranded += fleet_resources.vector.PLACE_METADATA_BYTES
                     },
                 }
             }
@@ -288,29 +291,38 @@ pub fn slots_match(trace: live.SlotTrace) -> bool {
     map.len(nodes) == map.len(trace.funded)
 }
 
-fn simulate_slots(hosts: List[SimHost]) {
+fn simulate_charges(hosts: List[SimHost]) {
     let mut funded: Map[u64, u64] = map.new()
     for host in hosts {
-        map.insert(mut funded, host.node_id, 2)
+        map.insert(mut funded, host.node_id, 2 * fleet_resources.vector.PLACE_METADATA_BYTES)
     }
-    let mut trace = live.slot_trace(take funded)
+    let mut trace = live.charge_trace(take funded)
     let empty: Map[u64, compute.pool.State] = map.new()
     for host in hosts {
         let node = host.node_id
         let mut held: Map[u64, compute.pool.State] = map.new()
         map.insert(mut held, node, Spent)
-        live.slot_transition(mut trace, node, empty, held, PlaceWrite)
+        live.charge_transition(mut trace, node, empty, held, PlaceWrite)
         let mut moving = clone(held)
         map.insert(mut moving, node % list.len(hosts) + 1, Reserved)
-        live.slot_transition(mut trace, node, held, moving, AffinityWrite)
+        live.charge_transition(mut trace, node, held, moving, AffinityWrite)
     }
     // Crash with a ring of unsettled permits. Every node has its own
     // incumbent plus exactly one inbound reservation from its predecessor.
     for host in hosts {
-        list.push(mut trace.recovered, live.slot_balance(host.node_id, 2, 2, 1, 0))
+        list.push(
+            mut trace.recovered,
+            live.charge_balance(
+                host.node_id,
+                2 * fleet_resources.vector.PLACE_METADATA_BYTES,
+                2 * fleet_resources.vector.PLACE_METADATA_BYTES,
+                fleet_resources.vector.PLACE_METADATA_BYTES,
+                0,
+            ),
+        )
     }
-    if !slots_match(trace) {
-        fail("slot replay disagrees with recovery")
+    if !charges_match(trace) {
+        fail("metadata replay disagrees with recovery")
     }
     // A transient overdraft must fail even when a refund repairs the end state.
     let mut excess = clone(trace.deltas[0])
@@ -319,13 +331,13 @@ fn simulate_slots(hosts: List[SimHost]) {
     excess.from_state = Spent
     excess.to_state = Available
     list.push(mut trace.deltas, take excess)
-    if slots_match(trace) {
-        fail("transient overdraw escaped slot replay")
+    if charges_match(trace) {
+        fail("transient overdraw escaped metadata replay")
     }
     let _ = list.remove(mut trace.deltas, list.len(hosts) * 2)
     let _ = list.remove(mut trace.deltas, list.len(hosts) * 2)
     let _ = list.remove(mut trace.deltas, 1)
-    if slots_match(trace) {
+    if charges_match(trace) {
         fail("lost reservation escaped reconciliation")
     }
 }
