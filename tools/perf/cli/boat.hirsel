@@ -1,0 +1,300 @@
+type Guest {
+    id: String,
+    token: String,
+    label: String,
+}
+
+fn inventory(env: Env, label: String) -> Result[Option[String], Fail] waits {
+    let rows = exec(
+        env,
+        BOAT,
+        ["--no-update", "--json", "list", "--all", "--label", clone(label)],
+        "",
+        15,
+    )?
+    Ok(control.boat.inventory(rows) ?=> |why| Unavailable(clone(why)))
+}
+
+fn request_deletion(env: Env, guest: Guest) -> Result[String, Fail] waits {
+    exec(env, BOAT, control.boat.delete_args(guest.id), "", 90)
+}
+
+fn verify_deletion(
+    env: Env,
+    guest: Guest,
+    result: Result[String, Fail],
+) -> Result[String, Fail] waits {
+    if inventory(env, guest.label)? != None {
+        return Error(Producer("guest \(guest.id) still present after delete"))
+    }
+    let (op, completed) = control.boat.deletion(result?, guest.id) ?=> |why| Producer(clone(why))
+    if !completed {
+        let status = exec(
+            env,
+            BOAT,
+            ["--no-update", "--json", "deletion", "status", clone(op)],
+            "",
+            15,
+        )?
+        let (receipt, done) = control.boat.deletion(status, guest.id) ?=> |why| Producer(clone(why))
+        if receipt != op || !done {
+            return Error(Producer("unconfirmed deletion for \(guest.id) operation \(op)"))
+        }
+    }
+    if !string.is_empty(guest.token) {
+        let _ = commit(env, [["boat.deleted", clone(guest.token)]])?
+    }
+    Ok(take op)
+}
+
+fn remove_guest(env: Env, guest: Guest) -> Result[(), Fail] waits {
+    let _ = verify_deletion(env, guest, request_deletion(env, guest))?
+    Ok(())
+}
+
+fn allocate(
+    env: Env,
+    lane: String,
+    class: String,
+    machine: String,
+    ttl: u64,
+    private: bool,
+) -> Result[Guest, Fail] waits {
+    let run = "hirsel-\(core.host.wall_ms(env.c))-\(core.host.mono_ns(env.c))"
+    let label = "hirsel-run=\(run)"
+    let token = if class == "perf" {
+        clone(run)
+    } else {
+        string.new()
+    }
+    let limits = exec(env, BOAT, control.boat.limits_args(), "", 15)?
+    let seconds = if machine == "large" {
+        int.saturating_mul(2u64, ttl)
+    } else {
+        ttl
+    }
+    let lim = control.boat.included_limits(limits, seconds) ?=> |why| Unavailable(clone(why))
+    let now = core.host.wall_ms(env.c) / 1000
+    let admit = control.boat.admit_record(token, class, lane, now, ttl, lim)
+    let _ = commit(env, [take admit])?
+    let mut argv = control.boat.new_args(machine, lane, ttl)
+    list.push(mut argv, "--label")
+    list.push(mut argv, clone(label))
+    if private {
+        for flag in ["--no-snapshots", "--no-monitoring", "--inbound", "boat-only"] {
+            list.push(mut argv, clone(flag))
+        }
+    }
+    let creation = exec(env, BOAT, argv, "", 60)
+    let created = match creation {
+        Ok(raw) => match control.boat.created_id(raw) {
+            Ok(id) => Ok(clone(id)),
+            Error(why) => Error(Producer(clone(why))),
+        },
+        Error(e) => Error(clone(e)),
+    }
+    let guest = match created {
+        Ok(id) => Guest(id: clone(id), token: clone(token), label: clone(label)),
+        Error(e) => {
+            if let Some(take id) = inventory(env, label)? {
+                remove_guest(env, Guest(id: take id, token: clone(token), label: clone(label)))?
+            }
+            return Error(clone(e))
+        },
+    }
+    if !string.is_empty(guest.token) {
+        let marked = commit(
+            env,
+            [["boat.created", clone(guest.token), "\(core.host.wall_ms(env.c)/1000)", "\(ttl)"]],
+        )
+        if let Error(e) = marked {
+            remove_guest(env, guest)?
+            return Error(clone(e))
+        }
+    }
+    Ok(take guest)
+}
+
+fn supervise(env: Env, guest: Guest, command: String) -> Result[String, Fail] waits {
+    let data = exec(
+        env,
+        BOAT,
+        ["--no-update", "--json", "exec", "--timeout", "22", clone(guest.id), clone(command)],
+        "",
+        25,
+    )?
+    Ok(control.boat.guest_output(data) ?=> |why| Producer("\(guest.id): \(why)"))
+}
+
+fn stage_probe(
+    env: Env,
+    g: Guest,
+    digest: String,
+    compressed: Bytes,
+    mut log: String,
+) -> Result[(String, String), Fail] waits {
+    let boot = supervise(env, g, "cat /proc/sys/kernel/random/boot_id")?
+    if string.byte_len(boot) != 36 {
+        return Error(Producer("missing guest boot ID"))
+    }
+    let os = supervise(env, g, "uname -sr")?
+    string.push(mut log, "guest \(g.id) boot \(boot) \(os)\n")
+    let hosts = supervise(
+        env,
+        g,
+        "ip -4 route show default | awk '{for(i=1;i<NF;i++) if($i==\"src\") print $(i+1)}'",
+    )?
+    let addr = control.boat.private_address(hosts) ?=> |why| Unavailable(clone(why))
+    string.push(mut log, "guest \(g.id) private IPv4 \(addr)\n")
+    // Boat-only ingress excludes signed upload URLs. Only the pinned executable
+    // goes through the command API, never a challenge or a reply.
+    let mut offset = 0u64
+    while offset < list.len(compressed) {
+        let end = order.min(offset + 46080u64, list.len(compressed))
+        let encoded = std.base64.encode_string(list.slice(compressed, offset, end))
+        let redir = if offset == 0 {
+            ">"
+        } else {
+            ">>"
+        }
+        let _ = supervise(
+            env,
+            g, "printf %s '\(encoded)' | base64 -d \(redir) /tmp/fleet-probe.gz",
+        )?
+        offset = end
+    }
+    let pin = supervise(
+        env,
+        g,
+        "gzip -dc /tmp/fleet-probe.gz > /tmp/fleet-probe && chmod 500 /tmp/fleet-probe && sha256sum /tmp/fleet-probe",
+    )?
+    if pin != "\(digest)  /tmp/fleet-probe" {
+        return Error(Producer("guest probe digest mismatch"))
+    }
+    string.push(mut log, "verified probe on \(g.id)\n")
+    Ok((take boot, take addr))
+}
+
+fn transport(
+    env: Env,
+    a: Guest,
+    b: Guest,
+    digest: String,
+    compressed: Bytes,
+    mut log: String,
+) -> Result[(), Fail] waits {
+    let (left, server) = stage_probe(env, a, digest, compressed, mut log)?
+    let (right, client) = stage_probe(env, b, digest, compressed, mut log)?
+    if left == right || a.id == b.id {
+        return Error(Producer("guests are not independent"))
+    }
+    string.push(mut log, "receiver \(a.id), sender \(b.id)\n")
+    if exchange(env, a, b, server, client, mut log)? {
+        return Ok(())
+    }
+    let overlay = "ip -o -4 addr show | awk '$2==\"wg0\" {split($4, a, \"/\");print a[1]}'"
+    let x = supervise(env, a, overlay)?
+    let y = supervise(env, b, overlay)?
+    if !string.is_empty(x) && !string.is_empty(y) {
+        let rx = control.boat.private_address(x) ?=> |why| Unavailable(clone(why))
+        let tx = control.boat.private_address(y) ?=> |why| Unavailable(clone(why))
+        string.push(mut log, "provider wg0\n")
+        if exchange(env, a, b, rx, tx, mut log)? {
+            return Ok(())
+        }
+    }
+    Error(Unavailable("private UDP did not reach the other guest"))
+}
+
+fn exchange(
+    env: Env,
+    a: Guest,
+    b: Guest,
+    server: String,
+    client: String,
+    mut log: String,
+) -> Result[bool, Fail] waits {
+    let route = supervise(env, b, "ip -4 route get \(server) from \(client)")?
+    string.push(mut log, "sender route \(route)\n")
+    let counters = "grep '^Udp:' /proc/net/snmp | tail -1"
+    let before = supervise(env, a, counters)?
+    let _ = supervise(env, a, "mkfifo /tmp/ready /tmp/result")?
+    let receiver = "timeout 25 sh -c '/tmp/fleet-probe serve \(server) \(client) | { head -n 1 > /tmp/ready; cat > /tmp/result; }'"
+    let _ = exec(
+        env,
+        BOAT,
+        ["--no-update", "--json", "exec", "--detach", clone(a.id), take receiver],
+        "",
+        10,
+    )?
+    string.push(mut log, "started receiver on \(server)\n")
+    if supervise(env, a, "cat /tmp/ready")? != "bound" {
+        return Error(Producer("UDP receiver failed to bind"))
+    }
+    string.push(mut log, "receiver bound, sending from \(client)\n")
+    let probe = "/tmp/fleet-probe send \(client) \(server)"
+    let sent = supervise(env, b, probe)?
+    string.push(mut log, "direct UDP sender \(sent)\n")
+    let received = supervise(env, a, "cat /tmp/result && unlink /tmp/ready && unlink /tmp/result")?
+    string.push(mut log, "direct UDP receiver \(received)\n")
+    let observed = supervise(env, a, counters)?
+    let neighbor = supervise(env, b, "ip -4 neigh show to \(server) | awk '{print $NF}'")?
+    string.push(
+        mut log, "receiver kernel before \(before), after \(observed), sender neighbor \(neighbor)\n",
+    )
+    let delivered = control.boat.delivered(sent, received) ?=> |why| Producer(clone(why))
+    if !delivered {
+        return Ok(false)
+    }
+    let after = supervise(env, b, probe)?
+    string.push(mut log, "withdrawn UDP sender \(after)\n")
+    if after != "tx=1 rx=0" {
+        return Error(Regression("traffic after UDP listener withdrawal"))
+    }
+    Ok(true)
+}
+
+pub fn fleet_transport(env: Env, revision: String, digest: String) -> Result[Report, Fail] waits {
+    let mut image: Bytes = []
+    std.file.read_bounded(env.data, mut image, "fleet-probe-\(digest)", 16777216)
+        ?=> |_| Invalid("cannot open transport probe")
+    if std.sha256.hex(image) != digest
+        || list.len(image) < 4
+        || list.slice(image, 0, 4) != b"\x7fELF" {
+        return Error(Invalid("wrong transport probe"))
+    }
+    let mut compressed: Bytes = []
+    std.flate.encode(mut compressed, Gzip, image, option.unwrap(std.flate.checked_level(6u8)))
+    let mut log = "Fleet direct transport revision \(revision) probe \(digest) ttl 300s\n"
+    let a = allocate(env, "fleet-receiver", "perf", "default", 300, true)?
+    let mut cohort: List[Guest] = [clone(a)]
+    let outcome = match allocate(env, "fleet-sender", "perf", "default", 300, true) {
+        Error(e) => Error(clone(e)),
+        Ok(b) => {
+            list.push(mut cohort, clone(b))
+            transport(env, a, b, digest, compressed, mut log)
+        },
+    }
+    let mut refused = match outcome {
+        Error(e) => Some(clone(e)),
+        Ok(()) => None,
+    }
+    let mut receipts: List[Result[String, Fail]] = []
+    for guest in cohort {
+        list.push(mut receipts, request_deletion(env, guest))
+    }
+    for i in 0u64 .. list.len(cohort) {
+        let guest = cohort[i]
+        match verify_deletion(env, guest, receipts[i]) {
+            Ok(op) => string.push(mut log, "deleted \(guest.id) verified absent, erased \(op)\n"),
+            Error(e) => {
+                string.push(mut log, "cleanup \(guest.id) failed: \(fail_text(e))\n")
+                if let Some(first) = refused {
+                    string.push(mut log, "first failure: \(fail_text(first))\n")
+                }
+                refused = Some(clone(e))
+            },
+        }
+    }
+    Ok(Report(text: take log, json: None, refused: take refused, note: ""))
+}

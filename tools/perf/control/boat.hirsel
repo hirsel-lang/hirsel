@@ -396,23 +396,6 @@ fn limits_of(doc: std.json.Json) -> Result[ledger.fold.Limits, String] {
     ))
 }
 
-/// Decodes `boat --json limits --all`.
-pub fn limits(src: String) -> Result[ledger.fold.Limits, String] {
-    if string.byte_len(src) > LIMITS_BYTES_MAX {
-        return Error(string.from("limits larger than 1 MiB"))
-    }
-    let decoded = region r {
-        match std.json.parse(r, string.trim(src)) {
-            Ok(doc) => limits_of(doc),
-            Error(_) => Error(string.from("limits are not JSON")),
-        }
-    }
-    match decoded {
-        Ok(l) => Ok(clone(l)),
-        Error(why) => Error(clone(why)),
-    }
-}
-
 /// The reservation record; `token` is empty except for perf, which must carry one.
 pub fn admit_record(
     token: String,
@@ -433,6 +416,58 @@ pub fn admit_record(
     list.push(mut out, "\(l.active_limit)")
     list.push(mut out, "\(l.active)")
     out
+}
+
+fn error_detail(doc: std.json.Json) -> Option[String] {
+    if plan.text_at(doc, "event", "boat") != Ok("error") {
+        return None
+    }
+    let Ok(reason) = plan.text_at(doc, "error", "boat") else {
+        return None
+    }
+    if string.byte_len(reason) > 512 || string.contains(reason, "\n") {
+        return None
+    }
+    Some(take reason)
+}
+
+pub fn refusal_detail(src: String) -> Option[String] {
+    for line in parts(src, "\n") {
+        let detail = region r {
+            match std.json.parse(r, string.trim(line)) {
+                Ok(doc) => error_detail(doc),
+                Error(_) => None,
+            }
+        }
+        if let Some(reason) = detail {
+            return Some(clone(reason))
+        }
+    }
+    None
+}
+
+fn finished(doc: std.json.Json) -> Result[String, String] {
+    if plan.u64_at(doc, "exitCode", "exec")? != 0
+        || plan.bool_at(doc, "timedOut", "exec")?
+        || option.is_some(std.json.field(doc, "stdoutTruncated"))
+            && plan.bool_at(doc, "stdoutTruncated", "exec")? {
+        return Error("incomplete guest command")
+    }
+    let raw = plan.text_at(doc, "stdout", "exec")?
+    Ok(clone(string.trim(raw)))
+}
+
+pub fn guest_output(src: String) -> Result[String, String] {
+    let result = region r {
+        match std.json.parse(r, string.trim(src)) {
+            Ok(doc) => finished(doc),
+            Error(_) => Error(string.from("invalid Boat command result")),
+        }
+    }
+    match result {
+        Ok(out) => Ok(clone(out)),
+        Error(why) => Error(clone(why)),
+    }
 }
 
 /// The one created sandbox id in `boat --json new` output. Any malformed line, error event
@@ -476,6 +511,9 @@ pub fn created_id(stdout: String) -> Result[String, String] {
     }
     if list.len(ids) != 1u64 {
         return Error("expected one created sandbox, saw \(list.len(ids))")
+    }
+    if !lane_ok(ids[0]) || ids[0] == "self" || ids[0] == "current" {
+        return Error("invalid created sandbox ID")
     }
     Ok(clone(ids[0]))
 }
@@ -595,4 +633,135 @@ pub fn summary(vm: String, group: List[Job]) -> String {
     let mut joined = string.new()
     string.join(mut joined, items, ", ")
     "\(vm) (\(total)s): \(joined)"
+}
+
+fn included(doc: std.json.Json, seconds: u64) -> Result[ledger.fold.Limits, String] {
+    if !plan.bool_at(doc, "canStart", "limits")?
+        || plan.u64_at(doc, "nextStartDollars", "limits")? != 0
+        || plan.u64_at(doc, "subscriptionRemainingSeconds", "limits")? < seconds {
+        return Error("insufficient included Boat capacity")
+    }
+    let Some(extra) = std.json.field(doc, "keepGoing") else {
+        return Error("missing paid overflow policy")
+    }
+    if plan.bool_at(extra, "enabled", "keepGoing")? {
+        return Error("paid overflow must be disabled")
+    }
+    limits_of(doc)
+}
+
+pub fn included_limits(src: String, seconds: u64) -> Result[ledger.fold.Limits, String] {
+    if string.byte_len(src) > LIMITS_BYTES_MAX {
+        return Error("limits larger than 1 MiB")
+    }
+    let decoded = region r {
+        match std.json.parse(r, string.trim(src)) {
+            Ok(doc) => included(doc, seconds),
+            Error(_) => Error(string.from("limits are not JSON")),
+        }
+    }
+    match decoded {
+        Ok(l) => Ok(clone(l)),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+fn listed(doc: std.json.Json) -> Result[Option[String], String] {
+    let Some(page) = std.json.field(doc, "pageInfo") else {
+        return Error("missing Boat page")
+    }
+    if plan.bool_at(page, "hasMore", "pageInfo")? {
+        return Error("incomplete Boat inventory")
+    }
+    let Some(items) = std.json.field(doc, "sandboxes") else {
+        return Error("missing Boat inventory")
+    }
+    if std.json.array_len(items) == Some(0u64) {
+        return Ok(None)
+    }
+    if std.json.array_len(items) != Some(1u64) {
+        return Error("ambiguous Boat label")
+    }
+    let vm = option.unwrap(std.json.array_get(items, 0))
+    let id = plan.text_at(vm, "id", "sandbox")?
+    if !lane_ok(id) || id == "self" || id == "current" {
+        return Error("invalid sandbox ID")
+    }
+    Ok(Some(take id))
+}
+
+pub fn inventory(src: String) -> Result[Option[String], String] {
+    let result = region r {
+        match std.json.parse(r, string.trim(src)) {
+            Ok(doc) => listed(doc),
+            Error(_) => Error(string.from("invalid Boat inventory")),
+        }
+    }
+    match result {
+        Ok(id) => Ok(clone(id)),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+fn operation(doc: std.json.Json, vm: String) -> Result[(String, bool), String] {
+    let Some(op) = std.json.field(doc, "operation") else {
+        return Error("missing deletion operation")
+    }
+    let id = plan.text_at(op, "id", "operation")?
+    if !lane_ok(id)
+        || !string.starts_with(id, "bdop_")
+        || plan.text_at(op, "kind", "operation")? != "sandbox"
+        || plan.text_at(op, "targetId", "operation")? != vm {
+        return Error("wrong deletion target")
+    }
+    Ok((take id, plan.text_at(op, "status", "operation")? == "completed"))
+}
+
+pub fn deletion(src: String, vm: String) -> Result[(String, bool), String] {
+    let result = region r {
+        match std.json.parse(r, string.trim(src)) {
+            Ok(doc) => operation(doc, vm),
+            Error(_) => Error(string.from("invalid Boat deletion receipt")),
+        }
+    }
+    match result {
+        Ok(info) => Ok(clone(info)),
+        Error(why) => Error(clone(why)),
+    }
+}
+
+pub fn private_address(src: String) -> Result[String, String] {
+    let mut address = string.new()
+    for part in parts(string.trim(src), " ") {
+        if let Ok(V4(a, b, _, _)) = std.net.parse_ip(part) {
+            if a == 10 || a == 172 && b >= 16 && b <= 31 || a == 192 && b == 168 {
+                if !string.is_empty(address) {
+                    return Error("ambiguous private guest address")
+                }
+                address = clone(part)
+            }
+        }
+    }
+    if string.is_empty(address) {
+        return Error("no private IPv4 guest address")
+    }
+    Ok(take address)
+}
+
+pub fn delivered(sent: String, received: String) -> Result[bool, String] {
+    // Linux WireGuard can return ENOKEY before accepting a datagram.
+    if received == "rx=0 tx=0"
+        && list.contains(
+            ["tx=1 rx=0", "tx=0 rx=0 unreachable", "tx=0 rx=0 refused", "tx=0 rx=0 OS error 126"],
+            sent,
+        ) {
+        return Ok(false)
+    }
+    let Some(hash) = string.strip_prefix(sent, "tx=1 rx=1 sha256=") else {
+        return Error("missing UDP exchange")
+    }
+    if !model.wire.is_hex(hash, 64) || received != sent {
+        return Error("guest UDP observations disagree")
+    }
+    Ok(true)
 }
