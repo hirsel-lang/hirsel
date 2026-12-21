@@ -239,12 +239,6 @@ fn arm_image(
     Ok((size, take obj))
 }
 
-type Partition: codec {
-    root: Inline[u8, 32],
-    entry: u32,
-    members: List[hcompiler.member.Member],
-}
-
 pub const BUILD_LIMIT: u64 = 134217728
 
 pub fn batch_limit(previous: Option[u64], value: String) -> Result[u64, String] {
@@ -264,18 +258,6 @@ pub fn check_batch(size: u64, limit: u64) -> Result[(), String] {
         return Error("build batch exceeds the \(limit) byte limit")
     }
     Ok(())
-}
-
-fn partition_limits() -> admission.publication.Limits {
-    admission.publication.Limits(
-        recipe_bytes: BUILD_LIMIT,
-        closure_objects: 65536,
-        object_bytes: BUILD_LIMIT,
-        decoded_bytes: 536870912,
-        members: 65536,
-        edges: 1048576,
-        nesting: 128,
-    )
 }
 
 // Grant declarations name the resources of the final program. No policy,
@@ -310,202 +292,155 @@ pub fn remote_launch(plan: hcompiler.release.Prepared) -> Result[hcompiler.relea
     Ok(take launch)
 }
 
-pub fn compile_partition(take closure: Bytes) -> Result[Bytes, String] {
-    if list.len(closure) < 42 {
-        return Error("invalid build closure")
-    }
-    check_batch(list.len(closure), BUILD_LIMIT)?
-    let mut root = [0u8; 32]
-    for i in 0u64 .. 32 {
-        root[i] = closure[10 + i]
-    }
-    let limits = partition_limits()
-    let mut d = admission.publication.debit(limits, root)
-    let candidate = admission.publication.decode_recipe_bundle(take closure, mut d)
-        ?=> |e| admission_error_text(e)
-    let _ = admission.publication.reached_program(candidate, mut d) ?=> |e| admission_error_text(e)
-    let recipe = view candidate.recipe
-    if recipe.launch.target != "x86_64-unknown-linux-gnu"
-        || recipe.launch.backend != 0
-        || recipe.launch.sizing != None
-        || !list.is_empty(recipe.foreign_modules)
-        || !list.is_empty(recipe.archives) {
-        return Error("unsupported remote release unit")
-    }
-    for g in recipe.launch.grants {
-        if !portable_grant(g.kind)
-            || list.is_empty(g.values)
-            || g.policy != None
-            || option.is_some(g.archive) {
-            return Error("unsupported remote grant")
-        }
-    }
-    let objects = objects_from_candidate(candidate, mut d) ?=> |e| error_text(e)
-    if list.is_empty(recipe.values) && list.is_empty(recipe.launch.grants) {
-        match compile_members(root, recipe, objects, Serve, limits, hcompiler.member.X86_64Linux) {
-            Ok((entry, take members)) => return encode_partition(root, entry, take members),
-            Error(RuntimeRequired)
-                | Error(CoreTranslateFailed(..))
-                | Error(UnsupportedConstruct(_)) => {},
-            Error(e) => return Error(error_text(e)),
-        }
-    }
-    // Runtime-dependent entries (including indirect Result returns) need
-    // the admitted closure. Return relocatable code, never a launch image.
-    let proc = runtime_process(candidate, take objects, false, mut d) ?=> |e| error_text(e)
-    let place_project.Process(image: take raw, ..) = take proc
-    let mut image = take raw
-    image.header.coreir = root
-    let hirsel_mod.Written(raw: take encoded, ..) = hirsel_mod.encode_owned(take image)?
-    Ok(take encoded)
+pub opaque type Expected {
+    root: Inline[u8, 32],
+    plan: hcompiler.native.ReleasePlan,
 }
 
-fn encode_partition(
-    root: Inline[u8, 32],
-    entry: u32,
-    take members: List[hcompiler.member.Member],
-) -> Result[Bytes, String] {
-    let c: std.codec.Codec[Partition] = std.codec.of()
-    let mut out: Bytes = []
-    std.codec.encode(c, mut out, Partition(root, entry, members: take members))
-        ?=> |_| "cannot encode compiled members"
+pub fn release_partition(
+    plan: hcompiler.release.Prepared,
+    limit: u64,
+) -> Result[(Bytes, Expected), String] {
+    let _ = remote_launch(plan)?
+    check_batch(0, limit)?
+    let (bodies, take expected) = hcompiler.native.release_request(plan.m, plan.c)?
+    let mut raw = b"HIRSCLOS\x01\x03"
+    list.fill(mut raw, 32, 0u8)
+    list.append(mut raw, b"HIRDIR\x01")
+    let codec: std.codec.Codec[hcompiler.ir.Body] = std.codec.of()
+    for (id, body) in bodies {
+        list.put_word_le(mut raw, id)
+        std.codec.encode(codec, mut raw, body) ?=> |_| "cannot encode Direct body"
+        check_batch(list.len(raw), limit)?
+    }
+    let root = std.sha256.hash(list.slice(raw, 42, list.len(raw)))
+    for i in 0u64 .. 32 {
+        raw[10 + i] = root[i]
+    }
+    Ok((take raw, Expected(root, plan: take expected)))
+}
+
+pub fn compile_partition(take raw: Bytes) -> Result[Bytes, String] {
+    check_batch(list.len(raw), BUILD_LIMIT)?
+    let limit = BUILD_LIMIT
+    if list.len(raw) <= 49
+        || list.len(raw) > limit
+        || list.slice(raw, 0, 10) != b"HIRSCLOS\x01\x03"
+        || list.slice(raw, 42, 49) != b"HIRDIR\x01" {
+        return Error("invalid Direct closure")
+    }
+    let root = std.sha256.hash(list.slice(raw, 42, list.len(raw)))
+    if list.slice(raw, 10, 42) != bytebuf.view_inline(root, 0, 32) {
+        return Error("wrong Direct closure identity")
+    }
+    let mut out = b"HIRPART\x01"
+    list.append(mut out, bytebuf.view_inline(root, 0, 32))
+    list.fill(mut out, 32, 0u8)
+    let input: std.codec.Codec[hcompiler.ir.Body] = std.codec.of()
+    let output: std.codec.Codec[hcompiler.member.Member] = std.codec.of()
+    let mut at = 49u64
+    let mut seen: Map[u32, bool] = map.new()
+    while at < list.len(raw) {
+        if list.len(raw) - at < 4 {
+            return Error("truncated release member")
+        }
+        let id: u32 = list.word_le(raw, at)
+        at += 4
+        if id >= 0xfffffffeu32 || map.get(seen, id) != None {
+            return Error("invalid release member identity")
+        }
+        map.insert(mut seen, id, true)
+        let body = std.codec.take_with(raw, mut at, input) ?=> |_| "invalid Direct body"
+        let item = hcompiler.native.compile_release_member(id, body)?
+        std.codec.encode(output, mut out, item) ?=> |_| "cannot encode release member"
+        if list.len(out) > limit {
+            return Error("release partition exceeds batch limit")
+        }
+    }
+    let digest = std.sha256.hash(list.slice(out, 72, list.len(out)))
+    for i in 0u64 .. 32 {
+        out[40 + i] = digest[i]
+    }
     Ok(take out)
 }
 
-fn checked_partition(root: Inline[u8, 32], data: Bytes) -> Result[Partition, String] {
-    let c: std.codec.Codec[Partition] = std.codec.of()
-    let Partition(
-        root: found,
-        entry,
-        members: take members,
-    ) = std.codec.decode(c, data) ?=> |_| "invalid compiled members"
-    if root != found || int.widen::[u32, u64](entry) >= list.len(members) {
+fn read_partition(
+    root: Inline[u8, 32],
+    data: Bytes,
+) -> Result[Map[u32, hcompiler.member.Member], String] {
+    if list.len(data) <= 72
+        || list.slice(data, 0, 8) != b"HIRPART\x01"
+        || list.slice(data, 8, 40) != bytebuf.view_inline(root, 0, 32) {
         return Error("wrong partition identity")
     }
-    for i in 0u64 .. list.len(members) {
-        let m = view members[i]
-        if m.header.target != hcompiler.member.X86_64Linux
-            || m.header.backend != hcompiler.member.DIRECT
-            || m.header.origin != hcompiler.member.Function(int.narrow(i))
-            || !result.is_ok(hcompiler.member.validate(m)) {
+    let digest = std.sha256.hash(list.slice(data, 72, list.len(data)))
+    if list.slice(data, 40, 72) != bytebuf.view_inline(digest, 0, 32) {
+        return Error("corrupt release partition")
+    }
+    let codec: std.codec.Codec[hcompiler.member.Member] = std.codec.of()
+    let mut items: Map[u32, hcompiler.member.Member] = map.new()
+    let mut at = 72u64
+    while at < list.len(data) {
+        let item = std.codec.take_with(data, mut at, codec) ?=> |_| "invalid release member"
+        let hcompiler.member.Function(id) = item.header.origin else {
+            return Error("invalid partition origin")
+        }
+        if item.header.target != hcompiler.member.X86_64Linux
+            || item.header.backend != hcompiler.member.DIRECT
+            || id >= 0xfffffffeu32
+            || option.is_some(map.get(items, id))
+            || !result.is_ok(hcompiler.member.validate(item)) {
             return Error("invalid partition member")
         }
+        map.insert(mut items, id, take item)
     }
-    Ok(Partition(root, entry, members: take members))
+    Ok(take items)
+}
+
+fn partition_session(
+    take expected: Expected,
+    data: Bytes,
+) -> Result[hcompiler.native.Session, String] {
+    let Expected(root, plan: take plan) = take expected
+    let items = read_partition(root, data)?
+    hcompiler.native.release_session(take plan, take items)
 }
 
 pub fn validate_partition(root: Inline[u8, 32], data: Bytes) -> Result[(), String] {
-    if runtime_partition(data) {
-        let image = checked_module(root, data)?
-        let mut obj = object(clone(image.text), clone(image.data))
-        references(mut obj, image.imports, image.text_fixups, image.data_fixups)?
-    } else {
-        let _ = checked_partition(root, data)?
+    if list.len(data) > BUILD_LIMIT {
+        return Error("release partition exceeds batch limit")
     }
+    let _ = read_partition(root, data)?
     Ok(())
 }
 
-pub fn link_partition(
-    root: Inline[u8, 32],
-    unit: bool,
-    exit_status: bool,
-    data: Bytes,
-) -> Result[Bytes, String] {
-    let Partition(entry, members: take members, ..) = checked_partition(root, data)?
-    let (
-        _,
-        _,
-        _,
-        take elf,
-    ) = link_members(entry, take members, unit, exit_status) ?=> |e| error_text(e)
-    Ok(take elf)
-}
-
-pub fn runtime_partition(data: Bytes) -> bool {
-    list.len(data) >= 8 && list.slice(data, 0, 8) == b"HIRMOD\x00\x03"
-}
-
-fn checked_module(root: Inline[u8, 32], data: Bytes) -> Result[hirsel_mod.Image, String] {
-    let image = hirsel_mod.read(data)?
-    if image.header.target != 0
-        || image.header.backend != hirsel_mod.DIRECT
-        || image.header.coreir != root
-        || image.header.density != hirsel_mod.EDIT
-        || image.header.abi != hirsel_mod.abi()
-        || list.is_empty(image.entries)
-        || image.entries[0].role != place_project.PROGRAM
-        || int.widen::[u32, u64](image.entries[0].text) >= list.len(image.text) {
-        return Error("invalid runtime partition")
-    }
-    for i in 1u64 .. list.len(image.entries) {
-        if image.entries[i].role != hirsel_mod.LOCAL_CALLABLE {
-            return Error("unexpected program export")
-        }
-    }
-    Ok(take image)
-}
-
-// All startup data comes from the client's original recipe. The signed
-// partition supplies only the Direct module for the exact program root.
-fn partition_process(
-    root: Inline[u8, 32],
-    take closure: Bytes,
-    data: Bytes,
-) -> Result[(admission.publication.Launch, place_project.Process), String] {
-    let image = checked_module(root, data)?
-    let mut d = admission.publication.debit(partition_limits(), root)
-    let candidate = admission.publication.decode_recipe_bundle(take closure, mut d)
-        ?=> |e| admission_error_text(e)
-    let reached = admission.publication.reached_program(candidate, mut d)
-        ?=> |e| admission_error_text(e)
-    let r = view candidate.recipe
-    let main = view r.exports[find_serve_export(r) ?=> |e| error_text(e)]
-    if reached.root != root
-        || image.entries[0].identity != place_project.member(main.target.identity) {
-        return Error("wrong partition entry")
-    }
-    let annex = admit_serving.entry_annex(candidate, reached.body, mut d)
-        ?=> |e| admission_error_text(e)
-    let Some(params) = view annex.parameters else {
-        return Error("missing startup parameters")
-    }
-    let entry = image.entries[0].text
-    Ok((
-        clone(r.launch),
-        place_project.Process(
-            image: take image,
-            entry,
-            activation: None,
-            revision: place_project.code_revision(main.target.address),
-            parameters: clone(params),
-            publication: None,
-        ),
-    ))
-}
-
 pub fn link_runtime_partition(
-    root: Inline[u8, 32],
-    take closure: Bytes,
+    plan: hcompiler.release.Prepared,
+    take expected: Expected,
     data: Bytes,
     shell: Bytes,
+    take descriptor: Bytes,
 ) -> Result[Bytes, String] {
-    let (launch, proc) = partition_process(root, take closure, data)?
-    let opts = StartupOptions(
-        mode: Serve,
-        allowance: None,
-        source: None,
-        guest: None,
-        compiler_id: [0; 32],
-        exec_bases: [],
+    let mut session = partition_session(take expected, data)?
+    let mut rules = string.new()
+    std.string.join(mut rules, plan.net, ";")
+    let grants = hcompiler.native.manifest_grants(plan.m, plan.c, plan.dirs, rules, None)?
+    let pin = hcompiler.standalone.Pin(
+        target: hcompiler.member.X86_64Linux,
+        shell_digest: Some(take descriptor),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 67108864,
     )
-    let (obj, start, entry) = process_object(launch, proc, opts) ?=> |e| error_text(e)
-    if start.units {
-        return Error("remote program requires a units shell")
-    }
-    let Some(
-        take image,
-    ) = shell_image(shell, hcompiler.member.X86_64Linux, obj, start, entry, launch)? else {
-        return Error("remote program requires a compatible runtime shell")
-    }
+    let image = hcompiler.standalone.compile_standalone(
+        mut session,
+        plan.m,
+        plan.c,
+        grants,
+        shell,
+        pin,
+    )
+        ?=> |f| hcompiler.standalone.fault_text(f)
     Ok(take image)
 }

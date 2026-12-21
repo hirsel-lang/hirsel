@@ -1029,6 +1029,58 @@ fn compile_waves(
         batch.marks.encoded = batch.marks.lowered
         return Ok(())
     }
+    let (
+        slots,
+        lower_err,
+    ) = lower_slots(
+        s,
+        prefix,
+        mut marks,
+        m,
+        c,
+        mut p,
+        mut seen,
+        mut pending,
+        allow_hooks,
+        launcher,
+        mut batch,
+        track_batch,
+    )?
+    batch.marks.lowered = clock_ns()
+    if compile_batch_parallel(m, c, slots, target, launcher, lower_err, mut members)? {
+        batch.marks.encoded = clock_ns()
+        return Ok(())
+    }
+    for slot in slots {
+        let item = match view slot {
+            ReadyMember(ready) => ir.dup(ready),
+            CompileMember(id, body) => compile_body_job(m, c, body, id, target, launcher)?,
+        }
+        ir.push(mut members, take item)
+    }
+    if let Some(take why) = take lower_err {
+        return Error(take why)
+    }
+    batch.marks.encoded = clock_ns()
+    Ok(())
+}
+
+fn lower_slots(
+    s: Session,
+    initial: Option[Digest],
+    mut marks: check.TypeMarks,
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut seen: List[bool],
+    mut pending: List[u32],
+    allow_hooks: bool,
+    launcher: bool,
+    mut batch: Batch,
+    track_batch: bool,
+) -> Result[(List[MemberSlot], Option[String]), String] {
+    let mut prefix = initial
+    let n = list.len(c.signatures)
     let mut slots: List[MemberSlot] = ir.empty_list()
     let mut lower_err: Option[String] = None
     let mut next = 0u64
@@ -1149,21 +1201,142 @@ fn compile_waves(
             break
         }
     }
-    batch.marks.lowered = clock_ns()
-    if compile_batch_parallel(m, c, slots, target, launcher, lower_err, mut members)? {
-        batch.marks.encoded = clock_ns()
-        return Ok(())
+    Ok((take slots, take lower_err))
+}
+
+pub opaque type ReleasePlan {
+    order: List[u32],
+    rows: List[Input],
+    hooks: Map[u32, member.Member],
+}
+
+pub opaque type ReleasePartition {
+    order: List[u32],
+    rows: List[Input],
+    items: Map[u32, member.Member],
+}
+
+// Only the uncompiled Direct bodies cross the worker boundary. Keep hooks,
+// definition names and link order in the client that checked the program.
+pub fn release_request(
+    m: source.syntax.Module,
+    c: check.Checked,
+) -> Result[(List[(u32, ir.Body)], ReleasePlan), String] {
+    let Some(entry) = c.entry else {
+        return Error("missing release entry")
     }
-    for slot in slots {
-        let item = match view slot {
-            ReadyMember(ready) => ir.dup(ready),
-            CompileMember(id, body) => compile_body_job(m, c, body, id, target, launcher)?,
-        }
-        ir.push(mut members, take item)
+    check_layouts(m, c, true)?
+    let s = one_shot()
+    let mut batch = Batch(
+        target: member.X86_64Linux,
+        next: inputs(true),
+        shared: ir.empty_list(),
+        marks: unmarked(),
+    )
+    let mut marks = check.type_marks(c)
+    let mut p = lower.plan_bodies(
+        m,
+        c,
+        None,
+        STATE,
+        0,
+        s.inputs.probes,
+        mut batch.next.probes,
+        mut marks,
+        false,
+    )
+    if let Error(why) = view p.admission {
+        return Error(ir.dup(why))
     }
-    if let Some(take why) = take lower_err {
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(c.signatures), false)
+    let mut pending: List[u32] = ir.empty_list()
+    enqueue(mut seen, mut pending, entry)?
+    let hooks = !p.tasks && has_compiler_units(m)
+    let (
+        slots,
+        fault,
+    ) = lower_slots(
+        s,
+        None,
+        mut marks,
+        m,
+        c,
+        mut p,
+        mut seen,
+        mut pending,
+        hooks,
+        false,
+        mut batch,
+        true,
+    )?
+    if let Some(take why) = take fault {
         return Error(take why)
     }
-    batch.marks.encoded = clock_ns()
+    let mut local: Map[u32, member.Member] = map.new()
+    let mut bodies: List[(u32, ir.Body)] = ir.empty_list()
+    for take slot in take slots {
+        match take slot {
+            ReadyMember(take item) => {
+                let member.Function(id) = item.header.origin else {
+                    return Error("invalid release hook")
+                }
+                ir.map_insert(mut local, id, take item)
+            }
+            CompileMember(id, take body) => ir.push(mut bodies, (id, take body)),
+        }
+    }
+    let Batch(next: Inputs(rows: take rows, ..), ..) = take batch
+    Ok((take bodies, ReleasePlan(order: take pending, rows: take rows, hooks: take local)))
+}
+
+pub fn compile_release_member(id: u32, body: ir.Body) -> Result[member.Member, String] {
+    compile_target(body, id, member.X86_64Linux)
+}
+
+pub fn release_session(
+    take plan: ReleasePlan,
+    take compiled: Map[u32, member.Member],
+) -> Result[Session, String] {
+    let ReleasePlan(order: take order, rows: take rows, hooks: take hooks) = take plan
+    let mut items = take compiled
+    if map.len(items) + map.len(hooks) != list.len(order) {
+        return Error("wrong release member count")
+    }
+    for id in order {
+        if option.is_some(map.get(items, id)) == option.is_some(map.get(hooks, id)) {
+            return Error("wrong release member set")
+        }
+    }
+    for (id, hook) in hooks {
+        ir.map_insert(mut items, id, ir.dup(hook))
+    }
+    let mut s = one_shot()
+    s.partition = Some(ReleasePartition(order: take order, rows: take rows, items: take items))
+    Ok(take s)
+}
+
+fn append_partition(
+    take partition: ReleasePartition,
+    entry: u32,
+    mut batch: Batch,
+    mut members: List[member.Member],
+) -> Result[(), String] {
+    let ReleasePartition(order, rows: take rows, items: take compiled) = take partition
+    if batch.target != member.X86_64Linux || !batch.next.object || order[0] != entry {
+        return Error("wrong release target or entry")
+    }
+    let mut items = take compiled
+    for id in order {
+        let Some(take item) = ir.map_remove(mut items, id) else {
+            return Error("missing release member")
+        }
+        ir.map_insert(mut batch.next.index, id, list.len(members) - 1)
+        ir.push(mut members, take item)
+    }
+    for take row in take rows {
+        ir.push(mut batch.next.rows, take row)
+    }
+    batch.next.reused = list.len(order)
     Ok(())
 }
