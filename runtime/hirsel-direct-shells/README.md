@@ -144,12 +144,12 @@ require a separate host lease and type witness.
 ## Linux
 
 Run from the checkout root on Linux x86-64 with GNU binutils, a C compiler,
-OpenSSL 3 development files and LLD. Set `LLD_DIR` to the directory containing
-`ld.lld` if needed. Keep the output directory relative to the checkout so
+and OpenSSL 3 development files. Keep the output directory relative to the checkout so
 the [native test driver](../hirsel-native-tests/README.md) can read it.
 The runtime driver bootstraps the [Hirsel builder](../hirsel-native-tests/direct_build.hirsel)
-and launcher from the checkout. The [Linux linker](../hirsel-native-tests/direct_linux.hirsel)
-checks the slot signatures, symbol tables, link maps and startup refusal
+and launcher from the checkout. `rt-build --runtime-link`
+[links the shells](../../compiler/hirsel-runtime-build/README.md#linux-links). The [Linux driver](../hirsel-native-tests/direct_linux.hirsel)
+checks the slot signatures, symbol tables and startup refusal
 for each shell. The build directory may also be an absolute path outside
 the checkout when only the shells are needed.
 
@@ -179,16 +179,16 @@ cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$d/launcher.o" -o 
 
 For builds that modify the assembled sources, use the native driver
 with an existing work directory. The private fault fixtures replace
-selected functions between assembly and linking. Pass an absolute path
-to `ld.lld` when compiling the four ordinary units into `runtime.o` and
-the Exec loader into `loader.o` in one step.
+selected functions between assembly and linking. `components` also accepts
+the builder, to compile the four ordinary units into `runtime.o` and
+the Exec loader into `loader.o` in one step. Pass its absolute path.
 
 ```sh
 "$d/launch" "$d/driver" "$d" components "$work" --assemble linux-x86_64
 # Keep loader.o separate when combining the other units into runtime.o
-"$d/launch" "$d/driver" "$d" link "$work" x86_64 "${LLD_DIR:-/usr/lib/llvm-21/bin}"
+"$d/launch" "$d/driver" "$d" link "$work" x86_64 "$PWD/$rt_build"
 # Or build runtime.o from unmodified sources
-"$d/launch" "$d/driver" "$d" components "$work" "$rt_build" "${LLD_DIR:-/usr/lib/llvm-21/bin}/ld.lld" x86_64
+"$d/launch" "$d/driver" "$d" components "$work" "$PWD/$rt_build" x86_64
 ```
 
 The [dispatch driver](../hirsel-native-tests/direct.hirsel) checks the

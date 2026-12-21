@@ -23,4 +23,4 @@ endif
 	"$(RT_BUILD)" --runtime-build --target=$(TARGET) --emit=obj <"$(OUT)/host.hirsel" >"$(OUT)/host.o"
 	cc $(ENTRY) "$(OUT)/host.o" -o "$(OUT)/host"
 	chmod 500 "$(OUT)/host"
-	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LLD_DIR,LD64_LLD,LD64,QEMU_LD_PREFIX
+	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LD64_LLD,LD64,QEMU_LD_PREFIX

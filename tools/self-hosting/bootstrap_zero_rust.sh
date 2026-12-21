@@ -43,7 +43,6 @@ fi
 if [[ ${1:-} == --cross ]]; then
     stage=$(realpath "${2:?pass the prepared x86 stage}")
     target=${3:?pass linux-arm64 or darwin-arm64}
-    asset=$(realpath "${4:?pass the pinned downloads directory or Zig libSystem.tbd}")
     cd "$root"
     case $target in
         linux-arm64) triple=aarch64-unknown-linux-gnu ;;
@@ -57,9 +56,12 @@ if [[ ${1:-} == --cross ]]; then
     tasks=()
     if [[ $target == linux-arm64 ]]; then
         program=$out/hirsel-target-shell
-        descriptor=$("$cli" self-host empty-shell --target "$triple" --downloads "$asset" \
-            --out "$out" --repo "$root" --json | jq -er .descriptor_digest)
+        "$cli" build compiler/hirsel-runtime-build --frozen -o "$out/rt-build"
+        "$out/rt-build" --runtime-link --target="$target" --emit=shell >"$program"
+        descriptor=$("$cli" self-host empty-shell --target "$triple" --shell "$program" --json |
+            jq -er .descriptor_digest)
     else
+        asset=$(realpath "${4:?pass the Zig libSystem.tbd}")
         program=$out/program.tbd
         "$cli" self-host darwin-tbd --zig-tbd "$asset" >"$program"
         descriptor=$(sha256sum "$program" | cut -d' ' -f1)

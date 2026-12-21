@@ -1,0 +1,414 @@
+// Combines this builder's own Linux objects, either into one object or into a
+// Direct target shell. Anything the emitter does not write is refused.
+type Place: plain + key = Absent | Code | Data | Thread | Host
+
+type LinkSymbol {
+    name: String,
+    kind: u8,
+    bind: u8,
+    place: Place,
+    value: u64,
+    size: u64,
+}
+
+// Addends and displacements are two's complement words.
+type LinkRow: plain {
+    at: u64,
+    kind: u32,
+    symbol: u64,
+    addend: u64,
+}
+
+type Linked {
+    arm: bool,
+    code: Bytes,
+    data: Bytes,
+    frames: Bytes,
+    thread: u64,
+    symbols: List[LinkSymbol],
+    globals: Map[String, u64],
+    code_rows: List[LinkRow],
+    data_rows: List[LinkRow],
+    frame_rows: List[LinkRow],
+}
+
+const LINK_LIMIT: u64 = 67108864
+
+const NONE: u64 = 0xffffffffffffffff
+
+fn linked(arm: bool) -> Linked {
+    Linked(
+        arm: arm,
+        code: [],
+        data: [],
+        frames: [],
+        thread: 0,
+        symbols: [],
+        globals: map.new(),
+        code_rows: [],
+        data_rows: [],
+        frame_rows: [],
+    )
+}
+
+fn up(x: u64, align: u64) -> u64 {
+    (x + align - 1) / align * align
+}
+
+fn pad(mut out: Bytes, size: u64) {
+    list.fill(mut out, size - list.len(out), 0)
+}
+
+fn align_code(mut l: Linked) -> u64 {
+    let size = list.len(l.code)
+    list.fill(
+        mut l.code,
+        up(size, 16) - size,
+        if l.arm {
+            0u8
+        } else {
+            0xccu8
+        },
+    )
+    list.len(l.code)
+}
+
+fn table_name(raw: Bytes, table: (u64, u64), at: u64) -> Result[String, String] {
+    if at >= table.1 {
+        return Error("object name is out of range")
+    }
+    let Some(end) = list.find_byte(raw, table.0 + at, table.0 + table.1, 0) else {
+        return Error("object name is unterminated")
+    }
+    let name = string.from_utf8(clone(list.slice(raw, table.0 + at, end)))
+        ?=> |_| "object name is not UTF-8"
+    Ok(take name)
+}
+
+fn object_table(raw: Bytes, header: u64) -> Result[(u64, u64), String] {
+    let at: u64 = list.word_le(raw, header + 24)
+    let size: u64 = list.word_le(raw, header + 32)
+    if at > list.len(raw) || size > list.len(raw) - at {
+        return Error("object section is out of range")
+    }
+    Ok((at, size))
+}
+
+fn global(mut l: Linked, take next: LinkSymbol) -> Result[u64, String] {
+    let Some(found) = map.get(l.globals, next.name) else {
+        let id = list.len(l.symbols)
+        map.insert(mut l.globals, clone(next.name), id)
+        list.push(mut l.symbols, take next)
+        return Ok(id)
+    }
+    let id = found
+    if next.place != Absent {
+        if l.symbols[id].place == Absent || (l.symbols[id].bind == 2 && next.bind == 1) {
+            l.symbols[id] = take next
+        } else if next.bind == 1 {
+            return Error("duplicate definition \(next.name)")
+        }
+    }
+    Ok(id)
+}
+
+fn object_rows(
+    raw: Bytes,
+    table: (u64, u64),
+    ids: List[u64],
+    base: u64,
+    size: u64,
+    mut rows: List[LinkRow],
+) -> Result[(), String] {
+    for i in 0u64 .. table.1 / 24 {
+        let row = table.0 + 24 * i
+        let at: u64 = list.word_le(raw, row)
+        let kind: u32 = list.word_le(raw, row + 8)
+        let index: u32 = list.word_le(raw, row + 12)
+        let symbol: u64 = int.widen(index)
+        if at >= size || symbol == 0 || symbol >= list.len(ids) {
+            return Error("object relocation is out of range")
+        }
+        list.push(
+            mut rows,
+            LinkRow(
+                at: base + at,
+                kind: kind,
+                symbol: ids[symbol],
+                addend: list.word_le(raw, row + 16),
+            ),
+        )
+    }
+    Ok(())
+}
+
+fn add_object(mut l: Linked, raw: Bytes) -> Result[(), String] {
+    let machine = if l.arm {
+        183u16
+    } else {
+        62u16
+    }
+    if list.len(raw) < 64
+        || list.slice(raw, 0, 7) != b"\x7fELF\x02\x01\x01"
+        || list.word_le::[u16](raw, 16) != 1
+        || list.word_le::[u16](raw, 18) != machine {
+        return Error("expected a relocatable object for the target")
+    }
+    let sections: u64 = list.word_le(raw, 40)
+    let count: u64 = int.widen(list.word_le::[u16](raw, 60))
+    let strings: u64 = int.widen(list.word_le::[u16](raw, 62))
+    if sections > list.len(raw) || count > (list.len(raw) - sections) / 64 || strings >= count {
+        return Error("object section table is out of range")
+    }
+    let names = object_table(raw, sections + 64 * strings)?
+    let mut tables: Map[String, (u64, u64)] = map.new()
+    let mut places: List[Place] = [Absent]
+    let mut thread = 0u64
+    for i in 1u64 .. count {
+        let header = sections + 64 * i
+        let name = table_name(raw, names, int.widen(list.word_le::[u32](raw, header)))?
+        let size: u64 = list.word_le(raw, header + 32)
+        list.push(
+            mut places,
+            match name {
+                ".text" => Code,
+                ".data" => Data,
+                ".tbss" => Thread,
+                ".symtab"
+                    | ".strtab"
+                    | ".eh_frame"
+                    | ".rela.text"
+                    | ".rela.data"
+                    | ".rela.eh_frame" => Absent,
+                ".note.GNU-stack" => {
+                    if list.word_le::[u64](raw, header + 8) != 0 {
+                        return Error("object asks for an executable stack")
+                    }
+                    Absent
+                },
+                _ => return Error("unexpected object section \(name)"),
+            },
+        )
+        if name == ".tbss" {
+            thread = size
+            continue
+        }
+        let table = object_table(raw, header)?
+        if option.is_some(map.get(tables, name)) {
+            return Error("duplicate object section \(name)")
+        }
+        map.insert(mut tables, take name, table)
+    }
+    let empty = (0u64, 0u64)
+    let text = map.get_or(tables, ".text", empty)
+    let data = map.get_or(tables, ".data", empty)
+    let frames = map.get_or(tables, ".eh_frame", empty)
+    let table = map.get_or(tables, ".symtab", empty)
+    let code_base = align_code(mut l)
+    let data_base = up(list.len(l.data), 8)
+    let frame_base = list.len(l.frames)
+    let thread_base = l.thread
+    list.append(mut l.code, list.slice(raw, text.0, text.0 + text.1))
+    pad(mut l.data, data_base)
+    list.append(mut l.data, list.slice(raw, data.0, data.0 + data.1))
+    list.append(mut l.frames, list.slice(raw, frames.0, frames.0 + frames.1))
+    l.thread += up(thread, 8)
+
+    let mut ids: List[u64] = [NONE]
+    for i in 1u64 .. table.1 / 24 {
+        let row = table.0 + 24 * i
+        let section: u64 = int.widen(list.word_le::[u16](raw, row + 6))
+        if section >= count {
+            return Error("object symbol is out of range")
+        }
+        let place = places[section]
+        let value: u64 = list.word_le(raw, row + 8)
+        let base = match place {
+            Code => code_base,
+            Data => data_base,
+            Thread => thread_base,
+            _ => 0,
+        }
+        let next = LinkSymbol(
+            name: table_name(raw, names, int.widen(list.word_le::[u32](raw, row)))?,
+            kind: raw[row + 4] & 15,
+            bind: raw[row + 4] >> 4,
+            place: place,
+            value: base + value,
+            size: list.word_le(raw, row + 16),
+        )
+        if next.bind == 0 {
+            list.push(mut ids, list.len(l.symbols))
+            list.push(mut l.symbols, take next)
+        } else {
+            list.push(mut ids, global(mut l, take next)?)
+        }
+    }
+    let code_rows = map.get_or(tables, ".rela.text", empty)
+    let data_rows = map.get_or(tables, ".rela.data", empty)
+    let frame_rows = map.get_or(tables, ".rela.eh_frame", empty)
+    object_rows(raw, code_rows, ids, code_base, text.1, mut l.code_rows)?
+    object_rows(raw, data_rows, ids, data_base, data.1, mut l.data_rows)?
+    object_rows(raw, frame_rows, ids, frame_base, frames.1, mut l.frame_rows)
+}
+
+fn put_symbol(mut out: Bytes, mut table: Bytes, s: LinkSymbol, section: u16, value: u64) {
+    list.put_word_le(mut out, intern(mut table, s.name))
+    list.push(mut out, s.bind << 4 | s.kind)
+    list.push(mut out, 0)
+    list.put_word_le(mut out, section)
+    list.put_word_le(mut out, value)
+    list.put_word_le(mut out, s.size)
+}
+
+type ElfFile {
+    out: Bytes,
+    headers: Bytes,
+    names: Bytes,
+}
+
+fn elf_file(arm: bool, kind: u16, reserved: u64) -> ElfFile {
+    let mut out: Bytes = b"\x7fELF\x02\x01\x01"
+    list.fill(mut out, 57 + reserved, 0)
+    list.set_word_le(mut out, 16, kind)
+    list.set_word_le(
+        mut out,
+        18,
+        if arm {
+            183u16
+        } else {
+            62u16
+        },
+    )
+    list.set_word_le(mut out, 20, 1u32)
+    list.set_word_le(mut out, 52, 64u16)
+    list.set_word_le(mut out, 58, 64u16)
+    let mut headers: Bytes = []
+    list.fill(mut headers, 64, 0)
+    ElfFile(out: take out, headers: take headers, names: [0])
+}
+
+fn put_header(
+    mut file: ElfFile,
+    name: String,
+    kind: u32,
+    flags: u64,
+    address: u64,
+    offset: u64,
+    size: u64,
+    link: u32,
+    info: u32,
+    align: u64,
+    stride: u64,
+) {
+    list.put_word_le(mut file.headers, intern(mut file.names, name))
+    list.put_word_le(mut file.headers, kind)
+    list.put_word_le(mut file.headers, flags)
+    list.put_word_le(mut file.headers, address)
+    list.put_word_le(mut file.headers, offset)
+    list.put_word_le(mut file.headers, size)
+    list.put_word_le(mut file.headers, link)
+    list.put_word_le(mut file.headers, info)
+    list.put_word_le(mut file.headers, align)
+    list.put_word_le(mut file.headers, stride)
+}
+
+fn put_table(
+    mut file: ElfFile,
+    name: String,
+    kind: u32,
+    flags: u64,
+    body: Bytes,
+    link: u32,
+    info: u32,
+    align: u64,
+    stride: u64,
+) {
+    pad(mut file.out, up(list.len(file.out), align))
+    let at = list.len(file.out)
+    list.append(mut file.out, body)
+    put_header(mut file, name, kind, flags, 0, at, list.len(body), link, info, align, stride)
+}
+
+// The string table also names the sections, so it closes the file.
+fn finish_elf(take file: ElfFile) -> Bytes {
+    let at = list.len(file.out)
+    let name = intern(mut file.names, ".strtab")
+    let strings = clone(file.names)
+    list.append(mut file.out, strings)
+    let index = list.len(file.headers) / 64
+    list.put_word_le(mut file.headers, name)
+    list.put_word_le(mut file.headers, 3u32)
+    list.fill(mut file.headers, 16, 0)
+    list.put_word_le(mut file.headers, at)
+    list.put_word_le(mut file.headers, list.len(strings))
+    list.fill(mut file.headers, 8, 0)
+    list.put_word_le(mut file.headers, 1u64)
+    list.put_word_le(mut file.headers, 0u64)
+    align8(mut file.out)
+    list.set_word_le(mut file.out, 40, list.len(file.out))
+    list.set_word_le(mut file.out, 60, int.narrow::[u64, u16](index + 1))
+    list.set_word_le(mut file.out, 62, int.narrow::[u64, u16](index))
+    let headers = clone(file.headers)
+    list.append(mut file.out, headers)
+    clone(file.out)
+}
+
+fn object_relocations(l: Linked, rows: List[LinkRow], index: List[u64]) -> Bytes {
+    let mut out: Bytes = []
+    for row in rows {
+        // A section symbol keeps its place through the addend.
+        let addend = if l.symbols[row.symbol].kind == 3 {
+            int.wrapping_add(row.addend, l.symbols[row.symbol].value)
+        } else {
+            row.addend
+        }
+        list.put_word_le(mut out, row.at)
+        list.put_word_le(mut out, row.kind)
+        list.put_word_le(mut out, int.narrow::[u64, u32](index[row.symbol]))
+        list.put_word_le(mut out, addend)
+    }
+    take out
+}
+
+fn link_object(l: Linked) -> Bytes {
+    let mut file = elf_file(l.arm, 1, 0)
+    let mut symbols: Bytes = []
+    list.fill(mut symbols, 28, 0)
+    list.put_word_le(mut symbols, 0x10003u32)
+    list.fill(mut symbols, 16, 0)
+    let mut index: List[u64] = list.filled(list.len(l.symbols), 1)
+    let mut first = 0u64
+    for local in [true, false] {
+        for i in 0u64 .. list.len(l.symbols) {
+            if l.symbols[i].kind == 3 || (l.symbols[i].bind == 0) != local {
+                continue
+            }
+            index[i] = list.len(symbols) / 24
+            let section = match l.symbols[i].place {
+                Code => 1u16,
+                Data => 4u16,
+                Thread => 6u16,
+                _ => 0u16,
+            }
+            put_symbol(mut symbols, mut file.names, l.symbols[i], section, l.symbols[i].value)
+        }
+        if local {
+            first = list.len(symbols) / 24
+        }
+    }
+    let code_rows = object_relocations(l, l.code_rows, index)
+    let data_rows = object_relocations(l, l.data_rows, index)
+    let frame_rows = object_relocations(l, l.frame_rows, index)
+    put_table(mut file, ".text", 1, 6, l.code, 0, 0, 16, 0)
+    put_table(mut file, ".rela.text", 4, 0x40, code_rows, 3, 1, 8, 24)
+    put_table(mut file, ".symtab", 2, 0, symbols, 10, int.narrow(first), 8, 24)
+    put_table(mut file, ".data", 1, 3, l.data, 0, 0, 8, 0)
+    put_table(mut file, ".rela.data", 4, 0x40, data_rows, 3, 4, 8, 24)
+    let end = list.len(file.out)
+    put_header(mut file, ".tbss", 8, 0x403, 0, end, l.thread, 0, 0, 8, 0)
+    put_table(mut file, ".eh_frame", 1, 2, l.frames, 0, 0, 8, 0)
+    put_table(mut file, ".rela.eh_frame", 4, 0x40, frame_rows, 3, 7, 8, 24)
+    put_table(mut file, ".note.GNU-stack", 1, 0, [], 0, 0, 1, 0)
+    finish_elf(take file)
+}

@@ -66,12 +66,10 @@ the gate red even if standalone guest execution succeeds.
 ## Native law runner
 
 Stage the x86-64 CLI in a private directory with its adjacent `toolchain/tasks-shell`.
-For the receiver, build that shell from the prepared Sim178 inputs using
-`"$runner/host" "$runner/driver" link-tasks "$sim" target/cooperative`.
-Append `aarch64` for an ARM64 shell.
-It exposes the existing scheduler yield function and pins the resulting
-179-entry ABI. Use a native reader built from this revision to stage with
-`--tasks-shell target/cooperative/tasks-shell`. An older reader can bootstrap
+For the receiver, pass the `sim.shell` from
+[`direct runtime`](../../hirsel-direct-shells/README.md#linux).
+Use a native reader built from this revision to stage with
+`--tasks-shell SIM_SHELL`. An older reader can bootstrap
 the new reader with its own supported shell. The receiver uses Linux x86-64
 Exec policy and process adapters.
 

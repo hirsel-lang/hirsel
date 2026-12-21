@@ -156,6 +156,29 @@ Its FDE marks the return column undefined. This stops profiling at the
 process root. On x86-64 the compiler also aligns the incoming stack for
 ordinary calls. Leave this option off for library functions.
 
+## Linux links
+
+`--runtime-link` combines this builder's own Linux objects. It accepts only
+the sections and relocations the emitter writes. Strong definitions replace
+weak ones and duplicate strong definitions are refused. Paths are relative
+to the working directory.
+
+```sh
+rt-build --runtime-link --target=linux-arm64 --emit=obj kernel.o core.o > runtime.o
+rt-build --runtime-link --target=linux-arm64 --emit=shell > empty-shell
+rt-build --runtime-link --target=linux-arm64 --emit=shell sim.names sim.abi runtime.o > sim.shell
+```
+
+`--emit=shell` writes a position-independent Direct target shell with its
+own `_start`. Without inputs it is the empty shell. `sim.names` lists the
+exported slots in ascending order, one per line, and `sim.abi` holds the
+Tasks ABI text. A final `loader.o` makes an Exec shell. An unfilled shell
+exits 103.
+
+The shell needs only `libc.so.6`. `glibc_version` in [shell.hirsel](shell.hirsel)
+pins the symbol version of each libc import, and any other import is
+refused. An import newer than `GLIBC_2.34` raises the shell's libc floor.
+
 ## Linux operations
 
 * `rt.syscall(number, args...)` sign-extends signed operands, clears unused

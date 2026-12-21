@@ -25,14 +25,13 @@ The bootstrap, cross-link and foreign archive builders use separate inputs.
 | Consumer and target | LLVM tools and shared libraries | Inputs and outputs |
 |---|---|---|
 | Direct compilation and execution, Linux | No LLVM process or library | The compiler fills the target shell using its descriptor. The executable runs with the target system ABI. |
-| Direct shell producer, Linux | `ld.lld -r`, GNU `objcopy` and the GCC driver with LLD | Combines runtime objects, fixes loader sections and links the Network, Sim and Exec shells. The compiler emits descriptors. |
+| Direct shell producer, Linux | No LLVM process or library | `rt-build` combines runtime objects and links the empty, Network, Sim and Exec shells. The compiler emits descriptors. |
 | Direct shell producer, Darwin arm64 | `llvm-ar`, `llvm-nm`, `llvm-objdump` and `ld64.lld` | Builds archives with slot veneers, checks exports, relocations and imports against libSystem stubs. |
 | Launcher producer, Linux and Darwin arm64 | Linux uses GNU tools. Darwin uses Clang and `ld64.lld`. | Links the entry object, launcher, platform and runtime into the launcher shell. |
 | Linux to Darwin arm64 Direct link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |
 | macOS arm64 host | `ld.lld`, `llvm-ar` and `llvm-objcopy` load `@rpath/libLLVM.23.1.dylib`. System `codesign` checks signatures. | The host kit retains the signed tools and dylib, runtime archives and text stubs. |
 | Specialist Linux links including foreign archives | Static LLD | Consumes the registered runtime and kit operands, archive objects and declared system stubs. |
 | Darwin foreign archive producer, Linux and macOS | Private pinned Clang, `llvm-ar`, `llvm-objcopy` and LLD with the host's tool libraries | `darwin/prepare-inputs.py` stages headers and tools separately. `foreign-archive.sh` links, limits exports and archives the object. |
-| Empty shell bootstrap, Linux x86-64 | Bootstrap Clang and `llvm-readelf` with stock libLLVM, static `ld.lld` | Builds and checks libc stubs, then links the CRT and empty shell. |
 | Fresh compiler driver rebuild, Linux x86-64 | No LLVM tool or shared library | The installed compiler and shell rebuild the driver from Hirsel sources. |
 | SDK and runtime archive producers, desktop targets | `llvm-ar`, `llvm-nm`, `llvm-objdump`, Clang and `llvm-objcopy` where required. The Linux SDK uses GNU objcopy. | Package objects and ABI sections, inspect members, check imports and exports. |
 | Pack host, precompiler and profiler producers | Clang, LLD, `llvm-nm`, `llvm-ar` and objcopy variants by target | Build helper images, rewrite entry symbols and inspect native sections. |
@@ -108,11 +107,11 @@ GitHub excludes the release from its latest-release endpoint.
 
 `native.lock.json` pins the AArch64-hosted Arm GNU 14.3.Rel1 (including its Linux sysroot), Debian's
 static AArch64 qemu, Ubuntu's Valgrind 3.22.0 with a matching libc 2.39 loader and
-debug symbols, Ubuntu noble's git 2.43 and the inputs for Linux shells and Apple stubs, each by SHA-256 and
+debug symbols, Ubuntu noble's git 2.43 and the input for Apple stubs, each by SHA-256 and
 byte size.
 
 The release named by `asset_pool` in `llvm-23.lock` retains the Debian and Ubuntu
-packages used by qemu, Valgrind and the Linux shells. When updating a distro pin,
+packages used by qemu and Valgrind. When updating a distro pin,
 verify the package's SHA-256 and byte size, upload it under its original
 basename, then put the release download URL and the verified values in
 `native.lock.json`. Use Debian or Ubuntu snapshots to recover pinned versions
@@ -121,14 +120,9 @@ for older commits.
 
 ## Link kit
 
-The `link_kit` section of `native.lock.json` pins two sets of inputs:
-
-- The Linux empty shell uses Debian's glibc 2.28-10+deb10u1 `libc6` and `libc6-dev`
-  and Linux 4.19 `linux-libc-dev` for amd64 and arm64, Zig's
-  `lib/libc/glibc/abilists` at `bff490a2`, and the `crtbegin.c` and `crtend.c`
-  from LLVM 23.1.5's `compiler-rt`.
-- `link_kit.py` checks the macOS libSystem names against Zig's
-  `lib/libc/darwin/libSystem.tbd` at `bff490a2`.
+The `link_kit` section of `native.lock.json` pins Zig's
+`lib/libc/darwin/libSystem.tbd` at `bff490a2`. `link_kit.py` checks the macOS
+libSystem names against it.
 
 `link_kit.py` generates the Apple stubs without a compiler or linker.
 `manifest.json` records each stub's SHA-256, source and symbol count. `digest`
