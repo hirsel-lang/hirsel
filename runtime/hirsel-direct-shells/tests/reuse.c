@@ -169,6 +169,53 @@ static void wakeups(Context *ctx, HirselCoreChannelNew c) {
     hirsel_core_client_drop(ctx, c.sender);
 }
 
+static uint8_t send_tagged(Context *ctx, void *result, void *input) {
+    Word *pair = (Word *)input;
+    Channel *ch = (Channel *)pair[0];
+    Word tag = pair[1];
+    HirselCoreTransfer r = hirsel_core_send(ctx, ch, &tag, 0);
+    hirsel_core_sender_drop(ch);
+    *(Word *)result = tag;
+    return r.status;
+}
+
+static void waiter_sweep(Context *ctx) {
+    enum { N = 128 };
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    HirselCoreChannelNew ch = hirsel_core_channel_new(ctx, 1, word, 0);
+    assert(ch.sender && !ch.status);
+    Word seed = 999;
+    assert(hirsel_core_try_send(ch.sender, &seed) == 0);
+
+    HirselCoreTask *tasks[N];
+    HirselCoreValueLayout pair_layout = {16, 8, 16, NULL};
+    for (Word i = 0; i < N; ++i) {
+        Word args[2] = {(Word)hirsel_core_channel_sender(ch.sender), i + 1};
+        HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, args, send_tagged,
+                                             (HirselCoreTaskLayout){pair_layout, word}, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    for (Word i = 0; i < N + 4; ++i) assert(hirsel_core_direct_yield(ctx));
+
+    // Cancel head (0), middle (63), and LIFO tail (N-1 .. 64), leaving 1..62.
+    assert(!hirsel_core_task_drop(ctx, tasks[0]));
+    assert(!hirsel_core_task_drop(ctx, tasks[63]));
+    for (Word i = N; i > 64; --i) assert(!hirsel_core_task_drop(ctx, tasks[i - 1]));
+
+    // Receive seed, then verify FIFO delivery of waiter 1 (index 1, tag 2).
+    Word got = 0;
+    assert(hirsel_core_try_receive(ch.receiver, &got) == 0 && got == 999);
+    HirselCoreTransfer rx = hirsel_core_receive(ctx, ch.receiver, &got, 0);
+    assert(rx.transferred && rx.status == 0 && got == 2);
+    assert(join(ctx, tasks[1]) == 2);
+
+    // Cancel the remaining waiters in LIFO order.
+    for (Word i = 63; i > 2; --i) assert(!hirsel_core_task_drop(ctx, tasks[i - 1]));
+    hirsel_core_sender_drop(ch.sender);
+    assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+}
+
 static uint8_t send_buffer(Context *ctx, void *result, void *input) {
     Word buffer[] = {(Word)"data", 4, 0};
     Send r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
@@ -266,6 +313,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     assert(join(ctx, tx) == 1);
     hirsel_core_client_drop(ctx, full.sender);
     wakeups(ctx, c);
+    waiter_sweep(ctx);
     budget_wait(ctx);
     port_limits(ctx);
     live_stacks(ctx);
