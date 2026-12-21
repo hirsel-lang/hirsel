@@ -284,6 +284,7 @@ fn advance_tx_view(
             materialize_row(
                 mut v.tree,
                 pages.data_row(rows, slot),
+                rows.arena,
                 memory_only,
                 v.first,
                 mut v.draw,
@@ -295,6 +296,7 @@ fn advance_tx_view(
             materialize_row(
                 mut v.tree,
                 pages.data_row(rows, slot),
+                rows.arena,
                 memory_only,
                 v.first,
                 mut v.draw,
@@ -477,19 +479,43 @@ fn fold_ops(
         pages.mark_chunk_rows(mut ops.rows)
     }
     let staged = pages.data_row_count(rows)
-    let pages.DataRows(first: take first, rest: take rest, ..) = take rows
+    let pages.DataRows(first: take first, rest: take rest, arena: take newer_arena, ..) = take rows
+    let arena_base = list.len(ops.rows.arena)
+    let newer_len = list.len(newer_arena)
+    let (merged_arena, take detached_arena): (bool, Bytes) = if newer_len == 0 {
+        (true, list.new())
+    } else if arena_base == 0 {
+        ops.rows.arena = take newer_arena
+        (true, list.new())
+    } else if arena_base + newer_len <= 4294967295u64
+        && result.is_ok(list.try_reserve(mut ops.rows.arena, newer_len)) {
+        list.append(mut ops.rows.arena, newer_arena)
+        (true, list.new())
+    } else {
+        (false, take newer_arena)
+    }
     let mut head = take first
     // Moved, not copied: the frame-tail key keeps the spare room it was made with.
     for slot in 0 .. order.min(staged, 2) {
         let format.DataOp(
             key: take key,
-            value: take value,
+            value: take value0,
             prior: prior,
             ..,
         ) = replace(
             mut head[slot],
             format.DataOp(key: list.new(), value: None, trim: None, prior: None),
         )
+        let value = match take value0 {
+            Some(PageSpan(start, len)) => if merged_arena {
+                Some(format.PageSpan(int.truncate(arena_base + int.widen(start)), len))
+            } else {
+                let from: u64 = int.widen(start)
+                let width: u64 = int.widen(len)
+                Some(format.PageValue(clone(list.slice(detached_arena, from, from + width))))
+            },
+            take other => take other,
+        }
         let mut ignored = 0u64
         let (
             _,
@@ -500,7 +526,17 @@ fn fold_ops(
         }
     }
     for take op in take rest {
-        let format.DataOp(key: take key, value: take value, prior: prior, ..) = take op
+        let format.DataOp(key: take key, value: take value0, prior: prior, ..) = take op
+        let value = match take value0 {
+            Some(PageSpan(start, len)) => if merged_arena {
+                Some(format.PageSpan(int.truncate(arena_base + int.widen(start)), len))
+            } else {
+                let from: u64 = int.widen(start)
+                let width: u64 = int.widen(len)
+                Some(format.PageValue(clone(list.slice(detached_arena, from, from + width))))
+            },
+            take other => take other,
+        }
         let mut ignored = 0u64
         let (
             _,
@@ -672,10 +708,18 @@ pub fn put_frame[Event: inert + shareable + send](
     value: Bytes,
     frame: Option[u64],
 ) -> Result[Option[u64], types.Failure] {
+    put_frame_len(tx, key, list.len(value), frame)
+}
+
+pub fn put_frame_len[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+    size: u64,
+    frame: Option[u64],
+) -> Result[Option[u64], types.Failure] {
     if list.len(key) > KEY_LIMIT {
         return Error(Limit(Key))
     }
-    let size = list.len(value)
     if size > tx.limits.value {
         return Error(Limit(Value))
     }
@@ -690,19 +734,18 @@ pub fn put_frame[Event: inert + shareable + send](
     )
 }
 
-pub fn apply_put[Event: inert + shareable + send](
+fn finish_apply_put[Event: inert + shareable + send](
     mut tx: TxState[Event],
-    take p: Bytes,
-    take val: Bytes,
+    val_len: u64,
+    inline_limit: u64,
+    old_charge: u64,
+    charge: u64,
+    prior: Option[u32],
+    path: Option[head_directory.Location],
+    slot_order: u64,
+    replaced: Option[u64],
     tail: bool,
-) -> Result[(), types.Failure] {
-    let val_len = list.len(val)
-    let inline_limit = tx_collections_inline(tx)
-    let charge = memory_data_charge(tx, p, val)
-    let (old_charge, height, prior, path) = put_charge(mut tx, p)?
-    let _ = reserve_ids(mut tx, height)?
-    let value = pages.stage_value(take val, inline_limit)
-    let (slot_order, replaced) = save_table_op(mut tx, take p, Some(take value), prior)?
+) {
     let same_width_inline = replaced == None
         && list.len(tx.below) == 0
         && val_len <= inline_limit
@@ -721,6 +764,33 @@ pub fn apply_put[Event: inert + shareable + send](
     }
     tx.resident = int.saturating_add(int.saturating_sub(tx.resident, old_charge), charge)
     tx.wrote = true
+}
+
+pub fn apply_put[Event: inert + shareable + send](
+    mut tx: TxState[Event],
+    take p: Bytes,
+    take val: Bytes,
+    tail: bool,
+) -> Result[(), types.Failure] {
+    let val_len = list.len(val)
+    let inline_limit = tx_collections_inline(tx)
+    let charge = memory_data_charge_len(tx, p, val_len)
+    let (old_charge, height, prior, path) = put_charge(mut tx, p)?
+    let _ = reserve_ids(mut tx, height)?
+    let value = pages.stage_value(take val, inline_limit)
+    let (slot_order, replaced) = save_table_op(mut tx, take p, Some(take value), prior)?
+    finish_apply_put(
+        mut tx,
+        val_len,
+        inline_limit,
+        old_charge,
+        charge,
+        prior,
+        path,
+        slot_order,
+        replaced,
+        tail,
+    )
     Ok(())
 }
 
@@ -772,11 +842,18 @@ pub fn stage_chunk[Event: inert + shareable + send](
     Ok(())
 }
 
+pub type TxLeafCursor {
+    leaf: Arc[page_layout.Page],
+    count: u64,
+    last_slot: u64
+}
+
 pub type TxCollection {
     id: u32,
     map_stamp: u64,
     root: Arc[page_layout.Page],
-    kind: page_descriptor.CollectionKind
+    kind: page_descriptor.CollectionKind,
+    cursor: Option[TxLeafCursor]
 }
 
 fn cache_collection[Event: inert + shareable + send](
@@ -802,6 +879,7 @@ fn cache_collection[Event: inert + shareable + send](
             map_stamp: stamp,
             root: arc.share(root),
             kind: pages.collection_descriptor(descriptor).kind,
+            cursor: None,
         )
     }
     tx.base_collection = Some(take collection)
@@ -865,7 +943,7 @@ fn put_charge[Event: inert + shareable + send](
                         0u64
                     } else {
                         match op.value {
-                            Some(value) => entry(key, format.staged_bytes(value)),
+                            Some(value) => entry_len(list.len(key), format.staged_len(value)),
                             None => 0u64,
                         }
                     },
@@ -898,61 +976,117 @@ fn put_charge[Event: inert + shareable + send](
         }
     }
     cache_collection(mut tx, key)?
-    let Some(held) = view tx.base_collection else {
-        fail("store: collection cache is empty")
+    let (height, kind) = {
+        let Some(held) = view tx.base_collection else {
+            fail("store: collection cache is empty")
+        }
+        (cached_write_height(tx, held), held.kind)
     }
-    let journal_prior = held.kind != CellCollection && held.kind != LogCollection
+    let journal_prior = kind != CellCollection && kind != LogCollection
     if tx.retain_old && !journal_prior {
-        return Ok((0u64, cached_write_height(tx, held), None, None))
+        return Ok((0u64, height, None, None))
     }
-    let priced: (u64, Option[u32], Option[head_directory.Location]) = match staged_op(tx, key) {
-        Some(op) => (
+    let staged_price: Option[(u64, Option[u32])] = match staged_op(tx, key) {
+        Some(op) => Some((
             if tx.retain_old {
                 0u64
             } else {
                 match op.value {
-                    Some(value) => entry(key, format.staged_bytes(value)),
+                    Some(value) => entry_len(list.len(key), format.staged_len(value)),
                     None => 0u64,
                 }
             },
             op.prior,
-            None,
-        ),
-        None => {
-            let inner = list.slice(key, 4, list.len(key))
-            let lookup: (u32, Option[head_directory.Location]) = match tx.bank {
-                Some(bank) => match head_directory.lookup(bank, held.root, held.id, inner) {
-                    Some(
-                        (leaf, slot, path),
-                    ) => (page_layout.slot_prior(page_layout.image_of(leaf), slot), Some(path)),
-                    None => (0u32, None),
-                },
-                None => (format.stored_prior(page_layout.lookup(held.root, inner)), None),
+        )),
+        None => None,
+    }
+    if let Some((old, prior)) = staged_price {
+        return Ok((old, height, prior, None))
+    }
+    let inner = list.slice(key, 4, list.len(key))
+    let Some(take held0) = replace(mut tx.base_collection, None) else {
+        fail("store: collection cache is empty")
+    }
+    let mut held_col = take held0
+    let mut cached_stored: Option[u32] = None
+    if let Some(take cur0) = replace(mut held_col.cursor, None) {
+        let mut cur = take cur0
+        {
+            let image = page_layout.image_of(cur.leaf)
+            let next = cur.last_slot + 1
+            if next < cur.count && page_layout.leaf_key_matches(image, next, inner) {
+                cached_stored = Some(page_layout.slot_prior(image, next))
+                cur.last_slot = next
+            } else if cur.count > 0 {
+                let raw = page_layout.payload(image)
+                if page_inline.compare_key(raw, cur.count, 0, inner) != Greater
+                    && page_inline.compare_key(raw, cur.count, cur.count - 1, inner) != Less {
+                    let (at, hit) = page_layout.search(image, inner)
+                    if hit {
+                        cached_stored = Some(page_layout.slot_prior(image, at))
+                        cur.last_slot = at
+                    } else {
+                        cached_stored = Some(0u32)
+                    }
+                }
             }
-            let (stored, route) = take lookup
-            let price = if tx.retain_old || stored == 0 {
-                0u64
-            } else {
-                capture.stored_row_charge(list.len(key), int.widen(stored - 1))
-            }
-            (
-                price,
-                if journal_prior {
-                    Some(stored)
-                } else {
-                    None
+        }
+        held_col.cursor = Some(take cur)
+    }
+    let (stored, route): (u32, Option[head_directory.Location]) = match cached_stored {
+        Some(width) => (width, None),
+        None => match tx.bank {
+            Some(bank) => match head_directory.lookup(bank, held_col.root, held_col.id, inner) {
+                Some((leaf, slot, path)) => {
+                    let image = page_layout.image_of(leaf)
+                    let width = page_layout.slot_prior(image, slot)
+                    let count = page_layout.count(image)
+                    let share = arc.share(leaf)
+                    held_col
+                        .cursor = Some(TxLeafCursor(
+                        leaf: take share,
+                        count: count,
+                        last_slot: slot,
+                    ))
+                    (width, Some(path))
                 },
-                route,
-            )
+                None => (0u32, None),
+            },
+            None => match page_layout.walk_position(held_col.root, inner) {
+                Some((leaf, slot, _)) => {
+                    let image = page_layout.image_of(leaf)
+                    let width = page_layout.slot_prior(image, slot)
+                    let count = page_layout.count(image)
+                    let share = arc.share(leaf)
+                    held_col
+                        .cursor = Some(TxLeafCursor(
+                        leaf: take share,
+                        count: count,
+                        last_slot: slot,
+                    ))
+                    (width, None)
+                },
+                None => (0u32, None),
+            },
         },
     }
-    let (old, prior, path) = take priced
-    let inline_path = if held.kind == TableCollection || held.kind == IndexCollection {
-        path
+    tx.base_collection = Some(take held_col)
+    let old = if tx.retain_old || stored == 0 {
+        0u64
+    } else {
+        capture.stored_row_charge(list.len(key), int.widen(stored - 1))
+    }
+    let prior = if journal_prior {
+        Some(stored)
     } else {
         None
     }
-    Ok((old, cached_write_height(tx, held), prior, inline_path))
+    let inline_path = if kind == TableCollection || kind == IndexCollection {
+        route
+    } else {
+        None
+    }
+    Ok((old, height, prior, inline_path))
 }
 
 fn row_refund[Event: inert + shareable + send](
@@ -998,7 +1132,7 @@ pub fn delete_refund[Event: inert + shareable + send](
                     let charge = if tx.retain_old {
                         0u64
                     } else {
-                        entry(key, format.staged_bytes(raw))
+                        entry_len(list.len(key), format.staged_len(raw))
                     }
                     return Ok(Some(indexes.DataRefund(charge, prior: edit.prior)))
                 }
@@ -1060,7 +1194,7 @@ pub fn delete_refund[Event: inert + shareable + send](
                 let charge = if tx.retain_old {
                     0u64
                 } else {
-                    entry(key, format.staged_bytes(raw))
+                    entry_len(list.len(key), format.staged_len(raw))
                 }
                 return Ok(Some(indexes.DataRefund(charge, prior: edit.prior)))
             }
@@ -1240,15 +1374,16 @@ fn staged_row[Event: inert + shareable + send](
     tx: TxState[Event],
     key: Bytes,
 ) -> Option[Option[View[Bytes]]] in tx {
-    let Some(op) = staged_op(tx, key) else {
-        return None
+    if let Some(slot) = pages.op_slot(tx.ops, key) {
+        return Some(pages.data_row_value_bytes(tx.ops.rows, slot))
     }
-    Some(
-        match op.value {
-            Some(raw) => Some(format.staged_bytes(raw)),
-            None => None,
-        },
-    )
+    if let Some(at) = newest_layer(tx.below, false, key) {
+        let layer = view tx.below[at]
+        if let Some(slot) = pages.op_slot(layer.ops, key) {
+            return Some(pages.data_row_value_bytes(layer.ops.rows, slot))
+        }
+    }
+    None
 }
 
 // The row this Tx or a layer beneath it staged for key, if any.
@@ -1284,12 +1419,20 @@ fn memory_data_charge[Event: inert + shareable + send](
     key: Bytes,
     raw: Bytes,
 ) -> u64 {
+    memory_data_charge_len(tx, key, list.len(raw))
+}
+
+fn memory_data_charge_len[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+    val_len: u64,
+) -> u64 {
     if let Some(_) = tx.attempt {
         if pager.tiered_data_key(tx_roots(tx).collections, key) {
             return 0
         }
     }
-    entry(key, raw)
+    entry_len(list.len(key), val_len)
 }
 
 // Reserve the stamp interval before a page edit can allocate. The cell keeps
