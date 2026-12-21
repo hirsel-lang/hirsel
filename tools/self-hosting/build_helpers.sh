@@ -90,6 +90,11 @@ build_serving() {
     "$xkit/hirsel" build tools/serving-units --frozen --target "$triple" \
         --runtime "${shells[$target]}" --dir . --grant Stderr -o "$dir/host-units"
     for name in "${serving_programs[@]}"; do
+        # The pinned Store receiver is built by the retain driver below.
+        if [[ $name == store_retain ]]; then
+            install -m500 "$check/$target/hirsel-store-retain" "$dir/$name"
+            continue
+        fi
         peers=()
         case $name in
             fleet_link) read -ra peers <<<"${HIRSEL_FLEET_UDP_PEERS:-}" ;;
@@ -121,9 +126,12 @@ cp -R "$receiver/driver" "$check/"
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_retain_driver "$check/launch.o" -o "$check/launch"
 (cd "$check" && ./launch ./check-retain stage project "$identity" "$identity" tools/hirsel-precompile)
 for target in "${targets[@]}"; do
-    if [[ $target == linux-* ]]; then build_serving "$target"; fi
     (cd "$check" && ./launch ./check-retain build "$xkit" "$root" project "$target" "$target" "${shells[$target]}")
     (cd "$check" && ./launch ./check-retain linkage "$target")
-    install -m500 "$check/$target/hirsel-store-retain" "$out/$target/libexec/hirsel/store_retain"
+    if [[ $target == linux-* ]]; then
+        build_serving "$target"
+    else
+        install -m500 "$check/$target/hirsel-store-retain" "$out/$target/libexec/hirsel/store_retain"
+    fi
 done
 printf '%s\n' "$identity" >"$out/compiler"
