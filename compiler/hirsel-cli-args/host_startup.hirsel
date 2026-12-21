@@ -134,10 +134,8 @@ fn installation(
 // Inspect only marker metadata. The launcher binds this directory's
 // identity to the helper's cwd before either Unix socket can be opened.
 pub fn readiness_mode(state: Dir) -> Result[String, String] waits {
-    match host.stat(state, "fleet/enrollment") {
-        Ok(_) => return Error("joined readiness requires durable enrollment custody"),
-        Error(NotFound) => (),
-        Error(_) => return Error("cannot check Fleet enrollment state"),
+    if joined_state(state)? {
+        return Error("joined readiness requires durable enrollment custody")
     }
     match host.stat(state, "bucket/port.json") {
         Ok(_) => Ok("bucket"),
@@ -315,6 +313,60 @@ fn pair_invitation(
     blocked(plan, "local pairing unavailable")
 }
 
+pub type JoinedHost {
+    link: FleetLink,
+    catalog: String,
+    enrollment: String
+}
+
+pub fn joined_host(reply: Bytes, image: String) -> Result[JoinedHost, String] {
+    let bad = "invalid joined Fleet link"
+    let text = string.from_utf8(clone(reply)) ?=> |_| bad
+    let mut fields: List[String] = []
+    let mut at = 0u64
+    while let Some((field, next)) = string.next_split(text, at, "\n") {
+        if string.is_empty(field) || list.len(fields) >= 5 {
+            return Error(bad)
+        }
+        list.push(mut fields, clone(field))
+        at = next
+    }
+    if list.len(fields) != 5 || string.byte_len(fields[3]) != 64 {
+        return Error(bad)
+    }
+    let addr = std.net.parse_addr(fields[0]) ?=> |_| bad
+    if addr.port == 0 {
+        return Error(bad)
+    }
+    let node = number(fields[1], "Fleet node", true)?
+    for i in 2u64 .. 5 {
+        let _ = std.hex.decode_string(fields[i]) ?=> |_| bad
+    }
+    Ok(JoinedHost(
+        link: FleetLink(
+            image: clone(image),
+            listen: clone(fields[0]),
+            node,
+            incarnation: 1,
+            roster: clone(fields[2]),
+            batch: 32,
+        ),
+        catalog: clone(fields[3]),
+        enrollment: clone(fields[4]),
+    ))
+}
+
+pub fn joined_state(state: Dir) -> Result[bool, String] waits {
+    for name in ["fleet/enrollment", "fleet/join.authority"] {
+        match host.stat(state, name) {
+            Ok(_) => return Ok(true),
+            Error(NotFound) => (),
+            Error(_) => return Error("cannot check Fleet enrollment state"),
+        }
+    }
+    Ok(false)
+}
+
 fn installation_authority(install: Installation) -> Result[(), String] {
     match install.role {
         Runner(
@@ -335,6 +387,13 @@ fn installation_authority(install: Installation) -> Result[(), String] {
             "an invitation requires launcher-pair.sock and exclusive private invitation creation",
         ),
         _ => Ok(()),
+    }
+}
+
+fn joining(install: Installation) -> bool {
+    match install.role {
+        Serving(_, None, Some(_), None) => true,
+        _ => false,
     }
 }
 
@@ -428,14 +487,38 @@ pub fn launch_with_link(
     enrolled: scoped fn(String) -> Result[FleetLink, String] waits,
     issue: scoped fn(HostInvocation) -> Result[u8, String] waits,
 ) -> render.Output waits {
+    launch_with_custody(
+        plan,
+        platform_path,
+        cli_path,
+        enrolled,
+        false,
+        scoped fn(state: String, token: String, units: String) -> Result[(), String] waits {
+            Error("no join authority")
+        },
+        issue,
+    )
+}
+
+pub fn launch_with_custody(
+    plan: Plan,
+    platform_path: scoped fn() -> Result[String, String] waits,
+    cli_path: scoped fn() -> Result[String, String] waits,
+    enrolled: scoped fn(String) -> Result[FleetLink, String] waits,
+    can_join: bool,
+    enroll: scoped fn(String, String, String) -> Result[(), String] waits,
+    issue: scoped fn(HostInvocation) -> Result[u8, String] waits,
+) -> render.Output waits {
     let link = match plan.operation {
         Start(config) if config.joined => match enrolled(config.state) {
             Ok(take link) => Some(take link),
             Error(why) => return unavailable(plan.name, false, why),
         },
         Install(install) => {
-            if let Error(why) = installation_authority(install) {
-                return unavailable(plan.name, false, why)
+            if !can_join || !joining(install) {
+                if let Error(why) = installation_authority(install) {
+                    return unavailable(plan.name, false, why)
+                }
             }
             None
         },
@@ -449,6 +532,24 @@ pub fn launch_with_link(
     let prepared = match plan.operation {
         Start(config) => host_run(config, platform, link),
         Install(install) => match cli_path() {
+            Ok(cli) if joining(install) => {
+                let Serving(host, None, Some(token), None) = install.role else {
+                    return missing_authority(plan)
+                }
+                let plain = Installation(
+                    units: clone(install.units),
+                    role: Serving(clone(host), None, None, None),
+                )
+                let Ok(take call) = host_units(plain, cli) else {
+                    return missing_authority(plan)
+                }
+                let mut units = take call
+                list.push(mut units.arguments, "--joined")
+                if let Error(why) = enroll(host.state, token, install.units) {
+                    return unavailable(plan.name, false, why)
+                }
+                Ok(take units)
+            },
             Ok(cli) => host_units(install, cli),
             Error(why) => return unavailable(plan.name, false, why),
         },

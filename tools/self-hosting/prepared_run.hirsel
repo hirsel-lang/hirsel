@@ -550,7 +550,9 @@ fn prepare_libexec(
         return Error(Refused)
     }
     list.push(mut specs, take rel_arg)
-    if flags == 5 || flags == 7 || flags == 8 || flags == 10 {
+    // Slot 10 Place and slot 16 Fleet both use 5. Fleet needs the state path.
+    let place = flags == 5 && rel == "libexec/hirsel/place-client"
+    if place || flags == 7 || flags == 8 || flags == 9 || flags == 10 {
         list.push(mut specs, take exe_bytes)
     } else {
         let Ok(dir_arg) = argument(target_dir) else {
@@ -615,6 +617,7 @@ pub fn serving_helpers() -> List[String] {
         "store_control",
         "store_retain",
         "fleet_pair",
+        "fleet_join",
     ]
 }
 
@@ -633,8 +636,9 @@ fn serving_pin(name: String) -> Result[Bytes, PrepareError] {
 }
 
 pub fn host_image_path(launcher: Launcher, name: String) -> Result[String, PrepareError] waits {
-    if name != "platform_main" && name != "fleet_link" && name != "host-run" {
-        return Error(Refused)
+    match name {
+        "platform_main" | "fleet_link" | "host-run" | "host-units" | "fleet_ask" => (),
+        _ => return Error(Refused),
     }
     let pin = serving_pin(name)?
     let rel = "libexec/hirsel/\(name)"
@@ -664,6 +668,7 @@ pub fn run_host_helper(
     image: String,
     cwd: String,
     argv: List[String],
+    joined: Option[(u64, u64)],
 ) -> Result[u8, PrepareError] waits {
     let (name, flags) = match image {
         "libexec/hirsel/host-run" => ("host-run", 3u64),
@@ -691,6 +696,23 @@ pub fn run_host_helper(
     list.push(mut words, clone(name))
     for word in argv {
         list.push(mut words, clone(word))
+    }
+    if let Some((dev, ino)) = joined {
+        if flags != 3 || list.len(argv) != 10 {
+            return Error(Refused)
+        }
+        let (
+            take file,
+            specs,
+            take ids,
+        ) = prepare_libexec(launcher, image, pin, cwd, words, flags, 67108864)?
+        let mut bound = take ids
+        list.push(mut bound, dev)
+        list.push(mut bound, ino)
+        let started = issue_libexec(file, launcher.toolchain, launcher.workspace, specs, bound)
+        let _ = host.close(take file)
+        let _ = started ?=> prepare_exec
+        return Error(Refused)
     }
     run_libexec(launcher, launcher.workspace, image, pin, cwd, words, flags, 67108864)
 }
@@ -846,6 +868,64 @@ fn run_pair(
     Ok((0, b"", b""))
 }
 
+// No helper diagnostic or private frame may reach the command envelope.
+pub fn read_join(
+    launcher: Launcher,
+    state: String,
+    dev: u64,
+    ino: u64,
+    token: String,
+) -> Result[service_commands.JoinedHost, String] waits {
+    let bad = "Fleet enrollment unavailable or untrusted"
+    let image = host_image_path(launcher, "fleet_link") ?=> |_| bad
+    let pin = serving_pin("fleet_join") ?=> |_| bad
+    let (
+        take file,
+        specs,
+        take ids,
+    ) = prepare_libexec(
+        launcher,
+        "libexec/hirsel/fleet_join",
+        pin,
+        "",
+        [clone(state), "fleet_join"],
+        9,
+        268435456,
+    )
+        ?=> |_| bad
+    let mut bound = take ids
+    list.push(mut bound, dev)
+    list.push(mut bound, ino)
+    let started = issue_piped(file, launcher.toolchain, specs, string.as_bytes(token), bound)
+    let _ = host.close(take file)
+    let (take child, take output, take errors) = (take started) ?=> |_| bad
+    let mut proc = take child
+    let Ok(Exited(0)) = exec.wait(mut proc, Never) else {
+        return Error(bad)
+    }
+    let reply = captured_with_limit(take output, 65536) ?=> |_| bad
+    let diagnostic = captured_with_limit(take errors, 1024) ?=> |_| bad
+    if !list.is_empty(diagnostic) {
+        return Error(bad)
+    }
+    service_commands.joined_host(reply, image)
+}
+
+pub fn install_join(
+    launcher: Launcher,
+    state: String,
+    token: String,
+    units: String,
+) -> Result[(), String] waits {
+    for name in ["host-units", "host-run", "fleet_ask"] {
+        let _ = host_image_path(launcher, name) ?=> |_| "missing pinned joined host helper"
+    }
+    let _ = readonly_dir(units) ?=> |_| "cannot open units directory"
+    let (_, dev, ino) = readonly_dir(state) ?=> |_| "cannot open private join state"
+    let _ = read_join(launcher, state, dev, ino, token)?
+    Ok(())
+}
+
 // Mode 5 verifies the state directory on the descriptor used for chdir.
 // Mode 6 also binds chdir to the identity retained by context lookup.
 // The piped slot keeps stdout and stderr separate from the CLI envelope.
@@ -871,7 +951,12 @@ pub fn run_fleet_helper(
         6u64
     } else {
         let (state, dev, ino) = readonly_dir(cwd) ?=> |_| "cannot open Fleet state directory"
-        if ready_pin || (name == "fleet_ask" && argv == ["ready", "host"]) {
+        if name == "fleet_ask"
+            && argv == ["ready", "host"]
+            && service_commands.joined_state(state)? {
+            let joined = read_join(launcher, cwd, dev, ino, "")?
+            args = ["ready", "joined", clone(joined.catalog), clone(joined.enrollment)]
+        } else if ready_pin || (name == "fleet_ask" && argv == ["ready", "host"]) {
             args[1] = service_commands.readiness_mode(state)?
         }
         state_ids = [dev, ino]

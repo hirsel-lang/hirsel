@@ -466,3 +466,167 @@ fn prior_enrollments_default_to_unlabelled() -> Result[(), ()] {
     assert(grant.failure_domain == None && grant.expiry_ms == 131 && grant.seed_digest == b"old")
     Ok(())
 }
+
+@test
+fn fleet_join_custody(parent: Dir, random: Random, _scope: Telemetry) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let mut public: Bytes = list.with_capacity(32)
+    let signer = result.unwrap(secret.sign_key(Ed25519, random, "sign(ed25519)", mut public))
+    let controller = fleet_kernel.roster.Member(
+        node: 0,
+        incarnation: 1,
+        pin: result.unwrap(host_links.identity_pin(cluster_key(random))),
+        listen: fleet_kernel
+            .roster
+            .listen_addr(result.unwrap(std.net.parse_addr("127.0.0.1:7499"))),
+        status: Serving,
+        revision: 1,
+        compute_egress_bps: None,
+        compute_ingress_bps: None,
+        failure_domain: None,
+    )
+    let rows: std.codec.Codec[fleet_kernel.roster.Member] = std.codec.of()
+    let mut row: Bytes = []
+    result.unwrap(std.codec.encode(rows, mut row, controller))
+    let mut secret_seed: Bytes = list.with_capacity(32)
+    host.random(random, mut secret_seed)
+    let token = live.JoinToken(
+        version: 2,
+        expiry_ms: 9999999999999,
+        seed: platform.operator.Seed(
+            controller: take row,
+            fleet_key: take public,
+            bucket: live.test_coordinates(),
+        ),
+        secret_seed: take secret_seed,
+    )
+    let co: std.codec.Codec[live.JoinToken] = std.codec.of()
+    let mut body: Bytes = []
+    result.unwrap(std.codec.encode(co, mut body, token))
+    let mut bearer = "hj2_"
+    std.base64.encode_url(mut bearer, body, false)
+    let key = cluster_key(random)
+    let mut authority = platform.operator.seed_digest(token.seed)
+    let mut catalog: Bytes = list.with_capacity(32)
+    host.random(random, mut catalog)
+    list.append(mut authority, catalog)
+    list.append(mut authority, catalog)
+    list.append(mut authority, b"127.0.0.4:9284")
+    let wrong = scoped fn(
+        addr: Addr,
+        row: fleet_kernel.roster.Member,
+        proof: live.JoinProof,
+    ) -> Result[live.JoinVerdict, u8] waits {
+        Ok(Joined(9, [0; 64], b"private", b"private"))
+    }
+    let unused = scoped fn(
+        addr: Addr,
+        row: fleet_kernel.roster.Member,
+        proof: live.JoinProof,
+    ) -> Result[live.JoinVerdict, u8] waits {
+        fail("unexpected enrollment attempt")
+    }
+    let mut foreign = clone(authority)
+    foreign[0] = foreign[0] ^ 1
+    assert(fleet_link.joined_link(d, random, key, foreign, bearer, b"", unused) == Error(65))
+    assert(fleet_link.joined_link(d, random, key, authority, bearer, b"", wrong) == Error(65))
+    let mut entries: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(d, mut entries, None))
+    assert(list.is_empty(entries))
+    let proof = option
+        .unwrap(live.join_request(
+        bearer,
+        key,
+        fleet_kernel.roster.listen_addr(result.unwrap(std.net.parse_addr("127.0.0.4:9284"))),
+        catalog,
+        catalog,
+        random,
+    ))
+    let responder = scoped fn(
+        addr: Addr,
+        row: fleet_kernel.roster.Member,
+        sent: live.JoinProof,
+    ) -> Result[live.JoinVerdict, u8] waits {
+        assert(
+            sent.invitation == proof.invitation
+                && sent.catalog == proof.catalog
+                && sent.listen == proof.listen
+                && sent.recipient == proof.recipient,
+        )
+        assert(row == controller)
+        let pin = fleet_kernel
+            .roster
+            .pin_digest(result.unwrap(host_links.certificate_pin(sent.certificate)))
+        let message = platform.operator.enrollment_message(
+            7,
+            bytebuf.view_inline(pin, 0, 32),
+            platform.operator.seed_digest(token.seed),
+            sent.catalog,
+        )
+        let mut sig: Bytes = list.with_capacity(64)
+        assert(result.unwrap(secret.sign(signer, Ed25519, random, message, mut sig)) == 64)
+        Ok(Joined(7, take sig, b"test recovery", b"private envelope"))
+    }
+    let installed = result
+        .unwrap(fleet_link.joined_link(d, random, key, authority, bearer, b"", responder))
+    assert(
+        !string.contains(installed, bearer)
+            && !string.contains(installed, std.hex.encode(b"test recovery")),
+    )
+    let reopened = result.unwrap(host.open_dir(parent, name))
+    let mut saved: Bytes = []
+    result.unwrap(std.file.read(reopened, mut saved, "enrollment"))
+    let prior = result.unwrap(host.stat(reopened, "enrollment"))
+    for text in ["", clone(bearer)] {
+        assert(
+            result
+                .unwrap(fleet_link.joined_link(
+                reopened,
+                random,
+                key,
+                authority,
+                text,
+                saved,
+                unused,
+            ))
+                == installed,
+        )
+    }
+    assert(
+        fleet_link.joined_link(reopened, random, key, authority, bearer, b"", responder)
+            == Error(73),
+    )
+    assert(fleet_link.joined_link(reopened, random, key, foreign, "", saved, unused) == Error(65))
+    assert(
+        fleet_link.joined_link(reopened, random, cluster_key(random), authority, "", saved, unused)
+            == Error(65),
+    )
+    let mut altered = clone(saved)
+    let last = list.len(altered) - 1
+    altered[last] = altered[last] ^ 1
+    assert(
+        fleet_link.joined_link(reopened, random, key, authority, "", altered, unused) == Error(65),
+    )
+    let mut current: Bytes = []
+    result.unwrap(std.file.read(reopened, mut current, "enrollment"))
+    let after = result.unwrap(host.stat(reopened, "enrollment"))
+    assert(current == saved && after.inode == prior.inode && after.modified_ns == prior.modified_ns)
+    result.unwrap(std.file.write(reopened, "enrollment", altered))
+    let damaged = result.unwrap(host.stat(reopened, "enrollment"))
+    let mut snapshot: Bytes = []
+    result.unwrap(std.file.read(reopened, mut snapshot, "enrollment"))
+    assert(
+        fleet_link.joined_link(reopened, random, key, authority, bearer, snapshot, unused)
+            == Error(65),
+    )
+    let mut unchanged: Bytes = []
+    result.unwrap(std.file.read(reopened, mut unchanged, "enrollment"))
+    let final = result.unwrap(host.stat(reopened, "enrollment"))
+    assert(
+        unchanged == altered
+            && final.inode == damaged.inode
+            && final.modified_ns == damaged.modified_ns,
+    )
+    result.unwrap(std.dir.remove_all(parent, name))
+}

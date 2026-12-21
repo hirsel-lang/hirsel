@@ -1,0 +1,285 @@
+// The launcher supplies private snapshots from the held fleet directory.
+// The independently provisioned authority is seed_digest || catalog public
+// key || sealing recipient || UTF-8 listen address. Never trust a Fleet key
+// just because the same file also contains a signature under that key.
+type Receipt: codec {
+    authority: Bytes,
+    invitation_hash: Bytes,
+    enrollment: Bytes,
+    recovery: Bytes,
+    envelope: Bytes
+}
+
+fn receipt_message(body: Bytes) -> Bytes {
+    let mut message = b"hirsel fleet custody v1\x00"
+    list.append(mut message, body)
+    take message
+}
+
+fn sign_receipt(
+    identity: quic.handshake.Identity,
+    random: Random,
+    body: Bytes,
+) -> Result[Bytes, u8] {
+    let Identity(key: key, chain: chain, ..) = identity
+    let P256(point) = std.x509_key.read(chain[0]) else {
+        return Error(65)
+    }
+    let mut signature: Bytes = list.with_capacity(64)
+    let message = receipt_message(body)
+    let Ok(64) = secret.sign(key, P256, random, message, mut signature) else {
+        return Error(65)
+    }
+    if !p256.verify(point, message, signature) {
+        return Error(65)
+    }
+    Ok(take signature)
+}
+
+fn verify_enrollment(ask: platform.operator.Ask, authority: Bytes, pin: Bytes) -> Result[u64, u8] {
+    let EnrollAsk(node, seed, claimed, signature) = ask else {
+        return Error(65)
+    }
+    let digest = platform.operator.seed_digest(seed)
+    let message = platform.operator.enrollment_message(
+        node,
+        pin,
+        digest,
+        list.slice(authority, 32, 64),
+    )
+    if node == 0
+        || claimed != pin
+        || digest != list.slice(authority, 0, 32)
+        || !ed25519.verify(seed.fleet_key, message, signature) {
+        return Error(65)
+    }
+    Ok(node)
+}
+
+fn private_install(d: Dir, record: Bytes) -> Result[(), u8] waits {
+    let mut file = host.open(d, "enrollment", CreateNew) ?=> |_| 73u8
+    host.write(mut file, record) ?=> |_| 74u8
+    host.sync(mut file) ?=> |_| 74u8
+    host.close(take file) ?=> |_| 74u8
+    host.sync_dir(d) ?=> |_| 74u8
+    let mut saved: Bytes = []
+    std.file.read_bounded(d, mut saved, "enrollment", 1048576) ?=> |_| 74u8
+    if saved != record {
+        return Error(74)
+    }
+    Ok(())
+}
+
+// The exchange receives only a signed proof, never the invitation seed.
+// The local signature covers the private reply too, including the envelope.
+pkg fn joined_link(
+    d: Dir,
+    random: Random,
+    identity: quic.handshake.Identity,
+    authority: Bytes,
+    bearer: String,
+    saved: Bytes,
+    exchange: scoped fn(
+        Addr,
+        fleet_kernel.roster.Member,
+        live.JoinProof,
+    ) -> Result[live.JoinVerdict, u8] waits,
+) -> Result[String, u8] waits {
+    if list.len(authority) <= 96 || list.len(authority) > 176 {
+        return Error(65)
+    }
+    let listen = string.from_utf8(clone(list.slice(authority, 96, list.len(authority))))
+        ?=> |_| 65u8
+    let addr = std.net.parse_addr(listen) ?=> |_| 65u8
+    if addr.port == 0 || string.contains(listen, "\n") {
+        return Error(65)
+    }
+    let catalog = list.slice(authority, 32, 64)
+    let pin = host_links.identity_pin(identity) ?=> |_| 65u8
+    let digest = fleet_kernel.roster.pin_digest(pin)
+    let local = bytebuf.view_inline(digest, 0, 32)
+    let hash = std.sha256.hash(string.as_bytes(bearer))
+    let invitation_hash = bytebuf.view_inline(hash, 0, 32)
+    let codec: std.codec.Codec[Receipt] = std.codec.of()
+    // Refuse a mismatched private key even on a read-only restart.
+    let _ = sign_receipt(identity, random, authority)?
+    let receipt = if list.is_empty(saved) {
+        let Some(token) = live.join_token(bearer) else {
+            return Error(64)
+        }
+        if platform.operator.seed_digest(token.seed) != list.slice(authority, 0, 32) {
+            return Error(65)
+        }
+        let rows: std.codec.Codec[fleet_kernel.roster.Member] = std.codec.of()
+        let controller = std.codec.decode(rows, token.seed.controller) ?=> |_| 65u8
+        if controller.node != 0 || option.is_none(live.controller_roster(token.seed.controller)) {
+            return Error(65)
+        }
+        let Some(
+            proof,
+        ) = live.join_request(
+            bearer,
+            identity,
+            fleet_kernel.roster.listen_addr(addr),
+            catalog,
+            list.slice(authority, 64, 96),
+            random,
+        ) else {
+            return Error(65)
+        }
+        let Joined(
+            node,
+            take signature,
+            take recovery,
+            take envelope,
+        ) = exchange(addr, controller, proof)? else {
+            return Error(1)
+        }
+        let ask: platform.operator.Ask = EnrollAsk(
+            node,
+            clone(token.seed),
+            clone(local),
+            take signature,
+        )
+        Receipt(
+            authority: clone(authority),
+            invitation_hash: clone(invitation_hash),
+            enrollment: platform.operator.ask_bytes(ask),
+            recovery: take recovery,
+            envelope: take envelope,
+        )
+    } else {
+        if list.len(saved) <= 64 {
+            return Error(65)
+        }
+        let body = list.slice(saved, 64, list.len(saved))
+        let Identity(chain: chain, ..) = identity
+        let P256(point) = std.x509_key.read(chain[0]) else {
+            return Error(65)
+        }
+        if !p256.verify(point, receipt_message(body), list.slice(saved, 0, 64)) {
+            return Error(65)
+        }
+        std.codec.decode(codec, body) ?=> |_| 65u8
+    }
+    if receipt.authority != authority
+        || (bearer != "" && receipt.invitation_hash != invitation_hash) {
+        return Error(65)
+    }
+    let Some(ask) = platform.operator.decode_ask(receipt.enrollment) else {
+        return Error(65)
+    }
+    let node = verify_enrollment(ask, authority, local)?
+    let EnrollAsk(_, seed, _, _) = ask else {
+        return Error(65)
+    }
+    // Validate the bounded public projection before committing custody.
+    let reply = "\(listen)\n\(node)\n\(std.hex.encode(seed.controller))\n\(std.hex.encode(catalog))\n\(std.hex.encode(receipt.enrollment))"
+    if string.byte_len(reply) > 65536 {
+        return Error(65)
+    }
+    if list.is_empty(saved) {
+        let mut body: Bytes = []
+        std.codec.encode(codec, mut body, receipt) ?=> |_| 65u8
+        if list.len(body) > 1048512 {
+            return Error(65)
+        }
+        let mut record = sign_receipt(identity, random, body)?
+        list.append(mut record, body)
+        private_install(d, record)?
+    }
+    // Only the public projection goes back to the prepared CLI.
+    Ok(take reply)
+}
+
+fn contact(
+    n: Net,
+    c: Clock,
+    r: Random,
+    listen: Addr,
+    controller: fleet_kernel.roster.Member,
+    proof: live.JoinProof,
+) -> Result[live.JoinVerdict, u8] waits {
+    let requests: std.codec.Codec[live.JoinProof] = std.codec.of()
+    let mut encoded: Bytes = []
+    std.codec.encode(requests, mut encoded, proof) ?=> |_| 65u8
+    let (
+        take udp,
+        _,
+    ) = host.udp_bind(
+        n,
+        listen,
+        UdpOptions(
+            slots: 64,
+            slot_bytes: 1536,
+            recv_bytes: 0,
+            send_bytes: 0,
+            busy_poll_us: 0,
+            stamps: None,
+        ),
+    )
+        ?=> |_| 71u8
+    let mut socket = take udp
+    let Some(
+        answer,
+    ) = host_links.exchange_join(
+        c,
+        r,
+        mut socket,
+        controller,
+        take encoded,
+        std.clock.deadline_after_ms(host.mono_ns(c), 5000),
+    ) else {
+        return Error(75)
+    }
+    let verdicts: std.codec.Codec[live.JoinVerdict] = std.codec.of()
+    Ok(std.codec.decode(verdicts, answer) ?=> |_| 76u8)
+}
+
+pub fn custody(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    n: Net,
+    input: Stdin,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mut raw: Bytes = []
+    std.io.read_all(input, mut raw) ?=> |_| Exit(status: 74)
+    let mut at = 0u64
+    let mut fields: List[Bytes] = []
+    for _ in 0u64 .. 4 {
+        if at + 4 > list.len(raw) {
+            return Error(Exit(status: 64))
+        }
+        let size: u64 = int.widen(list.word_le::[u32](raw, at))
+        at += 4
+        if at + size > list.len(raw) {
+            return Error(Exit(status: 64))
+        }
+        list.push(mut fields, clone(list.slice(raw, at, at + size)))
+        at += size
+    }
+    let bearer = string.from_utf8(clone(list.slice(raw, at, list.len(raw))))
+        ?=> |_| Exit(status: 64)
+    let key = secret.seal(clone(fields[0]), "tls_serve sign(p256)") ?=> |_| Exit(status: 65)
+    let id = quic.handshake.Identity(chain: [clone(fields[1])], key: take key, alg: P256)
+    let reply = joined_link(
+        d,
+        r,
+        id,
+        fields[2],
+        bearer,
+        fields[3],
+        scoped fn(
+            addr: Addr,
+            controller: fleet_kernel.roster.Member,
+            proof: live.JoinProof,
+        ) -> Result[live.JoinVerdict, u8] waits {
+            contact(n, c, r, addr, controller, proof)
+        },
+    )
+        ?=> |code| Exit(status: code)
+    stdout.write(out, reply) ?=> |_| Exit(status: 74)
+    Ok(())
+}
