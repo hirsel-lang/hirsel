@@ -1,0 +1,167 @@
+// The three treatments are separate rows. wire.Arm still describes the
+// revision pair, and never an agent session or an inferred intervention.
+pub const ROUTE: String = "runners/proof-repair"
+
+pub fn rows() -> List[model.catalog.Row] {
+    let family = decl.Family(
+        route: ROUTE,
+        shard: "proof-repair",
+        cadence: Nightly,
+        owner: "verification",
+        host_class: "boat",
+        requires: ["disk"],
+        budget: model.catalog.Budget(wall_s: 2400, rss_bytes: 8589934592, cpus: 2),
+    )
+    let mut ms: List[
+        model.wire.MetricDecl,
+    ] = [decl.wall_ns("wall_ns"), decl.wall_ns("replay_ns"), decl.peak_rss()]
+    for name in [
+        "total",
+        "valid",
+        "invalid",
+        "timeout",
+        "unsupported",
+        "solved",
+        "exhausted",
+        "incremental_solves",
+        "lost_solves",
+        "manual_interventions",
+        "false_accepts",
+    ] {
+        let mut m = decl.tally(name)
+        if name == "solved" || name == "incremental_solves" {
+            m.direction = Rate
+        }
+        list.push(mut ms, take m)
+    }
+    let mut out: List[model.catalog.Row] = []
+    for arm in model.proof_repair.arms() {
+        list.push(mut out, decl.row(family, "proof-repair/\(arm)", clone(ms)))
+    }
+    take out
+}
+
+pub fn metrics(s: model.proof_repair.Score) -> List[model.wire.Metric] {
+    [
+        decl.whole("wall_ns", s.wall_ns),
+        decl.whole("replay_ns", s.replay_ns),
+        decl.whole("peak_rss_bytes", s.peak_rss_bytes),
+        decl.whole("total", s.total),
+        decl.whole("valid", s.valid),
+        decl.whole("invalid", s.invalid),
+        decl.whole("timeout", s.timeout),
+        decl.whole("unsupported", s.unsupported),
+        decl.whole("solved", s.solved),
+        decl.whole("exhausted", s.exhausted),
+        decl.whole("incremental_solves", s.incremental),
+        decl.whole("lost_solves", s.lost),
+        decl.whole("manual_interventions", s.manual),
+        decl.whole("false_accepts", 0),
+    ]
+}
+
+pub fn observe(
+    c: decl.Context,
+    rev: String,
+    arm: String,
+    baseline: List[model.proof_repair.Trial],
+    trials: Option[List[model.proof_repair.Trial]],
+) -> Result[model.wire.Sample, String] {
+    for row in rows() {
+        if row.id != "proof-repair/\(arm)" {
+            continue
+        }
+        let Some(ts) = trials else {
+            if arm == model.proof_repair.BASE {
+                return Error("missing live baseline")
+            }
+            model.proof_repair.score(rev, model.proof_repair.BASE, baseline, baseline)?
+            return Ok(decl.skipped(c, row.id, "\(rev) has no \(arm) producer"))
+        }
+        let s = model.proof_repair.score(rev, arm, baseline, ts)?
+        let mut notes: List[model.wire.Evidence] = [decl.note("repair.revision", rev)]
+        for t in ts {
+            list.push(
+                mut notes,
+                decl.note("repair.\(t.name)", "\(t.evidence) \(t.rule) \(t.outcome)"),
+            )
+        }
+        return decl.measured(c, row, 1, metrics(s), take notes)
+    }
+    Error("unknown repair row")
+}
+
+// Accept only the protected gate's complete, successful stdout and the
+// controller's own external measurements. These records grant no admission.
+pub fn receipt(
+    line: String,
+    wall: u64,
+    rss: String,
+    interventions: u64,
+) -> Result[model.proof_repair.Trial, String] {
+    let peak = host.resources.parse_rss(rss) ?=> |_| "cannot read trial peak RSS"
+    let mut fields: List[String] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(string.trim(line), at, " ") {
+        list.push(mut fields, string.from(word))
+        at = next
+    }
+    if peak.note != Plain || list.len(fields) != 8 || fields[0] != "repair-v1" {
+        return Error("failed gate or malformed repair receipt")
+    }
+    let cost = int.parse_uint(fields[7], 10) ?=> |_| "invalid replay time"
+    Ok(model.proof_repair.Trial(
+        revision: clone(fields[1]),
+        arm: clone(fields[2]),
+        name: clone(fields[3]),
+        evidence: clone(fields[4]),
+        rule: clone(fields[5]),
+        outcome: clone(fields[6]),
+        replay_ns: cost,
+        wall_ns: wall,
+        peak_rss_bytes: peak.bytes,
+        interventions: interventions,
+    ))
+}
+
+fn read(d: Dir, file: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    std.file.read_string_bounded(d, mut text, file, 4096) ?=> |_| "missing or oversized \(file)"
+    Ok(take text)
+}
+
+fn count(d: Dir, file: String) -> Result[u64, String] waits {
+    let raw = read(d, file)?
+    Ok(int.parse_uint(string.trim(raw), 10) ?=> |_| "bad count in \(file)")
+}
+
+// A single nightly cohort is a fresh controller-owned directory. A missing
+// treatment is pending. Once started, even one missing trial fails the run.
+pub fn collect(
+    d: Dir,
+    rev: String,
+    arm: String,
+) -> Result[List[model.proof_repair.Trial], String] waits {
+    if !model.wire.is_hex(rev, 40) || !list.contains(model.proof_repair.arms(), arm) {
+        return Error("unknown revision or treatment")
+    }
+    let mut ts: List[model.proof_repair.Trial] = []
+    for (name, _) in model.proof_repair.cases() {
+        let file = "\(rev)/\(arm)/\(name)"
+        let manual = if arm == model.proof_repair.REPLAY {
+            count(d, "\(file).manual")?
+        } else {
+            0u64
+        }
+        list.push(
+            mut ts,
+            receipt(
+                read(d, "\(file).out")?,
+                count(d, "\(file).wall")?,
+                read(d, "\(file).rss")?,
+                manual,
+            )?,
+        )
+    }
+    Ok(take ts)
+}

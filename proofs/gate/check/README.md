@@ -176,9 +176,11 @@ bin/con-leche
 <candidate>/proofs/<claim-id>/preservation.ndjson    (optional)
 ```
 
-Stage images directly from the trusted candidate build, independently of
-the proof bundles. Each base must match its commit's uncompressed size and
-SHA-256. A certificate is a self-contained Lean export checked as data.
+Admission rebuilds the registered packages from committed sources and
+compares both the image and the evidence byte for byte before rechecking
+the proof. Both base exports must match the protected TypedClaim size and
+SHA-256, with the exact checker, toolchain and three allowed axioms.
+A certificate is a self-contained Lean export checked as data.
 It defines `Preservation.before` and `Preservation.after` as exact copies
 or aliases of the respective predicates, including their dependencies.
 It proves `Preservation.preserves : ∀ b : CheckedIR.EvidenceBundle, after b → before b`.
@@ -219,6 +221,61 @@ then passes the fresh inputs and submitted proof suffix to
 `verify --recheck --property … --rule …`. Even an equivalent implementation
 edit needs a successful kernel check of `CheckedIR.propertyProof` for the
 current evidence. A passing test run or a bounded replay cannot supply it.
+
+### Held-out proof repair benchmark
+
+The v1 corpus in `repair_corpus.hirsel` edits the compiler bitmap and the
+billing CLI. Each family has one equivalent edit, one wrong answer, one
+deadline control and one loop outside the scalar fragment. Keep these out
+of training, examples and search tuning. A changed cohort needs a new
+version. The approved requirements stay fixed across all treatments.
+
+Use the protected producer profiles above with `repo` pointing to the
+trusted checkout at the measured revision. The tool directory must contain
+the pinned Lean installation. Use a fresh private measurement directory
+for every run. Only the controller writes measurements.
+
+```bash
+set -eu
+rev=$(git rev-parse HEAD)
+run=$(mktemp -d target/repair.XXXXXXXX)
+arm=baseline_reprove
+mkdir -p "$run/$rev/$arm"
+policy="target/producer-exec.hdata git,builder,recheck"
+hirsel build proofs/gate/check --frozen --entry local/proofs_check@0/main/repair_benchmark \
+  --grant Stdout --grant Stderr --grant Clock --grant "Exec=$policy" \
+  --dir . --grant ReadOnlyDir=target/proof-tools -o "$run/trial"
+for edit in bitmap.offset bitmap.boundary bitmap.limit bitmap.loop \
+            billing.refund billing.equality billing.limit billing.loop
+do
+  f="$run/$rev/$arm/$edit"
+  start=$(date +%s%N)
+  /usr/bin/time -f %M -o "$f.rss" "$run/trial" "--hirsel-exec=$policy" \
+    "$PWD" "$PWD/target/proof-tools" "$rev" "$edit" "$arm" >"$f.out" 2>"$f.err"
+  echo "$(($(date +%s%N) - start))" >"$f.wall"
+done
+hirsel build tools/perf/cli --frozen --entry local/perf_cli@1/proof_repair/main \
+  --grant "ReadOnlyDir=$run" --grant Stdout --grant Stderr -o "$run/report"
+"$run/report" "$rev"
+```
+
+Only a fresh kernel recheck solves a case. Matching samples never do.
+The deadline controls impose 1 ms on the isolated Lake build and require
+exit 124. A tactic exhausting its bound on an equivalent edit is an
+unsolved valid case. A wrong answer requires an observed mismatch.
+Inspect stderr for witnesses and tactic diagnostics. A successful trial
+exit means the outcome was measured. It confers no admission.
+
+For `bounded_auto_repair` and `explicit_suggestion_replay`, stage only
+untrusted proof suffixes at `<revision>/<arm>/<edit>/proof.zst` under the
+read-only tools grant. Run the same trials and include production in the
+external time and RSS measurements. Record the observed manual input count
+in each suggestion trial's `.manual` file. Explicit suggestion replay
+measures recorded suggestions only. It never measures live agent work.
+Leave unavailable treatment directories absent. The report rejects partial
+cohorts, unmatched evidence or rule digests, and every false acceptance.
+The nightly rows sum trial wall time and bounded evidence replay time,
+take maximum process RSS and count gained and lost solves against baseline.
 
 ### Explain a claim offline
 

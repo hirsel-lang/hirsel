@@ -1,0 +1,378 @@
+// One protected benchmark trial. The measurement harness owns scheduling and
+// clocks around the process. It cannot supply a rule, an image or a verdict.
+const BITMAP_CONTRACT: String = "ff226e1dfb91beea328b96a7b1c7cd82284e954c6a35ca14e181a14e028b1549"
+
+const BITMAP_PACKAGE: String = "1d6c959171d99ec077e416507ffb39996cb6fedf5f2a97fee26645b9d6d51c31"
+
+type TrialGoal {
+    id: String,
+    module: String,
+    theorem: String,
+    rule: String,
+    binding: List[String],
+}
+
+fn repair_goal(
+    h: Host,
+    work: String,
+    rev: String,
+    name: String,
+    r: Registry,
+) -> Result[TrialGoal, String] waits {
+    let edit = frozen_edit(name)?
+    let dest = "\(work)/build"
+    let bitmap = string.starts_with(name, "bitmap.")
+    let pkg = if bitmap {
+        "\(work)/compiler"
+    } else {
+        "\(work)/billing"
+    }
+    let mode = if bitmap {
+        "--build-compiler"
+    } else {
+        "--build-package"
+    }
+    let id = if bitmap {
+        clone(BITMAP_ID)
+    } else {
+        clone(BILLING_ID)
+    }
+    if bitmap {
+        snapshot(h, "repo", rev, "compiler", pkg)?
+        let path = "\(pkg)/hirsel-compiler/liveness.hirsel"
+        write_text(h, path, bitmap_source(read_text(h, path)?, edit)?)?
+    } else {
+        make_dir(h, pkg)?
+        write_text(h, "\(pkg)/hirsel.hdata", BILLING_PACKAGE)?
+        write_text(
+            h, "\(pkg)/main.hirsel", "pub fn available(balance: u64, held: u64) -> u64 {\n    \(edit)\n}\n\(BILLING_MAIN)",
+        )?
+        for dir in [clone(pkg), "\(work)/recipient"] {
+            make_dir(h, dir)?
+            write_text(h, "\(dir)/verify.json", BILLING_MANIFEST)?
+            write_text(h, "\(dir)/approved.hirsel", BILLING_RULE)?
+        }
+        let _ = text_of(h, call("recheck", ["lock", clone(pkg), "--offline"], "repo", ""))?
+    }
+    let image = text_of(
+        h,
+        call("recheck", ["verify", clone(mode), clone(pkg), "--out", clone(dest)], "repo", ""),
+    )?
+    let mut raw: Bytes = []
+    std.file.read_bounded(h.root, mut raw, "\(dest)/image", 16777216)
+        ?=> |_| "cannot read trial image"
+    if std.digest.sha256_hex(raw) != image {
+        return Error("trial image changed")
+    }
+    let src = "\(dest)/\(id)"
+    let data = read_text(h, "\(src).json")?
+    let loader = evidence_module(data, image, list.len(raw))?
+    write_text(h, "\(work)/evidence.json", data)?
+    let project_dir = "\(work)/project"
+    project(h, "repo", rev, project_dir)?
+    let dst = "\(project_dir)/CheckedIR"
+    write_text(h, "\(dst)/evidence.json", data)?
+    if bitmap {
+        let c = select_claim(r, id)?
+        write_text(h, "\(dst)/EvidenceData.lean", loader)?
+        return Ok(TrialGoal(
+            id: clone(id),
+            module: "CheckedIR.LivenessBitmapContract",
+            theorem: clone(c.theorem),
+            rule: std.digest.sha256_hex(string.as_bytes("\(BITMAP_CONTRACT)\(BITMAP_PACKAGE)")),
+            binding: [],
+        ))
+    }
+    let rule = "\(work)/rule.json"
+    let binding = "\(src).property.json"
+    let digest = text_of(
+        h,
+        call(
+            "recheck",
+            [
+                "verify",
+                "--compile-rule", "\(work)/recipient",
+                "--only",
+                clone(id),
+                "--out",
+                clone(rule),
+            ],
+            "repo",
+            "",
+        ),
+    )?
+    let approved = strict_doc(BILLING_MANIFEST)?
+    let rows = approved_properties(
+        "billing",
+        approved,
+        strict_doc(read_text(h, "\(pkg)/verify.json")?)?,
+    )?
+    bind_property(
+        "billing",
+        rows[0],
+        strict_doc(read_text(h, binding)?)?,
+        digest,
+        read_text(h, rule)?,
+        read_text(h, "\(src).rule.json")?,
+    )?
+    copy_file(h, rule, "\(dst)/rule.json")?
+    copy_file(h, "\(src).contract.lean", "\(dst)/PropertyContract.lean")?
+    Ok(TrialGoal(
+        id: clone(id),
+        module: "CheckedIR.PropertyContract",
+        theorem: PROPERTY_THEOREM,
+        rule: std.digest.sha256_hex(string.as_bytes("\(BILLING_MANIFEST)\(digest)")),
+        binding: ["--property", clone(binding), "--rule", clone(rule)],
+    ))
+}
+
+fn demonstrated(reply: J) -> bool {
+    if let Some(w) = get(reply, "witness") {
+        if text(w, "rule_outcome") == "returned(false)"
+            && !list.is_empty(items(w, "inputs"))
+            && option.is_some(num_at(w, "observed")) {
+            return true
+        }
+    }
+    for obligation in items(reply, "obligations") {
+        if text(obligation, "verdict") == "replayed_counterexample" {
+            for trial in items(obligation, "replay") {
+                if let (Some(a), Some(b)) = (num_at(trial, "expected"), num_at(trial, "observed")) {
+                    if a != b && !list.is_empty(items(trial, "inputs")) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn trial_replay(h: Host, work: String, goal: TrialGoal) -> Result[String, String] waits {
+    let mut args: List[
+        String,
+    ] = [
+        "verify",
+        "--evidence", "\(work)/evidence.json",
+        "--explain",
+        "--json",
+        "--only",
+        clone(goal.id),
+        "--image", "\(work)/build/image",
+    ]
+    for a in goal.binding {
+        list.push(mut args, clone(a))
+    }
+    let (rc, data) = capture(h, call("recheck", args, "repo", ""))?
+    let reply = strict_doc(string.from_utf8(take data) ?=> |_| "invalid replay text")?
+    if text(reply, "format") != "hirsel.verify.explain.v1" || text(reply, "claim") != goal.id {
+        return Error("unbound replay")
+    }
+    let verdict = text(reply, "verdict")
+    if rc == 1 && verdict == "replayed_counterexample" && demonstrated(reply) {
+        warn(h, render(reply))?
+        return Ok("counterexample")
+    }
+    if rc == 3 && (verdict == "unsupported" || verdict == "inconclusive") {
+        return Ok(take verdict)
+    }
+    Error("unexpected replay: \(render(reply))")
+}
+
+// Force an actual short deadline inside the same isolated Lake invocation.
+// A broken invocation or an unrelated build failure is never a timeout.
+fn trial_limit(h: Host, dir: String, module: String) -> Result[String, String] waits {
+    let mut c = isolated_lake(h, dir, ["--no-cache", "--wfail", "build", clone(module)])
+    let mut flags: List[String] = []
+    for arg in c.args {
+        if arg == "/lean/bin/lake" {
+            list.push(mut flags, "/usr/bin/timeout")
+            list.push(mut flags, "0.001s")
+        }
+        list.push(mut flags, clone(arg))
+    }
+    c.args = take flags
+    let result = launch(h, c)?
+    if result.code != 124 {
+        return Error("expected bounded Lake timeout, got \(result.code)")
+    }
+    Ok("timeout")
+}
+
+// Exhausting a tactic's existing bound is a measured miss on a valid edit.
+// Compilation errors, missing tools and failures to export remain fatal.
+fn exhausted(module: String, diagnostic: String) -> bool {
+    let Some(stem) = string.strip_prefix(module, "CheckedIR.") else {
+        return false
+    }
+    string.starts_with(diagnostic, "build \(module): ")
+        && string.contains(diagnostic, "error: CheckedIR/\(stem).lean:")
+        && (
+            string.contains(diagnostic, "maximum recursion depth has been reached")
+                || string.contains(diagnostic, "maximum number of heartbeats")
+        )
+}
+
+fn trial_result(
+    h: Host,
+    work: String,
+    r: Registry,
+    goal: TrialGoal,
+    name: String,
+    arm: String,
+    rev: String,
+    replay: String,
+) -> Result[String, String] waits {
+    let dir = "\(work)/project"
+    let suffix = "\(rev)/\(arm)/\(name)/proof.zst"
+    let baseline = arm == "baseline_reprove"
+    let submitted = !baseline
+        && match std.dir.stat(h.tools, suffix) {
+            Ok(_) => true,
+            Error(NotFound) => false,
+            Error(_) => return Error("cannot inspect submitted suffix"),
+        }
+    // A provider may produce no proof for a negative control. If a suffix
+    // exists we must check it even after a witness or an unsupported replay.
+    if !submitted {
+        if replay != "inconclusive" {
+            return Ok(clone(replay))
+        }
+        if string.ends_with(name, ".limit") {
+            return trial_limit(h, dir, goal.module)
+        }
+        if !baseline {
+            return Error("missing submission for \(arm) \(name)")
+        }
+        let export = match prove_export(h, dir, r, goal.module, goal.theorem) {
+            Ok(take data) => take data,
+            Error(why) => {
+                if !exhausted(goal.module, why) {
+                    return Error(clone(why))
+                }
+                warn(h, why)?
+                return Ok("exhausted")
+            },
+        }
+        let proof = compressed(list.slice(export, r.bytes, list.len(export)))?
+        std.file.write(h.root, "\(work)/proof.zst", proof) ?=> |_| "cannot stage trial proof"
+    } else {
+        // Explicit offline submissions contain only the untrusted proof suffix.
+        // Never load a provider's Lean project, evidence, rule or success claim.
+        let proof = protected_file(h, suffix, 8388608)?
+        std.file.write(h.root, "\(work)/proof.zst", proof) ?=> |_| "cannot stage submitted proof"
+    }
+    let (rc, checked) = recheck_reply(h, work, goal.id, "\(work)/build/image", goal.binding)?
+    if rechecked(rc, checked, goal.id, goal.theorem) {
+        if replay != "inconclusive" || !list.contains(["bitmap.offset", "billing.refund"], name) {
+            return Error("false acceptance for \(name)")
+        }
+        return Ok("proved")
+    }
+    if rc == 1
+        && text(checked, "format") == "hirsel.verify.recheck.v1"
+        && text(checked, "verdict") == "rejected"
+        && text(checked, "claim") == goal.id {
+        if replay != "inconclusive" {
+            return Ok(clone(replay))
+        }
+        return Ok("rejected")
+    }
+    Error("trial checker refusal: \(render(checked))")
+}
+
+fn trial(
+    h: Host,
+    clock: Clock,
+    work: String,
+    rev: String,
+    name: String,
+    arm: String,
+) -> Result[(), String] waits {
+    if !list.contains(
+        ["baseline_reprove", "bounded_auto_repair", "explicit_suggestion_replay"],
+        arm,
+    ) {
+        return Error("unknown proof arm")
+    }
+    revision(
+        rev,
+        text_of(
+            h,
+            call(
+                "git",
+                ["--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"],
+                "repo",
+                "",
+            ),
+        )?,
+    )?
+    let r = pinned_registry(h, "repo", rev)?
+    proof_basis(r)?
+    let pins = committed(
+        h,
+        "repo",
+        rev,
+        ["proofs/checked-ir/contracts.json", "compiler/hirsel-compiler/verify.json"],
+    )?
+    if std.digest.sha256_hex(pins[0]) != BITMAP_CONTRACT
+        || std.digest.sha256_hex(pins[1]) != BITMAP_PACKAGE {
+        return Error("held-out bitmap requirement changed")
+    }
+    let goal = repair_goal(h, work, rev, name, r)?
+    let key = std.digest.sha256_hex(string.as_bytes(read_text(h, "\(work)/evidence.json")?))
+    let start = host.mono_ns(clock)
+    let replay = trial_replay(h, work, goal)?
+    let cost = host.mono_ns(clock) - start
+    let outcome = trial_result(h, work, r, goal, name, arm, rev, replay)?
+    say(h, "repair-v1 \(rev) \(arm) \(name) \(key) \(goal.rule) \(outcome) \(cost)")
+}
+
+pub fn repair_benchmark(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    x: Exec,
+    root: Dir,
+    tools: Dir,
+    clock: Clock,
+) -> Result[(), Exit] waits {
+    let Some(checkout) = args.get(argv, 0) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(tool_dir) = args.get(argv, 1) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(rev) = args.get(argv, 2) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(name) = args.get(argv, 3) else {
+        return Error(Exit(status: 64))
+    }
+    let Some(arm) = args.get(argv, 4) else {
+        return Error(Exit(status: 64))
+    }
+    if args.len(argv) != 5 {
+        return Error(Exit(status: 64))
+    }
+    let h = Host(
+        root: root,
+        tools: tools,
+        out: out,
+        err: err,
+        programs: x,
+        root_path: string.from(checkout),
+        tools_path: string.from(tool_dir),
+    )
+    let tmp = std.dir.create_dir_all(root, "target/proofs-gate/work") ?=> |_| Exit(status: 74)
+    let mut temp = string.with_capacity(128)
+    string.push(mut temp, "repair-")
+    let _ = std.dir.create_temp(tmp, mut temp) ?=> |_| Exit(status: 74)
+    let result = trial(h, clock, "target/proofs-gate/work/\(temp)", rev, name, arm)
+    std.dir.remove_all(tmp, temp) ?=> |_| Exit(status: 74)
+    if let Error(why) = result {
+        stderr.write_line(err, why) ?=> |_| Exit(status: 74)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
