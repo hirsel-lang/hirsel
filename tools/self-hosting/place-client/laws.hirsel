@@ -1,0 +1,805 @@
+fn read_value(_tx: store.Tx, _h: (), take _arg: ()) -> Result[runner.Answer[u64], Capacity] {
+    Ok(runner.Answer(value: 37u64, covers: runner.covers()))
+}
+
+fn triple(take x: u64) -> Result[u64, Capacity] {
+    Ok(3u64 * x)
+}
+
+fn register(mut registry: runner.Registry[(), ()]) -> Result[(), runner.RegisterError] {
+    runner.compute(mut registry, code.describe(triple), 65536, runner.DEFAULT_STEPS)?
+    runner.query(
+        mut registry,
+        code.describe(read_value),
+        runner.slots(),
+        65536,
+        runner.DEFAULT_STEPS,
+    )
+}
+
+fn declare(mut _d: store.Declare) -> Result[(), store.Error] {
+    Ok(())
+}
+
+fn bind(credential: Bytes) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    if credential != b"Bearer loopback" {
+        return Error(Rejected)
+    }
+    Ok(Named(runner.BoundCaller(
+        origin: None,
+        caller: store.Caller(issuer: 2, subject: b"reader"),
+        expires_at_ms: None,
+    )))
+}
+
+const N_PLACE: u64 = 1048576
+
+type Seat: send {
+    listener: Listener,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    head: Sender[runner.HeadInput],
+    post: runner.PublisherPost,
+    target: String,
+}
+
+fn seat(take job: Seat) waits {
+    let Seat(
+        listener: take listener,
+        tasks,
+        clock,
+        random,
+        head: take head,
+        post: take post,
+        target: take target,
+    ) = take job
+    let given: runner.Grants[
+        (),
+        (),
+        (),
+    ] = runner.Grants(attempt: None, call: None, claim: None, bind: None)
+    let grants = runner.grant_task(tasks, (), take given)
+    let wire = runner.grant_binds_of(
+        grants,
+        runner.wire_plain(code.describe(bind), 8192, runner.DEFAULT_STEPS),
+    )
+    let mut config = runner.wire_defaults(65536, std.http_origin.native_origin())
+    config.n_pool = 4194304
+    config.socket.max_frame = 65536
+    let make: scoped[view] fn() -> runner.Service[
+        runner.WireSession[()],
+    ] = fn() -> runner.Service[runner.WireSession[()]] {
+        runner.wire_target_service(
+            random,
+            runner.copy_bind_grant(wire),
+            None,
+            head,
+            clock,
+            tasks,
+            config,
+            clone(target),
+        )
+    }
+    let allocate = result.unwrap(runner.wire_place_allocator(code.describe(register), N_PLACE))
+    result
+        .unwrap(runner.serve_wire_sessions(
+        take listener,
+        HostSockets,
+        tasks,
+        clock,
+        post,
+        config,
+        4,
+        runner.bind_owner_bytes(wire),
+        make,
+        take allocate,
+        None,
+    ))
+    runner.stop_grants(Some(take grants))
+}
+
+type Head: send {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    telemetry: Telemetry,
+    inbox: Receiver[runner.HeadInput],
+    orders: Latest[runner.PlaceOrder],
+    mail: runner.Mailbox,
+}
+
+fn run_head(take job: Head) waits {
+    let Head(
+        tasks,
+        clock,
+        random,
+        telemetry,
+        inbox: take inbox,
+        orders: take orders,
+        mail: take mail,
+    ) = take job
+    let db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 134217728, store.default_settings()),
+    ))
+    result
+        .unwrap(runner.place_head(
+        take db,
+        code.describe(register),
+        N_PLACE,
+        code.describe(declare),
+        take inbox,
+        orders,
+        take mail,
+        tasks,
+        4194304,
+        runner.head_telemetry(telemetry, random, 1000000),
+    ))
+}
+
+fn serve_manifest(
+    take input: ReadHalf,
+    take output: WriteHalf,
+    manifest: String,
+    until: Until,
+) waits {
+    let mut reader = take input
+    let mut writer = take output
+    let mut request: Bytes = list.with_capacity(4096)
+    let mut head = std.http1.head()
+    loop {
+        match std.http1.request(request, mut head) {
+            Complete => break,
+            Partial => {},
+            _ => fail("invalid manifest request"),
+        }
+        let room = 4096 - list.len(request)
+        assert(
+            room > 0 && result.unwrap(host.recv_bounded(mut reader, mut request, room, until)) > 0,
+        )
+    }
+    assert(std.list.starts_with(request, b"GET /hirsel/manifest.json HTTP/1.1\r\n"))
+    let header = "HTTP/1.1 200 OK\r\nContent-Length: \(string.byte_len(manifest))\r\nConnection: close\r\n\r\n"
+    result
+        .unwrap(std.net.send_all(
+        mut writer,
+        string.as_bytes(header),
+        string.as_bytes(manifest),
+        until,
+    ))
+}
+
+type Pipe: send {
+    input: ReadHalf,
+    output: WriteHalf,
+    clock: Clock,
+}
+
+fn forward(take pipe: Pipe) -> u64 waits {
+    let mut p = take pipe
+    let mut bytes_out = 0u64
+    let mut data: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut data)
+        let end = At(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 15000))
+        let Ok(n) = host.recv_bounded(mut p.input, mut data, 65536, end) else {
+            break
+        }
+        if n == 0 {
+            break
+        }
+        if let Error(_) = std.net.send_all(mut p.output, data, b"", end) {
+            break
+        }
+        bytes_out += n
+    }
+    bytes_out
+}
+
+type Bridge: send {
+    listener: Listener,
+    upstream: Option[Addr],
+    manifest: String,
+    network: Net,
+    tasks: Tasks,
+    clock: Clock,
+    key: Secret[Bytes],
+    chain: List[Bytes],
+    cut: Receiver[()],
+}
+
+fn bridge(take job: Bridge) -> u64 waits {
+    let mut j = take job
+    let mut opened = 0u64
+    let count = if option.is_some(j.upstream) {
+        8u64
+    } else {
+        1u64
+    }
+    for i in 0u64 .. count {
+        let until = At(j.clock, std.clock.deadline_after_ms(host.mono_ns(j.clock), 15000))
+        let (take socket, _) = result.unwrap(host.accept(mut j.listener, until))
+        let hello = result.unwrap(tls.hello(take socket, until))
+        let (
+            take input,
+            take output,
+            receipt,
+        ) = result
+            .unwrap(tls.accept_profiled(
+            take hello,
+            j.chain,
+            j.key,
+            ["http/1.1"],
+            BridgeHybrid1,
+            until,
+        ))
+        assert(receipt.group == Some(0x11ecu16) && receipt.cipher == 0x1302u16)
+        if i == 0 || i == 1 || i == 3 || i == 6 {
+            serve_manifest(take input, take output, j.manifest, until)
+            opened += 1
+            continue
+        }
+        let upstream = result.unwrap(host.connect(j.network, option.unwrap(j.upstream), until))
+        let (take down, take up) = net.split(take upstream)
+        let incoming = task.spawn(
+            j.tasks,
+            bytes 262144,
+            Pipe(input: take input, output: take up, clock: j.clock),
+            forward,
+        )
+        let outgoing = task.spawn(
+            j.tasks,
+            bytes 262144,
+            Pipe(input: take down, output: take output, clock: j.clock),
+            forward,
+        )
+        if i == 4 {
+            result.unwrap(channel.receive_until(j.cut, until))
+            let _ = task.cancel_join(take incoming)
+        } else {
+            assert(result.unwrap(task.join(take incoming)) > 0)
+        }
+        let _ = task.cancel_join(take outgoing)
+        opened += 1
+    }
+    opened
+}
+
+fn receipt_mismatch(take port: Served[NetOp]) waits {
+    let mut peer = take port
+    let connect = option.unwrap(provide.next(mut peer))
+    result
+        .unwrap(provide.reply(
+        mut peer,
+        take connect,
+        provide.net_reply(Socket(1, std.net.localhost(443))),
+    ))
+    let mut hello = option.unwrap(provide.next(mut peer))
+    assert(provide.tls_profile(hello) == Some(BridgeMlKem1024))
+    let hybrid = b"\x01\x01\x04\x03\xec\x11\x02\x13\x01\x00"
+    assert(provide.fill(mut peer, mut hello, hybrid) == list.len(hybrid))
+    let secured: NetReply = Secured(Handshake(protocol: None, peer: (1, 2, 3, 4)))
+    result.unwrap(provide.reply(mut peer, take hello, provide.net_reply(secured)))
+    let drop = option.unwrap(provide.next(mut peer))
+    let Released(id: 1u64, part: Whole) = provide.net_op(drop) else {
+        fail("mismatched receipt reached the upgrade")
+    }
+    result.unwrap(provide.reply(mut peer, take drop, provide.net_reply(Done)))
+}
+
+fn route_fixture(
+    n: Net,
+    tasks: Tasks,
+    random: Random,
+    clock: Clock,
+) -> (Host, Listener, List[Bytes], Secret[Bytes], String, Manifest) waits {
+    let release = runner.ReleaseImage(digest: b"", revision: b"test", target: "fixture")
+    let manifest = result
+        .unwrap(runner.release_manifest(
+        take release,
+        code.describe(register),
+        code.describe(declare),
+        N_PLACE,
+    ))
+    let m = result.unwrap(evaluator.mcp_schema.decode_manifest(string.as_bytes(manifest)))
+    let Some(i) = cli.place_description.entry_index(m, "main/read_value") else {
+        fail("missing public query")
+    }
+    let entries: List[runner.Want] = [result.unwrap(want(m.entries[i]))]
+    let (take chain, take key, take roots) = proxy_cert_with_origin()
+    let (take socket, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 2))
+    let mut listener = take socket
+    let mut h = Host(
+        tasks,
+        random,
+        clock,
+        network: result.unwrap(net.narrow(n, [])),
+        trust: Roots(take roots),
+        profile: BridgeHybrid1,
+        timeout: 10000,
+        url: "wss://127.0.0.1:\(addr.port)/hirsel",
+        credential: Some(b"loopback"),
+    )
+    let Error("Place connection denied") = catalog(h) else {
+        fail("ungranted network access")
+    }
+    let Error(TimedOut) = host.accept(mut listener, At(clock, host.mono_ns(clock))) else {
+        fail("denied grant connected")
+    }
+    let (fake, take port) = provide.net(bytes 4096)
+    let peer = task.spawn(tasks, bytes 65536, take port, receipt_mismatch)
+    let mismatch = Host(
+        tasks,
+        random,
+        clock,
+        network: fake,
+        trust: System,
+        profile: BridgeMlKem1024,
+        timeout: 10000,
+        url: "wss://127.0.0.1/hirsel",
+        credential: Some(b"loopback"),
+    )
+    let Error("Place TLS profile mismatch") = connect(mismatch, m, entries, None) else {
+        fail("wrong TLS profile accepted")
+    }
+    result.unwrap(task.join(take peer))
+    h.network = n
+    (take h, take listener, take chain, take key, take manifest, take m)
+}
+
+@test
+fn live_catalog(n: Net, tasks: Tasks, random: Random, clock: Clock) -> Result[(), ()] waits {
+    let (
+        take h,
+        take listener,
+        take chain,
+        take key,
+        take manifest,
+        _,
+    ) = route_fixture(n, tasks, random, clock)
+    let (_, cut): (Sender[()], Receiver[()]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        Bridge(
+            listener: take listener,
+            upstream: None,
+            manifest: take manifest,
+            network: n,
+            tasks,
+            clock,
+            key: take key,
+            chain: take chain,
+            cut: take cut,
+        ),
+        bridge,
+    )
+    let listed = result.unwrap(list_place(h, [], true))
+    assert(
+        listed.status == 0
+            && string.contains(listed.out, "\"name\":\"read_value\"")
+            && string.contains(listed.out, "\"name\":\"triple\""),
+    )
+    assert(result.unwrap(task.join(take server)) == 1)
+    Ok(())
+}
+
+@test
+fn live_place(
+    n: Net,
+    tasks: Tasks,
+    random: Random,
+    clock: Clock,
+    telemetry: Telemetry,
+    dir: Dir,
+) -> Result[(), ()] waits {
+    let (
+        take h,
+        take listener,
+        take chain,
+        take key,
+        take manifest,
+        take m,
+    ) = route_fixture(n, tasks, random, clock)
+    let (drop, cut): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take direct, upstream) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let (head, inbox): (Sender[runner.HeadInput], Receiver[runner.HeadInput]) = channel.new(32)
+    let mail = result.unwrap(runner.mailbox(16, RowsOnly))
+    let orders = runner.place_order()
+    let wire = task.spawn(
+        tasks,
+        bytes 67108864,
+        Seat(
+            listener: take direct,
+            tasks,
+            clock,
+            random,
+            head: channel.sender(head),
+            post: runner.post(mail),
+            target: clone(m.target),
+        ),
+        seat,
+    )
+    let owner = task.spawn(
+        tasks,
+        bytes 234881024,
+        Head(
+            tasks,
+            clock,
+            random,
+            telemetry,
+            inbox: take inbox,
+            orders: latest.handle(orders),
+            mail: take mail,
+        ),
+        run_head,
+    )
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        Bridge(
+            listener: take listener,
+            upstream: Some(upstream),
+            manifest: take manifest,
+            network: n,
+            tasks,
+            clock,
+            key: take key,
+            chain: take chain,
+            cut: take cut,
+        ),
+        bridge,
+    )
+    exercise(h, dir, drop, 1)
+    assert(result.unwrap(task.join(take server)) == 8)
+    result.unwrap(task.join(take wire))
+    runner.order_head(orders, head, false, false, true)
+    result.unwrap(task.join(take owner))
+    Ok(())
+}
+
+fn observed(step: String, take answer: Result[cli.render.Output, String]) -> cli.render.Output {
+    match take answer {
+        Ok(take output) => take output,
+        Error(why) => fail("\(step) failed: \(why)"),
+    }
+}
+
+fn exercise(h: Host, dir: Dir, drop: Sender[()], before_drop: u64) waits {
+    let commands =
+        b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"main.triple\",\"arguments\":{\"arg\":11}}}\n{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"main.triple\",\"arguments\":{\"arg\":false}}}\n{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"resources/read\",\"params\":{\"uri\":\"hirsel://place/main/read_value\"}}\n"
+    let mut path = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let mut file = result.unwrap(std.file.create_temp(dir, mut path))
+    let reader = result.unwrap(std.file.open(dir, path, Read))
+    result.unwrap(std.file.remove(dir, path))
+    result.unwrap(std.file.write_at(mut file, 0, commands))
+    let mut lines = std.io.lines(File(take reader), 4096)
+    let listed = observed(
+        "catalog",
+        execute(
+            h,
+            "list-json",
+            "",
+            "",
+            [],
+            mut lines,
+            scoped fn(_s: String) -> bool waits {
+                fail("unexpected stream")
+            },
+        ),
+    )
+    if !(
+        listed.status == 0
+            && string.contains(listed.out, "\"name\":\"read_value\"")
+            && string.contains(listed.out, "\"name\":\"triple\"")
+    ) {
+        fail("unexpected query")
+    }
+    let mut one = ""
+    let answer = observed(
+        "query",
+        execute(
+            h,
+            "call",
+            "",
+            "",
+            ["main/read_value"],
+            mut lines,
+            scoped fn(s: String) -> bool waits {
+                string.push(mut one, s)
+                true
+            },
+        ),
+    )
+    if !(answer.status == 0 && string.contains(one, "\"complete\":true,\"value\":37")) {
+        fail("unexpected query \(one)")
+    }
+    let mut images: List[String] = []
+    let followed = execute(
+        h,
+        "follow",
+        "",
+        "",
+        ["main/read_value"],
+        mut lines,
+        scoped fn(s: String) -> bool waits {
+            list.push(mut images, clone(s))
+            if list.len(images) == before_drop {
+                result.unwrap(channel.send(drop, ()))
+            }
+            list.len(images) <= before_drop
+        },
+    )
+    let Error("could not write query image") = followed else {
+        let _ = observed("follow after \(list.len(images)) images", take followed)
+        fail("expected consumer close")
+    }
+    if !(list.len(images) == before_drop + 1 && images[0] == one) {
+        fail("unexpected query recovery")
+    }
+    if before_drop == 2 {
+        if !(string.contains(images[1], "\"version\":42,\"complete\":false,\"value\":39")) {
+            fail("unexpected query delta")
+        }
+        if !(string.contains(images[2], "\"version\":43,\"complete\":true,\"value\":37")) {
+            fail("unexpected query recovery")
+        }
+    } else {
+        if !(images[1] == one) {
+            fail("unexpected query recovery")
+        }
+    }
+    let mut replies: List[String] = []
+    let mcp = observed(
+        "MCP",
+        execute(
+            h,
+            "mcp",
+            "",
+            "",
+            [],
+            mut lines,
+            scoped fn(s: String) -> bool waits {
+                list.push(mut replies, clone(s))
+                true
+            },
+        ),
+    )
+    if !(mcp.status == 0 && list.len(replies) == 5) {
+        fail("unexpected replies")
+    }
+    if !(
+        string.contains(replies[0], "\"protocolVersion\"")
+            && string.contains(replies[1], "\"name\":\"main.triple\"")
+    ) {
+        fail("unexpected replies \(replies[0])")
+    }
+    if !(string.contains(replies[2], "\"tag\":\"Returned\",\"value\":33")) {
+        fail("unexpected replies \(replies[2])")
+    }
+    if !(string.contains(replies[3], "\"tag\":\"Invalid\"")) {
+        fail("unexpected replies \(replies[3])")
+    }
+    if !(string.contains(replies[4], quoted(one))) {
+        fail("unexpected replies \(replies[4])")
+    }
+}
+
+type Observed: send {
+    listener: Listener,
+    clock: Clock,
+}
+
+fn transmit(mut w: std.wsock.Writer, mut out: std.wsock.Outbound, c: Clock, f: runner.Frame) waits {
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode((std.codec.of() : std.codec.Codec[runner.Frame]), mut raw, f))
+    result.unwrap(runner.wire_client.send(mut w, mut out, 2, raw, c))
+}
+
+fn observe(take job: Observed) -> u64 waits {
+    let Observed(listener: take listen, clock) = take job
+    let mut listener = take listen
+    let history = store.StoreId(hi: 72, lo: 53)
+    let mut calls = 0u64
+    let config = std.wsock.defaults(std.http_origin.native_origin())
+    let pool = result.unwrap(std.wsock.pending(config))
+    for i in 0u64 .. 4 {
+        let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 15000))
+        let (take socket, remote) = result.unwrap(host.accept(mut listener, until))
+        let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+        let std.wsock.Upgraded(
+            reader: take input,
+            writer: take output,
+            pending: take opening,
+            credential,
+            ..,
+        ) = result
+            .unwrap(std.wsock.server(
+            take socket,
+            take pending,
+            remote.ip,
+            config,
+            clock,
+            host.mono_ns(clock),
+        ))
+        assert(credential == Some(b"Bearer loopback"))
+        let mut r = take input
+        let mut w = take output
+        let mut out = result.unwrap(std.wsock.outbound(Server, config, None))
+        let Hello(
+            wants,
+            _,
+            position,
+            _,
+        ) = result.unwrap(runner.wire_client.receive(mut r, mut w, mut out, clock, until)) else {
+            fail("expected Hello")
+        }
+        if i == 2 {
+            let Some(pos) = position else {
+                fail("missing reconnect bookmark")
+            }
+            assert(pos.store == history && pos.branch == 3 && pos.version == 42)
+        } else {
+            assert(option.is_none(position))
+        }
+        assert(
+            list.len(wants)
+                == if i == 3 {
+                    2u64
+                } else {
+                    1u64
+                },
+        )
+        std.wsock.hello_accepted(take opening)
+        let grant = runner.CallCredit(calls: 1, byte_count: 4096, share_calls: 1, share_bytes: 4096)
+        transmit(
+            mut w,
+            mut out,
+            clock,
+            Welcome(
+                store.Caller(issuer: 2, subject: b"reader"),
+                1,
+                grant,
+                65536,
+                65536,
+                b"",
+                "fixture",
+                N_PLACE,
+                123,
+                10000,
+                history,
+                3,
+                runner.QueueLimits(item_bytes: 4096, positions: 64, retained_bytes: 16777216),
+            ),
+        )
+        for index in 0u64 .. list.len(wants) {
+            transmit(mut w, mut out, clock, Placed(Ready(int.narrow(index))))
+        }
+        let mut read = false
+        loop {
+            let frame = runner.wire_client.receive(mut r, mut w, mut out, clock, until)
+            match frame {
+                Ok(Subscribe(id, slot, arg, ..)) => {
+                    assert(!read && list.is_empty(arg))
+                    assert(
+                        slot
+                            == if i == 3 {
+                                1u32
+                            } else {
+                                0u32
+                            },
+                    )
+                    read = true
+                    let version = if i == 2 {
+                        43u64
+                    } else {
+                        41u64
+                    }
+                    transmit(
+                        mut w,
+                        mut out,
+                        clock,
+                        Batch(
+                            version,
+                            Holder,
+                            0,
+                            [Complete(id, b"\x25\0\0\0\0\0\0\0", [], [])],
+                            [],
+                            [],
+                            [],
+                            None,
+                            None,
+                        ),
+                    )
+                    if i == 1 {
+                        transmit(
+                            mut w,
+                            mut out,
+                            clock,
+                            Batch(
+                                42,
+                                Holder,
+                                0,
+                                [Delta(id, Some(b"\x27\0\0\0\0\0\0\0"), [], [], [])],
+                                [],
+                                [],
+                                [],
+                                None,
+                                None,
+                            ),
+                        )
+                    }
+                },
+                Ok(Call(items, _)) => {
+                    assert(i == 3 && calls == 0 && list.len(items) == 1)
+                    let StreamStart(_, item) = items[0] else {
+                        fail("unexpected local call")
+                    }
+                    assert(item.arg == b"\x0b\0\0\0\0\0\0\0" && item.slot == 0 && item.p == 0)
+                    calls += 1
+                    let done = runner.Done(
+                        stream: item.stream,
+                        p: item.p,
+                        outcome: Returned(b"\x21\0\0\0\0\0\0\0"),
+                    )
+                    transmit(
+                        mut w,
+                        mut out,
+                        clock,
+                        Batch(41, Holder, 0, [], [take done], [], [], None, None),
+                    )
+                },
+                Ok(Ping(nonce)) => transmit(mut w, mut out, clock, Pong(nonce)),
+                Ok(Window(..)) | Ok(Unsubscribe(_)) => (),
+                Error(_) => break,
+                _ => fail("unexpected client write"),
+            }
+        }
+        assert(read)
+    }
+    calls
+}
+
+@test
+fn live_wire_recovery(
+    n: Net,
+    tasks: Tasks,
+    random: Random,
+    clock: Clock,
+    dir: Dir,
+) -> Result[(), ()] waits {
+    let (
+        take h,
+        take listener,
+        take chain,
+        take key,
+        take manifest,
+        _,
+    ) = route_fixture(n, tasks, random, clock)
+    let (drop, cut): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take direct, upstream) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let peer = task.spawn(tasks, bytes 33554432, Observed(listener: take direct, clock), observe)
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        Bridge(
+            listener: take listener,
+            upstream: Some(upstream),
+            manifest: take manifest,
+            network: n,
+            tasks,
+            clock,
+            key: take key,
+            chain: take chain,
+            cut: take cut,
+        ),
+        bridge,
+    )
+    exercise(h, dir, drop, 2)
+    assert(result.unwrap(task.join(take server)) == 8)
+    assert(result.unwrap(task.join(take peer)) == 1)
+    Ok(())
+}

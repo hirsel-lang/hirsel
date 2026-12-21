@@ -1,0 +1,219 @@
+type Host {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    network: Net,
+    trust: Trust,
+    profile: tls.TlsProfile,
+    timeout: u64,
+    url: String,
+    credential: Option[Bytes],
+}
+
+type Manifest = evaluator.mcp_schema.PlaceManifest
+
+type Entry = evaluator.mcp_schema.PlaceEntry
+
+type Codec = evaluator.mcp_schema.Codec
+
+fn deadline(h: Host) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(h.clock), h.timeout)
+}
+
+fn catalog(h: Host) -> Result[Bytes, String] waits {
+    let endpoint = std.websocket.endpoint(h.url) ?=> |_| "invalid Place URL"
+    let Some(path) = runner.wire_client.wire_target(endpoint.target) else {
+        return Error("invalid Place Wire path")
+    }
+    let scheme = if endpoint.secure {
+        "https"
+    } else {
+        "http"
+    }
+    let url = "\(scheme)://\(endpoint.authority)\(path)/manifest.json"
+    let route = network.client_scope.Route(
+        target: Place(take url, h.profile),
+        proxy: None,
+        trust: clone(h.trust),
+    )
+    let scope = network.client_scope.Scope(
+        network: h.network,
+        clock: h.clock,
+        random: h.random,
+        tasks: h.tasks,
+        budget: 134217728,
+        deadline: deadline(h),
+    )
+    let child = match network.call.call_open(scope, route, clone(route)) {
+        Ok(take task) => take task,
+        Error(
+            (Reservation(cap), _),
+        ) => return Error("Place catalog needs \(cap.requested) bytes, \(cap.available) available"),
+        Error(_) => return Error("Place catalog route refused"),
+    }
+    match task.join(take child) {
+        Ok(Ok(Ok(take raw))) => Ok(take raw),
+        Ok(Error((NoConnect, _))) => Error("Place connection denied"),
+        Ok(Error((WrongRoute, _))) => Error("Place catalog scope refused"),
+        Ok(Error(_)) => Error("Place hostname lookup failed"),
+        Ok(Ok(Error(Status(code)))) => Error("Place manifest HTTP status \(code)"),
+        Ok(
+            Ok(Error(Http(Connect(Tls(UnsupportedProfile))))),
+        ) => Error("Place TLS profile mismatch"),
+        _ => Error("could not read Place manifest"),
+    }
+}
+
+fn output(take text: String, status: u8) -> cli.render.Output {
+    cli.render.Output(status, out: take text, err: "")
+}
+
+fn list_place(h: Host, tail: List[String], json: bool) -> Result[cli.render.Output, String] waits {
+    Ok(cli.place_description.describe_bytes(catalog(h)?, tail, json))
+}
+
+fn execute(
+    h: Host,
+    mode: String,
+    stream: String,
+    expected: String,
+    tail: List[String],
+    mut input: std.io.Lines,
+    emit: scoped fn(String) -> bool waits,
+) -> Result[cli.render.Output, String] waits {
+    if mode == "list" || mode == "list-json" {
+        return list_place(h, tail, mode == "list-json")
+    }
+    let manifest = evaluator.mcp_schema.decode_manifest(catalog(h)?)?
+    if expected != "" && std.hex.encode(manifest.digest) != expected {
+        return Error("the remote Place does not match the local launch")
+    }
+    if mode == "mcp" {
+        if option.is_none(h.credential) {
+            return Error("missing Place credential")
+        }
+        serve(h, manifest, tail, mut input, emit)?
+        return Ok(output("", 0))
+    }
+    if list.is_empty(tail) || tail[0] == "--help" || tail[0] == "-h" {
+        return Ok(output(evaluator.mcp_schema.text_listing(manifest), 0))
+    }
+    let Some(i) = cli.place_description.entry_index(manifest, tail[0]) else {
+        return Error("unknown Place entry")
+    }
+    let e = view manifest.entries[i]
+    if list.contains(tail, "--help") || list.contains(tail, "-h") {
+        return Ok(output(evaluator.mcp_schema.text_entry_help(e), 0))
+    }
+    if e.kind == "room" || e.kind == "event" {
+        return Error("unsupported entry kind")
+    }
+    if mode == "follow" && e.kind != "query" {
+        return Error("--follow requires a query")
+    }
+    let arg = flags(e, list.slice(tail, 1, list.len(tail)))?
+    if e.kind == "query" {
+        if stream != "" {
+            return Error("--stream is unavailable for a query")
+        }
+        let status = query(h, manifest, e, arg, mode == "follow", emit)?
+        return Ok(output("", status))
+    }
+    let (text, ok) = invoke(h, manifest, e, take arg, stream)?
+    Ok(output(
+        "\(text)\n",
+        if ok {
+            0
+        } else {
+            1
+        },
+    ))
+}
+
+fn dispatch(
+    words: List[String],
+    input: Stdin,
+    out: Stdout,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    vars: Env,
+) -> Result[cli.render.Output, String] waits {
+    let n = list.len(words)
+    if n < 7 || !list.contains(["list", "list-json", "call", "follow", "mcp"], words[0]) {
+        return Error("invalid Place client request")
+    }
+    let profile: tls.TlsProfile = match words[4] {
+        "hybrid" => BridgeHybrid1,
+        "mlkem1024" => BridgeMlKem1024,
+        _ => return Error("invalid Place TLS profile"),
+    }
+    let timeout = std.int.parse_uint(words[3], 10) ?=> |_| "invalid call timeout"
+    if timeout == 0 || timeout > 4294967295u64 {
+        return Error("call timeout outside the Wire deadline range")
+    }
+    let mut credential: Option[Bytes] = None
+    if words[2] != "" {
+        let Ok(Some(value)) = env.get(vars, "HIRSEL_PLACE_CREDENTIAL") else {
+            return Error("missing Place credential")
+        }
+        let mut token: Bytes = []
+        if !std.hex.decode(mut token, string.as_bytes(value))
+            || list.is_empty(token)
+            || !std.http1.valid_field(b"authorization", token) {
+            return Error("invalid Place credential")
+        }
+        credential = Some(take token)
+    }
+    let h = Host(
+        tasks,
+        clock,
+        random,
+        network: net,
+        trust: System,
+        profile,
+        timeout,
+        url: clone(words[1]),
+        credential: take credential,
+    )
+    let mut lines = std.io.lines(
+        Stdin(input),
+        if words[0] == "mcp" {
+            16777216
+        } else {
+            0
+        },
+    )
+    execute(
+        h,
+        words[0],
+        words[5],
+        words[6],
+        list.slice(words, 7, n),
+        mut lines,
+        scoped fn(s: String) -> bool waits {
+            result.is_ok(stdout.write(out, s))
+        },
+    )
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    vars: Env,
+) -> Result[(), Exit] waits {
+    match dispatch(cli.main.words(argv), input, out, clock, random, tasks, net, vars) {
+        Ok(take answer) => cli.main.emit(out, err, answer),
+        Error(why) => {
+            stderr.write(err, "hirsel: \(why)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 2))
+        },
+    }
+}

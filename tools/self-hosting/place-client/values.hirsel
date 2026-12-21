@@ -1,0 +1,264 @@
+fn quoted(s: String) -> String {
+    let mut out = ""
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+fn raw_json(x: std.json.Json) -> String {
+    let mut out = ""
+    std.json.push_json(mut out, x)
+    take out
+}
+
+fn schema_node(mut raw: Bytes, c: Codec, index: u64) {
+    let node = view c.nodes[index]
+    list.push(mut raw, int.narrow(node.op))
+    if node.op == 19 {
+        std.codec.put_u32(mut raw, int.narrow(node.kids[0]))
+        return
+    }
+    if node.op == 18 {
+        std.codec.put_u32(mut raw, int.narrow(list.len(node.kids)))
+    }
+    for k in node.kids {
+        schema_node(mut raw, c, k)
+    }
+}
+
+fn schema_bytes(c: Codec) -> Result[Bytes, String] {
+    let mut raw: Bytes = [
+        if c.key {
+            4u8
+        } else {
+            3u8
+        },
+    ]
+    std.codec.put_u32(mut raw, int.narrow(list.len(c.defs)))
+    for d in c.defs {
+        std.codec.put_string(mut raw, d.name) ?=> |_| "invalid type name"
+        std.codec.put_u32(mut raw, int.narrow(list.len(d.arguments)))
+        for a in d.arguments {
+            schema_node(mut raw, c, a)
+        }
+        list.push(mut raw, int.narrow(d.kind))
+        if d.kind == 2 {
+            schema_node(mut raw, c, d.via)
+        } else {
+            std.codec.put_u32(mut raw, int.narrow(list.len(d.members)))
+            for m in d.members {
+                list.push(
+                    mut raw,
+                    if m.removed {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+                std.codec.put_string(mut raw, m.name) ?=> |_| "invalid member name"
+                if d.kind == 1 {
+                    std.codec.put_u32(mut raw, int.narrow(list.len(m.types)))
+                }
+                for k in m.types {
+                    schema_node(mut raw, c, k)
+                }
+            }
+        }
+    }
+    schema_node(mut raw, c, c.root)
+    Ok(take raw)
+}
+
+fn schema(c: Codec) -> Result[std.codec.Schema, String] {
+    Ok(std.codec.restore_schema(schema_bytes(c)?, []) ?=> |_| "invalid Place codec")
+}
+
+fn encode(c: Codec, text: String) -> Result[Bytes, String] {
+    let plan = std.json.prepare_schema(schema(c)?, Strict) ?=> |_| "unsupported argument schema"
+    let mut raw: Bytes = []
+    std.json.wire_bytes(mut raw, plan, translate(c, clone(text), ToCodec)?)
+        ?=> |_| "arguments do not match Place schema"
+    Ok(take raw)
+}
+
+fn decode(c: Codec, raw: Bytes) -> Result[String, String] {
+    let mut json: Bytes = []
+    std.json.write_walked(schema(c)?, raw, mut json) ?=> |_| "invalid Place value"
+    translate(c, string.from_utf8(take json) ?=> |_| "invalid Place text", ToSdk)
+}
+
+fn flag_text(c: Codec, index: u64, value: String) -> Result[String, String] {
+    let node = view c.nodes[representation(c, index)?]
+    let op = node.op
+    if op == 13
+        || op == 2
+        || (op == 14 && c.nodes[node.kids[0]].op == 3)
+        || ((op == 11 || op == 12) && list.contains(["inf", "-inf", "NaN"], value)) {
+        return Ok(quoted(value))
+    }
+    let _ = std.json.size(value) ?=> |_| INVALID
+    Ok(clone(value))
+}
+
+fn flags(e: Entry, args: List[String]) -> Result[Bytes, String] {
+    let c = view e.args
+    let node = view c.nodes[c.root]
+    let n = list.len(args)
+    if node.op == 0 && n == 0 {
+        return Ok([])
+    }
+    if node.op == 19 && c.defs[node.kids[0]].kind == 0 {
+        let mut obj = "{"
+        let mut consumed = 0u64
+        for member in c.defs[node.kids[0]].members {
+            if member.removed {
+                continue
+            }
+            if string.byte_len(obj) > 1 {
+                string.push(mut obj, ",")
+            }
+            string.push(mut obj, "\(quoted(member.name)):")
+            let at = member.types[0]
+            if c.nodes[at].op == 0 {
+                string.push(mut obj, "null")
+                continue
+            }
+            let mut found = false
+            let mut i = 0u64
+            while i + 1 < n {
+                if args[i] == "--\(member.name)" {
+                    string.push(mut obj, flag_text(c, at, args[i + 1])?)
+                    found = true
+                    consumed += 2
+                    break
+                }
+                i += 2
+            }
+            if !found {
+                return Error("missing entry flag")
+            }
+        }
+        if consumed != n {
+            return Error("unknown or repeated entry flag")
+        }
+        string.push(mut obj, "}")
+        return encode(c, obj)
+    }
+    if n != 2 || args[0] != "--arg" {
+        return Error("expected --arg VALUE")
+    }
+    encode(c, flag_text(c, c.root, args[1])?)
+}
+
+fn bound(key: Option[Bytes]) -> String {
+    match key {
+        Some(k) => quoted(std.hex.encode(k)),
+        None => "null",
+    }
+}
+
+fn image(
+    e: Entry,
+    version: u64,
+    complete: bool,
+    value: Option[Bytes],
+    rows: List[runner.Row],
+    covers: List[runner.SlotCover],
+) -> Result[String, String] {
+    let mut text = "{\"tag\":\"Cut\",\"version\":\(version),\"complete\":\(evaluator.mcp_schema.bool_text(complete))"
+    if let Some(raw) = value {
+        string.push(mut text, ",\"value\":\(decode(e.result, raw)?)")
+    } else if complete {
+        return Error("missing complete query value")
+    }
+    string.push(mut text, ",\"rows\":[")
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        let index: u64 = int.widen(row.slot)
+        if index >= list.len(e.slots) || list.len(row.key) < 4 {
+            return Error("invalid query row")
+        }
+        let slot = view e.slots[index]
+        if i > 0 {
+            string.push(mut text, ",")
+        }
+        let key = std.hex.encode(list.slice(row.key, 4, list.len(row.key)))
+        string.push(mut text, "{\"slot\":\(quoted(slot.name)),\"key\":\"\(key)\",\"value\":")
+        if let Some(b) = row.value {
+            string.push(mut text, "{\"tag\":\"Some\",\"value\":\(decode(slot.value,b)?)}")
+        } else {
+            string.push(mut text, "{\"tag\":\"None\"}")
+        }
+        string.push(mut text, "}")
+    }
+    string.push(mut text, "],\"coverage\":[")
+    let mut seen: List[u16] = []
+    for item in covers {
+        let at: u64 = int.widen(item.slot)
+        if at >= list.len(e.slots) || list.contains(seen, item.slot) {
+            return Error("invalid query coverage")
+        }
+        if !list.is_empty(seen) {
+            string.push(mut text, ",")
+        }
+        list.push(mut seen, item.slot)
+        let slot = view e.slots[at]
+        string.push(mut text, "{\"slot\":\(quoted(slot.name)),\"tag\":")
+        match item.cover {
+            Opaque => string.push(mut text, "\"Opaque\"}"),
+            Covered(spans, tail) => {
+                if slot.disclosure == "opaque" {
+                    return Error("coverage on opaque slot")
+                }
+                string.push(mut text, "\"Covered\",\"spans\":[")
+                for i in 0u64 .. list.len(spans) {
+                    if i != 0 {
+                        string.push(mut text, ",")
+                    }
+                    string.push(
+                        mut text, "{\"lo\":\(bound(spans[i].lo)),\"hi\":\(bound(spans[i].hi))}",
+                    )
+                }
+                let limit = match tail {
+                    Some(n) => "\(n)",
+                    None => "null"
+                }
+                string.push(mut text, "],\"tail\":\(limit)}")
+            },
+        }
+    }
+    if complete && list.len(seen) != list.len(e.slots) {
+        return Error("missing query coverage")
+    }
+    string.push(mut text, "]}")
+    Ok(take text)
+}
+
+fn reply_schema(e: Entry) -> Result[Bytes, String] {
+    let value = schema_bytes(e.result)?
+    if e.kind != "query" {
+        return Ok(take value)
+    }
+    let mut slots: List[runner.SlotSchema] = []
+    for s in e.slots {
+        let kind: runner.SlotKind = match s.kind {
+            "table" => Table(),
+            "cell" => Cell(),
+            "log" => Log(),
+            "groups" => Groups(),
+            "seqtable" => SeqTable(),
+            _ => return Error("invalid slot kind"),
+        }
+        list.push(
+            mut slots,
+            runner.SlotSchema(
+                name: clone(s.name),
+                kind,
+                key: schema_bytes(s.key)?,
+                key_json: schema_bytes(s.key_json)?,
+                value: schema_bytes(s.value)?,
+                disclosed: s.disclosure == "disclosed",
+            ),
+        )
+    }
+    Ok(runner.encode_query_schema(take value, take slots) ?=> |_| "invalid query schema")
+}

@@ -1,0 +1,296 @@
+fn member(x: std.json.Json, name: String) -> Option[View[std.json.Json]] in x {
+    let Obj(ms) = x else {
+        return None
+    }
+    std.json.find(ms, name)
+}
+
+fn field_text(x: std.json.Json, name: String) -> String {
+    if let Some(v) = member(x, name) {
+        if let Some(s) = std.json.as_text(v) {
+            return clone(s)
+        }
+    }
+    ""
+}
+
+fn tool_name(e: Entry) -> String {
+    let mut name = ""
+    std.string.push_replaced(mut name, e.path, "/", ".")
+    take name
+}
+
+fn exposed(m: Manifest, allows: List[String]) -> Result[List[u64], String] {
+    for name in allows {
+        let Some(i) = cli.place_description.entry_index(m, name) else {
+            return Error("unknown --allow entry")
+        }
+        if m.entries[i].kind != "transact" && m.entries[i].kind != "granted" {
+            return Error("--allow requires a transact or granted entry")
+        }
+    }
+    let mut indices: List[u64] = []
+    let mut tools: List[String] = []
+    for i in 0u64 .. list.len(m.entries) {
+        let e = view m.entries[i]
+        if e.kind == "query" || e.kind == "compute" || list.contains(allows, e.path) {
+            if e.kind != "query" {
+                let name = tool_name(e)
+                if list.contains(tools, name) {
+                    return Error("ambiguous MCP tool name")
+                }
+                list.push(mut tools, take name)
+            }
+            list.push(mut indices, i)
+        }
+    }
+    Ok(take indices)
+}
+
+fn listing(m: Manifest, indices: List[u64], method: String) -> Result[String, String] {
+    let templates = method == "resources/templates/list"
+    let tools = method == "tools/list"
+    let key = if tools {
+        "tools"
+    } else if templates {
+        "resourceTemplates"
+    } else {
+        "resources"
+    }
+    let mut body = "{\"\(key)\":["
+    let mut first = true
+    for i in indices {
+        let e = view m.entries[i]
+        let query = e.kind == "query"
+        if tools == query || (query && templates != (e.args.nodes[e.args.root].op != 0)) {
+            continue
+        }
+        if !first {
+            string.push(mut body, ",")
+        }
+        first = false
+        if tools {
+            let (
+                desc,
+                shape,
+            ) = cli.place_description.project_tool(cli.place_description.tool_schema(e, None))?
+            string.push(
+                mut body, "{\"name\":\(quoted(tool_name(e))),\"description\":\(quoted(desc)),\"inputSchema\":\(shape)}",
+            )
+        } else {
+            let key_uri = if templates {
+                "uriTemplate"
+            } else {
+                "uri"
+            }
+            let suffix = if templates {
+                "{?args}"
+            } else {
+                ""
+            }
+            let uri = "hirsel://place/\(e.path)\(suffix)"
+            string.push(
+                mut body, "{\"name\":\(quoted(e.path)),\"\(key_uri)\":\(quoted(uri)),\"mimeType\":\"application/json\"}",
+            )
+        }
+    }
+    string.push(mut body, "]}")
+    Ok(take body)
+}
+
+fn tool_result(json: String, ok: bool) -> String {
+    "{\"content\":[{\"type\":\"text\",\"text\":\(quoted(json))}],\"structuredContent\":\(json),\"isError\":\(evaluator.mcp_schema.bool_text(!ok))}"
+}
+
+fn tool_arg(e: Entry, params: std.json.Json) -> Result[Bytes, String] {
+    let args = match member(params, "arguments") {
+        Some(x) => raw_json(x),
+        None => "{}"
+    }
+    let doc = cli.place_description.tool_schema(e, Some(take args))
+    encode(e.args, cli.place_description.unwrap_arguments(doc)?)
+}
+
+fn parse_resource(uri: String) -> Result[(String, String), String] {
+    let Some(rest) = string.strip_prefix(uri, "hirsel://place/") else {
+        return Error("invalid resource URI")
+    }
+    if let Some((path, encoded)) = string.split_once(rest, "?args=") {
+        let mut text = ""
+        std.uri.decode_text(
+            string.as_bytes(encoded),
+            std.http1.Span(start: 0, end: string.byte_len(encoded)),
+            mut text,
+        )
+            ?=> |_| "invalid resource argument"
+        return Ok((clone(path), take text))
+    }
+    Ok((clone(rest), "null"))
+}
+
+fn response(
+    h: Host,
+    c: Conn,
+    m: Manifest,
+    indices: List[u64],
+    request: std.json.Json,
+    serial: u32,
+) -> Result[String, String] waits {
+    let method = field_text(request, "method")
+    if method == "initialize" {
+        return Ok(
+            "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{},\"resources\":{}},\"serverInfo\":{\"name\":\"hirsel\",\"version\":\"1\"}}",
+        )
+    }
+    if method == "ping" {
+        return Ok("{}")
+    }
+    if method == "tools/list"
+        || method == "resources/list"
+        || method == "resources/templates/list" {
+        return listing(m, indices, method)
+    }
+    let Some(params) = member(request, "params") else {
+        return Error("missing params")
+    }
+    if method == "tools/call" {
+        let name = field_text(params, "name")
+        for slot in 0u64 .. list.len(indices) {
+            let e = view m.entries[indices[slot]]
+            if e.kind == "query" || tool_name(e) != name {
+                continue
+            }
+            let Ok(take arg) = tool_arg(e, params) else {
+                return Ok(tool_result("{\"tag\":\"Invalid\"}", false))
+            }
+            let stream = runner.wire_client.mint_stream(h.random, c.stream.t)
+            let (json, ok) = match perform(h, c, e, int.narrow(slot), stream, take arg) {
+                Ok(take answer) => take answer,
+                Error(_) => return Ok(tool_result("{\"tag\":\"NotSent\"}", false)),
+            }
+            return Ok(tool_result(json, ok))
+        }
+        return Error("unknown tool")
+    }
+    if method == "resources/read" {
+        let uri = field_text(params, "uri")
+        let (path, body) = parse_resource(uri)?
+        for slot in 0u64 .. list.len(indices) {
+            let e = view m.entries[indices[slot]]
+            if e.kind != "query" || e.path != path {
+                continue
+            }
+            let arg = encode(e.args, body)?
+            let mut answer = ""
+            let code = read_query_once(h, c, e, serial, int.narrow(slot), arg, mut answer)?
+            if code != 0 {
+                return Error("query ended without an image")
+            }
+            return Ok(
+                "{\"contents\":[{\"uri\":\(quoted(uri)),\"mimeType\":\"application/json\",\"text\":\(quoted(answer))}]}",
+            )
+        }
+        return Error("unknown resource")
+    }
+    Error("method not found")
+}
+
+fn read_query_once(
+    h: Host,
+    c: Conn,
+    e: Entry,
+    id: u32,
+    slot: u32,
+    arg: Bytes,
+    mut answer: String,
+) -> Result[u8, String] waits {
+    let mut bookmark: Option[store.Position] = None
+    let result = read_query(
+        h,
+        c,
+        e,
+        id,
+        slot,
+        arg,
+        false,
+        mut bookmark,
+        scoped fn(s: String) -> bool waits {
+            string.push(mut answer, s)
+            true
+        },
+    )
+    let _ = channel.send(c.to, Send(Unsubscribe(id)))
+    let Some(code) = result? else {
+        return Error("query disconnected")
+    }
+    Ok(code)
+}
+
+fn rpc(
+    h: Host,
+    c: Conn,
+    m: Manifest,
+    indices: List[u64],
+    line: String,
+    serial: u32,
+) -> Option[String] waits {
+    region r {
+        let Ok(request) = std.json.parse(r, clone(line)) else {
+            return Some(
+                "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}\n",
+            )
+        }
+        let Some(id) = member(request, "id") else {
+            return None
+        }
+        let prefix = "{\"jsonrpc\":\"2.0\",\"id\":\(raw_json(id))"
+        match response(h, c, m, indices, request, serial) {
+            Ok(body) => Some("\(prefix),\"result\":\(body)}\n"),
+            Error(
+                msg,
+            ) => Some("\(prefix),\"error\":{\"code\":-32602,\"message\":\(quoted(msg))}}\n"),
+        }
+    }
+}
+
+fn serve(
+    h: Host,
+    m: Manifest,
+    allows: List[String],
+    mut lines: std.io.Lines,
+    emit: scoped fn(String) -> bool waits,
+) -> Result[(), String] waits {
+    let indices = exposed(m, allows)?
+    let mut wants: List[runner.Want] = []
+    for i in indices {
+        list.push(mut wants, want(m.entries[i])?)
+    }
+    let c = connect(h, m, wants, None)?
+    let mut serial = 0u32
+    let mut line = ""
+    let mut answer: Result[(), String] = Ok(())
+    loop {
+        match std.io.read_line(mut lines, mut line) {
+            Ok(false) => break,
+            Error(_) => {
+                answer = Error("invalid MCP input")
+                break
+            },
+            Ok(true) => {
+                if serial == int.U32_MAX {
+                    answer = Error("MCP request ids exhausted")
+                    break
+                }
+                serial += 1
+                if let Some(text) = rpc(h, c, m, indices, line, serial) {
+                    if !emit(text) {
+                        answer = Error("could not write MCP response")
+                        break
+                    }
+                }
+            },
+        }
+    }
+    let _ = runner.wire_client.close(take c)
+    take answer
+}

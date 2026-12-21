@@ -1,0 +1,319 @@
+type Conn = runner.wire_client.Conn
+
+fn want(e: Entry) -> Result[runner.Want, String] {
+    let args_fp = std.int.parse_uint(e.args_fp, 10) ?=> |_| "invalid argument fingerprint"
+    let result_fp = std.int.parse_uint(e.result_fp, 10) ?=> |_| "invalid result fingerprint"
+    if std.codec.fingerprint_of(schema_bytes(e.args)?) != args_fp
+        || std.codec.fingerprint_of(reply_schema(e)?) != result_fp {
+        return Error("Place entry fingerprint mismatch")
+    }
+    let recovery: Option[runner.Recovery] = match e.recovery {
+        None => None,
+        Some("recovered") => Some(Recovered),
+        Some("unrecovered") => Some(Unrecovered),
+        Some("participating") => Some(Participating),
+        _ => return Error("invalid recovery"),
+    }
+    Ok(runner.Want(identity: clone(e.identity), args_fp, result_fp, recovery))
+}
+
+fn connect(
+    h: Host,
+    m: Manifest,
+    entries: List[runner.Want],
+    bookmark: Option[store.Position],
+) -> Result[Conn, String] waits {
+    let route = runner.wire_client.route(
+        h.network,
+        h.url,
+        h.trust,
+        h.profile,
+        At(h.clock, deadline(h)),
+    )
+        ?=> |_| "invalid Place route"
+    let socket = std.wsock.defaults(std.http_origin.native_origin())
+    let d = runner.wire_client.Destination(
+        route: take route,
+        clock: h.clock,
+        random: h.random,
+        idle_ms: socket.idle_ms,
+        socket: take socket,
+        within_ms: h.timeout,
+    )
+    let launch = runner.wire_client.ManifestLaunch(
+        digest: clone(m.digest),
+        target: clone(m.target),
+        n_place: std.int.parse_uint(m.n_place, 10) ?=> |_| "invalid Place launch",
+    )
+    match runner.wire_client.connect_manifest(
+        h.tasks,
+        runner.client.worker_cost(SocketWorkers),
+        d,
+        launch,
+        entries,
+        clone(h.credential),
+        bookmark,
+    ) {
+        Ok(take conn) => Ok(take conn),
+        Error(Transport(Network(Tls(UnsupportedProfile)))) => Error("Place TLS profile mismatch"),
+        Error(Transport(Protocol(1008))) => Error("Place launch or placement mismatch"),
+        _ => Error("could not open Place session"),
+    }
+}
+
+fn next_frame(h: Host, c: Conn, until: Option[u64]) -> Result[Option[runner.Frame], String] waits {
+    let Some(end) = until else {
+        return Ok(
+            match runner.wire_client.next(c) {
+                Ok(take frame) => Some(take frame),
+                Error(_) => None,
+            },
+        )
+    }
+    let timer = runner.wire_client.alarm(c, h.tasks, h.clock, end, end)
+    let mut result: Result[Option[runner.Frame], String] = Ok(None)
+    loop {
+        match runner.wire_client.wait(c) {
+            Got(take f, _) => {
+                result = Ok(Some(take f))
+                break
+            },
+            Woke(g) if g == end => {
+                result = Error("Place reply deadline expired")
+                break
+            },
+            Woke(_) => (),
+            Gone => break,
+        }
+    }
+    let _ = task.cancel_join(take timer)
+    take result
+}
+
+fn subscribe(c: Conn, id: u32, slot: u32, arg: Bytes) -> Result[(), String] waits {
+    channel.send(c.to, Send(Subscribe(id, slot, clone(arg), None, None, None)))
+        ?=> |_| "Place subscription closed"
+    Ok(())
+}
+
+fn fate(e: Entry, value: runner.Outcome, version: Option[u64]) -> Result[(String, bool), String] {
+    let suffix = match version {
+        Some(v) => ",\"deliveryVersion\":\(v)",
+        None => "",
+    }
+    match value {
+        Returned(
+            raw,
+        ) => Ok(("{\"tag\":\"Returned\",\"value\":\(decode(e.result, raw)?)\(suffix)}", true)),
+        InDoubt => Ok((
+            "{\"tag\":\"InDoubt\",\"guidance\":\"Read the Place before calling again.\"\(suffix)}",
+            false,
+        )),
+        Abandoned => Ok(("{\"tag\":\"Abandoned\"\(suffix)}", false)),
+        _ => {
+            let mut json = ""
+            let mut scratch: Bytes = []
+            let format: std.json.Format[
+                runner.Outcome,
+            ] = std.json.typed() ?=> |_| "invalid outcome schema"
+            std.json.push_typed(mut json, format, value, mut scratch) ?=> |_| "invalid outcome"
+            let kind = if let Failed(_) = value {
+                "Failed"
+            } else {
+                "Refused"
+            }
+            region r {
+                let Ok(Obj(fields)) = std.json.parse(r, take json) else {
+                    return Error("invalid outcome")
+                }
+                let Some(detail) = std.json.find(fields, kind) else {
+                    return Error("invalid outcome")
+                }
+                Ok(("{\"tag\":\"\(kind)\",\"value\":\(raw_json(detail))\(suffix)}", false))
+            }
+        },
+    }
+}
+
+fn cut(e: Entry, version: u64, group: runner.Group) -> Result[String, String] {
+    match group {
+        Complete(
+            _,
+            value,
+            rows,
+            covers,
+        ) => image(e, version, true, Some(clone(value)), rows, covers),
+        Delta(_, value, rows, _, covers) => image(e, version, false, value, rows, covers),
+    }
+}
+
+fn read_query(
+    h: Host,
+    c: Conn,
+    e: Entry,
+    id: u32,
+    slot: u32,
+    arg: Bytes,
+    follow: bool,
+    mut bookmark: Option[store.Position],
+    emit: scoped fn(String) -> bool waits,
+) -> Result[Option[u8], String] waits {
+    subscribe(c, id, slot, arg)?
+    let mut until = Some(deadline(h))
+    loop {
+        let Some(take frame) = next_frame(h, c, until)? else {
+            if follow && option.is_none(until) {
+                return Ok(None)
+            }
+            return Error("Place disconnected before query image")
+        }
+        match frame {
+            Batch(version, _, _, groups, ..) => {
+                for group in groups {
+                    if runner.group_sub(group) != id {
+                        continue
+                    }
+                    if let Some(pos) = bookmark {
+                        if version < pos.version {
+                            return Error("query position regressed")
+                        }
+                    }
+                    if option.is_some(until) {
+                        let Complete(..) = group else {
+                            return Error("expected a complete query image")
+                        }
+                    }
+                    let text = cut(e, version, group)?
+                    if !emit("\(text)\n") {
+                        return Error("could not write query image")
+                    }
+                    bookmark = Some(runner.wire_client.position(c, version))
+                    if !follow {
+                        return Ok(Some(0))
+                    }
+                    until = None
+                }
+            },
+            Reset(version, ..) => {
+                if follow && !emit("{\"tag\":\"Reset\",\"version\":\(version)}\n") {
+                    return Error("could not write query reset")
+                }
+                subscribe(c, id, slot, arg)?
+                until = Some(deadline(h))
+            },
+            Ended(sub, outcome) if sub == id => {
+                let (text, _) = fate(e, outcome, None)?
+                if !emit("\(text)\n") {
+                    return Error("could not write query fate")
+                }
+                return Ok(Some(1))
+            },
+            _ => (),
+        }
+    }
+}
+
+fn query(
+    h: Host,
+    m: Manifest,
+    e: Entry,
+    arg: Bytes,
+    follow: bool,
+    emit: scoped fn(String) -> bool waits,
+) -> Result[u8, String] waits {
+    let entries: List[runner.Want] = [want(e)?]
+    let mut bookmark: Option[store.Position] = None
+    let mut caller: Option[store.Caller] = None
+    loop {
+        let c = connect(h, m, entries, bookmark)?
+        if let Some(who) = caller {
+            if who != c.caller {
+                let _ = runner.wire_client.close(take c)
+                return Error("Place caller changed on reconnect")
+            }
+        }
+        if let Some(pos) = bookmark {
+            if c.domain.0 != pos.store || c.domain.1 != pos.branch {
+                let _ = runner.wire_client.close(take c)
+                return Error("Place history changed on reconnect")
+            }
+        }
+        caller = Some(clone(c.caller))
+        let status = read_query(h, c, e, 1, 0, arg, follow, mut bookmark, emit)
+        let _ = runner.wire_client.close(take c)
+        if let Some(code) = status? {
+            return Ok(code)
+        }
+    }
+}
+
+fn stream_id(text: String) -> Result[store.StreamId, String] {
+    if string.byte_len(text) != 32 {
+        return Error("invalid stream id")
+    }
+    Ok(store.StreamId(
+        t: std.int.parse_uint(string.slice(text, 0, 16), 16) ?=> |_| "invalid stream id",
+        n: std.int.parse_uint(string.slice(text, 16, 32), 16) ?=> |_| "invalid stream id",
+    ))
+}
+
+fn perform(
+    h: Host,
+    c: Conn,
+    e: Entry,
+    slot: u32,
+    stream: store.StreamId,
+    take arg: Bytes,
+) -> Result[(String, bool), String] waits {
+    let until = Some(deadline(h))
+    let local = e.recovery == Some("unrecovered") || e.recovery == Some("participating")
+    let sent = if local {
+        runner.wire_client.try_send_local(c, 1, slot, int.narrow(h.timeout), take arg)
+    } else {
+        runner.wire_client.try_send_call(c, stream, 0, slot, int.narrow(h.timeout), take arg)
+    }
+    if let Error(_) = sent {
+        return Error("Place call not sent")
+    }
+    loop {
+        let Ok(Some(take frame)) = next_frame(h, c, until) else {
+            return Ok((
+                "{\"tag\":\"LocallyUnknown\",\"reason\":\"reply lost\",\"guidance\":\"Read the Place before calling again.\"}",
+                false,
+            ))
+        }
+        match frame {
+            Batch(version, _, _, _, done, locals, ..) | Reset(version, _, _, done, locals, _) => {
+                for d in done {
+                    if !local && d.stream == stream && d.p == 0 {
+                        return fate(e, d.outcome, Some(version))
+                    }
+                }
+                for d in locals {
+                    if local && d.id == 1 {
+                        return fate(e, d.outcome, Some(version))
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn invoke(
+    h: Host,
+    m: Manifest,
+    e: Entry,
+    take arg: Bytes,
+    stream: String,
+) -> Result[(String, bool), String] waits {
+    let named = if stream == "" {
+        None
+    } else {
+        Some(stream_id(stream)?)
+    }
+    let c = connect(h, m, [want(e)?], None)?
+    let answer = perform(h, c, e, 0, option.unwrap_or(named, c.stream), take arg)
+    let _ = runner.wire_client.close(take c)
+    take answer
+}
