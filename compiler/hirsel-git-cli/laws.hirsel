@@ -4,7 +4,7 @@ fn dispatch(
     input: Bytes,
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
-    execute(d, words, input, None, mut diagnostics)
+    execute(d, words, input, None, commit_variable, mut diagnostics)
 }
 
 fn run(d: Dir, words: List[String], input: Bytes) -> Result[Bytes, String] waits {
@@ -1975,5 +1975,196 @@ fn read_tree_errors_preserve_index_and_foreign_lock(parent: Dir) waits {
     let mut raw: Bytes = []
     result.unwrap(std.file.read(d, mut raw, ".git/index.lock"))
     assert(raw == b"busy" && index_bytes(d) == before)
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn commit_tree_keeps_parent_order_and_exact_message_bytes(parent: Dir) waits {
+    for (
+        fmt,
+        tree,
+        base,
+        child,
+        merge,
+    ) in [
+        (
+            "sha1",
+            "4b825dc642cb6eb9a060e54bf8d69288fbee4904",
+            "fa209c447d3dc644c9a5444da1c8e6306f6530f1",
+            "fd5fe8c2eb8b5091d9b314a030892695784fd240",
+            "0d550d1c3cd8dc7ad91bcaaae5a3dcfe4c06f294",
+        ),
+        (
+            "sha256",
+            "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321",
+            "37a6ebbd69df7e099d23413947265d4ddd7f6d57e7b58ed749abca3f647a965d",
+            "f7fad353cf5192015ca4101ce819b5ef602f80f82956ebd255a54903a239a3c0",
+            "b711f2d865e7450b320b77242e15676060d920f135782bd73c47fa07629f0f2b",
+        ),
+    ] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(parent, mut name))
+        result.unwrap(run(d, ["init", "-q", "--object-format=\(fmt)", "-b", "main"], []))
+        assert(
+            run(d, ["commit-tree", clone(tree)], b"base\n") == Ok(string.into_bytes("\(base)\n")),
+        )
+        let cases: List[
+            List[String],
+        ] = [
+            ["commit-tree", "-p", clone(base), "-m", "subject", "-m", "body", clone(tree)],
+            ["commit-tree", clone(tree), "-m", "subject\n", "-p", clone(base), "-m", "body\n"],
+        ]
+        for words in cases {
+            assert(run(d, words, []) == Ok(string.into_bytes("\(child)\n")))
+        }
+        let args: List[String] = ["commit-tree", "-p", clone(child), clone(tree), "-p", clone(base)]
+        assert(run(d, args, b"merge") == Ok(string.into_bytes("\(merge)\n")))
+        let body = "tree \(tree)\nparent \(child)\nparent \(base)\nauthor A Example <a@example.org> 1609459200 +0530\ncommitter B Example <b@example.org> 1609462800 -0430\n\nmerge"
+        assert(run(d, ["cat-file", "commit", clone(merge)], []) == Ok(string.into_bytes(take body)))
+        assert(missing(d, ".git/index") && missing(d, ".git/refs/heads/main"))
+        result.unwrap(std.dir.remove_all(parent, name))
+    }
+}
+
+@test
+fn commit_tree_refuses_bad_parents_and_messages_before_writing(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let repo = result.unwrap(git.repository.initialize(d, true, Sha1, "main"))
+    let blob = git.object.hex(result.unwrap(git.repository.write(repo, Blob, b"a")))
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    assert(
+        run(d, ["commit-tree", clone(blob)], []) == Error("\(blob) is not a valid 'tree' object"),
+    )
+    assert(
+        run(d, ["commit-tree", clone(tree), "-p", clone(blob)], [])
+            == Error("\(blob) is not a valid 'commit' object"),
+    )
+    assert(
+        run(d, ["commit-tree", clone(tree)], b"bad\0message")
+            == Error("a NUL byte in commit log message not allowed."),
+    )
+    assert(result.is_err(run(d, ["commit-tree", clone(tree), "-S"], b"message")))
+    assert(
+        run(d, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], [])
+            == Ok(string.into_bytes("\(blob)\n")),
+    )
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+fn commit_variable(name: String) -> Result[String, String] {
+    match name {
+        "GIT_AUTHOR_NAME" => Ok("A Example"),
+        "GIT_AUTHOR_EMAIL" => Ok("a@example.org"),
+        "GIT_AUTHOR_DATE" => Ok("@1609459200 +0530"),
+        "GIT_COMMITTER_NAME" => Ok("B Example"),
+        "GIT_COMMITTER_EMAIL" => Ok("b@example.org"),
+        "GIT_COMMITTER_DATE" => Ok("1609462800 -0430"),
+        _ => Error("unexpected environment variable"),
+    }
+}
+
+@test
+fn commit_tree_checks_headers_and_collapses_duplicate_parents(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    result.unwrap(run(d, ["init", "-q", "--bare"], []))
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    let base = "fa209c447d3dc644c9a5444da1c8e6306f6530f1"
+    let child = "fd5fe8c2eb8b5091d9b314a030892695784fd240"
+    let mut diag = new_diagnostics()
+    for (
+        key,
+        bad,
+    ) in [
+        ("GIT_AUTHOR_EMAIL", "test@example.org>\nparent bad"),
+        ("GIT_COMMITTER_DATE", "1609459200 +0161"),
+        ("GIT_COMMITTER_NAME", " A"),
+    ] {
+        let reply = execute(
+            d,
+            ["commit-tree", clone(tree)],
+            b"base\n",
+            None,
+            scoped fn(k: String) -> Result[String, String] {
+                if k == key {
+                    return Ok(clone(bad))
+                }
+                commit_variable(k)
+            },
+            mut diag,
+        )
+        assert(result.is_err(reply))
+    }
+    assert(run(d, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], []) == Ok([]))
+    assert(
+        run(d, ["commit-tree", "-m", "", clone(tree)], b"base\n")
+            == Ok(string.into_bytes("\(base)\n")),
+    )
+    result.unwrap(std.file.write(d, "message", b"subject\n"))
+    let words: List[
+        String,
+    ] = [
+        "commit-tree",
+        clone(tree),
+        "-p",
+        clone(base),
+        "-F",
+        "message",
+        "-p",
+        clone(base),
+        "-F",
+        "-",
+    ]
+    assert(dispatch(d, words, b"body\n", mut diag) == Ok(string.into_bytes("\(child)\n")))
+    assert(diag.detail == Some("duplicate parent \(base) ignored"))
+    result.unwrap(std.file.write(d, "config", b"[commit]\n\tgpgSign = true\n"))
+    assert(
+        run(d, ["commit-tree", clone(tree)], b"new")
+            == Error("commit-tree requires basic local configuration"),
+    )
+    let rows = "\(base)\n\(child)\n"
+    assert(
+        run(d, ["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"], [])
+            == Ok(string.into_bytes(take rows)),
+    )
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn commit_tree_canonicalizes_zero_offset_and_requires_explicit_early_seconds(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    result.unwrap(run(d, ["init", "-q", "--bare"], []))
+    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+    let mut diag = new_diagnostics()
+    for date in ["99999999 +0000", "@0 -0000", "100000000 +0000"] {
+        let reply = execute(
+            d,
+            ["commit-tree", clone(tree)],
+            b"zero",
+            None,
+            scoped fn(k: String) -> Result[String, String] {
+                if k == "GIT_AUTHOR_DATE" {
+                    return Ok(clone(date))
+                }
+                commit_variable(k)
+            },
+            mut diag,
+        )
+        if date == "99999999 +0000" {
+            assert(reply == Error("invalid date format: 99999999 +0000"))
+        } else {
+            let when = if date == "@0 -0000" {
+                "0 +0000"
+            } else {
+                "100000000 +0000"
+            }
+            let answer = result.unwrap(take reply)
+            let id = string.trim_ascii(option.unwrap(string.view_utf8(answer)))
+            let raw = "tree \(tree)\nauthor A Example <a@example.org> \(when)\ncommitter B Example <b@example.org> 1609462800 -0430\n\nzero"
+            assert(run(d, ["cat-file", "commit", clone(id)], []) == Ok(string.into_bytes(take raw)))
+        }
+    }
     result.unwrap(std.dir.remove_all(parent, name))
 }

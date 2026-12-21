@@ -748,6 +748,132 @@ fn update_index(
     Ok([])
 }
 
+fn commit_signature(
+    get: scoped fn(name: String) -> Result[String, String],
+    role: String,
+) -> Result[git.repository.Signature, String] {
+    let name = get("GIT_\(role)_NAME")?
+    let email = get("GIT_\(role)_EMAIL")?
+    let date = get("GIT_\(role)_DATE")?
+    let Some((stamp, zone)) = string.split_once(date, " ") else {
+        return Error("expected Git date in seconds and a numeric time zone")
+    }
+    let raw = if let Some(value) = string.strip_prefix(stamp, "@") {
+        clone(value)
+    } else {
+        clone(stamp)
+    }
+    let seconds = int.parse::[u64](raw) ?=> |_| "invalid date format: \(date)"
+    if !string.starts_with(stamp, "@") && seconds < 100000000 {
+        return Error("invalid date format: \(date)")
+    }
+    let offset = if zone == "-0000" {
+        "+0000"
+    } else {
+        clone(zone)
+    }
+    Ok(git.repository.Signature(name: take name, email: take email, seconds, zone: take offset))
+}
+
+fn commit_tree(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+    input: Bytes,
+    streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] waits {
+    let mut target: Option[git.object.Id] = None
+    let mut parents: List[git.object.Id] = []
+    let mut message = string.new()
+    let mut warnings = string.new()
+    let mut consumed = false
+    let mut at = 1u64
+    while at < list.len(words) {
+        let w = view words[at]
+        at += 1
+        if w == "--no-gpg-sign" {
+            continue
+        }
+        if w == "-p" && at < list.len(words) {
+            let id = git.repository.resolve_object(mut repo, words[at])
+                ?=> |_| "not a valid object name \(words[at])"
+            if list.contains(parents, id) {
+                if !string.is_empty(warnings) {
+                    string.push(mut warnings, "\nerror: ")
+                }
+                string.push(mut warnings, "duplicate parent \(git.object.hex(id)) ignored")
+            } else {
+                list.push(mut parents, take id)
+            }
+            at += 1
+        } else if (w == "-m" || w == "-F") && at < list.len(words) {
+            let value = view words[at]
+            at += 1
+            if !string.is_empty(message) {
+                string.push(mut message, "\n")
+            }
+            if w == "-m" {
+                string.push(mut message, value)
+                if !string.is_empty(message) && !string.ends_with(message, "\n") {
+                    string.push(mut message, "\n")
+                }
+            } else if value == "-" {
+                if !consumed {
+                    read_message(mut message, streams, input)?
+                    consumed = true
+                }
+            } else {
+                let mut text = string.new()
+                std.file.read_string_bounded(d, mut text, value, 134217728)
+                    ?=> |_| "cannot read commit message"
+                string.push(mut message, text)
+            }
+        } else if target == None && !string.starts_with(w, "-") {
+            target = Some(
+                git.repository.resolve_object(mut repo, w) ?=> |_| "not a valid object name \(w)",
+            )
+        } else {
+            return Error("unsupported commit-tree argument '\(w)'")
+        }
+    }
+    let Some(tree) = target else {
+        return Error("expected a Git tree")
+    }
+    let author = commit_signature(get, "AUTHOR")?
+    let committer = commit_signature(get, "COMMITTER")?
+    if !consumed && string.is_empty(message) {
+        read_message(mut message, streams, input)?
+    }
+    if string.contains(message, "\0") {
+        return command_error(mut diagnostics, "a NUL byte in commit log message not allowed.")
+    }
+    if !string.is_empty(warnings) {
+        diagnostics.detail = Some(take warnings)
+    }
+    let id = git.repository.write_commit(mut repo, tree, parents, author, committer, message)?
+    Ok(string.into_bytes("\(git.object.hex(id))\n"))
+}
+
+fn read_message(
+    mut message: String,
+    streams: Option[(Stdin, Stdout)],
+    input: Bytes,
+) -> Result[(), String] waits {
+    let mut raw: Bytes = []
+    if let Some((source, _)) = streams {
+        std.io.read_all(source, mut raw) ?=> |_| "cannot read commit message"
+    } else {
+        list.append(mut raw, input)
+    }
+    let Some(text) = string.view_utf8(raw) else {
+        return Error("expected a UTF-8 commit message")
+    }
+    string.push(mut message, text)
+    Ok(())
+}
+
 fn read_tree(
     mut repo: git.repository.Repository,
     words: List[String],
@@ -949,7 +1075,7 @@ fn formatted_refs(
     Ok(string.into_bytes(take out))
 }
 
-fn named_ref_error(mut diagnostics: Diagnostics, message: String) -> Result[Bytes, String] {
+fn command_error(mut diagnostics: Diagnostics, message: String) -> Result[Bytes, String] {
     diagnostics.quiet = true
     diagnostics.detail = Some(clone(message))
     Error(clone(message))
@@ -1032,12 +1158,12 @@ fn edit_named_ref(
     if delete {
         let Some(old) = view current else {
             if branch {
-                return named_ref_error(mut diagnostics, "branch '\(name)' not found")
+                return command_error(mut diagnostics, "branch '\(name)' not found")
             }
-            return named_ref_error(mut diagnostics, "tag '\(name)' not found.")
+            return command_error(mut diagnostics, "tag '\(name)' not found.")
         }
         if branch && !force && !git.repository.is_ancestor(mut repo, git.object.hex(old), "HEAD")? {
-            return named_ref_error(
+            return command_error(
                 mut diagnostics, "the branch '\(name)' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D \(name)'\nhint: Disable this message with \"git config set advice.forceDeleteBranch false\"",
             )
         }
@@ -1536,6 +1662,7 @@ fn execute(
     words: List[String],
     input: Bytes,
     streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let mut cwd = "."
@@ -1551,7 +1678,16 @@ fn execute(
         }
         at += 2
     }
-    command(grant, d, cwd, list.slice(words, at, list.len(words)), input, streams, mut diagnostics)
+    command(
+        grant,
+        d,
+        cwd,
+        list.slice(words, at, list.len(words)),
+        input,
+        streams,
+        get,
+        mut diagnostics,
+    )
 }
 
 fn command(
@@ -1561,6 +1697,7 @@ fn command(
     words: List[String],
     input: Bytes,
     streams: Option[(Stdin, Stdout)],
+    get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let n = list.len(words)
@@ -1654,6 +1791,9 @@ fn command(
     if words[0] == "mktree" {
         return make_tree(mut repo, words, input, streams)
     }
+    if words[0] == "commit-tree" {
+        return commit_tree(mut repo, d, words, input, streams, get, mut diagnostics)
+    }
     if words[0] == "read-tree" {
         return read_tree(mut repo, words)
     }
@@ -1710,7 +1850,14 @@ fn command(
     Ok(take raw)
 }
 
-pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Result[(), Exit] waits {
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    d: Dir,
+    vars: Env,
+) -> Result[(), Exit] waits {
     let mut words: List[String] = []
     for i in 0u64 .. args.len(argv) {
         list.push(mut words, clone(option.unwrap(args.get(argv, i))))
@@ -1726,7 +1873,19 @@ pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr, d: Dir) -> Resul
         std.io.read_all(input, mut data) ?=> |_| Exit(status: 1)
     }
     let mut diagnostics = new_diagnostics()
-    let result = execute(d, words, data, Some((input, out)), mut diagnostics)
+    let result = execute(
+        d,
+        words,
+        data,
+        Some((input, out)),
+        scoped fn(name: String) -> Result[String, String] {
+            let Some(value) = env.get(vars, name) ?=> |_| "cannot read \(name)" else {
+                return Error("missing \(name)")
+            }
+            Ok(clone(value))
+        },
+        mut diagnostics,
+    )
     if let Some(warning) = diagnostics.warning {
         let _ = stderr.write_line(err, "warning: \(warning)")
     }
