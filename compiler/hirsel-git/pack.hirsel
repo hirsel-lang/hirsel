@@ -392,10 +392,27 @@ fn pack_links(
     Ok(())
 }
 
+type PackRow {
+    id: object.Id,
+    crc: u32,
+    offset: u32,
+}
+
 pub fn pack_objects(
     mut repo: Repository,
     tips: List[object.Id],
     reachable: bool,
+) -> Result[Bytes, String] waits {
+    let mut rows: List[PackRow] = []
+    build_pack(mut repo, tips, reachable, false, mut rows)
+}
+
+fn build_pack(
+    mut repo: Repository,
+    tips: List[object.Id],
+    reachable: bool,
+    indexed: bool,
+    mut rows: List[PackRow],
 ) -> Result[Bytes, String] waits {
     if reachable && map.len(shallow_roots(repo)?) > 0 {
         return Error("cannot pack shallow Git history")
@@ -426,7 +443,15 @@ pub fn pack_objects(
         if reachable {
             pack_links(repo.format, obj, mut pending)?
         }
+        let offset = list.len(raw)
         append_packed(mut raw, obj)
+        if indexed {
+            let crc = std.crc32.update(0, raw, offset, list.len(raw))
+            list.push(
+                mut rows,
+                PackRow(id: clone(request.id), crc, offset: int.narrow::[u64, u32](offset)),
+            )
+        }
         if list.len(raw) + object.width(repo.format) > OBJECT_LIMIT {
             return Error("Git pack too large")
         }
@@ -435,4 +460,137 @@ pub fn pack_objects(
     let sum = object.checksum(repo.format, raw)
     list.append(mut raw, result.unwrap(std.hex.decode_string(sum)))
     Ok(take raw)
+}
+
+fn pack_index(
+    format: object.Format,
+    pack: Bytes,
+    mut rows: List[PackRow],
+) -> Result[Bytes, String] {
+    let width = object.width(format)
+    let size = 1032 + (width + 8) * list.len(rows) + 2 * width
+    if size > OBJECT_LIMIT {
+        return Error("Git pack index too large")
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: PackRow, b: PackRow) -> Order {
+            list.compare_bytes(object.raw_id(a.id), object.raw_id(b.id))
+        },
+    )
+    let mut raw: Bytes = list.with_capacity(size)
+    list.append(mut raw, b"\xfftOc\0\0\0\x02")
+    let mut pos = 0u64
+    for fan in 0u64 .. 256 {
+        while pos < list.len(rows) && int.widen::[u8, u64](object.raw_id(rows[pos].id)[0]) == fan {
+            pos += 1
+        }
+        list.put_word_be(mut raw, int.narrow::[u64, u32](pos))
+    }
+    for row in rows {
+        list.append(mut raw, object.raw_id(row.id))
+    }
+    for row in rows {
+        list.put_word_be(mut raw, row.crc)
+    }
+    for row in rows {
+        list.put_word_be(mut raw, row.offset)
+    }
+    list.append(mut raw, list.slice(pack, list.len(pack) - width, list.len(pack)))
+    let sum = object.checksum(format, raw)
+    list.append(mut raw, result.unwrap(std.hex.decode_string(sum)))
+    Ok(take raw)
+}
+
+fn install_pack(
+    mut dst: Repository,
+    raw: Bytes,
+    mut rows: List[PackRow],
+) -> Result[(), String] waits {
+    let index = pack_index(dst.format, raw, mut rows)?
+    let name = std.hex.encode_slice(raw, list.len(raw) - dst.width, list.len(raw))
+    let dir = durable_parent(dst.common, "objects/pack/pack-\(name).pack")?
+    for suffix in ["pack", "idx"] {
+        let path = "pack-\(name).\(suffix)"
+        let data = if suffix == "pack" {
+            view raw
+        } else {
+            view index
+        }
+        let mut existing: Bytes = []
+        match std.file.read_bounded(dir, mut existing, path, OBJECT_LIMIT) {
+            Ok(()) => {
+                if existing != data {
+                    return Error("existing Git pack file differs")
+                }
+                host.sync_dir(dir) ?=> |_| "cannot sync Git pack directory"
+            },
+            Error(ReadError(Io(NotFound))) => {
+                std.file.replace(dir, path, data) ?=> |_| "cannot install Git pack file"
+            },
+            Error(_) => return Error("cannot read Git pack file"),
+        }
+    }
+    dst.indexes = None
+    for row in rows {
+        let _ = read(mut dst, row.id)?
+    }
+    Ok(())
+}
+
+fn transfer_ref(name: String) -> bool {
+    valid_ref(name)
+        && (string.starts_with(name, "refs/heads/") || string.starts_with(name, "refs/tags/"))
+}
+
+pub fn fetch_local(
+    mut source: Repository,
+    mut destination: Repository,
+    from: String,
+    to: String,
+) -> Result[(), String] waits {
+    if !transfer_ref(from) || !transfer_ref(to) {
+        return Error("expected a full branch or tag name")
+    }
+    if !source.basic_config || source.format != destination.format {
+        return Error("unsupported Git peer configuration or object format")
+    }
+    check_ref_write(destination)?
+    if map.len(shallow_roots(destination)?) != 0 {
+        return Error("cannot transfer to a shallow Git repository")
+    }
+    let Error(NotFound) = host.stat(destination.common, "logs/\(to)") else {
+        return Error("cannot update Git references with logs/\(to)")
+    }
+    let Some(take tip) = direct(source, from)? else {
+        return Error("missing source reference \(from)")
+    }
+    let branch = string.starts_with(to, "refs/heads/")
+    if branch && read(mut source, tip)?.kind != Commit {
+        return Error("expected a commit for \(to)")
+    }
+    let old = direct(destination, to)?
+    let mut rows: List[PackRow] = []
+    let pack = build_pack(mut source, [clone(tip)], true, true, mut rows)?
+    let mut expected: RefExpectation = Absent
+    if let Some(id) = old {
+        if id != tip {
+            if !branch {
+                return Error("would clobber existing tag")
+            }
+            let mut found = false
+            for row in rows {
+                if row.id == id {
+                    found = true
+                    break
+                }
+            }
+            if !found || read(mut source, id)?.kind != Commit {
+                return Error("non-fast-forward")
+            }
+        }
+        expected = At(clone(id))
+    }
+    install_pack(mut destination, pack, mut rows)?
+    update_ref(mut destination, to, expected, Some(take tip))
 }
