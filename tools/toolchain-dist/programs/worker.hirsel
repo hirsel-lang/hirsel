@@ -1,7 +1,9 @@
-// The remote build worker accepts only batches pinned to the compiler it was
-// bound to. Bind a scratch copy of the compiler workspace to the kit's own
-// compiler, build the worker from it and prove the image before shipping it:
-// a batch pinned to this compiler compiles, a one-bit or zero pin exits 2.
+// The remote build worker accepts only batches and snapshots pinned to the
+// compiler it was bound to. Bind a scratch copy of the compiler workspace to
+// the kit's own compiler, release tool pins, standard library and shells, build
+// the worker from it and prove the image before shipping it: a batch pinned to
+// this compiler compiles, a snapshot links the same executable a local release
+// build writes, and a one-bit or zero pin exits 2.
 const WORKER: String = "compiler/hirsel-build-worker"
 
 const IMAGE: String = "images/build-worker"
@@ -22,8 +24,8 @@ fn drain(take pipe: ReadHalf) -> Result[Bytes, String] waits {
     }
 }
 
-// Run hirsel with input on stdin. The children here write a few hundred bytes,
-// so stdout drains before stderr without filling the error pipe.
+// Run hirsel with input on stdin. The children here write to stderr only to
+// refuse, so stdout drains before stderr without filling the error pipe.
 fn fed(s: Suite, words: List[String], input: Bytes) -> Result[(u8, Bytes, String), String] waits {
     let mut argv: List[Bytes] = []
     for arg in words {
@@ -94,6 +96,139 @@ fn batch(pin: Bytes) -> Bytes {
     take out
 }
 
+const DEMO_MANIFEST: String =
+    "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(module: Some(\"main\"), grants: Some([]))))\n"
+
+const DEMO_MAIN: String =
+    "pub fn main() -> Result[(), String] {\n    if std.sha256.hex(b\"\") == \"\" {\n        return Error(\"empty digest\")\n    }\n    Ok(())\n}\n"
+
+fn bundle_frame(mut out: Bytes, part: Bytes) {
+    let n: u64 = list.len(part)
+    list.put_word_le(mut out, n)
+    list.append(mut out, part)
+}
+
+fn put_text(mut out: Bytes, value: String) {
+    let n: u64 = string.byte_len(value)
+    list.put_word_le(mut out, n)
+    list.append(mut out, string.as_bytes(value))
+}
+
+fn digest(data: Bytes) -> Bytes {
+    let h = std.sha256.hash(data)
+    clone(bytebuf.view_inline(h, 0, 32))
+}
+
+// HIRSNAP v1 for `build . --release` of the demo package on a 4 KiB page:
+// the manifest, the canonical release options and the logical capture with
+// its lock.
+fn release_snapshot(pin: Bytes, lock: Bytes) -> Result[Bytes, String] {
+    let mut options = b"hirsel.release.executable.v1"
+    let effective: std.codec.Codec[(Option[String], List[String], Option[u64])] = std.codec.of()
+    std.codec.encode(effective, mut options, (None, [], Some(67108864u64)))
+        ?=> |_| "cannot encode release options"
+    put_text(mut options, ".")
+    list.put_word_le(mut options, 4096u64)
+    put_text(mut options, "--release")
+    list.push(mut options, 0)
+    let mut capture: Bytes = []
+    let parts: List[
+        Bytes,
+    ] = [
+        b"hirsel.hdata",
+        clone(string.as_bytes(DEMO_MANIFEST)),
+        b"hirsel.lock",
+        clone(lock),
+        b"main.hirsel",
+        clone(string.as_bytes(DEMO_MAIN)),
+    ]
+    for part in parts {
+        let n: u32 = int.narrow(list.len(part))
+        list.put_word_le(mut capture, n)
+        list.append(mut capture, part)
+    }
+    let mut raw = b"HIRSNAP\x01"
+    list.append(mut raw, pin)
+    list.append(mut raw, digest(b"audience"))
+    list.append(mut raw, digest(b"policy"))
+    list.put_word_le(mut raw, 67108864u64)
+    for part in [clone(options), clone(capture)] {
+        list.put_word_le(mut raw, list.len(part))
+        list.append(mut raw, digest(part))
+    }
+    list.append(mut raw, options)
+    list.append(mut raw, capture)
+    Ok(take raw)
+}
+
+// HIRDONE v1: the snapshot hash, plan and standard library digests, three
+// sizes and the executable with no dependency or link pages.
+fn released_image(snapshot: Bytes, standard: Bytes, out: Bytes) -> Result[Bytes, String] {
+    if list.len(out) < 128
+        || list.slice(out, 0, 8) != b"HIRDONE\x01"
+        || list.slice(out, 8, 40) != digest(snapshot)
+        || list.slice(out, 72, 104) != digest(standard) {
+        return Error("build worker answered a malformed release result")
+    }
+    let n: u64 = list.word_le(out, 104)
+    if list.word_le::[u64](out, 112) != 0
+        || list.word_le::[u64](out, 120) != 0
+        || list.len(out) != 128 + n {
+        return Error("build worker answered inconsistent release sizes")
+    }
+    Ok(clone(list.slice(out, 128, list.len(out))))
+}
+
+fn toolchain_bundle(s: Suite, version: String) -> Result[Bytes, String] waits {
+    let settings = invoke(s, "hirsel", ["build", WORKER, "--release", "--show-settings"], 0)?
+    let mut bundle: Bytes = []
+    bundle_frame(mut bundle, string.as_bytes(version))
+    bundle_frame(mut bundle, string.as_bytes(settings))
+    Ok(take bundle)
+}
+
+fn check_release(s: Suite, pin: Bytes) -> Result[(), String] waits {
+    std.dir.create_dir_all(s.work, "demo") ?=> |_| "cannot create demo"
+    put(s.work, "demo/hirsel.hdata", DEMO_MANIFEST)?
+    put(s.work, "demo/main.hirsel", DEMO_MAIN)?
+    run(s, ["lock", "demo", "--offline"])?
+    run(
+        s,
+        [
+            "build",
+            "demo",
+            "--release",
+            "--no-debug-bundle",
+            "--set",
+            "build.root_limit=67108864",
+            "-o",
+            "demo/local",
+        ],
+    )?
+    let local = read(s.work, "demo/local")?
+    let standard = read(s.work, "toolchain/std@1.capture")?
+    let snapshot = release_snapshot(pin, read(s.work, "demo/hirsel.lock")?)?
+    let (code, out, why) = fed(s, launch(), snapshot)?
+    if code != 0 {
+        return Error("bound build worker refused a release snapshot: \(why)")
+    }
+    if released_image(snapshot, standard, out)? != local {
+        return Error("bound build worker linked a different executable than a local release build")
+    }
+    let mut flipped = clone(snapshot)
+    flipped[39] = flipped[39] ^ 1
+    let (code, out, why) = fed(s, launch(), flipped)?
+    if code != 2 || !list.is_empty(out) || !string.contains(why, MISMATCH) {
+        return Error("bound build worker answered exit \(code) to a foreign snapshot: \(why)")
+    }
+    Ok(())
+}
+
+// The kit's toolchain directory, as the supervisor mounts it for the worker.
+fn launch() -> List[String] {
+    ["launcher", "run", IMAGE, "--", "--hirsel-dir=toolchain", "/proc/self/cwd/toolchain", "--"]
+}
+
 fn worker_build(s: Suite, words: List[String]) -> Result[(), String] waits {
     let mut cmd: List[String] = ["build", WORKER, "--locked", "--no-debug-bundle"]
     add(mut cmd, ["--grant", "Stdin", "--grant", "Stdout", "--grant", "Stderr"])
@@ -106,18 +241,19 @@ pub fn build_worker(s: Suite) -> Result[(), String] waits {
     worker_build(s, ["--entry", "local/hirsel_build_worker@0/main/bind", "-o", "bind"])?
     let version = invoke(s, "hirsel", ["--version"], 0)?
     let pin = version_pin(version)?
-    let (code, source, why) = fed(s, ["launcher", "run", "bind"], string.as_bytes(version))?
+    let bundle = toolchain_bundle(s, version)?
+    let (code, source, why) = fed(s, ["launcher", "run", "bind"], bundle)?
     if code != 0 {
         return Error("cannot bind the build worker: \(why)")
     }
     std.file.write(s.work, "\(WORKER)/identity.hirsel", source)
         ?=> |_| "cannot write the worker identity"
     std.dir.create_dir_all(s.work, "images") ?=> |_| "cannot create images"
-    worker_build(s, ["--release", "-o", IMAGE])?
+    worker_build(s, ["--grant", "LaunchReadOnlyDir=toolchain", "--release", "-o", IMAGE])?
     let mut flipped = clone(pin)
     flipped[31] = flipped[31] ^ 1
     for (sent, accepted) in [(clone(pin), true), (take flipped, false), ([0u8; 32], false)] {
-        let (code, out, why) = fed(s, ["launcher", "run", IMAGE], batch(sent))?
+        let (code, out, why) = fed(s, launch(), batch(sent))?
         let ok = if accepted {
             code == 0 && !list.is_empty(out)
         } else {
@@ -127,5 +263,5 @@ pub fn build_worker(s: Suite) -> Result[(), String] waits {
             return Error("bound build worker answered exit \(code) to a \(accepted) pin: \(why)")
         }
     }
-    Ok(())
+    check_release(s, pin)
 }

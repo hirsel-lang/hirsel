@@ -277,6 +277,11 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None):
         scratch = Path(raw).resolve()
         run = scratch / 'work'
         run.mkdir()
+        if mode in ('linux', 'worker'):
+            installed = image.resolve().parent / 'toolchain'
+            (run / 'toolchain').mkdir()
+            for name in ('std@1.capture', 'shell', 'tasks-shell'):
+                shutil.copyfile(installed / name, run / 'toolchain' / name)
         tools = {'hirsel': image}
         if node:
             tools['node'] = node

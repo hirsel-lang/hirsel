@@ -1,3 +1,5 @@
+const TARGET: String = "x86_64-unknown-linux-gnu"
+
 fn read_input(input: Stdin, limit: u64) -> Result[Bytes, String] waits {
     let mut raw: Bytes = []
     let mut chunk: Bytes = list.with_capacity(65536)
@@ -14,16 +16,21 @@ fn read_input(input: Stdin, limit: u64) -> Result[Bytes, String] waits {
     Ok(take raw)
 }
 
+fn check_pin(raw: Bytes, at: u64, pin: Bytes) -> Result[(), String] {
+    if list.len(pin) != 32 || pin == [0u8; 32] {
+        return Error("missing build worker compiler identity")
+    }
+    if list.slice(raw, at, at + 32) != pin {
+        return Error("build worker compiler identity mismatch")
+    }
+    Ok(())
+}
+
 fn compile(raw: Bytes, pin: Bytes) -> Result[Bytes, String] {
     if list.len(raw) < 83 || list.slice(raw, 0, 9) != b"HIRBUILD\x01" {
         return Error("invalid build batch")
     }
-    if list.len(pin) != 32 || pin == [0u8; 32] {
-        return Error("missing build worker compiler identity")
-    }
-    if list.slice(raw, 9, 41) != pin {
-        return Error("build worker compiler identity mismatch")
-    }
+    check_pin(raw, 9, pin)?
     let output = packed
         .assemble_dedicated
         .compile_partition(clone(list.slice(raw, 41, list.len(raw))))?
@@ -33,13 +40,231 @@ fn compile(raw: Bytes, pin: Bytes) -> Result[Bytes, String] {
     Ok(take output)
 }
 
-fn run(input: Stdin) -> Result[Bytes, String] waits {
+// The installed toolchain, each file checked against the pin bind recorded
+// from the driver's release settings, in the driver's own order.
+type Installed {
+    pin: Bytes,
+    tools: List[(String, String)],
+    standard: Bytes,
+    shell: Bytes,
+    tasks_shell: Bytes,
+    descriptor: Bytes,
+}
+
+type Load = scoped fn(String) -> Result[Bytes, String] waits
+
+fn tool(tools: List[(String, String)], wanted: String) -> Result[String, String] {
+    for (name, value) in tools {
+        if name == wanted {
+            return Ok(clone(value))
+        }
+    }
+    Error("unbound build worker toolchain")
+}
+
+fn pinned_file(
+    tools: List[(String, String)],
+    name: String,
+    file: String,
+    load: Load,
+) -> Result[Bytes, String] waits {
+    let pin = tool(tools, name)?
+    let raw = load(file)?
+    if std.sha256.hex(raw) != pin {
+        return Error("installed \(name) does not match its pin")
+    }
+    Ok(take raw)
+}
+
+fn installed(
+    pin: Bytes,
+    tools: List[(String, String)],
+    load: Load,
+) -> Result[Installed, String] waits {
+    if list.len(pin) != 32 || std.hex.encode(pin) != tool(tools, "driver")? {
+        return Error("unbound build worker toolchain")
+    }
+    let descriptor = tool(tools, "descriptor")?
+    Ok(Installed(
+        pin: clone(pin),
+        tools: clone(tools),
+        standard: pinned_file(tools, "std@1", "std@1.capture", load)?,
+        shell: pinned_file(tools, "shell", "shell", load)?,
+        tasks_shell: pinned_file(tools, "tasks-shell", "tasks-shell", load)?,
+        descriptor: std.hex.decode_string(descriptor) ?=> |_| "invalid descriptor pin",
+    ))
+}
+
+// The client's release query, recomputed from the snapshot's options and
+// capture against this worker's installed tools and standard library.
+fn release_query(
+    o: remote.fleet.ReleaseOptions,
+    capture: Bytes,
+    t: Installed,
+    standard: Bytes,
+    limit: u64,
+) -> Result[(Bytes, Bytes, Bytes, u64), String] {
+    let commands = cli.table.table()
+    let mut words: List[String] = ["build", "."]
+    for (flag, value) in o.flags {
+        list.push(mut words, clone(flag))
+        if let Some(text) = value {
+            list.push(mut words, clone(text))
+        }
+    }
+    let cli.supplied.Compile(take request) = cli.main.answer(commands, take words) else {
+        return Error("unsupported release options")
+    }
+    let mut build = cli.compiler_flags_core.package_build(commands, request, 1, TARGET)?
+    build.entry = clone(o.entry)
+    build.grants = clone(o.grants)
+    build.root_limit = o.root_limit
+    build.native.tools = clone(t.tools)
+    let Some(
+        query,
+    ) = cli.compiler_flags_core.release_query(
+        commands,
+        request,
+        build,
+        o.member,
+        capture,
+        standard,
+        limit,
+        hcompiler.check.portable_release,
+    )? else {
+        return Error("snapshot is not a portable release build")
+    }
+    Ok(take query)
+}
+
+fn prepare(
+    o: remote.fleet.ReleaseOptions,
+    capture: Bytes,
+    standard: Bytes,
+) -> Result[hcompiler.release.Prepared, String] {
+    hcompiler.release.prepare(
+        capture,
+        o.member,
+        standard,
+        hcompiler.release.Options(
+            target: TARGET,
+            entry: clone(o.entry),
+            grants: clone(o.grants),
+            root_limit: o.root_limit,
+            n_place: None,
+        ),
+    )
+}
+
+// Like the client, freeze the standard library only into a program that uses it.
+fn prepared(
+    o: remote.fleet.ReleaseOptions,
+    capture: Bytes,
+    t: Installed,
+) -> Result[(hcompiler.release.Prepared, Bytes), String] {
+    match prepare(o, capture, t.standard) {
+        Ok(take plan) => Ok((take plan, clone(t.standard))),
+        Error(why) => {
+            if why != "unused frozen std@1" {
+                return Error(why)
+            }
+            Ok((prepare(o, capture, [])?, []))
+        },
+    }
+}
+
+fn link(plan: hcompiler.release.Prepared, t: Installed) -> Result[Bytes, String] {
+    let _ = packed.assemble_dedicated.remote_launch(plan)?
+    let runtime = hcompiler.lower.constructs_granted_resource(plan.c)
+        || hcompiler.lower.task_root(plan.c)
+        || hcompiler.lower.scoped_root(plan.c)
+    let (shell, descriptor) = if runtime {
+        let live = hcompiler.standalone.read_shell(
+            hcompiler.standalone.shell_target(t.tasks_shell),
+            t.tasks_shell,
+        )
+            ?=> |f| hcompiler.standalone.fault_text(f)
+        if !hcompiler.standalone.has_task_exports(live) {
+            return Error("installed tasks shell has no task exports")
+        }
+        (clone(t.tasks_shell), clone(live.descriptor_digest))
+    } else {
+        (clone(t.shell), clone(t.descriptor))
+    }
+    let mut rules = string.new()
+    std.string.join(mut rules, plan.net, ";")
+    let grants = hcompiler.native.manifest_grants(plan.m, plan.c, plan.dirs, rules, None)?
+    let pin = hcompiler.standalone.Pin(
+        target: hcompiler.member.X86_64Linux,
+        shell_digest: Some(take descriptor),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 67108864,
+    )
+    let mut code = hcompiler.native.one_shot()
+    let image = hcompiler.standalone.compile_standalone(
+        mut code,
+        plan.m,
+        plan.c,
+        grants,
+        shell,
+        pin,
+    )
+        ?=> |f| hcompiler.standalone.fault_text(f)
+    Ok(take image)
+}
+
+// HIRSNAP v1: build and link the complete executable from the options and
+// logical capture alone, then answer with the HIRDONE v1 checked result.
+fn release(
+    raw: Bytes,
+    pin: Bytes,
+    tools: List[(String, String)],
+    load: Load,
+) -> Result[Bytes, String] waits {
+    if list.len(raw) < remote.fleet.MANIFEST_SIZE || list.slice(raw, 0, 8) != b"HIRSNAP\x01" {
+        return Error("invalid build snapshot")
+    }
+    check_pin(raw, 8, pin)?
+    let t = installed(pin, tools, load)?
+    let trust = remote.fleet.ReleaseTrust(
+        origin: "",
+        builder: remote.attempts.Worker(
+            role: remote.attempts.Build,
+            compiler: std.hex.encode(t.pin),
+            target: TARGET,
+            identity: "",
+        ),
+        policy: clone(list.slice(raw, 72, 104)),
+        audience: clone(list.slice(raw, 40, 72)),
+    )
+    let split = remote.fleet.check_snapshot(raw, trust, remote.fleet.MAX_RECORD)?
+    let options = remote.fleet.decode_options(list.slice(raw, remote.fleet.MANIFEST_SIZE, split))?
+    let capture = list.slice(raw, split, list.len(raw))
+    let (plan, standard) = prepared(options, capture, t)?
+    let query = release_query(options, capture, t, standard, list.word_le::[u64](raw, 104))?
+    let image = link(plan, t)?
+    remote.fleet.release_result(raw, trust, query, standard, image, [], [])
+}
+
+// The supervisor mounts the installed toolchain read-only as the launch
+// directory `toolchain`; every file is trusted only through its bound pin.
+fn run(input: Stdin, toolchain: Dir) -> Result[Bytes, String] waits {
     let raw = read_input(input, packed.assemble_dedicated.BUILD_LIMIT)?
+    if list.len(raw) >= 8 && list.slice(raw, 0, 8) == b"HIRSNAP\x01" {
+        let load = scoped fn(file: String) -> Result[Bytes, String] waits {
+            let mut data: Bytes = []
+            std.file.read(toolchain, mut data, file) ?=> |_| "missing installed \(file)"
+            Ok(take data)
+        }
+        return release(raw, compiler_pin(), tool_pins(), load)
+    }
     compile(raw, compiler_pin())
 }
 
-pub fn main(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    match run(input) {
+pub fn main(input: Stdin, out: Stdout, err: Stderr, toolchain: Dir) -> Result[(), Exit] waits {
+    match run(input, toolchain) {
         Ok(data) => {
             stdout.write_bytes(out, data) ?=> |_| Exit(status: 74)
             Ok(())

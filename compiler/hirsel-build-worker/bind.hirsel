@@ -1,45 +1,157 @@
-// Generate identity.hirsel from the staged compiler's --version output.
-// The worker gets no runtime setting that can relabel a different compiler.
-// The release kit binds a scratch copy of this workspace to its own compiler,
-// builds libexec/hirsel/build-worker from it and checks that the image accepts
-// that pin and refuses others (tools/toolchain-dist/programs worker mode).
-fn binding(version: String) -> Result[String, String] {
+// Generate identity.hirsel from the staged compiler's --version output and its
+// `build --release --show-settings` tool pins, each framed by a u64 LE length.
+// The worker gets no runtime setting that can relabel a different compiler or
+// toolchain: every installed file it reads must match these pins. The release kit binds a scratch copy of this workspace, builds
+// libexec/hirsel/build-worker from it and proves the image on both protocols
+// (tools/toolchain-dist/programs worker mode).
+const BIND_LIMIT: u64 = 1048576
+
+fn hex_digest(text: String) -> bool {
+    let raw = string.as_bytes(text)
+    if list.len(raw) != 64 {
+        return false
+    }
+    for b in raw {
+        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f') {
+            return false
+        }
+    }
+    true
+}
+
+fn compiler_identity(version: String) -> Result[String, String] {
     let Some((header, rest)) = string.split_once(version, "\ncompiler ") else {
         return Error("missing compiler identity")
     }
     let Some((digest, tail)) = string.split_once(rest, "\n") else {
         return Error("truncated compiler identity")
     }
-    let raw = string.as_bytes(digest)
     if !string.starts_with(header, "hirsel ")
         || string.contains(header, "\n")
         || string.contains(tail, "compiler ")
-        || list.len(raw) != 64 {
+        || !hex_digest(digest) {
         return Error("invalid compiler identity")
     }
-    let mut nonzero = false
-    for b in raw {
-        if !(b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f') {
-            return Error("invalid compiler identity")
-        }
-        nonzero = nonzero || b != b'0'
-    }
-    if !nonzero {
+    if digest == "0000000000000000000000000000000000000000000000000000000000000000" {
         return Error("missing compiler identity")
     }
-    let mut source = "fn compiler_pin() -> Bytes { b\""
+    Ok(clone(digest))
+}
+
+// The `"tools": { "name": "digest", ... }` object of the release settings, in
+// the driver's order, which the client's plan identity frames as written.
+fn settings_tools(settings: String) -> Result[List[(String, String)], String] {
+    let Some((_, rest)) = string.split_once(settings, "\"tools\": {") else {
+        return Error("release settings name no tools")
+    }
+    let Some((body, _)) = string.split_once(rest, "}") else {
+        return Error("truncated release tools")
+    }
+    let mut tools: List[(String, String)] = []
+    let mut at = 0u64
+    while let Some((item, next)) = string.next_split(body, at, ",") {
+        at = next
+        let Some((key, value)) = string.split_once(string.trim(item), ": ") else {
+            return Error("invalid release tool")
+        }
+        let (
+            Some(name),
+            Some(digest),
+        ) = (string.strip_prefix(key, "\""), string.strip_prefix(value, "\"")) else {
+            return Error("invalid release tool")
+        }
+        let (
+            Some(name),
+            Some(digest),
+        ) = (string.strip_suffix(name, "\""), string.strip_suffix(digest, "\"")) else {
+            return Error("invalid release tool")
+        }
+        if string.is_empty(name) || !hex_digest(digest) {
+            return Error("invalid release tool")
+        }
+        for (seen, _) in tools {
+            if seen == name {
+                return Error("duplicate release tool")
+            }
+        }
+        list.push(mut tools, (clone(name), clone(digest)))
+    }
+    Ok(take tools)
+}
+
+fn pinned(tools: List[(String, String)], name: String) -> Result[String, String] {
+    for (tool, digest) in tools {
+        if tool == name {
+            return Ok(clone(digest))
+        }
+    }
+    Error("release settings pin no \(name)")
+}
+
+fn frames(raw: Bytes) -> Result[List[Bytes], String] {
+    let mut out: List[Bytes] = []
+    let mut pos = 0u64
+    while pos < list.len(raw) {
+        if list.len(raw) - pos < 8 {
+            return Error("truncated toolchain bundle")
+        }
+        let n: u64 = list.word_le(raw, pos)
+        pos += 8
+        if n > list.len(raw) - pos {
+            return Error("truncated toolchain bundle")
+        }
+        list.push(mut out, clone(list.slice(raw, pos, pos + n)))
+        pos += n
+    }
+    if list.len(out) != 2 {
+        return Error("expected compiler version and release settings")
+    }
+    Ok(take out)
+}
+
+fn text(raw: Bytes, what: String) -> Result[String, String] {
+    let Some(value) = string.view_utf8(raw) else {
+        return Error("invalid \(what)")
+    }
+    Ok(clone(value))
+}
+
+fn push_quoted(mut source: String, value: String) {
+    string.push(mut source, "\"")
+    string.push(mut source, value)
+    string.push(mut source, "\"")
+}
+
+fn binding(raw: Bytes) -> Result[String, String] {
+    let parts = frames(raw)?
+    let digest = compiler_identity(text(parts[0], "compiler version")?)?
+    let tools = settings_tools(text(parts[1], "release settings")?)?
+    if pinned(tools, "driver")? != digest {
+        return Error("release settings name another compiler")
+    }
+    for name in ["std@1", "shell", "tasks-shell", "descriptor"] {
+        let _ = pinned(tools, name)?
+    }
+    let mut source = "fn compiler_pin() -> Bytes {\n    b\""
     for i in 0u64 .. 32 {
         string.push(mut source, "\\x")
         string.push(mut source, string.slice(digest, 2 * i, 2 * i + 2))
     }
-    string.push(mut source, "\" }\n")
+    string.push(mut source, "\"\n}\n\nfn tool_pins() -> List[(String, String)] {\n    [\n")
+    for (name, value) in tools {
+        string.push(mut source, "        (")
+        push_quoted(mut source, name)
+        string.push(mut source, ", ")
+        push_quoted(mut source, value)
+        string.push(mut source, "),\n")
+    }
+    string.push(mut source, "    ]\n}\n")
     Ok(take source)
 }
 
 pub fn bind(input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    let data = read_input(input, 4096) ?=> |_| Exit(status: 74)
-    let version = string.from_utf8(take data) ?=> |_| Exit(status: 65)
-    match binding(version) {
+    let data = read_input(input, BIND_LIMIT) ?=> |_| Exit(status: 74)
+    match binding(data) {
         Ok(source) => {
             stdout.write(out, source) ?=> |_| Exit(status: 74)
             Ok(())
