@@ -153,6 +153,104 @@ static void verify_alloc_observer(void) {
     fclose(tmp);
 }
 
+struct RemoteFreeJob {
+    void *ptr;
+    uint64_t charge;
+};
+
+static void *free_one_remote(void *arg) {
+    struct RemoteFreeJob *job = arg;
+    hirsel_core_free(job->ptr, job->charge);
+    return NULL;
+}
+
+static void verify_extended_bins_and_slabs(void) {
+    Context *ctx = hirsel_core_context_new(32UL << 20);
+    hirsel_core_task_bind(ctx);
+
+    // 1. Extended slab classes: 574 (1024), 1024, 2048, 4096.
+    const size_t slab_sizes[] = {574, 1024, 2048, 4096};
+    for (size_t s = 0; s < sizeof(slab_sizes) / sizeof(slab_sizes[0]); ++s) {
+        size_t n = slab_sizes[s];
+        Allocation a = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
+        assert(a.pointer && !((uintptr_t)a.pointer & 31));
+        memset(a.pointer, 0xa5, n);
+        void *first = a.pointer;
+        hirsel_core_free(first, n);
+
+        Allocation b = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
+        assert(b.pointer == first);
+        for (size_t k = 0; k < n; ++k) assert(((unsigned char *)b.pointer)[k] == 0);
+        memset(b.pointer, 0x3c, n);
+
+        // Remote free returns slot to slab inbox and drains on next alloc.
+        struct RemoteFreeJob job = {b.pointer, n};
+        pthread_t th;
+        assert(!pthread_create(&th, NULL, free_one_remote, &job));
+        assert(!pthread_join(th, NULL));
+        hirsel_core_refunds_drain(ctx);
+
+        Allocation c = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
+        assert(c.pointer == first);
+        for (size_t k = 0; k < n; ++k) assert(((unsigned char *)c.pointer)[k] == 0);
+        hirsel_core_free(c.pointer, n);
+
+        // Secret wipe-on-free on slab class.
+        Allocation sec = hirsel_core_alloc_private_bytes(ctx, n, n, false);
+        assert(sec.pointer && !((uintptr_t)sec.pointer & 31));
+        memset(sec.pointer, 0x77, n);
+        hirsel_core_free(sec.pointer, n);
+    }
+
+    // 2. Extended PageBin classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (1 MiB + header).
+    // Each bin caches at most 4 mappings; the 5th free must unmap immediately.
+    const size_t bin_sizes[] = {200000, 300000, 700000, 1048576};
+    for (size_t b = 0; b < sizeof(bin_sizes) / sizeof(bin_sizes[0]); ++b) {
+        size_t n = bin_sizes[b];
+        void *ptrs[5];
+        for (int i = 0; i < 5; ++i) {
+            Allocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
+            assert(a.pointer && !((uintptr_t)a.pointer & 15));
+            ((unsigned char *)a.pointer)[0] = 0x5a;
+            ((unsigned char *)a.pointer)[n - 1] = 0x5a;
+            ptrs[i] = a.pointer;
+        }
+        for (int i = 0; i < 5; ++i) hirsel_core_free(ptrs[i], n);
+#ifdef __x86_64__
+        unsigned char vec;
+        void *evicted = (void *)((uintptr_t)ptrs[4] & ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1));
+        assert(mincore(evicted, 1, &vec) == -1 && errno == ENOMEM);
+#endif
+        void *reused[4];
+        for (int i = 0; i < 4; ++i) {
+            Allocation a = hirsel_core_alloc(ctx, NULL, n, 16, n, false, 0);
+            assert(a.pointer);
+            int matched = 0;
+            for (int j = 0; j < 4; ++j) {
+                if (a.pointer == ptrs[j]) { matched = 1; ptrs[j] = NULL; break; }
+            }
+            assert(matched);
+            assert(((unsigned char *)a.pointer)[0] == 0);
+            assert(((unsigned char *)a.pointer)[n - 1] == 0);
+            reused[i] = a.pointer;
+        }
+        for (int i = 0; i < 4; ++i) hirsel_core_free(reused[i], n);
+
+        // Private/secret mapping wipe-on-free + reuse.
+        Allocation sec = hirsel_core_alloc_private_bytes(ctx, n, n, false);
+        assert(sec.pointer);
+        ((unsigned char *)sec.pointer)[0] = 0x99;
+        ((unsigned char *)sec.pointer)[n - 1] = 0x99;
+        hirsel_core_free(sec.pointer, n);
+    }
+
+    // Verify full charge refund (exact 32 MiB limit intact).
+    hirsel_core_refunds_drain(ctx);
+    assert(hirsel_core_frame_admit(ctx, 32UL << 20, false).pointer);
+    hirsel_core_frame_refund(ctx, 32UL << 20);
+    hirsel_core_context_free(ctx);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2) {
         uint64_t count = UINT64_MAX;
@@ -160,6 +258,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     verify_alloc_observer();
+    verify_extended_bins_and_slabs();
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
         hirsel_core_counted_init(&count, atomic);

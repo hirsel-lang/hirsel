@@ -21,12 +21,18 @@ fn unlock(p: u64) noalloc { rt.atomic_store64(p, 0, Release) }
 fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 
 // A root retains at most 16 mappings at each power of two from 4 to
-// 128 KiB, plus 16 guarded stacks with their writable pages discarded.
+// 128 KiB, at most 4 mappings at each power of two from 256 KiB to
+// 2 MiB, plus 16 guarded stacks with their writable pages discarded.
 struct PageBin { mutex: u64, count: u64, slots: Inline[u64,16] }
 
 @private_kernel
 fn page_bin(root: u64, index: u64) -> u64 noalloc {
     binding_head(root) + 8 + index * bytes[PageBin]
+}
+
+@private_kernel
+fn page_bin_limit(index: u64) -> u64 noalloc {
+    if index <= 5 || index == 10 { 16 } else { 4 }
 }
 
 @private_kernel
@@ -53,21 +59,22 @@ fn take_mapping(root: u64, index: u64) -> u64 noalloc {
 @private_kernel
 fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
     let bin = page_bin(root, index)
+    let limit = page_bin_limit(index)
     lock(bin)
     let count = rt.load64(bin + 8)
-    if count < 16 {
+    if count < limit {
         rt.store64(bin + rt.offset_of(PageBin, slots) + count * 8, p)
         rt.store64(bin + 8, count + 1)
     }
     unlock(bin)
-    count < 16
+    count < limit
 }
 
 @private_kernel
 fn drain_mappings(root: u64) noalloc {
     let mut i = 0
-    while i <= 6 {
-        let n = if i == 6 { rt.load64(root + 368) + guard_size() } else { 4096 << i }
+    while i <= 10 {
+        let n = if i == 10 { rt.load64(root + 368) + guard_size() } else { 4096 << i }
         let bin = page_bin(root, i)
         let mut j = 0
         while j < rt.load64(bin + 8) {
@@ -88,7 +95,7 @@ fn bound_root() -> u64 noalloc {
 
 @private_kernel
 fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
-    if n > 131072 { pages(n) } else {
+    if n > 2097152 { pages(n) } else {
         let i = page_class(n)
         let p = if root == 0 { 0 } else { take_mapping(root, i) }
         if p == 0 { pages(4096 << i) } else {
@@ -100,16 +107,17 @@ fn acquire_pages(root: u64, n: u64) -> u64 noalloc {
 
 @private_kernel
 fn release_pages(p: u64, n: u64) noalloc {
-    if n > 131072 { unmap(p, n) } else {
+    if n > 2097152 { unmap(p, n) } else {
         let root = bound_root()
         let i = page_class(n)
         if root == 0 || !keep_mapping(root, i, p) { unmap(p, 4096 << i) }
     }
 }
 
-// One active 16 KiB slab per payload class (224, 256, 512). At most
-// 48 KiB of warm storage per context, apart from retired slabs still
-// pinned by live blocks. Keep the two extra heads after the idle task.
+// One active 16 KiB slab per payload class (224, 256, 512, 1024, 2048,
+// 4096). At most 96 KiB of warm storage per context, apart from retired
+// slabs still pinned by live blocks. Keep the five extra heads after the
+// idle task.
 @private_kernel
 fn slab_heads(ctx: u64) -> u64 noalloc {
     ctx + 616 + bytes[ForeignState] + bytes[IdleTask]
@@ -121,8 +129,14 @@ fn slab_head(ctx: u64, stride: u64) -> u64 noalloc {
         ctx + 192
     } else if stride == 288 {
         slab_heads(ctx)
-    } else {
+    } else if stride == 544 {
         slab_heads(ctx) + 8
+    } else if stride == 1056 {
+        slab_heads(ctx) + 16
+    } else if stride == 2080 {
+        slab_heads(ctx) + 24
+    } else {
+        slab_heads(ctx) + 32
     }
 }
 
@@ -202,8 +216,14 @@ fn slab_block(ctx: u64, n: u64, obs: u64) -> u64 noalloc {
         256
     } else if n <= 256 {
         288
-    } else {
+    } else if n <= 512 {
         544
+    } else if n <= 1024 {
+        1056
+    } else if n <= 2048 {
+        2080
+    } else {
+        4128
     }
     let head = slab_head(ctx, stride)
     let mut s = rt.load64(head)
@@ -448,7 +468,7 @@ fn block_fp(ctx: u64, payer: u64, n: u64, a: u64, charge: u64, fp: u64) -> u64 n
     } else {
         rt.load64(ctx + 152)
     }
-    let p = if ctx != 0 && a <= 32 && (n <= 224 || (n <= 512 && a != 0)) {
+    let p = if ctx != 0 && a <= 32 && (n <= 224 || (n <= 4096 && a != 0)) {
         slab_block(ctx, n, obs)
     } else {
         large_block(n, a, obs)
@@ -634,7 +654,7 @@ pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
 }
 
 @private_kernel
-fn binding_head(root: u64) -> u64 noalloc { slab_heads(root) + 16 }
+fn binding_head(root: u64) -> u64 noalloc { slab_heads(root) + 40 }
 
 @private_kernel
 pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
@@ -658,7 +678,7 @@ fn init_context(ctx: u64, root: u64, amount: u64) noalloc {
 
 @private_kernel
 fn new_context(amount: u64) -> u64 noalloc {
-    let ctx = pages(page_bin(0, 7))
+    let ctx = pages(page_bin(0, 11))
     init_context(ctx, ctx, amount)
     let tag = rt.tls_get()
     rt.store64(ctx + 368, if (tag & 1) != 0 { tag - 1 } else { 16777216 })
@@ -720,16 +740,16 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     }
     hirsel_core_causes_drop(rt.load64(ctx + 200))
     let small = rt.load64(ctx + 192)
-    let medium = rt.load64(slab_heads(ctx))
-    let wide = rt.load64(slab_heads(ctx) + 8)
     if small != 0 {
         collect_slots(small, true)
     }
-    if medium != 0 {
-        collect_slots(medium, true)
-    }
-    if wide != 0 {
-        collect_slots(wide, true)
+    let mut head_i = 0
+    while head_i < 5 {
+        let s = rt.load64(slab_heads(ctx) + head_i * 8)
+        if s != 0 {
+            collect_slots(s, true)
+        }
+        head_i = head_i + 1
     }
     let p = rt.load64(ctx)
     hirsel_core_refund(p, rt.load64(ctx + 208))
@@ -743,7 +763,7 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
     settle(p, 0, true)
     if rt.load64(ctx + 344) == ctx {
         drain_mappings(ctx)
-        unmap(ctx, page_bin(0, 7))
+        unmap(ctx, page_bin(0, 11))
     } else {
         rt.wipe(ctx + 32, 96)
         release_pages(ctx, binding_head(0) + 8)

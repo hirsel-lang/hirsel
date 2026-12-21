@@ -191,10 +191,10 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     Word initial = available(ctx);
     compact(ctx);
-    Channel c = hirsel_core_conn_new(ctx, 1, 1024, seq, 24, 0);
-    uint8_t frame[1024];
+    Channel c = hirsel_core_conn_new(ctx, 1, 8192, seq, 24, 0);
+    uint8_t frame[8192];
     for (unsigned i = 0; i < 6; ++i) {
-        Word n = i == 2 ? 512 : 1024;
+        Word n = i == 2 ? 4096 : 8192;
         Word data = i == 0 ? (Word)frame :
                     i == 1 ? hirsel_core_admit_lent_frame(ctx, (Word)frame, n, n, false).ptr :
                     i == 3 ? hirsel_core_alloc_private_bytes(ctx, n, n, false).ptr :
@@ -209,31 +209,31 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
         for (Word j = 0; j < n; ++j) assert(((uint8_t *)buf[0])[j] == 0xab);
         hirsel_core_free_value(ctx, buf[0], n);
     }
-    Word pending[] = {allocate(ctx, 1024, 1024), 1024, 1024};
+    Word pending[] = {allocate(ctx, 8192, 8192), 8192, 8192};
     post(ctx, c, pending);
-    Word back[] = {allocate(ctx, 1024, 1024), 1024, 1024};
-    memset((void *)back[0], 17, 1024);
+    Word back[] = {allocate(ctx, 8192, 8192), 8192, 8192};
+    memset((void *)back[0], 17, 8192);
     assert(hirsel_core_conn_send(ctx, c.sender, back, 0, false).kind == 2);
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
     assert(hirsel_core_conn_send(ctx, c.sender, back, 0, false).kind == 1);
-    assert(back[1] == 1024 && back[2] == 1024 && *(uint8_t *)back[0] == 17);
-    hirsel_core_free_value(ctx, back[0], 1024);
+    assert(back[1] == 8192 && back[2] == 8192 && *(uint8_t *)back[0] == 17);
+    hirsel_core_free_value(ctx, back[0], 8192);
     hirsel_core_client_drop(ctx, c.sender);
 
     // One live arm holds a padded list and fixed text. Its inactive arm
     // overlaps neither and carries an invalid pointer that must stay inert.
     Word rows[] = {0, 16 | (8 << 8) | (2 << 16), 1, 1, 8, 0, 8, 3, 32, 0, 1, 1,
                    0, 16 | (8 << 8) | (1 << 16), 0, 1, 56, 0, 1, 1};
-    Word p = allocate(ctx, 1024, 384);
-    memset((void *)p, 41, 1024);
-    Word item[] = {1, p, 128, 128, (Word)"hi", 2, 0, 1, N, N};
-    c = hirsel_core_conn_new(ctx, 1, 392, (Word[]){sizeof item, (Word)rows, 5}, 80, 0);
+    Word p = allocate(ctx, 4104, 1544);
+    memset((void *)p, 41, 4104);
+    Word item[] = {1, p, 513, 513, (Word)"hi", 2, 0, 1, N, N};
+    c = hirsel_core_conn_new(ctx, 1, 1552, (Word[]){sizeof item, (Word)rows, 5}, 80, 0);
     post(ctx, c, item);
-    refuse(ctx, c, 392);
+    refuse(ctx, c, 1552);
     receive(ctx, c, item);
-    assert(item[1] == p && item[3] == 128 && ((uint8_t *)p)[1023] == 41);
+    assert(item[1] == p && item[3] == 513 && ((uint8_t *)p)[4103] == 41);
     assert(item[6] == 2 && !memcmp((void *)item[4], "hi", 2));
-    hirsel_core_free_value(ctx, p, 384);
+    hirsel_core_free_value(ctx, p, 1544);
     hirsel_core_free_value(ctx, item[4], 8);
     close_pair(ctx, c);
     assert(available(ctx) == initial);
