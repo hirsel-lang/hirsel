@@ -157,7 +157,7 @@ type Sched: send {
     holds: Receiver[std.sim.fs.Hold],
     gates: Receiver[std.sim.fs.ServeGate],
     limit: u64,
-    words: List[u64],
+    plan: std.sim.world.Plan,
     write: std.sim.world.Latency
 }
 
@@ -170,11 +170,11 @@ fn serve_sched(take d: Sched) -> std.sim.fs.Fs waits {
         holds: take holds,
         gates: take gates,
         limit,
-        words: take words,
+        plan: take p,
         write,
     ) = take d
     let mut fs = std.sim.fs.new()
-    let mut plan = cut(words)
+    let mut plan = take p
     let still = std.sim.world.Latency(min: 0, mean: 0)
     std.sim.world.set_latencies(mut plan, std.sim.world.Latencies(read: still, write, flush: still))
     let schedule = std.sim.fs.Schedule(tasks, wake, holds: Some(take holds), limit)
@@ -202,6 +202,15 @@ type Rig {
 
 // A scheduled disk on its own virtual clock whose serving draws are `words`.
 fn rig(tasks: Tasks, limit: u64, words: List[u64], write: std.sim.world.Latency) -> Rig {
+    planned_rig(tasks, limit, cut(words), write)
+}
+
+fn planned_rig(
+    tasks: Tasks,
+    limit: u64,
+    take plan: std.sim.world.Plan,
+    write: std.sim.world.Latency,
+) -> Rig {
     let (c, hand) = provide.clock(1, 0)
     let (d, port) = provide.dir(bytes 65536)
     let (holds_tx, holds_rx): (Sender[std.sim.fs.Hold], Receiver[std.sim.fs.Hold]) = channel.new(8)
@@ -220,7 +229,7 @@ fn rig(tasks: Tasks, limit: u64, words: List[u64], write: std.sim.world.Latency)
             holds: take holds_rx,
             gates: take gates_rx,
             limit,
-            words: clone(words),
+            plan: take plan,
             write,
         ),
         serve_sched,
@@ -310,6 +319,43 @@ fn done(r: Result[Result[(), WriteError], JoinError]) -> bool {
         Ok(Ok(())) => true,
         _ => false,
     }
+}
+
+@test
+fn failed_device_cannot_acknowledge_held_writes(tasks: Tasks) -> Result[(), ()] waits {
+    let stages: List[std.sim.fs.HoldStage] = [BeforeIssue, BeforeReply]
+    for stage in stages {
+        let mut plan = cut([])
+        let site = match stage {
+            BeforeIssue => 1u64,
+            BeforeReply => 2u64,
+        }
+        std.sim.world.script(mut plan, site, Eio)
+        std.sim.world.set_sync_dir_failure(mut plan, Some(ReadOnly))
+        let r = planned_rig(tasks, 4, take plan, std.sim.world.Latency(min: 0, mean: 0))
+        let held = hold(r, stage)
+        let w = write(tasks, r.d, Durable, 0, filled(512, 0xaa))
+        let release = result.unwrap(channel.receive(held))
+        let Error(Other(5)) = host.sync_dir(r.d) else {
+            fail("missing directory error")
+        }
+        result.unwrap(channel.send(release, ()))
+        let Ok(Error(WriteError(written: 0, error: Other(30)))) = task.join(take w) else {
+            fail("held write acknowledged after device failure")
+        }
+        let mut image = unmount(take r)
+        assert(std.sim.fs.remount(mut image) == Some(ReadOnly))
+        let mut plan = cut([ALL, 0u64])
+        std.sim.fs.crash(mut image, mut plan)
+        let mut torn: List[std.sim.world.Receipt] = []
+        std.sim.fs.torn_writes(image, mut torn)
+        let expected = match stage {
+            BeforeIssue => 0u64,
+            BeforeReply => 1u64,
+        }
+        assert(list.len(torn) == expected)
+    }
+    Ok(())
 }
 
 fn busy(r: Result[Result[(), WriteError], JoinError]) -> bool {

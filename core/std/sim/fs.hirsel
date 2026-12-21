@@ -2,6 +2,7 @@
 /// independently durable. Open handles belong to a single serving session.
 pub opaque type Fs: send {
     nodes: List[Inode],
+    failure: Option[sim.world.DeviceFailure],
     sequence: u64,
     next_file: u64,
     // Serves and crashes so far, and receipts a full tap refused.
@@ -115,6 +116,7 @@ pub fn new() -> Fs {
     list.push(mut nodes, inode(true))
     Fs(
         nodes: take nodes,
+        failure: None,
         sequence: 0,
         next_file: 1,
         mounts: 0,
@@ -127,6 +129,17 @@ pub fn new() -> Fs {
         stop: None,
         served: list.new(),
     )
+}
+
+/// A new serving session or power cut preserves the device failure.
+pub fn device_failure(fs: Fs) -> Option[sim.world.DeviceFailure] noalloc {
+    fs.failure
+}
+
+/// Recover an offline device and return the state cleared. Remounting
+/// does not acknowledge pending writes or make directory entries durable.
+pub fn remount(mut fs: Fs) -> Option[sim.world.DeviceFailure] noalloc {
+    replace(mut fs.failure, None)
 }
 
 /// Receipts a tapped server could not send: its tap was full or closed.
@@ -1062,6 +1075,9 @@ fn finish(mut fs: Fs, mut session: Session, mut s: Served[DirOp], take w: Issued
     let delivered = if refused {
         let _ = answer(mut s, take call, written_error(Closed))
         false
+    } else if let Some(error) = device_error(fs, true) {
+        let _ = answer(mut s, take call, written_error(error))
+        false
     } else {
         answer(mut s, take call, Done)
     }
@@ -1475,6 +1491,14 @@ fn sync_commits(mut plan: sim.world.Plan, fault: Option[sim.world.Fault]) -> boo
     }
 }
 
+fn device_error(fs: Fs, mutating: bool) -> Option[IoError] noalloc {
+    match fs.failure {
+        Some(Unavailable) => Some(Other(5)),
+        Some(ReadOnly) if mutating => Some(Other(30)),
+        _ => None,
+    }
+}
+
 fn request(
     mut fs: Fs,
     mut session: Session,
@@ -1491,7 +1515,20 @@ fn request(
     }
     let site = session.site
     session.site += 1
-    let fault: Option[sim.world.Fault] = match sim.world.take_fault(mut plan, site) {
+    let scripted = sim.world.take_fault(mut plan, site)
+    if let Some(error) = device_error(fs, op_in_scope(op, WriteOrBarrier)) {
+        let reply: DirReply = match op {
+            Write(..) | WriteAt(..) => written_error(error),
+            Close(file: id) => {
+                close(mut fs, mut session, id)
+                Failed(error)
+            },
+            _ => Failed(error),
+        }
+        let _ = answer(mut s, take c, reply)
+        return
+    }
+    let fault: Option[sim.world.Fault] = match scripted {
         Some(Rot) => {
             rot(mut fs, mut session, mut plan)
             None
@@ -1713,6 +1750,9 @@ fn request(
         },
         SyncDir(dir: dir) => {
             let advanced = sync_commits(mut plan, fault)
+            if io_fault(fault) {
+                fs.failure = sim.world.sync_dir_failure(plan)
+            }
             sync(
                 mut fs,
                 mut session,
@@ -1876,7 +1916,7 @@ fn run_mount(take job: Mount) -> Fs waits {
     take image
 }
 
-/// Mounts an image on a fresh Dir with no serving faults. `port_bytes` funds
+/// Attaches a fresh Dir without injecting new faults. `port_bytes` funds
 /// the port in the caller; `server_bytes` reserves the task's working budget.
 /// The task closes the mount at run quiescence and returns the image.
 pub fn mount(

@@ -161,3 +161,250 @@ fn durable_write_persists_its_range_and_required_file_length(tasks: Tasks) -> Re
     durable_range_cut(tasks, true, 0, b"new\x00end")
     Ok(())
 }
+
+type FaultMount: send {
+    port: Served[DirOp],
+    clock: Clock,
+    plan: std.sim.world.Plan,
+    tap: Sender[std.sim.world.Receipt],
+}
+
+fn serve_fault_mount(take m: FaultMount) -> std.sim.fs.Fs waits {
+    let FaultMount(port: take port, clock, plan: take p, tap: take tap) = take m
+    let mut plan = take p
+    let mut fs = std.sim.fs.new()
+    std.sim.fs.serve_tapped(mut fs, mut plan, clock, take port, take tap)
+    take fs
+}
+
+fn fault_mount(
+    tasks: Tasks,
+    clock: Clock,
+    take plan: std.sim.world.Plan,
+) -> (Dir, Task[std.sim.fs.Fs], Receiver[std.sim.world.Receipt]) {
+    let (d, port) = provide.dir(bytes 65536)
+    let (
+        tap,
+        events,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4)
+    let server = task.spawn(
+        tasks,
+        bytes 2097152,
+        FaultMount(port: take port, clock, plan: take plan, tap: take tap),
+        serve_fault_mount,
+    )
+    (d, take server, take events)
+}
+
+fn check_io_error[T](take reply: Result[T, IoError], code: u32) {
+    let Error(Other(actual)) = take reply else {
+        fail("missing device error")
+    }
+    assert(actual == code)
+}
+
+fn check_write_error(reply: Result[(), WriteError], code: u32) {
+    let Error(WriteError(written: 0, error: Other(actual))) = reply else {
+        fail("device acknowledged a refused write")
+    }
+    assert(actual == code)
+}
+
+fn device_cut(tasks: Tasks, mode: std.sim.world.DeviceFailure) waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut plan = std.sim.world.plan(51)
+    std.sim.world.set_sync_dir_failure(mut plan, Some(mode))
+    std.sim.world.script(mut plan, 10, Eio)
+    let (d, take server, take events) = fault_mount(tasks, clock, take plan)
+    let mut file = result.unwrap(host.open(d, "note", ReadWrite))
+    result.unwrap(host.write(mut file, b"saved"))
+    result.unwrap(host.sync(mut file))
+    let mut peer = result.unwrap(host.open(d, "peer", Durable))
+    result.unwrap(host.write(mut peer, b"other"))
+    result.unwrap(host.sync(mut peer))
+    result.unwrap(host.mkdir(d, "sub"))
+    let sub = result.unwrap(host.open_dir(d, "sub"))
+    result.unwrap(host.sync_dir(d))
+    let transient = result.unwrap(host.open(sub, "pending", CreateNew))
+    check_io_error(host.sync_dir(sub), 5)
+    let event = result.unwrap(channel.try_receive(events))
+    assert(event.site == 10 && event.op == "sync_dir" && event.path == "/sub")
+    let Some(Eio) = event.fault else {
+        fail("missing barrier fault")
+    }
+    let Barrier(false) = event.outcome else {
+        fail("failed barrier advanced")
+    }
+
+    let code = if mode == ReadOnly {
+        30u32
+    } else {
+        5u32
+    }
+    check_write_error(host.write(mut file, b"late"), code)
+    check_write_error(host.write_at(mut peer, 0, b"bad"), code)
+    check_io_error(host.zero_at(mut file, 0, 1), code)
+    check_io_error(host.sync(mut peer), code)
+    check_io_error(host.sync_dir(d), code)
+    check_io_error(host.open(d, "note", Write), code)
+    check_io_error(host.open(sub, "new", CreateNew), code)
+    check_io_error(host.mkdir(d, "blocked"), code)
+    check_io_error(host.rename(d, "peer", "renamed"), code)
+    check_io_error(host.remove(d, "note"), code)
+    let mut buf: Bytes = list.with_capacity(5)
+    if mode == ReadOnly {
+        assert(result.unwrap(host.read_at(mut file, 0, mut buf)) == 5 && buf == b"saved")
+        assert_file_bytes(d, b"saved")
+        result.unwrap(host.close(take file))
+        result.unwrap(host.close(take peer))
+        result.unwrap(host.close(take transient))
+    } else {
+        check_io_error(host.read_at(mut file, 0, mut buf), 5)
+        check_io_error(host.open(d, "note", Read), 5)
+        check_io_error(host.stat(d, "peer"), 5)
+        check_io_error(host.close(take file), 5)
+        check_io_error(host.close(take peer), 5)
+        check_io_error(host.close(take transient), 5)
+    }
+    let (other, second) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 8192, bytes 1048576)
+    let mut good = result.unwrap(host.open(other, "note", CreateNew))
+    result.unwrap(host.write(mut good, b"healthy"))
+    result.unwrap(host.sync(mut good))
+    result.unwrap(host.close(take good))
+    result.unwrap(host.sync_dir(other))
+    assert_file_bytes(other, b"healthy")
+    let image = result.unwrap(task.join(take server))
+    let healthy = result.unwrap(task.join(take second))
+    assert(std.sim.fs.device_failure(healthy) == None)
+    assert(
+        std.sim.fs.device_failure(image) == Some(mode) && std.sim.fs.receipts_dropped(image) == 0,
+    )
+    let (restart, restarted) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    check_io_error(host.open(restart, "note", ReadWrite), code)
+    let image = result.unwrap(std.sim.fs.power_cut(take restarted, cut_at(0)))
+    let (boot, booted) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    check_io_error(host.sync_dir(boot), code)
+    let mut image = result.unwrap(task.join(take booted))
+    assert(std.sim.fs.remount(mut image) == Some(mode))
+    assert(std.sim.fs.device_failure(image) == None)
+    let (fresh, recovered) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    let Error(Closed) = host.stat(d, "note") else {
+        fail("old mount revived")
+    }
+    let Error(NotFound) = host.stat(fresh, "sub/pending") else {
+        fail("failed sync persisted")
+    }
+    assert_file_bytes(fresh, b"saved")
+    let mut content: Bytes = []
+    result.unwrap(std.file.read(fresh, mut content, "peer"))
+    assert(content == b"other")
+    let mut repaired = result.unwrap(host.open(fresh, "note", ReadWrite))
+    result.unwrap(host.write_at(mut repaired, 0, b"fixed"))
+    result.unwrap(host.sync(mut repaired))
+    result.unwrap(host.close(take repaired))
+    result.unwrap(host.sync_dir(fresh))
+    let image = result.unwrap(std.sim.fs.power_cut(take recovered, cut_at(0)))
+    let (last, disk) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    assert_file_bytes(last, b"fixed")
+    let _ = result.unwrap(task.join(take disk))
+    drop(take hand)
+}
+
+@test
+fn read_only_device_requires_remount(tasks: Tasks) -> Result[(), ()] waits {
+    device_cut(tasks, ReadOnly)
+    Ok(())
+}
+
+@test
+fn unavailable_device_requires_remount(tasks: Tasks) -> Result[(), ()] waits {
+    device_cut(tasks, Unavailable)
+    Ok(())
+}
+
+fn uncertain_directory(tasks: Tasks, word: u64, persistent: bool) waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut plan = cut_at(word)
+    if persistent {
+        std.sim.world.set_sync_dir_failure(mut plan, Some(ReadOnly))
+    }
+    std.sim.world.script(mut plan, 1, Eio)
+    std.sim.world.script(mut plan, 3, SyncUnknown)
+    let (d, take server, take events) = fault_mount(tasks, clock, take plan)
+    let mut file = result.unwrap(host.open(d, "note", CreateNew))
+    check_io_error(host.sync(mut file), 5)
+    result.unwrap(host.sync(mut file))
+    check_io_error(host.sync_dir(d), 5)
+    let e = result.unwrap(channel.try_receive(events))
+    let Barrier(false) = e.outcome else {
+        fail("file EIO committed")
+    }
+    assert(e.op == "sync")
+    let next = result.unwrap(channel.try_receive(events))
+    let Some(SyncUnknown) = next.fault else {
+        fail("missing uncertain barrier")
+    }
+    let Barrier(advanced) = next.outcome else {
+        fail("missing barrier decision")
+    }
+    assert(advanced == (word != 0))
+    if persistent {
+        check_write_error(host.write(mut file, b"x"), 30)
+    } else {
+        result.unwrap(host.write(mut file, b"x"))
+    }
+    result.unwrap(host.close(take file))
+    let mut image = result.unwrap(std.sim.fs.power_cut(take server, cut_at(0)))
+    assert(
+        std.sim.fs.remount(mut image)
+            == if persistent {
+                Some(ReadOnly)
+            } else {
+                None
+            },
+    )
+    let (fresh, disk) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    if advanced {
+        assert_file_bytes(fresh, b"")
+    } else {
+        let Error(NotFound) = host.stat(fresh, "note") else {
+            fail("lost name recovered")
+        }
+    }
+    let _ = result.unwrap(task.join(take disk))
+    drop(take hand)
+}
+
+@test
+fn persistent_policy_preserves_uncertain_sync_decisions(tasks: Tasks) -> Result[(), ()] waits {
+    for word in [0u64, 0xffffffffffffffff] {
+        uncertain_directory(tasks, word, false)
+        uncertain_directory(tasks, word, true)
+    }
+    Ok(())
+}
+
+@test
+fn directory_eio_is_transient_by_default(tasks: Tasks) -> Result[(), ()] waits {
+    let (clock, take hand) = provide.clock(0, 0)
+    let mut plan = std.sim.world.plan(17)
+    std.sim.world.script(mut plan, 1, Eio)
+    let (d, take server, take events) = fault_mount(tasks, clock, take plan)
+    let mut f = result.unwrap(host.open(d, "note", CreateNew))
+    check_io_error(host.sync_dir(d), 5)
+    let event = result.unwrap(channel.try_receive(events))
+    let Barrier(false) = event.outcome else {
+        fail("unexpected sync_dir outcome")
+    }
+    result.unwrap(host.write(mut f, b"retry"))
+    result.unwrap(host.sync(mut f))
+    result.unwrap(host.close(take f))
+    result.unwrap(host.sync_dir(d))
+    let image = result.unwrap(std.sim.fs.power_cut(take server, cut_at(0)))
+    assert(std.sim.fs.device_failure(image) == None)
+    let (fresh, disk) = std.sim.fs.mount(tasks, clock, take image, 8192, bytes 1048576)
+    assert_file_bytes(fresh, b"retry")
+    let _ = result.unwrap(task.join(take disk))
+    drop(take hand)
+    Ok(())
+}
