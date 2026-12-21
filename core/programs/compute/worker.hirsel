@@ -1,7 +1,7 @@
 pub type Class: codec + send {
     shard: u64,
-    cost: resources.Vector,
-    warm_cost: resources.Vector,
+    cost: fleet_resources.vector.Vector,
+    warm_cost: fleet_resources.vector.Vector,
     window: u64
 }
 
@@ -35,7 +35,7 @@ pub type DeskOwner[H: key + shareable]: codec + key + send {
 
 pub type Config[H: key + shareable]: codec + send {
     host: H,
-    pool: resources.Vector,
+    pool: fleet_resources.vector.Vector,
     classes: List[Class],
     slot_classes: List[u64],
     owners: List[DeskOwner[H]],
@@ -93,7 +93,7 @@ pub type State[H: key + shareable, R: key + shareable]: codec {
     run: R,
     custody: Custody,
     serving: bool,
-    available: resources.Vector,
+    available: fleet_resources.vector.Vector,
     slots: List[Slot],
     owners: List[Owner[H]],
     windows: List[u64],
@@ -278,7 +278,9 @@ pub fn init[H: key + shareable, R: key + shareable](
         if profile.shard >= list.len(owners)
             || profile.cost.starts == 0
             || profile.warm_cost.starts != 0
-            || resources.capacity(profile.cost, profile.warm_cost) == 0 {
+            || profile.cost.metadata_bytes == 0
+            || profile.warm_cost.metadata_bytes >= profile.cost.metadata_bytes
+            || fleet_resources.vector.debit(profile.cost, profile.warm_cost) == None {
             fail("compute class needs a shard, positive start charge and a valid warm vector")
         }
         list.push(mut windows, 0)
@@ -331,7 +333,7 @@ pub fn occupied[H: key + shareable, R: key + shareable](s: State[H, R]) -> u64 n
 
 pub fn available[H: key + shareable, R: key + shareable](
     s: State[H, R],
-) -> resources.Vector noalloc {
+) -> fleet_resources.vector.Vector noalloc {
     s.available
 }
 
@@ -361,7 +363,11 @@ pub fn class_capacity[H: key + shareable, R: key + shareable](
             }
         }
     }
-    resources.stock_capacity(s.available, profile.cost, hold_cost(profile, true), warm, fresh)
+    let increment = hold_cost(profile, true)
+    let converted = order.min(warm, fleet_resources.vector.capacity(s.available, increment))
+    let used = option.unwrap(fleet_resources.vector.multiply(increment, converted))
+    let remaining = option.unwrap(fleet_resources.vector.debit(s.available, used))
+    converted + order.min(fresh, fleet_resources.vector.capacity(remaining, profile.cost))
 }
 
 fn session_of(attempt: protocol.Attempt) -> Session noalloc {
@@ -504,9 +510,9 @@ fn commit_assignment[H: key + shareable, R: key + shareable](
     }
 }
 
-fn hold_cost(profile: Class, warm: bool) -> resources.Vector noalloc {
+fn hold_cost(profile: Class, warm: bool) -> fleet_resources.vector.Vector noalloc {
     if warm {
-        resources.debit(profile.cost, profile.warm_cost)
+        option.unwrap(fleet_resources.vector.debit(profile.cost, profile.warm_cost))
     } else {
         profile.cost
     }
@@ -522,12 +528,14 @@ fn stage_stock[H: key + shareable, R: key + shareable](mut s: State[H, R], slot:
         }
         let cost = s.config.classes[s.config.slot_classes[slot]].warm_cost
         if warm {
-            if !s.serving || resources.capacity(s.available, cost) == 0 {
+            if !s.serving || fleet_resources.vector.debit(s.available, cost) == None {
                 return
             }
-            s.available = resources.debit(s.available, cost)
+            s.available = option.unwrap(fleet_resources.vector.debit(s.available, cost))
         } else {
-            s.available = resources.refund(s.available, cost)
+            s
+                .available = option
+                .unwrap(fleet_resources.vector.refund(s.config.pool, s.available, cost))
         }
         s.slots[slot].warm = warm
     }
@@ -553,7 +561,7 @@ fn mint[H: key + shareable, R: key + shareable](
     let cost = hold_cost(profile, warm)
     let generation = s.slots[slot].generation
     if s.windows[class_id] >= profile.window
-        || resources.capacity(s.available, cost) == 0
+        || fleet_resources.vector.debit(s.available, cost) == None
         || s.last_credit == 18446744073709551615
         || generation == 18446744073709551615 {
         return
@@ -570,7 +578,7 @@ fn mint[H: key + shareable, R: key + shareable](
     let owner = s.owners[profile.shard]
     let member: H = clone(owner.desk.member)
     let epoch = owner.epoch
-    s.available = resources.debit(s.available, cost)
+    s.available = option.unwrap(fleet_resources.vector.debit(s.available, cost))
     s.windows[class_id] += 1
     s.last_credit += 1
     s.slots[
@@ -626,7 +634,13 @@ fn release_offer[H: key + shareable, R: key + shareable](
     profile: Class,
 ) noalloc {
     s.slots[slot].phase = Free
-    s.available = resources.refund(s.available, hold_cost(profile, s.slots[slot].warm))
+    s
+        .available = option
+        .unwrap(fleet_resources.vector.refund(
+        s.config.pool,
+        s.available,
+        hold_cost(profile, s.slots[slot].warm),
+    ))
     s.windows[class_id] -= 1
 }
 
@@ -824,10 +838,16 @@ fn return_slot[H: key + shareable, R: key + shareable](
     let class_id = s.config.slot_classes[slot]
     let cost = s.config.classes[class_id].cost
     if let Starting = occ.phase {
-        s.available = resources.refund(s.available, cost)
+        s.available = option.unwrap(fleet_resources.vector.refund(s.config.pool, s.available, cost))
         s.windows[class_id] -= 1
     } else {
-        s.available = resources.refund(s.available, resources.occupied(cost))
+        s
+            .available = option
+            .unwrap(fleet_resources.vector.refund(
+            s.config.pool,
+            s.available,
+            fleet_resources.vector.occupied(cost),
+        ))
     }
     let principal = occ.attempt.principal
     let mut balance = option.unwrap(map.remove(mut s.escrows, principal))
@@ -1111,7 +1131,11 @@ pub fn step[H: key + shareable, R: key + shareable](
                 let mut occ = take found
                 if let Starting = occ.phase {
                     let class_id = s.config.slot_classes[slot]
-                    s.available.starts += s.config.classes[class_id].cost.starts
+                    let mut starts = fleet_resources.vector.zero()
+                    starts.starts = s.config.classes[class_id].cost.starts
+                    s
+                        .available = option
+                        .unwrap(fleet_resources.vector.refund(s.config.pool, s.available, starts))
                     s.windows[class_id] -= 1
                     occ.phase = if occ.retry == (Effectful : protocol.RetryClass) {
                         Inert
