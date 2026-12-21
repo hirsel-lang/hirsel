@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams and six Git identity variables. It has no network or program execution grant.
 
-## Compatibility matrix v33
+## Compatibility matrix v34
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -11,6 +11,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `init` | `-q`, `--quiet`, `--bare`, `-b NAME`, `--initial-branch=NAME`, `--object-format=sha1`, `--object-format=sha256`, optional directory | Fresh repositories only. Defaults to master. The report uses a relative path. |
 | `pack-objects` | `--stdout`, optional `--revs`, `-q` or `--quiet` | Writes a self-contained v2 pack. Input is UTF-8 full IDs with optional space-separated path hints, or positive revisions with `--revs`. History traversal refuses shallow repositories and skips gitlinks. Expanded object bodies and output are each limited to 128 MiB. |
 | `fetch` | `-q` or `--quiet`, `--no-tags --no-write-fetch-head DIRECTORY SRC:DST` | One explicit full branch or tag on each side. Reads a local directory inside the original grant and updates a bare repository. Requires basic configuration, full history, matching object formats and the `pack-objects` limits. Refuses branch rewinds and tag replacement. A rejected update can leave an unreferenced pack. |
+| `clone` | `-q` or `--quiet`, `--bare [--no-local] DIRECTORY DESTINATION` | Copies direct local branches and tags into a new child directory using one independent pack. Requires basic configuration, full history, symbolic branch HEAD and a source path safe for an unquoted relative origin URL. Publishes by directory rename. |
 | `hash-object` | `--stdin` or one file, `--no-filters`, `-t`, `-w` | Raw bytes. Only blobs can be written. |
 | `rev-parse` | `--show-object-format`, one expression or `--verify [-q\|--quiet] [--default REV] [--end-of-options] [REV]` | Full IDs, unique abbreviations, refs, ancestry, `^{}`, `^{object}`, `^{tag}`, `^{commit}`, `^{tree}`, `^{blob}`, tree or commit followed by a colon and path, `:path` and `:stage:path`. Quiet verification returns status 1 for an invalid revision. Explicit type errors remain visible. |
 | `rev-list` | `--first-parent [--count] [--max-count=N] REV` or `--count REV` | The second form counts all reachable commits once. One starting commit. Traversal stops at shallow roots, including when a parent object is available locally. |
