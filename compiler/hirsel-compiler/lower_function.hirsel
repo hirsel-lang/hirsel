@@ -23,6 +23,8 @@ pub type Program {
     header_counts: List[u64],
     positions: List[u64],
     captured: List[bool],
+    // Every handle construction whose result is a Held box, in expression order.
+    held_takes: List[u32],
     need: List[u8],
     unwind: bool,
     connections: Connections,
@@ -42,6 +44,8 @@ pub type Program {
     static_shift: u64,
     component_headers: Option[u64],
     probe_keys: Map[u64, Inline[u32, 8]],
+    // The dispatch targets of each callable type, keyed with whether literals qualify.
+    callables: Map[u64, List[u64]],
     admission: Result[(), String]
 }
 
@@ -53,6 +57,7 @@ fn blank() -> Program {
         header_counts: ir.empty_list(),
         positions: ir.empty_list(),
         captured: ir.empty_list(),
+        held_takes: ir.empty_list(),
         need: ir.empty_list(),
         unwind: false,
         connections: NoConnections,
@@ -72,6 +77,7 @@ fn blank() -> Program {
         static_shift: 0,
         component_headers: None,
         probe_keys: map.new(),
+        callables: map.new(),
         admission: Ok(()),
     )
 }
@@ -198,9 +204,9 @@ fn lowered(
         l.model_engine = model_engine(m, index)
     }
     let built = build(m, c, index, whole, mut l)
-    let assembled = assemble(take l, mut p)
+    let body = assembled(take l, mut p, !whole)
     built?
-    match take assembled {
+    match take body {
         Error(why) => {
             let name = if index < list.len(m.functions) {
                 check.token_text(m, m.functions[index].name)
@@ -938,6 +944,7 @@ type Probe: codec {
 
 pub opaque type Probes: codec {
     context: Option[(bool, Inline[u32, 8])],
+    modes: (List[bool], Option[u32]),
     state: u64,
     static_shift: u64,
     counts: List[u64],
@@ -949,6 +956,7 @@ pub opaque type Probes: codec {
 pub fn probes() -> Probes {
     Probes(
         context: None,
+        modes: (ir.empty_list(), None),
         state: native.STATE,
         static_shift: 0,
         counts: ir.empty_list(),
@@ -960,6 +968,27 @@ pub fn probes() -> Probes {
 
 pub fn probe_work(rows: Probes) -> (u64, u64) {
     (rows.lowered, rows.reused)
+}
+
+// The whole-program lowering modes a probe reads beyond its own body and the
+// resolved headers. Finalizer helpers are discarded with each probe.
+fn probe_modes(p: Program) -> (List[bool], Option[u32]) {
+    let mut flags: List[
+        bool,
+    ] = [
+        p.unwind,
+        p.connections == HostedConnections,
+        p.connections == LocalConnections,
+        p.network_run,
+        p.tasks,
+        p.mixed_dir,
+        p.served_dir,
+        p.task_clock,
+        p.task_random,
+        p.has_isolate,
+    ]
+    ir.extend(mut flags, p.verifier_units)
+    (take flags, p.clock_root)
 }
 
 fn observe(
@@ -1018,6 +1047,11 @@ fn root_program(c: check.Checked, static_shift: u64) -> Program {
     p.static_shift = static_shift
     p.network_run = scoped_root(c)
     p.tasks = p.network_run || task_root(c)
+    for i in 0u64 .. list.len(c.kind) {
+        if c.kind[i] == check.HANDLE_TAKE && types.is_held(c.types[i]) {
+            ir.push(mut p.held_takes, ir.narrow(i))
+        }
+    }
     take p
 }
 
@@ -1118,13 +1152,13 @@ pub fn plan_bodies(
     if let Error(_) = view p.admission {
         return take p
     }
-    // Finalizers can read bodies outside the resolved function. Bound retained
-    // observations to the initial queue even if recursion keeps adding work.
-    let limit = if context != None && (!p.unwind || release) {
+    // Bound retained observations to the initial queue even if recursion keeps adding work.
+    let limit = if context != None {
         list.len(queue)
     } else {
         0u64
     }
+    let modes = probe_modes(p)
     if limit > 0 {
         // Release keys also bind finalizers. A probe only schedules
         // cleanup helpers and never lowers a finalizer itself.
@@ -1133,12 +1167,14 @@ pub fn plan_bodies(
         } else {
             context
         }
+        current.modes = clone(modes)
         current.state = state
         current.static_shift = static_shift
         current.counts = ir.dup(p.header_counts)
     }
     let mut same = limit > 0
         && previous.context == current.context
+        && previous.modes == modes
         && previous.state == state
         && previous.static_shift == static_shift
         && previous.counts == p.header_counts
@@ -1362,6 +1398,12 @@ fn expr(
 }
 
 fn assemble(take l: Lower, mut p: Program) -> Result[ir.Body, String] {
+    assembled(take l, mut p, true)
+}
+
+// A planning probe reads only constants and direct callees, which forwarding
+// leaves alone, and is then discarded.
+fn assembled(take l: Lower, mut p: Program, forward: bool) -> Result[ir.Body, String] {
     let mut b = ir.empty()
     b.values = l.values
     for i in 0u64 .. list.len(l.drafts) {
@@ -1410,7 +1452,9 @@ fn assemble(take l: Lower, mut p: Program) -> Result[ir.Body, String] {
     b.addresses = take addresses
     b.steps = take steps
     b.spelling = take spelling
-    forward_destinations(mut b, out) ?=> ir.diagnostic
+    if forward {
+        forward_destinations(mut b, out) ?=> ir.diagnostic
+    }
     Ok(b)
 }
 
