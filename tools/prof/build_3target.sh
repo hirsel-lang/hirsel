@@ -36,7 +36,7 @@ for target in "${targets[@]}"; do
         llvm-objcopy-21 --keep-global-symbol=hirsel_core_prof_main "$work/supervisor.o"
         if [[ $target == linux-arm64 ]]; then
             "${rt[@]}" "$launcher/native" "$launcher/linux" "$launcher/archive.hirsel" "$launcher/arm64.hirsel" \
-                runtime/kit/prepared_arm64/{host,linux}.hirsel >"$work/host.o"
+                tools/self-hosting/prepared_host{,_linux,_arm64,_linux_arm64}.hirsel runtime/kit/prepared_arm64/{host,linux}.hirsel >"$work/host.o"
             sed -n '/^.globl hirsel_sigreturn/,/^.macro slot/{/^.macro slot/!p;}' \
                 runtime/kit/prepared_entry_arm64_linux.s | aarch64-linux-gnu-as -o "$work/sys.o"
             cc=(aarch64-linux-gnu-gcc -Wl,-Ttext-segment=0x800000 "$work/host.o" "$work/sys.o")
