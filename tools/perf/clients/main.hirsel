@@ -10,9 +10,11 @@
 //   hirsel build . --release --entry local/perf_clients@1/main/main --grant Args --grant Stdout \
 //       --grant Tasks --grant Clock --grant 'Exec=clients.policy sh' --dir /tmp/hirsel-perf-clients \
 //       -o clients-qualify
-//   ./clients-qualify '--hirsel-exec=clients.policy sh' HIRSEL CACHE_DIR LINKED_FIXTURE [PREFIX]
-// LINKED_FIXTURE is tools/perf/clients/fixture inside a linked checkout. Evidence and
-// summary.txt land in out/ below the work directory.
+//   ./clients-qualify '--hirsel-exec=clients.policy sh' HIRSEL CACHE_DIR LINKED_FIXTURE [PREFIX [LANDER]]
+// LINKED_FIXTURE is tools/perf/clients/fixture inside a linked checkout. LANDER is the landing
+// script the mixed landers run; they and the refreshers use a scratch origin and checkouts in
+// mix/, and only their own commands can find git. Evidence and summary.txt land in out/ below
+// the work directory.
 
 const SH: String = "sh"
 
@@ -64,7 +66,8 @@ type Run {
     work: Dir,
     hirsel: String,
     cache: String,
-    linked: String
+    linked: String,
+    lander: String
 }
 
 /// One shell session: each line is written at t0 plus its offset; the answers carry their
@@ -256,45 +259,73 @@ fn measure(r: Run, c: suites.clients.Cell) -> Result[suites.clients.Summary, Str
     }
     write(r.work, "out/\(s)/probe", said)?
     let p = suites.clients.probe(said)?
-    let mut script: List[(u64, String)] = [(0u64, string.from("W=$PWD\n"))]
+    let mut asks: List[Ask] = list.new()
     for i in 0u64 .. c.width {
         let offset = if c.arrival == "steady" {
             i * suites.clients.STEADY_NS
         } else {
             0u64
         }
-        list.push(mut script, (offset, client_line(r, c, s, i)))
+        list.push(mut asks, Ask(offset: offset, i: i, line: client_line(r, c, s, i)))
     }
-    let last = if c.arrival == "steady" {
-        (c.width - 1u64) * suites.clients.STEADY_NS
-    } else {
-        0u64
+    let replies = offer(r, c.id, s, asks)?
+    write(
+        r
+            .work, "out/\(s)/cell", "id=\(c.id)\ncmd=\(c.cmd)\ncache=\(c.cache)\nkind=\(c.kind)\narrival=\(c.arrival)\nwidth=\(c.width)\nsteady_ns=\(suites.clients.STEADY_NS)\n",
+    )?
+    suites.clients.summarize(c, p, replies)
+}
+
+type Ask: key {
+    offset: u64,
+    i: u64,
+    line: String
+}
+
+/// Sends every request at its offset, waits for all of them and records the evidence.
+fn offer(
+    r: Run,
+    id: String,
+    s: String,
+    asks: List[Ask],
+) -> Result[List[suites.clients.Reply], String] waits {
+    let mut order: List[(u64, u64)] = list.new()
+    for a in asks {
+        list.push(mut order, (a.offset, a.i))
     }
+    list.sort_ordered(mut order)
+    let mut script: List[(u64, String)] = [(0u64, string.from("export W=$PWD\n"))]
+    let mut at: List[u64] = list.new()
+    for _ in asks {
+        list.push(mut at, 0u64)
+    }
+    let mut last = 0u64
+    for (offset, i) in order {
+        at[i] = list.len(script)
+        list.push(mut script, (offset, clone(asks[i].line)))
+        last = offset
+    }
+    let stats = "HIRSEL_CACHE_DIR='\(r.cache)' '\(r.hirsel)' cache stats --json"
     list.push(mut script, (last, "wait; \(stats) > \"$W/out/\(s)/stats.after\" 2>/dev/null\n"))
     let (t0, sent, got) = session(r, script)?
     let mut replies: List[suites.clients.Reply] = list.new()
     let mut table = string.new()
-    for (text, at) in got {
+    for (text, done) in got {
         let w = match string.split_once(text, " ") {
             Some((i, rc)) => (string.from(i), string.from(rc)),
-            None => return Error("\(c.id): unreadable answer \(text)"),
+            None => return Error("\(id): unreadable answer \(text)"),
         }
         let (Ok(i), Ok(rc)) = (int.parse_uint(w.0, 10), int.parse_uint(w.1, 10)) else {
-            return Error("\(c.id): unreadable answer \(text)")
+            return Error("\(id): unreadable answer \(text)")
         }
-        if i >= c.width {
-            return Error("\(c.id): answer for unknown request \(i)")
-        }
-        let due = if c.arrival == "steady" {
-            t0 + i * suites.clients.STEADY_NS
-        } else {
-            t0
+        if i >= list.len(asks) {
+            return Error("\(id): answer for unknown request \(i)")
         }
         let k = suites.clients.Client(
             i: i,
-            due_ns: due,
-            sent_ns: sent[i + 1u64],
-            done_ns: at,
+            due_ns: t0 + asks[i].offset,
+            sent_ns: sent[at[i]],
+            done_ns: done,
             rc: rc,
         )
         string.push(mut table, suites.clients.client_line(k))
@@ -308,11 +339,161 @@ fn measure(r: Run, c: suites.clients.Cell) -> Result[suites.clients.Summary, Str
         )
     }
     write(r.work, "out/\(s)/clients.tsv", table)?
-    write(
-        r
-            .work, "out/\(s)/cell", "id=\(c.id)\ncmd=\(c.cmd)\ncache=\(c.cache)\nkind=\(c.kind)\narrival=\(c.arrival)\nwidth=\(c.width)\nsteady_ns=\(suites.clients.STEADY_NS)\n",
+    Ok(take replies)
+}
+
+const HEAVY_FNS: u64 = 4000
+
+const HEAVY_DATA: String =
+    "pkg_v1.Package(\n    name: \"local/perf_clients_heavy\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")],\n    dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))],\n    program: Some(Program(module: Some(\"main\"))),\n)\n"
+
+/// A program whose every function is new to the cache.
+fn heavy(salt: u64) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. HEAVY_FNS {
+        string.push(
+            mut out, "fn f\(i)(x: u64) -> u64 {\n    let mut a = x ^ \(salt + i)u64\n    for k in 0u64 .. 3u64 {\n        a = (a ^ (a << 13)) ^ (k + \(i)u64)\n        if a % 7u64 == \(i % 7u64)u64 {\n            a = a ^ (a >> 9)\n        }\n    }\n    a\n}\n\n",
+        )
+    }
+    string.push(
+        mut out,
+        "pub fn main(out: Stdout) -> Result[(), Exit] waits {\n    let mut a = 1u64\n",
+    )
+    for i in 0u64 .. HEAVY_FNS {
+        string.push(mut out, "    a = f\(i)(a)\n")
+    }
+    string.push(mut out, "    let _ = stdout.write(out, \"\\(a)\\n\")\n    Ok(())\n}\n")
+    out
+}
+
+/// Stages the inputs one part needs; `i` numbers clients within the part.
+fn stage_part(r: Run, part: suites.clients.Part) -> Result[(), String] waits {
+    let bb = "/usr/bin/busybox"
+    let git = "/usr/bin/git"
+    let base = host.mono_ns(r.clock)
+    let mut script: List[(u64, String)] = [(0u64, "W=$PWD; cd mix || exit 1\n")]
+    if part.role == "land" || part.role == "refresh" {
+        if part.role == "refresh" {
+            list.push(
+                mut script,
+                (
+                    0u64, "\(bb) cp -r \"$W/plain\" seed && { \(git) init -q -b main seed; \(git) -C seed config user.name bench; \(git) -C seed config user.email bench@localhost; \(git) -C seed add -A; \(git) -C seed commit -q -m seed; \(git) clone -q --bare seed origin.git; \(git) clone -q --bare seed common.git; \(git) -C common.git config user.name bench; \(git) -C common.git config user.email bench@localhost; \(git) -C common.git remote set-url origin \"$W/mix/origin.git\"; } >/dev/null 2>&1\n",
+                ),
+            )
+        }
+        for i in 0u64 .. part.count {
+            let d = "\(part.role)/\(i)"
+            let commit = if part.role == "land" {
+                "echo \(i) > \(d)/note-\(i); \(git) -C \(d) add -A; \(git) -C \(d) commit -q -m note-\(i); "
+            } else {
+                string.new()
+            }
+            list.push(
+                mut script,
+                (
+                    0u64, "{ \(git) -C common.git worktree add -q -b \(part.role)-\(i) \"$W/mix/\(d)\" main; \(commit)} >/dev/null 2>&1\n",
+                ),
+            )
+        }
+    } else {
+        for i in 0u64 .. part.count {
+            let d = "\(part.role)/\(i)"
+            let fill = if part.role == "heavy" {
+                "\(bb) sed s/perf_clients_fixture/perf_clients_heavy/ \"$W/plain/hirsel.lock\" > \(d)/hirsel.lock"
+            } else {
+                "\(bb) cp -r \"$W/plain/.\" \(d)/"
+            }
+            list.push(mut script, (0u64, "\(bb) mkdir -p \(d); \(fill)\n"))
+        }
+    }
+    let _ = session(r, script)?
+    for i in 0u64 .. part.count {
+        let d = "mix/\(part.role)/\(i)"
+        if part.role == "heavy" {
+            write(r.work, "\(d)/hirsel.hdata", HEAVY_DATA)?
+            write(r.work, "\(d)/main.hirsel", heavy(base + i / 2u64 * HEAVY_FNS))?
+        } else if part.role == "save" {
+            write(r.work, "\(d)/next", salted(base + i))?
+        } else if part.role == "fleet" {
+            write(r.work, "\(d)/leaf.hirsel", salted(base))?
+        }
+    }
+    Ok(())
+}
+
+fn part_command(r: Run, role: String) -> String {
+    let test = "'\(r.hirsel)' test . --all --exact \(TEST) --json"
+    if role == "save" {
+        "/usr/bin/busybox mv next leaf.hirsel && \(test)"
+    } else if role == "heavy" {
+        "'\(r.hirsel)' build . --release --grant Stdout -o heavy.bin --json"
+    } else if role == "refresh" {
+        "/usr/bin/git fetch -q --no-write-fetch-head --no-tags --no-auto-maintenance --refmap= origin +refs/heads/main:refs/bench/${PWD##*/} && /usr/bin/git merge -q --ff-only refs/bench/${PWD##*/} && \(test)"
+    } else if role == "land" {
+        "PATH=/usr/bin:/bin '\(r.lander)' main"
+    } else {
+        test
+    }
+}
+
+fn measure_mix(
+    r: Run,
+    m: suites.clients.Mix,
+) -> Result[List[suites.clients.PartSummary], String] waits {
+    let s = slug(m.id)
+    if let Error(_) = std.dir.create_dir_all(r.work, "out/\(s)") {
+        return Error("cannot create out/\(s)")
+    }
+    let _ = session(
+        r,
+        [(0u64, string.from("/usr/bin/busybox rm -rf mix; /usr/bin/busybox mkdir -p mix\n"))],
     )?
-    suites.clients.summarize(c, p, replies)
+    let mut asks: List[Ask] = list.new()
+    let mut shape = "id=\(m.id)\n"
+    let mut from = 0u64
+    for part in m.parts {
+        if part.role == "land" && string.is_empty(r.lander) {
+            return Error("\(m.id): needs a landing script")
+        }
+        stage_part(r, part)?
+        string.push(
+            mut shape, "\(part.role)=\(part.count)/\(part.burst)/\(part.spacing_ns)/\(part.needed)\n",
+        )
+        for k in 0u64 .. part.count {
+            let i = from + k
+            // The role's script comes from a file so its shell quoting stays its own.
+            write(r.work, "mix/run-\(i)", "\(part_command(r, part.role))\n")?
+            list.push(
+                mut asks,
+                Ask(
+                    offset: k / part.burst * part.spacing_ns,
+                    i: i,
+                    line: "( cd \"$W/mix/\(part.role)/\(k)\" && HIRSEL_CACHE_DIR='\(r.cache)' HIRSEL_MAX_JOBS=2 \(TIME) -o \"$W/out/\(s)/\(i).time\" /usr/bin/busybox sh \"$W/mix/run-\(i)\" > \"$W/out/\(s)/\(i).json\" 2> \"$W/out/\(s)/\(i).err\"; echo \"\(i) $?\" ) &\n",
+                ),
+            )
+        }
+        from += part.count
+    }
+    let setup: List[
+        (u64, String),
+    ] = [
+        (0u64, string.from("W=$PWD\n")),
+        (0u64, probe_line("$W/mix")),
+        (
+            0u64, "( cd \"$W/plain\" && HIRSEL_CACHE_DIR='\(r.cache)' HIRSEL_MAX_JOBS=2 '\(r.hirsel)' test . --all --exact \(TEST) > /dev/null 2>&1 )\n",
+        ),
+    ]
+    let (_, _, answers) = session(r, setup)?
+    let mut said = string.new()
+    for (text, _) in answers {
+        string.push(mut said, text)
+        string.push(mut said, "\n")
+    }
+    write(r.work, "out/\(s)/probe", said)?
+    write(r.work, "out/\(s)/cell", shape)?
+    let p = suites.clients.probe(said)?
+    let replies = offer(r, m.id, s, asks)?
+    suites.clients.summarize_mix(m, p, replies)
 }
 
 fn words(argv: Args) -> List[String] {
@@ -335,14 +516,14 @@ pub fn main(
     x: Exec,
 ) -> Result[(), Exit] waits {
     let w = words(argv)
-    if list.len(w) < 3u64 || list.len(w) > 4u64 {
+    if list.len(w) < 3u64 || list.len(w) > 5u64 {
         let _ = stdout.write_line(
             out,
-            "usage: clients-qualify HIRSEL CACHE_DIR LINKED_FIXTURE [PREFIX]",
+            "usage: clients-qualify HIRSEL CACHE_DIR LINKED_FIXTURE [PREFIX [LANDER]]",
         )
         return Error(Exit(status: 64u8))
     }
-    let prefix = if list.len(w) == 4u64 {
+    let prefix = if list.len(w) >= 4u64 {
         clone(w[3u64])
     } else {
         string.new()
@@ -355,6 +536,11 @@ pub fn main(
         hirsel: clone(w[0u64]),
         cache: clone(w[1u64]),
         linked: clone(w[2u64]),
+        lander: if list.len(w) == 5u64 {
+            clone(w[4u64])
+        } else {
+            string.new()
+        },
     )
     if let Error(_) = std.dir.create_dir_all(work, "out") {
         let _ = stdout.write_line(out, "cannot create out")
@@ -373,15 +559,38 @@ pub fn main(
     }
     let mut summary = string.new()
     let mut refused = 0u64
+    let mut ids: List[(String, Option[suites.clients.Cell])] = list.new()
     for c in suites.clients.cells() {
-        if !string.starts_with(c.id, prefix) {
+        list.push(mut ids, (clone(c.id), Some(clone(c))))
+    }
+    for m in suites.clients.mixes() {
+        list.push(mut ids, (clone(m.id), None))
+    }
+    for (id, cell) in ids {
+        if !string.starts_with(id, prefix) {
             continue
         }
-        let text = match measure(r, c) {
-            Ok(s) => suites.clients.line(s),
+        let measured = match cell {
+            Some(c) => match measure(r, c) {
+                Ok(s) => Ok(suites.clients.line(s)),
+                Error(why) => Error(why),
+            },
+            None => match measure_mix(r, option.unwrap(suites.clients.mix_of(id))) {
+                Ok(parts) => {
+                    let mut text = string.new()
+                    for s in parts {
+                        string.push(mut text, suites.clients.part_line(id, s))
+                    }
+                    Ok(take text)
+                },
+                Error(why) => Error(why),
+            },
+        }
+        let text = match take measured {
+            Ok(take t) => take t,
             Error(why) => {
                 refused += 1u64
-                "\(c.id) refused: \(why)\n"
+                "\(id) refused: \(why)\n"
             },
         }
         let _ = stdout.write(out, text)

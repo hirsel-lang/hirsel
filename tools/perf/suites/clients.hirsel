@@ -87,6 +87,57 @@ pub fn cells() -> List[Cell] {
     out
 }
 
+/// The clients of one kind in a mixed cell. They arrive `burst` at a time, `spacing_ns` apart;
+/// `needed` executions answer them all and any further one repeats finished or running work.
+pub type Part: key {
+    role: String,
+    count: u64,
+    burst: u64,
+    spacing_ns: u64,
+    needed: u64
+}
+
+/// Different kinds of client competing for one host and cache. Requests are numbered through
+/// the parts in order and the first part is the interactive one.
+pub type Mix: key {
+    id: String,
+    parts: List[Part]
+}
+
+/// `save` writes a distinct edit and tests it. `heavy` is a release build of new sources, every
+/// one asked for by two clients. `refresh` fast-forwards a linked checkout and repeats a test
+/// whose inputs did not change. `fleet` asks for one never-seen key from every client. `land`
+/// lands a commit of its own through the landing script.
+/// A heavy burst asks for 12 new images at 2 jobs each, which fills a 24-thread host.
+pub fn mixes() -> List[Mix] {
+    [
+        Mix(
+            id: "clients/mixed/heavy-interactive",
+            parts: [
+                Part(role: "save", count: 120, burst: 1, spacing_ns: 50000000, needed: 120),
+                Part(role: "heavy", count: 144, burst: 24, spacing_ns: 1000000000, needed: 72),
+            ],
+        ),
+        Mix(
+            id: "clients/mixed/refresh-fleet-landers",
+            parts: [
+                Part(role: "refresh", count: 60, burst: 1, spacing_ns: 10000000, needed: 0),
+                Part(role: "fleet", count: 30, burst: 30, spacing_ns: 0, needed: 1),
+                Part(role: "land", count: 12, burst: 12, spacing_ns: 0, needed: 0),
+            ],
+        ),
+    ]
+}
+
+pub fn mix_of(id: String) -> Option[Mix] {
+    for m in mixes() {
+        if m.id == id {
+            return Some(clone(m))
+        }
+    }
+    None
+}
+
 pub fn rows() -> List[model.catalog.Row] {
     let mut specs: List[table.Spec] = list.new()
     for c in cells() {
@@ -110,32 +161,27 @@ pub fn rows() -> List[model.catalog.Row] {
             ),
         )
     }
-    for (
-        id,
-        why,
-    ) in [
-        (
-            "clients/mixed/heavy-interactive",
-            "competing heavy builds with interactive saves have no producer yet",
-        ),
-        (
-            "clients/mixed/refresh-fleet-landers",
-            "hot refresh, cold fleet and simultaneous landers have no producer yet",
-        ),
-    ] {
-        list.push(
-            mut specs,
-            table.spec(id, "i9", list.new(), 600u64, [runners.decl.wall_ns("p95_ns")]),
-        )
+    for m in mixes() {
+        let mut metrics: List[
+            model.wire.MetricDecl,
+        ] = [
+            runners.decl.wall_ns("p50_ns"),
+            runners.decl.wall_ns("p95_ns"),
+            runners.decl.wall_ns("p99_ns"),
+            runners.decl.wall_ns("wait_ns"),
+            runners.decl.wall_ns("cpu_ns"),
+            runners.decl.tally("duplicates"),
+            runners.decl.tally("errors"),
+        ]
+        for i in 1u64 .. list.len(m.parts) {
+            list.push(mut metrics, runners.decl.wall_ns("\(m.parts[i].role)_p95_ns"))
+        }
+        list.push(mut specs, table.spec(m.id, "i9", list.new(), 600u64, take metrics))
     }
     let mut out: List[model.catalog.Row] = list.new()
     for r in table.rows(ROUTE, Nightly, "verification", specs) {
         let mut row = clone(r)
-        row.disposition = if string.starts_with(row.id, "clients/mixed/") {
-            Disabled(string.from("no producer yet"))
-        } else {
-            ReceiptOnly
-        }
+        row.disposition = ReceiptOnly
         list.push(mut out, take row)
     }
     out
@@ -656,4 +702,170 @@ pub fn line(s: Summary) -> String {
         None => string.new(),
     }
     "\(s.id) offered=\(s.offered) errors=\(s.failed) hits=\(s.hits) misses=\(s.misses) forced=\(s.forced) ran=\(s.ran) p50_ms=\(ms(s.p50_ns)) p95_ms=\(ms(s.p95_ns)) p99_ms=\(ms(s.p99_ns)) max_ms=\(ms(s.max_ns)) submit_lag_ms=\(ms(s.lag_ns)) inflight=\(s.inflight) cpu_ms=\(s.cpu_ms) major_faults=\(s.major) minor_faults=\(s.minor) peak_rss_kb=\(s.rss_kb) switches=\(s.switches) avoided=\(s.avoided) executed=\(s.executed) target=\(met) incomplete=\(missing)\(first)\n"
+}
+
+/// One part of a mixed cell. Latency runs from the intended submission. `wait_ms` is the part
+/// of it no thread of the client spent computing, a floor when a client computes in parallel.
+pub type PartSummary: key {
+    role: String,
+    offered: u64,
+    failed: u64,
+    p50_ns: u64,
+    p95_ns: u64,
+    p99_ns: u64,
+    max_ns: u64,
+    wait_ms: u64,
+    cpu_ms: u64,
+    executed: u64,
+    duplicates: u64,
+    first_failure: Option[String]
+}
+
+fn build_verdict(doc: std.json.Json) -> Verdict {
+    let Some(r) = std.json.field(doc, "result") else {
+        return failed("build without result")
+    }
+    let Some(n) = std.json.field(r, "native") else {
+        return failed("build without an image")
+    }
+    match bool_at(n, "artifact_hit") {
+        Some(true) => Verdict(outcome: Hit, avoided: 1u64, executed: 0u64),
+        Some(false) => Verdict(outcome: Miss, avoided: 0u64, executed: 1u64),
+        None => failed("build without an image"),
+    }
+}
+
+fn part_verdict(role: String, rc: u64, answer: String) -> Verdict {
+    if rc != 0u64 {
+        return failed("exit \(rc)")
+    }
+    if role == "land" {
+        return if string.contains(answer, "land-main: landed ") {
+            Verdict(outcome: Ran, avoided: 0u64, executed: 0u64)
+        } else {
+            failed("nothing landed")
+        }
+    }
+    region r {
+        match std.json.parse(r, string.trim(answer)) {
+            Ok(doc) => if u64_at(doc, "exit") != Some(0u64) {
+                failed("answer exit is not 0")
+            } else if role == "heavy" {
+                build_verdict(doc)
+            } else {
+                // A cached verdict for a distinct edit answers the source before the save.
+                test_verdict(doc, role == "save")
+            },
+            Error(_) => failed("answer is not JSON"),
+        }
+    }
+}
+
+/// Verifies a mixed cell's evidence and summarizes each part.
+pub fn summarize_mix(m: Mix, p: Probe, replies: List[Reply]) -> Result[List[PartSummary], String] {
+    if p.git || p.vcs {
+        return Error("\(m.id): a plain client sees git or VCS metadata")
+    }
+    let mut total = 0u64
+    for part in m.parts {
+        total += part.count
+    }
+    if list.len(replies) != total {
+        return Error("\(m.id): \(list.len(replies)) of \(total) offered requests answered")
+    }
+    let mut seen: List[bool] = list.new()
+    for _ in 0u64 .. total {
+        list.push(mut seen, false)
+    }
+    for r in replies {
+        let k = r.client
+        if k.i >= total || seen[k.i] {
+            return Error("\(m.id): request \(k.i) is unknown or answered twice")
+        }
+        seen[k.i] = true
+        if k.sent_ns < k.due_ns || k.done_ns < k.sent_ns {
+            return Error("\(m.id): request \(k.i) has unordered times")
+        }
+    }
+    let mut out: List[PartSummary] = list.new()
+    let mut from = 0u64
+    for part in m.parts {
+        let mut s = PartSummary(
+            role: clone(part.role),
+            offered: part.count,
+            failed: 0u64,
+            p50_ns: 0u64,
+            p95_ns: 0u64,
+            p99_ns: 0u64,
+            max_ns: 0u64,
+            wait_ms: 0u64,
+            cpu_ms: 0u64,
+            executed: 0u64,
+            duplicates: 0u64,
+            first_failure: None,
+        )
+        let mut latency: List[u64] = list.new()
+        for r in replies {
+            let k = r.client
+            if k.i < from || k.i >= from + part.count {
+                continue
+            }
+            let ns = k.done_ns - k.due_ns
+            list.push(mut latency, ns)
+            let u = usage(r.usage) ?=> |why| "\(m.id): request \(k.i) usage: \(why)"
+            s.cpu_ms += u.cpu_ms
+            s.wait_ms += int.saturating_sub(ns / 1000000u64, u.cpu_ms)
+            let v = part_verdict(part.role, k.rc, r.answer)
+            s.executed += v.executed
+            if let Failed(why) = v.outcome {
+                s.failed += 1u64
+                if s.first_failure == None {
+                    s.first_failure = Some("request \(k.i): \(why)")
+                }
+            }
+        }
+        s.p50_ns = percentile(latency, 50u64)
+        s.p95_ns = percentile(latency, 95u64)
+        s.p99_ns = percentile(latency, 99u64)
+        s.max_ns = percentile(latency, 100u64)
+        s.duplicates = int.saturating_sub(s.executed, part.needed)
+        list.push(mut out, take s)
+        from += part.count
+    }
+    Ok(out)
+}
+
+/// The row's metrics: tails, wait and compute of the interactive part, the other parts' p95,
+/// and duplicates and errors over all of them.
+pub fn mix_metrics(parts: List[PartSummary]) -> List[model.wire.Metric] {
+    let first = parts[0u64]
+    let mut duplicates = 0u64
+    let mut errors = 0u64
+    for s in parts {
+        duplicates += s.duplicates
+        errors += s.failed
+    }
+    let mut out: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.whole("p50_ns", first.p50_ns),
+        runners.decl.whole("p95_ns", first.p95_ns),
+        runners.decl.whole("p99_ns", first.p99_ns),
+        runners.decl.whole("wait_ns", int.saturating_mul(first.wait_ms, 1000000u64)),
+        runners.decl.whole("cpu_ns", int.saturating_mul(first.cpu_ms, 1000000u64)),
+        runners.decl.whole("duplicates", duplicates),
+        runners.decl.whole("errors", errors),
+    ]
+    for i in 1u64 .. list.len(parts) {
+        list.push(mut out, runners.decl.whole("\(parts[i].role)_p95_ns", parts[i].p95_ns))
+    }
+    out
+}
+
+pub fn part_line(id: String, s: PartSummary) -> String {
+    let first = match s.first_failure {
+        Some(f) => " first_error=\"\(f)\"",
+        None => string.new(),
+    }
+    "\(id) \(s.role) offered=\(s.offered) errors=\(s.failed) p50_ms=\(ms(s.p50_ns)) p95_ms=\(ms(s.p95_ns)) p99_ms=\(ms(s.p99_ns)) max_ms=\(ms(s.max_ns)) wait_ms=\(s.wait_ms) cpu_ms=\(s.cpu_ms) executed=\(s.executed) duplicates=\(s.duplicates)\(first)\n"
 }
