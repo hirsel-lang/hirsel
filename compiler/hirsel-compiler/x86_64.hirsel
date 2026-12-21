@@ -27,6 +27,7 @@ type Fixup {
 }
 
 type Asm {
+    frame: u64,
     bytes: List[u8],
     insns: List[u64],
     fixups: List[Fixup],
@@ -101,7 +102,7 @@ fn disp(mut a: Asm, at: At, off: u64) -> Result[(), EncodeFault] {
     le32(mut a, d)
 }
 
-// `op reg, [rbp + disp]` or `op [rbp + disp], reg`.
+// Use the shorter displacement to the same frame slot.
 fn frame_op(mut a: Asm, at: At, opcode: u8, reg: u8, off: u64) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, rex(true, reg, 0))?
@@ -109,6 +110,22 @@ fn frame_op(mut a: Asm, at: At, opcode: u8, reg: u8, off: u64) -> Result[(), Enc
     if off <= 120 {
         byte(mut a, modrm(1, reg, machine.RBP))?
         return byte(mut a, ir.narrow(248 - off))
+    }
+    // After Enter the frame has two fixed bases. Use rsp only when
+    // its SIB plus displacement beats a full rbp displacement.
+    if off < a.frame && a.frame - off >= 8 && a.frame - off <= 135 {
+        let d = a.frame - off - 8
+        let mode = if d == 0 {
+            0u8
+        } else {
+            1u8
+        }
+        byte(mut a, modrm(mode, reg, machine.RSP))?
+        byte(mut a, 0x24)?
+        if d != 0 {
+            byte(mut a, ir.narrow(d))?
+        }
+        return Ok(())
     }
     byte(mut a, modrm(2, reg, machine.RBP))?
     disp(mut a, at, off)
@@ -725,6 +742,7 @@ fn float_insns(
 // The bytes of one float operation and its instruction starts.
 pkg fn float_code(op: machine.FloatOp, wide: bool, d: u8, l: u8, r: u8) -> (Bytes, List[u64]) {
     let mut a = Asm(
+        frame: 0,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
@@ -752,6 +770,7 @@ fn float_flags(mut a: Asm, wide: bool, l: u8, r: u8) -> Result[(), EncodeFault] 
 
 pkg fn flags_code(wide: bool, l: u8, r: u8) -> Bytes {
     let mut a = Asm(
+        frame: 0,
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
@@ -1552,6 +1571,11 @@ fn encode_entry(
     native: bool,
 ) -> Result[member.Member, EncodeFault] {
     let mut a = Asm(
+        frame: if native {
+            p.frame
+        } else {
+            0
+        },
         bytes: ir.empty_list(),
         insns: ir.empty_list(),
         fixups: ir.empty_list(),
@@ -1629,6 +1653,7 @@ fn encode_entry(
                 tail = true
             }
         }
+        let pops = restore_start(blk.ops, a.frame)
         let mut copied: Option[(u8, u8)] = None
         let mut frame: Option[u64] = None
         let mut field: Option[(u8, u32)] = None
@@ -1643,20 +1668,14 @@ fn encode_entry(
                 continue
             }
             if frame == None && field == None {
-                if let Some((end, ext, count, trim)) = immediate_shift(blk.ops, j) && native {
-                    if count != 0 {
-                        reg_op(mut a, 0xC1, ext, machine.RAX)?
-                        byte(mut a, count)?
+                if native {
+                    if let Some(end) = emit_immediate(mut a, blk.ops, j)? {
+                        held = None
+                        copied = None
+                        resume = end
+                        zero = None
+                        continue
                     }
-                    if trim != 0 {
-                        reg_op(mut a, 0xC1, 5, machine.RAX)?
-                        byte(mut a, trim)?
-                    }
-                    held = None
-                    copied = None
-                    resume = end
-                    zero = None
-                    continue
                 }
                 if let Some((end, src, dst, count)) = word_rotate(p, blk.ops, j) {
                     if src != dst {
@@ -1724,6 +1743,19 @@ fn encode_entry(
                     | machine.Expect(..)
                     | machine.Define(..) => continue,
                 machine.Imm(dst: d, bits: 0) if was == Some(d) => continue,
+                machine.Arith(
+                    op: machine.Or,
+                    dst: d,
+                    src: s,
+                ) if d == s && flags_dead(blk.ops, j) => continue,
+                machine.Move(dst: machine.Reg(r), src: machine.Slot(_)) if j >= pops => {
+                    start(mut a)
+                    if r >= 8 {
+                        byte(mut a, 0x41)?
+                    }
+                    byte(mut a, 0x58 + (r & 7))?
+                    continue
+                }
                 machine.Site(..) if tail => {
                     site_op(mut a, p, At(block: i, op: j), None)?
                     continue
@@ -1822,7 +1854,12 @@ fn encode_entry(
                 }
                 machine.Jump(to: to) => {
                     copied = None
-                    if to == i + 1 && to < list.len(p.blocks) && j + 1 == list.len(blk.ops) {
+                    // Coalesced edge labels between here and the next instruction
+                    // contribute no bytes, even when the block ids differ.
+                    if to > i
+                        && to < list.len(p.blocks)
+                        && j + 1 == list.len(blk.ops)
+                        && prefix_max[to] == prefix_max[i + 1] {
                         // A shared failure stub need not be physically adjacent.
                         if failure_key(p, p.blocks[to]) == None {
                             continue
@@ -1909,6 +1946,7 @@ fn encode_entry(
     }
     let sym = member.Function(id)
     let Asm(
+        frame: _,
         bytes: take code,
         insns: take insns,
         fixups: _,

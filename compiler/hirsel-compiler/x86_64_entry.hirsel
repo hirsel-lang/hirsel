@@ -69,21 +69,13 @@ pkg fn encode_native(
                 break
             }
         }
-        let last = list.len(p.blocks[at].ops) - 1
-        // Coalescing can leave an edge with no copies. Bypass that hop.
-        if let machine.Jump(to: e) = p.blocks[at].ops[last] {
-            if let machine.Edge(..) = p.blocks[e].kind && list.len(p.blocks[e].ops) == 1 {
-                if let machine.Jump(to: dest) = p.blocks[e].ops[0] {
-                    p.blocks[at].ops[last] = machine.Jump(to: dest)
-                }
-            }
-        }
         if let ir.Branch(condition: v, yes: y, no: n) = b.blocks[i].term {
             if !edge_reads(b, live, y, v) && !edge_reads(b, live, n, v) {
-                branch_on_flags(mut p.blocks[at].ops, at, ir.value_name(v))
+                branch_on_flags(mut p.blocks[at].ops, ir.value_name(v))
             }
         }
     }
+    compact_edges(mut p)
     let Some(g) = guard else {
         return encode_entry(p, id, 0, false, true)
     }
@@ -164,7 +156,7 @@ fn opposite(c: machine.Cond) -> machine.Cond {
     }
 }
 
-fn branch_on_flags(mut ops: List[machine.Op], block: u64, name: u64) {
+fn branch_on_flags(mut ops: List[machine.Op], name: u64) {
     let n = list.len(ops)
     if n < 10 {
         return
@@ -256,13 +248,8 @@ fn branch_on_flags(mut ops: List[machine.Op], block: u64, name: u64) {
         ops[i - 4] = take moved
     }
     list.truncate(mut ops, tail - 4)
-    if yes == block + 1 {
-        ir.push(mut ops, machine.Branch(cond: opposite(c), to: no))
-        ir.push(mut ops, machine.Jump(to: yes))
-    } else {
-        ir.push(mut ops, machine.Branch(cond: c, to: yes))
-        ir.push(mut ops, machine.Jump(to: no))
-    }
+    ir.push(mut ops, machine.Branch(cond: c, to: yes))
+    ir.push(mut ops, machine.Jump(to: no))
 }
 
 // A checked native plan identifies the value in the count register by
@@ -382,6 +369,49 @@ fn immediate_shift(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
     Some((at, ext, ir.narrow(n + trim), ir.narrow(trim)))
 }
 
+// A literal compared once and immediately overwritten need not occupy
+// a register. Clear the result before the compare so its flags survive.
+fn immediate_compare(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
+    let machine.Imm(dst: tmp, bits: n) = ops[j] else {
+        return None
+    }
+    if n > 127 {
+        return None
+    }
+    let mut at = j + 1
+    let machine.Cmp(left: l, right: r) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    let machine.Imm(dst: d, bits: 0) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if r != tmp || d != tmp || l == tmp {
+        return None
+    }
+    Some((at, l, d, ir.narrow(n)))
+}
+
+fn emit_immediate(mut a: Asm, ops: List[machine.Op], j: u64) -> Result[Option[u64], EncodeFault] {
+    if let Some((end, ext, count, trim)) = immediate_shift(ops, j) {
+        if count != 0 {
+            reg_op(mut a, 0xC1, ext, machine.RAX)?
+            byte(mut a, count)?
+        }
+        if trim != 0 {
+            reg_op(mut a, 0xC1, 5, machine.RAX)?
+            byte(mut a, trim)?
+        }
+        return Ok(Some(end))
+    }
+    if let Some((end, l, d, n)) = immediate_compare(ops, j) {
+        reg_op(mut a, 0x31, d, d)?
+        reg_op(mut a, 0x83, 7, l)?
+        byte(mut a, n)?
+        return Ok(Some(end))
+    }
+    Ok(None)
+}
+
 // For x >= limit >= k >= 0, x - k is a nonnegative word. Only the
 // upper bound can fail. A successful x - k also bounds every later
 // x - j in the same straight-line block when k <= j <= limit.
@@ -412,7 +442,7 @@ fn compact_offsets(b: ir.Body, g: EarlyReturn, mut p: machine.Plan) {
         let machine.Arith(op: machine.Sub, dst: dst, ..) = o else {
             continue
         }
-        if dst != machine.RAX || k == 0 || j + 7 > list.len(ops) {
+        if k == 0 || j + 7 > list.len(ops) {
             continue
         }
         let ir.Binary(op: ir.Sub, left: l, right: r, ty: ty, fail: Some(_), ..) = b.insts[k] else {
@@ -444,7 +474,13 @@ fn compact_offsets(b: ir.Body, g: EarlyReturn, mut p: machine.Plan) {
         }
         let bound = delta + int.widen::[u32, u64](max)
         if bound < upper {
-            ir.push(mut out, machine.CmpKey(key: max))
+            if dst == machine.RAX {
+                ir.push(mut out, machine.CmpKey(key: max))
+            } else {
+                // Keep the selected upper comparison in the result's home.
+                ir.push(mut out, ops[j + 4])
+                ir.push(mut out, ops[j + 5])
+            }
             ir.push(mut out, machine.Branch(cond: machine.Above, to: stub))
             upper = bound
         }
@@ -626,6 +662,97 @@ fn select_products(mut ops: List[machine.Op], live: liveness.Live) {
         i += 1
     }
     ir.truncate(mut ops, out)
+}
+
+// Only the final restores may advance rsp. The unwind base stays rbp
+// until leave, and neither a call nor another frame access may intervene.
+fn restore_start(ops: List[machine.Op], frame: u64) -> u64 {
+    let n = list.len(ops)
+    // Small frames already have independent disp8 loads for every save.
+    if frame <= 128 || n < 2 {
+        return n
+    }
+    let machine.Ret = ops[n - 1] else {
+        return n
+    }
+    let mut end = n - 1
+    if let machine.Imm(dst: d, bits: 0) = ops[end - 1] && d == machine.RDX {
+        end -= 1
+    }
+    let mut i = end
+    while i > 0 && end - i < 4 {
+        let machine.Move(dst: machine.Reg(r), src: machine.Slot(off)) = ops[i - 1] else {
+            break
+        }
+        if !machine.preserved(r) || off >= frame {
+            break
+        }
+        i -= 1
+        if frame - off == 8 {
+            for j in i .. end {
+                let machine.Move(src: machine.Slot(slot), ..) = ops[j] else {
+                    return n
+                }
+                if frame - slot != 8 * (j - i + 1) {
+                    return n
+                }
+            }
+            return i
+        }
+    }
+    n
+}
+
+// An edge whose parallel copy vanished has no work of its own. Both
+// conditional and unconditional transfers can use the body label directly.
+fn compact_edges(mut p: machine.Plan) {
+    let first = 1 + list.len(p.body)
+    for i in 1u64 .. first {
+        let n = list.len(p.blocks[i].ops)
+        for j in 0u64 .. n {
+            let op = p.blocks[i].ops[j]
+            let target = match op {
+                machine.Branch(to: t, ..) | machine.Jump(to: t) => t,
+                _ => continue,
+            }
+            if target < first || list.len(p.blocks[target].ops) != 1 {
+                continue
+            }
+            let machine.Edge(..) = p.blocks[target].kind else {
+                continue
+            }
+            let machine.Jump(to: dest) = p.blocks[target].ops[0] else {
+                continue
+            }
+            p.blocks[i].ops[j] = match op {
+                machine.Branch(cond: c, ..) => machine.Branch(cond: c, to: dest),
+                _ => machine.Jump(to: dest),
+            }
+        }
+        if n < 2 {
+            continue
+        }
+        let machine.Branch(cond: c, to: yes) = p.blocks[i].ops[n - 2] else {
+            continue
+        }
+        let machine.Jump(to: no) = p.blocks[i].ops[n - 1] else {
+            continue
+        }
+        if yes == i + 1 && yes < first && c != machine.Overflow {
+            p.blocks[i].ops[n - 2] = machine.Branch(cond: opposite(c), to: no)
+            p.blocks[i].ops[n - 1] = machine.Jump(to: yes)
+        }
+    }
+    for i in first .. list.len(p.blocks) {
+        let machine.Edge(..) = p.blocks[i].kind else {
+            break
+        }
+        if list.len(p.blocks[i].ops) == 1 {
+            if let machine.Jump(..) = p.blocks[i].ops[0] {
+                p.blocks[i].ops = []
+            }
+        }
+    }
 }
 
 // One side of a word copy through rax: a frame slot, or the word at `offset` from the

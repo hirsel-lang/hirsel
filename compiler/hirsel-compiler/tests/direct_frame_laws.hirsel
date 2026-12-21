@@ -1013,6 +1013,138 @@ fn x86_native_entry_checks_argument_registers_and_live_comparison_values() {
     }
 }
 
+@test
+fn x86_native_restores_from_the_stack_bottom_on_both_exits() {
+    let source =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s0
+        #|b0(v0, v1, v2, v3):
+        #|  address a0
+        #|  store a0, v0
+        #|  v4 = call f0 (v0) fail b1
+        #|  v5 = add v0, v1 fail b1
+        #|  v6 = add v2, v3 fail b1
+        #|  return v5, v6
+        #|b1:
+        #|  propagate
+        #|
+    let mut b = load(source)
+    b.slot_words = [64]
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let m = result.unwrap(x86_64.encode_native(b, live, take p, 0))
+    assert(m.exec.frame > 512)
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    // rbx at rsp, then r12, r13, r15 at consecutive positive displacements.
+    assert(br_at(
+        m.bytes,
+        11,
+        b"\x48\x89\x1c\x24\x4c\x89\x64\x24\x08\x4c\x89\x6c\x24\x10\x4c\x89\x7c\x24\x18",
+    ))
+    assert(has_bytes(m.bytes, b"\x5b\x41\x5c\x41\x5d\x41\x5f\x31\xd2\xc9\xc3"))
+    assert(has_bytes(m.bytes, b"\x5b\x41\x5c\x41\x5d\x41\x5f\xc9\xc3"))
+    for bad in [b"\x5c", b"\x5d", b"\x40\x5c", b"\x48\x5d"] {
+        let Error(direct_check.Undecodable(at: 0)) = direct_check.decode(bad) else {
+            fail("accepted a stack or frame pointer pop")
+        }
+    }
+}
+
+@test
+fn x86_native_branches_fall_through_coalesced_edges() {
+    let b = load(
+        "graph v1\nvalues 4\nb0(v0, v1):\n  branch v0, b1(v1), b2(v0)\nb1(v2):\n  return v2\nb2(v3):\n  return v3\n",
+    )
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    for k in 0u64 .. 2 {
+        assert(list.len(p.blocks[block_of_kind(p, machine.Edge(edge: k))].ops) == 1)
+    }
+    let m = result.unwrap(x86_64.encode_native(b, live, take p, 0))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    // A zero condition skips the first return. Neither arm needs another jump.
+    let mut found = false
+    for i in decoded(m.bytes) {
+        assert(i.opcode != 0xeb && i.opcode != 0xe9)
+        if i.opcode == 0x74 {
+            let yes = i.at + i.len
+            let no = yes + int.widen::[u8, u64](m.bytes[i.at + 1])
+            assert(no == m.exec.returns[0] + 1)
+            assert(br_at(m.bytes, yes, b"\x48\x89\xf0"))
+            assert(br_at(m.bytes, no, b"\x48\x89\xf8"))
+            found = true
+        }
+    }
+    assert(found)
+}
+
+@test
+fn x86_native_falls_through_empty_labels_to_a_parallel_copy() {
+    let b = load(
+        "graph v1\nvalues 4\nb0(v0, v1):\n  jump b1(v0, v1)\nb1(v2, v3):\n  branch v2, b2, b3\nb2:\n  return v3\nb3:\n  jump b1(v3, v2)\n",
+    )
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    assert(list.len(p.blocks[block_of_kind(p, machine.Edge(edge: 0))].ops) == 1)
+    assert(list.len(p.blocks[block_of_kind(p, machine.Edge(edge: 3))].ops) > 1)
+    let m = result.unwrap(x86_64.encode_native(b, live, take p, 0))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    let mut jumps = 0u64
+    for i in decoded(m.bytes) {
+        if i.opcode == 0xeb || i.opcode == 0xe9 {
+            assert(option.unwrap(i.rel) < 0)
+            jumps += 1
+        }
+    }
+    assert(jumps == 1)
+}
+
+@test
+fn x86_native_compares_a_byte_literal_only_when_its_register_is_reused() {
+    for (n, keep) in [(127u64, false), (128, false), (1, true)] {
+        let other = if keep {
+            1u64
+        } else {
+            0u64
+        }
+        let b = load(
+            "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(n)\n  v2 = lt v0, v1\n  return v2, v\(other)\n",
+        )
+        let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        assert(x86_run(p, [n - 1]).0 == 1 && x86_run(p, [n]).0 == 0)
+        let m = result.unwrap(x86_64.encode_native(b, live, take p, 0))
+        assert(direct_check.references([clone(m)], 0) == Ok(()))
+        let mut immediate = false
+        for i in decoded(m.bytes) {
+            if i.opcode == 0x83 && m.bytes[i.at + 2] == 0xff {
+                assert(br_at(m.bytes, i.at - 3, b"\x48\x31\xf6\x48\x83\xff\x7f"))
+                immediate = true
+            }
+        }
+        assert(immediate == (n == 127 && !keep))
+    }
+}
+
+@test
+fn x86_self_or_keeps_flags_only_for_a_consumer() {
+    let mut p = frame_plan(16, 0)
+    p.blocks[1]
+        .ops = [
+        machine.Arith(op: machine.Or, dst: machine.RDI, src: machine.RDI),
+        machine.Arith(op: machine.Or, dst: machine.RSI, src: machine.RSI),
+        machine.Select(cond: machine.NonZero, dst: machine.RDI, src: machine.RSI),
+        br_move(machine.RAX, machine.RDI),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    let m = encoded(p, 0, 0)
+    assert(!has_bytes(m.bytes, b"\x48\x09\xff"))
+    assert(has_bytes(m.bytes, b"\x48\x09\xf6\x48\x0f\x45\xfe"))
+    assert(direct_check.references([take m], 0) == Ok(()))
+}
+
 fn frame_recursion() -> ir.Body {
     let source =
         #|graph v1
