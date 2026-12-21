@@ -1620,7 +1620,13 @@ in any other request.
 
 ### Remote compilation
 
-`hirsel build --release --remote HTTPS_URL [package-dir]` requires one
+Bare `--remote` on `build --release` or `test` selects the trusted kit's
+configured worker pool. An explicit HTTPS origin must match the configured
+origin. The client ranks authenticated offers, skipping incompatible or
+leased workers. Equal offers rotate by caller. Only a successful reservation
+permits an upload, and an uncertain acceptance stays with that worker.
+
+`hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
 grant-free x86-64 Linux executable. The client refuses foreign code, grants,
 explicit worker counts, native instance limits and program arguments.
 `--store`, `--metrics` and `--opt-goal` are unavailable remotely.

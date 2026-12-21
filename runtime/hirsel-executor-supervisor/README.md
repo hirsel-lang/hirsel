@@ -243,3 +243,14 @@ poweroff. The VM exercises both child roles and the test service as separate
 UIDs, including rejection of a writable or incorrectly pinned kit. The
 `r1build` fixture uses the same source mount to check the launcher arguments,
 read a file under `/toolchain`, verify the mount flags and reject a write.
+
+## Shared hosts
+
+With a mounted toolchain or kit, the final optional argument to `serve`
+names an existing regular lease file. The supervisor takes a nonblocking
+shared lock before an idle offer or reservation. Exclusive occupation
+refuses admission with 429. Custody holds the shared lock through execution,
+publication and drain. Give each role its own supervisor state directory,
+publisher identity and signing mount. The pooled frontend uses the
+`state` directory for release jobs and `tests` for test jobs. Both
+supervisors on one machine must use the same lease file.
