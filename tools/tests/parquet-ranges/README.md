@@ -1,24 +1,20 @@
 # Selective Parquet reads over S3
 
-Run on Linux from the repository root. Reuse the analytics interoperability
-fixture and its exact Parquet and S3 packages. Its simulator law checks the
-conditional GETs against the independent writer's column offsets.
+Run on Linux from the repository root. The exact Parquet and S3 packages are
+in `core/vendor`. The simulator law checks the conditional GETs against the
+independent writer's column offsets. The live run also reuses the analytics
+interoperability fixture.
 
 ```bash
 set -e
 p=tools/tests/parquet-ranges
 mkdir -p target/ranges
 git clone https://github.com/hirsel-lang/analytics.git target/ranges/analytics
-(
-  cd target/ranges/analytics
-  git checkout --detach cdcc806968cba7390cc4ad98ed4ec88627345e0a
-  hirsel vendor . --output packages
-)
-store=$PWD/target/ranges/analytics/packages
+git -C target/ranges/analytics checkout --detach cdcc806968cba7390cc4ad98ed4ec88627345e0a
 cp target/ranges/analytics/fixtures/events.parquet target/ranges/
-hirsel test "$p" --all -j 2 --rerun --frozen --package-store "$store" \
+hirsel test "$p" --all -j 2 --rerun --frozen --package-store core/vendor \
   --grant Clock --test-timeout 300
-hirsel build "$p" --release --frozen --package-store "$store" \
+hirsel build "$p" --release --frozen --package-store core/vendor \
   --grant Stdout --grant Clock --grant Random --grant Tasks \
   --grant 'Net=Connect 127.0.0.1/32 19074-19074;Resolve 127.0.0.1' \
   --dir . --grant ReadOnlyDir=/proc/self -o target/ranges/read

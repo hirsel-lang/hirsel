@@ -302,9 +302,11 @@ jobs:
           compiler/hirsel-git-workspace --frozen --package-store core/vendor --grant Fs
           compiler/hirsel-native-archive --frozen --package-store core/vendor
           compiler/hirsel-os-worker --frozen --package-store core/vendor
+          compiler/hirsel-pin-source --frozen --package-store core/vendor
           compiler/hirsel-read-source --frozen --package-store core/vendor
           compiler/hirsel-registry-check --frozen --package-store core/vendor
           compiler/hirsel-runtime-build --frozen --package-store core/vendor
+          compiler/hirsel-size-class --frozen --package-store core/vendor
           compiler/hirsel-toolchain --frozen --package-store core/vendor
           compiler/hirsel-workspace-analysis --frozen --package-store core/vendor
           proofs/fleet/observations --frozen --package-store core/vendor
@@ -344,12 +346,66 @@ jobs:
           tools/tests/fleet-build --frozen --package-store core/vendor
           tools/tests/launch --frozen --package-store core/vendor
           tools/tests/live-metadata --frozen --package-store core/vendor --grant Fs
+          tools/tests/parquet-ranges --frozen --package-store core/vendor --grant Clock
           tools/tests/prof-gate --frozen --package-store core/vendor
           tools/tests/receipt-peer --frozen --package-store core/vendor --grant Fs
           tools/tests/upgrade-release --frozen --package-store core/vendor
           tools/tests/wire-migration --frozen --package-store core/vendor
           PACKAGES
           if (( ${#red[@]} )); then printf 'red package laws: %s\n' "${red[*]}" >&2; exit 1; fi
+      - name: Run the laws that start the compiler and launched programs
+        id: exec-laws
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          export HIRSEL_MAX_JOBS=2
+          compiler=$(realpath "$HIRSEL_BIN")
+          root=$PWD/target/release-laws
+          projects=(cached plain left right inputs repair helpers budget deps twin_a twin_b)
+          compilers=(hirsel clean edited shared fresh_edit fresh_b fresh_dep)
+          mkdir -p "$root/home" "${projects[@]/#/$root/}" "${compilers[@]/#/$root/cache/}"
+          install -m 600 "$(dirname "$compiler")/toolchain/shell" "$root/inputs/shell"
+          printf '%s/cache/shared/code' "$root" > "$root/shared.path"
+          dirs=$(for name in "${projects[@]}"; do printf '("%s", "%s/%s"), ' "$name" "$root" "$name"; done)
+          {
+            echo 'exec_v1.Policy(profiles: ['
+            for name in "${compilers[@]}"; do
+              echo "(\"$name\", Profile(image: \"$compiler\", argv0: \"hirsel\", args: [[Rest]], env: [(\"HOME\", Fixed(\"$root/home\")), (\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HIRSEL_CACHE_DIR\", Fixed(\"$root/cache/$name\")), (\"HIRSEL_MAX_JOBS\", Fixed(\"2\"))], dirs: [$dirs])),"
+            done
+            echo "(\"run\", Profile(image: \"$(realpath /usr/bin/env)\", argv0: \"env\", args: [[Lit(\"--\"), Lit(\"./image\")], [Lit(\"--\"), Lit(\"./other\")]], env: [], dirs: [$dirs])),"
+            echo '])'
+          } > "$root/kit.hdata"
+          launch=target/launch-laws
+          mkdir -p "$launch"/{one,two,out}
+          echo 'exec_v1.Policy(profiles: [("test", Profile(image: "@launch", argv0: "test", args: [[Lit("-f"), Lit("marker")]], env: [], dirs: [("package", "@launch")]))])' > "$launch/probe.hdata"
+          "$HIRSEL_BIN" build tools/tests/launch-grants --release --frozen --package-store core/vendor \
+            --grant "LaunchExec=$launch/probe.hdata test" --grant LaunchReadOnlyDir=src --grant LaunchDir=dst -o "$launch/probe"
+          chmod 555 "$launch/probe"
+          echo "exec_v1.Policy(profiles: [(\"probe\", Profile(image: \"$PWD/$launch/probe\", argv0: \"probe\", args: [[Rest]], env: [], dirs: [(\"work\", \"$PWD/$launch\")]))])" > "$launch/kit.hdata"
+          host=target/host-tools
+          python=$(realpath /usr/bin/python3)
+          mkdir -p "$host"/{home,dispatch/bin,unpack/good/out/usr,unpack/bad/out,pins/core/tools,pins/kit/toolchain,pins/kit/lib}
+          ln -s .. "$host/unpack/bad/out/alias"
+          cp tools/lib/deb_unpack.py "$host/unpack/"
+          cp core/tools/measurement_artifacts.py "$host/pins/core/tools/"
+          "$HIRSEL_BIN" build tools/tests/host-tools --release --frozen --package-store core/vendor -o "$host/dispatch/bin/gh"
+          git init -q --bare "$host/dispatch/origin.git"
+          git -C "$host/dispatch/origin.git" fetch -q --depth 1 "file://$PWD" HEAD:refs/heads/main
+          git -C "$host/dispatch/origin.git" branch release/9.9.9 main
+          git clone -q -b main "$host/dispatch/origin.git" "$host/dispatch/checkout"
+          cat > "$host/kit.hdata" <<EOF
+          exec_v1.Policy(profiles: [
+              ("dispatch", Profile(image: "$python", argv0: "python3", args: [[Lit("-B"), Lit("tools/ci-dispatch"), Rest]], env: [("HOME", Fixed("$PWD/$host/home")), ("PATH", Fixed("$PWD/$host/dispatch/bin:/usr/bin:/bin")), ("HIRSEL_BIN", Fixed("$compiler")), ("HIRSEL_MAX_JOBS", Fixed("2")), ("HIRSEL_RELEASE_STATE", Fixed("$PWD/$host/home/state"))], dirs: [("checkout", "$PWD/$host/dispatch/checkout")])),
+              ("unpack", Profile(image: "$python", argv0: "python3", args: [[Lit("-B"), Lit("-c"), Any, Rest]], env: [], dirs: [("work", "$PWD/$host/unpack")])),
+              ("pins", Profile(image: "$python", argv0: "python3", args: [[Lit("-I"), Lit("-B"), Lit("core/tools/measurement_artifacts.py"), Rest]], env: [], dirs: [("work", "$PWD/$host/pins")])),
+          ])
+          EOF
+          laws() { "$HIRSEL_BIN" test "$@" --frozen --package-store core/vendor --all --rerun --test-timeout 300 --grant Fs; }
+          failed=0
+          laws tools/tests/launch-grants -j 2 --grant "Exec=$launch/kit.hdata probe" || failed=1
+          laws tools/tests/direct-release -j 1 --filter release_ --grant "Exec=target/release-laws/kit.hdata $(IFS=,; echo "${compilers[*]}"),run" || failed=1
+          laws tools/tests/host-tools -j 2 --grant Tasks --grant "Exec=$host/kit.hdata dispatch,unpack,pins" || failed=1
+          exit "$failed"
       - name: Test the direct Hirsel CI runner
         id: hirsel-ci-runner
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
@@ -358,6 +414,8 @@ jobs:
           "$HIRSEL_BIN" test tools/ci/projection --all --rerun -j 2
           "$HIRSEL_BIN" test tools/ci/cli --all --rerun -j 2
           "$HIRSEL_BIN" test tools/ci/check --all --rerun -j 2 --grant Fs
+          HIRSEL="$HIRSEL_BIN" tools/hirsel-ci/build.sh workspace target/ci-source
+          "$HIRSEL_BIN" test target/ci-source/ci --frozen --all --rerun -j 2 --test-timeout 300 --grant Fs --grant Tasks
           "$HIRSEL_BIN" run tools/ci/check -- compiler-project --check
           "$HIRSEL_BIN" run tools/ci/check -- workflows --check
           work=target/actionlint
@@ -944,7 +1002,7 @@ jobs:
         id: gates
         if: ${{ always() }}
         env:
-          OUTCOMES: "{\"core-laws\": \"${{ steps.core-laws.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"vopr\": \"${{ steps.vopr-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\"}"
+          OUTCOMES: "{\"core-laws\": \"${{ steps.core-laws.outcome }}\", \"store-models\": \"${{ steps.store-models.outcome }}\", \"direct-laws\": \"${{ steps.direct-laws.outcome }}\", \"direct-probes\": \"${{ steps.direct-probes.outcome }}\", \"library-vectors\": \"${{ steps.library-vectors.outcome }}\", \"hirsel-ci-runner\": \"${{ steps.hirsel-ci-runner.outcome }}\", \"native-cli\": \"${{ steps.native-cli.outcome }}\", \"runner-front\": \"${{ steps.runner-front-run.outcome }}\", \"runner-h3-udp\": \"${{ steps.runner-h3-udp.outcome }}\", \"http1\": \"${{ steps.http1.outcome }}\", \"h2spec\": \"${{ steps.h2spec-run.outcome }}\", \"h3spec\": \"${{ steps.h3spec-run.outcome }}\", \"fleet-sim\": \"${{ steps.fleet-sim.outcome }}\", \"crash-sim\": \"${{ steps.crash-sim.outcome }}\", \"sdk-ceiling\": \"${{ steps.sdk-ceiling.outcome }}\", \"call-mcp-live\": \"${{ steps.call-mcp-live.outcome }}\", \"columns\": \"${{ steps.columns.outcome }}\", \"remote-laws\": \"${{ steps.remote-laws.outcome }}\", \"net-client\": \"${{ steps.net-client.outcome }}\", \"cli-laws\": \"${{ steps.cli-laws.outcome }}\", \"dev-laws\": \"${{ steps.dev-laws.outcome }}\", \"agent-docs\": \"${{ steps.agent-docs.outcome }}\", \"vscode\": \"${{ steps.vscode-run.outcome }}\", \"wire-loopback\": \"${{ steps.wire-loopback.outcome }}\", \"vopr\": \"${{ steps.vopr-run.outcome }}\", \"autobahn\": \"${{ steps.autobahn-run.outcome }}\", \"deploy-front\": \"${{ steps.deploy-front-run.outcome }}\", \"edge-prep\": \"${{ steps.edge-prep-run.outcome }}\", \"installed-kit\": \"${{ steps.installed-run.outcome }}\", \"checkbox-wire\": \"${{ steps.checkbox-wire-run.outcome }}\", \"package-laws\": \"${{ steps.package-laws.outcome }}\", \"exec-laws\": \"${{ steps.exec-laws.outcome }}\"}"
         run: echo "gates=$(jq -c . <<< "$OUTCOMES")" >> "$GITHUB_OUTPUT"
   lint:
     name: Source lints

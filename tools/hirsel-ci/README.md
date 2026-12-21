@@ -108,8 +108,9 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   use frozen resolution. Test runs packages declaring tests, two children
   per invocation, with `--rerun` and `--no-cache-write`. It passes declared
   stream, Tasks, Clock and Random test grants, including run overrides.
-  Use `test --grant Fs`, `--grant Net` or `--grant Telemetry` to approve
-  those additional classes for tests declaring them. The compiler applies
+  Use `test --grant Fs`, `--grant Net`, `--grant Telemetry` or
+  `--grant Foreign` to approve those additional classes for tests declaring
+  them. `Foreign` approves each interface the selected manifests name. The compiler applies
   each test's effective policy. Program grants and dependency authority
   do not authorize a test. Empty selections, missing bodies, cached
   passes, incomplete runs and truncated reports fail. Checked refusals
@@ -170,10 +171,14 @@ hirsel_ci lint
   `rule_links.hirsel` from `compiler/hirsel-lsp/` after running
   `hirsel self-host gen-units --write` in a provisioning checkout.
   Staging installs these in a copy of the compiler workspace.
-  Also supply `place_sdk/` from `hirsel sdk hirsel` on the fleet holder,
-  and the package store below. Extract the authenticated public Iroh tree
-  to `iroh@ab7914950b8872321db61673ec9646013595ea3f/` there. The native client
-  and witness share that revision and resolve typed QUIC from `core/vendor`.
+  Also supply `place_sdk/` from `hirsel sdk hirsel HOLDER -o place_sdk` on the
+  built fleet holder. The SDK package takes its name from that directory.
+  Supply the package store below. Extract the authenticated public Iroh tree
+  to `iroh@5a12a9b0c7529f32d31519b7c78a2c520ee76b81/` there. The native client,
+  witness and transport fixtures share that revision and resolve QUIC and
+  multipath from its `vendor/`.
+* Run from an ordinary clone. The runner reads Git objects inside the granted
+  checkout, so a linked worktree or a `--shared` clone is refused.
 * On Linux x86-64, run `tools/hirsel-ci/build.sh fixtures INPUTS` with
   `RT_BUILD` set to populate the input directory's `macho/` and
   `launcher/host/` test fixtures. The package tests also use the checkout's

@@ -4,17 +4,17 @@ Run from the repository root with the [native CI runner](../../../hirsel-ci/READ
 the matching CLI (`HIRSEL`) and a checkout of hirsel-lang/iroh (`IROH`).
 Start with fresh `.hirsel-ci-inputs` and `.hirsel-ci-work` paths.
 Staging copies Fleet's disruption reducer unchanged and verifies the
-pinned QUIC package and its dependencies offline in `core/vendor`.
+pinned QUIC package and its dependencies offline in the revision's `vendor`.
 
 ```bash
 set -euo pipefail
-pin=ab7914950b8872321db61673ec9646013595ea3f
+pin=5a12a9b0c7529f32d31519b7c78a2c520ee76b81
 mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
-git -C "$IROH" archive "$pin" -- tests/network_lab libs/paths libs/multipath libs/nat_traversal libs/path_driver |
+git -C "$IROH" archive "$pin" -- tests/network_lab libs/paths libs/nat_traversal libs/path_driver vendor |
   tar -x -C ".hirsel-ci-inputs/iroh@$pin"
 hirsel_ci stage --package tools/tests/fixtures/fleet-witness
 "$HIRSEL" test .hirsel-ci-work/fleet-witness/fleet-witness --all --rerun --no-cache-write \
-    --frozen --package-store core/vendor --grant Random --grant Stdout -j 2 --test-timeout 300
+    --frozen --package-store ".hirsel-ci-inputs/iroh@$pin/vendor" --grant Random --grant Stdout -j 2 --test-timeout 300
 ```
 
 Each case issues two probes for each of two silent targets. Network's lab

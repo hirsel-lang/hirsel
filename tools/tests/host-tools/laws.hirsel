@@ -1,0 +1,311 @@
+// The Linux CI step "Run the laws that start the compiler and launched programs" prepares
+// target/host-tools: dispatch/checkout is a clone of dispatch/origin.git, whose main and
+// release/9.9.9 are the tested commit, and dispatch/bin/gh is this package's program. unpack
+// holds a copy of deb_unpack.py and one directory per case. pins starts a copy of
+// measurement_artifacts.py whose root is target/host-tools/pins.
+const UNPACK: String =
+    "import sys; from deb_unpack import unpack_deb; unpack_deb(sys.argv[1] + '/sample.deb', sys.argv[1] + '/out')"
+
+const SHA: String = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+type Ran {
+    status: u8,
+    out: String,
+    err: String
+}
+
+fn run(
+    tasks: Tasks,
+    x: Exec,
+    profile: String,
+    dir: String,
+    tool: List[String],
+    argv: List[String],
+) -> Result[Ran, String] waits {
+    let mut raw: List[Bytes] = []
+    for part in [clone(tool), clone(argv)] {
+        for arg in part {
+            list.push(mut raw, clone(string.as_bytes(arg)))
+        }
+    }
+    let launch = Launch(
+        program: clone(profile),
+        args: take raw,
+        env: [],
+        dir: clone(dir),
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Ok(take done) = std.exec.output(tasks, x, launch, bytes 65536, bytes 65536, Never) else {
+        fail("cannot run \(profile)")
+    }
+    let Exited(status) = done.termination else {
+        fail("\(profile) did not exit")
+    }
+    let out = string.from_utf8(clone(done.stdout.data)) ?=> |_| "invalid stdout"
+    let err = string.from_utf8(clone(done.stderr.data)) ?=> |_| "invalid stderr"
+    Ok(Ran(status: status, out: take out, err: take err))
+}
+
+fn read(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(string.from_utf8(take raw) ?=> |_| "invalid \(path)")
+}
+
+fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(d, path, data) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+// Runs ci-dispatch with the given known runs and returns the gh calls that would start one.
+fn dispatch(
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    runs: String,
+    argv: List[String],
+) -> Result[(Ran, List[String]), String] waits {
+    let checkout = host.open_dir(root, "dispatch/checkout") ?=> |_| "missing checkout"
+    put(checkout, "gh-calls", b"")?
+    put(checkout, "gh-runs", string.as_bytes(runs))?
+    let ran = run(tasks, x, "dispatch", "checkout", ["-B", "tools/ci-dispatch"], argv)?
+    let mut started: List[String] = []
+    let calls = read(checkout, "gh-calls")?
+    let mut at = 0u64
+    while let Some((call, next)) = std.string.next_line(calls, at) {
+        if string.starts_with(call, "workflow run ") {
+            list.push(mut started, clone(call))
+        }
+        at = next
+    }
+    Ok((take ran, take started))
+}
+
+fn row(id: u64, sha: String, status: String) -> String {
+    "{\"databaseId\": \(id), \"status\": \"\(status)\", \"conclusion\": \"\", \"event\": \"push\", \"headSha\": \"\(sha)\", \"url\": \"run-\(id)\", \"createdAt\": \"2026-12-05T10:00:00Z\"}"
+}
+
+@test
+fn a_dispatch_never_duplicates_a_run_at_the_same_commit(
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let argv: List[String] = ["laws.yml", "main", "-R", "hirsel-lang/quic", "-f", "k=v"]
+    let other = row(76, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "in_progress")
+    for status in ["in_progress", "completed"] {
+        let runs = "[\(other), \(row(77, SHA, status))]"
+        let (ran, started) = dispatch(tasks, x, root, runs, argv)?
+        assert(
+            ran.status == 0
+                && list.is_empty(started)
+                && std.string.contains(ran.out, "run 77 run-77"),
+        )
+    }
+    let (ran, started) = dispatch(tasks, x, root, "[\(other)]", argv)?
+    assert(ran.status == 0)
+    assert(started == ["workflow run laws.yml --ref main -R hirsel-lang/quic -f k=v"])
+    Ok(())
+}
+
+@test
+fn a_release_starts_only_from_its_own_gates(
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let absent = "0000000000000000000000000000000000000000"
+    let refused: List[
+        (List[String], String),
+    ] = [
+        (["release.yml", "v9.9.9", "--push-tag"], "missing release evidence"),
+        (["release.yml", "main", "-R", "hirsel-lang/quic"], "is a release workflow"),
+        (["laws.yml", "v9.9.9", "-R", "hirsel-lang/quic", "--push-tag"], "releases only"),
+        (["laws.yml", "main", "-R", "someone/hirsel"], "-R takes"),
+        (
+            [
+                "release-macos.yml",
+                "main",
+                "-f",
+                "candidate_tag=v9.9.9",
+                "-f", "candidate_commit=\(absent)",
+            ],
+            "candidate_commit must equal",
+        ),
+    ]
+    for (argv, reason) in refused {
+        let (ran, started) = dispatch(tasks, x, root, "[]", argv)?
+        if ran.status != 1 || !std.string.contains(ran.err, reason) || !list.is_empty(started) {
+            fail("\(argv[0]) \(argv[1]): \(ran.status) \(ran.err)")
+        }
+    }
+    let mut tags: List[std.dir.Entry] = []
+    std.dir.list(root, mut tags, Some("dispatch/origin.git/refs/tags")) ?=> |_| "missing origin"
+    assert(list.is_empty(tags))
+    Ok(())
+}
+
+fn octal(mut h: Bytes, at: u64, digits: u64, value: u64) {
+    let mut text = ""
+    std.string.push_uint(mut text, value, 8, digits, '0')
+    list.copy_from_slice(mut h, at, string.as_bytes(text))
+}
+
+// One POSIX ustar member: kind is '0' for a file, '1' for a hard link or '2' for a symbolic link.
+fn tar(name: String, kind: u8, value: String) -> Bytes {
+    let mut h: Bytes = []
+    list.fill(mut h, 512, 0u8)
+    list.copy_from_slice(mut h, 0, string.as_bytes(name))
+    octal(mut h, 100, 7, 420)
+    octal(mut h, 108, 7, 0)
+    octal(mut h, 116, 7, 0)
+    let data: Bytes = if kind == b'0' {
+        clone(string.as_bytes(value))
+    } else {
+        []
+    }
+    octal(mut h, 124, 11, list.len(data))
+    octal(mut h, 136, 11, 0)
+    list.fill_slice(mut h, 148, 8, b' ')
+    h[156] = kind
+    if kind != b'0' {
+        list.copy_from_slice(mut h, 157, string.as_bytes(value))
+    }
+    list.copy_from_slice(mut h, 257, b"ustar\x0000")
+    let mut sum = 0u64
+    for byte in h {
+        sum += int.widen(byte)
+    }
+    octal(mut h, 148, 6, sum)
+    h[154] = 0
+    list.append(mut h, data)
+    let pad = (512 - list.len(data) % 512) % 512
+    list.fill(mut h, pad, 0u8)
+    h
+}
+
+fn member(mut deb: Bytes, name: String, data: Bytes) {
+    let mut header = clone(name)
+    string.push_fill(mut header, ' ', 48 - list.len(string.as_bytes(name)))
+    let size = "\(list.len(data))"
+    string.push(mut header, size)
+    string.push_fill(mut header, ' ', 10 - list.len(string.as_bytes(size)))
+    list.append(mut deb, string.as_bytes(header))
+    list.append(mut deb, b"`\n")
+    list.append(mut deb, data)
+    if list.len(data) % 2 == 1 {
+        list.push(mut deb, b'\n')
+    }
+}
+
+fn package(members: List[(String, u8, String)]) -> Bytes {
+    let mut data: Bytes = []
+    for (name, kind, value) in members {
+        list.append(mut data, tar(name, kind, value))
+    }
+    list.fill(mut data, 1024, 0u8)
+    let mut deb = b"!<arch>\n"
+    member(mut deb, "debian-binary/", b"2.0\n")
+    member(mut deb, "_odd/", b"a")
+    member(mut deb, "data.tar/", data)
+    deb
+}
+
+@test
+fn a_package_unpacks_only_below_its_destination(
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let work = host.open_dir(root, "unpack") ?=> |_| "missing unpack directory"
+    put(
+        work,
+        "good/sample.deb",
+        package([
+            ("./usr/tool", b'0', "tool contents"),
+            ("./usr/alias", b'2', "tool"),
+            ("./usr/same", b'1', "./usr/tool"),
+        ]),
+    )?
+    let good = run(tasks, x, "unpack", "work", ["-B", "-c", UNPACK], ["good"])?
+    if good.status != 0 {
+        fail(clone(good.err))
+    }
+    for name in ["tool", "alias", "same"] {
+        assert(read(work, "good/out/usr/\(name)")? == "tool contents")
+    }
+    // The bad directory starts with out/alias linked to its parent.
+    for (
+        name,
+        kind,
+        value,
+    ) in [
+        ("../outside", b'0', "changed"),
+        ("usr/../inside", b'0', "changed"),
+        ("/outside", b'0', "changed"),
+        ("alias/outside", b'0', "changed"),
+        ("up", b'2', "../outside"),
+        ("root", b'2', "/outside"),
+        ("hard", b'1', "../outside"),
+    ] {
+        put(work, "bad/outside", b"outside")?
+        put(work, "bad/sample.deb", package([(clone(name), kind, clone(value))]))?
+        let bad = run(tasks, x, "unpack", "work", ["-B", "-c", UNPACK], ["bad"])?
+        if bad.status == 0
+            || !(
+                std.string.contains(bad.err, "ValueError")
+                    || std.string.contains(bad.err, "tarfile.")
+            ) {
+            fail("\(name) -> \(value): \(bad.status) \(bad.err)")
+        }
+        assert(read(work, "bad/outside")? == "outside")
+    }
+    Ok(())
+}
+
+fn pins(tasks: Tasks, x: Exec, argv: List[String]) -> Result[Ran, String] waits {
+    run(tasks, x, "pins", "work", ["-I", "-B", "core/tools/measurement_artifacts.py"], argv)
+}
+
+fn check_args(path: String) -> List[String] {
+    ["--check", clone(path), "--identity", "identity.json"]
+}
+
+@test
+fn a_pinned_kit_is_checked_against_its_recorded_bytes(
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let work = host.open_dir(root, "pins") ?=> |_| "missing pins directory"
+    put(work, "kit/hirsel", b"first compiler")?
+    put(work, "kit/lib/libhirsel_core_rt.a", b"first archive")?
+    let ran = pins(tasks, x, ["--compiler", "kit/hirsel"])?
+    if ran.status != 0 {
+        fail(clone(ran.err))
+    }
+    put(work, "identity.json", string.as_bytes(ran.out))?
+    let (compiler, archive, live) = region r {
+        let doc = std.json.parse(r, ran.out) ?=> |_| "invalid identity"
+        assert(std.json.text_field(doc, "compiler_sha256") == Ok(std.sha256.hex(b"first compiler")))
+        (
+            std.json.text_field(doc, "compiler") ?=> |_| "missing compiler",
+            std.json.text_field(doc, "runtime") ?=> |_| "missing runtime",
+            std.json.text_field(doc, "compiler_source") ?=> |_| "missing source",
+        )
+    }
+    put(work, "kit/hirsel", b"later compiler")?
+    assert(pins(tasks, x, check_args(compiler))?.status == 0)
+    assert(pins(tasks, x, check_args(live))?.status == 2)
+    let Some((_, pinned)) = std.string.split_once(archive, "/pins/") else {
+        fail("archive pinned outside its root")
+    }
+    std.file.remove(work, pinned) ?=> |_| "cannot replace the pinned archive"
+    put(work, pinned, b"other archive")?
+    let changed = pins(tasks, x, check_args(archive))?
+    assert(
+        changed.status == 2 && std.string.contains(changed.err, std.sha256.hex(b"first archive")),
+    )
+    Ok(())
+}
