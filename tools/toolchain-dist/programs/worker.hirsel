@@ -1,0 +1,131 @@
+// The remote build worker accepts only batches pinned to the compiler it was
+// bound to. Bind a scratch copy of the compiler workspace to the kit's own
+// compiler, build the worker from it and prove the image before shipping it:
+// a batch pinned to this compiler compiles, a one-bit or zero pin exits 2.
+const WORKER: String = "compiler/hirsel-build-worker"
+
+const IMAGE: String = "images/build-worker"
+
+const MISMATCH: String = "build worker compiler identity mismatch"
+
+fn drain(take pipe: ReadHalf) -> Result[Bytes, String] waits {
+    let mut half = take pipe
+    let mut data: Bytes = []
+    loop {
+        list.reserve(mut data, 65536)
+        if (host.recv_bounded(mut half, mut data, 65536, Never) ?=> |_| "cannot read hirsel") == 0 {
+            return Ok(take data)
+        }
+        if list.len(data) > 16777216 {
+            return Error("hirsel output too large")
+        }
+    }
+}
+
+// Run hirsel with input on stdin. The children here write a few hundred bytes,
+// so stdout drains before stderr without filling the error pipe.
+fn fed(s: Suite, words: List[String], input: Bytes) -> Result[(u8, Bytes, String), String] waits {
+    let mut argv: List[Bytes] = []
+    for arg in words {
+        list.push(mut argv, clone(string.as_bytes(arg)))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: clone(s.cwd),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let Spawned(
+        take child,
+        Some(take tx),
+        Some(take rx),
+        Some(take ex),
+    ) = exec.spawn(s.cli, launch) ?=> |_| "cannot start hirsel \(words[1])" else {
+        return Error("missing hirsel \(words[1]) pipes")
+    }
+    let mut process = take child
+    let mut writer = take tx
+    std.net.send_all(mut writer, input, b"", Never) ?=> |_| "cannot feed hirsel \(words[1])"
+    drop(take writer)
+    let out = drain(take rx)?
+    let err = drain(take ex)?
+    let code = match exec.wait(mut process, Never) ?=> |_| "cannot wait for hirsel \(words[1])" {
+        Exited(n) => n,
+        _ => return Error("hirsel \(words[1]) did not exit"),
+    }
+    Ok((code, take out, string.lossy_utf8(err)))
+}
+
+// The 32 bytes after `compiler ` on the version line, as the driver pins them.
+fn version_pin(version: String) -> Result[Bytes, String] {
+    let Some((_, rest)) = string.split_once(version, "\ncompiler ") else {
+        return Error("hirsel --version names no compiler")
+    }
+    let digest = match string.split_once(rest, "\n") {
+        Some((line, _)) => clone(line),
+        None => clone(rest),
+    }
+    let pin = std.hex.decode_string(digest) ?=> |_| "invalid compiler identity \(digest)"
+    if list.len(pin) != 32 {
+        return Error("invalid compiler identity \(digest)")
+    }
+    Ok(take pin)
+}
+
+// The build worker laws' one-function Direct closure. The root covers HIRDIR through EOF.
+fn batch(pin: Bytes) -> Bytes {
+    let mut out = b"HIRBUILD\x01"
+    list.append(mut out, pin)
+    list.append(mut out, b"HIRSCLOS\x01\x03")
+    list.append(
+        mut out,
+        b"\x62\x19\xe5\xb3\xd4\x78\x85\x25\xc0\x4a\x3b\x1a\xde\x6d\x83\xe4\x82\x4b\xed\xa0\x1e\xea\xd4\x43\x7c\x23\x9e\x67\x38\xec\xeb\xe7",
+    )
+    list.append(mut out, b"HIRDIR\x01")
+    list.fill(mut out, 20, 0u8)
+    list.put_word_le(mut out, 1u32)
+    list.fill(mut out, 20, 0u8)
+    list.put_word_le(mut out, 1u32)
+    list.fill(mut out, 16, 0u8)
+    list.put_word_le(mut out, 4u32)
+    list.fill(mut out, 36, 0u8)
+    take out
+}
+
+fn worker_build(s: Suite, words: List[String]) -> Result[(), String] waits {
+    let mut cmd: List[String] = ["build", WORKER, "--locked", "--no-debug-bundle"]
+    add(mut cmd, ["--grant", "Stdin", "--grant", "Stdout", "--grant", "Stderr"])
+    add(mut cmd, words)
+    run(s, cmd)
+}
+
+pub fn build_worker(s: Suite) -> Result[(), String] waits {
+    tree(s, "compiler", "compiler")?
+    worker_build(s, ["--entry", "local/hirsel_build_worker@0/main/bind", "-o", "bind"])?
+    let version = invoke(s, "hirsel", ["--version"], 0)?
+    let pin = version_pin(version)?
+    let (code, source, why) = fed(s, ["launcher", "run", "bind"], string.as_bytes(version))?
+    if code != 0 {
+        return Error("cannot bind the build worker: \(why)")
+    }
+    std.file.write(s.work, "\(WORKER)/identity.hirsel", source)
+        ?=> |_| "cannot write the worker identity"
+    std.dir.create_dir_all(s.work, "images") ?=> |_| "cannot create images"
+    worker_build(s, ["--release", "-o", IMAGE])?
+    let mut flipped = clone(pin)
+    flipped[31] = flipped[31] ^ 1
+    for (sent, accepted) in [(clone(pin), true), (take flipped, false), ([0u8; 32], false)] {
+        let (code, out, why) = fed(s, ["launcher", "run", IMAGE], batch(sent))?
+        let ok = if accepted {
+            code == 0 && !list.is_empty(out)
+        } else {
+            code == 2 && list.is_empty(out) && string.contains(why, MISMATCH)
+        }
+        if !ok {
+            return Error("bound build worker answered exit \(code) to a \(accepted) pin: \(why)")
+        }
+    }
+    Ok(())
+}

@@ -30,6 +30,7 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `libexec/hirsel/fleet_link` | the Hirsel Fleet host link helper, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/fleet_pair` | the Hirsel Fleet local pairing client, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/fleet_join` | the Hirsel Fleet enrollment custody helper, linked with the shipped runtime archive | Hirsel |
+| `libexec/hirsel/build-worker` | the Hirsel remote build worker, bound to this kit's compiler and linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/fleet_janitor` | the Hirsel Fleet host journal helper, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/local_bucket` | the Hirsel loopback S3 service, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/fleet_dev` | the Hirsel local Fleet dev cluster helper, linked with the shipped runtime archive | Hirsel |
@@ -193,6 +194,10 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the Hirsel Fleet enrollment custody helper, linked with the shipped runtime archive",
    "path": "libexec/hirsel/fleet_join"
+  },
+  {
+   "contents": "the Hirsel remote build worker, bound to this kit's compiler and linked with the shipped runtime archive",
+   "path": "libexec/hirsel/build-worker"
   },
   {
    "contents": "the Hirsel Fleet host journal helper, linked with the shipped runtime archive",

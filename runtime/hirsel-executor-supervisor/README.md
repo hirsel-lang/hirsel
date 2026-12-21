@@ -32,6 +32,9 @@ executor-supervisor serve test FRONT_UID WORKER_UID PUBLISHER_UID KIT TEST_WORKE
   and writes its binary result on stdout. It must exit zero for publication.
   Both images receive an empty environment. Only the test worker receives an
   argument beyond argv[0].
+* For build service, WORKER is the `libexec/hirsel/build-worker` of the kit
+  whose compiler the runner serves. The release binds it to that compiler and
+  it refuses a batch pinned to any other.
 * For test service, KIT names an absolute, root-managed, read-only mount of
   the operator-verified native kit. Include `test-worker`, `hirsel`, the full
   matching toolchain and Exec helper, and `exec.hdata`. Make them accessible
