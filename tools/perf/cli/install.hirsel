@@ -1,15 +1,17 @@
-// hirsel-perf-install: builds hirsel-perf, its SSH entry and the tools it starts onto a native
-// state root, and writes the exec policy that pins every one of them.
+// Build from the repository root with h set to the native compiler and data,
+// site, briefs and sentinel set to absolute directories. Use a private stage
+// so concurrent installations never share the policy or host pin list.
+//   mkdir -p target "$site"
+//   mkdir -p -m 700 "$data"
+//   stage=$(mktemp -d target/perf-install.XXXXXXXX)
+//   "$h" build tools/perf/cli --frozen --release --entry local/perf_cli@1/install/prepare --grant ReadOnlyDir=/ --dir "$stage" --grant Stderr -o "$stage/prepare"
+//   "$stage/prepare" "$PWD" "$HOME" "$data" "$site" "$briefs" "$sentinel" "$(id -u)" "$(realpath "$(command -v git)")" "$(realpath "$(command -v systemctl)")" "$(realpath "$(command -v ssh)")" "$(realpath "$(command -v boat)")" "$(realpath "$(command -v tar)")" "$(realpath "$h")" "$(realpath "$(command -v chmod)")"
+//   "$h" build tools/perf/cli --frozen --release --entry local/perf_cli@1/install/main --dir "$data" --grant "ReadOnlyDir=$PWD" --grant Stdin --grant Stdout --grant Stderr --grant Clock --grant Tasks --grant Env=HOME,HIRSEL_CACHE_DIR,HIRSEL_MAX_JOBS,HIRSEL_BUILD_FLAGS --grant "Exec=$stage/install.policy git,hirsel,chmod" -o "$stage/hirsel-perf-install"
+//   "$stage/hirsel-perf-install" "--hirsel-exec=$stage/install.policy git,hirsel,chmod" < "$stage/install.args"
 //
-//   hirsel-perf-install DATA SITE BRIEFS SENTINEL UID (NAME IMAGE SHA256)...
-//
-// deploy/perf-board/install.sh builds and starts it: the first exec policy cannot come from
-// an Exec-granted program, so that handoff resolves and pins git, hirsel and chmod into
-// DATA/install.policy, and passes the real path and SHA-256 of every host tool hirsel-perf
-// starts (git, systemctl, ssh, boat, tar, hirsel) as NAME IMAGE SHA256 triples. Grants, in
-// order: DATA, the repository (read-only) whose sources are staged, and that bootstrap policy
-// from DATA. Every build runs in a staged copy below DATA/build, so the repository is never
-// written, and every installed image is made 0555: Exec refuses an image anyone may write.
+// The policy builder reads the host images. Only the installer can start
+// git, hirsel and chmod. It stages the native workspace under DATA/build and
+// installs read-only binaries without changing the source checkout.
 
 const USAGE_EXIT: u8 = 64u8
 
@@ -546,7 +548,7 @@ fn env_text(vars: Env, name: String) -> Option[String] {
 }
 
 pub fn main(
-    argv: Args,
+    input: Stdin,
     out: Stdout,
     err: Stderr,
     data: Dir,
@@ -556,12 +558,14 @@ pub fn main(
     c: Clock,
     vars: Env,
 ) -> Result[(), Exit] waits {
-    let mut ws: List[String] = list.new()
-    for i in 0u64 .. args.len(argv) {
-        let Some(w) = args.get(argv, i) else {
-            break
-        }
-        list.push(mut ws, clone(w))
+    let mut raw: Bytes = []
+    std.io.read_all(input, mut raw) ?=> |_| Exit(status: USAGE_EXIT)
+    let text = string.from_utf8(take raw) ?=> |_| Exit(status: USAGE_EXIT)
+    let mut ws: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        list.push(mut ws, clone(line))
+        at = next
     }
     let home = match env_text(vars, "HOME") {
         Some(h) => h,
@@ -571,7 +575,7 @@ pub fn main(
         Ok(take p) => take p,
         Error(why) => {
             stderr.write(
-                err, "hirsel-perf-install: \(why)\nusage: hirsel-perf-install DATA SITE BRIEFS SENTINEL UID (NAME IMAGE SHA256)...\n",
+                err, "hirsel-perf-install: \(why)\nusage: hirsel-perf-install < install.args\n",
             )
                 ?=> |_| Exit(status: WRITE)
             return Error(Exit(status: USAGE_EXIT))
@@ -610,4 +614,85 @@ pub fn main(
             Error(Exit(status: FAILED))
         },
     }
+}
+
+// Pin all images in one pass. The installer receives the same git and hirsel
+// digests that authorize its own children. No Exec grant is needed here.
+fn bootstrap(argv: Args, root: Dir, stage_dir: Dir) -> Result[(), String] waits {
+    let mut args1: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        let Some(arg) = args.get(argv, i) else {
+            return Error("missing argument")
+        }
+        if string.contains(arg, "\n") || string.contains(arg, "\r") {
+            return Error("a host path contains a line break")
+        }
+        list.push(mut args1, clone(arg))
+    }
+    let mut names = host_tools()
+    list.push(mut names, "chmod")
+    if list.len(args1) != 7 + list.len(names) {
+        return Error(
+            "expected REPO HOME DATA SITE BRIEFS SENTINEL UID GIT SYSTEMCTL SSH BOAT TAR HIRSEL CHMOD",
+        )
+    }
+    let mut words = clone(list.slice(args1, 2, 7))
+    for i in 0u64 .. 6u64 {
+        let Some(rel) = string.strip_prefix(args1[i], "/") else {
+            return Error("expected an absolute directory: \(args1[i])")
+        }
+        let _ = std.dir.narrow(root, rel) ?=> |_| "cannot open \(args1[i])"
+    }
+    let repo_path = quoted(args1[0])
+    let home_path = quoted(args1[1])
+    let data_path = quoted(args1[2])
+    let mut policy_text = "exec_v1.Policy(profiles: [\n"
+    for i in 0u64 .. list.len(names) {
+        let name = view names[i]
+        let image = view args1[7 + i]
+        let Some(rel) = string.strip_prefix(image, "/") else {
+            return Error("\(name) needs an absolute path")
+        }
+        let mut raw: Bytes = []
+        std.file.read(root, mut raw, rel) ?=> |_| "cannot read \(image)"
+        let pin = std.sha256.hex(raw)
+        if name != "chmod" {
+            list.push(mut words, clone(name))
+            list.push(mut words, clone(image))
+            list.push(mut words, clone(pin))
+        }
+        let forms = match name {
+            "git" =>
+                "[[Lit(\"remote\"), Lit(\"get-url\"), Lit(\"origin\")], [Lit(\"clone\"), Lit(\"--quiet\"), Any, Lit(\"checkout\")]]",
+            "hirsel" => "[[Lit(\"lock\")], [Lit(\"build\"), Rest]]",
+            "chmod" => "[[Lit(\"0555\"), Any]]",
+            _ => continue,
+        }
+        string.push(
+            mut policy_text, "(\"\(name)\", Profile(image: \(quoted(image)), sha256: \"\(pin)\", argv0: \"\(name)\", args: \(forms),\n",
+        )
+        string.push(
+            mut policy_text, "env: [(\"HOME\", Fixed(\(home_path))), (\"PATH\", Fixed(\"/usr/local/bin:/usr/bin:/bin\")), (\"LC_ALL\", Fixed(\"C\")), (\"HIRSEL_CACHE_DIR\", Caller), (\"HIRSEL_MAX_JOBS\", Caller)],\n",
+        )
+        string.push(
+            mut policy_text, "dirs: [(\"data\", \(data_path)), (\"repo\", \(repo_path))])),\n",
+        )
+    }
+    string.push(mut policy_text, "])\n")
+    let _ = parse(words, args1[1])?
+    let mut lines = ""
+    string.join(mut lines, words, "\n")
+    std.file.replace(stage_dir, "install.args", string.as_bytes(lines))
+        ?=> |_| "cannot publish host pins"
+    std.file.replace(stage_dir, "install.policy", string.as_bytes(policy_text))
+        ?=> |_| "cannot publish installer policy"
+    Ok(())
+}
+
+pub fn prepare(argv: Args, root: Dir, stage_dir: Dir, err: Stderr) -> Result[(), Exit] waits {
+    if let Error(why) = bootstrap(argv, root, stage_dir) {
+        let _ = stderr.write_line(err, why)
+        return Error(Exit(status: USAGE_EXIT))
+    }
+    Ok(())
 }
