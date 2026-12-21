@@ -160,14 +160,17 @@ anything other than one successful spawn.
 
 ## Linux ARM64
 
-Use `aarch64-linux-gnu-gcc` and `qemu-aarch64-static` with the
-`/usr/aarch64-linux-gnu` sysroot. The TLS check needs the native peer
-from the x86-64 run.
+Use `aarch64-linux-gnu-gcc` and static QEMU with the
+`/usr/aarch64-linux-gnu` sysroot. The Exec probe requires `openat2`,
+`CLONE_PIDFD`, `waitid` and `execveat`. The [native toolchain](../../tools/native-toolchain/native.lock.json)
+pins a compatible QEMU. If the system emulator lacks these calls, set
+`QEMU_AARCH64_STATIC` to the absolute path of the pinned executable.
+The TLS check needs the native peer from the x86-64 run.
 
 ```sh
 linux_arm=target/direct-aarch64
 "$shells/build.sh" "$linux_arm" "$cli" aarch64
-"$d/launch" "$d/driver" "$linux_arm" dispatch aarch64
+"$d/launch" "$d/driver" "$linux_arm" dispatch aarch64 "" "${QEMU_AARCH64_STATIC:-qemu-aarch64-static}"
 "$d/launch" "$d/driver" "$linux_arm" observation aarch64
 "$runner/host" "$runner/driver" tls "$linux_arm" "$PWD/$out/peer"
 "$d/launch" "$d/driver" "$linux_arm" linkage aarch64
@@ -777,7 +780,9 @@ The base concatenates these fields without padding or terminators.
 
 The [dispatch probe](tests/exec.c) uses the real loader, helper and a
 worker. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.
-An optional final argument selects an existing build-host helper image.
+The next argument selects an existing build-host helper image. Pass an
+empty string to build the helper locally. On ARM64 the following argument
+selects the emulator, as in the [dispatch command](#linux-arm64).
 
 ### Places prefixes
 

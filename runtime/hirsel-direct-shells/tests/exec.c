@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "../../tests/openat2.h"
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -417,6 +418,10 @@ static unsigned fd_count(void) {
 
 int main(void) {
     alarm(30);
+    if (missing_openat2()) {
+        fputs("Direct Exec requires openat2. Under QEMU use the static emulator from the native toolchain.\n", stderr);
+        return EXIT_FAILURE;
+    }
     unsigned n = fd_count();
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input,0,served));
