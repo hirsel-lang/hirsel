@@ -1,0 +1,935 @@
+// Structural simplifications that hold for every input, applied before the validated
+// rewrites. An edge whose constant argument decides the branch of an empty block jumps
+// straight to the chosen target, and a jump into such a block branches there itself.
+// A private one-word slot, one every access to reads
+// or stores whole through its own address, becomes block parameters: each read takes
+// the value the last store left, and a join receives it from every incoming edge.
+// A pure operation the same one dominates reuses that one's result.
+
+const PR_NONE: u64 = 18446744073709551615
+
+// Control over the reachable blocks: reverse postorder, the source of each edge and
+// each block's predecessors, ordinary and exceptional.
+type PrFlow {
+    order: List[u64],
+    reach: List[bool],
+    src: List[u64],
+    succs: List[List[u64]],
+    preds: List[List[u64]],
+    // The block a failure or cleanup reaches, whose entry no edge passes values to.
+    exc: List[bool]
+}
+
+pkg fn promote(b: ir.Body) -> Option[ir.Body] {
+    let mut w = ir.dup(b)
+    let threaded = pr_thread(mut w)
+    let promoted = pr_promote(mut w)
+    let reused = pr_reuse(mut w)
+    if threaded || promoted || reused {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+fn pr_flow(b: ir.Body) -> Option[PrFlow] {
+    let n = list.len(b.blocks)
+    let mut src: List[u64] = ir.empty_list()
+    ir.fill(mut src, list.len(b.edges), PR_NONE)
+    let mut succs: List[List[u64]] = list.with_capacity(n)
+    let mut exc: List[bool] = ir.empty_list()
+    ir.fill(mut exc, n, false)
+    for t in 0u64 .. n {
+        let mut out: List[u64] = ir.empty_list()
+        let mut edges: List[u64] = ir.empty_list()
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            if src[e] != PR_NONE {
+                return None
+            }
+            src[e] = t
+            ir.push(mut out, int.widen(b.edges[e].target.id))
+        }
+        if let ir.Raise(cleanup: Some(c), ..) = b.blocks[t].term {
+            ir.push(mut out, int.widen(c.id))
+            exc[int.widen(c.id)] = true
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                ir.push(mut out, int.widen(f.id))
+                exc[int.widen(f.id)] = true
+            }
+        }
+        ir.push(mut succs, take out)
+    }
+    let mut reach: List[bool] = ir.empty_list()
+    ir.fill(mut reach, n, false)
+    let mut post: List[u64] = ir.empty_list()
+    let mut stack: List[(u64, u64)] = [(0u64, 0u64)]
+    reach[0] = true
+    while !list.is_empty(stack) {
+        let top = list.len(stack) - 1
+        let (t, i) = stack[top]
+        if i < list.len(succs[t]) {
+            stack[top] = (t, i + 1)
+            let s = succs[t][i]
+            if !reach[s] {
+                reach[s] = true
+                ir.push(mut stack, (s, 0u64))
+            }
+        } else {
+            ir.push(mut post, t)
+            let _ = ir.pop(mut stack)
+        }
+    }
+    let mut order: List[u64] = list.with_capacity(list.len(post))
+    let mut i = list.len(post)
+    while i > 0 {
+        i -= 1
+        ir.push(mut order, post[i])
+    }
+    let mut preds: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut preds, ir.empty_list())
+    }
+    for t in order {
+        for s in succs[t] {
+            ir.push(mut preds[s], t)
+        }
+    }
+    for e in 0u64 .. list.len(src) {
+        if src[e] != PR_NONE && !reach[src[e]] {
+            src[e] = PR_NONE
+        }
+    }
+    Some(PrFlow(
+        order: take order,
+        reach: take reach,
+        src: take src,
+        succs: take succs,
+        preds: take preds,
+        exc: take exc,
+    ))
+}
+
+// How many times each value is used, counting every address's operands once more.
+fn pr_uses(b: ir.Body) -> List[u64] {
+    let mut count: List[u64] = ir.empty_list()
+    ir.fill(mut count, int.widen(b.values), 0)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for inst in b.insts {
+        ir.operands(b, inst, mut uses, mut defs)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, t, mut uses)
+    }
+    for a in 0u64 .. list.len(b.addresses) {
+        ir.address_operands(b, ir.AddressId(id: ir.narrow(a)), mut uses)
+    }
+    for u in uses {
+        if u < list.len(count) {
+            count[u] += 1
+        }
+    }
+    count
+}
+
+fn pr_param_index(b: ir.Body, t: u64, v: ir.ValueId) -> u64 {
+    let ps = b.blocks[t].params
+    for i in 0u64 .. int.widen(ps.len) {
+        if b.pool[int.widen(ps.start) + i] == v {
+            return i
+        }
+    }
+    PR_NONE
+}
+
+fn pr_thread(mut w: ir.Body) -> bool {
+    let Some(f) = pr_flow(w) else {
+        return false
+    }
+    let uses = pr_uses(w)
+    let mut consts: Map[u32, u64] = map.new()
+    for inst in w.insts {
+        if let ir.Const(result: r, bits: bits) = inst {
+            ir.map_insert(mut consts, r.id, bits)
+        }
+    }
+    let mut changed = false
+    let edges = list.len(w.edges)
+    for e in 0u64 .. edges {
+        if f.src[e] == PR_NONE {
+            continue
+        }
+        let mut hops = 0u64
+        while hops < 4 {
+            let edge = w.edges[e]
+            let t: u64 = int.widen(edge.target.id)
+            let blk = w.blocks[t]
+            if blk.insts.len != 0 || edge.args.len != blk.params.len {
+                break
+            }
+            let ir.Branch(condition: c, yes: y, no: n) = blk.term else {
+                break
+            }
+            let i = pr_param_index(w, t, c)
+            if i == PR_NONE {
+                break
+            }
+            let mut own: List[u64] = ir.empty_list()
+            ir.terminator_uses(w, t, mut own)
+            let mut private = true
+            for j in 0u64 .. int.widen(blk.params.len) {
+                let p = ir.value_name(w.pool[int.widen(blk.params.start) + j])
+                let mut here = 0u64
+                for u in own {
+                    if u == p {
+                        here += 1
+                    }
+                }
+                if uses[p] != here {
+                    private = false
+                }
+            }
+            if !private {
+                break
+            }
+            let arg = w.pool[int.widen(edge.args.start) + i]
+            let Some(bits) = ir.map_get(consts, arg.id) else {
+                // A jump into the test branches on the passed value itself.
+                let s = f.src[e]
+                if let ir.Jump(j) = w.blocks[s].term && int.widen(j.id) == e {
+                    let yes = pr_bypass(mut w, edge, t, y)
+                    let no = pr_bypass(mut w, edge, t, n)
+                    w.edges[e] = yes
+                    ir.push(mut w.edges, no)
+                    w.blocks[s]
+                        .term = ir.Branch(
+                        condition: arg,
+                        yes: j,
+                        no: ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1)),
+                    )
+                    changed = true
+                }
+                break
+            }
+            w.edges[e] = pr_bypass(
+                mut w,
+                edge,
+                t,
+                if bits != 0 {
+                    y
+                } else {
+                    n
+                },
+            )
+            changed = true
+            hops += 1
+        }
+    }
+    changed
+}
+
+// `to` with the parameters of block `t` replaced by what `edge` passes them.
+fn pr_bypass(mut w: ir.Body, edge: ir.Edge, t: u64, to: ir.EdgeId) -> ir.Edge {
+    let d = w.edges[int.widen(to.id)]
+    let start = list.len(w.pool)
+    for k in int.widen(d.args.start) .. ir.end(d.args) {
+        let v = w.pool[k]
+        let at = pr_param_index(w, t, v)
+        let passed = if at == PR_NONE {
+            v
+        } else {
+            w.pool[int.widen(edge.args.start) + at]
+        }
+        ir.push(mut w.pool, passed)
+    }
+    ir.Edge(target: d.target, args: ir.Range(start: ir.narrow(start), len: d.args.len))
+}
+
+// The slot each address names whole, or PR_NONE; slots past `slot_words` hold one word.
+// Fields of a slot lie in the slots below it, so an address that leaves the
+// plain whole-slot accesses exposes its slot and every lower one.
+fn pr_candidates(b: ir.Body, mut slot_of: List[u64]) -> List[bool] {
+    let mut slots = list.len(b.slot_words)
+    for row in b.addresses {
+        if let ir.SlotBase(s) = row.base && int.widen(s.id) + 1 > slots {
+            slots = int.widen(s.id) + 1
+        }
+    }
+    let mut good: List[bool] = ir.empty_list()
+    ir.fill(mut good, slots, true)
+    for s in 0u64 .. list.len(b.slot_words) {
+        if b.slot_words[s] > 1 {
+            good[s] = false
+        }
+    }
+    ir.fill(mut slot_of, list.len(b.addresses), PR_NONE)
+    let mut top = 0u64
+    for i in 0u64 .. list.len(b.addresses) {
+        match b.addresses[i].base {
+            ir.SlotBase(s) => {
+                if b.addresses[i].steps.len == 0 {
+                    slot_of[i] = int.widen(s.id)
+                } else {
+                    pr_expose(mut top, int.widen(s.id))
+                }
+            }
+            ir.StackBase => {
+                ir.clear(mut good)
+                return good
+            }
+            _ => {}
+        }
+    }
+    for row in b.addresses {
+        if let ir.BaseAddress(x) = row.base {
+            pr_taint(mut top, slot_of, x)
+        }
+    }
+    for inst in b.insts {
+        match inst {
+            ir.Place(address: a, fail: f) => if f != None {
+                pr_taint(mut top, slot_of, a)
+            },
+            ir.Locate(address: a, ..) | ir.Drop(address: a, ..) => pr_taint(mut top, slot_of, a),
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                if let ir.Closure(a) = row.callee {
+                    pr_taint(mut top, slot_of, a)
+                }
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    if let ir.ByAddress(a) = b.args[i] {
+                        pr_taint(mut top, slot_of, a)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for blk in b.blocks {
+        if let ir.Raise(cause: cause, ..) = blk.term {
+            match cause {
+                ir.Fail(a) | ir.Unwrap(Some(a)) => pr_taint(mut top, slot_of, a),
+                ir.Assert(text: x, left: l, right: r, ..) => {
+                    pr_taint(mut top, slot_of, x)
+                    pr_taint(mut top, slot_of, l)
+                    pr_taint(mut top, slot_of, r)
+                }
+                _ => {}
+            }
+        }
+    }
+    for s in 0u64 .. top {
+        good[s] = false
+    }
+    good
+}
+
+fn pr_taint(mut top: u64, slot_of: List[u64], a: ir.AddressId) {
+    let s = slot_of[int.widen(a.id)]
+    if s != PR_NONE {
+        pr_expose(mut top, s)
+    }
+}
+
+fn pr_expose(mut top: u64, s: u64) {
+    if s + 1 > top {
+        top = s + 1
+    }
+}
+
+fn pr_slot(b: ir.Body, slot_of: List[u64], inst: ir.Inst) -> u64 {
+    match inst {
+        ir.Place(address: a, ..) | ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+            slot_of[int.widen(a.id)]
+        }
+        _ => PR_NONE,
+    }
+}
+
+fn pr_resolve(to: List[u64], v: u64) -> u64 {
+    let mut x = v
+    while to[x] != x {
+        x = to[x]
+    }
+    x
+}
+
+fn pr_grow(mut to: List[u64], n: u64) {
+    while list.len(to) < n {
+        ir.push(mut to, list.len(to))
+    }
+}
+
+fn pr_promote(mut w: ir.Body) -> bool {
+    let Some(f) = pr_flow(w) else {
+        return false
+    }
+    let mut slot_of: List[u64] = ir.empty_list()
+    let mut good = pr_candidates(w, mut slot_of)
+    let mut cand: List[u64] = ir.empty_list()
+    ir.fill(mut cand, list.len(good), PR_NONE)
+    let mut slots: List[u64] = ir.empty_list()
+    for s in 0u64 .. list.len(good) {
+        if good[s] {
+            cand[s] = list.len(slots)
+            ir.push(mut slots, s)
+        }
+    }
+    let m = list.len(slots)
+    if m == 0 {
+        return false
+    }
+    let n = list.len(w.blocks)
+    for t in 0u64 .. n {
+        if f.reach[t] {
+            continue
+        }
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            let s = pr_slot(w, slot_of, w.insts[k])
+            if s != PR_NONE && cand[s] != PR_NONE {
+                good[s] = false
+            }
+        }
+    }
+    // Liveness of each slot at block entry: a read before any store in the block, or
+    // live at exit and not stored.
+    let mut gen: List[bool] = ir.empty_list()
+    let mut kill: List[bool] = ir.empty_list()
+    ir.fill(mut gen, n * m, false)
+    ir.fill(mut kill, n * m, false)
+    for t in 0u64 .. n {
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            let s = pr_slot(w, slot_of, w.insts[k])
+            if s == PR_NONE || cand[s] == PR_NONE {
+                continue
+            }
+            let c = cand[s]
+            match w.insts[k] {
+                ir.Read(..) => if !kill[t * m + c] {
+                    gen[t * m + c] = true
+                },
+                ir.Store(..) => {
+                    kill[t * m + c] = true
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut live: List[bool] = clone(gen)
+    let mut moved = true
+    while moved {
+        moved = false
+        let mut i = list.len(f.order)
+        while i > 0 {
+            i -= 1
+            let t = f.order[i]
+            for s in f.succs[t] {
+                for c in 0u64 .. m {
+                    if live[s * m + c] && !kill[t * m + c] && !live[t * m + c] {
+                        live[t * m + c] = true
+                        moved = true
+                    }
+                }
+            }
+        }
+    }
+    let mut edge_preds: List[u64] = ir.empty_list()
+    let mut only: List[u64] = ir.empty_list()
+    ir.fill(mut edge_preds, n, 0)
+    ir.fill(mut only, n, PR_NONE)
+    for e in 0u64 .. list.len(w.edges) {
+        if f.src[e] != PR_NONE {
+            let t: u64 = int.widen(w.edges[e].target.id)
+            edge_preds[t] += 1
+            only[t] = f.src[e]
+        }
+    }
+    for c in 0u64 .. m {
+        if live[c] {
+            good[slots[c]] = false
+        }
+        for t in 0u64 .. n {
+            if live[t * m + c] && f.reach[t] && f.exc[t] {
+                good[slots[c]] = false
+            }
+        }
+    }
+    // Assign the reaching value of every read and edge, dropping any slot whose value is
+    // missing somewhere, until every remaining slot has one everywhere.
+    let base: u64 = int.widen(w.values)
+    let mut param: List[u64] = ir.empty_list()
+    let mut exit: List[u64] = ir.empty_list()
+    let mut to: List[u64] = ir.empty_list()
+    let mut settled = false
+    while !settled {
+        settled = true
+        ir.clear(mut param)
+        ir.fill(mut param, n * m, PR_NONE)
+        ir.clear(mut exit)
+        ir.fill(mut exit, n * m, PR_NONE)
+        ir.clear(mut to)
+        pr_grow(mut to, base)
+        let mut next = base
+        for t in f.order {
+            for c in 0u64 .. m {
+                if good[slots[c]] && t != 0 && live[t * m + c] && edge_preds[t] >= 2 {
+                    param[t * m + c] = next
+                    next += 1
+                }
+            }
+        }
+        pr_grow(mut to, next)
+        for t in f.order {
+            let mut cur: List[u64] = ir.empty_list()
+            for c in 0u64 .. m {
+                let v = if param[t * m + c] != PR_NONE {
+                    param[t * m + c]
+                } else if edge_preds[t] == 1 && !f.exc[t] {
+                    exit[only[t] * m + c]
+                } else {
+                    PR_NONE
+                }
+                ir.push(mut cur, v)
+            }
+            for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+                let s = pr_slot(w, slot_of, w.insts[k])
+                if s == PR_NONE || cand[s] == PR_NONE || !good[s] {
+                    continue
+                }
+                let c = cand[s]
+                match w.insts[k] {
+                    ir.Read(result: r, ..) => {
+                        if cur[c] == PR_NONE {
+                            good[s] = false
+                            settled = false
+                        } else {
+                            to[ir.value_name(r)] = cur[c]
+                        }
+                    }
+                    ir.Store(value: v, ..) => {
+                        cur[c] = ir.value_name(v)
+                    }
+                    _ => {}
+                }
+            }
+            for c in 0u64 .. m {
+                exit[t * m + c] = cur[c]
+            }
+        }
+        for e in 0u64 .. list.len(w.edges) {
+            if f.src[e] == PR_NONE {
+                continue
+            }
+            let t: u64 = int.widen(w.edges[e].target.id)
+            for c in 0u64 .. m {
+                if param[t * m + c] != PR_NONE
+                    && good[slots[c]]
+                    && exit[f.src[e] * m + c] == PR_NONE {
+                    good[slots[c]] = false
+                    settled = false
+                }
+            }
+        }
+    }
+    let mut any = false
+    for s in slots {
+        if good[s] {
+            any = true
+        }
+    }
+    if !any {
+        return false
+    }
+    // A parameter every edge passes one other value to is that value.
+    let mut trivial = true
+    while trivial {
+        trivial = false
+        for t in f.order {
+            for c in 0u64 .. m {
+                let p = param[t * m + c]
+                if p == PR_NONE || pr_resolve(to, p) != p {
+                    continue
+                }
+                let mut one = PR_NONE
+                let mut many = false
+                for e in 0u64 .. list.len(w.edges) {
+                    if f.src[e] == PR_NONE || int.widen(w.edges[e].target.id) != t {
+                        continue
+                    }
+                    let v = pr_resolve(to, exit[f.src[e] * m + c])
+                    if v == p || v == one {
+                        continue
+                    }
+                    if one == PR_NONE {
+                        one = v
+                    } else {
+                        many = true
+                    }
+                }
+                if !many && one != PR_NONE {
+                    to[p] = one
+                    trivial = true
+                }
+            }
+        }
+    }
+    let mut kept: List[List[u64]] = list.with_capacity(n)
+    for t in 0u64 .. n {
+        let mut ps: List[u64] = ir.empty_list()
+        for c in 0u64 .. m {
+            let p = param[t * m + c]
+            if p != PR_NONE && pr_resolve(to, p) == p {
+                ir.push(mut ps, c)
+            }
+        }
+        ir.push(mut kept, take ps)
+    }
+    for e in 0u64 .. list.len(w.edges) {
+        if f.src[e] == PR_NONE {
+            continue
+        }
+        let t: u64 = int.widen(w.edges[e].target.id)
+        if list.is_empty(kept[t]) {
+            continue
+        }
+        let old = w.edges[e].args
+        let start = list.len(w.pool)
+        for i in int.widen(old.start) .. ir.end(old) {
+            let v = w.pool[i]
+            ir.push(mut w.pool, v)
+        }
+        for c in kept[t] {
+            let v = pr_resolve(to, exit[f.src[e] * m + c])
+            ir.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
+        }
+        w.edges[e]
+            .args = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
+    }
+    for t in 0u64 .. n {
+        if list.is_empty(kept[t]) {
+            continue
+        }
+        let old = w.blocks[t].params
+        let start = list.len(w.pool)
+        for i in int.widen(old.start) .. ir.end(old) {
+            let v = w.pool[i]
+            ir.push(mut w.pool, v)
+        }
+        for c in kept[t] {
+            ir.push(mut w.pool, ir.ValueId(id: ir.narrow(param[t * m + c])))
+        }
+        w.blocks[t]
+            .params = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    for k in 0u64 .. list.len(w.insts) {
+        let s = pr_slot(w, slot_of, w.insts[k])
+        if s != PR_NONE && cand[s] != PR_NONE && good[s] {
+            gone[k] = true
+        }
+    }
+    let mut top = base
+    for t in 0u64 .. n {
+        for c in kept[t] {
+            if param[t * m + c] + 1 > top {
+                top = param[t * m + c] + 1
+            }
+        }
+    }
+    w.values = ir.narrow(top)
+    pr_grow(mut to, top)
+    pr_apply(mut w, to, gone)
+    true
+}
+
+fn pr_v(to: List[u64], v: ir.ValueId) -> ir.ValueId {
+    let i = ir.value_name(v)
+    if i >= list.len(to) {
+        return v
+    }
+    ir.ValueId(id: ir.narrow(pr_resolve(to, i)))
+}
+
+// Renames every value use through `to` and removes the instructions `gone` marks.
+fn pr_apply(mut w: ir.Body, to: List[u64], gone: List[bool]) {
+    for i in 0u64 .. list.len(w.pool) {
+        w.pool[i] = pr_v(to, w.pool[i])
+    }
+    for i in 0u64 .. list.len(w.args) {
+        if let ir.ByValue(v) = w.args[i] {
+            w.args[i] = ir.ByValue(pr_v(to, v))
+        }
+    }
+    for i in 0u64 .. list.len(w.steps) {
+        w.steps[i] = match w.steps[i] {
+            ir.Index(v) => ir.Index(pr_v(to, v)),
+            ir.Element(v) => ir.Element(pr_v(to, v)),
+            ir.Byte(v) => ir.Byte(pr_v(to, v)),
+            other => other,
+        }
+    }
+    for i in 0u64 .. list.len(w.addresses) {
+        if let ir.ValueBase(v) = w.addresses[i].base {
+            w.addresses[i].base = ir.ValueBase(pr_v(to, v))
+        }
+    }
+    for i in 0u64 .. list.len(w.calls) {
+        if let ir.Indirect(v) = w.calls[i].callee {
+            w.calls[i].callee = ir.Indirect(pr_v(to, v))
+        }
+    }
+    for t in 0u64 .. list.len(w.blocks) {
+        w.blocks[t].term = match w.blocks[t].term {
+            ir.Branch(
+                condition: c,
+                yes: y,
+                no: n,
+            ) => ir.Branch(condition: pr_v(to, c), yes: y, no: n),
+            ir.Switch(
+                value: v,
+                arms: a,
+                otherwise: o,
+            ) => ir.Switch(value: pr_v(to, v), arms: a, otherwise: o),
+            ir.Raise(
+                cause: ir.Capacity(requested: q, available: a),
+                cleanup: cl,
+            ) => ir.Raise(
+                cause: ir.Capacity(requested: pr_v(to, q), available: pr_v(to, a)),
+                cleanup: cl,
+            ),
+            other => other,
+        }
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts))
+    for t in 0u64 .. list.len(w.blocks) {
+        let r = w.blocks[t].insts
+        let start = list.len(insts)
+        for k in int.widen(r.start) .. ir.end(r) {
+            if gone[k] {
+                continue
+            }
+            let inst = match w.insts[k] {
+                ir.Binary(op: op, ty: ty, result: x, left: l, right: y, fail: fl) => {
+                    ir.Binary(
+                        op: op,
+                        ty: ty,
+                        result: x,
+                        left: pr_v(to, l),
+                        right: pr_v(to, y),
+                        fail: fl,
+                    )
+                }
+                ir.Compare(op: op, ty: ty, result: x, left: l, right: y) => {
+                    ir.Compare(op: op, ty: ty, result: x, left: pr_v(to, l), right: pr_v(to, y))
+                }
+                ir.Store(address: a, value: v) => ir.Store(address: a, value: pr_v(to, v)),
+                other => other,
+            }
+            ir.push(mut insts, inst)
+            ir.push(mut origins, w.origins[k])
+        }
+        w.blocks[t]
+            .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(insts) - start))
+    }
+    w.insts = take insts
+    w.origins = take origins
+}
+
+// The runtime operations that compute a word from words alone.
+fn pr_pure_names() -> List[String] {
+    [
+        "f64_add",
+        "f64_sub",
+        "f64_mul",
+        "f64_div",
+        "f64_sqrt",
+        "f64_eq",
+        "f64_lt",
+        "f64_le",
+        "f64_from_i64",
+        "f64_from_u64",
+        "f32_add",
+        "f32_sub",
+        "f32_mul",
+        "f32_div",
+        "f32_sqrt",
+        "f32_eq",
+        "f32_lt",
+        "f32_le",
+        "f32_from_i64",
+        "f32_from_u64",
+        "f32_widen",
+        "f64_narrow",
+    ]
+}
+
+fn pr_pure_call(b: ir.Body, row: ir.CallRow, names: List[String]) -> u64 {
+    let ir.Runtime(r) = row.callee else {
+        return PR_NONE
+    }
+    if row.fail != None || row.results.len != 1 || row.args.len == 0 || row.args.len > 2 {
+        return PR_NONE
+    }
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        let ir.ByValue(_) = b.args[i] else {
+            return PR_NONE
+        }
+    }
+    for i in 0u64 .. list.len(names) {
+        if ir.spelled(b, r, names[i]) {
+            return i
+        }
+    }
+    PR_NONE
+}
+
+fn pr_dominates(idom: List[u64], d: u64, t: u64) -> bool {
+    let mut x = t
+    while x != d {
+        if idom[x] == x || idom[x] == PR_NONE {
+            return false
+        }
+        x = idom[x]
+    }
+    true
+}
+
+// An earlier result in the block, or one a dominating block computed before any of its
+// instructions could leave it for a failure continuation.
+fn pr_reaches(idom: List[u64], seen: (u64, u64, bool), t: u64) -> bool {
+    let (_, block, clean) = seen
+    block == t || clean && pr_dominates(idom, block, t)
+}
+
+fn pr_idoms(f: PrFlow, n: u64) -> List[u64] {
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, n, PR_NONE)
+    for i in 0u64 .. list.len(f.order) {
+        at[f.order[i]] = i
+    }
+    let mut idom: List[u64] = ir.empty_list()
+    ir.fill(mut idom, n, PR_NONE)
+    idom[0] = 0
+    let mut moved = true
+    while moved {
+        moved = false
+        for t in f.order {
+            if t == 0 {
+                continue
+            }
+            let mut best = PR_NONE
+            for p in f.preds[t] {
+                if idom[p] == PR_NONE {
+                    continue
+                }
+                if best == PR_NONE {
+                    best = p
+                    continue
+                }
+                let mut a = p
+                let mut b = best
+                while a != b {
+                    while at[a] > at[b] {
+                        a = idom[a]
+                    }
+                    while at[b] > at[a] {
+                        b = idom[b]
+                    }
+                }
+                best = a
+            }
+            if best != idom[t] {
+                idom[t] = best
+                moved = true
+            }
+        }
+    }
+    idom
+}
+
+fn pr_reuse(mut w: ir.Body) -> bool {
+    let Some(f) = pr_flow(w) else {
+        return false
+    }
+    let n = list.len(w.blocks)
+    let idom = pr_idoms(f, n)
+    let names = pr_pure_names()
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut binary: Map[(ir.BinaryOp, ir.Int, u32, u32), (u64, u64, bool)] = map.new()
+    let mut compare: Map[(ir.CompareOp, ir.Int, u32, u32), (u64, u64, bool)] = map.new()
+    let mut calls: Map[(u64, u32, u32), (u64, u64, bool)] = map.new()
+    let mut any = false
+    for t in f.order {
+        let mut clean = true
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            if k > int.widen(w.blocks[t].insts.start) && ir.fail_of(w, w.insts[k - 1]) != None {
+                clean = false
+            }
+            match w.insts[k] {
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                    let key = (op, ty, pr_v(to, l).id, pr_v(to, x).id)
+                    if let Some(s) = ir.map_get(binary, key) && pr_reaches(idom, s, t) {
+                        to[ir.value_name(r)] = pr_first(s)
+                        gone[k] = true
+                        any = true
+                    } else {
+                        ir.map_insert(mut binary, key, (ir.value_name(r), t, clean))
+                    }
+                }
+                ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+                    let key = (op, ty, pr_v(to, l).id, pr_v(to, x).id)
+                    if let Some(s) = ir.map_get(compare, key) && pr_reaches(idom, s, t) {
+                        to[ir.value_name(r)] = pr_first(s)
+                        gone[k] = true
+                        any = true
+                    } else {
+                        ir.map_insert(mut compare, key, (ir.value_name(r), t, clean))
+                    }
+                }
+                ir.Call(call: c) => {
+                    let row = w.calls[int.widen(c.id)]
+                    let which = pr_pure_call(w, row, names)
+                    if which == PR_NONE {
+                        continue
+                    }
+                    let mut operand: List[u32] = [0u32, 0u32]
+                    for i in 0u64 .. int.widen(row.args.len) {
+                        if let ir.ByValue(v) = w.args[int.widen(row.args.start) + i] {
+                            operand[i] = pr_v(to, v).id
+                        }
+                    }
+                    if row.args.len == 1 {
+                        operand[1] = operand[0]
+                    }
+                    let key = (which, operand[0], operand[1])
+                    let r = ir.value_name(w.pool[int.widen(row.results.start)])
+                    if let Some(s) = ir.map_get(calls, key) && pr_reaches(idom, s, t) {
+                        to[r] = pr_first(s)
+                        gone[k] = true
+                        any = true
+                    } else {
+                        ir.map_insert(mut calls, key, (r, t, clean))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if any {
+        pr_apply(mut w, to, gone)
+    }
+    any
+}
+
+fn pr_first(seen: (u64, u64, bool)) -> u64 {
+    let (value, _, _) = seen
+    value
+}
