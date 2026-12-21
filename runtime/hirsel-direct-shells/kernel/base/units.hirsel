@@ -36,9 +36,18 @@ fn notify_dispatchers(ctx: u64) noalloc {
 @private_kernel
 fn notify_pool(pool: u64) noalloc {
     rt.fence(SeqCst)
-    if rt.atomic_load64(pool + 32, SeqCst) != 0 {
-        let old = rt.atomic_fetch_add32(pool + 12, 1, Release)
-        wake_one(pool + 12)
+    // The low bit reserves one wake among the registered sleepers. A
+    // relay can publish several times before the first sleeper runs.
+    let mut idle = rt.atomic_load64(pool + 32, SeqCst)
+    while idle != 0 && (idle & 1) == 0 {
+        let prior = rt.atomic_cas64(pool + 32, idle, idle + 1, SeqCst)
+        if prior == idle {
+            let old = rt.atomic_fetch_add32(pool + 12, 1, Release)
+            wake_one(pool + 12)
+            idle = 0
+        } else {
+            idle = prior
+        }
     }
 }
 
@@ -543,27 +552,44 @@ fn run_unit(w: u64, t: u64) noalloc {
 }
 
 @private_kernel
+fn find_unit(w: u64, pool: u64, index: u64, wake: u64) -> u64 noalloc {
+    let mut t = next_unit(w, index, wake)
+    if t == 0 {
+        let peer = donor(pool)
+        if peer != 0 {
+            t = next_unit(peer, index, wake)
+        }
+    }
+    t
+}
+
+@private_kernel
 fn worker_main(w: u64) -> u64 noalloc {
     let a = rt.borrow(Worker, w)
     let pool = a.pool
     let wake = rt.stack_alloc(8, 8)
     while rt.atomic_load64(pool + 16, Acquire) == 0 {
         rt.store64(wake, 0xffffffffffffffff)
-        let mut t = next_unit(w, a.index, wake)
+        let mut t = find_unit(w, pool, a.index, wake)
         if t == 0 {
-            // Publish idle before looking for a donor. A concurrent post
-            // either changes the ticket or is visible in the ready index.
-            let previous = rt.atomic_fetch_add64(pool + 32, 1, SeqCst)
+            // Sample before registering so even a wake before the
+            // wait syscall obliges a worker to retire the reservation.
             let ticket = rt.atomic_load32(pool + 12, Acquire)
-            let peer = donor(pool)
-            if peer != 0 {
-                // An idle worker takes one whole unit per imbalance.
-                t = next_unit(peer, a.index, wake)
-            } else if rt.atomic_load64(ready_map(pool), Acquire) == 0
+            let previous = rt.atomic_fetch_add64(pool + 32, 2, SeqCst)
+            if rt.atomic_load64(ready_map(pool), Acquire) == 0
                 && rt.atomic_load64(pool + 16, Acquire) == 0 {
                 park_until(pool + 12, ticket, rt.load64(wake))
             }
-            let old = rt.atomic_fetch_sub64(pool + 32, 1, SeqCst)
+            t = find_unit(w, pool, a.index, wake)
+            // Retire before checking for more work. A racing post
+            // either gets a fresh wake or is covered by this check.
+            let old = rt.atomic_fetch_sub64(pool + 32, 2, SeqCst)
+            if (old & 1) != 0 {
+                let pending = rt.atomic_fetch_and64(pool + 32, 0xfffffffffffffffe, SeqCst)
+                if (pending & 1) != 0 && rt.atomic_load64(ready_map(pool), Acquire) != 0 {
+                    notify_pool(pool)
+                }
+            }
         }
         if t != 0 {
             run_unit(w, t)

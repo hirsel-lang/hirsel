@@ -130,6 +130,18 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     assert(!joined);
     // Joining nested units must make progress even with a single worker.
     assert(collect(ctx, launch(ctx, batch, n, 65536)) == mask);
+    // The publisher cannot help drain its queue while inside the barrier.
+    // Each burst must bring every other worker back into service.
+    if (eager && width > 1) {
+        Word tasks[4];
+        for (unsigned round = 0; round < 16; ++round) {
+            for (unsigned i = 1; i < width; ++i) tasks[i] = launch(ctx, identify, n, 4096);
+            Word seen;
+            assert(!identify(ctx, &seen, &n));
+            for (unsigned i = 1; i < width; ++i) seen |= collect(ctx, tasks[i]);
+            assert(seen == mask);
+        }
+    }
     assert(!joined);
     return 0;
 }
