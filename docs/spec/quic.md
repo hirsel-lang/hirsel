@@ -606,6 +606,8 @@ at each of these points. QUIC sends no CONNECTION_CLOSE for that failure.
   windows must fit QUIC varints and pool page numbers must fit the usable u32 range.
   An unrepresentable window gives `ReceiveWindow`. The client reserves before starting
   TLS. On insufficient backing it returns `Capacity` without sending an Initial.
+  Reservation funds every page but touches none. A page is zeroed when it first holds
+  received data, and freed pages are reused before untouched ones.
 - The server checks the Initial's protection, token and admission limits, then reserves
   the CID tables. It reserves the receive pool and in-flight tables when the ClientHello
   selects a QUIC-3 listener profile, sized by that profile. Until selection the
