@@ -1,0 +1,240 @@
+// A wide aggregate stays in the frame slots that received it. Its words are named by
+// run, above every value id, and each is read where it is used. Nothing writes the
+// slots of a run between its first and last use, so a late read sees the same word.
+const WIDE: u64 = 64
+
+const RUN_WORDS: u32 = 0x8000_0000
+
+fn run_words(mut l: Lower, slot: u32, n: u64) -> List[ir.ValueId] {
+    let first = l.run_end
+    ir.push(mut l.runs, PrivateResult(first: first, count: n, slot: slot))
+    l.run_end += ir.narrow(n)
+    let mut out: List[ir.ValueId] = list.with_capacity(n)
+    for j in 0u64 .. n {
+        ir.push(mut out, ir.ValueId(id: first + ir.narrow(j)))
+    }
+    out
+}
+
+// The words from `i` on that sit in consecutive slots, and the slot of the first.
+fn run_from(l: Lower, xs: List[ir.ValueId], i: u64) -> (u64, u32) {
+    let id = xs[i].id
+    if id < RUN_WORDS {
+        return (0, check.NONE)
+    }
+    let mut lo = 0u64
+    let mut hi = list.len(l.runs)
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if l.runs[mid].first <= id {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let row = l.runs[lo]
+    let start = id - row.first
+    let left = row.count - int.widen(start)
+    let mut n = 1u64
+    while n < left && i + n < list.len(xs) && xs[i + n].id == id + ir.narrow(n) {
+        n += 1
+    }
+    (n, row.slot - start)
+}
+
+// The slot of the first word when all of `xs` is one run.
+fn whole_run(l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
+    if list.is_empty(xs) {
+        return None
+    }
+    let (n, slot) = run_from(l, xs, 0)
+    if n == list.len(xs) {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+fn real(mut l: Lower, v: ir.ValueId) -> ir.ValueId {
+    if v.id < RUN_WORDS {
+        return v
+    }
+    let (_, slot) = run_from(l, [v], 0)
+    let a = slot_address(mut l, slot)
+    load(mut l, a)
+}
+
+fn reals(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = list.with_capacity(list.len(xs))
+    for x in xs {
+        ir.push(mut out, real(mut l, x))
+    }
+    out
+}
+
+fn real_inst(mut l: Lower, take inst: ir.Inst) -> ir.Inst {
+    match inst {
+        ir.Binary(op: op, ty: ty, result: r, left: a, right: b, fail: f) => {
+            let x = real(mut l, a)
+            let y = real(mut l, b)
+            ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f)
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: a, right: b) => {
+            let x = real(mut l, a)
+            let y = real(mut l, b)
+            ir.Compare(op: op, ty: ty, result: r, left: x, right: y)
+        }
+        ir.Store(address: a, value: v) => ir.Store(address: a, value: real(mut l, v)),
+        _ => inst,
+    }
+}
+
+fn real_term(mut l: Lower, take term: ir.Terminator) -> ir.Terminator {
+    match term {
+        ir.Branch(condition: v, yes: y, no: n) => {
+            ir.Branch(condition: real(mut l, v), yes: y, no: n)
+        }
+        ir.Switch(value: v, arms: a, otherwise: o) => {
+            ir.Switch(value: real(mut l, v), arms: a, otherwise: o)
+        }
+        ir.Raise(cause: ir.Capacity(requested: r, available: a), cleanup: k) => {
+            let x = real(mut l, r)
+            let y = real(mut l, a)
+            ir.Raise(cause: ir.Capacity(requested: x, available: y), cleanup: k)
+        }
+        _ => term,
+    }
+}
+
+fn real_step(mut l: Lower, s: ir.Step) -> ir.Step {
+    match s {
+        ir.Index(v) => ir.Index(real(mut l, v)),
+        ir.Element(v) => ir.Element(real(mut l, v)),
+        ir.Byte(v) => ir.Byte(real(mut l, v)),
+        _ => s,
+    }
+}
+
+fn move_words(mut l: Lower, dst: ir.AddressId, src: ir.AddressId, n: u64) {
+    let to = value(mut l)
+    emit(mut l, ir.Locate(result: to, address: dst))
+    let from = value(mut l)
+    emit(mut l, ir.Locate(result: from, address: src))
+    let size = constant(mut l, 8 * n)
+    let _ = runtime3(mut l, "move_bytes", to, from, size, 0, false)
+}
+
+// Take `n` words at `src` into slots nothing else names.
+fn wide_copy(mut l: Lower, src: ir.AddressId, n: u64) -> List[ir.ValueId] {
+    let slot = slots_for(mut l, n)
+    let dst = slot_address(mut l, slot)
+    move_words(mut l, dst, src, n)
+    run_words(mut l, slot, n)
+}
+
+// `xs` read out of its slots, which are about to be cleared.
+fn detach(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if let Some(slot) = whole_run(l, xs) && list.len(xs) >= LARGE_ARGUMENT {
+        let src = slot_address(mut l, slot)
+        return wide_copy(mut l, src, list.len(xs))
+    }
+    reals(mut l, xs)
+}
+
+// Record that a binding names these slots. False when an earlier one already does.
+fn claim(mut l: Lower, slot: u32, n: u64) -> bool {
+    let top: u64 = int.widen(slot)
+    for (s, count) in l.claims {
+        let other: u64 = int.widen(s)
+        if top < other + n && other < top + count {
+            return false
+        }
+    }
+    ir.push(mut l.claims, (slot, n))
+    true
+}
+
+// The slots of `xs` as the home of a new binding, unless another binding names them.
+fn adopt(mut l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
+    if list.len(xs) < LARGE_ARGUMENT {
+        return None
+    }
+    let slot = whole_run(l, xs)?
+    if claim(mut l, slot, list.len(xs)) {
+        Some(slot)
+    } else {
+        None
+    }
+}
+
+fn bind_words(mut l: Lower, local: u64, take xs: List[ir.ValueId]) {
+    let mut i = 0u64
+    while i < list.len(xs) {
+        let (n, slot) = run_from(l, xs, i)
+        if n == 0 {
+            i += 1
+            continue
+        }
+        let _ = claim(mut l, slot, n)
+        i += n
+    }
+    let row = bind_local(mut l, local)
+    l.locals[row].words = take xs
+}
+
+// A block that receives a value of `n` words through `jump`, a wide one in slots.
+fn join_block(mut l: Lower, n: u64) -> u32 {
+    if n < WIDE {
+        return block(mut l, n)
+    }
+    let b = block(mut l, 0)
+    let slot = slots_for(mut l, n)
+    let xs = run_words(mut l, slot, n)
+    ir.push(mut l.joins, (b, xs))
+    b
+}
+
+fn wide_join(l: Lower, b: u32) -> List[ir.ValueId] {
+    let mut i = list.len(l.joins)
+    while i > 0 {
+        i -= 1
+        if l.joins[i].0 == b {
+            return ir.dup(l.joins[i].1)
+        }
+    }
+    ir.empty_list()
+}
+
+fn real_args(mut l: Lower, args: List[ir.Arg]) -> List[ir.Arg] {
+    let mut out: List[ir.Arg] = list.with_capacity(list.len(args))
+    for x in args {
+        ir.push(
+            mut out,
+            match x {
+                ir.ByValue(v) => ir.ByValue(real(mut l, v)),
+                _ => x,
+            },
+        )
+    }
+    out
+}
+
+// A fresh value of type `t` kept in slots until its scope closes; the first slot. With
+// `whole`, nothing reads a part of `v` after clearing it, so `v` can keep its own slots.
+fn spill(mut l: Lower, v: List[ir.ValueId], t: u32, whole: bool) -> u32 {
+    let own = if whole {
+        adopt(mut l, v)
+    } else {
+        None
+    }
+    let s = match own {
+        Some(slot) => slot,
+        None => {
+            let slot = slots_for(mut l, list.len(v))
+            store_slots(mut l, slot, v)
+            slot
+        }
+    }
+    ir.push(mut l.scope, Spill(slot: s, ty: t))
+    s
+}
