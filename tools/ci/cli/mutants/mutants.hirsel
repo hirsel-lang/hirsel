@@ -488,55 +488,103 @@ pub fn apply(source: String, m: Mutant) -> String {
     out
 }
 
-pub type Status = Killed | Survived | Unviable
+pub type Status = Killed | Survived | Unviable | TimedOut | Crashed
 
 pub fn status_name(s: Status) -> String {
     match s {
         Killed => "killed",
         Survived => "survived",
         Unviable => "unviable",
+        TimedOut => "timed_out",
+        Crashed => "crashed",
     }
 }
 
-// The failing definitions of one `hirsel test --json` result line, when it reports any.
-fn failed(raw: String) -> Option[String] {
-    let mut names: List[String] = list.new()
+// How one executed law ended: passed, failed its own check, ran out of time, or died.
+type Ending = Passed | Failed | Late | Died
+
+// One row of a `hirsel test --json` result.
+type Row {
+    definition: String,
+    source: String,
+    ending: Ending,
+}
+
+// A failing row's cause, as `hirsel test` names it. A law that returns Err exits 1 ("error");
+// a runtime fault names its kind. A timeout, a step budget, a signal or an unexplained exit
+// status is not the law catching the mutant.
+fn ending(passed: bool, timed_out: bool, kind: Option[String]) -> Option[Ending] {
+    if passed {
+        return Some(Passed)
+    }
+    if timed_out {
+        return Some(Late)
+    }
+    let k = kind?
+    if k == "timed_out" || k == "OutOfTime" {
+        return Some(Late)
+    }
+    if k == "signal" || k == "exit" {
+        return Some(Died)
+    }
+    let semantic: List[
+        String,
+    ] = ["error", "Fail", "Overflow", "Bounds", "Division", "Unwrap", "Capacity"]
+    if list.contains(semantic, k) {
+        return Some(Failed)
+    }
+    None
+}
+
+fn text_at(x: std.json.Json, key: String) -> Option[String] {
+    Some(string.from(std.json.as_text(std.json.field(x, key)?)?))
+}
+
+fn flag_at(x: std.json.Json, key: String) -> Option[bool] {
+    std.json.as_bool(std.json.field(x, key)?)
+}
+
+// The rows of one `hirsel test --json` result line: None when the line carries no result,
+// Error when a row is malformed.
+fn rows(raw: String) -> Option[Result[List[Row], String]] {
+    let mut out: List[Row] = list.new()
     region r {
         let Ok(doc) = std.json.parse(r, raw) else {
             return None
         }
         let result = std.json.field(doc, "result")?
         let tests = std.json.field(result, "tests")?
-        let n = std.json.array_len(tests)?
+        let Some(n) = std.json.array_len(tests) else {
+            return Some(Error("malformed result: tests is not an array"))
+        }
         for i in 0u64 .. n {
             let Some(t) = std.json.array_get(tests, i) else {
-                continue
+                return Some(Error("malformed result row \(i)"))
             }
-            let passed = match std.json.field(t, "passed") {
-                Some(p) => match std.json.as_bool(p) {
-                    Some(true) => true,
-                    _ => false,
-                },
+            let Some(definition) = text_at(t, "definition") else {
+                return Some(Error("malformed result row \(i): no definition"))
+            }
+            let Some(source) = text_at(t, "source") else {
+                return Some(Error("malformed result row \(i) (\(definition)): no source"))
+            }
+            let Some(passed) = flag_at(t, "passed") else {
+                return Some(Error("malformed result row \(i) (\(definition)): no passed"))
+            }
+            let timed_out = match flag_at(t, "timed_out") {
+                Some(b) => b,
                 None => false,
             }
-            if !passed {
-                let name = match std.json.field(t, "definition") {
-                    Some(d) => match std.json.as_text(d) {
-                        Some(s) => string.from(s),
-                        None => "?",
-                    },
-                    None => "?",
-                }
-                list.push(mut names, take name)
+            let kind = match std.json.field(t, "failure") {
+                Some(f) => text_at(f, "kind"),
+                None => None,
             }
+            let Some(e) = ending(passed, timed_out, kind) else {
+                return Some(Error("malformed result row \(i) (\(definition)): unknown failure"))
+            }
+            list.push(mut out, Row(definition: take definition, source: take source, ending: e))
         }
     }
-    if list.is_empty(names) {
-        return None
-    }
-    let mut joined = string.new()
-    string.join(mut joined, names, ", ")
-    Some(take joined)
+    Some(Ok(take out))
 }
 
 // The error code and message of one `hirsel test --json` envelope line, when it carries one.
@@ -564,21 +612,81 @@ fn last_line(text: String) -> Option[String] {
     last
 }
 
-/// A `hirsel test --json` run under a mutant of a file in `package`: survived when it passed,
-/// killed when a JSON result line names failing laws (the last such line, with their names), and
-/// unviable when the compiler refused a source of `package` (with the first line of the refusal).
-/// Any other failure is the toolchain or the environment, not the mutant (a restaged compiler
-/// whose libraries no longer match, a launcher refusal, a crash), and is an error that aborts
-/// the campaign.
+fn joined(names: List[String]) -> String {
+    let mut out = string.new()
+    string.join(mut out, names, ", ")
+    out
+}
+
+// The verdict of one complete result: every expected law ran here (none replayed from a cache,
+// none missing, none foreign). Killed when a law failed its own check; otherwise timed out or
+// crashed when one did; survived when all passed and the run exited 0.
+fn judge(expected: List[String], code: u64, rows: List[Row]) -> Result[(Status, String), String] {
+    if list.is_empty(rows) {
+        return Error("exit \(code): a result with no rows")
+    }
+    let mut seen: List[String] = list.new()
+    let mut killed: List[String] = list.new()
+    let mut late: List[String] = list.new()
+    let mut died: List[String] = list.new()
+    for row in rows {
+        if row.source != "executed" {
+            return Error("exit \(code): \(row.definition) was \(row.source), not executed")
+        }
+        if !list.contains(expected, row.definition) {
+            return Error("exit \(code): unexpected row \(row.definition)")
+        }
+        if list.contains(seen, row.definition) {
+            return Error("exit \(code): duplicate row \(row.definition)")
+        }
+        list.push(mut seen, string.from(row.definition))
+        match row.ending {
+            Passed => {}
+            Failed => list.push(mut killed, string.from(row.definition)),
+            Late => list.push(mut late, string.from(row.definition)),
+            Died => list.push(mut died, string.from(row.definition)),
+        }
+    }
+    for e in expected {
+        if !list.contains(seen, e) {
+            return Error("exit \(code): missing row \(e)")
+        }
+    }
+    let all_passed = list.is_empty(killed) && list.is_empty(late) && list.is_empty(died)
+    if code == 0 && !all_passed {
+        return Error("exit 0 with a failing row")
+    }
+    if !list.is_empty(killed) {
+        return Ok((Killed, joined(killed)))
+    }
+    if !list.is_empty(late) {
+        return Ok((TimedOut, joined(late)))
+    }
+    if !list.is_empty(died) {
+        return Ok((Crashed, joined(died)))
+    }
+    if code != 0 {
+        return Error("exit \(code) with every law passing")
+    }
+    Ok((Survived, string.new()))
+}
+
+/// A `hirsel test --json` run of the `expected` laws under a mutant of a file in `package`.
+/// The last JSON result line decides it, and only when it holds exactly one executed row per
+/// expected law: killed when a law failed its own check (an Err or a runtime fault, with their
+/// names), timed out or crashed when a law ran out of time or died instead (neither is a kill),
+/// survived when every law passed and the run exited 0. Unviable when the compiler refused a
+/// source of `package` (with the first line of the refusal). A missing, malformed, cached or
+/// foreign row, a refusal elsewhere (a restaged compiler whose libraries no longer match, a
+/// launcher refusal) or a run without a result is the toolchain or the environment, not the
+/// mutant, and is an error that aborts the campaign, whatever the exit status.
 pub fn classify(
     package: String,
+    expected: List[String],
     code: u64,
     out: String,
     err: String,
 ) -> Result[(Status, String), String] {
-    if code == 0 {
-        return Ok((Survived, string.new()))
-    }
     let mut lines: List[String] = list.new()
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(out, at) {
@@ -589,15 +697,19 @@ pub fn classify(
     while k > 0 {
         k = k - 1
         if string.starts_with(lines[k], "{") {
-            if let Some(names) = failed(lines[k]) {
-                return Ok((Killed, take names))
+            match rows(lines[k]) {
+                Some(Ok(found)) => return judge(expected, code, found),
+                Some(Error(why)) => return Error("exit \(code): \(why)"),
+                None => {}
             }
             if let Some((what, message)) = refusal(lines[k]) {
                 let first = match string.next_line(message, 0) {
                     Some((line, _)) => string.from(string.trim(line)),
                     None => string.new(),
                 }
-                if what == "check_refused" && string.starts_with(first, "\(package)/") {
+                if code != 0
+                    && what == "check_refused"
+                    && string.starts_with(first, "\(package)/") {
                     return Ok((Unviable, take first))
                 }
                 return Error("exit \(code), \(what): \(first)")
@@ -611,5 +723,5 @@ pub fn classify(
             None => "no output",
         },
     }
-    Error("exit \(code): \(why)")
+    Error("exit \(code) without a result: \(why)")
 }
