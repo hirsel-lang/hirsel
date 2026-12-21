@@ -1,0 +1,183 @@
+pub const ROUTE: String = "runners/synth"
+
+pub const CLOCK: String = "synth/clock/empty"
+
+pub type Case: key {
+    row: model.catalog.Row,
+    ops: u64,
+    work: List[u64],
+    trace_bytes: u64
+}
+
+pub fn case(route: String, path: String, gated: bool, ops: u64, words: u64) -> Case {
+    let (shard, _) = option.unwrap(string.split_once(path, "/"))
+    let family = decl.Family(
+        route: clone(route),
+        shard: string.from(shard),
+        cadence: Nightly,
+        owner: "verification",
+        host_class: "i9",
+        requires: ["reserved-cores"],
+        budget: model.catalog.Budget(wall_s: 300, rss_bytes: 2147483648, cpus: 1),
+    )
+    let id = "synth/\(path)"
+    let mut row = decl.row(
+        family,
+        id,
+        if id == CLOCK {
+            [decl.tally("clock_intervals")]
+        } else {
+            [decl.wall_ns("direct_two_batches_ns"), decl.wall_ns("rust_two_batches_ns")]
+        },
+    )
+    if !gated {
+        row.disposition = ReceiptOnly
+    }
+    Case(row: take row, ops: ops, work: [0, 0, 0, 0, 0], trace_bytes: words * 8)
+}
+
+pub fn clock() -> Case {
+    case(ROUTE, "clock/empty", false, 256, 256)
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let c = clock()
+    [clone(c.row)]
+}
+
+fn split(s: String, sep: String) -> List[String] {
+    let mut xs: List[String] = []
+    let mut at = 0u64
+    while let Some((v, next)) = string.next_split(s, at, sep) {
+        list.push(mut xs, string.from(v))
+        at = next
+    }
+    take xs
+}
+
+fn count(s: String) -> Result[u64, String] {
+    let parsed: Result[u64, ParseError] = int.parse(s)
+    Ok(parsed ?=> |_| "invalid synthetic count")
+}
+
+fn total(a: u64, b: u64) -> Result[u64, String] {
+    let Some(n) = int.checked_add(a, b) else {
+        return Error("interval overflow")
+    }
+    Ok(n)
+}
+
+pub type Window {
+    mode: String,
+    host: String,
+    cpu: u64,
+    fold: u64,
+    metrics: List[model.wire.Metric],
+    notes: List[model.wire.Evidence]
+}
+
+/// Only the driver emits a window, after comparing both full decision streams and
+/// checking the placement and result of each actual launch. Preserve its raw file.
+pub fn decode(spec: Case, images: String, window: u64, line: String) -> Result[Window, String] {
+    let pins = split(images, " ")
+    if list.len(pins) != 7
+        || pins[0] != "images"
+        || pins[1] != "direct"
+        || pins[2] != "release"
+        || pins[3] != "none"
+        || pins[5] != "rust"
+        || !model.wire.is_hex(pins[4], 64)
+        || !model.wire.is_hex(pins[6], 64)
+        || pins[4] == pins[6] {
+        return Error("invalid synthetic images")
+    }
+    let xs = split(line, " ")
+    if list.len(xs) != 21
+        || (xs[0] != "sample" && xs[0] != "dry")
+        || xs[1] != spec.row.id
+        || count(xs[2])? != window
+        || !model.wire.is_id(xs[3]) {
+        return Error("wrong synthetic window or placement")
+    }
+    if count(xs[5])? != spec.ops || count(xs[12])? != spec.trace_bytes || list.len(spec.work) != 5 {
+        return Error("incomplete synthetic decision trace")
+    }
+    let fold = count(xs[6])?
+    for i in 0u64 .. 5u64 {
+        if count(xs[7 + i])? != spec.work[i] {
+            return Error("wrong synthetic work certificate")
+        }
+    }
+    let order: List[String] = ["H", "R", "R", "H"]
+    let empty = spec.row.id == CLOCK
+    let mut ns: List[u64] = []
+    for i in 0u64 .. 4u64 {
+        if xs[13 + 2 * i] != order[i] {
+            return Error("unbalanced synthetic window")
+        }
+        let raw = xs[14 + 2 * i]
+        if xs[0] == "dry" {
+            if raw != "-" {
+                return Error("timings in dry window")
+            }
+        } else if empty {
+            let intervals = split(raw, ",")
+            if list.len(intervals) != spec.ops {
+                return Error("missing clock intervals")
+            }
+            for value in intervals {
+                let _ = count(value)?
+            }
+        } else {
+            let v = count(raw)?
+            if v == 0 {
+                return Error("zero batch interval")
+            }
+            list.push(mut ns, v)
+        }
+    }
+    let metrics: List[model.wire.Metric] = if xs[0] == "dry" {
+        []
+    } else if empty {
+        [decl.whole("clock_intervals", 4 * spec.ops)]
+    } else {
+        [
+            decl.whole("direct_two_batches_ns", total(ns[0], ns[3])?),
+            decl.whole("rust_two_batches_ns", total(ns[1], ns[2])?),
+        ]
+    }
+    let notes: List[
+        model.wire.Evidence,
+    ] = [
+        decl.note("synth.images", images),
+        decl.note("synth.window", "\(window) HRRH"),
+        decl.note("synth.answer", "\(spec.ops) \(fold) \(spec.trace_bytes)"),
+        decl.note("synth.work", "\(xs[7]) \(xs[8]) \(xs[9]) \(xs[10]) \(xs[11])"),
+        decl.note("synth.raw", std.sha256.hex(string.as_bytes(line))),
+    ]
+    Ok(Window(
+        mode: clone(xs[0]),
+        host: clone(xs[3]),
+        cpu: count(xs[4])?,
+        fold: fold,
+        metrics: take metrics,
+        notes: take notes,
+    ))
+}
+
+pub fn observe(
+    c: decl.Context,
+    spec: Case,
+    images: String,
+    window: u64,
+    line: String,
+) -> Result[model.wire.Sample, String] {
+    let v = decode(spec, images, window, line)?
+    if v.mode != "sample"
+        || v.host != c.host.id
+        || list.len(c.host.cpus) != 1
+        || v.cpu != c.host.cpus[0].cpu {
+        return Error("missing timings or wrong placement")
+    }
+    decl.measured(c, spec.row, 4, clone(v.metrics), clone(v.notes))
+}
