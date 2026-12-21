@@ -1,3 +1,22 @@
+const chacha_dispatch: u64 = 0
+
+@private_kernel
+fn chacha_avx2_mode() -> u64 noalloc {
+    let slot = rt.global(chacha_dispatch)
+    let cached = rt.atomic_load64(slot, Acquire)
+    if cached == 0 {
+        let mode = rt.avx2_supported()
+        let previous = rt.atomic_cas64(slot, 0, mode + 1, AcqRel)
+        if previous == 0 {
+            mode
+        } else {
+            previous - 1
+        }
+    } else {
+        cached - 1
+    }
+}
+
 @private_kernel
 fn auth_block(state: u64, chacha: bool, mode: u64, blk: u64) noalloc {
     if chacha {
@@ -16,7 +35,11 @@ fn auth_block(state: u64, chacha: bool, mode: u64, blk: u64) noalloc {
 fn auth_parts(state: u64, chacha: bool, mode: u64, a: u64, n: u64, b: u64, m: u64) noalloc {
     let tmp = rt.stack_alloc(16, 8)
     let mut i = 0
-    if mode != 0 && n >= 16 {
+    if chacha && n >= 16 {
+        let blocks = n >> 4
+        rt.poly1305_blocks(state, a, blocks, 1)
+        i = blocks << 4
+    } else if mode != 0 && n >= 16 {
         rt.ghash_blocks(state + 16, rt.load64(state), a, n >> 4, mode)
         i = (n >> 4) << 4
     }
@@ -39,7 +62,11 @@ fn auth_parts(state: u64, chacha: bool, mode: u64, a: u64, n: u64, b: u64, m: u6
         }
         auth_block(state, chacha, mode, tmp)
     }
-    if mode != 0 && m - j >= 16 {
+    if chacha && m - j >= 16 {
+        let blocks = (m - j) >> 4
+        rt.poly1305_blocks(state, b + j, blocks, 1)
+        j = j + (blocks << 4)
+    } else if mode != 0 && m - j >= 16 {
         let blocks = (m - j) >> 4
         rt.ghash_blocks(state + 16, rt.load64(state), b + j, blocks, mode)
         j = j + (blocks << 4)
@@ -59,7 +86,7 @@ fn auth_parts(state: u64, chacha: bool, mode: u64, a: u64, n: u64, b: u64, m: u6
 @private_kernel
 fn cipher_stream(
     chacha: bool,
-    key: u64,
+    st: u64,
     keys: u64,
     end: u64,
     iv: u64,
@@ -69,10 +96,21 @@ fn cipher_stream(
 ) noalloc {
     let buf = rt.stack_alloc(64, 8)
     let mut i = 0
-    while i < n {
-        if chacha {
-            chacha_block(key, 1 + (i >> 6), iv, buf)
-        } else {
+    if chacha {
+        let blocks = n >> 6
+        if blocks != 0 {
+            rt.chacha20_xor(st, src, dst, blocks, chacha_avx2_mode())
+            i = blocks << 6
+        }
+        let rem = n - i
+        if rem != 0 {
+            rt.zero(buf, 64)
+            rt.copy(buf, src + i, rem)
+            rt.chacha20_xor(st, buf, buf, 1, 0)
+            rt.copy(dst + i, buf, rem)
+        }
+    } else {
+        while i < n {
             let mut j = 0
             while j < 64 {
                 rt.store64(buf + j, rt.load64(iv))
@@ -83,22 +121,22 @@ fn cipher_stream(
                 j = j + 16
             }
             aes_portable(keys, end, buf)
+            let count = if n - i < 64 {
+                n - i
+            } else {
+                64
+            }
+            let mut at = 0
+            while count - at >= 8 {
+                rt.store64(dst + i + at, rt.load64(src + i + at) ^ rt.load64(buf + at))
+                at = at + 8
+            }
+            while at < count {
+                rt.store8(dst + i + at, rt.load8(src + i + at) ^ rt.load8(buf + at))
+                at = at + 1
+            }
+            i = i + count
         }
-        let count = if n - i < 64 {
-            n - i
-        } else {
-            64
-        }
-        let mut at = 0
-        while count - at >= 8 {
-            rt.store64(dst + i + at, rt.load64(src + i + at) ^ rt.load64(buf + at))
-            at = at + 8
-        }
-        while at < count {
-            rt.store8(dst + i + at, rt.load8(src + i + at) ^ rt.load8(buf + at))
-            at = at + 1
-        }
-        i = i + count
     }
     rt.wipe(buf, 64)
 }
@@ -188,6 +226,7 @@ fn authenticated_cipher(
 ) -> bool noalloc {
     let state = rt.stack_alloc(bytes[PolyState], 8)
     let buf = rt.stack_alloc(96, 8)
+    let st = rt.stack_alloc(64, 8)
     let iv = buf + 64
     let tag = buf + 80
     let chacha = suite == 2
@@ -195,7 +234,13 @@ fn authenticated_cipher(
     rt.store64(iv, rt.load64(nonce))
     rt.store32(iv + 8, rt.load32(nonce + 8))
     if chacha {
-        chacha_block(key, 0, iv, buf)
+        rt.store64(st, 0x3320646e61707865)
+        rt.store64(st + 8, 0x6b20657479622d32)
+        rt.copy(st + 16, key, 32)
+        rt.store32(st + 48, 0)
+        rt.copy(st + 52, iv, 12)
+        rt.zero(buf, 64)
+        rt.chacha20_xor(st, buf, buf, 1, 0)
         poly_init(state, buf)
     } else {
         if mode != 0 {
@@ -222,7 +267,7 @@ fn authenticated_cipher(
         gcm_body(enc, mode, keys, end >> 6, iv, src, n, dst, state, buf)
     } else {
         if enc {
-            cipher_stream(chacha, key, keys, end, iv, src, n, dst)
+            cipher_stream(chacha, st, keys, end, iv, src, n, dst)
         }
         auth_parts(
             state,
@@ -257,7 +302,10 @@ fn authenticated_cipher(
         rt.store64(dst + n, rt.load64(tag))
         rt.store64(dst + n + 8, rt.load64(tag + 8))
     } else if ok && mode == 0 {
-        cipher_stream(chacha, key, keys, end, iv, src, n, dst)
+        cipher_stream(chacha, st, keys, end, iv, src, n, dst)
+    }
+    if chacha {
+        rt.wipe(st, 64)
     }
     rt.wipe(buf, 96)
     rt.wipe(state, bytes[PolyState])
