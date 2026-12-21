@@ -2,7 +2,8 @@
 
 A tape preserves observations from one execution for debugging and testing.
 Capture and replay need a recording-capable runtime. The standalone Direct
-compiler has no tape entry. Recording is outside the program
+compiler has no tape entry, but `hirsel tape verify`, `inspect`, `prune` and
+`export` work on tape files without one. Recording is outside the program
 ([CAP-9](spec/capabilities.md#cap-9-recording-is-outside-the-program)).
 
 A recording is not a way to make durable work. It is never synced, nothing resumes from it,
@@ -611,12 +612,12 @@ tokens, `Authorization` headers, `Random` bytes or environment values holds cred
 treated as **credential-bearing**:
 
 - its file is created readable only by its owner, at a path that does not exist yet;
-- `hirsel tape export PATH --out FILE` creates an authenticated, encrypted copy of the entire tape.
-  Export and replay read a shared, uniformly random 32-byte key from the file named by
-  `HIRSEL_TAPE_KEY_FILE`. Transfer the key separately. Export publishes only a complete
-  file and refuses an existing destination. For a platform capture, select the source
-  host with `--state DIR` or `HIRSEL_REPLAY_STATE`. An explicit `--state` requires the
-  source host to resolve the recording pin.
+- `hirsel tape export PATH --key-file KEY --out FILE` creates an authenticated, encrypted copy
+  of the entire tape, including one that a crash cut short. `KEY` names a file that holds exactly
+  32 uniformly random bytes. Transfer the key separately. Export requires an intact, supported
+  recording header, publishes only a complete file and refuses an existing destination. The copy
+  carries no assembly pin. `tape verify`, `tape inspect` and `tape prune` read a sealed tape
+  with the same `--key-file`, and `prune` writes its result unsealed.
 - `hirsel tape inspect PATH --include-credentials --out FILE` writes the header and
   stored frames to a new owner-only file. Frame positions start at one in each stream.
   A `REPEAT` occupies the positions of its expanded choices. A `TRUNCATED` record marks
@@ -840,7 +841,7 @@ A session shows more than the tape holds: values the run computed from delivered
 [Every tape is credential-bearing](#credentials), and so is every session.
 
 - A session requires the owner-only tape that replay requires. A sealed tape opens only with
-  `HIRSEL_TAPE_KEY_FILE`. A DAP launch carries a key file path and never a key.
+  its `--key-file`. A DAP launch carries a key file path and never a key.
 - An interactive session and a DAP session show values. They have the trust of the tape file.
 - Piped JSON shows each value's type, shape and xxh3-64 digest in place of the value, unless
   `--include-credentials` is given. Stacks, lines, branches taken, lengths and equality stay
@@ -1500,10 +1501,10 @@ between units moves as its designation, never as bytes.
 
 ### Offline verification
 
-`hirsel tape verify TAPE [--json]` checks a recording's structural integrity and cross-unit
+`hirsel tape verify TAPE [--key-file FILE] [--json]` checks a recording's structural integrity and cross-unit
 history consistency offline via `hirsel_tape_format::verify`, without executing guest code,
 requiring a compiler or binary, or printing payload bytes. It accepts both raw `.tape` files
-and sealed `.htseal` recordings (using `HIRSEL_TAPE_KEY_FILE` when sealed) and requires no
+and sealed `.htseal` recordings (with `--key-file` when sealed) and requires no
 `--include-credentials` flag because every violation witness is redacted.
 
 Checks performed in one linear index/stream pass plus graph verification (`C1`–`C7`).

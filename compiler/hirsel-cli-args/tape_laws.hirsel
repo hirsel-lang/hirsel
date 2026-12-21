@@ -1,4 +1,4 @@
-// `hirsel tape verify|inspect|prune` against format-36 recordings in a private temp directory.
+// `hirsel tape verify|inspect|prune|export` against format-36 recordings in a private temp directory.
 // Exit oracle: docs/spec/cli-tools.md (verify 0 Consistent, 1 Violated or Incomplete, 2 on
 // refusal) and docs/recording.md "Offline verification" (gap kinds Truncated, Unreadable).
 
@@ -50,7 +50,14 @@ fn encoded(format: u8, blob: Option[Bytes]) -> Bytes {
 fn run(d: Dir, words: List[String]) -> render.Output waits {
     let commands = table.table()
     match main.answer(commands, clone(words)) {
-        supplied.Tape(req) => tape_recording.serve(d, commands, req),
+        supplied.Tape(req) => tape_recording.serve(
+            d,
+            commands,
+            req,
+            scoped fn() -> Bytes waits {
+                counted(64)
+            },
+        ),
         _ => fail("\(words[1]) did not reach the tape server"),
     }
 }
@@ -225,4 +232,123 @@ fn check_publish(d: Dir) waits {
         assert(refused.status == 2u8)
     }
     assert(names(d) == after)
+}
+
+fn unhex(text: String) -> Bytes {
+    result.unwrap(std.hex.decode_string(text))
+}
+
+fn counted(first: u8) -> Bytes {
+    let mut out: Bytes = []
+    for i in 0u8 .. 32 {
+        list.push(mut out, first + i)
+    }
+    take out
+}
+
+// The expected bytes come from Python cryptography's HKDF and ChaCha20Poly1305 run over the
+// container in docs/recording.md: key 00..1f, salt 40..5f, plaintext "tape".
+@test
+fn sealed_tapes_match_the_documented_container_and_reject_every_cut() {
+    let root = counted(0)
+    let unpinned = unhex(
+        "48545345414c3100404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f00b6792dd2571f5c06b9f0829262c69fbbc94499e9",
+    )
+    let pinned = unhex(
+        "48545345414c3100404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f010707070707070707070707070707070707070707070707070707070707070707defdaa1b8e7d1442b6a0931493bded13e167d58d",
+    )
+    assert(tape_seal.seal(root, counted(64), b"tape") == Ok(clone(unpinned)))
+    assert(tape_seal.open(root, unpinned) == Ok(b"tape"))
+    assert(tape_seal.open(root, pinned) == Ok(b"tape"))
+    let mut repinned = clone(pinned)
+    repinned[41] = 8
+    assert(result.is_err(tape_seal.open(root, repinned)))
+
+    let mut data: Bytes = []
+    list.fill(mut data, 65536, 5u8)
+    let sealed = result.unwrap(tape_seal.seal(root, counted(64), data))
+    assert(list.len(sealed) == 65609)
+    assert(
+        std.sha256.hex(sealed)
+            == "5709c1f52b8043f06a247fd8d0fd3c2fa47b51e0496664361762fcc0d92f7051",
+    )
+    assert(tape_seal.open(root, sealed) == Ok(clone(data)))
+    for kept in [0u64, 8, 41, 56, 65592, 65593, 65608] {
+        assert(result.is_err(tape_seal.open(root, list.slice(sealed, 0, kept))))
+    }
+}
+
+@test
+fn exported_tapes_verify_only_with_their_key_and_never_replace_a_file(parent: Dir) waits {
+    in_temp(parent, check_export)
+}
+
+fn export_words(source: String, key: String, out: String) -> List[String] {
+    ["tape", "export", clone(source), "--key-file", clone(key), "--out", clone(out)]
+}
+
+fn check_export(d: Dir) waits {
+    let whole = recording(Some(b"abc"))
+    let cut = clone(list.slice(whole, 0, list.len(whole) - 5))
+    put(d, "a.tape", clone(whole))
+    put(d, "cut.tape", clone(cut))
+    put(d, "junk.tape", b"not a recording")
+    put(d, "format35.tape", encoded(35, None))
+    put(d, "key", counted(0))
+    put(d, "other", counted(1))
+    put(d, "short", b"short")
+
+    let first = run(d, export_words("a.tape", "key", "a.sealed"))
+    assert(first.status == 0u8)
+    assert(run(d, export_words("a.tape", "key", "b.sealed")).status == 0u8)
+    let root = counted(0)
+    let a = option.unwrap(bytes_of(d, "a.sealed"))
+    let b = option.unwrap(bytes_of(d, "b.sealed"))
+    assert(tape_seal.open(root, a) == Ok(clone(whole)))
+
+    let good = run(d, ["tape", "verify", "a.sealed", "--key-file", "key", "--json"])
+    assert(good.status == 0u8 && string.contains(good.out, "\"verdict\":\"Consistent\""))
+    let pruned = run(
+        d,
+        [
+            "tape",
+            "prune",
+            "a.sealed",
+            "--key-file",
+            "key",
+            "--out",
+            "p.tape",
+            "--keep-last-epochs",
+            "1",
+        ],
+    )
+    assert(pruned.status == 0u8 && bytes_of(d, "p.tape") == Some(recording(None)))
+
+    // A recording that a crash cut short still exports whole.
+    assert(run(d, export_words("cut.tape", "key", "cut.sealed")).status == 0u8)
+    assert(tape_seal.open(root, option.unwrap(bytes_of(d, "cut.sealed"))) == Ok(cut))
+
+    let before = names(d)
+    let refusals: List[
+        List[String],
+    ] = [
+        ["tape", "verify", "a.sealed"],
+        ["tape", "verify", "a.sealed", "--key-file", "other"],
+        ["tape", "verify", "a.tape", "--key-file", "key"],
+        ["tape", "export", "a.tape", "--out", "q"],
+        export_words("a.tape", "short", "q"),
+        export_words("a.tape", "missing", "q"),
+        export_words("a.tape", "key", "b.sealed"),
+        export_words("a.sealed", "key", "q"),
+        export_words("junk.tape", "key", "q"),
+        export_words("format35.tape", "key", "q"),
+    ]
+    for words in refusals {
+        let refused = run(d, clone(words))
+        if refused.status != 2u8 {
+            fail("expected a refusal: \(refused.out)")
+        }
+    }
+    assert(names(d) == before)
+    assert(bytes_of(d, "b.sealed") == Some(b))
 }

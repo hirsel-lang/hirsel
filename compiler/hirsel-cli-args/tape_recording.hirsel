@@ -1,4 +1,4 @@
-// Native `hirsel tape verify|inspect|prune` over format-36 recordings (docs/recording.md,
+// Native `hirsel tape verify|inspect|prune|export` over format-36 recordings (docs/recording.md,
 // "Offline verification"). A missing file or a recording whose header is unreadable or
 // unsupported is refused (exit 2). After an intact header, a cut or damaged block is a gap
 // and verify reports Incomplete (exit 1); a blob whose bytes contradict its digest is
@@ -7,6 +7,8 @@
 pub type Hash = Inline[u8, 32]
 
 const MAX_TAPE_BYTES: u64 = 16777216u64
+
+const MAX_SEALED_BYTES: u64 = 16781401u64
 
 pub type Gap {
     kind: String,
@@ -344,8 +346,10 @@ pub fn scan(data: Bytes, show: bool, prune1: bool) -> Result[Scan, String] {
 pub type Job {
     path: String,
     out: Option[String],
+    key: Option[String],
     inspect: bool,
     pruning: bool,
+    exporting: bool,
 }
 
 pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
@@ -354,9 +358,11 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
     }
     let inspect = cmd.name == "tape inspect"
     let pruning = cmd.name == "tape prune"
+    let exporting = cmd.name == "tape export"
     let mut credentials = false
     let mut keep = false
     let mut out: Option[String] = None
+    let mut key: Option[String] = None
     for opt in req.options {
         let flag = cmd.options[opt.option].names[0]
         if flag == "--include-credentials" {
@@ -376,6 +382,9 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
             if flag == "--out" {
                 out = Some(clone(s))
             }
+            if flag == "--key-file" {
+                key = Some(clone(s))
+            }
         }
     }
     if pruning && !keep {
@@ -384,7 +393,10 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
     if inspect && !credentials {
         return Error("tape inspect requires --include-credentials")
     }
-    if (inspect || pruning) && out == None {
+    if exporting && key == None {
+        return Error("expected --key-file FILE")
+    }
+    if (inspect || pruning || exporting) && out == None {
         return Error("expected --out FILE")
     }
     if let Some(o) = view out {
@@ -392,7 +404,7 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
             return Error("--out must be a relative path beneath the working directory")
         }
     }
-    Ok(Job(path: clone(path), out: take out, inspect, pruning))
+    Ok(Job(path: clone(path), out: take out, key: take key, inspect, pruning, exporting))
 }
 
 fn quoted(text: String) -> String {
@@ -444,7 +456,7 @@ fn success(
     }
     let kind = match cmd.name {
         "tape prune" => "Pruned",
-        "tape inspect" => "Exported",
+        "tape inspect" | "tape export" => "Exported",
         _ => "Consistent",
     }
     render.Output(
@@ -560,7 +572,11 @@ fn publish(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
 
 fn load(d: Dir, path: String) -> Result[Bytes, String] waits {
     let mut raw: Bytes = []
-    match std.file.read_bounded(d, mut raw, clone(path), MAX_TAPE_BYTES) {
+    match std.file.read_bounded(d, mut raw, clone(path), MAX_SEALED_BYTES) {
+        Ok(
+            (),
+        ) if list.len(raw) > MAX_TAPE_BYTES
+            && !tape_seal.is_sealed(raw) => Error("\(path) exceeds 16 MiB"),
         Ok(()) => Ok(take raw),
         Error(ReadError(Io(NotFound))) => Error("missing file: \(path)"),
         Error(TooLarge(_)) => Error("\(path) exceeds 16 MiB"),
@@ -568,8 +584,64 @@ fn load(d: Dir, path: String) -> Result[Bytes, String] waits {
     }
 }
 
-/// Runs one tape file command against the files under d.
-pub fn serve(d: Dir, commands: List[table.Command], request: parse.Request) -> render.Output waits {
+fn load_key(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    match std.file.read_bounded(d, mut raw, clone(path), 32) {
+        Ok(()) if list.len(raw) == 32 => Ok(take raw),
+        Ok(()) | Error(TooLarge(_)) => Error("the tape key must be exactly 32 bytes"),
+        Error(_) => Error("cannot read the tape key file"),
+    }
+}
+
+// The whole tape is copied, including one that a crash cut short. Only its header must be
+// an intact supported one.
+fn export(
+    d: Dir,
+    cmd: table.Command,
+    request: Job,
+    data: Bytes,
+    json: bool,
+    salt: scoped fn() -> Bytes waits,
+) -> Result[Answer, String] waits {
+    let (Some(key_path), Some(out)) = (view request.key, view request.out) else {
+        return Error("expected --key-file FILE and --out FILE")
+    }
+    if tape_seal.is_sealed(data) {
+        return Error("the tape is already sealed")
+    }
+    service_commands.check_header(data)?
+    let mut root = load_key(d, key_path)?
+    let sealed = tape_seal.seal(root, salt(), data)
+    secret_crypto.zero_bytes(mut root)
+    Ok(Answer(
+        publish: Some((clone(out), (take sealed)?)),
+        output: success(cmd, json, "{\"file\":\(quoted(out))}", clone(out), true),
+    ))
+}
+
+fn unsealed(d: Dir, request: Job, take raw: Bytes) -> Result[Bytes, String] waits {
+    if !tape_seal.is_sealed(raw) {
+        if option.is_some(request.key) {
+            return Error("--key-file needs a sealed tape")
+        }
+        return Ok(take raw)
+    }
+    let Some(key_path) = view request.key else {
+        return Error("the tape is sealed; supply --key-file FILE")
+    }
+    let mut root = load_key(d, key_path)?
+    let opened = tape_seal.open(root, raw)
+    secret_crypto.zero_bytes(mut root)
+    take opened
+}
+
+/// Runs one tape file command against the files under d. salt draws 32 fresh random bytes.
+pub fn serve(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    salt: scoped fn() -> Bytes waits,
+) -> render.Output waits {
     let cmd = commands[request.command]
     let json = parse.has_option(commands, request, "--json")
     let work = match job(cmd, request) {
@@ -581,7 +653,15 @@ pub fn serve(d: Dir, commands: List[table.Command], request: parse.Request) -> r
         Error(why) => return render.invalid(cmd.name, why, json),
     }
     let path = clone(work.path)
-    let done = match answer(cmd, work, raw, json) {
+    let outcome = if work.exporting {
+        export(d, cmd, work, raw, json, salt)
+    } else {
+        match unsealed(d, work, take raw) {
+            Ok(take plain) => answer(cmd, work, plain, json),
+            Error(why) => Error(clone(why)),
+        }
+    }
+    let done = match take outcome {
         Ok(take a) => take a,
         Error(why) => return render.invalid(cmd.name, "\(path): \(why)", json),
     }
