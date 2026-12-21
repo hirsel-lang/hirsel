@@ -137,11 +137,11 @@ pkg add two two.test/lib@1.0.0
 pkg verify --json | grep -F '"v":2,"command":"pkg verify","contract":"read","exit":0'
 reject '"code":"audit_findings"' audit --json
 jq -e '.v == 2 and .exit == 2 and .error.code == "audit_findings" and .outcome.effect == "none"' "$tmp/result"
-reject 'one.test/lib@1 1.0.0 TEST-001' audit
+reject 'one.test/lib@1 1.0.0 TEST-001 license unknown' audit
 for scope in one.test two.test; do
     grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.hdata
     grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.lock
-    submit publish 1 "$scope.seed" "$scope-1.hpkg" second
+    submit publish 1 "$scope.seed" "$scope-1.hpkg" second MIT
 done
 pkg upgrade
 for scope in one.test two.test; do
@@ -149,7 +149,8 @@ for scope in one.test two.test; do
     grep -Fq "$(cat "$tmp/$scope/1.root")" hirsel.lock
 done
 pkg verify
-pkg audit --json | jq -e '.v == 2 and .command == "pkg audit" and .exit == 0 and .outcome.kind == "Observed"'
+pkg audit --json | jq -e '.v == 2 and .command == "pkg audit" and .exit == 0 and .outcome.kind == "Observed"
+    and (.result.message | contains("one.test/lib@1 1.1.0 license MIT\n"))'
 for scope in one.test two.test; do
     submit publish 1 "$scope.seed" "$scope-2.hpkg" third
 done

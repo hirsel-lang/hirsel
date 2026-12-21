@@ -315,7 +315,7 @@ regard to ASCII case, and each operator has whitespace on both sides. An omitted
 license is unknown, never a default. Package checking refuses any other text at the value,
 naming the field `license` and the reason, so `check`, `build`, `test` and `publish` all
 refuse it. The license stays outside C: a license-only edit changes neither P nor any
-build, image or cache key. Registry publication carries it from `publish-v5`
+build, image or cache key. Registry publication carries it
 ([registry intents](registry.md#intents)).
 
 ## 3. Finding the workspace

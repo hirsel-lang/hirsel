@@ -127,23 +127,18 @@ The bytes to authorize are
 | Action | Generation | Root | Body |
 |---|---|---|---|
 | `enroll` | `"0"` | null | The initial grant set |
-| `publish` | `"0"` when it carries enrollment, otherwise the current generation | P | `["publish-v4",identity,version,min_hirsel,description,source_commit,enrollment,ceilings,docs]` |
+| `publish` | `"0"` when it carries enrollment, otherwise the current generation | P | `["publish-v5",identity,version,min_hirsel,description,license,source_commit,enrollment,ceilings,docs]` |
 | `scope-rebind` | The current generation | null | The complete next grant set |
 | `retire`, `reinstate`, `advise`, `takedown` | As in §3 | The affected P | `[previous_event,payload]` as in §3 |
 
 `min_hirsel` is the head's minimum Hirsel as `MAJOR.MINOR.PATCH`
 ([packages MIN-1](packages.md#minimum-hirsel)). The description is the released package's own
 manifest `description`, or empty when it has none ([packages §2](packages.md#2-hirselhdata)).
-**`publish-v5` (unimplemented).** The next publish body is
-`["publish-v5",identity,version,min_hirsel,description,license,source_commit,enrollment,ceilings,docs]`:
-`publish-v4` with `license` after `description`. `license` is the released package's own
-manifest [declared license](packages.md#declared-license) as written, or null when it has
-none, which means unknown. The registry checks it with the same SPDX grammar and pinned
-list, refuses the intent on a malformed value, and records it in the release entry after
-`description`; readers show it with the release and treat null as unknown. The signer, the
-registry (intent check, release entry, replay) and the registry reader own this version.
-Until they ship it, `hirsel publish` sends `publish-v4`, which carries no license, and replay
-refuses `publish-v5`.
+`license` is the released package's own manifest
+[declared license](packages.md#declared-license) as written, or null when it has none, which
+means unknown. The signer and the registry each check it with the same SPDX grammar and pinned
+list. The registry refuses the intent on a malformed value and records an accepted one in the
+release entry after `description`; readers show it with the release and treat null as unknown.
 `enrollment` is the initial grant set when the
 publish enrolls the scope, otherwise null. An `enroll` commits the scope-bind entry alone. A
 publish that carries enrollment commits the same scope-bind entry, followed by its release, in
@@ -529,7 +524,7 @@ reached operation names and is encoded as a sorted JSON array. Compute this from
 checked program. Later instantiations and consumer ceilings still get checked on every build.
 Publish the RFC 8785 encoding of the success object as a sidecar. Discovery checks the digest of the intent at `e/<intent-digest>`, its canonical envelope,
 registry origin, action, release fields and checked alias coverage before exposing declarations.
-Replay refuses a publish body other than `publish-v4`.
+Replay refuses a publish body other than `publish-v5`.
 Missing or corrupt evidence refuses replay. The log binds the sidecar digest
 and the compiler build identity. The service never implements a second Hirsel decoder for C.
 
@@ -787,7 +782,7 @@ right), and the empty tree is SHA-256(empty). Use RFC 6962 tree shape and proof 
 |---|---|
 | Initial scope | `["scope-bind",scope,grants,enrollment_digest,time,auth]` |
 | Scope change | `["scope-rebind",scope,old_generation,grants,time,auth]` |
-| Release | `["release",identity,version,min_hirsel,root,description,source_commit,time,generation,compiler_id,facts_digest,compressed_bytes,auth]` |
+| Release | `["release",identity,version,min_hirsel,root,description,license,source_commit,time,generation,compiler_id,facts_digest,compressed_bytes,auth]` |
 | Retirement | `["retire",root,previous_event,reason,message,time,auth]` |
 | Reinstatement | `["reinstate",root,previous_event,message,time,auth]` |
 | Advisory | `["advise",root,previous_event,osv_id,osv_digest,time,auth]` |
@@ -1064,15 +1059,15 @@ source requires an explicit source change; preview state cannot seed witnessed a
 
 `hirsel publish [DIR|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` captures and checks the member or signed App archive
 ([CLI](cli.md#registry-publication-and-routing)).
-Each released member's description comes from its own manifest, or is empty when the
-manifest declares none; no command-line text replaces it.
+Each released member's description and license come from its own manifest; an undeclared
+description is empty and an undeclared license is null. No command-line text replaces them.
 The client reads the scope's current generation before signing: at a verified release-log
 checkpoint, the newest `scope-bind` or `scope-rebind` entry for the scope. `scope-bind`
 starts generation 1; after a rebind the current generation is its `old_generation` plus one.
 The client checks all selected scopes at fresh verified checkpoints before discovering
 signers or submitting a release. A scope with no bind is unclaimed: the client refuses to
 publish until it is explicitly enrolled. `hirsel registry enroll` signs an `enroll` intent at
-generation zero with the complete initial grant set. `hirsel publish` sends `publish-v4` at
+generation zero with the complete initial grant set. `hirsel publish` sends `publish-v5` at
 the verified positive generation, with enrollment null. Historical combined genesis
 entries remain verifiable under the same wire rules. For every tested non-toolchain child,
 check its C and match its identity, full version and root to a release proved at the receiving
