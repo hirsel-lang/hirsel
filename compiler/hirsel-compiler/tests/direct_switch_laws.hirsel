@@ -62,10 +62,17 @@ fn check_sequential_keys(xm: member.Member, am: member.Member, guarded: bool) {
         }
     }
     let mut a = 0u64
+    let mut subject = 32u32
     for at in am.exec.insns {
         let w: u32 = list.word_le(am.bytes, at)
-        // CMP Xn, #imm12 is SUBS XZR, Xn, #imm12 with no shift.
+        // Key zero uses CBZ Xn. Each subsequent CMP must read the same subject.
+        if a == 0 && w & 0xFF000000 == 0xB4000000 {
+            subject = w & 31
+            assert(subject != 31)
+            a += 1
+        }
         if w & 0xFFC0001F == 0xF100001F {
+            assert((w >> 5) & 31 == subject)
             let key: u64 = int.widen((w >> 10) & 4095)
             if key != a {
                 fail("AArch64 guarded=\(guarded) expected key \(a), got \(key)")
@@ -323,5 +330,127 @@ fn direct_switch_preserves_distinct_arguments_on_shared_edges() {
                 "AArch64 key=\(key) expected (\(first), \(second)) got (\(x[0]), \(x[2])) status=\(x[1])",
             )
         }
+    }
+}
+
+fn word_dispatch_source() -> String {
+    #|fn apply(f: fn(u8, u8) -> u8, x: u8, y: u8) -> u8 { f(x, y) }
+    #|fn halve(x: u8, y: u8) -> u8 { int.wrapping_add(x, y) >> 1 }
+    #|fn blend(x: u8, y: u8) -> u8 { ((x << 3) | (x >> 5)) ^ y }
+    #|fn scale(x: u8, y: u8) -> u8 { int.wrapping_mul(y, x) }
+    #|fn main() -> i64 {
+    #|    let a: i64 = int.widen(apply(scale, 250, 12))
+    #|    let b: i64 = int.widen(apply(halve, 250, 12))
+    #|    let c: i64 = int.widen(apply(blend, 250, 12))
+    #|    a + b + c
+    #|}
+    #|
+}
+
+@test
+fn dense_word_dispatch_preserves_width_and_rejects_bad_ids() {
+    let source = word_dispatch_source()
+    let bodies = cost_bodies(source)
+    let b = view bodies[0]
+    assert(list.is_empty(b.calls) && list.is_empty(b.arms))
+    let (_, take am) = checked_switch_members(b)
+    let link = clean([take am])
+    for (id, want) in [(1u64, 3u64), (2, 219), (3, 184)] {
+        let args: List[u64] = [HEAP, 250, 12]
+        let r = returned(execute_with(link.image, [id, 0], link.starts[0], args, 100))
+        assert(r[1] == 0 && r[0] == want)
+    }
+    for id in [0u64, 4, int.U64_MAX] {
+        let Trapped(
+            ..,
+        ) = execute_with(link.image, [id, 0], link.starts[0], [HEAP, 250, 12], 100) else {
+            fail("invalid callable id returned")
+        }
+    }
+    assert(rn_gave(source, 406, ""))
+}
+
+@test
+fn word_dispatch_replays_only_the_current_leaf_bodies() {
+    let source = word_dispatch_source()
+    let mut rs = main.resident_session()
+    let original = native_revision(mut rs, "standalone", source)
+    let changed = swap(source, "wrapping_add", "wrapping_sub")
+    let edit = native_revision(mut rs, "standalone", changed)
+    assert(edit.body != original.body && rn_gave(changed, 522, ""))
+    let checked = swap(source, "int.wrapping_add(x, y)", "x / y")
+    let ordinary = native_revision(mut rs, "standalone", checked)
+    assert(ordinary.body != edit.body && rn_gave(checked, 413, ""))
+    let restored = native_revision(mut rs, "standalone", source)
+    assert(restored.body == original.body)
+}
+
+@test
+fn checked_sparse_and_captured_dispatch_stays_lazy() {
+    let source =
+        #|fn run(f: fn(u64, u64) -> u64, x: u64, y: u64) -> u64 { f(x, y) }
+        #|fn safe(x: u64, y: u64) -> u64 { x ^ y }
+        #|fn other(x: u64, y: u64) -> u64 { x / y }
+        #|fn main() -> u64 { run(safe, 40, 0) + run(other, 6, 3) }
+        #|
+    let sparse = swap(source, "fn other", "fn gap() {}\nfn other")
+    for (
+        text,
+        want,
+    ) in [
+        (clone(source), 42u64),
+        (swap(source, "x / y", "x << y"), 88),
+        (swap(sparse, "x / y", "x | y"), 47),
+        (swap(source, "x / y", "x + y"), 49),
+    ] {
+        let bodies = cost_bodies(text)
+        assert(list.len(bodies[0].arms) == 2 && rn_gave(text, want, ""))
+    }
+    let closure =
+        #|fn run(f: scoped fn(u64) -> u64) -> u64 { f(40) }
+        #|fn safe(x: u64) -> u64 { x ^ 40 }
+        #|fn main() -> u64 {
+        #|    let y = 2u64
+        #|    run(safe) + run(scoped fn(x: u64) -> u64 { x | y })
+        #|}
+        #|
+    assert(rn_gave(closure, 42, ""))
+}
+
+@test
+fn x86_selects_a_product_only_when_the_predicate_dies() {
+    let src =
+        #|graph v1
+        #|values 5
+        #|b0(v0, v1, v2):
+        #|  v3 = lt v0, v1
+        #|  v4 = mul v3, v2
+        #|  return v4, v0
+        #|
+    for keep in [false, true] {
+        let text = if keep {
+            swap(src, "return v4, v0", "return v4, v3")
+        } else {
+            clone(src)
+        }
+        let b = rv_finish(load(text))
+        let Ok((take p, _, take live)) = direct.native_selection(b) else {
+            fail("selection")
+        }
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        assert(x86_run(p, [1, 2, 47]) == (47, 0) && x86_run(p, [2, 1, 47]) == (0, 0))
+        let Ok(take m) = x86_64.encode_native(b, live, take p, 0) else {
+            fail("encoding")
+        }
+        let mut mul = false
+        for insn in decoded(code_of(m)) {
+            if insn.opcode == 0x0FAF {
+                mul = true
+            }
+        }
+        if mul != keep {
+            fail("unexpected product for keep=\(keep)")
+        }
+        assert(direct_check.references([take m], 0) == Ok(()))
     }
 }

@@ -415,3 +415,113 @@ fn single_result(a: ir.ValueId) -> Result[Values, String] {
 fn pair_result(a: ir.ValueId, b: ir.ValueId) -> Result[Values, String] {
     Ok(Some([a, b]))
 }
+
+fn dispatch_word(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    ft: u32,
+    callee: List[ir.ValueId],
+    values: List[List[ir.ValueId]],
+) -> Option[ir.ValueId] {
+    if !types.is_integer(ty)
+        || types.is_signed(ty)
+        || l.program.tasks
+        || c.observe_laws
+        || c.seeded_test
+        || c.test_entry
+        || map.len(c.coverage) != 0 {
+        return None
+    }
+    let targets = dispatch_targets(m, c, mut l, ft, list.len(callee) == 2)
+    let n = list.len(targets)
+    if n < 2 || n > 8 {
+        return None
+    }
+    let mut leaves: List[List[check.DispatchStep]] = ir.empty_list()
+    let mut cost = 0u64
+    let mut low = targets[0]
+    for id in targets {
+        let steps = check.dispatch_leaf(m, c, id, ty)?
+        cost += list.len(steps) / 2
+        if cost > 14 {
+            return None
+        }
+        if id < low {
+            low = id
+        }
+        ir.push(mut leaves, take steps)
+    }
+    // A single range guard must reject exactly the old default arm.
+    let mut seen = 0u64
+    for id in targets {
+        if id - low >= n {
+            return None
+        }
+        seen = seen | (1u64 << (id - low))
+    }
+    if seen != (1u64 << n) - 1 {
+        return None
+    }
+    let id = callee[0]
+    let first = constant(mut l, low)
+    let offset = wrap(mut l, ir.Sub, id, first)
+    let count = constant(mut l, n)
+    let valid = compare(mut l, ir.Lt, types.U64, offset, count)
+    let ready = block(mut l, 0)
+    let dead = block(mut l, 0)
+    branch(mut l, valid, ready, dead)
+    l.cur = Some(dead)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(ready)
+    let mut result = ir.ValueId(id: 0)
+    for k in 0u64 .. n {
+        let candidate = dispatch_result(mut l, ty, values, leaves[k])
+        let key = constant(mut l, targets[k])
+        let selected = compare(mut l, ir.Eq, types.U64, id, key)
+        let part = wrap(mut l, ir.Mul, selected, candidate)
+        result = if k == 0 {
+            part
+        } else {
+            wrap(mut l, ir.BitOr, result, part)
+        }
+    }
+    Some(truncate(mut l, result, ty))
+}
+
+fn dispatch_result(
+    mut l: Lower,
+    ty: u32,
+    values: List[List[ir.ValueId]],
+    steps: List[check.DispatchStep],
+) -> ir.ValueId {
+    let mut stack: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(steps) {
+        let v = match steps[i] {
+            check.DispatchArg(i) => values[i][0],
+            check.DispatchBits(bits) => constant(mut l, bits),
+            check.DispatchOp(code) => {
+                let Some(y) = ir.pop(mut stack) else {
+                    fail("missing right operand")
+                }
+                let Some(x) = ir.pop(mut stack) else {
+                    fail("missing left operand")
+                }
+                let op = binary_inst(code)
+                // Only a right shift can bring discarded high bits back into the result.
+                if op == ir.Shr || op == ir.Shl {
+                    let input = match steps[i - 2] {
+                        check.DispatchOp(_) if op == ir.Shr => truncate(mut l, x, ty),
+                        _ => x,
+                    }
+                    binary_op(mut l, op, types.U64, input, y)
+                } else {
+                    wrap(mut l, op, x, y)
+                }
+            }
+        }
+        ir.push(mut stack, v)
+    }
+    one(stack)
+}
