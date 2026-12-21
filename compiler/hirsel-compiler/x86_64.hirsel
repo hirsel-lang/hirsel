@@ -1173,6 +1173,139 @@ fn live_at(p: machine.Plan, ins: List[u64], i: u64, k: u64) -> u64 {
     live
 }
 
+fn next_op(ops: List[machine.Op], mut at: u64) -> Option[u64] {
+    while at < list.len(ops) {
+        let j = at
+        at += 1
+        match ops[j] {
+            machine.Origin(..) | machine.Expect(..) | machine.Define(..) => continue,
+            _ => return Some(j),
+        }
+    }
+    None
+}
+
+fn reg_move(ops: List[machine.Op], mut at: u64) -> Option[(u8, u8)] {
+    let j = next_op(ops, mut at)?
+    let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] else {
+        return None
+    }
+    Some((d, s))
+}
+
+fn word_shift(
+    ops: List[machine.Op],
+    mut at: u64,
+    count: u8,
+    op: machine.ShiftOp,
+) -> Option[(u8, u8)] {
+    let (a, src) = reg_move(ops, mut at)?
+    if a != machine.RAX || reg_move(ops, mut at)? != (machine.R10, count) {
+        return None
+    }
+    let width = next_op(ops, mut at)?
+    let machine.Imm(dst: r, bits: bits) = ops[width] else {
+        return None
+    }
+    if r != machine.R11 || bits != 64 {
+        return None
+    }
+    let cmp = next_op(ops, mut at)?
+    let machine.Cmp(left: l, right: h) = ops[cmp] else {
+        return None
+    }
+    if l != machine.R10 || h != machine.R11 {
+        return None
+    }
+    let guard = next_op(ops, mut at)?
+    let machine.Branch(cond: machine.AboveEq, ..) = ops[guard] else {
+        return None
+    }
+    if reg_move(ops, mut at)? != (machine.R11, machine.RCX) {
+        return None
+    }
+    if reg_move(ops, mut at)? != (machine.RCX, machine.R10) {
+        return None
+    }
+    let shift = next_op(ops, mut at)?
+    let machine.Shift(op: kind, dst: d) = ops[shift] else {
+        return None
+    }
+    if kind != op || d != machine.RAX {
+        return None
+    }
+    if reg_move(ops, mut at)? != (machine.RCX, machine.R11) {
+        return None
+    }
+    let (dst, from) = reg_move(ops, mut at)?
+    if from != machine.RAX {
+        return None
+    }
+    Some((src, dst))
+}
+
+// Prove the discarded registers dead locally. Repeated rotations can share a
+// long block, so avoid scanning its whole suffix for each one.
+fn overwritten(p: machine.Plan, ops: List[machine.Op], end: u64, mask: u64) -> bool {
+    let mut pending = mask
+    for j in end .. list.len(ops) {
+        match ops[j] {
+            machine.Origin(..) | machine.Expect(..) | machine.Define(..) => continue,
+            machine.Move(..) | machine.Imm(..) | machine.Arith(..) | machine.Cmp(..) => {}
+            _ => return false,
+        }
+        let (reads, writes) = reg_effect(p, ops, j)
+        if reads & pending != 0 {
+            return false
+        }
+        pending = pending & ~writes
+        if pending == 0 {
+            return true
+        }
+    }
+    false
+}
+
+// Only complementary in-range counts make both checked shifts infallible.
+fn word_rotate(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
+    let machine.Imm(dst: lo, bits: n) = ops[j] else {
+        return None
+    }
+    if n == 0 || n >= 64 {
+        return None
+    }
+    let mut at = j + 1
+    let high = next_op(ops, mut at)?
+    let machine.Imm(dst: hi, bits: m) = ops[high] else {
+        return None
+    }
+    if m != 64 - n || lo == hi {
+        return None
+    }
+    let (src, left) = word_shift(ops, mut at, lo, machine.ShiftLeft)?
+    let (other, right) = word_shift(ops, mut at, hi, machine.ShiftRight)?
+    if src != other || src == lo || src == hi || src == left || left == hi || left == right {
+        return None
+    }
+    let scratch = reg_bit(machine.RAX) | reg_bit(machine.R10) | reg_bit(machine.R11)
+    let temps = reg_bit(lo) | reg_bit(hi) | reg_bit(left) | reg_bit(right)
+    let reserved = scratch | reg_bit(machine.RSP) | reg_bit(machine.RBP)
+    if (temps | reg_bit(src)) & reserved != 0 {
+        return None
+    }
+    let combine = next_op(ops, mut at)?
+    let machine.Arith(op: machine.Or, dst: dst, src: s) = ops[combine] else {
+        return None
+    }
+    if !((dst == left && s == right) || (dst == right && s == left)) {
+        return None
+    }
+    if !flags_dead(ops, combine) || !overwritten(p, ops, at, (scratch | temps) & ~reg_bit(dst)) {
+        return None
+    }
+    Some((at, src, dst, ir.narrow(n)))
+}
+
 fn live_ins(p: machine.Plan) -> List[u64] {
     let n = list.len(p.blocks)
     let mut ins: List[u64] = list.with_capacity(n)
@@ -1406,6 +1539,19 @@ fn encode_entry(p: machine.Plan, id: u32, revision: u64, callback: bool) -> Resu
         for j in 0u64 .. list.len(blk.ops) {
             rem_max -= op_max_bytes(blk.ops[j])
             if j < resume { continue }
+            if frame == None && field == None {
+                if let Some((end, src, dst, count)) = word_rotate(p, blk.ops, j) {
+                    if src != dst {
+                        reg_op(mut a, 0x89, src, dst)?
+                    }
+                    reg_op(mut a, 0xC1, 0, dst)?
+                    byte(mut a, count)?
+                    held = None
+                    copied = None
+                    resume = end
+                    continue
+                }
+            }
             if j >= retry && frame == None && field == None && run_start(blk.ops[j]) {
                 match copy_run(p, blk.ops, j, held) {
                     Ok(run) => {
