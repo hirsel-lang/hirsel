@@ -26,14 +26,30 @@ pub type SchemaStore {
     parts: Map[String, Bytes],
     sources_dir: Result[String, String],
     error: Option[String],
+    // The pinned std@1 capture a root's @validate hooks are checked against.
+    standard: Result[Bytes, String],
+    // Compiled hooks per `module.Root`; None when the root declares none.
+    hooks: Map[String, Result[Option[Hooks], String]],
+}
+
+pub type Hooks {
+    plan: source.plan.Plan,
+    ops: Bytes,
+    rules: List[evaluator.hook_ops.Rule],
+}
+
+fn refused_store(take why: String) -> SchemaStore {
+    SchemaStore(
+        parts: map.new(),
+        sources_dir: Error(clone(why)),
+        error: Some(take why),
+        standard: Error("the toolchain's std@1 capture was not supplied"),
+        hooks: map.new(),
+    )
 }
 
 pub fn empty_store() -> SchemaStore {
-    SchemaStore(
-        parts: map.new(),
-        sources_dir: Error("the toolchain's hdata_schemas@1 capture was not supplied"),
-        error: Some("the toolchain's hdata_schemas@1 capture was not supplied"),
-    )
+    refused_store("the toolchain's hdata_schemas@1 capture was not supplied")
 }
 
 fn empty_schema() -> source.schema.Schema {
@@ -109,21 +125,27 @@ pub fn unpack_store(capture: Bytes, take sources_dir: Result[String, String]) ->
     let mut at = 0u64
     while at < list.len(capture) {
         let Some((ns, ne)) = cap_field(capture, at) else {
-            return SchemaStore(parts: map.new(), sources_dir: Error("hdata_schemas@1.capture is malformed"), error: Some("hdata_schemas@1.capture is malformed"))
+            return refused_store("hdata_schemas@1.capture is malformed")
         }
         let Some((ds, de)) = cap_field(capture, ne) else {
-            return SchemaStore(parts: map.new(), sources_dir: Error("hdata_schemas@1.capture is malformed"), error: Some("hdata_schemas@1.capture is malformed"))
+            return refused_store("hdata_schemas@1.capture is malformed")
         }
         let Ok(take name) = string.from_utf8(clone(list.slice(capture, ns, ne))) else {
-            return SchemaStore(parts: map.new(), sources_dir: Error("hdata_schemas@1.capture is malformed"), error: Some("hdata_schemas@1.capture is malformed"))
+            return refused_store("hdata_schemas@1.capture is malformed")
         }
         if option.is_some(map.get(parts, name)) {
-            return SchemaStore(parts: map.new(), sources_dir: Error("hdata_schemas@1.capture has duplicate part"), error: Some("hdata_schemas@1.capture has duplicate part"))
+            return refused_store("hdata_schemas@1.capture has duplicate part")
         }
         map.insert(mut parts, take name, clone(list.slice(capture, ds, de)))
         at = de
     }
-    SchemaStore(parts: take parts, sources_dir: take sources_dir, error: None)
+    SchemaStore(
+        parts: take parts,
+        sources_dir: take sources_dir,
+        error: None,
+        standard: Error("the toolchain's std@1 capture was not supplied"),
+        hooks: map.new(),
+    )
 }
 
 fn derive_schema_dir(std_src_arg: Option[View[String]]) -> Result[String, String] {
@@ -145,16 +167,16 @@ pub fn load_store(schemas_dir: Dir, std_src_arg: Option[View[String]]) -> Schema
     let mut data: Bytes = list.new()
     if let Error(_) = std.file.read(schemas_dir, mut data, "hdata_schemas@1.capture") {
         let msg = "the toolchain has no readable hdata_schemas@1.capture"
-        return SchemaStore(parts: map.new(), sources_dir: Error(clone(msg)), error: Some(take msg))
+        return refused_store(take msg)
     }
     let mut pin: Bytes = list.new()
     if let Error(_) = std.file.read(schemas_dir, mut pin, "hdata_schemas@1.sha256") {
         let msg = "the toolchain has no readable hdata_schemas@1.sha256"
-        return SchemaStore(parts: map.new(), sources_dir: Error(clone(msg)), error: Some(take msg))
+        return refused_store(take msg)
     }
     let capture = match pinned_schemas(take data, take pin) {
         Ok(take c) => c,
-        Error(why) => return SchemaStore(parts: map.new(), sources_dir: Error(clone(why)), error: Some(take why)),
+        Error(why) => return refused_store(take why),
     }
     let sources_dir = match derive_schema_dir(std_src_arg) {
         Ok(take dir) => {
@@ -390,7 +412,13 @@ pub fn single_diag_config(doc: text.Document, start: u64, end: u64, code: String
     )
 }
 
-fn format_report(doc: text.Document, rep: evaluator.validate.Report, enc: u8, include_related: bool) -> List[String] {
+fn format_report(
+    doc: text.Document,
+    rep: evaluator.validate.Report,
+    rules: List[evaluator.hook_ops.Rule],
+    enc: u8,
+    include_related: bool,
+) -> List[String] {
     let mut out: List[String] = list.new()
     let located = if !list.is_empty(rep.issues) && std.string.ends_with(doc.path, "/hirsel.hdata") {
         hcompiler.check.manifest_issue(doc.text, doc.path)
@@ -430,7 +458,15 @@ fn format_report(doc: text.Document, rep: evaluator.validate.Report, enc: u8, in
     let status_msg: Option[String] = match rep.verdict {
         Invalid => if rep.truncated { Some("additional diagnostics omitted") } else { None },
         Limit(kind) => Some("incomplete check: the \(limit_label(kind)) limit was reached"),
-        ValidatorFault(_) => Some("incomplete check: validation rule faulted"),
+        ValidatorFault(k) => {
+            let i: u64 = int.widen(k)
+            let name = if i < list.len(rules) {
+                clone(rules[i].source)
+            } else {
+                "hook \(k)"
+            }
+            Some("incomplete check: validation rule \(name) faulted")
+        },
         Workspace | Witness | Refused | Cancelled => Some("incomplete check: validation stopped"),
         Valid => None,
     }
@@ -438,6 +474,111 @@ fn format_report(doc: text.Document, rep: evaluator.validate.Report, enc: u8, in
         list.push(mut out, diag_json(doc, 0, 0, None, clone(sm), list.new(), enc))
     }
     take out
+}
+
+fn matched_root(
+    roots: List[(String, String)],
+    root_opt: Option[DocumentRoot],
+) -> Option[(String, String)] {
+    let Some(r) = view root_opt else {
+        return None
+    }
+    for (mod_name, root_name) in roots {
+        if mod_name == r.alias && root_name == r.ty {
+            return Some((clone(mod_name), clone(root_name)))
+        }
+    }
+    None
+}
+
+fn store_parts(store: SchemaStore, mod_name: String) -> Result[List[(String, Bytes)], String] {
+    let Some(spec) = hcompiler.data_schema.catalog(mod_name) else {
+        return Error("unknown built-in schema \(mod_name)")
+    }
+    let mut parts: List[(String, Bytes)] = list.new()
+    for part in spec.parts {
+        let Some(raw_bytes) = map.get(store.parts, part) else {
+            return Error("missing built-in schema part \(part)")
+        }
+        list.push(mut parts, (clone(part), clone(raw_bytes)))
+    }
+    Ok(take parts)
+}
+
+// Check a built-in root's schema with std@1 and compile its @validate hooks.
+fn compile_hooks(
+    store: SchemaStore,
+    mod_name: String,
+    root_name: String,
+) -> Result[Option[Hooks], String] {
+    let found = "\(mod_name).\(root_name)"
+    let parts = store_parts(store, mod_name)?
+    let Ok(
+        take m,
+    ) = hcompiler.data_schema.read_builtin(clone(mod_name), clone(parts), 1048576) else {
+        return Error("failed to read built-in schema \(mod_name)")
+    }
+    let Ok(lowered) = hcompiler.data_schema.builtin(m, clone(root_name)) else {
+        return Error("failed to lower built-in schema \(found)")
+    }
+    if list.is_empty(lowered.rules) {
+        return Ok(None)
+    }
+    let standard = match view store.standard {
+        Ok(raw) => raw,
+        Error(why) => return Error("cannot check the validation hooks of \(found): \(why)"),
+    }
+    let schema = hcompiler.check.builtin_schema(
+        clone(mod_name),
+        clone(root_name),
+        take parts,
+        clone(standard),
+    )?
+    let val = match hcompiler.data_schema.compile(
+        schema.module,
+        schema.checked,
+        clone(mod_name),
+        schema.root,
+    ) {
+        Ok(take v) => v,
+        Error(
+            e,
+        ) => return Error("cannot compile validation hooks for \(found): \(compile_error_text(e))"),
+    }
+    let rules = if list.is_empty(val.ops) {
+        list.new()
+    } else {
+        let Ok(take opened) = evaluator.hook_ops.open(val.ops) else {
+            return Error("cannot open validation hooks for \(found)")
+        }
+        take opened
+    }
+    Ok(Some(Hooks(plan: clone(val.plan), ops: clone(val.ops), rules: take rules)))
+}
+
+/// Compile, once per root, the @validate hooks of the built-in roots the open
+/// configuration documents select, so check_builtin validates with them.
+pub fn prepare_hooks(mut store: SchemaStore, docs: List[text.Document]) {
+    if option.is_some(store.error) {
+        return
+    }
+    for doc in docs {
+        if !is_config(doc.path) {
+            continue
+        }
+        let root_opt = document_root(doc.text)
+        let BuiltIn(roots) = select(doc.path, clone(root_opt)) else {
+            continue
+        }
+        let Some((mod_name, root_name)) = matched_root(roots, root_opt) else {
+            continue
+        }
+        let key = "\(mod_name).\(root_name)"
+        if option.is_none(map.get(store.hooks, key)) {
+            let compiled = compile_hooks(store, mod_name, root_name)
+            map.insert(mut store.hooks, take key, take compiled)
+        }
+    }
 }
 
 pub fn check_builtin(
@@ -455,16 +596,7 @@ pub fn check_builtin(
         }
         return single_diag_config(doc, s, e, "data.unavailable", "validation unavailable: \(why)", enc)
     }
-    let mut matched: Option[(String, String)] = None
-    if let Some(r) = view root_opt {
-        for (mod_name, root_name) in roots {
-            if mod_name == r.alias && root_name == r.ty {
-                matched = Some((clone(mod_name), clone(root_name)))
-                break
-            }
-        }
-    }
-    let Some((mod_name, root_name)) = take matched else {
+    let Some((mod_name, root_name)) = matched_root(roots, root_opt) else {
         if let Error(refused) = source.hdata.read(clone(doc.text), source.hdata.limits()) {
             let s: u64 = int.widen(refused.span.start)
             let e = source.lex.end(refused.span)
@@ -475,15 +607,17 @@ pub fn check_builtin(
         }
         return single_diag_config(doc, 0, 0, "data.syntax", "data syntax", enc)
     }
-    let Some(spec) = hcompiler.data_schema.catalog(mod_name) else {
-        return single_diag_config(doc, 0, 0, "data.unavailable", "validation unavailable: unknown built-in schema \(mod_name)", enc)
-    }
-    let mut parts: List[(String, Bytes)] = list.new()
-    for part in spec.parts {
-        let Some(raw_bytes) = map.get(store.parts, part) else {
-            return single_diag_config(doc, 0, 0, "data.unavailable", "validation unavailable: missing built-in schema part \(part)", enc)
-        }
-        list.push(mut parts, (clone(part), clone(raw_bytes)))
+    let parts = match store_parts(store, mod_name) {
+        Ok(take p) => p,
+        Error(
+            why,
+        ) => return single_diag_config(
+            doc,
+            0,
+            0,
+            "data.unavailable", "validation unavailable: \(why)",
+            enc,
+        ),
     }
     let Ok(take m) = hcompiler.data_schema.read_builtin(clone(mod_name), parts, 1048576) else {
         return single_diag_config(doc, 0, 0, "data.unavailable", "validation unavailable: failed to read built-in schema \(mod_name)", enc)
@@ -491,20 +625,62 @@ pub fn check_builtin(
     let Ok(take lowered) = hcompiler.data_schema.builtin(m, clone(root_name)) else {
         return single_diag_config(doc, 0, 0, "data.unavailable", "validation unavailable: failed to lower built-in schema \(mod_name).\(root_name)", enc)
     }
-    let mut val_schema = clone(lowered.schema)
-    for i in 0u64 .. list.len(val_schema.nominals) {
-        val_schema.nominals[i].hook = None
+    // A root with @validate hooks validates with the hooks compiled by
+    // prepare_hooks, as `hirsel data check` does; never with them dropped.
+    let no_rules: List[evaluator.hook_ops.Rule] = list.new()
+    let (checked, diag_rules) = if list.is_empty(lowered.rules) {
+        let plan = source.plan.Plan(
+            schema: clone(lowered.schema),
+            nodes: list.new(),
+            result: 0,
+            hooks: list.new(),
+        )
+        let c = evaluator.validate.validate(
+            plan,
+            list.new(),
+            list.new(),
+            0,
+            validate_limits(),
+            doc.text,
+            admit_all,
+            never_cancel,
+            ignore_steps,
+        )
+        (take c, take no_rules)
+    } else {
+        let h = match map.get(store.hooks, "\(mod_name).\(root_name)") {
+            Some(Ok(Some(h))) => h,
+            Some(
+                Error(why),
+            ) => return single_diag_config(
+                doc,
+                0,
+                0,
+                "data.unavailable", "validation unavailable: \(why)",
+                enc,
+            ),
+            _ => return single_diag_config(
+                doc,
+                0,
+                0,
+                "data.unavailable", "validation unavailable: validation hooks for \(mod_name).\(root_name) were not compiled",
+                enc,
+            ),
+        }
+        let c = evaluator.validate.validate(
+            clone(h.plan),
+            clone(h.ops),
+            clone(h.rules),
+            list.len(h.ops),
+            validate_limits(),
+            doc.text,
+            admit_all,
+            never_cancel,
+            ignore_steps,
+        )
+        (take c, clone(h.rules))
     }
-    let plan = source.plan.Plan(
-        schema: take val_schema,
-        nodes: list.new(),
-        result: 0,
-        hooks: list.new(),
-    )
-    let checked = evaluator.validate.validate(
-        plan, list.new(), list.new(), 0, validate_limits(), doc.text, admit_all, never_cancel, ignore_steps,
-    )
-    let diags = format_report(doc, checked.report, enc, include_related)
+    let diags = format_report(doc, checked.report, diag_rules, enc, include_related)
     let mut files: List[SiteFile] = list.new()
     for (part_name, part_bytes) in parts {
         let abs_path = match view store.sources_dir {
@@ -913,7 +1089,7 @@ pub fn check_registered(
         never_cancel,
         ignore_steps,
     )
-    let diags = format_report(doc, checked.report, enc, include_related)
+    let diags = format_report(doc, checked.report, rules, enc, include_related)
     let mut files: List[SiteFile] = list.new()
     for u in m.units {
         let snap = workspace.snapshot_unit_path(u.name, item.is_single_root)
