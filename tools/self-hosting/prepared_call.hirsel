@@ -792,45 +792,6 @@ fn input_refusal(root: String, why: String) -> PackageOutcome {
     Refused(take empty, [plain_diag("refusal", clone(why))])
 }
 
-type Revision = (List[check.CachedBody], native.Members, String)
-
-type Proofs = (check.Checkpoint, native.Lowering)
-
-// Keep proofs off the exact-hit path. Both slots must name the same source root.
-fn proof_slot(identity: Bytes) -> (Bytes, Bytes) {
-    let scope = standalone.sha256_bytes(b"hirsel.build.proofs.v1")
-    let mut key = clone(scope)
-    list.append(mut key, identity)
-    (take scope, standalone.sha256_bytes(key))
-}
-
-fn read_proofs(store: self_host.BuildCache, identity: Bytes, root: String) -> Proofs waits {
-    let (scope, key) = proof_slot(identity)
-    if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, key) {
-        let codec: std.codec.Codec[(String, Proofs)] = std.codec.of()
-        if let Ok((saved, take rows)) = std.codec.decode(codec, data) && saved == root {
-            return take rows
-        }
-    }
-    (check.no_checkpoint(), native.no_lowering())
-}
-
-fn write_proofs(
-    store: self_host.BuildCache,
-    identity: Bytes,
-    root: String,
-    take rows: Proofs,
-) -> Result[(), String] waits {
-    let (scope, key) = proof_slot(identity)
-    let codec: std.codec.Codec[(String, Proofs)] = std.codec.of()
-    let mut data: Bytes = []
-    let encoded = std.codec.encode(codec, mut data, (clone(root), take rows))
-    if result.is_ok(encoded) && list.len(data) <= 20971520 {
-        let _ = self_host.cache_store(store, scope, key, data)?
-    }
-    Ok(())
-}
-
 fn member_store(cache: WatchCheckCache) -> Option[View[self_host.BuildCache]] in cache {
     if let Some(db) = view cache.code_store {
         return Some(view db)
@@ -956,16 +917,14 @@ fn compile_input(
     if option.is_some(view cache.code_store) && revision == None {
         return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
     }
-    let mut previous: native.Members = map.new()
-    let mut rows: List[check.CachedBody] = []
-    let mut proofs = (check.no_checkpoint(), native.no_lowering())
+    let mut history: List[prepared_run.Revision] = []
     let record = release
         && instance_limit == None
         && !tests
         && list.is_empty(input.foreign)
         && option.is_some(view revision)
     let mut exact: Option[Bytes] = None
-    if let Some((scope, identity)) = view revision {
+    if let Some((_, identity)) = view revision {
         if let Some(store) = member_store(cache) {
             let Some(plan) = view cache.native else {
                 return Failed(65, "missing native plan")
@@ -986,43 +945,28 @@ fn compile_input(
                 census,
                 runtime.fault_runtime,
             )
-            if let Ok(Some((take data, _))) = self_host.cache_lookup(store, scope, identity) {
-                let header: std.codec.Codec[Option[prepared_run.Artifact]] = std.codec.of()
-                let mut at = 0u64
-                if let Ok(take saved) = std.codec.take_with(data, mut at, header) {
-                    if let Some(take art) = take saved {
-                        if let Some(
-                            want,
-                        ) = view exact && prepared_run.current_artifact(
-                            tools,
-                            cache,
-                            art,
-                            want,
-                            runtime.bytes,
-                            capture,
-                        ) {
-                            let mut counts = unit_counts(input.units, root_hex)
-                            let mut hit = clone(plan)
-                            hit.artifact_hit = true
-                            counts.native_plan = Some(take hit)
-                            let (_, take digest, take reach, _, take binary) = take art
-                            counts.runtime_sha256 = take digest
-                            if let Some((bodies, declarations)) = reach {
-                                counts.reachable = Some(check.BuildReach(bodies, declarations))
-                            }
-                            counts.phases = [("artifact_hit", native.clock_ns() - started)]
-                            return Accepted(take counts, take binary)
+            history = prepared_run.revisions(store, identity)
+            if let Some(want) = view exact {
+                if let Some(take art) = prepared_run.exact_artifact(store, mut history, want) {
+                    if prepared_run.current_artifact(
+                        tools,
+                        cache,
+                        art,
+                        want,
+                        runtime.bytes,
+                        capture,
+                    ) {
+                        let mut counts = unit_counts(input.units, root_hex)
+                        let mut hit = clone(plan)
+                        hit.artifact_hit = true
+                        counts.native_plan = Some(take hit)
+                        let (_, take digest, take reach, _, take binary) = take art
+                        counts.runtime_sha256 = take digest
+                        if let Some((bodies, declarations)) = reach {
+                            counts.reachable = Some(check.BuildReach(bodies, declarations))
                         }
-                    }
-                    let codec: std.codec.Codec[Revision] = std.codec.of()
-                    if let Ok(
-                        (take bodies, take members, saved_root),
-                    ) = std.codec.decode_at(codec, data, at) {
-                        if record && !string.is_empty(saved_root) {
-                            proofs = read_proofs(store, identity, saved_root)
-                        }
-                        rows = take bodies
-                        previous = take members
+                        counts.phases = [("artifact_hit", native.clock_ns() - started)]
+                        return Accepted(take counts, take binary)
                     }
                 }
             }
@@ -1099,7 +1043,22 @@ fn compile_input(
             return input_refusal(root_hex, why)
         }
     }
-    let (take prior, take lowering) = take proofs
+    let next = if record && list.is_empty(m.faults) {
+        check.checkpoint_input(m, Some(clone(entry)))
+    } else {
+        check.no_checkpoint()
+    }
+    let (
+        take rows,
+        take previous,
+        take prior,
+        take lowering,
+    ) = if let Some(store) = member_store(cache) {
+        prepared_run.prior_revision(store, history, root_hex, next, release)
+    } else {
+        prepared_run.empty_revision()
+    }
+    drop(take history)
     let mut checkpoint = take prior
     let outcome: Result[check.Checked, List[check.Refusal]] = if release && instance_limit != None {
         // Instance admission walks checked body edges. Keep them for this
@@ -1116,7 +1075,13 @@ fn compile_input(
             Error(take refusals) => Error(take refusals),
         }
     } else if record && list.is_empty(m.faults) {
-        check.check_checkpoint_counted(mut checkpoint, mut m, Some(entry), mut counts.rechecked)
+        check.check_checkpoint_from(
+            mut checkpoint,
+            take next,
+            mut m,
+            Some(entry),
+            mut counts.rechecked,
+        )
     } else if release || !list.is_empty(m.faults) || !cache.persist && revision == None {
         check.check_refusals_counted(mut m, Some(entry), checking, mut counts.rechecked)
     } else {
@@ -1407,9 +1372,7 @@ fn compile_input(
             if report_reach {
                 counts.reachable = Some(check.build_reach(req.module, checked, code.inputs.index))
             }
-            if let Some((scope, identity)) = view revision {
-                let mut data: Bytes = []
-                let header: std.codec.Codec[Option[prepared_run.Artifact]] = std.codec.of()
+            if let Some((_, identity)) = view revision {
                 if checked.exec_helper != None {
                     exact = None
                 }
@@ -1429,50 +1392,27 @@ fn compile_input(
                 } else {
                     None
                 }
-                let codec: std.codec.Codec[Revision] = std.codec.of()
-                let bodies = if release {
-                    []
-                } else {
-                    let latest = list.len(cache.sessions) - 1
-                    replace(mut cache.sessions[latest].entries, [])
-                }
-                let keep = record && !list.is_empty(checkpoint.rounds)
-                let root = if keep {
-                    clone(root_hex)
-                } else {
-                    ""
-                }
-                let record = (take bodies, native.checkpoint(code), take root)
-                let mut encoded = std.codec.encode(header, mut data, artifact)
-                if result.is_ok(encoded) {
-                    encoded = std.codec.encode(codec, mut data, record)
-                }
-                if list.len(data) + 1024 > cache_auth.MAX_PACK_BYTES
-                    && option.is_some(view artifact) {
-                    list.clear(mut data)
-                    encoded = std.codec.encode(header, mut data, None)
-                    if result.is_ok(encoded) {
-                        encoded = std.codec.encode(codec, mut data, record)
-                    }
-                }
-                if !release {
-                    let latest = list.len(cache.sessions) - 1
-                    let (take saved, _, _) = take record
-                    cache.sessions[latest].entries = take saved
-                }
                 if let Some(store) = member_store(cache) {
-                    if keep {
-                        let next = (take checkpoint, native.take_lowering(mut code))
-                        let wrote = write_proofs(store, identity, root_hex, take next)
-                        if let Error(why) = wrote && option.is_some(view cache.code_store) {
-                            return Failed(65, "hirsel: --code-store: \(why)")
-                        }
+                    let bodies = if release {
+                        []
+                    } else {
+                        clone(cache.sessions[list.len(cache.sessions) - 1].entries)
                     }
-                    let saved = match encoded {
-                        Ok(()) => self_host.cache_store(store, scope, identity, data),
-                        Error(_) => Error("cannot encode native checkpoint"),
-                    }
-                    if let Error(why) = saved && option.is_some(view cache.code_store) {
+                    let saved = (
+                        take bodies,
+                        native.checkpoint(code),
+                        take checkpoint,
+                        native.take_lowering(mut code),
+                    )
+                    let result = prepared_run.save_revision(
+                        store,
+                        identity,
+                        root_hex,
+                        take artifact,
+                        take saved,
+                        release,
+                    )
+                    if let Error(why) = result && option.is_some(view cache.code_store) {
                         return Failed(65, "hirsel: --code-store: \(why)")
                     }
                 }
