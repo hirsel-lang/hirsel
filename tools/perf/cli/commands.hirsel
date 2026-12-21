@@ -1,13 +1,27 @@
 // The operator commands. Every effect goes through the grants this executable was built
 // with: the data directory (state roots, checkouts, kits), the published site, the briefs
-// checkout for PERF.md, the read-only sentinel directory and the exec profiles named below.
+// checkout for PERF.md and the exec profiles named below.
 
 /// Exec profiles of the installed policy (hirsel-perf-install writes them).
 pub const GIT: String = "git"
 
 pub const SYSTEMCTL: String = "systemctl"
 
-pub const HIRSEL: String = "hirsel"
+/// The source checkout's compiler cycle, which stages the per-commit toolchain.
+pub const COMPILER_CYCLE: String = "compiler-cycle"
+
+/// The one program the compiler-cycle profile runs, in the source checkout. The seed named by
+/// HIRSEL_BIN stages the commit's compiler, which links the commit's own runtime shells and
+/// Place client and restages itself with them.
+pub const COMPILER_CYCLE_PROGRAM: String =
+    "import os, sys; sys.path.insert(0, '.'); from pathlib import Path; from tools.compiler_cycle.cache import stage_shell_kit; r = Path.cwd(); stage_shell_kit(r / 'target/perf-toolchain', root=r, seed=Path(os.environ['HIRSEL_BIN']))"
+
+/// The per-commit compiler at DATA/toolchain/hirsel that builds every kit.
+pub const TOOLCHAIN: String = "toolchain"
+
+/// Where the compiler cycle stages a toolchain, below the source checkout, before it moves
+/// into place.
+pub const TOOLCHAIN_STAGE: String = "target/perf-toolchain"
 
 /// store_bench's workspace stager: `memory|read SOURCE DEST`.
 pub const STAGE: String = "store-stage"
@@ -30,9 +44,6 @@ pub const CHECKOUT: String = "checkout"
 /// The hirsel-benchmarks checkout below the data directory whose packages kits build.
 pub const BENCHMARKS: String = "benchmarks"
 
-/// The sentinel's state file inside the read-only sentinel grant.
-pub const SENTINEL_STATE: String = "state.json"
-
 /// Units the health check watches, as installed from deploy/perf-board.
 pub fn units() -> List[String] {
     [
@@ -50,7 +61,6 @@ pub type Env {
     root: Dir,
     site: Dir,
     briefs: Dir,
-    sentinel: Dir,
     tasks: Tasks,
     e: Exec,
     c: Clock,
@@ -177,8 +187,16 @@ fn exec(
             }
         }
         let raw = text_of(r.stderr.data, "\(profile) stderr")?
-        let why = string.trim(raw)
-        return Error(Producer("\(profile) \(args[0u64]) failed: \(why)"))
+        let mut why = string.from(string.trim(raw))
+        if string.is_empty(why) {
+            // A --json command reports its failure on stdout.
+            why = string.from(string.trim(text_of(r.stdout.data, "\(profile) stdout")?))
+        }
+        let how = match r.termination {
+            Exited(status) => "exited \(status)",
+            _ => string.from("was killed"),
+        }
+        return Error(Producer("\(profile) \(args[0u64]) \(how): \(why)"))
     }
     text_of(r.stdout.data, "\(profile) stdout")
 }
@@ -391,45 +409,21 @@ fn checkout_repo(
     Ok(take repo)
 }
 
-/// The sentinel-qualified head: the sentinel's last green SHA, required to lie on the
-/// controller checkout's first-parent main. A recorded `--head` replaces both for dry runs.
+/// The revision a run measures: the tip of origin/main after a fetch, read from the controller
+/// checkout's remote-tracking ref. Every record of the run names this one SHA; a recorded
+/// `--head` replaces it for dry runs.
 fn head(env: Env) -> Result[String, Fail] waits {
     if let Some(h) = env.head {
         return Ok(clone(h))
     }
-    let Some(src) = read_text(env.sentinel, SENTINEL_STATE, 1048576u64)? else {
-        return Error(Unavailable("the main sentinel has no state.json"))
-    }
-    let sha: Result[String, String] = region r {
-        match std.json.parse(r, src) {
-            Ok(doc) => match control.plan.text_at(doc, "last_green_sha", "sentinel") {
-                Ok(s) => Ok(clone(s)),
-                Error(why) => Error(clone(why)),
-            },
-            Error(_) => Error(string.from("sentinel state is not JSON")),
-        }
-    }
-    let sha = match sha {
-        Ok(s) => clone(s),
-        Error(why) => return Error(Unavailable(clone(why))),
-    }
-    if !model.wire.is_commit(sha) {
-        return Error(Unavailable("sentinel last_green_sha \(sha) is not a commit"))
-    }
     let _ = exec(env, GIT, ["fetch", "--quiet", "origin", "main"], CHECKOUT, 120u64)?
     let mut checkout = checkout_repo(env.data, CHECKOUT) ?=> |why| Unavailable(clone(why))
-    let chain = git_core.repository.first_parent(
-        mut checkout,
-        "refs/remotes/origin/main",
-        Some(2000),
-    )
+    let chain = git_core.repository.first_parent(mut checkout, "refs/remotes/origin/main", Some(1))
         ?=> |why| Unavailable("cannot read origin/main: \(why)")
     for id in chain {
-        if git_core.object.hex(id) == sha {
-            return Ok(sha)
-        }
+        return Ok(git_core.object.hex(id))
     }
-    Error(Unavailable("sentinel head \(sha) is not on first-parent origin/main"))
+    Error(Unavailable("origin/main has no commit"))
 }
 
 // ---- tick ---------------------------------------------------------------------------------
@@ -553,7 +547,7 @@ fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
         return (
             string.from(
                 "blocked",
-            ), "measurement of \(q.suite)/\(q.shard) on \(q.host) needs the leased receive entry, which reports: \(RECEIVE_BLOCKED)",
+            ), "measurement of \(q.suite)/\(q.shard) on \(q.host): \(RECEIVE_BLOCKED)",
         )
     }
     (
@@ -563,10 +557,10 @@ fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
     )
 }
 
-/// What the remote receive role answers until gated measurement under a lease is proven on
-/// the box: the transport, frame and lease policy are in place; the timed acquisition is not.
+/// Why a queued MEASURE phase does not run from the tick: leased box windows run from the
+/// nightly flight, which stages, uploads and records the kit for the whole group at once.
 pub const RECEIVE_BLOCKED: String =
-    "gated measurement under a live lease is not proven on this host"
+    "leased box windows run from the nightly flight, not from a queued tick phase"
 
 // ---- nightly ------------------------------------------------------------------------------
 
@@ -875,37 +869,99 @@ fn groups(
     out
 }
 
-/// A box's answer to one MEASURE request, as ledger records: an `ok:` answer's evidence for
-/// exactly the requested rows goes through the verified Store ingestion under the request's
-/// host and commit; any other answer is the box's failure, and no other family has an
-/// ingestion yet.
-pub fn measured(
-    s: ledger.fold.State,
-    catalog: String,
+/// A box's answer to one MEASURE request, recorded: an `ok:` answer's row folders are kept
+/// under evidence/LEASE and go through the same verified ingestion as `run store --evidence`,
+/// under the request's host and commit. Any other answer is the box's failure.
+fn measured(
+    env: Env,
     d: control.plan.Deployment,
+    catalog: String,
     r: control.measure.Request,
     reply: String,
-    now: u64,
-) -> Result[List[List[String]], String] {
-    let ev = control.measure.parse_reply(clone(r), reply)?
+) -> Result[u64, Fail] waits {
+    let (ev, _) = control.measure.parse_reply(clone(r), reply) ?=> |why| Producer(why)
     if r.family != "store" {
-        return Error("\(r.host) returned \(r.family) evidence, which has no ledger ingestion")
+        return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
     }
-    let mut runs: List[StoreRun] = list.new()
+    let at = "evidence/\(r.lease)"
+    if let Ok(_) = std.dir.narrow(env.data, at) {
+        return Error(Invalid("\(at) already exists"))
+    }
+    let base = subdir(env.data, at)?
     for x in ev {
-        list.push(
-            mut runs,
-            StoreRun(
-                row: clone(x.row),
-                workload: clone(x.workload),
-                response: clone(x.response),
-                counts: clone(x.counts),
-                report: string.new(),
-            ),
-        )
+        let row = subdir(base, x.row)?
+        for (name, text) in x.files {
+            if string.contains(name, "/") {
+                return Error(Producer("\(x.row) returned a nested file \(name)"))
+            }
+            put(row, name, clone(text))?
+        }
     }
-    store_records(s, catalog, registry.rows(), r.rows, d, r.commit, r.host, now, runs)
+    let label = "\(r.host) lease \(r.lease)"
+    let runs = local_runs(d, r.rows, base, label, r.commit, r.host)?
+    let mut attempts: List[Attempted] = list.new()
+    for v in runs {
+        list.push(mut attempts, single(v))
+    }
+    let l = read(env)?
+    let records = records(
+        "run",
+        ledger.fold.ORDINARY,
+        l.state,
+        catalog,
+        registry.rows(),
+        r.commit,
+        r.host,
+        env.now,
+        attempts,
+    )
+        ?=> |why| Invalid("\(label): \(why)")
+    record_all(env, records)
 }
+
+/// Uploads every file of a staged kit to the box's entry in chunks, its manifest last.
+fn upload(
+    env: Env,
+    remote: control.plan.Remote,
+    dir: Dir,
+    digest: String,
+    manifest: String,
+) -> Result[(), String] waits {
+    let m = host.bundle.parse_manifest(clone(manifest)) ?=> |e| host.bundle.manifest_error_text(e)
+    let mut files: List[(String, Bytes)] = list.new()
+    for f in m.files {
+        let data = read_bytes(dir, f.path, host.bundle.KIT_FILE_BYTES_MAX) ?=> |e| fail_text(e)
+        list.push(mut files, (clone(f.path), data))
+    }
+    list.push(
+        mut files,
+        (string.from(host.bundle.MANIFEST_NAME), string.into_bytes(clone(manifest))),
+    )
+    for (name, data) in files {
+        let size = list.len(data)
+        let mut at = 0u64
+        while at < size {
+            let end = order.min(size, at + boxlease.CHUNK_BYTES)
+            let mut body = string
+                .into_bytes(entry.chunk_header(clone(digest), clone(name), at, size))
+            for x in list.slice(data, at, end) {
+                list.push(mut body, x)
+            }
+            let said = ask_box(env, remote, "kit", body, KIT_WAIT_S)?
+            if !string.starts_with(said, "ok:") {
+                return Error("upload \(name)@\(at): \(said)")
+            }
+            at = end
+        }
+    }
+    Ok(())
+}
+
+/// How long one kit chunk may take to reach the box.
+const KIT_WAIT_S: u64 = 120u64
+
+/// How long a measure window may take: the entry's wait plus a minute.
+const WINDOW_WAIT_S: u64 = 1305u64
 
 /// Sends each (host class, kit family) group to one enabled remote host of that class, pinned
 /// to the kit staged for the commit, and records the evidence a released window returns. A
@@ -966,25 +1022,15 @@ fn fly(
             if let Error(why) = check_transfer(dir, r, receiver, manifest) {
                 return Some("\(at): \(why)")
             }
+            if let Error(why) = upload(env, remote, dir, clone(r.kit), clone(manifest)) {
+                return Some("\(h.decl.id): \(why)")
+            }
             let body = string.into_bytes(control.measure.request_text(clone(r)))
-            let reply = match ask_box(env, remote, "receive", body) {
+            let reply = match ask_box(env, remote, "receive", body, WINDOW_WAIT_S) {
                 Ok(x) => x,
                 Error(why) => return Some("\(h.decl.id): \(why)"),
             }
-            let l = match read(env) {
-                Ok(x) => x,
-                Error(e) => return Some(fail_text(e)),
-            }
-            let records = match measured(l.state, p.hash, d, r, reply, env.now) {
-                Ok(x) => x,
-                Error(why) => return Some(why),
-            }
-            let mut planned: List[List[String]] = list.new()
-            let mut scratch = clone(l.state)
-            if let Error(e) = fold(mut scratch, records, mut planned) {
-                return Some(fail_text(e))
-            }
-            if let Error(e) = commit(env, planned) {
+            if let Error(e) = measured(env, d, clone(p.hash), r, reply) {
                 return Some(fail_text(e))
             }
             sent = true
@@ -1105,6 +1151,7 @@ fn ask_box(
     r: control.plan.Remote,
     role: String,
     body: Bytes,
+    wait_s: u64,
 ) -> Result[String, String] waits {
     let mut argv: List[Bytes] = list.new()
     for a in control.transport.ssh_args(r, role) {
@@ -1118,10 +1165,10 @@ fn ask_box(
         path: string.new(),
         stdout_max: control.transport.FRAME_BYTES_MAX,
         stderr_max: 65536u64,
-        timeout_ns: 60000000000u64,
+        timeout_ns: wait_s * 1000000000u64,
     )
     let frame = control.transport.encode(role, body)
-    let deadline = int.saturating_add(core.host.mono_ns(env.c), 60000000000u64)
+    let deadline = int.saturating_add(core.host.mono_ns(env.c), wait_s * 1000000000u64)
     let reply = control.transport.exchange(
         env.e,
         env.c,
@@ -1136,53 +1183,6 @@ fn ask_box(
         Ok(s) => Ok(s),
         Error(_) => Error(string.from("reply is not UTF-8")),
     }
-}
-
-/// What this entry answers a well-formed MEASURE request. The box's lease service
-/// (boxlease) takes the lock, drains and restores the executor for probe windows, but no kit
-/// runner measures rows under it yet, so a MEASURE request drains nothing.
-pub const LEASE_BLOCKED: String =
-    "the box lease service runs probe windows only: no kit runner measures rows under it yet, so nothing was drained"
-
-/// The box's reading of a MEASURE body: a malformed request, a row the catalog does not
-/// declare or places on another host class is refused; a well-formed one is blocked on the
-/// kit runner the lease service does not have.
-pub fn measure_answer(body: String) -> String {
-    let r = match control.measure.parse_request(body) {
-        Ok(r) => r,
-        Error(why) => return "refused: \(why)",
-    }
-    for id in r.rows {
-        let mut placed: Option[String] = None
-        for x in registry.rows() {
-            if x.id == id {
-                placed = Some(clone(x.host_class))
-            }
-        }
-        match placed {
-            None => return "refused: \(id) is not a declared row",
-            Some(c) => if c != r.class {
-                return "refused: \(id) runs on \(c) hosts, not \(r.class)"
-            },
-        }
-    }
-    "blocked: \(LEASE_BLOCKED)"
-}
-
-/// The remote side of the fixed SSH entry: one bounded frame in, one frame out.
-pub fn receive(role: String, input: Bytes) -> Bytes {
-    let answer = match control.transport.decode(role, input) {
-        Ok(body) => if role == "receive" {
-            match string.from_utf8(take body) {
-                Ok(text) => measure_answer(text),
-                Error(_) => string.from("refused: request is not UTF-8"),
-            }
-        } else {
-            "blocked: \(RECEIVE_BLOCKED)"
-        },
-        Error(e) => "refused: \(control.transport.frame_error_text(e))",
-    }
-    control.transport.encode(role, string.into_bytes(take answer))
 }
 
 // ---- publication ---------------------------------------------------------------------------
@@ -1629,6 +1629,52 @@ fn write_corpora(
     Ok(list.len(files) + 1u64)
 }
 
+fn absent(r: Result[(), IoError], what: String) -> Result[(), Fail] {
+    match r {
+        Ok(()) => Ok(()),
+        Error(NotFound) => Ok(()),
+        Error(e) => Error(Unavailable("\(what): \(host.durable.io_text(e))")),
+    }
+}
+
+/// The compiler-cycle argv: python3 writes no bytecode into the checkout.
+pub fn compiler_cycle() -> List[String] {
+    ["-B", "-c", COMPILER_CYCLE_PROGRAM]
+}
+
+/// The per-commit toolchain every kit builds with: DATA/toolchain, staged from the source
+/// checkout at its HEAD by the checkout's compiler cycle and recorded in
+/// DATA/toolchain/revision. Its compiler and its launcher, Tasks and Exec shells are all the
+/// commit's own, so a kit image runs the commit's runtime. One staged from the same revision
+/// is kept. A new one replaces the old by rename, so a build sees either toolchain whole; a
+/// commit that cannot be staged fails with the cycle's reason and leaves the old one in place.
+fn toolchain(env: Env, source: String) -> Result[String, Fail] waits {
+    let sha = store_head(env.data, source) ?=> |why| Invalid("toolchain source: \(why)")
+    if let Some(r) = read_text(env.data, "toolchain/revision", 128u64)? {
+        if string.trim(r) == sha {
+            return Ok(sha)
+        }
+    }
+    let staged = "\(source)/\(TOOLCHAIN_STAGE)"
+    absent(std.dir.remove_all(env.data, staged), "remove \(staged)")?
+    let _ = exec(env, COMPILER_CYCLE, compiler_cycle(), clone(source), 3600u64)
+        ?=> |f| Producer("cannot stage the toolchain at \(sha): \(fail_text(f))")
+    let at = std.dir.narrow(env.data, staged) ?=> |_| Producer("no toolchain at \(staged)")
+    put(at, "revision", "\(sha)\n")?
+    // The swap is two renames: a process cut between them leaves no toolchain image, which
+    // the launcher refuses, and rerunning the installer stages one again.
+    absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
+    match core.host.rename_dir(env.data, "toolchain", "toolchain.old") {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        Error(e) => return Error(Unavailable("retire toolchain: \(host.durable.io_text(e))")),
+    }
+    core.host.rename_dir(env.data, staged, "toolchain")
+        ?=> |e| Unavailable("install toolchain: \(host.durable.io_text(e))")
+    absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
+    Ok(sha)
+}
+
 /// The hirsel argv that builds a non-Store kit's image from the benchmarks checkout against
 /// the source checkout's core.
 pub fn kit_build(
@@ -1655,12 +1701,13 @@ fn build_kit(
     benchmarks: String,
     out: String,
 ) -> Result[String, Fail] waits {
+    let _ = toolchain(env, source)?
     if k.family == "store" {
         return store_kit(env, k, source, out)
     }
     let dir = subdir(env.data, out)?
     let image = "\(out)/\(k.image)"
-    let response = exec(env, HIRSEL, kit_build(k, source, benchmarks, image), "", 2700u64)?
+    let response = exec(env, TOOLCHAIN, kit_build(k, source, benchmarks, image), "", 2700u64)?
     if k.family == "synth" {
         put(dir, "build.json", response)?
         return Ok(
@@ -1930,7 +1977,7 @@ fn capture(env: Env, row: String, dir: String) -> Result[Report, Fail] waits {
     )
     let mut answers: List[String] = list.new()
     for argv in registry.prof_readbacks() {
-        list.push(mut answers, exec(env, HIRSEL, argv, clone(dir), 600u64)?)
+        list.push(mut answers, exec(env, TOOLCHAIN, argv, clone(dir), 600u64)?)
     }
     let r = suites.capture.Readback(
         summary: clone(answers[0u64]),
@@ -2630,13 +2677,8 @@ fn verify_hardware(
 }
 
 fn parse_pmu_ic(counts: String) -> Result[(u64, u64), String] {
-    let cs = match host.counters.parse_counts(counts, ["instructions:u", "cycles:u"]) {
-        Ok(xs) => xs,
-        Error(
-            _,
-        ) => host.counters.parse_counts(counts, ["cpu_core/instructions/u", "cpu_core/cycles/u"])
-            ?=> |e| "counters: \(host.counters.count_error_text(e))",
-    }
+    let cs = host.counters.parse_either(counts, ["instructions:u", "cycles:u"])
+        ?=> |e| "counters: \(host.counters.count_error_text(e))"
     let (
         Some(ins),
         Some(cyc),

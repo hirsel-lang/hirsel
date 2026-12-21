@@ -4,13 +4,23 @@
 controller. It runs only under the system unit `hirsel-perf-lease.service`.
 The unit runs it as the unprivileged `hirsel-perf-lease` user, because the Exec
 helper refuses to run as root. `50-hirsel-perf-lease.rules` lets that user
-start and stop `kiln-executor.service` and nothing else. Reading unit state
-needs no authorization.
+start and stop `kiln-executor.service` and `hirsel-perf-measure@*.service`
+and nothing else. Reading unit state needs no authorization.
 
-The SSH entry (`hirsel-perf-entry probe`) runs as the box user. It writes a
-request into `/var/lib/hirsel-perf-lease/spool`, then holds a lock on its
-`.alive` file while it waits. The path unit sees the request and starts the
-service, which handles one request per run:
+The SSH entry (`hirsel-perf-entry ROLE`) runs as the box user. Its `kit` role
+writes one chunk of a staged kit below `spool/kits`. Its `probe` and
+`receive` roles write a probe or measure request into
+`/var/lib/hirsel-perf-lease/spool`, then hold a lock on its `.alive` file while
+they wait. The path unit sees the request and starts the service, which
+handles one request per run:
+
+- A measure request must name this box and its class (from
+  `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
+  or `pmu portable`), the Store family and the uploaded kit's manifest digest
+  and commit. Before taking the lock the service copies the upload into
+  `kits/DIGEST`, checks every file against the manifest, makes the images
+  read-only executables and removes older kits. A bad request or kit is
+  refused without touching the executor.
 
 - It takes `/workspace/tmp/box.lock` exclusively without waiting. If the lock
   is held, it defers and leaves the executor alone. It opens the inode
@@ -21,6 +31,16 @@ service, which handles one request per run:
 - It measures only when the unit is inactive, `kiln.slice/kiln-executor.slice`
   has no live job cgroup, load1 is below 1, and the unit's activation
   timestamp has not changed.
+- In a measure window each row runs once as `hirsel-perf-measure@LEASE-N`, a
+  oneshot unit that runs `perf stat` over the kit image as
+  `hirsel-perf-lease`, pinned to CPU 4 in the box's `hirsel_perf.slice`
+  reservation (`system.slice` excludes that CPU), with `CAP_PERFMON` as its only
+  capability. The capability comes from systemd, outside the Exec helper, and
+  no sysctl changes. A reopen row first runs its load step and stops it with
+  SIGKILL once it prints `DURABLE`. Each row's `workload`, `response.json`,
+  `counts` and `report` go back in one `ok:` frame with its sha256 and length,
+  followed by the restore record; the controller ingests them as
+  `run store --evidence` does.
 - The window ends when it is measured, when the entry process ends, on the
   1,100 s `RuntimeMaxSec` watchdog, or on a crash. In every case
   `ExecStopPost` restarts the drained units in reverse order and checks that
@@ -36,11 +56,15 @@ fires. The executor is restored either way.
 ## Install
 
 The launcher accepts an Exec approval only when it repeats the build's grant
-string, so build with `Exec=exec.policy systemctl` from a directory holding
+string, so build with `Exec=exec.policy systemctl,chmod` from a directory holding
 `exec.policy`, and start the binary from `/etc/hirsel-perf-lease`. The build
 also records the toolchain's absolute `hirsel-exec-helper` path. Build with a
 toolchain copy at `/usr/local/lib/hirsel-perf-lease/kit` and install that
 helper, owned by root, at the same path on the box.
+
+The Exec helper runs an image by descriptor, which the uutils multicall
+`chmod` refuses, so the policy names GNU `/usr/bin/gnuchmod` (Ubuntu's
+`gnu-coreutils`).
 
 On the controller, from the repository root:
 
@@ -52,7 +76,7 @@ cp deploy/box-lease/exec.policy exec.policy
   --grant ReadOnlyDir=/workspace/tmp --dir /var/lib/hirsel-perf-lease \
   --grant ReadOnlyDir=/sys/fs/cgroup --grant ReadOnlyDir=/proc \
   --grant Stdout --grant Stderr --grant Tasks --grant Clock \
-  --grant "Exec=exec.policy systemctl" -o target/hirsel-perf-lease
+  --grant "Exec=exec.policy systemctl,chmod" -o target/hirsel-perf-lease
 rm exec.policy
 "$k/hirsel" build tools/perf/cli --frozen --release --entry local/perf_cli@1/entry/main \
   --grant Stdin --grant Stdout --grant Stderr \
@@ -67,13 +91,15 @@ sudo useradd --system --no-create-home --home-dir /var/lib/hirsel-perf-lease \
   --shell /usr/sbin/nologin --gid ops hirsel-perf-lease
 sudo install -d -o root -g root -m 0755 /etc/hirsel-perf-lease
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease
-sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/spool
+sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/spool /var/lib/hirsel-perf-lease/spool/kits
+sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease/kits /var/lib/hirsel-perf-lease/runs
+printf 'host bazelbox-04\nclass i9\npmu hybrid\n' | sudo install -o root -g root -m 0644 /dev/stdin /var/lib/hirsel-perf-lease/box
 sudo install -d -o root -g root -m 0755 /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>
 sudo install -o root -g root -m 0755 hirsel-exec-helper /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>/
 sudo install -o root -g root -m 0644 exec.policy /etc/hirsel-perf-lease/exec.policy
 sudo install -o root -g root -m 0755 hirsel-perf-lease /usr/local/sbin/hirsel-perf-lease
 sudo install -o root -g root -m 0644 50-hirsel-perf-lease.rules /etc/polkit-1/rules.d/
-sudo install -o root -g root -m 0644 hirsel-perf-lease.service hirsel-perf-lease.path /etc/systemd/system/
+sudo install -o root -g root -m 0644 hirsel-perf-lease.service hirsel-perf-lease.path hirsel-perf-measure@.service /etc/systemd/system/
 sudo systemctl daemon-reload && sudo systemctl enable --now hirsel-perf-lease.path
 install -m 0555 hirsel-perf-entry ~/.local/bin/hirsel-perf-entry
 ```

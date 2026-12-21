@@ -17,12 +17,35 @@ pub type Request: key {
     rows: List[String]
 }
 
-/// One row's evidence from the window: the build response, workload name and perf COUNTS.
-pub type Evidence: key {
+/// One row's evidence folder from the window, as `nightly --evidence` lays it out: each file's
+/// path below the row's folder and its text.
+pub type RowFiles: key {
     row: String,
-    workload: String,
-    response: String,
-    counts: String
+    files: List[(String, String)]
+}
+
+/// The longest file path component a folder may carry.
+const COMPONENT_BYTES_MAX: u64 = 64u64
+
+/// An evidence file path: one or two components of ASCII letters, digits, dots, dashes and
+/// underscores, none of them `.` or `..`.
+pub fn file_path_ok(p: String) -> bool {
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_split(p, at, "/") {
+        n += 1u64
+        let len = string.byte_len(c)
+        if len == 0u64 || len > COMPONENT_BYTES_MAX || c == "." || c == ".." {
+            return false
+        }
+        for b in string.as_bytes(c) {
+            if !(int.is_ascii_alnum(b) || b == b'.' || b == b'-' || b == b'_') {
+                return false
+            }
+        }
+        at = next
+    }
+    n >= 1u64 && n <= 2u64
 }
 
 /// The box's own identity, as its operator configured it.
@@ -180,8 +203,20 @@ pub fn window(
     (l, done)
 }
 
-/// Evidence covers exactly the requested rows, once each.
-pub fn exact(r: Request, ev: List[Evidence]) -> Result[(), String] {
+/// Evidence covers exactly the requested rows, once each, with safe file paths.
+pub fn exact(r: Request, ev: List[RowFiles]) -> Result[(), String] {
+    for x in ev {
+        let mut names: List[String] = list.new()
+        for (name, _) in x.files {
+            if !file_path_ok(name) {
+                return Error("\(x.row) carries an unsafe file path \(name)")
+            }
+            list.push(mut names, clone(name))
+        }
+        if !unique(names) {
+            return Error("\(x.row) carries a file twice")
+        }
+    }
     for x in ev {
         if !list.contains(r.rows, x.row) {
             return Error("evidence for unrequested row \(x.row)")
@@ -201,39 +236,93 @@ pub fn exact(r: Request, ev: List[Evidence]) -> Result[(), String] {
     Ok(())
 }
 
-/// The box's answer: `ok:` and the evidence when the lease released cleanly with evidence for
-/// exactly the requested rows; otherwise the lease's own outcome.
-pub fn reply_text(r: Request, l: lease.Lease, ev: List[Evidence]) -> String {
+/// The `ok:` frame of a measured window: `ok:SHA256 LEN`, a newline, then the LEN-byte JSON
+/// body naming the lease and each row's folder. Anything the box appends after the body (its
+/// restore lines) is outside the digest.
+pub fn frame(lease: String, ev: List[RowFiles]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "lease", lease)
+    std.json.builder_field_array(mut b, "rows")
+    for x in ev {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "row", x.row)
+        std.json.builder_field_array(mut b, "files")
+        for (name, body) in x.files {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "name", name)
+            std.json.builder_field_str(mut b, "text", body)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    let body = std.json.finish_builder(take b)
+    "ok:\(std.sha256.hex(string.as_bytes(body))) \(string.byte_len(body))\n\(body)"
+}
+
+/// The box's answer: the `ok:` frame when the lease released cleanly with evidence for exactly
+/// the requested rows; otherwise the lease's own outcome.
+pub fn reply_text(r: Request, l: lease.Lease, ev: List[RowFiles]) -> String {
     if l.phase != Released {
         return "failed: lease \(l.id) \(lease.phase_text(l.phase))"
     }
     if let Error(why) = exact(r, ev) {
         return "failed: \(why)"
     }
-    let mut b = std.json.builder()
-    std.json.begin_object(mut b)
-    std.json.builder_field_str(mut b, "lease", r.lease)
-    std.json.builder_field_array(mut b, "evidence")
-    for x in ev {
-        std.json.begin_object(mut b)
-        std.json.builder_field_str(mut b, "row", x.row)
-        std.json.builder_field_str(mut b, "workload", x.workload)
-        std.json.builder_field_str(mut b, "response", x.response)
-        std.json.builder_field_str(mut b, "counts", x.counts)
-        std.json.end_object(mut b)
-    }
-    std.json.end_array(mut b)
-    std.json.end_object(mut b)
-    "ok:\(std.json.finish_builder(take b))"
+    frame(clone(r.lease), ev)
 }
 
-/// The controller reads a box's answer: anything but `ok:` is the failure the box reported;
-/// an `ok:` answer must name the request's lease and carry evidence for exactly its rows.
-pub fn parse_reply(r: Request, reply: String) -> Result[List[Evidence], String] {
-    if !string.starts_with(reply, "ok:") {
+fn row_files(x: std.json.Json, host: String) -> Result[RowFiles, String] {
+    let row = text(x, "row")?
+    let Some(fs) = std.json.field(x, "files") else {
+        return Error("\(host) sent \(row) without files")
+    }
+    let Some(n) = std.json.array_len(fs) else {
+        return Error("\(host) sent \(row) files that are not an array")
+    }
+    let mut files: List[(String, String)] = list.new()
+    for i in 0u64 .. n {
+        let Some(f) = std.json.array_get(fs, i) else {
+            return Error("\(host) sent \(row) files short")
+        }
+        let name = text(f, "name")?
+        let body = match std.json.opt_text_field(f, "text") {
+            Ok(Some(t)) => string.from(t),
+            _ => return Error("\(host) sent \(row)/\(name) without text"),
+        }
+        list.push(mut files, (name, body))
+    }
+    Ok(RowFiles(row: row, files: take files))
+}
+
+/// The controller reads a box's answer: anything but `ok:` is the failure the box reported. An
+/// `ok:` answer's body must have exactly the length and sha256 its header names, name the
+/// request's lease and carry one folder for exactly its rows. Returns the folders and the text
+/// the box appended after the body.
+pub fn parse_reply(r: Request, reply: String) -> Result[(List[RowFiles], String), String] {
+    let Some(rest) = string.strip_prefix(reply, "ok:") else {
         return Error("\(r.host): \(reply)")
     }
-    let body = string.from(string.slice(reply, 3u64, string.byte_len(reply)))
+    let Some((header, after)) = string.split_once(rest, "\n") else {
+        return Error("\(r.host) answered ok without a framed body")
+    }
+    let Some((digest, len)) = string.split_once(header, " ") else {
+        return Error("\(r.host) answered ok with a malformed header")
+    }
+    let Ok(n) = int.parse_uint(len, 10) else {
+        return Error("\(r.host) answered ok with a malformed length")
+    }
+    if !model.wire.is_hex(string.from(digest), 64u64) || n > string.byte_len(after) {
+        return Error("\(r.host) answered ok with a truncated body")
+    }
+    let body = string.from(string.slice(after, 0u64, n))
+    if std.sha256.hex(string.as_bytes(body)) != digest {
+        return Error("\(r.host) answered ok with a body that does not match its sha256")
+    }
+    let trailer = string.from(string.slice(after, n, string.byte_len(after)))
     region g {
         let Ok(doc) = std.json.parse(g, body) else {
             return Error("\(r.host) answered ok without JSON evidence")
@@ -241,28 +330,20 @@ pub fn parse_reply(r: Request, reply: String) -> Result[List[Evidence], String] 
         if text(doc, "lease")? != r.lease {
             return Error("\(r.host) answered for another lease")
         }
-        let Some(xs) = std.json.field(doc, "evidence") else {
-            return Error("\(r.host) answered ok without evidence")
+        let Some(xs) = std.json.field(doc, "rows") else {
+            return Error("\(r.host) answered ok without rows")
         }
-        let Some(n) = std.json.array_len(xs) else {
-            return Error("\(r.host) evidence is not an array")
+        let Some(k) = std.json.array_len(xs) else {
+            return Error("\(r.host) rows are not an array")
         }
-        let mut out: List[Evidence] = list.new()
-        for i in 0u64 .. n {
+        let mut out: List[RowFiles] = list.new()
+        for i in 0u64 .. k {
             let Some(x) = std.json.array_get(xs, i) else {
-                return Error("\(r.host) evidence is short")
+                return Error("\(r.host) rows are short")
             }
-            list.push(
-                mut out,
-                Evidence(
-                    row: text(x, "row")?,
-                    workload: text(x, "workload")?,
-                    response: text(x, "response")?,
-                    counts: text(x, "counts")?,
-                ),
-            )
+            list.push(mut out, row_files(x, clone(r.host))?)
         }
         exact(r, out)?
-        Ok(out)
+        Ok((out, trailer))
     }
 }

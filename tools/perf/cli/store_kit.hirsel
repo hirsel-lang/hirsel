@@ -10,21 +10,17 @@ pub fn check_transfer(
         let Some(k) = registry.kit(r.family) else {
             return Error("missing Store recipe")
         }
-        let images = registry.store_images(k)
-        let mut names: List[String] = list.new()
-        let mut exact = list.len(m.files) == list.len(images)
-        let mut i = 0u64
-        for (_, image) in images {
-            list.push(mut names, clone(image.image))
-            if exact && (m.files[i].path != image.image || m.files[i].size == 0) {
+        let names = store_files(k)
+        let mut exact = list.len(m.files) == list.len(names)
+        for i in 0u64 .. list.len(m.files) {
+            if exact && (m.files[i].path != names[i] || m.files[i].size == 0) {
                 exact = false
             }
-            i += 1u64
         }
         if !exact {
             let mut want = string.new()
-            string.join(mut want, names, " and ")
-            return Error("expected exactly the Store release images \(want)")
+            string.join(mut want, names, ", ")
+            return Error("expected exactly the Store kit files \(want)")
         }
     }
     let found = host.bundle.scan(dir) ?=> |e| host.bundle.bundle_error_text(e)
@@ -32,7 +28,23 @@ pub fn check_transfer(
     Ok(())
 }
 
-/// The store kit manifest over its images, given as (name, bytes) in path order.
+/// The record of the toolchain a Store kit was built with: its compiler and the digests of
+/// the runtime shells its images carry.
+pub const TOOLCHAIN_RECORD: String = "toolchain.json"
+
+/// The Store kit's files in manifest order: each image, then its build response, then the
+/// toolchain record (every image name sorts before it).
+pub fn store_files(k: registry.Kit) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (_, image) in registry.store_images(k) {
+        list.push(mut out, clone(image.image))
+        list.push(mut out, "\(image.image).response.json")
+    }
+    list.push(mut out, TOOLCHAIN_RECORD)
+    out
+}
+
+/// The store kit manifest over its files, given as (name, bytes) in path order.
 pub fn store_manifest(sha: String, images: List[(String, Bytes)]) -> String {
     let mut files: List[host.bundle.Entry] = list.new()
     for (name, data) in images {
@@ -45,13 +57,26 @@ pub fn store_manifest(sha: String, images: List[(String, Bytes)]) -> String {
             ),
         )
     }
+    // A manifest lists its files in bytewise path order.
+    list.sort(
+        mut files,
+        fn(a: host.bundle.Entry, b: host.bundle.Entry) -> Order {
+            if a.path < b.path {
+                Less
+            } else if b.path < a.path {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
     host
         .bundle
         .render_manifest(host.bundle.Manifest(kit: "store", source: clone(sha), files: take files))
 }
 
 pub fn store_build(k: registry.Kit) -> List[String] {
-    let mut args: List[String] = ["build", clone(k.package), "--release"]
+    let mut args: List[String] = ["build", clone(k.package)]
     for flag in k.flags {
         list.push(mut args, clone(flag))
     }
@@ -100,28 +125,46 @@ fn publish_store(
     out: String,
 ) -> Result[String, Fail] waits {
     let images = registry.store_images(k)
+    let mut arms: List[String] = list.new()
     for (arm, _) in images {
+        if list.contains(arms, arm) {
+            continue
+        }
         let _ = subdir(env.data, "\(work)/\(arm)")?
         let _ = exec(env, STAGE, [clone(arm), clone(source), "\(work)/\(arm)"], "", 120)?
+        let _ = exec(
+            env,
+            TOOLCHAIN,
+            ["lock", ".", "--offline", "--package-store", "vendor"], "\(work)/\(arm)",
+            120,
+        )?
+        list.push(mut arms, clone(arm))
     }
     if store_revision(env, source)? != sha {
         return Error(Invalid("Store source changed while staging \(sha)"))
     }
     let kit = subdir(env.data, "\(work)/kit")?
-    let mut built: List[(String, Bytes)] = list.new()
+    let mut staged: List[(String, Bytes)] = list.new()
     for (arm, image) in images {
         let ws = "\(work)/\(arm)"
-        let _ = exec(env, HIRSEL, ["lock", ".", "--offline", "--package-store", "vendor"], ws, 120)?
-        let _ = exec(env, HIRSEL, store_build(image), ws, 2700)?
+        let response = exec(env, TOOLCHAIN, store_build(image), ws, 2700)?
+        let _ = built(string.new(), clone(response)) ?=> |why| Producer("\(image.image): \(why)")
         core.host.rename(env.data, "\(ws)/\(image.image)", "\(work)/kit/\(image.image)")
             ?=> |e| Unavailable("stage \(image.image): \(host.durable.io_text(e))")
         let data = read_bytes(kit, image.image, host.bundle.KIT_FILE_BYTES_MAX)?
         if list.is_empty(data) {
             return Error(Producer("empty Store image \(image.image)"))
         }
-        list.push(mut built, (clone(image.image), take data))
+        list.push(mut staged, (clone(image.image), take data))
+        let name = "\(image.image).response.json"
+        put(kit, name, clone(response))?
+        list.push(mut staged, (name, string.into_bytes(take response)))
     }
-    let text = store_manifest(sha, built)
+    // The toolchain's record names the commit compiler and the runtime shells it stages.
+    let record = read_bytes(env.data, "toolchain/record.json", 1048576u64)?
+    put_bytes(kit, TOOLCHAIN_RECORD, clone(record))?
+    list.push(mut staged, (TOOLCHAIN_RECORD, take record))
+    let text = store_manifest(sha, staged)
     let digest = std.sha256.hex(string.as_bytes(text))
     put(kit, host.bundle.MANIFEST_NAME, text)?
     let _ = host.bundle.verify(kit, digest, k.family, sha)
@@ -157,4 +200,53 @@ fn store_kit(env: Env, k: registry.Kit, source: String, out: String) -> Result[S
     std.dir.remove_all(env.data, work)
         ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
     result
+}
+
+/// How a box runs one Store row from the Store kit: the workload its build response is checked
+/// against, the kit image, the bench arguments, and for the reopen row the load step that runs
+/// until it prints `DURABLE` and is killed, so the timed step reopens a store that crashed.
+pub type BoxRun: key {
+    workload: String,
+    image: String,
+    load: Option[List[String]],
+    argv: List[String]
+}
+
+/// The Store kit run of `row`, or why the box has none (a competing-place or disk row).
+pub fn box_run(row: String) -> Result[BoxRun, String] {
+    let Some(k) = registry.kit("store") else {
+        return Error(string.from("missing Store recipe"))
+    }
+    if let Some(rel) = string.strip_prefix(row, "store/read/") {
+        let Some(cell) = string.strip_suffix(rel, "/release") else {
+            return Error("\(row) has no Store kit image")
+        }
+        let argv = suites.sr.read_argv(string.from(cell))?
+        let load: Option[List[String]] = if cell == "reopen/v1/open" {
+            Some(["reopen/v1", "load"])
+        } else {
+            None
+        }
+        let read = registry.store_read()
+        return Ok(BoxRun(
+            workload: "read/\(cell)",
+            image: clone(read.image),
+            load: load,
+            argv: argv,
+        ))
+    }
+    let dev = registry.store_dev(clone(k))
+    for (w, mode) in [("r1", "R1"), ("r2", "R2"), ("r3", "R3"), ("r5", "R5")] {
+        for (profile, image) in [("release", clone(k.image)), ("dev", clone(dev.image))] {
+            if row == "store/\(w)/\(profile)" {
+                return Ok(BoxRun(
+                    workload: string.from(w),
+                    image: clone(image),
+                    load: None,
+                    argv: [string.from(mode)],
+                ))
+            }
+        }
+    }
+    Error("\(row) has no Store kit run on a box")
 }

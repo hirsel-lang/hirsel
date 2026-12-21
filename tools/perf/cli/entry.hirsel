@@ -1,17 +1,22 @@
 // hirsel-perf-entry: the measurement host's fixed SSH command, `ENTRY ROLE`, run as the
 // box's user from any user-owned path: one bounded frame in on stdin, one frame out on
-// stdout. It holds no exec grant. A `probe` body is a lease id: the entry spools a probe
-// request for the box lease service (deploy/box-lease), holds an exclusive lock on its
-// .alive file while it waits, so the service ends the window if this process ends, and
-// returns the service's answer. A dropped non-interactive SSH connection does not end it
-// before it writes, so a lost client's window runs to measurement or the watchdog.
+// stdout. It holds no exec grant. A `kit` body is one chunk of a kit file, which the entry
+// writes below spool/kits/DIGEST for the lease service to copy and verify. A `probe` body is a
+// lease id and a `receive` body a measure request: the entry spools the window for the box
+// lease service (deploy/box-lease), holds an exclusive lock on its .alive file while it
+// waits, so the service ends the window if this process ends, and returns the service's
+// answer. A dropped non-interactive SSH connection does not end it before it writes, so a
+// lost client's window runs to measurement or the watchdog.
 
 const USAGE_EXIT: u8 = 64u8
 
 const WRITE: u8 = 74u8
 
-/// The longest a probe waits: the watchdog, the restore reserve and a minute of slack.
+/// The longest a window waits: the watchdog, the restore reserve and a minute of slack.
 const PROBE_WAIT_S: u64 = 1245u64
+
+/// The longest answer the service writes: one transport frame.
+const ANSWER_BYTES_MAX: u64 = 16777216u64
 
 fn removed(d: Dir, p: String) waits {
     let _ = std.file.remove(d, p)
@@ -20,10 +25,9 @@ fn removed(d: Dir, p: String) waits {
 /// Writes the request under a name the path unit ignores, then renames it into place, so
 /// the service never reads a partial request. A plain write keeps the entry's group-readable
 /// mode, which the unprivileged lease user reads through the spool's group.
-fn spool_request(spool: Dir, id: String) -> Result[(), String] waits {
+fn spool_request(spool: Dir, id: String, request: String) -> Result[(), String] waits {
     let part = "\(id).part"
-    std.file.write(spool, part, string.into_bytes(string.from("probe\n")))
-        ?=> |_| string.from("write")
+    std.file.write(spool, part, string.into_bytes(clone(request))) ?=> |_| string.from("write")
     let from = std.dir.component(string.into_bytes(take part)) ?=> |_| string.from("name")
     let to = std.dir.component(string.into_bytes("\(id).request")) ?=> |_| string.from("name")
     std.file.rename_component(spool, from, to) ?=> |_| string.from("rename")
@@ -36,9 +40,96 @@ pub fn probe_window(spool: Dir, c: Clock, body: String) -> String waits {
     if !boxlease.lease_id_ok(id) {
         return string.from("refused: a probe body is one lease id of letters, digits and dashes")
     }
+    window(spool, c, id, string.from("probe\n"))
+}
+
+/// Spools one measure window for a well-formed request and waits for its answer.
+pub fn measure_window(spool: Dir, c: Clock, body: String) -> String waits {
+    let r = match control.measure.parse_request(clone(body)) {
+        Ok(r) => r,
+        Error(why) => return "refused: \(why)",
+    }
+    if !boxlease.lease_id_ok(r.lease) {
+        return string.from("refused: a lease id is letters, digits and dashes")
+    }
+    window(spool, c, clone(r.lease), "measure\n\(body)")
+}
+
+/// A kit chunk's header: the manifest digest, a plain file name, the chunk's offset and the
+/// file's size.
+pub fn chunk_header(digest: String, name: String, offset: u64, size: u64) -> String {
+    "\(digest) \(name) \(offset) \(size)\n"
+}
+
+/// Writes one kit chunk to the installed spool/kits, through a temporary name, so the service
+/// never reads a partial chunk. A new digest removes every other upload. The chunks are plain
+/// files there: a directory made here would be private to the SSH user.
+pub fn kit_chunk(spool: Dir, body: Bytes) -> String waits {
+    let mut nl = 0u64
+    while nl < list.len(body) && body[nl] != b'\n' {
+        nl += 1u64
+    }
+    if nl == list.len(body) || nl > 256u64 {
+        return string.from("refused: a kit chunk starts with one header line")
+    }
+    let header = match string.from_utf8(clone(list.slice(body, 0u64, nl))) {
+        Ok(h) => h,
+        Error(_) => return string.from("refused: the kit chunk header is not UTF-8"),
+    }
+    let bad = string.from("refused: a kit chunk header is DIGEST NAME OFFSET SIZE")
+    let Some((digest, rest)) = string.split_once(header, " ") else {
+        return bad
+    }
+    let Some((name, rest)) = string.split_once(rest, " ") else {
+        return bad
+    }
+    let Some((offset, size)) = string.split_once(rest, " ") else {
+        return bad
+    }
+    let digest = string.from(digest)
+    let name = string.from(name)
+    if !model.wire.is_hex(clone(digest), 64u64)
+        || !control.measure.file_path_ok(name)
+        || string.contains(name, "/") {
+        return string.from("refused: the kit chunk names an unsafe file")
+    }
+    let (Ok(offset), Ok(size)) = (int.parse_uint(offset, 10), int.parse_uint(size, 10)) else {
+        return string.from("refused: the kit chunk offset and size are numbers")
+    }
+    let n = list.len(body) - nl - 1u64
+    if n == 0u64 || n > boxlease.CHUNK_BYTES || offset + n > size {
+        return string.from("refused: the kit chunk does not fit its file")
+    }
+    let root = boxlease.UPLOADS
+    let mut old: List[std.dir.Entry] = list.new()
+    if !result.is_ok(std.dir.list(spool, mut old, Some(string.from(root)))) {
+        return "blocked: cannot list \(root)"
+    }
+    for x in old {
+        if !string.starts_with(x.name, "\(digest).") {
+            if let Error(e) = std.file.remove(spool, "\(root)/\(x.name)") {
+                return "blocked: cannot remove an old upload: \(host.durable.io_text(e))"
+            }
+        }
+    }
+    let at = boxlease.chunk_path(digest, name, offset)
+    let part = "\(at).part"
+    if let Error(
+        e,
+    ) = std.file.write(spool, part, clone(list.slice(body, nl + 1u64, list.len(body)))) {
+        return "blocked: cannot write \(part): \(host.durable.io_text(e))"
+    }
+    if let Error(e) = core.host.rename(spool, part, at) {
+        return "blocked: cannot place \(part): \(host.durable.io_text(e))"
+    }
+    "ok: \(name)@\(offset)"
+}
+
+/// Spools one window request and waits for the lease service's whole answer.
+fn window(spool: Dir, c: Clock, id: String, request: String) -> String waits {
     let alive = "\(id).alive"
     let reply = "\(id).reply"
-    let request = "\(id).request"
+    let spooled = "\(id).request"
     let f = match std.file.open(spool, alive, CreateNew) {
         Ok(take f) => take f,
         Error(Exists) => return "refused: lease \(id) is already spooled",
@@ -59,12 +150,18 @@ pub fn probe_window(spool: Dir, c: Clock, body: String) -> String waits {
         },
     }
     if string.starts_with(answer, "failed") {
-        match spool_request(spool, id) {
+        match spool_request(spool, id, request) {
             Ok(()) => {
                 for _ in 0u64 .. PROBE_WAIT_S {
                     std.clock.sleep_ns(c, 1000000000u64)
                     let mut got = string.new()
-                    if result.is_ok(std.file.read_string_bounded(spool, mut got, reply, 65536u64))
+                    if result
+                        .is_ok(std.file.read_string_bounded(
+                        spool,
+                        mut got,
+                        reply,
+                        ANSWER_BYTES_MAX,
+                    ))
                         && string.ends_with(got, boxlease.END) {
                         let n = string.byte_len(got) - string.byte_len(boxlease.END)
                         answer = string.from(string.slice(got, 0u64, n))
@@ -73,12 +170,12 @@ pub fn probe_window(spool: Dir, c: Clock, body: String) -> String waits {
                 }
             },
             Error(_) => {
-                answer = "blocked: cannot spool \(request)"
+                answer = "blocked: cannot spool \(spooled)"
             },
         }
     }
     removed(spool, "\(id).part")
-    removed(spool, request)
+    removed(spool, spooled)
     removed(spool, reply)
     removed(spool, alive)
     let _ = take held
@@ -98,24 +195,28 @@ pub fn main(
         _ => string.new(),
     }
     if !list.contains(control.transport.roles(), role) {
-        stderr.write(err, "usage: hirsel-perf-entry (receive|restore|probe) < FRAME\n")
+        stderr.write(err, "usage: hirsel-perf-entry (receive|kit|probe) < FRAME\n")
             ?=> |_| Exit(status: WRITE)
         return Error(Exit(status: USAGE_EXIT))
     }
     let mut raw: Bytes = list.new()
     std.io.read_all(input, mut raw) ?=> |_| Exit(status: WRITE)
-    let framed = if role == "probe" {
-        let answer = match control.transport.decode(role, take raw) {
-            Ok(body) => match string.from_utf8(take body) {
-                Ok(text) => probe_window(spool, c, text),
+    let answer = match control.transport.decode(role, take raw) {
+        Ok(body) => if role == "kit" {
+            kit_chunk(spool, body)
+        } else {
+            match string.from_utf8(take body) {
+                Ok(text) => if role == "probe" {
+                    probe_window(spool, c, text)
+                } else {
+                    measure_window(spool, c, text)
+                },
                 Error(_) => string.from("refused: request is not UTF-8"),
-            },
-            Error(e) => "refused: \(control.transport.frame_error_text(e))",
-        }
-        control.transport.encode(role, string.into_bytes(take answer))
-    } else {
-        commands.receive(role, take raw)
+            }
+        },
+        Error(e) => "refused: \(control.transport.frame_error_text(e))",
     }
+    let framed = control.transport.encode(role, string.into_bytes(take answer))
     stdout.write_bytes(out, framed) ?=> |_| Exit(status: WRITE)
     Ok(())
 }

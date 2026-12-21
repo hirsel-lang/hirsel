@@ -13,6 +13,13 @@
 // dies. `restore` acts only after a drain was requested, restarts the units in reverse order,
 // verifies each is active and quarantines the box when one is not. The lock file is opened
 // read-only: this service never creates, renames or unlinks it.
+//
+// A `measure` request names a lease, the box, the kit digest and commit, and Store rows. Before
+// it takes the lock the service admits the request against the box identity file and copies the
+// kit the entry uploaded into its own kits/DIGEST, verified against the pinned manifest and made
+// read-only. In the window each row runs as one hirsel-perf-measure@ instance: a system unit
+// that gives perf CAP_PERFMON from outside the Exec helper, pinned to the measure CPU. Each row's
+// folder (workload, response.json, counts, report) goes back in one hashed `ok:` frame.
 
 pub const BOX_LOCK: String = "box.lock"
 
@@ -29,6 +36,37 @@ pub const DRAINED: String = "drained"
 
 /// Present after a failed restore; blocks every later window until an operator removes it.
 pub const QUARANTINE: String = "quarantine"
+
+/// The state directory's absolute path, as the units and the build's `--dir` name it.
+pub const STATE_ROOT: String = "/var/lib/hirsel-perf-lease"
+
+/// The box's identity, one `key value` line each: host, class and pmu (portable or hybrid).
+pub const IDENTITY: String = "box"
+
+/// Verified, read-only kits by manifest digest, and the per-row run directories.
+pub const KITS: String = "kits"
+
+pub const RUNS: String = "runs"
+
+/// The kit upload area the entry writes below the spool: kits/DIGEST.NAME@OFFSET chunks.
+pub const UPLOADS: String = "kits"
+
+/// The largest kit chunk the entry takes in one frame.
+pub const CHUNK_BYTES: u64 = 8388608u64
+
+/// The longest reply or window record: one transport frame.
+const REPLY_BYTES_MAX: u64 = 16777216u64
+
+/// The bytes a gated bench reads before its timed passes; the gate is a plain file.
+const GATE_BYTES: u64 = 4096u64
+
+/// A row's run may take at most this long.
+const ROW_RUN_S: u64 = 900u64
+
+/// The measure unit template's instance for one row run.
+pub fn measure_unit(instance: String) -> String {
+    "hirsel-perf-measure@\(instance).service"
+}
 
 /// The reply's last line: a reader that sees it has the whole reply.
 pub const END: String = "\nend\n"
@@ -217,6 +255,14 @@ fn text(d: Dir, p: String) -> Result[String, String] waits {
     }
 }
 
+fn long_text(d: Dir, p: String) -> Result[String, String] waits {
+    let mut s = string.new()
+    match std.file.read_string_bounded(d, mut s, p, REPLY_BYTES_MAX) {
+        Ok(()) => Ok(s),
+        Error(_) => Error("cannot read \(p)"),
+    }
+}
+
 fn exists(d: Dir, p: String) -> bool waits {
     result.is_ok(std.dir.stat(d, p))
 }
@@ -283,6 +329,340 @@ fn next_request(b: Box) -> Result[Option[String], String] waits {
     Ok(Some(clone(ids[0u64])))
 }
 
+/// The box identity file's value for key.
+pub fn identity_field(text: String, key: String) -> Result[String, String] {
+    match field(text, key) {
+        Some(v) => if string.is_empty(v) {
+            Error("the box identity's \(key) is empty")
+        } else {
+            Ok(v)
+        },
+        None => Error("the box identity names no \(key)"),
+    }
+}
+
+/// The perf event list for a row on this box's PMU.
+pub fn row_events(row: String, hybrid: bool) -> Result[String, String] {
+    let mut out = string.new()
+    for e in suites.sr.perf_events(row)? {
+        if !string.is_empty(out) {
+            string.push(mut out, ",")
+        }
+        if hybrid {
+            string.push(mut out, host.counters.on_core(e))
+        } else {
+            string.push(mut out, e)
+        }
+    }
+    if string.is_empty(out) {
+        return Error("\(row) declares no perf event")
+    }
+    Ok(out)
+}
+
+fn io(what: String, e: IoError) -> String {
+    "\(what): \(host.durable.io_text(e))"
+}
+
+fn gone(r: Result[(), IoError], what: String) -> Result[(), String] {
+    match r {
+        Ok(()) => Ok(()),
+        Error(NotFound) => Ok(()),
+        Error(e) => Error(io(what, e)),
+    }
+}
+
+fn chmod(b: Box, path: String) -> Result[(), String] waits {
+    let spec = host.command.Spec(
+        program: string.from("chmod"),
+        args: [b"0555", string.into_bytes("\(STATE_ROOT)/\(path)")],
+        env: list.new(),
+        dir: string.from("root"),
+        path: string.new(),
+        stdout_max: 4096u64,
+        stderr_max: 4096u64,
+        timeout_ns: 30000000000u64,
+    )
+    let r = host.command.run(b.tasks, b.e, b.c, spec)
+        ?=> |e| "chmod \(path): \(host.command.error_text(e))"
+    if !host.command.clean(r) {
+        let how = match r.termination {
+            Exited(n) => "exited \(n)",
+            Signalled(n) => "died on signal \(n)",
+        }
+        let why = match string.from_utf8(clone(r.stderr.data)) {
+            Ok(s) => string.from(string.trim(s)),
+            Error(_) => string.from("non-UTF-8 stderr"),
+        }
+        return Error("chmod \(path) \(how): \(why)")
+    }
+    Ok(())
+}
+
+/// Where the entry puts one kit chunk, below the spool.
+pub fn chunk_path(digest: String, name: String, offset: u64) -> String {
+    "\(UPLOADS)/\(digest).\(name)@\(offset)"
+}
+
+/// One uploaded file, reassembled from its chunks in offset order.
+fn uploaded(b: Box, digest: String, name: String, size: u64) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.with_capacity(size)
+    while list.len(out) < size {
+        let p = "\(SPOOL)/\(chunk_path(clone(digest), clone(name), list.len(out)))"
+        let mut chunk: Bytes = list.new()
+        std.file.read_bounded(b.state, mut chunk, p, CHUNK_BYTES)
+            ?=> |_| "the upload lacks \(name) from byte \(list.len(out))"
+        if list.is_empty(chunk) {
+            return Error("\(p) is empty")
+        }
+        for x in chunk {
+            list.push(mut out, x)
+        }
+    }
+    if list.len(out) != size {
+        return Error("\(name) uploaded \(list.len(out)) bytes, not \(size)")
+    }
+    Ok(take out)
+}
+
+/// The verified, read-only kit the request pins, at kits/DIGEST: kept if already there, else
+/// copied from the entry's upload, checked against the admitted manifest and made read-only
+/// before it is renamed into place. Other kits are removed.
+fn staged_kit(
+    b: Box,
+    r: control.measure.Request,
+    me: control.measure.Box,
+) -> Result[String, String] waits {
+    let at = "\(KITS)/\(r.kit)"
+    if let Ok(d) = std.dir.narrow(b.state, at) {
+        let _ = host.bundle.verify(d, clone(r.kit), clone(r.family), clone(r.commit))
+            ?=> |e| "\(at): \(host.bundle.bundle_error_text(e))"
+        return Ok(at)
+    }
+    let mut manifest = string.new()
+    std.file.read_string_bounded(
+        b.state,
+        mut manifest, "\(SPOOL)/\(chunk_path(clone(r.kit), string.from(host.bundle.MANIFEST_NAME), 0u64))",
+        host.bundle.MANIFEST_BYTES_MAX,
+    )
+        ?=> |_| string.from("no kit manifest was uploaded")
+    let m = control.measure.admit(clone(r), me, registry.rows(), Some(clone(manifest)))?
+    let part = "\(at).part"
+    gone(std.dir.remove_all(b.state, part), "remove \(part)")?
+    let d = std.dir.create_dir_all(b.state, part) ?=> |e| io("create \(part)", e)
+    for f in m.files {
+        if !control.measure.file_path_ok(f.path) || string.contains(f.path, "/") {
+            return Error("the kit names an unsafe file \(f.path)")
+        }
+        let data = uploaded(b, clone(r.kit), f.path, f.size)?
+        std.file.write(d, f.path, data) ?=> |e| io("write \(part)/\(f.path)", e)
+    }
+    std.file.write(d, host.bundle.MANIFEST_NAME, string.into_bytes(clone(manifest)))
+        ?=> |e| io("write the kit manifest", e)
+    let _ = host.bundle.verify(d, clone(r.kit), clone(r.family), clone(r.commit))
+        ?=> |e| "the uploaded kit: \(host.bundle.bundle_error_text(e))"
+    for f in m.files {
+        chmod(b, "\(part)/\(f.path)")?
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(b.state, mut entries, Some(string.from(KITS))) ?=> |_| string.from("list kits")
+    for x in entries {
+        if x.name != "\(r.kit).part" {
+            gone(std.dir.remove_all(b.state, "\(KITS)/\(x.name)"), "remove an old kit")?
+        }
+    }
+    core.host.rename_dir(b.state, part, at) ?=> |e| io("install \(at)", e)
+    let d2 = std.dir.narrow(b.state, at) ?=> |_| "cannot open \(at)"
+    let _ = host.bundle.verify(d2, clone(r.kit), clone(r.family), clone(r.commit))
+        ?=> |e| "\(at): \(host.bundle.bundle_error_text(e))"
+    Ok(at)
+}
+
+fn env_file(image: String, events: String, argv: List[String]) -> String {
+    let mut args = string.new()
+    std.string.join(mut args, argv, " ")
+    "IMAGE=\(image)\nEVENTS=\(events)\nARGS=\(args)\n"
+}
+
+fn has_line(b: Box, p: String, word: String) -> bool waits {
+    match text(b.state, p) {
+        Ok(t) => {
+            let mut at = 0u64
+            while let Some((line, next)) = string.next_line(t, at) {
+                if string.starts_with(line, word) {
+                    return true
+                }
+                at = next
+            }
+            false
+        },
+        Error(_) => false,
+    }
+}
+
+/// Runs a reopen row's load step until it prints DURABLE, then stops it with SIGKILL (the
+/// unit's KillSignal), so the store it wrote is left as a crash leaves it.
+fn crash_load(b: Box, unit: String, dir: String, deadline: u64) -> Result[(), String] waits {
+    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
+    if code != 0u8 {
+        return Error("systemctl start \(unit) exited \(code): \(out)")
+    }
+    let mut durable = false
+    while seconds(b) < deadline {
+        if has_line(b, "\(dir)/report", "DURABLE ") {
+            durable = true
+            break
+        }
+        nap(b)
+    }
+    let (stopped, said) = ctl(b, ["stop", clone(unit)], 60u64)?
+    if !durable {
+        return Error("the load step never printed DURABLE")
+    }
+    if stopped != 0u8 {
+        return Error("systemctl stop \(unit) exited \(stopped): \(said)")
+    }
+    core.host.rename(b.state, "\(dir)/report", "\(dir)/load.report")
+        ?=> |e| io("keep the load report", e)
+    gone(std.file.remove(b.state, "\(dir)/counts"), "remove the load counts")?
+    Ok(())
+}
+
+/// Empty report and stderr files for a unit start. systemd would create them as root, and
+/// GNU time reopens the report as the unit's user to append the peak RSS.
+fn outputs(d: Dir) -> Result[(), String] waits {
+    std.file.write(d, "report", list.new()) ?=> |e| io("create the report", e)
+    std.file.write(d, "stderr", list.new()) ?=> |e| io("create the stderr file", e)
+    Ok(())
+}
+
+/// One row's run in the window: its unit runs perf over the kit image on the measure CPU with
+/// CAP_PERFMON, and its folder is the evidence `nightly --evidence` takes for that row.
+fn run_row(
+    b: Box,
+    kit: String,
+    lease: String,
+    n: u64,
+    row: String,
+    hybrid: bool,
+    deadline: u64,
+) -> Result[control.measure.RowFiles, String] waits {
+    let plan = commands.box_run(row)?
+    let events = row_events(row, hybrid)?
+    let instance = "\(lease)-\(n)"
+    let unit = measure_unit(instance)
+    let dir = "\(RUNS)/\(instance)"
+    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
+    let d = std.dir.create_dir_all(b.state, dir) ?=> |e| io("create \(dir)", e)
+    let mut gate: Bytes = list.with_capacity(GATE_BYTES)
+    for _ in 0u64 .. GATE_BYTES {
+        list.push(mut gate, b'g')
+    }
+    std.file.write(d, "gate", gate) ?=> |e| io("write the gate", e)
+    let image = "\(STATE_ROOT)/\(kit)/\(plan.image)"
+    if let Some(load) = plan.load {
+        outputs(d)?
+        std.file.write(d, "env", string.into_bytes(env_file(clone(image), clone(events), load)))
+            ?=> |e| io("write the load env", e)
+        crash_load(b, clone(unit), clone(dir), deadline)?
+    }
+    outputs(d)?
+    std.file.write(d, "env", string.into_bytes(env_file(image, events, clone(plan.argv))))
+        ?=> |e| io("write the run env", e)
+    let left = if deadline > seconds(b) {
+        deadline - seconds(b)
+    } else {
+        0u64
+    }
+    if left == 0u64 {
+        return Error("the window's acquisition time ran out before \(row)")
+    }
+    let (code, out) = ctl(b, ["start", clone(unit)], order.min(left, ROW_RUN_S))?
+    if code != 0u8 {
+        let why = match text(d, "stderr") {
+            Ok(t) => string.from(string.trim(t)),
+            Error(_) => string.new(),
+        }
+        return Error("\(row): systemctl start \(unit) exited \(code): \(out) \(why)")
+    }
+    let response = text(b.state, "\(kit)/\(plan.image).response.json")?
+    let files: List[
+        (String, String),
+    ] = [
+        ("workload", "\(plan.workload)\n"),
+        ("response.json", response),
+        ("counts", text(d, "counts")?),
+        ("report", text(d, "report")?),
+    ]
+    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
+    Ok(control.measure.RowFiles(row: clone(row), files: files))
+}
+
+/// Runs every requested row in order until one fails, the client leaves or the acquisition
+/// time runs out; the folders only when every row ran.
+fn run_rows(
+    b: Box,
+    id: String,
+    kit: String,
+    r: control.measure.Request,
+    hybrid: bool,
+    left: u64,
+) -> Result[List[control.measure.RowFiles], String] waits {
+    // The lock is held, so every run directory here is a failed window's leftover.
+    let mut old: List[std.dir.Entry] = list.new()
+    std.dir.list(b.state, mut old, Some(string.from(RUNS))) ?=> |_| string.from("list runs")
+    for x in old {
+        gone(std.dir.remove_all(b.state, "\(RUNS)/\(x.name)"), "remove an old run")?
+    }
+    let deadline = seconds(b) + left
+    let mut out: List[control.measure.RowFiles] = list.new()
+    let mut n = 0u64
+    for row in r.rows {
+        if !alive(b, id) {
+            return Error(string.from("client disconnected"))
+        }
+        list.push(mut out, run_row(b, clone(kit), clone(id), n, clone(row), hybrid, deadline)?)
+        n += 1u64
+    }
+    Ok(take out)
+}
+
+/// What a request asks: a probe window, or a measure window for an admitted request whose kit
+/// is staged. Kit staging happens before the lock, so a bad kit never touches the executor.
+type Ask = Probe | Rows(control.measure.Request, String, bool)
+
+fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
+    let (kind, body) = match string.split_once(raw, "\n") {
+        Some((k, rest)) => (string.from(string.trim(k)), string.from(rest)),
+        None => (string.from(string.trim(raw)), string.new()),
+    }
+    if kind == "probe" {
+        return Ok(Probe)
+    }
+    if kind != "measure" {
+        return Error(string.from("the lease service runs probe and measure windows only"))
+    }
+    let r = control.measure.parse_request(body)?
+    if r.lease != id {
+        return Error("request \(id) names lease \(r.lease)")
+    }
+    if r.family != "store" {
+        return Error("this box runs Store kits only, not \(r.family)")
+    }
+    let who = text(b.state, IDENTITY)?
+    let me = control.measure.Box(
+        host: identity_field(who, "host")?,
+        class: identity_field(who, "class")?,
+    )
+    let hybrid = match identity_field(who, "pmu")? {
+        "hybrid" => true,
+        "portable" => false,
+        other => return Error("the box identity's pmu \(other) is neither hybrid nor portable"),
+    }
+    let kit = staged_kit(b, clone(r), me)?
+    Ok(Rows(r, kit, hybrid))
+}
+
 fn lock_file(b: Box) -> Result[HostFile, String] waits {
     let f = std.file.open(b.locks, BOX_LOCK, Read)
         ?=> |e| "open /workspace/tmp/box.lock: \(host.durable.io_text(e))"
@@ -294,14 +674,10 @@ fn serve(b: Box) -> Result[String, String] waits {
     let Some(id) = next_request(b)? else {
         return Ok(string.from("no request is spooled"))
     }
-    let kind = text(b.state, spool(id, "request"))?
+    let raw = text(b.state, spool(id, "request"))?
     std.file.remove(b.state, spool(id, "request")) ?=> |e| "claim \(id): \(host.durable.io_text(e))"
     if !lease_id_ok(id) {
         return Ok("dropped a request with a malformed lease id")
-    }
-    if string.trim(kind) != "probe" {
-        answer(b, id, "refused: the lease service runs probe windows only")?
-        return Ok("refused \(id): unknown kind")
     }
     if exists(b.state, QUARANTINE) {
         let why = text(b.state, QUARANTINE)?
@@ -310,6 +686,13 @@ fn serve(b: Box) -> Result[String, String] waits {
     }
     if !alive(b, id) {
         return Ok("dropped \(id): its client is gone")
+    }
+    let wanted = match ask(b, id, raw) {
+        Ok(x) => x,
+        Error(why) => {
+            answer(b, id, "refused: \(why)")?
+            return Ok("refused \(id): \(why)")
+        },
     }
     let f = lock_file(b)?
     let held = match std.file.try_lock(take f) {
@@ -324,6 +707,7 @@ fn serve(b: Box) -> Result[String, String] waits {
     let mut l = control.lease.begin(clone(id), string.from("box"), clone(units))
     let mut a = control.lease.step(mut l, LockHeld, seconds(b))
     let mut facts: List[String] = list.new()
+    let mut evidence: Option[String] = None
     loop {
         let ev: control.lease.Event = match a {
             ProbeOwner => match observe(b) {
@@ -375,7 +759,28 @@ fn serve(b: Box) -> Result[String, String] waits {
                     list.push(mut facts, "job_cgroups \(x.actions)")
                     list.push(mut facts, "load_milli \(x.load_milli)")
                     list.push(mut facts, "acquisition_left_s \(left)")
-                    MeasureDone(x.actions == 0u64 && x.draining && alive(b, id))
+                    let idle = x.actions == 0u64 && x.draining && alive(b, id)
+                    match wanted {
+                        Probe => MeasureDone(idle),
+                        Rows(r, kit, hybrid) => if !idle {
+                            MeasureDone(false)
+                        } else {
+                            let at = seconds(b)
+                            match run_rows(b, id, kit, r, hybrid, left) {
+                                Ok(ev) => {
+                                    list.push(
+                                        mut facts, "measured \(list.len(ev)) rows in \(seconds(b) - at) s",
+                                    )
+                                    evidence = Some(control.measure.frame(clone(id), ev))
+                                    MeasureDone(true)
+                                },
+                                Error(why) => {
+                                    list.push(mut facts, "measurement failed: \(why)")
+                                    MeasureDone(false)
+                                },
+                            }
+                        },
+                    }
                 },
                 Error(why) => Interrupted(why),
             },
@@ -395,10 +800,12 @@ fn serve(b: Box) -> Result[String, String] waits {
         answer(b, id, "\(control.lease.phase_text(l.phase)); the executor was not touched")?
         return Ok("\(id): \(control.lease.phase_text(l.phase))")
     }
-    let mut record = if outcome == "ok" {
-        "ok: lease \(id) window measured"
-    } else {
+    let mut record = if outcome != "ok" {
         "lease \(id) \(outcome)"
+    } else if let Some(frame) = evidence {
+        clone(frame)
+    } else {
+        "ok: lease \(id) window measured"
     }
     for x in facts {
         string.push(mut record, "\n")
@@ -485,7 +892,7 @@ fn restore(b: Box) -> Result[String, String] waits {
             Error("restore failed: \(why)")
         },
     }
-    let window = match text(b.state, "\(id).window") {
+    let window = match long_text(b.state, "\(id).window") {
         Ok(w) => Some(w),
         Error(_) => None,
     }

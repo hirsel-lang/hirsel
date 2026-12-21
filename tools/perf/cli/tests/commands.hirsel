@@ -280,98 +280,8 @@ fn request(rows: List[String]) -> control.measure.Request {
     )
 }
 
-/// The box's answer to a request, through the real frame and entry.
-fn over_the_wire(r: control.measure.Request) -> Result[String, String] {
-    let frame = control.transport.encode(
-        "receive",
-        string.into_bytes(control.measure.request_text(r)),
-    )
-    let reply = control.transport.decode("receive", commands.receive("receive", frame))
-        ?=> |e| control.transport.frame_error_text(e)
-    let text = string.from_utf8(take reply) ?=> |_| string.from("reply is not UTF-8")
-    Ok(text)
-}
-
 @test
-fn only_a_released_window_on_the_asked_host_reaches_history() -> Result[(), String] {
-    let r = request([ROW])
-    // No kit runner measures under the lease service: a well-formed request is blocked
-    // before any drain, and the flight records nothing.
-    let answer = over_the_wire(clone(r))?
-    if answer != "blocked: \(commands.LEASE_BLOCKED)" {
-        return Error("a well-formed request was answered `\(answer)`")
-    }
-    if let Ok(
-        _,
-    ) = commands.measured(
-        ledger.fold.empty(),
-        "cat-1",
-        deployment(),
-        clone(r),
-        answer,
-        1766000000u64,
-    ) {
-        return Error(string.from("a blocked box reached history"))
-    }
-    let misplaced = [request(["store/r4/release/fsync"]), request(["store/nope"])]
-    for m in misplaced {
-        let got = over_the_wire(m)?
-        if !string.starts_with(got, "refused: ") {
-            return Error("a misplaced row was answered `\(got)`")
-        }
-    }
-    // A released window's evidence is recorded under the request's host and commit.
-    let units: List[String] = ["hirsel-executor.service"]
-    let mut seen = control.lease.Observed(
-        worker: "w1",
-        boot: "b1",
-        pid: 7u64,
-        started: 100u64,
-        connected: true,
-        paused: false,
-        draining: false,
-        actions: 0u64,
-        load_milli: 200u64,
-    )
-    let mut idle = clone(seen)
-    idle.draining = true
-    let events: List[
-        (control.lease.Event, u64),
-    ] = [
-        (control.lease.LockHeld, 0u64),
-        (control.lease.Probe(clone(seen)), 1u64),
-        (control.lease.WatchdogArmed, 2u64),
-        (control.lease.DrainSet("hirsel-executor.service"), 3u64),
-        (control.lease.Poll(idle), 33u64),
-        (control.lease.MeasureDone(true), 500u64),
-        (control.lease.RestoreDone(take seen), 510u64),
-    ]
-    let (l, _) = control.measure.window("l1", "box-1", units, events)
-    let run = direct(1000u64, 2000u64)
-    let ev: List[
-        control.measure.Evidence,
-    ] = [
-        control.measure.Evidence(
-            row: ROW,
-            workload: clone(run.workload),
-            response: clone(run.response),
-            counts: clone(run.counts),
-        ),
-    ]
-    let ok = control.measure.reply_text(clone(r), l, ev)
-    let rs = commands.measured(
-        ledger.fold.empty(),
-        "cat-1",
-        deployment(),
-        clone(r),
-        ok,
-        1766000000u64,
-    )?
-    let want = records(ledger.fold.empty(), A, "box-1", 1766000000u64, [run])?
-    if rs != want {
-        return Error(string.from("returned evidence was not recorded as the verified Store run"))
-    }
-    // Rows go to the host class each row declares, not to one fixed class.
+fn rows_go_to_the_host_class_each_row_declares() -> Result[(), String] {
     let need = commands.classes(registry.rows(), [ROW, "store/r4/release/fsync"])
     if need != [("i9", [ROW]), ("boat", ["store/r4/release/fsync"])] {
         return Error(string.from("selected rows were not grouped by their host class"))
@@ -417,19 +327,21 @@ fn store_kit_builds_the_gated_memory_and_read_releases_without_external_benchmar
                 "--frozen",
                 "--package-store",
                 "vendor",
+                "--json",
                 "-o",
                 "hirsel-release",
             ],
     )
-    // The read image comes from store_bench's read workspace, staged by the `read` arm, with
-    // the argv the installed policy allows; it sorts before the memory image.
+    // The dev memory image, the read image from store_bench's read workspace and the release
+    // memory image, in manifest (byte) order.
     let images = registry.store_images(clone(k))
-    if list.len(images) != 2u64
-        || images[0u64].0 != "read"
-        || images[1u64] != ("memory", clone(k)) {
-        return Error("the Store kit stages its read then its memory workspace")
+    if list.len(images) != 3u64
+        || images[0u64] != ("memory", registry.store_dev(clone(k)))
+        || images[1u64].0 != "read"
+        || images[2u64] != ("memory", clone(k)) {
+        return Error("the Store kit stages dev memory, read, then release memory")
     }
-    let read = clone(images[0u64].1)
+    let read = clone(images[1u64].1)
     assert(read.family == "store" && read.image == "hirsel-read-release")
     assert(
         commands.store_build(read)
@@ -458,10 +370,43 @@ fn store_kit_builds_the_gated_memory_and_read_releases_without_external_benchmar
                 "--frozen",
                 "--package-store",
                 "vendor",
+                "--json",
                 "-o",
                 "hirsel-read-release",
             ],
     )
+    Ok(())
+}
+
+/// Every Store row a box can run names an image the Store kit ships, and every perf event the
+/// row declares reaches the box spelled for its PMU: a runner that drifts from the kit or the
+/// row's counters would fail every leased window.
+@test
+fn box_runs_use_only_kit_images_and_the_rows_declared_events() -> Result[(), String] {
+    let Some(k) = registry.kit("store") else {
+        return Error("missing Store kit")
+    }
+    let files = commands.store_files(k)
+    let mut ran = 0u64
+    for row in registry.rows() {
+        if !string.starts_with(row.id, "store/") {
+            continue
+        }
+        let Ok(b) = commands.box_run(clone(row.id)) else {
+            continue
+        }
+        ran += 1u64
+        if !list.contains(files, b.image) {
+            return Error("\(row.id) runs \(b.image), which the Store kit does not ship")
+        }
+        let events = boxlease.row_events(clone(row.id), true)?
+        for e in suites.sr.perf_events(clone(row.id))? {
+            if !string.contains(events, host.counters.on_core(e)) {
+                return Error("\(row.id) does not count \(e) on a hybrid box")
+            }
+        }
+    }
+    assert(result.is_ok(commands.box_run("store/r1/release")) && ran > 1u64)
     Ok(())
 }
 
@@ -491,15 +436,12 @@ fn store_transfer_checks_the_source_manifest_and_both_images() -> Result[(), Str
     assert(host.bundle.audit(m, [clone(image)]) == Error(Absent("hirsel-read-release")))
     read.node = FileNode(4, std.sha256.hex(b"reae"))
     assert(host.bundle.audit(m, [read, clone(image)]) == Error(Digest("hirsel-read-release")))
-    // Images listed out of path order never parse as a manifest.
+    // Images staged in any order list in path order, so the manifest parses.
     let flipped = commands.store_manifest(
         A,
         [("hirsel-release", b"abc"), ("hirsel-read-release", b"read")],
     )
-    match host.bundle.accept(flipped, std.sha256.hex(string.as_bytes(flipped)), "store", A) {
-        Error(BadManifest(Unordered(_))) => (),
-        _ => return Error("an out-of-order Store manifest was accepted"),
-    }
+    assert(flipped == text)
     let mut wrong = clone(r)
     wrong.commit = B
     assert(host.bundle.accept(text, r.kit, "store", B) == Error(Stale("source")))
@@ -1614,7 +1556,7 @@ fn store_pins_keep_the_full_git_object_name() -> Result[(), String] {
 }
 
 @test
-fn sentinel_git_profile_only_fetches_the_configured_main() {
+fn the_git_profile_only_fetches_the_configured_main() {
     let host = install.Host(data: "data", home: "home", uid: "1", images: [("git", "/usr/bin/git")])
     let mut fetch = false
     for profile in install.profiles(host) {
