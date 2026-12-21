@@ -1,4 +1,4 @@
-"""Capture the compiler package in canonical standalone input order, check ELF ABI profiles and stage the pinned seed CLI."""
+"""Capture the compiler package in canonical standalone input order, check ELF and Mach-O image profiles and stage the pinned seed CLI."""
 
 from __future__ import annotations
 
@@ -188,12 +188,48 @@ def elf_dependencies(data: bytes) -> tuple[list[bytes], list[str]]:
     return interpreters, sorted(names)
 
 
-def check_empty_image(path: Path) -> None:
+def macho_dependencies(data: bytes) -> list[str]:
+    """Read a signed arm64 Mach-O executable's load commands for its linked dylibs."""
+    magic, cpu, _, filetype, count, size = struct.unpack_from("<IiiIII", data, 0)
+    if magic != 0xFEEDFACF or cpu != 0x0100000C or filetype != 2:
+        raise ValueError("expected an arm64 Mach-O executable")
+    at, end = 32, 32 + size
+    if end > len(data):
+        raise ValueError("truncated load commands")
+    names, signed = [], False
+    for _ in range(count):
+        kind, length = struct.unpack_from("<II", data, at)
+        if length < 8 or at + length > end:
+            raise ValueError("invalid load command")
+        if kind == 0x1D:  # LC_CODE_SIGNATURE: arm64 macOS runs only signed code, ad hoc included.
+            signed = True
+        elif kind in (0xC, 0x80000018, 0x8000001F):  # LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB
+            (offset,) = struct.unpack_from("<I", data, at + 8)
+            names.append(data[at + offset : at + length].split(b"\0", 1)[0].decode("ascii"))
+        elif kind == 0x8000001C:  # LC_RPATH
+            raise ValueError("unexpected runtime search path")
+        at += length
+    if not signed:
+        raise ValueError("missing code signature")
+    return sorted(names)
+
+
+def check_seed_image(path: Path, host: tuple[str, str]) -> None:
+    """Refuse a seed executable that cannot run standalone on `host`.
+
+    Linux x86-64 takes a static x86-64 ELF. macOS arm64 takes a signed arm64 Mach-O that links only libSystem."""
     try:
-        if elf_dependencies(path.read_bytes()) != ([b"/lib64/ld-linux-x86-64.so.2\0"], ["libc.so.6"]):
-            raise Refused(f"{path.name} requires dependencies outside the empty shell")
+        data = path.read_bytes()
+        if host == ("linux", "x86_64"):
+            ok = elf_dependencies(data) == ([], [])
+        elif host == ("darwin", "arm64"):
+            ok = macho_dependencies(data) == ["/usr/lib/libSystem.B.dylib"]
+        else:
+            raise Refused(f"no native seed image profile for {host}")
     except (ValueError, struct.error) as error:
-        raise Refused(f"invalid {path.name} ELF: {error}") from error
+        raise Refused(f"invalid native Hirsel seed executable for {host}: {error}") from error
+    if not ok:
+        raise Refused(f"native Hirsel seed executable for {host} links libraries outside its image profile")
 
 
 def read_sources(compiler_root: Path):
@@ -214,19 +250,32 @@ def read_sources(compiler_root: Path):
     return {path: path.read_bytes() for path in manifests}, units
 
 
-NATIVE_HELPERS = ("pack_host", "hirsel-fault-laws")
+# Host helpers each seed carries for the CI jobs on that host; the Linux serving and fault laws use these.
+NATIVE_HELPERS = {
+    ("linux", "x86_64"): ("pack_host", "hirsel-fault-laws"),
+    ("darwin", "arm64"): (),
+}
 NATIVE_SEEDS = {
     ("linux", "x86_64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-88431030/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "ddb44128d920f7250767b823623b471e7af9c950430be987f0ae98ddeea2b8f9",
-        "executable_sha256": "019957a8b8f105fcb94da6ac32522f9fbd401b9c5d12293c239321701b51f1e1",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-a428c2c6/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "511732042894753e2d20d2d718d8f5b27f7c7426e7d449cf3bae43d6216f5658",
+        "executable_sha256": "51d8d0f2608299c24ae93fa7b7dc729a9fe0c442d88dd8bb1175531ed0cc4b42",
+    },
+    ("darwin", "arm64"): {
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-a428c2c6/hirsel-seed-aarch64-apple-darwin.tar.gz",
+        "archive_sha256": "dd2e4f5b0abe04d639558e703140718b4a4ee0c4dd37fc3908f853305120c00c",
+        "executable_sha256": "1bc796b6a928a7a16a8068d5d7d84dee2a45569a12f670231893de13e1efb9b2",
     },
 }
 
 
+def native_host() -> tuple[str, str]:
+    return sys.platform, os.uname().machine
+
+
 def native_seed_pin() -> tuple[str, dict]:
     """The host's seed pin: `HIRSEL_SEED_<OS>_<ARCH>` (JSON) or the checked-in NATIVE_SEEDS entry."""
-    host = (sys.platform, os.uname().machine)
+    host = native_host()
     variable = f"HIRSEL_SEED_{host[0]}_{host[1]}".upper()
     supplied = os.environ.get(variable)
     pin = json.loads(supplied) if supplied else NATIVE_SEEDS.get(host)
@@ -257,9 +306,12 @@ def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, ro
         seed = Path(work) / "hirsel"
         if seed.is_symlink() or sha256_file(seed) != pin["executable_sha256"]:
             raise Refused("native Hirsel executable checksum mismatch")
+        host = native_host()
+        check_seed_image(seed, host)
+        host_helpers = NATIVE_HELPERS.get(host, ())
         destination = cache.native_cli_dir(root)
         helpers = seed.parent / "toolchain/libexec/hirsel"
-        for name in NATIVE_HELPERS:
+        for name in host_helpers:
             path = helpers / name
             if not path.is_file() or not os.access(path, os.X_OK):
                 raise Refused(f"{variable} archive lacks executable toolchain/libexec/hirsel/{name}")
@@ -273,7 +325,7 @@ def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, ro
             raise Refused(f"incomplete native CLI stage in {destination}")
         output = destination / "libexec/hirsel"
         output.mkdir(parents=True, exist_ok=True)
-        for name in NATIVE_HELPERS:
+        for name in host_helpers:
             os.replace(helpers / name, output / name)
         return staged
 
