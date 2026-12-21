@@ -9,7 +9,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 - App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`
 - Place: `hirsel new notes --place`. In `notes/`, run `hirsel test --all` and `hirsel dev`, then open the sign-in link. `guide/places`
 - Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
-- Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`
+- Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`. Readiness: `guide/status`
 - Working with a coding agent: `guide/with-agents`
 
 ## Find docs, signatures and packages
@@ -64,6 +64,6 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Reference
 
-- Specification: `spec/index`, command line `spec/cli`. Status and compatibility: `guide/status`. Design: `guide/why`. Store operations: [recovery runbook](ops/store-recovery-runbook.md).
+- Specification: `spec/index`, command line `spec/cli`. Design: `guide/why`. Store operations: [recovery runbook](ops/store-recovery-runbook.md).
 
 For contributors: [Way of working](agents/way-of-working.md) · [Concurrent lanes](hot-files.md).

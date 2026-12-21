@@ -724,8 +724,9 @@ recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with
 `--recipe HASH` takes its target from the recipe and reports a null source
 profile. Combining it with `--target` or `--release` fails with
 `--recipe supplies its target and takes no profile override`.
-The standalone native compiler refuses `--emit staticlib`, `--emit module`
-and `--emit wasm`. See [embedding](embed.md#emb-1-output-kinds) and
+The standalone compiler refuses `--emit staticlib` and `--emit module`; it
+accepts `--emit wasm` only for [Wasm compute](#wasm-compute). See
+[embedding](embed.md#emb-1-output-kinds) and
 [compute libraries](sdk.md#native-compute-library) for other kits.
 
 Direct rejects `--opt-goal` for native build, run, test and cache requests.
@@ -734,40 +735,28 @@ The [native options](#native-build-options) describe engine and target selection
 
 ### Wasm compute
 
-With a Wasm-capable kit, `build --target wasm32-unknown-unknown` emits a freestanding
-module by default. It accepts `--emit wasm` and uses LLVM O2 for the default speed goal.
-For `--opt-goal size`, LLVM 23 runs O2 with `optsize` and `minsize` on definitions. Both build and SDK generation refuse `--release` on this target. Select at least one
+`build --target wasm32-unknown-unknown` (or `wasm32`), `--emit wasm` or
+`--product compute` emits a freestanding Wasm32 module, written to `out.wasm`
+unless `-o` names another path. Select at least one
 public definition with the package manifest field `compute_exports`, for
 example `compute_exports: Some(["ledger.read", "ledger.write"])`. Each name is
 the dotted module and function path within the package. Repeated `--entry`
 options with full definition paths select a different set for that invocation.
-`--state DEFINITION` names the artifact's
-[state type](#compute-export-roles) for that invocation.
-Repeated definitions and colliding JavaScript paths fail validation. Native
-output kinds, Cranelift, native runtime and linker overrides, recording and
-launch grants are refused. With the same target and entries, `sdk ts` writes
-the module and its typed companion to the output directory. Both commands
-derive entry IDs from sorted qualified definition identities and give each
+Repeated definitions fail validation. The build
+derives entry IDs from sorted qualified definition identities and gives each
 entry the same [role](#compute-export-roles).
 The package manifest's [`compute`](hdata.md#compute) field declares the
 module's memory, stack and cleanup extents.
-The compiler lowers the module with its own LLVM engine and links it with the
-installation's `ld.lld`. The installed compute kit, `compute/`, holds the
-freestanding runtime archive `compute-rt.a`, the runtime surface
-`compute-rt.json` it was built for, and their licenses; it holds no compiler.
-The build reads those files by installation-relative paths. It refuses a
-missing kit, a kit file that resolves outside the kit, and a kit whose surface
-differs from the compiler's.
 
-With a Wasm32 build, `--json` writes a size report to standard output. It
-lists the selected exports and state, the artifact digest, and the raw and
-Zstandard level 9 byte counts for the complete module. It also lists retained
-code and data symbols from the final link. Code symbols for generated entry
-and step functions carry their Hirsel definition paths. Symbol ranges can
-overlap and exclude bytes with no symbol, such as section headers and the
-compute descriptor. Data without file storage has a memory address and no
-file offset. A measurement relinks to obtain the symbol ranges and writes
-the same stripped module as a regular build.
+The compiler encodes the module itself. It needs no installed compute kit,
+external compiler or linker. A compute build accepts only `--target`,
+`--emit wasm`, `--product`, `-o`, `--entry` and `--package-store`; any other
+option, including `--release`, `--opt-goal`, `--state` and `--json`, exits 2
+with `OPTION is unavailable for compute`. Standalone `hirsel` builds stateless
+call exports only: a package that names a
+[state type](#compute-export-roles) is refused with
+`compute does not support stateful exports`, and `sdk ts` refuses to generate
+Compute bindings.
 
 ## Compute export roles
 

@@ -6,7 +6,7 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 
 | Area | Status | Owning guide |
 | --- | --- | --- |
-| Language, compiler, and CLI | Linux & macOS | [Install](https://hirsel.ai/docs/install/) · [Primer](PRIMER.md) |
+| Language, compiler, and CLI | Linux x86-64 and ARM64; macOS on `v0.4.2-pre` | [Install](https://hirsel.ai/docs/install/) · [Primer](PRIMER.md) |
 | Places: Store, Runner, and SDKs | Linux qualified; macOS in qualification | [Place Store](https://hirsel.ai/docs/place-store/) · [Places](PLACES.md) |
 | Testing, simulation, and formal verification | Working; new runtime surfaces lag on tape recording | [Testing and simulation](https://hirsel.ai/docs/testing-and-simulation/) · [Verification](https://hirsel.ai/docs/verification/) |
 | Fleet | Self-hosted on one or more hosts | [Fleet and scaling](https://hirsel.ai/docs/fleet-and-scaling/) |
@@ -19,4 +19,4 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 - Freeze the Store disk format, Runner wire protocol, and CLI JSON envelope with tested upgrade paths.
 - Complete macOS Apple Silicon qualification for Places alongside Linux x86-64 and ARM64.
 - Qualify multi-host Fleet placement for 1.0 and add independent witnesses to the public package registry.
-- Ship the direct LLVM Wasm32 compute backend in place of the current C lowering path.
+- Extend the Wasm32 compute modules that the compiler now emits itself from stateless scalar exports to the full compute export contract.

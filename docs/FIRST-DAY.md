@@ -117,7 +117,7 @@ the dev terminal to stop it. To extend the starter, [add a recovered transaction
 
 ## Deploy a Place
 
-Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. On `main` (upcoming `v0.6.0`), `app.hirsel` declares an App release and its members. Deploy saves each App release on the host as a deployment revision. Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
+Follow [Deploy a Place](DEPLOY.md) to package the web assets and set the HTTPS route. On `main` (upcoming `v0.6.0-pre`), `app.hirsel` declares an App release and its members. Deploy saves each App release on the host as a deployment revision. Use a running host and set `HIRSEL_CONTEXT` to the context name or absolute pin file.
 
 ```sh
 hirsel data check hirsel.hdata --json
@@ -136,7 +136,7 @@ or `hirsel explain cookbook`.
 
 To share an archive or prepare a dependency closure for guest compilation, see [Pack a library offline](packages.md#pack-a-library-offline).
 
-Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hdata`. On `main` (upcoming `v0.6.0` package encoding 7), set `min_hirsel: "0.6.0"` before packing or publishing (`v0.5.2-pre` accepts `"0.5.0"`). For an enrolled scope, make your publisher or owner key available to the CLI.
+Create a library with `hirsel new mylib --lib`, enter `mylib`, and set a scoped package name in `hirsel.hdata`. On `main` (upcoming `v0.6.0-pre`, package encoding 7), set `min_hirsel: "0.6.0"` before packing or publishing (`v0.5.2-pre` accepts `"0.5.0"`). For an enrolled scope, make your publisher or owner key available to the CLI.
 
 ```sh
 hirsel test --all
