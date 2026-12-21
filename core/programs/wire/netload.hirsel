@@ -382,6 +382,8 @@ pub fn load(
         matched: 0u64,
         mismatched: 0u64,
         dropped: 0u64,
+        unsent: 0u64,
+        late_replied: 0u64,
         delivered: 0u64,
         late: 0u64,
         max_lag: 0u64,
@@ -419,7 +421,7 @@ fn load_udp(
     let mut sock = take bound
     let server = std.net.localhost(port)
     let count = load_stats.total(s)
-    // 0 pending, 1 answered, 2 dropped.
+    // 0 pending, 1 answered, 2 dropped, 3 answered after the drop.
     let mut state: List[u8] = list.with_capacity(count)
     let mut got: List[u64] = list.with_capacity(count)
     let mut bad: List[bool] = list.with_capacity(count)
@@ -491,7 +493,7 @@ fn load_udp(
                 continue
             }
             let seq = get_le(buf, at, 8u64)
-            if seq >= next || state[seq] != 0u8 {
+            if seq >= next || state[seq] == 1u8 || state[seq] == 3u8 {
                 continue
             }
             let offset = get_le(buf, at + 8u64, 4u64)
@@ -502,7 +504,10 @@ fn load_udp(
                 bad[seq] = true
             }
             got[seq] += size
-            if got[seq] >= s.reply {
+            if got[seq] >= s.reply && state[seq] == 2u8 {
+                state[seq] = 3u8
+                load_stats.note_late_reply(mut st, s, seq)
+            } else if got[seq] >= s.reply {
                 state[seq] = 1u8
                 let ok = !bad[seq] && got[seq] == s.reply
                 load_stats.note_reply(
@@ -713,6 +718,8 @@ fn load_h3(
     let mut due = 0u64
     let mut opened = 0u64
     let mut oldest = 0u64
+    // Opened requests whose stream finished, answered in time or not.
+    let mut ended = 0u64
     loop {
         let now = host.mono_ns(clock)
         let wake = if let Some(mut h) = conn {
@@ -757,6 +764,7 @@ fn load_h3(
                     t.state[oldest] = 2u8
                     // A request never opened was never sent either.
                     if oldest >= opened {
+                        load_stats.note_unsent(mut st, s, oldest)
                         load_stats.note_send(
                             mut st,
                             s,
@@ -768,10 +776,13 @@ fn load_h3(
                 }
                 oldest += 1u64
             }
-            if oldest >= count {
+            let drained = t0 + load_stats.offset_ns(s, count) + 2u64 * load_stats.DROP_NS
+            if oldest >= count && (ended == list.len(t.by_stream) || now >= drained) {
                 break
             }
-            let mut w = if oldest < due {
+            let mut w = if oldest >= count {
+                drained
+            } else if oldest < due {
                 t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
             } else {
                 t0 + load_stats.offset_ns(s, due)
@@ -816,10 +827,10 @@ fn load_h3(
             }
             absorb(mut t, hev)
             let arrived = host.mono_ns(clock)
-            let mut i = 0u64
-            while i < list.len(t.readable) {
+            // Reading repeats an unread remainder, so a body split across packets would requeue
+            // its stream for ever. The loop below already settles whatever its own reads report.
+            for i in 0u64 .. list.len(t.readable) {
                 let seq = t.readable[i]
-                i += 1u64
                 while t.left[seq] > 0u64 {
                     list.clear(mut buf)
                     let mut more: List[h3.Event] = list.new()
@@ -852,9 +863,19 @@ fn load_h3(
                         },
                     }
                 }
-                if t.fin[seq] && t.left[seq] == 0u64 && t.state[seq] == 0u8 {
+                if !t.fin[seq] || t.left[seq] != 0u64 {
+                    continue
+                }
+                let ok = !t.bad[seq] && t.status[seq] == 200u16 && t.got[seq] == s.reply
+                if t.state[seq] == 2u8 {
+                    t.state[seq] = 3u8
+                    ended += 1u64
+                    if ok {
+                        load_stats.note_late_reply(mut st, s, seq)
+                    }
+                } else if t.state[seq] == 0u8 {
                     t.state[seq] = 1u8
-                    let ok = !t.bad[seq] && t.status[seq] == 200u16 && t.got[seq] == s.reply
+                    ended += 1u64
                     load_stats.note_reply(
                         mut st,
                         s,

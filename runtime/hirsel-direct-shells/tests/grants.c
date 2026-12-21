@@ -70,6 +70,10 @@ extern void hirsel_core_finalizer_end(Word, Word);
 extern void hirsel_core_resource_free(Word, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Outcome hirsel_core_port_next(Word, Word, Word);
+typedef struct { char *data; Word len, cap; } Buffer;
+typedef struct { Outcome outcome; Word inode; } StatOutcome;
+extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
 
 static unsigned entered, delivered;
 static int first, second;
@@ -464,6 +468,66 @@ static uint8_t one_byte(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+typedef struct { Word port, clock; } Served;
+
+// Answers each call at supplied time 73 until the port has nothing left to await.
+static uint8_t timed_server(Word ctx, Word *result, Word *input) {
+    Served *s = (Served *)*input;
+    *result = 0;
+    for (;;) {
+        Outcome call = hirsel_core_port_next(ctx, s->port, 0);
+        assert(!call.status && !call.error);
+        if (!call.written) return 0;
+        Outcome r = hirsel_core_host_sleep_until(ctx, s->clock, 73, 0);
+        assert(!r.status && !r.error);
+        r = hirsel_core_port_reply(ctx, s->port, call.value, 1, 1, 0, 0, 0, 0, 0, 0);
+        assert(!r.status && !r.error);
+        ++*result;
+    }
+}
+
+static uint8_t served_stat(Word ctx, Word *result, Word *dir) {
+    Buffer path = {"x", 1, 0};
+    StatOutcome r = hirsel_core_host_stat(ctx, 46, *dir, &path, 0, 0);
+    assert(!r.outcome.status);
+    *result = r.outcome.error;
+    return 0;
+}
+
+static void stays_idle(Word ctx) {
+    Word cpu = nanos(CLOCK_PROCESS_CPUTIME_ID), start = nanos(CLOCK_MONOTONIC);
+    Outcome r = hirsel_core_host_sleep_until(ctx, 3, start + 100000000, 1);
+    Word elapsed = nanos(CLOCK_MONOTONIC) - start;
+    cpu = nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu;
+    printf("served waits wall=%lu ns cpu=%lu ns\n", elapsed, cpu);
+    assert(!r.status && !r.error && cpu < elapsed / 4);
+}
+
+// A pending read keeps the run live. Meanwhile an empty port, a supplied clock and an
+// unanswered call must each sleep, then wake on their own event.
+static uint8_t served_waits(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Outcome clock = hirsel_core_provide_clock(ctx, 42, 900, 0), dir = hirsel_core_provide_dir(ctx, 4096, 0);
+    assert(clock.written && dir.written);
+    Served served = {dir.written, clock.value};
+    Word reader = spawn(ctx, one_byte, 3), server = spawn(ctx, timed_server, (Word)&served), value;
+    stays_idle(ctx);
+    Word client = spawn(ctx, served_stat, dir.value);
+    stays_idle(ctx);
+    assert(hirsel_core_try_join(ctx, client, &value).first == 3);
+    assert(!hirsel_core_clock_advance_to(ctx, clock.written, 73, 0).status);
+    assert(completed(ctx, client) == 1);
+    stays_idle(ctx);
+    assert(hirsel_core_try_join(ctx, server, &value).first == 3);
+    assert(write(feed, "r", 1) == 1 && completed(ctx, reader) == 'r');
+    // The last descriptor wait has retired, so the server learns no call can come.
+    assert(completed(ctx, server) == 1);
+    hirsel_core_hostfile_drop(ctx, dir.written);
+    hirsel_core_hostfile_drop(ctx, clock.written);
+    return 0;
+}
+
 static Word uses[] = {(Word)"mac", 3, 0};
 
 static uint8_t read_secret(Word ctx, Word *result, Word *input) {
@@ -562,6 +626,10 @@ static void check_stdin(void) {
         if (i) assert(!hirsel_core_os_run_with_sources(input, 0, 0, stdin_waits));
         else assert(!hirsel_core_os_run(input, 0, stdin_waits));
     }
+    int calls[2];
+    assert(!pipe(calls) && dup2(calls[0], 0) == 0 && !close(calls[0]));
+    feed = calls[1];
+    assert(!hirsel_core_os_run(input, 0, served_waits) && !close(feed));
     feed = posix_openpt(O_RDWR | O_NOCTTY);
     assert(feed >= 0 && !grantpt(feed) && !unlockpt(feed));
     int slave = open(ptsname(feed), O_RDWR | O_NOCTTY);

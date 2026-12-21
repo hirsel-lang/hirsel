@@ -4,3 +4,4 @@ extern fn hirsel_core_served_cell(ctx: u64, kind: u64, n: u64, size: u64) -> Out
 extern fn hirsel_core_raise_capacity(ctx: u64, site: u64, requested: u64, available: u64) noalloc
 extern fn hirsel_core_raise_string(ctx: u64, site: u64, data: u64, len: u64, capacity: u64) noalloc
 extern fn hirsel_core_tls_check_hello(dst: u64, n: u64, written: u64) -> bool noalloc
+extern fn hirsel_core_call_wake(waiter: u64, word: u64) noalloc

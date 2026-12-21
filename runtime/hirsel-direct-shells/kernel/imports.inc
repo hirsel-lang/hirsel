@@ -5,13 +5,13 @@ extern fn hirsel_core_tls_hello_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_hse1_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_poll_port(ctx: u64, served: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_drop_call(ctx: u64, id: u64) noalloc
-struct Cell { next: u64, family: u64, lock: u64, dir_rights: u64, older: u64, slots: u64, reserved: u64, closed: u64, id: u64, hand: u64, kind: u64, a: u64, b: u64, boot: u64, length: u64, pending: u64, held: u64 }
-struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64 }
+struct Cell { next: u64, family: u64, lock: u64, dir_rights: u64, older: u64, slots: u64, parked: u64, closed: u64, id: u64, hand: u64, kind: u64, a: u64, b: u64, boot: u64, length: u64, pending: u64, held: u64 }
+struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64, waiter: u64, wake: u64 }
 extern fn hirsel_core_host_read(fd: u64, data: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_host_write(fd: u64, data: u64, n: u64) -> u64 noalloc
 struct DirHandle { key: u64, peer: u64, kind: u64, rights: u64 }
 extern fn hirsel_core_shared_poll(ctx: u64, finish: bool) noalloc
-struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, pending: u64, parked: u64, poll_lock: u64, poller: u64,
+struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate: u64, pending: u64, parked: u64, poll_lock: u64, poller: u64,
     // @observe trace: u64,
 }
 struct UnitEntry { bridge: fn(u64, u64, u64) -> u8, adapter: u64, layout: TaskLayout }

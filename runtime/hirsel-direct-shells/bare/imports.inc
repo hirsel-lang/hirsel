@@ -35,7 +35,7 @@ extern fn hirsel_core_sender_drop(p: u64) noalloc
 extern fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc
 extern fn hirsel_core_shared_local(ctx: u64, op: u64, p: u64, room: u64) -> u64 noalloc
 extern fn hirsel_core_reactor_tcp_info(fd: u64, data: u64) -> u64 noalloc
-struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64 }
+struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64, waiter: u64, wake: u64 }
 extern fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc
 struct Growth { first: u64, second: u64 }
 extern fn hirsel_core_grow_small_bytes(ctx: u64, buf: u64, capacity: u64, charge: u64, moved: u64, refund: u64) -> Growth noalloc

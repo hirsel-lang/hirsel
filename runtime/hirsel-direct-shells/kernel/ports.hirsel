@@ -78,6 +78,7 @@ fn withdraw_scope(ctx: u64, payer: u64) noalloc {
         if rt.load64(at + 8) == 2 {
             wake = true
         } else {
+            wake_port(at)
             let p = rt.borrow_mut(Cell, at)
             if p.length == 0 && p.pending == 0 && p.held == 0 {
                 slots = p.slots
@@ -102,12 +103,88 @@ fn withdraw_scope(ctx: u64, payer: u64) noalloc {
     }
 }
 
+// Zero names a member of a shared set, which the unit polls as a whole.
+@private_kernel
+pub fn hirsel_core_call_wake(waiter: u64, word: u64) noalloc {
+    if waiter != 0 {
+        if word == 0 {
+            signal_shared_wait(waiter)
+        } else {
+            signal_predicate(waiter, word)
+        }
+    }
+}
+
+// The registry lock keeps both the parked server and every caller's row
+// in place. A row is unlinked under it before its caller resumes.
+@private_kernel
+fn wake_server(p: u64) noalloc {
+    let ticket = rt.borrow(Cell, p).parked
+    if ticket != 0 {
+        signal_predicate(rt.load64(ticket + 24), ticket)
+    }
+}
+
+@private_kernel
+fn wake_port(p: u64) noalloc {
+    let cell = rt.borrow(Cell, p)
+    wake_server(p)
+    let mut at = cell.pending
+    while at != 0 {
+        let row = rt.borrow(RequestRow, at)
+        hirsel_core_call_wake(row.waiter, row.wake)
+        at = row.next
+    }
+    at = cell.held
+    while at != 0 {
+        let row = rt.borrow(RequestRow, at)
+        hirsel_core_call_wake(row.waiter, row.wake)
+        at = row.next
+    }
+}
+
+// A descriptor wait keeps the run live, so an empty port has nothing to
+// decide until a request arrives, the port closes or that wait retires.
+@private_kernel
+fn park_server(ctx: u64, hand: u64) noalloc {
+    let p = cell_of(ctx, hand)
+    if p == 0 || rt.load64(p + 8) != 0x636f7265 {
+        turn(ctx)
+    } else {
+        let cell = rt.borrow_mut(Cell, p)
+        let idle = rt.atomic_load64(poll_location(ctx), Acquire) + rt.offset_of(DirectPoll, idle)
+        let waiting = idle + rt.offset_of(PollIdle, waiting)
+        let ticket = rt.stack_alloc(32, 8)
+        rt.zero(ticket, 32)
+        rt.store64(ticket + 24, ctx)
+        let mutex = rt.load64(ctx + 344) + 352
+        lock(mutex)
+        cell.parked = ticket
+        let empty = cell.pending == 0 && cell.closed == 0
+        unlock(mutex)
+        let entered = rt.atomic_fetch_add64(waiting, 1, SeqCst)
+        let rounds = rt.atomic_load64(idle + rt.offset_of(PollIdle, rounds), SeqCst)
+        rt.fence(SeqCst)
+        if empty && active_io(ctx) {
+            park_predicate(ctx, ticket, idle, rounds + 1)
+        }
+        let left = rt.atomic_fetch_sub64(waiting, 1, SeqCst)
+        lock(mutex)
+        cell.parked = 0
+        unlock(mutex)
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_port_next(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
     let mut r = c.hirsel_core_poll_port(ctx, hand, site)
     let mut done = false
     while !done && r.status == 0u8 && r.written == 0 {
-        done = quiet_round(ctx, true) && !active_timer(ctx)
+        if test_sim(ctx) == 0 && active_io(ctx) {
+            park_server(ctx, hand)
+        } else {
+            done = quiet_round(ctx, true) && !active_timer(ctx)
+        }
         let status = hirsel_core_poll_cancel(ctx, site)
         r = if status == 0u8 {
             c.hirsel_core_poll_port(ctx, hand, site)
@@ -343,6 +420,10 @@ fn serve_request(
                 )
             }
             rt.store64(reply, 0xffffffffffffffff)
+            let word = rt.stack_alloc(24, 8)
+            rt.zero(word, 24)
+            row.waiter = ctx
+            row.wake = word
             if rt.load64(ctx + 472) != 0 {
                 test_port_issue(ctx, p, at, clock, deadline)
             }
@@ -365,14 +446,24 @@ fn serve_request(
                     || (live_clock && clock_read(ctx, clock, 11u8) >= deadline) {
                     status = 3u8
                 } else {
-                    if !live_clock {
-                        wait_on(ctx, reply, 0xffffffffffffffff)
-                    }
-                    if !hirsel_core_direct_yield(ctx) {
+                    // Consume a spurious wake before reading the reply again.
+                    rt.atomic_store64(word, 0, SeqCst)
+                    rt.fence(SeqCst)
+                    if rt.load64(queue(ctx)) == 0 && rt.load64(ctx + 232) == 0 {
                         status = 2u8
-                    }
-                    if !live_clock {
-                        wait_on(ctx, 0, 0)
+                    } else if rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff
+                        && rt.atomic_load64(p + rt.offset_of(Cell, closed), Acquire) == 0 {
+                        if live_clock {
+                            // Host time can still end this call, so the run
+                            // is not quiet while it waits.
+                            park_word(ctx, word, deadline)
+                        } else {
+                            park_predicate(ctx, word, timer, if timer == 0 {
+                                0xffffffffffffffff
+                            } else {
+                                deadline
+                            })
+                        }
                     }
                 }
                 if status == 0u8 && rt.atomic_load64(reply, Acquire) == 0xffffffffffffffff {

@@ -3,6 +3,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/tcp.h>
+#include <poll.h>
+#include <pthread.h>
 #include <unistd.h>
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
@@ -74,17 +76,26 @@ static int dial(Word port) {
     return fd;
 }
 
-// Make the listener ready only after the provider's first quiet round.
-// No timer, runnable sibling or scheduler-dependent delay props up the port.
+// Make the listener ready from outside the run, once the provider has found
+// its port empty. Nothing inside the run props up the port: the dispatcher is
+// free to sleep until the pending accept completes.
 static Word delayed_port;
 static unsigned polls;
+static pthread_t dialer;
+static void *late_dial(void *port) {
+    assert(!poll(0, 0, 20));
+    int peer = dial((Word)port);
+    assert(!close(peer));
+    return 0;
+}
 Outcome __wrap_hirsel_core_poll_port(Word ctx, Word port, Word site) {
-    if (delayed_port && ++polls == 2) {
-        int peer = dial(delayed_port);
-        assert(!close(peer));
+    Outcome r = __real_hirsel_core_poll_port(ctx, port, site);
+    if (delayed_port && !polls++) {
+        assert(!r.status && !r.written);
+        assert(!pthread_create(&dialer, 0, late_dial, (void *)delayed_port));
         delayed_port = 0;
     }
-    return __real_hirsel_core_poll_port(ctx, port, site);
+    return r;
 }
 
 static void live(Word ctx) {
@@ -166,7 +177,7 @@ static void refusals(Word ctx) {
 static uint8_t provider(Word ctx, Word *out, Word *input) {
     Word port = *input;
     Outcome first = hirsel_core_port_next(ctx, port, 0);
-    assert(first.written == 1 && polls == 2);
+    assert(first.written == 1 && polls);
     Word call = ok(first);
     assert(ok(hirsel_core_call_word(ctx, call, 0, 0)) == 32);
     for (Word i = 0; i < 10; i++) {
@@ -195,6 +206,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(!task.status && task.task);
     Address peer = hirsel_core_host_accept(ctx, live_listener.value, 0, 0, 0, 0);
     assert(!peer.status && !peer.error && peer.value && !delayed_port);
+    assert(!pthread_join(dialer, 0));
     hirsel_core_socket_drop(ctx, peer.value);
     memcpy(args, tuned, sizeof(args));
     args[8] |= 25;
