@@ -74,7 +74,102 @@ fn task_costs(p: hprof_format.Hprof, limit: u64) -> prof_export.Table[TaskCost] 
     prof_export.capped(take rows, limit)
 }
 
+pub type QueueTurn {
+    unit: u64,
+    generation: u64,
+    post: Option[String],
+    owner: Option[u64],
+    posted: Option[u64],
+    claim: Option[String],
+    worker: Option[u64],
+    claimed: Option[u64],
+    delay: Option[u64],
+}
+
+pub type SearchOutcome {
+    worker: u64,
+    outcome: String,
+    count: u64,
+}
+
+// A partial capture can start at the claim or stop at the post. Never
+// attribute a delay or a steal to either boundary on its own.
+fn queue_turns(p: hprof_format.Hprof, limit: u64) -> Result[prof_export.Table[QueueTurn], String] {
+    let mut turns: List[QueueTurn] = []
+    let mut positions: Map[u64, u64] = map.new()
+    for c in p.runtime_counters {
+        if c.entity_kind != "unit_turn" {
+            continue
+        }
+        let key = c.entity_id >> 16
+        let worker = c.entity_id & 65535
+        let index = match option.copied(map.get(positions, key)) {
+            Some(i) => i,
+            None => {
+                let i = list.len(turns)
+                map.insert(mut positions, key, i)
+                list.push(
+                    mut turns,
+                    QueueTurn(
+                        unit: key & 65535,
+                        generation: key >> 16,
+                        post: None,
+                        owner: None,
+                        posted: None,
+                        claim: None,
+                        worker: None,
+                        claimed: None,
+                        delay: None,
+                    ),
+                )
+                i
+            },
+        }
+        if let Some(queue) = string.strip_prefix(c.counter, "unit_post_") {
+            if option.is_some(turns[index].post) {
+                return Error("duplicate unit post")
+            }
+            turns[index].post = Some(clone(queue))
+            turns[index].owner = Some(worker)
+            turns[index].posted = Some(c.ts_ns)
+        } else if let Some(queue) = string.strip_prefix(c.counter, "unit_claim_") {
+            if option.is_some(turns[index].claim) {
+                return Error("duplicate unit claim")
+            }
+            turns[index].claim = Some(clone(queue))
+            turns[index].worker = Some(worker)
+            turns[index].claimed = Some(c.ts_ns)
+        } else {
+            return Error("unrecognized unit queue event")
+        }
+        if let (Some(start), Some(end)) = (turns[index].posted, turns[index].claimed) {
+            if end < start
+                || (turns[index].post == Some("injected"))
+                    != (turns[index].claim == Some("injected")) {
+                return Error("inconsistent unit claim")
+            }
+            turns[index].delay = Some(end - start)
+        }
+    }
+    Ok(prof_export.capped(take turns, limit))
+}
+
+fn search_outcomes(p: hprof_format.Hprof, limit: u64) -> prof_export.Table[SearchOutcome] {
+    let mut rows: List[SearchOutcome] = []
+    for c in p.runtime_counters {
+        if c.entity_kind == "worker" {
+            list.push(
+                mut rows,
+                SearchOutcome(worker: c.entity_id, outcome: clone(c.counter), count: c.value),
+            )
+        }
+    }
+    prof_export.capped(take rows, limit)
+}
+
 pub type UnitsResult {
+    turns: prof_export.Table[QueueTurn],
+    searches: prof_export.Table[SearchOutcome],
     task_costs: prof_export.Table[TaskCost],
     units: prof_export.Table[UnitSummary],
     breakdown: prof_export.Table[UnitBreakdownRow],
@@ -281,6 +376,8 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
     )
     list.truncate(mut sums, limit)
     Ok(UnitsResult(
+        turns: queue_turns(p, limit)?,
+        searches: search_outcomes(p, limit),
         task_costs: task_costs(p, limit),
         units: prof_export.Table(rows: take sums, limit: limit, total: sn),
         breakdown: prof_export.capped(take bd, limit),
@@ -291,6 +388,44 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
 
 pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
     std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "queue_turns")
+    prof_export.write_table(
+        mut b,
+        [
+            "unit_id",
+            "generation",
+            "post",
+            "owner",
+            "posted_ns",
+            "claim",
+            "worker",
+            "claimed_ns",
+            "delay_ns",
+        ],
+        u.turns,
+        scoped fn(mut out: std.json.Builder, r: QueueTurn) {
+            prof_export.write_count(mut out, r.unit)
+            prof_export.write_count(mut out, r.generation)
+            std.json.builder_opt_str(mut out, r.post)
+            prof_export.write_optional_count(mut out, r.owner)
+            prof_export.write_optional_count(mut out, r.posted)
+            std.json.builder_opt_str(mut out, r.claim)
+            prof_export.write_optional_count(mut out, r.worker)
+            prof_export.write_optional_count(mut out, r.claimed)
+            prof_export.write_optional_count(mut out, r.delay)
+        },
+    )
+    std.json.builder_key(mut b, "worker_searches")
+    prof_export.write_table(
+        mut b,
+        ["worker", "outcome", "count"],
+        u.searches,
+        scoped fn(mut out: std.json.Builder, r: SearchOutcome) {
+            prof_export.write_count(mut out, r.worker)
+            std.json.builder_string(mut out, r.outcome)
+            prof_export.write_count(mut out, r.count)
+        },
+    )
     std.json.builder_key(mut b, "task_costs")
     prof_export.write_table(
         mut b,

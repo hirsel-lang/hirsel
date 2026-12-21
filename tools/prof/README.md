@@ -137,7 +137,7 @@ Check `samples_lost`, `perf_loss_advice` when present, and `profiler_cpu_ns`
 before interpreting the results. Attribution captures are separate from
 timed runs. Unsampled launches have no perf buffers.
 
-Linux `prof run` requests `--report-frames` on its private package build.
+Linux `prof run` requests `--report-frames` and `--prof-markers` on its private package build.
 The reader looks beside that image for `.build-id/xx/yyyy.debug`.
 An explicit `--debug PATH` takes precedence and is independent of
 `--source-root DIR`. Only verified DWARF supplies a sidecar digest and
@@ -157,12 +157,21 @@ target/release-prof/hirsel self-host stage --prof-shell target/prof-shell \
     --tasks-shell target/observe/sim.shell --out target/observer
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources target/release-prof/toolchain/libexec/hirsel/prof \
     target/release-prof/hirsel tools/tests/prof-gate/spin target/observer/hirsel
+target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" markers target/observe target/observer/hirsel
 ```
 
 Use `aarch64` in place of `x86_64` for the ARM64 Linux shell. The fourth
 test argument activates the live Direct controls on x86-64. The first
 three exercise source validation and the automatic Direct remark sidecar
 independently of runtime observations.
+
+With the diagnostic kit, `hirsel prof run PACKAGE --no-cpu --out run.hprof`
+supplies a private `HIRSEL_PROFILE` path and `HIRSEL_PROFILE_TASKS=1` to
+the child. Ambient settings cannot redirect the file. Guard marker calls
+with `if prof.enabled()`. Use `prof stages run.hprof --json` to inspect
+intervals and counter totals, and `prof units run.hprof --json` for unit
+states and scheduling. The `markers` test exercises three local requests,
+three cross-Unit requests and an isolated queue with 33 pending wakes.
 
 The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
 `HIRSEL_PROFILE_TASKS=1`. The launcher stages the completed file as
@@ -179,6 +188,15 @@ elapsed time. Ready time runs from creation, yield or observed wake until
 dispatch. Blocked time runs from suspension to observed wake. Unknown
 includes the residual during dispatch and waits without a readiness
 timestamp. These measurements are independent of sampled stack unwinding.
+
+The `queue_turns` table pairs posts and claims by unit ID and generation.
+A `spill` post requested injection but landed on ready. Compare owner with
+executing worker to identify a steal. A missing endpoint leaves delay null.
+Check the loss ledger before reconciling counts. Each of the first 256
+workers buffers 256 queue events under its queue lock. Further events
+contribute to the loss ledger. The `worker_searches` table counts claims,
+empty searches, fresh work on recheck, shutdown and park attempts per
+worker. A park attempt does not measure sleep time.
 
 Allocation totals count requested block bytes including runtime storage.
 Frees reduce the original allocating task's live count even on another
@@ -209,6 +227,13 @@ then the following little-endian u64 words and no payload.
 
 | Kind | Words | Meaning |
 | --- | --- | --- |
+| 24 | stage, edge, entity kind, ID, width, bytes, reason | Passive marker |
+| 25 | member kind, ID, container kind, ID | Entity link |
+| 26 | unit, state, cause, pending | Unit state change |
+| 27 | counter, entity kind, ID, value | Producer counter, including tiered pager codes 47–54 |
+| 27 | 32–79, 3, 0, value | Process-wide transfer counters on task zero |
+| 27 | 80–84, 13, packed ID, 1 | Ready, injected or spill post, ready or injected claim. ID packs generation (32 bits), unit (16), worker (16) from high to low |
+| 27 | 85–89, 14, worker, count | Claim, empty, fresh work, shutdown, park attempt |
 | 24 | 4 or 5, edge, 3, task, 1, bytes, 0 | Socket write or read, edge 1 begin or 2 end |
 | 27 | 8, 3, task, count | Block allocations |
 | 27 | 12, entity kind, entity ID, delta | `runtime_counter.socket_data_calls` |

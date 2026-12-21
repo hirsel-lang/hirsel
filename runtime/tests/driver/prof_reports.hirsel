@@ -560,3 +560,158 @@ fn prof_stages(doc: std.json.Json, total: u64) -> Result[(), String] {
     }
     verify(alloc && calls && blocked && write && read, "incorrect allocation or socket stages")
 }
+
+fn prof_markers(
+    h: Host,
+    work: String,
+    tool: String,
+    dir: String,
+    cli: String,
+) -> Result[(), String] waits {
+    let source = capture(
+        h,
+        ".",
+        ["cat", "\(dir)/kernel.hirsel", "tools/prof/tests/queue.hirsel"],
+        b"",
+    )?
+    binary(
+        h,
+        work,
+        [clone(tool), "--runtime-build", "--target=linux-x86_64", "--emit=obj"],
+        source, "\(work)/queue.o",
+    )?
+    run(
+        h,
+        work,
+        [
+            "cc",
+            "-no-pie",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_queue_law",
+            "queue.o", "\(dir)/platform.o", "\(dir)/capabilities.o", "\(dir)/core.o",
+            "-o",
+            "queue",
+        ],
+    )?
+    run(h, work, ["./queue"])?
+    run(h, ".", ["cp", "-R", "tools/prof/tests/markers", "\(work)/markers"])?
+    run(
+        h,
+        work,
+        [
+            "env",
+            "HIRSEL_PROFILE=ambient",
+            "HIRSEL_PROFILE_TASKS=0",
+            clone(cli),
+            "prof",
+            "run",
+            "markers",
+            "--no-cpu",
+            "--out",
+            "run.hprof",
+        ],
+    )?
+    run(h, work, ["test", "!", "-e", "ambient"])?
+    for kind in ["stages", "units"] {
+        let data = text(
+            h,
+            work,
+            [clone(cli), "prof", clone(kind), "run.hprof", "--json", "--limit", "100"],
+        )?
+        region r {
+            let doc = std.json.parse(r, data) ?=> |_| "invalid marker report"
+            let report = std.json.object_field(doc, "result") ?=> |_| "missing marker report"
+            let q = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+            verify(
+                prof_number(q, "runtime_trace_complete")? == 1
+                    && prof_number(q, "runtime_events_lost")? == 0
+                    && prof_number(q, "runtime_unpaired_events")? == 0,
+                "incomplete markers",
+            )?
+            let result = std.json.object_field(report, "result") ?=> |_| "missing marker data"
+            if kind == "stages" {
+                prof_request_stages(result)?
+            } else {
+                let turns = prof_rows(result, "queue_turns")?
+                let n = option.unwrap(std.json.array_len(turns))
+                verify(
+                    n >= 4 && std.json.array_len(prof_rows(result, "state_slices")?) == Some(6),
+                    "missing units",
+                )?
+                for i in 0u64 .. n {
+                    let row = option.unwrap(std.json.array_get(turns, i))
+                    verify(
+                        prof_cell(row, 4)? + prof_cell(row, 8)? == prof_cell(row, 7)?,
+                        "incorrect claim delay",
+                    )?
+                }
+                let searches = prof_rows(result, "worker_searches")?
+                let mut claims = 0u64
+                for i in 0u64 .. option.unwrap(std.json.array_len(searches)) {
+                    let row = option.unwrap(std.json.array_get(searches, i))
+                    if std.json.as_text(option.unwrap(std.json.array_get(row, 1)))
+                        == Some("search_claim") {
+                        claims += prof_cell(row, 2)?
+                    }
+                }
+                verify(claims == n, "worker claim totals disagree")?
+            }
+        }
+    }
+    report(
+        h,
+        "Verified queue spill, loss, worker claims and six local and cross-Unit marker sequences",
+    )
+}
+
+fn prof_request_stages(doc: std.json.Json) -> Result[(), String] {
+    let rows = prof_rows(doc, "interval_costs")?
+    let mut seen = 0u64
+    for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let stage = match std.json.as_text(option.unwrap(std.json.array_get(row, 1))) {
+            Some("head_queue") => 0u64,
+            Some("head_run") => 1,
+            Some("store") => 2,
+            _ => return Error("unexpected stage"),
+        }
+        let id = prof_cell(row, 3)?
+        verify(id >= 1 && id <= 6, "unexpected request ID")?
+        let bit = 1u64 << (stage * 6 + id - 1)
+        verify((seen & bit) == 0, "duplicate interval")?
+        seen = seen | bit
+    }
+    verify(seen == 0x3ffff, "missing request intervals")?
+    let durations = prof_rows(doc, "durations")?
+    verify(std.json.array_len(durations) == Some(3), "missing stage summaries")?
+    for i in 0u64 .. 3 {
+        let row = option.unwrap(std.json.array_get(durations, i))
+        verify(
+            prof_cell(row, 2)? == 6 && prof_cell(row, 3)? == 27 && prof_cell(row, 13)? == 0,
+            "incorrect widths or open intervals",
+        )?
+    }
+    let counters = prof_rows(doc, "counters")?
+    let names: List[
+        String,
+    ] = [
+        "io_tier_demands",
+        "io_tier_bypasses",
+        "io_tier_get_attempts",
+        "io_tier_get_retries",
+        "io_tier_prep_refused",
+        "io_tier_disk_rejected",
+        "io_tier_origin_failures",
+        "io_tier_origin_bytes",
+    ]
+    for j in 0u64 .. list.len(names) {
+        let mut found = false
+        for i in 0u64 .. option.unwrap(std.json.array_len(counters)) {
+            let row = option.unwrap(std.json.array_get(counters, i))
+            if std.json.as_text(option.unwrap(std.json.array_get(row, 0))) == Some(view names[j]) {
+                found = prof_cell(row, 1)? == 6 * (47 + j) + 21
+            }
+        }
+        verify(found, "missing or incorrect \(names[j])")?
+    }
+    Ok(())
+}
