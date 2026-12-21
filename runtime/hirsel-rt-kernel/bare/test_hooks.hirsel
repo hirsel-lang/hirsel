@@ -1,0 +1,293 @@
+// hirsel test child contract (Direct and ordinary OS root entry).
+// Set controls in the child process environment, separately from any
+// HIRSEL_TEST_SIM_SEED argument passed to the guest Env snapshot. Use a
+// runtime-backed executable even for a test with no capability parameters.
+//
+// Select either HIRSEL_TEST_ADMISSION_REPORT_V1 + HIRSEL_TEST_ADMISSION_ORDINAL_V1
+// or HIRSEL_TEST_IO_REPORT_V1 + HIRSEL_TEST_IO_ORDINAL_V1. Ordinal 0 records a
+// baseline. Decimal ordinal N > 0 refuses the Nth eligible event once and
+// ends the recorded prefix at that event. Each launch needs its own fresh
+// report path. All words are little-endian u64. The header records remaining
+// funding after refunds, outstanding handles before cleanup, an escaped
+// capacity cause (always 0 for IO), and whether the ordinal was hit. IO rows
+// are [operation, site]. Admission rows are [kind, site, requested, available]
+// with block=0, frame=1, scope=2, inline=3. Only inline carries a site.
+//
+// Simulation is separate. HIRSEL_TEST_SIM_SEED accepts decimal or 0x hex.
+// HIRSEL_TEST_SIM_STRATEGY accepts pct (=pct3), pct2, pct3, pct4, uniform or
+// adversarial. HIRSEL_TEST_SIM_SKEW accepts off, bounded or adversarial.
+// HIRSEL_TEST_SIM_SCRIPT takes a canonical base32 payload. Alternatively,
+// HIRSEL_TEST_SIM_REPLAY takes a complete hsim1 token and permits only a
+// matching seed alongside it. The CLI must check build_id against the test
+// artifact before launch. HIRSEL_TEST_SIM_CAPTURE optionally names the JSON
+// output. Inspect script_matched for unreachable choices or clock crossings.
+// Malformed controls return 103 before guest entry and publish no output.
+// Publication failure also returns 103, after the guest has run.
+//
+// Private test-runner controls. Never add these to the guest Env snapshot.
+// A launch owns this state until its last task has been torn down. It is
+// outside guest funding and separate from the scoped manual sweep at +424.
+
+// HIRSEL_TEST_ADMISSION_REPORT_V1
+const control_admission_report_v1: Inline[
+    u64,
+    4,
+] = [0x545f4c4553524948, 0x494d44415f545345, 0x45525f4e4f495353, 0x31565f54524f50]
+
+// HIRSEL_TEST_ADMISSION_ORDINAL_V1
+const control_admission_ordinal_v1: Inline[
+    u64,
+    5,
+] = [0x545f4c4553524948, 0x494d44415f545345, 0x524f5f4e4f495353, 0x31565f4c414e4944, 0x0]
+
+// HIRSEL_TEST_IO_REPORT_V1
+const control_io_report_v1: Inline[
+    u64,
+    4,
+] = [0x545f4c4553524948, 0x525f4f495f545345, 0x31565f54524f5045, 0x0]
+
+// HIRSEL_TEST_IO_ORDINAL_V1
+const control_io_ordinal_v1: Inline[
+    u64,
+    4,
+] = [0x545f4c4553524948, 0x4f5f4f495f545345, 0x565f4c414e494452, 0x31]
+
+// HIRSEL_TEST_SIM_SEED
+const control_sim_seed: Inline[u64, 3] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x44454553]
+
+// HIRSEL_TEST_SIM_SKEW
+const control_sim_skew: Inline[u64, 3] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x57454b53]
+
+// HIRSEL_TEST_SIM_STRATEGY
+const control_sim_strategy: Inline[
+    u64,
+    4,
+] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x5947455441525453, 0x0]
+
+// HIRSEL_TEST_SIM_SCRIPT
+const control_sim_script: Inline[u64, 3] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x545049524353]
+
+// HIRSEL_TEST_SIM_CAPTURE
+const control_sim_capture: Inline[
+    u64,
+    3,
+] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x45525554504143]
+
+// HIRSEL_TEST_SIM_REPLAY
+const control_sim_replay: Inline[u64, 3] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x59414c504552]
+
+type TestRun {
+    sweep: u64,
+    report: u64,
+    ordinal: u64,
+    events: u64,
+    refused: u64,
+    handles: u64,
+    sim: u64,
+    available: u64,
+}
+
+@private_kernel
+fn test_length(p: u64) -> u64 noalloc {
+    let mut n = 0
+    while p != 0 && rt.load8(p + n) != 0 {
+        n = n + 1
+    }
+    n
+}
+
+// Publish only a complete report, including on short writes or EINTR.
+@private_kernel
+fn test_publish(path: u64, data: u64) -> bool noalloc {
+    let tmp = new_text()
+    append_text(tmp, path, test_length(path))
+    literal(tmp, 0x5858585858582e, 8)
+    let name = rt.load64(tmp)
+    let fd = c.mkstemp(name)
+    let mut ok = fd >= 0i32
+    if ok {
+        let n = rt.load64(data + 8)
+        let mut i = 0
+        while ok && i < n {
+            let wrote = c.write(fd, rt.load64(data) + i, n - i)
+            if wrote > 0i64 {
+                i = i + rt.u64(wrote)
+            } else {
+                ok = wrote == -1i64 && rt.errno() == 4
+            }
+        }
+        ok = c.close(fd) == 0i32 && ok && c.rename(name, path) == 0i32
+        if !ok {
+            let removed = c.unlink(name)
+        }
+    }
+    free_text(tmp)
+    ok
+}
+
+@private_kernel
+fn test_begin(ctx: u64) -> bool noalloc {
+    let a = c.getenv(rt.global(control_admission_report_v1))
+    let i = c.getenv(rt.global(control_io_report_v1))
+    let ao = c.getenv(rt.global(control_admission_ordinal_v1))
+    let io = c.getenv(rt.global(control_io_ordinal_v1))
+    let sim = test_sim_begin()
+    let sweep = a != 0 || i != 0 || ao != 0 || io != 0
+    let mut ok = sim != 1
+    if ok && (sweep || sim != 0) {
+        let p = pages(bytes[TestRun])
+        let r = rt.borrow_mut(TestRun, p)
+        r.sim = sim
+        if sweep {
+            r.report = if a != 0 {
+                a
+            } else {
+                i
+            }
+            r.sweep = if a != 0 {
+                1
+            } else {
+                2
+            }
+            ok = sim == 0
+                && test_length(r.report) != 0
+                && ((a != 0 && i == 0 && io == 0) || (i != 0 && a == 0 && ao == 0))
+                && parse_worker_number(
+                    if a != 0 {
+                        ao
+                    } else {
+                        io
+                    },
+                    p + rt.offset_of(TestRun, ordinal),
+                )
+        }
+        if ok {
+            // Fixed map keys keep the event prefix stable across processes.
+            rt.zero(ctx + 32, 16)
+            let mut off = 64
+            while off <= 96 {
+                rt.store64(ctx + off, 0x736f6d6570736575 ^ off)
+                rt.store64(ctx + off + 8, 0x646f72616e646f6d ^ off)
+                rt.store64(ctx + off + 16, 0x6c7967656e657261 ^ off)
+                rt.store64(ctx + off + 24, 0x7465646279746573 ^ off)
+                off = off + 32
+            }
+            rt.store64(ctx + 472, p)
+            if sweep {
+                hirsel_core_test_io_sweep()
+            }
+        } else {
+            test_sim_free(sim)
+            unmap(p, bytes[TestRun])
+        }
+    }
+    ok
+}
+
+// The archive marker may also be called by older test thunks. Arm once,
+// and only for the owner of the launch, never on a child or unbound TLS.
+@private_kernel
+fn test_arm_sweep() noalloc {
+    let ctx = rt.tls_get()
+    if ctx != 0 && (ctx & 1) == 0 && rt.load64(ctx + 344) == ctx && rt.load64(ctx + 472) != 0 {
+        let r = rt.borrow_mut(TestRun, rt.load64(ctx + 472))
+        if r.sweep != 0 && r.events == 0 {
+            r.events = new_text()
+            let header = [0, 0, 0, 0]
+            append_text(r.events, rt.ptr(header), 32)
+            r.handles = test_handle_head(ctx)
+        }
+    }
+}
+
+@private_kernel
+fn test_event(ctx: u64, sweep: u64, op: u64, site: u64, charge: u64, room: u64) -> bool noalloc {
+    let p = rt.load64(ctx + 472)
+    let mut hit = false
+    if p != 0 && rt.load64(ctx + 184) == 0 {
+        let r = rt.borrow_mut(TestRun, p)
+        if r.sweep == sweep && r.refused == 0 {
+            let row = [op, site, charge, room]
+            let size = if sweep == 1 {
+                32
+            } else {
+                16
+            }
+            append_text(r.events, rt.ptr(row), size)
+            hit = r.ordinal != 0 && quotient(rt.load64(r.events + 8) - 32, size) == r.ordinal
+            if hit {
+                r.refused = 1
+            }
+        }
+    }
+    hit
+}
+
+@private_kernel
+fn test_admit(ctx: u64, kind: u64, site: u64, n: u64, room: u64) -> bool noalloc {
+    rt.load64(ctx + 472) != 0
+        && n != 0
+        && n <= room
+        && rt.load64(ctx + 144) == 0
+        && test_event(ctx, 1, kind, site, n, room)
+}
+
+@private_kernel
+fn test_io(ctx: u64, op: u64, site: u64) -> bool noalloc {
+    ctx != 0 && rt.load64(ctx + 472) != 0 && test_event(ctx, 2, op, site, 0, 0)
+}
+
+@private_kernel
+fn test_end_guest(ctx: u64, status: u8) -> u64 noalloc {
+    let p = rt.load64(ctx + 472)
+    if p != 0 {
+        let r = rt.borrow_mut(TestRun, p)
+        if r.sweep != 0 {
+            let header = rt.load64(r.events)
+            let mut handle = test_handle_head(ctx)
+            let mut count = 0
+            while handle != 0 && handle != r.handles {
+                count = count + 1
+                handle = rt.load64(handle)
+            }
+            rt.store64(header + 8, count)
+            let cause = rt.load64(ctx + 200)
+            let last = header + rt.load64(r.events + 8) - 16
+            if status == 101u8
+                && r.sweep == 1
+                && r.refused != 0
+                && cause != 0
+                && rt.load64(cause + 32) == 0
+                && rt.load64(cause + 16) == 0x8000000000000006
+                && rt.load64(cause) == rt.load64(last)
+                && rt.load64(cause + 8) == rt.load64(last + 8) {
+                rt.store64(header + 16, 1)
+            }
+            rt.store64(header + 24, r.refused)
+            r.sweep = 0
+        }
+    }
+    p
+}
+
+@private_kernel
+fn test_finish(p: u64, status: u8) -> u8 noalloc {
+    let mut ok = true
+    if p != 0 {
+        let r = rt.borrow(TestRun, p)
+        if r.events != 0 {
+            rt.store64(rt.load64(r.events), r.available)
+            ok = test_publish(r.report, r.events)
+            free_text(r.events)
+        } else {
+            ok = test_sim_finish(r.sim, status)
+            test_sim_free(r.sim)
+        }
+        unmap(p, bytes[TestRun])
+    }
+    if ok {
+        status
+    } else {
+        103u8
+    }
+}

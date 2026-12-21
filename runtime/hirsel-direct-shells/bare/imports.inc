@@ -50,3 +50,5 @@ extern fn hirsel_core_provide_exec(ctx: u64, n: u64, site: u64) -> Outcome noall
 extern fn hirsel_core_call_secret(ctx: u64, id: u64, i: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_process_io(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc
 extern fn hirsel_core_provide_random_tape(ctx: u64, src: u64, site: u64) -> Outcome noalloc
+extern fn hirsel_core_test_io_probe(ctx: u64, op: u64, site: u64) -> bool noalloc
+extern fn hirsel_core_test_clock(ctx: u64, op: u8, dst: u64) -> bool noalloc

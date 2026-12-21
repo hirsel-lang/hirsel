@@ -1,0 +1,198 @@
+// Runtime-build accepts the bare dialect. Keep this decoder in lockstep
+// with replay.hirsel. The runner checks the token build against its artifact.
+type TestScript {
+    choices: u64,
+    skews: u64,
+    next_choice: u64,
+    next_skew: u64,
+    mismatch: u64
+}
+
+type TestCursor {
+    at: u64,
+    end: u64,
+    valid: u64
+}
+
+@private_kernel
+fn test_uleb(address: u64) -> u64 noalloc {
+    let cur = rt.borrow_mut(TestCursor, address)
+    let mut shift = 0
+    let mut value = 0
+    let mut more = true
+    while more && cur.at < cur.end && shift <= 63 {
+        let v = rt.load8(cur.at)
+        cur.at = cur.at + 1
+        if (shift == 63 && v > 1) || (shift != 0 && v == 0) {
+            cur.valid = 0
+        }
+        value = value | ((v & 127) << shift)
+        shift = shift + 7
+        more = v >= 128
+    }
+    if more {
+        cur.valid = 0
+    }
+    value
+}
+
+@private_kernel
+fn test_map(address: u64, rows: u64, max: u64) noalloc {
+    let cur = rt.borrow_mut(TestCursor, address)
+    let count = test_uleb(address)
+    if count > 1000000 || count > ((cur.end - cur.at) >> 1) {
+        cur.valid = 0
+    }
+    let mut i = 0
+    let mut key = 0
+    while cur.valid != 0 && i < count {
+        let delta = test_uleb(address)
+        let value = test_uleb(address)
+        if value > max || (i != 0 && delta == 0) || key + delta < key {
+            cur.valid = 0
+        }
+        key = key + delta
+        literal(rows, key, 8)
+        literal(rows, value, 8)
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn test_decode(script: u64, text: u64) -> bool noalloc {
+    let s = rt.borrow_mut(TestScript, script)
+    let n = test_length(text)
+    let raw = block(0, 0, n + 2, 8, 0)
+    let mut acc = 0
+    let mut bits = 0
+    let mut len = 0
+    let mut i = 0
+    let mut ok = true
+    while ok && i < n {
+        let ch = rt.load8(text + i)
+        let d = if ch >= 97 && ch <= 122 {
+            ch - 97
+        } else if ch >= 50 && ch <= 55 {
+            ch - 24
+        } else {
+            32
+        }
+        ok = d < 32
+        acc = (acc << 5) | d
+        bits = bits + 5
+        if bits >= 8 {
+            bits = bits - 8
+            rt.store8(raw + len, (acc >> bits) & 255)
+            len = len + 1
+        }
+        i = i + 1
+    }
+    ok = ok
+        && bits < 5
+        && (acc & ((1 << bits) - 1)) == 0
+        && len >= 3
+        && rt.load8(raw) == 1
+        && rt.load8(raw + 1) <= 1
+    if ok {
+        let cursor = [raw + 2, raw + len, 1]
+        s.choices = new_text()
+        test_map(rt.ptr(cursor), s.choices, 65535)
+        if rt.load8(raw + 1) != 0 {
+            s.skews = new_text()
+            test_map(rt.ptr(cursor), s.skews, 0xffffffffffffffff)
+        }
+        ok = rt.load64(rt.ptr(cursor) + 16) != 0 && rt.load64(rt.ptr(cursor)) == raw + len
+    }
+    discard(raw)
+    ok
+}
+
+@private_kernel
+fn test_hex(p: u64, n: u64, out: u64, token: bool) -> bool noalloc {
+    let mut ok = n != 0 && n <= 16
+    let mut i = 0
+    let mut x = 0
+    while ok && i < n {
+        let ch = rt.load8(p + i)
+        let d = if ch >= 48 && ch <= 57 {
+            ch - 48
+        } else if ch >= 97 && ch <= 102 {
+            ch - 87
+        } else if !token && ch >= 65 && ch <= 70 {
+            ch - 55
+        } else {
+            16
+        }
+        ok = d < 16
+        x = (x << 4) | d
+        i = i + 1
+    }
+    if ok {
+        rt.store64(out, x)
+    }
+    ok
+}
+
+@private_kernel
+fn test_word(p: u64, n: u64, word: u64, tail: u64) -> bool noalloc {
+    let raw = [word, tail]
+    let mut i = 0
+    while i < n && i < 16 && rt.load8(p + i) == rt.load8(rt.ptr(raw) + i) {
+        i = i + 1
+    }
+    i == n && i < 16 && rt.load8(rt.ptr(raw) + i) == 0
+}
+
+@private_kernel
+fn test_skew(p: u64, n: u64) -> u64 noalloc {
+    if test_word(p, n, 0x66666f, 0) {
+        1
+    } else if test_word(p, n, 0x6465646e756f62, 0) {
+        2
+    } else if test_word(p, n, 0x7261737265766461, 0x6c6169) {
+        3
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn test_strategy(p: u64) -> u64 noalloc {
+    let n = test_length(p)
+    if test_word(p, n, 0x6d726f66696e75, 0) {
+        1
+    } else if test_word(p, n, 0x32746370, 0) {
+        2
+    } else if test_word(p, n, 0x746370, 0) || test_word(p, n, 0x33746370, 0) {
+        3
+    } else if test_word(p, n, 0x34746370, 0) {
+        4
+    } else if test_skew(p, n) == 3 {
+        5
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn test_token(p: u64, token: u64) -> bool noalloc {
+    let sim = rt.borrow_mut(TestSim, p)
+    let build = rt.stack_alloc(8, 8)
+    let mut ok = test_length(token) >= 45
+        && test_word(token, 6, 0x3a316d697368, 0)
+        && rt.load8(token + 22) == 58
+        && rt.load8(token + 39) == 58
+        && test_hex(token + 6, 16, build, true)
+        && test_hex(token + 23, 16, p + rt.offset_of(TestSim, seed), true)
+    if ok {
+        let mut i = 40
+        while rt.load8(token + i) != 0 && rt.load8(token + i) != 58 {
+            i = i + 1
+        }
+        sim.skew = test_skew(token + 40, i - 40)
+        ok = sim.skew != 0
+            && rt.load8(token + i) == 58
+            && test_decode(p + rt.offset_of(TestSim, script), token + i + 1)
+    }
+    ok
+}
