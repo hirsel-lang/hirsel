@@ -382,7 +382,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
     linux_x86 = sys.platform == "linux" and platform.machine() == "x86_64"
     # Read before staging: a stage without --exec-shell removes the staged Exec shell.
     linked = _linked_shells(dest, inputs) if linux_x86 else None
-    stage_hirsel(dest, root=root, seed=seed)
+    _stage_from_seed(dest, root=root, seed=seed)
     cli = dest / "hirsel"
     shells = None
     if linked is not None:
@@ -447,3 +447,20 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
     if sha256_bytes(data) != digest:
         raise Refused("cached Tasks shell does not match record.json")
     return data
+
+
+def _stage_from_seed(dest: Path, *, root: Path, seed: Path) -> None:
+    if (root / "compiler/hirsel-git").is_dir() and not (seed.parent / "core-packages/git_core-1.hpkg").is_file():
+        # The pre-Git seeds cannot load the launcher's new package. Build the
+        # reader from HEAD, which is available even in a depth-one checkout.
+        (root / "target").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root / "target", prefix="reader-") as work:
+            reader = Path(work) / "kit"
+            proc = subprocess.run(["bash", "tools/self-hosting/bootstrap_zero_rust.sh", "--reader",
+                                   str(seed.resolve()), "HEAD", str(reader.resolve())],
+                                  cwd=root, capture_output=True, text=True)
+            if proc.returncode:
+                raise Refused(f"bootstrap reader failed ({proc.returncode}): {proc.stderr.strip()}")
+            stage_hirsel(dest, root=root, seed=reader / "hirsel")
+    else:
+        stage_hirsel(dest, root=root, seed=seed)

@@ -7,18 +7,37 @@ root=$(cd "$(dirname "$0")/../.." && pwd -P)
 if [[ ${1:-} == --reader ]]; then
     seed=$(realpath "${2:?pass the pinned seed executable}")
     rev=${3:?pass its source revision}
-    out=$(realpath -m "${4:?pass a fresh reader directory}")
+    out=${4:?pass a fresh reader directory}
+    [[ $out == /* ]] || out=$PWD/$out
+    [[ ! -e $out ]] || { echo "reader destination already exists" >&2; exit 1; }
     scratch=$(mktemp -d)
     trap 'rm -rf -- "$scratch"' EXIT
     # The seed binds its own launcher ABI. Compile the current staging logic
     # against that ABI once, then use the reader on the unmodified checkout.
     cd "$root"
     git archive "$(git rev-parse --verify --end-of-options "$rev^{commit}")" | tar -xf - -C "$scratch"
-    cp tools/self-hosting/prepared_{self_host_stage,self_host_gen,self_host_helpers,launcher_bind,build_cache}.hirsel \
+    # Keep the new launcher's module inventory and its installed package
+    # readers together. The seed itself still stages its original inventory.
+    cp tools/self-hosting/prepared_{self_host_stage,self_host_gen,self_host_helpers,launcher_bind,build_cache,pkg_pack,dep_edit_hdata}.hirsel \
         "$scratch/tools/self-hosting/"
+    cp compiler/hirsel-compiler/check_package.hirsel "$scratch/compiler/hirsel-compiler/"
+    cp compiler/hirsel-read-source/content.hirsel "$scratch/compiler/hirsel-read-source/"
     cp compiler/hirsel-cli-args/startup_version_core.hirsel "$scratch/compiler/hirsel-cli-args/"
+    if [[ -d $scratch/compiler/hirsel-git && ! -f ${seed%/*}/core-packages/git_core-1.hpkg ]]; then
+        # A depth-one checkout can only supply HEAD. Project the Git sources
+        # into the private launcher's module list, which older seeds do read.
+        cli=$scratch/compiler/hirsel-cli-args
+        cp -R "$scratch/compiler/hirsel-git" "$cli/git"
+        (cd "$scratch" && "$seed" config export compiler/hirsel-git/hirsel.hdata --json) |
+            jq -er '.result.value.sources[] | "        (\(("git/" + .[0]) | @json), \(("git." + .[1]) | @json)),"' >"$scratch/git.sources"
+        (cd "$scratch" && sed '/^    sources: \[$/r git.sources' compiler/hirsel-cli-args/hirsel.hdata) >"$cli/hirsel.hdata.new"
+        mv "$cli/hirsel.hdata.new" "$cli/hirsel.hdata"
+        inventory=$scratch/core/programs/toolchain-packages.hdata
+        sed '/^        "git_core",$/d' "$inventory" >"$inventory.new"
+        mv "$inventory.new" "$inventory"
+    fi
     (cd "$scratch" && "$seed" self-host stage --no-refresh-units --out target/reader)
-    mv -T "$scratch/target/reader" "$out"
+    mv "$scratch/target/reader" "$out"
     exit
 fi
 if [[ ${1:-} == --cross ]]; then
