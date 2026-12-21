@@ -132,6 +132,20 @@ stable demand reaches a usable result repeatedly. Omitting only delivery
 fairness must produce a loop violating `Usable`. This gives no WAN time
 bound and proves no refinement from the safety worlds or production code.
 
+## Worker capacity
+
+[FleetCredits](FleetCredits.tla) interleaves two independently reusable credits
+on one worker run. Each can mint twice. Three budgets exercise simultaneous
+holds, a single start and memory pressure. Restart and handoff withdraw all
+offers together. Delayed desk frames carry the serial, owner epoch and session.
+Child reports use the checkout generation and survive desk changes.
+
+The worker debits only the increment over warm stock. A drained instance
+returns to warm stock and storage stays charged until release. TLC recomputes
+CPU, memory, storage and starts from custody after every step. Releasing with
+an old generation must break `NoDoubleRefund`. Omitting the storage debit on
+release must break `Conserved`.
+
 ## Adaptive Fleet inductive safety
 
 These are abstract proofs over arbitrary identities and finite histories of
@@ -144,7 +158,7 @@ the writer projection leaves the `reg_step_refines` gap above open.
 | [FleetAuthority](FleetAuthority.lean) | `AuthorizedUse`, `RenewalBound` and `NoRevival` check a single recipient's authenticated snapshots, first-send deadline, withdrawal history and final use. The effect includes registration, send, frame acceptance or switch. Policy, pins and current tenure come from the owner. | Receipt-time anchor, retry reset, superseded reply, unchecked queued switch after withdrawal, old close of a replacement. |
 | [FleetProjection](FleetProjection.lean) | `TransportPreservesWriter` projects arbitrary topology changes to ownership stutters and checks each winning conditional head transition. Only an authorized matching Permit can change writer. Transport receipts leave durable operations and acknowledgments unchanged. | An in-flight permit overtaken by a competing winner bypasses the predecessor check. |
 | [FleetReceipts](FleetReceipts.lean) | `ReceiptUnique` proves distinct Catalog and child keys and distinct logical slots in the commit history, with exact immutable reviewed intents. Assumes atomic effect and receipt persistence. | Regenerate a child ID after reply loss and crash, then commit the same logical child twice. |
-| [FleetCapacity](FleetCapacity.lean) | `ConservedCapacity` partitions a fixed fund and equates the ordered transfer fold with independently computed balances. An arbitrary reservation may settle. Crash strands open units. Only proven unused units return. Worker ordinals are single-use keys. | Replay a reconciled return after a crash. |
+| [FleetCapacity](FleetCapacity.lean) | `ConservedCapacity` partitions a fixed fund and checks the transfer fold across crash and reconciliation. `ComponentwiseConservation` checks the incremental worker ledger against all rows for arbitrary resource dimensions. `NoDoubleRefund` proves uniqueness of returned holds, starts, live charges and retained charges per row. `DeskFence`, `StaleEpoch` and `StaleGeneration` cover turnover and late frames. | Replay a reconciled return after a crash. |
 | [FleetEvidenceVeil](FleetEvidenceVeil.lean) | `FreshVotes` and `IndependentEvidence` check authenticated reports, current target and window, distinct domains and disjoint known dependencies. The owner supplies physical facts and the union of both legs across path changes. | Hosts-only assessment counts two reports sharing a dependency. |
 
 For a single cell, pass its name to `fleet --module`. The pinned

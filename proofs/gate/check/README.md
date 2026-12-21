@@ -39,6 +39,10 @@ proofs_check() {
         echo 'exec_v1.Policy(profiles: ['
         for tool in java lake git; do
             image=$(realpath "$(command -v "$tool")" 2>/dev/null) || continue
+            if [[ $tool == lake ]]; then
+                install -m 555 "$image" target/proofs-gate/lake || return 1
+                image="$PWD/target/proofs-gate/lake"
+            fi
             echo "    (\"$tool\", Profile(image: \"$image\", argv0: \"$tool\", args: [[Rest]], env: [(\"PATH\", Fixed(\"$HOME/.elan/bin:/usr/bin:/bin\")), (\"HOME\", Fixed(\"$HOME\")), (\"TRACE_FILE\", Caller)], dirs: [(\"repo\", \"$PWD\"), (\"veil\", \"$veil\")])),"
             names+=("$tool")
         done
@@ -50,6 +54,8 @@ proofs_check() {
 }
 
 proofs_check runner --list
+proofs_check fleet --module FleetCredits
+VEIL_DIR=/tmp/ref-veil proofs_check fleet --module FleetCapacity
 proofs_check store --module StoreCatchUp
 proofs_check lean core-ir
 ```
