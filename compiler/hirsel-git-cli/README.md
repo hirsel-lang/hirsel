@@ -2,7 +2,7 @@
 
 Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments and standard streams. It has no network or program execution grant.
 
-## Compatibility matrix v12
+## Compatibility matrix v13
 
 The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -11,7 +11,7 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `init` | `-q`, `--quiet`, `--bare`, `-b NAME`, `--initial-branch=NAME`, `--object-format=sha1`, `--object-format=sha256`, optional directory | Fresh repositories only. Defaults to master. The report uses a relative path. |
 | `hash-object` | `--stdin` or one file, `--no-filters`, `-t`, `-w` | Raw bytes. Only blobs can be written. |
 | `rev-parse` | `--show-object-format`, one expression or `--verify [-q\|--quiet] [--default REV] [--end-of-options] [REV]` | Full IDs, unique abbreviations, refs, ancestry, `^{}`, `^{object}`, `^{tag}`, `^{commit}`, `^{tree}`, `^{blob}`, tree or commit followed by a colon and path, `:path` and `:stage:path`. Quiet verification returns status 1 for an invalid revision. Explicit type errors remain visible. |
-| `rev-list` | `--first-parent [--count] [--max-count=N] REV` | One starting commit. Traversal stops at shallow roots, including when a parent object is available locally. |
+| `rev-list` | `--first-parent [--count] [--max-count=N] REV` or `--count REV` | The second form counts all reachable commits once. One starting commit. Traversal stops at shallow roots, including when a parent object is available locally. |
 | `log` | `--first-parent --format=%H [--max-count=N] [REV]` | Defaults to HEAD. Lists full commit IDs only. |
 | `cat-file` | `-t`, `-s`, `-e`, `-p`, explicit type and one expression | The explicit type must match. |
 | `cat-file --batch-all-objects` | `--batch-check`, `--batch-check=%(objectname)`, optional `--unordered` or `-Z` | Metadata reads verify the complete object. The client buffers the output. |
@@ -21,7 +21,8 @@ The comparison version is Git 2.43.0. Both SHA-1 and SHA-256 are supported. Raw 
 | `write-tree` | Optional `--missing-ok`, `--prefix=DIR` | Writes trees from the staged index without changing the index or refs. Requires resolved entries. Skips intent-to-add entries. |
 | `branch` | `--show-current` | Prints the current branch, including unborn branches. Detached HEAD produces no output. |
 | `symbolic-ref` | `[-q]` or `--quiet`, optional `--short`, `--recurse` or `--no-recurse`, then `HEAD` or a full ref | Read only. Resolves at most 16 names. Quiet mode exits 1 for a direct or absent reference. |
-| `tag` | No arguments, `-l` or `--list` | Lists all UTF-8 tag names in byte order. Supports loose and packed refs, including symbolic tags. |
+| `merge-base` | `--is-ancestor A B` | Returns 0 for an ancestor, 1 for a negative result and 128 on error. |
+| `tag` | No arguments, `-l` or `--list`, literal names, and one of `--merged`, `--no-merged`, `--contains`, `--no-contains` with an optional revision | Lists UTF-8 names in byte order. Filters default to HEAD and follow all parents. Tags pointing to trees or blobs are excluded from reachability queries. |
 | `ls-tree` | `-r`, `-t`, `-d`, `-z`, `--name-only` or `--name-status`, one tree or commit and optional literal paths | A directory name selects its entry. A trailing slash selects its children. The traversal permits 128 nested directories and 128 MiB of expanded tree paths. |
 
 With `-C`, a linked worktree can use relative `gitdir` and `commondir` paths within the original directory grant. Absolute pointers are unsupported.

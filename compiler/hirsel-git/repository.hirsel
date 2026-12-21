@@ -524,27 +524,32 @@ fn load_once(mut repo: Repository, id: String, depth: u64) -> Result[Object, Loa
     Ok(take checked)
 }
 
-fn header(data: Bytes, key: String, number: u64) -> Result[Option[String], String] {
-    let mut seen = 0u64
-    let mut start = 0u64
-    for i in 0u64 .. list.len(data) {
-        if data[i] != b'\n' {
-            continue
-        }
-        if i == start {
+fn next_header(data: Bytes, key: String, mut at: u64) -> Result[Option[String], String] {
+    let n = string.byte_len(key)
+    while let Some(end) = std.list.find_byte(data, at, list.len(data), b'\n') {
+        let start = at
+        if start == end {
             break
         }
-        let n = string.byte_len(key)
-        if i - start >= n && list.slice(data, start, start + n) == string.as_bytes(key) {
-            seen += 1
-            if seen == number {
-                let Some(value) = string.view_utf8(list.slice(data, start + n, i)) else {
-                    return Error("invalid Git \(key)record")
-                }
-                return Ok(Some(clone(value)))
+        at = end + 1
+        if end - start >= n && list.slice(data, start, start + n) == string.as_bytes(key) {
+            let Some(value) = string.view_utf8(list.slice(data, start + n, end)) else {
+                return Error("invalid Git \(key)record")
             }
+            return Ok(Some(clone(value)))
         }
-        start = i + 1
+    }
+    Ok(None)
+}
+
+fn header(data: Bytes, key: String, number: u64) -> Result[Option[String], String] {
+    let mut at = 0u64
+    let mut seen = 0u64
+    while let Some(take value) = next_header(data, key, mut at)? {
+        seen += 1
+        if seen == number {
+            return Ok(Some(take value))
+        }
     }
     Ok(None)
 }
@@ -579,10 +584,14 @@ fn parent_at(repo: Repository, obj: Object, number: u64) -> Result[Option[String
     let Some(value) = header(obj.body, "parent ", number)? else {
         return Ok(None)
     }
+    Ok(Some(parent_name(repo, value)?))
+}
+
+fn parent_name(repo: Repository, value: String) -> Result[String, String] {
     let Some(id) = object.parse(repo.format, value) else {
         return Error("invalid Git parent")
     }
-    Ok(Some(object.hex(id)))
+    Ok(object.hex(id))
 }
 
 pub fn first_parent(
@@ -1074,4 +1083,148 @@ pub fn pinned(mut repo: Repository, expected: object.Id) -> Result[Revision, Str
         return Error("invalid Git tree")
     }
     Ok(Revision(id: clone(expected), tree: take tree))
+}
+
+fn parents(
+    repo: Repository,
+    roots: Map[String, ()],
+    id: String,
+    obj: Object,
+) -> Result[List[String], String] {
+    if obj.kind != Commit {
+        return Error("invalid parent commit")
+    }
+    let mut ids: List[String] = []
+    if !map.contains(roots, id) {
+        let mut at = 0u64
+        while let Some(value) = next_header(obj.body, "parent ", mut at)? {
+            list.push(mut ids, parent_name(repo, value)?)
+        }
+    }
+    Ok(take ids)
+}
+
+fn ancestors(mut repo: Repository, name: String) -> Result[Map[String, ()], String] waits {
+    let roots = shallow_roots(repo)?
+    let (take start, take tip) = commit(mut repo, name)?
+    let mut pending = parents(repo, roots, start, tip)?
+    let mut seen: Map[String, ()] = map.new()
+    map.insert(mut seen, take start, ())
+    while let Some(take id) = list.pop(mut pending) {
+        if map.contains(seen, id) {
+            continue
+        }
+        let obj = load(mut repo, id)?
+        let previous = parents(repo, roots, id, obj)?
+        map.insert(mut seen, take id, ())
+        for take parent in previous {
+            list.push(mut pending, take parent)
+        }
+    }
+    Ok(take seen)
+}
+
+pub fn commit_count(mut repo: Repository, name: String) -> Result[u64, String] waits {
+    let seen = ancestors(mut repo, name)?
+    Ok(map.len(seen))
+}
+
+type Ancestry {
+    roots: Map[String, ()],
+    known: Map[String, bool],
+}
+
+fn ancestry(mut repo: Repository, name: String) -> Result[Ancestry, String] waits {
+    let (take id, _) = commit(mut repo, name)?
+    let mut known: Map[String, bool] = map.new()
+    map.insert(mut known, take id, true)
+    Ok(Ancestry(roots: shallow_roots(repo)?, known: take known))
+}
+
+fn reaches(
+    mut repo: Repository,
+    mut graph: Ancestry,
+    start: String,
+    tip: Object,
+) -> Result[bool, String] waits {
+    if let Some(hit) = map.get(graph.known, start) {
+        return Ok(hit)
+    }
+    let mut stack: List[
+        (String, List[String]),
+    ] = [(clone(start), parents(repo, graph.roots, start, tip)?)]
+    while let Some((take id, take previous)) = list.pop(mut stack) {
+        let mut remaining = take previous
+        let Some(take next) = list.pop(mut remaining) else {
+            map.insert(mut graph.known, take id, false)
+            continue
+        }
+        if let Some(hit) = option.copied(map.get(graph.known, next)) {
+            if hit {
+                map.insert(mut graph.known, take id, true)
+            } else {
+                list.push(mut stack, (take id, take remaining))
+            }
+            continue
+        }
+        let obj = load(mut repo, next)?
+        let earlier = parents(repo, graph.roots, next, obj)?
+        list.push(mut remaining, clone(next))
+        list.push(mut stack, (take id, take remaining))
+        list.push(mut stack, (take next, take earlier))
+    }
+    Ok(option.unwrap(option.copied(map.get(graph.known, start))))
+}
+
+pub fn is_ancestor(
+    mut repo: Repository,
+    older: String,
+    newer: String,
+) -> Result[bool, String] waits {
+    let mut graph = ancestry(mut repo, older)?
+    let (id, obj) = commit(mut repo, newer)?
+    reaches(mut repo, mut graph, id, obj)
+}
+
+pub type Relation: key = Merged | Contains
+
+pub fn related_tags(
+    mut repo: Repository,
+    relation: Relation,
+    name: String,
+    negate: bool,
+    names: List[String],
+) -> Result[List[Tag], String] waits {
+    let mut seen: Map[String, ()] = map.new()
+    let mut graph = Ancestry(roots: map.new(), known: map.new())
+    match relation {
+        Merged => {
+            seen = ancestors(mut repo, name)?
+        },
+        Contains => {
+            graph = ancestry(mut repo, name)?
+        },
+    }
+    let mut out: List[Tag] = []
+    for take tag in tags(repo)? {
+        if !list.is_empty(names) && !list.contains(names, tag.name) {
+            continue
+        }
+        let (
+            id,
+            obj,
+        ) = expression_object(mut repo, object.hex(tag.id), Untagged)
+            ?=> |error| resolution_error(error)
+        if obj.kind != Commit {
+            continue
+        }
+        let hit = match relation {
+            Merged => map.contains(seen, id),
+            Contains => reaches(mut repo, mut graph, id, obj)?,
+        }
+        if hit != negate {
+            list.push(mut out, take tag)
+        }
+    }
+    Ok(take out)
 }
