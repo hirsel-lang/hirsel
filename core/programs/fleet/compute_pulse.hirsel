@@ -1,0 +1,613 @@
+// The local owner pins each measured worker to its Fleet certificate. Neither
+// a remote display name nor a role chosen by the sender becomes a file path.
+pub type Profile: codec {
+    name: String,
+    certificate: String,
+    egress_bps: u64,
+    ingress_bps: u64,
+    build: fleet_resources.vector.Vector,
+    test_cost: fleet_resources.vector.Vector
+}
+
+pub type Config: codec {
+    boot: String,
+    invocation: String,
+    policy: String,
+    hosts: List[Profile]
+}
+
+pub type Journal: codec {
+    phase: String,
+    candidate: String,
+    epoch: u64,
+    previous: String,
+    policy: String,
+    cause: String
+}
+
+pub type Selection: codec {
+    epoch: u64,
+    generation: String,
+    previous: String,
+    policy: String,
+    fenced: bool
+}
+
+// Evidence from the trusted job broker for this run. A worker
+// may report capacity without having completed a candidate qualification.
+pub type Qualification: codec {
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: String,
+    at_ms: u64,
+    reserved: fleet_resources.vector.Vector,
+    holder: String,
+    build_pin: compute.session.Pin,
+    build_record: Bytes,
+    test_record: Bytes,
+    tests_passed: bool,
+    test_pin: compute.session.Pin,
+    wrong_role_refused: bool,
+    depot_verified: bool,
+    drained: bool
+}
+
+pub type Pulse: codec {
+    node: u64,
+    incarnation: u64,
+    generation: String,
+    sample: feed.Sample,
+    proof: Option[Qualification]
+}
+
+pub type Receipt: codec {
+    role: String,
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: String,
+    at_ms: u64,
+    expires_ms: u64,
+    build_ok: bool,
+    test_ok: bool,
+    wrong_role_refused: bool,
+    depot_verified: bool,
+    ready: bool,
+    shielded: bool,
+    drained: bool
+}
+
+fn read_record[T: codec](d: Dir, path: String) -> Option[T] waits {
+    let mut raw = string.new()
+    let Ok(_) = std.file.read_string_bounded(d, mut raw, path, 65536) else {
+        return None
+    }
+    let fmt: std.json.Format[T] = result.ok(std.json.typed())?
+    result.ok(std.json.from_string_in_scope(fmt, raw))
+}
+
+pub fn configuration(d: Dir) -> Result[Option[Config], ()] waits {
+    if let Error(NotFound) = host.stat(d, "compute.json") {
+        return Ok(None)
+    }
+    let Some(take cfg) = read_record::[Config](d, "compute.json") else {
+        return Error(())
+    }
+    if !feed.label(cfg.boot)
+        || !feed.label(cfg.invocation)
+        || !compute.session.digest(cfg.policy)
+        || list.len(cfg.hosts) > 32 {
+        return Error(())
+    }
+    let mut pins: Map[String, bool] = map.new()
+    let mut names: Map[String, bool] = map.new()
+    for row in cfg.hosts {
+        if !compute.session.digest(row.certificate)
+            || row.egress_bps == 0
+            || row.ingress_bps == 0
+            || !feed.label(row.name)
+            || map.contains(names, row.name)
+            || map.contains(pins, row.certificate) {
+            return Error(())
+        }
+        map.insert(mut pins, clone(row.certificate), true)
+        map.insert(mut names, clone(row.name), true)
+    }
+    Ok(Some(take cfg))
+}
+
+fn profile(cfg: Config, pin: fleet_kernel.roster.Pin) -> Option[Profile] {
+    let digest = fleet_kernel.roster.pin_digest(pin)
+    let id = std.hex.encode(bytebuf.view_inline(digest, 0, 32))
+    for row in cfg.hosts {
+        if row.certificate == id {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+pub fn rates(cfg: Option[Config], pin: fleet_kernel.roster.Pin) -> (Option[u64], Option[u64]) {
+    if let Some(c) = view cfg {
+        if let Some(p) = profile(c, pin) {
+            return (Some(p.egress_bps), Some(p.ingress_bps))
+        }
+    }
+    (None, None)
+}
+
+fn selection(d: Dir) -> Option[Selection] waits {
+    if let Error(NotFound) = host.stat(d, "rollout/active.json") {
+        return Some(Selection(epoch: 0, generation: "", previous: "", policy: "", fenced: true))
+    }
+    let s = read_record::[Selection](d, "rollout/active.json")?
+    if s.epoch == 0
+        || !compute.session.digest(s.generation)
+        || !compute.session.digest(s.policy)
+        || (s.previous != "" && !compute.session.digest(s.previous)) {
+        return None
+    }
+    Some(take s)
+}
+
+fn current(p: Pulse, now: u64) -> bool {
+    p.sample.at_ms > 0 && p.sample.at_ms <= now && now - p.sample.at_ms < 6000
+}
+
+// job-launcher/custody.hirsel writes exactly these three LE words and
+// fsyncs one byte after drain and one after publisher confirmation.
+fn confirmed(record: Bytes, role: u64) -> bool {
+    list.len(record) == 26
+        && list.word_le::[u64](record, 0) == role
+        && list.word_le::[u64](record, 8) > 0
+        && list.word_le::[u64](record, 16) > 0
+        && list.word_le::[u64](record, 16) <= 134217728
+        && list.slice(record, 24, 26) == b"11"
+}
+
+pub fn receipt(p: Pulse, j: Journal, active: Selection, now: u64) -> Option[Receipt] {
+    let Some(q) = view p.proof else {
+        return None
+    }
+    let build_ok = confirmed(q.build_record, 1) || confirmed(q.build_record, 3)
+    let test_ok = confirmed(q.test_record, 2) && q.tests_passed
+    if q.holder != ""
+        || q.reserved != p.sample.reserved
+        || !build_ok
+        || !test_ok
+        || p.generation != active.generation
+        || j.phase != "prepared"
+        || j.epoch == 0
+        || active.epoch != j.epoch - 1
+        || active.generation != j.previous
+        || !compute.session.digest(j.candidate)
+        || !compute.session.digest(j.policy)
+        || (j.previous != "" && !compute.session.digest(j.previous))
+        || q.candidate != j.candidate
+        || q.policy != j.policy
+        || q.previous != j.previous
+        || q.epoch != j.epoch
+        || q.at_ms == 0
+        || q.at_ms > now
+        || now - q.at_ms >= 30000
+        || !current(p, now)
+        || !feed.label(p.sample.name)
+        || p.incarnation == 0
+        || p.sample.holder != ""
+        || p.sample.reason != ""
+        || !q.wrong_role_refused
+        || !q.depot_verified
+        || active.fenced && !q.drained {
+        return None
+    }
+    for pin in [clone(q.build_pin), clone(q.test_pin)] {
+        if pin.worker != p.sample.name
+            || pin.generation != j.candidate
+            || pin.run != "\(p.incarnation)" {
+            return None
+        }
+    }
+    Some(Receipt(
+        role: "worker-\(p.sample.name)",
+        candidate: clone(j.candidate),
+        policy: clone(j.policy),
+        epoch: j.epoch,
+        previous: clone(j.previous),
+        at_ms: q.at_ms,
+        expires_ms: order.min(
+            int.checked_add(q.at_ms, 30000)?,
+            int.checked_add(p.sample.at_ms, 6000)?,
+        ),
+        build_ok,
+        test_ok,
+        wrong_role_refused: q.wrong_role_refused,
+        depot_verified: q.depot_verified,
+        ready: true,
+        shielded: false,
+        drained: q.drained,
+    ))
+}
+
+pub opaque type Reporter {
+    next: u64,
+    link: Option[Channel],
+}
+
+pub fn reporter() -> Reporter {
+    Reporter(next: 0, link: None)
+}
+
+pub fn report(
+    mut s: Reporter,
+    mut h: host_links.HostLinks,
+    controller: u64,
+    d: Dir,
+    clock: Clock,
+    ready: bool,
+) waits {
+    let mut events: List[host_links.ComputeEvent] = []
+    host_links.compute_events(mut h, mut events)
+    for e in events {
+        match e {
+            ComputeOpened(node, generation, stream) => {
+                let _ = host_links.compute_reset(mut h, node, generation, stream, 1)
+            },
+            ComputeStopped(node, generation, stream, ..)
+                | ComputeReset(node, generation, stream, ..)
+                | ComputeReadable(node, generation, stream) => {
+                let discard = match view s.link {
+                    Some(
+                        ch,
+                    ) => node == ch.peer && generation == ch.generation && stream == ch.stream,
+                    None => false,
+                }
+                if discard {
+                    if let Some(take old) = replace(mut s.link, None) {
+                        let mut ch = take old
+                        close(mut h, mut ch)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    let mono = host.mono_ns(clock)
+    if mono < s.next {
+        return
+    }
+    s.next = std.clock.deadline_after_ms(mono, 1000)
+    let Some(g) = host_links.compute_generation(h, controller) else {
+        s.link = None
+        return
+    }
+    let Some(
+        p,
+    ) = measure(
+        d,
+        host_links.local_node(h),
+        host_links.local_incarnation(h),
+        ready,
+        host.wall_ms(clock),
+    ) else {
+        return
+    }
+    let mut ch = match replace(mut s.link, None) {
+        Some(take old) if old.generation == g => take old,
+        _ => {
+            let Ok(stream) = host_links.compute_open(mut h, controller, g) else {
+                return
+            }
+            channel(controller, g, stream, WorkerPulse, true)
+        },
+    }
+    let prefix: Option[host_links.ComputeStreamKind] = if ch.opening {
+        Some(WorkerPulse)
+    } else {
+        None
+    }
+    let c: std.codec.Codec[Pulse] = std.codec.of()
+    let Ok(take frame) = host_links.encode_compute_frame(c, p, 65536, prefix) else {
+        close(mut h, mut ch)
+        return
+    }
+    if let Error(_) = host_links.compute_send(mut h, controller, g, ch.stream, take frame) {
+        close(mut h, mut ch)
+        return
+    }
+    ch.opening = false
+    s.link = Some(take ch)
+}
+
+type Peer {
+    link: Channel,
+    latest: Option[Pulse]
+}
+
+pub opaque type Collector {
+    next: u64,
+    peers: Map[u64, Peer],
+    generation: String,
+    publisher: Option[feed.State]
+}
+
+pub fn collector() -> Collector {
+    Collector(next: 0, peers: map.new(), generation: "", publisher: None)
+}
+
+fn publish_receipt(d: Dir, r: Receipt) -> Result[(), ()] waits {
+    let parent = std.dir.create_dir_all(d, "proofs/\(r.candidate)") ?=> |_| ()
+    let fmt: std.json.Format[Receipt] = std.json.typed() ?=> |_| ()
+    let mut raw = string.new()
+    let mut scratch: Bytes = []
+    std.json.push_typed(mut raw, fmt, r, mut scratch) ?=> |_| ()
+    std.file.replace(parent, "\(r.role).json", string.as_bytes(raw)) ?=> |_| ()
+    Ok(())
+}
+
+pub type Totals: codec {
+    generation: String,
+    at_ms: u64,
+    stats: feed.Stats,
+    attempts: List[feed.Attempt]
+}
+
+fn publish(
+    mut s: Collector,
+    h: host_links.HostLinks,
+    cfg: Config,
+    d: Dir,
+    out: Dir,
+    now: u64,
+) -> Result[(), ()] waits {
+    let Some(active) = selection(d) else {
+        return Error(())
+    }
+    let pending = read_record::[Journal](d, "rollout/journal.json")
+    let mut hosts: List[feed.Worker] = []
+    for m in host_links.member_rows(h) {
+        let Some(peer) = map.get(s.peers, m.node) else {
+            continue
+        }
+        let Some(p) = view peer.latest else {
+            continue
+        }
+        let Some(owner) = profile(cfg, m.pin) else {
+            continue
+        }
+        if host_links.compute_generation(h, m.node) != Some(peer.link.generation)
+            || p.node != m.node
+            || p.incarnation != m.incarnation
+            || owner.name != p.sample.name
+            || !current(p, now) {
+            continue
+        }
+        let Some(take row) = feed.worker(p.sample, owner.build, owner.test_cost) else {
+            continue
+        }
+        if let Some(j) = view pending {
+            if j.policy == cfg.policy {
+                if let Some(r) = receipt(p, j, active, now) {
+                    publish_receipt(out, r)?
+                }
+            }
+        }
+        if p.generation == active.generation && !active.fenced {
+            list.push(mut hosts, take row)
+        }
+    }
+    if active.fenced || active.policy != cfg.policy {
+        return Ok(())
+    }
+    let Some(take data) = read_record::[Totals](d, "totals.json") else {
+        return Error(())
+    }
+    if data.generation != active.generation || data.at_ms > now || now - data.at_ms >= 6000 {
+        return Error(())
+    }
+    if s.generation != active.generation {
+        s
+            .publisher = Some(
+            feed.open(cfg.boot, cfg.invocation, active.generation, data.stats) ?=> |_| (),
+        )
+        s.generation = clone(active.generation)
+    }
+    let Some(take state) = replace(mut s.publisher, None) else {
+        return Error(())
+    }
+    let mut publisher = take state
+    let Totals(attempts: take attempts, stats: take stats, ..) = take data
+    let wrote = feed.publish(out, mut publisher, now, take hosts, take attempts, take stats)
+    s.publisher = Some(take publisher)
+    wrote ?=> |_| ()
+    Ok(())
+}
+
+pub fn collect(
+    mut s: Collector,
+    mut h: host_links.HostLinks,
+    cfg: Option[Config],
+    d: Dir,
+    clock: Clock,
+) waits {
+    let mut events: List[host_links.ComputeEvent] = []
+    host_links.compute_events(mut h, mut events)
+    for e in events {
+        if let ComputeOpened(node, generation, stream) = e {
+            let Some(m) = host_links.member(h, node) else {
+                continue
+            }
+            let (egress, _) = rates(cfg, m.pin)
+            if option.is_none(egress) {
+                let _ = host_links.compute_reset(mut h, node, generation, stream, 1)
+                continue
+            }
+            if let Ok(take ch) = accept(h, node, WorkerPulse, e) {
+                if let Some(take old) = map.remove(mut s.peers, node) {
+                    let Peer(link: take previous, ..) = take old
+                    let mut prior = take previous
+                    close(mut h, mut prior)
+                }
+                map.insert(mut s.peers, node, Peer(link: take ch, latest: None))
+            }
+        }
+    }
+    let Some(config) = view cfg else {
+        return
+    }
+    let mono = host.mono_ns(clock)
+    if mono < s.next {
+        return
+    }
+    s.next = std.clock.deadline_after_ms(mono, 1000)
+    let mut nodes: List[u64] = []
+    for (node, _) in s.peers {
+        list.push(mut nodes, node)
+    }
+    for node in nodes {
+        let Some(take old) = map.remove(mut s.peers, node) else {
+            continue
+        }
+        let mut peer = take old
+        let codec: std.codec.Codec[Pulse] = std.codec.of()
+        match receive_frame(mut h, mut peer.link, codec) {
+            Ok(Some(take p)) => {
+                peer.latest = Some(take p)
+            },
+            Ok(None) => (),
+            Error(_) => {
+                close(mut h, mut peer.link)
+                continue
+            },
+        }
+        map.insert(mut s.peers, node, take peer)
+    }
+    let Ok(out) = host.open_dir(d, "feeds") else {
+        return
+    }
+    let _ = publish(mut s, h, config, d, out, host.wall_ms(clock))
+}
+
+// Only these three read-only proc files are mounted into the worker's grant.
+fn metric(d: Dir, path: String) -> Option[String] waits {
+    let mut raw = string.new()
+    let Ok(_) = std.file.read_string_bounded(d, mut raw, path, 16384) else {
+        return None
+    }
+    Some(take raw)
+}
+
+fn hundredths(raw: String, start: u64) -> Option[u64] {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let (whole, at) = result.ok(int.scan_decimal_u64(b, start, n))?
+    if at + 3 >= n || b[at] != b'.' || b[at + 3] != b' ' || whole >= 100000 {
+        return None
+    }
+    Some(whole * 100 + result.ok(int.parse_decimal_span(b, at + 1, at + 3, 99))?)
+}
+
+fn memory_kib(raw: String, key: String) -> Option[u64] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(raw, at, "\n") {
+        if string.starts_with(line, key) {
+            let b = string.as_bytes(line)
+            let mut i = string.byte_len(key)
+            while i < list.len(b) && b[i] == b' ' {
+                i += 1
+            }
+            let (amount, end) = result.ok(int.scan_decimal_u64(b, i, list.len(b)))?
+            if list.slice(b, end, list.len(b)) != b" kB" {
+                return None
+            }
+            return int.checked_mul(amount, 1024)
+        }
+        at = next
+    }
+    None
+}
+
+pub type Allocation: codec {
+    name: String,
+    funded: fleet_resources.vector.Vector,
+    pressure_limit100: u64,
+}
+
+// No launcher confirmation means no execution capacity, even if Linux
+// reports idle CPUs and ample available memory.
+fn measure(d: Dir, node: u64, incarnation: u64, ready: bool, now: u64) -> Option[Pulse] waits {
+    let grant = read_record::[Allocation](d, "capacity.json")?
+    let active = selection(d)?
+    let pressure = metric(d, "cpu-pressure")?
+    if !string.starts_with(pressure, "some avg10=") || grant.pressure_limit100 > 10000 {
+        return None
+    }
+    let pressure100 = hundredths(pressure, 11)?
+    let load100 = hundredths(metric(d, "loadavg")?, 0)?
+    let mem = metric(d, "meminfo")?
+    let total = memory_kib(mem, "MemTotal:")?
+    let free = memory_kib(mem, "MemAvailable:")?
+    if free > total {
+        return None
+    }
+    let mut used = fleet_resources.vector.zero()
+    used.memory_bytes = total - free
+    let mut margin = grant.funded
+    margin.memory_bytes = order.min(free, margin.memory_bytes)
+    let proof = read_record::[Qualification](d, "qualification.json")
+    let (reserved, holder) = match view proof {
+        Some(q) => (q.reserved, clone(q.holder)),
+        None => (fleet_resources.vector.zero(), ""),
+    }
+    let qualified = match view proof {
+        Some(
+            q,
+        ) => q.at_ms > 0
+            && q.at_ms <= now
+            && now - q.at_ms < 30000
+            && q.build_pin.generation == q.candidate
+            && q.test_pin.generation == q.candidate
+            && compute.session.digest(q.candidate)
+            && compute.session.digest(q.policy)
+            && q.build_pin.worker == grant.name
+            && q.test_pin.worker == grant.name
+            && q.build_pin.run == "\(incarnation)"
+            && q.test_pin.run == "\(incarnation)"
+            && (confirmed(q.build_record, 1) || confirmed(q.build_record, 3))
+            && confirmed(q.test_record, 2)
+            && q.tests_passed
+            && q.depot_verified
+            && q.wrong_role_refused,
+        None => false,
+    }
+    let reason = if !ready {
+        "catalog unavailable"
+    } else if active.fenced && !qualified {
+        "fenced"
+    } else if pressure100 >= grant.pressure_limit100 {
+        "cpu pressure"
+    } else if !qualified {
+        "unqualified"
+    } else {
+        ""
+    }
+    let sample = feed.Sample(
+        name: clone(grant.name),
+        at_ms: now,
+        holder: take holder,
+        reason: take reason,
+        load100,
+        pressure100,
+        funded: grant.funded,
+        reserved,
+        measured: used,
+        observed_margin: margin,
+    )
+    Some(Pulse(
+        node,
+        incarnation,
+        generation: clone(active.generation),
+        sample: take sample,
+        proof: take proof,
+    ))
+}

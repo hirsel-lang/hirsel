@@ -110,3 +110,37 @@ message-delay, and partition schedules are verified as separate fault/liveness c
 - **Separate fault, overload, and recovery cases.** Asymmetric-partition re-offer within
   `ReOffer`, stranded offers within `StrandBound`, unclaimed inert checkouts within
   `OrphanReclaim`, and metastability recovery after excess load ends.
+
+## Fleet observations and candidate checks
+
+The [reporter and collector](compute_pulse.hirsel) use a dedicated worker-to-controller
+stream with opening byte 4 and the same bounded Compute frame. The controller reads
+`identity/compute.json` as `Config` at startup. Include the controller and each worker
+by certificate pin. Missing profiles confer no rates. Rates apply at enrollment.
+A connected peer may report only its own name, node and current incarnation.
+
+The service unit mounts Linux load average, memory and CPU pressure files read-only
+under `STATE/fleet`. The worker reads `capacity.json` as `Allocation` there and checks
+catalog enrollment and Journal readiness. The trusted job broker supplies
+`qualification.json` as `Qualification` in the same directory. It must bind each
+launcher record to the matching pinned attempt before reporting the result. A test
+process may exit successfully with failing tests, so the broker must also verify the
+test result. Only the broker can attest the wrong-role refusal, Depot verification,
+reserved resources, shield holder and drain. Missing or expired evidence confers
+no rollout authority.
+
+Mount the operator's single generation directory read-only at both
+`STATE/fleet/rollout` on workers and `STATE/identity/rollout` on the controller.
+The active selection and prepared journal are read separately. The controller
+matches the prior selection and next epoch before writing
+`/run/hirsel-fleet-feeds/proofs/<candidate>/worker-<name>.json`. A receipt expires
+at the earlier of six seconds after sampling and thirty seconds after qualification.
+The coordinator supplies `STATE/identity/totals.json` as `Totals` for the active
+generation. A stale snapshot stops dashboard publication. All these JSON records
+use `std.json.typed`. The service binds the controller's `identity/feeds` to
+`/run/hirsel-fleet-feeds`, where the dashboard reads `fleet.json`.
+
+`identity/transit.json` is a list of [directed legs](live_disruption.hirsel) indexed by
+exact source and destination roster slots. Include dependencies from every possible
+route for each leg, including relay fallback. An explicit empty list means confirmed
+direct transport. An absent leg or a changed slot leaves the probe uncovered.
