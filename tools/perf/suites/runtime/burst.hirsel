@@ -1,0 +1,218 @@
+// A newly spawned unit enters the spawning worker's queue. Keep one
+// publisher on each worker until every queue has its complete burst.
+// No publisher yields between its first enqueue and the common release.
+const BARRIER_NS: u64 = 2000000000
+
+const JOB_LIMIT: u64 = 65536
+
+const PUBLISHER_LIMIT: u64 = 2097152
+
+fn mix(seed: u64) -> u64 {
+    let mut x = seed
+    for _ in 0u64 .. 16384u64 {
+        x = int.wrapping_add(int.wrapping_mul(x, 6364136223846793005u64), 1u64)
+    }
+    x
+}
+
+fn execute(take input: (Clock, u64)) -> (u64, u64) {
+    let (clock, id) = input
+    let value = mix(id)
+    (value, core.host.mono_ns(clock))
+}
+
+fn enqueue(t: Tasks, c: Clock, queue: u64, width: u64) -> List[Task[(u64, u64)]] {
+    let mut pending: List[Task[(u64, u64)]] = list.new()
+    let first = queue * width
+    if first >= suites.calibration.BURST_SIZE {
+        return take pending
+    }
+    for i in first .. first + width {
+        let handle = result.unwrap(task.spawn_unit(t, bytes JOB_LIMIT, (c, i), execute))
+        list.push(mut pending, take handle)
+    }
+    pending
+}
+
+fn collect(take handles: List[Task[(u64, u64)]]) -> List[(u64, u64)] waits {
+    let mut pending = take handles
+    let mut results: List[(u64, u64)] = list.new()
+    while let Some(take h) = list.pop(mut pending) {
+        list.push(mut results, result.unwrap(task.join(take h)))
+    }
+    results
+}
+
+type PublisherJob: cross {
+    t: Tasks,
+    c: Clock,
+    queue: u64,
+    width: u64,
+    ready: Client[u64],
+    release: Reader[u64],
+    deadline: u64,
+}
+
+fn arrive(job: PublisherJob, phase: u64) {
+    result.unwrap(conn.try_send(job.ready, job.queue))
+    while option.is_none(posted.read_if_newer(job.release, phase)) {
+        task.check_cancel()
+        if core.host.mono_ns(job.c) >= job.deadline {
+            fail("publisher barrier timed out")
+        }
+    }
+}
+
+fn publish(take job: PublisherJob) -> List[(u64, u64)] waits {
+    arrive(job, 1)
+    let pending = enqueue(job.t, job.c, job.queue, job.width)
+    arrive(job, 2)
+    collect(take pending)
+}
+
+type Samples {
+    latencies: List[u64],
+    timers: List[u64],
+    spreads: List[u64],
+}
+
+fn wait_all(rx: Inbox[u64], c: Clock, deadline: u64) {
+    let mut ready = 1u64
+    while ready != 15 {
+        match conn.try_receive(rx) {
+            Ok(q) => {
+                if q == 0 || q >= 4 {
+                    fail("unexpected publisher")
+                }
+                ready |= 1u64 << q
+            },
+            Error(Empty) => {
+                task.check_cancel()
+                if core.host.mono_ns(c) >= deadline {
+                    fail("coordinator barrier timed out")
+                }
+            },
+            _ => fail("burst publisher closed"),
+        }
+    }
+}
+
+fn burst_once(t: Tasks, c: Clock, width: u64, expected: List[u64], mut samples: Samples) waits {
+    let (signal, gate) = posted.new(shared.new(0u64))
+    let (tx, rx) = result.unwrap(conn.new::[u64](3, bytes 0))
+    let deadline = core.host.mono_ns(c) + BARRIER_NS
+    let mut others: List[Task[List[(u64, u64)]]] = list.new()
+    for queue in 1u64 .. 4u64 {
+        let job = PublisherJob(
+            t: t,
+            c: c,
+            queue: queue,
+            width: width,
+            ready: conn.client(tx),
+            release: posted.reader(gate),
+            deadline: deadline,
+        )
+        let h = result.unwrap(task.spawn_unit(t, bytes PUBLISHER_LIMIT, take job, publish))
+        list.push(mut others, take h)
+    }
+    // A worker still looking for a publisher could otherwise steal a
+    // payload before the burst starts. Hold all four before enqueueing.
+    wait_all(rx, c, deadline)
+    let phase = posted.publish(signal, shared.new(1u64))
+    assert(phase == 2)
+    let pending = enqueue(t, c, 0, width)
+    wait_all(rx, c, deadline)
+    let release = shared.new(1u64)
+    let start = core.host.mono_ns(c)
+    let released = posted.publish(signal, take release)
+    assert(released == 3)
+    let due = start + 100000u64
+    core.host.sleep_until(c, due)
+    list.push(mut samples.timers, core.host.mono_ns(c) - due)
+
+    let local = collect(take pending)
+    let mut first = int.U64_MAX
+    let mut last = 0u64
+    for reverse in 0u64 .. 4u64 {
+        let queue = 3u64 - reverse
+        let results = if queue == 0 {
+            clone(local)
+        } else {
+            result.unwrap(task.join(option.unwrap(list.pop(mut others))))
+        }
+        let base = queue * width
+        if base >= suites.calibration.BURST_SIZE {
+            assert(list.is_empty(results))
+            continue
+        }
+        assert(list.len(results) == width)
+        let mut finished = 0u64
+        for i in 0u64 .. width {
+            let (value, at) = results[width - 1u64 - i]
+            if value != expected[base + i] {
+                fail("burst checksum mismatch")
+            }
+            if at < start {
+                fail("job preceded release")
+            }
+            list.push(mut samples.latencies, at - start)
+            finished = std.order.max(finished, at)
+        }
+        first = std.order.min(first, finished)
+        last = std.order.max(last, finished)
+    }
+    list.push(mut samples.spreads, last - first)
+}
+
+fn acknowledge(input: Stdin) waits {
+    let mut gate: Bytes = list.with_capacity(1)
+    assert(result.unwrap(stdin.read(input, mut gate, Never)) == 1 && gate == b"1")
+}
+
+pub fn burst(argv: Args, t: Tasks, c: Clock, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
+    assert(args.len(argv) == 1 || args.len(argv) == 2)
+    let row = option.unwrap(args.get(argv, 0))
+    let width = match row {
+        "runtime/burst/uniform" => suites.calibration.BURST_SIZE / 4u64,
+        "runtime/burst/skewed" => suites.calibration.BURST_SIZE / 2u64,
+        _ => return Error(Exit(status: 64)),
+    }
+    let mut expected: List[u64] = list.new()
+    for i in 0u64 .. suites.calibration.BURST_SIZE {
+        list.push(mut expected, mix(i))
+    }
+    let mut samples = Samples(latencies: [], timers: [], spreads: [])
+    if args.len(argv) == 2 {
+        assert(option.unwrap(args.get(argv, 1)) == "idle")
+        burst_once(t, c, width, expected, mut samples)
+        result.unwrap(stdout.write(out, "READY \(row)\n"))
+        acknowledge(input)
+        let start = core.host.mono_ns(c)
+        core.host.sleep_until(c, start + suites.calibration.IDLE_NS)
+        let elapsed = core.host.mono_ns(c) - start
+        result.unwrap(stdout.write(out, "IDLE \(row) \(elapsed)\n"))
+        acknowledge(input)
+        return Ok(())
+    }
+    let start = core.host.mono_ns(c)
+    for _ in 0u64 .. suites.calibration.ROUNDS {
+        burst_once(t, c, width, expected, mut samples)
+    }
+    let elapsed = core.host.mono_ns(c) - start
+    list.sort_ordered(mut samples.latencies)
+    list.sort_ordered(mut samples.timers)
+    list.sort_ordered(mut samples.spreads)
+    let n = list.len(samples.latencies)
+    let p50 = runners.frames.rank(samples.latencies, 50)
+    let p95 = runners.frames.rank(samples.latencies, 95)
+    let p99 = runners.frames.rank(samples.latencies, 99)
+    let timer = runners.frames.rank(samples.timers, 99)
+    let skew = runners.frames.rank(samples.spreads, 99)
+    let rounds = list.len(samples.timers)
+    assert(rounds == list.len(samples.spreads))
+    result
+        .unwrap(stdout.write(
+        out, "DONE \(n) \(elapsed)\nWORK \(row) \(n)\nLAT \(p50) \(p95) \(p99)\nBURST \(rounds) \(width) \(timer) \(skew)\n",
+    ))
+    Ok(())
+}

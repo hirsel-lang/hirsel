@@ -4,11 +4,17 @@ pub const TRANSFERS: u64 = 4096
 
 pub const ROUNDS: u64 = 256
 
+pub const BURST_SIZE: u64 = 32
+
+pub const IDLE_NS: u64 = 100000000
+
 pub const LAUNCHES: u64 = 101
 
 pub fn rows() -> List[model.catalog.Row] {
     let mut specs: List[table.Spec] = list.new()
     for id in [
+        "runtime/burst/uniform",
+        "runtime/burst/skewed",
         "runtime/handoff/single",
         "runtime/handoff/contended",
         "runtime/wake/same",
@@ -23,7 +29,7 @@ pub fn rows() -> List[model.catalog.Row] {
         "runtime/startup/width",
         "runtime/startup/pages",
     ] {
-        let metrics: List[
+        let mut metrics: List[
             model.wire.MetricDecl,
         ] = [
             runners.decl.wall_ns("p50_ns"),
@@ -35,6 +41,15 @@ pub fn rows() -> List[model.catalog.Row] {
             runners.decl.instructions(),
             runners.decl.cycles(),
         ]
+        if is_burst(id) {
+            list.push(mut metrics, runners.decl.tally("completed"))
+            list.push(mut metrics, runners.decl.wall_ns("timer_p99_ns"))
+            for name in ["queue_skew_p99_ns", "idle_cpu_ns"] {
+                let mut d = runners.decl.wall_ns(name)
+                d.zero = true
+                list.push(mut metrics, take d)
+            }
+        }
         list.push(mut specs, table.spec(id, "i9", ["pmu", "reserved-cores"], 300u64, take metrics))
     }
     let mut out = table.rows(ROUTE, Nightly, "runtime", specs)
@@ -42,6 +57,10 @@ pub fn rows() -> List[model.catalog.Row] {
         out[i].disposition = ReceiptOnly
     }
     out
+}
+
+pub fn is_burst(row: String) -> bool noalloc {
+    row == "runtime/burst/uniform" || row == "runtime/burst/skewed"
 }
 
 pub type Run: key {
@@ -125,12 +144,19 @@ fn tails(row: String, run: Run, duration: u64) -> Result[(u64, u64), String] {
         }
         return Ok((elapsed, elapsed))
     }
-    let n = if string.starts_with(row, "runtime/handoff/") {
+    let n = if is_burst(row) {
+        ROUNDS * BURST_SIZE
+    } else if string.starts_with(row, "runtime/handoff/") {
         TRANSFERS
     } else {
         ROUNDS
     }
-    if list.len(lines) != 3 || done[1] != "\(n)" || lines[1] != "WORK \(row) \(n)" {
+    let want = if is_burst(row) {
+        4u64
+    } else {
+        3u64
+    }
+    if list.len(lines) != want || done[1] != "\(n)" || lines[1] != "WORK \(row) \(n)" {
         return Error("wrong workload or completion count")
     }
     let lat = fields(lines[2], " ")
@@ -144,6 +170,48 @@ fn tails(row: String, run: Run, duration: u64) -> Result[(u64, u64), String] {
         return Error("invalid completion tails")
     }
     Ok((a, z))
+}
+
+// The idle launch is separate so the 100 ms park never enters the
+// timed work, instruction count or CPU totals. Each schedstat value
+// covers one thread (the initial dispatcher and four pool workers).
+fn burst_metrics(row: String, run: Run) -> Result[List[u64], String] {
+    let lines = fields(string.trim(run.report), "\n")
+    let elapsed = number(fields(lines[0], " ")[2])?
+    let burst = fields(lines[3], " ")
+    let width = if row == "runtime/burst/skewed" {
+        BURST_SIZE / 2
+    } else {
+        BURST_SIZE / 4
+    }
+    if list.len(burst) != 5
+        || burst[0] != "BURST"
+        || number(burst[1])? != ROUNDS
+        || number(burst[2])? != width {
+        return Error("missing burst rounds or wrong placement")
+    }
+    let timer = number(burst[3])?
+    let skew = number(burst[4])?
+    if timer == 0 || timer > elapsed || skew > elapsed {
+        return Error("invalid timer or queue spread")
+    }
+    let idle = fields(string.trim(run.pin), " ")
+    if list.len(idle) != 8 || idle[0] != "IDLE" || idle[1] != row {
+        return Error("missing idle thread accounting")
+    }
+    let wall = number(idle[2])?
+    if wall < IDLE_NS || wall > IDLE_NS + IDLE_NS / 10 {
+        return Error("idle interval outside tolerance")
+    }
+    let mut cpu = 0u64
+    for i in 3u64 .. 8u64 {
+        let n = number(idle[i])?
+        if n > wall {
+            return Error("thread CPU exceeds idle interval")
+        }
+        cpu += n
+    }
+    Ok([ROUNDS * BURST_SIZE, timer, skew, cpu])
 }
 
 fn rank(take values: List[u64], p: u64) -> u64 {
@@ -179,7 +247,10 @@ pub fn verify(row: String, runs: List[Run]) -> Result[List[model.wire.Metric], S
         "instructions:u",
         "cycles:u",
     ]
-    let mut columns: List[List[u64]] = [[], [], [], [], [], [], [], []]
+    let mut columns: List[List[u64]] = list.new()
+    for _ in r.metrics {
+        list.push(mut columns, [])
+    }
     for run in runs {
         let cs = host.counters.parse_counts(run.counts, events)
             ?=> |e| host.counters.count_error_text(e)
@@ -187,9 +258,12 @@ pub fn verify(row: String, runs: List[Run]) -> Result[List[model.wire.Metric], S
         let Some(cpu) = int.checked_add(cs[1].value, cs[2].value) else {
             return Error("CPU time overflow")
         }
-        let values: List[
+        let mut values: List[
             u64,
         ] = [a, z, cs[0].value, cpu, cs[3].value, cs[4].value, cs[5].value, cs[6].value]
+        if is_burst(row) {
+            list.append(mut values, burst_metrics(row, run)?)
+        }
         for i in 0u64 .. list.len(values) {
             list.push(mut columns[i], values[i])
         }

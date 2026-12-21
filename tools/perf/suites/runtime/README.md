@@ -1,15 +1,16 @@
 # Direct runtime calibration
 
-These Linux rows are opt-in (`ReceiptOnly`). Use the three registered
-`hirsel-perf kit` recipes `runtime`, `runtime-lazy` and `runtime-width`.
+These Linux rows are opt-in (`ReceiptOnly`). Use the registered
+`hirsel-perf kit` recipes `runtime`, `runtime-burst`, `runtime-lazy`
+and `runtime-width`.
 Pass the checkout containing this package as `--benchmarks` and the
 checkout matching the compiler's core and std as `--source`. Keep the
 same release compiler, runtime, root limit and grants within each pair.
-Use two reserved CPUs A and B on distinct physical cores, with 4 KiB
+Except for the burst pair, use two reserved CPUs A and B on distinct physical cores, with 4 KiB
 pages. Record the CPU IDs and whether the host was shared.
 
 Use fresh processes, `LC_ALL=C`, and the same external counts on every
-arm. For example, with the three images in `$kit` and an empty results
+arm. For example, with the images in `$kit` and an empty results
 directory as cwd, a single handoff run on CPU 10 is
 
 ```console
@@ -25,6 +26,7 @@ instructions and cycles separate from the per-operation latency.
 
 | Row suffix under `runtime/` | Measurement |
 | --- | --- |
+| `burst/uniform`, `burst/skewed` | Release four queues with 8/8/8/8 or 16/16/0/0 jobs. See the four-worker procedure below. |
 | `handoff/single`, `handoff/contended` | One or two producers share a one-slot channel on A. Time send attempt through receipt of each of 4096 sequence-checked items. |
 | `timer/idle`, `timer/loaded` | Lateness of 256 one-millisecond deadlines on A, idle or with a sibling computing checked sums of squares until the deadline. |
 | `alloc/region`, `alloc/refill` | 256 region lifetimes with 17/17/16/4000-byte copies, or batches of 96 live buffers per 224/256/512-byte class on A. |
@@ -57,3 +59,68 @@ Latency uses nearest ranks. Process controls use medians over launches.
 ```console
 hirsel build tools/perf/suites/runtime --release --entry local/perf_runtime@1/report/report --grant Stdout --dir . --set build.root_limit=67108864 -o target/runtime-report
 ```
+
+## Four-worker burst comparison
+
+Use `runtime-burst` on four distinct physical cores. Alternate arm order
+in fresh result directories. Each of 256 rounds occupies the four pool
+workers with non-yielding publishers, then queues 32 identical-cost jobs
+before a common release. The root participates as one publisher. Each
+barrier checks cancellation and has a two-second deadline. Direct puts
+new units on the spawning worker's queue. In
+`runtime/hirsel-direct-shells/kernel/base/units.hirsel`, `donor` picks the
+first ready bit with `first_set` and an idle worker calls `next_unit`
+once. The skewed arm leaves two workers to steal from two busy queues.
+Queue numbers denote the publishers, independent of OS thread order.
+
+The payload checks all 8,192 results. Latencies run from release to each
+job's own completion stamp, excluding join order. Timer p99 measures
+lateness of a 100 µs deadline from release. Queue skew p99 measures the
+spread of the last completion stamps across nonempty source queues per
+round (four vs two). Process totals include setup and barrier work.
+
+Measure idle CPU in a separate launch after one warm-up burst. Read Linux
+`schedstat` CPU deltas for the dispatcher and four pool threads around a
+100 ms sleep. This includes the handshake and timer wake. For each arm
+in Bash, with `events` as above and `kit` absolute, run
+
+```bash
+set -euo pipefail
+export LC_ALL=C
+cpus=8-11
+row=runtime/burst/uniform  # repeat with runtime/burst/skewed
+mkdir -p "$row"
+taskset -c "$cpus" perf stat --no-big-num -x ';' -e "$events" -o "$row/counts" -- "$kit/runtime-burst" "$row" >"$row/report"
+(
+    coproc REST { exec taskset -c "$cpus" "$kit/runtime-burst" "$row" idle; }
+    pid=$REST_PID
+    read -r tag name <&"${REST[0]}"
+    test "$tag $name" = "READY $row"
+    files=(/proc/"$pid"/task/*/schedstat)
+    test "${#files[@]}" = 5
+    before=()
+    for f in "${files[@]}"; do read -r n _ <"$f"; before+=("$n"); done
+    printf 1 >&"${REST[1]}"
+    read -r line <&"${REST[0]}"
+    for i in "${!files[@]}"; do
+        read -r n _ <"${files[i]}"
+        line+=" $((n - before[i]))"
+    done
+    printf 1 >&"${REST[1]}"
+    wait "$pid"
+    printf '%s\n' "$line" >"$row/idle"
+)
+```
+
+For just this pair, build the reader above with entry
+`local/perf_runtime@1/report/bursts`. The reader rejects missing threads,
+mismatched arms and idle intervals outside 100–110 ms.
+
+Keep `hirsel prof exec` runs separate. Samples can locate CPU costs.
+Exact scheduler events require an independent observer build. Count a
+steal attempt on entry to a peer's `next_unit`, an empty steal on a null
+return and an overlap if another thief is already inside the same donor
+probe. Track empty overlapping attempts separately. Count a useful wake
+when a signaled worker takes work before parking again. Check leaf
+completions separately from publishers and the root. The observer changes
+contention and its timings must stay out of the calibration receipts.
