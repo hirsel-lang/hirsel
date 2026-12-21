@@ -13,7 +13,7 @@ To keep those guarantees intact while still letting you call existing C, C++, an
 | 3. Wasm-contained `Foreign` | `Contained` `.wasm` module in Wasmtime (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on Linux and Apple Silicon macOS, refused on iOS |
 | 4. Audited native `Foreign` | SHA-256-pinned static archive (`FFI-1` to `FFI-9`) | Trusted (unchecked inside native code) | **Refused (`FFI-8`)** | Full process trust; explicit `--grant Foreign=D`; shipped |
 
-A fifth layer, OS-sandboxed `worker` containment (a separate helper process with Landlock/seccomp for GPU or kernel drivers, plus an opt-in recordable provider contract), is specified in `docs/spec/foreign.md` as deferred future work. It is not built yet.
+A fifth layer, OS-sandboxed `worker` containment (a separate helper process with Landlock/seccomp for GPU or kernel drivers, plus an opt-in recordable provider contract), is specified in the [Foreign specification](/docs/spec/foreign/) as deferred future work. It is not built yet.
 
 ## Pure Hirsel first (`std`, Store, and protocol stacks)
 
@@ -36,7 +36,7 @@ foreign: Some([
 ```
 
 Every contained export takes `Foreign[I]` and returns `Result[T, foreign.GuestStop]`.
-Only T crosses the Wasm boundary. A checked host callback returning R always
+Only `T` crosses the Wasm boundary. A checked host callback returning `R` always
 replies on success. A callback returning `Result[R, foreign.Request]` can
 also end the invocation after completing its update.
 
@@ -79,15 +79,12 @@ fn close(f: Foreign[api.Pool], p: foreign.Ptr[api.Cell]) -> Result[(), foreign.G
 
 A finalizer that must fail on a stopped release can use
 `result.unwrap(native.free(o.f, o.p))`. Mechanical release quietly consumes
-an orphan. The compiler and runtime enforce containment at four checkpoints.
+an orphan. The compiler and runtime enforce containment at four checkpoints:
 
-First, before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Wasmtime's admitted feature set (refusing Wasm threads, multi-memory, 64-bit memory, and relaxed SIMD), requires an exported `memory` and checks each import against its statically bound Hirsel callback, and matches every export against the `hirsel_abi` custom section and symbol prefix.
-
-Second, under `FFI-13`, each task gets its own Wasmtime (48 LTS) `Store` per interface on first call, and contained handles are never `send`. Linear memory and tables charge against the caller's `bound bytes` (or root limit); Wasmtime fuel (16 fuel units per step) charges against `bound steps`.
-
-Third, `FFI-15` ahead-of-time compiles the `.wasm` module for the target CPU baseline and embeds the compiled artifact in the binary. The runtime loads it without creating writable executable pages.
-
-Fourth, `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules remain eligible for recording on recording-capable runtimes.
+1. Before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Wasmtime's admitted feature set (refusing Wasm threads, multi-memory, 64-bit memory, and relaxed SIMD), requires an exported `memory`, checks each import against its statically bound Hirsel callback, and matches every export against the `hirsel_abi` custom section and symbol prefix.
+2. Under `FFI-13`, each task gets its own Wasmtime (48 LTS) `Store` per interface on first call, and contained handles are never `send`. Linear memory and tables charge against the caller's `bound bytes` (or root limit); Wasmtime fuel (16 fuel units per step) charges against `bound steps`.
+3. `FFI-15` ahead-of-time compiles the `.wasm` module for the target CPU baseline and embeds the compiled artifact in the binary. The runtime loads it without creating writable executable pages.
+4. `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules remain eligible for recording on recording-capable runtimes.
 
 > Timing side channels are outside the containment guarantee (`FFI-10`). A contained module shares the host process with your program's memory and `Secret[T]` values, even though it cannot address them directly and Cranelift's heap Spectre mitigations remain on. Do not load untrusted contained modules into the same process as sensitive secrets.
 

@@ -1,6 +1,6 @@
 # Testing and simulation
 
-Hirsel tests run under the same capability and budget rules as production binaries. Because no code can open a socket, touch disk, read wall time, or draw randomness without receiving a capability parameter, you can test real storage, networking, and crash-recovery paths deterministically inside `hirsel test`, and replay recorded production failures offline with `hirsel tape replay`.
+Hirsel tests run under the same capability and budget rules as production binaries. Because no code can open a socket, touch disk, read wall time, or draw randomness without receiving a capability parameter, you can test real storage, networking, and crash-recovery paths deterministically inside `hirsel test`, and replay recorded production failures offline with `hirsel tape replay` on recording-capable runtimes.
 
 ## Unit and Place tests (`hirsel test`)
 
@@ -97,7 +97,7 @@ Three fail-closed guards keep `--sim` runs honest and reproducible:
 
 ### Stdlib simulation control plane (`std.sim`)
 
-[`std.sim`](/docs/std/sim/) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --all --sim`) and legacy single-Unit `provide.*` in-memory mocks:
+[`std.sim`](/docs/std/sim/) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --all --sim`) and single-Unit `provide.*` in-memory mocks:
 
 - **`std.sim.net` & `std.sim.udp`:** `cut`, `restore`, `connect_as`, `black_hole`, `abort`, `restore_at`, `udp.link`, and `udp.restore` dispatch directly to `WorldSimNet`/`WorldSimUdp` when `n: Net` is a world-level simulated handle (recording each mutation as a crossing point) and continue to control `provide.net` server tasks identically in single-Unit tests. `std.sim.net.configure` and `std.sim.net.set_allowances` adjust `WorldSimNet` latency/buffer physics and simulated host socket allowances.
 - **`std.sim.fs`:** `crash_dir`, `power_cut_dir`, `rot_dir`, `torn_writes_dir`, `name_changes_dir`, and `receipts_dir` inject crash cuts, durable-only power cuts that tear pending durable writes, and bit rot directly on a `WorldSimFs` `Dir` capability across Units. Single-Unit tests can also mount an explicit `std.sim.fs.Fs` image with `provide.dir` / `std.sim.fs.mount` and call `std.sim.fs.crash` / `power_cut`.

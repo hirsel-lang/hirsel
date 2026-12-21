@@ -1652,12 +1652,17 @@ added, less that of the storage it freed.
 
 ## Freestanding compute bindings
 
+Standalone `hirsel` encodes stateless scalar Wasm32 compute modules directly
+through [`hirsel build`](cli.md#wasm-compute) without an external linker,
+refuses `--opt-goal` and stateful exports, and refuses Compute bindings in
+`sdk ts`. This section specifies the TypeScript binding contract for the full
+compute call ABI v2 surface.
+
 `hirsel sdk ts DIR --target wasm32-unknown-unknown --entry DEFINITION --output OUT`
 writes ES modules and `compute.wasm`. The default output is `sdk/compute/`.
 The build and SDK commands use the same checked exports, including the package's
-`compute_exports` when no `--entry` options are given, state type, codecs, fixed
-memory profile, optimization goal and linker inputs. Both default to speed.
-Pass `--opt-goal size` to generate the companion for the size-optimized module. The generator publishes the directory after
+`compute_exports` when no `--entry` options are given, state type, codecs and
+fixed memory profile. The generator publishes the directory after
 all files have been produced. The directory contains `compute.wasm`, `index.js`,
 `codec.js`, `index.d.ts`, `codec.d.ts` and `modules.json`. A package
 with a directional grant open also includes `packet.js`. For freestanding Wasm
@@ -1953,6 +1958,9 @@ free stack per call and any excess the host allocator or C library requires.
 
 ### Swift
 
+Standalone `hirsel` refuses `--product compute` on `sdk swift` and builds the
+[embed](embed.md#emb-5-swift-bindings-and-the-xcframework) Place package only.
+When a toolchain supplies Swift compute generation,
 `hirsel sdk swift DIR --product compute -o OUT` builds
 one archive for each Apple slice of [EMB-2](embed.md#emb-2-apple-target-records)
 with target selection performed separately for each slice. The state and
@@ -1960,9 +1968,7 @@ entry signatures must agree. Each slice in the XCFramework has its own header,
 entry symbol and descriptor. It also generates typed calls through the shared SEM-10 Swift
 codec and an owning machine type. That type holds one instance, refuses reentry,
 copies results before release, releases on every conversion error and never
-replays a step. Without `--product compute`,
-`sdk swift` builds the [embed](embed.md#emb-5-swift-bindings-and-the-xcframework)
-Place package as before. A compute archive exports no
+replays a step. A compute archive exports no
 [EMB-4](embed.md#emb-4-the-c-embed-abi) symbol and owns no Place lifecycle. A
 host can link several compute products alongside at most one Place archive.
 

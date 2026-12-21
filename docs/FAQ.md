@@ -8,13 +8,13 @@ Install [`v0.5.2-pre`](https://github.com/hirsel-lang/hirsel/releases/tag/v0.5.2
 curl -fsSL https://github.com/hirsel-lang/hirsel/releases/download/v0.5.2-pre/install.sh | env HIRSEL_VERSION=v0.5.2-pre sh
 ```
 
-On Linux, `uname -m` reports `x86_64` or `aarch64` (x86-64 requires the `x86-64-v2` instruction baseline; musl distributions are unsupported). Check glibc with `getconf GNU_LIBC_VERSION`. On macOS, use `sw_vers -productVersion` to check the OS.
+On Linux, check your architecture with `uname -m` (`x86_64` or `aarch64`) and glibc with `getconf GNU_LIBC_VERSION`. On macOS, check the OS version with `sw_vers -productVersion`.
 
 Open a fresh terminal and confirm your selection with `hirsel version`. For another tag, set `HIRSEL_VERSION` as shown in [Building and running](building.md#the-installation). Use the guides shipped with your version if the online docs describe a newer command: `hirsel docs show guide/first-day` (or `hirsel explain first-day` on earlier releases).
 
 ## Ubuntu on WSL2
 
-Windows 11 with Ubuntu on WSL2 is pending a desktop smoke test. Try the Linux toolchain in the guest. Before installing, check that the release ships an asset for the guest CPU. `v0.5.2-pre` has Linux assets for x86-64 and ARM64.
+Windows 11 with Ubuntu on WSL2 is pending a desktop smoke test. Try the Linux toolchain in the guest, checking that the release ships an asset for your guest architecture (`v0.5.2-pre` ships Linux x86-64 and ARM64).
 
 If you need to install WSL, run the following in an administrator PowerShell window. Restart if prompted. Open the distribution to set up your Linux account.
 
@@ -59,4 +59,4 @@ Open a new terminal. Run `command -v hirsel` and check for `~/.hirsel/bin` in th
 
 ## Why won't the notes page sign in?
 
-In the [Place quickstart](PLACES.md), open the exact loopback link printed by dev. Changing the hostname or port changes the browser Origin. If sign-in expired, run `hirsel dev token` in the project directory and paste the result into the sign-in form. Keep it private.
+In the [Place quickstart](PLACES.md), open the exact loopback link printed by `hirsel dev`. Changing the hostname or port changes the browser Origin. If sign-in expired, run `hirsel dev token` in the project directory and paste the result into the sign-in form. Keep it private.

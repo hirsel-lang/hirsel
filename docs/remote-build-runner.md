@@ -6,12 +6,12 @@ linking and installing. The runner never runs requested code and never returns
 compiled bytes directly. The caller reads them from the Depot through its usual
 trust checks.
 
-A runner host serves one role. A test runner executes target tests. A build
-runner answers build attempts only. Install them on different hosts. Every authorized client of a builder shares
-one trust domain. Use a private Depot dedicated to that domain. Anyone allowed
-to read its main namespace can read the compiled code and debug information.
-A token distinguishes attempts within the domain. It provides no isolation
-between readers of the same Depot.
+A runner host serves one role: a test runner executes target tests, and a build
+runner answers build attempts only. Install them on different hosts. Every
+authorized client of a builder shares one trust domain, so use a private Depot
+dedicated to that domain. Anyone allowed to read its main namespace can read
+the compiled code and debug information. A token distinguishes attempts within
+the domain and provides no isolation between readers of the same Depot.
 
 ## Install
 

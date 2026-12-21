@@ -329,9 +329,9 @@ First-party libraries outside the toolchain inventory use the `hirsel.ai/` scope
 | `assets` | `Option[List[String]]` | Literal package-relative companion files covered by the package root; exported explicitly via `hirsel assets export`. |
 | `dependencies` | `Map[String, Dependency]` | Source alias to [dependency binding](#dependency-bindings). Use `[]` when the package declares no bindings. |
 | `program` | `Option[Program]` | [Entry, grants, and exports](#program). |
-| `compute_exports` | `Option[List[String]]` | Dotted module and function names for [Wasm32 builds and SDKs](cli.md#output-kinds) when no `--entry` is supplied. The names select public functions in this package. A selected function is admitted by [the code it reaches](cli.md#compute-admission). Their order has no effect on the artifact. This list is outside canonical library content. |
-| `compute_state` | `Option[String]` | Dotted module and type name of the [state type](cli.md#compute-export-roles) of this package's Wasm32 builds and SDKs when no `--state` is supplied. The name selects one closed type in this package. The type may name handles compute lacks; [compute admission](cli.md#compute-admission) judges the code that makes it. Each selected export takes its role from where that type stands in its signature. With `None`, the artifact holds no state and every export is a call. This field is outside canonical library content. |
-| `compute` | `Option[Compute]` | [Wasm32 compute profile](#compute). |
+| `compute_exports` | `Option[List[String]]` | Dotted module and function names for [compute builds](cli.md#wasm-compute) when no `--entry` is supplied. The names select public functions in this package. A selected function is admitted by [the code it reaches](cli.md#compute-admission). Their order has no effect on the artifact. This list is outside canonical library content. |
+| `compute_state` | `Option[String]` | Dotted module and type name of the [state type](cli.md#compute-export-roles) for stateful compute builds when no `--state` is supplied. The name selects one closed type in this package. The type may name handles compute lacks; [compute admission](cli.md#compute-admission) judges the code that makes it. Each selected export takes its role from where that type stands in its signature. With `None`, the artifact holds no state and every export is a call. Standalone `hirsel` builds stateless compute exports only and refuses any package that sets `compute_state` with `compute does not support stateful exports`. This field is outside canonical library content. |
+| `compute` | `Option[Compute]` | [Compute profile](#compute) for Wasm32 and native compute builds. |
 | `guest_archives` | `Option[Map[String, String]]` | Generated module identifier to dependency alias. The dependency must resolve to a scoped package. The generated module must have a free logical source path. See [guest compilation](packages.md#preparing-an-archive-for-guest-compilation). |
 | `schemas` | `Option[Map[String, String]]` | Document root `alias.Type` to the witness function `module.function` that builds its schema. See [checking documents](#checking-documents). |
 | `bounds` | `Option[List[FieldBound]]` | Checked inclusive intervals on unsigned record fields of this package. Declaring any requires package encoding 8. |
@@ -470,10 +470,14 @@ Recipe emission and embedded-image builds ignore the manifest's worker count and
 ### Compute
 
 The [`Compute` schema][pkg-schema] declares the memory profile of the selected
-package's [Wasm32 builds and SDKs](cli.md#output-kinds) and of the proposed
-[native compute library](sdk.md#native-compute-library), which compiles the same
-verified module. Every compute build reads the profile from the package. The CLI has no option for it. The schema
-gives each field's default, and an omitted `compute` or an omitted field takes it.
+package's [Wasm32 compute builds](cli.md#wasm-compute) and experimental
+[native compute libraries](sdk.md#native-compute-library), which share the same
+verified selection and arena layout. Every compute build reads the profile from
+the package; the CLI has no option for it. The schema gives each field's
+default, and an omitted `compute` or omitted field takes it. Standalone `hirsel`
+encodes stateless scalar exports directly without an external linker and checks
+`memory_pages`, `wire_bytes`, and the combined extent fit against `memory_pages`
+at admission.
 
 | Field | Type | Meaning |
 |---|---|---|

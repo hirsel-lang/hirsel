@@ -30,7 +30,7 @@ Good fences make fast systems.
 
 **Which changes must commit together?** Keep that state in one Place. Each Place has its own Store, one writer and one commit history. It serves typed calls and live queries. An App can use many Places.
 
-For example, give each team its own board in a separate Place. Moving a card between columns and saving the request receipt can happen in one transaction. Subscribers see the change once it’s durable. Moving a card to another team’s board crosses a Place boundary. Strict serializability stops there, so the two Places need an [explicit protocol](https://hirsel.ai/docs/fleet-and-scaling/#why-hirsel-has-no-cross-place-2pc).
+For example, give each team its own board in a separate Place. Moving a card between columns and saving the request receipt can happen in one transaction. Subscribers see the change once it is durable. Moving a card to another team's board crosses a Place boundary. Strict serializability stops there, so the two Places need an [explicit protocol](https://hirsel.ai/docs/fleet-and-scaling/#why-hirsel-has-no-cross-place-2pc).
 
 Run a Place locally, on a Linux host you operate, or as part of a Fleet. Hirsel also compiles standalone native programs and Wasm modules. [Your first Place](https://hirsel.ai/docs/places/) and [Deploying Hirsel](https://hirsel.ai/docs/deploy/)
 

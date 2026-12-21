@@ -1,6 +1,6 @@
 # First day with Hirsel
 
-Run `hirsel help` to see the commands in your installation. If it lists `hirsel explain index`, run that for the [task map](index.md).
+Run `hirsel help` to see the commands in your installation. If it lists `hirsel explain index`, run that for the [task map](index.md). Read the installed guides offline with `hirsel docs show guide/first-day` and `hirsel docs show guide/cookbook` (or `hirsel explain first-day` and `hirsel explain cookbook` without the bundle).
 
 ## Install
 
@@ -109,11 +109,11 @@ hirsel new notes --place && cd notes
 hirsel dev
 ```
 
-Open the loopback sign-in link that dev prints and add a note. Dev generates the
+Open the loopback sign-in link that `hirsel dev` prints and add a note. `hirsel dev` generates the
 web SDK, rebuilds as you save edits and keeps the last working build serving if
-an edit fails. If dev refuses a schema edit or a query stops returning results,
+an edit fails. If `hirsel dev` refuses a schema edit or a query stops returning results,
 see [Change a table or query](PLACES.md#change-a-table-or-query). Press Ctrl-C in
-the dev terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
+the `hirsel dev` terminal to stop it. To extend the starter, [add a recovered transaction](place-store.md#add-a-recovered-transaction).
 
 ## Deploy a Place
 
@@ -126,11 +126,7 @@ hirsel op inspect @deploy-plan.json
 hirsel op decide @deploy-plan.json --context "$HIRSEL_CONTEXT" --wait
 ```
 
-Review the plan before approving it. Review each later held stage before deciding it.
-
-Read the installed guides offline with `hirsel docs show guide/first-day` and
-`hirsel docs show guide/cookbook`. Without the bundle, use `hirsel explain first-day`
-or `hirsel explain cookbook`.
+Review the plan before approving it, and review each later held stage before deciding it.
 
 ## Publish a library
 

@@ -77,11 +77,11 @@ Zed builds the extension and fetches the pinned Tree-sitter parsers. Open a
 
 ## Semantic merge check
 
-After a merge, an editor can ask the language server what a textual merge can not see. The
+After a merge, an editor can ask the language server what a textual merge cannot see. The
 check runs even when Git merged cleanly. Send the custom request `hirsel/merge` with
 `textDocument` (any file of the merged project), the `base`, `left` and `right` directories
 (relative to the project, or absolute inside the workspace; check them out with
-`git worktree add`) and an optional `apply` Boolean. The open project, including unsaved
+`git worktree add`) and an optional `apply` boolean. The open project, including unsaved
 buffers, is the merged result.
 
 The reply's `report` lists conflicts. Each one names its sites, the binding each side intended

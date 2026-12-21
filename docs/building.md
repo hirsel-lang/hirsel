@@ -66,19 +66,16 @@ installer state in `.install/`. Add the prefix's `bin` directory to PATH.
 The launcher verifies the selected generation against the signed record
 and holds its lease through compiler execution.
 
-The installer's private worker is `hirsel-install` and the public command is
-`hirsel-launcher`. Both are Hirsel programs under
+The installer's private worker (`hirsel-install`) and public launcher
+(`hirsel-launcher`) are Hirsel programs under
 [`tools/distribution/programs/`](../tools/distribution/programs/) that carry the
-signed release reader. The launcher can select a compiler before running one.
-Stage them with a self-hosted compiler from the same checkout, as
-[the SDK distribution guide](../tools/sdk-dist/README.md#standalone-installer-and-launcher)
-describes.
-
-`hirsel-install install` verifies the signed record, installs the
-launcher and probes the staged compiler before activation.
-`hirsel-install uninstall --quiesced` removes an installation it owns.
-See the [CLI contract](spec/cli.md#toolchain-version-and-upgrade) for exits and
-release selection.
+signed release reader. `hirsel-install install` verifies the signed record,
+installs the launcher and probes the staged compiler before activation;
+`hirsel-install uninstall --quiesced` removes an installation it owns. Stage
+them with a self-hosted compiler from the same checkout as described in
+[the SDK distribution guide](../tools/sdk-dist/README.md#standalone-installer-and-launcher),
+and see the [CLI contract](spec/cli.md#toolchain-version-and-upgrade) for exits
+and release selection.
 
 `hirsel --version` prints the toolchain version, compiler identity and registered
 runtime archive identities by target.
@@ -246,14 +243,14 @@ exits with status 2 before writing the executable and names each missing
 parameter in declaration order. Supply grants through `Program.grants` in
 `hirsel.hdata`, or pass `--dir` and `--grant` when no manifest grants are set.
 When assembling with `--recipe`, use a recipe that binds each required grant.
+
 `hirsel run` exits with the guest's status ([PROG-3](spec/programs.md#prog-3-entry)):
 0 for `Ok(())`, `s` for `Error(Exit(status: s))` with `s` from 1 to 100, 1 for any
 other `Error`, 101 for a failure, 102 for a run stop and 103 when the program could
-not start. A `main` that
-returns `Error(e)` writes `e` as Hirsel source after `error: `, with every `Secret[T]` shown as `[secret]`; an
-`Exit` writes nothing ([program entry](spec/programs.md#prog-3-entry)). For every nonzero
-status `run` then adds one stderr line naming the outcome, so
-`Error(Serve(Configuration))` ends the run with `error: Serve(Configuration)` and
+not start. A `main` that returns `Error(e)` writes `e` as Hirsel source after
+`error: `, with every `Secret[T]` shown as `[secret]`; an `Exit` writes nothing.
+For every nonzero status, `run` adds one stderr line naming the outcome, so
+`Error(Serve(Configuration))` ends with `error: Serve(Configuration)` and
 `hirsel: main returned an error, exit status 1`. A directory grant that cannot be
 opened stops the program before `main` with guest status 103 and
 ``not started: directory grant `PATH` (RESOLVED): ERROR``, where the resolved path
@@ -265,17 +262,27 @@ Direct refuses `--cc`, `--emulator`, `--sysroot` and `--debug-lines`.
 
 ## Call compute from a native host
 
-Static libraries require an embedding kit. The standalone Direct compiler
-refuses `--emit staticlib`. With a compatible kit, use
-`hirsel build DIR --product compute --emit staticlib -o OUT` to build
-a [native library](spec/sdk.md#native-compute-library) and C header for the
-host. Use `hirsel sdk swift DIR --product compute -o OUT` to generate an Apple
-package. The compiler needs an installed Compute kit. Hosting the library
-requires no Wasm engine. The product matrix also defines embedded runtime targets
-`aarch64-apple-ios` and `aarch64-apple-ios-sim` (`embed-runtime` only; see
-[Embedding](spec/embed.md#emb-8-refusals) for availability and check the
-[qualification table](spec/sdk.md#native-compute-qualification) before shipping on a
-particular target).
+Ordinary native builds refuse `--emit staticlib`. Under `--product compute`,
+standalone `hirsel` encodes both freestanding Wasm32 modules
+([Wasm compute](spec/cli.md#wasm-compute)) and experimental
+[native compute libraries](spec/sdk.md#native-compute-library) directly, with
+no separate compute kit or Wasm engine:
+
+```sh
+hirsel build DIR --product compute --emit staticlib --target x86_64-unknown-linux-gnu -o OUT
+```
+
+Standalone `hirsel` supports stateless scalar `u64` exports on
+`x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, writing
+`libhirsel_compute.a`, `hirsel_compute.h` and `compute.json` to `OUT`. It
+refuses stateful exports, unsupported expressions and Compute bindings in
+`hirsel sdk ts` and `hirsel sdk swift --product compute`. Without
+`--product compute`, `hirsel sdk swift` builds an embedded Place package when a
+registered Apple toolchain is installed. Check the
+[qualification table](spec/sdk.md#native-compute-qualification) and
+[Embedding](spec/embed.md#emb-8-refusals) (including `aarch64-apple-ios` and
+`aarch64-apple-ios-sim` `embed-runtime` availability) before shipping on a
+target.
 
 ## Record and replay
 
@@ -354,34 +361,9 @@ Additional CLI commands cover package workflows (`add`, `update`, `audit`, `lock
 profiling (`inspect`, `prof`, `explain primer`; [Profiling](spec/profiling.md)), resident builds
 (`serve`, `HIRSEL_NO_RESIDENT`), SDK generation and RPC calls (`sdk ts`, `sdk json`, `sdk hirsel`,
 `sdk swift`, `sdk swift-remote`, `sdk rust-remote`, `sdk ts-protocol`, `sdk rust-protocol`,
-`call`), and platform hosting (`up`, `launcher`, `deploy`, `op decide`,
-`manifest show`; [Launch](spec/launch.md), [CLI](spec/cli.md)).
-
-Run `sudo hirsel up` from a complete installation on a systemd host. Set optional
-[host bounds](launch-settings.md#host-max-places) in `/etc/hirsel/host.hdata`.
-The launcher starts the `platform_main` image embedded in the released executable.
-[Host startup](spec/launch.md#starting-the-host) describes direct launcher use.
-
-`hirsel store inspect DIR` lists collections and exact row counts.
-`hirsel store stats DIR` adds byte charges, journal and pack details, and the
-last complete scrub round when available. Both can read alongside a live writer.
-`hirsel store verify DIR` checks a copy captured from a stopped store.
-`hirsel store verify DIR --release EXE` also checks indexes that the release binds against
-their tables. `hirsel store repair DIR --release EXE` repairs those indexes in place with
-the store stopped. See [Store checks and repair](../core/programs/store/STORE-SPEC.md#156-hirsel-store-inspect-stats-verify-and-repair-store-14-v2127).
-
-`hirsel store backup` seals an offline or live-host backup into `TARGET` using a backup custody
-initialized with `hirsel store custody-init` (under `--custody DIR` or the host's `--state DIR`),
-and prints the backup's `pointer <sequence>:<digest>`. `hirsel store restore` restores a fresh
-child from a sealed backup. `--from BACKUP --custody DIR --target latest --to DEST --plan` prints
-the plan and creates no `DEST` (add `--pointer SEQUENCE:DIGEST` when restoring an older backup or
-after losing the anchor). The same command without `--plan` publishes the fresh child into an
-absent or empty `DEST`. A restore from a Bucket Place profile or a `--context` is approved with
-`hirsel op decide` instead. See [Store backup and restore](../core/programs/store/STORE-SPEC.md#154-hirsel-store-backup-and-hirsel-store-restore).
-
-The WebRTC SFU's `signal.serve_pool` serves rooms over a shared pool of media units
-and sockets. `Pool` names the room order and report channels, the unit byte and
-queue limits, and timing. See [pooled rooms](spec/webrtc.md#rtc-10-pooled-rooms).
+`call`), Store inspection, verification, backup and restore ([Place Store](place-store.md#backup-restore-and-operator-commands)),
+and platform hosting (`up`, `launcher`, `deploy`, `op decide`, `manifest show`;
+[Deploy](DEPLOY.md), [Host bounds](launch-settings.md#host-max-places), [Launch](spec/launch.md), [CLI](spec/cli.md)).
 
 ## Compiler resource limits
 

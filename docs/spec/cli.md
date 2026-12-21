@@ -724,10 +724,11 @@ recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with
 `--recipe HASH` takes its target from the recipe and reports a null source
 profile. Combining it with `--target` or `--release` fails with
 `--recipe supplies its target and takes no profile override`.
-The standalone compiler refuses `--emit staticlib` and `--emit module`; it
-accepts `--emit wasm` only for [Wasm compute](#wasm-compute). See
-[embedding](embed.md#emb-1-output-kinds) and
-[compute libraries](sdk.md#native-compute-library) for other kits.
+For ordinary native builds, the standalone compiler refuses `--emit staticlib`
+and `--emit module`. Under `--product compute`, it accepts `--emit wasm` for
+[Wasm compute](#wasm-compute) and `--emit staticlib` for
+[native compute libraries](sdk.md#native-compute-library). See
+[embedding](embed.md#emb-1-output-kinds) for embedded Place kits.
 
 Direct rejects `--opt-goal` for native build, run, test and cache requests.
 Both `speed` and `size` exit 2 with `--opt-goal VALUE is unavailable with Direct`.
@@ -748,15 +749,19 @@ entry the same [role](#compute-export-roles).
 The package manifest's [`compute`](hdata.md#compute) field declares the
 module's memory, stack and cleanup extents.
 
-The compiler encodes the module itself. It needs no installed compute kit,
-external compiler or linker. A compute build accepts only `--target`,
-`--emit wasm`, `--product`, `-o`, `--entry` and `--package-store`; any other
-option, including `--release`, `--opt-goal`, `--state` and `--json`, exits 2
-with `OPTION is unavailable for compute`. Standalone `hirsel` builds stateless
-call exports only: a package that names a
-[state type](#compute-export-roles) is refused with
-`compute does not support stateful exports`, and `sdk ts` refuses to generate
-Compute bindings.
+The compiler encodes the module itself, with no installed compute kit,
+external compiler or linker. Under `--product compute`, it also encodes
+[native compute libraries](sdk.md#native-compute-library) directly with
+`--emit staticlib --target TRIPLE -o DIR` on `x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`. A compute build accepts only `--target`,
+`--emit` (`wasm` for Wasm32, `staticlib` for native), `--product`, `-o`,
+`--entry` and `--package-store`; any other option, including `--release`,
+`--opt-goal`, `--state` and `--json`, exits 2 with
+`OPTION is unavailable for compute`. Standalone `hirsel` builds stateless
+scalar call exports (immutable `u64` parameters and a `u64` result) only: a
+package that names a [state type](#compute-export-roles) is refused with
+`compute does not support stateful exports`, and both `sdk ts` and
+`sdk swift --product compute` refuse to generate Compute bindings.
 
 ## Compute export roles
 

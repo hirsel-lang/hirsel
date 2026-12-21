@@ -9,9 +9,14 @@ hirsel test --all
 hirsel dev
 ```
 
-Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update in the second. Dev generates browser bindings in `web/dist/sdk/main/`.
+Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update in the second. `hirsel dev` generates browser bindings in `web/dist/sdk/main/`.
 
-`hirsel test` runs the two tests in `tests.hirsel`. `only_the_local_caller_can_write` calls `put_note` in a memory Store transaction to check the write rule. `the_served_place_admits_only_the_local_caller` serves the Place with `runner.fixture.start` through the test-only `place_service` helper using the same `bind` and `register` callbacks that dev wires into `runner.launch_factory` and `runner.serve_installed`, on a memory Store and with a signing key the test makes for itself. It checks that a stranger cannot open an editing session and leaves the notes unchanged, that the local caller's edit reads back through the `notes` query, and that the Place shuts down cleanly. The Place's `Program.grants` in `hirsel.hdata` already include `Telemetry`, `Tasks` and loopback `Net(Listen)`; `tests` repeats them and adds loopback `Net(Connect)` so the test client can connect. The test never reads `.dev-issuer.jwk`.
+`hirsel test --all` runs the two tests in `tests.hirsel`:
+
+- `only_the_local_caller_can_write` calls `put_note` in a memory Store transaction to check the write rule.
+- `the_served_place_admits_only_the_local_caller` starts the Place with `runner.fixture.start` on a memory Store with a fresh test signing key, wiring the same `bind` and `register` callbacks that `hirsel dev` passes to `runner.launch_factory` and `runner.serve_installed` through the test-only `place_service` helper. It checks that a stranger cannot open an editing session or modify notes, that the local caller's edit reads back through the `notes` query, and that the Place shuts down cleanly.
+
+The Place's `Program.grants` in `hirsel.hdata` include `Telemetry`, `Tasks` and loopback `Net(Listen)`. `tests.grants` repeats them and adds loopback `Net(Connect)` so the test client can connect. Neither test reads `.dev-issuer.jwk`.
 
 ## Follow a write into the live view
 
@@ -37,9 +42,9 @@ Read `main.hirsel` in the generated project. `write_note` checks the caller thro
 
 ## Change a table or query
 
-If dev refuses a schema edit after you remove a table, declare the removal in `schema` with `store.former`. It drops that table and its rows. Use `store.renamed` when you want to keep the rows under a new name. For disposable dev data, stop dev and restart with `hirsel dev --fresh` to start with an empty dev-owned Store. You cannot combine it with `--store`.
+If `hirsel dev` refuses a schema edit after you remove a table, declare the removal in `schema` with `store.former`. It drops that table and its rows. Use `store.renamed` when you want to keep the rows under a new name. For disposable dev data, stop `hirsel dev` and restart with `hirsel dev --fresh` to start with an empty dev-owned Store. You cannot combine it with `--store`.
 
-A query's covered tables need named slots. For each name passed to `runner.cover`, register a matching `runner.table_slot` (or `runner.slot` for multi-slot queries) bound to the table and pass the slots to `runner.query`. If a subscription ends before the first result, check the Dev terminal for a missing slot or a schema refusal. Set `hirsel dev --port 8080` if you need a stable loopback address. After saving a compiled edit, `hirsel dev wait .` exits 0 when that edit activates.
+A query's covered tables need named slots. For each name passed to `runner.cover`, register a matching `runner.table_slot` (or `runner.slot` for multi-slot queries) bound to the table and pass the slots to `runner.query`. If a subscription ends before the first result, check the `hirsel dev` terminal for a missing slot or a schema refusal. Set `hirsel dev --port 8080` if you need a stable loopback address. After saving a compiled edit, `hirsel dev wait .` exits 0 when that edit activates.
 
 ## Extend the Place and its Store
 
@@ -55,4 +60,4 @@ Use a Runner trigger for each job. For a reminder, use `triggers.write` to recor
 
 ## Run the Place on a host
 
-Deploy the same application through Platform. Fleet adds placement and movement across enrolled hosts. Generate new client bindings when you build a release. See [Deploy a Place](DEPLOY.md) and [Fleet](spec/fleet.md).
+Deploy the same application to a host with `hirsel deploy`. Fleet adds placement and movement across enrolled hosts. Generate new client bindings when you build a release. See [Deploy a Place](DEPLOY.md) and [Fleet](spec/fleet.md).

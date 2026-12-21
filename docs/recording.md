@@ -117,16 +117,6 @@ before replay starts.
 
 ## What a recording holds
 
-A run with a nonzero `Cores` grant stores its `u32` count as a varint before
-the build digest in the launch snapshot. Flag bit 6 (64) marks the count.
-A zero count uses no extra bytes. The snapshot contains no CPU IDs, shard
-indices, or spin settings.
-
-`cores.available`, `cores.split`, and the debit and refund of a core loan
-emit no frames. `task.spawn_unit_on` uses the same `UNIT_SPAWN` and helper
-streams as `task.spawn_unit`. Replay restores the count and runs helpers on
-the general pool without starting dedicated threads.
-
 A recording holds the values the run receives at the replay point, in the run's order:
 
 - the entry's arguments: the grant snapshot, the argument vector, the root limit and the
@@ -144,6 +134,16 @@ A recording holds the values the run receives at the replay point, in the run's 
 It also holds [observations inside replayed operations](#observations-inside-replayed-operations).
 It holds nothing the run computes: parsing, encoding, digests, charges, steps and the
 results of events are recomputed by the replay from those inputs.
+
+A run with a nonzero `Cores` grant stores its `u32` count as a varint before
+the build digest in the launch snapshot. Flag bit 6 (64) marks the count.
+A zero count uses no extra bytes. The snapshot contains no CPU IDs, shard
+indices, or spin settings.
+
+`cores.available`, `cores.split`, and the debit and refund of a core loan
+emit no frames. `task.spawn_unit_on` uses the same `UNIT_SPAWN` and helper
+streams as `task.spawn_unit`. Replay restores the count and runs helpers on
+the general pool without starting dedicated threads.
 
 The launcher or test runner selects the entry, `main` or one test function.
 [Local scheduler order](#local-scheduler-order) defines the scope of its capture.

@@ -18,7 +18,7 @@ When one table outgrows RAM, switch that collection to `Tiered` residency on `Di
 
 ## Multi-tenant partitioning: Place Classes and `tenants@1`
 
-Instead of provisioning databases by hand, a Hub Place creates and manages child Places programmatically through a `Places` capability bound to a **Place Class** (`docs/spec/launch.md`, `core/core/places.hirsel`).
+Instead of provisioning databases by hand, a Hub Place creates and manages child Places programmatically through a `Places` capability bound to a **Place Class** ([Launch specification](/docs/spec/launch/), `core/core/places.hirsel`).
 
 An operator approves the class once in the Hub's deploy decision: its template recipe, its child grants, and its `app.ClassPolicy` (`children`, `memory`, `retire`, `room`, `fork`, `origin`, `asset_bytes`, `net_allowances`, and `delegation`). The Hub then creates or removes children through ordinary calls:
 

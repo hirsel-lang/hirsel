@@ -8,7 +8,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 - App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`
 - Place: `hirsel new notes --place`. In `notes/`, run `hirsel test --all` and `hirsel dev`, then open the sign-in link. `guide/places`
-- Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
+- Learn the language: `guide/primer` (or `hirsel explain primer` offline) and worked examples in `guide/cookbook`.
 - Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`. Readiness: `guide/status`
 - Working with a coding agent: `guide/with-agents`
 
@@ -18,7 +18,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 - Command flags: `hirsel help run`; the schema with `hirsel help run --json`.
 - Signatures: `hirsel inspect --std --module http --interface --filter response`, `hirsel inspect --core --interface --module list`. In a Place, inspect a dependency by alias with `hirsel inspect store --interface` or `hirsel inspect runner --interface`. `guide/capabilities`, `guide/std-api`
 - Errors: `hirsel check --json` gives rule IDs; `hirsel explain OWN-7` explains one, `hirsel explain --list` lists all, `hirsel fix` applies safe fixes.
-- Packages to add (the registry, not installed docs): `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, then `hirsel add` and `hirsel audit`. `guide/packages`, `spec/cli-tools#finding-libraries`
+- Registry packages: `hirsel search decimal --registry`, `hirsel info hirsel.ai/decimal@1`, then `hirsel add` and `hirsel audit`. `guide/packages`, `spec/cli-tools#finding-libraries`
 
 ## Capabilities, grants and permissions (abilities)
 
@@ -41,7 +41,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 ## Durable workflows and restart-safe work
 
 - Scheduled and retried jobs: Call `triggers.declare_tables` and set `PlaceConfig.triggers`. Use `triggers.write` in the creating transaction. Recurring jobs also need `schedule.declare_tables` and `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-1-lifecycle`
-- External effects: commit the change and an outbox row together. After `store.durable`, a worker sends with a stable key. Delivery is at least once. The receiver deduplicates by that key. Delete the row only after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
+- External effects: commit the state change and an outbox row together, wait for `store.durable`, then send with a stable idempotency key. Delivery is at least once, so the receiver deduplicates by that key and the worker deletes the row only after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
 - Idempotent retried requests: `guide/place-store#add-a-recovered-transaction`
 - Registry packages: `hirsel.ai/effect@1` (durable effects), `hirsel.ai/coordination@1` (outbox, delivery, quotas, reservations), `hirsel.ai/inbox@1` (deduplicated inbound messages). Read one with `hirsel info hirsel.ai/effect@1` before `hirsel add`.
 
@@ -54,7 +54,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 - Hot reload: `hirsel dev` rebuilds on save and keeps the Store. Check the latest edit with `hirsel dev wait`. A failed build leaves the last working version live. `spec/cli#dev-loop`
 - Debugging: failing tests `spec/cli-tools#test-debugging`; record and replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debugger input `guide/debug-bundle`; coverage `guide/coverage`
 - CPU profile: `hirsel prof run . --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot`, `spec/cli-tools#cpu-profiles`
-- Sample memory: `hirsel prof run . --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
+- Memory profile: `hirsel prof run . --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
 
 ## Deploy and publish
 

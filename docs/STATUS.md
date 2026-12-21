@@ -1,6 +1,6 @@
 # Pre-1.0 status
 
-Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cleanly across prereleases with no compatibility shims; Store checks its format word before locking or writing, failing closed on any mismatch instead of corrupting data. Back up every Place and verify restore before upgrading across prereleases. The public package registry at [pkg.hirsel.ai](https://pkg.hirsel.ai) is run by one operator with a witness quorum of 0 and can be wiped between prereleases.
+Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cleanly across prereleases with no compatibility shims. Store checks its format word before locking or writing, failing closed on any mismatch instead of corrupting data. Back up every Place and verify restore before upgrading across prereleases. The public package registry at [pkg.hirsel.ai](https://pkg.hirsel.ai) is run by one operator with a witness quorum of 0 and can be wiped between prereleases.
 
 ## Current readiness
 
@@ -19,4 +19,4 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 - Freeze the Store disk format, Runner wire protocol, and CLI JSON envelope with tested upgrade paths.
 - Complete macOS Apple Silicon qualification for Places alongside Linux x86-64 and ARM64.
 - Qualify multi-host Fleet placement for 1.0 and add independent witnesses to the public package registry.
-- Extend the Wasm32 compute modules that the compiler now emits itself from stateless scalar exports to the full compute export contract.
+- Extend built-in Wasm32 compute builds from stateless scalar exports to the full compute export contract and SDK bindings.

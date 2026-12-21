@@ -18,7 +18,7 @@ hirsel add hirsel.ai/archive@1.0.2
 
 ## Pack a library offline
 
-Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates the `bytesize` directory. Use a scoped name for packaging and publishing. Publishing also requires scope enrollment. Set the minimum toolchain in the package record to the oldest version it supports. Package encoding 7 on `main` (upcoming `v0.6.0`) requires at least `"0.6.0"` for packing and publishing (released `v0.5.2-pre` uses `"0.5.0"`):
+Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates the `bytesize` directory. Packaging and publishing require a scoped name, and publishing also requires scope enrollment. Set `min_hirsel` to the oldest toolchain the package supports; package encoding 7 on `main` (upcoming `v0.6.0-pre`) requires at least `"0.6.0"` for packing and publishing (released `v0.5.2-pre` uses `"0.5.0"`):
 
 ```hdata
 min_hirsel: "0.6.0",
@@ -34,11 +34,9 @@ hirsel inspect ../bytesize.hpkg --interface
 hirsel prepare-closure ../bytesize.hpkg --output ../bytesize.closure --max-bytes 10000000 --max-packages 10
 ```
 
-`hirsel check` validates your source, `hirsel test` runs the manifest's suites under their configured grants and limits, and `hirsel pack` bundles the library and its exact dependency closure from local inputs. Keep the `.hpkg` extension so `hirsel inspect` recognizes the archive; run `hirsel inspect . --interface` to view declarations before packing.
+`hirsel check` validates your source, `hirsel test --all` runs the manifest's suites under their configured grants and limits, and `hirsel pack` bundles the library and its exact dependency closure from local inputs. Keep the `.hpkg` extension so `hirsel inspect` recognizes the archive and prints its public API (run `hirsel inspect . --interface` to preview declarations before packing).
 
-`hirsel inspect ../bytesize.hpkg --interface` prints the archive's public API. `hirsel prepare-closure` verifies the archive, exits `0` quietly, and writes the verified bytes to `../bytesize.closure` (`cmp ../bytesize.hpkg ../bytesize.closure` confirms byte equality). Pass that closure to `compiler.closure` for [guest compilation](/docs/spec/packing/#guest-source).
-
-`--max-bytes` caps the complete transfer size, and `--max-packages` counts the root package plus its dependencies.
+`hirsel prepare-closure` verifies the archive, exits `0` quietly, and writes the verified bytes to `../bytesize.closure` (`cmp ../bytesize.hpkg ../bytesize.closure` confirms byte equality). Pass that closure to `compiler.closure` for [guest compilation](/docs/spec/packing/#guest-source). `--max-bytes` caps the complete transfer size, and `--max-packages` counts the root package plus its dependencies.
 
 To depend on a packed library offline, copy its `.hpkg` into the consumer workspace and run `hirsel add ./bytesize.hpkg`, keeping its scoped name.
 

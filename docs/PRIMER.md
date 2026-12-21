@@ -277,7 +277,7 @@ Fixed-size values and deterministic budgets avoid heap traffic on hot paths:
 
 Files, directories, network, clocks, randomness, standard streams, environment variables,
 secrets, credentials, foreign interfaces, child processes (`Exec`), and tasks are reached
-only through capability parameters (full list in [capabilities](https://github.com/hirsel-lang/hirsel/blob/main/docs/spec/capabilities.md)).
+only through capability parameters (full list in [capabilities](spec/capabilities.md)).
 A function holds exactly the authority it is passed, and no constant holds any. `main`'s
 parameters are granted at launch with `--grant` and `--dir`, or listed in
 [`Program.grants`](spec/hdata.md#program) in `hirsel.hdata`, for example
@@ -300,7 +300,7 @@ mutable memory, charging transferred `List`/`String` bytes to the helper's limit
 `task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` (`T: shareable + cross`) to share immutable
 values between units:
 
-| Crossing type | Behaviour across units |
+| Crossing type | Behavior across units |
 | --- | --- |
 | `Bytes`, `String`, `List[T: plain + cross]` | Copied and charged to the receiving unit |
 | `Shared[Bytes]` / `Shared[T]` (`T: shareable + cross`) | Live zero-copy holder; payload stays charged to its home unit ([replay note](recording.md#replay-of-a-run-with-helpers)) |
