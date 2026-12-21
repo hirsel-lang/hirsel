@@ -901,7 +901,13 @@ pub fn serve(
             json,
             save_exe,
         )),
-        compiler_flags_core.Proceed(_) => None,
+        compiler_flags_core.Proceed(_) => {
+            let plan = compiler_flags_core.offload_plan(commands, request)?
+            if !prepared_run.offload(launcher) {
+                return None
+            }
+            offload_test(d, t, launcher, commands, request, plan)
+        },
     }
 }
 
@@ -949,6 +955,12 @@ fn remote_build(
     )?
     let mut found = take found
     if option.is_none(found) {
+        for g in build.grants {
+            if string.starts_with(g, "Exec=") || string.starts_with(g, "InstalledExec=") {
+                return Error("remote release refuses host policies and foreign code")
+            }
+        }
+        check.remote_program(capture, member, standard)?
         if let Some(
             query,
         ) = compiler_flags_core.release_query(
@@ -1029,9 +1041,10 @@ fn remote_test(
     d: Dir,
     t: Dir,
     launcher: prepared_run.Launcher,
+    commands: List[table.Command],
     request: parse.Request,
     plan: evaluator.remote_test_client_plan.ClientPlan,
-) -> Result[compiler_flags_core.RemoteAction[(Bytes, Option[Partition])], String] waits {
+) -> Result[Bytes, String] waits {
     if plan.failed
         || plan.test_cache != None
         || plan.store != None
@@ -1039,12 +1052,23 @@ fn remote_test(
         return Error("remote test requires a self-contained snapshot")
     }
     let path = option.unwrap_or(clone(request.positional), ".")
-    let (frames, take member, _) = captures(d, t, launcher, path, None, driver_call.Tests(true))?
+    let mut store: Option[String] = None
+    for opt in request.options {
+        if commands[request.command].options[opt.option].names[0] == "--package-store" {
+            store = clone(opt.value)
+        }
+    }
+    let (frames, take member, _) = captures(d, t, launcher, path, store, driver_call.Tests(true))?
     let mut files: List[(String, Bytes)] = []
     let mut at = 0u64
     while at < list.len(frames) {
         let Some((take name, take data, next)) = driver.captured_file(frames, at) else {
             return Error("invalid captured test file")
+        }
+        if name == "hirsel.lock" {
+            for (path, pin) in pkg_git.locked_records(data)? {
+                list.push(mut files, ("@store/\(path)", clone(pin)))
+            }
         }
         list.push(mut files, (take name, take data))
         at = next
@@ -1058,11 +1082,66 @@ fn remote_test(
         options: take options,
         files: take files,
     )
-    Ok(compiler_flags_core
-        .SendRemote((
-        evaluator.remote_test_client_plan.upload(snapshot, driver_call.compiler_pin_bytes())?,
-        None,
-    )))
+    evaluator.remote_test_client_plan.upload(snapshot, driver_call.compiler_pin_bytes())
+}
+
+fn test_output(data: Bytes, payload: Bytes) -> Result[render.Output, String] {
+    let evaluator.remote_test_client_plan.Outcome(
+        status: code,
+        out: take out,
+        err: take errors,
+        ..,
+    ) = evaluator.remote_test_client_plan.terminal(data, std.sha256.hash(payload))
+        ?=> |_| "wrong test result identity"
+    Ok(render.Output(
+        status: code,
+        out: string.from_utf8(take out) ?=> |_| "invalid test output",
+        err: string.from_utf8(take errors) ?=> |_| "invalid test diagnostics",
+    ))
+}
+
+// Run an ordinary `test` on the worker pool. Only a pass is an answer: a member
+// the pool cannot take, a busy pool or a failing run executes here instead.
+fn offload_test(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    plan: evaluator.remote_test_client_plan.ClientPlan,
+) -> Option[render.Output] waits {
+    let Ok(take payload) = remote_test(d, t, launcher, commands, request, plan) else {
+        return None
+    }
+    let scope = compiler_flags_core.remote_digest(b"hirsel.remote.test.v1")
+    let key = compiler_flags_core.remote_digest(payload)
+    let repeatable = !parse.has_option(commands, request, "--grant")
+        && !parse.has_option(commands, request, "--sim")
+    let store = result.unwrap_or(prepared_run.request_store(launcher, None), None)
+    if let Some(
+        cache,
+    ) = view store && repeatable && !parse.has_option(commands, request, "--rerun") {
+        if let Ok(Some((take data, _))) = self_host.cache_lookup(cache, scope, key) {
+            if let Ok(take passed) = test_output(data, payload) {
+                return Some(take passed)
+            }
+        }
+    }
+    let Ok(
+        (0, false, take data, _),
+    ) = prepared_run.remote_call(launcher, "test", "", payload) else {
+        return None
+    }
+    let Ok(take passed) = test_output(data, payload) else {
+        return None
+    }
+    if passed.status != 0 {
+        return None
+    }
+    if let Some(cache) = view store && repeatable {
+        let _ = self_host.cache_store(cache, scope, key, data)
+    }
+    Some(take passed)
 }
 
 fn serve_remote(
@@ -1131,7 +1210,10 @@ fn serve_remote(
         arguments: clone(request.arguments),
     )
     let prepared = if let Some(test) = view plan {
-        remote_test(d, t, launcher, local, test)
+        match remote_test(d, t, launcher, commands, local, test) {
+            Ok(take raw) => Ok(compiler_flags_core.SendRemote((take raw, None))),
+            Error(take why) => Error(take why),
+        }
     } else {
         remote_build(
             d,
@@ -1223,24 +1305,10 @@ fn serve_remote(
             save_exe,
         )
     }
-    let Ok(
-        take result,
-    ) = evaluator.remote_test_client_plan.terminal(data, std.sha256.hash(payload)) else {
-        return compiler_flags_core.blocked_remote_output(role, json, "wrong test result identity")
+    match test_output(data, payload) {
+        Ok(take out) => take out,
+        Error(why) => compiler_flags_core.blocked_remote_output(role, json, why),
     }
-    let evaluator.remote_test_client_plan.Outcome(
-        status: code,
-        out: take out,
-        err: take errors,
-        ..,
-    ) = take result
-    let Ok(take stdout_text) = string.from_utf8(take out) else {
-        return compiler_flags_core.blocked_remote_output(role, json, "invalid test output")
-    }
-    let Ok(take stderr_text) = string.from_utf8(take errors) else {
-        return compiler_flags_core.blocked_remote_output(role, json, "invalid test diagnostics")
-    }
-    render.Output(status: code, out: take stdout_text, err: take stderr_text)
 }
 
 type ComputeImage = Wasm(Bytes) | Staticlib(List[(String, Bytes)])

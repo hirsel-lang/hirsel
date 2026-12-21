@@ -295,7 +295,7 @@ host. The physical generation is
 
 A warm pin uses authenticated local bytes. A cold pin may fetch its exact
 record and host archive, including under `--locked`. A compiler-owned `--offline` or
-`--frozen` (which is `--locked --offline`, [packages §8](packages.md#8-hirsellock)), a manager
+`--frozen` ([packages §8](packages.md#8-hirsellock)), a manager
 command's `--offline`, or `HIRSEL_OFFLINE=1` forbids all transport, including discovery, DNS,
 freshness checks and self-update. An unknown argument boundary also forbids transport.
 An offline miss names the requested release, host and preinstallation command. Manager
@@ -1604,11 +1604,40 @@ compiler selects its shell from checked reach unless the request supplies
 a compatible runtime. `--logical-charge-report FILE` requests charge
 observation for that build. Do not use instrumented images for timings.
 
-An `--offline` or `--frozen` request reads, offers and uploads nothing over the network: its
-transport permission ([packages §8](packages.md#8-hirsellock)) is absent, so an HTTP remote cache
+An `--offline` or `--frozen` request reads, offers and uploads nothing at an HTTP remote cache: its
+transport permission ([packages §8](packages.md#8-hirsellock)) is absent, so that cache
 is skipped for that request as if none were configured, with no connection attempt, no name
 lookup and no endpoint marked down. A `file://` remote cache needs no transport and is used as
-in any other request.
+in any other request. The Depot and worker pool below are separate: `--frozen` may use them and
+`--offline` may not.
+
+### Default offload
+
+When the kit carries a remote client and the user's configuration names a
+worker pool (`hirsel/native-build/client/depot.addr` under `$XDG_CONFIG_HOME`,
+or `~/.config`), `build --release` and `test` use it without a flag:
+
+- `build --release` looks its executable up in the Depot before compiling. On a
+  miss it submits the captured package to the trusted builder, which publishes
+  the result to the Depot.
+- `test` sends the captured member to the pool. Only a pass is reported from
+  there. A repeated request with the same inputs reuses the recorded pass
+  unless it uses `--rerun`, `--grant` or `--sim`.
+
+Everything else runs on this machine, as if no pool were configured: a package
+or option the pool does not support, a busy or unreachable pool, a refusal, and
+a failing test run, whose failure is reported from the local run. Default
+offload therefore never exits 75 and never adds a refusal. `hirsel cache info`
+counts the requests that fell back because the pool did not answer.
+
+The pool must run this compiler: `client/compiler` records its digest, and a
+different digest turns offload off, leaving Depot lookups on. `HIRSEL_REMOTE=0`
+does the same. `HIRSEL_REMOTE=1` turns offload on without a configured
+`client` directory.
+
+`--local` compiles and runs one request on this machine, contacting neither the
+pool nor the Depot. Use it for timings. It cannot be combined with `--remote`.
+`--offline` and `HIRSEL_OFFLINE=1` forbid both as well. `--frozen` allows both.
 
 ### Remote compilation
 
@@ -1619,12 +1648,18 @@ coordinator session, and uploads source only to the worker run the
 coordinator pins for that attempt.
 
 `hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
-grant-free x86-64 Linux executable. The client refuses foreign code, grants,
-explicit worker counts, native instance limits and program arguments.
+x86-64 Linux executable. It may hold `Clock`, `Random`, `Stdin`, `Stdout`,
+`Stderr`, `Args`, `Tasks`, `Dir` and `Net` grants. The client refuses foreign
+code, host policies, other grants, explicit worker counts, native instance
+limits and program arguments, before compiling.
 `--store`, `--metrics` and `--opt-goal` are unavailable remotely.
 The client checks the package locally and sends a batch containing the
 compiler identity and normalized recipe closure to the trusted builder.
 Treat that closure as source code because it contains names and literals.
+
+`hirsel test --remote` sends the captured member with the package store entries
+and Git commit records its lock selects, so `--package-store` and published
+dependencies work as they do locally.
 
 The following describes the builder service protocol for clients with
 a configured Depot. Configure one trusted builder key and supply its bearer

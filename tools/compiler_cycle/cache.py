@@ -307,10 +307,11 @@ def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
         return _read_regular_nofollow(Path(work) / "linux-x86_64", max_bytes=64 << 20)
 
 
-# Every source a staged launcher, Tasks, Exec or profiler shell and the Exec helper are linked from.
+# Every source a staged launcher, Tasks, Exec or profiler shell and the Exec helper are linked from,
+# and the core packages those sources import.
 # A kit's shells are current only for the fingerprint of these trees.
 SHELL_TREES = ("runtime", "compiler/hirsel-runtime-build", "compiler/hirsel-macho-input",
-               "compiler/hirsel-source", "tools/prof")
+               "compiler/hirsel-source", "tools/prof", "core")
 SHELL_INPUTS = "shell.inputs.json"
 
 
@@ -382,7 +383,8 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
     inputs = shell_inputs_fingerprint(root)
     linux_x86 = sys.platform == "linux" and platform.machine() == "x86_64"
     # Read before staging: a stage without --exec-shell removes the staged Exec shell.
-    linked = _linked_shells(dest, inputs) if linux_x86 else None
+    # A fresh `dest` reuses the installed seed kit's shells when that kit recorded the same sources.
+    linked = (_linked_shells(dest, inputs) or _linked_shells(seed.parent, inputs)) if linux_x86 else None
     _stage_from_seed(dest, root=root, seed=seed)
     cli = dest / "hirsel"
     shells = None
@@ -391,6 +393,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
         try:
             stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher,
                          exec_runtime=exec_runtime, prof_shell=prof, seed=cli)
+            atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(_shell_record(inputs, *linked)), mode=0o400)
             shells = linked
         except Refused as exc:
             if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):

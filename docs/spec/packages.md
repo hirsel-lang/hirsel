@@ -1217,7 +1217,8 @@ Three flags set a request's mode, with Cargo's meaning. They combine freely, in 
 | none | allowed | written when the derived lock differs |
 | `--locked` | allowed | must exist and be current; never written |
 | `--offline` | none | written when the derived lock differs |
-| `--frozen`, or `--locked --offline` | none | must exist and be current; never written |
+| `--frozen` | none for packages | must exist and be current; never written |
+| `--locked --offline` | none | must exist and be current; never written |
 
 **`--locked`.** Any of those commands refuses a missing or stale lock and writes nothing. It
 may still fetch pinned content that the store lacks, because a fetch only fills the store with
@@ -1238,8 +1239,10 @@ connection and stays in use ([CLI, portable compilation cache](cli.md#portable-c
 The guarantee holds for one-shot builds and for work performed on the request's behalf by a
 resident compiler, including while that compiler serves ordinary requests.
 
-**`--frozen`.** This is exactly `--locked --offline`, and has no other meaning. A refusal names
-`--frozen` whenever the request is both locked and offline, however it was spelled.
+**`--frozen`.** Packages resolve exactly as under `--locked --offline`. The request may still use
+the configured Depot and worker pool ([CLI, default offload](cli.md#default-offload)), because
+neither changes what the lock selects; only `--offline` and `HIRSEL_OFFLINE=1` forbid them. A
+refusal names `--frozen` whenever the request is both locked and offline, however it was spelled.
 
 ## 9. Diagnostics
 
