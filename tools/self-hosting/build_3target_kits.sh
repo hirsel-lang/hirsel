@@ -18,11 +18,18 @@ mkdir -p target
 "$work/hirsel" build tools/ci/check --frozen -o target/ci-check
 check=$PWD/target/ci-check
 slots=$PWD/tools/self-hosting/prepared_link.hirsel
-# LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
-tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
-sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$inputs/downloads/$tbd" >"$work/sdk.tbd"
-test "$(sha256sum "$work/sdk.tbd" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
-for target in linux-x86_64 linux-arm64 darwin-arm64; do
+# Without the pinned downloads only Linux x86-64 is packaged.
+targets=(linux-x86_64)
+helper_downloads=
+if [[ -d $inputs/downloads ]]; then
+    # LLVM 21 predates the arm64e.x1 platform spelling in the pinned Zig SDK.
+    tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
+    sed -zE 's/,[[:space:]]+arm64e\.x1-mac(os|catalyst)//g' "$inputs/downloads/$tbd" >"$work/sdk.tbd"
+    test "$(sha256sum "$work/sdk.tbd" | cut -d' ' -f1)" = 910a756d049a6a6b5750c7301e1d5a5925aa051ed6718dd44af1e8592500ca91
+    targets+=(linux-arm64 darwin-arm64)
+    helper_downloads=$inputs/downloads
+fi
+for target in "${targets[@]}"; do
     dest=$out/$target
     t=$dest/toolchain
     lib=$work/libhirsel_rt_${target//-/_}.a
@@ -55,7 +62,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then
-        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$inputs/downloads" "$work/helpers"
+        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$helper_downloads" "$work/helpers"
     fi
     helper=$(cd "$work" && ./manifest helper-path "$target")
     install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"
@@ -85,4 +92,7 @@ for target in linux-x86_64 linux-arm64 darwin-arm64; do
     tar -C "$dest" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . |
         gzip -n >"$out/hirsel-$target.tar.gz"
 done
-(cd "$out" && "$work/manifest" write >manifest.json && "$work/manifest" verify)
+# The kit manifest covers the three published kits.
+if [[ ${#targets[@]} == 3 ]]; then
+    (cd "$out" && "$work/manifest" write >manifest.json && "$work/manifest" verify)
+fi

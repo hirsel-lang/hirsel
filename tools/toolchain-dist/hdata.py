@@ -281,7 +281,7 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None):
         if node:
             tools['node'] = node
         script = str(tsc.resolve()) if tsc else ''
-        arguments = [mode, ROOT] if mode == 'darwin' else [mode, script] if script else [mode]
+        arguments = [mode, ROOT] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
         status = driver(image.resolve() if output else compiler(), 'programs', scratch, tools,
                         arguments, mode=mode, tsc=script)
         if status:
@@ -296,7 +296,7 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None):
             if path.is_file():
                 path.chmod(0o500)
                 shutil.move(path, output / path.name)
-        if mode == 'darwin':
+        if mode in ('darwin', 'linux'):
             (run / 'platform_main').chmod(0o500)
             shutil.move(run / 'platform_main', work / 'platform_main')
 

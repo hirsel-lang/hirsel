@@ -5,16 +5,17 @@
     tools/toolchain-dist/build --host aarch64-apple-darwin --output /tmp/dist --runtime-archives DIR [--work DIR]
 
 A bundle build requires RELEASE_TAG. For an unpublished build, set
-RELEASE_TAG=v0.0.0-local. Stamping happens after the cached build, before the
+RELEASE_TAG=v0.0.0-local. Stamping happens after the build, before the
 bundle inventory and digests are recorded. The tag never enters a compiler
-build action. A Linux bundle uses the pinned glibc 2.28 sysroot on Kiln. On an x86_64 release host, Buck cross-builds the
-release std, toolchain packages, `store_retain`, and helpers with the native
-compiler and links C and Rust on Kiln. Bundle assembly runs the x86_64 builder
-compiler over the AArch64 prefix, packing the AArch64 platform, and
-skips the local witness so the foreign target compiler is never executed on the
-build host. Releases use `--local` on a clean runner in the pinned glibc 2.28 image. `--host aarch64-apple-darwin` builds on an Apple Silicon Mac with Cargo
-and packages runtime archives from a Linux bundle (`hdata.py export-runtimes`).
-Keep output and work outside the repository.
+build action. A Linux x86-64 bundle stages this checkout's compiler from the
+seed (`HIRSEL_BIN`), builds its runtime and kit with the zero-Rust kit scripts
+in `tools/self-hosting/`, and assembles the prefix from that kit. Direct builds
+refuse runtimes and outputs outside the checkout, so the Linux work directory
+lies under `target/`. Releases build on a clean runner in the pinned glibc 2.28
+image; `--check-glibc` holds every shipped ELF to that floor.
+`--host aarch64-apple-darwin` builds on an Apple Silicon Mac and packages runtime
+archives from a Linux bundle (`hdata.py export-runtimes`). Keep the output
+outside the repository.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -30,32 +31,17 @@ import subprocess
 import tempfile
 import time
 
+import hdata
 from hdata import host_target, inventory_at, notices, release_product
 
 HOST_INVENTORY = 'hirsel-host.json'
 ROOT = Path(__file__).resolve().parents[2]
-BUCK = ROOT / '.buck2/bin/buck2'
-COMPILER_TARGET = '//:hirsel-native'
 PRODUCT = release_product()
 HOST_TARGET = host_target(PRODUCT['hosts'])
-RUNTIME_TARGET = f"//:desktop-runtime-archives[{HOST_TARGET.split('-')[0]}]"
 
 
 def glibc_floor(target=HOST_TARGET):
     return PRODUCT['hosts'][target]['linux_floor']['glibc']
-
-
-def floor_link_host():
-    """Why this invocation cannot link a floor bundle, or None when it can.
-
-    The x86_64 C toolchain carries no glibc sysroot, so the compiler binds the
-    versions of the glibc where its link runs: a remote worker's, or this host's."""
-    floor = glibc_floor()
-    image = 'run it inside the manylinux_2_28 release image as .github/workflows/release.yml does'
-    host = os.confstr('CS_GNU_LIBC_VERSION') or 'no glibc'
-    if host != f'glibc {floor}':
-        return f'this host has {host}, not the glibc {floor} floor the bundle must link against; {image}'
-    return None
 
 
 def check_glibc(prefix, workers=(), *, target=HOST_TARGET):
@@ -216,29 +202,20 @@ def check_glibc_elfs(elfs, required, *, target=HOST_TARGET):
 
 
 X86_64 = 'x86_64-unknown-linux-gnu'
-BASELINE_QEMU = '//tools/buck2/native-toolchain:qemu'
-BASELINE_SYSROOT = '//tools/buck2/native-toolchain:dist-run-sysroot-amd64'
 
 
 def baseline_cpu(target):
     """The command prefix that runs an x86_64 image as an x86-64-v2 CPU (qemu's
-    Nehalem) on the glibc floor's loader and libraries (PROG-6), or None for a
-    target with no such baseline.
-
-    qemu's -L serves a guest path from the sysroot only when the sysroot has that
-    file and otherwise serves this machine's, so a guest search of /lib for a
-    library the floor keeps in /usr/lib would bind this machine's copy. The
-    library path names the sysroot's own directories, which have no twin here,
-    and keeps the floor loader off this machine's ld.so.cache."""
+    Nehalem, PROG-6) with this machine's qemu user emulator, or None for a
+    target with no such baseline. Dynamic images bind this machine's libraries,
+    whose CPU dispatch follows the emulated CPU; `check_glibc` holds their symbol
+    versions to the floor."""
     if target != X86_64:
         return None
-    built = subprocess.run([str(BUCK), 'build', '--show-full-json-output', BASELINE_QEMU, BASELINE_SYSROOT],
-                           cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
-    paths = json.loads(built.stdout)
-    sysroot = Path(paths['root' + BASELINE_SYSROOT]).resolve()
-    libraries = ':'.join(str(sysroot / directory / 'x86_64-linux-gnu') for directory in ('lib', 'usr/lib'))
-    return [str(Path(paths['root' + BASELINE_QEMU]) / 'qemu-x86_64'), '-cpu', 'Nehalem',
-            '-L', str(sysroot), '-E', f'LD_LIBRARY_PATH={libraries}']
+    qemu = shutil.which('qemu-x86_64') or shutil.which('qemu-x86_64-static')
+    if qemu is None:
+        raise SystemExit('the x86-64-v2 baseline check needs qemu-x86_64 (qemu-user) on PATH')
+    return [qemu, '-cpu', 'Nehalem']
 
 
 def run_on_baseline(cpu, name, command, **options):
@@ -295,17 +272,69 @@ def check_cpu_baseline(elfs, *, target=HOST_TARGET):
     print(f'dist: x86-64-v2 baseline passed for {len(executables)} executables', flush=True)
 
 
-def build_targets(options, *targets):
-    done = subprocess.run([str(BUCK), 'build', *options, *targets, '--show-json-output'],
-                          cwd=ROOT, stdout=subprocess.PIPE, text=True, check=True)
-    outputs = json.loads(done.stdout)
-    return [ROOT / outputs['root' + target] for target in targets]
+def linux_kit(work):
+    """Stage this checkout's compiler from the seed and build its runtime and
+    Linux x86-64 kit with the zero-Rust kit scripts. Return the kit."""
+    from tools.compiler_cycle.cache import find_hirsel_seed, stage_shell_kit
+    stage, lists, install = work / 'stage', work / 'lists', work / 'install'
+    stage_shell_kit(stage, seed=find_hirsel_seed())
+    scripts = ROOT / 'tools/self-hosting'
+    subprocess.run(['bash', scripts / 'bootstrap_zero_rust.sh', stage, lists], cwd=ROOT, check=True)
+    install.mkdir()
+    subprocess.run(['bash', scripts / 'build_3target_kits.sh', stage, install, lists], cwd=ROOT, check=True)
+    return install / 'kits/linux-x86_64'
 
 
-def build(output, options, *, linux_only=False):
-    label = '//:hirsel-toolchain-linux-dist' if linux_only else '//:hirsel-toolchain-dist'
-    bundle, = build_targets(options, label)
-    shutil.copytree(bundle, output, dirs_exist_ok=True)
+def build(output):
+    """Assemble a Linux x86-64 prefix from the kit built from this checkout: the
+    kit's compiler installs the core product over it, registers the kit's Exec
+    helper, packs the role packages and builds the product helpers and the pinned
+    source reader. Direct builds refuse runtimes and outputs outside the
+    checkout, temporaries included, so the kit work lies under `target/`."""
+    (ROOT / 'target').mkdir(exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix='toolchain-dist-', dir=ROOT / 'target'))
+    temporary = work / 'tmp'
+    temporary.mkdir()
+    os.environ['TMPDIR'] = str(temporary)
+    tempfile.tempdir = None
+    assemble(output, work)
+    shutil.rmtree(work)
+
+
+def assemble(output, work):
+    kit = linux_kit(work)
+    scratch = work / 'install-scratch'
+    scratch.mkdir()
+    shutil.copytree(kit, output, symlinks=True)
+    for path in (output, *output.rglob('*')):
+        if not path.is_symlink():
+            path.chmod(path.stat().st_mode | 0o200)
+    env = dict(os.environ, SOURCE_DATE_EPOCH='0', TMPDIR=str(scratch),
+               XDG_CACHE_HOME=str(scratch / 'cache'), XDG_STATE_HOME=str(scratch / 'state'))
+    compiler = output / 'hirsel'
+    # The compiler refuses a product output outside its working directory.
+    subprocess.run([compiler, 'core-product', '--install', output.name], cwd=output.parent, env=env,
+                   stdout=subprocess.DEVNULL, check=True)
+    helper, = (output / 'runtime' / X86_64).glob('*/hirsel-exec-helper')
+    registration_path = output / 'hirsel-core-toolchain.json'
+    registration = json.loads(registration_path.read_text())
+    registration['exec_helpers'] = {X86_64: helper.relative_to(output).as_posix()}
+    registration_path.write_text(json.dumps(registration, separators=(',', ':')))
+    hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
+    hdata.programs(compiler, scratch, 'linux', output=output / 'libexec/hirsel')
+    # Register the source reader. Neither tool holds Compiler. Direct writes
+    # only inside the checkout, so both build into the scratch directory.
+    built = scratch / 'hirsel-read-source'
+    binder = scratch / 'hirsel-pin-source'
+    standalone = shutil.copytree(ROOT / 'compiler' / binder.name, scratch / 'binder')
+    for package, program in ((ROOT / 'compiler' / built.name, built), (standalone, binder)):
+        subprocess.run([compiler, 'build', os.path.relpath(package, ROOT), '--no-debug-bundle',
+                        '-o', os.path.relpath(program, ROOT)],
+                       cwd=ROOT, env=env, stdout=subprocess.DEVNULL, check=True)
+    reader = output / 'libexec/hirsel' / built.name
+    shutil.copy2(built, reader)
+    with reader.open('rb') as source, reader.with_suffix(f'.{X86_64}.pin').open('wb') as pin:
+        subprocess.run([binder, str(reader.stat().st_size)], stdin=source, stdout=pin, env=env, check=True)
 
 
 def sha256(path):
@@ -508,18 +537,6 @@ def accept_fresh(passed, prefix, targets):
     print('dist: fresh-root acceptance passed', flush=True)
 
 
-def builder_compiler(options):
-    """The x86_64 builder compiler a cross bundle's AArch64 std was prebuilt with
-    (toolchain_dist.bzl `_arm_cross_dep`): the build host runs it over the
-    foreign prefix and never executes the target binary. A Linux compiler's
-    identity names its source closure and the bundle every Linux host shares, so
-    the builder and the installed compiler share that identity."""
-    # `options` opens with the target platform main chose for the bundle.
-    builder = ['--target-platforms', '//tools/buck2:dist-floor-' + HOST_TARGET.split('-')[0], *options[2:]]
-    (compiler,) = build_targets(builder, COMPILER_TARGET)
-    return compiler
-
-
 def produce_docs_sidecar(output, release_tag, commit, *, producer, signing_key=None,
                          trust_root=None, trust_keys=None):
     """Build the offline docs sidecar (`share/hirsel/docs/manifest.v1`) after compiler stamping."""
@@ -586,13 +603,10 @@ def stamp(images, compiler, tag, *, darwin):
         copy.replace(compiler)
 
 
-def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGET, builder=None,
+def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGET,
              linux_only=False, docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
-    """Stamp the prefix and complete its record. A cross bundle (`target` other
-    than the host) passes `builder`, the host compiler that produces its docs; a
-    native bundle runs its own stamped compiler."""
-    if (target != HOST_TARGET and darwin_llvm is None) != (builder is not None):
-        raise ValueError(f'a {target} bundle on {HOST_TARGET} needs the builder compiler exactly when it is foreign')
+    """Stamp the prefix and complete its record. The stamped compiler produces
+    its own docs."""
     def command(*args):
         return subprocess.check_output(args, cwd=ROOT, text=True).strip()
     commit = command('git', 'rev-parse', 'HEAD')
@@ -603,10 +617,9 @@ def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGE
         # Package resolution checks the installed version against the compiler stamp.
         # Complete the record after the compiler produces the packs and optional docs.
         build_record.write_text(json.dumps({'version': version}, indent=2) + '\n')
-        producer = builder or output / 'hirsel'
         docs_manifest = produce_docs_sidecar(
             output, release_tag, commit,
-            producer=producer,
+            producer=output / 'hirsel',
             signing_key=docs_signing_key,
             trust_root=docs_trust_root,
             trust_keys=docs_trust_keys,
@@ -651,17 +664,11 @@ def main():
     parser.add_argument('--check-worker', type=Path, metavar='WORKER', action='append', default=[],
                         help='also check a worker against the Linux glibc floor (repeatable)')
     parser.add_argument('--host', choices=[darwin_host.TARGET],
-                        help='build or check natively on this host instead of with Buck2 on Linux')
+                        help='build or check natively on this host instead of the Linux x86-64 kit')
     parser.add_argument('--runtime-archives', type=Path, metavar='DIR',
                         help='for a Darwin build, use archives exported on Linux with hdata.py export-runtimes')
     parser.add_argument('--work', type=Path)
-    parser.add_argument('--local', action='store_true', help='build locally without the remote action cache')
-    parser.add_argument('--linux-only', action='store_true', help='assemble only Linux targets for a release')
-    parser.add_argument('--linux-target', choices=[target for target, row in PRODUCT['hosts'].items()
-                                                   if row['platform'].startswith('Linux-')],
-                        help='Linux archive host triple (default: native host)')
-    parser.add_argument('--num-threads', type=int, help='Buck2 execution threads')
-    parser.add_argument('--buck-report', type=Path, help='write the Buck2 report for a Linux bundle')
+    parser.add_argument('--linux-only', action='store_true', help='check only Linux targets for a release')
     parser.add_argument('--docs-signing-key', type=Path,
                         help='Ed25519 PKCS#8 DER key to sign share/hirsel/docs/manifest.v1 (or HIRSEL_DOCS_SIGNING_KEY)')
     parser.add_argument('--docs-trust-root', type=Path, help='override release-trust root.pub for docs signing')
@@ -683,21 +690,14 @@ def main():
         docs_trust_root=docs_trust_root.resolve() if docs_trust_root else None,
         docs_trust_keys=docs_trust_keys.resolve() if docs_trust_keys else None,
     )
-    target = args.linux_target or HOST_TARGET
-    if args.linux_target and args.local and target != HOST_TARGET:
-        parser.error('--local requires the native Linux host')
-    if args.buck_report is not None and (args.output is None or args.host):
-        parser.error('--buck-report requires a Linux --output bundle')
+    target = HOST_TARGET
     if args.runtime_archives is not None and (args.host is None or args.output is None):
         parser.error('--runtime-archives requires --host and --output')
     release_tag = os.environ.get('RELEASE_TAG', '').strip()
     if args.output is not None and not release_tag.removeprefix('v').strip():
         parser.error('set RELEASE_TAG to the release tag or an explicit unpublished tag such as v0.0.0-local')
-    if args.output is not None:
-        if args.local and args.host is None and (refusal := floor_link_host()):
-            parser.error(refusal)
     if args.host is not None:
-        if args.local or args.linux_target or args.linux_only or args.num_threads or args.check_glibc:
+        if args.linux_only or args.check_glibc:
             parser.error('--host takes --output with --runtime-archives, or --check-fresh, and optionally --work')
         def accept(passed, prefix):
             accept_fresh(passed, prefix, {darwin_host.TARGET})
@@ -722,37 +722,23 @@ def main():
         darwin_host.check(output, images, FRESH_SEQUENCE, accept, relocation_witness)
         return
     if args.check_glibc is not None or args.check_fresh is not None:
-        if args.check_fresh is not None and target != HOST_TARGET:
-            parser.error('run the fresh-machine check on the target architecture')
         prefix = (args.check_glibc or args.check_fresh).resolve()
         elfs = check_glibc(prefix, args.check_worker, target=target)
         check_cpu_baseline(elfs, target=target)
         if args.check_fresh is not None:
             fresh_witness(prefix, linux_only=args.linux_only)
         return
+    if target != X86_64:
+        parser.error(f'a Linux bundle builds on {X86_64}, not {target}')
     output = args.output.resolve()
     if output.exists():
         parser.error('output already exists; use a fresh directory')
     if output.is_relative_to(ROOT):
         parser.error('output must be outside the checkout')
     work = args.work.resolve() if args.work else output.with_name(output.name + '-work')
-    prepare = ['python3', 'tools/buck2/prepare.py']
-    platform = 'dist' if args.local else 'dist-floor-' + target.split('-')[0]
-    options = ['--target-platforms', '//tools/buck2:' + platform]
-    if args.local:
-        prepare.append('--local')
-        options.append('--no-remote-cache')
-    if args.num_threads is not None:
-        options.extend(['--num-threads', str(args.num_threads)])
-    if args.buck_report is not None:
-        options.extend(['--build-report', str(args.buck_report.resolve())])
-    subprocess.run(prepare, cwd=ROOT, check=True)
-    # The receiver binds the same release core as the compiler stamped by manifest().
-    options.extend(['-c', 'hirsel.dist_version=' + release_tag.removeprefix('v').split('-')[0].split('+')[0]])
     images = release_images(work)
-    build(output, options, linux_only=args.linux_only)
-    builder = builder_compiler(options) if target != HOST_TARGET else None
-    manifest(output, release_tag, images=images, target=target, builder=builder,
+    build(output)
+    manifest(output, release_tag, images=images, target=target,
              linux_only=args.linux_only, **docs_opts)
     witness(output, target)
 

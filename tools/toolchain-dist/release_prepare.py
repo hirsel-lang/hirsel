@@ -1,7 +1,6 @@
 """Build and qualify exact release candidates in retained Linux worktrees."""
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
-import json
 import os
 from pathlib import Path
 import shutil
@@ -16,9 +15,10 @@ from release_queue import read_json, remember, sync_directory, sync_files, write
 from release_record import check, decode, encode
 
 DIST = Path("tools/toolchain-dist")
-TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
-X86, ARM = TARGETS
-BUCK = "./.buck2/bin/buck2"
+# Linux ARM64 follows once its kit assembles without Buck.
+TARGETS = ("x86_64-unknown-linux-gnu",)
+X86, = TARGETS
+STRIP = "/usr/bin/llvm-strip"
 MEMORY_FLOOR = 25 * 10**9
 
 
@@ -68,48 +68,29 @@ def gates(directory, request, checkout):
     return result
 
 
-def diagnose(checkout, report, invoke):
-    if not report:
-        return
-    actions = verify("failed-actions", report=report)
-    if not actions:
-        return
-    sources = invoke(".buck2/bin/buck2", "uquery", actions["query"], "--json", stdout=subprocess.PIPE, text=True)
-    tracked = subprocess.check_output(["git", "-C", checkout, "ls-tree", "-rtz", "--name-only", "HEAD"], text=True)
-    inputs = verify("failure-inputs", sources=list(json.loads(sources.stdout)), tracked=tracked.split("\0")[:-1])
-    if inputs:
-        return actions["owners"], actions["error"], inputs
-
-
 def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, archive_cache=None,
                docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
-    arch = target.split('-')[0]
     environment = dict(os.environ, RELEASE_TAG=tag)
     work.mkdir(parents=True)
     prefix = work / 'prefix'
-    if target == ARM:
-        sysroot = invoke(BUCK, 'build', '--show-full-json-output',
-                         '//tools/buck2/native-toolchain:dist-run-sysroot-arm64',
-                         stdout=subprocess.PIPE, text=True)
-        path, = json.loads(sysroot.stdout).values()
-        environment['QEMU_LD_PREFIX'] = str((checkout / path).resolve())
-        environment['QEMU_SET_ENV'] = f'LD_LIBRARY_PATH={environment["QEMU_LD_PREFIX"]}/usr/lib/aarch64-linux-gnu'
     plan = verify("linux-plan", target=target, tag=tag, work=str(work), release=str(release), rolling=rolling,
                   cache=str(archive_cache) if archive_cache else None,
                   key=str(docs_signing_key) if docs_signing_key else environment.get("HIRSEL_DOCS_SIGNING_KEY") or None,
                   root=str(docs_trust_root) if docs_trust_root else environment.get("HIRSEL_DOCS_TRUST_ROOT") or None,
                   keys=str(docs_trust_keys) if docs_trust_keys else environment.get("HIRSEL_DOCS_TRUST_KEYS") or None)
     invoke(*plan["assemble"], env=environment)
-    built = invoke(BUCK, "build", "--target-platforms", f"//tools/buck2:dist-floor-{arch}",
-                   "--show-full-json-output", "--build-report", work / "helpers-buck.json",
-                   *(row[0] for row in plan["helpers"]), stdout=subprocess.PIPE, text=True)
-    outputs = json.loads(built.stdout)
-    for label, destination, worker in plan["helpers"]:
+    # The candidate compiler stages each distribution program inside the checkout.
+    staged = checkout / "target" / f"distribution-{target}"
+    shutil.rmtree(staged, ignore_errors=True)
+    for name, destination, worker in plan["helpers"]:
+        invoke(prefix / "hirsel", "self-host", "stage", "--distribution", name,
+               "--out", staged.relative_to(checkout), env=environment)
         asset = Path(destination)
-        shutil.copyfile(checkout / outputs["root" + label], asset)
+        shutil.copyfile(staged / name, asset)
         asset.chmod(0o755)
         if worker:
-            invoke(checkout / "tools/buck2/toolchains/llvm-files/bin/llvm-strip", asset)
+            invoke(STRIP, asset)
+    shutil.rmtree(staged)
     invoke(*plan["check"])
     invoke(*plan["pack"], env=environment)
     if plan["signer"]:
@@ -163,30 +144,15 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
         return read_json(finished / "build.json")
     start = time.monotonic()
     run = partial(run_in, checkout)
-    if target == ARM:
-        # The ARM sysroot is needed before the distribution build starts.
-        run(sys.executable, "tools/buck2/prepare.py")
     with TemporaryDirectory(prefix=f".{target}-", dir=directory) as raw:
         scratch = Path(raw)
         destination = scratch / target
         assets = destination / "assets"
         assets.mkdir(parents=True)
         work = destination / "build"
-        try:
-            build_host(checkout, target, request["tag"], work, assets,
-                       invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,
-                       docs_signing_key=docs_signing_key)
-        except subprocess.CalledProcessError:
-            if request["kind"] == "canary":
-                try:
-                    for name in ("bundle-buck.json", "helpers-buck.json"):
-                        if failure := diagnose(checkout, read_json(work / name), run):
-                            _, message, inputs = failure
-                            remember(directory / f"failure-{target}.json", checkout, request["commit"], name, message, inputs)
-                            break
-                except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-                    print(f"cut: cannot fingerprint {target} build failure: {error}", file=sys.stderr)
-            raise
+        build_host(checkout, target, request["tag"], work, assets,
+                   invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,
+                   docs_signing_key=docs_signing_key)
         result = dict(seconds=round(time.monotonic() - start, 3),
                       assets=query("build-assets", directory=assets))
         write_json(destination / "build.json", result)
@@ -257,20 +223,10 @@ def build_candidate(queue, directory, request, *, docs_signing_key=None):
         shutil.rmtree(directory / name, ignore_errors=True)
     source = request["commit"]
     x86 = checkout_at(queue, "checkout-x86-64", source)
-    arm = checkout_at(queue, "checkout-arm64", source)
     started = time.monotonic()
     proven = gates(directory, request, x86)
     cache = queue.directory / "archives"
-    if (directory / X86).is_dir():
-        # A resumed generation may have retained outputs while its checkout
-        # moved on. The sealer still needs projections for this exact source.
-        run_in(x86, sys.executable, "tools/buck2/prepare.py")
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        x86_build = pool.submit(build_one, directory, request, x86, X86, cache,
-                                docs_signing_key=docs_signing_key)
-        arm_build = pool.submit(build_one, directory, request, arm, ARM, cache,
-                                docs_signing_key=docs_signing_key)
-        builds = {X86: x86_build.result(), ARM: arm_build.result()}
+    builds = {X86: build_one(directory, request, x86, X86, cache, docs_signing_key=docs_signing_key)}
     ready = seal(directory, request, x86, {"gates": proven, "builds": builds})
     ready["attempt_seconds"] = round(time.monotonic() - started, 3)
     return ready

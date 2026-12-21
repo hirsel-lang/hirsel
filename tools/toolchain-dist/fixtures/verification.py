@@ -188,9 +188,13 @@ def canary(op, args):
     barrier = Barrier(len(release_prepare.TARGETS), timeout=5)
 
     def invoke(*command, **kwargs):
+        from contextlib import chdir
         compiler = kwargs.get('env', {}).get('HIRSEL')
         trace(*command, *([compiler] if compiler else []), path='commands')
-        return fixture_command('canary', command, settings=settings)
+        # A staged distribution program lands relative to the checkout.
+        checkout = root if op == 'host' else api['CHECKOUT']
+        with chdir(checkout if 'self-host' in map(str, command) else root):
+            return fixture_command('canary', command, settings=settings)
 
     def smoke(checkout, target, tag, work, release, candidate, digest, invoke):
         trace(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
@@ -414,8 +418,7 @@ def kit(op, args):
 
 def build_api():
     from unittest.mock import patch
-    hosts = {'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'},
-             'aarch64-unknown-linux-gnu': {'platform': 'Linux-aarch64'}}
+    hosts = {'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'}}
     with (patch.object(hdata, 'release_product', return_value={'hosts': hosts}),
           patch.object(hdata, 'host_target', return_value=next(iter(hosts)))):
         return runpy.run_path(str(DIST / 'build'))['main'].__globals__
@@ -448,7 +451,6 @@ def build(op, args):
 
     api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: 'a' * 40 if argv[1] == 'rev-parse' else ''),
                build=lambda out, *a, **kw: shutil.copytree('input', out),
-               builder_compiler=lambda _: trace('builder') or root / 'host-hirsel',
                release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
                relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)
     if op == 'witness':
