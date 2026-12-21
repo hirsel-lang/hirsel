@@ -1,0 +1,368 @@
+pub fn validates_rename(
+    p: Provider,
+    root_path: String,
+    sites: List[facts.SiteFact],
+    new_name: String,
+) -> bool {
+    if list.is_empty(sites)
+        || !facts.is_valid_identifier(new_name)
+        || option.is_some(incomplete_member(p, root_path))
+        || has_generated_in_sites(p, root_path, sites) {
+        return false
+    }
+    let mut by_path: Map[String, List[(u64, u64)]] = map.new()
+    for s in sites {
+        let mut bucket = match map.remove(mut by_path, s.path) {
+            Some(take b) => b,
+            None => list.new(),
+        }
+        list.push(mut bucket, (s.selection_start, s.selection_end))
+        map.insert(mut by_path, clone(s.path), take bucket)
+    }
+    let mut pages: Map[String, Bytes] = map.new()
+    for (path, spans) in by_path {
+        let Some((dir, inner)) = abs_to_member_rel(p, root_path, path) else {
+            return false
+        }
+        let Some(raw) = checked_file(p, root_path, path) else {
+            return false
+        }
+        let mut ordered = clone(spans)
+        list.sort_stable(
+            mut ordered,
+            scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+                if a.0 < b.0 {
+                    Less
+                } else if a.0 > b.0 {
+                    Greater
+                } else {
+                    Equal
+                }
+            },
+        )
+        let mut updated: Bytes = list.with_capacity(list.len(raw))
+        let mut at = 0u64
+        for (start, end) in ordered {
+            if start < at || start >= end || end > list.len(raw) {
+                return false
+            }
+            list.append(mut updated, list.slice(raw, at, start))
+            list.append(mut updated, string.as_bytes(new_name))
+            at = end
+        }
+        list.append(mut updated, list.slice(raw, at, list.len(raw)))
+        map.insert(mut pages, "\(dir)/\(inner)", take updated)
+    }
+    option.is_some(check_overlay(p, pages, same_bindings))
+}
+
+fn same_bindings(before: CachedMember, after: CachedMember) -> bool {
+    let Some(mb) = view before.module else {
+        return false
+    }
+    let Some(ma) = view after.module else {
+        return false
+    }
+    let Some(cb) = view before.checked else {
+        return false
+    }
+    let Some(ca) = view after.checked else {
+        return false
+    }
+    if after.emits != before.emits {
+        return false
+    }
+    let rb = view before.result.diagnostics.rows
+    let ra = view after.result.diagnostics.rows
+    if list.len(ra) != list.len(rb) {
+        return false
+    }
+    for k in 0u64 .. list.len(ra) {
+        if ra[k].rule != rb[k].rule || ra[k].message != rb[k].message {
+            return false
+        }
+    }
+    if list.len(ma.functions) != list.len(mb.functions)
+        || list.len(ma.constants) != list.len(mb.constants)
+        || list.len(ma.records) != list.len(mb.records)
+        || list.len(ma.sums) != list.len(mb.sums)
+        || list.len(ma.aliases) != list.len(mb.aliases) {
+        return false
+    }
+    if ca.kind != cb.kind
+        || ca.target != cb.target
+        || ca.binds != cb.binds
+        || ca.pat_kind != cb.pat_kind
+        || ca.pat_target != cb.pat_target {
+        return false
+    }
+    true
+}
+
+pub type TrialWork {
+    members: List[String],
+    parsed: u64,
+    reused: u64,
+    checks: u64,
+    hits: u64,
+    removed: u64,
+}
+
+// Source-only edits cannot change package membership. Each member's source
+// list includes the transitive units it consumed in the pinned revision.
+pub fn check_overlay(
+    p: Provider,
+    pages: Map[String, Bytes],
+    accept: scoped fn(CachedMember, CachedMember) -> bool,
+) -> Option[TrialWork] {
+    let Some(inputs) = view p.inputs else {
+        return None
+    }
+    if map.is_empty(pages) || list.len(p.cached) != list.len(p.workspace.members) {
+        return None
+    }
+    let mut work = TrialWork(members: [], parsed: 0, reused: 0, checks: 0, hits: 0, removed: 0)
+    let mut seen: Map[String, bool] = map.new()
+    for before in p.cached {
+        let Complete = view before.result.coverage else {
+            return None
+        }
+        if before.result.diagnostics.dropped != 0 || option.is_none(view before.module) {
+            return None
+        }
+        let mut affected = false
+        for unit in before.result.sources {
+            if map.contains(pages, unit.path) {
+                if !string.ends_with(unit.path, ".hirsel")
+                    || string.starts_with(unit.path, "std@1/")
+                    || string.starts_with(unit.path, "published@") {
+                    return None
+                }
+                affected = true
+            }
+        }
+        if !affected {
+            continue
+        }
+        let dir = view before.directory
+        let capture_dir = if inputs.single {
+            "."
+        } else {
+            clone(dir)
+        }
+        let Ok(
+            (take cap, take input),
+        ) = capture_member(
+            p,
+            p.workspace,
+            dir,
+            capture_dir,
+            inputs.single,
+            inputs.root,
+            inputs.lock,
+            inputs.metas,
+            pages,
+        ) else {
+            return None
+        }
+        let prior = map.get(p.sources, dir)?
+        let mut reads = hcompiler.check.source_reads(true)
+        let Ok(
+            take parsed,
+        ) = parse_member(
+            prior,
+            mut reads,
+            dir,
+            inputs.single,
+            p.workspace.include_tests,
+            take input,
+        ) else {
+            return None
+        }
+        let read = hcompiler.check.read_work(reads)
+        work.parsed += read.parsed
+        work.reused += read.replayed
+        let mut session = clone(map.get(p.sessions, dir)?)
+        let inspected = inspect_member(mut session, parsed)
+        let after = finish_member(
+            mut session,
+            mut work.checks,
+            mut work.hits,
+            dir,
+            capture_dir,
+            inputs.single,
+            cap,
+            take parsed,
+            take inspected,
+        )
+        if after.result.diagnostics.dropped != 0
+            || option.is_none(view after.checked)
+            || !accept(before, after) {
+            return None
+        }
+        for unit in after.result.sources {
+            if let Some(expected) = map.get(pages, unit.path) {
+                if expected != unit.text {
+                    return None
+                }
+                map.insert(mut seen, clone(unit.path), true)
+            }
+        }
+        let old = list.len(before.result.diagnostics.rows)
+        let now = list.len(after.result.diagnostics.rows)
+        if now > old {
+            return None
+        }
+        work.removed += old - now
+        list.push(mut work.members, clone(dir))
+    }
+    if map.len(seen) != map.len(pages) {
+        return None
+    }
+    Some(take work)
+}
+
+fn moved_offset(path: String, at: u64, edits: List[evaluator.request_fix.FixEdit]) -> u64 {
+    let mut offset = at
+    for e in edits {
+        if e.module == path && int.widen(e.end) <= at {
+            offset = offset - int.widen(e.end - e.start) + string.byte_len(e.text)
+        }
+    }
+    offset
+}
+
+fn no_new_errors(
+    before: CachedMember,
+    after: CachedMember,
+    root: String,
+    edits: List[evaluator.request_fix.FixEdit],
+) -> bool {
+    let old = view before.result
+    let now = view after.result
+    let mut used: Map[u64, bool] = map.new()
+    for i in 0u64 .. list.len(now.diagnostics.rows) {
+        if i >= list.len(now.facts) {
+            return false
+        }
+        let Some(site) = view now.facts[i].primary else {
+            return false
+        }
+        let path = resolve_abs_origin(root, before.directory, before.is_single_root, site.path)
+        let mut matched = false
+        for j in 0u64 .. list.len(old.diagnostics.rows) {
+            if j >= list.len(old.facts) || map.contains(used, j) {
+                continue
+            }
+            let Some(prior) = view old.facts[j].primary else {
+                continue
+            }
+            if prior.path == site.path
+                && old.diagnostics.rows[j].rule == now.diagnostics.rows[i].rule
+                && old.diagnostics.rows[j].message == now.diagnostics.rows[i].message
+                && moved_offset(path, prior.start, edits) == site.start
+                && moved_offset(path, prior.end, edits) == site.end {
+                map.insert(mut used, j, true)
+                matched = true
+                break
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+pub fn validates_fixes(
+    p: Provider,
+    root: String,
+    plan: evaluator.request_fix.Batch,
+    sources: Map[String, Bytes],
+) -> bool {
+    let mut pages: Map[String, Bytes] = map.new()
+    for path in plan.paths {
+        let Some((dir, inner)) = abs_to_member_rel(p, root, path) else {
+            return false
+        }
+        let Some(raw) = map.get(sources, path) else {
+            return false
+        }
+        let Some(original) = checked_file(p, root, path) else {
+            return false
+        }
+        if raw != original {
+            return false
+        }
+        let Some(edits) = map.get(plan.files, path) else {
+            return false
+        }
+        map.insert(mut pages, "\(dir)/\(inner)", evaluator.request_fix.splice_file(raw, edits))
+    }
+    let Some(
+        work,
+    ) = check_overlay(
+        p,
+        pages,
+        scoped fn(before: CachedMember, after: CachedMember) -> bool {
+            no_new_errors(before, after, root, plan.edits)
+        },
+    ) else {
+        return false
+    }
+    work.removed > 0
+}
+
+fn verifies_typo(
+    p: Provider,
+    root: String,
+    path: String,
+    owner: String,
+    raw: Bytes,
+    start: u64,
+    end: u64,
+    written: String,
+    candidate: String,
+) -> bool {
+    let Some((dir, inner)) = abs_to_member_rel(p, root, path) else {
+        return false
+    }
+    let edit = evaluator.request_fix.FixEdit(
+        module: clone(path),
+        start: int.narrow(start),
+        end: int.narrow(end),
+        old: clone(written),
+        text: clone(candidate),
+    )
+    let edits: List[evaluator.request_fix.FixEdit] = [take edit]
+    let mut pages: Map[String, Bytes] = map.new()
+    map.insert(mut pages, "\(dir)/\(inner)", evaluator.request_fix.splice_file(raw, edits))
+    let Some(
+        work,
+    ) = check_overlay(
+        p,
+        pages,
+        scoped fn(before: CachedMember, after: CachedMember) -> bool {
+            if !no_new_errors(before, after, root, edits) {
+                return false
+            }
+            if after.directory != owner {
+                return true
+            }
+            for fact in after.result.facts {
+                let Some(site) = view fact.primary else {
+                    return false
+                }
+                if after.is_single_root
+                    || string.starts_with(site.path, "\(owner)/")
+                    || resolve_abs_origin(root, owner, after.is_single_root, site.path) == path {
+                    return false
+                }
+            }
+            true
+        },
+    ) else {
+        return false
+    }
+    work.removed > 0
+}

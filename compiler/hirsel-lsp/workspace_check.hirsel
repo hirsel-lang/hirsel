@@ -247,6 +247,7 @@ fn capture_member(
     root_manifest_bytes: Bytes,
     lock_bytes: Bytes,
     metas: List[analysis.workspace.ParsedPkgMeta],
+    overlay: Map[String, Bytes],
 ) -> Result[(Bytes, hcompiler.check.MemberInput), CachedMember] {
     let mut cap: Bytes = list.new()
     record_file(mut cap, "hirsel.hdata", root_manifest_bytes)
@@ -319,6 +320,17 @@ fn capture_member(
             }
             continue
         }
+        if !map.is_empty(overlay) {
+            let path = if is_single_root {
+                "\(diagnostics.ROOT_MEMBER)/\(wanted)"
+            } else {
+                clone(wanted)
+            }
+            if let Some(replacement) = map.get(overlay, path) {
+                record_file(mut cap, wanted, replacement)
+                continue
+            }
+        }
         if is_single_root {
             found = find_member_file(ws.members[0].files, wanted)
         } else {
@@ -367,34 +379,34 @@ fn capture_member(
     Ok((take cap, take input))
 }
 
+type Parsed {
+    package: String,
+    tree: source.syntax.Module,
+    entry: Option[hcompiler.check.MemberEntry],
+}
+
+type Inspection {
+    tree: source.syntax.Module,
+    observation: Result[hcompiler.driver.Observation, hcompiler.check.Refusal],
+}
+
 type Phase =
     Capture
     | Parse(Bytes, hcompiler.check.MemberInput)
-    | Inspect(Bytes, String, source.syntax.Module, Option[hcompiler.check.MemberEntry])
-    | Finish(
-        Bytes,
-        String,
-        source.syntax.Module,
-        Option[hcompiler.check.MemberEntry],
-        source.syntax.Module,
-        Result[hcompiler.driver.Observation, hcompiler.check.Refusal],
-    )
+    | Inspect(Bytes, Parsed)
+    | Finish(Bytes, Parsed, Inspection)
 
 fn parse_member(
-    mut p: Provider,
+    prior: hcompiler.check.SourceReads,
+    mut next_reads: hcompiler.check.SourceReads,
     member_dir: String,
     is_single_root: bool,
     include_tests: bool,
-    take cap: Bytes,
     take input: hcompiler.check.MemberInput,
-) -> Result[Phase, CachedMember] {
+) -> Result[Parsed, CachedMember] {
     let pkg_id = clone(input.packages[int.widen(input.selected)].id)
-    let mut next_reads = hcompiler.check.source_reads(true)
-    let m = match hcompiler.check.read_member(input, MAX_SOURCE_BYTES, p.sources, mut next_reads) {
-        Ok(take parsed) => {
-            hcompiler.check.commit_reads(mut p.sources, take next_reads)
-            parsed
-        },
+    let m = match hcompiler.check.read_member(input, MAX_SOURCE_BYTES, prior, mut next_reads) {
+        Ok(take parsed) => take parsed,
         Error(fault) => {
             let sources = build_member_sources(input.text, input.units, is_single_root)
             let (
@@ -437,26 +449,29 @@ fn parse_member(
             Error(_) => None,
         }
     }
-    Ok(Inspect(take cap, take pkg_id, take m, take entry))
+    Ok(Parsed(package: take pkg_id, tree: take m, entry: take entry))
+}
+
+fn inspect_member(mut session: hcompiler.check.Session, parsed: Parsed) -> Inspection {
+    let mut tree = clone(parsed.tree)
+    let observation = hcompiler.driver.inspect(mut session, mut tree)
+    Inspection(tree: take tree, observation: take observation)
 }
 
 fn finish_member(
-    mut p: Provider,
+    mut session: hcompiler.check.Session,
+    mut checks: u64,
+    mut hits: u64,
     member_dir: String,
     capture_dir: String,
     is_single_root: bool,
     cap: Bytes,
-    pkg_id: String,
-    take m: source.syntax.Module,
-    take entry: Option[hcompiler.check.MemberEntry],
-    take m_inspect: source.syntax.Module,
-    take observation: Result[hcompiler.driver.Observation, hcompiler.check.Refusal],
+    take parsed: Parsed,
+    take inspected: Inspection,
 ) -> CachedMember {
+    let Parsed(package: take pkg_id, tree: take m, entry: take entry) = take parsed
+    let Inspection(tree: take m_inspect, observation: take observation) = take inspected
     let sources = build_member_sources(m.source, m.units, is_single_root)
-    let mut session = match map.remove(mut p.sessions, member_dir) {
-        Some(take s) => s,
-        None => hcompiler.check.session(),
-    }
     let mut rows: List[compiler.Diagnostic] = list.new()
     let mut facts: List[compiler.RowFacts] = list.new()
     let mut cached_checked: Option[hcompiler.check.Checked] = None
@@ -468,9 +483,9 @@ fn finish_member(
             for bd in obs.diagnosis.bodies {
                 if analysis.workspace.body_belongs_to_member(bd.name, capture_dir, is_single_root) {
                     if bd.checked {
-                        p.last_body_checks += 1
+                        checks += 1
                     } else {
-                        p.last_body_hits += 1
+                        hits += 1
                     }
                 }
             }
@@ -535,7 +550,6 @@ fn finish_member(
             }
         },
     }
-    map.insert(mut p.sessions, clone(member_dir), take session)
     CachedMember(
         directory: clone(member_dir),
         package_id: clone(pkg_id),
@@ -714,6 +728,7 @@ pub type Check {
 }
 
 pub fn begin(mut p: Provider) -> Check {
+    p.inputs = None
     p.revision = compute_revision(p.workspace, p.root_manifest, p.root_lock, p.root_test_lock)
     p.last_body_checks = 0
     p.last_body_hits = 0
@@ -731,6 +746,7 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
     if i == list.len(p.workspace.members) || option.is_none(view job.inputs) {
         carry_last_checked(p.cached, mut job.next)
         p.cached = replace(mut job.next, [])
+        p.inputs = replace(mut job.inputs, None)
         return true
     }
     let Some(inputs) = view job.inputs else {
@@ -755,6 +771,7 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
                 inputs.root,
                 inputs.lock,
                 inputs.metas,
+                map.new(),
             ) {
                 Error(take issue) => list.push(mut job.next, take issue),
                 Ok((take cap, take input)) => {
@@ -763,36 +780,46 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
             }
         },
         Parse(take cap, take input) => {
-            match parse_member(mut p, dir, single, tests, take cap, take input) {
+            let mut reads = match map.remove(mut p.sources, dir) {
+                Some(take held) => take held,
+                None => hcompiler.check.source_reads(true),
+            }
+            let mut next = hcompiler.check.source_reads(true)
+            match parse_member(reads, mut next, dir, single, tests, take input) {
                 Error(take issue) => list.push(mut job.next, take issue),
-                Ok(take phase) => {
-                    job.phase = take phase
+                Ok(take parsed) => {
+                    hcompiler.check.commit_reads(mut reads, take next)
+                    job.phase = Inspect(take cap, take parsed)
                 },
             }
+            map.insert(mut p.sources, clone(dir), take reads)
         },
-        Inspect(take cap, take pkg, take m, take entry) => {
+        Inspect(take cap, take parsed) => {
             let mut session = match map.remove(mut p.sessions, dir) {
                 Some(take s) => s,
                 None => hcompiler.check.session(),
             }
-            let mut inspected = clone(m)
-            let result = hcompiler.driver.inspect(mut session, mut inspected)
+            let inspected = inspect_member(mut session, parsed)
             map.insert(mut p.sessions, clone(dir), take session)
-            job.phase = Finish(take cap, take pkg, take m, take entry, take inspected, take result)
+            job.phase = Finish(take cap, take parsed, take inspected)
         },
-        Finish(take cap, take pkg, take m, take entry, take inspected, take result) => {
+        Finish(take cap, take parsed, take inspected) => {
+            let Some(take session) = map.remove(mut p.sessions, dir) else {
+                fail("missing inspection session")
+            }
+            let mut active = take session
             let item = finish_member(
-                mut p,
+                mut active,
+                mut p.last_body_checks,
+                mut p.last_body_hits,
                 dir,
                 capture_dir,
                 single,
                 cap,
-                pkg,
-                take m,
-                take entry,
+                take parsed,
                 take inspected,
-                take result,
             )
+            map.insert(mut p.sessions, clone(dir), take active)
             if option.is_some(view item.checked) && list.is_empty(item.result.diagnostics.rows) {
                 if let Some(raw) = find_member_file(p.workspace.members[i].files, "hirsel.hdata") {
                     if let Ok(manifest) = string.from_utf8(take raw) {
@@ -830,6 +857,7 @@ pub fn load(
     take root_lock: Option[Bytes],
     take root_test_lock: Option[Bytes],
 ) {
+    p.inputs = None
     p.workspace = take ws
     p.root_manifest = take root_manifest
     p.root_lock = take root_lock
@@ -892,6 +920,7 @@ pub fn edit(mut p: Provider, edits: List[compiler.WorkspaceEdit]) {
 }
 
 pub fn apply(mut p: Provider, edits: List[compiler.WorkspaceEdit]) {
+    p.inputs = None
     for ev in edits {
         match ev {
             Put(directory: dir, file: wf) => {

@@ -1,0 +1,194 @@
+fn trial_project() -> workspace.Provider {
+    let mut p = workspace.new()
+    let mut members: List[compiler.WorkspaceMember] = []
+    for dir in ["lib", "app", "other"] {
+        let deps = if dir == "app" {
+            "[(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))]"
+        } else {
+            "[]"
+        }
+        let src = if dir == "app" {
+            b"pub fn run() -> u64 { lib.answer() }\n"
+        } else {
+            b"pub fn answer() -> u64 { 42u64 }\n"
+        }
+        let manifest = "pkg_v1.Package(name: \"local/\(dir)\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"a.hirsel\", \"\(dir)\"), (\"b.hirsel\", \"\(dir)\")], dependencies: \(deps))\n"
+        list.push(
+            mut members,
+            compiler.WorkspaceMember(
+                directory: clone(dir),
+                files: [
+                    compiler.WorkspaceFile(
+                        path: "hirsel.hdata",
+                        content: string.into_bytes(take manifest),
+                    ),
+                    compiler.WorkspaceFile(path: "a.hirsel", content: clone(src)),
+                    compiler.WorkspaceFile(
+                        path: "b.hirsel",
+                        content: b"pub fn retained() -> u64 { 3u64 }\n",
+                    ),
+                ],
+            ),
+        )
+    }
+    workspace.open(
+        mut p,
+        compiler.Workspace(members: take members, pins: [], target: "host", include_tests: true),
+        Some(b"pkg_v1.Workspace(members: [\"lib\", \"app\", \"other\"])\n"),
+        None,
+        None,
+    )
+    take p
+}
+
+fn trial_clean(before: workspace.CachedMember, after: workspace.CachedMember) -> bool {
+    before.directory == after.directory && list.is_empty(after.result.diagnostics.rows)
+}
+
+@test
+fn overlay_rechecks_consumers_reuses_unchanged_units_and_preserves_live_facts() -> Result[
+    (),
+    String,
+] {
+    let p = trial_project()
+    for item in p.cached {
+        if !list.is_empty(item.result.diagnostics.rows) {
+            return Error(clone(item.result.diagnostics.rows[0].message))
+        }
+    }
+    let stats = workspace.last_work_stats(p)
+    let rev = clone(p.revision)
+    let mut pages: Map[String, Bytes] = map.new()
+    map.insert(mut pages, "lib/a.hirsel", b"pub fn answer() -> u64 { 81u64 }\n")
+    let Some(work) = workspace.check_overlay(p, pages, trial_clean) else {
+        fail("missing overlay")
+    }
+    assert(work.members == ["lib", "app"])
+    assert(work.parsed == 2 && work.reused >= 4)
+    assert(work.hits >= 2 && work.checks >= 1)
+    map.insert(mut pages, "lib/a.hirsel", b"pub fn answer() -> bool { true }\n")
+    assert(option.is_none(workspace.check_overlay(p, pages, trial_clean)))
+    map.insert(mut pages, "app/a.hirsel", b"pub fn run() -> bool { lib.answer() }\n")
+    assert(option.is_some(workspace.check_overlay(p, pages, trial_clean)))
+    map.insert(mut pages, "missing/a.hirsel", b"")
+    assert(option.is_none(workspace.check_overlay(p, pages, trial_clean)))
+    assert(workspace.last_work_stats(p) == stats && p.revision == rev)
+    assert(
+        workspace.source_bytes(p, "/w", "/w/lib/a.hirsel")
+            == Some(b"pub fn answer() -> u64 { 42u64 }\n"),
+    )
+    let Ok(sites) = workspace.rename_sites_checked(p, "/w", "/w/lib/a.hirsel", 9, "result") else {
+        fail("live rename")
+    }
+    assert(list.len(sites) == 2)
+    assert(result.is_err(workspace.rename_sites_checked(p, "/w", "/w/lib/a.hirsel", 9, "retained")))
+    Ok(())
+}
+
+@test
+fn overlay_fix_refuses_an_error_introduced_in_a_dependent() -> Result[(), ()] {
+    let mut p = trial_project()
+    let bad = b"pub fn answer() -> u64 { true }\n"
+    workspace.edit(
+        mut p,
+        [
+            Put(
+                directory: "lib",
+                file: compiler.WorkspaceFile(path: "a.hirsel", content: clone(bad)),
+            ),
+        ],
+    )
+    let path = "/w/lib/a.hirsel"
+    let mut sources: Map[String, Bytes] = map.new()
+    map.insert(mut sources, clone(path), clone(bad))
+    for (
+        old,
+        start,
+        replacement,
+        expected,
+    ) in [("u64", 19u32, "bool", false), ("true", 25u32, "8u64", true)] {
+        let mut batch = evaluator.request_fix.batch()
+        let edit = evaluator.request_fix.FixEdit(
+            module: clone(path),
+            start: start,
+            end: start + int.narrow(string.byte_len(old)),
+            old: clone(old),
+            text: clone(replacement),
+        )
+        assert(evaluator.request_fix.accept(mut batch, sources, [take edit]) == Ok(()))
+        assert(workspace.validates_fixes(p, "/w", batch, sources) == expected)
+    }
+    assert(workspace.source_bytes(p, "/w", path) == Some(clone(bad)))
+    assert(p.cached[0].result.diagnostics.rows[0].rule == "LANG-11")
+    Ok(())
+}
+
+@test
+fn overlay_edits_reject_live_text_that_differs_from_the_checked_revision() -> Result[(), ()] {
+    let p = trial_project()
+    let stale = text.open_document(
+        "file:///w/app/a.hirsel",
+        "/w/app/a.hirsel",
+        2,
+        b"pub fn run() -> u64 { 4u64 }\n",
+    )
+    region reg {
+        let Ok(
+            params,
+        ) = std.json.parse(
+            reg,
+            "{\"textDocument\":{\"uri\":\"file:///w/lib/a.hirsel\"},\"position\":{\"line\":0,\"character\":9},\"newName\":\"total\"}",
+        ) else {
+            fail("params")
+        }
+        let mut sources = requests.new_sources()
+        let Some(
+            Error((code, _)),
+        ) = requests.respond(
+            "textDocument/rename",
+            params,
+            p,
+            "/w",
+            [stale],
+            mut sources,
+            text.ENC_UTF16,
+            false,
+            false,
+        ) else {
+            fail("stale edit")
+        }
+        assert(code == -32801)
+    }
+    let raw = b"pub fn update(mut xs: List[u64]) { list.clear(xs) }\n"
+    let fixes = shared_workspace(raw, b"pub fn other() {}\n")
+    let mut doc = text.open_document("file:///ws/main.hirsel", "/ws/main.hirsel", 9, clone(raw))
+    region reg {
+        let Ok(
+            action,
+        ) = std.json.parse(
+            reg,
+            "{\"data\":{\"fix\":{\"generation\":3,\"uri\":\"file:///ws/main.hirsel\",\"index\":0}}}",
+        ) else {
+            fail("action")
+        }
+        let Ok(
+            edit,
+        ) = editor.resolve_code_action(action, fixes, "/ws", [clone(doc)], text.ENC_UTF16, 3) else {
+            fail("current edit")
+        }
+        assert(string.contains(edit, "\"version\":9"))
+        doc = text.open_document(
+            "file:///ws/main.hirsel",
+            "/ws/main.hirsel",
+            10,
+            b"pub fn changed() {}\n",
+        )
+        let Error(
+            (code, _),
+        ) = editor.resolve_code_action(action, fixes, "/ws", [doc], text.ENC_UTF16, 3) else {
+            fail("stale action")
+        }
+        assert(code == -32801)
+    }
+    Ok(())
+}

@@ -23,7 +23,8 @@ pub type Provider {
     std_capture: Result[Bytes, String],
     std_sources: Result[String, String],
     published: List[hcompiler.check.VerifiedArchive],
-    sources: hcompiler.check.SourceReads,
+    sources: Map[String, hcompiler.check.SourceReads],
+    inputs: Option[Inputs],
     sessions: Map[String, hcompiler.check.Session],
     schema_inputs: Map[String, String],
     revision: String,
@@ -46,7 +47,8 @@ pub fn new() -> Provider {
         std_capture: Error("the toolchain's std@1 capture was not supplied"),
         std_sources: Error("the toolchain passed no std@1 source directory"),
         published: list.new(),
-        sources: hcompiler.check.source_reads(true),
+        sources: map.new(),
+        inputs: None,
         sessions: map.new(),
         schema_inputs: map.new(),
         revision: "",
@@ -65,11 +67,13 @@ pub fn set_std(
     take standard: Result[Bytes, String],
     take sources: Result[String, String],
 ) {
+    p.inputs = None
     p.std_capture = take standard
     p.std_sources = take sources
 }
 
 pub fn set_published(mut p: Provider, take archives: List[hcompiler.check.VerifiedArchive]) {
+    p.inputs = None
     p.published = take archives
 }
 
@@ -158,15 +162,23 @@ pub fn discarded(
     take out
 }
 
-pub fn source_bytes(p: Provider, root_path: String, abs_path: String) -> Option[Bytes] {
-    if let Some((dir, inner)) = abs_to_member_rel(p, clone(root_path), clone(abs_path)) {
-        for m in p.workspace.members {
-            if m.directory == dir {
-                if let Some(take b) = find_member_file(m.files, inner) {
-                    return Some(take b)
+pub fn checked_file(p: Provider, root_path: String, abs_path: String) -> Option[View[Bytes]] in p {
+    let (dir, inner) = abs_to_member_rel(p, root_path, abs_path)?
+    for member in p.workspace.members {
+        if member.directory == dir {
+            for file in member.files {
+                if file.path == inner {
+                    return Some(view file.content)
                 }
             }
         }
+    }
+    None
+}
+
+pub fn source_bytes(p: Provider, root_path: String, abs_path: String) -> Option[Bytes] {
+    if let Some(raw) = checked_file(p, root_path, abs_path) {
+        return Some(clone(raw))
     }
     for item in p.cached {
         if let Some(m) = view item.module {
@@ -396,7 +408,7 @@ pub fn eval_expr(
     expr: String,
 ) -> Option[(String, String)] {
     let (member, _) = abs_to_member_rel(p, root_path, abs_path)?
-    let Ok(take inputs) = collect_inputs(p, p.workspace) else {
+    let Some(inputs) = view p.inputs else {
         return None
     }
     let dir = if inputs.single {
@@ -415,6 +427,7 @@ pub fn eval_expr(
         inputs.root,
         inputs.lock,
         inputs.metas,
+        map.new(),
     ) else {
         return None
     }
@@ -790,234 +803,6 @@ fn abs_to_member_rel(p: Provider, root_path: String, abs_path: String) -> Option
     None
 }
 
-fn apply_byte_edits(raw: Bytes, edits: List[(u64, u64, Bytes)]) -> Option[Bytes] {
-    let mut sorted: List[(u64, u64, Bytes)] = list.new()
-    for e in edits {
-        list.push(mut sorted, (e.0, e.1, clone(e.2)))
-    }
-    // Simple insertion sort by descending start offset so earlier offsets stay valid.
-    let n = list.len(sorted)
-    for i in 1u64 .. n {
-        let mut j = i
-        while j > 0 && sorted[j - 1].0 < sorted[j].0 {
-            let tmp = (sorted[j - 1].0, sorted[j - 1].1, clone(sorted[j - 1].2))
-            sorted[j - 1] = (sorted[j].0, sorted[j].1, clone(sorted[j].2))
-            sorted[j] = tmp
-            j -= 1
-        }
-    }
-    let mut out = clone(raw)
-    let mut prev_start = 0xffffffffffffffffu64
-    for e in sorted {
-        if e.0 > e.1 || e.1 > list.len(out) || e.1 > prev_start {
-            return None
-        }
-        let mut next: Bytes = list.with_capacity(list.len(out) - (e.1 - e.0) + list.len(e.2))
-        list.append(mut next, list.slice(out, 0, e.0))
-        list.append(mut next, e.2)
-        list.append(mut next, list.slice(out, e.1, list.len(out)))
-        out = take next
-        prev_start = e.0
-    }
-    Some(take out)
-}
-
-fn trial_workspace(p: Provider) -> Provider {
-    let mut trial = new()
-    trial.workspace = clone(p.workspace)
-    trial.root_manifest = clone(p.root_manifest)
-    trial.root_lock = clone(p.root_lock)
-    trial.root_test_lock = clone(p.root_test_lock)
-    trial.std_capture = clone(p.std_capture)
-    trial.std_sources = clone(p.std_sources)
-    trial.published = clone(p.published)
-    take trial
-}
-
-fn fix_issues(p: Provider, root: String) -> Option[List[evaluator.request_fix.Issue]] {
-    let mut issues: List[evaluator.request_fix.Issue] = []
-    for item in p.cached {
-        let rows = view item.result.diagnostics.rows
-        if list.is_empty(rows) && !option.is_some(item.checked) {
-            return None
-        }
-        for i in 0u64 .. list.len(rows) {
-            if i >= list.len(item.result.facts) {
-                return None
-            }
-            let Some(orig) = view item.result.facts[i].primary else {
-                return None
-            }
-            if orig.end > 4294967295u64 || orig.start > orig.end {
-                return None
-            }
-            let path = resolve_abs_origin(root, item.directory, item.is_single_root, orig.path)
-            list.push(
-                mut issues,
-                evaluator.request_fix.Issue(
-                    rule: clone(rows[i].rule),
-                    module: take path,
-                    start: int.narrow(orig.start),
-                    end: int.narrow(orig.end),
-                    message: clone(rows[i].message),
-                ),
-            )
-        }
-    }
-    Some(take issues)
-}
-
-pub fn validates_fixes(
-    p: Provider,
-    root: String,
-    plan: evaluator.request_fix.Batch,
-    sources: Map[String, Bytes],
-) -> bool {
-    if list.is_empty(plan.paths) {
-        return false
-    }
-    let mut changes: List[compiler.WorkspaceEdit] = []
-    for path in plan.paths {
-        let Some((dir, inner)) = abs_to_member_rel(p, root, path) else {
-            return false
-        }
-        let Some(raw) = map.get(sources, path) else {
-            return false
-        }
-        let Some(original) = source_bytes(p, root, path) else {
-            return false
-        }
-        if raw != original {
-            return false
-        }
-        let Some(edits) = map.get(plan.files, path) else {
-            return false
-        }
-        let candidate = evaluator.request_fix.splice_file(raw, edits)
-        list.push(
-            mut changes,
-            Put(
-                directory: clone(dir),
-                file: compiler.WorkspaceFile(path: clone(inner), content: take candidate),
-            ),
-        )
-    }
-    let mut trial = trial_workspace(p)
-    edit(mut trial, changes)
-    if list.len(trial.cached) != list.len(p.cached) {
-        return false
-    }
-    let Some(before) = fix_issues(p, root) else {
-        return false
-    }
-    let Some(after) = fix_issues(trial, root) else {
-        return false
-    }
-    list.len(after) < list.len(before)
-        && !option.is_some(evaluator.request_fix.first_introduced(before, after, plan.edits))
-}
-
-pub fn validates_rename(
-    p: Provider,
-    root_path: String,
-    sites: List[facts.SiteFact],
-    new_name: String,
-) -> bool {
-    if list.is_empty(sites) || !facts.is_valid_identifier(new_name) {
-        return false
-    }
-    let mut by_path: Map[String, List[(u64, u64, Bytes)]] = map.new()
-    let rep = string.as_bytes(new_name)
-    for s in sites {
-        let mut bucket = match map.remove(mut by_path, s.path) {
-            Some(take b) => b,
-            None => list.new(),
-        }
-        list.push(mut bucket, (s.selection_start, s.selection_end, clone(rep)))
-        map.insert(mut by_path, clone(s.path), take bucket)
-    }
-    let mut trial = trial_workspace(p)
-    let mut ws_edits: List[compiler.WorkspaceEdit] = list.new()
-    let mut seen_paths: Map[String, bool] = map.new()
-    for s in sites {
-        if option.is_some(map.get(seen_paths, s.path)) {
-            continue
-        }
-        map.insert(mut seen_paths, clone(s.path), true)
-        let Some((dir, inner)) = abs_to_member_rel(p, root_path, clone(s.path)) else {
-            return false
-        }
-        let mut orig_opt: Option[Bytes] = None
-        for m in p.workspace.members {
-            if m.directory == dir {
-                orig_opt = find_member_file(m.files, inner)
-                break
-            }
-        }
-        let Some(orig) = orig_opt else {
-            return false
-        }
-        let Some(file_edits) = map.get(by_path, s.path) else {
-            return false
-        }
-        let Some(take updated) = apply_byte_edits(orig, clone(file_edits)) else {
-            return false
-        }
-        list.push(
-            mut ws_edits,
-            Put(directory: dir, file: compiler.WorkspaceFile(path: inner, content: take updated)),
-        )
-    }
-    edit(mut trial, ws_edits)
-    if list.len(trial.cached) != list.len(p.cached) {
-        return false
-    }
-    for i in 0u64 .. list.len(trial.cached) {
-        let before = view p.cached[i]
-        let after = view trial.cached[i]
-        let Some(mb) = view before.module else {
-            return false
-        }
-        let Some(ma) = view after.module else {
-            return false
-        }
-        let Some(cb) = view before.checked else {
-            return false
-        }
-        let Some(ca) = view after.checked else {
-            return false
-        }
-        if after.emits != before.emits {
-            return false
-        }
-        let rb = view before.result.diagnostics.rows
-        let ra = view after.result.diagnostics.rows
-        if list.len(ra) != list.len(rb) {
-            return false
-        }
-        for k in 0u64 .. list.len(ra) {
-            if ra[k].rule != rb[k].rule || ra[k].message != rb[k].message {
-                return false
-            }
-        }
-        if list.len(ma.functions) != list.len(mb.functions)
-            || list.len(ma.constants) != list.len(mb.constants)
-            || list.len(ma.records) != list.len(mb.records)
-            || list.len(ma.sums) != list.len(mb.sums)
-            || list.len(ma.aliases) != list.len(mb.aliases) {
-            return false
-        }
-        if ca.kind != cb.kind
-            || ca.target != cb.target
-            || ca.binds != cb.binds
-            || ca.pat_kind != cb.pat_kind
-            || ca.pat_target != cb.pat_target {
-            return false
-        }
-    }
-    true
-}
-
 fn read_member_file_bytes(
     p: Provider,
     member_dir: String,
@@ -1357,9 +1142,7 @@ pub fn fixes_in_opts(
                             }
                             let mut clean_indices: List[u64] = list.new()
                             let base_len = list.len(out)
-                            let Some(
-                                (dir, inner),
-                            ) = abs_to_member_rel(p, root_path, clone(abs_path)) else {
+                            if option.is_none(abs_to_member_rel(p, root_path, abs_path)) {
                                 continue
                             }
                             for ci in 0u64 .. list.len(cands) {
@@ -1368,62 +1151,17 @@ pub fn fixes_in_opts(
                                 }
                                 let cand = view cands[ci]
                                 let verified_opt: Option[bool] = if verify {
-                                    let mut is_clean = false
-                                    if let Some(
-                                        take updated,
-                                    ) = apply_byte_edits(
+                                    let is_clean = verifies_typo(
+                                        p,
+                                        root_path,
+                                        abs_path,
+                                        item.directory,
                                         file_bytes,
-                                        [(orig.start, orig.end, clone(string.as_bytes(cand)))],
-                                    ) {
-                                        let mut trial = trial_workspace(p)
-                                        edit(
-                                            mut trial,
-                                            [
-                                                Put(
-                                                    directory: clone(dir),
-                                                    file: compiler.WorkspaceFile(
-                                                        path: clone(inner),
-                                                        content: take updated,
-                                                    ),
-                                                ),
-                                            ],
-                                        )
-                                        is_clean = true
-                                        for ti in trial.cached {
-                                            if ti.directory != item.directory {
-                                                continue
-                                            }
-                                            for di in 0u64 .. list.len(ti.result.diagnostics.rows) {
-                                                if di < list.len(ti.result.facts) {
-                                                    if let Some(
-                                                        torig,
-                                                    ) = view ti.result.facts[di].primary {
-                                                        let tabs = resolve_abs_origin(
-                                                            root_path,
-                                                            ti.directory,
-                                                            ti.is_single_root,
-                                                            torig.path,
-                                                        )
-                                                        if tabs != abs_path
-                                                            && (
-                                                                ti.is_single_root
-                                                                    || !string.starts_with(
-                                                                        torig
-                                                                            .path, "\(ti.directory)/",
-                                                                    )
-                                                            ) {
-                                                            continue
-                                                        }
-                                                    }
-                                                }
-                                                is_clean = false
-                                                break
-                                            }
-                                            if !is_clean {
-                                                break
-                                            }
-                                        }
-                                    }
+                                        orig.start,
+                                        orig.end,
+                                        written,
+                                        cand,
+                                    )
                                     if is_clean {
                                         list.push(mut clean_indices, base_len + ci)
                                     }
