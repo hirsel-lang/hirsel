@@ -428,7 +428,7 @@ fn decode_member(
     )
 }
 
-fn worker_count(jobs: u64) -> u64 {
+pkg fn worker_count(jobs: u64) -> u64 {
     if jobs < PARALLEL_MIN_JOBS {
         return 1
     }
@@ -456,7 +456,30 @@ fn worker_count(jobs: u64) -> u64 {
 type MemberSlot = ReadyMember(member.Member) | CompileMember(u32, ir.Body)
 
 fn assign_owners(slots: List[MemberSlot], workers: u64) -> List[u64] {
-    let n = list.len(slots)
+    let mut costs: List[u64] = list.with_capacity(list.len(slots))
+    for slot in slots {
+        ir.push(
+            mut costs,
+            match view slot {
+                ReadyMember(_) => 0u64,
+                CompileMember(_, body) => list.len(body.insts) + 1,
+            },
+        )
+    }
+    balance(costs, workers)
+}
+
+// Local ranges are available before IR instruction counts. They distinguish
+// large source functions from wrappers without walking every syntax tree.
+pkg fn lowering_cost(c: check.Checked, i: u64) -> u64 {
+    if i + 1 < list.len(c.local_base) && c.local_base[i + 1] > c.local_base[i] {
+        return 8 + 4 * int.widen(c.local_base[i + 1] - c.local_base[i])
+    }
+    8
+}
+
+pkg fn balance(costs: List[u64], workers: u64) -> List[u64] {
+    let n = list.len(costs)
     let mut load: List[u64] = ir.empty_list()
     ir.fill(mut load, workers, 0u64)
     let mut owner: List[u64] = ir.empty_list()
@@ -475,11 +498,8 @@ fn assign_owners(slots: List[MemberSlot], workers: u64) -> List[u64] {
             if owner[q] < workers {
                 continue
             }
-            let CompileMember(_, body) = view slots[q] else {
-                continue
-            }
-            let cost = list.len(body.insts) + 1
-            if cost < min_c {
+            let cost = costs[q]
+            if cost == 0 || cost < min_c {
                 continue
             }
             let mut best = 0u64
@@ -627,7 +647,7 @@ const PAR_WAVE_MIN_JOBS: u64 = 32
 
 const PAR_WAVE_BLOCK: u64 = 16
 
-fn worker_lower_program(p: lower.Program) -> lower.Program {
+pkg fn worker_lower_program(p: lower.Program) -> lower.Program {
     lower.Program(
         helpers: ir.dup(p.helpers),
         lines: ir.empty_list(),
@@ -1109,10 +1129,12 @@ type ColdMember {
     digest: Digest,
     edges: List[u32],
     has_sites: bool,
+    key: Option[Digest],
+    additions: List[(u8, u32)],
 }
 
-// A new helper takes its ID from discovery order. Leave any body
-// introducing one to the ordered walk, including its fingerprint.
+type Discoveries = Map[u32, List[(u8, u32)]]
+
 fn cold_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1120,6 +1142,8 @@ fn cold_body(
     id: u32,
     target: member.Target,
     fingerprint: Fingerprint,
+    prefix: Option[Digest],
+    mut marks: check.TypeMarks,
     mut buf: Bytes,
 ) {
     let i: u64 = int.widen(id)
@@ -1130,11 +1154,18 @@ fn cold_body(
     } else {
         lower.native_helper(m, c, i - n, mut wp)
     }
-    if list.len(wp.helpers) != start {
+    let Ok(take body) = take lowered else {
         ir.truncate(mut wp.helpers, start)
         return
     }
-    let Ok(take body) = take lowered else {
+    if list.len(wp.helpers) != start {
+        wr32(mut buf, i)
+        wr32(mut buf, list.len(wp.helpers) - start)
+        for k in start .. list.len(wp.helpers) {
+            ir.put_byte(mut buf, wp.helpers[k].0)
+            ir.put_word_le(mut buf, wp.helpers[k].1)
+        }
+        ir.truncate(mut wp.helpers, start)
         return
     }
     let Some(digest) = (code.callable(fingerprint))(body, target_tag(target)) else {
@@ -1145,6 +1176,13 @@ fn cold_body(
     }
     let edges = body_edges(body)
     wr32(mut buf, i)
+    wr32(mut buf, 0)
+    if let Some(key) = release_key(m, c, i, wp, prefix, mut marks) {
+        ir.put_byte(mut buf, 1u8)
+        append_digest(mut buf, key)
+    } else {
+        ir.put_byte(mut buf, 0u8)
+    }
     append_digest(mut buf, digest)
     ir.put_byte(
         mut buf,
@@ -1161,7 +1199,7 @@ fn cold_body(
     encode_member(mut buf, item)
 }
 
-fn cold_members(
+fn cold_dispatch(
     m: source.syntax.Module,
     c: check.Checked,
     p: lower.Program,
@@ -1169,22 +1207,31 @@ fn cold_members(
     target: member.Target,
     allow_hooks: bool,
     fingerprint: Fingerprint,
+    prefix: Option[Digest],
+    mut discovered: Discoveries,
 ) -> Map[u32, ColdMember] {
     let count = list.len(jobs)
     let workers = worker_count(count)
+    let mut costs: List[u64] = list.with_capacity(count)
+    for id in jobs {
+        ir.push(mut costs, lowering_cost(c, int.widen(id)))
+    }
+    let owner = balance(costs, workers)
     let Some(take bufs) = par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
             let mut wp = worker_lower_program(p)
             let mut buf: Bytes = list.with_capacity(65536)
-            let mut q = w
-            while q < count {
+            let mut marks = check.type_marks(c)
+            for q in 0u64 .. count {
+                if owner[q] != w {
+                    continue
+                }
                 let id = jobs[q]
-                q += workers
                 if allow_hooks && parallel_hook_name(m, c, int.widen(id)) != None {
                     continue
                 }
-                cold_body(m, c, mut wp, id, target, fingerprint, mut buf)
+                cold_body(m, c, mut wp, id, target, fingerprint, prefix, mut marks, mut buf)
             }
             take buf
         },
@@ -1197,10 +1244,26 @@ fn cold_members(
         let mut ok = true
         while pos < list.len(buf) {
             let id: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
-            let mut digest: Digest = [0u32; 8]
-            for k in 0u64 .. 8 {
-                digest[k] = ir.narrow(rd32(buf, mut pos, mut ok))
+            let added = rd32(buf, mut pos, mut ok)
+            if !ok || added > (list.len(buf) - pos) / 5 {
+                return map.new()
             }
+            if added > 0 {
+                let mut helpers: List[(u8, u32)] = list.with_capacity(added)
+                for _ in 0u64 .. added {
+                    let kind = rd8(buf, mut pos, mut ok)
+                    let ty: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
+                    ir.push(mut helpers, (kind, ty))
+                }
+                ir.map_insert(mut discovered, id, take helpers)
+                continue
+            }
+            let key = if rd8(buf, mut pos, mut ok) == 1 {
+                Some(read_digest(buf, mut pos, mut ok))
+            } else {
+                None
+            }
+            let digest = read_digest(buf, mut pos, mut ok)
             let sites = rd8(buf, mut pos, mut ok)
             let n = rd32(buf, mut pos, mut ok)
             if !ok || sites > 1 || n > (list.len(buf) - pos) / 4 {
@@ -1217,9 +1280,85 @@ fn cold_members(
             ir.map_insert(
                 mut ready,
                 id,
-                ColdMember(item: take item, digest, edges: take edges, has_sites: sites != 0),
+                ColdMember(
+                    item: take item,
+                    digest,
+                    edges: take edges,
+                    has_sites: sites != 0,
+                    key,
+                    additions: [],
+                ),
             )
         }
+    }
+    take ready
+}
+
+fn read_digest(buf: Bytes, mut pos: u64, mut ok: bool) -> Digest {
+    let mut digest: Digest = [0u32; 8]
+    for k in 0u64 .. 8 {
+        digest[k] = ir.narrow(rd32(buf, mut pos, mut ok))
+    }
+    digest
+}
+
+// Predict the helper table in discovery order, then fingerprint and encode
+// the dependent bodies with final IDs. Only the ordered walk below publishes
+// additions, so each replay proof sees its own prefix.
+fn cold_members(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    jobs: List[u32],
+    target: member.Target,
+    allow_hooks: bool,
+    fingerprint: Fingerprint,
+    prefix: Option[Digest],
+) -> Map[u32, ColdMember] {
+    let mut discovered: Discoveries = map.new()
+    let mut ready = cold_dispatch(
+        m,
+        c,
+        p,
+        jobs,
+        target,
+        allow_hooks,
+        fingerprint,
+        prefix,
+        mut discovered,
+    )
+    if worker_count(map.len(discovered)) <= 1 {
+        return take ready
+    }
+    let mut deferred: List[u32] = list.with_capacity(map.len(discovered))
+    for id in jobs {
+        if map.contains(discovered, id) {
+            ir.push(mut deferred, id)
+        } else if !map.contains(ready, id)
+            && !(allow_hooks && parallel_hook_name(m, c, int.widen(id)) != None) {
+            return take ready
+        }
+    }
+    let start = list.len(p.helpers)
+    for id in deferred {
+        if let Some(helpers) = map.get(discovered, id) {
+            for pair in helpers {
+                let _ = intern_wave_helper(mut p, pair.0, pair.1)
+            }
+        }
+    }
+    let mut extra: Discoveries = map.new()
+    let resolved = cold_dispatch(m, c, p, deferred, target, false, fingerprint, prefix, mut extra)
+    ir.truncate(mut p.helpers, start)
+    if map.len(resolved) != list.len(deferred) {
+        return take ready
+    }
+    for take (id, row) in resolved {
+        let mut item = take row
+        if let Some(take helpers) = ir.map_remove(mut discovered, id) {
+            item.additions = take helpers
+        }
+        ir.map_insert(mut ready, id, take item)
     }
     take ready
 }
@@ -1255,11 +1394,12 @@ fn lower_slots(
             ready = cold_members(
                 m,
                 c,
-                p,
+                mut p,
                 ir.slice_list(pending, next, end),
                 batch.target,
                 allow_hooks,
                 fp,
+                prefix,
             )
         }
         let id = pending[next]
@@ -1286,7 +1426,11 @@ fn lower_slots(
             }
         }
         let start = list.len(p.helpers)
-        let key = release_key(m, c, i, p, prefix, mut marks)
+        let key = if let Some(row) = map.get(ready, id) {
+            row.key
+        } else {
+            release_key(m, c, i, p, prefix, mut marks)
+        }
         if let Some(
             (take hit, take edges),
         ) = replay_discovery(s, mut batch, m, c, id, mut p, mut prefix, key, mut marks) {
@@ -1300,8 +1444,21 @@ fn lower_slots(
             continue
         }
         if let Some(
-            ColdMember(item: take item, digest: digest, edges: take edges, has_sites: sites),
+            ColdMember(
+                item: take item,
+                digest: digest,
+                edges: take edges,
+                has_sites: sites,
+                additions: take additions,
+                ..,
+            ),
         ) = ir.map_remove(mut ready, id) {
+            for pair in additions {
+                let _ = intern_wave_helper(mut p, pair.0, pair.1)
+            }
+            while list.len(seen) < n + list.len(p.helpers) {
+                ir.push(mut seen, false)
+            }
             for f in edges {
                 enqueue(mut seen, mut pending, f)?
             }

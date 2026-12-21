@@ -1003,6 +1003,7 @@ fn observe(
     i: u64,
     mut p: Program,
     body: Option[Inline[u32, 8]],
+    dependencies: bool,
 ) -> Probe {
     let probe = lowered(m, c, i, true, mut p)
     // Each probe starts with no helpers. Their numbers never enter the work queue.
@@ -1012,7 +1013,7 @@ fn observe(
         return Probe(caller: i, body: None, words: ir.empty_list(), callees: take callees)
     }
     let words = agreed(b, words(m, c, c.signatures[i].result))
-    if list.is_empty(words) {
+    if dependencies || list.is_empty(words) {
         for k in 0u64 .. list.len(b.calls) {
             if let ir.Direct(f) = b.calls[k].callee {
                 let callee: u64 = int.widen(f)
@@ -1023,6 +1024,104 @@ fn observe(
         }
     }
     Probe(caller: i, body: body, words: take words, callees: take callees)
+}
+
+// Only the initial queue sees an empty table. Keep every direct dependency
+// until ordered commit, even for probes that found constant result words.
+fn initial_probes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    queue: List[u64],
+) -> Map[u64, Probe] {
+    let count = list.len(queue)
+    let workers = native.worker_count(count)
+    if workers < 2 {
+        return map.new()
+    }
+    let mut costs: List[u64] = list.with_capacity(count)
+    for i in queue {
+        ir.push(mut costs, native.lowering_cost(c, i))
+    }
+    let owner = native.balance(costs, workers)
+    let Some(take streams) = native.par_map(
+        workers,
+        scoped fn(w: u64) -> Bytes {
+            let mut wp = native.worker_lower_program(p)
+            let mut marks = check.type_marks(c)
+            let mut buf: Bytes = []
+            for q in 0u64 .. count {
+                if owner[q] != w {
+                    continue
+                }
+                let i = queue[q]
+                let key = check.release_body(m, c, i, mut marks)
+                let row = observe(m, c, i, mut wp, key, true)
+                let Some(digest) = row.body else {
+                    continue
+                }
+                ir.put_word_le(mut buf, i)
+                for k in 0u64 .. 8 {
+                    ir.put_word_le(mut buf, digest[k])
+                }
+                ir.put_word_le(mut buf, list.len(row.words))
+                for (index, bits) in row.words {
+                    ir.put_word_le(mut buf, index)
+                    ir.put_word_le(mut buf, bits)
+                }
+                ir.put_word_le(mut buf, list.len(row.callees))
+                for id in row.callees {
+                    ir.put_word_le(mut buf, id)
+                }
+            }
+            take buf
+        },
+    ) else {
+        return map.new()
+    }
+    let mut rows: Map[u64, Probe] = map.new()
+    for buf in view streams {
+        let mut at = 0u64
+        while at < list.len(buf) {
+            let i: u64 = ir.word_le(buf, at)
+            let mut key: Inline[u32, 8] = [0u32; 8]
+            for k in 0u64 .. 8 {
+                key[k] = ir.word_le(buf, at + 8 + k * 4)
+            }
+            let n: u64 = ir.word_le(buf, at + 40)
+            at += 48
+            let mut words: List[(u32, u64)] = list.with_capacity(n)
+            for _ in 0u64 .. n {
+                let index: u32 = ir.word_le(buf, at)
+                let bits: u64 = ir.word_le(buf, at + 4)
+                ir.push(mut words, (index, bits))
+                at += 12
+            }
+            let size: u64 = ir.word_le(buf, at)
+            at += 8
+            let mut callees: List[u64] = list.with_capacity(size)
+            for _ in 0u64 .. size {
+                let target: u64 = ir.word_le(buf, at)
+                ir.push(mut callees, target)
+                at += 8
+            }
+            ir.map_insert(
+                mut rows,
+                i,
+                Probe(caller: i, body: Some(key), words: take words, callees: take callees),
+            )
+        }
+    }
+    take rows
+}
+
+fn valid_probe(p: Program, row: Probe) -> bool {
+    for f in row.callees {
+        if !list.is_empty(p.known[f]) {
+            return false
+        }
+    }
+    true
 }
 
 /// The `known` result words of every function of a checked module, with no helpers yet.
@@ -1188,11 +1287,19 @@ pub fn plan_bodies(
         && previous.state == state
         && previous.static_shift == static_shift
         && previous.counts == p.header_counts
+    let mut prepared: Map[u64, Probe] = if release && !same && limit > 0 {
+        initial_probes(m, c, p, queue)
+    } else {
+        map.new()
+    }
     let mut next = 0u64
     while next < list.len(queue) {
         let i = queue[next]
         queued[i] = false
-        let key = if next < limit && release {
+        let candidate = ir.map_remove(mut prepared, i)
+        let key = if let Some(row) = view candidate {
+            row.body
+        } else if next < limit && release {
             check.release_body(m, c, i, mut marks)
         } else if next < limit {
             check.resolved_body(m, c, i, mut marks)
@@ -1210,7 +1317,15 @@ pub fn plan_bodies(
             ir.dup(previous.rows[next])
         } else {
             current.lowered += 1
-            observe(m, c, i, mut p, key)
+            if let Some(take row) = take candidate && valid_probe(p, row) {
+                let mut probe = take row
+                if !list.is_empty(probe.words) {
+                    probe.callees = []
+                }
+                take probe
+            } else {
+                observe(m, c, i, mut p, key, false)
+            }
         }
         same = same && previous.rows[next].words == row.words
         for callee in row.callees {
