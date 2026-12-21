@@ -212,15 +212,20 @@ pub fn read(env: Env) -> Result[ledger.index.Ledger, Fail] waits {
     Ok(ledger.index.read(env.root) ?=> |e| index_fail(e))
 }
 
+/// The writer lock, waiting out a colliding writer on the bounded backoff.
+fn hold(env: Env) -> Result[std.file.Lock, Fail] waits {
+    match ledger.index.lock_waiting(env.root, env.c, ledger.index.lock_waits()) {
+        Ok(take h) => Ok(take h),
+        Error(e) => Error(index_fail(e)),
+    }
+}
+
 /// Commits one batch under the writer lock and returns the new generation.
 fn commit(env: Env, records: List[List[String]]) -> Result[u64, Fail] waits {
     if list.is_empty(records) {
         return Ok(0u64)
     }
-    let held = match ledger.index.lock(env.root) {
-        Ok(take h) => take h,
-        Error(e) => return Error(index_fail(e)),
-    }
+    let held = hold(env)?
     let mut l = ledger.index.open(held, env.root) ?=> |e| index_fail(e)
     ledger.index.commit(held, mut l, clone(records)) ?=> |e| index_fail(e)
     Ok(l.head.generation)
@@ -546,12 +551,109 @@ pub const RECEIVE_BLOCKED: String =
 
 // ---- nightly ------------------------------------------------------------------------------
 
+/// Times the nightly replans when the ledger moved between its decision and its opening.
+const NIGHT_REPLANS: u64 = 3u64
+
 pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[Report, Fail] waits {
+    night(env, dry, evidence, NIGHT_REPLANS)
+}
+
+/// What the opening found once it held the writer lock.
+type Opening = Opened | Moved(control.nightly.Decision)
+
+/// Records tonight's opening (no-work or planned) only if the ledger, as it stands once the
+/// writer lock is held, still yields the same decision; a colliding writer is waited out by
+/// `hold`, and whatever it committed is decided on again.
+fn opening(
+    env: Env,
+    decided: control.nightly.Decision,
+    sha: String,
+    rows: List[String],
+    r: List[String],
+) -> Result[Opening, Fail] waits {
+    let held = hold(env)?
+    let mut l = ledger.index.open(held, env.root) ?=> |e| index_fail(e)
+    let now = control.nightly.decide(l.state, env.now, sha, false, rows)
+    if now != decided {
+        return Ok(Moved(now))
+    }
+    ledger.index.commit(held, mut l, [clone(r)]) ?=> |e| index_fail(e)
+    Ok(Opened)
+}
+
+/// A night's close: the record that stands, and the counts and deltas behind it when this run
+/// wrote it (None when another run had closed the night already).
+type Closing {
+    record: List[String],
+    ours: Option[(control.series.Counts, List[control.series.Delta])]
+}
+
+/// Closes the night once. Under the writer lock, a night another run already closed keeps
+/// its record and nothing is written; otherwise the night is counted on the ledger as it
+/// stands then and its closing record is committed in the same hold.
+fn close_once(
+    env: Env,
+    f: control.nightly.Flight,
+    ran: Option[List[String]],
+    failure: Option[String],
+) -> Result[Closing, Fail] waits {
+    let held = hold(env)?
+    let mut l = ledger.index.open(held, env.root) ?=> |e| index_fail(e)
+    if let Some(n) = map.get(l.state.nightly, f.day) {
+        if n.state != control.nightly.PLANNED {
+            let kept = control.nightly.record(
+                n.day,
+                clone(n.state),
+                clone(n.base),
+                clone(n.head),
+                clone(n.reason),
+            )
+            return Ok(Closing(record: kept, ours: None))
+        }
+    }
+    let executed = match ran {
+        Some(r) => clone(r),
+        None => control.series.executed(l.state, registry.rows(), f.rows, f.head),
+    }
+    let (card, deltas) = control.series.count(
+        registry.rows(),
+        l.state.admissions,
+        f.rows,
+        executed,
+        // A first night's base is its own head: it compares against nothing.
+        if f.base == f.head {
+            map.new()
+        } else {
+            cells_at(l.state, f.base)
+        },
+        cells_at(l.state, f.head),
+    )
+    let closing = control.nightly.close(f, card, failure)
+    ledger.index.commit(held, mut l, [clone(closing)]) ?=> |e| index_fail(e)
+    Ok(Closing(record: closing, ours: Some((card, deltas))))
+}
+
+fn decision_text(d: control.nightly.Decision) -> String {
+    match d {
+        Closed(why) => "closed: \(why)",
+        NoWork(why) => "no work: \(why)",
+        Fly(f) => "flight day \(f.day) base \(f.base) head \(f.head)",
+    }
+}
+
+fn night(
+    env: Env,
+    dry: bool,
+    evidence: Option[args.Evidence],
+    replans: u64,
+) -> Result[Report, Fail] waits {
     let (d, p) = load(env)?
     let l = read(env)?
     let sha = head(env)?
     let day = control.nightly.day_of(env.now)
-    match control.nightly.decide(l.state, env.now, sha, false, registry.nightly_rows(p)) {
+    let rows = registry.nightly_rows(p)
+    let decided = control.nightly.decide(l.state, env.now, sha, false, clone(rows))
+    match decided {
         Closed(why) => Ok(said("nightly closed: \(why)\n")),
         NoWork(why) => {
             let base = match control.nightly.base(l.state) {
@@ -562,8 +664,10 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
             if dry {
                 return Ok(said("nightly no work: \(why)\nwould record: \(line(r))\n"))
             }
-            commit(env, [r])?
-            Ok(said("nightly no work: \(why)\n"))
+            match opening(env, clone(decided), sha, rows, r)? {
+                Opened => Ok(said("nightly no work: \(why)\n")),
+                Moved(now) => replan(env, evidence, replans, now),
+            }
         },
         Fly(f) => {
             let mut text = "nightly flight day \(f.day): base \(f.base) head \(f.head)\(pick(f.rebase, " (rebase)", "")), \(list.len(f.rows)) rows, prep \(f.prep_left) s, last lease start in \(f.lease_left) s\n"
@@ -572,11 +676,12 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
                 return Ok(said(text))
             }
             // Local evidence measures tonight's head on this host instead of the remote
-            // boxes, and its rows are tonight's declared set. Evidence of another commit is
-            // refused outright. Every row is verified before anything is recorded: one refused
-            // row (a malformed answer, a missing counter) publishes nothing and fails the
-            // night naming each refusal.
-            let mut declared = clone(f.rows)
+            // boxes. Only tonight's declared rows are taken from it: a directory of any other
+            // row is ignored, and a declared row it lacks stays declared and fails the night,
+            // so partial evidence never advances BASE nor credits a row it did not measure.
+            // Evidence of another commit is refused outright. Every row is verified before
+            // anything is recorded: one refused row (a malformed answer, a missing counter)
+            // publishes nothing and fails the night naming each refusal.
             let mut ran: Option[List[String]] = None
             let mut local: Option[List[List[String]]] = None
             let mut refused: Option[String] = None
@@ -590,7 +695,11 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
                 let mut present: List[String] = list.new()
                 for r in registry.perf_rows(p) {
                     if let Ok(_) = std.dir.narrow(base, r.id) {
-                        list.push(mut present, clone(r.id))
+                        if list.contains(f.rows, r.id) {
+                            list.push(mut present, clone(r.id))
+                        } else {
+                            string.push(mut text, "ignored \(r.id): not a row of tonight's set\n")
+                        }
                     }
                 }
                 admissible(registry.rows(), present, d, ev.host, present)
@@ -604,7 +713,7 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
                     }
                 }
                 string.push(
-                    mut text, "measured \(list.len(present)) rows from \(ev.dir) on \(ev.host)\n",
+                    mut text, "measured \(list.len(present)) of \(list.len(f.rows)) rows from \(ev.dir) on \(ev.host)\n",
                 )
                 if list.is_empty(why) {
                     let recs = records(
@@ -628,21 +737,18 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
                         "\(list.len(why)) of \(list.len(present)) rows refused, nothing published: \(why[0u64])",
                     )
                 }
-                declared = clone(present)
                 ran = Some(present)
             }
-            commit(
-                env,
-                [
-                    control.nightly.record(
-                        f.day,
-                        control.nightly.PLANNED,
-                        f.base,
-                        f.head,
-                        string.from("flying"),
-                    ),
-                ],
-            )?
+            let planned = control.nightly.record(
+                f.day,
+                control.nightly.PLANNED,
+                f.base,
+                f.head,
+                string.from("flying"),
+            )
+            if let Moved(now) = opening(env, clone(decided), sha, rows, planned)? {
+                return replan(env, evidence, replans, now)
+            }
             let failure: Option[String] = match refused {
                 Some(why) => Some(clone(why)),
                 None => match local {
@@ -653,31 +759,13 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
                     None => fly(env, d, p, f),
                 },
             }
-            let after = read(env)?
-            let executed = match ran {
-                Some(r) => clone(r),
-                None => control.series.executed(after.state, registry.rows(), declared, f.head),
+            let c = close_once(env, f, ran, failure)?
+            let Some((card, deltas)) = c.ours else {
+                string.push(mut text, "already closed by another run: \(line(c.record))\n")
+                return Ok(said(text))
             }
-            let (
-                card,
-                deltas,
-            ) = control.series.count(
-                registry.rows(),
-                after.state.admissions,
-                declared,
-                executed,
-                // A first night's base is its own head: it compares against nothing.
-                if f.base == f.head {
-                    map.new()
-                } else {
-                    cells_at(after.state, f.base)
-                },
-                cells_at(after.state, f.head),
-            )
-            let closing = control.nightly.close(f, card, failure)
-            commit(env, [clone(closing)])?
-            string.push(mut text, "closed: \(line(closing))\n")
-            if closing[2u64] == control.nightly.FAILED {
+            string.push(mut text, "closed: \(line(c.record))\n")
+            if c.record[2u64] == control.nightly.FAILED {
                 return Error(Unavailable(text))
             }
             if f.rebase || list.is_empty(card.regressed) {
@@ -691,6 +779,21 @@ pub fn nightly(env: Env, dry: bool, evidence: Option[args.Evidence]) -> Result[R
             Error(Regression(text))
         },
     }
+}
+
+/// Decides again after the ledger moved under the opening, a bounded number of times.
+fn replan(
+    env: Env,
+    evidence: Option[args.Evidence],
+    replans: u64,
+    now: control.nightly.Decision,
+) -> Result[Report, Fail] waits {
+    if replans == 0u64 {
+        return Error(Unavailable(
+            "the ledger kept moving under the nightly opening; last decision \(decision_text(now))",
+        ))
+    }
+    night(env, false, evidence, replans - 1u64)
 }
 
 /// Every host class the selected rows need, with those rows, in catalog order.
@@ -1283,10 +1386,7 @@ fn ingest_kyber(env: Env, raw: String) -> Result[Report, Fail] waits {
 
 pub fn maintain(env: Env, what: String) -> Result[Report, Fail] waits {
     if what == "compact" {
-        let held = match ledger.index.lock(env.root) {
-            Ok(take h) => take h,
-            Error(e) => return Error(index_fail(e)),
-        }
+        let held = hold(env)?
         let mut l = ledger.index.open(held, env.root) ?=> |e| index_fail(e)
         let r = ledger.retain.run(held, mut l, env.now) ?=> |e| index_fail(e)
         return Ok(said(
