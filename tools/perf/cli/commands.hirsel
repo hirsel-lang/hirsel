@@ -544,8 +544,8 @@ fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
             )
         }
         let out = "kits/\(q.sha)/\(k.family)"
-        return match build_kit(env, k, CHECKOUT, BENCHMARKS, out) {
-            Ok(n) => (string.from("ok"), "\(out): \(n)"),
+        return match stage(env, k.family, q.sha, out) {
+            Ok(()) => (string.from("ok"), "staged \(out)"),
             Error(f) => (string.from("build-error"), fail_text(f)),
         }
     }
@@ -939,6 +939,9 @@ fn fly(
                 return Some("\(h.decl.id) has no remote transport for timed windows")
             }
             let at = "kits/\(sha)/\(family)"
+            if let Error(e) = stage(env, family, sha, at) {
+                return Some("cannot stage \(at): \(fail_text(e))")
+            }
             let Ok(dir) = std.dir.narrow(env.data, at) else {
                 return Some("no staged \(family) kit at \(at)/\(host.bundle.MANIFEST_NAME)")
             }
@@ -991,6 +994,110 @@ fn fly(
         }
     }
     None
+}
+
+/// Stages kits/SHA/FAMILY once: detaches the checkout at sha, builds the family's kit in a
+/// scratch directory, writes and verifies its manifest, then renames it into place. A kit
+/// already staged there is kept as it is; fly checks it against the request either way.
+fn stage(env: Env, family: String, sha: String, at: String) -> Result[(), Fail] waits {
+    if let Ok(d) = std.dir.narrow(env.data, at) {
+        if let Some(_) = read_text(d, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)? {
+            return Ok(())
+        }
+        return Error(Invalid(
+            "\(at) exists without \(host.bundle.MANIFEST_NAME); remove it to restage",
+        ))
+    }
+    let Some(k) = registry.kit(family) else {
+        return Error(Invalid(
+            "no native kit recipe for \(family); kits: \(registry.kit_families())",
+        ))
+    }
+    if !model.wire.is_commit(sha) {
+        return Error(Invalid("\(sha) is not a commit"))
+    }
+    let _ = exec(env, GIT, ["fetch", "--quiet", "origin", "main"], CHECKOUT, 120u64)?
+    let _ = exec(env, GIT, ["checkout", "--quiet", "--detach", clone(sha)], CHECKOUT, 120u64)?
+    if k.family == "store" {
+        let _ = build_kit(env, k, CHECKOUT, BENCHMARKS, at)?
+        return Ok(())
+    }
+    let mut work = string.with_capacity(64)
+    string.push(mut work, "kit-build-")
+    let _ = std.dir.create_temp(env.data, mut work)
+        ?=> |e| Unavailable("kit workspace: \(host.durable.io_text(e))")
+    let result = publish_kit(env, k, sha, work, at)
+    std.dir.remove_all(env.data, work)
+        ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
+    result
+}
+
+fn publish_kit(
+    env: Env,
+    k: registry.Kit,
+    sha: String,
+    work: String,
+    at: String,
+) -> Result[(), Fail] waits {
+    let built = "\(work)/kit"
+    let _ = build_kit(env, k, CHECKOUT, BENCHMARKS, built)?
+    let kit = std.dir.narrow(env.data, built) ?=> |_| Invalid("cannot open \(built)")
+    let text = kit_manifest(
+        k.family,
+        sha,
+        host.bundle.scan(kit) ?=> |e| Producer(host.bundle.bundle_error_text(e)),
+    )?
+    let digest = std.sha256.hex(string.as_bytes(text))
+    put(kit, host.bundle.MANIFEST_NAME, text)?
+    let _ = host.bundle.verify(kit, digest, k.family, sha)
+        ?=> |e| Producer(host.bundle.bundle_error_text(e))
+    let _ = subdir(env.data, "kits/\(sha)")?
+    match core.host.rename_dir(env.data, built, at) {
+        Ok(()) => Ok(()),
+        Error(
+            Exists,
+        ) => Error(Unavailable("\(at) appeared while staging; fly checks it next time")),
+        Error(e) => Error(Unavailable("publish \(at): \(host.durable.io_text(e))")),
+    }
+}
+
+/// The manifest of a built kit tree: every regular file in byte order of its path. A link or
+/// special file is refused, since the receiver would not copy it.
+pub fn kit_manifest(
+    family: String,
+    sha: String,
+    found: List[host.bundle.Found],
+) -> Result[String, Fail] {
+    let mut files: List[host.bundle.Entry] = list.new()
+    for f in found {
+        match f.node {
+            FileNode(
+                size,
+                digest,
+            ) => list.push(
+                mut files,
+                host.bundle.Entry(path: clone(f.path), size: size, sha256: clone(digest)),
+            ),
+            DirNode => (),
+            _ => return Error(Producer("\(f.path) in the \(family) kit is not a regular file")),
+        }
+    }
+    if list.is_empty(files) {
+        return Error(Producer("the \(family) kit is empty"))
+    }
+    list.sort(
+        mut files,
+        fn(a: host.bundle.Entry, b: host.bundle.Entry) -> Order {
+            list.compare_bytes(string.as_bytes(a.path), string.as_bytes(b.path))
+        },
+    )
+    Ok(host
+        .bundle
+        .render_manifest(host.bundle.Manifest(
+        kit: clone(family),
+        source: clone(sha),
+        files: take files,
+    )))
 }
 
 fn ask_box(
