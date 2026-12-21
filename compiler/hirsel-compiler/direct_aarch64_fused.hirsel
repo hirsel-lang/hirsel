@@ -188,3 +188,445 @@ fn shifted_logic(mut ops: List[Op], b: ir.Body, s: Sel, uses: List[u64], k: u64,
     store_to(mut ops, s, ir.value_name(v), dst)
     true
 }
+
+// x6 and x7 lie outside both the argument registers and the allocation pool.
+// Never borrow ip0: a parallel move cycle can stay open across an entire run.
+const READ_PTR: u8 = 6
+
+const WRITE_PTR: u8 = 7
+
+fn loop_scratch(r: u8) -> bool {
+    r == READ_PTR || r == WRITE_PTR || r == aarch64.FAR || r == T2
+}
+
+type WordSide {
+    base: u8,
+    off: u64,
+}
+
+type WordMove {
+    read: bool,
+    src: WordSide,
+    dst: WordSide,
+    reg: u8,
+    end: u64,
+}
+
+fn far_page(op: Op) -> Option[u64] {
+    if let Do(
+        aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: rd, rn: rn, imm: imm),
+    ) = op && rd == aarch64.FAR && rn == aarch64.SP {
+        return Some(imm)
+    }
+    None
+}
+
+fn memory_word(ops: List[Op], at: u64) -> Option[(WordSide, u8, bool, u64)] {
+    if at >= list.len(ops) {
+        return None
+    }
+    let page = far_page(ops[at])
+    let j = if page == None {
+        at
+    } else {
+        at + 1
+    }
+    if j >= list.len(ops) {
+        return None
+    }
+    let Do(
+        aarch64.Scaled(access: kind, size: aarch64.Double, rt: r, rn: base, offset: off),
+    ) = ops[j] else {
+        return None
+    }
+    if loop_scratch(r) || (kind != aarch64.Load && kind != aarch64.Store) {
+        return None
+    }
+    let side = if let Some(hi) = page {
+        if base != aarch64.FAR {
+            return None
+        }
+        WordSide(base: aarch64.SP, off: hi + off)
+    } else {
+        if loop_scratch(base) {
+            return None
+        }
+        WordSide(base: base, off: off)
+    }
+    Some((side, r, kind == aarch64.Load, j + 1))
+}
+
+fn word_move(ops: List[Op], at: u64) -> Option[WordMove] {
+    let (a, r, load, next) = memory_word(ops, at)?
+    if !load {
+        if a.base != aarch64.SP {
+            return None
+        }
+        return Some(WordMove(read: false, src: a, dst: a, reg: r, end: next))
+    }
+    let (b, t, again, end) = memory_word(ops, next)?
+    if again
+        || r != t
+        || r == aarch64.ZR
+        || r == a.base
+        || r == b.base
+        || (a.base != aarch64.SP && b.base != aarch64.SP) {
+        return None
+    }
+    Some(WordMove(read: true, src: a, dst: b, reg: r, end: end))
+}
+
+fn next_side(a: WordSide, b: WordSide) -> Option[bool] {
+    if a.base != b.base {
+        return None
+    }
+    if a.off + 8 == b.off {
+        Some(true)
+    } else if b.off + 8 == a.off {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn pair_start(side: WordSide, up: bool) -> u64 {
+    if up {
+        side.off
+    } else {
+        side.off - 8
+    }
+}
+
+fn pair_cursor(mut out: List[Op], r: u8, side: WordSide, up: bool) {
+    adjust(mut out, false, r, side.base, pair_start(side, up))
+}
+
+fn step_pair(mut out: List[Op], load: bool, base: u8, first: u8, last: u8, up: bool) {
+    emit(
+        mut out,
+        aarch64.Pair(
+            load: load,
+            width: aarch64.X64,
+            index: aarch64.Post,
+            rt: if up {
+                first
+            } else {
+                last
+            },
+            rt2: if up {
+                last
+            } else {
+                first
+            },
+            rn: base,
+            offset: if up {
+                16
+            } else {
+                -16
+            },
+        ),
+    )
+}
+
+// Two pairs cost less than the loop even when both sides need cursors.
+// Use SP directly when both pair offsets fit the signed seven-bit field.
+fn short_side(mut out: List[Op], r: u8, side: WordSide, up: bool) -> bool {
+    if pair_start(side, up)
+        <= (
+            if up {
+                488u64
+            } else {
+                504u64
+            }
+        ) {
+        return true
+    }
+    pair_cursor(mut out, r, side, up)
+    false
+}
+
+fn short_pair(
+    mut out: List[Op],
+    load: bool,
+    side: WordSide,
+    up: bool,
+    data: u8,
+    near: bool,
+    i: u64,
+) {
+    if !near {
+        step_pair(
+            mut out,
+            load,
+            if load {
+                READ_PTR
+            } else {
+                WRITE_PTR
+            },
+            T2,
+            data,
+            up,
+        )
+        return
+    }
+    let start = pair_start(side, up)
+    let off = if up {
+        start + i * 16
+    } else {
+        start - i * 16
+    }
+    emit(
+        mut out,
+        aarch64.Pair(
+            load: load,
+            width: aarch64.X64,
+            index: aarch64.Offset,
+            rt: if up {
+                T2
+            } else {
+                data
+            },
+            rt2: if up {
+                data
+            } else {
+                T2
+            },
+            rn: aarch64.SP,
+            offset: int.narrow(off),
+        ),
+    )
+}
+
+fn step_word(mut out: List[Op], access: aarch64.Access, base: u8, r: u8, up: bool) {
+    emit(mut out, aarch64.Scaled(access: access, size: aarch64.Double, rt: r, rn: base, offset: 0))
+    adjust(mut out, !up, base, base, 8)
+}
+
+fn rezero(op: Op, r: u8) -> bool {
+    if let Do(aarch64.MoveWide(op: aarch64.Movz, rd: rd, imm: 0, ..)) = op {
+        return rd == r
+    }
+    false
+}
+
+fn move_loop(ops: List[Op], start: u64, zero: Option[u8], mut out: List[Op]) -> Option[u64] {
+    let first = word_move(ops, start)?
+    let paired = first.src.base == aarch64.SP && first.dst.base == aarch64.SP
+    let mut prev = first
+    let mut n = 1u64
+    let mut end = start
+    let mut read_up = false
+    let mut write_up = false
+    while prev.end < list.len(ops) && n < 65535 {
+        let mut j = prev.end
+        if !first.read && zero == Some(first.reg) && rezero(ops[j], first.reg) {
+            j += 1
+        }
+        let Some(next) = word_move(ops, j) else {
+            break
+        }
+        if next.read != first.read || next.reg != first.reg {
+            break
+        }
+        let Some(a) = next_side(prev.src, next.src) else {
+            break
+        }
+        let Some(b) = next_side(prev.dst, next.dst) else {
+            break
+        }
+        if n > 1 && (a != read_up || b != write_up) {
+            break
+        }
+        // LDP advances the second read ahead of the first store, never across a dependency.
+        if paired && first.read && n % 2 == 1 && prev.dst.off == next.src.off {
+            break
+        }
+        read_up = a
+        write_up = b
+        n += 1
+        prev = next
+        if !paired || n % 2 == 0 {
+            end = next.end
+        }
+    }
+    if n < 4 {
+        return None
+    }
+    let count = if paired {
+        n / 2
+    } else {
+        n
+    }
+    let words = if first.read {
+        if paired {
+            count * 4
+        } else {
+            count * 2
+        }
+    } else if first.dst.off <= 504 || prev.dst.off <= 504 {
+        count
+    } else {
+        count * 2
+    }
+    ir.clear(mut out)
+    if paired && first.read && count == 2 {
+        let near_src = short_side(mut out, READ_PTR, first.src, read_up)
+        let near_dst = short_side(mut out, WRITE_PTR, first.dst, write_up)
+        for i in 0u64 .. count {
+            short_pair(mut out, true, first.src, read_up, first.reg, near_src, i)
+            short_pair(mut out, false, first.dst, write_up, first.reg, near_dst, i)
+        }
+        if list.len(out) < words {
+            return Some(end)
+        }
+        return None
+    }
+    if paired {
+        if first.read {
+            pair_cursor(mut out, READ_PTR, first.src, read_up)
+        }
+        pair_cursor(mut out, WRITE_PTR, first.dst, write_up)
+    } else {
+        // A field may alias the frame. Retain the scalar load/store order.
+        adjust(mut out, false, READ_PTR, first.src.base, first.src.off)
+        adjust(mut out, false, WRITE_PTR, first.dst.base, first.dst.off)
+    }
+    emit(
+        mut out,
+        aarch64.MoveWide(
+            op: aarch64.Movz,
+            width: aarch64.X64,
+            rd: aarch64.FAR,
+            imm: count,
+            shift: 0,
+        ),
+    )
+    let top = list.len(out)
+    if paired {
+        let other = if first.read {
+            T2
+        } else {
+            first.reg
+        }
+        if first.read {
+            step_pair(mut out, true, READ_PTR, other, first.reg, read_up)
+        }
+        step_pair(mut out, false, WRITE_PTR, other, first.reg, write_up)
+    } else {
+        step_word(mut out, aarch64.Load, READ_PTR, first.reg, read_up)
+        step_word(mut out, aarch64.Store, WRITE_PTR, first.reg, write_up)
+    }
+    // SUB and CBNZ leave flags live through the transfer.
+    adjust(mut out, true, aarch64.FAR, aarch64.FAR, 1)
+    let back: i64 = int.narrow((list.len(out) - top) * 4)
+    emit(
+        mut out,
+        aarch64.CompareBranch(nonzero: true, width: aarch64.X64, rt: aarch64.FAR, offset: -back),
+    )
+    if list.len(out) < words {
+        Some(end)
+    } else {
+        None
+    }
+}
+
+fn fold_word_address(mut ops: List[Op], at: u64, base: u8, off: u64) -> bool {
+    let mut j = at + 1
+    if j < list.len(ops) && far_page(ops[j]) != None {
+        j += 1
+    }
+    if j < list.len(ops) {
+        if let Do(
+            aarch64.Scaled(access: aarch64.Load, rt: r, rn: src, ..),
+        ) = ops[j] && r == T0 && src != T1 {
+            j += 1
+        }
+    }
+    if j >= list.len(ops) {
+        return false
+    }
+    let Do(
+        aarch64.Scaled(access: kind, size: aarch64.Double, rt: r, rn: rn, offset: 0),
+    ) = ops[j] else {
+        return false
+    }
+    if rn != T1 {
+        return false
+    }
+    ops[j] = Do(aarch64.Scaled(access: kind, size: aarch64.Double, rt: r, rn: base, offset: off))
+    true
+}
+
+fn writes_far(op: Op) -> bool {
+    match op {
+        Do(aarch64.Scaled(access: kind, rt: r, ..)) => r == aarch64.FAR && kind != aarch64.Store,
+        _ => false,
+    }
+}
+
+fn compact_frame_moves(mut ops: List[Op]) {
+    let mut at = 0u64
+    for j in 0u64 .. list.len(ops) {
+        if let WordAddress(base: r, offset: off) = ops[j] {
+            if fold_word_address(mut ops, j, r, off) {
+                continue
+            }
+        }
+        if at != j {
+            ops[at] = ops[j]
+        }
+        at += 1
+    }
+    ir.truncate(mut ops, at)
+    let mut page: Option[u64] = None
+    let mut out: List[Op] = ir.empty_list()
+    let mut j = 0u64
+    at = 0
+    while j < list.len(ops) {
+        let op = ops[j]
+        let high = far_page(op)
+        let memory = match op {
+            Do(aarch64.Scaled(size: aarch64.Double, ..)) => true,
+            _ => high != None,
+        }
+        if memory && j + 4 < list.len(ops) {
+            let zero = if at > 0 {
+                match ops[at - 1] {
+                    Do(aarch64.MoveWide(op: aarch64.Movz, rd: r, imm: 0, ..)) => Some(r),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+            if let Some(end) = move_loop(ops, j, zero, mut out) {
+                list.copy_from_slice(mut ops, at, out)
+                at += list.len(out)
+                j = end
+                page = None
+                continue
+            }
+        }
+        if high != None {
+            if page == high {
+                j += 1
+                continue
+            }
+            page = high
+        } else if !memory || writes_far(op) {
+            page = None
+        }
+        if at != 0 {
+            if let Some(pair) = paired_moves(ops[at - 1], op) {
+                ops[at - 1] = pair
+                j += 1
+                continue
+            }
+        }
+        if j != at {
+            ops[at] = op
+        }
+        at += 1
+        j += 1
+    }
+    ir.truncate(mut ops, at)
+}
