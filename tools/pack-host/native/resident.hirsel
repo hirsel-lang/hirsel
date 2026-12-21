@@ -1,3 +1,8 @@
+type Session {
+    child: u64,
+    socket: u64
+}
+
 type Server {
     lock: u64,
     listener: u64,
@@ -112,8 +117,13 @@ fn children_of(s: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn session_slot(s: u64, i: u64) -> u64 noalloc {
+    children_of(s) + i * bytes[Session]
+}
+
+@private_kernel
 fn request_of(s: u64) -> u64 noalloc {
-    children_of(s) + 256
+    session_slot(s, clients())
 }
 
 @private_kernel
@@ -123,7 +133,7 @@ fn line_of(s: u64) -> u64 noalloc {
 
 @private_kernel
 fn server_bytes() -> u64 noalloc {
-    bytes[Server] + 528 + 2 * frame_limit()
+    line_of(0) + frame_limit()
 }
 
 @private_kernel
@@ -163,51 +173,124 @@ fn fd_or_none(fd: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn address(a: u64, name: u64, n: u64, parent: u64) -> u64 noalloc {
+fn private_dir(parent: u64, path: u64) -> u64 noalloc {
+    let dir = os_openat(parent, path, o_directory() | o_nofollow() | o_cloexec(), 0)
+    if failed(dir) {
+        dir
+    } else {
+        let st = rt.stack_alloc(160, 8)
+        let checked = os_fstat(dir, st)
+        if failed(checked) || st_uid(st) != os_geteuid() || (st_mode(st) & 0x3f) != 0 {
+            let closed = os_close(dir)
+            if failed(checked) {
+                checked
+            } else {
+                0 - 1
+            }
+        } else {
+            dir
+        }
+    }
+}
+
+@private_kernel
+fn runtime_dir(root: u64, create: bool) -> u64 noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    // A trailing slash would let openat follow a final symlink despite O_NOFOLLOW.
+    let mut len = text_len(root)
+    while len > 1 && rt.load8(root + len - 1) == 47 {
+        len = len - 1
+        rt.store8(root + len, 0)
+    }
+    let automatic = len == 0
+    let base = if automatic {
+        if os_user_runtime(path) {
+            private_dir(at_fdcwd(), path)
+        } else {
+            0 - 2
+        }
+    } else {
+        private_dir(at_fdcwd(), root)
+    }
+    if failed(base) && !automatic {
+        base
+    } else {
+        let parent = if failed(base) {
+            at_fdcwd()
+        } else {
+            base
+        }
+        if failed(base) {
+            // /tmp/hirsel-<uid>
+            rt.store64(path, 0x7269682f706d742f)
+            rt.store64(path + 8, 0x2d6c6573)
+            let n = decimal(path + 12, os_geteuid())
+            rt.store8(path + 12 + n, 0)
+        } else {
+            rt.store64(path, 0x6c6573726968)
+        }
+        let made = if create {
+            os_mkdirat(parent, path, 448)
+        } else {
+            0
+        }
+        let dir = if failed(made) && made != 0 - 17 {
+            made
+        } else {
+            private_dir(parent, path)
+        }
+        close_valid(base)
+        dir
+    }
+}
+
+@private_kernel
+fn address(a: u64, name: u64, n: u64, parent: u64, compiler: bool, create: bool) -> u64 noalloc {
     rt.store64(parent, no_fd())
-    if n == 0 || n >= sun_path_max() || find_byte(name, n, 0) != n {
+    if n == 0 || n >= 4096 || (!compiler && n >= sun_path_max()) || find_byte(name, n, 0) != n {
         22
     } else {
-        let path = rt.stack_alloc(112, 8)
+        let path = rt.stack_alloc(4096, 8)
         rt.copy(path, name, n)
         rt.store8(path + n, 0)
-        let slash = find_byte(path, n, 47)
-        let mut leaf = path
-        let mut bad = false
-        if slash < n {
-            rt.store8(path + slash, 0)
-            bad = slash == 0 || (slash == 2 && rt.load8(path) == 46 && rt.load8(path + 1) == 46)
-            leaf = path + slash + 1
+        let split = last_byte(path, n, 47)
+        let leaf = path + split
+        let runtime = compiler && rt.load8(path) == 47
+        if split != 0 {
+            rt.store8(leaf - 1, 0)
         }
-        let leaf_len = path + n - leaf
-        if bad || leaf_len == 0 || dot_name(leaf) || find_byte(leaf, leaf_len, 47) != leaf_len {
+        if split == n
+            || dot_name(leaf)
+            || (
+                !runtime
+                    && split != 0
+                    && (
+                        split == 1
+                            || (split == 3 && dot_name(path))
+                            || find_byte(path, split - 1, 47) != split - 1
+                    )
+            ) {
             22
         } else {
-            let dir = os_openat(
-                at_fdcwd(),
-                if slash < n {
-                    path
-                } else {
-                    rt.global(dot_text)
-                },
-                o_directory() | o_nofollow() | o_cloexec(),
-                0,
-            )
-            rt.store64(parent, fd_or_none(dir))
-            let st = rt.stack_alloc(160, 8)
-            let checked = if failed(dir) {
-                dir
+            let dir = if runtime {
+                runtime_dir(path, create)
             } else {
-                os_fstat(dir, st)
+                private_dir(
+                    at_fdcwd(),
+                    if split == 0 {
+                        rt.global(dot_text)
+                    } else {
+                        path
+                    },
+                )
             }
-            if failed(checked) {
-                0 - checked
-            } else if st_uid(st) != os_geteuid() || (st_mode(st) & 0x3f) != 0 {
-                1
+            rt.store64(parent, fd_or_none(dir))
+            if failed(dir) {
+                0 - dir
             } else {
                 rt.zero(a, sockaddr_bytes())
                 sockaddr_set_unix(a)
-                if unix_path(sun_path(a), dir, leaf, leaf_len) == 0 {
+                if unix_path(sun_path(a), dir, leaf, n - split) == 0 {
                     e_nametoolong()
                 } else {
                     0
@@ -218,21 +301,28 @@ fn address(a: u64, name: u64, n: u64, parent: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn release_session(slot: u64) noalloc {
+    let session = rt.borrow_mut(Session, slot)
+    c_void.hpr_close(session.child)
+    close_valid(session.socket)
+    session.child = 0
+}
+
+@private_kernel
 fn sweep(s: u64) -> u64 noalloc {
     let mut count = 0
     let mut failure = 0
     let mut i = 0
     while failure == 0 && i < clients() {
-        let slot = children_of(s) + i * 8
-        let child = rt.load64(slot)
+        let slot = session_slot(s, i)
+        let child = rt.borrow(Session, slot).child
         if child != 0 {
             let info = rt.stack_alloc(40, 8)
             let rc = signed32(c.hpr_reap(child, info, 5))
             if rc >= 0x8000000000000000 {
                 failure = rc
             } else if rc != 0 {
-                c_void.hpr_close(child)
-                rt.store64(slot, 0)
+                release_session(slot)
                 let server = rt.borrow_mut(Server, s)
                 server.last = millis()
             } else {
@@ -259,24 +349,50 @@ pub fn hirsel_core_hpr_close_local(s: u64) noalloc {
         && same_file(current, identity_of(s)) {
         let removed = os_unlinkat(at_fdcwd(), path, 0)
     }
+    // Acknowledge once admission has closed. End session input so idle
+    // compilers see EOF, leaving their output open for the current reply.
+    if server.stopping && valid(server.client) {
+        let sent = os_send(server.client, rt.global(stopped_text), 8, msg_nosignal())
+    }
+    close_valid(server.client)
     let mut i = 0
     while i < clients() {
-        let child = rt.load64(children_of(s) + i * 8)
-        if child != 0 {
-            let signalled = c.hpr_signal(child, 0)
+        let session = rt.borrow_mut(Session, session_slot(s, i))
+        if session.child != 0 {
+            if server.stopping {
+                let ended = os_shutdown_read(session.socket)
+                // Each client should see EOF as soon as its own child exits.
+                close_valid(session.socket)
+                session.socket = no_fd()
+            } else {
+                let signalled = c.hpr_signal(session.child, 0)
+            }
         }
         i = i + 1
     }
     let end = millis() + 5000
     i = 0
+    let info = rt.stack_alloc(40, 8)
     while i < clients() {
-        let child = rt.load64(children_of(s) + i * 8)
+        let slot = session_slot(s, i)
+        let child = rt.borrow(Session, slot).child
         if child != 0 {
-            let now = millis()
-            if now < end {
-                let observed = c.hpr_observe(child, 0xffffffff, end - now)
+            let mut waiting = true
+            while waiting {
+                let now = millis()
+                if !server.stopping && now >= end {
+                    waiting = false
+                } else {
+                    let timeout = if server.stopping {
+                        0x7fffffff
+                    } else {
+                        end - now
+                    }
+                    let observed = signed32(c.hpr_observe(child, 0xffffffff, timeout))
+                    waiting = observed == 0 || (observed == 1 && c.hpr_reap(child, info, 5) == 0)
+                }
             }
-            c_void.hpr_close(child)
+            release_session(slot)
         }
         i = i + 1
     }
@@ -284,12 +400,6 @@ pub fn hirsel_core_hpr_close_local(s: u64) noalloc {
     close_valid(server.dir)
     close_valid(server.parent)
     close_valid(server.lock)
-    if valid(server.client) {
-        if server.stopping {
-            let sent = os_send(server.client, rt.global(stopped_text), 8, msg_nosignal())
-        }
-        let closed = os_close(server.client)
-    }
     c_void.free(server.argv)
     c_void.free(s)
 }
@@ -453,7 +563,14 @@ fn listen_setup(
         server.image = serving()
     }
     if error == 0 {
-        error = address(address_of(s), name, len, s + rt.offset_of(Server, parent))
+        error = address(
+            address_of(s),
+            name,
+            len,
+            s + rt.offset_of(Server, parent),
+            valid(image),
+            true,
+        )
     }
     if error == 0 && valid(image) {
         if argc == 0 || rt.load8(argv + argc - 1) != 0 || idle == 0 || idle > 9223372036854775 {
@@ -550,7 +667,7 @@ pub fn hirsel_core_hpr_reply_local(s: u64, raw: u64, n: u64) -> u64 noalloc {
 fn start_session(s: u64, fd: u64) -> u64 noalloc {
     let server = rt.borrow_mut(Server, s)
     let mut i = 0
-    while i < clients() && rt.load64(children_of(s) + i * 8) != 0 {
+    while i < clients() && rt.borrow(Session, session_slot(s, i)).child != 0 {
         i = i + 1
     }
     if i == clients() {
@@ -588,7 +705,9 @@ fn start_session(s: u64, fd: u64) -> u64 noalloc {
             error,
             1,
         )
-        rt.store64(children_of(s) + i * 8, child)
+        let session = rt.borrow_mut(Session, session_slot(s, i))
+        session.child = child
+        session.socket = fd
         rt.load32(error)
     }
 }
@@ -603,7 +722,6 @@ fn session_request(s: u64, fd: u64, limit: u64) -> u64 noalloc {
         if start_session(s, fd) != 0 {
             let replied = hirsel_core_hpr_reply_local(s, rt.global(unavailable_text), 12)
         } else {
-            let closed = os_close(fd)
             let server = rt.borrow_mut(Server, s)
             server.client = no_fd()
         }
@@ -690,7 +808,9 @@ fn read_command(s: u64, fd: u64) -> u64 noalloc {
 @private_kernel
 pub fn hirsel_core_hpr_next_local(s: u64) -> u64 noalloc {
     let server = rt.borrow_mut(Server, s)
-    if valid(server.client) {
+    if server.image != serving() && c.hirsel_core_pack_terminated() != 0 {
+        11
+    } else if valid(server.client) {
         0 - 16
     } else {
         let running = sweep(s)
@@ -729,7 +849,7 @@ pub fn hirsel_core_hpr_next_local(s: u64) -> u64 noalloc {
 pub fn hirsel_core_hpr_stop_local(name: u64, n: u64) -> u64 noalloc {
     let a = rt.stack_alloc(112, 8)
     let parent = rt.stack_alloc(8, 8)
-    let rc = address(a, name, n, parent)
+    let rc = address(a, name, n, parent, true, false)
     if rc != 0 {
         close_valid(rt.load64(parent))
         rc

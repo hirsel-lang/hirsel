@@ -162,18 +162,71 @@ fn module_server(
     )
 }
 
-fn resident(b: Build, tmp: Dir, path: String, socket: String) -> Result[(), String] waits {
-    let _ = capture(b, command("fixtures", path, ["--", "./process", clone(socket)]))?
-    let stat = std.dir.stat(tmp, socket) ?=> |_| "missing stale socket"
-    let Other = stat.kind else {
-        return Error("wrong stale socket kind")
+fn cpu_ns(b: Build, pid: u64) -> Result[u64, String] waits {
+    let line = string.lossy_utf8(run(b, "cat", ["/proc/\(pid)/schedstat"])?)
+    let Some((ns, _)) = string.split_once(line, " ") else {
+        return Error("missing resident CPU time")
     }
+    let value: u64 = int.parse(ns) ?=> |_| "invalid resident CPU time"
+    Ok(value)
+}
+
+fn idle_cpu(before: u64, after: u64) -> Result[(), String] {
+    tool.verdict.expect(
+        after >= before && after - before < 100000000,
+        "idle resident consumed 100 ms of CPU",
+    )
+}
+
+// Backpressure keeps the reply in flight until we read it. Stop must
+// acknowledge before the client resumes reading, even with no EOF yet.
+fn drain_resident(
+    b: Build,
+    client: tool.command.Command,
+    stop: tool.command.Command,
+) -> Result[(), String] waits {
+    let mut body = ""
+    for i in 0u64 .. 20000 {
+        string.push(mut body, "pub fn f\(i)() -> u64 { \(i) }\n")
+    }
+    let input = "session v1\nrequest check \(string.byte_len(body))\n\(body)"
+    let mut peer = start_peer(b, client, string.as_bytes(input))?
+    let mut data: Bytes = list.with_capacity(4194304)
+    let started = std.net.read_exact(mut peer.reader, mut data, 1, Never)
+        ?=> |_| "resident read failed"
+    tool.verdict.expect(started, "missing resident reply")?
+    let _ = capture(b, stop)?
+    loop {
+        let n = host.recv_bounded(mut peer.reader, mut data, 65536, Never)
+            ?=> |_| "cannot drain resident"
+        if n == 0 {
+            break
+        }
+    }
+    let _ = finish_peer(take peer, 0)?
+    tool.verdict.expect(
+        string.ends_with(string.lossy_utf8(data), "accepted: 20000 functions\n"),
+        "truncated resident reply",
+    )
+}
+
+fn resident(b: Build, tmp: Dir, path: String, socket: String) -> Result[(), String] waits {
+    let endpoint = "hirsel/\(socket)"
+    let root = "\(b.base)/\(path)"
     let mut cmd = command("host", path, ["serve"])
-    cmd.env = [("PACK_HOST_SOCKET", "1")]
+    cmd.env = [("PACK_HOST_SOCKET", "1"), ("XDG_RUNTIME_DIR", clone(root))]
     let server = ready_peer(b, cmd)?
-    let client = socket_command(path, socket)
+    absent(tmp, socket)?
+    let client = socket_command("\(path)/hirsel", socket)
     tool.verdict.equal("resident health", exchange(b, client, "health\n")?, "ready\n")?
+    let pid = server_pid(b, path)?
+    let before = cpu_ns(b, pid)?
     refused_command(b, cmd)?
+    idle_cpu(before, cpu_ns(b, pid)?)?
+    let mut stop = command("host", "", ["serve", "--stop"])
+    stop.env = [("XDG_RUNTIME_DIR", clone(root)), ("HIRSEL_NO_RESIDENT", "7")]
+    let _ = finish_peer(start_peer(b, stop, b"")?, 2)?
+    stop.env = [("XDG_RUNTIME_DIR", take root)]
     let mut clients: List[Peer] = []
     for _ in 0u64 .. 4 {
         list.push(mut clients, start_peer(b, client, string.as_bytes(SESSION))?)
@@ -185,13 +238,18 @@ fn resident(b: Build, tmp: Dir, path: String, socket: String) -> Result[(), Stri
             "missing resident reuse",
         )?
     }
-    let _ = capture(b, command("host", path, ["serve", "--stop"]))?
+    drain_resident(b, client, stop)?
     let _ = finish_peer(take server, 0)?
-    absent(tmp, socket)?
+    absent(tmp, endpoint)?
+    let _ = capture(b, command("fixtures", path, ["--", "./process", clone(endpoint)]))?
+    let stat = std.dir.stat(tmp, endpoint) ?=> |_| "missing stale socket"
+    let Other = stat.kind else {
+        return Error("wrong stale socket kind")
+    }
     add_flags(mut cmd.args, ["--set", "host.compiler.resident.idle_exit=1"])
     let idle = ready_peer(b, cmd)?
     let _ = finish_peer(take idle, 0)?
-    absent(tmp, socket)
+    absent(tmp, endpoint)
 }
 
 fn fixture_bytes(tmp: Dir, name: String) -> Result[Bytes, String] waits {
