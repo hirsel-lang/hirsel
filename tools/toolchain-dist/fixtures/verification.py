@@ -472,7 +472,8 @@ def archive(op, args):
     if op == 'qualify':
         root = Path.cwd()
         release_prepare.qualify(DIST.parents[1], args[0], args[1], root, root / 'release',
-                                rolling=True, builds={"host": {"assets": {args[2]: args[3]}}})
+                                rolling=True,
+                                builds={"host": {"commit": args[1], "target": "host", "assets": {args[2]: args[3]}}})
     elif op == 'chunks':
         with open(args[0], 'rb') as stream:
             return hashlib.sha256(b''.join(pack['final_chunks'](stream))).hexdigest()

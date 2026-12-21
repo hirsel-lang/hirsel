@@ -23,8 +23,12 @@ install-and-run smokes must pass before the signing host can publish.
 
 Settings are operator policy: the skip threshold, pointer lifetime, renewal age
 and retention below, passed to tools/toolchain-dist/catalog when publishing.
-`status.json` in STATE holds the last attempt, the last green commit, failed
-checks and the age of the `nightly` record. A failed build never signs its release.
+`status.json` in STATE holds the last attempt, the latest failure (`last_red`:
+commit, failed check, reason, time), the last green (`last_green`: one exact
+commit and tag, its time and the installed archive digest of every target its
+smoke ran, read from that commit's own sealed qualification) and the age of the
+`nightly` record. A failed build never signs its release. A known input red is
+skipped until a commit changes one of its inputs.
 """
 import argparse
 from contextlib import contextmanager
@@ -54,7 +58,6 @@ HOME = Path.home()
 SHARE = HOME / ".local/share/hirsel-canary"
 CHECKOUT = SHARE / "checkout"
 STATE = HOME / ".local/state/hirsel-canary"
-SENTINEL = HOME / ".local/share/hirsel-main-sentinel/state.json"
 UNITS = HOME / ".config/systemd/user"
 REPOSITORY = Path(os.environ.get("HIRSEL_CANARY_REPOSITORY") or HERE.parents[1])
 KEY = HOME / ".config/hirsel/hirsel-release-rolling.der"
@@ -368,15 +371,6 @@ def nightly_age(now):
 
 # The tick ---------------------------------------------------------------------
 
-def sentinel_green():
-    try:
-        value = read_json(SENTINEL, {}).get("last_green_sha")
-        return value if isinstance(value, str) else None
-    except (OSError, ValueError, AttributeError) as error:
-        log(f"cannot read main sentinel: {error}")
-        return None
-
-
 def ancestor(older, newer):
     return subprocess.run(["git", "-C", CHECKOUT, "merge-base", "--is-ancestor", older, newer],
                           stderr=subprocess.DEVNULL).returncode == 0
@@ -389,15 +383,35 @@ def skip_reason(last, commit):
     failure = last.get("input_red")
     if not failure or not ancestor(previous, commit):
         return None
-    green = sentinel_green()
-    if green and green != failure["sentinel_green"] and ancestor(previous, green) and ancestor(green, commit):
-        return None
     # Inputs can outgrow the host's argument limit. Git reads pathspecs
     # after the -- separator on stdin.
     scope = "\n".join(("--", *failure["inputs"], ""))
     if git("log", "--stdin", "--full-history", "-1", "--format=%H", f"{previous}..{commit}", input=scope):
         return None
-    return f"known red at {previous[:8]} ({last['failed_check']}), with no changed input or newer sentinel green"
+    return f"known red at {previous[:8]} ({last['failed_check']}), with no changed input"
+
+
+def green_record(commit, tag, at, published, source):
+    """The last green: one exact commit and the installed digest each target's smoke ran.
+
+    The digests come from the sealed qualification of that commit's own candidate, so a green
+    never pairs one revision's verdict with another revision's kit.
+    """
+    proof = json.loads(source.joinpath("qualified.json").read_text())
+    record = proof["record"]
+    if record["commit"] != commit or record["tag"] != tag:
+        raise Red(f"qualified.json names {record['tag']} at {record['commit']}, not {tag} at {commit}")
+    installed = proof["install_run"]
+    if set(installed) != set(TARGETS):
+        raise Red(f"qualified.json installs {sorted(installed)}, not every target {sorted(TARGETS)}")
+    return dict(commit=commit, tag=tag, at=at, published=published,
+                installed={target: installed[target] for target in TARGETS})
+
+
+def red_record(attempt):
+    """The latest failure, kept across later greens and skips: its commit, check, reason and time."""
+    return dict(commit=attempt["commit"], tag=attempt.get("tag"), at=attempt["started"],
+                failed_check=attempt.get("failed_check"), reason=attempt.get("reason"))
 
 
 def reuse(manifest, slot, status, verifier, sign_into, publishing, published, now):
@@ -414,16 +428,18 @@ def reuse(manifest, slot, status, verifier, sign_into, publishing, published, no
         except (Red, OSError, ValueError, KeyError, TypeError):
             discard_retained(status)
             raise
+        green = green_record(commit, tag, now, publishing, RETAINED)
         update_checkout(commit, CHECKOUT)
         shutil.copyfile(helper, verifier)
         verifier.chmod(0o755)
         release(tag, commit, RETAINED, verifier, sign_into, publishing, published, now)
         discard_retained(status)
         attempt.update(result="green", reason=None)
-        status["last_green"] = dict(commit=commit, tag=tag, at=now, published=publishing)
+        status["last_green"] = green
         return 0
     except (Red, OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         attempt.update(result="red", reason=str(error), failed_check="retained candidate")
+        status["last_red"] = red_record(attempt)
         log(f"red: {error}")
         return 1
     finally:
@@ -471,7 +487,6 @@ def tick(args):
             status["last_skip"] = dict(at=now, commit=commit, reason=reason)
             log(reason)
         else:
-            green_before = sentinel_green()
             attempt = dict(commit=commit, started=now, result="running")
             status[slot] = attempt
             write_json(STATE / "status.json", status)
@@ -499,12 +514,13 @@ def tick(args):
                         release(tag, commit, WORK, verifier, args.sign_into, publishing, published, now)
                         discard_retained(status)
                 attempt.update(result="green", reason=None)
-                status["last_green"] = dict(commit=commit, tag=tag, at=now, published=publishing)
+                status["last_green"] = green_record(commit, tag, now, publishing, WORK)
             except (Red, OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
                 attempt.update(result="red", reason=str(error), failed_check=next(reversed(timings), "checkout/tag"))
                 if isinstance(error, InputRed):
                     attempt.update(failed_check=str(error),
-                                   input_red=dict(inputs=error.inputs, sentinel_green=green_before))
+                                   input_red=dict(inputs=error.inputs))
+                status["last_red"] = red_record(attempt)
                 log(f"red: {error}")
                 code = 1
             finally:

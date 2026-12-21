@@ -169,9 +169,9 @@ The signing host cuts a prerelease with
 of origin's `release/X.Y.Z` branch, and origin must not have TAG yet. Before any
 tag exists the cut takes the same fast path as a canary: it runs the release
 gates at SHA, builds the Linux x86-64 host and smokes it through a clean
-install-and-run, in about 15 to 20 minutes. It does not wait on a main
-sentinel test cycle, a nightly delta or the workspace law board; those keep
-judging main continuously, and the hosted Release workflow runs the full Linux
+install-and-run, in about 15 to 20 minutes. It does not wait on tier M's
+`ci/main`, a nightly delta or the workspace law board; those keep judging main
+continuously under `ci/watchdog`, and the hosted Release workflow runs the full Linux
 suite for stable tags, where every red fails. Only an approved candidate pushes the
 annotated tag, through `tools/ci-dispatch release.yml TAG --push-tag` from the
 builder checkout at SHA, so the tag records a passed gate and a red never burns

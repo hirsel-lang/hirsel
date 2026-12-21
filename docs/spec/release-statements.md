@@ -273,8 +273,10 @@ builds and installer smokes can run before approval.
 A prerelease allows zero waivers. On the exact checkout to be tagged, the signing host runs
 the release gates, builds both Linux hosts, and installs and smokes the sealed candidate on
 each through a clean install-and-run. A missing, skipped or failed result blocks the tag and
-signing. A prerelease does not wait on the main sentinel's test cycle, the nightly suite or the
-workspace law board: those judge main continuously, and stable tags run the full Linux suite.
+signing. A prerelease does not wait on tier M's `ci/main`, the nightly suite or the workspace
+law board: those judge main continuously under `ci/watchdog`, and stable tags run the full Linux
+suite. Every host build the candidate combines names the candidate's commit and its own target;
+a build from another revision, or one that names none, is refused, never combined.
 
 Stable also allows zero waivers. It requires full PGO, reproducibility of the published
 bytes, hosted provenance and independent validation. Run `tools/toolchain-dist/sign-release`

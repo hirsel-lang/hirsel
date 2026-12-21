@@ -121,7 +121,7 @@ def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, build
         script = release / 'install.sh'
         with script.open('xb') as stream:
             invoke(sys.executable, DIST / 'hdata.py', 'installer', tag, release, '--linux', stdout=stream)
-    sums = query("release-sums", directory=release, builds=builds, installer=not rolling)
+    sums = query("release-sums", directory=release, builds=builds, commit=commit, installer=not rolling)
     (release / 'SHA256SUMS').write_text(sums)
     candidate = work / 'candidate'
     signer = work / X86 / 'hirsel-candidate'
@@ -141,7 +141,11 @@ def qualify(checkout, tag, commit, work, release, *, rolling, invoke=None, build
 def build_one(directory, request, checkout, target, cache, *, docs_signing_key=None):
     finished = directory / target
     if finished.is_dir():
-        return read_json(finished / "build.json")
+        done = read_json(finished / "build.json")
+        if done and done.get("commit") == request["commit"] and done.get("target") == target:
+            return done
+        # A finished build of another revision is never reused for this one.
+        shutil.rmtree(finished)
     start = time.monotonic()
     run = partial(run_in, checkout)
     with TemporaryDirectory(prefix=f".{target}-", dir=directory) as raw:
@@ -153,7 +157,7 @@ def build_one(directory, request, checkout, target, cache, *, docs_signing_key=N
         build_host(checkout, target, request["tag"], work, assets,
                    invoke=run, rolling=request["kind"] == "canary", archive_cache=cache,
                    docs_signing_key=docs_signing_key)
-        result = dict(seconds=round(time.monotonic() - start, 3),
+        result = dict(commit=request["commit"], target=target, seconds=round(time.monotonic() - start, 3),
                       assets=query("build-assets", directory=assets))
         write_json(destination / "build.json", result)
         sync_files(assets)
