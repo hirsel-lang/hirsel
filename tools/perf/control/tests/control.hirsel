@@ -1235,3 +1235,230 @@ fn boat_delivery_requires_matching_peer_observations() {
     assert(boat.delivered("tx=1 rx=0", "rx=0 tx=0") == Ok(false))
     assert(boat.delivered("tx=0 rx=0 OS error 126", "rx=0 tx=0") == Ok(false))
 }
+
+@test
+fn ssh_args_disables_control_master_multiplexing() {
+    let r = plan.Remote(
+        destination: "ops@box-1",
+        entry: "/home/ops/.local/bin/hirsel-perf-entry",
+        known_hosts: "/tmp/known_hosts",
+        lock: "/workspace/tmp/box.lock",
+        drain: NoDrain,
+    )
+    let argv = transport.ssh_args(r, "probe")
+    assert(list.contains(argv, "ControlMaster=no"))
+    assert(list.contains(argv, "ControlPath=none"))
+    assert(list.contains(argv, "BatchMode=yes"))
+}
+
+@test
+fn transport_read_bounded_reserves_capacity_handles_multi_chunk_truncation_and_timeout() -> Result[
+    (),
+    String,
+] waits {
+    let mut big_body: Bytes = list.new()
+    for i in 0u64 .. 70000u64 {
+        list.push(mut big_body, int.truncate(65u64 + (i % 26u64)))
+    }
+    let reply_frame = transport.encode("probe", big_body)
+    let mut off = 0u64
+    let (
+        got,
+        trunc,
+    ) = transport.read_bounded(
+        262144u64,
+        scoped fn(mut dst: Bytes, step: u64) -> Result[u64, NetError] waits {
+            // Mirrors Direct shell recv_bounded: zero step or zero spare capacity fails with EFAULT.
+            if step == 0u64 || list.len(dst) >= list.capacity(dst) {
+                return Error(Other(14))
+            }
+            let spare = list.capacity(dst) - list.len(dst)
+            let rem = list.len(reply_frame) - off
+            if rem == 0u64 {
+                return Ok(0u64)
+            }
+            let n = order.min(rem, order.min(step, order.min(spare, 4096u64)))
+            for i in off .. off + n {
+                list.push(mut dst, reply_frame[i])
+            }
+            off += n
+            Ok(n)
+        },
+    )?
+    assert(!trunc)
+    match transport.decode("probe", got) {
+        Ok(decoded) => assert(decoded == big_body),
+        Error(err) => return Error(transport.frame_error_text(err)),
+    }
+    // Replies past `max` drain cleanly with spare capacity and report truncation.
+    let mut off2 = 0u64
+    let (
+        short,
+        trunc2,
+    ) = transport.read_bounded(
+        32u64,
+        scoped fn(mut dst: Bytes, step: u64) -> Result[u64, NetError] waits {
+            if step == 0u64 || list.len(dst) >= list.capacity(dst) {
+                return Error(Other(14))
+            }
+            let spare = list.capacity(dst) - list.len(dst)
+            let rem = list.len(reply_frame) - off2
+            if rem == 0u64 {
+                return Ok(0u64)
+            }
+            let n = order.min(rem, order.min(step, spare))
+            for i in off2 .. off2 + n {
+                list.push(mut dst, reply_frame[i])
+            }
+            off2 += n
+            Ok(n)
+        },
+    )?
+    assert(trunc2)
+    assert(list.len(short) == 32u64)
+    assert(off2 == list.len(reply_frame))
+    // Timeout and read failure report distinct diagnostics.
+    match transport.read_bounded(
+        64u64,
+        scoped fn(mut _dst: Bytes, _step: u64) -> Result[u64, NetError] waits {
+            Error(TimedOut)
+        },
+    ) {
+        Error(msg) => assert(msg == "ssh stdout timed out"),
+        Ok(_) => return Error(string.from("timeout succeeded")),
+    }
+    match transport.read_bounded(
+        64u64,
+        scoped fn(mut _dst: Bytes, _step: u64) -> Result[u64, NetError] waits {
+            Error(Other(5))
+        },
+    ) {
+        Error(msg) => assert(msg == "ssh stdout read failed"),
+        Ok(_) => return Error(string.from("read error succeeded")),
+    }
+    Ok(())
+}
+
+@test
+fn comparable_series_labels_separate_hosts_methods_and_engines() -> Result[(), String] {
+    let mut s = ledger.fold.empty()
+    let d = "1111111111111111111111111111111111111111111111111111111111111111"
+    apply(
+        mut s,
+        [
+            ["catalog", "cat1", clone(d)],
+            ["ticket", "t1", "runner", "cat1", clone(d), "2026-03-01T00:00:00Z"],
+            ["scope", "store", "s", "i9", "1", "0", ""],
+        ],
+    )?
+    let mut seq = 1u64
+    for (
+        host_id,
+        method,
+        engine,
+        val,
+    ) in [
+        ("box-1", "m1", "hirsel", "100"),
+        ("box-2", "m1", "hirsel", "110"),
+        ("box-1", "m2", "hirsel", "120"),
+        ("box-1", "m1", "go", "130"),
+    ] {
+        let aid = "a\(seq)"
+        let eid = "\(aid)-s"
+        let fid = "\(aid)-f"
+        apply(
+            mut s,
+            [
+                [
+                    "select",
+                    clone(aid),
+                    "t1",
+                    "store",
+                    "s",
+                    "c1",
+                    "cat1",
+                    "perf",
+                    "ordinary",
+                    "i9",
+                    "",
+                    "0",
+                    "head",
+                    "2026-03-01T00:00:00Z",
+                    "=1",
+                    "", "\(seq)",
+                ],
+                [
+                    "event",
+                    clone(eid),
+                    clone(aid),
+                    "sample",
+                    clone(d),
+                    "runner",
+                    "t1",
+                    "2026-03-01T00:00:00Z",
+                ],
+                [
+                    "sample",
+                    clone(eid),
+                    "store/a",
+                    clone(engine),
+                    "",
+                    "ok",
+                    "",
+                    clone(host_id),
+                    "head",
+                    "",
+                    "2026-03-01T00:00:00Z",
+                    "ev",
+                    clone(method),
+                    "instructions",
+                    "count",
+                    clone(val),
+                ],
+                ["publish", clone(aid), "store/a", clone(engine), "", "1"],
+                [
+                    "event",
+                    clone(fid),
+                    clone(aid),
+                    "finish",
+                    clone(d),
+                    "runner",
+                    "t1",
+                    "2026-03-01T00:00:00Z",
+                ],
+                ["finish", clone(fid), "2026-03-01T00:00:00Z", "ok", "", clone(eid)],
+            ],
+        )?
+        seq += 1u64
+    }
+    let mut row = placed("store/a", "i9")
+    row
+        .metrics = [
+        model.wire.MetricDecl(
+            name: "instructions",
+            unit: Count,
+            direction: Cost,
+            domain: Integer,
+            zero: false,
+            aggregation: Median,
+            required: true,
+            peers: list.new(),
+        ),
+    ]
+    let fams = publish.families(s, [row])
+    assert(list.len(fams) == 1u64)
+    let mut labels: List[String] = list.new()
+    for r in fams[0u64].rows {
+        let Some(lbl) = r.series else {
+            return Error(string.from("published series lacked a label"))
+        }
+        assert(!list.contains(labels, lbl))
+        list.push(mut labels, clone(lbl))
+    }
+    assert(list.len(labels) == 4u64)
+    assert(list.contains(labels, "host box-1 method m1 engine hirsel"))
+    assert(list.contains(labels, "host box-1 method m1 engine go"))
+    assert(list.contains(labels, "host box-2 method m1 engine hirsel"))
+    assert(list.contains(labels, "host box-1 method m2 engine hirsel"))
+    Ok(())
+}

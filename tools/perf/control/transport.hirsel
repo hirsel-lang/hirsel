@@ -10,6 +10,8 @@ pub const FRAME_VERSION: u64 = 1u64
 
 pub const FRAME_BYTES_MAX: u64 = 16777216u64
 
+pub const READ_CHUNK_BYTES: u64 = 65536u64
+
 pub const KEEPALIVE_S: u64 = 15u64
 
 pub const KEEPALIVE_COUNT: u64 = 4u64
@@ -39,6 +41,10 @@ pub fn ssh_args(r: plan.Remote, role: String) -> List[String] {
         "ForwardAgent=no",
         "-o",
         "ClearAllForwardings=yes",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
         "--",
         clone(r.destination),
         clone(r.entry),
@@ -131,6 +137,46 @@ pub type Reply {
     truncated: bool
 }
 
+/// Drains a bounded stream into `buf` up to `max` bytes, reserving spare capacity before
+/// every `recv` call so `core.host.recv_bounded` never sees a full or zero-capacity buffer.
+pub fn read_bounded(
+    max: u64,
+    recv: scoped fn(mut Bytes, u64) -> Result[u64, NetError] waits,
+) -> Result[(Bytes, bool), String] waits {
+    let mut buf: Bytes = list.new()
+    let mut drain: Bytes = list.with_capacity(READ_CHUNK_BYTES)
+    let mut truncated = false
+    loop {
+        let room = if list.len(buf) < max {
+            max - list.len(buf)
+        } else {
+            0u64
+        }
+        if room > 0u64 {
+            let step = order.min(room, READ_CHUNK_BYTES)
+            list.reserve(mut buf, step)
+            match recv(mut buf, step) {
+                Ok(0) => break,
+                Ok(_) => (),
+                Error(TimedOut) => return Error(string.from("ssh stdout timed out")),
+                Error(_) => return Error(string.from("ssh stdout read failed")),
+            }
+        } else {
+            list.clear(mut drain)
+            list.reserve(mut drain, READ_CHUNK_BYTES)
+            match recv(mut drain, READ_CHUNK_BYTES) {
+                Ok(0) => break,
+                Ok(_) => {
+                    truncated = true
+                },
+                Error(TimedOut) => return Error(string.from("ssh stdout timed out")),
+                Error(_) => return Error(string.from("ssh stdout read failed")),
+            }
+        }
+    }
+    Ok((take buf, truncated))
+}
+
 /// Runs the pinned ssh launch, writes the whole frame to its stdin, closes it, then reads
 /// stdout up to max bytes until the monotonic deadline. Stderr is discarded; every
 /// diagnostic the entry point owes the controller travels on stdout.
@@ -155,49 +201,28 @@ pub fn exchange(
         return Error(string.from("ssh stdin was not piped"))
     }
     let mut w = take input
-    let mut sent = 0u64
-    let empty: Bytes = list.new()
-    while sent < list.len(frame) {
-        let mut rest: Bytes = list.new()
-        for i in sent .. list.len(frame) {
-            list.push(mut rest, frame[i])
-        }
-        match core.host.send_pair(mut w, rest, empty, until) {
-            Ok(0) => return Error(string.from("ssh stdin closed early")),
-            Ok(n) => {
-                sent += n
-            },
-            Error(_) => return Error(string.from("ssh stdin write failed")),
-        }
+    match std.net.send_all(mut w, frame, b"", until) {
+        Ok(()) => (),
+        Error(e) => match e.cause {
+            Network(TimedOut) => return Error(string.from("ssh stdin write timed out")),
+            ShortWrite => return Error(string.from("ssh stdin closed early")),
+            Network(_) => return Error(string.from("ssh stdin write failed")),
+        },
     }
     drop(take w)
     let Some(output) = take stdout else {
         return Error(string.from("ssh stdout was not piped"))
     }
     let mut r = take output
-    let mut buf: Bytes = list.new()
-    let mut truncated = false
-    loop {
-        let room = if list.len(buf) < max {
-            max - list.len(buf)
-        } else {
-            0u64
-        }
-        let mut chunk: Bytes = list.new()
-        match core.host.recv_bounded(mut r, mut chunk, order.max(room, 1u64), until) {
-            Ok(0) => break,
-            Ok(_) => {
-                if room == 0u64 {
-                    truncated = true
-                } else {
-                    for b in chunk {
-                        list.push(mut buf, b)
-                    }
-                }
-            },
-            Error(_) => return Error(string.from("ssh stdout read failed or timed out")),
-        }
-    }
+    let (
+        buf,
+        truncated,
+    ) = read_bounded(
+        max,
+        scoped fn(mut dst: Bytes, step: u64) -> Result[u64, NetError] waits {
+            core.host.recv_bounded(mut r, mut dst, step, until)
+        },
+    )?
     match std.process.wait(mut child, until) {
         Ok(t) => Ok(Reply(termination: t, stdout: take buf, truncated: truncated)),
         Error(_) => Error(string.from("ssh did not exit before its deadline")),

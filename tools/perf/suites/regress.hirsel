@@ -217,6 +217,12 @@ pub type Checked {
     failed: u64
 }
 
+/// One verified row's metrics extracted from a regress receipt.
+pub type RowSample: key {
+    row: String,
+    metrics: List[model.wire.Metric]
+}
+
 fn digest_of(n: u64) -> String {
     for (size, d) in digests() {
         if size == n {
@@ -228,8 +234,9 @@ fn digest_of(n: u64) -> String {
 
 /// SHA lines are `ARM sha256 API BYTES ITERS NS HEX FOLD`. Every arm must report every size for
 /// both APIs with one answer per (API, size); a hash answer must be the reference digest.
-pub fn sha(lines: List[List[String]]) -> Result[String, String] {
+fn sha_samples(lines: List[List[String]]) -> Result[(String, List[RowSample]), String] {
     let mut text = string.new()
+    let mut rows: List[RowSample] = list.new()
     for api in ["hash", "blocks"] {
         for n in sizes() {
             let mut answer = string.new()
@@ -268,11 +275,31 @@ pub fn sha(lines: List[List[String]]) -> Result[String, String] {
             let (_, h) = ns[0]
             let (_, s) = ns[1]
             let (_, c) = ns[2]
-            string.push(
-                mut text, "regress/sha256/std-\(api)/\(n) \(h) ns/op, \(runners.decl.fraction(h, s, 2))x shani, \(runners.decl.fraction(h, c, 2))x scalar\n",
+            if s == 0u64 || c == 0u64 {
+                return Error("\(api) \(n): control reported zero ns/op")
+            }
+            let row = "regress/sha256/std-\(api)/\(n)"
+            let vs_shani = runners.decl.fraction(h, s, 2)
+            let vs_scalar = runners.decl.fraction(h, c, 2)
+            string.push(mut text, "\(row) \(h) ns/op, \(vs_shani)x shani, \(vs_scalar)x scalar\n")
+            list.push(
+                mut rows,
+                RowSample(
+                    row: row,
+                    metrics: [
+                        runners.decl.whole("ns_per_op", h),
+                        runners.decl.dec("ratio_vs_shani", runners.decl.fraction(h, s, 4)),
+                        runners.decl.dec("ratio_vs_scalar", runners.decl.fraction(h, c, 4)),
+                    ],
+                ),
             )
         }
     }
+    Ok((text, rows))
+}
+
+pub fn sha(lines: List[List[String]]) -> Result[String, String] {
+    let (text, _) = sha_samples(lines)?
     Ok(text)
 }
 
@@ -289,8 +316,11 @@ fn line_for(lines: List[List[String]], head: String, key: String) -> Result[List
     Ok(clone(out[0]))
 }
 
-/// Check a receipt: `receipt` is the probe lines; `traces` maps each window's file to its text.
-pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked, String] {
+/// Check a receipt and extract verified metrics for every active regress row.
+pub fn observe(
+    receipt: String,
+    traces: List[(String, String)],
+) -> Result[(Checked, List[RowSample]), String] {
     let mut lines: List[List[String]] = []
     let mut at = 0u64
     while let Some((l, next)) = string.next_line(receipt, at) {
@@ -300,14 +330,33 @@ pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked,
             list.push(mut lines, take w)
         }
     }
-    let mut text = sha(lines)?
+    let (mut text, mut samples) = sha_samples(lines)?
     let mut failed = 0u64
     for role in spawns() {
         let w = line_for(lines, "spawn", role)?
-        string.push(mut text, "regress/spawn/\(role) p50 \(num(w, 3)?) p99 \(num(w, 4)?) ns\n")
+        let p50 = num(w, 3)?
+        let p99 = num(w, 4)?
+        let row = "regress/spawn/\(role)"
+        string.push(mut text, "\(row) p50 \(p50) p99 \(p99) ns\n")
+        list.push(
+            mut samples,
+            RowSample(
+                row: row,
+                metrics: [runners.decl.whole("p50_ns", p50), runners.decl.whole("p99_ns", p99)],
+            ),
+        )
     }
     let g = line_for(lines, "spawn", "guard")?
-    string.push(mut text, "regress/hook/guard p50 \(num(g, 3)?) p99 \(num(g, 4)?) ns\n")
+    let gp50 = num(g, 3)?
+    let gp99 = num(g, 4)?
+    string.push(mut text, "regress/hook/guard p50 \(gp50) p99 \(gp99) ns\n")
+    list.push(
+        mut samples,
+        RowSample(
+            row: "regress/hook/guard",
+            metrics: [runners.decl.whole("p50_ns", gp50), runners.decl.whole("p99_ns", gp99)],
+        ),
+    )
     for (id, file, calls) in windows() {
         let Some((kind, shell)) = string.split_once(id, "/") else {
             return Error("bad window \(id)")
@@ -330,12 +379,15 @@ pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked,
         let counts = window(t, string.from(kind), calls)?
         let mut calls_text = string.new()
         let mut bad = false
+        let mut ms: List[model.wire.Metric] = list.new()
         for i in 0u64 .. list.len(calls) {
             string.push(mut calls_text, " \(calls[i]) \(counts[i])")
+            list.push(mut ms, runners.decl.whole("\(calls[i])_calls", counts[i]))
             if counts[i] != 0 {
                 bad = true
             }
         }
+        list.push(mut ms, runners.decl.whole("p99_ns", p99))
         if bad {
             failed += 1
         }
@@ -344,7 +396,9 @@ pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked,
         } else {
             "pass"
         }
-        string.push(mut text, "regress/\(id) \(verdict):\(calls_text), p99 \(p99) ns\n")
+        let row = "regress/\(id)"
+        string.push(mut text, "\(row) \(verdict):\(calls_text), p99 \(p99) ns\n")
+        list.push(mut samples, RowSample(row: row, metrics: take ms))
     }
     for n in waiters() {
         let mut found: List[List[String]] = []
@@ -357,9 +411,32 @@ pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked,
             return Error("waiters \(n) needs exactly one line")
         }
         let w = clone(found[0])
+        let wp50 = num(w, 3)?
+        let wp99 = num(w, 4)?
+        let sp50 = num(w, 6)?
+        let sp99 = num(w, 7)?
+        let row = "regress/waiters/\(n)"
         string.push(
-            mut text, "regress/waiters/\(n) wake p50 \(num(w, 3)?) p99 \(num(w, 4)?) ns, sweep p50 \(num(w, 6)?) p99 \(num(w, 7)?) ns/waiter\n",
+            mut text, "\(row) wake p50 \(wp50) p99 \(wp99) ns, sweep p50 \(sp50) p99 \(sp99) ns/waiter\n",
+        )
+        list.push(
+            mut samples,
+            RowSample(
+                row: row,
+                metrics: [
+                    runners.decl.whole("wake_p50_ns", wp50),
+                    runners.decl.whole("wake_p99_ns", wp99),
+                    runners.decl.whole("sweep_p50_ns_per_waiter", sp50),
+                    runners.decl.whole("sweep_p99_ns_per_waiter", sp99),
+                ],
+            ),
         )
     }
-    Ok(Checked(text: text, failed: failed))
+    Ok((Checked(text: text, failed: failed), samples))
+}
+
+/// Check a receipt: `receipt` is the probe lines; `traces` maps each window's file to its text.
+pub fn check(receipt: String, traces: List[(String, String)]) -> Result[Checked, String] {
+    let (c, _) = observe(receipt, traces)?
+    Ok(c)
 }

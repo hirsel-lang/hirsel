@@ -1645,7 +1645,9 @@ pub fn inspect(env: Env, what: String, rest: List[String]) -> Result[Report, Fai
         let mut text = string.new()
         for c in ledger.history.accepted(l.state) {
             if "\(c.row)/\(c.metric)" == rest[0u64] || c.row == rest[0u64] {
-                string.push(mut text, "\(c.commit) \(c.row) \(c.metric) \(c.value) \(c.unit)\n")
+                string.push(
+                    mut text, "\(c.commit) \(c.row) \(c.metric) \(c.value) \(c.unit) [\(control.series.cell_label(c))]\n",
+                )
             }
         }
         if string.is_empty(text) {
@@ -2380,6 +2382,507 @@ fn declared_row(rows: List[model.catalog.Row], id: String) -> Option[model.catal
 /// load row's holds the files `LoadRun` names; a live pair row's (TLS, crypto, zstd) holds the
 /// pair runner's `time.csv`, its counting pass's `alloc.csv` and the timed run's `banner`, the
 /// runner's first stderr line.
+fn verify_hardware(
+    d: control.plan.Deployment,
+    host_id: String,
+    cpuinfo: String,
+) -> Result[(), String] {
+    let Some(h) = control.plan.host(d, host_id) else {
+        return Error("\(host_id) is not a deployed host")
+    }
+    let Some(pinned) = h.hardware else {
+        return Error("\(host_id) pins no hardware, so its evidence cannot be checked")
+    }
+    let cpu = host.machine.parse_cpuinfo(cpuinfo)
+        ?=> |e| "cpuinfo: \(host.machine.cpu_error_text(e))"
+    let got = host.evidence.hardware(cpu)
+    if got != pinned {
+        return Error("mismatched host: hardware \(got) is not the pinned \(pinned)")
+    }
+    Ok(())
+}
+
+fn parse_pmu_ic(counts: String) -> Result[(u64, u64), String] {
+    let cs = match host.counters.parse_counts(counts, ["instructions:u", "cycles:u"]) {
+        Ok(xs) => xs,
+        Error(
+            _,
+        ) => host.counters.parse_counts(counts, ["cpu_core/instructions/u", "cpu_core/cycles/u"])
+            ?=> |e| "counters: \(host.counters.count_error_text(e))",
+    }
+    let (
+        Some(ins),
+        Some(cyc),
+    ) = (host.counters.value_of(cs, "instructions"), host.counters.value_of(cs, "cycles")) else {
+        return Error(string.from("counters lack instructions or cycles"))
+    }
+    if ins == 0u64 || cyc == 0u64 {
+        return Error(string.from("a runtime counter read zero"))
+    }
+    Ok((ins, cyc))
+}
+
+fn parse_positive_u64(text: String, what: String) -> Result[u64, String] {
+    let trimmed = string.trim(text)
+    match int.parse_uint(trimmed, 10) {
+        Ok(n) if n > 0u64 => Ok(n),
+        _ => Error("\(what) must be a positive integer"),
+    }
+}
+
+fn verify_awfy_local(
+    d: control.plan.Deployment,
+    dir: Dir,
+    id: String,
+    commit: String,
+    host_id: String,
+) -> Result[Verified, Fail] waits {
+    let Some(r) = declared_row(registry.rows(), id) else {
+        return Error(Invalid("\(id) is not a declared row"))
+    }
+    let image = string.from(string.trim(need_text(dir, "image", 256u64)?))
+    if !model.wire.is_hex(image, 64u64) {
+        return Error(Invalid("\(id): image is not a sha256"))
+    }
+    if id == "awfy/size/original-14" {
+        let verified_raw = need_text(dir, "verified", 65536u64)?
+        let mut names: List[String] = list.new()
+        let mut at = 0u64
+        while let Some((line, next)) = string.next_line(verified_raw, at) {
+            at = next
+            let w = string.trim(line)
+            if !string.is_empty(w) {
+                list.push(mut names, string.from(w))
+            }
+        }
+        runners.awfy.verify_size_set(names) ?=> |why| Invalid("\(id): \(why)")
+        let bytes_raw = need_text(dir, "stripped_bytes", 128u64)?
+        let stripped = parse_positive_u64(bytes_raw, "stripped_bytes")
+            ?=> |why| Invalid("\(id): \(why)")
+        let m = model.identity.Method(
+            workload: clone(id),
+            corpus: "awfy",
+            metrics: clone(r.metrics),
+            oracle: "original-14-verified",
+            timing: "stripped-elf-size",
+            build: "direct-release",
+            pins: [
+                model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN),
+                model.wire.Pin(name: "image", value: clone(image)),
+            ],
+        )
+        return Ok(Verified(
+            row: clone(id),
+            engine: string.from("hirsel"),
+            method: method_of(id, m, commit) ?=> |why| Invalid(why),
+            metrics: [runners.decl.whole("stripped_bytes", stripped)],
+            evidence: std
+                .sha256
+                .hex(string.as_bytes("\(image)\u{1f}\(verified_raw)\u{1f}\(bytes_raw)")),
+        ))
+    }
+    let cpuinfo = need_text(dir, "cpuinfo", 4194304u64)?
+    verify_hardware(d, host_id, cpuinfo) ?=> |why| Invalid("\(id): \(why)")
+    let stdout = need_text(dir, "stdout", 1048576u64)?
+    if !string.contains(stdout, "verified\n") {
+        return Error(Invalid("\(id): harness stdout did not confirm verified"))
+    }
+    if string.starts_with(id, "awfy/startup/") || string.starts_with(id, "pool/startup/") {
+        let ns_raw = need_text(dir, "startup_ns", 128u64)?
+        let ns = parse_positive_u64(ns_raw, "startup_ns") ?=> |why| Invalid("\(id): \(why)")
+        let m = model.identity.Method(
+            workload: clone(id),
+            corpus: "awfy",
+            metrics: clone(r.metrics),
+            oracle: "awfy-verified",
+            timing: "monotonic-startup",
+            build: "direct-release",
+            pins: [
+                model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN),
+                model.wire.Pin(name: "image", value: clone(image)),
+            ],
+        )
+        return Ok(Verified(
+            row: clone(id),
+            engine: string.from("hirsel"),
+            method: method_of(id, m, commit) ?=> |why| Invalid(why),
+            metrics: [runners.decl.whole("startup_ns", ns)],
+            evidence: std
+                .sha256
+                .hex(string.as_bytes("\(image)\u{1f}\(stdout)\u{1f}\(ns_raw)\u{1f}\(cpuinfo)")),
+        ))
+    }
+    let counts = need_text(dir, "counts", 1048576u64)?
+    let (ins, cyc) = parse_pmu_ic(counts) ?=> |why| Invalid("\(id): \(why)")
+    let time_raw = need_text(dir, "time", 4096u64)?
+    let rss = match host.resources.parse_rss(time_raw) {
+        Ok(x) => if x.note == Plain && x.bytes > 0u64 {
+            x.bytes
+        } else {
+            return Error(Invalid("\(id): time reported non-clean exit or zero RSS"))
+        },
+        Error(_) => return Error(Invalid("\(id): time holds no peak RSS")),
+    }
+    let wall_raw = need_text(dir, "wall_ns", 128u64)?
+    let wall_ns = parse_positive_u64(wall_raw, "wall_ns") ?=> |why| Invalid("\(id): \(why)")
+    let m = model.identity.Method(
+        workload: clone(id),
+        corpus: "awfy",
+        metrics: clone(r.metrics),
+        oracle: "awfy-verified",
+        timing: "pmu+monotonic",
+        build: "direct-release",
+        pins: [
+            model.wire.Pin(name: "awfy", value: runners.awfy.AWFY_PIN),
+            model.wire.Pin(name: "image", value: clone(image)),
+        ],
+    )
+    Ok(Verified(
+        row: clone(id),
+        engine: string.from("hirsel"),
+        method: method_of(id, m, commit) ?=> |why| Invalid(why),
+        metrics: [
+            runners.decl.whole("instructions", ins),
+            runners.decl.whole("cycles", cyc),
+            runners.decl.whole("wall_ns", wall_ns),
+            runners.decl.whole("peak_rss_bytes", rss),
+        ],
+        evidence: std
+            .sha256
+            .hex(string.as_bytes(
+            "\(image)\u{1f}\(counts)\u{1f}\(stdout)\u{1f}\(time_raw)\u{1f}\(wall_raw)\u{1f}\(cpuinfo)",
+        )),
+    ))
+}
+
+fn compile_meta_u64(doc: std.json.Json, key: String) -> Result[u64, String] {
+    match std.json.field(doc, key) {
+        Some(v) => match std.json.as_u64(v) {
+            Some(n) => Ok(n),
+            None => Error("compile meta \(key) is not a count"),
+        },
+        None => Error("compile meta lacks \(key)"),
+    }
+}
+
+fn compile_meta_bool(doc: std.json.Json, key: String) -> Result[bool, String] {
+    match std.json.field(doc, key) {
+        Some(v) => match std.json.as_bool(v) {
+            Some(b) => Ok(b),
+            None => Error("compile meta \(key) is not a bool"),
+        },
+        None => Error("compile meta lacks \(key)"),
+    }
+}
+
+fn verify_compile_local(
+    d: control.plan.Deployment,
+    dir: Dir,
+    id: String,
+    commit: String,
+    host_id: String,
+) -> Result[Verified, Fail] waits {
+    let Some(r) = declared_row(registry.rows(), id) else {
+        return Error(Invalid("\(id) is not a declared row"))
+    }
+    let cpuinfo = need_text(dir, "cpuinfo", 4194304u64)?
+    verify_hardware(d, host_id, cpuinfo) ?=> |why| Invalid("\(id): \(why)")
+    let response = need_text(dir, "response.json", 16777216u64)?
+    let meta = need_text(dir, "meta.json", 65536u64)?
+    let phases = match runners.compile.reported_phases(response) {
+        Ok(ps) => ps,
+        Error(_) => list.new(),
+    }
+    let is_cold = string.contains(id, "/cold")
+    let mode: runners.compile.Mode = if is_cold {
+        Cold
+    } else {
+        Edit
+    }
+    let b = region g {
+        let Ok(doc) = std.json.parse(g, meta) else {
+            return Error(Invalid("\(id): meta.json is not JSON"))
+        }
+        let jobs = compile_meta_u64(doc, "jobs") ?=> |why| Invalid("\(id): \(why)")
+        let cold_parts = compile_meta_u64(doc, "cold_parts") ?=> |why| Invalid("\(id): \(why)")
+        let std_prelowered = compile_meta_bool(doc, "std_prelowered")
+            ?=> |why| Invalid("\(id): \(why)")
+        let checked = compile_meta_u64(doc, "checked") ?=> |why| Invalid("\(id): \(why)")
+        let reused = compile_meta_u64(doc, "reused") ?=> |why| Invalid("\(id): \(why)")
+        let relinked = compile_meta_u64(doc, "relinked") ?=> |why| Invalid("\(id): \(why)")
+        let charged = compile_meta_u64(doc, "charged") ?=> |why| Invalid("\(id): \(why)")
+        let peak_rss_bytes = compile_meta_u64(doc, "peak_rss_bytes")
+            ?=> |why| Invalid("\(id): \(why)")
+        let wall_ns = compile_meta_u64(doc, "wall_ns") ?=> |why| Invalid("\(id): \(why)")
+        runners.compile.Build(
+            mode: mode,
+            jobs: jobs,
+            cold_parts: cold_parts,
+            std_prelowered: std_prelowered,
+            checked: checked,
+            reused: reused,
+            relinked: relinked,
+            charged: charged,
+            peak_rss_bytes: peak_rss_bytes,
+            wall_ns: wall_ns,
+            phases: clone(phases),
+        )
+    }
+    runners.compile.verify(b) ?=> |why| Invalid("\(id): \(why)")
+    let mut metrics: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.whole("wall_ns", b.wall_ns),
+        runners.decl.whole("peak_rss_bytes", b.peak_rss_bytes),
+        runners.decl.whole("checked", b.checked),
+        runners.decl.whole("reused", b.reused),
+        runners.decl.whole("relinked", b.relinked),
+        runners.decl.whole("charged", b.charged),
+    ]
+    for p in runners.compile.phases() {
+        for (name, v) in b.phases {
+            if name == p {
+                if let Some(ns) = v {
+                    list.push(mut metrics, runners.decl.whole("phase_\(p)_ns", ns))
+                }
+            }
+        }
+    }
+    let m = model.identity.Method(
+        workload: clone(id),
+        corpus: "hirsellang",
+        metrics: clone(r.metrics),
+        oracle: "compile-verify",
+        timing: "monotonic",
+        build: "direct-release",
+        pins: [
+            model.wire.Pin(name: "jobs", value: "\(b.jobs)"),
+            model.wire.Pin(name: "mode", value: runners.compile.mode_name(b.mode)),
+        ],
+    )
+    Ok(Verified(
+        row: clone(id),
+        engine: string.from("hirsel"),
+        method: method_of(id, m, commit) ?=> |why| Invalid(why),
+        metrics: metrics,
+        evidence: std.sha256.hex(string.as_bytes("\(response)\u{1f}\(meta)\u{1f}\(cpuinfo)")),
+    ))
+}
+
+fn clients_cell_of(id: String) -> Option[suites.clients.Cell] {
+    for c in suites.clients.cells() {
+        if c.id == id {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+fn verify_clients_local(
+    d: control.plan.Deployment,
+    dir: Dir,
+    id: String,
+    commit: String,
+    host_id: String,
+) -> Result[Verified, Fail] waits {
+    let Some(r) = declared_row(registry.rows(), id) else {
+        return Error(Invalid("\(id) is not a declared row"))
+    }
+    let Some(c) = clients_cell_of(id) else {
+        return Error(Invalid("\(id) is not a clients cell"))
+    }
+    if let Some(cpuinfo) = read_text(dir, "cpuinfo", 4194304u64)? {
+        verify_hardware(d, host_id, cpuinfo) ?=> |why| Invalid("\(id): \(why)")
+    }
+    let probe_raw = need_text(dir, "probe", 4096u64)?
+    let p = suites.clients.probe(probe_raw) ?=> |why| Invalid("\(id): \(why)")
+    let tsv = need_text(dir, "clients.tsv", 1048576u64)?
+    let cs = suites.clients.clients(tsv) ?=> |why| Invalid("\(id): \(why)")
+    let mut replies: List[suites.clients.Reply] = list.new()
+    let mut ev = string.from("\(probe_raw)\u{1f}\(tsv)")
+    for k in cs {
+        let answer = need_text(dir, "\(k.i).json", 16777216u64)?
+        let usage = need_text(dir, "\(k.i).time", 4096u64)?
+        string.push(mut ev, "\u{1f}\(answer)\u{1f}\(usage)")
+        list.push(mut replies, suites.clients.Reply(client: clone(k), answer: answer, usage: usage))
+    }
+    let s = suites.clients.summarize(c, p, replies) ?=> |why| Invalid(why)
+    let m = model.identity.Method(
+        workload: clone(id),
+        corpus: clone(c.kind),
+        metrics: clone(r.metrics),
+        oracle: "clients-summarize",
+        timing: "intended-to-exit",
+        build: "direct-release",
+        pins: [
+            model.wire.Pin(name: "arrival", value: clone(c.arrival)),
+            model.wire.Pin(name: "width", value: "\(c.width)"),
+        ],
+    )
+    Ok(Verified(
+        row: clone(id),
+        engine: string.from("hirsel"),
+        method: method_of(id, m, commit) ?=> |why| Invalid(why),
+        metrics: [
+            runners.decl.whole("p50_ns", s.p50_ns),
+            runners.decl.whole("p95_ns", s.p95_ns),
+            runners.decl.whole("p99_ns", s.p99_ns),
+            runners.decl.whole("cpu_ns", int.saturating_mul(s.cpu_ms, 1000000u64)),
+            runners.decl.whole("peak_rss_bytes", int.saturating_mul(s.rss_kb, 1024u64)),
+            runners.decl.whole("errors", s.failed),
+        ],
+        evidence: std.sha256.hex(string.as_bytes(ev)),
+    ))
+}
+
+fn run_regress(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    picked: List[String],
+    ev: args.Evidence,
+) -> Result[Report, Fail] waits {
+    let label = "run regress \(ev.dir)"
+    admissible(registry.rows(), picked, d, ev.host, picked) ?=> |why| Invalid("\(label): \(why)")
+    let base = open_evidence(env, ev.dir)?
+    let receipt = need_text(base, "receipt.txt", EVIDENCE_MAX)?
+    let mut traces: List[(String, String)] = list.new()
+    let mut raw = clone(receipt)
+    for (_, file, _) in suites.regress.windows() {
+        let body = need_text(base, file, EVIDENCE_MAX)?
+        string.push(mut raw, "\u{1f}\(body)")
+        list.push(mut traces, (clone(file), body))
+    }
+    let (
+        checked,
+        samples,
+    ) = suites.regress.observe(receipt, traces) ?=> |why| Invalid("\(label): \(why)")
+    if checked.failed > 0u64 {
+        return Error(Regression(clone(checked.text)))
+    }
+    let digest = std.sha256.hex(string.as_bytes(raw))
+    let mut attempts: List[Attempted] = list.new()
+    let mut ran: List[String] = list.new()
+    for rs in samples {
+        if !list.contains(picked, rs.row) {
+            continue
+        }
+        let Some(r) = declared_row(registry.rows(), rs.row) else {
+            return Error(Invalid("\(label): \(rs.row) is not a declared row"))
+        }
+        let m = model.identity.Method(
+            workload: clone(rs.row),
+            corpus: "bench/regress",
+            metrics: clone(r.metrics),
+            oracle: "fips-180-4+strace-windows",
+            timing: "monotonic+strace",
+            build: "direct-release",
+            pins: list.new(),
+        )
+        list.push(mut ran, clone(rs.row))
+        list.push(
+            mut attempts,
+            single(Verified(
+                row: clone(rs.row),
+                engine: string.from("hirsel"),
+                method: method_of(rs.row, m, ev.commit) ?=> |why| Invalid("\(label): \(why)"),
+                metrics: clone(rs.metrics),
+                evidence: clone(digest),
+            )),
+        )
+    }
+    admissible(registry.rows(), picked, d, ev.host, ran) ?=> |why| Invalid("\(label): \(why)")
+    let l = read(env)?
+    let recs = records(
+        "run",
+        ledger.fold.ORDINARY,
+        l.state,
+        p.hash,
+        registry.rows(),
+        ev.commit,
+        ev.host,
+        env.now,
+        attempts,
+    )
+        ?=> |why| Invalid("\(label): \(why)")
+    let generation = record_all(env, recs)?
+    Ok(said(
+        "\(checked.text)recorded \(list.len(attempts)) regress rows at \(ev.commit) on \(ev.host), generation \(generation)\n",
+    ))
+}
+
+fn run_peers(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    picked: List[String],
+    ev: args.Evidence,
+) -> Result[Report, Fail] waits {
+    let label = "run peers \(ev.dir)"
+    admissible(registry.rows(), picked, d, ev.host, picked) ?=> |why| Invalid("\(label): \(why)")
+    let base = open_evidence(env, ev.dir)?
+    let raw = need_text(base, "speedtest.json", 67108864u64)?
+    let run = suites.peers.speedtest_file(raw) ?=> |why| Invalid("\(label): \(why)")
+    let digest = std.sha256.hex(string.as_bytes(raw))
+    let pairs: List[
+        (String, String),
+    ] = [
+        ("peers/speedtest/benchmarks_game", clone(run.game)),
+        ("peers/speedtest/benchlang", clone(run.benchlang)),
+    ]
+    let mut attempts: List[Attempted] = list.new()
+    let mut ran: List[String] = list.new()
+    for (id, score) in pairs {
+        if !list.contains(picked, id) {
+            continue
+        }
+        let Some(r) = declared_row(registry.rows(), id) else {
+            return Error(Invalid("\(label): \(id) is not a declared row"))
+        }
+        let m = model.identity.Method(
+            workload: clone(id),
+            corpus: "speedtest-full",
+            metrics: clone(r.metrics),
+            oracle: "speedtest-oracles",
+            timing: "process_launch",
+            build: suites.peers.SPEEDTEST_SUBJECT,
+            pins: [
+                model.wire.Pin(name: "speedtest", value: suites.peers.SPEEDTEST_PIN),
+                model.wire.Pin(name: "schema", value: suites.peers.SPEEDTEST_SCHEMA),
+            ],
+        )
+        list.push(mut ran, clone(id))
+        list.push(
+            mut attempts,
+            single(Verified(
+                row: clone(id),
+                engine: string.from("hirsel"),
+                method: method_of(id, m, ev.commit) ?=> |why| Invalid("\(label): \(why)"),
+                metrics: [runners.decl.dec("geomean_vs_rust", score)],
+                evidence: clone(digest),
+            )),
+        )
+    }
+    admissible(registry.rows(), picked, d, ev.host, ran) ?=> |why| Invalid("\(label): \(why)")
+    let l = read(env)?
+    let recs = records(
+        "run",
+        ledger.fold.ORDINARY,
+        l.state,
+        p.hash,
+        registry.rows(),
+        ev.commit,
+        ev.host,
+        env.now,
+        attempts,
+    )
+        ?=> |why| Invalid("\(label): \(why)")
+    let generation = record_all(env, recs)?
+    Ok(said(
+        "recorded \(list.len(attempts)) peers rows (game \(run.game)x, benchlang \(run.benchlang)x) at \(ev.commit) on \(ev.host), generation \(generation)\n",
+    ))
+}
+
 fn local_run(
     d: control.plan.Deployment,
     base: Dir,
@@ -2405,6 +2908,15 @@ fn local_run(
     if family == "multicore" {
         let obs = multicore_cell(dir, "\(label) \(id)", id, pin_of(d, host_id)?)?
         return Ok(observed(obs[0u64], commit) ?=> |why| Invalid("\(label): \(why)"))
+    }
+    if family == "awfy" || family == "pool" {
+        return verify_awfy_local(d, dir, id, commit, host_id)
+    }
+    if family == "compile" {
+        return verify_compile_local(d, dir, id, commit, host_id)
+    }
+    if family == "clients" {
+        return verify_clients_local(d, dir, id, commit, host_id)
     }
     let checked = if family == "hostcal" {
         let x = HostcalRun(
@@ -2442,9 +2954,7 @@ fn local_run(
         )
         verify_load_run(x, commit)
     } else {
-        return Error(Invalid(
-            "\(id) takes no local evidence; only store, hostcal, multicore, network, http and systems rows do",
-        ))
+        return Error(Invalid("\(id) takes no local evidence"))
     }
     Ok(checked ?=> |why| Invalid("\(label): \(why)"))
 }
@@ -2654,11 +3164,17 @@ pub fn run(
         if suite == "multicore" {
             return run_multicore(env, d, p, picked, ev)
         }
-        let local: List[String] = ["store", "hostcal", "network", "http", "systems"]
+        if suite == "regress" {
+            return run_regress(env, d, p, picked, ev)
+        }
+        if suite == "peers" {
+            return run_peers(env, d, p, picked, ev)
+        }
+        let local: List[
+            String,
+        ] = ["store", "hostcal", "network", "http", "systems", "awfy", "pool", "compile", "clients"]
         if !list.contains(local, suite) {
-            return Error(Invalid(
-                "run \(suite) takes no local evidence; only store, hostcal, multicore, network, http and systems rows do",
-            ))
+            return Error(Invalid("run \(suite) takes no local evidence"))
         }
         let base = open_evidence(env, ev.dir)?
         let runs = local_runs(d, picked, base, "run \(suite) \(ev.dir)", ev.commit, ev.host)?
