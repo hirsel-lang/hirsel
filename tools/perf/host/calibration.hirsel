@@ -1,0 +1,167 @@
+// Host calibration controls: what each control's measured region must do and the checksum that
+// proves it did. The kernels live in the calibrate program; the expected checksums here are
+// closed forms (affine jump-ahead, cycle sums) that never run the kernels' loops.
+
+/// The multiplier and increment of the 64-bit LCG every chain steps (Knuth's MMIX).
+pub const LCG_A: u64 = 6364136223846793005
+
+pub const LCG_C: u64 = 1442695040888963407
+
+pub const SEED: u64 = 11400714819323198485
+
+/// Chases and sweeps make the same number of loads at every working-set size.
+pub const CHASE_STEPS: u64 = 16777216
+
+/// The large working set: 128 MiB of u64 slots, well past any last-level cache here.
+pub const DRAM_SLOTS: u64 = 16777216
+
+/// Bytes between the loads of the strided sweep: one page, so no two share a line or page.
+pub const STRIDE_SLOTS: u64 = 512
+
+/// Each step of the loaded chase also streams this many consecutive slots.
+pub const LOADED_STREAM: u64 = 8
+
+/// What a control's region does. Chains step the LCG; a chase follows a single-cycle
+/// permutation of `slots` for `laps` full cycles; a sweep sums `passes` times every slot of
+/// a buffer holding 0..slots, sequentially (stride 1) or `stride` slots apart.
+pub type Kind: key =
+    Empty
+    | ClockReads(u64)
+    | Dependent(u64)
+    | Independent(u64, u64)
+    | Chase(u64, u64)
+    | Sweep(u64, u64, u64)
+    | Loaded(u64)
+
+pub type Control: key {
+    name: String,
+    kind: Kind
+}
+
+/// The region's declared iteration count, bytes touched and checksum as 16 hex digits.
+pub type Expected: key {
+    iters: u64,
+    bytes: u64,
+    checksum: String
+}
+
+fn chase(name: String, size: u64) -> Control {
+    let slots = size / 8u64
+    Control(name: clone(name), kind: Chase(slots, CHASE_STEPS / slots))
+}
+
+/// Every control, in the order a calibration pass runs them.
+pub fn controls() -> List[Control] {
+    [
+        Control(name: "empty", kind: Empty),
+        Control(name: "clock", kind: ClockReads(1048576u64)),
+        Control(name: "dependent", kind: Dependent(268435456u64)),
+        Control(name: "independent", kind: Independent(4u64, 67108864u64)),
+        chase("chase-32k", 32768u64),
+        chase("chase-1m", 1048576u64),
+        chase("chase-32m", 33554432u64),
+        chase("chase-128m", DRAM_SLOTS * 8u64),
+        Control(name: "stream", kind: Sweep(DRAM_SLOTS, 4u64, 1u64)),
+        Control(name: "stride-4k", kind: Sweep(DRAM_SLOTS, 4u64, STRIDE_SLOTS)),
+        Control(name: "loaded", kind: Loaded(DRAM_SLOTS)),
+    ]
+}
+
+pub fn control(name: String) -> Option[Control] {
+    for c in controls() {
+        if c.name == name {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+/// The seed of chain k of an independent control; chain 0 is the dependent control's seed.
+pub fn chain_seed(k: u64) -> u64 {
+    int.wrapping_add(SEED, k)
+}
+
+/// The affine map x -> a * x + c applied n times, by squaring: O(log n) compositions.
+fn affine_power(n: u64) -> (u64, u64) {
+    let mut acc_a = 1u64
+    let mut acc_c = 0u64
+    let mut base_a = LCG_A
+    let mut base_c = LCG_C
+    let mut k = n
+    while k > 0u64 {
+        if k % 2u64 == 1u64 {
+            // acc after base: x -> base_a * (acc_a * x + acc_c) + base_c
+            acc_c = int.wrapping_add(int.wrapping_mul(base_a, acc_c), base_c)
+            acc_a = int.wrapping_mul(base_a, acc_a)
+        }
+        base_c = int.wrapping_add(int.wrapping_mul(base_a, base_c), base_c)
+        base_a = int.wrapping_mul(base_a, base_a)
+        k = k / 2u64
+    }
+    (acc_a, acc_c)
+}
+
+/// The LCG state after n steps from x.
+pub fn jump(x: u64, n: u64) -> u64 {
+    let (a, c) = affine_power(n)
+    int.wrapping_add(int.wrapping_mul(a, x), c)
+}
+
+/// 0 + 1 + ... + (n - 1), modulo 2^64.
+fn triangle(n: u64) -> u64 {
+    if n % 2u64 == 0u64 {
+        int.wrapping_mul(n / 2u64, n - 1u64)
+    } else {
+        int.wrapping_mul(n, (n - 1u64) / 2u64)
+    }
+}
+
+/// A u64 as exactly 16 lowercase hex digits.
+pub fn hex16(x: u64) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = string.new()
+    let mut shift = 64u64
+    while shift > 0u64 {
+        shift -= 4u64
+        let d = (x >> shift) & 15u64
+        string.push(mut out, string.slice(digits, d, d + 1u64))
+    }
+    out
+}
+
+/// The expected iterations, bytes and checksum of a control's region.
+pub fn expected(c: Control) -> Expected {
+    let (iters, touched, sum) = match c.kind {
+        Empty => (1u64, 0u64, 0u64),
+        // A monotonic clock read k times yields k - 1 non-decreasing successive pairs.
+        ClockReads(k) => (k, 0u64, k - 1u64),
+        Dependent(n) => (n, 0u64, jump(SEED, n)),
+        Independent(chains, n) => {
+            let mut x = 0u64
+            for k in 0u64 .. chains {
+                x = x ^ jump(chain_seed(k), n)
+            }
+            (chains * n, 0u64, x)
+        },
+        // A full lap of a single cycle visits every slot index exactly once.
+        Chase(
+            slots,
+            laps,
+        ) => (slots * laps, slots * laps * 8u64, int.wrapping_mul(laps, triangle(slots))),
+        Sweep(
+            slots,
+            passes,
+            _,
+        ) => (slots * passes, slots * passes * 8u64, int.wrapping_mul(passes, triangle(slots))),
+        // One lap of the chase, plus LOADED_STREAM slots streamed per step, wrapping the buffer.
+        Loaded(slots) => {
+            let streamed = slots * LOADED_STREAM
+            let sum = int.wrapping_add(
+                triangle(slots),
+                int.wrapping_mul(LOADED_STREAM, triangle(slots)),
+            )
+            (slots, (slots + streamed) * 8u64, sum)
+        },
+    }
+    Expected(iters: iters, bytes: touched, checksum: hex16(sum))
+}

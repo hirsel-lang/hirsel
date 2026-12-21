@@ -1620,9 +1620,31 @@ pub fn inspect(env: Env, what: String, rest: List[String]) -> Result[Report, Fai
             "bisect needs materialized observations across a first-parent range; none are bounded for \(rest[0u64])",
         ))
     }
-    Error(Unavailable(string.from(
-        "profiles are inspected only from a demonstrated readable hirsel prof capture",
-    )))
+    profile(env, rest)
+}
+
+/// A saved `hirsel prof top --json` answer for one event, read as sampled attribution. It is
+/// a diagnostic beside timed evidence and is never recorded. With FUNCTION, that function's
+/// attributed row, or a refusal when the capture gives it none.
+fn profile(env: Env, rest: List[String]) -> Result[Report, Fail] waits {
+    let answer = need_text(env.data, rest[0u64], 67108864u64)?
+    let a = host.attribution.read(answer, rest[1u64])
+        ?=> |e| Invalid("\(rest[0u64]): \(host.attribution.refusal_text(e))")
+    if list.len(rest) == 3u64 {
+        let r = host.attribution.cost(a, rest[2u64])
+            ?=> |e| Invalid("\(rest[0u64]): \(host.attribution.refusal_text(e))")
+        return Ok(said(
+            "\(a.event) \(r.function): self \(r.self_total) inclusive \(r.inclusive_total) over \(r.samples) of \(a.samples_total) samples\n",
+        ))
+    }
+    let mut text = "\(a.event): \(a.samples_total) samples, \(a.unresolved) unresolved, prof verdict \(a.verdict)\n"
+    for r in a.rows {
+        string.push(mut text, "\(r.self_total) \(r.inclusive_total) \(r.samples) \(r.function)\n")
+    }
+    if a.truncated {
+        string.push(mut text, "(rows truncated by the query limit)\n")
+    }
+    Ok(said(text))
 }
 
 // ---- selection-driven work -------------------------------------------------------------------
@@ -1727,11 +1749,19 @@ pub fn built(workload: String, response: String) -> Result[suites.sr.Build, Stri
     }
 }
 
+/// One row's verified evidence, ready to record: its method digest, metrics and the digest of
+/// the raw evidence the metrics came from.
+pub type Verified: key {
+    row: String,
+    method: String,
+    metrics: List[model.wire.Metric],
+    evidence: String
+}
+
 /// The ledger records that make each verified Store run a published sample of its own
-/// ordinary attempt at `commit` on `host_id`. A row that is not selected, whose build is
-/// not a live Direct or archived build of that row, whose counters do not match the row's
-/// declarations, or (for a read row) whose report fails `sr.read_report` refuses the whole
-/// batch; a selected row without evidence does too.
+/// ordinary attempt at `commit` on `host_id`. A row whose build is not a live Direct or
+/// archived build of that row, whose counters do not match the row's declarations, or (for a
+/// read row) whose report fails `sr.read_report` refuses the whole batch.
 pub fn store_records(
     s: ledger.fold.State,
     catalog: String,
@@ -1743,15 +1773,159 @@ pub fn store_records(
     now: u64,
     runs: List[StoreRun],
 ) -> Result[List[List[String]], String] {
-    for id in picked {
-        let mut found = false
-        for x in runs {
-            found = found || x.row == id
+    let mut ran: List[String] = list.new()
+    for x in runs {
+        list.push(mut ran, clone(x.row))
+    }
+    admissible(rows, picked, d, host_id, ran)?
+    let mut verified: List[Verified] = list.new()
+    for x in runs {
+        let b = built(x.workload, x.response)?
+        let (_, m) = suites.sr.method(x.row, b)?
+        let mut metrics = suites.sr.counters(x.row, x.counts)?
+        if string.starts_with(x.row, "store/read/") {
+            for m in suites.sr.read_report(x.row, x.report)? {
+                list.push(mut metrics, clone(m))
+            }
         }
-        if !found {
+        list.push(
+            mut verified,
+            Verified(
+                row: clone(x.row),
+                method: method_of(x.row, m, commit)?,
+                metrics: metrics,
+                evidence: std.sha256.hex(string.as_bytes("\(x.counts)\(x.report)")),
+            ),
+        )
+    }
+    records("store", s, catalog, rows, commit, host_id, now, verified)
+}
+
+fn method_of(row: String, m: model.identity.Method, commit: String) -> Result[String, String] {
+    match model.identity.method_digest(m, commit) {
+        Ok(h) => Ok(h),
+        Error(_) => Error("\(row) has no method digest at \(commit)"),
+    }
+}
+
+/// One hostcal row's local evidence: the perf COUNTS file, the workload's stdout, the host's
+/// /proc/cpuinfo as read beside the run, the image's sha256 and, for an application, GNU
+/// time's `-f %M` peak RSS report.
+pub type HostcalRun: key {
+    row: String,
+    bundle: host.evidence.Bundle,
+    image: String,
+    time: Option[String]
+}
+
+/// The ledger records of verified hostcal runs. Every run must pass `host.evidence.admit`
+/// against the hardware `host_id` pins: a mismatched host, a counter that is missing or not
+/// counted in full, or work whose checksum or output is wrong refuses the whole batch.
+pub fn hostcal_records(
+    s: ledger.fold.State,
+    catalog: String,
+    rows: List[model.catalog.Row],
+    picked: List[String],
+    d: control.plan.Deployment,
+    commit: String,
+    host_id: String,
+    now: u64,
+    runs: List[HostcalRun],
+) -> Result[List[List[String]], String] {
+    let mut ran: List[String] = list.new()
+    for x in runs {
+        list.push(mut ran, clone(x.row))
+    }
+    admissible(rows, picked, d, host_id, ran)?
+    let pin = match control.plan.host(d, host_id) {
+        Some(h) => clone(h.hardware),
+        None => return Error("\(host_id) is not a deployed host"),
+    }
+    let mut verified: List[Verified] = list.new()
+    for x in runs {
+        let Some(c) = suites.hostcal.contract(x.row) else {
+            return Error("\(x.row) is not a hostcal row")
+        }
+        if !model.wire.is_hex(x.image, 64u64) {
+            return Error("\(x.row) image is not a sha256")
+        }
+        let a = host.evidence.admit(host_id, pin, c.events, c.work, x.bundle)
+            ?=> |e| "\(x.row): \(host.evidence.refusal_text(e))"
+        let rss = match x.time {
+            Some(t) => match host.resources.parse_rss(t) {
+                Ok(r) => if r.note == Plain {
+                    Some(r.bytes)
+                } else {
+                    return Error("\(x.row): the application did not exit cleanly")
+                },
+                Error(_) => return Error("\(x.row): time holds no peak RSS"),
+            },
+            None => None,
+        }
+        let metrics = suites.hostcal.metrics(c, a, rss)?
+        let m = suites.hostcal.method(c, x.image)?
+        list.push(
+            mut verified,
+            Verified(
+                row: clone(x.row),
+                method: method_of(x.row, m, commit)?,
+                metrics: metrics,
+                evidence: std
+                    .sha256
+                    .hex(string.as_bytes(
+                    "\(x.bundle.counts)\u{1f}\(x.bundle.stdout)\u{1f}\(x.bundle.cpuinfo)",
+                )),
+            ),
+        )
+    }
+    records("hostcal", s, catalog, rows, commit, host_id, now, verified)
+}
+
+/// A local evidence batch must cover exactly the selected rows, each declared, on an enabled
+/// host of the row's class; otherwise the whole batch is refused before any verification.
+fn admissible(
+    rows: List[model.catalog.Row],
+    picked: List[String],
+    d: control.plan.Deployment,
+    host_id: String,
+    ran: List[String],
+) -> Result[(), String] {
+    for id in picked {
+        if !list.contains(ran, id) {
             return Error("no evidence for selected row \(id)")
         }
     }
+    for id in ran {
+        if !list.contains(picked, id) {
+            return Error("\(id) is not a selected row")
+        }
+        let Some(r) = declared_row(rows, id) else {
+            return Error("\(id) is not a declared row")
+        }
+        let mut host_ok = false
+        for h in d.hosts {
+            host_ok = host_ok
+                || (h.decl.id == host_id && h.decl.enabled && h.decl.class == r.host_class)
+        }
+        if !host_ok {
+            return Error("\(host_id) is not an enabled \(r.host_class) host for \(id)")
+        }
+    }
+    Ok(())
+}
+
+/// Each verified row as a published sample of its own ordinary attempt at `commit` on
+/// `host_id`, after `admissible` accepted the batch.
+fn records(
+    suite: String,
+    s: ledger.fold.State,
+    catalog: String,
+    rows: List[model.catalog.Row],
+    commit: String,
+    host_id: String,
+    now: u64,
+    runs: List[Verified],
+) -> Result[List[List[String]], String] {
     let at = control.publish.stamp(now)
     let ticket = "run-\(commit)-\(now)"
     let mut out: List[List[String]] = list.new()
@@ -1762,33 +1936,11 @@ pub fn store_records(
     let mut order = s.last_order
     let mut opened: List[String] = list.new()
     for x in runs {
-        if !list.contains(picked, x.row) {
-            return Error("\(x.row) is not a selected row")
-        }
         let Some(r) = declared_row(rows, x.row) else {
             return Error("\(x.row) is not a declared row")
         }
-        let mut host_ok = false
-        for h in d.hosts {
-            host_ok = host_ok
-                || (h.decl.id == host_id && h.decl.enabled && h.decl.class == r.host_class)
-        }
-        if !host_ok {
-            return Error("\(host_id) is not an enabled \(r.host_class) host for \(x.row)")
-        }
-        let b = built(x.workload, x.response)?
-        let (_, m) = suites.sr.method(x.row, b)?
-        let method = match model.identity.method_digest(m, commit) {
-            Ok(h) => h,
-            Error(_) => return Error("\(x.row) has no method digest at \(commit)"),
-        }
-        let mut metrics = suites.sr.counters(x.row, x.counts)?
-        if string.starts_with(x.row, "store/read/") {
-            for m in suites.sr.read_report(x.row, x.report)? {
-                list.push(mut metrics, clone(m))
-            }
-        }
-        let suite = string.from("store")
+        let method = clone(x.method)
+        let metrics = clone(x.metrics)
         let scope = ledger.fold.scope_key(suite, r.shard, r.host_class)
         let epoch = match map.get(s.scopes, scope) {
             Some(sc) => sc.epoch,
@@ -1836,7 +1988,7 @@ pub fn store_records(
             clone(host_id),
             "head", "=\(at)",
             clone(at),
-            std.sha256.hex(string.as_bytes("\(x.counts)\(x.report)")),
+            clone(x.evidence),
             clone(method),
         ]
         for mv in metrics {
@@ -1891,6 +2043,59 @@ fn declared_row(rows: List[model.catalog.Row], id: String) -> Option[model.catal
     None
 }
 
+/// Records hostcal rows from local evidence: each selected row's directory holds `counts`,
+/// `stdout`, `cpuinfo`, `image` (the measured executable's sha256) and, for an application,
+/// `time` (GNU time's `-f %M` report).
+fn run_hostcal(
+    env: Env,
+    p: control.plan.Plan,
+    d: control.plan.Deployment,
+    picked: List[String],
+    base: Dir,
+    ev: args.Evidence,
+) -> Result[Report, Fail] waits {
+    let mut runs: List[HostcalRun] = list.new()
+    for id in picked {
+        let dir = match std.dir.narrow(base, id) {
+            Ok(x) => x,
+            Error(_) => return Error(Invalid("no evidence for selected row \(id) in \(ev.dir)")),
+        }
+        list.push(
+            mut runs,
+            HostcalRun(
+                row: clone(id),
+                bundle: host.evidence.Bundle(
+                    counts: need_text(dir, "counts", 1048576u64)?,
+                    stdout: need_text(dir, "stdout", 1048576u64)?,
+                    cpuinfo: need_text(dir, "cpuinfo", 4194304u64)?,
+                ),
+                image: string.from(string.trim(need_text(dir, "image", 256u64)?)),
+                time: read_text(dir, "time", 4096u64)?,
+            ),
+        )
+    }
+    let l = read(env)?
+    let records = hostcal_records(
+        l.state,
+        p.hash,
+        registry.rows(),
+        picked,
+        d,
+        ev.commit,
+        ev.host,
+        env.now,
+        runs,
+    )
+        ?=> |why| Invalid("run hostcal: \(why)")
+    let mut planned: List[List[String]] = list.new()
+    let mut scratch = clone(l.state)
+    fold(mut scratch, records, mut planned)?
+    let generation = commit(env, planned)?
+    Ok(said(
+        "recorded \(list.len(picked)) hostcal rows at \(ev.commit) on \(ev.host), generation \(generation)\n",
+    ))
+}
+
 /// An ad hoc run validates its selection before any build or lease. With local evidence,
 /// each selected Store row is verified and recorded into history; otherwise the rows go to
 /// the leased measurement path the nightly flight uses.
@@ -1910,12 +2115,17 @@ pub fn run(
     }
     let picked = selected(p, Some(prefix))?
     if let Some(ev) = evidence {
-        if suite != "store" {
-            return Error(Invalid("run \(suite) takes no local evidence; only store rows do"))
+        if suite != "store" && suite != "hostcal" {
+            return Error(Invalid(
+                "run \(suite) takes no local evidence; only store and hostcal rows do",
+            ))
         }
         let base = match std.dir.narrow(env.data, ev.dir) {
             Ok(x) => x,
             Error(_) => return Error(Invalid("cannot open evidence \(ev.dir)")),
+        }
+        if suite == "hostcal" {
+            return run_hostcal(env, p, d, picked, base, ev)
         }
         let mut runs: List[StoreRun] = list.new()
         for id in picked {

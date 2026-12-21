@@ -1,0 +1,227 @@
+// Host calibration controls. `calibrate CONTROL` sets up one control, runs its region once and
+// prints READY and DONE around it, then `RESULT iters bytes checksum region_ns`. When the run
+// directory holds perf's control fifos, the region is exactly perf's enabled window:
+//   mkfifo perf.ctl perf.ack
+//   perf stat -D -1 --control=fifo:perf.ctl,perf.ack -x ';' -o counts -e EVENTS -- calibrate NAME
+// host.calibration names the controls and holds the closed-form checksums that verify them.
+
+const CTL: String = "perf.ctl"
+
+const ACK: String = "perf.ack"
+
+fn fail(out: Stdout, why: String) -> Result[(), Exit] waits {
+    let _ = stdout.write(out, "calibrate: \(why)\n")
+    Error(Exit(status: 2))
+}
+
+/// Sends one perf control command and waits for its `ack\n\0`.
+fn toggle(d: Dir, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, CTL, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ACK, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn bracketed(d: Dir) -> bool waits {
+    result.is_ok(std.dir.stat(d, CTL)) && result.is_ok(std.dir.stat(d, ACK))
+}
+
+fn xorshift(x: u64) -> u64 {
+    let mut s = x ^ (x << 13)
+    s = s ^ (s >> 7)
+    s ^ (s << 17)
+}
+
+/// A single cycle through all slots (Sattolo's shuffle): slot i holds the next slot.
+fn cycle(slots: u64) -> List[u64] {
+    let mut p: List[u64] = list.with_capacity(slots)
+    for i in 0u64 .. slots {
+        list.push(mut p, i)
+    }
+    let mut r = host.calibration.SEED
+    let mut i = slots - 1u64
+    while i > 0u64 {
+        r = xorshift(r)
+        let j = r % i
+        let t = p[i]
+        p[i] = p[j]
+        p[j] = t
+        i -= 1u64
+    }
+    p
+}
+
+fn ramp(slots: u64) -> List[u64] {
+    let mut b: List[u64] = list.with_capacity(slots)
+    for i in 0u64 .. slots {
+        list.push(mut b, i)
+    }
+    b
+}
+
+/// The prepared inputs of a region, built before the window opens.
+type Input = NoInput | Cycle(List[u64]) | Ramp(List[u64]) | Both(List[u64], List[u64])
+
+fn prepare(k: host.calibration.Kind) -> Input {
+    match k {
+        Chase(slots, _) => Cycle(cycle(slots)),
+        Sweep(slots, _, _) => Ramp(ramp(slots)),
+        Loaded(slots) => Both(cycle(slots), ramp(slots)),
+        _ => NoInput,
+    }
+}
+
+fn step(x: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(x, host.calibration.LCG_A), host.calibration.LCG_C)
+}
+
+fn chase(p: List[u64], steps: u64) -> u64 {
+    let mut at = 0u64
+    let mut sum = 0u64
+    for _ in 0u64 .. steps {
+        at = p[at]
+        sum = int.wrapping_add(sum, at)
+    }
+    sum
+}
+
+fn sweep(b: List[u64], passes: u64, stride: u64) -> u64 {
+    let n = list.len(b)
+    let mut sum = 0u64
+    for _ in 0u64 .. passes {
+        for start in 0u64 .. stride {
+            let mut i = start
+            while i < n {
+                sum = int.wrapping_add(sum, b[i])
+                i += stride
+            }
+        }
+    }
+    sum
+}
+
+/// One chase step per LOADED_STREAM-slot run of the stream, wrapping the stream buffer.
+fn loaded(p: List[u64], b: List[u64]) -> u64 {
+    let n = list.len(b)
+    let w = host.calibration.LOADED_STREAM
+    let mut at = 0u64
+    let mut s = 0u64
+    let mut sum = 0u64
+    for _ in 0u64 .. list.len(p) {
+        at = p[at]
+        sum = int.wrapping_add(sum, at)
+        for j in 0u64 .. w {
+            sum = int.wrapping_add(sum, b[s + j])
+        }
+        s += w
+        if s >= n {
+            s = 0u64
+        }
+    }
+    sum
+}
+
+fn measure(k: host.calibration.Kind, input: Input, c: Clock) -> u64 {
+    match k {
+        Empty => 0u64,
+        ClockReads(n) => {
+            let mut last = host.mono_ns(c)
+            let mut ordered = 0u64
+            for _ in 1u64 .. n {
+                let now = host.mono_ns(c)
+                if now >= last {
+                    ordered += 1u64
+                }
+                last = now
+            }
+            ordered
+        },
+        Dependent(n) => {
+            let mut x = host.calibration.SEED
+            for _ in 0u64 .. n {
+                x = step(x)
+            }
+            x
+        },
+        Independent(_, n) => {
+            let mut a = host.calibration.chain_seed(0u64)
+            let mut b = host.calibration.chain_seed(1u64)
+            let mut d = host.calibration.chain_seed(2u64)
+            let mut e = host.calibration.chain_seed(3u64)
+            for _ in 0u64 .. n {
+                a = step(a)
+                b = step(b)
+                d = step(d)
+                e = step(e)
+            }
+            a ^ b ^ d ^ e
+        },
+        Chase(_, laps) => match input {
+            Cycle(p) => chase(p, list.len(p) * laps),
+            _ => 0u64,
+        },
+        Sweep(_, passes, stride) => match input {
+            Ramp(b) => sweep(b, passes, stride),
+            _ => 0u64,
+        },
+        Loaded(_) => match input {
+            Both(p, b) => loaded(p, b),
+            _ => 0u64,
+        },
+    }
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let Some(name) = args.get(argv, 0) else {
+        return fail(out, string.from("usage: calibrate CONTROL"))
+    }
+    let Some(ctl) = host.calibration.control(string.from(name)) else {
+        return fail(out, "unknown control \(name)")
+    }
+    match ctl.kind {
+        Independent(4, _) => (),
+        Independent(n, _) => return fail(out, "\(n) independent chains; the region steps 4"),
+        _ => (),
+    }
+    let want = host.calibration.expected(ctl)
+    let input = prepare(ctl.kind)
+    let perf = bracketed(d)
+    let _ = stdout.write(out, "READY\n")
+    if perf {
+        if let Error(why) = toggle(d, "enable\n") {
+            return fail(out, why)
+        }
+    }
+    let start = host.mono_ns(c)
+    let sum = measure(ctl.kind, input, c)
+    let ns = host.mono_ns(c) - start
+    if perf {
+        if let Error(why) = toggle(d, "disable\n") {
+            return fail(out, why)
+        }
+    }
+    let _ = stdout.write(
+        out, "DONE\nRESULT \(want.iters) \(want.bytes) \(host.calibration.hex16(sum)) \(ns)\n",
+    )
+    Ok(())
+}

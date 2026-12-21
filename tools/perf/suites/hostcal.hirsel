@@ -1,0 +1,149 @@
+// Host calibration rows: the `calibrate` controls (clock, dependency chain against independent
+// work, the memory working-set sweep, streaming against loaded latency) and an application
+// measured beside them on the same pinned machine. Each row carries the evidence contract a
+// local run must satisfy. They run only on demand (`run hostcal --evidence`), never on a
+// tick or in the nightly flight, and record only for a deployment host whose `hardware` pin
+// matches the evidence's cpuinfo. The application runs unbracketed as
+//   /usr/bin/time -f %M -o time perf stat -x ';' -o counts \
+//       -e instructions:u,cycles:u,duration_time -- binarytrees 20 16 > stdout
+// Sampled attribution stays apart: `inspect profile` reads a saved `hirsel prof top --json`.
+
+pub const ROUTE: String = "suites/hostcal"
+
+/// sha256 of `binarytrees CHECKSUM\n` for `binarytrees 20 16`, as the SpeedTest benchLANG task
+/// manifest pins it.
+pub const BINARYTREES: String = "2c3dda2ce3a5213085c0dc6cfcbc175c8b91c9a958c77f5cd51140ccfe28840c"
+
+const APP: String = "hostcal/apps/binarytrees"
+
+/// What a row's local evidence must prove and which events its COUNTS file holds.
+pub type Contract: key {
+    row: String,
+    events: List[String],
+    work: host.evidence.Work,
+    rss: bool
+}
+
+fn control_row(name: String) -> String {
+    "hostcal/controls/\(name)"
+}
+
+pub fn specs() -> List[table.Spec] {
+    let mut out: List[table.Spec] = list.new()
+    for c in host.calibration.controls() {
+        list.push(
+            mut out,
+            table.spec(
+                control_row(c.name),
+                "i9",
+                ["pmu"],
+                600u64,
+                [
+                    runners.decl.instructions(),
+                    runners.decl.cycles(),
+                    runners.decl.wall_ns("region_ns"),
+                ],
+            ),
+        )
+    }
+    list.push(
+        mut out,
+        table.spec(
+            APP,
+            "i9",
+            ["pmu"],
+            600u64,
+            [
+                runners.decl.instructions(),
+                runners.decl.cycles(),
+                runners.decl.wall_ns("duration_ns"),
+                runners.decl.peak_rss(),
+            ],
+        ),
+    )
+    out
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    table.rows(ROUTE, PerPr, "hostcal", specs())
+}
+
+pub fn contract(row: String) -> Option[Contract] {
+    if row == APP {
+        return Some(Contract(
+            row: clone(row),
+            events: ["instructions:u", "cycles:u", "duration_time"],
+            work: Canonical(BINARYTREES),
+            rss: true,
+        ))
+    }
+    for c in host.calibration.controls() {
+        if control_row(c.name) == row {
+            return Some(Contract(
+                row: clone(row),
+                events: ["instructions:u", "cycles:u"],
+                work: Framed(host.calibration.expected(c)),
+                rss: false,
+            ))
+        }
+    }
+    None
+}
+
+/// The method a row was measured under: its contract, timed by a perf stat bracket, built as
+/// the image whose sha256 is `image`.
+pub fn method(c: Contract, image: String) -> Result[model.identity.Method, String] {
+    let Some(r) = declared(c.row) else {
+        return Error("\(c.row) is not a hostcal row")
+    }
+    let oracle = match c.work {
+        Framed(e) => "framed \(e.iters) \(e.bytes) \(e.checksum)",
+        Canonical(d) => "canonical \(d)",
+    }
+    let mut timing = string.from("perf stat ")
+    string.join(mut timing, c.events, ",")
+    Ok(model.identity.Method(
+        workload: clone(c.row),
+        corpus: "calibration",
+        metrics: clone(r.metrics),
+        oracle: oracle,
+        timing: timing,
+        build: "sha256 \(image)",
+        pins: list.new(),
+    ))
+}
+
+fn declared(row: String) -> Option[model.catalog.Row] {
+    for r in rows() {
+        if r.id == row {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+/// The row's metrics from its admitted evidence and, for an application, its peak RSS in
+/// bytes.
+pub fn metrics(
+    c: Contract,
+    a: host.evidence.Admitted,
+    rss_bytes: Option[u64],
+) -> Result[List[model.wire.Metric], String] {
+    let mut out: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.whole("instructions", a.counts[0u64].value),
+        runners.decl.whole("cycles", a.counts[1u64].value),
+    ]
+    match a.region_ns {
+        Some(ns) => list.push(mut out, runners.decl.whole("region_ns", ns)),
+        None => list.push(mut out, runners.decl.whole("duration_ns", a.counts[2u64].value)),
+    }
+    if c.rss {
+        let Some(peak) = rss_bytes else {
+            return Error("\(c.row) needs its peak RSS")
+        }
+        list.push(mut out, runners.decl.whole("peak_rss_bytes", peak))
+    }
+    Ok(out)
+}

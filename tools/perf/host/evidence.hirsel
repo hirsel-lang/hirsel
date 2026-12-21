@@ -1,0 +1,123 @@
+// The evidence rules every recorded measurement passes, whatever suite produced it: the run
+// happened on the hardware its host pins, every counter the row needs was counted in full,
+// and the measured region did the declared, nonempty work. The first broken rule refuses.
+
+/// What a row's work must prove. Framed: the workload's READY/DONE/RESULT report with the
+/// expected iterations, bytes and checksum. Canonical: one `NAME CHECKSUM SECONDS` line whose
+/// sha256 of `NAME CHECKSUM\n` is the pinned digest (the SpeedTest task convention).
+pub type Work: key = Framed(calibration.Expected) | Canonical(String)
+
+/// One measurement's raw files: the perf COUNTS CSV, the workload's stdout and the host's
+/// /proc/cpuinfo as read when it ran.
+pub type Bundle: key {
+    counts: String,
+    stdout: String,
+    cpuinfo: String
+}
+
+pub type Refusal: key =
+    Unpinned(String)
+    | Cpu(machine.CpuError)
+    | Hardware(String, String)
+    | Counters(counters.CountError)
+    | Report(gate.ReportError)
+    | Bytes(u64, u64)
+    | Checksum(String, String)
+    | Output(String)
+    | EmptyRegion
+
+pub fn refusal_text(r: Refusal) -> String {
+    match r {
+        Unpinned(host) => "host \(host) pins no hardware, so its evidence cannot be checked",
+        Cpu(e) => "cpuinfo: \(machine.cpu_error_text(e))",
+        Hardware(got, pin) => "mismatched host: hardware \(got) is not the pinned \(pin)",
+        Counters(e) => "counters: \(counters.count_error_text(e))",
+        Report(e) => "report: \(gate.report_error_text(e))",
+        Bytes(want, got) => "report: region touched \(got) bytes, declared \(want)",
+        Checksum(want, got) => "bad checksum: work produced \(got), expected \(want)",
+        Output(why) => "output: \(why)",
+        EmptyRegion => "the region reported zero elapsed time",
+    }
+}
+
+/// The digest that pins a host's hardware: every identity field of its CPU as all logical
+/// processors agree on it (vendor, family, model, name, stepping, microcode, flags, count).
+pub fn hardware(c: machine.Cpu) -> String {
+    std
+        .sha256
+        .hex(string.as_bytes(
+        "hirsel.perf.hardware.v1\n\(c.vendor)\n\(c.family)\n\(c.model)\n\(c.name)\n\(c.stepping)\n\(c.microcode)\n\(c.flags)\n\(c.logical)\n",
+    ))
+}
+
+/// What an admitted measurement proved: its counts in the requested order, and for framed
+/// work the region's elapsed nanoseconds.
+pub type Admitted: key {
+    counts: List[counters.Count],
+    region_ns: Option[u64]
+}
+
+fn canonical(stdout: String, digest: String) -> Result[(), Refusal] {
+    let Some((line, next)) = string.next_line(stdout, 0u64) else {
+        return Error(Output(string.from("no output line")))
+    }
+    if next != string.byte_len(stdout) {
+        return Error(Output(string.from("more than one output line")))
+    }
+    let mut fs: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((w, after)) = string.next_split(line, at, " ") {
+        at = after
+        list.push(mut fs, string.from(w))
+    }
+    if list.len(fs) != 3u64 || string.is_empty(fs[0u64]) || string.is_empty(fs[1u64]) {
+        return Error(Output(string.from("the line is not NAME CHECKSUM SECONDS")))
+    }
+    let got = std.sha256.hex(string.as_bytes("\(fs[0u64]) \(fs[1u64])\n"))
+    if got != digest {
+        return Error(Checksum(clone(digest), got))
+    }
+    Ok(())
+}
+
+/// Admits a bundle for a row on a host whose hardware pin is `pin`, counting `events`, whose
+/// work must prove `work`. Host, then counters, then work: the first broken rule refuses.
+pub fn admit(
+    host: String,
+    pin: Option[String],
+    events: List[String],
+    work: Work,
+    b: Bundle,
+) -> Result[Admitted, Refusal] {
+    let Some(pinned) = pin else {
+        return Error(Unpinned(clone(host)))
+    }
+    let cpu = machine.parse_cpuinfo(b.cpuinfo) ?=> |e| Cpu(e)
+    let got = hardware(cpu)
+    if got != pinned {
+        return Error(Hardware(got, clone(pinned)))
+    }
+    let cs = counters.parse_counts(b.counts, events) ?=> |e| Counters(e)
+    match work {
+        Framed(want) => {
+            let r = gate.report(b.stdout, 1u64, want.iters) ?=> |e| Report(e)
+            if r.bytes != want.bytes {
+                return Error(Bytes(want.bytes, r.bytes))
+            }
+            if r.checksum != want.checksum {
+                return Error(Checksum(clone(want.checksum), clone(r.checksum)))
+            }
+            let Ok(ns) = int.parse_uint(r.extra, 10) else {
+                return Error(Report(BadResult(0u64)))
+            }
+            if ns == 0u64 {
+                return Error(EmptyRegion)
+            }
+            Ok(Admitted(counts: cs, region_ns: Some(ns)))
+        },
+        Canonical(digest) => {
+            canonical(b.stdout, digest)?
+            Ok(Admitted(counts: cs, region_ns: None))
+        },
+    }
+}

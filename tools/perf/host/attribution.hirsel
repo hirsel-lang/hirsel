@@ -1,0 +1,146 @@
+// Sampled attribution read from a `hirsel prof top --json` answer. Attribution runs are
+// diagnostics, kept apart from timed evidence: nothing here reaches the ledger. A function's
+// cost is read only from a row the capture attributed to it, from a capture that dropped no
+// samples, truncated no stacks and opened the event it reports; anything else refuses.
+
+/// One attributed function: its self and inclusive periods of the event and its samples.
+pub type Row: key {
+    function: String,
+    self_total: u64,
+    inclusive_total: u64,
+    samples: u64
+}
+
+pub type Attribution: key {
+    event: String,
+    samples_total: u64,
+    unresolved: u64,
+    verdict: String,
+    rows: List[Row],
+    truncated: bool
+}
+
+pub type Refusal: key =
+    Malformed(String)
+    | Failed(String)
+    | UnknownEvent(String)
+    | Dropped(u64, u64)
+    | TruncatedStacks(u64)
+    | NoSamples
+    | Unresolved(u64, u64)
+    | Missing(String, bool)
+
+pub fn refusal_text(r: Refusal) -> String {
+    match r {
+        Malformed(why) => "not a hirsel prof top answer: \(why)",
+        Failed(class) => "hirsel prof answered \(class), not ok",
+        UnknownEvent(e) => "unknown counter \(e): the capture opened no such sampling event",
+        Dropped(lost, total) => "dropped samples: \(lost) of \(total) lost, so no cost is evidence",
+        TruncatedStacks(n) => "\(n) truncated stacks misattribute inclusive cost",
+        NoSamples => string.from("the capture attributed no samples"),
+        Unresolved(n, total) => "\(n) of \(total) samples resolve to no function (over 1%)",
+        Missing(f, truncated) => if truncated {
+            "missing attribution: \(f) is not in the truncated rows, which is not zero cost"
+        } else {
+            "missing attribution: \(f) has no attributed samples, which is not zero cost"
+        },
+    }
+}
+
+fn whole(x: std.json.Json, k: String) -> Result[u64, Refusal] {
+    Ok(std.json.u64_field(x, k) ?=> |_| Malformed("\(k) is missing or not an unsigned integer"))
+}
+
+fn text(x: std.json.Json, k: String) -> Result[String, Refusal] {
+    Ok(std.json.text_field(x, k) ?=> |_| Malformed("\(k) is missing or not text"))
+}
+
+/// Reads and admits one `prof top --json` answer for `event`. The answer must be ok, report
+/// `event`, which the capture opened, and come from a capture with no lost samples, no
+/// truncated stacks, some samples and at most 1% unresolved.
+pub fn read(answer: String, event: String) -> Result[Attribution, Refusal] {
+    region g {
+        let Ok(doc) = std.json.parse(g, answer) else {
+            return Error(Malformed(string.from("not JSON")))
+        }
+        let class = text(doc, "exit_class")?
+        if class != "ok" {
+            return Error(Failed(class))
+        }
+        let Some(q) = std.json.pointer(doc, "/result/quality") else {
+            return Error(Malformed(string.from("result.quality is missing")))
+        }
+        let Some(r) = std.json.pointer(doc, "/result/result") else {
+            return Error(Malformed(string.from("result.result is missing")))
+        }
+        let got = text(r, "event")?
+        let opened = match std.json.field(q, "precise_ip") {
+            Some(ip) => match std.json.field(ip, event) {
+                Some(_) => true,
+                None => false,
+            },
+            None => false,
+        }
+        if got != event || !opened {
+            return Error(UnknownEvent(clone(event)))
+        }
+        let total = whole(q, "samples_total")?
+        let lost = whole(q, "samples_lost")?
+        if lost > 0u64 {
+            return Error(Dropped(lost, total))
+        }
+        let cut = whole(q, "stacks_truncated")?
+        if cut > 0u64 {
+            return Error(TruncatedStacks(cut))
+        }
+        if total == 0u64 {
+            return Error(NoSamples)
+        }
+        let unresolved = whole(q, "unresolved_samples")?
+        if int.saturating_mul(unresolved, 100u64) > total {
+            return Error(Unresolved(unresolved, total))
+        }
+        let Some(rv) = std.json.field(r, "rows") else {
+            return Error(Malformed(string.from("rows is missing")))
+        }
+        let Some(n) = std.json.array_len(rv) else {
+            return Error(Malformed(string.from("rows is not an array")))
+        }
+        let mut rows: List[Row] = list.new()
+        for i in 0u64 .. n {
+            let Some(x) = std.json.array_get(rv, i) else {
+                return Error(Malformed("rows[\(i)] is missing"))
+            }
+            list.push(
+                mut rows,
+                Row(
+                    function: text(x, "function")?,
+                    self_total: whole(x, "self_total")?,
+                    inclusive_total: whole(x, "inclusive_total")?,
+                    samples: whole(x, "sample_count")?,
+                ),
+            )
+        }
+        let truncated = std.json.bool_field(r, "truncated")
+            ?=> |_| Malformed(string.from("truncated is missing or not a boolean"))
+        Ok(Attribution(
+            event: got,
+            samples_total: total,
+            unresolved: unresolved,
+            verdict: text(q, "verdict")?,
+            rows: rows,
+            truncated: truncated,
+        ))
+    }
+}
+
+/// The attributed row of `function`. A function without a sampled row is refused, never
+/// read as costing zero.
+pub fn cost(a: Attribution, function: String) -> Result[Row, Refusal] {
+    for r in a.rows {
+        if r.function == function && r.samples > 0u64 {
+            return Ok(clone(r))
+        }
+    }
+    Error(Missing(clone(function), a.truncated))
+}
