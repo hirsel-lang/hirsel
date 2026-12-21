@@ -1,0 +1,164 @@
+// Forwarding choices are keyed by body, call row and pass, never by worker order.
+// Tracing must leave the emitted code untouched, and declining one chosen site must
+// change only that site's code while the program keeps its exact answer and effects.
+
+fn fc_source() -> String {
+    #|type Wide {
+    #|    a: u64,
+    #|    b: u64,
+    #|    c: u64
+    #|}
+    #|fn produce(x: u64, y: u64, z: u64) -> Wide {
+    #|    Wide(a: x + 1, b: y * 2, c: z + 3)
+    #|}
+    #|fn wrap_ok(x: u64, y: u64, z: u64) -> Result[Wide, u64] {
+    #|    Ok(produce(x, y, z))
+    #|}
+    #|fn wrap_local(x: u64, y: u64, z: u64) -> u64 {
+    #|    let mut w = produce(x, y, z)
+    #|    w.a = w.a + 10
+    #|    w.a + w.b + w.c
+    #|}
+    #|fn main() -> i64 {
+    #|    let s1: u64 = match wrap_ok(5, 6, 7) {
+    #|        Ok(w) => w.a + w.b + w.c,
+    #|        Error(_) => 0u64,
+    #|    }
+    #|    let s2 = wrap_local(1, 2, 3)
+    #|    int.narrow(s1 + s2)
+    #|}
+    #|
+}
+
+// Lower every function and helper of `text` with `control`, as a native build does,
+// and return the bodies with the remarks they produced.
+fn fc_lower(
+    text: String,
+    control: lower.ForwardControl,
+) -> (source.syntax.Module, check.Checked, List[ir.Body], List[lower.ForwardRemark]) {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("fc_lower: unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("fc_lower: refused: \(r.message)"),
+    }
+    let mut p = lower.program(m, c)
+    p.forward = clone(control)
+    let mut bodies: List[ir.Body] = list.new()
+    for i in 0u64 .. list.len(c.signatures) {
+        match lower.function(m, c, i, mut p) {
+            Ok(take b) => list.push(mut bodies, take b),
+            Error(why) => fail("fc_lower: not lowered: \(why)"),
+        }
+    }
+    let mut k = 0u64
+    while k < list.len(p.helpers) {
+        match lower.native_helper(m, c, k, mut p) {
+            Ok(take b) => list.push(mut bodies, take b),
+            Error(why) => fail("fc_lower: helper not lowered: \(why)"),
+        }
+        k += 1
+    }
+    let remarks = clone(p.forward_remarks)
+    (take m, take c, take bodies, take remarks)
+}
+
+fn fc_code(b: ir.Body) -> member.Member {
+    let Ok(take xp) = direct.select(b) else {
+        fail("fc_code: direct.select refused")
+    }
+    let Ok(take code) = x86_64.encode(xp, 0, 0) else {
+        fail("fc_code: x86_64.encode refused")
+    }
+    take code
+}
+
+// The remarks recorded for body `f`.
+fn fc_in(remarks: List[lower.ForwardRemark], f: u64) -> List[lower.ForwardRemark] {
+    let mut found: List[lower.ForwardRemark] = list.new()
+    for r in 0u64 .. list.len(remarks) {
+        if remarks[r].site.body == f {
+            list.push(mut found, remarks[r])
+        }
+    }
+    found
+}
+
+fn fc_trace() -> lower.ForwardControl {
+    lower.ForwardControl(trace: true, isolate: [])
+}
+
+// s1 = (5+1) + (6*2) + (7+3) = 28 and s2 = (1+1+10) + (2*2) + (3+3) = 22.
+const FC_ANSWER: u64 = 50
+
+@test
+fn tracing_forward_choices_keeps_every_emitted_body_and_machine_code() {
+    let (_, _, plain, quiet) = fc_lower(fc_source(), lower.no_forward_control())
+    let (_, _, traced, remarks) = fc_lower(fc_source(), fc_trace())
+    assert(list.len(quiet) == 0)
+    assert(list.len(remarks) > 0)
+    assert(list.len(plain) == list.len(traced))
+    for i in 0u64 .. list.len(plain) {
+        assert(graph.print(plain[i]) == graph.print(traced[i]))
+        assert(fc_code(plain[i]) == fc_code(traced[i]))
+    }
+}
+
+@test
+fn isolating_one_applied_site_changes_only_its_body_and_keeps_the_answer() {
+    let (m, c, plain, remarks) = fc_lower(fc_source(), fc_trace())
+    let f = wf_fn_index(m, "wrap_ok")
+    let here = fc_in(remarks, f)
+    // wrap_ok has one call, and its wide result forwards straight into the out tag's payload.
+    assert(list.len(here) == 1 && here[0].outcome == lower.Applied && here[0].site.pass == 0)
+    let site = here[0].site
+    let isolating = lower.ForwardControl(trace: true, isolate: [site])
+    let (_, _, isolated, again) = fc_lower(fc_source(), isolating)
+    let mut same = 0u64
+    for r in 0u64 .. list.len(again) {
+        if again[r].site == site {
+            assert(again[r].outcome == lower.Missed(lower.Isolated))
+        } else if list.contains(remarks, again[r]) {
+            same += 1
+        }
+    }
+    assert(same + 1 == list.len(again) && list.len(again) == list.len(remarks))
+    for i in 0u64 .. list.len(plain) {
+        let changed = graph.print(plain[i]) != graph.print(isolated[i])
+        assert(changed == (i == f))
+        assert((fc_code(plain[i]) != fc_code(isolated[i])) == (i == f))
+    }
+    // The declined site keeps its temporary and reads its three words back.
+    let (_, reads, _) = wf_stats(isolated[f])
+    let (_, plain_reads, _) = wf_stats(plain[f])
+    assert(plain_reads == 0 && reads == 3)
+    wf_verify_direct(isolated[f])
+    let forwarded = rn_start(c, plain)
+    let declined = rn_start(c, isolated)
+    assert(forwarded.result == Some([FC_ANSWER]) && forwarded.out == "" && forwarded.leaked == 0)
+    assert(declined.result == forwarded.result && declined.out == forwarded.out)
+    assert(declined.leaked == 0)
+}
+
+@test
+fn a_forwarded_local_replays_by_pass_and_its_later_decline_isolates_to_nothing() {
+    let (m, c, bodies, remarks) = fc_lower(fc_source(), fc_trace())
+    let f = wf_fn_index(m, "wrap_local")
+    let here = fc_in(remarks, f)
+    // Pass 0 writes the result straight into `w`'s slots. Pass 1 meets the same call row,
+    // which no longer reads a temporary back, so it declines for exactly that reason.
+    assert(list.len(here) == 2)
+    assert(here[0].outcome == lower.Applied && here[0].site.pass == 0)
+    assert(here[1].site == lower.ForwardSite(body: f, call: here[0].site.call, pass: 1))
+    assert(here[1].outcome == lower.Missed(lower.ShortReload))
+    let isolating = lower.ForwardControl(trace: false, isolate: [here[1].site])
+    let (_, _, isolated, _) = fc_lower(fc_source(), isolating)
+    for i in 0u64 .. list.len(bodies) {
+        assert(fc_code(bodies[i]) == fc_code(isolated[i]))
+    }
+    assert(rn_start(c, isolated).result == Some([FC_ANSWER]))
+}

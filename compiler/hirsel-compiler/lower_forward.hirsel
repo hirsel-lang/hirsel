@@ -54,19 +54,95 @@ type BodyInfo {
     max_located_slot: u64
 }
 
+/// One forwarding choice: the call row `call` of lowered body `body` in forwarding pass
+/// `pass`. Call rows keep their numbers across passes, so a site replays exactly.
+pub type ForwardSite: key {
+    body: u64,
+    call: u32,
+    pass: u64
+}
+
+/// Why a call that returns through a temporary slot keeps its temporary copy.
+pub type ForwardMiss: key =
+// The temporary's address or slots have another user.
+    SharedTemporary
+    // Fewer than three of the temporary's words are read back whole right after the call.
+    | ShortReload
+    // A reloaded word has another use than its single store.
+    | ReusedReload
+    // The stores do not write one destination's consecutive words.
+    | StoreShape
+    // The reloaded words do not reach a single store through plain jumps.
+    | NoSingleStore
+    // Code after the store can still observe the output's words.
+    | ObservedOutput
+    // The destination slots can alias the temporary or another argument.
+    | SlotOverlap
+    // Code between the call and the store touches the destination.
+    | ClobberedDestination
+    // A failure path could expose partly written destination words.
+    | UnsafeFailurePath
+    // An earlier choice of the same pass already claims part of this one.
+    | Conflicting
+    // The caller isolated this site.
+    | Isolated
+
+pub type ForwardOutcome: key = Applied | Missed(ForwardMiss)
+
+pub type ForwardRemark: key {
+    site: ForwardSite,
+    outcome: ForwardOutcome
+}
+
+/// Which choices to record and which to decline. The default records and isolates nothing.
+pub type ForwardControl {
+    trace: bool,
+    isolate: List[ForwardSite]
+}
+
+pub fn no_forward_control() -> ForwardControl {
+    ForwardControl(trace: false, isolate: ir.empty_list())
+}
+
 // Only a conflict-free, nonescaping wide result whose normal and failure
 // paths pass try_candidate may replace a temporary copy. Unsupported shapes
 // keep the input. A malformed body or an invalid rewrite stops lowering.
 pub fn forward_destinations(mut b: ir.Body, out: u32) -> Result[(), ir.Invalid] {
+    let mut remarks: List[ForwardRemark] = ir.empty_list()
+    forward_choices(mut b, out, 0, no_forward_control(), mut remarks)
+}
+
+/// As `forward_destinations` for body number `body`, adding a remark for every candidate
+/// site when `control.trace` and declining each isolated site. Isolation changes only which
+/// plans apply: validation still runs on the input.
+pub fn forward_choices(
+    mut b: ir.Body,
+    out: u32,
+    body: u64,
+    control: ForwardControl,
+    mut remarks: List[ForwardRemark],
+) -> Result[(), ir.Invalid] {
     ir.validate(b, ir.Before)?
     if !list.is_empty(b.calls) {
-        for _ in 0u64 .. FORWARD_PASS_LIMIT {
-            if !forward_pass(mut b, out)? {
+        for pass in 0u64 .. FORWARD_PASS_LIMIT {
+            let site = ForwardSite(body: body, call: 0, pass: pass)
+            if !forward_pass(mut b, out, site, control, mut remarks)? {
                 break
             }
         }
     }
     Ok(())
+}
+
+fn forward_choice(
+    control: ForwardControl,
+    mut remarks: List[ForwardRemark],
+    site: ForwardSite,
+    outcome: ForwardOutcome,
+) {
+    if control.trace {
+        ir.push(mut remarks, ForwardRemark(site: site, outcome: outcome))
+    }
 }
 
 fn slot_bound(b: ir.Body) -> u64 {
@@ -727,30 +803,30 @@ fn try_candidate(
     blk_id: u64,
     k: u64,
     call_id: u32,
-) -> Option[ForwardPlan] {
+) -> Result[ForwardPlan, Option[ForwardMiss]] {
     let row = b.calls[int.widen(call_id)]
     let ir.Direct(_) = row.callee else {
-        return None
+        return Error(None)
     }
     if row.results.len != 0 || row.args.len == 0 {
-        return None
+        return Error(None)
     }
     let ir.ByAddress(out_addr) = b.args[int.widen(row.args.start)] else {
-        return None
+        return Error(None)
     }
     let Some(base_slot) = addr_slot(b, out_addr) else {
-        return None
+        return Error(None)
     }
     let out_aid: u64 = int.widen(out_addr.id)
     if info.addr_defs[out_aid] != 1 || info.addr_uses[out_aid] != 1 {
-        return None
+        return Error(Some(SharedTemporary))
     }
     let place_k = info.addr_def_inst[out_aid]
     if place_k == NO_INDEX || info.inst_block[place_k] != blk_id || place_k >= k {
-        return None
+        return Error(Some(SharedTemporary))
     }
     let ir.Place(fail: None, ..) = b.insts[place_k] else {
-        return None
+        return Error(Some(SharedTemporary))
     }
     let blk_end = ir.end(b.blocks[blk_id].insts)
     let mut n = 0u64
@@ -781,19 +857,19 @@ fn try_candidate(
         n += 1
     }
     if n < 3 {
-        return None
+        return Error(Some(ShortReload))
     }
     // Temporary buffer `[base_slot - (n - 1) ..= base_slot]` must be completely private to this call+reloads.
     for j in 0u64 .. n {
         let sid: u64 = int.widen(base_slot) - j
         let want: u64 = if j == 0 { 2 } else { 1 }
         if info.slot_places[sid] != want {
-            return None
+            return Error(Some(SharedTemporary))
         }
     }
     for j in 0u64 .. n {
         if info.val_uses[ir.value_name(vals[j])] != 1 {
-            return None
+            return Error(Some(ReusedReload))
         }
     }
     let mut cur_blk = blk_id
@@ -897,7 +973,7 @@ fn try_candidate(
                 ir.push(mut stores, st)
             }
             if !ok {
-                return None
+                return Error(Some(StoreShape))
             }
             store_places = take places
             store_insts = take stores
@@ -905,24 +981,24 @@ fn try_candidate(
             break
         }
         let ir.Jump(edge_id) = b.blocks[cur_blk].term else {
-            return None
+            return Error(Some(NoSingleStore))
         }
         let target: u64 = int.widen(b.edges[int.widen(edge_id.id)].target.id)
         if target == 0 || target == cur_blk || target == blk_id {
-            return None
+            return Error(Some(NoSingleStore))
         }
         for h in 0u64 .. list.len(hops) {
             if hops[h].target == target {
-                return None
+                return Error(Some(NoSingleStore))
             }
         }
         if info.pred_count[target] == 1 {
             if steps >= FORWARD_CHAIN_LIMIT {
-                return None
+                return Error(Some(NoSingleStore))
             }
             let er = b.edges[int.widen(edge_id.id)].args
             if er.len != b.blocks[target].params.len {
-                return None
+                return Error(Some(NoSingleStore))
             }
             let mut positions: List[u64] = ir.empty_list()
             let mut next_vals: List[ir.ValueId] = ir.empty_list()
@@ -931,17 +1007,17 @@ fn try_candidate(
                 for m in 0u64 .. int.widen(er.len) {
                     if b.pool[int.widen(er.start) + m].id == cur_vals[j].id {
                         if pos != NO_INDEX {
-                            return None
+                            return Error(Some(NoSingleStore))
                         }
                         pos = m
                     }
                 }
                 if pos == NO_INDEX {
-                    return None
+                    return Error(Some(NoSingleStore))
                 }
                 let pv = ir.param(b, target, pos)
                 if info.val_uses[ir.value_name(pv)] != 1 {
-                    return None
+                    return Error(Some(NoSingleStore))
                 }
                 ir.push(mut positions, pos)
                 ir.push(mut next_vals, pv)
@@ -953,26 +1029,26 @@ fn try_candidate(
             continue
         }
         let Some(off) = pure_return_sink_match(b, info, out, target, edge_id.id, cur_vals) else {
-            return None
+            return Error(Some(NoSingleStore))
         }
         dst_opt = Some(DstOut(offset: off))
         sink = Some(InlineSink(from_blk: cur_blk, join_blk: target, edge: edge_id.id, offset: off))
         break
     }
     let Some(dst) = dst_opt else {
-        return None
+        return Error(Some(NoSingleStore))
     }
     match dst {
         DstOut(offset: offset) => {
             if !info.out_ok || info.out_escaped {
-                return None
+                return Error(Some(ObservedOutput))
             }
             if sink == None {
                 let ir.Return(ret_vals) = b.blocks[cur_blk].term else {
-                    return None
+                    return Error(Some(ObservedOutput))
                 }
                 if ret_vals.len != 0 {
-                    return None
+                    return Error(Some(ObservedOutput))
                 }
                 let mut st_max = 0u64
                 for j in 0u64 .. n {
@@ -982,37 +1058,39 @@ fn try_candidate(
                 }
                 for m in st_max + 1 .. ir.end(b.blocks[cur_blk].insts) {
                     if ir.fail_of(b, b.insts[m]) != None {
-                        return None
+                        return Error(Some(ObservedOutput))
                     }
                     match b.insts[m] {
-                        ir.Call(..) | ir.Drop(..) | ir.Tick(..) => return None,
+                        ir.Call(..)
+                            | ir.Drop(..)
+                            | ir.Tick(..) => return Error(Some(ObservedOutput)),
                         _ => {}
                     }
                     if inst_touches_dst_out(b, m, out, offset, n, true) {
-                        return None
+                        return Error(Some(ObservedOutput))
                     }
                 }
             }
         }
         DstSlot(first: first) => {
             if info.has_base_addr {
-                return None
+                return Error(Some(SlotOverlap))
             }
             let dst_hi: u64 = int.widen(first)
             let dst_lo = dst_hi + 1 - n
             let tmp_hi: u64 = int.widen(base_slot)
             let tmp_lo = tmp_hi + 1 - n
             if !(dst_hi < tmp_lo || tmp_hi < dst_lo) {
-                return None
+                return Error(Some(SlotOverlap))
             }
             if info.has_located_slot && info.max_located_slot >= dst_lo {
-                return None
+                return Error(Some(SlotOverlap))
             }
             let arg_start: u64 = int.widen(row.args.start)
             for i in arg_start + 1 .. ir.end(row.args) {
                 if let ir.ByAddress(a) = b.args[i] {
                     if slot_may_touch_range(b, a, dst_lo, dst_hi, false) {
-                        return None
+                        return Error(Some(SlotOverlap))
                     }
                 }
             }
@@ -1027,7 +1105,7 @@ fn try_candidate(
     let mut between_blks: List[u64] = ir.empty_list()
     if let Some(from_blk) = postdom_from {
         if !normal_paths_reach_store(b, out, dst, n, from_blk, cur_blk, mut between_blks, mut fail_seeds) {
-            return None
+            return Error(Some(UnsafeFailurePath))
         }
         ir.push(mut walk_blks, cur_blk)
     }
@@ -1053,7 +1131,7 @@ fn try_candidate(
                 }
             }
             if bad {
-                return None
+                return Error(Some(ClobberedDestination))
             }
             push_fail(b, m, mut fail_seeds)
         }
@@ -1062,9 +1140,9 @@ fn try_candidate(
         ir.push(mut walk_blks, between_blks[bi])
     }
     if !fail_paths_safe(b, out, dst, n, walk_blks, take fail_seeds) {
-        return None
+        return Error(Some(UnsafeFailurePath))
     }
-    Some(ForwardPlan(
+    Ok(ForwardPlan(
         call_blk: blk_id,
         call_inst: k,
         place_inst: place_k,
@@ -1183,7 +1261,13 @@ fn claim_plan(
     }
 }
 
-fn forward_pass(mut b: ir.Body, out: u32) -> Result[bool, ir.Invalid] {
+fn forward_pass(
+    mut b: ir.Body,
+    out: u32,
+    pass: ForwardSite,
+    control: ForwardControl,
+    mut remarks: List[ForwardRemark],
+) -> Result[bool, ir.Invalid] {
     let info = analyze(b, out)
     let ni = list.len(b.insts)
     let ns = list.len(info.slot_places)
@@ -1201,21 +1285,42 @@ fn forward_pass(mut b: ir.Body, out: u32) -> Result[bool, ir.Invalid] {
     for t in 0u64 .. nb {
         let blk = b.blocks[t]
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            if let ir.Call(call: c) = b.insts[k] {
-                if let Some(take plan) = try_candidate(b, info, out, t, k, c.id) {
-                    if !plan_conflicts(plan, claimed_inst, claimed_slot, claimed_term, claimed_join, out_ranges) {
-                        claim_plan(
-                            plan,
-                            mut claimed_inst,
-                            mut claimed_slot,
-                            mut claimed_term,
-                            mut claimed_join,
-                            mut out_ranges,
-                        )
-                        ir.push(mut plans, take plan)
-                    }
-                }
+            let ir.Call(call: c) = b.insts[k] else {
+                continue
             }
+            let site = ForwardSite(body: pass.body, call: c.id, pass: pass.pass)
+            let plan = match try_candidate(b, info, out, t, k, c.id) {
+                Ok(take plan) => plan,
+                Error(Some(why)) => {
+                    forward_choice(control, mut remarks, site, Missed(why))
+                    continue
+                }
+                Error(None) => continue,
+            }
+            let outcome = if is_isolated(control.isolate, site) {
+                Missed(Isolated)
+            } else if plan_conflicts(
+                plan,
+                claimed_inst,
+                claimed_slot,
+                claimed_term,
+                claimed_join,
+                out_ranges,
+            ) {
+                Missed(Conflicting)
+            } else {
+                claim_plan(
+                    plan,
+                    mut claimed_inst,
+                    mut claimed_slot,
+                    mut claimed_term,
+                    mut claimed_join,
+                    mut out_ranges,
+                )
+                ir.push(mut plans, take plan)
+                Applied
+            }
+            forward_choice(control, mut remarks, site, outcome)
         }
     }
     if list.len(plans) == 0 {
@@ -1223,6 +1328,15 @@ fn forward_pass(mut b: ir.Body, out: u32) -> Result[bool, ir.Invalid] {
     }
     apply_plans(mut b, out, info, take plans)?
     Ok(true)
+}
+
+fn is_isolated(isolate: List[ForwardSite], site: ForwardSite) -> bool {
+    for s in isolate {
+        if s == site {
+            return true
+        }
+    }
+    false
 }
 
 fn apply_plans(
