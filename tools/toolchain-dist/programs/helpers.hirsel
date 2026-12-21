@@ -245,17 +245,53 @@ fn explain(s: Suite, repo_path: String) -> Result[(), String] waits {
     put(s.work, "diagnostics/explain/diag_data.hirsel", data)
 }
 
+// One product helper build, moved into its own unit. Each build writes only its
+// own output and only reads the shared inputs, so builds run side by side. The
+// argv words are joined by newlines.
+type HelperBuild: cross {
+    tasks: Tasks,
+    cli: Exec,
+    cwd: String,
+    name: String,
+    argv: String
+}
+
+const HELPER_BUDGET: u64 = 8388608
+
+fn build_helper(take job: HelperBuild) -> Result[(), String] waits {
+    let mut argv: List[Bytes] = []
+    let mut at = 0u64
+    while let Some((word, next)) = std.string.next_split(job.argv, at, "\n") {
+        list.push(mut argv, clone(string.as_bytes(word)))
+        at = next
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: clone(job.cwd),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let res = std.exec.output(job.tasks, job.cli, launch, bytes 1048576, bytes 1048576, Never)
+        ?=> |_| "cannot run hirsel build for \(job.name)"
+    let _ = checked_output(res, "hirsel", "build \(job.name)", 0)?
+    Ok(())
+}
+
 fn helpers(
     s: Suite,
     selected: String,
     darwin: bool,
     repo_path: String,
+    width: u64,
 ) -> Result[(), String] waits {
     stage(s, "tools/toolchain-dist/product.hdata", "product.hdata")?
     let raw = projection(s, "./product.hdata")?
     tree(s, "core/programs", "programs")?
     tree(s, "core/vendor", "vendor")?
     create(s.work, "images")?
+    let mut jobs: List[task.Work[HelperBuild]] = []
     region r {
         let doc = std.json.parse(r, take raw) ?=> |_| "invalid product config"
         let product = at(doc, "/result/value")?
@@ -308,13 +344,44 @@ fn helpers(
                 "images/\(name)"
             }
             add(mut cmd, ["-o", take dest])
-            run(s, cmd)?
+            for word in cmd {
+                if string.contains(word, "\n") {
+                    return Error("\(name) build argument holds a newline")
+                }
+            }
+            let mut line = ""
+            std.string.join(mut line, cmd, "\n")
+            let job = HelperBuild(
+                tasks: s.tasks,
+                cli: s.cli,
+                cwd: clone(s.cwd),
+                name: take name,
+                argv: take line,
+            )
+            list.push(mut jobs, task.Work(budget: HELPER_BUDGET, input: take job))
         }
         if !found {
             return Error("unknown helper \(selected)")
         }
     }
-    Ok(())
+    let results = task.map_ordered(s.tasks, width, take jobs, build_helper)
+        ?=> |e| match e {
+            Spawn(i, _) => "cannot start helper build \(i)",
+            Join(i, _) => "helper build \(i) stopped",
+            Sink(i, _) => "helper build \(i) refused",
+        }
+    let mut failed: List[String] = []
+    for r in results {
+        if let Error(why) = r {
+            list.push(mut failed, clone(why))
+        }
+    }
+    if list.is_empty(failed) {
+        return Ok(())
+    }
+    let mut why = ""
+    std.string.join(mut why, failed, "\n")
+    Error(take why)
 }
 
 // Cross-kit assembly has a staged compiler but no Exec grant. Give it the same

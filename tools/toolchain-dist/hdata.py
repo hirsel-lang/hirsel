@@ -286,7 +286,9 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None):
         if node:
             tools['node'] = node
         script = str(tsc.resolve()) if tsc else ''
-        arguments = [mode, ROOT] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
+        # Up to HIRSEL_JOBS product helper builds run at once.
+        jobs = os.environ.get('HIRSEL_JOBS') or '4'
+        arguments = [mode, ROOT, jobs] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
         status = driver(image.resolve() if output else compiler(), 'programs', scratch, tools,
                         arguments, mode=mode, tsc=script)
         if status:
