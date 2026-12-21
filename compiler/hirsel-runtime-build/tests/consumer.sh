@@ -102,6 +102,64 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -pthread "$here/abi.c" abi.a -o abi
 ./abi
 echo 'package and file archives agree, runtime-only calls refused, SysV ABI execution passed'
 
+# Constant sizes copy and clear exactly their bytes, whichever instructions carry them.
+sizes='1 2 3 4 5 7 8 13 16 23 31 32 40 63 64 65 79 100 127 128 137 144 200 255 256 257 300'
+{
+    echo '#include <assert.h>'
+    echo '#include <stdint.h>'
+    echo '#include <string.h>'
+    echo 'typedef uint64_t word;'
+    echo 'static unsigned char a[512], b[512], want[512];'
+    echo 'static void fresh(void) { for (int i = 0; i < 512; ++i) { a[i] = want[i] = i * 7 + 1; b[i] = i * 5 + 3; } }'
+} >fixed.c
+echo 'int main(void) {' >fixed.main
+for n in $sizes; do
+    cat <<EOF_FIXED
+@private_kernel
+pub fn hirsel_core_copy$n(to: u64, from: u64) noalloc { rt.copy(to, from, $n) }
+@private_kernel
+pub fn hirsel_core_zero$n(p: u64) noalloc { rt.zero(p, $n) }
+@private_kernel
+pub fn hirsel_core_wipe$n(p: u64) noalloc { rt.wipe(p, $n) }
+@private_kernel
+pub fn hirsel_core_bytes$n(x: u8, i: u64) -> u8 noalloc {
+    let xs = [x; $n]
+    let ys = xs
+    ys[i]
+}
+@private_kernel
+pub fn hirsel_core_halves$n(x: u32, i: u64) -> u32 noalloc {
+    let xs = [x; $n]
+    xs[i]
+}
+EOF_FIXED
+    cat >>fixed.c <<EOF_FIXED
+extern void hirsel_core_copy$n(word, word);
+extern void hirsel_core_zero$n(word);
+extern void hirsel_core_wipe$n(word);
+extern unsigned char hirsel_core_bytes$n(unsigned char, word);
+extern uint32_t hirsel_core_halves$n(uint32_t, word);
+EOF_FIXED
+    cat >>fixed.main <<EOF_FIXED
+    fresh(); memcpy(want + 9, b + 3, $n);
+    hirsel_core_copy$n((word)(a + 9), (word)(b + 3)); assert(!memcmp(a, want, 512));
+    fresh(); memset(want + 9, 0, $n);
+    hirsel_core_zero$n((word)(a + 9)); assert(!memcmp(a, want, 512));
+    fresh(); memset(want + 9, 0, $n);
+    hirsel_core_wipe$n((word)(a + 9)); assert(!memcmp(a, want, 512));
+    for (word i = 0; i < $n; ++i) {
+        assert(hirsel_core_bytes$n(0xa5, i) == 0xa5);
+        assert(hirsel_core_halves$n(0x89abcdefu, i) == 0x89abcdefu);
+    }
+EOF_FIXED
+done >fixed.hirsel
+echo '}' >>fixed.main
+cat fixed.main >>fixed.c
+"$tool" --runtime-build --emit=archive <fixed.hirsel >fixed.a
+cc -std=c11 -O2 -Wall -Wextra -Werror fixed.c fixed.a -o fixed
+./fixed
+echo 'constant-size copies and clears execution passed'
+
 "$tool" --runtime-build --emit=archive <"$here/unwind.hirsel" >unwind.a
 readelf --debug-dump=frames unwind.a >frames
 test "$(grep -c ' FDE ' frames)" = 3
