@@ -66,10 +66,13 @@ A disabled operation keeps its place in the trace and omits its effect.
 
 Run the schedules on isolated `std.sim.fs` mounts with a Tasks grant.
 The loose SHA-1 and SHA-256 fixtures contain a commit, tree and blob per
-proposal. The laws issue the host operations directly and check the ref,
+proposal. The publication laws issue host operations directly and check the ref,
 lock and exact object bytes on the reopened mount. They exercise the
-filesystem assumptions independently of any Git client.
+filesystem assumptions independently of any Git client. The delta laws
+read both inputs from the mount and call `git_core.delta.apply`. They check every
+truncation of two encodings of the same copy, the last legal source byte,
+size overflow, and exact output at one instruction per byte.
 
 ```sh
-HIRSEL_MAX_JOBS=2 hirsel test proofs/git/replay --all --libraries core -j 2 --test-timeout 300 --grant Tasks --filter local/git_replay@0/publication/
+HIRSEL_MAX_JOBS=2 hirsel test proofs/git/replay --all -j 2 --test-timeout 300 --grant Tasks --filter local/git_replay@0/publication/
 ```
