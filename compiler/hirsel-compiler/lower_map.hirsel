@@ -339,6 +339,10 @@ fn map_hash_body(
     assemble(take l, mut p)
 }
 
+// A compact index leaves at least eight tag bits alongside its row
+// number. Larger tables keep full words and the same probing order.
+const COMPACT_INDEX: u64 = 1u64 << 23
+
 // The packed prefix holds (key, value, hash) in insertion order.
 // Every one-based row index fits in mask = 2 * rounded_capacity - 1.
 // Keep the remaining hash bits in the bucket to skip unrelated rows.
@@ -347,7 +351,8 @@ type MapBlock {
     data: ir.ValueId,
     stride: ir.ValueId,
     buckets: ir.ValueId,
-    mask: ir.ValueId
+    mask: ir.ValueId,
+    indexed: ir.ValueId,
 }
 
 fn map_block(mut l: Lower, ptr: ir.ValueId, size: u64) -> MapBlock {
@@ -360,7 +365,7 @@ fn map_block(mut l: Lower, ptr: ir.ValueId, size: u64) -> MapBlock {
     let count = wrap(mut l, ir.Add, indexed, indexed)
     let unit = constant(mut l, 1)
     let mask = wrap(mut l, ir.Sub, count, unit)
-    MapBlock(data: data, stride: stride, buckets: buckets, mask: mask)
+    MapBlock(data: data, stride: stride, buckets: buckets, mask: mask, indexed: indexed)
 }
 
 fn map_row(mut l: Lower, table: MapBlock, i: ir.ValueId) -> ir.ValueId {
@@ -383,7 +388,29 @@ fn store_words(mut l: Lower, ptr: ir.ValueId, start: u64, ws: List[ir.ValueId]) 
     }
 }
 
-// With no query the key is known absent and only the vacant bucket is needed.
+fn wide_index(mut l: Lower, indexed: ir.ValueId) -> ir.ValueId {
+    let limit = constant(mut l, COMPACT_INDEX)
+    compare(mut l, ir.Gt, types.U64, indexed, limit)
+}
+
+fn index_bytes(mut l: Lower, indexed: ir.ValueId) -> ir.ValueId {
+    let wide = wide_index(mut l, indexed)
+    let pair = constant(mut l, 8)
+    let full = constant(mut l, 16)
+    let stride = select(mut l, wide, full, pair)
+    wrap(mut l, ir.Mul, indexed, stride)
+}
+
+fn bucket_address(mut l: Lower, ptr: ir.ValueId, width: u8) -> ir.AddressId {
+    address(mut l, ir.ValueBase(ptr), [ir.Lane(offset: 0, width: width, signed: false)])
+}
+
+fn bucket_at(mut l: Lower, table: MapBlock, slot: ir.ValueId, width: u8) -> ir.ValueId {
+    let stride = constant(mut l, int.widen(width))
+    let off = wrap(mut l, ir.Mul, slot, stride)
+    wrap(mut l, ir.Add, table.buckets, off)
+}
+
 // On a hit, jumps to `found` with `[row, entry_index]`.
 fn map_probe(
     m: source.syntax.Module,
@@ -391,65 +418,88 @@ fn map_probe(
     mut l: Lower,
     table: MapBlock,
     hash: ir.ValueId,
-    query: Option[(u32, u32)],
+    k: u32,
+    field: u32,
     key: List[ir.ValueId],
     vacant: u32,
     found: u32,
 ) -> Result[ir.ValueId, String] {
     let zero = constant(mut l, 0)
     let unit = constant(mut l, 1)
-    let eight = constant(mut l, 8)
     let head = block(mut l, 1)
+    let compact = block(mut l, 0)
+    let inspect_bucket = block(mut l, 3)
     let occupied = block(mut l, 0)
     let advance = block(mut l, 0)
+    let full = block(mut l, 0)
     jump1(mut l, head, hash)
     l.cur = Some(head)
     let probe = one(params_of(l, head))
     let slot = wrap(mut l, ir.BitAnd, probe, table.mask)
-    let offset = wrap(mut l, ir.Mul, slot, eight)
-    let bucket = wrap(mut l, ir.Add, table.buckets, offset)
-    let entry = read_word(mut l, bucket, 0)
+    let wide = wide_index(mut l, table.indexed)
+    branch(mut l, wide, full, compact)
+    l.cur = Some(compact)
+    let small = bucket_at(mut l, table, slot, 4)
+    let lane = bucket_address(mut l, small, 4)
+    let word = load(mut l, lane)
+    let tag = truncate(mut l, hash, types.U32)
+    jump(mut l, inspect_bucket, [small, word, tag])
+    l.cur = Some(full)
+    let big = bucket_at(mut l, table, slot, 8)
+    let entire = read_word(mut l, big, 0)
+    jump(mut l, inspect_bucket, [big, entire, hash])
+    l.cur = Some(inspect_bucket)
+    let loaded = params_of(l, inspect_bucket)
+    let bucket = loaded[0]
+    let entry = loaded[1]
     let empty = compare(mut l, ir.Eq, types.U64, entry, zero)
     branch(mut l, empty, vacant, occupied)
     l.cur = Some(occupied)
-    if let Some((k, field)) = query {
-        let diff = wrap(mut l, ir.BitXor, entry, hash)
-        let possible = compare(mut l, ir.Le, types.U64, diff, table.mask)
-        let inspect = block(mut l, 0)
-        branch(mut l, possible, inspect, advance)
-        l.cur = Some(inspect)
-        let ordinal = wrap(mut l, ir.BitAnd, entry, table.mask)
-        let i = wrap(mut l, ir.Sub, ordinal, unit)
-        let row = map_row(mut l, table, i)
-        // A scalar key costs one word to compare, just like its hash.
-        if map_hash_kind(c, k) != types.U64 {
-            let stored = read_word(mut l, row, field)
-            let candidate = compare(mut l, ir.Eq, types.U64, stored, hash)
-            let check_key = block(mut l, 0)
-            branch(mut l, candidate, check_key, advance)
-            l.cur = Some(check_key)
-        }
-        let old = read_words(mut l, row, 0, list.len(key))
-        let prior = replace(mut l.probe, true)
-        let comparison = same_value(m, c, mut l, k, old, key)
-        l.probe = prior
-        let Some(equal) = comparison else {
-            return Error(ir.cat2(
-                "map key equality is outside the native subset for ",
-                types.type_text(m, c.tys, k),
-            ))
-        }
-        let hit = block(mut l, 0)
-        branch(mut l, equal, hit, advance)
-        l.cur = Some(hit)
-        jump2(mut l, found, row, i)
-    } else {
-        jump0(mut l, advance)
+    let diff = wrap(mut l, ir.BitXor, entry, loaded[2])
+    let possible = compare(mut l, ir.Le, types.U64, diff, table.mask)
+    let inspect = block(mut l, 0)
+    branch(mut l, possible, inspect, advance)
+    l.cur = Some(inspect)
+    let ordinal = wrap(mut l, ir.BitAnd, entry, table.mask)
+    let i = wrap(mut l, ir.Sub, ordinal, unit)
+    let row = map_row(mut l, table, i)
+    // A scalar key costs one word to compare, just like its hash.
+    if map_hash_kind(c, k) != types.U64 {
+        let stored = read_word(mut l, row, field)
+        let candidate = compare(mut l, ir.Eq, types.U64, stored, hash)
+        let check_key = block(mut l, 0)
+        branch(mut l, candidate, check_key, advance)
+        l.cur = Some(check_key)
     }
+    let old = read_words(mut l, row, 0, list.len(key))
+    let prior = replace(mut l.probe, true)
+    let comparison = same_value(m, c, mut l, k, old, key)
+    l.probe = prior
+    let Some(equal) = comparison else {
+        return Error(ir.cat2(
+            "map key equality is outside the native subset for ",
+            types.type_text(m, c.tys, k),
+        ))
+    }
+    let hit = block(mut l, 0)
+    branch(mut l, equal, hit, advance)
+    l.cur = Some(hit)
+    jump2(mut l, found, row, i)
     l.cur = Some(advance)
     let next = wrap(mut l, ir.Add, slot, unit)
     jump1(mut l, head, next)
     Ok(bucket)
+}
+
+fn bucket_entry(
+    mut l: Lower,
+    table: MapBlock,
+    hash: ir.ValueId,
+    ordinal: ir.ValueId,
+) -> ir.ValueId {
+    let low = wrap(mut l, ir.BitAnd, hash, table.mask)
+    let high = wrap(mut l, ir.BitXor, hash, low)
+    wrap(mut l, ir.BitOr, high, ordinal)
 }
 
 fn map_mark(
@@ -459,44 +509,70 @@ fn map_mark(
     hash: ir.ValueId,
     ordinal: ir.ValueId,
 ) {
-    let low = wrap(mut l, ir.BitAnd, hash, table.mask)
-    let high = wrap(mut l, ir.BitXor, hash, low)
-    let entry = wrap(mut l, ir.BitOr, high, ordinal)
+    let entry = bucket_entry(mut l, table, hash, ordinal)
+    let wide = wide_index(mut l, table.indexed)
+    let compact = block(mut l, 0)
+    let full = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, wide, full, compact)
+    l.cur = Some(compact)
+    let lane = bucket_address(mut l, bucket, 4)
+    emit(mut l, ir.Store(address: lane, value: entry))
+    jump0(mut l, done)
+    l.cur = Some(full)
     store_word(mut l, bucket, 0, entry)
+    jump0(mut l, done)
+    l.cur = Some(done)
 }
 
-fn map_install(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    table: MapBlock,
-    hash: ir.ValueId,
-    ordinal: ir.ValueId,
-) -> Result[(), String] {
+// A known-absent key needs no tag comparison. Keep the width decision
+// outside the collision walk and, during a rebuild, outside the row loop.
+fn install_entry(mut l: Lower, table: MapBlock, hash: ir.ValueId, ordinal: ir.ValueId, width: u8) {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let head = block(mut l, 1)
+    let advance = block(mut l, 0)
     let vacant = block(mut l, 0)
-    let bucket = map_probe(m, c, mut l, table, hash, None, ir.empty_list(), vacant, vacant)?
+    jump1(mut l, head, hash)
+    l.cur = Some(head)
+    let probe = one(params_of(l, head))
+    let slot = wrap(mut l, ir.BitAnd, probe, table.mask)
+    let ptr = bucket_at(mut l, table, slot, width)
+    let lane = bucket_address(mut l, ptr, width)
+    let prior = load(mut l, lane)
+    let empty = compare(mut l, ir.Eq, types.U64, prior, zero)
+    branch(mut l, empty, vacant, advance)
+    l.cur = Some(advance)
+    let next = wrap(mut l, ir.Add, slot, unit)
+    jump1(mut l, head, next)
     l.cur = Some(vacant)
-    map_mark(mut l, table, bucket, hash, ordinal)
-    Ok(())
+    let entry = bucket_entry(mut l, table, hash, ordinal)
+    let dest = bucket_address(mut l, ptr, width)
+    emit(mut l, ir.Store(address: dest, value: entry))
 }
 
-// Zero all `2 * capacity` buckets, then re-install entries `0 .. n`.
-fn map_rebuild(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    table: MapBlock,
-    n: ir.ValueId,
-    field: u32,
-) -> Result[(), String] {
+fn map_install(mut l: Lower, table: MapBlock, hash: ir.ValueId, ordinal: ir.ValueId) {
+    let wide = wide_index(mut l, table.indexed)
+    let compact = block(mut l, 0)
+    let full = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, wide, full, compact)
+    for (start, width) in [(compact, 4u8), (full, 8u8)] {
+        l.cur = Some(start)
+        install_entry(mut l, table, hash, ordinal, width)
+        jump0(mut l, done)
+    }
+    l.cur = Some(done)
+}
+
+fn map_rebuild(mut l: Lower, table: MapBlock, n: ir.ValueId, field: u32) {
     let zero = constant(mut l, 0)
     let unit = constant(mut l, 1)
     let eight = constant(mut l, 8)
-    let total = wrap(mut l, ir.Add, table.mask, unit)
+    let total = index_bytes(mut l, table.indexed)
     let zhead = block(mut l, 1)
     let zbody = block(mut l, 0)
     let rhead = block(mut l, 0)
-    let rbody = block(mut l, 0)
     let done = block(mut l, 0)
     jump1(mut l, zhead, zero)
     l.cur = Some(zhead)
@@ -504,27 +580,32 @@ fn map_rebuild(
     let zmore = compare(mut l, ir.Lt, types.U64, b, total)
     branch(mut l, zmore, zbody, rhead)
     l.cur = Some(zbody)
-    let boff = wrap(mut l, ir.Mul, b, eight)
-    let bptr = wrap(mut l, ir.Add, table.buckets, boff)
+    let bptr = wrap(mut l, ir.Add, table.buckets, b)
     store_word(mut l, bptr, 0, zero)
-    let bnext = wrap(mut l, ir.Add, b, unit)
+    let bnext = wrap(mut l, ir.Add, b, eight)
     jump1(mut l, zhead, bnext)
     l.cur = Some(rhead)
-    let rzero = constant(mut l, 0)
-    let rloop = block(mut l, 1)
-    jump1(mut l, rloop, rzero)
-    l.cur = Some(rloop)
-    let i = one(params_of(l, rloop))
-    let more = compare(mut l, ir.Lt, types.U64, i, n)
-    branch(mut l, more, rbody, done)
-    l.cur = Some(rbody)
-    let row = map_row(mut l, table, i)
-    let saved = read_word(mut l, row, field)
-    let next = wrap(mut l, ir.Add, i, unit)
-    map_install(m, c, mut l, table, saved, next)?
-    jump1(mut l, rloop, next)
+    let wide = wide_index(mut l, table.indexed)
+    let compact = block(mut l, 0)
+    let full = block(mut l, 0)
+    branch(mut l, wide, full, compact)
+    for (start, width) in [(compact, 4u8), (full, 8u8)] {
+        l.cur = Some(start)
+        let rloop = block(mut l, 1)
+        let rbody = block(mut l, 0)
+        jump1(mut l, rloop, zero)
+        l.cur = Some(rloop)
+        let i = one(params_of(l, rloop))
+        let more = compare(mut l, ir.Lt, types.U64, i, n)
+        branch(mut l, more, rbody, done)
+        l.cur = Some(rbody)
+        let row = map_row(mut l, table, i)
+        let saved = read_word(mut l, row, field)
+        let next = wrap(mut l, ir.Add, i, unit)
+        install_entry(mut l, table, saved, next, width)
+        jump1(mut l, rloop, next)
+    }
     l.cur = Some(done)
-    Ok(())
 }
 
 fn map_find_or_append(
@@ -555,7 +636,7 @@ fn map_find_or_append(
     branch(mut l, empty, reserve, search)
     l.cur = Some(search)
     let table = map_block(mut l, ptr, size)
-    let bucket = map_probe(m, c, mut l, table, hash, Some((k, field)), key, vacant, found)?
+    let bucket = map_probe(m, c, mut l, table, hash, k, field, key, vacant, found)?
     l.cur = Some(vacant)
     // Only reuse a probe when no reserve or compaction is needed.
     let cap = read_word(mut l, ptr, 2)
@@ -584,7 +665,7 @@ fn map_find_or_append(
     let grown = map_block(mut l, next, size)
     let slot = map_row(mut l, grown, n)
     let count = wrap(mut l, ir.Add, n, extra)
-    map_install(m, c, mut l, grown, hash, count)?
+    map_install(mut l, grown, hash, count)
     store_word(mut l, next, 1, count)
     jump1(mut l, write, slot)
     l.cur = Some(write)
@@ -640,8 +721,7 @@ fn map_storage(
         let indexed = map_index_cap(mut l, target)
         let stride = constant(mut l, size)
         let rows = wrap(mut l, ir.Mul, target, stride)
-        let index_size = constant(mut l, 16)
-        let buckets = wrap(mut l, ir.Mul, indexed, index_size)
+        let buckets = index_bytes(mut l, indexed)
         let data = wrap(mut l, ir.Add, rows, buckets)
         let header = constant(mut l, 40)
         let physical = wrap(mut l, ir.Add, data, header)
@@ -695,8 +775,7 @@ fn map_storage(
     let indexed = map_index_cap(mut l, target)
     let stride = constant(mut l, size)
     let rows = wrap(mut l, ir.Mul, target, stride)
-    let index_size = constant(mut l, 16)
-    let buckets = wrap(mut l, ir.Mul, indexed, index_size)
+    let buckets = index_bytes(mut l, indexed)
     let data = wrap(mut l, ir.Add, rows, buckets)
     let header = constant(mut l, 40)
     let physical = wrap(mut l, ir.Add, data, header)
@@ -794,7 +873,7 @@ fn map_reserve_op(
     let count = wrap(mut l, ir.Mul, n, table.stride)
     let _ = runtime3(mut l, "move_bytes", table.data, old, count, 0, false)
     store_word(mut l, next, 1, n)
-    map_rebuild(m, c, mut l, table, n, field)?
+    map_rebuild(mut l, table, n, field)
     let _ = runtime1(mut l, "free", ptr, 0, false)
     jump0(mut l, install)
     l.cur = Some(install)
@@ -841,7 +920,7 @@ fn map_remove_op(
     branch(mut l, empty, miss, search)
     l.cur = Some(search)
     let table = map_block(mut l, ptr, size)
-    let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
+    let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, found)?
     l.cur = Some(miss)
     let mut none: List[ir.ValueId] = ir.empty_list()
     zeros(mut l, 1 + v_width, mut none)
@@ -870,7 +949,7 @@ fn map_remove_op(
     let _ = runtime3(mut l, "move_bytes", row, src, span, 0, false)
     jump0(mut l, after_shift)
     l.cur = Some(after_shift)
-    map_rebuild(m, c, mut l, table, last, field)?
+    map_rebuild(mut l, table, last, field)
     drop_value(m, c, mut l, k, old_key)
     let mut some: List[ir.ValueId] = [constant(mut l, 1)]
     ir.extend(mut some, old_val)
@@ -974,7 +1053,7 @@ fn map_update_op(
     branch(mut l, empty, miss, search)
     l.cur = Some(search)
     let table = map_block(mut l, ptr, size)
-    let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
+    let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, found)?
     l.cur = Some(miss)
     let mut none: List[ir.ValueId] = ir.empty_list()
     zeros(mut l, 1 + r_width, mut none)
@@ -1233,7 +1312,7 @@ fn map_access(
         branch(mut l, empty, miss, search)
         l.cur = Some(search)
         let table = map_block(mut l, ptr, size)
-        let _ = map_probe(m, c, mut l, table, hash, Some((k, field)), key, miss, found)?
+        let _ = map_probe(m, c, mut l, table, hash, k, field, key, miss, found)?
         l.cur = Some(miss)
         let mut none: List[ir.ValueId] = ir.empty_list()
         zeros(mut l, 1 + v_width, mut none)
@@ -1332,9 +1411,7 @@ fn clone_map(
     let ib = slot_address(mut l, idx)
     let cur = load(mut l, ib)
     let next = wrap(mut l, ir.Add, cur, unit)
-    let Ok(()) = map_install(m, c, mut l, dst_table, saved, next) else {
-        return None
-    }
+    map_install(mut l, dst_table, saved, next)
     store_word(mut l, dst, 1, next)
     let ic = slot_address(mut l, idx)
     emit(mut l, ir.Store(address: ic, value: next))

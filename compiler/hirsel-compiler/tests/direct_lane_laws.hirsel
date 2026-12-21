@@ -159,6 +159,322 @@ fn x86_lanes_encode_their_width_extension_and_displacement() -> Result[(), ()] {
     Ok(())
 }
 
+fn rn_slots(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(b.addresses) {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            let need: u64 = int.widen(s.id) + 1
+            if need > n {
+                n = need
+            }
+        }
+    }
+    n
+}
+
+fn rn_place(b: ir.Body, names: List[u64], frame: u64, a: ir.AddressId) -> u64 {
+    let row = b.addresses[int.widen(a.id)]
+    let mut at = match row.base {
+        ir.SlotBase(s) => frame - 8 * int.widen(s.id),
+        ir.ValueBase(v) => names[ir.value_name(v)],
+        ir.BaseAddress(x) => names[ir.address_name(b, x)],
+        ir.FunctionBase(_)
+            | ir.DataBase(_)
+            | ir.StackBase
+            | ir.ContextBase => fail("external address in local model"),
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        at += match b.steps[i] {
+            ir.Field(n) => 8 * int.widen::[u32, u64](n),
+            ir.Lane(offset: o, ..) => int.widen(o),
+            ir.Byte(v) => names[ir.value_name(v)],
+            _ => fail("no evaluator form for this address step"),
+        }
+    }
+    at
+}
+
+fn rn_signed(ty: ir.Int) -> bool {
+    ty == ir.I64 || ty == ir.I32 || ty == ir.I16 || ty == ir.I8
+}
+
+// A binary operation's word, or `None` where the language fails: an unsigned add or
+// subtract out of range, or a division by zero.
+fn rn_binary(op: ir.BinaryOp, ty: ir.Int, x: u64, y: u64) -> Option[u64] {
+    let unsigned = !rn_signed(ty)
+    match op {
+        ir.Add => if unsigned && x > RN_NONE - y {
+            None
+        } else {
+            Some(int.wrapping_add(x, y))
+        },
+        ir.Sub => if unsigned && x < y {
+            None
+        } else {
+            Some(int.wrapping_sub(x, y))
+        },
+        ir.Mul => Some(int.wrapping_mul(x, y)),
+        ir.Div => if y == 0 || !unsigned {
+            None
+        } else {
+            Some(x / y)
+        },
+        ir.Rem => if y == 0 || !unsigned {
+            None
+        } else {
+            Some(x % y)
+        },
+        ir.Shl => {
+            let width = direct.width_of(ty)
+            if y >= width {
+                return None
+            }
+            let shifted = x << y
+            if width == 64 {
+                return Some(shifted)
+            }
+            let limit = 1u64 << width
+            let low = shifted & (limit - 1)
+            if rn_signed(ty) && low >= limit / 2 {
+                Some(low | (RN_NONE ^ (limit - 1)))
+            } else {
+                Some(low)
+            }
+        }
+        ir.Shr => Some(x >> (y & 63)),
+        ir.BitAnd => Some(x & y),
+        ir.BitOr => Some(x | y),
+        ir.BitXor => Some(x ^ y),
+        ir.Min => Some(
+            if x < y {
+                x
+            } else {
+                y
+            },
+        ),
+        ir.Max => Some(
+            if x > y {
+                x
+            } else {
+                y
+            },
+        ),
+    }
+}
+
+fn rn_compare(op: ir.CompareOp, ty: ir.Int, x: u64, y: u64) -> u64 {
+    let flip = if rn_signed(ty) {
+        0x8000000000000000u64
+    } else {
+        0
+    }
+    let (a, b) = (x ^ flip, y ^ flip)
+    let holds = match op {
+        ir.Eq => a == b,
+        ir.Ne => a != b,
+        ir.Lt => a < b,
+        ir.Le => a <= b,
+        ir.Gt => a > b,
+        ir.Ge => a >= b,
+    }
+    if holds {
+        1
+    } else {
+        0
+    }
+}
+
+fn rn_fails(target: Option[ir.BlockId]) -> u64 {
+    match target {
+        Some(t) => int.widen(t.id),
+        None => fail("an operation without a failure edge failed"),
+    }
+}
+
+// Run instruction `k`: `RN_NONE`, or the block its failure continues in.
+fn rn_inst(
+    mut vm: RnVm,
+    bodies: List[ir.Body],
+    b: ir.Body,
+    mut names: List[u64],
+    frame: u64,
+    k: u64,
+) -> u64 {
+    if vm.fuel == 0 {
+        fail("ran out of fuel")
+    }
+    vm.fuel -= 1
+    match b.insts[k] {
+        ir.Const(result: r, bits: bits) => {
+            names[ir.value_name(r)] = bits
+        }
+        ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            let Some(w) = rn_binary(op, ty, names[ir.value_name(x)], names[ir.value_name(y)]) else {
+                vm.status = match op {
+                    ir.Div | ir.Rem => 8,
+                    _ => 1
+                }
+                return rn_fails(f)
+            }
+            names[ir.value_name(r)] = w
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: x, right: y) => {
+            names[
+                ir.value_name(r)
+            ] = rn_compare(op, ty, names[ir.value_name(x)], names[ir.value_name(y)])
+        }
+        ir.Place(address: a, ..) => {
+            names[ir.address_name(b, a)] = rn_place(b, names, frame, a)
+        }
+        ir.Read(result: r, address: a) => {
+            let at = names[ir.address_name(b, a)]
+            names[ir.value_name(r)] = rn_read(vm, b, a, at)
+        }
+        ir.Locate(result: r, address: a) => {
+            names[ir.value_name(r)] = names[ir.address_name(b, a)]
+        }
+        ir.Store(address: a, value: v) => {
+            let at = names[ir.address_name(b, a)]
+            let (width, _) = direct.access(b, a)
+            if width < 8 || at % 8 != 0 && at >= RN_HEAP && at < vm.next {
+                let n: u64 = int.widen(width)
+                rn_check(vm, at, n)
+                for i in 0u64 .. n {
+                    rn_put_byte(mut vm, at + i, names[ir.value_name(v)] >> (8 * i))
+                }
+            } else {
+                rn_store(mut vm, at, names[ir.value_name(v)])
+            }
+        }
+        ir.Tick(..) => {}
+        ir.Drop(..) => fail("no evaluator form for a runtime drop"),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let mut args: List[u64] = list.new()
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                match b.args[i] {
+                    ir.ByValue(v) => list.push(mut args, names[ir.value_name(v)]),
+                    ir.ByAddress(a) => list.push(mut args, names[ir.address_name(b, a)]),
+                }
+            }
+            let got = match row.callee {
+                ir.Direct(f) => rn_body(mut vm, bodies, int.widen(f), args),
+                ir.Runtime(r) => if ir.spelled(b, r, "task_bindings_io") {
+                    bb_bindings_io(mut vm, bodies, args[0], args[1])
+                } else {
+                    rn_runtime(mut vm, b, r, args)
+                },
+                ir.TaskEntry(f) => Some([int.widen::[u32, u64](f) + 1]),
+                _ => fail("no evaluator form for an indirect call"),
+            }
+            let Some(results) = got else {
+                return rn_fails(row.fail)
+            }
+            if list.len(results) != int.widen(row.results.len) {
+                fail("a call gave \(list.len(results)) results for \(row.results.len)")
+            }
+            for j in 0u64 .. list.len(results) {
+                names[ir.value_name(b.pool[int.widen(row.results.start) + j])] = results[j]
+            }
+        }
+    }
+    RN_NONE
+}
+
+fn rn_edge(b: ir.Body, names: List[u64], e: ir.EdgeId) -> (u64, List[u64]) {
+    let edge = b.edges[int.widen(e.id)]
+    let mut args: List[u64] = list.new()
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        list.push(mut args, names[ir.value_name(b.pool[i])])
+    }
+    (int.widen(edge.target.id), args)
+}
+
+fn rn_body(mut vm: RnVm, bodies: List[ir.Body], f: u64, args: List[u64]) -> Option[List[u64]] {
+    rn_exec(mut vm, bodies, bodies[f], args)
+}
+
+fn rn_exec(mut vm: RnVm, bodies: List[ir.Body], b: ir.Body, args: List[u64]) -> Option[List[u64]] {
+    let mut names: List[u64] = list.new()
+    list.fill(mut names, ir.names(b), 0)
+    let caller = vm.sp
+    let frame = caller - 8
+    vm.sp = caller - 8 * (rn_slots(b) + 2)
+    let mut at = 0u64
+    let mut incoming = clone(args)
+    let mut saved_status = 0u64
+    loop {
+        let blk = b.blocks[at]
+        if int.widen(blk.params.len) != list.len(incoming) {
+            fail("block \(at) takes \(blk.params.len) values, given \(list.len(incoming))")
+        }
+        for j in 0u64 .. list.len(incoming) {
+            names[ir.value_name(ir.param(b, at, j))] = incoming[j]
+        }
+        let mut failed = RN_NONE
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            failed = rn_inst(mut vm, bodies, b, mut names, frame, k)
+            if failed != RN_NONE {
+                let cln = k < list.len(b.origins) && b.origins[k].cleaning
+                if !cln || saved_status == 0 {
+                    saved_status = vm.status
+                }
+                break
+            }
+        }
+        if failed != RN_NONE {
+            at = failed
+            incoming = list.new()
+            continue
+        }
+        let (next, given) = match blk.term {
+            ir.Jump(e) => rn_edge(b, names, e),
+            ir.Branch(condition: x, yes: y, no: n) => if names[ir.value_name(x)] != 0 {
+                rn_edge(b, names, y)
+            } else {
+                rn_edge(b, names, n)
+            },
+            ir.Switch(value: x, arms: arms, otherwise: o) => {
+                let key = names[ir.value_name(x)]
+                let mut edge = o
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    if b.arms[i].key == key {
+                        edge = b.arms[i].edge
+                    }
+                }
+                rn_edge(b, names, edge)
+            }
+            ir.Raise(cause: why, cleanup: Some(c)) => {
+                vm.status = int.widen(direct.cause_code(why));
+                saved_status = vm.status
+                (int.widen(c.id), list.new())
+            }
+            ir.Raise(cause: why, cleanup: None) => {
+                vm.status = int.widen(direct.cause_code(why));
+                vm.sp = caller;
+                return None
+            }
+            ir.Propagate => {
+                vm.status = saved_status;
+                vm.sp = caller;
+                return None
+            }
+            ir.Return(r) => {
+                vm.status = 0
+                let mut out: List[u64] = list.new()
+                for i in int.widen(r.start) .. ir.end(r) {
+                    list.push(mut out, names[ir.value_name(b.pool[i])])
+                }
+                vm.sp = caller
+                return Some(out)
+            }
+            ir.Unreachable => fail("reached an unreachable terminator"),
+        }
+        at = next
+        incoming = given
+    }
+}
+
 fn rn_read(vm: RnVm, b: ir.Body, a: ir.AddressId, at: u64) -> u64 {
     let steps = b.addresses[int.widen(a.id)].steps
     if steps.len != 0 {
@@ -830,6 +1146,39 @@ fn direct_hot_shifts_only_drop_proved_guards_and_restore_width() {
 }
 
 @test
+fn direct_hot_shift_counts_follow_their_own_definition() {
+    for (
+        count,
+        operand,
+        input,
+        answer,
+        status,
+    ) in [(7u64, "v2", 0u64, 139u64, 0u64), (64, "v2", 0, 0, OVER), (7, "v1", 64, 0, OVER)] {
+        let text = "graph v1\nvalues 6\nb0(v0, v1):\n  v2 = const \(count)\n  v3 = const 11\n  v4 = shl u64 v0, \(operand) fail b1\n  v5 = add v4, v3\n  return v5\nb1:\n  propagate\n"
+        gave(text, [1, input], answer, status)
+        let m = re_compiled(rv_finish(load(text)))
+        let code = code_of(m)
+        let mut guards = 0u64
+        let mut immediate = 0u64
+        let mut dynamic = 0u64
+        for ins in decoded(code) {
+            if ins.opcode == 0xC1 {
+                assert(code[ins.at + ins.len - 1] == 7)
+                immediate += 1
+            }
+            if ins.opcode == 0xD3 {
+                dynamic += 1
+            }
+            if ins.opcode == 0x73 || ins.opcode == 0x0F83 {
+                guards += 1
+            }
+        }
+        assert(guards == status && dynamic == status && immediate == 1 - status)
+        assert(direct_check.references([take m], 0) == Ok(()))
+    }
+}
+
+@test
 fn direct_hot_branches_preserve_edge_arguments_and_live_results() {
     let source =
         "graph v1\nvalues 4\nb0(v0, v1):\n  v2 = lt v0, v1\n  v3 = const 0\n  branch v2, b1, b2\nb1:\n  return v0\nb2:\n  return v3\n"
@@ -1000,9 +1349,11 @@ fn direct_map_bucket_keeps_the_high_hash_bits_and_checks_the_key() {
     let table = option.unwrap(rn_body(mut vm, bodies, 0, []))[0]
     let row = rn_load(vm, table)
     assert(rn_load(vm, table + 16) == 4 && rn_load(vm, table + 24) == 4)
+    assert(option.copied(map.get(vm.live, table - 16)) == Some(16 + 40 + 4 * 24 + 8 * 4))
     // The zero-seed word vector ends in 5. The first row occupies bucket 5.
     assert(rn_load(vm, row + 16) == 0xbd60acb658c79e45)
-    assert(rn_load(vm, row + 4 * 24 + 5 * 8) == 0xbd60acb658c79e41)
+    assert(rn_read_bytes(vm, row + 4 * 24 + 5 * 4, 4) == 0x58c79e41)
+    assert(rn_read_bytes(vm, row + 4 * 24 + 6 * 4, 4) == 0)
     assert(rn_body(mut vm, bodies, 1, [table, 0]) == Some([1]))
     let mut branches = 0u64
     for blk in bodies[1].blocks {
@@ -1014,7 +1365,39 @@ fn direct_map_bucket_keeps_the_high_hash_bits_and_checks_the_key() {
             branches += 1
         }
     }
-    assert(branches == 4)
+    // The width check is the only additional branch.
+    assert(branches == 5)
+}
+
+@test
+fn direct_map_bucket_width_boundary_preserves_neighbors_and_keys() {
+    let source =
+        #|fn insert(mut m: Map[u64,u64], k: u64) { map.insert(mut m,k,42) }
+        #|fn has(m: Map[u64,u64], k: u64) -> bool { map.contains(m,k) }
+        #|
+    let bodies = result.unwrap(lower_and_encode_all(source))
+    let hash = 0xbd60acb658c79e45u64
+    for (cap, width, mask) in [(1u64 << 23, 4u64, 0xffffffffu64), (1u64 << 24, 8, int.U64_MAX)] {
+        // Model a reserved table in sparse memory without allocating its zero pages.
+        let mut vm = rn_vm()
+        let handle = 0x100000000u64
+        let table = handle + 8
+        let row = table + 40
+        rn_store(mut vm, handle, table)
+        rn_store(mut vm, table, row)
+        rn_store(mut vm, table + 16, cap)
+        rn_store(mut vm, table + 24, cap)
+        let slots = 2 * cap - 1
+        let bucket = row + 24 * cap + width * (hash & slots)
+        assert(rn_body(mut vm, bodies, 0, [handle, 0]) == Some([]))
+        assert(rn_load(vm, row + 16) == hash)
+        assert(rn_read_bytes(vm, bucket, width) == ((hash & ~slots) | 1) & mask)
+        assert(rn_read_bytes(vm, bucket + width, width) == 0)
+        assert(rn_body(mut vm, bodies, 1, [table, 0]) == Some([1]))
+        // A matching fingerprint alone must never establish equality.
+        rn_store(mut vm, row, 1)
+        assert(rn_body(mut vm, bodies, 1, [table, 0]) == Some([0]))
+    }
 }
 
 @test
