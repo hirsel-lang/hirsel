@@ -1,0 +1,141 @@
+// A `prof.enabled()` guard is erased from an ordinary build and runs, off the step
+// account, in the diagnostic build `hirsel prof run` makes. Its arm stays passive.
+
+const PM_GUARDED: String =
+    #|pub fn main(t: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    #|    let w = prof.word(7)
+    #|    let mut n = 40u64
+    #|    for i in 0u64 .. 2 {
+    #|        if prof.enabled() {
+    #|            prof.mark(1, 2, 3, 4, 5, 6, prof.value(w))
+    #|            for j in 0u64 .. 3 {
+    #|                if j == 1 { break }
+    #|                prof.count(i, j, 8, 9)
+    #|            }
+    #|        }
+    #|        n += 1
+    #|    }
+    #|    let total = if prof.enabled() { n + prof.value(w) } else { n }
+    #|    let _ = stdout.write(out, "\(total)")
+    #|    Ok(())
+    #|}
+    #|
+
+// Read and check `source` as a package member, as a diagnostic build when `markers`.
+fn pm_checked(source: String, markers: bool) -> (source.syntax.Module, check.Checked) {
+    let mut raw: Bytes = []
+    capture_record(
+        mut raw,
+        "hirsel.hdata",
+        "pkg_v1.Package(name: \"local/demo\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Tasks, Stdout]))))",
+    )
+    capture_record(mut raw, "main.hirsel", source)
+    let mut input = result.unwrap(check.member_input(raw, ".", b""))
+    input.prof_markers = markers
+    let mut next = check.source_reads(false)
+    let mut m = result.unwrap(check.read_member(input, 1048576, check.source_reads(false), mut next))
+    let entry = result.unwrap(check.member_entry(input, m, false))
+    let mut c = match check.check_entry(mut m, Some(take entry)) {
+        Ok(take c) => take c,
+        Error(r) => fail(r.message),
+    }
+    c.prof_markers = markers
+    (take m, take c)
+}
+
+fn pm_run(source: String, markers: bool) -> RnRan {
+    let (m, c) = pm_checked(source, markers)
+    let bodies = match native.bodies(m, c) {
+        Ok(take b) => b,
+        Error(why) => fail("not lowered: \(why)"),
+    }
+    rn_start(c, bodies)
+}
+
+// The linked code and data of `source`'s ordinary build.
+fn pm_image(source: String) -> (Bytes, Bytes) {
+    let (m, c) = pm_checked(source, false)
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
+    let mut session = native.session()
+    let data = match native.standalone_link(mut session, m, c, grants) {
+        Ok(take data) => data,
+        Error(why) => fail(why),
+    }
+    let Some(link) = native.checked_link(session) else {
+        fail("unlinked")
+    }
+    (take data, clone(link.image))
+}
+
+@test
+fn marker_guards_run_only_in_the_diagnostic_build_and_off_the_step_account() -> Result[(), ()] {
+    let plain = pm_run(PM_GUARDED, false)
+    assert(plain.out == "42" && plain.label == "" && plain.leaked == 0)
+    let marked = pm_run(PM_GUARDED, true)
+    assert(marked.label == "" && marked.leaked == 0)
+    assert(marked.out == "{mark 1 2 3 4 5 6 7;count 0 0 8 9;}{mark 1 2 3 4 5 6 7;count 1 0 8 9;}{}49")
+    Ok(())
+}
+
+// `s` with its first `piece` blanked: every byte but a newline becomes a space, so the
+// rest of the program keeps its source offsets.
+fn pm_blank(s: String, piece: String) -> String {
+    let mut blank = string.new()
+    for b in string.as_bytes(piece) {
+        string.push(mut blank, if b == 10 { "\n" } else { " " })
+    }
+    swap(s, piece, blank)
+}
+
+@test
+fn an_ordinary_build_matches_the_program_without_its_guards() -> Result[(), ()] {
+    let guard = "if prof.enabled() {\n            prof.mark(1, 2, 3, 4, 5, 6, prof.value(w))\n            for j in 0u64 .. 3 {\n                if j == 1 { break }\n                prof.count(i, j, 8, 9)\n            }\n        }"
+    let mut stripped = pm_blank(PM_GUARDED, guard)
+    for piece in ["let w = prof.word(7)", "if prof.enabled() { n + prof.value(w) } else {"] {
+        stripped = pm_blank(stripped, piece)
+    }
+    stripped = swap(stripped, "n }\n    let _", "n  \n    let _")
+    assert(stripped != PM_GUARDED && pm_image(PM_GUARDED) == pm_image(stripped))
+    Ok(())
+}
+
+@test
+fn a_marker_guard_arm_cannot_leave_move_wait_spawn_or_bound_steps() -> Result[(), ()] {
+    let source =
+        #|fn pause() waits {}
+        #|fn get() -> Result[u64, ()] { Ok(1) }
+        #|fn f(t: Tasks, xs: List[u64]) -> Result[u64, ()] {
+        #|    let mut held: List[u64] = []
+        #|    let mut n = 0u64
+        #|    for x in xs {
+        #|        if prof.enabled() {
+        #|            for y in xs {
+        #|                if y == x { break }
+        #|                prof.count(x, y, 0, 0)
+        #|            }
+        #|        }
+        #|        n += x
+        #|    }
+        #|    Ok(n)
+        #|}
+        #|
+    let arm = "for y in xs {\n                if y == x { break }\n                prof.count(x, y, 0, 0)\n            }"
+    let guard = "a `prof.enabled()` guard "
+    for (body, why) in [
+        ("return Ok(0)", "cannot return"),
+        ("let _ = get()?", "cannot leave through `?`"),
+        ("break", "cannot break out of the guard"),
+        ("continue", "cannot continue outside the guard"),
+        ("let _ = take held", "cannot move a value"),
+        ("let _ = task.spawn(t)", "cannot start or stop a task"),
+        ("let _ = bound steps 10 { 1u64 }", "cannot open a step bound"),
+    ] {
+        assert(twins(swap(source, arm, body), source, "\(guard)\(why)"))
+    }
+    let waiting = swap(swap(source, arm, "pause()"), "-> Result[u64, ()] {\n    let mut held", "-> Result[u64, ()] waits {\n    let mut held")
+    let awaited = swap(source, "-> Result[u64, ()] {\n    let mut held", "-> Result[u64, ()] waits {\n    let mut held")
+    assert(twins(waiting, awaited, "a waiting call requires `waits`"))
+    let chosen = "fn g(held: List[u64]) -> List[u64] {\n    let mut keep = clone(held)\n    if prof.enabled() { take keep } else { take keep }\n}\n"
+    assert(twins(swap(chosen, "} else { take keep }", "}\n    take keep"), chosen, "\(guard)cannot move a value"))
+    Ok(())
+}

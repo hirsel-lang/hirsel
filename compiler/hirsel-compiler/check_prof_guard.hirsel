@@ -1,0 +1,176 @@
+// A direct `if prof.enabled() { ... }` body runs only in a diagnostic build.
+// It may record and compute, but it cannot change what the program does:
+// it cannot leave its guard, wait, start a task or open a step bound, and
+// without an else arm it cannot move a value. Its steps come from a parked
+// window, so none are charged.
+
+pkg fn marker_guard(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    if c.kind[int.widen(x.index)] != LIBRARY_CALL {
+        return false
+    }
+    let Call(callee: f, args: a, ..) = source.syntax.expr(m, x) else {
+        return false
+    }
+    let Field(base: b, name: n) = source.syntax.expr(m, f) else {
+        return false
+    }
+    a.len == 0 && spelled(m, n, "enabled") && core_unit_named(m, b, "prof")
+}
+
+fn core_unit_named(m: source.syntax.Module, b: source.syntax.ExprId, unit: String) -> bool {
+    match source.syntax.expr(m, b) {
+        Name(token: q) => spelled(m, q, unit),
+        Field(base: p, name: q) => {
+            let Name(token: r) = source.syntax.expr(m, p) else {
+                return false
+            }
+            spelled(m, r, "core") && spelled(m, q, unit)
+        }
+        _ => false,
+    }
+}
+
+// Checks arm `y` of an `if` on `x`, without `waits` when `x` is a marker guard.
+// A `valued` `if` has an else arm, which may move what the guarded arm moves.
+pkg fn guarded_arm(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    x: source.syntax.ExprId,
+    y: source.syntax.ExprId,
+    want: u32,
+    valued: bool,
+) -> Result[u32, Refusal] {
+    if !marker_guard(m, c, x) {
+        return if valued { view_expr(m, mut c, y, want) } else { expr(m, mut c, y, want) }
+    }
+    passive(m, y, 0, valued)?
+    let waits = c.waits
+    c.waits = false
+    let got = if valued { view_expr(m, mut c, y, want)? } else { expr(m, mut c, y, want)? }
+    c.waits = waits
+    Ok(got)
+}
+
+fn passive(m: source.syntax.Module, e: source.syntax.ExprId, loops: u64, moves: bool) -> Result[(), Refusal] {
+    match source.syntax.expr(m, e) {
+        Literal(..) | Name(..) | Unit(..) | SizeOf(..) | Closure(..) => Ok(()),
+        Return(token: t, ..) => Error(marker_refusal(m, t, "cannot return")),
+        Try(token: t, ..) | TryMap(token: t, ..) => Error(marker_refusal(m, t, "cannot leave through `?`")),
+        Break(value: v, token: t) => {
+            if loops == 0 {
+                return Error(marker_refusal(m, t, "cannot break out of the guard"))
+            }
+            if let Some(x) = v {
+                passive(m, x, loops, moves)?
+            }
+            Ok(())
+        }
+        Continue(token: t) => if loops == 0 {
+            Error(marker_refusal(m, t, "cannot continue outside the guard"))
+        } else {
+            Ok(())
+        },
+        Moved(mode: md, operand: x, token: t) => {
+            if md == source.syntax.TAKE && !moves {
+                return Error(marker_refusal(m, t, "cannot move a value"))
+            }
+            passive(m, x, loops, moves)
+        }
+        Update(source: x, fields: r, token: t) => {
+            if !moves {
+                return Error(marker_refusal(m, t, "cannot move a value"))
+            }
+            passive(m, x, loops, moves)?
+            passive_args(m, r, loops, moves)
+        }
+        StepBound(token: t, ..) => Error(marker_refusal(m, t, "cannot open a step bound")),
+        Unary(operand: x, ..)
+            | Entered(body: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..) => passive(m, x, loops, moves),
+        Binary(left: l, right: r, ..)
+            | Index(base: l, index: r, ..)
+            | Interval(low: l, high: r, ..)
+            | Bound(size: l, body: r, ..) => {
+            passive(m, l, loops, moves)?
+            passive(m, r, loops, moves)
+        }
+        Call(callee: f, args: r, token: t) => {
+            if let Field(base: b, ..) = source.syntax.expr(m, f) && core_unit_named(m, b, "task") {
+                return Error(marker_refusal(m, t, "cannot start or stop a task"))
+            }
+            passive(m, f, loops, moves)?
+            passive_args(m, r, loops, moves)
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => passive_args(m, r, loops, moves),
+        If(condition: x, yes: y, no: n, ..) => {
+            passive(m, x, loops, moves)?
+            passive(m, y, loops, moves)?
+            if let Some(o) = n {
+                passive(m, o, loops, moves)?
+            }
+            Ok(())
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in low(r) .. high(r) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => passive(m, v, loops, moves)?,
+                    Assign(target: a, value: v, ..) => {
+                        passive(m, a, loops, moves)?
+                        passive(m, v, loops, moves)?
+                    }
+                }
+            }
+            if let Some(x) = tl {
+                passive(m, x, loops, moves)?
+            }
+            Ok(())
+        }
+        Loop(body: b, limit: l, ..) => {
+            if let Some(x) = l {
+                passive(m, x, loops, moves)?
+            }
+            passive(m, b, loops + 1, moves)
+        }
+        While(condition: x, body: b, limit: l, ..) => {
+            if let Some(v) = l {
+                passive(m, v, loops, moves)?
+            }
+            passive(m, x, loops, moves)?
+            passive(m, b, loops + 1, moves)
+        }
+        For(iter: it, body: b, ..) => {
+            passive(m, it, loops, moves)?
+            passive(m, b, loops + 1, moves)
+        }
+        Match(subject: s, arms: r, ..) => {
+            passive(m, s, loops, moves)?
+            for i in low(r) .. high(r) {
+                let arm = m.arms[i]
+                if let Some(g) = arm.guard {
+                    passive(m, g, loops, moves)?
+                }
+                passive(m, arm.body, loops, moves)?
+            }
+            Ok(())
+        }
+    }
+}
+
+fn passive_args(m: source.syntax.Module, r: source.syntax.Range, loops: u64, moves: bool) -> Result[(), Refusal] {
+    for i in low(r) .. high(r) {
+        let a = m.args[i]
+        if a.mode == source.syntax.TAKE && !moves {
+            return Error(marker_refusal(m, guard_mode_token(m, a.value), "cannot move a value"))
+        }
+        passive(m, a.value, loops, moves)?
+    }
+    Ok(())
+}
+
+fn marker_refusal(m: source.syntax.Module, t: u32, message: String) -> Refusal {
+    refuse(m, t, ir.cat2("a `prof.enabled()` guard ", message))
+}

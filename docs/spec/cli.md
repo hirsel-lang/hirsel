@@ -1263,6 +1263,9 @@ frame pointer, largest first and then by name. Plain output prints `phase NAME N
 `frame BYTES FUNCTION` lines after the build. With `--json`, `result.phases` is an array of
 `{"name", "ns"}` and `result.frames` an array of `{"function", "frame_bytes"}`. Neither
 report changes the executable: a build with them writes the same bytes as one without.
+`hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
+`if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
+(see [profiling](profiling.md)). It changes the build identity and is not built remotely.
 
 ### Structured execution
 

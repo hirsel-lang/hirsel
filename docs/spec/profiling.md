@@ -1051,6 +1051,12 @@ evaluate normally. Use a direct `if prof.enabled() { ... }` around work that
 exists only for these records, including loops, counter updates and argument
 preparation. Both arms are checked. Only the selected arm reaches native code.
 Task or memory observation and profiling replay select the profiling runtime.
+`hirsel prof run` builds with `--prof-markers`, which is part of the native
+build identity. In that build the guarded arm runs and Tasks programs pass
+each marker to the runtime. Elsewhere the else arm, or nothing, is selected.
+The guarded arm cannot return, leave through `?`, break or continue past the
+guard, wait, call `task`, or open a step bound. Without an else arm it cannot
+move a value. Its steps are not charged to the task's step account.
 
 For transient IDs use `prof.Word` in a field or variant payload. Initialize it
 with `prof.word(id)` and read it with `prof.value(word)`. It holds one `u64`
