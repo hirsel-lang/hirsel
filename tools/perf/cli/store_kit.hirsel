@@ -1,0 +1,133 @@
+/// Check the exact tree before sending a request. The receiver still checks its own copy.
+pub fn check_transfer(
+    dir: Dir,
+    r: control.measure.Request,
+    receiver: control.measure.Box,
+    text: String,
+) -> Result[(), String] waits {
+    let m = control.measure.admit(r, receiver, registry.rows(), Some(clone(text)))?
+    if r.family == "store" {
+        let Some(k) = registry.kit(r.family) else {
+            return Error("missing Store recipe")
+        }
+        if list.len(m.files) != 1 || m.files[0].path != k.image || m.files[0].size == 0 {
+            return Error("expected the Store release image \(k.image)")
+        }
+    }
+    let found = host.bundle.scan(dir) ?=> |e| host.bundle.bundle_error_text(e)
+    host.bundle.audit(m, found) ?=> |e| host.bundle.bundle_error_text(e)
+    Ok(())
+}
+
+pub fn store_manifest(k: registry.Kit, sha: String, data: Bytes) -> String {
+    host
+        .bundle
+        .render_manifest(host.bundle.Manifest(
+        kit: clone(k.family),
+        source: clone(sha),
+        files: [
+            host.bundle.Entry(
+                path: clone(k.image),
+                size: list.len(data),
+                sha256: std.sha256.hex(data),
+            ),
+        ],
+    ))
+}
+
+pub fn store_build(k: registry.Kit) -> List[String] {
+    let mut args: List[String] = ["build", clone(k.package), "--release"]
+    for flag in k.flags {
+        list.push(mut args, clone(flag))
+    }
+    list.push(mut args, "-o")
+    list.push(mut args, clone(k.image))
+    take args
+}
+
+fn store_revision(env: Env, source: String) -> Result[String, Fail] waits {
+    let rev = exec(env, GIT, ["rev-parse", "--verify", "HEAD"], source, 30)?
+    let sha = string.from(string.trim(rev))
+    if !model.wire.is_hex(sha, 40) {
+        return Error(Invalid("Store source has no full commit"))
+    }
+    let changes = exec(
+        env,
+        GIT,
+        [
+            "status",
+            "--porcelain",
+            "--untracked-files=all",
+            "--ignored",
+            "--",
+            "core/programs/store",
+            "core/programs/claim_rule",
+            "core/vendor",
+        ],
+        source,
+        30,
+    )?
+    if !string.is_empty(changes) {
+        return Error(Invalid("Store sources differ from \(sha): \(changes)"))
+    }
+    Ok(sha)
+}
+
+fn publish_store(
+    env: Env,
+    k: registry.Kit,
+    source: String,
+    sha: String,
+    work: String,
+    out: String,
+) -> Result[String, Fail] waits {
+    let _ = exec(env, "store-memory", [clone(source), clone(work)], "", 120)?
+    if store_revision(env, source)? != sha {
+        return Error(Invalid("Store source changed while staging \(sha)"))
+    }
+    let _ = exec(env, HIRSEL, ["lock", ".", "--offline", "--package-store", "vendor"], work, 120)?
+    let _ = exec(env, HIRSEL, store_build(k), work, 2700)?
+    let kit = subdir(env.data, "\(work)/kit")?
+    core.host.rename(env.data, "\(work)/\(k.image)", "\(work)/kit/\(k.image)")
+        ?=> |e| Unavailable("stage \(k.image): \(host.durable.io_text(e))")
+    let data = read_bytes(kit, k.image, host.bundle.KIT_FILE_BYTES_MAX)?
+    if list.is_empty(data) {
+        return Error(Producer("empty Store release image"))
+    }
+    let text = store_manifest(k, sha, data)
+    let digest = std.sha256.hex(string.as_bytes(text))
+    put(kit, host.bundle.MANIFEST_NAME, text)?
+    let _ = host.bundle.verify(kit, digest, k.family, sha)
+        ?=> |e| Producer(host.bundle.bundle_error_text(e))
+    if let Some((parent, _)) = std.string.rsplit_once(out, "/") {
+        let _ = subdir(env.data, string.from(parent))?
+    }
+    match core.host.rename_dir(env.data, "\(work)/kit", out) {
+        Ok(()) => (),
+        Error(Exists) => {
+            let existing = std.dir.narrow(env.data, out) ?=> |_| Invalid("cannot open \(out)")
+            let _ = host.bundle.verify(existing, digest, k.family, sha)
+                ?=> |e| Invalid("\(out): \(host.bundle.bundle_error_text(e))")
+        },
+        Error(e) => return Error(Unavailable("publish \(out): \(host.durable.io_text(e))")),
+    }
+    Ok("\(k.image) source \(sha) manifest sha256:\(digest)")
+}
+
+fn store_kit(env: Env, k: registry.Kit, source: String, out: String) -> Result[String, Fail] waits {
+    if !std.path.is_valid(source) || !std.path.is_valid(out) {
+        return Error(Invalid("Store source and output must be paths below the data directory"))
+    }
+    let sha = store_revision(env, source)?
+    if string.starts_with(out, "kits/") && out != "kits/\(sha)/store" {
+        return Error(Invalid("Store checkout is at \(sha), cannot stage \(out)"))
+    }
+    let mut work = string.with_capacity(64)
+    string.push(mut work, "store-build-")
+    let _ = std.dir.create_temp(env.data, mut work)
+        ?=> |e| Unavailable("Store workspace: \(host.durable.io_text(e))")
+    let result = publish_store(env, k, source, sha, work, out)
+    std.dir.remove_all(env.data, work)
+        ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
+    result
+}
