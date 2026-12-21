@@ -677,24 +677,11 @@
     sub x10, x10, #8
     b .Ltlr_cp8
 .Ltlr_cp1:
-    cbz x10, .Ltlr_zt
+    cbz x10, .Ltlr_free_old
     ldrb w14, [x12], #1
     strb w14, [x9], #1
     sub x10, x10, #1
     b .Ltlr_cp1
-.Ltlr_zt:
-    sub x10, x24, x13
-.Ltlr_zt8:
-    cmp x10, #8
-    b.lo .Ltlr_zt1
-    str xzr, [x9], #8
-    sub x10, x10, #8
-    b .Ltlr_zt8
-.Ltlr_zt1:
-    cbz x10, .Ltlr_free_old
-    strb wzr, [x9], #1
-    sub x10, x10, #1
-    b .Ltlr_zt1
 .Ltlr_free_old:
     ldr x1, [x19]
     cbz x1, .Ltlr_commit
@@ -932,24 +919,11 @@
     sub x10, x10, #8
     b .Ltltr_cp8
 .Ltltr_cp1:
-    cbz x10, .Ltltr_zt
+    cbz x10, .Ltltr_free_old
     ldrb w14, [x12], #1
     strb w14, [x9], #1
     sub x10, x10, #1
     b .Ltltr_cp1
-.Ltltr_zt:
-    sub x10, x24, x13
-.Ltltr_zt8:
-    cmp x10, #8
-    b.lo .Ltltr_zt1
-    str xzr, [x9], #8
-    sub x10, x10, #8
-    b .Ltltr_zt8
-.Ltltr_zt1:
-    cbz x10, .Ltltr_free_old
-    strb wzr, [x9], #1
-    sub x10, x10, #1
-    b .Ltltr_zt1
 .Ltltr_free_old:
     ldr x1, [x19]
     cbz x1, .Ltltr_commit

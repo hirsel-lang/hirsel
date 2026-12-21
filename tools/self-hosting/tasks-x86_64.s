@@ -776,7 +776,7 @@
     mov rdi, [rsp+16]
     test rdi, rdi
     je .Ltlr_oom
-    # Copy old_len * stride bytes, then zero remaining new_phys - old_bytes.
+    # Copy old_len * stride bytes. Spare capacity is never read, so it stays as allocated.
     mov r8, [rsp+48]
     mov rsi, [r8]
     mov rax, [r8+8]
@@ -795,31 +795,13 @@
     jmp .Ltlr_cp8
 .Ltlr_cp1:
     test rcx, rcx
-    je .Ltlr_zero_tail
+    je .Ltlr_free_old
     movzx r10d, BYTE PTR [rsi]
     mov BYTE PTR [r9], r10b
     add rsi, 1
     add r9, 1
     sub rcx, 1
     jmp .Ltlr_cp1
-.Ltlr_zero_tail:
-    mov rcx, [rsp+104]
-    sub rcx, rax
-    xor r10d, r10d
-.Ltlr_zt8:
-    cmp rcx, 8
-    jb .Ltlr_zt1
-    mov [r9], r10
-    add r9, 8
-    sub rcx, 8
-    jmp .Ltlr_zt8
-.Ltlr_zt1:
-    test rcx, rcx
-    je .Ltlr_free_old
-    mov BYTE PTR [r9], r10b
-    add r9, 1
-    sub rcx, 1
-    jmp .Ltlr_zt1
 .Ltlr_free_old:
     mov r8, [rsp+48]
     mov rsi, [r8]
@@ -1068,31 +1050,13 @@
     jmp .Ltltr_cp8
 .Ltltr_cp1:
     test rcx, rcx
-    je .Ltltr_zero_tail
+    je .Ltltr_free_old
     movzx r10d, BYTE PTR [rsi]
     mov BYTE PTR [r9], r10b
     add rsi, 1
     add r9, 1
     sub rcx, 1
     jmp .Ltltr_cp1
-.Ltltr_zero_tail:
-    mov rcx, [rsp+104]
-    sub rcx, rax
-    xor r10d, r10d
-.Ltltr_zt8:
-    cmp rcx, 8
-    jb .Ltltr_zt1
-    mov [r9], r10
-    add r9, 8
-    sub rcx, 8
-    jmp .Ltltr_zt8
-.Ltltr_zt1:
-    test rcx, rcx
-    je .Ltltr_free_old
-    mov BYTE PTR [r9], r10b
-    add r9, 1
-    sub rcx, 1
-    jmp .Ltltr_zt1
 .Ltltr_free_old:
     mov r8, [rsp+48]
     mov rsi, [r8]
