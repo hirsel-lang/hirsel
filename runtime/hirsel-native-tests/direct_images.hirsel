@@ -173,6 +173,73 @@ fn standalone_grants(h: Host, kit: String) waits {
     run(h, ["\(h.work)/transfer"])
 }
 
+fn test_workdirs(h: Host, kit: String) waits {
+    let dir = "\(h.work)/dir-probe"
+    result.unwrap(std.dir.create_dir(h.root, dir))
+    let manifest =
+        #|pkg_v1.Package(name:"local/dir_probe", version:"1.0.0", min_hirsel:"0.6.0", charge:ChargeV1,
+        #|sources:[("main.hirsel","main")], dependencies:[],
+        #|tests:Some(Tests(sources:[("laws.hirsel","laws")], grants:[Dir("."), Tasks, Clock], runs:[])))
+    let laws =
+        #|fn probe(d: Dir) waits {
+        #|    let Error(NotFound) = host.open(d, "checkout", Read) else { fail("checkout visible") }
+        #|    let Error(NotFound) = host.open(d, "scratch-only", Read) else { fail("shared cwd") }
+        #|    let mut f = result.unwrap(host.open(d, "scratch-only", Write))
+        #|    let _ = host.close(take f)
+        #|}
+        #|@test
+        #|fn isolated(d: Dir, t: Tasks, c: Clock) -> Result[(), ()] waits { probe(d); Ok(()) }
+        #|@test
+        #|fn sibling(d: Dir, t: Tasks, c: Clock) -> Result[(), ()] waits { probe(d); Ok(()) }
+        #|@test
+        #|fn failed(d: Dir, t: Tasks, c: Clock) -> Result[(), ()] waits { probe(d); Error(()) }
+    put(h, "\(dir)/hirsel.hdata", string.as_bytes(manifest))
+    put(h, "\(dir)/main.hirsel", b"pub fn value() -> u64 { 7 }\n")
+    put(h, "\(dir)/laws.hirsel", string.as_bytes(laws))
+    put(h, "\(dir)/checkout", b"untouched")
+    let cli = clone(string.trim(capture(h, ["realpath", "\(kit)/hirsel"])))
+    expect(h, dir, [], [clone(cli), "lock", "."], 0)
+    for (selector, code) in [("isolated", 0u64), ("failed", 1u64)] {
+        let mut cmd: List[
+            String,
+        ] = [
+            clone(cli),
+            "test",
+            ".",
+            "--all",
+            "--rerun",
+            "-j",
+            "2",
+            "--test-timeout",
+            "300",
+            "--grant",
+            "Fs",
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Clock",
+            "--filter",
+            clone(selector),
+        ]
+        if code == 0 {
+            append_args(mut cmd, ["--filter", "sibling"])
+        }
+        expect(h, dir, [(1, ">\(h.work)/report")], cmd, code)
+        let report = text(h, "\(h.work)/report")
+        assert(string.contains(
+            report,
+            if code == 0 {
+                "2 passed, 0 failed"
+            } else {
+                "returned an error, exit status 1"
+            },
+        ))
+        assert(text(h, "\(dir)/checkout") == "untouched")
+        absent(h, "dir-probe/scratch-only")
+        assert(capture(h, ["find", clone(dir), "-name", ".hirsel-test-*"]) == "")
+    }
+}
+
 fn direct_stage(h: Host) waits {
     let kit = "\(h.work)/sim-kit"
     let path = "\(h.work)/input.shell"
@@ -184,6 +251,7 @@ fn direct_stage(h: Host) waits {
         text(h, "\(kit)/record.json"), "\"tasks_shell_digest\":\"\(std.sha256.hex(shell))\"",
     ))
     standalone_grants(h, kit)
+    test_workdirs(h, kit)
     let before = kit_files(h, kit)
     let invalid = "\(h.work)/refused.shell"
     put(h, invalid, list.slice(shell, 0, 4096))
@@ -202,9 +270,7 @@ fn direct_stage(h: Host) waits {
 // Compile the Runner hook as a toolchain member so this exercises the emitted
 // Dir handle and launch metadata together on the actual Direct shell.
 fn store_release(h: Host, compiler: String, grant: String, name: String) waits {
-    let source =
-        #|pub fn main(d: Dir, out: Stdout) -> Result[(), Exit] waits {
-        #|    let code = operation()
+    let body =
         #|    let mut src = host.open(d, "row", Read) ?=> |_| Exit(status: 39)
         #|    let mut payload: Bytes = list.with_capacity(8)
         #|    let _ = host.read(mut src, mut payload) ?=> |_| Exit(status: 40)
@@ -216,6 +282,28 @@ fn store_release(h: Host, compiler: String, grant: String, name: String) waits {
         #|    stdout.write(out, "operation \(code)\n") ?=> |_| Exit(status: 43)
         #|    Ok(())
         #|}
+    let mut source = string.new()
+    if string.contains(grant, ",") {
+        let entry =
+            #|pub fn main(d: Dir, assets: Dir, out: Stdout) -> Result[(), Exit] waits {
+            #|    let code = operation()
+            #|    if code == 0 {
+            #|        let mut f = host.open(assets, "marker", Read) ?=> |_| Exit(status: 44)
+            #|        let _ = host.close(take f)
+            #|        let Error(Denied) = host.open(assets, "marker", Write) else { fail("writable asset") }
+            #|    } else {
+            #|        let Error(_) = host.open(assets, "row", Read) else { fail("Store exposed") }
+            #|        let Error(_) = host.open(assets, "marker", Read) else { fail("asset exposed") }
+            #|    }
+        string.push(mut source, entry)
+    } else {
+        let entry =
+            #|pub fn main(d: Dir, out: Stdout) -> Result[(), Exit] waits {
+            #|    let code = operation()
+        string.push(mut source, entry)
+    }
+    string.push(mut source, "\n")
+    string.push(mut source, body)
     let hooks =
         #|fn launch_word(field: u64, index: u64) -> u64 { 0u64 }
         #|pub fn operation() -> u64 { launch_word(20, 0) }
@@ -288,6 +376,8 @@ fn store_launch(h: Host) waits {
     store_release(h, compiler, "Dir(\".\")", "release")
     store_release(h, compiler, "ReadOnlyDir(\".\")", "readonly")
     store_release(h, compiler, "Dir(\"../live\")", "elsewhere")
+    store_release(h, compiler, "Dir(\".\"), ReadOnlyDir(\"web\")", "assets")
+    store_release(h, compiler, "Dir(\".\"), ReadOnlyDir(\"../live\")", "escape")
     let root = clone(string.trim(capture(h, ["realpath", clone(w)])))
     let scratch = "\(root)/scratch"
     run(h, ["mkdir", "-m700", clone(scratch), "\(root)/live"])
@@ -308,6 +398,8 @@ fn store_launch(h: Host) waits {
         ("release", "dry-run", "\(scratch)/", "700"),
         ("readonly", "dry-run", clone(scratch), "700"),
         ("elsewhere", "dry-run", clone(scratch), "700"),
+        ("escape", "dry-run", clone(scratch), "700"),
+        ("assets", "dry-run", "\(root)/live", "700"),
         ("release", "prepare", clone(scratch), "700"),
         ("release", "dry-run", clone(scratch), "750"),
         ("release", "store-repair", clone(scratch), "770"),
@@ -342,10 +434,32 @@ fn store_launch(h: Host) waits {
         }
         run(h, ["chmod", take permissions, clone(scratch)])
         run(h, ["cp", "\(root)/live/row", "\(scratch)/row"])
-        let mut cmd = executable(h, "../release")
+        let mut cmd = executable(
+            h,
+            if modes[i] == "snapshot-dry-run" || modes[i] == "release-snapshot" {
+                "../assets"
+            } else {
+                "../release"
+            },
+        )
         append_args(mut cmd, ["--hirsel-\(modes[i])", clone(scratch)])
         expect(h, scratch, [(1, ">\(w)/out")], cmd, 0)
         assert(text(h, "\(w)/out") == "operation \(i + 1)\n")
         assert(text(h, "\(w)/scratch/row") == "changed!" && text(h, "\(w)/live/row") == "original")
     }
+    run(h, ["cp", "\(root)/live/row", "\(scratch)/row"])
+    expect(h, scratch, [(2, ">\(w)/err")], executable(h, "../assets"), 103)
+    assert(text(h, "\(w)/scratch/row") == "original")
+    run(h, ["mkdir", "\(scratch)/web"])
+    put(h, "\(w)/scratch/web/marker", b"asset")
+    expect(h, scratch, [(1, ">\(w)/out")], executable(h, "../assets"), 0)
+    assert(text(h, "\(w)/out") == "operation 0\n")
+    for mode in ["release-snapshot", "snapshot-dry-run"] {
+        run(h, ["cp", "\(root)/live/row", "\(scratch)/row"])
+        let mut cmd = executable(h, "../assets")
+        append_args(mut cmd, ["--hirsel-\(mode)", clone(scratch)])
+        expect(h, scratch, [(1, ">\(w)/out")], cmd, 0)
+    }
+    assert(text(h, "\(w)/scratch/web/marker") == "asset")
+    assert(text(h, "\(w)/scratch/row") == "changed!" && text(h, "\(w)/live/row") == "original")
 }

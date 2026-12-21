@@ -146,7 +146,9 @@ membership rule. Line summaries attribute self totals only.
 ### Run
 
 `hirsel prof run PACKAGE` builds a package and forwards arguments after
-`--` to the executable. Use `--out FILE.hprof` for the profile. The native
+`--` to the executable. Use `--out FILE.hprof` for the profile. An optional
+`--package-store DIR` selects the package store for both lock creation and
+the build. The executable receives only the arguments after `--`. The native
 profiler takes capture options. It rejects `--release`, `--backend`,
 `--debug-lines` and `--record`. An explicit `--opt-goal speed` or
 `--opt-goal size` exits 2 with `unknown capture option --opt-goal`.

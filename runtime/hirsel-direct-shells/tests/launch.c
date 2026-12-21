@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -111,15 +112,14 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-static void run(enum Case scenario, Word skip, const char **argv) {
+static void launch(enum Case scenario, Word skip, const char **argv, Word *dirs, Word n) {
     Word views[24], count = 0;
     for (; argv[count]; count++) {
         assert(count < 12);
         views[2 * count] = (Word)argv[count];
         views[2 * count + 1] = strlen(argv[count]);
     }
-    Word dir[] = {(Word)"/granted", 8};
-    Word input[40] = {[0]=67108864, [1]=(Word)views, [2]=count, [3]=(Word)dir, [4]=1, [28]=1};
+    Word input[40] = {[0]=67108864, [1]=(Word)views, [2]=count, [3]=(Word)dirs, [4]=n, [28]=1};
     if (scenario == Describe) {
         input[11] = (Word)target;
         input[12] = strlen(target);
@@ -131,6 +131,33 @@ static void run(enum Case scenario, Word skip, const char **argv) {
     uint8_t status = hirsel_core_os_run(input, 0, entry);
     assert(status == (scenario == Refuse ? 103 : 0));
     assert(entered == (scenario != Refuse) && refused == (scenario == Refuse));
+}
+
+static void run(enum Case scenario, Word skip, const char **argv) {
+    Word dir[] = {(Word)"/granted", 8};
+    launch(scenario, skip, argv, dir, 1);
+}
+
+static void cwd_grants(void) {
+    assert(!mkdir("launch-store", 0700) && !chdir("launch-store"));
+    char cwd[4096];
+    assert(getcwd(cwd, sizeof cwd));
+    const char *args[] = {"--hirsel-store-verify", cwd, NULL};
+    Word dirs[] = {(Word)".", 1, (Word)"\0ro:web", 7, (Word)".", 1};
+    launch(Verify, 0, args, dirs, 2);
+    launch(Verify, 0, args, dirs + 2, 2);
+    launch(Refuse, 0, args, dirs, 3);
+    launch(Refuse, 0, args, dirs + 2, 1);
+    args[1] = "/other";
+    launch(Refuse, 0, args, dirs, 2);
+    args[1] = cwd;
+    dirs[2] = (Word)"\0ro:../live";
+    dirs[3] = 11;
+    launch(Refuse, 0, args, dirs, 2);
+    dirs[2] = (Word)"web";
+    dirs[3] = 3;
+    launch(Refuse, 0, args, dirs, 2);
+    assert(!chdir("..") && !rmdir("launch-store"));
 }
 
 #define RUN(s, skip, ...) run(s, skip, (const char *[]){__VA_ARGS__, NULL})
@@ -160,6 +187,7 @@ int main(void) {
     RUN(Prepare, 0, "--hirsel-prepare", "/granted", ID, DIGEST, "ff00");
     RUN(Verify, 0, "--hirsel-store-verify", "/granted");
     RUN(Refuse, 0, "--hirsel-store-verify", "/other");
+    cwd_grants();
     RUN(Refuse, 0, "--hirsel-n-place=");
     RUN(Refuse, 0, "--hirsel-n-place=18446744073709551616");
     RUN(Refuse, 0, "--hirsel-n-place=67108865");

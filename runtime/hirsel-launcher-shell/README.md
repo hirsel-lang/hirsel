@@ -207,6 +207,15 @@ the read end at fd 7 and `HIRSEL_SECRET_RIGHTS=<launcher pid>:7`, the only
 form the Direct child accepts. Any other version, an empty descriptor or one
 over 64 KiB is refused before spawn.
 
+## Test working directories
+
+The test runner prefixes each launch with two empty spans and a workspace-relative
+path under a fresh `.hirsel-test-` directory. The launcher opens the owned 0700
+directory, uses it as the child's working directory and closes the descriptor
+after spawn. The prefix precedes any test controls and never enters guest argv.
+Each test and sweep ordinal gets a separate directory. The runner removes it
+after the child exits, including on failure or timeout.
+
 ## Private Linux reactor test controls
 
 The test launcher accepts the following pair together, separate from guest
@@ -215,7 +224,7 @@ arguments and grants. Direct removes both variables before guest entry.
 - `HIRSEL_TEST_REACTOR_MODE_V1=epoll` or `HIRSEL_TEST_REACTOR_MODE_V1=2`
 - `HIRSEL_TEST_REACTOR_REPORT_V1=.hirsel-test-<suffix>/report`
 
-Use a fresh, empty, owned 0700 directory under the test workspace. The same
+Use a fresh, empty, owned 0700 directory under the child's working directory. The same
 Landlock rules as the sweep reports apply. Darwin refuses this pair.
 Direct selects epoll before the guest starts and publishes the snapshot
 after the reactor thread joins. The report is exactly seven little-endian

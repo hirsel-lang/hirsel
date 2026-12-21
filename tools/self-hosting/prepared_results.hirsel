@@ -123,8 +123,22 @@ resource type ActiveTest {
     err: HostFile,
 }
 
+fn test_root(parent: Dir) -> Result[String, ExecError] waits {
+    loop {
+        let name = ".hirsel-test-\(sample_time())"
+        match std.dir.create_dir(parent, name) {
+            Ok(()) => return Ok(take name),
+            Error(Exists) => continue,
+            Error(_) => return Error(Other(5)),
+        }
+    }
+}
+
+const TEST_REPORT: String = ".hirsel-test-control/report"
+
 fn spawn_test(
     p: Prepared,
+    cwd: String,
     index: u64,
     name: String,
     argv: List[Bytes],
@@ -135,18 +149,22 @@ fn spawn_test(
     event(mut progress, id, "started")?
     let start_ns = sample_time()
     phase(mut progress, "worker_process", start_ns, None, Some(id))?
+    let mut args: List[Bytes] = [b"", b"", clone(string.as_bytes(cwd))]
+    for word in argv {
+        list.push(mut args, clone(word))
+    }
     let (take proc, take out, take err) = if seeded && list.len(p.images) > 1 {
-        issue_test(p.images[1], p.twin.0, p.twin.1, p.workspace, argv)?
+        issue_test(p.images[1], p.twin.0, p.twin.1, p.workspace, args)?
     } else if !list.is_empty(p.rights) {
-        issue_test_rights(p.images[0], p.workspace, argv, p.rights, [p.device, p.inode])?
+        issue_test_rights(p.images[0], p.workspace, args, p.rights, [p.device, p.inode])?
     } else if list.is_empty(p.fixtures) {
-        issue_test(p.images[0], p.device, p.inode, p.workspace, argv)?
+        issue_test(p.images[0], p.device, p.inode, p.workspace, args)?
     } else {
         let fx = view p.fixtures[0]
         issue_test_fixture(
             p.images[0],
             p.workspace,
-            argv,
+            args,
             fx.fd,
             [p.device, p.inode, fx.device, fx.inode],
         )?
@@ -286,6 +304,7 @@ fn replay_refusal(p: Prepared) -> Option[String] {
 
 fn launch_once(
     p: Prepared,
+    cwd: String,
     names: List[String],
     index: u64,
     seed: Option[u64],
@@ -297,14 +316,14 @@ fn launch_once(
     let (
         take proc,
         take slot,
-    ) = spawn_test(p, index, names[index], argv, seed != None, mut progress, id)?
+    ) = spawn_test(p, cwd, index, names[index], argv, seed != None, mut progress, id)?
     let mut child = take proc
     let status = exec.wait(mut child, Never)?
     finish_active(take slot, status, sample_time(), false, 0, mut progress, id)
 }
 
-// One sweep launch in a fresh private directory under the workspace, which
-// holds only the child's report and is removed after the child exits.
+// Every ordinal gets its own cwd. The launcher pins a private report
+// directory relative to that cwd before starting the child.
 fn sweep_run(
     p: Prepared,
     kind: test_controls.Sweep,
@@ -318,17 +337,19 @@ fn sweep_run(
     (evaluator.test_report.TestResult, Result[test_controls.Report, String]),
     ExecError,
 ] waits {
-    let mut name = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
-    string.push(mut name, ".hirsel-test-")
-    let dir = std.dir.create_temp(p.workspace, mut name) ?=> |_| Other(5)
-    let controls = test_controls.sweep_env(kind, "\(name)/report", ordinal)
-    let launched = launch_once(p, names, index, seed, controls, mut progress, id)
+    let cwd = test_root(p.workspace)?
+    if let Error(_) = std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") {
+        let _ = std.dir.remove_all(p.workspace, cwd)
+        return Error(Other(5))
+    }
+    let controls = test_controls.sweep_env(kind, TEST_REPORT, ordinal)
+    let launched = launch_once(p, cwd, names, index, seed, controls, mut progress, id)
     let mut data: Bytes = list.new()
-    let report = match std.file.read(dir, mut data, "report") {
+    let report = match std.file.read(p.workspace, mut data, "\(cwd)/\(TEST_REPORT)") {
         Ok(()) => test_controls.decode_report(kind, take data),
         Error(_) => Error("the test child published no --fail-each report"),
     }
-    std.dir.remove_all(p.workspace, name) ?=> |_| Other(5)
+    std.dir.remove_all(p.workspace, cwd) ?=> |_| Other(5)
     Ok((launched?, report))
 }
 
@@ -496,6 +517,7 @@ fn observed(
 
 fn dispatch_suite(
     p: Prepared,
+    root: String,
     opts: driver.TestOptions,
     mut progress: Progress,
     seed: Option[u64],
@@ -530,7 +552,6 @@ fn dispatch_suite(
     if option.is_some(opts.controls.reactor) {
         limit = 1
     }
-    let mut held: Option[(Dir, String)] = None
     let limit_ns: Option[u64] = match timeout_secs {
         Some(secs) => Some(
             if secs > 86400000u64 {
@@ -571,6 +592,8 @@ fn dispatch_suite(
                     continue
                 }
             }
+            let cwd = "\(root)/\(idx)"
+            std.dir.create_dir(p.workspace, cwd) ?=> |_| Other(5)
             let base = test_argv(p, names, idx, seed)?
             let mut controls = sim_controls(opts, seed)?
             if let Some(kind) = view opts.controls.reactor {
@@ -580,28 +603,14 @@ fn dispatch_suite(
                     let _ = list.set(mut slots, idx, Some(refused_row(names[idx], why)))
                     continue
                 }
-                let mut name = string.with_capacity(13 + host.TEMP_NAME_SPARE_BYTES)
-                string.push(mut name, ".hirsel-test-")
-                let dir = std.dir.create_temp(p.workspace, mut name) ?=> |_| Other(5)
-                controls = test_controls.reactor_env(kind, "\(name)/report")
-                held = Some((dir, take name))
+                std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
+                controls = test_controls.reactor_env(kind, TEST_REPORT)
             }
-            let argv = test_control_args(base, controls)
-            let spawned = match argv {
-                Ok(
-                    argv,
-                ) => spawn_test(p, idx, names[idx], argv, seed != None, mut progress, first + idx),
-                Error(why) => Error(why),
-            }
-            let (take proc, take item) = match spawned {
-                Ok(take pair) => take pair,
-                Error(why) => {
-                    if let Some((_, name)) = replace(mut held, None) {
-                        let _ = std.dir.remove_all(p.workspace, name)
-                    }
-                    return Error(why)
-                },
-            }
+            let argv = test_control_args(base, controls)?
+            let (
+                take proc,
+                take item,
+            ) = spawn_test(p, cwd, idx, names[idx], argv, seed != None, mut progress, first + idx)?
             list.push(mut procs, take proc)
             list.push(mut active, take item)
         }
@@ -667,7 +676,7 @@ fn dispatch_suite(
                 first + idx,
             )?
             observed(mut row, opts, mut progress)
-            reactor_check(p, opts, mut row, mut held, mut progress)?
+            finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row, mut progress)?
             let _ = list.set(mut slots, idx, Some(take row))
             if list.is_empty(procs) {
                 break
@@ -706,7 +715,7 @@ fn dispatch_suite(
                         first + idx,
                     )?
                     observed(mut row, opts, mut progress)
-                    reactor_check(p, opts, mut row, mut held, mut progress)?
+                    finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row, mut progress)?
                     let _ = list.set(mut slots, idx, Some(take row))
                 } else {
                     i += 1
@@ -723,27 +732,23 @@ fn dispatch_suite(
     Ok(Some(take rows))
 }
 
-// Read and remove a reactor launch's private directory once its child has exited. A child
-// failure stands; a pass without a valid report fails, and a valid report is its evidence.
-fn reactor_check(
-    p: Prepared,
+fn finish_test_dir(
+    workspace: Dir,
+    cwd: String,
     opts: driver.TestOptions,
     mut row: evaluator.test_report.TestResult,
-    mut held: Option[(Dir, String)],
     mut progress: Progress,
 ) -> Result[(), ExecError] waits {
     let Some(kind) = view opts.controls.reactor else {
+        std.dir.remove_all(workspace, cwd) ?=> |_| Other(5)
         return Ok(())
     }
-    let Some((dir, take name)) = replace(mut held, None) else {
-        return Error(Other(5))
-    }
     let mut data: Bytes = list.new()
-    let report = match std.file.read(dir, mut data, "report") {
+    let report = match std.file.read(workspace, mut data, "\(cwd)/\(TEST_REPORT)") {
         Ok(()) => Some(take data),
         Error(_) => None,
     }
-    std.dir.remove_all(p.workspace, name) ?=> |_| Other(5)
+    std.dir.remove_all(workspace, cwd) ?=> |_| Other(5)
     match test_controls.reactor_verdict(kind, evaluator.test_report.succeeded(row), report) {
         Ok(None) => {},
         Ok(Some(take evidence)) => {
@@ -1238,9 +1243,15 @@ fn run_suite_inner(
         }
         let dispatched = if let Some(kind) = view opts.controls.sweep {
             sweep_suite(p, opts, kind, mut progress, seed, names, watching, cancel)?
+        } else if list.is_empty(names) {
+            Some([])
         } else {
-            dispatch_suite(
+            // The outer directory also owns unfinished tests. On cancellation
+            // or an error dispatch drops and reaps all children before cleanup.
+            let root = test_root(p.workspace)?
+            let result = dispatch_suite(
                 p,
+                root,
                 opts,
                 mut progress,
                 seed,
@@ -1249,7 +1260,9 @@ fn run_suite_inner(
                 timeout_secs,
                 watching,
                 cancel,
-            )?
+            )
+            std.dir.remove_all(p.workspace, root) ?=> |_| Other(5)
+            result?
         }
         let Some(mut results) = take dispatched else {
             return Ok(None)
