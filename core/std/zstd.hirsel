@@ -503,7 +503,7 @@ fn read_fse(
 
 // Zig HuffmanTree.assignWeights: two interleaved FSE states. A state update
 // that crosses the bitstream end emits the other state's final symbol too.
-fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
+fn fse_weights(data: Bytes, mut weights: Weights) -> Result[(), ZstdError] noalloc {
     let mut c = Cursor(pos: 0)
     let mut decoding_table = empty_fse()
     read_fse(data, mut c, 256, 6, 3, mut decoding_table)?
@@ -511,7 +511,6 @@ fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
     let mut b = reverse(stream)?
     let mut state = backward(stream, mut b, decoding_table.log)?
     let mut other = backward(stream, mut b, decoding_table.log)?
-    let mut weights = empty_weights()
     while weights.len < 255 {
         let entry = decoding_table.entries[state]
         if entry & 255 > 11 {
@@ -525,7 +524,7 @@ fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
                 return Error(Corrupt())
             }
             weight_push(mut weights, last)
-            return Ok(weights)
+            return Ok(())
         }
         let next = (entry >> 55) | backward(stream, mut b, bits)?
         state = other
@@ -538,19 +537,19 @@ fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
 // Weight ordering puts the longest codes first; each fills 2^(weight-1)
 // contiguous lookup entries. Table entries carry the consumed code length.
 // The tree is built in place after every check, so a refusal leaves it unchanged.
-fn build_huffman(initial_weights: Weights, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
-    let mut weights = initial_weights
+fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
     let mut total: u64 = 0
     let mut i: u64 = 0
-    while i < weights.len {
+    let wlen = weights.len
+    while i < wlen {
         let w = weights.values[i]
         if w > 11 {
             return Error(Corrupt())
         }
         if w > 0 {
-            total += 1u64 << (w - 1)
+            total = int.wrapping_add(total, 1u64 << int.wrapping_sub(w, 1))
         }
-        i += 1
+        i = int.wrapping_add(i, 1)
     }
     if total == 0 || total >= 2048 {
         return Error(Corrupt())
@@ -562,10 +561,12 @@ fn build_huffman(initial_weights: Weights, mut tree: Huffman) -> Result[(), Zstd
     }
     weight_push(mut weights, log2(remainder) + 1)
     let mut count: Inline[u64, 12] = [0; 12]
+    let wlen2 = weights.len
     i = 0
-    while i < weights.len {
-        count[weights.values[i]] += 1
-        i += 1
+    while i < wlen2 {
+        let w = weights.values[i]
+        count[w] = int.wrapping_add(count[w], 1)
+        i = int.wrapping_add(i, 1)
     }
     if count[1] < 2 || count[1] % 2 != 0 {
         return Error(Corrupt())
@@ -577,24 +578,25 @@ fn build_huffman(initial_weights: Weights, mut tree: Huffman) -> Result[(), Zstd
     let mut at: u64 = 0
     while weight <= accuracy {
         next[weight] = at
-        at += count[weight] << (weight - 1)
-        weight += 1
+        at = int.wrapping_add(at, count[weight] << int.wrapping_sub(weight, 1))
+        weight = int.wrapping_add(weight, 1)
     }
+    let acc1 = int.wrapping_add(accuracy, 1)
     i = 0
-    while i < weights.len {
+    while i < wlen2 {
         let w = weights.values[i]
         if w > 0 {
-            let n = 1u64 << (w - 1)
+            let n = 1u64 << int.wrapping_sub(w, 1)
             let first = next[w]
-            let entry: u16 = int.narrow((i << 8) | (accuracy + 1 - w))
+            let entry: u16 = int.truncate((i << 8) | int.wrapping_sub(acc1, w))
             let mut j: u64 = 0
             while j < n {
-                tree.entries[first + j] = entry
-                j += 1
+                tree.entries[int.wrapping_add(first, j)] = entry
+                j = int.wrapping_add(j, 1)
             }
-            next[w] = first + n
+            next[w] = int.wrapping_add(first, n)
         }
-        i += 1
+        i = int.wrapping_add(i, 1)
     }
     tree.log = accuracy
     Ok(())
@@ -602,16 +604,16 @@ fn build_huffman(initial_weights: Weights, mut tree: Huffman) -> Result[(), Zstd
 
 fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
     let header = word(data, mut c, 1)?
+    let mut weights = empty_weights()
     if header < 128 {
         let start_compressed = section(data, mut c, header)?
         let compressed = list.slice(data, start_compressed, c.pos)
-        let weights = fse_weights(compressed)?
-        return build_huffman(weights, mut tree)
+        fse_weights(compressed, mut weights)?
+        return build_huffman(mut weights, mut tree)
     }
     let n = header - 127
     let start_bytes = section(data, mut c, (n + 1) / 2)?
     let chunk = list.slice(data, start_bytes, c.pos)
-    let mut weights = empty_weights()
     let mut i: u64 = 0
     while i < n {
         let byte: u64 = int.widen(chunk[i / 2])
@@ -623,26 +625,7 @@ fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), Zst
         weight_push(mut weights, w)
         i += 1
     }
-    build_huffman(weights, mut tree)
-}
-
-fn huffman_symbol(
-    data: Bytes,
-    tree: View[Huffman],
-    mut b: Reverse,
-) -> Result[u8, ZstdError] noalloc {
-    if b.valid < tree.log {
-        refill(data, mut b)
-    }
-    let entry: u64 = int.widen(tree.entries[b.buffer >> (64 - tree.log)])
-    let bits = entry & 15
-    if bits == 0 || bits > b.left {
-        return Error(Corrupt())
-    }
-    b.left -= bits
-    b.valid -= bits
-    b.buffer = b.buffer << bits
-    Ok(int.truncate(entry >> 8))
+    build_huffman(mut weights, mut tree)
 }
 
 // Decode out[lo..hi] in place; the caller sized out.
@@ -700,8 +683,19 @@ fn huffman_stream(
         reverse(data)?
     }
     while i < hi {
-        out[i] = huffman_symbol(data, tree, mut b)?
-        i += 1
+        if b.valid < log {
+            refill(data, mut b)
+        }
+        let entry: u64 = int.widen(tree.entries[(b.buffer >> shift) & 2047])
+        let bits = entry & 15
+        if bits == 0 || bits > b.left {
+            return Error(Corrupt())
+        }
+        b.left = int.wrapping_sub(b.left, bits)
+        b.valid = int.wrapping_sub(b.valid, bits)
+        b.buffer = b.buffer << bits
+        out[i] = int.truncate(entry >> 8)
+        i = int.wrapping_add(i, 1)
     }
     if b.left != 0 {
         return Error(Corrupt())
@@ -859,16 +853,94 @@ fn huffman_four(
     let mut b3 = b30
     let mut b4 = b40
     while k < last {
-        out[k] = huffman_symbol(s1, tree, mut b1)?
-        out[quarter + k] = huffman_symbol(s2, tree, mut b2)?
-        out[q2 + k] = huffman_symbol(s3, tree, mut b3)?
-        out[q3 + k] = huffman_symbol(s4, tree, mut b4)?
-        k += 1
+        if b1.valid < log {
+            refill(s1, mut b1)
+        }
+        let e1: u64 = int.widen(tree.entries[(b1.buffer >> shift) & 2047])
+        let n1b = e1 & 15
+        if n1b == 0 || n1b > b1.left {
+            return Error(Corrupt())
+        }
+        b1.left = int.wrapping_sub(b1.left, n1b)
+        b1.valid = int.wrapping_sub(b1.valid, n1b)
+        b1.buffer = b1.buffer << n1b
+        out[k] = int.truncate(e1 >> 8)
+        if b2.valid < log {
+            refill(s2, mut b2)
+        }
+        let e2: u64 = int.widen(tree.entries[(b2.buffer >> shift) & 2047])
+        let n2b = e2 & 15
+        if n2b == 0 || n2b > b2.left {
+            return Error(Corrupt())
+        }
+        b2.left = int.wrapping_sub(b2.left, n2b)
+        b2.valid = int.wrapping_sub(b2.valid, n2b)
+        b2.buffer = b2.buffer << n2b
+        out[int.wrapping_add(quarter, k)] = int.truncate(e2 >> 8)
+        if b3.valid < log {
+            refill(s3, mut b3)
+        }
+        let e3: u64 = int.widen(tree.entries[(b3.buffer >> shift) & 2047])
+        let n3b = e3 & 15
+        if n3b == 0 || n3b > b3.left {
+            return Error(Corrupt())
+        }
+        b3.left = int.wrapping_sub(b3.left, n3b)
+        b3.valid = int.wrapping_sub(b3.valid, n3b)
+        b3.buffer = b3.buffer << n3b
+        out[int.wrapping_add(q2, k)] = int.truncate(e3 >> 8)
+        if b4.valid < log {
+            refill(s4, mut b4)
+        }
+        let e4: u64 = int.widen(tree.entries[(b4.buffer >> shift) & 2047])
+        let n4b = e4 & 15
+        if n4b == 0 || n4b > b4.left {
+            return Error(Corrupt())
+        }
+        b4.left = int.wrapping_sub(b4.left, n4b)
+        b4.valid = int.wrapping_sub(b4.valid, n4b)
+        b4.buffer = b4.buffer << n4b
+        out[int.wrapping_add(q3, k)] = int.truncate(e4 >> 8)
+        k = int.wrapping_add(k, 1)
     }
-    for j in last .. quarter {
-        out[j] = huffman_symbol(s1, tree, mut b1)?
-        out[quarter + j] = huffman_symbol(s2, tree, mut b2)?
-        out[q2 + j] = huffman_symbol(s3, tree, mut b3)?
+    while k < quarter {
+        if b1.valid < log {
+            refill(s1, mut b1)
+        }
+        let e1: u64 = int.widen(tree.entries[(b1.buffer >> shift) & 2047])
+        let n1b = e1 & 15
+        if n1b == 0 || n1b > b1.left {
+            return Error(Corrupt())
+        }
+        b1.left = int.wrapping_sub(b1.left, n1b)
+        b1.valid = int.wrapping_sub(b1.valid, n1b)
+        b1.buffer = b1.buffer << n1b
+        out[k] = int.truncate(e1 >> 8)
+        if b2.valid < log {
+            refill(s2, mut b2)
+        }
+        let e2: u64 = int.widen(tree.entries[(b2.buffer >> shift) & 2047])
+        let n2b = e2 & 15
+        if n2b == 0 || n2b > b2.left {
+            return Error(Corrupt())
+        }
+        b2.left = int.wrapping_sub(b2.left, n2b)
+        b2.valid = int.wrapping_sub(b2.valid, n2b)
+        b2.buffer = b2.buffer << n2b
+        out[int.wrapping_add(quarter, k)] = int.truncate(e2 >> 8)
+        if b3.valid < log {
+            refill(s3, mut b3)
+        }
+        let e3: u64 = int.widen(tree.entries[(b3.buffer >> shift) & 2047])
+        let n3b = e3 & 15
+        if n3b == 0 || n3b > b3.left {
+            return Error(Corrupt())
+        }
+        b3.left = int.wrapping_sub(b3.left, n3b)
+        b3.valid = int.wrapping_sub(b3.valid, n3b)
+        b3.buffer = b3.buffer << n3b
+        out[int.wrapping_add(q2, k)] = int.truncate(e3 >> 8)
+        k = int.wrapping_add(k, 1)
     }
     if b1.left != 0 || b2.left != 0 || b3.left != 0 || b4.left != 0 {
         return Error(Corrupt())
@@ -1171,16 +1243,20 @@ fn buffered_stripe(mut state: Xxh64) -> () noalloc {
 }
 
 fn write_bytes_blocks(mut state: Xxh64, data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    if int.wrapping_sub(end, start) < 32 {
+        return start
+    }
     let mut v0 = state.lanes[0]
     let mut v1 = state.lanes[1]
     let mut v2 = state.lanes[2]
     let mut v3 = state.lanes[3]
     let mut at = start
-    while end - at >= 32 {
+    let limit = int.wrapping_sub(end, 32)
+    while at <= limit {
         let a: u64 = list.word_le(data, at)
-        let b: u64 = list.word_le(data, at + 8)
-        let c: u64 = list.word_le(data, at + 16)
-        let d: u64 = list.word_le(data, at + 24)
+        let b: u64 = list.word_le(data, int.wrapping_add(at, 8))
+        let c: u64 = list.word_le(data, int.wrapping_add(at, 16))
+        let d: u64 = list.word_le(data, int.wrapping_add(at, 24))
         let x0 = int.wrapping_add(v0, int.wrapping_mul(a, PRIME2))
         v0 = int.wrapping_mul((x0 << 31) | (x0 >> 33), PRIME1)
         let x1 = int.wrapping_add(v1, int.wrapping_mul(b, PRIME2))
@@ -1189,7 +1265,7 @@ fn write_bytes_blocks(mut state: Xxh64, data: Bytes, start: u64, end: u64) -> u6
         v2 = int.wrapping_mul((x2 << 31) | (x2 >> 33), PRIME1)
         let x3 = int.wrapping_add(v3, int.wrapping_mul(d, PRIME2))
         v3 = int.wrapping_mul((x3 << 31) | (x3 >> 33), PRIME1)
-        at += 32
+        at = int.wrapping_add(at, 32)
     }
     state.lanes = [v0, v1, v2, v3]
     at
