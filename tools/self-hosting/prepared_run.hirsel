@@ -803,9 +803,10 @@ fn control_store(
 fn control_words(
     intent: List[String],
     store: ControlStore,
+    recovery: Bytes,
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[List[String], PrepareError] waits {
-    let mut words: List[String] = ["fleet_control", clone(intent[0]), "", ""]
+    let mut words: List[String] = ["fleet_control", clone(intent[0]), "", hex_lower(recovery)]
     for (
         name,
         value,
@@ -851,10 +852,14 @@ fn control_issue(
     cwd: String,
     intent: List[String],
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
-) -> Result[(Proc, HostFile, HostFile, ControlStore), PrepareError] waits {
+) -> Result[
+    (Proc, HostFile, HostFile, ControlStore, secret_vault.FleetAuthority),
+    PrepareError,
+] waits {
     let (_, dev, ino) = readonly_dir(cwd) ?=> |_| Refused
     let store = control_store(intent[1] == "1", io)?
-    let argv = control_words(intent, store, io)?
+    let authority = secret_vault.fleet_authority(io) ?=> |_| Refused
+    let argv = control_words(intent, store, authority.recovery, io)?
     let (
         take file,
         specs,
@@ -871,7 +876,7 @@ fn control_issue(
     let mut bound = take ids
     list.push(mut bound, dev)
     list.push(mut bound, ino)
-    let Ok(take body) = secret_vault.fleet_rights(store.coordinates, io) else {
+    let Ok(take body) = secret_vault.fleet_rights(authority, store.coordinates, io) else {
         let _ = host.close(take file)
         return Error(Refused)
     }
@@ -885,7 +890,7 @@ fn control_issue(
     secret_crypto.zero_bytes(mut rights)
     let _ = host.close(take file)
     let (take child, take reader, take writer) = started ?=> prepare_exec
-    Ok((take child, take reader, take writer, take store))
+    Ok((take child, take reader, take writer, take store, take authority))
 }
 
 fn control_read(mut reader: HostFile, n: u64) -> Result[Bytes, PrepareError] waits {
@@ -947,15 +952,33 @@ fn control_utc(sample: Bytes) -> Bytes {
 fn control_serve(
     mut reader: HostFile,
     mut writer: HostFile,
+    cwd: String,
+    authority: secret_vault.FleetAuthority,
     io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
 ) -> Result[(), PrepareError] waits {
     host.write(mut writer, b"\x02\x00\x00\x00OK") ?=> |_| Refused
     loop {
-        let request = control_read(mut reader, 21)?
-        if list.is_empty(request) {
+        let header = control_read(mut reader, 4)?
+        if list.is_empty(header) {
             break
         }
-        if request != b"\x11\x00\x00\x00clock lower bound" {
+        if header == b"\x20\x00\x00\x00" {
+            let target = control_read(mut reader, 32)?
+            if list.len(target) != 32 {
+                return Error(Refused)
+            }
+            let mut answer: Bytes = []
+            match secret_vault.fleet_worker_envelope(cwd, authority, target, io) {
+                Ok(envelope) => {
+                    list.put_word_le(mut answer, int.narrow::[u64, u32](list.len(envelope)))
+                    list.append(mut answer, envelope)
+                },
+                Error(_) => list.put_word_le(mut answer, 0u32),
+            }
+            host.write(mut writer, answer) ?=> |_| Refused
+            continue
+        }
+        if header != b"\x11\x00\x00\x00" || control_read(mut reader, 17)? != b"clock lower bound" {
             return Error(Refused)
         }
         let sample = io(23, "", b"") ?=> |_| Refused
@@ -972,7 +995,7 @@ fn run_control(
 ) -> Result[u8, PrepareError] waits {
     let _ = io(1, "", string.as_bytes(cwd)) ?=> |_| Refused
     let Ok(
-        (take child, take input, take output, store),
+        (take child, take input, take output, store, authority),
     ) = control_issue(launcher, cwd, intent, io) else {
         let _ = io(5, "", b"")
         return Error(Refused)
@@ -983,7 +1006,7 @@ fn run_control(
     let pinned = control_pin(mut reader, store, io)
     let released = io(5, "", b"")
     let served = if let (Ok(()), Ok(_)) = (pinned, released) {
-        control_serve(mut reader, mut writer, io)
+        control_serve(mut reader, mut writer, cwd, authority, io)
     } else {
         Error(Refused)
     }
