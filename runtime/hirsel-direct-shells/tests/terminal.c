@@ -1,6 +1,12 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <string.h>
+#include <termios.h>
+#include <time.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -96,8 +102,117 @@ static uint8_t configured(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+extern Outcome hirsel_core_stdin_read_secret(Word, Word, const Word *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_secret_seal(Word, const Word *, const Word *, Word);
+extern Outcome hirsel_core_secret_jws_hmac_sign(Word, Word, const Word *, unsigned char *, Word, Word);
+extern void hirsel_core_secret_drop(Word, Word);
+static int master;
+static Word mac[] = {(Word)"mac", 3, 0};
+
+static Word deadline(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (Word)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+struct Line { const char *text; size_t len; };
+static void *type_line(void *arg) {
+    struct Line *line = arg;
+    struct termios modes;
+    Word until = deadline() + 3000000000;
+    do {
+        assert(!tcgetattr(slave, &modes));
+        if (!(modes.c_lflag & ECHO)) break;
+        assert(deadline() < until);
+        usleep(1000);
+    } while (1);
+    assert(!(modes.c_lflag & (ECHONL | ICANON | IEXTEN)) && (modes.c_lflag & ISIG));
+    assert(modes.c_cc[VMIN] == 1 && !modes.c_cc[VTIME]);
+    if (!line) {
+        assert(!raise(SIGHUP));
+        _exit(1);
+    }
+    assert(write(master, line->text, line->len) == (ssize_t)line->len);
+    return NULL;
+}
+
+static Word prompt(Word ctx, const char *text, size_t n, Word expected) {
+    struct termios before = {0}, after = {0};
+    assert(!tcgetattr(slave, &before) && (before.c_lflag & ECHO));
+    struct Line line = {text, n};
+    pthread_t writer;
+    if (text) assert(!pthread_create(&writer, NULL, type_line, &line));
+    Word until[] = {(Word)mac, 3, deadline() + (text ? 4000000000UL : 20000000UL)};
+    Outcome r = hirsel_core_host_io(ctx, 182, 7, (Word)until, 1, 0);
+    if (text) assert(!pthread_join(writer, NULL));
+    assert(!tcgetattr(slave, &after) && !memcmp(&before, &after, sizeof before));
+    assert(!r.status && !r.written && r.error == expected && !!r.value == !expected);
+    if (text && text[n-1] == '\n') {
+        char echo[64];
+        assert(read(master, echo, sizeof echo) == 2 && !memcmp(echo, "\r\n", 2));
+    }
+    return r.value;
+}
+
+static uint8_t hangup(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    pthread_t writer;
+    assert(!pthread_create(&writer, NULL, type_line, NULL));
+    hirsel_core_stdin_read_secret(ctx, 7, mac, 1, 3, deadline() + 4000000000UL, 0);
+    return 1;
+}
+
+static uint8_t prompt_cases(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word small[] = {(Word)"redact(1023)", 12, 0};
+    assert(hirsel_core_stdin_read_secret(ctx, 7, small, 0, 0, 0, 0).error == 0x100000009);
+    assert(hirsel_core_limit_enter(ctx, 1055).ptr);
+    Outcome full = hirsel_core_stdin_read_secret(ctx, 7, mac, 0, 0, 0, 0);
+    assert(full.error == 0x200000009 && full.value == 1056 && full.written == 1055);
+    hirsel_core_limit_exit(ctx);
+    const char policy[] = "tls_send(example.com,127.0.0.1)";
+    Word scoped[] = {(Word)policy, sizeof policy - 1, 0};
+    assert(hirsel_core_limit_enter(ctx, 1135).ptr);
+    full = hirsel_core_stdin_read_secret(ctx, 7, scoped, 0, 0, 0, 0);
+    assert(full.error == 0x200000009 && full.value == 1136 && full.written == 1135);
+    hirsel_core_limit_exit(ctx);
+    assert(write(channel[1], "q", 1) == 1);
+    assert(hirsel_core_stdin_read_secret(ctx, 7, mac, 0, 0, 0, 0).error == 1);
+    char b;
+    assert(read(0, &b, 1) == 1 && b == 'q');
+    assert(dup2(slave, 0) == 0);
+    prompt(ctx, NULL, 0, 6);
+    prompt(ctx, "\n", 1, 3);
+    prompt(ctx, "\004", 1, 5);
+    char long_line[1027];
+    memset(long_line, 'z', sizeof long_line);
+    long_line[1026] = '\n';
+    prompt(ctx, long_line, sizeof long_line, 4);
+    long_line[1024] = '\177';
+    Word h = prompt(ctx, long_line, sizeof long_line, 0);
+    hirsel_core_secret_drop(ctx, h);
+    const char expected[] = "0123456789abcdef0123456789abcdef";
+    const char edited[] = "kill\0250123456789abcdef0123456789abcdef\xc3\xa9\177\n";
+    assert(hirsel_core_limit_enter(ctx, 1056).ptr);
+    h = prompt(ctx, edited, sizeof edited - 1, 0);
+    assert(hirsel_core_stdin_read_secret(ctx, 7, mac, 0, 0, 0, 0).error == 0x200000009);
+    unsigned char a[64], bmac[64];
+    Word msg[] = {(Word)"test", 4, 0}, key[] = {(Word)expected, 32, 0};
+    assert(!hirsel_core_secret_jws_hmac_sign(ctx, h, msg, a, 0, 0).error);
+    hirsel_core_secret_drop(ctx, h);
+    assert(hirsel_core_stdin_read_secret(ctx, 7, mac, 1, 3, 0, 0).error == 6);
+    hirsel_core_limit_exit(ctx);
+    Outcome sealed = hirsel_core_secret_seal(ctx, key, mac, 0);
+    assert(!sealed.error && !hirsel_core_secret_jws_hmac_sign(ctx, sealed.value, msg, bmac, 0, 0).error);
+    assert(!memcmp(a, bmac, 32));
+    hirsel_core_secret_drop(ctx, sealed.value);
+    return 0;
+}
+
 int main(void) {
-    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    master = posix_openpt(O_RDWR | O_NOCTTY);
     assert(master >= 0 && !grantpt(master) && !unlockpt(master));
     slave = open(ptsname(master), O_RDWR | O_NOCTTY);
     assert(slave >= 0 && !pipe(channel));
@@ -108,6 +223,23 @@ int main(void) {
         [6] = (Word)channel[1] | ((Word)slave << 32), [7] = (Word)params, [8] = 2};
     assert(!hirsel_core_os_run_with_sources(streams, 0, 0, configured));
     assert(runs == 2);
+    int saved = dup(0);
+    assert(saved >= 0 && dup2(channel[0], 0) == 0);
+    Word grants[][2] = {{6, 0}, {2, 0}};
+    Word read_input[40] = {1048576, [5] = 68, [7] = (Word)grants, [8] = 2};
+    assert(!hirsel_core_os_run(read_input, 0, prompt_cases));
+    struct termios before = {0}, after = {0};
+    assert(!tcgetattr(slave, &before));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        assert(signal(SIGHUP, SIG_DFL) != SIG_ERR);
+        _exit(hirsel_core_os_run(read_input, 0, hangup));
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGHUP);
+    assert(!tcgetattr(slave, &after) && !memcmp(&before, &after, sizeof before));
+    assert(dup2(saved, 0) == 0 && !close(saved));
     close(channel[1]);
     char byte;
     assert(read(channel[0], &byte, 1) == 0);

@@ -42,18 +42,27 @@ operations. The request words below are 64 bits each.
 | --- | --- | --- | --- | --- |
 | 32 | Stdin (7) | 0 | address of the mutable Bytes header, Never | bytes appended |
 | 32 | Stdin (7) | 1 | address of `[Bytes header address, clock, absolute monotonic ns]` | bytes appended |
+| 182 | Stdin (7) | 0 | address of the policy Bytes header, Never | Secret handle |
+| 182 | Stdin (7) | 1 | address of `[policy header address, clock, absolute monotonic ns]` | Secret handle |
 | 248 | Clock | 0 | monotonic deadline in ns | 0 |
 | 249 | Cores | 0 | 0 | available count |
 | 249 | Cores | 1 | unsigned 32-bit count | new split handle |
 | 249 | split Cores | 2 | 0 | 0 |
 | 249 | Cores | 3 | address of `[tasks, budget, input, entry]` | task handle |
 
-Stdin reads return the count in both `value` and `written`. The reactor
+Op 32 reads return the count in both `value` and `written`. The reactor
 watches fd 0 for readiness without changing descriptor flags. Copies of
 Stdin serialize the final readiness check and read. On failure both counts
 are zero, `status=0`, and the buffer stays unchanged. The low byte of
 `error` is 1 for Aborted, 2 for TimedOut or 3 for Other with errno in the
 upper 32 bits.
+
+Op 182 returns an opaque handle only after restoring the terminal. The
+low byte of `error` is 1 NotTerminal, 2 Busy, 3 Empty, 4 TooLong, 5 Eof,
+6 TimedOut, 7 Aborted, 8 Other or 9 Policy. The high 32 bits carry errno
+for Other and 1 Invalid or 2 Capacity for Policy. Capacity returns the
+requested and available charges in `value` and `written`. The host charges
+the full 1024-byte line limit regardless of how many bytes the caller types.
 
 A cancelled op 248 wait returns `error=7` (Aborted) with `status=0` and leaves
 the request pending. Ordinary sleeps raise Cancelled. On capacity refusal,
@@ -415,6 +424,13 @@ pointers. TLS keys are borrowed Secret designations.
 | 247 | 5 | host.recv_datagram | buf*, until, clock, deadline | whole packet length | bytes appended |
 | 250 | 0 | places.hub_call | input*, timeout_ms, output* | Hub status | 0 |
 | 250 | 1 | places.child_call | birth*, start, input*, timeout_ms, output* | Hub status | 0 |
+| 250 | 2 | places.call | input*, output* | management reply tag | 0 |
+
+Mode 2 takes a Places handle, a borrowed request View and an empty reply
+Buffer. Manager requests carry the slot and the complete narrowing chain.
+Called Places use a numbered Hub request scoped to the caller birth.
+Denied calls return tag 4 locally. A broken stream returns 5, or 25 for a
+guarded management intent whose outcome is unknown.
 
 The global ELF function `hirsel_core_net_listen_with_io` marks op 245.
 Pass the Net in `handle` and an 8-byte-aligned pointer to ten writable

@@ -19,6 +19,7 @@ type LinkService {
     count: u64,
     last: u64,
     ends: u64,
+    management: LinkFlight,
     flights: Inline[u64, 32]
 }
 
@@ -293,7 +294,12 @@ fn link_step(service: u64) -> bool noalloc {
     } else {
         p.used = p.used + rc
         if p.used == 8 && need == 8 {
-            if p.length < 10 || p.length > 65546 {
+            let limit = if rt.load64(service + rt.offset_of(LinkService, management)) != 0 {
+                67108864
+            } else {
+                65546
+            }
+            if p.length == 0 || p.length > limit {
                 link_break(service)
             } else if p.length > 80 {
                 // A partially received answer belongs to the stream, even
@@ -307,12 +313,11 @@ fn link_step(service: u64) -> bool noalloc {
             let body = link_body(packet)
             let op = rt.load8(body)
             let valid = if op == 128 {
-                link_answer(service, packet, body, p.length)
+                p.length >= 10 && link_answer(service, packet, body, p.length)
+            } else if op == 129 {
+                p.length >= 20 && p.length <= 77 && link_offer(service, packet, body, p.length)
             } else {
-                op == 129
-                    && p.length >= 20
-                    && p.length <= 77
-                    && link_offer(service, packet, body, p.length)
+                management_answer(service, packet, body, p.length)
             }
             if !valid {
                 link_break(service)
@@ -341,14 +346,15 @@ fn link_wait(
         let expired = until != 0 && now(monotonic()) >= until
         link_lock(service)
         let mut progress = false
-        let call = row != 0 && rt.load64(row + rt.offset_of(LinkFlight, op)) != 12
+        let management = row == service + rt.offset_of(LinkService, management)
+        let call = !management && row != 0 && rt.load64(row + rt.offset_of(LinkFlight, op)) != 12
         if row != 0 && rt.load64(reply + 8) != 0 {
             pending = false
         } else if stop || expired {
             if row != 0 {
                 rt.store64(row + 8, 0)
                 // Keep the flight until its own late reply or a broken stream.
-                if stop && s.broken == 0 {
+                if stop && !management && s.broken == 0 {
                     rt.store64(row + rt.offset_of(LinkFlight, cancel), 1)
                     link_flush_cancels(service)
                 }
@@ -369,12 +375,15 @@ fn link_wait(
             s.first = (s.first + 1) & 7
             pending = false
         } else if s.broken != 0 {
+            let guarded = management && place_guarded(rt.load64(row + rt.offset_of(LinkFlight, op)))
             if row != 0 {
                 rt.zero(row, bytes[LinkFlight])
             }
             r = link_status(
                 if row == 0 {
                     3
+                } else if guarded {
+                    25
                 } else if call {
                     24
                 } else {
@@ -427,6 +436,7 @@ fn link_issue(
 ) -> Outcome noalloc {
     let s = rt.borrow_mut(LinkService, service)
     let op = rt.load8(data + 8)
+    let management = until == 0
     let mut row = 0
     let mut r = link_status(0)
     let mut sent = 0
@@ -437,10 +447,18 @@ fn link_issue(
         let mut time = now(monotonic())
         if stop {
             r = cancelled()
-        } else if time >= until {
+        } else if !management && time >= until {
             r = link_status(20)
         } else if s.broken != 0 {
             r = link_status(5)
+        } else if management && row == 0 {
+            let pending = service + rt.offset_of(LinkService, management)
+            if rt.load64(pending) != 0 {
+                let progress = link_step(service)
+            } else if s.writing == 0 {
+                row = pending
+                s.writing = 1
+            }
         } else if row == 0 && s.writing == 0 {
             let mut free = link_flight(service, 0)
             // Cancelled callers no longer drive reads. Drain an already
@@ -465,7 +483,7 @@ fn link_issue(
             }
         }
         if r.status == 0u8 && r.value == 0 && row != 0 {
-            if sent == 0 {
+            if !management && sent == 0 {
                 let offset = if op == 12 {
                     17
                 } else {
@@ -478,10 +496,23 @@ fn link_issue(
                 sent = sent + rc
             } else if !link_again(rc) {
                 link_break(service)
-                r = link_status(5)
+                r = link_status(
+                    if management && sent != 0 && place_guarded(op) {
+                        25
+                    } else {
+                        5
+                    },
+                )
             }
             if sent == n {
-                rt.store64(row, s.request)
+                rt.store64(
+                    row,
+                    if management {
+                        1
+                    } else {
+                        s.request
+                    },
+                )
                 rt.store64(row + 8, reply)
                 rt.store64(row + rt.offset_of(LinkFlight, op), op)
             }

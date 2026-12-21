@@ -1,0 +1,324 @@
+@private_kernel
+fn tty_set(buf: u64) -> u64 noalloc {
+    let mut rc = tty_modes(buf, true)
+    while rt.sys_errno(rc) == 4 {
+        rc = tty_modes(buf, true)
+    }
+    rc
+}
+
+@private_kernel
+fn tty_restore(saved: u64) -> u64 noalloc {
+    let mask = [1 << 21]
+    let old = rt.stack_alloc(8, 8)
+    let blocked = c.hirsel_core_host_rt_sigprocmask(0, rt.ptr(mask), old)
+    let rc = tty_set(saved)
+    if blocked == 0 {
+        let prior = c.hirsel_core_host_rt_sigprocmask(2, old, 0)
+    }
+    rc
+}
+
+// The process word and modes outlive all readers. A terminating handler
+// cannot take locks or restore over another foreground job's settings.
+@private_kernel
+fn tty_emergency() noalloc {
+    let p = rt.atomic_load64(rt.process_word(), Acquire)
+    if p != 0 && rt.atomic_load64(p + rt.offset_of(KernelState, tty_active), Acquire) != 0 {
+        let live = rt.stack_alloc(80, 8)
+        rt.zero(live, 80)
+        let quiet = p + rt.offset_of(KernelState, tty_quiet)
+        let mut ok = tty_modes(live, false) == 0
+        let mut i = 0
+        while ok && i < 80 {
+            let ignore = if tty_darwin() && i == 24 {
+                0x20800000
+            } else if !tty_darwin() && i == 12 {
+                0x5000
+            } else {
+                0
+            }
+            let changed = rt.load32(live + i) ^ rt.load32(quiet + i)
+            ok = (changed & ignore) == changed
+            i = i + 4
+        }
+        if ok {
+            let restored = tty_restore(p + rt.offset_of(KernelState, tty_saved))
+        }
+    }
+}
+
+@private_kernel
+fn tty_signal(sig: i32) noalloc {
+    tty_emergency()
+    let action = rt.stack_alloc(152, 8)
+    rt.zero(action, 152)
+    if c.sigaction(sig, action, 0) != 0i32 || c.raise(sig) != 0i32 {
+        stop(128 + rt.u64(sig))
+    }
+}
+
+// Share the relay lock. Never replace an embedding host's signal handler,
+// an ignored signal or an active Process relay.
+@private_kernel
+fn tty_handlers(install: bool, prior: u64) -> bool noalloc {
+    let mutex = kernel_state() + rt.offset_of(KernelState, stop_lock)
+    lock(mutex)
+    let action = rt.stack_alloc(152, 8)
+    let live = rt.stack_alloc(152, 8)
+    rt.zero(action, 152)
+    rt.store64(action, rt.ptr(tty_signal))
+    let mut ok = true
+    let mut i = 0
+    while i < 4 {
+        let sig = if i == 3 {
+            15i32
+        } else {
+            rt.i32(i + 1)
+        }
+        let row = prior + i * 160
+        if c.sigaction(sig, 0, live) != 0i32 {
+            ok = false
+        } else if install && rt.load64(live) == 0 {
+            if c.sigaction(sig, action, row + 8) == 0i32 {
+                rt.store64(row, 1)
+            } else {
+                ok = false
+            }
+        } else if !install && rt.load64(row) != 0 {
+            if rt.load64(live) == rt.ptr(tty_signal) {
+                if c.sigaction(sig, row + 8, 0) != 0i32 {
+                    ok = false
+                }
+            } else if rt.load64(live) == rt.ptr(receive_stop) && (i == 1 || i == 3) {
+                // A Process relay installed while the read was pending
+                // must restore the original disposition when it leaves.
+                let saved = if i == 1 {
+                    rt.offset_of(KernelState, prior_int)
+                } else {
+                    rt.offset_of(KernelState, prior_term)
+                }
+                let previous = kernel_state() + saved
+                if rt.load64(previous) == rt.ptr(tty_signal) {
+                    rt.copy(previous, row + 8, 152)
+                }
+            }
+        }
+        i = i + 1
+    }
+    unlock(mutex)
+    ok
+}
+
+@private_kernel
+fn prompt_due(ctx: u64, clock: u64, at: u64) -> u64 noalloc {
+    if hirsel_core_cancel_visible(ctx) != 0u8 {
+        7
+    } else if clock != 0
+        && ((clock != 3 && clock_withdrawn(clock)) || clock_read(ctx, clock, 11u8) >= at) {
+        6
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome noalloc {
+    let mac = tty_darwin()
+    let erase = rt.load8(
+        saved
+            + (
+                if mac {
+                    35
+                } else {
+                    19
+                }
+            ),
+    )
+    let kill = rt.load8(
+        saved
+            + (
+                if mac {
+                    37
+                } else {
+                    20
+                }
+            ),
+    )
+    let eof = rt.load8(
+        saved
+            + (
+                if mac {
+                    32
+                } else {
+                    21
+                }
+            ),
+    )
+    let off = if mac {
+        255
+    } else {
+        0
+    }
+    let buf = rt.stack_alloc(256, 8)
+    let mut n = 0
+    let mut lost = false
+    let mut done = false
+    let mut error = prompt_due(ctx, clock, at)
+    while !done && error == 0 {
+        let rc = hirsel_core_io_wait(ctx, 0, 1, clock, at, 0)
+        error = prompt_due(ctx, clock, at)
+        if error == 0 && rt.sys_errno(rc) == 0 && rc != 0 {
+            let count = c.hirsel_core_host_read(0, buf, 256)
+            if count > 256 {
+                let code = rt.sys_errno(count)
+                if code != 4 && code != 11 && code != 35 {
+                    error = (code << 32) | 8
+                }
+            } else {
+                done = count == 0
+                let mut i = 0
+                while !done && i < count {
+                    let b = rt.load8(buf + i)
+                    if b == 10 {
+                        done = true
+                        if n > 0 && rt.load8(data + n - 1) == 13 {
+                            n = n - 1
+                            rt.wipe(data + n, 1)
+                        }
+                        let newline = [10]
+                        let wrote = c.hirsel_core_host_write(0, rt.ptr(newline), 1)
+                        if n == 0 {
+                            error = 3
+                        }
+                    } else if b != off && b == eof {
+                        done = true
+                    } else if b != off && b == erase {
+                        let mut more = !lost
+                        let mut j = 0
+                        while more && n != 0 && j < 4 {
+                            n = n - 1
+                            more = (rt.load8(data + n) & 192) == 128
+                            rt.wipe(data + n, 1)
+                            j = j + 1
+                        }
+                    } else if b != off && b == kill {
+                        rt.wipe(data, n)
+                        n = 0
+                        lost = false
+                    } else if n < 1025 {
+                        rt.store8(data + n, b)
+                        n = n + 1
+                    } else {
+                        lost = true
+                    }
+                    i = i + 1
+                }
+            }
+            rt.wipe(buf, 256)
+        } else if error == 0 && rc != 0 && rt.sys_errno(rc) != 4 {
+            error = (rt.sys_errno(rc) << 32) | 8
+        }
+    }
+    if error == 0 {
+        if lost || n > 1024 {
+            error = 4
+        } else if n == 0 {
+            error = 5
+        }
+    }
+    Outcome(
+        value: if error == 0 {
+            n
+        } else {
+            0
+        },
+        error: error,
+        written: 0,
+        status: 0u8,
+        kind: 0u8,
+    )
+}
+
+@private_kernel
+fn prompt_terminal(ctx: u64, data: u64, clock: u64, at: u64) -> Outcome noalloc {
+    let p = kernel_state()
+    let saved = p + rt.offset_of(KernelState, tty_saved)
+    let quiet = p + rt.offset_of(KernelState, tty_quiet)
+    let active = p + rt.offset_of(KernelState, tty_active)
+    rt.zero(saved, 80)
+    let mut r = outcome(0, 0, 0u8)
+    r.error = 1
+    if tty_modes(saved, false) == 0 {
+        rt.copy(quiet, saved, 80)
+        if tty_darwin() {
+            rt.store64(quiet + 24, rt.load64(saved + 24) & 0xfffffffffffffae7)
+            rt.store16(quiet + 48, 1)
+        } else {
+            rt.store32(quiet + 12, rt.load32(saved + 12) & 0xffff7fb5)
+            rt.store16(quiet + 22, 256)
+        }
+        let prior = rt.stack_alloc(640, 8)
+        rt.zero(prior, 640)
+        if tty_handlers(true, prior) {
+            rt.atomic_store64(active, 1, Release)
+            let rc = tty_set(quiet)
+            if rc == 0 {
+                r = prompt_input(ctx, data, saved, clock, at)
+                let restored = tty_restore(saved)
+                if restored != 0 {
+                    r.value = 0
+                    r.error = (rt.sys_errno(restored) << 32) | 8
+                }
+            } else {
+                r.error = (rt.sys_errno(rc) << 32) | 8
+            }
+            rt.atomic_store64(active, 0, Release)
+        } else {
+            r.error = 0x500000008
+        }
+        if !tty_handlers(false, prior) {
+            r.value = 0
+            r.error = 0x500000008
+        }
+    }
+    r
+}
+
+@private_kernel
+pub fn hirsel_core_prompt_line(
+    ctx: u64,
+    data: u64,
+    clock: u64,
+    at: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let state = rt.borrow_mut(KernelState, kernel_state())
+    let mutex = kernel_state() + rt.offset_of(KernelState, stdin_lock)
+    let p = cell_of(ctx, clock)
+    let mut r = outcome(0, 0, 0u8)
+    r.error = 0x900000008
+    if test_sim(ctx) == 0
+        && (
+            clock == 0 || (clock == 3 && granted(ctx, clock)) || (p != 0 && rt.load64(p + 8) == 2)
+        ) {
+        r.error = prompt_due(ctx, clock, at)
+        if r.error == 0 {
+            lock(mutex)
+            let busy = state.prompting != 0 || state.stdin_readers != 0
+            if !busy {
+                state.prompting = 1
+            }
+            unlock(mutex)
+            if busy {
+                r.error = 2
+            } else {
+                r = prompt_terminal(ctx, data, clock, at)
+                lock(mutex)
+                state.prompting = 0
+                unlock(mutex)
+            }
+        }
+    }
+    r
+}

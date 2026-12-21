@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700
 #include <assert.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -8,6 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <termios.h>
+#include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -462,6 +464,36 @@ static uint8_t one_byte(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static Word uses[] = {(Word)"mac", 3, 0};
+
+static uint8_t read_secret(Word ctx, Word *result, Word *input) {
+    (void)input;
+    Outcome r = hirsel_core_host_io(ctx, 182, 7, (Word)uses, 0, 0);
+    assert(!r.status && !r.value && !r.written);
+    *result = r.error;
+    return 0;
+}
+
+static uint8_t cancel_secret(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    struct termios saved = {0}, quiet = {0}, restored = {0};
+    assert(!tcgetattr(0, &saved) && (saved.c_lflag & ECHO));
+    Word task = spawn(ctx, read_secret, 0);
+    assert(hirsel_core_direct_yield(ctx));
+    assert(!tcgetattr(0, &quiet) && !(quiet.c_lflag & ECHO));
+    assert(hirsel_core_host_io(ctx, 182, 7, (Word)uses, 0, 0).error == 2);
+    Word normal = spawn(ctx, one_byte, 3);
+    assert(write(feed, "private", 7) == 7);
+    assert(hirsel_core_direct_yield(ctx));
+    hirsel_core_cancel(ctx, task);
+    assert(completed(ctx, task) == 7);
+    assert(!tcgetattr(0, &restored) && !memcmp(&saved, &restored, sizeof saved));
+    assert(write(feed, "z\n", 2) == 2);
+    assert(completed(ctx, normal) == 'z');
+    return 0;
+}
+
 static uint8_t stdin_waits(Word ctx, Word cfg, Word out) {
     (void)out;
     assert(hirsel_core_entry_grant(cfg, 6, 0) == 7);
@@ -469,7 +501,10 @@ static uint8_t stdin_waits(Word ctx, Word cfg, Word out) {
         Word deadline = !i ? 0 : i == 1 ? UINT64_MAX : nanos(CLOCK_MONOTONIC) + 5000000;
         Word reader = spawn(ctx, read_input, deadline);
         assert(hirsel_core_direct_yield(ctx));
-        if (i < 2) assert(completed(ctx, spawn(ctx, interrupt_input, reader)) == 1);
+        if (i < 2) {
+            assert(hirsel_core_host_io(ctx, 182, 7, (Word)uses, 0, 0).error == 2);
+            assert(completed(ctx, spawn(ctx, interrupt_input, reader)) == 1);
+        }
         assert(completed(ctx, reader) == (i < 2 ? 1 : 2));
         if (i == 2) assert(nanos(CLOCK_MONOTONIC) >= deadline);
 
@@ -521,6 +556,12 @@ static void check_stdin(void) {
         if (i) assert(!hirsel_core_os_run_with_sources(input, 0, 0, stdin_waits));
         else assert(!hirsel_core_os_run(input, 0, stdin_waits));
     }
+    feed = posix_openpt(O_RDWR | O_NOCTTY);
+    assert(feed >= 0 && !grantpt(feed) && !unlockpt(feed));
+    int slave = open(ptsname(feed), O_RDWR | O_NOCTTY);
+    assert(slave >= 0 && dup2(slave, 0) == 0 && !close(slave));
+    assert(!hirsel_core_os_run(input, 0, cancel_secret));
+    assert(!close(feed));
     if (saved >= 0) assert(dup2(saved, 0) == 0 && !close(saved));
     else assert(!close(0));
 }

@@ -1,3 +1,7 @@
+extern fn hirsel_core_place_reach(listing: bool, p: u64, n: u64, dst: u64) -> u64 noalloc
+extern fn hirsel_core_place_request(ctx: u64, handle: u64, fd: u64, request: u64, n: u64, dst: u64, called: u64) -> u64 noalloc
+extern fn hirsel_core_place_reply(op: u64, body: u64, n: u64) -> bool noalloc
+extern fn hirsel_core_prompt_line(ctx: u64, data: u64, clock: u64, at: u64, site: u64) -> Outcome noalloc
 extern fn _exit(status: i32) noalloc
 extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
 extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64) -> u64 noalloc

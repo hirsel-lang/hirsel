@@ -1,3 +1,4 @@
+extern fn hirsel_core_host_rt_sigprocmask(how: u64, mask: u64, old: u64) -> u64 noalloc
 extern fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc
 extern fn hirsel_core_socket_drop(ctx: u64, key: u64) noalloc
 extern fn hirsel_core_tls_hello_drop(ctx: u64, handle: u64) noalloc
