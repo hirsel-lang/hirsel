@@ -1437,3 +1437,225 @@ fn pair_cases(h: Host, work: String, kit: String) -> Result[(), String] waits {
     }
     report(h, "23 isolated host pair and up invitation cases passed")
 }
+
+// A disposable root with no real manager, accounts, host units or system bus.
+// KIT is a staged CLI with host-units and a synthetic pinned runner profile.
+// MANAGER is tests/activation_manager.hirsel built with Dir(.), Stdin, Stdout.
+fn launcher_activation(b: Build, kit: String, manager: String) -> Result[(), String] waits {
+    let h = view b.host
+    let src = "\(b.runtime)/hirsel-launcher-shell"
+    let prefix = "\(b.out)/host/linux-x86_64"
+    compile_unit(
+        b,
+        "linux-x86_64",
+        get(h, "\(src)/tests/activation_slot.hirsel")?,
+        "activation-slot.o",
+    )?
+    run(
+        h,
+        src,
+        [
+            "gcc",
+            "-static",
+            "-DHARNESS",
+            "entry.S",
+            "-Wl,-z,noexecstack,--defsym,main=hirsel_core_activation_law", "\(b.work)/activation-slot.o", "\(prefix).o", "\(prefix).host.o", "\(prefix).hybrid.o", "\(prefix).runtime.a",
+            "-o", "\(b.work)/activation-slot",
+        ],
+    )?
+    let scratch = text(h, b.work, ["mktemp", "-d", "\(b.work)/activation.XXXXXX"])?
+    let answer = activation_cases(h, scratch, kit, manager)
+    run(h, b.work, ["rm", "-rf", "--", clone(scratch)])?
+    answer
+}
+
+fn activation_cases(
+    h: Host,
+    scratch: String,
+    kit: String,
+    manager: String,
+) -> Result[(), String] waits {
+    let units = "etc/systemd/system"
+    let record = "\(units)/record"
+    for role in ["host", "runner"] {
+        let runner = role == "runner"
+        let unit = if runner {
+            "hirsel-runner.service"
+        } else {
+            "hirsel.service"
+        }
+        for which in [
+            "authorized",
+            "unprivileged",
+            "denied",
+            "mismatch",
+            "bad-account",
+            "wrong-path",
+            "wrong-profile",
+            "foreign-unit",
+            "linked-unit",
+            "writable-manager",
+            "dead",
+        ] {
+            if !runner && which == "wrong-profile" {
+                continue
+            }
+            let label = "\(role)-\(which)"
+            let root = "\(scratch)/\(label)"
+            run(h, scratch, ["mkdir", "-m700", clone(label)])?
+            run(
+                h,
+                root,
+                [
+                    "mkdir",
+                    "-p",
+                    "-m700",
+                    "dev",
+                    "proc",
+                    "usr/bin",
+                    "lib",
+                    "lib64",
+                    "kit",
+                    "work",
+                    clone(record),
+                ],
+            )?
+            run(h, root, ["chmod", "755", "usr", "usr/bin", "etc", "etc/systemd", clone(units)])?
+            for name in ["getent", "systemctl", "systemd-sysusers"] {
+                run(h, root, ["install", "-m755", clone(manager), "usr/bin/\(name)"])?
+            }
+            let uid = if which == "unprivileged" {
+                "1000"
+            } else {
+                "0"
+            }
+            let mut cmd: List[
+                String,
+            ] = [
+                "bwrap",
+                "--unshare-all",
+                "--uid",
+                clone(uid),
+                "--gid",
+                clone(uid),
+                "--clearenv",
+                "--bind",
+                ".",
+                "/",
+                "--ro-bind",
+                clone(kit),
+                "/kit",
+                "--proc",
+                "/proc",
+                "--dev",
+                "/dev",
+                "--ro-bind",
+                "/lib",
+                "/lib",
+                "--ro-bind",
+                "/lib64",
+                "/lib64",
+            ]
+            let mut probe = clone(cmd)
+            extend(mut cmd, ["--chdir", "/work", "/kit/hirsel", "up"])
+            if runner {
+                extend(mut cmd, ["--role", "runner"])
+            } else if which != "authorized" {
+                extend(mut cmd, ["--ports", "8080"])
+            }
+            match which {
+                "denied"
+                    | "mismatch"
+                    | "bad-account"
+                    | "dead" => save(h, "\(root)/\(record)/\(which)", "")?,
+                "wrong-profile" => {
+                    save(
+                        h, "\(root)/work/profile",
+                        "runner_profile_v1.RunnerProfileV1(cpu_percent: 350)",
+                    )?
+                    extend(mut cmd, ["--runner-profile", "profile"])
+                },
+                "wrong-path" => extend(mut cmd, ["--units", "/work"]),
+                "foreign-unit" => save(h, "\(root)/\(units)/\(unit)", "foreign")?,
+                "linked-unit" => {
+                    save(h, "\(root)/work/foreign", "foreign")?
+                    run(h, root, ["ln", "-s", "/work/foreign", "\(units)/\(unit)"])?
+                },
+                "writable-manager" => run(h, root, ["chmod", "777", "usr/bin/systemctl"])?,
+                _ => (),
+            }
+            let snapshot: List[
+                String,
+            ] = ["find", "etc", "work", "-printf", "%p %y %m %i %s %T@ %l\n"]
+            let before = text(h, root, snapshot)?
+            if !runner && which == "authorized" {
+                extend(
+                    mut probe,
+                    [
+                        "--chdir",
+                        "/kit/toolchain",
+                        "/probe",
+                        "libexec/hirsel/host-units",
+                        "/etc/systemd/system",
+                    ],
+                )
+                run(h, root, ["install", "-m755", "\(scratch)/../activation-slot", "probe"])?
+                run(h, root, probe)?
+                verify(
+                    text(h, root, snapshot)? == before,
+                    "activation slot mutated a refused target",
+                )?
+            }
+            let result = invoke(h, root, cmd, b"")?
+            let reason = string.lossy_utf8(result.diagnostics)
+            verify(list.is_empty(result.data), "\(label) unexpected stdout")?
+            if which == "authorized" {
+                verify(result.code == 0 && reason == "", "\(label) \(result.code) \(reason)")?
+                let accounts = if runner {
+                    b"u hirsel-test - \"Hirsel test compiler\"\nu hirsel-build - \"Hirsel build compiler\"\nu hirsel-runner - \"Hirsel runner supervisor\"\n"
+                } else {
+                    b"u hirsel - \"Hirsel host\" /var/lib/hirsel\n"
+                }
+                verify(get(h, "\(root)/\(record)/accounts")? == accounts, "\(label) account rules")?
+                let exec = if runner {
+                    "ExecStart=/kit/hirsel host test-runner runner-profile.hdata"
+                } else {
+                    "ExecStart=/kit/hirsel host run --state /var/lib/hirsel --ports 80,443,443"
+                }
+                let body = string.lossy_utf8(get(h, "\(root)/\(units)/\(unit)")?)
+                verify(string.contains(body, exec), "\(label) image")?
+                verify(get(h, "\(root)/\(record)/start-\(unit)")? == b"yes", "\(label) activation")?
+                if !runner {
+                    for kind in ["http", "https", "quic"] {
+                        verify(
+                            get(h, "\(root)/\(record)/start-hirsel-\(kind).socket")?
+                                == b"yes", "missing \(kind) socket",
+                        )?
+                    }
+                }
+                let repeated = invoke(h, root, cmd, b"")?
+                verify(
+                    repeated.code == 0
+                        && list.is_empty(repeated.diagnostics), "\(label) unchanged installation",
+                )?
+            } else {
+                verify(
+                    result.code == 75
+                        && string.contains(
+                            reason,
+                            "unavailable",
+                        ), "\(label) \(result.code) \(reason)",
+                )?
+                if which == "dead" {
+                    verify(
+                        get(h, "\(root)/\(record)/start-\(unit)")?
+                            == b"yes", "\(label) failed before readiness",
+                    )?
+                } else {
+                    verify(text(h, root, snapshot)? == before, "\(label) unexpected mutation")?
+                }
+            }
+        }
+    }
+    report(h, "23 isolated systemd and account cases plus 6 activation slot checks passed")
+}

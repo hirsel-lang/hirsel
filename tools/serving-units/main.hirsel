@@ -108,15 +108,20 @@ fn plan(cli: String, state: String, raw: String, fleet: String) -> Result[List[U
     Ok(take files)
 }
 
-fn install(d: Dir, files: List[UnitFile]) -> Result[(), String] waits {
+fn changes(d: Dir, files: List[UnitFile]) -> Result[List[u64], String] waits {
     let mut changes: List[u64] = []
     for i in 0u64 .. list.len(files) {
         let row = view files[i]
         let mut old = ""
+        let mark = if row.name == "hirsel-runner-profile.hdata" {
+            "// Managed by hirsel up\n"
+        } else {
+            MARK
+        }
         match std.file.read_string_bounded(d, mut old, row.name, 65536) {
             Error(ReadError(Io(NotFound))) => {},
             Error(_) => return Error("cannot check \(row.name)"),
-            Ok(()) => if !string.starts_with(old, MARK) {
+            Ok(()) => if !string.starts_with(old, mark) {
                 return Error("unmanaged \(row.name)")
             },
         }
@@ -124,7 +129,11 @@ fn install(d: Dir, files: List[UnitFile]) -> Result[(), String] waits {
             list.push(mut changes, i)
         }
     }
-    for i in changes {
+    Ok(take changes)
+}
+
+fn install(d: Dir, files: List[UnitFile]) -> Result[(), String] waits {
+    for i in changes(d, files)? {
         let row = view files[i]
         if row.body == "" {
             host.remove(d, row.name) ?=> |_| "cannot retire \(row.name)"
@@ -137,28 +146,72 @@ fn install(d: Dir, files: List[UnitFile]) -> Result[(), String] waits {
     Ok(())
 }
 
+// No service manager or account authority is available to this renderer.
+// The caller verifies the exact profile against the installed executor pin.
+fn runner_plan(cli: String, data: String) -> Result[List[UnitFile], String] {
+    if !path_ok(cli)
+        || !string.starts_with(data, "runner_profile_v1.RunnerProfileV1(")
+        || string.byte_len(data) > 32768 {
+        return Error("invalid runner image or profile")
+    }
+    let body = "\(MARK)[Unit]\nDescription=Hirsel runner supervisor\nAfter=network.target\n[Service]\nType=exec\nUser=hirsel-runner\nGroup=hirsel-runner\nNoNewPrivileges=yes\nCapabilityBoundingSet=\nUMask=0077\nStateDirectory=hirsel-runner\nRuntimeDirectory=hirsel-runner\nCacheDirectory=hirsel-runner\nLoadCredential=tls.pem:/etc/hirsel-runner/tls.pem\nLoadCredential=tls.key:/etc/hirsel-runner/tls.key\nLoadCredential=tokens:/etc/hirsel-runner/tokens\nLoadCredential=runner-profile.hdata:/etc/systemd/system/hirsel-runner-profile.hdata\nWorkingDirectory=%d\nExecStart=\(cli) host test-runner runner-profile.hdata\nRestart=on-failure\n[Install]\nWantedBy=multi-user.target\n"
+    Ok([
+        UnitFile(name: "hirsel-runner-profile.hdata", body: "// Managed by hirsel up\n\(data)\n"),
+        UnitFile(name: "hirsel-runner.service", body: take body),
+    ])
+}
+
+fn render(d: Dir, argv: Args) -> Result[bool, String] waits {
+    let check = args.get(argv, 0) == Some("--check")
+    let at = if check || args.get(argv, 0) == Some("--apply") {
+        1u64
+    } else {
+        0u64
+    }
+    let n = args.len(argv)
+    if n < at + 3 || n > at + 4 {
+        return Error("host-units CLI STATE PORTS [FLEET_LISTEN]")
+    }
+    let cli = option.unwrap(args.get(argv, at))
+    let state = option.unwrap(args.get(argv, at + 1))
+    let value = option.unwrap(args.get(argv, at + 2))
+    let runner = at == 1 && state == "runner" && n == 4
+    let files = if runner {
+        runner_plan(cli, value)?
+    } else {
+        plan(
+            cli,
+            state,
+            value,
+            if let Some(extra) = args.get(argv, at + 3) {
+                clone(extra)
+            } else {
+                ""
+            },
+        )?
+    }
+    let other = if runner {
+        "hirsel.service"
+    } else {
+        "hirsel-runner.service"
+    }
+    let Error(NotFound) = host.stat(d, other) else {
+        return Error("conflicting host or runner installation")
+    }
+    if check {
+        return Ok(!list.is_empty(changes(d, files)?))
+    }
+    install(d, files)?
+    Ok(false)
+}
+
 pub fn main(d: Dir, argv: Args, err: Stderr) -> Result[(), Exit] waits {
-    if args.len(argv) < 3 || args.len(argv) > 4 {
-        let _ = stderr.write_line(err, "host-units CLI STATE PORTS [FLEET_LISTEN]")
-        return Error(Exit(status: 64))
-    }
-    let result = plan(
-        option.unwrap(args.get(argv, 0)),
-        option.unwrap(args.get(argv, 1)),
-        option.unwrap(args.get(argv, 2)),
-        if let Some(value) = args.get(argv, 3) {
-            clone(value)
-        } else {
-            ""
+    match render(d, argv) {
+        Ok(false) => Ok(()),
+        Ok(true) => Error(Exit(status: 3)),
+        Error(why) => {
+            let _ = stderr.write_line(err, why)
+            Error(Exit(status: 74))
         },
-    )
-    let outcome = match result {
-        Ok(files) => install(d, files),
-        Error(why) => Error(clone(why)),
     }
-    if let Error(why) = outcome {
-        let _ = stderr.write_line(err, why)
-        return Error(Exit(status: 74))
-    }
-    Ok(())
 }

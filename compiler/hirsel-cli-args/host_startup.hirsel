@@ -478,3 +478,303 @@ pub fn launch_with_link(
         Ok(status) => render.Output(status, out: "", err: ""),
     }
 }
+
+// Authority for installation is distinct from rendering and host-run.
+// Subjects are indices into the same closed unit/account sets as slot 16.
+pub type ActivationStep =
+    PreviewUnits(bool)
+    | PublishUnits(bool)
+    | Account(u64)
+    | PrimaryGroup(u64)
+    | Provision(bool)
+    | InspectUnit(u64)
+    | ReloadUnits
+    | EnableUnit(u64)
+    | StartUnit(u64)
+    | RestartUnit(u64)
+    | ConfirmMain(u64, u64)
+
+pub fn activation_words(step: ActivationStep) -> (u64, u64, u64) {
+    match step {
+        PreviewUnits(runner) => (
+            0,
+            if runner {
+                1
+            } else {
+                0
+            },
+            0,
+        ),
+        PublishUnits(runner) => (
+            1,
+            if runner {
+                1
+            } else {
+                0
+            },
+            0,
+        ),
+        Account(n) => (2, n, 0),
+        Provision(runner) => (
+            3,
+            if runner {
+                1
+            } else {
+                0
+            },
+            0,
+        ),
+        InspectUnit(n) => (4, n, 0),
+        ReloadUnits => (5, 0, 0),
+        EnableUnit(n) => (6, n, 0),
+        StartUnit(n) => (7, n, 0),
+        RestartUnit(n) => (8, n, 0),
+        ConfirmMain(n, pid) => (9, n, pid),
+        PrimaryGroup(n) => (10, n, 0),
+    }
+}
+
+fn account_fields(row: String) -> List[String] {
+    let mut at = 0u64
+    let mut fields: List[String] = []
+    while let Some((part, next)) = string.next_split(std.string.trim(row), at, ":") {
+        list.push(mut fields, clone(part))
+        at = next
+    }
+    take fields
+}
+
+fn service_accounts(
+    runner: bool,
+    call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
+) -> Result[bool, String] waits {
+    let names = ["hirsel", "hirsel-runner", "hirsel-test", "hirsel-build"]
+    let mut missing = false
+    let mut users: List[u64] = []
+    let mut groups: List[u64] = []
+    let first = if runner {
+        1u64
+    } else {
+        0u64
+    }
+    let end = if runner {
+        4u64
+    } else {
+        1u64
+    }
+    let denied = "unexpected service account identity"
+    for i in first .. end {
+        let (status, record) = call(Account(i))?
+        let (group_status, group) = call(PrimaryGroup(i))?
+        if status == 2 && group_status == 2 && record == "" && group == "" {
+            missing = true
+            continue
+        }
+        let fields = account_fields(record)
+        let g = account_fields(group)
+        if status != 0
+            || group_status != 0
+            || list.len(fields) != 7
+            || list.len(g) != 4
+            || fields[0] != names[i]
+            || g[0] != names[i]
+            || g[2] != fields[3]
+            || g[3] != ""
+            || (
+                fields[6] != "/usr/sbin/nologin"
+                    && fields[6] != "/sbin/nologin"
+                    && fields[6] != "/bin/false"
+            ) {
+            return Error(denied)
+        }
+        let uid: u64 = int.parse(fields[2]) ?=> |_| denied
+        let gid: u64 = int.parse(fields[3]) ?=> |_| denied
+        if uid == 0
+            || gid == 0
+            || uid >= 1000
+            || gid >= 1000
+            || list.contains(users, uid)
+            || list.contains(groups, gid) {
+            return Error(denied)
+        }
+        list.push(mut users, uid)
+        list.push(mut groups, gid)
+    }
+    Ok(missing)
+}
+
+fn service_state(
+    subject: u64,
+    status: u8,
+    body: String,
+    allow_absent: bool,
+) -> Result[(bool, u64), String] {
+    let units = [
+        "hirsel.service",
+        "hirsel-runner.service",
+        "hirsel-http.socket",
+        "hirsel-https.socket",
+        "hirsel-quic.socket",
+        "hirsel-fleet-control.service",
+    ]
+    let mut at = 0u64
+    let mut props: Map[String, String] = map.new()
+    let denied = "systemd unit identity or state mismatch"
+    while let Some((line, next)) = string.next_line(body, at) {
+        at = next
+        let Some((key, value)) = string.split_once(line, "=") else {
+            return Error(denied)
+        }
+        if map.contains(props, key) {
+            return Error(denied)
+        }
+        map.insert(mut props, clone(key), clone(value))
+    }
+    let load = value(props, "LoadState", "")
+    let state = value(props, "ActiveState", "")
+    let path = value(props, "FragmentPath", "")
+    if value(props, "DropInPaths", "") != "" {
+        return Error(denied)
+    }
+    let pid: u64 = int.parse(value(props, "MainPID", "0")) ?=> |_| denied
+    if allow_absent
+        && (status == 0 || status == 4)
+        && load == "not-found"
+        && path == ""
+        && state == "inactive"
+        && pid == 0 {
+        return Ok((false, 0))
+    }
+    if status != 0
+        || load != "loaded"
+        || path != "/etc/systemd/system/\(units[subject])"
+        || (state != "active" && state != "inactive" && state != "failed") {
+        return Error(denied)
+    }
+    Ok((state == "active", pid))
+}
+
+fn activate_units(
+    runner: bool,
+    subjects: List[u64],
+    call: scoped fn(ActivationStep) -> Result[(u8, String), String] waits,
+) -> Result[(), String] waits {
+    let (preview, _) = call(PreviewUnits(runner))?
+    if preview != 0 && preview != 3 {
+        return Error("unit preflight refused")
+    }
+    let changed = preview == 3
+    let mut active: List[u64] = []
+    for n in subjects {
+        let (code, body) = call(InspectUnit(n))?
+        let (running, _) = service_state(n, code, body, true)?
+        if running {
+            if runner && changed {
+                return Error("RunnerBusy: stop the active supervisor before changing the profile")
+            }
+            list.push(mut active, n)
+        }
+    }
+    if service_accounts(runner, call)? {
+        if !list.is_empty(active)
+            || call(Provision(runner))?.0 != 0
+            || service_accounts(runner, call)? {
+            return Error("service identities unavailable")
+        }
+    }
+    if changed && call(PublishUnits(runner))?.0 != 0 {
+        return Error("cannot install managed unit files")
+    }
+    if changed && call(ReloadUnits)?.0 != 0 {
+        return Error("systemd reload failed")
+    }
+    for n in subjects {
+        let (code, body) = call(InspectUnit(n))?
+        let (running, _) = service_state(n, code, body, false)?
+        if call(EnableUnit(n))?.0 != 0 {
+            return Error("systemd enable failed")
+        }
+        if changed || !running {
+            let start = if running {
+                RestartUnit(n)
+            } else {
+                StartUnit(n)
+            }
+            if call(start)?.0 != 0 {
+                return Error("systemd activation failed")
+            }
+        }
+    }
+    // systemctl start waits for ExecStartPost. Require the active service
+    // and the same live MainPID on a second lookup after opening its pidfd.
+    let main = if runner {
+        1u64
+    } else {
+        0u64
+    }
+    let (status, body) = call(InspectUnit(main))?
+    let (running, pid) = service_state(main, status, body, false)?
+    if running && pid > 1 && pid <= 2147483647 {
+        let (again, now) = call(ConfirmMain(main, pid))?
+        if service_state(main, again, now, false)? == (true, pid) {
+            return Ok(())
+        }
+    }
+    Error("systemd did not confirm a live main process")
+}
+
+pub fn activate_install(
+    install: Installation,
+    cli: String,
+    profile: Option[String],
+    issue: scoped fn(ActivationStep, List[String]) -> Result[(u8, String), String] waits,
+) -> Result[(), String] waits {
+    if install.units != "/etc/systemd/system" {
+        return Error("activation requires /etc/systemd/system")
+    }
+    install_dir(cli, "CLI")?
+    let mut subjects: List[u64] = []
+    let (runner, args) = match install.role {
+        Runner(_) => {
+            let Some(data) = profile else {
+                return Error("runner requires a pinned executor and matching profile")
+            }
+            list.push(mut subjects, 1)
+            let words: List[String] = [clone(cli), "runner", clone(data)]
+            (true, take words)
+        },
+        Serving(host, listen, None, None) => {
+            if option.is_some(listen) {
+                list.push(mut subjects, 5)
+            }
+            for i in 0u64 .. list.len(host.ports) {
+                list.push(mut subjects, 2 + i)
+            }
+            list.push(mut subjects, 0)
+            let units = host_units(install, cli)?
+            (false, clone(units.arguments))
+        },
+        _ => return Error("activation requires an independent installation"),
+    }
+    activate_units(
+        runner,
+        subjects,
+        scoped fn(step: ActivationStep) -> Result[(u8, String), String] waits {
+            match step {
+                PreviewUnits(_) | PublishUnits(_) => issue(step, args),
+                _ => issue(step, [clone(cli)]),
+            }
+        },
+    )
+}
+
+pub fn independent_install(install: Installation) -> bool {
+    match install.role {
+        Runner(_) | Serving(_, _, None, None) => true,
+        _ => false,
+    }
+}
+
+pub fn install_refused(plan: Plan, why: String) -> render.Output {
+    unavailable(plan.name, false, why)
+}
