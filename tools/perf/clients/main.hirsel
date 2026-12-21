@@ -1,0 +1,397 @@
+// clients-qualify: offers each suites/clients cell's requests at their intended times and
+// verifies the evidence. One pinned static shell per session starts the clients, so a Direct
+// Exec start (which hashes its image) is paid once per session, never inside a timed window.
+// The shell's PATH is an empty directory: no client can find git or any other VCS.
+//
+// Build in this directory, then run from it with the work directory as the only Dir grant:
+//   mkdir -p -m 0700 /tmp/hirsel-perf-clients/nopath
+//   git -C REPO archive HEAD tools/perf/clients/fixture | tar -x --strip-components=4 \
+//       -C /tmp/hirsel-perf-clients --one-top-level=plain
+//   hirsel build . --release --entry local/perf_clients@1/main/main --grant Args --grant Stdout \
+//       --grant Tasks --grant Clock --grant 'Exec=clients.policy sh' --dir /tmp/hirsel-perf-clients \
+//       -o clients-qualify
+//   ./clients-qualify '--hirsel-exec=clients.policy sh' HIRSEL CACHE_DIR LINKED_FIXTURE [PREFIX]
+// LINKED_FIXTURE is tools/perf/clients/fixture inside a linked checkout. Evidence and
+// summary.txt land in out/ below the work directory.
+
+const SH: String = "sh"
+
+const READ_MAX: u64 = 1048576
+
+const TEST: String = "local/perf_clients_fixture@1/small/fold_three"
+
+const TIME: String = "/usr/bin/time -f '%e %U %S %F %R %M %c %w'"
+
+type Reader: send {
+    pipe: ReadHalf,
+    clock: Clock
+}
+
+fn lines(take r: Reader) -> List[(String, u64)] waits {
+    let Reader(pipe: take half, clock) = take r
+    let mut pipe = take half
+    let mut buf: Bytes = list.new()
+    let mut out: List[(String, u64)] = list.new()
+    loop {
+        list.reserve(mut buf, 4096)
+        let got = match host.recv_bounded(mut pipe, mut buf, 4096, Never) {
+            Ok(n) => n,
+            Error(_) => 0u64,
+        }
+        let now = host.mono_ns(clock)
+        let mut start = 0u64
+        for i in 0u64 .. list.len(buf) {
+            if buf[i] == 10u8 {
+                let line = match string.from_utf8(clone(list.slice(buf, start, i))) {
+                    Ok(t) => t,
+                    Error(_) => string.new(),
+                }
+                list.push(mut out, (line, now))
+                start = i + 1u64
+            }
+        }
+        buf = clone(list.slice(buf, start, list.len(buf)))
+        if got == 0u64 {
+            return take out
+        }
+    }
+}
+
+type Run {
+    tasks: Tasks,
+    x: Exec,
+    clock: Clock,
+    work: Dir,
+    hirsel: String,
+    cache: String,
+    linked: String
+}
+
+/// One shell session: each line is written at t0 plus its offset; the answers carry their
+/// receipt times. Returns t0, the write times and the answers.
+fn session(
+    r: Run,
+    script: List[(u64, String)],
+) -> Result[(u64, List[u64], List[(String, u64)]), String] waits {
+    let l = Launch(
+        program: string.from(SH),
+        args: list.new(),
+        env: list.new(),
+        dir: string.from("work"),
+        path: string.new(),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), _),
+    ) = std.process.spawn(r.x, l) else {
+        return Error(string.from("could not start the shell"))
+    }
+    let mut p = take child
+    let mut w = take input
+    let reader = task.spawn(
+        r.tasks,
+        bytes 4194304,
+        Reader(pipe: take output, clock: r.clock),
+        lines,
+    )
+    let t0 = host.mono_ns(r.clock) + 20000000u64
+    let mut sent: List[u64] = list.new()
+    for (offset, text) in script {
+        host.sleep_until(r.clock, t0 + offset)
+        list.push(mut sent, host.mono_ns(r.clock))
+        if let Error(_) = std.net.send_all(mut w, string.into_bytes(clone(text)), b"", Never) {
+            return Error(string.from("the shell stopped reading"))
+        }
+    }
+    if let Error(_) = std.net.send_all(mut w, b"wait\nexit 0\n", b"", Never) {
+        return Error(string.from("the shell stopped reading"))
+    }
+    drop(take w)
+    let got = match task.join(take reader) {
+        Ok(g) => g,
+        Error(_) => return Error(string.from("the reader failed")),
+    }
+    match std.process.wait(mut p, Never) {
+        Ok(Exited(0)) => Ok((t0, sent, got)),
+        _ => Error(string.from("the shell did not exit cleanly")),
+    }
+}
+
+fn slug(id: String) -> String {
+    let mut out = string.new()
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(id, at, "/") {
+        if !string.is_empty(out) {
+            string.push(mut out, "-")
+        }
+        string.push(mut out, part)
+        at = next
+    }
+    out
+}
+
+fn dir_of(r: Run, c: suites.clients.Cell, i: u64) -> String {
+    if c.kind == "linked" {
+        clone(r.linked)
+    } else if c.cache == "cold" {
+        "$W/cold/c\(c.width)"
+    } else if c.cache == "edit" {
+        "$W/edit/c\(c.width)/\(i)"
+    } else if c.kind == "plain" {
+        string.from("$W/plain")
+    } else {
+        string.from("$W")
+    }
+}
+
+fn command(r: Run, c: suites.clients.Cell, fresh: bool) -> String {
+    let env = "HIRSEL_CACHE_DIR='\(r.cache)' HIRSEL_MAX_JOBS=2"
+    if c.cmd == "check" {
+        "\(env) \(TIME) -o \"$T\" '\(r.hirsel)' check . --json"
+    } else if c.cmd == "test" {
+        let rerun = if fresh {
+            " --rerun"
+        } else {
+            ""
+        }
+        "\(env) \(TIME) -o \"$T\" '\(r.hirsel)' test . --all --exact \(TEST) --json\(rerun)"
+    } else {
+        "\(TIME) -o \"$T\" /bin/true"
+    }
+}
+
+fn client_line(r: Run, c: suites.clients.Cell, s: String, i: u64) -> String {
+    let d = dir_of(r, c, i)
+    let run = command(r, c, c.cache == "fresh")
+    "( T=\"$W/out/\(s)/\(i).time\"; cd \"\(d)\" && \(run) > \"$W/out/\(s)/\(i).json\" 2> \"$W/out/\(s)/\(i).err\"; echo \"\(i) $?\" ) &\n"
+}
+
+fn probe_line(d: String) -> String {
+    "d=\"\(d)\"; v=no; while :; do for m in .git .hg .jj .svn; do [ -e \"$d/$m\" ] && v=yes; done; [ \"$d\" = / ] && break; d=${d%/*}; [ -z \"$d\" ] && d=/; done; echo \"vcs $v\"; command -v git >/dev/null 2>&1 && echo 'git yes' || echo 'git no'\n"
+}
+
+fn salted(n: u64) -> String {
+    "pub const SALT: u64 = \(1000000000000000000u64 + n % 8000000000000000000u64)u64\n\npub fn mix(x: u64) -> u64 {\n    let y = (x ^ SALT) ^ ((x ^ SALT) << 13)\n    let z = y ^ (y >> 7)\n    z ^ (z << 17)\n}\n"
+}
+
+fn write(d: Dir, path: String, text: String) -> Result[(), String] waits {
+    match std.file.write(d, path, string.into_bytes(clone(text))) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("cannot write \(path)"),
+    }
+}
+
+fn read(d: Dir, path: String) -> String waits {
+    let mut out = string.new()
+    match std.file.read_string_bounded(d, mut out, path, READ_MAX) {
+        Ok(()) => take out,
+        Error(_) => string.new(),
+    }
+}
+
+/// Copies the plain fixture for cold and edit cells and gives each key its own salt.
+fn stage(r: Run, c: suites.clients.Cell) -> Result[(), String] waits {
+    if c.cache != "cold" && c.cache != "edit" {
+        return Ok(())
+    }
+    let mut script: List[(u64, String)] = [(0u64, string.from("W=$PWD\n"))]
+    let copies = if c.cache == "cold" {
+        1u64
+    } else {
+        c.width
+    }
+    for i in 0u64 .. copies {
+        let d = dir_of(r, c, i)
+        list.push(
+            mut script,
+            (
+                0u64, "/usr/bin/busybox rm -rf \"\(d)\"; /usr/bin/busybox mkdir -p \"\(d)\"; /usr/bin/busybox cp -r \"$W/plain/.\" \"\(d)/\"\n",
+            ),
+        )
+    }
+    let _ = session(r, script)?
+    let base = host.mono_ns(r.clock)
+    for i in 0u64 .. copies {
+        let rel = if c.cache == "cold" {
+            "cold/c\(c.width)/leaf.hirsel"
+        } else {
+            "edit/c\(c.width)/\(i)/leaf.hirsel"
+        }
+        write(r.work, rel, salted(base + i))?
+    }
+    Ok(())
+}
+
+fn measure(r: Run, c: suites.clients.Cell) -> Result[suites.clients.Summary, String] waits {
+    let s = slug(c.id)
+    if let Error(_) = std.dir.create_dir_all(r.work, "out/\(s)") {
+        return Error("cannot create out/\(s)")
+    }
+    stage(r, c)?
+    let probed = if c.cache == "edit" {
+        string.from("$W/edit")
+    } else {
+        dir_of(r, c, 0u64)
+    }
+    let stats = "HIRSEL_CACHE_DIR='\(r.cache)' '\(r.hirsel)' cache stats --json"
+    let mut setup: List[
+        (u64, String),
+    ] = [
+        (0u64, string.from("W=$PWD\n")),
+        (0u64, probe_line(probed)),
+        (0u64, "\(stats) > \"$W/out/\(s)/stats.before\" 2>/dev/null\n"),
+    ]
+    if c.cache == "warm" || c.cache == "cached" || c.cache == "fresh" {
+        let prime = command(r, c, false)
+        list.push(
+            mut setup,
+            (0u64, "( T=/dev/null; cd \"\(dir_of(r, c, 0u64))\" && \(prime) > /dev/null 2>&1 )\n"),
+        )
+    }
+    let (_, _, answers) = session(r, setup)?
+    let mut said = string.new()
+    for (text, _) in answers {
+        string.push(mut said, text)
+        string.push(mut said, "\n")
+    }
+    write(r.work, "out/\(s)/probe", said)?
+    let p = suites.clients.probe(said)?
+    let mut script: List[(u64, String)] = [(0u64, string.from("W=$PWD\n"))]
+    for i in 0u64 .. c.width {
+        let offset = if c.arrival == "steady" {
+            i * suites.clients.STEADY_NS
+        } else {
+            0u64
+        }
+        list.push(mut script, (offset, client_line(r, c, s, i)))
+    }
+    let last = if c.arrival == "steady" {
+        (c.width - 1u64) * suites.clients.STEADY_NS
+    } else {
+        0u64
+    }
+    list.push(mut script, (last, "wait; \(stats) > \"$W/out/\(s)/stats.after\" 2>/dev/null\n"))
+    let (t0, sent, got) = session(r, script)?
+    let mut replies: List[suites.clients.Reply] = list.new()
+    let mut table = string.new()
+    for (text, at) in got {
+        let w = match string.split_once(text, " ") {
+            Some((i, rc)) => (string.from(i), string.from(rc)),
+            None => return Error("\(c.id): unreadable answer \(text)"),
+        }
+        let (Ok(i), Ok(rc)) = (int.parse_uint(w.0, 10), int.parse_uint(w.1, 10)) else {
+            return Error("\(c.id): unreadable answer \(text)")
+        }
+        if i >= c.width {
+            return Error("\(c.id): answer for unknown request \(i)")
+        }
+        let due = if c.arrival == "steady" {
+            t0 + i * suites.clients.STEADY_NS
+        } else {
+            t0
+        }
+        let k = suites.clients.Client(
+            i: i,
+            due_ns: due,
+            sent_ns: sent[i + 1u64],
+            done_ns: at,
+            rc: rc,
+        )
+        string.push(mut table, suites.clients.client_line(k))
+        list.push(
+            mut replies,
+            suites.clients.Reply(
+                client: k,
+                answer: read(r.work, "out/\(s)/\(i).json"),
+                usage: read(r.work, "out/\(s)/\(i).time"),
+            ),
+        )
+    }
+    write(r.work, "out/\(s)/clients.tsv", table)?
+    write(
+        r
+            .work, "out/\(s)/cell", "id=\(c.id)\ncmd=\(c.cmd)\ncache=\(c.cache)\nkind=\(c.kind)\narrival=\(c.arrival)\nwidth=\(c.width)\nsteady_ns=\(suites.clients.STEADY_NS)\n",
+    )?
+    suites.clients.summarize(c, p, replies)
+}
+
+fn words(argv: Args) -> List[String] {
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        let Some(w) = args.get(argv, i) else {
+            break
+        }
+        list.push(mut out, clone(w))
+    }
+    out
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    work: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    x: Exec,
+) -> Result[(), Exit] waits {
+    let w = words(argv)
+    if list.len(w) < 3u64 || list.len(w) > 4u64 {
+        let _ = stdout.write_line(
+            out,
+            "usage: clients-qualify HIRSEL CACHE_DIR LINKED_FIXTURE [PREFIX]",
+        )
+        return Error(Exit(status: 64u8))
+    }
+    let prefix = if list.len(w) == 4u64 {
+        clone(w[3u64])
+    } else {
+        string.new()
+    }
+    let r = Run(
+        tasks: tasks,
+        x: x,
+        clock: clock,
+        work: work,
+        hirsel: clone(w[0u64]),
+        cache: clone(w[1u64]),
+        linked: clone(w[2u64]),
+    )
+    if let Error(_) = std.dir.create_dir_all(work, "out") {
+        let _ = stdout.write_line(out, "cannot create out")
+        return Error(Exit(status: 74u8))
+    }
+    let info = "HIRSEL_CACHE_DIR='\(r.cache)' '\(r.hirsel)'"
+    let header: List[
+        (u64, String),
+    ] = [
+        (0u64, "\(info) --version > out/version 2>&1\n"),
+        (0u64, "\(info) cache info --json > out/cache-info.json 2>&1\n"),
+    ]
+    if let Error(why) = session(r, header) {
+        let _ = stdout.write_line(out, why)
+        return Error(Exit(status: 70u8))
+    }
+    let mut summary = string.new()
+    let mut refused = 0u64
+    for c in suites.clients.cells() {
+        if !string.starts_with(c.id, prefix) {
+            continue
+        }
+        let text = match measure(r, c) {
+            Ok(s) => suites.clients.line(s),
+            Error(why) => {
+                refused += 1u64
+                "\(c.id) refused: \(why)\n"
+            },
+        }
+        let _ = stdout.write(out, text)
+        string.push(mut summary, text)
+        if let Error(_) = write(work, "out/summary.txt", summary) {
+            return Error(Exit(status: 74u8))
+        }
+    }
+    if refused > 0u64 {
+        return Error(Exit(status: 70u8))
+    }
+    Ok(())
+}
