@@ -5,9 +5,20 @@
 @private_kernel
 fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
     let plan = rt.load64(root + 128)
+    // Reserve a whole TID before opening any of its events. The leader
+    // already owns the first ring, and +104 excludes that ring.
+    let before = rt.load64(root + 104)
+    let extra = if tid == rt.load64(root + 136) {
+        0
+    } else {
+        1
+    }
     let mut events = rt.load64(plan + 48)
     let mut index = 0
     let mut rc = 0
+    if before + extra + rt.load64(root + 224) > rt.load64(root + 208) {
+        rc = 0 - 24
+    }
     let mut more = true
     while more && rc == 0 {
         let n = rt.load64(root + 104)
@@ -39,7 +50,7 @@ fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
                 slot,
                 tid,
                 0 - 1,
-                64,
+                rt.load64(root + 200),
                 index,
                 software,
                 config,
@@ -52,6 +63,9 @@ fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
                 rt.store64(slot + 112, root + 256)
                 rt.store64(slot + 136, tid)
                 rt.store64(root + 104, n + 1)
+                if n + 2 > rt.load64(root + 232) {
+                    rt.store64(root + 232, n + 2)
+                }
                 if launch == 0 {
                     rc = hirsel_core_prof_control(slot, 1)
                 }
@@ -61,17 +75,30 @@ fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
         index = index + 1
         more = events != 0
     }
+    // A racing exit may have opened a prefix of this thread's events.
+    while rc != 0 && rt.load64(root + 104) > before {
+        let n = rt.load64(root + 104) - 1
+        let closed = hirsel_core_prof_close(rt.load64(root + 96) + n * 160)
+        rt.store64(root + 104, n)
+    }
     rc
 }
 
+// Count numeric proc entries during preflight, or open unseen TIDs on
+// live scans. Counting /proc/self/fd includes a slot for the scan itself.
 @private_kernel
-fn group_scan(root: u64) -> u64 noalloc {
+fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
     let buf = root + 256
     let fmt = rt.stack_alloc(32, 8)
     rt.store64(fmt, 0x6c252f636f72702f)
     rt.store64(fmt + 8, 0x006b7361742f75)
     let pid = rt.load64(root + 136)
-    let size = c.snprintf(buf, 64, fmt, pid)
+    if fds {
+        rt.store64(buf, 0x65732f636f72702f)
+        rt.store64(buf + 8, 0x64662f666c)
+    } else {
+        let size = c.snprintf(buf, 64, fmt, pid)
+    }
     let dir = rt.syscall(257, 0 - 100, buf, dir_flags(), 0)
     let mut rc = dir
     if rt.sys_errno(dir) == 0 {
@@ -86,16 +113,22 @@ fn group_scan(root: u64) -> u64 noalloc {
             } else {
                 let mut i = 0
                 while i < count && rc == 0 {
-                    let len = rt.load16(buf + i + 16)
+                    let len = if count - i >= 20 {
+                        rt.load16(buf + i + 16)
+                    } else {
+                        0
+                    }
                     let mut pos = i + 19
                     let mut tid = 0
-                    while pos < i + len && (rt.load8(buf + pos) - 48) < 10 {
+                    while pos < i + len && pos < count && (rt.load8(buf + pos) - 48) < 10 {
                         tid = tid * 10 + rt.load8(buf + pos) - 48
                         pos = pos + 1
                     }
                     if len < 20 || len > count - i {
                         rc = 0 - 71
-                    } else if tid != 0 && tid != pid {
+                    } else if counter != 0 && pos > i + 19 {
+                        rt.store64(counter, rt.load64(counter) + 1)
+                    } else if counter == 0 && tid != 0 && tid != pid {
                         let mut j = 0
                         let mut seen = false
                         while j < rt.load64(root + 104) {
@@ -117,7 +150,7 @@ fn group_scan(root: u64) -> u64 noalloc {
         }
         close_file(dir)
     }
-    if rc == 0 - 2 || rc == 0 - 3 {
+    if counter == 0 && (rc == 0 - 2 || rc == 0 - 3) {
         0
     } else {
         rc
@@ -134,7 +167,7 @@ fn group_start(root: u64, plan: u64, pid: u64, flags: u64) -> u64 noalloc {
     if slots != 0 {
         rc = group_add(root, pid, flags & 4)
         if rc == 0 && (flags & 4) == 0 {
-            rc = group_scan(root)
+            rc = group_scan(root, 0, false)
         }
     }
     rc
@@ -143,29 +176,42 @@ fn group_start(root: u64, plan: u64, pid: u64, flags: u64) -> u64 noalloc {
 @private_kernel
 fn group_drain(root: u64, perf: u64, live: u64) -> u64 noalloc {
     let mut rc = hirsel_core_prof_drain(root, perf)
+    // Only the first event reports exit. Keep each TID's slots together
+    // and drain every sibling before reclaiming the whole reservation.
     let mut i = 0
-    while i < rt.load64(root + 104) && rc == 0 {
-        let slot = rt.load64(root + 96) + i * 160
-        rt.store64(slot + 80, rt.load64(root + 80))
-        rc = hirsel_core_prof_drain(slot, perf)
-        if rt.load64(slot + 120) != 0 {
-            rt.store64(root + 120, 1)
-            rt.store64(slot + 120, 0)
-        }
-        if rt.load64(slot + 144) != 0 {
-            let closed = hirsel_core_prof_close(slot)
-            let n = rt.load64(root + 104) - 1
-            if i != n {
-                rt.copy(slot, rt.load64(root + 96) + n * 160, 160)
+    let mut kept = 0
+    let mut retiring = 0
+    let slots = rt.load64(root + 96)
+    while i < rt.load64(root + 104) {
+        let slot = slots + i * 160
+        if rc == 0 {
+            rt.store64(slot + 80, rt.load64(root + 80))
+            rc = hirsel_core_prof_drain(slot, perf)
+            if rt.load64(slot + 56) > rt.load64(root + 56) {
+                rt.store64(root + 56, rt.load64(slot + 56))
             }
-            rt.store64(root + 104, n)
-        } else {
-            i = i + 1
+            if rt.load64(slot + 120) != 0 {
+                rt.store64(root + 120, 1)
+                rt.store64(slot + 120, 0)
+            }
+            if rt.load64(slot + 144) != 0 {
+                retiring = rt.load64(slot + 136)
+            }
         }
+        if retiring == rt.load64(slot + 136) {
+            let closed = hirsel_core_prof_close(slot)
+        } else {
+            if i != kept {
+                rt.copy(slots + kept * 160, slot, 160)
+            }
+            kept = kept + 1
+        }
+        i = i + 1
     }
+    rt.store64(root + 104, kept)
     if rc == 0 && live != 0 && rt.load64(root + 120) != 0 {
         rt.store64(root + 120, 0)
-        rc = group_scan(root)
+        rc = group_scan(root, 0, false)
     }
     rc
 }

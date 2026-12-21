@@ -406,3 +406,102 @@ fn periodic_cuts_and_emulated_launch_are_explicit() {
         }
     }
 }
+
+@test
+fn linux_layout_counts_tasks_not_online_cpus_and_reserves_whole_mappings() {
+    // Two TIDs, two events, exactly four 64-page buffers plus metadata.
+    let req = result
+        .unwrap(supervisor.parse(["rings", "4096", "2", "2", "997", "32768", "0", "260", "4", "9"]))
+    let plan = result.unwrap(supervisor.plan(req))
+    assert(list.len(plan) == 32)
+    assert(object.word_at(plan, 0, U64Le) == Some(64))
+    assert(object.word_at(plan, 8, U64Le) == Some(4))
+    assert(object.word_at(plan, 16, U64Le) == Some(1))
+    assert(object.word_at(plan, 24, U64Le) == Some(2))
+    let minimum = 4u64 * 65 * 4096
+    assert(result.is_err(perf_policy.task_layout(4096, 2, 2, 997, 32768, minimum - 1, 0, 4, 9)))
+    assert(result.is_err(perf_policy.task_layout(4096, 2, 2, 997, 32768, minimum, 0, 4, 3)))
+    assert(result.is_err(perf_policy.task_layout(4096, int.U64_MAX, 2, 1, 8, minimum, 0, 4, 9)))
+    let ample = result.unwrap(perf_policy.task_layout(4096, 1, 1, 997, 32768, 0, 516, 8, 3))
+    assert(object.word_at(ample, 0, U64Le) == Some(256))
+    assert(object.word_at(ample, 8, U64Le) == Some(3))
+    assert(object.word_at(ample, 16, U64Le) == Some(0))
+    let capped = result
+        .unwrap(perf_policy.task_layout(4096, 64, 2, 997, 32768, int.U64_MAX, 0, 1, 256))
+    assert(object.word_at(capped, 0, U64Le) == Some(64))
+    assert(object.word_at(capped, 16, U64Le) == Some(2))
+}
+
+@test
+fn measured_buffer_quality_keeps_kernel_loss_and_observer_cpu() {
+    let layout = result.unwrap(prof_rolling.perf_buffers(4, 262144, 4096, 107, 1))
+    assert(has_sub(layout, "\"peak_mapped_bytes\":1064960"))
+    assert(has_sub(layout, "\"limited_by\":\"locked memory\""))
+    assert(result.is_err(prof_rolling.perf_buffers(1, 262144, 4096, 262145, 0)))
+    let mut b = prof_import.new_builder(10)
+    hprof_format.meta_set(mut b.hprof.meta, "perf_buffers", layout, false)
+    hprof_format.meta_set(mut b.hprof.meta, "profiler_cpu_ns", "100", true)
+    let mut meta = run_meta(1000)
+    let event = record.Event(name: "cycles", unit: "cycles", kind: 0, config: 0)
+    let mut payload: Bytes = []
+    for value in [7u64, 10, 123, 0] {
+        list.put_word_le(mut payload, value)
+    }
+    let Ok(
+        Some(dropped),
+    ) = perf_policy.decode_perf_record(13, 0, payload, event, object.X86_64) else {
+        fail("missing PERF_RECORD_LOST_SAMPLES")
+    }
+    let record.LostKind(count) = dropped.kind else {
+        fail("not a loss")
+    }
+    meta.samples_lost = count
+    let p = result.unwrap(prof_import.finalize(take b, meta))
+    let q = result.unwrap(prof_query.compute_quality(p))
+    assert(list.contains(q.warnings, "lost_samples"))
+    let mut json = std.json.builder()
+    let _ = result.unwrap(prof_query.write_quality(mut json, q))
+    let text = std.json.finish_builder(take json)
+    assert(has_sub(text, "\"samples_lost\":7") && has_sub(text, "\"perf_loss_advice\""))
+    assert(has_sub(text, "\"profiler_cpu_ns\":100") && has_sub(text, "\"peak_pending_bytes\":107"))
+}
+
+@test
+fn socket_counter_deltas_and_io_completions_survive_hprof_roundtrip() {
+    let mut obs = clone(b"HIRSOBS5")
+    push_obs_rec(mut obs, 10, 7, 8, 0, [95, 4, 9, 47, 33], b"")
+    push_obs_rec(mut obs, 11, 7, 27, 0, [12, 3, 9, 2], b"")
+    push_obs_rec(mut obs, 12, 7, 27, 0, [13, 3, 9, 1], b"")
+    push_obs_rec(mut obs, 18, 7, 10, 0, [95, 6], b"")
+    push_obs_rec(mut obs, 19, 7, 9, 0, [95, 1, 1], b"")
+    push_obs_rec(mut obs, 20, 7, 27, 0, [12, 3, 9, 1], b"")
+    push_obs_rec(mut obs, 21, 7, 11, 0, [95, 4096, 0, 0, 0], b"")
+    push_obs_rec(mut obs, 22, 7, 65535, 0, [0, 0, 0, 7, 1], b"")
+    push_obs_rec(mut obs, 23, 0, 65534, int.U64_MAX, [1, 1, 0], b"")
+    let stream = result.unwrap(prof_rolling.decode_obs(obs, false))
+    let mut b = prof_import.new_builder(7)
+    let _ = prof_import.intern_thread(mut b, 7, "socket", 0)
+    let _ = result.unwrap(prof_rolling.ingest_obs(mut b, stream, Some((true, false))))
+    let profile = result.unwrap(prof_import.finalize(take b, run_meta(100)))
+    let p = result.unwrap(hprof_format.decode(hprof_format.encode(profile)))
+    let stages = result.unwrap(prof_query_joins.query_stages(p, 20))
+    let counts = view stages.counters.rows
+    assert(list.len(counts) == 2)
+    assert(counts[0].counter == "socket_data_calls" && counts[0].total == 3)
+    assert(counts[1].counter == "socket_would_block" && counts[1].total == 1)
+    let tail = result.unwrap(prof_query.query_tail(p, 20))
+    let site = view tail.io_sites.rows[0]
+    assert(site.site == 33 && site.operation == 47 && site.written == Some(4096))
+    assert(site.pending_ns == 6 && site.callback_ns == 1 && site.total_ns == 11)
+}
+
+@test
+fn run_preserves_debug_path_independently_of_sources_and_target_arguments() {
+    let r = result
+        .unwrap(supervisor
+        .parse(["run", "pkg", "--debug", "a b.debug", "--source-root", "src", "--", "arg"]))
+    let p = result.unwrap(supervisor.plan(r))
+    assert(list.slice(p, 80, list.len(p)) == b"pkg\0src\0profile.hprof\0\0arg\0a b.debug\0\0")
+    assert(result.is_err(supervisor.parse(["run", "pkg", "--debug", ""])))
+    assert(result.is_err(supervisor.parse(["run", "pkg", "--debug", "a", "--debug", "b"])))
+}

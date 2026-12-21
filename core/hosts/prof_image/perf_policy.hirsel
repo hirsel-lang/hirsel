@@ -3,9 +3,9 @@
 
 pub const BASE_PAGES: u64 = 64
 
-const MAX_DATA_BYTES: u64 = 4194304 // 4 MiB
+pub const MAX_DATA_BYTES: u64 = 4194304 // 4 MiB
 
-const MAX_GROUP_BYTES: u64 = 67108864 // 64 MiB
+pub const MAX_GROUP_BYTES: u64 = 67108864 // 64 MiB
 
 const PERF_RECORD_MISC_CPUMODE_MASK: u64 = 7
 
@@ -208,7 +208,7 @@ pub fn decode_perf_record(
         )))
     }
 
-    if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 7 && kind != 10 {
+    if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 7 && kind != 10 && kind != 13 {
         return Ok(None)
     }
     if n < 24 {
@@ -280,11 +280,16 @@ pub fn decode_perf_record(
             )),
         )))
     }
-    if kind == 2 {
-        if split < 16 {
+    if kind == 2 || kind == 13 {
+        let offset = if kind == 2 {
+            8u64
+        } else {
+            0u64
+        }
+        if split != offset + 8 {
             return Error("short kernel perf record")
         }
-        let Some(lost) = object.word_at(payload, 8, U64Le) else {
+        let Some(lost) = object.word_at(payload, offset, U64Le) else {
             return Error("short kernel perf record")
         }
         return Ok(Some(record.Record(
@@ -443,52 +448,25 @@ pub fn plan_sampling(
     events: u64,
     freq: u64,
     stack_bytes: u64,
-    launch: bool,
+    _launch: bool,
     memory_budget: u64,
     rlimit_memlock: u64,
     perf_mlock_kb: u64,
     rlimit_nofile: u64,
 ) -> Result[RingPlan, String] {
-    let Some(rings) = int.checked_mul(cpus, events) else {
-        return Error("perf ring count overflow")
-    }
-    if rings == 0 {
-        return Error("no perf rings")
-    }
-    let allowance = sat_mul(sat_mul(perf_mlock_kb, 1024), cpus)
-    let locked = sat_add(rlimit_memlock, allowance)
-    let reserve = if launch {
-        rings
-    } else {
-        max2(rings, rlimit_nofile)
-    }
-
-    let rec_raw = stack_bytes + 128 + 128 * 8
-    let record_size = min2(rec_raw, 65535)
-    let samples = max2((sat_mul(freq, 30) + 999) / 1000, 12)
-    let raw_target = min2(sat_mul(record_size, samples), MAX_DATA_BYTES)
-    let target = max2(next_pow2(raw_target), BASE_PAGES * page)
-    let budget = min2(min2(MAX_GROUP_BYTES, memory_budget), locked)
-    let per_ring_budget = budget / reserve
-    let mut pages = target / page
-    while pages > BASE_PAGES && (pages + 1) * page > per_ring_budget {
-        pages = pages / 2
-    }
-    let mut reason: Option[String] = if pages * page < target {
-        if budget == locked {
-            Some("locked memory")
-        } else if budget == memory_budget {
-            Some("memory")
-        } else {
-            Some("group cap")
-        }
-    } else {
-        None
-    }
-    if !launch && pages * page < target {
-        reason = Some("dynamic attach")
-    }
-    Ok(RingPlan(pages: pages, target: target, budget: budget, reason: take reason))
+    // Both launch and attach grow only while another whole thread fits.
+    plan_sampling_threads(
+        page,
+        1,
+        cpus,
+        events,
+        freq,
+        stack_bytes,
+        memory_budget,
+        rlimit_memlock,
+        perf_mlock_kb,
+        rlimit_nofile,
+    )
 }
 
 // Plan per-CPU rings across `tids` inheritance roots (e.g. /proc/self/task).
@@ -513,8 +491,11 @@ pub fn plan_sampling_threads(
     let Some(rings) = int.checked_mul(slots, events) else {
         return Error("perf ring count overflow")
     }
-    if rings == 0 || page == 0 {
+    if rings == 0 {
         return Error("no perf rings")
+    }
+    if page < 4096 || page > 65536 || (page & (page - 1)) != 0 {
+        return Error("invalid perf page size")
     }
     if rings > rlimit_nofile {
         let mut msg = clone("perf ring fd limit exceeded: ")
@@ -554,9 +535,9 @@ pub fn plan_sampling_threads(
         string.push(mut msg, " bytes")
         return Error(take msg)
     }
-    let rec_raw = stack_bytes + 128 + 128 * 8
+    let rec_raw = sat_add(stack_bytes, 128 + 128 * 8)
     let record_size = min2(rec_raw, 65535)
-    let samples = max2((sat_mul(freq, 30) + 999) / 1000, 12)
+    let samples = max2(sat_add(sat_mul(freq, 30), 999) / 1000, 12)
     let raw_target = min2(sat_mul(record_size, samples), MAX_DATA_BYTES)
     let target = max2(next_pow2(raw_target), BASE_PAGES * page)
     let per_ring_budget = budget / rings
@@ -576,6 +557,45 @@ pub fn plan_sampling_threads(
         None
     }
     Ok(RingPlan(pages: pages, target: target, budget: budget, reason: take reason))
+}
+
+// The Linux launcher uses cpu=-1. Online CPUs multiply the kernel's
+// locked-memory allowance, never the number of per-task mappings.
+pub fn task_layout(
+    page: u64,
+    tids: u64,
+    events: u64,
+    freq: u64,
+    stack: u64,
+    memlock: u64,
+    mlock_kb: u64,
+    online: u64,
+    free_fds: u64,
+) -> Result[Bytes, String] {
+    let available = min2(free_fds, 1025)
+    let plan = plan_sampling_threads(
+        page,
+        tids,
+        1,
+        events,
+        freq,
+        stack,
+        MAX_GROUP_BYTES,
+        memlock,
+        sat_mul(mlock_kb, online),
+        available,
+    )?
+    let capacity = min2(available, plan.budget / ((plan.pages + 1) * page))
+    let reason = match plan.reason {
+        None => 0u64,
+        Some("locked memory") => 1u64,
+        Some(_) => 2u64,
+    }
+    let mut reply: Bytes = []
+    for value in [plan.pages, capacity, reason, events] {
+        list.put_word_le(mut reply, value)
+    }
+    Ok(take reply)
 }
 
 pub fn plan_reduce(plan: RingPlan, is_pressure_errno: bool) -> Option[RingPlan] {
