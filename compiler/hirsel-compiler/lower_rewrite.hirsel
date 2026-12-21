@@ -1,0 +1,1066 @@
+// Optional simplifications of checked IR, each validated against the body it
+// rewrites. The proposer is untrusted: it computes with wrapping words and
+// ignores traps. A proposal is applied only when a rule over the typed,
+// checked semantics proves it. A refuted or unproved proposal leaves the
+// body as it was. Samples can only refute an obligation, never prove one.
+// Malformed input, or an application that changes anything no proved
+// rewrite claims, fails.
+
+// `Fold` replaces a binary or comparison with the constant it computes,
+// `Unchecked` drops the overflow continuation of a word `+ - *`, `Decide`
+// turns a branch on a constant into a jump, and `Exchange` swaps
+// instruction `inst` with the next one in its block.
+pub type Rewrite: codec + key =
+    Fold(inst: u64, bits: u64)
+    | Unchecked(inst: u64)
+    | Decide(block: u64, taken: bool)
+    | Exchange(inst: u64)
+
+pub type Rule: key = ExactConstants | NoOverflowInRange | DecidedCondition | IndependentOperations
+
+// Why an obligation stays open. `EmptyAssumption` is an operand whose
+// definition never produces a value, and `ExplorationCut` a lookup that ran
+// out of steps, such as one that follows a loop back to itself. Neither
+// proves anything.
+pub type Unknown: key = NotConstant | NotCanonical | NotSupported | EmptyAssumption | ExplorationCut
+
+pub type Dimension: key =
+    ValueDiverges
+    | FailureDiverges
+    | EffectsDiverge
+    | StepsDiverge
+    | MemoryDiverges
+
+// What runs at a site: a produced word, a trap, the edge a branch takes, or
+// which of two exchanged instructions runs first.
+pub type Event: key = Produces(u64) | Traps | Takes(u32) | Runs(u64)
+
+// The first event where a rewrite departs from the original. `site` is the
+// instruction, or the block for `Decide`. `inputs` are the operand words
+// that replay it at that site.
+pub type Divergence: key {
+    dimension: Dimension,
+    site: u64,
+    inputs: List[u64],
+    original: Event,
+    rewritten: Event
+}
+
+pub type Verdict: key = Proved(Rule) | Refuted(Divergence) | Unproved(Unknown)
+
+// One concrete run of an obligation. It can refute a rewrite but never
+// proves one, so samples are reported apart from verdicts.
+pub type Sample: key {
+    rewrite: u64,
+    inputs: List[u64],
+    original: Event,
+    rewritten: Event
+}
+
+pub type Judged: key {
+    rewrite: Rewrite,
+    verdict: Verdict
+}
+
+pub type Report: key {
+    judged: List[Judged],
+    samples: List[Sample]
+}
+
+// `body` is the rewritten body, or None when no proposal was proved.
+pub type Simplified {
+    body: Option[ir.Body],
+    report: Report
+}
+
+const RW_RESOLVE_STEPS: u64 = 32
+
+const RW_I64_MIN: i64 = -9223372036854775808
+
+const RW_I64_MAX: i64 = 9223372036854775807
+
+pub fn rewrite_diagnostic(take fault: ir.Invalid) -> String {
+    let side = if fault.phase == ir.Before {
+        "before"
+    } else {
+        "after"
+    }
+    ir.cat6(
+        "checked IR ",
+        side,
+        " rewrite validation: ",
+        fault.table,
+        ir.numbered("[", fault.row, "]: "),
+        fault.reason,
+    )
+}
+
+// Propose and judge rewrites block by block, in order, each against the
+// body earlier proved rewrites produced, then check the application.
+pub fn simplify(b: ir.Body) -> Result[Simplified, ir.Invalid] {
+    ir.validate(b, ir.Before)?
+    let mut w = ir.dup(b)
+    let mut applied: List[Rewrite] = ir.empty_list()
+    let mut judged: List[Judged] = ir.empty_list()
+    let mut samples: List[Sample] = ir.empty_list()
+    for t in 0u64 .. list.len(w.blocks) {
+        let mut known: Map[u32, u64] = map.new()
+        let mut bounded: Map[u32, bool] = map.new()
+        let start: u64 = int.widen(w.blocks[t].insts.start)
+        for k in start .. ir.end(w.blocks[t].insts) {
+            let inst = w.insts[k]
+            let proposal = rw_propose(inst, known, bounded, k)
+            let mut defs: List[u64] = ir.empty_list()
+            let mut uses: List[u64] = ir.empty_list()
+            ir.operands(w, inst, mut uses, mut defs)
+            for d in defs {
+                if d < int.widen(w.values) {
+                    let _ = ir.map_remove(mut known, ir.narrow::[u64, u32](d))
+                    let _ = ir.map_remove(mut bounded, ir.narrow::[u64, u32](d))
+                }
+            }
+            match inst {
+                ir.Const(result: r, bits: bits) => {
+                    ir.map_insert(mut known, r.id, bits)
+                    ir.map_insert(mut bounded, r.id, true)
+                }
+                ir.Compare(result: r, ..) => ir.map_insert(mut bounded, r.id, true),
+                ir.Binary(op: ir.BitAnd, result: r, ..) | ir.Binary(op: ir.Rem, result: r, ..) => {
+                    ir.map_insert(mut bounded, r.id, true)
+                }
+                _ => {}
+            }
+            let Some(rewrite) = proposal else {
+                continue
+            }
+            if rw_consider(mut w, rewrite, mut applied, mut judged, mut samples) {
+                if let ir.Const(result: r, bits: bits) = w.insts[k] {
+                    ir.map_insert(mut known, r.id, bits)
+                }
+            }
+        }
+        if let ir.Branch(condition: c, ..) = w.blocks[t].term {
+            if let Some(bits) = ir.map_get(known, c.id) {
+                let _ = rw_consider(
+                    mut w,
+                    Decide(block: t, taken: bits != 0),
+                    mut applied,
+                    mut judged,
+                    mut samples,
+                )
+            }
+        }
+    }
+    rw_finish(b, take w, applied, take judged, take samples)
+}
+
+// Judge and apply `proposals` in order, each against the body the earlier
+// proved ones produced, then check the application.
+pkg fn rewrite_with(b: ir.Body, proposals: List[Rewrite]) -> Result[Simplified, ir.Invalid] {
+    ir.validate(b, ir.Before)?
+    let mut w = ir.dup(b)
+    let mut applied: List[Rewrite] = ir.empty_list()
+    let mut judged: List[Judged] = ir.empty_list()
+    let mut samples: List[Sample] = ir.empty_list()
+    for rewrite in proposals {
+        let _ = rw_consider(mut w, rewrite, mut applied, mut judged, mut samples)
+    }
+    rw_finish(b, take w, applied, take judged, take samples)
+}
+
+fn rw_consider(
+    mut w: ir.Body,
+    rewrite: Rewrite,
+    mut applied: List[Rewrite],
+    mut judged: List[Judged],
+    mut samples: List[Sample],
+) -> bool {
+    let verdict = judge(w, rewrite, list.len(judged), mut samples)
+    let proved = if let Proved(_) = verdict {
+        true
+    } else {
+        false
+    }
+    if proved {
+        rw_apply(mut w, rewrite)
+        ir.push(mut applied, rewrite)
+    }
+    ir.push(mut judged, Judged(rewrite: rewrite, verdict: take verdict))
+    proved
+}
+
+fn rw_finish(
+    b: ir.Body,
+    take w: ir.Body,
+    applied: List[Rewrite],
+    take judged: List[Judged],
+    take samples: List[Sample],
+) -> Result[Simplified, ir.Invalid] {
+    let report = Report(judged: take judged, samples: take samples)
+    if list.is_empty(applied) {
+        return Ok(Simplified(body: None, report: take report))
+    }
+    check_rewrites(b, w, applied)?
+    Ok(Simplified(body: Some(take w), report: take report))
+}
+
+// The untrusted proposer: wrapping words, unsigned division, and a word
+// `+ - *` over operands it believes bounded. The judge decides.
+fn rw_propose(
+    inst: ir.Inst,
+    known: Map[u32, u64],
+    bounded: Map[u32, bool],
+    k: u64,
+) -> Option[Rewrite] {
+    match inst {
+        ir.Binary(op: op, ty: ty, left: l, right: x, fail: f, ..) => {
+            let pair = match (ir.map_get(known, l.id), ir.map_get(known, x.id)) {
+                (Some(a), Some(c)) => Some((a, c)),
+                _ => None,
+            }
+            if let Some((a, c)) = pair {
+                let bits = match op {
+                    ir.Add => int.wrapping_add(a, c),
+                    ir.Sub => int.wrapping_sub(a, c),
+                    ir.Mul => int.wrapping_mul(a, c),
+                    ir.BitAnd => a & c,
+                    ir.BitOr => a | c,
+                    ir.BitXor => a ^ c,
+                    ir.Shl => if c < 64 {
+                        a << c
+                    } else {
+                        return None
+                    },
+                    ir.Shr => if c >= 64 {
+                        return None
+                    } else if rw_signed(ty) {
+                        let s: i64 = int.truncate(a)
+                        let n: i64 = int.truncate(c)
+                        int.truncate(s >> n)
+                    } else {
+                        a >> c
+                    },
+                    ir.Div => if c == 0 {
+                        return None
+                    } else {
+                        a / c
+                    },
+                    ir.Rem => if c == 0 {
+                        return None
+                    } else {
+                        a % c
+                    },
+                    ir.Min | ir.Max => return None,
+                }
+                return Some(Fold(inst: k, bits: bits))
+            }
+            let word = op == ir.Add || op == ir.Sub || op == ir.Mul
+            if word
+                && ty == ir.I64
+                && f != None
+                && option.is_some(ir.map_get(bounded, l.id))
+                && option.is_some(ir.map_get(bounded, x.id)) {
+                return Some(Unchecked(inst: k))
+            }
+            None
+        }
+        ir.Compare(op: op, ty: ty, left: l, right: x, ..) => {
+            let Some(a) = ir.map_get(known, l.id) else {
+                return None
+            }
+            let Some(c) = ir.map_get(known, x.id) else {
+                return None
+            }
+            let holds = if rw_signed(ty) {
+                let p: i64 = int.truncate(a)
+                let q: i64 = int.truncate(c)
+                rw_order(op, p < q, p == q)
+            } else {
+                rw_order(op, a < c, a == c)
+            }
+            Some(Fold(
+                inst: k,
+                bits: if holds {
+                    1
+                } else {
+                    0
+                },
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn rw_order(op: ir.CompareOp, less: bool, equal: bool) -> bool {
+    match op {
+        ir.Eq => equal,
+        ir.Ne => !equal,
+        ir.Lt => less,
+        ir.Le => less || equal,
+        ir.Gt => !less && !equal,
+        ir.Ge => !less,
+    }
+}
+
+// Judge one rewrite against `b`, the body it would change.
+pkg fn judge(b: ir.Body, rewrite: Rewrite, ordinal: u64, mut samples: List[Sample]) -> Verdict {
+    match rewrite {
+        Fold(inst: k, bits: bits) => rw_judge_fold(b, k, bits),
+        Unchecked(inst: k) => rw_judge_unchecked(b, k, ordinal, mut samples),
+        Decide(block: t, taken: taken) => rw_judge_decide(b, t, taken),
+        Exchange(inst: k) => rw_judge_exchange(b, k),
+    }
+}
+
+fn rw_block_of(b: ir.Body, k: u64) -> Option[u64] {
+    for t in 0u64 .. list.len(b.blocks) {
+        let r = b.blocks[t].insts
+        if k >= int.widen(r.start) && k < ir.end(r) {
+            return Some(t)
+        }
+    }
+    None
+}
+
+type RwResolved: key = Known(u64) | Varies | Cut
+
+fn rw_term_edges(b: ir.Body, t: u64, mut out: List[u64]) {
+    match b.blocks[t].term {
+        ir.Jump(e) => ir.push(mut out, int.widen(e.id)),
+        ir.Branch(yes: y, no: n, ..) => {
+            ir.push(mut out, int.widen(y.id))
+            ir.push(mut out, int.widen(n.id))
+        }
+        ir.Switch(arms: r, otherwise: o, ..) => {
+            for i in int.widen(r.start) .. ir.end(r) {
+                ir.push(mut out, int.widen(b.arms[i].edge.id))
+            }
+            ir.push(mut out, int.widen(o.id))
+        }
+        _ => {}
+    }
+}
+
+// The constant `v` holds just before position `at` of block `t`: the nearest
+// earlier definition in the block, or, for a parameter, the one constant
+// every incoming edge passes. Each lookup spends a step, and running out
+// cuts the exploration rather than assuming the rest agrees.
+fn rw_resolve(b: ir.Body, t: u64, at: u64, v: ir.ValueId, mut steps: u64) -> RwResolved {
+    if steps == 0 {
+        return Cut
+    }
+    steps -= 1
+    let blk = b.blocks[t]
+    let start: u64 = int.widen(blk.insts.start)
+    let mut k = at
+    while k > start {
+        k -= 1
+        let mut uses: List[u64] = ir.empty_list()
+        let mut defs: List[u64] = ir.empty_list()
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        if list.contains(defs, ir.value_name(v)) {
+            return match b.insts[k] {
+                ir.Const(bits: bits, ..) => Known(bits),
+                _ => Varies,
+            }
+        }
+    }
+    let mut index: Option[u64] = None
+    for i in 0u64 .. int.widen(blk.params.len) {
+        if ir.param(b, t, i) == v {
+            index = Some(i)
+        }
+    }
+    let Some(i) = index else {
+        return Varies
+    }
+    if t == 0 {
+        return Varies
+    }
+    let mut found: Option[u64] = None
+    let mut cut = false
+    for s in 0u64 .. list.len(b.blocks) {
+        let mut edges: List[u64] = ir.empty_list()
+        rw_term_edges(b, s, mut edges)
+        for e in edges {
+            let edge = b.edges[e]
+            if int.widen(edge.target.id) != t {
+                continue
+            }
+            if i >= int.widen(edge.args.len) {
+                return Varies
+            }
+            let arg = b.pool[int.widen(edge.args.start) + i]
+            match rw_resolve(b, s, ir.end(b.blocks[s].insts), arg, mut steps) {
+                Known(x) => {
+                    if found != None && found != Some(x) {
+                        return Varies
+                    }
+                    found = Some(x)
+                }
+                Varies => return Varies,
+                Cut => {
+                    cut = true
+                }
+            }
+        }
+    }
+    if cut {
+        return Cut
+    }
+    match found {
+        Some(x) => Known(x),
+        None => Varies,
+    }
+}
+
+fn rw_operand_words(
+    b: ir.Body,
+    t: u64,
+    k: u64,
+    l: ir.ValueId,
+    x: ir.ValueId,
+) -> Result[(u64, u64), Unknown] {
+    let mut steps = RW_RESOLVE_STEPS
+    let a = rw_resolve(b, t, k, l, mut steps)
+    let c = rw_resolve(b, t, k, x, mut steps)
+    match (a, c) {
+        (Known(p), Known(q)) => Ok((p, q)),
+        (Cut, _) | (_, Cut) => Error(ExplorationCut),
+        _ => Error(NotConstant),
+    }
+}
+
+fn rw_signed(ty: ir.Int) -> bool {
+    match ty {
+        ir.I64 | ir.I32 | ir.I16 | ir.I8 => true,
+        _ => false,
+    }
+}
+
+fn rw_width(ty: ir.Int) -> u64 {
+    match ty {
+        ir.I8 | ir.U8 => 8,
+        ir.I16 | ir.U16 => 16,
+        ir.I32 | ir.U32 => 32,
+        ir.I64 | ir.U64 => 64,
+    }
+}
+
+// Words hold narrow integers sign- or zero-extended. Any other word is not
+// one this type's operations define.
+fn rw_extend(word: u64, ty: ir.Int) -> u64 {
+    let n = rw_width(ty)
+    if n == 64 {
+        return word
+    }
+    let low = word & ((1u64 << n) - 1)
+    if rw_signed(ty) && (low >> (n - 1)) == 1 {
+        low | (((1u64 << n) - 1) ^ 18446744073709551615)
+    } else {
+        low
+    }
+}
+
+fn rw_word(word: u64, ty: ir.Int) -> Result[u64, Unknown] {
+    if rw_extend(word, ty) != word {
+        return Error(NotCanonical)
+    }
+    Ok(word)
+}
+
+// A result the type holds, or None when it is out of the type's range.
+fn rw_fits(value: Option[u64], ty: ir.Int) -> Option[u64] {
+    match value {
+        Some(w) => if rw_extend(w, ty) == w {
+            Some(w)
+        } else {
+            None
+        },
+        None => None,
+    }
+}
+
+fn rw_si(word: u64) -> i64 {
+    int.truncate(word)
+}
+
+fn rw_su(x: Option[i64]) -> Option[u64] {
+    match x {
+        Some(v) => Some(int.truncate(v)),
+        None => None,
+    }
+}
+
+// The checked meaning of a binary on canonical words: a word, or None for
+// a trap. Narrow operands compute exactly in 64 bits and trap when the
+// result leaves the type. Shift counts compare as unsigned words, a left
+// shift drops the bits above the width, and a signed remainder by -1 is 0.
+fn rw_typed(
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    checked: bool,
+    l: u64,
+    r: u64,
+) -> Result[Option[u64], Unknown] {
+    let x = rw_word(l, ty)?
+    let y = rw_word(r, ty)?
+    let sign = rw_signed(ty)
+    let n = rw_width(ty)
+    let (a, c) = (rw_si(x), rw_si(y))
+    Ok(
+        match op {
+            ir.Add | ir.Sub | ir.Mul => if !checked {
+                let w: i64 = match op {
+                    ir.Add => int.wrapping_add(a, c),
+                    ir.Sub => int.wrapping_sub(a, c),
+                    _ => int.wrapping_mul(a, c),
+                }
+                Some(int.truncate(w))
+            } else if sign {
+                rw_fits(
+                    rw_su(
+                        match op {
+                            ir.Add => int.checked_add(a, c),
+                            ir.Sub => int.checked_sub(a, c),
+                            _ => int.checked_mul(a, c),
+                        },
+                    ),
+                    ty,
+                )
+            } else {
+                rw_fits(
+                    match op {
+                        ir.Add => int.checked_add(x, y),
+                        ir.Sub => int.checked_sub(x, y),
+                        _ => int.checked_mul(x, y),
+                    },
+                    ty,
+                )
+            },
+            ir.Div => if sign {
+                rw_fits(rw_su(int.checked_div(a, c)), ty)
+            } else {
+                int.checked_div(x, y)
+            },
+            ir.Rem => if sign && c == -1 {
+                Some(0)
+            } else if sign {
+                rw_su(int.checked_rem(a, c))
+            } else {
+                int.checked_rem(x, y)
+            },
+            ir.Shl => if y >= n {
+                None
+            } else {
+                Some(rw_extend(x << y, ty))
+            },
+            ir.Shr => if y >= n {
+                None
+            } else if sign {
+                Some(int.truncate(a >> c))
+            } else {
+                Some(x >> y)
+            },
+            ir.BitAnd => Some(x & y),
+            ir.BitOr => Some(x | y),
+            ir.BitXor => Some(x ^ y),
+            ir.Min | ir.Max => return Error(NotSupported),
+        },
+    )
+}
+
+// Only operations Direct selects have a meaning here: bitwise without a
+// failure continuation, division and shifts with one, and an unchecked
+// `+ - *` only on words.
+fn rw_binary(
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    checked: bool,
+    l: u64,
+    r: u64,
+) -> Result[Option[u64], Unknown] {
+    let bitwise = op == ir.BitAnd || op == ir.BitOr || op == ir.BitXor
+    let trapping = op == ir.Div || op == ir.Rem || op == ir.Shl || op == ir.Shr
+    if (bitwise && checked)
+        || (trapping && !checked)
+        || (!bitwise && !trapping && !checked && ty != ir.I64) {
+        return Error(NotSupported)
+    }
+    rw_typed(op, ty, checked, l, r)
+}
+
+fn rw_compare(op: ir.CompareOp, ty: ir.Int, l: u64, r: u64) -> Result[bool, Unknown] {
+    let x = rw_word(l, ty)?
+    let y = rw_word(r, ty)?
+    if rw_signed(ty) {
+        Ok(rw_order(op, rw_si(x) < rw_si(y), x == y))
+    } else {
+        Ok(rw_order(op, x < y, x == y))
+    }
+}
+
+fn rw_divergence(
+    dimension: Dimension,
+    site: u64,
+    take inputs: List[u64],
+    original: Event,
+    rewritten: Event,
+) -> Verdict {
+    Refuted(Divergence(dimension, site, inputs: take inputs, original, rewritten))
+}
+
+fn rw_judge_fold(b: ir.Body, k: u64, claimed: u64) -> Verdict {
+    let Some(t) = rw_block_of(b, k) else {
+        return Unproved(NotSupported)
+    }
+    match b.insts[k] {
+        ir.Binary(op: op, ty: ty, left: l, right: x, fail: f, ..) => {
+            let (p, q) = match rw_operand_words(b, t, k, l, x) {
+                Ok(words) => words,
+                Error(why) => return Unproved(why),
+            }
+            match rw_binary(op, ty, f != None, p, q) {
+                Error(why) => Unproved(why),
+                Ok(None) => rw_divergence(FailureDiverges, k, [p, q], Traps, Produces(claimed)),
+                Ok(Some(w)) => if w == claimed {
+                    Proved(ExactConstants)
+                } else {
+                    rw_divergence(ValueDiverges, k, [p, q], Produces(w), Produces(claimed))
+                },
+            }
+        }
+        ir.Compare(op: op, ty: ty, left: l, right: x, ..) => {
+            let (p, q) = match rw_operand_words(b, t, k, l, x) {
+                Ok(words) => words,
+                Error(why) => return Unproved(why),
+            }
+            match rw_compare(op, ty, p, q) {
+                Error(why) => Unproved(why),
+                Ok(holds) => {
+                    let w: u64 = if holds {
+                        1
+                    } else {
+                        0
+                    }
+                    if w == claimed {
+                        Proved(ExactConstants)
+                    } else {
+                        rw_divergence(ValueDiverges, k, [p, q], Produces(w), Produces(claimed))
+                    }
+                }
+            }
+        }
+        _ => Unproved(NotSupported),
+    }
+}
+
+type RwSpan: key = Empty | Within(lo: i64, hi: i64) | Cutoff
+
+fn rw_as_signed(word: u64) -> i64 {
+    int.truncate(word)
+}
+
+// A bound on the word `v` holds before position `at` of block `t`, from its
+// definition: a constant, a comparison, a mask, or a remainder by a
+// constant. A remainder by zero never produces a value.
+fn rw_span(b: ir.Body, t: u64, at: u64, v: ir.ValueId) -> RwSpan {
+    let start: u64 = int.widen(b.blocks[t].insts.start)
+    let mut k = at
+    while k > start {
+        k -= 1
+        let mut uses: List[u64] = ir.empty_list()
+        let mut defs: List[u64] = ir.empty_list()
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        if !list.contains(defs, ir.value_name(v)) {
+            continue
+        }
+        let mut steps = RW_RESOLVE_STEPS
+        return match b.insts[k] {
+            ir.Const(bits: bits, ..) => Within(lo: rw_as_signed(bits), hi: rw_as_signed(bits)),
+            ir.Compare(..) => Within(lo: 0, hi: 1),
+            ir.Binary(op: ir.BitAnd, ty: ir.I64, left: l, right: x, fail: None, ..) => {
+                let m = match rw_resolve(b, t, k, x, mut steps) {
+                    Known(c) => Some(c),
+                    _ => match rw_resolve(b, t, k, l, mut steps) {
+                        Known(c) => Some(c),
+                        _ => None,
+                    },
+                }
+                match m {
+                    Some(c) => if rw_as_signed(c) >= 0 {
+                        Within(lo: 0, hi: rw_as_signed(c))
+                    } else {
+                        Within(lo: RW_I64_MIN, hi: RW_I64_MAX)
+                    },
+                    None => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
+                }
+            }
+            ir.Binary(
+                op: ir.Rem,
+                ty: ir.I64,
+                right: x,
+                fail: Some(_),
+                ..,
+            ) => match rw_resolve(b, t, k, x, mut steps) {
+                Known(0) => Empty,
+                Known(c) => {
+                    let d = rw_as_signed(c)
+                    if d == RW_I64_MIN {
+                        Within(lo: RW_I64_MIN, hi: RW_I64_MAX)
+                    } else {
+                        let a = int.abs(d)
+                        Within(lo: 1 - a, hi: a - 1)
+                    }
+                }
+                Cut => Cutoff,
+                Varies => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
+            },
+            _ => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
+        }
+    }
+    let mut steps = RW_RESOLVE_STEPS
+    match rw_resolve(b, t, at, v, mut steps) {
+        Known(c) => Within(lo: rw_as_signed(c), hi: rw_as_signed(c)),
+        Cut => Cutoff,
+        Varies => Within(lo: RW_I64_MIN, hi: RW_I64_MAX),
+    }
+}
+
+fn rw_word_op(op: ir.BinaryOp, x: i64, y: i64) -> Option[i64] {
+    match op {
+        ir.Add => int.checked_add(x, y),
+        ir.Sub => int.checked_sub(x, y),
+        _ => int.checked_mul(x, y),
+    }
+}
+
+fn rw_wrapped(op: ir.BinaryOp, x: i64, y: i64) -> i64 {
+    match op {
+        ir.Add => int.wrapping_add(x, y),
+        ir.Sub => int.wrapping_sub(x, y),
+        _ => int.wrapping_mul(x, y),
+    }
+}
+
+// Dropping the overflow continuation is sound exactly when no operand pair
+// in the bounds overflows. `+ - *` are bilinear, so their extremes over a
+// box of operands are at its corners, and the corners decide it. Each
+// corner run is recorded as a sample; the first one the original traps on
+// refutes the rewrite.
+fn rw_judge_unchecked(b: ir.Body, k: u64, ordinal: u64, mut samples: List[Sample]) -> Verdict {
+    let Some(t) = rw_block_of(b, k) else {
+        return Unproved(NotSupported)
+    }
+    let ir.Binary(op: op, ty: ir.I64, left: l, right: x, fail: Some(_), ..) = b.insts[k] else {
+        return Unproved(NotSupported)
+    }
+    if op != ir.Add && op != ir.Sub && op != ir.Mul {
+        return Unproved(NotSupported)
+    }
+    let ls = rw_span(b, t, k, l)
+    let rs = rw_span(b, t, k, x)
+    if ls == Empty || rs == Empty {
+        return Unproved(EmptyAssumption)
+    }
+    let Within(lo: a, hi: c) = ls else {
+        return Unproved(ExplorationCut)
+    }
+    let Within(lo: p, hi: q) = rs else {
+        return Unproved(ExplorationCut)
+    }
+    let mut first: Option[Divergence] = None
+    for (u, w) in [(a, p), (a, q), (c, p), (c, q)] {
+        let inputs: List[u64] = [int.truncate(u), int.truncate(w)]
+        let rewritten = Produces(int.truncate(rw_wrapped(op, u, w)))
+        let original = match rw_word_op(op, u, w) {
+            Some(v) => Produces(int.truncate(v)),
+            None => Traps,
+        }
+        if original != rewritten && option.is_none(first) {
+            first = Some(Divergence(
+                dimension: FailureDiverges,
+                site: k,
+                inputs: ir.dup(inputs),
+                original,
+                rewritten,
+            ))
+        }
+        ir.push(mut samples, Sample(rewrite: ordinal, inputs: take inputs, original, rewritten))
+    }
+    match take first {
+        Some(take d) => Refuted(take d),
+        None => Proved(NoOverflowInRange),
+    }
+}
+
+fn rw_judge_decide(b: ir.Body, t: u64, taken: bool) -> Verdict {
+    if t >= list.len(b.blocks) {
+        return Unproved(NotSupported)
+    }
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
+        return Unproved(NotSupported)
+    }
+    let mut steps = RW_RESOLVE_STEPS
+    match rw_resolve(b, t, ir.end(b.blocks[t].insts), c, mut steps) {
+        Known(bits) => {
+            let real = if bits != 0 {
+                y
+            } else {
+                n
+            }
+            let claimed = if taken {
+                y
+            } else {
+                n
+            }
+            if real == claimed {
+                Proved(DecidedCondition)
+            } else {
+                rw_divergence(ValueDiverges, t, [bits], Takes(real.id), Takes(claimed.id))
+            }
+        }
+        Cut => Unproved(ExplorationCut),
+        Varies => Unproved(NotConstant),
+    }
+}
+
+fn rw_writes(inst: ir.Inst) -> bool {
+    match inst {
+        ir.Place(..) | ir.Store(..) | ir.Drop(..) | ir.Call(..) => true,
+        _ => false,
+    }
+}
+
+fn rw_reads(inst: ir.Inst) -> bool {
+    match inst {
+        ir.Read(..) | ir.Locate(..) | ir.Call(..) => true,
+        _ => false,
+    }
+}
+
+// The first dimension in which running `k + 1` before `k` is observable:
+// a value one defines and the other uses, a step charge, a capacity check,
+// a trap moved across another trap or an effect, or memory or cleanup order.
+fn rw_conflict(b: ir.Body, k: u64) -> Option[Dimension] {
+    let x = b.insts[k]
+    let y = b.insts[k + 1]
+    let mut xu: List[u64] = ir.empty_list()
+    let mut xd: List[u64] = ir.empty_list()
+    let mut yu: List[u64] = ir.empty_list()
+    let mut yd: List[u64] = ir.empty_list()
+    ir.operands(b, x, mut xu, mut xd)
+    ir.operands(b, y, mut yu, mut yd)
+    for d in xd {
+        if list.contains(yu, d) || list.contains(yd, d) {
+            return Some(ValueDiverges)
+        }
+    }
+    for d in yd {
+        if list.contains(xu, d) {
+            return Some(ValueDiverges)
+        }
+    }
+    let tick = match (x, y) {
+        (ir.Tick(..), _) | (_, ir.Tick(..)) => true,
+        _ => false,
+    }
+    if tick {
+        return Some(StepsDiverge)
+    }
+    let capacity = match (x, y) {
+        (ir.Place(fail: Some(_), ..), _) | (_, ir.Place(fail: Some(_), ..)) => true,
+        _ => false,
+    }
+    if capacity {
+        return Some(MemoryDiverges)
+    }
+    let xf = option.is_some(ir.fail_of(b, x))
+    let yf = option.is_some(ir.fail_of(b, y))
+    if (xf && (yf || rw_writes(y))) || (yf && rw_writes(x)) {
+        return Some(FailureDiverges)
+    }
+    if b.origins[k].cleaning != b.origins[k + 1].cleaning
+        || (rw_writes(x) && (rw_reads(y) || rw_writes(y)))
+        || (rw_writes(y) && rw_reads(x)) {
+        return Some(EffectsDiverge)
+    }
+    None
+}
+
+fn rw_judge_exchange(b: ir.Body, k: u64) -> Verdict {
+    let Some(t) = rw_block_of(b, k) else {
+        return Unproved(NotSupported)
+    }
+    if k + 1 >= ir.end(b.blocks[t].insts) || ir.opens_handler(b, k) || ir.opens_handler(b, k + 1) {
+        return Unproved(NotSupported)
+    }
+    match rw_conflict(b, k) {
+        Some(d) => rw_divergence(d, k, [], Runs(k), Runs(k + 1)),
+        None => Proved(IndependentOperations),
+    }
+}
+
+fn rw_apply(mut b: ir.Body, rewrite: Rewrite) {
+    match rewrite {
+        Fold(inst: k, bits: bits) => {
+            let r = match b.insts[k] {
+                ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => r,
+                _ => return,
+            }
+            b.insts[k] = ir.Const(result: r, bits: bits)
+        }
+        Unchecked(
+            inst: k,
+        ) => if let ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) = b.insts[k] {
+            b.insts[k] = ir.Binary(op, ty, result: r, left: l, right: x, fail: None)
+        },
+        Decide(block: t, taken: taken) => if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term {
+            b.blocks[t].term = ir.Jump(
+                if taken {
+                    y
+                } else {
+                    n
+                },
+            )
+        },
+        Exchange(inst: k) => {
+            let first = b.insts[k]
+            b.insts[k] = b.insts[k + 1]
+            b.insts[k + 1] = first
+            let origin = b.origins[k]
+            b.origins[k] = b.origins[k + 1]
+            b.origins[k + 1] = origin
+        }
+    }
+}
+
+const RW_CLAIM_NONE: u8 = 0
+
+const RW_CLAIM_FOLD: u8 = 1
+
+const RW_CLAIM_UNCHECKED: u8 = 2
+
+const RW_CLAIM_FIRST: u8 = 3
+
+const RW_CLAIM_SECOND: u8 = 4
+
+fn rw_claim(mut claims: List[u8], k: u64, kind: u8) -> Result[(), ir.Invalid] {
+    if k >= list.len(claims) || claims[k] != RW_CLAIM_NONE {
+        return Error(ir.invalid(ir.After, "insts", k, "rewrite claimed twice or out of range"))
+    }
+    claims[k] = kind
+    Ok(())
+}
+
+// The mandatory check of an application: `b` must be `a` with exactly the
+// claimed rewrites and nothing else, and well formed.
+pkg fn check_rewrites(a: ir.Body, b: ir.Body, applied: List[Rewrite]) -> Result[(), ir.Invalid] {
+    ir.validate(b, ir.After)?
+    if a.task_base != b.task_base
+        || a.sites != b.sites
+        || a.raises != b.raises
+        || a.values != b.values
+        || a.slot_words != b.slot_words
+        || a.addresses != b.addresses
+        || a.steps != b.steps
+        || a.calls != b.calls
+        || a.edges != b.edges
+        || a.arms != b.arms
+        || a.pool != b.pool
+        || a.args != b.args
+        || a.spelling != b.spelling
+        || list.len(a.insts) != list.len(b.insts)
+        || list.len(a.blocks) != list.len(b.blocks) {
+        return Error(ir.invalid(ir.After, "body", 0, "changed a table no rewrite claims"))
+    }
+    let mut claims: List[u8] = ir.empty_list()
+    ir.fill(mut claims, list.len(a.insts), RW_CLAIM_NONE)
+    let mut folds: Map[u64, u64] = map.new()
+    let mut decided: Map[u64, bool] = map.new()
+    for rewrite in applied {
+        match rewrite {
+            Fold(inst: k, bits: bits) => {
+                rw_claim(mut claims, k, RW_CLAIM_FOLD)?
+                ir.map_insert(mut folds, k, bits)
+            }
+            Unchecked(inst: k) => rw_claim(mut claims, k, RW_CLAIM_UNCHECKED)?,
+            Exchange(inst: k) => {
+                rw_claim(mut claims, k, RW_CLAIM_FIRST)?
+                rw_claim(mut claims, k + 1, RW_CLAIM_SECOND)?
+            }
+            Decide(block: t, taken: taken) => {
+                if t >= list.len(a.blocks) || ir.map_contains(decided, t) {
+                    return Error(ir.invalid(
+                        ir.After,
+                        "blocks",
+                        t,
+                        "decision claimed twice or out of range",
+                    ))
+                }
+                ir.map_insert(mut decided, t, taken)
+            }
+        }
+    }
+    for t in 0u64 .. list.len(a.blocks) {
+        let x = a.blocks[t]
+        let y = b.blocks[t]
+        let term_ok = match (ir.map_get(decided, t), x.term) {
+            (Some(taken), ir.Branch(yes: p, no: q, ..)) => y.term
+                == ir.Jump(
+                    if taken {
+                        p
+                    } else {
+                        q
+                    },
+                ),
+            (Some(_), _) => false,
+            (None, _) => y.term == x.term,
+        }
+        if x.params != y.params || x.insts != y.insts || !term_ok {
+            return Error(ir.invalid(
+                ir.After,
+                "blocks",
+                t,
+                "changed control flow no rewrite claims",
+            ))
+        }
+    }
+    for k in 0u64 .. list.len(a.insts) {
+        let kind = claims[k]
+        let ok = if kind == RW_CLAIM_FOLD {
+            let bits = ir.map_get(folds, k)
+            match a.insts[k] {
+                ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => {
+                    bits != None
+                        && b.insts[k] == ir.Const(result: r, bits: option.unwrap(bits))
+                        && a.origins[k] == b.origins[k]
+                }
+                _ => false,
+            }
+        } else if kind == RW_CLAIM_UNCHECKED {
+            match a.insts[k] {
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: Some(_)) => {
+                    b.insts[k] == ir.Binary(op, ty, result: r, left: l, right: x, fail: None)
+                        && a.origins[k] == b.origins[k]
+                }
+                _ => false,
+            }
+        } else if kind == RW_CLAIM_FIRST {
+            b.insts[k] == a.insts[k + 1] && b.origins[k] == a.origins[k + 1]
+        } else if kind == RW_CLAIM_SECOND {
+            b.insts[k] == a.insts[k - 1] && b.origins[k] == a.origins[k - 1]
+        } else {
+            b.insts[k] == a.insts[k] && b.origins[k] == a.origins[k]
+        }
+        if !ok {
+            return Error(ir.invalid(
+                ir.After,
+                "insts",
+                k,
+                "changed an instruction no rewrite claims",
+            ))
+        }
+    }
+    Ok(())
+}

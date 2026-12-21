@@ -1,0 +1,527 @@
+fn rv_none() -> ir.Range {
+    ir.Range(start: 0, len: 0)
+}
+
+fn rv_v(id: u32) -> ir.ValueId {
+    ir.ValueId(id: id)
+}
+
+fn rv_edge(target: u32, start: u32, len: u32) -> ir.Edge {
+    ir.Edge(target: ir.BlockId(id: target), args: ir.Range(start: start, len: len))
+}
+
+fn rv_block(params: ir.Range, start: u32, len: u32, term: ir.Terminator) -> ir.Block {
+    ir.Block(params: params, insts: ir.Range(start: start, len: len), term: term)
+}
+
+fn rv_finish(take b: ir.Body) -> ir.Body {
+    let mut b = take b
+    list.fill(mut b.origins, list.len(b.insts), ir.Origin(site: 0, cleaning: false))
+    list.fill(mut b.raises, list.len(b.blocks), 0)
+    assert(ir.validate(b, ir.Before) == Ok(()))
+    take b
+}
+
+fn rv_add(ty: ir.Int, result: u32, left: u32, right: u32) -> ir.Inst {
+    ir.Binary(
+        op: ir.Add,
+        ty: ty,
+        result: rv_v(result),
+        left: rv_v(left),
+        right: rv_v(right),
+        fail: Some(ir.BlockId(id: 3)),
+    )
+}
+
+// 7 + 5, 5 < 7 and (5 < 7) * (7 + 5), then a branch on 5 < 7. Block 3 is
+// the overflow continuation.
+fn rv_chain() -> ir.Body {
+    let mut b = ir.empty()
+    b.values = 5
+    b.pool = [rv_v(4), rv_v(0)]
+    b
+        .insts = [
+        ir.Const(result: rv_v(0), bits: 7),
+        ir.Const(result: rv_v(1), bits: 5),
+        rv_add(ir.I64, 2, 0, 1),
+        ir.Compare(op: ir.Lt, ty: ir.I64, result: rv_v(3), left: rv_v(1), right: rv_v(0)),
+        ir.Binary(
+            op: ir.Mul,
+            ty: ir.I64,
+            result: rv_v(4),
+            left: rv_v(3),
+            right: rv_v(2),
+            fail: Some(ir.BlockId(id: 3)),
+        ),
+    ]
+    b.edges = [rv_edge(1, 0, 0), rv_edge(2, 0, 0)]
+    b
+        .blocks = [
+        rv_block(
+            rv_none(),
+            0,
+            5,
+            ir.Branch(condition: rv_v(3), yes: ir.EdgeId(id: 0), no: ir.EdgeId(id: 1)),
+        ),
+        rv_block(rv_none(), 5, 0, ir.Return(ir.Range(start: 0, len: 1))),
+        rv_block(rv_none(), 5, 0, ir.Return(ir.Range(start: 1, len: 1))),
+        rv_block(rv_none(), 5, 0, ir.Raise(cause: ir.Bounds, cleanup: None)),
+    ]
+    rv_finish(take b)
+}
+
+// `left + right` at `ty` over two constants, returned.
+fn rv_pair(ty: ir.Int, left: u64, right: u64) -> ir.Body {
+    let mut b = ir.empty()
+    b.values = 3
+    b.pool = [rv_v(2)]
+    b
+        .insts = [
+        ir.Const(result: rv_v(0), bits: left),
+        ir.Const(result: rv_v(1), bits: right),
+        rv_add(ty, 2, 0, 1),
+    ]
+    b
+        .blocks = [
+        rv_block(rv_none(), 0, 3, ir.Return(ir.Range(start: 0, len: 1))),
+        rv_block(rv_none(), 3, 0, ir.Unreachable),
+        rv_block(rv_none(), 3, 0, ir.Unreachable),
+        rv_block(rv_none(), 3, 0, ir.Raise(cause: ir.Bounds, cleanup: None)),
+    ]
+    rv_finish(take b)
+}
+
+fn rv_fold() -> lower.Verdict {
+    lower.Proved(lower.ExactConstants)
+}
+
+fn rv_verdicts(r: lower.Report) -> List[lower.Verdict] {
+    let mut out: List[lower.Verdict] = list.new()
+    for j in r.judged {
+        list.push(mut out, clone(j.verdict))
+    }
+    out
+}
+
+fn rv_lower(text: String) -> (check.Checked, List[ir.Body]) {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let Ok(take parsed) = check.read(take raw, 1048576) else {
+        fail("rv_lower: unread")
+    }
+    let mut m = take parsed
+    let c = match check.check(mut m) {
+        Ok(take c) => c,
+        Error(r) => fail("rv_lower: refused: \(r.message)"),
+    }
+    let bodies = match native.bodies(m, c) {
+        Ok(take bs) => bs,
+        Error(why) => fail("rv_lower: not lowered: \(why)"),
+    }
+    (take c, take bodies)
+}
+
+@test
+fn validated_rewrites_fold_a_constant_chain_and_decide_its_branch() {
+    let a = rv_chain()
+    let Ok(done) = lower.simplify(a) else {
+        fail("refused a well-formed body")
+    }
+    assert(
+        rv_verdicts(done.report)
+            == [rv_fold(), rv_fold(), rv_fold(), lower.Proved(lower.DecidedCondition)],
+    )
+    assert(
+        list.len(done.report.judged) == 4
+            && done.report.judged[0].rewrite == lower.Fold(inst: 2, bits: 12)
+            && done.report.judged[1].rewrite == lower.Fold(inst: 3, bits: 1)
+            && done.report.judged[2].rewrite == lower.Fold(inst: 4, bits: 12)
+            && done.report.judged[3].rewrite == lower.Decide(block: 0, taken: true),
+    )
+    let Some(w) = clone(done.body) else {
+        fail("kept the original body")
+    }
+    assert(w.insts[4] == ir.Const(result: rv_v(4), bits: 12))
+    assert(w.blocks[0].term == ir.Jump(ir.EdgeId(id: 0)))
+    // Once 5 < 7 is folded, a branch on it that claims the false edge is
+    // refuted at the branch, and only the fold is applied.
+    let Ok(
+        wrong,
+    ) = lower.rewrite_with(
+        a,
+        [lower.Fold(inst: 3, bits: 1), lower.Decide(block: 0, taken: false)],
+    ) else {
+        fail("refused a well-formed body")
+    }
+    let Some(kept) = clone(wrong.body) else {
+        fail("dropped the proved fold")
+    }
+    assert(kept.blocks[0].term == a.blocks[0].term)
+    assert(
+        rv_verdicts(wrong.report)
+            == [
+                rv_fold(),
+                lower
+                    .Refuted(lower.Divergence(
+                    dimension: lower.ValueDiverges,
+                    site: 0,
+                    inputs: [1],
+                    original: lower.Takes(0),
+                    rewritten: lower.Takes(1),
+                )),
+            ],
+    )
+}
+
+@test
+fn rewritten_lowered_programs_compute_what_the_source_says() {
+    let text =
+        #|fn pick(x: i64) -> i64 {
+        #|    let a: i64 = 6
+        #|    let b: i64 = 7
+        #|    let c = a * b
+        #|    if c > 40 { (x & 7) + (c - 40) } else { 0 }
+        #|}
+        #|fn main() -> u64 {
+        #|    let r = pick(-23) + pick(5)
+        #|    if r == 10 { 1 } else { 0 }
+        #|}
+        #|
+    let (c, bodies) = rv_lower(text)
+    assert(rn_start_in(rn_vm(), c, clone(bodies)).result == Some([1]))
+    let mut rewritten: List[ir.Body] = list.new()
+    let mut proved = 0u64
+    let mut refuted = 0u64
+    for b in bodies {
+        let Ok(done) = lower.simplify(b) else {
+            fail("refused a lowered body")
+        }
+        for v in rv_verdicts(done.report) {
+            match v {
+                lower.Proved(_) => {
+                    proved += 1
+                }
+                lower.Refuted(_) => {
+                    refuted += 1
+                }
+                lower.Unproved(_) => {}
+            }
+        }
+        list.push(
+            mut rewritten,
+            match clone(done.body) {
+                Some(take w) => w,
+                None => clone(b),
+            },
+        )
+    }
+    // 6 * 7 and 42 > 40 are constants; the proposer's own guesses are all
+    // sound here, so none is refuted.
+    assert(proved >= 2 && refuted == 0)
+    assert(rewritten != bodies)
+    // -23 & 7 is 1 and 5 & 7 is 5, so pick gives 3 and 7, before and after.
+    let ran = rn_start_in(rn_vm(), c, rewritten)
+    assert(ran.result == Some([1]))
+}
+
+@test
+fn validated_rewrites_refuse_folds_and_unchecked_arithmetic_that_hide_overflow() {
+    // 100 + 100 at i8 traps; the proposer's wrapping word is 200.
+    let Ok(narrow) = lower.simplify(rv_pair(ir.I8, 100, 100)) else {
+        fail("refused a well-formed body")
+    }
+    assert(narrow.body == None)
+    assert(
+        rv_verdicts(narrow.report)
+            == [
+                lower
+                    .Refuted(lower.Divergence(
+                    dimension: lower.FailureDiverges,
+                    site: 2,
+                    inputs: [100, 100],
+                    original: lower.Traps,
+                    rewritten: lower.Produces(200),
+                )),
+            ],
+    )
+    // The same fold at i16 is exact.
+    let Ok(wide) = lower.simplify(rv_pair(ir.I16, 100, 100)) else {
+        fail("refused a well-formed body")
+    }
+    assert(rv_verdicts(wide.report) == [lower.Proved(lower.ExactConstants)])
+    // A word claimed for a narrow operand that is not sign-extended has no
+    // meaning at i8, so nothing is proved from it.
+    let Ok(
+        raw,
+    ) = lower.rewrite_with(rv_pair(ir.I8, 200, 1), [lower.Fold(inst: 2, bits: 201)]) else {
+        fail("refused a well-formed body")
+    }
+    assert(rv_verdicts(raw.report) == [lower.Unproved(lower.NotCanonical)] && raw.body == None)
+    // x + 1 for an unknown x traps at the largest x; dropping the check
+    // would wrap it to the smallest.
+    let mut b = ir.empty()
+    b.values = 3
+    b.pool = [rv_v(0), rv_v(2)]
+    b.insts = [ir.Const(result: rv_v(1), bits: 1), rv_add(ir.I64, 2, 0, 1)]
+    b
+        .blocks = [
+        rv_block(ir.Range(start: 0, len: 1), 0, 2, ir.Return(ir.Range(start: 1, len: 1))),
+        rv_block(rv_none(), 2, 0, ir.Unreachable),
+        rv_block(rv_none(), 2, 0, ir.Unreachable),
+        rv_block(rv_none(), 2, 0, ir.Raise(cause: ir.Bounds, cleanup: None)),
+    ]
+    let b = rv_finish(take b)
+    let Ok(open) = lower.rewrite_with(b, [lower.Unchecked(inst: 1)]) else {
+        fail("refused a well-formed body")
+    }
+    assert(open.body == None)
+    let largest: u64 = 9223372036854775807
+    let smallest: u64 = 9223372036854775808
+    assert(
+        rv_verdicts(open.report)
+            == [
+                lower
+                    .Refuted(lower.Divergence(
+                    dimension: lower.FailureDiverges,
+                    site: 1,
+                    inputs: [largest, 1],
+                    original: lower.Traps,
+                    rewritten: lower.Produces(smallest),
+                )),
+            ],
+    )
+    // The corners the rule evaluated are reported as samples, apart from
+    // the verdict, and include the one that diverged.
+    assert(!list.is_empty(open.report.samples))
+    let mut seen = false
+    for s in open.report.samples {
+        if s.inputs == [largest, 1] && s.original == lower.Traps {
+            seen = true
+        }
+    }
+    assert(seen)
+}
+
+// Instruction 2 of `rv_ordered`, swapped with instruction 3, and the first
+// dimension in which the order shows.
+fn rv_swapped(second: ir.Inst, third: ir.Inst) -> lower.Verdict {
+    let mut b = ir.empty()
+    b.values = 4
+    b.pool = [rv_v(0)]
+    b.slot_words = [1]
+    b.addresses = [ir.AddressRow(base: ir.SlotBase(ir.SlotId(id: 0)), steps: rv_none())]
+    b
+        .calls = [
+        ir.CallRow(
+            callee: ir.Direct(0),
+            args: rv_none(),
+            results: rv_none(),
+            fail: Some(ir.BlockId(id: 1)),
+        ),
+    ]
+    b
+        .insts = [
+        ir.Const(result: rv_v(0), bits: 3),
+        ir.Place(address: ir.AddressId(id: 0), fail: None),
+        second,
+        third,
+    ]
+    b
+        .blocks = [
+        rv_block(rv_none(), 0, 4, ir.Return(ir.Range(start: 0, len: 1))),
+        rv_block(rv_none(), 4, 0, ir.Raise(cause: ir.Bounds, cleanup: None)),
+    ]
+    let b = rv_finish(take b)
+    let Ok(done) = lower.rewrite_with(b, [lower.Exchange(inst: 2)]) else {
+        fail("refused a well-formed body")
+    }
+    let verdicts = rv_verdicts(done.report)
+    assert(list.len(verdicts) == 1)
+    if let lower.Proved(_) = verdicts[0] {
+        let Some(w) = clone(done.body) else {
+            fail("proved but kept the original body")
+        }
+        assert(w.insts[2] == third && w.insts[3] == second)
+    } else {
+        assert(done.body == None)
+    }
+    clone(verdicts[0])
+}
+
+fn rv_order_shows(d: lower.Dimension) -> lower.Verdict {
+    lower
+        .Refuted(lower.Divergence(
+        dimension: d,
+        site: 2,
+        inputs: [],
+        original: lower.Runs(2),
+        rewritten: lower.Runs(3),
+    ))
+}
+
+@test
+fn validated_rewrites_refuse_reorderings_that_change_values_effects_or_charges() {
+    let slot = ir.AddressId(id: 0)
+    let c1 = ir.Const(result: rv_v(1), bits: 1)
+    let use1 = ir.Compare(op: ir.Eq, ty: ir.I64, result: rv_v(2), left: rv_v(1), right: rv_v(0))
+    let other = ir.Compare(op: ir.Lt, ty: ir.I64, result: rv_v(3), left: rv_v(0), right: rv_v(0))
+    let store = ir.Store(address: slot, value: rv_v(0))
+    let read = ir.Read(result: rv_v(1), address: slot)
+    let call = ir.Call(call: ir.CallId(id: 0))
+    let tick = ir.Tick(fail: Some(ir.BlockId(id: 1)))
+    // Independent pure operations commute.
+    assert(rv_swapped(c1, other) == lower.Proved(lower.IndependentOperations))
+    // A definition and its use do not.
+    assert(rv_swapped(c1, use1) == rv_order_shows(lower.ValueDiverges))
+    // A read moved before the store it follows sees the old word.
+    assert(rv_swapped(store, read) == rv_order_shows(lower.EffectsDiverge))
+    // A charge moved across a constant changes where the step budget runs out.
+    assert(rv_swapped(c1, tick) == rv_order_shows(lower.StepsDiverge))
+    // A call that can fail moved before a store changes what its failure sees.
+    assert(rv_swapped(store, call) == rv_order_shows(lower.FailureDiverges))
+}
+
+@test
+fn validated_rewrites_prove_nothing_from_unsatisfiable_guards_or_cut_off_loops() {
+    // x % 0 never produces a value, so x % 0 + 1 is never reached and a
+    // bound derived from it is vacuous. Dropping the add's check stays open.
+    let mut g = ir.empty()
+    g.values = 5
+    g.pool = [rv_v(0), rv_v(4)]
+    g
+        .insts = [
+        ir.Const(result: rv_v(1), bits: 0),
+        ir.Binary(
+            op: ir.Rem,
+            ty: ir.I64,
+            result: rv_v(2),
+            left: rv_v(0),
+            right: rv_v(1),
+            fail: Some(ir.BlockId(id: 3)),
+        ),
+        ir.Const(result: rv_v(3), bits: 1),
+        rv_add(ir.I64, 4, 2, 3),
+    ]
+    g
+        .blocks = [
+        rv_block(ir.Range(start: 0, len: 1), 0, 4, ir.Return(ir.Range(start: 1, len: 1))),
+        rv_block(rv_none(), 4, 0, ir.Unreachable),
+        rv_block(rv_none(), 4, 0, ir.Unreachable),
+        rv_block(rv_none(), 4, 0, ir.Raise(cause: ir.Bounds, cleanup: None)),
+    ]
+    let g = rv_finish(take g)
+    let Ok(guarded) = lower.simplify(g) else {
+        fail("refused a well-formed body")
+    }
+    assert(guarded.body == None)
+    assert(rv_verdicts(guarded.report) == [lower.Unproved(lower.EmptyAssumption)])
+    // The same add after x % 7 is bounded by [-6, 6] and loses its check.
+    let mut h = clone(g)
+    h.insts[0] = ir.Const(result: rv_v(1), bits: 7)
+    let Ok(bounded) = lower.simplify(h) else {
+        fail("refused a well-formed body")
+    }
+    assert(rv_verdicts(bounded.report) == [lower.Proved(lower.NoOverflowInRange)])
+    let Some(w) = clone(bounded.body) else {
+        fail("kept the original body")
+    }
+    assert(
+        w.insts[3]
+            == ir.Binary(
+                op: ir.Add,
+                ty: ir.I64,
+                result: rv_v(4),
+                left: rv_v(2),
+                right: rv_v(3),
+                fail: None,
+            ),
+    )
+    // A loop passes its parameter back unchanged, so the parameter is 5 on
+    // every iteration, but showing that means assuming it. The lookup runs
+    // out of steps and the fold of p + 1 stays open.
+    let mut l = ir.empty()
+    l.values = 5
+    l.pool = [rv_v(0), rv_v(1), rv_v(1), rv_v(3)]
+    l
+        .insts = [
+        ir.Const(result: rv_v(0), bits: 5),
+        ir.Const(result: rv_v(2), bits: 1),
+        rv_add(ir.I64, 3, 1, 2),
+        ir.Compare(op: ir.Lt, ty: ir.I64, result: rv_v(4), left: rv_v(3), right: rv_v(2)),
+    ]
+    l.edges = [rv_edge(1, 0, 1), rv_edge(1, 2, 1), rv_edge(2, 0, 0)]
+    l
+        .blocks = [
+        rv_block(rv_none(), 0, 1, ir.Jump(ir.EdgeId(id: 0))),
+        rv_block(
+            ir.Range(start: 1, len: 1),
+            1,
+            3,
+            ir.Branch(condition: rv_v(4), yes: ir.EdgeId(id: 1), no: ir.EdgeId(id: 2)),
+        ),
+        rv_block(rv_none(), 4, 0, ir.Return(ir.Range(start: 3, len: 1))),
+        rv_block(rv_none(), 4, 0, ir.Raise(cause: ir.Bounds, cleanup: None)),
+    ]
+    let l = rv_finish(take l)
+    let Ok(looped) = lower.rewrite_with(l, [lower.Fold(inst: 2, bits: 6)]) else {
+        fail("refused a well-formed body")
+    }
+    assert(looped.body == None)
+    assert(rv_verdicts(looped.report) == [lower.Unproved(lower.ExplorationCut)])
+    // Entered only from the entry block, the same parameter is 5.
+    let mut once = clone(l)
+    once.blocks[1].term = ir.Jump(ir.EdgeId(id: 2))
+    let Ok(entered) = lower.rewrite_with(once, [lower.Fold(inst: 2, bits: 6)]) else {
+        fail("refused a well-formed body")
+    }
+    assert(rv_verdicts(entered.report) == [lower.Proved(lower.ExactConstants)])
+}
+
+@test
+fn malformed_ir_and_unclaimed_changes_stop_compilation() {
+    let mut bad = rv_chain()
+    bad.insts[0] = ir.Place(address: ir.AddressId(id: 1), fail: None)
+    let Error(fault) = lower.simplify(bad) else {
+        fail("accepted malformed IR")
+    }
+    assert(fault.phase == ir.Before && fault.table == "insts" && fault.row == 0)
+    let Error(text) = native.compile_target(bad, 0, member.X86_64Linux) else {
+        fail("compiled malformed IR")
+    }
+    assert(string.contains(
+        text,
+        "rewrite validation refused: checked IR before rewrite validation: insts[0]: ",
+    ))
+    // The check of an application rejects any change no proved rewrite claims.
+    let a = rv_chain()
+    let applied: List[lower.Rewrite] = [lower.Fold(inst: 2, bits: 12)]
+    let Ok(done) = lower.rewrite_with(a, applied) else {
+        fail("refused a well-formed body")
+    }
+    let Some(w) = clone(done.body) else {
+        fail("kept the original body")
+    }
+    assert(lower.check_rewrites(a, w, applied) == Ok(()))
+    let mut tampered = clone(w)
+    tampered.insts[1] = ir.Const(result: rv_v(1), bits: 6)
+    let Error(changed) = lower.check_rewrites(a, tampered, applied) else {
+        fail("accepted an unclaimed change")
+    }
+    assert(changed.phase == ir.After && changed.table == "insts" && changed.row == 1)
+    let Error(misclaimed) = lower.check_rewrites(a, w, [lower.Fold(inst: 2, bits: 13)]) else {
+        fail("accepted a fold to another word")
+    }
+    assert(misclaimed.table == "insts" && misclaimed.row == 2)
+    let Error(
+        twice,
+    ) = lower.check_rewrites(a, w, [lower.Fold(inst: 2, bits: 12), lower.Unchecked(inst: 2)]) else {
+        fail("accepted a site claimed twice")
+    }
+    assert(twice.table == "insts" && twice.row == 2)
+    let mut moved = clone(w)
+    moved.blocks[0].term = ir.Jump(ir.EdgeId(id: 1))
+    let Error(flow) = lower.check_rewrites(a, moved, applied) else {
+        fail("accepted an unclaimed decision")
+    }
+    assert(flow.table == "blocks" && flow.row == 0)
+}
