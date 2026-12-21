@@ -77,6 +77,50 @@ The smoke test checks raw startup refusal and a launcher-backed lookup.
 A separate wire client uses the same compiled grant table to check wrong
 instances and names outside the grant before a successful lookup.
 
+## Pinned Place client on Linux
+
+ABI03 `issue_libexec` (zero-based slot 10) reserves flags `5` for
+`libexec/hirsel/place-client`. Both the 36-slot launcher table and the
+Direct ABI stay unchanged. Darwin refuses this mode.
+
+The prepared caller opens the installed helper, checks its ELF header and
+SHA-256 pin, and passes the open file, toolchain root and workspace directory
+as usual. The identity words are `[device, inode, byte_length, 5]`.
+
+| Spec index | Contents |
+|---|---|
+| 0 | `libexec/hirsel/place-client` |
+| 1 | Raw pin-verified ELF bytes, up to 256 MiB, in the usual target-directory position |
+| 2 | `place-client` (child argv[0]) |
+| 3–9 | Mode, WebSocket URL, credential variable name or empty, decimal timeout in ms, TLS profile, stream hex or empty, local manifest digest hex or empty |
+| 10 onward | Remaining command arguments |
+
+Terminate every string with exactly one NUL. Spec 1 is binary. The launcher
+compares it with the open owner-only 0500 file and checks the installed
+path and identity. It specializes a private copy, seals it and starts the
+child with specs 2 onward, inherited stdin/stdout/stderr and the workspace
+as cwd. It returns the usual child handle for `exec.wait`.
+
+Build the helper with Stdin, Stdout, Stderr, Clock, Random, Tasks, one Net
+grant containing 21 semicolon-separated copies of `Connect 192.0.2.1/32 1-1`,
+and `Env=HIRSEL_PLACE_CREDENTIAL`. No Dir is granted. The launcher replaces
+all 21 rows before execution. Up to 16 distinct addresses receive Connect
+for the selected port only. DNS names receive Resolve for that name with
+answers fixed at launch. Only `wss` receives TLS System for the host and port.
+The last three rows hold the host text outside the active rule list.
+
+Use `ws://` or `wss://` with a DNS name, IPv4 address or bracketed IPv6
+address. The port defaults to 80 or 443 respectively. The path may be
+empty, `/`, `/hirsel` or `/place/<key>/hirsel`. Userinfo, queries and
+fragments are refused. A nonempty credential selector must match
+`[A-Za-z_][A-Za-z0-9_]*`. Only its exact value is exposed to Env under
+`HIRSEL_PLACE_CREDENTIAL`. An empty selector or missing variable leaves
+that entry absent. A present empty value stays empty.
+
+The Linux x86-64 `--slots` fixture exercises this boundary using a disposable
+Direct program, loopback sockets and synthetic credentials. Refusals require
+no child and empty output on both streams.
+
 ## Sealed test credentials
 
 `issue_test_rights` (slot 35) starts a selected test like `issue_piped`,
