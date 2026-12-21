@@ -1,0 +1,174 @@
+fn initial(d: Dir, wide: bool) -> git.repository.Repository waits {
+    if wide {
+        result
+            .unwrap(std.file.write(
+            d,
+            "config",
+            b"[core]\nrepositoryFormatVersion = 1\n[extensions]\nobjectFormat = sha256\n",
+        ))
+    }
+    let repo = result.unwrap(git.repository.open(d, d))
+    let tree = result.unwrap(git.repository.write(repo, Tree, b""))
+    let who = "Writer <writer@example.org> 1000000000 +0000"
+    let raw = "tree \(git.object.hex(tree))\nauthor \(who)\ncommitter \(who)\n\nbase\n"
+    let id = result.unwrap(git.repository.write(repo, Commit, string.as_bytes(raw)))
+    let _ = result.unwrap(std.dir.create_dir_all(d, "refs/heads"))
+    result.unwrap(std.file.write(d, "refs/heads/main", string.as_bytes("\(git.object.hex(id))\n")))
+    result.unwrap(std.file.write(d, "HEAD", b"ref: refs/heads/main\n"))
+    take repo
+}
+
+fn author() -> Author {
+    Author(name: "Author", email: "author@example.org", seconds: 1000000001)
+}
+
+fn add(
+    mut repo: git.repository.Repository,
+    stack: Stack,
+    path: git.object.Path,
+    body: Bytes,
+) -> Stack waits {
+    let source = result.unwrap(checkout(mut repo, stack))
+    let change = result
+        .unwrap(views.workspace.edit(
+        mut repo,
+        source,
+        path,
+        None,
+        Some(views.workspace.Content(mode: File, body: clone(body))),
+    ))
+    result.unwrap(push(mut repo, stack, change, author(), "new file"))
+}
+
+@test
+fn competing_proposals_and_undo(scratch: Dir) -> Result[(), ()] waits {
+    for wide in [false, true] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(scratch, mut name))
+        let mut repo = initial(d, wide)
+        let mut peer = result.unwrap(git.repository.open(d, d))
+        let path = option.unwrap(git.object.path(b"note"))
+        let extra = option.unwrap(git.object.path(b"extra"))
+        let first = result.unwrap(begin(mut repo, "review", "HEAD"))
+        let second = result.unwrap(begin(mut peer, "review", "HEAD"))
+        let stale = result.unwrap(checkout(mut peer, second))
+        let alice = add(mut repo, first, path, b"alice")
+        let bob = add(mut peer, second, path, b"bob")
+        let top = add(mut repo, alice, extra, b"details")
+        let Error("stale workspace base") = push(mut repo, top, stale, author(), "old") else {
+            fail("stack accepted unrelated workspace")
+        }
+        let proposal = "refs/proposals/review"
+        assert(git.repository.direct(repo, proposal) == Ok(None))
+        result
+            .unwrap(std.file.write(d, "HEAD", string.as_bytes("\(git.object.hex(tip(bob).id))\n")))
+        let refs = result.unwrap(std.dir.create_dir_all(d, "refs/proposals"))
+        result.unwrap(std.file.write(refs, "review.lock", b"foreign"))
+        assert(publish(repo, top) == Ok(Busy))
+        assert(git.repository.direct(repo, proposal) == Ok(None))
+        result.unwrap(host.remove(refs, "review.lock"))
+        assert(publish(repo, top) == Ok(Applied))
+        let mut reopened = result.unwrap(git.repository.open(d, d))
+        assert(publish(reopened, top) == Ok(Already))
+        let Ok(Stale(Some(winner))) = publish(peer, bob) else {
+            fail("competing proposal was not refused")
+        }
+        assert(winner == tip(top).id)
+        assert(git.repository.revision(mut peer, proposal) == Ok(tip(top)))
+        assert(git.repository.revision(mut peer, "HEAD") == Ok(tip(bob)))
+        assert(git.repository.revision(mut peer, "refs/heads/main") == Ok(tip(first)))
+        let sides = option.unwrap(result.unwrap(conflict(mut peer, bob, winner, path)))
+        assert(sides.base == None)
+        assert(sides.observed == Some(views.workspace.Content(mode: File, body: b"alice")))
+        assert(sides.proposed == Some(views.workspace.Content(mode: File, body: b"bob")))
+        assert(conflict(mut peer, bob, winner, extra) == Ok(None))
+        let Error("stale proposal base") = begin(mut peer, "review", "HEAD") else {
+            fail("accepted unrelated tip")
+        }
+        let current = result.unwrap(begin(mut reopened, "review", proposal))
+        let revert = result.unwrap(undo(mut reopened, current, author()))
+        let rival = add(mut peer, current, option.unwrap(git.object.path(b"rival")), b"another")
+        assert(publish(reopened, revert) == Ok(Applied))
+        assert(publish(peer, rival) == Ok(Stale(Some(clone(tip(revert).id)))))
+        assert(git.repository.revision(mut repo, "\(proposal)^") == Ok(tip(top)))
+        assert(git.repository.revision(mut repo, "\(proposal)^^") == Ok(tip(alice)))
+        assert(tip(revert).tree == tip(alice).tree && tip(revert).id != tip(alice).id)
+        assert(git.repository.revision(mut repo, proposal) == Ok(tip(revert)))
+        result.unwrap(std.file.write(refs, "review", b"ref: refs/heads/main\n"))
+        let Error(_) = publish(peer, rival) else {
+            fail("followed a symbolic proposal")
+        }
+        assert(git.repository.revision(mut repo, "refs/heads/main") == Ok(tip(first)))
+        result.unwrap(std.dir.remove_all(scratch, name))
+    }
+    Ok(())
+}
+
+fn lines(start: u64, removed: u64, added: u64) -> Hunk {
+    Hunk(path: option.unwrap(git.object.path(b"file")), operation: Modify, start, removed, added)
+}
+
+fn applied(stack: String, hunk: Hunk) -> AppliedHunk {
+    AppliedHunk(
+        stack: clone(stack),
+        commit: git.object.identify(Sha1, Commit, string.as_bytes(stack)),
+        hunk: clone(hunk),
+    )
+}
+
+@test
+fn independent_sequential_and_shared_context() {
+    let initial = applied("a", lines(10, 1, 1))
+    let shifted = applied("b", lines(2, 0, 4))
+    let history: List[AppliedHunk] = [clone(initial), clone(shifted)]
+    assert(result.unwrap(dependencies(history, lines(10, 1, 1), 0)) == [])
+    assert(
+        result.unwrap(dependencies(history, lines(14, 1, 1), 0))
+            == [Dependency(stack: "a", commit: clone(initial.commit), reason: Overlap)],
+    )
+    assert(
+        result.unwrap(dependencies(history, lines(15, 1, 1), 1))
+            == [Dependency(stack: "a", commit: clone(initial.commit), reason: SharedContext)],
+    )
+    let chain: List[AppliedHunk] = [clone(initial), applied("b", lines(10, 1, 2))]
+    let hints = result.unwrap(dependencies(chain, lines(11, 1, 1), 0))
+    assert(list.len(hints) == 2 && hints[0].stack == "b" && hints[1].stack == "a")
+    let mut unrelated = lines(10, 1, 1)
+    unrelated.path = option.unwrap(git.object.path(b"elsewhere"))
+    assert(result.unwrap(dependencies(chain, unrelated, 3)) == [])
+}
+
+@test
+fn deletion_and_recreation() {
+    let mut removed = lines(0, 8, 0)
+    removed.operation = Delete
+    let mut create = lines(0, 0, 1)
+    create.operation = Create
+    let history: List[AppliedHunk] = [applied("old", lines(0, 1, 1)), applied("delete", removed)]
+    assert(
+        result.unwrap(dependencies(history, create, 0))
+            == [
+                Dependency(
+                    stack: "delete",
+                    commit: clone(history[1].commit),
+                    reason: FileLifecycle,
+                ),
+            ],
+    )
+    let anchor: List[AppliedHunk] = [applied("erase", lines(4, 2, 0))]
+    assert(
+        result.unwrap(dependencies(anchor, lines(4, 0, 1), 0))
+            == [Dependency(stack: "erase", commit: clone(anchor[0].commit), reason: Overlap)],
+    )
+}
+
+@test
+fn competing_insertions_share_an_anchor() {
+    let insertion = applied("first", lines(3, 0, 2))
+    let history: List[AppliedHunk] = [clone(insertion)]
+    assert(
+        result.unwrap(dependencies(history, lines(3, 0, 1), 0))
+            == [Dependency(stack: "first", commit: clone(insertion.commit), reason: Overlap)],
+    )
+    assert(result.unwrap(dependencies(history, lines(5, 0, 1), 0)) == [])
+}

@@ -1,0 +1,142 @@
+pub opaque type Stack {
+    name: String,
+    expected: Option[git.object.Id],
+    start: git.repository.Revision,
+    head: git.repository.Revision,
+}
+
+pub type Author {
+    name: String,
+    email: String,
+    seconds: u64,
+}
+
+/// Start from a pinned revision. Continuing a published stack requires its current tip.
+pub fn begin(
+    mut repo: git.repository.Repository,
+    topic: String,
+    revision: String,
+) -> Result[Stack, String] waits {
+    let name = "refs/proposals/\(topic)"
+    if !git.repository.valid_ref(name) || string.is_empty(topic) {
+        return Error("invalid proposal name")
+    }
+    let start = git.repository.revision(mut repo, revision)?
+    let expected = git.repository.direct(repo, name)?
+    if let Some(old) = view expected && old != start.id {
+        return Error("stale proposal base")
+    }
+    Ok(Stack(name: take name, expected: take expected, start: clone(start), head: take start))
+}
+
+pub fn tip(stack: Stack) -> git.repository.Revision {
+    clone(stack.head)
+}
+
+pub fn checkout(
+    mut repo: git.repository.Repository,
+    stack: Stack,
+) -> Result[views.workspace.Snapshot, String] waits {
+    views.workspace.capture(mut repo, git.object.hex(stack.head.id))
+}
+
+fn identity(value: String) -> bool {
+    if string.is_empty(string.trim_ascii(value)) {
+        return false
+    }
+    for byte in string.as_bytes(value) {
+        if byte < 32 || byte == 127 || byte == b'<' || byte == b'>' {
+            return false
+        }
+    }
+    true
+}
+
+fn commit(
+    repo: git.repository.Repository,
+    stack: Stack,
+    tree: git.object.Id,
+    author: Author,
+    message: String,
+) -> Result[Stack, String] waits {
+    if !identity(author.name) || !identity(author.email) || string.contains(message, "\0") {
+        return Error("invalid Git commit metadata")
+    }
+    let who = "\(author.name) <\(author.email)> \(author.seconds) +0000"
+    let raw = "tree \(git.object.hex(tree))\nparent \(git.object.hex(stack.head.id))\nauthor \(who)\ncommitter \(who)\n\n\(message)\n"
+    let id = git.repository.write(repo, Commit, string.as_bytes(raw))?
+    let mut next = clone(stack)
+    next.head = git.repository.Revision(id: take id, tree: clone(tree))
+    Ok(take next)
+}
+
+/// Persist an ordinary single-parent commit. The proposal remains unchanged until publish.
+pub fn push(
+    mut repo: git.repository.Repository,
+    stack: Stack,
+    snapshot: views.workspace.Snapshot,
+    author: Author,
+    message: String,
+) -> Result[Stack, String] waits {
+    if views.workspace.base(snapshot) != stack.head {
+        return Error("stale workspace base")
+    }
+    views.workspace.persist(mut repo, snapshot)?
+    commit(repo, stack, views.workspace.root(snapshot), author, message)
+}
+
+/// Append the first parent's tree as a new commit, retaining the undone commit in history.
+pub fn undo(
+    mut repo: git.repository.Repository,
+    stack: Stack,
+    author: Author,
+) -> Result[Stack, String] waits {
+    if stack.head == stack.start && stack.expected == None {
+        return Error("empty proposal")
+    }
+    let id = git.object.hex(stack.head.id)
+    let parent = git.repository.revision(mut repo, "\(id)^")?
+    commit(repo, stack, parent.tree, author, "Undo \(id)")
+}
+
+/// A lost reply can be retried with the identical stack. Equality of IDs does not detect ABA.
+pub fn publish(
+    repo: git.repository.Repository,
+    stack: Stack,
+) -> Result[git.repository.Publication, String] waits {
+    if stack.head == stack.start {
+        return Error("empty proposal")
+    }
+    git.repository.publish(repo, stack.name, stack.expected, stack.head.id)
+}
+
+pub type Conflict: key {
+    path: git.object.Path,
+    base: Option[views.workspace.Content],
+    proposed: Option[views.workspace.Content],
+    observed: Option[views.workspace.Content],
+}
+
+/// Show both sides of a divergent file edit without installing conflict markers.
+pub fn conflict(
+    mut repo: git.repository.Repository,
+    stack: Stack,
+    observed: git.object.Id,
+    path: git.object.Path,
+) -> Result[Option[Conflict], String] waits {
+    let original = views.workspace.capture(mut repo, git.object.hex(stack.start.id))?
+    let proposed = checkout(mut repo, stack)?
+    let current = views.workspace.capture(mut repo, git.object.hex(observed))?
+    let base = views.workspace.read(mut repo, original, path)?
+    let left = views.workspace.read(mut repo, proposed, path)?
+    let right = views.workspace.read(mut repo, current, path)?
+    if left == right || left == base || right == base {
+        return Ok(None)
+    }
+    Ok(Some(Conflict(
+        path: clone(path),
+        base: take base,
+        proposed: take left,
+        observed: take right,
+    )))
+}
