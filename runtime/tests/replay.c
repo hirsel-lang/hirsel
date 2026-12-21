@@ -37,6 +37,29 @@ static int mismatch;
 static struct { word now, result; byte random[32], file[5], digest[32]; uint16_t port; } observed, saved;
 static byte handover[] = {11,0,0,0,1,0,8,41,0,0,0,0,0,0,0};
 
+static void check_epoch(void *ctx, word clock, word expected) {
+    assert(!hirsel_core_seat_right(ctx, clock, 12, 1));
+    assert(hirsel_core_seat_right(ctx, clock, 12, 0) == expected);
+    hirsel_outcome r = hirsel_core_host_clock(ctx, 12, clock, 0, 0, 0);
+    assert(!r.status && !r.error && !r.written && r.value == expected);
+    assert(hirsel_core_seat_right(ctx, clock, 12, 0) == expected);
+}
+
+static word expected_epoch;
+static byte clock_root(void *ctx, word *cfg, byte *out) {
+    (void)out;
+    check_epoch(ctx, 3, expected_epoch);
+    if (cfg[4]) {
+        hirsel_outcome now = hirsel_core_host_clock(ctx, 11, 3, 0, 0, 0);
+        assert(!now.status && !now.error && (now.value != 0) == expected_epoch);
+    }
+    check_epoch(ctx, 4, 0);
+    hirsel_outcome supplied = hirsel_core_provide_clock(ctx, 42, 0, 0);
+    assert(!supplied.status && !supplied.error && supplied.value);
+    check_epoch(ctx, supplied.value, 0);
+    return 0;
+}
+
 static byte worker(word *ctx, word *output, void *input) {
     word value = *(word *)input;
     assert(hirsel_core_step_remaining(ctx) == 25);
@@ -90,6 +113,7 @@ static byte root(void *ctx, word *cfg, byte *out) {
     hirsel_provider *p = (void *)cfg[5];
     word *grants = (void *)cfg[3];
     assert(cfg[4] == 5 && grants[0] == 3 && grants[1] == 4 && grants[2] == 1 && grants[3] == 2 && grants[4] == 10);
+    check_epoch(ctx, grants[0], 0);
     observed.now = hirsel_core_host_clock(ctx,11,grants[0],0,0,0).value;
     assert(observed.now);
     hirsel_buffer buf = {observed.random, 0, sizeof observed.random};
@@ -143,6 +167,8 @@ static byte root(void *ctx, word *cfg, byte *out) {
 static byte direct(void *ctx, word *cfg, byte *out) {
     (void)out;
     word *grants = (void *)cfg[3];
+    check_epoch(ctx, grants[0], 1);
+    check_epoch(ctx, grants[1], 0);
     byte data[32] = {0};
     hirsel_buffer buf = {data,0,sizeof data};
     assert(!hirsel_core_host_io(ctx,18,grants[1],&buf,0,0).error && buf.len == 32);
@@ -186,6 +212,7 @@ static hirsel_step wrap_issue(void *state, void *raw, word task) {
 static byte wrap_entry(void *ctx, word *cfg, byte *out) {
     (void)cfg;
     (void)out;
+    check_epoch(ctx, 3, 0);
     byte data[4] = {0};
     hirsel_buffer buf = {data,0,sizeof data};
     hirsel_outcome result = hirsel_core_secret_wrap(ctx,17,23,&buf,18);
@@ -194,8 +221,17 @@ static byte wrap_entry(void *ctx, word *cfg, byte *out) {
 }
 
 void replay_checks(void) {
+    word clock = 3, plain[32] = {65536,0,0,(word)&clock,0};
+    assert(!hirsel_core_run(plain,clock_root));
+    plain[4] = 1;
+    expected_epoch = 1;
+    assert(!hirsel_core_run(plain,clock_root));
+    expected_epoch = 0;
+    assert(!setenv("HIRSEL_TEST_SIM_SEED","37",1));
+    assert(!hirsel_core_run(plain,clock_root));
+    assert(!unsetenv("HIRSEL_TEST_SIM_SEED"));
     hirsel_provider fixture = {.state="test",.issue=wrap_issue};
-    word custom[32] = {65536,0,0,0,0,(word)&fixture};
+    word custom[32] = {65536,0,0,(word)&clock,1,(word)&fixture};
     assert(!hirsel_core_run(custom,wrap_entry));
     hirsel_requirement grants[] = {{2,0},{3,0},{0,0},{1,0},{9,0}};
     hirsel_net_rule rules[] = {

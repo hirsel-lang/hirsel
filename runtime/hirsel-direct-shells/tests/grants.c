@@ -37,6 +37,7 @@ extern bool hirsel_core_observers_install(const Word *);
 extern void hirsel_core_telemetry_add(uint32_t, Word);
 
 extern Outcome hirsel_core_host_sleep_until(Word, Word, Word, Word);
+extern Outcome hirsel_core_host_clock(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_host_wait_until(Word, Word, Word, Word);
 extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
@@ -251,12 +252,19 @@ static uint8_t tick(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static void check_epoch(Word ctx, Word clock, Word expected) {
+    Outcome r = hirsel_core_host_clock(ctx, 12, clock, 0, 0, 0);
+    assert(!r.status && !r.error && !r.written && r.value == expected);
+}
+
 static uint8_t supplied(Word ctx, Word config, Word out) {
     (void)out;
     assert(!hirsel_core_entry_grant(config, 2, 0));
+    check_epoch(ctx, 3, 0);
     assert(hirsel_core_host_io(ctx, 248, 3, 0, 0, 0).error == 1);
     Outcome clock = hirsel_core_provide_clock(ctx, 42, 900, 0);
     assert(clock.value && clock.written && !clock.status && !clock.error);
+    check_epoch(ctx, clock.value, 0);
     Word task = spawn(ctx, timer, clock.value);
     Outcome next = hirsel_core_clock_idle(ctx, clock.written, 0);
     assert(!next.status && next.written == 1 && next.value == 73 && !ran);
@@ -295,6 +303,9 @@ static uint8_t idle(Word ctx, Word config, Word out) {
     (void)out;
     Word clock = hirsel_core_entry_grant(config, 2, 0);
     assert(clock == 3);
+    check_epoch(ctx, clock, 1);
+    check_epoch(ctx, 10, 0);
+    check_epoch(ctx, clock, 1);
     Word cpu = nanos(CLOCK_PROCESS_CPUTIME_ID), start = nanos(CLOCK_MONOTONIC);
     Outcome r = hirsel_core_host_sleep_until(ctx, clock, start + 250000000, 1);
     Word elapsed = nanos(CLOCK_MONOTONIC) - start;
