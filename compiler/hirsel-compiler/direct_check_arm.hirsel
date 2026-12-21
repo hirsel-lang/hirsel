@@ -1,5 +1,5 @@
 // The AArch64 half of `direct_check.plan`: `arm_plan` propagates what each of x0..x30,
-// v0..v7 and the frame slots holds through an AArch64 plan, read from its physical
+// v0..v7, v16..v31 and the frame slots holds through an AArch64 plan, read from its physical
 // instructions, and checks the frame's opening and probes, pooled and immediate float
 // constants and every status store the way `plan` does for x86-64.
 
@@ -10,7 +10,7 @@
 // the only far-slot base and must hold a known sp offset where it is one; every frame
 // access lies inside the frame; and every store to the status word holds zero, an
 // immediate code or a callee's status, joined status words staying either.
-const ARM_REGS: u64 = 32
+const ARM_REGS: u64 = 48
 
 // Zero or a stored status, where paths storing each join.
 const MAYBE: u64 = 18446744073709551610
@@ -21,7 +21,7 @@ const CONST: u64 = 18446744073709551609
 // A float register holding known bits.
 const BITS: u64 = 18446744073709551608
 
-// The float registers a plan may use, v0..v7, which no call preserves.
+// Scratch registers, forgotten at each instruction boundary.
 const FLOATS: u64 = 8
 
 type Arm {
@@ -216,7 +216,7 @@ fn arm_index(c: Arm, at: machine.Loc) -> Option[u64] {
     match at {
         machine.Reg(r) => {
             let i: u64 = int.widen(r)
-            if i < 31 {
+            if i < 31 || i >= 32 && i < ARM_REGS {
                 Some(i)
             } else {
                 None
@@ -432,7 +432,7 @@ fn arm_transfer(
 // Whether a write to register `r` is one a body may make: never sp, the frame pointer,
 // the link register, x18 or the budget.
 fn writable(r: u8) -> bool {
-    r != 18 && r != direct_aarch64.BUDGET && r != aarch64.FP && r != aarch64.LR && r != 31
+    r < 31 && r != 18 && r != direct_aarch64.BUDGET && r != aarch64.FP && r != aarch64.LR
 }
 
 // Write `tag` to register `r`, forgetting the local facts about it.
@@ -502,6 +502,9 @@ fn frame_word(
 }
 
 fn arm_call(mut s: List[u64], mut f: Facts) {
+    for r in 32u64 .. ARM_REGS {
+        s[r] = UNKNOWN
+    }
     for r in 0u64 .. 31 {
         if r != 18 && r != int.widen(direct_aarch64.BUDGET) && r != int.widen(aarch64.FP) {
             s[r] = UNKNOWN
@@ -560,6 +563,43 @@ fn arm_access(
 }
 
 // The effect of one instruction outside the frame's opening and closing forms.
+fn fp_tag(
+    s: List[u64],
+    f: Facts,
+    p: aarch64.Prec,
+    r: u8,
+    block: u64,
+    op: u64,
+) -> Result[u64, CheckFault] {
+    if r >= 16 && r < 32 && p == aarch64.F64 {
+        let tag = s[16 + int.widen(r)]
+        if tag == UNKNOWN {
+            return Error(Shape(block: block, op: op))
+        }
+        return Ok(tag)
+    }
+    float_read(f, r, block, op)?
+    Ok(f.floats[int.widen(r)])
+}
+
+fn fp_result(
+    mut s: List[u64],
+    mut f: Facts,
+    p: aarch64.Prec,
+    r: u8,
+    tag: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    if r >= 16 && r < 32 && p == aarch64.F64 {
+        let at: u64 = 16 + int.widen(r)
+        s[at] = tag
+        remember(mut f.copies, at, tag)
+        return Ok(())
+    }
+    float_write(mut f, r, tag, 0, block, op)
+}
+
 fn arm_insn(
     c: Arm,
     mut s: List[u64],
@@ -675,16 +715,20 @@ fn arm_insn(
         aarch64.Scaled(..) => arm_access(c, mut s, mut f, insn, drop_stub, block, op)?,
         aarch64.CallReg(..) => arm_call(mut s, mut f),
         aarch64.Nop => {}
-        aarch64.FArith(rd: rd, rn: rn, rm: rm, ..) => {
-            float_read(f, rn, block, op)?
-            float_read(f, rm, block, op)?
-            float_write(mut f, rd, RESULT, 0, block, op)?
+        aarch64.FArith(prec: p, rd: rd, rn: rn, rm: rm, ..) => {
+            let _ = fp_tag(s, f, p, rn, block, op)?
+            let _ = fp_tag(s, f, p, rm, block, op)?
+            fp_result(mut s, mut f, p, rd, RESULT, block, op)?
         }
         aarch64.FMadd(rd: rd, rn: rn, rm: rm, ra: ra, ..) => {
             float_read(f, rn, block, op)?
             float_read(f, rm, block, op)?
             float_read(f, ra, block, op)?
             float_write(mut f, rd, RESULT, 0, block, op)?
+        }
+        aarch64.FUnary(op: aarch64.Fmov, prec: p, rd: rd, rn: rn) if rd >= 16 || rn >= 16 => {
+            let tag = fp_tag(s, f, p, rn, block, op)?
+            fp_result(mut s, mut f, p, rd, tag, block, op)?
         }
         aarch64.FUnary(op: o, rd: rd, rn: rn, ..) => {
             float_read(f, rn, block, op)?
@@ -699,9 +743,9 @@ fn arm_insn(
             float_read(f, rn, block, op)?
             float_write(mut f, rd, RESULT, 0, block, op)?
         }
-        aarch64.FCompare(rn: rn, rm: rm, ..) => {
-            float_read(f, rn, block, op)?
-            float_read(f, rm, block, op)?
+        aarch64.FCompare(prec: p, rn: rn, rm: rm) => {
+            let _ = fp_tag(s, f, p, rn, block, op)?
+            let _ = fp_tag(s, f, p, rm, block, op)?
             f.test = UNKNOWN
         }
         aarch64.FCompareZero(rn: rn, ..) => {
@@ -715,6 +759,16 @@ fn arm_insn(
         }
         aarch64.FMoveImm(prec: p, rd: rd, imm8: imm8) => {
             float_write(mut f, rd, BITS, float_expand(p, imm8), block, op)?
+        }
+        aarch64.FInt(
+            op: aarch64.FmovFromGen,
+            width: aarch64.X64,
+            prec: aarch64.F64,
+            rd: rd,
+            rn: rn,
+        ) if rd >= 16 && rn < 31 => {
+            let tag = arm_reg(s, rn)
+            fp_result(mut s, mut f, aarch64.F64, rd, tag, block, op)?
         }
         aarch64.FInt(op: o, rd: rd, rn: rn, ..) => match o {
             aarch64.FmovFromGen => {

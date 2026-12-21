@@ -120,14 +120,18 @@ fn xf_le(code: Bytes, at: u64, n: u64) -> u64 {
 }
 
 fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
-    let mut c = XfCpu(
-        regs: clone(regs),
-        xmm: [0x5A5A5A5A5A5A5A5Au64, 0xA5A5A5A5A5A5A5A5],
-        zf: false,
-        pf: false,
-        cf: false,
-        sf: false,
-    )
+    let mut xmm: List[u64] = [0x5A5A5A5A5A5A5A5Au64, 0xA5A5A5A5A5A5A5A5]
+    for r in 2u64 .. 16 {
+        list.push(
+            mut xmm,
+            if list.len(regs) > 16 {
+                regs[16 + r]
+            } else {
+                0
+            },
+        )
+    }
+    let mut c = XfCpu(regs: clone(regs), xmm: take xmm, zf: false, pf: false, cf: false, sf: false)
     let mut pc = 0u64
     let mut steps = 0u64
     while pc < list.len(code) {
@@ -161,7 +165,9 @@ fn xf_run(code: Bytes, regs: List[u64]) -> XfCpu {
             let reg = ((m >> 3) & 7) | (rx << 3)
             let rm = (m & 7) | (bx << 3)
             pc += 3
-            if op == 0x6E && legacy == 0x66 {
+            if op == 0x28 && legacy == 0 {
+                c.xmm[reg] = c.xmm[rm]
+            } else if op == 0x6E && legacy == 0x66 {
                 c.xmm[reg] = xf_low(w, c.regs[rm])
             } else if op == 0x7E && legacy == 0x66 {
                 c.regs[rm] = xf_low(w, c.xmm[reg])
@@ -495,4 +501,201 @@ fn direct_x86_plan_check_refuses_float_operands_out_of_order() -> Result[(), ()]
     }
     assert(found)
     Ok(())
+}
+
+@test
+fn x86_double_homes_keep_aliases_and_canonicalize_word_results() {
+    let mut regs: List[u64] = []
+    list.fill(mut regs, 32, 0)
+    for op in [
+        machine.FAdd,
+        machine.FSub,
+        machine.FMul,
+        machine.FDiv,
+        machine.FEq,
+        machine.FLt,
+        machine.FLe,
+    ] {
+        for l in [3u8, 19, 30] {
+            for r in [9u8, 19, 31] {
+                for d in [3u8, 9, 19, 30, 31] {
+                    if d >= 16 && (op == machine.FEq || op == machine.FLt || op == machine.FLe) {
+                        continue
+                    }
+                    let (code, _) = x86_64.float_code(op, true, d, l, r)
+                    let _ = decoded(code)
+                    for bits in [float.to_bits64(6.0), 0x8000000000000000, 0xFFF8000000000123] {
+                        regs[int.widen(l)] = bits
+                        if r != l {
+                            regs[int.widen(r)] = float.to_bits64(2.0)
+                        }
+                        let want = xf_want(op, true, bits, regs[int.widen(r)])
+                        let ran = xf_run(code, regs)
+                        if d < 16 {
+                            assert(ran.regs[int.widen(d)] == want)
+                        } else {
+                            let got = ran.xmm[int.widen(d - 16)]
+                            assert(got == want || fp_nan(true, got) && fp_nan(true, want))
+                        }
+                        for k in 18u64 .. 32 {
+                            if k != int.widen(d) {
+                                assert(ran.xmm[k - 16] == regs[k])
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn checked_arm_loop(b: ir.Body) -> layout.Link {
+    let p = arm_plan_of(b)
+    if let Error(f) = direct_check.arm_plan(b, p) {
+        fail(direct_error.check_fault_text(f))
+    }
+    let image = result.unwrap(direct_aarch64.encode(p, 0, 0))
+    clean([take image])
+}
+
+@test
+fn double_homes_swap_both_parameters_on_a_back_edge() {
+    let b = load(
+        #|graph v1
+        #|values 8
+        #|b0(v0, v1, v2):
+        #|  jump b1(v0, v1, v2)
+        #|b1(v3, v4, v5):
+        #|  v6 = call rt.f64_sub (v3, v4)
+        #|  v7 = const 0
+        #|  branch v5, b1(v4, v3, v7), b2
+        #|b2:
+        #|  return v6
+        #|
+        ,
+    )
+    let (plan, homes) = native_test_plan(b)
+    for k in 3u64 .. 5 {
+        let machine.Reg(r) = homes.locs[k] else {
+            fail("spilled swap")
+        }
+        assert(r >= 18)
+    }
+    let _ = decoded(code_of(encoded(plan, 0, 0)))
+    let link = checked_arm_loop(b)
+    for swap in 0u64 .. 2 {
+        let args: List[u64] = [float.to_bits64(9.0), float.to_bits64(2.0), swap]
+        let pair = returned(execute(link.image, link.starts[0], args, 1000))
+        let want: f64 = if swap == 0 {
+            7.0
+        } else {
+            -7.0
+        }
+        assert(pair[0] == float.to_bits64(want) && pair[1] == 0)
+    }
+}
+
+@test
+fn double_homes_reuse_guard_squares_across_the_taken_edge() {
+    let text =
+        #|fn orbit(cx: f64, cy: f64) -> u64 {
+        #|    let mut x: f64 = 0.0
+        #|    let mut y: f64 = 0.0
+        #|    let mut n: u64 = 0
+        #|    while n < 20 && float.le(x * x + y * y, 4.0) {
+        #|        let next = x * x - y * y + cx
+        #|        y = 2.0 * x * y + cy
+        #|        x = next
+        #|        n += 1
+        #|    }
+        #|    n
+        #|}
+        #|
+    let bodies = rv_simplified(cost_bodies(text))
+    let b = view bodies[0]
+    let (plan, _) = native_test_plan(b)
+    let mut carried = 0u64
+    for loc in plan.homes {
+        if let machine.Reg(r) = loc && r >= 18 {
+            carried += 1
+        }
+    }
+    assert(carried >= 2)
+    let code = code_of(encoded(plan, 0, 0))
+    let mut products = 0u64
+    let mut comparisons = 0u64
+    for insn in decoded(code) {
+        if insn.opcode == 0x0F59 {
+            products += 1
+        }
+        if insn.opcode == 0x0F2E {
+            comparisons += 1
+        }
+    }
+    assert(products == 4 && comparisons == 1)
+    let arm = arm_plan_of(b)
+    let mut vectors = 0u64
+    for loc in arm.homes {
+        if let machine.Reg(r) = loc && r >= 32 {
+            vectors += 1
+        }
+    }
+    assert(vectors >= 2)
+    let link = checked_arm_loop(b)
+    let cases: List[
+        (f64, f64, u64),
+    ] = [(0.0, 0.0, 20), (1.0, 0.0, 3), (0.0, 2.0, 2), (-2.0, 0.0, 20)]
+    for (x, y, want) in cases {
+        let args: List[u64] = [float.to_bits64(x), float.to_bits64(y)]
+        let result = returned(execute(link.image, link.starts[0], args, 1000))
+        assert(result[0] == want && result[1] == 0)
+    }
+}
+
+@test
+fn double_homes_preserve_observable_bits_and_call_boundaries() {
+    let bodies = rv_simplified(cost_bodies(
+        #|fn bits(x: f64, n: u64) -> u64 {
+        #|    let mut y = x
+        #|    for _ in 0u64 .. n { y = (y + x) / x }
+        #|    float.to_bits64(y)
+        #|}
+        #|fn calls(x: f64, n: u64) -> f64 {
+        #|    let mut y = x
+        #|    for _ in 0u64 .. n { y = y * y + helper(x) }
+        #|    y
+        #|}
+        #|fn helper(x: f64) -> f64 { x + x }
+        #|
+        ,
+    ))
+    let link = checked_arm_loop(bodies[0])
+    let payload = 0xFFF8000000000123u64
+    for (n, want) in [(0u64, payload), (1, 0x7FF8000000000000), (3, 0x7FF8000000000000)] {
+        let result = returned(execute(link.image, link.starts[0], [payload, n], 1000))
+        assert(result[0] == want && result[1] == 0)
+    }
+    let (plan, _) = native_test_plan(bodies[0])
+    let mut canonical = false
+    for blk in plan.blocks {
+        for op in blk.ops {
+            if let machine.Float(op: machine.FDiv, dst: d, ..) = op {
+                assert(d < 16)
+                canonical = true
+            }
+        }
+    }
+    assert(canonical)
+    let (_, homes) = native_test_plan(bodies[1])
+    for loc in homes.locs {
+        if let machine.Reg(r) = loc {
+            assert(r < 16)
+        }
+    }
+    let arm = result.unwrap(direct_aarch64.homes(bodies[1]))
+    for loc in arm.locs {
+        if let machine.Reg(r) = loc {
+            assert(r < 32)
+        }
+    }
 }

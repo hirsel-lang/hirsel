@@ -250,7 +250,11 @@ fn save_directory_context(sym: member.Symbol) -> bool {
 fn op_max_bytes(o: machine.Op) -> u64 {
     match o {
         machine.Enter(..) => 128,
-        machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) => 3,
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) => if d >= 16 || s >= 16 {
+            5
+        } else {
+            3
+        },
         machine.Move(..) => 7,
         machine.Lea(dst: d, slot: off) => if d == machine.R10 { 0 } else if off <= 120 { 4 } else { 7 },
         machine.Field(..) => 0,
@@ -349,7 +353,9 @@ fn callback_bytes(mut a: Asm, code: Bytes) -> Result[(), EncodeFault] {
 fn xmm_move(mut a: Asm, opcode: u8, wide: bool, x: u8, r: u8) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0x66)?
-    if wide || r >= 8 { byte(mut a, rex(wide, 0, r))? }
+    if wide || r >= 8 || x >= 8 {
+        byte(mut a, rex(wide, x, r))?
+    }
     byte(mut a, 0x0F)?
     byte(mut a, opcode)?
     byte(mut a, modrm(3, x, r))
@@ -358,7 +364,17 @@ fn xmm_move(mut a: Asm, opcode: u8, wide: bool, x: u8, r: u8) -> Result[(), Enco
 // A scalar SSE operation from xmm `y` into xmm `x`, prefixed for double or single.
 fn scalar(mut a: Asm, double: bool, opcode: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
     start(mut a)
-    byte(mut a, if double { 0xF2 } else { 0xF3 })?
+    byte(
+        mut a,
+        if double {
+            0xF2
+        } else {
+            0xF3
+        },
+    )?
+    if x >= 8 || y >= 8 {
+        byte(mut a, rex(false, x, y))?
+    }
     byte(mut a, 0x0F)?
     byte(mut a, opcode)?
     byte(mut a, modrm(3, x, y))
@@ -366,7 +382,14 @@ fn scalar(mut a: Asm, double: bool, opcode: u8, x: u8, y: u8) -> Result[(), Enco
 
 fn convert(mut a: Asm, wide: bool, r: u8) -> Result[(), EncodeFault] {
     start(mut a)
-    byte(mut a, if wide { 0xF2 } else { 0xF3 })?
+    byte(
+        mut a,
+        if wide {
+            0xF2
+        } else {
+            0xF3
+        },
+    )?
     byte(mut a, rex(true, 0, r))?
     byte(mut a, 0x0F)?
     byte(mut a, 0x2A)?
@@ -376,7 +399,12 @@ fn convert(mut a: Asm, wide: bool, r: u8) -> Result[(), EncodeFault] {
 // Flags from comparing xmm `x` with xmm `y`, unordered setting ZF, PF and CF.
 fn ucomis(mut a: Asm, wide: bool, x: u8, y: u8) -> Result[(), EncodeFault] {
     start(mut a)
-    if wide { byte(mut a, 0x66)? }
+    if wide {
+        byte(mut a, 0x66)?
+    }
+    if x >= 8 || y >= 8 {
+        byte(mut a, rex(false, x, y))?
+    }
     byte(mut a, 0x0F)?
     byte(mut a, 0x2E)?
     byte(mut a, modrm(3, x, y))
@@ -396,14 +424,39 @@ fn land(mut a: Asm, field: u64) {
 
 fn mov_imm(mut a: Asm, wide: bool, d: u8, bits: u64) -> Result[(), EncodeFault] {
     start(mut a)
-    if wide || d >= 8 { byte(mut a, rex(wide, 0, d))? }
+    if wide || d >= 8 {
+        byte(mut a, rex(wide, 0, d))?
+    }
     byte(mut a, 0xB8 + (d & 7))?
-    if wide { le64(mut a, bits) } else { le32(mut a, int.truncate(bits)) }
+    if wide {
+        le64(mut a, bits)
+    } else {
+        le32(mut a, int.truncate(bits))
+    }
 }
 
-// The float runtime operation of the same name, through xmm0 and xmm1: both operands
-// enter the xmm registers before `d` changes, and a NaN result leaves as the quiet
-// NaN with clear sign and payload.
+fn xmm_copy(mut a: Asm, dst: u8, src: u8) -> Result[(), EncodeFault] {
+    if dst == src {
+        return Ok(())
+    }
+    start(mut a)
+    if dst >= 8 || src >= 8 {
+        byte(mut a, rex(false, dst, src))?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x28)?
+    byte(mut a, modrm(3, dst, src))
+}
+
+fn xmm_input(mut a: Asm, wide: bool, r: u8, temp: u8) -> Result[u8, EncodeFault] {
+    if r >= 16 {
+        return Ok(r - 16)
+    }
+    xmm_move(mut a, 0x6E, wide, temp, r)?
+    Ok(temp)
+}
+
+// Both inputs must reach the FP bank before a comparison clears its destination.
 fn float_insns(
     mut a: Asm,
     op: machine.FloatOp,
@@ -422,7 +475,9 @@ fn float_insns(
         convert(mut a, wide, l)?
         let done = skip(mut a, 0xEB)?
         land(mut a, big)
-        if d != l { reg_op(mut a, 0x89, l, d)? }
+        if d != l {
+            reg_op(mut a, 0x89, l, d)?
+        }
         start(mut a)
         byte(mut a, rex(true, 0, d))?
         byte(mut a, 0xD1)?
@@ -439,35 +494,58 @@ fn float_insns(
         land(mut a, done)
         return xmm_move(mut a, 0x7E, wide, 0, d)
     }
-    xmm_move(mut a, 0x6E, wide, 0, l)?
-    let y: u8 = if r == l { 0 } else { 1 }
-    if machine.float_operands(op) == 2 && y == 1 {
-        xmm_move(mut a, 0x6E, wide, 1, r)?
+    let x = xmm_input(mut a, wide, l, 0)?
+    let y = if r == l || machine.float_operands(op) == 1 {
+        x
+    } else {
+        xmm_input(mut a, wide, r, 1)?
     }
     if op == machine.FEq || op == machine.FLt || op == machine.FLe {
         start(mut a)
-        if d >= 8 { byte(mut a, rex(false, d, d))? }
+        if d >= 8 {
+            byte(mut a, rex(false, d, d))?
+        }
         byte(mut a, 0x31)?
         byte(mut a, modrm(3, d, d))?
         let mut fields: List[u64] = ir.empty_list()
         if op == machine.FEq {
-            ucomis(mut a, wide, 0, y)?
+            ucomis(mut a, wide, x, y)?
             ir.push(mut fields, skip(mut a, 0x7A)?)
             ir.push(mut fields, skip(mut a, 0x75)?)
         } else {
-            ucomis(mut a, wide, y, 0)?
-            ir.push(mut fields, skip(mut a, if op == machine.FLt { 0x76 } else { 0x72 })?)
+            ucomis(mut a, wide, y, x)?
+            ir.push(
+                mut fields,
+                skip(
+                    mut a,
+                    if op == machine.FLt {
+                        0x76
+                    } else {
+                        0x72
+                    },
+                )?,
+            )
         }
         mov_imm(mut a, false, d, 1)?
-        for f in fields { land(mut a, f) }
+        for f in fields {
+            land(mut a, f)
+        }
         return Ok(())
     }
+    // SSE overwrites its left operand. Preserve a dying right operand
+    // that shares the result home until the operation has read it.
+    let z = if d >= 16 && (d != r || l == r) {
+        d - 16
+    } else {
+        0u8
+    }
+    xmm_copy(mut a, z, x)?
     let mut out = wide
     match op {
-        machine.FAdd => scalar(mut a, wide, 0x58, 0, y)?,
-        machine.FSub => scalar(mut a, wide, 0x5C, 0, y)?,
-        machine.FMul => scalar(mut a, wide, 0x59, 0, y)?,
-        machine.FDiv => scalar(mut a, wide, 0x5E, 0, y)?,
+        machine.FAdd => scalar(mut a, wide, 0x58, z, y)?,
+        machine.FSub => scalar(mut a, wide, 0x5C, z, y)?,
+        machine.FMul => scalar(mut a, wide, 0x59, z, y)?,
+        machine.FDiv => scalar(mut a, wide, 0x5E, z, y)?,
         machine.FSqrt => scalar(mut a, wide, 0x51, 0, 0)?,
         machine.FWiden => {
             scalar(mut a, false, 0x5A, 0, 0)?
@@ -479,10 +557,22 @@ fn float_insns(
         }
         _ => {}
     }
+    if d >= 16 {
+        return xmm_copy(mut a, d - 16, z)
+    }
     xmm_move(mut a, 0x7E, out, 0, d)?
     ucomis(mut a, out, 0, 0)?
     let ordered = skip(mut a, 0x7B)?
-    mov_imm(mut a, out, d, if out { 0x7ff8000000000000 } else { 0x7fc00000 })?
+    mov_imm(
+        mut a,
+        out,
+        d,
+        if out {
+            0x7ff8000000000000
+        } else {
+            0x7fc00000
+        },
+    )?
     land(mut a, ordered)
     Ok(())
 }
@@ -574,7 +664,17 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 }
             }
         }
-        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) => reg_op(mut a, 0x89, s, d)?,
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) => {
+            if d >= 16 && s >= 16 {
+                xmm_copy(mut a, d - 16, s - 16)?
+            } else if d >= 16 {
+                xmm_move(mut a, 0x6E, true, d - 16, s)?
+            } else if s >= 16 {
+                xmm_move(mut a, 0x7E, true, s - 16, d)?
+            } else {
+                reg_op(mut a, 0x89, s, d)?
+            }
+        }
         machine.Move(
             dst: machine.Reg(d),
             src: machine.Slot(off),

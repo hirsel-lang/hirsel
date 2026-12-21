@@ -16,7 +16,9 @@ fn pool() -> List[u8] {
 pub type SelectFault: key = Refused(direct.SelectError) | Frame(size: u64) | Moves(aarch64.Fault)
 
 pub fn homes(b: ir.Body) -> Result[direct.Homes, direct.SelectError] {
-    direct.allocate(b, pool())
+    let mut h = direct.allocate(b, pool())?
+    direct.float_homes(b, mut h, true)
+    Ok(take h)
 }
 
 type Sel {
@@ -268,6 +270,43 @@ fn spill_pair(mut ops: List[Op], insns: List[aarch64.Insn], at: u64) -> Option[u
     Some(end)
 }
 
+// The FP destinations can read general registers but the reverse is
+// excluded by allocation. Schedule them before changing any word home.
+fn fp_transfers(mut ops: List[Op], take dst: List[machine.Loc], take src: List[machine.Loc]) {
+    let mut moves: List[machine.Op] = ir.empty_list()
+    direct.parallel(mut moves, take dst, take src)
+    for m in moves {
+        let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = m else {
+            fail("invalid float edge")
+        }
+        // The parallel mover reserves r11 to break cycles. Use v7 here.
+        let rd = if d == machine.R11 {
+            7u8
+        } else {
+            d - 16
+        }
+        if r >= 32 || r == machine.R11 {
+            let rn = if r == machine.R11 {
+                7u8
+            } else {
+                r - 16
+            }
+            emit(mut ops, aarch64.FUnary(op: aarch64.Fmov, prec: aarch64.F64, rd: rd, rn: rn))
+        } else {
+            emit(
+                mut ops,
+                aarch64.FInt(
+                    op: aarch64.FmovFromGen,
+                    width: aarch64.X64,
+                    prec: aarch64.F64,
+                    rd: rd,
+                    rn: r,
+                ),
+            )
+        }
+    }
+}
+
 fn transfers(
     mut ops: List[Op],
     frame: u64,
@@ -276,9 +315,19 @@ fn transfers(
 ) -> Result[(), SelectFault] {
     let mut d: List[aarch64.Loc] = ir.empty_list()
     let mut f: List[aarch64.Loc] = ir.empty_list()
+    let mut fd: List[machine.Loc] = ir.empty_list()
+    let mut fs: List[machine.Loc] = ir.empty_list()
     for i in 0u64 .. list.len(dst) {
+        if let machine.Reg(r) = dst[i] && r >= 32 {
+            ir.push(mut fd, dst[i])
+            ir.push(mut fs, src[i])
+            continue
+        }
         ir.push(mut d, loc(frame, dst[i]))
         ir.push(mut f, loc(frame, src[i]))
+    }
+    if !list.is_empty(fd) {
+        fp_transfers(mut ops, take fd, take fs)
     }
     let insns = aarch64.transfers(d, f) ?=> Moves
     let mut i = 0u64
@@ -766,7 +815,13 @@ fn float_call(
         }
         _ => {}
     }
+    let mut inputs: Inline[u8, 3] = [0, 1, 2]
     for i in 0u64 .. list.len(args) {
+        if let machine.Reg(reg) = home(s, args[i]) && reg >= 32 {
+            inputs[i] = reg - 16
+            ir.push(mut ops, Expect(loc: machine.Reg(reg), name: args[i]))
+            continue
+        }
         let ft: u8 = ir.narrow(i)
         float_operand(mut ops, mut pool, s, args[i], p, ft, temps[i])
     }
@@ -777,14 +832,24 @@ fn float_call(
         _ => None,
     }
     if let Some(c) = compared {
-        emit(mut ops, aarch64.FCompare(prec: p, rn: 0, rm: 1))
+        emit(mut ops, aarch64.FCompare(prec: p, rn: inputs[0], rm: inputs[1]))
         emit(mut ops, cset(T0, c))
         result_to(mut ops, s, r, T0)
         return Ok(())
     }
     let mut out = p
     match f.kind {
-        Arith(op) => emit(mut ops, aarch64.FArith(op: op, prec: p, rd: 0, rn: 0, rm: 1)),
+        Arith(op) => {
+            let rd = match home(s, r) {
+                machine.Reg(reg) if reg >= 32 => reg - 16,
+                _ => 0u8,
+            }
+            emit(mut ops, aarch64.FArith(op: op, prec: p, rd: rd, rn: inputs[0], rm: inputs[1]))
+            if rd != 0 {
+                ir.push(mut ops, Define(loc: home(s, r), name: r))
+                return Ok(())
+            }
+        }
         Minimum => extremum(mut ops, p, false),
         Maximum => extremum(mut ops, p, true),
         MulAdd => emit(mut ops, aarch64.FMadd(prec: p, rd: 0, rn: 0, rm: 1, ra: 2)),
