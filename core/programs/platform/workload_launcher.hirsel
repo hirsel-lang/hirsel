@@ -10,6 +10,8 @@ pub type Process: send {
     // The generation whose release files an installing or serving start reads.
     assets: Option[Inline[u8, 32]],
     stream: ChildStream,
+    // The namespace generation a Places stream serves.
+    places: Option[u64],
     args: List[String],
     input: Bytes
 }
@@ -28,6 +30,8 @@ pub type Action: send =
     | BindListener(u64, Bytes)
     | WatchListener(u64)
     | CloseListener(u64)
+    | AnswerPlaces(u64, Bytes)
+    | ClosePlaces(u64)
 
 pub type Report: send =
     ImageResolved(u64, Bytes, u64)
@@ -46,6 +50,11 @@ pub type Report: send =
     // The port, or the error number that refused it.
     | ListenerBound(u64, Result[u64, u64])
     | ListenerReady(u64)
+    | PlacesFrame(u64, Bytes)
+    // A management request longer than the Catalog's frames.
+    | PlacesTooLarge(u64)
+    // The stream ended, or the child does not read its answers.
+    | PlacesClosed(u64)
 
 type Step = Resolving | Starting | Running | Draining
 
@@ -91,7 +100,13 @@ pub opaque type State {
     waiting: Map[launcher.Child, launcher.Launch],
     runs: Map[u64, Run],
     ops: Map[launcher.Child, u64],
-    ordered_stops: std.set.Set[launcher.Child]
+    ordered_stops: std.set.Set[launcher.Child],
+    // Monotonic nanoseconds, as last told by the clock.
+    now: u64,
+    places: Map[u64, PlacesSide],
+    places_serial: u64,
+    // The newest withdrawal fence of each namespace generation.
+    fences: Map[u64, u64]
 }
 
 const INSTALL_ANSWER_BYTES: u64 = 16
@@ -108,6 +123,10 @@ pub fn initial() -> State {
         runs: map.new(),
         ops: map.new(),
         ordered_stops: std.set.new(),
+        now: 0,
+        places: map.new(),
+        places_serial: 0,
+        fences: map.new(),
     )
 }
 
@@ -244,6 +263,8 @@ fn start(mut l: State, take launch: launcher.Launch, mut out: List[Action]) {
         Some(true) => Some(Retiring),
         Some(false) => if list.len(launch.assembly) != 32 {
             Some(Mismatch)
+        } else if !places_fit(launch) {
+            Some(Mismatch)
         } else if let Some(take why) = unsupported(launch) {
             Some(Unbuilt(take why))
         } else if let Some(take why) = invalid_words(launch) {
@@ -263,6 +284,14 @@ fn start(mut l: State, take launch: launcher.Launch, mut out: List[Action]) {
     let op = fresh_op(mut l)
     let effects = turn(mut l, Schedule(op, take child, NonePending))
     let _ = launch_next(mut l, effects, mut out)
+}
+
+// Only a serving child calls through its Places stream.
+fn places_fit(launch: launcher.Launch) -> bool {
+    match launch.mode {
+        ServingMode(..) => launch.places != Some(0),
+        _ => option.is_none(launch.places),
+    }
 }
 
 fn fresh_op(mut l: State) -> u64 {
@@ -364,6 +393,7 @@ fn abandon(mut l: State, op: u64, mut out: List[Action]) {
 
 fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Action]) {
     let _ = turn(mut l, SpawnFailed(op))
+    places_lost(mut l, op, mut out)
     if let Some(take run) = take_run(mut l, op) {
         let _ = forget(mut l, run.child)
         supervision.record(mut l.supervisor, RefusedChild(clone(run.child)))
@@ -476,6 +506,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
             _ => None,
         },
         stream,
+        places: launch.places,
         args: take words,
         input: take input,
     )
@@ -518,6 +549,13 @@ fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Ac
     let process = process_of(run.launch, n_place)
     run.step = Starting
     run.closed = false
+    if let Some(generation) = run.launch.places {
+        map.insert(
+            mut l.places,
+            op,
+            PlacesSide(child: clone(run.child), generation, asks: map.new(), held: list.new()),
+        )
+    }
     list.push(mut out, Run(op, take process))
     put_run(mut l, op, take run)
 }
@@ -812,6 +850,7 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
 }
 
 fn close_stream(mut l: State, op: u64, clean: bool, mut out: List[Action]) {
+    places_lost(mut l, op, mut out)
     if let Some(take held) = take_run(mut l, op) {
         let mut run = take held
         run.closed = true
@@ -868,6 +907,21 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
         FrontSent(op, number) => front_sent(mut l, op, number, mut out),
         ListenerBound(id, answer) => listener_bound(mut l, id, answer, mut out),
         ListenerReady(id) => listener_ready(mut l, id, mut out),
+        PlacesFrame(op, take frame) => {
+            // The Catalog hears of a child before anything it asks.
+            if let Some(take held) = take_run(mut l, op) {
+                let mut run = take held
+                if let Starting = run.step {
+                    list.push(mut run.early, PlacesFrame(op, take frame))
+                    put_run(mut l, op, take run)
+                } else {
+                    put_run(mut l, op, take run)
+                    places_frame(mut l, op, frame, mut out)
+                }
+            }
+        },
+        PlacesTooLarge(op) => list.push(mut out, AnswerPlaces(op, [STATUS_UNAVAILABLE])),
+        PlacesClosed(op) => places_lost(mut l, op, mut out),
     }
 }
 
@@ -1287,6 +1341,13 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             let order = ingress_order(INGRESS_FOUND, answer, string.as_bytes(key))
             list.push(mut out, OrderIngress(take order))
         },
+        PlacesAnswered(c, id, body) => places_answered(mut l, c, id, body, mut out),
+        PlacesWithdrawn(
+            sequence,
+            generation,
+            fence,
+            grants,
+        ) => places_withdrawn(mut l, sequence, generation, fence, grants, mut out),
         _ => (),
     }
     pump(mut l, mut out)
@@ -1357,6 +1418,13 @@ type Feed: send =
 
 type ChildSide {
     commands: Option[Sender[runner.HostCommand]],
+    reading: Task[()],
+    writing: Task[()],
+    places: Option[PlacesStream]
+}
+
+type PlacesStream {
+    answers: Sender[Bytes],
     reading: Task[()],
     writing: Task[()]
 }
@@ -1578,6 +1646,109 @@ fn write_child(take seed: ChildWriter) -> () waits {
     }
 }
 
+type PlacesReader: send {
+    op: u64,
+    input: Receiver[ReadHalf],
+    // Held while a management request waits for its answer.
+    managing: Receiver[()],
+    to: Sender[Feed]
+}
+
+fn skip(mut input: ReadHalf, count: u64) -> bool waits {
+    if count > PLACES_SKIP_BYTES {
+        return false
+    }
+    let mut left = count
+    let mut chunk: Bytes = list.with_capacity(65536)
+    while left != 0 {
+        let part = order.min(left, 65536)
+        list.clear(mut chunk)
+        let Ok(true) = net.read_exact(mut input, mut chunk, part, Never) else {
+            return false
+        }
+        left -= part
+    }
+    true
+}
+
+// The child sends one management request at a time, so its largest frame is in
+// memory at most once.
+fn read_places(take seed: PlacesReader) -> () waits {
+    let PlacesReader(op, input: take opened, managing: take managing, to: take to) = take seed
+    let Ok(take half) = channel.receive(opened) else {
+        return
+    }
+    let mut input = take half
+    loop {
+        let mut head: Bytes = list.with_capacity(9)
+        let Ok(true) = net.read_exact(mut input, mut head, 9, Never) else {
+            break
+        }
+        let size: u64 = list.word_le(head, 0)
+        let opcode = head[8]
+        let numbered = opcode == PLACES_LINK_CANCEL
+            || opcode == PLACES_LINK_OPEN
+            || opcode >= PLACES_CONFIRM && opcode <= PLACES_WITHDRAW
+        let limit = if numbered {
+            PLACES_NUMBERED_BYTES
+        } else {
+            PLACES_MANAGED_BYTES
+        }
+        if size == 0 || !numbered && result.is_err(channel.try_receive(managing)) {
+            break
+        }
+        if size > limit {
+            if numbered || !skip(mut input, size - 1) {
+                break
+            }
+            if let Error(_) = channel.send(to, Observed(PlacesTooLarge(op))) {
+                return
+            }
+            continue
+        }
+        let mut frame: Bytes = list.with_capacity(size)
+        list.push(mut frame, opcode)
+        if size != 1 {
+            let Ok(true) = net.read_exact(mut input, mut frame, size - 1, Never) else {
+                break
+            }
+        }
+        if let Error(_) = channel.send(to, Observed(PlacesFrame(op, take frame))) {
+            return
+        }
+    }
+    let _ = channel.send(to, Observed(PlacesClosed(op)))
+}
+
+type PlacesWriter: send {
+    output: Receiver[WriteHalf],
+    answers: Receiver[Bytes],
+    managing: Sender[()]
+}
+
+fn write_places(take seed: PlacesWriter) -> () waits {
+    let PlacesWriter(
+        output: take opened,
+        answers: take answers,
+        managing: take managing,
+    ) = take seed
+    let Ok(take half) = channel.receive(opened) else {
+        return
+    }
+    let mut output = take half
+    while let Ok(take body) = channel.receive(answers) {
+        let mut head: Bytes = list.new()
+        std.codec.put_u64(mut head, list.len(body))
+        // The child may send its next request as soon as it reads this answer.
+        if list.len(body) != 0 && body[0] != PLACES_ANSWER {
+            let _ = channel.try_send(managing, ())
+        }
+        if list.len(body) == 0 || result.is_err(net.send_all(mut output, head, body, Never)) {
+            return
+        }
+    }
+}
+
 fn close_late(take seed: (Clock, u64, Sender[Feed])) -> () waits {
     let (c, op, take to) = take seed
     std.clock.sleep_ns(c, 1000000000)
@@ -1627,7 +1798,7 @@ fn start_frame(op: u64, process: Process) -> Bytes {
         push_text(mut body, word)
     }
     let mut environment = 0u64
-    let mode: u64 = match process.stream {
+    let mut mode: u64 = match process.stream {
         Lifecycle => {
             push_text(mut body, "HIRSEL_CONTROL_FD=4")
             environment = 1
@@ -1638,6 +1809,11 @@ fn start_frame(op: u64, process: Process) -> Bytes {
     if option.is_some(process.assets) {
         push_text(mut body, "HIRSEL_ASSETS=5")
         environment += 1
+    }
+    if let Some(generation) = process.places {
+        push_text(mut body, "HIRSEL_PLACES=8:\(generation)")
+        environment += 1
+        mode |= 4
     }
     custody_frame(2, op, mode, list.len(process.args) + 1 | environment << 32, body)
 }
@@ -1689,26 +1865,94 @@ fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed])
         None => Some(take commands),
         Some(_) => None,
     }
-    let side = ChildSide(commands: take open, reading: take reading, writing: take writing)
+    let mut side = ChildSide(
+        commands: take open,
+        reading: take reading,
+        writing: take writing,
+        places: None,
+    )
+    let mut streams: List[Halves] = list.new()
+    list.push(mut streams, (take give_input, take give_output))
+    if option.is_some(process.places) {
+        let Some((take places, take halves)) = open_places(tasks, op, to) else {
+            close_child(take side)
+            return NoRoom
+        }
+        side.places = Some(take places)
+        list.push(mut streams, take halves)
+    }
+    // host-run takes the lifecycle stream first and the Places stream second.
+    for (reads, writes) in streams {
+        if !connect_child(n, op, reads, writes) {
+            close_child(take side)
+            return NoCustody
+        }
+    }
+    Opened(take side)
+}
+
+fn connect_child(
+    n: Net,
+    op: u64,
+    reads: Sender[ReadHalf],
+    writes: Sender[WriteHalf],
+) -> bool waits {
     let Ok(take socket) = host.connect_unix(n, "ctl", "custody.sock", Never) else {
-        close_child(take side)
-        return NoCustody
+        return false
     }
     let (take read_half, take write_half) = net.split(take socket)
     let mut named = take write_half
     let mut name: Bytes = list.new()
     std.codec.put_u64(mut name, op)
-    if result.is_err(net.send_all(mut named, name, b"", Never))
-        || result.is_err(channel.try_send(give_input, take read_half))
-        || result.is_err(channel.try_send(give_output, take named)) {
-        close_child(take side)
-        return NoCustody
+    result.is_ok(net.send_all(mut named, name, b"", Never))
+        && result.is_ok(channel.try_send(reads, take read_half))
+        && result.is_ok(channel.try_send(writes, take named))
+}
+
+type Halves = (Sender[ReadHalf], Sender[WriteHalf])
+
+fn open_places(tasks: Tasks, op: u64, to: Sender[Feed]) -> Option[(PlacesStream, Halves)] waits {
+    let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
+    let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
+    let (answers, take queued): (Sender[Bytes], Receiver[Bytes]) = channel.new(32)
+    let (idle, take managing): (Sender[()], Receiver[()]) = channel.new(1)
+    let _ = channel.try_send(idle, ())
+    let Ok(
+        take reading,
+    ) = task.try_spawn(
+        tasks,
+        bytes 33554432,
+        PlacesReader(op, input: take input, managing: take managing, to: channel.sender(to)),
+        read_places,
+    ) else {
+        return None
     }
-    Opened(take side)
+    let Ok(
+        take writing,
+    ) = task.try_spawn(
+        tasks,
+        bytes 33554432,
+        PlacesWriter(output: take output, answers: take queued, managing: take idle),
+        write_places,
+    ) else {
+        let _ = task.cancel_join(take reading)
+        return None
+    }
+    let stream = PlacesStream(answers: take answers, reading: take reading, writing: take writing)
+    Some((take stream, (take give_input, take give_output)))
+}
+
+fn close_places(take stream: PlacesStream) waits {
+    let PlacesStream(reading: take reading, writing: take writing, ..) = take stream
+    let _ = task.cancel_join(take reading)
+    let _ = task.cancel_join(take writing)
 }
 
 fn close_child(take side: ChildSide) waits {
-    let ChildSide(reading: take reading, writing: take writing, ..) = take side
+    let ChildSide(reading: take reading, writing: take writing, places: take places, ..) = take side
+    if let Some(take stream) = take places {
+        close_places(take stream)
+    }
     let _ = task.cancel_join(take reading)
     let _ = task.cancel_join(take writing)
 }
@@ -1754,24 +1998,37 @@ pub fn serve(
     let mut sides: Map[u64, ChildSide] = map.new()
     let mut running = true
     while running {
-        let Ok(take feed) = channel.receive(from) else {
-            break
+        let until: Until = match next_due(l) {
+            Some(due) => At(c, due),
+            None => Never,
+        }
+        let fed = match channel.receive_until(from, until) {
+            Ok(take feed) => Some(take feed),
+            Error(Empty) => None,
+            Error(Closed) => break,
         }
         let mut settled: Option[u64] = None
-        let mut actions = match take feed {
-            Requested(take request) => asked(mut l, take request),
-            Observed(take report) => {
-                if let StreamClosed(op, _) = report {
-                    settled = Some(op)
-                }
-                reported(mut l, take report)
+        let mut actions = passed(mut l, host.mono_ns(c))
+        let mut fresh: List[Action] = match take fed {
+            None => list.new(),
+            Some(take feed) => match take feed {
+                Requested(take request) => asked(mut l, take request),
+                Observed(take report) => {
+                    if let StreamClosed(op, _) = report {
+                        settled = Some(op)
+                    }
+                    reported(mut l, take report)
+                },
+                Staged(take event) => [Tell(take event)],
+                AssetsLost(why) => {
+                    let _ = stderr.write(err, "hirsel launcher: \(why)\n")
+                    break
+                },
+                SessionLost => break,
             },
-            Staged(take event) => [Tell(take event)],
-            AssetsLost(why) => {
-                let _ = stderr.write(err, "hirsel launcher: \(why)\n")
-                break
-            },
-            SessionLost => break,
+        }
+        for take action in take fresh {
+            list.push(mut actions, take action)
         }
         if let Some(op) = settled {
             if let Some(take side) = map.remove(mut sides, op) {
@@ -1853,6 +2110,22 @@ pub fn serve(
                                 }
                             }
                         }
+                    },
+                    AnswerPlaces(op, body) => if let Some(side) = map.get(sides, op) {
+                        if let Some(stream) = side.places {
+                            if result.is_err(channel.try_send(stream.answers, take body)) {
+                                for take more in reported(mut l, PlacesClosed(op)) {
+                                    list.push(mut next, take more)
+                                }
+                            }
+                        }
+                    },
+                    ClosePlaces(op) => if let Some(take held) = map.remove(mut sides, op) {
+                        let mut side = take held
+                        if let Some(take stream) = replace(mut side.places, None) {
+                            close_places(take stream)
+                        }
+                        map.insert(mut sides, op, take side)
                     },
                     DrainStream(op) => {
                         let _ = task.spawn(

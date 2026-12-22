@@ -1,0 +1,462 @@
+// The Places stream of each child. The Catalog decides who holds what. This
+// side keeps the confirmations it gave, checks every later frame against them
+// and answers in the Catalog's place once an ask runs out of time.
+type Confirmed {
+    parameter: u64,
+    // Generation, birth, grant and fence, exactly as the child repeats them.
+    binding: Bytes,
+    rights: u32,
+    expires: u64,
+    entry: String
+}
+
+type PlacesAsk {
+    opcode: u8,
+    parameter: u64,
+    // A management request waits as long as the Catalog takes.
+    due: Option[u64]
+}
+
+type PlacesSide {
+    child: launcher.Child,
+    generation: u64,
+    asks: Map[u64, PlacesAsk],
+    held: List[Confirmed]
+}
+
+const PLACES_CONFIRM: u8 = 22
+
+const PLACES_CALL: u8 = 23
+
+const PLACES_DELEGATE: u8 = 24
+
+const PLACES_WITHDRAW: u8 = 25
+
+const PLACES_LINK_CANCEL: u8 = 11
+
+const PLACES_LINK_OPEN: u8 = 12
+
+const PLACES_ANSWER: u8 = 128
+
+const STATUS_DENIED: u8 = 4
+
+const STATUS_UNAVAILABLE: u8 = 5
+
+const STATUS_BUSY: u8 = 10
+
+const STATUS_DEADLINE: u8 = 20
+
+const STATUS_MALFORMED: u8 = 22
+
+const STATUS_IN_DOUBT: u8 = 24
+
+const RIGHT_CALL: u32 = 1
+
+const RIGHT_WAKE: u32 = 2
+
+const RIGHT_DELEGATE: u32 = 4
+
+const BINDING_BYTES: u64 = 65
+
+const PLACES_ASKS: u64 = 8
+
+const PLACES_INPUT_BYTES: u64 = 65536
+
+// A numbered request at its longest, a call with a full input.
+const PLACES_NUMBERED_BYTES: u64 = 95 + PLACES_INPUT_BYTES
+
+// A management request reaches the Catalog inside one launcher frame.
+const PLACES_MANAGED_BYTES: u64 = launcher.MAX_FRAME - 65536
+
+// The longest request the child's runtime sends.
+const PLACES_SKIP_BYTES: u64 = 67108864
+
+const PLACES_VALIDITY_MS: u32 = 300000
+
+const PLACES_WAIT_MS: u64 = 10000
+
+// Management requests carry no number. Theirs are above every child's.
+const PLACES_MANAGED: u64 = 1u64 << 63
+
+const PLACES_HELD: u64 = 4096
+
+fn places_answer(id: u64, status: u8, payload: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(10 + list.len(payload))
+    std.codec.put_u8(mut out, PLACES_ANSWER)
+    std.codec.put_u64(mut out, id)
+    std.codec.put_u8(mut out, status)
+    list.append(mut out, payload)
+    take out
+}
+
+fn places_refuse(op: u64, id: u64, status: u8, mut out: List[Action]) {
+    list.push(mut out, AnswerPlaces(op, places_answer(id, status, b"")))
+}
+
+fn u64_at(raw: Bytes, start: u64) -> u64 {
+    let mut at = start
+    result.unwrap(std.codec.take_u64(raw, mut at))
+}
+
+fn u32_at(raw: Bytes, start: u64) -> u32 {
+    let mut at = start
+    result.unwrap(std.codec.take_u32(raw, mut at))
+}
+
+// What an expired or cancelled ask means to the child that sent it. Only a
+// confirmation has no effect to be in doubt about.
+fn lapsed(opcode: u8) -> u8 {
+    if opcode == PLACES_CONFIRM {
+        STATUS_DEADLINE
+    } else {
+        STATUS_IN_DOUBT
+    }
+}
+
+fn drop_ask(mut side: PlacesSide, op: u64, id: u64, mut out: List[Action]) {
+    if let Some(take ask) = map.remove(mut side.asks, id) {
+        tell(mut out, PlacesCancelled(clone(side.child), id))
+        places_refuse(op, id, lapsed(ask.opcode), mut out)
+    }
+}
+
+// The child's stream is over: it broke the protocol, closed it or ended.
+fn places_lost(mut l: State, op: u64, mut out: List[Action]) {
+    if let Some(take side) = map.remove(mut l.places, op) {
+        for (id, _) in side.asks {
+            tell(mut out, PlacesCancelled(clone(side.child), id))
+        }
+        list.push(mut out, ClosePlaces(op))
+    }
+}
+
+fn places_frame(mut l: State, op: u64, frame: Bytes, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.places, op) else {
+        return
+    }
+    let mut side = take held
+    let sound = places_asked(mut l, mut side, op, frame, mut out)
+    map.insert(mut l.places, op, take side)
+    if !sound {
+        places_lost(mut l, op, mut out)
+    }
+}
+
+// False when the frame leaves the stream's protocol, so no answer can fit it.
+fn places_asked(
+    mut l: State,
+    mut side: PlacesSide,
+    op: u64,
+    frame: Bytes,
+    mut out: List[Action],
+) -> bool {
+    let size = list.len(frame)
+    if size == 0 {
+        return false
+    }
+    let opcode = frame[0]
+    if opcode == PLACES_LINK_CANCEL {
+        if size != 9 {
+            return false
+        }
+        drop_ask(mut side, op, u64_at(frame, 1), mut out)
+        return true
+    }
+    let numbered = opcode == PLACES_LINK_OPEN
+        || opcode >= PLACES_CONFIRM && opcode <= PLACES_WITHDRAW
+    if !numbered {
+        l.places_serial += 1
+        let id = PLACES_MANAGED | l.places_serial
+        map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: 0, due: None))
+        tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
+        return true
+    }
+    if size < 21 {
+        return false
+    }
+    let id = u64_at(frame, 1)
+    if id == 0 || id >= PLACES_MANAGED || map.contains(side.asks, id) {
+        return false
+    }
+    if opcode == PLACES_LINK_OPEN {
+        places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
+        return true
+    }
+    let left: u64 = int.widen(u32_at(frame, 17))
+    let refusal = if left == 0 {
+        Some(STATUS_DEADLINE)
+    } else if numbered_asks(side) >= PLACES_ASKS {
+        Some(STATUS_BUSY)
+    } else {
+        places_refusal(side, opcode, frame, l.now)
+    }
+    if let Some(status) = refusal {
+        places_refuse(op, id, status, mut out)
+        return true
+    }
+    let due = l.now + order.min(left, PLACES_WAIT_MS) * 1000000
+    map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: u64_at(frame, 9), due: Some(due)))
+    tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
+    true
+}
+
+fn numbered_asks(side: PlacesSide) -> u64 {
+    let mut n = 0u64
+    for (_, ask) in side.asks {
+        if option.is_some(ask.due) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn places_refusal(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Option[u8] {
+    let size = list.len(frame)
+    if opcode == PLACES_CONFIRM {
+        if size < 29 || u64_at(frame, 21) != size - 29 {
+            return Some(STATUS_MALFORMED)
+        }
+        return None
+    }
+    let shaped = if opcode == PLACES_DELEGATE {
+        size == 163
+    } else if opcode == PLACES_WITHDRAW {
+        size == 94
+    } else {
+        size >= 95 && frame[86] <= 1 && u64_at(frame, 87) == size - 95
+    }
+    if !shaped {
+        return Some(STATUS_MALFORMED)
+    }
+    let need = if opcode != PLACES_CALL {
+        RIGHT_DELEGATE
+    } else if frame[86] == 0 {
+        RIGHT_CALL
+    } else {
+        RIGHT_CALL | RIGHT_WAKE
+    }
+    let binding = list.slice(frame, 21, 21 + BINDING_BYTES)
+    for grant in side.held {
+        if grant.parameter == u64_at(frame, 9)
+            && grant.expires > now
+            && list.slice(grant.binding, 0, BINDING_BYTES) == binding {
+            if grant.rights & need != need {
+                return Some(STATUS_DENIED)
+            }
+            // The Runner takes no reference call yet, and the Catalog never does.
+            return if opcode == PLACES_CALL {
+                Some(STATUS_UNAVAILABLE)
+            } else {
+                None
+            }
+        }
+    }
+    Some(STATUS_DENIED)
+}
+
+fn places_answered(
+    mut l: State,
+    child: launcher.Child,
+    id: u64,
+    body: Bytes,
+    mut out: List[Action],
+) {
+    let Some(op) = op_of(l, child) else {
+        return
+    }
+    let Some(take held) = map.remove(mut l.places, op) else {
+        return
+    }
+    let mut side = take held
+    if let Some(take ask) = map.remove(mut side.asks, id) {
+        if option.is_none(ask.due) {
+            list.push(mut out, AnswerPlaces(op, clone(body)))
+        } else if list.len(body) == 0 {
+            places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
+        } else if body[0] != 0 {
+            let status = match body[0] {
+                3 | 4 | 5 | 10 | 20 | 21 | 22 | 23 | 24 => body[0],
+                _ => STATUS_UNAVAILABLE,
+            }
+            places_refuse(op, id, status, mut out)
+        } else if ask.opcode == PLACES_CONFIRM {
+            let status = confirm(mut side, l.fences, ask.parameter, body, l.now)
+            let end = if status == 0 {
+                CONFIRMED_BYTES
+            } else {
+                1
+            }
+            let payload = list.slice(body, 1, end)
+            list.push(mut out, AnswerPlaces(op, places_answer(id, status, payload)))
+        } else {
+            let want: u64 = if ask.opcode == PLACES_DELEGATE {
+                9
+            } else {
+                1
+            }
+            if list.len(body) == want {
+                let payload = list.slice(body, 1, want)
+                list.push(mut out, AnswerPlaces(op, places_answer(id, 0, payload)))
+            } else {
+                places_refuse(op, id, STATUS_IN_DOUBT, mut out)
+            }
+        }
+    }
+    map.insert(mut l.places, op, take side)
+}
+
+// The status, the binding, then rights, validity and credits. What follows
+// names the caller and the target and is for this launcher alone.
+const CONFIRMED_BYTES: u64 = 1 + BINDING_BYTES + 12
+
+fn entry_of(body: Bytes) -> Option[String] {
+    let mut at = CONFIRMED_BYTES + 8 + 41 + 8
+    if at > list.len(body) {
+        return None
+    }
+    let mut texts: List[String] = list.new()
+    for _ in 0 .. 2u64 {
+        let size = result.ok(std.codec.take_u64(body, mut at))?
+        if size > list.len(body) - at {
+            return None
+        }
+        let text = result.ok(string.from_utf8(clone(list.slice(body, at, at + size))))?
+        list.push(mut texts, take text)
+        at += size
+    }
+    if at != list.len(body) || string.byte_len(texts[1]) == 0 {
+        return None
+    }
+    list.pop(mut texts)
+}
+
+fn confirm(
+    mut side: PlacesSide,
+    fences: Map[u64, u64],
+    parameter: u64,
+    body: Bytes,
+    now: u64,
+) -> u8 {
+    if list.len(body) < CONFIRMED_BYTES {
+        return STATUS_UNAVAILABLE
+    }
+    let Some(take entry) = entry_of(body) else {
+        return STATUS_UNAVAILABLE
+    }
+    let rights = u32_at(body, 66)
+    let validity = u32_at(body, 70)
+    if u64_at(body, 1) != side.generation
+        || validity == 0
+        || validity > PLACES_VALIDITY_MS
+        || u32_at(body, 74) == 0 {
+        return STATUS_UNAVAILABLE
+    }
+    if let Some(newest) = map.get(fences, side.generation) {
+        if u64_at(body, 58) < newest {
+            return STATUS_DENIED
+        }
+    }
+    let binding = list.slice(body, 1, 1 + BINDING_BYTES)
+    let mut i = 0u64
+    while i < list.len(side.held) {
+        let same = side.held[i].parameter == parameter
+            && list.slice(side.held[i].binding, 0, 57) == list.slice(binding, 0, 57)
+        if same && side.held[i].expires > now && side.held[i].entry != entry {
+            // One binding cannot name two entries: a frame carries no entry.
+            return STATUS_DENIED
+        }
+        if same || side.held[i].expires <= now {
+            let _ = list.swap_remove(mut side.held, i)
+        } else {
+            i += 1
+        }
+    }
+    if list.len(side.held) >= PLACES_HELD {
+        return STATUS_BUSY
+    }
+    list.push(
+        mut side.held,
+        Confirmed(
+            parameter,
+            binding: clone(binding),
+            rights,
+            expires: now + int.widen(validity) * 1000000,
+            entry: take entry,
+        ),
+    )
+    0
+}
+
+// Every holder of a withdrawn grant loses it here, before the Catalog hears
+// that nothing under it is still running.
+fn places_withdrawn(
+    mut l: State,
+    sequence: u64,
+    generation: u64,
+    fence: u64,
+    grants: List[u64],
+    mut out: List[Action],
+) {
+    let newest = match map.get(l.fences, generation) {
+        Some(held) => order.max(held, fence),
+        None => fence,
+    }
+    map.insert(mut l.fences, generation, newest)
+    let mut ops: List[u64] = list.new()
+    for (op, side) in l.places {
+        if side.generation == generation {
+            list.push(mut ops, op)
+        }
+    }
+    for op in ops {
+        if let Some(take held) = map.remove(mut l.places, op) {
+            let mut side = take held
+            let mut i = 0u64
+            while i < list.len(side.held) {
+                if list.contains(grants, u64_at(side.held[i].binding, 49)) {
+                    let _ = list.swap_remove(mut side.held, i)
+                } else {
+                    i += 1
+                }
+            }
+            map.insert(mut l.places, op, take side)
+        }
+    }
+    tell(mut out, PlacesDrained(sequence))
+}
+
+// The monotonic time at which the next unanswered ask lapses.
+pub fn next_due(l: State) -> Option[u64] {
+    let mut next: Option[u64] = None
+    for (_, side) in l.places {
+        for (_, ask) in side.asks {
+            if let Some(due) = ask.due {
+                next = Some(order.min(due, option.unwrap_or(next, due)))
+            }
+        }
+    }
+    next
+}
+
+pub fn passed(mut l: State, now: u64) -> List[Action] {
+    let mut out: List[Action] = list.new()
+    l.now = now
+    let mut late: List[(u64, u64)] = list.new()
+    for (op, side) in l.places {
+        for (id, ask) in side.asks {
+            if let Some(due) = ask.due {
+                if due <= now {
+                    list.push(mut late, (op, id))
+                }
+            }
+        }
+    }
+    for (op, id) in late {
+        if let Some(take held) = map.remove(mut l.places, op) {
+            let mut side = take held
+            drop_ask(mut side, op, id, mut out)
+            map.insert(mut l.places, op, take side)
+        }
+    }
+    take out
+}

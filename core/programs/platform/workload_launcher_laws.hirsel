@@ -47,6 +47,7 @@ fn serving_in(
         memory: Some(65536),
         net_allowances: None,
         core_allowances: None,
+        places: None,
     )
 }
 
@@ -96,6 +97,9 @@ fn seen(actions: List[Action]) -> String {
                 Arrived(_) => "arrived",
                 PlaceSought(key) => "sought-\(key)",
                 Inventory(rows, ..) => "inventory-\(list.len(rows))",
+                PlacesAsked(_, n, _, _) => "asked-\(n)",
+                PlacesCancelled(_, n) => "cancelled-\(n)",
+                PlacesDrained(sequence) => "drained-\(sequence)",
                 _ => "event",
             },
             Resolve(op, _) => "resolve-\(op)",
@@ -110,6 +114,8 @@ fn seen(actions: List[Action]) -> String {
             BindListener(id, address) => "bind-\(id)-\(address:x)",
             WatchListener(id) => "watch-\(id)",
             CloseListener(id) => "close-\(id)",
+            AnswerPlaces(op, body) => "answer-\(op)-\(body:x)",
+            ClosePlaces(op) => "unplace-\(op)",
         }
         if string.byte_len(out) != 0 {
             string.push(mut out, " ")
@@ -483,4 +489,132 @@ fn release_files_are_stored_whole_or_not_at_all(d: Dir) -> Result[(), String] wa
     same(staged(asset_request(mut s, staging(3, holder))), whole)?
     let poor = Some(launcher.ClassAssetReuse(byte_limit: 14, generations: [digest]))
     same(staged(asset_request(mut s, staging(3, poor))), "failed ")
+}
+
+// Little-endian fields in wire order: a width in bytes, then a value.
+fn packed(fields: List[(u64, u64)]) -> Bytes {
+    let mut out: Bytes = list.new()
+    for (width, value) in fields {
+        for i in 0 .. width {
+            list.push(mut out, int.truncate((value >> (8 * i)) & 255))
+        }
+    }
+    take out
+}
+
+fn reference(grant: u64, fence: u64) -> Bytes {
+    let mut out = word(7)
+    for _ in 0 .. 41u64 {
+        list.push(mut out, 6)
+    }
+    list.append(mut out, packed([(8, grant), (8, fence)]))
+    take out
+}
+
+fn places_ask(opcode: u8, id: u64, left: u64, rest: Bytes) -> Bytes {
+    let mut out: Bytes = [opcode]
+    list.append(mut out, packed([(8, id), (8, 40), (4, left)]))
+    list.append(mut out, rest)
+    take out
+}
+
+// Rights, validity and credits follow the binding. The caller, the target and
+// its entry follow those, for the launcher only.
+fn found_reference(binding: Bytes, rights: u64, validity: u64) -> Bytes {
+    let mut out: Bytes = [0]
+    list.append(mut out, binding)
+    list.append(mut out, packed([(4, rights), (4, validity), (4, 2), (8, 3)]))
+    for _ in 0 .. 41u64 {
+        list.push(mut out, 5)
+    }
+    list.append(mut out, packed([(8, 9), (8, 4)]))
+    list.append(mut out, b"room")
+    list.append(mut out, word(4))
+    list.append(mut out, b"read")
+    take out
+}
+
+fn placed(mut l: State, generation: u64) -> Result[u64, String] {
+    let mut launch = serving(generation, 0, None)
+    launch.places = Some(7)
+    running(mut l, take launch)
+}
+
+fn confirmed(
+    mut l: State,
+    op: u64,
+    id: u64,
+    grant: u64,
+    fence: u64,
+    status: u8,
+) -> Result[(), String] {
+    let binding = reference(grant, fence)
+    let ask = places_ask(22, id, 5000, word(0))
+    expect(reported(mut l, PlacesFrame(op, take ask)), "asked-\(id)")?
+    let answer: launcher.Request = PlacesAnswered(child(1), id, found_reference(binding, 5, 1000))
+    let mut want: Bytes = [128]
+    list.append(mut want, word(id))
+    list.push(mut want, status)
+    if status == 0 {
+        list.append(mut want, binding)
+        list.append(mut want, packed([(4, 5), (4, 1000), (4, 2)]))
+    }
+    expect(asked(mut l, take answer), "answer-\(op)-\(want:x)")
+}
+
+fn withdraw(id: u64, grant: u64, fence: u64) -> Bytes {
+    let mut rest = reference(grant, fence)
+    list.append(mut rest, word(90))
+    places_ask(25, id, 5000, rest)
+}
+
+fn refused_with(op: u64, id: u64, status: u8) -> String {
+    let mut want: Bytes = [128]
+    list.append(mut want, word(id))
+    list.push(mut want, status)
+    "answer-\(op)-\(want:x)"
+}
+
+@test
+fn a_place_reference_needs_its_confirmation() -> Result[(), String] {
+    let mut l = hosted()
+    let op = placed(mut l, 1)?
+    expect(reported(mut l, PlacesFrame(op, withdraw(1, 11, 2))), refused_with(op, 1, 4))?
+    confirmed(mut l, op, 2, 11, 2, 0)?
+    expect(reported(mut l, PlacesFrame(op, withdraw(3, 11, 2))), "asked-3")?
+    // A confirmation covers its own fence only.
+    expect(reported(mut l, PlacesFrame(op, withdraw(4, 11, 3))), refused_with(op, 4, 4))?
+    // It lasts as long as the Catalog said, here one second.
+    expect(passed(mut l, 1000000000), "")?
+    expect(reported(mut l, PlacesFrame(op, withdraw(5, 11, 2))), refused_with(op, 5, 4))
+}
+
+@test
+fn a_withdrawn_grant_stops_before_it_drains() -> Result[(), String] {
+    let mut l = hosted()
+    let op = placed(mut l, 1)?
+    confirmed(mut l, op, 1, 11, 2, 0)?
+    confirmed(mut l, op, 2, 12, 2, 0)?
+    expect(asked(mut l, PlacesWithdrawn(5, 7, 3, [11])), "drained-5")?
+    expect(reported(mut l, PlacesFrame(op, withdraw(3, 11, 2))), refused_with(op, 3, 4))?
+    // Its sibling holds, but nothing older than the new fence comes in again.
+    expect(reported(mut l, PlacesFrame(op, withdraw(4, 12, 2))), "asked-4")?
+    confirmed(mut l, op, 5, 11, 2, 4)?
+    confirmed(mut l, op, 6, 13, 3, 0)
+}
+
+@test
+fn a_late_place_answer_reaches_nobody() -> Result[(), String] {
+    let mut l = hosted()
+    let op = placed(mut l, 1)?
+    confirmed(mut l, op, 1, 11, 2, 0)?
+    expect(reported(mut l, PlacesFrame(op, withdraw(2, 11, 2))), "asked-2")?
+    expect(reported(mut l, PlacesFrame(op, places_ask(22, 3, 40, word(0)))), "asked-3")?
+    // A confirmation did nothing. A withdrawal may have.
+    expect(passed(mut l, 40000000), "cancelled-3 \(refused_with(op, 3, 20))")?
+    expect(passed(mut l, 5000000000), "cancelled-2 \(refused_with(op, 2, 24))")?
+    expect(asked(mut l, PlacesAnswered(child(1), 2, [0])), "")?
+    expect(reported(mut l, PlacesFrame(op, places_ask(22, 4, 40, word(0)))), "asked-4")?
+    expect(reported(mut l, PlacesClosed(op)), "cancelled-4 unplace-\(op)")?
+    expect(asked(mut l, PlacesAnswered(child(1), 4, [4])), "")
 }

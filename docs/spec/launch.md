@@ -3737,6 +3737,18 @@ nonzero. `request` is a 16-byte operation identity: reuse it to ask again after 
 The [native shell reference](../../runtime/hirsel-direct-shells/README.md#place-references)
 specifies the frames.
 
+The Catalog confirms a claim, and the launcher holds each confirmation until it expires, also
+across a Catalog restart. A call, delegation or withdrawal must repeat a held confirmation
+exactly: parameter, generation, birth, grant and fence. Any other is `Denied` without reaching
+the Catalog, and calls never reach it. The launcher keeps the time limit itself. When a limit
+passes, a claim answers `Deadline`, and a delegation or withdrawal answers `InDoubt`.
+
+Every withdrawal and every new Catalog tenure raises the durable fence of its namespace
+generation. The Catalog gives the launcher the new fence and the withdrawn grants. The
+launcher drops those grants for every caller, accepts no confirmation with an older fence, and
+reports the withdrawal drained once no call under those grants is still running. Other grants
+keep their confirmations.
+
 `places.wire(p, n, reach, policy, room)` returns `Result[places.WireOpen, places.CallError]` and
 waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. The host first checks, before it
 writes a byte, that `n` permits the public route of `reach.base`. The Hub's registry then
