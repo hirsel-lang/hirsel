@@ -20,7 +20,7 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   "$(profile hirsel "$h")" "$(profile bash "$(realpath /usr/bin/bash)")" > "$work/exec.hdata"
 "$h" run tools/tests/secrets-gate --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
-  state mac_sha256 protocols library streams delivery grant
+  mac_sha256 mac_sha384 mac_sha512 protocols library render streams delivery grant grant_run
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
@@ -29,7 +29,8 @@ own work directory.
 
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
 operator's own host key. On a machine with a TPM, `hirsel secret init` seals that key with
-`systemd-creds`, which can need privileges. Nightly skips `state` there with a warning.
+`systemd-creds`, which can need privileges. Nightly skips `state` and `inventory` there with a
+warning.
 
 Every command's output is searched for the synthetic operator values as text, hex and Base64.
 So is every file of a sealed state directory.
@@ -39,28 +40,28 @@ Nightly runs these:
 | check | proves |
 |---|---|
 | `state` | `hirsel secret` with `--state` seals, rotates, reopens and recovers a value across processes. A repeated set, a wrong generation, name, recipient or recovery key, an empty value and an escaping name are refused and leave every stored byte unchanged. Another host cannot open the state until it recovers it, and the recipient survives recovery. |
-| `mac_sha256` | HMAC-SHA256 gives the published RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
+| `inventory` | `hirsel secret status --json` lists each sealed name with its generation and no value. |
+| `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
 | `protocols` | Signing, wrapping, TLS server and ticket keys each refuse the other uses. A changed wrapped key does not open. |
 | `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
+| `render` | `secret.render` answers `[secret]` in a program that seals nothing for TLS. |
 | `streams` | SCRAM and bearer writes to a peer that is not a verified TLS stream send no byte. |
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
 | `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. |
+| `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. |
 
 The installed command does not serve these yet. Move a check into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
-| `mac_sha1`, `mac_sha384`, `mac_sha512` | `secret.hmac_sha1`, `hmac_sha384` and `hmac_sha512` in the native backend |
+| `mac_sha1` | `secret.hmac_sha1` in the native backend |
 | `digest`, `argon2id`, `agreement` | `secret.derive_digest`, `derive_argon2id`, and `agreement_key` with `agree_with` |
 | `redactor` | `secret.redactor` |
 | `base64` | `secret.derive_base64` and `secret.redactor`, which shows the result |
-| `render` | `secret.render` in a program that seals nothing for TLS |
 | `grant_verify` | the `verify` policy in a `Secret` build grant |
-| `grant_run` | `Secret` grants in `hirsel run` |
 | `terminal` | `stdin.read_secret` on a terminal, and `NotTerminal` elsewhere |
 | `terminal_set` | a hidden prompt in `hirsel secret set` |
 | `runner_rights` | `runner.secret_rights()` receiving a launcher's rights |
-| `inventory` | `secrets` in `hirsel secret status --json` |
 | `app_lifecycle` | `hirsel secret --app`, then `--manifest` and `hirsel dev` |
 | `app_manifest` | `hirsel login --local`, then `hirsel secret --manifest` |
 

@@ -130,7 +130,7 @@ type AppPlan {
     limits_bytes: Map[String, u64],
 }
 
-fn app_quote_json(s: String) -> String {
+pub fn app_quote_json(s: String) -> String {
     let mut out = string.new()
     std.json.push_quoted(mut out, s)
     take out
@@ -166,7 +166,7 @@ fn app_str_lt(a: String, b: String) -> bool {
     list.len(ab) < list.len(bb)
 }
 
-fn app_join_rel(a: String, b: String) -> String {
+pub fn app_join_rel(a: String, b: String) -> String {
     if string.is_empty(a) || a == "." {
         return clone(b)
     }
@@ -312,7 +312,7 @@ fn app_asset_path_rule(path: String) -> Result[(), String] {
     Ok(())
 }
 
-fn app_read_file_rel(d: Dir, rel: String, limit: u64) -> Result[Bytes, String] waits {
+pub fn app_read_file_rel(d: Dir, rel: String, limit: u64) -> Result[Bytes, String] waits {
     let mut data: Bytes = list.new()
     match std.file.read_bounded(d, mut data, clone(rel), limit) {
         Ok(()) => Ok(take data),
@@ -1783,4 +1783,197 @@ type UnpackedArchive {
     dirs_map: Map[String, bool],
     libs_by_hex: Map[String, Bytes],
     lib_roots: List[Inline[u8, 32]],
+}
+
+// An App's identity and the sealed values its packages take.
+pub type SecretApp {
+    workspace: String,
+    key: String,
+    required: List[secret_status.Binding],
+}
+
+fn hdata_some_or_self(
+    doc: source.hdata.Document,
+    node: source.hdata.NodeId,
+    name: String,
+) -> Option[source.hdata.NodeId] {
+    let Ok(Some(found)) = source.hdata.field(doc, node, name) else {
+        return None
+    }
+    match hdata_unwrap_some(doc, found) {
+        Some(inner) => Some(inner),
+        None => Some(found),
+    }
+}
+
+// Adds each host-sealed value a package's program grants name.
+fn sealed_grants(
+    manifest: Bytes,
+    member: String,
+    mut out: List[secret_status.Binding],
+) -> Result[(), String] {
+    let mut limits = source.hdata.limits()
+    limits.depth = 129
+    let doc = source.hdata.read(clone(manifest), limits) ?=> |_| "invalid package manifest"
+    let Some(program) = hdata_some_or_self(doc, source.hdata.root(), "program") else {
+        return Ok(())
+    }
+    let Some(grants) = hdata_some_or_self(doc, program, "grants") else {
+        return Ok(())
+    }
+    if source.hdata.node(doc, grants).kind != source.hdata.LIST {
+        return Ok(())
+    }
+    for i in 0u32 .. source.hdata.node(doc, grants).count {
+        let grant = source.hdata.child(doc, grants, i)
+        let Ok(Some(from)) = source.hdata.field(doc, grant, "source") else {
+            continue
+        }
+        let sealed = match hdata_call_name(doc, grant) {
+            Some(
+                "Secret",
+            ) => if hdata_call_name(doc, from) == Some("Sealed")
+                && source.hdata.node(doc, from).count == 1 {
+                hdata_str(doc, source.hdata.child(doc, from, 0))
+            } else {
+                None
+            },
+            Some("Cred") => match hdata_str(doc, from) {
+                Some(text) => match string.strip_prefix(text, "sealed:") {
+                    Some(name) => Some(clone(name)),
+                    None => None,
+                },
+                None => None,
+            },
+            _ => None,
+        }
+        let Some(name) = sealed else {
+            continue
+        }
+        let policy = match source.hdata.field(doc, grant, "policy") {
+            Ok(Some(p)) => hdata_str(doc, p),
+            _ => None,
+        }
+        secret_status.bind(mut out, name, member, policy)
+    }
+    Ok(())
+}
+
+fn secret_composition(
+    d: Dir,
+    t: Dir,
+    source_path: String,
+    explicit: bool,
+) -> Result[Option[SecretApp], String] waits {
+    let Some(ws) = find_workspace_root_for_app(d, app_parent_dir(source_path), explicit) else {
+        return Error("missing App workspace")
+    }
+    let selection = app_selection(app_review_core.CMD_DEV, [])
+    let Some(
+        plan,
+    ) = build_checked_plan(d, t, ws, source_path, explicit, selection, false)
+        ?=> |diag| secret_diag(diag) else {
+        return Ok(None)
+    }
+    let _ = dev_launch_core.check_app_session(plan.checked)?
+    let mut required: List[secret_status.Binding] = []
+    let mut place = false
+    for r in plan.rows {
+        let (member, selector) = if r.kind == KIND_CREATE {
+            (clone(r.peer), clone(r.selector))
+        } else if r.kind == KIND_ENTRY
+            || r.kind == KIND_HOST
+            || r.kind == KIND_LOCAL
+            || r.kind == KIND_JOB
+            || r.kind == KIND_LOCAL_PROGRAM {
+            (clone(r.key), clone(r.package))
+        } else {
+            continue
+        }
+        if (r.kind == KIND_HOST || r.kind == KIND_LOCAL)
+            && list.contains(plan.checked.selected, r.key) {
+            place = true
+        }
+        if let Some(package) = map.get(plan.packages, selector) {
+            sealed_grants(package.package_manifest, member, mut required)?
+        }
+    }
+    if !place {
+        return Error("the App selects no local Place to serve")
+    }
+    revalidate_plan(d, plan) ?=> |diag| secret_diag(diag)
+    Ok(Some(SecretApp(workspace: take ws, key: clone(plan.checked.key), required: take required)))
+}
+
+fn secret_diag(diag: AppDiag) -> String {
+    let text = render_app_diag_text(diag)
+    let body = match string.strip_prefix(text, "hirsel: ") {
+        Some(rest) => clone(rest),
+        None => take text,
+    }
+    match string.strip_suffix(body, "\n") {
+        Some(rest) => clone(rest),
+        None => clone(body),
+    }
+}
+
+// The App that `--app` names: its directory or its composition file.
+pub fn secret_app(d: Dir, t: Dir, path: String) -> Result[SecretApp, String] waits {
+    let explicit = !app_dir_exists_rel(d, path)
+    let composition = if explicit {
+        clone(path)
+    } else {
+        app_join_rel(path, "app.hirsel")
+    }
+    if dev_launch_core.dev_is_hirsel_file(composition) && app_file_exists_rel(d, composition) {
+        if let Some(take app) = secret_composition(d, t, composition, explicit)? {
+            return Ok(take app)
+        }
+    }
+    Error("--app requires an App directory or composition file")
+}
+
+// What `--manifest` declares: an App, or one package's own manifest.
+pub fn secret_manifest(
+    d: Dir,
+    t: Dir,
+    path: String,
+    given: String,
+) -> Result[SecretApp, String] waits {
+    let explicit = !app_dir_exists_rel(d, path)
+    let named = if explicit {
+        clone(path)
+    } else if app_file_exists_rel(d, app_join_rel(path, "app.hirsel")) {
+        app_join_rel(path, "app.hirsel")
+    } else {
+        app_join_rel(path, "hirsel.hdata")
+    }
+    if dev_launch_core.dev_is_hirsel_file(named) {
+        if let Some(take app) = secret_composition(d, t, named, explicit)? {
+            return Ok(take app)
+        }
+        return Error("--manifest \(given) is not an App composition")
+    }
+    if !string.ends_with(named, ".hdata") {
+        return Error("--manifest requires a directory, an app.hirsel file or a .hdata manifest")
+    }
+    let raw = app_read_file_rel(d, named, MAX_APP_FILE_BYTES)?
+    let doc = source.hdata.read(clone(raw), source.hdata.limits())
+        ?=> |_| "invalid package manifest \(given)"
+    let Ok(Some(name_node)) = source.hdata.field(doc, source.hdata.root(), "name") else {
+        return Error("\(given) names no package")
+    }
+    let Some(name) = hdata_str(doc, name_node) else {
+        return Error("\(given) names no package")
+    }
+    let mut required: List[secret_status.Binding] = []
+    sealed_grants(raw, name, mut required)?
+    Ok(SecretApp(workspace: app_parent_dir(named), key: "", required: take required))
+}
+
+pub fn secret_same_app(app: SecretApp, manifest: SecretApp) -> Result[(), String] {
+    if app.key != manifest.key || app.workspace != manifest.workspace {
+        return Error("--manifest must name the same workspace and App as --app")
+    }
+    Ok(())
 }
