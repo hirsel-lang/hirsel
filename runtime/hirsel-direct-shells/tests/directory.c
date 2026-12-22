@@ -39,6 +39,7 @@ extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_served_cell(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_dir_restrict(Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_host_dir_cwd_relative(Word, Word, char *, Word, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Buffer *, uint8_t, Word);
@@ -1386,6 +1387,112 @@ static void launch_private(void) {
     assert(!unlink("row") && !rmdir("sub") && !unlink("tool") && !chdir("..") && !rmdir(tmp));
 }
 
+// APFS refuses a name that is not UTF-8.
+#ifdef __APPLE__
+#define LEAF "\xc3\xa9"
+#else
+#define LEAF "b\xff"
+#endif
+
+static void cwd_is(Word ctx, Word dir, const char *want, Word n) {
+    char bytes[4096];
+    memset(bytes, '#', sizeof bytes);
+    if (n) {
+        assert(ok(hirsel_core_host_dir_cwd_relative(ctx, dir, bytes, n - 1, 0)) == n);
+        assert(bytes[0] == '#' && !memcmp(bytes, bytes + 1, sizeof bytes - 1));
+    }
+    assert(ok(hirsel_core_host_dir_cwd_relative(ctx, dir, bytes, n, 0)) == n);
+    assert(!memcmp(bytes, want, n) && bytes[n] == '#');
+}
+
+static void cwd_denied(Word ctx, Word dir) {
+    char bytes[4096];
+    memset(bytes, '#', sizeof bytes);
+    Outcome r = hirsel_core_host_dir_cwd_relative(ctx, dir, bytes, sizeof bytes, 0);
+    denied(r);
+    assert(!r.value && !r.written);
+    assert(bytes[0] == '#' && !memcmp(bytes, bytes + 1, sizeof bytes - 1));
+}
+
+static void cwd_from_root(Word ctx, Word dir) {
+    char want[4096];
+    assert(realpath(".", want));
+    Word n = strlen(want);
+    for (Word i = 0; i < n; ++i)
+        if (want[i] == '/') want[i] = 0;
+    cwd_is(ctx, dir, want + 1, n - 1);
+}
+
+static uint8_t cwd_relative(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word ro = 1UL << 62;
+    Word top = hirsel_core_entry_grant(cfg, 0, 0), dir = hirsel_core_entry_grant(cfg, 0, 1);
+    Word view = hirsel_core_entry_grant(cfg, 0, 3);
+    Word child = ok(hirsel_core_host_op(ctx, 43, dir, &(Buffer){"a", 1, 0}, 0, 0));
+    Word kept = ok(hirsel_core_host_dir_restrict(ctx, dir, 16, 0));
+    Word none = ok(hirsel_core_host_dir_restrict(ctx, dir, 0, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, dir, 32, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, dir | ro, 16, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, none, 16, 0));
+
+    cwd_is(ctx, dir, "", 0);
+    cwd_from_root(ctx, top);
+    cwd_denied(ctx, child);
+
+    assert(!chdir("a/" LEAF));
+    cwd_is(ctx, dir, "a\0" LEAF, 4);
+    cwd_is(ctx, child, LEAF, 2);
+    cwd_is(ctx, kept, "a\0" LEAF, 4);
+    cwd_is(ctx, kept | ro, "a\0" LEAF, 4);
+    cwd_is(ctx, view, "a\0" LEAF, 4);
+    cwd_from_root(ctx, top);
+    Word refused[] = {none, dir | ro, hirsel_core_entry_grant(cfg, 0, 2), hirsel_core_entry_grant(cfg, 0, 4)};
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i) cwd_denied(ctx, refused[i]);
+
+    // The name of the granted directory plays no part.
+    assert(!rename("../../../root", "../../../moved"));
+    cwd_is(ctx, dir, "a\0" LEAF, 4);
+    assert(!rename("../../../moved", "../../../root"));
+
+    assert(!chdir("../../link"));
+    cwd_is(ctx, dir, "a", 1);
+    assert(!chdir("../door"));
+    cwd_denied(ctx, dir);
+    cwd_from_root(ctx, top);
+    assert(!chdir("../root-2"));
+    cwd_denied(ctx, dir);
+    assert(!chdir(".."));
+    cwd_denied(ctx, dir);
+
+    assert(!chdir("root/a/" LEAF) && !rename("../" LEAF, "../../../outside/b"));
+    cwd_denied(ctx, dir);
+    assert(!rmdir("../b"));
+    cwd_denied(ctx, dir);
+    cwd_denied(ctx, top);
+    return 0;
+}
+
+static void launch_cwd_relative(void) {
+    char tmp[] = "cwd-relative-XXXXXX";
+    int home = open(".", O_RDONLY | O_DIRECTORY);
+    assert(home >= 0 && mkdtemp(tmp) && !chdir(tmp) && !mkdir("outside", 0700) && !mkdir("root-2", 0700));
+    assert(!mkdir("root", 0700) && !chdir("root") && !mkdir("a", 0700) && !mkdir("a/" LEAF, 0700));
+    assert(!symlink("a", "link") && !symlink("../outside", "door"));
+    Word params[] = {0, 0, 0, 1, 0, 2, 0, 3, 0, 4};
+#define SLOT(s) (Word)(s), sizeof(s) - 1
+    // Enough parents reach the root. QEMU maps the path / into its sysroot.
+#define UP "../../../../../../../../"
+    Word dirs[] = {SLOT(UP UP UP UP), SLOT("."), SLOT("\0ro:."), SLOT("\0view:ro:discover_cwd:."),
+                   SLOT("\0view:rw:read_link_data:.")};
+#undef UP
+#undef SLOT
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 5, [7] = (Word)params, [8] = 5};
+    assert(!hirsel_core_os_run(input, 0, cwd_relative));
+    assert(!fchdir(home) && !chdir(tmp) && !unlink("root/link") && !unlink("root/door"));
+    assert(!rmdir("root/a") && !rmdir("root") && !rmdir("root-2") && !rmdir("outside"));
+    assert(!fchdir(home) && !close(home) && !rmdir(tmp));
+}
+
 int main(void) {
     umask(0002);
     assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
@@ -1394,6 +1501,7 @@ int main(void) {
     launch_sync_dir_at();
     launch_writable_views();
     launch_private();
+    launch_cwd_relative();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));

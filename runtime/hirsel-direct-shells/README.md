@@ -1,10 +1,10 @@
 # Target shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-[startup table](shell-abi.txt) selects 182 or 239 entries.
+[startup table](shell-abi.txt) selects 183 or 240 entries.
 
 For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
-checks the same 239 functions as Sim and an additional Exec binding.
+checks the same 240 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
 binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
 The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
@@ -33,10 +33,11 @@ A kind 0 directory slot carries a byte pointer and length. The explicit
 `ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
 with one leading NUL byte. The writable `DirView` spelling is
 `\0view:rw:RIGHTS:PATH` and also takes `create_executable` and `create_link`.
-Any right may be omitted. The registry sets read-only (16) for `ro`, and
-`DIR_RIGHT_VIEW_INSPECT` (32) with the selected low bits. Plain paths and
-`\0ro:PATH` have none of these rights. Create rights in a read-only view,
-unknown names and repeated rights refuse launch.
+Both take `discover_cwd`. Any right may be omitted. The registry sets read-only
+(256) for `ro`, and `DIR_RIGHT_VIEW_INSPECT` (512) with the selected low bits.
+A plain path holds only `discover_cwd` (16), and a read-only view of it holds
+nothing. `\0ro:PATH` has none of these rights. Create rights in a read-only
+view, unknown names and repeated rights refuse launch.
 
 A `ScopedDir` slot is `\0xdg-FORM:APP`, with FORM one of `config`, `cache`,
 `data` or `state`. The launcher resolves it as `docs/spec/launch.md`
@@ -62,7 +63,7 @@ reasons are `permission denied`, `not a directory` and `cannot be opened`.
 | 85 | 8 | Dir | Single component and link target | 0 after creating the symlink |
 | 86 | none | Dir | Relative path (nested segments, `.`, or empty) and null data | 0 after opening beneath `Dir` without following symlinks, calling `fsync` / `F_FULLFSYNC`, and closing the temporary descriptor |
 
-Ops 82 to 85 require bit 32 and return `Denied` without the selected
+Ops 82 to 85 require bit 512 and return `Denied` without the selected
 right. Ops 84 and 85 also refuse a read-only view and return `Exists` for
 a taken name. A short output buffer gives `NoSpace` without modifying the buffer.
 Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
@@ -72,6 +73,16 @@ Child directories and files inherit the opening view. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection
 and preserves read-only access. The original view and open files keep their
 own rights.
+
+`host_dir_cwd_relative(ctx, dir, buf, cap, site)` requires bit 16. It gives the
+physical working directory below `dir` as raw components separated by NUL, and
+no bytes for `dir` itself. The value is the length needed. A shorter buffer is
+left alone. The launcher finds `dir` by device and inode while climbing from
+the working directory, then opens the components beneath `dir` without
+following symlinks and compares the identity again. A working directory that
+is outside `dir`, unlinked or unverifiable is `Denied`, and so is a served
+`Dir`. No error carries a path. `hirsel_core_host_getcwd` stays private to the
+runtime.
 
 A local `Dir` also serves `host_op` 6 (mkdir), 7 (temporary directory), 8
 (remove), 9 (remove tree), 17 (sync), 44 (open a listing), 45 (next entries)
@@ -492,11 +503,11 @@ It runs the same checks as `darwin-link` in the output directory.
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Network has
-182 slots. Sim and Exec share 239 ordered names. Exec uses the ABI header
+183 slots. Sim and Exec share 240 ordered names. Exec uses the ABI header
 `hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
 Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
-link into `__DATA_CONST,__const` outside the 239 slot exports.
+link into `__DATA_CONST,__const` outside the 240 slot exports.
 
 The cross-link checks the complete slot export list of each library and
 libSystem-only imports for each library and scoped HKDF executable.
@@ -644,7 +655,7 @@ closes the newly opened descriptor, leaving an existing listener usable.
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
 slot 42 on Network and 64 on Sim and Exec. The export counts remain
-182/239/239. Each non-null operand points to 8-byte-aligned little-endian
+183/240/240. Each non-null operand points to 8-byte-aligned little-endian
 u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 `[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
 blocks stay unchanged on refusal.

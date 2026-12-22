@@ -10,13 +10,34 @@ const executable_right: Inline[u64, 3] = [0x655f657461657263, 0x6c62617475636578
 // create_link
 const link_right: Inline[u64, 2] = [0x6c5f657461657263, 0x6b6e69]
 
-// DIR_RIGHT_VIEW_INSPECT is local to the descriptor registry. The low
-// four bits select read_link_data, classify_executable, create_executable and
-// create_link independently. Restricting to the empty set drops them all but
-// never read-only (16).
+// discover_cwd
+const cwd_right: Inline[u64, 2] = [0x7265766f63736964, 0x6477635f]
+
+// The low byte of a record's rights holds the public DirRight bits:
+// read_link_data, classify_executable, create_executable, create_link and
+// discover_cwd. The bits above it are local to the descriptor registry.
+// Restricting to the empty set drops every public right but never read_only.
+@private_kernel
+fn discover_cwd() -> u64 noalloc {
+    16
+}
+
+@private_kernel
+fn read_only() -> u64 noalloc {
+    256
+}
+
+// Marks rights that a grant or a restriction selected. A plain directory only
+// holds discover_cwd by default, and a read-only view of it does not.
 @private_kernel
 fn view_inspect() -> u64 noalloc {
-    32
+    512
+}
+
+// A file record keeps its opening mode above the rights of its directory.
+@private_kernel
+fn file_mode(file: u64) -> u64 noalloc {
+    rt.load64(file + 8) >> 16
 }
 
 @private_kernel
@@ -108,6 +129,8 @@ fn file_right(p: u64, n: u64) -> u64 noalloc {
         4
     } else if matches_text(p, n, rt.global(link_right), 11) {
         8
+    } else if matches_text(p, n, rt.global(cwd_right), 12) {
+        discover_cwd()
     } else {
         0
     }
@@ -141,7 +164,12 @@ fn close_local(cfg: u64, id: u64) -> bool noalloc {
 fn dir_bits(dir: u64, id: u64) -> u64 noalloc {
     let bits = rt.load64(dir + 8)
     if (id & 0x4000000000000000) != 0 {
-        (bits & (view_inspect() | 3)) | 16
+        let kept = if (bits & view_inspect()) != 0 {
+            view_inspect() | discover_cwd() | 3
+        } else {
+            0
+        }
+        (bits & kept) | read_only()
     } else {
         bits
     }
@@ -154,15 +182,20 @@ pub fn hirsel_core_host_dir_restrict(ctx: u64, id: u64, subset: u8, site: u64) -
     let bits = rt.u64(subset)
     if p == 0 {
         c.hirsel_core_served_restrict(ctx, id, bits, site)
-    } else if bits >= 16 || (dir_bits(p, id) & bits) != bits {
+    } else if bits >= 32 || (dir_bits(p, id) & bits) != bits {
         result(0, 2, 0)
     } else {
-        let keep = if bits == 0 {
-            16
+        let selected = if bits == 0 {
+            0
         } else {
-            16 | view_inspect()
+            view_inspect()
         }
-        file_record(cfg, duplicate_directory(rt.load64(p)), 15, bits | (dir_bits(p, id) & keep))
+        file_record(
+            cfg,
+            duplicate_directory(rt.load64(p)),
+            15,
+            bits | selected | (dir_bits(p, id) & read_only()),
+        )
     }
 }
 
@@ -186,7 +219,7 @@ pub fn hirsel_core_host_dir_fd(ctx: u64, form: u64, id: u64, out: u64) -> bool n
             id & 0xffffffff
         }
         let fixed = if dir != 0 {
-            dir_bits(dir, id) & 16
+            dir_bits(dir, id) & read_only()
         } else {
             id & 0x100000000
         }
@@ -276,7 +309,7 @@ fn regular(
     if dir == 0
         || !named
         || access > 6u8
-        || (access != 0u8 && (dir_bits(dir, id) & 16) != 0)
+        || (access != 0u8 && (dir_bits(dir, id) & read_only()) != 0)
         || (executable && (dir_bits(dir, id) & 4) == 0) {
         result(0, 2, 0)
     } else if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
@@ -324,7 +357,7 @@ fn regular(
                     let closed = c.hirsel_core_host_close(fd)
                     result(0, file_error(0 - 1).error, 1)
                 } else {
-                    file_record(cfg, fd, 16, dir_bits(dir, id) | (rt.u64(mode) << 8))
+                    file_record(cfg, fd, 16, dir_bits(dir, id) | (rt.u64(mode) << 16))
                 }
             }
         }
@@ -395,7 +428,7 @@ pub fn hirsel_core_host_dir_entry(
         let file = file_ref(cfg, id, 16)
         if file == 0 {
             answer = dir_request(ctx, op, id, 0, 0, 0u8, site)
-        } else if can_inspect(rt.load64(file + 8), 2) && rt.load64(file + 8) >> 8 == 0 {
+        } else if can_inspect(rt.load64(file + 8), 2) && file_mode(file) == 0 {
             let rc = c.hirsel_core_host_fstat(rt.load64(file), buf)
             if rc != 0 {
                 answer = file_error(rc)
@@ -423,7 +456,7 @@ pub fn hirsel_core_host_dir_entry(
             answer = regular(ctx, id, name, 0u8, false, op, site)
         } else if op == 84u8 && data == 0 {
             answer = regular(ctx, id, name, 3u8, true, op, site)
-        } else if op == 85u8 && data != 0 && (bits & 24) == 8 && valid_link(data) {
+        } else if op == 85u8 && data != 0 && (bits & (read_only() | 8)) == 8 && valid_link(data) {
             if c.hirsel_core_test_io_probe(ctx, 85, site) {
                 answer = result(0, 0x500000005, 0)
             } else {
@@ -479,7 +512,7 @@ fn positioned(ctx: u64, op: u8, id: u64, at: u64, data: u64, site: u64) -> Outco
     } else if file == 0 {
         dir_operation(ctx, op, id, data, at, 0u8, site).outcome
     } else {
-        let mode = rt.load64(file + 8) >> 8
+        let mode = file_mode(file)
         let fd = rt.load64(file)
         if op == 37u8 {
             if mode != 0 && mode != 4 {
@@ -717,7 +750,7 @@ fn child_directory(ctx: u64, id: u64, dir: u64, name: u64, site: u64) -> Outcome
 @private_kernel
 fn file_operation(ctx: u64, op: u8, file: u64, buf: u64, site: u64) -> Outcome noalloc {
     let fd = rt.load64(file)
-    let mode = rt.load64(file + 8) >> 8
+    let mode = file_mode(file)
     if (op == 1u8 || op == 2u8) && buf == 0 {
         result(0, 2, 0)
     } else if op == 1u8 && spare(buf) == 0 {

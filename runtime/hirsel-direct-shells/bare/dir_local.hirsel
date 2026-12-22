@@ -152,7 +152,7 @@ fn local_change(
     site: u64,
 ) -> Outcome noalloc {
     let moving = op == 14u8 || op == 214u8
-    if (dir_bits(dir, id) & 16) != 0 || !nested_name(name) || (moving && !nested_name(to)) {
+    if (dir_bits(dir, id) & read_only()) != 0 || !nested_name(name) || (moving && !nested_name(to)) {
         result(0, 2, 0)
     } else if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
         result(0, 0x500000005, 0)
@@ -168,7 +168,7 @@ fn local_temporary(ctx: u64, op: u8, id: u64, dir: u64, name: u64, site: u64) ->
     let path = rt.stack_alloc(256, 8)
     let nonce = rt.stack_alloc(16, 8)
     let whole = [path, 0u64, 0u64]
-    if name == 0 || (dir_bits(dir, id) & 16) != 0 {
+    if name == 0 || (dir_bits(dir, id) & read_only()) != 0 {
         result(0, 2, 0)
     } else if spare(name) < 32 {
         c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
@@ -411,4 +411,138 @@ fn remove_tree(parent: u64, name: u64) -> u64 noalloc {
 @private_kernel
 pub fn hirsel_core_file_drop(ctx: u64, handle: u64) noalloc {
     let closed = close_local(config_of(ctx), handle)
+}
+
+@private_kernel
+fn same_directory(a: u64, b: u64) -> bool noalloc {
+    rt.load64(a) == rt.load64(b) && rt.load64(a + 8) == rt.load64(b + 8)
+}
+
+// A resource failure is reported. Any other one leaves the working directory
+// unverified.
+@private_kernel
+fn unverified(rc: u64) -> Outcome noalloc {
+    let e = rt.sys_errno(rc)
+    if e == 12 || e == 23 || e == 24 {
+        file_error(rc)
+    } else {
+        result(0, 2, 0)
+    }
+}
+
+// Answers with the n bytes of path once opening them below dir, without
+// following a link, reaches the directory identified by here.
+@private_kernel
+fn cwd_below(dir: u64, path: u64, n: u64, here: u64, out: u64, room: u64) -> Outcome noalloc {
+    let found = rt.stack_alloc(24, 8)
+    let mut answer = result(n, 0, 0)
+    if n != 0 {
+        let fd = pin_directory(dir, path)
+        if rt.sys_errno(fd) != 0 {
+            answer = unverified(fd)
+        } else {
+            if !file_identity(fd, found) || !same_directory(found, here) {
+                answer = result(0, 2, 0)
+            }
+            let closed = c.hirsel_core_host_close(fd)
+        }
+    }
+    if answer.error == 0 && n <= room {
+        let mut i = 0
+        while i < n {
+            let byte = rt.load8(path + i)
+            rt.store8(
+                out + i,
+                if byte == 47 {
+                    0
+                } else {
+                    byte
+                },
+            )
+            i = i + 1
+        }
+    }
+    answer
+}
+
+// Climbs from the working directory to dir by identity, dropping one component
+// of the physical path at each step. The names at or above dir never leave
+// this frame.
+@private_kernel
+fn local_cwd(dir: u64, out: u64, room: u64) -> Outcome noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let root = rt.stack_alloc(24, 8)
+    let here = rt.stack_alloc(24, 8)
+    let seen = rt.stack_alloc(24, 8)
+    let dot = [46]
+    let up = [0x2e2e]
+    let size = c.hirsel_core_host_getcwd(path, 4096)
+    if rt.sys_errno(size) != 0 {
+        unverified(size)
+    } else if size < 2 || rt.load8(path) != 47 || !file_identity(dir, root) {
+        result(0, 2, 0)
+    } else {
+        // The size counts the terminator. No component is left at 0.
+        let end = if size == 2 {
+            0
+        } else {
+            size - 1
+        }
+        let mut at = end
+        let mut answer = result(0, 2, 0)
+        let mut fd = directory_at(0 - 1, rt.ptr(dot))
+        let mut more = true
+        while more {
+            more = false
+            if rt.sys_errno(fd) != 0 {
+                answer = unverified(fd)
+            } else if file_identity(fd, seen) {
+                if at == end {
+                    rt.copy(here, seen, 24)
+                }
+                if same_directory(seen, root) {
+                    let start = if at == end {
+                        end
+                    } else {
+                        at + 1
+                    }
+                    answer = cwd_below(dir, path + start, end - start, here, out, room)
+                } else if at != 0 {
+                    at = at - 1
+                    while rt.load8(path + at) != 47 {
+                        at = at - 1
+                    }
+                    let next = directory_at(fd, rt.ptr(up))
+                    let closed = c.hirsel_core_host_close(fd)
+                    fd = next
+                    more = true
+                }
+            }
+        }
+        if rt.sys_errno(fd) == 0 {
+            let closed = c.hirsel_core_host_close(fd)
+        }
+        answer
+    }
+}
+
+// Gives the physical working directory relative to a Dir as components
+// separated by NUL, or no bytes for the Dir itself. The value is the length
+// needed. A shorter buffer is left alone.
+@private_kernel
+pub fn hirsel_core_host_dir_cwd_relative(
+    ctx: u64,
+    id: u64,
+    buf_ptr: u64,
+    buf_cap: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let dir = file_ref(config_of(ctx), id, 15)
+    if dir == 0 || (dir_bits(dir, id) & discover_cwd()) == 0 {
+        result(0, 2, 0)
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else {
+        local_cwd(rt.load64(dir), buf_ptr, buf_cap)
+    }
 }
