@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <assert.h>
 #include <pthread.h>
@@ -69,7 +70,6 @@ extern Pair hirsel_core_step_catch(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
 static unsigned width, created, joined, refuse;
 static pthread_t initial_thread;
-static bool eager;
 static const Word pool_reach = 1UL << 61;
 static pthread_t threads[8];
 static pthread_barrier_t ready;
@@ -127,10 +127,22 @@ static uint8_t batch(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+// The publisher cannot help drain its queue while inside the barrier.
+// Each burst must bring every other worker back into service.
+static uint8_t bursts(Word ctx, Word *result, Word *input) {
+    Word tasks[4];
+    for (unsigned round = 0; round < 16; ++round) {
+        for (unsigned i = 1; i < width; ++i) tasks[i] = launch(ctx, identify, *input, 4096);
+        assert(!identify(ctx, result, input));
+        for (unsigned i = 1; i < width; ++i) *result |= collect(ctx, tasks[i]);
+        assert(*result == (1u << width) - 1);
+    }
+    return 0;
+}
+
 static uint8_t exercise(Word ctx, Word config, Word out) {
-    assert(config && out && !joined);
-    assert(created == (eager ? width : 0));
-    assert(!!pthread_equal(initial_thread, pthread_self()) == !eager);
+    assert(config && out && !joined && !created);
+    assert(pthread_equal(initial_thread, pthread_self()));
     Grant root = hirsel_core_byte_grant(ctx, 1);
     assert(root.kind == 0 && root.limit == 1048576);
     assert(hirsel_core_limit_enter(ctx, 8192).ptr);
@@ -140,7 +152,7 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     assert(outer.kind == root.kind && outer.limit == root.limit);
     hirsel_core_limit_exit(ctx);
     Word n = width;
-    // An ordinary child shares the pre-started pool with the root.
+    // The first unit can come from an ordinary child of the root.
     Spawn s = hirsel_core_spawn(ctx, 10, 65536, &n, batch, words, 0);
     assert(s.task && !s.status);
     Grant funded = hirsel_core_byte_grant(ctx, 1);
@@ -149,18 +161,7 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     assert(!joined);
     // Joining nested units must make progress even with a single worker.
     assert(collect(ctx, launch(ctx, batch, n, 65536)) == mask);
-    // The publisher cannot help drain its queue while inside the barrier.
-    // Each burst must bring every other worker back into service.
-    if (eager && width > 1) {
-        Word tasks[4];
-        for (unsigned round = 0; round < 16; ++round) {
-            for (unsigned i = 1; i < width; ++i) tasks[i] = launch(ctx, identify, n, 4096);
-            Word seen;
-            assert(!identify(ctx, &seen, &n));
-            for (unsigned i = 1; i < width; ++i) seen |= collect(ctx, tasks[i]);
-            assert(seen == mask);
-        }
-    }
+    assert(collect(ctx, launch(ctx, bursts, n, 65536)) == mask);
     assert(!joined);
     return 0;
 }
@@ -209,7 +210,7 @@ static uint8_t ordinary(Word ctx, Word *result, Word *input) {
 static uint8_t placement(Word ctx, Word config, Word out) {
     (void)out;
     ++entries;
-    assert(created == 1 && !joined && pthread_equal(pthread_self(), threads[0]));
+    assert(!created && !joined && pthread_equal(pthread_self(), initial_thread));
     Word root = hirsel_core_entry_grant(config, 23, 0);
     assert(root && hirsel_core_cores_available(root) == expected);
     Outcome r = cores(ctx, root, 0, 0);
@@ -225,7 +226,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     if (!expected) {
         r = cores(ctx, root, 3, (Word)args);
         assert(!r.value && r.error == 1 && !r.written && !r.status);
-        assert(created == 1 && input == 37 && budget(ctx) == initial);
+        assert(!created && input == 37 && budget(ctx) == initial);
         return 0;
     }
     if (expected != 1) return 0;
@@ -255,12 +256,12 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     s = hirsel_core_spawn_unit_on(ctx, 10, root, 7, seq, &bytes, 1);
     assert(!s.task && !s.status && s.requested == 16 && s.available == 7);
     assert(seq[1] == 9 && !seq[2] && !memcmp((void *)seq[0], "preserved", 9));
-    assert(created == 1 && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
+    assert(!created && budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
     args[0] = 3;
-    assert(cores(ctx, root, 3, (Word)args).error == 1 && created == 1);
+    assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
     args[0] = 10;
     args[2] = 0;
-    assert(cores(ctx, root, 3, (Word)args).error == 1 && created == 1);
+    assert(cores(ctx, root, 3, (Word)args).error == 1 && !created);
     assert(budget(ctx) == initial && hirsel_core_cores_available(root) == 1);
 
     // One ordinary worker can dispatch a second unit while its first sleeps.
@@ -269,7 +270,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     Unit sleeper = {.bridge=parked, .layout=words, .input={8}, .output={8}};
     UnitSpawn sleeping = hirsel_core_spawn_unit(ctx, 10, 4096, &input, &sleeper, 1);
     assert(sleeping.task && !sleeping.status && created == 1);
-    while (!atomic_load(&started)) assert(hirsel_core_direct_yield(ctx));
+    while (!atomic_load(&started)) sched_yield();
     s = hirsel_core_spawn_unit(ctx, 10, 4096, &input, &unit, 1);
     assert(s.task && !s.status && pthread_equal((pthread_t)collect(ctx, s.task), threads[0]));
     assert(!atomic_load(&released));
@@ -351,39 +352,67 @@ static void core_grants(void) {
             expected = counts[i];
             input[38] = expected + 1;
             assert(!run_cores(input, network) && entries == i + 1);
-            assert(created == (expected == 1 ? width : 1) && created == joined);
+            assert(created == (expected == 1 ? width : 0) && created == joined);
         }
         assert(created == width && joined == width);
     }
 }
 
+static uint8_t echo(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    return 0;
+}
+
 static uint8_t short_entry(Word ctx, Word config, Word out) {
     (void)ctx; (void)config; (void)out;
-    assert(created == width && !joined);
-    assert(!!pthread_equal(initial_thread, pthread_self()) == (width == 0));
+    assert(!created && pthread_equal(initial_thread, pthread_self()));
     ++entries;
+    return 0;
+}
+
+static unsigned early;
+
+static uint8_t first_unit(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    assert(created == early);
+    // The width counts the CPUs of the start, not those of the first unit.
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    assert(!sched_setaffinity(0, sizeof one, &one));
+    assert(collect(ctx, launch(ctx, echo, 9, 4096)) == 9);
     return 0;
 }
 
 static void startup(void) {
     Word params[] = {9, 0, 12, 0};
     Word input[40] = {1048576, [5]=1 << 9, [7]=(Word)params, [8]=1};
-    assert(!hirsel_core_os_run(input, 0, short_entry) && entries == 1 && !created);
-    // A partial start must join the prefix and never enter guest code.
-    width = input[35] = 4;
-    refuse = 3;
-    int fds[2], saved = dup(2);
-    assert(saved >= 0 && !pipe(fds) && dup2(fds[1], 2) == 2);
+    // A run that spawns no unit starts no thread, whatever its width.
+    Word widths[] = {0, 1, 8};
+    for (unsigned i = 0; i < 6; ++i) {
+        input[35] = widths[i % 3];
+        input[5] = 1 << 9 | (i < 3 ? 0 : pool_reach);
+        assert(!hirsel_core_os_run(input, 0, short_entry) && entries == i + 1 && !created && !joined);
+    }
+    // A host that refuses a worker stops the run at its first unit.
+    int fds[2], status;
+    assert(!pipe(fds));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(dup2(fds[1], 2) == 2);
+        input[35] = width = 4;
+        refuse = 3;
+        hirsel_core_os_run(input, 0, first_unit);
+        _exit(0);
+    }
     close(fds[1]);
-    assert(hirsel_core_os_run(input, 0, short_entry) == 103);
-    assert(dup2(saved, 2) == 2);
-    close(saved);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 102);
     char text[96] = {0};
     assert(read(fds[0], text, sizeof text) > 0);
     close(fds[0]);
     assert(!strcmp(text, "workers (4 requested): pthread_create 11\n"));
-    assert(entries == 1 && created == 2 && joined == 2);
-    refuse = 0;
 
     // Limit this law's inherited affinity on hosts with large CPU sets.
     cpu_set_t old, limited;
@@ -393,7 +422,6 @@ static void startup(void) {
     for (int i = 0; i < CPU_SETSIZE && count < 4; ++i) {
         if (CPU_ISSET(i, &old)) { CPU_SET(i, &limited); ++count; }
     }
-    assert(count && !sched_setaffinity(0, sizeof limited, &limited));
     uint8_t modes[] = {0, 1, 2};
     input[5] |= pool_reach | (1 << 12);
     input[8] = 2;
@@ -401,11 +429,14 @@ static void startup(void) {
     input[36] = (Word)modes;
     for (unsigned n = 0; n <= 3; ++n) {
         unsigned lanes = n == 0 ? 0 : n - 1;
-        // The interface in mode 1 also starts a thread of its own.
-        width = (count > lanes ? count - lanes : 1) + (n > 1);
+        assert(count && !sched_setaffinity(0, sizeof limited, &limited));
+        // The interface in mode 1 starts a thread of its own. The one in
+        // mode 2 takes the initial thread, so the root starts another.
+        early = lanes;
+        width = (count > lanes ? count - lanes : 1) + early;
         input[37] = n;
         created = joined = 0;
-        assert(!hirsel_core_os_run(input, 0, short_entry) && created == width && joined == width);
+        assert(!hirsel_core_os_run(input, 0, first_unit) && created == width && joined == width);
     }
     assert(!sched_setaffinity(0, sizeof old, &old));
 }
@@ -415,23 +446,16 @@ static Word caller(Word *args) {
     return (Word)pthread_self();
 }
 
-static uint8_t echo(Word ctx, Word *result, Word *input) {
-    (void)ctx;
-    *result = *input;
-    return 0;
-}
-
+// Before its first unit a root makes its own calls, whatever the pool's width.
 // The worker pool outlives its units, so a root that has joined every one
 // still takes a helper.
 static uint8_t pooled_call(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     Word call[6] = {(Word)caller, [4]=1UL << 8}, args[2] = {0}, thread;
     unsigned workers = width;
-    if (!created) {
-        assert(!hirsel_core_foreign_call(ctx, call, args, &thread, 0));
-        assert(pthread_equal((pthread_t)thread, initial_thread) && !created);
-        assert(collect(ctx, launch(ctx, echo, 9, 4096)) == 9);
-    }
+    assert(!hirsel_core_foreign_call(ctx, call, args, &thread, 0));
+    assert(pthread_equal((pthread_t)thread, initial_thread) && !created);
+    assert(collect(ctx, launch(ctx, echo, 9, 4096)) == 9);
     width += 4;
     assert(!hirsel_core_foreign_call(ctx, call, args, &thread, 0) && created == width);
     unsigned i = workers;
@@ -698,8 +722,9 @@ static uint8_t dedicated(Word ctx, Word config, Word out) {
         while (!(idle[i + 1] = atomic_load(&sleeping[i]))) sched_yield();
     }
     unsigned long before = 0, after = 0;
-    for (unsigned i = 0; i < 3; ++i) before += blocks(idle[i], true);
-    // A send between tasks of one unit concerns no other thread.
+    for (unsigned i = 0; i < 3; ++i) before += blocks(idle[i], i != 0);
+    // A send between tasks of one unit concerns no other thread. The initial
+    // thread hands the root to the pool at the join and then sleeps.
     collect(ctx, place(ctx, root, siblings, EXCHANGES));
     for (unsigned i = 0; i < 3; ++i) after += blocks(idle[i], false);
     assert(after - before < 64);
@@ -743,7 +768,6 @@ int main(void) {
     for (unsigned requested = 0; requested <= 4; ++requested) {
         width = requested ? requested : 2;
         input[35] = requested;
-        eager = requested != 0;
         assert(!pthread_barrier_init(&ready, NULL, width));
         for (int network = 0; network <= 1; ++network) {
             created = joined = 0;

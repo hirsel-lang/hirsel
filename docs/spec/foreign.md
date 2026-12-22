@@ -789,9 +789,9 @@ atomic moment as the issue, and only when all of these hold:
   test run and a simulated run always use a helper, and so do the releases at the run's end.
 - The function's interface is not pinned, and the run has no `Initial` lane, so the root is on
   the process's initial thread.
-- The run has no worker threads, and the root has no other task. A task that sleeps, that waits
-  for a timer, a socket or another call, or that has finished and is not yet joined counts as
-  another task.
+- The run has not spawned a unit yet, so it has no worker threads, and the root has no other
+  task. A task that sleeps, that waits for a timer, a socket or another call, or that has
+  finished and is not yet joined counts as another task.
 - No call is queued, no task is ready to run, and no clock or socket wait is outstanding.
 - `host.foreign.helper_stack` has its default value of 8 MiB. Any other value is honoured by a
   helper of that size.

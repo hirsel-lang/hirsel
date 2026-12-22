@@ -670,9 +670,9 @@ observable.
 **Workers.** A standalone executable runs its units on a pool of **workers** when it can
 reach `task.spawn_unit` or `task.spawn_unit_on` or when its reach holds a function of a
 foreign module that declares `thread: Initial` ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)).
-A worker is an OS thread that the run creates before `main` runs and joins after its last
-unit ends. Any worker may run any general-pool unit, a unit moves between workers whole, and
-at most one worker is inside a unit at a time. No general-pool unit has an OS thread of its
+A worker is an OS thread. The run creates its workers when it spawns its first unit and joins
+them after its last unit ends, so a run that spawns none creates none. Any worker may run any
+general-pool unit, a unit moves between workers whole, and at most one worker is inside a unit at a time. No general-pool unit has an OS thread of its
 own; a helper spawned with `task.spawn_unit_on` runs on a dedicated shard owned by its lent
 core for its lifetime, and placement on a dedicated shard is not observable
 ([SEM-8](semantics.md#sem-8-determinism)). [`build.workers`](hdata.md#build-and-place) gives the
@@ -680,9 +680,10 @@ number of workers and is its only source: no environment variable, argument or h
 changes it. When the setting is omitted the count is `max(1, C − P)`. `C` is the number of
 CPUs the process may run on when it starts, and `P` is the number of pinned foreign
 interfaces that have a function in the executable's reach. An assigned count is used as given, including one
-above `C`. When the host refuses a worker's thread the run does not start, and it reports
-`workers (W requested): R` ([PROG-3](programs.md#prog-3-entry)). Every other standalone
-executable has one unit and runs it on the initial thread.
+above `C`. When the host refuses a worker's thread the run stops at that first spawn with
+status 102 and reports `workers (W requested): R`. When it cannot count the CPUs the run does
+not start, and it reports the same line ([PROG-3](programs.md#prog-3-entry)). Every other
+standalone executable has one unit and runs it on the initial thread.
 
 **Lanes and the initial thread.** A pinned foreign interface has a lane
 ([FFI-7](foreign.md#ffi-7-host-stack-and-waits)): one OS thread that carries out every call
@@ -691,11 +692,12 @@ code. A task that calls a pinned interface parks as it does for any `waits` call
 worker runs other tasks and other units while the lane is inside C. A lane with no call
 sleeps until the next call or the end of the run.
 
-In a pool run the process's initial thread creates the workers and runs no Hirsel code.
-When the reach holds a function of an `Initial` module, the initial thread is that
-module's lane until run-end release has finished ([FFI-6](foreign.md#ffi-6-handles)).
-Otherwise it waits for the workers. So a foreign call that holds the initial thread holds
-no worker, and the root unit of such a program always runs on a worker.
+The root unit starts on the process's initial thread. Once the run has workers, they run the
+root like any other unit from its next wait on, and the initial thread waits for the run's end.
+When the reach holds a function of an `Initial` module, the initial thread is that module's
+lane until run-end release has finished ([FFI-6](foreign.md#ffi-6-handles)) and runs no Hirsel
+code. The root unit then starts on another thread that the run creates for it before `main`.
+So a foreign call that holds the initial thread holds neither the root unit nor a worker.
 
 The untied engine uses `k + root_limit/288`, with `k` initial units, as a sizing hint for its lazy directory. Only the physical and 24-bit ID ceilings bound engine admission, including replay.
 
