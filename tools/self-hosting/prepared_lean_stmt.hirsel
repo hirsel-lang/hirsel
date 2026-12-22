@@ -1,0 +1,1174 @@
+// The Lean `do` form of statements and function bodies.
+
+/// What the last expression of a block means: nothing, the function's value, or a value that
+/// may be the function's failure.
+type Tail: key = Discard | PureTail | ResultTail
+
+fn line(mut w: Writer, indent: u64, text: String) {
+    string.push(mut w.out, margin(indent))
+    string.push(mut w.out, text)
+    string.push(mut w.out, "\n")
+}
+
+/// Whether `e` needs statements to say in Lean.
+fn needs_block(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    for x in expressions(m, e) {
+        match source.syntax.expr(m, x) {
+            Block(stmts: ss, ..) => if ss.len > 0 {
+                return true
+            },
+            Match(arms: a, token: t, ..) => {
+                let word = check.token_text(m, t)
+                if word == "let" {
+                    return true
+                }
+                if word == "match" {
+                    for i in check.low(a) .. check.high(a) {
+                        if option.is_some(m.arms[i].guard) {
+                            return true
+                        }
+                    }
+                }
+            },
+            Return(..) | Loop(..) | While(..) | For(..) | Break(..) | Continue(..) => {
+                return true
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+fn leaves(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    for x in expressions(m, e) {
+        match source.syntax.expr(m, x) {
+            Return(..) | Break(..) | Continue(..) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// The roots of every place `e` writes.
+fn written_roots(m: source.syntax.Module, e: source.syntax.ExprId) -> List[String] {
+    let mut places: List[source.syntax.ExprId] = []
+    for x in expressions(m, e) {
+        match source.syntax.expr(m, x) {
+            Block(stmts: ss, ..) => {
+                for i in check.low(ss) .. check.high(ss) {
+                    if let Assign(target: t, ..) = m.stmts[i] {
+                        list.push(mut places, t)
+                    }
+                }
+            },
+            Call(args: a, ..) => {
+                for i in check.low(a) .. check.high(a) {
+                    if m.args[i].mode == source.syntax.MUT {
+                        list.push(mut places, m.args[i].value)
+                    }
+                }
+            },
+            Moved(mode: o, operand: p, ..) => if o == source.syntax.MUT {
+                list.push(mut places, p)
+            },
+            _ => (),
+        }
+    }
+    let mut roots: List[String] = []
+    for p in places {
+        if let Some((root, _)) = field_path(m, p) && !list.contains(roots, root) {
+            list.push(mut roots, clone(root))
+        }
+    }
+    list.sort_ordered(mut roots)
+    take roots
+}
+
+/// The names `let` statements inside `e` declare.
+fn declared_names(m: source.syntax.Module, e: source.syntax.ExprId) -> List[String] {
+    let mut out: List[String] = []
+    for x in expressions(m, e) {
+        if let Block(stmts: ss, ..) = source.syntax.expr(m, x) {
+            for i in check.low(ss) .. check.high(ss) {
+                if let Let(name: n, ..) = m.stmts[i] {
+                    list.push(mut out, check.token_text(m, n))
+                }
+            }
+        }
+    }
+    take out
+}
+
+/// The `let mut` locals in scope that `e` writes.
+fn carried(x: Model, w: Writer, e: source.syntax.ExprId) -> Result[List[String], String] {
+    let m = view x.info.module
+    let inner = declared_names(m, e)
+    let mut out: List[String] = []
+    for root in written_roots(m, e) {
+        if is_local(w, root) == Some(true) {
+            if list.contains(inner, root) {
+                return Error("an inner `let` hides the updated local `\(root)`")
+            }
+            list.push(mut out, clone(root))
+        }
+    }
+    Ok(take out)
+}
+
+fn write_block(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+    tail: Tail,
+) -> Result[(), String] {
+    let m = view x.info.module
+    let Block(stmts: ss, tail: last, ..) = source.syntax.expr(m, e) else {
+        return write_tail(x, mut w, e, indent, tail)
+    }
+    let mark = list.len(w.locals)
+    let mut open = true
+    for i in check.low(ss) .. check.high(ss) {
+        open = true
+        match m.stmts[i] {
+            Let(name: n, mutable: mutable, ty: t, value: v, ..) => {
+                let name = check.token_text(m, n)
+                write_let(x, mut w, mangle(name), mutable, t, v, None, indent)?
+                list.push(mut w.locals, (take name, mutable))
+            },
+            Eval(v) => {
+                open = !is_exit(m, v)
+                write_tail(x, mut w, v, indent, Discard)?
+            },
+            Assign(op: o, target: t, value: v, ..) => write_assign(x, mut w, o, t, v, indent)?,
+        }
+    }
+    let ends_in_let = ss.len > 0 && is_let(m.stmts[check.high(ss) - 1])
+    if let Some(v) = last {
+        write_tail(x, mut w, v, indent, tail)?
+    } else if ss.len == 0 || ends_in_let || open && tail == PureTail {
+        line(mut w, indent, "pure ()")
+    }
+    list.truncate(mut w.locals, mark)
+    Ok(())
+}
+
+fn is_let(s: source.syntax.Stmt) -> bool {
+    match s {
+        Let(..) => true,
+        _ => false,
+    }
+}
+
+fn is_exit(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Return(..) | Break(..) | Continue(..) => true,
+        _ => false,
+    }
+}
+
+fn write_let(
+    x: Model,
+    mut w: Writer,
+    name: String,
+    mutable: bool,
+    ty: Option[source.syntax.TypeId],
+    value: source.syntax.ExprId,
+    otherwise: Option[String],
+    indent: u64,
+) -> Result[(), String] {
+    let m = view x.info.module
+    let mut head = if mutable {
+        "let mut \(name)"
+    } else {
+        "let \(name)"
+    }
+    if let Some(t) = ty {
+        string.push(mut head, " : \(lean_type(x, t, generics_of(x, w))?)")
+    }
+    let end = match otherwise {
+        Some(text) => " | \(text)",
+        None => "",
+    }
+    let v = plain(m, value)
+    if is_update(x, w, v) {
+        if option.is_some(otherwise) {
+            return Error("a list update in `let … else`")
+        }
+        let text = write_update(x, mut w, v, indent)?
+        line(mut w, indent, "\(head) := \(text)")
+        return Ok(())
+    }
+    if let TryMap(..) = source.syntax.expr(m, v) {
+        let action = write_mapped(x, mut w, v, indent)?
+        line(mut w, indent, "\(head) ← \(action)\(end)")
+        return Ok(())
+    }
+    if needs_block(m, v) {
+        if option.is_some(otherwise) {
+            return Error("statements in the value of `let … else`")
+        }
+        return write_nested(x, mut w, head, v, indent)
+    }
+    if let Match(..) = source.syntax.expr(m, v) && !is_condition(m, v) {
+        let text = match_value(x, mut w, v, indent + 2)?
+        let sign = if effectful(text) {
+            "←"
+        } else {
+            ":="
+        }
+        line(mut w, indent, "\(head) \(sign) \(text)\(end)")
+        return Ok(())
+    }
+    let text = expression(x, mut w, v)?
+    match unlifted(text) {
+        Some(action) => line(mut w, indent, "\(head) ← \(action)\(end)"),
+        None => line(mut w, indent, "\(head) := \(text)\(end)"),
+    }
+    Ok(())
+}
+
+/// A value that takes statements to compute, as its own `do`.
+fn write_nested(
+    x: Model,
+    mut w: Writer,
+    head: String,
+    v: source.syntax.ExprId,
+    indent: u64,
+) -> Result[(), String] {
+    let m = view x.info.module
+    if leaves(m, v) {
+        return Error(
+            "a value that can leave its function or loop `\(first_line(source_text(m, v)))`",
+        )
+    }
+    let writes = carried(x, w, v)?
+    if !list.is_empty(writes) {
+        return Error("a value that updates `\(writes[0])`")
+    }
+    let before = replace(mut w.out, string.new())
+    let result = write_block(x, mut w, v, indent + 2, PureTail)
+    let body = replace(mut w.out, take before)
+    result?
+    if effectful(body) {
+        line(mut w, indent, "\(head) ← (do")
+        match string.strip_suffix(body, "\n") {
+            Some(inner) => string.push(mut w.out, inner),
+            None => string.push(mut w.out, body),
+        }
+        string.push(mut w.out, ")\n")
+    } else {
+        line(mut w, indent, "\(head) := _root_.Id.run do")
+        string.push(mut w.out, body)
+    }
+    Ok(())
+}
+
+fn first_line(text: String) -> String {
+    match string.split_once(text, "\n") {
+        Some((line, _)) => "\(line) …",
+        None => clone(text),
+    }
+}
+
+fn is_update(x: Model, w: Writer, e: source.syntax.ExprId) -> bool {
+    if let Call(..) = source.syntax.expr(x.info.module, e) {
+        return match resolve(x, w.caller, e) {
+            Builtin(path: p, ..) => p == "core@1/list/clear",
+            Bound(row) => row.lean == "Hirsel.list.remove",
+            _ => false,
+        }
+    }
+    false
+}
+
+/// The place `e` updates: a `let mut` local and the path of a field in it.
+fn updated_place(
+    x: Model,
+    w: Writer,
+    e: source.syntax.ExprId,
+    what: String,
+) -> Result[(String, List[String]), String] {
+    if let Some((root, path)) = field_path(x.info.module, e) && is_local(w, root) == Some(true) {
+        return Ok((mangle(root), clone(path)))
+    }
+    Error("`\(what)` needs a mutable local or its field")
+}
+
+fn place_text(root: String, path: List[String]) -> String {
+    let mut out = clone(root)
+    for part in path {
+        string.push(mut out, ".\(part)")
+    }
+    take out
+}
+
+/// Writes a `list.clear` or `list.remove` and returns the value it leaves.
+fn write_update(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+) -> Result[String, String] {
+    let m = view x.info.module
+    let args = call_args(m, e)
+    if list.len(args) == 1 {
+        let (root, path) = updated_place(x, w, args[0].value, "list.clear")?
+        let now = "Hirsel.list.clear \(place_text(root, path))"
+        line(mut w, indent, "\(root) := \(updated(root, path, now))")
+        return Ok("()")
+    }
+    let (root, path) = updated_place(x, w, args[0].value, "list.remove")?
+    if w.prog {
+        return Error("list.remove needs a body without state")
+    }
+    let at = atomic(x, mut w, args[1].value)?
+    line(mut w, indent, "let «list.removed» ← Hirsel.list.remove \(place_text(root, path)) \(at)")
+    line(mut w, indent, "\(root) := \(updated(root, path, "«list.removed».2"))")
+    Ok("«list.removed».1")
+}
+
+/// Writes the call under `?=>` and returns the action that maps its failure.
+fn write_mapped(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+) -> Result[String, String] {
+    let m = view x.info.module
+    let TryMap(value: v, param: p, mapper: f, ..) = source.syntax.expr(m, e) else {
+        return Error(unsupported(m, "TryMap", e))
+    }
+    let mut held: Option[Binding] = None
+    if let Call(..) = source.syntax.expr(m, v) {
+        if let Bound(row) = resolve(x, w.caller, v) && option.is_some(row.mut_out) {
+            held = Some(clone(row))
+        }
+    }
+    let Some(row) = view held else {
+        let text = expression(x, mut w, e)?
+        return Ok(option.unwrap_or(unlifted(text), text))
+    }
+    let slot = option.unwrap_or(row.mut_out, 0)
+    let args = call_args(m, v)
+    let mut text = clone(row.lean)
+    let mut name = string.new()
+    for k in 0u64 .. list.len(args) {
+        if k == slot {
+            let written = source_text(m, plain(m, args[k].value))
+            if is_local(w, written) != Some(true) {
+                return Error("`mut \(written)` is not a `let mut` local")
+            }
+            name = clone(written)
+        }
+        string.push(mut text, " \(atomic(x, mut w, args[k].value)?)")
+    }
+    let local = mangle(name)
+    let after = if local == name {
+        "\(name)'"
+    } else {
+        "«\(name)'»"
+    }
+    line(mut w, indent, "let \(after) := \(text)")
+    line(mut w, indent, "\(local) := \(after).2")
+    let mapper = error_mapper(x, mut w, p, f)?
+    Ok("Hirsel.tryMap \(after).1 \(mapper)")
+}
+
+fn write_assign(
+    x: Model,
+    mut w: Writer,
+    op: u8,
+    target: source.syntax.ExprId,
+    value: source.syntax.ExprId,
+    indent: u64,
+) -> Result[(), String] {
+    let m = view x.info.module
+    let Some((name, path)) = field_path(m, target) else {
+        return Error("assignment to `\(source_text(m, target))`, which is not a local or its field")
+    }
+    if is_local(w, name) != Some(true) {
+        if w.state == Some(clone(name)) {
+            return Error("assignment to the state `\(source_text(m, target))`")
+        }
+        return Error("assignment to `\(source_text(m, target))`, which is not a `let mut` local")
+    }
+    let root = mangle(name)
+    let v = plain(m, value)
+    if op == source.syntax.SET && list.is_empty(path) && needs_block(m, v) {
+        return write_nested(x, mut w, root, v, indent)
+    }
+    let text = if is_update(x, w, v) {
+        write_update(x, mut w, v, indent)?
+    } else if let TryMap(..) = source.syntax.expr(m, v) {
+        lifted(write_mapped(x, mut w, v, indent)?)
+    } else {
+        expression(x, mut w, v)?
+    }
+    let next = if op == source.syntax.SET {
+        take text
+    } else {
+        let sign = if op == source.syntax.ADD {
+            "+="
+        } else if op == source.syntax.DIV {
+            "/="
+        } else {
+            return Error("compound assignment `\(source_text(m, target))`")
+        }
+        let t = x.info.checked.types[int.widen(target.index)]
+        checked_operation(x, w, op, t, place_text(root, path), atom(text), sign, target)?
+    }
+    line(mut w, indent, "\(root) := \(updated(root, path, next))")
+    Ok(())
+}
+
+/// The Lean text that leaves the function with `value`.
+fn exit_text(
+    x: Model,
+    mut w: Writer,
+    value: Option[source.syntax.ExprId],
+) -> Result[String, String] {
+    let m = view x.info.module
+    let Some(given) = value else {
+        return Ok("return ()")
+    }
+    let v = plain(m, given)
+    if !w.prog {
+        return Ok("return \(expression(x, mut w, v)?)")
+    }
+    if let Some((failed, inner)) = settled(x, w, v) {
+        let text = atomic(x, mut w, inner)?
+        return Ok(
+            if failed {
+                "throw \(text)"
+            } else {
+                "return \(text)"
+            },
+        )
+    }
+    if let Call(..) = source.syntax.expr(m, v) && fails(x, w, v) {
+        return Ok("return \(call(x, mut w, v)?)")
+    }
+    Error("unsupported return `\(source_text(m, v))`")
+}
+
+/// Whether `e` is `Ok(value)` or `Error(value)`, and the value.
+fn settled(x: Model, w: Writer, e: source.syntax.ExprId) -> Option[(bool, source.syntax.ExprId)] {
+    let m = view x.info.module
+    let Call(args: a, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    if a.len != 1 {
+        return None
+    }
+    match resolve(x, w.caller, e) {
+        Constructs(row) if row.lean == "Except.ok" => {
+            Some((false, m.args[check.low(a)].value))
+        },
+        Constructs(row) if row.lean == "Except.error" => {
+            Some((true, m.args[check.low(a)].value))
+        },
+        _ => None,
+    }
+}
+
+fn write_tail(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+    tail: Tail,
+) -> Result[(), String] {
+    let m = view x.info.module
+    match source.syntax.expr(m, e) {
+        Block(..) => write_block(x, mut w, e, indent, tail),
+        Return(value: v, ..) => {
+            let text = exit_text(x, mut w, v)?
+            line(mut w, indent, text)
+            Ok(())
+        },
+        If(..) => write_if(x, mut w, e, indent, tail),
+        Match(subject: s, arms: a, token: t) => {
+            let word = check.token_text(m, t)
+            if word == "if" {
+                write_if(x, mut w, e, indent, tail)
+            } else if word == "let" {
+                write_pattern_let(x, mut w, s, a, indent, tail)
+            } else {
+                write_match(x, mut w, s, a, indent, tail)
+            }
+        },
+        Loop(..) | While(..) | For(..) => {
+            write_loop(x, mut w, e, indent)?
+            if tail != Discard {
+                line(mut w, indent, "pure ()")
+            }
+            Ok(())
+        },
+        Break(value: v, ..) => {
+            if !w.iterating || option.is_some(v) {
+                return Error("`break` inside a loop")
+            }
+            line(mut w, indent, "break")
+            Ok(())
+        },
+        Continue(..) => {
+            if !w.iterating {
+                return Error("`continue` inside a loop")
+            }
+            line(mut w, indent, "continue")
+            Ok(())
+        },
+        _ if tail == Discard => write_effect(x, mut w, plain(m, e), indent),
+        _ if tail == PureTail => {
+            let v = plain(m, e)
+            let text = if is_update(x, w, v) {
+                write_update(x, mut w, v, indent)?
+            } else {
+                expression(x, mut w, v)?
+            }
+            line(mut w, indent, "pure \(atom(text))")
+            Ok(())
+        },
+        _ => {
+            let v = plain(m, e)
+            if let Some((failed, inner)) = settled(x, w, v) {
+                if is_update(x, w, plain(m, inner)) {
+                    return Error("a list update as the result of a fallible body")
+                }
+                let text = atomic(x, mut w, inner)?
+                let verb = if failed {
+                    "throw"
+                } else {
+                    "pure"
+                }
+                line(mut w, indent, "\(verb) \(text)")
+                return Ok(())
+            }
+            if let Call(..) = source.syntax.expr(m, v) && fails(x, w, v) {
+                let text = call(x, mut w, v)?
+                line(mut w, indent, option.unwrap_or(unlifted(text), text))
+                return Ok(())
+            }
+            Error("tail `\(source_text(m, v))` is not a fallible call")
+        },
+    }
+}
+
+/// `e` for what it does, its value being unused.
+fn write_effect(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+) -> Result[(), String] {
+    let m = view x.info.module
+    if let TryMap(..) = source.syntax.expr(m, e) {
+        let action = write_mapped(x, mut w, e, indent)?
+        line(mut w, indent, action)
+        return Ok(())
+    }
+    if is_update(x, w, e) {
+        let _ = write_update(x, mut w, e, indent)?
+        return Ok(())
+    }
+    if let Call(..) = source.syntax.expr(m, e) && is_builtin(x, w, e, "core@1/list/push") {
+        let args = call_args(m, e)
+        if option.is_none(state_field(x, w, args[0].value)) {
+            let (root, path) = updated_place(x, w, args[0].value, "list.push")?
+            let value = atomic(x, mut w, args[1].value)?
+            let now = "Hirsel.list.push \(place_text(root, path)) \(value)"
+            line(mut w, indent, "\(root) := \(updated(root, path, now))")
+            return Ok(())
+        }
+    }
+    let text = expression(x, mut w, e)?
+    if text == "()" {
+        line(mut w, indent, "pure ()")
+    } else if let Some(action) = unlifted(text) {
+        line(mut w, indent, action)
+    } else {
+        line(mut w, indent, "let _ := \(text)")
+    }
+    Ok(())
+}
+
+fn write_if(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+    tail: Tail,
+) -> Result[(), String] {
+    let mark = list.len(w.locals)
+    let (test, yes, no) = condition_parts(x, mut w, e)?
+    let within = if option.is_none(no) && tail != ResultTail {
+        Discard
+    } else {
+        tail
+    }
+    line(mut w, indent, "if \(test) then")
+    write_block(x, mut w, yes, indent + 2, within)?
+    list.truncate(mut w.locals, mark)
+    if let Some(other) = no {
+        line(mut w, indent, "else")
+        return write_block(x, mut w, other, indent + 2, within)
+    }
+    if tail == ResultTail {
+        return Error("a value `if` without else")
+    }
+    if tail == PureTail {
+        line(mut w, indent, "pure ()")
+    }
+    Ok(())
+}
+
+/// The statement a `let … else` runs when its pattern does not match.
+fn otherwise_text(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    match source.syntax.expr(m, e) {
+        Return(value: v, ..) => exit_text(x, mut w, v),
+        Break(value: None, ..) if w.iterating => Ok("break"),
+        Continue(..) if w.iterating => Ok("continue"),
+        Block(stmts: ss, tail: Some(v), ..) if ss.len == 0 => otherwise_text(x, mut w, v),
+        Block(stmts: ss, tail: None, ..) if ss.len == 1 => match m.stmts[check.low(ss)] {
+            Eval(v) => otherwise_text(x, mut w, v),
+            _ => Error("a `let … else` without a return"),
+        },
+        _ => Error("a `let … else` without a return"),
+    }
+}
+
+/// A pattern `let`, which the syntax tree holds as a match over the rest of its block.
+fn write_pattern_let(
+    x: Model,
+    mut w: Writer,
+    subject: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    indent: u64,
+    tail: Tail,
+) -> Result[(), String] {
+    let m = view x.info.module
+    let first = view m.arms[check.low(arms)]
+    let otherwise = if arms.len > 1 {
+        Some(otherwise_text(x, mut w, m.arms[check.low(arms) + 1].body)?)
+    } else {
+        None
+    }
+    let cases = alternatives(x, first.pattern)?
+    if list.len(cases) != 1 {
+        return Error("an alternative pattern in `let … else`")
+    }
+    let (value, ty) = match source.syntax.expr(m, subject) {
+        Ascribe(value: v, ty: t, ..) => (v, Some(t)),
+        _ => (subject, None),
+    }
+    write_let(x, mut w, cases[0], false, ty, value, otherwise, indent)?
+    let mark = list.len(w.locals)
+    enter(x, mut w, first.pattern)
+    write_block(x, mut w, first.body, indent, tail)?
+    list.truncate(mut w.locals, mark)
+    Ok(())
+}
+
+fn write_match(
+    x: Model,
+    mut w: Writer,
+    subject: source.syntax.ExprId,
+    arms: source.syntax.Range,
+    indent: u64,
+    tail: Tail,
+) -> Result[(), String] {
+    let m = view x.info.module
+    let mut guarded = 0u64
+    for i in 0u64 .. int.widen(arms.len) {
+        if option.is_some(m.arms[check.low(arms) + i].guard) {
+            guarded = i + 1
+        }
+    }
+    let value = expression(x, mut w, subject)?
+    if guarded > 0 {
+        write_choice(x, mut w, value, arms, guarded, indent)?
+        line(mut w, indent, "match «_match.arm», «match.subject» with")
+    } else {
+        line(mut w, indent, "match \(value) with")
+    }
+    for i in 0u64 .. int.widen(arms.len) {
+        let arm = view m.arms[check.low(arms) + i]
+        let mut cases: List[String] = []
+        for text in alternatives(x, arm.pattern)? {
+            list.push(
+                mut cases,
+                if guarded == 0 {
+                    clone(text)
+                } else if option.is_some(arm.guard) {
+                    "\(i + 1), \(text)"
+                } else {
+                    "_, \(text)"
+                },
+            )
+        }
+        line(mut w, indent, "| \(joined(cases, " | ")) =>")
+        let mark = list.len(w.locals)
+        enter(x, mut w, arm.pattern)
+        if option.is_some(arm.guard) {
+            use_names(mut w, mark, indent + 2)
+        }
+        write_block(x, mut w, arm.body, indent + 2, tail)?
+        list.truncate(mut w.locals, mark)
+    }
+    Ok(())
+}
+
+fn use_names(mut w: Writer, mark: u64, indent: u64) {
+    for i in mark .. list.len(w.locals) {
+        let text = "let _ := \(mangle(w.locals[i].0))"
+        line(mut w, indent, text)
+    }
+}
+
+/// Lean has no guards, so the arm is chosen first: its number, or zero when none up to the
+/// last guarded one applies.
+fn write_choice(
+    x: Model,
+    mut w: Writer,
+    value: String,
+    arms: source.syntax.Range,
+    guarded: u64,
+    indent: u64,
+) -> Result[(), String] {
+    let m = view x.info.module
+    let subject = match unlifted(value) {
+        Some(action) => "let «match.subject» ← \(action)",
+        None => "let «match.subject» := \(value)",
+    }
+    line(mut w, indent, subject)
+    let before = replace(mut w.out, string.new())
+    for i in 0u64 .. guarded {
+        let arm = view m.arms[check.low(arms) + i]
+        let mut cases: List[String] = []
+        for text in alternatives(x, arm.pattern)? {
+            list.push(mut cases, "_root_.Option.some (\(text))")
+        }
+        line(mut w, indent + 2, "match _root_.Option.some «match.subject» with")
+        line(mut w, indent + 2, "| \(joined(cases, " | ")) =>")
+        let mark = list.len(w.locals)
+        enter(x, mut w, arm.pattern)
+        use_names(mut w, mark, indent + 4)
+        if let Some(g) = arm.guard {
+            let test = condition(x, mut w, g)?
+            line(mut w, indent + 4, "if \(test) then return \(i + 1)")
+        } else {
+            line(mut w, indent + 4, "return \(i + 1)")
+        }
+        list.truncate(mut w.locals, mark)
+        line(mut w, indent + 2, "| _ => pure ()")
+    }
+    let body = replace(mut w.out, take before)
+    if effectful(body) {
+        line(mut w, indent, "let «_match.arm» : _root_.Nat ← (do")
+        string.push(mut w.out, body)
+        line(mut w, indent + 2, "return 0)")
+    } else {
+        line(mut w, indent, "let «_match.arm» : _root_.Nat := _root_.Id.run do")
+        string.push(mut w.out, body)
+        line(mut w, indent + 2, "return 0")
+    }
+    Ok(())
+}
+
+/// Whether `e` returns anything but `Error(..)`.
+fn returns_value(x: Model, w: Writer, e: source.syntax.ExprId) -> bool {
+    let m = view x.info.module
+    for inner in expressions(m, e) {
+        if let Return(value: v, ..) = source.syntax.expr(m, inner) {
+            let Some(given) = v else {
+                return true
+            }
+            match settled(x, w, plain(m, given)) {
+                Some((true, _)) => (),
+                _ => return true,
+            }
+        }
+    }
+    false
+}
+
+fn unwrapped(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
+    match source.syntax.expr(m, e) {
+        Entered(body: b, ..) => b,
+        _ => e,
+    }
+}
+
+fn write_loop(x: Model, mut w: Writer, e: source.syntax.ExprId, indent: u64) -> Result[(), String] {
+    let m = view x.info.module
+    match source.syntax.expr(m, e) {
+        For(pattern: p, iter: it, body: b, ..) => {
+            let over = write_range(x, mut w, it)?
+            let shown = pattern(x, p)?
+            line(mut w, indent, "for \(shown) in \(over) do")
+            let mark = list.len(w.locals)
+            enter(x, mut w, p)
+            let outer = replace(mut w.iterating, true)
+            write_block(x, mut w, b, indent + 2, Discard)?
+            w.iterating = outer
+            list.truncate(mut w.locals, mark)
+            Ok(())
+        },
+        While(condition: c, body: b, limit: None, ..) => {
+            let state = write_loop_head(x, mut w, e, b, indent)?
+            let test = condition(x, mut w, c)?
+            line(mut w, indent + 2, "if \(test) then")
+            let outer = replace(mut w.iterating, false)
+            write_block(x, mut w, b, indent + 4, Discard)?
+            w.iterating = outer
+            line(mut w, indent + 4, "pure (Hirsel.Step.next \(state))")
+            line(mut w, indent + 2, "else")
+            line(mut w, indent + 4, "pure (Hirsel.Step.done \(state))")
+            Ok(())
+        },
+        Loop(body: b, limit: None, token: t) if check.token_text(m, t) == "while" => {
+            let Block(tail: Some(inner), ..) = source.syntax.expr(m, b) else {
+                return Error("unsupported loop `\(first_line(source_text(m, e)))`")
+            }
+            let Match(subject: s, arms: a, ..) = source.syntax.expr(m, inner) else {
+                return Error("unsupported loop `\(first_line(source_text(m, e)))`")
+            }
+            let arm = view m.arms[check.low(a)]
+            if option.is_some(arm.guard) {
+                return Error("a guard in `while let`")
+            }
+            let body = unwrapped(m, arm.body)
+            let state = write_loop_head(x, mut w, e, body, indent)?
+            let value = expression(x, mut w, s)?
+            line(mut w, indent + 2, "match \(value) with")
+            line(mut w, indent + 2, "| \(pattern(x, arm.pattern)?) =>")
+            let mark = list.len(w.locals)
+            enter(x, mut w, arm.pattern)
+            let outer = replace(mut w.iterating, false)
+            write_block(x, mut w, body, indent + 4, Discard)?
+            w.iterating = outer
+            list.truncate(mut w.locals, mark)
+            line(mut w, indent + 4, "pure (Hirsel.Step.next \(state))")
+            line(mut w, indent + 2, "| _ =>")
+            line(mut w, indent + 4, "pure (Hirsel.Step.done \(state))")
+            Ok(())
+        },
+        _ => Error("unsupported loop `\(first_line(source_text(m, e)))`"),
+    }
+}
+
+/// Starts a loop over the one local it updates and returns that local.
+fn write_loop_head(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    body: source.syntax.ExprId,
+    indent: u64,
+) -> Result[String, String] {
+    if !w.prog {
+        return Error("a `while` loop needs a fallible function")
+    }
+    if returns_value(x, w, body) {
+        return Error("a loop body returns a value")
+    }
+    let names = carried(x, w, e)?
+    if list.len(names) != 1 {
+        return Error(
+            "a loop must update exactly one outer local (it updates \(quoted_list(names)))",
+        )
+    }
+    let state = mangle(names[0])
+    line(mut w, indent, "\(state) ← Hirsel.loop \(state) fun \(state) => do")
+    line(mut w, indent + 2, "let mut \(state) := \(state)")
+    Ok(take state)
+}
+
+fn write_range(x: Model, mut w: Writer, it: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    if let Interval(low: a, high: b, inclusive: inclusive, ..) = source.syntax.expr(m, it) {
+        if inclusive || c.types[int.widen(b.index)] != types.U64 {
+            return Error("unsupported range `\(source_text(m, it))`")
+        }
+        let low = atomic(x, mut w, a)?
+        let high = atomic(x, mut w, b)?
+        return Ok("Hirsel.range \(low) \(high)")
+    }
+    let t = types.type_text(m, c.tys, c.types[int.widen(it.index)])
+    if t != "Bytes" && !string.starts_with(t, "List[") && !string.starts_with(t, "Inline[") {
+        return Error("a loop over `\(t)`")
+    }
+    expression(x, mut w, it)
+}
+
+/// Whether evaluating `f` without state can stop on a checked operation.
+fn can_stop(x: Model, f: FnInfo, causing: List[String]) -> bool {
+    let m = view x.info.module
+    for e in expressions(m, m.functions[f.body].body) {
+        match source.syntax.expr(m, e) {
+            Binary(op: o, ..) => if arithmetic(o) {
+                return true
+            },
+            Index(..) => return true,
+            Call(..) => match resolve(x, f.name, e) {
+                Builtin(path: p, ..) => if p == "core@1/list/slice" {
+                    return true
+                },
+                Bound(row) => if row.lean == "Hirsel.list.remove" {
+                    return true
+                },
+                Extracted(i) => if list.contains(causing, x.fns[i].name) {
+                    return true
+                },
+                _ => (),
+            },
+            _ => (),
+        }
+    }
+    for e in expressions(m, m.functions[f.body].body) {
+        if let Block(stmts: ss, ..) = source.syntax.expr(m, e) {
+            for i in check.low(ss) .. check.high(ss) {
+                if let Assign(op: o, ..) = m.stmts[i] && o != source.syntax.SET {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn result_parts(
+    m: source.syntax.Module,
+    result: Option[source.syntax.TypeId],
+) -> Option[(source.syntax.TypeId, source.syntax.TypeId)] {
+    let id = result?
+    let Named(args: a, ..) = source.syntax.type_expr_of(m, id) else {
+        return None
+    }
+    if a.len != 2 {
+        return None
+    }
+    Some((m.type_args[check.low(a)], m.type_args[check.low(a) + 1]))
+}
+
+/// The Lean definition of `f`. Adds it to `causing` when it can stop without state.
+fn emit_function(x: Model, f: FnInfo, mut causing: List[String]) -> Result[String, String] {
+    let m = view x.info.module
+    let decl = view m.functions[f.declared]
+    let body = m.functions[f.body].body
+    let mut w = Writer(
+        caller: clone(f.name),
+        prog: f.state != NoState,
+        causes: false,
+        tx: [],
+        state: None,
+        causing: clone(causing),
+        locals: [],
+        iterating: false,
+        out: string.new(),
+    )
+    let mut head = "-- `\(x.prefix)/\(f.name)`\ndef \(mangle(f.name))"
+    for g in f.generics {
+        string.push(mut head, " {\(g) : Type}")
+    }
+    let mut held = "S"
+    if f.state == GenericState {
+        string.push(mut head, " {S : Type}")
+    } else if f.state == TxState {
+        let Some(tables) = view x.tables else {
+            return Error("a transaction without a tables record")
+        }
+        held = "(Hirsel.store.Tx \(tables).Data)"
+    }
+    for i in check.low(decl.params) .. check.high(decl.params) {
+        let p = m.params[i]
+        let name = check.token_text(m, p.name)
+        if type_source(m, p.ty) == "store.Tx" {
+            list.push(mut w.tx, take name)
+            continue
+        }
+        let written = lean_type(x, p.ty, f.generics)?
+        if f.state == ParamState(clone(name)) {
+            held = atom(written)
+            w.state = Some(take name)
+            continue
+        }
+        let ty = if x.prefix == "runner@1/triggers"
+            && f.name == "next_index_for_version"
+            && name == "origin_id"
+            && written == "UInt32" {
+            "Origin"
+        } else {
+            take written
+        }
+        string.push(mut head, " (\(mangle(name)) : \(ty))")
+        list.push(mut w.locals, (take name, false))
+    }
+    if w.prog {
+        let Some((value, failure)) = result_parts(m, decl.result) else {
+            return Error("no result type")
+        }
+        let failure = atom(lean_type(x, failure, f.generics)?)
+        let value = atom(lean_type(x, value, f.generics)?)
+        write_block(x, mut w, body, 2, ResultTail)?
+        return Ok("\(head) : Hirsel.Prog \(held) \(failure) \(value) := do\n\(w.out)\n")
+    }
+    let result = match decl.result {
+        Some(t) => lean_type(x, t, f.generics)?,
+        None => "Unit",
+    }
+    if can_stop(x, f, causing) {
+        w.causes = true
+        list.push(mut causing, clone(f.name))
+        write_block(x, mut w, body, 2, PureTail)?
+        return Ok("\(head) : Except Hirsel.Cause \(atom(result)) := do\n\(w.out)\n")
+    }
+    if needs_block(m, body) {
+        write_block(x, mut w, body, 2, PureTail)?
+        return Ok("\(head) : \(result) := _root_.Id.run do\n\(w.out)\n")
+    }
+    let value = match source.syntax.expr(m, body) {
+        Block(tail: Some(v), ..) => plain(m, v),
+        _ => body,
+    }
+    let text = match source.syntax.expr(m, value) {
+        Match(..) if !is_condition(m, value) => match_value(x, mut w, value, 2)?,
+        _ => expression(x, mut w, value)?,
+    }
+    if effectful(text) {
+        return Error("effect in a pure value")
+    }
+    Ok("\(head) : \(result) :=\n  \(text)\n\n")
+}
+
+/// The record or handle inside `t` that releases something when dropped.
+fn released(x: Model, t: u32, depth: u64) -> Option[String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    if int.widen(t) < types.FIRST_COMPOSITE || depth > 32 {
+        return None
+    }
+    match c.tys[int.widen(t)] {
+        RecordOf(r) => {
+            let row = view m.records[int.widen(r)]
+            if row.is_resource || option.is_some(row.finalizer) {
+                let name = check.token_text(m, row.name)
+                let kind = if row.is_resource {
+                    "Resource"
+                } else {
+                    "Record"
+                }
+                let how = match row.finalizer {
+                    Some(f) => ", finalizer \(check.token_text(m, f.name))",
+                    None => "",
+                }
+                return Some("\(unit_prefix(m, row.unit))/\(name) (\(kind)\(how))")
+            }
+            for i in check.low(row.fields) .. check.high(row.fields) {
+                if let Some(take found) = released(x, c.field_ty[i], depth + 1) {
+                    return Some(take found)
+                }
+            }
+            None
+        },
+        SumOf(s) => {
+            let variants = m.sums[int.widen(s)].variants
+            for v in check.low(variants) .. check.high(variants) {
+                let fields = m.variants[v].fields
+                for i in check.low(fields) .. check.high(fields) {
+                    if let Some(take found) = released(x, c.field_ty[i], depth + 1) {
+                        return Some(take found)
+                    }
+                }
+            }
+            None
+        },
+        TupleOf(..) => {
+            for part in types.items(c.tys, t) {
+                if let Some(take found) = released(x, part, depth + 1) {
+                    return Some(take found)
+                }
+            }
+            None
+        },
+        OptionOf(a) | ListOf(a) | BoxOf(a) | ArcOf(a) => released(x, a, depth + 1),
+        ResultOf(ok: a, err: b) | MapOf(k: a, v: b) => match released(x, a, depth + 1) {
+            Some(take found) => Some(take found),
+            None => released(x, b, depth + 1),
+        },
+        _ => None,
+    }
+}
+
+fn refuse_once(mut out: List[String], why: String) {
+    if !list.contains(out, why) {
+        list.push(mut out, clone(why))
+    }
+}
+
+/// Everything in `f` that the model has no meaning for.
+fn audit(x: Model, f: FnInfo) -> List[String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    let decl = view m.functions[f.declared]
+    let mut out: List[String] = []
+    if let Some(why) = view f.unstated {
+        list.push(mut out, clone(why))
+    }
+    let mut written: List[source.syntax.TypeId] = []
+    for i in check.low(decl.params) .. check.high(decl.params) {
+        let p = m.params[i]
+        if type_source(m, p.ty) != "store.Tx" {
+            list.push(mut written, p.ty)
+        }
+        let t = c.signatures[f.body].params[i - check.low(decl.params)]
+        if p.mode == source.syntax.TAKE {
+            if let Some(found) = released(x, t, 0) {
+                refuse_once(mut out, "drops \(found) at \(place(m, m.functions[f.body].body))")
+            }
+        }
+    }
+    let parts = if f.state == NoState {
+        None
+    } else {
+        result_parts(m, decl.result)
+    }
+    if let Some((value, failure)) = parts {
+        list.push(mut written, value)
+        list.push(mut written, failure)
+    } else if let Some(t) = decl.result {
+        list.push(mut written, t)
+    }
+    for e in expressions(m, m.functions[f.body].body) {
+        match source.syntax.expr(m, e) {
+            Call(..) => {
+                if let Refused(why) = resolve(x, f.name, e) {
+                    refuse_once(mut out, why)
+                }
+                if let Some(found) = released(x, c.types[int.widen(e.index)], 0) {
+                    refuse_once(mut out, "drops \(found) at \(place(m, e))")
+                }
+            },
+            Block(stmts: ss, ..) => {
+                for i in check.low(ss) .. check.high(ss) {
+                    if let Let(ty: Some(t), ..) = m.stmts[i] {
+                        list.push(mut written, t)
+                    }
+                }
+            },
+            Ascribe(ty: t, ..) => list.push(mut written, t),
+            _ => (),
+        }
+    }
+    for t in written {
+        if let Error(why) = lean_type(x, t, f.generics) {
+            refuse_once(mut out, why)
+        }
+    }
+    if decl.waits {
+        refuse_once(mut out, "unsupported function part waits")
+    }
+    take out
+}

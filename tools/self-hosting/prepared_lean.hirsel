@@ -1,0 +1,501 @@
+// `hirsel lean`: writes checked functions as Lean definitions over the model in tools/lean, says
+// whether a written extraction is current, and lists what keeps a function out of one.
+
+/// The functions and types an extraction writes, in order.
+type Plan {
+    functions: List[u64],
+    types: List[u64],
+}
+
+/// The functions of a checked program by definition path.
+type Paths {
+    declared: Map[String, u64],
+    // The first checked instance of each generic function.
+    instances: Map[String, u64],
+}
+
+type Extraction {
+    report: String,
+    // The Lean module, unless something in it was refused.
+    text: Option[String],
+}
+
+type Refusal {
+    status: u8,
+    why: String,
+}
+
+fn invalid(why: String) -> Refusal {
+    Refusal(status: 2, why: clone(why))
+}
+
+fn function_paths(info: driver.Inspection) -> Paths {
+    let m = view info.module
+    let mut declared: Map[String, u64] = map.new()
+    let mut instances: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let path = definition(m, i)
+        if i < info.declared {
+            if !map.contains(declared, path) {
+                map.insert(mut declared, take path, i)
+            }
+        } else if m.functions[i].generics.len == 0 && !map.contains(instances, path) {
+            map.insert(mut instances, take path, i)
+        }
+    }
+    Paths(declared: take declared, instances: take instances)
+}
+
+fn empty_model(take info: driver.Inspection) -> Model {
+    Model(
+        info: take info,
+        prefix: string.new(),
+        unit: 0,
+        locals: [],
+        fields: [],
+        types: [],
+        fns: [],
+        ctors: map.new(),
+        tables: None,
+    )
+}
+
+/// Points `x` at the functions `names` of the module `prefix`.
+fn aim(mut x: Model, paths: Paths, prefix: String, names: List[String]) -> Result[(), String] {
+    let mut fns: List[FnInfo] = []
+    let mut unit: Option[u32] = None
+    let mut seen: List[String] = []
+    for name in names {
+        if string.is_empty(name) || string.contains(name, "/") {
+            return Error("\(name): bad path")
+        }
+        if list.contains(seen, name) {
+            return Error("\(name): given twice")
+        }
+        list.push(mut seen, clone(name))
+        let path = "\(prefix)/\(name)"
+        let Some(declared) = option.copied(map.get(paths.declared, path)) else {
+            return Error("\(name): no function in \(prefix)")
+        }
+        let f = view x.info.module.functions[declared]
+        if option.unwrap_or(unit, f.unit) != f.unit {
+            return Error("\(name): not in the same file as the others")
+        }
+        unit = Some(f.unit)
+        let body = if f.generics.len == 0 {
+            declared
+        } else {
+            let Some(found) = option.copied(map.get(paths.instances, path)) else {
+                return Error("\(name): no checked instance of this generic function")
+            }
+            found
+        }
+        list.push(mut fns, fn_info(x.info.module, declared, body))
+    }
+    let Some(home) = unit else {
+        return Error("no functions to extract")
+    }
+    let types = module_types(x.info.module, home)
+    let mut tables: Option[String] = None
+    for f in fns {
+        if f.state == TxState && option.is_none(tables) {
+            tables = Some(tables_record(types)?)
+        }
+    }
+    x.prefix = clone(prefix)
+    x.unit = home
+    x.locals = local_calls(prefix)
+    x.fields = projections(prefix)
+    x.fns = take fns
+    x.tables = take tables
+    let mut written: List[String] = []
+    for f in x.fns {
+        written_constructors(x, f, mut written)
+    }
+    x.ctors = constructors(x.info.module, prefix, types, names, written)
+    x.types = take types
+    Ok(())
+}
+
+/// The constructors the body of `f` names, in full and by last part.
+fn written_constructors(x: Model, f: FnInfo, mut out: List[String]) {
+    let m = view x.info.module
+    let c = view x.info.checked
+    for e in expressions(m, m.functions[f.body].body) {
+        if is_constructor(c.kind[int.widen(e.index)]) {
+            let named = match source.syntax.expr(m, e) {
+                Call(callee: g, ..) => written_path(m, g),
+                _ => written_path(m, e),
+            }
+            if let Some(path) = named {
+                add_name(mut out, path)
+            }
+        }
+        if let Match(arms: a, ..) = source.syntax.expr(m, e) {
+            for i in check.low(a) .. check.high(a) {
+                pattern_constructors(x, m.arms[i].pattern, mut out)
+            }
+        }
+    }
+}
+
+fn add_name(mut out: List[String], path: String) {
+    for name in [clone(path), last_part(path)] {
+        if !list.contains(out, name) {
+            list.push(mut out, clone(name))
+        }
+    }
+}
+
+fn pattern_constructors(x: Model, id: source.syntax.PatId, mut out: List[String]) {
+    let m = view x.info.module
+    match source.syntax.pattern_of(m, id) {
+        Bind(name: n, ..) => if !is_binding(x, id) {
+            add_name(mut out, check.token_text(m, n))
+        },
+        Ctor(name: n, fields: a, ..) => {
+            add_name(mut out, check.token_text(m, n))
+            for i in check.low(a) .. check.high(a) {
+                pattern_constructors(x, m.pat_fields[i].pattern, mut out)
+            }
+        },
+        TuplePattern(items: a, ..) | Alt(items: a) => {
+            for i in check.low(a) .. check.high(a) {
+                pattern_constructors(x, m.pat_fields[i].pattern, mut out)
+            }
+        },
+        _ => (),
+    }
+}
+
+/// The type names that `f` writes.
+fn written_types(x: Model, f: FnInfo, mut out: List[String]) {
+    let m = view x.info.module
+    let decl = view m.functions[f.declared]
+    for i in check.low(decl.params) .. check.high(decl.params) {
+        type_paths(m, m.params[i].ty, mut out)
+    }
+    if let Some(t) = decl.result {
+        type_paths(m, t, mut out)
+    }
+    for e in expressions(m, m.functions[f.body].body) {
+        match source.syntax.expr(m, e) {
+            Ascribe(ty: t, ..) => type_paths(m, t, mut out),
+            Explicit(types: a, ..) => {
+                for i in check.low(a) .. check.high(a) {
+                    type_paths(m, m.type_args[i], mut out)
+                }
+            },
+            Block(stmts: ss, ..) => {
+                for i in check.low(ss) .. check.high(ss) {
+                    if let Let(ty: Some(t), ..) = m.stmts[i] {
+                        type_paths(m, t, mut out)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn plan(x: Model) -> Result[Plan, String] {
+    let m = view x.info.module
+    let mut uses: List[String] = []
+    let mut written: List[String] = []
+    let mut callees: List[List[String]] = []
+    for f in x.fns {
+        written_types(x, f, mut uses)
+        written_constructors(x, f, mut written)
+        let mut names: List[String] = []
+        for e in expressions(m, m.functions[f.body].body) {
+            if let Call(..) = source.syntax.expr(m, e) {
+                if let Extracted(i) = resolve(x, f.name, e) {
+                    list.push(mut names, clone(x.fns[i].name))
+                }
+            }
+        }
+        list.push(mut callees, take names)
+    }
+    Ok(Plan(functions: planned_functions(x, callees)?, types: planned_types(x, uses, written)?))
+}
+
+fn extraction(x: Model) -> Result[Extraction, String] {
+    let m = view x.info.module
+    let planned = plan(x)?
+    let space = lean_namespace(x.prefix)
+    let mut text = "-- Generated by hirsel lean extract from \(x.prefix). Do not edit.\nimport Hirsel\nimport Store\n\nnamespace \(space)\n\n"
+    let mut report = string.new()
+    let mut refused = 0u64
+    let mut calls = 0u64
+    let mut builtins = 0u64
+    let mut unwritten: List[String] = []
+    for id in planned.types {
+        match emit_type(x, id) {
+            Ok(part) => string.push(mut text, part),
+            Error(why) => list.push(mut unwritten, clone(why)),
+        }
+    }
+    let mut causing: List[String] = []
+    for i in planned.functions {
+        let f = view x.fns[i]
+        let mut own_calls = 0u64
+        let mut own_builtins = 0u64
+        for e in expressions(m, m.functions[f.body].body) {
+            if let Call(..) = source.syntax.expr(m, e) {
+                match resolve(x, f.name, e) {
+                    Extracted(_) | Bound(_) => {
+                        own_calls += 1
+                    },
+                    Builtin(..) => {
+                        own_builtins += 1
+                    },
+                    _ => (),
+                }
+            }
+        }
+        string.push(mut report, "\(f.name)  calls \(own_calls)  builtins \(own_builtins)\n")
+        calls += own_calls
+        builtins += own_builtins
+        let mut reasons = audit(x, f)
+        if list.is_empty(reasons) {
+            match emit_function(x, f, mut causing) {
+                Ok(part) => string.push(mut text, part),
+                Error(why) => list.push(mut reasons, clone(why)),
+            }
+        }
+        for why in reasons {
+            string.push(mut report, "  ! \(f.name): \(why)\n")
+            refused += 1
+        }
+    }
+    for why in unwritten {
+        string.push(mut report, "  ! \(why)\n")
+        refused += 1
+    }
+    string.push(
+        mut report, "TOTAL functions \(list.len(planned.functions))  types \(list.len(planned.types))  calls \(calls)  builtins \(builtins)  refused \(refused)\n",
+    )
+    string.push(mut text, "end \(space)\n")
+    Ok(Extraction(
+        report: take report,
+        text: if refused == 0 {
+            Some(take text)
+        } else {
+            None
+        },
+    ))
+}
+
+/// Everything that keeps the function `name` of `prefix`, or one it calls in its file, out of an
+/// extraction.
+fn probe_one(mut x: Model, paths: Paths, prefix: String, name: String) -> List[String] {
+    let mut names: List[String] = [clone(name)]
+    let mut at = 0u64
+    while at < list.len(names) {
+        if let Error(why) = aim(mut x, paths, prefix, [clone(names[at])]) {
+            return [clone(why)]
+        }
+        let m = view x.info.module
+        for e in expressions(m, m.functions[x.fns[0].body].body) {
+            if let Call(..) = source.syntax.expr(m, e) {
+                let c = view x.info.checked
+                let i: u64 = int.widen(e.index)
+                if c.kind[i] != check.FUNCTION
+                    || m.functions[int.widen(c.target[i])].unit != x.unit {
+                    continue
+                }
+                let path = definition(m, int.widen(c.target[i]))
+                if let Some(
+                    (home, callee),
+                ) = string.rsplit_once(
+                    path,
+                    "/",
+                ) && home == prefix
+                    && !list.contains(names, callee)
+                    && option.is_none(local_binding(x, names[at], callee)) {
+                    list.push(mut names, clone(callee))
+                }
+            }
+        }
+        at += 1
+    }
+    if let Error(why) = aim(mut x, paths, prefix, names) {
+        return [clone(why)]
+    }
+    let plan = match plan(x) {
+        Ok(take found) => take found,
+        Error(why) => return [clone(why)],
+    }
+    let mut out: List[String] = []
+    for id in plan.types {
+        if let Error(why) = emit_type(x, id) {
+            list.push(mut out, clone(why))
+        }
+    }
+    let mut causing: List[String] = []
+    for i in plan.functions {
+        let reasons = audit(x, x.fns[i])
+        if list.is_empty(reasons) {
+            if let Error(why) = emit_function(x, x.fns[i], mut causing) {
+                list.push(mut out, clone(why))
+            }
+        }
+        for why in reasons {
+            list.push(mut out, clone(why))
+        }
+    }
+    take out
+}
+
+fn probe_text(path: String, reasons: List[String]) -> String {
+    let mut counts: Map[String, u64] = map.new()
+    for why in reasons {
+        let shown = match string.rsplit_once(why, " at ") {
+            Some((head, place)) if string.contains(place, ":") => clone(head),
+            _ => clone(why),
+        }
+        let held = option.unwrap_or(option.copied(map.get(counts, shown)), 0)
+        map.insert(mut counts, take shown, held + 1)
+    }
+    let mut out = "\(path): \(list.len(reasons)) refusals\n"
+    for (why, n) in counts {
+        string.push(mut out, "  \(n) x \(why)\n")
+    }
+    take out
+}
+
+fn given(commands: List[table.Command], request: parse.Request, key: String) -> Option[String] {
+    let mut value: Option[String] = None
+    for opt in request.options {
+        if list.contains(commands[request.command].options[opt.option].names, key) {
+            value = clone(opt.value)
+        }
+    }
+    take value
+}
+
+fn studied(
+    d: Dir,
+    inputs: String,
+    take modules: List[(String, List[String])],
+) -> Result[(Model, Paths), Refusal] waits {
+    let (
+        take input,
+        _,
+    ) = driver_call.read_corpus(d, inputs, driver_call.Study(take modules))
+        ?=> |why| Refusal(status: 65, why: "--inputs: \(why)")
+    let info = driver.inspect_input(input) ?=> |why| Refusal(status: 65, why: clone(why))
+    let paths = function_paths(info)
+    Ok((empty_model(take info), take paths))
+}
+
+fn probe(d: Dir, inputs: String, names: List[String]) -> Result[render.Output, Refusal] waits {
+    if list.is_empty(names) {
+        return Error(invalid("at least one definition is required after `--`"))
+    }
+    let mut modules: Map[String, List[String]] = map.new()
+    let mut targets: List[(String, String)] = []
+    for path in names {
+        let Some((prefix, name)) = string.rsplit_once(path, "/") else {
+            return Error(invalid("\(path): invalid definition path"))
+        }
+        if !string.contains(prefix, "/") || string.is_empty(name) {
+            return Error(invalid("\(path): invalid definition path"))
+        }
+        let mut held = option.unwrap_or(map.remove(mut modules, prefix), [])
+        list.push(mut held, clone(name))
+        map.insert(mut modules, clone(prefix), take held)
+        list.push(mut targets, (clone(prefix), clone(name)))
+    }
+    let mut rows: List[(String, List[String])] = []
+    for (prefix, held) in modules {
+        list.push(mut rows, (clone(prefix), clone(held)))
+    }
+    let (take model, paths) = studied(d, inputs, take rows)?
+    let mut x = take model
+    let mut out = string.new()
+    for (prefix, name) in targets {
+        let reasons = probe_one(mut x, paths, prefix, name)
+        string.push(mut out, probe_text("\(prefix)/\(name)", reasons))
+    }
+    Ok(render.Output(status: 0, out: take out, err: ""))
+}
+
+fn answer(
+    d: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[render.Output, Refusal] waits {
+    let command = view commands[request.command]
+    let usage = "usage: hirsel \(command.usage)"
+    let Some(take inputs) = given(commands, request, "--inputs") else {
+        return Error(invalid(usage))
+    }
+    if command.name == "lean probe" {
+        if let Some(word) = view request.positional {
+            return Error(invalid(
+                "unexpected argument `\(word)` for lean probe; pass definitions after `--`",
+            ))
+        }
+        return probe(d, inputs, request.arguments)
+    }
+    let (
+        Some(prefix),
+        Some(output),
+    ) = (clone(request.positional), given(commands, request, "-o")) else {
+        return Error(invalid(usage))
+    }
+    if list.is_empty(request.arguments) || !string.contains(prefix, "/") {
+        return Error(invalid(usage))
+    }
+    let (take model, paths) = studied(d, inputs, [(clone(prefix), clone(request.arguments))])?
+    let mut x = take model
+    aim(mut x, paths, prefix, request.arguments) ?=> |why| invalid(why)
+    let made = extraction(x) ?=> |why| invalid(why)
+    if command.name == "lean status" {
+        let current = match (
+            view made.text,
+            compiler_flags_cli.read_any_file(d, output, 67108864),
+        ) {
+            (Some(text), Ok(held)) => string.as_bytes(text) == held,
+            _ => false,
+        }
+        let verdict = if current {
+            "current extraction\n"
+        } else {
+            "stale\n"
+        }
+        return Ok(render.Output(status: 0, out: "\(made.report)\(verdict)", err: ""))
+    }
+    let Some(text) = view made.text else {
+        return Ok(render.Output(
+            status: 2,
+            out: clone(made.report),
+            err: "hirsel: extraction refused: unresolved calls or excluded operations\n",
+        ))
+    }
+    let rel = self_host.product_output(d, output) ?=> |why| Refusal(status: 1, why: clone(why))
+    self_host.atomic_write_rel(d, rel, string.as_bytes(text))
+        ?=> |why| Refusal(status: 1, why: clone(why))
+    Ok(render.Output(status: 0, out: clone(made.report), err: ""))
+}
+
+/// Answers a `hirsel lean` command, or None when `words` is not a complete one.
+pub fn serve(
+    d: Dir,
+    commands: List[table.Command],
+    words: List[String],
+) -> Option[render.Output] waits {
+    let parse.Invoke(request) = parse.parse(commands, clone(words)) else {
+        return None
+    }
+    if !string.starts_with(commands[request.command].name, "lean ") {
+        return None
+    }
+    Some(
+        match answer(d, commands, request) {
+            Ok(take output) => take output,
+            Error(r) => render.Output(status: r.status, out: "", err: "hirsel: \(r.why)\n"),
+        },
+    )
+}

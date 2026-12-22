@@ -1,0 +1,1266 @@
+// The Lean form of expressions, conditions and patterns. Effects are written in place as
+// `(← action)`, which Lean's `do` runs in the source's order.
+
+/// The state of writing one function.
+type Writer {
+    caller: String,
+    // Whether the function runs in `Hirsel.Prog`.
+    prog: bool,
+    // Whether a function without state can still stop on a checked operation.
+    causes: bool,
+    tx: List[String],
+    state: Option[String],
+    // Extracted functions without state that can stop on a checked operation.
+    causing: List[String],
+    // Locals in scope and whether each is a `let mut`, innermost last.
+    locals: List[(String, bool)],
+    // Whether the innermost loop is a `for`, which `break` and `continue` can leave.
+    iterating: bool,
+    out: String,
+}
+
+type Callee =
+    Constructs(Ctor)
+    | Extracted(u64)
+    | Bound(Binding)
+    | Builtin(path: String, lean: String)
+    | Refused(String)
+
+fn child_args(
+    m: source.syntax.Module,
+    range: source.syntax.Range,
+    mut out: List[source.syntax.ExprId],
+) {
+    for i in check.low(range) .. check.high(range) {
+        list.push(mut out, m.args[i].value)
+    }
+}
+
+/// The expressions written directly inside `e`, in source order.
+fn children(m: source.syntax.Module, e: source.syntax.ExprId) -> List[source.syntax.ExprId] {
+    let mut out: List[source.syntax.ExprId] = []
+    match source.syntax.expr(m, e) {
+        Literal(..) | Name(..) | Unit(..) | Continue(..) | SizeOf(..) | Format(..) => (),
+        Unary(operand: x, ..)
+            | Field(base: x, ..)
+            | Try(value: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Moved(operand: x, ..)
+            | Explicit(callee: x, ..)
+            | Closure(body: x, ..)
+            | RegionBlock(body: x, ..)
+            | Entered(body: x, ..) => list.push(mut out, x),
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | For(iter: a, body: b, ..)
+            | TryMap(value: a, mapper: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..) => {
+            list.push(mut out, a)
+            list.push(mut out, b)
+        },
+        Call(callee: f, args: a, ..) => {
+            list.push(mut out, f)
+            child_args(m, a, mut out)
+        },
+        Update(source: s, fields: a, ..) => {
+            list.push(mut out, s)
+            child_args(m, a, mut out)
+        },
+        Elements(items: a, ..) | Tuple(items: a, ..) => child_args(m, a, mut out),
+        If(condition: c, yes: y, no: n, ..) => {
+            list.push(mut out, c)
+            list.push(mut out, y)
+            if let Some(x) = n {
+                list.push(mut out, x)
+            }
+        },
+        Return(value: v, ..) | Break(value: v, ..) => if let Some(x) = v {
+            list.push(mut out, x)
+        },
+        Loop(body: b, limit: n, ..) => {
+            if let Some(x) = n {
+                list.push(mut out, x)
+            }
+            list.push(mut out, b)
+        },
+        While(condition: c, body: b, limit: n, ..) => {
+            list.push(mut out, c)
+            if let Some(x) = n {
+                list.push(mut out, x)
+            }
+            list.push(mut out, b)
+        },
+        Match(subject: s, arms: a, ..) => {
+            list.push(mut out, s)
+            for i in check.low(a) .. check.high(a) {
+                let arm = view m.arms[i]
+                if let Some(g) = arm.guard {
+                    list.push(mut out, g)
+                }
+                list.push(mut out, arm.body)
+            }
+        },
+        Block(stmts: ss, tail: t, ..) => {
+            for i in check.low(ss) .. check.high(ss) {
+                match m.stmts[i] {
+                    Let(value: v, ..) => list.push(mut out, v),
+                    Eval(v) => list.push(mut out, v),
+                    Assign(target: a, value: v, ..) => {
+                        list.push(mut out, a)
+                        list.push(mut out, v)
+                    },
+                }
+            }
+            if let Some(x) = t {
+                list.push(mut out, x)
+            }
+        },
+    }
+    take out
+}
+
+/// `root` and every expression inside it.
+fn expressions(m: source.syntax.Module, root: source.syntax.ExprId) -> List[source.syntax.ExprId] {
+    let mut out: List[source.syntax.ExprId] = [root]
+    let mut at = 0u64
+    while at < list.len(out) {
+        for x in children(m, out[at]) {
+            list.push(mut out, x)
+        }
+        at += 1
+    }
+    take out
+}
+
+/// `path` as written, when `e` is one.
+fn written_path(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[String] {
+    match source.syntax.expr(m, e) {
+        Name(token: t) => Some(check.token_text(m, t)),
+        Field(base: b, name: n) => {
+            let base = written_path(m, b)?
+            Some("\(base).\(check.token_text(m, n))")
+        },
+        Explicit(callee: f, ..) => written_path(m, f),
+        _ => None,
+    }
+}
+
+fn last_part(path: String) -> String {
+    match string.rsplit_once(path, ".") {
+        Some((_, name)) => clone(name),
+        None => clone(path),
+    }
+}
+
+/// Moves and views do not change a value's meaning.
+fn plain(m: source.syntax.Module, e: source.syntax.ExprId) -> source.syntax.ExprId {
+    match source.syntax.expr(m, e) {
+        Moved(operand: x, ..) => plain(m, x),
+        _ => e,
+    }
+}
+
+fn source_text(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
+    let span = source.syntax.expr_span(m, e)
+    let text = token_span_text(
+        m,
+        int.widen(span.start),
+        int.widen(span.start) + int.widen(span.len),
+    )
+    let mut out = string.new()
+    let mut space = false
+    for word in split_all(text, " ") {
+        let part = string.trim(word)
+        if string.is_empty(part) {
+            continue
+        }
+        if space {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, part)
+        space = true
+    }
+    take out
+}
+
+/// The file and line of `e`.
+fn place(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
+    let start: u64 = int.widen(source.syntax.expr_span(m, e).start)
+    for u in m.units {
+        if start >= u.start && start < u.start + u.len {
+            let mut line = 1u64
+            for i in u.start .. start {
+                if m.source[i] == b'\n' {
+                    line += 1
+                }
+            }
+            return "\(u.name):\(line)"
+        }
+    }
+    "\(start)"
+}
+
+fn find_fn(x: Model, name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(x.fns) {
+        if x.fns[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn is_constructor(kind: u8) -> bool {
+    kind == check.RECORD
+        || kind == check.VARIANT
+        || kind == check.CORE_RECORD
+        || kind == check.MAPPED_VARIANT
+}
+
+/// The constructor that `path` writes, where its value has the type `ty`.
+fn find_ctor(x: Model, path: String, ty: u32) -> Option[Ctor] {
+    if let types.SumOf(s) = x.info.checked.tys[int.widen(ty)] {
+        let m = view x.info.module
+        let sum = m.sums[int.widen(s)]
+        if sum.unit == x.unit {
+            let own = "\(check.token_text(m, sum.name)).\(last_part(path))"
+            return Some(clone(map.get(x.ctors, own)?))
+        }
+    }
+    if let Some(row) = map.get(x.ctors, path) {
+        return Some(clone(row))
+    }
+    let name = last_part(path)
+    let row = map.get(x.ctors, name)?
+    // A qualified variant must name the type the constructor belongs to.
+    if name != path && row.owner != "" {
+        let Some((owner, _)) = string.rsplit_once(path, ".") else {
+            return None
+        }
+        if owner != row.owner {
+            return None
+        }
+    }
+    Some(clone(row))
+}
+
+/// What the call `e` in function `caller` reaches.
+fn resolve(x: Model, caller: String, e: source.syntax.ExprId) -> Callee {
+    let m = view x.info.module
+    let c = view x.info.checked
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    let Call(callee: f, ..) = source.syntax.expr(m, e) else {
+        return Refused("not a call")
+    }
+    if kind == check.CALL_VALUE {
+        return Refused("indirect call at \(place(m, e))")
+    }
+    let written = written_path(m, f)
+    if is_constructor(kind) {
+        if let Some(path) = view written {
+            if let Some(take row) = find_ctor(x, path, c.types[at]) {
+                return Constructs(take row)
+            }
+            return Refused("unsupported constructor `\(path)`")
+        }
+        return Refused("unsupported constructor `\(source_text(m, f))`")
+    }
+    let path = if kind == check.FUNCTION {
+        definition(m, int.widen(c.target[at]))
+    } else {
+        match view written {
+            Some(p) => {
+                let dotted = if string.contains(p, ".") {
+                    clone(p)
+                } else {
+                    "core.\(p)"
+                }
+                let mut parts: List[String] = []
+                for part in split_all(dotted, ".") {
+                    list.push(mut parts, clone(part))
+                }
+                "core@1/\(joined(parts, "/"))"
+            },
+            None => return Refused("indirect call at \(place(m, e))"),
+        }
+    }
+    if let Some((home, name)) = string.rsplit_once(path, "/") {
+        if home == x.prefix {
+            if let Some(take row) = local_binding(x, caller, name) {
+                return Bound(take row)
+            }
+            if let Some(i) = find_fn(x, name) {
+                return Extracted(i)
+            }
+            return Refused("calls \(path), which is not in the extracted set")
+        }
+    }
+    if let Some(take row) = prelude_call(path) {
+        return Bound(take row)
+    }
+    if let Some(take lean) = builtin_call(path) {
+        return Builtin(path: take path, lean: take lean)
+    }
+    if path == "core@1/task/check_cancel" {
+        return Refused("runtime operation CheckCancel at \(place(m, e))")
+    }
+    if path == "core@1/task/spawn" {
+        return Refused("runtime operation Spawn at \(place(m, e))")
+    }
+    if kind != check.FUNCTION {
+        return Refused("builtin \(path) has no Lean binding at \(place(m, e))")
+    }
+    Refused("calls \(path), which is neither extracted nor bound by the prelude")
+}
+
+fn call_args(m: source.syntax.Module, e: source.syntax.ExprId) -> List[source.syntax.Arg] {
+    let mut out: List[source.syntax.Arg] = []
+    if let Call(args: a, ..) = source.syntax.expr(m, e) {
+        for i in check.low(a) .. check.high(a) {
+            list.push(mut out, m.args[i])
+        }
+    }
+    take out
+}
+
+fn is_builtin(x: Model, w: Writer, e: source.syntax.ExprId, path: String) -> bool {
+    match resolve(x, w.caller, e) {
+        Builtin(path: p, ..) => p == path,
+        _ => false,
+    }
+}
+
+fn effectful(text: String) -> bool {
+    string.contains(text, "←")
+}
+
+fn lifted(action: String) -> String {
+    "(← \(action))"
+}
+
+/// `action`, when `text` is exactly `(← action)`.
+fn unlifted(text: String) -> Option[String] {
+    if !one_group(string.as_bytes(text)) {
+        return None
+    }
+    let rest = string.strip_prefix(text, "(← ")?
+    let action = string.strip_suffix(rest, ")")?
+    Some(clone(action))
+}
+
+fn is_local(w: Writer, name: String) -> Option[bool] {
+    let mut at = list.len(w.locals)
+    while at > 0 {
+        at -= 1
+        if w.locals[at].0 == name {
+            return Some(w.locals[at].1)
+        }
+    }
+    None
+}
+
+fn integer(t: u32, value: u64) -> String {
+    "(\(value) : UInt\(types.width(t)))"
+}
+
+fn is_integer(t: u32) -> bool {
+    t == types.I64
+        || t == types.U64
+        || t == types.U8
+        || t == types.U16
+        || t == types.U32
+        || types.is_signed(t)
+}
+
+fn unsupported(m: source.syntax.Module, what: String, e: source.syntax.ExprId) -> String {
+    "unsupported expression \(what) `\(source_text(m, e))`"
+}
+
+fn name_value(
+    x: Model,
+    w: Writer,
+    e: source.syntax.ExprId,
+    path: String,
+) -> Result[Option[String], String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    if is_constructor(kind) {
+        let Some(row) = find_ctor(x, path, c.types[at]) else {
+            return Error("unsupported constructor `\(path)`")
+        }
+        if row.arity != Some(0) {
+            return Error("constructor `\(path)` used as a value")
+        }
+        return Ok(Some(clone(row.lean)))
+    }
+    if kind == check.CONSTANT {
+        let t = c.types[at]
+        let value: u64 = int.widen(m.constants[int.widen(c.target[at])].value.index)
+        if c.constant[value] {
+            if is_integer(t) && !types.is_signed(t) {
+                return Ok(Some(integer(t, c.bits[value])))
+            }
+            if t == types.BOOL {
+                return Ok(Some(
+                    if c.bits[value] == 0 {
+                        "false"
+                    } else {
+                        "true"
+                    },
+                ))
+            }
+        }
+        return Error("unsupported constant `\(path)`")
+    }
+    if kind == check.FUNCTION_VALUE || kind == check.INTRINSIC_VALUE || kind == check.FUNCTION {
+        return Error("function `\(path)` used as a value")
+    }
+    Ok(None)
+}
+
+/// A value inside an operator or before a field, with the grouping the syntax tree implies.
+fn operand(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    let text = expression(x, mut w, e)?
+    match source.syntax.expr(m, plain(m, e)) {
+        Unary(..) => Ok("(\(text))"),
+        Binary(..) | If(..) | Match(..) => Ok(atom(text)),
+        _ => Ok(take text),
+    }
+}
+
+fn atomic(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    Ok(atom(expression(x, mut w, e)?))
+}
+
+fn comparison(op: u8) -> Option[String] {
+    if op == source.syntax.LT {
+        Some("<")
+    } else if op == source.syntax.LE {
+        Some("<=")
+    } else if op == source.syntax.GT {
+        Some(">")
+    } else if op == source.syntax.GE {
+        Some(">=")
+    } else {
+        None
+    }
+}
+
+fn arithmetic(op: u8) -> bool {
+    op == source.syntax.ADD
+        || op == source.syntax.SUB
+        || op == source.syntax.MUL
+        || op == source.syntax.DIV
+        || op == source.syntax.REM
+}
+
+fn checked_operation(
+    x: Model,
+    w: Writer,
+    op: u8,
+    t: u32,
+    left: String,
+    right: String,
+    sign: String,
+    e: source.syntax.ExprId,
+) -> Result[String, String] {
+    let m = view x.info.module
+    let name = if op == source.syntax.ADD {
+        "checkedAdd"
+    } else if op == source.syntax.DIV {
+        "checkedDiv"
+    } else {
+        return Error("unsupported operator `\(sign)`")
+    }
+    if w.prog || !is_integer(t) || types.is_signed(t) {
+        let word = if op == source.syntax.ADD {
+            "addition"
+        } else {
+            "division"
+        }
+        return Error("no checked unsigned \(word) at `\(source_text(m, e))`")
+    }
+    Ok(lifted("Hirsel.\(name) \(left) \(right)"))
+}
+
+fn binary(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    op: u8,
+    a: source.syntax.ExprId,
+    b: source.syntax.ExprId,
+    token: u32,
+) -> Result[String, String] {
+    let m = view x.info.module
+    let sign = check.token_text(m, token)
+    if arithmetic(op) {
+        let left = atomic(x, mut w, a)?
+        let right = atomic(x, mut w, b)?
+        let t = x.info.checked.types[int.widen(e.index)]
+        return checked_operation(x, w, op, t, left, right, sign, e)
+    }
+    let left = operand(x, mut w, a)?
+    let right = operand(x, mut w, b)?
+    if op == source.syntax.AND || op == source.syntax.OR {
+        if !effectful(right) {
+            return Ok("\(left) \(sign) \(right)")
+        }
+        if w.prog {
+            return Error("effect in the right operand of `\(sign)`")
+        }
+        let name = if op == source.syntax.AND {
+            "andAlso"
+        } else {
+            "orElse"
+        }
+        return Ok(lifted("Hirsel.\(name) (do return \(left)) (do return \(right))"))
+    }
+    if op == source.syntax.EQ {
+        return Ok("\(left) == \(right)")
+    }
+    if op == source.syntax.NE {
+        return Ok("\(left) != \(right)")
+    }
+    if let Some(name) = comparison(op) {
+        return Ok("decide (\(left) \(name) \(right))")
+    }
+    Error("unsupported operator `\(sign)`")
+}
+
+/// Lean's projection of item `at` from a tuple of `width` items.
+fn tuple_item(at: u64, width: u64) -> String {
+    let mut out = string.new()
+    for _ in 0u64 .. at {
+        string.push(mut out, ".2")
+    }
+    if at + 1 < width {
+        string.push(mut out, ".1")
+    }
+    take out
+}
+
+fn field(x: Model, mut w: Writer, base: source.syntax.ExprId, name: u32) -> Result[String, String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    let text = check.token_text(m, name)
+    let value = atomic(x, mut w, base)?
+    if let Ok(at) = int.parse::[u64](text) {
+        let width = list.len(types.items(c.tys, c.types[int.widen(base.index)]))
+        return Ok("\(value)\(tuple_item(at, width))")
+    }
+    Ok("\(value).\(mangle(text))")
+}
+
+/// The value of `e`, with every effect lifted in place.
+fn expression(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Literal(token: t) => {
+            let text = check.token_text(m, t)
+            let ty = c.types[at]
+            if ty == types.BOOL {
+                return Ok(take text)
+            }
+            if is_integer(ty) && !types.is_signed(ty) {
+                return Ok(integer(ty, c.bits[at]))
+            }
+            Error(unsupported(m, "Literal", e))
+        },
+        Name(token: t) => {
+            let name = check.token_text(m, t)
+            if let Some(take value) = name_value(x, w, e, name)? {
+                return Ok(take value)
+            }
+            if option.is_none(is_local(w, name)) {
+                if list.contains(w.tx, name) {
+                    return Error("the transaction `\(name)` used as a value")
+                }
+                if w.state == Some(clone(name)) {
+                    return Ok("(← Hirsel.get)")
+                }
+            }
+            Ok(mangle(name))
+        },
+        Unit(..) => Ok("()"),
+        Unary(op: o, operand: a, token: t) => {
+            if o != source.syntax.NOT {
+                return Error("unsupported unary `\(check.token_text(m, t))`")
+            }
+            Ok("!\(atomic(x, mut w, a)?)")
+        },
+        Moved(mode: o, operand: a, token: t) => {
+            if o == source.syntax.SCOPED || o == source.syntax.OWN || o == source.syntax.OWN_SEND {
+                return Error("unsupported unary `\(check.token_text(m, t))`")
+            }
+            expression(x, mut w, a)
+        },
+        Ascribe(value: a, ty: t, ..) => {
+            let value = expression(x, mut w, a)?
+            Ok("(\(value) : \(lean_type(x, t, generics_of(x, w))?))")
+        },
+        Binary(op: o, left: a, right: b, token: t) => binary(x, mut w, e, o, a, b, t),
+        Field(base: b, name: n) => {
+            if let Some(path) = written_path(m, e) {
+                if let Some(take value) = name_value(x, w, e, path)? {
+                    return Ok(take value)
+                }
+            }
+            field(x, mut w, b, n)
+        },
+        Index(base: a, index: b, ..) => {
+            if w.prog {
+                return Error("indexing `\(source_text(m, e))` needs a body without state")
+            }
+            let base = atomic(x, mut w, a)?
+            let index = atomic(x, mut w, b)?
+            Ok(lifted("Hirsel.getIndex \(base) \(index)"))
+        },
+        Tuple(items: a, ..) => {
+            let mut parts: List[String] = []
+            for i in check.low(a) .. check.high(a) {
+                list.push(mut parts, expression(x, mut w, m.args[i].value)?)
+            }
+            Ok("(\(joined(parts, ", ")))")
+        },
+        Elements(items: a, ..) => {
+            let mut parts: List[String] = []
+            for i in check.low(a) .. check.high(a) {
+                list.push(mut parts, expression(x, mut w, m.args[i].value)?)
+            }
+            Ok("[\(joined(parts, ", "))]")
+        },
+        Block(stmts: ss, tail: t, ..) => {
+            if ss.len != 0 {
+                return Error("a block value with statements")
+            }
+            match t {
+                Some(v) => expression(x, mut w, v),
+                None => Ok("()"),
+            }
+        },
+        If(..) => if_value(x, mut w, e),
+        Match(..) if is_condition(m, e) => if_value(x, mut w, e),
+        Match(..) => {
+            let text = match_value(x, mut w, e, 0)?
+            if effectful(text) {
+                Ok("(← (\(text)))")
+            } else {
+                Ok("(\(text))")
+            }
+        },
+        Call(..) => call(x, mut w, e),
+        Try(value: v, ..) => tried(x, mut w, v),
+        TryMap(value: v, param: p, mapper: f, ..) => {
+            let Call(..) = source.syntax.expr(m, v) else {
+                return Error("`?=>` is modelled only as a statement")
+            }
+            let Bound(row) = resolve(x, w.caller, v) else {
+                return Error("`?=>` is modelled only as a statement")
+            }
+            if row.effect != FallibleValue {
+                return Error("`?=>` is modelled only as a statement")
+            }
+            let value = call(x, mut w, v)?
+            let mapper = error_mapper(x, mut w, p, f)?
+            Ok(lifted("Hirsel.tryMap (\(value)) \(mapper)"))
+        },
+        Return(..)
+            | Loop(..)
+            | While(..)
+            | For(..)
+            | Interval(..)
+            | Break(..)
+            | Continue(..)
+            | Repeat(..)
+            | Format(..)
+            | Explicit(..)
+            | Closure(..)
+            | Bound(..)
+            | StepBound(..)
+            | RegionBlock(..)
+            | SizeOf(..)
+            | Entered(..)
+            | Update(..) => {
+            Error(unsupported(m, "in a value", e))
+        },
+    }
+}
+
+fn generics_of(x: Model, w: Writer) -> List[String] {
+    match find_fn(x, w.caller) {
+        Some(i) => clone(x.fns[i].generics),
+        None => [],
+    }
+}
+
+fn error_mapper(
+    x: Model,
+    mut w: Writer,
+    param: u32,
+    mapper: source.syntax.ExprId,
+) -> Result[String, String] {
+    let m = view x.info.module
+    let name = check.token_text(m, param)
+    // A destructuring parameter is a match on the bar that opens it.
+    if name == "|" {
+        let Match(arms: a, ..) = source.syntax.expr(m, mapper) else {
+            return Error(unsupported(m, "mapper", mapper))
+        }
+        let arm = view m.arms[check.low(a)]
+        let body = expression(x, mut w, arm.body)?
+        return Ok("(fun | \(pattern(x, arm.pattern)?) => \(body))")
+    }
+    let body = expression(x, mut w, mapper)?
+    if effectful(body) {
+        return Error("effect in an error mapping `\(source_text(m, mapper))`")
+    }
+    Ok("(fun \(mangle(name)) => \(body))")
+}
+
+/// `value?`, whose value must be a call that fails in the function's own way.
+fn tried(x: Model, mut w: Writer, value: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    let v = plain(m, value)
+    let Call(callee: f, ..) = source.syntax.expr(m, v) else {
+        return Error("`?` on a non-call `\(source_text(m, v))`")
+    }
+    if !fails(x, w, v) {
+        return Error("`?` on `\(source_text(m, f))`, which is not a fallible extracted function")
+    }
+    call(x, mut w, v)
+}
+
+/// Whether the call `e` is an action whose failure is the function's own.
+fn fails(x: Model, w: Writer, e: source.syntax.ExprId) -> bool {
+    match resolve(x, w.caller, e) {
+        Extracted(i) => x.fns[i].state != NoState,
+        Bound(row) => row.effect == ProgramCall,
+        _ => false,
+    }
+}
+
+fn is_transaction(x: Model, w: Writer, e: source.syntax.ExprId) -> bool {
+    let m = view x.info.module
+    match source.syntax.expr(m, plain(m, e)) {
+        Name(token: t) => {
+            let name = check.token_text(m, t)
+            option.is_none(is_local(w, name)) && list.contains(w.tx, name)
+        },
+        _ => false,
+    }
+}
+
+fn call(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    let args = call_args(m, e)
+    let Call(callee: f, ..) = source.syntax.expr(m, e) else {
+        return Error(unsupported(m, "Call", e))
+    }
+    let shown = source_text(m, f)
+    match resolve(x, w.caller, e) {
+        Refused(why) => Error(clone(why)),
+        Constructs(row) => construct(x, mut w, row, shown, args),
+        Extracted(i) => {
+            let target = view x.fns[i]
+            if let ParamState(_) = target.state {
+                return Error("calls \(target.name), whose state is a parameter")
+            }
+            let params = m.functions[target.declared].params
+            let mut text = mangle(target.name)
+            for k in 0u64 .. list.len(args) {
+                if args[k].label != source.syntax.NO_TOKEN {
+                    return Error("unsupported labelled argument of `\(shown)`")
+                }
+                if type_source(m, m.params[check.low(params) + k].ty) == "store.Tx" {
+                    if !is_transaction(x, w, args[k].value) {
+                        return Error("argument \(k) of `\(shown)` is not the transaction")
+                    }
+                    continue
+                }
+                string.push(mut text, " \(atomic(x, mut w, args[k].value)?)")
+            }
+            if target.state != NoState || list.contains(w.causing, target.name) {
+                Ok(lifted(text))
+            } else {
+                Ok(take text)
+            }
+        },
+        Bound(row) => {
+            if option.is_some(row.mut_out) {
+                return Error(
+                    "`\(shown)` updates a `mut` argument; only `?=>` statements are modelled",
+                )
+            }
+            bound_call(x, mut w, row, shown, args)
+        },
+        Builtin(path: p, lean: l) => builtin(x, mut w, p, l, shown, args),
+    }
+}
+
+fn bound_call(
+    x: Model,
+    mut w: Writer,
+    row: Binding,
+    shown: String,
+    args: List[source.syntax.Arg],
+) -> Result[String, String] {
+    let state = row.effect == StateCall || row.effect == ProgramCall
+    let mut text = clone(row.lean)
+    for k in 0u64 .. list.len(args) {
+        if state && k == 0 {
+            if !is_transaction(x, w, args[k].value) {
+                return Error("argument 0 of `\(shown)` is not the transaction")
+            }
+            continue
+        }
+        string.push(mut text, " \(atomic(x, mut w, args[k].value)?)")
+    }
+    if state {
+        Ok(lifted(text))
+    } else {
+        Ok(take text)
+    }
+}
+
+fn builtin(
+    x: Model,
+    mut w: Writer,
+    path: String,
+    lean: String,
+    shown: String,
+    args: List[source.syntax.Arg],
+) -> Result[String, String] {
+    let m = view x.info.module
+    match path {
+        "core@1/core/clone" if list.len(args) == 1 => {
+            return expression(x, mut w, args[0].value)
+        },
+        "core@1/list/new" => return Ok(clone(lean)),
+        "core@1/list/clear" => return Error("list.clear needs a statement or let binding"),
+        "core@1/list/push" if list.len(args) == 2 => {
+            let Some(target) = state_field(x, w, args[0].value) else {
+                return Error("`list.push` on `\(source_text(m, args[0].value))` in value position")
+            }
+            let value = atomic(x, mut w, args[1].value)?
+            return Ok(lifted(
+                "Hirsel.modify fun s => \(updated("s", target, "Hirsel.list.push s.\(joined(target, ".")) \(value)"))",
+            ))
+        },
+        _ => (),
+    }
+    let mut text = clone(lean)
+    for arg in args {
+        string.push(mut text, " \(atomic(x, mut w, arg.value)?)")
+    }
+    if path == "core@1/list/slice" {
+        if w.prog {
+            return Error("list.slice needs a body without state")
+        }
+        return Ok(lifted(text))
+    }
+    Ok(take text)
+}
+
+/// The fields of the state parameter that `e` names.
+fn state_field(x: Model, w: Writer, e: source.syntax.ExprId) -> Option[List[String]] {
+    let (root, path) = field_path(x.info.module, e)?
+    if option.is_some(is_local(w, root)) || w.state != Some(clone(root)) || list.is_empty(path) {
+        return None
+    }
+    Some(clone(path))
+}
+
+/// The local and the fields that a place expression names.
+fn field_path(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[(String, List[String])] {
+    match source.syntax.expr(m, plain(m, e)) {
+        Name(token: t) => Some((check.token_text(m, t), [])),
+        Field(base: b, name: n) => {
+            let (root, take path) = field_path(m, b)?
+            let mut fields = take path
+            list.push(mut fields, mangle(check.token_text(m, n)))
+            Some((clone(root), take fields))
+        },
+        _ => None,
+    }
+}
+
+/// `base` with the field at `path` replaced by `value`.
+fn updated(base: String, path: List[String], value: String) -> String {
+    let mut text = clone(value)
+    let mut at = list.len(path)
+    while at > 0 {
+        at -= 1
+        let mut holder = clone(base)
+        for i in 0u64 .. at {
+            string.push(mut holder, ".\(path[i])")
+        }
+        text = "{ \(holder) with \(path[at]) := \(text) }"
+    }
+    take text
+}
+
+fn construct(
+    x: Model,
+    mut w: Writer,
+    row: Ctor,
+    shown: String,
+    args: List[source.syntax.Arg],
+) -> Result[String, String] {
+    let m = view x.info.module
+    let Some(arity) = row.arity else {
+        let mut parts: List[String] = []
+        for a in args {
+            if a.label == source.syntax.NO_TOKEN {
+                return Error("record `\(shown)` built without labels")
+            }
+            let name = mangle(check.token_text(m, a.label))
+            list.push(mut parts, "\(name) := \(expression(x, mut w, a.value)?)")
+        }
+        let mut owner = clone(row.owner)
+        if let Some(i) = find_type(x.types, row.owner) {
+            for _ in x.types[i].generics {
+                string.push(mut owner, " _")
+            }
+        }
+        return Ok("{ \(joined(parts, ", ")) : \(owner) }")
+    }
+    if arity != list.len(args) {
+        return Error("`\(shown)` takes \(arity) arguments")
+    }
+    let mut text = clone(row.lean)
+    for a in args {
+        if a.label != source.syntax.NO_TOKEN {
+            return Error("unsupported labelled argument of `\(shown)`")
+        }
+        string.push(mut text, " \(atomic(x, mut w, a.value)?)")
+    }
+    Ok(take text)
+}
+
+/// Whether `e` is an `if let`, which the syntax tree holds as a match.
+fn is_condition(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        If(..) => true,
+        Match(token: t, ..) => check.token_text(m, t) == "if",
+        _ => false,
+    }
+}
+
+fn is_empty_block(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Unit(..) => true,
+        Block(stmts: ss, tail: None, ..) => ss.len == 0,
+        _ => false,
+    }
+}
+
+/// The parts of an `if` or `if let`: its Lean condition and both branches. The names it
+/// binds stay in scope for the first branch.
+fn condition_parts(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+) -> Result[(String, source.syntax.ExprId, Option[source.syntax.ExprId]), String] {
+    let m = view x.info.module
+    match source.syntax.expr(m, e) {
+        If(condition: c, yes: y, no: n, ..) => Ok((condition(x, mut w, c)?, y, n)),
+        Match(subject: s, arms: a, ..) => {
+            let first = view m.arms[check.low(a)]
+            let text = let_condition(x, mut w, s, first.pattern, first.guard)?
+            let other = m.arms[check.low(a) + 1].body
+            let no = if is_empty_block(m, other) {
+                None
+            } else {
+                Some(other)
+            }
+            Ok((take text, first.body, no))
+        },
+        _ => Error(unsupported(m, "condition", e)),
+    }
+}
+
+/// The text after `if`, where a comparison stands as a proposition.
+fn condition(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    let m = view x.info.module
+    if let Binary(op: o, left: a, right: b, ..) = source.syntax.expr(m, e) {
+        if let Some(sign) = comparison(o) {
+            let left = operand(x, mut w, a)?
+            let right = operand(x, mut w, b)?
+            return Ok("\(left) \(sign) \(right)")
+        }
+    }
+    expression(x, mut w, e)
+}
+
+fn let_condition(
+    x: Model,
+    mut w: Writer,
+    subject: source.syntax.ExprId,
+    pat: source.syntax.PatId,
+    guard: Option[source.syntax.ExprId],
+) -> Result[String, String] {
+    let value = expression(x, mut w, subject)?
+    let cases = alternatives(x, pat)?
+    let mark = list.len(w.locals)
+    enter(x, mut w, pat)
+    let mut names: List[String] = []
+    for i in mark .. list.len(w.locals) {
+        list.push(mut names, mangle(w.locals[i].0))
+    }
+    let test = match guard {
+        Some(g) => Some(expression(x, mut w, g)?),
+        None => None,
+    }
+    if list.len(cases) == 1 {
+        let Some(test) = view test else {
+            return Ok("let \(cases[0]) := \(value)")
+        }
+        return Ok(
+            "let some (\(cases[0])) := (match \(value) with | «guard.subject»@(\(cases[0])) => if \(test) then some «guard.subject» else none | _ => none)",
+        )
+    }
+    let shown = joined(cases, " | ")
+    if list.is_empty(names) {
+        let hit = match view test {
+            Some(t) => "(if \(t) then true else false)",
+            None => "true",
+        }
+        return Ok("(match \(value) with | \(shown) => \(hit) | _ => false)")
+    }
+    let held = if list.len(names) == 1 {
+        clone(names[0])
+    } else {
+        "(\(joined(names, ", ")))"
+    }
+    let hit = match view test {
+        Some(t) => "if \(t) then some \(held) else none",
+        None => "some \(held)",
+    }
+    Ok("let some \(held) := (match \(value) with | \(shown) => \(hit) | _ => none)")
+}
+
+fn if_value(x: Model, mut w: Writer, e: source.syntax.ExprId) -> Result[String, String] {
+    let mark = list.len(w.locals)
+    let (test, yes, no) = condition_parts(x, mut w, e)?
+    let Some(other) = no else {
+        return Error("an `if` value needs an else")
+    }
+    let a = expression(x, mut w, yes)?
+    list.truncate(mut w.locals, mark)
+    let b = expression(x, mut w, other)?
+    if effectful(a) || effectful(b) {
+        return Ok("(← (if \(test) then (do pure \(atom(a))) else (do pure \(atom(b)))))")
+    }
+    Ok("if \(test) then \(a) else \(b)")
+}
+
+/// A match without guards as a value. Each arm starts a line `indent` spaces in.
+fn match_value(
+    x: Model,
+    mut w: Writer,
+    e: source.syntax.ExprId,
+    indent: u64,
+) -> Result[String, String] {
+    let m = view x.info.module
+    let Match(subject: s, arms: a, ..) = source.syntax.expr(m, e) else {
+        return Error(unsupported(m, "Match", e))
+    }
+    let subject = expression(x, mut w, s)?
+    let mut rows: List[(String, String)] = []
+    let mut acts = false
+    for i in check.low(a) .. check.high(a) {
+        let arm = view m.arms[i]
+        if option.is_some(arm.guard) {
+            return Error("a guarded match as part of a value")
+        }
+        let shown = pattern(x, arm.pattern)?
+        let mark = list.len(w.locals)
+        enter(x, mut w, arm.pattern)
+        let value = expression(x, mut w, arm.body)?
+        list.truncate(mut w.locals, mark)
+        acts = acts || effectful(value)
+        list.push(mut rows, (take shown, take value))
+    }
+    let mut out = "match \(subject) with"
+    for (shown, value) in rows {
+        let body = if acts {
+            "do pure \(atom(value))"
+        } else {
+            clone(value)
+        }
+        string.push(mut out, "\n\(margin(indent))| \(shown) => \(body)")
+    }
+    Ok(take out)
+}
+
+fn margin(width: u64) -> String {
+    let mut out = string.new()
+    for _ in 0u64 .. width {
+        string.push(mut out, " ")
+    }
+    take out
+}
+
+fn pattern(x: Model, id: source.syntax.PatId) -> Result[String, String] {
+    Ok(joined(alternatives(x, id)?, " | "))
+}
+
+fn pattern_source(m: source.syntax.Module, id: source.syntax.PatId) -> String {
+    match source.syntax.pattern_of(m, id) {
+        Ctor(name: n, ..) => check.token_text(m, n),
+        Bind(name: n, ..) => check.token_text(m, n),
+        Wild(..) => "_",
+        Scalar(token: t, ..) => check.token_text(m, t),
+        ScalarRange(low: t, ..) => check.token_text(m, t),
+        Alt(..) => "|",
+        TuplePattern(..) => "(..)",
+    }
+}
+
+fn is_binding(x: Model, id: source.syntax.PatId) -> bool {
+    x.info.checked.pat_kind[int.widen(id.index)] == patterns.P_BIND
+}
+
+/// The Lean patterns that together match what `id` does.
+fn alternatives(x: Model, id: source.syntax.PatId) -> Result[List[String], String] {
+    let m = view x.info.module
+    let c = view x.info.checked
+    match source.syntax.pattern_of(m, id) {
+        Wild(..) => Ok(["_"]),
+        Bind(name: n, mutable: mutable) => {
+            let name = check.token_text(m, n)
+            if is_binding(x, id) {
+                if mutable {
+                    return Error("unsupported mutable pattern `\(name)`")
+                }
+                return Ok([mangle(name)])
+            }
+            let Some(row) = find_ctor(x, name, c.pat_ty[int.widen(id.index)]) else {
+                return Error("unsupported constructor pattern `\(name)`")
+            }
+            if row.arity != Some(0) {
+                return Error("pattern `\(name)` has the wrong arity")
+            }
+            Ok([clone(row.lean)])
+        },
+        Scalar(token: t, negative: negative) => {
+            let at: u64 = int.widen(id.index)
+            if negative {
+                return Error("unsupported pattern `-\(check.token_text(m, t))`")
+            }
+            if c.pat_ty[at] == types.BOOL {
+                return Ok([check.token_text(m, t)])
+            }
+            Ok(["\(c.pat_bits[at])"])
+        },
+        TuplePattern(items: a, ..) => {
+            let mut parts: List[List[String]] = []
+            for i in check.low(a) .. check.high(a) {
+                list.push(mut parts, alternatives(x, m.pat_fields[i].pattern)?)
+            }
+            let mut out: List[String] = []
+            for row in products(parts) {
+                list.push(mut out, "(\(joined(row, ", ")))")
+            }
+            Ok(take out)
+        },
+        Alt(items: a) => {
+            let mut out: List[String] = []
+            for i in check.low(a) .. check.high(a) {
+                for row in alternatives(x, m.pat_fields[i].pattern)? {
+                    list.push(mut out, clone(row))
+                }
+            }
+            Ok(take out)
+        },
+        Ctor(name: n, fields: a, rest: rest, ..) => {
+            let name = check.token_text(m, n)
+            let Some(row) = find_ctor(x, name, c.pat_ty[int.widen(id.index)]) else {
+                return Error("unsupported constructor pattern `\(name)`")
+            }
+            let Some(arity) = row.arity else {
+                return Error("unsupported constructor pattern `\(name)`")
+            }
+            let given: u64 = int.widen(a.len)
+            if given > arity || given < arity && !rest {
+                return Error("pattern `\(name)` has the wrong arity")
+            }
+            let mut parts: List[List[String]] = []
+            for i in check.low(a) .. check.high(a) {
+                if m.pat_fields[i].label != source.syntax.NO_TOKEN {
+                    return Error("unsupported pattern field in `\(name)`")
+                }
+                let mut held: List[String] = []
+                for p in alternatives(x, m.pat_fields[i].pattern)? {
+                    list.push(mut held, atom(p))
+                }
+                list.push(mut parts, take held)
+            }
+            for _ in given .. arity {
+                list.push(mut parts, ["_"])
+            }
+            let mut out: List[String] = []
+            for held in products(parts) {
+                if list.is_empty(held) {
+                    list.push(mut out, clone(row.lean))
+                } else {
+                    list.push(mut out, "\(row.lean) \(joined(held, " "))")
+                }
+            }
+            Ok(take out)
+        },
+        ScalarRange(..) => Error("unsupported range pattern `\(pattern_source(m, id))`"),
+    }
+}
+
+/// Every choice of one text from each part, the first part varying slowest.
+fn products(parts: List[List[String]]) -> List[List[String]] {
+    let mut rows: List[List[String]] = [[]]
+    for part in parts {
+        let mut next: List[List[String]] = []
+        for row in rows {
+            for text in part {
+                let mut longer = clone(row)
+                list.push(mut longer, clone(text))
+                list.push(mut next, take longer)
+            }
+        }
+        rows = take next
+    }
+    take rows
+}
+
+/// Brings the names a pattern binds into scope.
+fn enter(x: Model, mut w: Writer, id: source.syntax.PatId) {
+    let mut names: List[String] = []
+    pattern_names(x, id, mut names)
+    for name in names {
+        list.push(mut w.locals, (clone(name), false))
+    }
+}
+
+/// The names a pattern binds, from the first of its alternatives.
+fn pattern_names(x: Model, id: source.syntax.PatId, mut out: List[String]) {
+    let m = view x.info.module
+    match source.syntax.pattern_of(m, id) {
+        Bind(name: n, ..) if is_binding(x, id) => list.push(mut out, check.token_text(m, n)),
+        TuplePattern(items: a, ..) | Ctor(fields: a, ..) => {
+            for i in check.low(a) .. check.high(a) {
+                pattern_names(x, m.pat_fields[i].pattern, mut out)
+            }
+        },
+        Alt(items: a) => if a.len > 0 {
+            pattern_names(x, m.pat_fields[check.low(a)].pattern, mut out)
+        },
+        _ => (),
+    }
+}

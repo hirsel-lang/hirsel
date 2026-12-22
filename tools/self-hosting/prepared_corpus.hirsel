@@ -1,0 +1,443 @@
+// The checker's input for a corpus manifest: the closed list of packages and source files that a
+// command takes in place of a workspace.
+
+/// What reads a corpus. Every function of the packages it selects is checked.
+pub type CorpusUse =
+// A build of one definition. The manifest's std must be the toolchain's own.
+    Definition(String)
+    // Reports on the functions of these modules. A manifest may hold an edited std.
+    | Study(List[(String, List[String])])
+
+/// The package that a study selects. It depends on every package under study.
+const STUDY: String = "corpus_study@1"
+
+/// Added to a studied source so that each generic function under study has a checked body.
+const INSTANCES: String = "corpus_study_instances"
+
+fn corpus_packages(
+    rows: List[compiler_flags_core.CorpusPackage],
+    goal: CorpusUse,
+) -> Result[(List[source.syntax.Package], u64), String] {
+    let mut packages = check.toolchain()
+    let mut indices: Map[String, u32] = map.new()
+    map.insert(mut indices, "core@1", check.CORE_PACKAGE)
+    map.insert(mut indices, "std@1", check.STD_PACKAGE)
+    for row in rows {
+        if row.id == "core@1" || row.id == "std@1" {
+            continue
+        }
+        map.insert(mut indices, clone(row.id), int.narrow(list.len(packages)))
+        list.push(
+            mut packages,
+            source.syntax.Package(id: clone(row.id), root: root_module(row.id), aliases: []),
+        )
+    }
+    for row in rows {
+        let index = option.unwrap(option.copied(map.get(indices, row.id)))
+        for (alias, key) in row.dependencies {
+            if key == "core@1" && index != check.CORE_PACKAGE {
+                continue
+            }
+            if index <= check.STD_PACKAGE {
+                return Error("unexpected dependency of \(row.id)")
+            }
+            let Some(to) = map.get(indices, key) else {
+                return Error("missing dependency \(key)")
+            }
+            list.push(
+                mut packages[int.widen(index)].aliases,
+                source.syntax.Binding(alias: clone(alias), package: to),
+            )
+        }
+    }
+    let modules = match view goal {
+        Definition(entry) => {
+            for (id, index) in indices {
+                if index > check.STD_PACKAGE && string.starts_with(entry, "\(id)/") {
+                    return Ok((take packages, int.widen(index)))
+                }
+            }
+            return Error("entry is outside the input packages: \(entry)")
+        },
+        Study(found) => found,
+    }
+    let mut aliases: List[
+        source.syntax.Binding,
+    ] = [source.syntax.Binding(alias: "std", package: check.STD_PACKAGE)]
+    let mut held: List[String] = ["core@1", "std@1"]
+    for (prefix, _) in modules {
+        let id = package_of(prefix)
+        let Some(to) = map.get(indices, id) else {
+            return Error("\(prefix) is outside the input packages")
+        }
+        if !list.contains(held, id) {
+            list.push(
+                mut aliases,
+                source.syntax.Binding(alias: "studied_\(list.len(held))", package: to),
+            )
+            list.push(mut held, take id)
+        }
+    }
+    let head = list.len(packages)
+    list.push(mut packages, source.syntax.Package(id: STUDY, root: "", aliases: take aliases))
+    Ok((take packages, head))
+}
+
+/// The root module of the package `id`: its name without its host and version.
+fn root_module(id: String) -> String {
+    let name = match string.split_once(id, "@") {
+        Some((head, _)) => clone(head),
+        None => clone(id),
+    }
+    match string.rsplit_once(name, "/") {
+        Some((_, leaf)) => clone(leaf),
+        None => clone(name),
+    }
+}
+
+/// The package that the module `prefix` belongs to.
+fn package_of(prefix: String) -> String {
+    let b = string.as_bytes(prefix)
+    let mut at = 0u64
+    while at < list.len(b) && b[at] != b'@' {
+        at += 1
+    }
+    while at < list.len(b) && b[at] != b'/' {
+        at += 1
+    }
+    clone(string.slice(prefix, 0, at))
+}
+
+type Forward {
+    // How many type parameters the function has.
+    generics: u64,
+    // From its parameter list to its body, with every type parameter given as `u64`.
+    signature: String,
+    // The arguments that pass its own parameters on.
+    arguments: List[String],
+}
+
+fn word_byte(b: u8) -> bool {
+    b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_'
+}
+
+/// How to call the generic function `name` that `text` declares, from a function of the same
+/// signature. None when `text` declares no such function.
+fn forward(text: Bytes, name: String) -> Option[Forward] {
+    let head = "fn \(name)["
+    let mut at = bytes_at(text, string.as_bytes(head))? + string.byte_len(head)
+    let mut names: List[String] = []
+    let mut out: Bytes = []
+    let mut arguments: List[String] = []
+    let mut mode = string.new()
+    let mut depth = 1u64
+    // Whether the next word starts a type parameter, and then a parameter.
+    let mut fresh = true
+    let mut generic = true
+    let mut listing = true
+    while at < list.len(text) {
+        let b = text[at]
+        if b == b'/' && at + 1 < list.len(text) && text[at + 1] == b'/' {
+            while at < list.len(text) && text[at] != b'\n' {
+                at += 1
+            }
+            continue
+        }
+        if word_byte(b) {
+            let from = at
+            while at < list.len(text) && word_byte(text[at]) {
+                at += 1
+            }
+            let Some(word) = string.view_utf8(list.slice(text, from, at)) else {
+                return None
+            }
+            if generic {
+                if fresh {
+                    list.push(mut names, clone(word))
+                    fresh = false
+                }
+                continue
+            }
+            list.append(
+                mut out,
+                if list.contains(names, word) {
+                    b"u64"
+                } else {
+                    string.as_bytes(word)
+                },
+            )
+            if listing && depth == 1 && fresh {
+                if word == "mut" || word == "take" {
+                    mode = "\(word) "
+                } else {
+                    list.push(mut arguments, "\(mode)\(word)")
+                    mode = string.new()
+                    fresh = false
+                }
+            }
+            continue
+        }
+        if b == b'{' && depth == 0 {
+            let Ok(take signature) = string.from_utf8(take out) else {
+                return None
+            }
+            return Some(Forward(
+                generics: list.len(names),
+                signature: take signature,
+                arguments: take arguments,
+            ))
+        }
+        if b == b'(' || b == b'[' {
+            depth += 1
+            if listing && depth == 1 {
+                fresh = true
+            }
+        } else if b == b')' || b == b']' {
+            depth -= 1
+            if depth == 0 && !generic {
+                listing = false
+            }
+        } else if b == b',' && depth == 1 {
+            fresh = true
+        }
+        if !generic {
+            list.push(mut out, b)
+        } else if depth == 0 {
+            generic = false
+        }
+        at += 1
+    }
+    None
+}
+
+fn bytes_at(text: Bytes, word: Bytes) -> Option[u64] {
+    let n = list.len(word)
+    if n == 0 || n > list.len(text) {
+        return None
+    }
+    for i in 0u64 .. list.len(text) - n + 1 {
+        if text[i] == word[0] && list.slice(text, i, i + n) == word {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// Functions that each call one instance of a generic function in `names` that `text` declares,
+/// and one that a program outside the module can name.
+fn instances(text: Bytes, names: List[String], serial: u64) -> String {
+    let mut out = "\npub fn \(INSTANCES)_\(serial)() {}\n"
+    let mut row = 0u64
+    for name in names {
+        let Some(f) = forward(text, name) else {
+            continue
+        }
+        let mut types: List[String] = []
+        for _ in 0u64 .. f.generics {
+            list.push(mut types, "u64")
+        }
+        let mut given = string.new()
+        string.join(mut given, types, ", ")
+        let mut arguments = string.new()
+        string.join(mut arguments, f.arguments, ", ")
+        string.push(mut out, "\nfn \(INSTANCES)_\(serial)_\(row)\(f.signature){\n")
+        string.push(mut out, "    \(name)::[\(given)](\(arguments))\n}\n")
+        row += 1
+    }
+    take out
+}
+
+pub fn read_corpus(
+    cwd: Dir,
+    path: String,
+    goal: CorpusUse,
+) -> Result[(check.MemberInput, Bytes), String] waits {
+    let raw = compiler_flags_cli.read_any_file(cwd, path, source.hdata.limits().bytes)?
+    let rows = compiler_flags_core.corpus_packages(raw)?
+    let (take base, head) = corpus_packages(rows, goal)?
+    let mut packages = take base
+    let order = check.member_order(packages, head)?
+    let mut units: List[source.syntax.Unit] = []
+    let mut text: Bytes = []
+    let mut capture: Bytes = []
+    driver.record(mut capture, "manifest", raw)
+    let std_bytes = prepared_run.embedded_standard()
+    if !trusted_standard(std_bytes) {
+        return Error("untrusted standard library")
+    }
+    let mut fixed: Map[String, Bytes] = map.new()
+    let mut at = 0u64
+    while at < list.len(std_bytes) {
+        let Some((take name, take data, next)) = driver.captured_file(std_bytes, at) else {
+            return Error("malformed standard library")
+        }
+        map.insert(mut fixed, take name, take data)
+        at = next
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut owners: List[u64] = [0, 1]
+    list.append(mut owners, order)
+    let Some((parent, _)) = compiler_flags_core.split_parent_leaf(path) else {
+        return Error("invalid manifest path")
+    }
+    let mut serial = 0u64
+    let mut wanted = string.new()
+    for i in owners {
+        let id = if i == 0 {
+            "core@1"
+        } else if i == 1 {
+            "std@1"
+        } else {
+            clone(packages[i].id)
+        }
+        for row in rows {
+            if row.id != id {
+                continue
+            }
+            for file in row.sources {
+                let name = if parent == "." || string.starts_with(file.path, "/") {
+                    clone(file.path)
+                } else {
+                    "\(parent)/\(file.path)"
+                }
+                if map.contains(seen, name) {
+                    return Error("duplicate source \(name)")
+                }
+                map.insert(mut seen, clone(name), true)
+                let module = join_mod_slashes(file.modules)
+                let mut data = compiler_flags_cli.read_any_file(
+                    cwd,
+                    name,
+                    MAX_REQUEST_BYTES - list.len(capture),
+                )?
+                driver.record(mut capture, name, data)
+                if list.len(capture) > MAX_REQUEST_BYTES {
+                    return Error("corpus exceeds request limit")
+                }
+                let study = match view goal {
+                    Definition(_) => false,
+                    Study(modules) => {
+                        for (prefix, names) in modules {
+                            if prefix == "\(id)/\(module)" && !file.signatures {
+                                serial += 1
+                                let added = instances(data, names, serial)
+                                list.append(mut data, string.as_bytes(added))
+                                if i == 1 {
+                                    string.push(
+                                        mut wanted, "    std.\(dotted(file.modules)).\(INSTANCES)_\(serial)()\n",
+                                    )
+                                }
+                                break
+                            }
+                        }
+                        true
+                    },
+                }
+                if i == 1 {
+                    let Some(key) = view file.package_path else {
+                        return Error("missing std package_path")
+                    }
+                    let edited = match map.get(fixed, key) {
+                        Some(pinned) => pinned != data,
+                        None => return Error("unknown std source \(key)"),
+                    }
+                    if edited {
+                        if !study {
+                            return Error("std source differs from the toolchain: \(key)")
+                        }
+                        map.insert(mut fixed, clone(key), take data)
+                    }
+                    continue
+                }
+                if file.signatures {
+                    if !string.ends_with("/\(name)", "/\(module).hirsel") || list.is_empty(data) {
+                        return Error("invalid core signature source \(name)")
+                    }
+                    continue
+                }
+                for part in file.modules {
+                    if check.member_module(part)? != [clone(part)] {
+                        return Error("invalid module component")
+                    }
+                }
+                add_unit(mut units, mut text, name, i, file.modules, data)
+            }
+        }
+        if i == head {
+            break
+        }
+    }
+    let mut authority: List[Option[u32]] = []
+    if let Study(_) = view goal {
+        let entry = "fn main() {\n\(wanted)}\n"
+        add_unit(mut units, mut text, "<study>", head, ["main"], string.as_bytes(entry))
+        // A study runs nothing, so no dependency's authority is judged.
+        for _ in packages {
+            list.push(mut authority, None)
+        }
+    }
+    let mut standard: Bytes = []
+    for (name, data) in fixed {
+        driver.record(mut standard, name, data)
+    }
+    check.standard_units(standard, mut packages, mut units, mut text)?
+    let mut comptime: List[check.Comptime] = []
+    let mut loops: List[bool] = []
+    for _ in packages {
+        list.push(mut comptime, check.default_comptime())
+        list.push(mut loops, false)
+    }
+    let input = check.MemberInput(
+        net: "",
+        bindings: check.no_bindings(),
+        bounds: [],
+        launch_error: None,
+        runs: [],
+        cases: check.no_cases(),
+        text: take text,
+        units: take units,
+        packages: take packages,
+        selected: int.narrow(head),
+        frozen_std: true,
+        prof_markers: false,
+        defer_grants: false,
+        module: [],
+        function: "",
+        streams: 0,
+        dirs: [],
+        root_limit: None,
+        comptime: take comptime,
+        stated_loops: take loops,
+        authority: take authority,
+        ceilings: [],
+        foreign: [],
+    )
+    Ok((take input, take capture))
+}
+
+fn dotted(parts: List[String]) -> String {
+    let mut out = string.new()
+    string.join(mut out, parts, ".")
+    take out
+}
+
+fn add_unit(
+    mut units: List[source.syntax.Unit],
+    mut text: Bytes,
+    name: String,
+    package: u64,
+    module: List[String],
+    data: Bytes,
+) {
+    list.push(
+        mut units,
+        source.syntax.Unit(
+            name: clone(name),
+            package: int.narrow(package),
+            module: clone(module),
+            start: list.len(text),
+            len: list.len(data),
+        ),
+    )
+    list.append(mut text, data)
+}
