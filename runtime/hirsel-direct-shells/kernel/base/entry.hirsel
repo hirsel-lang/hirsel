@@ -17,7 +17,8 @@ pub fn hirsel_core_stack_reserve(n: u64) noalloc {
 // OsConfig byte 40 bit 61 is reach metadata, immediately below the
 // counted and observation extensions. Byte 280 remains the explicit
 // width or zero. The foreign table at 288/296 has one byte per interface
-// in reach: Any (0), Own (1), Initial (2). Both pinned kinds cost a lane.
+// in reach: Any (0), Own (1), Initial (2). Both pinned kinds cost a lane,
+// which starts before the pool.
 type AffinityQuery {
     query: fn(i32, u64, u64) -> i32
 }
@@ -80,6 +81,30 @@ fn worker_refusal(config: u64, width: u64, reason: u64) noalloc {
 }
 
 @private_kernel
+fn prepare_lanes(ctx: u64, config: u64, os: u64) -> bool noalloc {
+    let mut valid = true
+    if os != 0 && (rt.load64(os + 40) & (1 << 12)) != 0 {
+        let modes = rt.load64(os + 288)
+        let n = rt.load64(os + 296)
+        valid = n <= 65536 && (n == 0 || (modes != 0 && modes + n >= modes))
+        let mut initial = 0
+        let mut i = 0
+        while valid && i < n {
+            let mode = rt.load8(modes + i)
+            if mode == 2 {
+                initial = initial + 1
+            }
+            valid = mode <= 2 && initial <= 1
+            i = i + 1
+        }
+        if valid && n != 0 {
+            valid = foreign_started(config, start_lanes(ctx, modes, n))
+        }
+    }
+    valid
+}
+
+@private_kernel
 fn prepare_workers(ctx: u64, config: u64, os: u64, width: u64) -> bool noalloc {
     let marked = os != 0 && (rt.load64(os + 40) & (1 << 61)) != 0
     let mut valid = true
@@ -87,21 +112,7 @@ fn prepare_workers(ctx: u64, config: u64, os: u64, width: u64) -> bool noalloc {
         let mut count = width
         if width == 0 {
             let cpus = allowed_cpus()
-            let mut lanes = 0
-            if (rt.load64(os + 40) & (1 << 12)) != 0 {
-                let modes = rt.load64(os + 288)
-                let n = rt.load64(os + 296)
-                valid = n <= 65536 && (n == 0 || (modes != 0 && modes + n >= modes))
-                let mut i = 0
-                while valid && i < n {
-                    let mode = rt.load8(modes + i)
-                    valid = mode <= 2
-                    if mode != 0 {
-                        lanes = lanes + 1
-                    }
-                    i = i + 1
-                }
-            }
+            let lanes = rt.load64(foreign_pool(ctx) + rt.offset_of(ForeignPool, pinned))
             if cpus == 0 {
                 worker_refusal(config, 0, 0)
                 valid = false
@@ -123,13 +134,43 @@ fn prepare_workers(ctx: u64, config: u64, os: u64, width: u64) -> bool noalloc {
     valid
 }
 
-// In pool runs the initial thread only waits. The root has a dispatcher
+struct RootRun { ctx: u64, stack: u64, done: u64, signal: u64 }
+
+@private_kernel
+fn root_main(run: u64) -> u64 noalloc {
+    let r = rt.borrow(RootRun, run)
+    rt.tls_set(r.ctx)
+    rt.switch_stack(r.ctx + 392, r.stack)
+    rt.atomic_store64(run + rt.offset_of(RootRun, done), 1, Release)
+    notify_parked(r.signal)
+    0
+}
+
+// Without a pool the root runs on the initial thread, unless a pinned
+// interface claims it. In pool runs the initial thread only waits and
+// serves that interface. The root has a dispatcher
 // record on this stack, but uses its original entry charge and guard.
 @private_kernel
 fn dispatch_root(ctx: u64, sp: u64, task: u64) noalloc {
     let pool = rt.load64(ctx + 248)
-    if pool == 0 {
+    let initial = rt.load64(foreign_pool(ctx) + rt.offset_of(ForeignPool, initial))
+    if pool == 0 && initial == 0 {
         rt.switch_stack(ctx + 392, sp)
+    } else if pool == 0 {
+        let run = rt.stack_alloc(bytes[RootRun], 8)
+        let mut r = rt.borrow_mut(RootRun, run)
+        r.ctx = ctx
+        r.stack = sp
+        r.done = 0
+        r.signal = rt.load64(initial + rt.offset_of(ForeignQueue, signal))
+        let thread = rt.stack_alloc(8, 8)
+        if c.pthread_create(thread, 0, root_main, run) != 0i32 {
+            stop(102)
+        }
+        serve_initial(ctx, r.signal, run + rt.offset_of(RootRun, done))
+        if c.pthread_join(rt.load64(thread), 0) != 0i32 {
+            stop(102)
+        }
     } else {
         rt.zero(task, 224)
         rt.store64(task, sp)
@@ -139,13 +180,11 @@ fn dispatch_root(ctx: u64, sp: u64, task: u64) noalloc {
         rt.store64(ctx + 232, task)
         rt.store64(ctx + 240, task + 128)
         enqueue(task + 128, task)
-        publish_unit(pool, 0, task)
-        let signal = pool + 8
-        let mut ticket = rt.atomic_load32(signal, Acquire)
-        while rt.atomic_load64(task + 40, Acquire) == 0 {
-            park_dispatcher(signal, ticket, 0xffffffffffffffff)
-            ticket = rt.atomic_load32(signal, Acquire)
+        if initial != 0 {
+            rt.store64(initial + rt.offset_of(ForeignQueue, signal), pool + 8)
         }
+        publish_unit(pool, 0, task)
+        serve_initial(ctx, pool + 8, task + 40)
         rt.store64(ctx + 240, 0)
         rt.store64(ctx + 232, 0)
     }
@@ -247,8 +286,9 @@ fn run_entry(
         status = 103u8
     } else if started.ptr != 0
         && (
-            !prepare_workers(ctx, config, os, workers)
-                || (os != 0 && !prepare_foreign(ctx, config))
+            (os != 0 && !prepare_foreign(ctx, config))
+                || !prepare_lanes(ctx, config, os)
+                || !prepare_workers(ctx, config, os, workers)
         ) {
         status = 103u8
     } else if started.ptr != 0 {

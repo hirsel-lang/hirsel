@@ -67,7 +67,7 @@ static Word work(Word *args) {
 }
 
 static uint8_t call(Word ctx, Word *result, Word *input) {
-    Word descriptor[5] = {(Word)work, [4]=1UL << 8};
+    Word descriptor[6] = {(Word)work, [4]=1UL << 8};
     Word args[4] = {*input, 0, handle, 0};
     Word params[4] = {0, 0, (Word)kind, 0};
     if (*input == 5) {
@@ -107,7 +107,7 @@ static Word release(Word *args) {
 static uint8_t exercise(Word ctx, Word config, Word out) {
     (void)config;
     (void)out;
-    Word owner[5] = {(Word)make, [3]=(Word)kind}, arg[] = {(Word)&objects[0], 0};
+    Word owner[6] = {(Word)make, [3]=(Word)kind}, arg[] = {(Word)&objects[0], 0};
     assert(!hirsel_core_foreign_call(ctx, owner, arg, &handle, 70) && handle == 1 && !created);
     Value word = {8,8,8,0};
     Word tasks[10];
@@ -187,7 +187,7 @@ static Word awake_kind[] = {(Word)freed, 1};
 
 static uint8_t sleeper(Word ctx, Word *result, Word *input) {
     Word params[2] = {(Word)awake_kind, 0}, args[2] = {*input, 0};
-    Word descriptor[5] = {(Word)nap, (Word)params, 1, 0, 1UL << 8};
+    Word descriptor[6] = {(Word)nap, (Word)params, 1, 0, 1UL << 8};
     uint8_t status = hirsel_core_foreign_call(ctx, descriptor, args, result, 73);
     uint64_t late = nanos(CLOCK_MONOTONIC) - ended;
     assert(!status && *result == 42 && late < 50000000);
@@ -198,7 +198,7 @@ static uint8_t sleeper(Word ctx, Word *result, Word *input) {
 // The sleeper's C call is running, so its cancellation stays pending and
 // the release waits for its handle. Neither wait may keep a thread busy.
 static uint8_t releaser(Word ctx, Word *result, Word *input) {
-    Word waiting[5] = {(Word)await_nap, [4]=1UL << 8};
+    Word waiting[6] = {(Word)await_nap, [4]=1UL << 8};
     assert(!hirsel_core_foreign_call(ctx, waiting, NULL, result, 74));
     assert(!awake);
     hirsel_core_cancel(ctx, *input);
@@ -207,7 +207,7 @@ static uint8_t releaser(Word ctx, Word *result, Word *input) {
         hirsel_core_foreign_cleanup(ctx, (Word)&handle, (Word)paths, 2);
     } else {
         Word params[2] = {(Word)awake_kind, 0}, args[2] = {handle, 0};
-        Word descriptor[5] = {(Word)freed, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
+        Word descriptor[6] = {(Word)freed, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
         assert(!hirsel_core_foreign_call(ctx, descriptor, args, result, 75));
     }
     assert(awake && released == 1);
@@ -217,7 +217,7 @@ static uint8_t releaser(Word ctx, Word *result, Word *input) {
 static Word next(Word *args) { return args[0] + 1; }
 
 static uint8_t repeated(Word ctx, Word *result, Word *input) {
-    Word descriptor[5] = {(Word)next, [4]=1UL << 8};
+    Word descriptor[6] = {(Word)next, [4]=1UL << 8};
     uint8_t status = 0;
     for (Word i = 0; !status && i < *input; ++i) {
         Word args[2] = {i, 0};
@@ -230,7 +230,7 @@ static uint8_t repeated(Word ctx, Word *result, Word *input) {
 static uint8_t parked(Word ctx, Word config, Word out) {
     (void)config;
     (void)out;
-    Word owner[5] = {(Word)make, [3]=(Word)awake_kind}, arg[] = {(Word)&objects[0], 0};
+    Word owner[6] = {(Word)make, [3]=(Word)awake_kind}, arg[] = {(Word)&objects[0], 0};
     assert(!hirsel_core_foreign_call(ctx, owner, arg, &handle, 70));
     Word result;
     uint64_t cpu = nanos(CLOCK_PROCESS_CPUTIME_ID);
@@ -292,7 +292,7 @@ static uint8_t configured(Word ctx, Word config, Word out) {
     (void)config, (void)out;
     // The configured pool starts before main.
     assert(created == 1);
-    Word descriptor[5] = {(Word)stack_size, [4]=1UL << 8}, args[1] = {0}, size;
+    Word descriptor[6] = {(Word)stack_size, [4]=1UL << 8}, args[1] = {0}, size;
     assert(!hirsel_core_foreign_call(ctx, descriptor, args, &size, 73));
     assert(size > (4 << 20) - 65536 && size < (4 << 20) + 65536);
     ++entered;

@@ -2,11 +2,13 @@
 #include "gate.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/syscall.h>
@@ -63,6 +65,25 @@ int32_t hfg_shared_open(void) {
 
 uint64_t hfg_shared_ping(void) {
     return 35;
+}
+
+static int64_t own_directory(uint32_t before, int d_fd, uint32_t d_flags, uint64_t after) {
+    struct stat entry;
+    int descriptor = fcntl(d_fd, F_GETFD);
+    int status = fcntl(d_fd, F_GETFL);
+    if (descriptor < 0 || status < 0 || fstat(d_fd, &entry) != 0) return -1;
+    if (!(descriptor & FD_CLOEXEC) || (status & O_ACCMODE) != O_RDONLY) return -2;
+    if (!S_ISDIR(entry.st_mode) || fsync(d_fd) != 0) return -3;
+    if (close(d_fd) != 0) return -4;
+    return (int64_t)before * 100 + d_flags * 10 + (int64_t)after;
+}
+
+int64_t hfg_directory(uint32_t before, int d_fd, uint32_t d_flags, uint64_t after) {
+    return own_directory(before, d_fd, d_flags, after);
+}
+
+int64_t hfg_directory_w(uint32_t before, int d_fd, uint32_t d_flags, uint64_t after) {
+    return own_directory(before, d_fd, d_flags, after);
 }
 
 static void *fault(void *unused) {

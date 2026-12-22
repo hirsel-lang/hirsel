@@ -504,6 +504,7 @@ other type or mode is refused here, at the parameter or the result.
 | `mut b: List[T]`, `T` a type of the first two rows | `C *b_ptr, uint64_t b_len` | an **exclusive loan** |
 | `p: foreign.Ptr[K]` | `void *p` | a handle of kind `K` in use for the call (FFI-6) |
 | `take p: foreign.Ptr[K]` | `void *p` | a **release** of the handle (FFI-6) |
+| `d: Dir`, in a `Native` module | `int d_fd, uint32_t d_flags` | a directory descriptor the callee owns |
 | result `Option[foreign.Ptr[K]]` | `void *` | `NULL` is `None`, and any other pointer is a new handle of kind `K` (FFI-6) |
 
 A loan parameter becomes two C parameters in place, the pointer first. `Bytes` is `List[u8]`,
@@ -513,6 +514,12 @@ so `b: Bytes` is `const uint8_t *b_ptr, uint64_t b_len` and `mut s: List[f32]` i
 `string.as_bytes`, and passes that view's range. `bool`, `char`, `String`, a list of any
 other element type, records, variants, callables, other capabilities, `View` results, `bytes`
 parameters, a `foreign.Ptr` result without `Option`, and a `mut` handle are all refused.
+For a `Dir`, the run opens the descriptor at the call's issue, with
+`O_RDONLY | O_DIRECTORY | O_CLOEXEC`. The callee owns it from then on and closes it exactly
+once. Bit 0 of `d_flags` is set when the `Dir` permits writing, and the other bits are zero.
+When the descriptor cannot be made, `d_fd` is -1 and the callee returns its own error. A `Dir`
+from `provide.dir` or a model world has no descriptor, so the call fails in FFI-6's preflight
+with `Fail("foreign call needs a host Dir")`.
 A function with a `take` parameter is a **release** of its kind. It has exactly the
 `Foreign` parameter and that one `take` parameter, and its result is `()` or a scalar, so the
 run can call it itself (FFI-6). A release that also has a handle result, a second `take` or

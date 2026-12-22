@@ -111,7 +111,8 @@ int32_t ENTRY(pump)(void) {
 }
 #else
 int32_t ENTRY(pump)(void) {
-    abort();
+    record_entry();
+    return on_initial_thread();
 }
 #endif
 #endif

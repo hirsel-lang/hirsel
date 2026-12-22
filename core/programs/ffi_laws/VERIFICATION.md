@@ -51,9 +51,9 @@ The [FFI refusal cases](../../front/cases/ffi/) run with a foreign manifest. The
 
 ## Pinned interfaces (FFI-7)
 
-The `lanes` fixture builds its three archives from the checked headers and pins
-the bytes before linking. Its manifest assigns one worker. Run
-`python3 core/programs/ffi_laws/lanes/verify.py --help` for the required tool paths.
+The `lanes` package pins three archives, which `build.sh` makes from the checked headers, and
+assigns one worker. `hirsel test . --all --test-timeout 60 --test-outputs DIR` with the
+manifest's grants runs its cases and writes the stderr each oracle reads.
 
 | law | oracle |
 |---|---|
@@ -62,8 +62,9 @@ the bytes before linking. Its manifest assigns one worker. Run
 | Lanes are outside the shared pool | Four Any calls hold all four default helpers in pipe reads. Initial still answers. After the four calls return, a pipe read holds Initial while a waits call on Any returns 35. |
 | Queue order and cancellation on a lane | The Initial lane holds a pipe read while three callers offer 1, 2 and 3 in sequence and a fourth offers an existing handle. The fourth is cancelled while the hold is still active, and C aborts if its use enters. After the pipe opens, the three completions report 1, 12 and 123, in that order. Run-end stderr reports release 3 for the cancelled use's handle. |
 | A fault on an archive-owned thread is the host's | A native helper starts a pthread that takes a hardware fault. The executable terminates by SIGSEGV and writes no Hirsel run-stop line. |
-| A pump that turns the run loop sees its own callback on the lane (macOS) | C signals a CoreFoundation source, pumps the current loop, and returns the `pthread_main_np()` value observed by the source callback. The result is 1. |
+| A pump that turns the run loop sees its own callback on the lane | C signals a CoreFoundation source, pumps the current loop, and returns the `pthread_main_np()` value observed by the source callback. Linux has no such loop, and C returns whether the call entered on the initial thread. The result is 1. |
 | An Initial test has the initial thread | A single `hirsel test` request executes the thread identity case and a second case, and the initial-thread and release assertions still hold. |
+| The callee owns a `Dir` descriptor (FFI-5) | C receives the descriptor and flags between two scalars, on the host stack and on a helper. It checks a read-only, close-on-exec directory that can be synced, closes it, and returns the three values as decimal digits, with 1 for a writable `Dir` and 0 for a read-only one. A `Dir` from `provide.dir` fails with `foreign call needs a host Dir`. |
 
 The cost gate times 10,000 sequential empty Initial calls on a release build.
 Only the call sits between the two monotonic clock reads. Drop the first 1,000

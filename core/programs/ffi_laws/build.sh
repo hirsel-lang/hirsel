@@ -34,3 +34,16 @@ fi
     -I "$stage" -c laws.c -o "$stage/laws.o"
 "$llvm/bin/llvm-ar" rcs "$stage/libffi_laws.a" "$stage/laws.o"
 cp "$stage/libffi_laws.a" libffi_laws.a
+for lane in gate own initial; do
+    case $lane in
+    gate) source=gate header=gate prefix=hfg_ initial=0 ;;
+    own) source=lane header=lane prefix=hfo_ initial=0 ;;
+    initial) source=lane header=lane prefix=hfi_ initial=1 ;;
+    esac
+    "$compiler" inspect lanes --foreign-header "hirsel.ai/ffi_lanes@1/$lane" "$@" > "$stage/$header.h"
+    "$llvm/bin/clang" --target=x86_64-unknown-linux-gnu -std=c11 -O2 -fPIC -fno-ident \
+        -DPREFIX="$prefix" -DINITIAL="$initial" -I "$stage" -c "lanes/$source.c" -o "$stage/$lane.o"
+    rm -f "$stage/lib$lane.a"
+    "$llvm/bin/llvm-ar" rcs "$stage/lib$lane.a" "$stage/$lane.o"
+    cp "$stage/lib$lane.a" "lanes/lib$lane.a"
+done
