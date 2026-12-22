@@ -1,0 +1,331 @@
+// The compile trace. One 256 MiB mapping holds a header, 64 thread slots of 1024 bytes at
+// 4096 and a log of records at 69632. Work shorter than 10 ms is recorded only when it
+// crosses a multiple of 10 ms from the start, and all ones is an unknown count. Header words:
+//   0 log bytes used, 8 log capacity, 16 records dropped, 24 trace start,
+//   32 process counter descriptor plus one, 40 whether threads record their work.
+// Slot words: 0 thread id, 8 counter descriptor plus one, then the open function at 16
+// and its open pass at 48, each as start (0 when closed), instructions, live bytes and
+// label length. The labels are at 128 and 640.
+// Record words: 0 size, 8 kind, 16 thread, 24 start, 32 end, 40 instructions, 48 heap
+// bytes, 56 name length, 64 function length, then both texts padded to 8 bytes. Kinds:
+// 1 the process's counters at one instant, 2 a function, 3 a pass, 4 a limit reached.
+// HIRSEL_TRACE__01
+const trace_request: Inline[u64, 2] = [0x545f4c4553524948, 0x31305f5f45434152]
+
+const trace_table: u64 = 0
+
+// User-space instructions of this thread, or of this process and every thread it
+// starts. Answers the descriptor plus one, or 0 where the kernel refuses.
+@private_kernel
+fn count_open(threads: bool) -> u64 noalloc {
+    let attr = rt.stack_alloc(96, 8)
+    rt.zero(attr, 96)
+    rt.store32(attr + 4, 96)
+    rt.store64(attr + 8, 1)
+    rt.store64(attr + 32, 3)
+    rt.store64(
+        attr + 40,
+        if threads {
+            0x800000062
+        } else {
+            0x60
+        },
+    )
+    let fd = rt.syscall(298, attr, 0, 0 - 1, 0 - 1, 8)
+    if failed(fd) {
+        0
+    } else {
+        fd + 1
+    }
+}
+
+// A count the kernel took for only part of the time is not a measurement.
+@private_kernel
+fn count_read(slot: u64) -> u64 noalloc {
+    let row = rt.stack_alloc(24, 8)
+    if slot == 0
+        || rt.syscall(0, slot - 1, row, 24) != 24
+        || rt.load64(row + 8) != rt.load64(row + 16) {
+        0xffffffffffffffff
+    } else {
+        rt.load64(row)
+    }
+}
+
+// Bytes the current thread's compiled heap holds, offset by its limit.
+@private_kernel
+fn live_bytes() -> u64 noalloc {
+    let base = 0x3ff000
+    let mut page = base
+    let me = c.pthread_self()
+    if rt.load64(base + 2312) != 0 && rt.load64(base + 2320) != me {
+        let mut i = 0
+        while i < rt.load64(base + 2344) && page == base {
+            if rt.load64(base + 2368 + 8 * i) == me {
+                page = rt.load64(base + 2624 + 8 * i)
+            }
+            i = i + 1
+        }
+    }
+    rt.load64(page + 24)
+}
+
+@private_kernel
+fn trace_put(
+    t: u64,
+    kind: u64,
+    thread: u64,
+    start: u64,
+    end: u64,
+    instructions: u64,
+    heap: u64,
+    name: u64,
+    n: u64,
+    unit: u64,
+    m: u64,
+) noalloc {
+    let size = 72 + ((n + m + 7) & (0 - 8))
+    let limit = rt.load64(t + 8)
+    let mut at = rt.atomic_load64(t, Acquire)
+    let mut won = false
+    while !won && at + size <= limit {
+        let seen = rt.atomic_cas64(t, at, at + size, AcqRel)
+        won = seen == at
+        at = seen
+    }
+    if won {
+        let r = t + 69632 + at
+        rt.store64(r, size)
+        rt.store64(r + 8, kind)
+        rt.store64(r + 16, thread)
+        rt.store64(r + 24, start)
+        rt.store64(r + 32, end)
+        rt.store64(r + 40, instructions)
+        rt.store64(r + 48, heap)
+        rt.store64(r + 56, n)
+        rt.store64(r + 64, m)
+        rt.copy(r + 72, name, n)
+        rt.copy(r + 72 + n, unit, m)
+    } else {
+        let mut lost = rt.atomic_load64(t + 16, Acquire)
+        let mut counted = false
+        while !counted {
+            let seen = rt.atomic_cas64(t + 16, lost, lost + 1, AcqRel)
+            counted = seen == lost
+            lost = seen
+        }
+    }
+}
+
+// Closes the work open at `w`: a function at 16 or its pass at 48.
+@private_kernel
+fn trace_close(t: u64, s: u64, w: u64, now: u64, count: u64, heap: u64) noalloc {
+    let start = rt.load64(s + w)
+    if start != 0 {
+        rt.store64(s + w, 0)
+        let began = rt.load64(t + 24)
+        if quotient(start - began, 10000000) != quotient(now - began, 10000000) {
+            let from = rt.load64(s + w + 8)
+            let instructions = if from == 0xffffffffffffffff || count == 0xffffffffffffffff {
+                0xffffffffffffffff
+            } else {
+                count - from
+            }
+            let n = rt.load64(s + w + 24)
+            let live = heap - rt.load64(s + w + 16)
+            if w == 16 {
+                trace_put(t, 2, rt.load64(s), start, now, instructions, live, s + 128, n, 0, 0)
+            } else {
+                trace_put(
+                    t,
+                    3,
+                    rt.load64(s),
+                    start,
+                    now,
+                    instructions,
+                    live,
+                    s + 640,
+                    n,
+                    s + 128,
+                    rt.load64(s + 40),
+                )
+            }
+        }
+    }
+}
+
+@private_kernel
+fn trace_open(
+    s: u64,
+    w: u64,
+    label: u64,
+    text: u64,
+    n: u64,
+    now: u64,
+    count: u64,
+    heap: u64,
+) noalloc {
+    let kept = if n > 384 {
+        384
+    } else {
+        n
+    }
+    rt.copy(s + label, text, kept)
+    rt.store64(s + w, now)
+    rt.store64(s + w + 8, count)
+    rt.store64(s + w + 16, heap)
+    rt.store64(s + w + 24, kept)
+}
+
+// This thread's slot, taking a free one or that of a thread that has ended.
+@private_kernel
+fn trace_slot(t: u64, thread: u64) -> u64 noalloc {
+    let first = t + 4096
+    let end = t + 69632
+    let mut p = first
+    while p < end && rt.atomic_load64(p, Acquire) != thread {
+        p = p + 1024
+    }
+    if p == end {
+        let process = rt.syscall(39)
+        let mut won = false
+        p = first
+        while p < end && !won {
+            let owner = rt.atomic_load64(p, Acquire)
+            if owner == 0 || rt.syscall(234, process, owner, 0) == 0 - 3 {
+                won = rt.atomic_cas64(p, owner, thread, AcqRel) == owner
+            }
+            if !won {
+                p = p + 1024
+            }
+        }
+        if won {
+            if rt.load64(p + 8) != 0 {
+                let closed = rt.syscall(3, rt.load64(p + 8) - 1)
+            }
+            rt.store64(p + 8, count_open(false))
+            rt.store64(p + 16, 0)
+            rt.store64(p + 40, 0)
+            rt.store64(p + 48, 0)
+        }
+    }
+    if p == end {
+        0
+    } else {
+        p
+    }
+}
+
+// Compiler notes, with operation 4 for a limit a function reached and 5 for an instant
+// between two phases.
+@private_kernel
+fn trace_note(op: u64, text: u64, n: u64) noalloc {
+    let t = rt.load64(rt.global(trace_table))
+    if t != 0 {
+        let clock = hirsel_core_sample_time()
+        let now = clock.value
+        let thread = rt.syscall(186)
+        if op == 5 {
+            trace_put(
+                t,
+                1,
+                thread,
+                now,
+                now,
+                count_read(rt.load64(t + 32)),
+                live_bytes(),
+                text,
+                0,
+                0,
+                0,
+            )
+        } else if rt.load64(t + 40) != 0 {
+            let s = trace_slot(t, thread)
+            if s != 0 {
+                let count = count_read(rt.load64(s + 8))
+                let heap = live_bytes()
+                if op == 4 {
+                    let m = if rt.load64(s + 16) == 0 {
+                        0
+                    } else {
+                        rt.load64(s + 40)
+                    }
+                    let kept = if n > 384 {
+                        384
+                    } else {
+                        n
+                    }
+                    trace_put(t, 4, thread, now, now, 0xffffffffffffffff, 0, text, kept, s + 128, m)
+                } else {
+                    trace_close(t, s, 48, now, count, heap)
+                    if op != 2 {
+                        trace_close(t, s, 16, now, count, heap)
+                    }
+                    if op == 1 {
+                        trace_open(s, 16, 128, text, n, now, count, heap)
+                    }
+                    if op == 2 {
+                        trace_open(s, 48, 640, text, n, now, count, heap)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Request words after the key: operation, value and a third word, then log bytes.
+// Operation 1 starts the trace, recording each thread's work when value is not 0.
+// Operation 2 copies the log from byte `value`. It answers the log's size in the value
+// word and the dropped records in the third. A served request clears its operation word.
+@private_kernel
+fn trace_packet(data: u64, size: u64) -> u64 noalloc {
+    let op = rt.load64(data + 16)
+    let value = rt.load64(data + 24)
+    let t = rt.load64(rt.global(trace_table))
+    let clock = hirsel_core_sample_time()
+    if rt.linux_arm64() == 1 {
+        0 - 38
+    } else if clock.fault != 0 {
+        0 - 5
+    } else if op == 1 {
+        // A later compile in this process starts the log again.
+        let fresh = if t != 0 {
+            t
+        } else {
+            rt.syscall(9, 0, 268435456, 3, 0x4022, 0 - 1, 0)
+        }
+        if failed(fresh) {
+            fresh
+        } else {
+            if t == 0 {
+                rt.store64(fresh + 32, count_open(true))
+            }
+            rt.store64(fresh, 0)
+            rt.store64(fresh + 8, 268435456 - 69632)
+            rt.store64(fresh + 16, 0)
+            rt.store64(fresh + 24, clock.value)
+            rt.store64(fresh + 40, value)
+            rt.store64(rt.global(trace_table), fresh)
+            rt.store64(data + 16, 0)
+            trace_note(5, 0, 0)
+            size
+        }
+    } else if op != 2 || t == 0 || value > rt.load64(t) {
+        0 - 22
+    } else {
+        let left = rt.load64(t) - value
+        rt.copy(
+            data + 40,
+            t + 69632 + value,
+            if left < size - 40 {
+                left
+            } else {
+                size - 40
+            },
+        )
+        rt.store64(data + 24, rt.load64(t))
+        rt.store64(data + 32, rt.load64(t + 16))
+        rt.store64(data + 16, 0)
+        size
+    }
+}

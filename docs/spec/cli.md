@@ -1437,6 +1437,38 @@ A comment changes no function's code, so a build after one has `compiled` 0. The
 is a comment that moves an `assert` or another check to a new line. The function that prints
 that line number is compiled again.
 
+`hirsel build --self-profile` reports everything `--report-phases` does, and the cost of
+each phase as `profile NAME instructions_u=N heap_bytes=N` lines and `result.profile`, an
+array of `{"name", "instructions_u", "heap_bytes"}`. `instructions_u` counts the user-space
+instructions of all the compiler's threads. It is null in JSON and left out of the line where
+the host does not allow the count. `heap_bytes` is the change in the bytes the compiler's
+main thread holds, so it can be negative, and leaves out what its workers hold.
+
+`hirsel build --generate-trace FILE` writes the compile as Trace Event JSON, which Perfetto
+and `chrome://tracing` open. Times are microseconds from the start of the trace. `pid` is the
+compiler's process, and `tid` the thread that did the work. The categories are:
+
+| `cat` | Event |
+| --- | --- |
+| `phase` | A phase of the build, on the main thread. |
+| `unit` | A function one thread checked, lowered or compiled. |
+| `pass` | A pass over that function, which `args.unit` names. |
+| `limit` | An instant event. The function in `args.unit` reached the limit the event names. It is empty for a constant evaluated outside any function. |
+
+`args.instructions_u` and `args.bytes` of the first three are the instructions the work took
+and the change in the bytes its thread holds. A `unit` or `pass` is written only when it
+crosses a multiple of 10 ms from the start, so short work appears as a sample. The limits
+are `const.steps`, `const.activations`, `const.bytes`, `const.memory` and `const.depth`
+for a constant's evaluation, `rewrite.exploration` for the search of a rewrite and
+`attribution.budget` for a frame report. `otherData.dropped` counts the events
+the trace had no room for. A refused build writes the trace too, without its phases. Both flags need a Linux
+x86-64 host, and a build elsewhere is refused.
+
+`hirsel build --randomize SEED` checks and lowers functions in an order drawn from a
+positive integer. The order cannot change the executable or the refusal a build reports,
+and this flag lets a test look for a compiler that breaks that. A build that restores its
+executable has nothing to order, so give each seed an empty cache.
+
 With `--json`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
 array of `{"function", "frame_bytes", ...}`. For Linux targets each entry also has `names`,

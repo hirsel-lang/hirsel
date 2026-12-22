@@ -8,6 +8,8 @@ pub const PAR_ERR: u64 = 0x8000000000000000u64
 
 pub const PARALLEL_MAX_WORKERS: u64 = 16
 
+const PARALLEL_MIN_JOBS: u64 = 16
+
 fn parallel_borrow_ptr[T](x: T) -> T {
     ir.dup(x)
 }
@@ -76,6 +78,58 @@ pub fn clock_ns() -> u64 {
     clock_hook()
 }
 
+/// The clock where one phase ends and the next begins.
+pub fn boundary() -> u64 {
+    worklog.mark()
+    clock_hook()
+}
+
+fn mixed(x: u64) -> u64 {
+    let a = int.wrapping_mul(x ^ (x >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+fn drawn(seed: u64, k: u64) -> u64 {
+    mixed(int.wrapping_add(seed, int.wrapping_mul(k + 1, 0x9e3779b97f4a7c15u64)))
+}
+
+/// The order a seeded build visits `n` jobs in. Empty for source order.
+pub fn visits(n: u64, seed: Option[u64]) -> List[u64] {
+    let mut order: List[u64] = ir.empty_list()
+    let Some(s) = seed else {
+        return take order
+    }
+    for i in 0u64 .. n {
+        ir.push(mut order, i)
+    }
+    let mut left = n
+    while left > 1 {
+        left -= 1
+        let j = drawn(s, left) % (left + 1)
+        let held = order[left]
+        order[left] = order[j]
+        order[j] = held
+    }
+    take order
+}
+
+pub fn visit(order: List[u64], k: u64) -> u64 {
+    if list.is_empty(order) {
+        k
+    } else {
+        order[k]
+    }
+}
+
+/// How far a seeded build rotates the workers that take the blocks of `round`.
+pub fn turn(round: u64, workers: u64, seed: Option[u64]) -> u64 {
+    match seed {
+        Some(s) => drawn(s, round) % workers,
+        None => 0,
+    }
+}
+
 pub fn par_width(count: u64, limit: Option[u64]) -> u64 {
     let mut workers = par_cpus()
     if workers > PARALLEL_MAX_WORKERS {
@@ -89,4 +143,76 @@ pub fn par_width(count: u64, limit: Option[u64]) -> u64 {
     } else {
         workers
     }
+}
+
+pkg fn worker_count(jobs: u64) -> u64 {
+    if jobs < PARALLEL_MIN_JOBS {
+        return 1
+    }
+    let w = par_width(jobs / 4, None)
+    if w < 2 {
+        1
+    } else {
+        w
+    }
+}
+
+// One slot per link position. Ready members never participate in scheduling.
+type MemberSlot = ReadyMember(member.Member) | CompileMember(u32, ir.Body)
+
+fn assign_owners(slots: List[MemberSlot], workers: u64) -> List[u64] {
+    let mut costs: List[u64] = list.with_capacity(list.len(slots))
+    for slot in slots {
+        ir.push(
+            mut costs,
+            match view slot {
+                ReadyMember(_) => 0u64,
+                CompileMember(_, body) => list.len(body.insts) + 1,
+            },
+        )
+    }
+    balance(costs, workers)
+}
+
+// Long straight-line bodies can have very few locals. Both size estimates
+// are available before lowering, without traversing any expression trees.
+pkg fn lowering_cost(m: source.syntax.Module, c: check.Checked, i: u64) -> u64 {
+    let mut cost = 8u64
+    if i + 1 < list.len(c.local_base) && c.local_base[i + 1] > c.local_base[i] {
+        cost += 4 * int.widen(c.local_base[i + 1] - c.local_base[i])
+    }
+    if i < list.len(m.functions) {
+        let f = m.functions[i]
+        if !check.signature_only(f) && !f.codec_value {
+            let size: u64 = int.widen(source.syntax.expr_span(m, f.body).len)
+            cost += size / 16
+        }
+    }
+    cost
+}
+
+pkg fn balance(costs: List[u64], workers: u64) -> List[u64] {
+    let n = list.len(costs)
+    let mut load: List[u64] = ir.empty_list()
+    ir.fill(mut load, workers, 0u64)
+    let mut owner: List[u64] = ir.empty_list()
+    ir.fill(mut owner, n, workers)
+    let mut rank: List[(u64, u64)] = list.with_capacity(n)
+    for q in 0u64 .. n {
+        if costs[q] != 0 {
+            ir.push(mut rank, (int.U64_MAX - costs[q], q))
+        }
+    }
+    list.sort_ordered(mut rank)
+    for (_, q) in rank {
+        let mut best = 0u64
+        for w in 1u64 .. workers {
+            if load[w] < load[best] {
+                best = w
+            }
+        }
+        owner[q] = best
+        load[best] += costs[q]
+    }
+    take owner
 }

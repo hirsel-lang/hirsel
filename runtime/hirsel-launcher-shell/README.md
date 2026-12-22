@@ -398,6 +398,18 @@ pass. One timer covers the nearer limit. When it fires, the launcher writes the
 `timeout:` line, stops the processes it started and exits 71, whatever the compiler
 threads are doing. Changing a note takes no system call.
 
+### Compile trace
+
+A request that starts with `HIRSEL_TRACE__01` records a compile. The 16-byte key is followed
+by an operation word, a value word, a third word and room for the log.
+`linux/trace.hirsel` lists the operations and the record layout. Between two phases the
+launcher records the user-space instructions of the whole process and the bytes the main
+thread's heap holds. When the request asks for units, every compiler thread also records
+each function and pass that crosses a multiple of 10 ms from the start, and each limit a
+function reaches. The instructions come from `perf_event_open`, and a kernel that refuses
+it leaves them unknown. Without a request a note costs one load. Linux Arm64 and macOS
+launchers do not trace.
+
 ## Sealed line input
 
 A 65,824-byte slot 26 buffer starting `HIRSEL_VAULT__01` carries an operation

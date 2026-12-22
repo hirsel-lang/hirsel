@@ -1,0 +1,282 @@
+// The launcher's log of a compile, read for a per-phase profile or written as a trace that
+// Chrome and Perfetto open. `linux/trace.hirsel` in the launcher shell writes the log.
+
+/// A piece of compiler work that crosses a multiple of this from the trace's start is recorded.
+pub const PERIOD_NS: u64 = 10000000
+
+const UNCOUNTED: u64 = 0xffffffffffffffff
+
+const SAMPLE: u64 = 1
+
+const FUNCTION: u64 = 2
+
+const PASS: u64 = 3
+
+const LIMIT: u64 = 4
+
+pub type Record {
+    kind: u64,
+    thread: u64,
+    start: u64,
+    end: u64,
+    instructions: Option[u64],
+    // Two's complement. A sample's is an offset, and other records hold a difference.
+    heap: u64,
+    name: String,
+    function: String,
+}
+
+pub type Log {
+    records: List[Record],
+    // Records the log had no room for.
+    dropped: u64,
+}
+
+/// What one phase cost. `heap` is the two's complement change in the bytes the compiler's
+/// main thread holds.
+pub type Phase {
+    name: String,
+    ns: u64,
+    instructions: Option[u64],
+    heap: Option[u64],
+}
+
+/// The records of a launcher's log, or None for one that is damaged.
+pub fn read(data: Bytes, dropped: u64) -> Option[Log] {
+    let mut records: List[Record] = []
+    let mut at = 0u64
+    let end = list.len(data)
+    while at < end {
+        if end - at < 72 {
+            return None
+        }
+        let size: u64 = list.word_le(data, at)
+        let name: u64 = list.word_le(data, at + 56)
+        let function: u64 = list.word_le(data, at + 64)
+        if size > end - at || name > size || function > size || 72 + name + function > size {
+            return None
+        }
+        let count: u64 = list.word_le(data, at + 40)
+        let texts = at + 72
+        list.push(
+            mut records,
+            Record(
+                kind: list.word_le(data, at + 8),
+                thread: list.word_le(data, at + 16),
+                start: list.word_le(data, at + 24),
+                end: list.word_le(data, at + 32),
+                instructions: if count == UNCOUNTED {
+                    None
+                } else {
+                    Some(count)
+                },
+                heap: list.word_le(data, at + 48),
+                name: clone(string.view_utf8(list.slice(data, texts, texts + name))?),
+                function: clone(
+                    string.view_utf8(list.slice(data, texts + name, texts + name + function))?,
+                ),
+            ),
+        )
+        at += size
+    }
+    Some(Log(records: take records, dropped: dropped))
+}
+
+// The last counters taken by `at`. A phase ends just after its sample.
+fn sample(log: Log, at: u64) -> Option[(Option[u64], u64)] {
+    let mut found: Option[(Option[u64], u64)] = None
+    for r in log.records {
+        if r.kind == SAMPLE && r.end <= at {
+            found = Some((r.instructions, r.heap))
+        }
+    }
+    found
+}
+
+/// The counters of each measured phase of a compile that began at `started`.
+pub fn profile(log: Log, started: u64, phases: List[(String, u64)]) -> List[Phase] {
+    let mut out: List[Phase] = []
+    let mut at = started
+    let mut before = sample(log, at)
+    for (name, ns) in phases {
+        at += ns
+        let after = sample(log, at)
+        let mut instructions: Option[u64] = None
+        let mut heap: Option[u64] = None
+        if let (Some((from, held)), Some((to, holds))) = (before, after) {
+            if let (Some(a), Some(b)) = (from, to) && b >= a {
+                instructions = Some(b - a)
+            }
+            heap = Some(int.wrapping_sub(holds, held))
+        }
+        list.push(mut out, Phase(name: clone(name), ns: ns, instructions: instructions, heap: heap))
+        before = after
+    }
+    take out
+}
+
+fn signed(x: u64) -> String {
+    if x >> 63 == 1 {
+        "-\(int.wrapping_neg(x))"
+    } else {
+        "\(x)"
+    }
+}
+
+fn number(x: Option[u64]) -> String {
+    match x {
+        Some(n) => "\(n)",
+        None => "null",
+    }
+}
+
+fn change(x: Option[u64]) -> String {
+    match x {
+        Some(n) => signed(n),
+        None => "null",
+    }
+}
+
+/// The phases as a `profile` member led by a comma.
+pub fn profile_json(rows: List[Phase]) -> String {
+    let mut out = ",\"profile\":["
+    for i in 0u64 .. list.len(rows) {
+        let row = view rows[i]
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(
+            mut out, "{\"name\":\"\(row.name)\",\"instructions_u\":\(number(row.instructions)),\"heap_bytes\":\(change(row.heap))}",
+        )
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+/// The phases as `profile NAME KEY=N ...` lines, without the numbers the host refused.
+pub fn profile_text(rows: List[Phase]) -> String {
+    let mut out = ""
+    for row in rows {
+        string.push(mut out, "profile \(row.name)")
+        if let Some(n) = row.instructions {
+            string.push(mut out, " instructions_u=\(n)")
+        }
+        if let Some(n) = row.heap {
+            string.push(mut out, " heap_bytes=\(signed(n))")
+        }
+        string.push(mut out, "\n")
+    }
+    take out
+}
+
+// Trace times are microseconds with three decimals.
+fn micros(ns: u64) -> String {
+    let part = ns % 1000
+    let zeros = if part < 10 {
+        "00"
+    } else if part < 100 {
+        "0"
+    } else {
+        ""
+    }
+    "\(ns / 1000).\(zeros)\(part)"
+}
+
+fn event(
+    mut out: String,
+    name: String,
+    category: String,
+    process: u64,
+    thread: u64,
+    times: String,
+    args: String,
+) {
+    string.push(mut out, "{\"name\":")
+    schema.quote(mut out, name)
+    string.push(
+        mut out, ",\"cat\":\"\(category)\",\"pid\":\(process),\"tid\":\(thread),\(times),\"args\":{\(args)}},\n",
+    )
+}
+
+fn span(start: u64, end: u64) -> String {
+    "\"ph\":\"X\",\"ts\":\(micros(start)),\"dur\":\(micros(end - start))"
+}
+
+fn costs(instructions: Option[u64], heap: Option[u64]) -> String {
+    "\"instructions_u\":\(number(instructions)),\"bytes\":\(change(heap))"
+}
+
+fn thread_name(process: u64, thread: u64, name: String) -> String {
+    "{\"name\":\"thread_name\",\"ph\":\"M\",\"pid\":\(process),\"tid\":\(thread),\"args\":{\"name\":\"\(name)\"}}"
+}
+
+/// The compile as one Trace Event document. Times count from the trace's start.
+pub fn document(log: Log, started: u64, phases: List[Phase]) -> String {
+    let mut main = 0u64
+    let mut zero = started
+    let mut seen = false
+    let mut threads: List[u64] = []
+    for r in log.records {
+        if r.kind == SAMPLE && !seen {
+            main = r.thread
+            zero = r.start
+            seen = true
+        }
+        if !list.contains(threads, r.thread) {
+            list.push(mut threads, r.thread)
+        }
+    }
+    let mut out = "{\"displayTimeUnit\":\"ms\",\"otherData\":{\"sample_ns\":\(PERIOD_NS),\"dropped\":\(log.dropped)},\"traceEvents\":[\n"
+    let mut at = started
+    for row in phases {
+        event(
+            mut out,
+            row.name,
+            "phase",
+            main,
+            main,
+            span(int.saturating_sub(at, zero), int.saturating_sub(at + row.ns, zero)),
+            costs(row.instructions, row.heap),
+        )
+        at += row.ns
+    }
+    for r in log.records {
+        let start = int.saturating_sub(r.start, zero)
+        let end = int.saturating_sub(r.end, zero)
+        if r.kind == FUNCTION {
+            event(
+                mut out,
+                r.name,
+                "unit",
+                main,
+                r.thread,
+                span(start, end),
+                costs(r.instructions, Some(r.heap)),
+            )
+        } else if r.kind == PASS || r.kind == LIMIT {
+            let mut args = if r.kind == PASS {
+                "\(costs(r.instructions, Some(r.heap))),"
+            } else {
+                ""
+            }
+            string.push(mut args, "\"unit\":")
+            schema.quote(mut args, r.function)
+            if r.kind == PASS {
+                event(mut out, r.name, "pass", main, r.thread, span(start, end), args)
+            } else {
+                let times = "\"ph\":\"i\",\"s\":\"t\",\"ts\":\(micros(start))"
+                event(mut out, r.name, "limit", main, r.thread, times, args)
+            }
+        }
+    }
+    string.push(mut out, thread_name(main, main, "main"))
+    let mut worker = 0u64
+    for thread in threads {
+        if thread != main {
+            worker += 1
+            string.push(mut out, ",\n\(thread_name(main, thread, "worker \(worker)"))")
+        }
+    }
+    string.push(mut out, "\n]}\n")
+    take out
+}
