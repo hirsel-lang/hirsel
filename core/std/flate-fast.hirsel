@@ -12,15 +12,19 @@ const DIST_MASK: u64 = 255
 
 const DIST_FAST_OFF: u64 = 1024
 
-type Fast: send {
-    entries: Inline[u64, 1536],
-    // The batch a burst reads before it copies.
+// The matches and literals a burst reads before it copies them.
+type Batch: send {
     matches: Inline[u64, 64],
     literals: Inline[u8, 1024]
 }
 
+type Fast: send {
+    entries: Inline[u64, 1536],
+    batch: Batch
+}
+
 fn empty_fast() -> Fast noalloc {
-    Fast(entries: [0; 1536], matches: [0; 64], literals: [0; 1024])
+    Fast(entries: [0; 1536], batch: Batch(matches: [0; 64], literals: [0; 1024]))
 }
 
 // A fast entry spends the bits counted from bit 0. A literal is the byte above them, below
@@ -370,15 +374,6 @@ fn fixed_entries() -> Inline[u64, 1536] noalloc {
 
 const FIXED_ENTRIES: Inline[u64, 1536] = fixed_entries()
 
-fn copy_entries(mut entries: Inline[u64, 1536], from: u64, count: u64) noalloc {
-    let mut at = from
-    while at < from + count {
-        let lane: Simd[u64, 4] = inline.lanes(FIXED_ENTRIES, at)
-        inline.set_lanes(mut entries, at, lane)
-        at += 4
-    }
-}
-
 // A batch takes no third literal in a row past this many, which leaves two for each match
 // and a whole vector after the last.
 const LITERALS: u64 = 876
@@ -664,7 +659,8 @@ fn copy_from_window(
 // the same tables, and leave anything but a literal or a valid match, or one that lacks input
 // or room, unread for advance_symbols as the sole oracle.
 fn burst_loop(
-    mut fast: Fast,
+    entries: View[Inline[u64, 1536]],
+    mut batch: Batch,
     window: Bytes,
     input: Bytes,
     limit: u64,
@@ -697,13 +693,13 @@ fn burst_loop(
                 }
                 let n = read_symbols(
                     input,
-                    fast.entries,
+                    entries,
                     end - 8,
                     filled - MARGIN - pos,
                     64,
                     mut st,
-                    mut fast.matches,
-                    mut fast.literals,
+                    mut batch.matches,
+                    mut batch.literals,
                 )
                 if st.dst == pos {
                     break
@@ -713,8 +709,8 @@ fn burst_loop(
                 while i < n {
                     i = copy_matches(
                         mut out,
-                        fast.matches,
-                        fast.literals,
+                        batch.matches,
+                        batch.literals,
                         contig_start,
                         max_distance - 16,
                         i,
@@ -722,7 +718,7 @@ fn burst_loop(
                         mut c,
                     )
                     if i < n {
-                        let m = fast.matches[i]
+                        let m = batch.matches[i]
                         let run = ((m >> 16) & 0x7ff) - c.used
                         let distance = m & 0xffff
                         let length = m >> 32
@@ -732,18 +728,18 @@ fn burst_loop(
                             st = Reading(bits: from, dst: pos, literals: 0)
                             let _ = read_symbols(
                                 input,
-                                fast.entries,
+                                entries,
                                 end - 8,
                                 filled - MARGIN - pos,
                                 i,
                                 mut st,
-                                mut fast.matches,
-                                mut fast.literals,
+                                mut batch.matches,
+                                mut batch.literals,
                             )
                             wide = false
                             break
                         }
-                        copy_run(mut out, fast.literals, c.used, c.dst, run)
+                        copy_run(mut out, batch.literals, c.used, c.dst, run)
                         c.used += run
                         c.dst += run
                         let contig = c.dst - contig_start
@@ -764,7 +760,7 @@ fn burst_loop(
                         i += 1
                     }
                 }
-                copy_run(mut out, fast.literals, c.used, c.dst, st.literals - c.used)
+                copy_run(mut out, batch.literals, c.used, c.dst, st.literals - c.used)
                 pos = st.dst
             }
             wide = false
@@ -790,9 +786,9 @@ fn burst_loop(
             let _ = list.fill_within(mut out, add, 0u8)
             filled += add
         }
-        let mut e = fast.entries[data & LIT_MASK]
+        let mut e = entries[data & LIT_MASK]
         if e >= AN_OTHER && e < A_BASE {
-            e = resolve(fast.entries, e, data)
+            e = resolve(entries, e, data)
         }
         let first = e & 63
         if first > count {
@@ -813,9 +809,9 @@ fn burst_loop(
             break
         }
         let rest = data >> first
-        let mut d = fast.entries[DIST_FAST_OFF + (rest & DIST_MASK)]
+        let mut d = entries[DIST_FAST_OFF + (rest & DIST_MASK)]
         if d < A_BASE && d & A_SUBTABLE != 0 {
-            d = subentry(fast.entries, d, rest >> DIST_ROOT)
+            d = subentry(entries, d, rest >> DIST_ROOT)
         }
         let total = first + (d & 63)
         if d < A_BASE || total > count {
@@ -867,6 +863,47 @@ fn copy_run(
     }
 }
 
+fn burst_tables(
+    mut fast: Fast,
+    fixed: bool,
+    window: Bytes,
+    input: Bytes,
+    limit: u64,
+    base_size: u64,
+    max_distance: u64,
+    contig_start: u64,
+    mut out: Bytes,
+    mut bits: Bits,
+) -> u64 {
+    if fixed {
+        burst_loop(
+            FIXED_ENTRIES,
+            mut fast.batch,
+            window,
+            input,
+            limit,
+            base_size,
+            max_distance,
+            contig_start,
+            mut out,
+            mut bits,
+        )
+    } else {
+        burst_loop(
+            fast.entries,
+            mut fast.batch,
+            window,
+            input,
+            limit,
+            base_size,
+            max_distance,
+            contig_start,
+            mut out,
+            mut bits,
+        )
+    }
+}
+
 fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
     let base_out = list.len(out)
     let base_size = d.size
@@ -875,8 +912,14 @@ fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
     } else {
         base_out
     }
-    let produced = burst_loop(
+    let fixed = if let Fixed = d.phase {
+        true
+    } else {
+        false
+    }
+    let produced = burst_tables(
         mut d.fast[0],
+        fixed,
         d.window,
         input,
         limit,
