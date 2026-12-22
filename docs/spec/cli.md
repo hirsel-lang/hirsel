@@ -1768,8 +1768,8 @@ the session with status 64. State ends with the session, so two sessions share n
 
 `hirsel serve` takes no package. It refuses an unknown, repeated or out-of-range
 [resident setting](../launch-settings.md#host-compiler-resident-idle-exit) with status 2 before it reads a request. It
-listens on no socket and owns no other process, so it has no server to stop: `--stop` is
-an unknown option and exits 2.
+listens on no socket and owns no other process, so it has no server to stop and no option
+that stops one.
 
 A host that wants a compiler to outlive one client owns it. The
 [pack host](../../tools/pack-host/README.md) listens on a socket private to the user, gives each

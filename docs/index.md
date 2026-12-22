@@ -1,6 +1,6 @@
 # Hirsel task map
 
-Find a guide, library or command for getting started, permissions, web servers, Store, durable workflows, hot reload, debugging and profiling.
+Find a guide, library or command for a task.
 
 Run `hirsel explain index` for this map. With the signed docs bundle, try `hirsel docs search "hot reload"` and open an ID or section with `hirsel docs show spec/cli#dev-loop`. Without the bundle, use `hirsel explain first-day`, `hirsel explain cookbook` and `hirsel inspect` offline.
 
@@ -22,7 +22,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Capabilities, grants and permissions (abilities)
 
-- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants require rules. To listen on one loopback port, use `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. For tests, declare grants in `hirsel.hdata` and approve each kind: `hirsel test --all --grant Stdout`. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
+- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants need rules; to listen on one loopback port: `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. For tests, declare grants in `hirsel.hdata` and approve each kind: `hirsel test --all --grant Stdout`. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
 - Dependency authority: `hirsel audit`. `guide/packages#auditing-package-authority`
 
 ## HTTP, web servers, JSON, files and tasks
@@ -40,8 +40,8 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Durable workflows and restart-safe work
 
-- Scheduled and retried jobs: Call `triggers.declare_tables` and set `PlaceConfig.triggers`. Use `triggers.write` in the creating transaction. Recurring jobs also need `schedule.declare_tables` and `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-1-lifecycle`
-- External effects: commit the state change and an outbox row together, wait for `store.durable`, then send with a stable idempotency key. Delivery is at least once, so the receiver deduplicates by that key and the worker deletes the row only after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
+- Scheduled and retried jobs: call `triggers.declare_tables`, set `PlaceConfig.triggers` and use `triggers.write` in the creating transaction. Recurring jobs add `schedule.declare_tables` and `schedule.every`. `guide/places#add-a-room-or-a-scheduled-job`, `guide/runner-spec#12-1-lifecycle`
+- External effects: commit the state change and an outbox row together, wait for `store.durable`, then send with a stable idempotency key. Delivery is at least once: the receiver deduplicates by that key, and the worker deletes the row after acknowledgement. `guide/place-store#transactions-isolation-and-boundaries`, `guide/fleet-and-scaling#why-hirsel-has-no-cross-place-2pc`
 - Idempotent retried requests: `guide/place-store#add-a-recovered-transaction`
 - Registry packages: `hirsel.ai/effect@1` (durable effects), `hirsel.ai/coordination@1` (outbox, delivery, quotas, reservations), `hirsel.ai/inbox@1` (deduplicated inbound messages). Read one with `hirsel info hirsel.ai/effect@1` before `hirsel add`.
 
@@ -51,7 +51,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Hot reload, debugging and profiling
 
-- Hot reload: `hirsel dev` rebuilds on save and keeps the Store. Check the latest edit with `hirsel dev wait`. A failed build leaves the last working version live. `spec/cli#dev-loop`
+- Hot reload: `hirsel dev` rebuilds on save and keeps the Store; a failed build leaves the last working version live. Check the latest edit with `hirsel dev wait`. `spec/cli#dev-loop`
 - Debugging: failing tests `spec/cli-tools#test-debugging`; record and replay `guide/recording`; panics `guide/building#symbolize-a-runtime-panic`; debugger input `guide/debug-bundle`; coverage `guide/coverage`
 - CPU profile: `hirsel prof run . --out cpu.hprof`, then `hirsel prof top cpu.hprof`. `guide/cookbook#find-the-hot-spot`, `spec/cli-tools#cpu-profiles`
 - Memory profile: `hirsel prof run . --mem --out mem.hprof`, then `hirsel prof peak-mem mem.hprof`. `spec/profiling`
