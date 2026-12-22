@@ -18,6 +18,7 @@ extern Outcome hirsel_core_host_io(Word, uint8_t, Word, void *, uint8_t, Word);
 extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
+extern void hirsel_core_hostfile_drop(Word, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern Outcome hirsel_core_provide_net(Word, Word, Word);
@@ -325,15 +326,47 @@ static Word reply(Word ctx, Word port, Word id, Word tag, Word n) {
     return ok(hirsel_core_port_reply(ctx, port, id, tag, n, 0, 0, 0, 0, 0, 0));
 }
 
+static uint8_t connected(Word ctx, Word *result, Word *input) {
+    assert(!reply(ctx, *input, request(ctx, *input, 0), 9, 71));
+    *result = 1;
+    return 0;
+}
+
 static uint8_t provider(Word ctx, Word *result, Word *input) {
     Word port = *input;
-    assert(!reply(ctx, port, request(ctx, port, 0), 9, 71));
+    connected(ctx, result, input);
     Word call = request(ctx, port, 36);
     Word info[13] = {0, 123};
     assert(ok(hirsel_core_port_fill(ctx, port, call, &(Buffer){info,104,104}, 0)) == 104);
     assert(!reply(ctx, port, call, 23, 0));
-    *result = 1;
     return 0;
+}
+
+static void served_closed(Word ctx, Word set) {
+    Outcome net = hirsel_core_provide_net(ctx, 1024, 0);
+    Word port = net.written, done = 0;
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port, connected, (Layout){word,word}, 0);
+    assert(!s.status && s.task);
+    Word sock = ok(hirsel_core_host_connect(ctx, ok(net), 0, 0, 0x7f000001, 443, 0, 0, 0, 0));
+    Join j = hirsel_core_join(ctx, s.task, &done, 0);
+    assert(!j.kind && !j.status && !j.causes && done);
+    Outcome halves = hirsel_core_net_split(ctx, sock, 0);
+    GOOD(2, ok(halves), 9, 0);
+    GOOD(10, halves.written, 9);
+    // Close with the read held and the write still pending. Credit gates
+    // the terminal read independently of the single write observation.
+    request(ctx, port, 18);
+    char byte;
+    Buffer buf = {&byte,0,1}, x = {"x",1,1}, empty = {0};
+    assert(IO(14, 9, (Word)&x, (Word)&empty).error == 6);
+    hirsel_core_hostfile_drop(ctx, port);
+    assert(IO(6, (Word)&buf).error == 6);
+    pair(EMPTY(20), 9, 0);
+    assert(EMPTY(20).error == 6);
+    GOOD(3, 9, 1);
+    pair(IO(6, (Word)&buf), 9, 0);
+    assert(IO(6, (Word)&buf).error == 6 && IO(4, 9).error == 5);
+    GOOD(11, 9);
 }
 
 static void served(Word ctx, Word set) {
@@ -412,6 +445,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     live(ctx, cfg, set);
     stamped(ctx, cfg, set);
     served(ctx, set);
+    served_closed(ctx, set);
     assert(!ok(EMPTY(24)));
     assert(EMPTY(20).error == 1);
     Word next = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 88, 0));

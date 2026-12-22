@@ -91,6 +91,8 @@
     je .Ldirectory
     cmp r8, 9
     je .Lmetadata
+    cmp r8, 7
+    je .Ldevice_read
     test r9, r9
     jnz .Ldenied
     mov QWORD PTR [rbp-16], 438     # 0666, subject to umask
@@ -212,6 +214,9 @@
 .Ldirect_tag:
     mov rax, 0xa00000000             # writable + Direct even on fallback
     or rax, rdi
+    jmp .Ldone
+.Ldevice_read:
+    mov rax, -0x40000001            # -DEVICE_READ_UNAVAILABLE
     jmp .Ldone
 .Lunsupported:
     mov rax, -95

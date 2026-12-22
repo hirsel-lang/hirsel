@@ -7,6 +7,9 @@ fn shared_issue(ctx: u64, at: u64, op: u64, n: u64, prefix: u64, tail: u64) noal
     if cell.closed != 0 {
         m.error = 5
         m.ready = c.hirsel_core_dest_id()
+        if op == 5 {
+            let rc = shared_arm(ctx, at)
+        }
     } else {
         let call = shared_storage(ctx, bytes[RequestRow] + 64)
         let row = rt.borrow_mut(RequestRow, call)
@@ -27,15 +30,27 @@ fn shared_issue(ctx: u64, at: u64, op: u64, n: u64, prefix: u64, tail: u64) noal
             rt.store64(data + 24, n)
             rt.store64(data + 32, n)
             let first = shared_min(rt.load64(prefix + 8), n)
-            if first != 0 { rt.copy(data + 64, rt.load64(prefix), first) }
-            if n > first { rt.copy(data + 64 + first, rt.load64(tail), n - first) }
+            if first != 0 {
+                rt.copy(data + 64, rt.load64(prefix), first)
+            }
+            if n > first {
+                rt.copy(data + 64 + first, rt.load64(tail), n - first)
+            }
         }
         if op != 8 {
+            let s = rt.borrow_mut(ReceiveSet, m.set)
+            s.outstanding = s.outstanding + 1
             m.call = call
             row.reply = call + bytes[RequestRow]
             rt.store64(row.reply, 0xffffffffffffffff)
             row.completion = 0xffffffffffffffff
-            row.waiter = rt.load64(ctx + 520)
+            row.waiter = at + rt.offset_of(Member, watch)
+            let ticket = rt.borrow_mut(SharedTicket, row.waiter)
+            ticket.head = m.set + rt.offset_of(ReceiveSet, served)
+            ticket.member = at
+            ticket.unit = rt.load64(ctx + 520)
+            ticket.port = m.port
+            ticket.call = call
         }
         let queued = c.hirsel_core_shared_request(ctx, m.port, call, false)
     }
@@ -45,22 +60,21 @@ fn shared_issue(ctx: u64, at: u64, op: u64, n: u64, prefix: u64, tail: u64) noal
 fn shared_release_peer(ctx: u64, at: u64) noalloc {
     let m = rt.borrow(Member, at)
     let row = virtual_row(ctx, m.half, 2, m.kind, 0)
-    if m.kind == 2 { release_writer(ctx, m.half - 2) }
+    if m.kind == 2 {
+        release_writer(ctx, m.half - 2)
+    }
     forget_peer(ctx, m.port, row, m.kind)
     shared_issue(ctx, at, 8, m.kind, 0, 0)
 }
 
 @private_kernel
-fn shared_withdraw(at: u64) noalloc {
+fn shared_withdraw(ctx: u64, at: u64) noalloc {
     let m = rt.borrow_mut(Member, at)
-    let cell = rt.borrow_mut(Cell, m.port)
-    let row = rt.borrow(RequestRow, m.call)
-    cell.boot = cell.boot - row.written
-    if row.dst != 0 { c_void.hirsel_core_free(rt.load64(row.dst), 0) }
-    c_void.hirsel_core_free(row.data, 0)
-    if row.completion != 0xffffffffffffffff || !c.hirsel_core_shared_request(0, m.port, m.call, true) {
+    if !c.hirsel_core_shared_request(ctx, m.port, m.call, true) {
         c_void.hirsel_core_free(m.call, 0)
     }
+    let s = rt.borrow_mut(ReceiveSet, m.set)
+    s.outstanding = s.outstanding - 1
     m.call = 0
 }
 
@@ -71,25 +85,46 @@ fn shared_collect(ctx: u64, at: u64) noalloc {
     let tag = rt.load64(row.reply)
     let n = rt.load64(row.reply + 8)
     let op = rt.load64(m.call + 16)
-    if row.completion != 0xffffffffffffffff || rt.load64(m.port + 56) != 0 {
-        if row.completion != 0xffffffffffffffff && rt.load64(ctx + 472) != 0 {
-            let released = c.hirsel_core_shared_request(ctx, m.port, m.call, true)
+    m.ready = if row.completion == 0xffffffffffffffff {
+        c.hirsel_core_dest_id()
+    } else {
+        row.completion
+    }
+    if tag == 1 && (n & 255) != 0 {
+        m.error = (n & 255) | (rt.load64(row.reply + 16) << 32)
+    } else if op == 4 && tag == 3 && n == row.written && n <= row.room {
+        m.left = n
+        m.start = 0
+        m.data = rt.load64(row.dst)
+        rt.store64(row.dst, 0)
+        if n == 0 {
+            m.ended = 1
         }
-        m.ready = if row.completion == 0xffffffffffffffff { c.hirsel_core_dest_id() } else { row.completion }
-        if tag == 1 && (n & 255) != 0 {
-            m.error = (n & 255) | (rt.load64(row.reply + 16) << 32)
-        } else if op == 4 && tag == 3 && n == row.written && n <= row.room {
-            m.left = n
-            m.start = 0
-            m.data = rt.load64(row.dst)
-            rt.store64(row.dst, 0)
-            if n == 0 { m.ended = 1 }
-        } else if op == 5 && tag == 3 && n <= rt.load64(m.call + 32) {
-            m.committed = n
-        } else if op != 18 || tag != 0 {
-            m.error = if rt.load64(m.port + 56) != 0 { 5 } else { 1 }
+    } else if op == 5 && tag == 3 && n <= rt.load64(m.call + 32) {
+        m.committed = n
+    } else if op != 18 || tag != 0 {
+        m.error = if rt.load64(m.port + 56) != 0 {
+            5
+        } else {
+            1
         }
-        shared_withdraw(at)
+    }
+    shared_withdraw(ctx, at)
+    let rc = shared_arm(ctx, at)
+}
+
+@private_kernel
+fn shared_drain_served(ctx: u64, p: u64) noalloc {
+    let head = p + rt.offset_of(ReceiveSet, served)
+    let s = rt.borrow(ReceiveSet, p)
+    let mut draining = true
+    while draining && s.outstanding != 0 {
+        let at = c.hirsel_core_shared_take(ctx, head)
+        if at == 0 {
+            draining = false
+        } else {
+            shared_collect(ctx, at)
+        }
     }
 }
 
@@ -97,11 +132,17 @@ fn shared_collect(ctx: u64, at: u64) noalloc {
 fn shared_served_send(ctx: u64, at: u64, prefix: u64, tail: u64) -> Outcome noalloc {
     let m = rt.borrow_mut(Member, at)
     let n = shared_min(rt.load64(prefix + 8) + rt.load64(tail + 8), 65536)
-    if writer_spent(ctx, m.half - 2) { result(0, 5, 0) }
-    else if m.ready != 0 { result(0, 6, 0) }
-    else {
-        if m.call != 0 { shared_withdraw(at) }
-        if n == 0 { result(0, 0, 0) } else {
+    if writer_spent(ctx, m.half - 2) {
+        result(0, 5, 0)
+    } else if m.ready != 0 {
+        result(0, 6, 0)
+    } else {
+        if m.call != 0 {
+            shared_withdraw(ctx, at)
+        }
+        if n == 0 {
+            result(0, 0, 0)
+        } else {
             shared_issue(ctx, at, 5, n, prefix, tail)
             result(0, 6, 0)
         }

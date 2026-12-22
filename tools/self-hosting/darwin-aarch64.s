@@ -879,6 +879,8 @@
     b.eq .Ldo_dir
     cmp x20, #9
     b.eq .Ldo_meta
+    cmp x20, #7
+    b.eq .Ldo_device_read
     cbnz x21, .Ldo_denied
     mov x23, #438                   // 0666
     cmp x20, #1
@@ -1008,6 +1010,9 @@
     b .Ldo_done
 .Ldo_long:
     mov x0, #-36
+    b .Ldo_done
+.Ldo_device_read:
+    movn x0, #0x4000, lsl #16       // -DEVICE_READ_UNAVAILABLE
     b .Ldo_done
 .Ldo_unsupported:
     mov x0, #-95

@@ -359,9 +359,9 @@ static uint8_t supplied(Word ctx, Word config, Word out) {
     task = spawn(ctx, abort_wait, clock.value);
     assert(hirsel_core_clock_idle(ctx, clock.written, 0).value == UINT64_MAX);
     hirsel_core_cancel(ctx, task);
+    assert(!hirsel_core_clock_idle(ctx, clock.written, 0).written);
     j = hirsel_core_join(ctx, task, &value, 1);
     assert(!j.status && !j.kind && !j.causes && value == 7);
-    assert(!hirsel_core_clock_idle(ctx, clock.written, 0).written);
     task = spawn(ctx, abort_wait, clock.value);
     assert(hirsel_core_clock_idle(ctx, clock.written, 0).value == UINT64_MAX);
     hirsel_core_hostfile_drop(ctx, clock.written);

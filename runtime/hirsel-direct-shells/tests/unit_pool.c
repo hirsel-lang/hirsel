@@ -31,6 +31,8 @@ typedef struct { Word kind, limit; } Grant;
 extern Grant hirsel_core_byte_grant(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_clock_idle(Word, Word, Word);
 extern UnitSpawn hirsel_core_spawn_unit_on(Word, Word, Word, Word, Word *, const Unit *, Word);
 extern uint32_t hirsel_core_cores_available(Word);
 extern Allocation hirsel_core_cores_split(Word, Word, uint32_t);
@@ -416,6 +418,13 @@ static uint8_t timed(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static uint8_t virtual_wait(Word ctx, Word *result, Word *input) {
+    Outcome r = hirsel_core_host_io(ctx, 248, *input, 73, 0, 0);
+    assert(!r.status && r.error == 7);
+    *result = r.error;
+    return 0;
+}
+
 static uint8_t contention(Word ctx, Word config, Word out) {
     (void)config; (void)out;
     Word before = budget(ctx), tasks[80];
@@ -431,6 +440,16 @@ static uint8_t contention(Word ctx, Word config, Word out) {
     for (unsigned i = 0; i < 8; ++i) tasks[i] = launch(ctx, timed, i, 4096);
     for (unsigned i = 0; i < 8; ++i) assert(collect(ctx, tasks[i]) == i);
     assert(collect(ctx, launch(ctx, stepped, 42, 65536)) == 42 && budget(ctx) == before);
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+    assert(!clock.status && clock.value && clock.written);
+    for (unsigned i = 0; i < 80; ++i) tasks[i] = launch(ctx, virtual_wait, clock.value, 4096);
+    Outcome next = hirsel_core_clock_idle(ctx, clock.written, 0);
+    assert(!next.status && next.written && next.value == 73);
+    for (unsigned i = 0; i < 80; ++i) hirsel_core_cancel(ctx, tasks[i]);
+    // Idle must wait for the other units to retire their timers before any join.
+    next = hirsel_core_clock_idle(ctx, clock.written, 0);
+    assert(!next.status && !next.written);
+    for (unsigned i = 0; i < 80; ++i) assert(collect(ctx, tasks[i]) == 7);
     return 0;
 }
 

@@ -887,6 +887,8 @@
     b.eq .Ldirectory
     cmp x9, #9
     b.eq .Lmetadata
+    cmp x9, #7
+    b.eq .Ldevice_read
     cbnz x10, .Ldenied
     mov x12, #438
     cmp x9, #1
@@ -1058,6 +1060,9 @@
 .Llong:
     mov x0, #-36
     finish
+.Ldevice_read:
+    movn x0, #0x4000, lsl #16       // -DEVICE_READ_UNAVAILABLE
+    b .Ldone
 .Lunsupported:
     mov x0, #-95
     finish
