@@ -321,3 +321,169 @@ pub fn pair(input: Stdin, output: Stdout, argv: Args) -> Result[(), Exit] waits 
         ?=> |_| Exit(status: 75)
     Ok(())
 }
+
+// The largest answer the driver accepts back from this helper.
+const STORE_REPLY_BYTES: u64 = 268435456
+
+const NO_HOST: String = "temporarily unavailable: no host answers on STATE/operator.sock"
+
+fn store_answered(
+    from: platform.launcher.Group,
+    group: String,
+    incarnation: Option[u64],
+) -> Result[(), (u8, String)] {
+    let other = match incarnation {
+        Some(expected) => from.incarnation != expected,
+        None => false,
+    }
+    if from.name != group || other {
+        return Error((1, "refused: the answer names another group"))
+    }
+    Ok(())
+}
+
+// The desk answers at the pin of the first reply, so every later frame reads that snapshot.
+fn store_frame(
+    group: String,
+    incarnation: Option[u64],
+    pinned: core.Cell[u64],
+    frame: Bytes,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[Bytes, (u8, String)] waits {
+    match send(DeskAsk(clone(group), incarnation, cell.get(pinned), clone(frame))) {
+        Some(DeskAnswer(from, pin, take reply)) => {
+            store_answered(from, group, incarnation)?
+            if pin != 0 {
+                cell.set(pinned, pin)
+            }
+            Ok(take reply)
+        },
+        Some(ErrorAnswer(_, detail)) => Error((1, "refused: \(detail)")),
+        Some(_) => Error((1, "refused: expected a Store desk answer")),
+        None => Error((75, NO_HOST)),
+    }
+}
+
+// An answer for another incarnation of a reused name is another Store, so it is never returned.
+fn store_capture(
+    group: String,
+    incarnation: Option[u64],
+    snapshot: bool,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[Bytes, (u8, String)] waits {
+    let ask: platform.operator.Ask = if snapshot {
+        SnapshotAsk(clone(group))
+    } else {
+        BackupAsk(clone(group))
+    }
+    match send(ask) {
+        Some(SnapshotAnswer(from, take taken)) if snapshot => {
+            store_answered(from, group, incarnation)?
+            Ok(take taken)
+        },
+        Some(BackupAnswer(from, hi, lo, _, export)) if !snapshot => {
+            store_answered(from, group, incarnation)?
+            // The driver joins this name to a path it later deletes.
+            let mut plain = !string.is_empty(export)
+            for b in string.as_bytes(export) {
+                plain = plain
+                    && (
+                        (b >= b'a' && b <= b'z')
+                            || (b >= b'A' && b <= b'Z')
+                            || (b >= b'0' && b <= b'9')
+                            || b == b'-'
+                            || b == b'_'
+                    )
+            }
+            if !plain {
+                return Error((1, "refused: ExportMismatch"))
+            }
+            Ok(string.into_bytes("\(hi:016x)\(lo:016x) \(from.incarnation) \(export)"))
+        },
+        Some(BackupOfflineAnswer) if !snapshot => Ok(b"offline"),
+        Some(ErrorAnswer(BusyClass, detail)) => Error((
+            1,
+            if detail == "Busy" {
+                "refused: AttemptBusy"
+            } else {
+                "refused: Busy: \(detail)"
+            },
+        )),
+        Some(ErrorAnswer(_, detail)) => Error((1, "refused: \(detail)")),
+        Some(_) => Error((1, "refused: expected this group's Store answer")),
+        None => Error((75, NO_HOST)),
+    }
+}
+
+fn ask_store(
+    n: Net,
+    argv: Args,
+    verb: String,
+    selection: String,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut at = 2u64
+    let mut catalog: Option[(u64, u64)] = None
+    if verb == "store-desk" && selection == "context" {
+        let (
+            Some(hi),
+            Some(lo),
+        ) = (
+            zeroable_count_arg(argv, 2, int.U64_MAX),
+            zeroable_count_arg(argv, 3, int.U64_MAX),
+        ) else {
+            return Error(refuse(err, verb, "expected a pinned local catalog", 64))
+        }
+        catalog = Some((hi, lo))
+        at = 4
+    } else if selection != "state" {
+        return Error(refuse(err, verb, "expected a private state directory", 64))
+    }
+    let Some(group) = argument(argv, at) else {
+        return Error(refuse(err, verb, "expected a group", 64))
+    }
+    let send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+        let request: platform.operator.Ask = match catalog {
+            Some((hi, lo)) => PinnedAsk(hi, lo, platform.operator.ask_bytes(ask)),
+            None => clone(ask),
+        }
+        platform.operator.exchange(n, "fleet", "operator.sock", request, STORE_REPLY_BYTES, Never)
+    }
+    let incarnation = if args.get(argv, at + 1) == Some("-") {
+        None
+    } else {
+        let Some(given) = zeroable_count_arg(argv, at + 1, int.U64_MAX) else {
+            return Error(refuse(err, verb, "expected a group incarnation", 64))
+        }
+        Some(given)
+    }
+    if verb != "store-desk" {
+        let taken = store_capture(group, incarnation, verb == "store-snapshot", send)
+            ?=> |(status, why)| cli_support.refuse(err, "hirsel store", why, status)
+        stdout.write_bytes(out, taken) ?=> |_| Exit(status: 74)
+        return Ok(())
+    }
+    let pinned: core.Cell[u64] = cell.new(0)
+    let stopped: core.Cell[Option[u8]] = cell.new(None)
+    let read = platform.store_desk.read_remote(
+        scoped fn(frame: Bytes) -> Option[Bytes] waits {
+            match store_frame(group, incarnation, pinned, frame, send) {
+                Ok(take reply) => Some(take reply),
+                Error((status, why)) => {
+                    let _ = cli_support.refuse(err, "hirsel store", why, status)
+                    cell.set(stopped, Some(status))
+                    None
+                },
+            }
+        },
+        argv,
+        at + 2,
+        out,
+        err,
+    )
+    match cell.get(stopped) {
+        Some(status) => Error(Exit(status: status)),
+        None => read,
+    }
+}

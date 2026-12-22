@@ -6886,8 +6886,7 @@ A session answers every frame at one Snapshot. `Page` and `ChangesPage` are `cha
 `ReadOnlyDir` grant. It opens a `ReadOnly` with `open_read_only` (§11.19) at
 `read_only_opening`'s least share, or at the share `stats --memory BYTES` names, beside a live writer
 or with none, and answers at that capture's Snapshot; a Tiered Directory reads Cold pages under
-the Reader's `pin_bytes`. `Stats` is the prepared Describe capture (§15.6). `store_desk serve`
-answers request frames on stdin with reply frames on stdout until stdin ends. `rows`, `inspect`
+the Reader's `pin_bytes`. `Stats` is the prepared Describe capture (§15.6). `rows`, `inspect`
 and `stats` run in the same helper and send each request through the same encoded bytes
 (`store.desk_local`), so there is one read path. The helper writes nothing: the fd refuses a
 write, and every verb leaves the directory's files, sizes and modification times unchanged

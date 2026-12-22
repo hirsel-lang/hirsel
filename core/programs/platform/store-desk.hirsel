@@ -2,15 +2,9 @@ const PAGE_ROWS: u64 = 1024
 
 const PAGE_BYTES: u64 = 1048576
 
-const RECORD_TEXT: u8 = 0
-
-const RECORD_ASK: u8 = 1
-
 const RECORD_FILE: u8 = 2
 
 const RECORD_DATA: u8 = 3
-
-const RECORD_ASK_FROM: u8 = 4
 
 type Ask = scoped fn(
     store.desk_frame.Request,
@@ -757,48 +751,6 @@ fn next_key(k: Bytes) -> Bytes {
     take out
 }
 
-fn serve(d: Dir, c: Clock, source: Source, input: Stdin, out: Stdout) -> Result[(), Exit] waits {
-    let mut buffer: Bytes = list.new()
-    let mut chunk: Bytes = list.with_capacity(65536)
-    loop {
-        loop {
-            let end = std.wire.frame_need(buffer, U32Be, int.U64_MAX) ?=> |_| Exit(status: 1u8)
-            if end > list.len(buffer) {
-                break
-            }
-            let mut reply: Bytes = list.new()
-            if let Error(
-                _,
-            ) = store.desk_frame_reply(
-                source.session,
-                list.slice(buffer, 4, end),
-                mut reply,
-                scoped fn() -> store.desk_frame.Reply waits {
-                    directory_stats(d, c, false)
-                },
-            ) {
-                return Error(Exit(status: 1u8))
-            }
-            if let Error(_) = stdout.write_bytes(out, reply) {
-                return Error(Exit(status: 1u8))
-            }
-            let left = list.len(buffer) - end
-            list.copy_within(mut buffer, end, 0, left)
-            list.truncate(mut buffer, left)
-        }
-        list.clear(mut chunk)
-        match stdin.read(input, mut chunk, Never) {
-            Ok(0) => return if list.len(buffer) == 0 {
-                Ok(())
-            } else {
-                Error(Exit(status: 1u8))
-            },
-            Ok(_) => list.append(mut buffer, chunk),
-            Error(_) => return Error(Exit(status: 1u8)),
-        }
-    }
-}
-
 fn record(out: Stdout, tag: u8, body: Bytes) -> Result[(), Exit] waits {
     let mut w = std.wire.new(4294967300)
     std.wire.put_le(mut w, tag) ?=> |_| Exit(status: 1u8)
@@ -810,34 +762,15 @@ fn record(out: Stdout, tag: u8, body: Bytes) -> Result[(), Exit] waits {
     }
 }
 
-fn reply_frame(input: Stdin, mut buffer: Bytes) -> Option[Bytes] waits {
-    let mut chunk: Bytes = list.with_capacity(65536)
-    loop {
-        let end = result.ok(std.wire.frame_need(buffer, U32Be, int.U64_MAX))?
-        if end <= list.len(buffer) {
-            let body = clone(list.slice(buffer, 4, end))
-            let left = list.len(buffer) - end
-            list.copy_within(mut buffer, end, 0, left)
-            list.truncate(mut buffer, left)
-            return Some(take body)
-        }
-        list.clear(mut chunk)
-        match stdin.read(input, mut chunk, Never) {
-            Ok(0) => return None,
-            Ok(_) => list.append(mut buffer, chunk),
-            Error(_) => return None,
-        }
-    }
-}
-
-fn served(
-    verb: String,
-    input: Stdin,
+// Runs one read verb over a remote desk. `send` carries one encoded frame. After it answers
+// `None` it has reported why, so this prints no second refusal.
+pub fn read_remote(
+    send: scoped fn(Bytes) -> Option[Bytes] waits,
+    argv: Args,
+    first: u64,
     out: Stdout,
     err: Stderr,
-    argv: Args,
 ) -> Result[(), Exit] waits {
-    let buffer: core.Cell[Bytes] = cell.new(list.new())
     let ended: core.Cell[bool] = cell.new(false)
     let ask = scoped fn(
         request: store.desk_frame.Request,
@@ -845,73 +778,47 @@ fn served(
         let codec: std.codec.Codec[store.desk_frame.Request] = std.codec.of()
         let mut body: Bytes = list.new()
         std.codec.encode(codec, mut body, request) ?=> |_| Malformed
-        let mut held = cell.replace(buffer, list.new())
-        let answer = match record(out, RECORD_ASK, body) {
-            Ok(_) => reply_frame(input, mut held),
-            Error(_) => None,
-        }
-        cell.set(buffer, take held)
-        let Some(raw) = answer else {
-            cell.set(ended, true)
-            return Error(Store("Io"))
-        }
-        Ok(store.desk_frame.decode_reply(raw) ?=> |_| Malformed)
-    }
-    let ask_from = scoped fn(
-        request: store.desk_frame.Request,
-    ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
-        let codec: std.codec.Codec[store.desk_frame.Request] = std.codec.of()
-        let mut body: Bytes = list.new()
-        std.codec.encode(codec, mut body, request) ?=> |_| Malformed
-        let mut held = cell.replace(buffer, list.new())
-        let answer = match record(out, RECORD_ASK_FROM, body) {
-            Ok(_) => reply_frame(input, mut held),
-            Error(_) => None,
-        }
-        cell.set(buffer, take held)
-        let Some(raw) = answer else {
+        let Some(raw) = send(body) else {
             cell.set(ended, true)
             return Error(Store("Io"))
         }
         Ok(store.desk_frame.decode_reply(raw) ?=> |_| Malformed)
     }
     let print = scoped fn(line: String) -> Result[(), Exit] waits {
-        record(out, RECORD_TEXT, string.as_bytes(line))
+        say(out, line)
     }
     let complain = scoped fn(line: String) waits {
         if !cell.get(ended) {
             let _ = stderr.write(err, line)
         }
     }
-    if verb == "served-rows" {
-        let Some(a) = rows_args(argv, 1) else {
+    let Some(verb) = args.get(argv, first) else {
+        return Error(Exit(status: 2u8))
+    }
+    if verb == "rows" {
+        let Some(a) = rows_args(argv, first + 1) else {
             return Error(Exit(status: 2u8))
         }
         return rows(ask, a, print, complain)
     }
-    if verb == "served-inspect" {
-        return inspect(ask, args.get(argv, 1u64) == Some("--schema"), print, complain)
+    if verb == "inspect" {
+        return inspect(ask, args.get(argv, first + 1) == Some("--schema"), print, complain)
     }
-    if verb == "served-stats" {
+    if verb == "stats" {
         return stats(ask, print, complain)
     }
-    if verb == "served-diff" {
-        let a = diff_args(argv, 1)?
-        return diff_print_with(ask_from, ask, true, a, print, complain)
-    }
-    if verb == "served-export" {
-        let a = export_args(argv, 1)?
-        if let Some(_) = view a.since {
+    if verb == "export" {
+        let a = export_args(argv, first + 1)?
+        if option.is_some(a.since) {
             return refused(complain, "NoWindow")
-        }
-        let send = scoped fn(tag: u8, body: Bytes) -> Result[(), Exit] waits {
-            record(out, tag, body)
         }
         return export_full(
             ask,
             ExportBoundary(branch: 0, version: 0, token: None),
             a,
-            send,
+            scoped fn(tag: u8, body: Bytes) -> Result[(), Exit] waits {
+                record(out, tag, body)
+            },
             complain,
         )
     }
@@ -1006,9 +913,6 @@ pub fn main(
     if verb == "horizon-pins" {
         return horizon_pins_verb(d, c, out, err, argv)
     }
-    if string.starts_with(verb, "served-") {
-        return served(verb, input, out, err, argv)
-    }
     let stats_given = match stats_args(verb, argv) {
         Ok(take parsed) => take parsed,
         Error(_) => {
@@ -1038,9 +942,6 @@ pub fn main(
             )
             return Error(Exit(status: 1u8))
         },
-    }
-    if verb == "serve" {
-        return serve(d, c, source, input, out)
     }
     let ask = scoped fn(
         request: store.desk_frame.Request,

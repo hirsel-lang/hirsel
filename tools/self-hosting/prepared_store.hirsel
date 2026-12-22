@@ -400,10 +400,6 @@ fn helper_output(name: String, take ran: Result[(u8, Bytes, Bytes), String]) -> 
     }
 }
 
-fn no_window() -> render.Output {
-    render.Output(status: 1, out: "", err: "hirsel store: refused: NoWindow\n")
-}
-
 // The desk reads the store beside a live writer, so an absolute SOURCE, such as a mounted
 // volume, names it as well as a path inside the working directory does.
 fn source_dir(d: Dir, given: String) -> Result[String, String] waits {
@@ -528,10 +524,23 @@ fn publish_export(d: Dir, out: String, files: List[(String, Bytes)]) -> Result[(
     }
 }
 
+// The desk refuses a catalog whose group is another incarnation than the one named.
+fn group_pins(group: Option[service_commands.StoreGroup]) -> List[String] {
+    let mut argv: List[String] = ["horizon-pins"]
+    if let Some(g) = group {
+        list.push(mut argv, clone(g.name))
+        if let Some(n) = g.incarnation {
+            list.push(mut argv, "\(n)")
+        }
+    }
+    argv
+}
+
 fn horizon_input(
     launcher: prepared_run.Launcher,
     d: Dir,
     state: String,
+    group: Option[service_commands.StoreGroup],
 ) -> Result[Bytes, String] waits {
     let rel = store_dir(d, state)?
     let catalog = "\(rel)/catalog"
@@ -547,7 +556,7 @@ fn horizon_input(
                     launcher,
                     "store_desk",
                     [clone(catalog)],
-                    ["horizon-pins"],
+                    group_pins(group),
                     b"",
                 )?
                 if status != 0 {
@@ -585,12 +594,18 @@ fn desk_argv(
     name: String,
     all: List[(String, Option[String])],
     arguments: List[String],
+    served: bool,
 ) -> Result[Option[List[String]], String] {
     let verb = clone(string.slice(name, 6, list.len(string.as_bytes(name))))
     let at = value(all, "--at")
-    if verb != "horizon"
+    if !served
+        && verb != "horizon"
         && (option.is_some(value(all, "--state")) || option.is_some(value(all, "--context"))) {
         return Error("--state and --context select a served group, not a store directory")
+    }
+    if served
+        && (option.is_some(value(all, "--memory")) || option.is_some(value(all, "--values"))) {
+        return Error("--memory and --values read a store directory, not a served group")
     }
     if let Some(selector) = at {
         if selector != "latest" {
@@ -625,11 +640,17 @@ fn desk_argv(
                         None => "",
                     },
                 )
-            } else if flag == "--json" {
-                list.push(mut argv, "--json")
             }
         }
+        if option.is_some(value(all, "--json")) {
+            list.push(mut argv, "--json")
+        }
     } else if verb == "diff" {
+        if served {
+            return Error(
+                "store diff compares two boundaries, and a served group answers only latest",
+            )
+        }
         if option.is_some(value(all, "--last")) {
             return Error("store diff --last reads a dev session, not a store directory")
         }
@@ -662,7 +683,14 @@ fn desk_argv(
                 "0"
             },
         )
-        list.push(mut argv, "0")
+        list.push(
+            mut argv,
+            if option.is_some(value(all, "--json")) {
+                "1"
+            } else {
+                "0"
+            },
+        )
     } else if verb == "export" {
         if option.is_some(value(all, "--since")) {
             return Ok(None)
@@ -685,65 +713,213 @@ fn desk_argv(
     Ok(Some(take argv))
 }
 
-// The desk prints one `{"key":..,"value":..}` line per row, then `{"next":KEY}` when `--limit`
-// stopped it early.
-fn rows_result(out: String) -> String {
-    let mut rows = string.new()
-    let mut next = "null"
-    let mut at = 0u64
-    while let Some((line, after)) = std.string.next_line(out, at) {
-        at = after
-        if let Some(rest) = std.string.strip_prefix(line, "{\"next\":") {
-            if let Some(key) = std.string.strip_suffix(rest, "}") {
-                next = clone(key)
-            }
-        } else if !string.is_empty(line) {
-            if !string.is_empty(rows) {
-                string.push(mut rows, ",")
-            }
-            string.push(mut rows, line)
-        }
-    }
-    "{\"v\":2,\"command\":\"store rows\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":{\"rows\":[\(rows)],\"next\":\(next)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+// A read that did not answer. `helper` marks a message the Store helper already worded.
+type Unread {
+    exit: render.Exit,
+    code: String,
+    message: String,
+    helper: bool,
 }
 
-fn rows_json(take ran: Result[(u8, Bytes, Bytes), String]) -> render.Output {
+fn unread(message: String) -> Unread {
+    Unread(exit: Class(Invalid()), code: "invalid_input", message: clone(message), helper: false)
+}
+
+fn unserved(what: String) -> Unread {
+    Unread(
+        exit: ForwardedStatus(70),
+        code: "unavailable",
+        message: "\(what) is not served by the Hirsel command line yet",
+        helper: false,
+    )
+}
+
+fn unanswered(status: u8, message: String) -> Unread {
+    let detail = std.string.trim(message)
+    let (exit, code) = service_commands.store_failure(status, detail)
+    Unread(exit: take exit, code: take code, message: clone(detail), helper: true)
+}
+
+fn answer_of(take ran: Result[(u8, Bytes, Bytes), String]) -> Result[(Bytes, Bytes), Unread] {
     match ran {
-        Ok((status, out, err)) => if status == 0 {
-            render.Output(status: 0, out: rows_result(string.lossy_utf8(out)), err: "")
-        } else {
-            let why = string.lossy_utf8(err)
-            render.refusal_output(
-                true,
-                "store rows",
-                "read",
-                ForwardedStatus(status),
-                "refused",
-                std.string.trim(why),
-                None,
-            )
-        },
+        Ok((0, out, err)) => Ok((clone(out), clone(err))),
+        Ok((status, _, err)) => Error(unanswered(status, string.lossy_utf8(err))),
         Error(why) => {
-            let missing = string.starts_with(why, "no pinned ")
-            render.refusal_output(
-                true,
-                "store rows",
-                "read",
-                if missing {
-                    Class(Missing())
-                } else {
-                    Class(Refused())
-                },
-                if missing {
-                    "missing"
-                } else {
-                    "refused"
-                },
-                why,
-                None,
-            )
+            let (exit, code): (render.Exit, String) = if string.starts_with(why, "no pinned ") {
+                (Class(Missing()), "missing")
+            } else {
+                (Class(Refused()), "refused")
+            }
+            Error(Unread(exit: take exit, code: take code, message: clone(why), helper: false))
         },
     }
+}
+
+fn unread_output(command: table.Command, json: bool, why: Unread) -> render.Output {
+    if json {
+        return render.refusal_output(
+            true,
+            command.name,
+            render.mode(command),
+            clone(why.exit),
+            why.code,
+            why.message,
+            None,
+        )
+    }
+    if why.helper {
+        return render.Output(
+            status: render.exit_status(clone(why.exit)),
+            out: "",
+            err: "\(why.message)\n",
+        )
+    }
+    store_err(command.name, clone(why.exit), why.code, why.message)
+}
+
+// The operator socket sits in the host's private state directory, inside or outside the
+// working directory.
+fn state_path(d: Dir, state: String) -> Result[String, String] waits {
+    if string.starts_with(state, "/") {
+        return Ok(clone(state))
+    }
+    let rel = store_dir(d, state)?
+    Ok(prepared_run.absolute_dir(d, rel) ?=> |_| "\(state): cannot resolve the state directory")
+}
+
+fn read_group(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    all: List[(String, Option[String])],
+    group: service_commands.StoreGroup,
+    argv: List[String],
+) -> Result[(Bytes, Bytes), Unread] waits {
+    let incarnation = match group.incarnation {
+        Some(n) => "\(n)",
+        None => "-",
+    }
+    let (
+        cwd,
+        take host_words,
+    ): (String, List[String]) = match (value(all, "--state"), value(all, "--context")) {
+        (Some(_), Some(_)) => {
+            return Error(unread("select the host with --state or --context, not both"))
+        },
+        (
+            Some(state),
+            None
+        ) => (state_path(d, state) ?=> |why| unread(why), ["store-desk", "state"]),
+        (None, context) => {
+            let local = generation_platform.operator_context(clone(context))
+                ?=> |why| unanswered(1, "hirsel store: refused: \(why)")
+            (clone(local.state), ["store-desk", "context", "\(local.hi)", "\(local.lo)"])
+        },
+    }
+    let mut words = take host_words
+    list.push(mut words, clone(group.name))
+    list.push(mut words, take incarnation)
+    for word in argv {
+        list.push(mut words, clone(word))
+    }
+    answer_of(prepared_run.run_fleet_helper(launcher, "fleet_ask", cwd, words))
+}
+
+fn read_desk(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    command: table.Command,
+    all: List[(String, Option[String])],
+    request: parse.Request,
+    json: bool,
+) -> Result[render.Output, Unread] waits {
+    let name = view command.name
+    let usage = "usage: hirsel \(command.usage)"
+    let Some(source) = request.positional else {
+        return Error(unread(usage))
+    }
+    for (
+        taken,
+        what,
+    ) in [
+        (source == "dev" || string.starts_with(source, "dev:"), "dev"),
+        (string.starts_with(source, "@"), "@PROFILE"),
+    ] {
+        if taken {
+            return Error(unserved("\(name) \(what)"))
+        }
+    }
+    let group = match string.strip_prefix(source, "group:") {
+        Some(text) => Some(service_commands.store_group(text) ?=> |why| unread("group:\(why)")),
+        None => None,
+    }
+    let horizon = name == "store horizon"
+    let served = option.is_some(group) && !horizon
+    let argv = match desk_argv(name, all, request.arguments, served) {
+        Ok(Some(take words)) => take words,
+        Ok(None) => return Error(unanswered(1, "hirsel store: refused: NoWindow")),
+        Error(why) => return Error(unread("\(why)\n\(usage)")),
+    }
+    let mut target: Option[String] = None
+    if name == "store export" {
+        let Some(given_out) = value(all, "--out") else {
+            return Error(unread("store export requires --out"))
+        }
+        let rel = relative(given_out) ?=> |why| unread(why)
+        match host.stat(d, clone(rel)) {
+            Error(NotFound) => (),
+            _ => return Error(unread("store export --out requires a new directory")),
+        }
+        target = Some(take rel)
+    }
+    let state = value(all, "--state")
+    let answered = match group {
+        Some(g) if served => read_group(d, launcher, all, g, argv)?,
+        _ => {
+            let rel = match (view group, view state) {
+                (Some(_), None) => {
+                    return Error(unread("hirsel store horizon group:NAME requires --state DIR"))
+                },
+                (Some(g), Some(dir)) => {
+                    let leaf = service_commands.group_leaf(g.name) ?=> |why| unread(why)
+                    store_dir(d, "\(dir)/groups/\(leaf)") ?=> |why| unread(why)
+                },
+                (None, _) => source_dir(d, source) ?=> |why| unread(why),
+            }
+            let input = match state {
+                Some(dir) => horizon_input(launcher, d, dir, clone(group)) ?=> |why| unread(why),
+                None => list.new(),
+            }
+            answer_of(prepared_run.run_store_helper(launcher, "store_desk", [rel], argv, input))?
+        },
+    }
+    let (out, err) = answered
+    let Some(dir) = target else {
+        if json {
+            let entries = if name == "store rows" {
+                "rows"
+            } else {
+                "changes"
+            }
+            let page = service_commands.store_page(entries, string.lossy_utf8(out))
+            return Ok(json_result(command, false, page))
+        }
+        return Ok(render.Output(
+            status: 0,
+            out: string.lossy_utf8(out),
+            err: string.lossy_utf8(err),
+        ))
+    }
+    let files = export_files(argv[1], out)
+        ?=> |why| Unread(exit: Class(Refused()), code: "refused", message: why, helper: false)
+    publish_export(d, dir, files) ?=> |why| unread(why)
+    if json {
+        for (file, data) in files {
+            if file == "manifest.json" {
+                return Ok(json_outcome(command, "Exported", true, string.lossy_utf8(data)))
+            }
+        }
+    }
+    Ok(render.Output(status: 0, out: "\(dir)/manifest.json\n", err: ""))
 }
 
 fn serve_desk(
@@ -752,92 +928,71 @@ fn serve_desk(
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
-    let name = clone(commands[request.command].name)
+    let command = view commands[request.command]
     let all = given(commands, request)
     let json = option.is_some(value(all, "--json"))
-    if json && name != "store rows" {
-        return render.unserved("\(name) --json")
+    match read_desk(d, launcher, command, all, request, json) {
+        Ok(take output) => take output,
+        Error(why) => unread_output(command, json, why),
     }
-    let invalid = scoped fn(why: String) -> render.Output {
-        render.refusal_output(json, name, "read", Class(Invalid()), "invalid_input", why, None)
+}
+
+// Asks the running host, over its private operator socket, to capture a group's Store.
+fn host_capture(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    verb: String,
+    state: String,
+    group: service_commands.StoreGroup,
+) -> Result[Bytes, Unread] waits {
+    let cwd = state_path(d, state) ?=> |why| unread(why)
+    let incarnation = match group.incarnation {
+        Some(n) => "\(n)",
+        None => "-",
     }
-    let Some(source) = request.positional else {
-        return invalid("usage: hirsel \(commands[request.command].usage)")
+    let ran = prepared_run.run_fleet_helper(
+        launcher,
+        "fleet_ask",
+        cwd,
+        [clone(verb), "state", clone(group.name), take incarnation],
+    )
+    let (out, _) = answer_of(take ran)?
+    Ok(out)
+}
+
+fn host_group(
+    command: table.Command,
+    all: List[(String, Option[String])],
+) -> Result[(String, service_commands.StoreGroup), Unread] {
+    let (Some(state), Some(text)) = (value(all, "--state"), value(all, "--group")) else {
+        return Error(unread("usage: hirsel \(command.usage)"))
     }
-    if source == "dev" || string.starts_with(source, "dev:") {
-        return render.unserved("\(name) dev")
+    let group = service_commands.store_group(text) ?=> |why| unread("--group \(why)")
+    Ok((state, group))
+}
+
+fn host_snapshot(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    command: table.Command,
+    all: List[(String, Option[String])],
+    request: parse.Request,
+) -> Result[(), Unread] waits {
+    let (state, group) = host_group(command, all)?
+    let Some(output) = value(all, "-o") else {
+        return Error(unread("usage: hirsel \(command.usage)"))
     }
-    if string.starts_with(source, "group:") {
-        return render.unserved("\(name) group:")
+    if option.is_some(value(all, "--release"))
+        || option.is_some(request.positional)
+        || !list.is_empty(request.arguments) {
+        return Error(unread("usage: hirsel \(command.usage)"))
     }
-    if string.starts_with(source, "@") {
-        return render.unserved("\(name) @PROFILE")
+    let rel = relative(output) ?=> |why| unread(why)
+    let taken = host_capture(d, launcher, "store-snapshot", state, group)?
+    if let Error(e) = std.file.write(d, rel, taken) {
+        return Error(unread("\(output): \(io_message(e))"))
     }
-    let argv = match desk_argv(name, all, request.arguments) {
-        Ok(Some(take words)) => take words,
-        Ok(None) => return if json {
-            render.refusal_output(
-                true,
-                name,
-                "read",
-                Class(Refused()),
-                "refused",
-                "refused: NoWindow",
-                None,
-            )
-        } else {
-            no_window()
-        },
-        Error(why) => return invalid("\(why)\nusage: hirsel \(commands[request.command].usage)"),
-    }
-    let rel = match source_dir(d, source) {
-        Ok(take rel) => take rel,
-        Error(why) => return invalid(why),
-    }
-    let mut input: Bytes = list.new()
-    if let Some(state) = value(all, "--state") {
-        input = match horizon_input(launcher, d, state) {
-            Ok(take lines) => take lines,
-            Error(why) => return invalid(why),
-        }
-    }
-    let mut out: Option[String] = None
-    if name == "store export" {
-        let Some(given_out) = value(all, "--out") else {
-            return invalid("store export requires --out")
-        }
-        let target = match relative(given_out) {
-            Ok(take rel) => take rel,
-            Error(why) => return invalid(why),
-        }
-        match host.stat(d, clone(target)) {
-            Error(NotFound) => (),
-            _ => return invalid("store export --out requires a new directory"),
-        }
-        out = Some(take target)
-    }
-    let ran = prepared_run.run_store_helper(launcher, "store_desk", [clone(rel)], argv, input)
-    if json {
-        return rows_json(take ran)
-    }
-    let Some(target) = out else {
-        return helper_output(name, take ran)
-    }
-    let (status, stream, err) = match ran {
-        Ok(take done) => take done,
-        Error(why) => return helper_output(name, Error(clone(why))),
-    }
-    if status != 0 {
-        return render.Output(status, out: "", err: string.lossy_utf8(err))
-    }
-    let files = match export_files(clone(argv[1]), stream) {
-        Ok(take files) => take files,
-        Error(why) => return store_err(name, Class(Refused()), "refused", why),
-    }
-    match publish_export(d, clone(target), files) {
-        Ok(()) => render.Output(status: 0, out: "\(target)/manifest.json\n", err: ""),
-        Error(why) => invalid(why),
-    }
+    Ok(())
 }
 
 fn serve_tool(
@@ -1021,17 +1176,35 @@ fn custody_root(
     Ok((take given, take rel))
 }
 
-fn json_result(command: table.Command, applied: bool, result: String) -> render.Output {
-    let outcome = if applied {
-        "{\"kind\":\"Applied\",\"effect\":\"committed\"}"
+fn json_outcome(
+    command: table.Command,
+    kind: String,
+    committed: bool,
+    result: String,
+) -> render.Output {
+    let effect = if committed {
+        "committed"
     } else {
-        "{\"kind\":\"Observed\",\"effect\":\"none\"}"
+        "none"
     }
     let contract = render.mode(command)
     render.Output(
         status: 0,
-        out: "{\"v\":2,\"command\":\"\(command.name)\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":\(outcome),\"result\":\(std.string.trim(result)),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        out: "{\"v\":2,\"command\":\"\(command.name)\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\"},\"result\":\(std.string.trim(result)),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
         err: "",
+    )
+}
+
+fn json_result(command: table.Command, applied: bool, result: String) -> render.Output {
+    json_outcome(
+        command,
+        if applied {
+            "Applied"
+        } else {
+            "Observed"
+        },
+        applied,
+        result,
     )
 }
 
@@ -1225,7 +1398,45 @@ fn serve_custody(
     render.Output(status, out: "", err: string.lossy_utf8(err))
 }
 
-fn backup_sealed(
+// The committed backup `target` already holds, so a caller that lost the reply gets the same one.
+fn repeated_backup(
+    launcher: prepared_run.Launcher,
+    name: String,
+    target: String,
+    root: String,
+    display: String,
+) -> Result[Option[String], render.Output] waits {
+    let repeat = prepared_run.run_store_helper(
+        launcher,
+        "store_tool",
+        [clone(target), clone(root)],
+        ["repeat-backup", clone(display)],
+        b"",
+    )
+    let raw = helper_answer(name, take repeat)?
+    answer_line(name, raw)
+}
+
+fn seal_capture(
+    launcher: prepared_run.Launcher,
+    name: String,
+    capture: String,
+    store_id: String,
+    target: String,
+    root: String,
+    display: String,
+) -> render.Output waits {
+    let ran = generation_platform.run_custody(
+        launcher,
+        Checkpoint,
+        [clone(capture), clone(target), clone(root)],
+        [clone(store_id), clone(display)],
+        b"",
+    )
+    helper_output(name, take ran)
+}
+
+fn backup_stopped(
     d: Dir,
     launcher: prepared_run.Launcher,
     name: String,
@@ -1234,29 +1445,11 @@ fn backup_sealed(
     root: String,
     display: String,
 ) -> render.Output waits {
-    let repeat = prepared_run.run_store_helper(
-        launcher,
-        "store_tool",
-        [clone(target), clone(root)],
-        ["repeat-backup", clone(display)],
-        b"",
-    )
-    let raw = match helper_answer(name, take repeat) {
-        Ok(take found) => take found,
-        Error(output) => return output,
-    }
-    let repeated = match answer_line(name, raw) {
-        Ok(take found) => take found,
-        Error(output) => return output,
-    }
-    if let Some(line) = repeated {
-        return render.Output(status: 0, out: clone(line), err: "")
-    }
     let capture = match scratch(d, ".hirsel-backup-") {
         Ok(take made) => take made,
         Error(why) => return invalid(name, why),
     }
-    let seal = scoped fn() -> render.Output waits {
+    let seal = scoped fn() -> Result[render.Output, render.Output] waits {
         let ran = prepared_run.run_store_helper(
             launcher,
             "store_tool",
@@ -1264,26 +1457,72 @@ fn backup_sealed(
             ["backup"],
             b"",
         )
-        let raw = match helper_answer(name, take ran) {
-            Ok(take found) => take found,
-            Error(output) => return output,
-        }
-        let (hi, lo) = match answer_stamp(name, raw) {
-            Ok(found) => found,
-            Error(output) => return output,
-        }
-        let ran = generation_platform.run_custody(
-            launcher,
-            Checkpoint,
-            [clone(capture), clone(target), clone(root)],
-            ["\(hi:016x)\(lo:016x)", clone(display)],
-            b"",
-        )
-        helper_output(name, take ran)
+        let raw = helper_answer(name, take ran)?
+        let (hi, lo) = answer_stamp(name, raw)?
+        Ok(seal_capture(launcher, name, capture, "\(hi:016x)\(lo:016x)", target, root, display))
     }
-    let sealed = seal()
+    let sealed = match seal() {
+        Ok(take output) => take output,
+        Error(take output) => take output,
+    }
     let _ = host.remove_tree(d, capture)
     take sealed
+}
+
+fn backup_group(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    command: table.Command,
+    state: String,
+    group: service_commands.StoreGroup,
+    target: String,
+    root: String,
+    display: String,
+) -> render.Output waits {
+    let name = view command.name
+    // The capture lies beneath the state directory, which the working directory must contain.
+    let base = match store_dir(d, state) {
+        Ok(take rel) => take rel,
+        Error(why) => return invalid(name, why),
+    }
+    let answer = match host_capture(d, launcher, "store-backup", state, group) {
+        Ok(raw) => string.lossy_utf8(raw),
+        Error(why) => return unread_output(command, false, why),
+    }
+    if answer == "offline" {
+        if option.is_some(group.incarnation) {
+            let ran = prepared_run.run_store_helper(
+                launcher,
+                "store_desk",
+                ["\(base)/catalog"],
+                group_pins(Some(clone(group))),
+                b"",
+            )
+            if let Error(output) = helper_answer(name, take ran) {
+                return output
+            }
+        }
+        let leaf = match service_commands.group_leaf(group.name) {
+            Ok(take text) => take text,
+            Error(why) => return invalid(name, why),
+        }
+        let store = "\(base)/groups/\(leaf)"
+        return backup_stopped(d, launcher, name, store, target, root, display)
+    }
+    let mut words: List[String] = []
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(answer, at, " ") {
+        at = next
+        list.push(mut words, clone(word))
+    }
+    if list.len(words) != 3 {
+        return malformed(name)
+    }
+    let owner = "\(std.hex.encode(string.as_bytes(group.name)))-\(words[1])"
+    let capture = "\(base)/scratch/\(owner)/\(words[2])"
+    let sealed = seal_capture(launcher, name, capture, words[0], target, root, display)
+    let _ = host.remove_tree(d, capture)
+    sealed
 }
 
 fn serve_backup(
@@ -1292,22 +1531,52 @@ fn serve_backup(
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
-    let name = clone(commands[request.command].name)
-    let usage = "usage: hirsel \(commands[request.command].usage)"
-    let Some(source) = request.positional else {
+    let command = view commands[request.command]
+    let name = clone(command.name)
+    let usage = "usage: hirsel \(command.usage)"
+    let all = given(commands, request)
+    let hosted = option.is_some(value(all, "--state")) || option.is_some(value(all, "--group"))
+    let served = if hosted {
+        match host_group(command, all) {
+            Ok(take found) => Some(take found),
+            Error(why) => return unread_output(command, false, why),
+        }
+    } else {
+        None
+    }
+    let Some(first) = request.positional else {
         return invalid(name, usage)
     }
-    if list.len(request.arguments) != 1 {
+    let operands = if hosted {
+        0u64
+    } else {
+        1u64
+    }
+    if list.len(request.arguments) != operands {
         return invalid(name, usage)
     }
-    let given_target = clone(request.arguments[0])
-    let (display, root) = match custody_root(d, given(commands, request), false) {
+    let given_target = if hosted {
+        clone(first)
+    } else {
+        clone(request.arguments[0])
+    }
+    let custody: List[(String, Option[String])] = [
+        match (value(all, "--custody"), view served) {
+            (Some(dir), _) => ("--custody", Some(clone(dir))),
+            (None, Some((state, _))) => ("--custody", Some(clone(state))),
+            (None, None) => return invalid(name, "--custody is required"),
+        },
+    ]
+    let (display, root) = match custody_root(d, custody, false) {
         Ok(take found) => take found,
         Error(why) => return invalid(name, why),
     }
-    let store = match store_dir(d, source) {
-        Ok(take rel) => take rel,
-        Error(why) => return invalid(name, why),
+    let mut store = string.new()
+    if !hosted {
+        store = match store_dir(d, first) {
+            Ok(take rel) => take rel,
+            Error(why) => return invalid(name, why),
+        }
     }
     let target = match relative(clone(given_target)) {
         Ok(take rel) => take rel,
@@ -1324,7 +1593,16 @@ fn serve_backup(
         },
         Error(e) => return invalid(name, "\(given_target): \(io_message(e))"),
     }
-    let output = backup_sealed(d, launcher, name, store, clone(target), root, display)
+    let output = match repeated_backup(launcher, name, target, root, display) {
+        Error(output) => output,
+        Ok(Some(line)) => render.Output(status: 0, out: line, err: ""),
+        Ok(None) => match served {
+            Some(
+                (state, group),
+            ) => backup_group(d, launcher, command, state, group, target, root, display),
+            None => backup_stopped(d, launcher, name, store, target, root, display),
+        },
+    }
     if output.status != 0 && created {
         let _ = host.remove_tree(d, target)
     }
@@ -1528,8 +1806,9 @@ fn serve_restore(
     let name = clone(command.name)
     let usage = "usage: hirsel \(command.usage)"
     let all = given(commands, request)
+    let json = option.is_some(value(all, "--json"))
     if option.is_some(value(all, "--context")) {
-        return render.unserved("store restore --context")
+        return unread_output(command, json, unserved("store restore --context"))
     }
     let (
         Some(from),
@@ -1539,7 +1818,7 @@ fn serve_restore(
         return invalid(name, usage)
     }
     if string.starts_with(from, "@") {
-        return render.unserved("store restore from a Bucket Place profile")
+        return unread_output(command, json, unserved("store restore from a Bucket Place profile"))
     }
     let selector = match selector_words(target) {
         Ok(take words) => take words,
@@ -1604,7 +1883,7 @@ fn serve_restore(
                     selector,
                     epoch,
                     config,
-                    option.is_some(value(all, "--json")),
+                    json,
                 )
             }
             let _ = host.remove_tree(d, work)
@@ -1632,7 +1911,11 @@ pub fn serve(
             parse.has_option(commands, request, "--state")
                 || parse.has_option(commands, request, "--group")
         ) {
-        return render.unserved("store snapshot --state")
+        let command = view commands[request.command]
+        return match host_snapshot(d, launcher, command, given(commands, request), request) {
+            Ok(()) => render.Output(status: 0, out: "", err: ""),
+            Error(why) => unread_output(command, false, why),
+        }
     }
     if name == "store snapshot"
         || name == "store rehearse"
@@ -1654,10 +1937,6 @@ pub fn serve(
         return serve_custody(d, launcher, commands, request)
     }
     if name == "store backup" {
-        if parse.has_option(commands, request, "--state")
-            || parse.has_option(commands, request, "--group") {
-            return render.unserved("store backup --state")
-        }
         return serve_backup(d, launcher, commands, request)
     }
     if name == "store repair" {
