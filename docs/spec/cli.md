@@ -1529,11 +1529,13 @@ builder in `trusted` reads it like any depot: every catalog, index and entry
 is checked against the builder's signature again, so a damaged or foreign
 directory only misses.
 
-`hirsel cache info --json` reports in `result` the depot form (`hpack`), the `file://`
-depot directory, the store version, compiler identity and host that scope its
-catalogs, the trusted builder IDs, trusted checker IDs, the signer ID and the
-transfer limits. It includes the compiler store path, capacity, and an
-`export_key` and `restore_prefix` for CI.
+`hirsel cache info --json` reports in `result` the depot form (`format`, always `hpack`),
+its URL (`depot`) and, for a `file://` depot, its directory (`location`), the
+`store_version`, `compiler` identity, `host` and `namespace` that scope its
+catalogs, the `trusted_builders` IDs, `trusted_checkers` IDs, the `signer` ID and the
+transfer `limits`. `store` holds the compiler store's path, files, bytes and capacity.
+`restore_prefix` and `export_key`, which appends the `cache_key` below, name a saved
+export for CI. A configuration or signing key it cannot read exits 1.
 
 The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
 `$HOME/.cache/hirsel`) keeps three directories: the compiler store with its
@@ -1610,8 +1612,8 @@ refused. Its JSON reply reports `result.stored` on success.
 
 Use the `result.cache_key` returned by `hirsel -C DIR cache info --json` verbatim
 as the Actions cache key. The command discovers the workspace containing DIR.
-It returns null when the workspace, its lock, or builder identity is absent.
-The lowercase SHA-256 digest binds the depot form, store version,
+It is null when the workspace, its lock, or builder identity is absent.
+The lowercase SHA-256 digest binds the depot form, store version, namespace,
 sorted builder IDs (trusted keys plus the signer), sorted trusted checker IDs, compiler identity,
 host triple, installed receipt's archive SHA-256 (null for a local compiler),
 sorted target set, build-settings fingerprint, and SHA-256 of the exact

@@ -5,20 +5,10 @@ pub fn serve_cache(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
+    release: Option[String],
+    containing: scoped fn(String) -> Result[Option[(Dir, String)], String] waits,
 ) -> render.Output waits {
     let cmd = view commands[request.command]
-    if cmd.name == "cache info" {
-        for opt in request.options {
-            let names = view cmd.options[opt.option].names
-            if opt_has_name(names, "-C") || opt_has_name(names, "--dir") {
-                if let Some(dir_raw) = clone(opt.value) {
-                    if option.is_some(norm_dir_rel(clone(dir_raw))) {
-                        let _ = load_workspace_at(d, clone(dir_raw))
-                    }
-                }
-            }
-        }
-    }
     if cmd.name == "cache stats" {
         if let Some(out) = cache_stats(commands, request) {
             return out
@@ -26,8 +16,19 @@ pub fn serve_cache(
     }
     let out = cache_cli_core.serve_cache_pure(commands, request, prepared_run.host_triple())
     if cmd.name == "cache info" && out.status == render.exit_status(Class(Blocked())) {
-        if let Some(info) = cache_info(launcher, commands, request) {
-            return info
+        match cache_info(launcher, commands, request, release, containing) {
+            Ok(Some(info)) => return info,
+            Ok(None) => {},
+            Error(
+                why,
+            ) => return cache_cli_core.cache_error_output(
+                "cache info",
+                "read",
+                parse.has_option(commands, request, "--json"),
+                Class(Negative()),
+                "filesystem",
+                why,
+            ),
         }
     }
     if cmd.name == "cache gc"
@@ -175,49 +176,127 @@ fn evict_oldest(
     Ok("\(name): freed \(freed) bytes in \(removed) files, kept \(kept) bytes\(excess)\n")
 }
 
-// The local store, the active compiler and the remote Depot client, with the
-// lookup outcomes every process has appended to each store's `events`.
+// The archive this installation was unpacked from, by the receipt its installer left. None for a
+// compiler no installer placed.
+fn installed_archive(
+    launcher: prepared_run.Launcher,
+    release: Option[String],
+) -> Result[Option[String], String] waits {
+    let prefix = prepared_run.toolchain_prefix(launcher)?
+    let Ok((dir, _, _)) = prepared_run.readonly_dir(prefix) else {
+        return Error("\(prefix): cannot open it")
+    }
+    let name = "install-receipt.json"
+    if let Error(NotFound) = host.stat(dir, name) {
+        return Ok(None)
+    }
+    let raw = self_host.read_regular_bounded(dir, name, 1048576) ?=> |why| "\(prefix)/\(why)"
+    if let (Some(version), Some(text)) = (release, string.view_utf8(raw)) {
+        if let Some(
+            (_, take archive, _),
+        ) = startup_version_core.parse_standalone_receipt_json(
+            text,
+            string.as_bytes(prefix),
+            version,
+            prepared_run.host_triple(),
+            name,
+        ) {
+            return Ok(Some(take archive))
+        }
+    }
+    Error("\(prefix)/\(name) does not describe this installation")
+}
+
+// None when there is no lock to bind a cache key to.
+fn locked_workspace(
+    root: Dir,
+    member: String,
+) -> Result[Option[cache_info_core.Workspace], String] waits {
+    let Some(take at) = dep_edit_core.dep_norm_dir_rel(clone(member)) else {
+        return Error("\(member): not a workspace member")
+    }
+    let ws = dep_edit_cli.ops_discover_at(root, map.new(), at, false)?
+    let path = join_rel(ws.root_rel, "hirsel.lock")
+    if let Error(NotFound) = host.stat(root, path) {
+        return Ok(None)
+    }
+    let lock = self_host.read_regular_bounded(root, path, 67108864)?
+    let mut declared: List[(String, String, String)] = []
+    for m in ws.members {
+        for row in cache_info_core.declared(m.doc, m.node, m.id) ?=> |why| "\(m.id): \(why)" {
+            list.push(mut declared, clone(row))
+        }
+    }
+    Ok(Some(cache_info_core.Workspace(lock: take lock, declared: take declared)))
+}
+
+// None when no user cache root is configured, leaving the standalone refusal.
 fn cache_info(
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
-) -> Option[render.Output] waits {
-    let json = parse.has_option(commands, request, "--json")
-    let Ok(Some(path)) = generation_platform.cache_root() else {
-        return None
+    release: Option[String],
+    containing: scoped fn(String) -> Result[Option[(Dir, String)], String] waits,
+) -> Result[Option[render.Output], String] waits {
+    let host_name = prepared_run.host_triple()
+    let job = cache_info_core.job(commands, request, host_name)?
+    let Ok(Some(base)) = generation_platform.cache_root() else {
+        return Ok(None)
     }
     let Ok(root) = prepared_run.cache_root_dir() else {
-        return None
+        return Ok(None)
     }
-    let Ok((entries, size)) = class_usage(root, "native-build-cache") else {
-        return None
+    let store = "native-build-cache"
+    let (entries, size) = class_usage(root, store) ?=> |path| "cannot read the cache entry \(path)"
+    let mut capacity = root_state.DEFAULT_CAPACITY
+    if class_present(root, store)? {
+        let format = "\(store)/FORMAT"
+        let held = self_host.read_regular_bounded(root, format, root_state.FORMAT_BOUND)?
+        let root_state.Current(recorded) = root_state.parse_format(held) else {
+            return Error("\(store) is not a build cache of this format")
+        }
+        capacity = recorded
     }
-    let (hits, misses, fallbacks) = lookup_events(root, "native-build-cache")
+    let depot = self_host.depot_settings(launcher, commands, request)?
+    let signer = match view depot {
+        Some(settings) => match self_host.depot_signer(settings)? {
+            Some(own) => Some(depot_cache.builder_key(own)),
+            None => None,
+        },
+        None => None,
+    }
+    let mut given = "."
+    for opt in request.options {
+        if commands[request.command].options[opt.option].names[0] == "-C" {
+            given = option.unwrap_or(clone(opt.value), take given)
+        }
+    }
+    let workspace = match containing(given)? {
+        Some((dir, member)) => locked_workspace(dir, member)?,
+        None => None,
+    }
     let (pass_hits, pass_misses, _) = lookup_events(root, prepared_run.DEFAULT_TEST_STORE)
     let (client, offline) = prepared_run.remote_status(launcher)
-    let remote = if !client {
-        "absent"
-    } else if offline {
-        "offline"
-    } else {
-        "ready"
-    }
-    let compiler = std.hex.encode(prepared_run.compiler_digest(launcher))
-    let mut body = "{\"store\":{\"path\":"
-    std.json.push_quoted(mut body, "\(path)/native-build-cache")
-    body = "\(body),\"entries\":\(entries),\"bytes\":\(size)},\"compiler\":\"\(compiler)\""
-    body = "\(body),\"remote\":{\"client\":\"\(remote)\",\"mode\":\"read-only\"}"
-    body = "\(body),\"lookups\":{\"hits\":\(hits),\"misses\":\(misses),\"fallbacks\":\(fallbacks)}"
-    body = "\(body),\"test_passes\":{\"hits\":\(pass_hits),\"misses\":\(pass_misses)}}"
-    if json {
-        return Some(render.Output(
-            status: 0,
-            out: "{\"v\":2,\"command\":\"cache info\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(body),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
-            err: "",
-        ))
-    }
-    let text = "store      \(path)/native-build-cache (\(entries) files, \(size) bytes)\ncompiler   \(compiler)\nremote     \(remote) (read-only Depot)\nlookups    \(hits) hits, \(misses) misses, \(fallbacks) fallbacks\ntest runs  \(pass_hits) cached, \(pass_misses) misses\n"
-    Some(render.Output(status: 0, out: take text, err: ""))
+    let report = cache_info_core.Report(
+        host: take host_name,
+        compiler: std.hex.encode(prepared_run.compiler_digest(launcher)),
+        archive: installed_archive(launcher, release)?,
+        depot: take depot,
+        signer: take signer,
+        store: cache_info_core.Usage(path: "\(base)/\(store)", entries, size, capacity),
+        client: if !client {
+            "absent"
+        } else if offline {
+            "offline"
+        } else {
+            "ready"
+        },
+        lookups: lookup_events(root, store),
+        test_passes: (pass_hits, pass_misses),
+        job: take job,
+        workspace: take workspace,
+    )
+    Ok(Some(cache_info_core.output(report, parse.has_option(commands, request, "--json"))))
 }
 
 // Hit, miss and fallback marks in a store's append-only `events` file.
