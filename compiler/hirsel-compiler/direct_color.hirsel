@@ -1,0 +1,228 @@
+// The order names choose registers in. A name that shares its registers with fewer others
+// than there are always finds one, whatever the others take, so it chooses after them; when
+// every name left is crowded, the one that gains least for the room it takes chooses last.
+
+const NEVER: u64 = 18446744073709551615
+
+type Crowd {
+    // The registers each name may take, a bit each, and how many.
+    may: List[u64],
+    room: List[u64],
+    // The names left that could take a register of each, and what a register saves it.
+    degree: List[u64],
+    gain: List[u64],
+    left: List[bool]
+}
+
+fn crowd(clash: Clash, limits: Limits, regs: List[u8], order: List[u64], names: u64) -> Crowd {
+    let mut out = Crowd(
+        may: ir.empty_list(),
+        room: ir.empty_list(),
+        degree: ir.empty_list(),
+        gain: ir.empty_list(),
+        left: ir.empty_list(),
+    )
+    ir.fill(mut out.may, names, 0)
+    ir.fill(mut out.room, names, 0)
+    ir.fill(mut out.degree, names, 0)
+    ir.fill(mut out.gain, names, 0)
+    ir.fill(mut out.left, names, false)
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        out.left[x] = true
+        out.gain[x] = worth_of(limits, x)
+        if clash.spill[x] {
+            continue
+        }
+        for r in regs {
+            if available(limits, x, r) {
+                out.may[x] = out.may[x] | (1u64 << int.widen::[u8, u64](r))
+            }
+        }
+        out.room[x] = int.widen(int.count_ones(out.may[x]))
+    }
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        for w in 0u64 .. clash.words {
+            let mut bits = clash.rows[x * clash.words + w]
+            while bits != 0 {
+                let y = w * 64 + int.widen(int.trailing_zeros(bits))
+                bits = bits & (bits - 1)
+                if out.may[y] & out.may[x] != 0 {
+                    out.degree[x] += 1
+                }
+            }
+        }
+    }
+    out
+}
+
+// Reorder `order`, which holds the names from the one a register saves most, where that is
+// known.
+fn by_room(clash: Clash, limits: Limits, regs: List[u8], names: u64, mut order: List[u64]) -> bool {
+    if list.is_empty(limits.value) {
+        return false
+    }
+    let mut c = crowd(clash, limits, regs, order, names)
+    let mut free: List[u64] = ir.empty_list()
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        if c.degree[x] < c.room[x] || c.room[x] == 0 {
+            ir.push(mut free, x)
+        }
+    }
+    let mut crowded = ir.dup(order)
+    let mut at = list.len(order)
+    while at > 0 {
+        let x = if let Some(x) = ir.pop(mut free) {
+            x
+        } else {
+            least(c, mut crowded)
+        }
+        if !c.left[x] {
+            continue
+        }
+        c.left[x] = false
+        at -= 1
+        order[at] = x
+        for w in 0u64 .. clash.words {
+            let mut bits = clash.rows[x * clash.words + w]
+            while bits != 0 {
+                let y = w * 64 + int.widen(int.trailing_zeros(bits))
+                bits = bits & (bits - 1)
+                if c.left[y] && c.may[y] & c.may[x] != 0 {
+                    c.degree[y] -= 1
+                    if c.degree[y] + 1 == c.room[y] {
+                        ir.push(mut free, y)
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+// The name left in `crowded` that gains least for each name it is in the way of.
+fn least(c: Crowd, mut crowded: List[u64]) -> u64 {
+    let mut kept = 0u64
+    let mut best = 0u64
+    let mut low = NEVER
+    for i in 0u64 .. list.len(crowded) {
+        let x = crowded[i] & (MAX_NAMES - 1)
+        if !c.left[x] {
+            continue
+        }
+        crowded[kept] = x
+        kept += 1
+        let each = c.gain[x] / (c.degree[x] + 1)
+        if each <= low {
+            low = each
+            best = x
+        }
+    }
+    ir.truncate(mut crowded, kept)
+    best
+}
+
+// Where each name lives, how many words the frame gives those without a register, and what
+// registers would have saved them.
+type Colors {
+    locs: List[machine.Loc],
+    spills: u64,
+    lost: u64
+}
+
+// Give each name of `order` in turn the first register its neighbours leave, or a word.
+fn color(
+    clash: Clash,
+    f: frame.Frame,
+    regs: List[u8],
+    spill_base: u64,
+    hints: List[u64],
+    limits: Limits,
+    order: List[u64],
+    fixed: List[machine.Loc],
+) -> Colors {
+    let names = list.len(fixed)
+    let mut locs = clone(fixed)
+    let mut done: List[bool] = ir.empty_list()
+    ir.fill(mut done, names, true)
+    for key in order {
+        done[key & (MAX_NAMES - 1)] = false
+    }
+    let mut spill_slot: List[u64] = ir.empty_list()
+    ir.fill(mut spill_slot, names, NO_SPILL)
+    let mut seen_slot: List[u64] = ir.empty_list()
+    let mut spill_count = 0u64
+    let mut lost = 0u64
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        let stamp = x + 1
+        let try_reg = !clash.spill[x] && list.len(regs) > 0
+        let mut taken: Inline[u64, 4] = [0; 4]
+        for w in 0u64 .. clash.words {
+            let mut bits = clash.rows[x * clash.words + w]
+            while bits != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(bits))
+                let y = w * 64 + bit
+                bits = bits & (bits - 1)
+                if !done[y] {
+                    continue
+                }
+                if let machine.Reg(r) = locs[y] {
+                    let k: u64 = int.widen(r)
+                    taken[k / 64] = taken[k / 64] | (1u64 << ir.narrow(k % 64))
+                }
+                if spill_slot[y] != NO_SPILL {
+                    seen_slot[spill_slot[y]] = stamp
+                }
+            }
+        }
+        let mut chosen: Option[u8] = None
+        if try_reg {
+            let want = preferred(hints, x, locs, limits)
+            for r in 0u64 .. list.len(regs) {
+                let k: u64 = int.widen(regs[r])
+                if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0
+                    && available(limits, x, regs[r]) {
+                    if chosen == None || want == Some(regs[r]) {
+                        chosen = Some(regs[r])
+                    }
+                    if want == None || want == Some(regs[r]) {
+                        break
+                    }
+                }
+            }
+        }
+        done[x] = true
+        if let Some(r) = chosen {
+            locs[x] = machine.Reg(r)
+            continue
+        }
+        if try_reg && !list.is_empty(limits.value) {
+            lost += worth_of(limits, x)
+        }
+        if f.homes[x] != frame.NO_HOME {
+            locs[x] = machine.Slot(f.homes[x])
+            continue
+        }
+        if in_range(limits.wides, x) {
+            continue
+        }
+        let mut slot = NO_SPILL
+        for s in 0u64 .. spill_count {
+            if seen_slot[s] != stamp {
+                slot = s
+                break
+            }
+        }
+        if slot == NO_SPILL {
+            slot = spill_count
+            spill_count += 1
+            ir.push(mut seen_slot, 0)
+        }
+        spill_slot[x] = slot
+        locs[x] = machine.Slot(spill_base + slot * 8)
+    }
+    Colors(locs: take locs, spills: spill_count, lost: lost)
+}
