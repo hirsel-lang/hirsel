@@ -193,7 +193,9 @@ A canary checks notices and both exact clean install-and-run results.
 Prerelease and canary builds produce both Linux hosts on the x86-64 signing host.
 It checks each host's glibc floor and smokes a clean install before it publishes.
 The ARM64 smoke runs in a `linux/arm64` container under the host's QEMU 9.2 or
-later, registered with binfmt under the open-binary flag (`O`). Signing refuses a missing or extra Linux host. Stable promotion takes `--stable-run RUN` and checks
+later, registered with binfmt under the open-binary flag (`O`). Assembly runs the
+ARM64 CLI under the `qemu-aarch64` on `PATH`, which must also be 9.2 or later: older
+ones do not report mount IDs, and the CLI then refuses its own toolchain files. Signing refuses a missing or extra Linux host. Stable promotion takes `--stable-run RUN` and checks
 the full green release and attested exact Linux inventory before it signs a
 pointer. Signing keys remain on that host.
 
