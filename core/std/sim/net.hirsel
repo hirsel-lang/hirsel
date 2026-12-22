@@ -78,6 +78,19 @@ type Flight {
     count: u64
 }
 
+// A Recv that found nothing to take, and its place among the waiting calls.
+type Parked {
+    turn: u64,
+    call: Call[NetOp]
+}
+
+// A parked Recv to try again, in `pass` at its place `turn`.
+type Woken: ordered {
+    pass: u64,
+    turn: u64,
+    socket: u64
+}
+
 type State {
     next_id: u64,
     ephemeral: u64,
@@ -98,6 +111,14 @@ type State {
     tls_results: Map[u64, Result[Handshake, TlsFailure]],
     ready_waiters: Map[u64, Call[NetOp]],
     accept_waiters: Map[u64, Call[NetOp]],
+    // Waiting calls are tried in order of `turn`, over and over until a pass
+    // answers none. A parked Recv has no effect until its socket wakes, so a
+    // pass skips the rest.
+    parked: Map[u64, Parked],
+    woken: Heap[Woken],
+    turns: u64,
+    pass: u64,
+    turn: u64,
     // In arrival order: every send waits the same latency and the clock never
     // goes back, so arrivals join at the back.
     flight: Deque[Flight]
@@ -726,10 +747,10 @@ fn deadlines(state: State) -> List[(u64, u64, bool)] {
 }
 
 // Whether a send of `id` still waits; a withdrawn call has no payload.
-fn sending(pending: Deque[Call[NetOp]], id: u64) -> bool {
+fn sending(pending: Deque[(u64, Call[NetOp])], id: u64) -> bool {
     let mut none: Bytes = []
     for i in 0 .. deque.len(pending) {
-        let c = option.unwrap(deque.get(pending, i))
+        let (_, c) = option.unwrap(deque.get(pending, i))
         let op = provide.net_op(c)
         if waiter(op) == Some((id, 1)) {
             let tail = match op {
@@ -744,7 +765,7 @@ fn sending(pending: Deque[Call[NetOp]], id: u64) -> bool {
 
 // Ends each socket whose user timeout ran out. Its peer hears nothing: the
 // link carries neither a reset nor a FIN.
-fn expire(mut state: State, clock: Clock, pending: Deque[Call[NetOp]]) {
+fn expire(mut state: State, clock: Clock, pending: Deque[(u64, Call[NetOp])]) {
     let running = deadlines(state)
     if list.len(running) == 0 {
         return
@@ -763,6 +784,7 @@ fn expire(mut state: State, clock: Clock, pending: Deque[Call[NetOp]]) {
                     p.info.black_holed = true
                 },
             )
+            unpark(mut state, id)
         }
         let _ = map.remove(mut state.waiting, id)
     }
@@ -774,13 +796,36 @@ fn wake_accept(n: Network, mut state: State, id: u64, mut s: Served[NetOp]) {
     }
 }
 
+// A socket that wakes ahead of the current turn is tried in this pass, and one
+// behind it in the next.
+fn unpark(mut state: State, id: u64) {
+    let turn = match map.get(state.parked, id) {
+        Some(p) => p.turn,
+        None => return
+    }
+    let pass = if turn > state.turn {
+        state.pass
+    } else {
+        state.pass + 1
+    }
+    heap.push(mut state.woken, Woken(pass, turn, socket: id))
+}
+
 fn wake_ready(n: Network, mut state: State, id: u64, mut s: Served[NetOp]) {
+    unpark(mut state, id)
     if let Some(take waiting) = map.remove(mut state.ready_waiters, id) {
         let _ = ready(n, mut state, id, mut s, take waiting)
     }
 }
 
 fn wake_all_ready(n: Network, mut state: State, mut s: Served[NetOp]) {
+    let mut idle: List[u64] = list.with_capacity(map.len(state.parked))
+    for (id, _) in state.parked {
+        list.push(mut idle, id)
+    }
+    for id in idle {
+        unpark(mut state, id)
+    }
     if map.len(state.ready_waiters) == 0 {
         return
     }
@@ -1803,20 +1848,33 @@ fn same_waiter(old: NetOp, incoming: NetOp) -> bool noalloc {
     }
 }
 
+// `same_waiter` for the parked Recvs, one per socket.
+fn withdraw(mut state: State, incoming: NetOp) {
+    let id = match incoming {
+        Released(id: id, part: Whole) | Released(id: id, part: Read) => id,
+        _ => match waiter(incoming) {
+            Some((id, 0)) => id,
+            _ => return
+        }
+    }
+    let _ = map.remove(mut state.parked, id)
+}
+
 // With no cuts configured, a waiting Send has filled its pipe. Landing
 // bytes changes their visibility, but only a receive can free that space.
 // Readiness and receive use a different linear half and cannot withdraw it.
 fn blocked_send(
     n: Network,
-    pending: Deque[Call[NetOp]],
+    state: State,
+    pending: Deque[(u64, Call[NetOp])],
     incoming: NetOp,
 ) -> Option[(u64, NetOp)] noalloc {
-    if deque.len(pending) != 1 || interrupted(n) {
+    if deque.len(pending) != 1 || map.len(state.parked) != 0 || interrupted(n) {
         return None
     }
     match incoming {
         Ready(..) | Recv(..) | RecvStamped(..) => {
-            let Some(c) = deque.front(pending) else {
+            let Some((_, c)) = deque.front(pending) else {
                 return None
             }
             let op = provide.net_op(c)
@@ -1828,6 +1886,61 @@ fn blocked_send(
         },
         _ => None,
     }
+}
+
+fn hold(
+    mut state: State,
+    mut pending: Deque[(u64, Call[NetOp])],
+    turn: u64,
+    op: NetOp,
+    take c: Call[NetOp],
+) {
+    match op {
+        Recv(socket: id, ..) | RecvStamped(socket: id, ..) => {
+            map.insert(mut state.parked, id, Parked(turn, call: take c))
+        },
+        _ => deque.push_back(mut pending, (turn, take c)),
+    }
+}
+
+fn next_turn(mut state: State) -> u64 noalloc {
+    state.turns += 1
+    state.turns
+}
+
+// Tries each woken Recv whose turn in this pass comes before `end`.
+fn receive_woken(
+    n: Network,
+    mut state: State,
+    mut plan: sim.world.Plan,
+    clock: Clock,
+    mut port: Served[NetOp],
+    end: u64,
+) -> bool {
+    let mut progressed = false
+    loop {
+        match heap.peek(state.woken) {
+            Some(next) if next.pass <= state.pass && next.turn < end => (),
+            _ => break
+        }
+        let next = option.unwrap(heap.pop(mut state.woken))
+        match map.get(state.parked, next.socket) {
+            Some(p) if p.turn == next.turn => (),
+            _ => continue
+        }
+        let Parked(turn, call: take c) = option.unwrap(map.remove(mut state.parked, next.socket))
+        state.turn = turn
+        let op = provide.net_op(c)
+        match attempt(n, mut state, mut plan, clock, mut port, op, take c) {
+            Some(take waiting) => {
+                map.insert(mut state.parked, next.socket, Parked(turn, call: take waiting))
+            },
+            None => {
+                progressed = true
+            }
+        }
+    }
+    progressed
 }
 
 /// Serves a port until the run reaches quiescence with no pending timers.
@@ -1861,9 +1974,14 @@ pub fn serve(
         tls_results: map.new(),
         ready_waiters: map.new(),
         accept_waiters: map.new(),
+        parked: map.new(),
+        woken: heap.new(),
+        turns: 0,
+        pass: 0,
+        turn: 0,
         flight: deque.new(),
     )
-    let mut pending: Deque[Call[NetOp]] = deque.new()
+    let mut pending: Deque[(u64, Call[NetOp])] = deque.new()
     let mut timers: Map[u64, Task[()]] = map.new()
     loop {
         if let Some(next) = deque.front(state.flight) {
@@ -1899,19 +2017,21 @@ pub fn serve(
                 sim.control.reply_change(mut port, take c, applied)
             }
             wake_all_ready(net, mut state, mut port)
-        } else if deque.is_empty(pending) {
+        } else if deque.is_empty(pending) && map.len(state.parked) == 0 {
             if let Some(
                 take waiting,
             ) = attempt(net, mut state, mut plan, clock, mut port, op, take incoming) {
-                deque.push_back(mut pending, take waiting)
+                let turn = next_turn(mut state)
+                hold(mut state, mut pending, turn, op, take waiting)
             }
             continue
-        } else if let Some((writer, send)) = blocked_send(net, pending, op) {
+        } else if let Some((writer, send)) = blocked_send(net, state, pending, op) {
             state.freed_pipe = 0
             if let Some(
                 take waiting,
             ) = attempt(net, mut state, mut plan, clock, mut port, op, take incoming) {
-                deque.push_back(mut pending, take waiting)
+                let turn = next_turn(mut state)
+                hold(mut state, mut pending, turn, op, take waiting)
                 continue
             }
             if let Ready(..) = op {
@@ -1922,38 +2042,51 @@ pub fn serve(
                 let _ = host.mono_ns(clock)
                 continue
             }
-            let c = option.unwrap(deque.pop_front(mut pending))
+            let (turn, take c) = option.unwrap(deque.pop_front(mut pending))
             if let Some(
                 take waiting,
             ) = attempt(net, mut state, mut plan, clock, mut port, send, take c) {
-                deque.push_back(mut pending, take waiting)
+                hold(mut state, mut pending, turn, send, take waiting)
             }
             continue
         } else {
+            withdraw(mut state, op)
             for _ in 0 .. deque.len(pending) {
-                let c = option.unwrap(deque.pop_front(mut pending))
+                let (turn, take c) = option.unwrap(deque.pop_front(mut pending))
                 let old = provide.net_op(c)
                 if !same_waiter(old, op) {
-                    deque.push_back(mut pending, take c)
+                    deque.push_back(mut pending, (turn, take c))
                 } else if let Some((id, 1)) = waiter(old) {
                     let _ = map.remove(mut state.waiting, id)
                 }
             }
-            deque.push_back(mut pending, take incoming)
+            let turn = next_turn(mut state)
+            deque.push_back(mut pending, (turn, take incoming))
         }
         loop {
             let mut progressed = false
             for _ in 0 .. deque.len(pending) {
-                let c = option.unwrap(deque.pop_front(mut pending))
+                let (turn, take c) = option.unwrap(deque.pop_front(mut pending))
+                if receive_woken(net, mut state, mut plan, clock, mut port, turn) {
+                    progressed = true
+                }
+                state.turn = turn
                 let pending_op = provide.net_op(c)
                 match attempt(net, mut state, mut plan, clock, mut port, pending_op, take c) {
-                    Some(take waiting) => deque.push_back(mut pending, take waiting),
+                    Some(
+                        take waiting,
+                    ) => hold(mut state, mut pending, turn, pending_op, take waiting),
                     None => {
                         progressed = true
                     }
                 }
             }
-            if !progressed || deque.len(pending) == 0 {
+            if receive_woken(net, mut state, mut plan, clock, mut port, 18446744073709551615) {
+                progressed = true
+            }
+            state.pass += 1
+            state.turn = 0
+            if !progressed || deque.is_empty(pending) && heap.len(state.woken) == 0 {
                 break
             }
         }

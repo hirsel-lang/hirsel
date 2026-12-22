@@ -123,6 +123,12 @@ type Binding {
     room: u64
 }
 
+// A rebound binding still reserves its local address but no longer receives there.
+type Holder {
+    binding: u64,
+    receives: bool
+}
+
 type Socket {
     binding: u64,
     slots: u64,
@@ -214,12 +220,16 @@ type State {
     ephemeral: u64,
     serial: u64,
     bindings: Map[u64, Binding],
+    // Every bound port's local and outside address. No two of them cover a common address.
+    held: Map[Addr, Holder],
     sockets: Map[u64, Socket],
     links: Map[u64, Map[Addr, Chain]],
     rules: List[Rule],
     arrivals: Heap[Arrival],
     flight: Map[u64, InFlight],
     pending: Map[u64, Call[NetOp]],
+    // Names every pending receive whose socket has a queued datagram, and maybe others.
+    ready: List[u64],
     observation: Option[Observation]
 }
 
@@ -248,34 +258,44 @@ fn observe_arrival(mut state: State, from: Ip, to: Ip, serial: u64, is_duplicate
     }
 }
 
-fn target(state: State, to: Addr) -> Option[u64] noalloc {
-    for (id, binding) in state.bindings {
-        let addr = match binding.outside {
-            Some(outside) => outside,
-            None => binding.local
-        }
-        if addr.port == to.port && sim.control.covers(addr.ip, to.ip) {
-            return Some(id)
-        }
+fn covering(held: Map[Addr, Holder], addr: Addr) -> Option[Holder] noalloc {
+    if let Some(exact) = map.get(held, addr) {
+        return Some(exact)
     }
-    None
+    let any = if sim.control.v6(addr.ip) {
+        net.UNSPECIFIED_V6
+    } else {
+        net.UNSPECIFIED_V4
+    }
+    match map.get(held, Addr(ip: any, port: addr.port)) {
+        Some(wildcard) => Some(wildcard),
+        None => None
+    }
+}
+
+fn target(state: State, to: Addr) -> Option[u64] noalloc {
+    if to.port == 0 {
+        // Sockets that have not sent yet share port zero, and the oldest one receives.
+        for (id, binding) in state.bindings {
+            if binding.local.port == 0 && sim.control.covers(binding.local.ip, to.ip) {
+                return Some(id)
+            }
+        }
+        return None
+    }
+    match covering(state.held, to) {
+        Some(holder) if holder.receives => Some(holder.binding),
+        _ => None
+    }
 }
 
 fn conflicts(state: State, addr: Addr) -> bool noalloc {
-    for (_, binding) in state.bindings {
-        if binding.local.port == addr.port
-            && (
-                sim.control.covers(binding.local.ip, addr.ip)
-                    || sim.control.covers(addr.ip, binding.local.ip)
-            ) {
-            return true
-        }
-        if let Some(outside) = binding.outside {
-            if outside.port == addr.port
-                && (
-                    sim.control.covers(outside.ip, addr.ip)
-                        || sim.control.covers(addr.ip, outside.ip)
-                ) {
+    if option.is_some(covering(state.held, addr)) {
+        return true
+    }
+    if sim.control.unspecified(addr.ip) {
+        for (other, _) in state.held {
+            if other.port == addr.port && sim.control.covers(addr.ip, other.ip) {
                 return true
             }
         }
@@ -351,6 +371,9 @@ fn create(
                 room: packet_room,
             ),
         )
+        if local.port != 0 {
+            map.insert(mut state.held, local, Holder(binding: first, receives: true))
+        }
         for id in first .. state.next_id {
             map.insert(
                 mut state.sockets,
@@ -373,7 +396,11 @@ fn release(mut state: State, id: u64) {
     }
     let live: u64 = option.unwrap(map.get(state.bindings, socket.binding)).live
     if live == 1 {
-        let _ = map.remove(mut state.bindings, socket.binding)
+        let binding = option.unwrap(map.remove(mut state.bindings, socket.binding))
+        let _ = map.remove(mut state.held, binding.local)
+        if let Some(outside) = binding.outside {
+            let _ = map.remove(mut state.held, outside)
+        }
         let _ = map.remove(mut state.links, socket.binding)
     } else {
         let _ = map.update(
@@ -465,7 +492,8 @@ fn transmit(
         return
     }
     let mut cursor = state.ephemeral
-    if binding.local.port == 0 {
+    let unbound = binding.local.port == 0
+    if unbound {
         let Some((local, following)) = ephemeral(state, binding.local.ip) else {
             let _ = sim.control.answer(mut port, take c, Failed(InUse))
             return
@@ -481,7 +509,10 @@ fn transmit(
         return
     }
     state.ephemeral = cursor
-    map.insert(mut state.bindings, key, clone(binding))
+    if unbound {
+        map.insert(mut state.held, binding.local, Holder(binding: key, receives: true))
+        map.insert(mut state.bindings, key, clone(binding))
+    }
     for i in 0 .. count {
         let at = i * 36
         let to = address(packets, at)
@@ -495,6 +526,12 @@ fn transmit(
         if binding.opened && chance(mut plan, config.rebind) {
             if let Some((outside, following)) = ephemeral(state, peer_ip) {
                 state.ephemeral = following
+                if let Some(former) = binding.outside {
+                    let _ = map.remove(mut state.held, former)
+                } else {
+                    map.insert(mut state.held, binding.local, Holder(binding: key, receives: false))
+                }
+                map.insert(mut state.held, outside, Holder(binding: key, receives: true))
                 binding.outside = Some(outside)
                 map.insert(mut state.bindings, key, clone(binding))
             }
@@ -557,14 +594,21 @@ fn receive(
     take call: Call[NetOp],
 ) {
     let mut c = take call
-    let count: u64 = match map.get(state.sockets, id) {
-        Some(sock) => stage(sock, room, entries, mut port, mut c),
+    let (count, queued): (u64, bool) = match map.get(state.sockets, id) {
+        Some(sock) => (stage(sock, room, entries, mut port, mut c), !list.is_empty(sock.queue)),
         None => {
             let _ = sim.control.answer(mut port, take c, Failed(Reset))
             return
         }
     }
     if count == 0 && waits {
+        let known = match list.last(state.ready) {
+            Some(last) => last == id,
+            None => false
+        }
+        if queued && !known {
+            list.push(mut state.ready, id)
+        }
         map.insert(mut state.pending, id, take c)
         return
     }
@@ -621,6 +665,9 @@ fn enqueue(mut state: State, first: u64, take datagram: Datagram) -> bool {
         let mut current = option.unwrap(map.remove(mut state.sockets, id))
         list.push(mut current.queue, take datagram)
         map.insert(mut state.sockets, id, take current)
+        if map.contains(state.pending, id) {
+            list.push(mut state.ready, id)
+        }
     }
     space
 }
@@ -696,23 +743,29 @@ fn drain(mut state: State, now: u64, mut port: Served[NetOp]) {
         }
         arrived = true
     }
-    if arrived {
-        let mut ready: List[u64] = list.new()
-        for (id, _) in state.pending {
-            if let Some(socket) = map.get(state.sockets, id) {
-                if list.len(socket.queue) != 0 {
-                    list.push(mut ready, id)
+    if !arrived {
+        return
+    }
+    list.sort_ordered(mut state.ready)
+    let woken = list.len(state.ready)
+    for i in 0 .. woken {
+        let id = state.ready[i]
+        if i != 0 && state.ready[i - 1] == id {
+            continue
+        }
+        let queued = match map.get(state.sockets, id) {
+            Some(socket) => !list.is_empty(socket.queue),
+            None => false
+        }
+        if queued {
+            if let Some(take call) = map.remove(mut state.pending, id) {
+                if let UdpRecv(room: room, entries: entries, ..) = provide.net_op(call) {
+                    receive(mut state, id, room, entries, true, mut port, take call)
                 }
             }
         }
-        list.sort_ordered(mut ready)
-        for id in ready {
-            let call = option.unwrap(map.remove(mut state.pending, id))
-            if let UdpRecv(room: room, entries: entries, ..) = provide.net_op(call) {
-                receive(mut state, id, room, entries, true, mut port, take call)
-            }
-        }
     }
+    list.drop_prefix(mut state.ready, woken)
 }
 
 fn incoming(
@@ -1017,12 +1070,14 @@ fn run(take server: Server, network: Option[Net], take observer: Option[LinkObse
         ephemeral: origin,
         serial: 0,
         bindings: map.new(),
+        held: map.new(),
         sockets: map.new(),
         links: map.new(),
         rules: list.new(),
         arrivals: heap.new(),
         flight: map.new(),
         pending: map.new(),
+        ready: list.new(),
         observation: take observation,
     )
     for record in records {
