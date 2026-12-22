@@ -1,6 +1,9 @@
 // Checked Hirsel AES-128/256-GCM (NIST SP 800-38D) and ChaCha20-Poly1305 (RFC 8439)
 // for synthetic controls. Not qualified for production selection until per-target
 // emitted-code evidence preserves private barriers and CPU feature gates.
+//
+// Bytes are held as little-endian words throughout, and no lookup, branch or
+// variable shift depends on a key, a plaintext or an authenticator.
 
 pub const TAG_LEN: u64 = 16
 
@@ -8,69 +11,24 @@ pub const NONCE_LEN: u64 = 12
 
 pub type AeadError: key + send = InvalidKey | InvalidNonce | BadTag | TooLong
 
-fn load_be32(b: Bytes, at: u64) -> u32 noalloc {
-    let w0: u32 = int.widen(b[at])
-    let w1: u32 = int.widen(b[at + 1])
-    let w2: u32 = int.widen(b[at + 2])
-    let w3: u32 = int.widen(b[at + 3])
-    (w0 << 24) | (w1 << 16) | (w2 << 8) | w3
+// Bit planes of the round keys, eight words a round, with the key in all four blocks.
+type AesKeys {
+    planes: Inline[u64, 120],
+    rounds: u64
 }
 
-fn load_le32(b: Bytes, at: u64) -> u32 noalloc {
-    let w0: u32 = int.widen(b[at])
-    let w1: u32 = int.widen(b[at + 1])
-    let w2: u32 = int.widen(b[at + 2])
-    let w3: u32 = int.widen(b[at + 3])
-    w0 | (w1 << 8) | (w2 << 16) | (w3 << 24)
-}
-
-fn load_be64_inline(b: Inline[u8, 16], at: u64) -> u64 noalloc {
-    let mut v: u64 = 0
-    for i in 0u64 .. 8 {
-        v = (v << 8) | int.widen(b[at + i])
-    }
-    v
-}
-
-fn store_be64_inline(mut b: Inline[u8, 16], at: u64, v: u64) noalloc {
-    for i in 0u64 .. 8 {
-        b[at + i] = int.truncate(v >> (56 - 8 * i))
-    }
-}
-
-fn load_le64_inline(b: Inline[u8, 16], at: u64) -> u64 noalloc {
-    let mut v: u64 = 0
-    for i in 0u64 .. 8 {
-        v |= int.widen(b[at + i]) << (8 * i)
-    }
-    v
-}
-
-fn store_le64_inline(mut b: Inline[u8, 16], at: u64, v: u64) noalloc {
-    for i in 0u64 .. 8 {
-        b[at + i] = int.truncate(v >> (8 * i))
-    }
-}
-
-fn ct_eq16(a: Inline[u8, 16], b: Bytes, at: u64) -> bool noalloc {
-    let mut diff: u8 = 0
-    for i in 0u64 .. 16 {
-        diff |= a[i] ^ b[at + i]
-    }
-    diff == 0
-}
-
-// Boyar-Peralta bitsliced AES S-box over 8 bytes packed into a u64 (zero lookup tables).
-fn sub_bytes_u64(x: u64) -> u64 noalloc {
-    let one: u64 = 0x0101010101010101u64
-    let x0 = (x >> 7) & one
-    let x1 = (x >> 6) & one
-    let x2 = (x >> 5) & one
-    let x3 = (x >> 4) & one
-    let x4 = (x >> 3) & one
-    let x5 = (x >> 2) & one
-    let x6 = (x >> 1) & one
-    let x7 = x & one
+// Boyar-Peralta AES S-box over bit planes (zero lookup tables). The circuit
+// numbers bits from the most significant.
+fn aes_sub(mut p: Inline[u64, 8]) noalloc {
+    let one: u64 = 0xffffffffffffffff
+    let x0 = p[7]
+    let x1 = p[6]
+    let x2 = p[5]
+    let x3 = p[4]
+    let x4 = p[3]
+    let x5 = p[2]
+    let x6 = p[1]
+    let x7 = p[0]
 
     let y14 = x3 ^ x5
     let y13 = x0 ^ x6
@@ -189,220 +147,342 @@ fn sub_bytes_u64(x: u64) -> u64 noalloc {
     let s5 = t47 ^ t65
     let s1 = t64 ^ (s3 ^ one)
     let s2 = t55 ^ (t67 ^ one)
-    (s0 << 7) | (s1 << 6) | (s2 << 5) | (s3 << 4) | (s4 << 3) | (s5 << 2) | (s6 << 1) | s7
+    p[0] = s7
+    p[1] = s6
+    p[2] = s5
+    p[3] = s4
+    p[4] = s3
+    p[5] = s2
+    p[6] = s1
+    p[7] = s0
 }
 
 fn sub_word(w: u32) -> u32 noalloc {
-    int.truncate(sub_bytes_u64(int.widen(w)))
+    let word: u64 = int.widen(w)
+    let mut p: Inline[u64, 8] = [0; 8]
+    for i in 0u64 .. 8 {
+        p[i] = (word >> i) & 0x01010101
+    }
+    aes_sub(mut p)
+    let mut out: u64 = 0
+    for i in 0u64 .. 8 {
+        out |= (p[i] & 0x01010101) << i
+    }
+    int.truncate(out)
 }
 
-fn xtime(x: u8) -> u8 noalloc {
-    let hi: u8 = x >> 7
-    (x << 1) ^ (int.wrapping_sub(0u8, hi) & 0x1b)
-}
-
-type AesSchedule {
-    rounds: u64,
-    keys: Inline[u8, 240]
-}
-
-fn aes_expand(key: Bytes) -> Result[AesSchedule, AeadError] noalloc {
-    let klen = list.len(key)
-    let nk: u64 = if klen == 16 {
-        4
-    } else if klen == 32 {
-        8
-    } else {
+fn aes_expand(key: Bytes, mut keys: AesKeys) -> Result[(), AeadError] noalloc {
+    let nk = list.len(key) / 4
+    if list.len(key) != 16 && list.len(key) != 32 {
         return Error(InvalidKey)
     }
-    let rounds: u64 = nk + 6
-    let total_words = 4 * (rounds + 1)
+    keys.rounds = nk + 6
     let mut w: Inline[u32, 60] = [0; 60]
-    for i in 0u64 .. nk {
-        w[i] = load_be32(key, 4 * i)
+    for i in 0 .. nk {
+        w[i] = list.word_le(key, 4 * i)
     }
-    let rcon: Inline[u8, 10] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1b, 0x36]
-    let mut ri = 0u64
-    for i in nk .. total_words {
+    let mut rc: u32 = 1
+    for i in nk .. 4 * (nk + 7) {
         let mut temp = w[i - 1]
         if i % nk == 0 {
-            let rot = int.rotate_left(temp, 8)
-            let rc: u32 = int.widen(rcon[ri]) << 24
-            temp = sub_word(rot) ^ rc
-            ri += 1
-        } else if nk == 8 && (i % nk) == 4 {
+            temp = sub_word(int.rotate_right(temp, 8)) ^ rc
+            rc = ((rc << 1) & 0xff) ^ ((rc >> 7) * 0x1b)
+        } else if nk == 8 && i % nk == 4 {
             temp = sub_word(temp)
         }
         w[i] = w[i - nk] ^ temp
     }
-    let mut keys: Inline[u8, 240] = [0; 240]
-    for i in 0u64 .. total_words {
-        let word = w[i]
-        keys[4 * i] = int.truncate(word >> 24)
-        keys[4 * i + 1] = int.truncate(word >> 16)
-        keys[4 * i + 2] = int.truncate(word >> 8)
-        keys[4 * i + 3] = int.truncate(word)
-    }
-    Ok(AesSchedule(rounds, keys))
-}
-
-fn aes_encrypt_block(sched: AesSchedule, input: Inline[u8, 16]) -> Inline[u8, 16] noalloc {
-    let mut s: Inline[u8, 16] = [0; 16]
-    for i in 0u64 .. 16 {
-        s[i] = input[i] ^ sched.keys[i]
-    }
-    for r in 1u64 .. (sched.rounds + 1) {
-        let lo = sub_bytes_u64(load_le64_inline(s, 0))
-        let hi = sub_bytes_u64(load_le64_inline(s, 8))
-        store_le64_inline(mut s, 0, lo)
-        store_le64_inline(mut s, 8, hi)
-        // ShiftRows
-        let mut t: Inline[u8, 16] = [0; 16]
-        t[0] = s[0]
-        t[1] = s[5]
-        t[2] = s[10]
-        t[3] = s[15]
-        t[4] = s[4]
-        t[5] = s[9]
-        t[6] = s[14]
-        t[7] = s[3]
-        t[8] = s[8]
-        t[9] = s[13]
-        t[10] = s[2]
-        t[11] = s[7]
-        t[12] = s[12]
-        t[13] = s[1]
-        t[14] = s[6]
-        t[15] = s[11]
-        let rk = 16 * r
-        if r < sched.rounds {
-            for col in 0u64 .. 4 {
-                let c = 4 * col
-                let a0 = t[c]
-                let a1 = t[c + 1]
-                let a2 = t[c + 2]
-                let a3 = t[c + 3]
-                let all = a0 ^ a1 ^ a2 ^ a3
-                s[c] = a0 ^ all ^ xtime(a0 ^ a1) ^ sched.keys[rk + c]
-                s[c + 1] = a1 ^ all ^ xtime(a1 ^ a2) ^ sched.keys[rk + c + 1]
-                s[c + 2] = a2 ^ all ^ xtime(a2 ^ a3) ^ sched.keys[rk + c + 2]
-                s[c + 3] = a3 ^ all ^ xtime(a3 ^ a0) ^ sched.keys[rk + c + 3]
-            }
-        } else {
-            for i in 0u64 .. 16 {
-                s[i] = t[i] ^ sched.keys[rk + i]
-            }
+    for r in 0 .. nk + 7 {
+        let lo = pair(w[4 * r], w[4 * r + 1])
+        let hi = pair(w[4 * r + 2], w[4 * r + 3])
+        for i in 0u64 .. 8 {
+            let a = (lo >> i) & 0x0101010101010101
+            let b = (hi >> i) & 0x0101010101010101
+            keys.planes[8 * r + i] = int.wrapping_mul(a, 0x55) | int.wrapping_mul(b, 0xaa)
         }
     }
-    s
+    Ok(())
 }
 
-// Branchless GF(2^128) multiplication (NIST SP 800-38D Algorithm 1).
-fn ghash_mul(x: Inline[u8, 16], h_hi: u64, h_lo: u64) -> Inline[u8, 16] noalloc {
-    let x_hi = load_be64_inline(x, 0)
-    let x_lo = load_be64_inline(x, 8)
-    let mut z_hi: u64 = 0
-    let mut z_lo: u64 = 0
-    let mut v_hi = h_hi
-    let mut v_lo = h_lo
-    for i in 0u64 .. 64 {
-        let bit = (x_hi >> (63 - i)) & 1
-        let mask = int.wrapping_sub(0u64, bit)
-        z_hi ^= v_hi & mask
-        z_lo ^= v_lo & mask
-        let lsb = v_lo & 1
-        let rmask = int.wrapping_sub(0u64, lsb)
-        v_lo = (v_lo >> 1) | (v_hi << 63)
-        v_hi = (v_hi >> 1) ^ (0xe100000000000000u64 & rmask)
-    }
-    for i in 0u64 .. 64 {
-        let bit = (x_lo >> (63 - i)) & 1
-        let mask = int.wrapping_sub(0u64, bit)
-        z_hi ^= v_hi & mask
-        z_lo ^= v_lo & mask
-        let lsb = v_lo & 1
-        let rmask = int.wrapping_sub(0u64, lsb)
-        v_lo = (v_lo >> 1) | (v_hi << 63)
-        v_hi = (v_hi >> 1) ^ (0xe100000000000000u64 & rmask)
-    }
-    let mut out: Inline[u8, 16] = [0; 16]
-    store_be64_inline(mut out, 0, z_hi)
-    store_be64_inline(mut out, 8, z_lo)
-    out
+fn pair(lo: u32, hi: u32) -> u64 noalloc {
+    let a: u64 = int.widen(lo)
+    let b: u64 = int.widen(hi)
+    a | (b << 32)
 }
 
-fn ghash_update(mut acc: Inline[u8, 16], data: Bytes, h_hi: u64, h_lo: u64) noalloc {
+fn swap(mut p: Inline[u64, 8], i: u64, step: u64, mask: u64) noalloc {
+    let a = p[i]
+    let b = p[i + step]
+    let t = ((a >> step) ^ b) & mask
+    p[i] = a ^ (t << step)
+    p[i + step] = b ^ t
+}
+
+// Exchanges words and bit planes: an 8 by 8 bit transpose at each byte, its own inverse.
+fn transpose(mut p: Inline[u64, 8]) noalloc {
+    for i in 0u64 .. 4 {
+        swap(mut p, 2 * i, 1, 0x5555555555555555)
+    }
+    for i in 0u64 .. 4 {
+        swap(mut p, i + (i & 2), 2, 0x3333333333333333)
+    }
+    for i in 0u64 .. 4 {
+        swap(mut p, i, 4, 0x0f0f0f0f0f0f0f0f)
+    }
+}
+
+// In a plane the row is bits 3 and 4 of the bit index, the low column bit is
+// bit 5 and the high column bit is bit 0.
+fn shift_rows(x: u64) -> u64 noalloc {
+    let carry = ((x >> 1) ^ x) & 0x5555000000555500
+    let y = x ^ carry ^ (carry << 1)
+    let odd = ((y >> 32) ^ y) & 0xff00ff00
+    y ^ odd ^ (odd << 32)
+}
+
+// ShiftRows, MixColumns and AddRoundKey.
+fn mix(mut p: Inline[u64, 8], keys: AesKeys, r: u64) noalloc {
+    let last = shift_rows(p[7])
+    let top = last ^ next_row(last)
+    let mut below: u64 = 0
+    for i in 0u64 .. 8 {
+        let x = shift_rows(p[i])
+        let n = next_row(x)
+        let t = x ^ n
+        // Doubling moves each bit up one and folds the top one back into 0x1b.
+        let fold = top & int.wrapping_sub(0u64, (0x1b >> i) & 1)
+        let two = ((t >> 16) & 0x0000ffff0000ffff) | ((t << 16) & 0xffff0000ffff0000)
+        p[i] = below ^ fold ^ n ^ two ^ keys.planes[8 * r + i]
+        below = t
+    }
+}
+
+// Each byte's successor in its column.
+fn next_row(x: u64) -> u64 noalloc {
+    ((x >> 8) & 0x00ffffff00ffffff) | ((x << 24) & 0xff000000ff000000)
+}
+
+// Encrypts four blocks, two little-endian words each.
+fn aes_blocks(keys: AesKeys, mut p: Inline[u64, 8]) noalloc {
+    transpose(mut p)
+    for i in 0u64 .. 8 {
+        p[i] ^= keys.planes[i]
+    }
+    for r in 1 .. keys.rounds {
+        aes_sub(mut p)
+        mix(mut p, keys, r)
+    }
+    aes_sub(mut p)
+    for i in 0u64 .. 8 {
+        p[i] = shift_rows(p[i]) ^ keys.planes[8 * keys.rounds + i]
+    }
+    transpose(mut p)
+}
+
+// The four counter blocks from `first`.
+fn counters(nonce: Bytes, first: u32, mut w: Inline[u64, 8]) noalloc {
+    let lo: u64 = list.word_le(nonce, 0)
+    let hi: u32 = list.word_le(nonce, 8)
+    for b in 0u64 .. 4 {
+        let n = int.wrapping_add(first, int.truncate(b))
+        w[2 * b] = lo
+        w[2 * b + 1] = pair(hi, int.swap_bytes(n))
+    }
+}
+
+// XORs keystream words from `skip` on into out[at, len), as far as they reach.
+fn xor_words(mut out: Bytes, at: u64, len: u64, w: Inline[u64, 8], skip: u64) -> u64 noalloc {
+    let mut i = at
+    let mut j = skip
+    while j < 8 && len - i >= 8 {
+        list.set_word_le(mut out, i, list.word_le(out, i) ^ w[j])
+        i += 8
+        j += 1
+    }
+    if j < 8 {
+        for k in i .. len {
+            out[k] ^= int.truncate(w[j] >> (8 * (k - i)))
+        }
+        return len
+    }
+    i
+}
+
+// The bytes from `at` as a little-endian word, zero past the end.
+fn tail_word(b: Bytes, at: u64) -> u64 noalloc {
+    let n = list.len(b)
+    if at < n && n - at >= 8 {
+        return list.word_le(b, at)
+    }
+    let mut word: u64 = 0
+    for i in at .. n {
+        let x: u64 = int.widen(b[i])
+        word |= x << (8 * (i - at))
+    }
+    word
+}
+
+// H in polynomial order (the first bit is the coefficient of 1), its halves'
+// sum, and all three bit-reversed.
+type GhashKey {
+    lo: u64,
+    hi: u64,
+    mid: u64,
+    rlo: u64,
+    rhi: u64,
+    rmid: u64
+}
+
+// Reverses the bits of a word.
+fn reverse(x: u64) -> u64 noalloc {
+    reflect(int.swap_bytes(x))
+}
+
+// Reverses the bits within each byte.
+fn reflect(x: u64) -> u64 noalloc {
+    let a = ((x >> 1) & 0x5555555555555555) | ((x & 0x5555555555555555) << 1)
+    let b = ((a >> 2) & 0x3333333333333333) | ((a & 0x3333333333333333) << 2)
+    ((b >> 4) & 0x0f0f0f0f0f0f0f0f) | ((b & 0x0f0f0f0f0f0f0f0f) << 4)
+}
+
+fn ghash_key(lo: u64, hi: u64) -> GhashKey noalloc {
+    let a = reflect(lo)
+    let b = reflect(hi)
+    let ra = int.swap_bytes(lo)
+    let rb = int.swap_bytes(hi)
+    GhashKey(lo: a, hi: b, mid: a ^ b, rlo: ra, rhi: rb, rmid: ra ^ rb)
+}
+
+// The low word of a carry-less product. Each factor is split into four with
+// three zero bits between coefficients, so an ordinary product's carries miss
+// the coefficients kept from it. The high word is the reversed product of the
+// reversed factors, less one bit.
+fn clmul_low(x: u64, y: u64) -> u64 noalloc {
+    let x0 = x & 0x1111111111111111
+    let x1 = x & 0x2222222222222222
+    let x2 = x & 0x4444444444444444
+    let x3 = x & 0x8888888888888888
+    let y0 = y & 0x1111111111111111
+    let y1 = y & 0x2222222222222222
+    let y2 = y & 0x4444444444444444
+    let y3 = y & 0x8888888888888888
+    let z0 = int.wrapping_mul(x0, y0)
+        ^ int.wrapping_mul(x1, y3)
+        ^ int.wrapping_mul(x2, y2)
+        ^ int.wrapping_mul(x3, y1)
+    let z1 = int.wrapping_mul(x0, y1)
+        ^ int.wrapping_mul(x1, y0)
+        ^ int.wrapping_mul(x2, y3)
+        ^ int.wrapping_mul(x3, y2)
+    let z2 = int.wrapping_mul(x0, y2)
+        ^ int.wrapping_mul(x1, y1)
+        ^ int.wrapping_mul(x2, y0)
+        ^ int.wrapping_mul(x3, y3)
+    let z3 = int.wrapping_mul(x0, y3)
+        ^ int.wrapping_mul(x1, y2)
+        ^ int.wrapping_mul(x2, y1)
+        ^ int.wrapping_mul(x3, y0)
+    (z0 & 0x1111111111111111)
+        | (z1 & 0x2222222222222222)
+        | (z2 & 0x4444444444444444)
+        | (z3 & 0x8888888888888888)
+}
+
+// Absorbs one block, given as two little-endian words.
+fn ghash_block(mut acc: Inline[u64, 2], h: GhashKey, lo: u64, hi: u64) noalloc {
+    let x = acc[0] ^ reflect(lo)
+    let y = acc[1] ^ reflect(hi)
+    let rx = reverse(x)
+    let ry = reverse(y)
+    let a = clmul_low(x, h.lo)
+    let c = clmul_low(y, h.hi)
+    let e = clmul_low(x ^ y, h.mid)
+    let rb = clmul_low(rx, h.rlo)
+    let rd = clmul_low(ry, h.rhi)
+    let rf = clmul_low(rx ^ ry, h.rmid)
+    let b = reverse(rb) >> 1
+    let d = reverse(rd) >> 1
+    let z1 = b ^ a ^ c ^ e
+    let z2 = c ^ (reverse(rb ^ rd ^ rf) >> 1)
+    // Fold the high half modulo x^128 + x^7 + x^2 + x + 1.
+    let t = z2 ^ (d >> 63) ^ (d >> 62) ^ (d >> 57)
+    acc[0] = a ^ t ^ (t << 1) ^ (t << 2) ^ (t << 7)
+    acc[1] = z1 ^ d ^ (d << 1) ^ (d << 2) ^ (d << 7) ^ (t >> 63) ^ (t >> 62) ^ (t >> 57)
+}
+
+fn ghash_update(mut acc: Inline[u64, 2], h: GhashKey, data: Bytes) noalloc {
     let n = list.len(data)
+    let whole = n / 16 * 16
     let mut at = 0u64
-    while at < n {
-        let rem = n - at
-        let take_n = if rem < 16 {
-            rem
-        } else {
-            16
-        }
-        for i in 0u64 .. take_n {
-            acc[i] ^= data[at + i]
-        }
-        acc = ghash_mul(acc, h_hi, h_lo)
-        at += take_n
+    while at < whole {
+        ghash_block(mut acc, h, list.word_le(data, at), list.word_le(data, at + 8))
+        at += 16
+    }
+    if at < n {
+        ghash_block(mut acc, h, tail_word(data, at), tail_word(data, at + 8))
     }
 }
 
-fn gcm_tag(sched: AesSchedule, nonce: Bytes, aad: Bytes, ct: Bytes) -> Inline[u8, 16] noalloc {
-    let zero: Inline[u8, 16] = [0; 16]
-    let h = aes_encrypt_block(sched, zero)
-    let h_hi = load_be64_inline(h, 0)
-    let h_lo = load_be64_inline(h, 8)
-    let mut acc: Inline[u8, 16] = [0; 16]
-    ghash_update(mut acc, aad, h_hi, h_lo)
-    ghash_update(mut acc, ct, h_hi, h_lo)
-    let mut lens: Inline[u8, 16] = [0; 16]
-    store_be64_inline(mut lens, 0, list.len(aad) << 3)
-    store_be64_inline(mut lens, 8, list.len(ct) << 3)
-    for i in 0u64 .. 16 {
-        acc[i] ^= lens[i]
-    }
-    acc = ghash_mul(acc, h_hi, h_lo)
-    let mut j0: Inline[u8, 16] = [0; 16]
-    for i in 0u64 .. 12 {
-        j0[i] = nonce[i]
-    }
-    j0[15] = 1
-    let mask = aes_encrypt_block(sched, j0)
-    for i in 0u64 .. 16 {
-        acc[i] ^= mask[i]
-    }
-    acc
+// The tag as two little-endian words. `w` opens with the encryptions of the
+// zero block and of the nonce's first counter block.
+fn gcm_tag(w: Inline[u64, 8], aad: Bytes, ct: Bytes) -> (u64, u64) noalloc {
+    let h = ghash_key(w[0], w[1])
+    let mut acc: Inline[u64, 2] = [0; 2]
+    ghash_update(mut acc, h, aad)
+    ghash_update(mut acc, h, ct)
+    ghash_block(mut acc, h, int.swap_bytes(list.len(aad) << 3), int.swap_bytes(list.len(ct) << 3))
+    (reflect(acc[0]) ^ w[2], reflect(acc[1]) ^ w[3])
 }
 
-fn gcm_ctr(sched: AesSchedule, nonce: Bytes, src: Bytes, len: u64) -> Bytes {
-    let mut ctr_blk: Inline[u8, 16] = [0; 16]
-    for i in 0u64 .. 12 {
-        ctr_blk[i] = nonce[i]
+// Expands the key and encrypts the zero block, then counters 1 to 3.
+fn gcm_start(
+    key: Bytes,
+    nonce: Bytes,
+    mut keys: AesKeys,
+    mut w: Inline[u64, 8],
+) -> Result[(), AeadError] noalloc {
+    aes_expand(key, mut keys)?
+    if list.len(nonce) != NONCE_LEN {
+        return Error(InvalidNonce)
     }
-    let mut ctr: u32 = 2
-    let mut out: Bytes = list.with_capacity(len)
-    let mut at = 0u64
+    counters(nonce, 0, mut w)
+    w[0] = 0
+    w[1] = 0
+    aes_blocks(keys, mut w)
+    Ok(())
+}
+
+// XORs the keystream from counter 2 into out[0, len).
+fn gcm_ctr(mut out: Bytes, len: u64, keys: AesKeys, nonce: Bytes, start: Inline[u64, 8]) noalloc {
+    let mut at = xor_words(mut out, 0, len, start, 4)
+    let mut w: Inline[u64, 8] = [0; 8]
+    let mut n: u32 = 4
     while at < len {
-        ctr_blk[12] = int.truncate(ctr >> 24)
-        ctr_blk[13] = int.truncate(ctr >> 16)
-        ctr_blk[14] = int.truncate(ctr >> 8)
-        ctr_blk[15] = int.truncate(ctr)
-        let ks = aes_encrypt_block(sched, ctr_blk)
-        let rem = len - at
-        let take_n = if rem < 16 {
-            rem
-        } else {
-            16
-        }
-        for i in 0u64 .. take_n {
-            list.push(mut out, src[at + i] ^ ks[i])
-        }
-        ctr = int.wrapping_add(ctr, 1)
-        at += take_n
+        counters(nonce, n, mut w)
+        aes_blocks(keys, mut w)
+        at = xor_words(mut out, at, len, w, 0)
+        n = int.wrapping_add(n, 4)
     }
+}
+
+// A copy of b with room for a tag.
+fn copy_of(b: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(b) + TAG_LEN)
+    list.append(mut out, b)
     take out
+}
+
+fn put_tag(mut out: Bytes, tag: (u64, u64)) {
+    let (lo, hi) = tag
+    list.put_word_le(mut out, lo)
+    list.put_word_le(mut out, hi)
+}
+
+fn tag_matches(tag: (u64, u64), b: Bytes, at: u64) -> bool noalloc {
+    let (lo, hi) = tag
+    let x: u64 = list.word_le(b, at)
+    let y: u64 = list.word_le(b, at + 8)
+    ((lo ^ x) | (hi ^ y)) == 0
 }
 
 /// Seal plaintext under AES-128-GCM or AES-256-GCM (12-byte nonce, 16-byte tag appended).
@@ -412,20 +492,16 @@ pub fn aes_gcm_seal(
     aad: Bytes,
     plaintext: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let sched = aes_expand(key)?
-    if list.len(nonce) != NONCE_LEN {
-        return Error(InvalidNonce)
-    }
+    let mut keys = AesKeys(planes: [0; 120], rounds: 0)
+    let mut start: Inline[u64, 8] = [0; 8]
+    gcm_start(key, nonce, mut keys, mut start)?
     if list.len(plaintext) > 0x0fffffffe0u64 {
         return Error(TooLong)
     }
-    let ct = gcm_ctr(sched, nonce, plaintext, list.len(plaintext))
-    let tag = gcm_tag(sched, nonce, aad, ct)
-    let mut out: Bytes = list.with_capacity(list.len(ct) + TAG_LEN)
-    list.append(mut out, ct)
-    for i in 0u64 .. 16 {
-        list.push(mut out, tag[i])
-    }
+    let mut out = copy_of(plaintext)
+    gcm_ctr(mut out, list.len(plaintext), keys, nonce, start)
+    let tag = gcm_tag(start, aad, out)
+    put_tag(mut out, tag)
     Ok(take out)
 }
 
@@ -436,40 +512,141 @@ pub fn aes_gcm_open(
     aad: Bytes,
     ciphertext_and_tag: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let sched = aes_expand(key)?
-    if list.len(nonce) != NONCE_LEN {
-        return Error(InvalidNonce)
-    }
+    let mut keys = AesKeys(planes: [0; 120], rounds: 0)
+    let mut start: Inline[u64, 8] = [0; 8]
+    gcm_start(key, nonce, mut keys, mut start)?
     let n = list.len(ciphertext_and_tag)
     if n < TAG_LEN {
         return Error(BadTag)
     }
-    let ct_len = n - TAG_LEN
-    let ct = list.slice(ciphertext_and_tag, 0, ct_len)
-    let expected = gcm_tag(sched, nonce, aad, ct)
-    if !ct_eq16(expected, ciphertext_and_tag, ct_len) {
+    let ct = list.slice(ciphertext_and_tag, 0, n - TAG_LEN)
+    if !tag_matches(gcm_tag(start, aad, ct), ciphertext_and_tag, n - TAG_LEN) {
         return Error(BadTag)
     }
-    Ok(gcm_ctr(sched, nonce, ct, ct_len))
+    let mut out = copy_of(ct)
+    gcm_ctr(mut out, n - TAG_LEN, keys, nonce, start)
+    Ok(take out)
 }
 
-fn qr(mut s: Inline[u32, 16], a: u64, b: u64, c: u64, d: u64) noalloc {
-    let mut va = s[a]
-    let mut vb = s[b]
-    let mut vc = s[c]
-    let mut vd = s[d]
-    va = int.wrapping_add(va, vb)
-    vd = int.rotate_left(vd ^ va, 16)
-    vc = int.wrapping_add(vc, vd)
-    vb = int.rotate_left(vb ^ vc, 12)
-    va = int.wrapping_add(va, vb)
-    vd = int.rotate_left(vd ^ va, 8)
-    vc = int.wrapping_add(vc, vd)
-    vb = int.rotate_left(vb ^ vc, 7)
-    s[a] = va
-    s[b] = vb
-    s[c] = vc
-    s[d] = vd
+// The input of ChaCha20 as little-endian words, checked for length.
+fn chacha_state(
+    key: Bytes,
+    counter: u32,
+    nonce: Bytes,
+    mut s: Inline[u32, 16],
+) -> Result[(), AeadError] noalloc {
+    if list.len(key) != 32 {
+        return Error(InvalidKey)
+    }
+    if list.len(nonce) != NONCE_LEN {
+        return Error(InvalidNonce)
+    }
+    s[0] = 0x61707865
+    s[1] = 0x3320646e
+    s[2] = 0x79622d32
+    s[3] = 0x6b206574
+    for i in 0u64 .. 8 {
+        s[4 + i] = list.word_le(key, 4 * i)
+    }
+    s[12] = counter
+    for i in 0u64 .. 3 {
+        s[13 + i] = list.word_le(nonce, 4 * i)
+    }
+    Ok(())
+}
+
+// The keystream block at the state's counter, as eight little-endian words.
+fn chacha_words(s: Inline[u32, 16], mut w: Inline[u64, 8]) noalloc {
+    let mut x0 = s[0]
+    let mut x1 = s[1]
+    let mut x2 = s[2]
+    let mut x3 = s[3]
+    let mut x4 = s[4]
+    let mut x5 = s[5]
+    let mut x6 = s[6]
+    let mut x7 = s[7]
+    let mut x8 = s[8]
+    let mut x9 = s[9]
+    let mut x10 = s[10]
+    let mut x11 = s[11]
+    let mut x12 = s[12]
+    let mut x13 = s[13]
+    let mut x14 = s[14]
+    let mut x15 = s[15]
+    for _ in 0u64 .. 10 {
+        x0 = int.wrapping_add(x0, x4)
+        x12 = int.rotate_left(x12 ^ x0, 16)
+        x8 = int.wrapping_add(x8, x12)
+        x4 = int.rotate_left(x4 ^ x8, 12)
+        x0 = int.wrapping_add(x0, x4)
+        x12 = int.rotate_left(x12 ^ x0, 8)
+        x8 = int.wrapping_add(x8, x12)
+        x4 = int.rotate_left(x4 ^ x8, 7)
+        x1 = int.wrapping_add(x1, x5)
+        x13 = int.rotate_left(x13 ^ x1, 16)
+        x9 = int.wrapping_add(x9, x13)
+        x5 = int.rotate_left(x5 ^ x9, 12)
+        x1 = int.wrapping_add(x1, x5)
+        x13 = int.rotate_left(x13 ^ x1, 8)
+        x9 = int.wrapping_add(x9, x13)
+        x5 = int.rotate_left(x5 ^ x9, 7)
+        x2 = int.wrapping_add(x2, x6)
+        x14 = int.rotate_left(x14 ^ x2, 16)
+        x10 = int.wrapping_add(x10, x14)
+        x6 = int.rotate_left(x6 ^ x10, 12)
+        x2 = int.wrapping_add(x2, x6)
+        x14 = int.rotate_left(x14 ^ x2, 8)
+        x10 = int.wrapping_add(x10, x14)
+        x6 = int.rotate_left(x6 ^ x10, 7)
+        x3 = int.wrapping_add(x3, x7)
+        x15 = int.rotate_left(x15 ^ x3, 16)
+        x11 = int.wrapping_add(x11, x15)
+        x7 = int.rotate_left(x7 ^ x11, 12)
+        x3 = int.wrapping_add(x3, x7)
+        x15 = int.rotate_left(x15 ^ x3, 8)
+        x11 = int.wrapping_add(x11, x15)
+        x7 = int.rotate_left(x7 ^ x11, 7)
+        x0 = int.wrapping_add(x0, x5)
+        x15 = int.rotate_left(x15 ^ x0, 16)
+        x10 = int.wrapping_add(x10, x15)
+        x5 = int.rotate_left(x5 ^ x10, 12)
+        x0 = int.wrapping_add(x0, x5)
+        x15 = int.rotate_left(x15 ^ x0, 8)
+        x10 = int.wrapping_add(x10, x15)
+        x5 = int.rotate_left(x5 ^ x10, 7)
+        x1 = int.wrapping_add(x1, x6)
+        x12 = int.rotate_left(x12 ^ x1, 16)
+        x11 = int.wrapping_add(x11, x12)
+        x6 = int.rotate_left(x6 ^ x11, 12)
+        x1 = int.wrapping_add(x1, x6)
+        x12 = int.rotate_left(x12 ^ x1, 8)
+        x11 = int.wrapping_add(x11, x12)
+        x6 = int.rotate_left(x6 ^ x11, 7)
+        x2 = int.wrapping_add(x2, x7)
+        x13 = int.rotate_left(x13 ^ x2, 16)
+        x8 = int.wrapping_add(x8, x13)
+        x7 = int.rotate_left(x7 ^ x8, 12)
+        x2 = int.wrapping_add(x2, x7)
+        x13 = int.rotate_left(x13 ^ x2, 8)
+        x8 = int.wrapping_add(x8, x13)
+        x7 = int.rotate_left(x7 ^ x8, 7)
+        x3 = int.wrapping_add(x3, x4)
+        x14 = int.rotate_left(x14 ^ x3, 16)
+        x9 = int.wrapping_add(x9, x14)
+        x4 = int.rotate_left(x4 ^ x9, 12)
+        x3 = int.wrapping_add(x3, x4)
+        x14 = int.rotate_left(x14 ^ x3, 8)
+        x9 = int.wrapping_add(x9, x14)
+        x4 = int.rotate_left(x4 ^ x9, 7)
+    }
+    w[0] = pair(int.wrapping_add(x0, s[0]), int.wrapping_add(x1, s[1]))
+    w[1] = pair(int.wrapping_add(x2, s[2]), int.wrapping_add(x3, s[3]))
+    w[2] = pair(int.wrapping_add(x4, s[4]), int.wrapping_add(x5, s[5]))
+    w[3] = pair(int.wrapping_add(x6, s[6]), int.wrapping_add(x7, s[7]))
+    w[4] = pair(int.wrapping_add(x8, s[8]), int.wrapping_add(x9, s[9]))
+    w[5] = pair(int.wrapping_add(x10, s[10]), int.wrapping_add(x11, s[11]))
+    w[6] = pair(int.wrapping_add(x12, s[12]), int.wrapping_add(x13, s[13]))
+    w[7] = pair(int.wrapping_add(x14, s[14]), int.wrapping_add(x15, s[15]))
 }
 
 /// RFC 8439 §2.3 ChaCha20 64-byte keystream block.
@@ -478,285 +655,112 @@ pub fn chacha20_block(
     counter: u32,
     nonce: Bytes,
 ) -> Result[Inline[u8, 64], AeadError] noalloc {
-    if list.len(key) != 32 {
-        return Error(InvalidKey)
-    }
-    if list.len(nonce) != NONCE_LEN {
-        return Error(InvalidNonce)
-    }
-    let mut init: Inline[u32, 16] = [0; 16]
-    init[0] = 0x61707865
-    init[1] = 0x3320646e
-    init[2] = 0x79622d32
-    init[3] = 0x6b206574
-    for i in 0u64 .. 8 {
-        init[4 + i] = load_le32(key, 4 * i)
-    }
-    init[12] = counter
-    init[13] = load_le32(nonce, 0)
-    init[14] = load_le32(nonce, 4)
-    init[15] = load_le32(nonce, 8)
-    let mut w = init
-    for _ in 0u64 .. 10 {
-        qr(mut w, 0, 4, 8, 12)
-        qr(mut w, 1, 5, 9, 13)
-        qr(mut w, 2, 6, 10, 14)
-        qr(mut w, 3, 7, 11, 15)
-        qr(mut w, 0, 5, 10, 15)
-        qr(mut w, 1, 6, 11, 12)
-        qr(mut w, 2, 7, 8, 13)
-        qr(mut w, 3, 4, 9, 14)
-    }
+    let mut s: Inline[u32, 16] = [0; 16]
+    chacha_state(key, counter, nonce, mut s)?
+    let mut w: Inline[u64, 8] = [0; 8]
+    chacha_words(s, mut w)
     let mut out: Inline[u8, 64] = [0; 64]
-    for i in 0u64 .. 16 {
-        let v = int.wrapping_add(w[i], init[i])
-        out[4 * i] = int.truncate(v)
-        out[4 * i + 1] = int.truncate(v >> 8)
-        out[4 * i + 2] = int.truncate(v >> 16)
-        out[4 * i + 3] = int.truncate(v >> 24)
+    for i in 0u64 .. 8 {
+        inline.set_word_le(mut out, 8 * i, w[i])
     }
     Ok(out)
 }
 
-fn chacha20_xor(
-    key: Bytes,
-    initial_counter: u32,
-    nonce: Bytes,
-    input: Bytes,
-    len: u64,
-) -> Result[Bytes, AeadError] {
-    let mut out: Bytes = list.with_capacity(len)
-    let mut ctr = initial_counter
+// XORs the keystream after the state's counter into out[0, len).
+fn chacha_ctr(mut out: Bytes, len: u64, mut s: Inline[u32, 16]) noalloc {
+    let mut w: Inline[u64, 8] = [0; 8]
     let mut at = 0u64
     while at < len {
-        let block = chacha20_block(key, ctr, nonce)?
-        let rem = len - at
-        let take_n = if rem < 64 {
-            rem
-        } else {
-            64
-        }
-        for i in 0u64 .. take_n {
-            list.push(mut out, input[at + i] ^ block[i])
-        }
-        ctr = int.wrapping_add(ctr, 1)
-        at += take_n
+        s[12] = int.wrapping_add(s[12], 1)
+        chacha_words(s, mut w)
+        at = xor_words(mut out, at, len, w, 0)
     }
-    Ok(take out)
 }
 
+// h is below 2^130 and a little over between blocks. s1 is r1 * 5 / 4, exact
+// because the clamp clears r1's low two bits.
 type PolyState {
     r0: u64,
     r1: u64,
-    r2: u64,
-    r3: u64,
-    r4: u64,
     s1: u64,
-    s2: u64,
-    s3: u64,
-    s4: u64,
     h0: u64,
     h1: u64,
     h2: u64,
-    h3: u64,
-    h4: u64,
     pad0: u64,
-    pad1: u64,
-    pad2: u64,
-    pad3: u64
+    pad1: u64
 }
 
-fn poly_init(otk: Inline[u8, 64]) -> PolyState noalloc {
-    let t0: u64 = int.widen(otk[0])
-        | (int.widen(otk[1]) << 8)
-        | (int.widen(otk[2]) << 16)
-        | (int.widen(otk[3]) << 24)
-    let t1: u64 = int.widen(otk[4])
-        | (int.widen(otk[5]) << 8)
-        | (int.widen(otk[6]) << 16)
-        | (int.widen(otk[7]) << 24)
-    let t2: u64 = int.widen(otk[8])
-        | (int.widen(otk[9]) << 8)
-        | (int.widen(otk[10]) << 16)
-        | (int.widen(otk[11]) << 24)
-    let t3: u64 = int.widen(otk[12])
-        | (int.widen(otk[13]) << 8)
-        | (int.widen(otk[14]) << 16)
-        | (int.widen(otk[15]) << 24)
-    let r0 = t0 & 0x3ffffffu64
-    let r1 = ((t0 >> 26) | (t1 << 6)) & 0x3ffff03u64
-    let r2 = ((t1 >> 20) | (t2 << 12)) & 0x3ffc0ffu64
-    let r3 = ((t2 >> 14) | (t3 << 18)) & 0x3f03fffu64
-    let r4 = (t3 >> 8) & 0x00fffffu64
-    let pad0: u64 = int.widen(otk[16])
-        | (int.widen(otk[17]) << 8)
-        | (int.widen(otk[18]) << 16)
-        | (int.widen(otk[19]) << 24)
-    let pad1: u64 = int.widen(otk[20])
-        | (int.widen(otk[21]) << 8)
-        | (int.widen(otk[22]) << 16)
-        | (int.widen(otk[23]) << 24)
-    let pad2: u64 = int.widen(otk[24])
-        | (int.widen(otk[25]) << 8)
-        | (int.widen(otk[26]) << 16)
-        | (int.widen(otk[27]) << 24)
-    let pad3: u64 = int.widen(otk[28])
-        | (int.widen(otk[29]) << 8)
-        | (int.widen(otk[30]) << 16)
-        | (int.widen(otk[31]) << 24)
-    PolyState(
-        r0,
-        r1,
-        r2,
-        r3,
-        r4,
-        s1: r1 * 5,
-        s2: r2 * 5,
-        s3: r3 * 5,
-        s4: r4 * 5,
-        h0: 0,
-        h1: 0,
-        h2: 0,
-        h3: 0,
-        h4: 0,
-        pad0,
-        pad1,
-        pad2,
-        pad3,
-    )
+fn poly_init(r0: u64, r1: u64, pad0: u64, pad1: u64) -> PolyState noalloc {
+    let c0 = r0 & 0x0ffffffc0fffffff
+    let c1 = r1 & 0x0ffffffc0ffffffc
+    PolyState(r0: c0, r1: c1, s1: c1 + (c1 >> 2), h0: 0, h1: 0, h2: 0, pad0, pad1)
 }
 
-fn poly_block(mut st: PolyState, blk: Inline[u8, 16], hibit: u64) noalloc {
-    let t0: u64 = int.widen(blk[0])
-        | (int.widen(blk[1]) << 8)
-        | (int.widen(blk[2]) << 16)
-        | (int.widen(blk[3]) << 24)
-    let t1: u64 = int.widen(blk[4])
-        | (int.widen(blk[5]) << 8)
-        | (int.widen(blk[6]) << 16)
-        | (int.widen(blk[7]) << 24)
-    let t2: u64 = int.widen(blk[8])
-        | (int.widen(blk[9]) << 8)
-        | (int.widen(blk[10]) << 16)
-        | (int.widen(blk[11]) << 24)
-    let t3: u64 = int.widen(blk[12])
-        | (int.widen(blk[13]) << 8)
-        | (int.widen(blk[14]) << 16)
-        | (int.widen(blk[15]) << 24)
-    let h0 = st.h0 + (t0 & 0x3ffffffu64)
-    let h1 = st.h1 + (((t0 >> 26) | (t1 << 6)) & 0x3ffffffu64)
-    let h2 = st.h2 + (((t1 >> 20) | (t2 << 12)) & 0x3ffffffu64)
-    let h3 = st.h3 + (((t2 >> 14) | (t3 << 18)) & 0x3ffffffu64)
-    let h4 = st.h4 + ((t3 >> 8) | hibit)
+// The carry out of a + b = sum, without a comparison.
+fn carry_of(a: u64, b: u64, sum: u64) -> u64 noalloc {
+    ((a & b) | ((a | b) & ~sum)) >> 63
+}
 
-    let d0 = h0 * st.r0 + h1 * st.s4 + h2 * st.s3 + h3 * st.s2 + h4 * st.s1
-    let mut d1 = h0 * st.r1 + h1 * st.r0 + h2 * st.s4 + h3 * st.s3 + h4 * st.s2
-    let mut d2 = h0 * st.r2 + h1 * st.r1 + h2 * st.r0 + h3 * st.s4 + h4 * st.s3
-    let mut d3 = h0 * st.r3 + h1 * st.r2 + h2 * st.r1 + h3 * st.r0 + h4 * st.s4
-    let mut d4 = h0 * st.r4 + h1 * st.r3 + h2 * st.r2 + h3 * st.r1 + h4 * st.r0
+// Adds a 128-bit product into (lo, hi).
+fn add_wide(lo: u64, hi: u64, product: (u64, u64)) -> (u64, u64) noalloc {
+    let (p_hi, p_lo) = product
+    let sum = int.wrapping_add(lo, p_lo)
+    (sum, int.wrapping_add(int.wrapping_add(hi, p_hi), carry_of(lo, p_lo, sum)))
+}
 
-    let mut c = d0 >> 26
-    let mut nh0 = d0 & 0x3ffffffu64
-    d1 += c
-    c = d1 >> 26
-    let mut nh1 = d1 & 0x3ffffffu64
-    d2 += c
-    c = d2 >> 26
-    let nh2 = d2 & 0x3ffffffu64
-    d3 += c
-    c = d3 >> 26
-    let nh3 = d3 & 0x3ffffffu64
-    d4 += c
-    c = d4 >> 26
-    let nh4 = d4 & 0x3ffffffu64
-    nh0 += c * 5
-    c = nh0 >> 26
-    nh0 &= 0x3ffffffu64
-    nh1 += c
-    st.h0 = nh0
-    st.h1 = nh1
-    st.h2 = nh2
-    st.h3 = nh3
-    st.h4 = nh4
+// Absorbs one block, given as two little-endian words and the bit above them.
+fn poly_block(mut st: PolyState, lo: u64, hi: u64, top: u64) noalloc {
+    let h0 = int.wrapping_add(st.h0, lo)
+    let c0 = carry_of(st.h0, lo, h0)
+    let t1 = int.wrapping_add(st.h1, hi)
+    let h1 = int.wrapping_add(t1, c0)
+    let c1 = carry_of(st.h1, hi, t1) + carry_of(t1, c0, h1)
+    let h2 = st.h2 + c1 + top
+
+    let (a_hi, a_lo) = int.mul_wide(h0, st.r0)
+    let (d0, up0) = add_wide(a_lo, a_hi, int.mul_wide(h1, st.s1))
+    let (b_hi, b_lo) = int.mul_wide(h0, st.r1)
+    let (m_lo, m_hi) = add_wide(b_lo, b_hi, int.mul_wide(h1, st.r0))
+    let (n_lo, n_hi) = add_wide(m_lo, m_hi, (0u64, int.wrapping_mul(h2, st.s1)))
+    let (d1, up1) = add_wide(n_lo, n_hi, (0u64, up0))
+    let d2 = int.wrapping_add(int.wrapping_mul(h2, st.r0), up1)
+
+    // 2^130 is 5, so what lies above it returns five times over.
+    let back = (d2 >> 2) + (d2 & 0xfffffffffffffffc)
+    let e0 = int.wrapping_add(d0, back)
+    let k0 = carry_of(d0, back, e0)
+    let e1 = int.wrapping_add(d1, k0)
+    st.h0 = e0
+    st.h1 = e1
+    st.h2 = (d2 & 3) + carry_of(d1, k0, e1)
 }
 
 fn poly_update_padded(mut st: PolyState, data: Bytes) noalloc {
     let n = list.len(data)
+    let whole = n / 16 * 16
     let mut at = 0u64
-    while at < n {
-        let mut blk: Inline[u8, 16] = [0; 16]
-        let rem = n - at
-        let take_n = if rem < 16 {
-            rem
-        } else {
-            16
-        }
-        for i in 0u64 .. take_n {
-            blk[i] = data[at + i]
-        }
-        poly_block(mut st, blk, 1u64 << 24)
-        at += take_n
+    while at < whole {
+        poly_block(mut st, list.word_le(data, at), list.word_le(data, at + 8), 1)
+        at += 16
+    }
+    if at < n {
+        poly_block(mut st, tail_word(data, at), tail_word(data, at + 8), 1)
     }
 }
 
-fn poly_finish(st: PolyState) -> Inline[u8, 16] noalloc {
-    let mut h0 = st.h0
-    let mut h1 = st.h1
-    let mut h2 = st.h2
-    let mut h3 = st.h3
-    let mut h4 = st.h4
-    let mut c = h1 >> 26
-    h1 &= 0x3ffffffu64
-    h2 += c
-    c = h2 >> 26
-    h2 &= 0x3ffffffu64
-    h3 += c
-    c = h3 >> 26
-    h3 &= 0x3ffffffu64
-    h4 += c
-    c = h4 >> 26
-    h4 &= 0x3ffffffu64
-    h0 += c * 5
-    c = h0 >> 26
-    h0 &= 0x3ffffffu64
-    h1 += c
-
-    let mut g0 = h0 + 5
-    c = g0 >> 26
-    g0 &= 0x3ffffffu64
-    let mut g1 = h1 + c
-    c = g1 >> 26
-    g1 &= 0x3ffffffu64
-    let mut g2 = h2 + c
-    c = g2 >> 26
-    g2 &= 0x3ffffffu64
-    let mut g3 = h3 + c
-    c = g3 >> 26
-    g3 &= 0x3ffffffu64
-    let g4 = int.wrapping_sub(h4 + c, 1u64 << 26)
-    let mask = int.wrapping_sub(g4 >> 63, 1)
-    let nmask = ~mask
-    h0 = (h0 & nmask) | (g0 & mask)
-    h1 = (h1 & nmask) | (g1 & mask)
-    h2 = (h2 & nmask) | (g2 & mask)
-    h3 = (h3 & nmask) | (g3 & mask)
-    h4 = (h4 & nmask) | (g4 & mask)
-
-    let f0 = ((h0 | (h1 << 26)) & 0xffffffffu64) + st.pad0
-    let f1 = (((h1 >> 6) | (h2 << 20)) & 0xffffffffu64) + st.pad1 + (f0 >> 32)
-    let f2 = (((h2 >> 12) | (h3 << 14)) & 0xffffffffu64) + st.pad2 + (f1 >> 32)
-    let f3 = (((h3 >> 18) | (h4 << 8)) & 0xffffffffu64) + st.pad3 + (f2 >> 32)
-
-    let mut out: Inline[u8, 16] = [0; 16]
-    let words: Inline[u64, 4] = [f0, f1, f2, f3]
-    for i in 0u64 .. 4 {
-        let w = words[i]
-        out[4 * i] = int.truncate(w)
-        out[4 * i + 1] = int.truncate(w >> 8)
-        out[4 * i + 2] = int.truncate(w >> 16)
-        out[4 * i + 3] = int.truncate(w >> 24)
-    }
-    out
+// The tag as two little-endian words.
+fn poly_finish(st: PolyState) -> (u64, u64) noalloc {
+    // h + 5 reaches 2^130 exactly when h is at least the prime.
+    let g0 = int.wrapping_add(st.h0, 5)
+    let c0 = carry_of(st.h0, 5, g0)
+    let g1 = int.wrapping_add(st.h1, c0)
+    let g2 = st.h2 + carry_of(st.h1, c0, g1)
+    let mask = int.wrapping_sub(0u64, (g2 >> 2) & 1)
+    let h0 = (st.h0 & ~mask) | (g0 & mask)
+    let h1 = (st.h1 & ~mask) | (g1 & mask)
+    let t0 = int.wrapping_add(h0, st.pad0)
+    let t1 = int.wrapping_add(int.wrapping_add(h1, st.pad1), carry_of(h0, st.pad0, t0))
+    (t0, t1)
 }
 
 /// RFC 8439 §2.5 Poly1305 one-time authenticator over raw message bytes.
@@ -764,42 +768,39 @@ pub fn poly1305_mac(key: Bytes, msg: Bytes) -> Result[Inline[u8, 16], AeadError]
     if list.len(key) != 32 {
         return Error(InvalidKey)
     }
-    let mut otk: Inline[u8, 64] = [0; 64]
-    for i in 0u64 .. 32 {
-        otk[i] = key[i]
-    }
-    let mut st = poly_init(otk)
+    let mut st = poly_init(
+        list.word_le(key, 0),
+        list.word_le(key, 8),
+        list.word_le(key, 16),
+        list.word_le(key, 24),
+    )
     let n = list.len(msg)
-    let mut at = 0u64
-    while at < n {
-        let mut blk: Inline[u8, 16] = [0; 16]
-        let rem = n - at
-        if rem >= 16 {
-            for i in 0u64 .. 16 {
-                blk[i] = msg[at + i]
-            }
-            poly_block(mut st, blk, 1u64 << 24)
-            at += 16
+    let whole = n / 16 * 16
+    poly_update_padded(mut st, list.slice(msg, 0, whole))
+    let left = n - whole
+    if left != 0 {
+        let mut lo = tail_word(msg, whole)
+        let mut hi = tail_word(msg, whole + 8)
+        if left < 8 {
+            lo |= 1 << (8 * left)
         } else {
-            for i in 0u64 .. rem {
-                blk[i] = msg[at + i]
-            }
-            blk[rem] = 1
-            poly_block(mut st, blk, 0)
-            at = n
+            hi |= 1 << (8 * (left - 8))
         }
+        poly_block(mut st, lo, hi, 0)
     }
-    Ok(poly_finish(st))
+    let (t0, t1) = poly_finish(st)
+    let mut out: Inline[u8, 16] = [0; 16]
+    inline.set_word_le(mut out, 0, t0)
+    inline.set_word_le(mut out, 8, t1)
+    Ok(out)
 }
 
-fn chacha_poly_tag(otk: Inline[u8, 64], aad: Bytes, ct: Bytes) -> Inline[u8, 16] noalloc {
-    let mut st = poly_init(otk)
+// The one-time key is keystream block 0.
+fn chacha_poly_tag(w: Inline[u64, 8], aad: Bytes, ct: Bytes) -> (u64, u64) noalloc {
+    let mut st = poly_init(w[0], w[1], w[2], w[3])
     poly_update_padded(mut st, aad)
     poly_update_padded(mut st, ct)
-    let mut lens: Inline[u8, 16] = [0; 16]
-    store_le64_inline(mut lens, 0, list.len(aad))
-    store_le64_inline(mut lens, 8, list.len(ct))
-    poly_block(mut st, lens, 1u64 << 24)
+    poly_block(mut st, list.len(aad), list.len(ct), 1)
     poly_finish(st)
 }
 
@@ -810,17 +811,17 @@ pub fn chacha20_poly1305_seal(
     aad: Bytes,
     plaintext: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let otk = chacha20_block(key, 0, nonce)?
+    let mut s: Inline[u32, 16] = [0; 16]
+    chacha_state(key, 0, nonce, mut s)?
     if list.len(plaintext) > 0x3fffffffc0u64 {
         return Error(TooLong)
     }
-    let ct = chacha20_xor(key, 1, nonce, plaintext, list.len(plaintext))?
-    let tag = chacha_poly_tag(otk, aad, ct)
-    let mut out: Bytes = list.with_capacity(list.len(ct) + TAG_LEN)
-    list.append(mut out, ct)
-    for i in 0u64 .. 16 {
-        list.push(mut out, tag[i])
-    }
+    let mut start: Inline[u64, 8] = [0; 8]
+    chacha_words(s, mut start)
+    let mut out = copy_of(plaintext)
+    chacha_ctr(mut out, list.len(plaintext), mut s)
+    let tag = chacha_poly_tag(start, aad, out)
+    put_tag(mut out, tag)
     Ok(take out)
 }
 
@@ -831,16 +832,19 @@ pub fn chacha20_poly1305_open(
     aad: Bytes,
     ciphertext_and_tag: Bytes,
 ) -> Result[Bytes, AeadError] {
-    let otk = chacha20_block(key, 0, nonce)?
+    let mut s: Inline[u32, 16] = [0; 16]
+    chacha_state(key, 0, nonce, mut s)?
     let n = list.len(ciphertext_and_tag)
     if n < TAG_LEN {
         return Error(BadTag)
     }
-    let ct_len = n - TAG_LEN
-    let ct = list.slice(ciphertext_and_tag, 0, ct_len)
-    let expected = chacha_poly_tag(otk, aad, ct)
-    if !ct_eq16(expected, ciphertext_and_tag, ct_len) {
+    let mut start: Inline[u64, 8] = [0; 8]
+    chacha_words(s, mut start)
+    let ct = list.slice(ciphertext_and_tag, 0, n - TAG_LEN)
+    if !tag_matches(chacha_poly_tag(start, aad, ct), ciphertext_and_tag, n - TAG_LEN) {
         return Error(BadTag)
     }
-    chacha20_xor(key, 1, nonce, ct, ct_len)
+    let mut out = copy_of(ct)
+    chacha_ctr(mut out, n - TAG_LEN, mut s)
+    Ok(take out)
 }
