@@ -23,7 +23,7 @@ type Fse: send {
 
 type Huffman: send {
     log: u64,
-    // The high byte is the symbol, the low byte its code length.
+    // Indexed by the next 11 bits: the top byte is the symbol, the low byte its code length.
     entries: Inline[u16, 2048]
 }
 
@@ -198,48 +198,24 @@ fn backward(data: Bytes, mut b: Reverse, n: u64) -> Result[u64, ZstdError] noall
     Ok(value)
 }
 
-// Convert a branchless DStream position (ptr >= 8, 0 <= bc <= 63, unread bits = ptr * 8 - bc)
-// back to a Reverse reader for the stream's final bytes.
-fn dstream_to_reverse(data: Bytes, ptr: u64, bc: u64) -> Reverse noalloc {
-    let step = bc >> 3
-    let p = ptr - step
-    let rem = bc & 7
-    if rem == 0 {
-        Reverse(left: p * 8, pos: p, buffer: 0, valid: 0)
-    } else {
-        let byte: u64 = int.widen(data[p - 1])
-        Reverse(left: p * 8 - rem, pos: p - 1, buffer: byte << (56 + rem), valid: 8 - rem)
-    }
-}
-
-// Packed Fse entry layout (64 bits):
-//   Literals / Matches (which == 0 or 2):
-//     0..17  (18b): base length (LL_BASE / ML_BASE)
-//    18..22  ( 5b): extra bit width (LL_BITS / ML_BITS, 0..16)
-//    23..26  ( 4b): FSE transition bit width (0..9)
-//    27..35  ( 9b): FSE transition bit mask ((1 << fse_bits) - 1)
-//    36..51  (16b): extra bit mask ((1 << extra_bits) - 1)
-//    55..63  ( 9b): FSE aligned state base (0..511)
-//   Offsets (which == 1):
-//     0..4   ( 5b): offset code oc (0..31)
-//     5..8   ( 4b): FSE transition bit width (0..8)
-//     9..17  ( 9b): FSE transition bit mask ((1 << fse_bits) - 1)
-//    18..26  ( 9b): FSE aligned state base (0..511)
-//    32..63  (32b): offset base (1 << oc)
+// A sequence table entry. Every kind keeps its state transition in the same bits:
+//    0..5   bits the next state reads
+//   46..54  next state's base
+//   55..63  that base and the mask of the bits it reads
+// Between them an offset has 6..10 its code and 12..43 its base. A length has 40..44
+// its extra bit count and its base in bits the other kind leaves clear: 6..22 for
+// literals and 23..39, less 3, for matches.
 fn fse_value(which: u64, sym: u64) -> u64 noalloc {
-    if which == 0 {
-        let bits = LL_BITS[sym]
-        let mask = (1u64 << bits) - 1
-        LL_BASE[sym] | (bits << 18) | (mask << 36)
-    } else if which == 2 {
-        let bits = ML_BITS[sym]
-        let mask = (1u64 << bits) - 1
-        ML_BASE[sym] | (bits << 18) | (mask << 36)
+    if which == 1 {
+        (sym << 6) | (1u64 << sym << 12)
+    } else if which == 0 {
+        (LL_BASE[sym] << 6) | (LL_BITS[sym] << 40)
     } else {
-        sym | ((1u64 << sym) << 32)
+        ((ML_BASE[sym] - 3) << 23) | (ML_BITS[sym] << 40)
     }
 }
 
+// Count first: a table a later block may repeat is replaced only by a whole one.
 fn build_fse_seq(
     values: View[Weights],
     accuracy: u64,
@@ -247,106 +223,67 @@ fn build_fse_seq(
     mut table: Fse,
 ) -> Result[(), ZstdError] noalloc {
     let size = 1u64 << accuracy
-    let mask_pos = int.wrapping_sub(size, 1)
-    let mut symbols: Inline[u8, 512] = [0; 512]
-    let mut high = size
-    let mut next: Inline[u16, 64] = [0; 64]
-    let mut symbol: u64 = 0
-    let mut total: u64 = 0
+    let last = int.wrapping_sub(size, 1)
     let count = values.len
+    let mut next: Inline[u64, 64] = [0; 64]
+    let mut total: u64 = 0
+    let mut symbol: u64 = 0
     while symbol < count {
         let v = values.values[symbol]
-        if v == 0 {
-            if high == 0 {
-                return Error(Corrupt())
-            }
-            high = int.wrapping_sub(high, 1)
-            symbols[high] = int.truncate(symbol)
-            next[symbol] = 1
-            total = int.wrapping_add(total, 1)
-        } else if v > 1 {
-            let p = int.wrapping_sub(v, 1)
-            if p > size {
-                return Error(Corrupt())
-            }
-            next[symbol] = int.truncate(p)
-            total = int.wrapping_add(total, p)
+        let states = if v == 0 {
+            1
+        } else {
+            int.wrapping_sub(v, 1)
         }
+        next[symbol] = states
+        total = int.saturating_add(total, states)
         symbol = int.wrapping_add(symbol, 1)
     }
     if total != size {
         return Error(Corrupt())
     }
+    let mut high = size
+    symbol = 0
+    while symbol < count {
+        if values.values[symbol] == 0 {
+            high = int.wrapping_sub(high, 1)
+            table.entries[high & 511] = symbol
+        }
+        symbol = int.wrapping_add(symbol, 1)
+    }
     let step = int.wrapping_add(int.wrapping_add(size >> 1, size >> 3), 3)
     let mut position: u64 = 0
     symbol = 0
     while symbol < count {
-        let v = values.values[symbol]
-        if v > 1 {
-            let sym_u8: u8 = int.truncate(symbol)
-            let mut i: u64 = 0
-            let cnt = int.wrapping_sub(v, 1)
-            while i < cnt {
-                symbols[position] = sym_u8
-                position = int.wrapping_add(position, step) & mask_pos
-                while position >= high {
-                    position = int.wrapping_add(position, step) & mask_pos
-                }
-                i = int.wrapping_add(i, 1)
+        let mut left = values.values[symbol]
+        while left > 1 {
+            table.entries[position & 511] = symbol
+            position = int.wrapping_add(position, step) & last
+            while position >= high {
+                position = int.wrapping_add(position, step) & last
             }
+            left = int.wrapping_sub(left, 1)
         }
         symbol = int.wrapping_add(symbol, 1)
     }
-    if position != 0 {
-        return Error(Corrupt())
-    }
-    let mut i: u64 = 0
-    if which == 0 {
-        let vals = LL_FSE_VAL
-        while i < size {
-            let sym: u64 = int.widen(symbols[i])
-            let state: u64 = int.widen(next[sym])
-            next[sym] = int.truncate(int.wrapping_add(state, 1))
-            let bits = int.wrapping_sub(
-                accuracy,
-                int.wrapping_sub(63u64, int.widen(int.leading_zeros(state))),
-            )
-            let fse_mask = int.wrapping_sub(1u64 << bits, 1)
-            let base = int.wrapping_sub(state << bits, size)
-            table.entries[i] = vals[sym] | (bits << 23) | (fse_mask << 27) | (base << 55)
-            i = int.wrapping_add(i, 1)
-        }
-    } else if which == 2 {
-        let vals = ML_FSE_VAL
-        while i < size {
-            let sym: u64 = int.widen(symbols[i])
-            let state: u64 = int.widen(next[sym])
-            next[sym] = int.truncate(int.wrapping_add(state, 1))
-            let bits = int.wrapping_sub(
-                accuracy,
-                int.wrapping_sub(63u64, int.widen(int.leading_zeros(state))),
-            )
-            let fse_mask = int.wrapping_sub(1u64 << bits, 1)
-            let base = int.wrapping_sub(state << bits, size)
-            table.entries[i] = vals[sym] | (bits << 23) | (fse_mask << 27) | (base << 55)
-            i = int.wrapping_add(i, 1)
-        }
+    let vals = if which == 0 {
+        LL_FSE_VAL
+    } else if which == 1 {
+        OF_FSE_VAL
     } else {
-        while i < size {
-            let sym: u64 = int.widen(symbols[i])
-            let state: u64 = int.widen(next[sym])
-            next[sym] = int.truncate(int.wrapping_add(state, 1))
-            let bits = int.wrapping_sub(
-                accuracy,
-                int.wrapping_sub(63u64, int.widen(int.leading_zeros(state))),
-            )
-            let fse_mask = int.wrapping_sub(1u64 << bits, 1)
-            let base = int.wrapping_sub(state << bits, size)
-            table.entries[
-                i
-            ] = sym | (bits << 5) | (fse_mask << 9) | (base << 18) | ((1u64 << sym) << 32)
-            i = int.wrapping_add(i, 1)
-        }
+        ML_FSE_VAL
+    }
+    let spare = int.wrapping_sub(63, accuracy)
+    let mut i: u64 = 0
+    while i < size {
+        let sym = table.entries[i & 511] & 63
+        let state = next[sym]
+        next[sym] = int.wrapping_add(state, 1)
+        let bits = int.wrapping_sub(int.widen(int.leading_zeros(state)), spare) & 63
+        let base = int.wrapping_sub(state << bits, size)
+        let top = int.wrapping_add(base, int.wrapping_sub(1u64 << bits, 1))
+        table.entries[i & 511] = vals[sym] | bits | (base << 46) | (top << 55)
+        i = int.wrapping_add(i, 1)
     }
     table.log = accuracy
     table.present = true
@@ -583,11 +520,15 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     // Symbols of one weight are contiguous in ascending order, lighter weights
     // first, so each weight's first entry is the span of all lighter ones.
     let mut next: Inline[u64, 12] = [0; 12]
+    let spare = int.wrapping_sub(11, accuracy)
     let mut weight: u64 = 1
     let mut at: u64 = 0
     while weight <= accuracy {
         next[weight] = at
-        at = int.wrapping_add(at, count[weight] << int.wrapping_sub(weight, 1))
+        at = int.wrapping_add(
+            at,
+            count[weight] << int.wrapping_add(spare, int.wrapping_sub(weight, 1)),
+        )
         weight = int.wrapping_add(weight, 1)
     }
     let acc1 = int.wrapping_add(accuracy, 1)
@@ -595,7 +536,7 @@ fn build_huffman(mut weights: Weights, mut tree: Huffman) -> Result[(), ZstdErro
     while i < wlen2 {
         let w = weights.values[i]
         if w > 0 {
-            let n = 1u64 << int.wrapping_sub(w, 1)
+            let n = 1u64 << int.wrapping_add(spare, int.wrapping_sub(w, 1))
             let first = next[w]
             let entry: u16 = int.truncate((i << 8) | int.wrapping_sub(acc1, w))
             let mut j: u64 = 0
@@ -637,535 +578,157 @@ fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), Zst
     build_huffman(mut weights, mut tree)
 }
 
-// Decode out[lo..hi] in place; the caller sized out.
-fn huffman_stream(
+// A backward Huffman stream: the byte range data[start..], and `at`, the bit of data
+// below which its codes are still unread.
+type Codes: send {
+    start: u64,
+    at: u64
+}
+
+fn open_codes(data: Bytes, start: u64, end: u64) -> Result[Codes, ZstdError] noalloc {
+    if start >= end || data[end - 1] == 0 {
+        return Error(Corrupt())
+    }
+    Ok(Codes(start: start, at: (end - 1) * 8 + log2(int.widen(data[end - 1]))))
+}
+
+// How many times five codes can be read with whole-word loads inside the stream.
+fn code_rounds(s: Codes) -> u64 noalloc {
+    let left = int.wrapping_sub(s.at, s.start * 8)
+    if left < 57 {
+        0
+    } else {
+        (left - 2) / 55
+    }
+}
+
+// Read five codes with one load; the caller owns 8 bytes at out[to..].
+fn five_codes(
+    data: Bytes,
+    entries: View[Inline[u16, 2048]],
+    at: u64,
+    to: u64,
+    mut out: Bytes,
+) -> u64 noalloc {
+    let end = int.wrapping_add(at, 7) >> 3
+    // The low bit is never decoded, so its final place counts the bits consumed.
+    let mut c = (list.word_le(data, int.wrapping_sub(end, 8)) | 1) << (int.wrapping_sub(0, at) & 7)
+    let e0: u64 = int.widen(entries[c >> 53])
+    c = c << (e0 & 63)
+    let e1: u64 = int.widen(entries[c >> 53])
+    c = c << (e1 & 63)
+    let e2: u64 = int.widen(entries[c >> 53])
+    c = c << (e2 & 63)
+    let e3: u64 = int.widen(entries[c >> 53])
+    c = c << (e3 & 63)
+    let e4: u64 = int.widen(entries[c >> 53])
+    c = c << (e4 & 63)
+    let w = (e0 >> 8)
+        | (e1 & 0xff00)
+        | ((e2 & 0xff00) << 8)
+        | ((e3 & 0xff00) << 16)
+        | ((e4 & 0xff00) << 24)
+    list.set_word_le(mut out, to, w)
+    int.wrapping_sub(end << 3, int.widen(int.trailing_zeros(c)))
+}
+
+// Decode the rest of a stream into out[lo..hi]; it must end exactly at its start.
+fn finish_codes(
     data: Bytes,
     tree: View[Huffman],
+    s: Codes,
     lo: u64,
     hi: u64,
     mut out: Bytes,
 ) -> Result[(), ZstdError] noalloc {
-    let len = list.len(data)
-    if len == 0 {
-        return Error(Corrupt())
-    }
-    let last_byte: u64 = int.widen(data[len - 1])
-    if last_byte == 0 {
-        return Error(Corrupt())
-    }
-    let log = tree.log
-    if log == 0 || log > 11 {
-        return Error(Corrupt())
-    }
-    let shift = 64 - log
-    let shift32: u32 = int.truncate(shift)
+    let start = s.start
+    let origin = start * 8
+    let mut at = s.at
     let mut i = lo
-    let mut b = if len >= 16 && hi >= lo + 4 {
-        let mut p = len
-        let mut bc = 8 - (log2(last_byte) & 7)
-        let limit = int.wrapping_sub(hi, 4)
-        while i <= limit && p >= 16 {
-            p = int.wrapping_sub(p, bc >> 3)
-            bc &= 7
-            let mut c: u64 = int.wrapping_shl(
-                list.word_le(data, int.wrapping_sub(p, 8)),
-                int.truncate(bc),
-            )
-            let e0: u64 = int.widen(tree.entries[int.wrapping_shr(c, shift32) & 2047])
-            let n0 = e0 & 15
-            c = int.wrapping_shl(c, int.truncate(n0))
-            bc = int.wrapping_add(bc, n0)
-            let e1: u64 = int.widen(tree.entries[int.wrapping_shr(c, shift32) & 2047])
-            let n1 = e1 & 15
-            c = int.wrapping_shl(c, int.truncate(n1))
-            bc = int.wrapping_add(bc, n1)
-            let e2: u64 = int.widen(tree.entries[int.wrapping_shr(c, shift32) & 2047])
-            let n2 = e2 & 15
-            c = int.wrapping_shl(c, int.truncate(n2))
-            bc = int.wrapping_add(bc, n2)
-            let e3: u64 = int.widen(tree.entries[int.wrapping_shr(c, shift32) & 2047])
-            bc = int.wrapping_add(bc, e3 & 15)
-            let w: u32 = int.truncate(
-                (e0 >> 8) | (e1 & 0xff00) | ((e2 & 0xff00) << 8) | ((e3 & 0xff00) << 16),
-            )
-            list.set_word_le(mut out, i, w)
-            i = int.wrapping_add(i, 4)
-        }
-        dstream_to_reverse(data, p, bc)
-    } else {
-        reverse(data)?
+    while i + 8 <= hi && at >= origin + 57 {
+        at = five_codes(data, view tree.entries, at, i, mut out)
+        i += 5
     }
     while i < hi {
-        if b.valid < log {
-            refill(data, mut b)
+        // Bits before the start read as zeros, and a code that needs them is refused.
+        let end = (at + 7) >> 3
+        let mut c: u64 = 0
+        let mut p = if end >= start + 8 {
+            end - 8
+        } else {
+            start
         }
-        let entry: u64 = int.widen(tree.entries[(b.buffer >> shift) & 2047])
-        let bits = entry & 15
-        if bits == 0 || bits > b.left {
-            return Error(Corrupt())
+        while p < end {
+            c = (c >> 8) | (int.widen(data[p]) << 56)
+            p += 1
         }
-        b.left = int.wrapping_sub(b.left, bits)
-        b.valid = int.wrapping_sub(b.valid, bits)
-        b.buffer = b.buffer << bits
-        out[i] = int.truncate(entry >> 8)
-        i = int.wrapping_add(i, 1)
+        c = c << (int.wrapping_sub(0, at) & 7)
+        let mut n: u64 = 0
+        while n < 5 && i < hi {
+            let entry: u64 = int.widen(tree.entries[c >> 53])
+            let bits = entry & 63
+            if bits > at - origin {
+                return Error(Corrupt())
+            }
+            at -= bits
+            c = c << bits
+            out[i] = int.truncate(entry >> 8)
+            i += 1
+            n += 1
+        }
     }
-    if b.left != 0 {
+    if at != origin {
         return Error(Corrupt())
     }
     Ok(())
 }
 
-// The four streams decode interleaved; every failure is Corrupt, so the
-// order in which streams fail is unobservable.
+// Four streams fill out[..size] in quarters. Reading them in turn, five codes each,
+// lets their dependency chains overlap.
 fn huffman_four(
-    s1: Bytes,
-    s2: Bytes,
-    s3: Bytes,
-    s4: Bytes,
+    data: Bytes,
     tree: View[Huffman],
+    mut s: Inline[Codes, 4],
     quarter: u64,
     size: u64,
     mut out: Bytes,
 ) -> Result[(), ZstdError] noalloc {
-    let n1 = list.len(s1)
-    let n2 = list.len(s2)
-    let n3 = list.len(s3)
-    let n4 = list.len(s4)
-    if n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 {
-        return Error(Corrupt())
-    }
-    let lb1: u64 = int.widen(s1[n1 - 1])
-    let lb2: u64 = int.widen(s2[n2 - 1])
-    let lb3: u64 = int.widen(s3[n3 - 1])
-    let lb4: u64 = int.widen(s4[n4 - 1])
-    if lb1 == 0 || lb2 == 0 || lb3 == 0 || lb4 == 0 {
-        return Error(Corrupt())
-    }
-    let log = tree.log
-    if log == 0 || log > 11 {
-        return Error(Corrupt())
-    }
-    let shift = 64 - log
-    let shift32: u32 = int.truncate(shift)
     let last = size - 3 * quarter
-    let q2 = 2 * quarter
-    let q3 = 3 * quarter
     let mut k: u64 = 0
-    let (b10, b20, b30, b40) = if n1 >= 16 && n2 >= 16 && n3 >= 16 && n4 >= 16 && last >= 4 {
-        let mut p1 = n1
-        let mut p2 = n2
-        let mut p3 = n3
-        let mut p4 = n4
-        let mut bc1 = 8 - (log2(lb1) & 7)
-        let mut bc2 = 8 - (log2(lb2) & 7)
-        let mut bc3 = 8 - (log2(lb3) & 7)
-        let mut bc4 = 8 - (log2(lb4) & 7)
-        let limit8 = if last >= 8 {
-            int.wrapping_sub(last, 8)
-        } else {
-            0
-        }
-        if last >= 8 {
-            while k <= limit8 && p1 >= 24 && p2 >= 24 && p3 >= 24 && p4 >= 24 {
-                p1 = int.wrapping_sub(p1, bc1 >> 3)
-                bc1 &= 7
-                let mut c1: u64 = int.wrapping_shl(
-                    list.word_le(s1, int.wrapping_sub(p1, 8)),
-                    int.truncate(bc1),
-                )
-                p2 = int.wrapping_sub(p2, bc2 >> 3)
-                bc2 &= 7
-                let mut c2: u64 = int.wrapping_shl(
-                    list.word_le(s2, int.wrapping_sub(p2, 8)),
-                    int.truncate(bc2),
-                )
-                p3 = int.wrapping_sub(p3, bc3 >> 3)
-                bc3 &= 7
-                let mut c3: u64 = int.wrapping_shl(
-                    list.word_le(s3, int.wrapping_sub(p3, 8)),
-                    int.truncate(bc3),
-                )
-                p4 = int.wrapping_sub(p4, bc4 >> 3)
-                bc4 &= 7
-                let mut c4: u64 = int.wrapping_shl(
-                    list.word_le(s4, int.wrapping_sub(p4, 8)),
-                    int.truncate(bc4),
-                )
-                let a0: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d0: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g0: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h0: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                let an0 = a0 & 15
-                c1 = int.wrapping_shl(c1, int.truncate(an0))
-                bc1 = int.wrapping_add(bc1, an0)
-                let dn0 = d0 & 15
-                c2 = int.wrapping_shl(c2, int.truncate(dn0))
-                bc2 = int.wrapping_add(bc2, dn0)
-                let gn0 = g0 & 15
-                c3 = int.wrapping_shl(c3, int.truncate(gn0))
-                bc3 = int.wrapping_add(bc3, gn0)
-                let hn0 = h0 & 15
-                c4 = int.wrapping_shl(c4, int.truncate(hn0))
-                bc4 = int.wrapping_add(bc4, hn0)
-                let mut w1 = a0 >> 8
-                let mut w2 = d0 >> 8
-                let mut w3 = g0 >> 8
-                let mut w4 = h0 >> 8
-                let a1: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d1: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g1: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h1: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                let an1 = a1 & 15
-                c1 = int.wrapping_shl(c1, int.truncate(an1))
-                bc1 = int.wrapping_add(bc1, an1)
-                let dn1 = d1 & 15
-                c2 = int.wrapping_shl(c2, int.truncate(dn1))
-                bc2 = int.wrapping_add(bc2, dn1)
-                let gn1 = g1 & 15
-                c3 = int.wrapping_shl(c3, int.truncate(gn1))
-                bc3 = int.wrapping_add(bc3, gn1)
-                let hn1 = h1 & 15
-                c4 = int.wrapping_shl(c4, int.truncate(hn1))
-                bc4 = int.wrapping_add(bc4, hn1)
-                w1 = w1 | (a1 & 0xff00)
-                w2 = w2 | (d1 & 0xff00)
-                w3 = w3 | (g1 & 0xff00)
-                w4 = w4 | (h1 & 0xff00)
-                let a2: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d2: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g2: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h2: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                let an2 = a2 & 15
-                c1 = int.wrapping_shl(c1, int.truncate(an2))
-                bc1 = int.wrapping_add(bc1, an2)
-                let dn2 = d2 & 15
-                c2 = int.wrapping_shl(c2, int.truncate(dn2))
-                bc2 = int.wrapping_add(bc2, dn2)
-                let gn2 = g2 & 15
-                c3 = int.wrapping_shl(c3, int.truncate(gn2))
-                bc3 = int.wrapping_add(bc3, gn2)
-                let hn2 = h2 & 15
-                c4 = int.wrapping_shl(c4, int.truncate(hn2))
-                bc4 = int.wrapping_add(bc4, hn2)
-                w1 = w1 | ((a2 & 0xff00) << 8)
-                w2 = w2 | ((d2 & 0xff00) << 8)
-                w3 = w3 | ((g2 & 0xff00) << 8)
-                w4 = w4 | ((h2 & 0xff00) << 8)
-                let a3: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d3: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g3: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h3: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                bc1 = int.wrapping_add(bc1, a3 & 15)
-                bc2 = int.wrapping_add(bc2, d3 & 15)
-                bc3 = int.wrapping_add(bc3, g3 & 15)
-                bc4 = int.wrapping_add(bc4, h3 & 15)
-                w1 = w1 | ((a3 & 0xff00) << 16)
-                w2 = w2 | ((d3 & 0xff00) << 16)
-                w3 = w3 | ((g3 & 0xff00) << 16)
-                w4 = w4 | ((h3 & 0xff00) << 16)
-                p1 = int.wrapping_sub(p1, bc1 >> 3)
-                bc1 &= 7
-                c1 = int.wrapping_shl(list.word_le(s1, int.wrapping_sub(p1, 8)), int.truncate(bc1))
-                p2 = int.wrapping_sub(p2, bc2 >> 3)
-                bc2 &= 7
-                c2 = int.wrapping_shl(list.word_le(s2, int.wrapping_sub(p2, 8)), int.truncate(bc2))
-                p3 = int.wrapping_sub(p3, bc3 >> 3)
-                bc3 &= 7
-                c3 = int.wrapping_shl(list.word_le(s3, int.wrapping_sub(p3, 8)), int.truncate(bc3))
-                p4 = int.wrapping_sub(p4, bc4 >> 3)
-                bc4 &= 7
-                c4 = int.wrapping_shl(list.word_le(s4, int.wrapping_sub(p4, 8)), int.truncate(bc4))
-                let a4: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d4: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g4: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h4: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                let an4 = a4 & 15
-                c1 = int.wrapping_shl(c1, int.truncate(an4))
-                bc1 = int.wrapping_add(bc1, an4)
-                let dn4 = d4 & 15
-                c2 = int.wrapping_shl(c2, int.truncate(dn4))
-                bc2 = int.wrapping_add(bc2, dn4)
-                let gn4 = g4 & 15
-                c3 = int.wrapping_shl(c3, int.truncate(gn4))
-                bc3 = int.wrapping_add(bc3, gn4)
-                let hn4 = h4 & 15
-                c4 = int.wrapping_shl(c4, int.truncate(hn4))
-                bc4 = int.wrapping_add(bc4, hn4)
-                w1 = w1 | ((a4 & 0xff00) << 24)
-                w2 = w2 | ((d4 & 0xff00) << 24)
-                w3 = w3 | ((g4 & 0xff00) << 24)
-                w4 = w4 | ((h4 & 0xff00) << 24)
-                let a5: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d5: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g5: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h5: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                let an5 = a5 & 15
-                c1 = int.wrapping_shl(c1, int.truncate(an5))
-                bc1 = int.wrapping_add(bc1, an5)
-                let dn5 = d5 & 15
-                c2 = int.wrapping_shl(c2, int.truncate(dn5))
-                bc2 = int.wrapping_add(bc2, dn5)
-                let gn5 = g5 & 15
-                c3 = int.wrapping_shl(c3, int.truncate(gn5))
-                bc3 = int.wrapping_add(bc3, gn5)
-                let hn5 = h5 & 15
-                c4 = int.wrapping_shl(c4, int.truncate(hn5))
-                bc4 = int.wrapping_add(bc4, hn5)
-                w1 = w1 | ((a5 & 0xff00) << 32)
-                w2 = w2 | ((d5 & 0xff00) << 32)
-                w3 = w3 | ((g5 & 0xff00) << 32)
-                w4 = w4 | ((h5 & 0xff00) << 32)
-                let a6: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d6: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g6: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h6: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                let an6 = a6 & 15
-                c1 = int.wrapping_shl(c1, int.truncate(an6))
-                bc1 = int.wrapping_add(bc1, an6)
-                let dn6 = d6 & 15
-                c2 = int.wrapping_shl(c2, int.truncate(dn6))
-                bc2 = int.wrapping_add(bc2, dn6)
-                let gn6 = g6 & 15
-                c3 = int.wrapping_shl(c3, int.truncate(gn6))
-                bc3 = int.wrapping_add(bc3, gn6)
-                let hn6 = h6 & 15
-                c4 = int.wrapping_shl(c4, int.truncate(hn6))
-                bc4 = int.wrapping_add(bc4, hn6)
-                w1 = w1 | ((a6 & 0xff00) << 40)
-                w2 = w2 | ((d6 & 0xff00) << 40)
-                w3 = w3 | ((g6 & 0xff00) << 40)
-                w4 = w4 | ((h6 & 0xff00) << 40)
-                let a7: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-                let d7: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-                let g7: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-                let h7: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-                bc1 = int.wrapping_add(bc1, a7 & 15)
-                bc2 = int.wrapping_add(bc2, d7 & 15)
-                bc3 = int.wrapping_add(bc3, g7 & 15)
-                bc4 = int.wrapping_add(bc4, h7 & 15)
-                w1 = w1 | ((a7 & 0xff00) << 48)
-                w2 = w2 | ((d7 & 0xff00) << 48)
-                w3 = w3 | ((g7 & 0xff00) << 48)
-                w4 = w4 | ((h7 & 0xff00) << 48)
-                list.set_word_le(mut out, k, w1)
-                list.set_word_le(mut out, int.wrapping_add(quarter, k), w2)
-                list.set_word_le(mut out, int.wrapping_add(q2, k), w3)
-                list.set_word_le(mut out, int.wrapping_add(q3, k), w4)
-                k = int.wrapping_add(k, 8)
+    while k + 8 <= last {
+        let mut rounds = (last - k - 3) / 5
+        let mut i: u64 = 0
+        while i < 4 {
+            let whole = code_rounds(s[i])
+            if whole < rounds {
+                rounds = whole
             }
+            i += 1
         }
-        let limit = int.wrapping_sub(last, 4)
-        while k <= limit && p1 >= 16 && p2 >= 16 && p3 >= 16 && p4 >= 16 {
-            p1 = int.wrapping_sub(p1, bc1 >> 3)
-            bc1 &= 7
-            let mut c1: u64 = int.wrapping_shl(
-                list.word_le(s1, int.wrapping_sub(p1, 8)),
-                int.truncate(bc1),
-            )
-            p2 = int.wrapping_sub(p2, bc2 >> 3)
-            bc2 &= 7
-            let mut c2: u64 = int.wrapping_shl(
-                list.word_le(s2, int.wrapping_sub(p2, 8)),
-                int.truncate(bc2),
-            )
-            p3 = int.wrapping_sub(p3, bc3 >> 3)
-            bc3 &= 7
-            let mut c3: u64 = int.wrapping_shl(
-                list.word_le(s3, int.wrapping_sub(p3, 8)),
-                int.truncate(bc3),
-            )
-            p4 = int.wrapping_sub(p4, bc4 >> 3)
-            bc4 &= 7
-            let mut c4: u64 = int.wrapping_shl(
-                list.word_le(s4, int.wrapping_sub(p4, 8)),
-                int.truncate(bc4),
-            )
-            let a0: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-            let d0: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-            let g0: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-            let h0: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-            let an0 = a0 & 15
-            c1 = int.wrapping_shl(c1, int.truncate(an0))
-            bc1 = int.wrapping_add(bc1, an0)
-            let dn0 = d0 & 15
-            c2 = int.wrapping_shl(c2, int.truncate(dn0))
-            bc2 = int.wrapping_add(bc2, dn0)
-            let gn0 = g0 & 15
-            c3 = int.wrapping_shl(c3, int.truncate(gn0))
-            bc3 = int.wrapping_add(bc3, gn0)
-            let hn0 = h0 & 15
-            c4 = int.wrapping_shl(c4, int.truncate(hn0))
-            bc4 = int.wrapping_add(bc4, hn0)
-            let mut w1 = a0 >> 8
-            let mut w2 = d0 >> 8
-            let mut w3 = g0 >> 8
-            let mut w4 = h0 >> 8
-            let a1: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-            let d1: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-            let g1: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-            let h1: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-            let an1 = a1 & 15
-            c1 = int.wrapping_shl(c1, int.truncate(an1))
-            bc1 = int.wrapping_add(bc1, an1)
-            let dn1 = d1 & 15
-            c2 = int.wrapping_shl(c2, int.truncate(dn1))
-            bc2 = int.wrapping_add(bc2, dn1)
-            let gn1 = g1 & 15
-            c3 = int.wrapping_shl(c3, int.truncate(gn1))
-            bc3 = int.wrapping_add(bc3, gn1)
-            let hn1 = h1 & 15
-            c4 = int.wrapping_shl(c4, int.truncate(hn1))
-            bc4 = int.wrapping_add(bc4, hn1)
-            w1 = w1 | (a1 & 0xff00)
-            w2 = w2 | (d1 & 0xff00)
-            w3 = w3 | (g1 & 0xff00)
-            w4 = w4 | (h1 & 0xff00)
-            let a2: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-            let d2: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-            let g2: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-            let h2: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-            let an2 = a2 & 15
-            c1 = int.wrapping_shl(c1, int.truncate(an2))
-            bc1 = int.wrapping_add(bc1, an2)
-            let dn2 = d2 & 15
-            c2 = int.wrapping_shl(c2, int.truncate(dn2))
-            bc2 = int.wrapping_add(bc2, dn2)
-            let gn2 = g2 & 15
-            c3 = int.wrapping_shl(c3, int.truncate(gn2))
-            bc3 = int.wrapping_add(bc3, gn2)
-            let hn2 = h2 & 15
-            c4 = int.wrapping_shl(c4, int.truncate(hn2))
-            bc4 = int.wrapping_add(bc4, hn2)
-            w1 = w1 | ((a2 & 0xff00) << 8)
-            w2 = w2 | ((d2 & 0xff00) << 8)
-            w3 = w3 | ((g2 & 0xff00) << 8)
-            w4 = w4 | ((h2 & 0xff00) << 8)
-            let a3: u64 = int.widen(tree.entries[int.wrapping_shr(c1, shift32) & 2047])
-            let d3: u64 = int.widen(tree.entries[int.wrapping_shr(c2, shift32) & 2047])
-            let g3: u64 = int.widen(tree.entries[int.wrapping_shr(c3, shift32) & 2047])
-            let h3: u64 = int.widen(tree.entries[int.wrapping_shr(c4, shift32) & 2047])
-            bc1 = int.wrapping_add(bc1, a3 & 15)
-            bc2 = int.wrapping_add(bc2, d3 & 15)
-            bc3 = int.wrapping_add(bc3, g3 & 15)
-            bc4 = int.wrapping_add(bc4, h3 & 15)
-            let out1: u32 = int.truncate(w1 | ((a3 & 0xff00) << 16))
-            let out2: u32 = int.truncate(w2 | ((d3 & 0xff00) << 16))
-            let out3: u32 = int.truncate(w3 | ((g3 & 0xff00) << 16))
-            let out4: u32 = int.truncate(w4 | ((h3 & 0xff00) << 16))
-            list.set_word_le(mut out, k, out1)
-            list.set_word_le(mut out, int.wrapping_add(quarter, k), out2)
-            list.set_word_le(mut out, int.wrapping_add(q2, k), out3)
-            list.set_word_le(mut out, int.wrapping_add(q3, k), out4)
-            k = int.wrapping_add(k, 4)
+        if rounds == 0 {
+            break
         }
-        (
-            dstream_to_reverse(s1, p1, bc1),
-            dstream_to_reverse(s2, p2, bc2),
-            dstream_to_reverse(s3, p3, bc3),
-            dstream_to_reverse(s4, p4, bc4),
-        )
-    } else {
-        (reverse(s1)?, reverse(s2)?, reverse(s3)?, reverse(s4)?)
+        let mut a = s[0].at
+        let mut b = s[1].at
+        let mut c = s[2].at
+        let mut d = s[3].at
+        while rounds != 0 {
+            a = five_codes(data, view tree.entries, a, k, mut out)
+            b = five_codes(data, view tree.entries, b, int.wrapping_add(k, quarter), mut out)
+            c = five_codes(data, view tree.entries, c, int.wrapping_add(k, 2 * quarter), mut out)
+            d = five_codes(data, view tree.entries, d, int.wrapping_add(k, 3 * quarter), mut out)
+            k = int.wrapping_add(k, 5)
+            rounds = int.wrapping_sub(rounds, 1)
+        }
+        s[0].at = a
+        s[1].at = b
+        s[2].at = c
+        s[3].at = d
     }
-    let mut b1 = b10
-    let mut b2 = b20
-    let mut b3 = b30
-    let mut b4 = b40
-    while k < last {
-        if b1.valid < log {
-            refill(s1, mut b1)
-        }
-        let e1: u64 = int.widen(tree.entries[(b1.buffer >> shift) & 2047])
-        let n1b = e1 & 15
-        if n1b == 0 || n1b > b1.left {
-            return Error(Corrupt())
-        }
-        b1.left = int.wrapping_sub(b1.left, n1b)
-        b1.valid = int.wrapping_sub(b1.valid, n1b)
-        b1.buffer = b1.buffer << n1b
-        out[k] = int.truncate(e1 >> 8)
-        if b2.valid < log {
-            refill(s2, mut b2)
-        }
-        let e2: u64 = int.widen(tree.entries[(b2.buffer >> shift) & 2047])
-        let n2b = e2 & 15
-        if n2b == 0 || n2b > b2.left {
-            return Error(Corrupt())
-        }
-        b2.left = int.wrapping_sub(b2.left, n2b)
-        b2.valid = int.wrapping_sub(b2.valid, n2b)
-        b2.buffer = b2.buffer << n2b
-        out[int.wrapping_add(quarter, k)] = int.truncate(e2 >> 8)
-        if b3.valid < log {
-            refill(s3, mut b3)
-        }
-        let e3: u64 = int.widen(tree.entries[(b3.buffer >> shift) & 2047])
-        let n3b = e3 & 15
-        if n3b == 0 || n3b > b3.left {
-            return Error(Corrupt())
-        }
-        b3.left = int.wrapping_sub(b3.left, n3b)
-        b3.valid = int.wrapping_sub(b3.valid, n3b)
-        b3.buffer = b3.buffer << n3b
-        out[int.wrapping_add(q2, k)] = int.truncate(e3 >> 8)
-        if b4.valid < log {
-            refill(s4, mut b4)
-        }
-        let e4: u64 = int.widen(tree.entries[(b4.buffer >> shift) & 2047])
-        let n4b = e4 & 15
-        if n4b == 0 || n4b > b4.left {
-            return Error(Corrupt())
-        }
-        b4.left = int.wrapping_sub(b4.left, n4b)
-        b4.valid = int.wrapping_sub(b4.valid, n4b)
-        b4.buffer = b4.buffer << n4b
-        out[int.wrapping_add(q3, k)] = int.truncate(e4 >> 8)
-        k = int.wrapping_add(k, 1)
-    }
-    while k < quarter {
-        if b1.valid < log {
-            refill(s1, mut b1)
-        }
-        let e1: u64 = int.widen(tree.entries[(b1.buffer >> shift) & 2047])
-        let n1b = e1 & 15
-        if n1b == 0 || n1b > b1.left {
-            return Error(Corrupt())
-        }
-        b1.left = int.wrapping_sub(b1.left, n1b)
-        b1.valid = int.wrapping_sub(b1.valid, n1b)
-        b1.buffer = b1.buffer << n1b
-        out[k] = int.truncate(e1 >> 8)
-        if b2.valid < log {
-            refill(s2, mut b2)
-        }
-        let e2: u64 = int.widen(tree.entries[(b2.buffer >> shift) & 2047])
-        let n2b = e2 & 15
-        if n2b == 0 || n2b > b2.left {
-            return Error(Corrupt())
-        }
-        b2.left = int.wrapping_sub(b2.left, n2b)
-        b2.valid = int.wrapping_sub(b2.valid, n2b)
-        b2.buffer = b2.buffer << n2b
-        out[int.wrapping_add(quarter, k)] = int.truncate(e2 >> 8)
-        if b3.valid < log {
-            refill(s3, mut b3)
-        }
-        let e3: u64 = int.widen(tree.entries[(b3.buffer >> shift) & 2047])
-        let n3b = e3 & 15
-        if n3b == 0 || n3b > b3.left {
-            return Error(Corrupt())
-        }
-        b3.left = int.wrapping_sub(b3.left, n3b)
-        b3.valid = int.wrapping_sub(b3.valid, n3b)
-        b3.buffer = b3.buffer << n3b
-        out[int.wrapping_add(q2, k)] = int.truncate(e3 >> 8)
-        k = int.wrapping_add(k, 1)
-    }
-    if b1.left != 0 || b2.left != 0 || b3.left != 0 || b4.left != 0 {
-        return Error(Corrupt())
-    }
-    Ok(())
+    finish_codes(data, tree, s[0], k, quarter, mut out)?
+    finish_codes(data, tree, s[1], quarter + k, 2 * quarter, mut out)?
+    finish_codes(data, tree, s[2], 2 * quarter + k, 3 * quarter, mut out)?
+    finish_codes(data, tree, s[3], 3 * quarter + k, size, mut out)
 }
 
 // Parse literals section header and decode into `out` when RLE or Huffman.
@@ -1250,8 +813,8 @@ fn read_literals_inner(
             return Error(Corrupt())
         }
         if format == 0 {
-            let stream = list.slice(chunk, at.pos, list.len(chunk))
-            huffman_stream(stream, view tables.huffman, 0, size, mut out)?
+            let codes = open_codes(chunk, at.pos, list.len(chunk))?
+            finish_codes(chunk, view tables.huffman, codes, 0, size, mut out)?
         } else {
             if size < 6 {
                 return Error(Corrupt())
@@ -1259,15 +822,19 @@ fn read_literals_inner(
             let n1 = word(chunk, mut at, 2)?
             let n2 = word(chunk, mut at, 2)?
             let n3 = word(chunk, mut at, 2)?
-            let quarter = (size + 3) / 4
-            let start_s1 = section(chunk, mut at, n1)?
-            let s1 = list.slice(chunk, start_s1, at.pos)
-            let start_s2 = section(chunk, mut at, n2)?
-            let s2 = list.slice(chunk, start_s2, at.pos)
-            let start_s3 = section(chunk, mut at, n3)?
-            let s3 = list.slice(chunk, start_s3, at.pos)
-            let s4 = list.slice(chunk, at.pos, list.len(chunk))
-            huffman_four(s1, s2, s3, s4, view tables.huffman, quarter, size, mut out)?
+            let s2 = at.pos + n1
+            let s3 = s2 + n2
+            let s4 = s3 + n3
+            if s4 > list.len(chunk) {
+                return Error(Truncated())
+            }
+            let mut streams = [
+                open_codes(chunk, at.pos, s2)?,
+                open_codes(chunk, s2, s3)?,
+                open_codes(chunk, s3, s4)?,
+                open_codes(chunk, s4, list.len(chunk))?,
+            ]
+            huffman_four(chunk, view tables.huffman, mut streams, (size + 3) / 4, size, mut out)?
         }
     }
     Ok((false, 0u64, size))
@@ -1840,15 +1407,16 @@ fn compressed_block(
         true,
     )?
     let lits = if raw_lits {
-        list.slice(data, lit_lo, lit_hi)
+        list.slice(data, lit_lo, list.len(data))
     } else {
-        list.slice(s.literals, lit_lo, lit_hi)
+        list.slice(s.literals, 0, list.len(s.literals))
     }
     let produced = decode_sequences_into(
         data,
         mut c,
         mut s.tables[0],
         lits,
+        lit_hi - lit_lo,
         mut s.pending,
         0,
         0,

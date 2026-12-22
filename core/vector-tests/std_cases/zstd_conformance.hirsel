@@ -848,26 +848,207 @@ fn window_sequences(log: u64, mut seed: u32) -> (Bytes, Bytes) {
     (take wire, take expected)
 }
 
-fn check_window(log: u64, mut seed: u32) -> bool {
-    let (wire, expected) = window_sequences(log, mut seed)
+type Extra {
+    value: u64,
+    bits: u64
+}
+
+fn choice(mut seed: u32, rows: List[(u64, u64, u64)]) -> (u64, u64, u64) {
+    rows[fuz_rand(mut seed) % list.len(rows)]
+}
+
+fn random_bytes(mut out: Bytes, count: u64, mut seed: u32) {
+    for _ in 0u64 .. count {
+        let byte: u8 = int.truncate(fuz_rand(mut seed))
+        list.push(mut out, byte)
+    }
+}
+
+// Up to 150 sequences per block over offsets 1 to 15, every repeat code and the exact
+// window. The three code tables are single symbols, so the extra bits are the whole
+// stream. Expected bytes come from RFC 8878's byte-at-a-time copy and repeat rules.
+fn packed_sequences(log: u64, mut seed: u32, dictionary: Bytes) -> (Bytes, Bytes) {
     let window = 1u64 << log
-    let mut d = std.zstd.decoder(window, list.len(expected), None())
-    let mut decoded: Bytes = list.with_capacity(list.len(expected))
+    let literal_codes: List[
+        (u64, u64, u64),
+    ] = [(0, 0, 0), (0, 0, 0), (1, 1, 0), (15, 15, 0), (16, 16, 1), (25, 64, 6)]
+    let match_codes: List[
+        (u64, u64, u64),
+    ] = [(0, 3, 0), (5, 8, 0), (12, 15, 0), (13, 16, 0), (14, 17, 0), (36, 43, 2), (43, 131, 7)]
+    let offset_codes: List[u64] = [0, 1, 1, 2, 3, 4, 5, 6, log - 1, log]
+    let mut wire: Bytes = list.new()
+    list.append(mut wire, b"\x28\xb5\x2f\xfd\x00")
+    list.push(mut wire, int.narrow((log - 10) << 3))
+    let mut history: Bytes = list.new()
+    list.append(mut history, dictionary)
+    if list.len(dictionary) == 0 {
+        put_low(mut wire, 1000 << 3, 3)
+        random_bytes(mut history, 1000, mut seed)
+        list.append(mut wire, history)
+    }
+    let start = list.len(dictionary)
+    let mut repeats: Inline[u64, 3] = [1, 4, 8]
+    for block in 0u64 .. 40 {
+        let (ll, ll_base, ll_bits) = choice(mut seed, literal_codes)
+        let (ml, ml_base, ml_bits) = choice(mut seed, match_codes)
+        let mut of = offset_codes[fuz_rand(mut seed) % list.len(offset_codes)]
+        if (1u64 << of) > list.len(history) {
+            of = 2
+        }
+        let wanted = 1 + fuz_rand(mut seed) % 150
+        let mut literals: Bytes = list.new()
+        let mut extras: List[Extra] = list.new()
+        let mut made: u64 = 0
+        let mut count: u64 = 0
+        while count < wanted {
+            let literal_length = ll_base + (fuz_rand(mut seed) & ((1u64 << ll_bits) - 1))
+            let match_length = ml_base + (fuz_rand(mut seed) & ((1u64 << ml_bits) - 1))
+            if made + literal_length + match_length > smaller_of(window, 131072) {
+                break
+            }
+            let mut reach = list.len(history) + literal_length
+            if reach > window {
+                reach = window
+            }
+            let mut offset = (1u64 << of) + (fuz_rand(mut seed) & ((1u64 << of) - 1))
+            if offset > reach + 3 {
+                offset = 1u64 << of
+            }
+            if offset == 3 && literal_length == 0 && repeats[0] == 1 {
+                offset = 2
+            }
+            let distance = if offset > 3 {
+                repeats = [offset - 3, repeats[0], repeats[1]]
+                offset - 3
+            } else {
+                let which = if literal_length == 0 {
+                    offset
+                } else {
+                    offset - 1
+                }
+                let value = if which == 3 {
+                    repeats[0] - 1
+                } else {
+                    repeats[which]
+                }
+                if which == 1 {
+                    repeats = [value, repeats[0], repeats[2]]
+                } else if which != 0 {
+                    repeats = [value, repeats[0], repeats[1]]
+                }
+                value
+            }
+            let from = list.len(literals)
+            random_bytes(mut literals, literal_length, mut seed)
+            list.append(mut history, list.slice(literals, from, list.len(literals)))
+            for _ in 0u64 .. match_length {
+                let byte = history[list.len(history) - distance]
+                list.push(mut history, byte)
+            }
+            list.push(mut extras, Extra(value: offset - (1u64 << of), bits: of))
+            list.push(mut extras, Extra(value: match_length - ml_base, bits: ml_bits))
+            list.push(mut extras, Extra(value: literal_length - ll_base, bits: ll_bits))
+            made += literal_length + match_length
+            count += 1
+        }
+        let mut body: Bytes = list.new()
+        put_low(mut body, 12 | (list.len(literals) << 4), 3)
+        list.append(mut body, literals)
+        if count < 128 {
+            put_low(mut body, count, 1)
+        } else {
+            put_low(mut body, 128 | (count >> 8) | ((count & 255) << 8), 2)
+        }
+        if count > 0 {
+            put_low(mut body, 0x54 | (ll << 8) | (of << 16) | (ml << 24), 4)
+            let mut held: u64 = 0
+            let mut filled: u64 = 0
+            for i in 0u64 .. list.len(extras) {
+                let extra = extras[list.len(extras) - 1 - i]
+                held |= extra.value << filled
+                filled += extra.bits
+                while filled >= 8 {
+                    put_low(mut body, held & 255, 1)
+                    held = held >> 8
+                    filled -= 8
+                }
+            }
+            put_low(mut body, held | (1u64 << filled), 1)
+        }
+        let last = if block == 39 {
+            1u64
+        } else {
+            0u64
+        }
+        put_low(mut wire, (list.len(body) << 3) | 4 | last, 3)
+        list.append(mut wire, body)
+    }
+    let mut expected: Bytes = list.new()
+    list.append(mut expected, list.slice(history, start, list.len(history)))
+    (take wire, take expected)
+}
+
+fn smaller_of(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn raw_dictionary(content: Bytes) -> Option[std.zstd.Dictionary] {
+    if list.len(content) == 0 {
+        None()
+    } else {
+        Some(result.unwrap(std.zstd.dictionary(content)))
+    }
+}
+
+fn check_window(wire: Bytes, expected: Bytes, log: u64, dictionary: Bytes, mut seed: u32) -> bool {
+    let window = 1u64 << log
+    let size = list.len(expected)
+    let mut d = std.zstd.decoder(window, size, raw_dictionary(dictionary))
+    let mut decoded: Bytes = list.with_capacity(size)
     let step = result.unwrap(std.zstd.decode_step(mut d, mut decoded, wire, 0, list.len(wire)))
     if step.stop != Done
         || step.consumed != list.len(wire)
-        || step.produced != list.len(expected)
+        || step.produced != size
         || decoded != expected {
         return false
     }
+    let mut framed = std.zstd.decoder(window, size, raw_dictionary(dictionary))
     list.clear(mut decoded)
-    match std.zstd.decode(mut decoded, wire, list.len(expected), window - 1) {
+    result.unwrap(std.zstd.decode_frame(mut framed, mut decoded, wire))
+    if decoded != expected || !rollback(mut framed, wire, size - 1, TooLarge()) {
+        return false
+    }
+    for _ in 0u64 .. 8 {
+        let mut broken: Bytes = list.new()
+        list.append(mut broken, wire)
+        let at = 6 + fuz_rand(mut seed) % (list.len(wire) - 6)
+        broken[at] ^= int.truncate(1 + fuz_rand(mut seed) % 255)
+        let mut guarded: Bytes = list.with_capacity(size + 4)
+        list.append(mut guarded, b"\xd6\xc3\xb1\xa9")
+        match std.zstd.decode_frame(mut framed, mut guarded, broken) {
+            Error(_) => if guarded != b"\xd6\xc3\xb1\xa9" {
+                return false
+            },
+            Ok(()) => if list.slice(guarded, 0, 4) != b"\xd6\xc3\xb1\xa9" {
+                return false
+            },
+        }
+    }
+    if list.len(dictionary) != 0 {
+        return true
+    }
+    list.clear(mut decoded)
+    match std.zstd.decode(mut decoded, wire, size, window - 1) {
         Error(Data(WindowTooLarge(asked))) => if asked != window || list.len(decoded) != 0 {
             return false
         },
         _ => return false,
     }
-    result.unwrap(std.zstd.decode(mut decoded, wire, list.len(expected), window))
+    result.unwrap(std.zstd.decode(mut decoded, wire, size, window))
     decoded == expected
 }
 
@@ -875,7 +1056,19 @@ fn check_window(log: u64, mut seed: u32) -> bool {
 fn matches_at_window() {
     let mut seed: u32 = 0
     for log in 10u64 .. 24 {
-        if !check_window(log, mut seed) {
+        let (wire, expected) = window_sequences(log, mut seed)
+        if !check_window(wire, expected, log, b"", mut seed) {
+            fail("matches_at_window")
+        }
+    }
+    let mut dictionary: Bytes = list.new()
+    random_bytes(mut dictionary, 700, mut seed)
+    for case in 0u64 .. 60 {
+        let log = 10 + case % 10
+        let (wire, expected) = packed_sequences(log, mut seed, b"")
+        let (far_wire, far) = packed_sequences(log, mut seed, dictionary)
+        if !check_window(wire, expected, log, b"", mut seed)
+            || !check_window(far_wire, far, log, dictionary, mut seed) {
             fail("matches_at_window")
         }
     }
