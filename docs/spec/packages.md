@@ -511,15 +511,16 @@ toolchain-supplied, and its edges take part in the diamond and accept checks of 
 any other. The toolchain vendors the `C` of each pin and of every published package it binds,
 in the repository's one vendored store, `core/vendor`, each entry named by its root in the
 store layout of section 7, with the commit record of each `git` source the lock of an in-tree
-workspace the toolchain checks (`core/programs`, its helper packages and the doc canary) names,
-and nothing else beside them. The toolchain build reads that store alone and
-refuses an entry that does not hash to its name, naming the root, a record naming a root the
-store does not hold, and a toolchain or helper pin it does not hold; it embeds the entries
-and records, so step 3 opens a vendored root without the store, under `--frozen` too, for a
-binding that declares no `git` source or the `git` source a vendored record names: a
-toolchain is built, and an in-tree package checked, with no network. A binding whose `rev`
-was edited without its `root` has no record, so `hirsel lock` fetches the new commit and
-refuses unless it packs to the pinned root (GIT-12); `--offline` refuses it as absent.
+workspace the toolchain checks (`core/programs`, its helper packages, the doc canary and the
+`tools/tests/parquet-ranges` test CI runs from the store) names, and nothing else beside them.
+The toolchain build reads that store alone and refuses an entry that does not hash to its name,
+naming the root, a record naming a root the store does not hold, and a toolchain or helper pin
+it does not hold; it embeds the entries and records, so step 3 opens a vendored root without
+the store, under `--frozen` too, for a binding that declares no `git` source or the `git`
+source a vendored record names: a toolchain is built, and an in-tree package checked, with no
+network. A binding whose `rev` was edited without its `root` has no record, so `hirsel lock`
+fetches the new commit and refuses unless it packs to the pinned root (GIT-12); `--offline`
+refuses it as absent.
 The `core/tools/toolchain_pins` program, run as
 `hirsel run core/tools/toolchain_pins -- --add PACKAGE SOURCE` (its README names the grants),
 binds a pin in that
