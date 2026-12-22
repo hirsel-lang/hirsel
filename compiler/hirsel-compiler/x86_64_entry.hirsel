@@ -2254,39 +2254,35 @@ fn op_reads_slot(o: machine.Op, s: u64) -> bool {
     }
 }
 
+// Whether nothing reads the pair `(low - 8, low)` a fused copy ending at `after` leaves
+// behind. A short look ahead finds slots rewritten first. Past it, any read in the
+// function outside the copy keeps them.
 fn slots_dead_after(
-    p: machine.Plan,
-    blk: u64,
+    facts: SlotFacts,
+    ops: List[machine.Op],
     copy_start: u64,
     after: u64,
-    s0: u64,
-    s1: u64,
+    low: u64,
 ) -> bool {
-    let ops = view p.blocks[blk].ops
+    let s0 = low - 8
     let mut dead0 = false
     let mut dead1 = false
-    let mut j = after
-    while j < list.len(ops) {
+    for j in after .. list.len(ops) {
+        if j == after + 64 {
+            break
+        }
         let o = ops[j]
-        if (!dead0 && op_reads_slot(o, s0)) || (!dead1 && op_reads_slot(o, s1)) {
+        if (!dead0 && op_reads_slot(o, s0)) || (!dead1 && op_reads_slot(o, low)) {
             return false
         }
         match o {
             machine.Move(dst: machine.Slot(x), src: machine.Reg(_)) => {
-                if x == s0 {
-                    dead0 = true
-                }
-                if x == s1 {
-                    dead1 = true
-                }
+                dead0 = dead0 || x == s0
+                dead1 = dead1 || x == low
             }
             machine.Swizzle16(out0: a, out1: b, ..) => {
-                if a == machine.Slot(s0) || b == machine.Slot(s0) {
-                    dead0 = true
-                }
-                if a == machine.Slot(s1) || b == machine.Slot(s1) {
-                    dead1 = true
-                }
+                dead0 = dead0 || a == machine.Slot(s0) || b == machine.Slot(s0)
+                dead1 = dead1 || a == machine.Slot(low) || b == machine.Slot(low)
             }
             machine.Ret | machine.Trap => return true,
             _ => {}
@@ -2294,100 +2290,120 @@ fn slots_dead_after(
         if dead0 && dead1 {
             return true
         }
-        j += 1
     }
-    for bi in 0u64 .. list.len(p.blocks) {
-        let bops = view p.blocks[bi].ops
-        for k in 0u64 .. list.len(bops) {
-            if bi == blk && k >= copy_start {
-                continue
-            }
-            let o = bops[k]
-            if (!dead0 && op_reads_slot(o, s0)) || (!dead1 && op_reads_slot(o, s1)) {
-                return false
-            }
+    (dead0 || only_read_in(facts, ops, copy_start, after, s0))
+        && (dead1 || only_read_in(facts, ops, copy_start, after, low))
+}
+
+fn only_read_in(facts: SlotFacts, ops: List[machine.Op], start: u64, end: u64, s: u64) -> bool {
+    if facts.addressed {
+        return false
+    }
+    let mut inside = 0u64
+    for j in start .. end {
+        if op_reads_slot(ops[j], s) {
+            inside += 1
         }
     }
-    true
+    option.unwrap_or(ir.map_get(facts.reads, s), 0) == inside
 }
 
 fn pair_slot_clash(base_slot: Option[u64], low: u64) -> bool {
     base_slot == Some(low) || base_slot == Some(low - 8)
 }
 
-fn op_touches_slot(o: machine.Op, s: u64) -> bool {
+// What a function does with its frame slots, gathered in one pass so that no copy
+// rescans the function.
+type SlotFacts {
+    // Reads of each slot.
+    reads: Map[u64, u64],
+    // The low slot of the swapped pair that makes every access to a slot, or `MIXED`.
+    pairs: Map[u64, u64],
+    // Some slot address escapes, so no slot is private to the copies.
+    addressed: bool,
+}
+
+const MIXED: u64 = 18446744073709551615
+
+fn mix_slot(mut facts: SlotFacts, at: machine.Loc) {
+    if let machine.Slot(s) = at {
+        ir.map_insert(mut facts.pairs, s, MIXED)
+    }
+}
+
+fn mix_slots(mut facts: SlotFacts, o: machine.Op) {
     match o {
-        machine.Move(dst: machine.Slot(x), ..) => x == s,
-        machine.Move(src: machine.Slot(x), ..) => x == s,
+        machine.Move(dst: d, src: s) => {
+            mix_slot(mut facts, d)
+            mix_slot(mut facts, s)
+        }
         machine.Swizzle16(out0: o0, out1: o1, t0: a, t1: b, i0: c, i1: d) => {
-            o0 == machine.Slot(s)
-                || o1 == machine.Slot(s)
-                || a == machine.Slot(s)
-                || b == machine.Slot(s)
-                || c == machine.Slot(s)
-                || d == machine.Slot(s)
+            for at in [o0, o1, a, b, c, d] {
+                mix_slot(mut facts, at)
+            }
         }
-        machine.TaskGuard(site: machine.Slot(x), ..) => x == s,
-        machine.Lea(..) => true,
-        _ => false,
+        machine.TaskGuard(site: at, ..) => mix_slot(mut facts, at),
+        _ => {}
     }
 }
 
-fn range_touches_pair(ops: List[machine.Op], start: u64, end: u64, s0: u64, s1: u64) -> bool {
-    let mut k = start
-    while k < end {
-        if op_touches_slot(ops[k], s0) || op_touches_slot(ops[k], s1) {
-            return true
+fn count_reads(mut facts: SlotFacts, o: machine.Op) {
+    let mut read: List[u64] = ir.empty_list()
+    match o {
+        machine.Move(src: machine.Slot(s), ..) => ir.push(mut read, s),
+        machine.Swizzle16(t0: a, t1: b, i0: c, i1: d, ..) => {
+            for at in [a, b, c, d] {
+                if let machine.Slot(s) = at && !list.contains(read, s) {
+                    ir.push(mut read, s)
+                }
+            }
         }
-        k += 1
+        machine.TaskGuard(site: machine.Slot(s), ..) => ir.push(mut read, s),
+        machine.Lea(..) => {
+            facts.addressed = true
+        }
+        _ => {}
     }
-    false
+    for s in read {
+        let n = option.unwrap_or(ir.map_get(facts.reads, s), 0)
+        ir.map_insert(mut facts.reads, s, n + 1)
+    }
 }
 
-// True when every access to the adjacent spill pair `(low - 8, low)` in `p` is a fused
-// `movdqu_pair` with `swap_halves` that the encoder will actually emit as `movdqu`
-// (not preempted by `dead_load`, `fill_run`, `copy_run`, or an overlapping pair).
-fn slots_only_movdqu(p: machine.Plan, ins: List[u64], frame: u64, low: u64) -> bool {
-    if low < 8 {
-        return false
-    }
-    let s0 = low - 8
-    let s1 = low
+// Follows the encoder's own choices: a slot in a `dead_load`, `fill_run`, `copy_run` or an
+// unswapped pair is accessed outside the swapped `movdqu` pairs.
+fn slot_facts(p: machine.Plan, ins: List[u64], frame: u64) -> SlotFacts {
+    let mut facts = SlotFacts(reads: map.new(), pairs: map.new(), addressed: false)
     for bi in 0u64 .. list.len(p.blocks) {
         let bops = view p.blocks[bi].ops
+        for j in 0u64 .. list.len(bops) {
+            count_reads(mut facts, bops[j])
+        }
         let pops = restore_start(bops, frame)
         let mut pending_addr = false
         let mut retry = 0u64
         let mut j = 0u64
         while j < list.len(bops) {
             let o = bops[j]
+            let mut end = 0u64
             if !pending_addr && j < pops {
-                if let Some((_, end)) = dead_load(bops, j, pops) {
-                    if range_touches_pair(bops, j, end, s0, s1) {
-                        return false
-                    }
-                    j = end
-                    continue
+                if let Some((_, stop)) = dead_load(bops, j, pops) {
+                    end = stop
                 }
             }
-            if !pending_addr {
-                if let Some(run) = fill_run(bops, j, None) {
-                    if flags_dead(bops, run.end - 1)
-                        && range_touches_pair(bops, j, run.end, s0, s1) {
-                        return false
+            if end == 0 && !pending_addr {
+                if let Some(run) = fill_run(bops, j, None) && flags_dead(bops, run.end - 1) {
+                    for k in j .. run.end {
+                        mix_slots(mut facts, bops[k])
                     }
                 }
             }
-            if j >= retry && !pending_addr && run_start(o) {
+            if end == 0 && j >= retry && !pending_addr && run_start(o) {
                 match copy_run(p, bops, j, None) {
                     Ok(run) => {
                         retry = run.end
                         if run.n >= 5 && flags_dead(bops, run.end - 1) {
-                            if range_touches_pair(bops, j, run.end, s0, s1) {
-                                return false
-                            }
-                            j = run.end
-                            continue
+                            end = run.end
                         }
                     }
                     Error(k) => {
@@ -2395,27 +2411,40 @@ fn slots_only_movdqu(p: machine.Plan, ins: List[u64], frame: u64, low: u64) -> b
                     }
                 }
             }
-            if !pending_addr && j < pops {
+            if end == 0 && !pending_addr && j < pops {
                 if let Some(mp) = movdqu_pair(bops, j, pops) {
                     if live_at(p, ins, bi, mp.end) & reg_bit(mp.scratch) == 0 {
-                        if mp.low_slot == low
-                            && mp.swap_halves
-                            && mp.base_slot != Some(s0)
-                            && mp.base_slot != Some(s1) {
-                            j = mp.end
+                        end = mp.end
+                        if mp.swap_halves {
+                            for s in [mp.low_slot - 8, mp.low_slot] {
+                                let was = option.unwrap_or(ir.map_get(facts.pairs, s), mp.low_slot)
+                                ir.map_insert(
+                                    mut facts.pairs,
+                                    s,
+                                    if was == mp.low_slot {
+                                        was
+                                    } else {
+                                        MIXED
+                                    },
+                                )
+                            }
+                            if let Some(s) = mp.base_slot {
+                                ir.map_insert(mut facts.pairs, s, MIXED)
+                            }
+                            j = end
                             continue
                         }
-                        if range_touches_pair(bops, j, mp.end, s0, s1) {
-                            return false
-                        }
-                        j = mp.end
-                        continue
                     }
                 }
             }
-            if op_touches_slot(o, s0) || op_touches_slot(o, s1) {
-                return false
+            if end != 0 {
+                for k in j .. end {
+                    mix_slots(mut facts, bops[k])
+                }
+                j = end
+                continue
             }
+            mix_slots(mut facts, o)
             match o {
                 machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {}
                 machine.Field(..) => {
@@ -2431,7 +2460,15 @@ fn slots_only_movdqu(p: machine.Plan, ins: List[u64], frame: u64, low: u64) -> b
             j += 1
         }
     }
-    true
+    take facts
+}
+
+// True when every access to the spill pair `(low - 8, low)` is a fused swapped pair the
+// encoder emits as `movdqu`, so the halves can stay unswapped throughout.
+fn slots_only_movdqu(facts: SlotFacts, low: u64) -> bool {
+    !facts.addressed
+        && option.unwrap_or(ir.map_get(facts.pairs, low), low) == low
+        && option.unwrap_or(ir.map_get(facts.pairs, low - 8), low) == low
 }
 
 fn emit_movdqu_copy16(
