@@ -477,6 +477,19 @@ def build(op, args):
         api['subprocess'] = subprocess
         api['check_glibc'](root / 'prefix')
         return
+    if op == 'install':
+        # The compiler under test installs itself, then its copy builds an Exec program.
+        compiler = Path(os.environ['HIRSEL_BIN'])
+        (root / 'prefix').mkdir()
+        subprocess.run([compiler, 'core-product', '--install', 'prefix'], cwd=root, check=True)
+        installed, work = (json.dumps(str(path)) for path in (root / 'prefix/hirsel', root))
+        (root / 'exec.hdata').write_text(
+            f'exec_v1.Policy(profiles: [("hirsel", Profile(image: {installed}, argv0: "hirsel", '
+            f'args: [[Lit("--version")]], env: [], dirs: [("work", {work})]))])\n')
+        subprocess.run([root / 'prefix/hirsel', 'lock', 'app', '--offline'], cwd=root, check=True)
+        subprocess.run([root / 'prefix/hirsel', 'build', 'app', '--frozen', '--grant', 'Tasks', '--grant', 'Stdout',
+                        '--grant', 'Exec=exec.hdata hirsel', '-o', 'launch'], cwd=root, check=True)
+        return subprocess.check_output([root / 'launch', '--hirsel-exec=exec.hdata hirsel'], cwd=root, text=True)
     if op == 'witness':
         return api['witness'](root / 'input', args[0])
     if op != 'main':
