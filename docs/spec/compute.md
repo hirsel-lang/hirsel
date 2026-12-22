@@ -11,10 +11,9 @@ A **principal** owns the grants under which compute runs. Each create names one 
 The [compute parity command](cli.md#checking-compute-parity) exercises the
 closed, synchronous exports used by the
 [freestanding compute ABI](sdk.md#freestanding-compute-bindings). Each backend
-admits the selected exports for its own target. The native participant is the
-[native compute library](sdk.md#native-compute-library), built with the
-native target’s constants. Both builds use the same frame generator to
-decode arguments and encode results.
+admits the selected exports for its own target. The native participant is a
+host program compiled with the native target’s constants. Both builds use the
+same frame generator to decode arguments and encode results.
 
 Admission follows the [reached set](cli.md#compute-admission) of the export and its frame
 after target specialization. A target-specific branch can change that set. A codec
@@ -25,14 +24,11 @@ from the selected product.
 The command compares returned SEM-10 bytes, codec refusal kinds and offsets,
 and language failure kinds in cause order. It compares kinds independently of
 target-specific source site IDs. A Wasm32 engine trap or instance stop
-differs from any native language outcome. So does a native engine fault
-(status 8 of the [native compute library](sdk.md#native-compute-library)). A
-build or launch failure ends the command with an error.
+differs from any native language outcome. A build or launch failure, or a
+native engine fault, ends the command with an error.
 
 A trace runs against one [machine](sdk.md#compute-call-abi-v2) per target.
-On both targets the machine is one instance driven through the ABI v2
-operations, so the same `hc_begin` checks and release transitions apply. A
-failed step retires the instance, and both targets answer `Retired` from then
+A failed step retires the machine, and both targets answer `Retired` from then
 on. A state whose charge exceeds the credit gives the outcome `Held` on that
 target. The command
 compares outcomes and returned bytes frame by frame. It does not compare held

@@ -918,15 +918,11 @@ dependency's checked definitions and does not depend on what a compute export re
 
 `hirsel compute parity DIR --export DEFINITION --input HEX` builds the selected
 compute exports from one source snapshot for the host native target and
-Wasm32. The installed toolchain must supply the native runtime, link kit and
-Wasm32 compute kit. The native participant is the
-[native compute library](sdk.md#native-compute-library) for the host target,
-linked through its generated header into a test host. A passing run is part
-of a target's [qualification](sdk.md#native-compute-qualification) evidence,
-not the whole of it. The test host runs in a
-child process and implements no machine state or accounting of its own. An
-unexpected exit of that process fails the command. It never counts as a guest
-outcome. `--export` takes the same full definition path as `--entry`.
+Wasm32. The native participant is a host program made from the same
+generated frame as the Wasm32 module. It runs in a child process, and an
+unexpected exit of that process, a native engine fault included, fails the
+command. It never counts as a guest outcome.
+`--export` takes the same full definition path as `--entry`.
 Repeat `--export` or `--input` to run each supplied input against each selected
 export. An empty hex string encodes an empty argument frame.
 
@@ -945,9 +941,9 @@ in `frames`, or with a step or view of an artifact that has no state type, is
 an invalid request, and so is a step or view in a trace with no `open`.
 
 ```json
-[{"open": {"export": "app.doc.restore", "input": "00"},
-  "frames": [{"export": "app.doc.apply", "input": "0a01"},
-             {"export": "app.doc.window", "input": "0000"}]}]
+[{"open": {"export": "app@1/doc/restore", "input": "00"},
+  "frames": [{"export": "app@1/doc/apply", "input": "0a01"},
+             {"export": "app@1/doc/window", "input": "0000"}]}]
 ```
 
 A trace may leave out `open`. Its frames are then calls only, and each
@@ -965,10 +961,8 @@ numbers after it start at one.
 Each pair, open and frame gets the same SEM-10 argument frame, 32 MiB of logical byte credit
 and 20 million steps. On both targets the credit of a frame covers the state
 its machine holds. The command accepts at most `compute.wire_bytes` per frame
-(1 MiB by default). Each target must report exactly one outcome for each requested frame
-before any comparison. A missing or extra outcome is a divergence. It reports
-the first differing byte or the differing outcome for each pair and each
-trace frame on stderr.
+(1 MiB by default). It reports the first differing byte or the differing
+outcome for each pair and each trace frame on stderr.
 Input numbers start at one and byte offsets start at zero. It exits 0 when
 all pairs and traces agree and 1 when any diverges. See
 [freestanding compute parity](compute.md#freestanding-compute-parity) for the

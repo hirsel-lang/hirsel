@@ -299,6 +299,19 @@ pub fn serve(
                 Error(why) => sdk_plan.refused(why),
             }
         },
+        Ok(ComputeParity(parity)) => {
+            let mut note = match driver.commit_lock(d, launcher, commands, request) {
+                Ok(take note) => take note,
+                Error(take out) => return take out,
+            }
+            match compute_parity_run(d, t, launcher, parity) {
+                Ok(take out) => {
+                    string.push(mut note, out.err)
+                    render.Output(status: out.status, out: clone(out.out), err: take note)
+                },
+                Error(why) => sdk_plan.refused(why),
+            }
+        },
         Ok(ProgramBoundary(out)) => out,
     }
 }
@@ -322,4 +335,189 @@ fn compute_ts(
         sdk_protocol_data.ts_file_0(),
     )?
     publish_tree(d, plan.output, files)
+}
+
+fn parity_member(
+    row: std.json.Json,
+    chosen: List[String],
+    at: String,
+) -> Result[compute_parity.Frame, String] {
+    let shape = "\(at): expected an object with the strings `export` and `input`"
+    let std.json.Obj(members) = row else {
+        return Error(take shape)
+    }
+    let (Ok(export), Ok(text)) = (
+        std.json.text_field(row, "export"),
+        std.json.text_field(row, "input"),
+    ) else {
+        return Error(take shape)
+    }
+    if seq.len(members) != 2 {
+        return Error(take shape)
+    }
+    if !list.is_empty(chosen) && !list.contains(chosen, export) {
+        return Error("\(at): \(export) is outside the selected exports")
+    }
+    let input = std.hex.decode_string(text) ?=> |_| "\(export): input must be hex bytes"
+    Ok(compute_parity.Frame(export: take export, input: take input))
+}
+
+fn parity_trace(
+    row: std.json.Json,
+    chosen: List[String],
+    at: String,
+) -> Result[compute_parity.Trace, String] {
+    let mut frames: List[compute_parity.Frame] = []
+    let std.json.Obj(members) = row else {
+        return Error("\(at): expected an input or a trace")
+    }
+    let Some(rows) = std.json.field(row, "frames") else {
+        list.push(mut frames, parity_member(row, chosen, at)?)
+        return Ok(compute_parity.Trace(pair: true, open: false, frames: take frames))
+    }
+    let open = std.json.field(row, "open")
+    if let Some(first) = open {
+        list.push(mut frames, parity_member(first, chosen, at)?)
+    }
+    let Some(count) = std.json.array_len(rows) else {
+        return Error("\(at): `frames` must be an array")
+    }
+    let known = if option.is_none(open) { 1u64 } else { 2 }
+    if seq.len(members) != known {
+        return Error("\(at): a trace has only `open` and `frames`")
+    }
+    for k in 0u64 .. count {
+        list.push(mut frames, parity_member(option.unwrap(std.json.array_get(rows, k)), chosen, at)?)
+    }
+    if list.is_empty(frames) {
+        return Error("\(at): expected at least one frame")
+    }
+    Ok(compute_parity.Trace(pair: false, open: option.is_some(open), frames: take frames))
+}
+
+fn parity_file(
+    path: String,
+    take data: Bytes,
+    chosen: List[String],
+) -> Result[List[compute_parity.Trace], String] {
+    let text = string.from_utf8(take data) ?=> |_| "\(path): expected UTF-8 JSON"
+    let traces: List[compute_parity.Trace] = region r {
+        let doc = std.json.parse(r, take text) ?=> |_| "\(path): invalid JSON"
+        let mut out: List[compute_parity.Trace] = []
+        let Some(count) = std.json.array_len(doc) else {
+            return Error("\(path): expected an array of compute inputs")
+        }
+        for i in 0u64 .. count {
+            let row = option.unwrap(std.json.array_get(doc, i))
+            list.push(mut out, parity_trace(row, chosen, path)?)
+        }
+        take out
+    }
+    if list.is_empty(traces) {
+        return Error("\(path): expected at least one compute input")
+    }
+    for name in chosen {
+        let mut used = false
+        for t in traces {
+            for f in t.frames {
+                used = used || f.export == name
+            }
+        }
+        if !used {
+            return Error("\(path): \(name) has no inputs")
+        }
+    }
+    Ok(take traces)
+}
+
+fn parity_traces(
+    d: Dir,
+    request: sdk_plan.ParityRequest,
+) -> Result[List[compute_parity.Trace], String] waits {
+    if let Some(path) = view request.file {
+        let data = self_host.product_input(d, path, 67108864) ?=> |_| "cannot read \(path)"
+        return parity_file(path, take data, request.exports)
+    }
+    let mut out: List[compute_parity.Trace] = []
+    let mut exports = clone(request.exports)
+    list.sort_ordered(mut exports)
+    for name in exports {
+        for text in request.inputs {
+            let input = std.hex.decode_string(text) ?=> |_| "\(name): input must be hex bytes"
+            let mut frames: List[compute_parity.Frame] = []
+            list.push(mut frames, compute_parity.Frame(export: clone(name), input: take input))
+            list.push(
+                mut out,
+                compute_parity.Trace(pair: true, open: false, frames: take frames),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+/// Builds the exports for the host and for Wasm32 from one snapshot, runs the same traces on
+/// both and reports each frame whose outcomes differ.
+fn compute_parity_run(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    request: sdk_plan.ParityRequest,
+) -> Result[render.Output, String] waits {
+    let traces = parity_traces(d, request)?
+    let mut entries: List[String] = []
+    let mut calls = 0u64
+    for trace in traces {
+        for frame in trace.frames {
+            calls += 1
+            if !list.contains(entries, frame.export) {
+                list.push(mut entries, clone(frame.export))
+            }
+        }
+    }
+    let plan = compiler_flags_core.ComputePlan(
+        native_target: None,
+        path: clone(request.path),
+        output: "",
+        entries: take entries,
+        state: clone(request.state),
+        store: None,
+    )
+    let (framed, library) = compiler_flags_cli.compute_framed(d, t, launcher, plan)?
+    let input = compute_parity.encode(framed, traces)?
+    let (shell, digest) = prepared_run.load_tasks_shell(launcher)
+        ?=> |_| "cannot load the native runtime"
+    let host = compute_host.build(framed, library, shell, digest)?
+    let compute_build.Built(image: wasm, ..) = compiler_flags_cli.compute_linked(framed, library)?
+    let (status, _, native, errors) = prepared_run.run_sealed_piped(
+        d,
+        host,
+        ["compute-parity"],
+        input,
+        -1,
+    ) ?=> |_| "cannot run the native exports"
+    if status != 0 {
+        let detail = match string.view_utf8(errors) {
+            Some(text) => clone(text),
+            None => "unreadable output",
+        }
+        return Error("the native exports exited \(status): \(string.trim(detail))")
+    }
+    let lines = compute_parity.compare(
+        traces,
+        native,
+        admission.publication.compute_outcomes(wasm, input, (1, 2))?,
+        admission.publication.compute_outcomes(wasm, input, (0x9e3779b97f4a7c15, 3))?,
+    )?
+    if list.is_empty(lines) {
+        return Ok(render.Output(
+            status: 0,
+            out: "\(calls) calls agree on native and Wasm32\n",
+            err: "",
+        ))
+    }
+    let mut report = ""
+    for line in lines {
+        string.push(mut report, "\(line)\n")
+    }
+    Ok(render.Output(status: 1, out: "", err: take report))
 }

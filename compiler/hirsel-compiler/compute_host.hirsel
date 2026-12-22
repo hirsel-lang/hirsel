@@ -1,0 +1,324 @@
+// The host program that runs compute exports natively: the frame adapters a Wasm32 module
+// has, ways to reach one by its number, and a loop that runs the traces it is given.
+
+// A function that calls the adapter of the export with number `id`, among those of `role`.
+fn dispatcher(
+    mut out: String,
+    name: String,
+    held: String,
+    lent: String,
+    exports: List[compute_build.Export],
+    adapters: List[String],
+    role: u8,
+) {
+    ir.put_text2(mut out, "\nfn ", name)
+    ir.put_text2(
+        mut out,
+        "(id: u32, input: Bytes, max: u64, mut output: Bytes, mut detail: u64",
+        held,
+    )
+    ir.put_text(mut out, ") -> u32 {\n")
+    for k in 0u64 .. list.len(exports) {
+        if exports[k].role == role {
+            ir.put_text2(mut out, "    if id == ", ir.int_text(k))
+            ir.put_text2(mut out, " {\n        return ", adapters[k])
+            ir.put_text2(mut out, "(input, max, mut output, mut detail", lent)
+            ir.put_text(mut out, ")\n    }\n")
+        }
+    }
+    ir.put_text(mut out, "    fail(\"unknown compute entry\")\n}\n")
+}
+
+fn program(f: compute_build.Framed) -> String {
+    let mut out = ir.dup(f.text)
+    if f.state == None {
+        ir.put_text(mut out, "\ntype Held = ()\n")
+    }
+    let own = ", mut state: List[Held]"
+    dispatcher(mut out, "run_call", "", "", f.exports, f.adapters, compute_module.CALL)
+    dispatcher(mut out, "run_open", own, ", mut state", f.exports, f.adapters, compute_module.OPEN)
+    dispatcher(mut out, "run_step", own, ", mut state", f.exports, f.adapters, compute_module.STEP)
+    dispatcher(
+        mut out,
+        "run_view",
+        ", state: List[Held]",
+        ", state",
+        f.exports,
+        f.adapters,
+        compute_module.VIEW,
+    )
+    ir.put_text2(mut out, "\n", runner())
+    out
+}
+
+// The executable for `shell`'s target.
+pub fn build(
+    f: compute_build.Framed,
+    library: Bytes,
+    shell: Bytes,
+    digest: Bytes,
+) -> Result[Bytes, String] {
+    let input = check.compute_host(
+        check.compute_frames(clone(f.input), f.package, string.as_bytes(program(f)), library)?,
+    )
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
+        ?=> |_| "invalid compute source"
+    standalone.bind_target(mut m, shell) ?=> |_| "cannot bind native target constants"
+    let entry = check.member_entry(input, m, false)?
+    let c = check.check_entry(mut m, Some(entry)) ?=> |r| clone(r.message)
+    let pin = standalone.Pin(
+        target: standalone.shell_target(shell),
+        shell_digest: Some(ir.dup(digest)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+    let mut code = native.one_shot()
+    let grants: List[native.Grant] = [
+        native.Grant(kind: types.TASKS, value: "", read_only: false, installed: false, policy: None),
+    ]
+    match standalone.compile_standalone(mut code, m, c, grants, shell, pin) {
+        Ok(take image) => Ok(take image),
+        Error(standalone.CompileFailed(reason: why)) => Error(clone(why)),
+        Error(e) => Error(standalone.fault_text(e)),
+    }
+}
+
+// Takes from standard input the longest frame it may accept and a list of traces, and
+// writes one outcome for each frame.
+fn runner() -> String {
+    #|type Frame {
+    #|    id: u32,
+    #|    role: u8,
+    #|    input: Bytes,
+    #|}
+    #|
+    #|type Outcome = Value(Bytes) | Refused(u32, u64) | Failed(List[u32]) | Absent(u32)
+    #|
+    #|const CREDIT: u64 = 33554432
+    #|const STEPS: u64 = 20000000
+    #|
+    #|fn settled(code: u32, take output: Bytes, detail: u64) -> Outcome {
+    #|    if code == 0 {
+    #|        Value(take output)
+    #|    } else {
+    #|        Refused(code, detail)
+    #|    }
+    #|}
+    #|
+    #|fn causes(cs: Causes) -> Outcome {
+    #|    let mut out: List[u32] = []
+    #|    for c in cs {
+    #|        list.push(
+    #|            mut out,
+    #|            match c.kind {
+    #|                Overflow => 1u32,
+    #|                Bounds => 2u32,
+    #|                Division => 3u32,
+    #|                Unwrap => 4u32,
+    #|                Fail(_) => 5u32,
+    #|                Cancelled => 6u32,
+    #|                Capacity(_) => 7u32,
+    #|                OutOfTime(_) => 8u32,
+    #|                Stack => 9u32,
+    #|            },
+    #|        )
+    #|    }
+    #|    Failed(take out)
+    #|}
+    #|
+    #|// What the current limit still admits.
+    #|fn room() -> u64 {
+    #|    let mut none: Bytes = []
+    #|    match list.try_reserve(mut none, 1 << 62) {
+    #|        Ok(()) => 0,
+    #|        Error(c) => c.available,
+    #|    }
+    #|}
+    #|
+    #|// A call or a view: its failure leaves the state as it was.
+    #|fn guarded(f: Frame, max: u64, credit: u64, state: List[Held]) -> Outcome {
+    #|    let ran = isolate(fn() -> Result[Result[Outcome, OutOfTime], Capacity] {
+    #|        bound bytes credit {
+    #|            bound steps STEPS {
+    #|                let mut output: Bytes = []
+    #|                let mut detail = 0u64
+    #|                let code = if f.role == 0 {
+    #|                    run_call(f.id, f.input, max, mut output, mut detail)
+    #|                } else {
+    #|                    run_view(f.id, f.input, max, mut output, mut detail, state)
+    #|                }
+    #|                settled(code, take output, detail)
+    #|            }
+    #|        }
+    #|    })
+    #|    match take ran {
+    #|        Ok(Ok(Ok(Ok(take o)))) => take o,
+    #|        Ok(Ok(Ok(Error(_)))) => Failed([8]),
+    #|        Ok(Error(cs)) => causes(cs),
+    #|        _ => Failed([7]),
+    #|    }
+    #|}
+    #|
+    #|fn opened(f: Frame, max: u64) -> (Outcome, List[Held]) {
+    #|    let ran = isolate(fn() -> Result[Result[(Outcome, List[Held]), OutOfTime], Capacity] {
+    #|        bound bytes CREDIT {
+    #|            bound steps STEPS {
+    #|                let mut output: Bytes = []
+    #|                let mut detail = 0u64
+    #|                let mut state: List[Held] = []
+    #|                let code = run_open(f.id, f.input, max, mut output, mut detail, mut state)
+    #|                (settled(code, take output, detail), take state)
+    #|            }
+    #|        }
+    #|    })
+    #|    match take ran {
+    #|        Ok(Ok(Ok(Ok(take pair)))) => take pair,
+    #|        Ok(Ok(Ok(Error(_)))) => (Failed([8]), []),
+    #|        Ok(Error(cs)) => (causes(cs), []),
+    #|        _ => (Failed([7]), []),
+    #|    }
+    #|}
+    #|
+    #|// Runs until a step fails, which ends the machine. A step that fails by raising ends the caller's
+    #|// isolate before its outcome is recorded.
+    #|fn play(frames: List[Frame], open: bool, max: u64, done: Log[Outcome]) {
+    #|    let mut state: List[Held] = []
+    #|    // What the outcomes written so far take. The rest of what is gone is the state's.
+    #|    let start = room()
+    #|    let mut written = 0u64
+    #|    for k in 0u64 .. list.len(frames) {
+    #|        let f = view frames[k]
+    #|        let held = start - room() - written
+    #|        let outcome = if open && k == 0 {
+    #|            let (take o, take made) = opened(f, max)
+    #|            state = take made
+    #|            take o
+    #|        } else if open && list.is_empty(state) {
+    #|            Absent(64)
+    #|        } else if held > CREDIT {
+    #|            Absent(4)
+    #|        } else if f.role != 2 {
+    #|            guarded(f, max, CREDIT - held, state)
+    #|        } else {
+    #|            let moved = replace(mut state, [])
+    #|            let ran = bound bytes CREDIT - held {
+    #|                bound steps STEPS {
+    #|                    let mut live = take moved
+    #|                    let mut output: Bytes = []
+    #|                    let mut detail = 0u64
+    #|                    let code = run_step(f.id, f.input, max, mut output, mut detail, mut live)
+    #|                    (settled(code, take output, detail), take live)
+    #|                }
+    #|            }
+    #|            match take ran {
+    #|                Ok(Ok((Value(take output), take kept))) => {
+    #|                    state = take kept
+    #|                    Value(take output)
+    #|                }
+    #|                Ok(Ok((take o, _))) => {
+    #|                    log.append(done, take o)
+    #|                    return
+    #|                }
+    #|                Ok(Error(_)) => {
+    #|                    log.append(done, Failed([8]))
+    #|                    return
+    #|                }
+    #|                Error(_) => {
+    #|                    log.append(done, Failed([7]))
+    #|                    return
+    #|                }
+    #|            }
+    #|        }
+    #|        let before = room()
+    #|        written += match outcome {
+    #|            Value(data) => list.len(data),
+    #|            _ => 0,
+    #|        }
+    #|        log.append(done, take outcome)
+    #|        written += before - room()
+    #|    }
+    #|}
+    #|
+    #|fn machine(frames: List[Frame], open: bool, max: u64) -> List[Outcome] {
+    #|    let done: Log[Outcome] = log.new()
+    #|    let ran = isolate(fn() {
+    #|        play(frames, open, max, done)
+    #|    })
+    #|    let mut out = log.finish(take done)
+    #|    match ran {
+    #|        Ok(Ok(())) => {}
+    #|        Ok(Error(cs)) => list.push(mut out, causes(cs)),
+    #|        Error(_) => list.push(mut out, Failed([7])),
+    #|    }
+    #|    while list.len(out) < list.len(frames) {
+    #|        list.push(mut out, Absent(65))
+    #|    }
+    #|    take out
+    #|}
+    #|
+    #|fn put_outcome(mut out: Bytes, o: Outcome) {
+    #|    match o {
+    #|        Value(data) => {
+    #|            list.put_word_le(mut out, 0u32)
+    #|            list.put_word_le(mut out, list.len(data))
+    #|            list.append(mut out, data)
+    #|        }
+    #|        Refused(kind, at) => {
+    #|            list.put_word_le(mut out, 1u32)
+    #|            list.put_word_le(mut out, kind)
+    #|            list.put_word_le(mut out, at)
+    #|        }
+    #|        Failed(kinds) => {
+    #|            list.put_word_le(mut out, 2u32)
+    #|            list.put_word_le(mut out, list.len(kinds))
+    #|            for kind in kinds {
+    #|                list.put_word_le(mut out, kind)
+    #|            }
+    #|        }
+    #|        Absent(kind) => list.put_word_le(mut out, kind),
+    #|    }
+    #|}
+    #|
+    #|fn next_word(data: Bytes, mut at: u64) -> u64 {
+    #|    let n: u64 = list.word_le(data, at)
+    #|    at += 8
+    #|    n
+    #|}
+    #|
+    #|// Reads the traces to run as words and spans, and writes one outcome for each of their frames.
+    #|pub fn main(input: Stdin, out: Stdout, _tasks: Tasks) -> Result[(), String] waits {
+    #|    let mut data: Bytes = []
+    #|    loop {
+    #|        let mut chunk: Bytes = list.with_capacity(65536)
+    #|        let n = stdin.read(input, mut chunk, Never) ?=> |_| "cannot read the traces"
+    #|        if n == 0 {
+    #|            break
+    #|        }
+    #|        list.append(mut data, chunk)
+    #|    }
+    #|    let mut at = 0u64
+    #|    let max = next_word(data, mut at)
+    #|    let count = next_word(data, mut at)
+    #|    for _ in 0u64 .. count {
+    #|        let open = next_word(data, mut at) == 1
+    #|        let length = next_word(data, mut at)
+    #|        let mut frames: List[Frame] = list.with_capacity(length)
+    #|        for _ in 0u64 .. length {
+    #|            let id: u32 = int.truncate(next_word(data, mut at))
+    #|            let role: u8 = int.truncate(next_word(data, mut at))
+    #|            let size = next_word(data, mut at)
+    #|            list.push(mut frames, Frame(id: id, role: role, input: clone(list.slice(data, at, at + size))))
+    #|            at += size
+    #|        }
+    #|        let mut reply: Bytes = []
+    #|        for o in machine(frames, open, max) {
+    #|            put_outcome(mut reply, o)
+    #|        }
+    #|        stdout.write_bytes(out, reply) ?=> |_| "cannot write the outcomes"
+    #|    }
+    #|    Ok(())
+    #|}
+}
