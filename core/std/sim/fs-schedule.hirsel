@@ -35,10 +35,28 @@ pub type Schedule {
     limit: u64
 }
 
+type ScheduleCounts: send {
+    exhausted: u64,
+    applied: u64,
+    skipped: u64
+}
+
 /// Requests scheduled servers of this image refused because their queue was
 /// full.
 pub fn queue_exhausted(fs: Fs) -> u64 noalloc {
-    fs.exhausted
+    fs.scheduled.exhausted
+}
+
+/// Holds of this image's ended mounts that held a write.
+pub fn holds_applied(fs: Fs) -> u64 noalloc {
+    fs.scheduled.applied
+}
+
+/// Holds of this image's ended mounts that held nothing: `release` had no
+/// receiver or room when a write matched, which answers that write `Closed`,
+/// or no write matched before the mount ended.
+pub fn holds_skipped(fs: Fs) -> u64 noalloc {
+    fs.scheduled.skipped
 }
 
 type HoldWait: send {
@@ -190,13 +208,15 @@ fn holds_write(session: Session, scope: HoldScope, op: DirOp) -> bool {
     }
 }
 
-fn spawn_waiter(mut q: Scheduler, take hold: Hold) -> u64 {
+fn spawn_waiter(mut fs: Fs, mut q: Scheduler, take hold: Hold) -> u64 {
     let Hold(release: take release, ..) = take hold
     let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1u64)
     // try_send-drop-ok: a gone observer leaves the write answered Closed
     if let Error(_) = channel.try_send(release, take resume) {
+        fs.scheduled.skipped += 1
         return 0
     }
+    fs.scheduled.applied += 1
     q.next += 1
     let id = q.next
     let waiter = task.spawn(
@@ -218,7 +238,7 @@ fn enqueue(mut q: Scheduler, ready_at: u64, hold: u64, held: bool, op: DirOp, ta
 }
 
 fn refuse_full(mut fs: Fs, mut s: Served[DirOp], op: DirOp, take call: Call[DirOp]) {
-    fs.exhausted += 1
+    fs.scheduled.exhausted += 1
     let r: DirReply = match op {
         Write(..) | WriteAt(..) => written_error(Other(11)),
         _ => Failed(Other(11)),
@@ -292,7 +312,7 @@ fn admit(
     match stage {
         Some(BeforeIssue) => match replace(mut q.armed, None) {
             Some(take h) => {
-                let id = spawn_waiter(mut q, take h)
+                let id = spawn_waiter(mut fs, mut q, take h)
                 if id == 0 {
                     answer_closed(mut s, op, take call)
                 } else {
@@ -311,7 +331,7 @@ fn admit(
             let mut id = 0u64
             if let Some(BeforeReply) = stage {
                 if let Some(take h) = replace(mut q.armed, None) {
-                    id = spawn_waiter(mut q, take h)
+                    id = spawn_waiter(mut fs, mut q, take h)
                 }
                 if id == 0 {
                     finish(mut fs, mut session, mut s, take w, true)
@@ -478,6 +498,14 @@ fn unschedule(
     mut st: ServeState,
     mut q: Scheduler,
 ) waits {
+    if option.is_some(replace(mut q.armed, None)) {
+        fs.scheduled.skipped += 1
+    }
+    if let Some(holds) = view q.holds {
+        while let Ok(_) = channel.try_receive(holds) {
+            fs.scheduled.skipped += 1
+        }
+    }
     while list.len(q.entries) != 0 {
         let Entry(op, work: take work, ..) = list.remove(mut q.entries, 0)
         match take work {

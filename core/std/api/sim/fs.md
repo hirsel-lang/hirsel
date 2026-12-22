@@ -154,7 +154,8 @@ at a nonzero offset on a `Durable` one). The server sends a release sender on
 request unapplied: a release applies it if its caller is still live, and a
 dropped release or a cancelled caller answers it `Closed` with no effect.
 `BeforeReply` issues the write first and holds only its reply: a dropped
-release answers `Closed` and leaves the write pending.
+release answers `Closed` and leaves the write pending. After the mount ends,
+`holds_applied(fs)` counts holds that held a write and `holds_skipped(fs)` the rest.
 
 A request that would wait when `limit` already wait is refused with
 `Other(11)` (`EAGAIN`), never queued past the limit; `queue_exhausted(fs)`
