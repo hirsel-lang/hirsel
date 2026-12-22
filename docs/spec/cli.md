@@ -1411,6 +1411,12 @@ The entry sees the caller's environment through its `Env` grant, except the name
 [no `Env` grant covers](launch.md). A package or source that `hirsel run` refuses exits 1
 and starts nothing.
 
+A manifest that declares an `Exec` or `InstalledExec` grant needs its approval on the
+command line: `hirsel run . --grant 'Exec=FILE NAME[,NAME]'` with the same policy path and
+profiles. That grant approves the declared one and changes none of the others. Without it, or
+with a different one, `run` exits 1 and names the grant to pass. Any other `--grant`
+beside a manifest that declares grants is refused.
+
 With `hirsel run --json`, redirect guest stdout to file descriptor 3 and guest
 stderr to file descriptor 4: `hirsel run app --json 3>guest.out 4>guest.err`. Standard output
 carries one JSON document. `result.guest.exit` is the guest's exit code and
