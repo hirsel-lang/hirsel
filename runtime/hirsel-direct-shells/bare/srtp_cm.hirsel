@@ -1,0 +1,213 @@
+// SRTP AES-CM with HMAC-SHA1-80. A packet child holds its AES keys at offset
+// 88 and the SHA-1 states after the inner and outer HMAC pads at 792 and 816.
+// A SHA-1 stream holds the state, its partial block at 24 and the byte count
+// at 88.
+const sha1_iv: Inline[u64, 3] = [0xefcdab8967452301, 0x1032547698badcfe, 0xc3d2e1f0]
+
+@private_kernel
+fn rol32(x: u64, n: u64) -> u64 noalloc {
+    ((x << n) | (x >> (32 - n))) & 0xffffffff
+}
+
+@private_kernel
+fn sha1_block(st: u64, data: u64) noalloc {
+    let w = rt.stack_alloc(320, 8)
+    let mut i = 0
+    while i < 64 {
+        rt.store32(w + i, rt.reverse64(rt.load32(data + i)) >> 32)
+        i = i + 4
+    }
+    while i < 320 {
+        let x = rt.load32(w + i - 12) ^ rt.load32(w + i - 32) ^ rt.load32(w + i - 56)
+        rt.store32(w + i, rol32(x ^ rt.load32(w + i - 64), 1))
+        i = i + 4
+    }
+    let mut a = rt.load32(st)
+    let mut b = rt.load32(st + 4)
+    let mut c3 = rt.load32(st + 8)
+    let mut d = rt.load32(st + 12)
+    let mut e = rt.load32(st + 16)
+    i = 0
+    while i < 320 {
+        let f = if i < 80 {
+            (d ^ (b & (c3 ^ d))) + 0x5a827999
+        } else if i < 160 {
+            (b ^ c3 ^ d) + 0x6ed9eba1
+        } else if i < 240 {
+            ((b & c3) | (d & (b | c3))) + 0x8f1bbcdc
+        } else {
+            (b ^ c3 ^ d) + 0xca62c1d6
+        }
+        let next = (rol32(a, 5) + f + e + rt.load32(w + i)) & 0xffffffff
+        e = d
+        d = c3
+        c3 = rol32(b, 30)
+        b = a
+        a = next
+        i = i + 4
+    }
+    rt.store32(st, (rt.load32(st) + a) & 0xffffffff)
+    rt.store32(st + 4, (rt.load32(st + 4) + b) & 0xffffffff)
+    rt.store32(st + 8, (rt.load32(st + 8) + c3) & 0xffffffff)
+    rt.store32(st + 12, (rt.load32(st + 12) + d) & 0xffffffff)
+    rt.store32(st + 16, (rt.load32(st + 16) + e) & 0xffffffff)
+    rt.wipe(w, 320)
+}
+
+@private_kernel
+fn sha1_update(st: u64, data: u64, n: u64) noalloc {
+    let used = rt.load64(st + 88) & 63
+    let mut i = 0
+    rt.store64(st + 88, rt.load64(st + 88) + n)
+    if used != 0 {
+        i = if n < 64 - used {
+            n
+        } else {
+            64 - used
+        }
+        if i != 0 {
+            rt.copy(st + 24 + used, data, i)
+        }
+        if used + i == 64 {
+            sha1_block(st, st + 24)
+        }
+    }
+    while n - i >= 64 {
+        sha1_block(st, data + i)
+        i = i + 64
+    }
+    if i < n {
+        rt.copy(st + 24, data + i, n - i)
+    }
+}
+
+@private_kernel
+fn sha1_finish(st: u64, dst: u64) noalloc {
+    let total = rt.load64(st + 88)
+    let mut used = (total & 63) + 1
+    rt.store8(st + 23 + used, 128)
+    if used > 56 {
+        rt.zero(st + 24 + used, 64 - used)
+        sha1_block(st, st + 24)
+        used = 0
+    }
+    rt.zero(st + 24 + used, 56 - used)
+    rt.store64(st + 80, rt.reverse64(total << 3))
+    sha1_block(st, st + 24)
+    let mut i = 0
+    while i < 20 {
+        rt.store32(dst + i, rt.reverse64(rt.load32(st + i)) >> 32)
+        i = i + 4
+    }
+}
+
+@private_kernel
+fn srtp_mac_key(key: u64, p: u64) noalloc {
+    let pad = rt.stack_alloc(64, 8)
+    rt.zero(pad, 64)
+    rt.copy(pad, key, 20)
+    let mut mask = 0x3636363636363636
+    let mut state = p + 792
+    while state <= p + 816 {
+        let mut i = 0
+        while i < 64 {
+            rt.store64(pad + i, rt.load64(pad + i) ^ mask)
+            i = i + 8
+        }
+        rt.copy(state, rt.global(sha1_iv), 20)
+        sha1_block(state, pad)
+        // The second pass turns the inner pad into the outer one.
+        mask = 0x6a6a6a6a6a6a6a6a
+        state = state + 24
+    }
+    rt.wipe(pad, 64)
+}
+
+@private_kernel
+fn srtp_tag(p: u64, aad: u64, len: u64, data: u64, n: u64, extra: u64, dst: u64) noalloc {
+    let st = rt.stack_alloc(96, 8)
+    rt.copy(st, p + 792, 20)
+    rt.store64(st + 88, 64)
+    sha1_update(st, aad, len)
+    sha1_update(st, data, n)
+    sha1_update(st, rt.load64(extra), rt.load64(extra + 8))
+    sha1_finish(st, dst)
+    rt.copy(st, p + 816, 20)
+    rt.store64(st + 88, 64)
+    sha1_update(st, dst, 20)
+    sha1_finish(st, dst)
+    rt.wipe(st, 96)
+}
+
+// The block counter fills the last two bytes, which bounds a packet at 2^20
+// bytes.
+@private_kernel
+fn srtp_stream(p: u64, ssrc: u64, seq: u64, src: u64, n: u64, dst: u64) noalloc {
+    let mode = c.hirsel_core_aes_mode()
+    let end = aes_last_round(0)
+    let buf = rt.stack_alloc(64, 8)
+    let first = rt.load64(p + 48) ^ rt.reverse64(ssrc)
+    let mut i = 0
+    while i < n {
+        let mut j = 0
+        while j < 64 {
+            let counter = (seq << 16) | (((i + j) >> 4) & 0xffff)
+            rt.store64(buf + j, first)
+            rt.store64(buf + j + 8, rt.load64(p + 56) ^ rt.reverse64(counter))
+            if mode != 0 {
+                rt.aes_encrypt(p + 88, end >> 6, buf + j, buf + j)
+            }
+            j = j + 16
+        }
+        if mode == 0 {
+            aes_portable(p + 88, end, buf)
+        }
+        let count = if n - i < 64 {
+            n - i
+        } else {
+            64
+        }
+        let mut at = 0
+        while count - at >= 8 {
+            rt.store64(dst + i + at, rt.load64(src + i + at) ^ rt.load64(buf + at))
+            at = at + 8
+        }
+        while at < count {
+            rt.store8(dst + i + at, rt.load8(src + i + at) ^ rt.load8(buf + at))
+            at = at + 1
+        }
+        i = i + count
+    }
+    rt.wipe(buf, 64)
+}
+
+// An opener checks the tag before it writes plaintext.
+@private_kernel
+fn srtp_crypt(
+    enc: bool,
+    p: u64,
+    ssrc: u64,
+    seq: u64,
+    aad: u64,
+    len: u64,
+    extra: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) -> bool noalloc {
+    let tag = rt.stack_alloc(24, 8)
+    let mut ok = true
+    if enc {
+        srtp_stream(p, ssrc, seq, src, n, dst)
+        srtp_tag(p, aad, len, dst, n, extra, tag)
+        rt.copy(dst + n, tag, 10)
+    } else {
+        srtp_tag(p, aad, len, src, n, extra, tag)
+        ok = equal_tag(src + n, tag, 10)
+        if ok {
+            srtp_stream(p, ssrc, seq, src, n, dst)
+        }
+    }
+    rt.wipe(tag, 24)
+    ok
+}

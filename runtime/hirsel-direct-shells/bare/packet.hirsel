@@ -150,8 +150,35 @@ fn packet_record(handle: u64, kind: u64) -> u64 noalloc {
 
 @private_kernel
 fn in_range(profile: u64, domain: u64, seq: u64) -> bool noalloc {
-    (domain == 0 || (profile == 3 && domain <= 0xffffffff))
-        && ((profile != 0 && profile != 3) || seq < 0x4000000000000000)
+    let last = if profile == 0 || profile == 3 {
+        0x3fffffffffffffff
+    } else if profile == 5 || profile == 8 {
+        0xffffffffffff
+    } else if profile == 7 || profile == 9 {
+        0x7fffffff
+    } else {
+        0xffffffffffffffff
+    }
+    let ranged = profile == 3 || profile == 5 || profile >= 7
+    (domain == 0 || (ranged && domain <= 0xffffffff)) && seq <= last
+}
+
+@private_kernel
+fn packet_tag(profile: u64) -> u64 noalloc {
+    if profile >= 8 {
+        10
+    } else {
+        16
+    }
+}
+
+@private_kernel
+fn packet_limit(profile: u64) -> u64 noalloc {
+    if profile >= 8 {
+        0x100000
+    } else {
+        0x7fffffff
+    }
 }
 
 // A multipath send epoch owns each path id beyond the sealer lifetime.
@@ -167,16 +194,14 @@ fn path_issued(head: u64, domain: u64) -> bool noalloc {
 
 @private_kernel
 fn retire_paths(s: u64) noalloc {
-    let ledger = epoch(s, 2) + 192
-    if rt.load64(s) == 3 {
-        let mut entry = rt.load64(ledger)
-        while entry != 0 {
-            let next = rt.load64(entry)
-            c_void.hirsel_core_free(entry, 16)
-            entry = next
-        }
+    if rt.load64(s) >= 5 {
+        free_ledger(s + 208)
+        free_ledger(s + 216)
+    } else if rt.load64(s) == 3 {
+        free_ledger(epoch(s, 2) + 192)
+    } else {
+        rt.store64(epoch(s, 2) + 192, 0)
     }
-    rt.store64(ledger, 0)
 }
 
 @private_kernel
@@ -213,6 +238,13 @@ fn packet_child(
             != 0
         && (space == 2 || domain == 0)
         && in_range(rt.load64(s), domain, floor)
+    if s != 0 && rt.load64(s) == 5 && kind != 13 && !next {
+        refused = srtp_child(ctx, s, space, kind, local, domain, floor)
+        if refused.error == 0 {
+            p = refused.value
+            ok = true
+        }
+    }
     let spent = valid && retired_handshake(s, space)
     if valid && !spent {
         let flag = epoch(s, space) + 192
@@ -385,11 +417,25 @@ fn packet_crypt(
 ) -> bool noalloc {
     let state = rt.stack_alloc(72, 8)
     let suite = rt.load64(p + 8)
-    let tail = rt.load64(p + 52) ^ rt.reverse64(seq)
+    // SRTP AEAD puts the SSRC at bytes 2 to 5.
+    let srtp = rt.load64(p) == 5 || rt.load64(p) == 7
+    let head = if srtp {
+        path >> 16
+    } else {
+        path
+    }
+    let count = if srtp {
+        seq | ((path & 0xffff) << 48)
+    } else {
+        seq
+    }
+    let tail = rt.load64(p + 52) ^ rt.reverse64(count)
     let more = rt.load64(extra + 8)
-    rt.store64(state + 32, rt.load32(p + 48) ^ (rt.reverse64(path) >> 32) ^ (tail << 32))
+    rt.store64(state + 32, rt.load32(p + 48) ^ (rt.reverse64(head) >> 32) ^ (tail << 32))
     rt.store64(state + 40, (tail >> 32) | 0x0100000000000000)
-    let ok = if suite < 2 && c.hirsel_core_aes_mode() == 2 {
+    let ok = if rt.load64(p) >= 8 {
+        srtp_crypt(enc, p, path, seq, aad, len, extra, src, n, dst)
+    } else if suite < 2 && c.hirsel_core_aes_mode() == 2 {
         rt.store64(state + 48, aad)
         rt.store64(state + 56, len)
         rt.store64(state + 64, len + more)
@@ -437,16 +483,19 @@ fn seal_packet(
     } else {
         let path = rt.load64(p + 64)
         let n = len - from
+        let tag = packet_tag(rt.load64(p))
         let added = if out == src {
-            16
+            tag
         } else {
-            n + 16
+            n + tag
         }
         if !in_range(rt.load64(p), path, seq) || (rt.load64(p) == 4 && seq >> 48 != 0) {
             2
         } else if seq < rt.load64(p + 72) || rt.load64(p + 80) != 0 {
             1
-        } else if n > 0x7fffffff || end - start > 0x7fffffff || rt.load64(extra + 8) > 0x7fffffff {
+        } else if n > packet_limit(rt.load64(p))
+            || end - start > 0x7fffffff
+            || rt.load64(extra + 8) > 0x7fffffff {
             3
         } else if spare(out) < added {
             (added << 3) | 5
@@ -500,16 +549,19 @@ fn open_packet(
         2
     } else {
         let size = len - at
-        let n = if size >= 16 {
-            size - 16
+        let tag = packet_tag(rt.load64(p))
+        let n = if size >= tag {
+            size - tag
         } else {
             0
         }
-        if n > 0x7fffffff || at - start > 0x7fffffff || rt.load64(extra + 8) > 0x7fffffff {
+        if n > packet_limit(rt.load64(p))
+            || at - start > 0x7fffffff
+            || rt.load64(extra + 8) > 0x7fffffff {
             3
         } else if out != 0 && spare(out) < n {
             (n << 3) | 5
-        } else if size < 16 {
+        } else if size < tag {
             4
         } else {
             let base = rt.load64(buf)
@@ -535,7 +587,7 @@ fn open_packet(
                 if out != 0 {
                     advance(out, n)
                 } else {
-                    rt.store64(buf + 8, len - 16)
+                    rt.store64(buf + 8, len - tag)
                 }
                 n << 3
             }

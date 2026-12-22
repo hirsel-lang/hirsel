@@ -39,3 +39,11 @@ extern fn hirsel_core_limit_enter(ctx: u64, n: u64) -> Allocation noalloc
 extern fn hirsel_core_limit_exit(ctx: u64) noalloc
 extern fn hirsel_core_causes_take(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_causes_drop(head: u64) noalloc
+extern fn hirsel_core_schedule_dtls12(ctx: u64, suite: u64, side: u64, epoch: u16, share: u64, peer: u64, client: u64, server: u64, hash: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_srtp(ctx: u64, handle: u64, profile: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_import_srtp(ctx: u64, profile: u64, key: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_import_sframe(ctx: u64, suite: u64, key: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_sframe_sealer(ctx: u64, handle: u64, steps: u64, kid: u64, floor: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_sframe_opener(ctx: u64, handle: u64, ahead: u64, kid: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_sframe_ratchet(ctx: u64, handle: u64, steps: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_schedule_sframe_send_overlaps(ctx: u64, handle: u64, first: u64, count: u64, site: u64) -> Reply noalloc

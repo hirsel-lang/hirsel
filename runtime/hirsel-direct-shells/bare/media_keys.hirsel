@@ -1,0 +1,582 @@
+// SRTP and SFrame schedules use the kind-10 record with no TLS space set.
+// Both keep their send ledgers at offsets 208 and 216.
+// Profile 5 is SRTP. The suite word holds the SRTP profile. Each side's
+// 48-byte slot from offset 112 holds a master key and, 32 bytes in, its salt.
+// Profile 6 is SFrame: the base key from offset 112, its length at 176, and
+// the send block's first KID and bits at 184 and 192.
+// A packet child has profile 5 or 7 for AEAD RTP or RTCP, 8 or 9 for the
+// AES-CM pair, and 6 for SFrame.
+
+// srtp_import(send)
+const srtp_send_use: Inline[u64, 3] = [0x706d695f70747273, 0x646e65732874726f, 0x29]
+
+// srtp_import(receive)
+const srtp_receive_use: Inline[u64, 3] = [0x706d695f70747273, 0x656365722874726f, 0x29657669]
+
+// sframe_import(receive)
+const sframe_receive_use: Inline[u64, 3] = [0x695f656d61726673, 0x65722874726f706d, 0x296576696563]
+
+// sframe_import(send,
+const sframe_send_use: Inline[u64, 3] = [0x695f656d61726673, 0x65732874726f706d, 0x2c646e]
+
+// EXTRACTOR-dtls_srtp
+const dtls_srtp: Inline[u64, 3] = [0x4f54434152545845, 0x735f736c74642d52, 0x707472]
+
+// SFrame 1.0 Secret key
+const sframe_key: Inline[u64, 3] = [0x3120656d61724653, 0x657263655320302e, 0x2079656b2074]
+
+// SFrame 1.0 Secret salt
+const sframe_salt: Inline[u64, 3] = [0x3120656d61724653, 0x657263655320302e, 0x20746c61732074]
+
+// SFrame 1.0 Ratchet
+const sframe_ratchet: Inline[u64, 3] = [0x3120656d61724653, 0x686374615220302e, 0x7465]
+
+@private_kernel
+fn minimal_decimal(p: u64, n: u64, out: u64) -> bool noalloc {
+    let mut ok = n != 0 && n <= 20 && (n == 1 || rt.load8(p) != 48)
+    let mut value = 0
+    let mut i = 0
+    while ok && i < n {
+        let digit = rt.load8(p + i) - 48
+        ok = digit <= 9
+            && (value < 1844674407370955161 || (value == 1844674407370955161 && digit <= 5))
+        if ok {
+            value = value * 10 + digit
+        }
+        i = i + 1
+    }
+    rt.store64(out, value)
+    ok
+}
+
+// The grant receives the directions, then an SFrame block's first KID and bits.
+@private_kernel
+fn sframe_use(p: u64, n: u64, grant: u64) -> bool noalloc {
+    if matches_text(p, n, rt.global(sframe_receive_use), 22) {
+        rt.store64(grant, 2)
+        true
+    } else if n > 22 && same(p, rt.global(sframe_send_use), 19) && rt.load8(p + n - 1) == 41 {
+        let end = n - 1
+        let mut at = 19
+        while at < end && rt.load8(p + at) != 44 {
+            at = at + 1
+        }
+        rt.store64(grant, 3)
+        at < end
+            && minimal_decimal(p + 19, at - 19, grant + 8)
+            && minimal_decimal(p + at + 1, end - at - 1, grant + 16)
+            && rt.load64(grant + 16) <= 16
+            && (rt.load64(grant + 8) & ((1 << rt.load64(grant + 16)) - 1)) == 0
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn srtp_use(p: u64, n: u64, grant: u64) -> bool noalloc {
+    let send = matches_text(p, n, rt.global(srtp_send_use), 17)
+    rt.store64(
+        grant,
+        if send {
+            1
+        } else {
+            2
+        },
+    )
+    send || matches_text(p, n, rt.global(srtp_receive_use), 20)
+}
+
+@private_kernel
+fn media_import_policy(p: u64, n: u64) -> bool noalloc {
+    let grant = rt.stack_alloc(24, 8)
+    p != 0 && (srtp_use(p, n, grant) || sframe_use(p, n, grant))
+}
+
+@private_kernel
+fn srtp_key_size(profile: u64) -> u64 noalloc {
+    if profile == 2 {
+        32
+    } else {
+        16
+    }
+}
+
+@private_kernel
+fn srtp_salt_size(profile: u64) -> u64 noalloc {
+    if profile == 0 {
+        14
+    } else {
+        12
+    }
+}
+
+// Bit 32 of an error returns the secret to its holder. The other refusals
+// spend it. The byte after a spent policy's cleared first byte names the
+// import kind.
+@private_kernel
+fn import_master(ctx: u64, profile: u64, suite: u64, key: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let grant = rt.stack_alloc(24, 8)
+    rt.zero(grant, 24)
+    let mut answer = result(0, 0x100000001, 0)
+    let mut p = 0
+    let mut registered = false
+    acquire(cfg)
+    let h = secret_at(cfg, key)
+    let n = if h == 0 {
+        0
+    } else {
+        rt.load64(h + 48)
+    }
+    if n != 0 && rt.load8(h + 56) == 0 {
+        if rt.load8(h + 57) == profile - 4 {
+            answer = result(0, 0x100000004, 0)
+        }
+    } else if n != 0
+        && (
+            if profile == 6 {
+                sframe_use(h + 56, n, grant)
+            } else {
+                srtp_use(h + 56, n, grant)
+            }
+        ) {
+        if suite > 2 || (profile == 6 && suite != 0) {
+            answer = result(0, 0x100000002, 0)
+        } else {
+            registered = rt.load64(grant) == 3
+            let a = allocate_schedule(ctx, profile, suite, 0, 0, rt.load64(grant), registered)
+            p = a.ptr
+            answer = result(a.requested, 0x100000005, a.available)
+        }
+    }
+    if p != 0 {
+        let s = p + 56
+        let src = material(h)
+        let size = rt.load64(h + 24)
+        let width = srtp_key_size(suite)
+        let fits = if profile == 6 {
+            size >= 16 && size <= 64
+        } else {
+            size == width + srtp_salt_size(suite)
+        }
+        if registered && !fits {
+            c_void.hirsel_core_refund(rt.load64(p - 8), 48)
+        }
+        if fits && (!registered || reserve_send_key(ctx, src, size)) {
+            if profile == 6 {
+                rt.copy(s + 112, src, size)
+                rt.store64(s + 176, size)
+                rt.copy(s + 184, grant + 8, 16)
+            } else {
+                let slot = s + 64 + 48 * rt.load64(grant)
+                rt.copy(slot, src, width)
+                rt.copy(slot + 32, src + width, size - width)
+            }
+        } else {
+            destroy(p)
+            p = 0
+        }
+        answer = result(
+            0,
+            if fits {
+                4
+            } else {
+                2
+            },
+            0,
+        )
+        // All aliases share this mark. Only one import can issue.
+        rt.wipe(h + 56, n + size)
+        rt.store8(h + 57, profile - 4)
+    }
+    release(cfg)
+    if answer.error >> 32 == 0 {
+        hirsel_core_secret_drop(ctx, key)
+    }
+    if p != 0 {
+        issue(cfg, p, true)
+    } else {
+        answer
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_import_srtp(
+    ctx: u64,
+    profile: u64,
+    key: u64,
+    site: u64,
+) -> Outcome noalloc {
+    import_master(ctx, 5, profile, key)
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_import_sframe(
+    ctx: u64,
+    suite: u64,
+    key: u64,
+    site: u64,
+) -> Outcome noalloc {
+    import_master(ctx, 6, suite, key)
+}
+
+// RFC 5764 section 4.2 over the randoms that schedule_dtls12 kept.
+@private_kernel
+fn srtp_export(parent: u64, profile: u64, s: u64) -> bool noalloc {
+    let block = rt.stack_alloc(88, 8)
+    let width = srtp_key_size(profile)
+    let salt = srtp_salt_size(profile)
+    let ok = tls12_prf(
+        digest_size(rt.load64(parent + 8)),
+        parent + 64,
+        48,
+        rt.global(dtls_srtp),
+        19,
+        epoch(parent, 0),
+        64,
+        block,
+        2 * (width + salt),
+    )
+    let mut side = 0
+    while side < 2 {
+        let slot = s + 112 + 48 * side
+        rt.copy(slot, block + side * width, width)
+        rt.copy(slot + 32, block + 2 * width + side * salt, salt)
+        side = side + 1
+    }
+    rt.wipe(block, 88)
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_srtp(
+    ctx: u64,
+    handle: u64,
+    profile: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    let mut p = 0
+    let mut ok = false
+    let mut answer = result(0, 2, 0)
+    if s != 0 && rt.load64(s) == 4 && profile <= 2 {
+        if rt.load64(s + 40) != 0 {
+            answer = result(0, 3, 0)
+        } else {
+            let a = allocate_schedule(ctx, 5, profile, rt.load64(s + 16), 0, 3, false)
+            p = a.ptr
+            answer = result(a.requested, 5, a.available)
+            if p != 0 {
+                ok = srtp_export(s, profile, p + 56)
+                rt.store64(s + 40, 1)
+                rt.wipe(epoch(s, 0), 64)
+                if rt.load64(s - 16) == 0 && rt.load64(s - 24) == rt.load64(ctx + 520) {
+                    rt.store64(p + 40, 0)
+                }
+            }
+        }
+    }
+    release(cfg)
+    if p != 0 {
+        issue(cfg, p, ok)
+    } else {
+        answer
+    }
+}
+
+// RFC 3711 section 4.3 with key derivation rate zero. AEAD salts leave the
+// last two bytes zero (RFC 7714 section 11, erratum 4938).
+@private_kernel
+fn srtp_derive(suite: u64, keys: u64, salt: u64, label: u64, n: u64, dst: u64) noalloc {
+    let iv = rt.stack_alloc(32, 8)
+    let block = iv + 16
+    rt.copy(iv, salt, 16)
+    rt.store8(iv + 7, rt.load8(iv + 7) ^ label)
+    let mut i = 0
+    while i < n {
+        rt.store8(iv + 15, i >> 4)
+        aes_mask(suite, keys, iv, block)
+        rt.copy(
+            dst + i,
+            block,
+            if n - i < 16 {
+                n - i
+            } else {
+                16
+            },
+        )
+        i = i + 16
+    }
+    rt.wipe(iv, 32)
+}
+
+@private_kernel
+fn srtp_packet_keys(slot: u64, profile: u64, base: u64, dst: u64) noalloc {
+    let mode = c.hirsel_core_aes_mode()
+    let suite = if profile == 2 {
+        1
+    } else {
+        0
+    }
+    let keys = rt.stack_alloc(272, 8)
+    let key = keys + 240
+    aes_schedule(suite, slot, keys, mode)
+    srtp_derive(suite, keys, slot + 32, base + 2, srtp_salt_size(profile), dst + 48)
+    if profile == 0 {
+        srtp_derive(suite, keys, slot + 32, base + 1, 20, key)
+        srtp_mac_key(key, dst)
+    }
+    srtp_derive(suite, keys, slot + 32, base, srtp_key_size(profile), key)
+    if profile == 0 {
+        aes_expand(suite, key, dst + 88, mode)
+    } else {
+        gcm_prepare(suite, key, dst + 88, mode)
+    }
+    rt.store64(dst + 8, suite)
+    rt.wipe(keys, 272)
+}
+
+// A send ledger outlives its sealers. The caller has admitted 16 bytes for
+// the entry with the sealer.
+@private_kernel
+fn record_sender(ctx: u64, p: u64, head: u64, id: u64, domain: u64, floor: u64) noalloc {
+    let entry = c.hirsel_core_alloc_admitted(ctx, rt.load64(p - 8), 16, 8, 0u8)
+    rt.store64(entry, rt.load64(head))
+    rt.store64(entry + 8, id)
+    rt.store64(head, entry)
+    rt.store64(p + 120, domain)
+    rt.store64(p + 128, floor)
+}
+
+@private_kernel
+fn free_ledger(head: u64) noalloc {
+    let mut entry = rt.load64(head)
+    while entry != 0 {
+        let next = rt.load64(entry)
+        c_void.hirsel_core_free(entry, 16)
+        entry = next
+    }
+    rt.store64(head, 0)
+}
+
+@private_kernel
+fn reserve_packet(ctx: u64, kind: u64) -> Allocation noalloc {
+    reserve_media(
+        ctx,
+        kind,
+        88 + 976,
+        if kind == 11 {
+            16
+        } else {
+            0
+        },
+    )
+}
+
+// The caller holds the configuration lock and publishes the returned record.
+@private_kernel
+fn srtp_child(
+    ctx: u64,
+    s: u64,
+    space: u64,
+    kind: u64,
+    local: bool,
+    domain: u64,
+    floor: u64,
+) -> Outcome noalloc {
+    let profile = rt.load64(s + 8)
+    let control = space - 3
+    let form = if profile == 0 {
+        8 + control
+    } else {
+        5 + 2 * control
+    }
+    let remote = if local {
+        0
+    } else {
+        1
+    }
+    let head = s + 208 + 8 * control
+    if (space != 3 && space != 4)
+        || (rt.load64(s + 32) & (1 << remote)) == 0
+        || !in_range(form, domain, floor) {
+        result(0, 2, 0)
+    } else if kind == 11 && path_issued(rt.load64(head), domain) {
+        result(0, 3, 0)
+    } else {
+        let a = reserve_packet(ctx, kind)
+        if a.ptr == 0 {
+            result(a.requested, 5, a.available)
+        } else {
+            let slot = s + 112 + 48 * (rt.load64(s + 16) ^ remote)
+            rt.store64(a.ptr + 56, form)
+            srtp_packet_keys(slot, profile, 3 * control, a.ptr + 56)
+            if kind == 11 {
+                record_sender(ctx, a.ptr, head, domain, domain, floor)
+            }
+            result(a.ptr, 0, 0)
+        }
+    }
+}
+
+// `base` holds a base key of at most 64 bytes, then its length.
+@private_kernel
+fn sframe_advance(base: u64, steps: u64) -> bool noalloc {
+    let prk = rt.stack_alloc(64, 8)
+    let mut ok = true
+    let mut i = 0
+    while ok && i < steps {
+        ok = hmac(32, 0, 0, base, rt.load64(base + 64), prk)
+            && hmac_block(32, prk, 32, rt.global(sframe_ratchet), 18, 1, prk + 32)
+        rt.copy(base, prk + 32, 32)
+        rt.store64(base + 64, 32)
+        i = i + 1
+    }
+    if steps != 0 {
+        rt.wipe(base + 32, 32)
+    }
+    rt.wipe(prk, 64)
+    ok
+}
+
+// RFC 9605 section 4.4.2 for suite 0x0004.
+@private_kernel
+fn sframe_packet_keys(base: u64, kid: u64, dst: u64) -> bool noalloc {
+    let tmp = rt.stack_alloc(104, 8)
+    let info = tmp + 64
+    rt.copy(info, rt.global(sframe_key), 22)
+    big_endian(info + 22, 8, kid)
+    rt.store16(info + 30, 0x0400)
+    let mut ok = hmac(32, 0, 0, base, rt.load64(base + 64), tmp)
+        && hmac_block(32, tmp, 32, info, 32, 1, tmp + 32)
+    gcm_prepare(0, tmp + 32, dst + 88, c.hirsel_core_aes_mode())
+    rt.copy(info, rt.global(sframe_salt), 23)
+    big_endian(info + 23, 8, kid)
+    rt.store16(info + 31, 0x0400)
+    ok = ok && hmac_block(32, tmp, 32, info, 33, 1, tmp + 32)
+    rt.store64(dst, 6)
+    rt.copy(dst + 48, tmp + 32, 12)
+    rt.wipe(tmp, 104)
+    ok
+}
+
+// The borrowed schedule outlives the call, and a mutating caller is its only
+// user, so the record is read without the lock.
+@private_kernel
+fn sframe_schedule(ctx: u64, handle: u64) -> u64 noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    release(cfg)
+    if s != 0 && rt.load64(s) == 6 {
+        s
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn sframe_sends(s: u64, kid: u64) -> bool noalloc {
+    let bits = rt.load64(s + 192)
+    rt.load64(s + 32) == 3 && kid >> bits == rt.load64(s + 184) >> bits
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_sframe_sealer(
+    ctx: u64,
+    handle: u64,
+    steps: u64,
+    kid: u64,
+    floor: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let s = sframe_schedule(ctx, handle)
+    if s == 0 || steps > 65536 || !sframe_sends(s, kid) {
+        result(0, 2, 0)
+    } else if steps == 0 && path_issued(rt.load64(s + 208), kid) {
+        result(0, 3, 0)
+    } else {
+        let a = reserve_packet(ctx, 11)
+        if a.ptr == 0 {
+            result(a.requested, 5, a.available)
+        } else {
+            let mut ok = true
+            if steps != 0 {
+                ok = sframe_advance(s + 112, steps)
+                free_ledger(s + 208)
+            }
+            ok = ok && sframe_packet_keys(s + 112, kid, a.ptr + 56)
+            record_sender(ctx, a.ptr, s + 208, kid, 0, floor)
+            issue(config_of(ctx), a.ptr, ok)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_sframe_opener(
+    ctx: u64,
+    handle: u64,
+    ahead: u64,
+    kid: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let s = sframe_schedule(ctx, handle)
+    if s == 0 || ahead > 65536 || sframe_sends(s, kid) {
+        result(0, 2, 0)
+    } else {
+        let a = reserve_packet(ctx, 12)
+        if a.ptr == 0 {
+            result(a.requested, 5, a.available)
+        } else {
+            let base = rt.stack_alloc(72, 8)
+            rt.copy(base, s + 112, 72)
+            let ok = sframe_advance(base, ahead) && sframe_packet_keys(base, kid, a.ptr + 56)
+            rt.wipe(base, 72)
+            issue(config_of(ctx), a.ptr, ok)
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_sframe_ratchet(
+    ctx: u64,
+    handle: u64,
+    steps: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let s = sframe_schedule(ctx, handle)
+    if s == 0 || steps == 0 || steps > 65536 || !sframe_advance(s + 112, steps) {
+        result(0, 2, 0)
+    } else {
+        free_ledger(s + 208)
+        result(0, 0, 0)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_schedule_sframe_send_overlaps(
+    ctx: u64,
+    handle: u64,
+    first: u64,
+    count: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let s = sframe_schedule(ctx, handle)
+    if s == 0 || count == 0 || count - 1 > 0xffffffffffffffff - first {
+        result(0, 2, 0)
+    } else {
+        let start = rt.load64(s + 184)
+        let end = start + ((1 << rt.load64(s + 192)) - 1)
+        result(
+            if rt.load64(s + 32) == 3 && first <= end && start <= first + (count - 1) {
+                1
+            } else {
+                0
+            },
+            0,
+            0,
+        )
+    }
+}
