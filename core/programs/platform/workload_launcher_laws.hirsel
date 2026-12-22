@@ -74,6 +74,7 @@ fn seen(actions: List[Action]) -> String {
                 Refused(_, Spawn(_)) => "spawn",
                 Refused(_, Unbuilt(_)) => "unbuilt",
                 Refused(_, Retiring) => "retiring",
+                Refused(_, FrontCapacity(wanted, free)) => "crowded-\(wanted)-\(free)",
                 Refused(..) => "refused",
                 Ended(
                     _,
@@ -90,7 +91,9 @@ fn seen(actions: List[Action]) -> String {
                 Placed(..) => "placed",
                 Retired(_) => "retired",
                 Closed(_) => "closed",
+                Bound(_, address, _) => "bound-\(address)",
                 BindFailed(..) => "bind-failed",
+                Arrived(_) => "arrived",
                 PlaceSought(key) => "sought-\(key)",
                 Inventory(rows, ..) => "inventory-\(list.len(rows))",
                 _ => "event",
@@ -101,6 +104,12 @@ fn seen(actions: List[Action]) -> String {
             Write(op, _) => "write-\(op)",
             DrainStream(op) => "drain-\(op)",
             OrderIngress(order) => "ingress-\(order:x)",
+            AttachFront(op, listener, record) => {
+                "attach-\(op)-\(option.unwrap_or(listener, 0))-\(record:x)"
+            },
+            BindListener(id, address) => "bind-\(id)-\(address:x)",
+            WatchListener(id) => "watch-\(id)",
+            CloseListener(id) => "close-\(id)",
         }
         if string.byte_len(out) != 0 {
             string.push(mut out, " ")
@@ -143,7 +152,7 @@ fn ready() -> runner.PlaceReady {
         store_lo: 2,
         release: list.new(),
         ready_ns: 0,
-        ingress_sockets: 0,
+        ingress_sockets: 9,
         read: list.new(),
         describe: list.new(),
     )
@@ -232,9 +241,118 @@ fn only_the_dedicated_room_starts_here() -> Result[(), String] {
     let mut l = hosted()
     let packed = serving_in(OwnerPool("notes"), 1, 0, None)
     expect(asked(mut l, Start(take packed)), "unbuilt")?
-    expect(asked(mut l, Bind(group(), "127.0.0.1:80", "")), "bind-failed")?
+    expect(asked(mut l, Bind(group(), "0.0.0.0:80", "")), "bind-failed")?
+    expect(asked(mut l, Bind(group(), "", "127.0.0.1:80")), "bind-failed")?
     let _ = running(mut l, serving(1, 0, None))?
     Ok(())
+}
+
+fn word(value: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    std.codec.put_u64(mut out, value)
+    take out
+}
+
+fn ingress_says(mut l: State, kind: u8, transfer: u64) -> List[Action] {
+    let mut notice: Bytes = [kind]
+    list.append(mut notice, word(transfer))
+    reported(mut l, IngressNoticed(take notice))
+}
+
+// Its Store is accepted, so only the selection is missing.
+fn accepted(mut l: State, take launch: launcher.Launch) -> Result[u64, String] {
+    let gen = launcher.role_of(launch.mode)
+    let op = running(mut l, take launch)?
+    expect(reported(mut l, ChildReplied(op, PlaceOpened(ready()))), "opened")?
+    let _ = asked(mut l, Command(launcher.Child(group: group(), role: take gen), HostStoreAccepted))
+    expect(reported(mut l, CommandWritten(op)), "")?
+    Ok(op)
+}
+
+// Generation, nine sockets and the holder role, then the group's key.
+fn attach_record(generation: u64) -> String {
+    let mut record = word(generation)
+    list.append(mut record, word(9))
+    list.append(mut record, word(0))
+    list.append(mut record, b"notes")
+    "\(record:x)"
+}
+
+fn successor(generation: u64) -> launcher.Launch {
+    let mut launch = serving(generation, 0, None)
+    if let ServingMode(_, mut serve) = launch.mode {
+        serve.candidate = Some(generation - 1)
+    }
+    take launch
+}
+
+@test
+fn one_front_accepts_for_a_group() -> Result[(), String] {
+    let mut l = hosted()
+    let old = accepted(mut l, serving(1, 0, None))?
+    expect(asked(mut l, SelectServing(child(1), 1)), "attach-\(old)-0-\(attach_record(1))")?
+    let new = accepted(mut l, successor(2))?
+    // The old Front is still on its way to the ingress.
+    expect(asked(mut l, SelectServing(child(2), 2)), "")?
+    expect(reported(mut l, FrontSent(old, 5)), "ingress-020500000000000000")?
+    expect(ingress_says(mut l, 1, 5), "")?
+    expect(ingress_says(mut l, 3, 5), "attach-\(new)-0-\(attach_record(2))")?
+    expect(reported(mut l, FrontSent(new, 6)), "")?
+    // The withdrawn group finishes its exchanges. Its child is not ours to stop.
+    expect(ingress_says(mut l, 4, 5), "")?
+    expect(ingress_says(mut l, 4, 6), "signal-\(new)-false")
+}
+
+@test
+fn a_child_without_its_front_stops() -> Result[(), String] {
+    let mut l = hosted()
+    let op = accepted(mut l, serving(1, 0, None))?
+    let _ = asked(mut l, SelectServing(child(1), 1))
+    let _ = reported(mut l, FrontSent(op, 5))
+    let mut crowded: Bytes = [6]
+    for value in [5u64, 70, 60] {
+        list.append(mut crowded, word(value))
+    }
+    expect(reported(mut l, IngressNoticed(take crowded)), "crowded-70-60 signal-\(op)-false")?
+
+    // Its process can end before the Front goes out.
+    let mut m = hosted()
+    let gone = accepted(mut m, serving(1, 0, None))?
+    let _ = asked(mut m, SelectServing(child(1), 1))
+    expect(reported(mut m, FrontSent(gone, 0)), "")?
+    let _ = reported(mut m, StreamClosed(gone, true))
+    let _ = reported(mut m, ProcessExited(gone, Code(1), None))
+    let next = accepted(mut m, serving(2, 0, None))?
+    expect(asked(mut m, SelectServing(child(2), 2)), "attach-\(next)-0-\(attach_record(2))")
+}
+
+@test
+fn a_listener_wakes_a_group_that_serves_nothing() -> Result[(), String] {
+    let mut l = initial()
+    let bind: launcher.Request = Bind(group(), "127.0.0.1:0", "")
+    let opened = "bind-1-02000000\(b"\x7f\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00":x)"
+    expect(asked(mut l, clone(bind)), opened)?
+    expect(asked(mut l, clone(bind)), "")?
+    expect(reported(mut l, ListenerBound(1, Ok(8080))), "bound-127.0.0.1:8080 watch-1")?
+    expect(asked(mut l, clone(bind)), "bound-127.0.0.1:8080")?
+    expect(reported(mut l, ListenerReady(1)), "arrived")?
+    let op = accepted(mut l, serving(1, 0, None))?
+    expect(asked(mut l, SelectServing(child(1), 1)), "attach-\(op)-1-\(attach_record(1))")?
+    let _ = reported(mut l, FrontSent(op, 5))
+    let _ = ingress_says(mut l, 4, 5)
+    let _ = reported(mut l, StreamClosed(op, true))
+    expect(reported(mut l, ProcessExited(op, Code(0), None)), "ended-0-false watch-1")?
+    expect(asked(mut l, Close(group())), "close-1 closed")?
+
+    let mut held = initial()
+    expect(
+        asked(
+            mut held,
+            Bind(group(), "[::1]:443", ""),
+        ), "bind-1-0a0001bb00000000\(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00":x)",
+    )?
+    expect(reported(mut held, ListenerBound(1, Error(98))), "bind-failed")?
+    expect(asked(mut held, Start(serving(2, 0, None))), "refused")
 }
 
 @test

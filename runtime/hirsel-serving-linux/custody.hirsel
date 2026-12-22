@@ -55,15 +55,24 @@ const host_pid_key: Inline[u64, 3] = [0x485f4c4553524948, 0x3d4449505f54534f, 0x
 //
 // Session record: stop 0, cgroup root 8, state dir 16, listener 24, stream 32,
 // nodes 40, count 48, capacity 56, launcher 64, catalog 72, /dev/null 80,
-// ingress 88 and its receiver 96, both 0 on a host with no public listener.
+// ingress 88 and its receiver 96, listeners 104 and their count 112.
 //
-// Node record (72 bytes): child 0, op 32, leaf name 40, started 64.
+// Node record (80 bytes): child 0, op 32, leaf name 40, started 64 and the
+// Front end of its Place stream 72, 0 once the ingress holds it.
+//
+// Listener record (16 bytes): id 0, socket 8, watched 12.
 //
 // Frames in both directions: kind u32, body length u32, op u64, a u64, b u64.
-// Requests: 1 resolve, 2 start, 3 signal, 4 ingress order. Reports: 1 resolved,
-// 2 started, 3 failed, 4 exited, 5 ingress notice. The body limit is the
-// launcher protocol's frame limit. A start names the release files its process
-// opens as descriptor 5, or none; a host that does not hold them fails it with 8.
+// Requests: 1 resolve, 2 start, 3 signal, 4 ingress order, 5 attach a Front,
+// 6 bind, 7 watch and 8 close a listener. Reports: 1 resolved, 2 started,
+// 3 failed, 4 exited, 5 ingress notice, 6 Front sent, 7 bound, 8 arrival. The
+// body limit is the launcher protocol's frame limit. A start names the release
+// files its process opens as descriptor 5, or none; a host that does not hold
+// them fails it with 8.
+//
+// The launcher numbers listeners. A watch reports one arrival and then lapses.
+// An attach carries the rest of the ingress Attach record after its transfer
+// number, and its report names that number, or 0 when the process is gone.
 @private_kernel
 fn mapped(n: u64) -> u64 noalloc {
     rt.syscall(9, 0, n, 3, 34, 0 - 1, 0)
@@ -299,12 +308,23 @@ fn asset_tree(dir: u64, key: u64) -> u64 noalloc {
 
 @private_kernel
 fn node_at(s: u64, i: u64) -> u64 noalloc {
-    rt.load64(s + 40) + i * 72
+    rt.load64(s + 40) + i * 80
 }
 
 @private_kernel
 fn poll_area(s: u64) -> u64 noalloc {
     node_at(s, rt.load64(s + 56))
+}
+
+@private_kernel
+fn listener_limit() -> u64 noalloc {
+    1024
+}
+
+// The nodes, then one poll entry for each node, listener and fixed descriptor.
+@private_kernel
+fn node_table(cap: u64) -> u64 noalloc {
+    cap * 88 + 48 + listener_limit() * 8
 }
 
 @private_kernel
@@ -315,13 +335,13 @@ fn grow_nodes(s: u64) -> bool noalloc {
         true
     } else {
         let cap = old * 2 + 32
-        let table = mapped(cap * 80 + 48)
+        let table = mapped(node_table(cap))
         if bad(table) {
             false
         } else {
             if old != 0 {
-                rt.copy(table, rt.load64(s + 40), count * 72)
-                let freed = rt.syscall(11, rt.load64(s + 40), old * 80 + 48)
+                rt.copy(table, rt.load64(s + 40), count * 80)
+                let freed = rt.syscall(11, rt.load64(s + 40), node_table(old))
             }
             rt.store64(s + 40, table)
             rt.store64(s + 56, cap)
@@ -335,7 +355,7 @@ fn drop_node(s: u64, node: u64) noalloc {
     let last = rt.load64(s + 48) - 1
     let moved = node_at(s, last)
     if moved != node {
-        rt.copy(node, moved, 72)
+        rt.copy(node, moved, 80)
     }
     rt.store64(s + 48, last)
 }
@@ -379,6 +399,9 @@ fn end_node(s: u64, node: u64, out: u64) -> bool noalloc {
         && hirsel_core_host_reap(rt.load32(node), info, 1) == 0
         && rt.load32(info + 16) == rt.load64(node + 8)
     close_fd(rt.load32(node))
+    if rt.load64(node + 72) != 0 {
+        close_fd(rt.load64(node + 72))
+    }
     if root != 0 {
         close_fd(group)
         ok = ok && rt.syscall(263, root, node + 40, 512) == 0
@@ -512,6 +535,7 @@ fn spawn_node(
     hex_text(node + 41, raw, 8)
     rt.store64(node + 32, op)
     rt.store64(node + 64, 0)
+    rt.store64(node + 72, 0)
     if rt.syscall(293, pair, 0x80000) != 0 {
         24
     } else {
@@ -560,7 +584,7 @@ fn spawn_node(
 }
 
 // Failure codes: 1 record, 2 kind, 3 image, 4 directory, 5 stream, 6 process
-// (b is the error number).
+// (b is the error number), 8 release files.
 @private_kernel
 fn start_workload(s: u64, op: u64, body: u64, n: u64, stream: u64, counts: u64) -> bool noalloc {
     let record = rt.stack_alloc(160, 8)
@@ -568,6 +592,7 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, stream: u64, counts: u64) 
     let host = rt.stack_alloc(40, 8)
     let table = rt.stack_alloc(32, 8)
     let gone = rt.stack_alloc(16, 8)
+    let front = rt.stack_alloc(8, 8)
     let argc = counts & 0xffffffff
     let envc = counts >> 32
     let words = body + ((n + 8) & (0 - 8))
@@ -616,6 +641,8 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, stream: u64, counts: u64) 
             code = 4
         } else if bad(tree) {
             code = 8
+        } else if stream == 1 && rt.syscall(53, 1, 0x80001, 0, front) != 0 {
+            code = 5
         } else {
             rt.zero(table, 32)
             let null = rt.load64(s + 80)
@@ -630,6 +657,7 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, stream: u64, counts: u64) 
             rt.store32(table + 4, rt.load32(table))
             if stream == 1 {
                 rt.store32(table + 16, fd)
+                rt.store32(table + 28, rt.load32(front + 4))
             }
             rt.store32(table + 20, tree)
             error = if grow_nodes(s) {
@@ -648,6 +676,14 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, stream: u64, counts: u64) 
             }
             if error != 0 {
                 code = 6
+            }
+            if stream == 1 {
+                close_fd(rt.load32(front + 4))
+                if code == 0 {
+                    rt.store64(node_at(s, rt.load64(s + 48) - 1) + 72, rt.load32(front))
+                } else {
+                    close_fd(rt.load32(front))
+                }
             }
         }
     }
@@ -699,6 +735,163 @@ fn signal_workload(s: u64, op: u64, signal: u64) -> bool noalloc {
     signal == 9 || signal == 15
 }
 
+// The record of a listener, or 0.
+@private_kernel
+fn listener_at(s: u64, id: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut found = 0
+    while found == 0 && i < rt.load64(s + 112) {
+        let row = rt.load64(s + 104) + i * 16
+        if rt.load64(row) == id {
+            found = row
+        }
+        i = i + 1
+    }
+    found
+}
+
+// The error number of a refused bind, or 0 with the socket at `out`.
+@private_kernel
+fn open_listener(addr: u64, n: u64, out: u64) -> u64 noalloc {
+    let set = rt.stack_alloc(8, 8)
+    rt.store32(set, 1)
+    let fd = rt.syscall(41, rt.load16(addr), 0x80801, 0)
+    if bad(fd) {
+        0 - fd
+    } else {
+        let mut rc = rt.syscall(54, fd, 1, 2, set, 4)
+        if rc == 0 {
+            rc = rt.syscall(49, fd, addr, n)
+        }
+        if rc == 0 {
+            rc = rt.syscall(50, fd, 4096)
+        }
+        if rc == 0 {
+            rt.store32(set, n)
+            rc = rt.syscall(51, fd, addr, set)
+        }
+        if rc == 0 {
+            rt.store64(out, fd)
+        } else {
+            close_fd(fd)
+        }
+        0 - rc
+    }
+}
+
+@private_kernel
+fn bind_listener(s: u64, id: u64, addr: u64, n: u64) -> bool noalloc {
+    let fd = rt.stack_alloc(8, 8)
+    if rt.load64(s + 104) == 0 {
+        rt.store64(s + 104, mapped(listener_limit() * 16))
+    }
+    let count = rt.load64(s + 112)
+    if bad(rt.load64(s + 104)) || listener_at(s, id) != 0 {
+        false
+    } else {
+        let error = if count == listener_limit() {
+            24
+        } else {
+            open_listener(addr, n, fd)
+        }
+        if error == 0 {
+            let row = rt.load64(s + 104) + count * 16
+            rt.store64(row, id)
+            rt.store64(row + 8, rt.load64(fd))
+            rt.store64(s + 112, count + 1)
+        }
+        custody_reply(s, 7, id, (rt.load8(addr + 2) << 8) | rt.load8(addr + 3), error)
+    }
+}
+
+@private_kernel
+fn listener_request(s: u64, kind: u64, id: u64) -> bool noalloc {
+    let row = listener_at(s, id)
+    if row == 0 {
+        false
+    } else if kind == 7 {
+        rt.store32(row + 12, 1)
+        true
+    } else {
+        let last = rt.load64(s + 112) - 1
+        close_fd(rt.load32(row + 8))
+        rt.copy(row, rt.load64(s + 104) + last * 16, 16)
+        rt.store64(s + 112, last)
+        true
+    }
+}
+
+@private_kernel
+fn report_arrivals(s: u64, polled: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    while ok && i < rt.load64(s + 112) {
+        let row = rt.load64(s + 104) + i * 16
+        if rt.load16(polled + i * 8 + 6) != 0 {
+            rt.store32(row + 12, 0)
+            ok = custody_reply(s, 8, rt.load64(row), 0, 0)
+        }
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
+    let frame = rt.stack_alloc(176, 8)
+    let receiver = rt.load64(s + 96)
+    let mut i = 0
+    let mut node = 0
+    while node == 0 && i < rt.load64(s + 48) {
+        let held = node_at(s, i)
+        if rt.load64(held + 32) == op && rt.load64(held + 72) != 0 {
+            node = held
+        }
+        i = i + 1
+    }
+    let row = listener_at(s, id)
+    if node == 0 {
+        custody_reply(s, 6, op, 0, 0)
+    } else if id != 0 && row == 0 {
+        false
+    } else {
+        let transfer = attach(
+            receiver,
+            if row == 0 {
+                0
+            } else {
+                rt.load32(row + 8)
+            },
+            rt.load64(node + 72),
+        )
+        close_fd(rt.load64(node + 72))
+        rt.store64(node + 72, 0)
+        rt.store32(frame, n + 9)
+        rt.store8(frame + 4, 1)
+        rt.store64(frame + 5, transfer)
+        rt.copy(frame + 13, body, n)
+        transfer != 0
+            && send_all(rt.load32(receiver + 28), frame, n + 13)
+            && custody_reply(s, 6, op, transfer, 0)
+    }
+}
+
+// The body length each request kind allows. Attach: three words and a key.
+@private_kernel
+fn request_sized(kind: u64, n: u64) -> bool noalloc {
+    if kind == 1 || kind == 2 {
+        n != 0 && n <= 0x1000000
+    } else if kind == 4 {
+        n != 0 && n <= ingress_frame()
+    } else if kind == 5 {
+        n >= 24 && n <= 152
+    } else if kind == 6 {
+        n == 16 || n == 28
+    } else {
+        n == 0 && (kind == 3 || kind == 7 || kind == 8)
+    }
+}
+
 @private_kernel
 fn custody_request(s: u64) -> bool noalloc {
     let head = rt.stack_alloc(32, 8)
@@ -711,24 +904,21 @@ fn custody_request(s: u64) -> bool noalloc {
         let op = rt.load64(head + 8)
         let a = rt.load64(head + 16)
         let b = rt.load64(head + 24)
-        if kind == 3 && n == 0 {
-            signal_workload(s, op, a)
-        } else if n == 0
-            || n > 0x1000000
+        if !request_sized(kind, n)
             || (b & 0xffffffff) > n
             || (b >> 32) > n
-            || a > 2
-            || kind == 0
-            || kind > 4
-            || kind == 3
-            || (kind == 4 && (rt.load64(s + 96) == 0 || n > ingress_frame())) {
+            || (kind != 3 && kind != 5 && a > 2) {
             false
+        } else if kind == 3 {
+            signal_workload(s, op, a)
+        } else if n == 0 {
+            listener_request(s, kind, op)
         } else {
             let size = n + ((b & 0xffffffff) + (b >> 32) + 8) * 8
             let body = mapped(size)
             let mut ok = !bad(body)
                 && receive_all(stream, body, n)
-                && (kind == 4 || rt.load8(body + n - 1) == 0)
+                && (kind > 2 || rt.load8(body + n - 1) == 0)
             if ok {
                 ok = if kind == 1 {
                     resolve_assembly(s, op, body)
@@ -736,6 +926,10 @@ fn custody_request(s: u64) -> bool noalloc {
                     rt.store64(head, n)
                     send_all(rt.load32(rt.load64(s + 96) + 28), head, 4)
                         && send_all(rt.load32(rt.load64(s + 96) + 28), body, n)
+                } else if kind == 5 {
+                    attach_front(s, op, a, body, n)
+                } else if kind == 6 {
+                    bind_listener(s, op, body, n)
                 } else {
                     start_workload(s, op, body, n, a, b)
                 }
@@ -844,7 +1038,21 @@ fn custody_loop(s: u64) -> bool noalloc {
             rt.store64(poll + 48 + i * 8, rt.load32(node_at(s, i)) | 0x100000000)
             i = i + 1
         }
-        let rc = hirsel_core_host_poll(poll, count + 6, 0xffffffff)
+        let doors = poll + 48 + count * 8
+        i = 0
+        while i < rt.load64(s + 112) {
+            let row = rt.load64(s + 104) + i * 16
+            rt.store64(
+                doors + i * 8,
+                if rt.load32(row + 12) == 0 {
+                    0xffffffff
+                } else {
+                    rt.load32(row + 8) | 0x100000000
+                },
+            )
+            i = i + 1
+        }
+        let rc = hirsel_core_host_poll(poll, count + 6 + rt.load64(s + 112), 0xffffffff)
         if rc != 0 - 4 {
             stopped = !bad(rc) && rt.load16(poll + 6) != 0
             running = !bad(rc)
@@ -854,7 +1062,10 @@ fn custody_loop(s: u64) -> bool noalloc {
                 && rt.load16(poll + 38) == 0
             let noticed = rt.load16(poll + 46) != 0
             let asked = rt.load16(poll + 30) != 0
-            running = running && collect_exits(s, poll, count) && (!noticed || ingress_notice(s))
+            running = running
+                && collect_exits(s, poll, count)
+                && report_arrivals(s, doors)
+                && (!noticed || ingress_notice(s))
             if running && asked {
                 if stream != 0 {
                     running = custody_request(s)

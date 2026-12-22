@@ -23,6 +23,11 @@ pub type Action: send =
     | DrainStream(u64)
     // One control record for the ingress, which host-run frames and forwards.
     | OrderIngress(Bytes)
+    // Hand the ingress a child's Front with the group's listener, or none.
+    | AttachFront(u64, Option[u64], Bytes)
+    | BindListener(u64, Bytes)
+    | WatchListener(u64)
+    | CloseListener(u64)
 
 pub type Report: send =
     ImageResolved(u64, Bytes, u64)
@@ -36,6 +41,11 @@ pub type Report: send =
     | CommandWritten(u64)
     | CommandUnsent(u64)
     | IngressNoticed(Bytes)
+    // The transfer number a Front went out under. 0 when its process had gone.
+    | FrontSent(u64, u64)
+    // The port, or the error number that refused it.
+    | ListenerBound(u64, Result[u64, u64])
+    | ListenerReady(u64)
 
 type Step = Resolving | Starting | Running | Draining
 
@@ -49,7 +59,25 @@ type Run {
     finished: bool,
     answer: Option[Bytes],
     exit: Option[(launcher.Status, Option[u64])],
-    closed: bool
+    closed: bool,
+    // The Front sockets of an accepted Store whose Front host-run still holds.
+    sockets: Option[u64]
+}
+
+type Listener {
+    id: u64,
+    group: launcher.Group,
+    asked: String,
+    // The actual address, once host-run has bound it.
+    address: Option[String],
+    watched: bool
+}
+
+// The one Front of a group that accepts, by its child's process.
+type Transfer {
+    op: u64,
+    number: Option[u64],
+    withdrawn: bool
 }
 
 pub opaque type State {
@@ -58,6 +86,8 @@ pub opaque type State {
     routes_serial: u64,
     // Registered groups; true while one retires.
     groups: Map[launcher.Group, bool],
+    listeners: List[Listener],
+    fronts: Map[launcher.Group, Transfer],
     waiting: Map[launcher.Child, launcher.Launch],
     runs: Map[u64, Run],
     ops: Map[launcher.Child, u64],
@@ -72,6 +102,8 @@ pub fn initial() -> State {
         next_op: 1,
         routes_serial: 0,
         groups: map.new(),
+        listeners: list.new(),
+        fronts: map.new(),
         waiting: map.new(),
         runs: map.new(),
         ops: map.new(),
@@ -268,6 +300,7 @@ fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Ac
                     answer: None,
                     exit: None,
                     closed: true,
+                    sockets: None,
                 ),
             )
             if stopped {
@@ -335,6 +368,7 @@ fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Actio
         let _ = forget(mut l, run.child)
         supervision.record(mut l.supervisor, RefusedChild(clone(run.child)))
         tell(mut out, Refused(clone(run.child), take why))
+        watch(mut l, run.child.group, mut out)
         check_retired(mut l, run.child.group, mut out)
     }
 }
@@ -353,6 +387,8 @@ fn ended(
     supervision.record(mut l.supervisor, EndedChild(clone(child), end))
     tell(mut out, Ended(clone(child), end))
     cutover_events(mut l, Lost(clone(child)), mut out)
+    move_front(mut l, child.group, mut out)
+    watch(mut l, child.group, mut out)
     check_retired(mut l, child.group, mut out)
 }
 
@@ -676,6 +712,7 @@ fn command(
         HostDrain => {
             note_ordered_stop(mut l, c)
             let _ = supervision.suspend_front(mut l.supervisor, c)
+            move_front(mut l, c.group, mut out)
             match target {
                 Some(op) => list.push(mut out, Write(op, HostDrain)),
                 None => signal_child(mut l, c, true, mut out),
@@ -813,12 +850,24 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
         },
         StreamClosed(op, clean) => close_stream(mut l, op, clean, mut out),
         CommandWritten(op) => if let Some(take child) = child_of(l, op) {
-            let _ = turn(mut l, Open(op, Delivered(take child)))
+            for effect in turn(mut l, Open(op, Delivered(clone(child)))) {
+                if let AcceptStore(_, allowed) = effect {
+                    if let Some(take held) = take_run(mut l, op) {
+                        let mut run = take held
+                        run.sockets = allowed
+                        put_run(mut l, op, take run)
+                    }
+                }
+            }
+            move_front(mut l, child.group, mut out)
         },
         CommandUnsent(op) => if let Some(take child) = child_of(l, op) {
             refused_command(mut out, child, "the child does not read its commands")
         },
-        IngressNoticed(notice) => ingress_noticed(notice, mut out),
+        IngressNoticed(notice) => ingress_noticed(mut l, notice, mut out),
+        FrontSent(op, number) => front_sent(mut l, op, number, mut out),
+        ListenerBound(id, answer) => listener_bound(mut l, id, answer, mut out),
+        ListenerReady(id) => listener_ready(mut l, id, mut out),
     }
 }
 
@@ -829,6 +878,51 @@ pub fn reported(mut l: State, take report: Report) -> List[Action] {
     take out
 }
 
+fn listener_of(l: State, g: launcher.Group) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(l.listeners) {
+        if launcher.same_group(l.listeners[i].group, g) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn listener_numbered(l: State, id: u64) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(l.listeners) {
+        if l.listeners[i].id == id {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The socket address host-run binds: family, port and address as Linux lays
+// them out.
+fn socket_address(address: Addr) -> Bytes {
+    let mut out: Bytes = list.new()
+    match address.ip {
+        V4(..) => list.append(mut out, b"\x02\x00"),
+        V6(..) => list.append(mut out, b"\x0a\x00"),
+    }
+    list.push(mut out, int.truncate(address.port >> 8))
+    list.push(mut out, int.truncate(address.port))
+    match address.ip {
+        V4(a, b, c, d) => {
+            list.append(mut out, [a, b, c, d])
+            list.append(mut out, [0; 8])
+        },
+        V6(a, b, c, d, e, f, g, h) => {
+            list.append(mut out, [0; 4])
+            for word in [a, b, c, d, e, f, g, h] {
+                list.push(mut out, int.truncate(word >> 8))
+                list.push(mut out, int.truncate(word))
+            }
+            list.append(mut out, [0; 4])
+        },
+    }
+    take out
+}
+
 fn bind(
     mut l: State,
     take g: launcher.Group,
@@ -836,8 +930,8 @@ fn bind(
     stream: String,
     mut out: List[Action],
 ) {
-    if string.byte_len(address) != 0 || string.byte_len(stream) != 0 {
-        tell(mut out, BindFailed(take g, "this host has no workload listener"))
+    if string.byte_len(stream) != 0 {
+        tell(mut out, BindFailed(take g, "this host has no stream listener"))
         return
     }
     for (held, retiring) in l.groups {
@@ -846,8 +940,223 @@ fn bind(
             return
         }
     }
-    map.insert(mut l.groups, clone(g), false)
-    tell(mut out, Bound(take g, "", ""))
+    if let Some(i) = listener_of(l, g) {
+        if l.listeners[i].asked != address {
+            tell(mut out, BindFailed(take g, "the group already holds another address"))
+        } else if let Some(held) = clone(l.listeners[i].address) {
+            tell(mut out, Bound(take g, held, ""))
+        }
+        return
+    }
+    if string.byte_len(address) == 0 {
+        map.insert(mut l.groups, clone(g), false)
+        tell(mut out, Bound(take g, "", ""))
+        return
+    }
+    if map.contains(l.groups, g) {
+        tell(mut out, BindFailed(take g, "the group already holds another address"))
+        return
+    }
+    let parsed = match std.net.parse_addr(address) {
+        Ok(at) if std.edge_claim.bind_address(at) => at,
+        _ => {
+            tell(mut out, BindFailed(take g, "the listener needs a literal host address"))
+            return
+        },
+    }
+    let id = fresh_op(mut l)
+    list.push(mut out, BindListener(id, socket_address(parsed)))
+    list.push(
+        mut l.listeners,
+        Listener(id, group: take g, asked: string.from(address), address: None, watched: false),
+    )
+}
+
+fn listener_bound(mut l: State, id: u64, answer: Result[u64, u64], mut out: List[Action]) {
+    let Some(i) = listener_numbered(l, id) else {
+        if result.is_ok(answer) {
+            list.push(mut out, CloseListener(id))
+        }
+        return
+    }
+    let g = clone(l.listeners[i].group)
+    match answer {
+        Error(errno) => {
+            let _ = list.swap_remove(mut l.listeners, i)
+            tell(mut out, BindFailed(take g, "the address was refused (error \(errno))"))
+        },
+        Ok(port) => {
+            let Ok(asked) = std.net.parse_addr(l.listeners[i].asked) else {
+                return
+            }
+            let mut held = ""
+            match asked.ip {
+                V4(..) => std.net.push_ip(mut held, asked.ip),
+                V6(..) => {
+                    string.push(mut held, "[")
+                    std.net.push_ip(mut held, asked.ip)
+                    string.push(mut held, "]")
+                },
+            }
+            string.push(mut held, ":\(port)")
+            l.listeners[i].address = Some(clone(held))
+            map.insert(mut l.groups, clone(g), false)
+            tell(mut out, Bound(clone(g), take held, ""))
+            watch(mut l, g, mut out)
+        },
+    }
+}
+
+fn serving_alive(l: State, g: launcher.Group) -> bool {
+    for c in group_children(l, g) {
+        if let Serving(_) = c.role {
+            return true
+        }
+    }
+    false
+}
+
+// A connection to a group that serves nothing wakes it once. The next watch
+// starts when a start is refused or a serving child ends.
+fn watch(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    if map.get(l.groups, g) != Some(false) || serving_alive(l, g) {
+        return
+    }
+    if let Some(i) = listener_of(l, g) {
+        if !l.listeners[i].watched && option.is_some(l.listeners[i].address) {
+            l.listeners[i].watched = true
+            list.push(mut out, WatchListener(l.listeners[i].id))
+        }
+    }
+}
+
+fn listener_ready(mut l: State, id: u64, mut out: List[Action]) {
+    if let Some(i) = listener_numbered(l, id) {
+        l.listeners[i].watched = false
+        let g = clone(l.listeners[i].group)
+        if map.get(l.groups, g) == Some(false) && !serving_alive(l, g) {
+            tell(mut out, Arrived(take g))
+        }
+    }
+}
+
+fn drop_listener(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    if let Some(i) = listener_of(l, g) {
+        let gone = list.swap_remove(mut l.listeners, i)
+        // An unanswered bind is closed when its answer arrives.
+        if option.is_some(gone.address) {
+            list.push(mut out, CloseListener(gone.id))
+        }
+    }
+}
+
+// The selected serving child whose accepted Store awaits its Front.
+fn next_front(l: State, g: launcher.Group) -> Option[(u64, u64, u64)] {
+    let Some(generation) = supervision.selected_front(l.supervisor, g) else {
+        return None
+    }
+    let Some(op) = endpoint(l, launcher.Child(group: clone(g), role: Serving(generation))) else {
+        return None
+    }
+    match map.get(l.runs, op) {
+        Some(run) => match run.sockets {
+            Some(sockets) if sockets != 0 => Some((op, generation, sockets)),
+            _ => None,
+        },
+        None => None,
+    }
+}
+
+// One Front accepts for a group. When the selection moves, the old one is
+// withdrawn and the next goes out only after the ingress has let it go.
+fn move_front(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    if map.contains(l.fronts, g) {
+        let mut front = clone(option.unwrap(map.get(l.fronts, g)))
+        let selected = match supervision.selected_front(l.supervisor, g) {
+            Some(
+                generation,
+            ) => op_of(l, launcher.Child(group: clone(g), role: Serving(generation))),
+            None => None,
+        }
+        if selected == Some(front.op) || front.withdrawn {
+            return
+        }
+        if let Some(number) = front.number {
+            front.withdrawn = true
+            map.insert(mut l.fronts, clone(g), take front)
+            list.push(mut out, OrderIngress(ingress_order(INGRESS_WITHDRAW, number, list.new())))
+        }
+        return
+    }
+    let Some((op, generation, sockets)) = next_front(l, g) else {
+        return
+    }
+    let listener = match listener_of(l, g) {
+        Some(i) => Some(l.listeners[i].id),
+        None => None,
+    }
+    let key = if runner.place_key(string.as_bytes(g.name)) {
+        clone(g.name)
+    } else {
+        ""
+    }
+    if option.is_none(listener) && key == "" {
+        return
+    }
+    let mut record: Bytes = list.new()
+    std.codec.put_u64(mut record, generation)
+    std.codec.put_u64(mut record, sockets)
+    std.codec.put_u64(mut record, 0)
+    list.append(mut record, string.as_bytes(key))
+    if let Some(take held) = take_run(mut l, op) {
+        let mut run = take held
+        run.sockets = None
+        put_run(mut l, op, take run)
+    }
+    map.insert(mut l.fronts, clone(g), Transfer(op, number: None, withdrawn: false))
+    list.push(mut out, AttachFront(op, listener, take record))
+}
+
+fn front_sent(mut l: State, op: u64, number: u64, mut out: List[Action]) {
+    let mut found: Option[launcher.Group] = None
+    for (g, front) in l.fronts {
+        if front.op == op {
+            found = Some(clone(g))
+        }
+    }
+    let Some(take g) = found else {
+        return
+    }
+    if number == 0 {
+        let _ = map.remove(mut l.fronts, g)
+    } else {
+        map.insert(mut l.fronts, clone(g), Transfer(op, number: Some(number), withdrawn: false))
+    }
+    move_front(mut l, g, mut out)
+}
+
+// The ingress no longer accepts under this transfer. A child that lost its
+// Front while it was still selected cannot serve, so it stops.
+fn front_gone(mut l: State, number: u64, capacity: Option[(u64, u64)], mut out: List[Action]) {
+    let mut found: Option[(launcher.Group, u64, bool)] = None
+    for (g, front) in l.fronts {
+        if front.number == Some(number) {
+            found = Some((clone(g), front.op, front.withdrawn))
+        }
+    }
+    let Some((take g, op, withdrawn)) = found else {
+        return
+    }
+    let _ = map.remove(mut l.fronts, g)
+    if !withdrawn {
+        if let Some(take child) = child_of(l, op) {
+            if let Some((requested, available)) = capacity {
+                tell(mut out, Refused(clone(child), FrontCapacity(requested, available)))
+            }
+            signal_child(mut l, child, false, mut out)
+        }
+    }
+    move_front(mut l, g, mut out)
 }
 
 fn hello(mut l: State, mut out: List[Action]) {
@@ -879,6 +1188,8 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         Bind(take g, address, stream) => bind(mut l, take g, address, stream, mut out),
         Close(take g) => {
             supervision.clear_front(mut l.supervisor, g)
+            move_front(mut l, g, mut out)
+            drop_listener(mut l, g, mut out)
             let _ = map.remove(mut l.groups, g)
             for c in group_children(l, g) {
                 stop(mut l, c, mut out)
@@ -889,6 +1200,8 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             let children = group_children(l, g)
             if map.contains(l.groups, g) {
                 map.insert(mut l.groups, clone(g), true)
+                supervision.clear_front(mut l.supervisor, g)
+                move_front(mut l, g, mut out)
             }
             for c in children {
                 stop(mut l, c, mut out)
@@ -921,12 +1234,14 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         Kill(c) => signal_child(mut l, c, true, mut out),
         SuspendServing(c) => if let Serving(_) = c.role {
             let _ = supervision.suspend_front(mut l.supervisor, c)
+            move_front(mut l, c.group, mut out)
             stop(mut l, c, mut out)
         },
         Command(take c, take sent) => command(mut l, take c, take sent, mut out),
         Acknowledge(take c) => supervision.record(mut l.supervisor, Acknowledged(take c)),
         SelectServing(c, cut) => if map.get(l.groups, c.group) == Some(false) {
             let _ = supervision.select_front(mut l.supervisor, c, cut)
+            move_front(mut l, c.group, mut out)
         },
         CutoverAck(take c, a) => {
             let _ = supervision.cutover(mut l.supervisor, Ack(take c, a))
@@ -978,11 +1293,21 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
     take out
 }
 
+const INGRESS_WITHDRAW: u8 = 2
+
 const INGRESS_FOUND: u8 = 3
 
 const INGRESS_ROUTES: u8 = 4
 
+const INGRESS_REFUSED: u8 = 2
+
+const INGRESS_WITHDRAWN: u8 = 3
+
+const INGRESS_ENDED: u8 = 4
+
 const INGRESS_SOUGHT: u8 = 5
+
+const INGRESS_FRONT_CAPACITY: u8 = 6
 
 fn ingress_order(kind: u8, word: u64, rest: Bytes) -> Bytes {
     let mut order: Bytes = list.with_capacity(9 + list.len(rest))
@@ -993,12 +1318,26 @@ fn ingress_order(kind: u8, word: u64, rest: Bytes) -> Bytes {
 }
 
 // Only an ordinary seek, ticket 0, asks the Catalog for its key.
-fn ingress_noticed(notice: Bytes, mut out: List[Action]) {
+fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
     let mut at = 0u64
     let Ok(kind) = std.codec.take_u8(notice, mut at) else {
         return
     }
     let Ok(ticket) = std.codec.take_u64(notice, mut at) else {
+        return
+    }
+    if kind == INGRESS_REFUSED || kind == INGRESS_WITHDRAWN || kind == INGRESS_ENDED {
+        front_gone(mut l, ticket, None, mut out)
+        return
+    }
+    if kind == INGRESS_FRONT_CAPACITY {
+        let Ok(requested) = std.codec.take_u64(notice, mut at) else {
+            return
+        }
+        let Ok(available) = std.codec.take_u64(notice, mut at) else {
+            return
+        }
+        front_gone(mut l, ticket, Some((requested, available)), mut out)
         return
     }
     if kind != INGRESS_SOUGHT || ticket != 0 {
@@ -1101,6 +1440,16 @@ pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> O
             }
         },
         5 => Some(IngressNoticed(take body)),
+        6 => Some(FrontSent(op, a)),
+        7 => Some(ListenerBound(
+            op,
+            if b == 0 {
+                Ok(a)
+            } else {
+                Error(b)
+            },
+        )),
+        8 => Some(ListenerReady(op)),
         _ => None,
     }
 }
@@ -1463,6 +1812,26 @@ pub fn serve(
                     },
                     OrderIngress(order) => {
                         let frame = custody_frame(4, 0, 0, 0, order)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    AttachFront(op, listener, record) => {
+                        let frame = custody_frame(5, op, option.unwrap_or(listener, 0), 0, record)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    BindListener(id, address) => {
+                        let frame = custody_frame(6, id, 0, 0, address)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    WatchListener(id) => {
+                        let frame = custody_frame(7, id, 0, 0, list.new())
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    CloseListener(id) => {
+                        let frame = custody_frame(8, id, 0, 0, list.new())
                         running = running
                             && result.is_ok(net.send_all(mut custody, frame, b"", Never))
                     },
