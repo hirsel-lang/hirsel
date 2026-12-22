@@ -1521,6 +1521,8 @@ In the self-hosted toolchain only `hirsel build` uses the remote cache, for the 
 compiled members of its program, and only `cache info` reports it. `run`, `test` and `check`
 neither read nor write it, and no command there shares std sides, package images or test passes
 yet. A build sends its requests one after another, and it uploads before it exits.
+`hirsel build --no-remote-cache` skips the remote cache for one build. The disk caches, package
+fetches and registry routes stay as configured, and the build identity does not change.
 
 `signing_key` is the absolute path of an unencrypted PKCS#8 Ed25519 key in DER form.
 Verified catalogs and pack indexes are kept in `packs/depots` of the user's build

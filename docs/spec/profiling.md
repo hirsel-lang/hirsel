@@ -158,6 +158,8 @@ membership rule. Line summaries attribute self totals only.
 the build, `--release` selects a release build, and `--entry DEFINITION`
 selects the entry definition. Grants come from the package manifest rather
 than CLI flags. The executable receives only the arguments after `--`.
+The build passes `--no-remote-cache`: it reuses the disk caches but never waits
+for a [remote cache](cli.md#remote-cache) before the program starts.
 The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`,
