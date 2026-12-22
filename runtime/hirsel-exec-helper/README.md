@@ -27,8 +27,10 @@ Use static QEMU with openat2, CLONE_PIDFD, waitid, execveat and TIOCGPTPEER
 support (tested with 11.1.4). The helper requires an unprivileged user.
 The embedder starts it with stdio on /dev/null, a private Unix stream on
 descriptor 3 and default signal actions. Invalid descriptors give status 2.
-No argument or environment entry configures the helper. Child rlimits are
-inherited. The wire has no limit fields.
+No environment entry configures the helper. Child rlimits are inherited. The wire
+has no limit fields. On Darwin one optional argument gives the soft open-file limit
+that the helper sets for itself first, as 16 letters `a` to `p` for the hexadecimal
+digits, least significant first.
 
 Linux uses clone3 with CLONE_PIDFD. On ARM64 only, ENOSYS selects clone
 with the same pidfd and SIGCHLD. The helper probes confined opens,

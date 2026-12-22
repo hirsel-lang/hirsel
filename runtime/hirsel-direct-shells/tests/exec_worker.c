@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 static void send_all(int fd, const char *p, size_t n) {
@@ -22,6 +23,8 @@ int main(int argc, char **argv, char **envp) {
     assert(getcwd(cwd,sizeof cwd) && !strcmp(strrchr(cwd,'/'),"/files"));
     assert(argc == 2 && getsid(0) == getpid() && getpgrp() == getpid());
     for (int i = 3; i < 32; ++i) assert(fcntl(i, F_GETFD) == -1 && errno == EBADF);
+    struct rlimit files;
+    assert(!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur == 200);
     if (!strcmp(argv[1], "exit")) return 37;
     if (!strcmp(argv[1], "group")) {
         sigset_t set;

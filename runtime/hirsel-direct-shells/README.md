@@ -1599,8 +1599,9 @@ The base concatenates these fields without padding or terminators.
   the chosen root. Nonzero refuses the call and leaves ownership with the
   loader. All ones is `Denied`: the policy or the caller's data refuses it.
   Any other value is the errno that the runtime returns as `Other(errno)`. Zero transfers a fresh connected Unix stream to the runtime.
-* The five plan words are the stream fd, borrowed cwd fd, body pointer,
-  byte length and loader token. Both descriptors must be above 2. The
+* The first five plan words are the stream fd, borrowed cwd fd, body pointer,
+  byte length and loader token. The runtime sets the sixth before `prepare`: the soft
+  open-file limit that the helper and its children start with, plus one, or zero to inherit it. Both descriptors must be above 2. The
   body is the [helper](../hirsel-exec-helper/README.md) spawn tail starting
   with the length-prefixed 88-byte pin, then image, argv and envp. The runtime
   checks READY and supplies the request id and stream fields. Only byte
@@ -1608,7 +1609,7 @@ The base concatenates these fields without padding or terminators.
   ascending order on success.
 * The runtime calls `finish(plan)` after the handshake, including failure, to
   release the body and cwd. Only the wait token survives. After closing
-  the private stream, the runtime calls `finish` with that token and four zero
+  the private stream, the runtime calls `finish` with that token and five zero
   words to reap the helper. Each Proc owns its own session.
 
 The [dispatch probe](tests/exec.c) uses the real loader, helper and a
@@ -1616,6 +1617,14 @@ worker. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86
 The next argument selects an existing build-host helper image. Pass an
 empty string to build the helper locally. On ARM64 the following argument
 selects the emulator, as in the [dispatch command](#linux-arm64).
+
+### Open-file limit
+
+`hirsel_core_os_run` raises the soft `RLIMIT_NOFILE` to the hard limit. Darwin stops at the
+lower `kern.maxfilesperproc`, or at 10240 when that value is unknown or refused. Startup
+continues when the system refuses. The first raise keeps the soft limit the process started
+with. A Linux child and a Darwin host command restore it before exec. The Darwin Exec
+[helper](../hirsel-exec-helper/README.md) receives it as an argument.
 
 ### Host commands
 

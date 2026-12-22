@@ -57,7 +57,7 @@ extern fn hirsel_core_grow_small_bytes(ctx: u64, buf: u64, capacity: u64, charge
 struct ExecLoader {
     version: u64, prepare: fn(u64, u64, u64, u64) -> u64, finish: fn(u64)
 }
-struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64 }
+struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64, nofile: u64 }
 
 // The registry owns the descriptor (encoded as fd + 1) or served slot.
 // The high bits distinguish these handles from sockets, even across runs.

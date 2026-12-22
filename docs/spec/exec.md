@@ -435,6 +435,8 @@ The child receives exactly:
 - **session** the child leads a fresh session and its initial process group. A stream launch
   inherits no controlling terminal. Terminal signals directed at the caller's foreground
   group leave the child running. The caller can signal the launch group through its `Proc`.
+- **limits** the run's own resource limits, except that the soft open-file limit is the one
+  the run started with.
 - **signals** every catchable signal at its default disposition, whatever the run had
   ignored, and an empty signal mask.
 - **privileges** no-new-privileges, so exec gains no set-user-ID or file capability, and a
@@ -991,7 +993,7 @@ program, or discarded. The child holds no other descriptor of the run.
 
 **Process state.** The child keeps the user's `umask`. It starts with default signal actions
 and an empty signal mask. On Linux it starts with no new privileges, so a set-user-ID program
-such as `sudo` gains nothing.
+such as `sudo` gains nothing. Its soft open-file limit is the one the run started with.
 
 **Custody.** The child leads its own process group in the caller's session. `Proc` waits,
 signals and releases as in EXEC-5: a signal goes to the group, and a release kills the group

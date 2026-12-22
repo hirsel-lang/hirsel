@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -434,9 +435,15 @@ int main(void) {
         fputs("Direct Exec requires openat2. Under QEMU use the static emulator from the native toolchain.\n", stderr);
         return EXIT_FAILURE;
     }
+    // The worker expects this soft limit, although the first startup raises it here.
+    struct rlimit files;
+    assert(!getrlimit(RLIMIT_NOFILE,&files) && files.rlim_max > 200);
+    files.rlim_cur = 200;
+    assert(!setrlimit(RLIMIT_NOFILE,&files));
     unsigned n = fd_count();
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input,0,served));
+    assert(!getrlimit(RLIMIT_NOFILE,&files) && files.rlim_cur == files.rlim_max);
     Word params[] = {13,0,2,0};
     assert(hirsel_core_os_exec_ops[0] == 0x31434558454c5248UL);
     load_binding("exec.binding","exec.hdata worker");

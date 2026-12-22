@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <termios.h>
@@ -251,6 +252,30 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     environment(ctx);
     streams(ctx);
     lifetime(ctx);
+    return 0;
+}
+
+static struct rlimit files;
+
+static void few_files(void) {
+    assert(!getrlimit(RLIMIT_NOFILE, &files));
+    files.rlim_cur = 200;
+    assert(!setrlimit(RLIMIT_NOFILE, &files));
+}
+
+static uint8_t limited(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    struct rlimit now;
+    assert(!getrlimit(RLIMIT_NOFILE, &now) && now.rlim_max == files.rlim_max);
+#ifdef __linux__
+    assert(now.rlim_cur == files.rlim_max);
+#else
+    assert(now.rlim_cur >= (files.rlim_max < 10240 ? files.rlim_max : 10240));
+#endif
+    char want[64] = "200\nunlimited\n";
+    if (files.rlim_max != RLIM_INFINITY)
+        snprintf(want, sizeof want, "200\n%llu\n", (unsigned long long)files.rlim_max);
+    prints(ctx, SHELL, "ulimit -Sn; ulimit -Hn", (Options){0}, want);
     return 0;
 }
 
@@ -524,6 +549,7 @@ int main(int argc, char **argv) {
     refused(both_kinds, "not started: Exec=host has a malformed binding\n");
     refused(no_row, "not started: Exec=host has a malformed binding\n");
     refused(no_mask, NULL);
+    assert(!*startup(few_files, limited, 0));
     assert(!*startup(started, live, 0));
     terminal();
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
@@ -533,5 +559,5 @@ int main(int argc, char **argv) {
         snprintf(path, sizeof path, "%s/%s", home, left[i]);
         assert(!remove(path));
     }
-    puts("Host commands kept their launch mode, environment, streams, terminal and isolation");
+    puts("Host commands kept their launch mode, environment, streams, terminal, limits and isolation");
 }
