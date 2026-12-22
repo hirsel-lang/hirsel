@@ -7,15 +7,89 @@ type TraceTask {
     cpu: u64,
     running: u64,
     ready: u64,
-    blocked: u64,
-    unknown: u64,
+    off_cpu: u64,
+    unsplit: u64,
     allocations: u64,
     allocated: u64,
     live: u64,
     peak: u64,
     io: u64,
     stage: u64,
-    pending: u64
+    pending: u64,
+    // Suspension until an observed wake, by wait reason. A timer has no wake
+    // record, so its entry runs until dispatch. A join adds each span that
+    // ended in a dispatch before the joined task had finished.
+    waits: Inline[u64, 8],
+    dispatches: u64,
+    wakes: u64,
+    socket_calls: u64,
+    would_block: u64,
+    // Minor and major faults, voluntary and involuntary switches of the
+    // dispatching threads, then the readings when the dispatch began.
+    kernel: Inline[u64, 4],
+    kernel_base: Inline[u64, 4]
+}
+
+// The kernel's own counts for this thread. A refused call leaves every later
+// reading unavailable rather than zero.
+@private_kernel
+fn trace_kernel(p: u64, t: u64, charge: bool) noalloc {
+    let usage = rt.stack_alloc(144, 8)
+    if rt.syscall(98, 1, usage) != 0 {
+        let state = rt.borrow_mut(Trace, p)
+        state.kernel_lost = 1
+    } else {
+        let total = t + rt.offset_of(TraceTask, kernel)
+        let base = t + rt.offset_of(TraceTask, kernel_base)
+        let mut i = 0
+        while i < 4 {
+            // struct rusage holds the faults at 64 and the switches at 128.
+            let value = rt.load64(
+                usage
+                    + 8 * i
+                    + if i < 2 {
+                        64
+                    } else {
+                        112
+                    },
+            )
+            if charge {
+                rt.store64(
+                    total + 8 * i,
+                    rt.load64(total + 8 * i) + value - rt.load64(base + 8 * i),
+                )
+            }
+            rt.store64(base + 8 * i, value)
+            i = i + 1
+        }
+    }
+}
+
+// Charge the open dispatch up to now and restart it there. Dispatch wall time
+// includes OS preemption and blocking calls, so only thread CPU is running.
+@private_kernel
+fn trace_settle(p: u64, item: u64) -> u64 noalloc {
+    let t = rt.borrow_mut(TraceTask, item)
+    trace_kernel(p, item, true)
+    let cpu = host_nanos(3)
+    let ts = now()
+    let elapsed = ts - t.since
+    let used = if cpu - t.cpu > elapsed {
+        elapsed
+    } else {
+        cpu - t.cpu
+    }
+    t.running = t.running + used
+    t.off_cpu = t.off_cpu + elapsed - used
+    t.since = ts
+    t.cpu = cpu
+    ts
+}
+
+@private_kernel
+fn trace_waited(item: u64, reason: u64, elapsed: u64) noalloc {
+    let at = item + rt.offset_of(TraceTask, waits) + 8 * reason
+    rt.store64(at, rt.load64(at) + elapsed)
 }
 
 @private_kernel
@@ -92,23 +166,36 @@ fn trace_run(ctx: u64) noalloc {
         } else if t.state == 2 {
             // No observed readiness edge. Do not invent a wake timestamp
             // or charge the whole gap to a wait that may have ended early.
-            t.unknown = t.unknown + ts - t.since
+            // A join has not ended early: completion always records a wake,
+            // so without one the joiner was only dispatched to look again.
+            if t.reason == 4 || (t.reason == 3 && hirsel_core_cancel_visible(ctx) == 0u8) {
+                trace_waited(item, t.reason, ts - t.since)
+            } else {
+                t.unsplit = t.unsplit + ts - t.since
+            }
         }
         if t.state == 0 || t.state == 2 {
             let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
             trace_emit(p, ts, 3, rt.ptr(run), 3)
             t.since = ts
             t.state = 1
+            t.dispatches = t.dispatches + 1
+            trace_kernel(p, item, false)
             t.cpu = host_nanos(3)
         }
         unlock(p)
     }
 }
 
-// Dispatch wall time includes OS preemption. Charge only actual thread
-// CPU to running and preserve any unclassified residual as unknown.
+// A task that switches away with an unsignalled wait word is parked on it.
 @private_kernel
-fn trace_stop(ctx: u64, state: u64, reason: u64) -> bool noalloc {
+fn trace_parked(ctx: u64) -> bool noalloc {
+    let t = rt.load64(ctx + 232)
+    t != 0 && rt.load64(t + 184) != 0 && !predicate_ready(rt.load64(t + 184))
+}
+
+@private_kernel
+fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
     let item = trace_task(ctx)
     let mut changed = false
     if item != 0 {
@@ -116,18 +203,19 @@ fn trace_stop(ctx: u64, state: u64, reason: u64) -> bool noalloc {
         lock(p)
         let t = rt.borrow_mut(TraceTask, item)
         if t.state == 1 {
-            let cpu = host_nanos(3) - t.cpu
-            let ts = now()
-            let elapsed = ts - t.since
-            let used = if cpu > elapsed {
-                elapsed
+            let ts = trace_settle(p, item)
+            let parked = cause == 6 && trace_parked(ctx)
+            let state = if parked {
+                2
             } else {
-                cpu
+                next
             }
-            t.running = t.running + used
-            t.unknown = t.unknown + elapsed - used
+            let reason = if parked {
+                7
+            } else {
+                cause
+            }
             t.state = state
-            t.since = ts
             t.reason = reason
             let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
             trace_emit(p, ts, 4, rt.ptr(run), 3)
@@ -143,8 +231,17 @@ fn trace_stop(ctx: u64, state: u64, reason: u64) -> bool noalloc {
                 }
                 trace_counter(p, ts, t.id, 17, t.running)
                 trace_counter(p, ts, t.id, 18, t.ready)
-                trace_counter(p, ts, t.id, 19, t.blocked)
-                trace_counter(p, ts, t.id, 20, t.unknown)
+                let mut blocked = 0
+                let mut i = 1
+                while i < 8 {
+                    if i != 4 {
+                        blocked = blocked + rt.load64(item + rt.offset_of(TraceTask, waits) + 8 * i)
+                    }
+                    i = i + 1
+                }
+                let timed = rt.load64(item + rt.offset_of(TraceTask, waits) + 32)
+                trace_counter(p, ts, t.id, 19, blocked)
+                trace_counter(p, ts, t.id, 20, t.off_cpu + t.unsplit + timed)
             }
             changed = true
         }
@@ -162,7 +259,8 @@ fn trace_wake(ctx: u64, source: u64, kind: u64) noalloc {
         let t = rt.borrow_mut(TraceTask, item)
         if t.state == 2 {
             let ts = now()
-            t.blocked = t.blocked + ts - t.since
+            trace_waited(item, t.reason, ts - t.since)
+            t.wakes = t.wakes + 1
             t.since = ts
             t.state = 0
             let src = if t.reason == 5 {

@@ -1005,7 +1005,7 @@ ordinary build pays no allocation, wake, timer or wire field for them.
 
 | Record | Words |
 | --- | --- |
-| Mark | stage, edge (`point`, `begin`, `end`), entity kind, entity ID, width, bytes, outcome |
+| Mark | stage, edge (`point`, `begin`, `end`), entity kind, entity ID, width, bytes, outcome, optionally followed by the marking task's ID and 21 running totals |
 | Link | member kind and ID, container kind and ID |
 | UnitState | Unit, state, cause, pending eligible work |
 | Counter | counter, entity kind, entity ID, value |
@@ -1060,7 +1060,7 @@ requests by duration, and `tail_stage` sums the spans of the requests at or
 above the nearest-rank p99 by stage. One sync appears in the latency of
 every request it released and once in `stage_busy`.
 
-`prof stages` also returns five derived tables computed from the profile:
+`prof stages` also returns seven derived tables computed from the profile:
 
 - `linked_waits` follows membership from each request and its members to
   their containers. A wait reached through several paths appears once per
@@ -1087,8 +1087,7 @@ every request it released and once in `stage_busy`.
   measurement. The totals cover recorded rows only. Consult the loss
   ledger before comparing them. CPU samples and callsite allocation
   summaries carry no request membership. Separate totals can describe
-  the same work and must not be added together. Running totals sampled at
-  marks are left out of the counter sums here and in `counters`.
+  the same work and must not be added together.
 - [`interval_allocations`](../../core/hosts/prof_image/prof_query_joins.hirsel)
   gives the blocks and requested bytes that the marking task allocated
   between the begin and end mark of one interval. Work on other tasks never
@@ -1101,7 +1100,7 @@ every request it released and once in `stage_busy`.
   | `spawned` | counted | It also created `spawned_tasks` direct children, whose own allocations are excluded |
   | `spawn_unknown` | counted | Records lost during the interval may include a task creation |
   | `cross_task` | null | Different tasks marked the two ends |
-  | `ambiguous` | null | One thread and timestamp carried different totals |
+  | `ambiguous` | null | A total ran backwards, or the task's times exceed the interval |
   | `event_loss` | null | No totals at a mark in a capture that lost records |
   | `unavailable` | null | No totals at a mark, as from a producer that does not sample them |
   | `open`, `unopened`, `reopened` | null | The interval lacks a boundary |
@@ -1114,6 +1113,33 @@ every request it released and once in `stage_busy`.
   intervals only. `zero` counts those without an allocation, `qualified` the
   `spawned` and `spawn_unknown` ones and `withheld` every interval with null
   amounts.
+- [`interval_usage`](../../core/hosts/prof_image/prof_query_joins.hirsel)
+  splits the wall time of the same intervals by what the marking task was
+  doing, longest first, under the same `status`:
+
+  | Column | Time |
+  | --- | --- |
+  | `running_ns` | Thread CPU while the task was dispatched |
+  | `off_cpu_ns` | Dispatched without CPU: preemption, a blocking system call, a page fault or the profiler's own lock |
+  | `ready_ns` | Runnable, from creation, yield or wake until dispatch |
+  | `receive_wait_ns`, `send_wait_ns`, `join_wait_ns`, `io_wait_ns`, `predicate_wait_ns` | Suspended for that reason until the wake. A joiner may be dispatched to look again before the joined task finishes, and `join_wait_ns` covers each of those spans |
+  | `timer_wait_ns` | Suspended on a deadline until dispatch. No wake is recorded for a timer, so this includes any delay after the deadline |
+  | `unsplit_wait_ns` | Suspended for another reason without an observed wake |
+
+  The times are disjoint. `unaccounted_ns` is what they leave of
+  `duration_ns`, so zero proves the split complete. `dispatches`, `wakes`,
+  `socket_calls` and `socket_would_block` count the task's own events.
+  `minor_faults`, `major_faults`, `voluntary_switches` and
+  `involuntary_switches` come from the kernel's per-thread accounting while
+  the task was dispatched, including faults the profiler causes. They are null
+  when the kernel refused a reading. `retained_before_bytes` and
+  `retained_after_bytes` give the live bytes the task had allocated at each
+  mark, whichever task frees them, and are null after a lost retention lookup.
+- [`stage_usage`](../../core/hosts/prof_image/prof_query_joins.hirsel)
+  sums `interval_usage` by stage and entity kind before the row limit.
+  `counted` intervals enter the sums and `withheld` ones do not. A column
+  missing from any counted interval has no sum. Overlapping intervals of one
+  task each count the shared time, so the sums can exceed elapsed time.
 
 `prof stages` also computes `post_release` from existing tables without
 changing `request` or `request_stage_span`. Each closed `request` joins its
@@ -1168,6 +1194,13 @@ queued, `running` from when a worker enters it,
 `blocked` when it parks (cause `timer` with a deadline, `vacate` when its
 stack was given back, `wake` otherwise) and ends the last slice when it is
 done. The Unit ID is its pool key; a task's `unit_id` is its scheduler.
+`task_waits` in `prof units` groups task spans by state and cause.
+`ready` spans are caused by `spawn`, `wake`, `yield` or `unknown`, `waiting`
+spans by the wait reason, and `queued` spans run from a post to its claim
+under the name of the queue. `woken` counts the waits that an observed wake
+ended; any other wait ran until dispatch. `open` and `gap` spans have no
+trustworthy end and enter no time. A percentile they could move is null. The
+groups cover the whole capture before the row limit.
 `unit_state_breakdown` sums each state and cause and reports `pending_ns`,
 the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.

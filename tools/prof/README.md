@@ -183,14 +183,31 @@ with `if prof.enabled()`. Use `prof stages run.hprof --json` to inspect
 intervals and counter totals, and `prof units run.hprof --json` for unit
 states and scheduling. The `markers` test exercises three local requests,
 three cross-Unit requests, exact allocation counts for marked operations
-beside a busy task and an isolated queue with 33 pending wakes.
+beside a busy task, one operation per wait cause with its time fully split,
+and an isolated queue with 33 pending wakes. The `direct` package marks a
+socket receive to check its I/O wait and would-block counts.
 
 To count the allocations of one operation, mark its beginning and end on the
 same task with any stage and entity ID. `interval_allocations` in `prof stages`
 gives each operation's blocks and bytes, and `stage_allocations` their totals
 and distribution. The [status column](../../docs/spec/profiling.md) separates a
 true zero from an operation that could not be counted. Each begin and end mark
-takes 204 bytes of the record buffer, so 8 MiB holds about 20,000 operations.
+takes 260 bytes of the record buffer, so 8 MiB holds about 16,000 operations.
+
+The same marks answer where the operation's time went:
+
+```sh
+hirsel prof run PACKAGE --no-cpu --out run.hprof
+hirsel prof stages run.hprof --json | jq '.result.result | .interval_usage, .stage_usage'
+hirsel prof units run.hprof --json | jq .result.result.task_waits
+```
+
+`interval_usage` splits each interval into CPU, off-CPU, ready and wait time by
+reason, with its dispatches, wakes, socket calls, faults, context switches and
+retained bytes before and after. `unaccounted_ns` is zero when the split covers
+the whole interval. `stage_usage` sums the split by stage. `task_waits` gives the
+same causes for all tasks with their percentiles. An unavailable total is null,
+never zero.
 
 The Capture job's `launch.observation` supplies `HIRSEL_PROFILE` and
 `HIRSEL_PROFILE_TASKS=1`. The launcher stages the completed file as
@@ -205,8 +222,8 @@ record task creation, state, dispatch and wake edges. Kind 27 carries
 end-of-task totals. Running time uses dispatch-thread CPU, bounded by
 elapsed time. Ready time runs from creation, yield or observed wake until
 dispatch. Blocked time runs from suspension to observed wake. Unknown
-includes the residual during dispatch and waits without a readiness
-timestamp. These measurements are independent of sampled stack unwinding.
+includes the residual during dispatch, timer waits and other waits without a
+readiness timestamp. These measurements are independent of sampled stack unwinding.
 
 The `queue_turns` table pairs posts and claims by unit ID and generation.
 A `spill` post requested injection but landed on ready. Compare owner with
@@ -247,6 +264,7 @@ then the following little-endian u64 words and no payload.
 | Kind | Words | Meaning |
 | --- | --- | --- |
 | 24 | stage, edge, entity kind, ID, width, bytes, reason | Passive marker |
+| 24 | the seven words above, task, 21 running totals | Begin or end marker with the marking task's totals. All ones means unavailable |
 | 25 | member kind, ID, container kind, ID | Entity link |
 | 26 | unit, state, cause, pending | Unit state change |
 | 27 | counter, entity kind, ID, value | Producer counter, including tiered pager codes 47–54 |
@@ -259,13 +277,19 @@ then the following little-endian u64 words and no payload.
 | 27 | 13, entity kind, entity ID, delta | `runtime_counter.socket_would_block` |
 | 27 | 14–16, 3, task, bytes | Allocated, peak retained, end retained |
 | 27 | 17–20, 3, task, ns | Running, ready, blocked, unknown |
-| 27 | 55–56, 3, task, running total | Blocks and bytes the task had allocated at a stage mark. The record precedes its mark with the same thread and timestamp |
 | 8 | token, nonzero unit ID, runtime task ID, operation, site | Begin one logical `io_op` |
 | 9 | token, phase (1–5), callback ns | Add callback time |
 | 10 | token, pending ns | Add readiness wait time |
 | 11 | token, bytes transferred, tag (u8), code (u32), status (u8) | Complete `io_op` |
 | 65535 | lost, memory emitted, evicted, attempts, retired | Writer footer |
 | 65534 | worker count, 1, 0 | End, with TID 0 and sequence u64::MAX |
+
+The totals of a 29-word marker are, in order, allocations, allocated bytes,
+retained bytes, then nanoseconds running, off CPU, ready and waiting for
+receive, send, join, timer, I/O, predicate and unsplit, then dispatches,
+wakes, socket calls, would-block results, minor faults, major faults,
+voluntary switches and involuntary switches. Wait reason 7 is `predicate`, a
+task parked until a word in memory changes.
 
 Use entity kind 3 for a task or 2 for a unit. Keep the writer sequence
 stable per writer and each outstanding token unique across writers. In

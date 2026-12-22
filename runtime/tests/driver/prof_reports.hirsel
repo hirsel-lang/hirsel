@@ -412,6 +412,7 @@ fn prof_controls(h: Host, work: String, cli: String) -> Result[(), String] waits
         "build",
         "workload",
         "--frozen",
+        "--prof-markers",
         "--grant",
         "Tasks",
         "--set",
@@ -646,6 +647,18 @@ fn prof_stages(doc: std.json.Json, total: u64) -> Result[(), String] {
     let mut blocked = false
     let mut write = false
     let mut read = false
+    let usage = prof_rows(doc, "interval_usage")?
+    let mut received = false
+    for i in 0u64 .. option.unwrap(std.json.array_len(usage)) {
+        let row = option.unwrap(std.json.array_get(usage, i))
+        if std.json.as_text(option.unwrap(std.json.array_get(row, 1))) == Some("serve") {
+            received = prof_cell(row, prof_column(doc, "interval_usage", "io_wait_ns")?)? > 0
+                && prof_cell(row, prof_column(doc, "interval_usage", "socket_calls")?)? >= 2
+                && prof_cell(row, prof_column(doc, "interval_usage", "socket_would_block")?)? >= 1
+                && prof_cell(row, prof_column(doc, "interval_usage", "unaccounted_ns")?)? == 0
+        }
+    }
+    verify(received, "socket receive lacks its wait or calls")?
     for key in ["counters", "durations"] {
         let rows = prof_rows(doc, key)?
         for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
@@ -749,6 +762,7 @@ fn prof_markers(
             if kind == "stages" {
                 prof_request_stages(result)?
                 prof_marked_allocations(result)?
+                prof_marked_waits(result)?
             } else {
                 let turns = prof_rows(result, "queue_turns")?
                 let n = option.unwrap(std.json.array_len(turns))
@@ -792,6 +806,9 @@ fn prof_marked_allocations(doc: std.json.Json) -> Result[(), String] {
             continue
         }
         let id = prof_cell(row, 3)?
+        if id > 15 {
+            continue
+        }
         let status = std.json.as_text(option.unwrap(std.json.array_get(row, 8)))
         if id == 15 {
             verify(
@@ -816,6 +833,91 @@ fn prof_marked_allocations(doc: std.json.Json) -> Result[(), String] {
         seen += 1
     }
     verify(seen == 5, "missing marked operations")
+}
+
+fn prof_column(doc: std.json.Json, name: String, column: String) -> Result[u64, String] {
+    let table = std.json.object_field(doc, name) ?=> |_| "missing \(name)"
+    let columns = std.json.array_field(table, "columns") ?=> |_| "missing \(name) columns"
+    for i in 0u64 .. option.unwrap(std.json.array_len(columns)) {
+        if std.json.as_text(option.unwrap(std.json.array_get(columns, i))) == Some(view column) {
+            return Ok(i)
+        }
+    }
+    Error("missing \(name) column \(column)")
+}
+
+// The report's times are disjoint, so with none unaccounted an operation that
+// must wait on one cause shows no time under any other.
+fn prof_marked_waits(doc: std.json.Json) -> Result[(), String] {
+    let causes: List[
+        String,
+    ] = [
+        "receive_wait_ns",
+        "join_wait_ns",
+        "send_wait_ns",
+        "timer_wait_ns",
+        "io_wait_ns",
+        "predicate_wait_ns",
+        "unsplit_wait_ns",
+    ]
+    let rows = prof_rows(doc, "interval_usage")?
+    let at = prof_column(doc, "interval_usage", "status")?
+    let mut seen = 0u64
+    for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let id = prof_cell(row, prof_column(doc, "interval_usage", "entity_id")?)?
+        if std.json.as_text(option.unwrap(std.json.array_get(row, 1))) != Some("serve") || id < 21 {
+            continue
+        }
+        verify(
+            std.json.as_text(option.unwrap(std.json.array_get(row, at))) == Some("exact")
+                && prof_cell(row, prof_column(doc, "interval_usage", "unaccounted_ns")?)?
+                    == 0, "operation \(id) does not account for its time",
+        )?
+        for k in 0u64 .. list.len(causes) {
+            let ns = prof_cell(row, prof_column(doc, "interval_usage", causes[k])?)?
+            verify(
+                (ns != 0) == (k < 4 && id == 21 + k), "operation \(id) reports \(ns) \(causes[k])",
+            )?
+        }
+        // A joiner is dispatched again after each slice of the joined task, and
+        // a task that computes after each slice of its own.
+        let dispatches = prof_cell(row, prof_column(doc, "interval_usage", "dispatches")?)?
+        verify(
+            if id == 22 || id == 25 {
+                dispatches >= 1
+            } else {
+                dispatches
+                    == if id <= 24 {
+                        1
+                    } else {
+                        0
+                    }
+            }
+                && prof_cell(row, prof_column(doc, "interval_usage", "wakes")?)?
+                    == if id <= 23 {
+                        1
+                    } else {
+                        0
+                    }
+                && prof_cell(row, prof_column(doc, "interval_usage", "socket_calls")?)? == 0
+                && prof_cell(row, prof_column(doc, "interval_usage", "running_ns")?)?
+                    > 0, "operation \(id) has wrong dispatch counts",
+        )?
+        if id == 24 {
+            verify(
+                prof_cell(row, prof_column(doc, "interval_usage", "timer_wait_ns")?)? >= 20000000,
+                "short timer wait",
+            )?
+        }
+        let before = prof_cell(row, prof_column(doc, "interval_usage", "retained_before_bytes")?)?
+        let after = prof_cell(row, prof_column(doc, "interval_usage", "retained_after_bytes")?)?
+        verify(id < 25 || after - before == (id - 25) * 4128, "wrong retention in \(id)")?
+        let _ = prof_cell(row, prof_column(doc, "interval_usage", "minor_faults")?)?
+        let _ = prof_cell(row, prof_column(doc, "interval_usage", "involuntary_switches")?)?
+        seen += 1
+    }
+    verify(seen == 6, "missing marked waits")
 }
 
 fn prof_request_stages(doc: std.json.Json) -> Result[(), String] {

@@ -32,6 +32,7 @@ pub type TaskCost {
 }
 
 type RuntimeCounterTables {
+    waits: prof_export.Table[TaskWait],
     turns: prof_export.Table[QueueTurn],
     searches: prof_export.Table[SearchOutcome],
     task_costs: prof_export.Table[TaskCost],
@@ -176,13 +177,162 @@ fn scan_runtime_counters(
         }
     }
     Ok(RuntimeCounterTables(
+        waits: build_task_waits(p, turns, limit),
         turns: prof_export.capped(take turns, limit),
         searches: prof_export.Table(rows: take searches, limit: limit, total: search_total),
         task_costs: prof_export.Table(rows: take cost_rows, limit: limit, total: cost_total),
     ))
 }
 
+// Closed `ready`, `waiting` and `queued` spans by cause. `woken` counts the
+// waits that an observed wake ended; every other wait ran until dispatch.
+// `open` and `gap` spans have no trustworthy end and enter no time.
+pub type TaskWait {
+    state: String,
+    cause: String,
+    spans: u64,
+    woken: u64,
+    open: u64,
+    gap: u64,
+    total_ns: Option[u64],
+    p50_ns: Option[u64],
+    p95_ns: Option[u64],
+    p99_ns: Option[u64],
+    max_ns: Option[u64],
+}
+
+type WaitGroup {
+    row: TaskWait,
+    spans: List[u64],
+}
+
+fn wait_group(
+    mut groups: Map[(String, String), WaitGroup],
+    state: String,
+    cause: String,
+) -> WaitGroup {
+    match map.remove(mut groups, (clone(state), clone(cause))) {
+        Some(take old) => take old,
+        None => WaitGroup(
+            row: TaskWait(
+                state: clone(state),
+                cause: clone(cause),
+                spans: 0,
+                woken: 0,
+                open: 0,
+                gap: 0,
+                total_ns: None,
+                p50_ns: None,
+                p95_ns: None,
+                p99_ns: None,
+                max_ns: None,
+            ),
+            spans: list.new(),
+        ),
+    }
+}
+
+fn build_task_waits(
+    p: hprof_format.Hprof,
+    turns: List[QueueTurn],
+    limit: u64,
+) -> prof_export.Table[TaskWait] {
+    let mut groups: Map[(String, String), WaitGroup] = map.new()
+    let mut wakes: std.set.Set[(u64, u64)] = std.set.new()
+    for e in p.causal_edges {
+        let _ = std.set.insert(mut wakes, (e.dst_task_id, e.ts_ns))
+    }
+    for s in p.task_slices {
+        if s.state != "ready" && s.state != "waiting" {
+            continue
+        }
+        let cause = match s.wait_reason {
+            Some("step_slice") => clone("yield"),
+            Some(reason) => clone(reason),
+            None => if std.set.contains(wakes, (s.task_id, s.start_ns)) {
+                clone("wake")
+            } else if p.tasks[s.task_id - 1].start_ns == Some(s.start_ns) {
+                clone("spawn")
+            } else {
+                clone("unknown")
+            },
+        }
+        let mut g = wait_group(mut groups, s.state, cause)
+        match s.end_ns {
+            Some(end) if option.is_none(s.boundary) => {
+                list.push(mut g.spans, int.saturating_sub(end, s.start_ns))
+                if s.state == "waiting" && std.set.contains(wakes, (s.task_id, end)) {
+                    g.row.woken += 1
+                }
+            },
+            Some(_) => {
+                g.row.gap += 1
+            },
+            None => {
+                g.row.open += 1
+            },
+        }
+        map.insert(mut groups, (clone(s.state), take cause), take g)
+    }
+    for t in turns {
+        let cause = option.unwrap_or(clone(t.post), "unknown")
+        let mut g = wait_group(mut groups, "queued", cause)
+        match t.delay {
+            Some(ns) => list.push(mut g.spans, ns),
+            None => {
+                g.row.open += 1
+            },
+        }
+        map.insert(mut groups, ("queued", take cause), take g)
+    }
+    let mut rows: List[TaskWait] = list.new()
+    for (_, g) in groups {
+        let mut spans = clone(g.spans)
+        std.list.sort_ordered(mut spans)
+        let mut row = clone(g.row)
+        let n = list.len(spans)
+        let all = n + row.open + row.gap
+        row.spans = n
+        if n != 0 {
+            let mut total = 0u64
+            for ns in spans {
+                total += ns
+            }
+            row.total_ns = Some(total)
+            row.max_ns = Some(spans[n - 1])
+            // A censored span could still move a percentile above the closed ones.
+            row.p50_ns = if (50 * all + 99) / 100 <= n {
+                nearest_rank(spans, 50)
+            } else {
+                None
+            }
+            row.p95_ns = if (95 * all + 99) / 100 <= n {
+                nearest_rank(spans, 95)
+            } else {
+                None
+            }
+            row.p99_ns = if (99 * all + 99) / 100 <= n {
+                nearest_rank(spans, 99)
+            } else {
+                None
+            }
+        }
+        list.push(mut rows, take row)
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: TaskWait, b: TaskWait) -> Order {
+            std.order.then(
+                order.compare(b.total_ns, a.total_ns),
+                std.order.then(order.compare(a.state, b.state), order.compare(a.cause, b.cause)),
+            )
+        },
+    )
+    prof_export.capped(take rows, limit)
+}
+
 pub type UnitsResult {
+    waits: prof_export.Table[TaskWait],
     turns: prof_export.Table[QueueTurn],
     searches: prof_export.Table[SearchOutcome],
     task_costs: prof_export.Table[TaskCost],
@@ -207,6 +357,7 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         return Error("--limit must be positive")
     }
     let RuntimeCounterTables(
+        waits: waits,
         turns: turns,
         searches: searches,
         task_costs: task_costs,
@@ -385,6 +536,7 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
     )
     list.truncate(mut sums, limit)
     Ok(UnitsResult(
+        waits: waits,
         turns: take turns,
         searches: take searches,
         task_costs: take task_costs,
@@ -422,6 +574,37 @@ pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
             prof_export.write_optional_count(mut out, r.worker)
             prof_export.write_optional_count(mut out, r.claimed)
             prof_export.write_optional_count(mut out, r.delay)
+        },
+    )
+    std.json.builder_key(mut b, "task_waits")
+    prof_export.write_table(
+        mut b,
+        [
+            "state",
+            "cause",
+            "spans",
+            "woken",
+            "open",
+            "gap",
+            "total_ns",
+            "p50_ns",
+            "p95_ns",
+            "p99_ns",
+            "max_ns",
+        ],
+        u.waits,
+        scoped fn(mut out: std.json.Builder, r: TaskWait) {
+            std.json.builder_string(mut out, r.state)
+            std.json.builder_string(mut out, r.cause)
+            prof_export.write_count(mut out, r.spans)
+            prof_export.write_count(mut out, r.woken)
+            prof_export.write_count(mut out, r.open)
+            prof_export.write_count(mut out, r.gap)
+            prof_export.write_optional_count(mut out, r.total_ns)
+            prof_export.write_optional_count(mut out, r.p50_ns)
+            prof_export.write_optional_count(mut out, r.p95_ns)
+            prof_export.write_optional_count(mut out, r.p99_ns)
+            prof_export.write_optional_count(mut out, r.max_ns)
         },
     )
     std.json.builder_key(mut b, "worker_searches")
