@@ -28,6 +28,9 @@ named operations on the created Places and `publish` adds a bounded number of
 code versions. None of the three implies another. All holders of a configuration
 share its namespace and must state one limit.
 
+`configuration(key)` names a configuration that has no package. It needs a publisher, and
+its `grants` declaration is the whole ceiling of the code published into it.
+
 A configuration requires `memory`. `rooms` lists the rooms a birth may select and
 both are allowed without it. `network` and `asset_bytes` add resources. Publish a
 wildcard [HTTP site](http.md) owned by the configuration to give each birth its own
@@ -36,10 +39,10 @@ Wire surface or one immutable asset directory. A declaration alone never opens
 an ingress.
 
 Without a publisher the code is pinned and a release needs its recipe. With one,
-a manifest with explicit grants is enough. A grant ceiling alone cannot authorize
-a created Place. Use `publication(configuration, source)` to take the first
-published version from a captured Place with an exposed Runner interface. Declare
-the source with `local`. It cannot be hosted. A publication binds the source tree,
+a manifest with explicit grants is enough, or `grants` on a configuration without
+a package. A grant ceiling alone cannot authorize a created Place. Use
+`publication(configuration, source)` to take the first published version from a
+captured Place with an exposed Runner interface. Declare the source with `local`. It cannot be hosted. A publication binds the source tree,
 requested grants, immutable assets and its checked offers. A source with a
 registered Runner operation may omit `app_permissions` or return an empty list.
 Both forms expose zero operations through consent. Use `sdk_from` to generate an

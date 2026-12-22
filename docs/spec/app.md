@@ -54,7 +54,7 @@ All items in the list passed to `app.new` share one opaque declaration type `app
 
 | Library | Constructor | Result and validation |
 |---|---|---|
-| `std.app` | `app.program(key, package)`, `app.program_entry(key, package, function)`, `app.place(key, package)`, `app.place_entry(key, package, function)` | Distinct opaque reference types carrying a stable key and workspace-relative package selector (with an explicit entry function for `program_entry` / `place_entry`). No registration effect; one package may back multiple named instances. |
+| `std.app` | `app.program(key, package)`, `app.program_entry(key, package, function)`, `app.place(key, package)`, `app.place_entry(key, package, function)`, `app.configuration(key)` | Distinct opaque reference types carrying a stable key and workspace-relative package selector (with an explicit entry function for `program_entry` / `place_entry`). No registration effect; one package may back multiple named instances. `app.configuration` names a [configuration without a package](#configurations-without-a-package). |
 | `std.app` | `app.origin(key)`, `app.suffix(key)`, `app.site_region(key)` | Distinct opaque operator-binding slot references (`Origin`, `SuffixSlot`, `Region`) bound at deploy time via `--set deploy.origin.*`, `--set deploy.suffix.*`, or `--set deploy.region.*`. |
 | `std.app` | `app.entry(program)`, `app.host(place, room)`, `app.host_program(program)`, `app.local(place)`, `app.local_program(program)`, `app.job(place)` | Register a runnable entry, hosted Place in `app.Process` or `app.Packed`, hosted standalone Program, local-only Place, local-only background program, or hosted release job. A duplicate key fails even for identical code. |
 | `std.app` | `app.default(program)` | At most one declaration, naming a registered `entry`. |
@@ -109,6 +109,26 @@ Each authority is separate. `app.create` permits ensuring and listing. `app.mana
 - `app.network` reserves kernel bytes, busy polling and hardware timestamps. Positive `busy_poll_us` or enabled hardware timestamps require `app.rooms(place, [app.Process])`. The configuration's reviewed grants still determine network destinations.
 
 A configuration can itself hold `app.create` over another configuration. A chain must start at a hosted Place.
+
+#### Configurations without a package
+
+`app.configuration(key)` names a configuration whose code arrives only through `app.publish`. It has no package and no manifest. Its `app.grants` declaration is the complete ceiling for every published version.
+
+```hirsel unbuilt
+let site = app.configuration("site")
+app.new("sites", [
+    app.host(hub, app.Process),
+    app.create(hub, site, 8),
+    app.publish(hub, site, 4),
+    app.memory(site, 268435456),
+    app.grants(site, ["Clock", "Random"]),
+])
+```
+
+- A publisher and one `app.grants` declaration are required. An explicit empty list allows nothing.
+- Each grant must name a program grant. An unknown name is refused at its declaration.
+- The configuration has no SDK, and `app.place` cannot name the same key with a package.
+- The plan records the declared list as the requested and permitted grants, and as the creation ceiling without the store `Dir` that each birth binds. The configuration is resolved without package evidence. `Exec` and `Foreign` still await operator approval, with the composition file as their origin.
 
 **Hosted release limits.** The checker accepts every form above. `hirsel deploy` refuses the forms the host cannot enforce, before it submits a revision:
 
@@ -183,7 +203,7 @@ Source inspection returns the checked plan in `result`. Local offline deployment
 
 Each member has separate grant evidence.
 
-- `requested_grants` comes from the package manifest. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
+- `requested_grants` comes from the package manifest, or from `app.grants` for a configuration without a package. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
 - `permitted_grants` is the narrowed set. A configuration's ceiling also constrains its created Places. A ceiling by itself grants no authority.
 - `grant_resolution` records `["Resolved"]` or `["Pending", reason, origin]`. Only resolved members have an `effective_grants` entry. An empty entry positively records zero rights. Missing evidence and required operator approval remain pending. A recipe or final publication requires resolved rights within both applicable ceilings.
 
