@@ -81,6 +81,6 @@ writes the ledger it saw to `cases.txt` in the log directory.
 `hirsel test --sim` at N seeds from K. The VOPR workflow passes seeds that depend on its run number. Each law
 owes one fresh body per seed. A canary law that must fail at odd seeds shows that the seed reaches
 the program. Laws that need a live `Dir`, `Net` or `Random` grant have no seeded form and are
-printed as `no native seed`. To replay a red, pass its seed as K with `--seeds 1`.
+printed as `no native seed`. To replay a red, pass its seed as K with `--seeds 2` so both canary outcomes run.
 
 The laws run with `hirsel test core/tools/law_board --all`.
