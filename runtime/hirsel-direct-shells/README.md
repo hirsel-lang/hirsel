@@ -1211,7 +1211,30 @@ A `file:` grant holds `tls_serve` alone, or any of `wrap`, `mac` or `verify`,
 before `main` with exit 103.
 
 `srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
-uses as `traffic_import` does. Direct has no SRTP master-key import yet.
+uses as `traffic_import` does.
+
+## Stream redaction
+
+The global ELF function `hirsel_core_secret_redact_io` marks modes 8 to 12 of
+op 236, the calls of [TLS-5 redaction](../../docs/spec/tls.md#tls-5-secrets).
+
+| Mode | `handle` | `operand` | Result in `value` |
+|---:|---|---|---|
+| 8 redactor | Secret | 0 | Redactor |
+| 9 add | Redactor | Secret | count of held secrets |
+| 10 redact | Redactor | pointer to `chunk*, out*` | bytes appended |
+| 11 finish | Redactor | `out*` | bytes appended |
+| 12 drop | Redactor | 0 | 0 |
+
+Errors are Denied (1), Invalid (2) and Capacity (4) with requested bytes in
+`value` and available bytes in `written`. Cancellation and an exhausted step
+bound set status 1. No failure changes the redactor or `out`. Exclusive use
+of the Redactor and `out`, and a `chunk` outside `out`, are the caller's duty.
+
+Modes 8 and 9 take their steps and charge from the `redact` class, before they
+read the value. The current limit pays, and mode 12 or the run's end wipes the
+matcher and the held bytes and refunds every payer. A caller that replays a
+recording must not make these calls.
 
 ## Virtual process stops
 
