@@ -33,6 +33,33 @@ hwl_simd_mask:
 	i8x16.bitmask
 	end_function
 
+# Lane 0 of a vector that is either a float sum or bytes shuffled into a NaN,
+# whose bits no float operator produced.
+	.globl	hwl_shuffled_bits
+	.type	hwl_shuffled_bits,@function
+hwl_shuffled_bits:
+	.functype	hwl_shuffled_bits (i32) -> (i32)
+	.local	v128
+	call	bump
+	local.get	0
+	if
+	local.get	0
+	f32.convert_i32_u
+	f32x4.splat
+	local.tee	1
+	local.get	1
+	f32x4.add
+	local.set	1
+	else
+	v128.const	127, 160, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+	v128.const	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+	i8x16.shuffle	3, 2, 1, 0, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27
+	local.set	1
+	end_if
+	local.get	1
+	i32x4.extract_lane	0
+	end_function
+
 	.globl	hwl_spin
 	.type	hwl_spin,@function
 hwl_spin:

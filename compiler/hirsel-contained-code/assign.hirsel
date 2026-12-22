@@ -21,6 +21,13 @@ type Range: plain {
     next: u32,
 }
 
+// Where a value is written, and the value copied there or zero.
+type Def: plain {
+    at: u64,
+    from: u32,
+    next: u32,
+}
+
 // `other` is a value, or FIXED plus a register.
 type Hint: plain {
     other: u32,
@@ -33,9 +40,13 @@ const FIXED: u32 = 0x80000000
 type Assign {
     ranges: List[Range],
     first: List[u32],
+    defs: List[Def],
+    defined: List[u32],
     hints: List[Hint],
     hinted: List[u32],
     weights: List[u64],
+    // Per instruction, the weights of those before it, and of all at the end.
+    before: List[u64],
     // A row of points per register.
     busy: List[u64],
     width: u64,
@@ -113,8 +124,11 @@ fn occupy(mut s: Assign, reg: u64, from: u64, to: u64) noalloc {
 
 // Whether the result is written before every operand has been read.
 fn early(m: Machine, i: Ins) -> bool noalloc {
-    if i.op == CHOOSE || i.op == CANON || i.m & SETTLED != 0 {
+    if i.op == CHOOSE {
         return true
+    }
+    if i.op == CANON || i.m & SETTLED != 0 {
+        return !m.tied || i.op != CANON
     }
     if i.op < 512 {
         return (i.op >= 91 && i.op <= 102)
@@ -186,18 +200,58 @@ fn each_register(mask: u64, mut out: List[u64]) {
     }
 }
 
+fn weight_of(b: Block) -> u64 noalloc {
+    1
+        << (
+            3
+                * int.widen(
+                    if b.depth < 7 {
+                        b.depth
+                    } else {
+                        7
+                    },
+                )
+        )
+}
+
+// What it costs to hold a register from one point to another. Points in a loop
+// count as often as it is taken to run.
+fn span(s: Assign, from: u64, to: u64) -> u64 noalloc {
+    reach(s, to) - reach(s, from)
+}
+
+fn reach(s: Assign, at: u64) -> u64 noalloc {
+    let n = at / 4
+    let sum = s.before[n]
+    if at % 4 == 0 {
+        return 4 * sum
+    }
+    4 * sum + at % 4 * (s.before[n + 1] - sum)
+}
+
 fn measure(c: Code, m: Machine, l: Live) -> Assign {
     let n = list.len(c.tys)
     let mut s = Assign(
         ranges: list.new(),
         first: list.filled(n, 0u32),
+        defs: list.new(),
+        defined: list.filled(n, 0u32),
         hints: list.new(),
         hinted: list.filled(n, 0u32),
         weights: list.filled(n, 0u64),
+        before: list.new(),
         busy: list.new(),
         width: (4 * list.len(c.code) + 63) / 64,
     )
     list.fill(mut s.busy, 64 * s.width, 0)
+    let mut sum = 0u64
+    for b in c.blocks {
+        for _ in b.from .. b.to {
+            list.push(mut s.before, sum)
+            sum += weight_of(b)
+        }
+    }
+    list.push(mut s.before, sum)
     let mut volatile = 0u64
     for r in m.ints {
         volatile = volatile | (1 << int.widen(r))
@@ -215,17 +269,7 @@ fn measure(c: Code, m: Machine, l: Live) -> Assign {
     for r in 0u64 .. blocks {
         let b = blocks - 1 - r
         let block = c.blocks[b]
-        let weight = 1u64
-            << (
-                3
-                    * int.widen(
-                        if block.depth < 7 {
-                            block.depth
-                        } else {
-                            7
-                        },
-                    )
-            )
+        let weight = weight_of(block)
         row_values(l, l.out, b, mut some)
         for v in some {
             open[int.widen(v)] = 4 * block.to
@@ -250,13 +294,26 @@ fn measure(c: Code, m: Machine, l: Live) -> Assign {
                     add_range(mut s, v, from, 4 * at + 3)
                 }
                 open[k] = 0
+                let source = if i.op == MOVE {
+                    i.a
+                } else {
+                    0
+                }
+                list.push(mut s.defs, Def(at: from, from: source, next: s.defined[k]))
+                s.defined[k] = narrow(list.len(s.defs))
                 s.weights[k] += weight
             }
             reads(c, i, mut some)
+            let late = spared(c, m, i)
             for v in some {
                 let k: u64 = int.widen(v)
                 if open[k] == 0 {
-                    open[k] = 4 * at + 1
+                    open[k] = 4 * at
+                        + if v == late {
+                            3
+                        } else {
+                            1
+                        }
                 }
                 s.weights[k] += weight
             }
@@ -282,6 +339,15 @@ fn measure(c: Code, m: Machine, l: Live) -> Assign {
         }
     }
     s
+}
+
+// An operand to keep out of the result's register, where the first operand goes
+// before the second is read.
+fn spared(c: Code, m: Machine, i: Ins) -> u32 noalloc {
+    if !m.tied || !overwriting(i.op) || i.d == 0 || i.a == i.b || i.d == i.b || commutes(i.op) {
+        return 0
+    }
+    i.b
 }
 
 // Registers that would save a move.
@@ -314,6 +380,218 @@ fn wish(c: Code, m: Machine, i: Ins, weight: u64, mut s: Assign) {
     }
 }
 
+// Whether x86-64 computes the result over the first operand.
+fn overwriting(op: u16) -> bool noalloc {
+    (op >= 106 && op <= 138 && !divides(op) && op != 121 && op != 122 && op != 123)
+        || (op >= 146 && op <= 149)
+        || (op >= 160 && op <= 163)
+        || (op >= 512 && op < 1023 && simple_lanes(int.widen(op - 512)))
+}
+
+type Pair: plain {
+    weight: u64,
+    d: u32,
+    a: u32,
+}
+
+// Values that a register can serve in turn, joined two and two because copies
+// or tied results lead from one to the other. Every value has a class of its
+// own, by its number.
+type Class: plain {
+    // The class this one was joined into, and those it was joined from.
+    into: u32,
+    left: u32,
+    right: u32,
+    // The ranges and the definitions of all its members.
+    first: u32,
+    defined: u32,
+    size: u32,
+    // Whether no register can serve all of it any more. Then this holds for
+    // whatever it was joined into.
+    dead: bool,
+}
+
+// Ranges and definitions in a class at most, so that joining takes linear time.
+const CLASS_SIZE: u32 = 256
+
+// Whether no member of `x` is written while a member of `y` holds something
+// else. Two values that are alive together then hold the same.
+fn harmless(s: Assign, mut up: List[u32], x: Class, y: Class, at: u32) -> bool noalloc {
+    let mut n = x.defined
+    let mut r = y.first
+    while n != 0 {
+        let d = s.defs[int.widen(n) - 1]
+        while r != 0 && s.ranges[int.widen(r) - 1].to <= d.at {
+            r = s.ranges[int.widen(r) - 1].next
+        }
+        if r == 0 {
+            return true
+        }
+        if s.ranges[int.widen(r) - 1].from <= d.at && (d.from == 0 || root(mut up, d.from) != at) {
+            return false
+        }
+        n = d.next
+    }
+    true
+}
+
+fn merged(mut s: Assign, x: u32, y: u32) -> u32 {
+    let mut x = x
+    let mut y = y
+    let mut all: List[Range] = list.new()
+    while x != 0 || y != 0 {
+        let first = y == 0
+            || (x != 0 && s.ranges[int.widen(x) - 1].from < s.ranges[int.widen(y) - 1].from)
+        let r = s.ranges[
+            int.widen(
+                if first {
+                    x
+                } else {
+                    y
+                },
+            ) -
+                1
+        ]
+        if first {
+            x = r.next
+        } else {
+            y = r.next
+        }
+        let n = list.len(all)
+        if n == 0 || all[n - 1].to < r.from {
+            list.push(mut all, r)
+        } else if all[n - 1].to < r.to {
+            all[n - 1].to = r.to
+        }
+    }
+    let mut next = 0u32
+    while let Some(r) = list.pop(mut all) {
+        list.push(mut s.ranges, Range(from: r.from, to: r.to, next: next))
+        next = narrow(list.len(s.ranges))
+    }
+    next
+}
+
+// Joins two lists of definitions in the order of their points.
+fn threaded(mut s: Assign, x: u32, y: u32) -> u32 noalloc {
+    let mut x = x
+    let mut y = y
+    let mut head = 0u32
+    let mut last = 0u32
+    while x != 0 || y != 0 {
+        let first = y == 0 || (x != 0 && s.defs[int.widen(x) - 1].at < s.defs[int.widen(y) - 1].at)
+        let n = if first {
+            x
+        } else {
+            y
+        }
+        if first {
+            x = s.defs[int.widen(x) - 1].next
+        } else {
+            y = s.defs[int.widen(y) - 1].next
+        }
+        if last == 0 {
+            head = n
+        } else {
+            s.defs[int.widen(last) - 1].next = n
+        }
+        last = n
+    }
+    head
+}
+
+fn classes(c: Code, m: Machine, mut s: Assign) -> List[Class] {
+    let mut all: List[Class] = list.new()
+    let mut up: List[u32] = list.new()
+    for v in 0u64 .. list.len(c.tys) {
+        let mut size = 0u32
+        let mut r = s.first[v]
+        while r != 0 {
+            size += 1
+            r = s.ranges[int.widen(r) - 1].next
+        }
+        let mut d = s.defined[v]
+        while d != 0 {
+            size += 1
+            d = s.defs[int.widen(d) - 1].next
+        }
+        list.push(
+            mut all,
+            Class(
+                into: 0,
+                left: 0,
+                right: 0,
+                first: s.first[v],
+                defined: s.defined[v],
+                size: size,
+                dead: false,
+            ),
+        )
+        list.push(mut up, narrow(v))
+    }
+    let mut pairs: List[Pair] = list.new()
+    for b in c.blocks {
+        let weight = 2 * weight_of(b)
+        for at in b.from .. b.to {
+            let i = c.code[at]
+            if i.d == 0 {
+                continue
+            }
+            if i.op == MOVE {
+                list.push(mut pairs, Pair(weight: weight + 1, d: i.d, a: i.a))
+            } else if m.tied && (overwriting(i.op) || i.op == CANON) {
+                list.push(mut pairs, Pair(weight: weight, d: i.d, a: i.a))
+                if commutes(i.op) {
+                    list.push(mut pairs, Pair(weight: weight, d: i.d, a: i.b))
+                }
+            }
+        }
+    }
+    list.sort(
+        mut pairs,
+        fn(x: Pair, y: Pair) -> Order {
+            order.compare(y.weight, x.weight)
+        },
+    )
+    for p in pairs {
+        if p.a == 0
+            || is_constant(c, p.a)
+            || floats(c.tys[int.widen(p.d)]) != floats(c.tys[int.widen(p.a)]) {
+            continue
+        }
+        let d = root(mut up, p.d)
+        let a = root(mut up, p.a)
+        let x = all[int.widen(d)]
+        let y = all[int.widen(a)]
+        if d == a
+            || x.size + y.size > CLASS_SIZE
+            || !harmless(s, mut up, x, y, a)
+            || !harmless(s, mut up, y, x, d) {
+            continue
+        }
+        let both = narrow(list.len(all))
+        let first = merged(mut s, x.first, y.first)
+        list.push(
+            mut all,
+            Class(
+                into: 0,
+                left: a,
+                right: d,
+                first: first,
+                defined: threaded(mut s, x.defined, y.defined),
+                size: x.size + y.size,
+                dead: false,
+            ),
+        )
+        list.push(mut up, both)
+        for part in [a, d] {
+            all[int.widen(part)].into = both
+            up[int.widen(part)] = both
+        }
+    }
+    take all
+}
+
 type Turn: plain {
     v: u32,
     rank: u64,
@@ -329,7 +607,7 @@ fn assign(c: Code, m: Machine, l: Live) -> Placed {
         let mut r = s.first[v]
         while r != 0 {
             let x = s.ranges[int.widen(r) - 1]
-            len += x.to - x.from
+            len += span(s, x.from, x.to)
             r = x.next
         }
         if len != 0 {
@@ -346,11 +624,63 @@ fn assign(c: Code, m: Machine, l: Live) -> Placed {
             }
         },
     )
+    let mut all = classes(c, m, mut s)
     let mut scores = list.filled(64, 0u64)
+    let mut path: List[u32] = list.new()
+    let mut some: List[u32] = list.new()
     for t in turns {
-        let v: u64 = int.widen(t.v)
-        list.fill_slice(mut scores, 0, 64, 0)
-        let mut h = s.hinted[v]
+        if p.at[int.widen(t.v)] != 0 {
+            continue
+        }
+        // The largest class that a register is free for.
+        let mut k = t.v
+        while k != 0 && !all[int.widen(k)].dead {
+            list.push(mut path, k)
+            k = all[int.widen(k)].into
+        }
+        while let Some(k) = list.pop(mut path) {
+            let x = all[int.widen(k)]
+            all[int.widen(k)].dead = true
+            members(all, k, mut some)
+            if seat(c, m, mut s, mut p, mut scores, some, x.first) {
+                list.clear(mut path)
+            }
+        }
+    }
+    p
+}
+
+fn members(all: List[Class], k: u32, mut out: List[u32]) {
+    list.clear(mut out)
+    list.push(mut out, k)
+    let mut n = 0u64
+    while n < list.len(out) {
+        let x = all[int.widen(out[n])]
+        if x.left == 0 {
+            n += 1
+        } else {
+            out[n] = x.left
+            list.push(mut out, x.right)
+        }
+    }
+}
+
+// Gives all of `some`, whose ranges start at `first`, the best register that is
+// free for them.
+fn seat(
+    c: Code,
+    m: Machine,
+    mut s: Assign,
+    mut p: Placed,
+    mut scores: List[u64],
+    some: List[u32],
+    first: u32,
+) -> bool {
+    list.fill_slice(mut scores, 0, 64, 0)
+    let mut weight = 0u64
+    for v in some {
+        weight += s.weights[int.widen(v)]
+        let mut h = s.hinted[int.widen(v)]
         while h != 0 {
             let x = s.hints[int.widen(h) - 1]
             if x.other & FIXED != 0 {
@@ -363,38 +693,40 @@ fn assign(c: Code, m: Machine, l: Live) -> Placed {
             }
             h = x.next
         }
-        let tries = if floats(c.tys[v]) {
-            view m.vecs
-        } else {
-            view m.ints
-        }
-        let mut best = 0u64
-        for reg in tries {
-            let r: u64 = int.widen(reg)
-            if best != 0 && scores[r] <= scores[best - 1] {
-                continue
-            }
-            // Saving a register costs as much as a store and a load.
-            if m.saved & ~p.used & (1 << r) != 0 && (best != 0 || s.weights[v] <= 2) {
-                continue
-            }
-            if !conflicts(s, r, s.first[v]) {
-                best = r + 1
-            }
-        }
-        if best == 0 {
+    }
+    let tries = if floats(c.tys[int.widen(some[0])]) {
+        view m.vecs
+    } else {
+        view m.ints
+    }
+    let mut best = 0u64
+    for reg in tries {
+        let r: u64 = int.widen(reg)
+        if best != 0 && scores[r] <= scores[best - 1] {
             continue
         }
-        p.at[v] = int.narrow(best)
-        p.used = p.used | (1 << (best - 1))
-        let mut r = s.first[v]
-        while r != 0 {
-            let x = s.ranges[int.widen(r) - 1]
-            occupy(mut s, best - 1, x.from, x.to)
-            r = x.next
+        // Saving a register costs as much as a store and a load.
+        if m.saved & ~p.used & (1 << r) != 0 && (best != 0 || weight <= 2) {
+            continue
+        }
+        if !conflicts(s, r, first) {
+            best = r + 1
         }
     }
-    p
+    if best == 0 {
+        return false
+    }
+    for v in some {
+        p.at[int.widen(v)] = int.narrow(best)
+    }
+    p.used = p.used | (1 << (best - 1))
+    let mut r = first
+    while r != 0 {
+        let x = s.ranges[int.widen(r) - 1]
+        occupy(mut s, best - 1, x.from, x.to)
+        r = x.next
+    }
+    true
 }
 
 fn conflicts(s: Assign, reg: u64, first: u32) -> bool noalloc {
