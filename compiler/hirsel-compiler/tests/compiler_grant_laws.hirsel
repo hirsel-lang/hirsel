@@ -1273,12 +1273,12 @@ fn program_process_grants_bind_in_entry_order_and_stay_out_of_tests() {
 @test
 fn direct_test_net_preserves_resolver_tls_and_unix_scopes() {
     let digest = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-    let rules = "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535)), Net(Resolve(\"localhost\")), Net(Tls(\"localhost 1-65535 System\")), Net(Tls(\"origin.test 443-443 Roots=sha256:\(digest)\")), Net(TlsClient(\"client.test 1-65535 Roots=sha256:\(digest)\")), Net(UnixRoot(label: \"dev\", path: \".\")), Net(UnixListen(label: \"dev\", path: \"fleet-dev.sock\"))"
+    let rules = "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535)), Net(Connect(cidr: \"0.0.0.0/0\", first_port: 443, last_port: 443, public_only: Some(true))), Net(Resolve(\"localhost\")), Net(Tls(\"localhost 1-65535 System\")), Net(Tls(\"origin.test 443-443 Roots=sha256:\(digest)\")), Net(TlsClient(\"client.test 1-65535 Roots=sha256:\(digest)\")), Net(UnixRoot(label: \"dev\", path: \".\")), Net(UnixListen(label: \"dev\", path: \"fleet-dev.sock\"))"
     let laws = "@test\nfn live(n: Net) {}\n"
     let raw = cbp_fixture_ws_capture(rules, "", laws)
     let Ok(input) = check.member_test_input(raw, "app", b"") else { fail("test grants") }
     let net = check.test_network(input, "local/app@1/laws/live")
-    assert(net == "Connect 127.0.0.1/32 1-65535;Resolve localhost;Tls localhost 1-65535 System;Tls origin.test 443-443 Roots=sha256:\(digest);TlsClient client.test 1-65535 Roots=sha256:\(digest);UnixRoot dev .;UnixListen dev fleet-dev.sock")
+    assert(net == "Connect 127.0.0.1/32 1-65535;Connect 0.0.0.0/0 443-443 public;Resolve localhost;Tls localhost 1-65535 System;Tls origin.test 443-443 Roots=sha256:\(digest);TlsClient client.test 1-65535 Roots=sha256:\(digest);UnixRoot dev .;UnixListen dev fleet-dev.sock")
     assert(option.is_some(native.grant("Net=\(net)")))
     assert(cbp_check_test_member(raw, []) == Ok(()))
 }
@@ -1299,6 +1299,12 @@ fn direct_test_net_refuses_rule_injection_and_lossy_unix_fields() {
         let why = if string.starts_with(rule, "Unix") { "invalid Unix Net rule" } else { "invalid Net rule" }
         assert(input.launch_error == Some("tests.grants: \(why)"))
         assert(string.is_empty(check.test_network(input, "local/app@1/laws/live")))
+    }
+    // Only an outbound connect has a public reach.
+    for kind in ["Listen", "UdpBind", "UdpSend"] {
+        let rule = "Net(\(kind)(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 2, public_only: Some(true)))"
+        let raw = cbp_fixture_ws_capture(rule, "", "@test\nfn live(n: Net) {}\n")
+        assert(result.is_err(check.member_test_input(raw, "app", b"")))
     }
 }
 
@@ -1549,8 +1555,8 @@ fn cg_launch_name(hooks: String, main: String) -> Bytes {
 @test
 fn an_unlinkable_program_names_its_launch_by_its_sources() {
     let hooks = cg_hooks("u64", " noalloc", "")
-    // The closed list refuses unique.new, so this entry has no code revision.
-    let main = "pub fn main(n: Net, tasks: Tasks) -> Result[(), Exit] waits { let _ = stream(1, 2); let _ = unique.new(); Ok(()) }\n"
+    // The closed list refuses a closure in a finalizer, so this entry has no code revision.
+    let main = "resource type R { n: u64 } drop(r) { let f = fn(x: u64) -> u64 { x }; let _ = f(r.n) }\npub fn main(n: Net, tasks: Tasks) -> Result[(), Exit] waits { let _ = stream(1, 2); let _ = R(n: 1); Ok(()) }\n"
     let named = cg_launch_name(hooks, main)
     assert(cg_launch_name(hooks, main) == named)
     assert(cg_launch_name(hooks, "\(main)fn more() -> u64 { 7 }\n") != named)
@@ -1601,8 +1607,8 @@ fn direct_runner_launch_binds_metadata_output_and_stripped_args() -> Result[(), 
     // A scoped test reaches the hooks as the program does, so it starts the same way.
     let laws =
         "@test\nfn live(n: Net, tasks: Tasks) -> Result[(), ()] waits { let _ = runner.read(5, 9); Ok(()) }\n"
-    // The closed list refuses unique.new, so this test has no code revision.
-    let unlinkable = swap(laws, "Ok(()) }", "let _ = unique.new(); Ok(()) }")
+    // The closed list refuses a closure in a finalizer, so this test has no code revision.
+    let unlinkable = "resource type R { n: u64 } drop(r) { let f = fn(x: u64) -> u64 { x }; let _ = f(r.n) }\n\(swap(laws, "Ok(()) }", "let _ = R(n: 1); Ok(()) }"))"
     for (
         file,
         hooks,
@@ -1662,7 +1668,7 @@ fn direct_runner_launch_binds_metadata_output_and_stripped_args() -> Result[(), 
             }
             let at = list.word_le::[u64](pool, 216)
             let linked = release.revision(m, c, entry)
-            assert(result.is_ok(linked) == !string.contains(tests, "unique.new"))
+            assert(result.is_ok(linked) == !string.contains(tests, "drop(r)"))
             if let Ok(revision) = linked {
                 assert(at >= check.STATIC)
                 assert(list.slice(pool, at - check.STATIC, at - check.STATIC + 32) == revision)
@@ -1700,6 +1706,8 @@ fn direct_runner_launch_binds_metadata_output_and_stripped_args() -> Result[(), 
             ) = standalone.read_shell(target, st_make_shell(target, 65536, true)) else {
                 return Error(())
             }
+            // The unlinkable test cleans a resource.
+            shell.resource_io = true
             assert(
                 standalone.check_host_operations(shell, link, false)
                     == Error(standalone.CompileFailed(
