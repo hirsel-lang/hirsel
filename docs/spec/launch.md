@@ -616,8 +616,8 @@ the approved binding to its own handle for the named pool. A missing binding, an
 unknown pool or an executor without access to that pool refuses launch before entry.
 The manifest displays the binding as `Loader=pool`.
 
-A native launch designates its own Hirsel compiler executable for a live
-`Compiler` parameter with a Compiler grant. A Loader binding alone supplies
+A native launch supervises confined workers of its own Hirsel compiler executable for a
+live `Compiler` parameter with a Compiler grant ("Launcher services"). A Loader binding alone supplies
 only the pool. Dev, launcher, run and test derive this choice from the built entry.
 
 So exchanging the paths given to two `Dir` parameters changes R. The
@@ -5242,7 +5242,7 @@ executable these services:
 | Service | Carried by | Needed by |
 |---|---|---|
 | resolver | descriptor 4 and `HIRSEL_RESOLVER_INSTANCE` (32 hexadecimal digits) | a `Net` parameter whose grant has a `Resolve` rule; a `Cred` parameter whose STS endpoint is a DNS name |
-| compiler worker | `HIRSEL_LAUNCH_COMPILER` (an absolute path) | a `Compiler` parameter |
+| compiler worker | `HIRSEL_COMPILER` (the decimal number of an inherited descriptor, a connected Unix stream to the launcher's worker supervisor) | a `Compiler` parameter |
 | places | `HIRSEL_PLACES` (`FD:GENERATION`: the decimal number of an inherited descriptor, a connected Unix stream to the platform host, and the nonzero namespace generation its grants are bound to; `FD` alone serves links only) | `Places`, `places.Seed` or `places.Ref[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |
 | staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hdata](hdata.md#deployment-declarations)) |
@@ -5273,11 +5273,21 @@ not started: the launcher's SERVICE is malformed: DETAIL; start it with `hirsel 
 
 `DETAIL` is one of: `HIRSEL_RESOLVER_INSTANCE is not 32 hexadecimal digits`, `descriptor 4
 is not open`, `descriptor 4 is not a Unix stream socket`, `HIRSEL_RESOLVER_INSTANCE is
-set, but this program has no grant that uses it`, `HIRSEL_LAUNCH_COMPILER is not an
-absolute path`, `HIRSEL_PLACES is not a descriptor number`, `the places descriptor is not
+set, but this program has no grant that uses it`, `HIRSEL_COMPILER is not a descriptor
+number`, `the compiler descriptor is not open`, `the compiler descriptor is not a Unix
+stream socket`, `HIRSEL_COMPILER is set, but this program has no grant that uses it`,
+`HIRSEL_PLACES is not a descriptor number`, `the places descriptor is not
 open`, `the places descriptor is not a Unix stream socket`, or `HIRSEL_PLACES is set, but
 this program has no grant that uses it`. No lookup, compiler call or `places` operation
 ever runs without its service.
+
+**The compiler worker service.** The program never starts or names a compiler. Each call
+gives the launcher's supervisor one end of a private stream. The supervisor checks the
+request's length, queues it under the grant's `workers` and `queue`, and runs one worker of
+the designated compiler for it, confined as [registry](registry.md#2-compiler-admission)
+section 2 requires. It enforces the CPU, memory, wall, output and diagnostic limits and
+answers for a worker that breaks one, crashes or replies outside its protocol. A program
+that ends a call or exits stops its workers.
 
 **The `places` service.** The launcher gives each execution that needs the service its own
 stream, at descriptor 8 of a Process child or with the packed execution's start to its pack

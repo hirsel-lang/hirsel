@@ -498,8 +498,9 @@ pointers. TLS keys are borrowed Secret designations.
 | 250 | 5 | places.delegate | generation, birth*, rights, validity_ms, credits, request*, timeout_ms, output* | call status | 0 |
 | 250 | 6 | places.withdraw | grant, timeout_ms | call status | 0 |
 | 251 | 0 | packet.seal_into | seq, src*, from, dst*, aad_at, extra* | bytes appended or requested bytes | available bytes on Capacity |
+| 252 | 1 to 4 | compiler_open | 0 | call Socket | producer Socket in mode 3, otherwise 0 |
 
-See [Place references](#place-references) and [Places management](#places-management).
+See [Place references](#place-references), [Places management](#places-management) and [Compiler calls](#compiler-calls).
 
 The global ELF function `hirsel_core_net_listen_with_io` marks op 245.
 Pass the Net in `handle` and an 8-byte-aligned pointer to ten writable
@@ -1519,6 +1520,42 @@ startup with status 103. Direct removes the variable before guest code runs.
 An ordinal with its high bit set is refused at startup. Narrowing performs
 no stream I/O. All three modes reuse the
 existing host I/O slot.
+
+### Compiler calls
+
+A kind 15 launch parameter needs the launcher's connected Unix stream in
+`HIRSEL_COMPILER`, a decimal descriptor above 2. Direct takes the variable and
+the descriptor before guest code runs. A missing, malformed or unused stream
+refuses startup with status 103 and the lines of
+[Launcher services](../../docs/spec/launch.md#launcher-services). The grant is
+handle 16.
+
+`hirsel_core_host_io(ctx, 252, 16, 0, operation, site)` opens one call. It makes
+a Unix stream pair and sends the operation as one byte on the bound stream,
+with the supervisor's end as an `SCM_RIGHTS` descriptor. Operation 3 makes a
+second pair and sends `[call, producer]`. The program's ends return as Sockets.
+Another handle, a nonzero operand or an unknown operation returns error 1 and
+sends nothing. Other failures use the Net error encoding, with a gone
+supervisor reported as Reset. The op waits only while the bound stream is full.
+
+| Operation | Call | Request on the call Socket |
+|---|---|---|
+| 1 | limits | empty |
+| 2 | check | the check request |
+| 3 | library input | the library manifest |
+| 4 | archive | u64 reply limit, u64 request length, request, archive |
+
+A request is a u64 length and its bytes. The reply is a tag byte, a u64 length
+and its bytes, then end of stream. Every integer is little endian. The limits
+reply is tag 0 and the thirteen u64 words of `compiler.Limits`. Closing the call
+Socket stops the call.
+
+On the producer Socket the supervisor sends a credit, the byte 1, once the
+manifest is admitted. The program then sends u32 lengths, each from 1 to 65536
+and followed by that many bytes, with 0 at the end of an extent. Each of those
+frames earns another credit. `0xffffffff` ends the input and earns none. A
+refused call closes this Socket.
+The [supervisor](../hirsel-serving-linux/compiler_service.hirsel) serves the other ends.
 
 ## Contained modules
 
