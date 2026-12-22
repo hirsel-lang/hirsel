@@ -166,7 +166,8 @@ pub fn publish(
     desired: object.Id,
 ) -> Result[Publication, String] waits {
     if !valid_ref(name)
-        || !string.starts_with(name, "refs/proposals/") && !string.starts_with(name, "refs/hirsel/") {
+        || !string.starts_with(name, "refs/proposals/")
+            && !string.starts_with(name, "refs/hirsel/") {
         return Error("invalid proposal reference")
     }
     if let Some(old) = view expected && object.format(old) != repo.format {
@@ -598,6 +599,7 @@ pub fn commit_index(
     message: String,
     allow_empty: bool,
     allow_empty_message: bool,
+    tracked: bool,
 ) -> Result[CommitOutcome, String] waits {
     if string.contains(message, "\0") {
         return Error("a NUL byte in commit log message not allowed.")
@@ -615,7 +617,20 @@ pub fn commit_index(
             mut repo: Repository,
             mut index: Option[HostFile],
         ) -> Result[CommitOutcome, String] waits {
-            lock_commit(mut repo, input)
+            check_commit_hooks(repo)?
+            let update = if tracked {
+                let _ = worktree_branch(mut repo)?
+                prepare_paths(mut repo, worktree, [], None, false, true)?
+            } else {
+                None
+            }
+            let outcome = lock_commit(mut repo, input, update)?
+            if let Committed(_) = outcome && update != None {
+                let file = option.unwrap(replace(mut index, None))
+                finish_index(repo, take file, Ok(take update))
+                    ?=> |why| "commit published but index update failed: \(why)"
+            }
+            Ok(take outcome)
         },
     )
 }
@@ -652,9 +667,13 @@ fn with_worktree[T](
     take outcome
 }
 
-fn lock_commit(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
+fn lock_commit(
+    mut repo: Repository,
+    input: CommitInput,
+    update: Option[Bytes],
+) -> Result[CommitOutcome, String] waits {
     let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
-    let outcome = commit_branch(mut repo, input)
+    let outcome = commit_branch(mut repo, input, update)
     let closed = host.close(take head_lock)
     host.remove(repo.head, "HEAD.lock") ?=> |_| "cannot release Git HEAD lock"
     closed ?=> |_| "cannot close Git HEAD lock"
@@ -707,8 +726,7 @@ fn check_branch_state(repo: Repository, merging: bool, rebasing: bool) -> Result
     Ok(())
 }
 
-fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
-    let name = worktree_branch(mut repo)?
+fn check_commit_hooks(repo: Repository) -> Result[(), String] waits {
     for path in [
         "hooks/pre-commit",
         "hooks/prepare-commit-msg",
@@ -719,12 +737,21 @@ fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutco
             return Error("cannot commit with \(path)")
         }
     }
+    Ok(())
+}
+
+fn commit_branch(
+    mut repo: Repository,
+    input: CommitInput,
+    update: Option[Bytes],
+) -> Result[CommitOutcome, String] waits {
+    let name = worktree_branch(mut repo)?
     let mut packed = Some(packed_for_edit(repo, name)?)
     let parent = write_parent(repo.common, name, mut repo.write_dirs)?
     let leaf = std.path.name(name)
     let adjacent = "\(leaf).lock"
     let mut lock = host.open(parent, adjacent, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
-    let outcome = stage_commit(mut repo, name, input, mut packed, mut lock)
+    let outcome = stage_commit(mut repo, name, input, update, mut packed, mut lock)
     let staged: Result[Publication, String] = match view outcome {
         Ok(Committed(_)) => Ok(Applied),
         _ => Ok(Already),
@@ -737,6 +764,7 @@ fn stage_commit(
     mut repo: Repository,
     name: String,
     input: CommitInput,
+    update: Option[Bytes],
     mut packed: Option[PackedRefs],
     mut lock: HostFile,
 ) -> Result[CommitOutcome, String] waits {
@@ -760,7 +788,12 @@ fn stage_commit(
             _ => return Error("cannot write Git \(path)"),
         }
     }
-    let tree = write_tree(mut repo, None, false)?
+    let tree = if let Some(raw) = update {
+        let rows = index.decode(repo.format, raw, OBJECT_LIMIT)?
+        write_rows(mut repo, take rows, None, false)?
+    } else {
+        write_tree(mut repo, None, false)?
+    }
     std.file.replace(repo.head, "COMMIT_EDITMSG", string.as_bytes(input.message))
         ?=> |_| "cannot write Git commit message"
     if !input.allow_empty && previous == tree {

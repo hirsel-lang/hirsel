@@ -682,7 +682,11 @@ fn status(worktree: Dir, words: List[String]) -> Result[Bytes, String] waits {
     Ok(take out)
 }
 
-fn diff(mut repo: git.repository.Repository, words: List[String]) -> Result[Bytes, String] waits {
+fn diff(
+    mut repo: git.repository.Repository,
+    d: Dir,
+    words: List[String],
+) -> Result[Bytes, String] waits {
     let mut cached = false
     let mut no_renames = false
     let mut names = false
@@ -714,28 +718,71 @@ fn diff(mut repo: git.repository.Repository, words: List[String]) -> Result[Byte
             return Error("unsupported diff argument '\(w)'")
         }
     }
-    if cached == option.is_some(target) || !no_renames || names == status {
-        return Error(
-            "expected --cached or two revisions with --no-renames and --name-only or --name-status",
-        )
+    if names && status || cached && target != None || nul && !names && !status {
+        return Error("incompatible diff options")
     }
-    let changes = if let Some(name) = target {
-        let before = diff_tree_id(mut repo, option.unwrap(rev))?
-        let after = diff_tree_id(mut repo, name)?
-        git.repository.tree_changes(mut repo, before, after, roots)?
-    } else {
-        let base = if let Some(name) = rev {
-            Some(diff_tree_id(mut repo, name)?)
-        } else if let Some(current) = git.repository.head(mut repo)? {
-            Some(clone(current.tree))
-        } else {
-            None
+    if !cached && target == None {
+        if rev != None {
+            return Error("expected two revisions")
         }
-        let entries = git.repository.staged(repo)?
+        return worktree_diff(mut repo, d, roots, names, status, nul)
+    }
+    let base = if let Some(name) = rev {
+        Some(diff_tree_id(mut repo, name)?)
+    } else if let Some(current) = git.repository.head(mut repo)? {
+        Some(clone(current.tree))
+    } else {
+        None
+    }
+    let mut right: Option[git.object.Id] = None
+    let mut entries: List[git.index.Entry] = []
+    let changes = if let Some(name) = target {
+        let after = diff_tree_id(mut repo, name)?
+        right = Some(clone(after))
+        git.repository.tree_changes(mut repo, option.unwrap(clone(base)), after, roots)?
+    } else {
+        entries = git.repository.staged(repo)?
         git.repository.staged_changes(mut repo, base, entries, roots)?
     }
+    if !no_renames {
+        let mut added = false
+        let mut deleted = false
+        for row in changes {
+            added = added || row.status == Added
+            deleted = deleted || row.status == Deleted
+        }
+        if added && deleted {
+            return Error("expected --no-renames for possible renames")
+        }
+    }
     let mut out: Bytes = []
+    let mut at = 0u64
     for row in changes {
+        if !names && !status {
+            if row.status == Unmerged {
+                return Error("unmerged Git index")
+            }
+            let old = tree_content(mut repo, base, row.path)?
+            let next = if cached {
+                while at < list.len(entries)
+                    && list.compare_bytes(
+                        git.object.path_bytes(entries[at].path),
+                        git.object.path_bytes(row.path),
+                    )
+                        == Less {
+                    at += 1
+                }
+                if at < list.len(entries) && entries[at].path == row.path {
+                    Some(blob(mut repo, entries[at].mode, entries[at].id)?)
+                } else {
+                    None
+                }
+            } else {
+                tree_content(mut repo, right, row.path)?
+            }
+            file_patch(mut repo, mut out, row.path, old, next, false)?
+            continue
+        }
         if status {
             let code = status_code(Some(row.status))
             list.push(mut out, code)
@@ -908,6 +955,7 @@ fn add_file(
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let mut at = 1u64
+    let mut all = false
     let mut force = false
     let mut executable: Option[bool] = None
     while at < list.len(words) {
@@ -915,6 +963,8 @@ fn add_file(
         if w == "--" {
             at += 1
             break
+        } else if w == "-A" || w == "--all" {
+            all = true
         } else if w == "-f" || w == "--force" {
             force = true
         } else if w == "--chmod=+x" || w == "--chmod=-x" {
@@ -926,10 +976,40 @@ fn add_file(
         }
         at += 1
     }
-    if at + 1 != list.len(words) {
-        return Error("expected one literal worktree file")
+    if at == list.len(words) && !all {
+        return Error("expected a worktree path or -A")
     }
-    let path = literal_path(words[at])?
+    let mut roots: List[git.object.Path] = []
+    let mut everything = false
+    for i in at .. list.len(words) {
+        let w = view words[i]
+        if w == "." || w == "./" {
+            everything = true
+            continue
+        }
+        let path = if let Some(value) = string.strip_suffix(w, "/") {
+            clone(value)
+        } else {
+            clone(w)
+        }
+        list.push(mut roots, literal_path(path)?)
+    }
+    let single = !everything && list.len(roots) == 1 && !all
+    let mut bulk = !single
+    if single {
+        let name = option.unwrap(string.view_utf8(git.object.path_bytes(roots[0])))
+        if let Ok(Stat(kind: Directory, ..)) = host.stat(d, name) {
+            bulk = true
+        }
+    }
+    if bulk {
+        if everything {
+            roots = []
+        }
+        git.repository.add_paths(d, roots, executable, force)?
+        return Ok([])
+    }
+    let path = view roots[0]
     if let Some(ignored) = git.repository.add_file(d, path, executable, force)? {
         diagnostics.quiet = true
         diagnostics
@@ -1085,6 +1165,7 @@ fn commit_staged(
     get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
+    let mut tracked = false
     let mut quiet = false
     let mut allow_empty = false
     let mut allow_empty_message = false
@@ -1098,26 +1179,34 @@ fn commit_staged(
         at += 1
         if w == "-q" || w == "--quiet" {
             quiet = true
+        } else if w == "-a" || w == "--all" {
+            tracked = true
         } else if w == "--allow-empty" {
             allow_empty = true
         } else if w == "--allow-empty-message" {
             allow_empty_message = true
         } else if w == "--no-gpg-sign" {
             continue
-        } else if (w == "-m" || w == "-F") && at < list.len(words) {
+        } else if (w == "-m" || w == "-am" || w == "-F") && at < list.len(words) {
             if file || w == "-F" && inline_message {
                 return Error("options '-m' and '-F' cannot be used together")
             }
             file = w == "-F"
             inline_message = !file
-            append_message(mut raw, w, words[at], d, streams, input, mut consumed)?
+            tracked = tracked || w == "-am"
+            let flag = if w == "-am" {
+                "-m"
+            } else {
+                clone(w)
+            }
+            append_message(mut raw, flag, words[at], d, streams, input, mut consumed)?
             at += 1
         } else {
             return Error("unsupported commit argument '\(w)'")
         }
     }
-    if !quiet || !file && !inline_message {
-        return Error("expected commit --quiet with -m or -F")
+    if !file && !inline_message {
+        return Error("expected commit with -m or -F")
     }
     let author = commit_signature(get, "AUTHOR")?
     let committer = commit_signature(get, "COMMITTER")?
@@ -1133,9 +1222,29 @@ fn commit_staged(
         message,
         allow_empty,
         allow_empty_message,
+        tracked,
     )? {
-        Committed(_) => Ok([]),
+        Committed(id) => {
+            if quiet {
+                return Ok([])
+            }
+            match commit_report(d, id, message, author, committer) {
+                Ok(take report) => Ok(take report),
+                Error(why) => {
+                    diagnostics
+                        .warning = Some(
+                        "commit \(git.object.hex(id)) published, cannot show summary: \(why)",
+                    )
+                    Ok([])
+                },
+            }
+        },
         Unchanged => {
+            if !quiet {
+                let report = status(d, ["status"])?
+                diagnostics
+                    .progress = string.from_utf8(take report) ?=> |_| "cannot show worktree status"
+            }
             diagnostics.quiet = true
             Error("nothing to commit")
         },
@@ -1739,25 +1848,47 @@ fn rev_list(
 ) -> Result[Bytes, String] waits {
     let log = words[0] == "log"
     let mut ids = false
+    let mut oneline = false
+    let mut number = false
     let mut first = false
     let mut count = false
     let mut limit: Option[u64] = None
     let mut revision: Option[String] = None
     for i in 1u64 .. list.len(words) {
         let w = view words[i]
-        if w == "--first-parent" {
+        if number {
+            limit = Some(int.parse::[u64](w) ?=> |_| "invalid revision limit")
+            number = false
+        } else if w == "-n" {
+            number = true
+        } else if w == "--oneline" && log {
+            oneline = true
+            ids = false
+        } else if w == "--first-parent" {
             first = true
         } else if w == "--format=%H" && log {
             ids = true
+            oneline = false
         } else if w == "--count" && !log {
             count = true
         } else if let Some(n) = string.strip_prefix(w, "--max-count=") {
             limit = Some(int.parse::[u64](n) ?=> |_| "invalid revision limit")
-        } else if !string.starts_with(w, "-") && revision == None {
+        } else if let Some(n) = string.strip_prefix(w, "-n") {
+            limit = Some(int.parse::[u64](n) ?=> |_| "invalid revision limit")
+        } else if let Some(n) = string.strip_prefix(w, "-") {
+            limit = Some(int.parse::[u64](n) ?=> |_| "unsupported revision option")
+        } else if revision == None {
             revision = Some(clone(w))
         } else {
             return Error("unsupported \(words[0]) argument '\(w)'")
         }
+    }
+    if number {
+        return Error("missing revision limit")
+    }
+    if log && (!first || !ids) {
+        let name = option.unwrap_or(take revision, "HEAD")
+        return show_history(mut repo, name, first, limit, oneline, ids)
     }
     if count && !first && limit == None {
         let Some(name) = revision else {
@@ -2127,6 +2258,30 @@ fn execute(
         }
         at += 2
     }
+    let mut defaults = git.repository.Identity(name: None, email: None)
+    if at < list.len(words)
+        && list.contains(
+            ["commit", "commit-tree", "switch", "checkout", "merge", "rebase", "pull", "worktree"],
+            words[at],
+        ) {
+        if let Ok(path) = get("GIT_CONFIG_GLOBAL") && !string.is_empty(path) {
+            if !std.path.is_valid(path) {
+                return Error("user Git configuration must be inside the directory grant")
+            }
+            let mut raw = string.new()
+            std.file.read_string_bounded(grant, mut raw, path, 1048576)
+                ?=> |_| "cannot read user Git configuration"
+            defaults = git.repository.user_config(raw)?
+        }
+        let repo = open_at(grant, d, cwd)?
+        let local = git.repository.identity(repo)
+        if let Some(name) = local.name {
+            defaults.name = Some(clone(name))
+        }
+        if let Some(email) = local.email {
+            defaults.email = Some(clone(email))
+        }
+    }
     command(
         grant,
         d,
@@ -2134,7 +2289,22 @@ fn execute(
         list.slice(words, at, list.len(words)),
         input,
         streams,
-        get,
+        scoped fn(key: String) -> Result[String, String] {
+            let value = get(key)
+            if let Error(_) = value {
+                if let Some(
+                    name,
+                ) = defaults.name && (key == "GIT_AUTHOR_NAME" || key == "GIT_COMMITTER_NAME") {
+                    return Ok(clone(name))
+                }
+                if let Some(
+                    email,
+                ) = defaults.email && (key == "GIT_AUTHOR_EMAIL" || key == "GIT_COMMITTER_EMAIL") {
+                    return Ok(clone(email))
+                }
+            }
+            take value
+        },
         mut diagnostics,
     )
 }
@@ -2940,7 +3110,7 @@ fn command(
         return write_tree(mut repo, words)
     }
     if words[0] == "diff" {
-        return diff(mut repo, words)
+        return diff(mut repo, d, words)
     }
     if words[0] == "ls-files" {
         return ls_files(repo, words)
@@ -2998,6 +3168,7 @@ pub fn main(
     input: Stdin,
     out: Stdout,
     err: Stderr,
+    clock: Clock,
     d: Dir,
     vars: Env,
 ) -> Result[(), Exit] waits {
@@ -3016,6 +3187,7 @@ pub fn main(
         std.io.read_all(input, mut data) ?=> |_| Exit(status: 1)
     }
     let mut diagnostics = new_diagnostics()
+    let now = host.wall_ms(clock) / 1000
     let result = execute(
         d,
         words,
@@ -3023,6 +3195,9 @@ pub fn main(
         Some((input, out)),
         scoped fn(name: String) -> Result[String, String] {
             let Some(value) = env.get(vars, name) ?=> |_| "cannot read \(name)" else {
+                if name == "GIT_AUTHOR_DATE" || name == "GIT_COMMITTER_DATE" {
+                    return Ok("@\(now) +0000")
+                }
                 return Error("missing \(name)")
             }
             Ok(clone(value))

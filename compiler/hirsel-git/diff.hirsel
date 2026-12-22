@@ -353,6 +353,7 @@ fn untracked_paths(
     mode: Untracked,
     tracked: Map[String, ()],
     dirs: Map[String, ()],
+    force: bool,
 ) -> Result[List[String], String] waits {
     let mut result: List[String] = []
     if let NoFiles = mode {
@@ -384,7 +385,7 @@ fn untracked_paths(
                 continue
             }
             if !map.contains(dirs, name) {
-                if ignored_path(repo, worktree, name, true)? != None {
+                if !force && ignored_path(repo, worktree, name, true)? != None {
                     std.dir.skip(mut scan)
                     continue
                 }
@@ -400,7 +401,7 @@ fn untracked_paths(
         if let Other = file.kind {
             continue
         }
-        if ignored_path(repo, worktree, name, false)? != None {
+        if !force && ignored_path(repo, worktree, name, false)? != None {
             continue
         }
         let mut output = clone(name)
@@ -509,6 +510,216 @@ pub fn worktree_status(
             list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
         },
     )
-    let other = untracked_paths(repo, worktree, roots, untracked, paths, dirs)?
+    let other = untracked_paths(repo, worktree, roots, untracked, paths, dirs, false)?
     Ok(WorkStatus(tracked: take tracked, untracked: take other))
+}
+
+pub fn add_paths(
+    worktree: Dir,
+    roots: List[object.Path],
+    executable: Option[bool],
+    force: bool,
+) -> Result[(), String] waits {
+    let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
+    let mut repo = open(dir, dir)?
+    if !repo.worktree_ref_writes {
+        return Error("add requires basic worktree configuration")
+    }
+    for file in ["commondir", "hooks/post-index-change"] {
+        let Error(NotFound) = host.stat(dir, file) else {
+            return Error("cannot add with \(file)")
+        }
+    }
+    let lock = index_lock(repo)?
+    let result = prepare_paths(mut repo, worktree, roots, executable, force, false)
+    finish_index(repo, take lock, take result)
+}
+
+fn prepare_paths(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: List[object.Path],
+    executable: Option[bool],
+    force: bool,
+    tracked_only: bool,
+) -> Result[Option[Bytes], String] waits {
+    let input = index_data(repo)?
+    let entries = if let Some((raw, _)) = input {
+        index.decode(repo.format, raw, OBJECT_LIMIT)?
+    } else {
+        []
+    }
+    let mut paths: Map[String, ()] = map.new()
+    let mut dirs: Map[String, ()] = map.new()
+    let mut todo: Map[String, (tree.Mode, object.Id)] = map.new()
+    let mut files: List[(object.Path, tree.Entry)] = []
+    for row in entries {
+        let Some(name) = string.view_utf8(object.path_bytes(row.path)) else {
+            return Error("expected UTF-8 worktree paths")
+        }
+        if row.assume_valid || row.skip_worktree || row.intent_to_add || row.mode == Submodule {
+            return Error("unsupported Git index entry at \(name)")
+        }
+        let included = selected(row.path, roots)
+        if row.stage != 0 && (tracked_only || !included) {
+            return Error("unmerged Git index")
+        }
+        map.insert(mut paths, clone(name), ())
+        let mut start = 0u64
+        while let Some(end) = string.find(name, start, "/") {
+            map.insert(mut dirs, clone(string.slice(name, 0, end)), ())
+            start = end + 1
+        }
+        if included {
+            map.insert(mut todo, clone(name), (row.mode, clone(row.id)))
+        } else {
+            list.push(
+                mut files,
+                (clone(row.path), tree.Entry(name: [], mode: row.mode, id: clone(row.id))),
+            )
+        }
+    }
+    for root in roots {
+        let Some(name) = string.view_utf8(object.path_bytes(root)) else {
+            return Error("expected UTF-8 worktree paths")
+        }
+        let _ = index.editable(repo.format, None, root, OBJECT_LIMIT)?
+        if map.contains(paths, name) || map.contains(dirs, name) {
+            continue
+        }
+        let Ok(meta) = host.stat(worktree, name) else {
+            return Error("pathspec '\(name)' did not match any files")
+        }
+        let directory = if let Directory = meta.kind {
+            true
+        } else {
+            false
+        }
+        if !force && ignored_path(repo, worktree, name, directory)? != None {
+            return Error("ignored path '\(name)'")
+        }
+    }
+    let mut names: List[String] = []
+    for (name, _) in todo {
+        list.push(mut names, clone(name))
+    }
+    if !tracked_only {
+        let new = untracked_paths(repo, worktree, roots, AllFiles, paths, dirs, force)?
+        for name in new {
+            list.push(mut names, clone(name))
+        }
+    }
+    if list.is_empty(names) {
+        return Ok(None)
+    }
+    list.sort_ordered(mut names)
+    for name in names {
+        file_policy(repo, worktree, name, entries)?
+    }
+    let first = option.unwrap(object.path(string.as_bytes(names[0])))
+    let _ = index.editable(repo.format, input, first, OBJECT_LIMIT)?
+    let mut bodies: List[Bytes] = []
+    let mut room = OBJECT_LIMIT
+    for name in names {
+        let Some(take path) = object.path(string.as_bytes(name)) else {
+            return Error("invalid Git index path")
+        }
+        let previous = if let Some((mode, _)) = map.get(todo, name) {
+            Some(mode)
+        } else {
+            None
+        }
+        let Some(
+            (mode, take body),
+        ) = worktree_file(repo, worktree, name, previous, executable)? else {
+            if previous == None || executable != None {
+                return Error("missing worktree file '\(name)'")
+            }
+            continue
+        }
+        let id = object.identify(repo.format, Blob, body)
+        let unchanged = if let Some((_, old)) = map.get(todo, name) {
+            old == id
+        } else {
+            false
+        }
+        if !unchanged {
+            if list.len(body) > room {
+                return Error("Git staging data exceeds byte limit")
+            }
+            room -= list.len(body)
+            list.push(mut bodies, take body)
+        }
+        list.push(mut files, (take path, tree.Entry(name: [], mode, id: take id)))
+    }
+    list.sort_stable(
+        mut files,
+        fn(a: (object.Path, tree.Entry), b: (object.Path, tree.Entry)) -> Order {
+            let (x, _) = a
+            let (y, _) = b
+            list.compare_bytes(object.path_bytes(x), object.path_bytes(y))
+        },
+    )
+    let raw = index.from_tree(repo.format, input, files, OBJECT_LIMIT)?
+    for body in bodies {
+        let _ = write_cached(mut repo, Blob, body)?
+    }
+    Ok(Some(take raw))
+}
+
+pub fn worktree_content(
+    repo: Repository,
+    worktree: Dir,
+    entries: List[index.Entry],
+    entry: index.Entry,
+) -> Result[Option[(tree.Mode, Bytes)], String] waits {
+    if !repo.worktree_ref_writes || entry.mode == Submodule || entry.stage != 0 {
+        return Error("expected a resolved worktree path with basic Git configuration")
+    }
+    let Some(name) = string.view_utf8(object.path_bytes(entry.path)) else {
+        return Error("expected a UTF-8 worktree path")
+    }
+    file_policy(repo, worktree, name, entries)?
+    worktree_file(repo, worktree, name, Some(entry.mode), None)
+}
+
+pub type LineChange {
+    before: u64,
+    after: u64,
+    removed: u64,
+    added: u64,
+}
+
+pub type LineDiff {
+    left: List[u64],
+    right: List[u64],
+    changes: List[LineChange],
+}
+
+pub fn compare_lines(a: Bytes, b: Bytes) -> Result[LineDiff, String] {
+    let left = line_offsets(a)?
+    let right = line_offsets(b)?
+    let edits = text_edits(a, left, b)?
+    let mut old = 0u64
+    let mut new_at = 0u64
+    let mut changes: List[LineChange] = []
+    for edit in edits {
+        new_at += edit.start - old
+        let from = new_at
+        let end = right[from] + list.len(edit.replacement)
+        while right[new_at] < end {
+            new_at += 1
+        }
+        list.push(
+            mut changes,
+            LineChange(
+                before: edit.start,
+                after: from,
+                removed: edit.end - edit.start,
+                added: new_at - from,
+            ),
+        )
+        old = edit.end
+    }
+    Ok(LineDiff(left: take left, right: take right, changes: take changes))
 }

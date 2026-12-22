@@ -11,6 +11,7 @@ pub opaque type Repository {
     scans: u64,
     packed: Option[PackedRefs],
     config: String,
+    identity: Identity,
     remote: RemoteConfig,
     basic_config: bool,
     bare_ref_writes: bool,
@@ -1372,6 +1373,56 @@ pub fn read_tree(mut repo: Repository, name: String) -> Result[Object, String] w
     Ok(take obj)
 }
 
+pub type Identity {
+    name: Option[String],
+    email: Option[String],
+}
+
+pub fn identity(repo: Repository) -> Identity {
+    clone(repo.identity)
+}
+
+fn user_setting(mut who: Identity, raw: String) -> bool {
+    let Some((key, value)) = string.split_once(raw, "=") else {
+        return false
+    }
+    let text = string.trim_ascii(value)
+    if string.contains(text, "#")
+        || string.contains(text, ";")
+        || string.contains(text, "\"")
+        || string.contains(text, "\\")
+        || string.contains(text, "\0") {
+        return false
+    }
+    if std.string.eq_ignore_ascii_case(string.trim_ascii(key), "name") {
+        who.name = Some(clone(text))
+    } else if std.string.eq_ignore_ascii_case(string.trim_ascii(key), "email") {
+        who.email = Some(clone(text))
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn user_config(raw: String) -> Result[Identity, String] {
+    let mut at = 0u64
+    let mut user = false
+    let mut who = Identity(name: None, email: None)
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.is_empty(row) || string.starts_with(row, "#") || string.starts_with(row, ";") {
+            continue
+        }
+        if std.string.eq_ignore_ascii_case(row, "[user]") {
+            user = true
+        } else if !user || !user_setting(mut who, row) {
+            return Error("unsupported user Git configuration")
+        }
+    }
+    Ok(take who)
+}
+
 pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
     let original = option.unwrap_or(text(common, "config")?, "")
     let mut config = clone(original)
@@ -1387,6 +1438,8 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         remotes: map.new(),
         merges: map.new(),
     )
+    let mut user = false
+    let mut who = Identity(name: None, email: None)
     let mut core_section = false
     let mut bare = false
     let mut simple = true
@@ -1404,6 +1457,7 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         if string.starts_with(row, "[") {
             extensions = row == "[extensions]"
             core_section = row == "[core]"
+            user = row == "[user]"
             branch = string.starts_with(raw_row, "[branch \"")
             section = if branch {
                 section_name(raw_row, "[branch \"")
@@ -1413,11 +1467,13 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
             if let Some(name) = view section {
                 simple = simple && config_name(name) && (branch || !string.contains(name, "/"))
             } else {
-                simple = simple && (extensions || core_section)
+                simple = simple && (extensions || core_section || user)
             }
         } else if let Some(name) = view section {
             let accepted = remote_key(mut remote, name, branch, raw_row)
             simple = simple && accepted
+        } else if user {
+            simple = simple && user_setting(mut who, raw_row)
         } else if core_section {
             let Some((key, value)) = string.split_once(row, "=") else {
                 simple = false
@@ -1488,6 +1544,7 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         indexes: None,
         packed: None,
         config: take original,
+        identity: take who,
         remote: take remote,
         basic_config: simple,
         bare_ref_writes: bare && simple && no_reflogs,
@@ -2166,4 +2223,82 @@ pub fn set_upstream(
     append_config(
         repo, "[branch \"\(branch)\"]\n\tremote = \(name)\n\tmerge = refs/heads/\(remote_branch)",
     )
+}
+
+pub type LogEntry {
+    id: object.Id,
+    parents: List[object.Id],
+    author: String,
+    message: Bytes,
+}
+
+pub fn history(
+    mut repo: Repository,
+    name: String,
+    first: bool,
+    limit: Option[u64],
+) -> Result[List[LogEntry], String] waits {
+    let roots = shallow_roots(repo)?
+    let (take start, take tip) = commit(mut repo, name)?
+    let mut pending: List[(u64, String, Object)] = [(0u64, clone(start), take tip)]
+    let mut seen: Map[String, ()] = map.new()
+    map.insert(mut seen, take start, ())
+    let mut out: List[LogEntry] = []
+    let mut room = OBJECT_LIMIT
+    while limit != Some(list.len(out)) {
+        let Some((_, key, obj)) = list.pop(mut pending) else {
+            break
+        }
+        let ancestry = parents(repo, roots, key, obj)?
+        let mut ids: List[object.Id] = []
+        for parent in ancestry {
+            let Some(take id) = object.parse(repo.format, parent) else {
+                return Error("invalid Git parent")
+            }
+            list.push(mut ids, take id)
+            if first && list.len(ids) > 1
+                || map.contains(seen, parent)
+                || limit == Some(list.len(out) + 1) {
+                continue
+            }
+            let candidate = load(mut repo, parent)?
+            let date = commit_date(candidate)?
+            let mut slot = list.len(pending)
+            while slot > 0 {
+                let (older, _, _) = view pending[slot - 1]
+                if older < date {
+                    break
+                }
+                slot -= 1
+            }
+            list.insert(mut pending, slot, (date, clone(parent), take candidate))
+            map.insert(mut seen, clone(parent), ())
+        }
+        let Some(take id) = object.parse(repo.format, key) else {
+            return Error("invalid Git commit")
+        }
+        let author = field(obj.body, "author ", 1)?
+        let mut at = 0u64
+        while let Some(end) = std.list.find_byte(obj.body, at, list.len(obj.body), b'\n') {
+            let last = at == end
+            at = end + 1
+            if last {
+                break
+            }
+        }
+        if list.len(obj.body) > room {
+            return Error("Git log exceeds byte limit")
+        }
+        room -= list.len(obj.body)
+        list.push(
+            mut out,
+            LogEntry(
+                id: take id,
+                parents: take ids,
+                author: take author,
+                message: clone(list.slice(obj.body, at, list.len(obj.body))),
+            ),
+        )
+    }
+    Ok(take out)
 }
