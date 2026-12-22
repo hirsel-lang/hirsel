@@ -232,6 +232,7 @@ fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), Strin
 
 type PackWindow {
     input: Bytes,
+    end: u64,
     start: u64,
     bases: Map[u64, (Object, u64)],
     room: u64,
@@ -249,6 +250,7 @@ fn pack_window(mut buffer: Bytes, batch: bool) -> PackWindow {
     )
     PackWindow(
         input: replace(mut buffer, []),
+        end: 0,
         start: 0,
         bases: map.new(),
         room: if batch {
@@ -298,7 +300,10 @@ fn read_record(
         )
             ?=> |_| "invalid Git pack stream"
         match step.stop {
-            Done => break,
+            Done => {
+                window.end = from + step.consumed
+                break
+            },
             NeedOutput => return Error("excess Git pack data"),
             NeedInput => {
                 window.start += from + step.consumed
@@ -324,14 +329,19 @@ fn packed_object(
     path: String,
     pos: u64,
     depth: u64,
-) -> Result[Object, LoadFault] waits {
+) -> Result[(Object, u64), LoadFault] waits {
     let mut file = open_pack(db, path)?
     let mut window = pack_window(mut repo.pack_input, false)
     let result = unpack(mut repo, mut file, mut window, pos, depth)
     repo.pack_input = replace(mut window.input, [])
     host.close(take file) ?=> |_| Invalid("cannot close Git pack")
-    let (take obj, _) = take result?
-    Ok(take obj)
+    let (take obj, height) = take result?
+    let size = if height == 0 && window.start == pos {
+        window.end
+    } else {
+        0u64
+    }
+    Ok((take obj, size))
 }
 
 fn open_pack(db: Dir, path: String) -> Result[HostFile, LoadFault] waits {
@@ -524,7 +534,14 @@ fn build_pack(
             }
             continue
         }
-        let obj = read(mut repo, request.id)?
+        if object.format(request.id) != repo.format {
+            return Error("wrong Git object format")
+        }
+        let hex = object.hex(request.id)
+        let (obj, record) = match stored_record(mut repo, hex, 0) {
+            Ok(take stored) => take stored,
+            Error(take fault) => (recover_load(mut repo, hex, Error(take fault))?, 0u64),
+        }
         if let Some(expected) = request.expected && obj.kind != expected {
             return Error("wrong Git object type")
         }
@@ -537,7 +554,12 @@ fn build_pack(
             pack_links(repo.format, obj, mut pending)?
         }
         let offset = list.len(raw)
-        append_packed(mut raw, obj, mut small)
+        // Only a complete, verified non-delta record survives in the input buffer.
+        if record > 0 && record <= list.len(obj.body) + 64 {
+            list.append(mut raw, list.slice(repo.pack_input, 0, record))
+        } else {
+            append_packed(mut raw, obj, mut small)
+        }
         if indexed {
             let crc = std.crc32.update(0, raw, offset, list.len(raw))
             list.push(
