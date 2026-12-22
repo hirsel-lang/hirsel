@@ -1,0 +1,733 @@
+// RSA private-key signing, RFC 8017 sections 5.2.1 and 8. Every step on key material runs
+// the same instructions over the same addresses for all keys of one size: only the DER
+// lengths, the modulus and the public exponent steer it. Values are little-endian words.
+// `half` is the width in bytes of a prime and of its exponents, a multiple of 32. A loaded
+// key is this record, the modulus in 512 bytes, then p, q, dP, dQ and qInv in 256 each.
+type RsaKey {
+    size: u64,
+    bits: u64,
+    exponent: u64,
+    half: u64
+}
+
+// The arena of `field_run`: the modulus, two scratch rows and the operands, whose byte
+// offsets name them.
+type RsaField {
+    arena: u64,
+    limbs: u64,
+    inverse: u64
+}
+
+@private_kernel
+fn rsa_nonzero(x: u64) -> u64 noalloc {
+    (x | (0 - x)) >> 63
+}
+
+@private_kernel
+fn rsa_plus(out: u64, a: u64, b: u64, mask: u64, n: u64) -> u64 noalloc {
+    let mut carry = 0
+    let mut i = 0
+    while i < n {
+        let x = rt.load64(a + i)
+        let y = rt.load64(b + i) & mask
+        let sum = x + y + carry
+        carry = ((x & y) | ((x | y) & (sum ^ 0xffffffffffffffff))) >> 63
+        rt.store64(out + i, sum)
+        i = i + 8
+    }
+    carry
+}
+
+@private_kernel
+fn rsa_minus(out: u64, a: u64, b: u64, n: u64) -> u64 noalloc {
+    let mut borrow = 0
+    let mut i = 0
+    while i < n {
+        let x = rt.load64(a + i) ^ 0xffffffffffffffff
+        let y = rt.load64(b + i)
+        let less = 0 - 1 - x - y - borrow
+        borrow = ((x & y) | ((x | y) & less)) >> 63
+        rt.store64(out + i, less)
+        i = i + 8
+    }
+    borrow
+}
+
+@private_kernel
+fn rsa_add(field: u64, to: u64, a: u64, b: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    let n = 8 * f.limbs
+    let out = f.arena + to
+    let carry = rsa_plus(out, f.arena + a, f.arena + b, 0xffffffffffffffff, n)
+    let borrow = rsa_minus(out, out, f.arena, n)
+    let back = rsa_plus(out, out, f.arena, 0 - (borrow & (carry ^ 1)), n)
+}
+
+@private_kernel
+fn rsa_sub(field: u64, to: u64, a: u64, b: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    let n = 8 * f.limbs
+    let out = f.arena + to
+    let borrow = rsa_minus(out, f.arena + a, f.arena + b, n)
+    let carry = rsa_plus(out, out, f.arena, 0 - borrow, n)
+}
+
+@private_kernel
+fn rsa_field(field: u64, arena: u64, n: u64) noalloc {
+    let f = rt.borrow_mut(RsaField, field)
+    let low = rt.load64(arena)
+    let mut x = low
+    let mut i = 0
+    while i < 5 {
+        x = x * (2 - low * x)
+        i = i + 1
+    }
+    f.arena = arena
+    f.limbs = n >> 3
+    f.inverse = 0 - x
+}
+
+// The Montgomery product, squared `repeat` - 1 times. `a` need not be reduced.
+@private_kernel
+fn rsa_mul(field: u64, to: u64, a: u64, b: u64, repeat: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    let program = [5 | (repeat << 8) | (to << 16) | (a << 32) | (b << 48)]
+    rt.field_run(
+        f.arena,
+        rt.ptr(program),
+        0x100000001,
+        f.limbs,
+        f.inverse,
+        c.hirsel_core_field_mode(),
+    )
+}
+
+// R^2 mod m, where 2^`below` < m. Doublings reach R * 2^a for the odd part a of R's bit
+// count, which squarings raise to R * R.
+@private_kernel
+fn rsa_constant(field: u64, to: u64, below: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    let at = f.arena + to
+    let mut odd = 64 * f.limbs
+    let mut squares = 0
+    while (odd & 1) == 0 {
+        odd = odd >> 1
+        squares = squares + 1
+    }
+    rt.zero(at, 8 * f.limbs)
+    rt.store64(at + (below >> 6) * 8, 1 << (below & 63))
+    let mut i = below
+    while i < 64 * f.limbs + odd {
+        rsa_add(field, to, to, to)
+        i = i + 1
+    }
+    rsa_mul(field, to, to, to, squares)
+}
+
+@private_kernel
+fn rsa_one(field: u64, to: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    rt.zero(f.arena + to, 8 * f.limbs)
+    rt.store64(f.arena + to, 1)
+}
+
+// The Montgomery form of the double-width value at `wide`, which it overwrites.
+@private_kernel
+fn rsa_reduce(field: u64, to: u64, wide: u64, square: u64) noalloc {
+    let n = 8 * rt.borrow(RsaField, field).limbs
+    rsa_mul(field, to, wide + n, square, 1)
+    rsa_mul(field, to, to, square, 1)
+    rsa_mul(field, wide, wide, square, 1)
+    rsa_add(field, to, to, wide)
+}
+
+// base^(e - 1) for the public exponent.
+@private_kernel
+fn rsa_power(field: u64, to: u64, base: u64, e: u64) noalloc {
+    let f = rt.borrow(RsaField, field)
+    let mut i = 33
+    while (e >> i) == 0 {
+        i = i - 1
+    }
+    rt.copy(f.arena + to, f.arena + base, 8 * f.limbs)
+    let mut squares = 0
+    while i > 0 {
+        i = i - 1
+        squares = squares + 1
+        if i == 0 {
+            rsa_mul(field, to, to, to, squares)
+        } else if ((e >> i) & 1) != 0 {
+            rsa_mul(field, to, to, to, squares)
+            rsa_mul(field, to, to, base, 1)
+            squares = 0
+        }
+    }
+}
+
+@private_kernel
+fn rsa_words(out: u64, width: u64, p: u64, n: u64) noalloc {
+    rt.zero(out, width)
+    let mut left = n
+    let mut i = 0
+    while left >= 8 {
+        left = left - 8
+        rt.store64(out + i, rt.reverse64(rt.load64(p + left)))
+        i = i + 8
+    }
+    if left != 0 {
+        rt.store64(out + i, number(p, left))
+    }
+}
+
+@private_kernel
+fn rsa_bytes(out: u64, n: u64, words: u64) noalloc {
+    let mut i = 0
+    while i < n {
+        rt.store8(out + n - 1 - i, rt.load64(words + (i & 0xfffffffffffffff8)) >> (8 * (i & 7)))
+        i = i + 1
+    }
+}
+
+// The spans of n, e, d, p, q, dP, dQ and qInv in a PKCS#8 version 0 document (RFC 5958)
+// that holds a two-prime RSAPrivateKey (RFC 8017 A.1.2), then the span of n and e together.
+@private_kernel
+fn rsa_document(p: u64, size: u64, spans: u64) -> bool noalloc {
+    let body = rt.stack_alloc(8, 8)
+    let end = p + size
+    let mut ok = der_field(p, end, 48, body) == end
+    if ok {
+        let algorithm = rsa_version(rt.load64(body), end)
+        let octets = der_field(algorithm, end, 48, 0)
+        let stop = der_field(octets, end, 4, body)
+        ok = octets - algorithm == 15
+            && same(algorithm, rt.global(rsa_algo), 15)
+            && stop != 0
+            && (stop == end || der_field(stop, end, 160, 0) == end)
+            && der_field(rt.load64(body), stop, 48, body) == stop
+        if ok {
+            let mut at = rsa_version(rt.load64(body), stop)
+            rt.store64(spans + 128, at)
+            let mut i = 0
+            while i < 8 {
+                at = der_positive(at, stop, body)
+                rt.store64(spans + 16 * i, rt.load64(body))
+                rt.store64(spans + 16 * i + 8, at)
+                if i == 1 {
+                    rt.store64(spans + 136, at)
+                }
+                i = i + 1
+            }
+            ok = at == stop
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn rsa_version(p: u64, end: u64) -> u64 noalloc {
+    let next = der_field(p, end, 2, 0)
+    if next != 0 && next == p + 3 && rt.load8(p + 2) == 0 {
+        next
+    } else {
+        0
+    }
+}
+
+// The public half, which fixes every width: 2048 to 4096 bits and an odd e below 2^33.
+@private_kernel
+fn rsa_public(spans: u64, key: u64) -> bool noalloc {
+    let n = rt.load64(spans)
+    let k = rt.load64(spans + 8) - n
+    let at = rt.load64(spans + 16)
+    let len = rt.load64(spans + 24) - at
+    let mut ok = k >= 256 && k <= 512 && len <= 5
+    if ok {
+        let r = rt.borrow_mut(RsaKey, key)
+        let mut bits = 8 * k
+        while (rt.load8(n) >> (bits - 8 * k + 7)) == 0 {
+            bits = bits - 1
+        }
+        r.size = k
+        r.bits = bits
+        r.exponent = number(at, len)
+        r.half = ((bits + 511) >> 9) << 5
+        ok = bits >= 2048
+            && (rt.load8(n + k - 1) & 1) == 1
+            && r.exponent >= 3
+            && r.exponent < 0x200000000
+            && (r.exponent & 1) == 1
+    }
+    ok
+}
+
+// Zero when e * d = 1 modulo prime - 1, for d of twice the width of the prime. The odd part
+// of prime - 1 divides by Montgomery reduction, the power of two by its low bits.
+@private_kernel
+fn rsa_exponent(prime: u64, d: u64, e: u64, n: u64) -> u64 noalloc {
+    let arena = rt.stack_alloc(1536, 8)
+    let field = rt.stack_alloc(bytes[RsaField], 8)
+    let x = rt.stack_alloc(520, 8)
+    let row = 3 * n
+    let sum = 4 * n
+    let low = rt.load64(prime) - 1
+    let mut bad = rsa_nonzero(low) ^ 1
+    let mut shift = 0
+    let mut rest = low
+    let mut step = 32
+    while step > 0 {
+        let skip = step * (rsa_nonzero(rest & ((1 << step) - 1)) ^ 1)
+        shift = shift + skip
+        rest = rest >> skip
+        step = step >> 1
+    }
+    let mut i = 0
+    while i < n {
+        let word = if i == 0 {
+            low
+        } else {
+            rt.load64(prime + i)
+        }
+        let next = if i + 8 == n {
+            0
+        } else {
+            rt.load64(prime + i + 8)
+        }
+        rt.store64(arena + i, (word >> shift) | ((next << 1) << (63 - shift)))
+        i = i + 8
+    }
+    let mut carry = 0
+    let mut before = 0
+    i = 0
+    while i < 2 * n {
+        let digit = rt.load32(d + i)
+        let total = digit * (e & 0xffffffff) + before * (e >> 32) + carry
+        rt.store32(x + i, total)
+        carry = total >> 32
+        before = digit
+        i = i + 4
+    }
+    let top = before * (e >> 32) + carry
+    let first = rt.load64(x)
+    bad = bad | ((first & 1) ^ 1) | ((first - 1) & ((1 << shift) - 1))
+    rt.store64(x, first - 1)
+
+    rsa_field(field, arena, n)
+    rt.copy(arena + row, x, n)
+    rsa_one(field, sum)
+    rsa_mul(field, row, row, sum, 1)
+    let over = rsa_plus(arena + row, arena + row, x + n, 0xffffffffffffffff, n)
+    rsa_mul(field, row, row, sum, 1)
+    rt.store64(arena + sum, top + over)
+    let spill = rsa_plus(arena + row, arena + row, arena + sum, 0xffffffffffffffff, n)
+    let mut any = spill
+    let mut other = spill
+    i = 0
+    while i < n {
+        let word = rt.load64(arena + row + i)
+        any = any | word
+        other = other | (word ^ rt.load64(arena + i))
+        i = i + 8
+    }
+    rt.wipe(arena, 1536)
+    rt.wipe(x, 520)
+    bad | (rsa_nonzero(any) & rsa_nonzero(other))
+}
+
+// The product of two `n`-byte values: a Montgomery product modulo R - 1, where R is 1.
+@private_kernel
+fn rsa_product(field: u64, arena: u64, to: u64, a: u64, b: u64, n: u64) noalloc {
+    let f = rt.borrow_mut(RsaField, field)
+    let mut i = 0
+    while i < 2 * n {
+        rt.store64(arena + i, 0xffffffffffffffff)
+        i = i + 8
+    }
+    rt.zero(arena + to, 4 * n)
+    rt.copy(arena + to, a, n)
+    rt.copy(arena + to + 2 * n, b, n)
+    f.arena = arena
+    f.limbs = n >> 2
+    f.inverse = 1
+    rsa_mul(field, to, to, to + 2 * n, 1)
+}
+
+// Parse a PKCS#8 document of at most 2560 bytes into the 1824 bytes at `key`, and check its
+// components against each other: n = pq, dP < p, dQ < q, d < n, ed = e dP = 1 mod p - 1, the
+// same for q, and qInv q = 1 mod p. A composite p or q passes and fails in rsa_private.
+@private_kernel
+fn rsa_load(doc: u64, size: u64, key: u64) -> bool noalloc {
+    let spans = rt.stack_alloc(144, 8)
+    let mut ok = size != 0
+        && size <= 2560
+        && rsa_document(doc, size, spans)
+        && rsa_public(spans, key)
+    let r = rt.borrow(RsaKey, key)
+    let mut i = 3
+    while i < 8 {
+        ok = ok
+            && 16 * (rt.load64(spans + 16 * i + 8) - rt.load64(spans + 16 * i))
+                <= ((r.bits + 15) & 0xfffffffffffffff0)
+        i = i + 1
+    }
+    if ok && rt.load64(spans + 40) - rt.load64(spans + 32) <= r.size {
+        let n = r.half
+        let modulus = key + bytes[RsaKey]
+        let p = modulus + 512
+        let q = p + 256
+        let d = rt.stack_alloc(512, 8)
+        let arena = rt.stack_alloc(2560, 8)
+        let field = rt.stack_alloc(bytes[RsaField], 8)
+        rsa_words(modulus, 512, rt.load64(spans), r.size)
+        rsa_words(d, 512, rt.load64(spans + 32), rt.load64(spans + 40) - rt.load64(spans + 32))
+        i = 3
+        while i < 8 {
+            let at = rt.load64(spans + 16 * i)
+            rsa_words(modulus + 256 * i - 256, 256, at, rt.load64(spans + 16 * i + 8) - at)
+            i = i + 1
+        }
+        let mut bad = (rt.load64(p) & rt.load64(q) & 1) ^ 1
+        let bits = (r.bits + 1) >> 1
+        if (bits & 63) != 0 {
+            let top = (bits >> 6) * 8
+            bad = bad | ((rt.load64(p + top) | rt.load64(q + top)) >> (bits & 63))
+        }
+        rsa_product(field, arena, 6 * n, p, q, n)
+        i = 0
+        while i < 2 * n {
+            bad = bad | (rt.load64(arena + 6 * n + i) ^ rt.load64(modulus + i))
+            i = i + 8
+        }
+        bad = bad | (rsa_minus(arena, d, modulus, 2 * n) ^ 1)
+        bad = bad | rsa_exponent(p, d, r.exponent, n) | rsa_exponent(q, d, r.exponent, n)
+        i = 0
+        while i < 512 {
+            rt.zero(d, 512)
+            rt.copy(d, q + 256 + i, n)
+            bad = bad | (rsa_minus(arena, d, p + i, n) ^ 1) | rsa_exponent(p + i, d, r.exponent, n)
+            i = i + 256
+        }
+        rt.copy(arena, p, n)
+        rsa_field(field, arena, n)
+        rt.copy(arena + 3 * n, q, n)
+        rt.copy(arena + 4 * n, q + 768, n)
+        bad = bad | (rsa_minus(arena + 5 * n, arena + 4 * n, arena, n) ^ 1)
+        rsa_mul(field, 3 * n, 3 * n, 4 * n, 1)
+        rsa_one(field, 4 * n)
+        rsa_mul(field, 4 * n, 4 * n, 4 * n, 1)
+        i = 0
+        while i < n {
+            bad = bad | (rt.load64(arena + 3 * n + i) ^ rt.load64(arena + 4 * n + i))
+            i = i + 8
+        }
+        rt.wipe(d, 512)
+        rt.wipe(arena, 2560)
+        ok = rsa_nonzero(bad) == 0
+    } else {
+        ok = false
+    }
+    ok
+}
+
+// base^exponent modulo one prime in Montgomery form, at 8 * n in the arena, for the
+// double-width `wide` value. With a random b, (base b^e)^(exponent - 1) * base * b^(e - 1)
+// is base^exponent, because e * exponent = 1 modulo prime - 1: no inverse is needed.
+@private_kernel
+fn rsa_half(field: u64, arena: u64, key: u64, prime: u64, exponent: u64, wide: u64) noalloc {
+    let r = rt.borrow(RsaKey, key)
+    let n = r.half
+    let square = 3 * n
+    let double = 4 * n
+    let t = 6 * n
+    let tail = 7 * n
+    let acc = 8 * n
+    let entry = 9 * n
+    let chunks = 2 + ((n + 63) >> 8)
+    let table = entry + 96 * chunks
+    let digit = table + 1536 * chunks
+    rt.copy(arena, prime, n)
+    rsa_field(field, arena, n)
+    rsa_constant(field, square, ((r.bits + 1) >> 1) - 2)
+    if !draw(arena + double, 2 * n) {
+        entropy_stop()
+    }
+    rsa_reduce(field, acc, double, square)
+    rsa_power(field, t, acc, r.exponent)
+    rsa_mul(field, acc, acc, t, 1)
+    rt.copy(arena + double, wide, 2 * n)
+    rsa_reduce(field, tail, double, square)
+    rsa_mul(field, acc, acc, tail, 1)
+    rsa_mul(field, tail, tail, t, 1)
+
+    let program = rt.stack_alloc(32, 8)
+    rsa_one(field, t)
+    rsa_mul(field, t, t, square, 1)
+    let mut i = 0
+    while i < 16 {
+        let mut chunk = 0
+        while chunk < chunks {
+            let left = n - 96 * chunk
+            rt.copy(
+                arena + table + 1536 * chunk + 96 * i,
+                arena + t + 96 * chunk,
+                if left < 96 {
+                    left
+                } else {
+                    96
+                },
+            )
+            rt.store64(
+                program + 8 * chunk,
+                6 | ((entry + 96 * chunk) << 16) | ((table + 1536 * chunk) << 32) | (digit << 48),
+            )
+            chunk = chunk + 1
+        }
+        rsa_mul(field, t, t, acc, 1)
+        i = i + 1
+    }
+    rsa_one(field, acc)
+    rsa_mul(field, acc, acc, square, 1)
+    let step = 5 | (acc << 16) | (acc << 32) | (entry << 48)
+    i = 2 * n
+    while i > 0 {
+        i = i - 1
+        let window = (rt.load64(exponent + (i >> 4) * 8) >> (4 * (i & 15))) & 15
+        rt.store64(
+            arena + digit,
+            if i == 0 {
+                window & 14
+            } else {
+                window
+            },
+        )
+        rt.store64(
+            program + 8 * chunks,
+            step
+                | (
+                    if i == 0 {
+                        0x100
+                    } else {
+                        0x500
+                    }
+                ),
+        )
+        rt.field_run(
+            arena,
+            program,
+            (chunks + 1) | 0x100000000,
+            n >> 3,
+            rt.borrow(RsaField, field).inverse,
+            c.hirsel_core_field_mode(),
+        )
+    }
+    rsa_mul(field, acc, acc, tail, 1)
+}
+
+// The private operation on `input`, a value below the modulus in 512 bytes. False, with
+// `out` wiped, unless the public operation maps the answer back to `input`.
+@private_kernel
+fn rsa_private(key: u64, input: u64, out: u64) -> bool noalloc {
+    let r = rt.borrow(RsaKey, key)
+    let n = r.half
+    let modulus = key + bytes[RsaKey]
+    let p = modulus + 512
+    let q = p + 256
+    let arena = rt.stack_alloc(7296, 32)
+    let field = rt.stack_alloc(bytes[RsaField], 8)
+    let part = rt.stack_alloc(256, 8)
+    let tail = 7 * n
+    let acc = 8 * n
+    rsa_half(field, arena, key, q, q + 512, input)
+    rsa_one(field, tail)
+    rsa_mul(field, acc, acc, tail, 1)
+    rt.zero(out, 512)
+    rt.copy(out, arena + acc, n)
+    rsa_half(field, arena, key, p, q + 256, input)
+    rt.copy(arena + tail, out, n)
+    rsa_mul(field, tail, tail, 3 * n, 1)
+    rsa_sub(field, acc, acc, tail)
+    rt.copy(arena + tail, q + 768, n)
+    rsa_mul(field, acc, acc, tail, 1)
+    rt.copy(part, arena + acc, n)
+    rsa_product(field, arena, 6 * n, part, q, n)
+    let carry = rsa_plus(out, out, arena + 6 * n, 0xffffffffffffffff, 2 * n)
+
+    let w = 2 * n
+    rt.copy(arena, modulus, w)
+    rsa_field(field, arena, w)
+    rsa_constant(field, 3 * w, r.bits - 1)
+    rt.copy(arena + 4 * w, out, w)
+    rsa_mul(field, 5 * w, 4 * w, 3 * w, 1)
+    rsa_power(field, 6 * w, 5 * w, r.exponent)
+    rsa_mul(field, 6 * w, 6 * w, 4 * w, 1)
+    let mut bad = 0
+    let mut i = 0
+    while i < w {
+        bad = bad | (rt.load64(arena + 6 * w + i) ^ rt.load64(input + i))
+        i = i + 8
+    }
+    rt.wipe(arena, 7296)
+    rt.wipe(part, 256)
+    let ok = bad == 0
+    if !ok {
+        rt.wipe(out, 512)
+    }
+    ok
+}
+
+// EMSA-PSS-ENCODE with MGF1 over the message hash and a random salt of its length.
+@private_kernel
+fn rsa_pss_encode(em: u64, k: u64, bits: u64, digest: u64, hash: u64) -> bool noalloc {
+    let n = (bits + 7) >> 3
+    let start = em + k - n
+    let masked = n - hash - 1
+    let h = start + masked
+    let input = rt.stack_alloc(136, 8)
+    let counter = rt.stack_alloc(8, 8)
+    let mask = rt.stack_alloc(64, 8)
+    rt.zero(em, k)
+    rt.store8(h - hash - 1, 1)
+    if !draw(h - hash, hash) {
+        entropy_stop()
+    }
+    rt.zero(input, 8)
+    rt.copy(input + 8, digest, hash)
+    rt.copy(input + 8 + hash, h - hash, hash)
+    let mut ok = hash_bytes(hash, input, 8 + 2 * hash, h)
+    let mut at = 0
+    let mut round = 0
+    while ok && at < masked {
+        big_endian(counter, 4, round)
+        ok = hash_pair(hash, h, hash, counter, 4, mask)
+        let mut i = 0
+        while i < hash && at < masked {
+            rt.store8(start + at, rt.load8(start + at) ^ rt.load8(mask + i))
+            at = at + 1
+            i = i + 1
+        }
+        round = round + 1
+    }
+    rt.store8(start, rt.load8(start) & (255 >> (8 * n - bits)))
+    rt.store8(em + k - 1, 188)
+    ok
+}
+
+// Sign with PKCS#1 v1.5 and SHA-256 when `scheme` is zero, else with the TLS
+// rsa_pss_rsae scheme it names. Writes the modulus size only when it returns true.
+@private_kernel
+fn rsa_sign(key: u64, scheme: u64, data: u64, len: u64, out: u64) -> bool noalloc {
+    let r = rt.borrow(RsaKey, key)
+    let k = r.size
+    let hash = if scheme == 0 {
+        32
+    } else {
+        ((scheme & 15) - 2) * 16
+    }
+    let digest = rt.stack_alloc(64, 8)
+    let em = rt.stack_alloc(512, 8)
+    let input = rt.stack_alloc(512, 8)
+    let answer = rt.stack_alloc(512, 8)
+    let mut ok = hash_bytes(hash, data, len, digest)
+    if ok && scheme == 0 {
+        rt.store16(em, 0x100)
+        let mut i = 2
+        while i < k - 52 {
+            rt.store8(em + i, 255)
+            i = i + 1
+        }
+        rt.store8(em + k - 52, 0)
+        rt.copy(em + k - 51, rt.global(digest_info), 19)
+        rt.copy(em + k - 32, digest, 32)
+    } else if ok {
+        ok = rsa_pss_encode(em, k, r.bits - 1, digest, hash)
+    }
+    if ok {
+        rsa_words(input, 512, em, k)
+        ok = rsa_private(key, input, answer)
+    }
+    if ok {
+        rsa_bytes(out, k, answer)
+    }
+    ok
+}
+
+// A copy of the key document, so that its checks run outside the secret lock.
+@private_kernel
+fn rsa_snapshot(h: u64, doc: u64) -> u64 noalloc {
+    let size = rt.load64(h + 24)
+    if size <= 2560 {
+        rt.copy(doc, material(h), size)
+        size
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn rsa_signature(ctx: u64, id: u64, msg: u64, out: u64, site: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let doc = rt.stack_alloc(2560, 8)
+    let key = rt.stack_alloc(1824, 8)
+    acquire(cfg)
+    let h = secret_at(cfg, id)
+    let allowed = signing_authority(h, 2, false)
+    let size = if allowed {
+        rsa_snapshot(h, doc)
+    } else {
+        0
+    }
+    release(cfg)
+    let mut answer = denied()
+    if allowed {
+        if !signing_work(ctx, 2, rt.load64(msg + 8), site) {
+            answer = cancelled()
+        } else if !rsa_load(doc, size, key) {
+            answer = result(0, 2, 0)
+        } else {
+            let k = rt.borrow(RsaKey, key).size
+            if spare(out) < k {
+                answer = result(k, 4, spare(out))
+            } else if rsa_sign(key, 0, rt.load64(msg), rt.load64(msg + 8), tail_ptr(out)) {
+                advance(out, k)
+                answer = result(k, 0, 0)
+            } else {
+                answer = result(0, 2, 0)
+            }
+        }
+    }
+    rt.wipe(doc, 2560)
+    rt.wipe(key, 1824)
+    answer
+}
+
+// The DER RSAPublicKey of the key in `doc`, or zero when the key is not valid.
+@private_kernel
+fn rsa_public_key(doc: u64, size: u64, out: u64) -> u64 noalloc {
+    let key = rt.stack_alloc(1824, 8)
+    let spans = rt.stack_alloc(144, 8)
+    let mut n = 0
+    if rsa_load(doc, size, key) && rsa_document(doc, size, spans) {
+        let at = rt.load64(spans + 128)
+        n = rt.load64(spans + 136) - at
+        big_endian(out, 4, 0x30820000 | n)
+        rt.copy(out + 4, at, n)
+        n = n + 4
+    }
+    rt.wipe(key, 1824)
+    n
+}
+
+// Whether a loaded key is the one a certificate names.
+@private_kernel
+fn rsa_matches(key: u64, public: u64, size: u64) -> bool noalloc {
+    let r = rt.borrow(RsaKey, key)
+    let parts = rt.stack_alloc(24, 8)
+    let modulus = rt.stack_alloc(512, 8)
+    let mut ok = rsa_key(public, size, parts)
+        && rt.load64(parts + 8) == r.size
+        && rt.load64(parts + 16) == r.exponent
+    if ok {
+        rsa_bytes(modulus, r.size, key + bytes[RsaKey])
+        ok = same(modulus, rt.load64(parts), r.size)
+    }
+    ok
+}

@@ -181,7 +181,7 @@ client has, as `accept_verified` stands beside `accept`
   its validity and its name belongs to the server.
 - **Key.** `key` is a `Secret[Bytes]` whose policy holds `mtls_client_id(<patterns>)` with a
   pattern that covers `name` (the use, below). Its bytes are a PKCS#8 private key of a kind
-  `tls.accept` takes, under the same RSA modulus range, so an ML-DSA-65 key gives
+  `tls.accept` takes, with TLS-5's rules for RSA private keys, so an ML-DSA-65 key gives
   `Tls(Key)`. Its public half must be the leaf's subject public key. The signature is
   `ed25519`, `ecdsa_secp256r1_sha256` or RSA-PSS-RSAE with SHA-512, SHA-384 or SHA-256,
   selected in provider preference order from the `signature_algorithms` of the server's
@@ -227,7 +227,7 @@ These results join `connect`'s table:
 
 | case | result |
 |---|---|
-| `key` is not PKCS#8 of a supported kind, its public key is not the leaf's, or the leaf does not parse | `Tls(Key)`, before the provider sends any byte |
+| `key` is not PKCS#8 of a supported kind, its public key is not the leaf's, the leaf does not parse, or an RSA signature fails its check | `Tls(Key)`, before the provider sends any byte |
 | the server sent no CertificateRequest | `Tls(Unrequested)` |
 | the server's request names no signature scheme `key` signs | `Tls(Protocol(0))` |
 
@@ -671,8 +671,8 @@ derived from them, and refunds the charge that `seal` or the derivation admitted
 derived values are the expanded AEAD keys cached for the bytes, and the HMAC, HKDF and
 key-wrap keys built from them. A key built for one operation is zeroed when that
 operation returns. A child of a derivation is a separate secret with its own release.
-RSA and Ed25519 key pairs are not zeroed: `secret.sign` parses them into heap memory that
-the cryptography library does not clear.
+Ed25519 key pairs are not zeroed: `secret.sign` parses them into heap memory that the
+cryptography library does not clear.
 
 A release is not a provider operation: it passes no replay point, takes no step and cannot
 fail. Its refund is a `refund` take in the stream of the unit that pays the charge, at the
@@ -874,7 +874,7 @@ seal, and `sign(<alg>)` in its policy fixes the algorithm:
 | --- | --- | --- | --- |
 | `Ed25519` | Ed25519 (RFC 8032 §5.1) | PKCS#8 v1 or v2 with the RFC 8410 OID | 64 bytes |
 | `P256` | ECDSA over P-256 with SHA-256 (JWS `ES256`). Host `Random` supplies fresh randomness. Virtual `Random` selects RFC 6979 | PKCS#8 with an RFC 5915 EC key | 64 bytes, `r ‖ s` |
-| `Rs256` | RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 §8.2, JWS `RS256`) | PKCS#8 RSA key with a modulus of 2,048 through 4,096 bits, the range the signing provider accepts | the modulus length |
+| `Rs256` | RSASSA-PKCS1-v1_5 with SHA-256 (RFC 8017 §8.2, JWS `RS256`) | PKCS#8 RSA key (RSA private keys, below) | the modulus length |
 | `MlDsa65` | ML-DSA-65 hedged signing: `ML-DSA.Sign` (FIPS 204 Algorithm 2) with the empty context, that is `ML-DSA.Sign_internal(sk, 00 00 ‖ msg, rnd)` with `sk` from `ML-DSA.KeyGen_internal(ξ)`. The 32-byte `rnd` comes from `r` (TLS-8) | the 54-byte seed form, exactly (signing keys, below) | 3309 bytes, as `mldsa65.verify` takes them ([core cryptography](core-crypto.md#ml-dsa-65)) |
 
 The results, decided in this order:
@@ -895,7 +895,25 @@ The results, decided in this order:
 - `Capacity(c)`: the blob or signature does not fit the spare of `out`, with its length
   as `requested` and the spare as `available`; nothing is appended.
 
-The last four are deliveries. Wrapping and unwrapping pass the replay point
+The last four are deliveries.
+
+**RSA private keys.** `secret.sign`, `secret.public_key`, `tls.accept` and a client
+certificate take the same keys: at most 2,560 bytes of PKCS#8 version 0 holding a two-prime
+`RSAPrivateKey` (RFC 8017 Appendix A.1.2) in DER, with a modulus of 2,048 through 4,096 bits
+and an odd public exponent of at least 3 and below `2^33`. Each prime has half the modulus's bits,
+rounded up, or fewer, and the private exponent and the CRT components must agree with `n`,
+`e` and the primes. Anything else is not a key of its kind: `Invalid` for `secret.sign` and
+`secret.public_key`, `Tls(Key)` for a handshake. A signature blinds its base with fresh host
+randomness and is checked with the public key before any byte of it leaves the provider. If
+the check fails, as it does when a factor is not prime or the computation went wrong, the
+result is again `Invalid` or `Tls(Key)` and nothing is released. The blinding and the PSS
+salt are not drawn from the program's `Random`. Time and memory addresses depend on the DER
+lengths of the key's integers, `n` and `e`, and on no other part of the key.
+
+These RSA private-key operations have not been externally audited. Until they are, Hirsel
+makes no production or 1.0 security claim for them.
+
+Wrapping and unwrapping pass the replay point
 ([CAP-8](capabilities.md#cap-8-the-replay-point)). Signing follows TLS-8's rule
 for the key and `Random`. A recording keeps provider outputs and designation origins.
 A replay delivers the recorded blob, signature or designation from the tape
@@ -2591,7 +2609,8 @@ owner-readable. [Credential recordings](../recording.md#credentials).
 
 **Timing.** Payload cryptography, PRFs, tag and Finished comparisons, and
 X25519 and P-256 scalar multiplication run in constant time with respect to
-secret values. All supported CPU paths produce the same bytes.
+secret values. So do RSA private-key operations, except for the DER lengths of the
+key's integers (TLS-5). All supported CPU paths produce the same bytes.
 
 **Packet cost.** The non-recording release build has a cost target on x86-64 with VAES and
 VPCLMULQDQ. In-place and into-buffer seal and open of a 1,200-byte QUIC
@@ -2750,10 +2769,11 @@ name the program chooses whether to decline or to serve a default certificate.
   critical extension it does not know, such as RFC 8737's acmeIdentifier, is
   served.
 - **Key.** `key` is a `Secret[Bytes]` whose policy holds `tls_serve` (TLS-5). Its bytes are a
-  PKCS#8 private key of one of TLS-5's signing kinds other than ML-DSA-65, subject to the
-  same RSA modulus range. The server offers no ML-DSA signature scheme, so an ML-DSA-65
-  key gives `Tls(Key)`. Its public half must be the leaf's subject public
-  key. Under RFC 8446 §4.2.3 the supported signatures are `ed25519`,
+  PKCS#8 private key of one of TLS-5's signing kinds other than ML-DSA-65. An RSA key follows
+  TLS-5's rules for RSA private keys. **RSA private-key operations have not been externally
+  audited and carry no production or 1.0 security claim until they are.** The server offers
+  no ML-DSA signature scheme, so an ML-DSA-65 key gives `Tls(Key)`. Its public half must be
+  the leaf's subject public key. Under RFC 8446 §4.2.3 the supported signatures are `ed25519`,
   `ecdsa_secp256r1_sha256` and RSA-PSS-RSAE with SHA-512, SHA-384 or SHA-256,
   selected in provider preference order from the client's offer.
 - **ALPN.** `alpn` lists the protocols the server supports, in its order of preference,
@@ -2806,7 +2826,7 @@ When the provider is asked to perform the handshake, these failures are possible
 
 | case | result |
 |---|---|
-| `key` is not PKCS#8 of a supported kind, its public key is not the leaf's, or the leaf does not parse | `Tls(Key)`. A fatal `internal_error` alert is attempted, and no ServerHello is sent. |
+| `key` is not PKCS#8 of a supported kind, its public key is not the leaf's, the leaf does not parse, or an RSA signature fails its check | `Tls(Key)`. A fatal `internal_error` alert is attempted, and no ServerHello is sent. |
 | the client's offer leaves no common version, cipher suite, group or signature scheme | `Tls(Protocol(0))` |
 | the client offered ALPN and nothing matched | `Tls(Protocol(120))`, after sending that alert |
 | the client sent a fatal alert | `Tls(Protocol(d))` |

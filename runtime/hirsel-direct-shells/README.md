@@ -851,7 +851,7 @@ Clients verify and offer ECDSA P-256/SHA-256 and P-384/SHA-384, RSA-PSS
 with SHA-256, SHA-384 or SHA-512, and Ed25519. RSA keys span 2048 to 8192
 bits. Leaf-first DER chains may also carry RSA PKCS#1 v1.5 signatures and
 pair any of the three hashes with either curve. Servers and presenting
-clients sign only with P-256 or Ed25519 keys. Unsupported certificate
+clients sign with P-256, Ed25519 or 2048 to 4096-bit RSA keys. Unsupported certificate
 algorithms and unhandled critical extensions fail verification. System
 roots come from `/etc/ssl/certs/ca-certificates.crt` on Linux and
 `/etc/ssl/cert.pem` on Darwin. On Linux a set `SSL_CERT_FILE` replaces

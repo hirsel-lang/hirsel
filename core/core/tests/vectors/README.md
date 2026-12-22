@@ -28,6 +28,15 @@ licence, and file SHA-256. These vectors check functional correctness and wire i
 
 (Also vendored from Wycheproof: `mldsa65/mldsa_65_{sign_seed,verify}_test.json`, `mlkem/mlkem_768_encaps.json.gz`, and `rsa/rsa_*_test.json`.)
 
+The RSA signing files hold the SHA-256 groups of the upstream file of the same name without
+`_sha256`. The PEM and JWK forms of each key and `keyDer` are removed.
+
+| File | Cases | Upstream SHA-256 | File SHA-256 |
+| --- | ---: | --- | --- |
+| `rsa/rsa_pkcs1_2048_sig_gen_sha256_test.json` | 10 | `587b3d27d3429f2118cb02818da4d08eb3f36f50c747939eb550fae4337ccbf0` | `45d405edbc1f218638f6ef4332150a66e82bb566192d279bf44474f345bbb5ae` |
+| `rsa/rsa_pkcs1_3072_sig_gen_sha256_test.json` | 9 | `45153219d486fd135d35aa968a957a0c015c7829e8dc59bea5f87e6c30912677` | `13afe04ca291287179eff666949235114b9f727c28a6ec733e32710458e44c03` |
+| `rsa/rsa_pkcs1_4096_sig_gen_sha256_test.json` | 8 | `f13eadbec6c45291cb33e6b2fa0a0c2b862d0bd2eaec29f930d3b78067cd48c7` | `da6c1a39589cf9f1983b44388459d57ea52ba99749c75d53f5c7235accfc4c94` |
+
 ## NIST CAVP
 
 All NIST CAVP archives are U.S. government works in the public domain.
@@ -50,6 +59,10 @@ All NIST CAVP archives are U.S. government works in the public domain.
 - **ECC CDH Primitive (SP 800-56A):** `https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/components/ecccdhtestvectors.zip`
   - Archive SHA-256: `5fff092551f2d72e89a3d9362711878708f9a14b502f0dfae819649105b0ea39`
   - `p256/KAS_ECC_CDH_PrimitiveTest.txt` (verbatim; 25 `[P-256]` cases executed): `456068d3f8aad8ac62a03d19ed3173f00ad51f42b51aeab4753c20f30c01cf23`
+- **RSA SigGen PKCS#1 v1.5 (FIPS 186-3):** `https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/dss/186-3rsatestvectors.zip`
+  - Archive SHA-256: `8405aeb3572a4f98ed4b1a3ccb3f2f49e725462dd28ec4759d6a15d88855d19c`
+  - Source file `SigGen15_186-3.txt` SHA-256: `19c49b8fc7102cc12476e215854cd228f1f8c0d316f0ea2df6c183f167e9724a`
+  - `rsa/SigGen15-SHA256.txt` (SHA-256 cases, 10 each at 2048 and 3072 bits): `7531467a9fe3dacd1960e7ea96ba7c9ecb58973a7d58a4adeb34496e9204ae39`
 
 ## NIST ACVP-Server
 
