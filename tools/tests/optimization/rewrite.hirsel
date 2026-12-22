@@ -122,12 +122,57 @@ fn rewrite(s: Suite) -> Result[(), String] waits {
     )
 }
 
+const PROJECT: String = "proofs/checked-ir"
+
+// Elaborates the contract planned in `plan` with the pinned Lean project and returns the
+// compressed export that extends the shared proof base.
+fn lean_proof(s: Suite, plan: String) -> Result[Bytes, String] waits {
+    let _ = std.dir.create_dir_all(s.work, "lean/CheckedIR") ?=> |_| "cannot create lean"
+    let mut found: List[std.dir.Entry] = []
+    std.dir.list(s.repo, mut found, Some("\(PROJECT)/CheckedIR"))
+        ?=> |_| "cannot list the Lean project"
+    for entry in found {
+        let name = "CheckedIR/\(entry.name)"
+        put(s.work, "lean/\(name)", text(s.repo, "\(PROJECT)/\(name)")?)?
+    }
+    for name in ["lakefile.toml", "lake-manifest.json", "lean-toolchain"] {
+        put(s.work, "lean/\(name)", text(s.repo, "\(PROJECT)/\(name)")?)?
+    }
+    for (
+        from,
+        to,
+    ) in [
+        ("\(OFFSET).contract.lean", "PropertyContract.lean"),
+        ("evidence.json", "evidence.json"),
+        ("rule.json", "rule.json"),
+    ] {
+        put(s.work, "lean/CheckedIR/\(to)", text(s.work, "\(plan)/\(from)")?)?
+    }
+    let module = "CheckedIR.PropertyContract"
+    let _ = output(s, "lake", "lean", ["--no-cache", "--wfail", "build", clone(module)], 0)?
+    let pins = text(s.repo, "\(PROJECT)/contracts.json")?
+    let mut words: List[String] = ["env", "leanexport", take module, "--"]
+    for root in items(pins, "/consumers/lean4/base/roots")? {
+        list.push(mut words, get_text(root, "")?)
+    }
+    list.push(mut words, "CheckedIR.propertyProof")
+    let (export, _) = output(s, "lake", "lean", words, 0)?
+    let base = number(pins, "/consumers/lean4/base/bytes")?
+    want(list.len(export) > base, "the export does not extend the shared base")?
+    let mut frame: Bytes = []
+    std.zstd.encode(
+        mut frame,
+        list.slice(export, base, list.len(export)),
+        option.unwrap(std.zstd.checked_level(3)),
+    )
+    Ok(take frame)
+}
+
 fn proof(s: Suite) -> Result[(), String] waits {
     rewrite_package(s, "proved")?
     evidence(s, "proved", "proved-claims")?
     let _ = std.dir.create_dir_all(s.work, "proof") ?=> |_| "cannot create proof"
     put(s.work, "proof/evidence.json", text(s.work, "proved-claims/\(OFFSET).json")?)?
-    let mut words: List[String] = ["verify", "--maintain", "proof", "--explain"]
     let bound: List[
         String,
     ] = [
@@ -138,15 +183,46 @@ fn proof(s: Suite) -> Result[(), String] waits {
         "--property", "proved-claims/\(OFFSET).property.json",
         "--rule", "proved-claims/\(OFFSET).rule.json",
     ]
-    for word in bound {
-        list.push(mut words, clone(word))
+    let maintain: List[String] = ["verify", "--maintain", "proof", "--explain"]
+    let plan = joined(joined(maintain, ["--out", "plan"]), bound)
+    let open = hirsel(s, plan, 3)?.stdout
+    want(
+        get_text(open, "/verdict")?
+            == "inconclusive", "a plan without a proof must stay open: \(open)",
+    )?
+    let _ = std.file.write(s.work, "proof/proof.zst", lean_proof(s, "plan")?)
+        ?=> |_| "cannot write the proof"
+    let kept = hirsel(s, joined(maintain, bound), 0)?.stdout
+    want(
+        get_text(kept, "/verdict")? == "proved"
+            && get_text(kept, "/maintenance/proved_by")?
+                == "recheck_existing", "the rewrite was not proved: \(kept)",
+    )?
+    let again = hirsel(s, joined(["verify", "--recheck", "proof", "--json"], bound), 0)?.stdout
+    want(get_text(again, "/verdict")? == "proved", "the recheck disagrees: \(again)")?
+
+    // The proof is about the image it names, not about the claim alone.
+    rewrite_package(s, "moved")?
+    put(s.work, "moved/unit.hirsel", "pub const SLOTS: u64 = 8192\n")?
+    evidence(s, "moved", "moved-claims")?
+    let other: List[
+        String,
+    ] = [
+        "--only",
+        clone(OFFSET),
+        "--image",
+        "moved-claims/image",
+        "--property", "proved-claims/\(OFFSET).property.json",
+        "--rule", "proved-claims/\(OFFSET).rule.json",
+    ]
+    let _ = hirsel(s, joined(["verify", "--recheck", "proof", "--json"], other), 1)?
+    Ok(())
+}
+
+fn joined(head: List[String], tail: List[String]) -> List[String] {
+    let mut out = clone(head)
+    for word in tail {
+        list.push(mut out, clone(word))
     }
-    let first = hirsel(s, words, 0)?.stdout
-    want(get_text(first, "/verdict")? == "proved", "the rewrite was not proved: \(first)")?
-    let mut again: List[String] = ["verify", "--recheck", "proof", "--json"]
-    for word in bound {
-        list.push(mut again, clone(word))
-    }
-    let second = hirsel(s, again, 0)?.stdout
-    want(get_text(second, "/verdict")? == "proved", "the recheck disagrees: \(second)")
+    take out
 }

@@ -60,7 +60,9 @@ succeed:
     `frame`, `status`, `returns`, `calls`, `fails`. `code_sha256` hashes the
     member's bytes at their final placed file offset
     `text_offset + prefix_bytes + link_offset` in the returned image.
-  - `body_sha256`: SHA-256 of canonical `{signature, dependencies, body}`.
+  - `body_sha256`: SHA-256 of canonical `{signature, dependencies, body}`. The body
+    leaves out source positions and the calls embedded in it. No claim reads them.
+    `hirsel prof annotate` serves them from debug data.
   - `build`: `mode`, `relink`, `compiled`, `reused`, `unit_count`,
     `sources_sha256`, `shell_bytes`, `shell_sha256`, `shell_descriptor_sha256`,
     `image_bytes`, `image_sha256`, and the final placement `text_offset`,
@@ -129,7 +131,24 @@ Exit codes: `0` proved, `1` rejected, `2` invalid usage or unreadable input,
 `3` refused (missing or mismatched installed base or checker). `verify_cli.py`
 accepts a claim only when this recheck proves it, and installs the base (cut
 from the pinned export prefix) and the pinned checker beside the staged
-development launcher first. Release toolchains do not ship them yet.
+development launcher first.
+
+`hirsel self-host stage --proof-checker CHECKER BASE` stages both into a new kit. `CHECKER`
+is the pinned toolchain's `con-leche` and `BASE` the raw export of
+`CheckedIR.TypedClaim`. The stage refuses a file that differs from its pin in
+`contracts.json`:
+
+```bash
+cd proofs/checked-ir
+lake build CheckedIR.TypedClaim
+jq -r '.consumers.lean4.base.roots[]' contracts.json \
+  | xargs lake env leanexport CheckedIR.TypedClaim -- > ../../target/base.export
+install -m 500 "$(lake env printenv LEAN_SYSROOT)/bin/con-leche" ../../target/con-leche
+cd ../..
+hirsel self-host stage --proof-checker target/con-leche target/base.export --out target/kit
+```
+
+A kit staged without the option holds neither, and `--recheck` exits `3`.
 
 ## Executable Properties, Proof Maintenance, and Untrusted Suggestions
 
@@ -177,6 +196,11 @@ hirsel verify --maintain DIR --only CLAIM --property FILE --rule FILE --image FI
      or introduces `opaque` constants, keeping every exported proof suffix
      compatible with offline `con-leche --verified` and the pinned 3-axiom set
      `[Classical.choice, Quot.sound, propext]`.
+   The command runs no prover. Build the emitted contract as
+   `CheckedIR.PropertyContract` in the pinned Lean project, beside the planned
+   `evidence.json` and `rule.json`. Export it with the base roots followed by
+   `CheckedIR.propertyProof`. Compress the bytes after the pinned base into
+   `DIR/proof.zst`, then run `--maintain` again for the verdict.
 4. **Honest verdicts and typed remaining obligations**: `hirsel.verify.explain.v1`
    always distinguishes `proved` (`exit 0`), `replayed_counterexample` (`exit 1`),
    `inconclusive` (`exit 3`, with `remaining_obligations` populated as
