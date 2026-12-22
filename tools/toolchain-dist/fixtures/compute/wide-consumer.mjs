@@ -28,7 +28,17 @@ assert.deepEqual(dest, encoded);
 const oversize = new Uint8Array(descriptor.wireBytes + 1);
 assert.throws(() => binding.call.modules.ledger.entries.batch([oversize], limits), RangeError);
 assert.deepEqual(binding.rawInto.modules.ledger.entries.batch(dest, oversize, limits),
-    {tag: 'Refused', error: {kind: 'WireLimit'}});
+    {tag: 'Refused', error: {kind: 'WireLimit', required: 4194305n, limit: 4194304n}});
+// A result of n bytes carries a u32 length, so this one needs a byte more than the wire holds.
+const over = 4194301n;
+assert.deepEqual(binding.call.modules.ledger.entries.filled(over, limits),
+    {tag: 'Refused', error: {kind: 'WireLimit', required: 4194305n, limit: 4194304n}});
+// The value and its encoded frame are held together.
+const full = binding.call.modules.ledger.entries.filled(over - 1n, {...limits, bytes: 16_777_216n});
+assert.equal(full.tag, 'Returned');
+assert.equal(full.value.length, 4194300);
+const overFrame = Buffer.alloc(8);
+overFrame.writeBigUInt64LE(over);
 const parityPayload = new Uint8Array(1_100_000);
 for (let i = 0; i < parityPayload.length; i++) parityPayload[i] = (i * 17 + 3) & 0xff;
 const parityFrame = new Uint8Array(8 + parityPayload.length);
@@ -38,4 +48,5 @@ pdv.setUint32(4, parityPayload.length, true);
 parityFrame.set(parityPayload, 8);
 await writeFile(new URL('./wide-parity.json', import.meta.url), JSON.stringify([
     {export: 'app.example/compute_dx@1/ledger/batch', input: Buffer.from(parityFrame).toString('hex')},
+    {export: 'app.example/compute_dx@1/ledger/filled', input: overFrame.toString('hex')},
 ]));

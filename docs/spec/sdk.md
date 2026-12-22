@@ -1541,6 +1541,7 @@ messageOffset:u32, messageBytes:u32` in that order. Unused words are zero.
 | Stack | 9 | Site. |
 | Truncated, Invalid, Utf8, Duplicate, Trailing, Schema, Value | 16 through 22 | SEM-10 byte offset in a. |
 | CountOverflow | 23 | Unrepresentable count in a. |
+| WireLimit | 24 | Encoded result bytes in a and the profile's `wire_bytes` in b. Only with status 5. |
 | HostMemory | 32 | Run stop in the control record. |
 | Null | 33 | Run stop in the control record. |
 
@@ -1760,7 +1761,10 @@ retires nothing. The copying form stays the default, and it is unchanged. The
 before and declares `scoped<R>(...args: [...A, use: (outcome: O) => R]): R`.
 
 The outcome tags are `Returned`, `Failed`, `Refused` and `Stopped`. Details
-preserve the primary cause and its cleanup causes in order. Ordinary release
+preserve the primary cause and its cleanup causes in order. An encoded input or
+result over the profile's `wire_bytes` is
+`{tag: 'Refused', error: {kind: 'WireLimit', required, limit}}`, where `required`
+is its encoded size and `limit` is `wire_bytes`, both `bigint` bytes. Ordinary release
 clears the invocation even when a caller conversion throws. A run stop,
 HostMemory or Null, retires the instance. A trap or invalid ABI projection raises `EngineFault` and retires
 the instance. `index.js` exports the `EngineFault` class and `index.d.ts`

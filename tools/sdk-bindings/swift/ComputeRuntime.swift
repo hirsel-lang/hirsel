@@ -29,8 +29,8 @@ public enum ComputeFrameError: UInt32, Sendable, Equatable {
 }
 
 public enum ComputeRefusal: Sendable, Equatable {
-    /// The argument frame or the result exceeded the descriptor's wire limit.
-    case wireLimit
+    /// The bytes the argument frame or the result needs, over the descriptor's wire limit.
+    case wireLimit(required: UInt64, limit: UInt64)
     case frame(ComputeFrameError, offset: UInt64)
     /// A step or view whose byte budget is below the bytes its machine holds. Nothing ran.
     case held(required: UInt64)
@@ -250,7 +250,9 @@ final class ComputeSeat: @unchecked Sendable {
     {
         try exclusive {
             if machine && instance == nil { throw ComputeUsageError.notHeld }
-            if input.count > Int(product.wireBytes) { return .refused(.wireLimit) }
+            if input.count > Int(product.wireBytes) {
+                return .refused(.wireLimit(required: UInt64(input.count), limit: UInt64(product.wireBytes)))
+            }
             let live = try instance ?? ComputeInstance(product)
             instance = live
             do {
@@ -326,10 +328,6 @@ final class ComputeSeat: @unchecked Sendable {
     private func details(_ live: ComputeInstance, _ status: UInt32) throws -> ComputeOutcome<Data> {
         let first = try live.control(3)
         try abi(zero(first, 2, 6), "partial result on failure")
-        if status == 5 {
-            try abi(first[6] == 0, "invalid wire refusal")
-            return .refused(.wireLimit)
-        }
         var causes: [ComputeCause] = []
         var refusal: ComputeRefusal?
         // A distinct nonempty cause record fits in the instance's memory for each detail.
@@ -355,6 +353,11 @@ final class ComputeSeat: @unchecked Sendable {
                     throw ComputeEngineFault(message: "invalid codec refusal")
                 }
                 refusal = .frame(frame, offset: a)
+                continue
+            }
+            if status == 5 {
+                try abi(index == 0 && kind == 24, "invalid wire refusal")
+                refusal = .wireLimit(required: a, limit: b)
                 continue
             }
             try abi(kind > 0 && kind < 10 && site <= product.sites, "invalid failure kind or site")
