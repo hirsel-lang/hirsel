@@ -2648,7 +2648,8 @@ SCTP uses [`crc32c.update`](../../core/std/api/crc32c.md).
 
 - [Agreement and packet cipher laws](../../core/std/tests/secret_agree.hirsel)
 - [Agreement vectors](../../core/vector-tests/core_cases/agreement.hirsel)
-- [DTLS 1.2 and SRTP laws](../../core/std/tests/dtls12_srtp.hirsel)
+- [DTLS 1.2 laws](../../core/std/tests/dtls12.hirsel)
+- [SRTP laws](../../core/std/tests/dtls12_srtp.hirsel)
 - [SFrame schedule laws](../../core/std/tests/sframe_schedule.hirsel)
 
 ### TLS-9: Server handshake

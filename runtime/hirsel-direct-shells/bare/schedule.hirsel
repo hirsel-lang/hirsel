@@ -1,7 +1,10 @@
 // Schedule payload: profile, suite, local side, active spaces, directions,
-// exported master, early-only, retired Handshake, then the current extract (offset 64).
+// exported master, no key update, retired Handshake, then the current extract
+// (offset 64).
 // Each 200-byte space holds client/server traffic, the original secrets
 // for QUIC header protection, and the send epoch's domain ledger.
+// Profile 4 is DTLS 1.2. Its only space holds client/server keys and IVs and,
+// at offset 96, the epoch number. Offset 64 holds its master secret.
 @private_kernel
 fn epoch(s: u64, space: u64) -> u64 noalloc {
     s + 112 + space * 200
@@ -109,6 +112,37 @@ fn traffic(s: u64, space: u64, hash: u64) -> bool noalloc {
     ok
 }
 
+// Spends the share. Bit 0 reports a shared secret, bit 1 one that the same
+// role already used, and bit 2 a share hidden from observation.
+@private_kernel
+fn agree_share(ctx: u64, share: u64, peer: u64, role: u64, out: u64) -> u64 noalloc {
+    let cfg = config_of(ctx)
+    let entry = agreement_entry(ctx)
+    let held = detach(cfg, share, 6)
+    let mut verdict = 0
+    if held != 0 {
+        let ticket = rt.borrow(Agreement, rt.load64(held + 32))
+        if rt.load64(held + 40) != 0 || ticket.unit != rt.load64(ctx + 520) {
+            verdict = 4
+        }
+        if share_product(held, peer, out) {
+            verdict = verdict
+                | (
+                    if reserve_agreement(ctx, entry, out, role) {
+                        1
+                    } else {
+                        2
+                    }
+                )
+        }
+        consume_share(cfg, held)
+    }
+    if (verdict & 1) == 0 {
+        free_agreement(entry)
+    }
+    verdict
+}
+
 @private_kernel
 fn handshake(
     ctx: u64,
@@ -151,43 +185,24 @@ fn handshake(
         if p == 0 {
             answer = result(a.requested, 0x100000005, a.available)
         } else {
-            let entry = if pq {
-                0
-            } else {
-                agreement_entry(ctx)
-            }
-            let held = detach(
-                cfg,
-                share,
-                if pq {
-                    8 + side
-                } else {
-                    6
-                },
-            )
-            let mut ok = held != 0
+            let mut ok = false
             let mut conflict = false
             let mut ikm_len = 32
-            if ok {
-                if pq {
+            if pq {
+                let held = detach(cfg, share, 8 + side)
+                ok = held != 0
+                if ok {
                     ikm_len = rt.load64(held + 24)
                     rt.copy(tmp + 96, held + 56, ikm_len)
                     destroy(held)
-                } else {
-                    let ticket = rt.borrow(Agreement, rt.load64(held + 32))
-                    hidden = hidden
-                        || rt.load64(held + 40) != 0
-                        || ticket.unit != rt.load64(ctx + 520)
-                    ok = share_product(held, peer, tmp + 96)
-                    conflict = ok && !reserve_agreement(ctx, entry, tmp + 96, side + 1)
-                    consume_share(cfg, held)
                 }
-            }
-            if !pq && (!ok || conflict) {
-                free_agreement(entry)
+            } else {
+                let verdict = agree_share(ctx, share, peer, side + 1, tmp + 96)
+                ok = (verdict & 1) != 0
+                conflict = (verdict & 2) != 0
+                hidden = hidden || (verdict & 4) != 0
             }
             ok = ok
-                && !conflict
                 && next_secret(profile, n, tmp + 48, tmp + 96, ikm_len, p + 120)
                 && traffic(p + 56, 1, hash)
             if !hidden {
@@ -247,6 +262,62 @@ pub fn hirsel_core_tls_handshake_psk(
     } else {
         handshake(ctx, profile, suite, side, share, peer, hash, early, false, site)
     }
+}
+
+// RFC 6347 over the RFC 5246 key schedule. A null session hash selects the
+// ordinary master secret.
+@private_kernel
+pub fn hirsel_core_schedule_dtls12(
+    ctx: u64,
+    suite: u64,
+    side: u64,
+    number: u16,
+    share: u64,
+    peer: u64,
+    client: u64,
+    server: u64,
+    hash: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    let n = digest_size(suite)
+    let shared = rt.stack_alloc(32, 8)
+    let mut answer = result(0, 0x100000002, 0)
+    if suite <= 2
+        && side < 2
+        && rt.load64(client + 8) == 32
+        && rt.load64(server + 8) == 32
+        && (hash == 0 || rt.load64(hash + 8) == n) {
+        let a = allocate_schedule(ctx, 4, suite, side, 4, 3, true)
+        let p = a.ptr
+        if p == 0 {
+            answer = result(a.requested, 0x100000005, a.available)
+        } else {
+            let s = p + 56
+            let verdict = agree_share(ctx, share, peer, side + 1, shared)
+            let extended = if hash == 0 {
+                0
+            } else {
+                rt.load64(hash)
+            }
+            let first = rt.load64(client)
+            let second = rt.load64(server)
+            let ok = (verdict & 1) != 0
+                && tls12_master(n, shared, extended, first, second, s + 64)
+                && tls12_keys(suite, s + 64, first, second, epoch(s, 2))
+            rt.store64(epoch(s, 2) + 96, rt.u64(number))
+            rt.store64(s + 48, 1)
+            if (verdict & 4) == 0 {
+                rt.store64(p + 40, 0)
+            }
+            answer = issue(cfg, p, ok)
+            if (verdict & 2) != 0 {
+                answer = result(0, 3, 0)
+            }
+        }
+    }
+    rt.wipe(shared, 32)
+    answer
 }
 
 @private_kernel
@@ -364,24 +435,36 @@ fn finish(ctx: u64, handle: u64, side: u64, hash: u64, buf: u64, verify: bool) -
     let mut answer = result(0, 2, 0)
     acquire(cfg)
     let s = lookup(cfg, handle, 10)
-    if active(s, 1) && side < 2 {
-        let n = digest_size(rt.load64(s + 8))
-        let valid = rt.load64(hash + 8) == n
+    let legacy = s != 0 && rt.load64(s) == 4
+    if (legacy || active(s, 1)) && side < 2 {
+        let size = digest_size(rt.load64(s + 8))
+        let n = if legacy {
+            12
+        } else {
+            size
+        }
+        let valid = rt.load64(hash + 8) == size
         if valid && retired_handshake(s, 1) {
             answer = result(0, 4, 0)
         } else if valid
-            && expand_label(
-                rt.load64(s),
-                n,
-                epoch(s, 1) + side * 48,
-                rt.global(finished_label),
-                8,
-                0,
-                0,
-                tmp,
-                n,
-            )
-            && extract_key(n, tmp, rt.load64(hash), n, tmp + 48) {
+            && (
+                if legacy {
+                    tls12_verify_data(size, s + 64, side, rt.load64(hash), tmp + 48)
+                } else {
+                    expand_label(
+                        rt.load64(s),
+                        n,
+                        epoch(s, 1) + side * 48,
+                        rt.global(finished_label),
+                        8,
+                        0,
+                        0,
+                        tmp,
+                        n,
+                    )
+                        && extract_key(n, tmp, rt.load64(hash), n, tmp + 48)
+                }
+            ) {
             if verify {
                 let good = rt.load64(buf + 8) == n && equal_tag(rt.load64(buf), tmp + 48, n)
                 answer = result(

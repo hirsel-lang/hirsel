@@ -1,11 +1,11 @@
 # Direct shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-[startup table](shell-abi.txt) selects 160 or 217 entries.
+[startup table](shell-abi.txt) selects 161 or 218 entries.
 The protected entry denies calls while the qualification list is empty.
 
 For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
-checks the same 217 functions as Sim and an additional Exec binding.
+checks the same 218 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
 binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
 The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
@@ -347,11 +347,11 @@ It runs the same checks as `darwin-link` in the output directory.
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Network has
-160 slots. Sim and Exec share 217 ordered names. Exec uses the ABI header
+161 slots. Sim and Exec share 218 ordered names. Exec uses the ABI header
 `hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
 Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
-link into `__DATA_CONST,__const` outside the 217 slot exports.
+link into `__DATA_CONST,__const` outside the 218 slot exports.
 
 The cross-link checks the complete slot export list and libSystem-only
 imports for each library and scoped HKDF executable. The Exec link uses
@@ -494,7 +494,7 @@ closes the newly opened descriptor, leaving an existing listener usable.
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
 slot 34 on Network and 56 on Sim and Exec. The export counts remain
-160/217/217. Each non-null operand points to 8-byte-aligned little-endian
+161/218/218. Each non-null operand points to 8-byte-aligned little-endian
 u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 `[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
 blocks stay unchanged on refusal.
@@ -829,7 +829,15 @@ leaf SHA-256 digest and key timestamp. A missed ticket, changed SNI or
 changed suite falls back to a full handshake. A bad binder on a matching
 ticket fails the handshake. The server never advertises or accepts early data.
 
-The live implementation speaks TLS 1.3. Public clients advertise X25519
+The live implementation speaks TLS 1.3. A public client that presents no
+certificate also accepts TLS 1.2 from a server without TLS 1.3: ECDHE with
+AES-GCM or ChaCha20-Poly1305, extended master secret required, full
+handshakes only, no renegotiation, and the RFC 8446 downgrade sentinel
+refused. Because the client offers only X25519 and P-256, a TLS 1.2 server
+that applies RFC 8422 to its certificate refuses to use a P-384 key.
+Bridge profiles, presenting clients and every server stay on TLS 1.3.
+
+Public clients advertise X25519
 and P-256, send an X25519 share first and accept one HelloRetryRequest
 for P-256. The retry keeps the original client random, echoes any cookie
 and binds the final ServerHello to the selected suite and group. Public

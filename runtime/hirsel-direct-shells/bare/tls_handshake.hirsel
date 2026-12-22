@@ -43,6 +43,18 @@ fn tls_read_message(io: u64, encrypted: bool) -> u64 noalloc {
     tag
 }
 
+// The leaf's key lives in the transcript, which reading can move.
+@private_kernel
+fn tls_read_signed(io: u64, encrypted: bool, leaf: u64) -> u64 noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let cert = rt.borrow_mut(TlsCert, leaf)
+    let at = cert.public - s.transcript
+    let tag = tls_read_message(io, encrypted)
+    cert.public = s.transcript + at
+    tag
+}
+
 @private_kernel
 fn tls_emit(io: u64, tag: u64, encrypted: bool, n: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
@@ -171,7 +183,12 @@ fn tls_group(profile: u64) -> u64 noalloc {
 @private_kernel
 fn tls_receipt(stream: u64, auth: u64) -> u64 noalloc {
     let s = rt.borrow(TlsStream, stream)
-    0x304 | (s.group << 16) | ((0x1301 + s.suite) << 32) | (auth << 48)
+    let session = if s.legacy == 0 {
+        0x304 | ((0x1301 + s.suite) << 32)
+    } else {
+        0x303 | (s.legacy << 32)
+    }
+    session | (s.group << 16) | (auth << 48)
 }
 
 @private_kernel
@@ -272,6 +289,21 @@ fn tls_alpn_index(p: u64, n: u64, offered: u64, len: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn tls_select_alpn(stream: u64, offers: u64, alpn: u64) -> bool noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    let mut ok = true
+    if alpn != 0 {
+        let n = number(alpn, 2)
+        ok = n >= 4 && number(alpn + 2, 2) == n - 2 && rt.load8(alpn + 4) == n - 3
+        if ok {
+            s.selected = tls_alpn_index(rt.load64(offers), rt.load64(offers + 8), alpn + 5, n - 3)
+            ok = s.selected != 0
+        }
+    }
+    ok
+}
+
+@private_kernel
 fn tls_p256_share(io: u64, scalar: u64, public: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let candidate = rt.stack_alloc(32, 8)
@@ -320,10 +352,13 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
         rt.store8(p + 34, 0)
         let mut q = p + 35
         let public = s.group == 29 || s.group == 23
+        let legacy = s.legacy != 0
         big_endian(
             q,
             2,
-            if public {
+            if legacy {
+                18
+            } else if public {
                 6
             } else {
                 2
@@ -335,6 +370,11 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
             big_endian(q, 2, 0x1301)
             big_endian(q + 2, 2, 0x1303)
             q = q + 4
+        }
+        if legacy {
+            big_endian(q, 8, 0xc02cc030c02bc02f)
+            big_endian(q + 8, 4, 0xcca9cca8)
+            q = q + 12
         }
         rt.store16(q, 1)
         let extensions = q + 2
@@ -354,12 +394,35 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
             rt.copy(q + 6, rt.load64(offers), len)
             q = q + 6 + len
         }
-        tls_extension(q, 43, 3)
-        big_endian(q + 4, 3, 0x020304)
-        tls_extension(q + 7, 13, 14)
-        big_endian(q + 11, 8, 0x000c040305030804)
-        big_endian(q + 19, 6, 0x080508060807)
-        q = q + 25
+        if legacy {
+            tls_extension(q, 43, 5)
+            big_endian(q + 4, 5, 0x0403040303)
+            tls_extension(q + 9, 23, 0)
+            tls_extension(q + 13, 11, 2)
+            big_endian(q + 17, 2, 0x0100)
+            tls_extension(q + 19, 0xff01, 1)
+            rt.store8(q + 23, 0)
+            tls_extension(q + 24, 13, 20)
+            big_endian(q + 28, 2, 18)
+            big_endian(q + 42, 6, 0x040105010601)
+            q = q + 28
+        } else {
+            tls_extension(q, 43, 3)
+            big_endian(q + 4, 3, 0x020304)
+            tls_extension(q + 7, 13, 14)
+            big_endian(q + 11, 2, 12)
+            q = q + 11
+        }
+        big_endian(q + 2, 6, 0x040305030804)
+        big_endian(q + 8, 6, 0x080708050806)
+        q = q
+            + (
+                if legacy {
+                    20
+                } else {
+                    14
+                }
+            )
         if public {
             tls_extension(q, 10, 6)
             big_endian(q + 4, 6, 0x0004001d0017)
@@ -411,15 +474,24 @@ const tls_retry_random: Inline[
 fn tls_read_reply(io: u64, table: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow_mut(TlsStream, a.stream)
-    let mut ok = tls_read_message(io, false) == 2 && s.left == 0 && s.size >= 40
+    let mut ok = tls_read_message(io, false) == 2 && s.size >= 40
     if ok {
         let p = s.message
-        let suite = number(p + 35, 2)
+        let session = rt.load8(p + 34)
         ok = rt.load16(p) == 0x0303
-            && rt.load8(p + 34) == 0
-            && rt.load8(p + 37) == 0
-            && tls_extensions(p + 38, p + s.size, table)
-        if ok {
+            && (session == 0 || (s.legacy != 0 && session <= 32 && s.size >= 40 + session))
+            && rt.load8(p + 37 + session) == 0
+            && tls_extensions(p + 38 + session, p + s.size, table)
+        let suite = if ok {
+            number(p + 35 + session, 2)
+        } else {
+            0
+        }
+        if ok && s.legacy != 0 && rt.load64(table + 344) == 0 {
+            ok = tls12_reply(io, suite, table)
+        } else if ok && (session != 0 || s.left != 0) {
+            ok = false
+        } else if ok {
             let version = rt.load64(table + 344)
             ok = version != 0
                 && number(version, 2) == 2
@@ -490,7 +562,7 @@ fn tls_retry(io: u64, table: u64, offers: u64, state: u64, random: u64) -> bool 
 @private_kernel
 fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
-    let s = rt.borrow(TlsStream, a.stream)
+    let s = rt.borrow_mut(TlsStream, a.stream)
     let table = rt.stack_alloc(512, 8)
     let ikm = rt.stack_alloc(64, 8)
     let random = rt.stack_alloc(32, 8)
@@ -502,7 +574,10 @@ fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool no
             && tls_read_reply(io, table)
             && !same(s.message + 2, rt.global(tls_retry_random), 32)
     }
-    if ok {
+    if ok && s.legacy > 1 {
+        ok = tls_select_alpn(a.stream, offers, rt.load64(table + 128))
+    } else if ok {
+        s.legacy = 0
         let share = rt.load64(table + 408)
         let len = number(share, 2)
         ok = len >= 4 && number(share + 4, 2) == len - 4 && s.size == 50 + len

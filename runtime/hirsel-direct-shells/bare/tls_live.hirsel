@@ -79,9 +79,7 @@ fn tls_transcript_reserve(stream: u64, need: u64) -> bool noalloc {
         if ok {
             let old = s.transcript
             if old != 0 {
-                if s.used != 0 {
-                    rt.copy(next, old, s.used)
-                }
+                rt.copy(next, old, s.transcript_cap)
                 if s.message >= old && s.message <= old + s.used {
                     s.message = next + (s.message - old)
                 }
@@ -196,11 +194,12 @@ fn tls_send_pair(io: u64, prefix: u64, tail: u64) -> Outcome noalloc {
         } else {
             let state = rt.borrow_mut(TlsStream, a.stream)
             let out = tls_output(a.stream)
+            let text = out + tls_head(a.stream, true)
             if n1 != 0 {
-                rt.copy(out + 5, rt.load64(prefix), n1)
+                rt.copy(text, rt.load64(prefix), n1)
             }
             if n2 != 0 {
-                rt.copy(out + 5 + n1, rt.load64(tail), n2)
+                rt.copy(text + n1, rt.load64(tail), n2)
             }
             state.pending = tls_frame(a.stream, out, 23, true, n)
             if state.pending == 0 {
@@ -217,26 +216,12 @@ fn tls_send_pair(io: u64, prefix: u64, tail: u64) -> Outcome noalloc {
 @private_kernel
 fn tls_encrypted_extensions(io: u64, offers: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
-    let s = rt.borrow_mut(TlsStream, a.stream)
+    let s = rt.borrow(TlsStream, a.stream)
     let table = rt.stack_alloc(512, 8)
     let mut ok = tls_read_message(io, true) == 8
         && tls_extensions(s.message, s.message + s.size, table)
     if ok {
-        let alpn = rt.load64(table + 128)
-        if alpn != 0 {
-            let n = number(alpn, 2)
-            ok = n >= 4 && number(alpn + 2, 2) == n - 2 && rt.load8(alpn + 4) == n - 3
-            if ok {
-                s
-                    .selected = tls_alpn_index(
-                    rt.load64(offers),
-                    rt.load64(offers + 8),
-                    alpn + 5,
-                    n - 3,
-                )
-                ok = s.selected != 0
-            }
-        }
+        ok = tls_select_alpn(a.stream, offers, rt.load64(table + 128))
         let mut p = s.message + 2
         while ok && p < s.message + s.size {
             let tag = number(p, 2)
@@ -245,6 +230,21 @@ fn tls_encrypted_extensions(io: u64, offers: u64) -> bool noalloc {
         }
     }
     ok
+}
+
+@private_kernel
+fn tls_note_peer(stream: u64, request: u64, algorithm: u64, digest: u64) noalloc {
+    // RFC 5929 uses the hash of the leaf signature. The binding holds only
+    // SHA-256, and Ed25519 has none.
+    if algorithm == 0x403 || algorithm == 0x401 || algorithm == 0x804 {
+        rt.copy(stream + rt.offset_of(TlsStream, binding), digest, 32)
+        rt.store64(stream + rt.offset_of(TlsStream, bound), 1)
+    }
+    let mut i = 0
+    while i < 32 {
+        rt.store64(request + 80 + i, number(digest + i, 8))
+        i = i + 8
+    }
 }
 
 @private_kernel
@@ -279,7 +279,7 @@ fn tls_client_auth(
     let mut ok = tag == 11
         && tls_validate(io, request, key, size, leaf, digest)
         && tls_verify_context(a.stream, true, context)
-        && tls_read_message(io, true) == 15
+        && tls_read_signed(io, true, leaf) == 15
         && s.size >= 4
         && tls_scheme_allowed(cert.scheme, number(s.message, 2))
         && number(s.message + 2, 2) == s.size - 4
@@ -317,18 +317,8 @@ fn tls_client_auth(
         )
     }
     ok = ok && tls_finished(io, true) && tls_keys(a.stream, master, true, used)
-    // RFC 5929 uses the hash of the leaf signature. The binding holds only
-    // SHA-256, and Ed25519 has none.
-    if ok && (cert.algorithm == 0x403 || cert.algorithm == 0x401 || cert.algorithm == 0x804) {
-        rt.copy(a.stream + rt.offset_of(TlsStream, binding), digest, 32)
-        rt.store64(a.stream + rt.offset_of(TlsStream, bound), 1)
-    }
     if ok {
-        let mut i = 0
-        while i < 32 {
-            rt.store64(request + 80 + i, number(digest + i, 8))
-            i = i + 8
-        }
+        tls_note_peer(a.stream, request, cert.algorithm, digest)
     }
     ok
 }
@@ -358,6 +348,9 @@ fn tls_client(
     } else if stream != 0 {
         let s = rt.borrow_mut(TlsStream, stream)
         s.group = tls_group(t.profile)
+        if !presenting && s.group == 29 {
+            s.legacy = 1
+        }
         if rt.load8(key) == 2 {
             s.name_len = size - 1
             rt.copy(stream + rt.offset_of(TlsStream, name), key + 1, s.name_len)
@@ -370,8 +363,14 @@ fn tls_client(
         let rc = c.hirsel_core_host_recv(s.fd, peek, 1, 2)
         let ok = rc != 1
             && tls_client_exchange(io, offers, state, master)
-            && tls_encrypted_extensions(io, offers)
-            && tls_client_auth(io, request, key, size, scheme, scalar, master)
+            && (
+                if s.legacy != 0 {
+                    tls12_client(io, request, key, size)
+                } else {
+                    tls_encrypted_extensions(io, offers)
+                        && tls_client_auth(io, request, key, size, scheme, scalar, master)
+                }
+            )
         if ok {
             tls_free_handshake(stream)
             if t.profile != 0 {

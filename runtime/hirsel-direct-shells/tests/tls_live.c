@@ -296,7 +296,7 @@ static Outcome next_reply(Word ctx, Word set, Word receiver, Buffer *buf) {
     return r;
 }
 
-static void shared_reply(Word ctx, Word reader, Word writer) {
+static void shared_reply(Word ctx, Word reader, Word writer, Word limit) {
     Channel ch = hirsel_core_channel_new(ctx, 1, (Value){8,8,8,0}, 0);
     assert(!ch.status && ch.sender);
     Word set = ok(hirsel_core_host_shared_receive(ctx, ch.sender, 7, 0));
@@ -314,11 +314,11 @@ static void shared_reply(Word ctx, Word reader, Word writer) {
     assert(hirsel_core_host_io(ctx, 221, set, args, 13, 0).error == unsupported);
     assert(hirsel_core_host_io(ctx, 221, set, args, 15, 0).error == unsupported);
     assert(ok(hirsel_core_host_io(ctx, 221, set, args, 14, 0)) == 4);
-    static unsigned char payload[262187];
+    static unsigned char payload[262204];
     for (size_t i = 0; i < sizeof payload; i++) payload[i] = i % 251;
     head = (Buffer){payload, 73, 0};
-    tail = (Buffer){payload + head.len, sizeof payload - head.len, 0};
-    assert(hirsel_core_host_io(ctx, 221, set, args, 19, 0).error == (12 | (262186UL << 32)));
+    tail = (Buffer){payload + head.len, limit + 1 - head.len, 0};
+    assert(hirsel_core_host_io(ctx, 221, set, args, 19, 0).error == (12 | (limit << 32)));
     tail.len = 17000 - head.len;
     assert(!ok(hirsel_core_host_io(ctx, 221, set, args, 19, 0)));
     head.len = tail.len = 0;
@@ -373,7 +373,7 @@ static void client(Word ctx, uint16_t port, Word group) {
         Outcome bound = hirsel_core_host_io(ctx, 238, 0, lengths, 1, 0);
         assert(!bound.status && !bound.error == !strcmp(ca_hash, "SHA256"));
     }
-    if (scenario >= PRESENT) shared_reply(ctx, ok(halves), halves.written);
+    if (scenario >= PRESENT) shared_reply(ctx, ok(halves), halves.written, 262186);
     else {
         receive(ctx, ok(halves), "reply");
         hirsel_core_socket_drop(ctx, halves.written);
@@ -381,8 +381,8 @@ static void client(Word ctx, uint16_t port, Word group) {
     }
 }
 
-static void openssl_peer(Word ctx, int test, Word group, char **args) {
-    int pair[2], status;
+static pid_t start_peer(char **args, uint16_t *port) {
+    int pair[2];
     assert(!pipe(pair));
     pid_t pid = fork();
     assert(pid >= 0);
@@ -394,12 +394,95 @@ static void openssl_peer(Word ctx, int test, Word group, char **args) {
         _exit(127);
     }
     close(pair[1]);
-    uint16_t port;
-    assert(read(pair[0], &port, 2) == 2);
+    assert(read(pair[0], port, 2) == 2);
     close(pair[0]);
+    *port = ntohs(*port);
+    return pid;
+}
+
+static void openssl_peer(Word ctx, int test, Word group, char **args) {
+    int status;
+    uint16_t port;
+    pid_t pid = start_peer(args, &port);
     scenario = test;
-    client(ctx, ntohs(port), group);
+    client(ctx, port, group);
     assert(waitpid(pid, &status, 0) == pid && status == 0);
+}
+
+// `error` is the expected refusal, or zero. Otherwise `suite` and `group` name
+// the session and `limit` is the largest write its record slot can hold.
+static void legacy_peer(Word ctx, char **args, int presenting, Word error, Word suite, Word group, Word limit) {
+    int status;
+    uint16_t port;
+    pid_t pid = start_peer(args, &port);
+    Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
+    Buffer name = text("alpha.test"), h2 = text("h2"), http = text("http/1.1");
+    Buffer *items[] = {&h2, &http}, list = {items, 2, 0};
+    Word key = presenting ? seal(ctx, private_key, "mtls_client_id(alpha.test)") : 0;
+    Word req[] = {socket, (Word)&name, 0, 0, (Word)&list, 0,0,0, 0x100, 0,0,0,0,0, (Word)&chain, key};
+    Outcome r = hirsel_core_host_io(ctx, 220, 2, req, presenting, 0);
+    if (presenting) hirsel_core_secret_drop(ctx, key);
+    if (error) {
+        if (r.error != error) fprintf(stderr, "%s %s: error=%lx\n", args[1], args[8], r.error);
+        assert(r.error == error && !r.value && !req[9]);
+    } else {
+        assert(ok(r) == socket && r.written == 2);
+        assert(req[9] == (0x303 | group << 16 | suite << 32 | (Word)1 << 48));
+        Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+        send_text(ctx, halves.written, "ping");
+        if (limit) shared_reply(ctx, ok(halves), halves.written, limit);
+        else {
+            char data[8];
+            Buffer b = {data, 0, sizeof data};
+            r = hirsel_core_host_recv_bounded(ctx, ok(halves), &b, 8, 0,0,0,0);
+            assert(r.error == TLS(4) && !b.len);
+            hirsel_core_socket_drop(ctx, halves.written);
+            hirsel_core_socket_drop(ctx, halves.value);
+        }
+    }
+    assert(waitpid(pid, &status, 0) == pid && status == 0);
+}
+
+static void check_legacy(Word ctx) {
+    static const struct { char *name; Word suite, limit; } suites[] = {
+        {"ECDHE-ECDSA-AES128-GCM-SHA256", 0xc02b, 262067}, {"ECDHE-RSA-AES128-GCM-SHA256", 0xc02f, 262067},
+        {"ECDHE-ECDSA-AES256-GCM-SHA384", 0xc02c, 262067}, {"ECDHE-RSA-AES256-GCM-SHA384", 0xc030, 262067},
+        {"ECDHE-ECDSA-CHACHA20-POLY1305", 0xcca9, 262203}, {"ECDHE-RSA-CHACHA20-POLY1305", 0xcca8, 262203}
+    };
+    static char *leaves[][2][2] = {
+        {{"alpha", "ecdsa_secp256r1_sha256"}, {"alpha-rsa2048", "rsa_pkcs1_sha256"}},
+        {{"alpha-ed25519", "ed25519"}, {"alpha-rsa2048", "rsa_pss_rsae_sha256"}},
+        {{"alpha", "ECDSA+SHA384"}, {"rsa3072", "rsa_pkcs1_sha512"}}
+    };
+    char *args[] = {"./tls_request", 0, 0, 0, 0, "alpha", "SHA256", "", "none", NULL};
+    assert(!setenv("SSL_CERT_FILE", "signature-ca.pem", 1));
+    for (int i = 0; i < 12; i++) {
+        int row = i % 6;
+        args[1] = suites[row].name;
+        args[2] = i < 6 ? "X25519" : "P-256";
+        memcpy(args + 3, leaves[(row / 2 + i / 6) % 3][row & 1], 2 * sizeof *args);
+        legacy_peer(ctx, args, 0, 0, suites[row].suite, i < 6 ? 29 : 23, suites[row].limit);
+    }
+    args[2] = "X25519";
+    for (int rsa = 0; rsa < 2; rsa++) {
+        args[1] = suites[rsa].name;
+        memcpy(args + 3, leaves[0][rsa], 2 * sizeof *args);
+        static char *faults[] = {"leaf", "downgrade", "ordinary"};
+        for (int i = 0; i < 3; i++) {
+            args[8] = faults[i];
+            legacy_peer(ctx, args, 0, TLS(4), 0, 0, 0);
+        }
+        args[8] = "chain";
+        legacy_peer(ctx, args, 0, TLS(1024), 0, 0, 0);
+        args[8] = "presenting";
+        legacy_peer(ctx, args, 1, TLS(4 | 70<<8), 0, 0, 0);
+        args[8] = "renegotiate";
+        legacy_peer(ctx, args, 0, 0, suites[rsa].suite, 29, 0);
+        args[1] = rsa ? "ECDHE-RSA-AES128-SHA256" : "ECDHE-ECDSA-AES128-SHA256";
+        args[8] = "cbc";
+        legacy_peer(ctx, args, 0, TLS(4 | 40<<8), 0, 0, 0);
+    }
+    assert(!unlink("signature-ca.pem"));
 }
 
 // OpenSSL issues each chain. Its CA reaches the client only through the
@@ -432,6 +515,17 @@ static void check_signatures(Word ctx) {
             openssl_peer(ctx, BAD_PEER, 29, args);
         }
     }
+    static char *large[][6] = {
+        {"rsa3072", "rsa_pss_rsae_sha256", "rsa4096", "SHA256", "pkcs1", "none"},
+        {"rsa4096", "rsa_pss_rsae_sha384", "rsa3072", "SHA384", "pss", "long"},
+        {"alpha-rsa2048", "rsa_pss_rsae_sha512", "rsa4096", "SHA512", "pkcs1", "intermediate"}
+    };
+    for (size_t i = 0; i < sizeof large / sizeof *large; i++) {
+        memcpy(args + 3, large[i], sizeof *large);
+        ca_hash = large[i][3];
+        openssl_peer(ctx, SIGNED, 29, args);
+    }
+    memcpy(args + 5, issuers[0], sizeof *issuers);
     args[8] = "untrusted";
     char *others[] = {"server/ca.pem", "", NULL};
     for (int i = 0; i < 3; i++) {
@@ -475,6 +569,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         openssl_peer(ctx, PRESENT, p256 ? 23 : 29, args);
     }
     check_signatures(ctx);
+    check_legacy(ctx);
     scenario = WRONG_SCOPE;
     client(ctx, a.port, 0);
     hirsel_core_socket_drop(ctx, a.value);

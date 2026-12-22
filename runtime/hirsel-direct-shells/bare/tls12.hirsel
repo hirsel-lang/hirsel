@@ -1,0 +1,443 @@
+// extended master secret
+const extended_master: Inline[u64, 3] = [0x6465646e65747865, 0x2072657473616d20, 0x746572636573]
+
+// master secret
+const plain_master: Inline[u64, 2] = [0x732072657473616d, 0x7465726365]
+
+// key expansion
+const key_expansion: Inline[u64, 2] = [0x617078652079656b, 0x6e6f69736e]
+
+// client finished
+const client_finished: Inline[u64, 2] = [0x6620746e65696c63, 0x64656873696e69]
+
+// server finished
+const server_finished: Inline[u64, 2] = [0x6620726576726573, 0x64656873696e69]
+
+// RFC 5246 section 5. The label and seed together take at most 88 bytes.
+@private_kernel
+fn tls12_prf(
+    n: u64,
+    key: u64,
+    len: u64,
+    label: u64,
+    size: u64,
+    seed: u64,
+    seed_len: u64,
+    dst: u64,
+    width: u64,
+) -> bool noalloc {
+    let text = rt.stack_alloc(232, 8)
+    let block = text + 136
+    let next = text + 184
+    let tail = size + seed_len
+    rt.copy(text + n, label, size)
+    rt.copy(text + n + size, seed, seed_len)
+    let mut ok = tail <= 88 && hmac(n, key, len, text + n, tail, text)
+    let mut i = 0
+    while ok && i < width {
+        ok = hmac(n, key, len, text, n + tail, block) && hmac(n, key, len, text, n, next)
+        rt.copy(text, next, n)
+        rt.copy(
+            dst + i,
+            block,
+            if width - i < n {
+                width - i
+            } else {
+                n
+            },
+        )
+        i = i + n
+    }
+    rt.wipe(text, 232)
+    ok
+}
+
+// With a session hash this is the RFC 7627 extended master secret.
+@private_kernel
+fn tls12_master(
+    n: u64,
+    shared: u64,
+    hash: u64,
+    client: u64,
+    server: u64,
+    dst: u64,
+) -> bool noalloc {
+    if hash != 0 {
+        tls12_prf(n, shared, 32, rt.global(extended_master), 22, hash, n, dst, 48)
+    } else {
+        let seed = rt.stack_alloc(64, 8)
+        rt.copy(seed, client, 32)
+        rt.copy(seed + 32, server, 32)
+        tls12_prf(n, shared, 32, rt.global(plain_master), 13, seed, 64, dst, 48)
+    }
+}
+
+// Each 48-byte slot receives a key and a zero-padded 12-byte IV: the client's
+// at dst and the server's after it. The GCM IV holds only the implicit salt.
+@private_kernel
+fn tls12_keys(suite: u64, master: u64, client: u64, server: u64, dst: u64) -> bool noalloc {
+    let seed = rt.stack_alloc(64, 8)
+    rt.copy(seed, server, 32)
+    rt.copy(seed + 32, client, 32)
+    let width = if suite == 0 {
+        16
+    } else {
+        32
+    }
+    let iv = if suite == 2 {
+        12
+    } else {
+        4
+    }
+    let block = rt.stack_alloc(88, 8)
+    let ok = tls12_prf(
+        digest_size(suite),
+        master,
+        48,
+        rt.global(key_expansion),
+        13,
+        seed,
+        64,
+        block,
+        2 * (width + iv),
+    )
+    rt.zero(dst, 96)
+    rt.copy(dst, block, width)
+    rt.copy(dst + 48, block + width, width)
+    rt.copy(dst + 32, block + 2 * width, iv)
+    rt.copy(dst + 80, block + 2 * width + iv, iv)
+    rt.wipe(block, 88)
+    ok
+}
+
+@private_kernel
+fn tls12_verify_data(n: u64, master: u64, side: u64, hash: u64, dst: u64) -> bool noalloc {
+    let label = if side == 0 {
+        rt.global(client_finished)
+    } else {
+        rt.global(server_finished)
+    }
+    tls12_prf(n, master, 48, label, 15, hash, n, dst, 12)
+}
+
+// The GCM nonce is the salt and the record's explicit eight bytes. ChaCha20
+// derives its nonce from the sequence, as TLS 1.3 does.
+@private_kernel
+fn tls12_protect(
+    stream: u64,
+    send: bool,
+    tag: u64,
+    explicit: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) -> bool noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    let key = tls_direction(stream, send)
+    let seq = rt.load64(key + 96)
+    let nonce = rt.stack_alloc(32, 8)
+    let aad = nonce + 16
+    rt.copy(nonce, key + 80, 12)
+    if s.suite == 2 {
+        xor_counter(nonce, 0, seq)
+    } else {
+        rt.copy(nonce + 4, explicit, 8)
+    }
+    big_endian(aad, 8, seq)
+    rt.store8(aad + 8, tag)
+    rt.store16(aad + 9, 0x0303)
+    big_endian(aad + 11, 2, n)
+    let ok = seq < 0x1000000
+        && crypt_record(send, s.suite, key + 48, key + 104, true, nonce, aad, 13, 0, 0, src, n, dst)
+    if ok {
+        rt.store64(key + 96, seq + 1)
+    }
+    rt.wipe(nonce, 32)
+    ok
+}
+
+@private_kernel
+fn tls12_frame(stream: u64, out: u64, tag: u64, n: u64) -> u64 noalloc {
+    let at = tls_head(stream, true)
+    rt.store8(out, tag)
+    rt.store16(out + 1, 0x0303)
+    big_endian(out + 3, 2, at + n + 11)
+    if at != 5 {
+        big_endian(out + 5, 8, rt.load64(tls_direction(stream, true) + 96))
+    }
+    if tls12_protect(stream, true, tag, out + 5, out + at, n, out + at) {
+        at + n + 16
+    } else {
+        0
+    }
+}
+
+// Returns the content type, or zero for a record this state cannot accept.
+@private_kernel
+fn tls12_open(stream: u64, encrypted: bool, rec: u64, size: u64, plain: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(TlsStream, stream)
+    let kind = rt.load8(rec)
+    let mut tag = 0
+    if rt.load8(rec + 2) != 3 {
+        tag = 0
+    } else if !encrypted {
+        if kind >= 20 && kind <= 22 && size <= 16384 {
+            rt.copy(plain, rec + 5, size)
+            s.left = size
+            tag = kind
+        }
+    } else {
+        let at = tls_head(stream, true)
+        if kind >= 21 && kind <= 23 && size + 5 >= at + 16 && size + 5 <= at + 16400 {
+            let n = size - at - 11
+            if tls12_protect(stream, false, kind, rec + 5, rec + at, n, plain) {
+                s.left = n
+                tag = kind
+            }
+        }
+    }
+    tag
+}
+
+// The suite's index in Suite12, or 3 for one the client did not offer.
+@private_kernel
+fn tls12_suite(suite: u64) -> u64 noalloc {
+    if suite == 0xc02b || suite == 0xc02f {
+        0
+    } else if suite == 0xc02c || suite == 0xc030 {
+        1
+    } else if suite == 0xcca9 || suite == 0xcca8 {
+        2
+    } else {
+        3
+    }
+}
+
+@private_kernel
+fn tls12_reply(io: u64, suite: u64, table: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let p = s.message
+    let index = tls12_suite(suite)
+    let extended = rt.load64(table + 184)
+    // RFC 8446 section 4.1.3: this server speaks TLS 1.3, so someone
+    // changed the offer.
+    let downgraded = (rt.load64(p + 26) & 0xfeffffffffffffff) == 0x004452474e574f44
+    let mut ok = s.group == 29
+        && !downgraded
+        && !same(p + 2, rt.global(tls_retry_random), 32)
+        && extended != 0
+        && number(extended, 2) == 0
+    let mut i = p + 40 + rt.load8(p + 34)
+    while ok && i < p + s.size {
+        let tag = number(i, 2)
+        let n = number(i + 2, 2)
+        ok = tag == 10
+            || tag == 11
+            || tag == 16
+            || tag == 23
+            || (tag == 0 && s.name_len != 0 && n == 0)
+            || (tag == 0xff01 && n == 1 && rt.load8(i + 4) == 0)
+        i = i + 4 + n
+    }
+    if ok && index == 3 {
+        ok = tls_error(io, 11)
+    }
+    if ok {
+        s.suite = index
+        s.legacy = suite
+    }
+    ok
+}
+
+@private_kernel
+fn tls12_request(p: u64, n: u64) -> bool noalloc {
+    let types = 1 + rt.load8(p)
+    let mut at = types
+    let mut ok = n >= 5 && types > 1 && types + 4 <= n
+    if ok {
+        let len = number(p + types, 2)
+        at = types + 2 + len
+        ok = len != 0 && (len & 1) == 0 && at + 2 <= n && at + 2 + number(p + at, 2) == n
+    }
+    ok
+}
+
+// Signature algorithms name only a hash with ECDSA here, so either curve can
+// use both.
+@private_kernel
+fn tls12_scheme_allowed(kind: u64, scheme: u64) -> bool noalloc {
+    if kind == 0x804 {
+        tls_scheme_allowed(kind, scheme) || scheme == 0x401 || scheme == 0x501 || scheme == 0x601
+    } else if kind == 0x807 {
+        scheme == 0x807
+    } else {
+        scheme == 0x403 || scheme == 0x503
+    }
+}
+
+// Check the signed ephemeral key and copy the server's point to `peer`.
+@private_kernel
+fn tls12_exchange(io: u64, leaf: u64, randoms: u64, peer: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let mut ok = tls_read_signed(io, false, leaf) == 12 && s.size > 8 && rt.load8(s.message) == 3
+    if ok {
+        let p = s.message
+        let group = number(p + 1, 2)
+        let n = if group == 29 {
+            32
+        } else {
+            65
+        }
+        if group != 29 && group != 23 {
+            ok = tls_error(io, 11)
+        } else {
+            let cert = rt.borrow(TlsCert, leaf)
+            let sig = p + 4 + n
+            let data = rt.stack_alloc(136, 8)
+            ok = rt.load8(p + 3) == n
+                && s.size > n + 8
+                && number(sig + 2, 2) == s.size - n - 8
+                && tls12_scheme_allowed(cert.scheme, number(sig, 2))
+            if ok {
+                rt.copy(data, randoms, 64)
+                rt.copy(data + 64, p, 4 + n)
+                ok = tls_verify(leaf, number(sig, 2), data, 68 + n, sig + 4, s.size - n - 8)
+                rt.copy(peer, p + 4, n)
+                s.group = group
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn tls12_agree(io: u64, peer: u64, public: u64, shared: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow(TlsStream, a.stream)
+    let scalar = rt.stack_alloc(32, 8)
+    let ok = if s.group == 29 {
+        if draw(scalar, 32) {
+            hirsel_core_x25519_public(scalar, public)
+            hirsel_core_x25519(scalar, peer, shared) != 0
+        } else {
+            false
+        }
+    } else {
+        tls_p256_share(io, scalar, public) && p256_agree(scalar, peer, shared)
+    }
+    rt.wipe(scalar, 32)
+    ok
+}
+
+// Send the client's last flight, then take the server's.
+@private_kernel
+fn tls12_finish(io: u64, asked: bool, public: u64, shared: u64, randoms: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let n = digest_size(s.suite)
+    let width = if s.group == 29 {
+        32
+    } else {
+        65
+    }
+    let tmp = rt.stack_alloc(256, 8)
+    let hash = tmp + 48
+    let keys = tmp + 96
+    let verify = tmp + 192
+    let mut ok = tls_transcript_reserve(a.stream, s.used + 128)
+    if ok {
+        let first = s.transcript + s.used
+        let mut p = first
+        if asked {
+            // An empty certificate list.
+            rt.store64(p, 0x0300000b)
+            p = p + 7
+        }
+        rt.store8(p, 16)
+        big_endian(p + 1, 3, width + 1)
+        rt.store8(p + 4, width)
+        rt.copy(p + 5, public, width)
+        let size = p + 5 + width - first
+        s.used = s.used + size
+        let read = tls_direction(a.stream, false)
+        let write = tls_direction(a.stream, true)
+        ok = hash_bytes(n, s.transcript, s.used, hash)
+            && tls12_master(n, shared, hash, 0, 0, tmp)
+            && tls12_keys(s.suite, tmp, randoms, randoms + 32, keys)
+            && tls12_verify_data(n, tmp, 0, hash, verify + 4)
+        rt.copy(write + 48, keys, 48)
+        rt.copy(read + 48, keys + 48, 48)
+        tls_prepare_key(s.suite, write)
+        tls_prepare_key(s.suite, read)
+        if ok {
+            rt.store32(verify, 0x0c000014)
+            rt.copy(first + size, verify, 16)
+            s.used = s.used + 16
+            let out = tls_output(a.stream)
+            rt.copy(out + 5, first, size)
+            let hello = tls_frame(a.stream, out, 22, false, size)
+            let change = out + hello
+            rt.store8(change + 5, 1)
+            let last = change + tls_frame(a.stream, change, 20, false, 1)
+            rt.copy(last + tls_head(a.stream, true), verify, 16)
+            let sealed = tls_frame(a.stream, last, 22, true, 16)
+            s.pending = last + sealed - out
+            ok = sealed != 0 && tls_flush(io)
+        }
+    }
+    ok = ok
+        && tls_read_record(io, false) == 20
+        && s.left == 1
+        && rt.load8(s.start) == 1
+        && hash_bytes(n, s.transcript, s.used, hash)
+        && tls12_verify_data(n, tmp, 1, hash, verify)
+    s.left = 0
+    ok = ok
+        && tls_read_message(io, true) == 20
+        && s.left == 0
+        && s.size == 12
+        && equal_tag(verify, s.message, 12)
+    rt.wipe(tmp, 256)
+    ok
+}
+
+// RFC 5246 section 7.3 from the server's Certificate on, always in full.
+@private_kernel
+fn tls12_client(io: u64, request: u64, key: u64, size: u64) -> bool noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let leaf = rt.stack_alloc(bytes[TlsCert], 8)
+    let cert = rt.borrow(TlsCert, leaf)
+    let digest = rt.stack_alloc(32, 8)
+    let randoms = rt.stack_alloc(64, 8)
+    let shared = rt.stack_alloc(32, 8)
+    let peer = rt.stack_alloc(136, 8)
+    let public = peer + 68
+    rt.copy(randoms, s.transcript + 6, 32)
+    rt.copy(randoms + 32, s.message + 2, 32)
+    let rsa = s.legacy == 0xc02f || s.legacy == 0xc030 || s.legacy == 0xcca8
+    let mut ok = tls_read_message(io, false) == 11
+        && tls_validate(io, request, key, size, leaf, digest)
+        && (cert.scheme == 0x804) == rsa
+        && tls12_exchange(io, leaf, randoms, peer)
+    let mut asked = false
+    if ok {
+        let mut tag = tls_read_message(io, false)
+        asked = tag == 13
+        if asked && tls12_request(s.message, s.size) {
+            tag = tls_read_message(io, false)
+        }
+        ok = tag == 14
+            && s.size == 0
+            && s.left == 0
+            && tls12_agree(io, peer, public, shared)
+            && tls12_finish(io, asked, public, shared, randoms)
+    }
+    rt.wipe(shared, 32)
+    if ok {
+        tls_note_peer(a.stream, request, cert.algorithm, digest)
+    }
+    ok
+}

@@ -2,6 +2,9 @@ type TlsStream {
     fd: u64,
     server: u64,
     suite: u64,
+    // Zero for TLS 1.3, one while a client still offers TLS 1.2, then the
+    // negotiated TLS 1.2 suite.
+    legacy: u64,
     group: u64,
     selected: u64,
     name_len: u64,
@@ -250,9 +253,29 @@ fn tls_fill(io: u64, need: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn tls_direction(stream: u64, send: bool) -> u64 noalloc {
+    stream
+        + (
+            if send {
+                rt.offset_of(TlsStream, write_key)
+            } else {
+                rt.offset_of(TlsStream, read_key)
+            }
+        )
+}
+
+@private_kernel
+fn tls_prepare_key(suite: u64, key: u64) noalloc {
+    rt.store64(key + 96, 0)
+    rt.wipe(key + 104, 976)
+    if suite < 2 {
+        gcm_prepare(suite, key + 48, key + 104, c.hirsel_core_aes_mode())
+    }
+}
+
+@private_kernel
 fn tls_record_key(suite: u64, key: u64) -> bool noalloc {
     let n = digest_size(suite)
-    rt.store64(key + 96, 0)
     let ok = expand_label(
         2,
         n,
@@ -269,9 +292,8 @@ fn tls_record_key(suite: u64, key: u64) -> bool noalloc {
         },
     )
         && expand_label(2, n, key, rt.global(tls_iv), 2, 0, 0, key + 80, 12)
-    rt.wipe(key + 104, 976)
-    if ok && suite < 2 {
-        gcm_prepare(suite, key + 48, key + 104, c.hirsel_core_aes_mode())
+    if ok {
+        tls_prepare_key(suite, key)
     }
     ok
 }
@@ -279,14 +301,7 @@ fn tls_record_key(suite: u64, key: u64) -> bool noalloc {
 @private_kernel
 fn tls_protect(stream: u64, send: bool, header: u64, src: u64, n: u64, dst: u64) -> bool noalloc {
     let s = rt.borrow(TlsStream, stream)
-    let key = stream
-        + (
-            if send {
-                rt.offset_of(TlsStream, write_key)
-            } else {
-                rt.offset_of(TlsStream, read_key)
-            }
-        )
+    let key = tls_direction(stream, send)
     let seq = rt.load64(key + 96)
     let nonce = rt.stack_alloc(16, 8)
     rt.copy(nonce, key + 80, 12)
@@ -324,15 +339,50 @@ fn tls_output(stream: u64) -> u64 noalloc {
     }
 }
 
+// A record's payload follows its header and any explicit nonce.
+@private_kernel
+fn tls_head(stream: u64, encrypted: bool) -> u64 noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    if encrypted && s.legacy > 1 && s.suite < 2 {
+        13
+    } else {
+        5
+    }
+}
+
+// The bytes a full application record adds to its payload.
+@private_kernel
+fn tls_overhead(stream: u64) -> u64 noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    tls_head(stream, true)
+        + (
+            if s.legacy > 1 {
+                16
+            } else {
+                17
+            }
+        )
+}
+
 @private_kernel
 fn tls_pack(stream: u64, tag: u64, encrypted: bool, p: u64, n: u64) -> u64 noalloc {
     let out = tls_output(stream)
-    rt.copy(out + 5, p, n)
+    rt.copy(out + tls_head(stream, encrypted), p, n)
     tls_frame(stream, out, tag, encrypted, n)
 }
 
 @private_kernel
 fn tls_frame(stream: u64, out: u64, tag: u64, encrypted: bool, n: u64) -> u64 noalloc {
+    let s = rt.borrow(TlsStream, stream)
+    if encrypted && s.legacy > 1 {
+        tls12_frame(stream, out, tag, n)
+    } else {
+        tls13_frame(stream, out, tag, encrypted, n)
+    }
+}
+
+@private_kernel
+fn tls13_frame(stream: u64, out: u64, tag: u64, encrypted: bool, n: u64) -> u64 noalloc {
     rt.store8(
         out,
         if encrypted {
@@ -402,14 +452,7 @@ fn tls_flush(io: u64) -> bool noalloc {
 @private_kernel
 fn tls_rekey(stream: u64, send: bool) -> bool noalloc {
     let s = rt.borrow(TlsStream, stream)
-    let key = stream
-        + (
-            if send {
-                rt.offset_of(TlsStream, write_key)
-            } else {
-                rt.offset_of(TlsStream, read_key)
-            }
-        )
+    let key = tls_direction(stream, send)
     update_secret(2, digest_size(s.suite), key, key) && tls_record_key(s.suite, key)
 }
 
@@ -474,7 +517,9 @@ fn tls_read_record(io: u64, encrypted: bool) -> u64 noalloc {
                 }
                 s.start = plain
                 s.left = 0
-                if kind == 20
+                if s.legacy > 1 {
+                    tag = tls12_open(a.stream, encrypted, rec, n, plain)
+                } else if kind == 20
                     && s.transcript != 0
                     && s.used != 0
                     && n == 1
@@ -525,7 +570,10 @@ fn tls_receive(io: u64, buf: u64, max: u64) -> Outcome noalloc {
     while ok && s.left == 0 && s.closed == 0 {
         let tag = tls_read_record(io, true)
         ok = tag == 23 || s.closed == 1
-        if tag == 22
+        if tag == 22 && s.legacy != 0 {
+            // TLS 1.2 has only renegotiation left to send.
+            s.left = 0
+        } else if tag == 22
             && s.left == 5
             && rt.load32(s.start) == 0x01000018
             && rt.load8(s.start + 4) <= 1 {

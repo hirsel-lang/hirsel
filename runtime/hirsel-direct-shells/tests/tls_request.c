@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #define OPENSSL_SUPPRESS_DEPRECATED
 #include <arpa/inet.h>
 #include <assert.h>
@@ -40,7 +41,7 @@ static int client_hello(SSL *ssl, int *alert, void *arg) {
 }
 
 static EVP_PKEY *key(const char *name) {
-    if (!strcmp(name, "rsa2049")) return EVP_RSA_gen(2049);
+    if (!strncmp(name, "rsa", 3)) return EVP_RSA_gen(atoi(name + 3));
     char path[64];
     snprintf(path, sizeof path, "server/%s.p8", name);
     BIO *in = BIO_new_file(path, "rb");
@@ -56,6 +57,8 @@ static void extend(X509 *cert, int nid, const char *value) {
     X509_EXTENSION_free(e);
 }
 
+static char note[6301];
+
 static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, const char *hash, int pss) {
     X509 *cert = X509_new();
     X509_NAME *name = X509_NAME_new();
@@ -66,6 +69,7 @@ static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, cons
     if (subject) {
         assert(X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (const void *)subject, -1, -1, 0));
         extend(cert, NID_subject_alt_name, "DNS:alpha.test");
+        if (*note) extend(cert, NID_netscape_comment, note);
     } else {
         extend(cert, NID_basic_constraints, "critical,CA:TRUE");
         extend(cert, NID_key_usage, "critical,keyCertSign");
@@ -86,7 +90,7 @@ static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, cons
 // final digest comparison can refuse them.
 static int bad_rsa(int n, const unsigned char *from, unsigned char *to, RSA *rsa, int padding) {
     unsigned char em[512];
-    assert(padding == RSA_NO_PADDING && n > 2 && n <= (int)sizeof em);
+    assert((padding == RSA_NO_PADDING || padding == RSA_PKCS1_PADDING) && n > 2 && n <= (int)sizeof em);
     memcpy(em, from, n);
     em[n-2] ^= 1;
     return RSA_meth_get_priv_enc(RSA_PKCS1_OpenSSL())(n, em, to, rsa, padding);
@@ -121,11 +125,20 @@ static EVP_PKEY *spoil(EVP_PKEY *good) {
 }
 
 // Arguments: leaf key, TLS signature scheme, CA key, CA hash, CA padding
-// and the fault. The CA goes to signature-ca.pem before the port is sent.
+// and the fault or chain shape. The CA goes to signature-ca.pem before the
+// port is sent.
 static void identity(SSL_CTX *ctx, char **arg) {
     EVP_PKEY *leaf = key(arg[0]), *ca = key(arg[2]);
     int pss = !strcmp(arg[4], "pss");
-    X509 *root = issue(NULL, ca, ca, arg[3], pss), *cert = issue("leaf", leaf, ca, arg[3], pss);
+    X509 *root = issue(NULL, ca, ca, arg[3], pss);
+    if (!strcmp(arg[5], "intermediate")) {
+        EVP_PKEY *middle = key("rsa3072");
+        assert(SSL_CTX_add_extra_chain_cert(ctx, issue(NULL, middle, ca, arg[3], pss)));
+        ca = middle;
+    }
+    // The next handshake message outgrows the client's first 8 KiB transcript.
+    if (!strcmp(arg[5], "long")) memset(note, 'n', sizeof note - 1);
+    X509 *cert = issue("leaf", leaf, ca, arg[3], pss);
     if (!strcmp(arg[5], "chain")) {
         const ASN1_BIT_STRING *sig;
         X509_get0_signature(&sig, NULL, cert);
@@ -138,12 +151,34 @@ static void identity(SSL_CTX *ctx, char **arg) {
     assert(SSL_CTX_set1_sigalgs_list(ctx, arg[1]) && SSL_CTX_set1_client_sigalgs_list(ctx, "ECDSA+SHA256"));
 }
 
+// Removes TLS 1.3 from the offer on its way to a server that speaks it.
+static void strip_offer(SSL *s, int fd) {
+    static const unsigned char versions[] = {0, 43, 0, 5, 4, 3, 4, 3, 3};
+    unsigned char hello[4096];
+    assert(recv(fd, hello, 5, MSG_WAITALL) == 5);
+    int n = hello[3] << 8 | hello[4];
+    assert(n + 5 <= (int)sizeof hello && recv(fd, hello + 5, n, MSG_WAITALL) == n);
+    unsigned char *at = memmem(hello, n + 5, versions, sizeof versions);
+    assert(at);
+    at[6] = 3;
+    BIO *in = BIO_new(BIO_s_mem());
+    assert(in && BIO_write(in, hello, n + 5) == n + 5);
+    BIO_set_mem_eof_return(in, -1);
+    SSL_set0_rbio(s, in);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 3 || argc == 9);
-    int refused = argc == 9 && strcmp(argv[8], "none");
+    const char *mode = argc == 9 ? argv[8] : "none";
+    int refused = strcmp(mode, "none") && strcmp(mode, "intermediate") && strcmp(mode, "long") && strcmp(mode, "renegotiate");
+    int legacy = strncmp(argv[1], "TLS_", 4), downgrade = !strcmp(mode, "downgrade");
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
-    assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
-    assert(SSL_CTX_set_ciphersuites(ctx, argv[1]));
+    assert(ctx && SSL_CTX_set_min_proto_version(ctx, legacy ? TLS1_2_VERSION : TLS1_3_VERSION));
+    if (legacy) {
+        assert(SSL_CTX_set_cipher_list(ctx, argv[1]));
+        assert(downgrade || SSL_CTX_set_max_proto_version(ctx, TLS1_2_VERSION));
+        if (!strcmp(mode, "ordinary")) SSL_CTX_set_options(ctx, SSL_OP_NO_EXTENDED_MASTER_SECRET);
+    } else assert(SSL_CTX_set_ciphersuites(ctx, argv[1]));
     assert(SSL_CTX_set1_groups_list(ctx, argv[2]));
     SSL_CTX_set_client_hello_cb(ctx, client_hello, NULL);
     SSL_CTX_set_stateless_cookie_generate_cb(ctx, make_cookie);
@@ -154,7 +189,7 @@ int main(int argc, char **argv) {
         assert(SSL_CTX_use_PrivateKey_file(ctx,"server/alpha.p8",SSL_FILETYPE_ASN1));
     }
     assert(SSL_CTX_load_verify_locations(ctx,"server/ca.pem",NULL));
-    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT, NULL);
+    SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER | (legacy ? 0 : SSL_VERIFY_FAIL_IF_NO_PEER_CERT), NULL);
     SSL_CTX_set_alpn_select_cb(ctx, select_http, NULL);
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family=AF_INET,.sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
@@ -165,7 +200,8 @@ int main(int argc, char **argv) {
     int fd = accept(listener,NULL,NULL);
     SSL *s = SSL_new(ctx);
     assert(fd >= 0 && s && SSL_set_fd(s,fd));
-    int retry = !strcmp(argv[2], "P-256");
+    if (downgrade) strip_offer(s, fd);
+    int p256 = !strcmp(argv[2], "P-256"), retry = p256 && !legacy;
     if (retry && !strcmp(argv[1], "TLS_AES_256_GCM_SHA384")) {
         assert(SSL_stateless(s) == 0);
         assert(SSL_stateless(s) == 1);
@@ -177,13 +213,18 @@ int main(int argc, char **argv) {
     }
     assert(accepted == 1);
     assert(hellos == 1 + retry);
-    assert(SSL_get_negotiated_group(s) == (retry ? NID_X9_62_prime256v1 : NID_X25519));
+    assert(SSL_get_negotiated_group(s) == (p256 ? NID_X9_62_prime256v1 : NID_X25519));
     assert(!strcmp(SSL_get_cipher_name(s), argv[1]));
-    assert(SSL_get_verify_result(s) == X509_V_OK && SSL_get0_peer_certificate(s));
+    assert(SSL_get_verify_result(s) == X509_V_OK && !SSL_get0_peer_certificate(s) == !!legacy);
     assert(!strcmp(SSL_get_servername(s,TLSEXT_NAMETYPE_host_name),"alpha.test"));
     char buf[64];
     assert(SSL_read(s,buf,sizeof buf) == 4 && !memcmp(buf,"ping",4));
-    assert(SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1);
+    if (!strcmp(mode, "renegotiate")) {
+        assert(SSL_renegotiate(s) == 1 && SSL_do_handshake(s) == 1);
+        assert(SSL_read(s,buf,sizeof buf) <= 0);
+        return 0;
+    }
+    assert(legacy || SSL_key_update(s, SSL_KEY_UPDATE_REQUESTED) == 1);
     assert(SSL_write(s,"reply",5) == 5);
     assert(SSL_read(s,buf,sizeof buf) == 4 && !memcmp(buf,"done",4));
     for (int i = 0; i < 17000;) {
