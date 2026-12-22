@@ -68,7 +68,7 @@ fn launch_resolver(cfg: u64, input: u64, names: u64, net: bool, unserved: bool, 
     let instance = c.getenv(key)
     let cred = cred_named(cfg)
     let needed = rules == 1 || (rules == 0 && cred)
-    let direct = !placed && rules == 1 && !cred && instance == 0 && system_resolver()
+    let direct = !placed && rules == 1 && !cred && instance == 0
     let mut ok = direct || (rules == 0 && !cred && instance == 0)
     let unnamed = needed && instance == 0 && !direct
     if direct { rt.store64(cfg + 104, in_process()) }
@@ -241,6 +241,120 @@ fn exchange_resolve(ctx: u64, frame: u64, n: u64, dst: u64, room: u64, kind: u8,
         let closed = c.hirsel_core_host_close(call)
         r
     }
+}
+
+extern fn dlsym(handle: u64, name: u64) -> u64 noalloc
+extern fn pthread_create(id: u64, attr: u64, main: fn(u64) -> u64, arg: u64) -> i32 noalloc
+
+struct SystemLookup {
+    find: fn(u64, u64, u64, u64) -> i32, drop: fn(u64), detach: u64, reply: u64, room: u64
+}
+struct LookupDetach { call: fn(u64) -> i32 }
+
+const lookup_find: Inline[u64, 2] = [0x6972646461746567, 0x6f666e]
+const lookup_drop: Inline[u64, 2] = [0x7264646165657266, 0x6f666e69]
+const lookup_detach: Inline[u64, 2] = [0x5f64616572687470, 0x686361746564]
+
+// Resolved on the first lookup, so no shell imports a resolver.
+@private_kernel
+fn start_lookup(name: u64, n: u64, room: u64, reply: u64) -> u64 noalloc {
+    let library = if apple() { 0xfffffffffffffffe } else { 0 } // RTLD_DEFAULT
+    let job = c.calloc(1, bytes[SystemLookup] + n + 1)
+    let mut rc = 12
+    if job != 0 {
+        rt.store64(job, c.dlsym(library, rt.global(lookup_find)))
+        rt.store64(job + 8, c.dlsym(library, rt.global(lookup_drop)))
+        rt.store64(job + 16, c.dlsym(library, rt.global(lookup_detach)))
+        rc = if apple() { 78 } else { 38 }
+        if rt.load64(job) != 0 && rt.load64(job + 8) != 0 && rt.load64(job + 16) != 0 {
+            let mut call = rt.borrow_mut(SystemLookup, job)
+            call.reply = reply
+            call.room = room
+            rt.copy(job + bytes[SystemLookup], name, n)
+            let thread = rt.stack_alloc(8, 8)
+            // The thread may free `job` before pthread_create returns.
+            let detach = [rt.load64(job + 16)]
+            rc = rt.u64(c.pthread_create(thread, 0, run_lookup, job))
+            if rc == 0 { let detached = rt.borrow(LookupDetach, rt.ptr(detach)).call(rt.load64(thread)) }
+        }
+        if rc != 0 { c_void.free(job) }
+    }
+    rc
+}
+
+@private_kernel
+fn lookup_send(fd: u64, p: u64, n: u64) -> bool noalloc {
+    let flags = if apple() { 0x80000 } else { 0 } // MSG_NOSIGNAL
+    let mut at = 0
+    let mut ok = true
+    while ok && at < n {
+        let rc = c.hirsel_core_host_socket_send(fd, p + at, n - at, flags)
+        if rt.sys_errno(rc) != 4 {
+            ok = rc != 0 && rc <= n - at
+            if ok { at = at + rc }
+        }
+    }
+    ok
+}
+
+// Distinct addresses in the resolver's order, in the launcher's reply frame.
+// Darwin's addrinfo holds ai_canonname before ai_addr. Linux has them reversed.
+@private_kernel
+fn lookup_rows(fd: u64, head: u64, room: u64) noalloc {
+    let inet6 = if apple() { 30 } else { 10 }
+    let ai_addr = if apple() { 32 } else { 24 }
+    let buf = rt.stack_alloc(24, 8)
+    rt.store64(buf, 0)
+    let mut ok = lookup_send(fd, buf, 1)
+    let mut row = head
+    let mut count = 0
+    while ok && row != 0 && count < room {
+        let family = rt.load32(row + 4)
+        if family == 2 || family == inet6 {
+            let n = if family == 2 { 4 } else { 16 }
+            let offset = if family == 2 { 4 } else { 8 }
+            let addr = rt.load64(row + ai_addr) + offset
+            let mut other = head
+            while other != row
+                && (rt.load32(other + 4) != family || !same(addr, rt.load64(other + ai_addr) + offset, n)) {
+                other = rt.load64(other + 40)
+            }
+            if other == row {
+                rt.store8(buf + 1, if family == 2 { 4 } else { 6 })
+                rt.copy(buf + 2, addr, n)
+                ok = lookup_send(fd, buf + 1, n + 1)
+                count = count + 1
+            }
+        }
+        row = rt.load64(row + 40)
+    }
+    if ok { let ended = lookup_send(fd, buf, 1) }
+}
+
+@private_kernel
+fn run_lookup(job: u64) -> u64 noalloc {
+    let call = rt.borrow(SystemLookup, job)
+    let hints = rt.stack_alloc(48, 8)
+    let all = rt.stack_alloc(8, 8)
+    rt.zero(hints, 48)
+    rt.store32(hints + 8, 1)
+    // EAI_NONAME, then EAI_NODATA
+    let none = if apple() { [8i32, 7i32] } else { [-2i32, -5i32] }
+    let code = call.find(job + bytes[SystemLookup], 0, hints, all)
+    if code == 0i32 {
+        lookup_rows(call.reply, rt.load64(all), call.room)
+        call.drop(rt.load64(all))
+    } else if code == none[0] || code == none[1] {
+        lookup_rows(call.reply, 0, 0)
+    } else {
+        let failure = rt.stack_alloc(8, 8)
+        rt.store8(failure, 1)
+        rt.store32(failure + 1, rt.u64(rt.u32(code)))
+        let sent = lookup_send(call.reply, failure, 5)
+    }
+    let closed = c.hirsel_core_host_close(call.reply)
+    c_void.free(job)
+    0
 }
 
 // The lookup thread owns `reply` once it starts. Closing `call` abandons it.

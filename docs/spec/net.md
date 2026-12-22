@@ -523,24 +523,25 @@ including to relative names. The package audit identifies the operation as `host
 
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run IMAGE` and the serving launcher provide the channel.
 
-A raw Linux executable makes the lookup itself, for whatever `Resolve` patterns its grants
-declare: exact names, wildcards or `*`. The same checks run first, so an unlisted or
-malformed name is `Denied` without a query. The call is the same host `getaddrinfo`, on its own thread, with the same
-NSS order and search list. It is found when the first lookup runs, starts no other program
-and is not reachable without a `Resolve` rule. A resolved address still needs a `Connect`
-rule, and TLS still verifies the certificate against the host name.
+A raw executable makes the lookup itself on Linux and macOS, for whatever `Resolve`
+patterns its grants declare: exact names, wildcards or `*`. The same checks run first, so
+an unlisted or malformed name is `Denied` without a query. The call is the same host
+`getaddrinfo`, on its own thread, with the same host configuration and search list. It is
+found when the first lookup runs, starts no other program and is not reachable without a
+`Resolve` rule. A resolved address still needs a `Connect` rule, and TLS still verifies
+the certificate against the host name.
 
-A raw executable with a `Resolve` rule does not start on macOS, as a serving Place, or if
-it also has a `Cred` parameter whose STS endpoint is a DNS name. It names each such
-parameter and asks to be started under a Hirsel launcher
-([launcher services](launch.md#launcher-services)). An STS credential uses the same
-channel under the bound `Cred` source. The launcher takes the STS endpoint from that source.
+A raw executable with a `Resolve` rule does not start as a serving Place, or if it also
+has a `Cred` parameter whose STS endpoint is a DNS name. It names each such parameter and
+asks to be started under a Hirsel launcher ([launcher
+services](launch.md#launcher-services)). An STS credential uses the same channel under the
+bound `Cred` source. The launcher takes the STS endpoint from that source.
 
 An Apple app that embeds the runtime ([embed](embed.md)) has no launcher. On macOS and iOS
 the embedded runtime makes the same `getaddrinfo` call in-process, for a
 `Resolve`-authorized name and for the STS endpoint of a bound `Cred` source. The embedded
-launch selects this, not the absence of a channel: a raw macOS executable still has no
-resolver. An embedded Linux runtime has none, so its `start` refuses a `Resolve` rule
+launch selects this, not the absence of a channel. An embedded Linux runtime has none, so
+its `start` refuses a `Resolve` rule
 ([EMB-8](embed.md#emb-8-refusals)).
 
 A lookup is a cancellation point at issue and while it waits
