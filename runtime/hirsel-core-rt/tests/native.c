@@ -337,6 +337,44 @@ static void tape(const char *path) {
     assert(!unlink(path));
 }
 
+static int secret_runs;
+static byte holds_secret(void *ctx, word *cfg, byte *out) {
+    static const byte expected[32] = {
+        0x5b,0xdc,0xc1,0x46,0xbf,0x60,0x75,0x4e,0x6a,0x04,0x24,0x26,0x08,0x95,0x75,0xc7,
+        0x5a,0x00,0x3f,0x08,0x9d,0x27,0x39,0x83,0x9d,0xec,0x58,0xb9,0x64,0xec,0x38,0x43
+    };
+    Buffer message = {(byte *)"what do ya want for nothing?",28,0};
+    byte tag[32];
+    word *grants = (word *)cfg[3];
+    assert(!hirsel_core_secret_hmac_sha256(ctx,grants[0],&message,tag,0).error && !memcmp(tag,expected,32));
+    secret_runs++;
+    out[0] = 2;
+    out[1] = 8;
+    return 0;
+}
+
+// The same launch runs without a tape, so only the Secret can cause the refusal.
+static void secret_tape(const char *path) {
+    hirsel_requirement grant = {11,0};
+    View secret[1][3] = {{{(byte *)"proof",5},{(byte *)"file:proof.key",14},{(byte *)"mac",3}}};
+    hirsel_os_config config = {.root_limit=65536, .parameters=&grant, .parameters_len=1,
+        .secret_grants=secret, .secret_grants_len=1};
+    byte revision[32] = {7}, build[32] = {42}, kept[8] = {0};
+    int fd = open("proof.key",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,"Jefe",4) == 4 && !close(fd));
+#define RECORD() hirsel_core_os_run_recording(&config,NULL,NULL,holds_secret,"secret",revision,build)
+    assert(!unsetenv("HIRSEL_RECORD") && RECORD() == 8 && secret_runs == 1);
+    assert(!setenv("HIRSEL_RECORD",path,1));
+    assert(RECORD() == 103 && secret_runs == 1 && access(path,F_OK));
+    fd = open(path,O_CREAT|O_EXCL|O_RDWR,0600);
+    assert(fd >= 0 && write(fd,"earlier",7) == 7);
+    assert(!setenv("HIRSEL_RECORD",path,1));
+    assert(RECORD() == 103 && secret_runs == 1);
+    assert(pread(fd,kept,8,0) == 7 && !memcmp(kept,"earlier",7) && !close(fd));
+#undef RECORD
+    assert(!unlink(path) && !unlink("proof.key"));
+}
+
 void core_checks(void) {
     assert(hirsel_core_prof_runtime == 1 && hirsel_core_sim_world_runtime == 1 && hirsel_core_isa_level >= 2);
     assert(hirsel_embed_net_ops[1] && hirsel_embed_secret_ops[2] && hirsel_embed_exec_ops[0]);
@@ -353,6 +391,8 @@ void core_checks(void) {
     puts("embed passed");
     tape("record.htb");
     puts("record and replay passed");
+    secret_tape("secret.htb");
+    puts("Secret recording refusal passed");
     byte *flags = mmap(NULL,4096,3,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
     assert(flags != MAP_FAILED && !setenv("HIRSEL_COVERAGE","flags.raw",1));
     hirsel_core_coverage_open(flags,16,NULL);
