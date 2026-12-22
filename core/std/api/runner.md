@@ -247,7 +247,7 @@ is not the pending entry. An entry can return `store.info(mut tx).id.version` in
 To read the cut later, write the record and call `store.mark_version(mut tx, labels, id)?`
 in the same entry. A query can read the stored position with `store.fetch(tx, labels, id)?`.
 Given a Reader and Snapshot from `runner.trigger_snapshot(ctx)?`, call
-`runner.fork_at(p, parent_key, expected_source, request_id, r, s, labels, id)?`. It resolves the labelled version of
+`runner.fork_at(p, parent_key, expected_source, intent, r, s, labels, id)?`. It resolves the labelled version of
 the source Place `parent_key` to its `CutId` through the Hub; pass `Cut(id)` to
 `places.ensure_from` to fork that cut. An unknown ID gives `None`. A restored child
 reading a label issued by its parent gets `Read(Foreign)`, and a version not yet
