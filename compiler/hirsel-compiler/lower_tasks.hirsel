@@ -649,14 +649,31 @@ fn join_task(
         jump(mut l, done, back)
         l.cur = Some(joined)
     }
+    let prefix: List[ir.ValueId] = if poll {
+        [constant(mut l, 0)]
+    } else {
+        ir.empty_list()
+    }
+    joined_value(m, c, mut l, ty, n, plan, result, got, done, prefix)
+}
+
+fn joined_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    n: u64,
+    plan: ConnLayout,
+    result: ir.ValueId,
+    got: List[ir.ValueId],
+    done: u32,
+    prefix: List[ir.ValueId],
+) -> Result[Values, String] {
     let ok = block(mut l, 0)
     let no = block(mut l, 0)
     branch(mut l, got[0], no, ok)
     l.cur = Some(ok)
-    let mut good: List[ir.ValueId] = ir.empty_list()
-    if poll {
-        ir.push(mut good, constant(mut l, 0))
-    }
+    let mut good = ir.dup(prefix)
     ir.push(mut good, constant(mut l, 0))
     if plan.size > n + 1 {
         let packed = read_word(mut l, result, ir.narrow(n))
@@ -673,10 +690,7 @@ fn join_task(
     zeros(mut l, words(m, c, ty) - list.len(good), mut good)
     jump(mut l, done, good)
     l.cur = Some(no)
-    let mut bad: List[ir.ValueId] = ir.empty_list()
-    if poll {
-        ir.push(mut bad, constant(mut l, 0))
-    }
+    let mut bad = ir.dup(prefix)
     let err = constant(mut l, 1)
     let tag = wrap(mut l, ir.Sub, got[0], err)
     ir.extend(mut bad, [err, tag, got[1]])
@@ -1640,6 +1654,9 @@ fn try_task_or_channel_call(
         if check.listed(" spawn try_spawn spawn_unit spawn_unit_on ", name) {
             return Ok(Some(spawn_task(m, c, mut l, e, args, ty, name)?))
         }
+        if check.completion_op(m, n) {
+            return Ok(Some(lower_completion(m, c, mut l, args, ty, name)?))
+        }
         if name == "join" || name == "try_join" {
             return Ok(Some(
                 join_task(m, c, mut l, m.args[check.low(args)].value, ty, name == "try_join")?,
@@ -1835,4 +1852,143 @@ fn task_causes_loop(
     l.cur = Some(exit_b)
     close_to(m, c, mut l, before)
     Ok(Some(ir.empty_list()))
+}
+
+fn completion_outcome(
+    mut l: Lower,
+    op: u64,
+    input: ir.ValueId,
+    site: ir.ValueId,
+) -> List[ir.ValueId] {
+    let zero = constant(mut l, 0)
+    let out = tls_io(mut l, "completion", 255, op, zero, input, site)
+    if op == 0 || op == 6 {
+        let refused = block(mut l, 0)
+        let ready = block(mut l, 0)
+        let error = read_word(mut l, out, 1)
+        branch(mut l, error, refused, ready)
+        l.cur = Some(refused)
+        fail_literal(mut l, "task completion is unsupported under recording")
+        l.cur = Some(ready)
+    }
+    [read_word(mut l, out, 0), read_word(mut l, out, 2)]
+}
+
+fn lower_completion(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    args: source.syntax.Range,
+    ty: u32,
+    name: String,
+) -> Result[Values, String] {
+    let op: u64 = match name {
+        "set" => 0,
+        "add" => 1,
+        "remove" => 2,
+        "cancel_all" => 3,
+        "try_next" => 4,
+        "next" => 5,
+        _ => 6,
+    }
+    let input = scratch_words(mut l, 6)
+    let first = check.arg(m, args, 0).value
+    let h = type_at(c, first)
+    let held = op == 1 || op == 6
+    let mut handle = constant(mut l, 0)
+    for i in 0u64 .. int.widen::[u32, u64](args.len) {
+        let arg = check.arg(m, args, i).value
+        if op == 1 && i == 1 || op == 6 && i == 0 {
+            let Some(take v) = value_at(m, c, mut l, arg, MOVE)? else {
+                return Ok(None)
+            }
+            handle = one(v)
+            store_word(mut l, input, ir.narrow(i), handle)
+            ir.push(mut l.scope, Temp(values: take v, ty: type_at(c, arg)))
+        } else {
+            let value = sub(m, c, mut l, arg)?
+            if l.cur == None {
+                return Ok(None)
+            }
+            store_words(
+                mut l,
+                input,
+                if i == 1 && op >= 5 {
+                    2
+                } else {
+                    i
+                },
+                value,
+            )
+        }
+    }
+    let site = task_site(mut l)
+    task_tick(mut l)
+    if op < 4 {
+        let got = completion_outcome(mut l, op, input, site)
+        if held {
+            let _ = pop_hold(m, c, mut l)
+        }
+        if op == 0 {
+            return Ok(Some([got[0], got[1], read_word(mut l, input, 0)]))
+        }
+        if op == 3 {
+            return Ok(Some(ir.empty_list()))
+        }
+        return Ok(Some(take got))
+    }
+    let t = match c.tys[int.widen(h)] {
+        types.TaskOf(x) | types.TaskSetOf(x) => x,
+        _ => return Error("expected a task or task set"),
+    }
+    let n = words(m, c, t)
+    let plan = match unit_plan(m, c, t, false) {
+        Ok(take layout) => take layout,
+        Error(_) => ConnLayout(size: n + 1, rows: ir.empty_list()),
+    }
+    let result = scratch_words(mut l, plan.size)
+    let zero = constant(mut l, 0)
+    if plan.size > n + 1 {
+        store_word(mut l, result, ir.narrow(n), zero)
+    }
+    store_word(mut l, input, 5, result)
+    let got = completion_outcome(mut l, op, input, site)
+    if held {
+        let _ = pop_hold(m, c, mut l)
+    }
+    let done = join_block(mut l, words(m, c, ty))
+    let absent = block(mut l, 0)
+    let joined = block(mut l, 0)
+    let cancelled = constant(mut l, 2)
+    let missing = compare(mut l, ir.Gt, types.U64, got[0], cancelled)
+    branch(mut l, missing, absent, joined)
+    l.cur = Some(absent)
+    let mut back = if op == 6 {
+        variant_value(m, c, mut l, ty, 1, [handle])
+    } else {
+        variant_value(m, c, mut l, ty, 0, [])
+    }
+    if op == 5 {
+        let offset = constant(mut l, 3)
+        back[0] = wrap(mut l, ir.Sub, got[0], offset)
+    }
+    jump(mut l, done, back)
+    l.cur = Some(joined)
+    let prefix: List[ir.ValueId] = if op == 6 {
+        [zero]
+    } else {
+        let id = read_word(mut l, input, 0)
+        [
+            constant(
+                mut l,
+                if op == 4 {
+                    1
+                } else {
+                    0
+                },
+            ),
+            id,
+        ]
+    }
+    joined_value(m, c, mut l, ty, n, plan, result, got, done, prefix)
 }

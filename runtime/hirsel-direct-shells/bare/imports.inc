@@ -28,6 +28,7 @@ extern fn hirsel_core_serve(ctx: u64, handle: u64, kind: u64, words: u64, payloa
 extern fn hirsel_core_bindings_io(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8) -> Outcome noalloc
 extern fn hirsel_core_kernel_io(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc
 extern fn hirsel_core_telemetry_io(handle: u64, args: u64, mode: u8) -> Outcome noalloc
+extern fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_resource_io(ctx: u64, handle: u64, args: u64, mode: u8) -> Outcome noalloc
 extern fn hirsel_core_dest_id() -> u64 noalloc
 extern fn hirsel_core_mldsa65_keygen(seed: u64, pk: u64, sk: u64) noalloc

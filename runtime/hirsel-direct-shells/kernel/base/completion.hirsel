@@ -1,0 +1,334 @@
+type CompletionSet {
+    count: u64,
+    capacity: u64,
+    ordinal: u64,
+    free: u64,
+    head: u64,
+    tail: u64,
+    ready: u64,
+    last: u64,
+    incoming: u64,
+    posted: u64,
+    waiter: u64
+}
+
+type CompletionSlot {
+    task: u64,
+    id: u64,
+    previous: u64,
+    next: u64,
+    before: u64,
+    after: u64
+}
+
+@private_kernel
+fn init_completions(p: u64, n: u64) noalloc {
+    rt.zero(p, bytes[CompletionSet])
+    let set = rt.borrow_mut(CompletionSet, p)
+    set.capacity = n
+}
+
+// The registry lock covers both ends of a registration. Before publication
+// task +40 points at the slot and the unused ready link points back to its set.
+// The publisher finishes using both, including the wake loan, under that lock.
+@private_kernel
+fn post_completion(slot: u64) -> u64 noalloc {
+    let member = rt.borrow_mut(CompletionSlot, slot)
+    let set = rt.borrow_mut(CompletionSet, member.before)
+    member.before = set.posted
+    if set.posted == 0 {
+        set.incoming = slot
+    } else {
+        rt.store64(set.posted + rt.offset_of(CompletionSlot, after), slot)
+    }
+    set.posted = slot
+    let word = set.waiter
+    if word != 0 {
+        rt.atomic_store64(word, 1, Release)
+        notify_ready(rt.load64(word + 24), 0)
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn take_completions(p: u64) noalloc {
+    let set = rt.borrow_mut(CompletionSet, p)
+    if set.incoming != 0 {
+        if set.last == 0 {
+            set.ready = set.incoming
+        } else {
+            rt.store64(set.last + rt.offset_of(CompletionSlot, after), set.incoming)
+            rt.store64(set.incoming + rt.offset_of(CompletionSlot, before), set.last)
+        }
+        set.last = set.posted
+        set.incoming = 0
+        set.posted = 0
+    }
+}
+
+@private_kernel
+fn add_completion(ctx: u64, p: u64, t: u64) -> u64 noalloc {
+    let set = rt.borrow_mut(CompletionSet, p)
+    let mut id = 0
+    if set.count < set.capacity {
+        if set.ordinal == 0xffffffffffffffff {
+            stop(102)
+        }
+        id = set.ordinal
+        set.ordinal = id + 1
+        let slot = if set.free == 0 {
+            p + bytes[CompletionSet] + set.count * bytes[CompletionSlot]
+        } else {
+            let at = set.free
+            set.free = rt.load64(at)
+            at
+        }
+        let member = rt.borrow_mut(CompletionSlot, slot)
+        member.task = t
+        member.id = id
+        member.previous = set.tail
+        member.next = 0
+        member.before = p
+        member.after = 0
+        if set.tail == 0 {
+            set.head = slot
+        } else {
+            rt.store64(set.tail + rt.offset_of(CompletionSlot, next), slot)
+        }
+        set.tail = slot
+        set.count = set.count + 1
+        let mutex = rt.load64(ctx + 344) + 352
+        lock(mutex)
+        if rt.atomic_load64(t + 40, Acquire) == 1 {
+            let owed = post_completion(slot)
+        } else {
+            rt.atomic_store64(t + 40, slot, Release)
+        }
+        take_completions(p)
+        unlock(mutex)
+    } else {
+        id = 0xffffffffffffffff
+    }
+    id
+}
+
+@private_kernel
+fn detach_completion(p: u64, slot: u64) -> u64 noalloc {
+    let set = rt.borrow_mut(CompletionSet, p)
+    let member = rt.borrow(CompletionSlot, slot)
+    let t = member.task
+    if rt.atomic_load64(t + 40, Acquire) == 1 {
+        if member.before == 0 {
+            set.ready = member.after
+        } else {
+            rt.store64(member.before + rt.offset_of(CompletionSlot, after), member.after)
+        }
+        if member.after == 0 {
+            set.last = member.before
+        } else {
+            rt.store64(member.after + rt.offset_of(CompletionSlot, before), member.before)
+        }
+    } else {
+        rt.atomic_store64(t + 40, 0, Release)
+    }
+    if member.previous == 0 {
+        set.head = member.next
+    } else {
+        rt.store64(member.previous + rt.offset_of(CompletionSlot, next), member.next)
+    }
+    if member.next == 0 {
+        set.tail = member.previous
+    } else {
+        rt.store64(member.next + rt.offset_of(CompletionSlot, previous), member.previous)
+    }
+    rt.store64(slot, set.free)
+    set.free = slot
+    set.count = set.count - 1
+    t
+}
+
+@private_kernel
+fn remove_completion(ctx: u64, p: u64, id: u64) -> u64 noalloc {
+    let mut slot = rt.borrow(CompletionSet, p).head
+    while slot != 0 && rt.borrow(CompletionSlot, slot).id != id {
+        slot = rt.borrow(CompletionSlot, slot).next
+    }
+    let mut t = 0
+    if slot != 0 {
+        let mutex = rt.load64(ctx + 344) + 352
+        lock(mutex)
+        take_completions(p)
+        t = detach_completion(p, slot)
+        unlock(mutex)
+    }
+    t
+}
+
+@private_kernel
+fn cancel_completions(ctx: u64, p: u64) noalloc {
+    let mut slot = rt.borrow(CompletionSet, p).head
+    while slot != 0 {
+        let member = rt.borrow(CompletionSlot, slot)
+        if rt.atomic_load64(member.task + 40, Acquire) != 1 {
+            hirsel_core_cancel(ctx, member.task)
+        }
+        slot = member.next
+    }
+}
+
+@private_kernel
+fn task_set_drop(ctx: u64, p: u64) -> u8 noalloc {
+    cancel_completions(ctx, p)
+    let mut status = 0u8
+    while rt.borrow(CompletionSet, p).count != 0 {
+        let slot = rt.borrow(CompletionSet, p).head
+        let t = remove_completion(ctx, p, rt.borrow(CompletionSlot, slot).id)
+        while rt.atomic_load64(t + 40, Acquire) == 0 {
+            suspend_wait(ctx, 0xffffffffffffffff, t)
+        }
+        let r = consume(ctx, t, 0, true)
+        hirsel_core_causes_drop(r.causes)
+        if r.status != 0u8 {
+            status = r.status
+        }
+    }
+    hirsel_core_free(p, rt.load64(p - 16))
+    status
+}
+
+@private_kernel
+fn next_completion(ctx: u64, p: u64, args: u64, site: u64, wait: bool) -> Join noalloc {
+    let word = rt.stack_alloc(32, 8)
+    rt.store64(word + 24, ctx)
+    let ticket = rt.stack_alloc(16, 8)
+    let timed = wait && rt.load64(args + 16) != 0
+    let clock = if timed {
+        rt.load64(args + 24)
+    } else {
+        0
+    }
+    let deadline = if timed {
+        rt.load64(args + 32)
+    } else {
+        0xffffffffffffffff
+    }
+    let virtual = if clock != 0 && clock != 3 {
+        virtual_clock(ctx, clock)
+    } else {
+        0
+    }
+    if virtual != 0 {
+        arm(virtual, ticket, deadline)
+    }
+    let mutex = rt.load64(ctx + 344) + 352
+    let mut result = Join(kind: 3u8, causes: 0, status: 0u8)
+    let mut waiting = true
+    let mut t = 0
+    while waiting {
+        let expired = timed && clock_read(ctx, clock, 11u8) >= deadline
+        lock(mutex)
+        let set = rt.borrow_mut(CompletionSet, p)
+        set.waiter = 0
+        take_completions(p)
+        waiting = false
+        if wait && hirsel_core_cancel_visible(ctx) != 0u8 {
+            result.status = 1u8
+        } else if set.ready != 0 {
+            let slot = set.ready
+            rt.store64(args, rt.borrow(CompletionSlot, slot).id)
+            t = detach_completion(p, slot)
+        } else if set.count == 0 {
+            result.kind = 4u8
+        } else if virtual != 0 && clock_withdrawn(virtual) {
+            result.status = 2u8
+        } else if expired {
+            result.kind = 5u8
+        } else if wait {
+            rt.atomic_store64(word, 0, Release)
+            set.waiter = word
+            waiting = true
+        }
+        unlock(mutex)
+        if waiting {
+            if timed && clock == 3 && test_sim(ctx) != 0 && run_quiet(ctx, false) {
+                test_sleep(ctx, deadline, false)
+            } else {
+                park_predicate(ctx, word, virtual, deadline)
+            }
+        }
+    }
+    if virtual != 0 {
+        retire(virtual, ticket)
+    }
+    if t != 0 {
+        result = consume(ctx, t, rt.load64(args + 40), false)
+    } else if result.status == 1u8 {
+        result.status = hirsel_core_poll_cancel(ctx, site)
+    } else if result.status == 2u8 {
+        result.status = bounds(ctx, site)
+    }
+    result
+}
+
+@private_kernel
+pub fn hirsel_core_completion_io(ctx: u64, mode: u8, args: u64, site: u64) -> Outcome noalloc {
+    let op = rt.u64(mode)
+    let p = rt.load64(args)
+    let mut result = Join(kind: 0u8, causes: 0, status: 0u8)
+    if op == 0 {
+        if p == 0 {
+            result.status = bounds(ctx, site)
+        } else {
+            let n = bytes[CompletionSet] + p * bytes[CompletionSlot]
+            let r = debit(
+                rt.load64(ctx),
+                n,
+                product_overflows(p, bytes[CompletionSlot], bytes[CompletionSet]),
+            )
+            if r.ptr == 0 {
+                result.kind = 1u8
+                result.causes = r.requested
+                rt.store64(args, r.available)
+            } else {
+                result.causes = block(ctx, r.ptr, n, 8, n)
+                init_completions(result.causes, p)
+                rt.store64(args, 0)
+            }
+        }
+    } else if op == 1 {
+        let id = add_completion(ctx, p, rt.load64(args + 8))
+        if id == 0xffffffffffffffff {
+            result.kind = 1u8
+            result.causes = rt.load64(args + 8)
+        } else {
+            result.causes = id
+        }
+    } else if op == 2 {
+        result.causes = remove_completion(ctx, p, rt.load64(args + 8))
+        if result.causes != 0 {
+            result.kind = 1u8
+        }
+    } else if op == 3 {
+        cancel_completions(ctx, p)
+    } else if op == 7 {
+        result.status = task_set_drop(ctx, args)
+    } else if op == 6 {
+        let single = rt.stack_alloc(136, 8)
+        init_completions(single, 1)
+        let id = add_completion(ctx, single, p)
+        result = next_completion(ctx, single, args, site, true)
+        if result.kind == 5u8 || result.status != 0u8 {
+            let back = remove_completion(ctx, single, id)
+        }
+    } else {
+        result = next_completion(ctx, p, args, site, op == 5)
+    }
+    Outcome(
+        value: rt.u64(result.kind),
+        error: 0,
+        written: result.causes,
+        status: result.status,
+        kind: 0u8,
+    )
+}

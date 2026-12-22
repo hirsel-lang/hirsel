@@ -178,6 +178,7 @@ is the most any build charges for the allocation (MEM-28):
 | `seq.index_in` | 24 + count × 8, rounded up to 8 |
 | resource value | one block: its fields' sizes, plus 32 for its cause cell, plus its grant (MEM-27) |
 | task | 256 + its result's size + 32 for its primary cause cell + its reserved limit `n` |
+| `TaskSet[R]` | 88 + 48 × capacity. Eleven eight-byte words hold count, capacity, ordinal, free head, membership ends, ready ends, inbox ends and waiter. Six per slot hold the task, ordinal and two pairs of links. The child retains its existing charge. |
 | `main`'s task at startup | 256 + 32, from the root limit before `main` runs; a root limit smaller than this does not start the run |
 | channel | capacity × item size + 64 |
 | connection ([CONC-17](tasks.md#conc-17-connections)) | 64 + capacity × item size + its room, up to `2^22 − 1` slots and `2^40 − 1` bytes of room |
@@ -382,6 +383,7 @@ pub fn seq(element: u64, capacity: u64) -> Option[u64]                 // List, 
 pub fn map(key: u64, value: u64, capacity: u64) -> Option[u64]        // Map storage
 pub fn channel(item: u64, capacity: u64) -> Option[u64]                // 64 + capacity × item
 pub fn task(result: u64, limit: u64) -> Option[u64]                    // 256 + result + 32 + limit
+pub fn task_set(capacity: u64) -> Option[u64]                          // 88 + 48 × capacity
 pub fn block(fields: u64, grant: u64) -> Option[u64]                   // a resource value's block: fields + 32 + grant
 pub fn port(item: u64, capacity: u64) -> Option[u64]                   // a flow port
 pub fn latest() -> Option[u64]                                       // a Latest root

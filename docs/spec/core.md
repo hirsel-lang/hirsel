@@ -109,7 +109,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Child[T]` | plain | `shareable`, `send`, `key` | 16 | nothing |
 | `SpanBuilder[T, in r]`, `Builder[T, in r]` | own, affine | none | 16 | region reference, opaque owner |
 | `Unique` | plain | `shareable`, `send`, `key` | 8 | nothing |
-| `Task[R]` | resource, mechanical | none | 8 | resource, and R's |
+| `Task[R]`, `TaskSet[R]` | resource, mechanical | none | 8 | resource, and R's |
 | `Sender[T]`, `Receiver[T]` | resource, mechanical | `send` | 24 | communication resource (LANG-14), and T's |
 | `Latest[T]` | resource, mechanical | `send` | 8 | communication resource (LANG-14), and T's |
 | `Client[T]`, `Inbox[T]` | resource, mechanical | `send` | 8 | resource |
@@ -151,9 +151,9 @@ cells, which were charged when each cause was raised
 ([SEM-6](semantics.md#sem-6-iteration)), primary cause first, binding a view of each cause as
 a `Cause`, whose `kind` is a `CauseKind`. The core declarations
 that have bodies (`Option`, `Result`, `Capacity`, `OutOfTime`, the error types) have the summaries OWN-2
-computes, with `Option` and `Result` taking bounds as tuples do. `Task[R]` is never `send`
-([CONC-2](tasks.md#conc-2-the-send-bound)); its parameter's `R: send` constrains the
-result, not the handle. `Cell[T]` is a handle to a separately admitted node that owns a
+computes, with `Option` and `Result` taking bounds as tuples do. `Task[R]` and `TaskSet[R]` are never `send`
+([CONC-2](tasks.md#conc-2-the-send-bound)); `R: send` constrains the
+result stored by a handle or set. `Cell[T]` is a handle to a separately admitted node that owns a
 cell's payload, and `Log[E: inert]` is the `log` module's opaque library type over a
 `Cell[List[E]]` ([MEM-29](memory.md#mem-29-append-only-logs-and-task-local-cells)), as
 `Deque[T]` (over a `List[Option[T]]` ring) and `Heap[T]` are library types over `List`; and `StaticFn[F]` designates static

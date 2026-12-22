@@ -67,6 +67,8 @@ extern bool hirsel_core_step_enter(Word, Word, Word);
 extern Word hirsel_core_step_remaining(Word);
 extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
 extern Pair hirsel_core_step_catch(Word);
+extern void hirsel_core_step_leave(Word);
+extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
 static unsigned width, created, joined, refuse;
 static pthread_t initial_thread;
@@ -207,6 +209,58 @@ static uint8_t ordinary(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static Outcome completion(Word ctx, uint8_t mode, Word *args) {
+    Outcome r = hirsel_core_host_io(ctx, 255, 0, (Word)args, mode, 11);
+    assert(!r.status && !r.error);
+    return r;
+}
+
+static uint8_t metered_entry(Word ctx, Word *result, Word *input) {
+    uint8_t status = hirsel_core_work_steps(ctx, 1, 0, 0, 876);
+    if (status) return status;
+    assert(*input == 16);
+    *result = 42;
+    return 0;
+}
+
+static void completion_credit(Word ctx, Word n) {
+    Word initial = budget(ctx), answer = 0, capacity = 1;
+    Unit unit = {.bridge=metered_entry, .layout=words, .input={8}, .output={8}};
+    assert(hirsel_core_step_enter(ctx, 0, n));
+    Word set = completion(ctx, 0, &capacity).written;
+    UnitSpawn child = hirsel_core_spawn_unit(ctx, 10, 1024, &n, &unit, 11);
+    assert(child.task && !child.status);
+    Word add[] = {set, child.task};
+    assert(!completion(ctx, 1, add).written);
+    assert(hirsel_core_step_remaining(ctx) == n - n / 2);
+    Word take[] = {set, 0, 0, 0, 0, (Word)&answer};
+    Outcome r = completion(ctx, 5, take);
+    assert(!take[0]);
+    if (n == 1) {
+        assert(r.value == 1 && r.written && !answer);
+        hirsel_core_causes_drop(r.written);
+    } else {
+        assert(!r.value && !r.written && answer == 42);
+    }
+    Word remaining = n == 1 ? 1 : n - 1;
+    assert(hirsel_core_step_remaining(ctx) == remaining);
+    assert(!completion(ctx, 7, (Word *)set).value);
+    assert(hirsel_core_step_remaining(ctx) == remaining);
+    hirsel_core_step_leave(ctx);
+    assert(budget(ctx) == initial);
+}
+
+static void recorded_completion(Word ctx) {
+    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40);
+    Word own = *slot, tape[6] = {0};
+    *slot = (Word)tape;
+    for (uint8_t mode = 0; mode <= 7; ++mode) {
+        Outcome r = hirsel_core_host_io(ctx, 255, 0, 1, mode, 11);
+        assert(!r.status && !r.value && !r.written && r.error == 0x4000000300000008);
+    }
+    *slot = own;
+}
+
 static uint8_t placement(Word ctx, Word config, Word out) {
     (void)out;
     ++entries;
@@ -230,6 +284,7 @@ static uint8_t placement(Word ctx, Word config, Word out) {
         return 0;
     }
     if (expected != 1) return 0;
+    recorded_completion(ctx);
 
     assert(hirsel_core_limit_enter(ctx, 63).ptr);
     r = cores(ctx, root, 1, 0);
@@ -277,6 +332,9 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     hirsel_core_cancel(ctx, sleeping.task);
     assert(collect(ctx, sleeping.task) == input && atomic_load(&released) == 1);
 
+    completion_credit(ctx, 16);
+    completion_credit(ctx, 1);
+
     Allocation parent = hirsel_core_cores_split(ctx, root, 1);
     assert(parent.ptr && !parent.requested && !hirsel_core_cores_available(root));
     r = cores(ctx, parent.ptr, 1, 1);
@@ -303,6 +361,18 @@ static uint8_t placement(Word ctx, Word config, Word out) {
     s = hirsel_core_spawn_unit_on(ctx, 10, root, 4096, &input, &sleeper, 1);
     assert(s.task && !s.status && created == 3);
     while (atomic_load(&started) < 2) sched_yield();
+    Word until[] = {s.task, 0, 1, 3, 0, (Word)&owner};
+    r = completion(ctx, 6, until);
+    assert(r.value == 5 && until[0] == s.task && !hirsel_core_cores_available(root));
+    Word cap = 1;
+    Word set = completion(ctx, 0, &cap).written;
+    Word add[] = {set, s.task}, remove[] = {set, 0};
+    assert(!completion(ctx, 1, add).written);
+    assert(completion(ctx, 2, remove).written == s.task);
+    assert(completion(ctx, 1, add).written == 1 && !hirsel_core_cores_available(root));
+    assert(completion(ctx, 4, &set).value == 3);
+    assert(completion(ctx, 2, (Word[]){set, 1}).written == s.task);
+    assert(!completion(ctx, 7, (Word *)set).value && !hirsel_core_cores_available(root));
     Pair j = hirsel_core_try_join(ctx, s.task, &owner);
     assert(j.kind == 3 && !hirsel_core_cores_available(root));
     hirsel_core_cancel(ctx, s.task);
