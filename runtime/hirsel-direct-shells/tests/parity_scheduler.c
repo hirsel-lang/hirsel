@@ -6,14 +6,22 @@
 //   cross a unit boundary (`run stop: UnitSocket\n`, exit 102).
 // - 06-F3 (CONC-9): items remaining in a dropped channel are cleaned
 //   last-published-first (LIFO), including across ring wrap-around.
+// - A worker that goes idle while the root tears down never reads the freed
+//   poller.
 #define _GNU_SOURCE
 #include <assert.h>
+#include <dlfcn.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -44,9 +52,11 @@ extern Transfer hirsel_core_conn_send(Word, Word, Word *, Word, bool);
 extern Pair hirsel_core_conn_receive(Word, Word, Word *, Word, bool);
 extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
+extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 
-static Word run_grants[] = {9, 0};
+static Word run_grants[] = {9, 0, 2, 0};
 static Word run_input[64];
+static bool staged;
 
 static void init_input(void) {
     memset(run_input, 0, sizeof run_input);
@@ -54,6 +64,12 @@ static void init_input(void) {
     run_input[5] = 512;
     run_input[7] = (Word)run_grants;
     run_input[8] = 1;
+    if (staged) {
+        // Put the root on a pool of two workers.
+        run_input[5] |= 4;
+        run_input[8] = 2;
+        run_input[35] = 2;
+    }
 }
 
 static void expect_stop(const char *name, Entry fn, bool sim, const char *want_err) {
@@ -345,6 +361,90 @@ static void expect_ok(const char *name, Entry fn) {
     }
 }
 
+// --- Teardown with a worker that has yet to go idle ---
+
+// These definitions take the runtime's calls. While `staged` is set, the second
+// worker starts late: it first goes idle once the poll thread has been joined,
+// or when teardown joins the workers.
+typedef void *(*Start)(void *);
+typedef int (*Create)(pthread_t *, const pthread_attr_t *, Start, void *);
+typedef int (*Finish)(pthread_t, void **);
+
+static unsigned created;
+static pthread_t poll_thread;
+static void *poller;
+static Start late_start;
+static sem_t late_gate;
+static atomic_bool late_done;
+
+static void *late_worker(void *arg) {
+    while (sem_wait(&late_gate)) {}
+    void *result = late_start(arg);
+    atomic_store(&late_done, true);
+    return result;
+}
+
+int pthread_create(pthread_t *id, const pthread_attr_t *attr, Start start, void *arg) {
+    Create real = (Create)dlsym(RTLD_NEXT, "pthread_create");
+    unsigned index = staged ? created++ : 0;
+    if (index == 1) {
+        late_start = start;
+        start = late_worker;
+    }
+    int rc = real(id, attr, start, arg);
+    assert(!staged || !rc);
+    if (index == 2) {
+        poll_thread = *id;
+        poller = arg;
+    }
+    return rc;
+}
+
+int pthread_join(pthread_t id, void **out) {
+    Finish real = (Finish)dlsym(RTLD_NEXT, "pthread_join");
+    if (!staged || created != 3) return real(id, out);
+    if (!pthread_equal(id, poll_thread)) {
+        assert(!sem_post(&late_gate));
+        return real(id, out);
+    }
+    int rc = real(id, out);
+    if (!atomic_load(&late_done)) {
+        // The poller is about to be unmapped, so a read of it now faults.
+        assert(!mprotect(poller, 4096, PROT_NONE));
+        assert(!sem_post(&late_gate));
+        for (int i = 0; i < 1000 && !atomic_load(&late_done); ++i) usleep(1000);
+        assert(!mprotect(poller, 4096, PROT_READ | PROT_WRITE));
+    }
+    return rc;
+}
+
+static uint8_t late_idle_entry(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Unit unit = {
+        .bridge = discard_unit,
+        .adapter = 0,
+        .layout = {{8, 8, 8, 0}, {8, 8, 8, 0}},
+        .input = {8, 0, 0, 0, 0},
+        .output = {8, 0, 0, 0, 0},
+    };
+    Word arg = 0, res = 0;
+    UnitSpawn sp = hirsel_core_spawn_unit(ctx, 10, 65536, &arg, &unit, 0);
+    assert(sp.task && !sp.status);
+    Join j = hirsel_core_join(ctx, sp.task, &res, 0);
+    assert(!j.kind && !j.status);
+    int wire[2];
+    assert(!pipe(wire));
+    struct timespec now;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+    Word deadline = (Word)now.tv_sec * 1000000000 + (Word)now.tv_nsec + 1000000;
+    assert(!hirsel_core_io_wait(ctx, (Word)wire[0], 1, 0, deadline, 0, false));
+    assert(created == 3);
+    close(wire[0]);
+    close(wire[1]);
+    return 0;
+}
+
 int main(void) {
     // 06-F1: Native deadlocks
     expect_stop("deadroot", deadroot_entry, false, "run stop: Deadlock\n");
@@ -364,6 +464,12 @@ int main(void) {
 
     // 06-F3: CONC-9 channel LIFO drop order
     expect_ok("channel_drop_order", channel_drop_order_entry);
+
+    // Two workers and the poll thread, with the second worker started late.
+    assert(!sem_init(&late_gate, 0, 0));
+    staged = true;
+    expect_ok("late_idle_worker", late_idle_entry);
+    staged = false;
 
     return 0;
 }
