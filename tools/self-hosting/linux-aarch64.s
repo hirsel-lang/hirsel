@@ -65,7 +65,7 @@
     b .Lheaders
 .Lgrants:
     mov x9, #0x100000
-    and x10, x20, #0x3ffffffffffffff8
+    and x10, x20, #0x1ffffffffffffff8
     cbz x10, .Lseed
 1:  ldr x11, [x19], #8
     str x11, [x9], #8
@@ -131,8 +131,13 @@
     cbnz x1, .Luncaught
     ldr x9, .Lconfig
     tbz x9, #0, .Lexit
-    cmp x0, #0
-    csel x0, xzr, x2, eq
+    cbz x0, .Lexit
+    and x0, x2, #255
+    tbnz x9, #61, .Lexit            // native.exit_config
+    sub x10, x0, #101               // 0 and 101 to 103 exit 1
+    cmp x10, #3
+    ccmp x0, #0, #4, hs
+    csinc x0, x0, xzr, ne
 .Lexit:
     mov x8, #94
     svc #0

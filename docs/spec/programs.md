@@ -77,8 +77,8 @@ process early.
 | outcome | exit status | stderr |
 |---|---|---|
 | `Ok(())` | 0 | nothing |
-| `Error(Exit(status: s))`, `s` from 1 to 100 | `s` | nothing |
-| `Error(Exit(status: s))`, `s` 0 or above 100 | 1 | nothing |
+| `Error(Exit(status: s))`, `s` from 1 to 100 or 104 to 255 | `s` | nothing |
+| `Error(Exit(status: s))`, `s` 0 or 101 to 103 | 1 | nothing |
 | `Error(e)`, `E` not `Exit` | 1 | one line: `error: ` and the text of `e` |
 | failure | 101 | the cause chain, one line per cause, primary first: the cause and its site |
 | run stop ([FAIL-15](failure.md#fail-15-run-stops)), other than termination by the host | 102 | `run stop: ` and the stop's name |
@@ -97,10 +97,14 @@ The site table and DWARF carry these names in every profile. The table records
 each file's content digest. Standalone and embedded failures print the logical
 site. A tool with the package's source root can resolve the path on its host.
 
-So 101 to 103 never come from an `Exit`. The stderr writes are the run's, not the
-program's, and come after cleanup; a failure in that cleanup is the run's outcome instead
-(101) and the error's line is not written. An `Exit` carries only a status, so it writes
-nothing.
+So 101 to 103 never come from an `Exit`. The rule is the same on every native target, with
+or without `Tasks`. An `Exit` of 129 or above can equal the status a POSIX shell, or
+`hirsel run`, gives a process that a signal ended (128 plus the signal number); the wait
+status tells the two apart.
+
+The stderr writes are the run's, not the program's, and come after cleanup; a failure in
+that cleanup is the run's outcome instead (101) and the error's line is not written. An
+`Exit` carries only a status, so it writes nothing.
 
 A `Capacity(c)` cause's line is `Capacity(requested: N, available: A) at SITE`, with `c`'s
 two fields ([MEM-21](budgets.md#mem-21-admission)). When the refusing limit was

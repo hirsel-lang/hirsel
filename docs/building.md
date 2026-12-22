@@ -243,10 +243,11 @@ parameter in declaration order. Supply grants through `Program.grants` in
 When assembling with `--recipe`, use a recipe that binds each required grant.
 
 `hirsel run` exits with the guest's status ([PROG-3](spec/programs.md#prog-3-entry)):
-0 for `Ok(())`, `s` for `Error(Exit(status: s))` with `s` from 1 to 100, 1 for any
-other `Error`, 101 for a failure, 102 for a run stop and 103 when the program could
-not start. A `main` that returns `Error(e)` writes `e` as Hirsel source after
-`error: `, with every `Secret[T]` shown as `[secret]`; an `Exit` writes nothing.
+0 for `Ok(())`, `s` for `Error(Exit(status: s))` with `s` from 1 to 100 or
+104 to 255, 1 for any other `Error`, 101 for a failure, 102 for a run stop and 103
+when the program could not start. A program that a signal ends exits `run` with 128
+plus the signal number, which an `Exit` of 129 or above can equal. A `main` that
+returns `Error(e)` writes `e` as Hirsel source after `error: `, with every `Secret[T]` shown as `[secret]`; an `Exit` writes nothing.
 For every nonzero status, `run` adds one stderr line naming the outcome, so
 `Error(Serve(Configuration))` ends with `error: Serve(Configuration)` and
 `hirsel: main returned an error, exit status 1`. A directory grant that cannot be
