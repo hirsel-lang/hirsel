@@ -185,11 +185,11 @@ fn tls_offer(
         supports_tls12: public_web,
     )
     let mut body: Bytes = list.new()
-    std.tls_handshake.encode_client_hello(hello, mut body) ?=> |_| Tls(Protocol(47))
+    std.tls_handshake.encode_client_hello(hello, mut body) ?=> |_| Tls(Protocol(0))
     std.tls_handshake.transcript_record(mut t, body)
     let mut frame: Bytes = list.new()
     std.tls_record.encode_plaintext_record(std.tls_record.HANDSHAKE, body, mut frame)
-        ?=> |e| record_failure(e)
+        ?=> |_| Tls(Protocol(0))
     tls_flush(wire, frame)?
     Ok((take key, take hello))
 }
@@ -201,24 +201,24 @@ fn tls_server_hello(
 ) -> Result[std.tls_record.HandshakeMessage, NetError] waits {
     loop {
         let data = tls_frame(wire, false)?
-        std.tls_record.note_control(mut state) ?=> |e| record_failure(e)
+        std.tls_record.note_control(mut state) ?=> |_| Tls(Protocol(0))
         let body = list.slice(data, 5, list.len(data))
         if data[0] == std.tls_record.ALERT {
             return Error(peer_alert(body))
         }
         if data[0] == std.tls_record.CHANGE_CIPHER_SPEC {
             if !std.tls_record.valid_ccs(body, true, std.tls_record.handshake_pending(pending)) {
-                return Error(Tls(Protocol(10)))
+                return Error(Tls(Protocol(0)))
             }
             continue
         }
-        std.tls_record.handshake_push(mut pending, body) ?=> |e| record_failure(e)
-        let next = std.tls_record.handshake_next(mut pending) ?=> |e| record_failure(e)
+        std.tls_record.handshake_push(mut pending, body) ?=> |_| Tls(Protocol(0))
+        let next = std.tls_record.handshake_next(mut pending) ?=> |_| Tls(Protocol(0))
         let Some(take msg) = next else {
             continue
         }
         if msg.msg_type != std.tls_handshake.SERVER_HELLO {
-            return Error(Tls(Protocol(10)))
+            return Error(Tls(Protocol(0)))
         }
         return Ok(take msg)
     }
@@ -230,15 +230,15 @@ fn tls13_keys(
     selected: tls.TlsProfile,
     take key: TlsOffer,
 ) -> Result[(schedule.Schedule, u16), NetError] {
-    let hello = std.tls_handshake.decode_server_hello(msg.body) ?=> |_| Tls(Protocol(50))
+    let hello = std.tls_handshake.decode_server_hello(msg.body) ?=> |_| Tls(Protocol(0))
     if hello.is_retry || !list.is_empty(hello.legacy_session_id_echo) {
-        return Error(Tls(Protocol(47)))
+        return Error(Tls(Protocol(0)))
     }
     let Some(peer) = view hello.key_share else {
-        return Error(Tls(Protocol(109)))
+        return Error(Tls(Protocol(0)))
     }
     if !list.contains(tls_profile_groups(selected), peer.group) {
-        return Error(Tls(Protocol(47)))
+        return Error(Tls(Protocol(0)))
     }
     std.tls_record.check_completion(selected, 0x0304, Some(peer.group), hello.suite, false, false)
         ?=> |_| Tls(UnsupportedProfile)
@@ -246,28 +246,34 @@ fn tls13_keys(
         0x1301 => Tls13(Aes128GcmSha256),
         0x1302 => Tls13(Aes256GcmSha384),
         0x1303 => Tls13(ChaCha20Poly1305Sha256),
-        _ => return Error(Tls(Protocol(47))),
+        _ => return Error(Tls(Protocol(0))),
     }
     tls_record_message(mut t, msg)
     let hash = std.tls_handshake.transcript_hash(t, hello.suite)
     let keys = match take key {
         Classical(take shares) => {
             let Some(take share) = tls_share(take shares, peer.group) else {
-                return Error(Tls(Protocol(47)))
+                return Error(Tls(Protocol(0)))
             }
             let Ok(
                 take keys,
             ) = schedule.tls13(profile, Client, take share, peer.exchange, hash) else {
-                return Error(Tls(Key))
+                return Error(Tls(Protocol(0)))
             }
             take keys
         },
         Owned(take offer) => {
-            let ikm = secret.finish_client(take offer, peer.exchange) ?=> |_| Tls(Key)
+            let ikm = secret.finish_client(take offer, peer.exchange) ?=> |_| Tls(Protocol(0))
             schedule.tls13_pq(profile, Client, take ikm, hash) ?=> |_| Tls(Key)
         },
     }
     Ok((take keys, hello.suite))
+}
+
+type TlsPeerProof {
+    binding: Bytes,
+    // The server sent a CertificateRequest.
+    asked: bool,
 }
 
 fn tls_authenticate(
@@ -279,12 +285,13 @@ fn tls_authenticate(
     keys: schedule.Schedule,
     mut state: std.tls_record.RecordState,
     rx: packet.Opener,
-) -> Result[Bytes, NetError] waits {
+) -> Result[TlsPeerProof, NetError] waits {
     let mut pending = std.tls_record.handshake_buffer()
     let mut stage: std.tls_handshake.ClientStage = AwaitEncryptedExtensions
     let mut leaf: Bytes = list.new()
+    let mut asked = false
     loop {
-        let next = std.tls_record.handshake_next(mut pending) ?=> |e| record_failure(e)
+        let next = std.tls_record.handshake_next(mut pending) ?=> |_| Tls(Protocol(0))
         let Some(msg) = next else {
             let fragment = tls_fragment(
                 wire,
@@ -293,16 +300,16 @@ fn tls_authenticate(
                 true,
                 std.tls_record.handshake_pending(pending),
             )?
-            std.tls_record.handshake_push(mut pending, fragment.body) ?=> |e| record_failure(e)
+            std.tls_record.handshake_push(mut pending, fragment.body) ?=> |_| Tls(Protocol(0))
             continue
         }
-        stage = std.tls_handshake.client_step(stage, msg.msg_type, false) ?=> |_| Tls(Protocol(10))
+        stage = std.tls_handshake.client_step(stage, msg.msg_type, false) ?=> |_| Tls(Protocol(0))
         match stage {
             AwaitCertOrRequest => {
                 let extensions = std.tls_handshake.decode_encrypted_extensions(msg.body)
-                    ?=> |_| Tls(Protocol(50))
+                    ?=> |_| Tls(Protocol(0))
                 if extensions.server_name_ack && option.is_none(target.sni) {
-                    return Error(Tls(Protocol(110)))
+                    return Error(Tls(Protocol(0)))
                 }
                 if let Some(selected) = extensions.alpn {
                     if selected != b"http/1.1" {
@@ -310,10 +317,19 @@ fn tls_authenticate(
                     }
                 }
             },
+            AwaitCertificate => {
+                let request = std.tls_handshake.decode_certificate_request(msg.body)
+                    ?=> |_| Tls(Protocol(0))
+                if !list.is_empty(request.context) {
+                    return Error(Tls(Protocol(0)))
+                }
+                asked = true
+            },
             AwaitCertVerify => {
-                let certificate = std.tls_handshake.decode_certificate(msg.body) ?=> |_| Tls(Chain)
+                let certificate = std.tls_handshake.decode_certificate(msg.body)
+                    ?=> |_| Tls(Certificate(Invalid))
                 if !list.is_empty(certificate.context) {
-                    return Error(Tls(Protocol(47)))
+                    return Error(Tls(Protocol(0)))
                 }
                 trust.verify_with_clock(
                     certificate.chain,
@@ -326,31 +342,31 @@ fn tls_authenticate(
             },
             AwaitServerFinished => {
                 let cv = std.tls_handshake.decode_certificate_verify(msg.body)
-                    ?=> |_| Tls(Protocol(50))
+                    ?=> |_| Tls(Protocol(0))
                 let hash = std.tls_handshake.transcript_hash(t, suite)
                 if !std.tls_handshake.verify_certificate_verify(leaf, cv, hash, true) {
-                    return Error(Tls(Protocol(51)))
+                    return Error(Tls(Protocol(0)))
                 }
             },
             ClientComplete => {
                 if std.tls_record.handshake_pending(pending) {
-                    return Error(Tls(Protocol(10)))
+                    return Error(Tls(Protocol(0)))
                 }
                 let hash = std.tls_handshake.transcript_hash(t, suite)
                 if list.len(msg.body) != list.len(hash) {
-                    return Error(Tls(Protocol(50)))
+                    return Error(Tls(Protocol(0)))
                 }
                 let valid = schedule.verify_finished(keys, Server, hash, msg.body) ?=> |_| Tls(Key)
                 if !valid {
-                    return Error(Tls(Protocol(51)))
+                    return Error(Tls(Protocol(0)))
                 }
                 tls_record_message(mut t, msg)
                 let Some(take binding) = std.tls_record.channel_binding(leaf) else {
-                    return Error(Tls(Chain))
+                    return Error(Tls(Certificate(Invalid)))
                 }
-                return Ok(take binding)
+                return Ok(TlsPeerProof(binding: take binding, asked))
             },
-            _ => return Error(Tls(Protocol(10))),
+            _ => return Error(Tls(Protocol(0))),
         }
         tls_record_message(mut t, msg)
     }
@@ -370,11 +386,11 @@ fn tls_start(
     let mut transcript = std.tls_handshake.transcript()
     let (take key, hello) = tls_offer(wire, mut transcript, target, rng, profile)?
     // No protected sequence is consumed until the suite is known.
-    let mut state = std.tls_record.record_state(0x1301, true, false) ?=> |e| record_failure(e)
+    let mut state = std.tls_record.record_state(0x1301, true, false) ?=> |_| Tls(Protocol(0))
     let mut pending = std.tls_record.handshake_buffer()
     let msg = tls_server_hello(wire, mut state, mut pending)?
     if let Classical(_) = view key {
-        let legacy = std.tls_handshake.decode_server_hello12(msg.body) ?=> |e| hello_failure(e)
+        let legacy = std.tls_handshake.decode_server_hello12(msg.body) ?=> |_| Tls(Protocol(0))
         if let Some(reply) = legacy {
             tls_record_message(mut transcript, msg)
             let Classical(take shares) = take key else {
@@ -393,19 +409,29 @@ fn tls_start(
         }
     }
     if std.tls_record.handshake_pending(pending) {
-        return Error(Tls(Protocol(10)))
+        return Error(Tls(Protocol(0)))
     }
     let (take schedule_keys, suite) = tls13_keys(mut transcript, msg, profile, take key)?
     let mut keys = take schedule_keys
     let rx = schedule.opener(keys, Handshake) ?=> |_| Tls(Key)
-    let binding = tls_authenticate(wire, target, clock, mut transcript, suite, keys, mut state, rx)?
-    let hash = std.tls_handshake.transcript_hash(transcript, suite)
+    let TlsPeerProof(
+        binding: take binding,
+        asked,
+    ) = tls_authenticate(wire, target, clock, mut transcript, suite, keys, mut state, rx)?
+    let mut hash = std.tls_handshake.transcript_hash(transcript, suite)
     let mut tx = schedule.sealer(mut keys, Handshake, 0, 0) ?=> |_| Tls(Key)
     schedule.application(mut keys, hash) ?=> |_| Tls(Key)
+    let mut body: Bytes = list.new()
+    if asked {
+        // An empty request context and an empty certificate list.
+        std.tls_handshake.encode_handshake_header(std.tls_handshake.CERTIFICATE, 4, mut body)
+        list.append(mut body, b"\x00\x00\x00\x00")
+        std.tls_handshake.transcript_record(mut transcript, body)
+        hash = std.tls_handshake.transcript_hash(transcript, suite)
+    }
     let mut finished: Bytes = list.with_capacity(list.len(hash))
     let _ = schedule.finished(keys, Client, hash, mut finished) ?=> |_| Tls(Key)
-    let mut body: Bytes = list.new()
-    std.tls_handshake.encode_finished(finished, mut body) ?=> |_| Tls(Protocol(50))
+    std.tls_handshake.encode_finished(finished, mut body) ?=> |_| Tls(Protocol(0))
     let record = tls_seal(mut state, mut tx, std.tls_record.HANDSHAKE, body)?
     tls_flush(wire, record)?
     schedule.retire(mut keys, Handshake) ?=> |_| Tls(Key)
