@@ -212,8 +212,10 @@ A `send` whose deadline passes before then is `Network(TimedOut)`: the held fram
 `receive` returns one text, binary, Pong or Close event.
 Text is validated UTF-8.
 Fragments are reassembled.
-A Ping is answered with a Pong before `receive` continues.
-A read timeout keeps a partial frame for the next call.
+A Ping queues a Pong after any posted frame. A newer Ping replaces a Pong that has yet to start.
+A partially written Pong finishes before the latest reply (RFC 6455 §5.5.3).
+While a reply is owed, `receive` alternates short writes and reads until its deadline.
+A timeout keeps partial input and pending output. Later calls to `receive`, `flush` or `send` resume the writes.
 On the peer's Close, `receive` echoes it unless a Close was sent, drains the stream to EOF and returns `PeerClose(payload)`.
 TLS truncation after both Close frames counts as a clean end.
 A protocol error sends Close with its status, releases the stream and is `Protocol(code)`.
@@ -244,4 +246,6 @@ The `post` and `flush` cases sit in `core/std/tests/websocket_post.hirsel`.
 | **WC7** stalled peer, plain and TLS | a frame lost or repeated between partial writes, or true returned while TLS holds ciphertext | A peer that stops reading, then resumes, reads every posted frame whole, and nothing is left when `flush` is true. |
 | **WC8** cancelled flush, plain and TLS | a frame following a cut one after cancellation, or a cancelled flush reported as done | The peer reads whole frames, one cut frame, then the end of the stream. |
 | **WC9** socket options, ws and wss | `opts` dropped, or set only after the connection opened | The accepting peer's kernel reports the receive window the client advertised: at most 16384 bytes with `recv_bytes: 8192`, more with `connect`. |
+| **WC10** Pings behind a blocked frame | a timeout ending the session or a newer Ping overwriting a partial reply | The scripted peer receives the remaining bytes once, followed by the masked Pong for the latest Ping. |
+| **WC11** receive-only progress | the reply depending on an explicit flush | A stalled plain or TLS peer resumes, sees every data frame and one Pong for the latest Ping, then completes Close. |
 | **websocket_over_tls** wss | `open` over TLS halves losing the upgrade or the echo | `tls.connect` then `wsock.client`, which runs `open`, against `tls.accept`; the client reads back its own bytes. |

@@ -26,7 +26,8 @@ type Transport: send {
 
 type Posted: send {
     wire: Bytes,
-    sent: u64
+    sent: u64,
+    reply: bool
 }
 
 type Frames: send {
@@ -41,10 +42,16 @@ pub opaque type Session: send {
     input: Bytes,
     cursor: u64,
     frames: Frames,
-    posted: Option[Posted]
+    // Written in order. At most one posted frame, a started Pong and an unstarted one.
+    outbox: List[Posted]
 }
 
 const READ_BYTES: u64 = 8192
+
+// While a Pong is owed to a peer that is not reading, `receive` alternates these waits.
+const PONG_WRITE_MS: u64 = 5
+
+const PONG_READ_MS: u64 = 20
 
 fn check_deadline(c: Clock, deadline: u64) -> Result[(), Error] noalloc {
     if host.mono_ns(c) >= deadline {
@@ -276,7 +283,7 @@ pub fn connect_with(
             input: take buffer,
             cursor,
             frames: take state,
-            posted: None,
+            outbox: list.new(),
         ),
         take protocol,
     ))
@@ -291,7 +298,7 @@ fn clear_input(mut session: Session) noalloc {
 
 fn retire(mut session: Session) noalloc {
     let _ = replace(mut session.transport, None)
-    let _ = replace(mut session.posted, None)
+    list.clear(mut session.outbox)
     clear_input(mut session)
 }
 
@@ -329,18 +336,46 @@ fn client_frame(
 }
 
 /// Encodes one masked frame for `flush` to write, without waiting. While an earlier
-/// frame is unfinished it is `InvalidRequest` and changes nothing.
+/// posted frame is unfinished it is `InvalidRequest` and changes nothing.
 /// Ex: `websocket.post(mut s, BinaryFrame, b"hi", r)?`.
 pub fn post(mut session: Session, kind: Kind, payload: Bytes, random: Random) -> Result[(), Error] {
     if let None = session.transport {
         return Error(Closed)
     }
-    if let Some(_) = session.posted {
+    if holds(session, false) {
         return Error(InvalidRequest)
     }
     let wire = client_frame(mut session.frames, kind, payload, fresh_mask(random)) ?=> InvalidFrame
-    session.posted = Some(Posted(wire: take wire, sent: 0))
+    list.push(mut session.outbox, Posted(wire: take wire, sent: 0, reply: false))
     Ok(())
+}
+
+fn holds(session: Session, reply: bool) -> bool noalloc {
+    for frame in session.outbox {
+        if frame.reply == reply {
+            return true
+        }
+    }
+    false
+}
+
+// RFC 6455 section 5.5.3: only the latest Ping needs an answer, so a Pong with no byte
+// written yet is replaced.
+fn owe_pong(mut session: Session, payload: Bytes, random: Random) -> Result[(), Error] {
+    let wire = client_frame(mut session.frames, PongFrame, payload, fresh_mask(random))
+        ?=> InvalidFrame
+    drop_pong(mut session)
+    list.push(mut session.outbox, Posted(wire: take wire, sent: 0, reply: true))
+    Ok(())
+}
+
+fn drop_pong(mut session: Session) {
+    list.retain(
+        mut session.outbox,
+        scoped fn(frame: Posted) -> bool {
+            !frame.reply || frame.sent != 0
+        },
+    )
 }
 
 // A TLS send that takes the last byte can end with its ciphertext still held, on a
@@ -360,52 +395,86 @@ fn write_posted(
         frame.sent += sent
     }
     if secure {
-        let _ = host.send_pair(mut output, b"", b"", until)?
+        net.confirm_sent(mut output, until)?
     }
     Ok(())
 }
 
-/// Writes the posted frame from its first uncommitted byte. True once all of it, TLS
-/// ciphertext included, has reached the socket, or when no frame is posted. False at
-/// `until`, and a later call resumes. Any other failure closes the stream.
+/// Writes the posted frame from its first uncommitted byte, with any Pong `receive`
+/// still owes. True once all of the posted frame, TLS ciphertext included, has reached
+/// the socket, or when no frame is posted. False at `until`, and a later call resumes.
+/// Any other failure closes the stream.
 /// Ex: `websocket.flush(mut s, c, until)?`.
 pub fn flush(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error] waits {
-    let result = if let Some(mut transport) = session.transport {
-        if let Some(mut frame) = session.posted {
-            write_posted(mut transport.output, mut frame, transport.secure, At(clock, until))
+    let _ = drain(mut session, clock, until)?
+    Ok(!holds(session, false))
+}
+
+// True once every held frame is written, false at `until`.
+fn drain(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error] waits {
+    loop {
+        let result = if let Some(mut transport) = session.transport {
+            if list.is_empty(session.outbox) {
+                return Ok(true)
+            }
+            write_posted(
+                mut transport.output,
+                mut session.outbox[0],
+                transport.secure,
+                At(clock, until),
+            )
         } else {
-            return Ok(true)
+            return Error(Closed)
         }
-    } else {
-        return Error(Closed)
-    }
-    match result {
-        Ok(()) => {
-            let _ = replace(mut session.posted, None)
-            Ok(true)
-        },
-        Error(TimedOut) => Ok(false),
-        Error(e) => {
-            retire(mut session)
-            Error(Network(e))
-        },
+        match result {
+            Ok(()) => {
+                let _ = list.remove(mut session.outbox, 0)
+            },
+            Error(TimedOut) => return Ok(false),
+            Error(e) => {
+                retire(mut session)
+                return Error(Network(e))
+            },
+        }
     }
 }
 
-fn finish_posted(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
-    if let None = session.posted {
+fn finish_held(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
+    if list.is_empty(session.outbox) {
         return Ok(())
     }
-    if flush(mut session, clock, deadline)? {
+    if drain(mut session, clock, deadline)? {
         Ok(())
     } else {
         Error(Network(TimedOut))
     }
 }
 
+fn slice_end(c: Clock, ms: u64, deadline: u64) -> u64 {
+    let end = clock.deadline_after_ms(host.mono_ns(c), ms)
+    if end < deadline {
+        end
+    } else {
+        deadline
+    }
+}
+
+// Waits for input. An owed Pong is tried first and between short reads, so neither a
+// peer that is not reading nor one that is silent holds up the other direction.
+fn read_more(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
+    while holds(session, true)
+        && !drain(mut session, clock, slice_end(clock, PONG_WRITE_MS, deadline))? {
+        match session_read(mut session, clock, slice_end(clock, PONG_READ_MS, deadline)) {
+            Error(Network(TimedOut)) => check_deadline(clock, deadline)?,
+            take result => return take result,
+        }
+    }
+    session_read(mut session, clock, deadline)
+}
+
 /// Sends one complete masked frame with four fresh bytes from `random`, closing
-/// the stream on write failure. A posted frame is finished first; if it is still
-/// unfinished at `deadline`, it stays posted and nothing of this frame is sent.
+/// the stream on write failure. A posted frame and an owed Pong are finished first; if
+/// they are unfinished at `deadline`, they stay held and nothing of this frame is sent.
 /// Ex: `websocket.send(mut s, TextFrame, b"hi", c, r, deadline)?`.
 pub fn send(
     mut session: Session,
@@ -415,12 +484,13 @@ pub fn send(
     random: Random,
     deadline: u64,
 ) -> Result[(), Error] waits {
-    finish_posted(mut session, clock, deadline)?
+    finish_held(mut session, clock, deadline)?
     let result = if let Some(mut transport) = session.transport {
         check_deadline(clock, deadline)?
         let wire = client_frame(mut session.frames, kind, payload, fresh_mask(random))
             ?=> InvalidFrame
-        http.write_wire(mut transport.output, wire, b"", clock, deadline)
+        let mut frame = Posted(wire: take wire, sent: 0, reply: false)
+        write_posted(mut transport.output, mut frame, transport.secure, At(clock, deadline))
     } else {
         return Error(Closed)
     }
@@ -485,9 +555,10 @@ fn close_payload(code: u16) -> Bytes {
     take out
 }
 
-/// Returns one data, Pong or Close event. Ping replies are sent immediately, after
-/// any posted frame. A read timeout preserves partial input. A protocol failure sends Close
-/// under the same deadline, then releases both halves.
+/// Returns one data, Pong or Close event. A Ping is answered at once, after any posted
+/// frame. If the peer is not reading, the Pong for the latest Ping stays owed and later
+/// calls send it. A timeout keeps partial input, the posted frame and the owed Pong.
+/// A protocol failure sends Close under the same deadline, then releases both halves.
 /// Ex: `websocket.receive(mut s, c, r, deadline)?`.
 pub fn receive(
     mut session: Session,
@@ -500,23 +571,23 @@ pub fn receive(
     }
     loop {
         match next(mut session.frames.decoder, session.input, mut session.cursor) {
-            Need => session_read(mut session, clock, deadline)?,
+            Need => read_more(mut session, clock, deadline)?,
             Text(take b) => return Ok(Text(take b)),
             Message(take b) => return Ok(Binary(take b)),
             Ping(c) => {
-                if let Error(
-                    take error,
-                ) = send(mut session, PongFrame, control_bytes(c), clock, random, deadline) {
-                    retire(mut session)
-                    return Error(take error)
+                let blocked = holds(session, true)
+                owe_pong(mut session, control_bytes(c), random)?
+                if !blocked {
+                    let _ = drain(mut session, clock, slice_end(clock, PONG_WRITE_MS, deadline))?
                 }
             },
             Pong(c) => return Ok(Pong(control_bytes(c))),
             Closed(c) => {
                 session.frames.read_ended = true
+                drop_pong(mut session)
                 let b = control_bytes(c)
                 let answered = if session.frames.close_written {
-                    finish_posted(mut session, clock, deadline)
+                    finish_held(mut session, clock, deadline)
                 } else {
                     send(mut session, CloseFrame, b, clock, random, deadline)
                 }
@@ -529,6 +600,7 @@ pub fn receive(
             },
             Reject(code) => {
                 session.frames.read_ended = true
+                drop_pong(mut session)
                 if !session.frames.close_written {
                     let _ = send(
                         mut session,

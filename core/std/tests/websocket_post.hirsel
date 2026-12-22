@@ -114,7 +114,7 @@ fn config(max_payload: u64) -> std.websocket.Config {
 }
 
 fn tape() -> Random {
-    provide.random_tape(b"the sample nonce\x01\x02\x03\x04\x05\x06\x07\x08")
+    provide.random_tape(b"the sample nonce\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c")
 }
 
 fn scripted(
@@ -226,7 +226,6 @@ fn session_frames_follow_a_posted_one(c: Clock, tasks: Tasks) waits {
             Broke(tail(hello_wire(), 4), TimedOut),
             Took(tail(hello_wire(), 4), 7),
             Took(ping_wire(), 6),
-            Took(list.new(), 0),
         ],
     )
     let mut s = take opened
@@ -250,7 +249,6 @@ fn session_frames_follow_a_posted_one(c: Clock, tasks: Tasks) waits {
             Gave(clone(b"\x89\x02ok\x81\x01x")),
             Took(tail(hello_wire(), 4), 7),
             Took(pong_wire(), 8),
-            Took(list.new(), 0),
         ],
     )
     let mut s = take opened
@@ -327,6 +325,8 @@ type Listening: send {
     listener: Listener,
     clock: Clock,
     identity: Option[(List[Bytes], Secret[Bytes])],
+    /// Frames sent right after the opening.
+    first: Bytes,
     go: Receiver[()]
 }
 
@@ -334,6 +334,8 @@ type Heard: send {
     /// Data frames that arrived whole, in order and unchanged.
     data: u64,
     pings: u64,
+    /// Pongs, in order. The first one that answers "last" is answered with a Close.
+    pongs: List[Bytes],
     close: bool
 }
 
@@ -347,7 +349,7 @@ fn numbered(i: u64) -> Bytes {
 
 // Opens the session, reads nothing until told to go, then hears it to its end.
 fn listen(take job: Listening) -> Heard waits {
-    let Listening(listener: take listener, clock, identity: take identity, go) = take job
+    let Listening(listener: take listener, clock, identity: take identity, first, go) = take job
     let mut listening = take listener
     let until = At(clock, far(clock))
     let (take socket, _) = result.unwrap(host.accept(mut listening, until))
@@ -371,10 +373,10 @@ fn listen(take job: Listening) -> Heard waits {
         || list.slice(wire, list.len(wire) - 4, list.len(wire)) != b"\r\n\r\n" {
         assert(result.unwrap(host.recv_bounded(mut input, mut wire, 1024, until)) > 0)
     }
-    result.unwrap(net.send_all(mut output, opening(), b"", until))
+    result.unwrap(net.send_all(mut output, opening(), first, until))
     result.unwrap(channel.receive(go))
     let mut decoder = std.websocket.decoder(Server, 16384)
-    let mut heard = Heard(data: 0, pings: 0, close: false)
+    let mut heard = Heard(data: 0, pings: 0, pongs: list.new(), close: false)
     let mut cursor = 0u64
     list.clear(mut wire)
     loop {
@@ -396,8 +398,20 @@ fn listen(take job: Listening) -> Heard waits {
             Ping(_) => {
                 heard.pings += 1
             },
+            Pong(c) => {
+                let mut payload: Bytes = list.new()
+                std.websocket.control(c, mut payload)
+                let last = payload == b"last"
+                list.push(mut heard.pongs, take payload)
+                if last {
+                    result.unwrap(net.send_all(mut output, b"\x88\x02\x03\xe8", b"", until))
+                }
+            },
             Closed(_) => {
                 heard.close = true
+                if !list.is_empty(heard.pongs) {
+                    return take heard
+                }
                 result.unwrap(net.send_all(mut output, b"\x88\x02\x03\xe8", b"", until))
                 return take heard
             },
@@ -422,6 +436,17 @@ type Live {
 }
 
 fn live(n: Net, c: Clock, r: Random, tasks: Tasks, secure: bool) -> Live waits {
+    live_after(n, c, r, tasks, secure, list.new())
+}
+
+fn live_after(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    secure: bool,
+    take first: Bytes,
+) -> Live waits {
     let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
     let (take go, take gone): (Sender[()], Receiver[()]) = channel.new(1)
     let mut trust: Option[Trust] = None
@@ -434,7 +459,13 @@ fn live(n: Net, c: Clock, r: Random, tasks: Tasks, secure: bool) -> Live waits {
     let peer = task.spawn(
         tasks,
         bytes 2097152,
-        Listening(listener: take listener, clock: c, identity: take identity, go: take gone),
+        Listening(
+            listener: take listener,
+            clock: c,
+            identity: take identity,
+            first: take first,
+            go: take gone,
+        ),
         listen,
     )
     let scheme = if secure {
@@ -736,5 +767,129 @@ fn stalled_tls_flush_is_not_drained(n: Net, c: Clock, tasks: Tasks) waits {
     assert(!std.wsock.drained(client.writer))
     let _ = take client
     result.unwrap(channel.send(go, ()))
+    result.unwrap(task.join(take peer))
+}
+
+// WC10. RFC 6455 §5.5.2 and §5.5.3: while a posted frame is blocked, Pings leave one Pong
+// owed, for the latest of them, and the data behind them still arrives. The Pong follows
+// the posted frame, though nobody but `receive` writes after it.
+@test
+fn blocked_pong_stays_owed(c: Clock, tasks: Tasks) waits {
+    for reads_only in [false, true] {
+        let r = tape()
+        let rest = tail(hello_wire(), 4)
+        let mut steps: List[
+            Step,
+        ] = [
+            Took(hello_wire(), 4),
+            Broke(clone(rest), TimedOut),
+            Gave(clone(b"\x89\x02no\x89\x02ok\x81\x01x")),
+            Broke(clone(rest), TimedOut),
+        ]
+        list.push(mut steps, Took(clone(rest), 7))
+        list.push(mut steps, Took(masked_ok(), 8))
+        if reads_only {
+            list.push(mut steps, Gave(clone(b"\x81\x01y")))
+        }
+        let (take opened, take peer) = scripted(c, r, tasks, take steps)
+        let mut s = take opened
+        result.unwrap(std.websocket.post(mut s, BinaryFrame, b"hello", r))
+        assert(!wrote(std.websocket.flush(mut s, c, far(c))))
+        assert(text(mut s, c, r) == b"x")
+        if reads_only {
+            assert(text(mut s, c, r) == b"y")
+        } else {
+            assert(busy(std.websocket.post(mut s, PingFrame, b"", r)))
+            assert(wrote(std.websocket.flush(mut s, c, far(c))))
+        }
+        let _ = take s
+        result.unwrap(task.join(take peer))
+    }
+}
+
+// The Pong "ok" under the third mask of the tape: the second went to the Pong it replaced.
+fn masked_ok() -> Bytes {
+    clone(b"\x8a\x82\x09\x0a\x0b\x0c\x66\x61")
+}
+
+fn text(mut s: std.websocket.Session, c: Clock, r: Random) -> Bytes waits {
+    let Ok(Text(take payload)) = std.websocket.receive(mut s, c, r, far(c)) else {
+        fail("the text was lost")
+    }
+    take payload
+}
+
+// WC11. A Ping read just before the deadline, on a peer that stopped reading, ends only
+// that `receive`. Once the peer reads, a caller that does nothing but receive sends the
+// posted frame and then one Pong, for the latest Ping.
+@test
+fn receive_alone_sends_the_owed_pong(n: Net, c: Clock, tasks: Tasks) waits {
+    for secure in [false, true] {
+        let r = masks()
+        let Live(
+            session: take opened,
+            peer: take peer,
+            go: take go,
+        ) = live_after(n, c, r, tasks, secure, clone(b"\x89\x05first\x89\x04last"))
+        let mut s = take opened
+        let mut posted = 0u64
+        loop {
+            assert(posted < MOST)
+            result.unwrap(std.websocket.post(mut s, BinaryFrame, numbered(posted), r))
+            posted += 1
+            let until = std.clock.deadline_after_ms(host.mono_ns(c), 40)
+            if !wrote(std.websocket.flush(mut s, c, until))
+                && !wrote(std.websocket.flush(mut s, c, host.mono_ns(c))) {
+                break
+            }
+        }
+        for _ in 0u64 .. 2 {
+            let soon = std.clock.deadline_after_ms(host.mono_ns(c), 60)
+            assert(
+                match std.websocket.receive(mut s, c, r, soon) {
+                    Error(Network(TimedOut)) => true,
+                    _ => false,
+                },
+            )
+        }
+        result.unwrap(channel.send(go, ()))
+        assert(
+            match std.websocket.receive(mut s, c, r, far(c)) {
+                Ok(PeerClose(_)) => true,
+                _ => false,
+            },
+        )
+        let heard = result.unwrap(task.join(take peer))
+        assert(heard.data == posted && heard.pings == 0 && heard.close)
+        assert(list.len(heard.pongs) == 1 && heard.pongs[0] == b"last")
+    }
+}
+
+// A Pong that is already on the wire must finish before the newest reply.
+@test
+fn partial_pong_finishes_before_the_latest(c: Clock, tasks: Tasks) waits {
+    let r = tape()
+    let first: Bytes = clone(b"\x8a\x82\x01\x02\x03\x04\x6f\x6d")
+    let rest = tail(first, 3)
+    let (
+        take opened,
+        take peer,
+    ) = scripted(
+        c,
+        r,
+        tasks,
+        [
+            Gave(clone(b"\x89\x02no\x89\x01z\x89\x02ok\x81\x01x")),
+            Took(take first, 3),
+            Broke(clone(rest), TimedOut),
+            Took(take rest, 5),
+            Took(masked_ok(), 8),
+            Gave(clone(b"\x81\x01y")),
+        ],
+    )
+    let mut s = take opened
+    assert(text(mut s, c, r) == b"x")
+    assert(text(mut s, c, r) == b"y")
+    let _ = take s
     result.unwrap(task.join(take peer))
 }
