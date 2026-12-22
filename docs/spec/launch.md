@@ -467,9 +467,19 @@ executable. It runs the built executable's preview launch (below) with an
 empty old list through `describe_child`, with the same absolute deadline and
 allowance. So the entries and `release` come from running `place` inside the
 executable, and from no second list or second hash (RUNNER-SPEC D1, extended in
-v2.15 §12.2). A preview error or timeout writes no manifest and fails the build
+v2.15 §12.2). A preview error or timeout writes neither file and fails the build
 with that error. The manifest is one value of this type, encoded with the
 ordinary value codec. Its type, `ReleaseManifest`, is declared with `Describe` above.
+[`build.place_timeout_ms`](../launch-settings.md#build-place-timeout-ms) sets the deadline.
+
+The build must make one Place executable for this host. `--manifest` refuses a program that
+is not a Place, a grant that a release recipe cannot carry, `InstalledExec`, another target, an
+App, `--workspace`, `--inputs`, `--recipe`, `--emit recipe`, `--remote`,
+`--logical-charge-report` and the settings `build.workers` and `build.native.instance_limit`.
+
+The manifest names the Place's release recipe. Recipes do not yet carry Runner's layouts, so a
+build that `--emit recipe` refuses with `unsupported CoreIR layout` is refused with the same reason
+here, and writes neither file.
 
 - `describe` is the preview child's `Describe`: digest, target, `n_place` and
   the exported entries in registration order. `n_place` is the allowance the

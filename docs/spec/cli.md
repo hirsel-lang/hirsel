@@ -1334,7 +1334,8 @@ from an absolute path to an existing directory.
 Rebinding preserves slot order and read/write rights. It cannot add a grant,
 replace a scoped or simulated slot, or replace a directory supplied by a
 `--fixture`. Fixtures for other parameters and separate Exec and Foreign
-approvals keep their usual rules. Omitting the flag uses the manifest unchanged;
+approvals keep their usual rules. `run` refuses it with `--grant`, `--dir` or
+`--install-root`, which replace the manifest's grants. Omitting the flag uses the manifest unchanged;
 rebinding does not write the manifest or lock.
 
 The CLI reports `definition`, `parameter`, `old_root`, `new_root` and `rights`

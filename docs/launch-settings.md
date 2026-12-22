@@ -128,7 +128,7 @@ Sets the registration allowance used by Describe, install and serving. In a rele
 
 Accepts a `u64` in milliseconds from 1 through 18446744073709. Defaults to 10000 milliseconds.
 
-Bounds the local Describe child. Expiry kills and reaps the child before returning.
+Bounds the local Describe child, or the Preview child of `hirsel build --manifest`. Expiry kills and reaps the child before returning.
 
 <a id="cli-call-timeout-ms"></a>
 

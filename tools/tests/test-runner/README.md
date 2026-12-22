@@ -37,7 +37,7 @@ Nightly runs these:
 | `coverage_runs` | `--coverage-runs` keeps one row per run and changes no total. |
 | `coverage_targets` | `--coverage-targets` narrows the uncovered list to the given lines. |
 | `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |
-| `rebind` | `--rebind-dir` moves one directory grant for one exact test, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
+| `rebind` | `--rebind-dir` moves one directory grant for one exact test or for a program run, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
 | `entry` | `--entry DEF -o FILE` builds one entry's binary from a package that lists refused sources, and refuses an entry that does not exist. |
 | `timeouts` | Command and compile limits stop with status 71 and name the limit. A running test spends no compile budget, a flag replaces the manifest's budget, a bad limit is refused, and a budget that runs out inside a large function names it. |
 
