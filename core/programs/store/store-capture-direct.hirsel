@@ -217,6 +217,42 @@ fn open_read_only_funded(d: Dir, c: Clock, options: OpenPlan) -> Result[ReadOnly
     )
 }
 
+// One pass over the graph `raw` names. None asks for another pass. A cut can
+// publish a newer MANIFEST and unlink what this pass still has to read, so
+// the caller rereads MANIFEST before it trusts the result or the failure.
+fn capture_replay_attempt(
+    d: Dir,
+    c: Clock,
+    id: StoreId,
+    raw: Bytes,
+    take page_record: manifest.PageManifest,
+    poll_ns: u64,
+    restarted: bool,
+) -> Result[Option[pager.JournalReplay], Error] waits {
+    let candidate = journal.capture_walk(d, id, page_record.first_live, restarted)?
+    let Some(take selected) = take candidate else {
+        return Ok(None)
+    }
+    let mut walk = take selected
+    journal.capture_fence(d, c, 18446744073709551615u64, poll_ns, mut walk)?
+    manifest.disk_io(host.sync_dir(d))?
+    if manifest.read_page_manifest_bytes(d)? != raw {
+        return Ok(None)
+    }
+    let none = manifest.new_page_locations()
+    let validated = walk_directory_graph(
+        d,
+        id,
+        take page_record,
+        true,
+        false,
+        manifest.SettledPacks(below: 0, locations: view none),
+    )?
+    let mut initial = read_only_checkpoint(take validated, Some((id, std.sha256.hash(raw))))?
+    initial.immutable = true
+    Ok(Some(capture_scan(d, id, None, take walk, take initial)?))
+}
+
 // A Tiered store is captured like any other (§3.3b): its Cold pages stay
 // Cold, and the capture keeps the identity of the MANIFEST it read so that a
 // Reader can decide each Cold result against the directory (§13.5).
@@ -227,40 +263,19 @@ fn capture_read_only_replay(
 ) -> Result[(StoreId, pager.JournalReplay), Error] waits {
     let mut restarted = false
     loop forever {
-        let (take raw, store, take page_record) = capture.read_only_manifest(d)?
-        let id = store
+        let (take raw, id, take page_record) = capture.read_only_manifest(d)?
         let (allowance, poll_ns) = fund(id, page_record.limits, page_record.streams_max)?
-        let candidate = journal.capture_walk(d, id, page_record.first_live, restarted)?
-        let Some(take selected) = take candidate else {
+        let attempt = capture_replay_attempt(d, c, id, raw, take page_record, poll_ns, restarted)
+        if manifest.read_page_manifest_bytes(d)? != raw {
+            restarted = false
+            continue
+        }
+        let Some(take replay) = (take attempt)? else {
             restarted = true
             continue
         }
-        let mut walk = take selected
-        journal.capture_fence(d, c, 18446744073709551615u64, poll_ns, mut walk)?
-        manifest.disk_io(host.sync_dir(d))?
-        if manifest.read_page_manifest_bytes(d)? != raw {
-            restarted = false
-            continue
-        }
-        let none = manifest.new_page_locations()
-        let validated = walk_directory_graph(
-            d,
-            id,
-            take page_record,
-            true,
-            false,
-            manifest.SettledPacks(below: 0, locations: view none),
-        )?
-        let mut initial = read_only_checkpoint(take validated, Some((store, std.sha256.hash(raw))))?
-        initial.immutable = true
-        let captured = capture_scan(d, id, None, take walk, take initial)
-        if manifest.read_page_manifest_bytes(d)? != raw {
-            restarted = false
-            continue
-        }
-        let replay = (take captured)?
         catalog.over_ceiling(journal.journal_account(replay)?, allowance)?
-        return Ok((store, take replay))
+        return Ok((id, take replay))
     }
 }
 

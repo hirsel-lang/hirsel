@@ -732,3 +732,137 @@ fn read_only_capture_reads_tiered_rows(
         _ => fail("a missing Cold pack did not refuse the read at that pack"),
     }
 }
+
+type CaptureCall: send + key = CallReadOnly | CallShared | CallFollow | CallFloor
+
+type CaptureRacer: send {
+    d: Dir,
+    c: Clock,
+    call: CaptureCall
+}
+
+// The version of main that the capture call publishes.
+fn capture_race_read(take job: CaptureRacer) -> Result[u64, Error] waits {
+    let CaptureRacer(d, c, call) = take job
+    let forever = 18446744073709551615u64
+    match call {
+        CallReadOnly => {
+            let seen = open_read_only(d, c, read_only_opening(d)?)?
+            Ok(version(read_only_snapshot(seen)))
+        },
+        CallShared => {
+            let shared = open_shared(d, c, read_only_opening(d)?)?
+            let seen = shared_read_only(shared)?
+            Ok(version(read_only_snapshot(seen)))
+        },
+        CallFollow => {
+            let mut progress = object_writer.LogCaptureProgress(next_id: 1, last: None)
+            let Some(
+                seen,
+            ) = log_follow_capture(
+                d,
+                c,
+                DEFAULT_LOCK_POLL_NS,
+                forever,
+                mut progress,
+                None,
+                forever,
+                None,
+            )? else {
+                fail("capture race: a first follower capture published nothing")
+            }
+            Ok(seen.state.tips[0u64].head)
+        },
+        CallFloor => {
+            let (_, id, _) = capture.read_only_manifest(d)?
+            let Some(seen) = log_floor(d, id, forever, forever)? else {
+                fail("capture race: an unbounded floor published nothing")
+            }
+            Ok(seen.state.tips[0u64].head)
+        },
+    }
+}
+
+fn capture_race_case(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    call: CaptureCall,
+    in_pack: bool,
+) -> Result[(), Error] waits {
+    let directory = disk_test_directory(d)
+    let options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
+    let mut writer = open_funded(tasks, directory, c, r, options)?
+    let _ = law_table(mut writer, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = table(mut writer, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    assert(typed_put(mut writer, rows, 1, 1))
+    let first = checkpoint(mut writer)?
+    durable(mut writer, first)?
+    let (_, _, take named) = capture.read_only_manifest(directory)?
+    let path = if in_pack {
+        manifest.paged_pack_path(named.branches[0u64].roots.collections.pack)?
+    } else {
+        manifest.journal_path(named.first_live, "")?
+    }
+    let (proxy, take port) = provide.dir(bytes 1048576)
+    let (reached, arrived): (Sender[()], Receiver[()]) = channel.new(1)
+    let (go, resume): (Sender[()], Receiver[()]) = channel.new(1)
+    let (_kept, refuse): (Sender[()], Receiver[()]) = channel.new(1)
+    let observer = task.spawn(
+        tasks,
+        bytes 1048576,
+        FollowerPausePort(
+            directory,
+            port: take port,
+            pause: clone(path),
+            publish: Live(take reached, take resume),
+            refuse: take refuse,
+        ),
+        follower_pause_serve,
+    )
+    let racer = task.spawn(tasks, bytes 8388608, CaptureRacer(d: proxy, c, call), capture_race_read)
+    result.unwrap(channel.receive(arrived))
+    let mut cuts = 0u64
+    while journal.disk_exists(directory, path)? limit 16 {
+        cuts += 1
+        assert(typed_put(mut writer, rows, 1, 1 + cuts))
+        let cut = checkpoint(mut writer)?
+        durable(mut writer, cut)?
+    }
+    if journal.disk_exists(directory, path)? {
+        fail("capture race: sixteen cuts kept \(path)")
+    }
+    result.unwrap(channel.send(go, ()))
+    match result.unwrap(task.join(take racer)) {
+        Ok(seen) => assert(seen == version(snapshot(writer))),
+        Error(
+            problem,
+        ) => fail(
+            "capture race: a cut that unlinked \(path) ended the capture: \(refusal_text(problem))",
+        ),
+    }
+    close(take writer)?
+    drop(take proxy)
+    assert(result.unwrap(task.join(take observer)))
+    Ok(())
+}
+
+// A capture holds no lock, so a live writer's cuts can unlink the journal
+// segment or pack it is about to open. It answers with the newer MANIFEST's
+// state, never with the missing file.
+@test
+fn store_capture_restarts_across_cut(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for call in [CallReadOnly, CallShared, CallFollow, CallFloor] {
+        if call != CallFloor {
+            capture_race_case(d, c, r, tasks, call, false)?
+        }
+        capture_race_case(d, c, r, tasks, call, true)?
+    }
+    Ok(())
+}

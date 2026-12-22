@@ -89,6 +89,72 @@ fn request_follower(
     }
 }
 
+type FollowPass = FollowAgain | FollowKept | FollowRead(FollowReplay)
+
+type FollowReplay {
+    key: object_writer.LogCaptureKey,
+    old_charge: u64,
+    torn_tail: bool,
+    replay: pager.JournalReplay
+}
+
+// `capture_replay_attempt` for a follower. `FollowKept` holds when the last
+// attempt from `previous` already answered this capture key.
+fn follow_capture_attempt(
+    d: Dir,
+    c: Clock,
+    poll_ns: u64,
+    deadline: u64,
+    progress: object_writer.LogCaptureProgress,
+    id: StoreId,
+    raw: Bytes,
+    take page_record: manifest.PageManifest,
+    previous: Option[Arc[object_writer.FollowCapture]],
+    restarted: bool,
+) -> Result[FollowPass, Error] waits {
+    let candidate = journal.capture_walk(d, id, page_record.first_live, restarted)?
+    let Some(take selected) = take candidate else {
+        return Ok(FollowAgain)
+    }
+    let mut walk = take selected
+    journal.capture_fence(d, c, deadline, poll_ns, mut walk)?
+    let replay_deadline = Some((c, deadline))
+    format.check_journal_deadline(replay_deadline)?
+    let image = replace(mut walk.end_image, None)
+    let key = object_writer.LogCaptureKey(
+        manifest: std.sha256.hash(raw),
+        first: page_record.first_live,
+        count: list.len(walk.segments),
+        end_image: take image,
+        torn_tail: walk.torn_tail,
+    )
+    let old_charge = if let Some(old) = previous {
+        if let Some(attempt) = progress.last {
+            // A cancelled or timed-out caller may still name the capture
+            // before the last attempt. Only reuse against its actual base.
+            if attempt.capture_id == old.log_id
+                && object_writer.same_capture_key(attempt.key, key) {
+                let _ = validate_store_manifest(d, id, take page_record)?
+                return Ok(FollowKept)
+            }
+        }
+        old.resident
+    } else {
+        0u64
+    }
+    manifest.disk_io(host.sync_dir(d))?
+    if manifest.read_page_manifest_bytes(d)? != raw {
+        return Ok(FollowAgain)
+    }
+    let initial = read_only_checkpoint(
+        validate_store_manifest(d, id, take page_record)?,
+        Some((id, key.manifest)),
+    )?
+    let torn_tail = walk.torn_tail
+    let replay = capture_scan(d, id, replay_deadline, take walk, take initial)?
+    Ok(FollowRead(FollowReplay(key: take key, old_charge, torn_tail, replay: take replay)))
+}
+
 fn log_follow_capture(
     d: Dir,
     c: Clock,
@@ -99,67 +165,41 @@ fn log_follow_capture(
     ceiling: u64,
     previous: Option[Arc[object_writer.FollowCapture]],
 ) -> Result[Option[Arc[object_writer.FollowCapture]], Error] waits {
+    let replay_deadline = Some((c, deadline))
     let mut restarted = false
     loop forever {
         if host.mono_ns(c) >= deadline {
             return Error(Remote(Retriable(Deadline)))
         }
-        let (take raw, store, take page_record) = capture.read_only_manifest(d)?
-        let id = store
+        let (take raw, id, take page_record) = capture.read_only_manifest(d)?
         manifest.check_expected_store(expected, id)?
-        let candidate = journal.capture_walk(d, id, page_record.first_live, restarted)?
-        let Some(take selected) = take candidate else {
-            restarted = true
-            continue
-        }
-        let mut walk = take selected
-        journal.capture_fence(d, c, deadline, poll_ns, mut walk)?
-        let replay_deadline = Some((c, deadline))
-        format.check_journal_deadline(replay_deadline)?
-        let image = replace(mut walk.end_image, None)
-        let key = object_writer.LogCaptureKey(
-            manifest: std.sha256.hash(raw),
-            first: page_record.first_live,
-            count: list.len(walk.segments),
-            end_image: take image,
-            torn_tail: walk.torn_tail,
+        let attempt = follow_capture_attempt(
+            d,
+            c,
+            poll_ns,
+            deadline,
+            progress,
+            id,
+            raw,
+            take page_record,
+            previous,
+            restarted,
         )
-        let old_charge = if let Some(old) = previous {
-            if let Some(attempt) = progress.last {
-                // A cancelled or timed-out caller may still name the capture
-                // before the last attempt. Only reuse against its actual base.
-                if attempt.capture_id == old.log_id
-                    && object_writer.same_capture_key(attempt.key, key) {
-                    let _ = validate_store_manifest(d, id, take page_record)?
-                    object_writer.check_read_only_manifest(d, raw)?
-                    return Ok(None)
-                }
-            }
-            old.resident
-        } else {
-            0u64
-        }
-        manifest.disk_io(host.sync_dir(d))?
         if manifest.read_page_manifest_bytes(d)? != raw {
             restarted = false
             continue
         }
-        let initial = read_only_checkpoint(
-            validate_store_manifest(d, id, take page_record)?,
-            Some((store, key.manifest)),
-        )?
-        let torn_tail = walk.torn_tail
-        let captured = capture_scan(d, id, replay_deadline, take walk, take initial)
-        if let Error(_) = view captured {
-            if manifest.read_page_manifest_bytes(d)? != raw {
-                restarted = false
+        let read = match (take attempt)? {
+            FollowAgain => {
+                restarted = true
                 continue
-            }
+            },
+            FollowKept => return Ok(None),
+            FollowRead(take found) => take found,
         }
-        let replay = (take captured)?
+        let FollowReplay(key: take key, old_charge, torn_tail, replay: take replay) = take read
         let resident = journal.journal_account(replay)?
         catalog.over_ceiling(int.saturating_add(old_charge, resident), ceiling)?
-        object_writer.check_read_only_manifest(d, raw)?
         format.check_journal_deadline(replay_deadline)?
         if let Some(old) = previous {
             if let Some(regressed_id) = object_writer.behind_branch(replay.state, old.state) {
@@ -925,39 +965,53 @@ fn read_only_checkpoint(
     pager.journal_replay_manifest(take state, selected)
 }
 
+fn log_floor_checkpoint(
+    directory: Dir,
+    id: StoreId,
+    raw: Bytes,
+    take page_record: manifest.PageManifest,
+) -> Result[pager.JournalReplay, Error] waits {
+    let recovered = read_only_checkpoint(
+        validate_store_manifest(directory, id, take page_record)?,
+        Some((id, std.sha256.hash(raw))),
+    )?
+    manifest.disk_io(host.sync_dir(directory))?
+    Ok(take recovered)
+}
+
 fn log_floor(
     directory: Dir,
     store_id: StoreId,
     ceiling: u64,
     at_most: u64,
 ) -> Result[Option[Arc[object_writer.FollowCapture]], Error] waits {
-    let (take raw, store, take page_record) = capture.read_only_manifest(directory)?
-    let id = store
-    manifest.check_expected_store(Some(store_id), id)?
-    if page_record.branches[0u64].version > at_most {
-        return Ok(None)
+    loop forever {
+        let (take raw, id, take page_record) = capture.read_only_manifest(directory)?
+        manifest.check_expected_store(Some(store_id), id)?
+        if page_record.branches[0u64].version > at_most {
+            return Ok(None)
+        }
+        let attempt = log_floor_checkpoint(directory, id, raw, take page_record)
+        // O1 (§3.3b): the MANIFEST the floor names was read after a
+        // `sync_dir` that covers its name (§13.5 "Capture").
+        if manifest.read_page_manifest_bytes(directory)? != raw {
+            continue
+        }
+        let recovered = (take attempt)?
+        let resident = journal.journal_account(recovered)?
+        catalog.over_ceiling(resident, ceiling)?
+        let pager.JournalReplay(state: take state, next_node, ..) = take recovered
+        return Ok(Some(
+            object_writer.follow_capture(
+                id,
+                take state,
+                resident,
+                None,
+                0,
+                catalog.stamp_after(next_node)?,
+            )?,
+        ))
     }
-    let recovered = read_only_checkpoint(
-        validate_store_manifest(directory, id, take page_record)?,
-        Some((store, std.sha256.hash(raw))),
-    )?
-    let resident = journal.journal_account(recovered)?
-    catalog.over_ceiling(resident, ceiling)?
-    // O1 (§3.3b) before the floor is taken: a generation seen for the first
-    // time is made durable, then reread unchanged (§13.5 "Capture").
-    manifest.disk_io(host.sync_dir(directory))?
-    object_writer.check_read_only_manifest(directory, raw)?
-    let pager.JournalReplay(state: take state, next_node, ..) = take recovered
-    Ok(Some(
-        object_writer.follow_capture(
-            id,
-            take state,
-            resident,
-            None,
-            0,
-            catalog.stamp_after(next_node)?,
-        )?,
-    ))
 }
 
 pub fn follower_floor(mut f: Follower, at_most: u64) -> Result[Option[Snapshot], Error] waits {

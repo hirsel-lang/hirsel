@@ -264,6 +264,68 @@ fn capture_shared_scan(
     Ok((take v, take r))
 }
 
+type SharedScan = (Option[manifest.ValidatedPageManifest], Option[pager.JournalReplay])
+
+// `capture_replay_attempt` for a shared capture, closing every segment it opened.
+fn capture_shared_attempt(
+    d: Dir,
+    c: Clock,
+    id: StoreId,
+    raw: Bytes,
+    digest: Inline[u8, 32],
+    take page_record: manifest.PageManifest,
+    poll_ns: u64,
+    restarted: bool,
+) -> Result[Option[SharedScan], Error] waits {
+    let candidate = journal.capture_walk(d, id, page_record.first_live, restarted)?
+    let Some(take selected) = take candidate else {
+        return Ok(None)
+    }
+    let mut walk = take selected
+    let ready = capture_shared_graph(d, c, id, raw, take page_record, poll_ns, mut walk)
+    let validated = match take ready {
+        Ok(Some(take v)) => take v,
+        Ok(None) => {
+            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+            release_capture_segments(take segs, torn, false)
+            return Ok(None)
+        },
+        Error(take problem) => {
+            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
+            release_capture_segments(take segs, torn, false)
+            return Error(take problem)
+        },
+    }
+    Ok(Some(capture_shared_scan(d, id, id, digest, take walk, take validated)?))
+}
+
+fn capture_shared_graph(
+    d: Dir,
+    c: Clock,
+    id: StoreId,
+    raw: Bytes,
+    take page_record: manifest.PageManifest,
+    poll_ns: u64,
+    mut walk: journal.CaptureWalk,
+) -> Result[Option[manifest.ValidatedPageManifest], Error] waits {
+    journal.capture_fence(d, c, 18446744073709551615u64, poll_ns, mut walk)?
+    manifest.disk_io(host.sync_dir(d))?
+    if manifest.read_page_manifest_bytes(d)? != raw {
+        return Ok(None)
+    }
+    let none = manifest.new_page_locations()
+    Ok(Some(
+        walk_directory_graph(
+            d,
+            id,
+            take page_record,
+            true,
+            false,
+            manifest.SettledPacks(below: 0, locations: view none),
+        )?,
+    ))
+}
+
 /// Captures an existing Directory store once into a unit-shareable, slab-backed
 /// `SharedCapture` (§11.19 L92). When the journal suffix is empty, packs verified
 /// AP3 page images and blobs directly into slabs without allocating `Arc[Page]`;
@@ -273,72 +335,33 @@ pub fn open_shared(d: Dir, c: Clock, opening: Opening) -> Result[SharedCapture, 
     let mut restarted = false
     loop forever {
         let (take raw, store, take page_record) = capture.read_only_manifest(d)?
-        let id = store
         let plan = bind_recorded_directory(
             opening,
-            id,
+            store,
             page_record.limits,
             page_record.streams_max,
         )?
         let allowance = plan.resident_limit
-        let poll_ns = plan.lock_poll_ns
-        let candidate = journal.capture_walk(d, id, page_record.first_live, restarted)?
-        let Some(take selected) = take candidate else {
-            restarted = true
-            continue
-        }
-        let mut walk = take selected
-        let fenced = journal.capture_fence(d, c, 18446744073709551615u64, poll_ns, mut walk)
-        if let Error(take problem) = take fenced {
-            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
-            release_capture_segments(take segs, torn, false)
-            return Error(take problem)
-        }
-        let synced = manifest.disk_io(host.sync_dir(d))
-        if let Error(take problem) = take synced {
-            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
-            release_capture_segments(take segs, torn, false)
-            return Error(take problem)
-        }
-        let recheck_pre = manifest.read_page_manifest_bytes(d)
-        let pre_bytes = match take recheck_pre {
-            Ok(take b) => take b,
-            Error(take problem) => {
-                let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
-                release_capture_segments(take segs, torn, false)
-                return Error(take problem)
-            },
-        }
-        if pre_bytes != raw {
-            let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
-            release_capture_segments(take segs, torn, false)
-            restarted = false
-            continue
-        }
-        let none = manifest.new_page_locations()
-        let walked = walk_directory_graph(
-            d,
-            id,
-            take page_record,
-            true,
-            false,
-            manifest.SettledPacks(below: 0, locations: view none),
-        )
-        let validated = match take walked {
-            Ok(take v) => take v,
-            Error(take problem) => {
-                let journal.CaptureWalk(segments: take segs, torn_tail: torn, ..) = take walk
-                release_capture_segments(take segs, torn, false)
-                return Error(take problem)
-            },
-        }
         let digest = std.sha256.hash(raw)
-        let scanned = capture_shared_scan(d, id, store, digest, take walk, take validated)
+        let attempt = capture_shared_attempt(
+            d,
+            c,
+            store,
+            raw,
+            digest,
+            take page_record,
+            plan.lock_poll_ns,
+            restarted,
+        )
         if manifest.read_page_manifest_bytes(d)? != raw {
             restarted = false
             continue
         }
-        let (take maybe_validated, take maybe_replay) = (take scanned)?
+        let Some(take scanned) = (take attempt)? else {
+            restarted = true
+            continue
+        }
+        let (take maybe_validated, take maybe_replay) = take scanned
         if let Some(take replay) = take maybe_replay {
             catalog.over_ceiling(journal.journal_account(replay)?, allowance)?
             let watermark = catalog.stamp_after(replay.next_node)?
