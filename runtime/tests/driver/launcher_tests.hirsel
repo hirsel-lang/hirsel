@@ -1012,8 +1012,8 @@ fn launcher_controls(b: Build, work: String, prefix: String) -> Result[(), Strin
     checked
 }
 
-// Exercise the checkout's Direct shell. Only the trusted parent handles
-// controls or reads the report. The guest has just Net, Clock and Tasks.
+// Exercise the checkout's Direct shell under the runner's private directory.
+// Only the trusted parent handles controls or reads the report.
 fn launcher_reactor(
     b: Build,
     work: String,
@@ -1031,43 +1031,29 @@ fn launcher_reactor(
     direct_shells(h, repo, "\(repo)/\(scratch)", b.tool, "\(repo)/\(scratch)/direct", cli, [])?
     let shell = get(h, "\(repo)/\(scratch)/direct/sim.shell")?
     let digest = std.hex.encode(capture(h, repo, [clone(builder), "shell-descriptor"], shell)?)
-    let source = get(h, "\(b.runtime)/hirsel-launcher-shell/tests/reactor_client.hirsel")?
-    for (count, mode) in [(1u64, "epoll"), (4u64, "2")] {
-        let mut unit = clone(source)
+    let tests = "\(b.runtime)/hirsel-launcher-shell/tests"
+    let net = "Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535"
+    let guests: List[
+        (String, List[String], u64, String),
+    ] = [
+        ("tasks", [clone(net), "Clock", "Tasks"], 1, "epoll"),
+        ("tasks", [clone(net), "Clock", "Tasks"], 4, "2"),
+        ("plain", [clone(net), "Clock"], 1, "2"),
+        ("plain", [net, "Clock"], 4, "epoll"),
+    ]
+    for (kind, grants, count, mode) in guests {
+        let mut unit = get(h, "\(tests)/reactor_client.hirsel")?
+        list.append(mut unit, get(h, "\(tests)/reactor_\(kind).hirsel")?)
         list.append(mut unit, string.as_bytes("\nfn cycles() -> u64 { \(count)u64 }\n"))
-        let mut input = clone(shell)
-        list.append(mut input, unit)
-        let exe = "guest-\(count)"
-        binary(
-            h,
-            repo,
-            [
-                clone(builder),
-                "standalone",
-                "--shell", "\(list.len(shell))",
-                "--descriptor",
-                clone(digest),
-                "--grant",
-                "Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535",
-                "--grant",
-                "Clock",
-                "--grant",
-                "Tasks", "main:\(list.len(unit))",
-            ],
-            input, "\(work)/\(exe)",
-        )?
-        let dir = ".hirsel-test-reactor-\(count)"
-        run(h, work, ["mkdir", "-m700", clone(dir)])?
-        run(
+        let name = "reactor-\(kind)-\(count)"
+        direct_guest(h, repo, builder, shell, digest, grants, unit, "\(work)/\(name)")?
+        let data = controlled_guest(
             h,
             work,
-            [
-                "./control-slot",
-                clone(exe),
-                "empty", "HIRSEL_TEST_REACTOR_MODE_V1=\(mode)", "HIRSEL_TEST_REACTOR_REPORT_V1=\(dir)/report",
-            ],
+            name,
+            name,
+            "REACTOR", "HIRSEL_TEST_REACTOR_MODE_V1=\(mode)",
         )?
-        let data = get(h, "\(work)/\(dir)/report")?
         verify(list.len(data) == 56 && list.word_le(data, 0) == 2u64, "missing epoll snapshot")?
         let slot: u64 = list.word_le(data, 8)
         let previous: u64 = list.word_le(data, 16)
@@ -1091,7 +1077,132 @@ fn launcher_reactor(
             )?
         }
     }
-    report(h, "Direct epoll guest rearm and retired socket reuse passed")
+    for kind in ["plain", "tasks"] {
+        let mut unit = get(h, "\(tests)/sweep_client.hirsel")?
+        list.append(mut unit, get(h, "\(tests)/sweep_\(kind).hirsel")?)
+        let mut grants: List[String] = ["Dir=.", "Dir=.."]
+        if kind == "tasks" {
+            list.push(mut grants, "Tasks")
+        }
+        let name = "sweep-\(kind)"
+        direct_guest(h, repo, builder, shell, digest, grants, unit, "\(work)/\(name)")?
+        // Without sockets, epoll still starts and truthfully reports no reuse.
+        let idle = controlled_guest(
+            h,
+            work,
+            name, "\(name)-reactor",
+            "REACTOR",
+            "HIRSEL_TEST_REACTOR_MODE_V1=epoll",
+        )?
+        verify(
+            list.len(idle) == 56
+                && list.word_le(idle, 0) == 2u64
+                && list.word_le(idle, 32) == 0u64, "missing \(kind) snapshot without sockets",
+        )?
+        let admission = controlled_guest(
+            h,
+            work,
+            name, "\(name)-admission",
+            "ADMISSION",
+            "HIRSEL_TEST_ADMISSION_ORDINAL_V1=0",
+        )?
+        let admitted = sweep_events(admission, 0)?
+        verify(kind == "plain" || admitted > 0, "missing task admission")?
+        let baseline = controlled_guest(
+            h,
+            work,
+            name, "\(name)-io-0",
+            "IO",
+            "HIRSEL_TEST_IO_ORDINAL_V1=0",
+        )?
+        let events = sweep_events(baseline, 0)?
+        verify(events >= 3, "missing file operations in \(kind) baseline")?
+        verify(
+            get(h, "\(work)/.hirsel-test-\(name)-io-0/payload")?
+                == b"hello", "missing private \(kind) payload",
+        )?
+        for ordinal in 1u64 .. events + 1 {
+            let swept = controlled_guest(
+                h,
+                work,
+                name, "\(name)-io-\(ordinal)",
+                "IO", "HIRSEL_TEST_IO_ORDINAL_V1=\(ordinal)",
+            )?
+            let _ = sweep_events(swept, 1)?
+        }
+    }
+    verify(
+        text(h, work, ["find", ".", "-name", "escape"])? == "",
+        "sweep guest wrote outside its private directory",
+    )?
+    report(h, "Direct epoll socket reuse and private directory sweeps passed")
+}
+
+fn direct_guest(
+    h: Host,
+    repo: String,
+    builder: String,
+    shell: Bytes,
+    digest: String,
+    grants: List[String],
+    unit: Bytes,
+    out: String,
+) -> Result[(), String] waits {
+    let mut cmd: List[
+        String,
+    ] = [
+        clone(builder),
+        "standalone",
+        "--shell", "\(list.len(shell))",
+        "--descriptor",
+        clone(digest),
+    ]
+    for grant in grants {
+        extend(mut cmd, ["--grant", clone(grant)])
+    }
+    list.push(mut cmd, "main:\(list.len(unit))")
+    let mut input = clone(shell)
+    list.append(mut input, unit)
+    binary(h, repo, cmd, input, out)
+}
+
+fn controlled_guest(
+    h: Host,
+    work: String,
+    exe: String,
+    run_name: String,
+    control: String,
+    word: String,
+) -> Result[Bytes, String] waits {
+    let dir = ".hirsel-test-\(run_name)"
+    let leaf = ".hirsel-test-control"
+    run(h, work, ["mkdir", "-m700", clone(dir), "\(dir)/\(leaf)"])?
+    run(
+        h,
+        work,
+        [
+            "./control-slot",
+            clone(exe),
+            clone(dir),
+            clone(word), "HIRSEL_TEST_\(control)_REPORT_V1=\(leaf)/report",
+        ],
+    )?
+    get(h, "\(work)/\(dir)/\(leaf)/report")
+}
+
+// The header is version, leaked handles, refusal escape and refusals. Each
+// event adds two words.
+fn sweep_events(data: Bytes, refused: u64) -> Result[u64, String] {
+    let n = list.len(data)
+    verify(n >= 32 && n % 16 == 0, "malformed sweep report")?
+    verify(
+        list.word_le(data, 0) == 65536u64
+            && list.word_le(data, 8) == 0u64
+            && list.word_le(data, 16) == 0u64
+            && list.word_le(data, 24) == refused,
+        "unexpected sweep header",
+    )?
+    Ok((n - 32) / 16)
 }
 
 fn launcher_store(b: Build, work: String, prefix: String) -> Result[(), String] waits {

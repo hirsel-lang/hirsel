@@ -216,6 +216,10 @@ after spawn. The prefix precedes any test controls and never enters guest argv.
 Each test and sweep ordinal gets a separate directory. The runner removes it
 after the child exits, including on failure or timeout.
 
+A test with a report control may write only beneath its private directory. Landlock
+refuses writes through any other directory grant. A launch without the prefix may
+write only in its report directory.
+
 ## Private Linux reactor test controls
 
 The test launcher accepts the following pair together, separate from guest
@@ -224,8 +228,9 @@ arguments and grants. Direct removes both variables before guest entry.
 - `HIRSEL_TEST_REACTOR_MODE_V1=epoll` or `HIRSEL_TEST_REACTOR_MODE_V1=2`
 - `HIRSEL_TEST_REACTOR_REPORT_V1=.hirsel-test-<suffix>/report`
 
-Use a fresh, empty, owned 0700 directory under the child's working directory. The same
-Landlock rules as the sweep reports apply. Darwin refuses this pair.
+Use a fresh, empty, owned 0700 directory under the child's working directory. The
+[same Landlock rules](#test-working-directories) as the sweep reports apply.
+The guest needs no `Net` grant. Darwin refuses this pair.
 Direct selects epoll before the guest starts and publishes the snapshot
 after the reactor thread joins. The report is exactly seven little-endian
 64-bit unsigned integers (56 bytes).
