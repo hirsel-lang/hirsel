@@ -274,11 +274,38 @@ static void check_dsa_verify(Word ctx, unsigned char *point, unsigned char *sig)
     hirsel_core_limit_exit(ctx);
 }
 
+// The draw is the seed itself, so the seeded vector also pins a generated key.
+static void generated_dsa(Word ctx, const unsigned char *vector) {
+    unsigned char raw[32], point[1953] = {42}, sig[3309], zeros[32] = {0};
+    memcpy(raw, vector, 32);
+    Buffer uses = TEXT("sign(mldsa65)"), serve = TEXT("tls_serve sign(mldsa65)");
+    Buffer seed = {raw, 32, 0}, hedge = {zeros, 32, 0}, msg = TEXT("Hello world");
+    Buffer pub = {point, 1, 1952}, out = {sig, 0, 3309};
+    Word rng = ok(hirsel_core_provide_random_tape(ctx, &seed, 0));
+    refused(hirsel_core_secret_sign_key(ctx, 3, rng, &serve, &pub, 0), 2);
+    refused(hirsel_core_secret_sign_key(ctx, 3, rng, &ed, &pub, 0), 2);
+    refused(hirsel_core_secret_sign_key(ctx, 0, rng, &uses, &pub, 0), 2);
+    capacity(hirsel_core_secret_sign_key(ctx, 3, rng, &uses, &pub, 0), 1952, 1951);
+    pub.cap++;
+    assert(hirsel_core_limit_enter(ctx, 87).ptr);
+    capacity(hirsel_core_secret_sign_key(ctx, 3, rng, &uses, &pub, 0), 88, 87);
+    hirsel_core_limit_exit(ctx);
+    assert(pub.len == 1);
+    Word key = ok(hirsel_core_secret_sign_key(ctx, 3, rng, &uses, &pub, 0));
+    assert(key && pub.len == 1953 && point[0] == 42 && !memcmp(point + 1, vector + 32, 1952));
+    check_public(ctx, key, 3, vector + 32);
+    rng = ok(hirsel_core_provide_random_tape(ctx, &hedge, 0));
+    assert(ok(hirsel_core_secret_sign(ctx, key, 3, rng, &msg, &out, 0)) == 3309);
+    assert(!memcmp(sig, vector + 32 + 1952, 3309));
+    hirsel_core_secret_drop(ctx, key);
+}
+
 static void seeded_dsa(Word ctx) {
     unsigned char vector[32 + 1952 + 3309], point[1953] = {42}, sig[3310] = {99}, zeros[32] = {0};
     FILE *f = fopen("mldsa.vector", "rb");
     assert(f && fread(vector, 1, sizeof vector, f) == sizeof vector && fgetc(f) == EOF);
     fclose(f);
+    generated_dsa(ctx, vector);
     Buffer policy = TEXT("seed(mldsa65)"), uses = TEXT("sign(mldsa65)"), msg = TEXT("Hello world");
     Buffer input = {vector, 32, 0}, pub = {point, 1, 1952}, out = {sig, 1, 3309}, tape = {zeros, 32, 0};
     Word rng = ok(hirsel_core_provide_random_tape(ctx, &tape, 0));
@@ -501,6 +528,13 @@ static uint8_t live(Word ctx, Word cfg, Word result) {
     server_identity(ctx);
     wrapped_permissions(ctx);
     generated(ctx, 4, 1);
+    Buffer uses = TEXT("sign(mldsa65)"), msg = TEXT("Hello world");
+    unsigned char point[1952], sig[3309];
+    Buffer pub = {point, 0, sizeof point}, out = {sig, 0, sizeof sig};
+    Word key = ok(hirsel_core_secret_sign_key(ctx, 3, 4, &uses, &pub, 0));
+    assert(ok(hirsel_core_secret_sign(ctx, key, 3, 4, &msg, &out, 0)) == 3309);
+    check_dsa_verify(ctx, point, sig);
+    hirsel_core_secret_drop(ctx, key);
     return 0;
 }
 
