@@ -40,6 +40,9 @@ type Writer {
     owned_rows: Map[u32, u32],
     byte_locals: Map[u32, u32],
     view_places: Map[u32, bool],
+    yields: List[Yield],
+    // Loops whose break value reads a place the function still owns.
+    lent_loops: Map[u32, bool],
     scalar_loans: Map[u32, bool],
     initializers: Map[u32, source.syntax.ExprId],
     owned_text: List[u32],
@@ -321,6 +324,8 @@ fn writer(base: u32) -> Writer {
         owned_rows: map.new(),
         byte_locals: map.new(),
         view_places: map.new(),
+        yields: ir.empty_list(),
+        lent_loops: map.new(),
         scalar_loans: map.new(),
         initializers: map.new(),
         owned_text: ir.empty_list(),
@@ -1259,7 +1264,7 @@ fn expression_to(
             operand: v,
             ..,
         ) if operator == source.syntax.INVERT && types.is_integer(t) => {
-            let input = expression(m, c, ids, mut w, v)?
+            let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
             op(mut w, 4)
             id(mut w, dst)
@@ -1274,7 +1279,7 @@ fn expression_to(
             ..,
         ) if operator == source.syntax.NEG
             && (types.is_integer(t) || w.normal && (t == types.F32 || t == types.F64)) => {
-            let input = expression(m, c, ids, mut w, v)?
+            let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
             op(mut w, 4)
             id(mut w, dst)
@@ -1290,7 +1295,11 @@ fn expression_to(
         Loop(body: b, limit: lim, ..) if t == types.NEVER || t == types.UNIT => {
             bounded_loop(m, c, ids, mut w, b, lim)
         },
+        Loop(body: b, limit: lim, ..) if w.normal => {
+            value_loop(m, c, ids, mut w, x, b, lim, output)
+        },
         Break(value: None, ..) => leave_iteration(mut w, x, false),
+        Break(value: Some(v), ..) if w.normal => break_value(m, c, ids, mut w, x, v),
         Continue(..) => leave_iteration(mut w, x, true),
         Index(base: b, index: idx, ..) => {
             let mark = list.len(w.owned_text)
@@ -1465,7 +1474,7 @@ fn expression_to(
         Literal(..) if octets(c, t) => bytes_literal(ids, mut w, x, output),
         Literal(..) if w.normal && frozen_bytes(c, t) => frozen_literal(c, ids, mut w, x),
         Unary(op: operator, operand: v, ..) if operator == source.syntax.NOT && t == types.BOOL => {
-            let input = expression(m, c, ids, mut w, v)?
+            let input = word_of(m, c, ids, mut w, v)?
             let dst = register(mut w, t)?
             op(mut w, 4)
             id(mut w, dst)
@@ -1577,6 +1586,7 @@ fn expression_to(
                     output,
                     layout.row,
                     sequence_item(ids, t),
+                    8,
                 )
             }
             if w.normal && args.len == 0 && t == types.UNIT && is_cancel_check(m, f) {
@@ -1904,15 +1914,16 @@ fn expression_to(
             let Some(layout) = declared(c, ids, t) else {
                 return Error(Layout(t))
             }
-            if args.len == 1 {
+            if args.len == 1 || args.len == 2 {
                 let count = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+                let align = backing_align(m, c, args)
                 step(mut w)
                 let item = if let Some(storage) = ir.map_get(ids.owned_items, t) {
                     ir.dup(storage)
                 } else {
                     sequence_item(ids, t)
                 }
-                return with_sequence_capacity(mut w, ids, count, output, layout.row, item)
+                return with_sequence_capacity(mut w, ids, count, output, layout.row, item, align)
             }
             if args.len != 0 {
                 return Error(Expression(x.index))
@@ -1931,54 +1942,7 @@ fn expression_to(
             map_new(c, ids, mut w, t, output)
         },
         Call(args: args, ..) if c.kind[i] == check.LIST_LEN => {
-            let arg = check.arg(m, args, 0).value
-            let raw_ty = c.types[int.widen(arg.index)]
-            let through = w.normal
-                && (
-                    held_list(c, raw_ty)
-                        || held_map(c, raw_ty)
-                        || held_payload(c, raw_ty) == types.STRING
-                )
-            let src = if through {
-                held_payload(c, raw_ty)
-            } else {
-                raw_ty
-            }
-            let is_seq = match c.tys[int.widen(src)] {
-                types.ListOf(_) => true,
-                _ => false,
-            }
-            let is_map = types.map_parts(c.tys, src) != None
-            if src != types.STRING && !is_seq && !is_map {
-                return Error(Expression(x.index))
-            }
-            let mark = list.len(w.owned_text)
-            let ptr = if through {
-                holder_payload(m, c, ids, mut w, arg)?
-            } else {
-                expression(m, c, ids, mut w, arg)?
-            }
-            // A held list is lent in place by its holder.
-            if src == types.STRING {
-                lend_text(m, mut w, arg, ptr)
-            } else if w.normal && !through && option.is_some(row_for(ids.strings, arg.index)) {
-                bind_row(mut w.owned_rows, ptr, 0)
-                ir.push(mut w.owned_text, ptr)
-            }
-            step(mut w)
-            let n = if src == types.STRING {
-                string_length(mut w, ids, ptr)?
-            } else if is_map {
-                map_len(c, ids, mut w, src, ptr)?
-            } else {
-                let Some(layout) = declared(c, ids, src) else {
-                    return Error(Layout(src))
-                }
-                let base = declared_place(mut w, 1, ptr, layout.row)
-                header_word(mut w, base, 1)?
-            }
-            release_text(mut w, mark)
-            Ok(n)
+            sequence_len_call(m, c, ids, mut w, x, args)
         },
         While(condition: condition, body: body, limit: lim, ..) => {
             bounded_while(m, c, ids, mut w, condition, body, lim)
