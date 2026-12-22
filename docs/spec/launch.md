@@ -3502,8 +3502,17 @@ Law `class_net_allowances_forces_process_displays_preview_and_holds_on_change`.
 
 #### What `ensure` supplies
 
-`ensure(p, key, seed)` supplies an application key and seed bytes. Through a published
-class's selected template, it also selects which admitted recipe the child runs.
+`ensure(p, key, seed, room, template, intent)` supplies an application key, seed bytes and a
+room. `template` selects the version the child is born with:
+
+- A Published class requires `Some(t)`, where `t` is a `Template` that `publish` returned.
+  `None` answers `Error(Unpublished)`, and so does a template the class does not hold. The host
+  never selects the latest version for the caller.
+- A Pinned class requires `None`. `Some(_)` answers `Error(Denied)`.
+
+`inspect` and `list` answer each birth's current version as `template`. It is `None` for a
+child of a Pinned class, and after an `upgrade` it names the version that the child moved to.
+A manager reads the running version there and passes it, or a newer one, explicitly.
 
 - **The seed.** A template can declare a `places.Seed` entry parameter
   ([CAP-4](capabilities.md#cap-4-entry-grants)). The host grants it at every start of the
@@ -3614,14 +3623,15 @@ empty registry, so no child of the new class shares a name with a child of the o
 
 #### `ensure`
 
-`ensure(p, key, seed, room, intent)` is one transaction of the Hub's Store, answered directly by the Hub's
+`ensure(p, key, seed, room, template, intent)` is one transaction of the Hub's Store, answered directly by the Hub's
 runner without relaying to the Catalog:
 
 | The Hub's Store has | Answer | Effect |
 |---|---|---|
 | no registration for the application key | `Ok(Created(reach))` | advance the class counter, index the key, write the live child and charge it in one commit |
-| a `Live` row with the same room and seed digest | `Ok(Exists(reach))` | none |
+| a `Live` row with the same room, seed digest and version | `Ok(Exists(reach))` | none |
 | a `Live` row with a different room or seed digest | `Error(Conflict)` | none |
+| a `Live` row whose current version is not `template` | `Error(Denied)` | none |
 | no row, and the class at its bound | `Error(Full(Class(n)))` | none |
 
 `room` is `Process` or `Packed`, and the first `ensure` fixes it for the birth. `intent` holds
@@ -4069,8 +4079,8 @@ operation that names a dropped template answers `Error(Unpublished)`, and publis
 tree again under a fresh request ID gives the same `Template`. The class's templates are roots of the launcher's
 collection ("Collect") beside `groups`, `deploys` and `pins`.
 
-**`ensure`.** `ensure` of a class that holds no template answers `Error(Unpublished)` and
-changes nothing. The child's group row names the template's assembly and file generation. An
+**`ensure`.** `ensure` with no `template`, or with one the class does not hold, answers
+`Error(Unpublished)` and changes nothing. The child's group row names the template's assembly and file generation. An
 upgrade that changes the generation starts a replacement with its own directory descriptor,
 including in a pool. A template is no part of a child's identity, and `ensure` never moves a
 child to another one.

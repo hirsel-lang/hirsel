@@ -140,7 +140,7 @@ See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tena
   and `drive` and `census` run there. A transact or query entry never holds `Places`:
   `stage` and `repair` only write jobs, and a Hub that wants a `census` before `repair`
   runs it in a granted entry and passes the keys on.
-- **`Ensure`** calls `places.ensure(p, key, seed, room, intent)` with the application's seed bytes. `Created` and `Exists` both
+- **`Ensure`** calls `places.ensure(p, key, seed, room, template, intent)` with the application's seed bytes. `Created` and `Exists` both
   answer `Reached(reach)`. **`Remove`** calls `places.remove(p, key, expected, intent)` and answers
   `Removed`. A refusal answers `Refused(r)`. **`Upgrade(template, fates)`** calls
   `places.upgrade(p, key, expected, template, activation, fates, intent)` and answers `Moved(m)` or
