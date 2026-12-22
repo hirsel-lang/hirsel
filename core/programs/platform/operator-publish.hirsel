@@ -1,0 +1,317 @@
+const UPLOAD_CHUNK: u64 = 262144
+
+const TURN_RETRY_NS: u64 = 250000000
+
+pub type MemberOutcome =
+    MemberInstalled(u64, Bytes)
+    | MemberUnchanged(Bytes, Bytes)
+    | MemberRetired
+    | MemberHeld(Decision)
+    | MemberNotStarted(String)
+    | MemberFailed(Class, String)
+
+pub type PublishError = Client(ClientError) | MissingObject(launcher.Wanted) | Declined
+
+pub type PublishedMember {
+    name: String,
+    outcome: Result[MemberOutcome, PublishError],
+}
+
+/// `members` ends at the first root that did not install, retire or stay unchanged.
+pub type PublishedRevision {
+    saved: Saved,
+    members: List[PublishedMember],
+}
+
+pub type Shown {
+    request: Bytes,
+    root: Bytes,
+    text: String,
+}
+
+type RootAsk {
+    id: Bytes,
+    name: String,
+    input: Option[Input],
+    frame: Bytes,
+}
+
+type Needed {
+    attempt: launcher.Attempt,
+    keys: List[launcher.Wanted],
+}
+
+type Upload {
+    request: Bytes,
+    attempt: launcher.Attempt,
+    pending: Bytes,
+}
+
+fn root_ask(begin: Bytes) -> Option[RootAsk] {
+    let ask = decode_ask(begin)?
+    let (id, name, input): (Bytes, String, Option[Input]) = match view ask {
+        BeginAsk(d, target, input, ..) | OriginBeginAsk(d, target, input, ..) => {
+            let (parts, _) = begin_parts(input)
+            (clone(d), clone(target.name), Some(parts))
+        },
+        RegisterAsk(d, spec, input, ..)
+            | OriginRegisterAsk(
+                d,
+                spec,
+                input,
+                ..,
+            ) => (clone(d), clone(spec.name), Some(clone(input))),
+        RetireAsk(d, target, _) => (clone(d), clone(target.name), None),
+        _ => return None,
+    }
+    Some(RootAsk(id, name, input, frame: clone(begin)))
+}
+
+/// Each root follows the roots of this plan that it depends on.
+fn publish_order(plan: DeploymentPlan) -> Option[List[RootAsk]] {
+    let mut waiting: List[(RootAsk, u64)] = list.new()
+    let mut names: Map[String, ()] = map.new()
+    for i in 0 .. list.len(plan.roots) {
+        let root = root_ask(plan.roots[i].begin)?
+        map.insert(mut names, clone(root.name), ())
+        list.push(mut waiting, (take root, i))
+    }
+    let mut order: List[RootAsk] = list.new()
+    while list.len(waiting) != 0 {
+        let mut later: List[(RootAsk, u64)] = list.new()
+        let before = list.len(order)
+        for (root, i) in waiting {
+            let mut ready = true
+            for edge in plan.roots[i].dependencies {
+                ready = ready && !map.contains(names, edge.group)
+            }
+            if ready {
+                let _ = map.remove(mut names, root.name)
+                list.push(mut order, clone(root))
+            } else {
+                list.push(mut later, (clone(root), i))
+            }
+        }
+        if list.len(order) == before {
+            return None
+        }
+        waiting = take later
+    }
+    Some(take order)
+}
+
+fn flush_upload(mut link: Link, mut up: Upload, until: Until) -> Result[(), ExchangeFailure] waits {
+    if list.len(up.pending) == 0 {
+        return Ok(())
+    }
+    let chunk = replace(mut up.pending, list.new())
+    send_ask(mut link, bounded_ask(DataAsk(clone(up.request), up.attempt, take chunk))?, until)
+}
+
+fn upload(
+    mut link: Link,
+    mut up: Upload,
+    data: Bytes,
+    until: Until,
+) -> Result[(), ExchangeFailure] waits {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(list.len(data), at + UPLOAD_CHUNK - list.len(up.pending))
+        list.append(mut up.pending, list.slice(data, at, end))
+        at = end
+        if list.len(up.pending) == UPLOAD_CHUNK {
+            flush_upload(mut link, mut up, until)?
+        }
+    }
+    Ok(())
+}
+
+/// Source blobs, recipes and assets travel as bare bytes in Need order. Code objects travel in
+/// frames of tag, hash, length and bytes, ended by a zero tag even when none was needed.
+fn send_needed(
+    mut link: Link,
+    root: RootAsk,
+    need: Needed,
+    object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
+    until: Until,
+) -> Result[(), PublishError] waits {
+    if list.len(need.keys) == 0 {
+        if let Some(SourceInput(_)) = root.input {
+            return Ok(())
+        }
+    }
+    let framed = list.len(need.keys) == 0 || option.is_some(launcher.code_object(need.keys[0]))
+    let mut up = Upload(request: clone(root.id), attempt: need.attempt, pending: list.new())
+    for key in need.keys {
+        let code = launcher.code_object(key)
+        if option.is_some(code) != framed {
+            return Error(Client(UnknownOutcome(clone(root.id), Malformed)))
+        }
+        let Some(body) = object(key) else {
+            return Error(MissingObject(clone(key)))
+        }
+        if let Some((tag, _, hash)) = code {
+            let mut header: Bytes = list.new()
+            list.push(mut header, tag)
+            list.append(mut header, hash)
+            list.put_word_le(mut header, list.len(body))
+            upload(mut link, mut up, header, until) ?=> |e| lost(root, e)
+        }
+        upload(mut link, mut up, body, until) ?=> |e| lost(root, e)
+    }
+    if framed {
+        upload(mut link, mut up, b"\x00", until) ?=> |e| lost(root, e)
+    }
+    flush_upload(mut link, mut up, until) ?=> |e| lost(root, e)
+    let end = bounded_ask(EndAsk(clone(root.id), need.attempt)) ?=> |e| lost(root, e)
+    send_ask(mut link, end, until) ?=> |e| lost(root, e)
+    Ok(())
+}
+
+fn lost(root: RootAsk, why: ExchangeFailure) -> PublishError {
+    Client(UnknownOutcome(clone(root.id), why))
+}
+
+fn settled(take phase: Phase) -> Option[MemberOutcome] {
+    match take phase {
+        InstalledPhase(_, _, Report(pause: StartFailed(why), ..)) => Some(MemberNotStarted(why)),
+        InstalledPhase(
+            activation,
+            take assembly,
+            _,
+        ) => Some(MemberInstalled(activation, take assembly)),
+        FailedPhase(take class, take why, _) => Some(MemberFailed(take class, take why)),
+        AwaitDecision(take decision) => Some(MemberHeld(take decision)),
+        RetiredPhase => Some(MemberRetired),
+        _ => None,
+    }
+}
+
+fn follow(
+    mut link: Link,
+    client: OperatorClient,
+    root: RootAsk,
+    object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
+    approve: scoped fn(Shown) -> bool waits,
+    until: Until,
+) -> Result[MemberOutcome, PublishError] waits {
+    let begin: Ask = PinnedAsk(client.catalog.hi, client.catalog.lo, clone(root.frame))
+    send_ask(mut link, bounded_ask(begin) ?=> |e| Client(Exchange(e)), until) ?=> |e| lost(root, e)
+    let mut need: Option[Needed] = None
+    loop {
+        let answer = receive(mut link, client.reply_bytes, until) ?=> |e| lost(root, e)
+        match take answer {
+            StateAnswer(d, _, _, _, take phase) if d == root.id => {
+                if let Some(take outcome) = settled(take phase) {
+                    return Ok(take outcome)
+                }
+            },
+            NeedAnswer(d, attempt, take keys, done) if d == root.id => {
+                let mut all = match replace(mut need, None) {
+                    Some(take held) if held.attempt == attempt => take held,
+                    _ => Needed(attempt, keys: list.new()),
+                }
+                for key in keys {
+                    list.push(mut all.keys, clone(key))
+                }
+                if !done {
+                    need = Some(take all)
+                    continue
+                }
+                match send_needed(mut link, root, all, object, until) {
+                    // A host that refuses an upload answers why before it closes.
+                    Ok(()) | Error(Client(UnknownOutcome(_, Unavailable))) => (),
+                    Error(take e) => return Error(take e),
+                }
+            },
+            DisplayAnswer(d, attempt, take shown, take text) if d == root.id => {
+                let digest = std.sha256.hash(string.as_bytes(text))
+                match root.input {
+                    Some(AttestedInput(named))
+                        | Some(
+                            PublicationInput(named),
+                        ) if named != shown => return Error(lost(root, Malformed)),
+                    _ => (),
+                }
+                if !approve(Shown(request: clone(root.id), root: take shown, text: take text)) {
+                    return Error(Declined)
+                }
+                let confirm: Ask = ConfirmAsk(
+                    clone(root.id),
+                    attempt,
+                    clone(bytebuf.view_inline(digest, 0, 32)),
+                )
+                send_ask(mut link, bounded_ask(confirm) ?=> |e| lost(root, e), until)
+                    ?=> |e| lost(root, e)
+            },
+            AlreadyAtAnswer(
+                take recipe,
+                take desired,
+            ) => return Ok(MemberUnchanged(take recipe, take desired)),
+            ErrorAnswer(ConflictClass, take text) => return Error(Client(Conflict(take text))),
+            ErrorAnswer(
+                take class,
+                take text,
+            ) => return Error(Client(Refusal(take class, take text))),
+            _ => return Error(lost(root, Malformed)),
+        }
+    }
+}
+
+fn publish_root(
+    client: OperatorClient,
+    root: RootAsk,
+    object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
+    approve: scoped fn(Shown) -> bool waits,
+    until: Until,
+) -> Result[MemberOutcome, PublishError] waits {
+    loop {
+        let mut link = connect(client.route, until) ?=> |e| Client(Exchange(e))
+        let outcome = follow(mut link, client, root, object, approve, until)
+        hang_up(take link)
+        // Busy means the root's turn is not free yet, such as while a dependency becomes ready.
+        if let Error(Client(Refusal(BusyClass, _))) = outcome {
+            if let At(clock, deadline) = until {
+                let next = host.mono_ns(clock) + TURN_RETRY_NS
+                if next < deadline {
+                    host.sleep_until(clock, next)
+                    continue
+                }
+            }
+        }
+        return take outcome
+    }
+}
+
+/// Save the revision, then deploy its roots one at a time in dependency order.
+/// Running it again with the same plan rejoins the saved requests and uploads only what the host
+/// still lacks. `object` supplies the bytes the host asks for.
+pub fn publish_revision(
+    client: OperatorClient,
+    plan: DeploymentPlan,
+    record: scoped fn(Operation) -> bool waits,
+    object: scoped fn(launcher.Wanted) -> Option[Bytes] waits,
+    approve: scoped fn(Shown) -> bool waits,
+    until: Until,
+) -> Result[PublishedRevision, ClientError] waits {
+    let Some(order) = publish_order(plan) else {
+        return Error(Exchange(Malformed))
+    }
+    let saved = save_revision(client, plan, record, until)?
+    let mut members: List[PublishedMember] = list.new()
+    let Revision(_) = view saved else {
+        return Ok(PublishedRevision(saved: take saved, members: take members))
+    }
+    for root in order {
+        let outcome = publish_root(client, root, object, approve, until)
+        let done = match view outcome {
+            Ok(MemberInstalled(..)) | Ok(MemberUnchanged(..)) | Ok(MemberRetired) => true,
+            _ => false,
+        }
+        list.push(mut members, PublishedMember(name: clone(root.name), outcome: take outcome))
+        if !done {
+            break
+        }
+    }
+    Ok(PublishedRevision(saved: take saved, members: take members))
+}

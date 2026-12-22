@@ -1,0 +1,326 @@
+type PublishRun {
+    published: Result[PublishedRevision, ClientError],
+    sent: Bytes,
+}
+
+fn publish_attempt(n: u64) -> launcher.Attempt {
+    launcher.Attempt(hi: 5, lo: n)
+}
+
+fn publish_begin(id: Bytes, name: String, input: BeginInput) -> Bytes {
+    let target = Precondition(
+        name: clone(name),
+        generation: 1,
+        predecessor: None,
+        assembly: list.new(),
+        store_id: None,
+        policy_digest: list.new(),
+    )
+    let spec = Registration(
+        name: clone(name),
+        tenant: "t",
+        trusted: false,
+        listen: "",
+        stream_listen: "",
+        memory: None,
+        args: list.new(),
+        record: None,
+        fronts: list.new(),
+        packages: list.new(),
+        classes: list.new(),
+        desired: b"row",
+        assets: None,
+        pitr_days: None,
+        affinity: None,
+        net_allowances: None,
+        core_allowances: None,
+    )
+    ask_bytes(BeginAsk(clone(id), take target, clone(input), list.new(), list.new(), spec, false))
+}
+
+fn publish_member(
+    id: Bytes,
+    name: String,
+    input: BeginInput,
+    after: List[String],
+) -> DeploymentMember {
+    let mut edges: List[DeploymentDependency] = list.new()
+    for group in after {
+        list.push(
+            mut edges,
+            DeploymentDependency(
+                group: clone(group),
+                condition: DependencyHealthy,
+                optional: false,
+            ),
+        )
+    }
+    let begin = publish_begin(id, name, input)
+    let digest = std.sha256.hash(begin)
+    DeploymentMember(
+        begin,
+        intent_digest: clone(bytebuf.view_inline(digest, 0, 32)),
+        dependencies: take edges,
+        job: false,
+    )
+}
+
+fn publish_plan(take roots: List[DeploymentMember]) -> DeploymentPlan {
+    DeploymentPlan(name: "demo", previous: None, parallel: 1, roots: take roots, installation: None)
+}
+
+fn publish_object(w: launcher.Wanted) -> Option[Bytes] {
+    match w {
+        BlobKey(b"one") => Some(b"first"),
+        BlobKey(b"two") => Some(b"second"),
+        RecipeKey(b"R") => Some(b"recipe"),
+        GroupKey(b"gggggggggggggggggggggggggggggggg") => Some(b"group"),
+        BodyKey(b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb") => Some(b""),
+        _ => None,
+    }
+}
+
+fn publish_run(
+    tasks: Tasks,
+    plan: DeploymentPlan,
+    take answers: List[Answer],
+    until: Until,
+) -> PublishRun waits {
+    let catalog = CatalogStore(hi: 15, lo: 22)
+    let mut input = client_packet(client_frame(DeploymentSavedAnswer(revision_digest(
+        catalog,
+        plan,
+    ))))
+    for answer in answers {
+        list.append(mut input, client_packet(client_frame(clone(answer))))
+    }
+    let (network, take port) = provide.net(bytes 65536)
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(64)
+    let server = task.spawn(
+        tasks,
+        bytes 262144,
+        ClientPeer(port: take port, input: take input, stop: None, writes: take tx),
+        serve_client_peer,
+    )
+    let client = unix_client(network, "state", catalog, 65536)
+    let outcome = publish_revision(
+        client,
+        plan,
+        scoped fn(op: Operation) -> bool waits {
+            true
+        },
+        scoped fn(w: launcher.Wanted) -> Option[Bytes] waits {
+            publish_object(w)
+        },
+        scoped fn(shown: Shown) -> bool waits {
+            shown.text == "grants: Clock"
+        },
+        until,
+    )
+    let _ = task.cancel_join(take server)
+    let mut sent: Bytes = list.new()
+    while let Ok(take packet) = channel.try_receive(rx) {
+        list.append(mut sent, packet)
+    }
+    PublishRun(published: take outcome, sent: take sent)
+}
+
+fn publish_sent(plan: DeploymentPlan, asks: List[Ask]) -> Bytes {
+    let mut sent = client_packet(ask_bytes(PinnedAsk(
+        15,
+        22,
+        ask_bytes(DeploymentSaveAsk(clone(plan))),
+    )))
+    for ask in asks {
+        list.append(mut sent, client_packet(ask_bytes(ask)))
+    }
+    take sent
+}
+
+fn publish_state(id: Bytes, phase: Phase) -> Answer {
+    StateAnswer(
+        clone(id),
+        Uid(1),
+        launcher.Group(name: "g", incarnation: 1),
+        SourceInput(b"m"),
+        clone(phase),
+    )
+}
+
+fn publish_installed(id: Bytes) -> Answer {
+    publish_state(id, InstalledPhase(4, b"A", no_report()))
+}
+
+fn first_id() -> Bytes {
+    b"aaaaaaaaaaaaaaaa"
+}
+
+fn second_id() -> Bytes {
+    b"bbbbbbbbbbbbbbbb"
+}
+
+fn sole_outcome(take run: PublishRun) -> Result[MemberOutcome, PublishError] {
+    let PublishRun(published: take published, ..) = take run
+    let PublishedRevision(members: take held, ..) = result.unwrap(take published)
+    let mut members = take held
+    assert(list.len(members) == 1)
+    let PublishedMember(outcome: take outcome, ..) = option.unwrap(list.pop(mut members))
+    take outcome
+}
+
+@test
+fn operator_publish_uploads_source_in_need_order(tasks: Tasks) -> Result[(), ()] waits {
+    let api = publish_member(first_id(), "api", SourceBegin(b"m", false), ["db"])
+    let db = publish_member(second_id(), "db", SourceBegin(b"m", false), list.new())
+    let plan = publish_plan([clone(api), clone(db)])
+    let (old, a) = (publish_attempt(1), publish_attempt(2))
+    let run = publish_run(
+        tasks,
+        plan,
+        [
+            NeedAnswer(second_id(), a, list.new(), true),
+            publish_state(second_id(), AssemblingPhase(a)),
+            publish_installed(second_id()),
+            NeedAnswer(first_id(), old, [BlobKey(b"absent")], false),
+            NeedAnswer(first_id(), a, [BlobKey(b"two")], false),
+            NeedAnswer(first_id(), a, [BlobKey(b"one")], true),
+            DisplayAnswer(first_id(), a, b"any", "grants: Clock"),
+            publish_installed(first_id()),
+        ],
+        Never,
+    )
+    let expected = publish_sent(
+        plan,
+        [
+            PinnedAsk(15, 22, clone(db.begin)),
+            PinnedAsk(15, 22, clone(api.begin)),
+            DataAsk(first_id(), a, b"secondfirst"),
+            EndAsk(first_id(), a),
+            ConfirmAsk(
+                first_id(),
+                a,
+                result
+                    .unwrap(std.hex.decode_string(
+                    "1fc29dcaac09dfe612b9564e0cc165cf1d6e88fc57287aca806a7a441628866f",
+                )),
+            ),
+        ],
+    )
+    assert(run.sent == expected)
+    let PublishRun(published: take published, ..) = take run
+    let done = result.unwrap(take published)
+    assert(list.len(done.members) == 2 && done.members[0].name == "db")
+    let Ok(MemberInstalled(4, b"A")) = done.members[1].outcome else {
+        fail("the dependent root did not install")
+    }
+    Ok(())
+}
+
+@test
+fn operator_publish_frames_code_objects(tasks: Tasks) -> Result[(), ()] waits {
+    let root = publish_member(first_id(), "api", AttestedBegin(b"R"), list.new())
+    let plan = publish_plan([clone(root)])
+    let (first, second, third) = (publish_attempt(1), publish_attempt(2), publish_attempt(3))
+    let group: Bytes = b"gggggggggggggggggggggggggggggggg"
+    let body: Bytes = b"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let run = publish_run(
+        tasks,
+        plan,
+        [
+            NeedAnswer(first_id(), first, [RecipeKey(b"R")], true),
+            NeedAnswer(first_id(), second, [GroupKey(clone(group)), BodyKey(clone(body))], true),
+            NeedAnswer(first_id(), third, list.new(), true),
+            DisplayAnswer(first_id(), third, b"R", "grants: Clock"),
+            publish_state(first_id(), InstalledPhase(4, b"A", no_report())),
+        ],
+        Never,
+    )
+    let frames =
+        b"\x01gggggggggggggggggggggggggggggggg\x05\x00\x00\x00\x00\x00\x00\x00group\x02bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+    let expected = publish_sent(
+        plan,
+        [
+            PinnedAsk(15, 22, clone(root.begin)),
+            DataAsk(first_id(), first, b"recipe"),
+            EndAsk(first_id(), first),
+            DataAsk(first_id(), second, frames),
+            EndAsk(first_id(), second),
+            DataAsk(first_id(), third, b"\x00"),
+            EndAsk(first_id(), third),
+            ConfirmAsk(
+                first_id(),
+                third,
+                result
+                    .unwrap(std.hex.decode_string(
+                    "1fc29dcaac09dfe612b9564e0cc165cf1d6e88fc57287aca806a7a441628866f",
+                )),
+            ),
+        ],
+    )
+    assert(run.sent == expected)
+    let Ok(MemberInstalled(..)) = sole_outcome(take run) else {
+        fail("attested release")
+    }
+    Ok(())
+}
+
+@test
+fn operator_publish_reports_each_outcome(tasks: Tasks, clock: Clock) -> Result[(), ()] waits {
+    let root = publish_member(first_id(), "api", AttestedBegin(b"R"), list.new())
+    let next = publish_member(second_id(), "web", AttestedBegin(b"R"), list.new())
+    let plan = publish_plan([clone(root)])
+    let a = publish_attempt(1)
+
+    let mut broken = no_report()
+    broken.pause = StartFailed("exited 1")
+    let both = publish_plan([clone(root), clone(next)])
+    let stopped = publish_state(first_id(), InstalledPhase(4, b"A", take broken))
+    let Ok(
+        MemberNotStarted("exited 1"),
+    ) = sole_outcome(publish_run(tasks, both, [stopped], Never)) else {
+        fail("a release that did not start")
+    }
+
+    let other = publish_installed(second_id())
+    let Error(
+        Client(UnknownOutcome(b"aaaaaaaaaaaaaaaa", Malformed)),
+    ) = sole_outcome(publish_run(tasks, plan, [other], Never)) else {
+        fail("another request's answer")
+    }
+    let Error(
+        Client(UnknownOutcome(b"aaaaaaaaaaaaaaaa", Unavailable)),
+    ) = sole_outcome(publish_run(tasks, plan, list.new(), Never)) else {
+        fail("a connection lost after Begin")
+    }
+    let absent: Answer = NeedAnswer(first_id(), a, [RecipeKey(b"Q")], true)
+    let Error(
+        MissingObject(RecipeKey(b"Q")),
+    ) = sole_outcome(publish_run(tasks, plan, [absent], Never)) else {
+        fail("an object this client lacks")
+    }
+    let swapped: Answer = DisplayAnswer(first_id(), a, b"Q", "grants: Clock")
+    let Error(
+        Client(UnknownOutcome(_, Malformed)),
+    ) = sole_outcome(publish_run(tasks, plan, [swapped], Never)) else {
+        fail("a display of another release")
+    }
+    let wider = publish_run(tasks, plan, [DisplayAnswer(first_id(), a, b"R", "grants: Net")], Never)
+    assert(wider.sent == publish_sent(plan, [PinnedAsk(15, 22, clone(root.begin))]))
+    let Error(Declined) = sole_outcome(take wider) else {
+        fail("a declined display")
+    }
+
+    let busy: Answer = ErrorAnswer(BusyClass, "api is waiting for db")
+    let retried = publish_run(
+        tasks,
+        plan,
+        [busy, publish_installed(first_id())],
+        At(clock, host.mono_ns(clock) + 5000000000),
+    )
+    let begin: Ask = PinnedAsk(15, 22, clone(root.begin))
+    assert(retried.sent == publish_sent(plan, [clone(begin), begin]))
+    let Ok(MemberInstalled(..)) = sole_outcome(take retried) else {
+        fail("a root whose turn came later")
+    }
+    Ok(())
+}
