@@ -1,0 +1,641 @@
+// Ranks work that captured programs could avoid, over several `hirsel prof costs --json`
+// results. Three kinds of number stay apart: `sampled` is each capture's exclusive samples,
+// `counted` is exact executions, and `static` is the compiler's estimate for one execution.
+
+/// Samples and their summed period.
+pub type Sampled: key {
+    samples: u64,
+    period: u64
+}
+
+/// One row of a capture.
+pub type CostRow: key {
+    file: String,
+    line: u64,
+    col: u64,
+    kind: String,
+    outcome: String,
+    reason: Option[String],
+    definition: String,
+    expression: Option[String],
+    // Places in the compiled code.
+    places: u64,
+    // Bytes that one execution copies and nothing needs. None when either size is unknown.
+    excess: Option[u64],
+    // None when the capture could not place the row's instructions.
+    exclusive: Option[Sampled],
+    executions: Option[u64],
+    unplaced: u64
+}
+
+/// One capture's source costs.
+pub type Capture: key {
+    event: String,
+    total: Sampled,
+    warnings: List[String],
+    rows: List[CostRow]
+}
+
+/// One capture's part of an operation.
+pub type Share: key {
+    capture: String,
+    hit: Sampled,
+    total: Sampled
+}
+
+/// One avoidable operation over every capture that holds it.
+pub type Operation: key {
+    file: String,
+    line: u64,
+    col: u64,
+    kind: String,
+    definition: String,
+    expression: Option[String],
+    outcomes: List[String],
+    reasons: List[String],
+    captures: List[String],
+    sampled: List[Share],
+    counted: List[(String, u64)],
+    // Captures that hold a place of it whose instructions are unknown.
+    unplaced: List[String],
+    places: u64,
+    excess: Option[u64]
+}
+
+/// Where one capture's samples went. The parts and the samples in no row make up `total`.
+pub type Account: key {
+    capture: String,
+    // A counting run stops at each counted execution, so its samples are not used.
+    counting: bool,
+    total: Sampled,
+    avoidable: Sampled,
+    undecided: Sampled,
+    required: Sampled,
+    warnings: List[String]
+}
+
+pub type Ranking: key {
+    // None when every capture only counted.
+    event: Option[String],
+    accounts: List[Account],
+    operations: List[Operation]
+}
+
+const COUNTING: String = "execution_counting_slowed_this_run"
+
+fn at(doc: std.json.Json, path: String) -> Option[View[std.json.Json]] in doc {
+    match std.json.pointer(doc, path) {
+        Some(v) => match v {
+            Null => None,
+            _ => Some(v),
+        },
+        None => None,
+    }
+}
+
+fn opt_text(doc: std.json.Json, path: String) -> Result[Option[String], String] {
+    let Some(v) = at(doc, path) else {
+        return Ok(None)
+    }
+    match std.json.as_text(v) {
+        Some(s) => Ok(Some(clone(s))),
+        None => Error("\(path) must be text"),
+    }
+}
+
+fn text(doc: std.json.Json, path: String) -> Result[String, String] {
+    match opt_text(doc, path)? {
+        Some(s) => Ok(s),
+        None => Error("\(path) is missing"),
+    }
+}
+
+// A count above 2^53 is written as text.
+fn opt_count(doc: std.json.Json, path: String) -> Result[Option[u64], String] {
+    let Some(v) = at(doc, path) else {
+        return Ok(None)
+    }
+    if let Some(n) = std.json.as_u64(v) {
+        return Ok(Some(n))
+    }
+    if let Some(s) = std.json.as_text(v) {
+        if let Ok(n) = int.parse_uint(s, 10) {
+            return Ok(Some(n))
+        }
+    }
+    Error("\(path) must be a count")
+}
+
+fn count(doc: std.json.Json, path: String) -> Result[u64, String] {
+    match opt_count(doc, path)? {
+        Some(n) => Ok(n),
+        None => Error("\(path) is missing"),
+    }
+}
+
+fn sampled(doc: std.json.Json, path: String) -> Result[Sampled, String] {
+    Ok(Sampled(samples: count(doc, "\(path)/samples")?, period: count(doc, "\(path)/period")?))
+}
+
+fn basis(doc: std.json.Json, path: String, want: String) -> Result[(), String] {
+    let got = text(doc, "\(path)/measurement_basis")?
+    if got != want {
+        return Error("\(path) is marked '\(got)', not '\(want)'")
+    }
+    Ok(())
+}
+
+fn within(part: Sampled, whole: Sampled) -> bool {
+    part.samples <= whole.samples && part.period <= whole.period
+}
+
+fn plus(a: Sampled, b: Sampled) -> Sampled {
+    Sampled(samples: a.samples + b.samples, period: a.period + b.period)
+}
+
+fn nothing() -> Sampled {
+    Sampled(samples: 0u64, period: 0u64)
+}
+
+fn avoidable(outcome: String) -> bool {
+    outcome == "avoidable" || outcome == "oversized" || outcome == "missed"
+}
+
+fn parse_row(doc: std.json.Json, total: Sampled) -> Result[CostRow, String] {
+    let outcome = text(doc, "/outcome")?
+    if !avoidable(outcome) && outcome != "unknown" && outcome != "required" {
+        return Error("unknown outcome '\(outcome)'")
+    }
+    basis(doc, "/static", "static")?
+    let copied = opt_count(doc, "/static/cost/copied_bytes")?
+    let needed = opt_count(doc, "/static/cost/needed_bytes")?
+    let mut exclusive: Option[Sampled] = None
+    let mut executions: Option[u64] = None
+    let mut unplaced = count(doc, "/total_sites")?
+    if option.is_some(at(doc, "/dynamic")) {
+        basis(doc, "/dynamic", "dynamic")?
+        let scope = text(doc, "/dynamic/scope")?
+        if scope != "emitted_instructions" {
+            return Error("samples are for '\(scope)', not for the expression's instructions")
+        }
+        let own = sampled(doc, "/dynamic/own")?
+        let through = sampled(doc, "/dynamic/with_callees")?
+        let alone = sampled(doc, "/dynamic/exclusive")?
+        if !within(own, through) || !within(alone, through) || !within(through, total) {
+            return Error(string.from("a part of the samples is larger than the whole"))
+        }
+        exclusive = Some(alone)
+        executions = opt_count(doc, "/dynamic/executions")?
+        unplaced = count(doc, "/dynamic/unmapped_sites")?
+    }
+    Ok(CostRow(
+        file: text(doc, "/file")?,
+        line: count(doc, "/line")?,
+        col: count(doc, "/col")?,
+        kind: text(doc, "/kind")?,
+        outcome: outcome,
+        reason: opt_text(doc, "/reason")?,
+        definition: text(doc, "/sites/0/definition")?,
+        expression: opt_text(doc, "/static/cost/expression")?,
+        places: count(doc, "/static/count")?,
+        excess: match (copied, needed) {
+            (Some(c), Some(n)) => int.checked_sub(c, n),
+            _ => None,
+        },
+        exclusive: exclusive,
+        executions: executions,
+        unplaced: unplaced,
+    ))
+}
+
+/// Reads what `hirsel prof costs CAPTURE --json` printed. It refuses a result without a
+/// capture, one that left rows out, and samples that do not add up.
+pub fn parse_capture(raw: Bytes) -> Result[Capture, String] {
+    let Some(source) = string.view_utf8(raw) else {
+        return Error(string.from("not UTF-8"))
+    }
+    region heap {
+        let Ok(whole) = std.json.parse(heap, source) else {
+            return Error(string.from("not JSON"))
+        }
+        let Some(doc) = at(whole, "/result/result") else {
+            return Error(string.from("not a `hirsel prof costs --json` result"))
+        }
+        if text(doc, "/measurement_separation")? != "static_and_dynamic_never_combined" {
+            return Error(string.from("static and dynamic numbers are not kept apart"))
+        }
+        if option.is_none(at(doc, "/static")) {
+            return Error(string.from("the program has no compiler remarks"))
+        }
+        if option.is_none(at(doc, "/dynamic")) {
+            return Error(string.from("nothing was observed: the file is not a capture's"))
+        }
+        basis(doc, "/dynamic", "dynamic")?
+        let cut = match at(doc, "/truncated") {
+            Some(v) => std.json.as_bool(v),
+            None => None,
+        }
+        if cut != Some(false) {
+            return Error(string.from("rows were left out: raise `prof costs --limit`"))
+        }
+        let total = Sampled(
+            samples: count(doc, "/dynamic/total_samples")?,
+            period: count(doc, "/dynamic/total_period")?,
+        )
+        let mut warnings: List[String] = list.new()
+        if let Some(Arr(said)) = at(doc, "/warnings") {
+            for w in said {
+                let Some(s) = std.json.as_text(w) else {
+                    return Error(string.from("/warnings must hold text"))
+                }
+                list.push(mut warnings, clone(s))
+            }
+        }
+        let Some(Arr(entries)) = at(doc, "/rows") else {
+            return Error(string.from("/rows must be an array"))
+        }
+        let mut rows: List[CostRow] = list.new()
+        let mut claimed = nothing()
+        for entry in entries {
+            let row = parse_row(entry, total) ?=> |e| "row \(list.len(rows)): \(e)"
+            if let Some(hit) = row.exclusive {
+                claimed = plus(claimed, hit)
+            }
+            list.push(mut rows, take row)
+        }
+        if !within(claimed, total) {
+            return Error("rows claim \(claimed.samples) of \(total.samples) samples")
+        }
+        Ok(Capture(
+            event: text(doc, "/dynamic/primary_event")?,
+            total: total,
+            warnings: warnings,
+            rows: rows,
+        ))
+    }
+}
+
+fn percent(part: Sampled, whole: Sampled) -> f64 {
+    if whole.period == 0u64 {
+        return 0.0
+    }
+    let p: f64 = float.from_int(part.period)
+    let w: f64 = float.from_int(whole.period)
+    p / w * 100.0
+}
+
+/// The operation's percent of each capture, summed. Every capture weighs the same, however
+/// long it ran.
+pub fn points(o: Operation) -> f64 {
+    let mut sum: f64 = 0.0
+    for s in o.sampled {
+        sum += percent(s.hit, s.total)
+    }
+    sum
+}
+
+fn note(mut held: List[String], said: String) {
+    if !list.contains(held, said) {
+        list.push(mut held, clone(said))
+    }
+}
+
+fn add_row(mut o: Operation, name: String, counting: bool, total: Sampled, r: CostRow) {
+    note(mut o.outcomes, r.outcome)
+    if let Some(reason) = r.reason {
+        note(mut o.reasons, reason)
+    }
+    note(mut o.captures, name)
+    if r.unplaced != 0u64 {
+        note(mut o.unplaced, name)
+    }
+    o.places += r.places
+    o.excess = match (o.excess, r.excess) {
+        (Some(a), Some(b)) => Some(order.max(a, b)),
+        (None, b) => b,
+        (a, None) => a,
+    }
+    if let Some(n) = r.executions {
+        let last = list.len(o.counted)
+        if last != 0u64 && o.counted[last - 1u64].0 == name {
+            o.counted[last - 1u64].1 += n
+        } else {
+            list.push(mut o.counted, (clone(name), n))
+        }
+    }
+    let Some(hit) = r.exclusive else {
+        return
+    }
+    if counting {
+        return
+    }
+    let last = list.len(o.sampled)
+    if last != 0u64 && o.sampled[last - 1u64].capture == name {
+        o.sampled[last - 1u64].hit = plus(o.sampled[last - 1u64].hit, hit)
+    } else {
+        list.push(mut o.sampled, Share(capture: clone(name), hit: hit, total: total))
+    }
+}
+
+/// Every avoidable operation in the named captures, by its share of their samples. A capture
+/// twice would count its operations twice, and shares of two events do not add up, so both
+/// are refused.
+pub fn rank(captures: List[(String, Capture)]) -> Result[Ranking, String] {
+    let mut event: Option[String] = None
+    let mut accounts: List[Account] = list.new()
+    let mut found: Map[String, u64] = map.new()
+    let mut out: List[Operation] = list.new()
+    for i in 0u64 .. list.len(captures) {
+        let name = view captures[i].0
+        let c = view captures[i].1
+        for j in 0u64 .. i {
+            if captures[j].0 == name || captures[j].1 == c {
+                return Error("\(name) repeats \(captures[j].0)")
+            }
+        }
+        let counting = list.contains(c.warnings, COUNTING)
+        if !counting {
+            if c.total.period == 0u64 {
+                return Error("\(name) has no samples")
+            }
+            if let Some(e) = event {
+                if e != c.event {
+                    return Error("\(name) samples \(c.event), not \(e)")
+                }
+            }
+            event = Some(clone(c.event))
+        }
+        let mut account = Account(
+            capture: clone(name),
+            counting: counting,
+            total: c.total,
+            avoidable: nothing(),
+            undecided: nothing(),
+            required: nothing(),
+            warnings: clone(c.warnings),
+        )
+        for r in c.rows {
+            let hit = option.unwrap_or(r.exclusive, nothing())
+            if r.outcome == "required" {
+                account.required = plus(account.required, hit)
+                continue
+            }
+            if r.outcome == "unknown" {
+                account.undecided = plus(account.undecided, hit)
+                continue
+            }
+            account.avoidable = plus(account.avoidable, hit)
+            let k = "\(r.kind) \(r.file):\(r.line):\(r.col)"
+            let n = match map.get(found, k) {
+                Some(n) => n,
+                None => {
+                    let n = list.len(out)
+                    map.insert(mut found, take k, n)
+                    list.push(
+                        mut out,
+                        Operation(
+                            file: clone(r.file),
+                            line: r.line,
+                            col: r.col,
+                            kind: clone(r.kind),
+                            definition: clone(r.definition),
+                            expression: clone(r.expression),
+                            outcomes: list.new(),
+                            reasons: list.new(),
+                            captures: list.new(),
+                            sampled: list.new(),
+                            counted: list.new(),
+                            unplaced: list.new(),
+                            places: 0u64,
+                            excess: None,
+                        ),
+                    )
+                    n
+                },
+            }
+            add_row(mut out[n], name, counting, c.total, r)
+        }
+        list.push(mut accounts, take account)
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: Operation, b: Operation) -> Order {
+            let x = points(a)
+            let y = points(b)
+            if x > y {
+                return Less
+            }
+            if x < y {
+                return Greater
+            }
+            std.order.then(
+                order.compare(list.len(b.captures), list.len(a.captures)),
+                std.order.then(
+                    order.compare(a.file, b.file),
+                    std.order.then(
+                        order.compare(a.line, b.line),
+                        std.order.then(order.compare(a.col, b.col), order.compare(a.kind, b.kind)),
+                    ),
+                ),
+            )
+        },
+    )
+    Ok(Ranking(event: event, accounts: accounts, operations: out))
+}
+
+fn push_percent(mut out: String, x: f64) {
+    std.float.push_fixed64(mut out, x, 1u64)
+    string.push(mut out, "%")
+}
+
+fn push_part(mut out: String, part: Sampled, whole: Sampled, word: String) {
+    push_percent(mut out, percent(part, whole))
+    string.push(mut out, " \(word)")
+}
+
+fn joined(xs: List[String]) -> String {
+    let mut out = string.new()
+    string.join(mut out, xs, ", ")
+    out
+}
+
+fn outside(a: Account) -> Sampled {
+    let held = plus(plus(a.avoidable, a.undecided), a.required)
+    Sampled(samples: a.total.samples - held.samples, period: a.total.period - held.period)
+}
+
+fn account_text(mut out: String, a: Account) {
+    string.push(mut out, "  \(a.capture): ")
+    if a.counting {
+        string.push(mut out, "used for its execution counts only\n")
+        return
+    }
+    string.push(mut out, "\(a.total.samples) samples, ")
+    push_part(mut out, a.avoidable, a.total, "avoidable, ")
+    push_part(mut out, a.undecided, a.total, "undecided, ")
+    push_part(mut out, a.required, a.total, "required, ")
+    push_part(mut out, outside(a), a.total, "in no row")
+    if !list.is_empty(a.warnings) {
+        string.push(mut out, "; may be incomplete: \(joined(a.warnings))")
+    }
+    string.push(mut out, "\n")
+}
+
+fn operation_text(mut out: String, o: Operation) {
+    string.push(mut out, "\n  \(o.file):\(o.line):\(o.col)")
+    if let Some(e) = o.expression {
+        string.push(mut out, "  \(e)")
+    }
+    string.push(mut out, "\n    \(o.kind) in \(o.definition), \(joined(o.outcomes))")
+    if !list.is_empty(o.reasons) {
+        string.push(mut out, ": \(joined(o.reasons))")
+    }
+    string.push(mut out, "\n    sampled: ")
+    if list.is_empty(o.sampled) {
+        string.push(mut out, "unknown")
+    }
+    for i in 0u64 .. list.len(o.sampled) {
+        let s = view o.sampled[i]
+        if i != 0u64 {
+            string.push(mut out, ", ")
+        }
+        push_percent(mut out, percent(s.hit, s.total))
+        string.push(mut out, " of \(s.capture) (\(s.hit.samples) samples)")
+    }
+    string.push(mut out, "\n    executions: ")
+    if list.is_empty(o.counted) {
+        string.push(mut out, "not counted")
+    }
+    for i in 0u64 .. list.len(o.counted) {
+        if i != 0u64 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\(o.counted[i].1) in \(o.counted[i].0)")
+    }
+    string.push(mut out, "\n    estimate: \(o.places) places in the code")
+    if let Some(n) = o.excess {
+        string.push(mut out, ", up to \(n) unneeded bytes for each execution")
+    }
+    if !list.is_empty(o.unplaced) {
+        string.push(mut out, "\n    not all of its code could be placed in \(joined(o.unplaced))")
+    }
+    string.push(mut out, "\n")
+}
+
+pub fn ranking_text(r: Ranking, top: u64) -> String {
+    let shown = order.min(top, list.len(r.operations))
+    let mut out = "avoidable work in \(list.len(r.accounts)) captures, \(shown) of \(list.len(r.operations)) operations, by share of \(option.unwrap_or(clone(r.event), "no samples"))\n"
+    for a in r.accounts {
+        account_text(mut out, a)
+    }
+    for i in 0u64 .. shown {
+        operation_text(mut out, r.operations[i])
+    }
+    out
+}
+
+fn write_strings(mut b: std.json.Builder, name: String, xs: List[String]) {
+    std.json.builder_field_array(mut b, name)
+    for x in xs {
+        std.json.builder_string(mut b, x)
+    }
+    std.json.end_array(mut b)
+}
+
+fn write_sampled(mut b: std.json.Builder, name: String, s: Sampled, total: Sampled) {
+    std.json.builder_key(mut b, name)
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "samples", s.samples)
+    std.json.builder_field_u64(mut b, "period", s.period)
+    std.json.builder_key(mut b, "share_pct")
+    std.json.builder_f64(mut b, percent(s, total))
+    std.json.end_object(mut b)
+}
+
+fn write_operation(mut b: std.json.Builder, o: Operation) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "file", o.file)
+    std.json.builder_field_u64(mut b, "line", o.line)
+    std.json.builder_field_u64(mut b, "col", o.col)
+    std.json.builder_field_str(mut b, "kind", o.kind)
+    std.json.builder_field_str(mut b, "definition", o.definition)
+    std.json.builder_field_opt_str(mut b, "expression", o.expression)
+    write_strings(mut b, "outcomes", o.outcomes)
+    write_strings(mut b, "reasons", o.reasons)
+    write_strings(mut b, "captures", o.captures)
+    std.json.builder_key(mut b, "sampled")
+    if list.is_empty(o.sampled) {
+        std.json.builder_null(mut b)
+    } else {
+        std.json.begin_object(mut b)
+        std.json.builder_key(mut b, "share_points")
+        std.json.builder_f64(mut b, points(o))
+        std.json.builder_field_array(mut b, "captures")
+        for s in o.sampled {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "capture", s.capture)
+            write_sampled(mut b, "exclusive", s.hit, s.total)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.builder_key(mut b, "counted")
+    if list.is_empty(o.counted) {
+        std.json.builder_null(mut b)
+    } else {
+        std.json.begin_array(mut b)
+        for (capture, n) in o.counted {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "capture", capture)
+            std.json.builder_field_u64(mut b, "executions", n)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+    }
+    std.json.builder_key(mut b, "static")
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "places", o.places)
+    std.json.builder_key(mut b, "unneeded_bytes")
+    match o.excess {
+        Some(n) => std.json.builder_u64(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
+    std.json.end_object(mut b)
+    write_strings(mut b, "unplaced_in", o.unplaced)
+    std.json.end_object(mut b)
+}
+
+pub fn ranking_json(r: Ranking) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_bool(mut b, "timing_eligible", false)
+    std.json.builder_field_opt_str(mut b, "event", r.event)
+    std.json.builder_field_array(mut b, "captures")
+    for a in r.accounts {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "capture", a.capture)
+        write_strings(mut b, "warnings", a.warnings)
+        std.json.builder_key(mut b, "sampled")
+        if a.counting {
+            std.json.builder_null(mut b)
+        } else {
+            std.json.begin_object(mut b)
+            write_sampled(mut b, "total", a.total, a.total)
+            write_sampled(mut b, "avoidable", a.avoidable, a.total)
+            write_sampled(mut b, "undecided", a.undecided, a.total)
+            write_sampled(mut b, "required", a.required, a.total)
+            write_sampled(mut b, "in_no_row", outside(a), a.total)
+            std.json.end_object(mut b)
+        }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_field_array(mut b, "operations")
+    for o in r.operations {
+        write_operation(mut b, o)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}

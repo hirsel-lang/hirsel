@@ -77,6 +77,17 @@ that has not landed. `want` comes from an independent answer, not from an arm.
 command writes, whose output is checked instead. Set `library_change` when the
 arms are meant to differ in source as well as compiler.
 
+A case that times a build after an edit starts from a fresh `copy` and gives the first build in
+`before`, which is not timed. The files of the `edit` directory are then written over the work directory, so here
+`inputs/app-edited/app/main.hirsel` replaces `app/main.hirsel`:
+
+```json
+{"name": "rebuild", "exe": "kit/hirsel", "copy": "app", "edit": "app-edited",
+ "before": ["build", "app", "--release", "-o", "app/out"],
+ "args": ["build", "app", "--release", "-o", "app/out"], "then": "app/out",
+ "want": "SHA256_OF_EXPECTED_STDOUT", "metric": "wall", "limit_s": 120}
+```
+
 `owner` is optional and names who follows an inconclusive result up.
 
 The host needs `perf` and passwordless `sudo`. The window takes no lock and stops no
@@ -102,6 +113,46 @@ The report says why and what to retry:
 | data missing | 75 | no build record or kit, or a lost run, count or end record |
 | host refused | 75 | the host lacks a tool or gave no answer |
 
+Each variant's change comes with its instructions, peak memory and code size. With more than one
+variant the report also compares them with each other, by their changes from the parent runs of
+their own block, and holds that to the same standard. A variant that is ahead of the parent and
+`inconclusive` against another variant is not the better of the two.
+
+`report.json` holds the same results as data: for each variant and case the verdict, and for an
+`inconclusive` one its reason, what to retry, the owner, the commit, the command and where the
+runs are.
+
 A comparison is void, with exit 65, when an arm is not the file its build recorded or a
 run fails or gives a wrong answer. `raw.tsv` keeps every run. Without `--host` the
 command scores that file again. Use a new `DIR` for each window.
+
+# Ranking avoidable work
+
+`hirsel-perf codegen-census costliest --observed FILE...` ranks the work that captured programs
+could avoid. Each `FILE` is what `prof costs --json` printed for one capture:
+
+```sh
+hirsel prof run APP --release --out app.hprof
+hirsel prof costs app.hprof --limit 100000 --json > "$data/app.json"
+hirsel-perf codegen-census costliest --observed app.json other.json
+```
+
+An operation's rank is its percent of each capture's samples, added over the captures. Each
+sample counts for one operation at most. Every capture weighs the same, so a long run does not
+hide a short one. `--json` gives the same ranking as data.
+
+The report keeps three kinds of number apart:
+
+- `sampled` is a share of samples. It estimates the time the operation takes, and is the most
+  that removing it could save.
+- `executions` is an exact count, from a capture made with `prof run --count FILE:LINE`. Counting
+  slows a program, so that capture's samples are not used. Add it beside an ordinary capture.
+- `estimate` is the compiler's, for places in the code and for one execution.
+
+A value nobody measured is `unknown` or `not counted`, or null as data. The line for each capture
+says how much of it is avoidable, undecided by the compiler, required, or in no row, and why its
+samples may be incomplete. The command refuses a result with rows left out, samples that do not add
+up, two captures with different events, and the same capture twice.
+
+Without `--observed`, `costliest` ranks remarks from builds by the instructions left at each site.
+Nothing in that ranking was run.

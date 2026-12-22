@@ -3,7 +3,7 @@
 // `static` holds the compiler's estimates from the compiled code. `dynamic` holds what a
 // capture observed at the instructions the compiler emitted for the expression. They are
 // never added together, and a value nobody measured is null rather than zero. Rows about
-// one expression share its instructions, so observations do not add up across rows.
+// one expression share its instructions, so only `exclusive` adds up across rows.
 
 const max_sites: u64 = 8
 
@@ -33,6 +33,8 @@ pub type CostObservation {
     own: CostSamples,
     // Those, and the samples in what its instructions called.
     with_callees: CostSamples,
+    // The samples no nearer row has. Each sample is in at most one row.
+    exclusive: CostSamples,
     // None when the capture did not record memory.
     allocations: Option[(u64, u64)],
     // How often the expression's first instruction ran. None unless this run counted it at
@@ -289,7 +291,7 @@ fn cost_spans(rows: List[CostRow]) -> List[CostSpan] {
     take out
 }
 
-// The rows whose instructions hold `address`. A row can appear more than once.
+// The spans that hold `address`. A row can have more than one of them.
 fn rows_at(spans: List[CostSpan], address: u64, mut found: List[u64]) {
     let mut lo = 0u64
     let mut hi = list.len(spans)
@@ -304,7 +306,7 @@ fn rows_at(spans: List[CostSpan], address: u64, mut found: List[u64]) {
     while lo > 0 && spans[lo - 1].reach > address {
         lo -= 1
         if spans[lo].end > address {
-            list.push(mut found, spans[lo].row)
+            list.push(mut found, lo)
         }
     }
 }
@@ -312,27 +314,76 @@ fn rows_at(spans: List[CostSpan], address: u64, mut found: List[u64]) {
 type CostHits {
     own: List[(u64, u64)],
     with_callees: List[(u64, u64)],
+    exclusive: List[(u64, u64)],
+}
+
+// Without its cost, a call that was not inlined or resolved would still run its callee.
+fn answers_for_callees(kind: String) -> bool {
+    kind != "direct_inlining" && kind != "direct_specialization"
+}
+
+// The row that one frame's samples belong to: the narrowest span, then work the program
+// could do without, then the first in the build's order.
+fn claimant(
+    rows: List[CostRow],
+    spans: List[CostSpan],
+    found: List[u64],
+    leaf: bool,
+) -> Option[u64] {
+    let mut best: Option[u64] = None
+    for i in found {
+        let row = view rows[spans[i].row]
+        if !leaf && !answers_for_callees(row.kind) {
+            continue
+        }
+        let Some(j) = best else {
+            best = Some(i)
+            continue
+        }
+        let o = std.order.then(
+            order.compare(spans[i].end - spans[i].start, spans[j].end - spans[j].start),
+            std.order.then(
+                order.compare(cost_tier(row.outcome), cost_tier(rows[spans[j].row].outcome)),
+                order.compare(spans[i].row, spans[j].row),
+            ),
+        )
+        if o == Less {
+            best = Some(i)
+        }
+    }
+    match best {
+        Some(i) => Some(spans[i].row),
+        None => None,
+    }
+}
+
+fn add_hit(mut hits: List[(u64, u64)], row: u64, count: u64, weight: u64) {
+    let (n, w) = hits[row]
+    hits[row] = (n + count, w + weight)
 }
 
 // Give each row the weights of the stacks that end in its instructions, and of those that
-// pass through them. A caller's address already names its call, not the return address.
+// pass through them. `exclusive` gives each stack to the first row met from its leaf. A
+// caller's address already names its call, not the return address.
 fn join_stacks(
     p: hprof_format.Hprof,
     bases: Map[u64, u64],
     spans: List[CostSpan],
-    rows: u64,
+    rows: List[CostRow],
     weights: Map[u64, (u64, u64)],
 ) -> CostHits {
     let mut hits = CostHits(
-        own: std.list.filled(rows, (0u64, 0u64)),
-        with_callees: std.list.filled(rows, (0u64, 0u64)),
+        own: std.list.filled(list.len(rows), (0u64, 0u64)),
+        with_callees: std.list.filled(list.len(rows), (0u64, 0u64)),
+        exclusive: std.list.filled(list.len(rows), (0u64, 0u64)),
     )
-    let mut seen: List[u64] = std.list.filled(rows, 0u64)
+    let mut seen: List[u64] = std.list.filled(list.len(rows), 0u64)
     let mut walk = 0u64
     for (first, (count, weight)) in weights {
         walk += 1
         let mut next = Some(first)
         let mut leaf = true
+        let mut claimed = false
         let mut steps = 0u64
         while steps < 4096 {
             let Some(id) = next else {
@@ -350,16 +401,21 @@ fn join_stacks(
                 if let Some(base) = map.get(bases, mapping) {
                     let mut found: List[u64] = []
                     rows_at(spans, int.wrapping_add(base, rel), mut found)
-                    for row in found {
+                    if !claimed {
+                        if let Some(row) = claimant(rows, spans, found, leaf) {
+                            claimed = true
+                            add_hit(mut hits.exclusive, row, count, weight)
+                        }
+                    }
+                    for i in found {
+                        let row = spans[i].row
                         if seen[row] == walk {
                             continue
                         }
                         seen[row] = walk
-                        let (n, w) = hits.with_callees[row]
-                        hits.with_callees[row] = (n + count, w + weight)
+                        add_hit(mut hits.with_callees, row, count, weight)
                         if leaf {
-                            let (n, w) = hits.own[row]
-                            hits.own[row] = (n + count, w + weight)
+                            add_hit(mut hits.own, row, count, weight)
                         }
                     }
                 }
@@ -400,12 +456,12 @@ fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: Remark
             add_weight(mut cpu, s.callsite_id, 1, s.period)
         }
     }
-    let sampled = join_stacks(p, bases, spans, list.len(rows), cpu)
+    let sampled = join_stacks(p, bases, spans, rows, cpu)
     let mut heap: Map[u64, (u64, u64)] = map.new()
     for a in p.mem_alloc_agg {
         add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)
     }
-    let allocated = join_stacks(p, bases, spans, list.len(rows), heap)
+    let allocated = join_stacks(p, bases, spans, rows, heap)
     let memory_recorded = hprof_format.meta_get(p, "memory_enabled") == Some("1")
     let mut counted: Map[u64, u64] = map.new()
     for c in p.runtime_counters {
@@ -439,6 +495,7 @@ fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: Remark
             .observed = Some(CostObservation(
             own: cost_samples(sampled.own[i], context.total_period),
             with_callees: cost_samples(sampled.with_callees[i], context.total_period),
+            exclusive: cost_samples(sampled.exclusive[i], context.total_period),
             allocations: if memory_recorded {
                 Some(allocated.with_callees[i])
             } else {
@@ -612,6 +669,7 @@ fn write_observation(mut doc: std.json.Builder, o: CostObservation) {
     std.json.builder_field_str(mut doc, "scope", "emitted_instructions")
     write_samples(mut doc, "own", o.own)
     write_samples(mut doc, "with_callees", o.with_callees)
+    write_samples(mut doc, "exclusive", o.exclusive)
     std.json.builder_key(mut doc, "allocations")
     match o.allocations {
         Some((count, size)) => {
@@ -785,6 +843,9 @@ fn cost_row_text(mut out: String, r: CostRow, context: Option[RemarksDynamicCont
     samples_text(mut out, o.with_callees, c.primary_event)
     if o.with_callees.samples != 0 {
         string.push(mut out, ", \(o.own.samples) of them in its own instructions")
+        if o.exclusive.samples != o.with_callees.samples {
+            string.push(mut out, " and \(o.exclusive.samples) in no nearer row")
+        }
     }
     if let Some((count, size)) = o.allocations {
         string.push(mut out, ", \(plural(count, "allocation")) of \(plural(size, "byte"))")

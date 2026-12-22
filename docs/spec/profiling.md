@@ -801,7 +801,11 @@ in the code. `dynamic` is what the capture saw at the addresses in `emitted`: sa
 those instructions, samples with their callees, and sampled allocations. A null is
 unknown, never zero. `dynamic` is null when nothing was captured, and `emitted` is null
 when the file cannot place the instructions. A size that the kind does not have is absent.
-Two rows at one expression share its instructions, so their samples do not add up.
+Two rows at one expression share its instructions, so `own` and `with_callees` do not add up
+over rows. `exclusive` does. It gives each sample to one row at most, the first that the
+stack meets from its leaf. Where rows overlap, the one with the fewest instructions gets the
+sample, then the one the program could avoid. A call that was not inlined or resolved gets
+only samples in its own instructions, because its callee would run either way.
 Samples multiplied by a static size are not traffic.
 
 `hirsel prof run --count FILE:LINE[:COL]` counts how often an expression ran. It takes up to
@@ -809,6 +813,10 @@ four, uses hardware breakpoints, and leaves the program's code as it is. A copy 
 size then also has `copied_bytes` under `dynamic`. Each execution stops the thread, so do not
 compare the times of a counting run. Without `--count` nothing is counted, and a host that
 cannot count says so in `warnings` and leaves `executions` null.
+
+In this repository, `hirsel-perf codegen-census costliest --observed` ranks avoidable work over
+the `--json` results of several captures. See
+[the measurement tools](../../tools/perf/README.md#ranking-avoidable-work).
 
 ### Export
 
