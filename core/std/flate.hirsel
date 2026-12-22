@@ -193,82 +193,6 @@ fn fixed_symbol(mut b: Bits, input: Bytes) -> Result[u64, FlateError] noalloc {
     }
 }
 
-fn first_bits(n: u64) -> u64 noalloc {
-    if n < 64 {
-        (1u64 << n) - 1
-    } else {
-        0xffffffffffffffff
-    }
-}
-
-// Which of the 64 code lengths from at, or of the left that remain, are no zero.
-fn coded(lengths: Bytes, at: u64, left: u64) -> u64 noalloc {
-    let low: Simd[u8, 32] = list.lanes(lengths, at)
-    let high: Simd[u8, 32] = list.lanes(lengths, int.wrapping_add(at, 32))
-    let none: Simd[u8, 32] = simd.splat(0)
-    let zeros = simd.bitmask(simd.eq(low, none)) | (simd.bitmask(simd.eq(high, none)) << 32)
-    (zeros ^ 0xffffffffffffffff) & first_bits(left)
-}
-
-// Sorts the symbols of an alphabet by code length into its table. False when
-// the lengths are no complete code and no lone code of one bit.
-fn build_codes(
-    mut tables: List[u16],
-    lengths: Bytes,
-    root: u64,
-    start: u64,
-    n: u64,
-) -> bool noalloc {
-    // How many symbols have each length, then where the next one of it goes.
-    let mut slots: Inline[u64, 16] = [0; 16]
-    let mut at = 0u64
-    while at < n {
-        let mut active = coded(lengths, start + at, n - at)
-        while active != 0 {
-            let bit: u64 = int.widen(int.trailing_zeros(active))
-            let length: u64 = int.widen(lengths[int.wrapping_add(start + at, bit)])
-            slots[length & 15] = int.wrapping_add(slots[length & 15], 1)
-            active &= int.wrapping_sub(active, 1)
-        }
-        at += 64
-    }
-    let mut max = 15u64
-    while max > 0 && slots[max] == 0 {
-        max -= 1
-    }
-    let mut left = 1u64
-    let mut next = root + 16
-    for length in 1 .. (max + 1) {
-        let count = slots[length]
-        left *= 2
-        if count > left {
-            return false
-        }
-        left -= count
-        tables[root + length] = int.truncate(count)
-        slots[length] = next
-        next += count
-    }
-    tables[root] = int.truncate(max)
-    if left != 0 && max > 1 {
-        return false
-    }
-    at = 0
-    while at < n {
-        let mut active = coded(lengths, start + at, n - at)
-        while active != 0 {
-            let bit: u64 = int.widen(int.trailing_zeros(active))
-            let length: u64 = int.widen(lengths[int.wrapping_add(start + at, bit)])
-            let slot = slots[length & 15]
-            tables[slot] = int.truncate(int.wrapping_add(at, bit))
-            slots[length & 15] = int.wrapping_add(slot, 1)
-            active &= int.wrapping_sub(active, 1)
-        }
-        at += 64
-    }
-    true
-}
-
 fn read_symbol(
     mut b: Bits,
     input: Bytes,
@@ -292,9 +216,10 @@ fn read_symbol(
     Error(Corrupt(unit_offset(b)))
 }
 
-fn build_block_tables(mut d: Decoder) noalloc {
-    build_fast_table(mut d.fast[0], d.tables, LITERAL_TABLE, LIT_FAST_OFF, LIT_ROOT, true)
-    build_fast_table(mut d.fast[0], d.tables, DISTANCE_TABLE, DIST_FAST_OFF, DIST_ROOT, false)
+fn build_block_tables(mut d: Decoder, nlit: u64, ndist: u64) -> bool noalloc {
+    d.lengths[256] != 0
+        && build_table(mut d.fast[0], mut d.tables, d.lengths, 0, nlit, Literals)
+        && build_table(mut d.fast[0], mut d.tables, d.lengths, nlit, ndist, Distances)
 }
 
 fn next_gzip_field(flags: u8, after: u8) -> Phase noalloc {
@@ -398,6 +323,69 @@ fn advance_symbols(
     }
     commit(mut d.bits)
     Ok(None())
+}
+
+// Reads code lengths while whole words of input remain. Returns how many are known.
+fn read_lengths(
+    mut lengths: Bytes,
+    entries: View[Inline[u64, 1536]],
+    input: Bytes,
+    mut b: Bits,
+    from: u64,
+    total: u64,
+) -> u64 noalloc {
+    let mut cur = from
+    let mut at = b.at
+    let mut data = b.data
+    let mut count = b.count
+    while cur < total {
+        if count < 16 {
+            if at + 8 > list.len(input) {
+                break
+            }
+            let word: u64 = list.word_le(input, at)
+            data = data | (word << count)
+            at += (63 - count) >> 3
+            count = count | 56
+        }
+        let entry = entries[data & CODE_MASK]
+        let code_len = entry & 15
+        let sym = entry >> 4
+        if sym < 16 {
+            if entry == 0 {
+                break
+            }
+            lengths[cur] = int.truncate(sym)
+            cur += 1
+            data = data >> code_len
+            count -= code_len
+            continue
+        }
+        let more = data >> code_len
+        let (rep, extra, value) = if sym == 16 {
+            if cur == 0 {
+                break
+            }
+            ((more & 3) + 3, 2u64, lengths[cur - 1])
+        } else if sym == 17 {
+            ((more & 7) + 3, 3u64, 0u8)
+        } else {
+            ((more & 127) + 11, 7u64, 0u8)
+        }
+        if cur + rep > total {
+            break
+        }
+        list.fill_slice(mut lengths, cur, rep, value)
+        cur += rep
+        data = more >> extra
+        count -= code_len + extra
+    }
+    let back = count / 8
+    count -= back * 8
+    b.at = at - back
+    b.count = count
+    b.data = data & ((1u64 << count) - 1)
+    cur
 }
 
 fn advance(
@@ -560,10 +548,9 @@ fn advance(
                         d.lengths[ORDER[cur]] = int.narrow(v)
                         cur += 1
                         if cur == nclen {
-                            if !build_codes(mut d.tables, d.lengths, CODE_TABLE, 0, 19) {
+                            if !build_table(mut d.fast[0], mut d.tables, d.lengths, 0, 19, Codes) {
                                 return Error(Corrupt(unit_offset(d.bits)))
                             }
-                            build_code_fast(mut d.fast[0], d.tables, CODE_TABLE)
                             d.phase = Lengths(nlit, ndist, 0)
                             commit(mut d.bits)
                         } else {
@@ -581,77 +568,12 @@ fn advance(
             let total = nlit + ndist
             let mut cur = at
             let in_end = list.len(input)
-            let mask = (1u64 << int.widen(d.tables[CODE_TABLE])) - 1
             if d.bits.used == 0 && d.bits.count <= 7 && d.bits.at + 8 <= in_end {
-                let mut b_at = d.bits.at
-                let mut b_data = d.bits.data
-                let mut b_count = d.bits.count
-                while cur < total {
-                    if b_count < 16 {
-                        if b_at + 8 > in_end {
-                            break
-                        }
-                        let word: u64 = list.word_le(input, b_at)
-                        b_data = b_data | (word << b_count)
-                        b_at += (63 - b_count) >> 3
-                        b_count = b_count | 56
-                    }
-                    let entry = d.fast[0].entries[b_data & mask]
-                    if entry == 0 {
-                        break
-                    }
-                    let code_len = entry & 15
-                    let sym = entry >> 4
-                    if sym < 16 {
-                        d.lengths[cur] = int.narrow(sym)
-                        cur += 1
-                        b_data = b_data >> code_len
-                        b_count -= code_len
-                    } else if sym == 16 {
-                        if cur == 0 {
-                            break
-                        }
-                        let rep = ((b_data >> code_len) & 3) + 3
-                        if cur + rep > total {
-                            break
-                        }
-                        let prev = d.lengths[cur - 1]
-                        list.fill_slice(mut d.lengths, cur, rep, prev)
-                        cur += rep
-                        b_data = b_data >> (code_len + 2)
-                        b_count -= code_len + 2
-                    } else if sym == 17 {
-                        let rep = ((b_data >> code_len) & 7) + 3
-                        if cur + rep > total {
-                            break
-                        }
-                        list.fill_slice(mut d.lengths, cur, rep, 0u8)
-                        cur += rep
-                        b_data = b_data >> (code_len + 3)
-                        b_count -= code_len + 3
-                    } else {
-                        let rep = ((b_data >> code_len) & 127) + 11
-                        if cur + rep > total {
-                            break
-                        }
-                        list.fill_slice(mut d.lengths, cur, rep, 0u8)
-                        cur += rep
-                        b_data = b_data >> (code_len + 7)
-                        b_count -= code_len + 7
-                    }
-                }
-                let back = b_count / 8
-                b_count -= back * 8
-                d.bits.at = b_at - back
-                d.bits.count = b_count
-                d.bits.data = b_data & ((1u64 << b_count) - 1)
+                cur = read_lengths(mut d.lengths, d.fast[0].entries, input, mut d.bits, cur, total)
                 if cur == total {
-                    if d.lengths[256] == 0
-                        || !build_codes(mut d.tables, d.lengths, LITERAL_TABLE, 0, nlit)
-                        || !build_codes(mut d.tables, d.lengths, DISTANCE_TABLE, nlit, ndist) {
+                    if !build_block_tables(mut d, nlit, ndist) {
                         return Error(Corrupt(unit_offset(d.bits)))
                     }
-                    build_block_tables(mut d)
                     d.phase = Dynamic()
                     return Ok(None())
                 }
@@ -679,12 +601,9 @@ fn advance(
                 d.lengths[i] = value
             }
             if end == total {
-                if d.lengths[256] == 0
-                    || !build_codes(mut d.tables, d.lengths, LITERAL_TABLE, 0, nlit)
-                    || !build_codes(mut d.tables, d.lengths, DISTANCE_TABLE, nlit, ndist) {
+                if !build_block_tables(mut d, nlit, ndist) {
                     return Error(Corrupt(unit_offset(d.bits)))
                 }
-                build_block_tables(mut d)
                 d.phase = Dynamic()
             } else {
                 d.phase = Lengths(nlit, ndist, end)

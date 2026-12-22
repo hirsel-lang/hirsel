@@ -12,6 +12,11 @@ const DIST_MASK: u64 = 255
 
 const DIST_FAST_OFF: u64 = 1024
 
+// The code-length alphabet, in entries the literals overwrite.
+const CODE_ROOT: u64 = 7
+
+const CODE_MASK: u64 = 127
+
 type Fast: send {
     entries: Inline[u64, 1536]
 }
@@ -148,19 +153,21 @@ fn reverse_bits(code: u64, len: u64) -> u64 noalloc {
     }
 }
 
-fn fast_entry(sym: u64, code_bits: u64, is_lit: bool) -> u64 noalloc {
-    if is_lit {
-        if sym < 256 {
+fn fast_entry(sym: u64, code_bits: u64, alphabet: Alphabet) -> u64 noalloc {
+    match alphabet {
+        Codes => (sym << 4) | code_bits,
+        Literals => if sym < 256 {
             (sym << 8) | code_bits
         } else if sym > 256 && sym <= 285 {
             LEN_PACKED[sym - 257] + code_bits * 257
         } else {
             AN_OTHER
-        }
-    } else if sym < 30 {
-        DIST_PACKED[sym] + code_bits * 257
-    } else {
-        AN_OTHER
+        },
+        Distances => if sym < 30 {
+            DIST_PACKED[sym] + code_bits * 257
+        } else {
+            AN_OTHER
+        },
     }
 }
 
@@ -180,12 +187,6 @@ fn place_length(mut fast: Fast, code: u64, code_bits: u64, sym: u64, root_bits: 
     }
 }
 
-fn fill_entries(mut fast: Fast, at: u64, count: u64, entry: u64) noalloc {
-    for i in at .. at + count {
-        fast.entries[i] = entry
-    }
-}
-
 // The next code of a length after this one, both with their first bit lowest. `ones` is the
 // length's last code. A longer code starts where the shorter ones ended.
 fn next_reversed(code: u64, ones: u64) -> u64 noalloc {
@@ -194,77 +195,166 @@ fn next_reversed(code: u64, ones: u64) -> u64 noalloc {
     (code & int.wrapping_sub(bit, 1)) | bit
 }
 
-// Builds the lookup table of the code-length alphabet, as wide as its longest code, inside
-// fast[0..128], which is unused until literal/distance tables are built.
-fn build_code_fast(mut fast: Fast, tables: List[u16], root: u64) noalloc {
-    let max: u64 = int.widen(tables[root])
-    let size = 1u64 << max
-    if max <= 1 {
-        fill_entries(mut fast, 0, size, 0)
+type Alphabet: key = Codes | Literals | Distances
+
+fn put_symbols(mut tables: List[u16], slot: u64, at: u64, found: u64) -> u64 noalloc {
+    let mut active = found
+    let mut next = slot
+    while active != 0 {
+        tables[next] = int.truncate(int.wrapping_add(at, int.widen(int.trailing_zeros(active))))
+        next = int.wrapping_add(next, 1)
+        active &= int.wrapping_sub(active, 1)
     }
-    let mut code: u64 = 0
-    let mut sym_idx = root + 16
-    for len in 1 .. (max + 1) {
-        let count: u64 = int.widen(tables[root + len])
-        let step = 1u64 << len
-        for _ in 0 .. count {
-            let sym: u64 = int.widen(tables[sym_idx])
-            sym_idx += 1
-            let entry = (sym << 4) | len
-            let mut idx = code
-            while idx < size {
-                fast.entries[idx] = entry
-                idx += step
-            }
-            code = next_reversed(code, step - 1)
-        }
-    }
+    next
 }
 
-fn build_fast_table(
+// Puts literals of one length in both tables. Returns the next slot and reversed code.
+fn put_literals(
     mut fast: Fast,
-    tables: List[u16],
-    root: u64,
-    fast_off: u64,
-    most_bits: u64,
-    is_lit: bool,
-) noalloc {
-    let max: u64 = int.widen(tables[root])
-    let root_bits = order.min(max, most_bits)
-    let primary_size = 1u64 << root_bits
-    if max <= 1 {
-        fill_entries(mut fast, fast_off, primary_size, AN_OTHER)
+    mut tables: List[u16],
+    slot: u64,
+    at: u64,
+    found: u64,
+    code: u64,
+    len: u64,
+) -> (u64, u64) noalloc {
+    let ones = (1u64 << len) - 1
+    let mut active = found
+    let mut next = slot
+    let mut first = code
+    while active != 0 {
+        let sym = int.wrapping_add(at, int.widen(int.trailing_zeros(active)))
+        tables[next] = int.truncate(sym)
+        fast.entries[first & LIT_MASK] = (sym << 8) | len
+        first = next_reversed(first, ones)
+        next = int.wrapping_add(next, 1)
+        active &= int.wrapping_sub(active, 1)
     }
-    let mut code: u64 = 0
-    let mut sym_idx = root + 16
+    (next, first)
+}
+
+// Sorts the symbols of an alphabet by code length into its canonical table and builds its
+// lookup table. False when the lengths are no complete code and no lone code of one bit.
+fn build_table(
+    mut fast: Fast,
+    mut tables: List[u16],
+    lengths: Bytes,
+    start: u64,
+    n: u64,
+    alphabet: Alphabet,
+) -> bool noalloc {
+    let is_lit = alphabet == Literals
+    let (root, fast_off, most_bits) = match alphabet {
+        Codes => (CODE_TABLE, LIT_FAST_OFF, CODE_ROOT),
+        Literals => (LITERAL_TABLE, LIT_FAST_OFF, LIT_ROOT),
+        Distances => (DISTANCE_TABLE, DIST_FAST_OFF, DIST_ROOT),
+    }
+    // The coded symbols not placed yet, 64 a word.
+    let mut waiting: Inline[u64, 5] = [0; 5]
+    let none: Simd[u8, 32] = simd.splat(0)
+    let words = (n + 63) / 64
+    let mut any = 0u64
+    for w in 0 .. words {
+        let rest = n - w * 64
+        let within = if rest < 64 {
+            (1u64 << rest) - 1
+        } else {
+            0xffffffffffffffff
+        }
+        let at = start + w * 64
+        let low: Simd[u8, 32] = list.lanes(lengths, at)
+        let high: Simd[u8, 32] = list.lanes(lengths, at + 32)
+        let zeros = simd.bitmask(simd.eq(low, none)) | (simd.bitmask(simd.eq(high, none)) << 32)
+        waiting[w] = (zeros ^ 0xffffffffffffffff) & within
+        any |= waiting[w]
+    }
     // Lengths with extra bits, each with its reversed code from bit 16 and its bits from bit 32.
     let mut extended: Inline[u64, 20] = [0; 20]
     let mut n_extended: u64 = 0
-    // Extending a reversed code by one bit repeats the shorter entries in the upper half.
+    let mut left = 1u64
+    let mut slot = root + 16
+    let mut max = 0u64
+    // The next code of a length, and that code reversed. Extending a reversed code by one bit
+    // repeats the shorter entries in the upper half.
+    let mut code: u64 = 0
     let mut first: u64 = 0
     let mut span: u64 = 1
-    for len in 1 .. (root_bits + 1) {
-        if sym_idx != root + 16 {
-            inline.copy_within(mut fast.entries, fast_off, fast_off + span, span)
-        }
-        span *= 2
-        let count: u64 = int.widen(tables[root + len])
-        for _ in 0 .. count {
-            let sym: u64 = int.widen(tables[sym_idx])
-            sym_idx += 1
-            fast.entries[fast_off + first] = if is_lit && sym < 256 {
-                (sym << 8) | len
-            } else {
-                fast_entry(sym, len, is_lit)
+    let mut long_slot = slot
+    while any != 0 {
+        max += 1
+        let direct = max <= most_bits
+        if direct {
+            if slot != root + 16 {
+                inline.copy_within(mut fast.entries, fast_off, fast_off + span, span)
             }
-            if is_lit && sym >= 265 && sym <= 284 {
-                extended[n_extended] = sym | (first << 16) | (len << 32)
-                n_extended += 1
-            }
-            first = next_reversed(first, span - 1)
+            span *= 2
         }
-        code = (code + count) << 1
+        let wanted: Simd[u8, 32] = simd.splat(int.truncate(max))
+        let before = slot
+        any = 0
+        left *= 2
+        for w in 0 .. words {
+            let coded = waiting[w]
+            if coded != 0 {
+                let at = start + w * 64
+                let low: Simd[u8, 32] = list.lanes(lengths, at)
+                let high: Simd[u8, 32] = list.lanes(lengths, at + 32)
+                let equal = simd.bitmask(simd.eq(low, wanted))
+                    | (simd.bitmask(simd.eq(high, wanted)) << 32)
+                let found = equal & coded
+                waiting[w] = coded ^ found
+                any |= coded ^ found
+                if is_lit && direct && w < 4 {
+                    let (
+                        next,
+                        reversed,
+                    ) = put_literals(mut fast, mut tables, slot, w * 64, found, first, max)
+                    slot = next
+                    first = reversed
+                } else {
+                    let from = slot
+                    slot = put_symbols(mut tables, slot, w * 64, found)
+                    if direct {
+                        for i in from .. slot {
+                            let sym: u64 = int.widen(tables[i])
+                            // Too many codes of a length run past it, and are refused below.
+                            fast.entries[
+                                fast_off + (first & (span - 1))
+                            ] = fast_entry(sym, max, alphabet)
+                            if is_lit && sym >= 265 && sym <= 284 {
+                                extended[n_extended] = sym | (first << 16) | (max << 32)
+                                n_extended += 1
+                            }
+                            first = next_reversed(first, span - 1)
+                        }
+                    }
+                }
+            }
+        }
+        let count = slot - before
+        if count > left {
+            return false
+        }
+        left -= count
+        tables[root + max] = int.truncate(count)
+        if direct {
+            code = (code + count) << 1
+            long_slot = slot
+        }
     }
+    tables[root] = int.truncate(max)
+    if left != 0 {
+        if max > 1 {
+            return false
+        }
+        // No code or a lone one leaves one entry.
+        fast.entries[fast_off + max] = if alphabet == Codes {
+            0
+        } else {
+            AN_OTHER
+        }
+    }
+    let root_bits = order.min(max, most_bits)
     for i in 0 .. n_extended {
         let x = extended[i]
         place_length(mut fast, (x >> 16) & 0xffff, x >> 32, x & 0xffff, root_bits)
@@ -276,13 +366,14 @@ fn build_fast_table(
             inline.copy_within(mut fast.entries, fast_off, fast_off + span, span)
             span *= 2
         }
-        return
+        return true
     }
+    let mut sym_idx = long_slot
     let mut rem: Inline[u64, 16] = [0; 16]
     for l in root_bits + 1 .. (max + 1) {
         rem[l] = int.widen(tables[root + l])
     }
-    let mut next_sub = fast_off + primary_size
+    let mut next_sub = fast_off + span
     let mut len = root_bits + 1
     while len <= max && rem[len] == 0 {
         len += 1
@@ -311,7 +402,7 @@ fn build_fast_table(
             let sub_code = code & ((1u64 << sub_len) - 1)
             let sym: u64 = int.widen(tables[sym_idx])
             sym_idx += 1
-            let entry = fast_entry(sym, len, is_lit)
+            let entry = fast_entry(sym, len, alphabet)
             let step = 1u64 << sub_len
             let mut idx = reverse_bits(sub_code, sub_len)
             while idx < sub_size {
@@ -326,6 +417,7 @@ fn build_fast_table(
             }
         }
     }
+    true
 }
 
 fn fill_fixed_run(
@@ -344,7 +436,15 @@ fn fill_fixed_run(
             place_length(mut fast, reverse_bits(first_code + i, len), len, first_sym + i, LIT_ROOT)
             continue
         }
-        let entry = fast_entry(first_sym + i, len, is_lit)
+        let entry = fast_entry(
+            first_sym + i,
+            len,
+            if is_lit {
+                Literals
+            } else {
+                Distances
+            },
+        )
         let mut idx = reverse_bits(first_code + i, len)
         while idx < primary_size {
             fast.entries[fast_off + idx] = entry
