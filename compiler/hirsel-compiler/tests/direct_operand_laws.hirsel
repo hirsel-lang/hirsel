@@ -273,3 +273,148 @@ fn x86_values_survive_the_calls_that_destroy_their_registers() {
     // The rare calls do not take the loop's values out of their registers.
     assert(kept > 0)
 }
+
+const SCALED_WORDS: u64 = 6
+
+// Byte `i` of the words at v0 is `i + 1`. An access of `size` bytes at `v0 + i * size + off`
+// reads one, or stores v3 there, where `i` is v1, or v1 with a constant or a register added.
+// `late` is read after it, and every word at the end.
+fn scaled_body(
+    size: u64,
+    index: u64,
+    base_first: bool,
+    off: u64,
+    store: bool,
+    late: String,
+) -> String {
+    let mut places = "addr a0 = v9 lane \(off) \(size) 0\n"
+    if size == 8 {
+        places = "addr a0 = v9 field \(off / 8)\n"
+    }
+    let mut code = ""
+    let mut n = 20u64
+    for k in 0u64 .. SCALED_WORDS {
+        places = "\(places)addr a\(1 + 2 * k) = v0 field \(k)\naddr a\(2 + 2 * k) = v0 field \(k)\n"
+        code = "\(code)  v\(n) = const \(ramp(8 * k, 8))\n  address a\(1 + 2 * k)\n  store a\(1 + 2 * k), v\(n)\n"
+        n += 1
+    }
+    let i = match index {
+        0 => "add v1, v4",
+        1 => "add v1, v5",
+        _ => "add v1, v2",
+    }
+    let sum = if base_first {
+        "v0, v8"
+    } else {
+        "v8, v0"
+    }
+    let access = if store {
+        "store a0, v3\n  v10 = const 0"
+    } else {
+        "v10 = read a0"
+    }
+    code = "\(code)  v4 = const 0\n  v5 = const 1\n  v6 = const \(size)\n  v7 = \(i)\n  v8 = mul v7, v6\n  v9 = add \(sum)\n  address a0\n  \(access)\n"
+    code = "\(code)  v11 = bitxor v10, \(late)\n  v12 = const 31\n"
+    let mut last = 11u64
+    for k in 0u64 .. SCALED_WORDS {
+        code = "\(code)  address a\(2 + 2 * k)\n  v\(n) = read a\(2 + 2 * k)\n  v\(n + 1) = mul v\(last), v12\n  v\(n + 2) = add v\(n + 1), v\(n)\n"
+        last = n + 2
+        n += 3
+    }
+    "graph v1\nvalues \(n)\n\(places)b0(v0, v1, v2, v3):\n\(code)  return v\(last)\n"
+}
+
+// `size` little-endian bytes from `at`, each one more than its place.
+fn ramp(at: u64, size: u64) -> u64 {
+    let mut word = 0u64
+    for b in 0u64 .. size {
+        word = word | (at + b + 1) << (8 * b)
+    }
+    word
+}
+
+@test
+fn an_index_scaled_by_its_access_reaches_the_same_bytes() {
+    let value = 0xF0E0D0C0B0A09080u64
+    for size in [2u64, 4u64, 8u64] {
+        for (index, more) in [(0u64, 0u64), (1u64, 1u64), (2u64, 2u64)] {
+            for base_first in [true, false] {
+                for off in [0u64, 8u64] {
+                    for store in [true, false] {
+                        for late in ["v4", "v7", "v8", "v9"] {
+                            let text = scaled_body(size, index, base_first, off, store, late)
+                            let b = load(text)
+                            let plans = x86_selections(b)
+                            let (take plan, info) = result.unwrap(direct_aarch64.selection(b))
+                            assert(direct_check.arm_plan(b, plan) == Ok(()))
+                            let m = result
+                                .unwrap(direct_aarch64.encode_native(
+                                b,
+                                info,
+                                take plan,
+                                0,
+                                member.Aarch64Linux,
+                            ))
+                            // One instruction, not a sum and an access of it.
+                            if off == 0 && late == "v4" {
+                                assert(arm_words(m, 0x3F20FC00, 0x38207800) == 1)
+                            }
+                            let l = clean([take m])
+                            if index == 0 && !store && late == "v4" {
+                                for o in plans[1].blocks[plans[1].body[0]].ops {
+                                    if let machine.ShiftImm(..) = o {
+                                        fail("\(size) bytes are not indexed on x86-64")
+                                    }
+                                }
+                            }
+                            for (
+                                at,
+                                arm,
+                            ) in [(X86_RBP - 4096, false), (STACK_TOP - 32768 - 64, true)] {
+                                for v1 in [0u64, 2u64] {
+                                    let i = v1 + more
+                                    let from = i * size + off
+                                    let mut words: List[u64] = []
+                                    for k in 0u64 .. SCALED_WORDS {
+                                        list.push(mut words, ramp(8 * k, 8))
+                                    }
+                                    let mut got = 0u64
+                                    if store {
+                                        let shift = from % 8 * 8
+                                        let mask = (int.U64_MAX >> (64 - 8 * size)) << shift
+                                        let k = from / 8
+                                        words[k] = words[k] & ~mask | (value << shift) & mask
+                                    } else {
+                                        got = ramp(from, size)
+                                    }
+                                    let mut want = got
+                                        ^ match late {
+                                            "v7" => i,
+                                            "v8" => i * size,
+                                            "v9" => at + i * size,
+                                            _ => 0,
+                                        }
+                                    for w in words {
+                                        want = int.wrapping_add(int.wrapping_mul(want, 31), w)
+                                    }
+                                    let args: List[u64] = [at, v1, 2, value]
+                                    if arm {
+                                        if arm_pair(l, args) != (want, 0) {
+                                            fail("\(text) went wrong at \(v1) on Arm64")
+                                        }
+                                        continue
+                                    }
+                                    for p in plans {
+                                        if x86_run(p, args) != (want, 0) {
+                                            fail("\(text) went wrong at \(v1)")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
