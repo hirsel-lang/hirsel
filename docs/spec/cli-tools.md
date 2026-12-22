@@ -735,9 +735,6 @@ to read the JSON envelope on stdout as usual.
   evidence. If a phase append fails, the compiler warns on stderr and the request
   fails instead of writing the envelope.
 
-Setting the variable runs the request in the invoking process rather than the
-[resident compiler](cli.md#resident-compiler).
-
 ### Test debugging
 
 Direct rejects `--debug` and `--debug-report-bytes` with

@@ -1239,8 +1239,6 @@ writes a derived lock that differs, as in update mode.
 An offline request makes zero network connections and zero DNS queries. This includes HTTP
 remote cache reads, offers and background uploads; a `file://` remote cache makes no
 connection and stays in use ([CLI, portable compilation cache](cli.md#portable-compilation-cache)).
-The guarantee holds for one-shot builds and for work performed on the request's behalf by a
-resident compiler, including while that compiler serves ordinary requests.
 
 **`--frozen`.** Packages resolve exactly as under `--locked --offline`. The request may still use
 the configured Depot and worker pool ([CLI, default offload](cli.md#default-offload)), because

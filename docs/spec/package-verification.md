@@ -1011,8 +1011,7 @@ unchanged gaining `Exec` or `Net` through a callee without the revision diff nam
 
 **L42. `--frozen` makes no connection.** After L17's `hirsel fetch`, with `[cache.remote]`
 configured to `https://cache.invalid`, `hirsel build app --frozen` runs in a new user and
-network namespace under a `connect` and DNS counter, once as a one-shot command and once
-through a resident `hirsel serve` that has also served an ordinary request. Each makes zero
+network namespace under a `connect` and DNS counter. It makes zero
 `connect` calls and zero DNS queries and passes. The same build without `--frozen` makes at
 least one `connect` attempt to the cache, so the counter is shown to see one. The law catches a
-remote cache, an upload or a resident compiler that ignores the request's transport permission.
+remote cache or an upload that ignores the request's transport permission.

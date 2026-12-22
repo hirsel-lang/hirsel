@@ -804,9 +804,7 @@ are intact, and never that they were checked. A caller with narrower authority, 
 deployment service that only schedules deploys for others, never forwards a raw R. It either
 selects a publication the host has recorded, by its R, or submits source, which the host
 publishes itself with the normal checker, using the host's own compiler caches and package
-images and the bounds below. Its caches may be a resident compiler's memory
-([cli](cli.md#resident-compiler)); a publication is the same R whether a resident or a
-one-shot compiler produced it. The operator approves the grant bindings for each deploy.
+images and the bounds below. A publication is the same R whichever cache answered. The operator approves the grant bindings for each deploy.
 A recipe that grants `Foreign=D` is deployed only when the request passes `--grant Foreign=D`
 itself, and the deploy's output shows, before any child runs,
 the interface, target, selected archive digest and recipe of each such grant
@@ -1705,9 +1703,9 @@ another user can read:
 
 **Per-store supervisor lock.** `dev.lock` excludes only this package's loops, and another
 package's dev can name the same store with `--store`. Dev records its PID in
-`hirsel-dev/<st_dev>-<st_ino>.lock` and locks that file in the runtime root selected
-as for [the resident compiler](cli.md#resident-compiler), with `/tmp/hirsel-dev-<uid>/`
-as its last fallback. Dev also locks a private descriptor of the store directory for its
+`hirsel-dev/<st_dev>-<st_ino>.lock` and locks that file under an absolute `XDG_RUNTIME_DIR`,
+else the host's private per-user runtime directory (`/run/user/<uid>` on Linux, the system's
+per-user temporary directory on macOS), else in `/tmp/hirsel-dev-<uid>/`. Dev also locks a private descriptor of the store directory for its
 whole life so a second dev on the same store refuses even with a different runtime root.
 Other writers are fenced by the store's own `LOCK` and by the install's predecessor check
 (rule 6).
@@ -1967,7 +1965,6 @@ location without source text or paths. An install refusal reports its typed reas
 | `--sdk DIR`<!-- doc-ref: planned --> is not absent, empty or owned | `<dir> is not an SDK directory hirsel generated; it holds <first unknown entry>` |
 | the exchange is unsupported | `<dir>: directory exchange is not supported on this filesystem` |
 | `SERVER` has no server entry | the build's refusal |
-| run inside the resident compiler | `dev must run in the terminal process` |
 | an option dev does not take | `unsupported dev option` |
 
 **Laws** (the dev/add design's slices S1-S5; cases in the package-directory harness of
@@ -1988,7 +1985,7 @@ location without source text or paths. An install refusal reports its typed reas
   `InstallPredecessor`; a lost install reply after the cut probes NEW current and before it
   probes OLD current, judged by a separate plain reopen afterwards;
 - watches see a rename-over, see a new file once a manifest names it, and an A, B, A edit during
-  a build serves B's receipt and then a further cycle serves A; a warm resident build equals a
+  a build serves B's receipt and then a further cycle serves A; a warm build equals a
   fresh one-shot build of the same capture;
 - an SDK reader following the reader contract never pairs two generations; after a refused
   migration `manifest.json` names OLD; publication never deletes user files (release gate);
@@ -3014,8 +3011,8 @@ nothing:
    package store and the pass cache at `STATE/test-results` (passed as the run's cache
    root, never the user's default cache), the toolchain's memory limit and no test filter, so it runs
    every test of the package (PROG-4). Its `--json` report goes to a file in the scratch
-   and is read whole, never cut at a size. Tests run in the `hirsel test` client, never in the
-   compiler ([Resident compiler](cli.md#resident-compiler)).
+   and is read whole, never cut at a size. Each test runs in its own process, never in the
+   compiler.
 3. **Pass storage.** The gate uses `STATE/test-results` under the launcher's account
    for [PROG-4](programs.md#prog-4-tests) passes. No test writes to it: a test's directory
    grant resolves inside its own working directory (step 1).
@@ -3026,8 +3023,7 @@ nothing:
      passes while a test runs. The launcher stops the test child and answers
      `AdmissionFailed(Red(rows))`, and the host fails D `Red` (class 13). The detail names
      each such test and its outcome.
-   - **Lost**: the resident compiler's session is lost while the gate runs (cli.md: a
-     `test` request "reports the lost answer"). This is never green and never a durable
+   - **Lost**: the test child ends without its whole report. This is never green and never a durable
      `Red`: the launcher answers `AdmissionFailed(GateLost(detail))`, the host sends
      `Release(A)` and answers the owner `Busy`, as for a lost launcher session, and the
      owner's retried Begin of the same D admits it again.

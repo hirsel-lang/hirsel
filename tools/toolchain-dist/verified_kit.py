@@ -190,8 +190,7 @@ def verify(source, sha, kit, figments, figments_sha, scratch, cache):
                       digest=sha256_file(compiler))
     env = dict(PATH=os.environ.get('PATH', os.defpath), HOME=str(Path.home()),
                TMPDIR=tempfile.gettempdir(), XDG_CONFIG_HOME=str(scratch / 'config'),
-               HIRSEL_CACHE_DIR=str(cache), HIRSEL_JOBS='1', HIRSEL_MEMORY_LIMIT='4G',
-               HIRSEL_NO_RESIDENT='1')
+               HIRSEL_CACHE_DIR=str(cache), HIRSEL_JOBS='1', HIRSEL_MEMORY_LIMIT='4G')
     if 'XDG_RUNTIME_DIR' in os.environ:
         env['XDG_RUNTIME_DIR'] = os.environ['XDG_RUNTIME_DIR']
     banner = command(compiler, '--version', cwd=scratch, env=env, capture=True)

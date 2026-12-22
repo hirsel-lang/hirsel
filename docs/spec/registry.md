@@ -1191,7 +1191,7 @@ Phase 0 pooled HTTP/1.1 agent with [`host.registry.fetch_workers`](../launch-set
 streaming root hash and sharded `xx/<62hex>` store. Verify root, identity and canonical C
 before installing. Walk actual selected children. An unlogged exact child's bytes can be
 served by its registry carrier without conferring release history on it. Offline uses the
-existing request-scoped transport permission, including resident requests. Reuse immutable
+existing request-scoped transport permission. Reuse immutable
 tiles, authenticated replay prefixes, unchanged frames and undamaged local entries. The G3
 target is a cold 30-package fetch in ≤1.0 s and ≤2.2 MB transferred. G4 is a one-package
 update in ≤300 ms and ≤100 KB. Both use 50 ms RTT and 50 Mbit/s, with verification enabled.

@@ -359,7 +359,7 @@ package meaning.
 Additional CLI commands cover package workflows (`add`, `update`, `audit`, `lock`, `fetch`,
 `pack`, `publish`, `--locked`, `--offline`, `--frozen`; [Packages](spec/packages.md)), inspection and
 profiling (`inspect`, `prof`, `explain primer`; [Profiling](spec/profiling.md)), resident builds
-(`serve`, `HIRSEL_NO_RESIDENT`), SDK generation and RPC calls (`sdk ts`, `sdk json`, `sdk hirsel`,
+(`serve`), SDK generation and RPC calls (`sdk ts`, `sdk json`, `sdk hirsel`,
 `sdk swift`, `sdk swift-remote`, `sdk rust-remote`, `sdk ts-protocol`, `sdk rust-protocol`,
 `call`), Store inspection, verification, backup and restore ([Place Store](place-store.md#backup-restore-and-operator-commands)),
 and platform hosting (`up`, `launcher`, `deploy`, `op decide`, `manifest show`;

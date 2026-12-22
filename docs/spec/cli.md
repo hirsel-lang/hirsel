@@ -224,8 +224,8 @@ trusted roots and server name verification.
 
 The [inline toolchain floor](inline-toolchain-floor) names the first compiler that accepts a project pin. A pinned compiler below this release exits 2 with `UnsupportedInlineToolchain`, naming the requested tag and the minimum before opening a catalog.
 
-The public launcher at `$HIRSEL_HOME/bin/hirsel` selects a physical compiler
-before contacting a resident. The managed home defaults to `~/.hirsel`.
+The public launcher at `$HIRSEL_HOME/bin/hirsel` selects a physical compiler.
+The managed home defaults to `~/.hirsel`.
 Invoking a physical compiler directly runs that compiler. The launcher passes
 compiler and guest arguments to exec with their original boundaries and
 preserves the working directory, standard streams, signals and exit status.
@@ -1270,7 +1270,7 @@ objects they require. A missing or invalid record is a miss.
 `hirsel build --report-phases` reports how long a Direct build spent in each phase, in
 monotonic nanoseconds and in this order: `parse`, `check`, `lower`, `codegen` (Direct
 selection and encoding together, which parallel workers interleave) and `link`. A phase
-the build could not measure is left out: the build's clock is unbound, or a resident
+the build could not measure is left out: the build's clock is unbound, or the
 build interleaved lowering with codegen.
 
 The same flag reports the work inside those phases, in monotonic nanoseconds: `probe`
@@ -1750,52 +1750,30 @@ so it reuses whatever an earlier attempt published.
 
 ## Resident compiler
 
-`hirsel serve` keeps one compiler process per user and toolchain. That
-process answers `check`, `build`, `run` and `test` requests from every directory and
-store, and keeps in memory the state those requests derive from unchanged
-inputs, shared between working copies of the same sources. A toolchain is
-named by the linker identity and physical path of its compiler executable.
-Separate installations of the same compiler build have independent servers. The process listens on `<toolchain>.sock`
-in a directory private to the user and holds `<toolchain>.lock` there while
-it runs. It uses `hirsel/` under an absolute `XDG_RUNTIME_DIR`, or under
-the host's private per-user runtime directory when available. Linux uses
-`/run/user/<uid>` and macOS uses the system's per-user temporary directory.
-If neither root is available, it uses `/tmp/hirsel-<uid>`.
+Every `check`, `build`, `run` and `test` compiles in the process you start. No command
+contacts, starts or waits for another compiler, and no environment variable makes one do so.
+Work is shared between commands through the caches on disk.
 
-`hirsel check`, `hirsel build`, `hirsel run` and `hirsel test` send their
-request to their toolchain's resident compiler by default, starting one when
-none runs. `--workspace` runs its members in its own workspace session,
-`test --remote` dispatches to a remote runner without local compilation,
-`build --remote` runs in the client process with the client's builder token, and
-structured `run --json` runs in the client process for its guest descriptors;
-`test --fixture` routes through the resident as an ordinary `test` session.
-Routing `check` through the resident does not change the received-image rule:
-`check` reads no received package images. A resident compiler runs the request
-on the same path a one-shot compiler takes, with the client's arguments,
-working directory, environment, umask and standard streams, and then restores
-its own. Its output is byte-identical to a one-shot build. A `run` request's
-program runs in the client process, under the client's terminal and signals.
+A resident compiler is an explicit session. `hirsel serve` answers one session on standard
+input and output and exits 0 when its input ends. The input is the line `session v1`, then
+requests. Each request is the line `request MODE BYTES [ARGUMENT...]` followed by exactly
+that many payload bytes, at most 134217728. Each answer is the line `response STATUS META BODY`,
+naming the two byte counts, then that many bytes of JSON metadata and of result. Requests
+are answered in order. A definition whose inputs did not change since an earlier request of
+the same session is not checked again, and the metadata counts the definitions `checked` and
+`reused`. A request that is refused answers with its status and the session continues. Input that
+does not start with `session v1`, a malformed request line or a truncated payload ends
+the session with status 64. State ends with the session, so two sessions share nothing.
 
-After an accepted upload, `test --remote` uses the Runner's
-`Hirsel-Custody-Remaining-Ms` response header to bound polling and artifact
-downloads. A peer that omits the header gets the historical 30-minute client
-wait. An invalid header fails the protocol and triggers best-effort authenticated
-cancellation.
+`hirsel serve` takes no package. It refuses an unknown, repeated or out-of-range
+[resident setting](../launch-settings.md#host-compiler-resident-idle-exit) with status 2 before it reads a request. It
+listens on no socket and owns no other process, so it has no server to stop: `--stop` is
+an unknown option and exits 2.
 
-Set `HIRSEL_NO_RESIDENT=1` to compile in-process without contacting or
-starting a resident compiler, or `HIRSEL_NO_RESIDENT=0` to require the
-resident compiler (starting one if needed) even in detected automation or
-sandbox environments; any other value fails the request with status 2. When
-`HIRSEL_NO_RESIDENT` is unset, CI environments (`CI`) and ephemeral sandboxes without a
-private per-user runtime root do not auto-start a daemon.
-
-A `test` request is a session on its connection. The compiler checks and plans the
-request under [PROG-4](programs.md#prog-4-tests), reads recorded passes, and hands
-the client the launches to execute. The client runs those tests under its environment
-and execution deadlines. It returns their output and observations.
-The compiler publishes complete passes under the execution lock, reports rows in request order and folds the observations when the session
-ends. A one-shot `test` uses the same planner and runner. Closing the connection drops
-the session.
+A host that wants a compiler to outlive one client owns it. The
+[pack host](../../tools/pack-host/README.md) listens on a socket private to the user, gives each
+connection its own `hirsel serve` child, applies the idle limit and answers
+`pack-host serve --stop`. It lets running sessions finish before it exits.
 
 Add `--watch` to a local `check` or `test` to run it once and then repeat
 it when a source or manifest it reads changes. File discovery follows the
@@ -1805,23 +1783,11 @@ outstanding request. Checks and tests reuse their usual caches. With
 `--json`, each completed request writes its own envelope. Ctrl-C ends the
 watch session with status 130.
 
-If the connection ends before the compiler answers, or if the server restarts
-in place or exits because its executable was replaced on disk, a retryable
-routed request (`check`, `build`, or `run` without `--code-store` or
-`--grant Foreign=...`) reconnects to the resident compiler, starting one if
-needed, and retries compilation once without falling back to one-shot. A `test`
-request or a request that can publish to a durable code store reports the lost answer. The client starts a `run` program after
-receiving the complete launch answer.
-
-A resident compiler checks the startup environment and refuses a request
-whose startup environment digest differs from its own, a request from
-another toolchain, and on Linux a request from under another memory limit
-than its own: the nearest enclosing cgroup with a finite `memory.max`. A
-server stays charged to the cgroup it started in after its client exits, so a
-client capped elsewhere compiles under its own limit. The client then compiles
-in its own process, and the server keeps serving. A server re-reads its executable's identity for each
-request, refuses the request and exits once the file holds another
-toolchain or is gone.
+After an accepted upload, `test --remote` uses the Runner's
+`Hirsel-Custody-Remaining-Ms` response header to bound polling and artifact
+downloads. A peer that omits the header gets the historical 30-minute client
+wait. An invalid header fails the protocol and triggers best-effort authenticated
+cancellation.
 
 The compiler reads two settings from its environment before any command runs:
 
@@ -1851,58 +1817,6 @@ tool's exit status or signal and its standard error.
 If the compiler reaches its own limit during `test --workspace`, it exits 71
 and prints the workspace member and phase in progress to standard error, if
 known. It does not emit a completed JSON test verdict.
-
-A request that panics fails alone: its client is answered with status 101,
-and the server drops every remembered derivation, since the request may
-have left one half made, and serves the next request. After each request,
-the server releases the derivations its working set last used before its
-previous request. Its memory budget derives from the memory limit
-(`HIRSEL_MEMORY_LIMIT`, or the lower limit the server inherited): before and
-after each request it evicts least recently used working sets until its
-resident memory fits [`host.compiler.resident.budget`](../launch-settings.md#host-compiler-resident-budget),
-sparing the working set being served or just served. During a request,
-[`host.compiler.resident.pressure`](../launch-settings.md#host-compiler-resident-pressure)
-triggers eviction of the other sets, and past it a request's link is not
-retained for incremental linking. Both thresholds bind at server startup
-and must fit the inherited limit. An exact memo entry shared by several sets
-stays cached while any retained set owns it. After a request, the server
-drops least recently used links until the saved object and image bytes fit
-[`host.compiler.resident.remembered_links`](../launch-settings.md#host-compiler-resident-remembered-links);
-a link larger than that allowance is never saved.
-An evicted link rebuilds from its inputs. The server returns free allocator
-pages after [`host.compiler.resident.collect_after`](../launch-settings.md#host-compiler-resident-collect-after)
-without a request. It exits after [`host.compiler.resident.idle_exit`](../launch-settings.md#host-compiler-resident-idle-exit)
-without a request once all launched clients disconnect. `hirsel serve --stop`
-stops the toolchain's server.
-
-The server serves one request at a time and queues concurrent clients in
-arrival order until the running request ends; queued clients are not refused
-for waiting and do not fall back silently to one-shot. Clients that disconnect
-while waiting are dropped from the queue. `hirsel serve --stop` is answered at
-once and stops the server once the running request ends.
-
-A one-shot compile is bounded by wall time, as [time limits](#time-limits)
-describes. Neither a one-shot nor a resident compile has a CPU-time limit by
-default. A client may set
-`HIRSEL_RESIDENT_CPU_SECONDS` to a positive whole number of seconds to bound
-one request's process CPU time, every thread's (any other value fails the
-request with status 2). Time a request spends waiting, on its client, a test
-launch or a linker, does not count. A request that passes its explicit budget
-before it is answered is stopped: its client reports the budget on its standard
-error and exits with status 71, the memory limit's status, and is not retried.
-The server also drops a newly accepted connection that sends no request within
-one second, drops a `test` session if its client disconnects, and recycles in
-place if a non-test client disconnects before its request is answered. When
-recycling in place, the server notifies queued clients to reconnect and
-executes its own compiler again in the same process, keeping its socket, its
-lock and its launched clients and dropping every remembered derivation, as
-after a panic. Clients waiting to reconnect or be accepted are served by the
-restarted server.
-
-A resident compiler takes each request's transport permission from that request
-([packages §8](packages.md#8-hirsellock)). While it serves an `--offline` or `--frozen` request it makes no
-connection and no name lookup on that request's behalf, even while it serves an ordinary
-request at the same time; there is no process-wide offline switch.
 
 ## Time limits
 

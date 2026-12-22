@@ -117,7 +117,7 @@ follows on its own line with the role and location.
 Set `HIRSEL_DIAGNOSTIC_PATHS=absolute` to print absolute paths for disk-backed
 sites, for example when a GitHub Actions problem matcher reads output from a
 step that runs in a subdirectory. Relative inputs are resolved from the
-request's working directory, not the resident compiler's startup directory.
+request's working directory.
 Leave the variable unset for the default spelling. Other values are refused.
 JSON, module-only sites, and other sites without a disk file are unchanged.
 
