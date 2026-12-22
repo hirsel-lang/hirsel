@@ -1,25 +1,5 @@
 // Native SDK dispatch shares the Describe decoder, generator and publisher with sdk-dist.
 
-fn sdk_check_browser_absent(
-    d: Dir,
-    out_raw: String,
-    file_name: String,
-) -> Result[(), String] waits {
-    let Some(rel) = sdk_plan.norm_rel(clone(out_raw)) else {
-        return Error("\(out_raw): output path escapes Dir=.")
-    }
-    let check_path = if string.is_empty(rel) {
-        clone(file_name)
-    } else {
-        "\(rel)/\(file_name)"
-    }
-    match host.stat(d, clone(check_path)) {
-        Ok(_) => Error("\(out_raw)/\(file_name): use a fresh output tree for --browser-only"),
-        Error(NotFound) => Ok(()),
-        Error(_) => Error("\(out_raw)/\(file_name): cannot inspect output directory"),
-    }
-}
-
 pub fn output_path(d: Dir, path: String) -> Result[String, String] waits {
     let rel = self_host.workspace_relative(d, path)?
     let Some(clean) = sdk_plan.norm_rel(rel) else {
@@ -29,6 +9,73 @@ pub fn output_path(d: Dir, path: String) -> Result[String, String] waits {
         return Error("\(path): invalid SDK output path")
     }
     Ok(clone(clean))
+}
+
+/// `path` without its `.` and inner `..` parts, still absolute or from the working directory.
+pub fn plain_path(path: String) -> String {
+    let rooted = string.starts_with(path, "/")
+    let mut parts: List[String] = []
+    let mut depth = 0u64
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(path, at, "/") {
+        at = next
+        if part == ".." {
+            if depth > 0 {
+                let _ = list.pop(mut parts)
+                depth -= 1
+            } else if !rooted {
+                list.push(mut parts, "..")
+            }
+        } else if !string.is_empty(part) && part != "." {
+            list.push(mut parts, clone(part))
+            depth += 1
+        }
+    }
+    let mut out = if rooted {
+        "/"
+    } else {
+        ""
+    }
+    for i in 0u64 .. list.len(parts) {
+        if i > 0 {
+            string.push(mut out, "/")
+        }
+        string.push(mut out, parts[i])
+    }
+    take out
+}
+
+/// The path of `path` beneath `d`, or none for a path outside it.
+pub fn beneath(d: Dir, path: String) -> Option[String] waits {
+    match self_host.workspace_relative(d, path) {
+        Ok(rel) if !string.starts_with(rel, "..") => Some(clone(rel)),
+        _ => None,
+    }
+}
+
+/// Publishes `files` as the directory `path`, which may lie outside `d`. A tree outside is
+/// written file by file, so an interrupted run leaves a part of it that the next completes.
+pub fn publish_tree(d: Dir, path: String, files: List[(String, Bytes)]) -> Result[(), String] waits {
+    let full = plain_path(path)
+    if let Some(rel) = beneath(d, full) {
+        sdk_describe.publish(d, output_path(d, rel)?, files) ?=> |why| "\(path): \(why)"
+        return Ok(())
+    }
+    let mut held: List[bool] = []
+    match prepared_run.readonly_dir(full) {
+        Ok((old, _, _)) => {
+            held = sdk_describe.present(old, files) ?=> |why| "\(path): \(why)"
+        },
+        Error(NotFound) => list.fill(mut held, list.len(files), false),
+        Error(_) => return Error("\(path): invalid SDK destination"),
+    }
+    for i in 0u64 .. list.len(files) {
+        if !held[i] {
+            let name = "\(full)/\(files[i].0)"
+            prepared_run.write_staged(d, name, files[i].1, 420) ?=> |_| "cannot write \(name)"
+        }
+    }
+    Ok(())
 }
 
 // Protocol files own their output directory, which is published whole or
@@ -242,15 +289,34 @@ pub fn serve(
         Ok(TsProtocol(out_dir: out_dir, browser_only: browser_only)) => {
             publish_protocol(d, out_dir, sdk_protocol_data.ts_protocol_files(browser_only))
         },
-        Ok(ProgramBoundary(out_dir: out_opt, browser_only: check_browser, output: out)) => {
-            if check_browser {
-                if let Some(out_dir) = out_opt {
-                    if let Error(msg) = sdk_check_browser_absent(d, out_dir, "package.json") {
-                        return sdk_plan.err(msg)
-                    }
-                }
+        Ok(ComputeTs(plan: plan, package: package)) => {
+            let note = match driver.commit_lock(d, launcher, commands, request) {
+                Ok(take note) => take note,
+                Error(take out) => return take out,
             }
-            out
+            match compute_ts(d, t, launcher, plan, package) {
+                Ok(()) => render.Output(status: 0, out: "", err: take note),
+                Error(why) => sdk_plan.refused(why),
+            }
         },
+        Ok(ProgramBoundary(out)) => out,
     }
+}
+
+// Writes the bindings and the module they load, as `build` would write the module.
+fn compute_ts(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    plan: compiler_flags_core.ComputePlan,
+    package: Option[String],
+) -> Result[(), String] waits {
+    let wasm = compiler_flags_cli.compute_wasm(d, t, launcher, plan)?
+    let files = evaluator.mcp_schema.compute_files(
+        take wasm,
+        package,
+        sdk_protocol_data.ts_file_1(),
+        sdk_protocol_data.ts_file_0(),
+    )?
+    publish_tree(d, plan.output, files)
 }

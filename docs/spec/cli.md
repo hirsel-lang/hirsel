@@ -767,13 +767,16 @@ external compiler or linker. Under `--product compute`, it also encodes
 `--emit staticlib --target TRIPLE -o DIR` on `x86_64-unknown-linux-gnu` and
 `aarch64-unknown-linux-gnu`. A compute build accepts only `--target`,
 `--emit` (`wasm` for Wasm32, `staticlib` for native), `--product`, `-o`,
-`--entry` and `--package-store`; any other option, including `--release`,
-`--state` and `--json`, exits 2 with
-`OPTION is unavailable for compute`. Standalone `hirsel` builds stateless
-scalar call exports (immutable `u64` parameters and a `u64` result) only: a
-package that names a [state type](#compute-export-roles) is refused with
-`compute does not support stateful exports`, and both `sdk ts` and
-`sdk swift --product compute` refuse to generate Compute bindings.
+`--entry`, `--state`, `--package-store`, `--locked`, `--frozen` and
+`--offline`; any other option, including `--release` and `--json`, exits 2
+with `OPTION is unavailable for compute`. A Wasm32 module takes exports of
+every [role](#compute-export-roles) with any codec types. A native library
+takes stateless scalar call exports (immutable `u64` parameters and a `u64`
+result) only, and a package that names a state type is refused there with
+`compute does not support stateful exports`.
+`hirsel sdk ts` builds the same Wasm32 module and writes its
+[TypeScript bindings](sdk.md#freestanding-compute-bindings).
+`sdk swift --product compute` refuses to generate Compute bindings.
 
 ## Compute export roles
 
@@ -882,7 +885,7 @@ retained code holds the refused instruction, each the function through which the
 reached:
 
 ```text
-hirsel: local/app@1/main/tick: compute reaches unavailable runtime operation Host(MonoNs)
+hirsel: local/app@1/main/tick: compute reaches unavailable runtime operation host.mono_ns
   local/app@1/main/tick -> local/app@1/main/hot_tick -> local/app@1/main/phase_ns at byte 412
 ```
 

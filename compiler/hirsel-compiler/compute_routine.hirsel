@@ -1,0 +1,818 @@
+// WebAssembly code of runtime routines written in the kernel's Hirsel subset: words, 32-bit
+// halves and booleans, local bindings, structured control flow, calls and `rt` operations.
+// Only the routines a module reaches are written, numbered in the order they are met.
+
+type Kind: key = Word | Half | Real | Truth | Nothing | Never
+
+pub type Signature: key {
+    params: Bytes,
+    results: Bytes
+}
+
+// Routine source and where each of its functions and tables is declared.
+pub type Source {
+    m: source.syntax.Module,
+    functions: Map[String, u64],
+    constants: Map[String, u64],
+}
+
+pub type Assembled {
+    codes: List[Bytes],
+    signatures: List[Signature],
+    indices: Map[String, u32],
+    // The bytes of every table the routines name, from the address `assemble` was given.
+    tables: Bytes,
+}
+
+type Local {
+    name: String,
+    index: u32,
+    mutable: bool,
+    kind: Kind,
+}
+
+type Operation {
+    // One letter for each argument: a word, an address, a half, a boolean or a real.
+    params: String,
+    result: Kind,
+    code: Bytes,
+}
+
+type Program {
+    m: source.syntax.Module,
+    functions: Map[String, u64],
+    constants: Map[String, u64],
+    operations: Map[String, Operation],
+    indices: Map[String, u32],
+    pending: List[u64],
+    placed: Map[String, u64],
+    tables: Bytes,
+    base: u64,
+    next: u32,
+}
+
+type Frame {
+    out: Bytes,
+    locals: List[Local],
+    types: Bytes,
+    params: u64,
+    labels: u64,
+    // The labels a `break` and a `continue` leave to.
+    loops: List[(u64, u64)],
+    broke: List[bool],
+    result: Kind,
+}
+
+fn spelling(m: source.syntax.Module, token: u32) -> String {
+    let mut raw: Bytes = ir.empty_list()
+    ir.put_bytes(mut raw, source.syntax.spelling(m, token))
+    match ir.from_utf8(take raw) {
+        Ok(take text) => text,
+        Error(_) => ir.empty_text(),
+    }
+}
+
+fn value_type(k: Kind) -> u8 {
+    match k {
+        Word => 0x7e,
+        Half | Truth => 0x7f,
+        Real => 0x7c,
+        Nothing | Never => 0x40,
+    }
+}
+
+fn kind_of(m: source.syntax.Module, t: source.syntax.TypeId) -> Result[Kind, String] {
+    if let source.syntax.Named(name: n, ..) = source.syntax.type_expr_of(m, t) {
+        let name = spelling(m, n)
+        if name == "u64" {
+            return Ok(Word)
+        }
+        if name == "u32" {
+            return Ok(Half)
+        }
+        if name == "bool" {
+            return Ok(Truth)
+        }
+        if name == "f64" {
+            return Ok(Real)
+        }
+    }
+    Error("unsupported routine type")
+}
+
+fn operations() -> Map[String, Operation] {
+    let rows: List[
+        (String, String, Kind, Bytes),
+    ] = [
+        ("load64", "a", Word, b"\x29\x00\x00"),
+        ("load32", "a", Word, b"\x35\x00\x00"),
+        ("load16", "a", Word, b"\x33\x00\x00"),
+        ("load8", "a", Word, b"\x31\x00\x00"),
+        ("load_half", "a", Half, b"\x28\x00\x00"),
+        ("store64", "aw", Nothing, b"\x37\x00\x00"),
+        ("store32", "aw", Nothing, b"\x3e\x00\x00"),
+        ("store16", "aw", Nothing, b"\x3d\x00\x00"),
+        ("store8", "aw", Nothing, b"\x3c\x00\x00"),
+        ("store_half", "ah", Nothing, b"\x36\x00\x00"),
+        ("copy", "aaa", Nothing, b"\xfc\x0a\x00\x00"),
+        ("fill", "aaa", Nothing, b"\xfc\x0b\x00"),
+        ("u64", "h", Word, b"\xad"),
+        ("u32", "w", Half, b"\xa7"),
+        ("word", "b", Word, b"\xad"),
+        ("clz", "w", Word, b"\x79"),
+        ("ctz", "w", Word, b"\x7a"),
+        ("popcnt", "w", Word, b"\x7b"),
+        ("rotl", "ww", Word, b"\x89"),
+        ("rotr", "ww", Word, b"\x8a"),
+        ("rotl32", "hh", Half, b"\x77"),
+        ("rotr32", "hh", Half, b"\x78"),
+        ("lt_s", "ww", Truth, b"\x53"),
+        ("ge_s", "ww", Truth, b"\x59"),
+        ("shr_s", "ww", Word, b"\x87"),
+        ("stack", "", Word, b"\x23\x00\xad"),
+        ("set_stack", "a", Nothing, b"\x24\x00"),
+        ("first", "", Word, b"\x23\x01"),
+        ("second", "", Word, b"\x23\x02"),
+        ("set_first", "w", Nothing, b"\x24\x01"),
+        ("set_second", "w", Nothing, b"\x24\x02"),
+        ("real", "w", Real, b"\xbf"),
+        ("bits", "f", Word, b"\xbd"),
+        ("real_mul", "ff", Real, b"\xa2"),
+        ("real_add", "ff", Real, b"\xa0"),
+        ("real_sub", "ff", Real, b"\xa1"),
+        ("trap", "", Never, b"\x00"),
+    ]
+    let mut out: Map[String, Operation] = map.new()
+    for (name, params, result, code) in rows {
+        ir.map_insert(
+            mut out,
+            ir.dup(name),
+            Operation(params: ir.dup(params), result, code: ir.dup(code)),
+        )
+    }
+    out
+}
+
+fn put(mut f: Frame, op: u8) {
+    ir.put_byte(mut f.out, op)
+}
+
+fn put_index(mut f: Frame, op: u8, index: u64) {
+    ir.put_byte(mut f.out, op)
+    compute_code.leb(mut f.out, index)
+}
+
+fn local(mut f: Frame, kind: Kind) -> u32 {
+    ir.put_byte(mut f.types, value_type(kind))
+    ir.narrow(f.params + list.len(f.types) - 1)
+}
+
+fn find(f: Frame, name: String) -> Option[u64] {
+    let mut i = list.len(f.locals)
+    while i > 0 {
+        i -= 1
+        if f.locals[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn literal(p: Program, mut f: Frame, token: u32, want: Kind) -> Result[Kind, String] {
+    let t = source.syntax.token(p.m, token)
+    if t.kind == source.lex.BOOL {
+        compute_code.i32_const(
+            mut f.out,
+            if spelling(p.m, token) == "true" {
+                1
+            } else {
+                0
+            },
+        )
+        return Ok(Truth)
+    }
+    if t.kind != source.lex.INTEGER {
+        return Error("unsupported literal")
+    }
+    let suffix = source.number.suffix_type(p.m.source, t.span)
+    let half = suffix == source.number.U32 || (suffix == 0 && want == Half)
+    let v = source.number.integer(
+        p.m.source,
+        t,
+        if half {
+            source.number.U32
+        } else {
+            source.number.U64
+        },
+        false,
+    )
+        ?=> |_| "invalid literal"
+    if half {
+        compute_code.i32_const(mut f.out, ir.narrow(v.magnitude))
+        return Ok(Half)
+    }
+    compute_code.i64_const(mut f.out, v.magnitude)
+    Ok(Word)
+}
+
+// The address of table `name`, whose elements take the width its type names.
+fn table(mut p: Program, row: u64, name: String) -> Result[u64, String] {
+    if let Some(at) = ir.map_get(p.placed, name) {
+        return Ok(at)
+    }
+    let k = p.m.constants[row]
+    let source.syntax.Named(args: args, ..) = source.syntax.type_expr_of(p.m, k.ty) else {
+        return Error("invalid table type")
+    }
+    if args.len != 1 {
+        return Error("invalid table type")
+    }
+    let kind = kind_of(p.m, p.m.type_args[int.widen(args.start)])?
+    let source.syntax.Elements(items: items, ..) = source.syntax.expr(p.m, k.value) else {
+        return Error("invalid table")
+    }
+    while list.len(p.tables) % 8 != 0 {
+        ir.put_byte(mut p.tables, 0)
+    }
+    let at = p.base + list.len(p.tables)
+    for i in check.low(items) .. check.high(items) {
+        let source.syntax.Literal(token: t) = source.syntax.expr(p.m, p.m.args[i].value) else {
+            return Error("invalid table element")
+        }
+        let v = source.number.integer(
+            p.m.source,
+            source.syntax.token(p.m, t),
+            source.number.U64,
+            false,
+        )
+            ?=> |_| "invalid table element"
+        if kind == Half {
+            let low: u32 = ir.narrow(v.magnitude)
+            ir.put_word_le(mut p.tables, low)
+        } else {
+            ir.put_word_le(mut p.tables, v.magnitude)
+        }
+    }
+    ir.map_insert(mut p.placed, ir.dup(name), at)
+    Ok(at)
+}
+
+fn reach(mut p: Program, name: String) -> Result[u32, String] {
+    if let Some(i) = ir.map_get(p.indices, name) {
+        return Ok(i)
+    }
+    let Some(row) = ir.map_get(p.functions, name) else {
+        return Error(ir.cat2("runtime operation ", name))
+    }
+    let i = p.next
+    p.next += 1
+    ir.map_insert(mut p.indices, ir.dup(name), i)
+    ir.push(mut p.pending, row)
+    Ok(i)
+}
+
+fn operation(p: Program, name: String) -> Result[(String, Kind, Bytes), String] {
+    let Some(op) = map.get(p.operations, name) else {
+        return Error(ir.cat2("unknown operation ", name))
+    }
+    Ok((ir.dup(op.params), op.result, ir.dup(op.code)))
+}
+
+fn argument(
+    mut p: Program,
+    mut f: Frame,
+    e: source.syntax.ExprId,
+    want: Kind,
+) -> Result[(), String] {
+    let got = expression(mut p, mut f, e, want)?
+    if got != want {
+        return Error("argument type mismatch")
+    }
+    Ok(())
+}
+
+fn call(
+    mut p: Program,
+    mut f: Frame,
+    callee: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[Kind, String] {
+    let first: u64 = int.widen(args.start)
+    let count: u64 = int.widen(args.len)
+    match source.syntax.expr(p.m, callee) {
+        source.syntax.Field(name: n, ..) => {
+            let name = spelling(p.m, n)
+            let (take params, result, take code) = operation(p, name)?
+            let letters = string.as_bytes(params)
+            if list.len(letters) != count {
+                return Error(ir.cat2("wrong argument count for ", name))
+            }
+            for i in 0u64 .. count {
+                let letter = letters[i]
+                let kind = if letter == b'h' {
+                    Half
+                } else if letter == b'b' {
+                    Truth
+                } else if letter == b'f' {
+                    Real
+                } else {
+                    Word
+                }
+                let x = p.m.args[first + i].value
+                argument(mut p, mut f, x, kind)?
+                if letter == b'a' {
+                    put(mut f, 0xa7)
+                }
+            }
+            ir.put_bytes(mut f.out, code)
+            Ok(result)
+        }
+        source.syntax.Name(token: n) => {
+            let name = spelling(p.m, n)
+            let index = reach(mut p, name)?
+            let Some(row) = ir.map_get(p.functions, name) else {
+                // The linker writes these over words alone.
+                for i in 0u64 .. count {
+                    let x = p.m.args[first + i].value
+                    argument(mut p, mut f, x, Word)?
+                }
+                put_index(mut f, 0x10, int.widen(index))
+                return Ok(Half)
+            }
+            let params = p.m.functions[row].params
+            let result = p.m.functions[row].result
+            if params.len != args.len {
+                return Error(ir.cat2("wrong argument count for ", name))
+            }
+            for i in 0u64 .. count {
+                let kind = kind_of(p.m, p.m.params[int.widen(params.start) + i].ty)?
+                let x = p.m.args[first + i].value
+                argument(mut p, mut f, x, kind)?
+            }
+            put_index(mut f, 0x10, int.widen(index))
+            match result {
+                Some(t) => kind_of(p.m, t),
+                None => Ok(Nothing),
+            }
+        }
+        _ => Error("unsupported callee"),
+    }
+}
+
+fn arithmetic(op: u8, kind: Kind) -> Result[(u8, Kind), String] {
+    // The word opcode of each operator; a half's comparisons precede it by 11 and its
+    // arithmetic by 18.
+    let (code, compares) = if op == source.syntax.EQ {
+        (0x51u8, true)
+    } else if op == source.syntax.NE {
+        (0x52, true)
+    } else if op == source.syntax.LT {
+        (0x54, true)
+    } else if op == source.syntax.GT {
+        (0x56, true)
+    } else if op == source.syntax.LE {
+        (0x58, true)
+    } else if op == source.syntax.GE {
+        (0x5a, true)
+    } else if op == source.syntax.ADD {
+        (0x7c, false)
+    } else if op == source.syntax.SUB {
+        (0x7d, false)
+    } else if op == source.syntax.MUL {
+        (0x7e, false)
+    } else if op == source.syntax.DIV {
+        (0x80, false)
+    } else if op == source.syntax.REM {
+        (0x82, false)
+    } else if op == source.syntax.BIT_AND {
+        (0x83, false)
+    } else if op == source.syntax.BIT_OR {
+        (0x84, false)
+    } else if op == source.syntax.BIT_XOR {
+        (0x85, false)
+    } else if op == source.syntax.SHL {
+        (0x86, false)
+    } else if op == source.syntax.SHR {
+        (0x88, false)
+    } else {
+        return Error("unsupported operator")
+    }
+    let result = if compares {
+        Truth
+    } else {
+        kind
+    }
+    if kind == Word {
+        return Ok((code, result))
+    }
+    if kind == Half || (kind == Truth && (op == source.syntax.EQ || op == source.syntax.NE)) {
+        return Ok((
+            code -
+                if compares {
+                    11
+                } else {
+                    18
+                },
+            result,
+        ))
+    }
+    Error("operator type mismatch")
+}
+
+fn assign(
+    mut p: Program,
+    mut f: Frame,
+    op: u8,
+    target: source.syntax.ExprId,
+    value: source.syntax.ExprId,
+) -> Result[(), String] {
+    let source.syntax.Name(token: n) = source.syntax.expr(p.m, target) else {
+        return Error("unsupported assignment")
+    }
+    let name = spelling(p.m, n)
+    let Some(at) = find(f, name) else {
+        return Error(ir.cat2("unknown binding ", name))
+    }
+    let kind = f.locals[at].kind
+    let index = f.locals[at].index
+    if !f.locals[at].mutable {
+        return Error(ir.cat2("immutable binding ", name))
+    }
+    if op != source.syntax.SET {
+        put_index(mut f, 0x20, int.widen(index))
+    }
+    argument(mut p, mut f, value, kind)?
+    if op != source.syntax.SET {
+        let (code, _) = arithmetic(op, kind)?
+        put(mut f, code)
+    }
+    put_index(mut f, 0x21, int.widen(index))
+    Ok(())
+}
+
+fn block(
+    mut p: Program,
+    mut f: Frame,
+    stmts: source.syntax.Range,
+    tail: Option[source.syntax.ExprId],
+    want: Kind,
+) -> Result[Kind, String] {
+    let kept = list.len(f.locals)
+    let mut last = Nothing
+    for i in check.low(stmts) .. check.high(stmts) {
+        match p.m.stmts[i] {
+            source.syntax.Let(name: n, mutable: change, ty: ty, value: v, ..) => {
+                let hint = match ty {
+                    Some(t) => kind_of(p.m, t)?,
+                    None => Word,
+                }
+                let kind = expression(mut p, mut f, v, hint)?
+                if kind == Nothing || kind == Never || (option.is_some(ty) && kind != hint) {
+                    return Error("binding type mismatch")
+                }
+                let index = local(mut f, kind)
+                put_index(mut f, 0x21, int.widen(index))
+                let name = spelling(p.m, n)
+                ir.push(mut f.locals, Local(name, index, mutable: change, kind))
+                last = Nothing
+            }
+            source.syntax.Assign(op: op, target: to, value: v, ..) => {
+                assign(mut p, mut f, op, to, v)?
+                last = Nothing
+            }
+            source.syntax.Eval(e) => {
+                last = expression(mut p, mut f, e, Nothing)?
+                if last != Nothing && last != Never {
+                    put(mut f, 0x1a)
+                    last = Nothing
+                }
+            }
+        }
+    }
+    if let Some(e) = tail {
+        last = expression(mut p, mut f, e, want)?
+    }
+    while list.len(f.locals) > kept {
+        let _ = ir.pop(mut f.locals)
+    }
+    Ok(last)
+}
+
+fn repeat(
+    mut p: Program,
+    mut f: Frame,
+    condition: Option[source.syntax.ExprId],
+    body: source.syntax.ExprId,
+) -> Result[Kind, String] {
+    ir.put_bytes2(mut f.out, 0x02, 0x40)
+    ir.put_bytes2(mut f.out, 0x03, 0x40)
+    let out = f.labels
+    f.labels += 2
+    ir.push(mut f.loops, (out, out + 1))
+    ir.push(mut f.broke, option.is_some(condition))
+    if let Some(c) = condition {
+        argument(mut p, mut f, c, Truth)?
+        put(mut f, 0x45)
+        put_index(mut f, 0x0d, 1)
+    }
+    let kind = expression(mut p, mut f, body, Nothing)?
+    if kind != Nothing && kind != Never {
+        return Error("unused value")
+    }
+    put_index(mut f, 0x0c, 0)
+    put(mut f, 0x0b)
+    put(mut f, 0x0b)
+    f.labels -= 2
+    let _ = ir.pop(mut f.loops)
+    if ir.pop(mut f.broke) == Some(true) {
+        return Ok(Nothing)
+    }
+    put(mut f, 0x00)
+    Ok(Never)
+}
+
+fn expression(
+    mut p: Program,
+    mut f: Frame,
+    e: source.syntax.ExprId,
+    want: Kind,
+) -> Result[Kind, String] {
+    match source.syntax.expr(p.m, e) {
+        source.syntax.Literal(token: t) => literal(p, mut f, t, want),
+        source.syntax.Name(token: n) => {
+            let name = spelling(p.m, n)
+            if let Some(at) = find(f, name) {
+                let index = f.locals[at].index
+                put_index(mut f, 0x20, int.widen(index))
+                return Ok(f.locals[at].kind)
+            }
+            let Some(row) = ir.map_get(p.constants, name) else {
+                return Error(ir.cat2("unknown binding ", name))
+            }
+            if let source.syntax.Literal(
+                token: t,
+            ) = source.syntax.expr(p.m, p.m.constants[row].value) {
+                let kind = kind_of(p.m, p.m.constants[row].ty)?
+                return literal(p, mut f, t, kind)
+            }
+            let at = table(mut p, row, name)?
+            compute_code.i64_const(mut f.out, at)
+            Ok(Word)
+        }
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => block(mut p, mut f, stmts, tail, want),
+        Unit(..) => Ok(Nothing),
+        source.syntax.Unary(op: op, operand: x, ..) => {
+            if op == source.syntax.NOT {
+                argument(mut p, mut f, x, Truth)?
+                put(mut f, 0x45)
+                return Ok(Truth)
+            }
+            if op != source.syntax.INVERT {
+                return Error("unsupported unary operator")
+            }
+            let kind = expression(mut p, mut f, x, want)?
+            if kind == Word {
+                compute_code.i64_const(mut f.out, 18446744073709551615)
+                put(mut f, 0x85)
+            } else if kind == Half {
+                compute_code.i32_const(mut f.out, 4294967295)
+                put(mut f, 0x73)
+            } else {
+                return Error("operator type mismatch")
+            }
+            Ok(kind)
+        }
+        source.syntax.Binary(op: op, left: l, right: r, ..) => {
+            if op == source.syntax.AND || op == source.syntax.OR {
+                argument(mut p, mut f, l, Truth)?
+                ir.put_bytes2(mut f.out, 0x04, 0x7f)
+                f.labels += 1
+                if op == source.syntax.OR {
+                    compute_code.i32_const(mut f.out, 1)
+                    put(mut f, 0x05)
+                }
+                argument(mut p, mut f, r, Truth)?
+                if op == source.syntax.AND {
+                    put(mut f, 0x05)
+                    compute_code.i32_const(mut f.out, 0)
+                }
+                put(mut f, 0x0b)
+                f.labels -= 1
+                return Ok(Truth)
+            }
+            let kind = expression(mut p, mut f, l, want)?
+            argument(mut p, mut f, r, kind)?
+            let (code, result) = arithmetic(op, kind)?
+            put(mut f, code)
+            Ok(result)
+        }
+        source.syntax.Call(callee: callee, args: args, ..) => call(mut p, mut f, callee, args),
+        source.syntax.If(condition: c, yes: yes, no: no, ..) => {
+            argument(mut p, mut f, c, Truth)?
+            put(mut f, 0x04)
+            let at = list.len(f.out)
+            put(mut f, 0x40)
+            f.labels += 1
+            let first = expression(mut p, mut f, yes, want)?
+            let second = if let Some(other) = no {
+                put(mut f, 0x05)
+                expression(mut p, mut f, other, want)?
+            } else {
+                Nothing
+            }
+            put(mut f, 0x0b)
+            f.labels -= 1
+            let kind = if first == Never {
+                second
+            } else {
+                first
+            }
+            if second != kind && second != Never {
+                return Error("branches differ")
+            }
+            f.out[at] = value_type(kind)
+            if kind == Never {
+                put(mut f, 0x00)
+            }
+            Ok(kind)
+        }
+        source.syntax.While(condition: c, body: body, limit: None, ..) => {
+            repeat(mut p, mut f, Some(c), body)
+        }
+        source.syntax.Loop(body: body, limit: None, ..) => repeat(mut p, mut f, None, body),
+        source.syntax.Break(value: None, ..) => {
+            let n = list.len(f.loops)
+            if n == 0 {
+                return Error("break outside a loop")
+            }
+            let (out, _) = f.loops[n - 1]
+            f.broke[n - 1] = true
+            let up = f.labels - 1 - out
+            put_index(mut f, 0x0c, up)
+            Ok(Never)
+        }
+        source.syntax.Continue(..) => {
+            let n = list.len(f.loops)
+            if n == 0 {
+                return Error("continue outside a loop")
+            }
+            let (_, top) = f.loops[n - 1]
+            let up = f.labels - 1 - top
+            put_index(mut f, 0x0c, up)
+            Ok(Never)
+        }
+        source.syntax.Return(value: value, ..) => {
+            let result = f.result
+            if let Some(v) = value {
+                argument(mut p, mut f, v, result)?
+            } else if result != Nothing {
+                return Error("missing result")
+            }
+            put(mut f, 0x0f)
+            Ok(Never)
+        }
+        _ => Error("unsupported routine expression"),
+    }
+}
+
+fn signature(p: Program, row: u64) -> Result[(Signature, Kind), String] {
+    let g = p.m.functions[row]
+    let mut params: Bytes = ir.empty_list()
+    for i in check.low(g.params) .. check.high(g.params) {
+        ir.put_byte(mut params, value_type(kind_of(p.m, p.m.params[i].ty)?))
+    }
+    let mut results: Bytes = ir.empty_list()
+    let mut kind = Nothing
+    if let Some(t) = g.result {
+        kind = kind_of(p.m, t)?
+        ir.put_byte(mut results, value_type(kind))
+    }
+    Ok((Signature(params: take params, results: take results), kind))
+}
+
+pub fn put_locals(mut out: Bytes, types: Bytes) {
+    let mut rows: Bytes = ir.empty_list()
+    let mut groups = 0u64
+    let mut i = 0u64
+    while i < list.len(types) {
+        let mut n = i
+        while n < list.len(types) && types[n] == types[i] {
+            n += 1
+        }
+        compute_code.leb(mut rows, n - i)
+        ir.put_byte(mut rows, types[i])
+        groups += 1
+        i = n
+    }
+    compute_code.leb(mut out, groups)
+    ir.put_bytes(mut out, rows)
+}
+
+fn function(mut p: Program, row: u64) -> Result[(Bytes, Signature), String] {
+    let (take sign, result) = signature(p, row)?
+    let g = p.m.functions[row]
+    let mut f = Frame(
+        out: ir.empty_list(),
+        locals: ir.empty_list(),
+        types: ir.empty_list(),
+        params: int.widen(g.params.len),
+        labels: 0,
+        loops: ir.empty_list(),
+        broke: ir.empty_list(),
+        result,
+    )
+    for i in 0u32 .. g.params.len {
+        let q = p.m.params[int.widen(g.params.start + i)]
+        let name = spelling(p.m, q.name)
+        let kind = kind_of(p.m, q.ty)?
+        ir.push(mut f.locals, Local(name, index: i, mutable: false, kind))
+    }
+    let got = expression(mut p, mut f, g.body, result)?
+    if got != result && got != Never {
+        return Error("result type mismatch")
+    }
+    let mut code: Bytes = ir.empty_list()
+    put_locals(mut code, f.types)
+    ir.put_bytes(mut code, f.out)
+    ir.put_byte(mut code, 0x0b)
+    let mut out: Bytes = ir.empty_list()
+    compute_code.leb(mut out, list.len(code))
+    ir.put_bytes(mut out, code)
+    Ok((take out, take sign))
+}
+
+pub fn read(take text: Bytes) -> Result[Source, String] {
+    let m = source.syntax.read(take text, 1048576) ?=> |_| "invalid runtime source"
+    let mut functions: Map[String, u64] = map.new()
+    let mut constants: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(m.functions) {
+        let name = spelling(m, m.functions[i].name)
+        ir.map_insert(mut functions, take name, i)
+    }
+    for i in 0u64 .. list.len(m.constants) {
+        let name = spelling(m, m.constants[i].name)
+        ir.map_insert(mut constants, take name, i)
+    }
+    Ok(Source(m: take m, functions: take functions, constants: take constants))
+}
+
+// Whether compiled code may name routine `name`.
+pub fn offers(s: Source, name: String) -> bool {
+    match ir.map_get(s.functions, name) {
+        Some(row) => s.m.functions[row].visibility == source.syntax.PUBLIC,
+        None => false,
+    }
+}
+
+// The routines `names` reach in `text`, numbered after `externs`, which start at `first`.
+// The linker writes the externs, which take words and return a half.
+pub fn assemble(
+    take text: Source,
+    names: List[String],
+    externs: List[String],
+    first: u32,
+    base: u64,
+) -> Result[Assembled, String] {
+    let Source(m: take m, functions: take functions, constants: take constants) = take text
+    let mut p = Program(
+        m: take m,
+        functions: take functions,
+        constants: take constants,
+        operations: operations(),
+        indices: map.new(),
+        pending: ir.empty_list(),
+        placed: map.new(),
+        tables: ir.empty_list(),
+        base,
+        next: first,
+    )
+    for name in externs {
+        let i = p.next
+        p.next += 1
+        ir.map_insert(mut p.indices, ir.dup(name), i)
+    }
+    for name in names {
+        let _ = reach(mut p, name)?
+    }
+    let mut codes: List[Bytes] = ir.empty_list()
+    let mut signatures: List[Signature] = ir.empty_list()
+    let mut at = 0u64
+    while at < list.len(p.pending) {
+        let row = p.pending[at]
+        let (
+            take code,
+            take sign,
+        ) = function(mut p, row)
+            ?=> |why| ir.cat3(spelling(p.m, p.m.functions[row].name), ": ", why)
+        ir.push(mut codes, take code)
+        ir.push(mut signatures, take sign)
+        at += 1
+    }
+    let Program(indices: take indices, tables: take tables, ..) = take p
+    Ok(Assembled(
+        codes: take codes,
+        signatures: take signatures,
+        indices: take indices,
+        tables: take tables,
+    ))
+}

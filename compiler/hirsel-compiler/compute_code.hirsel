@@ -1,0 +1,1709 @@
+// WebAssembly code of one body. A function takes its words as i64 parameters and returns an
+// i32 status, zero for success, leaving its result words in two globals. Values and
+// addresses are locals; slots live on a stack in linear memory.
+//
+// A failing status holds its code in the low byte and its site above. The low byte 255 says
+// the runtime has recorded the failure.
+//
+// Blocks become structured control flow along the dominator tree: a block that several
+// edges reach, or a failure edge reaches, ends a `block` its dominator opens, and every
+// other block is written in place of the edge to it.
+
+pub const STACK: u32 = 0
+
+pub const FIRST: u32 = 1
+
+pub const SECOND: u32 = 2
+
+const NONE: u64 = 18446744073709551615
+
+// How a runtime routine reports: `Fallible` returns a status, `Pure` returns its first
+// result word, and `Plain` returns nothing.
+pub type Shape: key = Fallible | Pure | Plain
+
+pub type Routine: key {
+    index: u32,
+    shape: Shape
+}
+
+// Function indices of what the bodies of one module call. A function numbered from
+// `helpers` up is generated, and its caller names the site of its failures.
+pub type Links {
+    functions: Map[u32, u32],
+    routines: Map[String, Routine],
+    helpers: u32,
+    // The parameter in which a generated function takes the place its failure names.
+    placed: Map[u32, u64],
+    // Gives a status the site of the call it left.
+    raise_at: u32,
+    // Records two failures, one met while cleaning up after the other.
+    both: u32,
+    // Takes a frame and checks the stack.
+    enter: u32,
+}
+
+// The source places failures name, numbered from one in the order they are met.
+pub type Sites {
+    ids: Map[u64, u32],
+    places: List[u64],
+}
+
+pub fn no_sites() -> Sites {
+    Sites(ids: map.new(), places: ir.empty_list())
+}
+
+fn site_id(mut s: Sites, b: ir.Body, site: u32) -> u32 {
+    if site == 0 || b.task_base == 0 {
+        return 0
+    }
+    place_id(mut s, ir.task_site(b.task_base, b.inlined, site))
+}
+
+fn place_id(mut s: Sites, place: u64) -> u32 {
+    if place == 0 {
+        return 0
+    }
+    if let Some(id) = ir.map_get(s.ids, place) {
+        return id
+    }
+    ir.push(mut s.places, place)
+    let id: u32 = ir.narrow(list.len(s.places))
+    ir.map_insert(mut s.ids, place, id)
+    id
+}
+
+type Work: key =
+    Node(u64)
+    | Inside(u64)
+    | Follow(edge: u32, from: u64)
+    | Case(value: u32, key: u64, edge: u32, from: u64)
+    | Else
+    | End
+
+type Shaped {
+    order: List[u64],
+    rank: List[u64],
+    children: List[List[u64]],
+    labelled: List[bool],
+    header: List[bool],
+}
+
+type Writer {
+    out: Bytes,
+    params: u64,
+    types: List[u8],
+    // The local of each home, keyed by twice the home plus one for an address.
+    homes: Map[u64, u32],
+    keys: List[u64],
+    uses: List[u32],
+    constants: List[Option[u64]],
+    compares: List[Option[u64]],
+    slots: List[u64],
+    // Where the last `local.set` starts, its local and the name it sets.
+    set_at: u64,
+    set_local: u32,
+    set_value: u64,
+    labels: u64,
+    block_at: List[u64],
+    loop_at: List[u64],
+    fp: u32,
+    // One past the status local, or zero before a failure needs it.
+    status: u32,
+    framed: bool,
+    // Where the entry block checks the stack, which entering the frame does.
+    guard: u64,
+    exits: bool,
+}
+
+fn targets(b: ir.Body, t: u64, mut fails: List[u64], mut next: List[u64]) {
+    for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        if let Some(f) = ir.fail_of(b, b.insts[k]) {
+            ir.push(mut fails, int.widen(f.id))
+        }
+    }
+    ir.successors(b, t, mut next)
+}
+
+fn all_targets(b: ir.Body, t: u64) -> List[u64] {
+    let mut fails: List[u64] = ir.empty_list()
+    let mut next: List[u64] = ir.empty_list()
+    targets(b, t, mut fails, mut next)
+    for x in next {
+        ir.push(mut fails, x)
+    }
+    fails
+}
+
+fn switch_direct(b: ir.Body, t: u64, mut out: List[u64]) {
+    let ir.Switch(arms: arms, otherwise: o, ..) = b.blocks[t].term else {
+        return
+    }
+    for i in int.widen(arms.start) .. ir.end(arms) {
+        let edge = b.edges[int.widen(b.arms[i].edge.id)]
+        if edge.args.len == 0 {
+            ir.push(mut out, int.widen(edge.target.id))
+        }
+    }
+    let last = b.edges[int.widen(o.id)]
+    if last.args.len == 0 {
+        ir.push(mut out, int.widen(last.target.id))
+    }
+}
+
+fn postorder(next: List[List[u64]]) -> List[u64] {
+    let n = list.len(next)
+    let mut out: List[u64] = ir.empty_list()
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    let mut stack: List[(u64, u64)] = [(0, 0)]
+    seen[0] = true
+    while let Some((t, at)) = ir.pop(mut stack) {
+        if at == list.len(next[t]) {
+            ir.push(mut out, t)
+            continue
+        }
+        ir.push(mut stack, (t, at + 1))
+        let to = next[t][at]
+        if !seen[to] {
+            seen[to] = true
+            ir.push(mut stack, (to, 0))
+        }
+    }
+    out
+}
+
+fn shape(b: ir.Body) -> Result[Shaped, String] {
+    let n = list.len(b.blocks)
+    let mut next: List[List[u64]] = ir.empty_list()
+    for t in 0u64 .. n {
+        ir.push(mut next, all_targets(b, t))
+    }
+    let post = postorder(next)
+    let count = list.len(post)
+    let mut order: List[u64] = ir.empty_list()
+    let mut rank: List[u64] = ir.empty_list()
+    ir.fill(mut rank, n, NONE)
+    for i in 0u64 .. count {
+        let t = post[count - 1 - i]
+        rank[t] = i
+        ir.push(mut order, t)
+    }
+    let mut preds: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. n {
+        ir.push(mut preds, ir.empty_list())
+    }
+    for t in order {
+        for to in next[t] {
+            ir.push(mut preds[to], t)
+        }
+    }
+    let mut over: List[u64] = ir.empty_list()
+    ir.fill(mut over, n, NONE)
+    over[0] = 0
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 1u64 .. count {
+            let t = order[i]
+            let mut found = NONE
+            for p in preds[t] {
+                if over[p] == NONE {
+                    continue
+                }
+                if found == NONE {
+                    found = p
+                    continue
+                }
+                let mut a = found
+                let mut z = p
+                while a != z {
+                    while rank[a] > rank[z] {
+                        a = over[a]
+                    }
+                    while rank[z] > rank[a] {
+                        z = over[z]
+                    }
+                }
+                found = a
+            }
+            if over[t] != found {
+                over[t] = found
+                changed = true
+            }
+        }
+    }
+    let mut labelled: List[bool] = ir.empty_list()
+    let mut header: List[bool] = ir.empty_list()
+    ir.fill(mut labelled, n, false)
+    ir.fill(mut header, n, false)
+    let mut children: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. n {
+        ir.push(mut children, ir.empty_list())
+    }
+    for i in 1u64 .. count {
+        ir.push(mut children[over[order[i]]], order[i])
+    }
+    for t in order {
+        let mut fails: List[u64] = ir.empty_list()
+        let mut plain: List[u64] = ir.empty_list()
+        targets(b, t, mut fails, mut plain)
+        switch_direct(b, t, mut fails)
+        for to in next[t] {
+            if rank[to] > rank[t] {
+                continue
+            }
+            let mut up = t
+            while up != to && up != 0 {
+                up = over[up]
+            }
+            if up != to {
+                return Error("irreducible control flow")
+            }
+            header[to] = true
+        }
+        for to in fails {
+            labelled[to] = true
+        }
+    }
+    for t in order {
+        let mut forward = 0u64
+        for p in preds[t] {
+            if rank[p] < rank[t] {
+                forward += 1
+            }
+        }
+        if forward > 1 {
+            labelled[t] = true
+        }
+    }
+    labelled[0] = false
+    Ok(Shaped(
+        order: take order,
+        rank: take rank,
+        children: take children,
+        labelled: take labelled,
+        header: take header,
+    ))
+}
+
+pub fn leb(mut out: Bytes, value: u64) {
+    let mut n = value
+    while n >= 128 {
+        ir.put_byte(mut out, int.truncate(n | 128))
+        n = n >> 7
+    }
+    ir.put_byte(mut out, int.truncate(n))
+}
+
+// The signed form of the word `value`, which an i32 constant holds sign-extended.
+pub fn signed_leb(mut out: Bytes, value: u64) {
+    let mut n = value
+    let sign = if n >> 63 == 0 {
+        0u64
+    } else {
+        0xfe00000000000000
+    }
+    loop {
+        let low: u8 = int.truncate(n & 127)
+        n = (n >> 7) | sign
+        if (n == 0 && low < 64) || (n == NONE && low >= 64) {
+            ir.put_byte(mut out, low)
+            return
+        }
+        ir.put_byte(mut out, low | 128)
+    }
+}
+
+pub fn i32_const(mut out: Bytes, value: u32) {
+    ir.put_byte(mut out, 0x41)
+    let wide: u64 = int.widen(value)
+    signed_leb(
+        mut out,
+        if value >> 31 == 0 {
+            wide
+        } else {
+            wide | 0xffffffff00000000
+        },
+    )
+}
+
+pub fn i64_const(mut out: Bytes, value: u64) {
+    ir.put_byte(mut out, 0x42)
+    signed_leb(mut out, value)
+}
+
+fn op1(mut w: Writer, a: u8) {
+    ir.put_byte(mut w.out, a)
+}
+
+fn op_index(mut w: Writer, a: u8, index: u32) {
+    ir.put_byte(mut w.out, a)
+    leb(mut w.out, int.widen(index))
+}
+
+fn number32(mut w: Writer, x: u32) {
+    i32_const(mut w.out, x)
+}
+
+fn new_local(mut w: Writer, ty: u8) -> u32 {
+    ir.push(mut w.types, ty)
+    ir.narrow(w.params + list.len(w.types) - 1)
+}
+
+const I32: u8 = 0x7f
+
+const I64: u8 = 0x7e
+
+fn local_of(mut w: Writer, name: u64) -> u32 {
+    let key = w.keys[name]
+    if let Some(x) = ir.map_get(w.homes, key) {
+        return x
+    }
+    let x = new_local(
+        mut w,
+        if key % 2 == 1 {
+            I32
+        } else {
+            I64
+        },
+    )
+    ir.map_insert(mut w.homes, key, x)
+    x
+}
+
+fn set_name(mut w: Writer, name: u64) {
+    if w.uses[name] == 0 {
+        op1(mut w, 0x1a)
+        return
+    }
+    let x = local_of(mut w, name)
+    w.set_at = list.len(w.out)
+    w.set_local = x
+    w.set_value = name
+    op_index(mut w, 0x21, x)
+}
+
+fn set_ends_here(w: Writer) -> bool {
+    if w.set_at == NONE {
+        return false
+    }
+    let mut size = 2u64
+    let mut n = w.set_local >> 7
+    while n != 0 {
+        size += 1
+        n = n >> 7
+    }
+    w.set_at + size == list.len(w.out)
+}
+
+fn get_name(mut w: Writer, name: u64, again: bool) {
+    let x = local_of(mut w, name)
+    if w.set_local == x && set_ends_here(w) {
+        if !again && w.set_value == name && w.uses[name] == 1 {
+            list.truncate(mut w.out, w.set_at)
+        } else {
+            w.out[w.set_at] = 0x22
+        }
+        w.set_at = NONE
+        return
+    }
+    op_index(mut w, 0x20, x)
+}
+
+fn get_word(mut w: Writer, v: ir.ValueId, again: bool) {
+    let name = ir.value_name(v)
+    if let Some(bits) = w.constants[name] {
+        i64_const(mut w.out, bits)
+        return
+    }
+    get_name(mut w, name, again)
+}
+
+fn get_value(mut w: Writer, v: ir.ValueId) {
+    get_word(mut w, v, false)
+}
+
+// Read an operand that the same instruction reads again.
+fn get_kept(mut w: Writer, v: ir.ValueId) {
+    get_word(mut w, v, true)
+}
+
+// Push the address `a` without the constant offset it returns, which a load or store
+// takes as its immediate.
+fn base_of(mut w: Writer, b: ir.Body, a: ir.AddressId) -> u64 {
+    let row = b.addresses[int.widen(a.id)]
+    if let ir.SlotBase(s) = row.base {
+        op_index(mut w, 0x20, w.fp)
+        return w.slots[int.widen(s.id)]
+    }
+    get_name(mut w, ir.address_name(b, a), false)
+    match b.steps[int.widen(row.steps.start)] {
+        ir.Field(n) => 8 * int.widen(n),
+        ir.Lane(offset: at, ..) => int.widen(at),
+        _ => 0,
+    }
+}
+
+fn word_of(mut w: Writer, b: ir.Body, a: ir.AddressId) {
+    let at = base_of(mut w, b, a)
+    if at != 0 {
+        number32(mut w, ir.narrow(at))
+        op1(mut w, 0x6a)
+    }
+    op1(mut w, 0xad)
+}
+
+fn memory(mut w: Writer, op: u8, align: u8, at: u64) {
+    ir.put_bytes2(mut w.out, op, align)
+    leb(mut w.out, at)
+}
+
+fn open(mut w: Writer, op: u8) {
+    ir.put_bytes2(mut w.out, op, 0x40)
+    w.labels += 1
+}
+
+fn close(mut w: Writer) {
+    op1(mut w, 0x0b)
+    w.labels -= 1
+}
+
+fn branch(mut w: Writer, op: u8, label: u64) {
+    op1(mut w, op)
+    leb(mut w.out, w.labels - 1 - label)
+}
+
+// The outermost block, whose end returns the status.
+const EXIT: u64 = 0
+
+fn status_local(mut w: Writer) -> u32 {
+    if w.status == 0 {
+        w.status = new_local(mut w, I32) + 1
+    }
+    w.status - 1
+}
+
+fn leave(mut w: Writer, op: u8, f: Option[ir.BlockId]) {
+    let label = match f {
+        Some(t) => w.block_at[int.widen(t.id)],
+        None => {
+            w.exits = true
+            EXIT
+        }
+    }
+    branch(mut w, op, label)
+}
+
+fn raise(mut w: Writer, code: u32, site: u32) {
+    number32(mut w, (site << 8) | code)
+    let x = status_local(mut w)
+    op_index(mut w, 0x21, x)
+}
+
+// Fail with `code` when the i32 on the stack is not zero.
+fn fail_if(mut w: Writer, code: u32, site: u32, f: Option[ir.BlockId]) {
+    open(mut w, 0x04)
+    raise(mut w, code, site)
+    leave(mut w, 0x0c, f)
+    close(mut w)
+}
+
+fn signed(ty: ir.Int) -> bool {
+    match ty {
+        ir.I64 | ir.I32 | ir.I16 | ir.I8 => true,
+        _ => false,
+    }
+}
+
+fn width(ty: ir.Int) -> u64 {
+    match ty {
+        ir.I64 | ir.U64 => 64,
+        ir.I32 | ir.U32 => 32,
+        ir.I16 | ir.U16 => 16,
+        ir.I8 | ir.U8 => 8,
+    }
+}
+
+fn set_temp(mut w: Writer, x: u32) {
+    op_index(mut w, 0x21, x)
+}
+
+fn get_temp(mut w: Writer, x: u32) {
+    op_index(mut w, 0x20, x)
+}
+
+// Sign-extend the low `bits` of the word on the stack, or clear the bits above them.
+fn canonical(mut w: Writer, ty: ir.Int) {
+    match ty {
+        ir.I32 => op1(mut w, 0xc4),
+        ir.I16 => op1(mut w, 0xc3),
+        ir.I8 => op1(mut w, 0xc2),
+        ir.U32 => {
+            i64_const(mut w.out, 0xffffffff)
+            op1(mut w, 0x83)
+        }
+        ir.U16 => {
+            i64_const(mut w.out, 0xffff)
+            op1(mut w, 0x83)
+        }
+        ir.U8 => {
+            i64_const(mut w.out, 0xff)
+            op1(mut w, 0x83)
+        }
+        ir.I64 | ir.U64 => {}
+    }
+}
+
+const OVERFLOW: u32 = 1
+
+const DIVISION: u32 = 8
+
+// The scratch locals of checked arithmetic, made when a body first needs them.
+type Scratch: plain {
+    a: u32,
+    b: u32,
+    c: u32
+}
+
+fn scratch(mut w: Writer) -> Scratch {
+    let mut at: List[u32] = ir.empty_list()
+    for k in 0u64 .. 3 {
+        let key = NONE - 1 - 2 * k
+        let x = match ir.map_get(w.homes, key) {
+            Some(x) => x,
+            None => {
+                let x = new_local(mut w, I64)
+                ir.map_insert(mut w.homes, key, x)
+                x
+            }
+        }
+        ir.push(mut at, x)
+    }
+    Scratch(a: at[0], b: at[1], c: at[2])
+}
+
+fn binary(
+    mut w: Writer,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    result: ir.ValueId,
+    left: ir.ValueId,
+    right: ir.ValueId,
+    checked: bool,
+    fail: Option[ir.BlockId],
+    site: u32,
+) -> Result[(), String] {
+    let direct: u8 = match op {
+        ir.BitAnd => 0x83,
+        ir.BitOr => 0x84,
+        ir.BitXor => 0x85,
+        ir.Add if !checked => 0x7c,
+        ir.Sub if !checked => 0x7d,
+        ir.Mul if !checked => 0x7e,
+        _ => 0,
+    }
+    if direct != 0 {
+        get_value(mut w, left)
+        get_value(mut w, right)
+        op1(mut w, direct)
+        set_name(mut w, ir.value_name(result))
+        return Ok(())
+    }
+    if op == ir.Shl || op == ir.Shr {
+        if checked {
+            get_kept(mut w, right)
+            i64_const(mut w.out, width(ty))
+            op1(mut w, 0x5a)
+            fail_if(mut w, OVERFLOW, site, fail)
+        }
+        get_kept(mut w, left)
+        get_kept(mut w, right)
+        if op == ir.Shl {
+            op1(mut w, 0x86)
+            canonical(mut w, ty)
+        } else {
+            op1(
+                mut w,
+                if signed(ty) {
+                    0x87
+                } else {
+                    0x88
+                },
+            )
+        }
+        set_name(mut w, ir.value_name(result))
+        return Ok(())
+    }
+    let s = scratch(mut w)
+    if op == ir.Div || op == ir.Rem {
+        if !checked {
+            return Error("unchecked division")
+        }
+        get_kept(mut w, right)
+        op1(mut w, 0x50)
+        fail_if(mut w, DIVISION, site, fail)
+        if signed(ty) && op == ir.Div {
+            // The quotient leaves the type only when the least value is negated.
+            get_kept(mut w, right)
+            i64_const(mut w.out, NONE)
+            op1(mut w, 0x51)
+            get_kept(mut w, left)
+            i64_const(mut w.out, NONE << (width(ty) - 1))
+            op1(mut w, 0x51)
+            op1(mut w, 0x71)
+            fail_if(mut w, OVERFLOW, site, fail)
+        }
+        get_kept(mut w, left)
+        get_kept(mut w, right)
+        let base = if op == ir.Div {
+            0x7fu8
+        } else {
+            0x81
+        }
+        op1(
+            mut w,
+            if signed(ty) {
+                base
+            } else {
+                base + 1
+            },
+        )
+        set_name(mut w, ir.value_name(result))
+        return Ok(())
+    }
+    if op != ir.Add && op != ir.Sub && op != ir.Mul {
+        return Error("unsupported integer operation")
+    }
+    let wide = width(ty) == 64
+    if !wide {
+        // Both operands fit 33 bits, so the 64-bit operation is exact.
+        get_value(mut w, left)
+        get_value(mut w, right)
+        op1(
+            mut w,
+            if op == ir.Add {
+                0x7c
+            } else if op == ir.Sub {
+                0x7d
+            } else {
+                0x7e
+            },
+        )
+        op_index(mut w, 0x22, s.a)
+        get_temp(mut w, s.a)
+        canonical(mut w, ty)
+        op1(mut w, 0x52)
+        fail_if(mut w, OVERFLOW, site, fail)
+        get_temp(mut w, s.a)
+        set_name(mut w, ir.value_name(result))
+        return Ok(())
+    }
+    get_value(mut w, left)
+    set_temp(mut w, s.a)
+    get_value(mut w, right)
+    set_temp(mut w, s.b)
+    if op == ir.Mul {
+        if signed(ty) {
+            // -1 * MIN is the one product division cannot undo.
+            get_temp(mut w, s.a)
+            get_temp(mut w, s.b)
+            op1(mut w, 0x7e)
+            set_temp(mut w, s.c)
+            get_temp(mut w, s.a)
+            i64_const(mut w.out, 0)
+            op1(mut w, 0x52)
+            open(mut w, 0x04)
+            get_temp(mut w, s.a)
+            i64_const(mut w.out, NONE)
+            op1(mut w, 0x51)
+            get_temp(mut w, s.b)
+            i64_const(mut w.out, 1u64 << 63)
+            op1(mut w, 0x51)
+            op1(mut w, 0x71)
+            fail_if(mut w, OVERFLOW, site, fail)
+            get_temp(mut w, s.a)
+            i64_const(mut w.out, NONE)
+            op1(mut w, 0x52)
+            open(mut w, 0x04)
+            get_temp(mut w, s.c)
+            get_temp(mut w, s.a)
+            op1(mut w, 0x7f)
+            get_temp(mut w, s.b)
+            op1(mut w, 0x52)
+            fail_if(mut w, OVERFLOW, site, fail)
+            close(mut w)
+            close(mut w)
+            get_temp(mut w, s.c)
+        } else {
+            get_temp(mut w, s.a)
+            get_temp(mut w, s.b)
+            op1(mut w, 0x84)
+            i64_const(mut w.out, 32)
+            op1(mut w, 0x88)
+            op1(mut w, 0x50)
+            op1(mut w, 0x45)
+            open(mut w, 0x04)
+            get_temp(mut w, s.b)
+            op1(mut w, 0x50)
+            op1(mut w, 0x45)
+            open(mut w, 0x04)
+            get_temp(mut w, s.a)
+            i64_const(mut w.out, NONE)
+            get_temp(mut w, s.b)
+            op1(mut w, 0x80)
+            op1(mut w, 0x56)
+            fail_if(mut w, OVERFLOW, site, fail)
+            close(mut w)
+            close(mut w)
+            get_temp(mut w, s.a)
+            get_temp(mut w, s.b)
+            op1(mut w, 0x7e)
+        }
+        set_name(mut w, ir.value_name(result))
+        return Ok(())
+    }
+    get_temp(mut w, s.a)
+    get_temp(mut w, s.b)
+    op1(
+        mut w,
+        if op == ir.Add {
+            0x7c
+        } else {
+            0x7d
+        },
+    )
+    set_temp(mut w, s.c)
+    if signed(ty) {
+        // The sign differs from both operands' sum, or from the first and not the second.
+        get_temp(mut w, s.a)
+        get_temp(mut w, s.c)
+        op1(mut w, 0x85)
+        get_temp(
+            mut w,
+            if op == ir.Add {
+                s.b
+            } else {
+                s.a
+            },
+        )
+        get_temp(
+            mut w,
+            if op == ir.Add {
+                s.c
+            } else {
+                s.b
+            },
+        )
+        op1(mut w, 0x85)
+        op1(mut w, 0x83)
+        i64_const(mut w.out, 0)
+        op1(mut w, 0x53)
+    } else if op == ir.Add {
+        get_temp(mut w, s.c)
+        get_temp(mut w, s.a)
+        op1(mut w, 0x54)
+    } else {
+        get_temp(mut w, s.a)
+        get_temp(mut w, s.b)
+        op1(mut w, 0x54)
+    }
+    fail_if(mut w, OVERFLOW, site, fail)
+    get_temp(mut w, s.c)
+    set_name(mut w, ir.value_name(result))
+    Ok(())
+}
+
+fn compare(mut w: Writer, b: ir.Body, k: u64) {
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[k] else {
+        return
+    }
+    get_value(mut w, l)
+    if w.constants[ir.value_name(r)] == Some(0) && (op == ir.Eq || op == ir.Ne) {
+        op1(mut w, 0x50)
+        if op == ir.Ne {
+            op1(mut w, 0x45)
+        }
+        return
+    }
+    get_value(mut w, r)
+    let s = if signed(ty) {
+        0u8
+    } else {
+        1
+    }
+    op1(
+        mut w,
+        match op {
+            ir.Eq => 0x51u8,
+            ir.Ne => 0x52,
+            ir.Lt => 0x53 + s,
+            ir.Gt => 0x55 + s,
+            ir.Le => 0x57 + s,
+            ir.Ge => 0x59 + s,
+        },
+    )
+}
+
+fn spelling(b: ir.Body, r: ir.Range) -> String {
+    let mut raw: Bytes = ir.empty_list()
+    ir.put_bytes(mut raw, list.slice(string.as_bytes(b.spelling), int.widen(r.start), ir.end(r)))
+    match ir.from_utf8(take raw) {
+        Ok(take text) => text,
+        Error(_) => ir.empty_text(),
+    }
+}
+
+// The argument of runtime operation `name` that is a site, from which a failure is reported.
+fn site_argument(name: String) -> u64 {
+    match name {
+        "task_tick"
+            | "task_stack_check"
+            | "task_check_cancel"
+            | "task_raise_owned"
+            | "task_raise_unwrap"
+            | "task_raise_capacity" => 0u64,
+        "task_raise_string" => 1,
+        "task_step_enter" => 2,
+        "task_work_steps" => 3,
+        _ => NONE,
+    }
+}
+
+fn constant_argument(w: Writer, b: ir.Body, row: ir.CallRow, i: u64) -> Result[u64, String] {
+    if i < int.widen(row.args.len) {
+        if let ir.ByValue(v) = b.args[int.widen(row.args.start) + i] {
+            if let Some(bits) = w.constants[ir.value_name(v)] {
+                return Ok(bits)
+            }
+        }
+    }
+    Error("a runtime operation needs a constant argument")
+}
+
+fn argument(mut w: Writer, b: ir.Body, i: u64) {
+    match b.args[i] {
+        ir.ByValue(v) => get_value(mut w, v),
+        ir.ByAddress(a) => word_of(mut w, b, a),
+    }
+}
+
+fn results(mut w: Writer, b: ir.Body, row: ir.CallRow, first: u64) {
+    for i in first .. int.widen(row.results.len) {
+        let name = ir.value_name(b.pool[int.widen(row.results.start) + i])
+        if w.uses[name] == 0 {
+            continue
+        }
+        op_index(
+            mut w,
+            0x23,
+            if i == 0 {
+                FIRST
+            } else {
+                SECOND
+            },
+        )
+        set_name(mut w, name)
+    }
+}
+
+// Leave through `f` when the status on the stack is a failure. A status without a site
+// takes this call's, and one met while cleaning up joins the failure being cleaned up.
+fn failed(mut w: Writer, links: Links, sited: bool, keeps: bool, site: u32, f: Option[ir.BlockId]) {
+    let x = status_local(mut w)
+    let named = !sited && site != 0
+    if !named && !keeps {
+        op_index(mut w, 0x22, x)
+        leave(mut w, 0x0d, f)
+        return
+    }
+    let met = if keeps {
+        met_local(mut w)
+    } else {
+        x
+    }
+    op_index(mut w, 0x22, met)
+    open(mut w, 0x04)
+    if keeps {
+        get_temp(mut w, x)
+    }
+    get_temp(mut w, met)
+    if named {
+        number32(mut w, site)
+        op_index(mut w, 0x10, links.raise_at)
+    }
+    if keeps {
+        op_index(mut w, 0x10, links.both)
+    }
+    set_temp(mut w, x)
+    leave(mut w, 0x0c, f)
+    close(mut w)
+}
+
+// The local of a status met while the status local holds an earlier failure.
+fn met_local(mut w: Writer) -> u32 {
+    let key = NONE - 9
+    if let Some(x) = ir.map_get(w.homes, key) {
+        return x
+    }
+    let x = new_local(mut w, I32)
+    ir.map_insert(mut w.homes, key, x)
+    x
+}
+
+// The parameter whose value a runtime call of `b` takes as a place.
+pub fn placed_parameter(b: ir.Body) -> Option[u64] {
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee {
+            let at = site_argument(spelling(b, r))
+            if at < int.widen(row.args.len) {
+                if let Some(i) = entry_parameter(b, int.widen(row.args.start) + at) {
+                    return Some(i)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn entry_parameter(b: ir.Body, at: u64) -> Option[u64] {
+    if let ir.ByValue(v) = b.args[at] {
+        let params = b.blocks[0].params
+        for i in 0u64 .. int.widen(params.len) {
+            if ir.value_name(b.pool[int.widen(params.start) + i]) == ir.value_name(v) {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+// Passes the arguments of a call, the one at `named` as a site.
+fn placed_arguments(
+    mut w: Writer,
+    mut sites: Sites,
+    b: ir.Body,
+    row: ir.CallRow,
+    named: u64,
+) -> Result[(), String] {
+    for i in 0u64 .. int.widen(row.args.len) {
+        let at = int.widen(row.args.start) + i
+        if i == named && entry_parameter(b, at) == None {
+            let place = constant_argument(w, b, row, i)?
+            i64_const(mut w.out, int.widen(place_id(mut sites, place)))
+        } else {
+            argument(mut w, b, at)
+        }
+    }
+    Ok(())
+}
+
+fn call(
+    mut w: Writer,
+    links: Links,
+    mut sites: Sites,
+    b: ir.Body,
+    k: u64,
+    row: ir.CallRow,
+    site: u32,
+) -> Result[(), String] {
+    let cleaning = k < list.len(b.origins) && ir.cleaning(b.origins[k])
+    if int.widen(row.results.len) > 2u64 {
+        return Error("too many result words")
+    }
+    match row.callee {
+        ir.Direct(f) => {
+            let Some(index) = ir.map_get(links.functions, f) else {
+                return Error("unlinked function")
+            }
+            let named = option.unwrap_or(ir.map_get(links.placed, f), NONE)
+            placed_arguments(mut w, mut sites, b, row, named)?
+            op_index(mut w, 0x10, index)
+            failed(mut w, links, f < links.helpers, cleaning, site, row.fail)
+            results(mut w, b, row, 0)
+            Ok(())
+        }
+        ir.Runtime(r) => {
+            let name = spelling(b, r)
+            if name == "prefetch_t0" || k == w.guard {
+                return Ok(())
+            }
+            if name == "fail_status" && row.args.len == 0 {
+                let x = status_local(mut w)
+                get_temp(mut w, x)
+                op1(mut w, 0xad)
+                set_name(mut w, ir.value_name(b.pool[int.widen(row.results.start)]))
+                return Ok(())
+            }
+            if compute_float.operation(name) {
+                return float(mut w, b, row, name)
+            }
+            let Some(at) = ir.map_get(links.routines, name) else {
+                return Error(ir.cat2("runtime operation ", name))
+            }
+            placed_arguments(mut w, mut sites, b, row, site_argument(name))?
+            op_index(mut w, 0x10, at.index)
+            match at.shape {
+                Fallible => {
+                    failed(mut w, links, false, cleaning, site, row.fail)
+                    results(mut w, b, row, 0)
+                }
+                Pure => {
+                    set_name(mut w, ir.value_name(b.pool[int.widen(row.results.start)]))
+                    results(mut w, b, row, 1)
+                }
+                Plain => {}
+            }
+            Ok(())
+        }
+        _ => Error("unsupported call"),
+    }
+}
+
+// A float operation takes and leaves words, and its instructions are the routine's.
+fn float(mut w: Writer, b: ir.Body, row: ir.CallRow, name: String) -> Result[(), String] {
+    let first = ir.value_name(b.pool[int.widen(row.results.start)])
+    if ir.ends_with(name, "_to_int") {
+        let narrow = ir.starts_with(name, "f32_")
+        let x = new_local(mut w, 0x7c)
+        let low = constant_argument(w, b, row, 1)?
+        let high = constant_argument(w, b, row, 2)?
+        argument(mut w, b, int.widen(row.args.start))
+        compute_float.truncated(mut w.out, narrow, low, high, x)
+        let failed = ir.value_name(b.pool[int.widen(row.results.start) + 1])
+        set_name(mut w, failed)
+        compute_float.integer(mut w.out, low, high, x)
+        set_name(mut w, first)
+        return Ok(())
+    }
+    let ty = compute_float.result(name)
+    let x = if ty == 0 {
+        0
+    } else {
+        new_local(mut w, ty)
+    }
+    let n: u64 = int.widen(row.args.len)
+    for i in 0u64 .. n {
+        argument(mut w, b, int.widen(row.args.start) + i)
+        compute_float.operand(mut w.out, name)
+    }
+    compute_float.finish(mut w.out, name, x)?
+    set_name(mut w, first)
+    Ok(())
+}
+
+fn instruction(
+    mut w: Writer,
+    links: Links,
+    mut sites: Sites,
+    b: ir.Body,
+    k: u64,
+) -> Result[(), String] {
+    let site = if k < list.len(b.origins) && ir.fail_of(b, b.insts[k]) != None {
+        site_id(mut sites, b, b.origins[k].site)
+    } else if k < list.len(b.origins) {
+        match b.insts[k] {
+            ir.Call(..) | ir.Binary(..) => site_id(mut sites, b, b.origins[k].site),
+            _ => 0,
+        }
+    } else {
+        0
+    }
+    match b.insts[k] {
+        ir.Const(..) => {}
+        ir.Binary(op: op, ty: ty, result: r, left: x, right: y, fail: f) => {
+            let must = op == ir.Div || op == ir.Rem || f != None
+            if !must
+                && (op == ir.Add || op == ir.Sub || op == ir.Mul)
+                && ty != ir.I64
+                && ty != ir.U64 {
+                return Error("unchecked narrow arithmetic")
+            }
+            binary(mut w, op, ty, r, x, y, must, f, site)?
+        }
+        ir.Compare(result: r, ..) => {
+            if w.compares[ir.value_name(r)] == None {
+                compare(mut w, b, k)
+                op1(mut w, 0xad)
+                set_name(mut w, ir.value_name(r))
+            }
+        }
+        ir.Place(address: a, ..) => {
+            let row = b.addresses[int.widen(a.id)]
+            match row.base {
+                ir.SlotBase(_) if row.steps.len == 0 => {}
+                ir.ValueBase(v) if row.steps.len == 1 => {
+                    let name = ir.address_name(b, a)
+                    if w.uses[name] == 0 {
+                        return Ok(())
+                    }
+                    get_value(mut w, v)
+                    match b.steps[int.widen(row.steps.start)] {
+                        ir.Byte(i) => {
+                            get_value(mut w, i)
+                            op1(mut w, 0x7c)
+                        }
+                        ir.Field(_) | ir.Lane(..) => {}
+                        _ => return Error("unsupported address step"),
+                    }
+                    op1(mut w, 0xa7)
+                    set_name(mut w, name)
+                }
+                _ => return Error("unsupported address"),
+            }
+        }
+        ir.Read(result: r, address: a) => {
+            let at = base_of(mut w, b, a)
+            let (size, sign) = direct.access(b, a)
+            let (op, align) = match size {
+                1 => (
+                    if sign {
+                        0x30u8
+                    } else {
+                        0x31
+                    },
+                    0u8,
+                ),
+                2 => (
+                    if sign {
+                        0x32
+                    } else {
+                        0x33
+                    },
+                    0,
+                ),
+                4 => (
+                    if sign {
+                        0x34
+                    } else {
+                        0x35
+                    },
+                    0,
+                ),
+                _ => (0x29, 0),
+            }
+            memory(mut w, op, align, at)
+            set_name(mut w, ir.value_name(r))
+        }
+        ir.Locate(result: r, address: a) => {
+            word_of(mut w, b, a)
+            set_name(mut w, ir.value_name(r))
+        }
+        ir.Store(address: a, value: v) => {
+            let at = base_of(mut w, b, a)
+            get_value(mut w, v)
+            let (size, _) = direct.access(b, a)
+            memory(
+                mut w,
+                match size {
+                    1 => 0x3cu8,
+                    2 => 0x3d,
+                    4 => 0x3e,
+                    _ => 0x37,
+                },
+                0,
+                at,
+            )
+        }
+        ir.Call(call: c) => call(mut w, links, mut sites, b, k, b.calls[int.widen(c.id)], site)?,
+        ir.Drop(..) => return Error("unbound runtime operation"),
+        ir.Tick(..) => return Error("unbound compute tick"),
+    }
+    Ok(())
+}
+
+fn go(mut w: Writer, s: Shaped, mut work: List[Work], to: u64, from: u64) {
+    if s.rank[to] <= s.rank[from] {
+        let label = w.loop_at[to]
+        branch(mut w, 0x0c, label)
+    } else if s.labelled[to] {
+        let label = w.block_at[to]
+        branch(mut w, 0x0c, label)
+    } else {
+        ir.push(mut work, Node(to))
+    }
+}
+
+// The label an edge without arguments may branch to directly.
+fn plain_label(w: Writer, s: Shaped, b: ir.Body, e: ir.EdgeId, from: u64) -> Option[u64] {
+    let edge = b.edges[int.widen(e.id)]
+    if edge.args.len != 0 {
+        return None
+    }
+    let to: u64 = int.widen(edge.target.id)
+    if s.rank[to] <= s.rank[from] {
+        return Some(w.loop_at[to])
+    }
+    if s.labelled[to] {
+        return Some(w.block_at[to])
+    }
+    None
+}
+
+fn follow(mut w: Writer, s: Shaped, b: ir.Body, mut work: List[Work], e: u32, from: u64) {
+    let edge = b.edges[int.widen(e)]
+    let to: u64 = int.widen(edge.target.id)
+    let mut set: List[u64] = ir.empty_list()
+    for i in 0u64 .. int.widen(edge.args.len) {
+        let v = b.pool[int.widen(edge.args.start) + i]
+        let p = ir.value_name(ir.param(b, to, i))
+        if w.uses[p] == 0 {
+            continue
+        }
+        if w.constants[ir.value_name(v)] == None && w.keys[ir.value_name(v)] == w.keys[p] {
+            continue
+        }
+        get_value(mut w, v)
+        ir.push(mut set, p)
+    }
+    while let Some(p) = ir.pop(mut set) {
+        set_name(mut w, p)
+    }
+    go(mut w, s, mut work, to, from)
+}
+
+fn condition(mut w: Writer, b: ir.Body, v: ir.ValueId) {
+    if let Some(k) = w.compares[ir.value_name(v)] {
+        compare(mut w, b, k)
+        return
+    }
+    get_value(mut w, v)
+    op1(mut w, 0x50)
+    op1(mut w, 0x45)
+}
+
+fn table_arms(b: ir.Body, arms: ir.Range) -> bool {
+    if arms.len < 4 {
+        return false
+    }
+    for i in 0u64 .. int.widen(arms.len) {
+        if b.arms[int.widen(arms.start) + i].key != i {
+            return false
+        }
+    }
+    true
+}
+
+fn switch(
+    mut w: Writer,
+    s: Shaped,
+    b: ir.Body,
+    mut work: List[Work],
+    t: u64,
+    v: ir.ValueId,
+    arms: ir.Range,
+    otherwise: ir.EdgeId,
+) {
+    let mut labels: List[u64] = ir.empty_list()
+    if table_arms(b, arms) {
+        for i in int.widen(arms.start) .. ir.end(arms) {
+            if let Some(label) = plain_label(w, s, b, b.arms[i].edge, t) {
+                ir.push(mut labels, label)
+            }
+        }
+        if let Some(label) = plain_label(w, s, b, otherwise, t) {
+            ir.push(mut labels, label)
+        }
+    }
+    if list.len(labels) == int.widen::[u32, u64](arms.len) + 1 {
+        // A key past the table takes its last entry.
+        get_value(mut w, v)
+        i64_const(mut w.out, int.widen(arms.len))
+        get_value(mut w, v)
+        i64_const(mut w.out, int.widen(arms.len))
+        op1(mut w, 0x54)
+        op1(mut w, 0x1b)
+        op1(mut w, 0xa7)
+        op1(mut w, 0x0e)
+        leb(mut w.out, int.widen(arms.len))
+        for label in labels {
+            leb(mut w.out, w.labels - 1 - label)
+        }
+        return
+    }
+    // Written last to first, since the last pushed is written first.
+    ir.push(mut work, Follow(edge: otherwise.id, from: t))
+    let first: u64 = int.widen(arms.start)
+    let mut i = ir.end(arms)
+    while i > first {
+        i -= 1
+        ir.push(mut work, Case(value: v.id, key: b.arms[i].key, edge: b.arms[i].edge.id, from: t))
+    }
+}
+
+fn terminator(
+    mut w: Writer,
+    links: Links,
+    mut sites: Sites,
+    s: Shaped,
+    b: ir.Body,
+    mut work: List[Work],
+    t: u64,
+) -> Result[(), String] {
+    match b.blocks[t].term {
+        ir.Jump(e) => follow(mut w, s, b, mut work, e.id, t),
+        ir.Branch(condition: c, yes: y, no: n) => {
+            condition(mut w, b, c)
+            if let Some(label) = plain_label(w, s, b, y, t) {
+                branch(mut w, 0x0d, label)
+                follow(mut w, s, b, mut work, n.id, t)
+            } else if let Some(label) = plain_label(w, s, b, n, t) {
+                op1(mut w, 0x45)
+                branch(mut w, 0x0d, label)
+                follow(mut w, s, b, mut work, y.id, t)
+            } else {
+                open(mut w, 0x04)
+                ir.push(mut work, End)
+                ir.push(mut work, Follow(edge: n.id, from: t))
+                ir.push(mut work, Else)
+                follow(mut w, s, b, mut work, y.id, t)
+            }
+        }
+        ir.Switch(value: v, arms: arms, otherwise: o) => {
+            switch(mut w, s, b, mut work, t, v, arms, o)
+        }
+        ir.Return(r) => {
+            if r.len > 2 {
+                return Error("too many result words")
+            }
+            for i in 0u64 .. int.widen(r.len) {
+                get_value(mut w, b.pool[int.widen(r.start) + i])
+                op_index(
+                    mut w,
+                    0x24,
+                    if i == 0 {
+                        FIRST
+                    } else {
+                        SECOND
+                    },
+                )
+            }
+            number32(mut w, 0)
+            if w.framed {
+                let x = status_local(mut w)
+                set_temp(mut w, x)
+                leave(mut w, 0x0c, None)
+            } else {
+                op1(mut w, 0x0f)
+            }
+        }
+        ir.Raise(cause: cause, cleanup: cleanup) => {
+            let site = if t < list.len(b.raises) {
+                site_id(mut sites, b, b.raises[t])
+            } else {
+                0
+            }
+            match cause {
+                ir.Bounds | ir.Unwrap(_) => raise(mut w, direct.cause_code(cause), site),
+                ir.Recorded => raise(mut w, 255, 0),
+                _ => return Error("unbound failure"),
+            }
+            match cleanup {
+                Some(c) => go(mut w, s, mut work, int.widen(c.id), t),
+                None => leave(mut w, 0x0c, None),
+            }
+        }
+        ir.Propagate => leave(mut w, 0x0c, None),
+        ir.Unreachable => op1(mut w, 0x00),
+    }
+    Ok(())
+}
+
+fn tree(
+    mut w: Writer,
+    links: Links,
+    mut sites: Sites,
+    s: Shaped,
+    b: ir.Body,
+) -> Result[(), String] {
+    let mut work: List[Work] = [Node(0)]
+    while let Some(next) = ir.pop(mut work) {
+        match next {
+            Node(t) => {
+                if s.header[t] {
+                    w.loop_at[t] = w.labels
+                    open(mut w, 0x03)
+                    ir.push(mut work, End)
+                }
+                let mut held: List[u64] = ir.empty_list()
+                for y in s.children[t] {
+                    if s.labelled[y] {
+                        ir.push(mut held, y)
+                    }
+                }
+                // Children are in rank order, so the last opens the outermost block.
+                let mut i = list.len(held)
+                while i > 0 {
+                    i -= 1
+                    w.block_at[held[i]] = w.labels
+                    open(mut w, 0x02)
+                    ir.push(mut work, Node(held[i]))
+                    ir.push(mut work, End)
+                }
+                ir.push(mut work, Inside(t))
+            }
+            Inside(t) => {
+                for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                    instruction(mut w, links, mut sites, b, k)?
+                }
+                terminator(mut w, links, mut sites, s, b, mut work, t)?
+            }
+            Follow(edge: e, from: t) => follow(mut w, s, b, mut work, e, t),
+            Case(value: v, key: key, edge: e, from: t) => {
+                get_value(mut w, ir.ValueId(id: v))
+                i64_const(mut w.out, key)
+                op1(mut w, 0x51)
+                if let Some(label) = plain_label(w, s, b, ir.EdgeId(id: e), t) {
+                    branch(mut w, 0x0d, label)
+                } else {
+                    open(mut w, 0x04)
+                    ir.push(mut work, End)
+                    follow(mut w, s, b, mut work, e, t)
+                }
+            }
+            Else => op1(mut w, 0x05),
+            End => close(mut w),
+        }
+    }
+    Ok(())
+}
+
+fn count_uses(b: ir.Body, order: List[u64], names: u64) -> List[u32] {
+    let mut uses: List[u32] = ir.empty_list()
+    ir.fill(mut uses, names, 0u32)
+    let mut at: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in order {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.operands(b, b.insts[k], mut at, mut defs)
+            list.clear(mut defs)
+        }
+        if let ir.Switch(value: v, ..) = b.blocks[t].term {
+            // Each comparison reads the key again.
+            ir.push(mut at, ir.value_name(v))
+        }
+        ir.terminator_uses(b, t, mut at)
+        for x in at {
+            uses[x] += 1
+        }
+        list.clear(mut at)
+    }
+    uses
+}
+
+fn leaves(b: ir.Body) -> bool {
+    for row in b.calls {
+        if let ir.Direct(_) = row.callee {
+            return false
+        }
+    }
+    true
+}
+
+// Where the entry block checks the stack, and the place that check names.
+fn entry_check(b: ir.Body) -> (u64, u64) {
+    for k in int.widen(b.blocks[0].insts.start) .. ir.end(b.blocks[0].insts) {
+        if let ir.Call(call: c) = b.insts[k] {
+            let row = b.calls[int.widen(c.id)]
+            let ir.Runtime(r) = row.callee else {
+                return (NONE, 0)
+            }
+            if ir.spelled(b, r, "task_stack_check") && row.args.len == 1 {
+                if let ir.ByValue(v) = b.args[int.widen(row.args.start)] {
+                    for inst in b.insts {
+                        if let ir.Const(result: x, bits: bits) = inst {
+                            if x == v {
+                                return (k, bits)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (NONE, 0)
+}
+
+// A leaf's frame up to this size needs no check: the stack keeps as much below its limit.
+pub const LEAF_ROOM: u64 = 4096
+
+// What a call costs the stack beyond its slots and locals.
+const RECORD: u64 = 64
+
+// The code entry of body `b`, its size, locals and instructions.
+pub fn function(b: ir.Body, links: Links, mut sites: Sites) -> Result[Bytes, String] {
+    let s = shape(b)?
+    let names = ir.names(b)
+    let homes = match direct.allocate(b, ir.empty_list()) {
+        Ok(take h) => h,
+        Error(_) => return Error("function too large"),
+    }
+    let mut keys: List[u64] = ir.empty_list()
+    for name in 0u64 .. names {
+        let home = match homes.locs[name] {
+            machine.Slot(at) => at * 2 + 1024,
+            machine.Reg(r) => int.widen(r) * 2,
+        }
+        let address = name >= int.widen(b.values)
+        ir.push(
+            mut keys,
+            home
+                + if address {
+                    1
+                } else {
+                    0
+                },
+        )
+    }
+    let mut constants: List[Option[u64]] = ir.empty_list()
+    let mut compares: List[Option[u64]] = ir.empty_list()
+    for _ in 0u64 .. names {
+        ir.push(mut constants, None)
+        ir.push(mut compares, None)
+    }
+    for inst in b.insts {
+        if let ir.Const(result: r, bits: bits) = inst {
+            constants[ir.value_name(r)] = Some(bits)
+        }
+    }
+    let uses = count_uses(b, s.order, names)
+    for t in s.order {
+        let range = b.blocks[t].insts
+        if range.len == 0 {
+            continue
+        }
+        if let ir.Branch(condition: c, ..) = b.blocks[t].term {
+            let k = ir.end(range) - 1
+            if let ir.Compare(result: r, ..) = b.insts[k] {
+                if r == c && uses[ir.value_name(r)] == 1 {
+                    compares[ir.value_name(r)] = Some(k)
+                }
+            }
+        }
+    }
+    let params: u64 = int.widen(b.blocks[0].params.len)
+    let mut block_at: List[u64] = ir.empty_list()
+    let mut loop_at: List[u64] = ir.empty_list()
+    ir.fill(mut block_at, list.len(b.blocks), NONE)
+    ir.fill(mut loop_at, list.len(b.blocks), NONE)
+    let mut slots: List[u64] = ir.empty_list()
+    let starts = direct.slot_starts(b)
+    let words = starts[list.len(starts) - 1]
+    for i in 1u64 .. list.len(starts) {
+        // A slot's home is the lowest address of its words, which fall as they are counted.
+        ir.push(mut slots, 8 * (words - starts[i]))
+    }
+    let leaf = leaves(b) && 8 * words <= LEAF_ROOM
+    let (guard, guarded) = entry_check(b)
+    let mut w = Writer(
+        out: ir.empty_list(),
+        params,
+        types: ir.empty_list(),
+        homes: map.new(),
+        keys: take keys,
+        uses: take uses,
+        constants: take constants,
+        compares: take compares,
+        slots: take slots,
+        set_at: NONE,
+        set_local: 0,
+        set_value: NONE,
+        labels: 0,
+        block_at: take block_at,
+        loop_at: take loop_at,
+        fp: 0,
+        status: 0,
+        framed: !leaf || words != 0,
+        guard,
+        exits: false,
+    )
+    if words != 0 {
+        w.fp = new_local(mut w, I32)
+    }
+    for i in 0u64 .. params {
+        let name = ir.value_name(ir.param(b, 0, i))
+        if w.uses[name] == 0 {
+            continue
+        }
+        let key = w.keys[name]
+        if option.is_some(ir.map_get(w.homes, key)) {
+            let x = local_of(mut w, name)
+            get_temp(mut w, ir.narrow(i))
+            set_temp(mut w, x)
+        } else {
+            ir.map_insert(mut w.homes, key, ir.narrow(i))
+        }
+    }
+    open(mut w, 0x02)
+    if !leaf {
+        let _ = status_local(mut w)
+        w.exits = true
+    }
+    let body_at = list.len(w.out)
+    tree(mut w, links, mut sites, s, b)?
+    close(mut w)
+    let size = if leaf {
+        8 * words
+    } else {
+        8 * (words + list.len(w.types)) + RECORD
+    }
+    if !w.exits {
+        op1(mut w, 0x00)
+    } else {
+        if w.framed {
+            op_index(mut w, 0x23, STACK)
+            number32(mut w, ir.narrow(size))
+            op1(mut w, 0x6a)
+            op_index(mut w, 0x24, STACK)
+        }
+        let x = status_local(mut w)
+        get_temp(mut w, x)
+    }
+    let mut locals: Bytes = ir.empty_list()
+    let mut groups = 0u64
+    let mut i = 0u64
+    while i < list.len(w.types) {
+        let mut n = i
+        while n < list.len(w.types) && w.types[n] == w.types[i] {
+            n += 1
+        }
+        leb(mut locals, n - i)
+        ir.put_byte(mut locals, w.types[i])
+        groups += 1
+        i = n
+    }
+    let mut code: Bytes = ir.empty_list()
+    leb(mut code, groups)
+    ir.put_bytes(mut code, locals)
+    ir.put_bytes(mut code, list.slice(w.out, 0, body_at))
+    // The frame's size counts the locals, which are known only here.
+    if w.framed && leaf {
+        ir.put_byte(mut code, 0x23)
+        leb(mut code, int.widen(STACK))
+        i32_const(mut code, ir.narrow(size))
+        ir.put_bytes2(mut code, 0x6b, 0x22)
+        leb(mut code, int.widen(w.fp))
+        ir.put_byte(mut code, 0x24)
+        leb(mut code, int.widen(STACK))
+    } else if w.framed {
+        i32_const(mut code, ir.narrow(size))
+        i32_const(mut code, place_id(mut sites, guarded))
+        ir.put_byte(mut code, 0x10)
+        leb(mut code, int.widen(links.enter))
+        ir.put_byte(mut code, 0x22)
+        let x = status_local(mut w)
+        leb(mut code, int.widen(x))
+        ir.put_bytes2(mut code, 0x0d, 0)
+        if words != 0 {
+            ir.put_byte(mut code, 0x23)
+            leb(mut code, int.widen(STACK))
+            ir.put_byte(mut code, 0x21)
+            leb(mut code, int.widen(w.fp))
+        }
+    }
+    ir.put_bytes(mut code, list.slice(w.out, body_at, list.len(w.out)))
+    ir.put_byte(mut code, 0x0b)
+    let mut out: Bytes = ir.empty_list()
+    leb(mut out, list.len(code))
+    ir.put_bytes(mut out, code)
+    Ok(take out)
+}

@@ -19,5 +19,5 @@ The Rust corpus compares each published source against the customer bytes,
 checks relative dependencies and runs the plain and Tap consumers. The Node
 corpus replays the generated JavaScript client against Runner.
 
-The `scalar_compute_loader_fits_release_ceiling` law in `tools/sdk-compute`
-checks that the combined scalar index and codec stay below 32,768 bytes.
+`hirsel sdk ts` for a Compute module refuses to write a scalar loader, the
+index and codec together, of 32,768 bytes or more.

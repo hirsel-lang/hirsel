@@ -19,4 +19,4 @@ Hirsel is pre-1.0, so disk layouts, wire protocols, and CLI schemas can break cl
 - Freeze the Store disk format, Runner wire protocol, and CLI JSON envelope with tested upgrade paths.
 - Complete macOS Apple Silicon qualification for Places alongside Linux x86-64 and ARM64.
 - Qualify multi-host Fleet placement for 1.0 and add independent witnesses to the public package registry.
-- Extend built-in Wasm32 compute builds from stateless scalar exports to the full compute export contract and SDK bindings.
+- Extend native compute libraries from stateless scalar exports to the full compute export contract and Swift bindings.

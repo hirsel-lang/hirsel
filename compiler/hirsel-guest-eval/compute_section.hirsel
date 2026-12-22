@@ -273,13 +273,6 @@ fn scalar_fingerprints(count: u32) -> Result[Bytes, String] {
     Ok(take pair)
 }
 
-pub fn scalar_wasm(
-    facts: List[(String, List[String], Bytes, List[String])],
-    limits: (u32, u32, u32, u32),
-) -> Result[Bytes, String] {
-    compute_section(scalar_request(facts, limits, "wasm32-unknown-unknown")?)
-}
-
 pub fn scalar_native(
     facts: List[(String, List[String], Bytes, List[String])],
     limits: (u32, u32, u32, u32),
@@ -293,7 +286,7 @@ fn scalar_request(
     limits: (u32, u32, u32, u32),
     target: String,
 ) -> Result[ComputeRequest, String] {
-    let scalar = "{\"definitions\":[],\"root\":[6]}"
+    let scalar = "{\"definitions\":[],\"key\":false,\"root\":[6]}"
     let mut entries: List[ComputeEntry] = []
     for (definition, path, revision, names) in facts {
         let mut parameters: List[String] = []
@@ -329,5 +322,184 @@ fn scalar_request(
         private_memory: false,
         map_key: false,
         max_depth: 1,
+    ))
+}
+
+// The types a canonical schema writes at `at`, as the descriptor spells them.
+fn push_schema_type(mut out: String, raw: Bytes, mut at: u64) {
+    let op = raw[at]
+    at += 1
+    string.push(mut out, "[\(op)")
+    if op == 18 {
+        let count: u32 = list.word_le(raw, at)
+        at += 4
+        string.push(mut out, ",[")
+        push_schema_types(mut out, raw, mut at, count)
+        string.push(mut out, "]")
+    } else if op == 19 {
+        let index: u32 = list.word_le(raw, at)
+        at += 4
+        string.push(mut out, ",\(index)")
+    } else {
+        let count = if op == 14 || op == 16 {
+            1u32
+        } else if op == 15 || op == 17 {
+            2
+        } else {
+            0
+        }
+        for _ in 0u32 .. count {
+            string.push(mut out, ",")
+            push_schema_type(mut out, raw, mut at)
+        }
+    }
+    string.push(mut out, "]")
+}
+
+fn push_schema_types(mut out: String, raw: Bytes, mut at: u64, count: u32) {
+    for i in 0u32 .. count {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        push_schema_type(mut out, raw, mut at)
+    }
+}
+
+fn schema_count(raw: Bytes, mut at: u64) -> u32 {
+    let count: u32 = list.word_le(raw, at)
+    at += 4
+    count
+}
+
+fn schema_name(raw: Bytes, mut at: u64) -> String {
+    let n: u64 = int.widen(schema_count(raw, mut at))
+    let start = at
+    at += n
+    clone(option.unwrap(string.view_utf8(list.slice(raw, start, at))))
+}
+
+// One definition: its path, its arguments, then its kind and body.
+fn push_schema_definition(mut out: String, raw: Bytes, mut at: u64) {
+    let name = schema_name(raw, mut at)
+    let arguments = schema_count(raw, mut at)
+    string.push(mut out, "{\"arguments\":[")
+    push_schema_types(mut out, raw, mut at, arguments)
+    string.push(mut out, "],\"body\":")
+    let kind = raw[at]
+    at += 1
+    if kind == 2 {
+        push_schema_type(mut out, raw, mut at)
+    } else {
+        string.push(mut out, "[")
+        for i in 0u32 .. schema_count(raw, mut at) {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            let removed = if raw[at] == 1 {
+                "true"
+            } else {
+                "false"
+            }
+            at += 1
+            let entry = schema_name(raw, mut at)
+            if kind == 0 {
+                string.push(mut out, "{\"name\":")
+                std.json.push_quoted(mut out, entry)
+                string.push(mut out, ",\"removed\":\(removed),\"type\":")
+                push_schema_type(mut out, raw, mut at)
+            } else {
+                let fields = schema_count(raw, mut at)
+                string.push(mut out, "{\"fields\":[")
+                push_schema_types(mut out, raw, mut at, fields)
+                string.push(mut out, "],\"name\":")
+                std.json.push_quoted(mut out, entry)
+                string.push(mut out, ",\"removed\":\(removed)")
+            }
+            string.push(mut out, "}")
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, ",\"kind\":\(kind),\"name\":")
+    std.json.push_quoted(mut out, name)
+    string.push(mut out, "}")
+}
+
+// Canonical schema bytes (SEM-10) as the descriptor's JSON.
+fn schema_json(raw: Bytes) -> String {
+    let mut at = 1u64
+    let mut out = "{\"definitions\":["
+    for i in 0u32 .. schema_count(raw, mut at) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        push_schema_definition(mut out, raw, mut at)
+    }
+    string.push(mut out, "],\"key\":false,\"root\":")
+    push_schema_type(mut out, raw, mut at)
+    string.push(mut out, "}")
+    out
+}
+
+fn fact_schema(facts: Bytes, mut at: u64) -> String {
+    let n: u64 = list.word_le(facts, at)
+    let start = at + 8
+    at = start + n
+    schema_json(list.slice(facts, start, at))
+}
+
+// The descriptor section of a compute module. `facts` holds, for each export in order, its
+// fingerprints and the length-prefixed schemas of its parameters and result.
+pub fn module_section(
+    exports: List[(String, List[String], Bytes, List[String], u8, bool)],
+    facts: Bytes,
+    state: Option[String],
+    items: List[String],
+    sites: List[(u32, u32)],
+    limits: (u32, u32, u32, u32),
+    keyed: bool,
+) -> Result[Bytes, String] {
+    let mut at = 0u64
+    let mut entries: List[ComputeEntry] = []
+    for (definition, path, revision, names, role, grants) in exports {
+        let fingerprints = clone(list.slice(facts, at, at + 80))
+        at += 80
+        let mut parameters: List[String] = []
+        for _ in names {
+            list.push(mut parameters, fact_schema(facts, mut at))
+        }
+        list.push(
+            mut entries,
+            ComputeEntry(
+                definition: clone(definition),
+                path: clone(path),
+                revision: std.hex.encode(revision),
+                role: role,
+                packet_grants: grants,
+                parameters: take parameters,
+                parameter_names: clone(names),
+                result: fact_schema(facts, mut at),
+                fingerprints: take fingerprints,
+            ),
+        )
+    }
+    if at != list.len(facts) {
+        return Error("trailing compute schema facts")
+    }
+    compute_section(ComputeRequest(
+        abi: 2,
+        target: "wasm32-unknown-unknown",
+        layout: "form-wasm32-v1",
+        features: ["sign-ext", "bulk-memory", "nontrapping-fptoint", "simd128"],
+        state: clone(state),
+        entries: take entries,
+        items: clone(items),
+        sites: clone(sites),
+        memory_pages: limits.0,
+        stack_bytes: limits.1,
+        cleanup_bytes: limits.2,
+        wire_bytes: limits.3,
+        private_memory: false,
+        map_key: keyed,
+        max_depth: 256,
     ))
 }

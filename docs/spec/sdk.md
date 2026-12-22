@@ -1532,7 +1532,8 @@ messageOffset:u32, messageBytes:u32` in that order. Unused words are zero.
 
 | Kind | Code | Payload |
 | --- | --- | --- |
-| Overflow, Bounds, Division, Unwrap | 1, 2, 3, 4 | Site. |
+| Overflow, Bounds, Division | 1, 2, 3 | Site. |
+| Unwrap | 4 | Site and the message span of the rendered error, at most 256 bytes. |
 | Fail | 5 | Site and message span. |
 | Cancelled | 6 | Site. |
 | Capacity | 7 | Site, requested bytes in a and available bytes in b. |
@@ -1652,14 +1653,14 @@ added, less that of the storage it freed.
 
 ## Freestanding compute bindings
 
-Standalone `hirsel` encodes stateless scalar Wasm32 compute modules directly
-through [`hirsel build`](cli.md#wasm-compute) without an external linker,
-refuses stateful exports, and refuses Compute bindings in
-`sdk ts`. This section specifies the TypeScript binding contract for the full
-compute call ABI v2 surface.
+`hirsel sdk ts` encodes a Wasm32 compute module as
+[`hirsel build`](cli.md#wasm-compute) does and writes TypeScript bindings for it.
 
 `hirsel sdk ts DIR --target wasm32-unknown-unknown --entry DEFINITION --output OUT`
 writes ES modules and `compute.wasm`. The default output is `sdk/compute/`.
+`OUT` may lie outside the working directory, as an absolute path or through
+`..`. Its files are then written one at a time, and running the command again
+completes a directory that an interrupted run left partly written.
 The build and SDK commands use the same checked exports, including the package's
 `compute_exports` when no `--entry` options are given, state type, codecs and
 fixed memory profile. The generator publishes the directory after

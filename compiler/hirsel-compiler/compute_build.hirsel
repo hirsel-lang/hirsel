@@ -1,0 +1,831 @@
+// A compute module for the exports a package selects: their roles, a generated package of
+// frame adapters, the code those adapters reach and the descriptor that names it all.
+
+// What the descriptor records of one export, in entry order.
+pub type Export {
+    definition: String,
+    path: List[String],
+    revision: Bytes,
+    names: List[String],
+    role: u8,
+    grants: bool,
+}
+
+pub type Product {
+    exports: List[Export],
+    // Each export's fingerprints, then the schemas of its parameters and of its result.
+    facts: Bytes,
+    state: Option[String],
+    // The definitions failure sites are in, and each site's definition and byte offset.
+    items: List[String],
+    sites: List[(u32, u32)],
+    limits: (u32, u32, u32, u32),
+    keyed: bool,
+}
+
+pub fn rows(p: Product) -> List[(String, List[String], Bytes, List[String], u8, bool)] {
+    let mut out: List[(String, List[String], Bytes, List[String], u8, bool)] = ir.empty_list()
+    for e in p.exports {
+        ir.push(
+            mut out,
+            (
+                ir.dup(e.definition),
+                clone(e.path),
+                ir.dup(e.revision),
+                clone(e.names),
+                e.role,
+                e.grants,
+            ),
+        )
+    }
+    out
+}
+
+// One export before its adapter exists.
+type Selected {
+    row: u64,
+    export: Export,
+    // Its part of the request the adapter generator reads.
+    request: Bytes,
+}
+
+const FACTS_BYTES: u32 = 16777216
+
+fn put_text(mut out: Bytes, value: String) {
+    ir.put_word_le(mut out, string.byte_len(value))
+    ir.put_bytes(mut out, string.as_bytes(value))
+}
+
+fn flag(value: bool) -> u8 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+fn put_tag(mut out: Bytes, value: Option[u64]) {
+    match value {
+        Some(n) => {
+            ir.put_byte(mut out, 1)
+            ir.put_word_le(mut out, n)
+        }
+        None => ir.put_byte(mut out, 0),
+    }
+}
+
+// A definition as its package's name, its module and its own name.
+fn put_path(mut out: Bytes, m: source.syntax.Module, unit: u32, name: u32) {
+    let u = view m.units[int.widen(unit)]
+    let id = view m.packages[int.widen(u.package)].id
+    put_text(
+        mut out,
+        match string.rsplit_once(id, "@") {
+            Some((before, _)) => before,
+            None => id,
+        },
+    )
+    ir.put_word_le(mut out, list.len(u.module))
+    for part in u.module {
+        put_text(mut out, part)
+    }
+    put_text(mut out, check.token_text(m, name))
+}
+
+fn checked(input: check.MemberInput) -> Result[(source.syntax.Module, check.Checked), String] {
+    let mut next = check.source_reads(false)
+    let mut m = check.read_member(input, 67108864, check.source_reads(false), mut next)
+        ?=> |_| "invalid compute source"
+    closed.wasm_target(mut m) ?=> |_| "cannot bind wasm32-unknown-unknown target constants"
+    let mut c = check.check_entry(mut m, Some(check.eval_library_entry(input)))
+        ?=> |r| clone(r.message)
+    compute_scalar.specialize(mut m, mut c)
+    if list.contains(c.kind, check.CODE_REVISION) {
+        check.lay_out_descriptors(m, mut c, check.CODE_REVISION) ?=> |r| clone(r.message)
+    }
+    Ok((take m, take c))
+}
+
+fn composite(t: u32) -> bool {
+    int.widen(t) >= types.FIRST_COMPOSITE
+}
+
+// The types a value of `t` holds directly.
+fn parts(m: source.syntax.Module, c: check.Checked, t: u32, mut out: List[u32]) {
+    if !composite(t) {
+        return
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let fields = m.records[int.widen(r)].fields
+            for k in check.low(fields) .. check.high(fields) {
+                ir.push(mut out, c.field_ty[k])
+            }
+        }
+        types.SumOf(x) => {
+            let variants = m.sums[int.widen(x)].variants
+            for v in check.low(variants) .. check.high(variants) {
+                let fields = m.variants[v].fields
+                for k in check.low(fields) .. check.high(fields) {
+                    ir.push(mut out, c.field_ty[k])
+                }
+            }
+        }
+        types.MapOf(k: k, v: v) => {
+            ir.push(mut out, k)
+            ir.push(mut out, v)
+        }
+        types.ResultOf(ok: ok, err: err) => {
+            ir.push(mut out, ok)
+            ir.push(mut out, err)
+        }
+        types.TupleOf(..) => {
+            for item in types.items(c.tys, t) {
+                ir.push(mut out, item)
+            }
+        }
+        types.InlineOf(element: e, ..) | types.SimdOf(lane: e, ..) => ir.push(mut out, e),
+        types.OptionViewOf(payload: e, ..) => ir.push(mut out, e),
+        types.SecretOf(e)
+            | types.ListOf(e)
+            | types.DequeOf(e)
+            | types.ColumnsOf(e)
+            | types.OptionOf(e)
+            | types.BoxOf(e)
+            | types.ArcOf(e)
+            | types.RcOf(e)
+            | types.CellOf(e)
+            | types.SharedOf(e) => ir.push(mut out, e),
+        _ => {}
+    }
+}
+
+// Whether `t` or a type it holds satisfies `test`.
+fn holds(m: source.syntax.Module, c: check.Checked, t: u32, test: scoped fn(u32) -> bool) -> bool {
+    option.is_some(holding(m, c, t, test))
+}
+
+// The first type `t` is made of that passes `test`.
+fn holding(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    test: scoped fn(u32) -> bool,
+) -> Option[u32] {
+    let mut pending: List[u32] = ir.empty_list()
+    let mut seen: Map[u32, bool] = map.new()
+    ir.push(mut pending, t)
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let next = pending[at]
+        at += 1
+        if ir.map_contains(seen, next) {
+            continue
+        }
+        ir.map_insert(mut seen, next, true)
+        if test(next) {
+            return Some(next)
+        }
+        parts(m, c, next, mut pending)
+    }
+    None
+}
+
+fn capability(c: check.Checked, t: u32) -> bool {
+    if composite(t) {
+        return match c.tys[int.widen(t)] {
+            types.SecretOf(_)
+                | types.ServedOf(_)
+                | types.CallOf(_)
+                | types.SenderOf(_)
+                | types.ReceiverOf(_)
+                | types.ClientOf(_)
+                | types.InboxOf(_)
+                | types.TaskOf(_)
+                | types.LatestOf(_)
+                | types.PublisherOf(_)
+                | types.ReaderOf(_) => true,
+            _ => false,
+        }
+    }
+    check.program_capability(t) != 0 || types.is_grant(t) || types.is_held(t)
+}
+
+fn callable(c: check.Checked, t: u32) -> bool {
+    if !composite(t) {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.CallableOf(..) | types.StaticFnOf(_) | types.CodeOf(_) => true,
+        _ => false,
+    }
+}
+
+// Whether a value of `t` itself is a resource, or lives in a region or another value.
+fn confined(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if !composite(t) {
+        return types.is_owned_handle(t)
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let row = view m.records[int.widen(r)]
+            row.is_resource || row.is_scoped
+        }
+        types.SumOf(x) => m.sums[int.widen(x)].is_scoped,
+        types.ViewParamOf(_)
+            | types.OptionViewOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..) => true,
+        _ => false,
+    }
+}
+
+// The fixed encoding of a scalar, as the adapter generator numbers them.
+fn tag(t: u32) -> Option[u64] {
+    if t == types.UNIT {
+        return Some(0)
+    }
+    if t == types.BOOL {
+        return Some(1)
+    }
+    if t == types.CHAR {
+        return Some(2)
+    }
+    let order = [
+        types.U8,
+        types.U16,
+        types.U32,
+        types.U64,
+        types.I8,
+        types.I16,
+        types.I32,
+        types.I64,
+        types.F32,
+        types.F64,
+    ]
+    let mut code = 3u64
+    for row in order {
+        if row == t {
+            return Some(code)
+        }
+        code += 1
+    }
+    None
+}
+
+// Whether a type has a codec, given that the types it holds have one.
+fn encodes(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    if !composite(t) {
+        return t == types.STRING || t == types.NEVER || t == types.CAPACITY || tag(t) != None
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => check.declares(m, m.records[int.widen(r)].bounds, "codec"),
+        types.SumOf(x) => check.declares(m, m.sums[int.widen(x)].bounds, "codec"),
+        types.ListOf(_)
+            | types.DequeOf(_)
+            | types.MapOf(..)
+            | types.OptionOf(_)
+            | types.InlineOf(..)
+            | types.SimdOf(..)
+            | types.ResultOf(..)
+            | types.TupleOf(..)
+            | types.BoxOf(_) => true,
+        _ => false,
+    }
+}
+
+// The state type: a record or sum of the selected package, by definition path.
+type State {
+    is_record: bool,
+    row: u32,
+    unit: u32,
+    name: u32,
+}
+
+fn is_state(c: check.Checked, state: Option[State], t: u32) -> bool {
+    let Some(s) = state else {
+        return false
+    }
+    if !composite(t) {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => s.is_record && r == s.row,
+        types.SumOf(x) => !s.is_record && x == s.row,
+        _ => false,
+    }
+}
+
+// The state type, and what the declaration says of it for the signature rules.
+fn find_state(
+    m: source.syntax.Module,
+    c: check.Checked,
+    path: String,
+    selected: u32,
+) -> (Option[State], Bytes) {
+    for i in 0u64 .. list.len(m.records) {
+        let r = view m.records[i]
+        if check.item_path(m, r.unit, r.name) == path {
+            let local = m.units[int.widen(r.unit)].package == selected
+            return (
+                Some(State(is_record: true, row: ir.narrow(i), unit: r.unit, name: r.name)),
+                [
+                    0,
+                    flag(local),
+                    flag(r.generics.len != 0),
+                    flag(!r.is_resource && !r.is_scoped),
+                    0,
+                    flag(r.visibility == source.syntax.PUBLIC),
+                ],
+            )
+        }
+    }
+    for i in 0u64 .. list.len(m.sums) {
+        let r = view m.sums[i]
+        if check.item_path(m, r.unit, r.name) == path {
+            let local = m.units[int.widen(r.unit)].package == selected
+            return (
+                Some(State(is_record: false, row: ir.narrow(i), unit: r.unit, name: r.name)),
+                [
+                    0,
+                    flag(local),
+                    flag(r.generics.len != 0),
+                    flag(!r.is_scoped),
+                    0,
+                    flag(r.visibility == source.syntax.PUBLIC),
+                ],
+            )
+        }
+    }
+    (None, [0])
+}
+
+// The reply to an accepted request, or the refusal the reply spells.
+fn decided(take reply: Bytes) -> Result[Bytes, String] {
+    if !list.is_empty(reply) && reply[0] == 0 {
+        return Ok(take reply)
+    }
+    Error(result.unwrap(ir.from_utf8(take reply)))
+}
+
+fn boundary(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    signature: scoped fn(Bytes) -> Bytes,
+) -> Result[(), String] {
+    let request: Bytes = [
+        2,
+        flag(holds(
+            m,
+            c,
+            t,
+            scoped fn(x) {
+                capability(c, x)
+            },
+        )),
+        flag(holds(
+            m,
+            c,
+            t,
+            scoped fn(x) {
+                callable(c, x)
+            },
+        )),
+        flag(confined(m, c, t)),
+    ]
+    let _ = decided(signature(request)) ?=> |why| ir.cat3(why, " ", types.type_text(m, c.tys, t))
+    if let Some(part) = holding(
+        m,
+        c,
+        t,
+        scoped fn(x) {
+            !encodes(m, c, x)
+        },
+    ) {
+        return Error(ir.cat2(types.type_text(m, c.tys, part), " is not declared codec"))
+    }
+    Ok(())
+}
+
+fn select(
+    m: source.syntax.Module,
+    c: check.Checked,
+    name: String,
+    selected: u32,
+    state: Option[State],
+    mut opened: Option[u32],
+    signature: scoped fn(Bytes) -> Bytes,
+) -> Result[Selected, String] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. list.len(m.functions) {
+        let unit = view m.units[int.widen(m.functions[i].unit)]
+        if unit.package == selected && check.def_path(m, i) == name {
+            found = Some(i)
+            break
+        }
+    }
+    let Some(i) = found else {
+        return Error("compute entry not found")
+    }
+    let f = view m.functions[i]
+    if f.visibility != source.syntax.PUBLIC {
+        return Error("compute requires a public function")
+    }
+    let sign = view c.signatures[i]
+    let anchored = match f.result {
+        Some(id) => id.anchor != source.syntax.NO_TOKEN,
+        None => false,
+    }
+    let pair = types.result_parts(c.tys, sign.result)
+    let mut request: Bytes = [
+        1,
+        flag(f.waits),
+        flag(f.test),
+        flag(f.generics.len != 0 || check.signature_only(f)),
+        flag(anchored),
+        1,
+        flag(is_state(c, state, sign.result)),
+        flag(holds(
+            m,
+            c,
+            sign.result,
+            scoped fn(x) {
+                is_state(c, state, x)
+            },
+        )),
+        match pair {
+            Some((ok, _)) => flag(is_state(c, state, ok)),
+            None => 0,
+        },
+        match pair {
+            Some((_, err)) => flag(holds(
+                m,
+                c,
+                err,
+                scoped fn(x) {
+                    is_state(c, state, x)
+                },
+            )),
+            None => 0,
+        },
+    ]
+    for k in 0u64 .. list.len(sign.params) {
+        let t = sign.params[k]
+        ir.put_byte(mut request, flag(sign.modes[k] == source.syntax.MUT))
+        ir.put_byte(mut request, flag(sign.modes[k] == source.syntax.TAKE))
+        ir.put_byte(mut request, flag(is_state(c, state, t)))
+        ir.put_byte(
+            mut request,
+            flag(holds(
+                m,
+                c,
+                t,
+                scoped fn(x) {
+                    is_state(c, state, x)
+                },
+            )),
+        )
+        ir.put_byte(
+            mut request,
+            flag(types.program_grant_kind(c.tys, t) == types.SECRET_BYTES_GRANT),
+        )
+    }
+    let plan = decided(signature(request))?
+    let role = match plan[1] {
+        b'C' => compute_module.CALL,
+        b'O' => compute_module.OPEN,
+        b'S' => compute_module.STEP,
+        _ => compute_module.VIEW,
+    }
+    let grants = plan[3] == 1
+    let mut out: Bytes = ir.empty_list()
+    put_path(mut out, m, f.unit, f.name)
+    ir.put_byte(mut out, role)
+    ir.put_byte(mut out, flag(grants))
+    let mut names: List[String] = ir.empty_list()
+    let skip: u64 = int.widen(plan[2])
+    ir.put_word_le(mut out, list.len(sign.params) - skip)
+    for k in skip .. list.len(sign.params) {
+        boundary(m, c, sign.params[k], signature)?
+        ir.put_byte(
+            mut out,
+            if sign.modes[k] == source.syntax.TAKE {
+                1
+            } else if sign.modes[k] == source.syntax.BYTE_COUNT {
+                2
+            } else if sign.modes[k] == source.syntax.STEP_COUNT {
+                3
+            } else {
+                0
+            },
+        )
+        put_tag(mut out, tag(sign.params[k]))
+        ir.push(mut names, check.token_text(m, m.params[check.low(f.params) + k].name))
+    }
+    if role == compute_module.OPEN {
+        let made = match pair {
+            Some((ok, err)) => {
+                boundary(m, c, err, signature)?
+                put_tag(mut out, None)
+                ok
+            }
+            None => {
+                put_tag(mut out, Some(0))
+                sign.result
+            }
+        }
+        opened = Some(made)
+    } else {
+        boundary(m, c, sign.result, signature)?
+        put_tag(mut out, tag(sign.result))
+    }
+    let mut path = clone(m.units[int.widen(f.unit)].module)
+    ir.push(mut path, check.token_text(m, f.name))
+    Ok(Selected(
+        row: i,
+        export: Export(
+            definition: ir.dup(name),
+            path: take path,
+            revision: release.launch_revision(m, c, ir.narrow(i))?,
+            names: take names,
+            role: role,
+            grants: grants,
+        ),
+        request: take out,
+    ))
+}
+
+// The generated package's text before its adapters.
+fn template() -> String {
+    #|fn decode_error(e: std.codec.DecodeError, mut detail: u64) -> u32 {
+    #|    let (kind, offset) = match e {
+    #|        Truncated(n) => (16u32, n),
+    #|        Invalid(n) => (17u32, n),
+    #|        Utf8(n) => (18u32, n),
+    #|        Duplicate(n) => (19u32, n),
+    #|        Trailing(n) => (20u32, n),
+    #|        Schema(n) => (21u32, n),
+    #|        Value(n) => (22u32, n),
+    #|    }
+    #|    detail = offset
+    #|    kind
+    #|}
+    #|
+    #|fn write_result[T: codec](value: T, max: u64, mut output: Bytes, mut detail: u64) -> u32 {
+    #|    let c: std.codec.Codec[T] = std.codec.of()
+    #|    let length = match std.codec.encoded_len(c, value) {
+    #|        Ok(n) => n,
+    #|        Error(CountOverflow(n)) => {
+    #|            detail = n
+    #|            return 23
+    #|        }
+    #|    }
+    #|    if length > max {
+    #|        return 5
+    #|    }
+    #|    output = list.with_capacity(length)
+    #|    match std.codec.encode(c, mut output, value) {
+    #|        Ok(()) => 0,
+    #|        Error(CountOverflow(n)) => {
+    #|            detail = n
+    #|            23
+    #|        }
+    #|    }
+    #|}
+    #|
+    #|fn codec_identity[T](c: std.codec.Codec[T], mut pair: Inline[u8, 80], at: u64) {
+    #|    let storage = option.unwrap(std.codec.fingerprint(c))
+    #|    for i in 0u64 .. 32u64 {
+    #|        pair[at + i] = storage[i]
+    #|    }
+    #|    let schema = result.unwrap(std.codec.schema_fingerprint(c))
+    #|    for i in 0u64 .. 8u64 {
+    #|        pair[at + 32 + i] = int.truncate(schema >> (8 * i))
+    #|    }
+    #|}
+    #|
+    #|fn put_schema[T: codec](c: std.codec.Codec[T], mut out: Bytes) {
+    #|    let mut body: Bytes = []
+    #|    result.unwrap(std.codec.schema(c, mut body))
+    #|    list.put_word_le(mut out, list.len(body))
+    #|    list.append(mut out, body)
+    #|}
+    #|
+}
+
+// The adapter generator's reply: the package's name, its source and its entry names.
+fn generated(reply: Bytes) -> Result[(String, Bytes, List[String]), String] {
+    let mut at = 4u64
+    let mut texts: List[String] = ir.empty_list()
+    let failed = ir.word_le::[u32](reply, 0) != 0
+    let mut want = if failed {
+        1u64
+    } else {
+        2
+    }
+    while list.len(texts) < want {
+        let n: u64 = ir.word_le(reply, at)
+        let body: Bytes = ir.dup(ir.slice_list(reply, at + 8, at + 8 + n))
+        ir.push(mut texts, result.unwrap(ir.from_utf8(take body)))
+        at += 8 + n
+        if !failed && list.len(texts) == 2 {
+            want += ir.word_le::[u64](reply, at)
+            at += 8
+        }
+    }
+    if failed {
+        return Error(ir.dup(texts[0]))
+    }
+    let entries: List[String] = ir.dup(ir.slice_list(texts, 2, list.len(texts)))
+    Ok((ir.dup(texts[0]), ir.copy_bytes(string.as_bytes(texts[1])), take entries))
+}
+
+fn definition(m: source.syntax.Module, path: String) -> Result[u32, String] {
+    for i in 0u64 .. list.len(m.functions) {
+        if check.def_path(m, i) == path {
+            return Ok(ir.narrow(i))
+        }
+    }
+    Error(ir.cat2("missing generated definition ", path))
+}
+
+// The descriptor's items and sites for the places failure sites name.
+fn located(
+    m: source.syntax.Module,
+    c: check.Checked,
+    places: List[u64],
+) -> (List[String], List[(u32, u32)]) {
+    let mut items: List[String] = ir.empty_list()
+    let mut rows: Map[u64, u32] = map.new()
+    let mut sites: List[(u32, u32)] = ir.empty_list()
+    for place in places {
+        let (row, at) = option.unwrap_or(compute_module.source_place(m, c, place), (0, 0))
+        let known = ir.map_get(rows, row)
+        let item: u32 = match known {
+            Some(k) => k,
+            None => {
+                let k: u32 = ir.narrow(list.len(items))
+                ir.map_insert(mut rows, row, k)
+                ir.push(mut items, check.def_path(m, row))
+                k
+            }
+        }
+        let start: u32 = ir.narrow(m.units[int.widen(m.functions[row].unit)].start)
+        ir.push(
+            mut sites,
+            (
+                item,
+                if at < start {
+                    0
+                } else {
+                    at - start
+                },
+            ),
+        )
+    }
+    (take items, take sites)
+}
+
+pub fn build(
+    raw: Bytes,
+    dir: String,
+    // The standard library the package's own check reads, empty when it uses none.
+    standard: Bytes,
+    // The standard library the generated adapters read.
+    library: Bytes,
+    take entries: List[String],
+    take state: Option[String],
+    signature: scoped fn(Bytes) -> Bytes,
+    frames: scoped fn(Bytes) -> Bytes,
+    run: scoped fn(Bytes) -> Result[Bytes, String],
+    describe: scoped fn(Product) -> Result[Bytes, String],
+) -> Result[Bytes, String] {
+    let input = check.member_check_input(raw, dir, standard)?
+    let package = ir.dup(input.packages[int.widen(input.selected)].id)
+    let check.ComputeSettings(
+        names: take names,
+        limits: limits,
+        state: take held,
+    ) = check.compute_settings(raw, dir, package, take entries, take state)?
+    let mut rows: List[Selected] = ir.empty_list()
+    let mut request: Bytes = ir.empty_list()
+    {
+        let (m, c) = checked(input)?
+        let mut found: Option[State] = None
+        if let Some(path) = held {
+            let (row, facts) = find_state(m, c, path, input.selected)
+            let _ = decided(signature(facts))?
+            found = row
+        }
+        let mut opened: Option[u32] = None
+        for name in names {
+            let row = select(m, c, name, input.selected, found, mut opened, signature)
+                ?=> |why| ir.cat3(name, ": ", why)
+            ir.push(mut rows, take row)
+        }
+        if held != None {
+            let carried = match opened {
+                Some(t) => holds(
+                    m,
+                    c,
+                    t,
+                    scoped fn(x) {
+                        callable(c, x)
+                    },
+                ),
+                None => false,
+            }
+            let _ = decided(signature([3, flag(opened != None), flag(carried)]))
+                ?=> |why| match opened {
+                    Some(t) => ir.cat3(why, " ", types.type_text(m, c.tys, t)),
+                    None => clone(why),
+                }
+        }
+        ir.put_word_le(mut request, list.len(input.packages))
+        for p in input.packages {
+            let (name, version) = match string.rsplit_once(p.id, "@") {
+                Some((name, version)) => (ir.dup(name), ir.dup(version)),
+                None => (ir.dup(p.id), ir.empty_text()),
+            }
+            put_text(mut request, name)
+            put_text(mut request, version)
+        }
+        match found {
+            Some(s) => {
+                ir.put_byte(mut request, 1)
+                put_path(mut request, m, s.unit, s.name)
+            }
+            None => ir.put_byte(mut request, 0),
+        }
+        ir.put_word_le(mut request, list.len(rows))
+        for row in rows {
+            ir.put_bytes(mut request, row.request)
+        }
+        put_text(mut request, template())
+    }
+    let (frame_name, text, adapters) = generated(frames(request))?
+    let (m, c) = checked(check.compute_frames(take input, frame_name, text, library)?)?
+    let prefix = ir.cat2(frame_name, "@1/frame/")
+    let probe = compute_module.build(
+        m,
+        c,
+        [
+            compute_module.Entry(
+                function: definition(m, ir.cat2(prefix, "facts"))?,
+                role: compute_module.CALL,
+                grants: 0,
+            ),
+        ],
+        ["compute descriptor"],
+        compute_module.Limits(
+            memory_pages: 1024,
+            stack_bytes: 1048576,
+            cleanup_bytes: 16384,
+            wire_bytes: FACTS_BYTES,
+        ),
+    )?
+    let facts = run(probe.image)?
+    let mut roots: List[compute_module.Entry] = ir.empty_list()
+    let mut labels: List[String] = ir.empty_list()
+    for k in 0u64 .. list.len(rows) {
+        ir.push(mut labels, ir.dup(rows[k].export.definition))
+        ir.push(
+            mut roots,
+            compute_module.Entry(
+                function: definition(m, ir.cat2(prefix, adapters[k]))?,
+                role: rows[k].export.role,
+                grants: flag(rows[k].export.grants) * 2,
+            ),
+        )
+    }
+    let mut made = compute_module.build(
+        m,
+        c,
+        roots,
+        labels,
+        compute_module.Limits(
+            memory_pages: limits.0,
+            stack_bytes: limits.1,
+            cleanup_bytes: limits.2,
+            wire_bytes: limits.3,
+        ),
+    )?
+    let (items, sites) = located(m, c, made.places)
+    let mut exports: List[Export] = ir.empty_list()
+    for row in rows {
+        ir.push(mut exports, clone(row.export))
+    }
+    let section = describe(Product(
+        exports: take exports,
+        facts: take facts,
+        state: take held,
+        items: take items,
+        sites: take sites,
+        limits: limits,
+        keyed: made.keyed,
+    ))?
+    ir.put_bytes(mut made.image, section)
+    Ok(clone(made.image))
+}

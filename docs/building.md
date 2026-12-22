@@ -272,11 +272,13 @@ no separate compute kit or Wasm engine:
 hirsel build DIR --product compute --emit staticlib --target x86_64-unknown-linux-gnu -o OUT
 ```
 
-Standalone `hirsel` supports stateless scalar `u64` exports on
+A native library takes stateless scalar `u64` exports on
 `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, writing
 `libhirsel_compute.a`, `hirsel_compute.h` and `compute.json` to `OUT`. It
-refuses stateful exports, unsupported expressions and Compute bindings in
-`hirsel sdk ts` and `hirsel sdk swift --product compute`. Without
+refuses stateful exports. A Wasm32 module takes stateful exports and any codec
+types, and `hirsel sdk ts DIR --target wasm32-unknown-unknown -o OUT` writes it with
+[TypeScript bindings](spec/sdk.md#freestanding-compute-bindings).
+`hirsel sdk swift --product compute` refuses Compute bindings. Without
 `--product compute`, `hirsel sdk swift` builds an embedded Place package when a
 registered Apple toolchain is installed. Check the
 [qualification table](spec/sdk.md#native-compute-qualification) and

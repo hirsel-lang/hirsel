@@ -475,47 +475,27 @@ package's [Wasm32 compute builds](cli.md#wasm-compute) and experimental
 [native compute libraries](sdk.md#native-compute-library), which share the same
 verified selection and arena layout. Every compute build reads the profile from
 the package; the CLI has no option for it. The schema gives each field's
-default, and an omitted `compute` or omitted field takes it. Standalone `hirsel`
-encodes stateless scalar exports directly without an external linker and checks
-`memory_pages`, `wire_bytes`, and the combined extent fit against `memory_pages`
-at admission.
+default, and an omitted `compute` or omitted field takes it.
 
 | Field | Type | Meaning |
 |---|---|---|
-| `memory_pages` | `u32` | Linear memory in 64 KiB pages, from 1 through 65536. The module's memory never grows. It holds the machine stack, the activation stack, the cleanup reserve, the wire buffer, static data and the heap. The heap holds the [state](cli.md#compute-export-roles) of an artifact that names one, so the pages bound the state a machine can hold. |
-| `stack_bytes` | `u32` | Activation stack of the functions that can recurse. A call chain through them that needs more fails with [`Stack`](failure.md#fail-17-stack-exhaustion). Every other activation runs in the engine reserve, which the build proves sufficient. |
+| `memory_pages` | `u32` | Linear memory in 64 KiB pages, from 1 through 65536. The module's memory never grows. It holds the activation stack, the cleanup reserve, the wire buffer, static data and the heap. The heap holds the [state](cli.md#compute-export-roles) of an artifact that names one, so the pages bound the state a machine can hold. |
+| `stack_bytes` | `u32` | Activation stack. A call chain that needs more fails with [`Stack`](failure.md#fail-17-stack-exhaustion). |
 | `cleanup_bytes` | `u32` | Bytes past the activation stack that only cleanup after a failure may use. |
 | `wire_bytes` | `u32` | Maximum encoded input or result frame in bytes, from 1 through 1073741824 (1 MiB by default). Emitted as `wireBytes` in the module descriptor and enforced on both encoded inputs and encoded results. |
 
 Admission refuses `wire_bytes` outside 1 through 1073741824 with a
-`compute.wire_bytes:` diagnostic. Admission refuses a stack smaller than the largest aligned activation frame
-of a function that can recurse. The `compute.stack_bytes:` diagnostic states the
-minimum. Admission also refuses a profile whose stack, cleanup reserve, wire
+`compute.wire_bytes:` diagnostic. Admission also refuses a profile whose stack, cleanup reserve, wire
 buffer and static data do not fit in `memory_pages`. The diagnostic starts with
 `compute.memory_pages:` and states the bytes the pages hold. The profile is
 part of the artifact's identity and is outside canonical library content.
 
-Every module also has a fixed 64 KiB machine stack, the linear half of the
-engine reserve, for the code the compiler lowers and the runtime it calls. It
-sits first in memory, below static data, and admission counts it in
-`memory_pages`. A path that outgrew it would wrap past address zero to the
-top of memory, so the build proves it cannot: it sums the stack frames of the
-linked module along every call path from an export, counting a call through
-the function table as a call to every function the table holds with that
-signature, and refuses a module whose deepest path needs more than the
-machine stack. The refusal names each function on that path with its frame.
-A function that sizes its frame at run time is refused. User recursion never
-reaches this proof: a function that can recurse runs on the activation stack,
-not the machine stack. Any other call cycle in the linked module is refused,
-except the abort renderer's, which is counted at its fixed depth.
-
-The build proves the engine's own call stack the same way. It weighs each
-function's locals and operand stack along the same paths and refuses a module
-whose deepest path needs more than the engine budget, so the module runs in
-every [supported host](sdk.md#compute-call-abi-v2). The diagnostic starts with
-`compute.engine_stack:` and names each function on that path with its weight.
-A native compute library proves its caller stack again from its emitted code
-and publishes it as `HC_STACK_BYTES`
+A Wasm32 module keeps every activation on this one stack. Each function's entry
+charges its frame, its locals and a fixed amount for the call itself, so call
+depth stays bounded even where a frame holds nothing in linear memory. The module
+reserves a fixed room below the stack for leaf calls whose frames are at most
+4096 bytes, and those run without a check. A native compute library proves its
+caller stack from its emitted code and publishes it as `HC_STACK_BYTES`
 ([stack requirement](sdk.md#stack-requirement)).
 
 ### Tests
