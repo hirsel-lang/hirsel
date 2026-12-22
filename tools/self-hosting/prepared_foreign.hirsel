@@ -854,3 +854,392 @@ pub fn artifact_key(
     std.codec.encode(codec, mut key, request) ?=> |_| "has inputs too large for a key"
     Ok(standalone.sha256_bytes(key))
 }
+
+// Recorded test passes (PROG-4).
+// Pass keys bind per-test semantic inputs (ABI, retained code, source sites, limits,
+// ISA, seed, grants, and observations) and exclude execution timeout and unreached code.
+
+type TestStore {
+    cache: self_host.BuildCache,
+    scope: Bytes,
+    image: String,
+    capture: String,
+    member: String,
+    passes: List[(String, Bytes)],
+    // Whether an earlier build settled every selected test's key, or that it has none.
+    indexed: bool,
+    write: bool,
+    rerun: bool,
+    eligible: bool,
+}
+
+// The user cache's store of recorded test passes and failure history.
+pub const DEFAULT_TEST_STORE: String = "test-passes"
+
+fn test_store(
+    launcher: Launcher,
+    opts: driver.TestOptions,
+    write: bool,
+) -> Result[Option[TestStore], PrepareError] waits {
+    let mut opened: Option[self_host.BuildCache] = None
+    if let Some(path) = view opts.cache {
+        let (base, rel) = test_cache_place(launcher, path) ?=> |why| CheckFailed(clone(why))
+        let existing = match host.stat(base, clone(rel)) {
+            Error(NotFound) => false,
+            Ok(_) => true,
+            Error(_) => return Error(CheckFailed("cannot inspect test cache")),
+        }
+        if write || existing {
+            opened = Some(
+                self_host.cache_open(base, launcher, rel, None, write)
+                    ?=> |why| CheckFailed(clone(why)),
+            )
+        }
+    } else if !opts.rerun || opts.write || opts.failed {
+        // Without --test-cache, passes are recorded in their own store under the user's
+        // cache root, apart from the build cache and its lock. A store that cannot be
+        // opened only costs the reuse: the tests still run. A run that neither reads nor
+        // records passes (`--no-cache`, `--expect-try-sends`) opens none.
+        let found = match generation_platform.cache_root() {
+            Ok(Some(_)) => match cache_root_dir() {
+                Ok(root) => self_host.cache_open(root, launcher, DEFAULT_TEST_STORE, None, write),
+                Error(_) => Error("cannot open the user cache root"),
+            },
+            _ => self_host.cache_open(
+                launcher.workspace,
+                launcher,
+                "target/hirsel-test-cache",
+                None,
+                write,
+            ),
+        }
+        if let Ok(take cache) = found {
+            opened = Some(take cache)
+        }
+    }
+    let Some(take cache) = opened else {
+        return Ok(None)
+    }
+    let scope = standalone.sha256_bytes(string.as_bytes("hirsel.test.direct.v1/\(opts.location)"))
+    Ok(Some(TestStore(
+        cache: take cache,
+        scope: take scope,
+        image: "",
+        capture: "",
+        member: "",
+        passes: [],
+        indexed: false,
+        write: write,
+        rerun: opts.rerun || opts.failed,
+        eligible: false,
+    )))
+}
+
+fn pass_scope() -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.v3"))
+}
+
+fn pass_index_scope() -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.index.v1"))
+}
+
+fn pass_base_identity(
+    launcher: Launcher,
+    request: Request,
+    opts: driver.TestOptions,
+) -> String waits {
+    let isa_cap = option.unwrap_or(environment(launcher, "HIRSEL_ISA_CAP"), "")
+    let workers = option.unwrap_or(request.native.workers, 0u64)
+    let covered = if opts.controls.covered {
+        "1"
+    } else {
+        "0"
+    }
+    evaluator
+        .remote_test_client_plan
+        .digest([
+        ("launch", launch_identity(launcher, opts, None)),
+        ("member", clone(request.member)),
+        ("sim", test_controls.sim_identity(opts.controls.sim)),
+        ("std", hex_lower(standard_pin())),
+        ("shell", hex_lower(shell_pin())),
+        ("tasks_shell", hex_lower(tasks_shell_pin())),
+        ("descriptor", hex_lower(descriptor_pin())),
+        ("workers", "\(workers)"),
+        ("covered", clone(covered)),
+        ("isa_cap", take isa_cap),
+    ])
+}
+
+fn pass_index_key(store: TestStore, name: String) -> Bytes {
+    standalone
+        .sha256_bytes(string.as_bytes("\(store.image)/\(store.capture)/\(store.member)/\(name)"))
+}
+
+fn semantic_pass_key(store: TestStore, name: String, digest: Bytes) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("\(store.image)/\(name)/\(hex_lower(digest))"))
+}
+
+fn find_pass(passes: List[(String, Bytes)], name: String) -> Option[Bytes] {
+    for (k, v) in passes {
+        if k == name {
+            return Some(clone(v))
+        }
+    }
+    None
+}
+
+fn set_pass(mut passes: List[(String, Bytes)], name: String, take key: Bytes) {
+    for i in 0u64 .. list.len(passes) {
+        if passes[i].0 == name {
+            passes[i].1 = take key
+            return
+        }
+    }
+    list.push(mut passes, (clone(name), take key))
+}
+
+fn pass_key(store: TestStore, name: String, seed: Option[u64]) -> Option[Bytes] {
+    let Some(semantic) = find_pass(store.passes, name) else {
+        return None
+    }
+    let seed_tag = match seed {
+        None => "none",
+        Some(n) => "seed:\(n)",
+    }
+    Some(standalone.sha256_bytes(string.as_bytes("\(hex_lower(semantic))/\(seed_tag)")))
+}
+
+fn prepare_test_store(
+    launcher: Launcher,
+    request: Request,
+    opts: driver.TestOptions,
+    mut found: TestStore,
+) waits {
+    found.image = pass_base_identity(launcher, request, opts)
+    found.capture = hex_lower(standalone.sha256_bytes(request.capture))
+    found.member = clone(request.member)
+    found.passes = []
+    let Tests(names, _, _) = view request.invocation else {
+        return
+    }
+    let mut indexed = true
+    if !answerable(found, request) && !found.write {
+        return
+    }
+    for name in names {
+        let key = pass_index_key(found, name)
+        if let Ok(
+            Some((take body, _)),
+        ) = self_host.cache_lookup_quiet(found.cache, pass_index_scope(), key) {
+            if list.len(body) == 32 {
+                set_pass(mut found.passes, name, take body)
+            }
+        } else {
+            indexed = false
+        }
+    }
+    found.indexed = indexed
+}
+
+// A kept image carries no pass keys. A run that records passes builds once to learn them.
+fn keys_settled(store: Option[TestStore]) -> bool {
+    match view store {
+        Some(found) => found.indexed || !found.write,
+        None => true,
+    }
+}
+
+// This capture's pass key for `name`, or a one-byte body for a test that has none.
+fn index_pass(found: TestStore, name: String, key: Option[Bytes]) waits {
+    if !found.write {
+        return
+    }
+    let body = option.unwrap_or(key, [0])
+    let _ = self_host.cache_store(
+        found.cache,
+        pass_index_scope(),
+        pass_index_key(found, name),
+        body,
+    )
+}
+
+fn bind_test_pass_keys(
+    request: Request,
+    m: source.syntax.Module,
+    checked: check.Checked,
+    pure: bool,
+    effective_streams: u32,
+    fixtures: List[HeldFixture],
+    rights: Bytes,
+    foreign: Option[standalone.ForeignImage],
+    mut store: Option[TestStore],
+) -> bool waits {
+    let Some(mut found) = replace(mut store, None) else {
+        return false
+    }
+    let Tests(names, _, opts) = view request.invocation else {
+        store = Some(take found)
+        return false
+    }
+    let reusable = opts.runs == evaluator.remote_test_client_plan.Once && opts.try_sends == None
+    let eligible = reusable
+        && pure
+        && effective_streams == 0
+        && list.is_empty(fixtures)
+        && list.is_empty(rights)
+        && option.is_none(foreign)
+    found.passes = []
+    found.eligible = eligible
+    if !eligible {
+        for name in names {
+            index_pass(found, name, None)
+        }
+        store = Some(take found)
+        return false
+    }
+    let digests = check.test_pass_digests(m, checked, names)
+    for name in names {
+        if let Some(digest) = map.get(digests, name) {
+            let key = semantic_pass_key(found, name, digest)
+            index_pass(found, name, Some(clone(key)))
+            set_pass(mut found.passes, name, take key)
+        } else {
+            index_pass(found, name, None)
+        }
+    }
+    let all_cached = answerable(found, request) && answered(found, request)
+    store = Some(take found)
+    all_cached
+}
+
+fn answered(store: TestStore, request: Request) -> bool waits {
+    let Tests(names, _, opts) = view request.invocation else {
+        return false
+    }
+    if !answerable(store, request) {
+        return false
+    }
+    for name in names {
+        let Some(key) = pass_key(store, name, None) else {
+            return false
+        }
+        let Ok(
+            Some((body, _)),
+        ) = self_host.cache_lookup_quiet(store.cache, pass_scope(), key) else {
+            return false
+        }
+        // A stored failure names no pass to report, so its test needs an image to run.
+        let Ok(Some(_)) = evaluator.test_report.restore_pass(name, body, opts.inputs.laws) else {
+            return false
+        }
+    }
+    true
+}
+
+fn answerable(store: TestStore, request: Request) -> bool {
+    let Tests(names, fx_names, opts) = view request.invocation else {
+        return false
+    }
+    if store.rerun
+        || request.include_cases
+        || list.is_empty(names)
+        || !list.is_empty(fx_names)
+        || opts.runs != evaluator.remote_test_client_plan.Once
+        || opts.try_sends != None
+        || opts.link_only
+        || opts.run_coverage
+        || option.is_some(opts.controls.sweep)
+        || option.is_some(opts.controls.reactor)
+        || option.is_some(opts.controls.sim) {
+        return false
+    }
+    true
+}
+
+fn cached_pass(
+    store: TestStore,
+    name: String,
+    laws: bool,
+    seed: Option[u64],
+) -> Result[Option[evaluator.test_report.TestResult], ExecError] waits {
+    if !store.eligible || store.rerun {
+        return Ok(None)
+    }
+    let Some(key) = pass_key(store, name, seed) else {
+        return Ok(None)
+    }
+    let prior = self_host.cache_lookup(store.cache, pass_scope(), key) ?=> |_| Other(5)
+    let Some((body, _)) = prior else {
+        return Ok(None)
+    }
+    Ok(evaluator.test_report.restore_pass(name, body, laws) ?=> |_| Other(5))
+}
+
+fn remember_passes(
+    store: TestStore,
+    results: List[evaluator.test_report.TestResult],
+    seed: Option[u64],
+) -> Result[(), ExecError] waits {
+    if !store.write {
+        return Ok(())
+    }
+    for row in results {
+        if row.cause == Some("not_run") || row.cause == Some("timeout") {
+            continue
+        }
+        if store.eligible && !row.cached {
+            let Some(key) = pass_key(store, row.name, seed) else {
+                continue
+            }
+            let body = evaluator.test_report.encode_pass(row) ?=> |_| Other(5)
+            let _ = self_host.cache_store(store.cache, pass_scope(), key, body) ?=> |_| Other(5)
+        }
+    }
+    Ok(())
+}
+
+// Concurrent runs of one cold test key wait for the first to record its passes.
+// The first claimant holds the flight lock until its run ends.
+fn claim_flight(store: TestStore, request: Request) -> Option[HostFile] waits {
+    let Tests(names, _, _) = view request.invocation else {
+        return None
+    }
+    let mut label = "\(store.image)/\(store.capture)"
+    for name in names {
+        label = "\(label)/\(name)"
+    }
+    let key = standalone.sha256_bytes(string.as_bytes(label))
+    let (d, dir) = self_host.cache_lock(store.cache, "flights")
+    if let Error(_) = self_host.ensure_dir_all(d, clone(dir)) {
+        return None
+    }
+    let mut f = match host.open(d, "\(dir)/\(hex_lower([key[0], key[1]])).lock", ReadWrite) {
+        Ok(take h) => take h,
+        Error(_) => return None,
+    }
+    let mut waited = 0i64
+    let mut step = 1i64
+    while waited < 600000i64 {
+        match host.try_lock(mut f) {
+            Ok(true) => {
+                if waited == 0i64 {
+                    return Some(take f)
+                }
+                self_host.release_lock(take f)
+                return None
+            },
+            Ok(false) => {},
+            Error(_) => {
+                waited = 600000i64
+            },
+        }
+        pause_ms(step)
+        waited = waited + step
+        if step < 16i64 {
+            step = step * 2i64
+        }
+    }
+    let _ = host.close(take f)
+    None
+}

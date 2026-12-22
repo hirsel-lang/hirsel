@@ -655,3 +655,136 @@ fn release_identical_plain_directories_share_check_and_test_answers(
     assert(edit_hits == 0 && edited != cold && edit_cached == 0)
     Ok(())
 }
+
+const CONE_MANIFEST: String =
+    "pkg_v1.Package(name: \"local/cone_example\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"lib.hirsel\", \"lib\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], tests: Some(Tests(sources: [(\"tests.hirsel\", \"tests\")], grants: [], runs: [])))\n"
+
+fn write_cone_sources(
+    d: Dir,
+    hot: u64,
+    shared: u64,
+    outside: u64,
+    t0_extra: String,
+) -> Result[(), String] waits {
+    let lib = "pub fn hot() -> u64 { \(hot)u64 }\npub fn shared() -> u64 { \(shared)u64 }\npub fn outside() -> u64 { \(outside)u64 }\n"
+    std.file.write(d, "cone/lib.hirsel", string.as_bytes(lib)) ?=> |_| "cannot write cone lib"
+    let mut tests = "@test\nfn t00() -> Result[(), ()] { assert(lib.hot() >= 10u64\(t0_extra)); Ok(()) }\n"
+    for i in 1u64 .. 32u64 {
+        let label = if i < 10 {
+            "t0\(i)"
+        } else {
+            "t\(i)"
+        }
+        string.push(
+            mut tests, "@test\nfn \(label)() -> Result[(), ()] { assert(lib.shared() + \(i)u64 >= \(20 + i)u64); Ok(()) }\n",
+        )
+    }
+    std.file.write(d, "cone/tests.hirsel", string.as_bytes(tests)) ?=> |_| "cannot write cone tests"
+    Ok(())
+}
+
+fn cone_test(
+    x: Exec,
+    cache_rel: String,
+    extra: List[Bytes],
+    expected: u8,
+) -> Result[(u64, u64, u64), String] waits {
+    let mut args: List[
+        Bytes,
+    ] = [
+        b"test",
+        b"cone",
+        b"--all",
+        b"--json",
+        b"-j",
+        b"1",
+        b"--test-cache",
+        clone(string.as_bytes(cache_rel)),
+    ]
+    for item in extra {
+        list.push(mut args, clone(item))
+    }
+    let reply = invoke(x, "hirsel", "plain", take args, expected)?
+    Ok((
+        number(reply, "/result/summary/passed")?,
+        number(reply, "/result/summary/cached")?,
+        number(reply, "/result/summary/failed")?,
+    ))
+}
+
+@test
+fn release_test_pass_invalidates_only_reaching_cone(
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let d = host.open_dir(root, "plain") ?=> |_| "missing plain directory"
+    let _ = std.dir.remove_all(d, "cone")
+    std.dir.create_dir_all(d, "cone") ?=> |_| "cannot create cone directory"
+    std.file.write(d, "cone/hirsel.hdata", string.as_bytes(CONE_MANIFEST))
+        ?=> |_| "cannot write cone manifest"
+    write_cone_sources(d, 10, 20, 99, "")?
+    let _ = invoke(x, "hirsel", "plain", [b"lock", b"cone"], 0)?
+
+    // Cold full run executes all 32 selected tests.
+    let (p_cold, c_cold, f_cold) = cone_test(x, "cone/passes", [], 0)?
+    assert(p_cold == 32 && c_cold == 0 && f_cold == 0)
+
+    // Full -> exact reuses the recorded pass.
+    let (
+        p_ex,
+        c_ex,
+        f_ex,
+    ) = cone_test(x, "cone/passes", [b"--exact", b"local/cone_example@1/tests/t01"], 0)?
+    assert(p_ex == 0 && c_ex == 1 && f_ex == 0)
+
+    // Exact -> full reuses the exact pass and runs only the remaining 31.
+    let (
+        p_e1,
+        c_e1,
+        f_e1,
+    ) = cone_test(x, "cone/exact_passes", [b"--exact", b"local/cone_example@1/tests/t02"], 0)?
+    assert(p_e1 == 1 && c_e1 == 0 && f_e1 == 0)
+    let (p_e2, c_e2, f_e2) = cone_test(x, "cone/exact_passes", [], 0)?
+    assert(p_e2 == 31 && c_e2 == 1 && f_e2 == 0)
+
+    // Editing hot() invalidates only t00; all 31 tests calling shared() reuse.
+    write_cone_sources(d, 11, 20, 99, "")?
+    let (p_hot, c_hot, f_hot) = cone_test(x, "cone/passes", [], 0)?
+    assert(p_hot == 1 && c_hot == 31 && f_hot == 0)
+
+    // Sibling edit on t00's own line invalidates only t00; all 31 others reuse.
+    write_cone_sources(d, 11, 20, 99, " && 1u64 == 1u64")?
+    let (p_sib, c_sib, f_sib) = cone_test(x, "cone/passes", [], 0)?
+    assert(p_sib == 1 && c_sib == 31 && f_sib == 0)
+
+    // Timeout-only change reuses all 32 passes.
+    let (p_t1, c_t1, f_t1) = cone_test(x, "cone/passes", [b"--test-timeout", b"120"], 0)?
+    assert(p_t1 == 0 && c_t1 == 32 && f_t1 == 0)
+    let (p_t2, c_t2, f_t2) = cone_test(x, "cone/passes", [b"--test-timeout", b"240"], 0)?
+    assert(p_t2 == 0 && c_t2 == 32 && f_t2 == 0)
+
+    // Outside edit (unreached helper) reuses all 32 passes.
+    write_cone_sources(d, 11, 20, 123, " && 1u64 == 1u64")?
+    let (p_out, c_out, f_out) = cone_test(x, "cone/passes", [], 0)?
+    assert(p_out == 0 && c_out == 32 && f_out == 0)
+
+    // Broken change in hot() is caught with no false pass, while 31 others reuse.
+    write_cone_sources(d, 0, 20, 123, " && 1u64 == 1u64")?
+    let (p_bad1, c_bad1, f_bad1) = cone_test(x, "cone/passes", [], 1)?
+    assert(p_bad1 == 0 && c_bad1 == 31 && f_bad1 == 1)
+    let (p_bad2, c_bad2, f_bad2) = cone_test(x, "cone/passes", [], 1)?
+    assert(p_bad2 == 0 && c_bad2 == 31 && f_bad2 == 1)
+
+    // Editing only shared() invalidates its 31 callers; t00 reuses.
+    write_cone_sources(d, 11, 21, 123, " && 1u64 == 1u64")?
+    let (p_wide, c_wide, f_wide) = cone_test(x, "cone/passes", [], 0)?
+    assert(p_wide == 31 && c_wide == 1 && f_wide == 0)
+
+    // Restoring both helpers and comparing against --rerun executes all 32 and passes.
+    write_cone_sources(d, 11, 20, 123, " && 1u64 == 1u64")?
+    let (p_ok, c_ok, f_ok) = cone_test(x, "cone/passes", [], 0)?
+    assert(p_ok == 0 && c_ok == 32 && f_ok == 0)
+    let (p_re, c_re, f_re) = cone_test(x, "cone/passes", [b"--rerun"], 0)?
+    assert(p_re == 32 && c_re == 0 && f_re == 0)
+    Ok(())
+}

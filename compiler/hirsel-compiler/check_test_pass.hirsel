@@ -1,0 +1,839 @@
+// Per-test retained semantic input hashing for recorded test passes (PROG-4).
+// Each selected test is hashed strictly from its own entry ABI, limits, source sites,
+// constants, statics, types, and transitively reachable functions, so edits outside a
+// test's reaching cone (and full vs --exact selection) preserve its digest.
+// Any construct whose reachability or inputs cannot be proven sound fails closed.
+
+type PassHashState {
+    buf: Bytes,
+    owners: List[String],
+    lines: List[List[u32]],
+    pending: List[u32],
+    // A reached function is named by when it was first reached, which no other test moves.
+    seen_fn: Map[u32, u32],
+    seen_rec: Map[u32, bool],
+    seen_sum: Map[u32, bool],
+    seen_const: Map[u32, bool],
+    seen_ty: Map[u32, u32],
+    ok: bool
+}
+
+fn pass_fail(mut s: PassHashState) {
+    s.ok = false
+}
+
+fn enqueue_pass_fn(mut s: PassHashState, id: u32) -> u32 {
+    if let Some(order) = map.get(s.seen_fn, id) {
+        return order
+    }
+    let order: u32 = ir.narrow(map.len(s.seen_fn))
+    ir.map_insert(mut s.seen_fn, id, order)
+    ir.push(mut s.pending, id)
+    order
+}
+
+fn hash_static_slice(c: Checked, mut s: PassHashState, cursor: u64) {
+    let at = static_offset(cursor)
+    if at + 8 > list.len(c.statics) {
+        pass_fail(mut s)
+        return
+    }
+    let n: u64 = int.widen(ir.word_le::[u32](c.statics, at))
+    let end = at + 8 + ((n + 7) / 8) * 8
+    if end > list.len(c.statics) {
+        pass_fail(mut s)
+        return
+    }
+    put_u64(mut s.buf, end - at)
+    ir.extend(mut s.buf, ir.slice_list(c.statics, at, end))
+}
+
+fn hash_pass_args(
+    m: source.syntax.Module,
+    c: Checked,
+    args: Option[View[List[u32]]],
+    mut s: PassHashState,
+) {
+    let Some(rows) = args else {
+        put_u8(mut s.buf, 0)
+        return
+    }
+    put_u8(mut s.buf, 1)
+    put_u64(mut s.buf, list.len(rows))
+    for a in rows {
+        hash_pass_type(m, c, a, mut s)
+    }
+}
+
+fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHashState) {
+    let idx: u64 = int.widen(r)
+    if idx >= list.len(m.records) {
+        pass_fail(mut s)
+        return
+    }
+    let rec = m.records[idx]
+    put_str(mut s.buf, qualified_name(m, s.owners, rec.unit, rec.name))
+    if option.is_some(map.get(s.seen_rec, r)) {
+        return
+    }
+    ir.map_insert(mut s.seen_rec, r, true)
+    hash_pass_args(m, c, map.get(c.record_args, r), mut s)
+    put_bool(mut s.buf, rec.is_resource)
+    put_bool(mut s.buf, rec.is_scoped)
+    put_bool(mut s.buf, rec.key)
+    put_bool(mut s.buf, rec.plain != source.syntax.NO_TOKEN)
+    hash_optional_tok(mut s.buf, m, rec.compact)
+    hash_optional_tok(mut s.buf, m, rec.grant_bytes)
+    if let Some(grant) = map.get(c.resource_grants, r) {
+        put_u8(mut s.buf, 1)
+        put_u64(mut s.buf, grant)
+    } else {
+        put_u8(mut s.buf, 0)
+    }
+    put_u32(mut s.buf, rec.fields.len)
+    for k in low(rec.fields) .. high(rec.fields) {
+        if k >= list.len(m.fields) || k >= list.len(c.field_ty) {
+            pass_fail(mut s)
+            return
+        }
+        hash_optional_tok(mut s.buf, m, m.fields[k].name)
+        put_bool(mut s.buf, m.fields[k].ty.anchor != source.syntax.NO_TOKEN)
+        hash_pass_type(m, c, c.field_ty[k], mut s)
+    }
+    if option.is_some(rec.finalizer) {
+        // Custom resource finalizers are conservatively failed closed.
+        pass_fail(mut s)
+    }
+}
+
+fn hash_pass_sum(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
+    let idx: u64 = int.widen(id)
+    if idx >= list.len(m.sums) {
+        pass_fail(mut s)
+        return
+    }
+    let sum = m.sums[idx]
+    put_str(mut s.buf, qualified_name(m, s.owners, sum.unit, sum.name))
+    if option.is_some(map.get(s.seen_sum, id)) {
+        return
+    }
+    ir.map_insert(mut s.seen_sum, id, true)
+    hash_pass_args(m, c, map.get(c.sum_args, id), mut s)
+    put_bool(mut s.buf, sum.is_scoped)
+    put_bool(mut s.buf, sum.key)
+    put_bool(mut s.buf, sum.plain != source.syntax.NO_TOKEN)
+    hash_optional_tok(mut s.buf, m, sum.compact)
+    put_u32(mut s.buf, sum.variants.len)
+    for v in low(sum.variants) .. high(sum.variants) {
+        if v >= list.len(m.variants) {
+            pass_fail(mut s)
+            return
+        }
+        let vrow = m.variants[v]
+        put_tok(mut s.buf, m, vrow.name)
+        put_bool(mut s.buf, vrow.removed != source.syntax.NO_TOKEN)
+        put_u32(mut s.buf, vrow.fields.len)
+        for k in low(vrow.fields) .. high(vrow.fields) {
+            if k >= list.len(m.fields) || k >= list.len(c.field_ty) {
+                pass_fail(mut s)
+                return
+            }
+            put_tok(mut s.buf, m, m.fields[k].name)
+            hash_pass_type(m, c, c.field_ty[k], mut s)
+        }
+    }
+}
+
+fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashState) {
+    if !s.ok {
+        return
+    }
+    let i: u64 = int.widen(t)
+    if i < types.FIRST_COMPOSITE {
+        put_u8(mut s.buf, 0x00)
+        put_u32(mut s.buf, t)
+        return
+    }
+    if i >= list.len(c.tys) {
+        pass_fail(mut s)
+        return
+    }
+    if let Some(ord) = map.get(s.seen_ty, t) {
+        put_u8(mut s.buf, 0x01)
+        put_u32(mut s.buf, ord)
+        return
+    }
+    let ord: u32 = ir.narrow(map.len(s.seen_ty))
+    ir.map_insert(mut s.seen_ty, t, ord)
+    put_u8(mut s.buf, 0x02)
+    put_u32(mut s.buf, ord)
+    match c.tys[i] {
+        types.Fixed => put_u8(mut s.buf, 0x10),
+        types.Formal(index: ix, ..) => {
+            put_u8(mut s.buf, 0x11)
+            put_u32(mut s.buf, ix)
+        }
+        types.Applied(base: a, args: b) => {
+            put_u8(mut s.buf, 0x12)
+            hash_pass_type(m, c, a, mut s)
+            hash_pass_type(m, c, b, mut s)
+        }
+        types.RecordOf(r) => {
+            put_u8(mut s.buf, 0x13)
+            hash_pass_record(m, c, r, mut s)
+        }
+        types.SumOf(x) => {
+            put_u8(mut s.buf, 0x14)
+            hash_pass_sum(m, c, x, mut s)
+        }
+        types.SecretOf(_) | types.CodeOf(_) => pass_fail(mut s),
+        types.ServedOf(e) => {
+            put_u8(mut s.buf, 0x15)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.CallOf(e) => {
+            put_u8(mut s.buf, 0x16)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.StaticFnOf(e) => {
+            put_u8(mut s.buf, 0x17)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.ViewParamOf(e) => {
+            put_u8(mut s.buf, 0x18)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.SenderOf(e) => {
+            put_u8(mut s.buf, 0x19)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.ReceiverOf(e) => {
+            put_u8(mut s.buf, 0x1a)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.SharedOf(e) => {
+            put_u8(mut s.buf, 0x1b)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.RegionParam => put_u8(mut s.buf, 0x1c),
+        types.Stream(role: role, item: item, region: reg) => {
+            put_u8(mut s.buf, 0x1d)
+            put_u8(mut s.buf, role)
+            hash_pass_type(m, c, item, mut s)
+            hash_optional_tok(mut s.buf, m, reg)
+        }
+        types.CompactRef(name: name, indexed: indexed, region: reg) => {
+            put_u8(mut s.buf, 0x1e)
+            put_bool(mut s.buf, indexed)
+            hash_optional_tok(mut s.buf, m, reg)
+            // The row names its record by token, so its layout has to be found by name.
+            let mut found = false
+            for r in 0u64 .. list.len(m.records) {
+                if name != source.syntax.NO_TOKEN && m.records[r].name == name {
+                    hash_pass_record(m, c, ir.narrow(r), mut s)
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                pass_fail(mut s)
+            }
+        }
+        types.CellOf(e) => {
+            put_u8(mut s.buf, 0x1f)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.BoxOf(e) => {
+            put_u8(mut s.buf, 0x20)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.ArcOf(e) => {
+            put_u8(mut s.buf, 0x21)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.RcOf(e) => {
+            put_u8(mut s.buf, 0x22)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.ClientOf(e) => {
+            put_u8(mut s.buf, 0x23)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.InboxOf(e) => {
+            put_u8(mut s.buf, 0x24)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.TaskOf(e) => {
+            put_u8(mut s.buf, 0x25)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.LatestOf(e) => {
+            put_u8(mut s.buf, 0x26)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.PublisherOf(e) => {
+            put_u8(mut s.buf, 0x27)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.ReaderOf(e) => {
+            put_u8(mut s.buf, 0x28)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.FrozenBuffer => put_u8(mut s.buf, 0x29),
+        types.ListOf(e) => {
+            put_u8(mut s.buf, 0x2a)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.DequeOf(e) => {
+            put_u8(mut s.buf, 0x2b)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.MapOf(k: a, v: b) => {
+            put_u8(mut s.buf, 0x2c)
+            hash_pass_type(m, c, a, mut s)
+            hash_pass_type(m, c, b, mut s)
+        }
+        types.ColumnsOf(e) => {
+            put_u8(mut s.buf, 0x2d)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.SimdOf(lane: e, count: cnt) => {
+            put_u8(mut s.buf, 0x2e)
+            put_u64(mut s.buf, cnt)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.InlineOf(element: e, count: cnt) => {
+            put_u8(mut s.buf, 0x2f)
+            put_u64(mut s.buf, cnt)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.OptionOf(e) => {
+            put_u8(mut s.buf, 0x30)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.OptionViewOf(payload: e, tuple_views: tv) => {
+            put_u8(mut s.buf, 0x31)
+            put_bool(mut s.buf, tv)
+            hash_pass_type(m, c, e, mut s)
+        }
+        types.ResultOf(ok: a, err: b) => {
+            put_u8(mut s.buf, 0x32)
+            hash_pass_type(m, c, a, mut s)
+            hash_pass_type(m, c, b, mut s)
+        }
+        types.TupleOf(head: a, rest: b) => {
+            put_u8(mut s.buf, 0x33)
+            hash_pass_type(m, c, a, mut s)
+            hash_pass_type(m, c, b, mut s)
+        }
+        types.CallableOf(
+            scope: sc,
+            params: a,
+            muts: mt,
+            takes: tk,
+            result: b,
+            waits: w,
+            noalloc: na,
+        ) => {
+            put_u8(mut s.buf, 0x34)
+            put_u8(mut s.buf, sc)
+            put_u64(mut s.buf, mt)
+            put_u64(mut s.buf, tk)
+            put_bool(mut s.buf, w)
+            put_bool(mut s.buf, na)
+            hash_pass_type(m, c, a, mut s)
+            hash_pass_type(m, c, b, mut s)
+        }
+    }
+}
+
+fn hash_pass_signature(m: source.syntax.Module, c: Checked, sig: Signature, mut s: PassHashState) {
+    put_u64(mut s.buf, list.len(sig.params))
+    for k in 0u64 .. list.len(sig.params) {
+        put_u8(mut s.buf, sig.modes[k])
+        hash_pass_type(m, c, sig.params[k], mut s)
+    }
+    hash_pass_type(m, c, sig.result, mut s)
+}
+
+fn hash_pass_constant(m: source.syntax.Module, c: Checked, cid: u32, mut s: PassHashState) {
+    let idx: u64 = int.widen(cid)
+    if idx >= list.len(m.constants) || idx >= list.len(c.const_words) {
+        pass_fail(mut s)
+        return
+    }
+    let d = m.constants[idx]
+    put_str(mut s.buf, qualified_name(m, s.owners, d.unit, d.name))
+    if option.is_some(map.get(s.seen_const, cid)) {
+        return
+    }
+    ir.map_insert(mut s.seen_const, cid, true)
+    if d.value.index == source.syntax.NO_BODY {
+        pass_fail(mut s)
+        return
+    }
+    let at: u64 = int.widen(d.value.index)
+    if at >= list.len(c.types) {
+        pass_fail(mut s)
+        return
+    }
+    let ty = c.types[at]
+    hash_pass_type(m, c, ty, mut s)
+    let words = view c.const_words[idx]
+    if is_static_bytes_type(c, ty) {
+        // Static words are offsets, which move without the text changing and stay put when it
+        // does. Only the bytes they name identify the constant.
+        if let Some(cursor) = map.get(c.const_static, cid) {
+            put_u8(mut s.buf, 1)
+            hash_static_slice(c, mut s, cursor)
+            return
+        }
+        if list.len(words) == 1 {
+            put_u8(mut s.buf, 1)
+            hash_static_slice(c, mut s, words[0])
+            return
+        }
+    } else if int.widen(ty) < types.FIRST_COMPOSITE && !list.is_empty(words) {
+        put_u8(mut s.buf, 2)
+        put_u64(mut s.buf, list.len(words))
+        for w in words {
+            put_u64(mut s.buf, w)
+        }
+        return
+    }
+    put_u8(mut s.buf, 3)
+    hash_pass_initializer(m, c, d.value, mut s)
+}
+
+// An initializer without one evaluated scalar or text is its source and what that names.
+fn hash_pass_initializer(
+    m: source.syntax.Module,
+    c: Checked,
+    value: source.syntax.ExprId,
+    mut s: PassHashState,
+) {
+    let span = source.syntax.expr_span(m, value)
+    let text = ir.slice_list(m.source, int.widen(span.start), source.lex.end(span))
+    put_u64(mut s.buf, list.len(text))
+    ir.extend(mut s.buf, text)
+    let mut qualifiers: Map[u32, bool] = map.new()
+    // Each expression comes before those it is made of, so a path is seen before its qualifier.
+    for e in written_nodes(m, value).exprs {
+        if !s.ok {
+            return
+        }
+        let j: u64 = int.widen(e)
+        let k = c.kind[j]
+        put_u8(mut s.buf, k)
+        if k == FUNCTION || k == FUNCTION_VALUE {
+            hash_pass_fn_ref(c, c.target[j], mut s)
+        } else if k == CONSTANT {
+            hash_pass_constant(m, c, c.target[j], mut s)
+        } else if k == RECORD {
+            hash_pass_record(m, c, c.target[j], mut s)
+        } else if k == CALL_VALUE
+            || k == CLOSURE
+            || k == CODE_REVISION
+            || k == CODE_IDENTITY
+            || k == CODE_TYPE_TEXT
+            || k == CODE_CALLABLE {
+            pass_fail(mut s)
+            return
+        }
+        // A resolved call or path has its own target, so the names spelling it need none.
+        let named = option.is_some(map.get(qualifiers, e))
+        match source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+            Call(callee: b, ..) => {
+                if k == 0 {
+                    pass_fail(mut s)
+                    return
+                }
+                ir.map_insert(mut qualifiers, b.index, true)
+            }
+            Field(base: b, ..) => {
+                if k == 0 && !named {
+                    pass_fail(mut s)
+                    return
+                }
+                if k != FIELD {
+                    ir.map_insert(mut qualifiers, b.index, true)
+                }
+            }
+            Explicit(callee: b, ..) => {
+                if k == 0 && !named {
+                    pass_fail(mut s)
+                    return
+                }
+                ir.map_insert(mut qualifiers, b.index, true)
+            }
+            Name(..) => {
+                if k == 0 && !named {
+                    pass_fail(mut s)
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn hash_pass_fn_ref(c: Checked, id: u32, mut s: PassHashState) {
+    if int.widen(id) >= list.len(c.signatures) {
+        pass_fail(mut s)
+        return
+    }
+    let order = enqueue_pass_fn(mut s, id)
+    put_u32(mut s.buf, order)
+}
+
+fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
+    let i: u64 = int.widen(id)
+    if i >= list.len(m.functions) || i >= list.len(c.signatures) || i >= list.len(c.local_base) {
+        pass_fail(mut s)
+        return
+    }
+    let f = m.functions[i]
+    if signature_only(f) {
+        // Foreign / extern / bodyless declarations fail closed (FFI-8).
+        pass_fail(mut s)
+        return
+    }
+    put_str(mut s.buf, qualified_name(m, s.owners, f.unit, f.name))
+    hash_pass_args(m, c, map.get(c.function_args, id), mut s)
+    put_bool(mut s.buf, f.waits)
+    put_bool(mut s.buf, f.test)
+    put_bool(mut s.buf, f.secret_fn)
+    put_bool(mut s.buf, f.private_kernel)
+    hash_pass_signature(m, c, c.signatures[i], mut s)
+
+    let mut nodes = if i < list.len(c.body_nodes) {
+        match view c.body_nodes[i] {
+            Some(found) => clone(found),
+            None => {
+                let mut rebuilt = checkpoint_nodes(m, i)
+                rebuilt.first_token = token_of(m, f.body)
+                take rebuilt
+            }
+        }
+    } else {
+        let mut rebuilt = checkpoint_nodes(m, i)
+        rebuilt.first_token = token_of(m, f.body)
+        take rebuilt
+    }
+    let first = source.syntax.token(m, nodes.first_token)
+    if first.kind != source.lex.LBRACE {
+        pass_fail(mut s)
+        return
+    }
+    let own_site = source_site(m, mut s.lines, first.span.start)
+    let site = inline_sites(m, c, i, mut s.lines, take own_site)
+    put_str(mut s.buf, site)
+
+    let base: u64 = int.widen(c.local_base[i])
+    let end = function_local_end(c, i)
+    if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) {
+        pass_fail(mut s)
+        return
+    }
+    put_digest(mut s.buf, nodes.structure)
+    put_u64(mut s.buf, end - base)
+    for local in base .. end {
+        hash_pass_type(m, c, c.local_ty[local], mut s)
+        put_bool(mut s.buf, c.local_mut[local])
+    }
+
+    let mut embedded: List[u64] = ir.empty_list()
+    put_u64(mut s.buf, list.len(nodes.exprs))
+    for e in nodes.exprs {
+        if !s.ok {
+            return
+        }
+        let j: u64 = int.widen(e)
+        let k = c.kind[j]
+        if k == CODE_REVISION || k == CODE_IDENTITY || k == CODE_TYPE_TEXT || k == CODE_CALLABLE {
+            pass_fail(mut s)
+            return
+        }
+        let raw_t = c.target[j]
+        hash_pass_type(m, c, c.types[j], mut s)
+        put_u8(mut s.buf, k)
+        put_bool(mut s.buf, c.constant[j])
+        if is_static_checked(m, c, e) {
+            put_u8(mut s.buf, 1)
+            hash_static_slice(c, mut s, c.bits[j])
+        } else {
+            put_u8(mut s.buf, 0)
+            put_u64(mut s.buf, c.bits[j])
+        }
+        if let Some(plan) = map.get(c.formats, e) {
+            put_u8(mut s.buf, 1)
+            hash_pass_fn_ref(c, plan.init, mut s)
+            for piece in plan.pieces {
+                if let FormatField(render: r, ..) = piece {
+                    match r {
+                        FormatInteger(field: fd, size: sz, byte: bt, ..)
+                            | FormatFloat(field: fd, size: sz, byte: bt, ..) => {
+                            hash_pass_fn_ref(c, fd, mut s)
+                            hash_pass_fn_ref(c, sz, mut s)
+                            hash_pass_fn_ref(c, bt, mut s)
+                        }
+                        FormatChar(size: sz, byte: bt)
+                            | FormatAligned(padding: sz, byte: bt, ..) => {
+                            hash_pass_fn_ref(c, sz, mut s)
+                            hash_pass_fn_ref(c, bt, mut s)
+                        }
+                        FormatBool(fd) | FormatHex(fd) => hash_pass_fn_ref(c, fd, mut s),
+                        FormatText => {}
+                    }
+                }
+            }
+        } else {
+            put_u8(mut s.buf, 0)
+        }
+        inline_callees(m, c, e, mut embedded)
+        if k == FUNCTION || k == FUNCTION_VALUE {
+            hash_pass_fn_ref(c, raw_t, mut s)
+        } else if k == CONSTANT {
+            hash_pass_constant(m, c, raw_t, mut s)
+        } else if k == RECORD {
+            hash_pass_record(m, c, raw_t, mut s)
+        } else if k == VARIANT {
+            let vi: u64 = int.widen(raw_t)
+            if vi >= list.len(m.variants) {
+                pass_fail(mut s)
+                return
+            }
+            put_tok(mut s.buf, m, m.variants[vi].name)
+        } else if k == CLOSURE {
+            let lifted_id: u64 = int.widen(raw_t)
+            if lifted_id >= list.len(c.lifted) {
+                pass_fail(mut s)
+                return
+            }
+            let row = view c.lifted[lifted_id]
+            let first_local: u64 = int.widen(row.first)
+            if first_local < base || first_local > end {
+                pass_fail(mut s)
+                return
+            }
+            put_u32(mut s.buf, ir.narrow(first_local - base))
+            hash_pass_type(m, c, row.ty, mut s)
+            put_u64(mut s.buf, list.len(row.captures))
+            for cap in row.captures {
+                let Some(off) = local_offset(cap, base, end) else {
+                    pass_fail(mut s)
+                    return
+                }
+                put_u32(mut s.buf, off)
+            }
+            put_u64(mut s.buf, list.len(row.writes))
+            for w in row.writes {
+                let Some(off) = local_offset(w, base, end) else {
+                    pass_fail(mut s)
+                    return
+                }
+                put_u32(mut s.buf, off)
+            }
+        } else if k == CALL_VALUE {
+            hash_pass_type(m, c, raw_t, mut s)
+            for (callee_id, callee_ty) in c.called {
+                if types.fits_callable(c.tys, callee_ty, raw_t) {
+                    hash_pass_fn_ref(c, callee_id, mut s)
+                }
+            }
+        } else if is_local_expr(m, e, k, raw_t) {
+            let Some(off) = local_offset(raw_t, base, end) else {
+                pass_fail(mut s)
+                return
+            }
+            put_u32(mut s.buf, off)
+        } else {
+            put_u32(mut s.buf, raw_t)
+        }
+    }
+
+    for eid in embedded {
+        hash_pass_fn_ref(c, ir.narrow(eid), mut s)
+    }
+
+    put_u64(mut s.buf, list.len(nodes.stmts))
+    for st in nodes.stmts {
+        let b = c.binds[int.widen(st)]
+        if b == NONE {
+            put_u8(mut s.buf, 0)
+        } else {
+            let Some(off) = local_offset(b, base, end) else {
+                pass_fail(mut s)
+                return
+            }
+            put_u8(mut s.buf, 1)
+            put_u32(mut s.buf, off)
+        }
+    }
+
+    put_u64(mut s.buf, list.len(nodes.pats))
+    for p in nodes.pats {
+        if !s.ok {
+            return
+        }
+        let j: u64 = int.widen(p)
+        let pk = c.pat_kind[j]
+        let pt = c.pat_target[j]
+        hash_pass_type(m, c, c.pat_ty[j], mut s)
+        put_u8(mut s.buf, pk)
+        if pk == patterns.P_BIND {
+            let Some(off) = local_offset(pt, base, end) else {
+                pass_fail(mut s)
+                return
+            }
+            put_u32(mut s.buf, off)
+        } else if pk == patterns.P_RECORD && pt != NONE {
+            hash_pass_record(m, c, pt, mut s)
+        } else {
+            put_u32(mut s.buf, pt)
+        }
+        if pk == patterns.P_VALUE && is_static_bytes_type(c, c.pat_ty[j]) {
+            put_u8(mut s.buf, 1)
+            hash_static_slice(c, mut s, c.pat_bits[j])
+        } else {
+            put_u8(mut s.buf, 0)
+            put_u64(mut s.buf, c.pat_bits[j])
+        }
+        put_u64(mut s.buf, c.pat_high[j])
+    }
+
+    put_u64(mut s.buf, list.len(nodes.pat_fields))
+    for k in nodes.pat_fields {
+        put_u32(mut s.buf, c.pat_field[int.widen(k)])
+    }
+    put_u64(mut s.buf, list.len(nodes.args))
+    for a in nodes.args {
+        put_u32(mut s.buf, c.arg_field[int.widen(a)])
+    }
+
+    let mut depth = 1u64
+    let mut found_end = false
+    for k in int.widen::[u32, u64](nodes.first_token) + 1 .. list.len(m.tokens) {
+        let tok = m.tokens[k]
+        if tok.kind == source.lex.LBRACE {
+            depth += 1
+        }
+        if tok.kind == source.lex.RBRACE {
+            depth -= 1
+            if depth == 0 {
+                let slice = ir.slice_list(
+                    m.source,
+                    int.widen(first.span.start),
+                    source.lex.end(tok.span),
+                )
+                put_u64(mut s.buf, list.len(slice))
+                ir.extend(mut s.buf, slice)
+                found_end = true
+                break
+            }
+        }
+    }
+    if !found_end {
+        pass_fail(mut s)
+    }
+}
+
+fn single_test_pass_digest(
+    m: source.syntax.Module,
+    c: Checked,
+    owners: List[String],
+    name: String,
+    root_row: u32,
+) -> Option[Bytes] {
+    let r: u64 = int.widen(root_row)
+    if r >= list.len(m.functions) || r >= list.len(c.signatures) {
+        return None
+    }
+    if !m.functions[r].test || !list.is_empty(c.signatures[r].params) {
+        return None
+    }
+    let mut s = PassHashState(
+        buf: ir.empty_list(),
+        owners: clone(owners),
+        lines: ir.empty_list(),
+        pending: ir.empty_list(),
+        seen_fn: map.new(),
+        seen_rec: map.new(),
+        seen_sum: map.new(),
+        seen_const: map.new(),
+        seen_ty: map.new(),
+        ok: true,
+    )
+    put_str(mut s.buf, "hirsel.test.semantic.v1")
+    put_str(mut s.buf, name)
+    put_u64(mut s.buf, option.unwrap_or(c.root_limit, 67108864u64))
+    put_bool(mut s.buf, c.observe_laws)
+    put_bool(mut s.buf, c.prof_markers)
+    put_bool(mut s.buf, c.describe)
+    put_bool(mut s.buf, c.program_box)
+    put_u64(mut s.buf, c.task_offset)
+    put_u64(mut s.buf, option.unwrap_or(c.worker_count, 0u64))
+    put_u64(mut s.buf, option.unwrap_or(c.n_place, 0u64))
+
+    let _ = enqueue_pass_fn(mut s, root_row)
+    let mut head = 0u64
+    while head < list.len(s.pending) && s.ok {
+        let id = s.pending[head]
+        head += 1
+        hash_pass_function(m, c, id, mut s)
+    }
+    if !s.ok {
+        return None
+    }
+    let raw = std.sha256.hash(s.buf)
+    let mut digest: Bytes = ir.empty_list()
+    for b in raw {
+        ir.push(mut digest, b)
+    }
+    Some(take digest)
+}
+
+/// Computes per-test retained semantic input digests for the selected tests.
+/// Any test whose reachability, ABI, sites, constants, statics, or purity
+/// cannot be proven sound is omitted (fail closed).
+pub fn test_pass_digests(
+    m: source.syntax.Module,
+    c: Checked,
+    names: List[String],
+) -> Map[String, Bytes] {
+    let mut out: Map[String, Bytes] = map.new()
+    if list.is_empty(names)
+        || option.is_some(c.try_sends)
+        || option.is_some(c.charge_report)
+        || option.is_some(view c.test_indexes)
+        || option.is_some(view c.test_fixture)
+        || !list.is_empty(c.bindings.secrets)
+        || c.probed_test
+        || c.seeded_test
+        || c.fault_runtime {
+        return take out
+    }
+    let owners = owner_prefixes(m)
+    if list.len(names) == 1 {
+        let Some(row) = c.entry else {
+            return take out
+        }
+        if !list.is_empty(c.test_dispatch) {
+            return take out
+        }
+        if let Some(take digest) = single_test_pass_digest(m, c, owners, names[0], row) {
+            ir.map_insert(mut out, ir.dup(names[0]), take digest)
+        }
+        return take out
+    }
+    if list.len(c.test_dispatch) != list.len(names) {
+        return take out
+    }
+    for i in 0u64 .. list.len(names) {
+        let (row, _) = c.test_dispatch[i]
+        if let Some(take digest) = single_test_pass_digest(m, c, owners, names[i], row) {
+            ir.map_insert(mut out, ir.dup(names[i]), take digest)
+        }
+    }
+    take out
+}
