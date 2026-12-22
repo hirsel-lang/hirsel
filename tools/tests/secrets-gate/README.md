@@ -24,7 +24,7 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   render redactor streams delivery grant grant_run grant_empty grant_verify grant_file_uses \
   record_refused manifest_unbound runner_rights runner_edge runner_checkpoint runner_journal \
   runner_fork runner_workspace wrap_only sign_only ticket_only rules failure_detail redactor_type \
-  terminal control_dns
+  terminal control_dns certs_host
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
@@ -33,7 +33,7 @@ all use the same state directory, and `app_state` and `app_lifecycle` the same A
 own work directory. `runner_journal`, `runner_fork` and `runner_workspace` need `perl`, which passes
 the launcher's connected sockets on. The last two also build and start `fixtures/seat_host.hirsel`,
 a seat's host over a simulated bucket.
-`control_dns` builds the installed Fleet controller from this checkout and takes a few minutes.
+`control_dns` and `certs_host` build an installed program from this checkout, which can take minutes.
 
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
 operator's own host key. On a machine with a TPM, `hirsel secret init` seals that key with
@@ -63,7 +63,7 @@ Nightly runs these:
 | `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed and has the known value. A secret for another use, or a use the derivation cannot give, is refused. |
 | `agreement` | One agreement key serves two exchanges, and both sides derive the same key each time. An unsupported use and an all-zero peer key are refused. |
 | `protocols` | Signing, wrapping, TLS server and ticket keys each refuse the other uses. A changed wrapped key does not open. |
-| `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
+| `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. A dependency that derives a secret is refused unless its row allows `Secret`. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
 | `render` | `secret.render` answers `[secret]` in a program that seals nothing for TLS. |
 | `redactor` | A redactor hides a secret and its Base64 form in a stream, also when split across writes. A secret for another use is refused. |
 | `streams` | SCRAM and bearer writes to a peer that is not a verified TLS stream send no byte. |
@@ -81,6 +81,7 @@ Nightly runs these:
 | `runner_fork` | A fork worker reads its own Place's objects and the one code object its host granted, and takes each link once. Another Place, another code object, a write and crossed links are refused. A code link without a place link, one socket used twice, a missing coordinate or `--hirsel-wake`, or a fork link next to a journal socket, a workspace ceiling or a Cred refuses the start. |
 | `runner_workspace` | A streamed Place opens its Store on workspace its host lends up to the launcher's ceiling, and gives it back before it stops. A ceiling too low for the opening refuses it with the room that was left. Without a ceiling the Place opens on its own room. A malformed or repeated ceiling refuses the start. |
 | `control_dns` | The installed Fleet controller starts with the DNS token or key pair its grant names. Without it, or with the wrong set or number, it refuses its DNS steering. |
+| `certs_host` | The installed certificate host builds, and installs its Store when its launcher passes the edge KEK. Without the KEK it exits 78 and claims no Store. Told to serve without a launcher's startup record, it refuses. The check cannot supply that record, so it does not reach the host's use of its DNS credentials. `core/hosts/certs/certs_host_laws.hirsel` tests how those match their grants. |
 | `manifest_unbound` | A manifest that binds a program's secret to a file passes `check`, but `build` and `run` refuse it by name until the operator grants that secret. |
 | `wrap_only`, `sign_only`, `ticket_only` | A program whose only secret use is wrapping, signing or TLS tickets builds and runs. Wrapping and signing work with their own key and refuse another. A forged ticket, another key and a PSK the program sealed itself are refused. |
 | `rules` | `check --json` reports SECRET-1 and SECRET-2 at the offending line and column, and admits the same source without the offence. |
@@ -88,16 +89,15 @@ Nightly runs these:
 | `redactor_type` | A package can name `secret.Redactor` in a signature, and can hold one only by moving it. |
 | `terminal` | `stdin.read_secret` reads one hidden line from a terminal into a usable key, and answers `NotTerminal` for other input. |
 
-The installed command does not serve these yet. The list is from a run of every check on a compiler
-built from `a3512c4465`, where both still fail. Move a check into the nightly step when it passes.
+The installed command does not serve this yet. It last failed on a compiler built from `6ec2ccd992`, the
+only check that did. Move it into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
 | `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
-| `certs_host` | the installed certificate host building. The compiler cannot link a revision of its `advertise`: `unsupported CoreIR expression` in `dns_route53.read_set`. A compiler built from `a3512c4465` still stops there. |
 
-`app_lifecycle` and `certs_host` stop at their first missing step, so their later steps have never
-run. Expect to correct them when that step works.
+`app_lifecycle` stops at its first missing step, so its later steps have never run. Expect to
+correct them when that step works.
 
 These have no positive check, because the installed command cannot do them at all:
 
