@@ -417,6 +417,7 @@ pub type ElfLaunchInfo {
     has_launch_section: bool,
     has_host_names: bool,
     launch_data: Bytes,
+    atom_data: Bytes,
 }
 
 fn cstr_equals(buf: Bytes, start: u64, end: u64, want: String) -> bool {
@@ -440,6 +441,7 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
         has_launch_section: false,
         has_host_names: false,
         launch_data: list.new(),
+        atom_data: list.new(),
     )
     if n < 64u64 {
         return empty
@@ -460,6 +462,7 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
             has_launch_section: false,
             has_host_names: false,
             launch_data: list.new(),
+            atom_data: list.new(),
         )
     }
     let sh_total = shnum * shentsize
@@ -477,6 +480,7 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
     let mut has_launch = false
     let mut has_host_names = false
     let mut launch_data: Bytes = list.new()
+    let mut atom_data: Bytes = list.new()
     for i in 0u64 .. shnum {
         let hdr = shoff + i * shentsize
         let name_off: u64 = int.widen(list.word_le::[u32](image, hdr))
@@ -494,6 +498,10 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
             if sec_off <= n && sec_size <= n - sec_off {
                 has_host_names = true
             }
+        } else if cstr_equals(image, str_off + name_off, str_end, ".hirsel_atom_data") {
+            if sec_off <= n && sec_size <= n - sec_off {
+                atom_data = clone(list.slice(image, sec_off, sec_off + sec_size))
+            }
         }
     }
     ElfLaunchInfo(
@@ -501,6 +509,7 @@ pub fn inspect_elf_sections(image: Bytes) -> ElfLaunchInfo {
         has_launch_section: has_launch,
         has_host_names: has_host_names,
         launch_data: take launch_data,
+        atom_data: take atom_data,
     )
 }
 
@@ -636,6 +645,191 @@ pub fn validate_launch_image(image_bytes: Bytes) -> Result[(), String] {
         check_launch_services(info.launch_data)?;
     }
     Ok(())
+}
+
+const COMPILER_GRANT_KIND: u64 = 15
+
+/// Whether a built image's grant table names a Compiler. The launcher reads the same table.
+pub fn image_compiles(image: Bytes) -> bool {
+    let info = inspect_elf_sections(image)
+    let data = view info.atom_data
+    let n = list.len(data)
+    // The table follows the relocations, which start one target page in.
+    let page = if n != 0 && read_u16_le(image, 18u64) == 183u64 {
+        65536u64
+    } else {
+        4096u64
+    }
+    if n < page + 8u64 {
+        return false
+    }
+    let mut left = read_u64_le(data, page)
+    let mut at = page + 8u64
+    while left >= 24u64 && at + 8u64 <= n {
+        let size: u64 = int.widen(list.word_le::[u32](data, at))
+        at += 8u64 + (size + 7u64) / 8u64 * 8u64
+        left -= 24u64
+    }
+    if left != 0u64 || at + 320u64 > n {
+        return false
+    }
+    let params = read_u64_le(data, at + 64u64)
+    if params > n || 320u64 + params * 32u64 > n - at {
+        return false
+    }
+    for i in 0u64 .. params {
+        if read_u64_le(data, at + 320u64 + (params + i) * 16u64) == COMPILER_GRANT_KIND {
+            return true
+        }
+    }
+    false
+}
+
+const COMPILER_SETTINGS_PREFIX: String = "--hirsel-compiler-settings="
+
+/// Take `--hirsel-compiler-settings=FILE` from the operator's leading `--hirsel-` words. Every
+/// other word is kept, so a later occurrence reaches the program.
+pub fn take_compiler_settings(
+    arguments: List[String],
+) -> Result[(Option[String], List[String]), String] {
+    let mut path: Option[String] = None
+    let mut kept: List[String] = list.with_capacity(list.len(arguments))
+    let mut leading = true
+    for arg in arguments {
+        leading = leading && string.starts_with(arg, "--hirsel-")
+        if leading {
+            if let Some(value) = string.strip_prefix(arg, COMPILER_SETTINGS_PREFIX) {
+                if path != None {
+                    return Error("compiler settings assigned twice")
+                }
+                if !string.starts_with(value, "/") {
+                    return Error("--hirsel-compiler-settings requires an absolute path")
+                }
+                path = Some(clone(value))
+                continue
+            }
+        }
+        list.push(mut kept, clone(arg))
+    }
+    Ok((take path, take kept))
+}
+
+fn json_limits(fields: IndexedSpan[std.json.Member], keys: List[String]) -> List[Option[u64]] {
+    let mut out: List[Option[u64]] = list.with_capacity(list.len(keys))
+    for key in keys {
+        list.push(mut out, json_opt_u64(fields, key))
+    }
+    take out
+}
+
+fn worker_limit(
+    given: List[Option[u64]],
+    keys: List[String],
+    index: u64,
+    minimum: u64,
+    default: u64,
+) -> Result[u64, String] {
+    if list.is_empty(given) {
+        return Ok(default)
+    }
+    let Some(n) = given[index] else {
+        return Ok(default)
+    }
+    let group = if list.len(keys) == 2u64 {
+        "host.compiler"
+    } else {
+        "host.registry.check"
+    }
+    if n < minimum {
+        return Error("\(group).\(keys[index]): must be at least \(minimum)")
+    }
+    if n > 1099511627775u64 {
+        return Error("\(group).\(keys[index]): must be at most 1099511627775")
+    }
+    Ok(n)
+}
+
+/// The thirteen `compiler.Limits` words of a validated `registry.Settings` value, in field order.
+pub fn compiler_limits(settings_json: String) -> Result[List[u64], String] {
+    let checks: List[
+        String,
+    ] = [
+        "raw_bytes",
+        "total_bytes",
+        "packages",
+        "history_bytes",
+        "cpu_seconds",
+        "memory_bytes",
+        "wall_ms",
+        "output_bytes",
+        "diagnostics_bytes",
+    ]
+    let pools: List[String] = ["workers", "queue"]
+    region r {
+        let Ok(doc) = std.json.parse(r, settings_json) else {
+            return Error("malformed compiler settings")
+        }
+        let Obj(root) = doc else {
+            return Error("malformed compiler settings")
+        }
+        let Some(Obj(host_fields)) = std.json.find(root, "host") else {
+            return Error("malformed compiler settings")
+        }
+        let mut check: List[Option[u64]] = []
+        if let Some(node) = std.json.find(host_fields, "registry") {
+            if let Some(Obj(registry)) = unwrap_json_opt(node) {
+                if let Some(inner) = std.json.find(registry, "check") {
+                    if let Some(Obj(fields)) = unwrap_json_opt(inner) {
+                        check = json_limits(fields, checks)
+                    }
+                }
+            }
+        }
+        let mut pool: List[Option[u64]] = []
+        if let Some(node) = std.json.find(host_fields, "compiler") {
+            if let Some(Obj(fields)) = unwrap_json_opt(node) {
+                pool = json_limits(fields, pools)
+            }
+        }
+        let raw = worker_limit(check, checks, 0u64, 1u64, 67108864u64)?
+        let total = worker_limit(check, checks, 1u64, 1u64, 536870912u64)?
+        let packages = worker_limit(check, checks, 2u64, 1u64, 4096u64)?
+        let history = worker_limit(check, checks, 3u64, 4u64, 67108864u64)?
+        let cpu = worker_limit(check, checks, 4u64, 1u64, 30u64)?
+        let memory = worker_limit(check, checks, 5u64, 16777216u64, 536870912u64)?
+        let wall = worker_limit(check, checks, 6u64, 1u64, 45000u64)?
+        let output = worker_limit(check, checks, 7u64, 1u64, 67108864u64)?
+        let diagnostics = worker_limit(check, checks, 8u64, 1u64, 65536u64)?
+        let workers = worker_limit(pool, pools, 0u64, 1u64, 2u64)?
+        let queue = worker_limit(pool, pools, 1u64, 0u64, 64u64)?
+        if raw > 67108864u64 || raw > total {
+            return Error("host.registry.check.raw_bytes: must be at most total_bytes and 67108864")
+        }
+        if packages > 4294967295u64 {
+            return Error("host.registry.check.packages: must be at most 4294967295")
+        }
+        if workers > 64u64 {
+            return Error("host.compiler.workers: must be at most 64")
+        }
+        if queue > 1024u64 {
+            return Error("host.compiler.queue: must be at most 1024")
+        }
+        Ok([
+            raw,
+            total,
+            packages,
+            history,
+            cpu,
+            memory,
+            wall,
+            output,
+            diagnostics,
+            workers,
+            queue,
+            50000000u64,
+            16777216u64,
+        ])
+    }
 }
 
 pub fn launch_exit_outcome_text(code: u8) -> String {

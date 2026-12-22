@@ -22,8 +22,11 @@ case "$target" in
     *) exit 64 ;;
 esac
 inputs+=("$t/prepared_host.hirsel" "$t/prepared_host_${target%-*}.hirsel" "$t/prepared_host_arm64.hirsel")
-"$builder" --runtime-build --target="$target" --emit=obj "$t/prepared_host_net.hirsel" \
-    "$t/prepared_host_net_${target%-*}.hirsel" "$t/prepared_host_clock.hirsel" >"$out/host.o"
+host=("$t/prepared_host_net.hirsel" "$t/prepared_host_net_${target%-*}.hirsel" "$t/prepared_host_clock.hirsel")
+if [[ "$target" == linux-arm64 ]]; then
+    host+=(runtime/hirsel-serving-linux/{abi,activation,child,delegation,compiler_service,compiler_launch}.hirsel)
+fi
+"$builder" --runtime-build --target="$target" --emit=obj "${host[@]}" >"$out/host.o"
 "$builder" --runtime-build --target="$target" --emit=obj runtime/hirsel-rt-tls/pq "$t/prepared_hybrid.hirsel" >"$out/hybrid.o"
 "$builder" --runtime-build --target="$target" --emit=obj "$shell/native" "${inputs[@]}" "$shell/archive.hirsel" "$kit/prepared_arm64/host.hirsel" >"$out/platform.o"
 if [[ "$target" == darwin-arm64 ]]; then

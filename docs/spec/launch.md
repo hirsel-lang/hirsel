@@ -5313,6 +5313,26 @@ section 2 requires. It enforces the CPU, memory, wall, output and diagnostic lim
 answers for a worker that breaks one, crashes or replies outside its protocol. A program
 that ends a call or exits stops its workers.
 
+Each start of a program with a `Compiler` grant gets its own supervisor. It lives outside the
+program's process group and session and ends when the program closes the stream. It runs the
+installed `libexec/hirsel/hirsel-read-source` and `libexec/hirsel/hirsel-check-library`, and
+each must be a regular file of root or the launching user that nobody else can write. Without
+them every call that needs a worker answers `Unavailable`. The workers run in a cgroup of
+their own with the memory and pids controllers. Host-run places it in its delegated group.
+The other launchers place it in the parent of their own group, or in their own group, when
+that group already hands both controllers to its children and the user may add processes to
+it. Where none does, the supervisor starts no worker and these calls answer `Unavailable`.
+This service runs on Linux.
+
+`hirsel launcher run IMAGE -- --hirsel-compiler-settings=FILE` bounds the grant. `FILE` is the
+absolute path of a `registry.Settings` document. Its [`host.registry.check`](../operator-settings.md#host-registry-check-cpu-seconds)
+and [`host.compiler`](../operator-settings.md#host-compiler-workers) fields set the limits, and
+omitted fields take the defaults. The option counts only among the leading `--hirsel-` words,
+once, and the program does not receive it. A program without a `Compiler` grant, a relative
+path, a second assignment, an unreadable file or a limit outside its range refuses before
+the program starts. Every other launch takes the defaults. A test's `Compiler` reads only the
+installed indexes and starts no worker.
+
 **The `places` service.** The launcher gives each execution that needs the service its own
 stream, at descriptor 8 of a Process child or with the packed execution's start to its pack
 host, and relays requests to the platform host (RUNNER-SPEC §14.5 "The places relay").

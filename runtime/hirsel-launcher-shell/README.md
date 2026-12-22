@@ -103,7 +103,22 @@ name from there. The client cannot choose another host.
 The smoke test checks raw startup refusal and a launcher-backed lookup.
 A separate wire client uses the same compiled grant table to check wrong
 instances and names outside the grant before a successful lookup. It repeats
-this for an image whose only grant is a credential.
+this for an image whose only grant is a credential. An image with a Compiler
+grant prints its limits with and without a settings file.
+
+## Linux compiler workers
+
+When a sealed Direct image takes a Compiler parameter, `os_start` calls
+`hirsel_core_compiler_launch` from
+[compiler_launch.hirsel](../hirsel-serving-linux/compiler_launch.hirsel) with the toolchain
+directory and names the returned stream in `HIRSEL_COMPILER`. The supervisor is a detached
+process that ends when the program closes that stream. It finds the installed workers
+at `libexec/hirsel/` in or beside the toolchain directory.
+
+`hirsel_core_issue_run` takes the session byte alone, or followed by the thirteen
+little-endian u64 words of `compiler.Limits`. Out-of-range words fail the start with EINVAL.
+[Launcher services](../../docs/spec/launch.md#launcher-services) states the cgroup and
+settings rules. Darwin starts no workers, so such a program refuses startup there.
 
 ## Pinned Place client on Linux
 
