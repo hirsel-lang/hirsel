@@ -28,6 +28,7 @@ programs, limits and machines, and are not a baseline for these.
 | `bidirectional` | Both peers sending |
 | `idle` | One busy stream among 64 idle ones |
 | `prolific` | One stream against 64 from one opener |
+| `callers`, `callers-defaults` | Three callers with a stream each and one of small calls, against a caller with 64 streams, then a newcomer |
 | `virtual-*` | Short schedules for a simulated clock and link |
 
 A `real` case runs on a real clock and network, a `virtual` one on a simulated
@@ -83,6 +84,8 @@ repository read this file at a named commit and put its SHA-256 in the trace.
   not held with them, and neither hook belongs in the transport itself.
 - An action runs at `at_ms`, or once the receiver has consumed the last byte of
   the stream named by `after`. Actions with the same time run in file order.
+- The streams of one `open` belong to one caller, and the calls to another. A transport
+  that shares by caller learns it from that and nothing else.
 - `phases` name the intervals that are reported.
 - At the end of the last phase every sender finishes its open streams cleanly
   and every reader reads at full rate. All of it must arrive within `tail_ms`.
@@ -224,7 +227,8 @@ A transport's acknowledgement means that bytes reached the peer's transport. Onl
   `loopback` runs check a driver and are never results.
 - Recording that lost events.
 
-Slow, starved or timed-out traffic is a result, not an invalid run.
+Slow, starved or timed-out traffic is a result, not an invalid run. So is a caller whose
+streams were all admitted only after the last phase.
 
 ## Judging a trace
 
@@ -238,6 +242,8 @@ It prints one JSON object, or refuses the trace with the reason and exits 1.
 | Field | Meaning |
 |---|---|
 | `bytes_per_s` | Consumed bytes over the whole phase |
+| `callers` | `bytes_per_s` of each `open` in the phase |
+| `least_share_permille` | The least that a caller with nothing in the case to limit it got, in thousandths of an equal share among those callers. `null` with fewer than two |
 | `starved_us`, `longest_starved_us` | Bins in which the reader wanted bytes all along and got none, in all and in a row |
 | `peak_outstanding_bytes` | Most bytes sent and not consumed at the end of a bin. Known only when both peers share a clock and `sent_bins` was recorded |
 | `ramp_us` | From a late stream's opening until it is read, over one round trip, at half its equal share of the link |
