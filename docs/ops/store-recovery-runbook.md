@@ -4,7 +4,7 @@ Quiesce new writes through the serving owner before changing production routing.
 
 If the release panicked, preserve its raw panic log, executable and detached debug data with the recovery evidence. Run [`hirsel prof symbolize PANIC-LOG IMAGE`](../building.md#symbolize-a-runtime-panic) offline against that exact executable.
 
-`hirsel tape capture GROUP --for 60s --context CONTEXT --json` triggers targeted capture on a ready ordinary serving generation of `GROUP` on the pinned catalog. Capture refuses when another operation is busy, the ordinary generation is not ready or conflicts, the author is untrusted, the target is a Pool room, or the group runs on a Bucket seat (see [launch.md](../spec/launch.md)). Preserve any captured tape alongside its assembly pin.
+Direct cannot capture a tape: `hirsel tape capture` exits 75. If a tape already exists, keep it with its assembly pin and check it offline with `hirsel tape verify TAPE`. Treat it as [credential-bearing](../recording.md#credentials).
 
 | Case | Evidence and action |
 | --- | --- |
