@@ -51,7 +51,7 @@ instance (id : Id) (tx : T) : Decidable (localId id tx) := by unfold localId; in
 theorem fence_stale (a : Attempt) (tx : T) (row : StoredSubRow)
     (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
     run (fence Tables.handle a) tx = (.ok (.error .StaleAttempt), tx) := by
-  by_cases ho : localId a.id tx <;> simp [fence, fence_on, current_attempt, ho, h, hne]
+  by_cases ho : localId a.id tx <;> simp [fence, fence_on, fenced_grant, current_attempt, ho, h, hne]
 
 theorem finish_stale (a : Attempt) (t : Terminal) (tx : T) (row : StoredSubRow)
     (h : tx.data.rows.get a.id.key = some row) (hne : row.attempt ≠ a.number) :
@@ -141,7 +141,7 @@ def CreatesFresh (tx tx' : T) : Prop :=
 macro "run_simp" : tactic => `(tactic| simp only [Op.body, write, start, hold, release,
   request_cancel, mark_cancel, finish, finish_cancel, finish_transact, consume_row, finish_row,
   current_with_key, run_read, stored, putRow,
-  copy_bytes, run_bind, run_info, run_fetch, run_put, run_delete, run_pure,
+  copy_bytes, run_bind, run_info, run_boundGrant, deleteHeld, run_fetch, run_put, run_delete, run_pure,
   run_throw, run_map, run_ite, run_tryMap, run_get, run_modify, andThen_ok, andThen_error,
   andThen_cause, andThen_ite] at *)
 
@@ -340,14 +340,14 @@ inductive Steps : T → T → Prop
     earlier commit (S3), and its writes become the committed tables. An aborted or refused
     transaction keeps nothing (S1, S2), so it is no step. -/
 inductive Commit : Tables.Data → UInt64 → Tables.Data → UInt64 → Prop
-  | mk {d : Tables.Data} {v : UInt64} (info : CallInfo) (tx' : T) :
-      v < info.id.version → Steps ⟨info, d⟩ tx' → Commit d v tx'.data info.id.version
+  | mk {d : Tables.Data} {v : UInt64} (info : CallInfo) (grant : Option GrantOrigin) (tx' : T) :
+      v < info.id.version → Steps ⟨info, grant, d⟩ tx' → Commit d v tx'.data info.id.version
 
 inductive History : Tables.Data → UInt64 → Tables.Data → UInt64 → Prop
   | refl (d : Tables.Data) (v : UInt64) : History d v d v
   | step {d v d1 v1 d2 v2} : History d v d1 v1 → Commit d1 v1 d2 v2 → History d v d2 v2
 
-def Tables.Data.empty : Tables.Data := ⟨Map.empty, Map.empty, Map.empty, Map.empty⟩
+def Tables.Data.empty : Tables.Data := ⟨Map.empty, Map.empty, Map.empty, Map.empty, Map.empty, Map.empty⟩
 
 theorem steps_preserve {tx tx' : T} (hs : Steps tx tx')
     (hinv : Settled tx.data tx.info.id.version) :
@@ -376,7 +376,7 @@ theorem history_settled {d v} (h : History Tables.Data.empty 0 d v) :
   induction h with
   | refl => subst he; intro id t h; simp [Tables.Data.empty] at h
   | @step d1 v1 _ _ _ hc ih =>
-    obtain ⟨info, tx', hlt, hs⟩ := hc
+    obtain ⟨info, grant, tx', hlt, hs⟩ := hc
     have hinv : Settled d1 info.id.version := by
       intro id t ho
       obtain ⟨hn, hv⟩ := ih id t ho
@@ -394,7 +394,7 @@ theorem terminal_never_changes {d v d' v'} (h0 : History Tables.Data.empty 0 d v
   induction h with
   | refl => exact ho
   | @step d1 v1 _ _ hprev hc ih =>
-    obtain ⟨info, tx', hlt, hs⟩ := hc
+    obtain ⟨info, grant, tx', hlt, hs⟩ := hc
     have hset := history_settled (history_trans h0 hprev)
     have hinv : Settled d1 info.id.version := by
       intro id t ho

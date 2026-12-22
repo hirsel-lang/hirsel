@@ -48,6 +48,14 @@ structure Caller where
   subject : Hirsel.Bytes
   deriving DecidableEq, Repr, Inhabited
 
+/-- `store.GrantOrigin`: the grant a transaction runs under. -/
+structure GrantOrigin where
+  operation : Hirsel.Bytes
+  grant : Hirsel.Bytes
+  request : Hirsel.Bytes
+  intent : Hirsel.Bytes
+  deriving DecidableEq, Repr, Inhabited
+
 inductive Limit
   | Key | Value | Transaction | Name | Ids | Manifest | Triggers
   deriving DecidableEq, Repr, Inhabited
@@ -61,9 +69,11 @@ inductive Error
   | Other
   deriving DecidableEq, Repr, Inhabited
 
-/-- A transaction: its call info and the contents of the tables its handle record names. -/
+/-- A transaction: its call info, the grant it runs under and the contents of the tables its
+    handle record names. No extracted body changes the grant. -/
 structure Tx (D : Type) where
   info : CallInfo
+  grant : Option GrantOrigin
   data : D
 
 /-- A table handle: where the table's contents live in `D`. -/
@@ -80,6 +90,10 @@ variable {D E K V : Type}
 /-- `store.info(mut tx)`. -/
 def info : Hirsel.Prog (Tx D) E CallInfo := do
   return (← Hirsel.get).info
+
+/-- `store.bound_grant(tx)`. -/
+def boundGrant : Hirsel.Prog (Tx D) E (Option GrantOrigin) := do
+  return (← Hirsel.get).grant
 
 /-- `store.fetch(tx, t, k)`. -/
 def fetch [DecidableEq K] (t : Table D K V) (k : K) : Hirsel.Prog (Tx D) E (Except Error (Option V)) := do
@@ -99,6 +113,9 @@ def delete [DecidableEq K] (t : Table D K V) (k : K) : Hirsel.Prog (Tx D) E (Exc
 @[simp] theorem run_info (tx : Tx D) :
     Hirsel.run (info : Hirsel.Prog (Tx D) E CallInfo) tx = (.ok (.ok tx.info), tx) := rfl
 
+@[simp] theorem run_boundGrant (tx : Tx D) :
+    Hirsel.run (boundGrant : Hirsel.Prog (Tx D) E _) tx = (.ok (.ok tx.grant), tx) := rfl
+
 @[simp] theorem run_fetch [DecidableEq K] (t : Table D K V) (k : K) (tx : Tx D) :
     Hirsel.run (fetch t k : Hirsel.Prog (Tx D) E _) tx = (.ok (.ok (.ok ((t.get tx.data).get k))), tx) := rfl
 
@@ -116,6 +133,14 @@ def delete [DecidableEq K] (t : Table D K V) (k : K) : Hirsel.Prog (Tx D) E (Exc
     Looking up an absent origin is equivalent to looking in its empty key space. -/
 def putRow [DecidableEq K] (t : Table D K V) (k : K) (v : V) : Hirsel.Prog (Tx D) E Unit := do
   let _ ← put t k v
+
+/-- Delete the value under `k` when `held` accepts it: a consumed row gives up its queue turn. -/
+def deleteHeld [DecidableEq K] (t : Table D K V) (k : K) (held : V → Bool) :
+    Hirsel.Prog (Tx D) E Unit :=
+  Hirsel.modify fun tx =>
+    if ((t.get tx.data).get k).any held then
+      { tx with data := t.set tx.data ((t.get tx.data).erase k) }
+    else tx
 
 def scanMaxIndex {O : Type} [DecidableEq O] (parts : K → O × UInt64 × UInt64)
     (t : Table D K V) (origin : O) (version : UInt64) (found : Bool) (largest : UInt64) :

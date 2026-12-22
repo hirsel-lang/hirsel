@@ -56,7 +56,7 @@ def entry (k : UInt64) : Entry UInt64 :=
 def pending (id : Id) : Pending :=
   let entryDef : EntryDef := ⟨[], [], false⟩
   { id := id, key := id.key, «def» := entryDef, revision := [],
-    stored := { def_id := entryDef, arg := [], due := 0, after_commit := false,
+    stored := { grant := none, def_id := entryDef, arg := [], due := 0, after_commit := false,
                 observer := .Run .Invocation, attempt := 0, revision := [], state := .Waiting,
                 cancel := false } }
 
@@ -120,6 +120,7 @@ def showError : Error → String
   | .NotHeld => "NotHeld"
   | .CancelRequested => "CancelRequested"
   | .NotDue => "NotDue"
+  | .WrongDiscipline => "WrongDiscipline"
 
 def showRow (r : StoredSubRow) : String :=
   let state := match r.state with
@@ -204,7 +205,9 @@ def trace (seed : UInt64) (steps : Nat) (envs : List Env) : Except String String
   let mut entries : Entries := { listed := [] }
   let mut ids : Array Id := #[0, 1, 2].map fun j => { store_hi := 0, store_lo := 0, branch := 0, version := 0, index := j }
   let mut numbers : Array UInt64 := #[0, 0, 0]
-  let mut data : Tables.Data := { defs := Map.empty, rows := Map.empty, outcomes := Map.empty, ready := Map.empty }
+  let mut data : Tables.Data := {
+    defs := Map.empty, rows := Map.empty, outcomes := Map.empty, ready := Map.empty,
+    families := Map.empty, turns := Map.empty }
   let mut envs := envs
   let opening := seed % 3
   out := out ++ s!"allow {opening}"
@@ -245,7 +248,7 @@ def trace (seed : UInt64) (steps : Nat) (envs : List Env) : Except String String
       let tx : Hirsel.store.Tx Tables.Data :=
         { info := { id := { store := { hi := env.hi, lo := env.lo }, branch := env.branch, version := env.version },
                     «at» := env.at, seed := 0 },
-          data := data }
+          grant := none, data := data }
       match run (apply entries target op) tx with
       | (.ok (.ok reply), tx') =>
         data := tx'.data

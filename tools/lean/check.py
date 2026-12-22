@@ -25,8 +25,8 @@ TARGETS = {
         ('stored', 'copy_bytes', 'allow', 'listed', 'next_index_for_version',
          'allocate_id', 'write_at', 'write',
          'revision_mismatch', 'read_owned_with_key_on', 'read_owned_with_key', 'read_with_key',
-         'parked', 'running', 'current_attempt', 'current_with_key', 'fence_on',
-         'fence', 'start', 'hold', 'release', 'mark_cancel', 'is_obligation',
+         'parked', 'running', 'current_attempt', 'current_with_key',
+         'fenced_grant', 'fence_on', 'fence', 'start', 'hold', 'release', 'mark_cancel', 'is_obligation',
          'consume_key', 'consume_row', 'finish_row', 'finish',
          'finish_cancel', 'alarm_owner', 'finish_transact'),
         'TriggersProofs',
@@ -46,6 +46,15 @@ TARGETS = {
         (('Some(_) => base_len + ORIGIN_FRAME_BYTES,', 'Some(_) => base_len,'),
          ('for i in 0u64 .. 65 {\n            if old_origin[i]',
           'for i in 1u64 .. 65 {\n            if old_origin[i]')),
+    ),
+    'LiveHead': (
+        'store@1/maintenance', 'core/programs/store/maintenance-projector.hirsel',
+        ('live_head_selected',),
+        'LiveHeadProofs',
+        (('capture.store_lo == head.store_lo\n        && capture.open == head.open',
+          'capture.store_lo == head.store_lo'),
+         ('captured.keyed2 == held.keyed2\n        && captured.keyed3 == held.keyed3',
+          'captured.keyed2 == held.keyed2')),
     ),
 }
 REGISTER_MODULE = 'fleet_kernel@1/register_model'
@@ -254,18 +263,18 @@ def differential(hirsel, runtime, inputs, work, project):
         add_source(traces, package, module, HERE / 'diff' / file)
     path = manifest(work / 'diff.json', traces)
     entries = (
-        ('runner@1/triggers/diff_main', ('Stdout', 'Tasks')),
-        ('runner@1/lean_diff/lean_diff_omap', ('Stdout',)),
-        ('store@1/history/lean_diff_register', ('Stdout',)),
+        # Runner's key signing links only into a configured launch, which `build.workers` selects.
+        ('runner@1/triggers/diff_main',
+         ('--grant', 'Stdout', '--grant', 'Tasks', '--set', 'build.workers=1')),
+        ('runner@1/lean_diff/lean_diff_omap', ('--grant', 'Stdout')),
+        ('store@1/history/lean_diff_register', ('--grant', 'Stdout')),
     )
     outputs = []
     errors = []
-    for idx, (entry, grants) in enumerate(entries):
+    for idx, (entry, options) in enumerate(entries):
         exe = work / f'diff_{idx}'
-        cmd = [hirsel, 'build', '--inputs', path, '--source-core', '--source-std',
-               '--entry', entry, '--runtime', runtime, '--store', work / 'diff-store', '-o', exe]
-        for grant in grants:
-            cmd.extend(['--grant', grant])
+        cmd = [hirsel, 'build', '--inputs', path, '--entry', entry, '--runtime', runtime,
+               '--store', work / 'diff-store', *options, '-o', exe]
         built = run(*cmd, directory=work, check=False)
         if built.returncode:
             errors.append(f'{entry}: build failed: {built.stdout.strip()}')

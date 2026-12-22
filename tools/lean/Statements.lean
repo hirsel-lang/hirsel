@@ -2,6 +2,7 @@ import Lean.Elab.Command
 import TriggersProofs
 import OMapProofs
 import RegisterProofs
+import LiveHeadProofs
 import EvolutionStatements
 
 /-!
@@ -91,6 +92,16 @@ example (candidate observed : Bytes) (saved : Vector UInt8 48) (before after : B
     changed
 
 end Register
+
+section LiveHead
+open store.maintenance
+
+example (capture head : ForkScope) (captured held : RootStamps) :
+    live_head_selected capture captured head held = true ↔
+      capture = head ∧ captured = held ∧ held.keyed_count ≤ 7 :=
+  LiveHeadProofs.selected_iff capture head captured held
+
+end LiveHead
 
 /-! Axiom audit: every theorem this project declares, in any of its modules, may rest only on
 propext, Classical.choice and Quot.sound. `check.py` records the audited set. -/

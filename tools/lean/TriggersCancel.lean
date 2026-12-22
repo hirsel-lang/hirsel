@@ -1,11 +1,14 @@
 /-
-  `request_cancel` (triggers.hirsel) runs `read_with_key`, then `withdraw`, then the extracted
-  `mark_cancel`. `withdraw` (triggers-queue.hirsel) removes a queued item's slot from the
-  client queue's `ready` table, through an ordered range scan the store model does not
-  have, so it stays outside the model. Assumption Q1: `withdraw` writes only `ready`, never
-  `rows` or `outcomes`, and fails only by propagating a store refusal (S4). Under Q1 this is
-  `request_cancel`'s effect on rows and outcomes, which every Triggers theorem is about.
-  KC4 runs it against the real `request_cancel` on the evaluator.
+  `request_cancel` (triggers.hirsel) runs `read_with_key`, then the extracted `mark_cancel`,
+  then `withdraw` for a waiting queued item. `withdraw` (triggers-queue.hirsel) removes the
+  item's slot from the client queue's `ready` table and runs `settle_marker`, which scans
+  that table in order. The store model has no such scan, so `withdraw` stays outside it.
+  `release_turn` also ends with `settle_marker`; the model has the rest of it as
+  `store.deleteHeld`. Assumption Q1: `withdraw` writes only `ready` and `turns`,
+  `settle_marker` after a released turn writes only `ready`, and both fail only by
+  propagating a store refusal (S4). Under Q1 these are the effects of `request_cancel` and
+  `consume_row` on rows and outcomes, which every Triggers theorem is about.
+  KC4 runs `request_cancel` against the real one on the evaluator.
 -/
 import Generated.Triggers
 

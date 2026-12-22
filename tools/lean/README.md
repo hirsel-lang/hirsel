@@ -35,7 +35,7 @@ lake build --no-cache --wfail Store EvolutionStatements   # in tools/lean
 
 The suite generates the Lean definitions in scratch space under
 `~/.cache/hirsel/lean` by default. Use `--scratch` to choose another directory outside the checkout. The suite requires Lean, Lake,
-and native build output for all three comparisons.
+and native build output for the comparisons of the first three targets.
 
 The extraction proofs apply to the generated definitions. The comparisons test the
 extractor and its prelude against Hirsel:
@@ -49,11 +49,13 @@ extractor and its prelude against Hirsel:
   maximum index scan over each table. The native build runs those operations on the
   real store and resolves every scanned key and row from the committed snapshot.
   Missing references and invalid encodings fail the comparison.
-  `request_cancel` is `read_with_key`, the client queue's `withdraw` and the extracted
-  `mark_cancel` (`TriggersCancel.lean`). `withdraw` scans the
-  ready table in key order, which the store model lacks, so it stays outside; assumption
-  Q1 is that it writes only that table. The simulator, scheduler, and host effects
-  stay outside the proof.
+  `request_cancel` is `read_with_key`, the extracted `mark_cancel` and the client queue's
+  `withdraw` (`TriggersCancel.lean`). `withdraw` and the marker update that ends
+  `release_turn` scan the ready table in key order, which the store model lacks, so they
+  stay outside; assumption Q1 is that they write only the queue's ready and turn tables. The
+  prelude models the rest of `release_turn`, which deletes the queue turn the consumed row
+  holds. The traces hold no queued rows, so the comparison does not reach it. The simulator, scheduler, and
+  host effects stay outside the proof.
 - **Ordered maps.** The extracted read-only operations preserve the projected root
   across any number of snapshots. The model retains the tree contents and root
   metadata. Holder counts, allocation charges, capacity and ownership-sensitive
@@ -66,6 +68,11 @@ extractor and its prelude against Hirsel:
   position with and without the frame for base lengths 112, 120 and 257. The proof
   rejects both omitting the frame length and skipping its first byte. Object
   transport and retries stay outside the proof.
+- **Live head.** The extracted `store@1/maintenance/live_head_selected` returns true exactly
+  when the capture and the head agree on all five scope fields and all eleven root stamps,
+  and the head has at most seven keyed roots. The proof rejects dropping the `open`
+  comparison and dropping a keyed slot. How `root_stamps` reads the stamps from the trees
+  stays outside the proof, and so does what the store does with the answer.
 - **Sequence rewrites.** The compiled `transfer.sequence_successor` is proved
   against the `CheckedIR.Sequence` model in `proofs/checked-ir` (claim
   `hirsel.claim.store.sequence_successor.v1`).
