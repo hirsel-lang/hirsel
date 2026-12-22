@@ -948,6 +948,47 @@ fn upsert_unit_time(
     }
 }
 
+// Returns true if any timing-mark gap overlaps [st, en].
+fn mark_gap_overlaps(gaps: List[hprof_format.RuntimeGapRow], st: u64, en: u64) -> bool {
+    for gi in 0u64 .. list.len(gaps) {
+        let g = view gaps[gi]
+        if g.category == "mark" && g.last_ns >= st && g.first_ns <= en {
+            return true
+        }
+    }
+    false
+}
+
+// A closed begin..end stage interval spanning a timing-mark gap on any writer
+// is marked `gap` with no duration so it contributes to no summary.
+pub fn qualify_stage_gaps(mut p: hprof_format.Hprof) {
+    let mut has_mark_gap = false
+    for gi in 0u64 .. list.len(p.runtime_gaps) {
+        if p.runtime_gaps[gi].category == "mark" {
+            has_mark_gap = true
+            break
+        }
+    }
+    if !has_mark_gap {
+        return
+    }
+    for si in 0u64 .. list.len(p.stage_intervals) {
+        if option.is_some(p.stage_intervals[si].boundary) {
+            continue
+        }
+        let Some(st) = p.stage_intervals[si].start_ns else {
+            continue
+        }
+        let Some(en) = p.stage_intervals[si].end_ns else {
+            continue
+        }
+        if st < en && mark_gap_overlaps(p.runtime_gaps, st, en) {
+            p.stage_intervals[si].boundary = Some("gap")
+            p.stage_intervals[si].duration_ns = None
+        }
+    }
+}
+
 // Ingests one join record (kinds 24..=29): stage marks, entity links, unit
 // state, counters, runtime gaps and unit times.
 pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] {
@@ -988,10 +1029,13 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
                 ),
             )
         } else if edge == 1 {
-            // Begin: mark any existing open same (stage, entity) as reopened
+            // Begin: mark any still-open same (stage, entity) as reopened
             for oi in 0u64 .. list.len(b.open_stages) {
                 let os = b.open_stages[oi]
-                if os.stage == stage && os.entity_kind == ekind && os.entity_id == eid {
+                if os.stage == stage
+                    && os.entity_kind == ekind
+                    && os.entity_id == eid
+                    && option.is_none(b.hprof.stage_intervals[os.interval_idx].end_ns) {
                     b.hprof.stage_intervals[os.interval_idx].boundary = Some("reopened")
                 }
             }
@@ -1062,12 +1106,18 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
                         }
                         b.hprof.stage_intervals[idx].end_tid = Some(rec.tid)
                         b.hprof.stage_intervals[idx].end_ns = Some(rec.ts)
-                        b.hprof.stage_intervals[idx].duration_ns = Some(dur)
                         b.hprof.stage_intervals[idx].width = width
                         b.hprof.stage_intervals[idx].byte_count = bcount
                         b.hprof.stage_intervals[idx].reason = clone(reason)
-                        b.hprof.stage_intervals[idx].boundary = None
                         b.hprof.stage_intervals[idx].end_sample = clone(sample)
+                        if os.start_ns < rec.ts
+                            && mark_gap_overlaps(b.hprof.runtime_gaps, os.start_ns, rec.ts) {
+                            b.hprof.stage_intervals[idx].duration_ns = None
+                            b.hprof.stage_intervals[idx].boundary = Some("gap")
+                        } else {
+                            b.hprof.stage_intervals[idx].duration_ns = Some(dur)
+                            b.hprof.stage_intervals[idx].boundary = None
+                        }
                         matched = true
                     }
                     break
@@ -1199,6 +1249,7 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
         } else {
             Some(rec.sequence)
         }
+        let is_mark = category == "mark"
         list.push(
             mut b.hprof.runtime_gaps,
             hprof_format.RuntimeGapRow(
@@ -1212,6 +1263,9 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
                 category: category,
             ),
         )
+        if is_mark {
+            qualify_stage_gaps(mut b.hprof)
+        }
     } else if rec.kind == 29 && wn == 5 {
         // UnitTime
         let state = obs_unit_state_name(w[1])?
@@ -1339,6 +1393,7 @@ pub fn finalize(
     run: RunMetaInput,
 ) -> Result[hprof_format.Hprof, String] {
     let mut b = take init_b
+    qualify_stage_gaps(mut b.hprof)
     recompute_summaries(mut b.hprof)?
     let mut samples_total = 0u64
     let mut stacks_truncated = 0u64

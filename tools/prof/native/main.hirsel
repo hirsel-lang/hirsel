@@ -445,13 +445,20 @@ fn supervise(
                         set_stage(status, 1)
                     }
                 }
-                // Run uses the optional file slot after argv for --debug.
-                // Its second path remains the independent source root.
-                if rc == 0 && mode == 3 && rt.load8(item) != 0 {
-                    rc = stage_path(item, dir, paths + 16, buf)
-                }
-                if rc == 0 && mode != 1 && mode != 3 && rt.load8(second) != 0 {
-                    rc = stage_path(second, dir, paths + 16, buf)
+                // Run and attach use the optional file slot after argv for --debug
+                // (a detached debug file or a directory containing debug files).
+                // Their second path remains the independent --source-root.
+                let mut debug_dir = 0
+                if rc == 0 && (mode == 2 || mode == 3) && rt.load8(item) != 0 {
+                    let dd = rt.syscall(257, 0 - 100, item, dir_flags(), 0)
+                    if rt.sys_errno(dd) == 0 {
+                        close_file(dd)
+                        debug_dir = item
+                    } else if dd == 0 - 20 {
+                        rc = stage_path(item, dir, paths + 16, buf)
+                    } else {
+                        rc = dd
+                    }
                 }
                 if rc == 0 {
                     if mode == 4 {
@@ -552,8 +559,16 @@ fn supervise(
                     }
                 }
                 let refused = mode == 5 && rt.load32(status) != 0
-                if rc == 0 && !refused && mode != 3 && rt.load8(item) != 0 {
+                if rc == 0 && !refused && mode != 2 && mode != 3 && rt.load8(item) != 0 {
                     rc = stage_path(item, dir, paths + 96, buf)
+                }
+                if rc == 0 && !refused && debug_dir != 0 {
+                    rc = stage_debug_dir(exe, dir, debug_dir, paths + 16, buf)
+                }
+                let aux_count_slot = rt.stack_alloc(8, 8)
+                rt.store64(aux_count_slot, 0)
+                if rc == 0 && !refused && mode != 4 {
+                    rc = stage_aux(exe, dir, buf, aux_count_slot)
                 }
                 if rc == 0 && !refused {
                     rt.store64(args + 8, paths + 144)
@@ -564,7 +579,8 @@ fn supervise(
                         rc = result
                         if rt.sys_errno(result) == 0 {
                             rc = invoke(0, 0, exe, dir, args, result)
-                            if rc == 0 && (mode == 3 || (mode == 1 && rt.load8(second) != 0)) {
+                            if rc == 0
+                                && (mode == 3 || ((mode == 1 || mode == 2) && rt.load8(second) != 0)) {
                                 let root = if rt.load8(second) == 0 {
                                     first
                                 } else {
@@ -578,6 +594,7 @@ fn supervise(
                         }
                     }
                 }
+                remove_aux(dir, rt.load64(aux_count_slot))
                 let mut k = 0
                 while k < 112 {
                     let removed = rt.syscall(263, dir, paths + k, 0)
@@ -805,6 +822,214 @@ fn child_environment(parent: u64, settings: u64, flight: u64, rate: u64) -> u64 
 }
 
 const alloc_env: Inline[u64, 4] = [0x505f4c4553524948, 0x4f4c4c415f464f52, 0x3839313d44465f43, 0x0]
+
+const select_debug_cmd: Inline[u64, 2] = [0x642d7463656c6573, 0x67756265]
+const aux_list_cmd: Inline[u64, 2] = [0x7473696c2d787561, 0x0]
+const aux_debug_cmd: Inline[u64, 2] = [0x756265642d787561, 0x67]
+const aux_manifest_name: Inline[u64, 2] = [0x696e616d2e787561, 0x74736566]
+const aux_file_fmt: Inline[u64, 1] = [0x756c252e787561]
+const aux_debug_fmt: Inline[u64, 2] = [0x2e756c252e787561, 0x6775626564]
+
+@private_kernel
+fn read_memfd(fd: u64, dst: u64, cap: u64) -> u64 noalloc {
+    let mut rc = rt.syscall(8, fd, 0, 0)
+    let mut total = 0
+    if rc == 0 {
+        let mut more = true
+        while more && total < cap {
+            let n = rt.syscall(0, fd, dst + total, cap - total)
+            if n == 0 {
+                more = false
+            } else if n <= cap - total {
+                total = total + n
+            } else if n != 0 - 4 {
+                rc = n
+                more = false
+            }
+        }
+    }
+    if rc != 0 {
+        rc
+    } else {
+        total
+    }
+}
+
+@private_kernel
+fn stage_debug_dir(exe: u64, dir: u64, dbg_dir_path: u64, leaf: u64, buf: u64) -> u64 noalloc {
+    let data = c.calloc(1, 65536)
+    let mut rc = 0 - 12
+    if data != 0 {
+        let argv = rt.stack_alloc(24, 8)
+        let cmd = rt.global(select_debug_cmd)
+        rt.store64(argv, cmd)
+        rt.store64(argv + 8, cmd)
+        rt.store64(argv + 16, 0)
+        let mfd = rt.syscall(319, cmd, 1)
+        rc = mfd
+        if rt.sys_errno(mfd) == 0 {
+            rc = invoke(0, 0, exe, dir, argv, mfd)
+            if rc == 0 {
+                let len = read_memfd(mfd, data, 65535)
+                if rt.sys_errno(len) != 0 {
+                    rc = len
+                } else {
+                    rt.store8(data + len, 0)
+                    let dd = rt.syscall(257, 0 - 100, dbg_dir_path, dir_flags(), 0)
+                    rc = dd
+                    if rt.sys_errno(dd) == 0 {
+                        rc = 0
+                        let mut pos = 0
+                        let mut found = 0
+                        while pos < len && rt.load8(data + pos) != 0 && found == 0 {
+                            let cand = data + pos
+                            let src = open_file(dd, cand)
+                            if rt.sys_errno(src) == 0 {
+                                rc = snapshot(src, dir, leaf, buf)
+                                close_file(src)
+                                found = 1
+                            }
+                            pos = pos + c.strlen(cand) + 1
+                        }
+                        close_file(dd)
+                    }
+                }
+            }
+            close_file(mfd)
+        }
+        let freed = c.free(data)
+    }
+    rc
+}
+
+@private_kernel
+fn stage_aux(exe: u64, dir: u64, buf: u64, out_count: u64) -> u64 noalloc {
+    let data = c.calloc(1, 262144)
+    let mut rc = 0 - 12
+    if data != 0 {
+        let argv = rt.stack_alloc(24, 8)
+        let cmd = rt.global(aux_list_cmd)
+        rt.store64(argv, cmd)
+        rt.store64(argv + 8, cmd)
+        rt.store64(argv + 16, 0)
+        let mfd = rt.syscall(319, cmd, 1)
+        rc = mfd
+        if rt.sys_errno(mfd) == 0 {
+            rc = invoke(0, 0, exe, dir, argv, mfd)
+            if rc == 0 {
+                let len = read_memfd(mfd, data, 262144)
+                if rt.sys_errno(len) != 0 {
+                    rc = len
+                } else if len > 0 {
+                    let mf = fresh(dir, rt.global(aux_manifest_name))
+                    rc = mf
+                    if rt.sys_errno(mf) == 0 {
+                        rc = 0
+                        let name = rt.stack_alloc(64, 8)
+                        let hdr = rt.stack_alloc(32, 8)
+                        let mut idx = 0
+                        let mut pos = 0
+                        while rc == 0 && pos + 28 <= len {
+                            let dev_major = rt.load64(data + pos)
+                            let dev_minor = rt.load64(data + pos + 8)
+                            let inode = rt.load64(data + pos + 16)
+                            let plen = rt.load32(data + pos + 24)
+                            let pstart = pos + 28
+                            if pstart + plen + 1 > len {
+                                pos = len
+                            } else {
+                                let src = open_file(0 - 100, data + pstart)
+                                if rt.sys_errno(src) == 0 {
+                                    let _ = c.snprintf(name, 64, rt.global(aux_file_fmt), idx)
+                                    let s_rc = snapshot(src, dir, name, buf)
+                                    close_file(src)
+                                    if s_rc == 0 {
+                                        rt.store64(hdr, idx)
+                                        rt.store64(hdr + 8, dev_major)
+                                        rt.store64(hdr + 16, dev_minor)
+                                        rt.store64(hdr + 24, inode)
+                                        rc = hirsel_core_prof_write(mf, hdr, 32)
+                                        if rc == 0 {
+                                            rc = hirsel_core_prof_write(
+                                                mf,
+                                                data + pos + 24,
+                                                4 + plen + 1,
+                                            )
+                                        }
+                                        idx = idx + 1
+                                    }
+                                }
+                                pos = pstart + plen + 1
+                            }
+                        }
+                        close_file(mf)
+                        rt.store64(out_count, idx)
+                        if rc == 0 && idx > 0 {
+                            let dcmd = rt.global(aux_debug_cmd)
+                            rt.store64(argv, dcmd)
+                            rt.store64(argv + 8, dcmd)
+                            let dmfd = rt.syscall(319, dcmd, 1)
+                            if rt.sys_errno(dmfd) == 0 {
+                                if invoke(0, 0, exe, dir, argv, dmfd) == 0 {
+                                    let dlen = read_memfd(dmfd, data, 262144)
+                                    if rt.sys_errno(dlen) == 0 && dlen > 0 {
+                                        let done = rt.stack_alloc(128, 8)
+                                        rt.zero(done, 128)
+                                        let mut dpos = 0
+                                        while dpos + 12 <= dlen {
+                                            let aidx = rt.load64(data + dpos)
+                                            let plen = rt.load32(data + dpos + 8)
+                                            let pstart = dpos + 12
+                                            if pstart + plen + 1 > dlen {
+                                                dpos = dlen
+                                            } else {
+                                                if aidx < 128 && rt.load8(done + aidx) == 0 {
+                                                    let src = open_file(0 - 100, data + pstart)
+                                                    if rt.sys_errno(src) == 0 {
+                                                        let _ = c.snprintf(
+                                                            name,
+                                                            64,
+                                                            rt.global(aux_debug_fmt),
+                                                            aidx,
+                                                        )
+                                                        let s_rc = snapshot(src, dir, name, buf)
+                                                        close_file(src)
+                                                        if s_rc == 0 {
+                                                            rt.store8(done + aidx, 1)
+                                                        }
+                                                    }
+                                                }
+                                                dpos = pstart + plen + 1
+                                            }
+                                        }
+                                    }
+                                }
+                                close_file(dmfd)
+                            }
+                        }
+                    }
+                }
+            }
+            close_file(mfd)
+        }
+        let freed = c.free(data)
+    }
+    rc
+}
+
+@private_kernel
+fn remove_aux(dir: u64, count: u64) noalloc {
+    let removed_mf = rt.syscall(263, dir, rt.global(aux_manifest_name), 0)
+    let name = rt.stack_alloc(64, 8)
+    let mut i = 0
+    while i < count {
+        let n1 = c.snprintf(name, 64, rt.global(aux_file_fmt), i)
+        let r1 = rt.syscall(263, dir, name, 0)
+        let n2 = c.snprintf(name, 64, rt.global(aux_debug_fmt), i)
+        let r2 = rt.syscall(263, dir, name, 0)
+        i = i + 1
+    }
+}
 
 @private_kernel
 fn publish_sources(exe: u64, input: u64, root: u64, path: u64, buf: u64) -> u64 noalloc {

@@ -214,7 +214,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         clock: "CLOCK_MONOTONIC",
         cmdline: std.json.finish_builder(take cmd),
         main_exe_file: "main.exe",
-        sidecar_file: if (attach && !list.is_empty(r.second)) || !list.is_empty(r.run_debug) {
+        sidecar_file: if !list.is_empty(r.run_debug) {
             "debug"
         } else {
             ""
@@ -248,7 +248,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         } else {
             "perf.bin"
         },
-        aux: [],
+        aux: read_aux_manifest(d)?,
     )
     let heap = if r.mem_rate == 0 {
         HeapNone
@@ -268,7 +268,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         }
         add_execution_counts(mut p, raw, end)?
     }
-    if r.op == "run" || (r.op == "exec" && !list.is_empty(r.second)) {
+    if r.op == "run" || ((r.op == "exec" || r.op == "attach") && !list.is_empty(r.second)) {
         return Ok(encode_capture_output(hprof_format.encode(p), notes))
     }
     Ok(hprof_format.encode(p))
@@ -1207,12 +1207,272 @@ fn rolling_exit(
         cpu_fallback_reason: "",
         flight: take flight,
         perf_records: take records,
-        aux_images: [],
+        aux_images: read_rolling_aux_manifest(d)?,
     )
     if ordinal != 0 {
         return rolling_profile(d, take bundle, None, end, take meta)
     }
     assemble_rolling(d, take bundle, "observations", take meta)
+}
+
+pub fn select_debug_candidates(d: Dir) -> Result[Bytes, String] waits {
+    let main_bytes = read_dir_bytes(d, "main.exe")?
+    let main_obj = object.parse(main_bytes)?
+    let cands = image.debug_candidates(main_obj, main_bytes, "main.exe", image.DebugDirectory(""))
+    let mut out: Bytes = []
+    for cand in cands {
+        let cb = string.as_bytes(cand)
+        if !list.is_empty(cb) && !list.contains(cb, 0u8) {
+            list.append(mut out, cb)
+            list.push(mut out, 0u8)
+        }
+    }
+    list.push(mut out, 0u8)
+    Ok(take out)
+}
+
+fn put_u32_le(mut out: Bytes, v: u64) {
+    list.push(mut out, int.truncate(v & 255))
+    list.push(mut out, int.truncate((v >> 8) & 255))
+    list.push(mut out, int.truncate((v >> 16) & 255))
+    list.push(mut out, int.truncate((v >> 24) & 255))
+}
+
+fn push_aux_candidate(
+    mut seen: Map[(u64, u64, u64), bool],
+    mut out: Bytes,
+    mut count: u64,
+    main_id: (u64, u64, u64),
+    m: record.Mapping,
+) {
+    if count >= 128 {
+        return
+    }
+    let Some(id) = record.mapping_identity(m) else {
+        return
+    }
+    let key = (id.dev_major, id.dev_minor, id.inode)
+    if key == main_id || map.contains(seen, key) {
+        return
+    }
+    if !string.starts_with(m.path, "/") || string.ends_with(m.path, " (deleted)") {
+        return
+    }
+    let pb = string.as_bytes(m.path)
+    if list.is_empty(pb) || list.len(pb) > 4095 || list.contains(pb, 0u8) {
+        return
+    }
+    map.insert(mut seen, key, true)
+    count += 1
+    list.put_word_le(mut out, id.dev_major)
+    list.put_word_le(mut out, id.dev_minor)
+    list.put_word_le(mut out, id.inode)
+    put_u32_le(mut out, list.len(pb))
+    list.append(mut out, pb)
+    list.push(mut out, 0u8)
+}
+
+fn scan_hperf_mappings(
+    d: Dir,
+    pid_filter: u64,
+    mut seen: Map[(u64, u64, u64), bool],
+    mut out: Bytes,
+    mut count: u64,
+    main_id: (u64, u64, u64),
+) waits {
+    let Ok(mut f) = std.file.open(d, "perf.bin", Read) else {
+        return
+    }
+    let mut header: Bytes = list.with_capacity(8)
+    let Ok(hn) = std.file.read_at(mut f, 0, mut header) else {
+        if let Ok(()) = std.file.close(take f) {}
+        return
+    }
+    if hn < 8 || !std.list.starts_with(header, b"HPERF001") {
+        if let Ok(()) = std.file.close(take f) {}
+        return
+    }
+    let mut base = 8u64
+    let mut carry: Bytes = []
+    loop {
+        let mut buf: Bytes = list.with_capacity(65536)
+        let Ok(n) = std.file.read_at(mut f, base, mut buf) else {
+            break
+        }
+        if n == 0 {
+            break
+        }
+        base += n
+        list.append(mut carry, buf)
+        let mut pos = 0u64
+        let clen = list.len(carry)
+        while pos + 4 <= clen {
+            let Some(fl) = object.word_at(carry, pos, U32Le) else {
+                break
+            }
+            if fl < 17 || pos + 4 + fl > clen {
+                break
+            }
+            let frame_start = pos + 4
+            let frame_end = frame_start + fl
+            if carry[frame_start + 16] == 1 {
+                let mut c = std.cursor.new(list.slice(carry, frame_start, frame_end))
+                let _ = cap_u64(mut c)
+                if let Ok(rpid) = cap_u32(mut c) {
+                    let _ = cap_u32(mut c)
+                    let _ = std.cursor.take_le::[u8](mut c)
+                    if int.widen(rpid) == pid_filter {
+                        if let Ok(m) = cap_mapping(mut c) {
+                            push_aux_candidate(mut seen, mut out, mut count, main_id, m)
+                        }
+                    }
+                }
+            }
+            pos = frame_end
+        }
+        if pos > 0 {
+            let rem = clone(list.slice(carry, pos, clen))
+            carry = take rem
+        }
+        if count >= 128 {
+            break
+        }
+    }
+    if let Ok(()) = std.file.close(take f) {}
+}
+
+pub fn aux_candidates(d: Dir) -> Result[Bytes, String] waits {
+    let Ok(raw) = read_dir_bytes(d, "facts") else {
+        return Ok([])
+    }
+    let mut c = std.cursor.new(raw)
+    let pid = cap_u64(mut c)?
+    let _ = cap_u64(mut c)?
+    let _ = cap_u64(mut c)?
+    let dev = cap_u64(mut c)?
+    let inode = cap_u64(mut c)?
+    let main_id = (
+        ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000),
+        (dev & 255) | ((dev >> 12) & 0xffffff00),
+        inode,
+    )
+    let mut seen: Map[(u64, u64, u64), bool] = map.new()
+    let mut out: Bytes = []
+    let mut count = 0u64
+    if let Ok(maps_raw) = read_dir_bytes(d, "maps") {
+        if let Ok(maps) = record.parse_mappings(maps_raw) {
+            for i in 0u64 .. list.len(maps) {
+                push_aux_candidate(mut seen, mut out, mut count, main_id, maps[i])
+            }
+        }
+    }
+    scan_hperf_mappings(d, pid, mut seen, mut out, mut count, main_id)
+    Ok(take out)
+}
+
+pub fn aux_debug_candidates(d: Dir) -> Result[Bytes, String] waits {
+    let Ok(raw) = read_dir_bytes(d, "aux.manifest") else {
+        return Ok([])
+    }
+    let mut c = std.cursor.new(raw)
+    let mut out: Bytes = []
+    while std.cursor.remaining(c) > 0 {
+        let idx = cap_u64(mut c)?
+        let _ = cap_u64(mut c)?
+        let _ = cap_u64(mut c)?
+        let _ = cap_u64(mut c)?
+        let plen: u64 = int.widen(cap_u32(mut c)?)
+        let pb = clone(std.cursor.take_bytes(mut c, plen) ?=> |_| "short aux manifest")
+        let _ = std.cursor.take_le::[u8](mut c) ?=> |_| "short aux manifest"
+        let Ok(path) = string.from_utf8(take pb) else {
+            continue
+        }
+        let Ok(img_raw) = read_dir_bytes(d, "aux.\(idx)") else {
+            continue
+        }
+        let embedded = match image.local_symbols(img_raw) {
+            image.EmbeddedDwarf => true,
+            _ => false,
+        }
+        if embedded {
+            continue
+        }
+        let Ok(img_obj) = object.parse(img_raw) else {
+            continue
+        }
+        let cands = procfs.detached_debug_candidates("/", path, img_obj, None)
+        for ci in 0u64 .. list.len(cands) {
+            let cb = string.as_bytes(cands[ci].path)
+            if !list.is_empty(cb) && list.len(cb) <= 4095 && !list.contains(cb, 0u8) {
+                list.put_word_le(mut out, idx)
+                put_u32_le(mut out, list.len(cb))
+                list.append(mut out, cb)
+                list.push(mut out, 0u8)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+fn read_aux_manifest(d: Dir) -> Result[List[CaptureAux], String] waits {
+    match std.dir.stat(d, "aux.manifest") {
+        Ok(Stat(kind: File, ..)) => {},
+        Error(NotFound) => return Ok([]),
+        _ => return Error("could not inspect aux.manifest"),
+    }
+    let mut raw: Bytes = []
+    if let Error(_) = std.file.read_bounded(d, mut raw, "aux.manifest", 4194304) {
+        return Error("could not read aux.manifest")
+    }
+    let mut c = std.cursor.new(raw)
+    let mut out: List[CaptureAux] = []
+    while std.cursor.remaining(c) > 0 {
+        let idx = cap_u64(mut c)?
+        let dev_major = cap_u64(mut c)?
+        let dev_minor = cap_u64(mut c)?
+        let inode = cap_u64(mut c)?
+        let plen: u64 = int.widen(cap_u32(mut c)?)
+        let pb = clone(std.cursor.take_bytes(mut c, plen) ?=> |_| "short aux manifest")
+        let _ = std.cursor.take_le::[u8](mut c) ?=> |_| "short aux manifest"
+        let Ok(path) = string.from_utf8(take pb) else {
+            continue
+        }
+        let dbg = "aux.\(idx).debug"
+        let debug_file = match std.dir.stat(d, dbg) {
+            Ok(Stat(kind: File, ..)) => dbg,
+            _ => "",
+        }
+        list.push(
+            mut out,
+            CaptureAux(
+                dev_major: dev_major,
+                dev_minor: dev_minor,
+                inode: inode,
+                path: take path,
+                staged_file: "aux.\(idx)",
+                debug_file: take debug_file,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn read_rolling_aux_manifest(d: Dir) -> Result[List[AuxImageSpec], String] waits {
+    let items = read_aux_manifest(d)?
+    let mut out: List[AuxImageSpec] = []
+    for item in items {
+        list.push(
+            mut out,
+            AuxImageSpec(
+                dev_major: item.dev_major,
+                dev_minor: item.dev_minor,
+                inode: item.inode,
+                path: clone(item.path),
+                staged_file: clone(item.staged_file),
+            ),
+        )
+    }
+    Ok(take out)
 }
 
 pub fn workspace_path(file: String) -> Option[String] {
@@ -1257,7 +1517,23 @@ pub fn discover_sources(d: Dir, raw: Bytes) -> Result[Bytes, String] waits {
             continue
         }
         let mut content: Bytes = []
-        if let Error(_) = std.file.read_bounded(d, mut content, path, 16777216) {
+        let mut found = result.is_ok(std.file.read_bounded(d, mut content, path, 16777216))
+        if !found {
+            let mut pos = 0u64
+            while let Some((_, next)) = string.next_split(path, pos, "/") {
+                if next >= string.byte_len(path) {
+                    break
+                }
+                let sub = clone(string.slice(path, next, string.byte_len(path)))
+                list.clear(mut content)
+                if result.is_ok(std.file.read_bounded(d, mut content, sub, 16777216)) {
+                    found = true
+                    break
+                }
+                pos = next
+            }
+        }
+        if !found {
             continue
         }
         if conflict

@@ -597,6 +597,117 @@ fn run_preserves_debug_path_independently_of_sources_and_target_arguments() {
 }
 
 @test
+fn attach_preserves_debug_directory_and_source_root_independently() {
+    // 15D-F9 & 15D-F11: attach accepts --debug (file or directory) and --source-root
+    // independently, keeping --source-root in second and --debug in the post-argv slot.
+    let r = result.unwrap(
+        supervisor.parse([
+            "attach",
+            "73",
+            "--duration",
+            "1",
+            "--debug",
+            "dbg",
+            "--source-root",
+            "src",
+            "--out",
+            "out.hprof",
+        ]),
+    )
+    assert(r.run_debug == b"dbg")
+    assert(r.second == b"src")
+    let p = result.unwrap(supervisor.plan(r))
+    assert(list.slice(p, 80, list.len(p)) == b"/proc/73/exe\0src\0out.hprof\0\0dbg\0\0")
+
+    // Attach with only --source-root succeeds and leaves debug empty.
+    let rs = result.unwrap(supervisor.parse(["attach", "73", "--source-root", "work"]))
+    assert(rs.second == b"work" && list.is_empty(rs.run_debug))
+
+    // Attach refuses empty or duplicate --debug.
+    assert(result.is_err(supervisor.parse(["attach", "73", "--debug", ""])))
+    assert(result.is_err(supervisor.parse(["attach", "73", "--debug", "a", "--debug", "b"])))
+
+    // Positive DebugDirectory control: ELF with build-id checks .build-id tree
+    // and <hex>.debug inside the selected directory; bare ELF checks <digest>.debug.
+    let raw = b"image"
+    let obj = object_with(object.Elf, Some([0xfdu8, 0x12, 0x34]))
+    let cands = image.debug_candidates(obj, raw, "main.exe", image.DebugDirectory("dbg"))
+    assert(cands == ["dbg/.build-id/fd/1234.debug", "dbg/fd1234.debug"])
+}
+
+fn encode_source_request(
+    p: hprof_format.Hprof,
+    file: String,
+    digest: Option[String],
+    line: u32,
+) -> Bytes {
+    let hprof = hprof_format.encode(p)
+    let mut out = std.wire.new(int.U64_MAX)
+    result.unwrap(std.wire.put_raw(mut out, b"HCAPOUT1"))
+    result.unwrap(std.wire.put_frame(mut out, U64Le, hprof, int.U64_MAX))
+    result.unwrap(std.wire.put_le::[u32](mut out, 1u32))
+    result.unwrap(std.wire.put_text(mut out, U32Le, file, int.U64_MAX))
+    match digest {
+        Some(dg) => {
+            result.unwrap(std.wire.put_bool(mut out, true))
+            result.unwrap(std.wire.put_text(mut out, U32Le, dg, int.U64_MAX))
+        },
+        None => result.unwrap(std.wire.put_bool(mut out, false)),
+    }
+    result.unwrap(std.wire.put_bool(mut out, false))
+    result.unwrap(std.wire.put_le::[u32](mut out, 1u32))
+    result.unwrap(std.wire.put_le::[u32](mut out, line))
+    std.wire.finish(take out)
+}
+
+@test
+fn attach_source_root_accepts_package_paths_and_rejects_escapes() {
+    // 15D-F11: positive --source-root control for attach and workspace path validation.
+    assert(prof_rolling.workspace_path("main.hirsel") == Some("main.hirsel"))
+    assert(
+        prof_rolling.workspace_path("local/spin@0/main.hirsel")
+            == Some("local/spin@0/main.hirsel"),
+    )
+    assert(option.is_none(prof_rolling.workspace_path("/etc/passwd.hirsel")))
+    assert(option.is_none(prof_rolling.workspace_path("../escape.hirsel")))
+    assert(option.is_none(prof_rolling.workspace_path("@toolchain/std/main.hirsel")))
+    let base = hprof_format.empty_hprof()
+    let req = encode_source_request(
+        clone(base),
+        "local/spin@0/main.hirsel",
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+        1,
+    )
+    assert(std.list.starts_with(req, b"HCAPOUT1"))
+}
+
+@test
+fn shared_library_maps_and_detached_debug_candidates_support_aux_lookup() {
+    // 15D-F8: shared-library mappings parse with device/inode identity and
+    // produce build-id and gnu-debuglink detached debug candidates.
+    let maps_raw = string.into_bytes(
+        "55000000-55002000 r-xp 00001000 00:2d 100 /tmp/app\n7f000000-7f100000 r-xp 00028000 103:05 71061447 /usr/lib/x86_64-linux-gnu/libc.so.6\n7f200000-7f202000 r-xp 00000000 00:00 0 [vdso]\n",
+    )
+    let maps = result.unwrap(record.parse_mappings(maps_raw))
+    assert(list.len(maps) == 3)
+    let libc_id = option.unwrap(record.mapping_identity(maps[1]))
+    assert(libc_id.dev_major == 0x103 && libc_id.dev_minor == 5 && libc_id.inode == 71061447)
+    let mut so = object_with(object.Elf, Some([0xabu8, 0xcd, 0xef]))
+    so.gnu_debuglink = Some(("libc.so.6.debug", 0x12345678u32))
+    let cands = procfs.detached_debug_candidates(
+        "/",
+        "/usr/lib/x86_64-linux-gnu/libc.so.6",
+        so,
+        None,
+    )
+    assert(list.len(cands) == 4)
+    assert(cands[0].path == "/usr/lib/debug/.build-id/ab/cdef.debug")
+    assert(cands[1].path == "/usr/lib/x86_64-linux-gnu/libc.so.6.debug")
+    assert(cands[2].path == "/usr/lib/x86_64-linux-gnu/.debug/libc.so.6.debug")
+    assert(cands[3].path == "/usr/lib/debug/usr/lib/x86_64-linux-gnu/libc.so.6.debug")
+}
+
+@test
 fn direct_task_costs_keep_missing_retention_distinct_from_zero() {
     let mut obs = clone(b"HIRSOBS5")
     push_obs_rec(mut obs, 10, 7, 27, 0, [14, 3, 5, 4128], b"")
