@@ -1,0 +1,189 @@
+// The registry lock protects the table and all its targets. Only nonzero
+// runtime designations are inserted. Never dereference a caller's key.
+type HandleEntry {
+    key: u64,
+    value: u64,
+    owner: u64
+}
+
+type HandleTable {
+    mask: u64,
+    count: u64
+}
+
+@private_kernel
+fn handle_bucket(key: u64, mask: u64) -> u64 noalloc {
+    let a = (key ^ (key >> 30)) * 0xbf58476d1ce4e5b9
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111eb
+    (b ^ (b >> 31)) & mask
+}
+
+@private_kernel
+fn handle_entry(table: u64, i: u64) -> u64 noalloc {
+    table + bytes[HandleTable] + i * bytes[HandleEntry]
+}
+
+@private_kernel
+fn handle_probe(table: u64, key: u64) -> u64 noalloc {
+    let mask = rt.borrow(HandleTable, table).mask
+    let mut i = handle_bucket(key, mask)
+    let mut p = handle_entry(table, i)
+    while rt.load64(p) != 0 && rt.load64(p) != key {
+        i = (i + 1) & mask
+        p = handle_entry(table, i)
+    }
+    i
+}
+
+@private_kernel
+fn handle_slot(table: u64, key: u64) -> u64 noalloc {
+    handle_entry(table, handle_probe(table, key))
+}
+
+@private_kernel
+fn resize_handles(slot: u64, capacity: u64) -> u64 noalloc {
+    if capacity > 0x03ffffffffffffff {
+        stop(102)
+    }
+    let table = c.calloc(1, bytes[HandleTable] + capacity * bytes[HandleEntry])
+    if table == 0 {
+        stop(102)
+    }
+    let t = rt.borrow_mut(HandleTable, table)
+    t.mask = capacity - 1
+    let old = rt.load64(slot)
+    if old != 0 {
+        let prior = rt.borrow(HandleTable, old)
+        t.count = prior.count
+        let mut i = 0
+        while i <= prior.mask {
+            let at = handle_entry(old, i)
+            let key = rt.load64(at)
+            if key != 0 {
+                rt.copy(handle_slot(table, key), at, bytes[HandleEntry])
+            }
+            i = i + 1
+        }
+        c_void.free(old)
+    }
+    rt.store64(slot, table)
+    table
+}
+
+@private_kernel
+pub fn hirsel_core_index_clear(slot: u64) noalloc {
+    let table = rt.load64(slot)
+    if table != 0 {
+        rt.store64(slot, 0)
+        c_void.free(table)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc {
+    let table = rt.load64(slot)
+    if table == 0 || key == 0 {
+        0
+    } else {
+        let entry = rt.borrow(HandleEntry, handle_slot(table, key))
+        if owner != 0 {
+            rt.store64(owner, entry.owner)
+        }
+        entry.value
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_index_add(slot: u64, key: u64, value: u64, owner: u64) noalloc {
+    let mut table = rt.load64(slot)
+    if table == 0 {
+        table = resize_handles(slot, 16)
+    } else {
+        let old = rt.borrow(HandleTable, table)
+        if old.count * 2 > old.mask {
+            table = resize_handles(slot, (old.mask + 1) * 2)
+        }
+    }
+    let t = rt.borrow_mut(HandleTable, table)
+    let entry = rt.borrow_mut(HandleEntry, handle_slot(table, key))
+    if entry.key != 0 || key == 0 {
+        stop(102)
+    }
+    entry.key = key
+    entry.value = value
+    entry.owner = owner
+    t.count = t.count + 1
+}
+
+// Move an entry back only when its probe sequence crossed the hole.
+// No tombstones accumulate as a long-lived server processes new calls.
+@private_kernel
+pub fn hirsel_core_index_remove(slot: u64, key: u64) noalloc {
+    let table = rt.load64(slot)
+    let t = rt.borrow_mut(HandleTable, table)
+    let mask = t.mask
+    let mut at = handle_probe(table, key)
+    let mut hole = handle_entry(table, at)
+    if rt.load64(hole) == 0 {
+        stop(102)
+    }
+    let mut i = (at + 1) & mask
+    while rt.load64(handle_entry(table, i)) != 0 {
+        let p = handle_entry(table, i)
+        let home = handle_bucket(rt.load64(p), mask)
+        if ((at - home) & mask) < ((i - home) & mask) {
+            rt.copy(hole, p, bytes[HandleEntry])
+            at = i
+            hole = p
+        }
+        i = (i + 1) & mask
+    }
+    rt.zero(hole, bytes[HandleEntry])
+    t.count = t.count - 1
+    if mask >= 31 && t.count * 8 <= mask {
+        let smaller = resize_handles(slot, (mask + 1) >> 1)
+    }
+}
+
+// Both held calls and launch records start with next and id. Index the
+// incoming link so removal and replacement never search for a predecessor.
+@private_kernel
+fn set_incoming(slot: u64, node: u64, link: u64) noalloc {
+    if node != 0 {
+        let entry = rt.borrow_mut(HandleEntry, handle_slot(rt.load64(slot), rt.load64(node + 8)))
+        entry.value = link
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc {
+    let first = rt.load64(head)
+    rt.store64(node, first)
+    set_incoming(slot, first, node)
+    rt.store64(head, node)
+    hirsel_core_index_add(slot, rt.load64(node + 8), head, owner)
+}
+
+@private_kernel
+pub fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc {
+    let node = rt.load64(link)
+    let next = rt.load64(node)
+    rt.store64(link, next)
+    set_incoming(slot, next, link)
+    hirsel_core_index_remove(slot, rt.load64(node + 8))
+}
+
+@private_kernel
+fn provider_index(root: u64) -> u64 noalloc {
+    idle_task(root) + rt.offset_of(IdleTask, providers)
+}
+
+@private_kernel
+pub fn hirsel_core_call_index(ctx: u64) -> u64 noalloc {
+    idle_task(rt.load64(ctx + 344)) + rt.offset_of(IdleTask, calls)
+}
+
+@private_kernel
+pub fn hirsel_core_socket_index(ctx: u64) -> u64 noalloc {
+    idle_task(rt.load64(ctx + 344)) + rt.offset_of(IdleTask, sockets)
+}

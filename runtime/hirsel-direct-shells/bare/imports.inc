@@ -76,3 +76,11 @@ extern fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool) -> u64 noallo
 
 extern fn hirsel_core_aes_mode() -> u64 noalloc
 extern fn hirsel_core_field_mode() -> u64 noalloc
+extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
+extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc
+extern fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc
+extern fn hirsel_core_index_add(slot: u64, key: u64, value: u64, owner: u64) noalloc
+extern fn hirsel_core_index_remove(slot: u64, key: u64) noalloc
+extern fn hirsel_core_index_clear(slot: u64) noalloc
+extern fn hirsel_core_socket_index(ctx: u64) -> u64 noalloc
+extern fn hirsel_core_provider_record(ctx: u64, handle: u64) -> u64 noalloc

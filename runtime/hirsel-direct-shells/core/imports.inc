@@ -6,3 +6,8 @@ extern fn hirsel_core_raise_string(ctx: u64, site: u64, data: u64, len: u64, cap
 extern fn hirsel_core_tls_check_hello(dst: u64, n: u64, written: u64) -> bool noalloc
 extern fn hirsel_core_tls_check_verified(ctx: u64, fields: u64, n: u64) -> bool noalloc
 extern fn hirsel_core_call_wake(waiter: u64, word: u64) noalloc
+extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
+extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc
+extern fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc
+extern fn hirsel_core_call_index(ctx: u64) -> u64 noalloc
+extern fn hirsel_core_provider_locked(ctx: u64, handle: u64) -> u64 noalloc
