@@ -300,11 +300,10 @@ bash hirsel-runtime-build/tests/darwin.sh ./rt-build "$H" /tmp/hirsel-darwin "$R
 ```
 
 This emits both formats for the ABI and LSE fixtures and the Darwin host,
-checks the archive map against the exports, disassembles each input and
-compares linked unwind PCs with text symbols. It runs the Mach-O reader
-laws with the resulting directory as a read-only fixture. LLVM tools
-default to suffix `-21`. Set `LLVM_SUFFIX=` for unsuffixed tools. The
-cross-link allows unresolved SDK imports. Native execution requires macOS.
+decodes every instruction with `aarch64-linux-gnu-objdump`, compares the
+object and archive symbols and checks the host's complete export set. It
+runs the Mach-O reader laws with the resulting directory as a read-only
+fixture. Native execution requires macOS.
 
 * Mach-O uses the project's macOS 26 target, arm64 with LSE, and the C
   leading underscore. Code references use branch, page, GOT or TLV

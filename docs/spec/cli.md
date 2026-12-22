@@ -1217,7 +1217,7 @@ Local `run` and `test` require the host target. Cross-build with `build`.
 |---|---|
 | `x86_64-unknown-linux-gnu` | `direct` |
 | `aarch64-unknown-linux-gnu` | `direct` |
-| `aarch64-apple-darwin` | `ld.lld-darwin` |
+| `aarch64-apple-darwin` | `direct-darwin` |
 
 `--runtime` selects a compatible shell for an executable build, recipe
 assembly or `test --entry`. It cannot add recording support.

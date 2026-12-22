@@ -93,14 +93,8 @@ if [[ -n $downloads ]]; then
     # Carry the Zig libSystem.tbd and the static ld.lld for the kit and helper builds.
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     lld=$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
-    read -r clang url < <(awk '$1 == "darwin_clang" {print $2, $4}' tools/native-toolchain/llvm-23.lock)
     mkdir "$lists/downloads"
     cp --reflink=auto "$downloads/$tbd" "$downloads/$lld" "$lists/downloads/"
-    # A Mac links Darwin output with upstream's lld, a member of the darwin_clang archive.
-    [[ -f $downloads/$clang ]] || { echo "missing darwin_clang archive $downloads/$clang from $url" >&2; exit 66; }
-    test "$(sha256sum "$downloads/$clang" | cut -d' ' -f1)" = "$clang"
-    member=$(basename "$url" .tar.xz)/bin/lld
-    tar -xJOf "$downloads/$clang" "$member" >"$lists/downloads/darwin-lld"
     sdk=$lists/downloads/$tbd
 fi
 git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$lists/core.list"

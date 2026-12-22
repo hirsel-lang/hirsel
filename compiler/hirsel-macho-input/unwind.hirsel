@@ -1,0 +1,194 @@
+type Frame: plain {
+    pc: u64,
+    size: u64,
+    at: u64,
+}
+
+fn skip_leb(raw: Bytes, mut at: u64, end: u64) -> Result[u64, String] {
+    let mut value = 0u64
+    let mut shift = 0u64
+    while at < end && shift < 63 {
+        let b = int.widen::[u8, u64](raw[at])
+        at += 1
+        value = value | (b & 127) << shift
+        if b < 128 {
+            return Ok(value)
+        }
+        shift += 7
+    }
+    Error("invalid unwind record")
+}
+
+// The pointer encoding a CIE gives its FDEs.
+fn frame_encoding(raw: Bytes, start: u64, end: u64) -> Result[u8, String] {
+    if start + 13 > end || read32(raw, start + 4) != 0 || raw[start + 8] != 1 {
+        return Error("invalid unwind header")
+    }
+    let stop = start + 4 + read32(raw, start)
+    if stop > end {
+        return Error("invalid unwind header")
+    }
+    let name = start + 9
+    let mut at = name_end(raw, name, stop) + 1
+    if at > stop || raw[name] != b'z' {
+        return Error("unsupported unwind augmentation")
+    }
+    let last = at - 1
+    for _ in 0u64 .. 4u64 {
+        let _ = skip_leb(raw, mut at, stop)?
+    }
+    for i in name + 1 .. last {
+        if at >= stop {
+            return Error("invalid unwind header")
+        }
+        match raw[i] {
+            b'R' => return Ok(raw[at]),
+            b'L' => {
+                at += 1
+            },
+            b'P' => {
+                let width = match raw[at] & 15 {
+                    0 | 4 | 12 => 8u64,
+                    3 | 11 => 4u64,
+                    _ => return Error("unsupported unwind personality"),
+                }
+                at += 1 + width
+            },
+            b'S' | b'B' => {},
+            _ => return Error("unsupported unwind augmentation"),
+        }
+    }
+    Error("unwind header has no pointer encoding")
+}
+
+fn piece_frames(mut l: Link, id: u64, base: u64, mut out: List[Frame]) -> Result[(), String] {
+    let mut starts: Map[u64, Fixup] = map.new()
+    for f in section_fixups(mut l, id)? {
+        if f.pair {
+            map.insert(mut starts, f.at, f)
+        }
+    }
+    let home = l.pieces[id].addr
+    let object = view l.objects[l.pieces[id].object]
+    let s = view object.file.sections[l.pieces[id].section]
+    let end = s.offset + s.size
+    let mut at = s.offset
+    while at < end {
+        if end - at < 8 {
+            return Error("\(object.name): invalid unwind record")
+        }
+        let size = read32(object.raw, at)
+        if size < 4 || size > end - at - 4 {
+            return Error("\(object.name): invalid unwind record")
+        }
+        let back = read32(object.raw, at + 4)
+        if back != 0 {
+            if back > at + 4 - s.offset {
+                return Error("\(object.name): unwind record has no header")
+            }
+            let encoding = frame_encoding(object.raw, at + 4 - back, end)?
+            let wide = match encoding {
+                0x10 => true,
+                0x1b => false,
+                _ => return Error("\(object.name): unsupported unwind encoding"),
+            }
+            let least = if wide {
+                20u64
+            } else {
+                12u64
+            }
+            if size < least {
+                return Error("\(object.name): invalid unwind record")
+            }
+            let field = at + 8 - s.offset
+            let Some(found) = map.get(starts, field) else {
+                return Error("\(object.name): unwind record names no function")
+            }
+            let f = found
+            if f.wide != wide {
+                return Error("\(object.name): invalid unwind record")
+            }
+            let value = int.wrapping_sub(
+                int.wrapping_add(address(l, f.target)?, f.addend),
+                address(l, f.less)?,
+            )
+            let length = if wide {
+                list.word_le::[u64](object.raw, at + 16)
+            } else {
+                read32(object.raw, at + 12)
+            }
+            if length > IMAGE_LIMIT {
+                return Error("\(object.name): invalid unwind record")
+            }
+            list.push(
+                mut out,
+                Frame(
+                    pc: int.wrapping_add(value, home + field),
+                    size: length,
+                    at: home + at - s.offset - base,
+                ),
+            )
+        }
+        at += size + 4
+    }
+    Ok(())
+}
+
+// Every frame stays DWARF. The index lets the unwinder find it by address, and
+// says that the code between frames has none.
+fn unwind_index(mut l: Link, mut image: Image, part: u64) -> Result[Bytes, String] {
+    let mut frames: List[Frame] = []
+    let home = part - 1
+    for j in 0u64 .. list.len(image.parts[home].pieces) {
+        let id = image.parts[home].pieces[j]
+        piece_frames(mut l, id, image.parts[home].addr, mut frames)?
+    }
+    list.sort_stable(
+        mut frames,
+        fn(a: Frame, b: Frame) -> Order {
+            order.compare(a.pc, b.pc)
+        },
+    )
+    let mut rows: List[(u64, u64)] = []
+    let mut end = 0u64
+    for f in frames {
+        if f.pc < image.base || f.pc - image.base > IMAGE_LIMIT || f.pc - image.base < end {
+            return Error("unwind records overlap")
+        }
+        if f.at >= 0x1000000 {
+            return Error("too many unwind records")
+        }
+        let start = f.pc - image.base
+        if end != 0 && start > end {
+            list.push(mut rows, (end, 0))
+        }
+        list.push(mut rows, (start, 0x3000000 | f.at))
+        list.push(mut image.functions, start)
+        end = start + f.size
+    }
+    let count = (list.len(rows) + 510) / 511
+    let first = 28 + 12 * (count + 1)
+    let mut out: Bytes = []
+    for word in [1u64, 28, 0, 28, 0, 28, count + 1] {
+        ar_word(mut out, word)
+    }
+    for i in 0u64 .. count {
+        ar_word(mut out, rows[511 * i].0)
+        ar_word(mut out, first + 4096 * i)
+        ar_word(mut out, first)
+    }
+    for word in [end, 0, first] {
+        ar_word(mut out, word)
+    }
+    for i in 0u64 .. count {
+        let start = 511 * i
+        let stop = order.min(start + 511, list.len(rows))
+        ar_word(mut out, 2)
+        ar_word(mut out, 8 | (stop - start) << 16)
+        for j in start .. stop {
+            ar_word(mut out, rows[j].0)
+            ar_word(mut out, rows[j].1)
+        }
+    }
+    Ok(take out)
+}

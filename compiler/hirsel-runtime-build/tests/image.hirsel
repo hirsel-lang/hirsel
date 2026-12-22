@@ -1,0 +1,279 @@
+// Reads linked images the way dyld and the kernel do, from Apple's published
+// formats, so a wrong layout, fixup or page hash cannot agree with its writer.
+fn library_stub(names: String) -> Bytes {
+    clone(string.as_bytes(
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ \(names) ]\n...\n",
+    ))
+}
+
+fn link_program(
+    objects: List[Bytes],
+    archives: List[Bytes],
+    names: String,
+) -> Result[Bytes, String] {
+    let mut rows: List[mach.input.Member] = []
+    for raw in objects {
+        list.push(mut rows, mach.input.Member(name: "input.o", object: clone(raw)))
+    }
+    let stub = mach.input.stub(library_stub(names))?
+    let output = mach.input.Executable("_hirsel_core_test")
+    mach.input.link(rows, archives, take stub, output, "law")
+}
+
+fn command_at(file: mach.input.File, kind: u64) -> Result[u64, String] {
+    for cmd in file.commands {
+        if cmd.kind == kind {
+            return Ok(cmd.offset)
+        }
+    }
+    Error("missing load command \(kind)")
+}
+
+fn uleb(raw: Bytes, mut at: u64) -> u64 {
+    let mut out = 0u64
+    let mut shift = 0u64
+    while raw[at] >= 128 {
+        out = out | int.widen::[u8, u64](raw[at] & 127) << shift
+        shift += 7
+        at += 1
+    }
+    out = out | int.widen::[u8, u64](raw[at]) << shift
+    at += 1
+    out
+}
+
+// The addresses of LC_SEGMENT_64 commands, in load order.
+fn segment_bases(raw: Bytes, file: mach.input.File) -> List[u64] {
+    let mut out: List[u64] = []
+    for cmd in file.commands {
+        if cmd.kind == 25 {
+            list.push(mut out, list.word_le::[u64](raw, cmd.offset + 24))
+        }
+    }
+    take out
+}
+
+// Runs a rebase or bind program: each address dyld writes and the symbol it binds.
+fn dyld_writes(raw: Bytes, file: mach.input.File, bind: bool) -> Result[Map[u64, Bytes], String] {
+    let info = command_at(file, 0x80000022)?
+    let field = if bind {
+        16u64
+    } else {
+        8u64
+    }
+    let bases = segment_bases(raw, file)
+    let mut at = word_at(raw, info + field)
+    let end = at + word_at(raw, info + field + 4)
+    let mut out: Map[u64, Bytes] = map.new()
+    let mut name: Bytes = []
+    let mut place = 0u64
+    while at < end && raw[at] != 0 {
+        let op = raw[at] & 0xf0
+        let low: u64 = int.widen(raw[at] & 15)
+        at += 1
+        let mut count = 0u64
+        if op == 0x10 {
+            assert(low == 1)
+        } else if bind && op == 0x40 {
+            name = []
+            while raw[at] != 0 {
+                list.push(mut name, raw[at])
+                at += 1
+            }
+            at += 1
+        } else if bind && op == 0x50 {
+            assert(low == 1)
+        } else if op
+            == if bind {
+                0x70u8
+            } else {
+                0x20u8
+            } {
+            place = bases[low] + uleb(raw, mut at)
+        } else if bind && op == 0x90 {
+            count = 1
+        } else if !bind && op == 0x50 {
+            count = low
+        } else if !bind && op == 0x60 {
+            count = uleb(raw, mut at)
+        } else {
+            return Error("unexpected dyld opcode")
+        }
+        for _ in 0u64 .. count {
+            map.insert(mut out, place, clone(name))
+            place += 8
+        }
+    }
+    Ok(take out)
+}
+
+fn big_endian(raw: Bytes, at: u64) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 4u64 {
+        n = n << 8 | int.widen::[u8, u64](raw[at + i])
+    }
+    n
+}
+
+// The kernel refuses a page whose hash differs from its CodeDirectory slot.
+fn pages_match(raw: Bytes, file: mach.input.File) -> Result[bool, String] {
+    let at = word_at(raw, command_at(file, 0x1d)? + 8)
+    let code = at + big_endian(raw, at + 16)
+    let hashes = code + big_endian(raw, code + 16)
+    let pages = big_endian(raw, code + 28)
+    let limit = big_endian(raw, code + 32)
+    if big_endian(raw, at) != 0xfade0cc0
+        || big_endian(raw, code) != 0xfade0c02
+        || limit != at
+        || pages != (limit + 4095) / 4096
+        || hashes + 32 * pages != list.len(raw) {
+        return Ok(false)
+    }
+    for i in 0u64 .. pages {
+        let page = list.slice(raw, 4096 * i, order.min(4096 * i + 4096, limit))
+        let digest = std.sha256.hash(page)
+        for j in 0u64 .. 32u64 {
+            if digest[j] != raw[hashes + 32 * i + j] {
+                return Ok(false)
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn table_unit() -> String {
+    "pub const hirsel_embed_ops: Inline[u64,2] = [hirsel_core_test,7]\n@private_kernel\nfn inc(x:u64) -> u64 noalloc { x + 1 }\n\(wrapper("let f = inc\nc.observe(f(rt.global(hirsel_embed_ops)))"))"
+}
+
+@test
+fn linked_program_reaches_its_import_and_table_through_dyld() -> Result[(), String] {
+    let object = apple(table_unit(), false)?
+    let raw = link_program([clone(object)], [], "_observe")?
+    let file = mach.input.parse(raw)?
+    assert(file.cpu == 0x100000c && file.kind == 2 && pages_match(raw, file)?)
+    let build = command_at(file, 0x32)?
+    assert(word_at(raw, build + 8) == 1 && word_at(raw, build + 12) == 0x1a0000)
+    let base = segment_bases(raw, file)[1]
+    let entry = list.word_le::[u64](raw, command_at(file, 0x80000028)? + 8)
+
+    let source_file = mach.input.parse(object)?
+    let source_text = view source_file.sections[0]
+    let mut text = 0u64
+    let mut data = 0u64
+    for s in file.sections {
+        if s.name == b"__text" {
+            text = s.offset
+        }
+        if s.name == b"__data" {
+            data = s.offset
+        }
+    }
+    let mut main = 0u64
+    for s in source_file.symbols {
+        if s.name == b"_hirsel_core_test" {
+            main = s.value
+        }
+    }
+    assert(entry == text + main)
+
+    let bound = dyld_writes(raw, file, true)?
+    let mut called = false
+    for i in 0u64 .. source_text.count {
+        let row = source_text.relocations + 8 * i
+        if word_at(object, row + 4) >> 28 != 2 {
+            continue
+        }
+        // bl stub; stub: adrp x16; ldr x16, [x16, #]; br x16
+        let at = text + word_at(object, row)
+        let stub = at + 4 * (word_at(raw, at) & 0x3ffffff)
+        let page = word_at(raw, stub)
+        let load = word_at(raw, stub + 4)
+        assert((page & 0x9f00001f) == 0x90000010 && (load & 0xffc003ff) == 0xf9400210)
+        assert(word_at(raw, stub + 8) == 0xd61f0200)
+        let pages = (page >> 29 & 3) | (page >> 5 & 0x7ffff) << 2
+        let slot = ((base + stub) >> 12 << 12) + (pages << 12) + (load >> 10 & 0xfff) * 8
+        assert(map.get(bound, slot) == Some(b"_observe"))
+        called = true
+    }
+    assert(called && map.len(bound) == 1)
+
+    let slides = dyld_writes(raw, file, false)?
+    let place = segment_bases(raw, file)[3] + data - file_offset(raw, file, 3)
+    assert(list.word_le::[u64](raw, data) == base + entry)
+    assert(list.word_le::[u64](raw, data + 8) == 7)
+    assert(map.contains(slides, place) && !map.contains(slides, place + 8))
+    Ok(())
+}
+
+fn file_offset(raw: Bytes, file: mach.input.File, index: u64) -> u64 {
+    let mut seen = 0u64
+    for cmd in file.commands {
+        if cmd.kind == 25 {
+            if seen == index {
+                return list.word_le(raw, cmd.offset + 40)
+            }
+            seen += 1
+        }
+    }
+    0
+}
+
+@test
+fn linker_refuses_what_it_cannot_place() -> Result[(), String] {
+    let object = apple(callback_unit(), false)?
+    let other = "@private_kernel\npub fn hirsel_core_other() noalloc {}"
+    let missing =
+        "extern fn absent(x:u64) -> u64 noalloc\n@private_kernel\npub fn hirsel_core_missing(x:u64) -> u64 noalloc { c.absent(x) }"
+    let calls = apple(wrapper("c.observe(x)"), false)?
+    let refused = fn(got: Result[Bytes, String], why: String) -> bool {
+        match got {
+            Ok(_) => false,
+            Error(text) => string.contains(text, why),
+        }
+    }
+    assert(refused(link_program([clone(object)], [], "_other"), "undefined symbol _observe"))
+    assert(refused(
+        link_program([apple(other, false)?], [], "_observe"),
+        "undefined symbol _hirsel",
+    ))
+    assert(refused(
+        link_program([clone(object), take calls], [], "_observe"),
+        "duplicate definition",
+    ))
+
+    // Only a member something names is loaded, and it is held to the same policy.
+    let archive = apple(missing, true)?
+    assert(
+        link_program([clone(object)], [clone(archive)], "_observe")?
+            == link_program([clone(object)], [], "_observe")?,
+    )
+    assert(refused(
+        link_program(
+            [
+                apple(
+                    "extern fn hirsel_core_missing(x:u64) -> u64 noalloc\n\(wrapper("c.hirsel_core_missing(x)"))",
+                    false,
+                )?,
+            ],
+            [take archive],
+            "_observe",
+        ),
+        "undefined symbol _absent",
+    ))
+
+    let mut units = sources()
+    add_unit(mut units, "arm.hirsel", string.as_bytes(callback_unit()))?
+    let phone = option.unwrap(runtime_target("--target=ios-arm64"))
+    let wrong = compile_target("--runtime-build", "--emit=obj", take units, phone, "")?
+    assert(refused(link_program([take wrong], [], "_observe"), "macOS 26"))
+    let file = mach.input.parse(object)?
+    let mut newer = clone(object)
+    list.set_word_le(mut newer, file.commands[3].offset + 12, 0x1b0000u32)
+    assert(refused(link_program([take newer], [], "_observe"), "macOS 26"))
+    // Row 0 holds __text; kind 6 marks lazy pointers, which only a linker makes.
+    let mut odd = clone(object)
+    let flags = file.commands[0].offset + 72 + 64
+    list.set_word_le(mut odd, flags, 6u32)
+    assert(refused(link_program([take odd], [], "_observe"), "unsupported section"))
+    Ok(())
+}

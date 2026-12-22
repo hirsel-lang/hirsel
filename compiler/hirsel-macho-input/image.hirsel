@@ -1,0 +1,496 @@
+const PAGE: u64 = 0x4000
+
+const EXECUTABLE_BASE: u64 = 0x100000000
+
+const IMAGE_LIMIT: u64 = 1073741824
+
+const NO_PART: u64 = 0xffffffffffffffff
+
+// An output section. Segments are numbered text, constants, data. Pieces and
+// `made` sections (stubs, pointers, unwind index) never share a part.
+type Part {
+    segment: u64,
+    rank: u64,
+    name: Bytes,
+    flags: u64,
+    align: u64,
+    pieces: List[u64],
+    addr: u64,
+    size: u64,
+}
+
+type Bind: plain {
+    at: u64,
+    import: u64,
+    addend: u64,
+}
+
+// `out` holds every file-backed byte below the link-edit segment, so a file
+// offset is an address less `base`.
+type Image {
+    base: u64,
+    parts: List[Part],
+    stubs: u64,
+    got: u64,
+    threads: u64,
+    edit: u64,
+    out: Bytes,
+    rebases: List[u64],
+    binds: List[Bind],
+    functions: List[u64],
+}
+
+fn round_up(n: u64, align: u64) -> u64 {
+    (n + align - 1) / align * align
+}
+
+fn zero_part(p: Part) -> bool {
+    virtual_section(p.flags)
+}
+
+fn part(segment: u64, rank: u64, take name: Bytes, flags: u64, align: u64, size: u64) -> Part {
+    Part(
+        segment: segment,
+        rank: rank,
+        name: take name,
+        flags: flags,
+        align: align,
+        pieces: [],
+        addr: 0,
+        size: size,
+    )
+}
+
+fn part_order(a: Part, b: Part) -> Order {
+    order.compare(a.segment * 16 + a.rank, b.segment * 16 + b.rank)
+}
+
+fn place_kind(s: Section) -> (u64, u64) {
+    let k = section_kind(s)
+    if s.segment == b"__TEXT" {
+        let rank = if s.name == b"__eh_frame" {
+            4u64
+        } else if s.name == b"__text" {
+            0u64
+        } else if code_section(s) {
+            1u64
+        } else {
+            3u64
+        }
+        return (0, rank)
+    }
+    if s.segment == b"__DATA_CONST" || s.name == b"__const" {
+        return (1, 1)
+    }
+    (
+        2,
+        match k {
+            19 => 1,
+            17 => 2,
+            18 => 3,
+            1 => 4,
+            _ => 0,
+        },
+    )
+}
+
+fn gather(mut l: Link) -> Result[List[Part], String] {
+    let mut parts: List[Part] = []
+    let mut frames = false
+    for id in 0u64 .. list.len(l.pieces) {
+        if !l.pieces[id].live {
+            continue
+        }
+        let s = view l.objects[l.pieces[id].object].file.sections[l.pieces[id].section]
+        let (segment, rank) = place_kind(s)
+        // Input coalescing and stripping attributes end with the link.
+        let flags = section_kind(s) | (s.flags & 0x80000400)
+        frames = frames || rank == 4 && segment == 0
+        let mut home = NO_PART
+        for i in 0u64 .. list.len(parts) {
+            if parts[i].segment == segment && parts[i].name == s.name {
+                home = i
+            }
+        }
+        if home == NO_PART {
+            home = list.len(parts)
+            list.push(mut parts, part(segment, rank, clone(s.name), flags, 0, 0))
+        } else if section_kind(s) != (parts[home].flags & 255) {
+            return Error("conflicting kinds of section \(string.lossy_utf8(s.name))")
+        }
+        parts[home].flags = parts[home].flags | flags
+        parts[home].align = order.max(parts[home].align, s.align)
+        list.push(mut parts[home].pieces, id)
+    }
+    if !list.is_empty(l.stubs) {
+        list.push(mut parts, part(0, 2, b"__stubs", 0x80000408, 2, 12 * list.len(l.stubs)))
+    }
+    if !list.is_empty(l.got) {
+        list.push(mut parts, part(1, 0, b"__got", 6, 3, 8 * list.len(l.got)))
+    }
+    if frames {
+        list.push(mut parts, part(0, 5, b"__unwind_info", 0, 2, 0))
+    }
+    list.sort_stable(mut parts, part_order)
+    let mut align = 0u64
+    for p in parts {
+        if (p.flags & 255) == 17 || (p.flags & 255) == 18 {
+            align = order.max(align, p.align)
+        }
+    }
+    for i in 0u64 .. list.len(parts) {
+        if (parts[i].flags & 255) == 17 || (parts[i].flags & 255) == 18 {
+            parts[i].align = align
+        }
+        for id in parts[i].pieces {
+            l.pieces[id].home = i
+        }
+    }
+    if list.is_empty(parts) || parts[0].segment != 0 {
+        return Error("nothing to link")
+    }
+    Ok(take parts)
+}
+
+fn segment_parts(parts: List[Part], segment: u64) -> u64 {
+    let mut n = 0u64
+    for p in parts {
+        if p.segment == segment {
+            n += 1
+        }
+    }
+    n
+}
+
+fn string_command(name: String, fields: u64) -> u64 {
+    round_up(fields + string.byte_len(name) + 1, 8)
+}
+
+fn commands_size(l: Link, parts: List[Part], output: LinkOutput) -> u64 {
+    let mut size = 72u64
+    for segment in 0u64 .. 3u64 {
+        let n = segment_parts(parts, segment)
+        if n > 0 {
+            size += 72 + 80 * n
+        }
+    }
+    // Dyld info, symbols, dynamic symbols, UUID, build version, function
+    // starts, data in code and signature.
+    size += 48 + 24 + 80 + 24 + 24 + 16 + 16 + 16 + string_command(l.stub.install, 24)
+    size
+        + match output {
+            Executable(_) => 72u64 + string_command("/usr/lib/dyld", 12) + 24u64,
+            Dylib(name, _) => string_command(name, 24),
+        }
+}
+
+fn address(l: Link, target: Place) -> Result[u64, String] {
+    match target {
+        At(id, offset) => {
+            if !l.pieces[id].live {
+                return Error("reference to a dropped section")
+            }
+            Ok(l.pieces[id].addr + offset)
+        },
+        Constant(value) => Ok(value),
+        Import(id) => Error("unsupported reference to \(string.lossy_utf8(l.imports[id]))"),
+    }
+}
+
+fn arrange(mut l: Link, mut image: Image, header: u64) -> Result[(), String] {
+    let mut at = image.base + header
+    for i in 0u64 .. list.len(image.parts) {
+        if i > 0 && image.parts[i].segment != image.parts[i - 1].segment {
+            at = round_up(at, PAGE)
+        }
+        at = round_up(at, 1u64 << image.parts[i].align)
+        image.parts[i].addr = at
+        for j in 0u64 .. list.len(image.parts[i].pieces) {
+            let id = image.parts[i].pieces[j]
+            let s = view l.objects[l.pieces[id].object].file.sections[l.pieces[id].section]
+            at = round_up(at, 1u64 << s.align)
+            l.pieces[id].addr = at
+            at += s.size
+            if at - image.base > IMAGE_LIMIT {
+                return Error("linked image is too large")
+            }
+        }
+        if list.is_empty(image.parts[i].pieces) {
+            if image.parts[i].rank == 5 {
+                let index = unwind_index(mut l, mut image, i)?
+                image.parts[i].size = list.len(index)
+                list.fill(mut image.out, at - image.base - list.len(image.out), 0)
+                list.append(mut image.out, index)
+            } else if image.parts[i].segment == 0 {
+                image.stubs = at
+            } else {
+                image.got = at
+            }
+            at += image.parts[i].size
+        } else {
+            image.parts[i].size = at - image.parts[i].addr
+        }
+        let k = image.parts[i].flags & 255
+        if image.threads == 0 && (k == 17 || k == 18) {
+            image.threads = image.parts[i].addr
+        }
+    }
+    let mut end = image.base + header
+    for p in image.parts {
+        if !zero_part(p) {
+            end = p.addr + p.size
+        }
+    }
+    list.fill(mut image.out, round_up(end, PAGE) - image.base - list.len(image.out), 0)
+    image.edit = round_up(at, PAGE)
+    if image.edit - image.base > IMAGE_LIMIT {
+        return Error("linked image is too large")
+    }
+    Ok(())
+}
+
+fn set_op(mut image: Image, at: u64, op: u64) {
+    list.set_word_le(mut image.out, at, int.narrow::[u64, u32](op))
+}
+
+fn page_bits(target: u64, place: u64) -> Result[u64, String] {
+    let pages = int.wrapping_sub(target >> 12, place >> 12)
+    if int.wrapping_add(pages, 0x100000u64) >= 0x200000 {
+        return Error("page reference is out of range")
+    }
+    Ok((pages & 3) << 29 | (pages >> 2 & 0x7ffff) << 5)
+}
+
+fn put_pages(mut image: Image, at: u64, target: u64) -> Result[(), String] {
+    let op = read32(image.out, at)
+    if (op & 0x9fffffe0) != 0x90000000 {
+        return Error("page relocation expects an empty adrp")
+    }
+    let bits = page_bits(target, image.base + at)?
+    set_op(mut image, at, op | bits)
+    Ok(())
+}
+
+// Unsigned-offset loads and stores scale their immediate by the access size.
+fn put_offset(mut image: Image, at: u64, target: u64, load: bool) -> Result[(), String] {
+    let op = read32(image.out, at)
+    let low = target & 0xfff
+    if (op & 0x3ffc00) != 0 {
+        return Error("page offset relocation expects an empty immediate")
+    }
+    let mut shift = 0u64
+    if (op & 0x3b000000) == 0x39000000 {
+        shift = op >> 30
+        if shift == 0 && (op & 0x4800000) == 0x4800000 {
+            shift = 4
+        }
+    } else if load || (op & 0x7fc00000) != 0x11000000 {
+        return Error("page offset relocation expects an add, load or store")
+    }
+    if load && (op & 0xffc00000) != 0xf9400000 {
+        return Error("pointer relocation expects a 64-bit load")
+    }
+    if low % (1u64 << shift) != 0 {
+        return Error("misaligned load or store target")
+    }
+    set_op(mut image, at, op | low >> shift << 10)
+    Ok(())
+}
+
+fn put_branch(mut image: Image, at: u64, target: u64) -> Result[(), String] {
+    let op = read32(image.out, at)
+    if (op & 0x7fffffff) != 0x14000000 {
+        return Error("branch relocation expects an empty branch")
+    }
+    let distance = int.wrapping_sub(target, image.base + at)
+    if (distance & 3) != 0 || int.wrapping_add(distance, 0x8000000u64) >= 0x10000000 {
+        return Error("branch is out of range")
+    }
+    set_op(mut image, at, op | (distance >> 2 & 0x3ffffff))
+    Ok(())
+}
+
+fn writable_word(image: Image, home: u64, at: u64) -> Result[(), String] {
+    if image.parts[home].segment == 0 || at % 8 != 0 {
+        return Error("\(string.lossy_utf8(image.parts[home].name)) holds a pointer dyld cannot fix")
+    }
+    Ok(())
+}
+
+fn put_data(mut l: Link, mut image: Image, id: u64, f: Fixup, at: u64) -> Result[(), String] {
+    let place = image.base + at
+    let home = l.pieces[id].home
+    if f.pair {
+        let value = int.wrapping_sub(
+            int.wrapping_add(address(l, f.target)?, f.addend),
+            address(l, f.less)?,
+        )
+        if f.wide {
+            list.set_word_le(mut image.out, at, value)
+        } else {
+            if int.wrapping_add(value, 0x80000000u64) >= 0x100000000 {
+                return Error("difference exceeds 32 bits")
+            }
+            list.set_word_le(mut image.out, at, int.truncate::[u64, u32](value))
+        }
+        return Ok(())
+    }
+    if !f.wide {
+        return Error("unsupported 32-bit pointer")
+    }
+    match f.target {
+        Import(import) => {
+            writable_word(image, home, place)?
+            list.set_word_le(mut image.out, at, 0u64)
+            list.push(mut image.binds, Bind(at: place, import: import, addend: f.addend))
+        },
+        Constant(value) => {
+            list.set_word_le(mut image.out, at, int.wrapping_add(value, f.addend))
+        },
+        At(to, _) => {
+            let target = int.wrapping_add(address(l, f.target)?, f.addend)
+            let kind = image.parts[l.pieces[to].home].flags & 255
+            if kind == 17 || kind == 18 {
+                if (image.parts[home].flags & 255) != 19
+                    || (place - image.parts[home].addr) % 24 != 16 {
+                    return Error("thread storage has no fixed address")
+                }
+                list.set_word_le(mut image.out, at, target - image.threads)
+                return Ok(())
+            }
+            writable_word(image, home, place)?
+            list.set_word_le(mut image.out, at, target)
+            list.push(mut image.rebases, place)
+        },
+    }
+    Ok(())
+}
+
+fn relocate_piece(mut l: Link, mut image: Image, id: u64) -> Result[(), String] {
+    let base = l.pieces[id].addr - image.base
+    for f in section_fixups(mut l, id)? {
+        let at = base + f.at
+        let place = image.base + at
+        match f.kind {
+            0 => put_data(mut l, mut image, id, f, at)?,
+            2 => {
+                let target = match f.target {
+                    Import(import) => {
+                        if f.addend != 0 {
+                            return Error("unsupported offset from an import")
+                        }
+                        image.stubs + 12 * map.get_or(l.stub_ids, import, 0)
+                    },
+                    _ => int.wrapping_add(address(l, f.target)?, f.addend),
+                }
+                put_branch(mut image, at, target)?
+            },
+            3 => {
+                let target = int.wrapping_add(address(l, f.target)?, f.addend)
+                put_pages(mut image, at, target)?
+            },
+            4 => {
+                let target = int.wrapping_add(address(l, f.target)?, f.addend)
+                put_offset(mut image, at, target, false)?
+            },
+            5 | 6 | 7 => {
+                let slot = image.got + 8 * got_slot(mut l, f.target)
+                match f.kind {
+                    5 => put_pages(mut image, at, slot)?,
+                    6 => put_offset(mut image, at, slot, true)?,
+                    _ => {
+                        let distance = int.wrapping_sub(slot, place)
+                        if f.wide || int.wrapping_add(distance, 0x80000000u64) >= 0x100000000 {
+                            return Error("pointer reference is out of range")
+                        }
+                        list.set_word_le(
+                            mut image.out,
+                            at,
+                            int.truncate::[u64, u32](
+                                int.wrapping_add(distance, read_value(image.out, at, false)),
+                            ),
+                        )
+                    },
+                }
+            },
+            8 | 9 => {
+                let target = address(l, f.target)?
+                let defined = match f.target {
+                    At(to, _) => (image.parts[l.pieces[to].home].flags & 255) == 19,
+                    _ => false,
+                }
+                if !defined {
+                    return Error("expected a thread variable")
+                }
+                if f.kind == 8 {
+                    put_pages(mut image, at, target)?
+                } else {
+                    // The descriptor is in this image, so take its address
+                    // where the object loads a pointer to it.
+                    let op = read32(image.out, at)
+                    if (op & 0xfffffc00) != 0xf9400000 {
+                        return Error("thread variable relocation expects a 64-bit load")
+                    }
+                    set_op(mut image, at, 0x91000000 | (op & 0x3ff) | (target & 0xfff) << 10)
+                }
+            },
+            _ => return Error("unsupported relocation \(f.kind)"),
+        }
+    }
+    Ok(())
+}
+
+// Copies a section's bytes. A zero-filled one has none.
+fn place_contents(l: Link, mut image: Image, id: u64) -> Result[bool, String] {
+    let object = view l.objects[l.pieces[id].object]
+    let s = view object.file.sections[l.pieces[id].section]
+    if virtual_section(s.flags) {
+        if s.count != 0 {
+            return Error("\(object.name): zero-filled section has relocations")
+        }
+        return Ok(false)
+    }
+    list.copy_from_slice(
+        mut image.out,
+        l.pieces[id].addr - image.base,
+        list.slice(object.raw, s.offset, s.offset + s.size),
+    )
+    Ok(true)
+}
+
+fn write_contents(mut l: Link, mut image: Image) -> Result[(), String] {
+    for id in 0u64 .. list.len(l.pieces) {
+        if !l.pieces[id].live {
+            continue
+        }
+        let object = l.pieces[id].object
+        if !place_contents(l, mut image, id)? {
+            continue
+        }
+        relocate_piece(mut l, mut image, id) ?=> |why| "\(l.objects[object].name): \(why)"
+    }
+    for i in 0u64 .. list.len(l.stubs) {
+        let at = image.stubs - image.base + 12 * i
+        let import = l.stubs[i]
+        let slot = image.got + 8 * got_slot(mut l, Import(import))
+        let bits = page_bits(slot, image.base + at)?
+        set_op(mut image, at, 0x90000010 | bits)
+        set_op(mut image, at + 4, 0xf9400210 | (slot & 0xfff) >> 3 << 10)
+        set_op(mut image, at + 8, 0xd61f0200)
+    }
+    for i in 0u64 .. list.len(l.got) {
+        let place = image.got + 8 * i
+        match l.got[i] {
+            Import(
+                import,
+            ) => list.push(mut image.binds, Bind(at: place, import: import, addend: 0)),
+            Constant(value) => list.set_word_le(mut image.out, place - image.base, value),
+            At(_, _) => {
+                let target = address(l, l.got[i])?
+                list.set_word_le(mut image.out, place - image.base, target)
+                list.push(mut image.rebases, place)
+            },
+        }
+    }
+    Ok(())
+}

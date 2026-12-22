@@ -1,0 +1,859 @@
+fn put_leb(mut out: Bytes, value: u64) {
+    let mut n = value
+    while n >= 128 {
+        list.push(mut out, int.truncate::[u64, u8](n & 127) | 128)
+        n = n >> 7
+    }
+    list.push(mut out, int.truncate(n))
+}
+
+fn put_signed_leb(mut out: Bytes, value: u64) {
+    let mut n = value
+    loop {
+        let low = n & 127
+        let sign = n >> 63
+        n = n >> 7
+        if sign != 0 {
+            n = n | 0xfe00000000000000
+        }
+        let done = (n == 0 && (low & 64) == 0) || (n == 0xffffffffffffffff && (low & 64) != 0)
+        if done {
+            list.push(mut out, int.truncate(low))
+            return
+        }
+        list.push(mut out, int.truncate::[u64, u8](low) | 128)
+    }
+}
+
+fn leb_size(value: u64) -> u64 {
+    let mut n = value >> 7
+    let mut size = 1u64
+    while n != 0 {
+        n = n >> 7
+        size += 1
+    }
+    size
+}
+
+fn pad8(mut out: Bytes) {
+    list.fill(mut out, padded(list.len(out)) - list.len(out), 0)
+}
+
+type Extent: plain {
+    segment: u64,
+    start: u64,
+    end: u64,
+    file_end: u64,
+}
+
+fn extents(image: Image) -> List[Extent] {
+    let mut out: List[Extent] = []
+    for p in image.parts {
+        let n = list.len(out)
+        if n == 0 || out[n - 1].segment != p.segment {
+            let start = if n == 0 {
+                image.base
+            } else {
+                p.addr / PAGE * PAGE
+            }
+            list.push(
+                mut out,
+                Extent(segment: p.segment, start: start, end: start, file_end: start),
+            )
+        }
+        let last = list.len(out) - 1
+        out[last].end = p.addr + p.size
+        if !zero_part(p) {
+            out[last].file_end = p.addr + p.size
+        }
+    }
+    take out
+}
+
+// Names the segment by its load-command number, which counts the page guard.
+fn put_location(
+    mut out: Bytes,
+    op: u8,
+    rows: List[Extent],
+    first: u64,
+    at: u64,
+) -> Result[(), String] {
+    for i in 0u64 .. list.len(rows) {
+        if at >= rows[i].start && at < rows[i].end {
+            list.push(mut out, op | int.truncate::[u64, u8](first + i))
+            put_leb(mut out, at - rows[i].start)
+            return Ok(())
+        }
+    }
+    Error("pointer lies outside the image")
+}
+
+fn rebase_info(mut image: Image, rows: List[Extent], first: u64) -> Result[Bytes, String] {
+    let mut out: Bytes = []
+    if list.is_empty(image.rebases) {
+        return Ok(take out)
+    }
+    list.sort(
+        mut image.rebases,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    list.push(mut out, 0x11)
+    let mut i = 0u64
+    while i < list.len(image.rebases) {
+        let start = image.rebases[i]
+        let mut n = 1u64
+        while i + n < list.len(image.rebases) && image.rebases[i + n] == start + 8 * n {
+            n += 1
+        }
+        put_location(mut out, 0x20, rows, first, start)?
+        if n < 16 {
+            list.push(mut out, 0x50 | int.truncate::[u64, u8](n))
+        } else {
+            list.push(mut out, 0x60)
+            put_leb(mut out, n)
+        }
+        i += n
+    }
+    list.push(mut out, 0)
+    pad8(mut out)
+    Ok(take out)
+}
+
+fn bind_info(l: Link, image: Image, rows: List[Extent], first: u64) -> Result[Bytes, String] {
+    let mut out: Bytes = []
+    if list.is_empty(image.binds) {
+        return Ok(take out)
+    }
+    list.push(mut out, 0x11)
+    list.push(mut out, 0x51)
+    let mut name = NO_PART
+    let mut addend = 0u64
+    for b in image.binds {
+        if b.import != name {
+            name = b.import
+            list.push(mut out, 0x40)
+            list.append(mut out, l.imports[name])
+            list.push(mut out, 0)
+        }
+        if b.addend != addend {
+            addend = b.addend
+            list.push(mut out, 0x60)
+            put_signed_leb(mut out, addend)
+        }
+        put_location(mut out, 0x70, rows, first, b.at)?
+        list.push(mut out, 0x90)
+    }
+    list.push(mut out, 0)
+    pad8(mut out)
+    Ok(take out)
+}
+
+type TrieEdge {
+    label: Bytes,
+    to: u64,
+}
+
+type TrieNode {
+    value: Option[u64],
+    edges: List[TrieEdge],
+    at: u64,
+}
+
+fn trie_node_size(nodes: List[TrieNode], i: u64) -> u64 {
+    let mut size = 2u64
+    if let Some(value) = nodes[i].value {
+        size += 1 + leb_size(value)
+    }
+    for e in nodes[i].edges {
+        size += list.len(e.label) + 1 + leb_size(nodes[e.to].at)
+    }
+    size
+}
+
+// `rows` are sorted distinct names with offsets from the image base.
+fn export_trie(rows: List[(Bytes, u64)]) -> Bytes {
+    let mut nodes: List[TrieNode] = [TrieNode(value: None, edges: [], at: 0)]
+    let mut spans: List[(u64, u64, u64)] = [(0, list.len(rows), 0)]
+    let mut next = 0u64
+    while next < list.len(nodes) {
+        let (start, stop, depth) = spans[next]
+        let mut i = start
+        if i < stop && list.len(rows[i].0) == depth {
+            nodes[next].value = Some(rows[i].1)
+            i += 1
+        }
+        while i < stop {
+            let mut j = i + 1
+            while j < stop && rows[j].0[depth] == rows[i].0[depth] {
+                j += 1
+            }
+            let mut end = depth + 1
+            while end < list.len(rows[i].0)
+                && end < list.len(rows[j - 1].0)
+                && rows[i].0[end] == rows[j - 1].0[end] {
+                end += 1
+            }
+            let edge = TrieEdge(
+                label: clone(list.slice(rows[i].0, depth, end)),
+                to: list.len(nodes),
+            )
+            list.push(mut nodes[next].edges, take edge)
+            list.push(mut nodes, TrieNode(value: None, edges: [], at: 0))
+            list.push(mut spans, (i, j, end))
+            i = j
+        }
+        next += 1
+    }
+    let mut stable = false
+    while !stable {
+        stable = true
+        let mut at = 0u64
+        for i in 0u64 .. list.len(nodes) {
+            if nodes[i].at != at {
+                nodes[i].at = at
+                stable = false
+            }
+            at += trie_node_size(nodes, i)
+        }
+    }
+    let mut out: Bytes = []
+    for n in nodes {
+        if let Some(value) = n.value {
+            put_leb(mut out, 1 + leb_size(value))
+            list.push(mut out, 0)
+            put_leb(mut out, value)
+        } else {
+            list.push(mut out, 0)
+        }
+        list.push(mut out, int.narrow::[u64, u8](list.len(n.edges)))
+        for e in n.edges {
+            list.append(mut out, e.label)
+            list.push(mut out, 0)
+            put_leb(mut out, nodes[e.to].at)
+        }
+    }
+    pad8(mut out)
+    take out
+}
+
+type Row {
+    name: Bytes,
+    kind: u8,
+    section: u8,
+    desc: u16,
+    value: u64,
+}
+
+fn row_order(a: Row, b: Row) -> Order {
+    byte_order(a.name, b.name)
+}
+
+type Table {
+    symbols: Bytes,
+    names: Bytes,
+    locals: u64,
+    defined: u64,
+    imports: List[u64],
+}
+
+fn put_rows(mut t: Table, rows: List[Row]) {
+    for r in rows {
+        ar_word(mut t.symbols, list.len(t.names))
+        list.append(mut t.names, r.name)
+        list.push(mut t.names, 0)
+        list.push(mut t.symbols, r.kind)
+        list.push(mut t.symbols, r.section)
+        list.put_word_le(mut t.symbols, r.desc)
+        list.put_word_le(mut t.symbols, r.value)
+    }
+}
+
+fn assembler_name(name: Bytes) -> bool {
+    list.is_empty(name)
+        || name[0] == b'L'
+        || list.starts_with(name, b"l_")
+        || list.starts_with(name, b"ltmp")
+}
+
+fn symbol_table(
+    l: Link,
+    mut image: Image,
+    output: LinkOutput,
+    roots: List[String],
+) -> Result[Table, String] {
+    let mut locals: List[Row] = []
+    let mut externals: List[Row] = []
+    let mut public: Map[Bytes, bool] = map.new()
+    let mut program = false
+    match output {
+        Executable(_) => {
+            program = true
+            list.push(
+                mut externals,
+                Row(
+                    name: b"__mh_execute_header",
+                    kind: 15,
+                    section: 1,
+                    desc: 16,
+                    value: image.base,
+                ),
+            )
+        },
+        Dylib(_, _) => {
+            for name in roots {
+                map.insert(mut public, clone(string.as_bytes(name)), true)
+            }
+        },
+    }
+    for object in 0u64 .. list.len(l.objects) {
+        for i in 0u64 .. list.len(l.objects[object].file.symbols) {
+            let s = view l.objects[object].file.symbols[i]
+            let k = s.kind & 14
+            if debug(s) || (k != 14 && k != 2) {
+                continue
+            }
+            let external = (s.kind & 1) != 0
+            if external {
+                let Some(found) = map.get(l.globals, s.name) else {
+                    continue
+                }
+                if found.object != object || found.symbol != i {
+                    continue
+                }
+            }
+            let place = defined_at(l, object, i)?
+            let mut section = 0u64
+            match place {
+                At(id, _) => {
+                    if !l.pieces[id].live {
+                        continue
+                    }
+                    section = l.pieces[id].home + 1
+                    if section > 255 {
+                        return Error("too many sections")
+                    }
+                    if (image.parts[section - 1].flags & 0x80000000) != 0
+                        && !assembler_name(s.name) {
+                        list.push(mut image.functions, address(l, place)? - image.base)
+                    }
+                },
+                _ => {},
+            }
+            let visible = external
+                && if program {
+                    (s.kind & 16) == 0
+                } else {
+                    map.contains(public, s.name)
+                }
+            if !external && assembler_name(s.name) {
+                continue
+            }
+            let row = Row(
+                name: clone(s.name),
+                kind: k
+                    | if visible {
+                        1u8
+                    } else if external {
+                        16u8
+                    } else {
+                        0u8
+                    },
+                section: int.narrow(section),
+                desc: 0,
+                value: address(l, place)?,
+            )
+            if visible {
+                list.push(mut externals, take row)
+            } else {
+                list.push(mut locals, take row)
+            }
+        }
+    }
+    list.sort_stable(mut externals, row_order)
+    let mut imports: List[Row] = []
+    for name in l.imports {
+        list.push(mut imports, Row(name: clone(name), kind: 1, section: 0, desc: 0x100, value: 0))
+    }
+    list.sort_stable(mut imports, row_order)
+    let first = list.len(locals) + list.len(externals)
+    let mut order_of: List[u64] = list.filled(list.len(imports), 0)
+    for i in 0u64 .. list.len(imports) {
+        order_of[map.get_or(l.import_ids, imports[i].name, 0)] = first + i
+    }
+    let mut t = Table(
+        symbols: [],
+        names: [32, 0],
+        locals: list.len(locals),
+        defined: list.len(externals),
+        imports: take order_of,
+    )
+    put_rows(mut t, locals)
+    put_rows(mut t, externals)
+    put_rows(mut t, imports)
+    pad8(mut t.names)
+    Ok(take t)
+}
+
+fn function_starts(mut image: Image) -> Bytes {
+    list.sort(
+        mut image.functions,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut out: Bytes = []
+    let mut last = 0u64
+    for at in image.functions {
+        if at != last {
+            put_leb(mut out, at - last)
+            last = at
+        }
+    }
+    list.push(mut out, 0)
+    pad8(mut out)
+    take out
+}
+
+fn set_name(mut out: Bytes, name: Bytes) -> Result[(), String] {
+    if list.len(name) > 16 {
+        return Error("section name is too long")
+    }
+    list.append(mut out, name)
+    list.fill(mut out, 16 - list.len(name), 0)
+    Ok(())
+}
+
+fn put_segment(
+    mut out: Bytes,
+    name: Bytes,
+    address: u64,
+    size: u64,
+    offset: u64,
+    stored: u64,
+    access: u64,
+    sections: u64,
+    flags: u64,
+) -> Result[(), String] {
+    ar_word(mut out, 25)
+    ar_word(mut out, 72 + 80 * sections)
+    set_name(mut out, name)?
+    for n in [address, size, offset, stored] {
+        list.put_word_le(mut out, n)
+    }
+    for n in [access, access, sections, flags] {
+        ar_word(mut out, n)
+    }
+    Ok(())
+}
+
+fn put_text_command(mut out: Bytes, fields: List[u64], name: String) {
+    let start = list.len(out)
+    for n in fields {
+        ar_word(mut out, n)
+    }
+    list.append(mut out, string.as_bytes(name))
+    list.fill(mut out, start + fields[1] - list.len(out), 0)
+}
+
+// Offsets in the finished link-edit segment.
+type Edits: plain {
+    rebase: u64,
+    bind: u64,
+    exports: u64,
+    starts: u64,
+    symbols: u64,
+    indirect: u64,
+    names: u64,
+    end: u64,
+    signature: u64,
+    size: u64,
+}
+
+fn put_big(mut out: Bytes, n: u64) {
+    ar_word(mut out, int.widen::[u32, u64](int.swap_bytes(int.narrow::[u64, u32](n))))
+}
+
+const SIGNED_PAGE: u64 = 4096
+
+fn signature_head(identifier: String) -> u64 {
+    round_up(24 + 88 + string.byte_len(identifier) + 1, 16)
+}
+
+fn sign(mut out: Bytes, identifier: String, text: u64, program: bool) {
+    let limit = list.len(out)
+    let pages = round_up(limit, SIGNED_PAGE) / SIGNED_PAGE
+    let head = signature_head(identifier)
+    let size = head + 32 * pages
+    let mut blob: Bytes = []
+    for n in [0xfade0cc0u64, size, 1, 0, 24, 0] {
+        put_big(mut blob, n)
+    }
+    for n in [0xfade0c02u64, size - 24, 0x20400, 0x20002, head - 24, 88, 0, pages, limit] {
+        put_big(mut blob, n)
+    }
+    list.append(mut blob, [32, 2, 0, 12])
+    list.fill(mut blob, 32, 0)
+    put_big(mut blob, text >> 32)
+    put_big(mut blob, text & 0xffffffff)
+    put_big(mut blob, 0)
+    put_big(
+        mut blob,
+        if program {
+            1u64
+        } else {
+            0u64
+        },
+    )
+    list.append(mut blob, string.as_bytes(identifier))
+    list.fill(mut blob, head - list.len(blob), 0)
+    for i in 0u64 .. pages {
+        let start = SIGNED_PAGE * i
+        let digest = std.sha256.hash(list.slice(out, start, order.min(start + SIGNED_PAGE, limit)))
+        for b in digest {
+            list.push(mut blob, b)
+        }
+    }
+    list.append(mut out, blob)
+}
+
+fn write_commands(
+    l: Link,
+    image: Image,
+    table: Table,
+    edits: Edits,
+    rows: List[Extent],
+    output: LinkOutput,
+    entry: u64,
+) -> Result[(Bytes, u64), String] {
+    let mut out: Bytes = []
+    let mut count = 0u64
+    let mut kind = 6u64
+    let mut flags = 0x100085u64
+    match output {
+        Executable(_) => {
+            kind = 2
+            flags = 0x200085
+            put_segment(mut out, b"__PAGEZERO", 0, image.base, 0, 0, 0, 0, 0)?
+            count += 1
+        },
+        _ => {},
+    }
+    for r in rows {
+        let name: Bytes = match r.segment {
+            0 => b"__TEXT",
+            1 => b"__DATA_CONST",
+            _ => b"__DATA",
+        }
+        let stored = round_up(r.file_end - r.start, PAGE)
+        let offset = if stored == 0 {
+            list.len(image.out)
+        } else {
+            r.start - image.base
+        }
+        put_segment(
+            mut out,
+            name,
+            r.start,
+            round_up(r.end - r.start, PAGE),
+            offset,
+            stored,
+            if r.segment == 0 {
+                5
+            } else {
+                3
+            },
+            segment_parts(image.parts, r.segment),
+            if r.segment == 1 {
+                16
+            } else {
+                0
+            },
+        )?
+        count += 1
+        for p in image.parts {
+            if p.segment != r.segment {
+                continue
+            }
+            if (p.flags & 255) == 19 {
+                flags = flags | 0x800000
+            }
+            set_name(mut out, p.name)?
+            set_name(mut out, name)?
+            list.put_word_le(mut out, p.addr)
+            list.put_word_le(mut out, p.size)
+            let offset = if zero_part(p) {
+                0u64
+            } else {
+                p.addr - image.base
+            }
+            let made = list.is_empty(p.pieces)
+            let first = if made && (p.flags & 255) == 6 {
+                list.len(l.stubs)
+            } else {
+                0u64
+            }
+            let stride = if made && (p.flags & 255) == 8 {
+                12u64
+            } else {
+                0u64
+            }
+            for n in [offset, p.align, 0, 0, p.flags, first, stride, 0] {
+                ar_word(mut out, n)
+            }
+        }
+    }
+    let start = list.len(image.out)
+    put_segment(
+        mut out,
+        b"__LINKEDIT",
+        image.edit,
+        round_up(edits.size - start, PAGE),
+        start,
+        edits.size - start,
+        1,
+        0,
+        0,
+    )?
+    count += 1
+    match output {
+        Dylib(name, _) => {
+            put_text_command(mut out, [13, string_command(name, 24), 24, 1, 0x10000, 0x10000], name)
+            count += 1
+        },
+        _ => {},
+    }
+    let total = table.locals + table.defined + list.len(table.imports)
+    let pointers = list.len(l.stubs) + list.len(l.got)
+    let fixed: List[
+        u64,
+    ] = [
+        0x80000022,
+        48,
+        edits.rebase,
+        edits.bind - edits.rebase,
+        edits.bind,
+        edits.exports - edits.bind,
+        0,
+        0,
+        0,
+        0,
+        edits.exports,
+        edits.starts - edits.exports,
+        2,
+        24,
+        edits.symbols,
+        total,
+        edits.names,
+        edits.end - edits.names,
+        11,
+        80,
+        0,
+        table.locals,
+        table.locals,
+        table.defined,
+        table.locals + table.defined,
+        list.len(table.imports),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        edits.indirect,
+        pointers,
+        0,
+        0,
+        0,
+        0,
+    ]
+    for n in fixed {
+        ar_word(mut out, n)
+    }
+    count += 3
+    match output {
+        Executable(_) => {
+            put_text_command(
+                mut out,
+                [14, string_command("/usr/lib/dyld", 12), 12],
+                "/usr/lib/dyld",
+            )
+            for n in [0x80000028u64, 24, entry, 0, 0, 0] {
+                ar_word(mut out, n)
+            }
+            count += 2
+        },
+        _ => {},
+    }
+    for n in [50u64, 24, 1, MACOS_26, MACOS_26, 0] {
+        ar_word(mut out, n)
+    }
+    put_text_command(
+        mut out,
+        [
+            12,
+            string_command(l.stub.install, 24),
+            24,
+            2,
+            int.widen::[u32, u64](l.stub.current),
+            int.widen::[u32, u64](l.stub.compatibility),
+        ],
+        l.stub.install,
+    )
+    for n in [
+        0x26u64,
+        16,
+        edits.starts,
+        edits.symbols - edits.starts,
+        0x29,
+        16,
+        edits.symbols,
+        0,
+        0x1d,
+        16,
+        edits.signature,
+        edits.size - edits.signature,
+    ] {
+        ar_word(mut out, n)
+    }
+    count += 6
+    let uuid = list.len(out) + 32 + 8
+    for n in [27u64, 24, 0, 0, 0, 0] {
+        ar_word(mut out, n)
+    }
+    let mut head: Bytes = []
+    for n in [0xfeedfacfu64, 0x100000c, 0, kind, count, list.len(out), flags, 0] {
+        ar_word(mut head, n)
+    }
+    list.append(mut head, out)
+    Ok((take head, uuid))
+}
+
+fn write_image(
+    mut l: Link,
+    output: LinkOutput,
+    roots: List[String],
+    identifier: String,
+) -> Result[Bytes, String] {
+    let program = match output {
+        Executable(_) => true,
+        _ => false,
+    }
+    let mut image = Image(
+        base: if program {
+            EXECUTABLE_BASE
+        } else {
+            0
+        },
+        parts: gather(mut l)?,
+        stubs: 0,
+        got: 0,
+        threads: 0,
+        edit: 0,
+        out: [],
+        rebases: [],
+        binds: [],
+        functions: [],
+    )
+    let commands = commands_size(l, image.parts, output)
+    arrange(mut l, mut image, 32 + commands)?
+    write_contents(mut l, mut image)?
+    let rows = extents(image)
+    let first = if program {
+        1u64
+    } else {
+        0u64
+    }
+    let table = symbol_table(l, mut image, output, roots)?
+    let mut exports: List[(Bytes, u64)] = []
+    if program {
+        list.push(mut exports, (b"__mh_execute_header", 0))
+    }
+    let mut entry = 0u64
+    for name in roots {
+        let place = root_at(l, name)?
+        let at = address(l, place)?
+        if at < image.base || at >= image.edit {
+            return Error("export \(name) has no address in the image")
+        }
+        entry = at - image.base
+        list.push(mut exports, (clone(string.as_bytes(name)), entry))
+    }
+    list.sort_stable(
+        mut exports,
+        fn(a: (Bytes, u64), b: (Bytes, u64)) -> Order {
+            byte_order(a.0, b.0)
+        },
+    )
+    let start = list.len(image.out)
+    let mut edit: Bytes = rebase_info(mut image, rows, first)?
+    let bind = start + list.len(edit)
+    list.append(mut edit, bind_info(l, image, rows, first)?)
+    let trie = start + list.len(edit)
+    list.append(mut edit, export_trie(exports))
+    let starts = start + list.len(edit)
+    list.append(mut edit, function_starts(mut image))
+    let symbols = start + list.len(edit)
+    list.append(mut edit, table.symbols)
+    let indirect = start + list.len(edit)
+    for import in l.stubs {
+        ar_word(mut edit, table.imports[import])
+    }
+    for place in l.got {
+        ar_word(
+            mut edit,
+            match place {
+                Import(import) => table.imports[import],
+                Constant(_) => 0xc0000000,
+                At(_, _) => 0x80000000,
+            },
+        )
+    }
+    pad8(mut edit)
+    let names = start + list.len(edit)
+    list.append(mut edit, table.names)
+    let end = start + list.len(edit)
+    let signature = round_up(end, 16)
+    list.fill(mut edit, signature - end, 0)
+    let size = signature
+        + signature_head(identifier)
+        + 32 * (round_up(signature, SIGNED_PAGE) / SIGNED_PAGE)
+    if size > 0xffffffff {
+        return Error("linked image is too large")
+    }
+    let edits = Edits(
+        rebase: start,
+        bind: bind,
+        exports: trie,
+        starts: starts,
+        symbols: symbols,
+        indirect: indirect,
+        names: names,
+        end: end,
+        signature: signature,
+        size: size,
+    )
+    let (take head, uuid) = write_commands(l, image, table, edits, rows, output, entry)?
+    if list.len(head) != 32 + commands {
+        return Error("load commands changed size")
+    }
+    list.copy_from_slice(mut image.out, 0, head)
+    let mut out = clone(image.out)
+    list.append(mut out, edit)
+    let digest = std.sha256.hash(out)
+    for i in 0u64 .. 16u64 {
+        out[uuid + i] = digest[i]
+    }
+    // A name-based identifier of the custom version, in the RFC 9562 layout.
+    out[uuid + 6] = (out[uuid + 6] & 15) | 0x80
+    out[uuid + 8] = (out[uuid + 8] & 0x3f) | 0x80
+    let mut text = 0u64
+    for r in rows {
+        if r.segment == 0 {
+            text = round_up(r.file_end - r.start, PAGE)
+        }
+    }
+    sign(mut out, identifier, text, program)
+    Ok(take out)
+}

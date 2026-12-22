@@ -1,0 +1,479 @@
+// Links arm64 macOS objects into a program or a dynamic library. The library
+// stub is the import policy: a live reference it does not offer is refused, as
+// is any object form this linker does not place.
+pub type LinkOutput = Executable(String) | Dylib(String, List[String])
+
+// Written into build identities. Raise it when equal inputs link to new bytes.
+pub const LINK_VERSION: String = "hirsel-macho-link-v1"
+
+const LINK_LIMIT: u64 = 536870912
+
+const MACOS_26: u64 = 0x1a0000
+
+type Place: plain + key = At(u64, u64) | Constant(u64) | Import(u64)
+
+type LinkObject {
+    name: String,
+    raw: Bytes,
+    file: File,
+    first: u64,
+}
+
+// One input section. `home` numbers its output section.
+type Piece: plain {
+    object: u64,
+    section: u64,
+    live: bool,
+    home: u64,
+    addr: u64,
+}
+
+type Global: plain {
+    object: u64,
+    symbol: u64,
+    weak: bool,
+}
+
+type Link {
+    stub: Stub,
+    objects: List[LinkObject],
+    pieces: List[Piece],
+    globals: Map[Bytes, Global],
+    wanted: List[Bytes],
+    imports: List[Bytes],
+    import_ids: Map[Bytes, u64],
+    stubs: List[u64],
+    stub_ids: Map[u64, u64],
+    got: List[Place],
+    got_ids: Map[Place, u64],
+}
+
+// `less` is subtracted from the target when `pair` is set.
+type Fixup: plain {
+    at: u64,
+    kind: u64,
+    wide: bool,
+    addend: u64,
+    target: Place,
+    pair: bool,
+    less: Place,
+}
+
+fn link_supports(s: Section) -> bool {
+    let k = section_kind(s)
+    let segment = s.segment == b"__TEXT" || s.segment == b"__DATA" || s.segment == b"__DATA_CONST"
+    segment && (k <= 4 || k == 11 || k == 14 || (k >= 17 && k <= 19)) && s.align <= 14
+}
+
+fn debug_section(s: Section) -> bool {
+    (s.flags & 0x2000000) != 0 || s.segment == b"__DWARF"
+}
+
+fn check_target(name: String, raw: Bytes, file: File) -> Result[(), String] {
+    if file.cpu != 0x100000c || file.subtype != 0 || file.kind != 1 {
+        return Error("\(name): expected an arm64 Mach-O object")
+    }
+    let mut found = false
+    for cmd in file.commands {
+        if cmd.kind == 50 {
+            if found
+                || cmd.size < 24
+                || read32(raw, cmd.offset + 8) != 1
+                || read32(raw, cmd.offset + 12) > MACOS_26 {
+                return Error("\(name): expected an object for macOS 26 or earlier")
+            }
+            found = true
+        }
+    }
+    if !found {
+        return Error("\(name): missing macOS build version")
+    }
+    Ok(())
+}
+
+fn add_link_object(mut l: Link, name: String, raw: Bytes) -> Result[(), String] {
+    let file = parse(raw) ?=> |why| "\(name): \(why)"
+    check_target(name, raw, file)?
+    let id = list.len(l.objects)
+    for i in 0u64 .. list.len(file.sections) {
+        let s = view file.sections[i]
+        if !debug_section(s) && s.size != 0 && !link_supports(s) {
+            return Error(
+                "\(name): unsupported section \(string.lossy_utf8(s.segment)),\(string.lossy_utf8(s.name))",
+            )
+        }
+        if s.addr % (1u64 << (s.align & 15)) != 0 {
+            return Error("\(name): misaligned section")
+        }
+    }
+    for i in 0u64 .. list.len(file.symbols) {
+        let s = view file.symbols[i]
+        if imports(s) {
+            list.push(mut l.wanted, clone(s.name))
+        }
+        if !defines(s) {
+            continue
+        }
+        let k = s.kind & 14
+        if k != 14 && k != 2 {
+            return Error("\(name): unsupported definition \(string.lossy_utf8(s.name))")
+        }
+        let next = Global(object: id, symbol: i, weak: (s.desc & 0x80) != 0)
+        if let Some(found) = map.get(l.globals, s.name) {
+            let weak = found.weak
+            if !weak && !next.weak {
+                return Error("duplicate definition \(string.lossy_utf8(s.name))")
+            }
+            if !weak || next.weak {
+                continue
+            }
+        }
+        map.insert(mut l.globals, clone(s.name), next)
+    }
+    let first = list.len(l.pieces)
+    for i in 0u64 .. list.len(file.sections) {
+        list.push(mut l.pieces, Piece(object: id, section: i, live: false, home: 0, addr: 0))
+    }
+    list.push(
+        mut l.objects,
+        LinkObject(name: clone(name), raw: clone(raw), file: take file, first: first),
+    )
+    Ok(())
+}
+
+fn load(mut l: Link, objects: List[Member], archives: List[Bytes]) -> Result[(), String] {
+    let mut size = 0u64
+    for m in objects {
+        size += list.len(m.object)
+    }
+    for raw in archives {
+        size += list.len(raw)
+    }
+    if size > LINK_LIMIT {
+        return Error("link inputs are too large")
+    }
+    for m in objects {
+        add_link_object(mut l, m.name, m.object)?
+    }
+    let mut candidates: List[Member] = []
+    let mut index: Map[Bytes, u64] = map.new()
+    for raw in archives {
+        for take m in members(raw)? {
+            let file = parse(m.object) ?=> |why| "\(m.name): \(why)"
+            for s in file.symbols {
+                if defines(s) && option.is_none(map.get(index, s.name)) {
+                    map.insert(mut index, clone(s.name), list.len(candidates))
+                }
+            }
+            list.push(mut candidates, take m)
+        }
+    }
+    let mut loaded: List[bool] = list.filled(list.len(candidates), false)
+    let mut next = 0u64
+    while next < list.len(l.wanted) {
+        let name = clone(l.wanted[next])
+        next += 1
+        if option.is_some(map.get(l.globals, name)) {
+            continue
+        }
+        let id = map.get_or(index, name, list.len(candidates))
+        if id < list.len(candidates) && !loaded[id] {
+            loaded[id] = true
+            add_link_object(mut l, candidates[id].name, candidates[id].object)?
+        }
+    }
+    Ok(())
+}
+
+fn defined_at(l: Link, object: u64, index: u64) -> Result[Place, String] {
+    let file = view l.objects[object].file
+    let s = view file.symbols[index]
+    if (s.kind & 14) == 2 {
+        return Ok(Constant(s.value))
+    }
+    let section = int.widen::[u8, u64](s.section) - 1
+    let home = view file.sections[section]
+    if s.value < home.addr || s.value - home.addr > home.size {
+        return Error("\(l.objects[object].name): symbol lies outside its section")
+    }
+    Ok(At(l.objects[object].first + section, s.value - home.addr))
+}
+
+fn root_at(l: Link, name: String) -> Result[Place, String] {
+    let Some(found) = map.get(l.globals, string.as_bytes(name)) else {
+        return Error("undefined symbol \(name)")
+    }
+    defined_at(l, found.object, found.symbol)
+}
+
+fn resolve(mut l: Link, object: u64, index: u64) -> Result[Place, String] {
+    let kind = l.objects[object].file.symbols[index].kind
+    if (kind & 0xe0) != 0 {
+        return Error("\(l.objects[object].name): relocation names a debug symbol")
+    }
+    if (kind & 1) == 0 && ((kind & 14) == 14 || (kind & 14) == 2) {
+        return defined_at(l, object, index)
+    }
+    let name = clone(l.objects[object].file.symbols[index].name)
+    if let Some(found) = map.get(l.globals, name) {
+        let g = found
+        return defined_at(l, g.object, g.symbol)
+    }
+    if !map.contains(l.stub.names, name) {
+        return Error("undefined symbol \(string.lossy_utf8(name))")
+    }
+    if (l.objects[object].file.symbols[index].desc & 0x40) != 0 {
+        return Error("unsupported weak import \(string.lossy_utf8(name))")
+    }
+    let next = list.len(l.imports)
+    let id = map.get_or(l.import_ids, name, next)
+    if id == next {
+        list.push(mut l.imports, clone(name))
+        map.insert(mut l.import_ids, take name, id)
+    }
+    Ok(Import(id))
+}
+
+fn read_value(raw: Bytes, at: u64, wide: bool) -> u64 {
+    if wide {
+        list.word_le::[u64](raw, at)
+    } else {
+        let value = read32(raw, at)
+        if value >= 0x80000000 {
+            int.wrapping_sub(value, 0x100000000u64)
+        } else {
+            value
+        }
+    }
+}
+
+fn section_fixups(mut l: Link, id: u64) -> Result[List[Fixup], String] {
+    let object = l.pieces[id].object
+    let first = l.objects[object].first
+    let place = l.pieces[id].section
+    let offset = l.objects[object].file.sections[place].offset
+    let table = l.objects[object].file.sections[place].relocations
+    let count = l.objects[object].file.sections[place].count
+    let mut out: List[Fixup] = list.with_capacity(count)
+    let mut j = 0u64
+    while j < count {
+        let mut addend = 0u64
+        let mut info = read32(l.objects[object].raw, table + 8 * j + 4)
+        let at = read32(l.objects[object].raw, table + 8 * j)
+        if info >> 28 == 10 {
+            addend = info & 0xffffff
+            if addend >= 0x800000 {
+                addend = int.wrapping_sub(addend, 0x1000000u64)
+            }
+            j += 1
+            if j == count || read32(l.objects[object].raw, table + 8 * j) != at {
+                return Error("\(l.objects[object].name): unpaired relocation addend")
+            }
+            info = read32(l.objects[object].raw, table + 8 * j + 4)
+            if info >> 28 < 2 || info >> 28 > 4 {
+                return Error("\(l.objects[object].name): unpaired relocation addend")
+            }
+        }
+        let mut kind = info >> 28
+        let mut less = Constant(0)
+        let pair = kind == 1
+        if pair {
+            if (info & 0x8000000) == 0 {
+                return Error("\(l.objects[object].name): unsupported section difference")
+            }
+            less = resolve(mut l, object, info & 0xffffff)?
+            j += 1
+            info = read32(l.objects[object].raw, table + 8 * j + 4)
+            kind = 0
+        }
+        let external = (info & 0x8000000) != 0
+        let wide = ((info >> 25) & 3) == 3
+        let mut target = Constant(0)
+        if external {
+            target = resolve(mut l, object, info & 0xffffff)?
+        }
+        if kind == 0 {
+            let value = read_value(l.objects[object].raw, offset + at, wide)
+            if external {
+                addend = value
+            } else {
+                let index = info & 0xffffff
+                if pair || !wide || index == 0 {
+                    return Error("\(l.objects[object].name): unsupported section relocation")
+                }
+                let s = view l.objects[object].file.sections[index - 1]
+                if value < s.addr || value - s.addr > s.size {
+                    return Error("\(l.objects[object].name): pointer lies outside its section")
+                }
+                target = At(first + index - 1, value - s.addr)
+            }
+        } else if !external {
+            return Error("\(l.objects[object].name): unsupported section relocation")
+        }
+        list.push(
+            mut out,
+            Fixup(
+                at: at,
+                kind: kind,
+                wide: wide,
+                addend: addend,
+                target: target,
+                pair: pair,
+                less: less,
+            ),
+        )
+        j += 1
+    }
+    Ok(take out)
+}
+
+fn mark(mut l: Link, mut queue: List[u64], target: Place) -> Result[(), String] {
+    match target {
+        At(id, _) => {
+            if l.pieces[id].live {
+                return Ok(())
+            }
+            let object = l.pieces[id].object
+            let s = view l.objects[object].file.sections[l.pieces[id].section]
+            if !link_supports(s) {
+                return Error("\(l.objects[object].name): reference to an unsupported section")
+            }
+            l.pieces[id].live = true
+            list.push(mut queue, id)
+        },
+        _ => {},
+    }
+    Ok(())
+}
+
+fn got_slot(mut l: Link, target: Place) -> u64 {
+    let next = list.len(l.got)
+    let id = map.get_or(l.got_ids, target, next)
+    if id == next {
+        list.push(mut l.got, target)
+        map.insert(mut l.got_ids, target, id)
+    }
+    id
+}
+
+fn code_section(s: Section) -> bool {
+    (s.flags & 0x80000400) != 0
+}
+
+// Keeps the sections the roots reach. A live code section keeps its object's
+// frames, and frames keep the functions they describe.
+fn reach(mut l: Link, roots: List[String]) -> Result[(), String] {
+    let mut queue: List[u64] = []
+    for name in roots {
+        let place = root_at(l, name)?
+        mark(mut l, mut queue, place)?
+    }
+    for id in 0u64 .. list.len(l.pieces) {
+        let object = l.pieces[id].object
+        let flags = l.objects[object].file.sections[l.pieces[id].section].flags
+        if (flags & 0x10000000) != 0 {
+            mark(mut l, mut queue, At(id, 0))?
+        }
+    }
+    for object in 0u64 .. list.len(l.objects) {
+        for i in 0u64 .. list.len(l.objects[object].file.symbols) {
+            let kind = l.objects[object].file.symbols[i].kind
+            if (kind & 0xe0) == 0
+                && (kind & 14) == 14
+                && (l.objects[object].file.symbols[i].desc & 0x20) != 0 {
+                let place = defined_at(l, object, i)?
+                mark(mut l, mut queue, place)?
+            }
+        }
+    }
+    let mut next = 0u64
+    while next < list.len(queue) {
+        let id = queue[next]
+        next += 1
+        let object = l.pieces[id].object
+        if code_section(l.objects[object].file.sections[l.pieces[id].section]) {
+            for i in 0u64 .. list.len(l.objects[object].file.sections) {
+                if l.objects[object].file.sections[i].name == b"__eh_frame" {
+                    let frames = At(l.objects[object].first + i, 0)
+                    mark(mut l, mut queue, frames)?
+                }
+            }
+        }
+        for f in section_fixups(mut l, id)? {
+            mark(mut l, mut queue, f.target)?
+            if f.pair {
+                mark(mut l, mut queue, f.less)?
+            }
+            if f.kind >= 5 && f.kind <= 7 {
+                let _ = got_slot(mut l, f.target)
+            }
+            match f.target {
+                Import(import) => {
+                    if f.pair || f.kind == 3 || f.kind == 4 || f.kind >= 8 {
+                        return Error(
+                            "unsupported reference to \(string.lossy_utf8(l.imports[import]))",
+                        )
+                    }
+                    if f.kind == 2 && option.is_none(map.get(l.stub_ids, import)) {
+                        let _ = got_slot(mut l, f.target)
+                        map.insert(mut l.stub_ids, import, list.len(l.stubs))
+                        list.push(mut l.stubs, import)
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn link(
+    objects: List[Member],
+    archives: List[Bytes],
+    take library: Stub,
+    output: LinkOutput,
+    identifier: String,
+) -> Result[Bytes, String] {
+    let mut l = Link(
+        stub: take library,
+        objects: [],
+        pieces: [],
+        globals: map.new(),
+        wanted: [],
+        imports: [],
+        import_ids: map.new(),
+        stubs: [],
+        stub_ids: map.new(),
+        got: [],
+        got_ids: map.new(),
+    )
+    let mut roots: List[String] = []
+    match output {
+        Executable(entry) => list.push(mut roots, clone(entry)),
+        Dylib(_, exports) => {
+            for name in exports {
+                list.push(mut roots, clone(name))
+            }
+            list.sort(
+                mut roots,
+                fn(a: String, b: String) -> Order {
+                    byte_order(string.as_bytes(a), string.as_bytes(b))
+                },
+            )
+            for i in 1u64 .. list.len(roots) {
+                if roots[i] == roots[i - 1] {
+                    return Error("duplicate export \(roots[i])")
+                }
+            }
+        },
+    }
+    if list.is_empty(roots) {
+        return Error("a library needs an export")
+    }
+    for name in roots {
+        list.push(mut l.wanted, clone(string.as_bytes(name)))
+    }
+    load(mut l, objects, archives)?
+    reach(mut l, roots)?
+    write_image(mut l, output, roots, identifier)
+}

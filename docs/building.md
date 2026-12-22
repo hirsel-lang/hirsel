@@ -24,7 +24,8 @@ Gatekeeper policy on files acquired through a browser.
 
 A native installation pairs the compiler with its toolchain packages and
 target shells. Keep the installation together when moving it. Linux builds
-use the Direct linker. Apple Silicon builds use `ld.lld-darwin`. A custom
+use the Direct linker. Apple Silicon builds use `direct-darwin`, which the
+compiler runs in process. A custom
 C driver cannot replace the selected linker.
 
 Each signed target archive carries the host payload in the same versioned prefix. It
@@ -96,7 +97,7 @@ The native compiler stages its launcher and companion toolchain together.
 The self-host stage records the source and shell digests in `record.json`.
 The native plan identifies the target, runtime policy, linker and tools.
 
-A Mach-O's `LC_UUID` is ld64.lld's digest of the linked image and the ad-hoc code
+A Mach-O's `LC_UUID` is a SHA-256 prefix of the linked image and the ad-hoc code
 signature hashes its pages, so both follow from the bytes.
 
 `hirsel help` lists the commands and `hirsel help <command>`, `COMMAND --help` or

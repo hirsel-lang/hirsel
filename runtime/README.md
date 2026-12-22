@@ -163,10 +163,10 @@ and its sibling `toolchain/`. Supply `linux-arm64/` and `darwin-arm64/`
 under that directory, each with its prepared `hirsel.o` and matching
 `toolchain/`. The stage owns these compiler inputs. The runtime build
 uses this checkout's emitter, runtime sources and SDK source lists.
-Set `DOWNLOADS` to a directory holding the pinned Zig libSystem.tbd, static
-`ld.lld` and `darwin_clang` archive under their SHA-256 names, such as
-`~/.cache/hirsel/native-kit/downloads`. The Darwin kit carries that archive's
-`lld` and the Darwin Sim shell, so native builds, tests and Tasks programs link on a Mac.
+Set `DOWNLOADS` to a directory holding the pinned Zig libSystem.tbd and static
+`ld.lld` under their SHA-256 names, such as `~/.cache/hirsel/native-kit/downloads`.
+The Darwin kit carries the Darwin Sim archive and shell, which the compiler links
+itself, so native builds, tests and Tasks programs link on a Mac.
 
 ```sh
 set -eu

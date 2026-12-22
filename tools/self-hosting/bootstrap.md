@@ -69,8 +69,8 @@ Write the Linux ARM64 Direct empty shell to `target/linux-shell` with
 `"$RT_BUILD" --runtime-link --target=linux-arm64 --emit=shell` and supply the Darwin
 program stub as `target/darwin-shell`. Set `ARCHIVES` to the [runtime archive
 directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the LLVM-compatible
-macOS 26 SDK stub. Linux linking requires the GNU AArch64 cross tools. Darwin
-linking uses Clang 21, Zig and ld64.lld-21.
+macOS 26 SDK stub. Linux linking requires the GNU AArch64 cross tools. The
+runtime builder links Darwin itself.
 
 The client offers TLS 1.3 X25519MLKEM768 and X25519 shares, SHA-256,
 AES-128-GCM and ChaCha20-Poly1305. Both shares are present in the first

@@ -7,9 +7,9 @@ compiler/rt-build --runtime-build --target=darwin-arm64 --emit=archive \
     runtime/hirsel-rt-host-darwin >libhirsel_rt_darwin_arm64.a
 ```
 
-The [cross-link test](../../compiler/hirsel-runtime-build/tests/darwin.sh)
-builds the same archive, checks the complete public symbol set and exercises
-the reader against LLVM. It does not execute Darwin code. Link with libSystem
+The [format test](../../compiler/hirsel-runtime-build/tests/darwin.sh)
+builds the same archive, checks the complete public symbol set, decodes every
+instruction and runs the Mach-O reader laws. It does not execute Darwin code. Link with libSystem
 on an arm64 macOS 26 host for native execution.
 
 The bare units share one namespace. Export names start with

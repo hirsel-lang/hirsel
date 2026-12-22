@@ -59,8 +59,8 @@ for target in "${targets[@]}"; do
         install -m400 "$work/shells/$target" "$t/launcher-shell"
     fi
     if [[ $target == darwin-arm64 ]]; then
-        # Native Darwin builds link with the pinned lld; Tasks programs link the Sim
-        # shell and Exec programs the Exec shell with its loader archive.
+        # Tasks programs link the Sim shell and Exec programs the Exec shell with
+        # its loader archive.
         sim=$work/$target/sim
         mac=$t/targets/aarch64-apple-darwin
         mkdir -p "$mac"
@@ -73,7 +73,6 @@ for target in "${targets[@]}"; do
         install -m400 "$sim/libhirsel_direct_"{sim,exec}_v1.a "$mac/"
         install -m400 "$inputs/downloads/$tbd" "$mac/libSystem.tbd"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
-        install -m400 "$inputs/downloads/darwin-lld" "$mac/ld.lld"
     fi
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
@@ -82,9 +81,6 @@ for target in "${targets[@]}"; do
         chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"* "$t"/runtime/*/*/hirsel-exec-helper
     fi
     chmod 500 "$dest/hirsel"
-    if [[ $target == darwin-arm64 ]]; then
-        chmod 500 "$t/targets/aarch64-apple-darwin/ld.lld"
-    fi
     if [[ $target == linux-x86_64 ]]; then
         bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$helper_downloads" "$work/helpers"
         # `dev`, `host` and `store` start only the serving helpers their CLI pins, and the helpers are

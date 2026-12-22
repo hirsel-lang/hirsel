@@ -49,15 +49,17 @@ awk '$4=="FUNC" && $5=="GLOBAL" {print $8}' "$out/host.txt" | sort > "$out/expor
 sed -n 's/^pub fn \(hirsel_core_host_[a-z0-9_]*\)(.*/\1/p' "$host"/native/*.hirsel |
     sort | cmp "$out/exports" -
 nm --print-armap "$lib" | awk '$2=="in" && $3=="runtime.o" {print $1}' | sort | cmp "$out/exports" -
-llvm-objdump --mattr=+lse -dr "$lib" > "$out/host.dis"
+aarch64-linux-gnu-objdump -dr "$lib" > "$out/host.dis"
 grep -Eq 'ldr[[:space:]]+x8, ' "$out/host.dis"
-grep -Eq 'svc[[:space:]]+#0$' "$out/host.dis"
-if grep -Eq '<unknown>|svc[[:space:]]+#0x' "$out/host.dis"; then exit 1; fi
+grep -Eq 'svc[[:space:]]+#0x0$' "$out/host.dis"
+if grep -Eq 'undefined|\.inst|svc[[:space:]]+#0x[1-9a-f]' "$out/host.dis"; then exit 1; fi
 "${arm[@]}" --emit=archive runtime/hirsel-rt-contained > "$out/contained.a"
 "${arm[@]}" --emit=obj --entry=hirsel_core_supervisor runtime/hirsel-rt-contained/tests/supervisor.hirsel > "$out/supervisor.o"
 for mode in static pie; do
     exe=$out/supervisor.$mode
-    "ld.lld${LLVM_SUFFIX--21}" -m aarch64elf "-$mode" -z text -e hirsel_core_supervisor \
+    link=(-static)
+    if [[ $mode == pie ]]; then link=(-pie --no-dynamic-linker); fi
+    aarch64-linux-gnu-ld -m aarch64linux "${link[@]}" -z text -e hirsel_core_supervisor \
         "$out/supervisor.o" "$out/contained.a" "$lib" -o "$exe"
     test -z "$(nm -u "$exe")"
     nm -n "$exe" | awk '$2 ~ /^[tT]$/ {print $1}' > "$exe.pcs"
