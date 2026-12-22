@@ -863,11 +863,42 @@ pub fn merge_tree(
     if list.is_empty(bases) {
         return Error("refusing to merge unrelated histories")
     }
-    if list.len(bases) > 1 {
-        return Error("recursive merge bases are unsupported")
-    }
-    let base = pinned(mut repo, bases[0])?
+    let base = combined_base(mut repo, bases, 0)?
     merge_roots(mut repo, base, ours, theirs, left, right)
+}
+
+fn combined_base(
+    mut repo: Repository,
+    bases: List[object.Id],
+    depth: u64,
+) -> Result[Revision, String] waits {
+    if depth >= 64 {
+        return Error("recursive merge base depth exceeded")
+    }
+    let mut result = pinned(mut repo, bases[0])?
+    for i in 1u64 .. list.len(bases) {
+        let other = pinned(mut repo, bases[i])?
+        let mut tips: List[String] = [object.hex(other.id)]
+        for j in 0u64 .. i {
+            list.push(mut tips, object.hex(bases[j]))
+        }
+        let older = merge_bases(mut repo, tips)?
+        let parent = if list.is_empty(older) {
+            Revision(id: clone(other.id), tree: write(repo, Tree, [])?)
+        } else {
+            combined_base(mut repo, older, depth + 1)?
+        }
+        let merged = merge_roots(
+            mut repo,
+            parent,
+            result,
+            other,
+            "Temporary merge branch 1",
+            "Temporary merge branch 2",
+        )?
+        result.tree = clone(merged.root)
+    }
+    Ok(take result)
 }
 
 fn merge_roots(
@@ -951,32 +982,216 @@ fn merge_entry(
             return Ok((take merged, false))
         }
     }
-    let mut data: Bytes = []
+    let mut files: List[Bytes] = []
+    if list.len(group) == 2 {
+        list.push(mut files, [])
+    }
     for entry in group {
-        let obj = read(mut repo, entry.id)?
-        let n = list.len(obj.body)
-        if obj.kind != Blob
-            || list.contains(obj.body, 0u8)
-            || list.contains(obj.body, b'\r')
-            || n > 0 && std.list.find_byte(obj.body, 0, n - 1, b'\n') != None {
-            return Error("unsupported binary or multiline merge conflict")
+        let Object(kind, body: take body) = read(mut repo, entry.id)?
+        if kind != Blob || list.contains(body, 0u8) || list.contains(body, b'\r') {
+            return Error("unsupported binary merge conflict")
         }
-        if entry.stage == 1 {
-            continue
+        list.push(mut files, take body)
+    }
+    let (data, conflict) = merge_text(files[0], files[1], files[2], left, right)?
+    merged.id = write(repo, Blob, data)?
+    Ok((take merged, conflict))
+}
+
+type TextEdit {
+    start: u64,
+    end: u64,
+    replacement: Bytes,
+}
+
+fn line_offsets(raw: Bytes) -> Result[List[u64], String] {
+    let mut offsets: List[u64] = [0u64]
+    let mut at = 0u64
+    while at < list.len(raw) {
+        if list.len(offsets) >= OBJECT_LIMIT / 32 {
+            return Error("too many lines to merge")
         }
-        if entry.stage == 2 {
-            list.append(mut data, string.as_bytes("<<<<<<< \(left)\n"))
+        at = if let Some(end) = std.list.find_byte(raw, at, list.len(raw), b'\n') {
+            end + 1
         } else {
-            list.append(mut data, b"=======\n")
+            list.len(raw)
         }
-        list.append(mut data, obj.body)
-        if n > 0 && obj.body[n - 1] != b'\n' {
-            list.push(mut data, b'\n')
+        list.push(mut offsets, at)
+    }
+    Ok(take offsets)
+}
+
+fn equal_line(a: Bytes, x: List[u64], i: u64, b: Bytes, y: List[u64], j: u64) -> bool {
+    list.slice(a, x[i], x[i + 1]) == list.slice(b, y[j], y[j + 1])
+}
+
+fn text_edits(a: Bytes, x: List[u64], b: Bytes) -> Result[List[TextEdit], String] {
+    let y = line_offsets(b)?
+    let mut m = list.len(x) - 1
+    let mut n = list.len(y) - 1
+    let mut first = 0u64
+    while first < m && first < n && equal_line(a, x, first, b, y, first) {
+        first += 1
+    }
+    while first < m && first < n && equal_line(a, x, m - 1, b, y, n - 1) {
+        m -= 1
+        n -= 1
+    }
+    let width = n - first + 1
+    let cells = (m - first + 1) * width
+    if cells > OBJECT_LIMIT / 8 {
+        return Error("text merge exceeds comparison budget")
+    }
+    let mut lengths = list.filled(cells, 0u64)
+    let mut i = m
+    while i > first {
+        i -= 1
+        let mut j = n
+        while j > first {
+            j -= 1
+            let pos = (i - first) * width + j - first
+            lengths[pos] = if equal_line(a, x, i, b, y, j) {
+                lengths[pos + width + 1] + 1
+            } else {
+                order.max(lengths[pos + width], lengths[pos + 1])
+            }
         }
     }
-    list.append(mut data, string.as_bytes(">>>>>>> \(right)\n"))
-    merged.id = write(repo, Blob, data)?
-    Ok((take merged, true))
+    let mut j = first
+    let mut changes: List[TextEdit] = []
+    while i < m || j < n {
+        if i < m && j < n && equal_line(a, x, i, b, y, j) {
+            i += 1
+            j += 1
+            continue
+        }
+        let start = i
+        let from = j
+        while i < m || j < n {
+            if i < m && j < n && equal_line(a, x, i, b, y, j) {
+                break
+            }
+            let pos = (i - first) * width + j - first
+            if j == n || i < m && lengths[pos + width] >= lengths[pos + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+        list.push(
+            mut changes,
+            TextEdit(start, end: i, replacement: clone(list.slice(b, y[from], y[j]))),
+        )
+    }
+    Ok(take changes)
+}
+
+fn edited_text(
+    base: Bytes,
+    offsets: List[u64],
+    start: u64,
+    end: u64,
+    edits: List[TextEdit],
+) -> Bytes {
+    let mut raw: Bytes = []
+    let mut at = start
+    for edit in edits {
+        list.append(mut raw, list.slice(base, offsets[at], offsets[edit.start]))
+        list.append(mut raw, edit.replacement)
+        at = edit.end
+    }
+    list.append(mut raw, list.slice(base, offsets[at], offsets[end]))
+    take raw
+}
+
+fn conflict_side(mut out: Bytes, body: Bytes) {
+    list.append(mut out, body)
+    if !list.is_empty(body) && body[list.len(body) - 1] != b'\n' {
+        list.push(mut out, b'\n')
+    }
+}
+
+fn conflict_text(
+    mut out: Bytes,
+    a: Bytes,
+    b: Bytes,
+    left: String,
+    right: String,
+) -> Result[(), String] {
+    let offsets = line_offsets(a)?
+    let edits = text_edits(a, offsets, b)?
+    let mut pos = 0u64
+    let mut i = 0u64
+    while i < list.len(edits) {
+        let first = i
+        let start = edits[i].start
+        i += 1
+        while i < list.len(edits) && edits[i].start - edits[i - 1].end <= 3 {
+            i += 1
+        }
+        let end = edits[i - 1].end
+        list.append(mut out, list.slice(a, offsets[pos], offsets[start]))
+        list.append(mut out, string.as_bytes("<<<<<<< \(left)\n"))
+        conflict_side(mut out, list.slice(a, offsets[start], offsets[end]))
+        list.append(mut out, b"=======\n")
+        conflict_side(mut out, edited_text(a, offsets, start, end, list.slice(edits, first, i)))
+        list.append(mut out, string.as_bytes(">>>>>>> \(right)\n"))
+        pos = end
+    }
+    list.append(mut out, list.slice(a, offsets[pos], list.len(a)))
+    Ok(())
+}
+
+fn merge_text(
+    base: Bytes,
+    a: Bytes,
+    b: Bytes,
+    left: String,
+    right: String,
+) -> Result[(Bytes, bool), String] {
+    let offsets = line_offsets(base)?
+    let ours = text_edits(base, offsets, a)?
+    let theirs = text_edits(base, offsets, b)?
+    let mut i = 0u64
+    let mut j = 0u64
+    let mut pos = 0u64
+    let mut out: Bytes = []
+    let mut conflict = false
+    while i < list.len(ours) || j < list.len(theirs) {
+        let start = if j == list.len(theirs)
+            || i < list.len(ours) && ours[i].start < theirs[j].start {
+            ours[i].start
+        } else {
+            theirs[j].start
+        }
+        list.append(mut out, list.slice(base, offsets[pos], offsets[start]))
+        let x = i
+        let y = j
+        pos = start
+        loop {
+            if i < list.len(ours) && ours[i].start <= pos {
+                pos = order.max(pos, ours[i].end)
+                i += 1
+            } else if j < list.len(theirs) && theirs[j].start <= pos {
+                pos = order.max(pos, theirs[j].end)
+                j += 1
+            } else {
+                break
+            }
+        }
+        let one = edited_text(base, offsets, start, pos, list.slice(ours, x, i))
+        let two = edited_text(base, offsets, start, pos, list.slice(theirs, y, j))
+        if x == i {
+            list.append(mut out, two)
+        } else if y == j || one == two {
+            list.append(mut out, one)
+        } else {
+            conflict = true
+            conflict_text(mut out, one, two, left, right)?
+        }
+    }
+    list.append(mut out, list.slice(base, offsets[pos], list.len(base)))
+    Ok((take out, conflict))
 }
 
 type CheckoutEdit {
