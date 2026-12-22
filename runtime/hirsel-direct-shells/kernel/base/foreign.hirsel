@@ -124,7 +124,7 @@ struct ForeignWait {
 }
 struct ForeignPool {
     lock: u64, ticket: u64, closing: u64, first: u64, last: u64,
-    started: u64, threads: Inline[u64,4]
+    started: u64, threads: u64, width: u64, stack: u64, wasm_stack: u64
 }
 struct ForeignState { queued: u64, helpers: ForeignPool }
 
@@ -227,15 +227,82 @@ fn foreign_helper(pool: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn start_helpers(pool: u64) noalloc {
-    let q = rt.borrow_mut(ForeignPool, pool)
-    let ids = pool + rt.offset_of(ForeignPool, threads)
-    while q.started < 4 {
-        if c.pthread_create(ids + 8 * q.started, 0, foreign_helper, pool) != 0i32 {
-            stop(102)
+fn default_foreign(root: u64) noalloc {
+    let q = rt.borrow_mut(ForeignPool, foreign_pool(root))
+    q.width = 4
+    q.stack = 8388608
+    q.wasm_stack = 1048576
+}
+
+struct AttrInit { call: fn(u64) -> i32 }
+struct AttrStack { call: fn(u64, u64) -> i32 }
+
+const attr_init_name: Inline[u64, 3] = [0x5f64616572687470, 0x696e695f72747461, 0x74]
+const attr_stack_name: Inline[u64, 4] = [0x5f64616572687470, 0x7465735f72747461, 0x7a69736b63617473, 0x65]
+
+// Neither libc allocates for a stack size, so the attributes need no destroy.
+@private_kernel
+fn helper_attr(attr: u64, stack: u64) -> u64 noalloc {
+    let init = [c.dlsym(default_library(), rt.global(attr_init_name))]
+    let size = [c.dlsym(default_library(), rt.global(attr_stack_name))]
+    if rt.load64(rt.ptr(init)) == 0 || rt.load64(rt.ptr(size)) == 0 {
+        38
+    } else {
+        let start = rt.borrow(AttrInit, rt.ptr(init))
+        let reserve = rt.borrow(AttrStack, rt.ptr(size))
+        let rc = start.call(attr)
+        if rc != 0i32 {
+            rt.u64(rc)
+        } else {
+            rt.u64(reserve.call(attr, (stack + 16383) & 0xffffffffffffc000))
         }
-        q.started = q.started + 1
     }
+}
+
+// Returns an errno. finish_helpers joins the threads of a partial start.
+@private_kernel
+fn start_helpers(pool: u64) -> u64 noalloc {
+    let q = rt.borrow_mut(ForeignPool, pool)
+    let attr = rt.stack_alloc(64, 8)
+    let mut rc = helper_attr(attr, q.stack)
+    if rc == 0 {
+        q.threads = c.calloc(q.width, 8)
+        if q.threads == 0 { rc = 12 }
+    }
+    while rc == 0 && q.started < q.width {
+        rc = rt.u64(c.pthread_create(q.threads + 8 * q.started, attr, foreign_helper, pool))
+        if rc == 0 { q.started = q.started + 1 }
+    }
+    rc
+}
+
+// A configured pool starts before main, so a host that cannot fund it
+// refuses the run instead of stopping it at the first call.
+@private_kernel
+fn prepare_foreign(ctx: u64, config: u64) -> bool noalloc {
+    let settings = rt.borrow(ForeignSettings, rt.load64(config + 72))
+    let pool = foreign_pool(ctx)
+    let q = rt.borrow_mut(ForeignPool, pool)
+    if settings.helper_width != 0 { q.width = settings.helper_width }
+    if settings.helper_stack != 0 { q.stack = settings.helper_stack }
+    if settings.wasm_stack != 0 { q.wasm_stack = settings.wasm_stack }
+    let mut rc = 0
+    if (settings.helper_width | settings.helper_stack) != 0
+        && config_granted(config, 13)
+        && rt.load64(ctx + 472) == 0 {
+        rc = start_helpers(pool)
+    }
+    if rc != 0 {
+        let buf = new_text()
+        literal(buf, 0x206e676965726f66, 8)
+        literal(buf, 0x3a737265706c6568, 8)
+        literal(buf, 0x206f6e72726520, 7)
+        digits(buf, rc, 10)
+        literal(buf, 10, 1)
+        diagnostic(config, rt.load64(buf), rt.load64(buf + 8))
+        free_text(buf)
+    }
+    rc == 0
 }
 
 @private_kernel
@@ -247,15 +314,15 @@ fn finish_helpers(ctx: u64) noalloc {
         q.closing = 1
         unlock(pool)
         notify_workers(pool + rt.offset_of(ForeignPool, ticket))
-        let ids = pool + rt.offset_of(ForeignPool, threads)
         let mut i = 0
         while i < q.started {
-            if c.pthread_join(rt.load64(ids + 8 * i), 0) != 0i32 {
+            if c.pthread_join(rt.load64(q.threads + 8 * i), 0) != 0i32 {
                 stop(102)
             }
             i = i + 1
         }
     }
+    c_void.free(q.threads)
 }
 
 @private_kernel
@@ -290,8 +357,8 @@ fn wait_foreign(
         unlock(pool)
         hirsel_core_poll_cancel(ctx, site)
     } else {
-        if q.started == 0 {
-            start_helpers(pool)
+        if q.started == 0 && start_helpers(pool) != 0 {
+            stop(102)
         }
         j.prev = q.last
         if q.last == 0 {

@@ -325,7 +325,8 @@ executable recognises the same private options, place or not: `--hirsel-describe
 `--hirsel-generation=<child generation>`<!-- doc-ref: external -->,
 `--hirsel-idle=<ms>`<!-- doc-ref: external -->, `--hirsel-witness=<version>`<!-- doc-ref: external -->, `--hirsel-store-id=<hex>`<!-- doc-ref: external -->,
 `--hirsel-install-predecessor=<hex>`<!-- doc-ref: external -->, `--hirsel-install-child=<activation>`<!-- doc-ref: external --> and
-`--hirsel-dev-store`<!-- doc-ref: external --> (each of the last two ends the prefix), and `--hirsel-exec=<approval>`<!-- doc-ref: external -->
+`--hirsel-dev-store`<!-- doc-ref: external --> (each of the last two ends the prefix), `--hirsel-set=<key>=<value>`<!-- doc-ref: external -->
+for the `host.foreign` settings ([FFI-13](foreign.md)), and `--hirsel-exec=<approval>`<!-- doc-ref: external -->
 in an executable with Exec bindings only. The prefix is
 the leading run of arguments that are recognised private launch options: the first argument
 that is not one ends it, and that argument and every one after it become `Args` verbatim, so a

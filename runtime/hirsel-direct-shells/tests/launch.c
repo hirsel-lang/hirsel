@@ -193,6 +193,20 @@ int main(void) {
     RUN(Refuse, 0, "--hirsel-n-place=67108865");
     RUN(Refuse, 0, "--hirsel-n-place=2", "--hirsel-n-place=3");
     RUN(Refuse, 0, "--hirsel-describe", "--hirsel-wake");
+#define SET "--hirsel-set=host.foreign."
+    RUN(Ordinary, 4, SET "helper_width=9223372036854775807", "--hirsel-n-place=321",
+        SET "helper_stack=2097152", SET "wasm_stack=1048576", "ordinary", SET "wasm_stack=0");
+    RUN(Refuse, 0, SET "wasm_stack=0");
+    RUN(Refuse, 0, SET "wasm_stack=1048577");
+    RUN(Refuse, 0, SET "wasm_stack=");
+    RUN(Refuse, 0, SET "wasm_stack=64k");
+    RUN(Refuse, 0, SET "wasm_stack=18446744073709551617");
+    RUN(Refuse, 0, SET "wasm_stack=1", SET "wasm_stack=1");
+    RUN(Refuse, 0, SET "helper_width=0");
+    RUN(Refuse, 0, SET "helper_width=9223372036854775808");
+    RUN(Refuse, 0, SET "helper_stack=2097151");
+    RUN(Refuse, 0, SET "wasm_stac=1");
+    RUN(Refuse, 0, "--hirsel-set=host.prof.cpu_hz=1");
     preview(Preview, "--hirsel-n-place=5");
     preview(Refuse, "--hirsel-n-place=4");
     return 0;

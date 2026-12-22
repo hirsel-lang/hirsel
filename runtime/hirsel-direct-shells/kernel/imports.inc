@@ -20,6 +20,8 @@ struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate:
 struct UnitEntry { bridge: fn(u64, u64, u64) -> u8, adapter: u64, layout: TaskLayout }
 struct UnitSpawn { task: u64, requested: u64, available: u64, status: u8 }
 
+extern fn calloc(n: u64, width: u64) -> u64 noalloc
+extern fn free(p: u64) noalloc
 extern fn pthread_create(id: u64, attr: u64, main: fn(u64) -> u64, arg: u64) -> i32 noalloc
 extern fn pthread_join(id: u64, result: u64) -> i32 noalloc
 extern fn hirsel_core_reactor_interrupt(r: u64, close: bool) -> u64 noalloc

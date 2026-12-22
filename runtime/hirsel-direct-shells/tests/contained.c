@@ -6,6 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -23,6 +24,9 @@ typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { Word first, second; } Pair;
 typedef struct { Word data, length, capacity; } Buffer;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern uint8_t hirsel_core_os_run_without_digest(Word *, Word, Word, Entry);
+extern Word hirsel_core_args_len(Word, Word);
+extern Word *hirsel_core_args_get(Word, Word, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern bool hirsel_core_direct_yield(Word);
@@ -520,9 +524,38 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     return 0;
 }
 
+// 64 KiB holds exactly 16 frames of 4 KiB.
+static uint8_t small_stack(Word ctx, Word config, Word out) {
+    (void)config, (void)out;
+    Word depth;
+    assert(!run(ctx, &act_once, 0, &depth, DESCEND, 15, 0) && depth == 16);
+    assert(stops(ctx, DESCEND, 16, 0, 8));
+    Word *arg = hirsel_core_args_get(ctx, 0, 0);
+    assert(hirsel_core_args_len(ctx, 0) == 1 && arg[1] == 5 && !memcmp((void *)arg[0], "input", 5));
+    return 0;
+}
+
+static uint8_t unreachable(Word ctx, Word config, Word out) {
+    (void)ctx, (void)config, (void)out;
+    abort();
+}
+
+static void settings(void) {
+    const char set[] = "--hirsel-set=host.foreign.wasm_stack=65536";
+    const char over[] = "--hirsel-set=host.foreign.wasm_stack=1048577";
+    Word argv[] = {(Word)set, sizeof set - 1, (Word)"input", 5};
+    Word input[40] = {64 << 20, (Word)argv, 2};
+    assert(!hirsel_core_os_run(input, 0, small_stack));
+    assert(!hirsel_core_os_run_without_digest(input, 0, 0, small_stack));
+    argv[0] = (Word)over;
+    argv[1] = sizeof over - 1;
+    assert(hirsel_core_os_run_without_digest(input, 0, 0, unreachable) == 103);
+}
+
 int main(void) {
     Word input[40] = {64 << 20};
     assert(!hirsel_core_os_run(input, 0, exercise));
+    settings();
     puts("contained: ok");
     return 0;
 }

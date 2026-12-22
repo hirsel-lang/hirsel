@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -279,9 +279,47 @@ static uint8_t parked(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static Word stack_size(Word *args) {
+    (void)args;
+    pthread_attr_t attr;
+    size_t size;
+    assert(!pthread_getattr_np(pthread_self(), &attr) && !pthread_attr_getstacksize(&attr, &size));
+    assert(!pthread_attr_destroy(&attr));
+    return size;
+}
+
+static uint8_t configured(Word ctx, Word config, Word out) {
+    (void)config, (void)out;
+    // The configured pool starts before main.
+    assert(created == 1);
+    Word descriptor[5] = {(Word)stack_size, [4]=1UL << 8}, args[1] = {0}, size;
+    assert(!hirsel_core_foreign_call(ctx, descriptor, args, &size, 73));
+    assert(size > (4 << 20) - 65536 && size < (4 << 20) + 65536);
+    ++entered;
+    return 0;
+}
+
+static void settings(Word *input) {
+    const char *text[] = {"--hirsel-set=host.foreign.helper_width=1",
+        "--hirsel-set=host.foreign.helper_stack=4194304"};
+    Word argv[] = {(Word)text[0], strlen(text[0]), (Word)text[1], strlen(text[1])};
+    input[1] = (Word)argv;
+    input[2] = 2;
+    created = joined = entered = 0;
+    assert(!hirsel_core_os_run(input, 0, configured) && created == joined);
+    created = 0;
+    // No host funds this stack, so the run is refused before main.
+    argv[2] = (Word)"--hirsel-set=host.foreign.helper_stack=9223372036854775807";
+    argv[3] = strlen((char *)argv[2]);
+    assert(hirsel_core_os_run(input, 0, configured) == 103 && entered == 1 && !created);
+}
+
 int main(void) {
     Word params[] = {9,0,12,0};
     Word input[40] = {1048576, [5]=(1 << 9) | (1 << 12), [7]=(Word)params, [8]=2};
+    // First, before libc can reuse a larger stack.
+    settings(input);
+    input[1] = input[2] = 0;
     for (int i = 0; i < 2; i++) {
         created = joined = released = submitted = entered = 0;
         memset(calls, 0, sizeof calls);

@@ -620,6 +620,21 @@ the first supplied directory. Unknown fields, out-of-range byte indices
 and absent metadata (including image digest, retention and embedded input)
 return zero. No additional import slot is required.
 
+Both entry adapters consume leading `--hirsel-set=KEY=VALUE` arguments. An
+unknown or repeated key, or a value that is not a decimal u64 in range,
+refuses the launch with status 103.
+
+| Key | Range | Default |
+| --- | --- | --- |
+| `host.foreign.helper_width` | 1 to 2^63 - 1 | 4 |
+| `host.foreign.helper_stack` | 2,097,152 to 2^63 - 1 | 8,388,608 |
+| `host.foreign.wasm_stack` | 1 to 1,048,576 | 1,048,576 |
+
+The helper pool starts at the first `waits` foreign call. Setting its width
+or stack in a program granted Foreign starts it before main. A host that
+cannot start every helper refuses that run with `foreign helpers: errno N`
+and status 103. Stacks round up to 16 KiB.
+
 The global ELF function `hirsel_core_launcher_right_io` marks op 242 for
 trusted Runner calls on Linux. Pass the index in `handle` and the scalar
 role in `operand`. Zero means None. Each nonzero result moves one socket
@@ -1573,8 +1588,8 @@ element count. Only the low half of a 32-bit word is significant.
 * **Stack.** The prologue subtracts the function's charge, `WasmBody.frame`,
   from `stack` and traps with tag 8 if less remains. The epilogue adds it
   back. The machine frame, including the return address and saved registers,
-  must fit in the charge. Each entry starts with 1,048,576 bytes on a stack
-  of 2 MiB. The remainder holds helper frames and signal frames.
+  must fit in the charge. Each entry starts with `host.foreign.wasm_stack`
+  bytes, 1,048,576 by default, on a stack of 2 MiB. The remainder holds helper frames and signal frames.
 * **Memory.** The reservation is 4 GiB of addresses and 32 MiB of guard. An
   access needs no check when its 32-bit address is zero-extended and its
   static offset plus width is at most 32 MiB. The fault becomes tag 1 if its
