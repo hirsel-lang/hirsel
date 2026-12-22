@@ -1211,7 +1211,8 @@ A `file:` grant holds `tls_serve` alone, or any of `wrap`, `mac` or `verify`,
 before `main` with exit 103.
 
 `srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
-uses as `traffic_import` does.
+uses as `traffic_import` does. A narrowed import key refers to the original
+bytes and their spent mark, so one import spends every designation of them.
 
 ## Stream redaction
 

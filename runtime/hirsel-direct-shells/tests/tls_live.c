@@ -651,6 +651,17 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
             assert(!ok(hirsel_core_host_io(ctx, 238, pending, NULL, 3, 0)));
             hirsel_core_secret_drop(ctx, other);
             hirsel_core_secret_drop(ctx, good);
+        } else if (!strcmp(want->leaf, "client-reordered") && want->net == WHOLE) {
+            Buffer wire = text("re");
+            Word ids[] = {seal(ctx, text("ply"), "tls_send(alpha.test)"),
+                          seal(ctx, text("ply"), "tls_send(beta.test)")};
+            Buffer one = {ids, 1, 0}, marks = {(Word[]){2, 0, 0, 0}, 4, 0};
+            Outcome sent = hirsel_core_host_send_secret(ctx, halves.written, &wire, &one, &marks, 0,0,0,0);
+            assert(sent.error == 1 && !sent.written);
+            one.data = ids + 1;
+            assert(!ok(hirsel_core_host_send_secret(ctx, halves.written, &wire, &one, &marks, 0,0,0,0)));
+            hirsel_core_secret_drop(ctx, ids[0]);
+            hirsel_core_secret_drop(ctx, ids[1]);
         } else send_text(ctx, halves.written, "reply");
         hirsel_core_socket_drop(ctx, halves.written);
         hirsel_core_socket_drop(ctx, halves.value);
