@@ -1513,9 +1513,8 @@ transfer limits. It includes the compiler store path, capacity, and an
 `export_key` and `restore_prefix` for CI.
 
 The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
-`$HOME/.cache/hirsel`) keeps three directories, and `cache stats`, `gc` and
-`clean` cover each: the compiler store with its package images (`store`),
-fetched packages and each registry's verified state (`packages`), and guest
+`$HOME/.cache/hirsel`) keeps three directories: the compiler store with its
+package images (`store`), fetched packages and each registry's verified state (`packages`), and guest
 archives assembled from package sources (`guest-archives`). The self-hosted
 toolchain also keeps sealed build packs in `native-build-cache`, with
 `native-build-cache.key` and `native-build-cache.lock` beside it. Self-host
@@ -1525,49 +1524,21 @@ workspace or the user cache root are written: `check` and `build` refuse any
 other absolute `--store`, and `test` only reads one. Removing the three
 entries clears it. Nothing else under the cache is Hirsel's.
 
-`hirsel cache stats [--json]` reports, under `store`, the capacity and the
-allocated bytes of the whole store; the packs' allocated bytes, counts, and
-stored bytes and entries by kind and origin per generation; and the count
-and allocated bytes of the package images (`images`), library products
-(`products`) and slab hosts (`slab`). Under `packages` and
-`guest-archives` it reports each directory's files and bytes.
-`hirsel cache gc [--max-bytes N | --capacity N]` rotates the pack generations
-synchronously, evicts package images until they fit their own capacity,
-then evicts package images, library products and slab hosts together until
-the whole store fits its capacity, and evicts guest archives until they fit
-theirs, each least recently used first, and prints bytes freed. First it
-sweeps the test pass cache: a key's run lock (`locks/<key>`) that no run
-has taken for 90 minutes and none holds is unlinked, and a dispute expires
-after 30 days, the oldest first past 4096. An expired local dispute takes
-this host's record of its key with it, so the contradicted pass is never
-served again, while received records of the key are; an expired remote
-dispute serves that tester's record of the key again. It prints how many
-locks it swept, disputes it expired and disputes still held, when any. Every use
-of an image, product or slab host marks it used, at most once a minute,
-since a read alone sets no time a `relatime` or `noatime` filesystem keeps.
-It never evicts an entry a running Hirsel process has open; an evicted
-image or product is checked, and an evicted slab host or archive linked or
-assembled, again when next used. It collects no fetched package, which a
-lockfile may pin.
-The store's capacity bounds the whole store, packs, link slots and running
-processes' scratch included, which `gc` does not evict; the packs'
-generations also rotate within it. The store root records its capacity in
-its `FORMAT`, and every process opening the store, commits' trim-on-write
-included, obeys that record whatever its own configuration says. A new
-store records `store_capacity_bytes` from the user configuration of the
-process that creates it (20 GiB unless set); `hirsel cache gc --capacity N`
-records `N` and then collects to it, and is the only way to resize a store.
-A store root whose `FORMAT` names an older store format is rebuilt empty by
-its next open. `gc` and `clean` refuse one naming a newer format.
-`image_capacity_bytes` is a tighter bound on the images alone, applied
-first, and separately bounds the guest archives (10 GiB unless set).
-`--max-bytes` overrides all of them for this invocation. `gc` collects only
-a compiler store and refuses any other directory. In a store root whose
-`FORMAT` holds the current store format, `gc` removes dead names first (a
-symlink itself, never its target) and prints how many and their bytes.
-Debug test reports also count against the
-capacity but are not evicted; `gc` reports their protected bytes and any
-remaining excess.
+`hirsel cache stats [--json]` reports the files and their bytes in `native-build-cache`
+(under `store`), `packages`, `guest-archives` and the test pass cache (`test-passes`).
+`hirsel cache gc [--max-bytes N | --capacity N]` evicts sealed build packs from
+`native-build-cache` until the whole directory fits its capacity, then files from
+`guest-archives` until that directory fits 10 GiB. Each goes oldest written first,
+since a read records no use. It prints, for each directory, the bytes and files freed
+and the bytes kept, and says when the kept bytes still exceed the limit: only packs and
+archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
+files. Sizes are file sizes, as in `cache stats`.
+The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.
+`--capacity N` records `N` there and then collects to it. `--max-bytes N` applies `N` to
+each of the two directories for this invocation only. Builds may run meanwhile: a
+missing pack is a miss, and the build that needs it stores it again. `gc` evicts nothing
+from a store whose `FORMAT` is missing, malformed or of another format, and exits 1. It
+does not collect fetched packages, which a lockfile may pin, or the test pass cache.
 `hirsel cache gc --test-reports [--test-cache DIR]` releases finished or
 abandoned debug reports in the selected test cache (the default compiler
 store if no directory is given). It reports the count and bytes removed and

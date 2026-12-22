@@ -30,7 +30,149 @@ pub fn serve_cache(
             return info
         }
     }
+    if cmd.name == "cache gc"
+        && out.status == render.exit_status(Class(Blocked()))
+        && !parse.has_option(commands, request, "--test-reports") {
+        if let Some(collected) = cache_gc(commands, request) {
+            return collected
+        }
+    }
     out
+}
+
+fn gc_refused(message: String) -> render.Output {
+    cache_cli_core.cache_error_output(
+        "cache gc",
+        "execute",
+        false,
+        Class(Negative()),
+        "filesystem",
+        message,
+    )
+}
+
+// None when no user cache root is configured, leaving the standalone refusal.
+fn cache_gc(commands: List[table.Command], request: parse.Request) -> Option[render.Output] waits {
+    let mut limit: Option[u64] = None
+    let mut resized: Option[u64] = None
+    for opt in request.options {
+        let names = view commands[request.command].options[opt.option].names
+        let Some(raw) = clone(opt.value) else {
+            continue
+        }
+        if opt_has_name(names, "--max-bytes") {
+            limit = cache_cli_core.cache_u64_parse(raw, true)
+        } else if opt_has_name(names, "--capacity") {
+            resized = cache_cli_core.cache_u64_parse(raw, true)
+        }
+    }
+    let Ok(Some(_)) = generation_platform.cache_root() else {
+        return None
+    }
+    let Ok(root) = prepared_run.cache_root_dir() else {
+        return None
+    }
+    match collect_cache(root, limit, resized) {
+        Ok(take text) => Some(render.Output(status: 0, out: take text, err: "")),
+        Error(take why) => Some(gc_refused(why)),
+    }
+}
+
+fn collect_cache(
+    root: Dir,
+    limit: Option[u64],
+    resized: Option[u64],
+) -> Result[String, String] waits {
+    let mut text = ""
+    let store = "native-build-cache"
+    if class_present(root, store)? {
+        let format = "\(store)/FORMAT"
+        let held = self_host.read_regular_bounded(root, format, root_state.FORMAT_BOUND)?
+        let root_state.Current(recorded) = root_state.parse_format(held) else {
+            return Error("\(store) is not a build cache of this format")
+        }
+        if let Some(n) = resized {
+            let lock = self_host.acquire_lock(root, "\(store).lock", true)?
+            let written = self_host.atomic_write_rel(root, format, root_state.format_bytes(n))
+            self_host.release_lock(take lock)
+            written?
+        }
+        let capacity = option.unwrap_or(limit, option.unwrap_or(resized, recorded))
+        text = evict_oldest(root, "store", store, "\(store)/packs/", ".hpack", capacity)?
+    }
+    let archives = "guest-archives"
+    if class_present(root, archives)? {
+        let capacity = option.unwrap_or(limit, root_state.IMAGE_CAPACITY)
+        let line = evict_oldest(root, archives, archives, "\(archives)/", "", capacity)?
+        text = "\(text)\(line)"
+    }
+    Ok(take text)
+}
+
+fn class_present(root: Dir, rel: String) -> Result[bool, String] waits {
+    match host.stat(root, clone(rel)) {
+        Ok(Stat(kind: Directory, ..)) => Ok(true),
+        Error(NotFound) => Ok(false),
+        _ => Error("cannot read the cache entry \(rel)"),
+    }
+}
+
+// Removes the oldest files named `prefix…suffix` until everything under `rel` fits. A reader
+// treats an absent pack as a miss, so this takes no lock.
+fn evict_oldest(
+    root: Dir,
+    name: String,
+    rel: String,
+    prefix: String,
+    suffix: String,
+    capacity: u64,
+) -> Result[String, String] waits {
+    let mut files: List[(i64, String, u64)] = list.new()
+    let mut kept = 0u64
+    let mut w = std.dir.walk(root, Some(clone(rel)))
+    loop {
+        let e = match std.dir.next(mut w) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Error(e) => return Error("cannot read the cache entry \(e.path)"),
+        }
+        let File = e.kind else {
+            continue
+        }
+        match host.stat(root, clone(e.name)) {
+            Ok(Stat(kind: File, size, modified_ns, ..)) => {
+                kept += size
+                if string.starts_with(e.name, prefix) && string.ends_with(e.name, suffix) {
+                    list.push(mut files, (modified_ns, clone(e.name), size))
+                }
+            },
+            Error(NotFound) => {},
+            _ => return Error("cannot read the cache entry \(e.name)"),
+        }
+    }
+    list.sort_ordered(mut files)
+    let mut removed = 0u64
+    let mut freed = 0u64
+    for (_, path, size) in files {
+        if kept <= capacity {
+            break
+        }
+        match std.file.remove(root, clone(path)) {
+            Ok(()) => {
+                removed += 1
+                freed += size
+            },
+            Error(NotFound) => {},
+            Error(_) => return Error("cannot remove the cache entry \(path)"),
+        }
+        kept -= size
+    }
+    let excess = if kept > capacity {
+        ", over the limit of \(capacity)"
+    } else {
+        ""
+    }
+    Ok("\(name): freed \(freed) bytes in \(removed) files, kept \(kept) bytes\(excess)\n")
 }
 
 // The local store, the active compiler and the remote Depot client, with the
