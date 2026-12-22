@@ -1,10 +1,14 @@
 #define _GNU_SOURCE
 #include "hirsel_rt.h"
 #include <assert.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include "openat2.h"
@@ -29,6 +33,68 @@ const hirsel_publication_grant __hirsel_publication_grant_v1 = {
 _Static_assert(sizeof(hirsel_publication_request)==112,"publication request ABI");
 _Static_assert(sizeof(hirsel_publication_grant)==144,"installed grant ABI");
 _Static_assert(sizeof(hirsel_net_rule)==88,"network rule stride");
+
+static int lowest_fd(void) {
+    int fd = open("/dev/null",O_RDONLY|O_CLOEXEC);
+    assert(fd >= 0 && !close(fd));
+    return fd;
+}
+
+static void nest(const char *name, unsigned levels) {
+    int fd = open("scope",O_RDONLY|O_DIRECTORY);
+    assert(fd >= 0);
+    for (unsigned i=0;i<levels;i++) {
+        const char *step = i ? "d" : name;
+        assert(!mkdirat(fd,step,0700));
+        int next = openat(fd,step,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);
+        assert(next >= 0 && !close(fd));
+        fd = next;
+    }
+    assert(!close(fd));
+}
+
+static atomic_int swapping;
+static void *swap(void *arg) {
+    (void)arg;
+    while (atomic_load(&swapping)) {
+        int rc = renameat2(AT_FDCWD,"scope/race/sub",AT_FDCWD,"scope/lure",RENAME_EXCHANGE);
+        assert(!rc || errno == ENOENT);
+    }
+    return NULL;
+}
+
+static void remove_trees(void *ctx, word dir) {
+    int fd = lowest_fd();
+    struct stat st;
+    hirsel_buffer deep = BUFFER("deep"), race = BUFFER("race");
+    nest("deep",600);
+    struct rlimit saved, few;
+    assert(!getrlimit(RLIMIT_NOFILE,&saved));
+    few = saved;
+    few.rlim_cur = fd + 300;
+    assert(!setrlimit(RLIMIT_NOFILE,&few));
+    assert(hirsel_core_host_op(ctx,9,dir,&deep,0,0).error == (((word)EMFILE << 32) | 5));
+    assert(lowest_fd() == fd && !setrlimit(RLIMIT_NOFILE,&saved));
+    assert(!hirsel_core_host_op(ctx,9,dir,&deep,0,0).error);
+    assert(lstat("scope/deep",&st) && errno == ENOENT && lowest_fd() == fd);
+
+    assert(!mkdir("victim",0700) && !mkdir("victim/keep",0700));
+    for (unsigned i=0;i<200;i++) {
+        assert(!mkdir("scope/race",0700) && !mkdir("scope/race/sub",0700) && !mkdir("scope/race/sub/keep",0700));
+        assert(!symlink("../../victim","scope/lure"));
+        pthread_t thread;
+        atomic_store(&swapping,1);
+        assert(!pthread_create(&thread,NULL,swap,NULL));
+        hirsel_core_host_op(ctx,9,dir,&race,0,0);
+        atomic_store(&swapping,0);
+        assert(!pthread_join(thread,NULL));
+        assert(!stat("victim/keep",&st) && lowest_fd() == fd);
+        hirsel_buffer lure = BUFFER("lure");
+        if (!lstat("scope/race",&st)) assert(!hirsel_core_host_op(ctx,9,dir,&race,0,0).error);
+        if (!lstat("scope/lure",&st)) assert(!hirsel_core_host_op(ctx,9,dir,&lure,0,0).error);
+    }
+    assert(!stat("victim/keep",&st));
+}
 
 static byte root(void *ctx, word *cfg, byte *out) {
     (void)out;
@@ -160,6 +226,7 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(!hirsel_core_host_op(ctx,9,g[2],&renamed,0,0).error);
     assert(hirsel_core_host_stat(ctx,46,g[2],&exe,0,0).inode);
     assert(hirsel_core_host_stat(ctx,46,g[2],&renamed,0,0).outcome.error);
+    remove_trees(ctx,g[2]);
 
     }
     hirsel_buffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};

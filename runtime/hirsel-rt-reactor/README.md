@@ -116,7 +116,7 @@ ring fd at 120, under the driver's exclusive control.
 | Area | Source and scope |
 | --- | --- |
 | Driver | [Turns and completion accounting](native/driver.hirsel) cover terminal, multishot and notification CQEs. The driver scans a bounded slot array for IDs and epoll fanout. Scheduler slot publication, descriptor handoff and runtime diagnostics remain. |
-| Readiness | The [selector](native/selector.hirsel) sizes the backend and dispatches bounded batches. [Timers](native/timers.hirsel) use the host epoll API. Configuration binding and PTY ownership remain with callers. |
+| Readiness | The [selector](native/selector.hirsel) sizes the backend and dispatches bounded batches. Each epoll registration carries the ID of a live waiter, so events left from an earlier use of a descriptor number are ignored. [Timers](native/timers.hirsel) use the host epoll API. Configuration binding and PTY ownership remain with callers. |
 | Shared sockets | [Waiter policy](shared.hirsel) and [native queues](native/shared.hirsel) coalesce readiness, defer removal during borrows and track credit. Cross-place group routing and scheduler migration remain. |
 | TCP | [Socket operations](native/socket.hirsel), [control messages](native/control.hirsel) and [TCP info](tcp_info.hirsel) cover connection setup, readiness sends, cancellation, metadata and normalization. Buffer tuning, socket handover and per-send timestamp selection remain. |
 | UDP | [Window and segment policy](udp.hirsel) bounds batches. The socket and control modules handle GRO, GSO, ECN and committed prefixes. Per-member storage, group demultiplexing, timestamp queues and delivery statistics remain. |
