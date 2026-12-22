@@ -1,8 +1,9 @@
 # Runner models
 
 Model-checked specifications of the Runner head's output gate over group commit
-(`core/programs/runner/RUNNER-SPEC.md` H1–H4, V2–V4, §3.1 "Head work"; STORE-SPEC §3.3) and of the
-call-credit controller (§3.1 "Call credit") and multi-store snapshot protocol. They are opt-in, not part of pre-push:
+(`core/programs/runner/RUNNER-SPEC.md` H1–H4, V2–V4, §3.1 "Head work"; STORE-SPEC §3.3), of the
+call-credit controller (§3.1 "Call credit"), of receive windows on one multiplexed connection and
+of the multi-store snapshot protocol. They are opt-in, not part of pre-push:
 
 ```sh
 proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.md defines proofs_check
@@ -10,7 +11,7 @@ proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.m
 
 TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/gate/check/host.hirsel`
-pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate`, `--module RunnerCredit` or `--module RunnerCutGroup`
+pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate`, `--module RunnerCredit`, `--module RunnerWindow` or `--module RunnerCutGroup`
 runs one module's checks. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification
 inputs change since the tested base; Linux full runs all cells nightly.
 
@@ -170,6 +171,43 @@ Gaps in §3.1 and where the model follows the code:
   withdrawals.
 - Not modelled: per-connection σ (one Sig for all), fixed pool and session charges, the reply-max
   refund, epochs and reconnect, the head inbox and Store admission, and multi-item Calls.
+
+## Receive windows
+
+`RunnerWindow.tla` and `WindowCredit.lean` follow `consumed`, `credit_conn`, `credit_stream`,
+`conn_credit_due` and `write_credit` in `h2.engine`, and the Front's rule that a stream's place
+returns only when its handler's work ends (`runner-front-h2.hirsel`). A byte is charged to both
+windows when it arrives, is held until its reader takes it, is then owed, and goes back in a
+WINDOW_UPDATE. Advertised credit is never withdrawn.
+
+Lean covers every window size and history of one window:
+
+| Theorem | Meaning |
+|---|---|
+| `conserved`, `memory_bounded` | Open, undelivered, held and owed bytes always add up to the window, so the application never holds more. |
+| `credited_once`, `never_revoked` | Every advertised byte is spent or still open, and the total only grows. |
+| `flush_settles`, `half_of_the_rest_is_open` | After a flush the peer may send at least half of what no reader holds. |
+| `no_zero_window_deadlock` | So the peer is never left without credit while a reader has room. |
+| `fixed_threshold_deadlocks` | Waiting for half the window instead can leave it with none. |
+| `stopped_readers_leave_room`, `runner_three_stopped` | Stopped readers whose stream windows leave part of the connection's cannot stop the rest. At Runner's limits, three leave 32,768 bytes open. |
+
+The model adds what one window cannot show: delayed credit, resets and cancels with bytes under way,
+a reused slot and the limit on handlers.
+
+| Bound | World | Distinct states |
+|---|---|---|
+| `window` | three streams, two at a time, the first never read | 91,993 |
+| `window-fault` | two streams, one at a time, one reset or cancel | 36,759 |
+| `window-split` | two stream windows that fill the connection's, as in a protocol that has no connection window | 23,589 |
+| `window-whole` | a stopped stream whose window is the connection's | 3,474 |
+
+`Conserved`, `StreamConserved`, `WithinWindows` and `WorkBounded` are safety. `Served` says every
+stream with a reader ends. It assumes the wire delivers both ways, those readers read, a handler
+returns once its stream is over, and due credit is written. `Served` must fail in `window-whole`: no
+credit rule helps once one stream may hold the whole connection window.
+
+Neither covers frame boundaries, padding thresholds, priorities, the output budget or the cost of a
+WINDOW_UPDATE.
 
 ## Multi-store snapshots
 
