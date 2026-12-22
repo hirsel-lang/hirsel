@@ -511,7 +511,9 @@ dropped without an ACK, so the sender can retransmit.
 `write` returns the count that fits stream credit and the remaining local budget,
 including rounding. `write_shared` admits a whole slice with `Ok(true)` or returns
 `Ok(false)` when its charge would exceed the budget. A short `write` or an `Ok(false)`
-requests one `Writable` for that stream, emitted when ACKs or peer credit leave room. QUIC-9 owns the charges.
+requests one `Writable` for that stream, emitted when ACKs or peer credit leave room.
+Waiting streams take turns at returned room, the one served the fewest bytes first, so a
+write may return less than the whole remaining budget. QUIC-9 owns the charges.
 
 `reset(e, c, s, code, reliable)` sends RESET_STREAM for zero reliable size. For a
 positive size it sends RESET_STREAM_AT (type `0x24`) only if the peer advertised
@@ -612,11 +614,11 @@ at each of these points. QUIC sends no CONNECTION_CLOSE for that failure.
 
 - A connection reserves its recovery and CID tables, receive page bytes and free-page
   index before it sends its first handshake flight. The pool has
-  `w + min(w, 2 × (max_gaps + 2))` pages of 1,024
-  bytes, where `w` is the connection receive window rounded up to pages. Receive
-  windows must fit QUIC varints and pool page numbers must fit the usable u32 range.
-  An unrepresentable window gives `ReceiveWindow`. The client reserves before starting
-  TLS. On insufficient backing it returns `Capacity` without sending an Initial.
+  `w + 2 × (max_gaps + 2)` pages of 1,024 bytes, where `w` is the connection receive
+  window rounded up to pages, and none when the window is zero. Receive windows must fit
+  QUIC varints and pool page numbers must fit the usable u32 range. An unrepresentable
+  window gives `ReceiveWindow`. The client reserves before starting TLS. On
+  insufficient backing it returns `Capacity` without sending an Initial.
   Reservation funds every page but touches none. A page is zeroed when it first holds
   received data, and freed pages are reused before untouched ones.
 - The server checks the Initial's protection, token and admission limits, then reserves
