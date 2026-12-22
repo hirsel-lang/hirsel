@@ -16,13 +16,6 @@ type Source {
     mounted: bool
 }
 
-type Unopened = StoreRefusal(store.Error) | Underfunded(Shortfall)
-
-type Shortfall {
-    requested: u64,
-    minimum: u64
-}
-
 fn open_source(d: Dir, c: Clock) -> Result[Source, store.Error] waits {
     let capture = match store.open_read_only(d, c, store.read_only_opening(d)?) {
         Ok(take captured) => take captured,
@@ -32,20 +25,6 @@ fn open_source(d: Dir, c: Clock) -> Result[Source, store.Error] waits {
         Error(e) => return Error(e),
     }
     source_of(take capture)
-}
-
-fn open_source_given(d: Dir, c: Clock, memory: u64) -> Result[Source, Unopened] waits {
-    let least = store.read_only_opening(d) ?=> |e| StoreRefusal(e)
-    if memory < least.share {
-        return Error(Underfunded(Shortfall(requested: memory, minimum: least.share)))
-    }
-    let capture = store.open_read_only(
-        d,
-        c,
-        store.writer_opening(Directory, memory, store.default_settings()),
-    )
-        ?=> |e| StoreRefusal(e)
-    Ok(source_of(take capture) ?=> |e| StoreRefusal(e))
 }
 
 fn source_of(take capture: store.ReadOnly) -> Result[Source, store.Error] {
@@ -88,7 +67,11 @@ fn say(out: Stdout, line: String) -> Result[(), Exit] waits {
 }
 
 fn directory_stats(d: Dir, c: Clock, values: bool) -> store.desk_frame.Reply waits {
-    let purpose: store.Purpose = if values {
+    directory_stats_given(d, c, StatsArgs(memory: None, values: values))
+}
+
+fn directory_stats_given(d: Dir, c: Clock, given: StatsArgs) -> store.desk_frame.Reply waits {
+    let purpose: store.Purpose = if given.values {
         Values
     } else {
         Describe
@@ -98,13 +81,17 @@ fn directory_stats(d: Dir, c: Clock, values: bool) -> store.desk_frame.Reply wai
             Ok(take selected) => take selected,
             Error(e) => return Refused(Store(store.refusal_text(e))),
         }
-        let budget = store.capture_need(prepared)
+        let least = store.capture_need(prepared).total
+        let ceiling = option.unwrap_or(given.memory, least)
+        if ceiling < least {
+            return Refused(Store("Memory(requested: \(ceiling), minimum: \(least))"))
+        }
         let identity: core.Cell[
             store.desk_frame.Identity,
         ] = cell.new(store.desk_frame.Identity(store_hi: 0, store_lo: 0, head: 0))
         let sizes: core.Cell[List[store.desk_frame.CollectionStats]] = cell.new(list.new())
         let lines: core.Cell[List[String]] = cell.new(list.new())
-        let result = bound bytes budget.total {
+        let result = bound bytes least {
             store.describe_capture(
                 take prepared,
                 scoped fn(fact: store.DescribeLine) -> Result[(), store.Error] {
@@ -412,6 +399,23 @@ fn stats(
         Ok(_) => refused(err, "Malformed"),
         Error(r) => refused(err, refusal_text(r)),
     }
+}
+
+// The Describe capture streams the pages it reads, so stats opens no source:
+// a read-only open holds every Resident row.
+fn directory_stats_verb(
+    d: Dir,
+    c: Clock,
+    given: StatsArgs,
+    out: scoped fn(String) -> Result[(), Exit] waits,
+    err: scoped fn(String) waits,
+) -> Result[(), Exit] waits {
+    let ask = scoped fn(
+        _: store.desk_frame.Request,
+    ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
+        Ok(directory_stats_given(d, c, given))
+    }
+    stats(ask, out, err)
 }
 
 type KeyForm = Unsigned(u8) | Signed(u8) | Truth | Text | Raw
@@ -830,11 +834,8 @@ type StatsArgs {
     values: bool
 }
 
-fn stats_args(verb: String, argv: Args) -> Result[StatsArgs, ()] {
+fn stats_args(argv: Args) -> Result[StatsArgs, ()] {
     let mut parsed = StatsArgs(memory: None, values: false)
-    if verb != "stats" {
-        return Ok(take parsed)
-    }
     let mut at = 1u64
     if args.get(argv, at) == Some("--memory") {
         let Some(value) = args.get(argv, at + 1) else {
@@ -910,46 +911,27 @@ pub fn main(
     if verb == "horizon-pins" {
         return horizon_pins_verb(d, c, out, err, argv)
     }
-    let stats_given = match stats_args(verb, argv) {
-        Ok(take parsed) => take parsed,
-        Error(_) => {
-            let _ = stderr.write(
-                err,
-                "usage: hirsel store stats SOURCE [--memory BYTES] [--values]\n",
-            )
-            return Error(Exit(status: 2u8))
-        },
-    }
-    let opened = match stats_given.memory {
-        Some(share) => open_source_given(d, c, share),
-        None => match open_source(d, c) {
-            Ok(take s) => Ok(take s),
-            Error(e) => Error(StoreRefusal(e)),
-        },
-    }
-    let source = match opened {
-        Ok(take s) => take s,
-        Error(StoreRefusal(e)) => {
-            let _ = stderr.write(err, "hirsel store: refused: \(store.refusal_text(e))\n")
-            return Error(Exit(status: 1u8))
-        },
-        Error(Underfunded(short)) => {
-            let _ = stderr.write(
-                err, "hirsel store: refused: Memory(requested: \(short.requested), minimum: \(short.minimum))\n",
-            )
-            return Error(Exit(status: 1u8))
-        },
-    }
-    let ask = scoped fn(
-        request: store.desk_frame.Request,
-    ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
-        exchange(d, c, source, request, stats_given.values)
-    }
     let print = scoped fn(line: String) -> Result[(), Exit] waits {
         say(out, line)
     }
     let complain = scoped fn(line: String) waits {
         let _ = stderr.write(err, line)
+    }
+    if verb == "stats" {
+        let Ok(given) = stats_args(argv) else {
+            complain("usage: hirsel store stats SOURCE [--memory BYTES] [--values]\n")
+            return Error(Exit(status: 2u8))
+        }
+        return directory_stats_verb(d, c, given, print, complain)
+    }
+    let source = match open_source(d, c) {
+        Ok(take s) => take s,
+        Error(e) => return refused(complain, store.refusal_text(e)),
+    }
+    let ask = scoped fn(
+        request: store.desk_frame.Request,
+    ) -> Result[store.desk_frame.Reply, store.desk_frame.Refusal] waits {
+        exchange(d, c, source, request, false)
     }
     if verb == "rows" {
         let Some(a) = rows_args(argv, 1) else {
@@ -962,9 +944,6 @@ pub fn main(
     }
     if verb == "inspect" {
         return inspect(ask, args.get(argv, 1u64) == Some("--schema"), print, complain)
-    }
-    if verb == "stats" {
-        return stats(ask, print, complain)
     }
     if verb == "diff" {
         let a = diff_args(argv, 1)?

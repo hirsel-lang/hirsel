@@ -6695,7 +6695,7 @@ Two kinds of command read a store for an operator. `inspect`, `stats`, `rows` an
 |---|---|---|
 | `hirsel store inspect SOURCE` | `store_desk`, the `Catalog` frame | prints `store <id> head <H>`, then one line per collection: its form, name, exact row count and, for indexes and aggregates, state and composite identity (§1.2) |
 | `hirsel store inspect SOURCE --schema` | `store_desk`, the `Catalog` frame | every retained value schema as generated declarations (`std.codec_source`), each module headed `// package.module` |
-| `hirsel store stats SOURCE [--memory BYTES] [--values]` | `store_desk`, the `Stats` frame (a Directory answers it from a prepared Describe capture, a `Values` capture with `--values`; its capture opens at `read_only_opening`'s least share, or at BYTES, refused `Memory(requested, minimum)` below that share) | the `inspect` lines with each collection's charged bytes, plus the journal prefix, the last complete scrub round (if any), the account at the cut, pins and pack rows; with `--values`, each table's out-of-line count and a note for a Tiered table where most values are out of line |
+| `hirsel store stats SOURCE [--memory BYTES] [--values]` | `store_desk`, the `Stats` frame (a Directory answers it from a prepared Describe capture, a `Values` capture with `--values`, streamed under that capture's `capture_need` with no source opened, so it holds no row and pays 32 bytes a page; BYTES is a ceiling on that need, refused `Memory(requested, minimum)` below it) | the `inspect` lines with each collection's charged bytes, plus the journal prefix, the last complete scrub round (if any), the account at the cut, pins and pack rows; with `--values`, each table's out-of-line count and a note for a Tiered table where most values are out of line |
 | `hirsel store rows SOURCE COLLECTION` | `store_desk`, `Page` frames | the collection's rows in key order, one `KEY VALUE` line each (§15.9) |
 | `hirsel store horizon SOURCE [--state DIR]` | `store_desk` (Directory / `--state DIR`), `bucket_tool` (`@PROFILE.json` Bucket Place) | lists every holder that retains bytes for `SOURCE` and the earliest instant at which all of them have let go ("Erasure horizon" below); read-only, zero LISTs, never deletes |
 | `hirsel store verify DIR` | `store_tool`, a prepared Check on a copy | checks the listed packs, the checkpoint graph and the selected journal; prints each fault and the Check totals below |
@@ -6894,9 +6894,11 @@ A session answers every frame at one Snapshot. `Page` and `ChangesPage` are `cha
 
 **Directory source.** `libexec/hirsel/store_desk` holds the store directory as fd 8 under a
 `ReadOnlyDir` grant. It opens a `ReadOnly` with `open_read_only` (§11.19) at
-`read_only_opening`'s least share, or at the share `stats --memory BYTES` names, beside a live writer
+`read_only_opening`'s least share, beside a live writer
 or with none, and answers at that capture's Snapshot; a Tiered Directory reads Cold pages under
-the Reader's `pin_bytes`. `Stats` is the prepared Describe capture (§15.6). `rows`, `inspect`
+the Reader's `pin_bytes`. `Stats` is the prepared Describe capture (§15.6), and the `stats` verb
+opens no `ReadOnly`: a capture that holds every Resident row would make its memory grow with the
+store (`desk_stats_holds_no_resident_rows`). `rows`, `inspect`
 and `stats` run in the same helper and send each request through the same encoded bytes
 (`store.desk_local`), so there is one read path. The helper writes nothing: the fd refuses a
 write, and every verb leaves the directory's files, sizes and modification times unchanged
