@@ -1,0 +1,966 @@
+// CoreIR body fact checks: call argument separation (15B-F4),
+// variant case selection (15B-F5), sequence index bounds (15B-F1),
+// and owning sequence element holes (15B-F2).
+
+fn call_arg_is_mut(sig: TableRow, dest: u64, skip: u64, ai: u64, arg: Reference) -> bool {
+    if ai < dest { return arg.kind == AddressRef }
+    let p = view sig.params[ai - dest + skip]
+    (p.mode == 1 || p.mode == 3) && p.loan == 0
+}
+
+fn ref_label(r: Reference) -> String {
+    if r.kind == AddressRef { "a\(r.id)" } else { "v\(r.id)" }
+}
+
+fn check_call_aliasing(raw: Bytes, m: Module, b: LocalBody, w: WordPaths, f: u64) -> Result[(), AdmissionError] {
+    for bi in 0u64 .. list.len(b.blocks) {
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            if inst.opcode != 17 { continue }
+            let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+            let callee = raw[c.row.start]
+            let sig = call_sig(m, c)
+            let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+            let skip = if callee == 4 { 1u64 } else { 0u64 }
+            let args = list.slice(c.row.refs, c.args, c.results.start)
+            let is_zero_bytes = callee == 2 && raw[c.row.start + 1] == 59
+            for ai in 0u64 .. list.len(args) {
+                if !call_arg_is_mut(sig, dest, skip, ai, args[ai]) { continue }
+                let mine = view w.names[local_id(b, args[ai])]
+                if list.is_empty(mine) { continue }
+                for aj in 0u64 .. list.len(args) {
+                    if ai == aj { continue }
+                    if is_zero_bytes && ((ai == 0 && aj == 1) || (ai == 1 && aj == 0)) { continue }
+                    let other = view w.names[local_id(b, args[aj])]
+                    for p in mine {
+                        for q in other {
+                            if overlaps(w, p, q) {
+                                return Error(invalid_block(f, bi, "\(ref_label(args[ai])): a mut place overlaps argument \(aj)"))
+                            }
+                        }
+                    }
+                }
+                if callee == 4 {
+                    let closure_ref = view c.row.refs[0]
+                    let cl = view w.names[local_id(b, closure_ref)]
+                    for p in mine {
+                        for q in cl {
+                            if overlaps(w, p, q) {
+                                return Error(invalid_block(f, bi, "\(ref_label(args[ai])): a mut place overlaps closure callee a\(closure_ref.id)"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// --- Variant case selection (15B-F5) ---
+
+type CaseCheck {
+    addr: u64,
+    slot: Option[u64],
+    case_id: u32,
+}
+
+type CaseCond: key = NoCaseCond | CaseEq(u64, u64, u32, bool) | CaseNot(u32) | CaseAnd(u32, u32) | CaseOr(u32, u32)
+
+fn add_tracked_place(mut list_out: List[u64], mut counts: List[u64], id: u64, count: u64) -> u64 {
+    for k in 0u64 .. list.len(list_out) {
+        if list_out[k] == id { return k }
+    }
+    let k = list.len(list_out)
+    list.push(mut list_out, id)
+    list.push(mut counts, count)
+    k
+}
+
+fn find_tracked_place(tracked: List[u64], id: u64) -> Option[u64] {
+    for k in 0u64 .. list.len(tracked) {
+        if tracked[k] == id { return Some(k) }
+    }
+    None
+}
+
+fn apply_case_cond(conds: List[CaseCond], case_counts: List[u64], v: u32, truth: bool, depth: u64,
+                   tag_valid: Bytes, mut known: List[u32]) {
+    if depth == 0 { return }
+    match conds[int.widen(v)] {
+        NoCaseCond => {},
+        CaseEq(ri, slot, cid, is_eq) => {
+            if tag_valid[ri] == 0 { return }
+            let holds_eq = if truth { is_eq } else { !is_eq }
+            if holds_eq {
+                known[slot] = cid
+            } else if case_counts[slot] == 2 && cid <= 1 {
+                known[slot] = 1u32 - cid
+            }
+        },
+        CaseNot(a) => apply_case_cond(conds, case_counts, a, !truth, depth - 1, tag_valid, mut known),
+        CaseAnd(a, z) => {
+            if truth {
+                apply_case_cond(conds, case_counts, a, true, depth - 1, tag_valid, mut known)
+                apply_case_cond(conds, case_counts, z, true, depth - 1, tag_valid, mut known)
+            }
+        },
+        CaseOr(a, z) => {
+            if !truth {
+                apply_case_cond(conds, case_counts, a, false, depth - 1, tag_valid, mut known)
+                apply_case_cond(conds, case_counts, z, false, depth - 1, tag_valid, mut known)
+            }
+        },
+    }
+}
+
+fn invalidate_case_place(w: WordPaths, tracked: List[u64], read_slot: List[u64], target_words: List[u64],
+                         mut known: List[u32], mut tag_valid: Bytes) {
+    for tw in target_words {
+        for k in 0u64 .. list.len(tracked) {
+            if overlaps(w, tw, tracked[k]) {
+                known[k] = 0xffffffffu32
+                for ri in 0u64 .. list.len(read_slot) {
+                    if read_slot[ri] == k { tag_valid[ri] = 0 }
+                }
+            }
+        }
+    }
+}
+
+fn check_variant_cases(raw: Bytes, m: Module, b: LocalBody, mut w: WordPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut tracked: List[u64] = list.new()
+    let mut case_counts: List[u64] = list.new()
+    let mut checks: List[CaseCheck] = list.new()
+    let n_vals = list.len(b.values)
+    for ai in 0u64 .. list.len(b.addresses) {
+        let a = view b.addresses[ai]
+        let base = view a.refs[0]
+        let mut ty = projected_row(raw, m, b, base)?
+        let mut places: List[u64] = list.new()
+        if base.kind == SlotRef {
+            let root = intern_word(mut w, int.widen(base.id), 255, 0, 0, mut d)?
+            list.push(mut places, root)
+        } else {
+            let src = local_id(b, base)
+            for p in w.names[src] { list.push(mut places, p) }
+        }
+        let mut at = base.end
+        let count = number(raw, mut at)?
+        for _ in 0u64 .. count {
+            let t = byte(raw, mut at)?
+            let x: u32 = if t == 0 { 0u32 } else if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
+            let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
+            if t == 2 {
+                let mut only_case = false
+                let mut n_cases = 0u64
+                if let Some(id) = ty {
+                    n_cases = list.len(m.tables.shapes[int.widen(id)].cases)
+                    only_case = x == 0 && n_cases == 1
+                }
+                if !only_case {
+                    if list.len(places) == 1 {
+                        let k = add_tracked_place(mut tracked, mut case_counts, places[0], n_cases)
+                        list.push(mut checks, CaseCheck(addr: ai, slot: Some(k), case_id: x))
+                    } else {
+                        list.push(mut checks, CaseCheck(addr: ai, slot: None, case_id: x))
+                    }
+                }
+            }
+            let mut next_places: List[u64] = list.new()
+            for p in places {
+                let np = intern_word(mut w, p, t, x, y, mut d)?
+                list.push(mut next_places, np)
+            }
+            places = take next_places
+            if t == 0 {
+                ty = None
+            } else if t == 1 || t == 2 {
+                if let Some(id) = ty {
+                    let row = view m.tables.shapes[int.widen(id)]
+                    let c: u64 = if t == 1 { 0u64 } else { int.widen(x) }
+                    let field: u64 = if t == 1 { int.widen(x) } else { int.widen(y) }
+                    if row.is_variant == (t == 2) && c < list.len(row.cases) && field < row.cases[c].end - row.cases[c].start {
+                        let start = row.field_ranges[row.cases[c].start + field].start
+                        let mut cur = start
+                        if raw[cur] == 11 || raw[cur] == 30 { cur += 1 }
+                        ty = inline_row(raw, cur)?
+                    } else {
+                        ty = None
+                    }
+                }
+            } else {
+                ty = None
+            }
+        }
+    }
+    if list.is_empty(checks) { return Ok(()) }
+    let k_len = list.len(tracked)
+    let mut consts = absent_ids(n_vals)
+    let mut read_of: List[Option[u64]] = absent_ids(n_vals)
+    let mut read_slot: List[u64] = list.new()
+    let mut conds: List[CaseCond] = list.with_capacity(n_vals)
+    for _ in 0u64 .. n_vals { list.push(mut conds, NoCaseCond) }
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode == 0 {
+            consts[int.widen(r[0].id)] = Some(const_bits(raw, inst))
+        } else if inst.opcode == 24 {
+            let a_words = view w.names[n_vals + int.widen(r[1].id)]
+            if list.len(a_words) == 1 {
+                if let Some(slot) = find_tracked_place(tracked, a_words[0]) {
+                    let ri = list.len(read_slot)
+                    list.push(mut read_slot, slot)
+                    read_of[int.widen(r[0].id)] = Some(ri)
+                }
+            }
+        }
+    }
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        let t = inst.opcode
+        if t == 4 && raw[r[0].end] == 1 {
+            conds[int.widen(r[0].id)] = CaseNot(r[1].id)
+        } else if t == 5 && value_type(b, r[0].id) == Word(0) {
+            let op = raw[r[0].end]
+            if op == 7 { conds[int.widen(r[0].id)] = CaseAnd(r[1].id, r[2].id) }
+            if op == 8 { conds[int.widen(r[0].id)] = CaseOr(r[1].id, r[2].id) }
+        } else if t == 6 {
+            let op = raw[r[0].end]
+            if op != 0 && op != 1 { continue }
+            let lhs: u64 = int.widen(r[1].id)
+            let rhs: u64 = int.widen(r[2].id)
+            if let Some(ri) = read_of[lhs] {
+                if let Some(c) = consts[rhs] {
+                    conds[int.widen(r[0].id)] = CaseEq(ri, read_slot[ri], int.truncate(c), op == 0)
+                }
+            } else if let Some(ri) = read_of[rhs] {
+                if let Some(c) = consts[lhs] {
+                    conds[int.widen(r[0].id)] = CaseEq(ri, read_slot[ri], int.truncate(c), op == 0)
+                }
+            }
+        }
+    }
+    let r_len = list.len(read_slot)
+    let n_blocks = list.len(b.blocks)
+    let mut in_known: List[List[u32]] = list.with_capacity(n_blocks)
+    let mut in_valid: List[Bytes] = list.with_capacity(n_blocks)
+    for _ in 0u64 .. n_blocks {
+        list.push(mut in_known, list.new())
+        list.push(mut in_valid, b"")
+    }
+    let mut init_known: List[u32] = list.with_capacity(k_len)
+    list.fill(mut init_known, k_len, 0xffffffffu32)
+    in_known[0] = take init_known
+    in_valid[0] = filled(r_len, 0)
+    let mut visited = filled(n_blocks, 0)
+    let mut queued = filled(n_blocks, 0)
+    visited[0] = 1
+    queued[0] = 1
+    let mut pending: List[u64] = list.with_capacity(n_blocks)
+    list.push(mut pending, 0u64)
+    while let Some(bi) = list.pop(mut pending) {
+        queued[bi] = 0
+        let mut known = clone(in_known[bi])
+        let mut valid = clone(in_valid[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let t = inst.opcode
+            let r = view inst.operands.refs
+            if let Some(target) = fail_target(b, inst) {
+                case_send(target, known, valid, mut in_known, mut in_valid, mut visited, mut queued, mut pending)
+            }
+            if t == 24 {
+                if let Some(ri) = read_of[int.widen(r[0].id)] { valid[ri] = 1 }
+            } else if t == 25 {
+                let mut cur = r[0].end
+                let cid = index(raw, mut cur)?
+                let a_words = view w.names[n_vals + int.widen(r[0].id)]
+                invalidate_case_place(w, tracked, read_slot, a_words, mut known, mut valid)
+                if list.len(a_words) == 1 {
+                    if let Some(slot) = find_tracked_place(tracked, a_words[0]) { known[slot] = cid }
+                }
+            } else if t == 13 || t == 22 || t == 44 || t == 31 || t == 42 || t == 54 || t == 55 || t == 56 || t == 57 || t == 58 || t == 59 {
+                invalidate_case_place(w, tracked, read_slot, w.names[n_vals + int.widen(r[0].id)], mut known, mut valid)
+            } else if t == 14 || t == 15 {
+                let slot_root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
+                invalidate_case_place(w, tracked, read_slot, [slot_root], mut known, mut valid)
+            } else if t == 17 {
+                let c = view b.calls[int.widen(r[0].id)]
+                let sig = call_sig(m, c)
+                let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+                let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+                let args = list.slice(c.row.refs, c.args, c.results.start)
+                for ai in 0u64 .. list.len(args) {
+                    if call_arg_is_mut(sig, dest, skip, ai, args[ai]) {
+                        invalidate_case_place(w, tracked, read_slot, w.names[local_id(b, args[ai])], mut known, mut valid)
+                    }
+                }
+            }
+        }
+        let term = view block.term
+        let refs = view term.row.refs
+        if term.opcode == 1 {
+            let mut yes = clone(known)
+            apply_case_cond(conds, case_counts, refs[0].id, true, 8, valid, mut yes)
+            case_send(successor(b, refs[1]), yes, valid, mut in_known, mut in_valid, mut visited, mut queued, mut pending)
+            let mut no = clone(known)
+            apply_case_cond(conds, case_counts, refs[0].id, false, 8, valid, mut no)
+            case_send(successor(b, refs[2]), no, valid, mut in_known, mut in_valid, mut visited, mut queued, mut pending)
+        } else if term.opcode == 2 {
+            let scrut = read_of[int.widen(refs[0].id)]
+            let n_arms = list.len(term.arms)
+            for k in 0u64 .. n_arms {
+                let mut arm = clone(known)
+                if let Some(ri) = scrut {
+                    if valid[ri] != 0 { arm[read_slot[ri]] = int.truncate(term.arms[k]) }
+                }
+                case_send(successor(b, refs[1 + k]), arm, valid, mut in_known, mut in_valid, mut visited, mut queued, mut pending)
+            }
+            let mut def = clone(known)
+            if let Some(ri) = scrut {
+                let slot = read_slot[ri]
+                if valid[ri] != 0 && case_counts[slot] > 0 && n_arms + 1 == case_counts[slot] {
+                    let mut missing_sum = 0u64
+                    let mut missing_count = 0u64
+                    for cid in 0u64 .. case_counts[slot] {
+                        let mut covered = false
+                        for av in term.arms { if av == cid { covered = true; break } }
+                        if !covered { missing_sum = cid; missing_count += 1 }
+                    }
+                    if missing_count == 1 { def[slot] = int.truncate(missing_sum) }
+                }
+            }
+            case_send(successor(b, refs[1 + n_arms]), def, valid, mut in_known, mut in_valid, mut visited, mut queued, mut pending)
+        } else {
+            for r in refs {
+                if r.kind == EdgeRef || r.kind == BlockRef {
+                    case_send(successor(b, r), known, valid, mut in_known, mut in_valid, mut visited, mut queued, mut pending)
+                }
+            }
+        }
+    }
+    // Verify all CaseField address instructions in reachable blocks.
+    for bi in 0u64 .. n_blocks {
+        if visited[bi] == 0 { continue }
+        let mut known = clone(in_known[bi])
+        let mut valid = clone(in_valid[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let t = inst.opcode
+            let r = view inst.operands.refs
+            if t == 11 {
+                let ai: u64 = int.widen(r[0].id)
+                for chk in checks {
+                    if chk.addr != ai { continue }
+                    let ok = match chk.slot {
+                        Some(slot) => known[slot] == chk.case_id,
+                        None => false,
+                    }
+                    if !ok {
+                        return Error(invalid_block(f, bi, "a\(ai): case_field \(chk.case_id) where the case is not known"))
+                    }
+                }
+            } else if t == 24 {
+                if let Some(ri) = read_of[int.widen(r[0].id)] { valid[ri] = 1 }
+            } else if t == 25 {
+                let mut cur = r[0].end
+                let cid = index(raw, mut cur)?
+                let a_words = view w.names[n_vals + int.widen(r[0].id)]
+                invalidate_case_place(w, tracked, read_slot, a_words, mut known, mut valid)
+                if list.len(a_words) == 1 {
+                    if let Some(slot) = find_tracked_place(tracked, a_words[0]) { known[slot] = cid }
+                }
+            } else if t == 13 || t == 22 || t == 44 || t == 31 || t == 42 || t == 54 || t == 55 || t == 56 || t == 57 || t == 58 || t == 59 {
+                invalidate_case_place(w, tracked, read_slot, w.names[n_vals + int.widen(r[0].id)], mut known, mut valid)
+            } else if t == 14 || t == 15 {
+                let slot_root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
+                invalidate_case_place(w, tracked, read_slot, [slot_root], mut known, mut valid)
+            } else if t == 17 {
+                let c = view b.calls[int.widen(r[0].id)]
+                let sig = call_sig(m, c)
+                let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+                let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+                let args = list.slice(c.row.refs, c.args, c.results.start)
+                for ai in 0u64 .. list.len(args) {
+                    if call_arg_is_mut(sig, dest, skip, ai, args[ai]) {
+                        invalidate_case_place(w, tracked, read_slot, w.names[local_id(b, args[ai])], mut known, mut valid)
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn case_send(target: u64, known: List[u32], valid: Bytes, mut in_known: List[List[u32]], mut in_valid: List[Bytes],
+             mut visited: Bytes, mut queued: Bytes, mut pending: List[u64]) {
+    if visited[target] == 0 {
+        visited[target] = 1
+        in_known[target] = clone(known)
+        in_valid[target] = clone(valid)
+        queued[target] = 1
+        list.push(mut pending, target)
+        return
+    }
+    let mut changed = false
+    for k in 0u64 .. list.len(known) {
+        if in_known[target][k] != 0xffffffffu32 && in_known[target][k] != known[k] {
+            in_known[target][k] = 0xffffffffu32
+            changed = true
+        }
+    }
+    for ri in 0u64 .. list.len(valid) {
+        let nv = in_valid[target][ri] & valid[ri]
+        if nv != in_valid[target][ri] {
+            in_valid[target][ri] = nv
+            changed = true
+        }
+    }
+    if changed && queued[target] == 0 {
+        queued[target] = 1
+        list.push(mut pending, target)
+    }
+}
+
+// --- Sequence index bounds (15B-F1) and ElementHole (15B-F2) ---
+
+type SeqAccess {
+    addr: u64,
+    carrier: Option[u64],
+    idx: u32,
+    owning_elem: bool,
+    owning_carrier: bool,
+}
+
+type SeqWordRef {
+    carrier: u64,
+    word: u8,
+}
+
+fn span_is_owning(raw: Bytes, m: Module, recipes: Bytes, span: Span, mut d: Debit) -> Result[bool, AdmissionError] {
+    let mut at = span.start
+    while raw[at] == 7 { at += 1 }
+    let t = raw[at]
+    if t == 1 {
+        at += 1
+        let ty: u64 = int.widen(index(raw, mut at)?)
+        let held = d.decoded
+        let owns = recipes[ty] == 3 || row_buffer(raw, m, ty, mut d)?
+        d.decoded = held
+        return Ok(owns)
+    }
+    if t == 12 { return Ok(raw[at + 1] != 4) }
+    Ok(match t { 2 | 3 | 4 | 5 | 9 | 13 | 20 | 21 | 22 | 26 | 29 => true, _ => false })
+}
+
+fn direct_lt(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]],
+             bi: u64, site: u64, lhs: u32, rhs: u32) -> bool {
+    if let Some(a) = constants[int.widen(lhs)] {
+        if let Some(z) = constants[int.widen(rhs)] {
+            if a < z { return true }
+        }
+    }
+    if list.is_empty(g.states) || list.is_empty(g.states[bi]) { return false }
+    for k in 0u64 .. list.len(g.tests) {
+        let state = g.states[bi][k]
+        let i = g.tests[k]
+        let inst = view b.instructions[i]
+        if inst.opcode == 8 { continue }
+        let r = view inst.operands.refs
+        let op = raw[r[0].end]
+        if inst.opcode == 5 {
+            if !completed(b, g, bi, site, k) { continue }
+            let result = r[0].id
+            let left = r[1].id
+            let right = r[2].id
+            if op == 4 && lhs == result && right == rhs { return true }
+            if op == 1 && lhs == result && left == rhs {
+                if let Some(c) = constants[int.widen(right)] {
+                    if c > 0 { return true }
+                }
+            }
+            if op == 0 && result == rhs {
+                if left == lhs {
+                    if let Some(c) = constants[int.widen(right)] {
+                        if c > 0 { return true }
+                    }
+                }
+                if right == lhs {
+                    if let Some(c) = constants[int.widen(left)] {
+                        if c > 0 { return true }
+                    }
+                }
+            }
+            continue
+        }
+        if state != 1 && state != 2 { continue }
+        let test = if state == 1 { op } else {
+            match op { 0 => 1u8, 1 => 0u8, 2 => 5u8, 3 => 4u8, 4 => 3u8, _ => 2u8 }
+        }
+        if test == 2 && r[1].id == lhs && r[2].id == rhs { return true }
+        if test == 4 && r[2].id == lhs && r[1].id == rhs { return true }
+        if test == 1 && constants[int.widen(lhs)] == Some(0u64) {
+            if (r[1].id == rhs && constants[int.widen(r[2].id)] == Some(0u64))
+                || (r[2].id == rhs && constants[int.widen(r[1].id)] == Some(0u64)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn guarded_lt(raw: Bytes, b: LocalBody, g: BoundGuards, constants: List[Option[u64]],
+              bi: u64, site: u64, lhs: u32, rhs: u32) -> bool {
+    if direct_lt(raw, b, g, constants, bi, site, lhs, rhs) { return true }
+    if list.is_empty(g.states) || list.is_empty(g.states[bi]) { return false }
+    for k in 0u64 .. list.len(g.tests) {
+        let i = g.tests[k]
+        let inst = view b.instructions[i]
+        if inst.opcode != 6 && inst.opcode != 5 { continue }
+        let r = view inst.operands.refs
+        let cands = if inst.opcode == 6 { [r[1].id, r[2].id] } else { [r[0].id, r[1].id] }
+        for mid in cands {
+            if mid == lhs || mid == rhs { continue }
+            if direct_lt(raw, b, g, constants, bi, site, lhs, mid)
+                && guarded_le(raw, b, g, constants, bi, site, mid, Some(rhs), constants[int.widen(rhs)]) {
+                return true
+            }
+            if guarded_le(raw, b, g, constants, bi, site, lhs, Some(mid), constants[int.widen(mid)])
+                && direct_lt(raw, b, g, constants, bi, site, mid, rhs) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+type ElemPlace: key {
+    carrier: u64,
+    idx: u32,
+}
+
+fn check_seq_and_holes(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: List[Option[SizeAlign]],
+                       recipes: Bytes, mut w: WordPaths, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let n_addrs = list.len(b.addresses)
+    let n_vals = list.len(b.values)
+    let mut seq_accesses: List[SeqAccess] = list.new()
+    let mut word_refs: List[Option[SeqWordRef]] = list.with_capacity(n_addrs)
+    let mut elem_of: List[Option[ElemPlace]] = list.with_capacity(n_addrs)
+    for _ in 0u64 .. n_addrs {
+        list.push(mut word_refs, None)
+        list.push(mut elem_of, None)
+    }
+    for ai in 0u64 .. n_addrs {
+        let a = view b.addresses[ai]
+        let base = view a.refs[0]
+        let mut ty = projected_row(raw, m, b, base)?
+        let mut places: List[u64] = list.new()
+        if base.kind == SlotRef {
+            let root = intern_word(mut w, int.widen(base.id), 255, 0, 0, mut d)?
+            list.push(mut places, root)
+        } else {
+            let src = local_id(b, base)
+            for pl in w.names[src] { list.push(mut places, pl) }
+        }
+        let mut seq_elem: Option[Span] = None
+        let mut seq_access_mode = p.addresses[ai].storage
+        let mut in_seq_deref = false
+        let mut seq_carrier: Option[u64] = None
+        if base.kind == AddressRef {
+            if let Some(ep) = elem_of[int.widen(base.id)] {
+                elem_of[ai] = Some(ep)
+            }
+            if let Some((take sp, mode)) = sequence_spec(raw, m, b.addresses[int.widen(base.id)])? {
+                seq_elem = Some(take sp)
+                seq_access_mode = mode
+            }
+        }
+        let mut at = base.end
+        let count = number(raw, mut at)?
+        for j in 0u64 .. count {
+            let t = byte(raw, mut at)?
+            let x: u32 = if t == 0 { 0u32 } else if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
+            let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
+            if t == 6 && (x == 1 || x == 2) && j + 1 == count && list.len(places) == 1 {
+                word_refs[ai] = Some(SeqWordRef(carrier: places[0], word: int.truncate(x)))
+            }
+            if t == 0 {
+                if option.is_some(seq_elem) {
+                    in_seq_deref = true
+                    seq_carrier = if list.len(places) == 1 { Some(places[0]) } else { None }
+                } else {
+                    in_seq_deref = false
+                    seq_carrier = None
+                }
+                ty = None
+            } else if t == 3 && in_seq_deref {
+                let mut owns_elem = false
+                if let Some(sp) = seq_elem {
+                    owns_elem = span_is_owning(raw, m, recipes, sp, mut d)?
+                }
+                let owns_carrier = seq_access_mode == OwningStorage
+                list.push(mut seq_accesses, SeqAccess(addr: ai, carrier: seq_carrier, idx: x, owning_elem: owns_elem, owning_carrier: owns_carrier))
+                if owns_elem {
+                    if let Some(cid) = seq_carrier {
+                        elem_of[ai] = Some(ElemPlace(carrier: cid, idx: x))
+                    }
+                }
+                in_seq_deref = false
+                seq_elem = None
+                ty = None
+            } else if t == 1 || t == 2 {
+                in_seq_deref = false
+                seq_elem = None
+                if let Some(id) = ty {
+                    let row = view m.tables.shapes[int.widen(id)]
+                    let c: u64 = if t == 1 { 0u64 } else { int.widen(x) }
+                    let field: u64 = if t == 1 { int.widen(x) } else { int.widen(y) }
+                    if row.is_variant == (t == 2) && c < list.len(row.cases) && field < row.cases[c].end - row.cases[c].start {
+                        let range = view row.field_ranges[row.cases[c].start + field]
+                        let mut cur = range.start
+                        if raw[cur] == 11 { seq_access_mode = ViewStorage; cur += 1 }
+                        else if raw[cur] == 30 {
+                            if seq_access_mode == OwningStorage { seq_access_mode = RegionStorage }
+                            cur += 1
+                        }
+                        if raw[cur] == 3 {
+                            seq_elem = Some(Span(start: cur + 1, end: range.end))
+                            ty = None
+                        } else {
+                            ty = inline_row(raw, cur)?
+                        }
+                    } else {
+                        ty = None
+                    }
+                }
+            } else {
+                in_seq_deref = false
+                seq_elem = None
+                ty = None
+            }
+            let mut next_places: List[u64] = list.new()
+            for pl in places {
+                let np = intern_word(mut w, pl, t, x, y, mut d)?
+                list.push(mut next_places, np)
+            }
+            places = take next_places
+        }
+    }
+    if list.is_empty(seq_accesses) { return Ok(()) }
+
+    // 1. Sequence index bounds (15B-F1)
+    let mut carriers: List[u64] = list.new()
+    for acc in seq_accesses {
+        if let Some(c) = acc.carrier {
+            let mut found = false
+            for old in carriers { if old == c { found = true; break } }
+            if !found { list.push(mut carriers, c) }
+        }
+    }
+    let mut fact_carrier: List[u64] = list.new()
+    let mut fact_word: Bytes = b""
+    let mut fact_val: List[u32] = list.new()
+    let mut inst_fact: List[Option[u64]] = absent_ids(list.len(b.instructions))
+    for i in 0u64 .. list.len(b.instructions) {
+        let inst = view b.instructions[i]
+        let r = view inst.operands.refs
+        if inst.opcode == 12 {
+            let ai: u64 = int.widen(r[1].id)
+            if let Some(wr) = word_refs[ai] {
+                if let Some(ci) = find_tracked_place(carriers, wr.carrier) {
+                    let fi = list.len(fact_carrier)
+                    list.push(mut fact_carrier, ci)
+                    list.push(mut fact_word, wr.word)
+                    list.push(mut fact_val, r[0].id)
+                    inst_fact[i] = Some(fi)
+                }
+            }
+        } else if inst.opcode == 13 {
+            let ai: u64 = int.widen(r[0].id)
+            if let Some(wr) = word_refs[ai] {
+                if let Some(ci) = find_tracked_place(carriers, wr.carrier) {
+                    let fi = list.len(fact_carrier)
+                    list.push(mut fact_carrier, ci)
+                    list.push(mut fact_word, wr.word)
+                    list.push(mut fact_val, r[1].id)
+                    inst_fact[i] = Some(fi)
+                }
+            }
+        }
+    }
+    let n_facts = list.len(fact_carrier)
+    let n_blocks = list.len(b.blocks)
+    let mut in_facts: List[Bytes] = list.with_capacity(n_blocks)
+    for _ in 0u64 .. n_blocks { list.push(mut in_facts, b"") }
+    in_facts[0] = filled(n_facts, 0)
+    let mut visited = filled(n_blocks, 0)
+    let mut queued = filled(n_blocks, 0)
+    visited[0] = 1
+    queued[0] = 1
+    let mut pending: List[u64] = list.with_capacity(n_blocks)
+    list.push(mut pending, 0u64)
+    while let Some(bi) = list.pop(mut pending) {
+        queued[bi] = 0
+        let mut live = clone(in_facts[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let t = inst.opcode
+            let r = view inst.operands.refs
+            if let Some(target) = fail_target(b, inst) {
+                fact_send(target, live, mut in_facts, mut visited, mut queued, mut pending)
+            }
+            if t == 12 {
+                if let Some(fi) = inst_fact[i] { live[fi] = 1 }
+            } else if t == 13 {
+                let ai: u64 = int.widen(r[0].id)
+                if let Some(wr) = word_refs[ai] {
+                    kill_carrier_facts(w, carriers, fact_carrier, fact_word, [wr.carrier], wr.word, mut live)
+                    if let Some(fi) = inst_fact[i] { live[fi] = 1 }
+                } else {
+                    kill_carrier_facts(w, carriers, fact_carrier, fact_word, w.names[n_vals + ai], 0, mut live)
+                }
+            } else if t == 22 || t == 44 || t == 31 || t == 55 || t == 56 || t == 57 || t == 58 || t == 59 {
+                kill_carrier_facts(w, carriers, fact_carrier, fact_word, w.names[n_vals + int.widen(r[0].id)], 0, mut live)
+            } else if t == 14 || t == 15 {
+                let slot_root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
+                kill_carrier_facts(w, carriers, fact_carrier, fact_word, [slot_root], 0, mut live)
+            } else if t == 17 {
+                let c = view b.calls[int.widen(r[0].id)]
+                let sig = call_sig(m, c)
+                let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+                let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+                let args = list.slice(c.row.refs, c.args, c.results.start)
+                for ai in 0u64 .. list.len(args) {
+                    if call_arg_is_mut(sig, dest, skip, ai, args[ai]) {
+                        kill_carrier_facts(w, carriers, fact_carrier, fact_word, w.names[local_id(b, args[ai])], 0, mut live)
+                    }
+                }
+            }
+        }
+        for r in block.term.row.refs {
+            if r.kind == EdgeRef || r.kind == BlockRef {
+                fact_send(successor(b, r), live, mut in_facts, mut visited, mut queued, mut pending)
+            }
+        }
+    }
+    let mut constants = absent_ids(n_vals)
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode == 0 { constants[int.widen(r[0].id)] = Some(const_bits(raw, inst)) }
+        if inst.opcode == 39 && raw[r[0].end] == 3 {
+            constants[int.widen(r[0].id)] = layout_value(raw, m, layouts, inst)?
+        }
+    }
+    let guards = bound_guards(raw, b, mut d)?
+    for bi in 0u64 .. n_blocks {
+        if visited[bi] == 0 { continue }
+        let mut live = clone(in_facts[bi])
+        let block = view b.blocks[bi]
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let t = inst.opcode
+            let r = view inst.operands.refs
+            if t == 11 {
+                let ai: u64 = int.widen(r[0].id)
+                for acc in seq_accesses {
+                    if acc.addr != ai { continue }
+                    let mut ok = false
+                    if let Some(cid) = acc.carrier {
+                        if let Some(ci) = find_tracked_place(carriers, cid) {
+                            for fi in 0u64 .. n_facts {
+                                if live[fi] == 0 || fact_carrier[fi] != ci { continue }
+                                if fact_word[fi] == 2 && !acc.owning_carrier { continue }
+                                if guarded_lt(raw, b, guards, constants, bi, i, acc.idx, fact_val[fi]) {
+                                    ok = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if !ok {
+                        return Error(invalid_block(f, bi, "a\(ai): storage index v\(acc.idx) not proven below carrier length or capacity"))
+                    }
+                }
+            } else if t == 12 {
+                if let Some(fi) = inst_fact[i] { live[fi] = 1 }
+            } else if t == 13 {
+                let ai: u64 = int.widen(r[0].id)
+                if let Some(wr) = word_refs[ai] {
+                    kill_carrier_facts(w, carriers, fact_carrier, fact_word, [wr.carrier], wr.word, mut live)
+                    if let Some(fi) = inst_fact[i] { live[fi] = 1 }
+                } else {
+                    kill_carrier_facts(w, carriers, fact_carrier, fact_word, w.names[n_vals + ai], 0, mut live)
+                }
+            } else if t == 22 || t == 44 || t == 31 || t == 55 || t == 56 || t == 57 || t == 58 || t == 59 {
+                kill_carrier_facts(w, carriers, fact_carrier, fact_word, w.names[n_vals + int.widen(r[0].id)], 0, mut live)
+            } else if t == 14 || t == 15 {
+                let slot_root = intern_word(mut w, int.widen(r[0].id), 255, 0, 0, mut d)?
+                kill_carrier_facts(w, carriers, fact_carrier, fact_word, [slot_root], 0, mut live)
+            } else if t == 17 {
+                let c = view b.calls[int.widen(r[0].id)]
+                let sig = call_sig(m, c)
+                let dest = if option.is_some(sig.dest) { 1u64 } else { 0u64 }
+                let skip = if raw[c.row.start] == 4 { 1u64 } else { 0u64 }
+                let args = list.slice(c.row.refs, c.args, c.results.start)
+                for ai in 0u64 .. list.len(args) {
+                    if call_arg_is_mut(sig, dest, skip, ai, args[ai]) {
+                        kill_carrier_facts(w, carriers, fact_carrier, fact_word, w.names[local_id(b, args[ai])], 0, mut live)
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Owning sequence element holes (15B-F2)
+    let mut any_elem = false
+    for ep in elem_of { if option.is_some(ep) { any_elem = true; break } }
+    if !any_elem { return Ok(()) }
+    for bi in 0u64 .. n_blocks {
+        let block = view b.blocks[bi]
+        let mut dead: Option[ElemPlace] = None
+        for i in block.insts.start .. block.insts.end {
+            let inst = view b.instructions[i]
+            let t = inst.opcode
+            let r = view inst.operands.refs
+            if t == 11 {
+                if let Some(ep) = elem_of[int.widen(r[0].id)] {
+                    if let Some(h) = dead {
+                        if ep != h {
+                            return Error(invalid_block(f, bi, "ElementHole: an element is reached while another element place is dead"))
+                        }
+                    }
+                }
+            } else if t == 31 {
+                if let Some(ep) = elem_of[int.widen(r[0].id)] {
+                    if option.is_some(dead) {
+                        return Error(invalid_block(f, bi, "ElementHole: an element place dies while another element place is dead"))
+                    }
+                    dead = Some(ep)
+                    if option.is_some(fail_target(b, inst)) {
+                        return Error(invalid_block(f, bi, "ElementHole: element place is dead at failure edge"))
+                    }
+                } else if option.is_some(dead) {
+                    return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                }
+            } else if t == 12 {
+                if let Some(ep) = elem_of[int.widen(r[1].id)] {
+                    if raw[r[1].end] == 1 {
+                        if option.is_some(dead) {
+                            return Error(invalid_block(f, bi, "ElementHole: an element place dies while another element place is dead"))
+                        }
+                        dead = Some(ep)
+                    } else if option.is_some(dead) {
+                        return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                    }
+                }
+            } else if t == 13 {
+                if let Some(ep) = elem_of[int.widen(r[0].id)] {
+                    if let Some(h) = dead {
+                        if ep != h {
+                            return Error(invalid_block(f, bi, "ElementHole: an element is written while another element place is dead"))
+                        }
+                        dead = None
+                    }
+                } else if option.is_some(word_refs[int.widen(r[0].id)]) && option.is_some(dead) {
+                    return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                }
+            } else if t == 22 {
+                let whole = raw[r[1].end] == 0
+                let transfer = raw[inst.operands.end - 1]
+                if let Some(ep) = elem_of[int.widen(r[1].id)] {
+                    if transfer == 1 && whole {
+                        if option.is_some(dead) {
+                            return Error(invalid_block(f, bi, "ElementHole: an element place dies while another element place is dead"))
+                        }
+                        dead = Some(ep)
+                    } else if option.is_some(dead) {
+                        return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                    }
+                }
+                if let Some(ep) = elem_of[int.widen(r[0].id)] {
+                    if whole {
+                        if let Some(h) = dead {
+                            if ep != h {
+                                return Error(invalid_block(f, bi, "ElementHole: an element is written while another element place is dead"))
+                            }
+                            dead = None
+                        }
+                    } else if option.is_some(dead) {
+                        return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                    }
+                }
+            } else if t == 18 || t == 24 || t == 25 || t == 42 || t == 44 {
+                if option.is_some(dead) {
+                    for rf in r {
+                        if rf.kind == AddressRef && option.is_some(elem_of[int.widen(rf.id)]) {
+                            return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                        }
+                    }
+                }
+            } else if t <= 10 || t == 14 || t == 15 || t == 39 || t == 40 || t == 41 || t == 43 || (t >= 51 && t <= 53) {
+                // Pure value/layout/slot lifetime operations do not seal an open element hole.
+            } else {
+                if option.is_some(dead) {
+                    return Error(invalid_block(f, bi, "ElementHole: element place is dead here"))
+                }
+                if t == 56 {
+                    if let Some(ep) = elem_of[int.widen(r[1].id)] { dead = Some(ep) }
+                }
+            }
+        }
+        if option.is_some(dead) {
+            return Error(invalid_block(f, bi, "ElementHole: element place is dead at the block's end"))
+        }
+    }
+    Ok(())
+}
+
+fn kill_carrier_facts(w: WordPaths, carriers: List[u64], fact_carrier: List[u64], fact_word: Bytes,
+                      targets: List[u64], word_filter: u8, mut live: Bytes) {
+    for tw in targets {
+        for fi in 0u64 .. list.len(fact_carrier) {
+            if live[fi] == 0 { continue }
+            if word_filter != 0 && fact_word[fi] != word_filter { continue }
+            if word_under(w, uncut(w, tw), carriers[fact_carrier[fi]]) { live[fi] = 0 }
+        }
+    }
+}
+
+fn fact_send(target: u64, live: Bytes, mut in_facts: List[Bytes], mut visited: Bytes, mut queued: Bytes,
+             mut pending: List[u64]) {
+    if visited[target] == 0 {
+        visited[target] = 1
+        in_facts[target] = clone(live)
+        queued[target] = 1
+        list.push(mut pending, target)
+        return
+    }
+    let mut changed = false
+    for fi in 0u64 .. list.len(live) {
+        let nv = in_facts[target][fi] & live[fi]
+        if nv != in_facts[target][fi] {
+            in_facts[target][fi] = nv
+            changed = true
+        }
+    }
+    if changed && queued[target] == 0 {
+        queued[target] = 1
+        list.push(mut pending, target)
+    }
+}
+
+fn core_facts_check(raw: Bytes, m: Module, b: LocalBody, p: Places, layouts: List[Option[SizeAlign]],
+                    recipes: Bytes, f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let held = d.decoded
+    let mut w = word_paths(raw, m, b, p, mut d)?
+    check_call_aliasing(raw, m, b, w, f)?
+    check_variant_cases(raw, m, b, mut w, f, mut d)?
+    check_seq_and_holes(raw, m, b, p, layouts, recipes, mut w, f, mut d)?
+    d.decoded = held
+    Ok(())
+}
