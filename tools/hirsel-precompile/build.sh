@@ -29,8 +29,9 @@ for target in "${targets[@]}"; do
     mkdir -p "$dest"
     image=$dest/hirsel-precompile
     if [[ $target == darwin-arm64 ]]; then
-        ld64.lld-21 -arch arm64 -platform_version macos 26 26 -no_fixup_chains -e _hirsel_core_guard_entry \
-            "$work/guard.o" "$work/program.o" "$archive" "$sdk" -o "$image"
+        # The builder reads only paths beneath its working directory.
+        (cd / && "$builder" --runtime-link --target="$target" --emit=program _hirsel_core_guard_entry \
+            "${sdk#/}" "${work#/}"/{guard,program}.o "${archive#/}") >"$image"
     else
         if [[ $target == linux-x86_64 ]]; then
             objcopy --redefine-sym main=hirsel_core_validate_entry "$work/program.o"

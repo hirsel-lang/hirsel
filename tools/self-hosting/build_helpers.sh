@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Cross-build all desktop helpers with the same compiler identity as the kit.
 # The optional third argument is the pinned downloads directory holding the Zig
-# libSystem.tbd and the static ld.lld by SHA-256. Without it only Linux x86-64
-# is built. Independent builds run at most HIRSEL_JOBS (default 4) at once.
+# libSystem.tbd by SHA-256. Without it only Linux x86-64 is built. Independent builds run at most HIRSEL_JOBS (default 4) at once.
 set -euo pipefail
 export LC_ALL=C
 kit=$(realpath "${1:?pass the prepared x86-64 kit with toolchain/tasks-shell}")
@@ -54,8 +53,7 @@ await() {
 if [[ -n $downloads ]]; then
     downloads=$(realpath "$downloads")
     zig=$downloads/$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
-    lld=$downloads/$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
-    test -f "$zig" -a -f "$lld"
+    test -f "$zig"
 fi
 tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'wait; rm -rf -- "$scratch" "$tests"' EXIT
@@ -88,7 +86,7 @@ if [[ -n $sdk ]]; then
     install -m400 "$scratch/arm/sim.shell.descriptor" "$arm/descriptor"
     test "$(wc -c <"$arm/descriptor")" = 65
     "${runtime[@]}" direct runtime "$work/rt-build" "$tests/mac" "$kit/hirsel" darwin-arm64 "$sdk"
-    "${runtime[@]}" stage-darwin runtime "$work/rt-build" "$xkit" "$tests/mac" "$zig" "$lld"
+    "${runtime[@]}" stage-darwin runtime "$work/rt-build" "$xkit" "$tests/mac" "$zig"
     shells[linux-arm64]=$arm/tasks-shell
     shells[darwin-arm64]=$xkit/toolchain/targets/aarch64-apple-darwin/tasks-shell
 fi

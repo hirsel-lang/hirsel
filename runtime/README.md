@@ -49,7 +49,7 @@ packed module frames, runs the Linux native and QEMU probes and checks
 Darwin member selection, visibility and cross-linking.
 
 ```sh
-"$d/launch" "$d/driver" "$d" native-archive "$H" "$LIBSYSTEM_TBD" "${LD64_LLD:-ld64.lld-21}"
+"$d/launch" "$d/driver" "$d" native-archive "$H" "$LIBSYSTEM_TBD"
 ```
 
 Each kit also includes `libhirsel_pq_<target>.a`. Link it for the ten
@@ -163,8 +163,8 @@ and its sibling `toolchain/`. Supply `linux-arm64/` and `darwin-arm64/`
 under that directory, each with its prepared `hirsel.o` and matching
 `toolchain/`. The stage owns these compiler inputs. The runtime build
 uses this checkout's emitter, runtime sources and SDK source lists.
-Set `DOWNLOADS` to a directory holding the pinned Zig libSystem.tbd and static
-`ld.lld` under their SHA-256 names, such as `~/.cache/hirsel/native-kit/downloads`.
+Set `DOWNLOADS` to a directory holding the pinned Zig libSystem.tbd under
+its SHA-256 name, such as `~/.cache/hirsel/native-kit/downloads`.
 The Darwin kit carries the Darwin Sim archive and shell, which the compiler links
 itself, so native builds, tests and Tasks programs link on a Mac.
 

@@ -90,11 +90,10 @@ cd "$root"
 mkdir "$lists"
 sdk=
 if [[ -n $downloads ]]; then
-    # Carry the Zig libSystem.tbd and the static ld.lld for the kit and helper builds.
+    # Carry the Zig libSystem.tbd for the kit and helper builds.
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
-    lld=$(awk '$1 == "static_lld" {print $2}' tools/native-toolchain/llvm-23.lock)
     mkdir "$lists/downloads"
-    cp --reflink=auto "$downloads/$tbd" "$downloads/$lld" "$lists/downloads/"
+    cp --reflink=auto "$downloads/$tbd" "$lists/downloads/"
     sdk=$lists/downloads/$tbd
 fi
 git ls-files -z -- core/core core/std ':!core/core/tests' ':!core/std/tests' >"$lists/core.list"

@@ -27,8 +27,9 @@ inputs+=("$t/prepared_host.hirsel" "$t/prepared_host_${target%-*}.hirsel" "$t/pr
 "$builder" --runtime-build --target="$target" --emit=obj runtime/hirsel-rt-tls/pq "$t/prepared_hybrid.hirsel" >"$out/hybrid.o"
 "$builder" --runtime-build --target="$target" --emit=obj "$shell/native" "${inputs[@]}" "$shell/archive.hirsel" "$kit/prepared_arm64/host.hirsel" >"$out/platform.o"
 if [[ "$target" == darwin-arm64 ]]; then
-    "$builder" --runtime-link --target=darwin-arm64 --emit=launcher "$stub" \
-        "$out"/{hirsel,platform,host,hybrid}.o "$lib" >"$out/hirsel"
+    # The builder reads only paths beneath its working directory.
+    (cd / && "$builder" --runtime-link --target=darwin-arm64 --emit=launcher "${stub#/}" \
+        "${out#/}"/{hirsel,platform,host,hybrid}.o "${lib#/}") >"$out/hirsel"
 else
     aarch64-linux-gnu-as -I "$kit" "$kit/prepared_entry_arm64_linux.s" -o "$out/entry.o"
     aarch64-linux-gnu-gcc -static -no-pie -Wl,-Ttext-segment=0x800000,-z,noexecstack,-Map,"$out/hirsel.map" \

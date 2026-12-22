@@ -31,7 +31,7 @@ All paths below are relative to `$out/private-faults`.
 Use the W2 shell with `tools/nightly-vopr.sh build` and the disk shell
 with the [Store fixture builder](../../tools/store-chaos/README.md#disk-fixtures).
 On Darwin, stage the matching archive with the shell in a **private** kit
-using `stage-darwin runtime "$rt_build" "$kit" SIM_DIR "$zig_tbd" "$lld"` with
+using `stage-darwin runtime "$rt_build" "$kit" SIM_DIR "$zig_tbd"` with
 `$out/private-faults/darwin-arm64` as SIM_DIR. The Sim veneer
 has the standard import table. The archive supplies the fault implementation.
 Keep these artifacts out of release kits.
