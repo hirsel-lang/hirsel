@@ -623,38 +623,6 @@ fn order_value(mut l: Lower, which: u32, t: u32, v: List[ir.ValueId]) -> ir.Valu
     }
 }
 
-fn packed_inline(mut l: Lower, octets: List[ir.ValueId]) -> ir.ValueId {
-    let buffer = value(mut l)
-    let slot = slots_for(mut l, (list.len(octets) + 7) / 8)
-    let first = slot_address(mut l, slot)
-    emit(mut l, ir.Locate(result: buffer, address: first))
-    for k in 0u64 .. list.len(octets) {
-        let index = constant(mut l, k)
-        let a = address(mut l, ir.ValueBase(buffer), [ir.Byte(index)])
-        emit(mut l, ir.Store(address: a, value: octets[k]))
-    }
-    buffer
-}
-
-// Pack `n` word-per-byte elements starting at `src` into a dense stack byte buffer.
-fn packed_inline_from_ptr(mut l: Lower, src: ir.ValueId, n: u64) -> ir.ValueId {
-    let buffer = value(mut l)
-    let slot = slots_for(mut l, (n + 7) / 8)
-    let first = slot_address(mut l, slot)
-    emit(mut l, ir.Locate(result: buffer, address: first))
-    if n == 0 {
-        return buffer
-    }
-    let count = constant(mut l, n)
-    let (head, done, i) = loop_open(mut l, count)
-    let from = word_at(mut l, src, i)
-    let octet = read_word(mut l, from, 0)
-    let dst = address(mut l, ir.ValueBase(buffer), [ir.Byte(i)])
-    emit(mut l, ir.Store(address: dst, value: octet))
-    loop_close(mut l, head, done, i)
-    buffer
-}
-
 // The address of an inline array that already lies in memory.
 fn inline_home(
     m: source.syntax.Module,
@@ -682,22 +650,20 @@ fn inline_home(
     Ok(None)
 }
 
-fn packed_inline_expr(
+fn inline_memory(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     x: source.syntax.ExprId,
 ) -> Result[Option[ir.ValueId], String] {
-    if let Some((_, n)) = types.inline_parts(c.tys, type_at(c, x)) {
-        if let Some(src) = inline_home(m, c, mut l, x)? {
-            return Ok(Some(packed_inline_from_ptr(mut l, src, n)))
-        }
+    if let Some(src) = inline_home(m, c, mut l, x)? {
+        return Ok(Some(src))
     }
-    let octets = sub(m, c, mut l, x)?
+    let words = sub(m, c, mut l, x)?
     if l.cur == None {
         return Ok(None)
     }
-    Ok(Some(packed_inline(mut l, octets)))
+    Ok(Some(inline_base(mut l, words)))
 }
 
 fn xxh3(
@@ -716,7 +682,7 @@ fn xxh3(
             }
             (read_word(mut l, input[0], 0), read_word(mut l, input[0], 1))
         } else {
-            let Some(buf) = packed_inline_expr(m, c, mut l, m.args[start].value)? else {
+            let Some(buf) = inline_memory(m, c, mut l, m.args[start].value)? else {
                 return Ok(None)
             }
             let len = sub(m, c, mut l, m.args[start + 1].value)?
@@ -735,7 +701,7 @@ fn xxh3(
     }
     let blocks = op == check.XXH3_BLOCKS
     let (data, count) = if op == check.XXH3_STRIPE {
-        let Some(buf) = packed_inline_expr(m, c, mut l, m.args[start + 1].value)? else {
+        let Some(buf) = inline_memory(m, c, mut l, m.args[start + 1].value)? else {
             return Ok(None)
         }
         (buf, constant(mut l, 1))
@@ -767,7 +733,7 @@ fn xxh3(
         )
         (read_word(mut l, input[0], 0), binary_op(mut l, ir.Shr, types.U64, n, shift))
     }
-    let Some(key) = packed_inline_expr(m, c, mut l, m.args[start + 2].value)? else {
+    let Some(key) = inline_memory(m, c, mut l, m.args[start + 2].value)? else {
         return Ok(None)
     }
     let offset = if blocks {
@@ -854,14 +820,8 @@ fn digest_blocks(
     emit(mut l, ir.Locate(result: state, address: held))
     if !many {
         let input = m.args[int.widen(args.start) + 1].value
-        let buffer = if let Some(at) = inline_home(m, c, mut l, input)? {
-            at
-        } else {
-            let words = sub(m, c, mut l, input)?
-            if l.cur == None {
-                return Ok(None)
-            }
-            inline_base(mut l, words)
+        let Some(buffer) = inline_memory(m, c, mut l, input)? else {
+            return Ok(None)
         }
         task_tick(mut l)
         let count = constant(mut l, 1)
@@ -2116,7 +2076,7 @@ fn borrow_place(
                 if l.cur == None {
                     return Ok(None)
                 }
-                let addr = inline_element(mut l, base, idx, words(m, c, el), n)
+                let addr = inline_element(mut l, base, idx, element_size(m, c, el), n)
                 return Ok(Some(Place(local: p.local, at: Some(addr), offset: 0, byte: false)))
             }
             let ptr = one(sub(m, c, mut l, b)?)
@@ -2194,8 +2154,13 @@ fn place(
                 if l.cur == None {
                     return Ok(None)
                 }
-                let at = inline_element(mut l, base, idx, words(m, c, el), n)
-                return Ok(Some(Place(local: p.local, at: Some(at), offset: 0, byte: false)))
+                let at = inline_element(mut l, base, idx, element_size(m, c, el), n)
+                return Ok(Some(Place(
+                    local: p.local,
+                    at: Some(at),
+                    offset: 0,
+                    byte: el == types.U8,
+                )))
             }
             let a = spot(mut l, p, 0)
             let ptr = load(mut l, a)
@@ -2430,15 +2395,7 @@ fn telemetry(
         let base = value(mut l)
         let first = spot(mut l, into, 0)
         emit(mut l, ir.Locate(result: base, address: first))
-        let buffer = packed_inline_from_ptr(mut l, base, size)
-        let got = telemetry_io(mut l, 4, [v[1][0], v[2][0], buffer, len])
-        let (head, done, i) = loop_open(mut l, len)
-        let from = address(mut l, ir.ValueBase(buffer), [ir.Byte(i)])
-        let octet = load(mut l, from)
-        let dst = word_at(mut l, base, i)
-        store_word(mut l, dst, 0, octet)
-        loop_close(mut l, head, done, i)
-        return Ok(Some(got))
+        return Ok(Some(telemetry_io(mut l, 4, [v[1][0], v[2][0], base, len])))
     }
     let ty = type_at(c, x)
     let mut octets: List[ir.ValueId] = ir.empty_list()
@@ -2449,7 +2406,8 @@ fn telemetry(
         return refuse(m, x, "unsupported telemetry record layout")
     }
     let len = constant(mut l, list.len(octets))
-    let data = packed_inline(mut l, octets)
+    let packed = pack_octets(mut l, octets)
+    let data = inline_base(mut l, packed)
     let name = truncate(
         mut l,
         v[
@@ -2660,7 +2618,7 @@ fn lower_prefetch(
     let Some((el, n)) = types.inline_parts(c.tys, raw_t) else {
         return Ok(Some(ir.empty_list()))
     }
-    let w = words(m, c, el)
+    let stride = element_size(m, c, el)
     let mut base_opt: Option[ir.ValueId] = None
     let mut idx = ir.ValueId(id: 0)
     if let Some(
@@ -2669,7 +2627,7 @@ fn lower_prefetch(
         m,
         c,
         target,
-    ) && has_home(l, local) && w != 0 && inline_address_safe(m, c, l, local, index_expr) {
+    ) && has_home(l, local) && stride != 0 && inline_address_safe(m, c, l, local, index_expr) {
         idx = one(sub(m, c, mut l, index_expr)?)
         if l.cur == None {
             return Ok(None)
@@ -2704,7 +2662,7 @@ fn lower_prefetch(
     let Some(base) = base_opt else {
         return Ok(Some(ir.empty_list()))
     }
-    if w == 0 || n == 0 {
+    if stride == 0 || n == 0 {
         return Ok(Some(ir.empty_list()))
     }
     let limit = constant(mut l, n)
@@ -2713,7 +2671,7 @@ fn lower_prefetch(
     let done = block(mut l, 0)
     branch(mut l, ok, hit, done)
     l.cur = Some(hit)
-    let step = constant(mut l, 8 * w)
+    let step = constant(mut l, stride)
     let off = wrap(mut l, ir.Mul, idx, step)
     let addr = wrap(mut l, ir.Add, base, off)
     let _ = runtime1(mut l, "prefetch_t0", addr, 0, false)

@@ -458,9 +458,9 @@ fn format_expr(
             if l.cur == None {
                 return Ok(None)
             }
-            let inline = types.inline_parts(c.tys, type_at(c, x))
-            if let (check.FormatHex(_), Some((_, n))) = (render, inline) {
-                let packed = packed_inline(mut l, v)
+            let inline = types.octets(c.tys, type_at(c, x))
+            if let (check.FormatHex(_), Some(n)) = (render, inline) {
+                let packed = inline_base(mut l, v)
                 let len = constant(mut l, n)
                 ir.push(mut inputs, local_slice(mut l, packed, len))
             } else {
@@ -895,12 +895,21 @@ fn inline_base(mut l: Lower, xs: List[ir.ValueId]) -> ir.ValueId {
     base
 }
 
-fn inline_view(mut l: Lower, values: List[ir.ValueId]) -> ir.ValueId {
+fn inline_view(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    values: List[ir.ValueId],
+    ty: u32,
+) -> ir.ValueId {
+    let Some(count) = types.octets(c.tys, ty) else {
+        fail("expected inline bytes")
+    }
     let n = list.len(values) - 2
-    let ptr = packed_inline(mut l, ir.slice_list(values, 0, n))
+    let ptr = inline_base(mut l, ir.slice_list(values, 0, n))
     let lo = values[n]
     let hi = values[n + 1]
-    let size = constant(mut l, n)
+    let size = constant(mut l, count)
     let ordered = compare(mut l, ir.Le, types.U64, lo, hi)
     let fits = compare(mut l, ir.Le, types.U64, hi, size)
     let valid = wrap(mut l, ir.BitAnd, ordered, fits)
@@ -922,15 +931,8 @@ fn inline_as_list(
     }
     let ptr = if count == 0 || element_size(m, c, el) == 0 {
         constant(mut l, 0)
-    } else if el == types.U8 {
-        packed_inline(mut l, values)
     } else {
-        let first = slots_for(mut l, list.len(values))
-        store_slots(mut l, first, values)
-        let p = value(mut l)
-        let addr = slot_address(mut l, first)
-        emit(mut l, ir.Locate(result: p, address: addr))
-        p
+        inline_base(mut l, values)
     }
     let len = constant(mut l, count)
     local_slice(mut l, ptr, len)
@@ -938,12 +940,12 @@ fn inline_as_list(
 
 // Unlike view_inline, a bad source range is a refusal, not a Bounds cause.
 // Check the destination before forming either pointer. Empty ranges never write.
-fn append_inline(mut l: Lower, values: List[ir.ValueId]) -> ir.ValueId {
+fn append_inline(mut l: Lower, values: List[ir.ValueId], octets: u64) -> ir.ValueId {
     let out = values[0]
     let n = list.len(values) - 3
     let lo = values[n + 1]
     let hi = values[n + 2]
-    let size = constant(mut l, n)
+    let size = constant(mut l, octets)
     let ordered = compare(mut l, ir.Le, types.U64, lo, hi)
     let inside = compare(mut l, ir.Le, types.U64, hi, size)
     let range = wrap(mut l, ir.BitAnd, ordered, inside)
@@ -958,7 +960,7 @@ fn append_inline(mut l: Lower, values: List[ir.ValueId]) -> ir.ValueId {
     let done = block(mut l, 0)
     branch(mut l, needed, write, done)
     l.cur = Some(write)
-    let buffer = packed_inline(mut l, ir.slice_list(values, 1, n + 1))
+    let buffer = inline_base(mut l, ir.slice_list(values, 1, n + 1))
     let src = wrap(mut l, ir.Add, buffer, lo)
     let base = read_word(mut l, out, 0)
     let dst = wrap(mut l, ir.Add, base, len)
@@ -1039,12 +1041,12 @@ fn inline_copy(
     let valid = wrap(mut l, ir.BitAnd, fits, both)
     inline_bounds(mut l, valid)
     copy_work(m, c, mut l, el, count)?
-    let width = words(m, c, el)
+    let width = element_size(m, c, el)
     if n != 0 && width != 0 {
         let addr = spot(mut l, p, 0)
         let base = value(mut l)
         emit(mut l, ir.Locate(result: base, address: addr))
-        let stride = constant(mut l, 8 * width)
+        let stride = constant(mut l, width)
         let from = wrap(mut l, ir.Mul, start, stride)
         let to = wrap(mut l, ir.Mul, dest, stride)
         let size = wrap(mut l, ir.Mul, count, stride)
@@ -1104,13 +1106,13 @@ fn inline_word(
     } else {
         ty
     }
-    let mut word = constant(mut l, 0)
-    if write {
-        let data = sub(m, c, mut l, m.args[a + 2].value)?
-        if l.cur == None {
-            return Ok(None)
-        }
-        word = one(data)
+    let data = if write {
+        sub(m, c, mut l, m.args[a + 2].value)?
+    } else {
+        ir.empty_list()
+    }
+    if l.cur == None {
+        return Ok(None)
     }
     let size = types.width(width) / 8
     let starts = if n < size {
@@ -1119,32 +1121,25 @@ fn inline_word(
         n - size + 1
     }
     let ptr = inline_element(mut l, base, one(index), 1, starts)
-    for i in 0u64 .. size {
-        let shift = constant(
-            mut l,
-            (
-                if big {
-                    size - 1 - i
-                } else {
-                    i
-                }
-            )
-                * 8,
-        )
-        if write {
-            let part = binary_op(mut l, ir.Shr, types.U64, word, shift)
-            let byte = truncate(mut l, part, types.U8)
-            store_word(mut l, ptr, ir.narrow(i), byte)
-        } else {
-            let byte = read_word(mut l, ptr, ir.narrow(i))
-            let part = binary_op(mut l, ir.Shl, types.U64, byte, shift)
-            word = wrap(mut l, ir.BitOr, word, part)
-        }
-    }
+    let part = part_address(mut l, ptr, 0, size)
     if write {
+        let word = one(data)
+        let stored = if big && size > 1 {
+            reverse_groups(mut l, width, word, 8)
+        } else {
+            word
+        }
+        emit(mut l, ir.Store(address: part, value: stored))
         return Ok(Some(ir.empty_list()))
     }
-    single_result(truncate(mut l, word, ty))
+    let word = load(mut l, part)
+    single_result(
+        if big && size > 1 {
+            reverse_groups(mut l, ty, word, 8)
+        } else {
+            truncate(mut l, word, ty)
+        },
+    )
 }
 
 // An inline array inside a constant's read-only copy, `offset` words from its start.
@@ -1268,9 +1263,7 @@ fn indexed_inline(
     if l.cur == None {
         return Ok(None)
     }
-    let w = words(m, c, el)
-    let addr = inline_element(mut l, base, idx, w, n)
-    Ok(Some(read_words(mut l, addr, 0, w)))
+    Ok(Some(inline_item(m, c, mut l, base, idx, el, n)))
 }
 
 fn inline_at(
@@ -1283,18 +1276,22 @@ fn inline_at(
     n: u64,
 ) -> List[ir.ValueId] {
     let base = inline_base(mut l, xs)
-    let w = words(m, c, el)
-    let addr = inline_element(mut l, base, idx, w, n)
-    read_words(mut l, addr, 0, w)
+    inline_item(m, c, mut l, base, idx, el, n)
 }
 
-// The address of element `idx` of the inline array at `base`, `n` elements of `w` words;
+// The address of element `idx` of the inline array at `base`, `n` elements of `stride` bytes;
 // `Bounds` unless `idx < n`.
-fn inline_element(mut l: Lower, base: ir.ValueId, idx: ir.ValueId, w: u64, n: u64) -> ir.ValueId {
+fn inline_element(
+    mut l: Lower,
+    base: ir.ValueId,
+    idx: ir.ValueId,
+    stride: u64,
+    n: u64,
+) -> ir.ValueId {
     let count = constant(mut l, n)
     let inside = compare(mut l, ir.Lt, types.U64, idx, count)
     inline_bounds(mut l, inside)
-    let size = constant(mut l, 8 * w)
+    let size = constant(mut l, stride)
     // Below `n`, the offset stays inside the array, so neither step can wrap.
     let offset = wrap(mut l, ir.Mul, idx, size)
     wrap(mut l, ir.Add, base, offset)
