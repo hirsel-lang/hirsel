@@ -230,34 +230,82 @@ fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), Strin
     Ok((take base, size, at))
 }
 
+type PackWindow {
+    input: Bytes,
+    start: u64,
+    bases: Map[u64, (Object, u64)],
+    room: u64,
+}
+
+fn pack_window(mut buffer: Bytes, batch: bool) -> PackWindow {
+    list.clear(mut buffer)
+    list.reserve(
+        mut buffer,
+        if batch {
+            262144u64
+        } else {
+            65536u64
+        },
+    )
+    PackWindow(
+        input: replace(mut buffer, []),
+        start: 0,
+        bases: map.new(),
+        room: if batch {
+            8388608
+        } else {
+            0
+        },
+    )
+}
+
 fn read_record(
     mut file: HostFile,
     pos: u64,
     width: u64,
     mut decoder: std.flate.Decoder,
-    mut input: Bytes,
+    mut window: PackWindow,
 ) -> Result[(Base, Bytes), String] waits {
     if pos < 12 || pos > 0x7fffffffffffffffu64 {
         return Error("invalid Git pack offset")
     }
-    list.clear(mut input)
-    list.reserve(mut input, 65536)
-    let _ = host.read_at(mut file, pos, mut input) ?=> |_| "cannot read Git pack"
-    let (base, size, start) = pack_header(input, pos, width)?
-    let mut offset = pos
-    let mut from = start
+    if list.is_empty(window.input) && window.room > 0 {
+        window.start = pos - pos % 131072
+        let _ = host.read_at(mut file, window.start, mut window.input)
+            ?=> |_| "cannot read Git pack"
+    }
+    // Leave room for the variable-length size and the longest base object ID.
+    if pos < window.start || pos - window.start + 48 > list.len(window.input) {
+        window.start = pos
+        list.clear(mut window.input)
+        let _ = host.read_at(mut file, pos, mut window.input) ?=> |_| "cannot read Git pack"
+    }
+    let at = pos - window.start
+    let (
+        base,
+        size,
+        start,
+    ) = pack_header(list.slice(window.input, at, list.len(window.input)), pos, width)?
+    let mut from = at + start
     let mut out: Bytes = list.with_capacity(size + 1)
     loop {
-        let step = std.flate.decode_step(mut decoder, mut out, input, from, list.len(input))
+        let step = std.flate.decode_step(
+            mut decoder,
+            mut out,
+            window.input,
+            from,
+            list.len(window.input),
+        )
             ?=> |_| "invalid Git pack stream"
         match step.stop {
             Done => break,
             NeedOutput => return Error("excess Git pack data"),
             NeedInput => {
-                offset += from + step.consumed
+                window.start += from + step.consumed
                 from = 0
-                list.clear(mut input)
-                let n = host.read_at(mut file, offset, mut input) ?=> |_| "cannot read Git pack"
+                list.clear(mut window.input)
+                let n = host.read_at(mut file, window.start, mut window.input)
+                    ?=> |_| "cannot read Git pack"
                 if n == 0 {
                     return Error("truncated Git pack stream")
                 }
@@ -278,9 +326,12 @@ fn packed_object(
     depth: u64,
 ) -> Result[Object, LoadFault] waits {
     let mut file = open_pack(db, path)?
-    let result = unpack(mut repo, mut file, pos, depth)
+    let mut window = pack_window(mut repo.pack_input, false)
+    let result = unpack(mut repo, mut file, mut window, pos, depth)
+    repo.pack_input = replace(mut window.input, [])
     host.close(take file) ?=> |_| Invalid("cannot close Git pack")
-    take result
+    let (take obj, _) = take result?
+    Ok(take obj)
 }
 
 fn open_pack(db: Dir, path: String) -> Result[HostFile, LoadFault] waits {
@@ -294,22 +345,45 @@ fn open_pack(db: Dir, path: String) -> Result[HostFile, LoadFault] waits {
 fn unpack(
     mut repo: Repository,
     mut file: HostFile,
+    mut window: PackWindow,
     pos: u64,
     depth: u64,
-) -> Result[Object, LoadFault] waits {
+) -> Result[(Object, u64), LoadFault] waits {
     if depth > 128 {
         return Error(Invalid("Git delta chain too deep"))
     }
     let mut decoder = stream(mut repo.decoder)
-    let read = read_record(mut file, pos, repo.width, mut decoder, mut repo.pack_input)
+    let read = read_record(mut file, pos, repo.width, mut decoder, mut window)
     let (base, take data) = take read ?=> |why| Invalid(clone(why))
     std.flate.next_member(mut decoder)
     repo.decoder = Some(take decoder)
-    let source = match base {
-        Full(kind) => return Ok(Object(kind: clone(kind), body: take data)),
-        Back(offset) => unpack(mut repo, mut file, offset, depth + 1)?,
-        ById(id) => load_once(mut repo, id, depth + 1)?,
+    match base {
+        Full(kind) => Ok((Object(kind: clone(kind), body: take data), 0)),
+        Back(offset) => {
+            if let Some((source, height)) = map.get(window.bases, offset) {
+                if depth + height + 1 > 128 {
+                    return Error(Invalid("Git delta chain too deep"))
+                }
+                return Ok((apply_delta(source, data)?, height + 1))
+            }
+            let (take source, height) = unpack(mut repo, mut file, mut window, offset, depth + 1)?
+            let result = apply_delta(source, data)?
+            let cost = list.len(source.body) + 128
+            if height < 128 && cost <= window.room {
+                window.room -= cost
+                map.insert(mut window.bases, offset, (take source, height))
+            }
+            Ok((take result, height + 1))
+        },
+        ById(id) => {
+            let source = load_once(mut repo, id, depth + 1)?
+            // The referenced object may be in another pack with a separate chain.
+            Ok((apply_delta(source, data)?, 129))
+        },
     }
+}
+
+fn apply_delta(source: Object, data: Bytes) -> Result[Object, LoadFault] {
     let body = delta.apply(source.body, data, OBJECT_LIMIT)
         ?=> |why| Invalid(
             match why {
