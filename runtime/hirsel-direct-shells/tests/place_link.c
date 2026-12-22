@@ -36,7 +36,10 @@ extern void hirsel_core_cancel(Word, Word);
 static int channel[2];
 static unsigned char birth[42] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 static unsigned char base[] = "ws://127.0.0.1:8000/p";
-static const unsigned char token[16] = "0123456789abcdef";
+static const unsigned char token[16] = {
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+};
 
 static Word word(const void *src) {
     Word n;

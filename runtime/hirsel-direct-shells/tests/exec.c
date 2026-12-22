@@ -283,12 +283,26 @@ static uint8_t wait_task(Word ctx, Word *out, Word *arg) {
     return 0;
 }
 
+static uint8_t wait_exit_task(Word ctx, Word *out, Word *arg) {
+    *out = ok(hirsel_core_exec_wait(ctx,*arg,0,0,0,0));
+    return 0;
+}
+
 static uint8_t read_task(Word ctx, Word *out, Word *arg) {
     char data[1];
     Buffer buf = {data,0,1};
     Outcome r = recv_bytes(ctx,*arg,&buf,1);
     assert(!r.status && !buf.len);
     *out = r.error;
+    return 0;
+}
+
+static uint8_t read_one_task(Word ctx, Word *out, Word *arg) {
+    char data[1] = {0};
+    Buffer buf = {data,0,1};
+    Word n = ok(recv_bytes(ctx,*arg,&buf,1));
+    assert(n == 1 && buf.len == 1);
+    *out = (unsigned char)data[0];
     return 0;
 }
 
@@ -374,6 +388,25 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     hirsel_core_cancel(ctx,wait);
     hirsel_core_cancel(ctx,read);
     assert(join(ctx,wait,false) == 3 && join(ctx,read,false) == 7);
+    // Two fibers waiting on the same helper fd and two on the same pipe fd must park
+    // without busy-spinning, then all wake cleanly once data arrives and the child exits.
+    Process shared = launch(ctx,14,"echo",3);
+    Word shared_proc = ok(shared.outcome);
+    Word w1 = start(ctx,wait_exit_task,shared_proc), w2 = start(ctx,wait_exit_task,shared_proc);
+    Word r1 = start(ctx,read_one_task,shared.output), r2 = start(ctx,read_one_task,shared.output);
+    for (int i = 0; i < 4; ++i) assert(hirsel_core_direct_yield(ctx));
+    cpu = spent();
+    due = deadline()+300000000;
+    assert(hirsel_core_exec_wait(ctx,shared_proc,1,3,due,0).error == 2);
+    assert(deadline() >= due && spent()-cpu < 100000000);
+    Buffer two = text("ab"), none = {0};
+    assert(ok(send_bytes(ctx,shared.input,&two,&none)) == 2);
+    hirsel_core_socket_drop(ctx,shared.input);
+    Word c1 = join(ctx,r1,false), c2 = join(ctx,r2,false);
+    assert((c1 == 'a' && c2 == 'b') || (c1 == 'b' && c2 == 'a'));
+    assert(join(ctx,w1,false) == 17 && join(ctx,w2,false) == 17);
+    hirsel_core_socket_drop(ctx,shared.output);
+    hirsel_core_media_drop(ctx,shared_proc);
     for (size_t i = 0; i < sizeof payload; ++i) payload[i] = (char)(i*71);
     Word w = start(ctx,writer,p.input), a = start(ctx,reader,p.output), b = start(ctx,reader,p.err);
     assert(join(ctx,w,false) == sizeof payload);
