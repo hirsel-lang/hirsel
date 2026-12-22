@@ -400,6 +400,16 @@ children create is private to its owner.
 A program without a scoped launch follows the same rules. Its entry calls the
 `private_umask` routine in `tools/self-hosting/*.s` instead of reading bit 60.
 
+## Teardown at process exit
+
+A run returns every mapping it made, so one process can run many roots without
+leaks. A standalone program instead calls exit straight after its only run. The
+compiler sets bit 58 of its `OsConfig` grant mask to say so. The root then leaves
+its slabs, cached pages and context to process exit. It still wipes its random
+generator state. Everything else happens as usual: secret blocks are wiped when
+freed, children and threads are joined, and output and reports are written. A host
+that keeps running after the call must leave bit 58 clear.
+
 ## Logical charge reports
 
 The runtime records retention, region slack and checkpoints when the launch
@@ -1457,7 +1467,8 @@ tools=target/runtime-tools
 
 [secrets.c](tests/secrets.c) runs each key operation with portable code and
 with the CPU's AES and field instructions. On both architectures it searches dead
-stack frames and freed blocks for every secret, on success and on refusal.
+stack frames and freed blocks for every secret, on success and on refusal. It
+also searches the mappings that a run with mask bit 58 leaves to process exit.
 Under Valgrind, on x86-64, it marks the secrets undefined, so a branch or
 an address that depends on one fails. [secrets.supp](tests/secrets.supp) lists
 the functions that may branch on such a value, with the reason for each group.

@@ -330,7 +330,9 @@
     sub ecx, 1
     jne .Ltzero
     mov [rsp], r13
-    mov QWORD PTR [rsp+40], 512
+    # Grant Tasks, and with bit 58 say that the process exits after the run.
+    movabs rax, 0x400000000000200
+    mov [rsp+40], rax
     mov DWORD PTR [rsp+48], 1
     mov DWORD PTR [rsp+52], 2
     lea rax, [rsp+320]

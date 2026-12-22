@@ -1,11 +1,14 @@
 // What the compiled runtime lets slip about its secrets. Under Valgrind each secret is
 // undefined, so a branch, address or system call that depends on one is an error unless
-// secrets.supp says why it may. Natively each call's dead frames and each freed block are
-// searched for bytes of a secret, and the frames are compared between runs that differ only
-// in their secrets, which finds values computed from one.
+// secrets.supp says why it may. Natively each call's dead frames, each freed block and the
+// mappings a run leaves to process exit are searched for bytes of a secret, and the frames
+// are compared between runs that differ only in their secrets, which finds values computed
+// from one.
 #include "protected.h"
 #include "rsa.h"
 #include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <valgrind/memcheck.h>
 
 typedef struct { Word ptr, requested, available; } Allocation;
@@ -551,11 +554,14 @@ static const struct { const char *name; void (*run)(Word); } operations[] = {
 };
 
 static size_t chosen;
+static Word leaving;
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     config = cfg;
     operations[chosen].run(ctx);
+    // The generator's keys, which only the run itself knows.
+    if (leaving) include(&secrets, (void *)((leaving = ctx) + 32), 96);
     return 0;
 }
 
@@ -585,6 +591,38 @@ static void control(void) {
     }
 }
 
+// Mask bit 58 marks a process that exits after the run, so the run leaves mappings behind.
+// None may hold a secret. The child's own copies are in its image, not in those mappings.
+static void departure(Word *input, Word names) {
+    fflush(NULL);
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        extern char __bss_start, _end;
+        input[5] |= (Word)1 << 58;
+        leaving = 1;
+        start();
+        assert(!hirsel_core_os_run(input, names, exercise));
+        FILE *maps = fopen("/proc/self/maps", "r");
+        assert(maps);
+        char line[512];
+        Word low, high, inode, searched = 0;
+        while (fgets(line, sizeof line, maps)) {
+            int named = 0;
+            if (sscanf(line, "%lx-%lx rw-p %*x %*s %lu %n", &low, &high, &inode, &named) != 3 || inode || line[named]) continue;
+            if (low < (Word)&_end && high > (Word)&__bss_start) continue;
+            searched |= low <= leaving && leaving < high;
+            Word hit = lingering((void *)low, high - low);
+            if (hit) fprintf(stderr, "%s, portable %d: a secret %lu bytes into a mapping left at exit\n", operation, portable, hit - 1);
+            residues += hit != 0;
+        }
+        _exit(!searched || residues);
+    }
+    int status;
+    assert(waitpid(child, &status, 0) == child);
+    residues += status != 0;
+}
+
 int main(void) {
     hex(rows[0].contract, SOURCE);
     hex(rows[1].contract, ACCESS);
@@ -602,7 +640,8 @@ int main(void) {
             start();
             assert(!hirsel_core_os_run(input, (Word)names, exercise));
             if (runs == RUNS) residues += inspect();
+            if (runs == RUNS && run == FIRST) departure(input, (Word)names);
         }
     assert(frees && !residues);
-    puts("Secrets stay out of branches, addresses, dead frames and freed blocks");
+    puts("Secrets stay out of branches, addresses, dead frames, freed blocks and mappings left at exit");
 }

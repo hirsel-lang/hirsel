@@ -331,7 +331,9 @@
     b.ne .Ltzero
     cbz x25, .Ltscoped
     str x25, [sp]
+    // Grant Tasks, and with bit 58 say that the process exits after the run.
     mov x9, #512
+    movk x9, #0x400, lsl #48
     str x9, [sp, #40]
     mov x9, #1
     mov w10, #2
