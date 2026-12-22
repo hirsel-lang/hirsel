@@ -57,7 +57,7 @@ Nightly runs these:
 | `terminal_set` | `hirsel secret set` reads a value typed at a terminal without showing it, and seals it. |
 | `terminal_encrypt` | `hirsel secret encrypt` reads a hidden line, as `set` does. |
 | `terminal_binary` | `recovery-public`, `recover` and `set --encrypted` refuse a terminal instead of reading raw bytes from it. |
-| `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Another App, a copied workspace, a changed App directory and a Catalog moved from another App are refused and change nothing. |
+| `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Every command refuses while another process holds the App's state directory. Another App, a copied workspace, a changed App directory and a Catalog moved from another App are refused and change nothing. |
 | `app_manifest` | `hirsel secret status --manifest` with `--state` reports an App's bound secret as missing until the state holds it. |
 | `mac_sha1`, `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 2202 or RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
 | `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed and has the known value. A secret for another use, or a use the derivation cannot give, is refused. |
