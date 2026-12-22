@@ -14,7 +14,7 @@ mkdir -p "$BIN" "$RUN_PARENT"
 (cd "$RUN_PARENT" && "$BIN/soak-positive")
 ```
 
-The last command creates a fresh `positive/` directory and must exit 1 with the private-memory slope diagnostic. Verify the six samples and rejection with the monitor. The supervisor repeats this check before starting a run.
+The last command creates a fresh `positive/` directory and must exit 1 with the private-memory slope diagnostic. It exits 2 when the control cannot run or the evaluator accepts the leak. Verify the six samples and rejection with the monitor. The supervisor repeats this check before starting a run.
 
 Use Bash to stage the checkout's Store and the Place in a fresh workspace. Set `BUNDLE` to an installed Hirsel distribution containing the launcher and Store helpers.
 
@@ -74,7 +74,7 @@ EOF
 target/soak-sync "--hirsel-exec=target/soak-rsync.hdata rsync" USER@HOST:/absolute/run/receipts control/receipts
 ```
 
-The client pulls every 30 seconds, checks the receipt chain after each successful transfer and stops on a verified `complete` or `failed` receipt. A broken chain or a transfer that fails or exceeds 45 seconds stops the client with an error. Run `"$BIN/soak" check --live control/receipts` from the run parent to evaluate the current prefix.
+The client pulls every 30 seconds, checks the receipt chain after each successful transfer and stops on a verified `complete` or `failed` receipt. A broken chain or a transfer that fails or exceeds 45 seconds stops the client with an error. Run `"$BIN/soak" check --live control/receipts` from the run parent to check the current prefix. During a measured run, `"$BIN/soak" evaluate --live measured/receipts envelopes.json` also applies the frozen limits. It reports ceilings and slopes as not yet observable until enough samples after hour 2 exist.
 
 After 24 hours, run `"$BIN/soak" freeze control/receipts envelopes.json` from the run parent. Use `measured envelopes.json` to start a 72-hour run with the same executable, host and workload. Compare complete measured receipts with `"$BIN/soak" evaluate measured/receipts envelopes.json` from the run parent. Each full day includes two-hourly Place B crashes, isolated pressure at hour 12 and a sample every hour.
 

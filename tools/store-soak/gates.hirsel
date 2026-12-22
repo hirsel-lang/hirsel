@@ -2,6 +2,8 @@ const MIB: f64 = 1048576.0
 
 const RESIDENT: u64 = 5
 
+const HEADROOM: u64 = 24576
+
 type Metric {
     key: String,
     cap: f64,
@@ -29,6 +31,8 @@ type Run {
     identity: String,
     fds: String,
     process: (u64, u64),
+    place_b: u64,
+    stores: (String, String),
     required: (u64, u64),
     crashes: u64,
     pressure: u64,
@@ -45,6 +49,8 @@ fn empty_run() -> Run {
         identity: "",
         fds: "",
         process: (0, 0),
+        place_b: 0,
+        stores: ("", ""),
         required: (0, 0),
         crashes: 0,
         pressure: 0,
@@ -80,6 +86,48 @@ fn metric_values(p: std.json.Json, name: String) -> Result[List[f64], String] {
     Ok(take values)
 }
 
+fn recovery(mut run: Run, event: std.json.Json) -> Result[(), String] {
+    let kind = label(event, "event")?
+    let before = integer(event, "before_pid")?
+    let after = integer(event, "after_pid")?
+    if before != run.place_b || after == before || after == 0 {
+        return Error("N4 \(kind) recovery does not replace Place B")
+    }
+    let state1 = field(event, "witness")?
+    let recovered = std.json.bool_field(state1, "recovered_unacknowledged")
+        ?=> |_| "invalid recovered_unacknowledged"
+    if integer(event, "verified_exit")? != 0
+        || integer(event, "debris_after_reclaim")? != 0
+        || integer(state1, "acked_loss")? != 0 {
+        return Error("N4 \(kind) recovery is not clean")
+    }
+    match kind {
+        "sigkill" => {
+            let op = integer(event, "inflight_op")?
+            let last = integer(state1, "last_op")?
+            if op == 0 || last > op || (last == op) != recovered {
+                return Error("N4 sigkill has no matching operation in flight")
+            }
+            run.crashes += 1
+        },
+        "enospc" => {
+            let room = integer(event, "cut_headroom_bytes")?
+            if integer(event, "kernel_errno")? != 28
+                || integer(event, "store_errno")? != 28
+                || integer(event, "fill_bytes")? == 0
+                || room == 0
+                || room > HEADROOM
+                || recovered {
+                return Error("N4 enospc did not exhaust the volume")
+            }
+            run.pressure += 1
+        },
+        _ => return Error("N4 unknown fault event \(kind)"),
+    }
+    run.place_b = after
+    Ok(())
+}
+
 fn sample(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), String] {
     let places = field(row, "places")?
     let a = field(places, "A")?
@@ -100,7 +148,9 @@ fn sample(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), Stri
     if float.lt(seconds, 0.0) || (run.count != 0 && float.le(seconds, run.last)) {
         return Error("N4 sample times are out of order")
     }
+    let stores = (label(a, "store_id")?, label(b, "store_id")?)
     if run.count == 0 {
+        run.stores = clone(stores)
         run.process = process
         run.fds = clone(fds)
     }
@@ -110,17 +160,17 @@ fn sample(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), Stri
     if fds != run.fds {
         return Error("N4 descriptors changed")
     }
+    if stores != run.stores {
+        return Error("N4 Store ID changed")
+    }
     let Ok(Arr(events)) = std.json.array_field(row, "events") else {
         return Error("missing sample events")
     }
     for event in events {
-        let kind = label(event, "event")?
-        if kind == "sigkill" {
-            run.crashes += 1
-        }
-        if kind == "enospc" {
-            run.pressure += 1
-        }
+        recovery(mut run, event)?
+    }
+    if integer(b, "pid")? != run.place_b {
+        return Error("N4 Place B restarted without a recovery witness")
     }
     run.count += 1
     run.last = seconds
@@ -152,6 +202,7 @@ fn observe(mut run: Run, row: std.json.Json, calibrated: bool) -> Result[(), Str
             return Error("unknown soak mode")
         }
         run.identity = object(row, "identity")?
+        run.place_b = integer(row, "place_b")?
         let required = field(profile, "required_events")?
         run.required = (integer(required, "sigkill")?, integer(required, "enospc")?)
         return Ok(())
@@ -266,6 +317,8 @@ fn freeze(run: Run) -> Result[String, String] {
         }
         let center = median(mut xs)
         let spread = mad(xs, center)
+        // median sorted xs, so equal ends mean every hour is equal.
+        let bottom = xs[0]
         let top = xs[list.len(xs) - 1]
         let upper = lower(specs[i].cap, top + higher(3.0 * spread, specs[i].resolution))
         let mut ds = slopes(run.points, i)?
@@ -280,7 +333,7 @@ fn freeze(run: Run) -> Result[String, String] {
             string.push(mut out, ",\"max_slope\":\(decimal(cap))")
         }
         if i == RESIDENT {
-            if float.eq(xs[0], top) {
+            if float.eq(bottom, top) {
                 string.push(mut out, ",\"class\":\"exact\"")
             } else {
                 if float.gt(float.abs(slope), noise) {
@@ -295,6 +348,14 @@ fn freeze(run: Run) -> Result[String, String] {
     }
     string.push(mut out, "}}")
     Ok(take out)
+}
+
+fn unobserved(run: Run) -> String {
+    match list.len(run.points) {
+        0 => "; ceilings and slopes not yet observable (no sample after hour 2)",
+        1 | 2 => "; slopes not yet observable (fewer than 3 samples after hour 2)",
+        _ => "",
+    }
 }
 
 fn measured(run: Run, frozen: std.json.Json, complete: bool) -> Result[(), String] {

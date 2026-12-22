@@ -102,13 +102,26 @@ fn place(id: u64, fd: u64, pins: u64) -> String {
 }
 
 fn sample_row(a: String, b: String, at: u64) -> String {
-    "{\"kind\":\"sample\",\"elapsed_s\":\(at),\"hour\":0,\"places\":{\"A\":\(a),\"B\":\(b)},\"events\":[{\"event\":\"sigkill\"},{\"event\":\"enospc\"}]}"
+    "{\"kind\":\"sample\",\"elapsed_s\":\(at),\"hour\":0,\"places\":{\"A\":\(a),\"B\":\(b)},\"events\":[\(KILLED),\(FILLED)]}"
+}
+
+const KILLED: String =
+    "{\"event\":\"sigkill\",\"before_pid\":4,\"after_pid\":3,\"verified_exit\":0,\"debris_after_reclaim\":0,\"witness\":{\"last_op\":81,\"acked_loss\":0,\"recovered_unacknowledged\":false},\"inflight_op\":82}"
+
+const FILLED: String =
+    "{\"event\":\"enospc\",\"before_pid\":3,\"after_pid\":2,\"verified_exit\":0,\"debris_after_reclaim\":0,\"witness\":{\"last_op\":83,\"acked_loss\":0,\"recovered_unacknowledged\":false},\"fill_bytes\":4096,\"cut_headroom_bytes\":24576,\"kernel_errno\":28,\"store_errno\":28}"
+
+fn forge(raw: String, old: String, new: String) -> String {
+    let Some((head, tail)) = string.split_once(raw, old) else {
+        fail("missing \(old)")
+    }
+    "\(head)\(new)\(tail)"
 }
 
 const AT: String = "2026-01-01T00:00:00.000Z"
 
 const START: String =
-    "{\"kind\":\"start\",\"identity\":{},\"profile\":{\"mode\":\"dry\",\"required_events\":{\"sigkill\":1,\"enospc\":1}}}"
+    "{\"kind\":\"start\",\"place_b\":4,\"identity\":{},\"profile\":{\"mode\":\"dry\",\"required_events\":{\"sigkill\":1,\"enospc\":1}}}"
 
 const COMPLETE: String = "{\"kind\":\"complete\"}"
 
@@ -143,6 +156,167 @@ fn exact_checks_cover_both_places_and_crash_counts() {
     assert(receive(mut run, sample_row(place(3, 1, 0), b, 1)) == Error("N4 Place A restarted"))
     assert(receive(mut run, sample_row(a, place(2, 2, 0), 1)) == Error("N4 descriptors changed"))
     result.unwrap(receive(mut run, COMPLETE))
+}
+
+@test
+fn forged_place_rows_fail_their_own_gate() {
+    let clean = place(1, 1, 0)
+    let cases = [
+        ("\"p99_ms\":4", "\"p99_ms\":1000.5", "p99_ms outside absolute ceiling"),
+        (
+            "\"space_amplification\":1",
+            "\"space_amplification\":128.5",
+            "space_amplification outside absolute ceiling",
+        ),
+        ("\"oom_kill\":0", "\"oom_kill\":1", "closed descriptors or cgroup OOM"),
+        (
+            "\"closed_fds\":[]",
+            "\"closed_fds\":[\"/j-1 (deleted)\"]",
+            "closed descriptors or cgroup OOM",
+        ),
+        ("\"open_snapshots\":0", "\"open_snapshots\":1", "quiescent resources: open_snapshots"),
+        ("\"pins\":0", "\"pins\":1", "quiescent resources: pins"),
+        ("\"leases\":0", "\"leases\":1", "quiescent resources: leases"),
+        ("\"retired_packs\":0", "\"retired_packs\":1", "quiescent resources: retired_packs"),
+        ("\"m_files\":0", "\"m_files\":1", "quiescent resources: m_files"),
+        ("\"debris\":0", "\"debris\":1", "quiescent resources: debris"),
+    ]
+    for (old, new, reason) in cases {
+        for bad in [1u64, 2u64] {
+            let forged = forge(place(bad, 1, 0), old, new)
+            let (row, name) = if bad == 1 {
+                (sample_row(forged, place(2, 1, 0), 0), "A")
+            } else {
+                (sample_row(clean, forged, 0), "B")
+            }
+            let mut run = empty_run()
+            result.unwrap(receive(mut run, START))
+            assert(receive(mut run, row) == Error("N4 Place \(name) \(reason)"))
+        }
+    }
+    let edge = forge(
+        forge(clean, "\"p99_ms\":4", "\"p99_ms\":1000"),
+        "\"space_amplification\":1",
+        "\"space_amplification\":128",
+    )
+    let mut run = empty_run()
+    result.unwrap(receive(mut run, START))
+    assert(receive(mut run, sample_row(edge, place(2, 1, 0), 0)) == Ok(()))
+}
+
+@test
+fn fault_events_require_their_supervisor_witness() {
+    let row = sample_row(place(1, 1, 0), place(2, 1, 0), 0)
+    let replaced = "recovery does not replace Place B"
+    let dirty = "recovery is not clean"
+    let idle = "N4 sigkill has no matching operation in flight"
+    let roomy = "N4 enospc did not exhaust the volume"
+    let cases = [
+        ("\"before_pid\":4", "\"before_pid\":5", "N4 sigkill \(replaced)"),
+        ("\"after_pid\":3", "\"after_pid\":4", "N4 sigkill \(replaced)"),
+        ("\"before_pid\":3", "\"before_pid\":4", "N4 enospc \(replaced)"),
+        ("\"after_pid\":2", "\"after_pid\":7", "N4 Place B restarted without a recovery witness"),
+        ("\"verified_exit\":0", "\"verified_exit\":1", "N4 sigkill \(dirty)"),
+        ("\"debris_after_reclaim\":0", "\"debris_after_reclaim\":1", "N4 sigkill \(dirty)"),
+        ("\"acked_loss\":0", "\"acked_loss\":1", "N4 sigkill \(dirty)"),
+        (",\"inflight_op\":82", "", "invalid inflight_op"),
+        ("\"inflight_op\":82", "\"inflight_op\":0", clone(idle)),
+        ("\"inflight_op\":82", "\"inflight_op\":81", clone(idle)),
+        ("\"last_op\":81", "\"last_op\":82", clone(idle)),
+        ("\"kernel_errno\":28", "\"kernel_errno\":5", clone(roomy)),
+        ("\"store_errno\":28", "\"store_errno\":5", clone(roomy)),
+        (",\"store_errno\":28", "", "invalid store_errno"),
+        ("\"fill_bytes\":4096", "\"fill_bytes\":0", clone(roomy)),
+        ("\"cut_headroom_bytes\":24576", "\"cut_headroom_bytes\":24577", clone(roomy)),
+        ("\"event\":\"enospc\"", "\"event\":\"paused\"", "N4 unknown fault event paused"),
+    ]
+    for (old, new, reason) in cases {
+        let mut run = empty_run()
+        result.unwrap(receive(mut run, START))
+        assert(receive(mut run, forge(row, old, new)) == Error(clone(reason)))
+    }
+    let mut run = empty_run()
+    result.unwrap(receive(mut run, START))
+    let kept = forge(
+        forge(row, "\"last_op\":81", "\"last_op\":82"),
+        "\"recovered_unacknowledged\":false",
+        "\"recovered_unacknowledged\":true",
+    )
+    result.unwrap(receive(mut run, kept))
+    let quiet = "{\"kind\":\"sample\",\"elapsed_s\":1,\"hour\":0,\"places\":{\"A\":\(place(1,1,0)),\"B\":\(place(2,1,0))},\"events\":[]}"
+    assert(
+        receive(mut run, forge(quiet, "\"store_id\":\"2\"", "\"store_id\":\"9\""))
+            == Error("N4 Store ID changed"),
+    )
+}
+
+@test
+fn live_evaluation_names_the_gates_it_cannot_observe(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    let mut control = fixture("control", 24)
+    control.identity = "{}"
+    control.fds = "{\"A\":{\"pipe\":1},\"B\":{\"pipe\":1}}"
+    result.unwrap(save(d, "envelope", result.unwrap(freeze(control))))
+    let receipts = result.unwrap(fresh(d, "receipts"))
+    let mut b = book()
+    let begin = forge(START, "\"mode\":\"dry\"", "\"mode\":\"measured\"")
+    let _ = result.unwrap(emit(receipts, AT, mut b, begin))
+    let _ = result.unwrap(emit(receipts, AT, mut b, sample_row(place(1, 1, 0), place(2, 1, 0), 0)))
+    let quiet = "{\"kind\":\"sample\",\"elapsed_s\":0,\"hour\":9,\"places\":{\"A\":\(place(1,1,0)),\"B\":\(place(2,1,0))},\"events\":[]}"
+    for hour in 0u64 .. 6 {
+        if hour > 0 {
+            let timed = forge(quiet, "\"elapsed_s\":0", "\"elapsed_s\":\(hour*3600)")
+            let row = forge(timed, "\"hour\":9", "\"hour\":\(hour)")
+            let _ = result.unwrap(emit(receipts, AT, mut b, row))
+        }
+        let missing = if hour < 3 {
+            "; ceilings and slopes not yet observable (no sample after hour 2)"
+        } else if hour < 5 {
+            "; slopes not yet observable (fewer than 3 samples after hour 2)"
+        } else {
+            ""
+        }
+        assert(
+            command(d, ["evaluate", "receipts", "envelope"], true)
+                == Ok("N4 evaluate: \(hour+1) healthy samples\(missing)"),
+        )
+    }
+    let above = forge(
+        forge(quiet, "\"elapsed_s\":0", "\"elapsed_s\":21600"),
+        "\"hour\":9",
+        "\"hour\":6",
+    )
+    let _ = result.unwrap(emit(receipts, AT, mut b, forge(above, "\"vmas\":10", "\"vmas\":34")))
+    let refused = command(d, ["evaluate", "receipts", "envelope"], true)
+    if let Error(why) = refused {
+        assert(string.starts_with(why, "N4 vmas plateau exceeds "))
+    } else {
+        fail("a live ceiling breach passed")
+    }
+    result.unwrap(std.dir.remove_all(root, name))
+}
+
+@test
+fn one_resident_excursion_is_not_an_exact_control() {
+    let mut control = fixture("control", 24)
+    assert(string.contains(result.unwrap(freeze(control)), "\"class\":\"exact\""))
+    control.points[10].values[5] = 12288.0
+    assert(string.contains(result.unwrap(freeze(control)), "\"class\":\"zero-slope\""))
+}
+
+@test
+fn seed_setup_failures_do_not_look_like_a_rejected_leak(root: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(root, mut name))
+    for reason in ["cannot read stat", "expected fresh directory positive"] {
+        let Error(why) = prepare(d, d) else {
+            fail("seed control started without its process state")
+        }
+        assert(seed_exit(Error(why)) == (2, "positive control failed: \(reason)"))
+    }
+    assert(seed_exit(Ok("slope")) == (1, "slope"))
+    result.unwrap(std.dir.remove_all(root, name))
 }
 
 @test
