@@ -92,16 +92,23 @@ pkg fn group_limit(group: GroupHead) -> u64 noalloc {
 }
 
 fn acquire_ready(group: GroupHead, wait: bool) -> Result[bool, store.Error] waits {
+    if try_acquire(group)? {
+        return Ok(true)
+    }
+    if !wait {
+        return Ok(false)
+    }
+    match conn.receive(group.returned) {
+        Ok(()) => Ok(true),
+        Error(_) => Error(Poisoned(Closed)),
+    }
+}
+
+fn try_acquire(group: GroupHead) -> Result[bool, store.Error] {
     let credits = cell.get(group.credits)
     if credits != 0 {
         cell.set(group.credits, credits - 1)
         return Ok(true)
-    }
-    if wait {
-        return match conn.receive(group.returned) {
-            Ok(()) => Ok(true),
-            Error(_) => Error(Poisoned(Closed)),
-        }
     }
     match conn.try_receive(group.returned) {
         Ok(()) => Ok(true),
@@ -179,33 +186,88 @@ pkg fn seal_group_keep(
     }
     // The Log Unit can take Group before send returns.
     if prof.enabled() {
-        prof.mark(
-            prof.STAGE_LOG_ISSUE,
-            prof.EDGE_BEGIN,
-            prof.ENTITY_GROUP,
-            mark.last_frame,
-            0u64,
-            0u64,
-            prof.REASON_NONE,
-        )
+        log_issue_edge(mark.last_frame, prof.EDGE_BEGIN, prof.REASON_NONE)
     }
     match conn.send(sender, Group(take tail, mark.last_frame, mark.size, mark.frames)) {
         Ok(()) => Ok(()),
         Error(_) => {
             if prof.enabled() {
-                prof.mark(
-                    prof.STAGE_LOG_ISSUE,
-                    prof.EDGE_END,
-                    prof.ENTITY_GROUP,
-                    mark.last_frame,
-                    0u64,
-                    0u64,
-                    prof.REASON_ABANDONED,
-                )
+                log_issue_edge(mark.last_frame, prof.EDGE_END, prof.REASON_ABANDONED)
             }
             Error(Poisoned(Closed))
         },
     }
+}
+
+/// Hands the published prefix over if a credit and inbox room are free now, and
+/// keeps any draft after it. False leaves the group as it was.
+pkg fn try_seal_group(
+    group: GroupHead,
+    sender: core.Client[DirJournalMsg],
+) -> Result[bool, store.Error] {
+    let mark = cell.get(group.mark)
+    if mark.frames == 0 || group_over_chunk(group) || !try_acquire(group)? {
+        return Ok(false)
+    }
+    let batch = cell.with(
+        group.active,
+        mark.size,
+        fn(mut active: Bytes, take used: u64) -> Bytes {
+            let draft = int.saturating_sub(list.len(active), used)
+            take_group_batch(mut active, (used, draft))
+        },
+    )
+    if prof.enabled() {
+        log_issue_edge(mark.last_frame, prof.EDGE_BEGIN, prof.REASON_NONE)
+    }
+    match conn.try_send(sender, Group(take batch, mark.last_frame, mark.size, mark.frames)) {
+        Ok(()) => {
+            cell.set(
+                group.mark,
+                GroupMark(
+                    frames: 0,
+                    last_frames: mark.frames,
+                    size: 0,
+                    last_frame: mark.last_frame,
+                ),
+            )
+            Ok(true)
+        },
+        Error(Closed(_)) => {
+            if prof.enabled() {
+                log_issue_edge(mark.last_frame, prof.EDGE_END, prof.REASON_ABANDONED)
+            }
+            Error(Poisoned(Closed))
+        },
+        Error(Full(take unsent)) => {
+            if prof.enabled() {
+                log_issue_edge(mark.last_frame, prof.EDGE_END, prof.REASON_ABANDONED)
+            }
+            let Group(take prefix, ..) = take unsent else {
+                fail("store: the refused message is not the group")
+            }
+            let draft = cell.replace(group.active, take prefix)
+            cell.with(
+                group.active,
+                take draft,
+                fn(mut active: Bytes, take suffix: Bytes) {
+                    list.append(mut active, suffix)
+                },
+            )
+            cell.set(group.credits, cell.get(group.credits) + 1)
+            Ok(false)
+        },
+    }
+}
+
+fn log_issue_edge(last_frame: u64, edge: u64, reason: u64) {
+    prof.mark(prof.STAGE_LOG_ISSUE, edge, prof.ENTITY_GROUP, last_frame, 0u64, 0u64, reason)
+}
+
+// Whether the published prefix needs more than one message, which can wait for
+// inbox room.
+pkg fn group_over_chunk(group: GroupHead) -> bool {
+    cell.get(group.mark).size > order.min(group.max_bytes, LOG_UNIT_CHUNK)
 }
 
 // Whether a published frame has not been handed to the Log Unit yet.

@@ -604,3 +604,69 @@ fn journal_refused_group_suffix(
     }
     close(take reopened)
 }
+
+// A held append keeps both submission credits out. Commits past them and reads
+// of another table must still finish, and the acks alone must carry the
+// commits left behind to the disk in order.
+@test
+fn journal_held_append_serves(tasks: Tasks, r: Random) -> Result[(), Error] waits {
+    let (c, _) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 262144)
+    let (arm, gates): (Sender[std.sim.fs.Hold], Receiver[std.sim.fs.Hold]) = channel.new(1)
+    let disk = task.spawn(
+        tasks,
+        bytes 16777216,
+        JournalGate(tasks, wake: d, port: take port, gates: take gates, clock: c, refuse: false),
+        journal_gate_server,
+    )
+    let options = journal_crash_options()
+    let mut db = open_funded(tasks, d, c, r, options)?
+    let (
+        rows,
+        other,
+    ) = law_pair(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+        "other",
+        std.codec.key_u64(),
+        std.codec.of_u64(),
+    )?
+    let settled = journal_put_ticket(mut db, other, 1)?
+    durable(mut db, settled)?
+    let Some(UnitSync(synced)) = sync_notices(mut db) else {
+        fail("a directory Store reports syncs")
+    }
+    let (held, started): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1)
+    result
+        .unwrap(channel.send(
+        arm,
+        std.sim.fs.Hold(scope: Appends, stage: BeforeIssue, release: take held),
+    ))
+    let first = journal_put_ticket(mut db, rows, 0)?
+    let release = result.unwrap(channel.receive(started))
+    let mut last = first
+    for key in 1u64 .. 8 {
+        last = journal_put_ticket(mut db, rows, key)?
+        acknowledge(mut db)?
+        assert(get(reader(db)?, snapshot(db), other, 1)? == Some(11u64))
+        assert(!ticket_acknowledged(db, first)?)
+    }
+    assert(journal.group_pending(journal.draft_group(dir_state(disk_state(db)))))
+    result.unwrap(channel.send(release, ()))
+    while !ticket_acknowledged(db, last)? forever {
+        result.unwrap(conn.receive(synced))
+        acknowledge(mut db)?
+    }
+    close_without_cut(take db)?
+    let mut reopened = open_funded(tasks, d, c, r, options)?
+    let recovered = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rd = reader(reopened)?
+    for key in 0u64 .. 8 {
+        assert(get(rd, snapshot(reopened), recovered, key)? == Some(key + 10))
+    }
+    close(take reopened)?
+    let _ = sim_disk_unmount(take d, take disk)
+    Ok(())
+}
