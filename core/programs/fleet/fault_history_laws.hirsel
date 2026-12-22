@@ -1,0 +1,430 @@
+type PilotPath: key = Direct | RelayOnly | Mixed | Degraded | SharedFailure
+
+const PILOT_RELAY: Ip = V4(127, 0, 0, 7)
+
+type PilotRelay = Task[(u64, u64)]
+
+fn pilot_copy(take job: (ReadHalf, WriteHalf, u64)) -> u64 waits {
+    let (take source, take target, fragment) = take job
+    let mut input = take source
+    let mut output = take target
+    let mut buf: Bytes = list.with_capacity(fragment)
+    let mut sent = 0u64
+    loop {
+        list.clear(mut buf)
+        let Ok(n) = host.recv_bounded(mut input, mut buf, fragment, Never) else {
+            break
+        }
+        if n == 0 {
+            break
+        }
+        if let Error(_) = std.net.send_all(mut output, buf, b"", Never) {
+            break
+        }
+        sent += n
+    }
+    sent
+}
+
+fn pilot_relay(take job: (Listener, Socket, Tasks, u64)) -> (u64, u64) waits {
+    let (take listener, take upstream, tasks, fragment) = take job
+    let mut listening = take listener
+    let (take downstream, peer) = result.unwrap(host.accept(mut listening, Never))
+    assert(peer.ip == std.net.LOCALHOST_V4)
+    let (take requests, take replies) = net.split(take downstream)
+    let (take back, take toward) = net.split(take upstream)
+    let reverse = task.spawn(tasks, bytes 65536, (take back, take replies, fragment), pilot_copy)
+    let sent = pilot_copy((take requests, take toward, fragment))
+    (sent, result.unwrap(task.join(take reverse)))
+}
+
+fn pilot_blocked(env: SeatWorld, address: Addr) waits {
+    let Error(Reset) = host.connect(env.network, address, Never) else {
+        fail("a disabled route still admitted the client")
+    }
+}
+
+// The relay carries the actual Front byte stream. Refuse the direct leg while
+// it is selected so that a reconnect cannot silently bypass the relay.
+fn pilot_connect(
+    env: SeatWorld,
+    address: Addr,
+    seed: u64,
+    via: bool,
+    fragment: u64,
+    resume: Option[runner.wire_client.Resume],
+) -> (runner.client.Client, Option[PilotRelay]) waits {
+    let n = env.network
+    let mut relay: Option[PilotRelay] = None
+    let mut target = address
+    if via {
+        result.unwrap(std.sim.net.cut(n, std.net.LOCALHOST_V4, address.ip, Break))
+        pilot_blocked(env, address)
+        result.unwrap(std.sim.net.connect_as(n, PILOT_RELAY))
+        let upstream = result.unwrap(host.connect(n, address, Never))
+        result.unwrap(std.sim.net.connect_as(n, std.net.LOCALHOST_V4))
+        let (
+            take listener,
+            bound,
+        ) = result.unwrap(host.listen(n, Addr(ip: PILOT_RELAY, port: 0), 1))
+        target = bound
+        relay = Some(task.spawn(
+            env.tasks,
+            bytes 131072,
+            (take listener, take upstream, env.tasks, fragment),
+            pilot_relay,
+        ))
+    }
+    let connected = resume_seat_client(n, env.tasks, env.time, target, seed, resume)
+    (take connected, take relay)
+}
+
+fn pilot_close(
+    env: SeatWorld,
+    take client: runner.client.Client,
+    take relay: Option[PilotRelay],
+    out: Stdout,
+) waits {
+    runner.client.close(take client)
+    if let Some(take job) = take relay {
+        let (sent, received) = result.unwrap(task.join(take job))
+        assert(sent > 0 && received > 0)
+        seat_witness(Some(out), "relay sent=\(sent) received=\(received)")
+        result.unwrap(std.sim.net.restore(env.network, std.net.LOCALHOST_V4, env.address))
+    }
+}
+
+fn pilot_shared_loss(env: SeatWorld, address: Addr) waits {
+    let now = disruption.WINDOW
+    let peers: List[
+        disruption.Peer,
+    ] = [
+        observer_peer(1, "west", Some(0)),
+        observer_peer(2, "west", Some(0)),
+        observer_peer(3, "north", Some(now)),
+        observer_peer(4, "east", Some(now)),
+    ]
+    let mut observer = disruption.start(9, now, 1, None)
+    let probes = disruption.sample(mut observer, now, 1, peers, [], true)
+    assert(list.len(probes) == 4)
+    result.unwrap(std.sim.net.connect_as(env.network, PILOT_RELAY))
+    for p in probes {
+        pilot_blocked(env, address)
+        disruption.observe_transit(mut observer, p, Some([Relay(7)]), Some([]))
+    }
+    result.unwrap(std.sim.net.connect_as(env.network, std.net.LOCALHOST_V4))
+    let _ = disruption.sample(mut observer, now, 1, peers, timeout_all(probes), false)
+    let status = disruption.status(observer)
+    assert(
+        status.eligible == 2 && status.unknown == 2 && status.suspect == 0 && status.trip == None,
+    )
+}
+
+type PilotLog {
+    history: std.sim.history.History,
+    out: Stdout,
+    acks: u64,
+    reads: u64,
+    version: u64,
+}
+
+type PilotTransfer {
+    log: PilotLog,
+    path: PilotPath,
+    pending: runner.client.Pending,
+    key: Bytes,
+    relay: Option[PilotRelay],
+}
+
+fn pilot_intent(log: PilotLog, client: runner.client.Client, payload: Bytes) -> Bytes waits {
+    let pos = runner.client.resume_at(client)
+    let mut key = result
+        .unwrap(store.stream_key_bytes(store.StreamKey(caller: clone(pos.caller), id: pos.stream)))
+    list.put_word_le(mut key, pos.next)
+    let digest = std.sha256.hex(payload)
+    seat_witness(
+        Some(
+            log.out,
+        ), "intent order=\(log.acks) key=\(key:x) append=51 payload=\(payload:x) sha256=\(digest)",
+    )
+    take key
+}
+
+fn pilot_version(at: u64) -> Bytes {
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, at)
+    take raw
+}
+
+fn pilot_commit(mut log: PilotLog, key: Bytes, at: u64, prefix: Bytes) {
+    std
+        .sim
+        .history
+        .check(std.sim.history.committed(mut log.history, clone(key), at, pilot_version(at)))
+    std.sim.history.model(mut log.history, at, clone(prefix))
+    log.version = at
+}
+
+fn pilot_reply(mut log: PilotLog, key: Bytes, at: u64, value: u64) waits {
+    std
+        .sim
+        .history
+        .check(std.sim.history.reply(mut log.history, 1, key, at, Some(pilot_version(value))))
+    seat_witness(Some(log.out), "reply key=\(key:x) at=\(at) result=\(value)")
+}
+
+fn pilot_read(
+    mut log: PilotLog,
+    mut client: runner.client.Client,
+    tasks: Tasks,
+    reopened: bool,
+) waits {
+    let request = std.sim.history.request(log.history, 1, Fresh)
+    let target = runner.client.query_entry(seat_value, runner.slots())
+    let seen = result.unwrap(runner.client.fence(mut client, target, 51, tasks, 5000))
+    let value = option.unwrap(clone(seen.value))
+    seat_witness(
+        Some(
+            log.out,
+        ), "read version=\(seen.version) prefix=\(value:x) sha256=\(std.sha256.hex(value))",
+    )
+    if reopened {
+        std.sim.history.check(std.sim.history.recovered(log.history, seen.version))
+    }
+    std.sim.history.check(std.sim.history.read(mut log.history, request, seen.version, value))
+    assert(seen.version == log.version)
+    log.reads += 1
+}
+
+fn pilot_before(
+    env: SeatWorld,
+    first: RunningSeat,
+    path: PilotPath,
+    out: Stdout,
+) -> (runner.client.Client, SeatAck, Option[PilotTransfer]) waits {
+    let mut log = PilotLog(history: std.sim.history.new(9272), out, acks: 0, reads: 0, version: 0)
+    let via = path != Direct
+    let fragment = if path == Degraded {
+        7u64
+    } else {
+        4096u64
+    }
+    let (take opened, take hop) = pilot_connect(env, first.address, 9291, via, fragment, None)
+    let mut client = take opened
+    let mut relay = take hop
+    let initial = pilot_intent(log, client, b"A")
+    let ack = seat_ack(mut client, 51, b"A")
+    pilot_commit(mut log, initial, ack.version, b"A")
+    pilot_reply(mut log, initial, ack.version, ack.version)
+    log.acks += 1
+    if path == Mixed {
+        let resume = runner.wire_client.Resume(
+            caller: clone(ack.caller),
+            stream: ack.stream,
+            next: ack.position,
+        )
+        pilot_close(env, take client, take relay, out)
+        client = resume_seat_client(
+            env.network,
+            env.tasks,
+            env.time,
+            first.address,
+            9293,
+            Some(resume),
+        )
+        relay = None
+        let again = seat_ack(mut client, 51, b"A")
+        pilot_reply(mut log, initial, again.version, again.version)
+    }
+    pilot_read(mut log, mut client, env.tasks, false)
+    let key = pilot_intent(log, client, b"X")
+    let peer = if option.is_some(relay) {
+        PILOT_RELAY
+    } else {
+        std.net.LOCALHOST_V4
+    }
+    result.unwrap(std.sim.net.cut(env.network, first.address.ip, peer, Stall))
+    let Error(
+        Unsettled(take pending),
+    ) = runner.client.call(
+        mut client,
+        runner.client.transact_entry(seat_write),
+        (51u64, b"X"),
+        500,
+    ) else {
+        fail("the cut did not lose a transaction reply")
+    }
+    seat_witness(Some(out), "unsettled key=\(key:x)")
+    if path == SharedFailure {
+        pilot_shared_loss(env, first.address)
+        seat_witness(Some(out), "shared relay unknown=2 suspect=0")
+    }
+    let alternate = path == Mixed || path == SharedFailure
+    if alternate {
+        result.unwrap(std.sim.net.cut(env.network, first.address.ip, peer, Break))
+    } else {
+        result.unwrap(std.sim.net.restore(env.network, first.address.ip, peer))
+    }
+    pilot_close(env, take client, take relay, out)
+    let (
+        take connected,
+        take reader_hop,
+    ) = pilot_connect(
+        env,
+        first.address,
+        9294,
+        path == Mixed || path == RelayOnly || path == Degraded,
+        fragment,
+        None,
+    )
+    let mut reader = take connected
+    let committed = ack.version + 1
+    pilot_commit(mut log, key, committed, b"AX")
+    pilot_read(mut log, mut reader, env.tasks, false)
+    if alternate {
+        result.unwrap(std.sim.net.restore(env.network, first.address.ip, peer))
+    }
+    let transfer = PilotTransfer(
+        log: take log,
+        path,
+        pending: take pending,
+        key: take key,
+        relay: take reader_hop,
+    )
+    (take reader, take ack, Some(take transfer))
+}
+
+fn pilot_recover(
+    take transfer: PilotTransfer,
+    take client: runner.client.Client,
+    take first: RunningSeat,
+    fleet: SeatFleet,
+    env: SeatWorld,
+    mut b: SeatHost,
+    orders: List[platform.launcher.Request],
+    destination: SeatWorld,
+    mut observer: s3.Client,
+) -> (fleet_kernel.move_kernel.HeadView, ReadHead) waits {
+    let PilotTransfer(
+        log: take before,
+        path,
+        pending: take pending,
+        key: take key,
+        relay: take hop,
+    ) = take transfer
+    let mut log = take before
+    let id = first.store_id
+    let mut isolated: Option[RunningSeat] = None
+    pilot_close(env, take client, take hop, log.out)
+    cut_incumbent(fleet, env, first.address)
+    if path == SharedFailure {
+        isolated = Some(take first)
+    } else {
+        let RunningSeat(
+            job: take job,
+            ingress: take ingress,
+            stop: take stop,
+            output: take control,
+            ..,
+        ) = take first
+        let Error(Cancelled(_)) = task.cancel_join(take job) else {
+            fail("the incumbent was not running at the crash")
+        }
+        let _ = task.cancel_join(take ingress)
+        drop(take stop)
+        drop(take control)
+        seat_witness(Some(log.out), "incumbent cancelled with bucket isolated")
+    }
+    let opening = start_seat(mut b, orders, destination, 9282)
+    let second = select_seat(mut b, take opening, destination)
+    assert(second.store_id == id && second.head.pair.epoch == 2)
+    let after = read_claim_head(mut observer)
+    let (
+        take next,
+        take relay,
+    ) = pilot_connect(
+        destination,
+        second.address,
+        9295,
+        path == RelayOnly || path == Degraded,
+        4096,
+        None,
+    )
+    let mut successor = take next
+    pilot_read(mut log, mut successor, destination.tasks, true)
+    let entry = runner.client.transact_entry(seat_write)
+    for attempt in 0u64 .. 2 {
+        let repeated = result
+            .unwrap(runner.client.settle(mut successor, entry, clone(pending), 5000))
+        let Returned(Ok(at)) = view repeated.answer else {
+            fail("the replacement did not recover the lost result")
+        }
+        pilot_reply(mut log, key, repeated.version, at)
+        if attempt == 0 {
+            log.acks += 1
+        }
+        pilot_read(mut log, mut successor, destination.tasks, false)
+    }
+    let last = pilot_intent(log, successor, b"B")
+    let advanced = seat_ack(mut successor, 51, b"B")
+    assert(advanced.version == log.version + 1)
+    pilot_commit(mut log, last, advanced.version, b"AXB")
+    pilot_reply(mut log, last, advanced.version, advanced.version)
+    log.acks += 1
+    pilot_close(destination, take successor, take relay, log.out)
+    if let Some(take old) = take isolated {
+        heal_incumbent(fleet, env, old.address.ip)
+        let mut reconnected = seat_client(env.network, env.tasks, env.time, old.address, 9296)
+        probe_old_seat(mut reconnected, mut observer)
+        runner.client.close(take reconnected)
+        let _ = wait_old_seat(take old)
+    }
+    let (
+        take connected,
+        take reader_hop,
+    ) = pilot_connect(
+        destination,
+        second.address,
+        9297,
+        path == RelayOnly || path == Degraded,
+        4096,
+        None,
+    )
+    let mut fresh = take connected
+    if path == SharedFailure {
+        reject_old_value(mut fresh, destination.tasks)
+        seat_witness(Some(log.out), "healed incumbent refused, stale row absent")
+    }
+    pilot_read(mut log, mut fresh, destination.tasks, false)
+    assert(log.acks == 3 && log.reads == 6)
+    pilot_close(destination, take fresh, take reader_hop, log.out)
+    let head = clone(second.head)
+    let ended = wait_old_seat(take second)
+    let Code(0i32) = ended.status else {
+        fail("replacement failed to stop cleanly")
+    }
+    seat_witness(
+        Some(
+            log.out,
+        ), "recovered store=\(id.hi)/\(id.lo) epoch=\(head.pair.epoch) acked=\(log.acks) reads=\(log.reads) effects=3",
+    )
+    (take head, take after)
+}
+
+@test
+fn fleet_fault_history(tasks: Tasks, tel: Telemetry, out: Stdout) -> Result[(), ()] waits {
+    let paths: List[
+        (PilotPath, String),
+    ] = [
+        (Direct, "direct"),
+        (RelayOnly, "relay-only"),
+        (Mixed, "mixed"),
+        (Degraded, "degraded"),
+        (SharedFailure, "shared-failure"),
+    ]
+    for (path, name) in paths {
+        seat_witness(Some(out), "path=\(name)")
+        let _ = run_move_seats(tasks, tel, None, FaultHistory(path), Some(out))
+    }
+    Ok(())
+}
