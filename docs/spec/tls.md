@@ -98,7 +98,9 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
   clock. It cannot be turned off. Hirsel checks no revocation; on iOS the system evaluator
   still applies its own local trust policy (revocation and distrust data it already holds,
   certificate transparency), with network fetch off, and a chain it rejects is a mapped
-  certificate failure.
+  certificate failure. RSA keys in peer certificates and handshake signatures must have a
+  modulus of 2,048 to 8,192 bits, which is stricter than `core.rsa`'s 256-byte (2,041-bit)
+  floor ([core cryptography](core-crypto.md#signature-verification)).
 - **ALPN.** `alpn` offers the entries in order of preference under RFC 7301 §3.1.
   Each entry is 1 to 255 bytes (RFC 7301 §3.1), no entry appears twice, and the list
   holds at most [`host.tls.alpn_count`](../operator-settings.md#host-tls-alpn-count)
