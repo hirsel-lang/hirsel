@@ -1,0 +1,198 @@
+type Suite {
+    tasks: Tasks,
+    cli: Exec,
+    repo: Dir,
+    work: Dir
+}
+
+type Reply: send {
+    stdout: String,
+    stderr: String
+}
+
+const FIXTURES: String = "tools/tests/optimization/fixtures"
+
+fn want(ok: bool, why: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(clone(why))
+    }
+}
+
+fn text(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = ""
+    std.file.read_string(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn put(d: Dir, path: String, data: String) -> Result[(), String] waits {
+    std.file.write(d, path, string.as_bytes(data)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn hirsel(s: Suite, words: List[String], code: u8) -> Result[Reply, String] waits {
+    let mut argv: List[Bytes] = []
+    let mut shown = "hirsel"
+    for word in words {
+        string.push(mut shown, " \(word)")
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let launch = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let res = std.exec.output(s.tasks, s.cli, launch, bytes 16777216, bytes 4194304, Never)
+        ?=> |_| "cannot run \(shown)"
+    if res.stdout.truncated || res.stderr.truncated {
+        return Error("\(shown): output truncated")
+    }
+    let stdout = string.lossy_utf8(res.stdout.data)
+    let stderr = string.lossy_utf8(res.stderr.data)
+    match res.termination {
+        Exited(n) => if n == code {
+            Ok(Reply(stdout: take stdout, stderr: take stderr))
+        } else {
+            Error("\(shown): expected exit \(code), got \(n): \(stdout)\(stderr)")
+        },
+        _ => Error("\(shown): did not exit: \(stdout)\(stderr)"),
+    }
+}
+
+fn bytes_of(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn fixture(s: Suite, name: String, to: String) -> Result[(), String] waits {
+    put(s.work, to, text(s.repo, "\(FIXTURES)/\(name)")?)
+}
+
+// Stages a package a consumer would own. Its sources are `(fixture, path, module)`.
+fn stage(
+    s: Suite,
+    dir: String,
+    name: String,
+    grants: String,
+    sources: List[(String, String, String)],
+) -> Result[(), String] waits {
+    let mut listed = ""
+    for (from, path, module) in sources {
+        let folder = match std.string.split_once(path, "/") {
+            Some((parent, _)) => "\(dir)/\(parent)",
+            None => clone(dir),
+        }
+        let _ = std.dir.create_dir_all(s.work, folder) ?=> |_| "cannot create \(folder)"
+        fixture(s, from, "\(dir)/\(path)")?
+        string.push(mut listed, "(\"\(path)\", \"\(module)\"), ")
+    }
+    put(
+        s
+            .work, "\(dir)/hirsel.hdata", "pkg_v1.Package(name: \"local/\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(listed)], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(module: Some(\"main\"), grants: Some([\(grants)]))))\n",
+    )?
+    let _ = hirsel(s, ["lock", clone(dir), "--offline"], 0)?
+    Ok(())
+}
+
+fn get(doc: String, at: String) -> Result[String, String] {
+    region r {
+        let tree = std.json.parse(r, doc) ?=> |_| "not a JSON document: \(doc)"
+        let mut out = ""
+        if let Some(found) = std.json.pointer(tree, at) {
+            std.json.push_canonical(mut out, found) ?=> |_| "\(at): not canonical JSON"
+        }
+        Ok(take out)
+    }
+}
+
+fn get_text(doc: String, at: String) -> Result[String, String] {
+    region r {
+        let tree = std.json.parse(r, doc) ?=> |_| "not a JSON document: \(doc)"
+        let mut out = ""
+        if let Some(found) = std.json.pointer(tree, at) {
+            if let Some(value) = std.json.as_text(found) {
+                string.push(mut out, value)
+            }
+        }
+        Ok(take out)
+    }
+}
+
+fn items(doc: String, at: String) -> Result[List[String], String] {
+    region r {
+        let tree = std.json.parse(r, doc) ?=> |_| "not a JSON document: \(doc)"
+        let mut out: List[String] = []
+        let count = match std.json.pointer(tree, at) {
+            Some(found) => std.json.array_len(found),
+            None => None,
+        }
+        let Some(n) = count else {
+            return Error("\(at): expected an array in \(doc)")
+        }
+        for i in 0 .. n {
+            let mut item = ""
+            if let Some(found) = std.json.pointer(tree, "\(at)/\(i)") {
+                std.json.push_canonical(mut item, found) ?=> |_| "\(at)/\(i): not canonical JSON"
+            }
+            list.push(mut out, take item)
+        }
+        Ok(take out)
+    }
+}
+
+fn expect(doc: String, at: String, value: String) -> Result[(), String] {
+    let got = get(doc, at)?
+    want(got == value, "\(at): expected \(value), got \(got) in \(doc)")
+}
+
+fn number(doc: String, at: String) -> Result[u64, String] {
+    let shown = get(doc, at)?
+    let value = int.parse_uint(shown, 10) ?=> |_| "\(at): expected a count, got \(shown)"
+    Ok(value)
+}
+
+fn check(s: Suite, mode: String) -> Result[(), String] waits {
+    match mode {
+        "hotspot" => hotspot(s),
+        "rewrite" => rewrite(s),
+        "release" => release(s),
+        "unmatched" => unmatched(s),
+        "code" => code(s),
+        "residue" => residue(s),
+        "proof" => proof(s),
+        _ => Error("expected hotspot, rewrite, release, unmatched, code, residue or proof"),
+    }
+}
+
+pub fn main(
+    a: Args,
+    tasks: Tasks,
+    cli: Exec,
+    repo: Dir,
+    work: Dir,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if args.len(a) == 0 {
+        let _ = stderr.write_line(err, "expected CHECK...")
+        return Error(Exit(status: 2))
+    }
+    let s = Suite(tasks: tasks, cli: cli, repo: repo, work: work)
+    let mut failed = false
+    for i in 0 .. args.len(a) {
+        if let Some(mode) = args.get(a, i) {
+            if let Error(why) = check(s, mode) {
+                let _ = stderr.write_line(err, "\(mode): \(why)")
+                failed = true
+            }
+        }
+    }
+    if failed {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

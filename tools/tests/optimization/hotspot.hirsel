@@ -1,0 +1,262 @@
+const KERNEL: String = "local/hot@1/kernel/divide"
+
+const FACTS: String =
+    "function\tloop_headers\tblock\tinstruction\tsite\tkind\tstatus\toutcome\tfact"
+
+const INPUTS: String =
+    "{\"core\":{\"name\":\"core\",\"version\":\"1\"},\"packages\":[{\"package\":{\"name\":\"local/hot\",\"version\":\"1\"},\"sources\":[{\"file\":\"kernel.hirsel\",\"modules\":[\"kernel\"],\"signatures\":false}],\"dependencies\":[]}]}"
+
+fn consumer(s: Suite, dir: String, program: String, kernel: String) -> Result[(), String] waits {
+    stage(
+        s,
+        dir,
+        "hot",
+        "Stdout",
+        [
+            ("\(program).hirsel", "main.hirsel", "main"),
+            ("\(kernel).hirsel", "kernel.hirsel", "kernel"),
+        ],
+    )
+}
+
+// Captures one release run on the software clock, which every host can sample. Returns the
+// program's own output.
+fn capture(s: Suite, dir: String, extra: List[String]) -> Result[String, String] waits {
+    let mut words: List[String] = ["prof", "run", clone(dir), "--release", "--pmu", "cpu-clock"]
+    for word in extra {
+        list.push(mut words, clone(word))
+    }
+    list.push(mut words, "--out")
+    list.push(mut words, "\(dir).hprof")
+    let Reply(stdout: take out, stderr: _) = hirsel(s, words, 0)?
+    Ok(take out)
+}
+
+fn query(s: Suite, words: List[String]) -> Result[String, String] waits {
+    let mut all: List[String] = ["prof"]
+    for word in words {
+        list.push(mut all, clone(word))
+    }
+    list.push(mut all, "--json")
+    let Reply(stdout: take out, stderr: _) = hirsel(s, all, 0)?
+    Ok(take out)
+}
+
+fn absent(d: Dir, path: String) -> Result[(), String] waits {
+    match host.stat(d, clone(path)) {
+        Error(NotFound) => Ok(()),
+        _ => Error("\(path) exists after a refusal"),
+    }
+}
+
+// Builds `dir` into `out` with a detached debug file and returns that file's path.
+fn with_debug(s: Suite, dir: String, out: String) -> Result[String, String] waits {
+    let _ = std.dir.create_dir_all(s.work, out) ?=> |_| "cannot create \(out)"
+    let _ = hirsel(
+        s,
+        ["build", clone(dir), "--release", "--report-frames", "-o", "\(out)/image"],
+        0,
+    )?
+    let mut found: List[String] = []
+    let place = std.dir.narrow(s.work, out) ?=> |_| "cannot open \(out)"
+    std.dir.glob(place, mut found, ".build-id/*/*.debug") ?=> |_| "cannot list \(out)/.build-id"
+    want(list.len(found) == 1, "\(out): expected one debug file, got \(list.len(found))")?
+    Ok("\(out)/\(found[0])")
+}
+
+fn hotspot(s: Suite) -> Result[(), String] waits {
+    consumer(s, "hot", "hot", "kernel")?
+    consumer(s, "other", "hot", "slower")?
+    let debug = with_debug(s, "hot", "hot-image")?
+    let wrong = with_debug(s, "other", "other-image")?
+
+    let refused = hirsel(
+        s,
+        [
+            "prof",
+            "run",
+            "hot",
+            "--release",
+            "--pmu",
+            "cpu-clock",
+            "--debug",
+            clone(wrong),
+            "--out",
+            "hot.hprof",
+        ],
+        2,
+    )?
+    want(
+        string.contains(
+            refused.stderr,
+            "does not match the captured executable",
+        ), "debug data of another image: \(refused.stderr)",
+    )?
+    absent(s.work, "hot.hprof")?
+    let _ = capture(s, "hot", ["--debug", clone(debug)])?
+
+    let top = query(s, ["top", "hot.hprof"])?
+    want(
+        get_text(top, "/result/result/rows/0/function")?
+            == KERNEL, "the division is not the hotspot: \(top)",
+    )?
+    let image = std.sha256.hex_of(std.sha256.hash(bytes_of(s.work, "hot-image/image")?))
+    let note = query(s, ["annotate", "hot.hprof", clone(KERNEL)])?
+    want(
+        get_text(note, "/result/quality/image_digest")?
+            == image, "the capture does not name the built image \(image)",
+    )?
+    expect(note, "/result/quality/precise_ip", "{\"cpu-clock\":0}")?
+    let _ = number(note, "/result/quality/samples_lost")?
+    let _ = number(note, "/result/quality/unresolved_samples")?
+    let mut sampled = 0u64
+    let mut costed = false
+    for row in items(note, "/result/result/rows")? {
+        want(
+            get_text(row, "/file")?
+                == "kernel.hirsel", "a row outside the selected definition: \(row)",
+        )?
+        for cpu in items(row, "/cpu")? {
+            want(get_text(cpu, "/measurement_basis")? == "dynamic", "samples not dynamic: \(cpu)")?
+            sampled += number(cpu, "/self_total")?
+        }
+        for remark in items(row, "/remarks")? {
+            want(
+                get_text(remark, "/measurement_basis")? == "static", "remark not static: \(remark)",
+            )?
+            want(get(remark, "/self_total")? == "", "a remark carries samples: \(remark)")?
+            costed = costed || number(remark, "/residual_cost/insns")? > 0
+        }
+    }
+    let total = number(top, "/result/result/rows/0/self_total")?
+    want(sampled == total, "annotated \(sampled) of the \(total) sampled in \(KERNEL)")?
+    want(costed, "no static cost for \(KERNEL): \(note)")?
+    twins(s)
+}
+
+// Two files share a name, so a short path names neither.
+fn twins(s: Suite) -> Result[(), String] waits {
+    stage(
+        s,
+        "twins",
+        "twins",
+        "Stdout",
+        [
+            ("twins.hirsel", "main.hirsel", "main"),
+            ("kernel.hirsel", "left/work.hirsel", "left"),
+            ("kernel.hirsel", "right/work.hirsel", "right"),
+        ],
+    )?
+    let _ = capture(s, "twins", [])?
+    let refused = hirsel(s, ["prof", "annotate", "twins.hprof", "work.hirsel:1", "--json"], 2)?
+    want(
+        string.contains(
+            refused.stderr,
+            "ambiguous source path \"work.hirsel\"",
+        ), "an ambiguous path: \(refused.stderr)",
+    )?
+    for side in ["left", "right"] {
+        let note = query(s, ["annotate", "twins.hprof", "\(side)/work.hirsel:1"])?
+        let rows = items(note, "/result/result/rows")?
+        want(list.len(rows) == 1, "\(side)/work.hirsel:1: expected one row in \(note)")?
+        want(
+            get_text(rows[0], "/file")? == "\(side)/work.hirsel"
+                && number(rows[0], "/cpu/0/sample_count")?
+                    > 0, "samples of another file: \(rows[0])",
+        )?
+    }
+    Ok(())
+}
+
+fn unmatched(s: Suite) -> Result[(), String] waits {
+    consumer(s, "unmatched", "hot", "kernel")?
+    let _ = capture(s, "unmatched", [])?
+    for selector in ["local/hot@1/kernel/absent", "absent.hirsel:2"] {
+        let refused = hirsel(
+            s,
+            ["prof", "annotate", "unmatched.hprof", clone(selector), "--json"],
+            2,
+        )?
+        want(string.contains(refused.stderr, selector), "\(selector): \(refused.stderr)")?
+    }
+    Ok(())
+}
+
+fn code(s: Suite) -> Result[(), String] waits {
+    consumer(s, "code", "hot", "kernel")?
+    consumer(s, "code-other", "hot", "slower")?
+    let wrong = with_debug(s, "code-other", "code-other-image")?
+    let _ = capture(s, "code", [])?
+    let words: List[String] = ["prof", "annotate", "code.hprof", clone(KERNEL), "--code"]
+    let shown = hirsel(s, words, 0)?.stdout
+    // x86-64 and AArch64 both divide u64 with an instruction named in this list.
+    want(
+        string.contains(shown, "kernel.hirsel:2:")
+            && (
+                string.contains(shown, "div ") || string.contains(shown, "udiv ")
+            ), "no final division instruction at its source: \(shown)",
+    )?
+    let note = query(s, ["annotate", "code.hprof", clone(KERNEL), "--code"])?
+    want(
+        get_text(note, "/result/result/measurement_separation")?
+            == "static_and_dynamic_never_combined", "code mixed with samples: \(note)",
+    )?
+    let refused = hirsel(
+        s,
+        ["prof", "annotate", "code.hprof", clone(KERNEL), "--code", "--debug", clone(wrong)],
+        2,
+    )?
+    want(string.contains(refused.stderr, "does not match"), "another image: \(refused.stderr)")
+}
+
+fn residue_of(s: Suite, module: String, code: u8) -> Result[Reply, String] waits {
+    hirsel(
+        s,
+        [
+            "prof",
+            "residue",
+            clone(module),
+            "--inputs",
+            "inputs.json",
+            "--store",
+            "store",
+            "-o",
+            "checks.tsv",
+            "--",
+            "divide",
+        ],
+        code,
+    )
+}
+
+fn residue(s: Suite) -> Result[(), String] waits {
+    put(s.work, "inputs.json", INPUTS)?
+    fixture(s, "kernel.hirsel", "kernel.hirsel")?
+    let _ = residue_of(s, "local/hot@1/kernel", 0)?
+    let table = text(s.work, "checks.tsv")?
+    let Some((header, rows)) = std.string.split_once(table, "\n") else {
+        return Error("empty residue table")
+    }
+    want(header == FACTS, "residue header: \(header)")?
+    let mut open = false
+    let mut at = 0u64
+    while let Some((row, next)) = std.string.next_split(rows, at, "\n") {
+        open = open
+            || (
+                string.starts_with(row, "\(KERNEL)\t\tb")
+                    && string.contains(row, "kernel.hirsel:2:")
+                    && string.contains(row, "arithmetic\topen\tkept\t")
+                    && string.contains(row, "!= 0")
+            )
+        at = next
+    }
+    want(open, "no open nonzero-divisor fact: \(rows)")?
+    let refused = residue_of(s, "invalid", 2)?
+    want(
+        string.contains(
+            refused.stderr,
+            "divide: invalid definition path",
+        ), "an invalid module: \(refused.stderr)",
+    )?
+    want(text(s.work, "checks.tsv")? == table, "a refused request replaced its output")
+}
