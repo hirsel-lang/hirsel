@@ -875,3 +875,174 @@ pub fn diff_text(d: model.remarks.RemarksDiff) -> String {
     }
     out
 }
+
+/// The remarks of one program: an ELF file with `.debug_hirsel_remarks`, or a JSON sidecar.
+pub fn read_remarks(raw: Bytes) -> Result[List[model.remarks.DirectRemark], String] {
+    if !is_elf_magic(raw) {
+        return parse_remarks_json(raw)
+    }
+    let Some(payload) = elf_section(raw, REMARK_SECTION)? else {
+        return Error(string.from("ELF file contains no .debug_hirsel_remarks section"))
+    }
+    parse_remarks_json(payload)
+}
+
+fn costlier(a: model.remarks.ResidualCost, b: model.remarks.ResidualCost) -> Order {
+    let i = order.compare(b.insns, a.insns)
+    if i != Equal {
+        return i
+    }
+    let c = order.compare(b.calls, a.calls)
+    if c != Equal {
+        return c
+    }
+    order.compare(b.spills, a.spills)
+}
+
+fn note(mut held: List[String], said: Option[String]) {
+    if let Some(s) = said {
+        if !list.contains(held, s) {
+            list.push(mut held, clone(s))
+        }
+    }
+}
+
+fn site(r: model.remarks.DirectRemark) -> String {
+    "\(r.kind)\u{1f}\(r.def_path)\u{1f}\(r.file)\u{1f}\(r.line)\u{1f}\(r.col)"
+}
+
+/// Every missed operation with a residual cost over the named programs, costliest first. One
+/// program twice would count its operations twice, so a repeated name or content is refused.
+pub fn costliest(
+    programs: List[(String, List[model.remarks.DirectRemark])],
+) -> Result[List[model.remarks.Residue], String] {
+    let mut at: Map[String, u64] = map.new()
+    let mut out: List[model.remarks.Residue] = list.new()
+    for i in 0u64 .. list.len(programs) {
+        for j in 0u64 .. i {
+            if programs[i].0 == programs[j].0 || programs[i].1 == programs[j].1 {
+                return Error("\(programs[i].0) repeats \(programs[j].0)")
+            }
+        }
+        // The costliest copy of each operation in this program.
+        let mut here: Map[u64, model.remarks.ResidualCost] = map.new()
+        for r in programs[i].1 {
+            if r.scope != "static" {
+                return Error("remark scope must be 'static', got '\(r.scope)'")
+            }
+            let Some(cost) = r.residual_cost else {
+                continue
+            }
+            if r.outcome != "missed" || cost == model.remarks.zero_cost() {
+                continue
+            }
+            let k = site(r)
+            let n = match map.get(at, k) {
+                Some(n) => n,
+                None => {
+                    let n = list.len(out)
+                    map.insert(mut at, take k, n)
+                    list.push(
+                        mut out,
+                        model.remarks.Residue(
+                            kind: clone(r.kind),
+                            def_path: clone(r.def_path),
+                            file: clone(r.file),
+                            line: r.line,
+                            col: r.col,
+                            reasons: list.new(),
+                            candidates: list.new(),
+                            programs: list.new(),
+                            copies: 0u64,
+                            cost: model.remarks.zero_cost(),
+                        ),
+                    )
+                    n
+                },
+            }
+            out[n].copies += 1u64
+            note(mut out[n].reasons, r.reason)
+            note(mut out[n].candidates, r.selected)
+            note(mut out[n].programs, Some(clone(programs[i].0)))
+            let worst = match map.get(here, n) {
+                Some(seen) => if costlier(cost, seen) == Less {
+                    cost
+                } else {
+                    seen
+                },
+                None => cost,
+            }
+            map.insert(mut here, n, worst)
+        }
+        for (n, cost) in here {
+            out[n].cost = model.remarks.add_cost(out[n].cost, cost)
+        }
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: model.remarks.Residue, b: model.remarks.Residue) -> Order {
+            let c = costlier(a.cost, b.cost)
+            if c != Equal {
+                return c
+            }
+            order.compare("\(a.file):\(a.line):\(a.col)", "\(b.file):\(b.line):\(b.col)")
+        },
+    )
+    Ok(out)
+}
+
+fn joined(xs: List[String]) -> String {
+    if list.is_empty(xs) {
+        return string.from("-")
+    }
+    let mut out = string.new()
+    string.join(mut out, xs, ",")
+    out
+}
+
+pub fn costliest_text(found: List[model.remarks.Residue], programs: u64, top: u64) -> String {
+    let mut out = string.from(
+        "costliest operations left by the optimizer (static sites, not executions) in \(programs) programs: \(list.len(found))\n",
+    )
+    for i in 0u64 .. order.min(top, list.len(found)) {
+        let r = view found[i]
+        string.push(
+            mut out, "  \(r.kind) \(r.file):\(r.line):\(r.col) \(r.def_path) insns=\(r.cost.insns) calls=\(r.cost.calls) spills=\(r.cost.spills) programs=\(list.len(r.programs)) copies=\(r.copies) reason=\(joined(r.reasons)) candidate=\(joined(r.candidates))\n",
+        )
+    }
+    out
+}
+
+fn write_strings(mut b: std.json.Builder, name: String, xs: List[String]) {
+    std.json.builder_field_array(mut b, name)
+    for x in xs {
+        std.json.builder_string(mut b, x)
+    }
+    std.json.end_array(mut b)
+}
+
+pub fn costliest_json(found: List[model.remarks.Residue]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "measurement_basis", "static")
+    std.json.builder_field_bool(mut b, "timing_eligible", false)
+    std.json.builder_field_array(mut b, "operations")
+    for r in found {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "kind", r.kind)
+        std.json.builder_field_str(mut b, "def_path", r.def_path)
+        std.json.builder_field_str(mut b, "file", r.file)
+        std.json.builder_field_u64(mut b, "line", int.widen(r.line))
+        std.json.builder_field_u64(mut b, "col", int.widen(r.col))
+        write_strings(mut b, "reasons", r.reasons)
+        write_strings(mut b, "candidates", r.candidates)
+        write_strings(mut b, "programs", r.programs)
+        std.json.builder_field_u64(mut b, "copies", r.copies)
+        std.json.builder_key(mut b, "residual_cost")
+        write_cost(mut b, r.cost)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
