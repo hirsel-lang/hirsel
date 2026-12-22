@@ -46,7 +46,7 @@ missing writable directory of this registry, one 0700 component at a time,
 after every other entry grant is accepted, and creates nothing for a describe
 launch. A grant it cannot open exits 103 with one line on stderr:
 
-```
+```text
 not started: directory grant `xdg-config:APP` needs $XDG_CONFIG_HOME or $HOME set to an absolute path
 not started: directory grant `PATH`: directory does not exist
 ```
