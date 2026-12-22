@@ -544,7 +544,6 @@ pub fn refusal_app(
     )
     ir.push(mut app.comptime, default_comptime())
     ir.push(mut app.stated_loops, false)
-    ir.push(mut app.authority, Some(0))
     app.module = ir.empty_list()
     app.function = ""
     app.defer_grants = false
@@ -579,7 +578,6 @@ pub fn refusal_app(
     while list.len(app.comptime) < list.len(app.packages) {
         ir.push(mut app.comptime, default_comptime())
         ir.push(mut app.stated_loops, false)
-        ir.push(mut app.authority, Some(0))
     }
     Ok(take app)
 }
@@ -708,7 +706,21 @@ fn scheduler_handle_call(m: source.syntax.Module, kind: u8, target: u32, expr: u
         || spelled(m, q, "runtime") && spelled(m, op, "measured_steps")
 }
 
-fn library_requirements(m: source.syntax.Module, expr: u32) -> (bool, bool, bool) {
+// `At(clock, ns)` hands its clock to whichever wait receives the deadline.
+fn clock_deadline(m: source.syntax.Module, c: Checked, at: u64) -> bool {
+    if c.kind[at] != VARIANT || c.target[at] != 1 {
+        return false
+    }
+    let types.SumOf(row) = c.tys[int.widen(c.types[at])] else {
+        return false
+    }
+    let sum = view m.sums[int.widen(row)]
+    spelled(m, sum.name, "Until")
+        && (Some(sum.unit) == prelude(m) || Some(sum.unit) == staged_prelude(m))
+}
+
+// The scheduler, key registry and cancellation needs of one library call. `net` is a provided Net.
+fn library_requirements(m: source.syntax.Module, expr: u32, net: bool) -> (bool, bool, bool) {
     let Some((q, op)) = handle_call_target(m, expr) else {
         return (false, false, false)
     }
@@ -721,7 +733,14 @@ fn library_requirements(m: source.syntax.Module, expr: u32) -> (bool, bool, bool
             || spelled(m, q, "schedule")
             || spelled(m, q, "packet")
             || spelled(m, q, "secret")
-                && !listed(" seal share render sign_key_from_seed ", token_text(m, op)),
+                && !listed(" seal share render sign_key_from_seed ", token_text(m, op))
+            // A program that only provides Net still lowers connect_profiled and send_secret.
+            || spelled(m, q, "tls")
+                && !listed(
+                    " validation credential_algorithms profile_code send_secret ",
+                    token_text(m, op),
+                )
+                && !(net && spelled(m, op, "connect_profiled")),
         spelled(m, q, "task") && spelled(m, op, "check_cancel")
             || spelled(m, q, "places")
                 && (
@@ -789,7 +808,7 @@ fn needs_call_selection(m: source.syntax.Module, c: Ctx, i: u64) -> bool {
         return true
     }
     if c.kind[i] == HANDLE_TAKE {
-        let (_, key_ops, _) = library_requirements(m, ir.narrow(i))
+        let (_, key_ops, _) = library_requirements(m, ir.narrow(i), false)
         return key_ops || seals_secret(m, ir.narrow(i)) || unit_spawn(m, ir.narrow(i))
     }
     if c.kind[i] == HANDLE_CALL {
@@ -798,7 +817,7 @@ fn needs_call_selection(m: source.syntax.Module, c: Ctx, i: u64) -> bool {
     if c.kind[i] != LIBRARY_CALL {
         return false
     }
-    let (sleep, key_ops, cancel) = library_requirements(m, ir.narrow(i))
+    let (sleep, key_ops, cancel) = library_requirements(m, ir.narrow(i), false)
     sleep || key_ops || cancel || c.target[i] == types.CLOCK
 }
 
@@ -912,7 +931,7 @@ fn selected_calls(
                 served.terminal = true
             }
             if c.kind[at] == LIBRARY_CALL || c.kind[at] == HANDLE_TAKE {
-                let (sleep, key_ops, cancel) = library_requirements(m, expr)
+                let (sleep, key_ops, cancel) = library_requirements(m, expr, served.net)
                 if cancel {
                     served.scheduler = true
                 }
@@ -923,7 +942,7 @@ fn selected_calls(
                     served.key_ops = true
                 }
             }
-            if c.kind[at] == HOST_CALL && c.target[at] == WAIT_UNTIL {
+            if c.kind[at] == HOST_CALL && c.target[at] == WAIT_UNTIL || clock_deadline(m, c, at) {
                 waits_clock = true
             }
             if scheduler_handle_call(m, c.kind[at], c.target[at], expr) {
@@ -1577,6 +1596,7 @@ fn member_program(
     check_only: bool,
     mut net: String,
     mut bound: TestBindings,
+    mut exports: List[RecipeExport],
 ) -> Result[Option[(List[String], String, u32, List[DirGrant])], String] {
     let Some(id) = cfg_option(doc, at, "program")? else {
         return Ok(None)
@@ -1585,7 +1605,7 @@ fn member_program(
         return Error("expected Program")
     }
     if selected {
-        let _ = check_exports(doc, id)?
+        exports = check_exports(doc, id)?
     }
     let site: CapabilitySite = if selected {
         if check_only {

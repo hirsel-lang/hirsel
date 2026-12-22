@@ -1553,6 +1553,8 @@ made itself with such a constructor has no kind, nor has an operation that takes
 capability, such as sealing a packet with a key the program holds. Reaching a native foreign
 function, one with no body in its package (FFI-2), is `Foreign`. A contained module's function
 (FFI-10) reaches no kind; it stays in the card as a note.
+A function that makes a resource, or takes ownership of a value holding one, reaches the
+operations of the resource's `drop` body.
 
 **Reach.** For a package B, `reached(B)` is the set of kinds of the operations in the instances
 that B's instances reach, where reaching follows each direct call and each reference to a
