@@ -1,21 +1,85 @@
-// Look up the nearest package for the normalized document path. The
-// member capture below resolves the surrounding workspace and frozen lock.
-fn schema_directory(d: Dir, path: String) -> Result[Option[String], String] waits {
-    let b = string.as_bytes(path)
-    let mut i = list.len(b)
-    while i > 0 {
-        i -= 1
-        if b[i] == b'/' {
-            let dir = string.slice(path, 0, i)
-            if option.is_some(read_manifest_if_present(d, join_rel(dir, "hirsel.hdata"))?) {
-                return Ok(Some(clone(dir)))
+type RootOwner {
+    directory: String,
+    id: String,
+    function: String
+}
+
+// The package a manifest declares, and the function it registers for the document root `key`.
+fn registration(
+    raw: Bytes,
+    at_root: bool,
+    key: String,
+) -> Result[(String, Option[String]), String] {
+    let doc = source.hdata.read(clone(raw), source.hdata.limits()) ?=> |_| "malformed manifest"
+    let mut package = source.hdata.root()
+    if at_root {
+        let Some(declared) = find_labelled_child(doc, package, "root_package") else {
+            return Error("the workspace has no root package")
+        }
+        package = source.hdata.child(doc, declared, 0)
+    }
+    let Some((name, major)) = parse_package_id(doc, package) else {
+        return Error("the manifest has no package name and version")
+    }
+    let mut function: Option[String] = None
+    if let Some(declared) = find_labelled_child(doc, package, "schemas") {
+        let whole = source.hdata.node(doc, declared)
+        if whole.kind == source.hdata.CALL && whole.count == 1 {
+            let rows = source.hdata.child(doc, declared, 0)
+            for i in 0u32 .. source.hdata.node(doc, rows).count {
+                let row = source.hdata.child(doc, rows, i)
+                if source.hdata.node(doc, row).count == 2
+                    && decode_str(doc, source.hdata.child(doc, row, 0)) == Some(clone(key)) {
+                    function = decode_str(doc, source.hdata.child(doc, row, 1))
+                }
             }
         }
     }
-    if option.is_some(read_manifest_if_present(d, "hirsel.hdata")?) {
-        return Ok(Some("."))
+    Ok(("\(name)@\(major)", take function))
+}
+
+// The members of the workspace around the package or workspace at `member` that register `key`.
+fn root_owners(
+    root: Dir,
+    member: String,
+    key: String,
+    package: Option[String],
+) -> Result[(Dir, List[RootOwner]), String] waits {
+    let own = driver.open_operand(root, member) ?=> |_| "\(member): cannot open it"
+    let mut manifest = option.unwrap_or(read_manifest_if_present(own, "hirsel.hdata")?, [])
+    let mut workspace = own
+    let mut members = driver_call.test_workspace_members(manifest)?
+    if members == None {
+        let found = driver.find_enclosing_workspace(root, own, member)
+            ?=> |o| render.bare_reason(o.err)
+        if let Some((above, _, _)) = found {
+            workspace = above
+            manifest = option.unwrap_or(read_manifest_if_present(above, "hirsel.hdata")?, [])
+            members = driver_call.test_workspace_members(manifest)?
+        }
     }
-    Ok(None)
+    let is_workspace = option.is_some(members)
+    let mut owners: List[RootOwner] = []
+    for directory in option.unwrap_or(take members, ["."]) {
+        let path = join_rel(directory, "hirsel.hdata")
+        let Some(raw) = read_manifest_if_present(workspace, path)? else {
+            return Error("cannot read \(path)")
+        }
+        let (
+            id,
+            function,
+        ) = registration(raw, is_workspace && directory == ".", key) ?=> |why| "\(path): \(why)"
+        if let Some(name) = package && name != id && !string.starts_with(id, "\(name)@") {
+            continue
+        }
+        if let Some(registered) = function {
+            list.push(
+                mut owners,
+                RootOwner(directory: clone(directory), id: clone(id), function: clone(registered)),
+            )
+        }
+    }
+    Ok((workspace, take owners))
 }
 
 // Resolve the actual std.data.witness target. A similarly named helper,
@@ -25,133 +89,200 @@ fn witness_record(
     function: String,
     alias: String,
     root: String,
-) -> Option[u32] {
+) -> Result[u32, (String, String)] {
     let m = view info.module
     let c = view info.checked
+    let mut shown = clone(m.packages[int.widen(info.package)].id)
+    string.push_char(mut shown, '/')
+    string.push_replaced(mut shown, function, ".", "/")
+    let refused = scoped fn(why: String) -> (String, String) {
+        ("data.root.inaccessible", "\(shown) cannot bind a document root: \(why)")
+    }
+    let Some((module, name)) = string.rsplit_once(function, ".") else {
+        return Error(refused("invalid module.function path"))
+    }
+    let mut has_module = false
+    for u in m.units {
+        let mut path = ""
+        string.join(mut path, u.module, ".")
+        has_module = has_module || u.package == info.package && path == module
+    }
+    if !has_module {
+        return Error(refused("module \(module) is not a source module of its package"))
+    }
     for i in 0u64 .. info.declared {
         let f = view m.functions[i]
         let u = view m.units[int.widen(f.unit)]
-        if u.package != info.package
-            || f.visibility != source.syntax.PUBLIC
-            || f.params.len != 0
-            || f.generics.len != 0
-            || check.signature_only(f) {
-            continue
-        }
         let mut path = ""
         string.join(mut path, u.module, ".")
-        if "\(path).\(check.token_text(m, f.name))" != function {
+        if u.package != info.package || path != module || check.token_text(m, f.name) != name {
             continue
         }
-        let Block(stmts: stmts, tail: Some(e), ..) = source.syntax.expr(m, f.body) else {
-            return None
+        if f.visibility != source.syntax.PUBLIC {
+            return Error(refused("it is not public"))
         }
-        let Call(args: args, ..) = source.syntax.expr(m, e) else {
-            return None
+        let Some((theirs, record)) = witnessed(info, i) else {
+            return Error(refused(
+                "its body is not one literal `data.witness(\"alias\")` returning `data.Witness[Type]`",
+            ))
         }
-        let at: u64 = int.widen(e.index)
-        if stmts.len != 0
-            || args.len != 1
-            || c.kind[at] != check.FUNCTION
-            || !check.data_operation(m, int.widen(c.target[at]), "witness") {
-            return None
+        let ty = check.token_text(m, m.records[int.widen(record)].name)
+        if theirs != string.as_bytes(alias) || ty != root {
+            let named = result.unwrap_or(string.from_utf8(theirs), "")
+            return Error((
+                "data.root.mismatched", "\(shown) witnesses \(named).\(ty), not \(alias).\(root)",
+            ))
         }
-        let Literal(token: token) = source.syntax.expr(m, check.arg(m, args, 0).value) else {
-            return None
-        }
-        let mut raw: Bytes = []
-        if !source.lex.decode(m.source, source.syntax.token(m, token), mut raw, 4294967295)
-            || raw != string.as_bytes(alias) {
-            return None
-        }
-        let types.RecordOf(witness) = c.tys[int.widen(c.signatures[i].result)] else {
-            return None
-        }
-        let params = map.get(c.record_args, witness)?
-        if list.len(params) != 1 {
-            return None
-        }
-        let types.RecordOf(record) = c.tys[int.widen(params[0])] else {
-            return None
-        }
-        if check.spelled(m, m.records[int.widen(record)].name, root) {
-            return Some(record)
-        }
+        return Ok(record)
     }
-    None
+    Error(refused("no such function"))
 }
 
-fn member_schema(d: Dir, t: Dir, dir: String) -> Result[driver.Inspection, String] waits {
+// The alias and record type a function's whole body witnesses.
+fn witnessed(info: driver.Inspection, at_function: u64) -> Option[(Bytes, u32)] {
+    let m = view info.module
+    let c = view info.checked
+    let f = view m.functions[at_function]
+    if f.params.len != 0 || f.generics.len != 0 || check.signature_only(f) {
+        return None
+    }
+    let Block(stmts: stmts, tail: Some(e), ..) = source.syntax.expr(m, f.body) else {
+        return None
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    let at: u64 = int.widen(e.index)
+    if stmts.len != 0
+        || args.len != 1
+        || c.kind[at] != check.FUNCTION
+        || !check.data_operation(m, int.widen(c.target[at]), "witness") {
+        return None
+    }
+    let Literal(token: token) = source.syntax.expr(m, check.arg(m, args, 0).value) else {
+        return None
+    }
+    let mut raw: Bytes = []
+    if !source.lex.decode(m.source, source.syntax.token(m, token), mut raw, 4294967295) {
+        return None
+    }
+    let types.RecordOf(witness) = c.tys[int.widen(c.signatures[at_function].result)] else {
+        return None
+    }
+    let params = map.get(c.record_args, witness)?
+    if list.len(params) != 1 {
+        return None
+    }
+    let types.RecordOf(record) = c.tys[int.widen(params[0])] else {
+        return None
+    }
+    Some((take raw, record))
+}
+
+fn member_schema(
+    root: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    dir: String,
+) -> Result[driver.Inspection, String] waits {
     let (
         capture,
         member,
         standard,
     ) = compiler_flags_cli.capture_sources(
-        d,
+        root,
         t,
-        prepared_run.launcher(d, t),
+        launcher,
         dir,
         compiler_flags_core.stored(None),
     )?
     driver.inspect_input(check.member_check_input(capture, member, standard)?)
 }
 
-fn check_declared_schema(
+// `declared` names a function of the document's own package. Without it the workspace's
+// registrations choose the function.
+fn check_registered_schema(
     d: Dir,
     t: Dir,
     given: String,
     rel: String,
     raw: Bytes,
-    function: String,
+    declared: Option[String],
     package: Option[String],
     alias: String,
     root: String,
     span: source.lex.Span,
     json: bool,
 ) -> render.Output waits {
-    let name = Some("\(alias).\(root)")
-    let dir = match schema_directory(d, rel) {
-        Ok(Some(take path)) => take path,
+    let key = "\(alias).\(root)"
+    let unresolved = scoped fn(code: String, why: String) -> render.Output {
+        data_check_unresolved(given, raw, Some(clone(key)), Some(span), code, why, json)
+    }
+    let unavailable = scoped fn(schema: String, why: String) -> render.Output {
+        data_check_unavailable(given, Some(clone(key)), schema, why, json)
+    }
+    let folder = match string.rsplit_once(rel, "/") {
+        Some((above, _)) => clone(above),
+        None => ".",
+    }
+    let (site, own) = match driver.containing_workspace(d, folder) {
+        Ok(Some(take found)) => take found,
         Ok(
             None,
-        ) => return data_check_unresolved(
-            given,
-            raw,
-            name,
-            Some(span),
-            "data.root.no_workspace", "no package encloses \(given)",
-            json,
+        ) => return unresolved(
+            "data.root.no_workspace", "document root \(key) is not built in, and no workspace encloses this file to register it",
         ),
-        Error(why) => return data_check_unavailable(given, name, "null", why, json),
+        Error(why) => return unavailable("null", why),
     }
-    let info = match member_schema(d, t, dir) {
+    let mut base = site
+    let mut directory = clone(own)
+    let mut function = option.unwrap_or(clone(declared), "")
+    let binding = fn(id: String, function: String) -> String {
+        "{\"package\":\(json_quoted(id)),\"function\":\(json_quoted(function))}"
+    }
+    let mut bound = "null"
+    if declared == None {
+        let (workspace, owners) = match root_owners(site, own, key, package) {
+            Ok(take found) => take found,
+            Error(why) => return unavailable("null", why),
+        }
+        if list.is_empty(owners) {
+            return unresolved(
+                "data.root.unknown", "no built-in schema or workspace package registers document root \(key)",
+            )
+        }
+        if list.len(owners) > 1 {
+            let mut names: List[String] = []
+            for owner in owners {
+                list.push(mut names, clone(owner.id))
+            }
+            dep_edit_core.dep_sort_strings(mut names)
+            let mut joined = ""
+            string.join(mut joined, names, " and ")
+            return unresolved(
+                "data.root.ambiguous", "document root \(key) is registered by \(joined); select one with --package",
+            )
+        }
+        base = workspace
+        directory = clone(owners[0].directory)
+        function = clone(owners[0].function)
+        bound = binding(owners[0].id, function)
+    }
+    let info = match member_schema(base, t, prepared_run.launcher(d, t), directory) {
         Ok(take info) => take info,
-        Error(why) => return data_check_unavailable(given, name, "null", why, json),
+        Error(why) => return unavailable(bound, why),
     }
     let id = view info.module.packages[int.widen(info.package)].id
     if let Some(pkg) = package && pkg != id && !string.starts_with(id, "\(pkg)@") {
-        return data_check_unresolved(
-            given,
-            raw,
-            name,
-            Some(span),
-            "data.root.inaccessible", "\(pkg) does not own \(given)",
-            json,
-        )
+        return unresolved("data.root.inaccessible", "\(pkg) does not own \(given)")
     }
-    let Some(row) = witness_record(info, function, alias, root) else {
-        return data_check_unresolved(
-            given,
-            raw,
-            name,
-            Some(span),
-            "data.root.mismatched", "\(function) must be a public witness for \(alias).\(root)",
-            json,
-        )
+    let row = match witness_record(info, function, alias, root) {
+        Ok(row) => row,
+        Error((code, why)) => return unresolved(code, why),
     }
-    let schema = "{\"package\":\(json_quoted(id)),\"function\":\(json_quoted(function))}"
+    let schema = binding(id, function)
     match compile_schema(info.module, info.checked, alias, root, row) {
-        Ok(loaded) => validate_document(given, raw, name, schema, loaded, json),
-        Error(why) => data_check_unavailable(given, name, schema, why, json),
+        Ok(loaded) => validate_document(given, raw, Some(clone(key)), schema, loaded, json),
+        Error(why) => unavailable(schema, why),
     }
 }
