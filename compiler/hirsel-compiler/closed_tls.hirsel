@@ -1,0 +1,389 @@
+// TLS on a connected socket. The provider consumes the socket when asked
+// and answers its two halves, the peer's evidence and one receipt word.
+type TlsOp: plain + key = Unprofiled | Profiled | SealedSend
+
+const TLS_CONNECT: u16 = 27
+
+const NET_SPLIT: u16 = 25
+
+const TLS_SEND_SECRET: u16 = 29
+
+const TLS_PROFILE: u64 = 256
+
+const NO_CLIENT_CERTIFICATE: u64 = 3
+
+fn tls_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[TlsOp] {
+    let (q, n) = check.intrinsic_member(m, f)?
+    if !check.spelled(m, q, "tls") {
+        return None
+    }
+    match check.token_text(m, n) {
+        "connect" => Some(Unprofiled),
+        "connect_profiled" => Some(Profiled),
+        "send_secret" => Some(SealedSend),
+        _ => None,
+    }
+}
+
+// Tables a provider call needs besides those its types bring.
+fn provider_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    j: u64,
+) -> Result[(), Issue] {
+    let source.syntax.Call(
+        callee: f,
+        ..,
+    ) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) else {
+        return Ok(())
+    }
+    if option.is_some(tls_operation(m, f)) {
+        return scalar_pointer(m, c, mut ids, types.U64)
+    }
+    if link_operation(m, f) == Some(LinkAccept) {
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+        ids.work = 0
+        let raw = raw_static(mut ids, utf8_automaton())
+        ir.map_insert(mut ids.literals, (ir.narrow(j), 0u64), raw)
+    }
+    Ok(())
+}
+
+fn tls_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    member: TlsOp,
+) -> Result[u32, Issue] {
+    if member == SealedSend {
+        return sealed_send(m, c, ids, mut w, args, ty, output)
+    }
+    tls_connect(m, c, ids, mut w, args, ty, output, member == Profiled)
+}
+
+fn sealed_send(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
+    let out = host_request(mut w, TLS_SEND_SECRET, row)?
+    release_text(mut w, mark)
+    let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    let good = block(mut w)
+    let bad = block(mut w)
+    let done = block(mut w)
+    let none = literal(mut w, types.U8, 0)?
+    let success = binary(mut w, source.syntax.EQ, types.U8, out.status, none)?
+    split(mut w, success, good, bad)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let failure = field_place(c, ids, mut w, dst, 1, 0, err)?
+    let cause_ty = layout_fields(m, c, err, 0)[0]
+    let cause = field_place(c, ids, mut w, failure, 0, 0, cause_ty)?
+    net_error(m, c, ids, mut w, cause, cause_ty, out)?
+    let zero = literal(mut w, types.U64, 0)?
+    let sent = binary(mut w, source.syntax.NE, types.U64, out.extra, zero)?
+    let spent = field_place(c, ids, mut w, failure, 0, 1, types.BOOL)?
+    write(mut w, spent, sent)
+    jump_to(mut w, done)
+    Ok(address_of(mut w, dst, layout_row))
+}
+
+// The trust choice crosses as its case and the bytes of its roots, which
+// are empty for the system's.
+fn trust_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    ty: u32,
+) -> Result[(u32, u32), Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let at = declared_place(mut w, 1, v, layout.row)
+    let case = selector(mut w, at)?
+    let (octet, _) = try_narrow(mut w, case, types.U8)?
+    let none = empty_sequence(mut w, check.NONE, 0)
+    let mut roots = Join(
+        block: check.NONE,
+        result: pointer(mut w, 0),
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    let given = block(mut w)
+    let system = block(mut w)
+    let one = literal(mut w, types.U32, 1)?
+    let named = binary(mut w, source.syntax.EQ, types.U32, case, one)?
+    split(mut w, named, given, system)
+    start(mut w, given, 0)
+    let held = field_place(c, ids, mut w, at, 1, 0, layout_fields(m, c, ty, 1)[0])?
+    let lent = address_of(mut w, held, 0)
+    leg(mut w, mut roots, lent)?
+    start(mut w, system, 0)
+    leg(mut w, mut roots, none)?
+    Ok((octet, resume(mut w, roots)))
+}
+
+fn receipt_bits(mut w: Writer, word: u32, shift: u64, mask: u64) -> Result[u32, Issue] {
+    let by = literal(mut w, types.U64, shift)?
+    let turned = combine(mut w, 14, types.U64, word, by)?
+    let kept = literal(mut w, types.U64, mask)?
+    combine(mut w, 7, types.U64, turned, kept)
+}
+
+fn tls_connect(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    profiled: bool,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let mark = list.len(w.owned_text)
+    let mut inputs: List[HostInput] = ir.empty_list()
+    let first = check.low(args)
+    let trust = c.types[int.widen(m.args[first + 3].value.index)]
+    let Some(trust_layout) = declared(c, ids, trust) else {
+        return Error(Layout(trust))
+    }
+    for k in first .. check.high(args) {
+        let arg = m.args[k]
+        ir.push(
+            mut inputs,
+            if k == first + 3 {
+                Fields(lent_operand(m, c, ids, mut w, arg.value, trust_layout.row)?)
+            } else {
+                host_input(m, c, ids, mut w, arg)?
+            },
+        )
+    }
+    step(mut w)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    let mut profile = check.NONE
+    for k in 0u64 .. list.len(inputs) {
+        let arg = m.args[first + k]
+        let site: u64 = int.widen(arg.value.index)
+        if k == 3 {
+            let Fields(v) = inputs[k] else {
+                return Error(Layout(trust))
+            }
+            let (octet, roots) = trust_words(m, c, ids, mut w, v, trust)?
+            ir.push(mut row, (HOST_OCTET, octet))
+            ir.push(mut row, (HOST_BUFFER, roots))
+        } else if k == 5 && profiled {
+            let Octet(v) = inputs[k] else {
+                return Error(Layout(c.types[site]))
+            }
+            profile = v
+        } else {
+            host_words(m, c, ids, mut w, inputs[k], c.types[site], mut row)?
+        }
+        if arg.mode == source.syntax.TAKE && c.kind[site] == check.LOCAL {
+            clear_move_flag(mut w, c.target[site])
+        }
+    }
+    let request = if profiled {
+        let wide = widen_unsigned(mut w, profile, types.U8, types.U64)?
+        let base = literal(mut w, types.U64, TLS_PROFILE)?
+        let (code, _) = arithmetic(mut w, 0, wide, base, false)?
+        try_narrow(mut w, code, types.U16)?.0
+    } else {
+        literal(mut w, types.U16, 0)?
+    }
+    ir.push(mut row, (HOST_SHORT, request))
+    let receipt = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, receipt, zero)
+    let Some(place_row) = row_for(ids.pointers, types.U64) else {
+        return Error(Layout(types.U64))
+    }
+    let to = address_of(mut w, receipt, ir.dup(place_row))
+    ir.push(mut row, (HOST_PLACE, to))
+    let out = host_row(mut w, TLS_CONNECT, row, RESULT_PEER)?
+    release_text(mut w, mark)
+    let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    let good = block(mut w)
+    let bad = block(mut w)
+    let done = block(mut w)
+    let none = literal(mut w, types.U8, 0)?
+    let success = binary(mut w, source.syntax.EQ, types.U8, out.status, none)?
+    split(mut w, success, good, bad)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    net_error(m, c, ids, mut w, error, err, out)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, good, 0)
+    let halves = host_request(mut w, NET_SPLIT, [(HOST_WORD, out.value)])?
+    set_case(mut w, dst, 0)
+    let stream = field_place(c, ids, mut w, dst, 0, 0, ok)?
+    for (k, v) in [(0u32, halves.value), (1u32, halves.extra)] {
+        let at = field_place(c, ids, mut w, stream, 0, k, types.U64)?
+        write(mut w, at, v)
+    }
+    let peer_ty = layout_fields(m, c, ok, 0)[2]
+    let peer = field_place(c, ids, mut w, stream, 0, 2, peer_ty)?
+    if profiled {
+        let word = read(mut w, receipt, types.U64)?
+        peer_evidence(m, c, ids, mut w, peer, peer_ty, out, profile, word)?
+    } else {
+        let parts = layout_fields(m, c, peer_ty, 0)
+        let protocol = field_place(c, ids, mut w, peer, 0, 0, parts[0])?
+        selected_protocol(c, ids, mut w, protocol, out.extra)?
+        let digest = field_place(c, ids, mut w, peer, 0, 1, parts[1])?
+        peer_digest(c, ids, mut w, digest, out)?
+    }
+    jump_to(mut w, done)
+    Ok(address_of(mut w, dst, layout_row))
+}
+
+// The provider answers one past the chosen protocol, or zero.
+fn selected_protocol(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    chosen: u32,
+) -> Result[(), Issue] {
+    let zero = literal(mut w, types.U64, 0)?
+    let some = binary(mut w, source.syntax.NE, types.U64, chosen, zero)?
+    let yes = block(mut w)
+    let no = block(mut w)
+    let done = block(mut w)
+    split(mut w, some, yes, no)
+    start(mut w, yes, 0)
+    set_case(mut w, at, 1)
+    let one = literal(mut w, types.U64, 1)?
+    let index = binary(mut w, source.syntax.SUB, types.U64, chosen, one)?
+    let field = field_place(c, ids, mut w, at, 1, 0, types.U64)?
+    write(mut w, field, index)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, no, 0)
+    set_case(mut w, at, 0)
+    jump_to(mut w, done)
+    Ok(())
+}
+
+fn peer_digest(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    out: HostOutcome,
+) -> Result[(), Issue] {
+    for k in 0u32 .. 4 {
+        let field = field_place(c, ids, mut w, at, 0, k, types.U64)?
+        write(mut w, field, out.extra + 1 + k)
+    }
+    Ok(())
+}
+
+// The receipt packs the version, group and cipher in 16 bits each, then
+// the authentication, resumption and early data.
+fn peer_evidence(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    out: HostOutcome,
+    profile: u32,
+    word: u32,
+) -> Result[(), Issue] {
+    let parts = layout_fields(m, c, ty, 0)
+    let asked = field_place(c, ids, mut w, at, 0, 0, parts[0])?
+    let choice = widen_unsigned(mut w, profile, types.U8, types.U32)?
+    set_word_case(mut w, asked, choice, 3)
+    for (k, shift) in [(1u32, 0u64), (3u32, 32u64)] {
+        let bits = receipt_bits(mut w, word, shift, 65535)?
+        let (short, _) = try_narrow(mut w, bits, types.U16)?
+        let field = field_place(c, ids, mut w, at, 0, k, types.U16)?
+        write(mut w, field, short)
+    }
+    let zero = literal(mut w, types.U64, 0)?
+    let group = field_place(c, ids, mut w, at, 0, 2, parts[2])?
+    let agreed = receipt_bits(mut w, word, 16, 65535)?
+    let grouped = binary(mut w, source.syntax.NE, types.U64, agreed, zero)?
+    let some = block(mut w)
+    let plain = block(mut w)
+    let named = block(mut w)
+    split(mut w, grouped, some, plain)
+    start(mut w, some, 0)
+    set_case(mut w, group, 1)
+    let (curve, _) = try_narrow(mut w, agreed, types.U16)?
+    let curve_at = field_place(c, ids, mut w, group, 1, 0, types.U16)?
+    write(mut w, curve_at, curve)
+    end(mut w, 64)
+    edge(mut w, named)
+    start(mut w, plain, 0)
+    set_case(mut w, group, 0)
+    jump_to(mut w, named)
+    let auth = receipt_bits(mut w, word, 48, 255)?
+    let one = literal(mut w, types.U64, 1)?
+    // Zero wraps past the last case, which means no certificate.
+    let below = binary(mut w, source.syntax.SUB, types.U64, auth, one)?
+    let (case, _) = try_narrow(mut w, below, types.U32)?
+    let shown = field_place(c, ids, mut w, at, 0, 4, parts[4])?
+    set_word_case(mut w, shown, case, 3)
+    let protocol = field_place(c, ids, mut w, at, 0, 5, parts[5])?
+    selected_protocol(c, ids, mut w, protocol, out.extra)?
+    let digest = field_place(c, ids, mut w, at, 0, 6, parts[6])?
+    let absent = literal(mut w, types.U64, NO_CLIENT_CERTIFICATE)?
+    let seen = binary(mut w, source.syntax.NE, types.U64, auth, absent)?
+    let certified = block(mut w)
+    let anonymous = block(mut w)
+    let answered = block(mut w)
+    split(mut w, seen, certified, anonymous)
+    start(mut w, certified, 0)
+    set_case(mut w, digest, 1)
+    let types.OptionOf(words) = c.tys[int.widen(parts[6])] else {
+        return Error(Layout(parts[6]))
+    }
+    let held = field_place(c, ids, mut w, digest, 1, 0, words)?
+    peer_digest(c, ids, mut w, held, out)?
+    end(mut w, 64)
+    edge(mut w, answered)
+    start(mut w, anonymous, 0)
+    set_case(mut w, digest, 0)
+    jump_to(mut w, answered)
+    for (k, shift) in [(7u32, 56u64), (8u32, 57u64)] {
+        let bit = receipt_bits(mut w, word, shift, 1)?
+        let on = binary(mut w, source.syntax.NE, types.U64, bit, zero)?
+        let field = field_place(c, ids, mut w, at, 0, k, types.BOOL)?
+        write(mut w, field, on)
+    }
+    Ok(())
+}
