@@ -405,9 +405,9 @@ fn wide_pointer(
 // owner, and only a write to the box itself replaces its payload.
 const FAR_STEP: u32 = 4294967295
 
-// Marks a step to an element of a list or an inline array. A list has one owner, so writing
-// inside an element moves no other part of it, and fields that differ beyond the step are
-// apart whether or not the elements are the same.
+// Marks a step to an element of a list, an inline array or a column. Its storage has one owner,
+// so writing inside an element moves no other part of it, and fields that differ beyond the
+// step are apart whether or not the elements are the same.
 const ELEMENT_STEP: u32 = 4294967294
 
 // The fields a place names, outermost first.
@@ -426,7 +426,7 @@ fn field_path(
             let direct = types.element(c.tys, t) != None || types.inline_parts(c.tys, t) != None
             ir.push(
                 mut path,
-                if direct && column_of(m, c, b) == None {
+                if direct {
                     ELEMENT_STEP
                 } else {
                     FAR_STEP
@@ -439,7 +439,8 @@ fn field_path(
             while let types.BoxOf(inner) = c.tys[int.widen(t)] {
                 t = inner
             }
-            if !types.is_product(c.tys, t) || resource_of(m, c, t) != None {
+            let column = c.kind[at] == check.COLUMN
+            if !column && (!types.is_product(c.tys, t) || resource_of(m, c, t) != None) {
                 return None
             }
             let (local, take mut path) = field_path(m, c, b)?
@@ -1041,9 +1042,78 @@ fn mentions_any(
     false
 }
 
-// Bind statement `s`, a wide immutable copy of a place, to that place. Until the last read of
-// the binding, nothing in the rest of its block, up to statement `high` and the tail `end`,
-// may write or move that place.
+// The places `x` chooses between when its branches do nothing but name them, or `x` itself.
+fn chosen_places(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    mut out: List[source.syntax.ExprId],
+) {
+    match source.syntax.expr(m, x) {
+        Block(stmts: st, tail: Some(t), ..) if st.len == 0 => chosen_places(m, c, t, mut out),
+        If(condition: cond, yes: y, no: Some(n), ..) if build_decides(m, c, cond) == None => {
+            chosen_places(m, c, y, mut out)
+            chosen_places(m, c, n, mut out)
+        }
+        _ => ir.push(mut out, x),
+    }
+}
+
+// The address of the place `x` chooses, each of which can be borrowed.
+fn chosen_address(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+) -> Result[Option[ir.ValueId], String] {
+    let mark = list.len(l.scope)
+    match source.syntax.expr(m, x) {
+        Block(stmts: st, tail: Some(t), ..) if st.len == 0 => chosen_address(m, c, mut l, t),
+        If(condition: cond, yes: y, no: Some(n), ..) if build_decides(m, c, cond) == None => {
+            let flag = one(truth(m, c, mut l, cond)?)
+            close_to(m, c, mut l, mark)
+            if l.cur == None {
+                return Ok(None)
+            }
+            let yes = block(mut l, 0)
+            let no = block(mut l, 0)
+            coverage_edge(c, mut l, x, 0, flag)
+            branch(mut l, flag, yes, no)
+            let join = block(mut l, 1)
+            let mut joined = false
+            for (from, taken) in [(yes, y), (no, n)] {
+                l.cur = Some(from)
+                if let Some(at) = chosen_address(m, c, mut l, taken)? {
+                    jump(mut l, join, [at])
+                    joined = true
+                }
+            }
+            if !joined {
+                l.cur = None
+                return Ok(None)
+            }
+            l.cur = Some(join)
+            Ok(Some(params_of(l, join)[0]))
+        }
+        _ => {
+            let Some(root) = borrow_root(m, c, x) else {
+                return Ok(None)
+            }
+            let Some(p) = borrow_place(m, c, mut l, x, root)? else {
+                return Ok(None)
+            }
+            let at = value(mut l)
+            let held = spot(mut l, p, 0)
+            emit(mut l, ir.Locate(result: at, address: held))
+            close_to(m, c, mut l, mark)
+            Ok(Some(at))
+        }
+    }
+}
+
+// Bind statement `s`, a wide immutable copy of a place or of one of several, to that place.
+// Until the last read of the binding, nothing in the rest of its block, up to statement `high`
+// and the tail `end`, may write or move any of them.
 fn lend_binding(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1069,40 +1139,64 @@ fn lend_binding(
         || !types.plain(m, c.tys, c.field_ty, t) {
         return Ok(false)
     }
-    let Some(root) = borrow_root(m, c, v) else {
-        return Ok(false)
-    }
-    if l.program.captured[root] && c.local_mut[root] || !can_borrow_place(m, c, l, v, root) {
-        return Ok(false)
-    }
-    let last = last_read(m, c, s, high, end, local)
-    for i in s + 1 .. least(last + 1, high) {
-        let changed = match m.stmts[i] {
-            Let(value: x, ..) | Eval(x) => expr_may_change(m, c, x, root, Some(v)),
-            Assign(target: x, value: y, ..) => {
-                writes_place(m, c, x, root, Some(v))
-                    || expr_may_change(m, c, x, root, Some(v))
-                    || expr_may_change(m, c, y, root, Some(v))
-            }
+    let mut places: List[source.syntax.ExprId] = ir.empty_list()
+    chosen_places(m, c, v, mut places)
+    for p in places {
+        let Some(root) = borrow_root(m, c, p) else {
+            return Ok(false)
         }
-        if changed {
+        if type_at(c, p) != t
+            || l.program.captured[root] && c.local_mut[root]
+            || !can_borrow_place(m, c, l, p, root) {
             return Ok(false)
         }
     }
-    if let Some(x) = end && last == high && expr_may_change(m, c, x, root, Some(v)) {
-        return Ok(false)
+    let last = last_read(m, c, s, high, end, local)
+    for p in places {
+        if place_changes(m, c, p, s + 1, least(last + 1, high)) {
+            return Ok(false)
+        }
+        if let (Some(x), Some(root)) = (end, borrow_root(m, c, p)) {
+            if last == high && expr_may_change(m, c, x, root, Some(p)) {
+                return Ok(false)
+            }
+        }
     }
     let mark = list.len(l.scope)
-    if let Some(p) = borrow_place(m, c, mut l, v, root)? {
-        let at = value(mut l)
-        let held = spot(mut l, p, 0)
-        emit(mut l, ir.Locate(result: at, address: held))
+    if let Some(at) = chosen_address(m, c, mut l, v)? {
         let row = bind_local(mut l, local)
         l.locals[row].ptr = at.id
         l.locals[row].shared = true
     }
     close_to(m, c, mut l, mark)
     Ok(true)
+}
+
+// Whether a statement from `low` up to `high` may write or move the place `p`.
+fn place_changes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: source.syntax.ExprId,
+    low: u64,
+    high: u64,
+) -> bool {
+    let Some(root) = borrow_root(m, c, p) else {
+        return true
+    }
+    for i in low .. high {
+        let changed = match m.stmts[i] {
+            Let(value: x, ..) | Eval(x) => expr_may_change(m, c, x, root, Some(p)),
+            Assign(target: x, value: y, ..) => {
+                writes_place(m, c, x, root, Some(p))
+                    || expr_may_change(m, c, x, root, Some(p))
+                    || expr_may_change(m, c, y, root, Some(p))
+            }
+        }
+        if changed {
+            return true
+        }
+    }
+    false
 }
 
 // Bind the mutable `local` to the slots of the plain local that `v` names. That name is the
