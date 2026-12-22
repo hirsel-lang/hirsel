@@ -1208,7 +1208,7 @@
 .endm
 
 .macro monotonic error
-    clock_nanos 6, \error           // CLOCK_MONOTONIC
+    clock_nanos 8, \error           // CLOCK_UPTIME_RAW
 .endm
 
 // x20 points to the request; w0 holds the fd; [sp, #0..#23] holds timespec + pollfd.
@@ -1334,7 +1334,7 @@
 .endm
 
 .section .text.mono_ns,"ax"
-    clock_member 6                  // CLOCK_MONOTONIC
+    clock_member 8                  // CLOCK_UPTIME_RAW never reads above boot_ns.
 
 .section .text.boot_ns,"ax"
     clock_member 4                  // CLOCK_MONOTONIC_RAW counts through sleep.
