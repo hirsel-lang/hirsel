@@ -1,0 +1,1415 @@
+// Answers the Catalog's launcher requests for dedicated workloads. This process
+// decides what runs. host-run owns every process, image check and cgroup, and
+// this side reaches it only through the custody stream.
+pub type ChildStream: send = Lifecycle | AnswerOnly(u64)
+
+pub type Process: send {
+    group: String,
+    assembly: Bytes,
+    memory: Option[u64],
+    stream: ChildStream,
+    args: List[String],
+    input: Bytes
+}
+
+pub type Action: send =
+    Tell(launcher.Event)
+    | Resolve(u64, Bytes)
+    | Run(u64, Process)
+    | SignalProcess(u64, bool)
+    | Write(u64, runner.HostCommand)
+    | DrainStream(u64)
+    // One control record for the ingress, which host-run frames and forwards.
+    | OrderIngress(Bytes)
+
+pub type Report: send =
+    ImageResolved(u64, Bytes, u64)
+    | ProcessStarted(u64)
+    | ProcessFailed(u64, u64, u64)
+    | ProcessExited(u64, launcher.Status, Option[u64])
+    | ChildReplied(u64, runner.HostReply)
+    | ChildAnswered(u64, Bytes)
+    // False when the child broke the lifecycle protocol.
+    | StreamClosed(u64, bool)
+    | CommandWritten(u64)
+    | CommandUnsent(u64)
+    | IngressNoticed(Bytes)
+
+type Step = Resolving | Starting | Running | Draining
+
+type Run {
+    child: launcher.Child,
+    launch: launcher.Launch,
+    step: Step,
+    stopped: bool,
+    early: List[Report],
+    wake: Option[Option[u64]],
+    finished: bool,
+    answer: Option[Bytes],
+    exit: Option[(launcher.Status, Option[u64])],
+    closed: bool
+}
+
+pub opaque type State {
+    supervisor: supervision.State,
+    next_op: u64,
+    routes_serial: u64,
+    // Registered groups; true while one retires.
+    groups: Map[launcher.Group, bool],
+    waiting: Map[launcher.Child, launcher.Launch],
+    runs: Map[u64, Run],
+    ops: Map[launcher.Child, u64],
+    ordered_stops: std.set.Set[launcher.Child]
+}
+
+const INSTALL_ANSWER_BYTES: u64 = 16
+
+pub fn initial() -> State {
+    State(
+        supervisor: supervision.initial(),
+        next_op: 1,
+        routes_serial: 0,
+        groups: map.new(),
+        waiting: map.new(),
+        runs: map.new(),
+        ops: map.new(),
+        ordered_stops: std.set.new(),
+    )
+}
+
+fn turn(mut l: State, input: supervision.Input) -> List[supervision.Effect] {
+    let (
+        take next,
+        take effects,
+    ) = supervision.turn(replace(mut l.supervisor, supervision.initial()), input, 0)
+    l.supervisor = take next
+    take effects
+}
+
+fn tell(mut out: List[Action], take event: launcher.Event) {
+    list.push(mut out, Tell(take event))
+}
+
+fn refused_command(mut out: List[Action], child: launcher.Child, why: String) {
+    tell(mut out, Placed(clone(child), PlaceRefused(clone(why))))
+}
+
+fn alive(l: State, c: launcher.Child) -> bool noalloc {
+    match supervision.inspect(l.supervisor, c) {
+        Some(row) => match row.phase {
+            Exited(_) => false,
+            _ => true,
+        },
+        None => false,
+    }
+}
+
+fn group_children(l: State, g: launcher.Group) -> List[launcher.Child] {
+    let mut found: List[launcher.Child] = list.new()
+    for (c, _) in supervision.children(l.supervisor) {
+        if launcher.same_group(c.group, g) && alive(l, c) {
+            list.push(mut found, clone(c))
+        }
+    }
+    take found
+}
+
+fn check_retired(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    if map.get(l.groups, g) == Some(true) && list.is_empty(group_children(l, g)) {
+        tell(mut out, Retired(clone(g)))
+    }
+}
+
+fn unsupported(launch: launcher.Launch) -> Option[String] {
+    if option.is_some(launch.recording) {
+        return Some("this host does not record executions")
+    }
+    if option.is_some(launch.seat) || option.is_some(launch.place) {
+        return Some("this host has no bucket credentials for a seated Store")
+    }
+    if option.is_some(launch.net_allowances) || option.is_some(launch.core_allowances) {
+        return Some("this host does not apply network or core allowances")
+    }
+    match launch.mode {
+        ServingMode(_, serve) => {
+            if let OwnerPool(_) = serve.room {
+                return Some("this host has no packed pool")
+            }
+            if let RequiredRoom(Pool(_)) = serve.room {
+                return Some("this host has no packed pool")
+            }
+            if list.len(serve.horizon) != 0
+                || list.len(serve.classes) != 0
+                || list.len(serve.hub_bindings) != 0 {
+                return Some("this host does not deliver class or retention grants")
+            }
+            None
+        },
+        InstallMode(_, ClassInstall(..), _) => Some("this host does not install class Places"),
+        DescribeMode(_) | PreviewMode(..) | InstallMode(..) => None,
+        PrepareMode(..) => Some("this host does not prepare exports"),
+        StoreControlMode(..) => Some("this host does not run Store control"),
+        ReaderMode(..) => Some("this host has no bucket credentials for a Reader"),
+    }
+}
+
+fn host_word(word: String) -> bool {
+    string.starts_with(word, "--hirsel-set=") || string.starts_with(word, "--hirsel-exec=")
+}
+
+fn invalid_words(launch: launcher.Launch) -> Option[String] {
+    if option.is_none(launcher.group_leaf(launch.group.name)) {
+        return Some("the group name has no directory form")
+    }
+    let mut host = true
+    for word in launch.args {
+        if list.contains(string.as_bytes(word), 0u8) {
+            return Some("a program argument contains a NUL byte")
+        }
+        host = host && string.starts_with(word, "--hirsel-")
+        if host
+            && (
+                string.starts_with(word, "--hirsel-compiler-set=")
+                    || string.starts_with(word, "--hirsel-compiler-settings=")
+            ) {
+            return Some("Compiler grant settings must come from the operator")
+        }
+    }
+    None
+}
+
+fn selection_of(launch: launcher.Launch) -> Option[launcher.Selection] {
+    match launch.mode {
+        ServingMode(
+            _,
+            serve,
+        ) => Some(launcher.Selection(
+            activation: serve.activation,
+            assembly: clone(launch.assembly),
+            generation: launch.generation,
+        )),
+        _ => None,
+    }
+}
+
+fn start(mut l: State, take launch: launcher.Launch, mut out: List[Action]) {
+    let child = launcher.Child(group: clone(launch.group), role: launcher.role_of(launch.mode))
+    if let Some(row) = supervision.inspect(l.supervisor, child) {
+        if let Pending = row.phase {
+            return
+        }
+        tell(mut out, Launched(clone(child), clone(row.phase)))
+        return
+    }
+    let old = match launch.mode {
+        ServingMode(_, serve) => serve.candidate,
+        _ => None,
+    }
+    let refusal: Option[launcher.Refusal] = match map.get(l.groups, launch.group) {
+        None => Some(UnknownGroup),
+        Some(true) => Some(Retiring),
+        Some(false) => if list.len(launch.assembly) != 32 {
+            Some(Mismatch)
+        } else if let Some(take why) = unsupported(launch) {
+            Some(Unbuilt(take why))
+        } else if let Some(take why) = invalid_words(launch) {
+            Some(Spawn(take why))
+        } else if !supervision.claim_store(mut l.supervisor, child, old) {
+            Some(Held)
+        } else {
+            None
+        },
+    }
+    if let Some(take why) = take refusal {
+        tell(mut out, Refused(take child, take why))
+        return
+    }
+    supervision.record(mut l.supervisor, Reserved(clone(child), selection_of(launch)))
+    map.insert(mut l.waiting, clone(child), take launch)
+    let op = fresh_op(mut l)
+    let effects = turn(mut l, Schedule(op, take child, NonePending))
+    let _ = launch_next(mut l, effects, mut out)
+}
+
+fn fresh_op(mut l: State) -> u64 {
+    let op = l.next_op
+    l.next_op += 1
+    op
+}
+
+fn launch_next(mut l: State, effects: List[supervision.Effect], mut out: List[Action]) -> bool {
+    for effect in effects {
+        if let SpawnChild(op, child, signal) = effect {
+            let Some(take launch) = map.remove(mut l.waiting, child) else {
+                fail("a scheduled child has no launch")
+            }
+            let _ = turn(mut l, Pending(op, signal, false))
+            let mut stopped = true
+            if let NonePending = signal {
+                stopped = false
+            }
+            if !stopped {
+                list.push(mut out, Resolve(op, clone(launch.assembly)))
+            }
+            map.insert(mut l.ops, clone(child), op)
+            map.insert(
+                mut l.runs,
+                op,
+                Run(
+                    child: clone(child),
+                    launch: take launch,
+                    step: Resolving,
+                    stopped,
+                    early: list.new(),
+                    wake: None,
+                    finished: false,
+                    answer: None,
+                    exit: None,
+                    closed: true,
+                ),
+            )
+            if stopped {
+                abandon(mut l, op, mut out)
+            }
+            return true
+        }
+    }
+    false
+}
+
+fn pump(mut l: State, mut out: List[Action]) {
+    loop {
+        let op = fresh_op(mut l)
+        let effects = turn(mut l, NextStart(op))
+        if !launch_next(mut l, effects, mut out) {
+            return
+        }
+    }
+}
+
+fn take_run(mut l: State, op: u64) -> Option[Run] {
+    let Some(take run) = map.remove(mut l.runs, op) else {
+        return None
+    }
+    let _ = map.remove(mut l.ops, run.child)
+    Some(take run)
+}
+
+fn op_of(l: State, c: launcher.Child) -> Option[u64] noalloc {
+    match map.get(l.ops, c) {
+        Some(op) => Some(op),
+        None => None,
+    }
+}
+
+fn child_of(l: State, op: u64) -> Option[launcher.Child] {
+    match map.get(l.runs, op) {
+        Some(run) => Some(clone(run.child)),
+        None => None,
+    }
+}
+
+fn put_run(mut l: State, op: u64, take run: Run) {
+    map.insert(mut l.ops, clone(run.child), op)
+    map.insert(mut l.runs, op, take run)
+}
+
+fn forget(mut l: State, child: launcher.Child) -> bool {
+    supervision.release_claim(mut l.supervisor, child)
+    std.set.remove(mut l.ordered_stops, child)
+}
+
+// A stop reached this child before its process existed.
+fn abandon(mut l: State, op: u64, mut out: List[Action]) {
+    let _ = turn(mut l, SpawnFailed(op))
+    if let Some(take run) = take_run(mut l, op) {
+        ended(mut l, run.child, Unconfirmed, None, None, mut out)
+    }
+}
+
+fn refuse(mut l: State, op: u64, take why: launcher.Refusal, mut out: List[Action]) {
+    let _ = turn(mut l, SpawnFailed(op))
+    if let Some(take run) = take_run(mut l, op) {
+        let _ = forget(mut l, run.child)
+        supervision.record(mut l.supervisor, RefusedChild(clone(run.child)))
+        tell(mut out, Refused(clone(run.child), take why))
+        check_retired(mut l, run.child.group, mut out)
+    }
+}
+
+fn ended(
+    mut l: State,
+    child: launcher.Child,
+    status: launcher.Status,
+    report: Option[Option[u64]],
+    oom_kills: Option[u64],
+    mut out: List[Action],
+) {
+    let ordered_stop = forget(mut l, child)
+    let end = launcher.End(status, report, readable: false, oom_kills, ordered_stop)
+    let _ = supervision.suspend_front(mut l.supervisor, child)
+    supervision.record(mut l.supervisor, EndedChild(clone(child), end))
+    tell(mut out, Ended(clone(child), end))
+    cutover_events(mut l, Lost(clone(child)), mut out)
+    check_retired(mut l, child.group, mut out)
+}
+
+fn cutover_events(mut l: State, action: supervision.CutInput, mut out: List[Action]) {
+    if let Report(take events) = supervision.cutover(mut l.supervisor, action) {
+        for take event in take events {
+            tell(mut out, take event)
+        }
+    }
+}
+
+fn recipe_of(launch: launcher.Launch) -> Option[Bytes] {
+    match launch.mode {
+        ServingMode(_, serve) => clone(serve.recipe),
+        _ => None,
+    }
+}
+
+fn program_words(mut words: List[String], take boundary: String, args: List[String]) {
+    let mut placed = false
+    for word in args {
+        if !placed && !host_word(word) {
+            list.push(mut words, clone(boundary))
+            placed = true
+        }
+        list.push(mut words, clone(word))
+    }
+    if !placed {
+        list.push(mut words, take boundary)
+    }
+}
+
+pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
+    let mut words: List[String] = list.new()
+    let mut input: Bytes = list.new()
+    let places = "--hirsel-n-place=\(n_place)"
+    let mut stream: ChildStream = Lifecycle
+    match launch.mode {
+        ServingMode(generation, serve) => {
+            if list.len(serve.move_envelope) != 0 {
+                list.push(mut words, "--hirsel-move-envelope=\(serve.move_envelope:x)")
+            }
+            list.push(mut words, "--hirsel-wake")
+            list.push(mut words, "--hirsel-generation=\(generation)")
+            if serve.idle != 0 {
+                list.push(mut words, "--hirsel-idle=\(serve.idle)")
+            }
+            if let Some((hi, lo)) = serve.store_id {
+                list.push(mut words, "--hirsel-store-id=\(hi:016x)\(lo:016x)")
+            }
+            if let Some(version) = serve.witness {
+                list.push(mut words, "--hirsel-witness=\(version)")
+            }
+            list.push(mut words, take places)
+            program_words(mut words, "--hirsel-activation=\(serve.activation)", launch.args)
+        },
+        InstallMode(_, kind, envelope) => {
+            if list.len(envelope) != 0 {
+                list.push(mut words, "--hirsel-move-envelope=\(envelope:x)")
+            }
+            let activation = install_activation(kind)
+            list.push(mut words, take places)
+            program_words(mut words, "--hirsel-install-child=\(activation)", launch.args)
+            stream = AnswerOnly(INSTALL_ANSWER_BYTES)
+        },
+        PreviewMode(_, previous) => {
+            list.push(mut words, take places)
+            list.push(mut words, "--hirsel-preview")
+            input = clone(previous)
+            stream = AnswerOnly(n_place)
+        },
+        _ => {
+            list.push(mut words, take places)
+            list.push(mut words, "--hirsel-describe")
+            stream = AnswerOnly(n_place)
+        },
+    }
+    Process(
+        group: option.unwrap(launcher.group_leaf(launch.group.name)),
+        assembly: clone(launch.assembly),
+        memory: launch.memory,
+        stream,
+        args: take words,
+        input: take input,
+    )
+}
+
+fn install_activation(kind: launcher.InstallKind) -> u64 {
+    match kind {
+        Standalone(activation) => activation,
+        ClassInstall(activation, ..) => activation,
+        Genesis => 0,
+    }
+}
+
+fn resolved(mut l: State, op: u64, recipe: Bytes, n_place: u64, mut out: List[Action]) {
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    if run.stopped {
+        put_run(mut l, op, take run)
+        abandon(mut l, op, mut out)
+        return
+    }
+    if let Some(expected) = recipe_of(run.launch) {
+        if expected != recipe {
+            put_run(mut l, op, take run)
+            refuse(mut l, op, Image("launch recipe does not match assembly record"), mut out)
+            return
+        }
+    }
+    if let ServingMode(_, serve) = run.launch.mode {
+        let version = if serve.activation == 0 {
+            None
+        } else {
+            Some(serve.activation)
+        }
+        let expected = supervision.Opening(version, store_id: serve.store_id, n_place)
+        let _ = turn(mut l, Open(0, Expect(clone(run.child), expected)))
+    }
+    let process = process_of(run.launch, n_place)
+    run.step = Starting
+    run.closed = false
+    list.push(mut out, Run(op, take process))
+    put_run(mut l, op, take run)
+}
+
+fn started(mut l: State, op: u64, mut out: List[Action]) {
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    let effects = turn(mut l, PipeClosed(op, false))
+    let mut early: List[Report] = list.new()
+    for effect in effects {
+        match effect {
+            Promote(_) => {
+                run.step = Running
+                supervision.record(mut l.supervisor, StartedChild(clone(run.child)))
+                tell(mut out, Launched(clone(run.child), Started))
+                early = replace(mut run.early, list.new())
+            },
+            DrainUnconfirmed(_, signal) => {
+                run.step = Draining
+                let kill = match signal {
+                    Kill => true,
+                    _ => false,
+                }
+                list.push(mut out, SignalProcess(op, kill))
+            },
+            _ => (),
+        }
+    }
+    put_run(mut l, op, take run)
+    for take report in take early {
+        handle_report(mut l, take report, mut out)
+    }
+}
+
+fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
+    match code {
+        1 => Image("the assembly record is missing or invalid"),
+        2 => Image("the assembly is not an ordinary process image"),
+        3 => Image("the image does not match its assembly record"),
+        4 => Spawn("the group directory cannot be opened"),
+        5 => Spawn("the child stream was not accepted"),
+        _ => Spawn("the process did not start (error \(errno))"),
+    }
+}
+
+fn install_reply(
+    answer: Bytes,
+    status: launcher.Status,
+    kind: launcher.InstallKind,
+) -> Option[runner.HostReply] {
+    let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
+    let Ok(take reply) = std.codec.decode(codec, answer) else {
+        return None
+    }
+    let expected = order.max(install_activation(kind), 1)
+    let valid = match (view reply, status) {
+        (PlaceInstalled(version, false), Code(0)) => version == expected,
+        (PlaceInstallRefused(InstallPredecessor(binding)), Code(1)) => list.len(binding) == 32,
+        (PlaceInstallRefused(_), Code(1)) => true,
+        _ => false,
+    }
+    if valid {
+        Some(take reply)
+    } else {
+        None
+    }
+}
+
+fn exited_zero(status: launcher.Status) -> bool noalloc {
+    match status {
+        Code(0) => true,
+        _ => false,
+    }
+}
+
+// Settles once the process has exited and its stream has delivered every frame.
+fn settle(mut l: State, op: u64, mut out: List[Action]) {
+    let Some(take run) = take_run(mut l, op) else {
+        return
+    }
+    let Some((observed, oom)) = run.exit else {
+        put_run(mut l, op, take run)
+        return
+    }
+    if !run.closed {
+        put_run(mut l, op, take run)
+        return
+    }
+    let status = match run.step {
+        Running => observed,
+        _ => {
+            let _ = turn(mut l, SpawnFailed(op))
+            Unconfirmed
+        },
+    }
+    if let Some(answer) = run.answer {
+        match run.launch.mode {
+            InstallMode(
+                _,
+                kind,
+                _,
+            ) => if let Some(take reply) = install_reply(answer, status, kind) {
+                tell(mut out, Placed(clone(run.child), take reply))
+            },
+            _ => if exited_zero(status) {
+                tell(mut out, Answered(clone(run.child), clone(answer)))
+            },
+        }
+    }
+    let report = if exited_zero(status) {
+        run.wake
+    } else {
+        None
+    }
+    ended(mut l, run.child, status, report, oom, mut out)
+}
+
+fn endpoint(l: State, c: launcher.Child) -> Option[u64] {
+    let Some(op) = map.get(l.ops, c) else {
+        return None
+    }
+    let Some(run) = map.get(l.runs, op) else {
+        return None
+    }
+    match (run.step, run.launch.mode) {
+        (Running, ServingMode(..)) if !run.closed => Some(op),
+        _ => None,
+    }
+}
+
+fn note_ordered_stop(mut l: State, c: launcher.Child) {
+    if let Serving(_) = c.role {
+        if alive(l, c) {
+            let _ = std.set.insert(mut l.ordered_stops, clone(c))
+        }
+    }
+}
+
+fn signal_child(mut l: State, c: launcher.Child, kill: bool, mut out: List[Action]) {
+    let signal: supervision.Signal = if kill {
+        Kill
+    } else {
+        Term
+    }
+    if map.contains(l.waiting, c) {
+        let _ = turn(mut l, SignalQueued(0, clone(c), signal))
+        return
+    }
+    let Some(op) = op_of(l, c) else {
+        return
+    }
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    match run.step {
+        Running | Draining => list.push(mut out, SignalProcess(op, kill)),
+        Resolving => {
+            run.stopped = true
+            let _ = turn(mut l, Signalled(op, signal))
+        },
+        Starting => for effect in turn(mut l, Signalled(op, signal)) {
+            if let SignalChild(_, _) = effect {
+                list.push(mut out, SignalProcess(op, true))
+            }
+        },
+    }
+    put_run(mut l, op, take run)
+}
+
+fn stop(mut l: State, c: launcher.Child, mut out: List[Action]) {
+    note_ordered_stop(mut l, c)
+    let kill = match c.role {
+        Install(_) => true,
+        _ => false,
+    }
+    signal_child(mut l, c, kill, mut out)
+}
+
+fn command(
+    mut l: State,
+    take c: launcher.Child,
+    take command: runner.HostCommand,
+    mut out: List[Action],
+) {
+    let target = endpoint(l, c)
+    match command {
+        HostDrain => {
+            note_ordered_stop(mut l, c)
+            let _ = supervision.suspend_front(mut l.supervisor, c)
+            match target {
+                Some(op) => list.push(mut out, Write(op, HostDrain)),
+                None => signal_child(mut l, c, true, mut out),
+            }
+        },
+        HostHistory(..) => refused_command(mut out, c, "history requires a private dev open"),
+        HostStoreAccepted => if let Some(op) = target {
+            for effect in turn(mut l, Open(op, CatalogAccepted(clone(c)))) {
+                if let AcceptStore(_, Some(_)) = effect {
+                    list.push(mut out, Write(op, HostStoreAccepted))
+                }
+            }
+        },
+        HostCutover(
+            ..,
+        ) => match supervision.cutover(mut l.supervisor, Route(clone(c), clone(command))) {
+            Forward => match target {
+                Some(op) => {
+                    cutover_events(mut l, Forwarded(clone(c), clone(command)), mut out)
+                    list.push(mut out, Write(op, clone(command)))
+                },
+                None => refused_command(mut out, c, "the child has no live endpoint"),
+            },
+            Report(take events) => for take event in take events {
+                tell(mut out, take event)
+            },
+            HeldKeys(_) => (),
+        },
+        _ => match target {
+            Some(op) => list.push(mut out, Write(op, clone(command))),
+            None => match command {
+                HostExecutionPin(_) | HostExecutionReceipt(_) => (),
+                _ => refused_command(mut out, c, "the child has no live endpoint"),
+            },
+        },
+    }
+}
+
+fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Action]) {
+    let Some(take held) = take_run(mut l, op) else {
+        return
+    }
+    let mut run = take held
+    if let Starting = run.step {
+        list.push(mut run.early, ChildReplied(op, take reply))
+        put_run(mut l, op, take run)
+        return
+    }
+    let child = clone(run.child)
+    if run.finished {
+        run.wake = None
+        put_run(mut l, op, take run)
+        return
+    }
+    if let WakeReport(due) = reply {
+        run.finished = true
+        run.wake = Some(due)
+        put_run(mut l, op, take run)
+        return
+    }
+    put_run(mut l, op, take run)
+    match take reply {
+        PlaceOpened(take ready) => {
+            for effect in turn(mut l, Open(op, Ready(clone(child), clone(ready)))) {
+                if let OpenChecked(_, checked) = effect {
+                    match checked {
+                        Ok(()) => tell(mut out, Placed(clone(child), PlaceOpened(clone(ready)))),
+                        Error(why) => refused_command(mut out, child, why),
+                    }
+                }
+            }
+        },
+        PlaceCutover(
+            take token,
+            take outcome,
+        ) => cutover_events(mut l, Answer(clone(child), take token, take outcome), mut out),
+        PlaceMailboxDepth(_, _) | PlaceHistory(_, _) => (),
+        take other => {
+            match other {
+                PlaceDeposed(..) | PlaceStoreMismatch(..) => {
+                    let _ = turn(mut l, Open(op, Invalidate(clone(child))))
+                },
+                _ => (),
+            }
+            match other {
+                PlaceDeposed(..)
+                    | PlaceStoreMismatch(..)
+                    | PlaceCurrent(..)
+                    | PlaceRefused(
+                        _,
+                    ) => supervision.record(mut l.supervisor, Answered(clone(child), clone(other))),
+                _ => (),
+            }
+            tell(mut out, Placed(take child, take other))
+        },
+    }
+}
+
+fn close_stream(mut l: State, op: u64, clean: bool, mut out: List[Action]) {
+    if let Some(take held) = take_run(mut l, op) {
+        let mut run = take held
+        run.closed = true
+        if !clean {
+            run.finished = true
+            run.wake = None
+        }
+        put_run(mut l, op, take run)
+        settle(mut l, op, mut out)
+    }
+}
+
+fn exited(mut l: State, op: u64, status: launcher.Status, oom: Option[u64], mut out: List[Action]) {
+    if let Some(take held) = take_run(mut l, op) {
+        let mut run = take held
+        run.exit = Some((status, oom))
+        if !run.closed {
+            list.push(mut out, DrainStream(op))
+        }
+        put_run(mut l, op, take run)
+        settle(mut l, op, mut out)
+    }
+}
+
+fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
+    match take report {
+        ImageResolved(op, take recipe, n_place) => resolved(mut l, op, recipe, n_place, mut out),
+        ProcessStarted(op) => started(mut l, op, mut out),
+        ProcessFailed(op, code, errno) => refuse(mut l, op, failure_text(code, errno), mut out),
+        ProcessExited(op, status, oom) => exited(mut l, op, status, oom, mut out),
+        ChildReplied(op, take reply) => replied(mut l, op, take reply, mut out),
+        ChildAnswered(op, take answer) => if let Some(take held) = take_run(mut l, op) {
+            let mut run = take held
+            run.answer = Some(take answer)
+            put_run(mut l, op, take run)
+        },
+        StreamClosed(op, clean) => close_stream(mut l, op, clean, mut out),
+        CommandWritten(op) => if let Some(take child) = child_of(l, op) {
+            let _ = turn(mut l, Open(op, Delivered(take child)))
+        },
+        CommandUnsent(op) => if let Some(take child) = child_of(l, op) {
+            refused_command(mut out, child, "the child does not read its commands")
+        },
+        IngressNoticed(notice) => ingress_noticed(notice, mut out),
+    }
+}
+
+pub fn reported(mut l: State, take report: Report) -> List[Action] {
+    let mut out: List[Action] = list.new()
+    handle_report(mut l, take report, mut out)
+    pump(mut l, mut out)
+    take out
+}
+
+fn bind(
+    mut l: State,
+    take g: launcher.Group,
+    address: String,
+    stream: String,
+    mut out: List[Action],
+) {
+    if string.byte_len(address) != 0 || string.byte_len(stream) != 0 {
+        tell(mut out, BindFailed(take g, "this host has no workload listener"))
+        return
+    }
+    for (held, retiring) in l.groups {
+        if held.name == g.name && (held.incarnation != g.incarnation || retiring) {
+            tell(mut out, BindFailed(take g, "another incarnation holds this group"))
+            return
+        }
+    }
+    map.insert(mut l.groups, clone(g), false)
+    tell(mut out, Bound(take g, "", ""))
+}
+
+fn hello(mut l: State, mut out: List[Action]) {
+    let _ = supervision.collection(mut l.supervisor, Reset)
+    let mut cuts: List[launcher.CutoverKey] = list.new()
+    if let HeldKeys(take keys) = supervision.cutover(mut l.supervisor, Keys) {
+        cuts = take keys
+    }
+    tell(mut out, Inventory(supervision.inventory(l.supervisor), list.new(), take cuts))
+    for (c, row) in supervision.children(l.supervisor) {
+        if let Some(ready) = supervision.retained_ready(l.supervisor, c) {
+            if let Started = row.phase {
+                if !row.store_accepted {
+                    tell(mut out, Placed(clone(c), PlaceOpened(clone(ready))))
+                }
+            }
+        }
+    }
+}
+
+fn finish_collection(mut l: State) {
+    while let Drop(_, true) = supervision.collection(mut l.supervisor, End) {}
+}
+
+pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
+    let mut out: List[Action] = list.new()
+    match take request {
+        Hello => hello(mut l, mut out),
+        Bind(take g, address, stream) => bind(mut l, take g, address, stream, mut out),
+        Close(take g) => {
+            supervision.clear_front(mut l.supervisor, g)
+            let _ = map.remove(mut l.groups, g)
+            for c in group_children(l, g) {
+                stop(mut l, c, mut out)
+            }
+            tell(mut out, Closed(take g))
+        },
+        Retire(take g) => {
+            let children = group_children(l, g)
+            if map.contains(l.groups, g) {
+                map.insert(mut l.groups, clone(g), true)
+            }
+            for c in children {
+                stop(mut l, c, mut out)
+            }
+            if list.is_empty(children) {
+                tell(mut out, Retired(take g))
+            }
+        },
+        Start(take launch) => start(mut l, take launch, mut out),
+        StartClaim(
+            launch,
+        ) => tell(
+            mut out,
+            Refused(
+                launcher.Child(group: clone(launch.group), role: launcher.role_of(launch.mode)),
+                Unbuilt("this host has no bucket credentials for a seated Store"),
+            ),
+        ),
+        StartCapture(
+            launch,
+            ..,
+        ) => tell(
+            mut out,
+            Refused(
+                launcher.Child(group: clone(launch.group), role: launcher.role_of(launch.mode)),
+                Unbuilt("this host does not record executions"),
+            ),
+        ),
+        Stop(c) => stop(mut l, c, mut out),
+        Kill(c) => signal_child(mut l, c, true, mut out),
+        SuspendServing(c) => if let Serving(_) = c.role {
+            let _ = supervision.suspend_front(mut l.supervisor, c)
+            stop(mut l, c, mut out)
+        },
+        Command(take c, take sent) => command(mut l, take c, take sent, mut out),
+        Acknowledge(take c) => supervision.record(mut l.supervisor, Acknowledged(take c)),
+        SelectServing(c, cut) => if map.get(l.groups, c.group) == Some(false) {
+            let _ = supervision.select_front(mut l.supervisor, c, cut)
+        },
+        CutoverAck(take c, a) => {
+            let _ = supervision.cutover(mut l.supervisor, Ack(take c, a))
+        },
+        Release(a) => {
+            let _ = supervision.collection(mut l.supervisor, Release(a))
+        },
+        CollectBegin => {
+            let _ = supervision.collection(mut l.supervisor, Begin)
+            tell(mut out, Fenced)
+        },
+        // Objects stay: this host has no artifact collector, so nothing was freed.
+        Collect(_) | CollectAbort => {
+            finish_collection(mut l)
+            tell(mut out, Collected(0))
+        },
+        CheckCustody(sequence, _) => tell(mut out, CustodyChecked(sequence, None)),
+        Admit(_, id, ..)
+            | Assemble(id, _)
+            | AssembleDescribe(
+                id,
+                _,
+            ) => tell(mut out, AdmissionFailed(id, Unassembled("no assembly worker configured"))),
+        StageAssets(_, id, ..)
+            | StagePackages(
+                id,
+                ..,
+            ) => tell(mut out, AssetsFailed(id, "no asset worker configured")),
+        ReadCapture(id, ..) => tell(mut out, CaptureFailed(id, "no capture is held")),
+        SampleWorkloads(conn, _) => tell(mut out, WorkloadsSampled(conn, list.new())),
+        TailTelemetry(conn, ..) => tell(mut out, TelemetryTailed(conn, TailUnavailable)),
+        ReadHubBindings(take c) => tell(mut out, InstalledHubBindings(take c, list.new())),
+        RestoreOperation(conn, _) => tell(mut out, launcher.restore_unavailable(conn)),
+        EdgeRoutes(table) => {
+            l.routes_serial += 1
+            list.push(mut out, OrderIngress(ingress_order(INGRESS_ROUTES, l.routes_serial, table)))
+        },
+        PlaceFound(key, finding) => {
+            let answer: u64 = match finding {
+                Unregistered => 1,
+                Unwakeable => 2,
+                Waking => 3,
+            }
+            let order = ingress_order(INGRESS_FOUND, answer, string.as_bytes(key))
+            list.push(mut out, OrderIngress(take order))
+        },
+        _ => (),
+    }
+    pump(mut l, mut out)
+    take out
+}
+
+const INGRESS_FOUND: u8 = 3
+
+const INGRESS_ROUTES: u8 = 4
+
+const INGRESS_SOUGHT: u8 = 5
+
+fn ingress_order(kind: u8, word: u64, rest: Bytes) -> Bytes {
+    let mut order: Bytes = list.with_capacity(9 + list.len(rest))
+    std.codec.put_u8(mut order, kind)
+    std.codec.put_u64(mut order, word)
+    list.append(mut order, rest)
+    take order
+}
+
+// Only an ordinary seek, ticket 0, asks the Catalog for its key.
+fn ingress_noticed(notice: Bytes, mut out: List[Action]) {
+    let mut at = 0u64
+    let Ok(kind) = std.codec.take_u8(notice, mut at) else {
+        return
+    }
+    let Ok(ticket) = std.codec.take_u64(notice, mut at) else {
+        return
+    }
+    if kind != INGRESS_SOUGHT || ticket != 0 {
+        return
+    }
+    if let Ok(take key) = string.from_utf8(clone(list.slice(notice, at, list.len(notice)))) {
+        tell(mut out, PlaceSought(take key))
+    }
+}
+
+type Feed: send = Requested(launcher.Request) | Observed(Report) | SessionLost
+
+type ChildSide {
+    commands: Option[Sender[runner.HostCommand]],
+    reading: Task[()],
+    writing: Task[()]
+}
+
+const CUSTODY_FRAME_BYTES: u64 = 32
+
+const INGRESS_NOTICE_BYTES: u64 = 262144 + 58
+
+fn read_stdin(input: Stdin, mut raw: Bytes, count: u64) -> bool waits {
+    list.clear(mut raw)
+    while list.len(raw) < count {
+        let mut chunk: Bytes = list.with_capacity(order.min(count - list.len(raw), 65536))
+        match stdin.read(input, mut chunk, Never) {
+            Ok(0) => return false,
+            Ok(_) => list.append(mut raw, chunk),
+            Error(_) => return false,
+        }
+    }
+    true
+}
+
+fn read_catalog(take seed: (Stdin, Sender[Feed])) -> () waits {
+    let (input, take to) = take seed
+    let mut raw: Bytes = list.new()
+    while read_stdin(input, mut raw, 4) {
+        let mut at = 0u64
+        let Ok(size) = std.codec.take_u32(raw, mut at) else {
+            break
+        }
+        if int.widen(size) > launcher.MAX_FRAME || !read_stdin(input, mut raw, int.widen(size)) {
+            break
+        }
+        let Ok(take request) = launcher.decode_request(raw) else {
+            break
+        }
+        if let Error(_) = channel.send(to, Requested(take request)) {
+            return
+        }
+    }
+    let _ = channel.send(to, SessionLost)
+}
+
+fn custody_frame(kind: u32, op: u64, a: u64, b: u64, body: Bytes) -> Bytes {
+    let mut frame: Bytes = list.with_capacity(CUSTODY_FRAME_BYTES + list.len(body))
+    std.codec.put_u32(mut frame, kind)
+    std.codec.put_u32(mut frame, int.narrow(list.len(body)))
+    std.codec.put_u64(mut frame, op)
+    std.codec.put_u64(mut frame, a)
+    std.codec.put_u64(mut frame, b)
+    list.append(mut frame, body)
+    take frame
+}
+
+pub fn custody_report(kind: u32, op: u64, a: u64, b: u64, take body: Bytes) -> Option[Report] {
+    match kind {
+        1 if list.len(body) == 32 => Some(ImageResolved(op, take body, a)),
+        2 => Some(ProcessStarted(op)),
+        3 => Some(ProcessFailed(op, a, b)),
+        4 => {
+            let value: i32 = int.truncate(b)
+            let kills = b >> 32
+            let oom = if kills == 0xffffffff {
+                None
+            } else {
+                Some(kills)
+            }
+            match a {
+                0 => Some(ProcessExited(op, Code(value), oom)),
+                1 => Some(ProcessExited(op, Signal(value), oom)),
+                2 => Some(ProcessExited(op, Unconfirmed, oom)),
+                _ => None,
+            }
+        },
+        5 => Some(IngressNoticed(take body)),
+        _ => None,
+    }
+}
+
+fn read_custody_frame(mut input: ReadHalf) -> Option[Report] waits {
+    let mut head: Bytes = list.with_capacity(CUSTODY_FRAME_BYTES)
+    if !result.ok(net.read_exact(mut input, mut head, CUSTODY_FRAME_BYTES, Never))? {
+        return None
+    }
+    let mut at = 0u64
+    let kind = result.ok(std.codec.take_u32(head, mut at))?
+    let size = result.ok(std.codec.take_u32(head, mut at))?
+    let op = result.ok(std.codec.take_u64(head, mut at))?
+    let a = result.ok(std.codec.take_u64(head, mut at))?
+    let b = result.ok(std.codec.take_u64(head, mut at))?
+    let limit = if kind == 5 {
+        INGRESS_NOTICE_BYTES
+    } else {
+        32
+    }
+    if int.widen(size) > limit {
+        return None
+    }
+    let mut body: Bytes = list.with_capacity(int.widen(size))
+    if size != 0 && !result.ok(net.read_exact(mut input, mut body, int.widen(size), Never))? {
+        return None
+    }
+    custody_report(kind, op, a, b, take body)
+}
+
+fn read_custody(take seed: (ReadHalf, Sender[Feed])) -> () waits {
+    let (take half, take to) = take seed
+    let mut input = take half
+    while let Some(take report) = read_custody_frame(mut input) {
+        if let Error(_) = channel.send(to, Observed(take report)) {
+            return
+        }
+    }
+    let _ = channel.send(to, SessionLost)
+}
+
+type ChildReader: send {
+    op: u64,
+    input: ReadHalf,
+    // The byte bound of a single answer, or None for lifecycle frames.
+    answer: Option[u64],
+    to: Sender[Feed]
+}
+
+fn read_child(take seed: ChildReader) -> () waits {
+    let ChildReader(op, input: take half, answer, to: take to) = take seed
+    let mut input = take half
+    let mut clean = true
+    match answer {
+        Some(bound) => {
+            let mut raw: Bytes = list.new()
+            loop {
+                let mut chunk: Bytes = list.with_capacity(4096)
+                match host.recv_bounded(mut input, mut chunk, 4096, Never) {
+                    Ok(0) => break,
+                    Ok(
+                        _,
+                    ) if list.len(raw) + list.len(chunk) <= bound => list.append(mut raw, chunk),
+                    _ => {
+                        clean = false
+                        break
+                    },
+                }
+            }
+            if clean {
+                let _ = channel.send(to, Observed(ChildAnswered(op, take raw)))
+            }
+        },
+        None => {
+            let codec: std.codec.Codec[runner.HostReply] = std.codec.of()
+            while let Some(take body) = launcher.read_frame(mut input, Never) {
+                let Ok(take reply) = std.codec.decode(codec, body) else {
+                    clean = false
+                    break
+                }
+                if let Error(_) = channel.send(to, Observed(ChildReplied(op, take reply))) {
+                    return
+                }
+            }
+        },
+    }
+    let _ = channel.send(to, Observed(StreamClosed(op, clean)))
+}
+
+type ChildWriter: send {
+    op: u64,
+    output: WriteHalf,
+    input: Bytes,
+    commands: Receiver[runner.HostCommand],
+    to: Sender[Feed]
+}
+
+fn write_child(take seed: ChildWriter) -> () waits {
+    let ChildWriter(
+        op,
+        output: take half,
+        input: take first,
+        commands: take commands,
+        to: take to,
+    ) = take seed
+    let mut output = take half
+    if list.len(first) != 0 && result.is_err(net.send_all(mut output, first, b"", Never)) {
+        return
+    }
+    let codec: std.codec.Codec[runner.HostCommand] = std.codec.of()
+    while let Ok(take command) = channel.receive(commands) {
+        let mut body: Bytes = list.new()
+        if result.is_err(std.codec.encode(codec, mut body, command))
+            || !launcher.send_frame(mut output, body, Never) {
+            return
+        }
+        if let HostStoreAccepted = command {
+            let _ = channel.send(to, Observed(CommandWritten(op)))
+        }
+    }
+}
+
+fn close_late(take seed: (Clock, u64, Sender[Feed])) -> () waits {
+    let (c, op, take to) = take seed
+    std.clock.sleep_ns(c, 1000000000)
+    let _ = channel.send(to, Observed(StreamClosed(op, true)))
+}
+
+fn send_event(output: Stdout, event: launcher.Event) -> bool waits {
+    let codec: std.codec.Codec[launcher.Event] = std.codec.of()
+    let mut frame: Bytes = list.new()
+    std.codec.put_u32(mut frame, 0)
+    if result.is_err(std.codec.encode(codec, mut frame, event)) {
+        return false
+    }
+    let count = list.len(frame) - 4
+    if count > launcher.MAX_FRAME {
+        return false
+    }
+    list.set_word_le(mut frame, 0, (int.narrow(count) : u32))
+    result.is_ok(stdout.write_bytes(output, frame))
+}
+
+fn push_text(mut body: Bytes, text: String) {
+    list.append(mut body, string.as_bytes(text))
+    list.push(mut body, 0u8)
+}
+
+fn start_frame(op: u64, process: Process) -> Bytes {
+    let mut body: Bytes = list.new()
+    push_text(mut body, "\(process.assembly:x)")
+    push_text(mut body, process.group)
+    push_text(
+        mut body,
+        match process.memory {
+            Some(limit) => "\(limit)",
+            None => "",
+        },
+    )
+    push_text(mut body, process.group)
+    for word in process.args {
+        push_text(mut body, word)
+    }
+    let mut environment = 0u64
+    let mode: u64 = match process.stream {
+        Lifecycle => {
+            push_text(mut body, "HIRSEL_CONTROL_FD=4")
+            environment = 1
+            1
+        },
+        AnswerOnly(_) => 2,
+    }
+    custody_frame(2, op, mode, list.len(process.args) + 1 | environment << 32, body)
+}
+
+// host-run accepts the child's stream while it handles the start request, so
+// the stream must be connected and named first.
+fn open_child(
+    tasks: Tasks,
+    n: Net,
+    op: u64,
+    process: Process,
+    to: Sender[Feed],
+) -> Option[ChildSide] waits {
+    let answer = match process.stream {
+        AnswerOnly(bound) => Some(bound),
+        _ => None,
+    }
+    let Ok(take socket) = host.connect_unix(n, "ctl", "custody.sock", Never) else {
+        return None
+    }
+    let (take input, take half) = net.split(take socket)
+    let mut output = take half
+    let mut name: Bytes = list.new()
+    std.codec.put_u64(mut name, op)
+    if result.is_err(net.send_all(mut output, name, b"", Never)) {
+        return None
+    }
+    let (
+        commands,
+        take received,
+    ): (Sender[runner.HostCommand], Receiver[runner.HostCommand]) = channel.new(64)
+    let reading = task.spawn(
+        tasks,
+        bytes 33554432,
+        ChildReader(op, input: take input, answer, to: channel.sender(to)),
+        read_child,
+    )
+    let writing = task.spawn(
+        tasks,
+        bytes 33554432,
+        ChildWriter(
+            op,
+            output: take output,
+            input: clone(process.input),
+            commands: take received,
+            to: channel.sender(to),
+        ),
+        write_child,
+    )
+    let open = match answer {
+        None => Some(take commands),
+        Some(_) => None,
+    }
+    Some(ChildSide(commands: take open, reading: take reading, writing: take writing))
+}
+
+fn close_child(take side: ChildSide) waits {
+    let ChildSide(reading: take reading, writing: take writing, ..) = take side
+    let _ = task.cancel_join(take reading)
+    let _ = task.cancel_join(take writing)
+}
+
+pub fn serve(
+    tasks: Tasks,
+    c: Clock,
+    n: Net,
+    input: Stdin,
+    output: Stdout,
+) -> Result[(), Exit] waits {
+    let Ok(take socket) = host.connect_unix(n, "ctl", "custody.sock", Never) else {
+        return Error(Exit(status: 75))
+    }
+    let (take custody_input, take custody_half) = net.split(take socket)
+    let mut custody = take custody_half
+    let (to, from): (Sender[Feed], Receiver[Feed]) = channel.new(64)
+    let catalog = task.spawn(tasks, bytes 33554432, (input, channel.sender(to)), read_catalog)
+    let watching = task.spawn(
+        tasks,
+        bytes 1048576,
+        (take custody_input, channel.sender(to)),
+        read_custody,
+    )
+    let mut l = initial()
+    let mut sides: Map[u64, ChildSide] = map.new()
+    let mut running = true
+    while running {
+        let Ok(take feed) = channel.receive(from) else {
+            break
+        }
+        let mut settled: Option[u64] = None
+        let actions = match take feed {
+            Requested(take request) => asked(mut l, take request),
+            Observed(take report) => {
+                if let StreamClosed(op, _) = report {
+                    settled = Some(op)
+                }
+                reported(mut l, take report)
+            },
+            SessionLost => break,
+        }
+        if let Some(op) = settled {
+            if let Some(take side) = map.remove(mut sides, op) {
+                close_child(take side)
+            }
+        }
+        for take action in take actions {
+            match take action {
+                Tell(event) => {
+                    running = running && send_event(output, event)
+                },
+                Resolve(op, assembly) => {
+                    let mut body: Bytes = list.new()
+                    push_text(mut body, "\(assembly:x)")
+                    let frame = custody_frame(1, op, 0, 0, body)
+                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                },
+                Run(op, process) => {
+                    match open_child(tasks, n, op, process, to) {
+                        Some(take side) => map.insert(mut sides, op, take side),
+                        None => {
+                            running = false
+                        },
+                    }
+                    let frame = start_frame(op, process)
+                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                },
+                OrderIngress(order) => {
+                    let frame = custody_frame(4, 0, 0, 0, order)
+                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                },
+                SignalProcess(op, kill) => {
+                    let number: u64 = if kill {
+                        9
+                    } else {
+                        15
+                    }
+                    let frame = custody_frame(3, op, number, 0, list.new())
+                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                },
+                Write(op, take sent) => if let Some(side) = map.get(sides, op) {
+                    if let Some(commands) = side.commands {
+                        if result.is_err(channel.try_send(commands, take sent)) {
+                            for unsent in reported(mut l, CommandUnsent(op)) {
+                                if let Tell(event) = unsent {
+                                    running = running && send_event(output, event)
+                                }
+                            }
+                        }
+                    }
+                },
+                DrainStream(op) => {
+                    let _ = task.spawn(tasks, bytes 65536, (c, op, channel.sender(to)), close_late)
+                },
+            }
+        }
+    }
+    for take (_, take side) in take sides {
+        close_child(take side)
+    }
+    let _ = task.cancel_join(take catalog)
+    let _ = task.cancel_join(take watching)
+    Error(Exit(status: 75))
+}

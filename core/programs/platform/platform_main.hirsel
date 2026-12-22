@@ -433,56 +433,24 @@ fn open_catalog(
     }
 }
 
-// The standalone catalog has no workload executor. Return typed failures for
-// operations requiring one so a caller cannot mistake a plan for a running app.
-fn forward(
-    mut output: WriteHalf,
-    r: launcher.Request,
-    standalone: bool,
-    events: Sender[platform.Input],
-) -> bool waits {
-    if !standalone {
-        return send_request(mut output, r)
+pub fn main(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    input: Stdin,
+    output: Stdout,
+    err: Stderr,
+    n: Net,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    if args.get(argv, 0) == Some("workloads") {
+        return workload_launcher.serve(tasks, c, n, input, output)
     }
-    let event: launcher.Event = match r {
-        Hello => return send_request(mut output, r),
-        SampleWorkloads(
-            conn,
-            children,
-        ) if list.is_empty(children) => WorkloadsSampled(conn, list.new()),
-        CollectBegin => Fenced,
-        Collect(_) | CollectAbort => Collected(0),
-        Admit(_, id, ..)
-            | Assemble(id, _)
-            | AssembleDescribe(
-                id,
-                _,
-            ) => AdmissionFailed(id, Unassembled("no assembly worker configured")),
-        StageAssets(_, id, ..)
-            | StagePackages(id, ..) => AssetsFailed(id, "no asset worker configured"),
-        Bind(group, ..) => BindFailed(clone(group), "no workload listener configured"),
-        Close(group) => Closed(clone(group)),
-        Retire(group) => Retired(clone(group)),
-        Start(l)
-            | StartClaim(l)
-            | StartCapture(
-                l,
-                ..,
-            ) => Refused(
-            launcher.Child(group: clone(l.group), role: launcher.role_of(l.mode)),
-            Unbuilt("no workload executor configured"),
-        ),
-        TailTelemetry(conn, ..) => TelemetryTailed(conn, TailUnavailable),
-        Release(_) | HoldAdmission(_) | EdgeRoutes(_) | Acknowledge(_) => return true,
-        _ => return false,
-    }
-    match channel.try_send(events, Got(take event)) {
-        Ok(_) => true,
-        Error(_) => false,
-    }
+    catalog(d, c, r, tasks, err, n, argv)
 }
 
-pub fn main(
+pub fn catalog(
     d: Dir,
     c: Clock,
     r: Random,
@@ -504,32 +472,41 @@ pub fn main(
             Error(_) => Error(Exit(status: 75u8)),
         }
     }
-    if (root == "dev-launcher" || root == "launcher") && args.len(argv) == 6 {
+    let dev = root == "dev-launcher" && args.len(argv) == 6
+    if dev || (root == "launcher" && args.len(argv) == 4) {
         let uid = number(argv, 1)?
         let Some(state) = args.get(argv, 2) else {
             return Error(Exit(status: 64))
         }
-        let Some(digest) = args.get(argv, 4) else {
+        let Some(target) = args.get(argv, 3) else {
             return Error(Exit(status: 64))
         }
-        let Some(target) = args.get(argv, 5) else {
+        if uid > 4294967295 || !string.starts_with(state, "/") {
             return Error(Exit(status: 64))
         }
-        let identity = std.hex.decode_string(digest) ?=> |_| Exit(status: 64)
-        if uid > 4294967295 || list.len(identity) != 32 || !string.starts_with(state, "/") {
-            return Error(Exit(status: 64))
+        let idle = if dev {
+            Some(number(argv, 4)?)
+        } else {
+            None
         }
         let config = platform.settings_bytes(
             Some(8 * fleet_resources.vector.PLACE_METADATA_BYTES),
-            Some(number(argv, 3)?),
+            idle,
         )
         let policy = platform.resolve(config) ?=> |_| Exit(status: 64)
         let (take host_state, take hello) = open_catalog(tasks, d, c, r, config, err)?
         let mut h = take host_state
-        if root == "dev-launcher" {
+        if dev {
+            let Some(digest) = args.get(argv, 5) else {
+                return Error(Exit(status: 64))
+            }
+            let identity = std.hex.decode_string(digest) ?=> |_| Exit(status: 64)
+            if list.len(identity) != 32 {
+                return Error(Exit(status: 64))
+            }
             platform.enable_loopback_origins(mut h)
+            platform.set_publish_toolchain(mut h, take identity)
         }
-        platform.set_publish_toolchain(mut h, take identity)
         platform.set_operator_bounds(
             mut h,
             operator.Bounds(
@@ -561,7 +538,6 @@ pub fn main(
             err,
             n,
             false,
-            true,
         )
     }
     if root == "catalog-key" && args.len(argv) == 1 {
@@ -619,7 +595,6 @@ pub fn main(
             err,
             n,
             true,
-            false,
         )
     }
     let Some(path) = args.get(argv, 1u64) else {
@@ -772,7 +747,6 @@ pub fn main(
         err,
         n,
         false,
-        false,
     )
 }
 
@@ -791,7 +765,6 @@ fn serve_catalog(
     err: Stderr,
     n: Net,
     joined: bool,
-    standalone: bool,
 ) -> Result[(), Exit] waits {
     let mut h = take h0
     platform.set_hub_clock(mut h, c)
@@ -885,7 +858,7 @@ fn serve_catalog(
     let mut driving = platform.driver(tasks, c, take to)
     let mut sent = true
     for req in hello {
-        sent = sent && forward(mut w, req, standalone, operators)
+        sent = sent && send_request(mut w, req)
     }
     platform.settle(mut driving, h)
     while sent {
@@ -1097,7 +1070,7 @@ fn serve_catalog(
             None => (),
         }
         for req in reqs {
-            sent = sent && forward(mut w, req, standalone, operators)
+            sent = sent && send_request(mut w, req)
         }
         if let Some(pid) = trace_pid {
             for mark in platform.take_wake_marks(mut h) {
@@ -1134,7 +1107,7 @@ fn serve_catalog(
             }
         }
         for req in answer(mut h, mut conns, c, platform.reply_limit_of(policy)) {
-            sent = sent && forward(mut w, req, standalone, operators)
+            sent = sent && send_request(mut w, req)
         }
         if let Some(take line) = platform.bucket_log_line(mut h, host.mono_ns(c)) {
             let _ = stderr.write(err, take line)

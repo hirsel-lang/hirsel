@@ -171,20 +171,24 @@ fn supervise(stop: u64, front: u64, link: u64, catalog: u64) -> bool noalloc {
     rt.store32(fds + 20, 1)
     rt.store32(fds + 24, rt.load32(catalog))
     rt.store32(fds + 28, 1)
-    let n = if rt.load64(link + 8) == 0 {
-        2
-    } else {
-        4
-    }
     let mut rc = 0 - 4
     while rc == 0 - 4 {
-        rc = hirsel_core_host_poll(fds, n, 0xffffffff)
+        rc = hirsel_core_host_poll(fds, 4, 0xffffffff)
     }
     !bad(rc) && (rt.load16(fds + 6) & 1) != 0
 }
 
 @private_kernel
-fn run_host(root: u64, stop: u64, args: u64, table: u64, image: u64, link: u64) -> i32 noalloc {
+fn run_host(
+    root: u64,
+    stop: u64,
+    args: u64,
+    table: u64,
+    image: u64,
+    link: u64,
+    state: u64,
+    dir: u64,
+) -> i32 noalloc {
     let front = rt.stack_alloc(32, 8)
     let worker = rt.stack_alloc(32, 8)
     let receiver = rt.stack_alloc(32, 8)
@@ -195,9 +199,11 @@ fn run_host(root: u64, stop: u64, args: u64, table: u64, image: u64, link: u64) 
     let mut error = 0
     if !start_ingress(root, front, image, args, table, receiver) {
         error = rt.global(err_ingress)
-    } else if link != 0 && !start_link(root, worker, link, args + 16, receiver) {
+    } else if link == 0 {
+        error = host_catalog(state, args, root, image, stop, dir, front, receiver)
+    } else if !start_link(root, worker, link, args + 16, receiver) {
         error = rt.global(err_link)
-    } else if link != 0 && !start_catalog(root, catalog, image, args) {
+    } else if !start_catalog(root, catalog, image, args) {
         error = rt.global(err_clone)
     } else if !supervise(stop, front, worker, catalog) {
         error = rt.global(err_exit)
@@ -233,7 +239,15 @@ fn managed(
 ) -> i32 noalloc {
     let state = rt.stack_alloc(4096, 8)
     let child = rt.stack_alloc(32, 8)
-    let dir = directory(0 - 100, rt.load64(args))
+    // The launcher already entered STATE, so a relative path names the cwd.
+    let dir = directory(
+        0 - 100,
+        if rt.load8(rt.load64(args)) == 47 {
+            rt.load64(args)
+        } else {
+            rt.global(here_dir)
+        },
+    )
     let stop = signals()
     if bad(stop)
         || bad(dir)
@@ -248,15 +262,10 @@ fn managed(
         } else if !recover(root, rt.global(probe_leaf))
             || !recover(root, rt.global(ingress))
             || !recover(root, rt.global(catalog_leaf))
-            || !recover(root, rt.global(link_leaf)) {
+            || !recover(root, rt.global(link_leaf))
+            || !recover_workloads(root) {
             report(rt.global(err_recover))
-        } else if link != 0
-            && (
-                !remove_socket(dir, rt.global(launcher_sock))
-                    || !remove_socket(dir, rt.global(operator_sock))
-                    || !remove_socket(dir, rt.global(link_sock))
-                    || !remove_socket(dir, rt.global(journal_sock))
-            ) {
+        } else if !catalog_cleanup(dir) || !remove_socket(dir, rt.global(journal_sock)) {
             report(rt.global(err_recover))
         } else if !launch(child, root, rt.global(probe_leaf), 0, 0, 0, 0) {
             report(rt.global(err_clone))
@@ -264,26 +273,31 @@ fn managed(
             report(rt.global(err_probe))
         } else if activated == 0 && !acquire(ports, table) {
             report(rt.global(err_bind))
+        } else if !catalog_store(dir) {
+            report(rt.global(err_state))
         } else {
-            run_host(root, stop, args + 16, table, image, link)
+            run_host(root, stop, args + 16, table, image, link, state, dir)
         }
     }
 }
 
 @private_kernel
-fn open_image(path: u64, pin: u64) -> u64 noalloc {
+fn valid_image(fd: u64, pin: u64) -> bool noalloc {
     let stat = rt.stack_alloc(256, 8)
-    let fd = opened(0 - 100, path, 0x800)
-    if bad(fd) {
-        fd
-    } else if rt.load8(path) == 47
-        && rt.syscall(332, fd, rt.global(one) + 1, 4096, 0x7ff, stat) == 0
+    rt.syscall(332, fd, rt.global(one) + 1, 4096, 0x7ff, stat) == 0
         && (rt.load16(stat + 28) & 0xfe12) == 0x8000
         && (rt.load16(stat + 28) & 0x140) == 0x140
         && rt.load32(stat + 16) == 1
         && (rt.load32(stat + 20) == 0 || rt.load32(stat + 20) == rt.syscall(107))
-        && pin != 0
-        && check_image(fd, pin) {
+        && check_image(fd, pin)
+}
+
+@private_kernel
+fn open_image(path: u64, pin: u64) -> u64 noalloc {
+    let fd = opened(0 - 100, path, 0x800)
+    if bad(fd) {
+        fd
+    } else if rt.load8(path) == 47 && pin != 0 && valid_image(fd, pin) {
         fd
     } else {
         close_fd(fd)
@@ -298,13 +312,8 @@ pub fn hirsel_core_serving_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
     rt.zero(table, 32)
     // Check the inherited read pipe before any open can reuse slot 7.
     let stat = rt.stack_alloc(256, 8)
-    let mode = if argc == 5i32 && rt.load8(rt.load64(argv + 8)) == 47 {
-        catalog_mode(rt.load64(argv + 16))
-    } else {
-        0
-    }
-    if mode != 0 {
-        catalog_run(argv + 8, env, mode)
+    if argc == 5i32 && rt.load8(rt.load64(argv + 8)) == 47 && dev_mode(rt.load64(argv + 16)) {
+        catalog_run(argv + 8, env)
     } else if (
         argc == 11i32
             && (
@@ -314,7 +323,7 @@ pub fn hirsel_core_serving_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
             )
     )
         || (argc != 5i32 && argc != 11i32)
-        || rt.load8(rt.load64(argv + 8)) != 47
+        || rt.load8(rt.load64(argv + 8)) == 0
         || !parse_ports(rt.load64(argv + 16), ports)
         || number(rt.load64(argv + 32), find(rt.load64(argv + 32), 0), 4096) == 0 {
         report(rt.global(usage))

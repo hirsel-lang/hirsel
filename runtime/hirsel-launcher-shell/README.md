@@ -405,35 +405,82 @@ Use the existing pinned mode 3 `run_host_helper` path for
 joined-worker rights. The four argv words after the program name are
 
 ```text
+STATE PORTS PLATFORM_MAIN WAITERS
 STATE dev-launcher:COMPILER_SHA256 PLATFORM_MAIN IDLE_MS
-STATE launcher:COMPILER_SHA256 PLATFORM_MAIN IDLE_MS
 ```
 
-Both paths are absolute. The digest is 64 lowercase hex characters.
-`IDLE_MS` is a positive decimal integer. Select only the fixed control and
-operator socket names under STATE. Use an existing owned 0700 directory.
-The development mode tracks the direct child by pidfd. Production requires
-a delegated cgroup v2 subtree. The launcher supplies
-`HIRSEL_SERVING_PINS=<platform_main SHA-256 hex>` from the kit. No stdin,
-secret pipe, new default CLI grants or activation descriptors are required.
+The first form is `hirsel host run`. It binds or adopts the public ports and
+requires a delegated cgroup v2 subtree. STATE is absolute, or relative to
+the caller and already the cwd here. host-run creates `STATE/catalog`,
+starts ingress, then the catalog and its workload launcher. Losing any of
+them ends the host. This Catalog names no compiler, so it cannot publish.
 
-Under the state lock, host-run checks the pinned executable and starts
-`libexec/hirsel/platform_main MODE UID STATE IDLE_MS COMPILER_SHA256 TARGET`
-with empty environment in STATE. MODE is `dev-launcher` or `launcher`.
+The second form is the development host. It has no ingress and tracks its
+direct children by pidfd. STATE is an existing owned 0700 directory with an
+absolute path. The digest is 64 lowercase hex characters and `IDLE_MS` is a
+positive decimal integer.
+
+Select only the fixed control and operator socket names under STATE. The
+launcher supplies `HIRSEL_SERVING_PINS=<platform_main SHA-256 hex>` from the
+kit. No stdin, secret pipe or new default CLI grants are required.
+
+Under the state lock, host-run checks the pinned executable and starts it with
+an empty environment in STATE as one of
+
+```text
+platform_main launcher UID STATE TARGET
+platform_main dev-launcher UID STATE TARGET IDLE_MS COMPILER_SHA256
+```
+
 The existing platform_main product grants are
 
 ```text
---grant Clock --grant Random --grant Tasks --grant Stderr
+--grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout --grant Stderr
 --dir /proc/self/cwd/catalog
---grant 'Net=UnixRoot ctl /proc/self/cwd;UnixConnect ctl launcher.sock;UnixConnect ctl placement.sock;UnixListen ctl operator.sock;UnixConnect ctl launcher-operator.sock;UnixListen ctl fleet-link.sock;UnixListen ctl fleet-journal.sock;Connect 127.0.0.0/8 1-65535;Connect ::1/128 1-65535'
+--grant 'Net=UnixRoot ctl /proc/self/cwd;UnixConnect ctl launcher.sock;UnixConnect ctl custody.sock;UnixConnect ctl placement.sock;UnixListen ctl operator.sock;UnixConnect ctl launcher-operator.sock;UnixListen ctl fleet-link.sock;UnixListen ctl fleet-journal.sock;Connect 127.0.0.0/8 1-65535;Connect ::1/128 1-65535'
 ```
 
 The control session accepts only that child's
 PID and UID. The catalog uses the eight-Place metadata budget and platform
 defaults. It provides revision save, update, review, decisions, status and
-permission queries. This standalone mode has no application assembly or
-workload executor. An approved request can still fail admission. Inspect
-the recorded operation status before reporting an installation.
+permission queries.
+
+host-run answers the control session with a second process of the same pinned
+image, started as `platform_main workloads` in STATE. It
+reads `launcher.Request` frames on stdin and writes `launcher.Event` frames on
+stdout. It decides launches, retries and inventory. It cannot start or signal
+a process itself. It asks host-run over `STATE/custody.sock`, which accepts
+only that process's PID and UID. The Catalog never receives this socket.
+
+Custody frames in both directions have a 32-byte little-endian header:
+`kind u32, body length u32, operation u64, a u64, b u64`.
+
+| Request | Fields |
+|---|---|
+| 1 resolve | Body is the assembly digest in hex and NUL. |
+| 2 start | `a` is 0 for no stream, 1 for a lifecycle stream on descriptor 4, 2 for an answer stream on stdin and stdout. `b` is the argument count and, in the high half, the environment count. Body is NUL-terminated words: assembly digest, group leaf, memory limit in decimal or empty, arguments, environment. |
+| 3 signal | `a` is 15 or 9. |
+| 4 ingress order | Body is one ingress control record. host-run adds its length and forwards it. |
+
+| Report | Fields |
+|---|---|
+| 1 resolved | Body is the recipe digest. `a` is the Place width. |
+| 2 started | |
+| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or 6 process. `b` is the errno for 6. |
+| 4 exited | `a` is 0 for an exit code, 1 for a signal, 2 when unconfirmed. `b` is the value and, in the high half, the OOM kill count, all ones when unknown. |
+| 5 ingress notice | Body is one ingress control record. |
+
+A start with a stream first opens another `custody.sock` connection and
+writes the 8-byte operation number. Host-run checks its peer the same way.
+
+An assembly is `objects/assemblies/DIGEST`, a 153-byte version 7 record. Its
+image is the read-only file `objects/images/DIGEST`. Host-run checks both
+digests on every start and executes the checked descriptor.
+
+This mode starts ordinary dedicated processes. It has no assembly worker,
+workload listener or packed pool. Those requests get a typed refusal, so an
+approved request can still fail admission. Inspect the recorded operation
+status before reporting an installation.
 
 The main unit calls `startup_image` (slot 26) with a mutable byte buffer.
 All lengths and pin words below are little-endian u64. The return value
