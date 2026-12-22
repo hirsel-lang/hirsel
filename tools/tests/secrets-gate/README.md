@@ -61,7 +61,7 @@ Nightly runs these:
 | `streams` | SCRAM and bearer writes to a peer that is not a verified TLS stream send no byte. |
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
 | `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. |
-| `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. |
+| `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. |
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
 | `runner_rights` | `runner.secret_rights()` gives a program the key its launcher passed, under the launcher's policy. A truncated descriptor or one meant for another process refuses the start. |
