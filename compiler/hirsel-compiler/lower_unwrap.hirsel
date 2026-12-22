@@ -959,3 +959,151 @@ fn format_error_value(
         },
     }
 }
+
+// Each word of the payload or of the fallback, which follows the subject's widest payload.
+// `Some` is tag 1, `Ok` tag 0.
+fn unwrap_or_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    values: List[ir.ValueId],
+    first: u32,
+    ty: u32,
+) -> List[ir.ValueId] {
+    let w = words(m, c, first) - 1
+    let ok = result_parts(c, first) != None
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for k in 0u64 .. words(m, c, ty) {
+        let v = if ok {
+            select(mut l, values[0], values[1 + w + k], values[1 + k])
+        } else {
+            select(mut l, values[0], values[1 + k], values[1 + w + k])
+        }
+        ir.push(mut out, v)
+    }
+    out
+}
+
+// An argument of `unwrap_or`, with whether it is owned in `l.owned`. Only `take` consumes a
+// place: a plain one stays live in its owner. The error of a lent result stays with the
+// enclosing statement.
+fn unwrap_or_argument(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    a: source.syntax.Arg,
+) -> Result[Values, String] {
+    if view_ok_call(m, c, a.value) {
+        let v = sub(m, c, mut l, a.value)?
+        l.owned = false
+        return Ok(if l.cur == None {
+            None
+        } else {
+            Some(take v)
+        })
+    }
+    let level = if a.mode == source.syntax.TAKE {
+        MOVE
+    } else {
+        PASS
+    }
+    value_at(m, c, mut l, a.value, level)
+}
+
+// Release the argument that `unwrap_or` did not choose while `kept` can still be cleaned.
+fn drop_unchosen(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    kept: Option[List[ir.ValueId]],
+    ty: u32,
+    v: List[ir.ValueId],
+    t: u32,
+) {
+    let mut pending: List[u64] = ir.empty_list()
+    if let Some(k) = view kept {
+        hold_argument(m, c, mut l, k, ty, mut pending)
+    }
+    drop_value(m, c, mut l, t, v)
+    commit_arguments(m, c, mut l, pending)
+}
+
+// `unwrap_or` over a type that owns storage. The chosen value moves out and the other is
+// released. When either argument is owned, a chosen borrowed one is copied, so the result
+// has one owner on both branches.
+fn unwrap_or_owned(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    ty: u32,
+) -> Result[Values, String] {
+    let a = check.arg(m, args, 0)
+    let b = check.arg(m, args, 1)
+    let first = type_at(c, a.value)
+    let Some(subject) = unwrap_or_argument(m, c, mut l, a)? else {
+        return Ok(None)
+    }
+    if l.cur == None {
+        return Ok(None)
+    }
+    let taken = l.owned
+    let mut pending: List[u64] = ir.empty_list()
+    if taken {
+        hold_argument(m, c, mut l, subject, first, mut pending)
+    }
+    let Some(other) = unwrap_or_argument(m, c, mut l, b)? else {
+        return Ok(None)
+    }
+    if l.cur == None {
+        return Ok(None)
+    }
+    let fixed = static_text(m, c, b.value)
+    let spare = l.owned && !fixed
+    commit_arguments(m, c, mut l, pending)
+    let mut values = ir.dup(subject)
+    ir.extend(mut values, ir.dup(other))
+    intrinsic_work(m, c, mut l, check.UNWRAP_OR, first, ty, values)?
+    if !taken && !spare {
+        l.owned = false
+        return Ok(Some(unwrap_or_words(m, c, mut l, values, first, ty)))
+    }
+    let n = words(m, c, ty)
+    let present = block(mut l, 0)
+    let absent = block(mut l, 0)
+    let done = join_block(mut l, n)
+    let error = match result_parts(c, first) {
+        Some((_, err)) => {
+            branch(mut l, subject[0], absent, present)
+            Some(err)
+        }
+        None => {
+            branch(mut l, subject[0], present, absent)
+            None
+        }
+    }
+    l.cur = Some(present)
+    let mut chosen = slice(subject, 1, n)
+    if spare {
+        drop_unchosen(m, c, mut l, if taken { Some(ir.dup(chosen)) } else { None }, ty, other, ty)
+    }
+    if !taken {
+        chosen = copy_out(m, c, mut l, e, ty, chosen)?
+    }
+    jump(mut l, done, chosen)
+    l.cur = Some(absent)
+    if let Some(err) = error && taken {
+        let failed = slice(subject, 1, words(m, c, err))
+        drop_unchosen(m, c, mut l, if spare { Some(ir.dup(other)) } else { None }, ty, failed, err)
+    }
+    let fallback = if spare || fixed {
+        ir.dup(other)
+    } else {
+        copy_out(m, c, mut l, e, ty, other)?
+    }
+    jump(mut l, done, fallback)
+    l.cur = Some(done)
+    l.owned = true
+    Ok(Some(params_of(l, done)))
+}
