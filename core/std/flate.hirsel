@@ -58,6 +58,7 @@ pub opaque type Decoder: send {
     fault: Option[FlateError],
     bits: Bits,
     window: Bytes,
+    lengths: Bytes,
     tables: List[u16],
     fast: List[u32],
     fixed_ready: bool,
@@ -78,16 +79,19 @@ const WINDOW: u64 = 32768
 
 const ORDER: Inline[u64, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
 
-// The shared length prefix is followed by canonical count/symbol tables for
-// the code-length, literal/length and distance alphabets. Slot zero of each
-// count table is the maximum code length. Counts occupy slots 1 through 15.
-const CODE_TABLE: u64 = 320
+// Room for every code length and one block read past the last.
+const LENGTHS: u64 = 352
 
-const LITERAL_TABLE: u64 = 355
+// Canonical count/symbol tables for the code-length, literal/length and
+// distance alphabets. Slot zero of each count table is the maximum code
+// length. Counts occupy slots 1 through 15.
+const CODE_TABLE: u64 = 0
 
-const DISTANCE_TABLE: u64 = 659
+const LITERAL_TABLE: u64 = 35
 
-const TABLE_SIZE: u64 = 707
+const DISTANCE_TABLE: u64 = 339
+
+const TABLE_SIZE: u64 = 387
 
 fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
     let mut window: Bytes = if one_shot {
@@ -97,6 +101,8 @@ fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
         list.fill(mut w, WINDOW, 0)
         take w
     }
+    let mut lengths: Bytes = list.with_capacity(LENGTHS)
+    list.fill(mut lengths, LENGTHS, 0)
     let mut tables: List[u16] = list.with_capacity(TABLE_SIZE)
     list.fill(mut tables, TABLE_SIZE, 0)
     let mut fast: List[u32] = list.with_capacity(FAST_SIZE)
@@ -107,6 +113,7 @@ fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
         fault: None(),
         bits: Bits(data: 0, count: 0, used: 0, at: 0, offset: 0),
         window: take window,
+        lengths: take lengths,
         tables: take tables,
         fast: take fast,
         fixed_ready: false,
@@ -182,61 +189,68 @@ fn fixed_symbol(mut b: Bits, input: Bytes) -> Result[u64, FlateError] noalloc {
     }
 }
 
-fn build_codes(mut tables: List[u16], root: u64, start: u64, n: u64) -> bool noalloc {
-    let mut count: Inline[u16, 16] = [0; 16]
-    let mut max: u64 = 0
-    let mut used: Inline[u16, 288] = [0; 288]
-    let mut symbols = 0u64
+fn present(lengths: Bytes, at: u64, left: u64) -> u64 noalloc {
+    let block: Simd[u8, 32] = list.lanes(lengths, at)
+    let zero: Simd[u8, 32] = simd.splat(0u8)
+    let found = ~simd.bitmask(simd.eq(block, zero)) & 0xffffffff
+    if left < 32 {
+        found & ((1u64 << left) - 1)
+    } else {
+        found
+    }
+}
+
+fn build_codes(
+    mut tables: List[u16],
+    lengths: Bytes,
+    root: u64,
+    start: u64,
+    n: u64,
+) -> bool noalloc {
+    let mut count: Inline[u64, 16] = [0; 16]
     let mut i = 0u64
     while i < n {
-        if i + 16 <= n {
-            let block: Simd[u16, 16] = list.lanes(tables, start + i)
-            let zero: Simd[u16, 16] = simd.splat(0u16)
-            let empty: Simd[u8, 32] = simd.cast(simd.eq(block, zero))
-            let mut active = 0x55555555u64 & ~simd.bitmask(empty)
-            while active != 0 {
-                let at = i + int.widen::[u32, u64](int.trailing_zeros(active)) / 2
-                let length: u64 = int.widen(tables[start + at])
-                used[symbols] = int.narrow((at << 4) | length)
-                symbols += 1
-                count[length] += 1
-                max = order.max(max, length)
-                active = active & (active - 1)
-            }
-            i += 16
-        } else {
-            let length: u64 = int.widen(tables[start + i])
-            if length > 0 {
-                used[symbols] = int.narrow((i << 4) | length)
-                symbols += 1
-                count[length] += 1
-                max = order.max(max, length)
-            }
-            i += 1
+        let mut active = present(lengths, start + i, n - i)
+        while active != 0 {
+            let bit: u64 = int.widen(int.trailing_zeros(active))
+            let length: u64 = int.widen(lengths[start + i + bit])
+            count[length] += 1
+            active = active & (active - 1)
         }
+        i += 32
     }
-    let mut left: u16 = 1
-    let mut offsets: Inline[u64, 16] = [0; 16]
-    let mut total: u64 = 0
+    let mut max = 0u64
+    let mut left = 1u64
+    let mut next: Inline[u64, 16] = [0; 16]
+    let mut total = root + 16
     for length in 1u64 .. 16 {
         left *= 2
         if count[length] > left {
             return false
         }
         left -= count[length]
-        offsets[length] = total
-        total += int.widen(count[length])
-        tables[root + length] = count[length]
+        if count[length] > 0 {
+            max = length
+        }
+        next[length] = total
+        total += count[length]
+        tables[root + length] = int.narrow(count[length])
     }
     if max > 0 && left > 0 && !(max == 1 && count[1] == 1) {
         return false
     }
     tables[root] = int.narrow(max)
-    for j in 0 .. symbols {
-        let entry = used[j]
-        let length: u64 = int.widen(entry & 15)
-        tables[root + 16 + offsets[length]] = entry >> 4
-        offsets[length] += 1
+    i = 0
+    while i < n {
+        let mut active = present(lengths, start + i, n - i)
+        while active != 0 {
+            let symbol = i + int.widen::[u32, u64](int.trailing_zeros(active))
+            let length: u64 = int.widen(lengths[start + symbol])
+            tables[next[length]] = int.narrow(symbol)
+            next[length] += 1
+            active = active & (active - 1)
+        }
+        i += 32
     }
     true
 }
@@ -499,21 +513,35 @@ fn advance(
             if nlit > 286 || ndist > 30 {
                 return Error(Corrupt(unit_offset(d.bits)))
             }
-            for i in 0u64 .. 19 {
-                d.tables[i] = 0
-            }
+            list.fill_slice(mut d.lengths, 0, 19, 0u8)
             d.phase = CodeLengths(nlit, ndist, (header >> 10) + 4, 0)
             commit(mut d.bits)
         },
         CodeLengths(nlit, ndist, nclen, at) => {
             let mut cur = at
+            if cur == 0
+                && d.bits.used == 0
+                && d.bits.count <= 7
+                && d.bits.at + 8 <= list.len(input) {
+                let word: u64 = list.word_le(input, d.bits.at)
+                let mut lengths = d.bits.data | (word << d.bits.count)
+                while cur < nclen - 1 {
+                    d.lengths[ORDER[cur]] = int.narrow(lengths & 7)
+                    lengths = lengths >> 3
+                    cur += 1
+                }
+                let taken = (cur * 3 - d.bits.count + 7) / 8
+                d.bits.count = d.bits.count + taken * 8 - cur * 3
+                d.bits.data = lengths & ((1u64 << d.bits.count) - 1)
+                d.bits.at += taken
+            }
             while cur < nclen {
                 match read_bits(mut d.bits, input, 3) {
                     Ok(v) => {
-                        d.tables[ORDER[cur]] = int.narrow(v)
+                        d.lengths[ORDER[cur]] = int.narrow(v)
                         cur += 1
                         if cur == nclen {
-                            if !build_codes(mut d.tables, CODE_TABLE, 0, 19) {
+                            if !build_codes(mut d.tables, d.lengths, CODE_TABLE, 0, 19) {
                                 return Error(Corrupt(unit_offset(d.bits)))
                             }
                             build_code_fast(mut d.fast, d.tables, CODE_TABLE)
@@ -555,7 +583,7 @@ fn advance(
                     let code_len = entry & 15
                     let sym = entry >> 4
                     if sym < 16 {
-                        d.tables[cur] = int.narrow(sym)
+                        d.lengths[cur] = int.narrow(sym)
                         cur += 1
                         b_data = b_data >> code_len
                         b_count -= code_len
@@ -567,8 +595,8 @@ fn advance(
                         if cur + rep > total {
                             break
                         }
-                        let prev = d.tables[cur - 1]
-                        list.fill_slice(mut d.tables, cur, rep, prev)
+                        let prev = d.lengths[cur - 1]
+                        list.fill_slice(mut d.lengths, cur, rep, prev)
                         cur += rep
                         b_data = b_data >> (code_len + 2)
                         b_count -= code_len + 2
@@ -577,7 +605,7 @@ fn advance(
                         if cur + rep > total {
                             break
                         }
-                        list.fill_slice(mut d.tables, cur, rep, 0u16)
+                        list.fill_slice(mut d.lengths, cur, rep, 0u8)
                         cur += rep
                         b_data = b_data >> (code_len + 3)
                         b_count -= code_len + 3
@@ -586,7 +614,7 @@ fn advance(
                         if cur + rep > total {
                             break
                         }
-                        list.fill_slice(mut d.tables, cur, rep, 0u16)
+                        list.fill_slice(mut d.lengths, cur, rep, 0u8)
                         cur += rep
                         b_data = b_data >> (code_len + 7)
                         b_count -= code_len + 7
@@ -598,9 +626,9 @@ fn advance(
                 d.bits.count = b_count
                 d.bits.data = b_data & ((1u64 << b_count) - 1)
                 if cur == total {
-                    if d.tables[256] == 0
-                        || !build_codes(mut d.tables, LITERAL_TABLE, 0, nlit)
-                        || !build_codes(mut d.tables, DISTANCE_TABLE, nlit, ndist) {
+                    if d.lengths[256] == 0
+                        || !build_codes(mut d.tables, d.lengths, LITERAL_TABLE, 0, nlit)
+                        || !build_codes(mut d.tables, d.lengths, DISTANCE_TABLE, nlit, ndist) {
                         return Error(Corrupt(unit_offset(d.bits)))
                     }
                     build_fast_table(
@@ -626,29 +654,29 @@ fn advance(
             }
             let symbol = read_symbol(mut d.bits, input, d.tables, CODE_TABLE)?
             let (count, value) = if symbol < 16 {
-                let length: u16 = int.narrow(symbol)
+                let length: u8 = int.narrow(symbol)
                 (1u64, length)
             } else if symbol == 16 {
                 if cur == 0 {
                     return Error(Corrupt(unit_offset(d.bits)))
                 }
-                (read_bits(mut d.bits, input, 2)? + 3, d.tables[cur - 1])
+                (read_bits(mut d.bits, input, 2)? + 3, d.lengths[cur - 1])
             } else if symbol == 17 {
-                (read_bits(mut d.bits, input, 3)? + 3, 0u16)
+                (read_bits(mut d.bits, input, 3)? + 3, 0u8)
             } else {
-                (read_bits(mut d.bits, input, 7)? + 11, 0u16)
+                (read_bits(mut d.bits, input, 7)? + 11, 0u8)
             }
             let end = cur + count
             if end > total {
                 return Error(Corrupt(unit_offset(d.bits)))
             }
             for i in cur .. end {
-                d.tables[i] = value
+                d.lengths[i] = value
             }
             if end == total {
-                if d.tables[256] == 0
-                    || !build_codes(mut d.tables, LITERAL_TABLE, 0, nlit)
-                    || !build_codes(mut d.tables, DISTANCE_TABLE, nlit, ndist) {
+                if d.lengths[256] == 0
+                    || !build_codes(mut d.tables, d.lengths, LITERAL_TABLE, 0, nlit)
+                    || !build_codes(mut d.tables, d.lengths, DISTANCE_TABLE, nlit, ndist) {
                     return Error(Corrupt(unit_offset(d.bits)))
                 }
                 build_fast_table(mut d.fast, d.tables, LITERAL_TABLE, LIT_FAST_OFF, LIT_ROOT, true)
@@ -809,6 +837,7 @@ fn run(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) -> Result[Stop,
             Error(error) => {
                 d.fault = Some(error)
                 d.window = list.new()
+                d.lengths = list.new()
                 d.tables = list.new()
                 d.fast = list.new()
                 return Error(error)
