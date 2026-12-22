@@ -49,7 +49,7 @@ fn arrivals(p: machine.Plan) -> List[u64] {
     out
 }
 
-// Send each transfer past blocks that only jump, and run an edge's copies where its one
+// Send each transfer past blocks that only jump, and run a block's operations where its one
 // predecessor jumped to them.
 fn compact_jumps(mut p: machine.Plan) {
     let n = list.len(p.blocks)
@@ -68,24 +68,33 @@ fn compact_jumps(mut p: machine.Plan) {
         }
     }
     let mut arrive = arrivals(p)
+    let mut fallen: List[bool] = list.with_capacity(n)
+    ir.push(mut fallen, true)
     for i in 1u64 .. n {
-        let len = list.len(p.blocks[i].ops)
-        if len == 0 {
-            continue
+        ir.push(mut fallen, !departs(p.blocks[i - 1].ops))
+    }
+    for i in 1u64 .. n {
+        let mut forks = false
+        loop {
+            forks = forks || forked(p.blocks[i].ops)
+            let Some(t) = leaves_for(p.blocks[i].ops) else {
+                break
+            }
+            if t >= n || t == i || arrive[t] != 1 || fallen[t] || !departs(p.blocks[t].ops) {
+                break
+            }
+            match p.blocks[t].kind {
+                machine.Edge(..) => {}
+                // The arm of a branch stays apart, to lie where its weight puts it.
+                machine.Body(..) if !forks => {}
+                _ => break,
+            }
+            let rest = replace(mut p.blocks[t].ops, [])
+            arrive[t] = 0
+            let len = list.len(p.blocks[i].ops)
+            ir.truncate(mut p.blocks[i].ops, len - 1)
+            ir.extend(mut p.blocks[i].ops, rest)
         }
-        let machine.Jump(to: t) = p.blocks[i].ops[len - 1] else {
-            continue
-        }
-        if t >= n || t == i || arrive[t] != 1 {
-            continue
-        }
-        let machine.Edge(..) = p.blocks[t].kind else {
-            continue
-        }
-        let copies = replace(mut p.blocks[t].ops, [])
-        arrive[t] = 0
-        ir.truncate(mut p.blocks[i].ops, len - 1)
-        ir.extend(mut p.blocks[i].ops, copies)
     }
     let mut falls = true
     for i in 0u64 .. n {
@@ -94,16 +103,38 @@ fn compact_jumps(mut p: machine.Plan) {
             p.blocks[i].ops = []
             continue
         }
-        let len = list.len(p.blocks[i].ops)
-        falls = if len == 0 {
+        falls = if list.is_empty(p.blocks[i].ops) {
             entered
         } else {
-            match p.blocks[i].ops[len - 1] {
-                machine.Jump(..) | machine.Ret | machine.Trap => false,
-                _ => true,
-            }
+            !departs(p.blocks[i].ops)
         }
     }
+}
+
+// Whether control never runs off the end of a block.
+fn departs(ops: List[machine.Op]) -> bool {
+    if list.is_empty(ops) {
+        return false
+    }
+    match ops[list.len(ops) - 1] {
+        machine.Jump(..) | machine.Ret | machine.Trap => true,
+        _ => false,
+    }
+}
+
+// Whether the jump a block ends in is the other arm of a branch.
+fn forked(ops: List[machine.Op]) -> bool {
+    let mut at = list.len(ops)
+    while at > 0 {
+        at -= 1
+        match ops[at] {
+            machine.Jump(..) => {}
+            machine.Branch(..) => return true,
+            _ if silent(ops[at]) => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 // The words registers are known to hold, one bit of `known` per register.
@@ -123,6 +154,47 @@ fn word_in(w: Words, r: u8) -> Option[u64] {
 fn immediate_in(w: Words, r: u8) -> Option[i32] {
     let signed: i64 = int.truncate(word_in(w, r)?)
     int.try_narrow(signed)
+}
+
+// The register op `o` writes and the word it leaves there, when all it reads is known.
+fn settled_word(w: Words, o: machine.Op) -> Option[(u8, u64)] {
+    match o {
+        machine.Arith(op: ao, dst: d, src: s) => {
+            Some((d, computed(ao, word_in(w, d)?, word_in(w, s)?)))
+        }
+        machine.ArithImm(op: ao, dst: d, imm: n) => {
+            let wide: i64 = int.widen(n)
+            Some((d, computed(ao, word_in(w, d)?, int.truncate(wide))))
+        }
+        machine.Shift(op: so, dst: d) => {
+            Some((d, moved(so, word_in(w, d)?, word_in(w, machine.RCX)? & 63)))
+        }
+        machine.ShiftImm(op: so, dst: d, count: n) => {
+            Some((d, moved(so, word_in(w, d)?, int.widen(n))))
+        }
+        _ => None,
+    }
+}
+
+fn computed(op: machine.ArithOp, a: u64, b: u64) -> u64 {
+    match op {
+        machine.Add => int.wrapping_add(a, b),
+        machine.Sub => int.wrapping_sub(a, b),
+        machine.Mul => int.wrapping_mul(a, b),
+        machine.And => a & b,
+        machine.Or => a | b,
+        machine.Xor => a ^ b,
+    }
+}
+
+fn moved(op: machine.ShiftOp, a: u64, count: u64) -> u64 {
+    let signed: i64 = int.truncate(a)
+    let by: i64 = int.truncate(count)
+    match op {
+        machine.ShiftLeft => a << count,
+        machine.ShiftRight => a >> count,
+        machine.ShiftArith => int.truncate(signed >> by),
+    }
 }
 
 // `dst op src` at op `j` with a constant operand as an immediate, or None to keep it.
@@ -280,7 +352,10 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
         if settled == Some(j) {
             continue
         }
-        let op = ops[j]
+        let mut op = ops[j]
+        if let Some((d, bits)) = settled_word(w, op) && flags_dead(ops, j) {
+            op = machine.Imm(dst: d, bits: bits)
+        }
         let mut made = op
         turned = turned && !sets_flags(op)
         match op {
