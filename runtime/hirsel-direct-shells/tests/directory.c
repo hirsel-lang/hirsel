@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <stdbool.h>
@@ -1223,13 +1224,23 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     assert(tmp.len == 35 && entry_mode(name) == (S_IFDIR | 0700));
     file = ok(hirsel_core_host_dir_entry(ctx, 84, child, &tool, NULL, 0));
     hirsel_core_hostfile_drop(ctx, file);
-    assert(hirsel_core_host_op(ctx, 8, dir, &tmp, 0, 0).error);
+    assert(hirsel_core_host_op(ctx, 8, dir, &tmp, 0, 0).error == (5 | ((Word)ENOTEMPTY << 32)));
+    assert(entry_mode(name) == (S_IFDIR | 0700));
     ok(hirsel_core_host_op(ctx, 9, dir, &tmp, 0, 0));
     assert(!entry_mode(name));
 
     // Removal unlinks a symlink and never enters it.
     child = ok(hirsel_core_host_op(ctx, 43, dir, &full, 0, 0));
     ok(hirsel_core_host_dir_entry(ctx, 85, child, &link, &(Buffer){"../../outside", 13, 0}, 0));
+    ok(hirsel_core_host_op(ctx, 8, child, &link, 0, 0));
+    assert(!entry_mode("full/link") && entry_mode("../outside/safe"));
+    ok(hirsel_core_host_dir_entry(ctx, 85, child, &link, &(Buffer){"../../outside", 13, 0}, 0));
+    ok(hirsel_core_host_op(ctx, 6, child, &sub, 0, 0));
+    ok(hirsel_core_host_op(ctx, 6, child, &deep, 0, 0));
+    ok(hirsel_core_host_op(ctx, 8, child, &deep, 0, 0));
+    assert(!entry_mode("full/sub/deep"));
+    ok(hirsel_core_host_op(ctx, 8, child, &sub, 0, 0));
+    assert(!entry_mode("full/sub"));
     ok(hirsel_core_host_op(ctx, 6, child, &sub, 0, 0));
     ok(hirsel_core_host_op(ctx, 6, child, &deep, 0, 0));
     ok(hirsel_core_host_op(ctx, 9, dir, &full, 0, 0));
