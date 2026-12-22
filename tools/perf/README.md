@@ -92,7 +92,8 @@ A case that times the compiler sets `jobs`, how many jobs it may run (2 when lef
 picks the profile with its own arguments: `build`, `build --release`, `check` or `test`.
 `"report": true` says the command prints a compiler's `--json` response. Its work counts, and its
 phase times when a build passes `--report-phases`, are then compared too, and without `then` its diagnostics are the output
-checked. The compiler never uses a resident process.
+checked. The compiler never uses a resident process, and every arm builds under one
+`HIRSEL_FORCE_BUILD_ID`, so arms that generate the same code do the same cache work.
 
 `owner` is optional and names who follows an inconclusive result up. `seed` is optional and fixes
 the order of the runs, so the same plan always runs in the same order.
