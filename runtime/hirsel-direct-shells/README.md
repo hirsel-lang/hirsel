@@ -641,7 +641,7 @@ requested and available bytes in `value` and `written` respectively.
 A Ref names one entry of one birth in one namespace generation. A kind 21
 launch parameter is a Ref, and repeated parameters are separate grants.
 Kind 22 is refused at startup. Mode 1 makes a Ref from a Places handle with
-the open right. It sends nothing. The claim travels when the Ref is first
+the open right. The generation must be the one bound to that handle. It sends nothing. The claim travels when the Ref is first
 used and the launcher decides then. Births are 41 bytes and entries are 1 to
 1,024 bytes of UTF-8. Modes 1 and 3 return error 1 for an invalid handle or
 operand and error 2 on capacity. The other modes return a call status.
@@ -696,8 +696,8 @@ every frame.
 #### Places management
 
 Mode 2 takes a Places handle, a borrowed request View and an empty reply
-Buffer. A request is a u8 opcode, a nonzero u64 namespace generation and the
-fields below. A field is a u64 length and its bytes. Direct appends the
+Buffer. A request is a u8 opcode, the u64 namespace generation bound to the
+handle and the fields below. Any other generation returns tag 4 unsent. A field is a u64 length and its bytes. Direct appends the
 trailer: u64 parameter index, u64 prefix count, each prefix as a field, then
 nine zero bytes.
 
@@ -1174,14 +1174,26 @@ a Bytes header. The new Places in `value` retains a copy of the binary
 prefix, its parent and the original provider until run teardown. Its
 operation mask is empty when the prefix conflicts with any ancestor. A
 shorter or empty prefix cannot widen authority.
-The current limit pays 32 bytes plus the new prefix length. Capacity
+The current limit pays 40 bytes plus the new prefix length. Capacity
 returns error 2 with requested and available in `value` and `written`.
 An invalid parent or null header returns error 1. Mode 1 takes a mask of
 the [management rights](#places-management) and returns a Places that keeps
 only those its parent also has.
 
+Mode 2 with a zero operand is `places.generation`. It returns the namespace
+generation bound to the handle in `value` and sends nothing. An invalid
+handle, or one with no bound generation, returns error 1. A narrowed handle
+keeps its parent's generation.
+
 A kind 17 launch parameter needs the launcher's connected Unix stream in
 `HIRSEL_PLACES`. The requirement index selects the provider parameter.
+The value is `<fd>:<generation>`: the descriptor and the nonzero u64
+namespace generation, both decimal. Every kind 17 parameter of the run is
+bound to that generation. The launch row does not carry it, because the row
+is part of the image, and `--hirsel-generation` is unrelated: it numbers the
+serving child. A bare `<fd>` binds none. Such a handle still opens links, but
+makes no Ref and sends no management request. A malformed value refuses
+startup with status 103. Direct removes the variable before guest code runs.
 An ordinal with its high bit set is refused at startup. Narrowing performs
-no stream I/O. Both operations reuse the
+no stream I/O. All three modes reuse the
 existing host I/O slot.

@@ -618,8 +618,8 @@ static void call_run(Word kind, Entry entry, int status) {
     Word params[] = {9,0,kind,0,kind,1,17,0};
     Word input[40] = {1048576,[5]=(1 << kind) | (1 << 17) | 512,[7]=(Word)params,[8]=4};
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
-    char fd[32];
-    snprintf(fd, sizeof fd, "%d", channel[0]);
+    char fd[48];
+    snprintf(fd, sizeof fd, "%d:%llu", channel[0], (unsigned long long)GENERATION);
     assert(!setenv("HIRSEL_PLACES", fd, 1));
     assert(hirsel_core_os_run(input, 0, entry) == status);
     assert(!getenv("HIRSEL_PLACES") && fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
@@ -633,8 +633,8 @@ int main(void) {
     assert(!unsetenv("HIRSEL_RESOLVER_INSTANCE"));
     for (int i = 0; i < 3; ++i) {
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
-        char fd[32];
-        snprintf(fd, sizeof fd, "%d", channel[0]);
+        char fd[48];
+        snprintf(fd, sizeof fd, "%d:%llu", channel[0], (unsigned long long)GENERATION);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(!hirsel_core_os_run(input, 0, i ? refuse : exercise));
         assert(!close(channel[1]));

@@ -21,6 +21,7 @@ typedef struct Places {
     struct Places *parent;
     Word operations, closed, length;
     struct Places *strongest;
+    Word generation;
     unsigned char prefix[];
 } Places;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
@@ -70,6 +71,54 @@ static Places *restricted(Word ctx, Places *parent, Word mask) {
     Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, mask, 1, 7);
     assert(!r.status && !r.error && r.value);
     return (Places *)r.value;
+}
+
+static Word generation(Word ctx, Word handle) {
+    Outcome r = hirsel_core_host_io(ctx, 231, handle, 0, 2, 7);
+    assert(!r.status && !r.written && r.error == !r.value);
+    return r.value;
+}
+
+static Outcome opened(Word ctx, Places *handle, Word named) {
+    Bytes birth = {"caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 41, 0}, entry = {"edit", 4, 0};
+    Word args[] = {named, (Word)&birth, (Word)&entry};
+    return hirsel_core_host_io(ctx, 250, (Word)handle, (Word)args, 1, 0);
+}
+
+static void generations(Word ctx, Places *root, Places *narrow) {
+    Word other = hirsel_core_host_io(ctx, 230, 0, 0, 0, 7).value;
+    assert(generation(ctx, (Word)root) == 7 && generation(ctx, (Word)narrow) == 7);
+    assert(!generation(ctx, 0) && !generation(ctx, UINTPTR_MAX) && !generation(ctx, other));
+    Outcome ref = opened(ctx, root, 7);
+    assert(!ref.error && ref.value && !generation(ctx, ref.value));
+    unsigned char list[18] = {3}, response[8], frame[64];
+    Bytes output = {response, 0, sizeof response};
+    static const Word wrong[] = {0, 6, 8, (Word)7 << 32 | 7, UINT64_MAX};
+    for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
+        word(list + 1, wrong[i]);
+        assert(manage(ctx, root, list, sizeof list, &output) == 4);
+        assert(opened(ctx, root, wrong[i]).error == 1);
+    }
+    silent();
+    word(list + 1, 7);
+    answer("\002", 1);
+    assert(manage(ctx, root, list, sizeof list, &output) == 2);
+    request(frame, 43);
+    assert(!memcmp(frame, list, 18));
+}
+
+static uint8_t unbound(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
+    unsigned char list[18] = {3}, response[8];
+    Bytes output = {response, 0, sizeof response};
+    assert(root && !generation(ctx, (Word)root));
+    for (Word named = 0; named < 2; ++named) {
+        word(list + 1, named);
+        assert(manage(ctx, root, list, sizeof list, &output) == 4 && opened(ctx, root, named).error == 1);
+    }
+    silent();
+    return 0;
 }
 
 static void management(Word ctx, Places *root, Places *a, Places *empty) {
@@ -155,6 +204,12 @@ static uint8_t lost(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t largest(Word ctx, Word cfg, Word out) {
+    (void)out;
+    assert(generation(ctx, hirsel_core_entry_grant(cfg, 17, 0)) == UINT64_MAX);
+    return 0;
+}
+
 static Places *within(Word ctx, Places *parent, const void *data, size_t n) {
     Bytes b = {data, n, n};
     Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, (Word)&b, 0, 7);
@@ -202,9 +257,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 2, 7).error == 1);
     assert(hirsel_core_limit_enter(ctx, 32).ptr);
     Outcome full = hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 0, 7);
-    assert(!full.status && full.error == 2 && full.value == 33 && full.written == 32);
+    assert(!full.status && full.error == 2 && full.value == 41 && full.written == 32);
     hirsel_core_limit_exit(ctx);
     assert(within(ctx, a, NULL, 0)->operations == 8191);
+    generations(ctx, root, empty);
     management(ctx, root, a, empty);
     return 0;
 }
@@ -215,8 +271,8 @@ int main(void) {
     assert(!unsetenv("HIRSEL_PLACES"));
     assert(hirsel_core_os_run(input, 0, exercise) == 103 && !runs);
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
-    char fd[32];
-    snprintf(fd, sizeof fd, "%d", channel[0]);
+    char fd[48];
+    snprintf(fd, sizeof fd, "%d:7", channel[0]);
     assert(!setenv("HIRSEL_PLACES", fd, 1));
     assert(!hirsel_core_os_run(input, 0, exercise) && runs == 1);
     assert(fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
@@ -226,10 +282,25 @@ int main(void) {
         params[1] = (Word)retired << 63;
         input[8] = 1;
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
-        snprintf(fd, sizeof fd, "%d", channel[0]);
+        snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(hirsel_core_os_run(input, 0, lost) == (retired ? 103 : 0));
         assert(!close(channel[1]));
     }
-    puts("Places prefixes, separate rights, provider retention, refusals and capacity passed");
+    // The largest generation is accepted. Anything malformed takes the descriptor and refuses.
+    static const struct { const char *suffix; Entry entry; int status; } slots[] = {
+        {"", unbound, 0}, {":18446744073709551615", largest, 0}, {":18446744073709551616", largest, 103},
+        {":", largest, 103}, {":0", largest, 103}, {":7x", largest, 103}, {":-7", largest, 103}, {"7:7", largest, 103}
+    };
+    params[1] = 0;
+    for (unsigned i = 0; i < sizeof slots / sizeof *slots; ++i) {
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        snprintf(fd, sizeof fd, "%d%s", channel[0], slots[i].suffix);
+        assert(!setenv("HIRSEL_PLACES", fd, 1));
+        assert(hirsel_core_os_run(input, 0, slots[i].entry) == slots[i].status && !getenv("HIRSEL_PLACES"));
+        if (slots[i].suffix[0] != '7') assert(read(channel[1], fd, 1) == 0);
+        else assert(!close(channel[0]));
+        assert(!close(channel[1]));
+    }
+    puts("Places generations, prefixes, separate rights, provider retention, refusals and capacity passed");
 }
