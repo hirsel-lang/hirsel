@@ -704,6 +704,158 @@ fn retire_owner(
     true
 }
 
+// No assignment or loan can change an immutable plain local, even one that a closure holds.
+fn steady_local(m: source.syntax.Module, c: check.Checked, l: Lower, local: u64) -> bool {
+    binding(l, local).shared
+        || !c.local_mut[local] && types.plain(m, c.tys, c.field_ty, c.local_ty[local])
+}
+
+fn args_leave_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    typed: bool,
+    from: u64,
+    e: source.syntax.ExprId,
+    local: u64,
+) -> bool {
+    if steady_local(m, c, l, local) {
+        return true
+    }
+    if l.program.captured[local] {
+        return false
+    }
+    for j in from .. int.widen(args.len) {
+        let b = m.args[int.widen(args.start) + j]
+        if expr_mentions_local(m, c, b.value, local) && !fields_apart(m, c, e, b.value) {
+            if b.mode == source.syntax.MUT || b.mode == source.syntax.TAKE {
+                return false
+            }
+            if typed
+                && j < list.len(sig.modes)
+                && (sig.modes[j] == source.syntax.MUT || sig.modes[j] == source.syntax.TAKE) {
+                return false
+            }
+        }
+        if expr_may_modify_local(m, c, b.value, local) {
+            return false
+        }
+    }
+    true
+}
+
+// Copy an addressable aggregate at argument evaluation time. Later
+// arguments can change the source before the call is emitted, unless the
+// binding is shared or no later argument can modify its root.
+fn argument_copy(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    safe: bool,
+) -> Option[Place] {
+    let (local, offset) = local_field(m, c, e)?
+    if !has_home(l, local) {
+        return None
+    }
+    let count = words(m, c, type_at(c, e))
+    if count < SHARED_ARGUMENT && !(binding(l, local).shared && shared_width(l, count)) {
+        return None
+    }
+    let src = value(mut l)
+    let held = home(mut l, local, offset)
+    emit(mut l, ir.Locate(result: src, address: held))
+    if safe || binding(l, local).shared {
+        return Some(Place(local: local, at: Some(src), offset: 0, byte: false))
+    }
+    let dst = value(mut l)
+    let first = slots_for(mut l, count)
+    let slot = slot_address(mut l, first)
+    emit(mut l, ir.Locate(result: dst, address: slot))
+    let size = constant(mut l, count * 8)
+    let _ = runtime3(mut l, "move_bytes", dst, src, size, 0, false)
+    Some(Place(local: local, at: Some(dst), offset: 0, byte: false))
+}
+
+// A few words of an immutable parameter, or of a place behind a pointer, are passed where
+// they already lie.
+fn lent_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    safe: bool,
+) -> Option[Place] {
+    let t = type_at(c, e)
+    let count = words(m, c, t)
+    if count < 2 || count >= SHARED_ARGUMENT || resource_of(m, c, t) != None {
+        return None
+    }
+    let (local, offset) = local_field(m, c, e)?
+    let b = binding(l, local)
+    let at = if b.origin != check.NONE {
+        b.origin
+    } else if b.ptr != check.NONE
+        && safe
+        && !l.program.captured[local]
+        && can_borrow_place(m, c, l, e, local) {
+        b.ptr
+    } else {
+        return None
+    }
+    Some(Place(local: local, at: Some(ir.ValueId(id: at)), offset: offset, byte: false))
+}
+
+fn argument_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    safe: bool,
+) -> Result[Option[Place], String] {
+    if let Some(table) = static_constant(m, c, e) && words(m, c, type_at(c, e)) >= SHARED_ARGUMENT {
+        let data = static_data(mut l, table)
+        return Ok(Some(Place(local: 0, at: Some(data), offset: 0, byte: false)))
+    }
+    if let Some(p) = lent_words(m, c, l, e, safe) {
+        return Ok(Some(p))
+    }
+    if let Some(p) = argument_copy(m, c, mut l, e, safe) {
+        return Ok(Some(p))
+    }
+    let count = words(m, c, type_at(c, e))
+    if count < SHARED_ARGUMENT {
+        return Ok(None)
+    }
+    let Some(root) = borrow_root(m, c, e) else {
+        return Ok(None)
+    }
+    if !can_borrow_place(m, c, l, e, root) {
+        return Ok(None)
+    }
+    let Some(p) = borrow_place(m, c, mut l, e, root)? else {
+        return Ok(None)
+    }
+    if p.byte {
+        return Ok(None)
+    }
+    let src = value(mut l)
+    let held = spot(mut l, p, 0)
+    emit(mut l, ir.Locate(result: src, address: held))
+    if safe || binding(l, root).shared {
+        return Ok(Some(Place(local: root, at: Some(src), offset: 0, byte: false)))
+    }
+    let dst = value(mut l)
+    let first = slots_for(mut l, count)
+    let slot = slot_address(mut l, first)
+    emit(mut l, ir.Locate(result: dst, address: slot))
+    let size = constant(mut l, count * 8)
+    let _ = runtime3(mut l, "move_bytes", dst, src, size, 0, false)
+    Ok(Some(Place(local: root, at: Some(dst), offset: 0, byte: false)))
+}
+
 fn wide_local(
     m: source.syntax.Module,
     c: check.Checked,
