@@ -82,7 +82,38 @@ pub fn creator(facts: List[std.app.Fact], configuration: String) -> Result[Strin
     }
 }
 
-fn rights(facts: List[std.app.Fact], create: std.app.Fact) -> Result[bool, String] {
+fn is_created(facts: List[std.app.Fact], key: String) -> bool {
+    list.any(
+        facts,
+        fn(f) -> bool {
+            f.kind == Create && f.peer == key
+        },
+    )
+}
+
+/// The hosted Place whose registration carries the class line of `configuration`.
+pub fn registrar(facts: List[std.app.Fact], configuration: String) -> Result[String, String] {
+    let holder = creator(facts, configuration)?
+    if !is_created(facts, holder) {
+        return Ok(take holder)
+    }
+    let host = creator(facts, holder)?
+    if is_created(facts, host) {
+        return Error("host cannot nest creation capabilities below a created Place")
+    }
+    Ok(take host)
+}
+
+fn known_right(name: String) -> bool {
+    for right in HOST_RIGHTS {
+        if right == name {
+            return true
+        }
+    }
+    name == "fork"
+}
+
+fn rights(facts: List[std.app.Fact], create: std.app.Fact) -> Result[List[String], String] {
     let mut held: List[String] = []
     for f in facts {
         if f.kind == Manage && f.peer == create.peer {
@@ -91,17 +122,68 @@ fn rights(facts: List[std.app.Fact], create: std.app.Fact) -> Result[bool, Strin
             }
             let mut at = 0u64
             while let Some((name, next)) = std.string.next_split(f.value, at, "\n") {
+                if !known_right(name) {
+                    return Error("unknown Places right")
+                }
+                if list.contains(held, name) {
+                    return Error("duplicate Places right")
+                }
                 list.push(mut held, clone(name))
                 at = next
             }
         }
     }
+    Ok(take held)
+}
+
+// The platform checks no right of a hosted Place, so each one it lacks must refuse.
+fn check_hosted(held: List[String]) -> Result[(), String] {
     for name in HOST_RIGHTS {
         if !list.contains(held, name) {
             return Error("host cannot withhold the Places right \(name)")
         }
     }
-    Ok(list.contains(held, "fork"))
+    Ok(())
+}
+
+fn delegation(
+    held: List[String],
+    births: u64,
+    published: Option[u64],
+) -> Result[platform.operator.Delegation, String] {
+    if births > 4294967295 {
+        return Error("creation count overflow")
+    }
+    let mut rights: List[platform.operator.PlaceRight] = [Ensure, List]
+    for name in held {
+        match name {
+            "list" => (),
+            // The platform admits a link under `List`.
+            "link" => (),
+            "remove" => list.push(mut rights, Remove),
+            "upgrade" => list.push(mut rights, Upgrade),
+            "fork" => list.push(mut rights, Fork),
+            _ => return Error("host cannot give a created Place the Places right \(name)"),
+        }
+    }
+    let mut templates = 0u32
+    if let Some(count) = published {
+        if count > 4294967295 {
+            return Error("publication count overflow")
+        }
+        templates = int.narrow(count)
+        list.push(mut rights, Stage)
+        list.push(mut rights, Publish)
+    }
+    Ok(platform.operator.Delegation(
+        rights: take rights,
+        depth: 1,
+        births: int.narrow(births),
+        // The App declares no byte budget here. Tenant and host quotas still apply.
+        retained_bytes: 18446744073709551615,
+        templates,
+        builds: templates,
+    ))
 }
 
 pub fn class_line(
@@ -112,7 +194,13 @@ pub fn class_line(
     if creator(facts, create.peer)? != create.key {
         return Error("mismatched creation capability")
     }
-    let fork = rights(facts, create)?
+    let held = rights(facts, create)?
+    let _ = registrar(facts, create.peer)?
+    let nested = is_created(facts, create.key)
+    if !nested {
+        check_hosted(held)?
+    }
+    let mut called: List[platform.operator.CeilingBinding] = []
     let mut published: Option[u64] = None
     let mut memory: Option[u64] = None
     let mut room: Option[platform.operator.ClassRoom] = None
@@ -170,8 +258,23 @@ pub fn class_line(
                 _ => return Error("unknown network allowance"),
             },
             Grants | Sdk | Publication => (),
-            Create | Manage | Publications => {
-                return Error("host cannot give a created Place creation capabilities")
+            Create => {
+                if nested {
+                    return Error("host cannot nest creation capabilities below a created Place")
+                }
+                list.push(
+                    mut called,
+                    platform.operator.CeilingBinding(
+                        kind: Places,
+                        parameter: Some(clone(f.slot)),
+                        values: [clone(f.slot)],
+                    ),
+                )
+            },
+            Manage | Publications => {
+                if creator(facts, f.peer)? != f.key {
+                    return Error("host cannot separate creation from management")
+                }
             },
             Surface => return Error("host cannot admit browsers to a created Place"),
             _ => return Error("unsupported created Place fact"),
@@ -200,11 +303,27 @@ pub fn class_line(
             Pinned(clone(root))
         },
     }
+    let mut grants: List[platform.operator.CeilingBinding] = []
+    for grant in template.grants {
+        if grant.kind != Places {
+            list.push(mut grants, clone(grant))
+        } else if !list.any(
+            called,
+            fn(c) -> bool {
+                c.parameter == grant.parameter && c.values == grant.values
+            },
+        ) {
+            return Error("Places grants must come from the App's creation capabilities")
+        }
+    }
+    for binding in called {
+        list.push(mut grants, clone(binding))
+    }
     let line = platform.operator.ClassLine(
         param: clone(create.slot),
         code: take code,
         ceiling: platform.operator.ClassCeiling(
-            other: clone(template.grants),
+            other: take grants,
             cores: clone(template.cores),
             front: None,
         ),
@@ -212,7 +331,7 @@ pub fn class_line(
         memory: Some(limit),
         retire: DeleteDisposal,
         room: take room,
-        fork: if fork {
+        fork: if list.contains(held, "fork") {
             Some(true)
         } else {
             None
@@ -224,7 +343,11 @@ pub fn class_line(
         } else {
             Some(net)
         },
-        delegation: None,
+        delegation: if nested {
+            Some(delegation(held, create.amount, published)?)
+        } else {
+            None
+        },
     )
     check_room(line)?
     Ok(take line)
@@ -323,6 +446,29 @@ fn publish(
     Ok(())
 }
 
+fn reserve_slot(mut slots: Map[String, ()], slot: String) -> Result[(), String] {
+    if map.contains(slots, slot) {
+        return Error("duplicate reviewed slot")
+    }
+    map.insert(mut slots, clone(slot), ())
+    Ok(())
+}
+
+fn admit_class(
+    mut row: platform.operator.Registration,
+    mut slots: Map[String, ()],
+    create: std.app.Fact,
+    facts: List[std.app.Fact],
+    templates: Map[String, Template],
+) -> Result[(), String] {
+    reserve_slot(mut slots, create.slot)?
+    let Some(t) = map.get(templates, create.peer) else {
+        return Error("configuration declares no ceiling")
+    }
+    list.push(mut row.classes, class_line(create, facts, t)?)
+    Ok(())
+}
+
 pub fn lower(
     root: Root,
     facts: List[std.app.Fact],
@@ -367,13 +513,12 @@ pub fn lower(
     for f in facts {
         if f.key != root.name {
             if f.kind == Publish
-                && list.any(
-                    facts,
-                    fn(c) -> bool {
-                        c.kind == Create && c.key == root.name && c.peer == f.key
-                    },
-                ) {
+                && is_created(facts, f.key)
+                && registrar(facts, f.key)? == root.name {
                 publish(mut row, f, root)?
+            }
+            if f.kind == Create && registrar(facts, f.peer)? == root.name {
+                admit_class(mut row, mut slots, f, facts, templates)?
             }
             continue
         }
@@ -439,16 +584,10 @@ pub fn lower(
                 )
             },
             Create | Assets | PlaceAssets => {
-                if map.contains(slots, f.slot) {
-                    return Error("duplicate reviewed slot")
-                }
-                map.insert(mut slots, clone(f.slot), ())
                 if f.kind == Create {
-                    let Some(t) = map.get(templates, f.peer) else {
-                        return Error("configuration declares no ceiling")
-                    }
-                    list.push(mut row.classes, class_line(f, facts, t)?)
+                    admit_class(mut row, mut slots, f, facts, templates)?
                 } else {
+                    reserve_slot(mut slots, f.slot)?
                     list.push(mut roots, clone(f.slot))
                 }
             },

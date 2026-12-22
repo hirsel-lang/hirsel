@@ -136,11 +136,19 @@ app.new("sites", [
 |---|---|
 | Two holders of one configuration | `host cannot share one configuration between Places` |
 | `app.manage` or `app.publish` on a Place without the matching `app.create` | `host cannot separate creation from management` or `host cannot separate creation from publication` |
-| `app.manage` missing a right other than `Fork` | `host cannot withhold the Places right NAME` |
+| `app.manage` on a hosted Place missing a right other than `Fork` | `host cannot withhold the Places right NAME` |
+| `app.manage` giving a created Place `Grant`, `End`, `Status`, `Control` or `Refer` | `host cannot give a created Place the Places right NAME` |
 | `app.rooms` absent or naming both rooms | `host cannot let a birth select its room` |
-| A configuration holding a creation, management or publication capability | `host cannot give a created Place creation capabilities` |
+| A creation chain with more than two `app.create` steps | `host cannot nest creation capabilities below a created Place` |
 | `app.surface` | `host cannot admit browsers to a created Place` |
 | `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
+
+A configuration that a hosted Place creates can hold `app.create`, `app.manage` and `app.publish` over another configuration. The host enforces its rights for each birth:
+
+- It can ensure and list, and it has `Remove`, `Upgrade` and `Fork` only where `app.manage` names them. `app.publish` adds staging and publication. Any other operation is denied.
+- `List` also permits links, so the host cannot withhold `Link` from a created Place.
+- Each birth can hold at most the `app.create` limit, and all births together share it. `app.publish` limits its published versions in the same way.
+- The class belongs to the hosted Place at the start of the chain. The host admits that Place only if its program also takes a `Places` parameter with the second configuration's key. The host does not restrict that parameter, so the hosted Place can operate on those births too.
 
 ## APP-2: Discovery and selection
 
