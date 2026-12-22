@@ -595,7 +595,9 @@ HTTP-5 governs expired deadlines. Cancellation closes the transport.
 After any final-head byte, including a 101 prefix, failure closes the transport. A failed
 chunk producer leaves its accepted chunks unterminated. The owner finishes the wire before
 reporting the registered method and route pattern, the ordered causes and their sites, or
-the refused limit and counts. A preselection diagnostic identifies the admission phase.
+the refused limit and counts. A 413 names the limit that refused the body, as in
+`POST /upload knob=body_max limit=<bytes> amount=<bytes>`, with `knob=chunk_work` for a
+route's chunk framing allowance. A preselection diagnostic identifies the admission phase.
 A refused connection reservation reports
 `HTTP connection admission requested=<bytes> available=<bytes>`. The supervisor offers it to
 the one-slot report channel without waiting, so acceptance never waits for logging and a

@@ -174,3 +174,187 @@ fn http_stream_route_round_trip(
     app_http_law_end(take served)
     Ok(())
 }
+
+const LIMIT_LAW_PLACE: u64 = 1572864u64
+
+const LIMIT_LAW_WIDE: u64 = 2097152u64
+
+type LimitLawFraming: key = LimitFixed | LimitExpect | LimitChunked
+
+fn limit_law_count(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    _state: HttpConnection[(), SseLawTables, ()],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let mut block: Bytes = list.with_capacity(16384u64)
+    let mut length = 0u64
+    loop {
+        match http_fill_chunk(mut body, mut block) {
+            Ok(0u64) => break,
+            Ok(n) => {
+                length += n
+            },
+            Error(e) => return std.http.empty_reply(e.status, true),
+        }
+    }
+    let mut answer: Bytes = list.with_capacity(20u64)
+    list.append(mut answer, string.as_bytes("\(length)"))
+    Ok(Reply(std.http.response(200u16, take answer, true)?))
+}
+
+fn limit_law_log(take job: (Served[StreamOp], u64)) -> Bytes waits {
+    let (take port, count) = take job
+    let mut sink = take port
+    let mut text: Bytes = list.new()
+    let mut lines = 0u64
+    while lines < count {
+        let Some(take call) = provide.next(mut sink) else {
+            fail("the Place's log ended early")
+        }
+        let Write(len: n) = provide.stream_op(call)
+        let mut data: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut data)
+        let _ = provide.reply(mut sink, take call, provide.stream_reply(Done))
+        for byte in data {
+            if byte == 10u8 {
+                lines += 1u64
+            }
+        }
+        list.append(mut text, data)
+    }
+    take text
+}
+
+// Sends `size` body bytes to `path`. A body over its `limit` stops at the point where the
+// server can tell: its declared length, or the size line of its second chunk.
+fn limit_law_post(
+    n: Net,
+    c: Clock,
+    addr: Addr,
+    path: String,
+    framing: LimitLawFraming,
+    size: u64,
+    limit: u64,
+) waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 20000u64))
+    let (take read_half, take write_half) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take read_half
+    let mut output = take write_half
+    let framed = match framing {
+        LimitFixed => "Content-Length: \(size)\r\n\r\n",
+        LimitExpect => "Content-Length: \(size)\r\nExpect: 100-continue\r\n\r\n",
+        LimitChunked => "Transfer-Encoding: chunked\r\n\r\n",
+    }
+    let mut head = string.from("POST ")
+    string.push(mut head, path)
+    string.push(mut head, " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n")
+    string.push(mut head, framed)
+    http_law_write(mut output, string.as_bytes(head), until)
+    if framing == LimitExpect && size <= limit {
+        let go_on = b"HTTP/1.1 100 Continue\r\n\r\n"
+        let mut interim: Bytes = list.with_capacity(64u64)
+        while list.len(interim) < list.len(go_on) {
+            let left = list.len(go_on) - list.len(interim)
+            if result.unwrap(host.recv_bounded(mut input, mut interim, left, until)) == 0u64 {
+                fail("the connection closed instead of continuing")
+            }
+        }
+        assert(interim == go_on)
+    }
+    if framing == LimitChunked || size <= limit {
+        let body = order.min(size, limit)
+        if framing == LimitChunked {
+            let line = if body == LIMIT_LAW_WIDE {
+                "200000\r\n"
+            } else {
+                "180000\r\n"
+            }
+            http_law_write(mut output, string.as_bytes(line), until)
+        }
+        let mut block: Bytes = list.with_capacity(65536u64)
+        list.fill(mut block, 65536u64, 120u8)
+        let mut sent = 0u64
+        while sent < body {
+            let count = order.min(body - sent, 65536u64)
+            http_law_write(mut output, list.slice(block, 0u64, count), until)
+            sent += count
+        }
+        if framing == LimitChunked {
+            http_law_write(
+                mut output,
+                if size > limit {
+                    b"\r\n1\r\n"
+                } else {
+                    b"\r\n0\r\n\r\n"
+                },
+                until,
+            )
+        }
+    }
+    let answer = http_law_answer(take input, until)
+    if size > limit {
+        if answer.status != 413u16 {
+            fail("\(path) answered \(answer.status) to \(size) bytes over its limit")
+        }
+    } else if answer.status != 200u16 || answer.body != string.as_bytes("\(size)") {
+        fail("\(path) answered \(answer.status) to \(size) bytes within its limit")
+    }
+}
+
+@test
+fn http_place_limits_govern_its_front(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut cfg = app_http_law_http()
+    cfg.body_max = LIMIT_LAW_PLACE
+    cfg.body_ms = 10000u64
+    cfg.handler_ms = 20000u64
+    // The Wire's upgrade deadline is 5000 ms, so only this limit closes a kept connection soon.
+    cfg.idle_ms = 100u64
+    let mut app = app_http_law_app(cfg)
+    let (errors, capture) = provide.stderr(bytes 4096, None)
+    app.err = errors
+    let log = task.spawn(tasks, bytes 65536u64, (take capture, 5u64), limit_law_log)
+    let caps: List[
+        (String, Option[u64]),
+    ] = [("/plain", None), ("/wide", Some(LIMIT_LAW_WIDE)), ("/tight", Some(4u64))]
+    for (path, cap) in caps {
+        let mut route = std.router.raw(limit_law_count)
+        route.body_max = cap
+        result.unwrap(std.router.add(mut app.raw, "POST", path, take route))
+    }
+    let served = result
+        .unwrap(fixture.start(app_http_law_config(c, r, tasks, n, take app, trace_sink), 5000u64))
+    let addr = app_http_law_addr(served)
+    for (
+        path,
+        framing,
+        limit,
+    ) in [
+        ("/plain", LimitFixed, LIMIT_LAW_PLACE),
+        ("/plain", LimitChunked, LIMIT_LAW_PLACE),
+        ("/wide", LimitExpect, LIMIT_LAW_WIDE),
+        ("/wide", LimitChunked, LIMIT_LAW_WIDE),
+        ("/tight", LimitFixed, 4u64),
+    ] {
+        limit_law_post(n, c, addr, path, framing, limit, limit)
+        limit_law_post(n, c, addr, path, framing, limit + 1u64, limit)
+    }
+    let logged = result.unwrap(task.join(take log))
+    if logged
+        != b"POST /plain knob=body_max limit=1572864 amount=1572865\nPOST /plain knob=body_max limit=1572864 amount=1572865\nPOST /wide knob=body_max limit=2097152 amount=2097153\nPOST /wide knob=body_max limit=2097152 amount=2097153\nPOST /tight knob=body_max limit=4 amount=5\n" {
+        fail(result.unwrap(string.from_utf8(take logged)))
+    }
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 2500u64))
+    let (take read_half, take write_half) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut output = take write_half
+    http_law_write(mut output, b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", until)
+    assert(http_law_answer(take read_half, until).status == 200u16)
+    app_http_law_end(take served)
+    Ok(())
+}
