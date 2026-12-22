@@ -1,0 +1,672 @@
+// The client's log lives in this law, outside every simulated Store and
+// Bucket. Each attempt is logged before it is sent. The verdict derives the
+// only legal rows, replies and counts from that log and never reads the Store.
+type FaultOutcome = FaultPending | FaultAmbiguous | FaultRefused | FaultAcked(Bytes)
+
+type FaultAttempt {
+    id: u64,
+    intent: Bytes,
+    digest: Inline[u8, 32],
+    outcome: FaultOutcome
+}
+
+type FaultRow: key = (u64, Bytes)
+
+type FaultRead {
+    floor: u64,
+    rows: List[FaultRow]
+}
+
+type FaultHistory {
+    log: List[FaultAttempt],
+    replays: List[(u64, Bytes)],
+    reads: List[FaultRead],
+    rows: List[FaultRow],
+    counts: List[(u64, u64)],
+    fired: Inline[bool, 6]
+}
+
+const FH_LOST_REPLY: u64 = 0
+
+const FH_DUPLICATE: u64 = 1
+
+const FH_FULL: u64 = 2
+
+const FH_CRASH: u64 = 3
+
+const FH_PARTITION: u64 = 4
+
+const FH_OWNERSHIP: u64 = 5
+
+const FH_RETENTION_MS: u64 = 3600000
+
+fn fault_intent() -> Bytes {
+    b"append"
+}
+
+fn fault_class(class: u64) -> String {
+    let names: Inline[
+        String,
+        6,
+    ] = ["lost reply", "duplicate request", "full budget", "crash", "partition", "ownership change"]
+    string.from(names[class])
+}
+
+fn fault_empty_history() -> FaultHistory {
+    FaultHistory(
+        log: list.new(),
+        replays: list.new(),
+        reads: list.new(),
+        rows: list.new(),
+        counts: list.new(),
+        fired: [false; 6],
+    )
+}
+
+fn fault_row(id: u64, digest: Inline[u8, 32]) -> Bytes {
+    let mut row: Bytes = list.with_capacity(40)
+    list.put_word_be(mut row, id)
+    for b in digest {
+        list.push(mut row, b)
+    }
+    take row
+}
+
+fn fault_reply(seq: u64, count: u64) -> Bytes {
+    let mut reply: Bytes = list.with_capacity(16)
+    list.put_word_be(mut reply, seq)
+    list.put_word_be(mut reply, count)
+    take reply
+}
+
+fn fault_rolling(rows: List[FaultRow], count: u64) -> Bytes {
+    let mut rolling: Bytes = list.new()
+    for i in 0u64 .. count {
+        let mut link: Bytes = list.with_capacity(48)
+        list.put_word_be(mut link, rows[i].0)
+        list.append(mut link, rows[i].1)
+        let next = std.digest.domain_hash(rolling, link)
+        list.clear(mut rolling)
+        for b in next {
+            list.push(mut rolling, b)
+        }
+    }
+    take rolling
+}
+
+fn fault_verdict(h: FaultHistory, required: Inline[bool, 6]) -> Result[(), String] {
+    for class in 0u64 .. 6 {
+        if required[class] && !h.fired[class] {
+            return Error("\(fault_class(class)) did not fire")
+        }
+    }
+    if list.is_empty(h.reads) || list.is_empty(h.replays) {
+        return Error("the history has no observed read or retry")
+    }
+    let mut expected: List[FaultRow] = list.new()
+    let mut counts: List[(u64, u64)] = list.new()
+    for order in 0u64 .. list.len(h.log) {
+        let attempt = view h.log[order]
+        let mut slot = 0u64
+        while slot < list.len(counts) && counts[slot].0 != attempt.id limit list.len(counts) + 1 {
+            slot += 1
+        }
+        if slot == list.len(counts) {
+            list.push(mut counts, (attempt.id, 0u64))
+        }
+        match attempt.outcome {
+            FaultPending | FaultAmbiguous => return Error("attempt \(order) is unresolved"),
+            FaultRefused => (),
+            FaultAcked(reply) => {
+                counts[slot] = (attempt.id, counts[slot].1 + 1)
+                let seq = list.len(expected) + 1
+                if reply != fault_reply(seq, counts[slot].1) {
+                    return Error("attempt \(order) was acknowledged with an illegal reply")
+                }
+                list.push(mut expected, (seq, fault_row(attempt.id, attempt.digest)))
+            },
+        }
+    }
+    for (order, reply) in h.replays {
+        match h.log[order].outcome {
+            FaultAcked(first) if first == reply => (),
+            _ => return Error("a retry of attempt \(order) changed its reply"),
+        }
+    }
+    for read in h.reads {
+        let seen = list.len(read.rows)
+        if seen < read.floor
+            || seen > list.len(expected)
+            || fault_rolling(read.rows, seen) != fault_rolling(expected, seen) {
+            return Error("a read fits no prefix of the acknowledged order")
+        }
+    }
+    let total = list.len(expected)
+    if list.len(h.rows) != total {
+        return Error("the stable cut holds \(list.len(h.rows)) effects for \(total) acknowledged")
+    }
+    if fault_rolling(h.rows, total) != fault_rolling(expected, total) {
+        return Error("the stable cut and the client log have different rolling digests")
+    }
+    if h.counts != counts {
+        return Error("an operation has the wrong number of effects")
+    }
+    Ok(())
+}
+
+type FaultTables: shareable + inert + send {
+    rows: Table[u64, Bytes],
+    counts: Table[u64, u64]
+}
+
+fn fault_tables(mut db: Db) -> Result[FaultTables, Error] waits {
+    let rows = match table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes()) {
+        Error(Missing(_)) => {
+            let (
+                rows,
+                counts,
+            ) = law_pair(
+                mut db,
+                "rows",
+                std.codec.key_u64(),
+                std.codec.of_bytes(),
+                "counts",
+                std.codec.key_u64(),
+                std.codec.of_u64(),
+            )?
+            return Ok(FaultTables(rows, counts))
+        },
+        other => other?,
+    }
+    let counts = table(mut db, "counts", std.codec.key_u64(), std.codec.of_u64())?
+    Ok(FaultTables(rows, counts))
+}
+
+type FaultOwner {
+    db: Db,
+    tables: FaultTables
+}
+
+fn fault_owner(
+    tasks: Tasks,
+    r: Random,
+    sim: s3.bucket.Bucket,
+    host_name: String,
+    seed: u64,
+    create: bool,
+) -> Result[FaultOwner, Error] waits {
+    let authority = bucket_law_authority(sim, tasks, host_name, seed)?
+    let mut db = open_authority_funded(
+        tasks,
+        take authority,
+        sim.time,
+        r,
+        bucket_order_options(create),
+    )
+        ?=> |Refusal(error: take problem, ..)| take problem
+    let tables = fault_tables(mut db)?
+    Ok(FaultOwner(db: take db, tables))
+}
+
+fn fault_read(owner: FaultOwner) -> Result[List[FaultRow], Error] waits {
+    let reading = reader(owner.db)?
+    let at = snapshot(owner.db)
+    let mut found: List[FaultRow] = list.new()
+    loop forever {
+        let seq = list.len(found) + 1
+        let Some(take row) = get(reading, at, owner.tables.rows, seq)? else {
+            return Ok(take found)
+        }
+        list.push(mut found, (seq, take row))
+    }
+}
+
+type FaultAnswer: send =
+    FaultDone(bool, Bytes)
+    | FaultReplayed(Bytes)
+    | FaultChanged
+    | FaultFull
+    | FaultFenced
+    | FaultLost(String)
+
+fn fault_effect(
+    mut owner: FaultOwner,
+    take claim: ClaimCompletion,
+    id: u64,
+    payload: Bytes,
+) -> Result[Bytes, String] waits {
+    let plan = Plan(n_e: 1048576, s_e: 1000000, reply_max: 64, trace: None)
+    let tried = serve(
+        mut owner.db,
+        keyed_completion(take claim, 64),
+        plan,
+        (copy_env(owner.tables), id, copy_env(payload)),
+        fn(mut tx: Tx, input: (FaultTables, u64, Bytes)) -> Result[Bytes, Bytes] {
+            let (tables, op, args) = input
+            let count = match result.unwrap(fetch(tx, tables.counts, op)) {
+                Some(n) => n + 1,
+                None => 1u64,
+            }
+            let mut seq = 1u64
+            while option.is_some(result.unwrap(fetch(tx, tables.rows, seq))) forever {
+                seq += 1
+            }
+            let row = fault_row(op, std.digest.domain_hash(fault_intent(), args))
+            result.unwrap(put(mut tx, tables.rows, seq, row))
+            result.unwrap(put(mut tx, tables.counts, op, count))
+            Ok(fault_reply(seq, count))
+        },
+    )
+    let receipt = match take tried {
+        Ok(Committed(take done)) => take done,
+        Error(Before(problem, _)) => return Error(refusal_text(problem)),
+        Error(After(problem)) => return Error(refusal_text(problem)),
+        _ => fail("fault history: the keyed effect did not commit"),
+    }
+    if let Error(problem) = durable(mut owner.db, receipt.ticket) {
+        return Error(refusal_text(problem))
+    }
+    Ok(clone(receipt.reply))
+}
+
+fn fault_send(
+    mut owner: FaultOwner,
+    policy: KeyedPolicy,
+    id: u64,
+    payload: Bytes,
+) -> FaultAnswer waits {
+    let mut key: Bytes = string.into_bytes("op-\(id)")
+    let admitted = admit_claim(
+        mut owner.db,
+        claim_law_key(key),
+        request_digest(fault_intent(), payload),
+        payload,
+        Some(clone(policy)),
+    )
+    let (fresh, take claim) = match take admitted {
+        Ok(Accepted(take claim)) => (true, take claim),
+        Ok(Ownerless(take claim)) => (false, take claim),
+        Ok(Duplicate(reply)) => return FaultReplayed(reply),
+        Ok(Mismatch) => return FaultChanged,
+        Ok(MissingClaim) => fail("fault history: a supplied policy was ignored"),
+        Error(Full(Resident(_))) => return FaultFull,
+        Error(Fenced(_)) => return FaultFenced,
+        Error(problem) => return FaultLost(refusal_text(problem)),
+    }
+    match fault_effect(mut owner, take claim, id, payload) {
+        Ok(reply) => FaultDone(fresh, reply),
+        Error(why) => FaultLost(why),
+    }
+}
+
+fn fault_answer(answer: FaultAnswer) -> String {
+    match answer {
+        FaultDone(fresh, _) => "effect completed, fresh=\(fresh)",
+        FaultReplayed(_) => "duplicate",
+        FaultChanged => "mismatch",
+        FaultFull => "full budget",
+        FaultFenced => "fenced",
+        FaultLost(why) => "lost: \(why)",
+    }
+}
+
+fn fault_payload(seed: u64, id: u64) -> Bytes {
+    let mut draw = std.rand.new(seed, id)
+    let width = 1 + std.rand.below(mut draw, 48)
+    claim_fuzz_bytes(mut draw, width)
+}
+
+fn fault_log(mut h: FaultHistory, seed: u64, id: u64) -> u64 {
+    list.push(
+        mut h.log,
+        FaultAttempt(
+            id,
+            intent: fault_intent(),
+            digest: std.digest.domain_hash(fault_intent(), fault_payload(seed, id)),
+            outcome: FaultPending,
+        ),
+    )
+    list.len(h.log) - 1
+}
+
+fn fault_must_ack(
+    mut h: FaultHistory,
+    mut owner: FaultOwner,
+    policy: KeyedPolicy,
+    seed: u64,
+    id: u64,
+) -> u64 waits {
+    let order = fault_log(mut h, seed, id)
+    match fault_send(mut owner, policy, id, fault_payload(seed, id)) {
+        FaultDone(true, reply) => {
+            h.log[order].outcome = FaultAcked(reply)
+        },
+        other => fail("fault history: fresh write \(id) at \(order): \(fault_answer(other))"),
+    }
+    order
+}
+
+fn fault_must_replay(
+    mut h: FaultHistory,
+    mut owner: FaultOwner,
+    policy: KeyedPolicy,
+    seed: u64,
+    order: u64,
+) waits {
+    let id = h.log[order].id
+    match fault_send(mut owner, policy, id, fault_payload(seed, id)) {
+        FaultReplayed(reply) => {
+            list.push(mut h.replays, (order, reply))
+            h.fired[FH_DUPLICATE] = true
+        },
+        other => fail("fault history: retry of \(id) at \(order): \(fault_answer(other))"),
+    }
+}
+
+fn fault_observe(mut h: FaultHistory, owner: FaultOwner, floor: u64) -> Result[(), Error] waits {
+    list.push(mut h.reads, FaultRead(floor, rows: fault_read(owner)?))
+    Ok(())
+}
+
+type FaultCut: key {
+    ordinal: u64,
+    apply: bool,
+    at_effect: bool
+}
+
+fn fault_bucket(
+    tasks: Tasks,
+    c: Clock,
+    seed: u64,
+    cut: Option[FaultCut],
+) -> s3.bucket.Bucket waits {
+    let mut spec = s3.bucket.spec(seed)
+    spec.latency_ns = 1000000
+    spec.cut = Some(bucket_law_wire_cut(0xffffffffffffffffu64, false))
+    if let Some(chosen) = cut {
+        list.push(
+            mut spec.holds,
+            s3.sim.Hold(
+                method: "PUT",
+                key: "head",
+                from: chosen.ordinal,
+                count: 1,
+                until: At(0),
+                then: CutWire(chosen.apply),
+            ),
+        )
+    }
+    s3.bucket.start(tasks, c, take spec)
+}
+
+type FaultWire {
+    admission: u64,
+    effect: u64,
+    lost: bool,
+    isolated: bool
+}
+
+// Ordinals of the first two head writes decided after `since`, and what the
+// wire did to the write named by `cut`.
+fn fault_wire(report: s3.sim.Report, since: u64, cut: Option[FaultCut]) -> FaultWire {
+    let mut wire = FaultWire(admission: 0, effect: 0, lost: false, isolated: false)
+    let mut heads = 0u64
+    let mut reached = false
+    for req in report.requests {
+        if reached && req.status == 0 {
+            wire.isolated = true
+        }
+        if req.method != "PUT" || req.key != "head" {
+            continue
+        }
+        heads += 1
+        if req.at_ns > since {
+            if wire.admission == 0 {
+                wire.admission = heads
+            } else if wire.effect == 0 {
+                wire.effect = heads
+            }
+        }
+        if let Some(chosen) = cut {
+            if heads == chosen.ordinal {
+                if req.applied != chosen.apply || req.at_ns <= since {
+                    fail("fault history: the cut missed the ambiguous write")
+                }
+                reached = true
+                wire.lost = req.applied
+            }
+        }
+    }
+    wire
+}
+
+fn fault_history_run(
+    tasks: Tasks,
+    c: Clock,
+    seed: u64,
+    cut: Option[FaultCut],
+) -> Result[(FaultHistory, FaultWire), Error] waits {
+    let r = provide.random(seed)
+    let sim = fault_bucket(tasks, c, seed, cut)
+    let mut h = fault_empty_history()
+    let before = 1 + seed % 3
+    let mut policy = claim_law_policy()
+    policy.retention_ms = FH_RETENTION_MS
+    policy.keys_max = before + 3
+    policy.principal_keys_max = before + 3
+
+    let mut a = fault_owner(tasks, r, sim, "s3.test", 1, true)?
+    for id in 0u64 .. before {
+        let order = fault_must_ack(mut h, mut a, policy, seed, id)
+        fault_must_replay(mut h, mut a, policy, seed, order)
+    }
+    let mut changed = fault_payload(seed, 0)
+    changed[0] = changed[0] ^ 1
+    let FaultChanged = fault_send(mut a, policy, 0, changed) else {
+        fail("fault history: one operation accepted two payloads")
+    }
+
+    let mut b = fault_owner(tasks, r, sim, "s3.test", 2, false)?
+    let _ = fault_must_ack(mut h, mut b, policy, seed, before)
+    fault_observe(mut h, a, before)?
+    let stale = before + 1
+    let refused = fault_log(mut h, seed, stale)
+    let FaultFenced = fault_send(mut a, policy, stale, fault_payload(seed, stale)) else {
+        fail("fault history: a deposed owner accepted a write")
+    }
+    h.log[refused].outcome = FaultRefused
+    let until = clock.deadline_after_ms(host.mono_ns(sim.time), BUCKET_LAW_OP_MS)
+    let Error(Fenced(_)) = fresh_snapshot(mut a.db, until) else {
+        fail("fault history: a deposed owner confirmed a fresh read")
+    }
+    h.fired[FH_OWNERSHIP] = true
+    let FaultOwner(db: take old, ..) = take a
+    let _ = close(take old)
+    let _ = fault_must_ack(mut h, mut b, policy, seed, stale)
+
+    let unsure = before + 2
+    let since = host.mono_ns(sim.time)
+    let order = fault_log(mut h, seed, unsure)
+    let answer = fault_send(mut b, policy, unsure, fault_payload(seed, unsure))
+    let Some(chosen) = cut else {
+        let FaultDone(true, _) = answer else {
+            fail("fault history: the uncut write was not acknowledged")
+        }
+        let FaultOwner(db: take live, ..) = take b
+        close(take live)?
+        let report = bucket_law_finish(take sim)
+        return Ok((take h, fault_wire(report, since, None)))
+    }
+    let FaultLost(_) = answer else {
+        fail("fault history: a cut write had a definite answer")
+    }
+    h.log[order].outcome = FaultAmbiguous
+    fault_observe(mut h, b, before + 2)?
+    let isolated = clock.deadline_after_ms(host.mono_ns(sim.time), BUCKET_LAW_OP_MS)
+    if let Ok(_) = fresh_snapshot(mut b.db, isolated) {
+        fail("fault history: an isolated owner confirmed a fresh read")
+    }
+    allow_unverified_teardown(mut b.db)
+    let _ = take b
+
+    let mut heir = fault_owner(tasks, r, sim, "spare.test", 3, false)?
+    h.fired[FH_CRASH] = true
+    let reply = match (
+        fault_send(mut heir, policy, unsure, fault_payload(seed, unsure)),
+        chosen.at_effect,
+        chosen.apply,
+    ) {
+        (FaultDone(true, take reply), false, false) => take reply,
+        (FaultDone(false, take reply), false, true) => take reply,
+        (FaultDone(false, take reply), true, false) => take reply,
+        (FaultReplayed(take reply), true, true) => take reply,
+        _ => fail("fault history: recovery disagreed with what the wire applied"),
+    }
+    h.log[order].outcome = FaultAcked(reply)
+    for i in 0u64 .. order + 1 {
+        if let FaultAcked(_) = h.log[i].outcome {
+            fault_must_replay(mut h, mut heir, policy, seed, i)
+        }
+    }
+
+    let over = before + 3
+    let head = version(snapshot(heir.db))
+    let full = fault_log(mut h, seed, over)
+    let FaultFull = fault_send(mut heir, policy, over, fault_payload(seed, over)) else {
+        fail("fault history: a full budget accepted another operation")
+    }
+    if version(snapshot(heir.db)) != head {
+        fail("fault history: a budget refusal committed")
+    }
+    h.log[full].outcome = FaultRefused
+    h.fired[FH_FULL] = true
+    fault_observe(mut h, heir, before + 3)?
+
+    let expiry = host.wall_ms(sim.time) + FH_RETENTION_MS
+    pages.set_head_at(mut heir.db.holders, 0, expiry - 1)
+    fault_must_replay(mut h, mut heir, policy, seed, 0)
+    pages.set_head_at(mut heir.db.holders, 0, expiry)
+    let again = fault_must_ack(mut h, mut heir, policy, seed, 0)
+    fault_must_replay(mut h, mut heir, policy, seed, again)
+    let _ = fault_must_ack(mut h, mut heir, policy, seed, over)
+    let FaultOwner(db: take live, ..) = take heir
+    close(take live)?
+
+    let mut cold = fault_owner(tasks, r, sim, "spare.test", 4, false)?
+    h.rows = fault_read(cold)?
+    {
+        let reading = reader(cold.db)?
+        let at = snapshot(cold.db)
+        for id in 0u64 .. over + 1 {
+            let count = match get(reading, at, cold.tables.counts, id)? {
+                Some(n) => n,
+                None => 0u64,
+            }
+            list.push(mut h.counts, (id, count))
+        }
+    }
+    let FaultOwner(db: take live, ..) = take cold
+    close(take live)?
+    let report = bucket_law_finish(take sim)
+    let wire = fault_wire(report, since, cut)
+    h.fired[FH_LOST_REPLY] = wire.lost
+    h.fired[FH_PARTITION] = wire.isolated
+    Ok((take h, wire))
+}
+
+@test
+fn bucket_fault_history(c: Clock, tasks: Tasks, e: Env) -> Result[(), Error] waits {
+    let first = bucket_law_seed(e, 7301)
+    for seed in first .. first + 4 {
+        let (_, plain) = fault_history_run(tasks, c, seed, None)?
+        if plain.admission == 0 || plain.effect == 0 {
+            fail("fault history: calibration saw no admission or effect write")
+        }
+        for at_effect in [false, true] {
+            for apply in [false, true] {
+                let cut = FaultCut(
+                    ordinal: if at_effect {
+                        plain.effect
+                    } else {
+                        plain.admission
+                    },
+                    apply,
+                    at_effect,
+                )
+                let (h, _) = fault_history_run(tasks, c, seed, Some(cut))?
+                let mut required: Inline[bool, 6] = [true; 6]
+                required[FH_LOST_REPLY] = apply
+                if let Error(why) = fault_verdict(h, required) {
+                    fail("fault history seed \(seed) effect=\(at_effect) applied=\(apply): \(why)")
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn fault_sample() -> FaultHistory {
+    let mut h = fault_empty_history()
+    for id in 0u64 .. 3 {
+        let order = fault_log(mut h, 1, id)
+        let digest = h.log[order].digest
+        if id == 1 {
+            h.log[order].outcome = FaultRefused
+            list.push(mut h.counts, (id, 0u64))
+            continue
+        }
+        let seq = list.len(h.rows) + 1
+        h.log[order].outcome = FaultAcked(fault_reply(seq, 1))
+        list.push(mut h.rows, (seq, fault_row(id, digest)))
+        list.push(mut h.counts, (id, 1u64))
+    }
+    list.push(mut h.replays, (0u64, fault_reply(1, 1)))
+    list.push(mut h.reads, FaultRead(floor: 1, rows: clone(h.rows)))
+    h.fired = [true; 6]
+    take h
+}
+
+fn fault_rejected(h: FaultHistory, what: String) {
+    if let Ok(()) = fault_verdict(h, [true; 6]) {
+        fail("the fault-history verdict accepted \(what)")
+    }
+}
+
+@test
+fn fault_history_verdict_rejects_incomplete_and_illegal_histories() {
+    if let Error(why) = fault_verdict(fault_sample(), [true; 6]) {
+        fail("the fault-history verdict refused a legal history: \(why)")
+    }
+    for class in 0u64 .. 6 {
+        let mut h = fault_sample()
+        h.fired[class] = false
+        fault_rejected(h, "an unfired \(fault_class(class))")
+    }
+    let mut unresolved = fault_sample()
+    unresolved.log[1].outcome = FaultAmbiguous
+    fault_rejected(unresolved, "an ambiguous outcome")
+    let mut unread = fault_sample()
+    list.clear(mut unread.reads)
+    fault_rejected(unread, "a history without reads")
+    let mut lost = fault_sample()
+    let _ = list.pop(mut lost.rows)
+    fault_rejected(lost, "a lost acknowledged effect")
+    let mut twice = fault_sample()
+    let extra = clone(twice.rows[1].1)
+    list.push(mut twice.rows, (3u64, take extra))
+    fault_rejected(twice, "a duplicated effect")
+    let mut counted = fault_sample()
+    counted.counts[1] = (1u64, 1u64)
+    fault_rejected(counted, "an effect of a refused write")
+    let mut swapped = fault_sample()
+    let tail = clone(swapped.rows[1].1)
+    swapped.rows[1].1 = clone(swapped.rows[0].1)
+    swapped.rows[0].1 = take tail
+    fault_rejected(swapped, "reordered effects")
+    let mut reply = fault_sample()
+    reply.replays[0] = (0u64, fault_reply(2, 1))
+    fault_rejected(reply, "a changed retry reply")
+    let mut stale = fault_sample()
+    list.clear(mut stale.reads[0].rows)
+    fault_rejected(stale, "a read that missed an acknowledged effect")
+}
