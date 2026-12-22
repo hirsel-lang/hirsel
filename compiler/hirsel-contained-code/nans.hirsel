@@ -1,0 +1,146 @@
+// Decides where NaNs are made canonical. Arithmetic leaves them as the machine
+// produced them. A CANON whose operand may also hold a NaN of the guest's own
+// can't run, since those keep their bits, so there the arithmetic that feeds it
+// makes its own results canonical instead.
+type Nans {
+    // Per value, what its NaNs may be.
+    masks: Bytes,
+    // Per value, one past its latest definition, and per instruction the one before.
+    last: List[u64],
+    before: List[u64],
+    forced: List[bool],
+    work: List[u32],
+}
+
+fn force(mut n: Nans, v: u32) {
+    if v != 0 && !n.forced[int.widen(v)] {
+        n.forced[int.widen(v)] = true
+        list.push(mut n.work, v)
+    }
+}
+
+fn mixed(mask: u8) -> bool noalloc {
+    let dirty = mask & (LANES32 | LANES64)
+    dirty == (LANES32 | LANES64) || (dirty != 0 && mask & PURE != 0)
+}
+
+// Whether the operator's NaNs are ones its operands hold.
+fn passes(op: u16) -> bool noalloc {
+    if op < 512 {
+        return false
+    }
+    match op - 512 {
+        13 | 19 | 20 | 31 | 32 | 33 | 34 | 234 | 235 | 246 | 247 => true,
+        _ => false,
+    }
+}
+
+fn place_nans(mut c: Code) {
+    let mut n = Nans(
+        masks: list.filled(list.len(c.tys), 0u8),
+        last: list.filled(list.len(c.tys), 0u64),
+        before: list.filled(list.len(c.code), 0u64),
+        forced: list.filled(list.len(c.tys), false),
+        work: list.new(),
+    )
+    let mut moves: List[(u64, u64)] = list.new()
+    for v in 1u64 .. list.len(c.tys) {
+        let k = c.constant[v]
+        if k != 0 {
+            let (lo, hi) = c.words[int.widen(k) - 1]
+            n.masks[v] = if any_nan(c.tys[v], lo, hi) {
+                PURE
+            } else {
+                FREE
+            }
+        }
+    }
+    let mut any = false
+    for at in 0u64 .. list.len(c.code) {
+        let i = c.code[at]
+        if i.op == ENTER {
+            for k in i.y .. i.y + int.widen(i.e) {
+                n.masks[int.widen(c.lists[k])] = PURE
+            }
+        }
+        if i.d == 0 || !floats(c.tys[int.widen(i.d)]) {
+            continue
+        }
+        let d: u64 = int.widen(i.d)
+        n.before[at] = n.last[d]
+        n.last[d] = at + 1
+        if i.op == MOVE {
+            list.push(mut moves, (d, int.widen(i.a)))
+        } else if i.op == CANON {
+            any = true
+            n.masks[d] = n.masks[d] | PURE
+        } else {
+            any = any || i.m & (LANES32 | LANES64) != 0
+            n.masks[d] = n.masks[d] | (i.m & 15)
+        }
+    }
+    if !any {
+        return
+    }
+    let mut again = true
+    while again {
+        again = false
+        for (d, a) in moves {
+            let m = n.masks[d] | n.masks[a]
+            if m != n.masks[d] {
+                n.masks[d] = m
+                again = true
+            }
+        }
+    }
+    for i in c.code {
+        if i.op == CANON && i.m == UNKNOWN {
+            if mixed(n.masks[int.widen(i.a)]) {
+                force(mut n, i.a)
+            }
+        } else if i.op >= 512 && i.op < 1023 {
+            let kind = lane_reads(int.widen(i.op - 512))
+            if kind != PURE {
+                let other = (LANES32 | LANES64) & ~kind
+                for v in [i.a, i.b] {
+                    if n.masks[int.widen(v)] & other != 0 {
+                        force(mut n, v)
+                    }
+                }
+            }
+        }
+    }
+    while let Some(v) = list.pop(mut n.work) {
+        let mut at = n.last[int.widen(v)]
+        while at != 0 {
+            let i = c.code[at - 1]
+            if i.op == MOVE {
+                force(mut n, i.a)
+            } else if i.op == CHOOSE || passes(i.op) {
+                force(mut n, i.a)
+                force(mut n, i.b)
+            } else if i.op != CANON && i.m & (LANES32 | LANES64) != 0 {
+                c.code[at - 1].m = i.m | SETTLED
+            }
+            at = n.before[at - 1]
+        }
+    }
+    for at in 0u64 .. list.len(c.code) {
+        let i = c.code[at]
+        if i.op != CANON {
+            continue
+        }
+        let a: u64 = int.widen(i.a)
+        let kind = if i.m == UNKNOWN {
+            n.masks[a] & (LANES32 | LANES64)
+        } else {
+            i.m
+        }
+        if n.forced[a] || kind == 0 {
+            c.code[at].op = MOVE
+            c.code[at].m = 0
+        } else {
+            c.code[at].m = kind
+        }
+    }
+}

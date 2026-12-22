@@ -1,0 +1,230 @@
+// A Wasm local often holds unrelated values one after another. Each web of
+// definitions that meet at some use becomes a value of its own.
+type Webs {
+    up: List[u32],
+    // Per local, the node that defines it at this point.
+    now: List[u32],
+    // Per root, its value. Per local, whether a web already took its number.
+    names: List[u32],
+    taken: List[bool],
+    next: u32,
+    renaming: bool,
+}
+
+fn root(mut up: List[u32], n: u32) -> u32 noalloc {
+    let mut n = n
+    loop {
+        let p = up[int.widen(n)]
+        if p == n {
+            return n
+        }
+        let q = up[int.widen(p)]
+        up[int.widen(n)] = q
+        n = q
+    }
+}
+
+fn unite(mut up: List[u32], x: u32, y: u32) noalloc {
+    let p = root(mut up, x)
+    let q = root(mut up, y)
+    if p != q {
+        up[int.widen(q)] = p
+    }
+}
+
+fn node(mut w: Webs) -> u32 {
+    let n = w.next
+    w.next += 1
+    if !w.renaming {
+        list.push(mut w.up, n)
+    }
+    n
+}
+
+fn renamed(mut c: Code, mut w: Webs, v: u32) -> u32 {
+    if v == 0 || v > c.locals || !w.renaming {
+        return v
+    }
+    let r: u64 = int.widen(root(mut w.up, w.now[int.widen(v)]))
+    if w.names[r] == 0 {
+        if w.taken[int.widen(v)] {
+            list.push(mut c.tys, c.tys[int.widen(v)])
+            list.push(mut c.homes, c.homes[int.widen(v)])
+            list.push(mut c.constant, 0)
+            w.names[r] = narrow(list.len(c.tys) - 1)
+        } else {
+            w.taken[int.widen(v)] = true
+            w.names[r] = v
+        }
+    }
+    w.names[r]
+}
+
+fn redefined(mut c: Code, mut w: Webs, v: u32) -> u32 {
+    if v != 0 && v <= c.locals {
+        let n = node(mut w)
+        w.now[int.widen(v)] = n
+    }
+    renamed(mut c, mut w, v)
+}
+
+fn walk(mut c: Code, mut w: Webs, l: Live, bases: List[u32]) {
+    let mut some: List[u32] = list.new()
+    let mut next: List[u64] = list.new()
+    for b in 0u64 .. list.len(c.blocks) {
+        row_values(l, l.into, b, mut some)
+        let mut n = bases[b]
+        for v in some {
+            if v <= c.locals {
+                w.now[int.widen(v)] = n
+                n += 1
+            }
+        }
+        for at in c.blocks[b].from .. c.blocks[b].to {
+            let mut i = c.code[at]
+            let f = fields(i.op)
+            if f & 1 != 0 {
+                i.a = renamed(mut c, mut w, i.a)
+            }
+            if f & 2 != 0 {
+                i.b = renamed(mut c, mut w, i.b)
+            }
+            if f & 4 != 0 {
+                i.c = renamed(mut c, mut w, i.c)
+            }
+            if f & 8 != 0 {
+                i.e = renamed(mut c, mut w, i.e)
+            }
+            if listed(i.op) || i.op == ENTER {
+                for k in 0u64 .. int.widen(i.e) {
+                    let v = c.lists[i.y + k]
+                    c.lists[i.y + k] = if i.op == ENTER {
+                        redefined(mut c, mut w, v)
+                    } else {
+                        renamed(mut c, mut w, v)
+                    }
+                }
+            }
+            i.d = redefined(mut c, mut w, i.d)
+            c.code[at] = i
+        }
+        if w.renaming {
+            continue
+        }
+        successors(c, b, mut next)
+        for s in next {
+            row_values(l, l.into, s, mut some)
+            let mut n = bases[s]
+            for v in some {
+                if v <= c.locals {
+                    unite(mut w.up, w.now[int.widen(v)], n)
+                    n += 1
+                }
+            }
+        }
+    }
+}
+
+fn split_locals(mut c: Code, l: Live) {
+    if c.locals == 0 {
+        return
+    }
+    let mut w = Webs(
+        up: list.new(),
+        now: list.filled(int.widen(c.locals) + 1, 0u32),
+        names: list.new(),
+        taken: list.filled(int.widen(c.locals) + 1, false),
+        next: 0,
+        renaming: false,
+    )
+    let mut bases: List[u32] = list.new()
+    let mut some: List[u32] = list.new()
+    for b in 0u64 .. list.len(c.blocks) {
+        list.push(mut bases, w.next)
+        row_values(l, l.into, b, mut some)
+        for v in some {
+            if v <= c.locals {
+                let _ = node(mut w)
+            }
+        }
+    }
+    let first = w.next
+    walk(mut c, mut w, l, bases)
+    w.next = first
+    w.renaming = true
+    list.fill(mut w.names, list.len(w.up), 0)
+    walk(mut c, mut w, l, bases)
+}
+
+// Reads a copy's source in place of the copy where the source still holds.
+// The source must be a constant, or a local whose home has not been written.
+fn forward(mut c: Code) {
+    let n = list.len(c.tys)
+    let mut from = list.filled(n, (0u32, 0u64))
+    let mut written = list.filled(c.slots + 2, 0u64)
+    let mut some: List[u32] = list.new()
+    let mut clock = 0u64
+    for b in 0u64 .. list.len(c.blocks) {
+        clock += 1
+        let began = clock
+        for at in c.blocks[b].from .. c.blocks[b].to {
+            clock += 1
+            let mut i = c.code[at]
+            let f = fields(i.op)
+            if f & 1 != 0 {
+                i.a = original(c, from, written, began, i.a)
+            }
+            if f & 2 != 0 {
+                i.b = original(c, from, written, began, i.b)
+            }
+            if f & 4 != 0 {
+                i.c = original(c, from, written, began, i.c)
+            }
+            if f & 8 != 0 {
+                i.e = original(c, from, written, began, i.e)
+            }
+            if listed(i.op) {
+                for k in i.y .. i.y + int.widen(i.e) {
+                    c.lists[k] = original(c, from, written, began, c.lists[k])
+                }
+            }
+            c.code[at] = i
+            writes(c, i, mut some)
+            for v in some {
+                from[int.widen(v)] = (0, 0)
+                let home = c.homes[int.widen(v)]
+                if i.op != MOVE && i.op != CANON
+                    || is_constant(c, i.a)
+                    || c.homes[int.widen(i.a)] != home {
+                    written[int.widen(home)] = clock
+                }
+            }
+            if i.op == MOVE && i.a != i.d {
+                let home: u64 = int.widen(c.homes[int.widen(i.a)])
+                if is_constant(c, i.a) || home < c.fixed {
+                    from[int.widen(i.d)] = (i.a, clock)
+                }
+            }
+        }
+    }
+}
+
+fn original(
+    c: Code,
+    from: List[(u32, u64)],
+    written: List[u64],
+    began: u64,
+    v: u32,
+) -> u32 noalloc {
+    if v == 0 {
+        return v
+    }
+    let (a, at) = from[int.widen(v)]
+    if a == 0 || at < began {
+        return v
+    }
+    if !is_constant(c, a) && written[int.widen(c.homes[int.widen(a)])] > at {
+        return v
+    }
+    a
+}

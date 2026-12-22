@@ -1,0 +1,432 @@
+fn single(op: u16) -> bool noalloc {
+    op <= 152
+}
+
+fn scalar_prefix(f: bool) -> u8 noalloc {
+    if f {
+        PF3
+    } else {
+        PF2
+    }
+}
+
+fn packed_prefix(f: bool) -> u8 noalloc {
+    if f {
+        PLAIN
+    } else {
+        P66
+    }
+}
+
+// Makes the NaNs of `r` canonical by lane, through vectors 13 and 14.
+fn canonical(mut x: X86, r: u8, kind: u8, scalar: bool) {
+    let f = kind & LANES32 != 0
+    if scalar {
+        sse(mut x, packed_prefix(f), 0x2e, r, direct(r))
+        let fine = skip(mut x, NP)
+        let m = if f {
+            pooled(mut x, 0x7fc00000, 0)
+        } else {
+            pooled(mut x, 0x7ff8000000000000, 0)
+        }
+        sse(mut x, scalar_prefix(f), 0x10, r, m)
+        return land(mut x, fine)
+    }
+    let m = if f {
+        pooled(mut x, 0x7fc000007fc00000, 0x7fc000007fc00000)
+    } else {
+        pooled(mut x, 0x7ff8000000000000, 0x7ff8000000000000)
+    }
+    // Ordered lanes keep their bits and the others take the constant's.
+    move_vec(mut x, X13, r)
+    sse_imm(mut x, packed_prefix(f), 1, 0xc2, X13, direct(r), 7)
+    sse(mut x, PLAIN, 0x54, r, direct(X13))
+    sse(mut x, PLAIN, 0x55, X13, m)
+    sse(mut x, PLAIN, 0x56, r, direct(X13))
+}
+
+// Ends an instruction that left the float or vector `d` in `from`.
+fn finish_vec(mut x: X86, c: Code, i: Ins, from: u8) {
+    if i.m & SETTLED != 0 {
+        canonical(mut x, from, i.m, type_in(c, i.d) != V128)
+    }
+    keep_vec(mut x, c, i.d, from)
+}
+
+fn arithmetic(mut x: X86, c: Code, i: Ins, prefix: u8, op: u8, swaps: bool) {
+    let mut a = i.a
+    let mut b = i.b
+    let mut to = vec_out(x, i.d)
+    if !is_constant(c, b) && register(x, b) == Some(to) && a != b {
+        if swaps {
+            a = i.b
+            b = i.a
+        } else {
+            to = X15
+        }
+    }
+    put_vec(mut x, c, to, a)
+    let m = vec_rm(mut x, c, b, X14)
+    sse(mut x, prefix, op, to, m)
+    finish_vec(mut x, c, i, to)
+}
+
+// Both orders of MINPS or MAXPS agree but for zeros of unlike sign and NaNs.
+// `d` holds a when this begins and must differ from b's register.
+fn least(mut x: X86, d: u8, b: u8, f: bool, scalar: bool) {
+    let p = if scalar {
+        scalar_prefix(f)
+    } else {
+        packed_prefix(f)
+    }
+    move_vec(mut x, X13, b)
+    sse(mut x, p, 0x5d, X13, direct(d))
+    sse(mut x, p, 0x5d, d, direct(b))
+    sse(mut x, PLAIN, 0x56, d, direct(X13))
+}
+
+fn greatest(mut x: X86, d: u8, b: u8, f: bool, scalar: bool) {
+    let p = if scalar {
+        scalar_prefix(f)
+    } else {
+        packed_prefix(f)
+    }
+    move_vec(mut x, X13, b)
+    sse(mut x, p, 0x5f, X13, direct(d))
+    sse(mut x, p, 0x5f, d, direct(b))
+    // d ^ s, then s | that, less that: +0 beats -0 and NaNs stay.
+    sse(mut x, PLAIN, 0x57, d, direct(X13))
+    sse(mut x, PLAIN, 0x56, X13, direct(d))
+    sse(mut x, p, 0x5c, X13, direct(d))
+    move_vec(mut x, d, X13)
+}
+
+fn extreme(mut x: X86, c: Code, i: Ins, f: bool, largest: bool) {
+    let to = vec_out(x, i.d)
+    let b = vec_in(mut x, c, i.b, X14)
+    put_vec(mut x, c, to, i.a)
+    if largest {
+        greatest(mut x, to, b, f, type_in(c, i.d) != V128)
+    } else {
+        least(mut x, to, b, f, type_in(c, i.d) != V128)
+    }
+    finish_vec(mut x, c, i, to)
+}
+
+fn sign_mask(mut x: X86, f: bool, magnitude: bool) -> Rm {
+    let w = if f {
+        0x8000000080000000u64
+    } else {
+        0x8000000000000000u64
+    }
+    let w = if magnitude {
+        ~w
+    } else {
+        w
+    }
+    pooled(mut x, w, w)
+}
+
+fn sign_bits(mut x: X86, c: Code, i: Ins, f: bool, magnitude: bool) {
+    let to = vec_out(x, i.d)
+    put_vec(mut x, c, to, i.a)
+    let m = sign_mask(mut x, f, magnitude)
+    sse(
+        mut x,
+        PLAIN,
+        if magnitude {
+            0x54
+        } else {
+            0x57
+        },
+        to,
+        m,
+    )
+    finish_vec(mut x, c, i, to)
+}
+
+fn copy_sign(mut x: X86, c: Code, i: Ins, f: bool) {
+    put_vec(mut x, c, X13, i.b)
+    let to = vec_out(x, i.d)
+    put_vec(mut x, c, to, i.a)
+    let m = sign_mask(mut x, f, true)
+    sse(mut x, PLAIN, 0x54, to, m)
+    let m = sign_mask(mut x, f, false)
+    sse(mut x, PLAIN, 0x54, X13, m)
+    sse(mut x, PLAIN, 0x56, to, direct(X13))
+    finish_vec(mut x, c, i, to)
+}
+
+fn round(mut x: X86, c: Code, i: Ins, f: bool, mode: u8) {
+    let to = vec_out(x, i.d)
+    let r = vec_in(mut x, c, i.a, X14)
+    sse_imm(
+        mut x,
+        P66,
+        3,
+        if f {
+            0x0a
+        } else {
+            0x0b
+        },
+        to,
+        direct(r),
+        mode,
+    )
+    finish_vec(mut x, c, i, to)
+}
+
+// One operand, one instruction, on scalars that share no upper lanes.
+fn converting(mut x: X86, c: Code, i: Ins, prefix: u8, op: u8) {
+    let to = vec_out(x, i.d)
+    let m = vec_rm(mut x, c, i.a, X14)
+    sse(mut x, prefix, op, to, m)
+    finish_vec(mut x, c, i, to)
+}
+
+fn from_int(mut x: X86, c: Code, i: Ins, f: bool, wide: bool, signed: bool) {
+    let to = vec_out(x, i.d)
+    let p = scalar_prefix(f)
+    let r = int_in(mut x, c, i.a, RAX)
+    sse(mut x, PLAIN, 0x57, to, direct(to))
+    if signed || !wide {
+        encode(mut x, p, wide || !signed, false, 1, 0x2a, to, direct(r), 0)
+        return finish_vec(mut x, c, i, to)
+    }
+    int1(mut x, true, 0x85, r, direct(r))
+    let big = skip(mut x, S)
+    encode(mut x, p, true, false, 1, 0x2a, to, direct(r), 0)
+    let done = skip_always(mut x)
+    land(mut x, big)
+    // Halve, keeping the lost bit so that rounding still sees it.
+    move_int(mut x, true, RCX, r)
+    move_int(mut x, true, RAX, r)
+    encode(mut x, PLAIN, true, false, 0, 0xd1, 5, direct(RAX), 0)
+    alu_imm(mut x, false, 4, direct(RCX), 1)
+    int1(mut x, true, 0x0b, RAX, direct(RCX))
+    encode(mut x, p, true, false, 1, 0x2a, to, direct(RAX), 0)
+    sse(mut x, p, 0x58, to, direct(to))
+    land(mut x, done)
+    finish_vec(mut x, c, i, to)
+}
+
+fn cut_to_int(mut x: X86, f: bool, to: u8, m: Rm) {
+    encode(mut x, scalar_prefix(f), true, false, 1, 0x2c, to, m, 0)
+}
+
+fn cut_trap(mut x: X86, f: bool, r: u8) {
+    sse(mut x, packed_prefix(f), 0x2e, r, direct(r))
+    jump_stub(mut x, P, 7)
+    byte(mut x, 0xe9)
+    let at = position(x)
+    list.push(mut x.stops, Site(at: at, to: 5, tail: 0))
+    word32(mut x, 0)
+}
+
+const TWO63_F64: u64 = 0x43e0000000000000
+
+const TWO63_F32: u64 = 0x5f000000
+
+fn two63(mut x: X86, f: bool) -> Rm {
+    if f {
+        pooled(mut x, TWO63_F32, 0)
+    } else {
+        pooled(mut x, TWO63_F64, 0)
+    }
+}
+
+fn to_int(mut x: X86, c: Code, i: Ins, f: bool, wide: bool, signed: bool) {
+    let r = vec_in(mut x, c, i.a, X15)
+    if !wide {
+        cut_to_int(mut x, f, RAX, direct(r))
+        if signed {
+            int1(mut x, true, 0x63, RCX, direct(RAX))
+        } else {
+            int1(mut x, false, 0x8b, RCX, direct(RAX))
+        }
+        int1(mut x, true, 0x3b, RCX, direct(RAX))
+        let fine = skip(mut x, E)
+        cut_trap(mut x, f, r)
+        land(mut x, fine)
+        // The low half is the answer, and this clears the rest.
+        int1(mut x, false, 0x8b, RAX, direct(RAX))
+        return keep_int(mut x, c, i.d, RAX)
+    }
+    if signed {
+        cut_to_int(mut x, f, RAX, direct(r))
+        alu_imm(mut x, true, 7, direct(RAX), 1)
+        let fine = skip(mut x, NO)
+        let m = if f {
+            pooled(mut x, 0xdf000000, 0)
+        } else {
+            pooled(mut x, 0xc3e0000000000000, 0)
+        }
+        sse(mut x, packed_prefix(f), 0x2e, r, m)
+        let bad = skip(mut x, P)
+        let least = skip(mut x, E)
+        land(mut x, bad)
+        cut_trap(mut x, f, r)
+        land(mut x, least)
+        land(mut x, fine)
+        return keep_int(mut x, c, i.d, RAX)
+    }
+    let m = two63(mut x, f)
+    sse(mut x, packed_prefix(f), 0x2e, r, m)
+    let big = skip(mut x, AE)
+    cut_to_int(mut x, f, RAX, direct(r))
+    int1(mut x, true, 0x85, RAX, direct(RAX))
+    let fine = skip(mut x, NS)
+    let bad = position(x)
+    cut_trap(mut x, f, r)
+    land(mut x, big)
+    move_vec(mut x, X14, r)
+    let m = two63(mut x, f)
+    sse(mut x, scalar_prefix(f), 0x5c, X14, m)
+    cut_to_int(mut x, f, RAX, direct(X14))
+    int1(mut x, true, 0x85, RAX, direct(RAX))
+    let over = skip(mut x, S)
+    encode(mut x, PLAIN, true, false, 1, 0xba, 7, direct(RAX), 1)
+    byte(mut x, 63)
+    let done = skip_always(mut x)
+    land(mut x, over)
+    byte(mut x, 0xeb)
+    let back = int.wrapping_sub(bad, position(x) + 1)
+    byte(mut x, int.truncate(back))
+    land(mut x, fine)
+    land(mut x, done)
+    keep_int(mut x, c, i.d, RAX)
+}
+
+fn to_int_saturating(mut x: X86, c: Code, i: Ins, f: bool, wide: bool, signed: bool) {
+    let r = vec_in(mut x, c, i.a, X15)
+    if !wide {
+        // As a double, so that both limits are exact.
+        if f {
+            sse(mut x, PF3, 0x5a, X14, direct(r))
+        } else {
+            move_vec(mut x, X14, r)
+        }
+        move_vec(mut x, X13, X14)
+        sse_imm(mut x, PF2, 1, 0xc2, X13, direct(X13), 7)
+        sse(mut x, PLAIN, 0x54, X14, direct(X13))
+        let (hi, lo) = if signed {
+            (0x41dfffffffc00000u64, 0xc1e0000000000000u64)
+        } else {
+            (0x41efffffffe00000u64, 0u64)
+        }
+        let m = pooled(mut x, hi, 0)
+        sse(mut x, PF2, 0x5d, X14, m)
+        let m = pooled(mut x, lo, 0)
+        sse(mut x, PF2, 0x5f, X14, m)
+        cut_to_int(mut x, false, RAX, direct(X14))
+        int1(mut x, false, 0x8b, RAX, direct(RAX))
+        return keep_int(mut x, c, i.d, RAX)
+    }
+    sse(mut x, PLAIN, 0x57, X13, direct(X13))
+    if signed {
+        cut_to_int(mut x, f, RAX, direct(r))
+        alu_imm(mut x, true, 7, direct(RAX), 1)
+        let done = skip(mut x, NO)
+        sse(mut x, packed_prefix(f), 0x2e, r, direct(X13))
+        let nan = skip(mut x, P)
+        let below = skip(mut x, B)
+        load_imm(mut x, RAX, 0x7fffffffffffffff)
+        let over = skip_always(mut x)
+        land(mut x, nan)
+        load_imm(mut x, RAX, 0)
+        land(mut x, over)
+        land(mut x, below)
+        land(mut x, done)
+        return keep_int(mut x, c, i.d, RAX)
+    }
+    load_imm(mut x, RAX, 0)
+    sse(mut x, packed_prefix(f), 0x2e, r, direct(X13))
+    // NaN sets CF too.
+    let none = skip(mut x, BE)
+    let m = two63(mut x, f)
+    sse(mut x, packed_prefix(f), 0x2e, r, m)
+    let big = skip(mut x, AE)
+    cut_to_int(mut x, f, RAX, direct(r))
+    let done = skip_always(mut x)
+    land(mut x, big)
+    move_vec(mut x, X14, r)
+    let m = two63(mut x, f)
+    sse(mut x, scalar_prefix(f), 0x5c, X14, m)
+    cut_to_int(mut x, f, RAX, direct(X14))
+    encode(mut x, PLAIN, true, false, 1, 0xba, 7, direct(RAX), 1)
+    byte(mut x, 63)
+    // The conversion answers its least integer when it overflows, now zero.
+    int1(mut x, true, 0x85, RAX, direct(RAX))
+    let fine = skip(mut x, S)
+    load_imm(mut x, RAX, 0xffffffffffffffff)
+    land(mut x, fine)
+    land(mut x, done)
+    land(mut x, none)
+    keep_int(mut x, c, i.d, RAX)
+}
+
+fn reinterpret(mut x: X86, c: Code, i: Ins, wide: bool, vector: bool) {
+    if vector {
+        let r = int_in(mut x, c, i.a, RAX)
+        let to = vec_out(x, i.d)
+        encode(mut x, P66, wide, false, 1, 0x6e, to, direct(r), 0)
+        return finish_vec(mut x, c, i, to)
+    }
+    let r = vec_in(mut x, c, i.a, X15)
+    let to = int_out(x, i.d)
+    encode(mut x, P66, wide, false, 1, 0x7e, r, direct(to), 0)
+    keep_int(mut x, c, i.d, to)
+}
+
+fn float(mut x: X86, c: Code, i: Ins) -> bool {
+    if i.op >= 139 && i.op <= 166 {
+        let f = single(i.op)
+        let n = if f {
+            i.op - 139
+        } else {
+            i.op - 153
+        }
+        let p = scalar_prefix(f)
+        match n {
+            0 => sign_bits(mut x, c, i, f, true),
+            1 => sign_bits(mut x, c, i, f, false),
+            2 => round(mut x, c, i, f, 10),
+            3 => round(mut x, c, i, f, 9),
+            4 => round(mut x, c, i, f, 11),
+            5 => round(mut x, c, i, f, 8),
+            6 => converting(mut x, c, i, p, 0x51),
+            7 => arithmetic(mut x, c, i, p, 0x58, true),
+            8 => arithmetic(mut x, c, i, p, 0x5c, false),
+            9 => arithmetic(mut x, c, i, p, 0x59, true),
+            10 => arithmetic(mut x, c, i, p, 0x5e, false),
+            11 => extreme(mut x, c, i, f, false),
+            12 => extreme(mut x, c, i, f, true),
+            _ => copy_sign(mut x, c, i, f),
+        }
+        return true
+    }
+    if i.op >= 168 && i.op <= 171 {
+        to_int(mut x, c, i, i.op < 170, false, i.op % 2 == 0)
+        return true
+    }
+    if i.op >= 174 && i.op <= 177 {
+        to_int(mut x, c, i, i.op < 176, true, i.op % 2 == 0)
+        return true
+    }
+    if i.op >= 256 && i.op <= 263 {
+        to_int_saturating(mut x, c, i, (i.op - 256) % 4 < 2, i.op >= 260, i.op % 2 == 0)
+        return true
+    }
+    match i.op {
+        178 | 179 | 180 | 181 => from_int(mut x, c, i, true, i.op >= 180, i.op % 2 == 0),
+        183 | 184 | 185 | 186 => from_int(mut x, c, i, false, i.op >= 185, i.op % 2 != 0),
+        182 => converting(mut x, c, i, PF2, 0x5a),
+        187 => converting(mut x, c, i, PF3, 0x5a),
+        188 => reinterpret(mut x, c, i, false, false),
+        189 => reinterpret(mut x, c, i, true, false),
+        190 => reinterpret(mut x, c, i, false, true),
+        191 => reinterpret(mut x, c, i, true, true),
+        _ => return false,
+    }
+    true
+}

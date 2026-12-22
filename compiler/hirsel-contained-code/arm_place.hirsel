@@ -1,0 +1,186 @@
+// Values as operands. x16, x17, x30 and vectors 29 to 31 are free inside every
+// instruction, and 32-bit values always have a zero upper half.
+fn arm_register(x: Arm, v: u32) -> Option[u8] noalloc {
+    let r = x.at[int.widen(v)]
+    if r == 0 {
+        return None
+    }
+    Some((r - 1) % VECTORS)
+}
+
+fn arm_home(x: Arm, c: Code, v: u32) -> Place noalloc {
+    at_base(ARM_SP, x.homes + 8 * int.widen(c.homes[int.widen(v)]))
+}
+
+fn arm_load(ty: u8) -> u32 noalloc {
+    match ty {
+        127 => LOAD32,
+        126 => LOAD64,
+        125 => LOADS,
+        124 => LOADD,
+        _ => LOADQ,
+    }
+}
+
+// Integers fill their slot, so that a clear upper half stays clear.
+fn arm_store(ty: u8) -> u32 noalloc {
+    match ty {
+        127 | 126 => STORE64,
+        125 => STORES,
+        124 => STORED,
+        _ => STOREQ,
+    }
+}
+
+fn arm_put(mut x: Arm, c: Code, to: u8, v: u32) {
+    if let Some(n) = constant_of(c, v) {
+        return arm_imm(mut x, to, n)
+    }
+    if let Some(r) = arm_register(x, v) {
+        if r != to {
+            arm_move(mut x, wide_type(type_in(c, v)), to, r)
+        }
+        return
+    }
+    let p = arm_home(x, c, v)
+    arm_access(mut x, arm_load(type_in(c, v)), to, p)
+}
+
+// The register of `v`, or `scratch` with its value.
+fn arm_in(mut x: Arm, c: Code, v: u32, scratch: u8) -> u8 {
+    if !is_constant(c, v) {
+        if let Some(r) = arm_register(x, v) {
+            return r
+        }
+    }
+    arm_put(mut x, c, scratch, v)
+    scratch
+}
+
+// As `arm_in`, for operands where register 31 means zero.
+fn arm_any(mut x: Arm, c: Code, v: u32, scratch: u8) -> u8 {
+    if constant_of(c, v) == Some(0) {
+        return ZR
+    }
+    arm_in(mut x, c, v, scratch)
+}
+
+fn arm_out(x: Arm, d: u32) -> u8 noalloc {
+    option.unwrap_or(arm_register(x, d), T0)
+}
+
+// Ends an instruction that left `d` in `from`.
+fn arm_keep(mut x: Arm, c: Code, d: u32, from: u8) {
+    match arm_register(x, d) {
+        Some(r) => if r != from {
+            arm_move(mut x, wide_type(type_in(c, d)), r, from)
+        },
+        None => {
+            let p = arm_home(x, c, d)
+            arm_access(mut x, STORE64, from, p)
+        },
+    }
+}
+
+fn arm_put_vec(mut x: Arm, c: Code, to: u8, v: u32) {
+    let ty = type_in(c, v)
+    if is_constant(c, v) {
+        let (lo, hi) = words_of(c, v)
+        if ty == V128 {
+            return arm_vector(mut x, to, lo, hi)
+        }
+        return arm_scalar(mut x, to, ty == F32, lo)
+    }
+    if let Some(r) = arm_register(x, v) {
+        return arm_move_vec(mut x, to, r)
+    }
+    let p = arm_home(x, c, v)
+    arm_access(mut x, arm_load(ty), to, p)
+}
+
+fn arm_vec(mut x: Arm, c: Code, v: u32, scratch: u8) -> u8 {
+    if !is_constant(c, v) {
+        if let Some(r) = arm_register(x, v) {
+            return r
+        }
+    }
+    arm_put_vec(mut x, c, scratch, v)
+    scratch
+}
+
+fn arm_vec_out(x: Arm, d: u32) -> u8 noalloc {
+    option.unwrap_or(arm_register(x, d), V31)
+}
+
+fn arm_keep_vec(mut x: Arm, c: Code, d: u32, from: u8) {
+    if let Some(r) = arm_register(x, d) {
+        return arm_move_vec(mut x, r, from)
+    }
+    let p = arm_home(x, c, d)
+    arm_access(mut x, arm_store(type_in(c, d)), from, p)
+}
+
+fn arm_move_value(mut x: Arm, c: Code, d: u32, a: u32) {
+    if d == a {
+        return
+    }
+    if floats(type_in(c, d)) {
+        if let Some(r) = arm_register(x, d) {
+            return arm_put_vec(mut x, c, r, a)
+        }
+        let r = arm_vec(mut x, c, a, V31)
+        return arm_keep_vec(mut x, c, d, r)
+    }
+    if let Some(r) = arm_register(x, d) {
+        return arm_put(mut x, c, r, a)
+    }
+    let r = arm_any(mut x, c, a, T0)
+    arm_keep(mut x, c, d, r)
+}
+
+// The place of an access at `v + offset`, checked if the guard can't be. Holds
+// nothing in x17.
+fn arm_guest(mut x: Arm, c: Code, v: u32, offset: u64, size: u64) -> Place {
+    if let Some(n) = constant_of(c, v) {
+        if n + offset + size <= 0x2000000 {
+            return at_base(ARM_MEMORY, n + offset)
+        }
+    }
+    let a = arm_in(mut x, c, v, T0)
+    if offset == 0 {
+        return Place(base: ARM_MEMORY, index: a, off: 0)
+    }
+    if offset + size <= 0x2000000 {
+        rrr(mut x, 0x8b204000, T0, ARM_MEMORY, a)
+        return at_base(T0, offset)
+    }
+    arm_imm(mut x, T1, offset)
+    rrr(mut x, sized(ADD, true), T0, T1, a)
+    arm_access(mut x, LOAD64, T1, at_base(ARM_VM, VM_SIZE))
+    imm12(mut x, sized(SUB_IMM | FLAGS, true), T1, T1, size)
+    arm_trap_if(mut x, LO, 1)
+    rrr(mut x, sized(SUBS, true), ZR, T0, T1)
+    arm_trap_if(mut x, HI, 1)
+    arm_bound(mut x, true, T0, LS)
+    rrr(mut x, sized(ADD, true), T0, ARM_MEMORY, T0)
+    at_base(T0, 0)
+}
+
+// Clears `r` unless `cc` holds, even while the comparison is speculative.
+fn arm_bound(mut x: Arm, wide: bool, r: u8, cc: u8) {
+    rrr(mut x, sized(0x1a800000, wide) | (w(cc) << 12), r, r, ZR)
+    put(mut x, CSDB)
+}
+
+// The place as an address in one register, x16 unless it is one already.
+fn arm_point(mut x: Arm, p: Place) -> u8 {
+    if p.index != ZR {
+        rrr(mut x, 0x8b204000, T0, p.base, p.index)
+        return T0
+    }
+    if p.off == 0 {
+        return p.base
+    }
+    arm_add(mut x, true, T0, p.base, p.off)
+    T0
+}

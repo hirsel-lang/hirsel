@@ -1,0 +1,760 @@
+// A whole function on AArch64: its frame, its control flow and its calls.
+//
+// Inside a module arguments go to x0 to x7 and v0 to v7, then to the stack, and
+// a result comes back in x0 or v0. The fuel counter travels in the guest
+// context. Unlike in C, no vector register outlives a call.
+fn arm_machine() -> Machine {
+    let mut ints: Bytes = list.new()
+    for r in 0u8 ..= 15 {
+        list.push(mut ints, r)
+    }
+    for r in 19u8 ..= 23 {
+        list.push(mut ints, r)
+    }
+    let mut vecs: Bytes = list.new()
+    for r in 0u8 ..= 28 {
+        list.push(mut vecs, VECTORS + r)
+    }
+    Machine(
+        ints: take ints,
+        vecs: take vecs,
+        saved: 31 << 19,
+        int_args: [0, 1, 2, 3, 4, 5, 6, 7],
+        vec_args: [32, 33, 34, 35, 36, 37, 38, 39],
+        divides: 0,
+        tied: false,
+    )
+}
+
+fn arm_new() -> Arm {
+    Arm(
+        text: list.new(),
+        calls: list.new(),
+        stops: list.new(),
+        at: list.new(),
+        homes: 0,
+        labels: list.new(),
+        jumps: list.new(),
+        traps: list.new(),
+        constants: list.new(),
+        signed: 0,
+        late: list.new(),
+        far: false,
+        short: false,
+        lost: false,
+    )
+}
+
+fn arm_step(mut x: Arm, c: Code, s: Step) {
+    let ty = s.to.ty
+    let place = at_base(ARM_SP, s.to.at)
+    let from = at_base(ARM_SP, s.from.at)
+    if floats(ty) {
+        let mut r = s.from.reg % VECTORS
+        let to = if s.to.kind == IN_REGISTER {
+            s.to.reg % VECTORS
+        } else {
+            V31
+        }
+        if s.from.kind == AS_CONSTANT {
+            arm_put_vec(mut x, c, to, narrow(s.from.at))
+            r = to
+        } else if s.from.kind == IN_FRAME {
+            arm_access(mut x, arm_load(ty), to, from)
+            r = to
+        }
+        if s.to.kind == IN_REGISTER {
+            arm_move_vec(mut x, to, r)
+        } else {
+            arm_access(mut x, arm_store(ty), r, place)
+        }
+        return
+    }
+    let mut r = s.from.reg
+    let to = if s.to.kind == IN_REGISTER {
+        s.to.reg
+    } else {
+        T0
+    }
+    if s.from.kind == AS_CONSTANT {
+        let n = option.unwrap(constant_of(c, narrow(s.from.at)))
+        if n == 0 && s.to.kind != IN_REGISTER {
+            r = ZR
+        } else {
+            arm_imm(mut x, to, n)
+            r = to
+        }
+    } else if s.from.kind == IN_FRAME {
+        arm_access(mut x, arm_load(ty), to, from)
+        r = to
+    }
+    if s.to.kind == IN_REGISTER {
+        if r != to {
+            arm_move(mut x, wide_type(ty), to, r)
+        }
+    } else {
+        arm_access(mut x, STORE64, r, place)
+    }
+}
+
+fn arm_steps(mut x: Arm, c: Code, steps: List[Step]) {
+    for s in ordered(steps, T0, VECTORS + V31) {
+        arm_step(mut x, c, s)
+    }
+}
+
+fn arm_save(mut x: Arm, r: u8, at: u64) {
+    arm_access(mut x, STORE64, r, at_base(ARM_SP, at))
+}
+
+fn arm_restore(mut x: Arm, r: u8, at: u64) {
+    arm_access(mut x, LOAD64, r, at_base(ARM_SP, at))
+}
+
+fn arm_begin(mut x: Arm, g: Context, c: Code, m: Machine, used: u64) -> Result[Frame, String] {
+    let mut f = Frame(size: 0, saves: list.new(), saved: 0)
+    for r in m.ints {
+        if m.saved & used & (1 << int.widen(r)) != 0 {
+            list.push(mut f.saves, r)
+        }
+    }
+    x.homes = outgoing(g, c, m)
+    f.saved = x.homes + 8 * (c.slots + 1)
+    f.size = (f.saved + 8 * list.len(f.saves) + 8 + 15) / 16 * 16
+    if f.size > c.charge {
+        return Error("a frame of \(f.size) bytes, charged as \(c.charge)")
+    }
+    x.labels = list.filled(list.len(c.blocks), 0u64)
+    list.clear(mut x.jumps)
+    list.clear(mut x.traps)
+    list.clear(mut x.constants)
+    list.clear(mut x.late)
+    // The return address goes last, at the top, where it frees its register
+    // for the offsets of the others.
+    arm_move(mut x, true, T1, LR)
+    let left = at_base(ARM_VM, VM_STACK)
+    arm_access(mut x, LOAD64, T0, left)
+    arm_compare_charge(mut x, c.charge)
+    arm_access(mut x, STORE64, T0, left)
+    arm_trap_if(mut x, LO, 8)
+    arm_add(mut x, true, ARM_SP, ARM_SP, int.wrapping_neg(f.size))
+    arm_save(mut x, T1, f.size - 8)
+    for k in 0u64 .. list.len(f.saves) {
+        arm_save(mut x, f.saves[k], f.saved + 8 * k)
+    }
+    Ok(take f)
+}
+
+// Takes the charge from x16 and compares.
+fn arm_compare_charge(mut x: Arm, charge: u64) {
+    if charge < 4096 {
+        return imm12(mut x, sized(SUB_IMM | FLAGS, true), T0, T0, charge)
+    }
+    arm_imm(mut x, LR, charge)
+    rrr(mut x, sized(SUBS, true), T0, T0, LR)
+}
+
+const FUEL_PLACE: Place = Place(base: 28, index: 31, off: 16)
+
+fn arm_load_fuel(mut x: Arm, c: Code) {
+    let r = arm_out(x, c.fuel)
+    arm_access(mut x, LOAD64, r, FUEL_PLACE)
+    arm_keep(mut x, c, c.fuel, r)
+}
+
+fn arm_store_fuel(mut x: Arm, c: Code) {
+    let r = arm_in(mut x, c, c.fuel, LR)
+    arm_access(mut x, STORE64, r, FUEL_PLACE)
+}
+
+fn arm_enter(mut x: Arm, c: Code, m: Machine, i: Ins, f: Frame) {
+    let mut types: Bytes = list.new()
+    for k in i.y .. i.y + int.widen(i.e) {
+        list.push(mut types, c.tys[int.widen(c.lists[k])])
+    }
+    let (from, _) = argument_spots(types, m.int_args, m.vec_args)
+    let mut steps: List[Step] = list.new()
+    for k in 0u64 .. list.len(from) {
+        let mut s = from[k]
+        s.at += f.size
+        list.push(mut steps, Step(to: spot(x.at, x.homes, c, c.lists[i.y + k]), from: s))
+    }
+    arm_steps(mut x, c, steps)
+    arm_load_fuel(mut x, c)
+}
+
+fn arm_leave(mut x: Arm, c: Code, i: Ins, f: Frame) {
+    arm_store_fuel(mut x, c)
+    if c.result != 0 {
+        if floats(c.result) {
+            arm_put_vec(mut x, c, 0, i.a)
+        } else {
+            arm_put(mut x, c, 0, i.a)
+        }
+    }
+    for k in 0u64 .. list.len(f.saves) {
+        arm_restore(mut x, f.saves[k], f.saved + 8 * k)
+    }
+    let left = at_base(ARM_VM, VM_STACK)
+    arm_access(mut x, LOAD64, T0, left)
+    arm_add(mut x, true, T0, T0, c.charge)
+    arm_access(mut x, STORE64, T0, left)
+    arm_restore(mut x, LR, f.size - 8)
+    if f.size < 0x1000000 {
+        arm_add(mut x, true, ARM_SP, ARM_SP, f.size)
+    } else {
+        arm_imm(mut x, T0, f.size)
+        rrr(mut x, 0x8b206000, ARM_SP, ARM_SP, T0)
+    }
+    put(mut x, 0xd65f03c0)
+}
+
+fn arm_jump_block(mut x: Arm, word: u32, to: u64) {
+    let at = arm_jump(mut x, word)
+    list.push(mut x.jumps, Site(at: at, to: to, tail: 0))
+}
+
+fn arm_branch(mut x: Arm, c: Code, i: Ins, next: u64) {
+    let yes = block_at(c, i.x)
+    let no = block_at(c, i.y)
+    // The branch if the condition holds, and the bit that turns it round.
+    let (word, flip) = if let Some((v, zero)) = arm_zero(c, i.k, i.a, i.b) {
+        let r = arm_in(mut x, c, v, T0)
+        let base = if zero {
+            JUMP_ZERO
+        } else {
+            JUMP_NONZERO
+        }
+        (sized(base, wide_type(type_in(c, v))) | w(r), 0x01000000u32)
+    } else {
+        let cc = arm_compare(mut x, c, i.k, i.a, i.b)
+        (JUMP_IF | w(cc), 1u32)
+    }
+    if yes == next {
+        return arm_jump_block(mut x, word ^ flip, no)
+    }
+    arm_jump_block(mut x, word, yes)
+    if no != next {
+        arm_jump_block(mut x, JUMP_ALWAYS, no)
+    }
+}
+
+fn arm_switch(mut x: Arm, c: Code, i: Ins, next: u64) {
+    let n: u64 = int.widen(i.e)
+    if n == 1 {
+        let to = block_at(c, c.targets[i.y])
+        if to != next {
+            arm_jump_block(mut x, JUMP_ALWAYS, to)
+        }
+        return
+    }
+    let r = arm_in(mut x, c, i.a, T0)
+    arm_imm(mut x, T1, n - 1)
+    rrr(mut x, SUBS, ZR, r, T1)
+    // The limit bounds the index even while the comparison is speculative.
+    rrr(mut x, 0x1a800000 | (w(LO) << 12), T0, r, T1)
+    put(mut x, CSDB)
+    // Each row is a jump. adr x17, rows; add x17, x17, x16, lsl 2; br x17
+    put(mut x, 0x10000000 | (3 << 5) | w(T1))
+    rrr(mut x, sized(ADD, true) | (2 << 10), T1, T1, T0)
+    rr(mut x, 0xd61f0000, 0, T1)
+    for k in 0u64 .. n {
+        arm_jump_block(mut x, JUMP_ALWAYS, block_at(c, c.targets[i.y + k]))
+    }
+}
+
+fn arm_check_fuel(mut x: Arm, c: Code) {
+    if here(x) != x.signed {
+        let r = arm_in(mut x, c, c.fuel, T0)
+        arm_compare_imm(mut x, true, r, 0)
+    }
+    let at = arm_jump(mut x, JUMP_IF | w(PL))
+    let back = here(x)
+    list.push(mut x.late, Late(at: at, back: back, fuel: c.fuel))
+}
+
+fn arm_stop(mut x: Arm, word: u32, to: u64) {
+    let at = here(x)
+    list.push(mut x.stops, Site(at: at, to: to, tail: 0))
+    put(mut x, word)
+}
+
+const LINK: u32 = 0x94000000
+
+// What lies out of the way of the usual path: checkpoint calls, the way to each
+// trap, and constants.
+fn arm_end(mut x: Arm, c: Code) {
+    for k in 0u64 .. list.len(x.late) {
+        let l = x.late[k]
+        arm_land(mut x, l.at)
+        arm_put(mut x, c, T0, l.fuel)
+        arm_stop(mut x, LINK, STOP_CHECKPOINT)
+        arm_keep(mut x, c, l.fuel, T0)
+        let at = here(x)
+        put(mut x, JUMP_ALWAYS)
+        arm_patch(mut x, at, l.back)
+    }
+    for tag in 0u64 .. STOP_CHECKPOINT {
+        let mut any = false
+        for k in 0u64 .. list.len(x.traps) {
+            let s = x.traps[k]
+            if s.to == tag {
+                any = true
+                arm_land(mut x, s.at)
+            }
+        }
+        if any {
+            arm_stop(mut x, JUMP_ALWAYS, tag)
+        }
+    }
+    if list.is_empty(x.constants) {
+        return
+    }
+    arm_pad(mut x)
+    let mut placed: Map[(u64, u64), u64] = map.new()
+    for k in 0u64 .. list.len(x.constants) {
+        let (at, lo, hi) = x.constants[k]
+        let to = match option.copied(map.get(placed, (lo, hi))) {
+            Some(to) => to,
+            None => {
+                let to = here(x)
+                map.insert(mut placed, (lo, hi), to)
+                list.put_word_le(mut x.text, lo)
+                list.put_word_le(mut x.text, hi)
+                to
+            },
+        }
+        arm_patch(mut x, at, to)
+    }
+}
+
+// Up to a multiple of 16 bytes, with instructions that stop.
+fn arm_pad(mut x: Arm) {
+    while here(x) % 16 != 0 {
+        put(mut x, 0xd4200000)
+    }
+}
+
+fn arm_add_fuel(mut x: Arm, c: Code, i: Ins) {
+    let home = option.is_none(arm_register(x, i.d))
+    let mut from = arm_in(mut x, c, i.d, T0)
+    let to = arm_out(x, i.d)
+    if i.b != 0 {
+        let by = arm_any(mut x, c, i.b, T1)
+        rrr(mut x, sized(ADDS, true), to, from, by)
+        from = to
+    }
+    if i.x != 0 || i.b == 0 {
+        if i.x < 4096 {
+            imm12(mut x, sized(ADD_IMM | FLAGS, true), to, from, i.x)
+        } else {
+            arm_imm(mut x, T1, i.x)
+            rrr(mut x, sized(ADDS, true), to, from, T1)
+        }
+    }
+    if home {
+        arm_keep(mut x, c, i.d, to)
+    }
+    x.signed = here(x)
+}
+
+fn arm_result(mut x: Arm, c: Code, d: u32) {
+    if d == 0 {
+        return
+    }
+    if floats(type_in(c, d)) {
+        arm_keep_vec(mut x, c, d, 0)
+    } else {
+        arm_keep(mut x, c, d, 0)
+    }
+}
+
+fn arm_arguments(mut x: Arm, g: Context, c: Code, m: Machine, i: Ins, signature: u64) {
+    let (to, _) = argument_spots(g.signatures[signature].params, m.int_args, m.vec_args)
+    let mut steps: List[Step] = list.new()
+    for k in 0u64 .. list.len(to) {
+        list.push(mut steps, Step(to: to[k], from: spot(x.at, x.homes, c, c.lists[i.y + k])))
+    }
+    arm_steps(mut x, c, steps)
+}
+
+fn arm_call(mut x: Arm, function: u64) {
+    let at = here(x)
+    list.push(mut x.calls, Site(at: at, to: function, tail: 0))
+    put(mut x, LINK)
+}
+
+fn arm_call_function(mut x: Arm, g: Context, c: Code, m: Machine, i: Ins) {
+    arm_store_fuel(mut x, c)
+    arm_arguments(mut x, g, c, m, i, g.functions[i.x])
+    arm_call(mut x, i.x)
+    arm_result(mut x, c, i.d)
+    arm_load_fuel(mut x, c)
+}
+
+// Leaves the address of the row of table `t` at index `v` in x16.
+fn arm_table_row(mut x: Arm, g: Context, c: Code, v: u32, t: u64) {
+    let at = table_at(g, t)
+    arm_put(mut x, c, T0, v)
+    arm_access(mut x, LOAD64, T1, at_base(ARM_VM, at + 8))
+    rrr(mut x, sized(SUBS, true), ZR, T0, T1)
+    arm_trap_if(mut x, HS, 2)
+    arm_bound(mut x, true, T0, LO)
+    arm_access(mut x, LOAD64, T1, at_base(ARM_VM, at))
+    rrr(mut x, sized(ADD, true) | (3 << 10), T0, T1, T0)
+}
+
+fn arm_call_row(mut x: Arm, g: Context, c: Code, m: Machine, i: Ins) {
+    arm_store_fuel(mut x, c)
+    arm_table_row(mut x, g, c, i.a, int.widen(i.c))
+    arm_access(mut x, LOAD64, T0, at_base(T0, 0))
+    arm_trap(mut x, sized(JUMP_ZERO, true) | w(T0), 3)
+    // The code and the type of the row.
+    arm_access(mut x, LOAD64, T1, at_base(T0, 0))
+    arm_access(mut x, LOAD64, T0, at_base(T0, 8))
+    arm_compare_imm(mut x, true, T0, g.kinds[i.x])
+    arm_trap_if(mut x, NOT_EQ, 4)
+    arm_arguments(mut x, g, c, m, i, i.x)
+    rr(mut x, 0xd63f0000, 0, T1)
+    arm_result(mut x, c, i.d)
+    arm_load_fuel(mut x, c)
+}
+
+// A growth publishes the counter only when the host has bytes to admit.
+fn arm_publish_growth(mut x: Arm, g: Context, c: Code, i: Ins) {
+    let units = c.lists[i.y + int.widen(i.e) - 1]
+    let table = constant_of(c, c.lists[i.y])
+    let most = if i.x == 80 {
+        g.pages
+    } else {
+        g.tables[option.unwrap(table)]
+    }
+    arm_put(mut x, c, T0, units)
+    let none = here(x)
+    put(mut x, JUMP_ZERO | w(T0))
+    if i.x == 80 {
+        arm_access(mut x, LOAD64, T1, at_base(ARM_VM, VM_SIZE))
+        rrr(mut x, sized(ADD, true) | 0x00400000 | (16 << 10), T0, T0, T1)
+    } else {
+        arm_access(mut x, LOAD64, T1, at_base(ARM_VM, table_at(g, option.unwrap(table)) + 8))
+        rrr(mut x, sized(ADD, true), T0, T0, T1)
+    }
+    arm_compare_imm(mut x, true, T0, most)
+    let over = arm_skip(mut x, HI)
+    arm_store_fuel(mut x, c)
+    arm_land(mut x, over)
+    arm_land(mut x, none)
+}
+
+fn arm_call_helper(mut x: Arm, g: Context, c: Code, i: Ins) {
+    if i.x == 80 || i.x == 88 {
+        arm_publish_growth(mut x, g, c, i)
+    }
+    // Helpers leave the counter alone, so it waits in its home.
+    let kept = arm_home(x, c, c.fuel)
+    if let Some(r) = arm_register(x, c.fuel) {
+        arm_access(mut x, STORE64, r, kept)
+    }
+    let mut steps: List[Step] = list.new()
+    for k in 0u64 .. int.widen(i.e) {
+        let v = c.lists[i.y + k]
+        list.push(
+            mut steps,
+            Step(
+                to: spot_register(type_in(c, v), int.narrow(k + 1)),
+                from: spot(x.at, x.homes, c, v),
+            ),
+        )
+    }
+    arm_steps(mut x, c, steps)
+    arm_helper(mut x, i.x)
+    if i.d != 0 {
+        arm_move(mut x, false, 0, 0)
+        arm_result(mut x, c, i.d)
+    }
+    if let Some(r) = arm_register(x, c.fuel) {
+        arm_access(mut x, LOAD64, r, kept)
+    }
+}
+
+// Calls the helper at byte `at` of the guest context, which it passes first.
+fn arm_helper(mut x: Arm, at: u64) {
+    arm_move(mut x, true, 0, ARM_VM)
+    arm_access(mut x, LOAD64, T0, at_base(ARM_VM, at))
+    rr(mut x, 0xd63f0000, 0, T0)
+}
+
+fn arm_state(mut x: Arm, g: Context, c: Code, i: Ins) -> bool {
+    let global = at_base(ARM_VM, VM_GLOBALS + 8 * i.x)
+    match i.op {
+        35 => {
+            let ty = type_in(c, i.d)
+            if floats(ty) {
+                let to = arm_vec_out(x, i.d)
+                arm_access(mut x, arm_load(ty), to, global)
+                arm_keep_vec(mut x, c, i.d, to)
+            } else {
+                let to = arm_out(x, i.d)
+                arm_access(mut x, arm_load(ty), to, global)
+                arm_keep(mut x, c, i.d, to)
+            }
+        },
+        36 => {
+            let ty = type_in(c, i.b)
+            let r = if floats(ty) {
+                arm_vec(mut x, c, i.b, V31)
+            } else {
+                arm_any(mut x, c, i.b, T0)
+            }
+            arm_access(mut x, arm_store(ty), r, global)
+        },
+        37 => {
+            arm_table_row(mut x, g, c, i.a, i.x)
+            let to = arm_out(x, i.d)
+            arm_access(mut x, LOAD64, to, at_base(T0, 0))
+            arm_keep(mut x, c, i.d, to)
+        },
+        38 => {
+            arm_table_row(mut x, g, c, i.a, i.x)
+            let r = arm_any(mut x, c, i.b, T1)
+            arm_access(mut x, STORE64, r, at_base(T0, 0))
+        },
+        63 => {
+            let to = arm_out(x, i.d)
+            arm_access(mut x, LOAD64, to, at_base(ARM_VM, VM_SIZE))
+            bit_move(mut x, UNSIGNED_BITS, true, to, to, 16, 63)
+            arm_keep(mut x, c, i.d, to)
+        },
+        272 => {
+            let to = arm_out(x, i.d)
+            arm_access(mut x, LOAD32, to, at_base(ARM_VM, table_at(g, i.x) + 8))
+            arm_keep(mut x, c, i.d, to)
+        },
+        _ => return false,
+    }
+    true
+}
+
+fn arm_instruction(mut x: Arm, g: Context, c: Code, m: Machine, i: Ins, f: Frame, b: u64) -> bool {
+    match i.op {
+        2000 => {},
+        2001 => arm_move_value(mut x, c, i.d, i.a),
+        2002 => {
+            let to = arm_vec_out(x, i.d)
+            arm_put_vec(mut x, c, to, i.a)
+            arm_canonical(mut x, to, i.m, type_in(c, i.d) != V128)
+            arm_keep_vec(mut x, c, i.d, to)
+        },
+        2003 => arm_enter(mut x, c, m, i, f),
+        2004 => arm_add_fuel(mut x, c, i),
+        2005 => arm_check_fuel(mut x, c),
+        2006 => arm_address(mut x, c, i),
+        2010 => {
+            let to = block_at(c, i.x)
+            if to != b + 1 {
+                arm_jump_block(mut x, JUMP_ALWAYS, to)
+            }
+        },
+        2011 => arm_branch(mut x, c, i, b + 1),
+        2012 => arm_switch(mut x, c, i, b + 1),
+        2013 => arm_leave(mut x, c, i, f),
+        2014 => {
+            arm_store_fuel(mut x, c)
+            arm_stop(mut x, JUMP_ALWAYS, i.x)
+        },
+        2015 => arm_call_function(mut x, g, c, m, i),
+        2016 => arm_call_row(mut x, g, c, m, i),
+        2017 => arm_call_helper(mut x, g, c, i),
+        2018 => arm_choose(mut x, c, i),
+        40 | 41 | 42 | 43 | 44 | 45 | 46 | 47 | 48 | 49 | 50 | 51 | 52 | 53 => {
+            arm_load_from(mut x, c, i)
+        },
+        54 | 55 | 56 | 57 | 58 | 59 | 60 | 61 | 62 => arm_store_to(mut x, c, i),
+        _ => {
+            return if i.op >= 512 && i.op < 1023 {
+                arm_vector_operator(mut x, c, i)
+            } else {
+                arm_state(mut x, g, c, i) || arm_integer(mut x, c, i) || arm_float(mut x, c, i)
+            }
+        },
+    }
+    true
+}
+
+fn arm_function(mut x: Arm, g: Context, c: Code, m: Machine, take p: Placed) -> Result[(), String] {
+    let Placed(at: take at, used: used) = take p
+    x.at = take at
+    let start = here(x)
+    let calls = list.len(x.calls)
+    let stops = list.len(x.stops)
+    // Only a very long body needs branches that cross all of it.
+    for far in [false, true] {
+        list.truncate(mut x.text, start)
+        list.truncate(mut x.calls, calls)
+        list.truncate(mut x.stops, stops)
+        x.far = far
+        x.short = false
+        let f = arm_begin(mut x, g, c, m, used)?
+        for b in 0u64 .. list.len(c.blocks) {
+            x.labels[b] = here(x)
+            x.signed = 0
+            for at in c.blocks[b].from .. c.blocks[b].to {
+                if !arm_instruction(mut x, g, c, m, c.code[at], f, b) {
+                    return Error("operator \(c.code[at].op)")
+                }
+            }
+        }
+        arm_end(mut x, c)
+        for k in 0u64 .. list.len(x.jumps) {
+            let s = x.jumps[k]
+            let to = x.labels[s.to]
+            arm_patch(mut x, s.at, to)
+        }
+        if !x.short {
+            break
+        }
+    }
+    Ok(())
+}
+
+// Stands for an imported function, and calls it with one word per argument.
+fn arm_import(mut x: Arm, g: Context, m: Machine, ordinal: u64) {
+    let sig = view g.signatures[g.functions[ordinal]]
+    let n = list.len(sig.params)
+    let size = (
+        8
+            * (
+                if n == 0 {
+                    1
+                } else {
+                    n
+                }
+            )
+            + 8
+            + 15
+    )
+        / 16
+        * 16
+    arm_move(mut x, true, T1, LR)
+    arm_add(mut x, true, ARM_SP, ARM_SP, int.wrapping_neg(size))
+    arm_save(mut x, T1, size - 8)
+    let (from, _) = argument_spots(sig.params, m.int_args, m.vec_args)
+    for k in 0u64 .. n {
+        let s = from[k]
+        let word = at_base(ARM_SP, 8 * k)
+        if s.kind == IN_FRAME {
+            arm_restore(mut x, T0, size + s.at)
+            arm_access(mut x, STORE64, T0, word)
+        } else if floats(s.ty) {
+            arm_access(mut x, STORED, s.reg % VECTORS, word)
+        } else {
+            arm_access(mut x, STORE64, s.reg, word)
+        }
+    }
+    arm_imm(mut x, 1, ordinal)
+    arm_add(mut x, true, 2, ARM_SP, 0)
+    arm_helper(mut x, VM_IMPORT)
+    if !list.is_empty(sig.results) {
+        arm_access(mut x, arm_load(sig.results[0]), 0, at_base(ARM_SP, 0))
+    }
+    arm_restore(mut x, LR, size - 8)
+    arm_add(mut x, true, ARM_SP, ARM_SP, size)
+    put(mut x, 0xd65f03c0)
+}
+
+// The C function `entry(vm, words)` for a guest function.
+fn arm_entry(mut x: Arm, g: Context, m: Machine, function: u64) {
+    let sig = view g.signatures[g.functions[function]]
+    let (to, area) = argument_spots(sig.params, m.int_args, m.vec_args)
+    // x19 holds `words`. The function keeps it like a C function does.
+    let saves: Bytes = [19, ARM_MEMORY, ARM_VM, LR]
+    let size = (area + 96 + 15) / 16 * 16
+    let from = size - 96
+    arm_add(mut x, true, ARM_SP, ARM_SP, int.wrapping_neg(size))
+    // Offsets past the reach of an access go through x30, so it is first.
+    arm_move(mut x, true, T1, LR)
+    arm_save(mut x, T1, from + 24)
+    for k in 0u64 .. 3 {
+        arm_save(mut x, saves[k], from + 8 * k)
+    }
+    for k in 0u8 .. 8 {
+        arm_access(mut x, STORED, 8 + k, at_base(ARM_SP, from + 32 + 8 * int.widen(k)))
+    }
+    arm_move(mut x, true, 19, 1)
+    arm_move(mut x, true, ARM_VM, 0)
+    arm_access(mut x, LOAD64, ARM_MEMORY, at_base(ARM_VM, 0))
+    for k in 0u64 .. list.len(to) {
+        let s = to[k]
+        let word = at_base(19, 8 * k)
+        if s.kind == IN_FRAME {
+            // Register 16 of either kind carries no argument.
+            arm_access(mut x, arm_load(s.ty), T0, word)
+            arm_access(mut x, arm_store(s.ty), T0, at_base(ARM_SP, s.at))
+        } else {
+            arm_access(mut x, arm_load(s.ty), s.reg % VECTORS, word)
+        }
+    }
+    arm_call(mut x, function)
+    if !list.is_empty(sig.results) {
+        arm_access(
+            mut x,
+            if floats(sig.results[0]) {
+                STORED
+            } else {
+                STORE64
+            },
+            0,
+            at_base(19, 0),
+        )
+    }
+    for k in 0u8 .. 8 {
+        arm_access(mut x, LOADD, 8 + k, at_base(ARM_SP, from + 32 + 8 * int.widen(k)))
+    }
+    for k in 0u64 .. 4 {
+        arm_restore(mut x, saves[k], from + 8 * k)
+    }
+    arm_add(mut x, true, ARM_SP, ARM_SP, size)
+    put(mut x, 0xd65f03c0)
+}
+
+// The shared ends of traps and checkpoints, by stub number.
+fn arm_stubs(mut x: Arm) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    let mut last: List[u64] = list.new()
+    for tag in 0u64 .. STOP_CHECKPOINT {
+        list.push(mut out, here(x))
+        arm_imm(mut x, 1, tag)
+        list.push(mut last, here(x))
+        put(mut x, JUMP_ALWAYS)
+    }
+    for at in last {
+        arm_land(mut x, at)
+    }
+    arm_helper(mut x, VM_TRAP)
+    put(mut x, 0xd4200000)
+    // The checkpoint takes and returns the counter in x16 and keeps the rest.
+    list.push(mut out, here(x))
+    let ints: u64 = 464
+    let size: u64 = 464 + 8 * 18
+    arm_add(mut x, true, ARM_SP, ARM_SP, int.wrapping_neg(size))
+    for k in 0u8 .. 16 {
+        arm_save(mut x, k, ints + 8 * int.widen(k))
+    }
+    arm_save(mut x, LR, ints + 128)
+    for k in 0u8 .. 29 {
+        arm_access(mut x, STOREQ, k, at_base(ARM_SP, 16 * int.widen(k)))
+    }
+    arm_access(mut x, STORE64, T0, FUEL_PLACE)
+    arm_helper(mut x, VM_CHECKPOINT)
+    arm_access(mut x, LOAD64, T0, FUEL_PLACE)
+    for k in 0u8 .. 29 {
+        arm_access(mut x, LOADQ, k, at_base(ARM_SP, 16 * int.widen(k)))
+    }
+    for k in 0u8 .. 16 {
+        arm_restore(mut x, k, ints + 8 * int.widen(k))
+    }
+    arm_restore(mut x, LR, ints + 128)
+    arm_add(mut x, true, ARM_SP, ARM_SP, size)
+    put(mut x, 0xd65f03c0)
+    take out
+}

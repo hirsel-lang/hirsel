@@ -1,0 +1,975 @@
+// Wasm operations to instructions on numbered values. The operand stack
+// disappears: an entry is the number of the value it holds, and reading a
+// local pushes the local's own number until the local changes.
+type Entry: plain {
+    v: u32,
+    slot: u64,
+}
+
+type Build {
+    out: Code,
+    stack: List[Entry],
+    // Per value, its state above. A local's is forgotten between blocks.
+    state: Bytes,
+    // Per operation, whether a branch reaches it, and the value it brings.
+    reached: List[bool],
+    merged: List[u32],
+    open: bool,
+    depth: u32,
+    loops: List[bool],
+    pending: u64,
+}
+
+type Signature {
+    params: Bytes,
+    results: Bytes,
+}
+
+pub type Context {
+    signatures: List[Signature],
+    // The signature of each function, imports first.
+    functions: List[u64],
+    imports: u64,
+    globals: Bytes,
+    // Per signature, the first one equal to it, which stands for its type.
+    kinds: List[u64],
+    // The most pages the memory may have, and the most rows each table may.
+    pages: u64,
+    tables: List[u64],
+}
+
+fn narrow(x: u64) -> u32 noalloc {
+    int.narrow(x)
+}
+
+fn fresh(mut b: Build, ty: u8, slot: u64, state: u8) -> u32 {
+    list.push(mut b.out.tys, ty)
+    list.push(mut b.out.homes, narrow(slot))
+    list.push(mut b.out.constant, 0)
+    list.push(mut b.state, state)
+    narrow(list.len(b.out.tys) - 1)
+}
+
+fn constant_value(mut b: Build, ty: u8, lo: u64, hi: u64) -> u32 {
+    let state = if any_nan(ty, lo, hi) {
+        PURE
+    } else {
+        FREE
+    }
+    let v = fresh(mut b, ty, 0, state)
+    list.push(mut b.out.words, (lo, hi))
+    b.out.constant[int.widen(v)] = narrow(list.len(b.out.words))
+    v
+}
+
+fn nan32(x: u64) -> bool noalloc {
+    (x & 0x7fffffff) > 0x7f800000
+}
+
+fn nan64(x: u64) -> bool noalloc {
+    (x & 0x7fffffffffffffff) > 0x7ff0000000000000
+}
+
+fn any_nan(ty: u8, lo: u64, hi: u64) -> bool noalloc {
+    if ty == F32 {
+        return nan32(lo)
+    }
+    if ty == F64 {
+        return nan64(lo)
+    }
+    ty == V128
+        && (nan32(lo) || nan32(lo >> 32) || nan32(hi) || nan32(hi >> 32) || nan64(lo) || nan64(hi))
+}
+
+fn emit(mut b: Build, i: Ins) {
+    list.push(mut b.out.code, i)
+}
+
+fn push(mut b: Build, v: u32, slot: u64) {
+    list.push(mut b.stack, Entry(v: v, slot: slot))
+}
+
+fn pop(mut b: Build) -> u32 {
+    let e = option.unwrap(list.pop(mut b.stack))
+    e.v
+}
+
+fn state_of(b: Build, v: u32) -> u8 noalloc {
+    b.state[int.widen(v)]
+}
+
+fn type_of(b: Build, v: u32) -> u8 noalloc {
+    b.out.tys[int.widen(v)]
+}
+
+// The last instruction, if it computes `v` and nothing else has read `v`.
+fn latest(b: Build, v: u32) -> Option[Ins] noalloc {
+    let n = list.len(b.out.code)
+    if v <= b.out.fuel || is_constant(b.out, v) {
+        return None
+    }
+    let blocks = list.len(b.out.blocks)
+    if n == b.out.blocks[blocks - 1].from {
+        return None
+    }
+    let i = b.out.code[n - 1]
+    if i.d == v {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+fn retract(mut b: Build) {
+    let _ = list.pop(mut b.out.code)
+}
+
+fn move_to(mut b: Build, to: u32, from: u32) {
+    let mut i = ins(MOVE)
+    i.d = to
+    i.a = from
+    i.m = state_of(b, from)
+    emit(mut b, i)
+}
+
+// Entries that name `local`, or any local when it is zero, get a value of
+// their own before the local can change.
+fn detach(mut b: Build, local: u32) -> bool {
+    let mut moved = false
+    for i in 0u64 .. list.len(b.stack) {
+        let e = b.stack[i]
+        if e.v == 0 || e.v > b.out.locals || (local != 0 && e.v != local) {
+            continue
+        }
+        let t = fresh(mut b, type_of(b, e.v), e.slot, state_of(b, e.v))
+        move_to(mut b, t, e.v)
+        b.stack[i].v = t
+        moved = true
+    }
+    moved
+}
+
+// `v` with only canonical NaNs or the bits the guest gave it.
+fn settle(mut b: Build, v: u32) -> u32 {
+    let state = state_of(b, v)
+    if !floats(type_of(b, v)) || state == PURE || state == FREE {
+        return v
+    }
+    let t = fresh(mut b, type_of(b, v), int.widen(b.out.homes[int.widen(v)]), PURE)
+    let mut i = ins(CANON)
+    i.d = t
+    i.a = v
+    i.m = state
+    emit(mut b, i)
+    t
+}
+
+// The state of a value that takes its lanes from both of these.
+fn joined(b: Build, x: u32, y: u32) -> Option[u8] noalloc {
+    let s = state_of(b, x)
+    let t = state_of(b, y)
+    if s == t && s != UNKNOWN {
+        return Some(s)
+    }
+    if s == FREE && (t == LANES32 || t == LANES64) {
+        return Some(t)
+    }
+    if t == FREE && (s == LANES32 || s == LANES64) {
+        return Some(s)
+    }
+    if (s | t) & (LANES32 | LANES64 | UNKNOWN) == 0 {
+        return Some(PURE)
+    }
+    None
+}
+
+fn flush(mut b: Build) {
+    if b.pending == 0 {
+        return
+    }
+    let mut i = ins(FUEL)
+    i.d = b.out.fuel
+    i.a = b.out.fuel
+    i.x = b.pending
+    b.pending = 0
+    emit(mut b, i)
+}
+
+fn check(mut b: Build) {
+    flush(mut b)
+    let mut i = ins(CHECK)
+    i.d = b.out.fuel
+    i.a = b.out.fuel
+    emit(mut b, i)
+}
+
+fn begin(mut b: Build, at: u64) {
+    let n = narrow(list.len(b.out.blocks))
+    let from = list.len(b.out.code)
+    list.push(mut b.out.blocks, Block(at: at, from: from, to: from, depth: b.depth))
+    b.out.starts[at] = n + 1
+    b.open = true
+    for v in 1u32 ..= b.out.locals {
+        b.state[int.widen(v)] = if floats(b.out.tys[int.widen(v)]) {
+            UNKNOWN
+        } else {
+            PURE
+        }
+    }
+}
+
+fn close(mut b: Build, i: Ins) {
+    emit(mut b, i)
+    let n = list.len(b.out.blocks) - 1
+    b.out.blocks[n].to = list.len(b.out.code)
+    b.open = false
+}
+
+fn jump(mut b: Build, to: u64) {
+    flush(mut b)
+    let mut i = ins(JUMP)
+    i.x = to
+    b.reached[to] = true
+    close(mut b, i)
+}
+
+// Leaves `v` where the code at `to` expects the result of its block.
+fn bring(mut b: Build, to: u64, v: u32) {
+    if b.merged[to] == 0 {
+        let ty = type_of(b, v)
+        let m = fresh(
+            mut b,
+            ty,
+            0,
+            if floats(ty) {
+                UNKNOWN
+            } else {
+                PURE
+            },
+        )
+        b.merged[to] = m
+    }
+    let m = b.merged[to]
+    move_to(mut b, m, v)
+}
+
+// Brings `v` along an edge that may not be taken. When the block's result
+// belongs below `v`, its slot may hold a live entry, so the move gets a block
+// of its own, listed in `aside`. The answer is where the edge goes.
+fn carry(mut b: Build, e: admission.publication.WasmEdge, mut aside: List[(u64, u64, u32)]) -> u64 {
+    if e.width == 0 {
+        return e.to
+    }
+    let top = b.stack[list.len(b.stack) - 1]
+    if top.slot == e.slot {
+        bring(mut b, e.to, top.v)
+        return e.to
+    }
+    let at = label(mut b)
+    list.push(mut aside, (at, e.to, top.v))
+    at
+}
+
+// The start of a block of its own.
+fn label(mut b: Build) -> u64 {
+    let at = list.len(b.out.starts)
+    list.push(mut b.out.starts, 0)
+    list.push(mut b.reached, false)
+    at
+}
+
+// Where a branch at `at` continues when it falls through. An else or end there
+// closes an open arm, so the arm goes on in a block of its own.
+fn follow(mut b: Build, body: admission.publication.WasmBody, at: u64) -> u64 {
+    let op = body.code[at + 1].op
+    if op == 5 || op == 11 {
+        label(mut b)
+    } else {
+        at + 1
+    }
+}
+
+fn resume(mut b: Build, next: u64, at: u64) {
+    if next != at + 1 {
+        begin(mut b, next)
+    }
+}
+
+fn carry_aside(mut b: Build, aside: List[(u64, u64, u32)]) {
+    for (at, to, v) in aside {
+        begin(mut b, at)
+        bring(mut b, to, v)
+        jump(mut b, to)
+    }
+}
+
+fn cut(mut b: Build, slot: u64) {
+    while !list.is_empty(b.stack) && b.stack[list.len(b.stack) - 1].slot >= slot {
+        let _ = list.pop(mut b.stack)
+    }
+}
+
+fn compares(op: u16) -> bool noalloc {
+    op >= 69 && op <= 102
+}
+
+// The comparison that is true exactly when `op` is false.
+fn opposite(op: u16) -> Option[u16] noalloc {
+    if op == 69 || op == 80 {
+        return None
+    }
+    if op == 91 || op == 97 {
+        return Some(op + 1)
+    }
+    if op == 92 || op == 98 {
+        return Some(op - 1)
+    }
+    if op > 90 {
+        return None
+    }
+    let base = if op >= 81 {
+        81u16
+    } else {
+        70u16
+    }
+    Some(
+        base
+            + (
+                match op - base {
+                    0 => 1,
+                    1 => 0,
+                    2 => 8,
+                    3 => 9,
+                    4 => 6,
+                    5 => 7,
+                    6 => 4,
+                    7 => 5,
+                    8 => 2,
+                    _ => 3
+                }
+            ),
+    )
+}
+
+// Takes the condition `v` as a comparison of two values.
+fn condition(mut b: Build, v: u32) -> (u8, u32, u32) {
+    if let Some(i) = latest(b, v) {
+        if compares(i.op) {
+            retract(mut b)
+            return (int.narrow(i.op), i.a, i.b)
+        }
+    }
+    (NONZERO, v, 0)
+}
+
+fn result(mut b: Build, take i: Ins, ty: u8, slot: u64, state: u8) {
+    let mut i = i
+    i.d = fresh(mut b, ty, slot, state)
+    i.m = state
+    emit(mut b, i)
+    push(mut b, i.d, slot)
+}
+
+fn set_local(mut b: Build, l: u32, v: u32) {
+    if l == v {
+        return
+    }
+    let direct = option.is_some(latest(b, v))
+    if detach(mut b, l) || !direct {
+        move_to(mut b, l, v)
+    } else {
+        let n = list.len(b.out.code) - 1
+        b.out.code[n].d = l
+    }
+    b.state[int.widen(l)] = state_of(b, v)
+}
+
+fn power(b: Build, v: u32) -> Option[(u32, u8)] noalloc {
+    let i = latest(b, v)?
+    if i.op != 116 {
+        return None
+    }
+    let n = constant_of(b.out, i.b)? & 31
+    if n > 3 {
+        return None
+    }
+    Some((i.a, int.narrow(n)))
+}
+
+fn low32(x: u64) -> u64 noalloc {
+    x & 0xffffffff
+}
+
+fn add32(mut b: Build, x: u32, y: u32, slot: u64) {
+    let (p, q) = if is_constant(b.out, x) {
+        (y, x)
+    } else {
+        (x, y)
+    }
+    let mut i = ins(LEA)
+    if let Some(c) = constant_of(b.out, q) {
+        i.a = p
+        i.x = c
+        if let Some(old) = latest(b, p) {
+            if old.op == LEA {
+                retract(mut b)
+                i = old
+                i.x = low32(old.x + c)
+            }
+        }
+        return result(mut b, i, I32, slot, PURE)
+    }
+    for (r, s) in [(p, q), (q, p)] {
+        if let Some((from, k)) = power(b, s) {
+            retract(mut b)
+            i.a = r
+            i.b = from
+            i.k = k
+            return result(mut b, i, I32, slot, PURE)
+        }
+        if let Some(old) = latest(b, s) {
+            if old.op == LEA && old.b == 0 {
+                retract(mut b)
+                i.a = r
+                i.b = old.a
+                i.x = old.x
+                return result(mut b, i, I32, slot, PURE)
+            }
+        }
+    }
+    i.a = p
+    i.b = q
+    result(mut b, i, I32, slot, PURE)
+}
+
+fn binary(op: u16) -> bool noalloc {
+    (op >= 70 && op <= 79)
+        || (op >= 81 && op <= 102)
+        || (op >= 106 && op <= 120)
+        || (op >= 124 && op <= 138)
+        || (op >= 146 && op <= 152)
+        || (op >= 160 && op <= 166)
+}
+
+fn commutes(op: u16) -> bool noalloc {
+    match op {
+        70 | 71 | 81 | 82 | 106 | 108 | 113 | 114 | 115 | 124 | 126 | 131 | 132 | 133 => true,
+        _ => false,
+    }
+}
+
+// abs, neg, copysign and reinterpret see every bit of their operands.
+fn sees_bits(op: u16) -> bool noalloc {
+    match op {
+        139 | 140 | 152 | 153 | 154 | 166 | 188 | 189 | 190 | 191 => true,
+        _ => false,
+    }
+}
+
+fn scalar(mut b: Build, op: u16, ty: u8, slot: u64) {
+    let mut y = pop(mut b)
+    let mut x = 0u32
+    if binary(op) {
+        x = y
+        y = pop(mut b)
+        // `y` is the first operand and `x` the second from here on.
+    }
+    if op == 106 {
+        return add32(mut b, y, x, slot)
+    }
+    if op == 107 {
+        if let Some(c) = constant_of(b.out, x) {
+            let negated = constant_value(mut b, I32, low32(int.wrapping_sub(0u64, c)), 0)
+            return add32(mut b, y, negated, slot)
+        }
+    }
+    if op == 69 {
+        if let Some(old) = latest(b, y) {
+            if compares(old.op) {
+                if let Some(other) = opposite(old.op) {
+                    retract(mut b)
+                    let mut i = old
+                    i.op = other
+                    return result(mut b, i, I32, slot, PURE)
+                }
+            }
+        }
+    }
+    let mut i = ins(op)
+    if sees_bits(op) {
+        y = settle(mut b, y)
+        if x != 0 {
+            x = settle(mut b, x)
+        }
+    }
+    if commutes(op) && is_constant(b.out, y) {
+        let t = y
+        y = x
+        x = t
+    }
+    i.a = y
+    i.b = x
+    let state = if !floats(ty) || sees_bits(op) {
+        PURE
+    } else if op >= 178 && op <= 186 && op != 182 {
+        FREE
+    } else if ty == F32 {
+        LANES32
+    } else {
+        LANES64
+    }
+    result(mut b, i, ty, slot, state)
+}
+
+fn select(mut b: Build, slot: u64) {
+    let c = pop(mut b)
+    let (k, p, q) = condition(mut b, c)
+    let mut y = pop(mut b)
+    let mut x = pop(mut b)
+    let ty = type_of(b, x)
+    let mut state = PURE
+    if floats(ty) {
+        if let Some(s) = joined(b, x, y) {
+            state = s
+        } else {
+            x = settle(mut b, x)
+            y = settle(mut b, y)
+        }
+    }
+    let mut i = ins(CHOOSE)
+    i.k = k
+    i.a = x
+    i.b = y
+    i.c = p
+    i.e = q
+    result(mut b, i, ty, slot, state)
+}
+
+fn arguments(mut b: Build, n: u64) -> u64 {
+    let at = list.len(b.out.lists)
+    let first = list.len(b.stack) - n
+    for i in 0u64 .. n {
+        let v = b.stack[first + i].v
+        let v = settle(mut b, v)
+        list.push(mut b.out.lists, v)
+    }
+    list.truncate(mut b.stack, first)
+    at
+}
+
+fn call(mut b: Build, x: Context, o: admission.publication.WasmOp, slot: u64) {
+    let rows = o.op == 17
+    let mut i = ins(
+        if rows {
+            CALL_ROW
+        } else {
+            CALL
+        },
+    )
+    if rows {
+        i.a = pop(mut b)
+        i.c = narrow(o.b)
+    }
+    let s = if rows {
+        o.a
+    } else {
+        x.functions[o.a]
+    }
+    let sig = view x.signatures[s]
+    let n = list.len(sig.params)
+    i.y = arguments(mut b, n)
+    i.e = narrow(n)
+    i.x = o.a
+    b.out.calls = true
+    flush(mut b)
+    if list.is_empty(sig.results) {
+        emit(mut b, i)
+    } else {
+        result(mut b, i, sig.results[0], slot, PURE)
+    }
+}
+
+// The bulk operations. `first` arguments are immediate indices.
+fn helper(mut b: Build, o: admission.publication.WasmOp, slot: u64) {
+    let grows = o.op == 64 || o.op == 271
+    let (byte, first, second, popped): (u64, Option[u64], Option[u64], u64) = match o.op {
+        64 => (80, None, None, 1),
+        264 => (112, Some(o.a), None, 3),
+        265 => (120, Some(o.a), None, 0),
+        266 => (104, None, None, 3),
+        267 => (96, None, None, 3),
+        268 => (144, Some(o.a), Some(o.b), 3),
+        269 => (152, Some(o.a), None, 0),
+        270 => (136, Some(o.b), Some(o.a), 3),
+        271 => (88, Some(o.a), None, 2),
+        _ => (128, Some(o.a), None, 3),
+    }
+    let top = list.len(b.stack)
+    let units = if popped > 1 {
+        b.stack[top - 1].v
+    } else {
+        0u32
+    }
+    let mut i = ins(HELPER)
+    let mut leading: List[u32] = list.new()
+    for immediate in [first, second] {
+        if let Some(n) = immediate {
+            list.push(mut leading, constant_value(mut b, I32, n, 0))
+        }
+    }
+    i.y = list.len(b.out.lists)
+    list.append(mut b.out.lists, leading)
+    let _ = arguments(mut b, popped)
+    i.e = narrow(list.len(leading) + popped)
+    i.x = byte
+    b.out.calls = true
+    if units != 0 {
+        let mut f = ins(FUEL)
+        f.d = b.out.fuel
+        f.a = b.out.fuel
+        f.b = units
+        f.x = b.pending
+        b.pending = 0
+        emit(mut b, f)
+    }
+    if o.k == 1 {
+        check(mut b)
+    } else {
+        flush(mut b)
+    }
+    if grows {
+        i.a = b.out.fuel
+        result(mut b, i, I32, slot, PURE)
+    } else {
+        emit(mut b, i)
+    }
+}
+
+fn operation(
+    mut b: Build,
+    x: Context,
+    o: admission.publication.WasmOp,
+    at: u64,
+) -> Result[(), String] {
+    let op = o.op
+    let slot: u64 = int.widen(o.slot)
+    if op == 32 {
+        // A local's number follows from its frame slot.
+        push(mut b, narrow(o.a), slot)
+    } else if op == 33 || op == 34 {
+        let v = pop(mut b)
+        let l = narrow(o.a)
+        set_local(mut b, l, v)
+        if op == 34 {
+            push(mut b, l, slot)
+        }
+    } else if op == 26 {
+        let _ = pop(mut b)
+    } else if op == 27 {
+        select(mut b, slot)
+    } else if op >= 65 && op <= 68 {
+        let v = constant_value(mut b, o.ty, o.a, 0)
+        push(mut b, v, slot)
+    } else if op == 208 {
+        let v = constant_value(mut b, o.ty, 0, 0)
+        push(mut b, v, slot)
+    } else if op == 209 {
+        scalar(mut b, 80, I32, slot)
+    } else if op >= 69 && op <= 196 {
+        scalar(mut b, op, o.ty, slot)
+    } else if op >= 256 && op <= 263 {
+        scalar(mut b, op, o.ty, slot)
+    } else if op >= 40 && op <= 53 {
+        let mut i = ins(op)
+        i.a = pop(mut b)
+        i.x = o.a
+        result(mut b, i, o.ty, slot, PURE)
+    } else if op >= 54 && op <= 62 {
+        let v = pop(mut b)
+        let mut i = ins(op)
+        i.b = settle(mut b, v)
+        i.a = pop(mut b)
+        i.x = o.a
+        emit(mut b, i)
+    } else if op == 35 {
+        let mut i = ins(op)
+        i.x = o.a
+        result(mut b, i, o.ty, slot, PURE)
+    } else if op == 36 {
+        let v = pop(mut b)
+        let mut i = ins(op)
+        i.b = settle(mut b, v)
+        i.x = o.a
+        emit(mut b, i)
+    } else if op == 37 {
+        let mut i = ins(op)
+        i.a = pop(mut b)
+        i.x = o.a
+        result(mut b, i, o.ty, slot, PURE)
+    } else if op == 38 {
+        let mut i = ins(op)
+        i.b = pop(mut b)
+        i.a = pop(mut b)
+        i.x = o.a
+        emit(mut b, i)
+    } else if op == 63 || op == 272 {
+        let mut i = ins(op)
+        i.x = o.a
+        result(mut b, i, I32, slot, PURE)
+    } else if op == 16 || op == 17 {
+        call(mut b, x, o, slot)
+    } else if op == 64 || (op >= 264 && op <= 273) {
+        helper(mut b, o, slot)
+    } else if op >= 512 && op < 1023 {
+        return vector(mut b, o, slot)
+    } else if op != 1 {
+        return Error("operator \(op) at operation \(at)")
+    }
+    Ok(())
+}
+
+fn branch(mut b: Build, k: u8, p: u32, q: u32, yes: u64, no: u64) {
+    flush(mut b)
+    let mut i = ins(BRANCH)
+    i.k = k
+    i.a = p
+    i.b = q
+    i.x = yes
+    i.y = no
+    b.reached[yes] = true
+    b.reached[no] = true
+    close(mut b, i)
+}
+
+// Control operators. Dead code leaves only the nesting to follow.
+fn control(mut b: Build, body: admission.publication.WasmBody, at: u64) {
+    let o = body.code[at]
+    match o.op {
+        0 => {
+            flush(mut b)
+            let mut i = ins(TRAP)
+            i.a = b.out.fuel
+            close(mut b, i)
+        },
+        4 => {
+            let v = pop(mut b)
+            let (k, p, q) = condition(mut b, v)
+            let _ = detach(mut b, 0)
+            let next = follow(mut b, body, at)
+            branch(mut b, k, p, q, next, o.a)
+            resume(mut b, next, at)
+        },
+        12 => {
+            let e = body.edges[o.a]
+            if e.width != 0 {
+                let v = pop(mut b)
+                bring(mut b, e.to, v)
+            }
+            jump(mut b, e.to)
+        },
+        13 => {
+            let v = pop(mut b)
+            let (k, p, q) = condition(mut b, v)
+            let mut aside: List[(u64, u64, u32)] = list.new()
+            let to = carry(mut b, body.edges[o.a], mut aside)
+            let next = follow(mut b, body, at)
+            branch(mut b, k, p, q, to, next)
+            carry_aside(mut b, aside)
+            resume(mut b, next, at)
+        },
+        14 => {
+            let mut i = ins(SWITCH)
+            i.a = pop(mut b)
+            i.y = list.len(b.out.targets)
+            i.e = narrow(o.b + 1)
+            let mut aside: List[(u64, u64, u32)] = list.new()
+            for n in 0u64 ..= o.b {
+                let e = body.edges[o.a + n]
+                let mut to: Option[u64] = None
+                for m in 0u64 .. n {
+                    if body.edges[o.a + m].to == e.to {
+                        to = Some(b.out.targets[i.y + m])
+                    }
+                }
+                let to = match to {
+                    Some(t) => t,
+                    None => carry(mut b, e, mut aside)
+                }
+                b.reached[to] = true
+                list.push(mut b.out.targets, to)
+            }
+            flush(mut b)
+            close(mut b, i)
+            carry_aside(mut b, aside)
+        },
+        _ => {
+            // return
+            let last = list.len(body.code) - 1
+            if body.results != 0 {
+                let v = pop(mut b)
+                bring(mut b, last, v)
+            }
+            jump(mut b, last)
+        },
+    }
+}
+
+// An else or end closes an arm. Its value moves to where the end expects it.
+fn arm(mut b: Build, body: admission.publication.WasmBody, at: u64) {
+    let o = body.code[at]
+    let slot: u64 = if o.op == 11 && o.k == 1 {
+        body.locals
+    } else {
+        int.widen(o.slot)
+    }
+    let to = if o.op == 5 {
+        o.a
+    } else {
+        at
+    }
+    let top = list.len(b.stack)
+    let carried = b.open && top != 0 && b.stack[top - 1].slot >= slot
+    if o.op == 11 && !b.reached[at] {
+        // Nothing branches here, so an open arm continues with its value.
+        return
+    }
+    if b.open {
+        if carried {
+            let v = b.stack[top - 1].v
+            bring(mut b, to, v)
+        }
+        jump(mut b, to)
+    }
+    cut(mut b, slot)
+    if o.op == 5 {
+        return
+    }
+    begin(mut b, at)
+    let m = b.merged[at]
+    if m != 0 {
+        b.out.homes[int.widen(m)] = narrow(slot)
+        push(mut b, m, slot)
+    }
+}
+
+// `ordinals` gives the value number of the local in each frame slot.
+pub fn translate(x: Context, body: admission.publication.WasmBody) -> Result[Code, String] {
+    let n = list.len(body.code)
+    let locals = list.len(body.types)
+    let mut numbers = list.filled(body.locals, 0u32)
+    let sig = view x.signatures[body.signature]
+    let mut b = Build(
+        out: Code(
+            code: list.new(),
+            blocks: list.new(),
+            starts: list.filled(n + 1, 0u32),
+            lists: list.new(),
+            targets: list.new(),
+            tys: [0],
+            homes: [0],
+            constant: [0],
+            words: list.new(),
+            locals: narrow(locals),
+            fuel: narrow(locals + 1),
+            result: if list.is_empty(sig.results) {
+                0
+            } else {
+                sig.results[0]
+            },
+            charge: body.frame,
+            slots: body.locals + body.operands,
+            fixed: body.locals,
+            calls: false,
+        ),
+        stack: list.new(),
+        state: [PURE],
+        reached: list.filled(n + 1, false),
+        merged: list.filled(n + 1, 0u32),
+        open: false,
+        depth: 0,
+        loops: list.new(),
+        pending: 0,
+    )
+    for i in 0u64 .. locals {
+        numbers[body.offsets[i]] = fresh(mut b, body.types[i], body.offsets[i], PURE)
+    }
+    let fuel = fresh(mut b, I64, b.out.slots, PURE)
+    for at in 0u64 .. n {
+        let mut o = body.code[at]
+        if o.op == 1023 {
+            begin(mut b, 0)
+            let mut i = ins(ENTER)
+            i.d = fuel
+            i.e = narrow(list.len(sig.params))
+            emit(mut b, i)
+            for v in 1u64 ..= list.len(sig.params) {
+                list.push(mut b.out.lists, narrow(v))
+            }
+            for v in list.len(sig.params) + 1 ..= locals {
+                let zero = constant_value(mut b, body.types[v - 1], 0, 0)
+                move_to(mut b, narrow(v), zero)
+                b.state[v] = FREE
+            }
+            check(mut b)
+            continue
+        }
+        if o.op == 2 || o.op == 3 || o.op == 4 {
+            list.push(mut b.loops, o.op == 3)
+        }
+        if o.op == 5 || o.op == 11 {
+            arm(mut b, body, at)
+            if o.op == 11 && o.k == 0 && option.unwrap(list.pop(mut b.loops)) {
+                b.depth -= 1
+            }
+            continue
+        }
+        if o.op == 3 {
+            b.depth += 1
+        }
+        if b.reached[at] && b.open {
+            jump(mut b, at)
+        }
+        if b.reached[at] {
+            begin(mut b, at)
+        }
+        if !b.open {
+            continue
+        }
+        b.pending += admission.publication.wasm_meter(o).cost
+        match o.op {
+            2 => {
+                let _ = detach(mut b, 0)
+            },
+            3 => {
+                let _ = detach(mut b, 0)
+                jump(mut b, at)
+                begin(mut b, at)
+                check(mut b)
+            },
+            0 | 4 | 12 | 13 | 14 | 15 => control(mut b, body, at),
+            _ => {
+                if o.op >= 32 && o.op <= 34 {
+                    o.a = int.widen(numbers[o.a])
+                }
+                operation(mut b, x, o, at)?
+            },
+        }
+    }
+    // The final end is a block whenever a branch or return reaches it.
+    if b.open {
+        finish(mut b)
+    }
+    let Build(out: take out, ..) = take b
+    Ok(take out)
+}
+
+fn finish(mut b: Build) {
+    flush(mut b)
+    let mut i = ins(RETURN)
+    i.b = b.out.fuel
+    if b.out.result != 0 {
+        let v = pop(mut b)
+        i.a = settle(mut b, v)
+    }
+    close(mut b, i)
+}

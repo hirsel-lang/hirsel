@@ -1,0 +1,336 @@
+// One module as native code and the constant image descriptor that the runtime
+// reads. The descriptor's words are listed with the runtime.
+pub type Target = X86_64() | AArch64()
+
+// A 64-bit address to write at `at` in the data: that of `to` in the text or
+// in the data.
+pub type Address: plain {
+    at: u64,
+    text: bool,
+    to: u64,
+}
+
+pub type NativeImage {
+    text: Bytes,
+    data: Bytes,
+    addresses: List[Address],
+    // Where the descriptor starts in the data.
+    descriptor: u64,
+}
+
+// The offset of every function and entry point in the text.
+type Text {
+    code: Bytes,
+    functions: List[u64],
+    entries: List[u64],
+}
+
+fn context_of(m: admission.publication.WasmProgram) -> Context {
+    let mut c = Context(
+        signatures: list.new(),
+        functions: clone(m.module.functions),
+        imports: list.len(m.module.imports),
+        globals: list.new(),
+        kinds: list.new(),
+        pages: 0,
+        tables: list.new(),
+    )
+    let mut first: Map[(Bytes, Bytes), u64] = map.new()
+    for t in m.module.types {
+        let n = list.len(c.signatures)
+        let key = (clone(t.params), clone(t.results))
+        let kind = option.unwrap_or(option.copied(map.get(first, key)), n)
+        if kind == n {
+            map.insert(mut first, take key, n)
+        }
+        list.push(mut c.kinds, kind)
+        list.push(mut c.signatures, Signature(params: clone(t.params), results: clone(t.results)))
+    }
+    for g in m.globals {
+        list.push(mut c.globals, g.ty)
+    }
+    if let Some((_, most)) = m.module.memory {
+        c.pages = most
+    }
+    for (_, most) in m.module.tables {
+        list.push(mut c.tables, most)
+    }
+    take c
+}
+
+// From a decoded body to instructions with registers.
+fn lowered(
+    g: Context,
+    body: admission.publication.WasmBody,
+    m: Machine,
+) -> Result[(Code, Placed), String] {
+    let mut c = translate(g, body)?
+    let l = liveness(c)
+    prune(mut c, l)
+    let l = liveness(c)
+    split_locals(mut c, l)
+    place_nans(mut c)
+    forward(mut c)
+    let l = liveness(c)
+    prune(mut c, l)
+    separate(mut c, m)
+    let p = assign(c, m, liveness(c))
+    Ok((take c, take p))
+}
+
+fn pad(mut b: Bytes, unit: u64, with: u8) {
+    while list.len(b) % unit != 0 {
+        list.push(mut b, with)
+    }
+}
+
+fn x86_text(
+    g: Context,
+    p: admission.publication.WasmProgram,
+    entries: List[u64],
+) -> Result[Text, String] {
+    let m = x86_machine()
+    let mut x = x86_new()
+    let stubs = x86_stubs(mut x)
+    let mut t = Text(code: list.new(), functions: list.new(), entries: list.new())
+    for n in 0u64 .. g.imports {
+        pad(mut x.text, 16, 0xcc)
+        list.push(mut t.functions, position(x))
+        x86_import(mut x, g, m, n)
+    }
+    for n in 0u64 .. list.len(p.bodies) {
+        pad(mut x.text, 16, 0xcc)
+        list.push(mut t.functions, position(x))
+        let done = match lowered(g, p.bodies[n], m) {
+            Ok((c, take at)) => x86_function(mut x, g, c, m, take at),
+            Error(why) => Error(why),
+        }
+        if let Error(why) = done {
+            return Error("function \(g.imports + n): \(why)")
+        }
+    }
+    for e in entries {
+        pad(mut x.text, 16, 0xcc)
+        list.push(mut t.entries, position(x))
+        x86_entry(mut x, g, m, e)
+    }
+    pad(mut x.text, 16, 0xcc)
+    let pool = position(x)
+    for (lo, hi) in x.pool {
+        list.put_word_le(mut x.text, lo)
+        list.put_word_le(mut x.text, hi)
+    }
+    for s in x.constants {
+        patch(mut x.text, s, pool + 16 * s.to)
+    }
+    for s in x.calls {
+        patch(mut x.text, s, t.functions[s.to])
+    }
+    for s in x.stops {
+        patch(mut x.text, s, stubs[s.to])
+    }
+    let X86(text: take text, ..) = take x
+    t.code = take text
+    Ok(take t)
+}
+
+fn arm_text(
+    g: Context,
+    p: admission.publication.WasmProgram,
+    entries: List[u64],
+) -> Result[Text, String] {
+    let m = arm_machine()
+    let mut x = arm_new()
+    let stubs = arm_stubs(mut x)
+    let mut t = Text(code: list.new(), functions: list.new(), entries: list.new())
+    for n in 0u64 .. g.imports {
+        arm_pad(mut x)
+        list.push(mut t.functions, here(x))
+        arm_import(mut x, g, m, n)
+    }
+    for n in 0u64 .. list.len(p.bodies) {
+        arm_pad(mut x)
+        list.push(mut t.functions, here(x))
+        let done = match lowered(g, p.bodies[n], m) {
+            Ok((c, take at)) => arm_function(mut x, g, c, m, take at),
+            Error(why) => Error(why),
+        }
+        if let Error(why) = done {
+            return Error("function \(g.imports + n): \(why)")
+        }
+    }
+    for e in entries {
+        arm_pad(mut x)
+        list.push(mut t.entries, here(x))
+        arm_entry(mut x, g, m, e)
+    }
+    arm_pad(mut x)
+    for k in 0u64 .. list.len(x.calls) {
+        let s = x.calls[k]
+        arm_patch(mut x, s.at, t.functions[s.to])
+    }
+    for k in 0u64 .. list.len(x.stops) {
+        let s = x.stops[k]
+        arm_patch(mut x, s.at, stubs[s.to])
+    }
+    if x.lost {
+        return Error("\(here(x)) bytes of code, more than a call can cross")
+    }
+    let Arm(text: take text, ..) = take x
+    t.code = take text
+    Ok(take t)
+}
+
+fn put_word(mut out: NativeImage, n: u64) {
+    list.put_word_le(mut out.data, n)
+}
+
+fn put_address(mut out: NativeImage, text: bool, to: u64) {
+    let at = list.len(out.data)
+    list.push(mut out.addresses, Address(at: at, text: text, to: to))
+    put_word(mut out, 0)
+}
+
+const NOWHERE: u64 = 0xffffffffffffffff
+
+// Compiles a module that validation admitted. `raw` is its bytes, `exports`
+// the functions that the host may call by name.
+pub fn compile(
+    target: Target,
+    raw: Bytes,
+    p: admission.publication.WasmProgram,
+    exports: List[(String, u64)],
+    start: Option[u64],
+) -> Result[NativeImage, String] {
+    let g = context_of(p)
+    let mut entries: List[u64] = list.new()
+    for (_, f) in exports {
+        list.push(mut entries, f)
+    }
+    if let Some(f) = start {
+        list.push(mut entries, f)
+    }
+    let t = match target {
+        X86_64 => x86_text(g, p, entries)?,
+        AArch64 => arm_text(g, p, entries)?,
+    }
+    let mut out = NativeImage(
+        text: list.new(),
+        data: list.new(),
+        addresses: list.new(),
+        descriptor: 0,
+    )
+    // Rows of the functions that a table may hold.
+    let mut rows = list.filled(list.len(g.functions), NOWHERE)
+    let mut items: List[u64] = list.new()
+    for e in p.elements {
+        for item in e.items {
+            if item != 0 && rows[item - 1] == NOWHERE {
+                rows[item - 1] = list.len(out.data)
+                put_address(mut out, true, t.functions[item - 1])
+                put_word(mut out, g.kinds[g.functions[item - 1]])
+            }
+        }
+    }
+    for e in p.elements {
+        list.push(mut items, list.len(out.data))
+        for item in e.items {
+            if item == 0 {
+                put_word(mut out, 0)
+            } else {
+                put_address(mut out, false, rows[item - 1])
+            }
+        }
+    }
+    let globals = list.len(out.data)
+    for v in p.globals {
+        put_word(mut out, v.value)
+    }
+    let tables = list.len(out.data)
+    for (least, most) in p.module.tables {
+        put_word(mut out, least)
+        put_word(mut out, most)
+    }
+    let elements = list.len(out.data)
+    for n in 0u64 .. list.len(p.elements) {
+        let e = view p.elements[n]
+        let (table, offset) = option.unwrap_or(e.active, (NOWHERE, 0u64))
+        put_word(mut out, table)
+        put_word(mut out, offset)
+        put_address(mut out, false, items[n])
+        put_word(
+            mut out,
+            if e.declared {
+                0
+            } else {
+                list.len(e.items)
+            },
+        )
+    }
+    let segments = list.len(out.data)
+    let mut filled: List[(u64, u64)] = list.new()
+    for d in p.data {
+        put_word(mut out, option.unwrap_or(d.active, NOWHERE))
+        list.push(mut filled, (list.len(out.data), d.from))
+        put_word(mut out, 0)
+        put_word(mut out, d.to - d.from)
+    }
+    let names = list.len(out.data)
+    for n in 0u64 .. list.len(exports) {
+        let (name, _) = view exports[n]
+        list.push(mut filled, (list.len(out.data), NOWHERE))
+        put_word(mut out, 0)
+        put_word(mut out, string.byte_len(name))
+        put_word(mut out, 0)
+        put_address(mut out, true, t.entries[n])
+    }
+    out.descriptor = list.len(out.data)
+    put_word(mut out, 1)
+    put_address(mut out, true, 0)
+    put_address(mut out, true, list.len(t.code))
+    let (least, most) = option.unwrap_or(p.module.memory, (0u64, 0u64))
+    put_word(
+        mut out,
+        if option.is_some(p.module.memory) {
+            1
+        } else {
+            0
+        },
+    )
+    put_word(mut out, least)
+    put_word(mut out, most)
+    for (
+        at,
+        n,
+    ) in [
+        (globals, list.len(p.globals)),
+        (tables, list.len(p.module.tables)),
+        (elements, list.len(p.elements)),
+        (segments, list.len(p.data)),
+        (names, list.len(exports)),
+    ] {
+        put_address(mut out, false, at)
+        put_word(mut out, n)
+    }
+    if option.is_some(start) {
+        put_address(mut out, true, t.entries[list.len(exports)])
+    } else {
+        put_word(mut out, 0)
+    }
+    // The bytes that the rows above point to.
+    let mut name = 0u64
+    for (at, from) in filled {
+        list.push(mut out.addresses, Address(at: at, text: false, to: list.len(out.data)))
+        if from == NOWHERE {
+            let (text, _) = view exports[name]
+            list.append(mut out.data, string.as_bytes(text))
+            name += 1
+        } else {
+            let size: u64 = list.word_le(out.data, at + 8)
+            list.append(mut out.data, list.slice(raw, from, from + size))
+        }
+    }
+    let Text(code: take code, ..) = take t
+    out.text = take code
+    Ok(take out)
+}

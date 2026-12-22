@@ -1,0 +1,560 @@
+// AArch64 instructions, for a machine with Advanced SIMD and no more. Each
+// constant is the instruction with its registers and fields at zero.
+const T0: u8 = 16
+
+const T1: u8 = 17
+
+const ARM_VM: u8 = 28
+
+const ARM_MEMORY: u8 = 27
+
+// The return address is in the frame, so inside a body its register is free. It
+// serves offsets and immediates that an instruction has no room for.
+const LR: u8 = 30
+
+// The zero register, or the stack pointer where the instruction reads one.
+const ZR: u8 = 31
+
+const ARM_SP: u8 = 31
+
+// Scratch vector registers. Bodies never hold a value in them.
+const V29: u8 = 29
+
+const V30: u8 = 30
+
+const V31: u8 = 31
+
+const WIDE: u32 = 0x80000000
+
+type Arm {
+    text: Bytes,
+    calls: List[Site],
+    stops: List[Site],
+    // One past the register of each value of the current body.
+    at: Bytes,
+    // The offset of the first home from the stack pointer.
+    homes: u64,
+    labels: List[u64],
+    jumps: List[Site],
+    // The branches of the current body to each trap.
+    traps: List[Site],
+    // Where the current body loads each constant.
+    constants: List[(u64, u64, u64)],
+    // The end of the last instruction that left the fuel counter's sign in the flags.
+    signed: u64,
+    late: List[Late],
+    // Whether the current body is too long for a conditional branch to cross,
+    // and whether one turned out not to reach.
+    far: bool,
+    short: bool,
+    // Whether the module is too long for a call to cross.
+    lost: bool,
+}
+
+const EQ: u8 = 0
+
+const NOT_EQ: u8 = 1
+
+const HS: u8 = 2
+
+const LO: u8 = 3
+
+const MI: u8 = 4
+
+const PL: u8 = 5
+
+const VS: u8 = 6
+
+const VC: u8 = 7
+
+const HI: u8 = 8
+
+const LS: u8 = 9
+
+const SGE: u8 = 10
+
+const SLT: u8 = 11
+
+const SGT: u8 = 12
+
+const SLE: u8 = 13
+
+fn w(r: u8) -> u32 noalloc {
+    int.widen(r)
+}
+
+fn put(mut x: Arm, word: u32) {
+    list.put_word_le(mut x.text, word)
+}
+
+fn here(x: Arm) -> u64 noalloc {
+    list.len(x.text)
+}
+
+fn sized(base: u32, wide: bool) -> u32 noalloc {
+    if wide {
+        base | WIDE
+    } else {
+        base
+    }
+}
+
+fn rr(mut x: Arm, base: u32, d: u8, n: u8) {
+    put(mut x, base | w(d) | (w(n) << 5))
+}
+
+fn rrr(mut x: Arm, base: u32, d: u8, n: u8, m: u8) {
+    put(mut x, base | w(d) | (w(n) << 5) | (w(m) << 16))
+}
+
+// Register operations. These take register 31 as zero.
+const ADD: u32 = 0x0b000000
+
+const ADDS: u32 = 0x2b000000
+
+const SUB: u32 = 0x4b000000
+
+const SUBS: u32 = 0x6b000000
+
+const AND: u32 = 0x0a000000
+
+const ORR: u32 = 0x2a000000
+
+const EOR: u32 = 0x4a000000
+
+const CSDB: u32 = 0xd503229f
+
+// The fields of a value as a repeated run of ones: N, immr and imms in place.
+fn bit_run(value: u64, wide: bool) -> Option[u32] noalloc {
+    let v = if wide {
+        value
+    } else {
+        (value & 0xffffffff) | (value << 32)
+    }
+    if v == 0 || v == 0xffffffffffffffff {
+        return None
+    }
+    let mut size = 64u64
+    while size > 2 {
+        let half = size / 2
+        let mask = mask_low(half)
+        if v & mask != (v >> half) & mask {
+            break
+        }
+        size = half
+    }
+    let mask = mask_low(size)
+    let part = v & mask
+    let mut from: u64 = int.widen(int.trailing_zeros(part))
+    let mut ones: u64 = int.widen(int.trailing_ones(part >> from))
+    if part >> from != mask_low(ones) {
+        // The run may go around the end, and then the zeros are in one piece.
+        let gap = ~part & mask
+        let start: u64 = int.widen(int.trailing_zeros(gap))
+        let zeros: u64 = int.widen(int.trailing_ones(gap >> start))
+        if gap >> start != mask_low(zeros) {
+            return None
+        }
+        from = start + zeros
+        ones = size - zeros
+    }
+    let turn = (size - from) % size
+    let shape = (~(2 * size - 1) & 63) | (ones - 1)
+    let whole = if size == 64 {
+        1u64 << 22
+    } else {
+        0
+    }
+    Some(int.narrow(whole | (turn << 16) | (shape << 10)))
+}
+
+fn half_words(v: u64, like: u64) -> u64 noalloc {
+    let mut n = 0u64
+    for k in 0u64 .. 4 {
+        if (v >> (16 * k)) & 0xffff == like {
+            n += 1
+        }
+    }
+    n
+}
+
+fn move_half(mut x: Arm, base: u32, d: u8, v: u64, k: u64) {
+    let half: u32 = int.narrow((v >> (16 * k)) & 0xffff)
+    let at: u32 = int.narrow(k)
+    put(mut x, base | (at << 21) | (half << 5) | w(d))
+}
+
+// Leaves the flags alone.
+fn arm_imm(mut x: Arm, d: u8, v: u64) {
+    if v >> 16 == 0xffff {
+        // movn, on 32 bits
+        return move_half(mut x, 0x12800000, d, ~v & 0xffff, 0)
+    }
+    let zeros = half_words(v, 0)
+    let ones = half_words(v, 0xffff)
+    if zeros < 3 && ones < 3 {
+        if let Some(fields) = bit_run(v, true) {
+            return rr(mut x, 0xb2000000 | fields, d, ZR)
+        }
+    }
+    let mut first = true
+    if ones > zeros {
+        for k in 0u64 .. 4 {
+            if (v >> (16 * k)) & 0xffff != 0xffff || (ones == 4 && k == 0) {
+                if first {
+                    move_half(mut x, 0x92800000, d, ~v, k)
+                } else {
+                    move_half(mut x, 0xf2800000, d, v, k)
+                }
+                first = false
+            }
+        }
+        return
+    }
+    for k in 0u64 .. 4 {
+        if (v >> (16 * k)) & 0xffff != 0 || (zeros == 4 && k == 0) {
+            move_half(
+                mut x,
+                if first {
+                    0xd2800000
+                } else {
+                    0xf2800000
+                },
+                d,
+                v,
+                k,
+            )
+            first = false
+        }
+    }
+}
+
+fn imm12(mut x: Arm, base: u32, d: u8, n: u8, v: u64) {
+    let field: u32 = int.narrow(v)
+    rr(mut x, base | (field << 10), d, n)
+}
+
+const ADD_IMM: u32 = 0x11000000
+
+const SUB_IMM: u32 = 0x51000000
+
+const SHIFTED: u32 = 0x00400000
+
+const FLAGS: u32 = 0x20000000
+
+fn within(v: u64, wide: bool) -> u64 noalloc {
+    if wide {
+        v
+    } else {
+        v & 0xffffffff
+    }
+}
+
+// d = n + v, where register 31 is the stack pointer. Goes through LR if it must.
+fn arm_add(mut x: Arm, wide: bool, d: u8, n: u8, v: u64) {
+    let v = within(v, wide)
+    let less = within(int.wrapping_neg(v), wide)
+    if v == 0 && wide && d == n {
+        return
+    }
+    for (base, by) in [(ADD_IMM, v), (SUB_IMM, less)] {
+        if by < 0x1000000 {
+            let mut from = n
+            if by >= 4096 {
+                imm12(mut x, sized(base, wide) | SHIFTED, d, n, by >> 12)
+                from = d
+            }
+            if by < 4096 || by % 4096 != 0 {
+                imm12(mut x, sized(base, wide), d, from, by % 4096)
+            }
+            return
+        }
+    }
+    arm_imm(mut x, LR, v)
+    // The extended form, which takes the stack pointer.
+    rrr(
+        mut x,
+        if wide {
+            0x8b206000
+        } else {
+            0x0b204000
+        },
+        d,
+        n,
+        LR,
+    )
+}
+
+fn arm_compare_imm(mut x: Arm, wide: bool, n: u8, v: u64) {
+    let v = within(v, wide)
+    let less = within(int.wrapping_neg(v), wide)
+    if v < 4096 {
+        imm12(mut x, sized(SUB_IMM | FLAGS, wide), ZR, n, v)
+    } else if less < 4096 {
+        imm12(mut x, sized(ADD_IMM | FLAGS, wide), ZR, n, less)
+    } else if v < 0x1000000 && v % 4096 == 0 {
+        imm12(mut x, sized(SUB_IMM | FLAGS, wide) | SHIFTED, ZR, n, v >> 12)
+    } else {
+        arm_imm(mut x, LR, v)
+        rrr(mut x, sized(SUBS, wide), ZR, n, LR)
+    }
+}
+
+fn arm_move(mut x: Arm, wide: bool, d: u8, n: u8) {
+    if d != n || !wide {
+        rrr(mut x, sized(ORR, wide), d, ZR, n)
+    }
+}
+
+const VMOVE: u32 = 0x4ea01c00
+
+fn arm_move_vec(mut x: Arm, d: u8, n: u8) {
+    if d != n {
+        rrr(mut x, VMOVE, d, n, n)
+    }
+}
+
+// An address: a base, an optional 32-bit index, and an offset if there is none.
+type Place: plain {
+    base: u8,
+    index: u8,
+    off: u64,
+}
+
+fn at_base(base: u8, off: u64) -> Place noalloc {
+    Place(base: base, index: ZR, off: off)
+}
+
+// Accesses, in the form with a scaled offset.
+const LOAD32: u32 = 0xb9400000
+
+const LOAD64: u32 = 0xf9400000
+
+const STORE32: u32 = 0xb9000000
+
+const STORE64: u32 = 0xf9000000
+
+const LOADS: u32 = 0xbd400000
+
+const STORES: u32 = 0xbd000000
+
+const LOADD: u32 = 0xfd400000
+
+const STORED: u32 = 0xfd000000
+
+const LOADQ: u32 = 0x3dc00000
+
+const STOREQ: u32 = 0x3d800000
+
+fn arm_access(mut x: Arm, word: u32, r: u8, p: Place) {
+    let unscaled = word & 0xfeffffff
+    if p.index != ZR {
+        return rrr(mut x, unscaled | 0x00204800, r, p.base, p.index)
+    }
+    let step = if word & 0xff800000 == STOREQ {
+        4u64
+    } else {
+        int.widen(word >> 30)
+    }
+    if p.off % (1 << step) == 0 && p.off >> step < 4096 {
+        return imm12(mut x, word, r, p.base, p.off >> step)
+    }
+    if p.off < 256 {
+        let field: u32 = int.narrow(p.off)
+        return rr(mut x, unscaled | (field << 12), r, p.base)
+    }
+    arm_imm(mut x, LR, p.off)
+    rrr(mut x, unscaled | 0x00206800, r, p.base, LR)
+}
+
+// Points the branch, or the load of a constant, at `at` to `target`.
+fn arm_patch(mut x: Arm, at: u64, target: u64) {
+    let word: u32 = list.word_le(x.text, at)
+    let delta = int.wrapping_sub(target, at)
+    if word & 0x7c000000 == 0x14000000 {
+        if int.wrapping_add(delta, 0x8000000) >= 0x10000000 {
+            x.lost = true
+            return
+        }
+        let field: u32 = int.truncate((delta >> 2) & 0x3ffffff)
+        return list.set_word_le(mut x.text, at, word | field)
+    }
+    if int.wrapping_add(delta, 0x100000) >= 0x200000 {
+        x.short = true
+        return
+    }
+    let field: u32 = int.truncate((delta >> 2) & 0x7ffff)
+    list.set_word_le(mut x.text, at, word | (field << 5))
+}
+
+const JUMP_ALWAYS: u32 = 0x14000000
+
+const JUMP_IF: u32 = 0x54000000
+
+const JUMP_ZERO: u32 = 0x34000000
+
+const JUMP_NONZERO: u32 = 0x35000000
+
+// A conditional branch inside the body, for `arm_patch` to aim. The answer is
+// its place.
+fn arm_jump(mut x: Arm, word: u32) -> u64 {
+    if x.far && word != JUMP_ALWAYS {
+        let flip: u32 = if word & 0xff000000 == JUMP_IF {
+            1
+        } else {
+            0x01000000
+        }
+        put(mut x, (word ^ flip) | (2 << 5))
+        put(mut x, JUMP_ALWAYS)
+        return here(x) - 4
+    }
+    put(mut x, word)
+    here(x) - 4
+}
+
+fn arm_trap(mut x: Arm, word: u32, tag: u64) {
+    let at = arm_jump(mut x, word)
+    list.push(mut x.traps, Site(at: at, to: tag, tail: 0))
+}
+
+fn arm_trap_if(mut x: Arm, cc: u8, tag: u64) {
+    arm_trap(mut x, JUMP_IF | w(cc), tag)
+}
+
+// A short forward jump inside one operation. `arm_land` ends it.
+fn arm_skip(mut x: Arm, cc: u8) -> u64 {
+    put(mut x, JUMP_IF | w(cc))
+    here(x) - 4
+}
+
+fn arm_land(mut x: Arm, at: u64) {
+    let target = here(x)
+    arm_patch(mut x, at, target)
+}
+
+// Loads a constant kept after the body. `word` loads 4, 8 or 16 bytes.
+fn arm_constant(mut x: Arm, word: u32, to: u8, lo: u64, hi: u64) {
+    if x.far {
+        // Beside the load, with a jump over it.
+        put(mut x, word | (2 << 5) | w(to))
+        put(mut x, JUMP_ALWAYS | 5)
+        list.put_word_le(mut x.text, lo)
+        list.put_word_le(mut x.text, hi)
+        return
+    }
+    let at = here(x)
+    list.push(mut x.constants, (at, lo, hi))
+    put(mut x, word | w(to))
+}
+
+const CONSTANT_S: u32 = 0x1c000000
+
+const CONSTANT_D: u32 = 0x5c000000
+
+const CONSTANT_Q: u32 = 0x9c000000
+
+fn spread_imm(base: u32, imm: u64) -> u32 noalloc {
+    let n: u32 = int.narrow(imm & 0xff)
+    base | ((n >> 5) << 16) | ((n & 31) << 5)
+}
+
+// One value in every 32-bit lane that FMOV can produce, as its eight bits.
+fn small_float(n: u64) -> Option[u64] noalloc {
+    let middle = (n >> 25) & 63
+    if n & 0x7ffff == 0 && (middle == 0x20 || middle == 0x1f) {
+        Some(((n >> 24) & 0x80) | ((n >> 19) & 0x7f))
+    } else {
+        None
+    }
+}
+
+fn small_double(n: u64) -> Option[u64] noalloc {
+    let middle = (n >> 54) & 0x1ff
+    if n & 0xffffffffffff == 0 && (middle == 0x100 || middle == 0xff) {
+        Some(((n >> 56) & 0x80) | ((n >> 48) & 0x7f))
+    } else {
+        None
+    }
+}
+
+// The instruction that makes a vector of two equal halves, without its register.
+fn vector_imm(n: u64) -> Option[u32] noalloc {
+    let mut whole = true
+    let mut bits = 0u64
+    for k in 0u64 .. 8 {
+        let b = (n >> (8 * k)) & 0xff
+        whole = whole && (b == 0 || b == 0xff)
+        bits = bits | ((b & 1) << k)
+    }
+    if whole {
+        return Some(spread_imm(0x6f00e400, bits))
+    }
+    if n == (n & 0xff) * 0x0101010101010101 {
+        return Some(spread_imm(0x4f00e400, n))
+    }
+    if let Some(k) = small_double(n) {
+        return Some(spread_imm(0x6f00f400, k))
+    }
+    let half = n & 0xffffffff
+    if n >> 32 != half {
+        return None
+    }
+    if let Some(k) = small_float(half) {
+        return Some(spread_imm(0x4f00f400, k))
+    }
+    for k in 0u32 .. 4 {
+        let at: u64 = int.widen(8 * k)
+        if half == half & (0xffu64 << at) {
+            return Some(spread_imm(0x4f000400 | (k << 13), half >> at))
+        }
+    }
+    if half >> 16 == half & 0xffff {
+        for k in 0u32 .. 2 {
+            let at: u64 = int.widen(8 * k)
+            if half & 0xffff == half & (0xffu64 << at) {
+                return Some(spread_imm(0x4f008400 | (k << 13), (half & 0xffff) >> at))
+            }
+        }
+    }
+    None
+}
+
+fn arm_vector(mut x: Arm, to: u8, lo: u64, hi: u64) {
+    if lo == hi {
+        if let Some(word) = vector_imm(lo) {
+            return put(mut x, word | w(to))
+        }
+    }
+    arm_constant(mut x, CONSTANT_Q, to, lo, hi)
+}
+
+fn arm_scalar(mut x: Arm, to: u8, f: bool, n: u64) {
+    if n == 0 {
+        return arm_vector(mut x, to, 0, 0)
+    }
+    let small = if f {
+        small_float(n)
+    } else {
+        small_double(n)
+    }
+    if let Some(k) = small {
+        let field: u32 = int.narrow(k)
+        let base = if f {
+            0x1e201000u32
+        } else {
+            0x1e601000u32
+        }
+        return put(mut x, base | (field << 13) | w(to))
+    }
+    arm_constant(
+        mut x,
+        if f {
+            CONSTANT_S
+        } else {
+            CONSTANT_D
+        },
+        to,
+        n,
+        0,
+    )
+}
