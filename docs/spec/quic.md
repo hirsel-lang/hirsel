@@ -21,7 +21,8 @@ and other protocol parameters and local bounds selected by the profile.
 
 | Setting | Recommended value or profile selection |
 | --- | --- |
-| Credit update threshold | Half the receive window |
+| Credit update threshold | An eighth of the receive window and at least 2,048 bytes; half of a window below 4 KiB |
+| Send allowance kept for streams that have queued little | 1/64 of the peer's initial connection window and of the send memory, each at most 64 KiB; none when either is below 32 KiB or nothing is in flight |
 | Packet threshold, time threshold, timer granularity and initial RTT | RFC 9002 §6 and Appendix A.2 defaults (3 packets, 9/8, 1 ms and 333 ms) |
 | Pacer burst | 10 packets. Under NewReno and CUBIC, on a path whose minimum RTT is below 1 ms, up to 64 packets and 1 ms of the pacing rate for data held past a late timer, until the path's first congestion event |
 | AES-GCM key update threshold | 2^22 seals per key |
