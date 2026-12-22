@@ -18,7 +18,91 @@ pub type ForeignImage {
     data_align: u64,
     fixups: List[ForeignFixup],
     imports: List[(Bytes, u64)],
-    calls: List[u64]
+    calls: List[u64],
+    // The soname of each system library a foreign unit's selected row declares.
+    libraries: List[(u64, String)]
+}
+
+type LibraryTable {
+    bytes: Bytes,
+    entries: u64
+}
+
+// FFI-3: the shell's dynamic entries, read from `filled` with its patched link fields, a
+// DT_NEEDED per system library, and the shell's strings with the library names after them.
+fn library_table(
+    shell: Shell,
+    filled: Bytes,
+    needed: List[String],
+    address: u64,
+) -> Result[LibraryTable, Fault] {
+    let table = shell.sections[find_unique_section(shell.section_names, ".dynamic")?]
+    let strings = shell.sections[find_unique_section(shell.section_names, ".dynstr")?]
+    let mut count = 0u64
+    while count < table.size / 16 && u64_le(filled, table.offset + 16 * count) != DT_NULL {
+        count += 1
+    }
+    let entries = 16 * (count + list.len(needed) + 1)
+    let mut names = ir.dup(ir.slice_list(filled, strings.offset, strings.offset + strings.size))
+    let mut links: Bytes = ir.empty_list()
+    for name in needed {
+        ir.put_word_le(mut links, DT_NEEDED)
+        ir.put_word_le(mut links, list.len(names))
+        ir.put_bytes(mut names, string.as_bytes(name))
+        ir.push(mut names, 0u8)
+    }
+    let mut out: Bytes = ir.empty_list()
+    for i in 0u64 .. count {
+        let at = table.offset + 16 * i
+        let tag = u64_le(filled, at)
+        ir.put_word_le(mut out, tag)
+        ir.put_word_le(
+            mut out,
+            if tag == DT_STRTAB {
+                address + entries
+            } else if tag == DT_STRSZ {
+                list.len(names)
+            } else {
+                u64_le(filled, at + 8)
+            },
+        )
+    }
+    ir.put_bytes(mut out, links)
+    ir.fill(mut out, 16, 0u8)
+    ir.put_bytes(mut out, names)
+    Ok(LibraryTable(bytes: take out, entries: entries))
+}
+
+// The system libraries of the foreign units whose functions `link` holds, and whether
+// those are all the image declares.
+fn linked_libraries(
+    m: source.syntax.Module,
+    img: ForeignImage,
+    link: layout.Link,
+) -> (List[String], bool) {
+    let mut units: List[u64] = ir.empty_list()
+    for item in view link.members {
+        let member.Function(id) = item.header.origin else {
+            continue
+        }
+        if int.widen(id) >= list.len(m.functions) {
+            continue
+        }
+        let f = view m.functions[int.widen(id)]
+        if check.signature_only(f) && check.foreign_unit(m, f.unit) {
+            ir.push(mut units, int.widen(f.unit))
+        }
+    }
+    let mut needed: List[String] = ir.empty_list()
+    let mut whole = true
+    for (unit, soname) in img.libraries {
+        if !list.contains(units, unit) {
+            whole = false
+        } else if !list.contains(needed, soname) {
+            ir.push(mut needed, ir.dup(soname))
+        }
+    }
+    (take needed, whole)
 }
 
 // The text prefix of an image with foreign archive code: a jump to the entry
@@ -45,10 +129,18 @@ fn rel_forward(mut code: Bytes, site: u64, target: u64) {
 // Foreign calls enter the stub with (ctx, call, args, out, site) in the C argument
 // registers and `call` the byte offset of a descriptor table entry. The first call
 // fills each import word through the kernel's resolver, then every call loads its
-// descriptor and tail-calls the kernel's foreign_call. A missing symbol traps.
-fn foreign_prefix(img: ForeignImage) -> ForeignPrefix {
+// descriptor and tail-calls the kernel's foreign_call. A missing symbol traps, unless an
+// unreached unit's library is not linked: only that unit's code reads the zero word.
+fn foreign_prefix(img: ForeignImage, whole: bool) -> ForeignPrefix {
     let mut code: Bytes = [0xE9u8, 0, 0, 0, 0]
-    pad_zero(mut code, if img.text_align > 16 { img.text_align } else { 16u64 })
+    pad_zero(
+        mut code,
+        if img.text_align > 16 {
+            img.text_align
+        } else {
+            16u64
+        },
+    )
     let text = list.len(code)
     ir.put_bytes(mut code, img.text)
     pad_zero(mut code, 16)
@@ -71,9 +163,11 @@ fn foreign_prefix(img: ForeignImage) -> ForeignPrefix {
         // xor ecx, ecx; call [rip+resolve]
         ir.put_bytes(mut code, b"\x31\xc9\xff\x15\x00\x00\x00\x00")
         ir.push(mut resolves, list.len(code) - 4)
-        // test rax, rax; jz trap
-        ir.put_bytes(mut code, b"\x48\x85\xc0\x0f\x84\x00\x00\x00\x00")
-        ir.push(mut traps, list.len(code) - 4)
+        if whole {
+            // test rax, rax; jz trap
+            ir.put_bytes(mut code, b"\x48\x85\xc0\x0f\x84\x00\x00\x00\x00")
+            ir.push(mut traps, list.len(code) - 4)
+        }
         // mov [rip+slot], rax
         ir.put_bytes(mut code, b"\x48\x89\x05\x00\x00\x00\x00")
         ir.push(mut slots, list.len(code) - 4)
@@ -90,9 +184,13 @@ fn foreign_prefix(img: ForeignImage) -> ForeignPrefix {
     let call = list.len(code) - 4
     let trap = list.len(code)
     ir.put_bytes2(mut code, 0x0Fu8, 0x0B)
-    for t in traps { rel_forward(mut code, t, trap) }
+    for t in traps {
+        rel_forward(mut code, t, trap)
+    }
     let prefix = native.entry_prefix()
-    while (list.len(code) + list.len(prefix)) % 16 != 0 { ir.push(mut code, 0xCCu8) }
+    while (list.len(code) + list.len(prefix)) % 16 != 0 {
+        ir.push(mut code, 0xCCu8)
+    }
     let entry = list.len(code)
     rel_forward(mut code, 1, entry)
     ir.put_bytes(mut code, prefix)
@@ -124,11 +222,19 @@ fn foreign_payload(
     mut fixups: List[CodeFixup],
     mut relocs: List[DataReloc],
 ) {
-    let align = if img.data_align > 8 { img.data_align } else { 8u64 }
-    while (base + list.len(payload)) % align != 0 { ir.push(mut payload, 0u8) }
+    let align = if img.data_align > 8 {
+        img.data_align
+    } else {
+        8u64
+    }
+    while (base + list.len(payload)) % align != 0 {
+        ir.push(mut payload, 0u8)
+    }
     let pd = base + list.len(payload)
     ir.put_bytes(mut payload, img.data)
-    while (base + list.len(payload)) % 8 != 0 { ir.push(mut payload, 0u8) }
+    while (base + list.len(payload)) % 8 != 0 {
+        ir.push(mut payload, 0u8)
+    }
     let table = base + list.len(payload)
     for i in 0u64 .. list.len(img.calls) {
         ir.fill(mut payload, 8, 0u8)
@@ -137,13 +243,20 @@ fn foreign_payload(
     let word = base + list.len(payload)
     ir.fill(mut payload, 8, 0u8)
     ir.push(mut relocs, RelCode(site: word, code_offset: f.stub))
-    for site in calls { ir.push(mut fixups, Pc32Data(site: site, data_offset: word, addend: -4)) }
+    for site in calls {
+        ir.push(mut fixups, Pc32Data(site: site, data_offset: word, addend: -4))
+    }
     let flag = base + list.len(payload)
     ir.push(mut payload, 0u8)
-    for site in f.flags { ir.push(mut fixups, Pc32Data(site: site, data_offset: flag, addend: -5)) }
+    for site in f.flags {
+        ir.push(mut fixups, Pc32Data(site: site, data_offset: flag, addend: -5))
+    }
     for k in 0u64 .. list.len(img.imports) {
         let (sym, slot) = view img.imports[k]
-        ir.push(mut fixups, Pc32Data(site: f.names[k], data_offset: base + list.len(payload), addend: -4))
+        ir.push(
+            mut fixups,
+            Pc32Data(site: f.names[k], data_offset: base + list.len(payload), addend: -4),
+        )
         ir.put_bytes(mut payload, sym)
         ir.push(mut payload, 0u8)
         ir.push(mut fixups, Pc32Data(site: f.resolves[k], data_offset: resolve_row, addend: -4))
@@ -154,7 +267,10 @@ fn foreign_payload(
     for x in img.fixups {
         match x {
             ForeignPc32(site: site, target: AtText(t), addend: a) => {
-                ir.push(mut fixups, Pc32Code(site: f.text + site, code_offset: f.text + t, addend: a))
+                ir.push(
+                    mut fixups,
+                    Pc32Code(site: f.text + site, code_offset: f.text + t, addend: a),
+                )
             }
             ForeignPc32(site: site, target: AtData(t), addend: a) => {
                 ir.push(mut fixups, Pc32Data(site: f.text + site, data_offset: pd + t, addend: a))
