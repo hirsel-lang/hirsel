@@ -149,6 +149,86 @@ fn sibling_function(m: source.syntax.Module, unit: u32, name: String) -> Option[
     None
 }
 
+// The first part of `ty` outside `key_of`'s admitted set, and why. Every part is met here, at
+// the program's own call, so no derived maker is ever asked for a key it cannot write.
+fn unordered_part(
+    m: source.syntax.Module,
+    c: Ctx,
+    ty: u32,
+    mut admitted: List[u32],
+) -> Option[(u32, String)] {
+    if ty == types.UNIT || ty == types.STRING || ty == types.BOOL || types.is_integer(ty) {
+        return None
+    }
+    match c.tys[int.widen(ty)] {
+        types.ListOf(e) if e == types.U8 => None,
+        types.InlineOf(
+            element: e,
+            count: k,
+        ) if e == types.U8
+            && ir.map_contains(
+                m.symbols,
+                string.as_bytes(ir.numbered("codec_key_inline_u8_", k, "")),
+            ) => None,
+        types.TupleOf(..) => {
+            for part in tuple_items(c, ty) {
+                if let Some(bad) = unordered_part(m, c, part, mut admitted) {
+                    return Some(bad)
+                }
+            }
+            None
+        }
+        types.SumOf(_)
+            | types.OptionOf(_)
+            | types.ResultOf(..) => Some((ty, ": std.codec.key_of does not admit variant types")),
+        types.RecordOf(r) => {
+            for seen in admitted {
+                if seen == r {
+                    return None
+                }
+            }
+            let rec = m.records[int.widen(r)]
+            if !declares(m, rec.bounds, "key") {
+                return Some((ty, ": it is not declared `key`"))
+            }
+            if rec.removed_fields.len != 0 {
+                return Some((ty, ": it has a removed field"))
+            }
+            for i in low(rec.fields) .. high(rec.fields) {
+                if m.fields[i].default_value != source.syntax.NO_TOKEN {
+                    return Some((ty, ": it has a defaulted field"))
+                }
+            }
+            for i in low(rec.fields) .. high(rec.fields) {
+                if let Some(bad) = unordered_part(m, c, c.field_ty[i], mut admitted) {
+                    return Some(bad)
+                }
+            }
+            if !desc_record(m, c, r) && !has_key_maker(m, c, rec) {
+                return Some((ty, ir.empty_text()))
+            }
+            ir.push(mut admitted, r)
+            None
+        }
+        _ => Some((ty, ir.empty_text())),
+    }
+}
+
+fn has_key_maker(m: source.syntax.Module, c: Ctx, rec: source.syntax.Record) -> bool {
+    let name = ir.cat2("codec_key_of_", token_text(m, rec.name))
+    let Some(rows) = map.get(m.symbols, string.as_bytes(name)) else {
+        return false
+    }
+    for row in rows {
+        if row.kind == source.syntax.FUNCTION_NAME
+            && row.unit == rec.unit
+            && generated_token(m, c.program_units, m.functions[int.widen(row.row)].name) {
+            return true
+        }
+    }
+    false
+}
+
 // SEM-10 resolves of[T] and key_of[T] to their respective makers.
 // Neither recursive signature body is an implementation.
 fn call_instance(
@@ -176,6 +256,13 @@ fn call_instance(
         ))
     }
     let ty = bound[0]
+    if ordered && !generated_token(m, c.program_units, n) {
+        let mut admitted: List[u32] = ir.empty_list()
+        if let Some((bad, why)) = unordered_part(m, c, ty, mut admitted) {
+            let message = ir.cat4("`", text(m, c, bad), "` has no ordered key codec", why)
+            return Error(refuse_rule(m, n, "LANG-12", take message))
+        }
+    }
     let (u, name, args): (u32, String, List[u32]) = match c.tys[int.widen(ty)] {
         types.ListOf(e) if ordered && e == types.U8 => (f.unit, "key_bytes", ir.empty_list()),
         _ if ordered && ty == types.UNIT => (f.unit, "key_unit", ir.empty_list()),
@@ -189,7 +276,11 @@ fn call_instance(
             if desc_record(m, c, r) {
                 (record.unit, "codec_key_desc", codec_arguments(c, GENERIC_RECORD, r))
             } else {
-                (record.unit, ir.cat2("codec_key_of_", token_text(m, record.name)), ir.empty_list())
+                let mut args = codec_arguments(c, GENERIC_RECORD, r)
+                if list.is_empty(args) {
+                    ir.push(mut args, types.UNIT)
+                }
+                (record.unit, ir.cat2("codec_key_of_", token_text(m, record.name)), take args)
             }
         }
         types.InlineOf(

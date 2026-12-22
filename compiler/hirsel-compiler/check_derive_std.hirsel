@@ -375,107 +375,28 @@ fn key_let(mut l: Lets, t: String) -> String {
     ir.cat2("d_k", ir.int_text(n))
 }
 
-fn package_binds_std(m: source.syntax.Module, pkg: u32) -> bool {
-    if pkg == CORE_PACKAGE { return true }
-    if int.widen(pkg) >= list.len(m.packages) { return false }
-    for b in m.packages[int.widen(pkg)].aliases {
-        if b.package == STD_PACKAGE { return true }
-    }
-    false
-}
-
 pkg fn same_module_unit(m: source.syntax.Module, a: u32, b: u32) -> bool {
     let ua = m.units[int.widen(a)]
     let ub = m.units[int.widen(b)]
     ua.package == ub.package && ua.module == ub.module
 }
 
-fn qualified_module_matches(m: source.syntax.Module, q: u32, t: u32, target_u: u32) -> bool {
-    let unit = m.units[int.widen(target_u)]
-    if unit.package == STD_PACKAGE || list.is_empty(unit.module) { return false }
-    if t < q + 2 { return false }
-    unit.module[list.len(unit.module) - 1] == token_text(m, t - 2)
-}
-
-fn key_shape_ok(m: source.syntax.Module, u: u32, id: source.syntax.TypeId, depth: u64) -> bool {
-    if depth >= 16 { return false }
-    match source.syntax.type_expr_of(m, id) {
-        UnitType(..) => true,
-        Named(name: t, args: a) if a.len == 0 => {
-            let word = token_text(m, t)
-            if listed(" bool u8 i8 u16 i16 u32 i32 u64 i64 String Bytes ", word) { return true }
-            for i in 0u64 .. list.len(m.records) {
-                let rec = m.records[i]
-                if same_module_unit(m, rec.unit, u) && token_text(m, rec.name) == word {
-                    return record_key_ok(m, i, depth + 1)
-                }
-            }
-            for i in 0u64 .. list.len(m.aliases) {
-                let al = m.aliases[i]
-                if same_module_unit(m, al.unit, u) && al.generics.len == 0 && token_text(m, al.name) == word {
-                    return key_shape_ok(m, al.unit, al.ty, depth + 1)
-                }
-            }
-            false
-        }
-        Named(name: t, args: a) => {
-            let head = token_text(m, t)
-            if head == "Inline" && a.len == 2 {
-                let Some(item) = type_spelling(m, m.type_args[low(a)]) else { return false }
-                if item != "u8" { return false }
-                let Ok(_) = int.parse::[u64](token_text(m, type_token(m, m.type_args[low(a) + 1]))) else { return false }
-                return true
-            }
-            if head == "List" && a.len == 1 {
-                let Some(item) = type_spelling(m, m.type_args[low(a)]) else { return false }
-                return item == "u8"
-            }
-            false
-        }
-        Qualified(module: q, name: t, args: a) if a.len == 0 => {
-            let word = token_text(m, t)
-            for i in 0u64 .. list.len(m.records) {
-                let rec = m.records[i]
-                if qualified_module_matches(m, q, t, rec.unit) && token_text(m, rec.name) == word {
-                    return record_key_ok(m, i, depth + 1)
-                }
-            }
-            for i in 0u64 .. list.len(m.aliases) {
-                let al = m.aliases[i]
-                if qualified_module_matches(m, q, t, al.unit) && al.generics.len == 0 && token_text(m, al.name) == word {
-                    return key_shape_ok(m, al.unit, al.ty, depth + 1)
-                }
-            }
-            false
-        }
-        TupleType(items: a, ..) => {
-            for i in low(a) .. high(a) {
-                if !key_shape_ok(m, u, m.type_args[i], depth + 1) { return false }
-            }
-            true
-        }
-        _ => false,
-    }
-}
-
-fn record_key_ok(m: source.syntax.Module, r: u64, depth: u64) -> bool {
-    if depth >= 16 { return false }
-    let rec = m.records[r]
-    // A via projection changes the value codec only. Key order uses every declared field.
-    if rec.generics.len != 0 || rec.removed_fields.len != 0 || !declares(m, rec.bounds, "key") { return false }
-    let pkg = m.units[int.widen(rec.unit)].package
-    if pkg == STD_PACKAGE || !package_binds_std(m, pkg) { return false }
+// Whether record `r` can have an ordered key codec, whatever its fields' types are. A via
+// projection changes the value codec only.
+fn key_record(m: source.syntax.Module, rec: source.syntax.Record) -> bool {
+    if rec.removed_fields.len != 0 || !declares(m, rec.bounds, "key") { return false }
     for i in low(rec.fields) .. high(rec.fields) {
-        let f = m.fields[i]
-        if f.default_value != source.syntax.NO_TOKEN { return false }
-        if !key_shape_ok(m, rec.unit, f.ty, depth + 1) { return false }
+        if m.fields[i].default_value != source.syntax.NO_TOKEN { return false }
     }
     true
 }
 
-// Appends the ordered key codec of record `r`, named `name`.
-fn record_key_codec(m: source.syntax.Module, mut out: String, r: u64, name: String) {
+// Appends the ordered key codec of record `r`, named `base`. Its helpers are generic even
+// when the record is not, so a field without a key codec is met only where `key_of` asks.
+fn record_key_codec(m: source.syntax.Module, mut out: String, r: u64, base: String) {
     let rec = m.records[r]
+    let Some((declared, name)) = bounded_parameters(m, rec.generics, base, false) else { return }
+    let params = if rec.generics.len == 0 { "[D_p]" } else { declared }
     let key = token_text(m, rec.name)
     let Some(parts) = parts_of(m, rec.fields, true) else { return }
     let mut l = Lets(types: ir.empty_list(), text: ir.empty_text())
@@ -484,29 +405,35 @@ fn record_key_codec(m: source.syntax.Module, mut out: String, r: u64, name: Stri
         ir.put_text5(mut body, "    std.codec.emit_key_with(d_x.", p.label, ", ", key_let(mut l, p.text), ", d_out)\n")
     }
     emit_function(mut out, mut l,
-        ir.cat5("fn codec_key_encode_", key, "(d_x: ", name, ", d_out: std.codec.KeySink)"), body)
-    let mut body = ir.cat3("    Ok(", name, "(\n")
+        ir.cat6("fn codec_key_encode_", key, params, "(d_x: ", name, ", d_out: std.codec.KeySink)"), body)
+    let mut body = ir.cat3("    Ok(", base, "(\n")
     for p in parts {
         ir.put_text5(mut body, "        ", p.label, ": std.codec.take_key_with(d_b, mut d_at, ", key_let(mut l, p.text), ")?,\n")
     }
     ir.put_text(mut body, "    ))\n")
     emit_function(mut out, mut l,
-        ir.cat5("fn codec_key_decode_", key, "(d_b: Bytes, mut d_at: u64) -> Result[", name, ", std.codec.DecodeError]"), body)
+        ir.cat6("fn codec_key_decode_", key, params, "(d_b: Bytes, mut d_at: u64) -> Result[", name, ", std.codec.DecodeError]"), body)
     let mut body = ir.cat3("    std.codec.schema_tuple(mut d_s, ", ir.int_text(list.len(parts)), "u64)?\n")
     for p in parts {
         ir.put_text3(mut body, "    std.codec.schema_key(mut d_s, ", key_let(mut l, p.text), ")?\n")
     }
     ir.put_text(mut body, "    Ok(())\n")
     emit_function(mut out, mut l,
-        ir.cat3("fn codec_key_schema_", key, "(mut d_s: std.codec.Schema) -> Result[(), std.codec.EncodeError]"), body)
+        ir.cat4("fn codec_key_schema_", key, params, "(mut d_s: std.codec.Schema) -> Result[(), std.codec.EncodeError]"), body)
     emit_function(mut out, mut l,
-        ir.cat5("fn codec_key_of_", key, "() -> std.codec.Key[", name, "] noalloc"),
+        ir.cat6("fn codec_key_of_", key, params, "() -> std.codec.Key[", name, "] noalloc"),
         ir.cat7("    std.codec.key_make(codec_key_encode_", key, ", codec_key_decode_", key, ", codec_key_schema_", key, ")\n"))
 }
 
 // Each codec helper has the declaration's bounds and needs a codec
 // for every argument, including phantom parameters that appear only in the schema.
 fn codec_parameters(m: source.syntax.Module, g: source.syntax.Range, name: String) -> Option[(String, String)] {
+    bounded_parameters(m, g, name, true)
+}
+
+fn bounded_parameters(
+    m: source.syntax.Module, g: source.syntax.Range, name: String, codec: bool,
+) -> Option[(String, String)] {
     if g.len == 0 { return Some((ir.empty_text(), ir.dup(name))) }
     let mut params = "["
     let mut applied = ir.cat2(name, "[")
@@ -519,10 +446,17 @@ fn codec_parameters(m: source.syntax.Module, g: source.syntax.Range, name: Strin
         }
         let word = token_text(m, p.name)
         ir.put_text(mut applied, word)
-        ir.put_text2(mut params, word, ": codec")
+        ir.put_text(mut params, word)
+        let mut joint = ": "
+        if codec {
+            ir.put_text(mut params, ": codec")
+            joint = " + "
+        }
         for j in low(p.bounds) .. high(p.bounds) {
             let b = type_token(m, m.type_args[j])
-            if !spelled(m, b, "codec") { ir.put_text(mut params, ir.cat2(" + ", token_text(m, b))) }
+            if codec && spelled(m, b, "codec") { continue }
+            ir.put_text2(mut params, joint, token_text(m, b))
+            joint = " + "
         }
     }
     Some((ir.cat2(params, "]"), ir.cat2(applied, "]")))
@@ -1164,9 +1098,8 @@ fn standard_codecs(
                 record_codec(m, mut out, r, name, path, package_of(m, u), frames, map.new())
             }
         }
-        if declares(m, rec.bounds, "key") && !std_pkg
-            && (!core || has_name(reached, name))
-            && !frames && !unsupported && record_key_ok(m, r, 0) {
+        // A record that reaches itself does so through a part no key admits.
+        if !frames && !unsupported && key_record(m, rec) && (!(core || std_pkg) || has_name(reached, name)) {
             record_key_codec(m, mut out, r, name)
         }
     }
@@ -1322,10 +1255,10 @@ fn spelled_as(m: source.syntax.Module, mut spelling: Map[String, List[String]], 
     }
 }
 
-// Whether a declaration of unit `u` with `bounds` is a core or std codec one.
+// Whether a declaration of unit `u` with `bounds` is a core or std one with a value or key codec.
 fn core_codec(m: source.syntax.Module, u: u32, bounds: source.syntax.Range) -> bool {
     let pkg = m.units[int.widen(u)].package
-    (pkg == CORE_PACKAGE || pkg == STD_PACKAGE) && declares(m, bounds, "codec")
+    (pkg == CORE_PACKAGE || pkg == STD_PACKAGE) && (declares(m, bounds, "codec") || declares(m, bounds, "key"))
 }
 
 // Adds the `named` types to those declaration `name` reaches.
