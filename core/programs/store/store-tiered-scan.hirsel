@@ -240,6 +240,70 @@ fn tiered_scan_overlay(
     None
 }
 
+// After a checkpoint scan's miss, walks the rest of its range in scan order and
+// adds the frames it lacks to the demand, as far as the attempt's window
+// reaches. A Tiered scan names its leaves instead (`tiered_scan_siblings`).
+fn checkpoint_scan_ahead(
+    attempt: core.Cell[TieredTouchSet],
+    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    edge: page_layout.Slot,
+    low: Bytes,
+    high: Option[View[Bytes]],
+    reverse: bool,
+) {
+    if !tiered_checkpoint_missed(attempt) {
+        return
+    }
+    tiered_gather_ahead(attempt)
+    checkpoint_walk_ahead(attempt, visible, edge, None, low, high, reverse)
+    tiered_gather(attempt, false)
+}
+
+fn checkpoint_walk_ahead(
+    attempt: core.Cell[TieredTouchSet],
+    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    edge: page_layout.Slot,
+    expected: Option[u8],
+    low: Bytes,
+    high: Option[View[Bytes]],
+    reverse: bool,
+) {
+    let Ok(page) = tiered_point_page(attempt, visible, edge, expected) else {
+        return
+    }
+    let image = page_layout.image_of(page)
+    let height = page_layout.level(image)
+    let start = match page_layout.descend(image, low) {
+        Some(slot) => slot,
+        None => {
+            let (slot, _) = page_layout.search(image, low)
+            slot
+        },
+    }
+    let stop = if let Some(upper) = high {
+        let (slot, _) = page_layout.search(image, upper)
+        slot
+    } else {
+        page_layout.count(image)
+    }
+    for offset in 0 .. int.saturating_sub(stop, start) {
+        if tiered_blocked(attempt) {
+            return
+        }
+        let selected = if reverse {
+            stop - 1 - offset
+        } else {
+            start + offset
+        }
+        if height != 0 {
+            let child = option.unwrap(page_layout.child_slot(page, selected))
+            checkpoint_walk_ahead(attempt, visible, child, Some(height - 1), low, high, reverse)
+        } else if let Some(BlobEdge(_)) = page_layout.owning_edge(image, selected) {
+            let _ = tiered_point_value(attempt, visible, page, selected)
+        }
+    }
+}
+
 pkg fn tiered_scan_row(
     attempt: core.Cell[TieredTouchSet],
     visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
@@ -252,6 +316,37 @@ pkg fn tiered_scan_row(
 ) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
     let leaf: core.Cell[Option[page_layout.Slot]] = cell.new(None)
     tiered_scan_row_at(attempt, visible, edge, collection, overlay, low, high, reverse, leaf)
+}
+
+// A scan's upper bound as a tree key of its collection: an end past the
+// collection is the tree's end.
+fn tiered_scan_end(collection: u32, high: Bytes) -> Option[View[Bytes]] in high {
+    if list.len(high) >= 4 && list.word_be(high, 0) == collection {
+        return Some(list.slice(high, 4, list.len(high)))
+    }
+    None
+}
+
+fn tiered_scan_find(
+    attempt: core.Cell[TieredTouchSet],
+    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    edge: page_layout.Slot,
+    collection: u32,
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    leaf: core.Cell[Option[page_layout.Slot]],
+) -> Result[Option[TieredScanLeaf], store.Error] {
+    let cold_low = list.slice(low, 4, list.len(low))
+    let cold_high = tiered_scan_end(collection, high)
+    if let Some(take hint) = cell.replace(leaf, None) {
+        if let Some(
+            take row,
+        ) = tiered_scan_hinted(attempt, visible, take hint, cold_low, cold_high, reverse)? {
+            return Ok(Some(take row))
+        }
+    }
+    tiered_scan_edge(attempt, visible, edge, None, cold_low, cold_high, reverse)
 }
 
 // The closest overlay put caps the Cold search. A Cold key present in the
@@ -286,38 +381,27 @@ pkg fn tiered_scan_row_at(
     let mut start = take capped_low
     let mut stop = take capped_high
     while start < stop forever {
-        let found = {
-            let cold_low = list.slice(start, 4, list.len(start))
-            let stop_collection: Option[u32] = if list.len(stop) >= 4 {
-                Some(list.word_be(stop, 0))
-            } else {
-                None
-            }
-            let cold_high = if stop_collection == Some(collection) {
-                Some(list.slice(stop, 4, list.len(stop)))
-            } else {
-                None
-            }
-            let hinted = match cell.replace(leaf, None) {
-                Some(
-                    take hint,
-                ) => tiered_scan_hinted(attempt, visible, take hint, cold_low, cold_high, reverse)?,
-                None => None,
-            }
-            match take hinted {
-                Some(take row) => Some(take row),
-                None => tiered_scan_edge(
-                    attempt,
-                    visible,
-                    edge,
-                    None,
-                    cold_low,
-                    cold_high,
-                    reverse,
-                )?,
-            }
+        let sought = tiered_scan_find(
+            attempt,
+            visible,
+            edge,
+            collection,
+            start,
+            stop,
+            reverse,
+            leaf,
+        )
+        if let Error(Missed) = sought {
+            checkpoint_scan_ahead(
+                attempt,
+                visible,
+                edge,
+                list.slice(start, 4, list.len(start)),
+                tiered_scan_end(collection, stop),
+                reverse,
+            )
         }
-        let Some(take row) = take found else {
+        let Some(take row) = (take sought)? else {
             break
         }
         cell.set(leaf, Some(clone(row.edge)))
@@ -333,8 +417,18 @@ pkg fn tiered_scan_row_at(
                 continue
             }
         }
-        let value = tiered_point_value(attempt, visible, row.page, row.slot)?
-        return Ok(Some((take logical, take value)))
+        let value = tiered_point_value(attempt, visible, row.page, row.slot)
+        if let Error(Missed) = value {
+            checkpoint_scan_ahead(
+                attempt,
+                visible,
+                edge,
+                list.slice(start, 4, list.len(start)),
+                tiered_scan_end(collection, stop),
+                reverse,
+            )
+        }
+        return Ok(Some((take logical, (take value)?)))
     }
     match take staged {
         Some((take key, ReplayPut(take stored))) => Ok(Some((take key, take stored))),

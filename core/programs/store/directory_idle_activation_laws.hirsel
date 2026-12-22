@@ -1372,6 +1372,18 @@ fn cache_law_page_charge(value: u64) -> u64 {
     page_layout.sealed_size(page_layout.image_of(cache_law_page(1, value)))
 }
 
+// Decoded pages are keyed under pack 1, BLOBs under pack 2.
+fn cache_law_decode(
+    mut held: Map[(u64, u64), Arc[format.TieredFrame]],
+    pack: u64,
+    offset: u64,
+    take payload: format.TieredPayload,
+) {
+    let id = format.TieredFrameId(pack, offset, kind: 0, logical: 0, wire: 0, checksum: 0, stamp: 0)
+    let frame = arc.new(format.TieredFrame(identity: id, payload: take payload))
+    map.insert(mut held, (pack, offset), take frame)
+}
+
 fn cache_law_node(offset: u64, size: u64) -> Arc[pages.CheckpointCacheNode] {
     arc
         .new(pages.CheckpointCacheNode(
@@ -1383,7 +1395,7 @@ fn cache_law_node(offset: u64, size: u64) -> Arc[pages.CheckpointCacheNode] {
     ))
 }
 
-// `held` 64-byte entries in each of the four maps, charged so `room` bytes remain.
+// `held` 64-byte entries in each class, charged so `room` bytes remain.
 fn cache_law_slot(held: u64, room: u64, index: bool) -> Latest[pages.CheckpointReadCache] {
     cache_law_scanned_slot(held, room, index, 0)
 }
@@ -1406,8 +1418,8 @@ fn cache_law_scanned_slot(
         let k = CACHE_LAW_HELD_KEY + i
         map.insert(mut cache.packs_raw, k, arc.share(raw))
         map.insert(mut cache.nodes, k, cache_law_node(k, 64))
-        map.insert(mut cache.pages, k, page_layout.empty(0, k, Collection))
-        map.insert(mut cache.blobs, k, arc.share(raw))
+        cache_law_decode(mut cache.decoded, 1, k, TieredImage(page_layout.empty(0, k, Collection)))
+        cache_law_decode(mut cache.decoded, 2, k, TieredValue(arc.share(raw)))
     }
     cache.cached_bytes = int.narrow(pages.CHECKPOINT_READ_CACHE_MAX_BYTES - room)
     cache.scan_bytes = int.narrow(scanned)
@@ -1428,13 +1440,12 @@ fn cache_law_publish(slot: Latest[pages.CheckpointReadCache], root: u64, batch: 
     for (offset, size) in batch.nodes {
         map.insert(mut nodes, offset, cache_law_node(offset, size))
     }
-    let mut new_pages: Map[u64, Arc[page_layout.Page]] = map.new()
+    let mut frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
     for (stamp, value) in batch.pages {
-        map.insert(mut new_pages, stamp, cache_law_page(stamp, value))
+        cache_law_decode(mut frames, 1, stamp, TieredImage(cache_law_page(stamp, value)))
     }
-    let mut blobs: Map[u64, Arc[Bytes]] = map.new()
     for (stamp, size) in batch.blobs {
-        map.insert(mut blobs, stamp, arc.new(cache_law_bytes(size, 5)))
+        cache_law_decode(mut frames, 2, stamp, TieredValue(arc.new(cache_law_bytes(size, 5))))
     }
     let extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
     pages.publish_checkpoint_read_cache(
@@ -1448,8 +1459,7 @@ fn cache_law_publish(slot: Latest[pages.CheckpointReadCache], root: u64, batch: 
         take index_raw,
         take packs,
         take nodes,
-        take new_pages,
-        take blobs,
+        take frames,
     )
 }
 
@@ -1473,6 +1483,17 @@ fn cache_law_held_count[V](m: Map[u64, V]) -> u64 {
     n
 }
 
+// The keys of the decoded frames under `pack`.
+fn cache_law_decoded(c: pages.CheckpointReadCache, pack: u64) -> Map[u64, ()] {
+    let mut out: Map[u64, ()] = map.new()
+    for (at, _) in c.decoded {
+        if at.0 == pack {
+            map.insert(mut out, at.1, ())
+        }
+    }
+    take out
+}
+
 fn cache_law_view(slot: Latest[pages.CheckpointReadCache]) -> CacheLawView {
     let c = latest.read(slot)
     CacheLawView(
@@ -1481,12 +1502,12 @@ fn cache_law_view(slot: Latest[pages.CheckpointReadCache]) -> CacheLawView {
         root: c.index.pack,
         held: cache_law_held_count(c.packs_raw)
             + cache_law_held_count(c.nodes)
-            + cache_law_held_count(c.pages)
-            + cache_law_held_count(c.blobs),
+            + cache_law_held_count(cache_law_decoded(c, 1))
+            + cache_law_held_count(cache_law_decoded(c, 2)),
         packs: cache_law_fresh(c.packs_raw),
         nodes: cache_law_fresh(c.nodes),
-        pages: cache_law_fresh(c.pages),
-        blobs: cache_law_fresh(c.blobs),
+        pages: cache_law_fresh(cache_law_decoded(c, 1)),
+        blobs: cache_law_fresh(cache_law_decoded(c, 2)),
     )
 }
 
@@ -1942,8 +1963,8 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
     // The first held-map reserve is refused for an admissible batch: the
     // publish stops there and the cache stays as it was.
     let slot = cache_law_slot(held, 8192, false)
-    let mut blobs: Map[u64, Arc[Bytes]] = map.new()
-    map.insert(mut blobs, 1, arc.new(cache_law_bytes(8192, 5)))
+    let mut frames: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+    cache_law_decode(mut frames, 2, 1, TieredValue(arc.new(cache_law_bytes(8192, 5))))
     let extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
     let refused = bound bytes 0 {
         pages.publish_checkpoint_read_cache(
@@ -1957,8 +1978,7 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
             None,
             map.new(),
             map.new(),
-            map.new(),
-            take blobs,
+            take frames,
         )
     }
     let Ok(()) = refused else {

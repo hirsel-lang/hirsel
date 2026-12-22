@@ -1,0 +1,567 @@
+// Verified checkpoint index nodes kept across cold reads of an immutable cut.
+pkg type CheckpointCacheNode: shareable + send {
+    offset: u64,
+    raw: Bytes,
+    level: u8,
+    count: u64,
+    stride: u64
+}
+
+pkg type CheckpointCache: shareable + send {
+    size: u64,
+    frames: page_layout.CheckpointExtent,
+    packs: page_layout.CheckpointExtent,
+    index_raw: Option[Arc[Bytes]],
+    packs_raw: Map[u64, Arc[Bytes]],
+    nodes: List[CheckpointCacheNode]
+}
+
+// Bounded decoded checkpoint read cache shared across readers and cold misses
+// of one immutable lazy checkpoint generation. Holds zero file handles.
+pkg const CHECKPOINT_READ_CACHE_MAX_BYTES: u64 = 4194304
+
+// What scan and cursor publishes may admit across one generation. The rest of
+// the allowance stays for point reads, so a scan larger than the cache cannot
+// leave every later point read missing.
+pkg const CHECKPOINT_READ_CACHE_SCAN_BYTES: u64 = 3145728
+
+const CACHED_INDEX_MAX_BYTES: u64 = 262144
+
+const CACHED_PACK_MAX_BYTES: u64 = 524288
+
+const CACHED_BLOB_MAX_BYTES: u64 = 262144
+
+// Whether the read cache takes one incoming entry, and its charge. Seeding,
+// the publish pre-scan and the merge all decide here. The index, packs and
+// BLOBs skip what they cannot take; nodes and pages stop their class.
+type CacheAdmission = Admit(u64) | Skip | Stop
+
+fn read_cache_fit(
+    charge: u64,
+    cap: u64,
+    over: CacheAdmission,
+    cached: u64,
+    limit: u64,
+) -> CacheAdmission noalloc {
+    if charge > cap || cached + charge > limit {
+        return over
+    }
+    Admit(charge)
+}
+
+fn checkpoint_read_cache_index_admission(
+    held: Option[Arc[Bytes]],
+    raw: Bytes,
+    cached: u64,
+    limit: u64,
+) -> CacheAdmission noalloc {
+    if option.is_some(held) {
+        return Skip
+    }
+    read_cache_fit(list.len(raw), CACHED_INDEX_MAX_BYTES, Skip, cached, limit)
+}
+
+fn checkpoint_read_cache_bytes_admission(
+    held: Map[u64, Arc[Bytes]],
+    key: u64,
+    raw: Bytes,
+    cap: u64,
+    cached: u64,
+    limit: u64,
+) -> CacheAdmission noalloc {
+    if map.contains(held, key) {
+        return Skip
+    }
+    read_cache_fit(list.len(raw), cap, Skip, cached, limit)
+}
+
+fn checkpoint_read_cache_node_admission(
+    held: Map[u64, Arc[CheckpointCacheNode]],
+    offset: u64,
+    raw: Bytes,
+    cached: u64,
+    limit: u64,
+) -> CacheAdmission noalloc {
+    if map.contains(held, offset) {
+        return Skip
+    }
+    read_cache_fit(list.len(raw), CHECKPOINT_READ_CACHE_MAX_BYTES, Stop, cached, limit)
+}
+
+fn checkpoint_read_cache_frame_admission(
+    held: Map[(u64, u64), Arc[format.TieredFrame]],
+    key: (u64, u64),
+    frame: format.TieredFrame,
+    cached: u64,
+    limit: u64,
+) -> CacheAdmission noalloc {
+    if map.contains(held, key) {
+        return Skip
+    }
+    match frame.payload {
+        TieredImage(
+            page,
+        ) => read_cache_fit(
+            page_layout.sealed_size(page_layout.image_of(page)),
+            CHECKPOINT_READ_CACHE_MAX_BYTES,
+            Stop,
+            cached,
+            limit,
+        ),
+        TieredValue(
+            raw,
+        ) => read_cache_fit(list.len(raw), CACHED_BLOB_MAX_BYTES, Skip, cached, limit),
+    }
+}
+
+fn is_blob_frame(frame: format.TieredFrame) -> bool noalloc {
+    match frame.payload {
+        TieredValue(_) => true,
+        TieredImage(_) => false,
+    }
+}
+
+pkg type CheckpointReadCache: shareable + send {
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    size: u64,
+    frames: page_layout.CheckpointExtent,
+    packs: page_layout.CheckpointExtent,
+    index_raw: Option[Arc[Bytes]],
+    packs_raw: Map[u64, Arc[Bytes]],
+    nodes: Map[u64, Arc[CheckpointCacheNode]],
+    // The decoded Collection pages and BLOBs by pack and offset, in the form a
+    // call's pins hold, so an attempt reads this map in place.
+    decoded: Map[(u64, u64), Arc[format.TieredFrame]],
+    cached_bytes: u32,
+    // What scan and cursor publishes admitted, within `cached_bytes`.
+    scan_bytes: u32,
+    // Set once the store has hydrated or released this generation: no later
+    // publish binds the slot again.
+    retired: bool
+}
+
+pkg fn empty_checkpoint_read_cache() -> CheckpointReadCache {
+    let zero_extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
+    CheckpointReadCache(
+        store: store.StoreId(hi: 0, lo: 0),
+        index: page_layout.CheckpointRoot(pack: 0, node: zero_extent),
+        size: 0,
+        frames: zero_extent,
+        packs: zero_extent,
+        index_raw: None,
+        packs_raw: map.new(),
+        nodes: map.new(),
+        decoded: map.new(),
+        cached_bytes: 0,
+        scan_bytes: 0,
+        retired: false,
+    )
+}
+
+// What a generation's slot holds once the store has hydrated or released it.
+pkg fn retired_checkpoint_read_cache() -> CheckpointReadCache {
+    let mut cache = empty_checkpoint_read_cache()
+    cache.retired = true
+    cache
+}
+
+pkg fn checkpoint_read_cache_matches(
+    cache: CheckpointReadCache,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+) -> bool {
+    cache.index.pack != 0
+        && types.same(cache.store.hi, cache.store.lo, store.hi, store.lo)
+        && cache.index == index
+}
+
+// The cached page at `ptr` or BLOB at `body`, once the frame is the one named.
+pkg fn decoded_page(
+    decoded: Map[(u64, u64), Arc[format.TieredFrame]],
+    ptr: page_layout.PagePtr,
+) -> Option[Arc[page_layout.Page]] {
+    let id = format.tiered_frame_id(TieredPage(ptr))
+    match map.get(decoded, (id.pack, id.offset)) {
+        Some(frame) if frame.identity == id => match frame.payload {
+            TieredImage(page) => Some(arc.share(page)),
+            TieredValue(_) => None,
+        },
+        _ => None,
+    }
+}
+
+pkg fn decoded_blob(
+    decoded: Map[(u64, u64), Arc[format.TieredFrame]],
+    body: page_layout.BlobRef,
+) -> Option[Arc[Bytes]] {
+    let id = format.tiered_frame_id(TieredBlob(body))
+    match map.get(decoded, (id.pack, id.offset)) {
+        Some(frame) if frame.identity == id => match frame.payload {
+            TieredValue(raw) => Some(arc.share(raw)),
+            TieredImage(_) => None,
+        },
+        _ => None,
+    }
+}
+
+// Records one decoded frame for the next publish. The cache takes no BLOB over
+// its cap, and a frame that cannot be reserved is only not cached.
+pkg fn record_decoded(
+    mut decoded: Map[(u64, u64), Arc[format.TieredFrame]],
+    frame: Arc[format.TieredFrame],
+) -> bool {
+    if let TieredValue(raw) = view frame.payload {
+        if list.len(raw) > CACHED_BLOB_MAX_BYTES {
+            return false
+        }
+    }
+    if let Error(_) = map.try_reserve(mut decoded, 1) {
+        return false
+    }
+    map.insert(mut decoded, (frame.identity.pack, frame.identity.offset), arc.share(frame))
+    true
+}
+
+pkg fn seed_checkpoint_read_cache(
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    initial: CheckpointCache,
+) -> CheckpointReadCache {
+    let mut nodes: Map[u64, Arc[CheckpointCacheNode]] = map.new()
+    let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
+    let mut total_bytes = 0u64
+    let index_raw: Option[Arc[Bytes]] = match view initial.index_raw {
+        Some(raw) => {
+            let fit = read_cache_fit(
+                list.len(raw),
+                CACHED_INDEX_MAX_BYTES,
+                Skip,
+                total_bytes,
+                CHECKPOINT_READ_CACHE_MAX_BYTES,
+            )
+            if let Admit(charge) = fit {
+                total_bytes += charge
+                Some(arc.share(raw))
+            } else {
+                None
+            }
+        },
+        None => None,
+    }
+    if map.len(initial.packs_raw) != 0 {
+        if let Ok(()) = map.try_reserve(mut packs_raw, map.len(initial.packs_raw)) {
+            for (seq, raw) in initial.packs_raw {
+                let fit = read_cache_fit(
+                    list.len(raw),
+                    CACHED_PACK_MAX_BYTES,
+                    Skip,
+                    total_bytes,
+                    CHECKPOINT_READ_CACHE_MAX_BYTES,
+                )
+                if let Admit(charge) = fit {
+                    map.insert(mut packs_raw, seq, arc.share(raw))
+                    total_bytes += charge
+                }
+            }
+        }
+    }
+    if let Ok(()) = map.try_reserve(mut nodes, list.len(initial.nodes)) {
+        for node in initial.nodes {
+            let fit = read_cache_fit(
+                list.len(node.raw),
+                CHECKPOINT_READ_CACHE_MAX_BYTES,
+                Stop,
+                total_bytes,
+                CHECKPOINT_READ_CACHE_MAX_BYTES,
+            )
+            let Admit(charge) = fit else {
+                break
+            }
+            map.insert(
+                mut nodes,
+                node.offset,
+                arc
+                    .new(CheckpointCacheNode(
+                    offset: node.offset,
+                    raw: clone(node.raw),
+                    level: node.level,
+                    count: node.count,
+                    stride: node.stride,
+                )),
+            )
+            total_bytes += charge
+        }
+    }
+    CheckpointReadCache(
+        store,
+        index,
+        size: initial.size,
+        frames: initial.frames,
+        packs: initial.packs,
+        index_raw: take index_raw,
+        packs_raw: take packs_raw,
+        nodes: take nodes,
+        decoded: map.new(),
+        cached_bytes: int.narrow(total_bytes),
+        scan_bytes: 0,
+        retired: false,
+    )
+}
+
+// The admission ceiling for one publish into a cache holding `cached` bytes,
+// `scanned` of them from scans.
+fn checkpoint_read_cache_limit(cached: u64, scanned: u64, scan: bool) -> u64 noalloc {
+    if !scan {
+        return CHECKPOINT_READ_CACHE_MAX_BYTES
+    }
+    let room = CHECKPOINT_READ_CACHE_SCAN_BYTES -
+        order.min(scanned, CHECKPOINT_READ_CACHE_SCAN_BYTES)
+    order.min(CHECKPOINT_READ_CACHE_MAX_BYTES, cached + room)
+}
+
+// Whether a matching held cache takes any incoming entry, walking the merge's
+// order and stopping at the first admission, before any held map is copied.
+fn checkpoint_read_cache_admits_any(
+    held: CheckpointReadCache,
+    limit: u64,
+    index_raw: Option[Arc[Bytes]],
+    new_packs: Map[u64, Arc[Bytes]],
+    new_nodes: Map[u64, Arc[CheckpointCacheNode]],
+    new_frames: Map[(u64, u64), Arc[format.TieredFrame]],
+) -> bool noalloc {
+    let cached: u64 = int.widen(held.cached_bytes)
+    // A full cache takes no page or BLOB, not even a zero-length one.
+    if cached >= limit
+        && option.is_none(index_raw)
+        && map.len(new_packs) == 0
+        && map.len(new_nodes) == 0 {
+        return false
+    }
+    if let Some(raw) = view index_raw {
+        if let Admit(
+            _,
+        ) = checkpoint_read_cache_index_admission(held.index_raw, raw, cached, limit) {
+            return true
+        }
+    }
+    for (seq, raw) in new_packs {
+        match checkpoint_read_cache_bytes_admission(
+            held.packs_raw,
+            seq,
+            raw,
+            CACHED_PACK_MAX_BYTES,
+            cached,
+            limit,
+        ) {
+            Admit(_) => return true,
+            Skip => continue,
+            Stop => break,
+        }
+    }
+    for (offset, node) in new_nodes {
+        match checkpoint_read_cache_node_admission(held.nodes, offset, node.raw, cached, limit) {
+            Admit(_) => return true,
+            Skip => continue,
+            Stop => break,
+        }
+    }
+    for blobs in [false, true] {
+        for (key, frame) in new_frames {
+            if is_blob_frame(frame) != blobs {
+                continue
+            }
+            match checkpoint_read_cache_frame_admission(held.decoded, key, frame, cached, limit) {
+                Admit(_) => return true,
+                Skip => continue,
+                Stop => break,
+            }
+        }
+    }
+    false
+}
+
+// `scan` marks a publish from a scan or cursor, which admits only up to
+// CHECKPOINT_READ_CACHE_SCAN_BYTES across the generation.
+pkg fn publish_checkpoint_read_cache(
+    slot: Latest[CheckpointReadCache],
+    scan: bool,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    size: u64,
+    frames: page_layout.CheckpointExtent,
+    packs: page_layout.CheckpointExtent,
+    take index_raw: Option[Arc[Bytes]],
+    take new_packs: Map[u64, Arc[Bytes]],
+    take new_nodes: Map[u64, Arc[CheckpointCacheNode]],
+    take new_frames: Map[(u64, u64), Arc[format.TieredFrame]],
+) {
+    if option.is_none(index_raw)
+        && map.len(new_packs) == 0
+        && map.len(new_nodes) == 0
+        && map.len(new_frames) == 0 {
+        return ()
+    }
+    let held = latest.read(slot)
+    let matched = checkpoint_read_cache_matches(held, store, index)
+    // Only an unbound slot takes a generation it does not hold: a publish
+    // for another generation, or after this one retired, is refused.
+    if !matched && (held.retired || held.index.pack != 0) {
+        return ()
+    }
+    let limit = if matched {
+        checkpoint_read_cache_limit(int.widen(held.cached_bytes), int.widen(held.scan_bytes), scan)
+    } else {
+        checkpoint_read_cache_limit(0, 0, scan)
+    }
+    if matched
+        && !checkpoint_read_cache_admits_any(
+            held,
+            limit,
+            index_raw,
+            new_packs,
+            new_nodes,
+            new_frames,
+        ) {
+        return ()
+    }
+    let mut merged = if matched {
+        let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
+        if let Error(
+            _,
+        ) = map.try_reserve(mut packs_raw, map.len(held.packs_raw) + map.len(new_packs)) {
+            return ()
+        }
+        for (seq, raw) in held.packs_raw {
+            map.insert(mut packs_raw, seq, arc.share(raw))
+        }
+        let mut nodes: Map[u64, Arc[CheckpointCacheNode]] = map.new()
+        if let Error(_) = map.try_reserve(mut nodes, map.len(held.nodes) + map.len(new_nodes)) {
+            return ()
+        }
+        for (offset, node) in held.nodes {
+            map.insert(mut nodes, offset, arc.share(node))
+        }
+        let mut decoded: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+        if let Error(
+            _,
+        ) = map.try_reserve(mut decoded, map.len(held.decoded) + map.len(new_frames)) {
+            return ()
+        }
+        for (key, frame) in held.decoded {
+            map.insert(mut decoded, key, arc.share(frame))
+        }
+        let held_raw = match view held.index_raw {
+            Some(raw) => Some(arc.share(raw)),
+            None => None,
+        }
+        CheckpointReadCache(
+            store,
+            index,
+            size: held.size,
+            frames: held.frames,
+            packs: held.packs,
+            index_raw: take held_raw,
+            packs_raw: take packs_raw,
+            nodes: take nodes,
+            decoded: take decoded,
+            cached_bytes: held.cached_bytes,
+            scan_bytes: held.scan_bytes,
+            retired: false,
+        )
+    } else {
+        CheckpointReadCache(
+            store,
+            index,
+            size,
+            frames,
+            packs,
+            index_raw: None,
+            packs_raw: map.new(),
+            nodes: map.new(),
+            decoded: map.new(),
+            cached_bytes: 0,
+            scan_bytes: 0,
+            retired: false,
+        )
+    }
+    let before: u64 = int.widen(merged.cached_bytes)
+    let mut cached = before
+    let mut changed = !matched
+    if let Some(take raw) = take index_raw {
+        if let Admit(
+            charge,
+        ) = checkpoint_read_cache_index_admission(merged.index_raw, raw, cached, limit) {
+            merged.index_raw = Some(take raw)
+            cached += charge
+            changed = true
+        }
+    }
+    for (seq, pack_raw) in new_packs {
+        let charge = match checkpoint_read_cache_bytes_admission(
+            merged.packs_raw,
+            seq,
+            pack_raw,
+            CACHED_PACK_MAX_BYTES,
+            cached,
+            limit,
+        ) {
+            Admit(charge) => charge,
+            Skip => continue,
+            Stop => break,
+        }
+        if let Ok(()) = map.try_reserve(mut merged.packs_raw, 1) {
+            map.insert(mut merged.packs_raw, seq, arc.share(pack_raw))
+            cached += charge
+            changed = true
+        }
+    }
+    for (offset, node) in new_nodes {
+        let charge = match checkpoint_read_cache_node_admission(
+            merged.nodes,
+            offset,
+            node.raw,
+            cached,
+            limit,
+        ) {
+            Admit(charge) => charge,
+            Skip => continue,
+            Stop => break,
+        }
+        if let Ok(()) = map.try_reserve(mut merged.nodes, 1) {
+            map.insert(mut merged.nodes, offset, arc.share(node))
+            cached += charge
+            changed = true
+        }
+    }
+    for blobs in [false, true] {
+        for (key, frame) in new_frames {
+            if is_blob_frame(frame) != blobs {
+                continue
+            }
+            let charge = match checkpoint_read_cache_frame_admission(
+                merged.decoded,
+                key,
+                frame,
+                cached,
+                limit,
+            ) {
+                Admit(charge) => charge,
+                Skip => continue,
+                Stop => break,
+            }
+            if let Ok(()) = map.try_reserve(mut merged.decoded, 1) {
+                map.insert(mut merged.decoded, key, arc.share(frame))
+                cached += charge
+                changed = true
+            }
+        }
+    }
+    merged.cached_bytes = int.narrow(cached)
+    if scan {
+        merged.scan_bytes += int.narrow(cached - before)
+    }
+    if changed {
+        latest.publish(slot, arc.new(take merged))
+    }
+}

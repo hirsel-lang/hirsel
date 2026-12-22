@@ -505,3 +505,127 @@ fn checkpoint_cache_retired_generation_stays_out_of_the_read_cache(
     }
     Ok(())
 }
+
+// 256 external BLOBs of 8 KiB: 2 MiB that the read cache can hold whole.
+fn adm_kept_blobs() -> AdmShape {
+    AdmShape(pack_bytes: 1048576, bulk_rows: 256, bulk_value: 8192)
+}
+
+// Reads every bulk row in one `look`, by a range either way or by key, and
+// returns how many times its body ran.
+fn adm_look(
+    db: Db,
+    t: Table[u64, Bytes],
+    shape: AdmShape,
+    access: AdmAccess,
+) -> Result[u64, Error] waits {
+    let rd = reader(db)?
+    let snap = snapshot(db)
+    let runs: core.Cell[u64] = cell.new(0)
+    let looked = look_scoped(
+        rd,
+        snap,
+        None,
+        scoped fn(tx: Tx) -> Result[u64, Error] {
+            let _ = cell.replace(runs, cell.get(runs) + 1)
+            adm_look_rows(tx, t, shape, access)
+        },
+    )?
+    let Seen(seen) = looked else {
+        fail("admission look stopped")
+    }
+    if clone(seen.value)? != shape.bulk_rows {
+        fail("admission look missed rows")
+    }
+    Ok(cell.get(runs))
+}
+
+type AdmAccess = Forward | Backward | Keys
+
+fn adm_look_rows(
+    tx: Tx,
+    t: Table[u64, Bytes],
+    shape: AdmShape,
+    access: AdmAccess,
+) -> Result[u64, Error] {
+    let n = shape.bulk_rows
+    let mut seen = 0u64
+    if let Keys = access {
+        let mut keys: List[u64] = list.with_capacity(n)
+        for key in 0 .. n {
+            list.push(mut keys, key)
+        }
+        for found in fetch_many(tx, t, keys)? {
+            if found != Some(adm_value(seen, shape.bulk_value, 71u8)) {
+                fail("admission look mismatch at \(seen)")
+            }
+            seen += 1
+        }
+        return Ok(seen)
+    }
+    let backward = if let Backward = access {
+        true
+    } else {
+        false
+    }
+    let mut rows = if backward {
+        range_reverse(tx, t, Included(0u64), Excluded(n))?
+    } else {
+        range(tx, t, Included(0u64), Excluded(n))?
+    }
+    while let Some((k, v)) = next_in(tx, mut rows)? forever {
+        let key = if backward {
+            n - 1 - seen
+        } else {
+            seen
+        }
+        if k != key || v != adm_value(key, shape.bulk_value, 71u8) {
+            fail("admission look mismatch at \(key)")
+        }
+        seen += 1
+    }
+    Ok(seen)
+}
+
+// A look over N cold external rows of a reopened store costs its body O(log N)
+// runs, not one per frame, and once its frames are cached one run and no file
+// read. Each demand of a scan doubles the frames it reads ahead, so k demands
+// cover 8 * (2^k - 1) of them. Reading by key names every key at once: one
+// demand per tree level, one for the BLOBs. No read hydrates the checkpoint.
+@test
+fn checkpoint_look_reruns_grow_logarithmically(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let shape = adm_kept_blobs()
+    let image = adm_image(tasks, c, r, shape)?
+    let accesses: List[AdmAccess] = [Forward, Backward, Keys]
+    let mut covered = 0u64
+    let mut demands = 0u64
+    while covered < 2 * shape.bulk_rows limit shape.bulk_rows {
+        covered = covered * 2 + 8
+        demands += 1
+    }
+    for access in accesses {
+        let mut m = adm_mount(tasks, c, clone(image))?
+        let mut options = adm_options(shape)
+        options.create = false
+        let mut db = open_funded(tasks, m.store, c, r, options)?
+        let tables = adm_reopened(mut db)?
+        adm_mark(mut m, c)?
+        let cold = adm_look(db, tables.bulk, shape, access)?
+        adm_mark(mut m, c)?
+        let warm = adm_look(db, tables.bulk, shape, access)?
+        adm_mark(mut m, c)?
+        let lazy = has_lazy_checkpoint(db)
+        close(take db)?
+        let phases = adm_phases(take m)
+        if !lazy || cold > demands + 1 || warm != 1 || phases[2].reads != 0 {
+            fail(
+                "checkpoint look: lazy \(lazy), \(cold) cold runs over \(demands) demands, \(warm) warm runs reading \(phases[2].reads) files",
+            )
+        }
+    }
+    Ok(())
+}

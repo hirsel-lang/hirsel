@@ -10,8 +10,7 @@ pkg opaque type CheckpointCursor: send {
     reader: Option[CheckpointReader],
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
     shared: Option[Arc[pages.CheckpointReadCache]],
-    local_pages: Map[u64, Arc[page_layout.Page]],
-    local_blobs: Map[u64, Arc[Bytes]],
+    local: Map[(u64, u64), Arc[format.TieredFrame]],
     dirty_frames: u64,
     path: String,
     low: Bytes,
@@ -59,32 +58,21 @@ fn push_hot_position(
     Ok(())
 }
 
-fn cursor_cached_page(cursor: CheckpointCursor, stamp: u64) -> Option[Arc[page_layout.Page]] {
-    if let Some(hit) = map.get(cursor.local_pages, stamp) {
-        return Some(arc.share(hit))
+fn cursor_cached_page(
+    cursor: CheckpointCursor,
+    ptr: page_layout.PagePtr,
+) -> Option[Arc[page_layout.Page]] {
+    if let Some(take hit) = pages.decoded_page(cursor.local, ptr) {
+        return Some(take hit)
     }
-    if let Some(held) = view cursor.shared {
-        if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
-            if let Some(hit) = map.get(held.pages, stamp) {
-                return Some(arc.share(hit))
-            }
-        }
-    }
-    None
+    checkpoint_cached_page(cursor.shared, cursor.tree, ptr)
 }
 
-fn cursor_cached_blob(cursor: CheckpointCursor, stamp: u64) -> Option[Arc[Bytes]] {
-    if let Some(hit) = map.get(cursor.local_blobs, stamp) {
-        return Some(arc.share(hit))
+fn cursor_cached_blob(cursor: CheckpointCursor, body: page_layout.BlobRef) -> Option[Arc[Bytes]] {
+    if let Some(take hit) = pages.decoded_blob(cursor.local, body) {
+        return Some(take hit)
     }
-    if let Some(held) = view cursor.shared {
-        if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
-            if let Some(hit) = map.get(held.blobs, stamp) {
-                return Some(arc.share(hit))
-            }
-        }
-    }
-    None
+    checkpoint_cached_blob(cursor.shared, cursor.tree, body)
 }
 
 fn cursor_ensure_reader(d: Dir, mut cursor: CheckpointCursor) -> Result[(), store.Error] waits {
@@ -111,13 +99,12 @@ fn cursor_flush_cache(mut cursor: CheckpointCursor, force: bool) {
     if !force && !has_dirty_bulk && cursor.dirty_frames < CURSOR_PUBLISH_BATCH {
         return ()
     }
-    let new_pages = replace(mut cursor.local_pages, map.new())
-    let new_blobs = replace(mut cursor.local_blobs, map.new())
+    let new_frames = replace(mut cursor.local, map.new())
     cursor.dirty_frames = 0
     if let Some(mut reader) = cursor.reader {
-        reader_publish_cache(mut reader, slot, true, take new_pages, take new_blobs)
+        reader_publish_cache(mut reader, slot, true, take new_frames)
         cursor.shared = Some(latest.read(slot))
-    } else if map.len(new_pages) != 0 || map.len(new_blobs) != 0 {
+    } else if map.len(new_frames) != 0 {
         let held = latest.read(slot)
         if pages.checkpoint_read_cache_matches(held, cursor.tree.store, cursor.tree.index) {
             pages.publish_checkpoint_read_cache(
@@ -131,8 +118,7 @@ fn cursor_flush_cache(mut cursor: CheckpointCursor, force: bool) {
                 None,
                 map.new(),
                 map.new(),
-                take new_pages,
-                take new_blobs,
+                take new_frames,
             )
             cursor.shared = Some(latest.read(slot))
         }
@@ -162,7 +148,7 @@ fn push_checkpoint_position(
     if ptr.stamp == 0 || ptr.stamp >= cursor.tree.next_stamp {
         return Error(format.disk_fault(path, ptr.offset, Malformed))
     }
-    if let Some(take cached_page) = cursor_cached_page(cursor, ptr.stamp) {
+    if let Some(take cached_page) = cursor_cached_page(cursor, ptr) {
         let level = page_layout.level(page_layout.image_of(cached_page))
         if level >= 65 || (option.is_some(height) && height != Some(level)) {
             return Error(format.disk_fault(path, ptr.offset, Malformed))
@@ -183,8 +169,12 @@ fn push_checkpoint_position(
         Error(_) => return Error(format.disk_fault(path, ptr.offset, Malformed)),
     }
     if option.is_some(cursor.cache_slot) {
-        if let Ok(()) = map.try_reserve(mut cursor.local_pages, 1) {
-            map.insert(mut cursor.local_pages, ptr.stamp, arc.share(page))
+        let frame = arc
+            .new(format.TieredFrame(
+            identity: format.tiered_frame_id(TieredPage(ptr)),
+            payload: TieredImage(arc.share(page)),
+        ))
+        if pages.record_decoded(mut cursor.local, frame) {
             cursor.dirty_frames += 1
         }
         cursor_flush_cache(mut cursor, false)
@@ -224,8 +214,7 @@ pkg fn checkpoint_cursor_cached(
         reader: None,
         cache_slot: take cache_slot,
         shared: take shared,
-        local_pages: map.new(),
-        local_blobs: map.new(),
+        local: map.new(),
         dirty_frames: 0,
         path: take path,
         low: list.new(),
@@ -363,7 +352,7 @@ pkg fn checkpoint_next(
         Some(ResidentValue(data)) => clone(data),
         Some(ExternalValue(body)) => {
             check_external_body(mut cursor, body)?
-            if let Some(take cached_blob) = cursor_cached_blob(cursor, body.stamp) {
+            if let Some(take cached_blob) = cursor_cached_blob(cursor, body) {
                 clone(cached_blob)
             } else {
                 if let Error(take e) = cursor_ensure_reader(d, mut cursor) {
@@ -381,9 +370,13 @@ pkg fn checkpoint_next(
                         return Error(take e)
                     },
                 }
-                if option.is_some(cursor.cache_slot) && list.len(blob_arc) <= 262144 {
-                    if let Ok(()) = map.try_reserve(mut cursor.local_blobs, 1) {
-                        map.insert(mut cursor.local_blobs, body.stamp, arc.share(blob_arc))
+                if option.is_some(cursor.cache_slot) {
+                    let frame = arc
+                        .new(format.TieredFrame(
+                        identity: format.tiered_frame_id(TieredBlob(body)),
+                        payload: TieredValue(arc.share(blob_arc)),
+                    ))
+                    if pages.record_decoded(mut cursor.local, frame) {
                         cursor.dirty_frames += 1
                     }
                     cursor_flush_cache(mut cursor, false)

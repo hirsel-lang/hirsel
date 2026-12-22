@@ -14,11 +14,7 @@ fn drive_inline[R, A](
     take carry: txn.CallRun,
     body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
 ) -> Result[InlineStage[R, A], Error] waits {
-    let read_cache: Option[Latest[pages.CheckpointReadCache]] = match view db.disk {
-        Some(disk) => Some(latest.handle(disk.lazy_read_cache)),
-        None => None,
-    }
-    let mut pin_session = manifest.new_checkpoint_pin_session(take read_cache)
+    let mut pin_session = manifest.new_checkpoint_pin_session(store_read_cache(db))
     let result = drive_inline_in_session(
         mut db,
         b,
@@ -126,6 +122,7 @@ fn drive_inline_in_session[R, A](
             call_pin_partition(db),
             pager.tiered_window(call.pins),
         )
+        let lent = call_lent_frames(db, i, call.pins)
         let (
             take staged,
             unused,
@@ -137,7 +134,10 @@ fn drive_inline_in_session[R, A](
             keep_reply,
             force_frame,
             attempt,
-            call.pins.frames,
+            match view lent {
+                Some(cache) => view cache.decoded,
+                None => view call.pins.frames,
+            },
             body,
         )
         let Some(state) = pager.call_attempt_finish(take attempt) else {
@@ -178,6 +178,9 @@ fn drive_inline_in_session[R, A](
                     site: site,
                 )))))
             }
+        }
+        if let Some(AttemptMiss(_)) = state.stopped {
+            pager.checkpoint_keep_lent(mut call.pins, lent)?
         }
         match retry_inline_stopped(
             mut db,
@@ -545,38 +548,14 @@ fn deliver_call_miss(
     mut pending: Option[(format.TieredTarget, Error)],
 ) -> Result[(), Error] waits {
     if let SeekCheckpoint(tree, domain) = view state.seek {
-        let (
-            cache0,
-            read_cache,
-        ): (
-            Option[Arc[pages.CheckpointCache]],
-            Option[Latest[pages.CheckpointReadCache]],
-        ) = match view db.disk {
-            Some(disk) => (clone(disk.lazy_index_cache), Some(latest.handle(disk.lazy_read_cache))),
-            None => (None, None),
-        }
-        let mut cache = cache0
-        deliver_checkpoint_miss(
+        return deliver_checkpoint_miss(
             log_directory(db)?,
             tree,
             domain,
             state,
             mut pins,
-            mut cache,
-            read_cache,
-        )?
-        if let Some(take updated) = take cache {
-            let mut next_cache: Option[Arc[pages.CheckpointCache]] = Some(take updated)
-            edit_disk(
-                mut db.disk,
-                scoped fn(mut disk: DiskState) {
-                    if let Some(take ready) = replace(mut next_cache, None) {
-                        disk.lazy_index_cache = Some(take ready)
-                    }
-                },
-            )
-        }
-        return Ok(())
+            store_read_cache(db),
+        )
     }
     let SeekKey(sought) = view state.seek else {
         fail("store: a call's miss has no seek key")
@@ -598,6 +577,8 @@ fn deliver_call_miss(
     )
 }
 
+// Pins the missed frame and the frames its batch added. The batch only saves
+// reruns: a frame it cannot load is left for its own miss, which reports why.
 fn deliver_checkpoint_miss_in_session(
     d: Dir,
     tree: pages.DirectoryTree,
@@ -619,6 +600,17 @@ fn deliver_checkpoint_miss_in_session(
     }
     pins.faults = int.saturating_add(pins.faults, 1)
     pins.demands = int.saturating_add(pins.demands, 1)
+    for path in state.gather.paths {
+        let Ok(
+            joined,
+        ) = manifest.checkpoint_pin_in_session(d, tree, domain, path.target, mut session) else {
+            break
+        }
+        let Ok(true) = pager.checkpoint_install_pin(mut pins, root, joined) else {
+            break
+        }
+        pins.faults = int.saturating_add(pins.faults, 1)
+    }
     Ok(())
 }
 
@@ -628,30 +620,56 @@ fn deliver_checkpoint_miss(
     domain: page_layout.Domain,
     state: pager.TieredTouchSet,
     mut pins: pager.TieredPins,
-    mut cache: Option[Arc[pages.CheckpointCache]],
-    read_cache: Option[Latest[pages.CheckpointReadCache]],
+    take read_cache: Option[Latest[pages.CheckpointReadCache]],
 ) -> Result[(), Error] waits {
-    let Some(AttemptMiss(target)) = view state.stopped else {
-        fail("checkpoint delivery without a missed frame")
-    }
-    let frame = manifest.checkpoint_pin_cached_shared(
+    let mut session = manifest.new_checkpoint_pin_session(take read_cache)
+    let delivered = deliver_checkpoint_miss_in_session(
         d,
         tree,
         domain,
-        target,
-        mut cache,
-        read_cache,
-    )?
-    let root = clone(pins.root)
-    if !pager.checkpoint_install_pin(mut pins, root, frame)? {
-        return Error(Full(Cache(Capacity(
-            requested: state.touched_bytes,
-            available: pins.partition,
-        ))))
+        state,
+        mut pins,
+        mut session,
+    )
+    let closed = manifest.finish_checkpoint_pin_session(take session)
+    delivered?
+    closed
+}
+
+fn store_read_cache(db: Db) -> Option[Latest[pages.CheckpointReadCache]] {
+    match view db.disk {
+        Some(disk) => Some(latest.handle(disk.lazy_read_cache)),
+        None => None,
     }
-    pins.faults = int.saturating_add(pins.faults, 1)
-    pins.demands = int.saturating_add(pins.demands, 1)
-    Ok(())
+}
+
+// The checkpoint cache an attempt reads in place of its call's pins: a call
+// that holds no pin yet starts from the frames earlier reads decoded, so one
+// whose frames are all there runs its body once.
+fn lent_frames(
+    read_cache: Option[Latest[pages.CheckpointReadCache]],
+    primary: pages.PageTree,
+    pins: pager.TieredPins,
+) -> Option[Arc[pages.CheckpointReadCache]] {
+    let (Some(slot), Some(tree)) = (view read_cache, view primary.checkpoint) else {
+        return None
+    }
+    if map.len(pins.frames) != 0 {
+        return None
+    }
+    let cache = latest.read(slot)
+    if !pages.checkpoint_read_cache_matches(cache, tree.store, tree.index) {
+        return None
+    }
+    Some(take cache)
+}
+
+fn call_lent_frames(
+    db: Db,
+    i: u64,
+    pins: pager.TieredPins,
+) -> Option[Arc[pages.CheckpointReadCache]] {
+    lent_frames(store_read_cache(db), pages.holder_heads(db.holders)[i].roots.collections, pins)
 }
 
 // One serve attempt over the pin map `drive_served` holds. A latched
@@ -1198,10 +1216,22 @@ fn look_with_session[R](
         } else {
             None
         }
+        let lent = lent_frames(r.lazy_cache, snap.roots.collections, pins)
         let (
             take looked,
             unused,
-        ) = look_attempt_scoped(snap, remaining, body, attempt, pins.frames, pins.faults, app)
+        ) = look_attempt_scoped(
+            snap,
+            remaining,
+            body,
+            attempt,
+            match view lent {
+                Some(cache) => view cache.decoded,
+                None => view pins.frames,
+            },
+            pins.faults,
+            app,
+        )
         let Some(state) = pager.call_attempt_finish(take attempt) else {
             return Ok(take looked)
         }
@@ -1250,6 +1280,7 @@ fn look_with_session[R](
                 continue
             },
             Some(AttemptMiss(target)) => {
+                pager.checkpoint_keep_lent(mut pins, lent)?
                 if let SeekCheckpoint(tree, domain) = view state.seek {
                     deliver_checkpoint_miss_in_session(
                         snapshot_checkpoint_dir(snap)?,

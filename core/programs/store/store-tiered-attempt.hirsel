@@ -61,10 +61,15 @@ pkg type TieredPath: send {
 // `fetch_many`'s batch (§13.3 "Batched point misses"). While `on`, a point
 // read keeps resolving after the latch: each later miss adds its path to
 // `paths`, counted as a first touch, until a touch would pass the partition
-// and `full` ends the batch. `seek` is the key of the read in progress.
+// and `full` ends the batch. `seek` is the key of the read in progress. Under a
+// checkpoint seek the batch ends at `limit` touched bytes or once `room` frames
+// joined it: the partition alone bounds the keys a read names, and the
+// attempt's window what it reads ahead.
 type TieredGather: send {
     on: bool,
     full: bool,
+    room: u64,
+    limit: u64,
     seek: Bytes,
     values: TieredValues,
     paths: List[TieredPath]
@@ -108,6 +113,8 @@ fn tiered_touch_set(partition: u64) -> TieredTouchSet {
         gather: TieredGather(
             on: false,
             full: false,
+            room: 0,
+            limit: 0,
             seek: list.new(),
             values: ValuesNone,
             paths: list.new(),
@@ -206,6 +213,10 @@ fn tiered_touch_entry(mut a: TieredTouchSet, take t: TieredTouch) -> bool {
     }
     if a.resident_only || checkpoint_seek {
         if let Some(take target) = take miss {
+            // A batch that meets this frame again does not demand it twice.
+            if let Ok(()) = map.try_reserve(mut a.stamps, 1) {
+                map.insert(mut a.stamps, stamp, ())
+            }
             a.miss_source = a.source
             a.stopped = Some(AttemptMiss(take target))
             return false
@@ -246,21 +257,39 @@ fn tiered_gather_touch(
     payload: u64,
     take miss: Option[format.TieredTarget],
 ) -> bool {
-    let batching = match (a.stopped, view a.seek) {
-        (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => false,
-        (Some(AttemptMiss(_)), _) => a.gather.on && !a.gather.full,
+    let batching = match a.stopped {
+        Some(AttemptMiss(_)) => a.gather.on && !a.gather.full,
         _ => false,
     }
     if !batching {
         return false
     }
+    let checkpoint = if let SeekCheckpoint(_, _) = view a.seek {
+        true
+    } else {
+        false
+    }
     let first = !map.contains(a.stamps, stamp)
+    if checkpoint {
+        if !first {
+            return option.is_none(miss)
+        }
+        if a.gather.room == 0 {
+            a.gather.full = true
+            return false
+        }
+    }
     let total = if first {
         int.saturating_add(a.touched_bytes, 16 + payload)
     } else {
         a.touched_bytes
     }
-    if total > a.partition {
+    let limit = if checkpoint {
+        a.gather.limit
+    } else {
+        a.partition
+    }
+    if total > limit {
         a.gather.full = true
         return false
     }
@@ -269,6 +298,9 @@ fn tiered_gather_touch(
             a.gather.full = true
             return false
         }
+    }
+    if checkpoint {
+        a.gather.room -= 1
     }
     let Some(take target) = take miss else {
         if first {
@@ -301,6 +333,37 @@ fn tiered_gather_touch(
 fn tiered_gather_entry(mut a: TieredTouchSet, take on: bool) {
     tiered_settle(mut a)
     a.gather.on = on
+    a.gather.room = 18446744073709551615
+    a.gather.limit = a.partition
+}
+
+// The bytes one frame of a checkpoint read-ahead may average.
+const CHECKPOINT_AHEAD_FRAME: u64 = 16384
+
+fn tiered_gather_ahead_entry(mut a: TieredTouchSet, take nothing: ()) {
+    tiered_gather_entry(mut a, true)
+    let ahead = int.saturating_mul(a.sibling_window, CHECKPOINT_AHEAD_FRAME)
+    a.gather.room = a.sibling_window
+    a.gather.limit = order.min(a.partition, int.saturating_add(a.touched_bytes, ahead))
+}
+
+// Starts a batch for frames a read has not asked for yet. A checkpoint seek
+// takes no more of them than the attempt's window, which doubles per demand.
+pkg fn tiered_gather_ahead(attempt: core.Cell[TieredTouchSet]) {
+    cell.with(attempt, (), tiered_gather_ahead_entry)
+}
+
+fn tiered_checkpoint_missed_entry(mut a: TieredTouchSet, take nothing: ()) -> bool {
+    tiered_settle(mut a)
+    match (a.stopped, view a.seek) {
+        (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => !a.gather.on && !a.gather.full,
+        _ => false,
+    }
+}
+
+// Whether a checkpoint seek latched a miss outside any batch.
+fn tiered_checkpoint_missed(attempt: core.Cell[TieredTouchSet]) -> bool {
+    cell.with(attempt, (), tiered_checkpoint_missed_entry)
 }
 
 fn tiered_source_entry(mut a: TieredTouchSet, take source: u64) {
@@ -324,18 +387,17 @@ pkg fn tiered_sibling_window(attempt: core.Cell[TieredTouchSet]) -> u64 {
     cell.with(attempt, (), tiered_window_entry)
 }
 
-// Starts or ends a batch: `fetch_many`'s, or an index walk's.
+// Starts or ends a batch over the keys a read names, as `fetch_many` does.
 pkg fn tiered_gather(attempt: core.Cell[TieredTouchSet], on: bool) {
     cell.with(attempt, on, tiered_gather_entry)
 }
 
 fn tiered_blocked_entry(mut a: TieredTouchSet, take nothing: ()) -> bool {
     tiered_settle(mut a)
-    match (a.stopped, view a.seek) {
-        (None, _) => false,
-        (Some(AttemptMiss(_)), SeekCheckpoint(_, _)) => true,
-        (Some(AttemptMiss(_)), _) => !a.gather.on || a.gather.full,
-        (Some(_), _) => true,
+    match a.stopped {
+        None => false,
+        Some(AttemptMiss(_)) => !a.gather.on || a.gather.full,
+        Some(_) => true,
     }
 }
 
@@ -395,6 +457,20 @@ fn tiered_seek_entry(mut a: TieredTouchSet, take seek: TieredSeek) {
         a.values = ValuesNone
         a.ahead = NoAhead
     } else if a.gather.on {
+        // One delivery resolves through one source: a seek of another kind,
+        // checkpoint or domain waits for its own miss.
+        let joins = match (view seek, view a.seek) {
+            (
+                SeekCheckpoint(tree, domain),
+                SeekCheckpoint(latched, held),
+            ) => tree.index == latched.index && domain == held,
+            (SeekCheckpoint(_, _), _) => false,
+            (SeekKey(_) | SeekUpper, SeekCheckpoint(_, _)) => false,
+            _ => true,
+        }
+        if !joins {
+            a.gather.full = true
+        }
         if let SeekKey(take key) = take seek {
             a.gather.seek = take key
         }
