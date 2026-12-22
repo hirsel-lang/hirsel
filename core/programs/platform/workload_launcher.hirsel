@@ -518,6 +518,7 @@ fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
         3 => Image("the image does not match its assembly record"),
         4 => Spawn("the group directory cannot be opened"),
         5 => Spawn("the child stream was not accepted"),
+        7 => Spawn("the launcher has no room for the child's stream"),
         _ => Spawn("the process did not start (error \(errno))"),
     }
 }
@@ -1122,14 +1123,17 @@ fn read_custody(take seed: (ReadHalf, Sender[Feed])) -> () waits {
 
 type ChildReader: send {
     op: u64,
-    input: ReadHalf,
+    input: Receiver[ReadHalf],
     // The byte bound of a single answer, or None for lifecycle frames.
     answer: Option[u64],
     to: Sender[Feed]
 }
 
 fn read_child(take seed: ChildReader) -> () waits {
-    let ChildReader(op, input: take half, answer, to: take to) = take seed
+    let ChildReader(op, input: take opened, answer, to: take to) = take seed
+    let Ok(take half) = channel.receive(opened) else {
+        return
+    }
     let mut input = take half
     let mut clean = true
     match answer {
@@ -1170,7 +1174,7 @@ fn read_child(take seed: ChildReader) -> () waits {
 
 type ChildWriter: send {
     op: u64,
-    output: WriteHalf,
+    output: Receiver[WriteHalf],
     input: Bytes,
     commands: Receiver[runner.HostCommand],
     to: Sender[Feed]
@@ -1179,11 +1183,14 @@ type ChildWriter: send {
 fn write_child(take seed: ChildWriter) -> () waits {
     let ChildWriter(
         op,
-        output: take half,
+        output: take opened,
         input: take first,
         commands: take commands,
         to: take to,
     ) = take seed
+    let Ok(take half) = channel.receive(opened) else {
+        return
+    }
     let mut output = take half
     if list.len(first) != 0 && result.is_err(net.send_all(mut output, first, b"", Never)) {
         return
@@ -1254,40 +1261,35 @@ fn start_frame(op: u64, process: Process) -> Bytes {
     custody_frame(2, op, mode, list.len(process.args) + 1 | environment << 32, body)
 }
 
+type Opening = Opened(ChildSide) | NoRoom | NoCustody
+
 // host-run accepts the child's stream while it handles the start request, so
-// the stream must be connected and named first.
-fn open_child(
-    tasks: Tasks,
-    n: Net,
-    op: u64,
-    process: Process,
-    to: Sender[Feed],
-) -> Option[ChildSide] waits {
+// the stream must be connected and named first. A stream that no start follows
+// would be taken for the next child's, so both tasks are funded before it opens.
+fn open_child(tasks: Tasks, n: Net, op: u64, process: Process, to: Sender[Feed]) -> Opening waits {
     let answer = match process.stream {
         AnswerOnly(bound) => Some(bound),
         _ => None,
     }
-    let Ok(take socket) = host.connect_unix(n, "ctl", "custody.sock", Never) else {
-        return None
-    }
-    let (take input, take half) = net.split(take socket)
-    let mut output = take half
-    let mut name: Bytes = list.new()
-    std.codec.put_u64(mut name, op)
-    if result.is_err(net.send_all(mut output, name, b"", Never)) {
-        return None
-    }
+    let (give_input, take input): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
+    let (give_output, take output): (Sender[WriteHalf], Receiver[WriteHalf]) = channel.new(1)
     let (
         commands,
         take received,
     ): (Sender[runner.HostCommand], Receiver[runner.HostCommand]) = channel.new(64)
-    let reading = task.spawn(
+    let Ok(
+        take reading,
+    ) = task.try_spawn(
         tasks,
         bytes 33554432,
         ChildReader(op, input: take input, answer, to: channel.sender(to)),
         read_child,
-    )
-    let writing = task.spawn(
+    ) else {
+        return NoRoom
+    }
+    let Ok(
+        take writing,
+    ) = task.try_spawn(
         tasks,
         bytes 33554432,
         ChildWriter(
@@ -1298,12 +1300,30 @@ fn open_child(
             to: channel.sender(to),
         ),
         write_child,
-    )
+    ) else {
+        let _ = task.cancel_join(take reading)
+        return NoRoom
+    }
     let open = match answer {
         None => Some(take commands),
         Some(_) => None,
     }
-    Some(ChildSide(commands: take open, reading: take reading, writing: take writing))
+    let side = ChildSide(commands: take open, reading: take reading, writing: take writing)
+    let Ok(take socket) = host.connect_unix(n, "ctl", "custody.sock", Never) else {
+        close_child(take side)
+        return NoCustody
+    }
+    let (take read_half, take write_half) = net.split(take socket)
+    let mut named = take write_half
+    let mut name: Bytes = list.new()
+    std.codec.put_u64(mut name, op)
+    if result.is_err(net.send_all(mut named, name, b"", Never))
+        || result.is_err(channel.try_send(give_input, take read_half))
+        || result.is_err(channel.try_send(give_output, take named)) {
+        close_child(take side)
+        return NoCustody
+    }
+    Opened(take side)
 }
 
 fn close_child(take side: ChildSide) waits {
@@ -1340,7 +1360,7 @@ pub fn serve(
             break
         }
         let mut settled: Option[u64] = None
-        let actions = match take feed {
+        let mut actions = match take feed {
             Requested(take request) => asked(mut l, take request),
             Observed(take report) => {
                 if let StreamClosed(op, _) = report {
@@ -1355,55 +1375,73 @@ pub fn serve(
                 close_child(take side)
             }
         }
-        for take action in take actions {
-            match take action {
-                Tell(event) => {
-                    running = running && send_event(output, event)
-                },
-                Resolve(op, assembly) => {
-                    let mut body: Bytes = list.new()
-                    push_text(mut body, "\(assembly:x)")
-                    let frame = custody_frame(1, op, 0, 0, body)
-                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
-                },
-                Run(op, process) => {
-                    match open_child(tasks, n, op, process, to) {
-                        Some(take side) => map.insert(mut sides, op, take side),
-                        None => {
-                            running = false
-                        },
-                    }
-                    let frame = start_frame(op, process)
-                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
-                },
-                OrderIngress(order) => {
-                    let frame = custody_frame(4, 0, 0, 0, order)
-                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
-                },
-                SignalProcess(op, kill) => {
-                    let number: u64 = if kill {
-                        9
-                    } else {
-                        15
-                    }
-                    let frame = custody_frame(3, op, number, 0, list.new())
-                    running = running && result.is_ok(net.send_all(mut custody, frame, b"", Never))
-                },
-                Write(op, take sent) => if let Some(side) = map.get(sides, op) {
-                    if let Some(commands) = side.commands {
-                        if result.is_err(channel.try_send(commands, take sent)) {
-                            for unsent in reported(mut l, CommandUnsent(op)) {
-                                if let Tell(event) = unsent {
-                                    running = running && send_event(output, event)
+        while !list.is_empty(actions) {
+            let mut next: List[Action] = list.new()
+            for take action in take actions {
+                match take action {
+                    Tell(event) => {
+                        running = running && send_event(output, event)
+                    },
+                    Resolve(op, assembly) => {
+                        let mut body: Bytes = list.new()
+                        push_text(mut body, "\(assembly:x)")
+                        let frame = custody_frame(1, op, 0, 0, body)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    Run(op, process) => {
+                        match open_child(tasks, n, op, process, to) {
+                            Opened(take side) => {
+                                map.insert(mut sides, op, take side)
+                                let frame = start_frame(op, process)
+                                running = running
+                                    && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                            },
+                            NoRoom => {
+                                for take more in reported(mut l, ProcessFailed(op, 7, 0)) {
+                                    list.push(mut next, take more)
+                                }
+                            },
+                            NoCustody => {
+                                running = false
+                            },
+                        }
+                    },
+                    OrderIngress(order) => {
+                        let frame = custody_frame(4, 0, 0, 0, order)
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    SignalProcess(op, kill) => {
+                        let number: u64 = if kill {
+                            9
+                        } else {
+                            15
+                        }
+                        let frame = custody_frame(3, op, number, 0, list.new())
+                        running = running
+                            && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                    },
+                    Write(op, take sent) => if let Some(side) = map.get(sides, op) {
+                        if let Some(commands) = side.commands {
+                            if result.is_err(channel.try_send(commands, take sent)) {
+                                for take more in reported(mut l, CommandUnsent(op)) {
+                                    list.push(mut next, take more)
                                 }
                             }
                         }
-                    }
-                },
-                DrainStream(op) => {
-                    let _ = task.spawn(tasks, bytes 65536, (c, op, channel.sender(to)), close_late)
-                },
+                    },
+                    DrainStream(op) => {
+                        let _ = task.spawn(
+                            tasks,
+                            bytes 65536,
+                            (c, op, channel.sender(to)),
+                            close_late,
+                        )
+                    },
+                }
             }
+            actions = take next
         }
     }
     for take (_, take side) in take sides {
