@@ -17,8 +17,8 @@ REALTIME = ROOT / 'core/programs/realtime_cohort'
 
 # Store content omits tests, vectors and runners. These commits supply them, subject to
 # reproducing the cohort's library roots with the same v7 bindings as core/vendor.
-REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', '49132ab9994c5661241f61fac720f0c4a6300fd7')
-QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', '325afdcd01d179c7e33813853bc2430a71e23466')
+REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', '9661e7d888ae0da5897721573f4eb74cf14d737f')
+QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', '0619e77aadbfd7136af63f67abb116c1b60ff01d')
 
 
 def verify_vendor(vendor, root):

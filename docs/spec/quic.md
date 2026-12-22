@@ -587,6 +587,11 @@ three-PTO floor. `close` sends CONNECTION_CLOSE and stays in closing for the
 profile closing period (§10.2). It sends at most one close per received datagram, no larger than the received
 byte count. Draining discards all input. The caller learns all deadlines from `poll`.
 
+Stream data that arrived in order before the peer's CONNECTION_CLOSE stays readable
+after `Closed`. `read` and `received` answer from a copy of the unread bytes until the
+application has read them or the draining period (3 PTO) ends. QUIC-9 bounds the copies.
+A local close or an idle timeout keeps nothing.
+
 ## QUIC-9: Memory and bounds
 
 The connection's configuration bounds every per-connection table for its lifetime.
@@ -639,6 +644,11 @@ A charge follows the piece or datagram through staging and requeue. It settles o
 - Reset releases discarded pieces. A piece straddling the reliable boundary stays charged.
   Datagram purges release the matching charges.
 - UDP commit or expiry releases a datagram. Closing releases everything the connection holds.
+  After a peer's close the endpoint keeps only compact copies of unread stream data
+  (QUIC-8), never the connection's tables or receive pool. The copies share 1 MiB per
+  endpoint. Past that the oldest closed connection's data is dropped and counted as
+  `UnreadEvicted`. The newest closed connection keeps its own data, which its receive
+  window already bounds.
 
 ## QUIC-10: The driver
 
