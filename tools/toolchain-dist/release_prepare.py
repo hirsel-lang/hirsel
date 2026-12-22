@@ -17,7 +17,6 @@ from release_record import check, decode, encode
 DIST = Path("tools/toolchain-dist")
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 X86 = TARGETS[0]
-STRIP = dict(zip(TARGETS, ("/usr/bin/strip", "/usr/bin/aarch64-linux-gnu-strip")))
 MEMORY_FLOOR = 25 * 10**9
 
 
@@ -78,12 +77,10 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
                   root=str(docs_trust_root) if docs_trust_root else environment.get("HIRSEL_DOCS_TRUST_ROOT") or None,
                   keys=str(docs_trust_keys) if docs_trust_keys else environment.get("HIRSEL_DOCS_TRUST_KEYS") or None)
     invoke(*plan["assemble"], env=environment)
-    for name, destination, worker in plan["helpers"]:
+    for name, destination in plan["helpers"]:
         asset = Path(destination)
         shutil.copyfile(work / "programs" / name, asset)
         asset.chmod(0o755)
-        if worker:
-            invoke(STRIP[target], asset)
     shutil.rmtree(work / "programs")
     invoke(*plan["check"])
     invoke(*plan["pack"], env=environment)

@@ -20,6 +20,7 @@ const LIBRARIES: Inline[String, 3] = ["libpthread.so.0", "libdl.so.2", "libc.so.
 fn library_of(name: String) -> u64 {
     match name {
         "pthread_create"
+            | "pthread_detach"
             | "pthread_getspecific"
             | "pthread_join"
             | "pthread_key_create"
@@ -47,7 +48,7 @@ fn glibc_version(name: String, arm: bool) -> Option[String] {
                 "GLIBC_2.4"
             },
         ),
-        "freeifaddrs" | "getifaddrs" => Some(
+        "fgetxattr" | "freeifaddrs" | "getifaddrs" => Some(
             if arm {
                 "GLIBC_2.17"
             } else {
@@ -58,6 +59,9 @@ fn glibc_version(name: String, arm: bool) -> Option[String] {
             | "__libc_start_main"
             | "_exit"
             | "calloc"
+            | "chdir"
+            | "chown"
+            | "chroot"
             | "close"
             | "closedir"
             | "dlclose"
@@ -67,7 +71,10 @@ fn glibc_version(name: String, arm: bool) -> Option[String] {
             | "dup2"
             | "fclose"
             | "fopen"
+            | "fork"
             | "free"
+            | "freeaddrinfo"
+            | "getaddrinfo"
             | "getenv"
             | "geteuid"
             | "getline"
@@ -77,24 +84,33 @@ fn glibc_version(name: String, arm: bool) -> Option[String] {
             | "inet_ntop"
             | "inet_pton"
             | "lseek"
+            | "mkdtemp"
             | "mkstemp"
+            | "mount"
             | "open"
             | "poll"
             | "pthread_create"
+            | "pthread_detach"
             | "pthread_getspecific"
             | "pthread_join"
             | "pthread_key_create"
+            | "pthread_self"
             | "pthread_setspecific"
             | "raise"
             | "read"
             | "readdir"
             | "rename"
+            | "setgid"
+            | "setgroups"
+            | "setuid"
             | "sigaction"
             | "sigpending"
             | "sigtimedwait"
+            | "snprintf"
             | "strcmp"
             | "strlen"
             | "sysconf"
+            | "umask"
             | "unlink"
             | "unsetenv"
             | "write" => Some(
@@ -139,12 +155,8 @@ fn reference(mut l: Linked, name: String) -> Result[u64, String] {
 
 // The kernel's entry stack becomes __libc_start_main's arguments. ARM Tasks
 // shells pass the ISA check as init, which runs before the patchable main.
-fn add_startup(mut l: Linked, tasks: bool) -> Result[u64, String] {
+fn add_startup(mut l: Linked, host: u64, tasks: bool) -> Result[u64, String] {
     let start = align_code(mut l)
-    let host = global(
-        mut l,
-        LinkSymbol(name: "main", kind: 2, bind: 1, place: Host, value: 0, size: 16),
-    )?
     let libc = reference(mut l, "__libc_start_main")?
     if l.arm {
         put_arm(
@@ -405,12 +417,38 @@ fn link_shell(
     relro_from: u64,
     exec: bool,
 ) -> Result[Bytes, String] {
+    let host = global(
+        mut l,
+        LinkSymbol(name: "main", kind: 2, bind: 1, place: Host, value: 0, size: 16),
+    )?
+    link_image(take l, host, names, abi, relro_from, exec)
+}
+
+// A complete program: `entry` is its main, and nothing is left to fill in.
+fn link_linux_program(take l: Linked, entry: String) -> Result[Bytes, String] {
+    let main = reference(mut l, entry)?
+    if l.symbols[main].place != Code || l.symbols[main].kind != 2 {
+        return Error("program entry \(entry) is not a function")
+    }
+    let data = up(list.len(l.data), 8)
+    link_image(take l, main, [], b"", data, false)
+}
+
+fn link_image(
+    take l: Linked,
+    main: u64,
+    names: List[String],
+    abi: Bytes,
+    relro_from: u64,
+    exec: bool,
+) -> Result[Bytes, String] {
+    let shell = l.symbols[main].place == Host
     let page = if l.arm {
         65536u64
     } else {
         4096u64
     }
-    let entry = add_startup(mut l, !list.is_empty(names))?
+    let entry = add_startup(mut l, main, !list.is_empty(names))?
     let mut host_rows: List[u64] = []
     for i in 0u64 .. list.len(names) {
         if i > 0
@@ -531,7 +569,10 @@ fn link_shell(
     let frames = frame_entries(l.frames)?
     let writable = relro_from > 0
     let threads = l.thread > 0
-    let mut programs = 10u64
+    let mut programs = 9u64
+    if shell {
+        programs += 1
+    }
     if writable {
         programs += 1
     }
@@ -555,7 +596,12 @@ fn link_shell(
     let frames_size = list.len(l.frames) + 4
     let code_at = up(frames_at + frames_size, 16)
     let host_at = up(code_at + list.len(l.code), 16)
-    let stubs_at = host_at + 16
+    let stubs_at = host_at
+        + if shell {
+            16
+        } else {
+            0
+        }
     let stub_size = imports
         * if l.arm {
             16
@@ -689,7 +735,9 @@ fn link_shell(
     let relro = relro_at + relro_move
     let sealed = relro_end - relro_at
     put_program(mut file.out, mut at, 1, 6, relro_at, relro, sealed, atom - relro, page)
-    put_program(mut file.out, mut at, 1, 6, atom_at, atom, RESERVED, RESERVED, page)
+    if shell {
+        put_program(mut file.out, mut at, 1, 6, atom_at, atom, RESERVED, RESERVED, page)
+    }
     let dynamic_size = list.len(dynamic)
     put_program(
         mut file.out,
@@ -751,14 +799,16 @@ fn link_shell(
     pad(mut file.out, code_at)
     list.append(mut file.out, code)
     pad(mut file.out, host_at)
-    list.append(
-        mut file.out,
-        if l.arm {
-            b"\xe0\x0c\x80\x52\xc0\x03\x5f\xd6\x00\x00\x20\xd4\x00\x00\x20\xd4"
-        } else {
-            b"\xb8\x67\x00\x00\x00\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc"
-        },
-    )
+    if shell {
+        list.append(
+            mut file.out,
+            if l.arm {
+                b"\xe0\x0c\x80\x52\xc0\x03\x5f\xd6\x00\x00\x20\xd4\x00\x00\x20\xd4"
+            } else {
+                b"\xb8\x67\x00\x00\x00\xc3\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc\xcc"
+            },
+        )
+    }
     let mut stubs: Bytes = []
     for i in 0u64 .. imports {
         let slot = homes.got + 8 * i
@@ -780,7 +830,14 @@ fn link_shell(
     list.append(mut file.out, list.slice(l.data, relro_from, list.len(l.data)))
     pad(mut file.out, dynamic_at)
     list.append(mut file.out, dynamic)
-    pad(mut file.out, atom_at + RESERVED)
+    pad(
+        mut file.out,
+        if shell {
+            atom_at + RESERVED
+        } else {
+            relro_end
+        },
+    )
 
     let a = 2u64
     let wa = 3u64
@@ -818,7 +875,10 @@ fn link_shell(
     put_header(mut file, ".eh_frame_hdr", 1, a, index_at, index_at, index_size, 0, 0, 4, 0)
     put_header(mut file, ".eh_frame", 1, a, frames_at, frames_at, frames_size, 0, 0, 8, 0)
     put_header(mut file, ".text", 1, 6, homes.code, code_at, list.len(code), 0, 0, 16, 0)
-    put_header(mut file, ".hirsel_host_entry", 1, 6 | RETAIN, homes.host, host_at, 16, 0, 0, 16, 0)
+    if shell {
+        let flags = 6 | RETAIN
+        put_header(mut file, ".hirsel_host_entry", 1, flags, homes.host, host_at, 16, 0, 0, 16, 0)
+    }
     put_header(mut file, ".plt", 1, 6, homes.stubs, stubs_at, stub_size, 0, 0, 16, 0)
     let data_section = list.len(file.headers) / 64
     if writable {
@@ -847,23 +907,14 @@ fn link_shell(
     put_header(mut file, ".got", 1, wa, homes.got, got_at, got_size, 0, 0, 8, 8)
     let end = relro_end + relro_move
     put_header(mut file, ".relro_padding", 8, wa, end, relro_end, atom - end, 0, 0, 1, 0)
-    put_header(
-        mut file,
-        ".hirsel_atom_data",
-        1,
-        wa | RETAIN,
-        atom,
-        atom_at,
-        RESERVED,
-        0,
-        0,
-        page,
-        0,
-    )
-    let mut joined = string.new()
-    string.join(mut joined, names, "\0")
-    put_table(mut file, ".hirsel_host_names", 1, RETAIN, string.as_bytes(joined), 0, 0, 1, 0)
-    put_table(mut file, ".hirsel_task_abi", 1, RETAIN, abi, 0, 0, 1, 0)
+    if shell {
+        let flags = wa | RETAIN
+        put_header(mut file, ".hirsel_atom_data", 1, flags, atom, atom_at, RESERVED, 0, 0, page, 0)
+        let mut joined = string.new()
+        string.join(mut joined, names, "\0")
+        put_table(mut file, ".hirsel_host_names", 1, RETAIN, string.as_bytes(joined), 0, 0, 1, 0)
+        put_table(mut file, ".hirsel_task_abi", 1, RETAIN, abi, 0, 0, 1, 0)
+    }
     if exec {
         put_table(
             mut file,
@@ -882,15 +933,17 @@ fn link_shell(
     list.fill(mut symbols, 24, 0)
     let constants_section: u16 = int.narrow(relro_section)
     let exports = 8 * list.len(names)
-    let host = LinkSymbol(
-        name: HOST_TABLE,
-        kind: 1,
-        bind: 0,
-        place: Data,
-        value: relro,
-        size: exports,
-    )
-    put_symbol(mut symbols, mut file.names, host, constants_section, relro)
+    if shell {
+        let table = LinkSymbol(
+            name: HOST_TABLE,
+            kind: 1,
+            bind: 0,
+            place: Data,
+            value: relro,
+            size: exports,
+        )
+        put_symbol(mut symbols, mut file.names, table, constants_section, relro)
+    }
     if exec {
         let binding = LinkSymbol(
             name: EXEC_BINDING,
@@ -939,7 +992,7 @@ fn read_object(d: Dir, path: String) -> Result[Bytes, String] waits {
     Ok(take raw)
 }
 
-// obj OBJECT... | shell [NAMES ABI RUNTIME [LOADER]]
+// obj OBJECT... | program ENTRY OBJECT... | shell [NAMES ABI RUNTIME [LOADER]]
 fn runtime_link(d: Dir, argv: Args) -> Result[Bytes, String] waits {
     let count = args.len(argv)
     let arm = match (args.get(argv, 1), args.get(argv, 2)) {
@@ -959,6 +1012,15 @@ fn runtime_link(d: Dir, argv: Args) -> Result[Bytes, String] waits {
             }
             Ok(link_object(l))
         },
+        "--emit=program" => {
+            if count < 5 {
+                return Error("expected an entry and objects")
+            }
+            for i in 4u64 .. count {
+                add_object(mut l, read_object(d, option.unwrap(args.get(argv, i)))?)?
+            }
+            link_linux_program(take l, option.unwrap(args.get(argv, 3)))
+        },
         "--emit=shell" => {
             if count == 3 {
                 return link_shell(take l, [], string.as_bytes(EMPTY_ABI), 0, false)
@@ -975,6 +1037,6 @@ fn runtime_link(d: Dir, argv: Args) -> Result[Bytes, String] waits {
             }
             link_shell(take l, names, abi, relro_from, count == 7)
         },
-        _ => Error("expected --emit=obj or --emit=shell"),
+        _ => Error("expected --emit=obj, --emit=program or --emit=shell"),
     }
 }

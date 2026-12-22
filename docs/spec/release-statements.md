@@ -374,8 +374,8 @@ string `Hirsel v2 public fixture ` followed by the label `root`, `record`, `next
    qualification and uses `_dist-pipeline.yml` to build and smoke both Linux
    bundles. A prerelease uses `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`
    on the signing host. Before any tag exists it runs the release gates at SHA, builds both
-   compilers on Kiln with the pinned glibc 2.28 sysroots and smokes both bundles. Only then
-   does it push the annotated tag, before uploading, signing and promoting the qualified
+   compilers on Kiln, refuses any image that needs a newer glibc than 2.28, and smokes both
+   bundles. Only then does it push the annotated tag, before uploading, signing and promoting the qualified
    inventory. A stable release fails on any red. For a stable tag, wait for `validate / repro` to pass. `sign-release` requires the stable rebuild to match the
    published archive. Stable promotion rechecks the completed green Release workflow
    and its attested qualification receipt against the served Linux inventory.

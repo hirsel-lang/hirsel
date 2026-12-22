@@ -114,7 +114,6 @@ done
 spawn flags "$kit/hirsel" build tools/toolchain-dist/programs --entry local/dist_programs@1/main/serving \
     --frozen --dir . --grant Stdout --grant Stderr -o "$serving/flags"
 declare -A triples=([linux-x86_64]=x86_64-unknown-linux-gnu [linux-arm64]=aarch64-unknown-linux-gnu)
-declare -A ccs=([linux-x86_64]=cc [linux-arm64]=aarch64-linux-gnu-gcc)
 common=(runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel
     runtime/hirsel-rt-tls/bare/sha256.hirsel
     runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel
@@ -124,7 +123,8 @@ serving_host() {
     local dir=$serving/$1 target=$1 main=$2 object=$3 image=$4
     shift 4
     "$work/rt-build" --runtime-build --emit=obj --target="$target" "${common[@]}" "$@" >"$dir/$object"
-    "${ccs[$target]}" -pie -Wl,-z,noexecstack,--defsym,main="$main" "$dir/$object" -pthread -o "$dir/$image"
+    "$work/rt-build" --runtime-link --target="$target" --emit=program "$main" "$dir/$object" >"$dir/$image"
+    chmod 500 "$dir/$image"
 }
 serving_program() {
     local target=$1 name=$2 argv=$scratch/$1-$2.argv
