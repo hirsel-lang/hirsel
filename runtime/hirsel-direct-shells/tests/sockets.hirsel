@@ -352,6 +352,139 @@ fn tcp_laws(ctx: u64, until: u64) noalloc {
     c_void.hirsel_core_socket_drop(ctx, listener)
 }
 
+// RFC 9293 section 3.10.4: an aborted connection drops its queued bytes and resets the
+// peer, while an orderly close delivers every queued byte and then the end of stream.
+// `last` is how the writer's last send ended: 0 in success, 6 past its deadline, 7 cancelled.
+@private_kernel
+fn close_law(
+    ctx: u64,
+    listener: u64,
+    port: u16,
+    until: u64,
+    last: u64,
+    writer_first: bool,
+) noalloc {
+    let client = checked(
+        c.hirsel_core_host_connect(ctx, 2, 0u8, 0, 0x7f000001, port, 1u8, 3, until, 0),
+        220,
+    )
+    let accepted = c.hirsel_core_host_accept(ctx, listener, 1u8, 3, until, 0)
+    require(accepted.status == 0u8 && accepted.error == 0, 221)
+    let a = c.hirsel_core_net_split(ctx, client, 0)
+    let b = c.hirsel_core_net_split(ctx, accepted.value, 0)
+    require(a.error == 0 && b.error == 0 && a.status == 0u8 && b.status == 0u8, 222)
+    let data = rt.stack_alloc(8192, 8)
+    rt.zero(data, 8192)
+    let buf = [data, 8192u64, 8192u64]
+    let empty = [0u64, 0u64, 0u64]
+    let mut queued = 0
+    let mut blocked = false
+    while !blocked {
+        let soon = c.hirsel_core_host_clock(ctx, 11u8, 3, 0, 0u8, 0).value + 50000000
+        let r = c.hirsel_core_host_send_pair(
+            ctx,
+            a.written,
+            rt.ptr(buf),
+            rt.ptr(empty),
+            1u8,
+            3,
+            soon,
+            0,
+        )
+        blocked = r.error == 6
+        require(r.status == 0u8 && (r.error == 0 || blocked), 223)
+        queued = queued + r.value
+    }
+    if last == 7 {
+        let word = Value(size: 8, align: 8, logical: 8, clean: 0)
+        let pair = Value(size: 16, align: 8, logical: 16, clean: 0)
+        let args = [a.written, 0u64]
+        let task = c.hirsel_core_spawn(
+            ctx,
+            0,
+            65536,
+            rt.ptr(args),
+            silent_io,
+            Layout(input: pair, result: word),
+            0,
+        )
+        require(task.status == 0u8 && c.hirsel_core_direct_yield(ctx), 224)
+        c_void.hirsel_core_cancel(ctx, task.task)
+        let joined = c.hirsel_core_join(ctx, task.task, rt.ptr(args) + 8, 0)
+        require(joined.status == 0u8 && rt.load64(rt.ptr(args) + 8) == 7, 225)
+    }
+    let mut got = 0
+    let mut end = 0xffffffffffffffff
+    let mut closed = false
+    while end == 0xffffffffffffffff {
+        // Drain what is queued so that one more send succeeds, then close behind it.
+        if !closed && (last != 0 || got >= queued) {
+            if last == 0 {
+                rt.store64(rt.ptr(buf) + 8, 8192)
+                queued = queued
+                    + checked(
+                        c.hirsel_core_host_send_pair(
+                            ctx,
+                            a.written,
+                            rt.ptr(buf),
+                            rt.ptr(empty),
+                            1u8,
+                            3,
+                            until,
+                            0,
+                        ),
+                        226,
+                    )
+            }
+            c_void.hirsel_core_socket_drop(
+                ctx,
+                if writer_first {
+                    a.written
+                } else {
+                    a.value
+                },
+            )
+            c_void.hirsel_core_socket_drop(
+                ctx,
+                if writer_first {
+                    a.value
+                } else {
+                    a.written
+                },
+            )
+            closed = true
+        }
+        rt.store64(rt.ptr(buf) + 8, 0)
+        let r = c.hirsel_core_host_recv_bounded(ctx, b.value, rt.ptr(buf), 8192, 1u8, 3, until, 0)
+        require(r.status == 0u8, 227)
+        if r.error != 0 || r.value == 0 {
+            end = r.error
+        }
+        got = got + r.value
+    }
+    if last == 0 {
+        require(closed && end == 0 && got == queued, 228)
+    } else {
+        require(end == 5 && got < queued, 229)
+    }
+    c_void.hirsel_core_socket_drop(ctx, b.value)
+    c_void.hirsel_core_socket_drop(ctx, b.written)
+}
+
+@private_kernel
+fn close_laws(ctx: u64, until: u64) noalloc {
+    let listener = c.hirsel_core_host_listen(ctx, 2, 0u8, 0, 0x7f000001, 0u16, 1u16, 0)
+    require(listener.status == 0u8 && listener.error == 0, 219)
+    let ends = [0u64, 6u64, 7u64]
+    let mut i = 0
+    while i < 6 {
+        let last = rt.load64(rt.ptr(ends) + 8 * (i >> 1))
+        close_law(ctx, listener.value, listener.port, until, last, (i & 1) == 0)
+        i = i + 1
+    }
+    c_void.hirsel_core_socket_drop(ctx, listener.value)
+}
+
 // Alternate traffic classes to force 64 independent kernel messages. Use
 // reverse-order slices so the send side cannot assume contiguous payloads.
 @private_kernel

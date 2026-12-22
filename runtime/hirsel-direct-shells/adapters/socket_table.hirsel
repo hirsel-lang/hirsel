@@ -7,7 +7,8 @@
 // a parsed TLS hello, `half << 3` for a lent half and `half << 6` for one being closed.
 // A row also holds kind (0 packet, 1 listener, 2 stream, 3 UDP) at 16, fd at 24, net at
 // 40, the stream's transport or UDP pool at 56, buffer charge or packet allocation at
-// 112, and its next designation at 120, where bit 0 marks a compiler call's socket.
+// 112, and its next designation at 120, where bit 0 marks a compiler call's socket. A
+// stream whose last send was abandoned has 1 at 8.
 //
 // Chunk k has 64 << k rows of 128 bytes. Rows stay mapped until every unit has joined,
 // so a stale designation always reads a row that can refuse it.
@@ -177,6 +178,37 @@ fn socket_recycle(table: u64, row: u64) noalloc {
     }
 }
 
+// A denied call, or one whose task was already cancelled, started no send.
+@private_kernel
+fn socket_sent(ctx: u64, key: u64, answer: Outcome) -> Outcome noalloc {
+    if answer.status == 0u8 && answer.error != 1 {
+        let row = socket_row(ctx, key, 2, 2)
+        if row != 0 {
+            let abandoned = answer.error == 6 || answer.error == 7
+            rt.store64(
+                row + 8,
+                if abandoned {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+    }
+    answer
+}
+
+@private_kernel
+fn socket_reset(fd: u64) noalloc {
+    let linger = [1u64]
+    let option = if apple() {
+        0x80
+    } else {
+        13
+    }
+    let rc = c.hirsel_core_host_setsockopt(fd, socket_level(), option, rt.ptr(linger), 8)
+}
+
 @private_kernel
 fn socket_destroy(table: u64, row: u64) noalloc {
     let kind = rt.load64(row + 16)
@@ -184,7 +216,15 @@ fn socket_destroy(table: u64, row: u64) noalloc {
         release_buffers(false, rt.load64(row + 112))
     }
     if kind == 2 {
-        tls_destroy(rt.load64(row + 56))
+        let stream = rt.load64(row + 56)
+        if rt.load64(row + 8) != 0 {
+            socket_reset(rt.load64(row + 24))
+            if stream != 0 {
+                // A close_notify would tell the peer the stream ended in order.
+                rt.store64(stream + rt.offset_of(TlsStream, spent), 1)
+            }
+        }
+        tls_destroy(stream)
     }
     if kind == 3 && rt.load64(row + 56) != 0 {
         release_udp_member(row)
