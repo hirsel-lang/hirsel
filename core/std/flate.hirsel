@@ -84,7 +84,7 @@ const LENGTHS: u64 = 352
 
 // Canonical count/symbol tables for the code-length, literal/length and
 // distance alphabets. Slot zero of each count table is the maximum code
-// length. Counts occupy slots 1 through 15.
+// length, and the counts up to it follow. Symbols start at slot 16.
 const CODE_TABLE: u64 = 0
 
 const LITERAL_TABLE: u64 = 35
@@ -165,13 +165,19 @@ fn unit_offset(b: Bits) -> u64 noalloc {
     b.offset + b.at - (b.count + 7) / 8
 }
 
-// Index the static tables through the borrowed expression. Binding the
-// view to a local can materialize a charged owner inside a zero-byte step.
-const REV8: FrozenBytes =
-    b"\x00\x80\x40\xc0\x20\xa0\x60\xe0\x10\x90\x50\xd0\x30\xb0\x70\xf0\x08\x88\x48\xc8\x28\xa8\x68\xe8\x18\x98\x58\xd8\x38\xb8\x78\xf8\x04\x84\x44\xc4\x24\xa4\x64\xe4\x14\x94\x54\xd4\x34\xb4\x74\xf4\x0c\x8c\x4c\xcc\x2c\xac\x6c\xec\x1c\x9c\x5c\xdc\x3c\xbc\x7c\xfc\x02\x82\x42\xc2\x22\xa2\x62\xe2\x12\x92\x52\xd2\x32\xb2\x72\xf2\x0a\x8a\x4a\xca\x2a\xaa\x6a\xea\x1a\x9a\x5a\xda\x3a\xba\x7a\xfa\x06\x86\x46\xc6\x26\xa6\x66\xe6\x16\x96\x56\xd6\x36\xb6\x76\xf6\x0e\x8e\x4e\xce\x2e\xae\x6e\xee\x1e\x9e\x5e\xde\x3e\xbe\x7e\xfe\x01\x81\x41\xc1\x21\xa1\x61\xe1\x11\x91\x51\xd1\x31\xb1\x71\xf1\x09\x89\x49\xc9\x29\xa9\x69\xe9\x19\x99\x59\xd9\x39\xb9\x79\xf9\x05\x85\x45\xc5\x25\xa5\x65\xe5\x15\x95\x55\xd5\x35\xb5\x75\xf5\x0d\x8d\x4d\xcd\x2d\xad\x6d\xed\x1d\x9d\x5d\xdd\x3d\xbd\x7d\xfd\x03\x83\x43\xc3\x23\xa3\x63\xe3\x13\x93\x53\xd3\x33\xb3\x73\xf3\x0b\x8b\x4b\xcb\x2b\xab\x6b\xeb\x1b\x9b\x5b\xdb\x3b\xbb\x7b\xfb\x07\x87\x47\xc7\x27\xa7\x67\xe7\x17\x97\x57\xd7\x37\xb7\x77\xf7\x0f\x8f\x4f\xcf\x2f\xaf\x6f\xef\x1f\x9f\x5f\xdf\x3f\xbf\x7f\xff"
+const REV8: Inline[u8, 256] = reversed_bytes()
+
+fn reversed_bytes() -> Inline[u8, 256] {
+    let mut table: Inline[u8, 256] = [0; 256]
+    for i in 1u64 .. 256 {
+        let half: u64 = int.widen(table[i / 2])
+        table[i] = int.narrow(half / 2 + i % 2 * 128)
+    }
+    table
+}
 
 fn reversed8(byte: u64) -> u64 noalloc {
-    int.widen(bytebuf.as_bytes(REV8)[byte & 255])
+    int.widen(REV8[byte & 255])
 }
 
 fn fixed_symbol(mut b: Bits, input: Bytes) -> Result[u64, FlateError] noalloc {
@@ -189,17 +195,25 @@ fn fixed_symbol(mut b: Bits, input: Bytes) -> Result[u64, FlateError] noalloc {
     }
 }
 
-fn present(lengths: Bytes, at: u64, left: u64) -> u64 noalloc {
-    let block: Simd[u8, 32] = list.lanes(lengths, at)
-    let zero: Simd[u8, 32] = simd.splat(0u8)
-    let found = ~simd.bitmask(simd.eq(block, zero)) & 0xffffffff
-    if left < 32 {
-        found & ((1u64 << left) - 1)
+fn first_bits(n: u64) -> u64 noalloc {
+    if n < 64 {
+        (1u64 << n) - 1
     } else {
-        found
+        0xffffffffffffffff
     }
 }
 
+// Which of the 64 code lengths from at, or of the left that remain, are value.
+fn having(lengths: Bytes, at: u64, left: u64, value: u8) -> u64 noalloc {
+    let low: Simd[u8, 32] = list.lanes(lengths, at)
+    let high: Simd[u8, 32] = list.lanes(lengths, int.wrapping_add(at, 32))
+    let wanted: Simd[u8, 32] = simd.splat(value)
+    let found = simd.bitmask(simd.eq(low, wanted)) | (simd.bitmask(simd.eq(high, wanted)) << 32)
+    found & first_bits(left)
+}
+
+// Sorts the symbols of an alphabet by code length into its table. False when
+// the lengths are no complete code and no lone code of one bit.
 fn build_codes(
     mut tables: List[u16],
     lengths: Bytes,
@@ -207,52 +221,40 @@ fn build_codes(
     start: u64,
     n: u64,
 ) -> bool noalloc {
-    let mut count: Inline[u64, 16] = [0; 16]
+    let symbols = root + 16
+    let mut end = symbols
     let mut i = 0u64
     while i < n {
-        let mut active = present(lengths, start + i, n - i)
-        while active != 0 {
-            let bit: u64 = int.widen(int.trailing_zeros(active))
-            let length: u64 = int.widen(lengths[start + i + bit])
-            count[length] += 1
-            active = active & (active - 1)
-        }
-        i += 32
+        end += int.widen(int.count_ones(having(lengths, start + i, n - i, 0) ^ first_bits(n - i)))
+        i += 64
     }
-    let mut max = 0u64
+    let mut length = 0u64
     let mut left = 1u64
-    let mut next: Inline[u64, 16] = [0; 16]
-    let mut total = root + 16
-    for length in 1u64 .. 16 {
+    let mut next = symbols
+    while next < end {
+        length += 1
         left *= 2
-        if count[length] > left {
+        let first = next
+        i = 0
+        while i < n {
+            let mut active = having(lengths, start + i, n - i, int.truncate(length))
+            while active != 0 {
+                let bit: u64 = int.widen(int.trailing_zeros(active))
+                tables[next] = int.truncate(int.wrapping_add(i, bit))
+                next = int.wrapping_add(next, 1)
+                active &= int.wrapping_sub(active, 1)
+            }
+            i += 64
+        }
+        let count = next - first
+        if count > left {
             return false
         }
-        left -= count[length]
-        if count[length] > 0 {
-            max = length
-        }
-        next[length] = total
-        total += count[length]
-        tables[root + length] = int.narrow(count[length])
+        left -= count
+        tables[root + length] = int.truncate(count)
     }
-    if max > 0 && left > 0 && !(max == 1 && count[1] == 1) {
-        return false
-    }
-    tables[root] = int.narrow(max)
-    i = 0
-    while i < n {
-        let mut active = present(lengths, start + i, n - i)
-        while active != 0 {
-            let symbol = i + int.widen::[u32, u64](int.trailing_zeros(active))
-            let length: u64 = int.widen(lengths[start + symbol])
-            tables[next[length]] = int.narrow(symbol)
-            next[length] += 1
-            active = active & (active - 1)
-        }
-        i += 32
-    }
-    true
+    tables[root] = int.truncate(length)
+    left == 0 || end == symbols || length == 1
 }
 
 fn read_symbol(
@@ -710,7 +712,8 @@ fn advance(
                 d.phase = StoredHeader()
             } else if kind == 1 {
                 if !d.fixed_ready {
-                    build_fixed_fast(mut d.fast[0])
+                    copy_entries(mut d.fast[0].entries, LIT_FAST_OFF, 1 << LIT_ROOT)
+                    copy_entries(mut d.fast[0].entries, DIST_FAST_OFF, 1 << DIST_ROOT)
                     d.fixed_ready = true
                 }
                 d.phase = Fixed()
