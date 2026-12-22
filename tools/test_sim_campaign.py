@@ -1,4 +1,5 @@
 """Seed campaign and nightly sweep tests. Run with python3 tools/test_sim_campaign.py."""
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import json
 from pathlib import Path
@@ -87,6 +88,74 @@ printf 'hirsel-laws-observation 4\nwitness\t100\t6465707468\ncase-coverage\t1\t1
             self.assertTrue(row["_sample_complete"])
             self.assertEqual(row["witnesses"], {"depth": 100})
             self.assertEqual(row["case_coverage"], [{"site": "site", "label": "depth", "hits": 1, "cases": 100}])
+
+    def test_empty_observation_is_red_and_absent_or_populated_ones_pass(self):
+        header = "hirsel-laws-observation 4"
+        populated = f"{header}\nwitness\t1\t7730\nend\n"
+        for name, body, status, sampled in (
+            ("empty", f"{header}\nend\n", 1, False),
+            ("populated", populated, 0, True),
+            ("absent", None, 0, False),
+        ):
+            with self.subTest(observation=name), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                write = "" if body is None else f"cat > \"$HIRSEL_LAWS\" <<'END'\n{body}END\n"
+                # Seed 0 stays populated so the batch reaches the fresh seed.
+                binary = law(root, name, f"""if [ "$HIRSEL_TEST_SIM_SEED" = 0 ]; then
+cat > "$HIRSEL_LAWS" <<'END'
+{populated}END
+exit 0
+fi
+{write}exit 0""")
+                results = root / "batch.jsonl"
+                ran = subprocess.run([SCRIPT, "batch", "one", manifest(root, [name], seeds=1),
+                                      "--first-seed", "7", "--results", results, "--jobs", "1"],
+                                     cwd=root, capture_output=True, text=True)
+                self.assertEqual(ran.returncode, status, ran.stderr)
+                row = json.loads(results.read_text())
+                self.assertEqual((row["seed"], row["status"]), (7, status))
+                self.assertEqual((row.get("kind"), row["failure_class"]),
+                                 ("observation_red", "empty_observation") if status else (None, None))
+                row = campaign["run_seed"](binary, 7, sample=True)
+                self.assertEqual(row["_sample_complete"], sampled)
+
+    def test_timeout_keeps_the_anomaly_class_and_its_tape(self):
+        cases = (
+            ("history:lost-write", "sim.history violation seed=3 class=lost-write expected=1 got=0"),
+            ("bounded_progress:store/a.hirsel:5:9", 'Fail("bounded progress: no commit") at store/a.hirsel:5:9'),
+            ("restart:forgotten-open-permit",
+             "fleet.restart violation seed=3 point=2 class=forgotten-open-permit"),
+            ("model_follow:action_disabled",
+             "Fleet move trace rejected at step 5 (ExecCas(2)): action disabled"),
+            ("timeout", None),
+        )
+
+        def prepare(root, diagnostic):
+            root.mkdir()
+            report = "" if diagnostic is None else f"cat >&2 <<'END'\n{diagnostic}\nEND\n"
+            body = f"{report}exec sleep 60"
+            binary = law(root, "hang", body)
+            recording = law(root, "recording", f"""test "$1" = --hirsel-replay-recording && exit 0
+printf tape > "$HIRSEL_RECORD"
+{body}""")
+            return binary, recording, root / "tapes/hang-3.tape"
+
+        def run(binary, recording, tape):
+            return campaign["run_seed"](binary, 3, recording=recording, seed_timeout=2, tape_path=tape), tape
+
+        with tempfile.TemporaryDirectory() as scratch, ThreadPoolExecutor(len(cases)) as pool:
+            # A fork while a script is still open for writing would make its exec fail with ETXTBSY.
+            prepared = [prepare(Path(scratch) / str(index), diagnostic)
+                        for index, (_, diagnostic) in enumerate(cases)]
+            ran = [pool.submit(run, *paths) for paths in prepared]
+            for (expected, _), result in zip(cases, ran, strict=True):
+                with self.subTest(expected=expected):
+                    row, tape = result.result()
+                    self.assertEqual((row["failure_class"], row["status"], row["timed_out"]), (expected, 124, True))
+                    if expected.startswith("history:"):
+                        self.assertEqual((row["sem8_tape"], tape.read_text()), (tape.name, "tape"))
+                    else:
+                        self.assertFalse(tape.exists())
 
     def test_ranges_are_contiguous_from_the_first_seed_and_split_without_overlap(self):
         ranges = campaign["contiguous"](5, [2, 3, 1])
