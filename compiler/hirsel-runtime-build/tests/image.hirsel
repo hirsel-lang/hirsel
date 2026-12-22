@@ -1,8 +1,8 @@
 // Reads linked images the way dyld and the kernel do, from Apple's published
 // formats, so a wrong layout, fixup or page hash cannot agree with its writer.
-fn library_stub(names: String) -> Bytes {
+fn library_stub(install: String, names: String) -> Bytes {
     clone(string.as_bytes(
-        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ \(names) ]\n...\n",
+        "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\ninstall-name: '\(install)'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ \(names) ]\n...\n",
     ))
 }
 
@@ -24,9 +24,9 @@ fn link_rooted(
     for raw in objects {
         list.push(mut rows, mach.input.Member(name: "input.o", object: clone(raw)))
     }
-    let stub = mach.input.stub(library_stub(names))?
+    let stub = mach.input.stub(library_stub("/usr/lib/libSystem.B.dylib", names))?
     let output = mach.input.Executable("_hirsel_core_test", clone(roots))
-    mach.input.link(rows, archives, take stub, output, "law")
+    mach.input.link(rows, archives, [take stub], output, "law")
 }
 
 fn command_at(file: mach.input.File, kind: u64) -> Result[u64, String] {
@@ -62,8 +62,13 @@ fn segment_bases(raw: Bytes, file: mach.input.File) -> List[u64] {
     take out
 }
 
-// Runs a rebase or bind program: each address dyld writes and the symbol it binds.
-fn dyld_writes(raw: Bytes, file: mach.input.File, bind: bool) -> Result[Map[u64, Bytes], String] {
+// Runs a rebase or bind program: each address dyld writes, with the number of
+// the library it searches and the symbol it binds.
+fn dyld_writes(
+    raw: Bytes,
+    file: mach.input.File,
+    bind: bool,
+) -> Result[Map[u64, (u64, Bytes)], String] {
     let info = command_at(file, 0x80000022)?
     let field = if bind {
         16u64
@@ -73,7 +78,8 @@ fn dyld_writes(raw: Bytes, file: mach.input.File, bind: bool) -> Result[Map[u64,
     let bases = segment_bases(raw, file)
     let mut at = word_at(raw, info + field)
     let end = at + word_at(raw, info + field + 4)
-    let mut out: Map[u64, Bytes] = map.new()
+    let mut out: Map[u64, (u64, Bytes)] = map.new()
+    let mut library = 0u64
     let mut name: Bytes = []
     let mut place = 0u64
     while at < end && raw[at] != 0 {
@@ -81,7 +87,11 @@ fn dyld_writes(raw: Bytes, file: mach.input.File, bind: bool) -> Result[Map[u64,
         let low: u64 = int.widen(raw[at] & 15)
         at += 1
         let mut count = 0u64
-        if op == 0x10 {
+        if bind && op == 0x10 {
+            library = low
+        } else if bind && op == 0x20 {
+            library = uleb(raw, mut at)
+        } else if !bind && op == 0x10 {
             assert(low == 1)
         } else if bind && op == 0x40 {
             name = []
@@ -109,7 +119,7 @@ fn dyld_writes(raw: Bytes, file: mach.input.File, bind: bool) -> Result[Map[u64,
             return Error("unexpected dyld opcode")
         }
         for _ in 0u64 .. count {
-            map.insert(mut out, place, clone(name))
+            map.insert(mut out, place, (library, clone(name)))
             place += 8
         }
     }
@@ -201,7 +211,12 @@ fn linked_program_reaches_its_import_and_table_through_dyld() -> Result[(), Stri
         assert(word_at(raw, stub + 8) == 0xd61f0200)
         let pages = (page >> 29 & 3) | (page >> 5 & 0x7ffff) << 2
         let slot = ((base + stub) >> 12 << 12) + (pages << 12) + (load >> 10 & 0xfff) * 8
-        assert(map.get(bound, slot) == Some(b"_observe"))
+        assert(
+            match map.get(bound, slot) {
+                Some((library, name)) => library == 1 && name == b"_observe",
+                None => false,
+            },
+        )
         called = true
     }
     assert(called && map.len(bound) == 1)
@@ -225,6 +240,109 @@ fn file_offset(raw: Bytes, file: mach.input.File, index: u64) -> u64 {
         }
     }
     0
+}
+
+@test
+fn an_import_names_the_first_library_that_offers_it() -> Result[(), String] {
+    let externs = "extern fn second(x:u64) -> u64 noalloc\nextern fn third(x:u64) -> u64 noalloc\n"
+    let object = apple("\(externs)\(wrapper("c.observe(c.second(c.third(x)))"))", false)?
+    let mut installs: List[Bytes] = []
+    let mut libraries: List[mach.input.Stub] = []
+    for i in 1u64 .. 18 {
+        let install = "/lib/\(i)"
+        let names = match i {
+            1 => "_observe",
+            2 => "_observe, _second",
+            17 => "_second, _third",
+            _ => "_unused",
+        }
+        list.push(mut libraries, mach.input.stub(library_stub(install, names))?)
+        list.push(mut installs, clone(string.as_bytes(install)))
+    }
+    let raw = mach.input.link(
+        [mach.input.Member(name: "input.o", object: take object)],
+        [],
+        take libraries,
+        mach.input.Executable("_hirsel_core_test", []),
+        "law",
+    )?
+    let file = mach.input.parse(raw)?
+    let mut loaded: List[Bytes] = []
+    for cmd in file.commands {
+        if cmd.kind == 12 {
+            let start = cmd.offset + word_at(raw, cmd.offset + 8)
+            let end = option.unwrap(list.find_byte(raw, start, cmd.offset + cmd.size, 0))
+            list.push(mut loaded, clone(list.slice(raw, start, end)))
+        }
+    }
+    assert(loaded == installs)
+
+    let expected = fn(got: Map[Bytes, u64]) -> bool {
+        map.len(got) == 3
+            && map.get_or(got, b"_observe", 0) == 1
+            && map.get_or(got, b"_second", 0) == 2
+            && map.get_or(got, b"_third", 0) == 17
+    }
+    let mut bound: Map[Bytes, u64] = map.new()
+    for (_, (library, name)) in dyld_writes(raw, file, true)? {
+        map.insert(mut bound, clone(name), library)
+    }
+    assert(expected(bound))
+    let mut listed: Map[Bytes, u64] = map.new()
+    for s in file.symbols {
+        if s.kind == 1 {
+            map.insert(mut listed, clone(s.name), int.widen::[u16, u64](s.desc) >> 8)
+        }
+    }
+    assert(expected(listed))
+    Ok(())
+}
+
+// Gives an object's data section the name and flags a compiler gives its
+// Objective-C metadata.
+fn metadata(text: String, name: Bytes, flags: u32) -> Result[mach.input.Member, String] {
+    let mut raw = apple(text, false)?
+    let file = mach.input.parse(raw)?
+    assert(file.sections[1].name == b"__data" && list.len(name) <= 16)
+    let header = file.commands[0].offset + 72 + 80
+    for i in 0u64 .. 16u64 {
+        raw[header + i] = if i < list.len(name) {
+            name[i]
+        } else {
+            0u8
+        }
+    }
+    list.set_word_le(mut raw, header + 64, flags)
+    Ok(mach.input.Member(name: "metadata.o", object: take raw))
+}
+
+@test
+fn objective_c_metadata_survives_with_one_image_record() -> Result[(), String] {
+    let other =
+        "pub const hirsel_embed_more: Inline[u64,2] = [hirsel_core_more,9]\n@private_kernel\npub fn hirsel_core_more(x:u64) -> u64 noalloc { x + rt.global(hirsel_embed_more) }"
+    let link = fn(name: Bytes, flags: u32) -> Result[mach.input.File, String] {
+        let raw = mach.input.link(
+            [metadata(table_unit(), name, flags)?, metadata(other, name, flags)?],
+            [],
+            [mach.input.stub(library_stub("/usr/lib/libSystem.B.dylib", "_observe"))?],
+            mach.input.Executable("_hirsel_core_test", []),
+            "law",
+        )?
+        mach.input.parse(raw)
+    }
+    let size = fn(file: mach.input.File, name: Bytes, kind: u64) -> u64 {
+        let mut out = 0u64
+        for s in file.sections {
+            if s.name == name && mach.input.section_kind(s) == kind {
+                out += s.size
+            }
+        }
+        out
+    }
+    // Selector references are literal pointers, and nothing names either table.
+    assert(size(link(b"__objc_selrefs", 0x10000005)?, b"__objc_selrefs", 5) == 32)
+    assert(size(link(b"__objc_imageinfo", 0x10000000)?, b"__objc_imageinfo", 0) == 16)
+    Ok(())
 }
 
 @test
