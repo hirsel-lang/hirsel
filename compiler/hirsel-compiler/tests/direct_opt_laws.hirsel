@@ -274,7 +274,7 @@ fn x86_spilled_copies_keep_word_order_across_loops_and_pairs() {
     let none: Map[u64, u64] = map.new()
     let mut looped = 0u64
     let mut paired = 0u64
-    for n in 2u64 .. 8 {
+    for n in [2u64, 3u64, 4u64, 5u64, 6u64, 7u64, 18u64] {
         for choice in 0u64 .. 32 {
             let up = choice & 1 == 0
             let first = (choice >> 1) & 1
@@ -930,5 +930,243 @@ fn x86_dense_spilled_pairs_encode_in_one_pass() {
     let mem = spill_ran(m)
     for k in 0u64 .. 512 {
         assert(copy_mem(mem, SPILL_TO + 8 * k) == copy_mem(none, SPILL_FROM + 8 * k))
+    }
+}
+
+fn copy_exec_66(code: Bytes, pc: u64, regs: List[u64], mut xmm: List[u64]) -> u64 {
+    let mut at = pc + 1
+    let mut rx = 0u8
+    if code[at] >= 0x40 && code[at] <= 0x4F {
+        rx = code[at]
+        at += 1
+    }
+    assert(code[at] == 0x0F)
+    let s = code[at + 1]
+    let m = code[at + 2]
+    if s == 0x70 {
+        assert(code[at + 3] == 0x4E && (m == 0xC0 || m == 0xC9))
+        let x: u64 = int.widen(m & 7)
+        let low = xmm[2 * x]
+        xmm[2 * x] = xmm[2 * x + 1]
+        xmm[2 * x + 1] = low
+        return at + 4
+    }
+    if s == 0xEF {
+        assert(m == 0xC0)
+        xmm[0] = 0
+        xmm[1] = 0
+        return at + 3
+    }
+    if s == 0x6E {
+        assert(m >> 6 == 3 && ((m >> 3) & 7) == 0)
+        xmm[0] = regs[int.widen(m & 7 | (rx & 1) << 3)]
+        xmm[1] = 0
+        return at + 3
+    }
+    assert(s == 0x6C && m == 0xC0)
+    xmm[1] = xmm[0]
+    at + 3
+}
+
+@test
+fn x86_record_copies_unroll_with_16b_sse2_up_to_16_words_and_loop_above() {
+    let cases: List[(u64, CopySide, CopySide, bool)] = [
+        // Small disjoint slot-to-slot copies (2, 3, 4 words) use straight-line 16B SSE2.
+        (
+            2,
+            CopySide(kind: COPY_SLOT, start: 64, step: 8),
+            CopySide(kind: COPY_SLOT, start: 16, step: 8),
+            false,
+        ),
+        (
+            3,
+            CopySide(kind: COPY_SLOT, start: 128, step: 8),
+            CopySide(kind: COPY_SLOT, start: 16, step: 8),
+            false,
+        ),
+        (
+            4,
+            CopySide(kind: COPY_SLOT, start: 160, step: -8),
+            CopySide(kind: COPY_SLOT, start: 16, step: 8),
+            false,
+        ),
+        // Medium copies (5..16 words, even & odd tails, same & opposing strides) stay straight-line.
+        (
+            5,
+            CopySide(kind: COPY_FIELD, start: 0, step: 8),
+            CopySide(kind: COPY_SLOT, start: 64, step: 8),
+            false,
+        ),
+        (
+            9,
+            CopySide(kind: COPY_SLOT, start: 400, step: 8),
+            CopySide(kind: COPY_FIELD, start: 128, step: -8),
+            false,
+        ),
+        (
+            12,
+            CopySide(kind: COPY_SLOT, start: 512, step: 8),
+            CopySide(kind: COPY_SLOT, start: 32, step: 8),
+            false,
+        ),
+        (
+            16,
+            CopySide(kind: COPY_SLOT, start: 640, step: 8),
+            CopySide(kind: COPY_SLOT, start: 256, step: -8),
+            false,
+        ),
+        // Large copies (> 16 words, even & odd tails) use a compact 16B SSE2 counted loop.
+        (
+            17,
+            CopySide(kind: COPY_SLOT, start: 800, step: 8),
+            CopySide(kind: COPY_SLOT, start: 32, step: 8),
+            true,
+        ),
+        (
+            24,
+            CopySide(kind: COPY_FIELD, start: 0, step: 8),
+            CopySide(kind: COPY_SLOT, start: 600, step: -8),
+            true,
+        ),
+        (
+            33,
+            CopySide(kind: COPY_SLOT, start: 900, step: 8),
+            CopySide(kind: COPY_FIELD, start: 320, step: -8),
+            true,
+        ),
+    ]
+    for (n, src, dst, expect_loop) in cases {
+        let mut ops: List[machine.Op] = list.new()
+        for k in 0u64 .. n {
+            copy_ops(mut ops, src, k, true)
+            copy_ops(mut ops, dst, k, false)
+        }
+        list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+        list.push(mut ops, machine.Imm(dst: machine.R11, bits: 0))
+        list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+        list.push(mut ops, machine.Ret)
+        let m = encoded(
+            machine.Plan(
+                sites: [],
+                blocks: [machine.MBlock(kind: machine.Entry, ops: take ops)],
+                body: [],
+                params: [],
+                homes: [],
+                frame: 2048,
+                status: 2040,
+            ),
+            0,
+            0,
+        )
+        let Ok(insns) = direct_check.decode(m.bytes) else {
+            fail("copy code does not decode")
+        }
+        let mut has_loop = false
+        for i in insns {
+            if i.opcode == 0x75 {
+                has_loop = true
+            }
+        }
+        assert(has_loop == expect_loop)
+        assert(has_opcode(m, 0x0F6F) && has_opcode(m, 0x0F7F))
+        let mut regs: List[u64] = list.new()
+        for r in 0u64 .. 16 {
+            list.push(mut regs, copy_reg_start(r))
+        }
+        let mut mem: Map[u64, u64] = map.new()
+        copy_exec(m.bytes, mut regs, mut mem)
+        let mut want: Map[u64, u64] = map.new()
+        for k in 0u64 .. n {
+            map.insert(mut want, copy_addr(dst, k), copy_mem(want, copy_addr(src, k)))
+        }
+        assert(map.len(mem) == map.len(want))
+        for k in 0u64 .. n {
+            let at = copy_addr(dst, k)
+            assert(map.get(mem, at) != None && copy_mem(mem, at) == copy_mem(want, at))
+        }
+        assert(regs[int.widen(machine.RBX)] == COPY_RBX)
+    }
+}
+
+@test
+fn x86_record_clears_and_fills_use_16b_sse2_for_slots_and_fields() {
+    let cases: List[
+        (u64, CopySide, bool, bool),
+    ] = [
+        (4, CopySide(kind: COPY_SLOT, start: 64, step: 8), true, false),
+        (5, CopySide(kind: COPY_FIELD, start: 8, step: 8), true, false),
+        (12, CopySide(kind: COPY_FIELD, start: 8, step: 8), true, false),
+        (16, CopySide(kind: COPY_SLOT, start: 400, step: -8), true, false),
+        (6, CopySide(kind: COPY_SLOT, start: 64, step: 8), false, false),
+        (7, CopySide(kind: COPY_FIELD, start: 120, step: -8), false, false),
+        (12, CopySide(kind: COPY_FIELD, start: 0, step: 8), false, false),
+        (17, CopySide(kind: COPY_SLOT, start: 64, step: 8), true, true),
+        (20, CopySide(kind: COPY_FIELD, start: 8, step: 8), true, true),
+        (25, CopySide(kind: COPY_FIELD, start: 256, step: -8), false, true),
+    ]
+    for (n, dst, is_zero, expect_loop) in cases {
+        let mut ops: List[machine.Op] = list.new()
+        let fill_val = if is_zero {
+            0u64
+        } else {
+            0x0123456789ABCDEFu64
+        }
+        list.push(mut ops, machine.Imm(dst: machine.RCX, bits: fill_val))
+        for k in 0u64 .. n {
+            let off: u64 = int.narrow(int.narrow::[u64, i64](dst.start) + dst.step * int.narrow(k))
+            if dst.kind == COPY_SLOT {
+                list.push(
+                    mut ops,
+                    machine.Move(dst: machine.Slot(off), src: machine.Reg(machine.RCX)),
+                )
+            } else {
+                list.push(mut ops, machine.Field(base: machine.RBX, offset: int.narrow(off)))
+                list.push(mut ops, machine.Store(src: machine.RCX))
+            }
+        }
+        list.push(mut ops, machine.Imm(dst: machine.R11, bits: 0))
+        list.push(mut ops, machine.Ret)
+        let m = encoded(
+            machine.Plan(
+                sites: [],
+                blocks: [machine.MBlock(kind: machine.Entry, ops: take ops)],
+                body: [],
+                params: [],
+                homes: [],
+                frame: 2048,
+                status: 2040,
+            ),
+            0,
+            0,
+        )
+        let Ok(insns) = direct_check.decode(m.bytes) else {
+            fail("fill code does not decode")
+        }
+        let mut has_loop = false
+        for i in insns {
+            if i.opcode == 0x75 {
+                has_loop = true
+            }
+        }
+        assert(has_loop == expect_loop)
+        assert(has_opcode(m, 0x0F7F))
+        if is_zero {
+            assert(has_opcode(m, 0x0FEF))
+        } else {
+            assert(has_opcode(m, 0x0F6E) && has_opcode(m, 0x0F6C))
+        }
+        let mut regs: List[u64] = list.new()
+        for r in 0u64 .. 16 {
+            list.push(mut regs, copy_reg_start(r))
+        }
+        let mut mem: Map[u64, u64] = map.new()
+        copy_exec(m.bytes, mut regs, mut mem)
+        assert(map.len(mem) == n)
+        for k in 0u64 .. n {
+            let at = copy_addr(dst, k)
+            assert(map.get(mem, at) != None && copy_mem(mem, at) == fill_val)
+        }
+        assert(regs[int.widen(machine.RCX)] == fill_val)
+        assert(regs[int.widen(machine.RBX)] == COPY_RBX)
     }
 }

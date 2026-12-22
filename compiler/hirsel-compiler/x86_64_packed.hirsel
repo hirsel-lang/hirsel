@@ -461,3 +461,619 @@ fn emit_movdqu_pair(mut a: Asm, at: At, pair: MovdquPair) -> Result[(), EncodeFa
         xmm_frame_op(mut a, at, 0x7F, 0, pair.low_slot)
     }
 }
+
+// Disjoint copies and fills up to 16 words (128 bytes) emit straight-line 16-byte SSE2
+// moves; larger runs use a 16-byte SSE2 counted loop.
+const STRAIGHT_COPY_WORDS: u64 = 16
+
+// `movdqu xmm, [rbp + index + d]` (0x6F) or `movdqu [rbp + index + d], xmm` (0x7F).
+fn xmm_indexed_op(mut a: Asm, opcode: u8, xmm: u8, index: u8, d: i64) -> Result[(), EncodeFault] {
+    let short = d >= -128 && d <= 127
+    start(mut a)
+    byte(mut a, 0xF3)?
+    if xmm >= 8 || index >= 8 {
+        byte(mut a, 0x40 | ((xmm >> 3) << 2) | ((index >> 3) << 1))?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, opcode)?
+    byte(
+        mut a,
+        modrm(
+            if short {
+                1
+            } else {
+                2
+            },
+            xmm,
+            4,
+        ),
+    )?
+    byte(mut a, ((index & 7) << 3) | machine.RBP)?
+    if short {
+        let b: i8 = ir.narrow(d)
+        return byte(mut a, int.truncate(b))
+    }
+    let Some(bits) = rel32(d) else {
+        return Error(Full)
+    }
+    le32(mut a, bits)
+}
+
+fn copy_disjoint(run: CopyRun) -> bool {
+    let (InSlot(s0), InSlot(d0)) = (run.src, run.dst) else {
+        return true
+    }
+    let span = (run.n - 1) * 8
+    if (run.src_step < 0 && s0 < span) || (run.dst_step < 0 && d0 < span) {
+        return false
+    }
+    let s_lo = if run.src_step < 0 {
+        s0 - span
+    } else {
+        s0
+    }
+    let s_hi = if run.src_step < 0 {
+        s0 + 8
+    } else {
+        s0 + span + 8
+    }
+    let d_lo = if run.dst_step < 0 {
+        d0 - span
+    } else {
+        d0
+    }
+    let d_hi = if run.dst_step < 0 {
+        d0 + 8
+    } else {
+        d0 + span + 8
+    }
+    s_hi <= d_lo || d_hi <= s_lo
+}
+
+fn side_word_at(s: Side, step: i64, k: u64) -> Option[Side] {
+    let delta = 8 * k
+    match s {
+        InSlot(off) => if step < 0 {
+            if off < delta {
+                None
+            } else {
+                Some(InSlot(off - delta))
+            }
+        } else {
+            Some(InSlot(off + delta))
+        },
+        InField(base: b, offset: off) => if step < 0 {
+            if off < delta {
+                None
+            } else {
+                Some(InField(base: b, offset: off - delta))
+            }
+        } else {
+            Some(InField(base: b, offset: off + delta))
+        },
+    }
+}
+
+fn emit_scalar_side(mut a: Asm, at: At, opcode: u8, reg: u8, s: Side) -> Result[bool, EncodeFault] {
+    match s {
+        InSlot(off) => {
+            if slot_disp(off) == None {
+                return Ok(false)
+            }
+            frame_op(mut a, at, opcode, reg, off)?
+        }
+        InField(base: b, offset: off) => {
+            if off > 2147483647 {
+                return Ok(false)
+            }
+            field_op(mut a, opcode, reg, b, ir.narrow(off))?
+        }
+    }
+    Ok(true)
+}
+
+fn emit_xmm_pair_side(
+    mut a: Asm,
+    at: At,
+    opcode: u8,
+    xmm: u8,
+    s: Side,
+    step: i64,
+    pair: u64,
+) -> Result[bool, EncodeFault] {
+    let Some(w0) = side_word_at(s, step, 2 * pair) else {
+        return Ok(false)
+    }
+    let Some(w1) = side_word_at(s, step, 2 * pair + 1) else {
+        return Ok(false)
+    }
+    match (w0, w1) {
+        (InSlot(a0), InSlot(a1)) => {
+            // Frame slots sit at rbp - 8 - off, so the larger offset is the lower address.
+            let low = if a0 > a1 {
+                a0
+            } else {
+                a1
+            }
+            if slot_disp(low) == None {
+                return Ok(false)
+            }
+            xmm_frame_op(mut a, at, opcode, xmm, low)?
+        }
+        (InField(base: b, offset: a0), InField(offset: a1, ..)) => {
+            let low = if a0 < a1 {
+                a0
+            } else {
+                a1
+            }
+            if low > 2147483647 {
+                return Ok(false)
+            }
+            xmm_field_op(mut a, opcode, xmm, b, ir.narrow(low))?
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+fn emit_pshufd_swap(mut a: Asm, xmm: u8) -> Result[(), EncodeFault] {
+    insn(
+        mut a,
+        if xmm == 0 {
+            b"\x66\x0f\x70\xc0\x4e"
+        } else {
+            b"\x66\x0f\x70\xc9\x4e"
+        },
+    )
+}
+
+// Straight-line 16-byte SSE2 copy for disjoint runs up to `STRAIGHT_COPY_WORDS` words.
+// Never modifies CPU flags or requires a free GPR.
+fn copy_straight_sse2(
+    mut a: Asm,
+    at: At,
+    run: CopyRun,
+    live: u64,
+    budget: u64,
+) -> Result[Option[bool], EncodeFault] {
+    if run.n > STRAIGHT_COPY_WORDS || !copy_disjoint(run) {
+        return Ok(None)
+    }
+    let both_slots = is_slot(run.src) && is_slot(run.dst)
+    if !both_slots && run.n < 5 {
+        return Ok(None)
+    }
+    let swap = rises(run.src, run.src_step) != rises(run.dst, run.dst_step)
+    let tmp_live = live & reg_bit(run.tmp) != 0
+    if both_slots && run.n == 2 && swap && tmp_live {
+        return Ok(None)
+    }
+    let mark = list.len(a.bytes)
+    let marked = list.len(a.insns)
+    let pairs = run.n / 2
+    let mut fits = true
+    let mut p = 0u64
+    while p < pairs && fits {
+        if p + 1 < pairs {
+            fits = emit_xmm_pair_side(mut a, at, 0x6F, 0, run.src, run.src_step, p)?
+                && emit_xmm_pair_side(mut a, at, 0x6F, 1, run.src, run.src_step, p + 1)?
+            if fits && swap {
+                emit_pshufd_swap(mut a, 0)?
+                emit_pshufd_swap(mut a, 1)?
+            }
+            if fits {
+                fits = emit_xmm_pair_side(mut a, at, 0x7F, 0, run.dst, run.dst_step, p)?
+                    && emit_xmm_pair_side(mut a, at, 0x7F, 1, run.dst, run.dst_step, p + 1)?
+            }
+            p += 2
+        } else {
+            fits = emit_xmm_pair_side(mut a, at, 0x6F, 0, run.src, run.src_step, p)?
+            if fits && swap {
+                emit_pshufd_swap(mut a, 0)?
+            }
+            if fits {
+                fits = emit_xmm_pair_side(mut a, at, 0x7F, 0, run.dst, run.dst_step, p)?
+            }
+            p += 1
+        }
+    }
+    if fits && run.n % 2 == 1 {
+        if let (
+            Some(ws),
+            Some(wd),
+        ) = (
+            side_word_at(run.src, run.src_step, run.n - 1),
+            side_word_at(run.dst, run.dst_step, run.n - 1),
+        ) {
+            fits = emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
+                && emit_scalar_side(mut a, at, 0x89, run.tmp, wd)?
+        } else {
+            fits = false
+        }
+    } else if fits && tmp_live {
+        if let Some(ws) = side_word_at(run.src, run.src_step, run.n - 1) {
+            fits = emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
+        } else {
+            fits = false
+        }
+    }
+    if !fits || list.len(a.bytes) - mark > budget {
+        ir.truncate(mut a.bytes, mark)
+        ir.truncate(mut a.insns, marked)
+        return Ok(None)
+    }
+    Ok(Some(run.tmp != machine.R10))
+}
+
+fn xmm_side_access(
+    mut a: Asm,
+    opcode: u8,
+    xmm: u8,
+    s: Side,
+    rise: bool,
+    up: u8,
+    down: u8,
+    span: i64,
+) -> Result[bool, EncodeFault] {
+    match s {
+        InSlot(off) => {
+            let Some(o): Option[i64] = int.try_narrow(off) else {
+                return Ok(false)
+            }
+            let d = if rise {
+                -8 - o + span
+            } else {
+                -16 - o - span
+            }
+            if rel32(d) == None {
+                return Ok(false)
+            }
+            xmm_indexed_op(
+                mut a,
+                opcode,
+                xmm,
+                if rise {
+                    up
+                } else {
+                    down
+                },
+                d,
+            )?
+        }
+        InField(base: b, offset: off) => {
+            let low = if rise {
+                off
+            } else {
+                if off < 8 {
+                    return Ok(false)
+                }
+                off - 8
+            }
+            if low > 2147483647 {
+                return Ok(false)
+            }
+            xmm_field_op(mut a, opcode, xmm, b, ir.narrow(low))?
+        }
+    }
+    Ok(true)
+}
+
+// Counted 16-byte SSE2 copy loop for disjoint runs above `STRAIGHT_COPY_WORDS`.
+fn copy_loop_sse2(
+    mut a: Asm,
+    at: At,
+    run: CopyRun,
+    live: u64,
+    budget: u64,
+) -> Result[Option[bool], EncodeFault] {
+    if run.n <= STRAIGHT_COPY_WORDS || !copy_disjoint(run) {
+        return Ok(None)
+    }
+    let pairs = run.n / 2
+    let Some(span): Option[i64] = int.try_narrow(pairs * 16) else {
+        return Ok(None)
+    }
+    if span > 2147483647 {
+        return Ok(None)
+    }
+    let src_up = rises(run.src, run.src_step)
+    let dst_up = rises(run.dst, run.dst_step)
+    let mut avoid = live | reg_bit(machine.RAX) | reg_bit(run.tmp)
+    let mut base: Option[(u8, bool)] = None
+    if let InField(base: b, ..) = run.src {
+        base = Some((b, src_up))
+    }
+    if let InField(base: b, ..) = run.dst {
+        base = Some((b, dst_up))
+    }
+    if let Some((b, _)) = base {
+        avoid = avoid | reg_bit(b)
+    }
+    let need_up = is_slot(run.src) && src_up || is_slot(run.dst) && dst_up
+    let need_down = is_slot(run.src) && !src_up || is_slot(run.dst) && !dst_up
+    let mut up = machine.RAX
+    let mut down = machine.RAX
+    if need_up {
+        let Some(r) = free_reg(avoid) else {
+            return Ok(None)
+        }
+        up = r
+        avoid = avoid | reg_bit(r)
+    }
+    if need_down {
+        let Some(r) = free_reg(avoid) else {
+            return Ok(None)
+        }
+        down = r
+    }
+    let mark = list.len(a.bytes)
+    let marked = list.len(a.insns)
+    let amount: u32 = ir.narrow(span)
+    if need_up {
+        start(mut a)
+        byte(mut a, rex(true, 0, up))?
+        byte(mut a, 0xC7)?
+        byte(mut a, modrm(3, 0, up))?
+        let Some(bits) = rel32(-span) else {
+            return Error(Full)
+        }
+        le32(mut a, bits)?
+    }
+    if need_down {
+        start(mut a)
+        if down >= 8 {
+            byte(mut a, rex(false, 0, down))?
+        }
+        byte(mut a, 0xB8 + (down & 7))?
+        le32(mut a, amount)?
+    }
+    let top = list.len(a.bytes)
+    let mut fits = xmm_side_access(mut a, 0x6F, 0, run.src, src_up, up, down, span)?
+    if fits && src_up != dst_up {
+        emit_pshufd_swap(mut a, 0)?
+    }
+    if fits {
+        fits = xmm_side_access(mut a, 0x7F, 0, run.dst, dst_up, up, down, span)?
+    }
+    if fits {
+        if let Some((b, rise)) = base {
+            adjust(
+                mut a,
+                b,
+                if rise {
+                    0
+                } else {
+                    5
+                },
+                16,
+            )?
+        }
+        if need_up {
+            adjust(mut a, up, 0, 16)?
+        }
+        if need_down {
+            adjust(mut a, down, 5, 16)?
+        }
+        start(mut a)
+        byte(mut a, 0x75)?
+        let back: i64 = ir.narrow(top) - ir.narrow(list.len(a.bytes) + 1)
+        if back < -128 || back > 127 {
+            fits = false
+        } else {
+            let b: i8 = ir.narrow(back)
+            byte(mut a, int.truncate(b))?
+        }
+        if fits {
+            if let Some((b, rise)) = base {
+                adjust(
+                    mut a,
+                    b,
+                    if rise {
+                        5
+                    } else {
+                        0
+                    },
+                    ir.narrow(amount),
+                )?
+            }
+        }
+        if fits && run.n % 2 == 1 {
+            if let (
+                Some(ws),
+                Some(wd),
+            ) = (
+                side_word_at(run.src, run.src_step, run.n - 1),
+                side_word_at(run.dst, run.dst_step, run.n - 1),
+            ) {
+                fits = emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
+                    && emit_scalar_side(mut a, at, 0x89, run.tmp, wd)?
+            } else {
+                fits = false
+            }
+        } else if fits && live & reg_bit(run.tmp) != 0 {
+            if let Some(ws) = side_word_at(run.src, run.src_step, run.n - 1) {
+                fits = emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
+            } else {
+                fits = false
+            }
+        }
+    }
+    if !fits || list.len(a.bytes) - mark >= run.bytes || list.len(a.bytes) - mark > budget {
+        ir.truncate(mut a.bytes, mark)
+        ir.truncate(mut a.insns, marked)
+        return Ok(None)
+    }
+    Ok(Some(
+        !(
+            need_up && up == machine.R10
+                || need_down && down == machine.R10
+                || run.tmp == machine.R10
+        ),
+    ))
+}
+
+fn fill_splat_xmm0(mut a: Asm, run: FillRun) -> Result[(), EncodeFault] {
+    if run.zero {
+        vector_pair(mut a, true, 0xEF, 0, 0, None)
+    } else {
+        xmm_move(mut a, 0x6E, true, 0, run.src)?
+        vector_pair(mut a, true, 0x6C, 0, 0, None)
+    }
+}
+
+// Straight-line 16-byte SSE2 fill for frame slots or fields up to `STRAIGHT_COPY_WORDS`.
+fn fill_straight_sse2(mut a: Asm, at: At, run: FillRun, budget: u64) -> Result[bool, EncodeFault] {
+    if run.n > STRAIGHT_COPY_WORDS {
+        return Ok(false)
+    }
+    if (run.zero && run.n < 4) || (!run.zero && run.n < 6) {
+        return Ok(false)
+    }
+    let mark = list.len(a.bytes)
+    let marked = list.len(a.insns)
+    fill_splat_xmm0(mut a, run)?
+    let pairs = run.n / 2
+    let mut fits = true
+    for p in 0u64 .. pairs {
+        if !emit_xmm_pair_side(mut a, at, 0x7F, 0, run.dst, run.step, p)? {
+            fits = false
+            break
+        }
+    }
+    if fits && run.n % 2 == 1 {
+        if let Some(wd) = side_word_at(run.dst, run.step, run.n - 1) {
+            fits = emit_scalar_side(mut a, at, 0x89, run.src, wd)?
+        } else {
+            fits = false
+        }
+    }
+    if !fits || list.len(a.bytes) - mark > budget {
+        ir.truncate(mut a.bytes, mark)
+        ir.truncate(mut a.insns, marked)
+        return Ok(false)
+    }
+    Ok(true)
+}
+
+// Counted 16-byte SSE2 fill loop for runs above `STRAIGHT_COPY_WORDS`.
+fn fill_loop_sse2(
+    mut a: Asm,
+    at: At,
+    run: FillRun,
+    live: u64,
+    budget: u64,
+) -> Result[bool, EncodeFault] {
+    if run.n <= STRAIGHT_COPY_WORDS {
+        return Ok(false)
+    }
+    let pairs = run.n / 2
+    let Some(span): Option[i64] = int.try_narrow(pairs * 16) else {
+        return Ok(false)
+    }
+    if span > 2147483647 {
+        return Ok(false)
+    }
+    let rise = rises(run.dst, run.step)
+    let mut avoid = live | reg_bit(run.src)
+    let mut base: Option[u8] = None
+    if let InField(base: b, ..) = run.dst {
+        if b == run.src {
+            return Ok(false)
+        }
+        base = Some(b)
+        avoid = avoid | reg_bit(b)
+    }
+    let Some(c) = free_reg(avoid) else {
+        return Ok(false)
+    }
+    let mut unrolled = 0u64
+    for k in 0u64 .. run.n {
+        let Some(w) = side_word_at(run.dst, run.step, k) else {
+            return Ok(false)
+        }
+        unrolled += side_bytes(w)
+    }
+    let mark = list.len(a.bytes)
+    let marked = list.len(a.insns)
+    fill_splat_xmm0(mut a, run)?
+    let amount: u32 = ir.narrow(span)
+    let count_up = is_slot(run.dst) && rise
+    start(mut a)
+    if count_up {
+        byte(mut a, rex(true, 0, c))?
+        byte(mut a, 0xC7)?
+        byte(mut a, modrm(3, 0, c))?
+        let Some(bits) = rel32(-span) else {
+            return Error(Full)
+        }
+        le32(mut a, bits)?
+    } else {
+        if c >= 8 {
+            byte(mut a, rex(false, 0, c))?
+        }
+        byte(mut a, 0xB8 + (c & 7))?
+        le32(mut a, amount)?
+    }
+    let top = list.len(a.bytes)
+    let mut fits = xmm_side_access(mut a, 0x7F, 0, run.dst, rise, c, c, span)?
+    if fits {
+        if let Some(b) = base {
+            adjust(
+                mut a,
+                b,
+                if rise {
+                    0
+                } else {
+                    5
+                },
+                16,
+            )?
+        }
+        adjust(
+            mut a,
+            c,
+            if count_up {
+                0
+            } else {
+                5
+            },
+            16,
+        )?
+        start(mut a)
+        byte(mut a, 0x75)?
+        let back: i64 = ir.narrow(top) - ir.narrow(list.len(a.bytes) + 1)
+        if back < -128 || back > 127 {
+            fits = false
+        } else {
+            let b: i8 = ir.narrow(back)
+            byte(mut a, int.truncate(b))?
+        }
+        if fits {
+            if let Some(b) = base {
+                adjust(
+                    mut a,
+                    b,
+                    if rise {
+                        5
+                    } else {
+                        0
+                    },
+                    ir.narrow(amount),
+                )?
+            }
+        }
+        if fits && run.n % 2 == 1 {
+            if let Some(wd) = side_word_at(run.dst, run.step, run.n - 1) {
+                fits = emit_scalar_side(mut a, at, 0x89, run.src, wd)?
+            } else {
+                fits = false
+            }
+        }
+    }
+    if !fits || list.len(a.bytes) - mark >= unrolled || list.len(a.bytes) - mark > budget {
+        ir.truncate(mut a.bytes, mark)
+        ir.truncate(mut a.insns, marked)
+        return Ok(false)
+    }
+    Ok(true)
+}

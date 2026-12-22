@@ -651,7 +651,7 @@ fn copy_word(p: machine.Plan, ops: List[machine.Op], j: u64, held: Option[u64]) 
             dst: machine.Reg(t),
             src: machine.Slot(from),
         ) = o && t != rax && src == None && pend == None && k < list.len(ops) {
-            if let Some((to, r, end)) = slot_store(ops, k) && r == t {
+            if let Some((InSlot(to), r, end)) = fill_store(ops, k) && r == t {
                 let mut held = r10_after(h, o, None, p.status)
                 held = r10_after(held, ops[k], None, p.status)
                 if end == k + 2 {
@@ -1356,69 +1356,81 @@ fn copy_loop(mut a: Asm, run: CopyRun, live: u64) -> Result[Option[bool], Encode
     Ok(Some(!(need_up && up == machine.R10 || need_down && down == machine.R10)))
 }
 
-// `n` frame slots from `first`, each `step` bytes on from the last, stored from `src`.
+// `n` adjacent frame slots or fields from `dst`, each `step` bytes on from the last,
+// stored from `src`.
 type FillRun {
     end: u64,
     n: u64,
-    first: u64,
+    dst: Side,
     step: i64,
-    src: u8
+    src: u8,
+    zero: bool
 }
 
-// The frame slot, source register and end of the word store the encoder emits from op
-// `k`: a slot move, or an r10 slot address it folds into the store that follows.
-fn slot_store(ops: List[machine.Op], k: u64) -> Option[(u64, u8, u64)] {
+// The destination, source register and end of the word store the encoder emits from op
+// `k`: a slot move, an r10 slot address or field address folded into the store after it.
+fn fill_store(ops: List[machine.Op], k: u64) -> Option[(Side, u8, u64)] {
     match ops[k] {
         machine.Move(dst: machine.Slot(off), src: machine.Reg(r)) if r < 16 => {
-            Some((off, r, k + 1))
+            Some((InSlot(off), r, k + 1))
         }
-        machine.Lea(dst: d, slot: off) if d == machine.R10 && k + 1 < list.len(ops) => {
-            let machine.Store(src: r) = ops[k + 1] else {
+        machine.Lea(dst: d, slot: off) if d == machine.R10 => {
+            let at = past(ops, k + 1)
+            if at >= list.len(ops) {
+                return None
+            }
+            let machine.Store(src: r) = ops[at] else {
                 return None
             }
             if r == machine.R10 {
                 return None
             }
-            Some((off, r, k + 2))
+            Some((InSlot(off), r, at + 1))
+        }
+        machine.Field(base: b, offset: off) if off <= 2147483647 => {
+            let at = past(ops, k + 1)
+            if at >= list.len(ops) {
+                return None
+            }
+            let machine.Store(src: r) = ops[at] else {
+                return None
+            }
+            Some((InField(base: b, offset: int.widen(off)), r, at + 1))
         }
         _ => None,
     }
 }
 
-// The run of stores of one register into adjacent frame slots from op `j`, with only
-// pseudo-operations between.
+// The run of stores of one register into adjacent frame slots or fields from op `j`,
+// with only pseudo-operations between.
 fn fill_run(ops: List[machine.Op], j: u64, zero: Option[u8]) -> Option[FillRun] {
-    let (first, r, next) = slot_store(ops, j)?
-    let mut run = FillRun(end: next, n: 1, first: first, step: 0, src: r)
+    let (first, r, next) = fill_store(ops, j)?
+    let mut run = FillRun(end: next, n: 1, dst: first, step: 0, src: r, zero: zero == Some(r))
     let mut last = first
     let mut k = next
     while k < list.len(ops) {
-        let off = match ops[k] {
+        let side = match ops[k] {
             machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {
                 k += 1
                 continue
             }
             // Rezeroing the source of an all-zero run changes nothing.
-            machine.Imm(dst: d, bits: 0) if d == r && zero == Some(r) => {
+            machine.Imm(dst: d, bits: 0) if d == r && run.zero => {
                 k += 1
                 continue
             }
             _ => {
-                let Some((off, s, after)) = slot_store(ops, k) else {
+                let Some((side, s, after)) = fill_store(ops, k) else {
                     break
                 }
                 if s != r {
                     break
                 }
                 k = after
-                off
+                side
             }
         }
-        let step: i64 = if off == last + 8 {
-            8
-        } else if last == off + 8 {
-            -8
-        } else {
+        let Some(step) = stride(last, side) else {
             break
         }
         if run.n > 1 && step != run.step {
@@ -1427,7 +1439,7 @@ fn fill_run(ops: List[machine.Op], j: u64, zero: Option[u8]) -> Option[FillRun] 
         run.step = step
         run.n += 1
         run.end = k
-        last = off
+        last = side
     }
     if run.n < 4 {
         return None
@@ -1435,13 +1447,27 @@ fn fill_run(ops: List[machine.Op], j: u64, zero: Option[u8]) -> Option[FillRun] 
     Some(run)
 }
 
+fn run_max_bytes(ops: List[machine.Op], start: u64, end: u64) -> u64 {
+    let mut total = 0u64
+    for k in start .. end {
+        total += op_max_bytes(ops[k])
+    }
+    total
+}
+
 // Emit `run` as a counted loop over rbp when that is shorter than its unrolled stores.
 // The counter reaches zero after the last slot; `src` keeps its value.
 fn fill_loop(mut a: Asm, run: FillRun, live: u64) -> Result[bool, EncodeFault] {
+    if run.n <= STRAIGHT_COPY_WORDS {
+        return Ok(false)
+    }
+    let InSlot(first) = run.dst else {
+        return Ok(false)
+    }
     let Some(span): Option[i64] = int.try_narrow(run.n * 8) else {
         return Ok(false)
     }
-    let Some(o): Option[i64] = int.try_narrow(run.first) else {
+    let Some(o): Option[i64] = int.try_narrow(first) else {
         return Ok(false)
     }
     // Frame slots rise in address as their offsets fall.
@@ -1460,9 +1486,9 @@ fn fill_loop(mut a: Asm, run: FillRun, live: u64) -> Result[bool, EncodeFault] {
     let mut unrolled = 0u64
     for k in 0u64 .. run.n {
         let off = if rise {
-            run.first - 8 * k
+            first - 8 * k
         } else {
-            run.first + 8 * k
+            first + 8 * k
         }
         unrolled += side_bytes(InSlot(off))
     }
