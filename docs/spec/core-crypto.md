@@ -609,6 +609,13 @@ callbacks, serialization and charges that depend on private data are refused.
 Direct callees must also satisfy the kernel contract. A private function
 cannot be taken as a callable or called from ordinary application code.
 
+Only core states a kernel body. Hirsel checks each body that a read of core keeps, and
+checks every ordinary function the body reaches as a kernel. A kernel is `noalloc`, does
+not wait and only borrows its arguments. Private data may pass through bitwise operators,
+shifts and rotations by a public count, `int.widen`, `int.truncate`, `int.swap_bytes` and
+the wrapping operations. A local that receives private data is private from then on.
+A kernel without a body names native code, which this check does not cover.
+
 `core.ct.Mask` holds an opaque comparison result. `eq_fixed` requires equal
 public lengths and reads every byte. `lookup_u8` requires a 256-byte table.
 It reads the table at fixed addresses and combines the bytes with masks.

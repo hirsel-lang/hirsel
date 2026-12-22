@@ -649,11 +649,10 @@ fn staged_kernel(take kernel: String, take main: String, staged: bool) -> String
 
 @test
 fn a_staged_private_kernel_reads_as_its_signature_and_is_no_callable() -> Result[(), ()] {
-    // CT-1: staging reads a private kernel by its signature, its body unchecked. Unstaged, the
-    // subset refuses the body it does not admit. A kernel is never a callable value, and
-    // ordinary core code enters one only where it returns nothing and writes only into private
-    // storage: a field path from a local of a core resource of integer arrays and plain records
-    // of them. Application code never calls one, and lowering refuses a staged module.
+    // CT-1: staging reads a private kernel by its signature, its body unchecked. A kernel is
+    // never a callable value, and ordinary core code enters one only where it returns nothing
+    // and writes only into private storage: a field path from a local of a core resource of
+    // integer arrays and plain records of them. Application code never calls one, and lowering refuses a staged module.
     let head = "@private_kernel\nfn opaque_word(value: u64) -> u64 noalloc\n\nfn apply(f: scoped fn(u64) -> u64) -> u64 {\n    f(0)\n}\n\n"
     let main = "fn main() -> u64 { 1 }\n"
     assert(staged_kernel("\(head)pub fn id(n: u64) -> u64 { n }\n", clone(main), true) == "")
@@ -669,10 +668,77 @@ fn a_staged_private_kernel_reads_as_its_signature_and_is_no_callable() -> Result
     assert(staged_kernel(take barrier, "fn main() -> u64 { ct.barrier(1) }\n", true)
         == "private kernel calls require a checked private kernel")
     let body = "@private_kernel\nfn private_word(value: u64) -> u64 noalloc {\n    value == 1\n}\n"
-    assert(staged_kernel(clone(body), clone(main), true) == "")
-    assert(staged_kernel(take body, clone(main), false) == "a private kernel body is outside the source subset")
+    assert(staged_kernel(take body, clone(main), true) == "")
     assert(staged_lowered("\(fill)pub fn put(mut s: Slots) { fill(mut s.words) }\n", take main)
         == "a staged module is outside the native subset")
+    Ok(())
+}
+
+// The refusal checking core unit `ct` holding `text`, staged with its kernel bodies kept.
+fn kernel_refusal(text: String) -> String {
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(text))
+    let core = list.len(raw)
+    list.append(mut raw, string.as_bytes("fn main() -> u64 { 1 }\n"))
+    let ends: List[u64] = [core, list.len(raw)]
+    let owners: List[source.syntax.Owner] = [
+        source.syntax.Owner(package: check.CORE_PACKAGE, module: ["ct"]),
+        source.syntax.Owner(package: 2, module: ["main"]),
+    ]
+    let mut graph = check.toolchain()
+    list.push(mut graph, scope_package("x/app", "", []))
+    let Ok(take m) = check.read_kernel_graph(take raw, ["core.ct", "main"], owners, ends, take graph, 1048576, [true, false]) else { return "unread" }
+    let mut checked = take m
+    match check.check(mut checked) {
+        Ok(_) => "",
+        Error(r) => clone(r.message),
+    }
+}
+
+const PRIVATE_USE: String = "a private kernel cannot use a private value here"
+
+@test
+fn a_private_kernel_body_keeps_private_data_from_time_and_addresses() -> Result[(), ()] {
+    // CT-1: arguments and buffer contents are private, lengths and constants public. Each
+    // refused body leaks through one channel of the rule; the admitted ones do the same work
+    // through masks, or decide only on public data. The leak of the last case is in `inner`,
+    // and `native` is a kernel that native code supplies.
+    let word = "fn k(x: u64, b: Bytes, mut out: Bytes) -> u64 noalloc"
+    let cases: List[(String, String)] = [
+        ("if x == 0 { 1 } else { 2 }", PRIVATE_USE),
+        ("if list.len(b) == 0 { 1 } else { x }", ""),
+        ("x & 3 | x << 2 ^ ~x", ""),
+        ("let n = x\n    let mut i = 0u64\n    while i < n { i += 1 }\n    i", PRIVATE_USE),
+        ("let mut y = 0u64\n    for i in 0u64 .. 4 {\n        if y == 1 { out[i] = 0 }\n        y = x\n    }\n    y", PRIVATE_USE),
+        ("int.widen(b[x])", PRIVATE_USE),
+        ("int.widen(b[list.len(b) - 1])", ""),
+        ("out[x] = 0\n    0", PRIVATE_USE),
+        ("out[0] = b[1]\n    if out[2] == 0 { 1 } else { 0 }", PRIVATE_USE),
+        ("7 / x", PRIVATE_USE),
+        ("x % 7", PRIVATE_USE),
+        ("x + 1", PRIVATE_USE),
+        ("int.wrapping_add(x, 1)", ""),
+        ("1u64 << int.truncate(x)", PRIVATE_USE),
+        ("let n: u8 = int.narrow(x)\n    int.widen(n)", PRIVATE_USE),
+        ("let hit = x > 1 && x < 5\n    0", PRIVATE_USE),
+        ("match x { 0 => 1, _ => 2 }", PRIVATE_USE),
+        ("let mut sum = 0u64\n    for v in b { sum |= int.widen(v) }\n    sum", ""),
+        ("for v in b { if v == 0 { return 1 } }\n    0", PRIVATE_USE),
+        ("assert(x == 0)\n    0", PRIVATE_USE),
+        ("let f = fn(n: u64) -> u64 { n }\n    0", "a private kernel cannot use this form"),
+        ("native(x)", ""),
+        ("if native(1) == 0 { 1 } else { 2 }", PRIVATE_USE),
+        ("inner(x)", PRIVATE_USE),
+    ]
+    for (body, want) in cases {
+        let text = "@private_kernel\nfn native(n: u64) -> u64 noalloc\n\nfn inner(n: u64) -> u64 noalloc { if n == 0 { 1 } else { 2 } }\n\n@private_kernel\n\(word) {\n    \(body)\n}\n"
+        let got = kernel_refusal(text)
+        if got != want { fail("\(body): \(got)") }
+    }
+    // A program states no kernel body.
+    let own = "@private_kernel\nfn k(x: u64) -> u64 noalloc { x }\n\nfn main() -> u64 { 1 }\n"
+    assert(staged_kernel("pub fn id(n: u64) -> u64 { n }\n", take own, false)
+        == "a private kernel body is outside the source subset")
     Ok(())
 }
 

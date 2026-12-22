@@ -1,0 +1,559 @@
+// CT-1. A value in a private kernel is public or private. Every parameter and the contents
+// of every buffer are private. Literals, constants, buffer lengths and what is computed from
+// them alone are public. A local is private once any assignment gives it private data. An
+// ordinary function that a kernel reaches is checked as though it were a kernel itself.
+
+// `private` holds a flag for each local. Passes run with `report` clear until no flag
+// changes, then one pass refuses each private value that needs to be public.
+type KernelFlow {
+    private: List[bool],
+    changed: bool,
+    report: bool,
+    reached: List[bool],
+    queue: List[u32]
+}
+
+const PRIVATE_KERNEL: String = "a private kernel body is outside the source subset"
+
+const PRIVATE_OPERAND: String = "a private kernel cannot use a private value here"
+
+/// `read_staged_graph`, but a staged core unit keeps the bodies of its private kernels, so
+/// that checking the module also checks them.
+pub fn read_kernel_graph(
+    take text: Bytes,
+    names: List[String],
+    owners: List[source.syntax.Owner],
+    ends: List[u64],
+    take packages: List[source.syntax.Package],
+    max_bytes: u64,
+    signatures: List[bool],
+) -> Result[source.syntax.Module, source.syntax.Fault] {
+    let mut next = source_reads(false)
+    next.rows = source.syntax.core_body_reads()
+    read_sources(
+        take text,
+        names,
+        owners,
+        ends,
+        take packages,
+        max_bytes,
+        signatures,
+        false,
+        false,
+        false,
+        source_reads(false),
+        mut next,
+    )
+}
+
+// Only the toolchain states a kernel body, and only a monomorphic one.
+fn kernel_declaration(m: source.syntax.Module, f: source.syntax.Function) -> Result[(), Refusal] {
+    let core = m.units[int.widen(f.unit)].package == CORE_PACKAGE
+    if f.private_kernel && (f.generics.len > 0 || !signature_only(f) && !core) {
+        return Error(refuse_rule(m, f.name, "CT-1", PRIVATE_KERNEL))
+    }
+    Ok(())
+}
+
+// Check every private kernel body of `m` and each function it reaches, whose expressions
+// `c` has resolved. `local_base` gives the first local of each function.
+fn kernel_bodies(m: source.syntax.Module, c: Ctx, local_base: List[u32]) -> Result[(), Refusal] {
+    let mut w = KernelFlow(
+        private: ir.empty_list(),
+        changed: false,
+        report: false,
+        reached: ir.empty_list(),
+        queue: ir.empty_list(),
+    )
+    for i in 0u64 .. list.len(m.functions) {
+        let kernel = m.functions[i].private_kernel && !signature_only(m.functions[i])
+        ir.push(mut w.reached, kernel)
+        if kernel {
+            ir.push(mut w.queue, int.narrow(i))
+        }
+    }
+    if list.is_empty(w.queue) {
+        return Ok(())
+    }
+    ir.fill(mut w.private, list.len(c.local_ty), false)
+    let mut next = 0u64
+    while next < list.len(w.queue) {
+        let f: u64 = int.widen(w.queue[next])
+        next += 1
+        kernel_body(m, c, mut w, m.functions[f], int.widen(local_base[f]))?
+    }
+    Ok(())
+}
+
+fn kernel_body(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    f: source.syntax.Function,
+    base: u64,
+) -> Result[(), Refusal] {
+    if !f.noalloc || f.waits {
+        return Error(refuse_rule(
+            m,
+            f.name,
+            "CT-1",
+            "a private kernel must be `noalloc` and cannot wait",
+        ))
+    }
+    for k in 0u64 .. int.widen(f.params.len) {
+        let p = m.params[low(f.params) + k]
+        // Dropping an owned value would run a finalizer on private data.
+        if p.mode == source.syntax.TAKE {
+            return Error(refuse_rule(
+                m,
+                p.name,
+                "CT-1",
+                "a private kernel only borrows its arguments",
+            ))
+        }
+        w.private[base + k] = true
+    }
+    w.report = false
+    loop {
+        w.changed = false
+        let _ = kernel_value(m, c, mut w, f.body)?
+        if !w.changed {
+            break
+        }
+    }
+    w.report = true
+    let _ = kernel_value(m, c, mut w, f.body)?
+    Ok(())
+}
+
+fn kernel_taint(mut w: KernelFlow, local: u32, private: bool) {
+    let k: u64 = int.widen(local)
+    if private && !w.private[k] {
+        w.private[k] = true
+        w.changed = true
+    }
+}
+
+fn kernel_refuse(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    take message: String,
+) -> Refusal {
+    refuse_rule(m, token_of(m, e), "CT-1", take message)
+}
+
+// The value of `e` decides a branch, an address, a trap or a charge.
+fn kernel_public(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    if kernel_value(m, c, mut w, e)? && w.report {
+        return Error(kernel_refuse(m, e, PRIVATE_OPERAND))
+    }
+    Ok(())
+}
+
+// Whether any of the values `r` lists is private.
+fn kernel_items(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    r: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    let mut private = false
+    for i in 0u64 .. int.widen(r.len) {
+        if kernel_value(m, c, mut w, arg(m, r, i).value)? {
+            private = true
+        }
+    }
+    Ok(private)
+}
+
+// Whether the value of `e` is private.
+fn kernel_value(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    e: source.syntax.ExprId,
+) -> Result[bool, Refusal] {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Literal(..) | Unit(..) | SizeOf(..) | Continue(..) => Ok(false),
+        Name(..) => if c.kind[at] == LOCAL {
+            Ok(w.private[int.widen(c.target[at])])
+        } else if c.kind[at] == CONSTANT || c.kind[at] == VARIANT {
+            Ok(false)
+        } else {
+            Error(kernel_refuse(m, e, "a private kernel cannot hold a callable"))
+        },
+        Field(base: b, ..) => if c.kind[at] == CONSTANT || c.kind[at] == VARIANT {
+            Ok(false)
+        } else if c.kind[at] == FIELD {
+            kernel_value(m, c, mut w, b)
+        } else {
+            Error(kernel_refuse(m, e, "a private kernel cannot use this value"))
+        },
+        Index(base: b, index: i, ..) => {
+            kernel_public(m, c, mut w, i)?
+            kernel_value(m, c, mut w, b)
+        }
+        Unary(op: op, operand: x, ..) => {
+            // Negation traps at the minimum value.
+            if op == source.syntax.NEG {
+                kernel_public(m, c, mut w, x)?
+                return Ok(false)
+            }
+            kernel_value(m, c, mut w, x)
+        }
+        Binary(op: op, left: a, right: b, ..) => kernel_binary(m, c, mut w, op, a, b),
+        Call(callee: f, args: r, ..) => kernel_call(m, c, mut w, e, f, r),
+        If(condition: x, yes: y, no: n, ..) => {
+            kernel_public(m, c, mut w, x)?
+            let yes = kernel_value(m, c, mut w, y)?
+            let no = match n {
+                Some(z) => kernel_value(m, c, mut w, z)?,
+                None => false,
+            }
+            Ok(yes || no)
+        }
+        Block(stmts: r, tail: x, ..) => {
+            for s in low(r) .. high(r) {
+                kernel_statement(m, c, mut w, s)?
+            }
+            match x {
+                Some(y) => kernel_value(m, c, mut w, y),
+                None => Ok(false),
+            }
+        }
+        Return(value: v, ..) | Break(value: v, ..) => {
+            if let Some(x) = v {
+                let _ = kernel_value(m, c, mut w, x)?
+            }
+            Ok(false)
+        }
+        Loop(body: b, limit: k, ..) => {
+            if let Some(x) = k {
+                kernel_public(m, c, mut w, x)?
+            }
+            let _ = kernel_value(m, c, mut w, b)?
+            // A `break` may give the loop a private value.
+            Ok(true)
+        }
+        While(condition: x, body: b, limit: k, ..) => {
+            if let Some(y) = k {
+                kernel_public(m, c, mut w, y)?
+            }
+            kernel_public(m, c, mut w, x)?
+            let _ = kernel_value(m, c, mut w, b)?
+            Ok(false)
+        }
+        For(pattern: p, iter: x, body: b, ..) => {
+            if kernel_value(m, c, mut w, x)? {
+                kernel_bind(m, c, mut w, p, x)?
+            }
+            let _ = kernel_value(m, c, mut w, b)?
+            Ok(false)
+        }
+        Interval(low: a, high: b, ..) => {
+            kernel_public(m, c, mut w, a)?
+            kernel_public(m, c, mut w, b)?
+            Ok(false)
+        }
+        Match(subject: x, arms: r, ..) => {
+            kernel_public(m, c, mut w, x)?
+            let mut private = false
+            for i in low(r) .. high(r) {
+                if let Some(g) = m.arms[i].guard {
+                    kernel_public(m, c, mut w, g)?
+                }
+                if kernel_value(m, c, mut w, m.arms[i].body)? {
+                    private = true
+                }
+            }
+            Ok(private)
+        }
+        Elements(items: r, ..) | Tuple(items: r, ..) => kernel_items(m, c, mut w, r),
+        Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..) => {
+            kernel_value(m, c, mut w, x)
+        }
+        Update(source: x, fields: r, ..) => {
+            let source = kernel_value(m, c, mut w, x)?
+            let fields = kernel_items(m, c, mut w, r)?
+            Ok(source || fields)
+        }
+        _ => Error(kernel_refuse(m, e, "a private kernel cannot use this form")),
+    }
+}
+
+fn kernel_statement(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    s: u64,
+) -> Result[(), Refusal] {
+    match m.stmts[s] {
+        Let(value: v, ..) => {
+            let private = kernel_value(m, c, mut w, v)?
+            if c.binds[s] != NONE {
+                kernel_taint(mut w, c.binds[s], private)
+            }
+        }
+        Eval(x) => {
+            let _ = kernel_value(m, c, mut w, x)?
+        }
+        Assign(op: op, target: x, value: v, ..) => {
+            // Reading the target also checks the indices on its path.
+            let _ = kernel_value(m, c, mut w, x)?
+            let private = if op == source.syntax.SET {
+                kernel_value(m, c, mut w, v)?
+            } else {
+                kernel_binary(m, c, mut w, op, x, v)?
+            }
+            kernel_write(m, c, mut w, x, private)?
+        }
+    }
+    Ok(())
+}
+
+// Private data written anywhere in a local makes all of it private.
+fn kernel_write(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    x: source.syntax.ExprId,
+    private: bool,
+) -> Result[(), Refusal] {
+    let Some(local) = root_local(m, c, x) else {
+        return Error(kernel_refuse(
+            m,
+            x,
+            "a private kernel writes only into its locals and arguments",
+        ))
+    }
+    kernel_taint(mut w, local, private)
+    Ok(())
+}
+
+// Bind `p` to a private element of the sequence `x`.
+fn kernel_bind(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    p: source.syntax.PatId,
+    x: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        Wild(..) => {}
+        Bind(
+            ..,
+        ) if c.pat_kind[at] == patterns.P_BIND => kernel_taint(mut w, c.pat_target[at], true),
+        _ => return Error(kernel_refuse(m, x, "a private kernel cannot match a private value")),
+    }
+    Ok(())
+}
+
+// Bitwise operators and shifts by a public count take the same time for every value. The
+// others can trap, branch or take variable time.
+fn kernel_binary(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    op: u8,
+    a: source.syntax.ExprId,
+    b: source.syntax.ExprId,
+) -> Result[bool, Refusal] {
+    if op == source.syntax.BIT_AND || op == source.syntax.BIT_OR || op == source.syntax.BIT_XOR {
+        let left = kernel_value(m, c, mut w, a)?
+        let right = kernel_value(m, c, mut w, b)?
+        return Ok(left || right)
+    }
+    if op == source.syntax.SHL || op == source.syntax.SHR {
+        kernel_public(m, c, mut w, b)?
+        return kernel_value(m, c, mut w, a)
+    }
+    kernel_public(m, c, mut w, a)?
+    kernel_public(m, c, mut w, b)?
+    Ok(false)
+}
+
+fn kernel_call(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    e: source.syntax.ExprId,
+    callee: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    let at: u64 = int.widen(e.index)
+    let kind = c.kind[at]
+    if kind == RECORD || kind == CORE_RECORD || kind == VARIANT {
+        return kernel_items(m, c, mut w, args)
+    }
+    if kind == ASSERT || kind == FAIL {
+        return kernel_publics(m, c, mut w, args, 0, int.widen(args.len))
+    }
+    if let Some((q, n)) = kernel_operation(m, c, at, callee) {
+        if spelled(m, q, "int") {
+            return kernel_integer(m, c, mut w, n, args)
+        }
+        if spelled(m, q, "list") {
+            if let Some(private) = kernel_list(m, c, mut w, n, args)? {
+                return Ok(private)
+            }
+        }
+    }
+    if kind != FUNCTION {
+        return Error(kernel_refuse(
+            m,
+            e,
+            "a private kernel calls only private kernels and constant-time operations",
+        ))
+    }
+    kernel_enter(m, c, mut w, e, args)
+}
+
+// The module and name of a call to an operation of `core.int` or `core.list`, whether the
+// compiler supplies it or this read declares it.
+fn kernel_operation(
+    m: source.syntax.Module,
+    c: Ctx,
+    at: u64,
+    callee: source.syntax.ExprId,
+) -> Option[(u32, u32)] {
+    let path = match source.syntax.expr(m, callee) {
+        Explicit(callee: f, ..) => f,
+        _ => callee,
+    }
+    let Field(base: b, name: n) = source.syntax.expr(m, path) else {
+        return None
+    }
+    let Name(token: q) = source.syntax.expr(m, b) else {
+        return None
+    }
+    if c.kind[at] == CALL_VALUE {
+        return None
+    }
+    if c.kind[at] == FUNCTION {
+        let unit = view m.units[int.widen(m.functions[int.widen(c.target[at])].unit)]
+        if unit.package != CORE_PACKAGE
+            || list.len(unit.module) != 1
+            || !spelled(m, q, unit.module[0]) {
+            return None
+        }
+    }
+    Some((q, n))
+}
+
+fn kernel_publics(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    args: source.syntax.Range,
+    from: u64,
+    to: u64,
+) -> Result[bool, Refusal] {
+    for i in from .. to {
+        kernel_public(m, c, mut w, arg(m, args, i).value)?
+    }
+    Ok(false)
+}
+
+fn kernel_integer(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    n: u32,
+    args: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    for op in [
+        "widen",
+        "truncate",
+        "wrapping_add",
+        "wrapping_sub",
+        "wrapping_mul",
+        "wrapping_neg",
+        "swap_bytes",
+    ] {
+        if spelled(m, n, op) {
+            return kernel_items(m, c, mut w, args)
+        }
+    }
+    if spelled(m, n, "rotate_left") || spelled(m, n, "rotate_right") {
+        kernel_public(m, c, mut w, arg(m, args, 1).value)?
+        return kernel_value(m, c, mut w, arg(m, args, 0).value)
+    }
+    kernel_publics(m, c, mut w, args, 0, int.widen(args.len))
+}
+
+// `None` for an operation a kernel cannot call. A length is public, whatever the buffer holds.
+fn kernel_list(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    n: u32,
+    args: source.syntax.Range,
+) -> Result[Option[bool], Refusal] {
+    if args.len == 0 {
+        return Ok(None)
+    }
+    let first = arg(m, args, 0).value
+    let count: u64 = int.widen(args.len)
+    if spelled(m, n, "len") {
+        let _ = kernel_value(m, c, mut w, first)?
+        return Ok(Some(false))
+    }
+    if spelled(m, n, "slice") {
+        let _ = kernel_publics(m, c, mut w, args, 1, count)?
+        return Ok(Some(kernel_value(m, c, mut w, first)?))
+    }
+    if spelled(m, n, "fill_slice") || spelled(m, n, "copy_from_slice") {
+        let _ = kernel_value(m, c, mut w, first)?
+        let _ = kernel_publics(m, c, mut w, args, 1, count - 1)?
+        let private = kernel_value(m, c, mut w, arg(m, args, count - 1).value)?
+        kernel_write(m, c, mut w, first, private)?
+        return Ok(Some(false))
+    }
+    Ok(None)
+}
+
+// A call of another function, which must satisfy the contract itself. Core declares a
+// kernel without a body where native code supplies it.
+fn kernel_enter(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut w: KernelFlow,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    let f = c.target[int.widen(e.index)]
+    let def = m.functions[int.widen(f)]
+    if signature_only(def) && !def.private_kernel || def.generics.len > 0 {
+        return Error(kernel_refuse(
+            m,
+            e,
+            "a private kernel calls only functions checked as private kernels",
+        ))
+    }
+    let unit = view m.units[int.widen(def.unit)]
+    if signature_only(def) && spelled(m, def.name, "require_shape") && unit.module == ["ct"] {
+        return kernel_publics(m, c, mut w, args, 0, int.widen(args.len))
+    }
+    if !signature_only(def) && !w.reached[int.widen(f)] {
+        w.reached[int.widen(f)] = true
+        ir.push(mut w.queue, f)
+    }
+    for i in 0u64 .. int.widen(args.len) {
+        let a = arg(m, args, i)
+        let _ = kernel_value(m, c, mut w, a.value)?
+        if a.mode == source.syntax.MUT {
+            kernel_write(m, c, mut w, a.value, true)?
+        }
+    }
+    Ok(true)
+}
