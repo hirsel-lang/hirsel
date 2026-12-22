@@ -113,7 +113,7 @@ fn scalar_shapes(
             ir.map_insert(mut ids.data, layout.row, take shape)
             continue
         }
-        if (task_type(c, t) || channel_end(c, t)) && option.is_some(ir.map_get(ids.fixed, t)) {
+        if (task_type(c, t) || queue_end(c, t)) && option.is_some(ir.map_get(ids.fixed, t)) {
             needed = true
         }
     }
@@ -190,10 +190,11 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
         return Error("invalid task signature")
     }
     let index: u32 = ir.narrow(list.len(p.table))
-    ir.map_insert(mut p.signatures, key, index)
     ir.push(mut p.table, ir.empty_list())
     let mut row: Bytes = ir.empty_list()
-    if op >= 10 && op <= 13 {
+    if queue_signature(c, ids, mut row, mut p, op, r)? {
+        // The row is complete.
+    } else if op >= 10 && op <= 13 {
         latest_signature(c, ids, mut row, mut p, op, x)?
     } else if op >= 181 && op <= 185 {
         posted_signature(c, ids, mut row, mut p, op, x)?
@@ -311,6 +312,14 @@ fn task_signature(c: check.Checked, ids: Indices, mut p: Plan, key: Atom) -> Res
         index_v14(mut row, number_row(mut p.pointees, CAUSE_TOKEN))
     }
     ir.put_bytes3(mut row, 0u8, 0, 0)
+    if let Some(same) = ir.map_get(p.seen, row) {
+        // A repeated row has already numbered everything it names.
+        ir.map_insert(mut p.signatures, key, ir.dup(same))
+        ir.truncate(mut p.table, int.widen(index))
+        return Ok(())
+    }
+    ir.map_insert(mut p.seen, ir.dup(row), index)
+    ir.map_insert(mut p.signatures, key, index)
     p.table[int.widen(index)] = take row
     Ok(())
 }
@@ -1583,190 +1592,6 @@ fn saturated_price(mut w: Writer, price: u32, overflow: u32) -> Result[u32, Issu
     start(mut w, fits, 0)
     leg(mut w, mut limit, price)?
     Ok(resume(mut w, limit))
-}
-
-fn channel_call(
-    m: source.syntax.Module,
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    args: source.syntax.Range,
-    ty: u32,
-    output: u32,
-    code: u8,
-) -> Result[u32, Issue] {
-    let first = m.args[check.low(args)].value
-    let Some(layout) = declared(c, ids, ty) else {
-        return Error(Layout(ty))
-    }
-    let dst = if output == check.NONE {
-        declared_slot(mut w, layout.row, layout.size)
-    } else {
-        output
-    }
-    if code == 4 {
-        let pair = types.items(c.tys, ty)
-        let types.SenderOf(item) = c.tys[int.widen(pair[0])] else {
-            return Error(Layout(ty))
-        }
-        let row = task_argument(m, c, ids, item)?
-        let count = expression(m, c, ids, mut w, first)?
-        step(mut w)
-        let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
-            return Error(Layout(item))
-        }
-        let stride = literal(mut w, types.U64, size)?
-        let header = literal(mut w, types.U64, 64)?
-        let (extent, large) = arithmetic(mut w, 2, count, stride, true)?
-        let (total, carry) = arithmetic(mut w, 0, extent, header, true)?
-        let overflow = combine(mut w, 8, types.BOOL, large, carry)?
-        let requested = saturated_price(mut w, total, overflow)?
-        let sender = pointer(mut w, SENDER_TOKEN)
-        let receiver = pointer(mut w, RECEIVER_TOKEN)
-        let available = register(mut w, types.U64)?
-        task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, count)])
-        id(mut w, 3)
-        id(mut w, sender)
-        id(mut w, receiver)
-        id(mut w, available)
-        failure_edge(mut w)
-        require_node(mut w, SENDER_TOKEN, sender, requested, available)?
-        let tx = pointer_field(mut w, 2, dst, 0, SENDER_TOKEN)
-        write(mut w, tx, sender)
-        let rx = pointer_field(mut w, 2, dst, 1, RECEIVER_TOKEN)
-        write(mut w, rx, receiver)
-        return Ok(address_of(mut w, dst, layout.row))
-    }
-    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
-        return Error(Layout(ty))
-    }
-    let h = c.types[int.widen(first.index)]
-    let (item, token) = match c.tys[int.widen(h)] {
-        types.SenderOf(item) if code == 6 || code == 7 => (item, SENDER_TOKEN),
-        types.ReceiverOf(item) if code == 8 => (item, RECEIVER_TOKEN),
-        _ => return Error(Layout(h)),
-    }
-    let row = task_argument(m, c, ids, item)?
-    let base = operand(m, c, ids, mut w, first)?
-    let handle = holder_word(mut w, base, token, false)
-    let size = if let Some(inner) = declared(c, ids, item) {
-        inner.size
-    } else {
-        8u64
-    }
-    let buffer = declared_slot(mut w, row, size)
-    if code == 6 || code == 7 {
-        let x = m.args[check.low(args) + 1].value
-        let v = operand(m, c, ids, mut w, x)?
-        if option.is_some(declared(c, ids, item)) {
-            transfer(mut w, buffer, v)
-        } else if !empty_type(item) {
-            let at = task_address(mut w, 2, buffer, 0, item)?
-            write(mut w, at, v)
-        }
-    }
-    step(mut w)
-    if code == 7 {
-        let status = register(mut w, types.U8)?
-        task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
-        id(mut w, 1)
-        id(mut w, status)
-        // TrySend answers through its status and never takes a failure edge.
-        byte(mut w, 0)
-        try_send_result(c, ids, mut w, dst, err, buffer, item, status)?
-        return Ok(address_of(mut w, dst, layout.row))
-    }
-    let success = register(mut w, types.BOOL)?
-    task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
-    id(mut w, 1)
-    id(mut w, success)
-    failure_edge(mut w)
-    let ok = block(mut w)
-    let refused = block(mut w)
-    let done = block(mut w)
-    split(mut w, success, ok, refused)
-    start(mut w, ok, 0)
-    set_case(mut w, dst, 0)
-    if code == 8 {
-        channel_item(c, ids, mut w, dst, 0, buffer, item)?
-    }
-    end(mut w, 64)
-    edge(mut w, done)
-    start(mut w, refused, 0)
-    set_case(mut w, dst, 1)
-    let closed = field_place(c, ids, mut w, dst, 1, 0, err)?
-    set_case(mut w, closed, 0)
-    if code == 6 {
-        channel_item(c, ids, mut w, closed, 0, buffer, item)?
-    }
-    end(mut w, 64)
-    edge(mut w, done)
-    start(mut w, done, 0)
-    Ok(address_of(mut w, dst, layout.row))
-}
-
-// The runtime answers 0 sent, 1 Full or 2 Closed; a refused item returns
-// in the matching SendError case.
-fn try_send_result(
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    dst: u32,
-    err: u32,
-    buffer: u32,
-    item: u32,
-    status: u32,
-) -> Result[(), Issue] {
-    let zero = literal(mut w, types.U8, 0)?
-    let sent = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
-    let ok = block(mut w)
-    let refused = block(mut w)
-    let full = block(mut w)
-    let closed = block(mut w)
-    let done = block(mut w)
-    split(mut w, sent, ok, refused)
-    start(mut w, ok, 0)
-    set_case(mut w, dst, 0)
-    end(mut w, 64)
-    edge(mut w, done)
-    start(mut w, refused, 0)
-    set_case(mut w, dst, 1)
-    let one = literal(mut w, types.U8, 1)?
-    let is_full = binary(mut w, source.syntax.EQ, types.U8, status, one)?
-    split(mut w, is_full, full, closed)
-    for (arm, at) in [(0u32, full), (1u32, closed)] {
-        start(mut w, at, 0)
-        let back = field_place(c, ids, mut w, dst, 1, 0, err)?
-        set_case(mut w, back, arm)
-        channel_item(c, ids, mut w, back, arm, buffer, item)?
-        end(mut w, 64)
-        edge(mut w, done)
-    }
-    start(mut w, done, 0)
-    Ok(())
-}
-
-fn channel_item(
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    dst: u32,
-    arm: u32,
-    buffer: u32,
-    item: u32,
-) -> Result[(), Issue] {
-    if empty_type(item) {
-        return Ok(())
-    }
-    let field = field_place(c, ids, mut w, dst, arm, 0, item)?
-    if option.is_some(declared(c, ids, item)) {
-        transfer(mut w, field, buffer)
-    } else {
-        let at = task_address(mut w, 2, buffer, 0, item)?
-        let value = read(mut w, at, item)?
-        write(mut w, field, value)
-    }
-    Ok(())
 }
 
 fn emit_step_leave(mut w: Writer) {

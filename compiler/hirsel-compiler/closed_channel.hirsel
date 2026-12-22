@@ -1,0 +1,614 @@
+// Channel and connection ends. Every end is one runtime token, and an item
+// crosses through a declared buffer of its own row.
+const CLIENT_TOKEN: u32 = 0xfffffff3
+
+const INBOX_TOKEN: u32 = 0xfffffff2
+
+const CHANNEL_SENDER: u8 = 5
+
+const CHANNEL_DEPTH: u8 = 146
+
+const CHANNEL_POLL: u8 = 9
+
+const CHANNEL_UNTIL: u8 = 84
+
+const CONN_NEW: u8 = 50
+
+const CONN_CLIENT: u8 = 51
+
+const CONN_SEND: u8 = 52
+
+const CONN_TRY_SEND: u8 = 53
+
+const CONN_RECEIVE: u8 = 54
+
+const CONN_POLL: u8 = 55
+
+const CONN_UNTIL: u8 = 106
+
+fn queue_op(module: String, name: String) -> Option[u8] {
+    match (module, name) {
+        ("channel", "sender") => Some(CHANNEL_SENDER),
+        ("channel", "depth") => Some(CHANNEL_DEPTH),
+        ("channel", "try_receive") => Some(CHANNEL_POLL),
+        ("channel", "receive_until") => Some(CHANNEL_UNTIL),
+        ("conn", "new") => Some(CONN_NEW),
+        ("conn", "client") => Some(CONN_CLIENT),
+        ("conn", "send") => Some(CONN_SEND),
+        ("conn", "try_send") => Some(CONN_TRY_SEND),
+        ("conn", "receive") => Some(CONN_RECEIVE),
+        ("conn", "try_receive") => Some(CONN_POLL),
+        ("conn", "receive_until") => Some(CONN_UNTIL),
+        _ => None,
+    }
+}
+
+fn queue_end(c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.ClientOf(_) | types.InboxOf(_) => true,
+        _ => channel_end(c, t),
+    }
+}
+
+// The operations whose call row names the item's shape.
+fn queue_item_op(op: u8) -> bool {
+    op == CHANNEL_POLL
+        || op == CHANNEL_UNTIL
+        || op == CONN_NEW
+        || op == CONN_UNTIL
+        || (op >= CONN_SEND && op <= CONN_POLL)
+}
+
+fn queue_token(op: u8) -> u32 {
+    if op == CHANNEL_SENDER {
+        return SENDER_TOKEN
+    }
+    if op == CONN_CLIENT || op == CONN_SEND || op == CONN_TRY_SEND {
+        return CLIENT_TOKEN
+    }
+    if op == CONN_RECEIVE || op == CONN_POLL || op == CONN_UNTIL {
+        return INBOX_TOKEN
+    }
+    RECEIVER_TOKEN
+}
+
+fn queue_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut row: Bytes,
+    mut p: Plan,
+    op: u8,
+    item: u32,
+) -> Result[bool, String] {
+    if op == CONN_NEW {
+        ir.put_bytes(mut row, b"\x02\x00\x00\x09\x00\x00\x09\x03\x01")
+        index_v14(mut row, number_row(mut p.pointees, CLIENT_TOKEN))
+        ir.put_byte(mut row, 1u8)
+        index_v14(mut row, number_row(mut p.pointees, INBOX_TOKEN))
+        ir.put_bytes3(mut row, 0u8, 0, 9)
+        return Ok(true)
+    }
+    let shaped = queue_item_op(op)
+    if !shaped && op != CHANNEL_SENDER && op != CHANNEL_DEPTH && op != CONN_CLIENT {
+        return Ok(false)
+    }
+    let timed = op == CHANNEL_UNTIL || op == CONN_UNTIL
+    let count = if timed {
+        5u8
+    } else if shaped {
+        2u8
+    } else {
+        1u8
+    }
+    ir.put_bytes2(mut row, count, 3)
+    let end = number_row(mut p.pointees, queue_token(op))
+    index_v14(mut row, end)
+    ir.put_byte(mut row, 1u8)
+    if !shaped {
+        ir.put_byte(mut row, 1u8)
+        if op == CHANNEL_DEPTH {
+            ir.put_bytes3(mut row, 0u8, 0, 9)
+        } else {
+            ir.put_byte(mut row, 1u8)
+            index_v14(mut row, end)
+        }
+        return Ok(true)
+    }
+    ir.put_bytes2(mut row, 1u8, 1)
+    ir.put_bytes(mut row, normal_shape(c, ids, mut p, item, false)?)
+    ir.put_byte(
+        mut row,
+        if op == CONN_SEND || op == CONN_TRY_SEND {
+            2u8
+        } else {
+            0u8
+        },
+    )
+    if timed {
+        ir.put_bytes(mut row, b"\x00\x00\x06\x00\x00\x09\x00\x00\x09")
+    }
+    if queue_token(op) == INBOX_TOKEN {
+        ir.put_bytes(mut row, b"\x03\x00\x00\x06\x00\x00\x09\x00\x00\x09")
+    } else {
+        ir.put_bytes(mut row, b"\x01\x00\x00\x06")
+    }
+    Ok(true)
+}
+
+fn channel_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    code: u8,
+) -> Result[u32, Issue] {
+    let first = m.args[check.low(args)].value
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    if code == 4 {
+        let pair = types.items(c.tys, ty)
+        let types.SenderOf(item) = c.tys[int.widen(pair[0])] else {
+            return Error(Layout(ty))
+        }
+        let row = task_argument(m, c, ids, item)?
+        let count = expression(m, c, ids, mut w, first)?
+        step(mut w)
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
+            return Error(Layout(item))
+        }
+        let stride = literal(mut w, types.U64, size)?
+        let header = literal(mut w, types.U64, 64)?
+        let (extent, large) = arithmetic(mut w, 2, count, stride, true)?
+        let (total, carry) = arithmetic(mut w, 0, extent, header, true)?
+        let overflow = combine(mut w, 8, types.BOOL, large, carry)?
+        let requested = saturated_price(mut w, total, overflow)?
+        let sender = pointer(mut w, SENDER_TOKEN)
+        let receiver = pointer(mut w, RECEIVER_TOKEN)
+        let available = register(mut w, types.U64)?
+        task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, count)])
+        id(mut w, 3)
+        id(mut w, sender)
+        id(mut w, receiver)
+        id(mut w, available)
+        failure_edge(mut w)
+        require_node(mut w, SENDER_TOKEN, sender, requested, available)?
+        let tx = pointer_field(mut w, 2, dst, 0, SENDER_TOKEN)
+        write(mut w, tx, sender)
+        let rx = pointer_field(mut w, 2, dst, 1, RECEIVER_TOKEN)
+        write(mut w, rx, receiver)
+        return Ok(address_of(mut w, dst, layout.row))
+    }
+    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let h = c.types[int.widen(first.index)]
+    let (item, token) = match c.tys[int.widen(h)] {
+        types.SenderOf(item) if code == 6 || code == 7 => (item, SENDER_TOKEN),
+        types.ReceiverOf(item) if code == 8 => (item, RECEIVER_TOKEN),
+        _ => return Error(Layout(h)),
+    }
+    let row = task_argument(m, c, ids, item)?
+    let base = operand(m, c, ids, mut w, first)?
+    let handle = holder_word(mut w, base, token, false)
+    let size = if let Some(inner) = declared(c, ids, item) {
+        inner.size
+    } else {
+        8u64
+    }
+    let buffer = declared_slot(mut w, row, size)
+    if code == 6 || code == 7 {
+        let x = m.args[check.low(args) + 1].value
+        let v = operand(m, c, ids, mut w, x)?
+        if option.is_some(declared(c, ids, item)) {
+            transfer(mut w, buffer, v)
+        } else if !empty_type(item) {
+            let at = task_address(mut w, 2, buffer, 0, item)?
+            write(mut w, at, v)
+        }
+    }
+    step(mut w)
+    if code == 7 {
+        let status = register(mut w, types.U8)?
+        task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
+        id(mut w, 1)
+        id(mut w, status)
+        // TrySend answers through its status and never takes a failure edge.
+        byte(mut w, 0)
+        try_send_result(c, ids, mut w, dst, err, buffer, item, status)?
+        return Ok(address_of(mut w, dst, layout.row))
+    }
+    let success = register(mut w, types.BOOL)?
+    task_header(mut w, code, check.NONE, row, check.NONE, [(0u8, handle), (1u8, buffer)])
+    id(mut w, 1)
+    id(mut w, success)
+    failure_edge(mut w)
+    let ok = block(mut w)
+    let refused = block(mut w)
+    let done = block(mut w)
+    split(mut w, success, ok, refused)
+    start(mut w, ok, 0)
+    set_case(mut w, dst, 0)
+    if code == 8 {
+        channel_item(c, ids, mut w, dst, 0, buffer, item)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let closed = field_place(c, ids, mut w, dst, 1, 0, err)?
+    set_case(mut w, closed, 0)
+    if code == 6 {
+        channel_item(c, ids, mut w, closed, 0, buffer, item)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// The runtime answers 0 sent, 1 Full or 2 Closed; a refused item returns
+// in the matching SendError case.
+fn try_send_result(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    err: u32,
+    buffer: u32,
+    item: u32,
+    status: u32,
+) -> Result[(), Issue] {
+    let zero = literal(mut w, types.U8, 0)?
+    let sent = binary(mut w, source.syntax.EQ, types.U8, status, zero)?
+    let ok = block(mut w)
+    let refused = block(mut w)
+    let full = block(mut w)
+    let closed = block(mut w)
+    let done = block(mut w)
+    split(mut w, sent, ok, refused)
+    start(mut w, ok, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, refused, 0)
+    set_case(mut w, dst, 1)
+    let one = literal(mut w, types.U8, 1)?
+    let is_full = binary(mut w, source.syntax.EQ, types.U8, status, one)?
+    split(mut w, is_full, full, closed)
+    for (arm, at) in [(0u32, full), (1u32, closed)] {
+        start(mut w, at, 0)
+        let back = field_place(c, ids, mut w, dst, 1, 0, err)?
+        set_case(mut w, back, arm)
+        channel_item(c, ids, mut w, back, arm, buffer, item)?
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(())
+}
+
+fn channel_item(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    arm: u32,
+    buffer: u32,
+    item: u32,
+) -> Result[(), Issue] {
+    if empty_type(item) {
+        return Ok(())
+    }
+    let field = field_place(c, ids, mut w, dst, arm, 0, item)?
+    if option.is_some(declared(c, ids, item)) {
+        transfer(mut w, field, buffer)
+    } else {
+        let at = task_address(mut w, 2, buffer, 0, item)?
+        let value = read(mut w, at, item)?
+        write(mut w, field, value)
+    }
+    Ok(())
+}
+
+// A deadline becomes a flag, its clock and its instant. Never passes no
+// clock at all.
+fn until_words(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    when: u32,
+    row: u32,
+) -> Result[List[u32], Issue] {
+    let mut words: List[u32] = ir.empty_list()
+    for word in [types.U8, types.U64, types.U64] {
+        let at = slot(mut w, word)?
+        let zero = literal(mut w, word, 0)?
+        write(mut w, at, zero)
+        ir.push(mut words, at)
+    }
+    let timed = block(mut w)
+    let ready = block(mut w)
+    tag_test(mut w, when, row, 1, timed, ready)?
+    start(mut w, timed, 0)
+    let from = declared_place(mut w, 1, when, row)
+    let one = literal(mut w, types.U8, 1)?
+    write(mut w, words[0], one)
+    for (i, part) in [(0u32, types.CLOCK), (1u32, types.U64)] {
+        let at = field_place(c, ids, mut w, from, 1, i, part)?
+        let v = read(mut w, at, part)?
+        write(mut w, words[int.widen(i) + 1], v)
+    }
+    end(mut w, 64)
+    edge(mut w, ready)
+    start(mut w, ready, 0)
+    let clocked = read(mut w, words[0], types.U8)?
+    let clock = read(mut w, words[1], types.U64)?
+    let limit = read(mut w, words[2], types.U64)?
+    Ok([clocked, clock, limit])
+}
+
+// Lend an end for one call. A temporary end is released after it.
+fn lent_end(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    token: u32,
+) -> Result[u32, Issue] {
+    let ty = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let base = if fresh_owner_expr(m, c, ids, w, x, true) {
+        let value = expression(m, c, ids, mut w, x)?
+        bind_row(mut w.owned_rows, value, layout.row)
+        ir.push(mut w.owned_text, value)
+        declared_place(mut w, 1, value, layout.row)
+    } else {
+        operand(m, c, ids, mut w, x)?
+    }
+    Ok(holder_word(mut w, base, token, false))
+}
+
+fn queue_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    op: u8,
+) -> Result[u32, Issue] {
+    let first = m.args[check.low(args)].value
+    if op == CONN_NEW {
+        return connection_new(m, c, ids, mut w, args, ty, output)
+    }
+    let end_ty = c.types[int.widen(first.index)]
+    let item = match c.tys[int.widen(end_ty)] {
+        types.SenderOf(t) | types.ReceiverOf(t) | types.ClientOf(t) | types.InboxOf(t) => t,
+        _ => return Error(Layout(end_ty)),
+    }
+    let token = queue_token(op)
+    let mark = list.len(w.owned_text)
+    let handle = lent_end(m, c, ids, mut w, first, token)?
+    if !queue_item_op(op) {
+        step(mut w)
+        let result = if op == CHANNEL_DEPTH {
+            register(mut w, types.U64)?
+        } else {
+            pointer(mut w, token)
+        }
+        task_header(mut w, op, check.NONE, check.NONE, check.NONE, [(0u8, handle)])
+        id(mut w, 1)
+        id(mut w, result)
+        byte(mut w, 0)
+        release_text(mut w, mark)
+        if op == CHANNEL_DEPTH {
+            return Ok(result)
+        }
+        let Some(layout) = declared(c, ids, ty) else {
+            return Error(Layout(ty))
+        }
+        return Ok(store_holder(mut w, layout, output, token, result))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let types.ResultOf(err: err, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let row = task_argument(m, c, ids, item)?
+    let size = if let Some(inner) = declared(c, ids, item) {
+        inner.size
+    } else {
+        8u64
+    }
+    let sends = op == CONN_SEND || op == CONN_TRY_SEND
+    let polls = op == CHANNEL_POLL || op == CONN_POLL || op == CONN_TRY_SEND
+    let mut inputs: List[(u8, u32)] = [(0u8, handle)]
+    let buffer = declared_slot(mut w, row, size)
+    ir.push(mut inputs, (1u8, buffer))
+    if sends {
+        let v = operand(m, c, ids, mut w, m.args[check.low(args) + 1].value)?
+        if option.is_some(declared(c, ids, item)) {
+            transfer(mut w, buffer, v)
+        } else if !empty_type(item) {
+            let at = task_address(mut w, 2, buffer, 0, item)?
+            write(mut w, at, v)
+        }
+    }
+    if op == CHANNEL_UNTIL || op == CONN_UNTIL {
+        let until = m.args[check.low(args) + 1].value
+        let until_ty = c.types[int.widen(until.index)]
+        let Some(deadline) = declared(c, ids, until_ty) else {
+            return Error(Layout(until_ty))
+        }
+        let when = expression(m, c, ids, mut w, until)?
+        for v in until_words(c, ids, mut w, when, deadline.row)? {
+            ir.push(mut inputs, (0u8, v))
+        }
+    }
+    if !polls {
+        step(mut w)
+    }
+    let status = register(mut w, types.U8)?
+    let reports = token == INBOX_TOKEN
+    if reports {
+        let _ = register(mut w, types.U64)?
+        let _ = register(mut w, types.U64)?
+    }
+    task_header(mut w, op, check.NONE, row, check.NONE, inputs)
+    id(
+        mut w,
+        if reports {
+            3
+        } else {
+            1
+        },
+    )
+    id(mut w, status)
+    if reports {
+        id(mut w, status + 1)
+        id(mut w, status + 2)
+    }
+    if op == CHANNEL_POLL || op == CONN_POLL {
+        byte(mut w, 0)
+    } else {
+        failure_edge(mut w)
+    }
+    release_text(mut w, mark)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let done = block(mut w)
+    let good = block(mut w)
+    let mut arms: List[(u32, u32)] = [(0u32, good)]
+    // Each runtime status answers one error case, and the last any other.
+    let cases: List[(u32, u32)] = match op {
+        52 => [(1, 0)],
+        53 => [(1, 1), (2, 0)],
+        54 => [(1, 0), (2, 1)],
+        55 | 106 => [(3, 0), (1, 1), (2, 2)],
+        _ => [(1, 0), (2, 1)],
+    }
+    for (code, _) in cases {
+        ir.push(mut arms, (code, block(mut w)))
+    }
+    let last = arms[list.len(cases)].1
+    let key = widen_unsigned(mut w, status, types.U8, types.U32)?
+    switch_to(mut w, key, ir.slice_list(arms, 0, list.len(cases)), last)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    if !sends {
+        channel_item(c, ids, mut w, dst, 0, buffer, item)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    for k in 0u64 .. list.len(cases) {
+        let (code, arm) = cases[k]
+        start(mut w, arms[k + 1].1, 0)
+        set_case(mut w, dst, 1)
+        let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+        set_case(mut w, error, arm)
+        if sends {
+            channel_item(c, ids, mut w, error, arm, buffer, item)?
+        } else if reports && code == 2 {
+            let cap = field_place(c, ids, mut w, error, arm, 0, types.CAPACITY)?
+            task_capacity(c, ids, mut w, cap, status + 1, status + 2)?
+        }
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// A connection prices its header, its item slots and its byte room. The
+// caller receives a refusal as a value.
+fn connection_new(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: pair, ..) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let types.ClientOf(item) = c.tys[int.widen(types.items(c.tys, pair)[0])] else {
+        return Error(Layout(ty))
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, item) else {
+        return Error(Layout(item))
+    }
+    let row = task_argument(m, c, ids, item)?
+    let count = expression(m, c, ids, mut w, m.args[check.low(args)].value)?
+    let room = expression(m, c, ids, mut w, m.args[check.low(args) + 1].value)?
+    step(mut w)
+    let client = pointer(mut w, CLIENT_TOKEN)
+    let inbox = pointer(mut w, INBOX_TOKEN)
+    let available = register(mut w, types.U64)?
+    task_header(mut w, CONN_NEW, check.NONE, row, check.NONE, [(0u8, count), (0u8, room)])
+    id(mut w, 3)
+    for v in [client, inbox, available] {
+        id(mut w, v)
+    }
+    failure_edge(mut w)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let null = pointer(mut w, CLIENT_TOKEN)
+    op(mut w, 0)
+    id(mut w, null)
+    operand_bits(mut w, 0)
+    let made = binary(mut w, source.syntax.NE, types.U64, client, null)?
+    let good = block(mut w)
+    let refused = block(mut w)
+    let done = block(mut w)
+    split(mut w, made, good, refused)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    let ends = field_place(c, ids, mut w, dst, 0, 0, pair)?
+    for (k, token, word) in [(0u64, CLIENT_TOKEN, client), (1u64, INBOX_TOKEN, inbox)] {
+        let at = pointer_field(mut w, 2, ends, k, token)
+        write(mut w, at, word)
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, refused, 0)
+    let stride = literal(mut w, types.U64, size)?
+    let (extent, large) = arithmetic(mut w, 2, count, stride, true)?
+    let slots = saturated_price(mut w, extent, large)?
+    let header = literal(mut w, types.U64, 64)?
+    let (fixed, carry) = arithmetic(mut w, 0, slots, header, true)?
+    let base = saturated_price(mut w, fixed, carry)?
+    let (total, over) = arithmetic(mut w, 0, base, room, true)?
+    let requested = saturated_price(mut w, total, over)?
+    set_case(mut w, dst, 1)
+    let cap = field_place(c, ids, mut w, dst, 1, 0, types.CAPACITY)?
+    task_capacity(c, ids, mut w, cap, requested, available)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
