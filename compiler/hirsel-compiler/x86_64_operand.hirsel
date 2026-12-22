@@ -3,6 +3,7 @@
 
 pkg fn tighten(mut p: machine.Plan) {
     compact_jumps(mut p)
+    forward_words(mut p)
     fold_immediates(mut p)
     // Each block's live-in set, empty once a pass has changed the plan it described.
     let mut ins: List[u64] = ir.empty_list()
@@ -11,6 +12,142 @@ pkg fn tighten(mut p: machine.Plan) {
     fuse_addresses(mut p, mut ins)
     drop_dead_words(mut p, mut ins)
     read_slots(mut p, mut ins)
+}
+
+// The frame word each register holds, if any, after op `j`. Stores through an address never
+// reach a name's home.
+fn words_held(p: machine.Plan, ops: List[machine.Op], j: u64, mut held: List[u64]) {
+    match ops[j] {
+        machine.Move(dst: machine.Slot(s), src: from) => {
+            forget_word(mut held, s)
+            if let machine.Reg(r) = from && r < 16 {
+                held[int.widen(r)] = s
+            }
+            return
+        }
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) if d < 16 => {
+            held[int.widen(d)] = s
+            return
+        }
+        machine.MovePack(dst: machine.Slot(s), ..) => {
+            forget_word(mut held, s)
+            forget_word(mut held, s - 8)
+            return
+        }
+        machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..)
+            | machine.Move(..)
+            | machine.Imm(..)
+            | machine.Lea(..)
+            | machine.Field(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.BitCount(..)
+            | machine.Wide(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.Test(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Extend(..)
+            | machine.Load(..)
+            | machine.LoadNarrow(..)
+            | machine.Charge
+            | machine.Branch(..) => {}
+        machine.Store(..) | machine.StoreNarrow(..) if !stores_frame(ops, j) => {}
+        _ => {
+            for r in 0u64 .. 16 {
+                held[r] = NO_WORD
+            }
+            return
+        }
+    }
+    let (_, mut writes) = reg_effect(p, ops, j)
+    match ops[j] {
+        machine.Lea(..) | machine.Field(..) => {
+            writes = writes | reg_bit(machine.R10)
+        }
+        _ => {}
+    }
+    for r in 0u64 .. 16 {
+        if writes & (1u64 << ir.narrow(r)) != 0 {
+            held[r] = NO_WORD
+        }
+    }
+}
+
+// Whether the store at op `j` writes a frame place rather than through an address.
+fn stores_frame(ops: List[machine.Op], j: u64) -> bool {
+    let mut k = j
+    while k > 0 {
+        k -= 1
+        match ops[k] {
+            machine.Lea(..) => return true,
+            machine.Field(..) => return false,
+            _ if silent(ops[k]) => {}
+            _ => return false,
+        }
+    }
+    false
+}
+
+const NO_WORD: u64 = 0xFFFFFFFFFFFFFFFF
+
+fn forget_word(mut held: List[u64], s: u64) {
+    for r in 0u64 .. 16 {
+        if held[r] == s {
+            held[r] = NO_WORD
+        }
+    }
+}
+
+// Read a frame word from a register that still holds it. A block with one arrival starts
+// with what its predecessor held there.
+fn forward_words(mut p: machine.Plan) {
+    let count = arrivals(p)
+    let mut falls = true
+    let mut entry: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. list.len(p.blocks) {
+        ir.push(mut entry, ir.empty_list())
+    }
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        let mut held = replace(mut entry[i], [])
+        if falls {
+            ir.clear(mut held)
+        }
+        if list.is_empty(held) {
+            ir.fill(mut held, 16, NO_WORD)
+        }
+        falls = !departs(ops)
+        for j in 0u64 .. list.len(ops) {
+            let op = ops[j]
+            if let machine.Move(dst: machine.Reg(d), src: machine.Slot(s)) = op && d < 16 {
+                for r in 0u64 .. 16 {
+                    if held[r] == s {
+                        ops[j] = machine.Move(dst: machine.Reg(d), src: machine.Reg(ir.narrow(r)))
+                        break
+                    }
+                }
+                held[int.widen(d)] = s
+                continue
+            }
+            words_held(p, ops, j, mut held)
+            match op {
+                machine.Branch(to: t, ..) | machine.Jump(to: t) => {
+                    if t > i && t < list.len(count) && count[t] == 1 {
+                        entry[t] = clone(held)
+                    }
+                }
+                _ => {}
+            }
+        }
+        p.blocks[i].ops = take ops
+    }
 }
 
 // Where control entering block `t` first finds an instruction other than a jump.
