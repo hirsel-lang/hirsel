@@ -1017,64 +1017,38 @@ fn work_helper(m: source.syntax.Module, f: source.syntax.Function) -> bool {
 }
 
 type Probe: codec {
-    caller: u64,
     body: Option[Inline[u32, 8]],
     // The words every return gives as one constant, whoever reads them.
     same: List[(u32, u64)],
-    words: List[(u32, u64)],
-    callees: List[u32],
+    callees: List[Inline[u32, 8]],
     // What `native.planned` gave for the callees when this probe lowered.
     seen: Option[Inline[u32, 8]],
-    indexed: bool
+    indexed: bool,
+    own_raw: u32,
+}
+
+type ObservedProbe {
+    body: Option[Inline[u32, 8]],
+    same: List[(u32, u64)],
+    words: List[(u32, u64)],
+    callees: List[u32],
+    seen: Option[Inline[u32, 8]],
+    indexed: bool,
 }
 
 pub opaque type Probes: codec {
-    context: Option[(bool, Inline[u32, 8])],
-    modes: (List[bool], Option[u32]),
-    state: u64,
-    static_shift: u64,
-    counts: List[u64],
-    rows: List[Probe],
+    base: Option[Inline[u32, 8]],
+    rows: Map[Inline[u32, 8], Probe],
     lowered: u64,
-    reused: u64
+    reused: u64,
 }
 
 pub fn probes() -> Probes {
-    Probes(
-        context: None,
-        modes: (ir.empty_list(), None),
-        state: native.STATE,
-        static_shift: 0,
-        counts: ir.empty_list(),
-        rows: ir.empty_list(),
-        lowered: 0,
-        reused: 0,
-    )
+    Probes(base: None, rows: map.new(), lowered: 0, reused: 0)
 }
 
 pub fn probe_work(rows: Probes) -> (u64, u64) {
     (rows.lowered, rows.reused)
-}
-
-// The whole-program lowering modes a probe reads beyond its own body and the
-// resolved headers. Finalizer helpers are discarded with each probe.
-fn probe_modes(p: Program) -> (List[bool], Option[u32]) {
-    let mut flags: List[
-        bool,
-    ] = [
-        p.unwind,
-        p.connections == HostedConnections,
-        p.connections == LocalConnections,
-        p.network_run,
-        p.tasks,
-        p.mixed_dir,
-        p.served_dir,
-        p.task_clock,
-        p.task_random,
-        p.has_isolate,
-    ]
-    ir.extend(mut flags, p.verifier_units)
-    (take flags, p.clock_root)
 }
 
 fn observe(
@@ -1083,15 +1057,14 @@ fn observe(
     i: u64,
     mut p: Program,
     body: Option[Inline[u32, 8]],
-) -> Probe {
+) -> ObservedProbe {
     p.indexed = false
     let probe = lowered(m, c, i, true, mut p)
     // Each probe starts with no helpers. Their numbers never enter the work queue.
     p.helpers = ir.empty_list()
     let mut callees: List[u32] = ir.empty_list()
     let Ok(b) = probe else {
-        return Probe(
-            caller: i,
+        return ObservedProbe(
             body: None,
             same: ir.empty_list(),
             words: ir.empty_list(),
@@ -1111,8 +1084,7 @@ fn observe(
         }
     }
     let seen = native.planned(p, check.NONE, callees)
-    Probe(
-        caller: i,
+    ObservedProbe(
         body: body,
         same: take same,
         words: take words,
@@ -1128,8 +1100,9 @@ fn initial_probes(
     m: source.syntax.Module,
     c: check.Checked,
     p: Program,
+    lidx: check.LoweringIndex,
     queue: List[u64],
-) -> List[Option[Probe]] {
+) -> List[Option[ObservedProbe]] {
     let count = list.len(queue)
     let workers = native.worker_count(count)
     if workers < 2 {
@@ -1145,7 +1118,7 @@ fn initial_probes(
         workers,
         scoped fn(w: u64) -> Bytes {
             let mut wp = native.worker_lower_program(p, true)
-            let mut marks = check.type_marks(c)
+            let mut wlidx = check.worker_lowering_index(lidx, c, true)
             let mut buf: Bytes = []
             for k in 0u64 .. count {
                 let q = native.visit(order, k)
@@ -1153,7 +1126,16 @@ fn initial_probes(
                     continue
                 }
                 let i = queue[q]
-                let key = check.release_body(m, c, i, mut marks)
+                let key = check.lowering_body_key(
+                    m,
+                    c,
+                    mut wlidx,
+                    i,
+                    wp.header_counts,
+                    wp.inline_loans,
+                    wp.recursive,
+                    wp.verifier_units,
+                )
                 let row = observe(m, c, i, mut wp, key)
                 let Some(digest) = row.body else {
                     continue
@@ -1185,7 +1167,7 @@ fn initial_probes(
     ) else {
         return []
     }
-    let mut rows: List[Option[Probe]] = list.with_capacity(count)
+    let mut rows: List[Option[ObservedProbe]] = list.with_capacity(count)
     for _ in 0u64 .. count {
         ir.push(mut rows, None)
     }
@@ -1216,8 +1198,7 @@ fn initial_probes(
             }
             let i = queue[q]
             let words = left_out(same, p.read[i], words(m, c, c.signatures[i].result))
-            let row = Probe(
-                caller: i,
+            let row = ObservedProbe(
                 body: Some(key),
                 same: take same,
                 words: take words,
@@ -1233,8 +1214,30 @@ fn initial_probes(
 }
 
 // Whether lowering again would read the same planned words as the probe did.
-fn valid_probe(p: Program, row: Probe) -> bool {
+fn valid_probe(p: Program, row: ObservedProbe) -> bool {
     native.planned(p, check.NONE, row.callees) == row.seen
+}
+
+fn resolve_probe_callees(
+    lidx: check.LoweringIndex,
+    callees: List[Inline[u32, 8]],
+) -> Option[List[u32]] {
+    let mut out: List[u32] = list.with_capacity(list.len(callees))
+    for k in callees {
+        ir.push(mut out, check.resolve_fn_id(lidx, k)?)
+    }
+    Some(take out)
+}
+
+fn save_probe_callees(
+    lidx: check.LoweringIndex,
+    callees: List[u32],
+) -> Option[List[Inline[u32, 8]]] {
+    let mut out: List[Inline[u32, 8]] = list.with_capacity(list.len(callees))
+    for id in callees {
+        ir.push(mut out, check.fn_canonical_id(lidx, int.widen(id))?)
+    }
+    Some(take out)
 }
 
 /// The `known` result words of every function of a checked module, with no helpers yet.
@@ -1294,20 +1297,32 @@ pub fn planned_for(
     mut current: Probes,
     mut marks: check.TypeMarks,
 ) -> Program {
-    plan_bodies(m, c, context, state, static_shift, previous, mut current, mut marks, false)
+    let (take p, _, _) = plan_bodies(
+        m,
+        c,
+        match context {
+            Some((object, extra)) => Some((object, 0u8, false, false, false, Some(extra))),
+            None => None,
+        },
+        state,
+        static_shift,
+        previous,
+        mut current,
+        false,
+    )
+    take p
 }
 
 pub fn plan_bodies(
     m: source.syntax.Module,
     c: check.Checked,
-    context: Option[(bool, Inline[u32, 8])],
+    flags_in: Option[(bool, u8, bool, bool, bool, Option[Inline[u32, 8]])],
     state: u64,
     static_shift: u64,
     previous: Probes,
     mut current: Probes,
-    mut marks: check.TypeMarks,
-    release: bool,
-) -> Program {
+    build_reverse: bool,
+) -> (Program, check.LoweringIndex, Option[Inline[u32, 8]]) {
     let n = list.len(c.signatures)
     let mut p = root_program(c, static_shift)
     p.state = state
@@ -1401,49 +1416,50 @@ pub fn plan_bodies(
     plan_inline_loans(m, c, mut p)
     plan_recursion(m, c, mut p)
     current = probes()
+    let mut lidx = check.lowering_index(
+        m,
+        c,
+        p.held_takes,
+        option.is_some(view flags_in),
+        build_reverse || !map.is_empty(previous.rows),
+    )
+    let base: Option[Inline[u32, 8]] = match flags_in {
+        Some(
+            (object, tag, serial, allow_hooks, launcher, extra),
+        ) => Some(check.lowering_base(
+            m,
+            c,
+            mut lidx,
+            program_flags(p, object, tag, serial, allow_hooks, launcher, extra),
+        )),
+        None => None,
+    }
     if let Error(_) = view p.admission {
-        return take p
+        return (take p, take lidx, base)
     }
     // Bound retained observations to the initial queue even if recursion keeps adding work.
-    let limit = if context != None {
+    let limit = if base != None {
         list.len(queue)
     } else {
         0u64
     }
-    let modes = probe_modes(p)
     if limit > 0 {
-        // Release keys also bind finalizers. A probe only schedules
-        // cleanup helpers and never lowers a finalizer itself.
-        current.context = if let Some((object, headers)) = context && release {
-            Some((object, native.environment(headers, c.names, p)))
-        } else {
-            context
-        }
-        current.modes = clone(modes)
-        current.state = state
-        current.static_shift = static_shift
-        current.counts = header_plan(p)
+        current.base = base
     }
-    let same = limit > 0
-        && previous.context == current.context
-        && previous.modes == modes
-        && previous.state == state
-        && previous.static_shift == static_shift
-        && previous.counts == header_plan(p)
-    if release && !same && !p.tasks && c.entry != None && native.worker_count(n) > 1 {
+    let same = limit > 0 && previous.base == base && !map.is_empty(previous.rows)
+    if base != None && !same && !p.tasks && c.entry != None && native.worker_count(n) > 1 {
         for u in m.units {
             if u.len > 0 {
                 let _ = check.source_position(m, mut p.lines, ir.narrow(u.start))
             }
         }
     }
-    let mut prepared: List[Option[Probe]] = if release && !same && limit > 0 {
-        initial_probes(m, c, p, queue)
+    let mut prepared: List[Option[ObservedProbe]] = if base != None && !same && limit > 0 {
+        initial_probes(m, c, p, lidx, queue)
     } else {
         []
     }
     let mut next = 0u64
-    let mut old = 0u64
     while next < list.len(queue) {
         let i = queue[next]
         queued[i] = false
@@ -1454,37 +1470,64 @@ pub fn plan_bodies(
         }
         let key = if let Some(row) = view candidate {
             row.body
-        } else if next < limit && release {
-            check.release_body(m, c, i, mut marks)
         } else if next < limit {
-            check.resolved_body(m, c, i, mut marks)
+            check.lowering_body_key(
+                m,
+                c,
+                mut lidx,
+                i,
+                p.header_counts,
+                p.inline_loans,
+                p.recursive,
+                p.verifier_units,
+            )
         } else {
             None
         }
         if let Some(d) = key {
             ir.map_insert(mut p.probe_keys, i, d)
         }
-        while same && old < list.len(previous.rows) && previous.rows[old].caller < i {
-            old += 1
-        }
-        let kept = same
-            && next < limit
-            && key != None
-            && old < list.len(previous.rows)
-            && previous.rows[old].caller == i
-            && previous.rows[old].body == key
-            && valid_probe(p, previous.rows[old])
-        let row = if kept {
-            current.reused += 1
-            let mut kept = ir.dup(previous.rows[old])
-            kept.words = left_out(kept.same, p.read[i], width[i])
-            take kept
+        let cid = if next < limit {
+            check.fn_canonical_id(lidx, i)
         } else {
-            current.lowered += 1
-            if let Some(take row) = take candidate && valid_probe(p, row) {
-                take row
-            } else {
-                observe(m, c, i, mut p, key)
+            None
+        }
+        let mut replayed_row: Option[ObservedProbe] = None
+        if same && next < limit && key != None {
+            if let Some(fn_key) = cid {
+                if let Some(saved) = map.get(previous.rows, fn_key) {
+                    if saved.body == key && (!saved.indexed || saved.own_raw == ir.narrow(i)) {
+                        if let Some(
+                            take resolved_callees,
+                        ) = resolve_probe_callees(lidx, saved.callees) {
+                            if native.planned(p, check.NONE, resolved_callees) == saved.seen {
+                                let words = left_out(saved.same, p.read[i], width[i])
+                                replayed_row = Some(ObservedProbe(
+                                    body: saved.body,
+                                    same: ir.dup(saved.same),
+                                    words: take words,
+                                    callees: take resolved_callees,
+                                    seen: saved.seen,
+                                    indexed: saved.indexed,
+                                ))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let row = match take replayed_row {
+            Some(take kept) => {
+                current.reused += 1
+                take kept
+            }
+            None => {
+                current.lowered += 1
+                if let Some(take row) = take candidate && valid_probe(p, row) {
+                    take row
+                } else {
+                    observe(m, c, i, mut p, key)
+                }
             }
         }
         let mut settled = !list.is_empty(row.words)
@@ -1500,7 +1543,22 @@ pub fn plan_bodies(
         let constant = !list.is_empty(row.same)
         unread[i] = ir.dup(row.words)
         if next < limit {
-            ir.push(mut current.rows, take row)
+            if let Some(fn_key) = cid {
+                if let Some(take callee_keys) = save_probe_callees(lidx, row.callees) {
+                    ir.map_insert(
+                        mut current.rows,
+                        fn_key,
+                        Probe(
+                            body: row.body,
+                            same: ir.dup(row.same),
+                            callees: take callee_keys,
+                            seen: row.seen,
+                            indexed: row.indexed,
+                            own_raw: ir.narrow(i),
+                        ),
+                    )
+                }
+            }
         }
         next += 1
         if !settled {
@@ -1526,7 +1584,7 @@ pub fn plan_bodies(
             p.known[i] = replace(mut unread[i], ir.empty_list())
         }
     }
-    p
+    (take p, take lidx, base)
 }
 
 const UNSEEN: u8 = 0

@@ -280,7 +280,9 @@ fn direct_lowering_replays_only_matching_abi_and_known_words() {
     assert(invalidated == 2 && prefix == 1)
     let layout = swap(changed, "a: i64, b: i64", "b: i64, a: i64")
     let (_, members, plans) = lowering_revision(layout, d)
-    assert(members == 0 && plans == 0)
+    // Every `Row` probe and body rebuilds after the layout swap; `amount` does not touch `Row`.
+    assert(plans == 0)
+    assert(members > 0 && members < warm)
 }
 
 // Which words a result keeps depends on every caller, so an edit to one caller lowers it
@@ -412,7 +414,8 @@ fn direct_lowering_tracks_transitive_revision_inputs() {
     assert(warm > 0)
     let changed = swap(unrelated, "{ 4 }", "{ 5 }")
     let (_, hits, _) = lowering_revision(changed, b)
-    assert(hits == 0)
+    // `main` carries `code.revision` and must lower again; helpers without it may replay.
+    assert(hits < warm)
 }
 
 // Replay may intern Secret[u8] in one revision and Rc[u8] in another under the same
@@ -1405,20 +1408,81 @@ fn replay_program(extra: u64) -> String {
     take text
 }
 
-// Each build starts from the proofs of the one before it. `checkpoint_image` compares its
-// columns, generic copies and executable with a clean build of the same text.
+// Each build starts from the proofs and lowering facts of the one before it.
+// `checkpoint_lowering_image` compares checked columns, generic copies, lowering replay,
+// and the final linked executable against a clean build of the same text.
+fn checkpoint_lowering_image(
+    mut saved: check.Checkpoint,
+    mut members: native.Members,
+    mut facts: native.Lowering,
+    text: String,
+) -> (u64, u64) {
+    let mut fresh = read_single(text)
+    let Ok(cold) = check.check(mut fresh) else {
+        fail("fresh check")
+    }
+    let mut m = read_single(text)
+    let mut count = 0u64
+    let Ok(c) = check.check_checkpoint_counted(mut saved, mut m, None, mut count) else {
+        fail("checkpoint check")
+    }
+    assert(c.tys == cold.tys && c.types == cold.types && c.target == cold.target)
+    assert(c.bits == cold.bits && c.statics == cold.statics && c.local_base == cold.local_base)
+    assert(
+        c.local_ty == cold.local_ty && c.called == cold.called && c.program_box == cold.program_box,
+    )
+    let mut code = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        replace(mut members, native.empty_members()),
+    )
+    native.resume_lowering(mut code, c, saved, replace(mut facts, native.no_lowering()))
+    let Ok(warm_elf) = native.executable_session(mut code, m, c) else {
+        fail("checkpoint executable")
+    }
+    assert(warm_elf == cold_elf(text))
+    let replayed = code.inputs.replayed
+    assert(replayed <= code.inputs.reused)
+    members = native.checkpoint(code)
+    facts = native.take_lowering(mut code)
+    (count, replayed)
+}
+
 @test
 fn release_replay_matches_a_clean_build_after_each_kind_of_edit() {
     for extra in [0u64, 300u64] {
         let mut text = replay_program(extra)
         let mut saved = check.no_checkpoint()
-        let _ = checkpoint_image(mut saved, text)
-        assert(checkpoint_image(mut saved, text) == 0)
+        let mut members = native.empty_members()
+        let mut facts = native.no_lowering()
+        let (_, cold_hits) = checkpoint_lowering_image(mut saved, mut members, mut facts, text)
+        assert(cold_hits == 0)
+        let (
+            noop_checked,
+            noop_hits,
+        ) = checkpoint_lowering_image(mut saved, mut members, mut facts, text)
+        assert(noop_checked == 0 && noop_hits > 0)
+        // A refused edit leaves the saved checkpoint and lowering cache untouched.
+        let mut refused_m = read_single(swap(text, "a + b", "a + absent"))
+        let mut refused_cp = clone(saved)
+        let mut refused_checked = 0u64
+        let Error(
+            _,
+        ) = check.check_checkpoint_counted(
+            mut refused_cp,
+            mut refused_m,
+            None,
+            mut refused_checked,
+        ) else {
+            fail("expected refusal")
+        }
         // What to replace, its replacement and the most bodies that may be checked again.
         let edits = [
             // A body whose caller does not change, then a type it is the first to name.
             ("a + b", "b + a", 1u64),
             ("{ 5 }", "{ let t = (5i64, 2u16); t.0 }", 1u64),
+            // An inlined small callee body edit.
+            ("{ x + 1 }", "{ let y = x; y + 1 }", 1u64),
             // Lines above everything.
             ("type Pair[", "// One line more.\n\ntype Pair[", 0u64),
             // A generic body, checked once for each of its three copies.
@@ -1438,9 +1502,15 @@ fn release_replay_matches_a_clean_build_after_each_kind_of_edit() {
         ]
         for (from, to, most) in edits {
             text = swap(text, from, to)
-            let count = checkpoint_image(mut saved, text)
+            let (
+                count,
+                replayed,
+            ) = checkpoint_lowering_image(mut saved, mut members, mut facts, text)
             if count > most {
                 fail("\(count) bodies checked again after \(from)")
+            }
+            if replayed == 0 {
+                fail("expected lowering replay hits after \(from)")
             }
         }
     }
@@ -1456,7 +1526,9 @@ fn release_replay_refuses_what_a_clean_build_refuses() {
             ("a + b", "a + true"),
             ("a + b", "a + absent"),
             ("fn step(x: u8) -> u8 { x + 1 }\n", ""),
+            ("fn step(x: u8) -> u8 { x + 1 }", "fn step(x: u8) -> u8 { x + true }"),
             ("fn cell() -> Cell {", "fn cell(n: i64) -> Cell {"),
+            ("fn alpha(x: i64) -> i64", "fn alpha(mut x: i64) -> i64"),
             ("{ Pair(a: x, b: true) }", "{ Pair(a: x, b: 1u8) }"),
             (
                 "type Pair[A: plain, B: plain]: plain { a: A",
@@ -1481,6 +1553,8 @@ fn release_replay_refuses_what_a_clean_build_refuses() {
             }
             assert(rs[0].span == r.span && rs[0].message == r.message)
         }
+        // After all refusals, the saved checkpoint still replays cleanly with zero rechecks.
+        assert(checkpoint_image(mut saved, base) == 0)
     }
 }
 
@@ -1653,4 +1727,176 @@ fn direct_lowering_follows_an_edit_in_another_package() {
     if hits[4] + 3 < hits[1] {
         fail("\(hits[4]) of \(hits[1]) replayed after a body edit in another package")
     }
+}
+
+@test
+fn direct_lowering_replays_across_generic_body_edit_pub_add_reorder_and_remove() {
+    let base =
+        #|fn keep[T: plain](x: T) -> T { x }
+        #|fn use_keep(x: u64) -> u64 { keep(x) + 1 }
+        #|fn peer(x: u64) -> u64 { x * 3 + 7 }
+        #|fn fmt_peer(x: u64) -> String { "v=\(peer(x))" }
+        #|fn idle(x: u64) -> u64 { x + 11 }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(use_keep(4) == 5)
+        #|    assert(string.byte_len(fmt_peer(2)) > 2)
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = lowering_revision(base, [])
+    // Generic template body edit: unrelated functions and format callers replay.
+    let gen_edit = swap(base, "T { x }", "T { let y = x; y }")
+    let (b, gen_hits, _) = lowering_revision(gen_edit, a)
+    assert(gen_hits >= 3)
+    // Adding an unused `pub fn` at the top shifts every function ID, yet all bodies replay.
+    let pub_add = "pub fn extra_pub(x: u64) -> u64 { x + 99 }\n\(gen_edit)"
+    let (c, pub_hits, _) = lowering_revision(pub_add, b)
+    assert(pub_hits >= 4)
+    // Reordering declarations keeps every unchanged body replaying.
+    let reordered =
+        #|pub fn extra_pub(x: u64) -> u64 { x + 99 }
+        #|fn idle(x: u64) -> u64 { x + 11 }
+        #|fn peer(x: u64) -> u64 { x * 3 + 7 }
+        #|fn fmt_peer(x: u64) -> String { "v=\(peer(x))" }
+        #|fn keep[T: plain](x: T) -> T { let y = x; y }
+        #|fn use_keep(x: u64) -> u64 { keep(x) + 1 }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(use_keep(4) == 5)
+        #|    assert(string.byte_len(fmt_peer(2)) > 2)
+        #|    Ok(())
+        #|}
+        #|
+    let (d, reorder_hits, _) = lowering_revision(reordered, c)
+    assert(reorder_hits >= 4)
+    // Removing an unused declaration keeps all surviving bodies replaying.
+    let removed = swap(reordered, "fn idle(x: u64) -> u64 { x + 11 }\n", "")
+    let (_, remove_hits, _) = lowering_revision(removed, d)
+    assert(remove_hits >= 4)
+}
+
+@test
+fn direct_lowering_replays_caller_on_callee_body_edit_and_rebuilds_on_signature_change() {
+    let base =
+        #|fn leaf(x: u64) -> u64 {
+        #|    let mut t = x
+        #|    for i in 0u64 .. 4 { t += i + x }
+        #|    t + 1
+        #|}
+        #|fn wrap(x: u64) -> u64 {
+        #|    let mut t = leaf(x)
+        #|    for i in 0u64 .. 3 { t += i + 1 }
+        #|    t + 10
+        #|}
+        #|fn peer(x: u64) -> u64 {
+        #|    let mut t = x
+        #|    for i in 0u64 .. 3 { t += i * 2 }
+        #|    t + 2
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(wrap(3) > peer(1))
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = lowering_revision(base, [])
+    // Editing only `leaf`'s body replays `wrap`, `peer`, and `main`.
+    let body_edit = swap(base, "t + 1", "t + 2")
+    let (b, body_hits, _) = lowering_revision(body_edit, a)
+    assert(body_hits >= 3)
+    // Changing `leaf`'s signature invalidates `leaf` and `wrap` while `peer` still replays.
+    let sig_edit = swap(
+        swap(body_edit, "fn leaf(x: u64) -> u64", "fn leaf(x: u64, y: u64) -> u64"),
+        "let mut t = leaf(x)",
+        "let mut t = leaf(x, 1)",
+    )
+    let (_, sig_hits, _) = lowering_revision(sig_edit, b)
+    assert(sig_hits >= 1 && sig_hits < body_hits)
+}
+
+@test
+fn direct_lowering_replays_helpers_across_helper_renumbering_and_static_edits() {
+    let base =
+        #|type Alpha { a: String, b: String, c: String }
+        #|type Beta { x: String, y: String, z: String, n: u64 }
+        #|fn make_alpha() -> Alpha {
+        #|    Alpha(a: string.from("alpha"), b: string.new(), c: string.new())
+        #|}
+        #|fn make_beta() -> Beta {
+        #|    Beta(x: string.from("beta"), y: string.new(), z: string.new(), n: 3)
+        #|}
+        #|fn label() -> String { "abc" }
+        #|fn peer(x: u64) -> u64 {
+        #|    let mut t = x
+        #|    for i in 0u64 .. 3 { t += i }
+        #|    t + 41
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let a = make_alpha()
+        #|    let a2 = clone(a)
+        #|    let b = make_beta()
+        #|    let b2 = clone(b)
+        #|    assert(string.byte_len(a2.a) + string.byte_len(b2.x) + string.byte_len(label()) > 0)
+        #|    assert(peer(1) == 45)
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = lowering_revision(base, [])
+    // Same-length and shifted-length static string edits replay unrelated bodies and helpers.
+    let same_len = swap(base, "\"abc\"", "\"xyz\"")
+    let (b, h1, _) = lowering_revision(same_len, a)
+    assert(h1 >= 6)
+    let diff_len = swap(same_len, "\"xyz\"", "\"longer_label_text\"")
+    let (c, h2, _) = lowering_revision(diff_len, b)
+    assert(h2 >= 6)
+    // Introducing a new heap type before `Beta` renumbers helpers while `Alpha`, `Beta`, and their helpers replay.
+    let added = swap(
+        swap(
+            diff_len,
+            "type Beta",
+            "type Zero { s1: String, s2: String, s3: String }\nfn make_zero() -> Zero { Zero(s1: string.new(), s2: string.new(), s3: string.new()) }\ntype Beta",
+        ),
+        "let b = make_beta()",
+        "let z = make_zero()\n    let z2 = clone(z)\n    assert(string.byte_len(z2.s1) == 0)\n    let b = make_beta()",
+    )
+    let (d, h3, _) = lowering_revision(added, c)
+    assert(h3 >= 6)
+    // Adding a new static literal shifts later static cursors while preserving byte-identical output.
+    let shifted = swap(added, "s1: string.new()", "s1: string.from(\"z\")")
+    let (_, h4, _) = lowering_revision(shifted, d)
+    assert(h4 >= 4)
+}
+
+@test
+fn direct_lowering_invalidates_owning_closures_and_resource_finalizers_cleanly() {
+    let base =
+        #|resource type Ticket { n: u64 } drop(t) { let _ = t.n }
+        #|fn run_cb(take f: own fn(u64) -> u64, x: u64) -> u64 { f(x) }
+        #|fn make_cb(k: u64) -> own fn(u64) -> u64 {
+        #|    let s = string.from("cap")
+        #|    fn(x: u64) -> u64 { x + k + string.byte_len(s) }
+        #|}
+        #|fn use_ticket(n: u64) -> u64 {
+        #|    let t = result.unwrap(Ticket(n: n))
+        #|    t.n + 1
+        #|}
+        #|fn peer(x: u64) -> u64 {
+        #|    let mut t = x
+        #|    for i in 0u64 .. 3 { t += i }
+        #|    t + 7
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(run_cb(take make_cb(2), 3) == 8)
+        #|    assert(use_ticket(4) == 5)
+        #|    assert(peer(1) == 11)
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = lowering_revision(base, [])
+    // Editing the owning closure capture/body rebuilds closure users while `peer` replays.
+    let cb_edit = swap(base, "string.from(\"cap\")", "string.from(\"capture\")")
+    let (b, h1, _) = lowering_revision(cb_edit, a)
+    assert(h1 >= 2)
+    // Editing the resource finalizer keeps parity with a clean build and replays `peer`.
+    let fin_edit = swap(cb_edit, "drop(t) { let _ = t.n }", "drop(t) { assert(t.n < 100) }")
+    let (_, h2, _) = lowering_revision(fin_edit, b)
+    assert(h2 >= 2)
 }

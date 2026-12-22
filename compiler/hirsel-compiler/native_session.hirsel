@@ -6,12 +6,19 @@ pub type Definition: key =
 
 type Digest = Inline[u32, 8]
 
+type LoweringKey: key + codec = FnKey(Digest) | HelperKey(action: u8, ty: Digest)
+
+type SavedRef: key + codec =
+    RefFn(Digest)
+    | RefHelper(action: u8, ty: Digest)
+    | RefFnHelper(action: u8, target: Digest)
+    | RefSource(Digest)
+
 type Discovery: codec {
-    environment: Digest,
+    base: Digest,
     planned: Option[Digest],
     body: Digest,
     site: Option[String],
-    additions: List[(u8, u32)]
 }
 
 // Keep the proof inseparable from the exact IR it produced. A supplied
@@ -20,7 +27,7 @@ pub opaque type Input {
     definition: Definition,
     body: ir.Body,
     edges: List[u32],
-    discovery: Option[Discovery],
+    discovery: Option[(Discovery, List[SavedRef], bool)],
     reused: bool,
     known: List[(u32, u64)]
 }
@@ -117,9 +124,10 @@ pub type Inputs {
     index: Map[u32, u64],
     lowered: u64,
     replayed: u64,
-    namespace: Option[Digest],
+    release_replay: bool,
     prior: Option[(MemberKey, Members)],
-    slots: Map[u32, CheckpointSlot],
+    slots: Map[u32, (Digest, List[u32])],
+    proofs: Map[LoweringKey, SavedDiscovery],
     // Functions whose code a cache or an earlier link supplied.
     served: List[u32],
     reused: u64
@@ -131,7 +139,9 @@ type Batch {
     next: Inputs,
     shared: List[(u64, u64)],
     marks: Marks,
-    spans: Spans
+    spans: Spans,
+    helper_slots: Map[(u8, u32), u64],
+    helper_synced: u64
 }
 
 // Monotonic instants (`clock_ns`) at which a walk finished lowering and encoding its bodies. A
@@ -301,9 +311,10 @@ fn inputs(object: bool) -> Inputs {
         index: map.new(),
         lowered: 0,
         replayed: 0,
-        namespace: None,
+        release_replay: false,
         prior: None,
         slots: map.new(),
+        proofs: map.new(),
         served: ir.empty_list(),
         reused: 0,
     )
@@ -340,9 +351,6 @@ pub fn configure_reports(mut s: Session, evidence: bool, frame_json: bool) {
     s.retain_ir = evidence || frame_json
     s.trace_forwarding = frame_json
 }
-
-// A discovery can only be published with the fingerprint and callees it proves.
-type CheckpointSlot = Fingerprinted(Digest, List[u32]) | Proven(SavedDiscovery)
 
 pub type Fingerprint = StaticFn[fn(ir.Body, u8) -> Option[Inline[u32, 8]]]
 
@@ -386,7 +394,7 @@ fn cached_member(mut batch: Batch, id: u32, body: ir.Body) -> Option[member.Memb
         return None
     }
     let item = stored_member(mut batch, id, digest, callees)
-    ir.map_insert(mut batch.next.slots, id, Fingerprinted(digest, take callees))
+    ir.map_insert(mut batch.next.slots, id, (digest, take callees))
     take item
 }
 
@@ -459,12 +467,8 @@ fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
     let mut jobs: List[CheckpointJob] = list.with_capacity(map.len(s.inputs.index))
     let mut seen: Map[Digest, bool] = map.new()
     for (id, slot) in s.inputs.index {
-        let Some(state) = map.get(s.inputs.slots, id) else {
+        let Some((digest, cs)) = map.get(s.inputs.slots, id) else {
             continue
-        }
-        let (digest, callees) = match view state {
-            Fingerprinted(key, cs) => (key, ir.dup(cs)),
-            Proven(saved) => (saved.fingerprint, ir.dup(saved.callees)),
         }
         if map.contains(seen, digest) {
             continue
@@ -472,7 +476,7 @@ fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
         ir.map_insert(mut seen, digest, true)
         ir.push(
             mut jobs,
-            CheckpointJob(id: id, slot: slot + 1, fingerprint: digest, callees: take callees),
+            CheckpointJob(id: id, slot: slot + 1, fingerprint: digest, callees: ir.dup(cs)),
         )
     }
     take jobs
@@ -482,12 +486,8 @@ fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
 pub fn linked_from(s: Session, held: scoped fn(Digest) -> bool) -> u64 {
     let mut n = 0u64
     for (id, _) in s.inputs.index {
-        let Some(state) = map.get(s.inputs.slots, id) else {
+        let Some((digest, _)) = map.get(s.inputs.slots, id) else {
             continue
-        }
-        let digest = match view state {
-            Fingerprinted(key, _) => key,
-            Proven(saved) => saved.fingerprint,
         }
         if held(digest) {
             n += 1
@@ -635,6 +635,7 @@ fn split_pages(mut pages: List[Bytes], data: Bytes, limit: u64) -> bool {
 pub fn release_program(mut s: Session) {
     s.link = None
     s.inputs.slots = map.new()
+    s.inputs.proofs = map.new()
 }
 
 fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Definition {
@@ -735,111 +736,6 @@ fn append_digest(mut buf: Bytes, d: Digest) {
     }
 }
 
-// Planning can change a caller's ABI even when the checker reused its
-// body. Include every borrowed header and cleanup mode. `planned` covers the return
-// words, which one edit to any caller can change.
-pkg fn environment(headers: Digest, names: List[Digest], p: lower.Program) -> Digest {
-    let mut buf: Bytes = [0x53]
-    append_digest(mut buf, headers)
-    ir.push(
-        mut buf,
-        if p.unwind {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    ir.push(
-        mut buf,
-        match p.connections {
-            lower.NoConnections => 0u8,
-            lower.HostedConnections => 1u8,
-            lower.LocalConnections => 2u8,
-        },
-    )
-    ir.push(
-        mut buf,
-        if p.network_run {
-            2u8
-        } else if p.tasks {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    ir.push(
-        mut buf,
-        if p.mixed_dir {
-            2u8
-        } else if p.served_dir {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    ir.push(
-        mut buf,
-        if p.task_clock {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    ir.push(
-        mut buf,
-        if p.task_random {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    ir.push(
-        mut buf,
-        if p.has_isolate {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    ir.put_word_le(mut buf, list.len(p.verifier_units))
-    for pinned in p.verifier_units {
-        ir.push(
-            mut buf,
-            if pinned {
-                1u8
-            } else {
-                0u8
-            },
-        )
-    }
-    check.put_function(mut buf, names, option.unwrap_or(p.clock_root, check.NONE))
-    ir.put_word_le(mut buf, p.state)
-    ir.put_word_le(mut buf, p.static_shift)
-    for i in 0u64 .. list.len(p.known) {
-        let loans = view p.inline_loans[i]
-        let recursive = !list.is_empty(p.recursive) && p.recursive[i]
-        if p.header_counts[i] == 0 && list.is_empty(loans) && !recursive {
-            continue
-        }
-        check.put_function(mut buf, names, ir.narrow(i))
-        ir.put_word_le(mut buf, p.header_counts[i])
-        ir.push(
-            mut buf,
-            if recursive {
-                1u8
-            } else {
-                0u8
-            },
-        )
-        ir.put_word_le(mut buf, list.len(loans))
-        for loan in loans {
-            ir.put_word_le(mut buf, loan.0)
-            ir.put_word_le(mut buf, loan.1)
-        }
-    }
-    check.digest_bytes(buf)
-}
-
 // The return words planning left out of function `id` and of each function in `edges`,
 // which are all the ones its lowering reads. A callee counts by its place in `edges`, so
 // the digest holds after functions are renumbered.
@@ -868,14 +764,86 @@ fn put_known(mut buf: Bytes, p: lower.Program, place: u64, id: u32) {
     }
 }
 
-// Helper IDs follow the complete signature table, in first-discovery
-// order. Advance identically for new lowerings and replayed discoveries.
-fn extend(prefix: Digest, pair: (u8, u32)) -> Digest {
-    let mut buf: Bytes = [0x54]
-    append_digest(mut buf, prefix)
-    ir.push(mut buf, pair.0)
-    ir.put_word_le(mut buf, pair.1)
-    check.digest_bytes(buf)
+fn intern_batch_helper(mut p: lower.Program, mut batch: Batch, kind: u8, ty: u32) -> u64 {
+    if list.len(p.helpers) < batch.helper_synced {
+        batch.helper_slots = map.new()
+        batch.helper_synced = 0
+    }
+    while batch.helper_synced < list.len(p.helpers) {
+        ir.map_insert(mut batch.helper_slots, p.helpers[batch.helper_synced], batch.helper_synced)
+        batch.helper_synced += 1
+    }
+    if let Some(slot) = ir.map_get(batch.helper_slots, (kind, ty)) {
+        return slot
+    }
+    let slot = list.len(p.helpers)
+    ir.push(mut p.helpers, (kind, ty))
+    ir.map_insert(mut batch.helper_slots, (kind, ty), slot)
+    batch.helper_synced = slot + 1
+    slot
+}
+
+fn save_refs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    ids: List[u32],
+) -> Option[List[SavedRef]] {
+    let n = list.len(c.signatures)
+    let mut out: List[SavedRef] = list.with_capacity(list.len(ids))
+    for id in ids {
+        if id >= SOURCE_SLOT {
+            let raw = (id ^ SOURCE_SLOT) - 1
+            let fid = check.fn_canonical_id(lidx, int.widen(raw))?
+            ir.push(mut out, RefSource(fid))
+        } else if int.widen(id) < n {
+            let fid = check.fn_canonical_id(lidx, int.widen(id))?
+            ir.push(mut out, RefFn(fid))
+        } else {
+            let idx = int.widen(id) - n
+            if idx >= list.len(p.helpers) {
+                return None
+            }
+            let (action, arg) = p.helpers[idx]
+            if lower.is_fn_helper(action) {
+                let fid = check.fn_canonical_id(lidx, int.widen(arg))?
+                ir.push(mut out, RefFnHelper(action: action, target: fid))
+            } else {
+                let td = check.lowering_type_digest(m, c, mut lidx, arg)
+                ir.push(mut out, RefHelper(action: action, ty: td))
+            }
+        }
+    }
+    Some(take out)
+}
+
+fn resolve_saved_refs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: lower.Program,
+    mut batch: Batch,
+    mut lidx: check.LoweringIndex,
+    refs: List[SavedRef],
+) -> Option[List[u32]] {
+    let n = list.len(c.signatures)
+    let mut out: List[u32] = list.with_capacity(list.len(refs))
+    for r in refs {
+        let id = match r {
+            RefFn(fid) => check.resolve_fn_id(lidx, fid)?,
+            RefHelper(action: action, ty: td) => {
+                let ty = check.resolve_type_id(m, c, mut lidx, td)?
+                ir.narrow(n + intern_batch_helper(mut p, mut batch, action, ty))
+            }
+            RefFnHelper(action: action, target: fid) => {
+                let target = check.resolve_fn_id(lidx, fid)?
+                ir.narrow(n + intern_batch_helper(mut p, mut batch, action, target))
+            }
+            RefSource(fid) => (check.resolve_fn_id(lidx, fid)? + 1) | SOURCE_SLOT,
+        }
+        ir.push(mut out, id)
+    }
+    Some(take out)
 }
 
 fn reachable_member(
@@ -885,7 +853,8 @@ fn reachable_member(
     c: check.Checked,
     id: u32,
     mut p: lower.Program,
-    prefix: Digest,
+    base: Digest,
+    mut lidx: check.LoweringIndex,
     mut marks: check.TypeMarks,
     instances: Map[u32, String],
     allow_hooks: bool,
@@ -928,24 +897,13 @@ fn reachable_member(
             return Ok(take item)
         }
     }
-    let key = if i < n {
-        match ir.map_get(p.probe_keys, i) {
-            Some(d) => Some(d),
-            None => check.resolved_body(m, c, i, mut marks),
-        }
-    } else if !p.unwind {
-        // Helpers are determined by action, type and the program tables.
-        // A finalizer can contain arbitrary code and always needs lowering.
-        Some(check.resolved_helper(c, p.helpers[i - n].1, mut marks))
-    } else {
-        None
-    }
+    let key = member_body_key(m, c, p, mut lidx, i)
     // A previous quiet walk has no choices to replay. Lower again when tracing
     // starts, still allowing emit_member to share identical machine code.
     if let Some(d) = key && (!p.forward.trace || option.is_some(view s.inputs.forwarding)) {
         if let Some(old) = previous(s, batch.target, batch.next.object, id, name) {
-            if let Some(proof) = view s.inputs.rows[old].discovery {
-                if proof.environment == prefix
+            if let Some((proof, saved_edges, indexed)) = view s.inputs.rows[old].discovery {
+                if proof.base == base
                     && proof.body == d
                     && proof.planned == planned(p, id, s.inputs.rows[old].edges) {
                     let site_ok = match view proof.site {
@@ -956,23 +914,35 @@ fn reachable_member(
                         },
                     }
                     if site_ok {
-                        ir.extend(mut p.helpers, proof.additions)
-                        let row = Input(
-                            definition: take name,
-                            body: ir.empty(),
-                            edges: ir.dup(s.inputs.rows[old].edges),
-                            discovery: Some(ir.dup(proof)),
-                            reused: true,
-                            known: ir.dup(s.inputs.rows[old].known),
-                        )
-                        return Ok(share(s, mut batch, id, old, take row))
+                        let h_start = list.len(p.helpers)
+                        if let Some(
+                            take resolved,
+                        ) = resolve_saved_refs(
+                            m,
+                            c,
+                            mut p,
+                            mut batch,
+                            mut lidx,
+                            saved_edges,
+                        ) && resolved == s.inputs.rows[old].edges {
+                            let row = Input(
+                                definition: take name,
+                                body: ir.empty(),
+                                edges: take resolved,
+                                discovery: Some((ir.dup(proof), ir.dup(saved_edges), indexed)),
+                                reused: true,
+                                known: ir.dup(s.inputs.rows[old].known),
+                            )
+                            return Ok(share(s, mut batch, id, old, take row))
+                        }
+                        ir.truncate(mut p.helpers, h_start)
                     }
                 }
             }
         }
     }
-    let start = list.len(p.helpers)
     batch.next.lowered += 1
+    p.indexed = false
     let body = if i < n {
         lower.function(m, c, i, mut p)?
     } else {
@@ -984,24 +954,28 @@ fn reachable_member(
         row.known = ir.dup(p.known[i])
     }
     if let Some(d) = key {
-        if list.is_empty(row.body.sites) {
-            row
-                .discovery = Some(Discovery(
-                environment: prefix,
-                planned: planned(p, id, row.edges),
-                body: d,
-                site: None,
-                additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
-            ))
-        } else if let Some(take at) = check.body_site(m, c, i, mut marks) {
-            row
-                .discovery = Some(Discovery(
-                environment: prefix,
-                planned: planned(p, id, row.edges),
-                body: d,
-                site: Some(take at),
-                additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
-            ))
+        if let Some(take saved_edges) = save_refs(m, c, p, mut lidx, row.edges) {
+            let indexed = holds_numbers(row.body, p.indexed)
+            if list.is_empty(row.body.sites) {
+                row
+                    .discovery = Some((
+                    Discovery(base: base, planned: planned(p, id, row.edges), body: d, site: None),
+                    take saved_edges,
+                    indexed,
+                ))
+            } else if let Some(take at) = check.body_site(m, c, i, mut marks) {
+                row
+                    .discovery = Some((
+                    Discovery(
+                        base: base,
+                        planned: planned(p, id, row.edges),
+                        body: d,
+                        site: Some(take at),
+                    ),
+                    take saved_edges,
+                    indexed,
+                ))
+            }
         }
     }
     match emit_member(s, mut batch, id, take row) {
@@ -1397,17 +1371,18 @@ pub fn scoped_executable(
 
 type SavedDiscovery: codec {
     proof: Discovery,
-    edges: List[u32],
+    edges: List[SavedRef],
     fingerprint: Digest,
-    callees: List[u32],
-    indexed: bool
+    callees: List[SavedRef],
+    indexed: bool,
+    own_raw: u32,
 }
 
 pub opaque type Lowering: codec {
     names: List[Digest],
     placement: Option[(bool, layout.Link)],
     probes: lower.Probes,
-    proofs: Map[u32, SavedDiscovery]
+    proofs: Map[LoweringKey, SavedDiscovery],
 }
 
 pub fn no_lowering() -> Lowering {
@@ -1423,83 +1398,27 @@ pub fn resume_lowering(
     if s.retain_ir || option.is_none(view s.inputs.prior) || check.configured_launch(c) {
         return
     }
-    let Some(key) = check.lowering_headers(c, checkpoint) else {
+    if !check.lowering_eligible(c, checkpoint) {
         return
     }
+    let same_names = !list.is_empty(c.names) && saved.names == c.names
     s.names = ir.dup(c.names)
-    install_lowering(mut s, key, renumbered_lowering(take saved, c.names))
+    install_lowering(mut s, same_names, take saved)
 }
 
-// A stored proof names functions by number. Code that holds a number as data stays with
-// its numbering, and a proof that names a function no longer declared is dropped.
-fn renumbered_lowering(take saved: Lowering, names: List[Digest]) -> Lowering {
-    if saved.names == names {
-        return take saved
-    }
-    let Some(moved) = check.renumbering(saved.names, names) else {
-        return no_lowering()
-    }
+pkg fn install_lowering(mut s: Session, keep_placement: bool, take saved: Lowering) {
     let Lowering(placement: take last, probes: take probes, proofs: take proofs, ..) = take saved
-    let mut next = no_lowering()
-    next.probes = lower.renumbered(take probes, moved)
-    if !moved.shifted {
-        next.placement = take last
+    s.placement = if keep_placement {
+        take last
+    } else {
+        None
     }
-    for (id, row) in proofs {
-        if moved.shifted && row.indexed {
-            continue
-        }
-        let Some(at) = check.renumber(moved, id) else {
-            continue
-        }
-        let Some(take edges) = renumbered_ids(moved, row.edges) else {
-            continue
-        }
-        let Some(take callees) = renumbered_ids(moved, row.callees) else {
-            continue
-        }
-        let mut kept = ir.dup(row)
-        kept.edges = take edges
-        kept.callees = take callees
-        ir.map_insert(mut next.proofs, at, take kept)
-    }
-    take next
-}
-
-fn renumbered_ids(moved: check.Renumbering, ids: List[u32]) -> Option[List[u32]] {
-    let mut out: List[u32] = list.with_capacity(list.len(ids))
-    for id in ids {
-        ir.push(
-            mut out,
-            if id >= SOURCE_SLOT {
-                // A source base counts from one.
-                (check.renumber(moved, (id ^ SOURCE_SLOT) - 1)? + 1) | SOURCE_SLOT
-            } else {
-                check.renumber(moved, id)?
-            },
-        )
-    }
-    Some(take out)
-}
-
-pkg fn install_lowering(mut s: Session, key: Digest, take saved: Lowering) {
-    let Lowering(placement: take last, probes: take probes, proofs: take proofs, ..) = take saved
-    s.placement = take last
     s.inputs.probes = take probes
-    s.inputs.slots = map.new()
-    for (id, saved) in proofs {
-        ir.map_insert(mut s.inputs.slots, id, Proven(ir.dup(saved)))
-    }
-    s.inputs.namespace = Some(key)
+    s.inputs.proofs = take proofs
+    s.inputs.release_replay = true
 }
 
 pub fn take_lowering(mut s: Session) -> Lowering {
-    let mut proofs: Map[u32, SavedDiscovery] = map.new()
-    for (id, state) in s.inputs.slots {
-        if let Proven(saved) = view state {
-            ir.map_insert(mut proofs, id, ir.dup(saved))
-        }
-    }
     let mut placement: Option[(bool, layout.Link)] = None
     if let Some(link) = checked_link(s) && list.len(link.image) <= 1048576 {
         placement = Some((s.inputs.object, ir.dup(link)))
@@ -1508,24 +1427,73 @@ pub fn take_lowering(mut s: Session) -> Lowering {
         names: ir.dup(s.names),
         placement: take placement,
         probes: replace(mut s.inputs.probes, lower.probes()),
-        proofs: take proofs,
+        proofs: replace(mut s.inputs.proofs, map.new()),
     )
 }
 
-// A single-core walk follows emitted references. The batched walk follows
-// IR references before encoding and must preserve that order on a hit.
-fn release_namespace(headers: Digest, tag: u8, serial: bool) -> Digest {
-    let mut buf: Bytes = [tag]
-    ir.push(
-        mut buf,
-        if serial {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    append_digest(mut buf, headers)
-    check.digest_bytes(buf)
+fn member_lowering_id(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    i: u64,
+) -> Option[LoweringKey] {
+    let n = list.len(c.signatures)
+    if i < n {
+        Some(FnKey(check.fn_canonical_id(lidx, i)?))
+    } else {
+        let idx = i - n
+        if idx >= list.len(p.helpers) {
+            return None
+        }
+        let (action, arg) = p.helpers[idx]
+        if lower.is_finalizer_helper(action) || lower.is_fn_helper(action) {
+            return None
+        }
+        Some(HelperKey(action: action, ty: check.lowering_type_digest(m, c, mut lidx, arg)))
+    }
+}
+
+fn member_body_key(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    mut lidx: check.LoweringIndex,
+    i: u64,
+) -> Option[Digest] {
+    let n = list.len(c.signatures)
+    if i < n {
+        if let Some(key) = ir.map_get(p.probe_keys, i) {
+            return Some(key)
+        }
+        check.lowering_body_key(
+            m,
+            c,
+            mut lidx,
+            i,
+            p.header_counts,
+            p.inline_loans,
+            p.recursive,
+            p.verifier_units,
+        )
+    } else {
+        let idx = i - n
+        if idx >= list.len(p.helpers) {
+            return None
+        }
+        let (action, arg) = p.helpers[idx]
+        check.lowering_helper_key(
+            m,
+            c,
+            mut lidx,
+            action,
+            arg,
+            p.header_counts,
+            lower.is_finalizer_helper(action),
+            lower.is_fn_helper(action),
+            lower.is_dispatch_helper(action),
+        )
+    }
 }
 
 fn release_key(
@@ -1533,20 +1501,11 @@ fn release_key(
     c: check.Checked,
     i: u64,
     p: lower.Program,
-    prefix: Option[Digest],
-    mut marks: check.TypeMarks,
+    base: Option[Digest],
+    mut lidx: check.LoweringIndex,
 ) -> Option[Digest] {
-    let _ = prefix?
-    if i < list.len(c.signatures) {
-        if let Some(key) = ir.map_get(p.probe_keys, i) {
-            return Some(key)
-        }
-        check.release_body(m, c, i, mut marks)
-    } else if !p.unwind {
-        Some(check.resolved_helper(c, p.helpers[i - list.len(c.signatures)].1, mut marks))
-    } else {
-        None
-    }
+    let _ = base?
+    member_body_key(m, c, p, mut lidx, i)
 }
 
 fn replay_discovery(
@@ -1556,50 +1515,60 @@ fn replay_discovery(
     c: check.Checked,
     id: u32,
     mut p: lower.Program,
-    mut prefix: Option[Digest],
+    base: Option[Digest],
     key: Option[Digest],
+    mut lidx: check.LoweringIndex,
     mut marks: check.TypeMarks,
 ) -> Option[(member.Member, List[u32])] {
-    let mut current = prefix?
+    let current_base = base?
     let body = key?
-    let Some(Proven(saved)) = map.get(s.inputs.slots, id) else {
+    let i: u64 = int.widen(id)
+    let lk = member_lowering_id(m, c, p, mut lidx, i)?
+    let Some(saved) = map.get(s.inputs.proofs, lk) else {
         return None
     }
     let proof = view saved.proof
-    if proof.environment != current
-        || proof.body != body
-        || proof.planned != planned(p, id, saved.edges) {
+    if proof.base != current_base || proof.body != body {
         return None
     }
-    let i: u64 = int.widen(id)
+    if saved.indexed && saved.own_raw != id {
+        return None
+    }
     if let Some(site) = view proof.site {
         if check.release_site(m, c, i, mut marks)? != site {
             return None
         }
     }
-    let n = list.len(c.signatures)
-    for f in saved.edges {
-        if int.widen(f) >= n + list.len(p.helpers) + list.len(proof.additions) {
-            return None
-        }
+    let h_start = list.len(p.helpers)
+    let Some(take edges) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.edges) else {
+        ir.truncate(mut p.helpers, h_start)
+        return None
     }
-    let item = stored_member(mut batch, id, saved.fingerprint, saved.callees)?
-    for pair in proof.additions {
-        ir.push(mut p.helpers, pair)
-        current = extend(current, pair)
+    if proof.planned != planned(p, id, edges) {
+        ir.truncate(mut p.helpers, h_start)
+        return None
     }
-    prefix = Some(current)
-    ir.map_insert(mut batch.next.slots, id, Proven(ir.dup(saved)))
+    let Some(
+        take callees,
+    ) = resolve_saved_refs(m, c, mut p, mut batch, mut lidx, saved.callees) else {
+        ir.truncate(mut p.helpers, h_start)
+        return None
+    }
+    let Some(take item) = stored_member(mut batch, id, saved.fingerprint, callees) else {
+        ir.truncate(mut p.helpers, h_start)
+        return None
+    }
+    ir.map_insert(mut batch.next.slots, id, (saved.fingerprint, take callees))
+    ir.map_insert(mut batch.next.proofs, lk, ir.dup(saved))
     batch.next.replayed += 1
+    let n = list.len(c.signatures)
     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
     ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
-    Some((take item, ir.dup(saved.edges)))
+    Some((take item, take edges))
 }
 
 fn pending_fingerprint(batch: Batch, id: u32) -> Option[(Digest, List[u32])] {
-    let Fingerprinted(key, callees) = view map.get(batch.next.slots, id)? else {
-        return None
-    }
+    let (key, callees) = view map.get(batch.next.slots, id)?
     Some((key, ir.dup(callees)))
 }
 
@@ -1609,49 +1578,54 @@ fn save_discovery(
     c: check.Checked,
     id: u32,
     p: lower.Program,
-    start: u64,
-    mut prefix: Option[Digest],
+    base: Option[Digest],
     key: Option[Digest],
     has_sites: bool,
     indexed: bool,
-    take edges: List[u32],
+    edges: List[u32],
+    mut lidx: check.LoweringIndex,
     mut marks: check.TypeMarks,
 ) {
-    let Some(before) = prefix else {
+    let Some(current_base) = base else {
         return
     }
-    let mut current = before
-    for j in start .. list.len(p.helpers) {
-        current = extend(current, p.helpers[j])
-    }
-    prefix = Some(current)
     let Some(digest) = key else {
+        return
+    }
+    let i: u64 = int.widen(id)
+    let Some(lk) = member_lowering_id(m, c, p, mut lidx, i) else {
         return
     }
     let Some((fingerprint, take callees)) = pending_fingerprint(batch, id) else {
         return
     }
+    let Some(take saved_edges) = save_refs(m, c, p, mut lidx, edges) else {
+        return
+    }
+    let Some(take saved_callees) = save_refs(m, c, p, mut lidx, callees) else {
+        return
+    }
     let site = if !has_sites {
         None
     } else {
-        let Some(take at) = check.release_site(m, c, int.widen(id), mut marks) else {
+        let Some(take at) = check.release_site(m, c, i, mut marks) else {
             return
         }
         Some(take at)
     }
     let proof = Discovery(
-        environment: before,
+        base: current_base,
         planned: planned(p, id, edges),
         body: digest,
         site: take site,
-        additions: ir.dup(ir.slice_list(p.helpers, start, list.len(p.helpers))),
     )
     let saved = SavedDiscovery(
         proof: take proof,
-        edges: take edges,
+        edges: take saved_edges,
         fingerprint: fingerprint,
-        callees: take callees,
+        callees: take saved_callees,
         indexed: indexed,
+        own_raw: id,
     )
-    ir.map_insert(mut batch.next.slots, id, Proven(take saved))
+    ir.map_insert(mut batch.next.proofs, lk, take saved)
 }
