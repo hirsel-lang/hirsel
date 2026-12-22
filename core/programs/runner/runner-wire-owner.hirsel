@@ -864,15 +864,16 @@ fn wire_owner_job[C: send](
         fail("runner: a session step began without the serve loop's channel")
     }
     let mut steps = take held_steps
-    let queued = replace(mut st.turn.requests.queued, deque.new())
-    let clients = deque.len(queued)
+    let clients = deque.len(st.turn.requests.queued)
     let mut slot = match replace(mut steps.spare_step, None) {
         Some(take reused) => take reused,
         None => box.new(wire_step_slot()),
     }
     slot.service = Some(take service)
     wire_exchange_progress(mut st.work, mut slot.work)
-    slot.queued = take queued
+    if clients != 0u64 {
+        slot.queued = replace(mut st.turn.requests.queued, deque.new())
+    }
     slot.input = take input
     slot.flush = flush
     slot.flushed = st.turn.requests.flushed
@@ -904,25 +905,26 @@ fn wire_owner_stepped[C: send](
     let reply = replace(mut slot.result, NoStepReply)
     let ready = slot.ready
     let flushed = slot.flushed
-    let posts = replace(mut slot.posts, list.new())
     let served = slot.served
     let served_ready = slot.served_ready
     let refused = replace(mut slot.refused, None)
-    let unrun = replace(mut slot.queued, deque.new())
     let fault = replace(mut slot.fault, None)
+    let unrun = if served != 0u64 || deque.len(slot.queued) != 0u64 {
+        Some(replace(mut slot.queued, deque.new()))
+    } else {
+        None
+    }
+    if list.len(slot.posts) != 0u64 {
+        for take owed_input in replace(mut slot.posts, list.new()) {
+            list.push(mut st.turn.requests.flush_posts, take owed_input)
+        }
+    }
     if let Some(mut steps) = st.turn.steps {
         steps.spare_step = Some(take slot)
     }
     st.service = Some(take kept)
     wire_owner_install_tasks(mut st, take spawned)
     st.turn.requests.flushed = flushed
-    if list.len(posts) != 0u64 {
-        let mut owed = take posts
-        list.reverse(mut owed)
-        while let Some(take owed_input) = list.pop(mut owed) {
-            list.push(mut st.turn.requests.flush_posts, take owed_input)
-        }
-    }
     if served != 0u64 {
         st.transport.ready = true
         for _ in 1 .. served {
@@ -938,8 +940,8 @@ fn wire_owner_stepped[C: send](
         }
     }
     st.transport.ready = ready
-    if deque.len(unrun) != 0u64 {
-        wire_owner_requeue(mut st, take unrun)
+    if let Some(take left) = take unrun {
+        wire_owner_requeue(mut st, take left)
     }
     if let Some(take e) = take fault {
         if option.is_none(st.turn.requests.write_fault) {
@@ -959,9 +961,7 @@ fn wire_step_flush[C: send](
     mut posts: List[PubIn],
 ) {
     let flush_subscriptions = service.flush_subscriptions
-    let mut owed = flush_subscriptions(mut service.context, mut work)
-    list.reverse(mut owed)
-    while let Some(take input) = list.pop(mut owed) {
+    for take input in flush_subscriptions(mut service.context, mut work) {
         list.push(mut posts, take input)
     }
 }
@@ -973,19 +973,17 @@ fn wire_step_job[C: send](
     let mut slot = take held
     let mut service = option.unwrap(replace(mut slot.service, None))
     let mut work = wire_work_of(option.unwrap(replace(mut slot.work, None)))
-    let mut pending = replace(mut slot.queued, deque.new())
     let mut flush = slot.flush
     let mut flushed = slot.flushed
     let ending = slot.ending
     let max_frame = slot.max_frame
     let budget = slot.budget
-    let mut posts: List[PubIn] = list.new()
     let mut served = 0u64
     let mut served_ready = true
     let mut refused: Option[u16] = None
     let mut fault: Option[std.wsock.Error] = None
     while served_ready && option.is_none(refused) && option.is_none(fault) {
-        let Some((take f, at, take parts)) = deque.pop_front(mut pending) else {
+        let Some((take f, at, take parts)) = deque.pop_front(mut slot.queued) else {
             break
         }
         served += 1u64
@@ -1018,7 +1016,7 @@ fn wire_step_job[C: send](
         }
         flushed = flush && wire_step_ok(outcome)
         if flushed {
-            wire_step_flush(mut service, mut work, mut posts)
+            wire_step_flush(mut service, mut work, mut slot.posts)
         }
         if option.is_some(refused) {
             flush = false
@@ -1030,7 +1028,7 @@ fn wire_step_job[C: send](
         let sent = advance(mut service.context, mut work, WSent)
         flushed = flush && wire_step_ok(sent)
         if flushed {
-            wire_step_flush(mut service, mut work, mut posts)
+            wire_step_flush(mut service, mut work, mut slot.posts)
         }
         served_ready = (service.ready)(service.context)
     }
@@ -1039,7 +1037,7 @@ fn wire_step_job[C: send](
         flushed = flush && option.is_none(checked)
         slot.result = CheckedFrame(checked)
         if flushed {
-            wire_step_flush(mut service, mut work, mut posts)
+            wire_step_flush(mut service, mut work, mut slot.posts)
         }
     } else if let Some(take stepped) = replace(mut slot.input, None) {
         let advance = service.step
@@ -1047,11 +1045,11 @@ fn wire_step_job[C: send](
         flushed = flush && wire_step_ok(answer)
         slot.result = StepReply(take answer)
         if flushed {
-            wire_step_flush(mut service, mut work, mut posts)
+            wire_step_flush(mut service, mut work, mut slot.posts)
         }
     } else {
         if flush && !flushed {
-            wire_step_flush(mut service, mut work, mut posts)
+            wire_step_flush(mut service, mut work, mut slot.posts)
             flushed = true
         }
         if let Some(WireStepEnd(poll: Some(open), ..)) = ending {
@@ -1092,11 +1090,9 @@ fn wire_step_job[C: send](
     slot.work = Some(take final_state)
     slot.ready = ready
     slot.flushed = flushed
-    slot.posts = take posts
     slot.served = served
     slot.served_ready = served_ready
     slot.refused = refused
-    slot.queued = take pending
     slot.fault = take fault
     let tasks = wire_take_spawned(take spawned)
     (take slot, take tasks)
