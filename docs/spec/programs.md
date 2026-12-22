@@ -218,7 +218,8 @@ parameters is granted nothing and no test's configuration changes another test's
 test run starts in a working directory of its own, empty when the run starts.
 In local tests, relative writable directory grants resolve there. Relative
 read-only directory grants and approved `Exec` policy files resolve from the
-invoking directory, so each test can use its declared inputs while keeping
+invoking directory, and relative `Secret` files from the package manifest's
+directory, so each test can use its declared inputs while keeping
 its writes private. See [entry grants](hdata.md#grants). `Ok(())`
 passes the test; `Error(e)` fails it, `e` cleaned as its run ends whatever `E` is, an `Exit`
 included; a failure fails it; a run stop fails the test it stops and ends no other test's
