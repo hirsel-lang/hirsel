@@ -16,13 +16,13 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), the Store or AWFY family and the uploaded kit's manifest digest
+  or `pmu portable`), the Store, AWFY or runtime family and the uploaded kit's manifest digest
   and commit. Before taking the lock the service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused without touching the executor.
 
-- It takes `/workspace/tmp/box.lock` exclusively without waiting. If the lock
+- It takes the host's `box.lock` exclusively without waiting. If the lock
   is held, it defers and leaves the executor alone. It opens the inode
   read-only and never creates, renames or unlinks it.
 - It requires `kiln-executor.service` to be active. It records the drain in
@@ -31,7 +31,7 @@ handles one request per run:
 - It measures only when the unit is inactive, `kiln.slice/kiln-executor.slice`
   has no live job cgroup, load1 is below 1, and the unit's activation
   timestamp has not changed.
-- In a measure window each Store row runs once as `hirsel-perf-measure@LEASE-N`, a
+- In a measure window each Store or runtime row runs once as `hirsel-perf-measure@LEASE-N`, a
   oneshot unit that runs `perf stat` over the kit image as
   `hirsel-perf-lease`, pinned to CPU 4 in the box's `hirsel_perf.slice`
   reservation (`system.slice` excludes that CPU), with `CAP_PERFMON` as its only
@@ -74,11 +74,12 @@ The Exec helper runs an image by descriptor, which the uutils multicall
 On the controller, from the repository root:
 
 ```
+locks=<the host's lock directory>
 k=/usr/local/lib/hirsel-perf-lease/kit
 sudo install -d -o "$USER" -m 0755 "$k" && cp -a ~/.cache/hirsel/self-host/. "$k/"
 cp deploy/box-lease/exec.policy exec.policy
 "$k/hirsel" build tools/perf/cli --frozen --release --entry local/perf_cli@1/boxlease/main \
-  --grant ReadOnlyDir=/workspace/tmp --dir /var/lib/hirsel-perf-lease \
+  --grant "ReadOnlyDir=$locks" --dir /var/lib/hirsel-perf-lease \
   --grant ReadOnlyDir=/sys/fs/cgroup --grant ReadOnlyDir=/proc \
   --grant Stdout --grant Stderr --grant Tasks --grant Clock \
   --grant "Exec=exec.policy systemctl,chmod" -o target/hirsel-perf-lease
@@ -98,7 +99,7 @@ sudo install -d -o root -g root -m 0755 /etc/hirsel-perf-lease
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease
 sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/spool /var/lib/hirsel-perf-lease/spool/kits
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease/kits /var/lib/hirsel-perf-lease/runs
-printf 'host bazelbox-04\nclass i9\npmu hybrid\n' | sudo install -o root -g root -m 0644 /dev/stdin /var/lib/hirsel-perf-lease/box
+printf 'host <deployed host id>\nclass i9\npmu hybrid\n' | sudo install -o root -g root -m 0644 /dev/stdin /var/lib/hirsel-perf-lease/box
 sudo install -d -o root -g root -m 0755 /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>
 sudo install -o root -g root -m 0755 hirsel-exec-helper /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>/
 sudo install -o root -g root -m 0644 exec.policy /etc/hirsel-perf-lease/exec.policy

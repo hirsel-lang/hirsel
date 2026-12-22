@@ -880,7 +880,7 @@ fn measured(
     reply: String,
 ) -> Result[u64, Fail] waits {
     let (ev, _) = control.measure.parse_reply(clone(r), reply) ?=> |why| Producer(why)
-    if r.family != "store" && r.family != "awfy" {
+    if !measures(r.family) {
         return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
     }
     let at = "evidence/\(r.lease)"
@@ -969,6 +969,11 @@ const LOCK_WAIT_S: u64 = 3600u64
 
 const LOCK_RETRY_S: u64 = 45u64
 
+/// The kit families a box window measures.
+pub fn measures(family: String) -> bool {
+    family == "store" || family == "awfy" || family == "runtime"
+}
+
 /// Why no box window measures `row`, or None when one does.
 fn no_window(row: String) -> Option[String] {
     let plan: Result[(), String] = match family_of(row) {
@@ -977,6 +982,10 @@ fn no_window(row: String) -> Option[String] {
             Error(why) => Error(why),
         },
         "awfy" => match runners.awfy.box_run(row, "") {
+            Ok(_) => Ok(()),
+            Error(why) => Error(why),
+        },
+        "runtime" => match suites.calibration.box_run(row) {
             Ok(_) => Ok(()),
             Error(why) => Error(why),
         },
@@ -1275,7 +1284,13 @@ fn input(
     let (_, p) = load(env)?
     let svc = service(env, s, ask)?
     let sections = inbox(env)?
-    Ok(control.publish.input(s, registry.perf_rows(p), sections, svc, generation, env.now))
+    let mut i = control.publish.input(s, registry.perf_rows(p), sections, svc, generation, env.now)
+    for k in 0u64 .. list.len(i.families) {
+        if i.families[k].id == suites.systems.ROUTE {
+            i.families[k].notes = [string.from(suites.pair.RSA_CAVEAT)]
+        }
+    }
+    Ok(i)
 }
 
 /// Status: publish the next generation to the site and PERF.md, then acknowledge it. An
@@ -1739,9 +1754,14 @@ pub fn kit_build(
     benchmarks: String,
     image: String,
 ) -> List[String] {
+    let root = if string.starts_with(k.package, "tools/") {
+        clone(source)
+    } else {
+        clone(benchmarks)
+    }
     let mut args: List[
         String,
-    ] = ["build", "\(benchmarks)/\(k.package)", "--release", "--libraries", "\(source)/core"]
+    ] = ["build", "\(root)/\(k.package)", "--release", "--libraries", "\(source)/core"]
     for f in k.flags {
         list.push(mut args, clone(f))
     }
@@ -2910,6 +2930,54 @@ fn awfy_run(dir: Dir, id: String) -> Result[AwfyRun, Fail] waits {
     Ok(AwfyRun(row: clone(id), image: image, proof: proof))
 }
 
+/// A runtime row's launches as tools/perf/suites/runtime/README.md lays them out: `counts` and
+/// `report` for one launch, `N.counts` and `N.report` for many.
+fn runtime_runs(dir: Dir, id: String) -> Result[List[suites.calibration.Run], Fail] waits {
+    let n = suites.calibration.launches(id)
+    let mut out: List[suites.calibration.Run] = list.new()
+    for i in 0u64 .. n {
+        let at = if n == 1u64 {
+            string.new()
+        } else {
+            "\(i)."
+        }
+        let pin = if suites.calibration.is_burst(id) {
+            need_text(dir, "idle", 65536u64)?
+        } else if string.starts_with(id, "runtime/wake/") {
+            need_text(dir, "\(at)pin", 65536u64)?
+        } else {
+            string.new()
+        }
+        list.push(
+            mut out,
+            suites.calibration.Run(
+                report: need_text(dir, "\(at)report", 65536u64)?,
+                counts: need_text(dir, "\(at)counts", 1048576u64)?,
+                pin: pin,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+pub fn verify_runtime(
+    row: String,
+    runs: List[suites.calibration.Run],
+    commit: String,
+) -> Result[Verified, String] {
+    let mut raw = string.new()
+    for r in runs {
+        string.push(mut raw, "\(r.report)\u{1f}\(r.counts)\u{1f}\(r.pin)\u{1e}")
+    }
+    Ok(Verified(
+        row: clone(row),
+        engine: string.from("hirsel"),
+        method: method_of(row, suites.calibration.method(row)?, commit)?,
+        metrics: suites.calibration.verify(row, runs)?,
+        evidence: std.sha256.hex(string.as_bytes(raw)),
+    ))
+}
+
 fn compile_meta_u64(doc: std.json.Json, key: String) -> Result[u64, String] {
     match std.json.field(doc, key) {
         Some(v) => match std.json.as_u64(v) {
@@ -3349,6 +3417,12 @@ fn local_run(
         let x = awfy_run(dir, id)?
         return Ok(verify_awfy(d, host_id, x, commit) ?=> |why| Invalid("\(label): \(why)"))
     }
+    if family == "runtime" {
+        return Ok(
+            verify_runtime(id, runtime_runs(dir, id)?, commit)
+                ?=> |why| Invalid("\(label): \(why)"),
+        )
+    }
     if family == "compile" {
         return verify_compile_local(d, dir, id, commit, host_id)
     }
@@ -3589,14 +3663,9 @@ pub fn run(
         }
         prefix = clone(r)
     }
-    let picked = match evidence {
-        // A receipt-only row is measured outside the scheduler: its evidence can be recorded.
-        Some(
-            _,
-        ) => control.plan.select_receipts(p, model.catalog.Prefixes([clone(prefix)]))
-            ?=> |e| plan_fail(e),
-        None => selected(p, Some(prefix))?,
-    }
+    // Naming a suite selects its receipt-only rows too, which no night schedules.
+    let picked = control.plan.select_receipts(p, model.catalog.Prefixes([prefix]))
+        ?=> |e| plan_fail(e)
     if let Some(ev) = evidence {
         if suite == "multicore" {
             return run_multicore(env, d, p, picked, ev)
@@ -3612,7 +3681,18 @@ pub fn run(
         }
         let local: List[
             String,
-        ] = ["store", "hostcal", "network", "http", "systems", "awfy", "pool", "compile", "clients"]
+        ] = [
+            "store",
+            "hostcal",
+            "network",
+            "http",
+            "systems",
+            "awfy",
+            "pool",
+            "compile",
+            "clients",
+            "runtime",
+        ]
         if !list.contains(local, suite) {
             return Error(Invalid("run \(suite) takes no local evidence"))
         }

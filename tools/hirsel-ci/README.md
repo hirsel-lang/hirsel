@@ -231,21 +231,14 @@ workflow's generated YAML, in registry order, and by no other workflow;
 | doc-refs | Repository paths, line numbers, Markdown links and anchors, onboarding release pins and Hirsel CLI names in documentation resolve |
 | doc-registry | `docs/gated-documents.txt` names tracked files, known gates and byte caps, and every Markdown file with a Hirsel fence is registered or exempt |
 | agent-docs | Commands and options taught in Markdown exist in `hirsel help --json` from the policy's CLI. Fences carry a language tag, stale phrases stay out, and agent documents stay within their byte budgets. |
-| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `darwin-antirot` runs `darwin-archive` and `linux-ci` runs the rest, except the two below. |
+| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `darwin-antirot` runs `darwin-archive` and `linux-ci` runs the rest, except `file-size`. |
 
-Two gates have no workflow home because the tree does not pass them:
-
-* `file-size`: compiler, Runner, Store, std and platform sources exceed the
-  line limit without a cap in
-  [file_length_ratchet.json](data/file_length_ratchet.json), and the HMAC and
-  KDA-HKDF vector files under `core/core/tests/vectors/` exceed 512 KiB. It can
-  move to `linux-ci` once those sources are split and the vectors are trimmed
-  or named in [sizes.hirsel](sizes.hirsel).
-* `repo-hygiene`: the timing lease in `deploy/box-lease/` and
-  `tools/perf/cli/boxlease.hirsel` names the perf hosts' absolute lock path, and
-  its README and tests name a perf host. It can move to `linux-ci` once the lease
-  takes the lock directory from the installed unit and those examples use
-  invented hosts.
+`file-size` has no workflow home because the tree does not pass it: compiler,
+Runner, Store, std and platform sources exceed the line limit without a cap in
+[file_length_ratchet.json](data/file_length_ratchet.json), and the HMAC and
+KDA-HKDF vector files under `core/core/tests/vectors/` exceed 512 KiB. It can
+move to `linux-ci` once those sources are split and the vectors are trimmed or
+named in [sizes.hirsel](sizes.hirsel).
 
 ## Runtime archive and bootstrap seed
 

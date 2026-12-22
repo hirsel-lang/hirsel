@@ -1,6 +1,6 @@
 // Receipts of the external live pair runner (hirsel-benchmarks bench/core-std, LIVE.md): the
-// Direct arm against OpenSSL, or libzstd, on the same host for TLS 1.3 records and streams,
-// hashes and signatures, and zstd decoding. A row's receipt is the runner's timing CSV, its
+// Direct arm against OpenSSL, libzstd, or OpenSSL and ring, on the same host for TLS 1.3 records
+// and streams, hashes and signatures, RSA private keys, and zstd decoding. A row's receipt is the runner's timing CSV, its
 // separate allocation-pass CSV and its banner (the first stderr line: library versions, cores
 // and the CPU feature vector OpenSSL dispatches on). Every line must be a run of exactly the
 // row's operation, cipher, payload and dispatch class, so a receipt can never be recorded under
@@ -24,10 +24,13 @@ pub type Case: key {
     /// The cipher the runner prints: the negotiated TLS 1.3 suite, or `none`.
     cipher: String,
     payload: u64,
-    /// A TLS connection: a server side, the TLS1.3 protocol and one handshake per line.
+    /// A TLS connection: a server side, the TLS1.3 protocol, and one handshake per line or, for
+    /// an RSA server, one per iteration.
     tls: bool,
-    /// The live peer arm: openssl or libzstd.
-    peer: String,
+    /// The live peer arms: openssl, libzstd, or openssl and ring.
+    peers: List[String],
+    /// What the runner's per-unit counts divide by: byte, handshake or signature.
+    unit: String,
     /// The runner's dispatch class.
     dispatch: String,
     /// A control whose Direct arm must not allocate: Ed25519 verification, all CPU.
@@ -52,6 +55,21 @@ pub fn primitives() -> List[(String, String, u64, String)] {
         ("systems/crypto/x25519", "x25519", 32u64, "openssl"),
         ("systems/zstd/decode", "zstd", 65536u64, "libzstd"),
     ]
+}
+
+/// What the RSA arms protect. It belongs beside every RSA number (bench/core-std LIVE.md).
+pub const RSA_CAVEAT: String =
+    "RSA rows: the arms do not do the same protective work. Hirsel Direct blinds the base afresh for each operation, and a signature that fails its check with the public key releases nothing. OpenSSL 3.5.5 blinds the base with a factor squared between operations and renewed every 32, and recomputes a failed signature without CRT. ring 0.17.14 does not blind the base, and a failed signature is an error. Compare the server CPU columns of a handshake row: wall time includes the client's work. Hirsel's RSA private-key code has had no external audit. It carries no production or 1.0 security claim until it has one, and these rows measure speed only."
+
+/// The RSA private-key rows, with the runner's operation: RS256 signatures of one 64-byte
+/// message and full TLS 1.3 handshakes accepted with an RSA certificate.
+pub fn rsa() -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    for bits in [2048u64, 3072u64, 4096u64] {
+        list.push(mut out, ("systems/crypto/rsa\(bits)-sign", "rsa\(bits)-sign"))
+        list.push(mut out, ("systems/crypto/serve-rsa\(bits)", "serve-rsa\(bits)"))
+    }
+    out
 }
 
 /// The TLS dispatch classes: the path component and the runner's class. Software masks
@@ -79,9 +97,37 @@ pub fn case(row: String) -> Option[Case] {
                 cipher: string.from("none"),
                 payload: payload,
                 tls: false,
-                peer: clone(peer),
+                peers: [clone(peer)],
+                unit: string.from("byte"),
                 dispatch: string.from("native-default"),
                 zero_alloc: op == "ed25519",
+            ))
+        }
+    }
+    for (id, op) in rsa() {
+        if id == row {
+            let serve = string.starts_with(op, "serve-")
+            return Some(Case(
+                op: clone(op),
+                cipher: if serve {
+                    string.from("TLS_AES_128_GCM_SHA256")
+                } else {
+                    string.from("none")
+                },
+                payload: if serve {
+                    0u64
+                } else {
+                    64u64
+                },
+                tls: serve,
+                peers: ["openssl", "ring"],
+                unit: if serve {
+                    string.from("handshake")
+                } else {
+                    string.from("signature")
+                },
+                dispatch: string.from("native-default"),
+                zero_alloc: false,
             ))
         }
     }
@@ -129,11 +175,16 @@ pub fn case(row: String) -> Option[Case] {
         return None
     }
     Some(Case(
-        op: op,
+        op: clone(op),
         cipher: suite,
         payload: payload,
         tls: !record,
-        peer: string.from("openssl"),
+        peers: ["openssl"],
+        unit: if op == "handshake" {
+            string.from("handshake")
+        } else {
+            string.from("byte")
+        },
         dispatch: class,
         zero_alloc: false,
     ))
@@ -142,31 +193,17 @@ pub fn case(row: String) -> Option[Case] {
 /// The metrics of a pair row: per arm, its client wall rate and each measured side's user-mode
 /// instructions and cycles per unit, CPU time per operation and allocation entries. A record
 /// operation (no TLS connection) has no server side.
-pub fn decls(peer: String, handshake: bool, server: bool) -> List[model.wire.MetricDecl] {
+pub fn decls(c: Case) -> List[model.wire.MetricDecl] {
     let mut metrics: List[model.wire.MetricDecl] = []
-    let unit = if handshake {
-        "handshake"
-    } else {
-        "byte"
-    }
-    for arm in ["direct", clone(peer)] {
-        list.push(
-            mut metrics,
-            runners.decl.rate(
-                if handshake {
-                    "\(arm)_handshakes_per_s"
-                } else {
-                    "\(arm)_bytes_per_s"
-                },
-            ),
-        )
+    for arm in arms(c) {
+        list.push(mut metrics, runners.decl.rate("\(arm)_\(c.unit)s_per_s"))
         for side in ["client", "server"] {
-            if side == "server" && !server {
+            if side == "server" && !c.tls {
                 continue
             }
             let prefix = "\(arm)_\(side)"
-            list.push(mut metrics, runners.decl.ratio("\(prefix)_instructions_per_\(unit)"))
-            list.push(mut metrics, runners.decl.ratio("\(prefix)_cycles_per_\(unit)"))
+            list.push(mut metrics, runners.decl.ratio("\(prefix)_instructions_per_\(c.unit)"))
+            list.push(mut metrics, runners.decl.ratio("\(prefix)_cycles_per_\(c.unit)"))
             list.push(mut metrics, runners.decl.wall_ns("\(prefix)_cpu_ns_per_op"))
             list.push(mut metrics, runners.decl.tally("\(prefix)_allocations"))
         }
@@ -174,8 +211,17 @@ pub fn decls(peer: String, handshake: bool, server: bool) -> List[model.wire.Met
     take metrics
 }
 
-fn case_decls(c: Case) -> List[model.wire.MetricDecl] {
-    decls(c.peer, c.op == "handshake", c.tls)
+/// The measured arms, Direct first.
+fn arms(c: Case) -> List[String] {
+    let mut out: List[String] = [string.from("direct")]
+    for p in c.peers {
+        list.push(mut out, clone(p))
+    }
+    out
+}
+
+fn is_rsa(c: Case) -> bool {
+    list.contains(c.peers, string.from("ring"))
 }
 
 /// What the runner's banner says about the libraries and the CPU: OpenSSL's version, libzstd's,
@@ -306,13 +352,50 @@ pub fn method(row: String, banner_text: String) -> Result[model.identity.Method,
     } else {
         string.from("")
     }
+    let timing = if is_rsa(c) {
+        "samples that rotate which arm runs first after one discarded warmup per arm; the client wall interval inside the READY/STOP gate; \(c.dispatch) dispatch; allocations from a separate counting pass; \(RSA_CAVEAT)"
+    } else {
+        "alternating AB/BA samples after one discarded warmup per arm; the client wall interval inside the READY/STOP gate; \(c.dispatch) dispatch; allocations from a separate counting pass\(control)"
+    }
+    let mut against = clone(c.peers[0u64])
+    for i in 1u64 .. list.len(c.peers) {
+        against = "\(against) and \(c.peers[i])"
+    }
+    let mut pins: List[
+        model.wire.Pin,
+    ] = [
+        pin("openssl", b.openssl),
+        pin("libzstd", b.zstd),
+        pin("openssl_ia32cap", b.ia32cap),
+        pin(
+            "openssl_mask",
+            match b.mask {
+                Some(m) => m,
+                None => string.from("none"),
+            },
+        ),
+        pin(
+            "openssl_features",
+            if string.is_empty(features) {
+                string.from("none")
+            } else {
+                features
+            },
+        ),
+        pin("direct_dispatch", "\(c.dispatch), unreported by the arm"),
+    ]
+    if is_rsa(c) {
+        // The banner names neither: the runner's ring-rsa/Cargo.lock fixes both.
+        list.push(mut pins, pin("ring", "0.17.14"))
+        list.push(mut pins, pin("rustls", "0.23.46"))
+    }
     Ok(model.identity.Method(
         workload: "pair \(c.op) \(c.cipher) \(c.payload)",
         corpus: string.from("live fixture"),
-        metrics: case_decls(c),
+        metrics: decls(c),
         oracle: "every result byte is checked against the live fixture or the peer after STOP",
-        timing: "alternating AB/BA samples after one discarded warmup per arm; the client wall interval inside the READY/STOP gate; \(c.dispatch) dispatch; allocations from a separate counting pass\(control)",
-        build: "hirsel-benchmarks bench/core-std live pair against \(c.peer)",
+        timing: timing,
+        build: "hirsel-benchmarks bench/core-std live pair against \(against)",
         pins: [
             pin("openssl", b.openssl),
             pin("libzstd", b.zstd),
@@ -370,7 +453,7 @@ fn micro(s: String, what: String) -> Result[u64, String] {
 
 /// One CSV line of a receipt, checked against its case.
 type Line: key {
-    direct: bool,
+    arm: String,
     iters: u64,
     sample: u64,
     wall_ns: u64,
@@ -395,9 +478,8 @@ fn line(c: Case, mode: String, text: String) -> Result[Line, String] {
     if f[1u64] != c.op || f[2u64] != c.cipher {
         return Error("a run of \(f[1u64]) \(f[2u64]), not \(c.op) \(c.cipher)")
     }
-    let direct = f[3u64] == "direct"
-    if !direct && f[3u64] != c.peer {
-        return Error("arm \(f[3u64]) is neither direct nor \(c.peer)")
+    if !list.contains(arms(c), f[3u64]) {
+        return Error("arm \(f[3u64]) is not one of the row's arms")
     }
     if whole(f[4u64], "bytes")? != c.payload {
         return Error("a run of \(f[4u64]) bytes, not \(c.payload)")
@@ -410,10 +492,13 @@ fn line(c: Case, mode: String, text: String) -> Result[Line, String] {
     if f[7u64] != protocol {
         return Error("protocol \(f[7u64]), not \(protocol)")
     }
-    let handshakes = if c.tls {
-        1u64
-    } else {
+    let iters = whole(f[5u64], "iters")?
+    let handshakes = if !c.tls {
         0u64
+    } else if is_rsa(c) {
+        iters
+    } else {
+        1u64
     }
     if whole(f[11u64], "handshakes")? != handshakes {
         return Error("\(f[11u64]) handshakes, not \(handshakes)")
@@ -421,12 +506,11 @@ fn line(c: Case, mode: String, text: String) -> Result[Line, String] {
     if f[16u64] != c.dispatch {
         return Error("dispatch \(f[16u64]), not \(c.dispatch)")
     }
-    let iters = whole(f[5u64], "iters")?
     if iters == 0u64 || c.payload * iters > WORK_MAX {
         return Error("\(iters) iterations of \(c.payload) bytes is out of range")
     }
     let x = Line(
-        direct: direct,
+        arm: clone(f[3u64]),
         iters: iters,
         sample: whole(f[6u64], "sample")?,
         wall_ns: whole(f[8u64], "wall_ns")?,
@@ -497,7 +581,7 @@ fn receipt(c: Case, mode: String, text: String) -> Result[List[Line], String] {
         }
         let x = line(c, mode, string.from(l)) ?=> |e| "\(mode) receipt: \(e)"
         for y in out {
-            if y.direct == x.direct && y.sample == x.sample {
+            if y.arm == x.arm && y.sample == x.sample {
                 return Error("\(mode) receipt: sample \(x.sample) of one arm appears twice")
             }
             if y.iters != x.iters {
@@ -506,19 +590,15 @@ fn receipt(c: Case, mode: String, text: String) -> Result[List[Line], String] {
         }
         list.push(mut out, take x)
     }
-    for direct in [true, false] {
+    let mut count: Option[u64] = None
+    for arm in arms(c) {
         let mut n = 0u64
         let mut top = 0u64
         for y in out {
-            if y.direct == direct {
+            if y.arm == arm {
                 n += 1u64
                 top = order.max(top, y.sample)
             }
-        }
-        let arm = if direct {
-            "direct"
-        } else {
-            clone(c.peer)
         }
         if n == 0u64 {
             return Error("the \(mode) receipt has no \(arm) samples")
@@ -528,15 +608,10 @@ fn receipt(c: Case, mode: String, text: String) -> Result[List[Line], String] {
                 "the \(mode) receipt's \(arm) samples are not 1..N for an odd N: a partial set",
             )
         }
-    }
-    let mut d = 0u64
-    for y in out {
-        if y.direct {
-            d += 1u64
+        if count != None && count != Some(n) {
+            return Error("the \(mode) receipt's arms ran different sample counts")
         }
-    }
-    if d * 2u64 != list.len(out) {
-        return Error("the \(mode) receipt's arms ran different sample counts")
+        count = Some(n)
     }
     Ok(out)
 }
@@ -552,10 +627,10 @@ fn median(take xs: List[u64]) -> u64 {
     v[list.len(v) / 2u64]
 }
 
-fn per_arm(ls: List[Line], direct: bool, pick: fn(Line) -> u64) -> u64 {
+fn per_arm(ls: List[Line], arm: String, pick: fn(Line) -> u64) -> u64 {
     let mut xs: List[u64] = list.new()
     for y in ls {
-        if y.direct == direct {
+        if y.arm == arm {
             list.push(mut xs, pick(y))
         }
     }
@@ -573,42 +648,23 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
     let t = receipt(c, "time", time)?
     let a = receipt(c, "alloc", alloc)?
     let iters = t[0u64].iters
-    let units = if c.op == "handshake" {
-        iters
-    } else {
+    let unit = clone(c.unit)
+    let units = if unit == "byte" {
         c.payload * iters
-    }
-    let unit = if c.op == "handshake" {
-        "handshake"
     } else {
-        "byte"
+        iters
     }
     let mut out: List[model.wire.Metric] = list.new()
-    for direct in [true, false] {
-        let arm = if direct {
-            string.from("direct")
-        } else {
-            clone(c.peer)
-        }
+    for arm in arms(c) {
         let wall = per_arm(
             t,
-            direct,
+            arm,
             fn(y: Line) -> u64 {
                 y.wall_ns
             },
         )
         let rate = runners.decl.fraction(units * 1000000000u64, wall, 3u64)
-        list.push(
-            mut out,
-            runners.decl.dec(
-                if c.op == "handshake" {
-                    "\(arm)_handshakes_per_s"
-                } else {
-                    "\(arm)_bytes_per_s"
-                },
-                rate,
-            ),
-        )
+        list.push(mut out, runners.decl.dec("\(arm)_\(unit)s_per_s", rate))
         let client = "\(arm)_client"
         list.push(
             mut out,
@@ -617,7 +673,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                 runners.decl.fraction(
                     per_arm(
                         t,
-                        direct,
+                        arm,
                         fn(y: Line) -> u64 {
                             y.client_ins
                         },
@@ -634,7 +690,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                 runners.decl.fraction(
                     per_arm(
                         t,
-                        direct,
+                        arm,
                         fn(y: Line) -> u64 {
                             y.client_cycles
                         },
@@ -650,7 +706,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                 "\(client)_cpu_ns_per_op",
                 per_arm(
                     t,
-                    direct,
+                    arm,
                     fn(y: Line) -> u64 {
                         y.client_cpu_ns
                     },
@@ -664,7 +720,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                 "\(client)_allocations",
                 per_arm(
                     a,
-                    direct,
+                    arm,
                     fn(y: Line) -> u64 {
                         y.client_alloc
                     },
@@ -680,7 +736,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                     runners.decl.fraction(
                         per_arm(
                             t,
-                            direct,
+                            arm,
                             fn(y: Line) -> u64 {
                                 y.server_ins
                             },
@@ -697,7 +753,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                     runners.decl.fraction(
                         per_arm(
                             t,
-                            direct,
+                            arm,
                             fn(y: Line) -> u64 {
                                 y.server_cycles
                             },
@@ -713,7 +769,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                     "\(server)_cpu_ns_per_op",
                     per_arm(
                         t,
-                        direct,
+                        arm,
                         fn(y: Line) -> u64 {
                             y.server_cpu_ns
                         },
@@ -727,7 +783,7 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
                     "\(server)_allocations",
                     per_arm(
                         a,
-                        direct,
+                        arm,
                         fn(y: Line) -> u64 {
                             y.server_alloc
                         },
@@ -738,13 +794,13 @@ pub fn verify(row: String, time: String, alloc: String) -> Result[List[model.wir
     }
     if c.zero_alloc {
         for y in a {
-            if y.direct && y.client_alloc > 0u64 {
+            if y.arm == "direct" && y.client_alloc > 0u64 {
                 return Error(
                     "the zero-allocation \(c.op) control allocated \(y.client_alloc) times on the Direct arm",
                 )
             }
         }
     }
-    model.wire.check_metrics(case_decls(c), out) ?=> |e| runners.decl.schema_text(e)
+    model.wire.check_metrics(decls(c), out) ?=> |e| runners.decl.schema_text(e)
     Ok(out)
 }

@@ -3,11 +3,16 @@
 These Linux rows are opt-in (`ReceiptOnly`). Use the registered
 `hirsel-perf kit` recipes `runtime`, `runtime-burst`, `runtime-lazy`
 and `runtime-width`.
-Pass the checkout containing this package as `--benchmarks` and the
-checkout matching the compiler's core and std as `--source`. Keep the
+The package and the compiler's core and std come from the `--source`
+checkout. Keep the
 same release compiler, runtime, root limit and grants within each pair.
 Except for the burst pair, use two reserved CPUs A and B on distinct physical cores, with 4 KiB
 pages. Record the CPU IDs and whether the host was shared.
+
+`hirsel-perf run runtime --rows ROW` measures a handoff, timer or alloc
+row in a box window (`deploy/box-lease/`). The other rows need the manual
+procedures below. `hirsel-perf run runtime --rows ROW --evidence DIR`
+records a results directory laid out as they describe.
 
 Use fresh processes, `LC_ALL=C`, and the same external counts on every
 arm. For example, with the images in `$kit` and an empty results
