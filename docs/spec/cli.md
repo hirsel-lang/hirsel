@@ -1093,7 +1093,7 @@ these differences:
 Use `--emit-evidence --json` on a local x86-64 Linux package executable for
 build evidence. Omit `--emit`, `--recipe`, `--remote`, workspace selectors,
 `--product`, `--image`, `--show-settings` and `--manifest`.
-Direct writes no automatic [debug bundle](../debug-bundle.md).
+A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does.
 `--no-debug-bundle` is accepted only for source executable builds.
 
 `hirsel build --recipe HASH --json` builds from a published recipe without

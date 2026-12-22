@@ -1,62 +1,23 @@
 # Debug bundle
 
 A debug bundle is one file that holds what a debugger needs to read a build of one entry:
-the CoreIR the entry's code revision hashes, a debug map from that CoreIR to source, and the
-source text. The standalone Direct compiler writes no automatic bundle, and
-`hirsel debug bundle` exits 70. This page describes the format and the contract
-for a compiler with bundle export.
-
-Version note (2026-12-01, tape-debugger-c1-6281): first text. Format word 1.
-
-## Nothing reaches serving
-
-The bundle is a file beside the executable. It is not part of it.
-
-- **Code revision.** The debug rows of a body are not in its normal encoding
-  ([PROG-10](spec/programs.md)), so they are no input of a code address or of a code
-  revision ([PROG-9](spec/programs.md)). Two programs that differ only in the name of a
-  local have different debug maps and one revision.
-- **Image.** The debug rows are removed from a module before it is assembled, with its
-  other source anchors. They are not in the source annex, and no object, executable, Place
-  module or recipe holds them. A module's
-  serialization, equality and hashing leave them out, so no object key, cache key or symbol
-  name made from a module's hash reads them. Two programs that differ only in the name of a local
-  assemble the same module into their objects, under the same module hash.
-- **Source identity.** The executables of those two programs are not byte-equal, and
-  never were: every executable names its source text. The digest of each source file is
-  in `.rodata.hirsel_sites` and the digest of the build's source positions is in
-  `.note.hirsel.source`, and an object's key takes the bytes of its item's source, which
-  names the object's `__hirsel_debug_` symbol in a development build. These are the only
-  bytes that differ.
-- **Build.** No build step reads a bundle. A build that cannot write its bundle stops as it
-  does when it cannot write its executable.
-- **Runtime.** No runtime reads a bundle, and the runtime archive has no code for one.
-
-The revision law harness holds the first two as a law
-(`debug_map_reaches_no_revision_or_object`).
-
-## Where it is written
-
-With bundle export support, a source executable build writes the
-bundle to the output path with `.hirsel-debug` added: `hirsel build -o out/app` writes
-`out/app` and `out/app.hirsel-debug` by default. The bundle write is atomic. Pass
-`--no-debug-bundle` to request the executable alone. Any existing sibling bundle
-keeps its prior contents. In a workspace build the flag applies to each selected
-source executable.
-
-These write no bundle: `hirsel build --emit recipe`, `hirsel build --recipe HASH`, a build
-whose output kind is a module or a static library, `hirsel run`, `hirsel test`, and the
-builds of `hirsel dev`.
+the lowered CoreIR of every function the entry reaches, a debug map from its instructions
+to source places, and the source text.
 
 `hirsel debug bundle [package-dir] --out FILE [--entry DEFINITION] [--target TRIPLE]`
-checks the package as `hirsel check` does and writes the bundle of its entry to `FILE`. It
-builds nothing. On success it prints one line, the code revision as 64 hex digits, a space
-and `FILE`, and exits 0. A refused package is reported as `hirsel check` reports it and no
-file is written.
+checks the package's entry and writes its bundle to `FILE`, which must be inside the
+working directory. `--entry` names another definition of the package by its full path,
+such as `local/app@1/main/main`. The target is the host's unless `--target` names one. The
+command links nothing. On success it prints one line, the code revision as 64 hex digits, a
+space and `FILE`, and exits 0. A refused package is reported as `hirsel check` reports it,
+no file is written and the command exits 2. A package with no program entry needs `--entry`.
 
-Both commands write the same CoreIR, debug map and source for the same input. A release
-executable's bundle also carries its detached native DWARF: only the link knows which
-machine addresses implement those source positions. `hirsel debug bundle` does not link.
+The write is atomic, and the same package, entry, target and compiler give the same bytes.
+A bundle of a Runner Place holds the CoreIR of the runner and the Store too and can take
+hundreds of megabytes.
+
+No build writes a bundle, and no build step or runtime reads one. The debug map is no input
+of a code address or a code revision ([PROG-9](spec/programs.md)).
 
 ## File layout
 
@@ -78,72 +39,44 @@ file, or bytes after the last section.
 | Section | Holds |
 | --- | --- |
 | `compiler` | The 32-byte identity of the compiler that wrote the bundle. |
-| `revision` | The 32-byte code revision of the entry: what `code.revision` and the build report for it. |
-| `target` | The target triple the CoreIR and its layouts were produced for, in UTF-8. |
-| `entry` | The entry's instance identity. |
-| `coreir` | The CoreIR module of everything the entry reaches, and the entry's function in it. |
-| `debug-map` | The debug map of that module. |
-| `source` | The source files of the module's items, each whole, with its path and digest, and where each item starts in its file. |
+| `revision` | The 32-byte code revision of the entry, the one a launch of its executable reports. |
+| `target` | The target triple the CoreIR was lowered for, in UTF-8. |
+| `entry` | The full path of the entry, in UTF-8. |
+| `coreir` | The lowered functions, the entry first. |
+| `debug-map` | The source places of each function's instructions. |
+| `source` | The source files those places name, each whole. |
 
-The optional `native-dwarf` section holds the release link's detached debug file,
-including its image identity. A native profiler reads it without decoding CoreIR.
-
-`compiler`, `revision` and `target` are raw bytes, so any reader can match a bundle to an
-executable without reading the rest. The other sections are in the writing compiler's own
-encoding. A compiler reads them only from a bundle that names its own identity, and refuses
-any other.
-
-### The CoreIR is a complete compile input
-
-The `coreir` section is the module a build of the entry compiles: every body the entry
-reaches, including those of `std` and `core`, with their signatures, type layouts, static
-data, instances and items, joined into one module as the native link joins them. It is the
-CoreIR the code revision hashes, before any rewrite a native engine makes for its own use.
-A compiler can build the entry from the bundle without the source packages.
-
-Positions in the bundle are `(FuncId, InstIndex)`: a function of this module and an index
-into that function's instruction table. A block's terminator is named by its block.
+`compiler`, `revision`, `target` and `entry` are raw bytes, so any reader can match a bundle
+to an executable without reading the rest. The other sections are in the writing compiler's
+own encoding. Read them only from a bundle that names a compiler identity you know.
 
 The bundle holds nothing about a running program: no checkpoint, no image and no recorded
 state.
 
+The profiler's `--debug` also accepts a bundle that has a `native-dwarf` section, which
+holds an image's detached debug file. `hirsel debug bundle` does not link, so it writes no
+such section.
+
+## The CoreIR
+
+A `coreir` row is a function's number, its name and its body. Calls in a body name the
+functions they call by number. A body is the compiler's lowering of the function, before any
+rewrite a native engine makes for its own use.
+
+A position in the bundle is a function number and an index into that body's instruction
+table.
+
 ## The debug map
 
-The debug map has one entry per function of the module, in function order. A function
-without a body, or one the compiler generated, has no rows.
+The debug map has one entry per `coreir` row, in the same order: the function's number and
+its place rows. A place row is an instruction index, a file, a line and a column. It holds
+for that instruction and those after it, up to the next row. Files count from one in the
+order of the `source` section, and lines and columns count from one. File zero marks
+instructions with no source place. A function the compiler generated has no rows.
 
-**Statements.** A statement row is a position and a source range: the position is the
-first one, in its block, whose innermost enclosing statement is that range. A position
-with no row of its own belongs to the statement of the row before it in its block. The
-range is an item and a byte range from the start of that item, which the `source` section
-turns into a file, line and column. A closure's body is a function of its own, and its
-statements are named in the item that holds the closure.
+When a call was replaced by the callee's body, its instructions name the place in the callee.
 
-**Bindings.** A binding row is a parameter or a local of the function:
+## The source
 
-| Field | Meaning |
-| --- | --- |
-| `name` | The name as written. |
-| `ty` | Its type as source text. |
-| `location` | The CoreIR value or address that holds it, in the function's own numbering, or none when no single value or address does. |
-| `declared` | The source range that declares it: the name of a local, or the whole parameter. |
-| `scope` | The source range in which the name is bound. It starts after the `let` statement that declares it, or after the declaration itself for a parameter or a pattern, and ends with the innermost block, match arm, closure, loop or conditional that holds the declaration. |
-| `live` | The instructions at which the name is bound, as half-open `InstIndex` ranges in increasing order. |
-
-Rows are identified by function and declaration anchor, not by spelling. To look up a name
-at a stopped source site, select the innermost declaration in scope before inspecting its
-location or availability. An inner initializer sees the old binding; after a nested block,
-its outer binding is visible again. A moved or optimized-out inner value is unavailable,
-not a request for an outer value. A hidden owner's storage can still be live and its row
-remains inspectable by declaration.
-
-A `let mut` local that the compiler keeps in values across blocks has no single location,
-and its row says none.
-
-## Where the rows come from
-
-The compiler records a body's statement ranges and binding rows when it lowers the body,
-and stores them in the checked definition's record after its module. The two passes that
-renumber a body's values and addresses renumber the binding locations with them, and the
-join that makes one module of the reached units renames the rows' items. The debug map is
-derived from those rows and the instruction anchors when a bundle is made.
+A `source` row is a file's path, the SHA-256 digest of its bytes, and the bytes. The digest
+is the one an executable's source notes hold for that file.

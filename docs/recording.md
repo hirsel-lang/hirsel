@@ -714,13 +714,14 @@ and unordered across units.
 The evaluator needs the CoreIR of the tape's entry code revision, a **debug map** and the
 source text.
 
-- The debug map is written by the compiler beside CoreIR. It holds each binding's name, type,
-  location and the instruction range where it is live, and a table marking the instruction
-  that starts each source statement. It is outside the code revision and is in no image.
+- The debug map is written by the compiler beside CoreIR. It holds the source place of each
+  instruction. It is outside the code revision and is in no image. A session also needs each
+  binding's name, type, location and the instruction range where it is live, which the map
+  does not hold yet.
 - The debug bundle is one file, addressed by code revision, that holds the CoreIR, the debug
   map and the source. Its CoreIR is the CoreIR the recording build's backend compiled, with
-  every `step` instruction that build runs. See the [bundle format](debug-bundle.md) for
-  compilers with export support. The standalone Direct CLI cannot export a bundle.
+  every `step` instruction that build runs. `hirsel debug bundle`
+  writes one in the [bundle format](debug-bundle.md).
 - `hirsel debug`<!-- doc-ref: planned --> takes the bundle from the working tree when its revision is the tape's,
   from `--bundle PATH`<!-- doc-ref: planned -->, or from the registry by revision. With no match the verdict is
   `RevisionUnknown`.

@@ -192,7 +192,7 @@ on the rollback command.
 
 | Command | Result |
 |---|---|
-| `hirsel debug bundle [package-dir] --out FILE [--entry DEFINITION] [--target TRIPLE]` | The standalone Direct CLI exits 70. See the [debug bundle format](../debug-bundle.md) for compilers that support export. |
+| `hirsel debug bundle [package-dir] --out FILE [--entry DEFINITION] [--target TRIPLE]` | Writes the lowered CoreIR an entry reaches, its debug map and its source text to one [debug bundle](../debug-bundle.md), and prints the entry's code revision and `FILE`. A refused package exits 2 and writes no file. |
 
 ## Tape commands
 

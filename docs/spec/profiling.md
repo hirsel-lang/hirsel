@@ -292,7 +292,8 @@ directory in `/usr/lib/debug`. The build ID or debuglink CRC must match.
 `hirsel prof attach` samples a running process without stopping it.
 Sampling ends after `--duration`, at process exit or on Ctrl+C. For an
 executable without embedded DWARF, `--debug` selects a detached native debug
-file, a `.hirsel-debug` bundle file, or a directory containing native debug
+file, a [debug bundle](../debug-bundle.md) with a `native-dwarf` section, or a
+directory containing native debug
 files. A directory can contain a `.build-id` tree or files named for the
 image's build ID or digest. Attach checks the selected file against the
 [image identity](#dwarf-and-symbol-resolution). A bundle file can travel
