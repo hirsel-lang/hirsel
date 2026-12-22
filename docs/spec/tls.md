@@ -1333,7 +1333,7 @@ are never program bytes, and the opaque nonce meets an opaque key.
      In HKDF vectors, RFC 8188 §3.2's two records open with `seq` 0 and 1 to the RFC's
      plaintext. The oracle is the RFCs' bytes. They catch a wrong nonce length, a wrong
      extract or expand input and a `seq` that is not XORed.
-   - In [the AEAD laws](../../core/core/tests/secret_aead.hirsel), AE1's RFC 8439 seal
+   - In [the AEAD laws](../../core/std/tests/secret_aead.hirsel), AE1's RFC 8439 seal
      through `Sealed(n, 0x0102030405060708)`, with `n` the RFC's nonce XORed by hand with
      that `seq` at bytes 4..11, giving the RFC's ciphertext. It catches a wrong byte order
      or field position, which `seq = 1` cannot. In `ae5_policy`, a `Sealed` secret without
@@ -3178,7 +3178,7 @@ the fixture.
   the `alpha.test` leaf and its key as `mtls_client_id(server.test)` connects to
   `server.test`; the server's `accept_verified` succeeds, its `verified_name` is
   `alpha.test`, and its `Handshake.peer` is the SHA-256 of the fixture leaf's DER. The
-  served case in [served TLS server cases](../../core/core/tests/provide_tls_serve.hirsel)
+  served case in [served TLS server cases](../../core/std/tests/provide_tls_serve.hirsel)
   checks that `Present` carries the chain's entries and no key. *Oracle:* the server's
   verifier and the fixture's bytes, neither of which the client code computes.
 - **`client_identity_stays_in_pattern`.** It catches a pattern that is not checked, or is
@@ -3213,7 +3213,7 @@ the fixture.
   with no key bytes delivers the recorded `Handshake`. *Oracle:* the frame layout of
   TLS-1 and the fixture key's bytes.
 
-- [Served TLS server cases](../../core/core/tests/provide_tls_serve.hirsel)
+- [Served TLS server cases](../../core/std/tests/provide_tls_serve.hirsel)
 - [Secret[Bytes] and SCRAM laws](../../core/std/tests/secret_kdf.hirsel)
 - [Credential refresh and rotation laws](../../core/std/tests/cred_rotate.hirsel)
 - [S3 credential grant laws](https://github.com/hirsel-lang/s3/blob/main/tests/credentials.hirsel)
