@@ -168,8 +168,18 @@ static void verify_extended_bins_and_slabs(void) {
     Context *ctx = hirsel_core_context_new(32UL << 20);
     hirsel_core_task_bind(ctx);
 
-    // 1. Extended slab classes: 574 (1024), 1024, 2048, 4096.
-    const size_t slab_sizes[] = {574, 1024, 2048, 4096};
+    // The 96-byte class opens once the ordinary slab's 63 slots are taken.
+    enum { HELD = 72, SMALL = 96 };
+    unsigned char *held[HELD];
+    for (size_t i = 0; i < HELD; ++i) {
+        Allocation a = hirsel_core_alloc(ctx, NULL, SMALL, 32, SMALL, false, 0);
+        assert(a.pointer);
+        held[i] = a.pointer;
+        memset(held[i], (int)i + 1, SMALL);
+    }
+
+    // 1. Slab classes: 96, 224, 574 (1024), 1024, 2048, 4096.
+    const size_t slab_sizes[] = {96, 224, 574, 1024, 2048, 4096};
     for (size_t s = 0; s < sizeof(slab_sizes) / sizeof(slab_sizes[0]); ++s) {
         size_t n = slab_sizes[s];
         Allocation a = hirsel_core_alloc(ctx, NULL, n, 32, n, false, 0);
@@ -200,6 +210,10 @@ static void verify_extended_bins_and_slabs(void) {
         assert(sec.pointer && !((uintptr_t)sec.pointer & 31));
         memset(sec.pointer, 0x77, n);
         hirsel_core_free(sec.pointer, n);
+    }
+    for (size_t i = 0; i < HELD; ++i) {
+        for (size_t k = 0; k < SMALL; ++k) assert(held[i][k] == i + 1);
+        hirsel_core_free(held[i], SMALL);
     }
 
     // 2. Extended PageBin classes: 256 KiB, 512 KiB, 1 MiB, 2 MiB (+1 page slop).

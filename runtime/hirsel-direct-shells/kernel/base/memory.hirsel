@@ -197,10 +197,12 @@ fn map_slab(root: u64) -> u64 noalloc {
     p
 }
 
-// One active 16 KiB slab per payload class (224, 256, 512, 1056, 2080,
+// One active 16 KiB slab per payload class (96, 224, 256, 512, 1056, 2080,
 // 4128). The three largest leave room for a full block header. At most
-// 96 KiB of warm storage per context, apart from retired slabs still
-// pinned by live blocks. Keep the five extra heads after the idle task.
+// 112 KiB of warm storage per context, apart from retired slabs still
+// pinned by live blocks. Keep the six extra heads after the idle task.
+// A context opens the 96 class only once its 224 slab is full, so a short
+// task pins one slab.
 @private_kernel
 fn slab_heads(ctx: u64) -> u64 noalloc {
     ctx + 616 + bytes[ForeignState] + bytes[IdleTask]
@@ -210,6 +212,8 @@ fn slab_heads(ctx: u64) -> u64 noalloc {
 fn slab_head(ctx: u64, stride: u64) -> u64 noalloc {
     if stride == 256 {
         ctx + 192
+    } else if stride == 128 {
+        tiny_head(ctx)
     } else if stride == 288 {
         slab_heads(ctx)
     } else if stride == 544 {
@@ -223,9 +227,27 @@ fn slab_head(ctx: u64, stride: u64) -> u64 noalloc {
     }
 }
 
+@private_kernel
+fn tiny_head(ctx: u64) -> u64 noalloc {
+    ctx + (656 + bytes[ForeignState] + bytes[IdleTask])
+}
+
+// The slab class for a payload over 224 bytes.
+@private_kernel
+fn wide_stride(n: u64) -> u64 noalloc {
+    if n <= 256 { 288 } else if n <= 512 { 544 } else if n <= 1056 { 1088 } else if n <= 2080 { 2112 } else { 4160 }
+}
+
+@private_kernel
+fn observed_size(s: u64, slot: u64) -> u64 noalloc {
+    let shift = if rt.load64(s + 56) == 128 { 7 } else { 8 }
+    s + 64 + (((slot - s) >> shift) << 1)
+}
+
 // The first 64 bytes hold pins, owner balance, local list, cursor,
 // observation, owner, foreign list and stride. The next 128 hold one
-// observed size per 256-byte interval. Starts are at least 256 apart. Slots
+// observed size per 256-byte interval, as starts are at least 256 apart. The
+// 128-byte stride takes 256 bytes, one size per 128-byte interval. Slots
 // are cleared as they are handed out, so a reused slab clears only its header
 // here and touches each page so that warm tasks never fault.
 @private_kernel
@@ -233,16 +255,16 @@ fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
     let root = rt.load64(ctx + 344)
     let cached = take_mapping(root, 2)
     let s = if cached == 0 { map_slab(root) } else {
-        rt.zero(cached, 192)
+        rt.zero(cached, 320)
         rt.store64(cached + 4096, 0)
         rt.store64(cached + 8192, 0)
         rt.store64(cached + 12288, 0)
         cached
     }
-    // Reserve the owner's pin and enough for any class (at most 63 slots).
-    rt.store64(s, 64)
-    rt.store64(s + 8, 64)
-    rt.store64(s + 24, 192)
+    // Reserve the owner's pin and enough for any class (at most 125 slots).
+    rt.store64(s, 128)
+    rt.store64(s + 8, 128)
+    rt.store64(s + 24, if stride == 128 { 320 } else { 192 })
     rt.store64(s + 32, rt.load64(ctx + 152))
     rt.store64(s + 40, ctx)
     rt.store64(s + 56, stride)
@@ -303,53 +325,78 @@ fn collect_slots(s: u64, closing: bool) noalloc {
     }
 }
 
+// The slot names its slab. The caller writes the rest of the header and clears
+// the payload.
+@private_kernel
+fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
+    let mut head = ctx + 192
+    if n <= 96 {
+        let tiny = tiny_head(ctx)
+        if rt.load64(tiny) != 0 { head = tiny }
+    } else if n > 224 {
+        head = slab_head(ctx, wide_stride(n))
+    }
+    let s = rt.load64(head)
+    if s == 0 { refill_slot(ctx, head, n) } else {
+        let slot = rt.load64(s + 16)
+        if slot != 0 {
+            rt.store64(s + 16, rt.load64(slot))
+            rt.store64(s + 8, rt.load64(s + 8) - 1)
+            rt.store64(slot, s)
+            slot
+        } else {
+            let offset = rt.load64(s + 24)
+            let next = offset + rt.load64(s + 56)
+            if next > 16384 || rt.atomic_load64(s + 48, Acquire) != 0 { refill_slot(ctx, head, n) } else {
+                rt.store64(s + 24, next)
+                rt.store64(s + 8, rt.load64(s + 8) - 1)
+                rt.store64(s + offset, s)
+                s + offset
+            }
+        }
+    }
+}
+
+// The active slab is missing, has returned slots or is full.
+@private_kernel
+fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
+    let s = rt.load64(head)
+    if s != 0 && rt.atomic_load64(s + 48, Acquire) != 0 {
+        collect_slots(s, false)
+    } else {
+        let mut at = head
+        let mut stride = if n <= 224 { 256 } else { wide_stride(n) }
+        if s != 0 {
+            if n <= 96 && head == ctx + 192 {
+                at = tiny_head(ctx)
+                stride = 128
+            } else {
+                stride = rt.load64(s + 56)
+                collect_slots(s, true)
+            }
+        }
+        let _ = fresh_slab(ctx, at, stride)
+    }
+    take_slot(ctx, n)
+}
+
+// Every class's payload is a multiple of 32 bytes, so whole steps stay inside
+// the slot.
+@private_kernel
+fn clear_payload(p: u64, n: u64) noalloc {
+    let mut at = p
+    let end = p + n
+    while at < end {
+        rt.zero(at, 32)
+        at = at + 32
+    }
+}
+
 @private_kernel
 fn slab_block(ctx: u64, n: u64, obs: u64) -> u64 noalloc {
-    let mut stride = 4160
-    let mut head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 32
-    if n <= 224 {
-        stride = 256
-        head = ctx + 192
-    } else if n <= 256 {
-        stride = 288
-        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask]
-    } else if n <= 512 {
-        stride = 544
-        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 8
-    } else if n <= 1056 {
-        stride = 1088
-        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 16
-    } else if n <= 2080 {
-        stride = 2112
-        head = ctx + 616 + bytes[ForeignState] + bytes[IdleTask] + 24
-    }
-    let mut s = rt.load64(head)
-    if s == 0 {
-        s = fresh_slab(ctx, head, stride)
-    }
-    let mut slot = rt.load64(s + 16)
-    if slot == 0 && rt.atomic_load64(s + 48, Acquire) != 0 {
-        collect_slots(s, false)
-        slot = rt.load64(s + 16)
-    }
-    if slot != 0 {
-        rt.store64(s + 16, rt.load64(slot))
-    } else {
-        let mut offset = rt.load64(s + 24)
-        if offset + stride > 16384 {
-            collect_slots(s, true)
-            s = fresh_slab(ctx, head, stride)
-            offset = rt.load64(s + 24)
-        }
-        slot = s + offset
-        rt.store64(s + 24, offset + stride)
-    }
-    rt.zero(slot + 32, n)
-    rt.store64(s + 8, rt.load64(s + 8) - 1)
-    if obs != 0 {
-        rt.store16(s + 64 + (((slot - s) >> 8) << 1), n)
-    }
-    rt.store64(slot, s)
+    let slot = take_slot(ctx, n)
+    if n <= 224 { clear_payload(slot + 32, n) } else { rt.zero(slot + 32, n) }
+    if obs != 0 { rt.store16(observed_size(rt.load64(slot), slot), n) }
     rt.store64(slot + 8, 0)
     slot + 32
 }
@@ -641,7 +688,7 @@ fn discard(p: u64) noalloc {
         let obs = rt.load64(s + 32)
         let slot = p - 32
         if obs != 0 {
-            release_block(obs, rt.load16(s + 64 + (((slot - s) >> 8) << 1)))
+            release_block(obs, rt.load16(observed_size(s, slot)))
         }
         recycle_slot(s, slot)
     } else {
@@ -809,7 +856,7 @@ pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
 }
 
 @private_kernel
-fn binding_head(root: u64) -> u64 noalloc { slab_heads(root) + 40 }
+fn binding_head(root: u64) -> u64 noalloc { slab_heads(root) + 48 }
 
 @private_kernel
 pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
@@ -902,7 +949,7 @@ pub fn hirsel_core_context_free(ctx: u64) noalloc {
         collect_slots(small, true)
     }
     let mut head_i = 0
-    while head_i < 5 {
+    while head_i < 6 {
         let s = rt.load64(slab_heads(ctx) + head_i * 8)
         if s != 0 {
             collect_slots(s, true)
@@ -962,10 +1009,37 @@ fn alloc_fp(ctx: u64, n: u64, a: u64, charge: u64, overflow: bool, fp: u64) -> A
     }
 }
 
+// No test run, fault injection, observer or allocation trace needs to see a
+// block. Without an observer the root charge has no concurrent reader.
+@private_kernel
+fn unwatched(ctx: u64) -> bool noalloc {
+    let ks = rt.atomic_load64(rt.process_word(), Relaxed)
+    ks != 0
+        && (rt.load64(ctx + 472) | rt.load64(ctx + 424) | rt.load64(ctx + 152)) == 0
+        && rt.atomic_load64(ks + rt.offset_of(KernelState, alloc_trace), Relaxed) == 1
+}
+
 @private_kernel
 pub fn hirsel_core_alloc(ctx: u64, reserved: u64, n: u64, a: u64, charge: u64, overflow: bool, kind: u8) -> Allocation noalloc {
     let p = rt.load64(ctx)
-    if admit_charge(ctx, p, charge, overflow, 0) {
+    let room = rt.load64(p)
+    if n <= 224 && a <= 32 && !overflow && charge <= room && unwatched(ctx) {
+        rt.store64(p, room - charge)
+        let outstanding = rt.load64(p + 8) + charge
+        rt.store64(p + 8, outstanding)
+        if p == rt.load64(ctx + 408) {
+            let amount = outstanding + rt.load64(ctx + 568)
+            if amount > rt.load64(ctx + 544) { rt.store64(ctx + 544, amount) }
+            if amount > rt.load64(ctx + 552) { rt.store64(ctx + 552, amount) }
+        }
+        let at = take_slot(ctx, n) + 32
+        clear_payload(at, n)
+        // @observe trace_block(ctx, at, n)
+        rt.store64(at - 24, 0)
+        rt.store64(at - 16, charge)
+        rt.store64(at - 8, p)
+        Allocation(ptr: at, requested: 0, available: 0)
+    } else if admit_charge(ctx, p, charge, overflow, 0) {
         Allocation(ptr: block_fp(ctx, p, n, a, charge, rt.frame_pointer()), requested: 0, available: 0)
     } else {
         Allocation(ptr: 0, requested: if overflow { 0xffffffffffffffff } else { charge }, available: rt.load64(p))
@@ -983,10 +1057,21 @@ pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc { rt.load64(p - 8) }
 @private_kernel
 pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     if p != 0 {
-        if charge != 0 {
-            hirsel_core_refund(rt.load64(p - 8), charge)
+        let ctx = rt.tls_get()
+        let payer = rt.load64(p - 8)
+        // Only a plain slot has zero flags, and only its header names a slab.
+        if ctx != 0 && charge != 0 && payer != 0 && rt.load64(p - 24) == 0
+            && ctx == rt.load64(payer + 40) && rt.atomic_load64(payer + 24, Acquire) == 0
+            && charge <= rt.load64(payer + 8) && rt.load64(rt.load64(p - 32) + 32) == 0 && unwatched(ctx) {
+            rt.store64(payer + 8, rt.load64(payer + 8) - charge)
+            rt.store64(payer, rt.load64(payer) + charge)
+            // @observe trace_free(p)
+            let s = rt.load64(p - 32)
+            if rt.atomic_load64(s + 48, Acquire) == 1 { release_slab(s, 1) } else { recycle_slot(s, p - 32) }
+        } else {
+            if charge != 0 { hirsel_core_refund(payer, charge) }
+            discard(p)
         }
-        discard(p)
     }
 }
 
