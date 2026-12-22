@@ -757,15 +757,19 @@ This function reads one element of a row that holds fifty:
 ```hirsel
 type Row: shareable + cross { id: u64, data: Inline[u64, 50] }
 
-fn part(rows: List[Row], i: u64) -> u64 {
+fn part(mut rows: List[Row], i: u64) -> u64 {
     let r = rows[i]
-    r.data[3]
+    let n = r.data[3]
+    rows[i].id = n
+    n
 }
 ```
 
 Its row names `rows[i]`, with 400 bytes copied, 8 needed, and
-`source_unchanged_while_used`: a borrow would have done. A function that returns `rows[i]`
-must write those bytes for its caller, so its copy is `required` and is not a warning.
+`source_unchanged_while_used`: a borrow would have done. The compiler reads an immutable
+`r` in place when nothing later in its block changes `rows`. Here the assignment does, so
+it copies. A function that returns `rows[i]` must write those bytes for its caller, so its
+copy is `required` and is not a warning.
 
 | `kind` | One row for each expression that |
 |---|---|
