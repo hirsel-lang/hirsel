@@ -60,12 +60,6 @@ fn family(shard: String) -> runners.decl.Family {
     )
 }
 
-fn receipt(take r: model.catalog.Row) -> model.catalog.Row {
-    let mut o = take r
-    o.disposition = ReceiptOnly
-    o
-}
-
 pub fn rows() -> List[model.catalog.Row] {
     let mut out: List[model.catalog.Row] = []
     let sha = family("sha256")
@@ -73,7 +67,9 @@ pub fn rows() -> List[model.catalog.Row] {
         for api in ["std-hash", "std-blocks"] {
             list.push(
                 mut out,
-                receipt(runners.decl.row(
+                runners
+                    .decl
+                    .receipt(runners.decl.row(
                     sha, "regress/sha256/\(api)/\(n)",
                     [
                         runners.decl.wall_ns("ns_per_op"),
@@ -88,7 +84,9 @@ pub fn rows() -> List[model.catalog.Row] {
     for role in spawns() {
         list.push(
             mut out,
-            receipt(runners.decl.row(
+            runners
+                .decl
+                .receipt(runners.decl.row(
                 exec, "regress/spawn/\(role)",
                 [runners.decl.wall_ns("p50_ns"), runners.decl.wall_ns("p99_ns")],
             )),
@@ -98,7 +96,9 @@ pub fn rows() -> List[model.catalog.Row] {
     for h in hooks() {
         list.push(
             mut out,
-            receipt(runners.decl.row(
+            runners
+                .decl
+                .receipt(runners.decl.row(
                 hook, "regress/hook/\(h)",
                 [runners.decl.wall_ns("p50_ns"), runners.decl.wall_ns("p99_ns")],
             )),
@@ -115,7 +115,9 @@ pub fn rows() -> List[model.catalog.Row] {
     for w in waiters() {
         list.push(
             mut out,
-            receipt(runners.decl.row(
+            runners
+                .decl
+                .receipt(runners.decl.row(
                 family("waiters"), "regress/waiters/\(w)",
                 [
                     runners.decl.wall_ns("wake_p50_ns"),
@@ -301,20 +303,104 @@ fn line_for(lines: List[List[String]], head: String, key: String) -> Result[List
     Ok(clone(out[0]))
 }
 
-/// Check a receipt and extract verified metrics for every active regress row.
-pub fn observe(
-    receipt: String,
-    traces: List[(String, String)],
-) -> Result[(Checked, List[RowSample]), String] {
+fn lines_of(text: String) -> List[List[String]] {
     let mut lines: List[List[String]] = []
     let mut at = 0u64
-    while let Some((l, next)) = string.next_line(receipt, at) {
+    while let Some((l, next)) = string.next_line(text, at) {
         at = next
         let w = words(l)
         if !list.is_empty(w) {
             list.push(mut lines, take w)
         }
     }
+    lines
+}
+
+/// One traced window: its summary line, whether it made none of its calls, and its metrics.
+type Traced {
+    text: String,
+    clean: bool,
+    metrics: List[model.wire.Metric]
+}
+
+fn traced(
+    id: String,
+    lines: List[List[String]],
+    trace: String,
+    calls: List[String],
+) -> Result[Traced, String] {
+    let Some((kind, shell)) = string.split_once(id, "/") else {
+        return Error("bad window \(id)")
+    }
+    let w = if kind == "clock" {
+        line_for(lines, "clock", string.from(shell))?
+    } else {
+        line_for(lines, "limit", "100")?
+    }
+    let p99 = num(w, 4)?
+    let counts = window(trace, string.from(kind), calls)?
+    let mut said = string.new()
+    let mut clean = true
+    let mut ms: List[model.wire.Metric] = list.new()
+    for i in 0u64 .. list.len(calls) {
+        string.push(mut said, " \(calls[i]) \(counts[i])")
+        list.push(mut ms, runners.decl.whole("\(calls[i])_calls", counts[i]))
+        if counts[i] != 0 {
+            clean = false
+        }
+    }
+    list.push(mut ms, runners.decl.whole("p99_ns", p99))
+    let verdict = if clean {
+        "pass"
+    } else {
+        "FAIL"
+    }
+    Ok(Traced(
+        text: "regress/\(id) \(verdict):\(said), p99 \(p99) ns\n",
+        clean: clean,
+        metrics: take ms,
+    ))
+}
+
+/// The calls strace reports for a traced window: the probe's markers and every counted call.
+pub const TRACED: String = "trace=write,clock_gettime,mmap,munmap,mprotect"
+
+/// How a box measures a traced row: whether it takes the Tasks image, then the timed and the
+/// traced argv.
+pub fn box_run(row: String) -> Result[(bool, List[String], List[String]), String] {
+    match row {
+        "regress/clock/empty" => Ok((false, ["clock", "100000"], ["clock", "10000"])),
+        "regress/clock/tasks" => Ok((true, ["clock", "100000"], ["clock", "10000"])),
+        "regress/limit/nested-48" => Ok((false, ["limit", "100", "48"], ["limit", "100", "48"])),
+        _ => Error("\(row) has no box runner"),
+    }
+}
+
+/// One traced row's metrics from its own timed line and trace. A window that made one of its
+/// calls is a regression, not a sample.
+pub fn verify(
+    row: String,
+    probe: String,
+    trace: String,
+) -> Result[List[model.wire.Metric], String] {
+    for (id, _, calls) in windows() {
+        if row == "regress/\(id)" {
+            let x = traced(id, lines_of(probe), trace, calls)?
+            if !x.clean {
+                return Error(string.from(string.trim(x.text)))
+            }
+            return Ok(clone(x.metrics))
+        }
+    }
+    Error("\(row) is not a traced row")
+}
+
+/// Check a receipt and extract verified metrics for every active regress row.
+pub fn observe(
+    receipt: String,
+    traces: List[(String, String)],
+) -> Result[(Checked, List[RowSample]), String] {
+    let lines = lines_of(receipt)
     let (mut text, mut samples) = sha_samples(lines)?
     let mut failed = 0u64
     let mut timed: List[(String, String)] = list.new()
@@ -338,15 +424,6 @@ pub fn observe(
         )
     }
     for (id, file, calls) in windows() {
-        let Some((kind, shell)) = string.split_once(id, "/") else {
-            return Error("bad window \(id)")
-        }
-        let w = if kind == "clock" {
-            line_for(lines, "clock", string.from(shell))?
-        } else {
-            line_for(lines, "limit", "100")?
-        }
-        let p99 = num(w, 4)?
         let mut trace: Option[String] = None
         for (name, body) in traces {
             if name == file {
@@ -356,29 +433,12 @@ pub fn observe(
         let Some(t) = trace else {
             return Error("\(file) missing")
         }
-        let counts = window(t, string.from(kind), calls)?
-        let mut calls_text = string.new()
-        let mut bad = false
-        let mut ms: List[model.wire.Metric] = list.new()
-        for i in 0u64 .. list.len(calls) {
-            string.push(mut calls_text, " \(calls[i]) \(counts[i])")
-            list.push(mut ms, runners.decl.whole("\(calls[i])_calls", counts[i]))
-            if counts[i] != 0 {
-                bad = true
-            }
-        }
-        list.push(mut ms, runners.decl.whole("p99_ns", p99))
-        if bad {
+        let x = traced(id, lines, t, calls)?
+        if !x.clean {
             failed += 1
         }
-        let verdict = if bad {
-            "FAIL"
-        } else {
-            "pass"
-        }
-        let row = "regress/\(id)"
-        string.push(mut text, "\(row) \(verdict):\(calls_text), p99 \(p99) ns\n")
-        list.push(mut samples, RowSample(row: row, metrics: take ms))
+        string.push(mut text, x.text)
+        list.push(mut samples, RowSample(row: "regress/\(id)", metrics: clone(x.metrics)))
     }
     for n in waiters() {
         let mut found: List[List[String]] = []

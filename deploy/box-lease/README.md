@@ -15,7 +15,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), a kit family (Store, AWFY, runtime, compile or systems) and the uploaded kit's manifest digest and commit. The service copies the upload into
+  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, flows, synth or regress) and the uploaded kit's manifest digest and commit. The service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused before any row runs.
@@ -48,6 +48,12 @@ handles one request per run:
 - A Wire or Place load row runs a server (CPUs 4 and 6) and its client (CPUs 12
   and 14) as two such units: once under GNU time for latency and CPU, then for one
   second under `strace -c`, which only counts socket calls.
+- A synthetic row runs the Hirsel image and its rustc twin as separate units: an
+  untimed check of each, whose decision streams must be equal, then a balanced
+  Hirsel, Rust, Rust, Hirsel set of timed batches and, for a caller or framing row, of
+  timed operations (`window`, `cpuinfo`).
+- A traced regression row runs its probe once for time and once under `strace`
+  (`probe`, `trace`, `cpuinfo`). A call the traced window must not make fails the row.
 - A request ends when its rows are measured, when the entry process ends or on the
   1,100 s `RuntimeMaxSec`.
 
@@ -109,7 +115,7 @@ that host as on a controller, with its own data directory and no
 #!/bin/sh
 set -eu
 cd "$HOME/.local/share/hirsel-perf-native"
-why=$(bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage" \
+why=$(bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc" \
   kit "$1" --commit "$2" 2>&1) || { printf '%s\n' "$why" | grep -v '^exec: '; exit 1; }
 exec tar -czf - -C "kits/$2" "$1" "$1.inputs"
 ```

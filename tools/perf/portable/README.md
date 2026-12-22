@@ -10,7 +10,7 @@ On the machine where `hirsel-perf` is installed:
 
 ```sh
 cd ~/.local/share/hirsel-perf-native
-bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage" \
+bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc" \
   bundle [--commit SHA] [--workload /ABSOLUTE/DIR]...
 ```
 

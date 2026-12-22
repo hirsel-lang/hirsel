@@ -477,6 +477,18 @@ fn kit_step(
     Ok((dir, failed))
 }
 
+/// A kit image's sha256, from the manifest the staged kit was checked against.
+fn image_digest(b: Box, kit: String, image: String) -> Result[String, String] waits {
+    let m = host.bundle.parse_manifest(text(b.state, "\(kit)/\(host.bundle.MANIFEST_NAME)")?)
+        ?=> |e| host.bundle.manifest_error_text(e)
+    for f in m.files {
+        if f.path == image {
+            return Ok(clone(f.sha256))
+        }
+    }
+    Error("the kit holds no \(image)")
+}
+
 fn verifies(report: String) -> bool {
     string.starts_with(report, "verified\n")
 }
@@ -499,14 +511,7 @@ fn run_awfy(
     let rap = text(b.state, "\(kit)/\(runners.awfy.RAP_FILE)")?
     let plan = runners.awfy.box_run(row, rap)?
     let events = row_events(row, hybrid)?
-    let m = host.bundle.parse_manifest(text(b.state, "\(kit)/\(host.bundle.MANIFEST_NAME)")?)
-        ?=> |e| host.bundle.manifest_error_text(e)
-    let mut digest = string.new()
-    for f in m.files {
-        if f.path == k.image {
-            digest = clone(f.sha256)
-        }
-    }
+    let digest = image_digest(b, kit, k.image)?
     let harness = "\(STATE_ROOT)/\(kit)/\(k.image)"
     let mut files: List[(String, String)] = [("image", "\(digest)\n")]
     match plan {
@@ -710,6 +715,109 @@ fn run_runtime(
     Ok([("report", string.from(report)), ("counts", text(b.state, "\(dir)/counts")?)])
 }
 
+/// A finished step's report without the peak RSS line GNU time appends. The bytes before it are
+/// the image's own, which need not be text.
+fn printed(b: Box, dir: String) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    std.file.read_bounded(b.state, mut out, "\(dir)/report", REPLY_BYTES_MAX)
+        ?=> |_| "cannot read \(dir)/report"
+    let mark = b"PEAK_KB "
+    let mut at = list.len(out)
+    while at >= list.len(mark) {
+        at -= 1u64
+        if at + list.len(mark) <= list.len(out)
+            && list.slice(out, at, at + list.len(mark)) == mark {
+            list.truncate(mut out, at)
+            return Ok(out)
+        }
+    }
+    Error(string.from("the run reported no peak RSS"))
+}
+
+/// One synthetic row's window: every launch of both arms, composed as the driver prints it.
+fn run_synth(
+    b: Box,
+    kit: String,
+    instance: String,
+    row: String,
+    deadline: u64,
+) -> Result[List[(String, String)], String] waits {
+    let (Some(k), Some(spec)) = (registry.kit(registry.SYNTH), suites.synth.box_case(row)) else {
+        return Error("\(row) has no box runner")
+    }
+    let mut outs: List[Bytes] = list.new()
+    for (arm, mode) in runners.synth.launches(spec) {
+        let image = if arm == "H" {
+            clone(k.image)
+        } else {
+            registry.SYNTH_PEER
+        }
+        let (
+            dir,
+            failed,
+        ) = kit_step(
+            b, "\(instance)-\(list.len(outs))", "\(STATE_ROOT)/\(kit)/\(image)",
+            UNCOUNTED,
+            [runners.synth.name(spec), clone(mode)],
+            deadline,
+        )?
+        if let Some(why) = failed {
+            return Error("\(arm) \(mode): \(why)")
+        }
+        list.push(mut outs, printed(b, dir)?)
+    }
+    let h = image_digest(b, kit, k.image)?
+    let peer = image_digest(b, kit, registry.SYNTH_PEER)?
+    let line = runners.synth.compose(spec, outs)?
+    Ok([
+        ("window", "images direct release \(h) rust \(peer)\n\(line)\n"),
+        ("cpuinfo", long_text(b.proc, "cpuinfo")?),
+    ])
+}
+
+/// One traced regression row: its timed probe, then the same probe under strace.
+fn run_regress(
+    b: Box,
+    kit: String,
+    instance: String,
+    row: String,
+    deadline: u64,
+) -> Result[List[(String, String)], String] waits {
+    let Some(k) = registry.kit(registry.REGRESS) else {
+        return Error(string.from("missing regress recipe"))
+    }
+    let (tasks, timed, traced) = suites.regress.box_run(row)?
+    let name = if tasks {
+        registry.PROBE_TASKS
+    } else {
+        clone(k.image)
+    }
+    let image = "\(STATE_ROOT)/\(kit)/\(name)"
+    let mut under: List[
+        String,
+    ] = ["-f", "-qq", "-e", suites.regress.TRACED, "-o", "trace", clone(image)]
+    for a in traced {
+        list.push(mut under, clone(a))
+    }
+    let (probe, failed) = kit_step(b, "\(instance)-timed", image, UNCOUNTED, timed, deadline)?
+    if let Some(why) = failed {
+        return Error(clone(why))
+    }
+    let (
+        trace,
+        refused,
+    ) = kit_step(b, "\(instance)-traced", "/usr/bin/strace", UNCOUNTED, under, deadline)?
+    if let Some(why) = refused {
+        return Error(clone(why))
+    }
+    let said = string.from_utf8(printed(b, probe)?) ?=> |_| string.from("the probe is not UTF-8")
+    Ok([
+        ("probe", said),
+        ("trace", long_text(b.state, "\(trace)/trace")?),
+        ("cpuinfo", long_text(b.proc, "cpuinfo")?),
+    ])
+}
+
 /// A load row's server and client run on separate physical cores.
 const SERVER_CPUS: String = "4,6"
 
@@ -874,6 +982,14 @@ fn run_row(
     }
     if string.starts_with(row, "compile/") {
         let files = run_compile(b, kit, instance, row, hybrid, deadline) ?=> |why| "\(row): \(why)"
+        return Ok(control.measure.RowFiles(row: clone(row), files: files))
+    }
+    if string.starts_with(row, "synth/") {
+        let files = run_synth(b, kit, instance, row, deadline) ?=> |why| "\(row): \(why)"
+        return Ok(control.measure.RowFiles(row: clone(row), files: files))
+    }
+    if string.starts_with(row, "regress/") {
+        let files = run_regress(b, kit, instance, row, deadline) ?=> |why| "\(row): \(why)"
         return Ok(control.measure.RowFiles(row: clone(row), files: files))
     }
     if string.starts_with(row, "systems/") {
