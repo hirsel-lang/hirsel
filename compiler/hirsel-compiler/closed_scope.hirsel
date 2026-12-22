@@ -559,15 +559,13 @@ fn move_callable(
     expression_to(m, c, ids, mut w, x, dst)
 }
 
-// Whether a block's tail names an owner that dies with the block or moves into
-// the block's destination.
+// Whether a block's tail names an owner that dies with the block.
 fn leaves_owner(
     m: source.syntax.Module,
     c: check.Checked,
     w: Writer,
     x: source.syntax.ExprId,
     mark: u64,
-    output: u32,
 ) -> bool {
     let i: u64 = int.widen(x.index)
     if !w.normal || c.kind[i] != check.LOCAL || !types.owns(m, c.tys, c.field_ty, c.types[i], 0) {
@@ -575,9 +573,6 @@ fn leaves_owner(
     }
     let Some(flag) = row_for(w.move_flags, c.target[i]) else {
         return false
-    }
-    if output != check.NONE {
-        return true
     }
     for at in mark .. list.len(w.owned_text) {
         if let Some(guard) = row_for(w.move_guards, w.owned_text[at]) {
@@ -598,20 +593,24 @@ fn take_local(
     output: u32,
 ) -> Result[u32, Issue] {
     let t = c.types[int.widen(x.index)]
-    clear_move_flag(mut w, c.target[int.widen(x.index)])
+    let key = c.target[int.widen(x.index)]
+    if option.is_some(row_for(w.move_flags, key)) {
+        bind_row(mut w.taken, x.index, key)
+    }
+    clear_move_flag(mut w, key)
     if !w.normal
         || !types.owns(m, c.tys, c.field_ty, t, 0)
         || option.is_some(stream_role(c, t))
         || scoped_record(m, c, t)
         || option.is_some(resource_layout(c, ids, t)) {
-        return expression(m, c, ids, mut w, x)
+        return local_value(m, c, ids, mut w, x, output)
     }
     // Materialize the move before leaving the source scope. A
     // conditional drop still ends all loans of its old slot.
     let Some(layout) = declared(c, ids, t) else {
         return Error(Layout(t))
     }
-    let value = expression(m, c, ids, mut w, x)?
+    let value = local_value(m, c, ids, mut w, x, check.NONE)?
     if output == check.NONE {
         return Ok(snapshot(mut w, layout, value))
     }
@@ -620,4 +619,418 @@ fn take_local(
         transfer(mut w, output, src)
     }
     Ok(address_of(mut w, output, layout.row))
+}
+
+fn moves_local(ids: Indices, w: Writer, key: u32, site: u32) -> bool {
+    w.normal
+        && ir.map_contains(ids.moves, site)
+        && !ir.map_contains(ids.lent_locals, key)
+        && option.is_some(row_for(w.move_flags, key))
+}
+
+// The locals an expression in a moving position gives away. `want` is the
+// type of the destination; a holder that only copies its payload out stays.
+fn moved_leaves(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    want: u32,
+    mut leaves: List[u32],
+) {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    if c.kind[i] == check.LOCAL {
+        let held = held_payload(c, t)
+        if types.owns(m, c.tys, c.field_ty, t, 0)
+            && !owned_callable(c, t)
+            && (held == types.NO_TYPE || held != want) {
+            ir.push(mut leaves, x.index)
+        }
+        return
+    }
+    match source.syntax.expr(m, x) {
+        Ascribe(value: v, ..) => moved_leaves(m, c, v, want, mut leaves),
+        Moved(operand: v, mode: mode, ..) if mode == source.syntax.TAKE => {
+            moved_leaves(m, c, v, want, mut leaves)
+        },
+        Block(tail: Some(y), ..) => moved_leaves(m, c, y, want, mut leaves),
+        Bound(body: b, ..)
+            | StepBound(body: b, ..)
+            | RegionBlock(body: b, ..) => moved_leaves(m, c, b, want, mut leaves),
+        If(yes: y, no: n, ..) => {
+            moved_leaves(m, c, y, want, mut leaves)
+            if let Some(other) = n {
+                moved_leaves(m, c, other, want, mut leaves)
+            }
+        },
+        Match(arms: arms, ..) => {
+            for k in check.low(arms) .. check.high(arms) {
+                moved_leaves(m, c, m.arms[k].body, want, mut leaves)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn mark_moved(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    x: source.syntax.ExprId,
+    want: u32,
+) {
+    let mut leaves: List[u32] = ir.empty_list()
+    moved_leaves(m, c, x, want, mut leaves)
+    // One arm that lends makes the whole expression a view.
+    for leaf in leaves {
+        if ir.map_contains(ids.lent_locals, c.target[int.widen(leaf)]) {
+            return
+        }
+    }
+    for leaf in leaves {
+        ir.map_insert(mut ids.moves, leaf, true)
+        ir.map_insert(mut ids.moved_locals, c.target[int.widen(leaf)], true)
+    }
+}
+
+// An operation that takes a bare local ends its ownership itself. A local
+// reached through a branch or a block moves where it is read.
+fn mark_operand(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    x: source.syntax.ExprId,
+) {
+    if c.kind[int.widen(x.index)] != check.LOCAL {
+        mark_moved(m, c, mut ids, x, c.types[int.widen(x.index)])
+    }
+}
+
+fn takes_operand(c: check.Checked, j: u64, k: u64) -> bool {
+    let kind = c.kind[j]
+    if kind == check.FUNCTION {
+        let modes = view c.signatures[int.widen(c.target[j])].modes
+        return k < list.len(modes) && modes[k] == source.syntax.TAKE
+    }
+    if kind == check.CALL_VALUE {
+        let modes = types.callable_modes(c.tys, c.target[j])
+        return k < list.len(modes) && modes[k] == source.syntax.TAKE
+    }
+    kind == check.MAP_INSERT && (k == 1 || k == 2)
+        || (kind == check.LIST_PUSH || kind == check.REPLACE) && k == 1
+        || (kind == check.LIST_INSERT || kind == check.LIST_SET) && k == 2
+        || (
+            kind == check.UNWRAP
+                || kind == check.FROM_UTF8
+                || kind == check.INTO_BYTES
+                || kind == check.OF_BYTES
+                || kind == check.FREEZE_BYTES
+                || kind == check.DROP
+                || kind == check.BOX_NEW
+                || kind == check.BOX_UNBOX
+        )
+            && k == 0
+        || kind == check.HANDLE_TAKE && k == int.widen(c.target[j])
+}
+
+fn mark_lent(m: source.syntax.Module, c: check.Checked, mut ids: Indices, p: source.syntax.PatId) {
+    let at: u64 = int.widen(p.index)
+    let fields = match source.syntax.pattern_of(m, p) {
+        Bind(name: name, mutable: mutable) => {
+            if c.pat_kind[at] == patterns.P_BIND {
+                let offset = if mutable {
+                    2u32
+                } else {
+                    1u32
+                }
+                if name < offset || !check.spelled(m, name - offset, "take") {
+                    ir.map_insert(mut ids.lent_locals, c.pat_target[at], true)
+                }
+            }
+            return
+        },
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        Alt(items: fs) => fs,
+        _ => return,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        mark_lent(m, c, mut ids, m.pat_fields[k].pattern)
+    }
+}
+
+// Mark the locals one checked expression moves into its fields, bindings or
+// result. Operands of an expression precede it, so the bindings of a match
+// are classified before anything that receives its value.
+fn mark_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u64, result: u32) {
+    let kind = c.kind[j]
+    let t = c.types[j]
+    let built = kind == check.RECORD || kind == check.VARIANT || kind == check.CORE_RECORD
+    match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) {
+        Call(args: args, ..) if built => mark_fields(m, c, mut ids, j, args),
+        Tuple(items: args, ..) => mark_fields(m, c, mut ids, j, args),
+        Update(fields: fields, ..) => {
+            let parts = layout_fields(m, c, t, 0)
+            for k in check.low(fields) .. check.high(fields) {
+                let index: u64 = int.widen(c.arg_field[k])
+                if index < list.len(parts) {
+                    mark_moved(m, c, mut ids, m.args[k].value, parts[index])
+                }
+            }
+        },
+        Call(args: args, ..) => {
+            for k in check.low(args) .. check.high(args) {
+                let arg = m.args[k]
+                if kind == check.REPLACE && k == check.low(args) + 1 {
+                    mark_moved(m, c, mut ids, arg.value, t)
+                } else if kind == check.UNWRAP_OR {
+                    mark_moved(m, c, mut ids, arg.value, c.types[int.widen(arg.value.index)])
+                } else if arg.mode == source.syntax.TAKE
+                    || arg.mode == source.syntax.PLAIN && takes_operand(c, j, k - check.low(args)) {
+                    mark_operand(m, c, mut ids, arg.value)
+                }
+            }
+        },
+        Elements(items: items, ..) => {
+            for k in check.low(items) .. check.high(items) {
+                mark_operand(m, c, mut ids, m.args[k].value)
+            }
+        },
+        Return(value: Some(v), ..) => mark_moved(m, c, mut ids, v, result),
+        Try(value: v, ..) | TryMap(value: v, ..) => {
+            mark_moved(m, c, mut ids, v, c.types[int.widen(v.index)])
+        },
+        Break(value: Some(v), ..) => {
+            mark_moved(m, c, mut ids, v, c.types[int.widen(v.index)])
+        },
+        Closure(body: b, ..) => mark_moved(m, c, mut ids, b, c.types[int.widen(b.index)]),
+        Block(stmts: stmts, ..) => {
+            for s in check.low(stmts) .. check.high(stmts) {
+                match m.stmts[s] {
+                    Let(value: v, ty: written, ..) => {
+                        let lends = match written {
+                            Some(ty) => check.direct_view(m, ty),
+                            None => false,
+                        }
+                        if lends {
+                            continue
+                        }
+                        let key = c.binds[s]
+                        if key == check.NONE {
+                            mark_moved(m, c, mut ids, v, c.types[int.widen(v.index)])
+                        } else {
+                            mark_moved(m, c, mut ids, v, c.local_ty[int.widen(key)])
+                        }
+                    },
+                    Assign(op: op, target: x, value: v, ..) => {
+                        let at: u64 = int.widen(x.index)
+                        if op == source.syntax.SET && c.kind[at] != check.VIEW_FIELD {
+                            mark_moved(m, c, mut ids, v, c.types[at])
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        Match(subject: v, arms: arms, token: token) => {
+            let at: u64 = int.widen(v.index)
+            let whole = c.kind[at] == check.LOCAL
+                && (check.spelled(m, token, "let") || check.spelled(m, token, "|"))
+            let place = match source.syntax.expr(m, v) {
+                Moved(mode: mode, ..) => mode == source.syntax.VIEW,
+                _ => {
+                    c.kind[at] == check.LOCAL
+                        || c.kind[at] == check.FIELD
+                        || c.kind[at] == check.VIEW_FIELD
+                },
+            }
+            let held = held_payload(c, c.types[at])
+            for a in check.low(arms) .. check.high(arms) {
+                let p = m.arms[a].pattern
+                let through = held != types.NO_TYPE && held == c.pat_ty[int.widen(p.index)]
+                if place && !whole || through {
+                    mark_lent(m, c, mut ids, p)
+                }
+            }
+        },
+        _ => {},
+    }
+}
+
+fn mark_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    j: u64,
+    args: source.syntax.Range,
+) {
+    let t = c.types[j]
+    if !types.owns(m, c.tys, c.field_ty, t, 0) {
+        return
+    }
+    let arm = if c.kind[j] == check.VARIANT {
+        c.target[j]
+    } else {
+        0u32
+    }
+    let fields = layout_fields(m, c, t, arm)
+    for k in check.low(args) .. check.high(args) {
+        let index = if c.arg_field[k] == check.NONE {
+            k - check.low(args)
+        } else {
+            int.widen(c.arg_field[k])
+        }
+        let mode = m.args[k].mode
+        if index < list.len(fields) && (mode == source.syntax.TAKE || mode == source.syntax.PLAIN) {
+            mark_moved(m, c, mut ids, m.args[k].value, fields[index])
+        }
+    }
+}
+
+// A pattern that takes the payload of a local ends the local's ownership,
+// even when the subject is read through a fresh address of its slot.
+fn share_guard(c: check.Checked, mut w: Writer, subject: source.syntax.ExprId, ptr: u32) {
+    let at: u64 = int.widen(subject.index)
+    if w.normal && c.kind[at] == check.LOCAL && option.is_none(row_for(w.move_guards, ptr)) {
+        let flag = match row_for(w.move_flags, c.target[at]) {
+            Some(f) => ir.dup(f),
+            None => return,
+        }
+        bind_row(mut w.move_guards, ptr, flag)
+    }
+}
+
+// Whether `p` binds a local that becomes the owner: one spelled `take`, or one a later
+// `take` moves out of.
+fn pattern_takes_owner(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    p: source.syntax.PatId,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    if c.pat_kind[at] == patterns.P_BIND {
+        let Bind(name: name, mutable: mutable) = source.syntax.pattern_of(m, p) else {
+            return false
+        }
+        let offset = if mutable {
+            2u32
+        } else {
+            1u32
+        }
+        return name >= offset && check.spelled(m, name - offset, "take")
+            || ir.map_contains(ids.moved_locals, c.pat_target[at])
+                && !ir.map_contains(ids.lent_locals, c.pat_target[at])
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        Alt(items: fs) => fs,
+        _ => return false,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        if pattern_takes_owner(m, c, ids, m.pat_fields[k].pattern) {
+            return true
+        }
+    }
+    false
+}
+
+// A pattern that takes one of several payload fields ends the whole value:
+// each field gets its own owner and an unbound one drops. A single payload
+// shares the guard of the value instead.
+fn splits_owner(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    p: source.syntax.PatId,
+) -> bool {
+    let at: u64 = int.widen(p.index)
+    let arm = if c.pat_kind[at] == patterns.P_TAG {
+        c.pat_target[at]
+    } else if c.pat_kind[at] == patterns.P_RECORD {
+        0u32
+    } else {
+        return false
+    }
+    let t = c.pat_ty[at]
+    list.len(types.payload(m, c.tys, c.field_ty, t, arm)) != 1
+        && !scoped_record(m, c, t)
+        && option.is_none(resource_layout(c, ids, t))
+        && pattern_takes_owner(m, c, ids, p)
+}
+
+// Whether a later field can leave the scope while an earlier one holds an
+// owner, so the unfinished value must not sit in the caller's result.
+fn may_leave(m: source.syntax.Module, c: check.Checked, args: source.syntax.Range) -> bool {
+    if args.len < 2 {
+        return false
+    }
+    let last = m.args[check.high(args) - 1].value.index
+    let mut from = check.NONE
+    for k in check.low(args) .. check.high(args) - 1 {
+        let x = m.args[k].value.index
+        if types.owns(m, c.tys, c.field_ty, c.types[int.widen(x)], 0) {
+            from = x
+            break
+        }
+    }
+    if from == check.NONE || from >= last {
+        return false
+    }
+    for j in from + 1 .. last + 1 {
+        match source.syntax.expr(m, source.syntax.ExprId(index: j)) {
+            Return(..) | Try(..) | TryMap(..) | Break(..) | Continue(..) => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+// Own an unfinished value through its own register. Cleanup is written after
+// the body, when the value's register can already carry a later move guard.
+fn hold(mut w: Writer, value: u32, row: u32) {
+    let at = declared_place(mut w, 1, value, row)
+    let owner = address_of(mut w, at, row)
+    bind_row(mut w.owned_rows, owner, row)
+    ir.push(mut w.owned_text, owner)
+}
+
+fn pattern_has_bindings(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    let at: u64 = int.widen(p.index)
+    if c.pat_kind[at] == patterns.P_BIND {
+        return true
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        Alt(items: fs) => fs,
+        _ => return false,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        if pattern_has_bindings(m, c, m.pat_fields[k].pattern) {
+            return true
+        }
+    }
+    false
+}
+
+fn has_nested_tag(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    let fields = match source.syntax.pattern_of(m, p) {
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        _ => return false,
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        let part = m.pat_fields[k].pattern
+        let at: u64 = int.widen(part.index)
+        if c.pat_kind[at] == patterns.P_TAG
+            || c.pat_kind[at] == patterns.P_ALT
+            || c.pat_kind[at] == patterns.P_VALUE
+            || c.pat_kind[at] == patterns.P_RANGE
+            || has_nested_tag(m, c, part) {
+            return true
+        }
+    }
+    false
 }

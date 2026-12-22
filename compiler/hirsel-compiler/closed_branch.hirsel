@@ -172,6 +172,13 @@ fn bind_parts(
     }
     if kind == patterns.P_BIND {
         let local = c.pat_target[index]
+        if w.normal
+            && option.is_none(row_for(w.move_flags, local))
+            && pattern_takes_owner(m, c, ids, p) {
+            if let Some(flag) = row_for(w.move_guards, value) {
+                bind_row(mut w.move_flags, local, flag)
+            }
+        }
         if c.local_mut[int.widen(local)] {
             let Bind(name: n, ..) = source.syntax.pattern_of(m, p) else {
                 return Error(Expression(site))
@@ -195,7 +202,17 @@ fn bind_parts(
         bind(mut w, local, value)
         return Ok(())
     }
-    pattern_fields(m, c, ids, mut w, p, value, site, false, false)
+    let split_owner = w.normal
+        && splits_owner(m, c, ids, p)
+        && match row_for(w.move_guards, value) {
+            Some(flag) => {
+                let clear = literal(mut w, types.BOOL, 0)?
+                write(mut w, flag, clear)
+                true
+            },
+            None => false,
+        }
+    pattern_fields(m, c, ids, mut w, p, value, site, false, split_owner)
 }
 
 fn lent_payload(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
@@ -238,7 +255,10 @@ fn pattern_fields(
     for k in check.low(fields) .. check.high(fields) {
         let part = m.pat_fields[k].pattern
         let at: u64 = int.widen(part.index)
-        if c.pat_kind[at] == patterns.P_WILD {
+        if c.pat_kind[at] == patterns.P_WILD
+            || split_owner
+                && c.pat_kind[at] == patterns.P_ALT
+                && !pattern_has_bindings(m, c, part) {
             let ty = c.pat_ty[at]
             if w.normal
                 && split_owner
@@ -355,23 +375,9 @@ fn pattern_fields(
         }
         if selecting {
             pattern_fields(m, c, ids, mut w, part, held, site, true, false)?
-        } else if split_owner && c.pat_kind[at] == patterns.P_RECORD {
+        } else if split_owner
+            && (c.pat_kind[at] == patterns.P_RECORD || c.pat_kind[at] == patterns.P_TAG) {
             pattern_fields(m, c, ids, mut w, part, held, site, false, true)?
-        } else if w.normal
-            && c.pat_kind[at] == patterns.P_RECORD
-            && !empty_type(ty)
-            && types.owns(m, c.tys, c.field_ty, ty, 0)
-            && !scoped_record(m, c, ty)
-            && !owned_callable(c, ty)
-            && option.is_none(resource_layout(c, ids, ty))
-            && pattern_takes_owner(m, c, ids, part) {
-            if let Some(flag) = row_for(w.move_guards, v) {
-                let clear = literal(mut w, types.BOOL, 0)?
-                write(mut w, flag, clear)
-                pattern_fields(m, c, ids, mut w, part, held, site, false, true)?
-            } else {
-                bind_parts(m, c, ids, mut w, part, held, site)?
-            }
         } else {
             bind_parts(m, c, ids, mut w, part, held, site)?
         }
@@ -577,80 +583,6 @@ fn payload_join(
     true
 }
 
-fn pattern_has_bindings(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
-    let at: u64 = int.widen(p.index)
-    if c.pat_kind[at] == patterns.P_BIND {
-        return true
-    }
-    let fields = match source.syntax.pattern_of(m, p) {
-        Ctor(fields: fs, ..) => fs,
-        TuplePattern(items: fs, ..) => fs,
-        Alt(items: fs) => fs,
-        _ => return false,
-    }
-    for k in check.low(fields) .. check.high(fields) {
-        if pattern_has_bindings(m, c, m.pat_fields[k].pattern) {
-            return true
-        }
-    }
-    false
-}
-
-// Whether `p` binds a local that becomes the owner: one spelled `take`, or one a later
-// `take` moves out of.
-fn pattern_takes_owner(
-    m: source.syntax.Module,
-    c: check.Checked,
-    ids: Indices,
-    p: source.syntax.PatId,
-) -> bool {
-    let at: u64 = int.widen(p.index)
-    if c.pat_kind[at] == patterns.P_BIND {
-        let Bind(name: name, mutable: mutable) = source.syntax.pattern_of(m, p) else {
-            return false
-        }
-        let offset = if mutable {
-            2u32
-        } else {
-            1u32
-        }
-        return name >= offset && check.spelled(m, name - offset, "take")
-            || ir.map_contains(ids.moved_locals, c.pat_target[at])
-    }
-    let fields = match source.syntax.pattern_of(m, p) {
-        Ctor(fields: fs, ..) => fs,
-        TuplePattern(items: fs, ..) => fs,
-        Alt(items: fs) => fs,
-        _ => return false,
-    }
-    for k in check.low(fields) .. check.high(fields) {
-        if pattern_takes_owner(m, c, ids, m.pat_fields[k].pattern) {
-            return true
-        }
-    }
-    false
-}
-
-fn has_nested_tag(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
-    let fields = match source.syntax.pattern_of(m, p) {
-        Ctor(fields: fs, ..) => fs,
-        TuplePattern(items: fs, ..) => fs,
-        _ => return false,
-    }
-    for k in check.low(fields) .. check.high(fields) {
-        let part = m.pat_fields[k].pattern
-        let at: u64 = int.widen(part.index)
-        if c.pat_kind[at] == patterns.P_TAG
-            || c.pat_kind[at] == patterns.P_ALT
-            || c.pat_kind[at] == patterns.P_VALUE
-            || c.pat_kind[at] == patterns.P_RANGE
-            || has_nested_tag(m, c, part) {
-            return true
-        }
-    }
-    false
-}
-
 fn test_pattern(
     m: source.syntax.Module,
     c: check.Checked,
@@ -808,11 +740,12 @@ fn match_value(
             } else {
                 expression(m, c, ids, mut w, subject)?
             }
+            share_guard(c, mut w, subject, ptr)
             let split_product = w.normal
                 && !through
-                && owned_temporary(m, c, ids, subject)
+                && owned_temporary(m, c, ids, w, subject)
                 && !single_owned_owner(m, c, t)
-            if w.normal && !through && single_owned_temporary(m, c, ids, subject) {
+            if w.normal && !through && single_owned_temporary(m, c, ids, w, subject) {
                 let Some(layout) = declared(c, ids, t) else {
                     return Error(Layout(t))
                 }
@@ -841,7 +774,12 @@ fn match_value(
     } else {
         expression(m, c, ids, mut w, subject)?
     }
-    if w.normal && !through && single_owned_temporary(m, c, ids, subject) {
+    share_guard(c, mut w, subject, ptr)
+    if w.normal
+        && !through
+        && (
+            single_owned_temporary(m, c, ids, w, subject) || owned_temporary(m, c, ids, w, subject)
+        ) {
         let home = declared_place(mut w, 1, ptr, layout.row)
         track_place_owner(mut w, check.NONE, ptr, home, layout.row)?
     }
@@ -1980,8 +1918,20 @@ fn unwrap_or_call(
     let Some(src_layout) = declared(c, ids, src_ty) else {
         return Error(Layout(src_ty))
     }
-    let ptr = operand(m, c, ids, mut w, first)?
+    let ptr = expression(m, c, ids, mut w, first)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let mark = list.len(w.owned_text)
+    let owned = w.normal && types.owns(m, c.tys, c.field_ty, out_ty, 0)
+    if owned {
+        hold(mut w, ptr, src_layout.row)
+    }
     let fallback = expression(m, c, ids, mut w, second)?
+    ir.truncate(mut w.owned_text, mark)
+    if w.terminated {
+        return Ok(check.NONE)
+    }
     step(mut w)
     let mut j = join(c, ids, mut w, x, output)?
     let ok_b = block(mut w)
@@ -1999,6 +1949,13 @@ fn unwrap_or_call(
         } else {
             read(mut w, field, out_ty)?
         }
+    }
+    if owned {
+        let Some(row) = declared(c, ids, out_ty) else {
+            return Error(Layout(out_ty))
+        }
+        bind_row(mut w.owned_rows, fallback, row.row)
+        drop_temporary(mut w, fallback)
     }
     leg(mut w, mut j, ok_val)?
     start(mut w, else_b, 0)

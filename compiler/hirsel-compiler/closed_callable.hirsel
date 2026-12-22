@@ -84,6 +84,10 @@ type Indices {
     limit_functions: Map[u32, bool],
     // The locals some `take` moves out of.
     moved_locals: Map[u32, bool],
+    // Pattern bindings that name part of a place another owner still holds.
+    lent_locals: Map[u32, bool],
+    // Uses of a local that give its value to another owner.
+    moves: Map[u32, bool],
     byte_uses: Map[u32, ByteUses],
     rows: List[RowOrigin],
     functions: List[u32],
@@ -357,9 +361,11 @@ fn check_holder_reads(
         return Ok(())
     }
     // A normal body clones or lends a shared payload in place.
+    // Comparing bytes reads either side through its holder.
     if normal
         && (
             kind == check.CLONE
+                || kind == check.COMPARE_BYTES
                 || kind == check.HANDLE_CALL && check.payload_clone(m, ir.narrow(site))
         ) {
         return Ok(())
@@ -371,12 +377,18 @@ fn check_holder_reads(
                 || kind == check.LIST_CAPACITY
                 || kind == check.LIST_GET
                 || kind == check.LIST_SLICE
-                || kind == check.COMPARE_BYTES
         ) {
         let t0 = c.types[int.widen(check.arg(m, args, 0).value.index)]
         if held_list(c, t0)
             || kind != check.LIST_CAPACITY
                 && (held_map(c, t0) || held_payload(c, t0) == types.STRING) {
+            return Ok(())
+        }
+    }
+    if normal && kind == check.LIST_APPEND {
+        // An append copies plain items out of the held list or text.
+        let from = held_payload(c, c.types[int.widen(check.arg(m, args, 1).value.index)])
+        if from != types.NO_TYPE && types.plain(m, c.tys, c.field_ty, list_item(c, from)) {
             return Ok(())
         }
     }
@@ -461,6 +473,16 @@ fn check_holder_reads(
     Ok(())
 }
 
+// The member and expression whose layout is being measured.
+type Measured {
+    member: u32,
+    expression: u32,
+}
+
+fn unmeasured() -> Measured {
+    Measured(member: check.NONE, expression: check.NONE)
+}
+
 fn indices(
     m: source.syntax.Module,
     c: check.Checked,
@@ -468,6 +490,7 @@ fn indices(
     paths: List[String],
     emission: Emission,
     seeds: List[u32],
+    mut at: Measured,
 ) -> Result[Indices, Issue] {
     let compact = emission == CompactImage
     let hook = emission == HookImage
@@ -520,6 +543,8 @@ fn indices(
         work_codes: map.new(),
         limit_functions: map.new(),
         moved_locals: map.new(),
+        lent_locals: map.new(),
+        moves: map.new(),
         byte_uses: map.new(),
         rows: [Reserved, Reserved],
         functions: ir.empty_list(),
@@ -539,7 +564,7 @@ fn indices(
         finalizers: map.new(),
         hooks: map.new(),
     )
-    index_graph(m, c, graph, paths, seeds, mut ids)?
+    index_graph(m, c, graph, paths, seeds, mut ids, mut at)?
     Ok(take ids)
 }
 
@@ -550,6 +575,7 @@ fn index_graph(
     paths: List[String],
     seeds: List[u32],
     mut ids: Indices,
+    mut at: Measured,
 ) -> Result[(), Issue] {
     let n = ids.direct
     ir.fill(mut ids.functions, list.len(m.functions), check.NONE)
@@ -700,6 +726,7 @@ fn index_graph(
     }
     for k in 0u64 .. list.len(graph.members) {
         let i: u64 = int.widen(graph.members[k])
+        at = Measured(member: graph.members[k], expression: check.NONE)
         if let Some(template) = row_for(templates, m.functions[i].name) {
             let params = m.functions[int.widen(template)].generics
             bind_row(mut ids.templates, ids.functions[i], template)
@@ -725,9 +752,17 @@ fn index_graph(
         include_type(m, c, mut ids, c.signatures[i].result)?
         let end: u64 = int.widen(m.functions[i].body.index)
         for j in graph.starts[k] .. end + 1 {
+            at.expression = ir.narrow(j)
             index_expression(m, c, mut ids, j, ids.functions[i])?
+            if ids.normal {
+                mark_moves(m, c, mut ids, j, sig.result)
+            }
+        }
+        if ids.normal {
+            mark_moved(m, c, mut ids, m.functions[i].body, sig.result)
         }
     }
+    at = unmeasured()
     for k in 0u64 .. list.len(graph.finalizers) {
         let (record, _, start) = graph.finalizers[k]
         let Some(cleanup) = m.records[int.widen(record)].finalizer else {
@@ -743,6 +778,9 @@ fn index_graph(
         }
         for j in start .. int.widen::[u32, u64](cleanup.body.index) + 1 {
             index_expression(m, c, mut ids, j, number)?
+            if ids.normal {
+                mark_moves(m, c, mut ids, j, types.UNIT)
+            }
         }
     }
     if ids.normal {
@@ -929,19 +967,21 @@ fn index_expression(
         },
         Block(stmts: stmts, ..) => {
             for s in check.low(stmts) .. check.high(stmts) {
-                if let source.syntax.Let(ty: Some(_), value: v, ..) = m.stmts[s] {
+                if let source.syntax.Let(ty: Some(written), value: v, ..) = m.stmts[s] {
                     let key = c.binds[s]
                     if key == check.NONE || !held_place(c, v) {
                         continue
                     }
-                    // A normal typed let reads the held payload out of its holder.
+                    // A normal typed let reads the held payload out of its holder,
+                    // or lends it to a view.
                     let t = c.local_ty[int.widen(key)]
                     if c.types[int.widen(v.index)] == t {
                         continue
                     }
                     if !ids.normal
                         || held_payload(c, c.types[int.widen(v.index)]) != t
-                        || !types.plain(m, c.tys, c.field_ty, t) {
+                        || !check.mentions_view(m, written)
+                            && !types.plain(m, c.tys, c.field_ty, t) {
                         return Error(Expression(v.index))
                     }
                     if !empty_type(t) && option.is_none(declared(c, ids, t)) {

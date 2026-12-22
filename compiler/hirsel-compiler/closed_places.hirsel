@@ -678,13 +678,15 @@ fn args_fresh_owners(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
+    w: Writer,
     args: source.syntax.Range,
     is_task: bool,
 ) -> bool {
     for k in check.low(args) .. check.high(args) {
         let arg = m.args[k].value
         let at = c.types[int.widen(arg.index)]
-        if types.owns(m, c.tys, c.field_ty, at, 0) && !fresh_owner_expr(m, c, ids, arg, is_task) {
+        if types.owns(m, c.tys, c.field_ty, at, 0)
+            && !fresh_owner_expr(m, c, ids, w, arg, is_task) {
             return false
         }
     }
@@ -695,11 +697,15 @@ fn fresh_owner_expr(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
+    w: Writer,
     x: source.syntax.ExprId,
     is_task: bool,
 ) -> bool {
     let i: u64 = int.widen(x.index)
     let kind = c.kind[i]
+    if kind == check.LOCAL {
+        return option.is_some(row_for(w.taken, x.index))
+    }
     if kind == check.CLONE
         || kind == check.LIST_NEW
         || kind == check.STATIC_TEXT
@@ -732,7 +738,7 @@ fn fresh_owner_expr(
     }
     if kind == check.VARIANT || kind == check.RECORD || kind == check.CORE_RECORD {
         return match source.syntax.expr(m, x) {
-            Call(args: args, ..) => args_fresh_owners(m, c, ids, args, is_task),
+            Call(args: args, ..) => args_fresh_owners(m, c, ids, w, args, is_task),
             _ => true,
         }
     }
@@ -744,19 +750,19 @@ fn fresh_owner_expr(
     }
     match source.syntax.expr(m, x) {
         Moved(mode: mode, ..) => mode == source.syntax.TAKE,
-        Tuple(items: args, ..) => args_fresh_owners(m, c, ids, args, is_task),
+        Tuple(items: args, ..) => args_fresh_owners(m, c, ids, w, args, is_task),
         Elements(..) | Repeat(..) | Format(..) => true,
-        Ascribe(value: v, ..) => fresh_owner_expr(m, c, ids, v, is_task),
+        Ascribe(value: v, ..) => fresh_owner_expr(m, c, ids, w, v, is_task),
         Bound(body: b, ..)
             | StepBound(body: b, ..)
-            | RegionBlock(body: b, ..) => fresh_owner_expr(m, c, ids, b, is_task),
-        Block(tail: Some(y), ..) => fresh_owner_expr(m, c, ids, y, is_task),
+            | RegionBlock(body: b, ..) => fresh_owner_expr(m, c, ids, w, b, is_task),
+        Block(tail: Some(y), ..) => fresh_owner_expr(m, c, ids, w, y, is_task),
         If(yes: y, no: Some(n), ..) => {
             let y_div = c.types[int.widen(y.index)] == types.NEVER
             let n_div = c.types[int.widen(n.index)] == types.NEVER
             (!y_div || !n_div)
-                && (y_div || fresh_owner_expr(m, c, ids, y, is_task))
-                && (n_div || fresh_owner_expr(m, c, ids, n, is_task))
+                && (y_div || fresh_owner_expr(m, c, ids, w, y, is_task))
+                && (n_div || fresh_owner_expr(m, c, ids, w, n, is_task))
         },
         Match(arms: arms, ..) => {
             let mut live = false
@@ -766,7 +772,7 @@ fn fresh_owner_expr(
                     continue
                 }
                 live = true
-                if !fresh_owner_expr(m, c, ids, body, is_task) {
+                if !fresh_owner_expr(m, c, ids, w, body, is_task) {
                     return false
                 }
             }
@@ -816,16 +822,18 @@ fn single_owned_temporary(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
+    w: Writer,
     x: source.syntax.ExprId,
 ) -> bool {
     let t = c.types[int.widen(x.index)]
-    single_owned_owner(m, c, t) && fresh_owner_expr(m, c, ids, x, true)
+    single_owned_owner(m, c, t) && fresh_owner_expr(m, c, ids, w, x, true)
 }
 
 fn owned_temporary(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
+    w: Writer,
     x: source.syntax.ExprId,
 ) -> bool {
     let t = c.types[int.widen(x.index)]
@@ -835,7 +843,7 @@ fn owned_temporary(
         || option.is_some(resource_layout(c, ids, t)) {
         return false
     }
-    fresh_owner_expr(m, c, ids, x, true)
+    fresh_owner_expr(m, c, ids, w, x, true)
 }
 
 fn statement(
@@ -862,18 +870,23 @@ fn statement(
                 return Ok(())
             }
             let t = c.local_ty[int.widen(key)]
-            // A typed let of a holder's payload copies it out of the holder.
+            let lent = match written {
+                Some(ty) => check.mentions_view(m, ty),
+                None => false,
+            }
+            // A typed let of a holder's payload copies it out of the holder,
+            // or lends it to a view while the holder lives.
             let payload_read = w.normal
                 && t != c.types[int.widen(x.index)]
                 && t == held_payload(c, c.types[int.widen(x.index)])
-                && types.plain(m, c.tys, c.field_ty, t)
+                && (types.plain(m, c.tys, c.field_ty, t) || lent && !task_temporary(m, c, ids, x))
             let v = if owned_callable(c, t) && c.kind[int.widen(x.index)] == check.LOCAL {
                 move_callable(m, c, ids, mut w, x, check.NONE)?
             } else if payload_read {
                 let value = holder_payload(m, c, ids, mut w, x)?
                 match declared(c, ids, t) {
-                    Some(layout) => snapshot(mut w, layout, value),
-                    None => value,
+                    Some(layout) if !lent => snapshot(mut w, layout, value),
+                    _ => value,
                 }
             } else {
                 expression(m, c, ids, mut w, x)?
@@ -885,7 +898,7 @@ fn statement(
             // use the same guarded drop on normal and unwind paths.
             let kind = c.kind[int.widen(x.index)]
             let task = w.normal && task_owner(m, c, t)
-            let owns_task = task && fresh_owner_expr(m, c, ids, x, true)
+            let owns_task = task && fresh_owner_expr(m, c, ids, w, x, true)
             if task && !owns_task && mutable {
                 return Error(Expression(x.index))
             }
@@ -898,12 +911,12 @@ fn statement(
                 && !payload_read
                 && !task
                 && !sequence
-                && owned_temporary(m, c, ids, x)
+                && owned_temporary(m, c, ids, w, x)
             if w.normal
                 && (
                     owns_task
                         || option.is_some(row_for(ids.strings, x.index))
-                        || sequence && fresh_owner_expr(m, c, ids, x, false)
+                        || sequence && fresh_owner_expr(m, c, ids, w, x, false)
                         || owned_value
                 ) {
                 let Some(layout) = declared(c, ids, t) else {
@@ -1132,7 +1145,11 @@ fn statement(
                         && (
                             real
                                 || set
-                                    && (ty == types.CHAR || option.is_some(code_field(c, ids, ty)))
+                                    && (
+                                        ty == types.CHAR
+                                            || field_carrier(ids, ty) != ty
+                                            || option.is_some(code_field(c, ids, ty))
+                                    )
                         )
                 ) {
                 return Error(Expression(x.index))
