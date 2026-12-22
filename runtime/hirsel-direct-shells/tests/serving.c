@@ -98,8 +98,7 @@ static const unsigned char fields[] = {
     1, 0, 0, 0,  0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 1,  1, 0, 0, 0, 0, 0, 0, 0,
     77, 0, 0, 0, 0, 0, 0, 0,  2, 0, 0, 0, 0, 0xfe,   // witness, envelope
     7, 0, 0, 0, 0, 0, 0, 0,  0, 0, 0, 0,  0, 0,      // generation, supervision, seated, places
-    0, 0, 0, 0,  0, 0, 0, 0,  8, 0, 0, 0,            // classes, retention, window
-    0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,            // bindings, slots, child
+    0, 0, 0, 0,  8, 0, 0, 0,                         // retention, window
 };
 
 static uint8_t serve(Word ctx, Word cfg, Word ignored) {
