@@ -32,14 +32,13 @@ for target in "${targets[@]}"; do
         ld64.lld-21 -arch arm64 -platform_version macos 26 26 -no_fixup_chains -e _hirsel_core_guard_entry \
             "$work/guard.o" "$work/program.o" "$archive" "$sdk" -o "$image"
     else
-        "$(command -v llvm-objcopy-21 || command -v objcopy)" --redefine-sym hirsel_core_guard_entry=main "$work/guard.o"
         if [[ $target == linux-x86_64 ]]; then
             objcopy --redefine-sym main=hirsel_core_validate_entry "$work/program.o"
             cc=(gcc)
         else
             cc=(aarch64-linux-gnu-gcc "-Wl,-Ttext-segment=0x800000")
         fi
-        "${cc[@]}" -static -no-pie -Wl,-z,noexecstack "$work/guard.o" "$work/program.o" "$archive" -o "$image"
+        "${cc[@]}" -static -no-pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_guard_entry "$work/guard.o" "$work/program.o" "$archive" -o "$image"
     fi
     chmod 500 "$image"
 done

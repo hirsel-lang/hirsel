@@ -10,7 +10,7 @@ The CI package has no generated build graph or separate result cache.
 
 ## Build and run
 
-Build on Linux x86-64 with Bash, GNU tools, Perl, LLVM 21, GCC and the
+Build on Linux x86-64 with Bash, GNU tools, Perl, GCC and the
 AArch64 GNU cross compiler. Pass the staged Linux x86-64 kit directory
 (containing `hirsel` and `toolchain/std@1.capture`), its matching `rt-build`
 and, for Darwin, the Zig SDK's `libSystem.tbd`. Use `all` to compile the
@@ -21,7 +21,8 @@ the CLI with `tools/compiler-cycle native` (Linux x86-64 only) and builds
 `rt-build` from `compiler/hirsel-runtime-build`, so a standard Linux x86-64
 runner needs no installed toolchain. The build installs
 a read-only executable copy of the runtime builder beside the target
-directories for the Exec policy.
+directories for the Exec policy. The `fixtures` mode
+also needs Clang and LLD 21 for its Darwin launcher.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline

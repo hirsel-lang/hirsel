@@ -112,7 +112,11 @@ pub fn ci_program(
         take rows,
     )
         ?=> |f| direct_error.link_error("native-ci", Some(target), false, f)
-    ci_image(link, rodata(c, pool), target, imports)
+    if darwin {
+        ci_darwin_object(link, rodata(c, pool), imports)
+    } else {
+        ci_image(link, rodata(c, pool), arm, imports)
+    }
 }
 
 fn ci_slot(id: u32, target: member.Target) -> Result[member.Member, String] {
@@ -169,31 +173,116 @@ fn ci_imports(
     Ok(())
 }
 
+fn ci_import(mut names: List[archive_object.Name], mut ids: Map[String, u64], name: String) -> u64 {
+    if let Some(id) = map.get(ids, name) {
+        return id
+    }
+    let id = list.len(names)
+    map.insert(mut ids, clone(name), id)
+    list.push(mut names, archive_object.Name(name: clone(name), location: archive_object.Import))
+    id
+}
+
+fn ci_darwin_object(
+    link: layout.Link,
+    pool: Bytes,
+    imports: Map[member.Symbol, String],
+) -> Result[Bytes, String] {
+    let mut code = clone(link.image)
+    if list.word_le::[u32](code, 0) != 0xd4200040 || list.word_le::[u32](code, 4) != 0x91000210 {
+        return Error("unexpected ARM64 entry")
+    }
+    list.set_word_le(mut code, 0, 0x90000010u32)
+    let mut names: List[
+        archive_object.Name,
+    ] = [
+        archive_object.Name(name: "hirsel_core_ci_program", location: archive_object.Text(0)),
+        archive_object.Name(name: "ci_pool", location: archive_object.Constant(0)),
+        archive_object.Name(name: "ci_region", location: archive_object.ZeroFill(0)),
+    ]
+    let mut refs: List[
+        archive_object.Fixup,
+    ] = [
+        archive_object.Fixup(at: 0, kind: archive_object.Page21, symbol: 1),
+        archive_object.Fixup(at: 4, kind: archive_object.PageOff12, symbol: 1),
+    ]
+    let system = darwin_imports()
+    let mut ids: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(link.members) {
+        let row = view link.members[i]
+        let at = link.starts[i]
+        if let Some(name) = map.get(imports, row.header.origin) {
+            if list.word_le::[u32](code, at) != 0xd4200040 {
+                return Error("unexpected CI import")
+            }
+            list.set_word_le(mut code, at, 0x14000000u32)
+            let id = ci_import(mut names, mut ids, name)
+            list.push(
+                mut refs,
+                archive_object.Fixup(at: at, kind: archive_object.Jump26, symbol: id),
+            )
+            continue
+        }
+        let member.Runtime(id) = row.header.origin else {
+            continue
+        }
+        if id == DARWIN_REGION {
+            continue
+        }
+        if id >= DARWIN_IMPORT_FIRST {
+            let idx: u64 = int.widen(id - DARWIN_IMPORT_FIRST)
+            if idx >= list.len(system) || list.word_le::[u32](code, at) != 0x14000000 {
+                return Error("unexpected Darwin import")
+            }
+            let id = ci_import(mut names, mut ids, system[idx])
+            list.push(
+                mut refs,
+                archive_object.Fixup(at: at, kind: archive_object.Jump26, symbol: id),
+            )
+            continue
+        }
+        for r in row.refs {
+            if r.target != member.Runtime(DARWIN_REGION) {
+                continue
+            }
+            let field = at + r.field
+            let word: u32 = list.word_le(code, field)
+            let (keep, kind) = match r.kind {
+                member.Page21 => (0x9f00001fu32, archive_object.Page21),
+                member.Low12Add => (0xffc003ffu32, archive_object.PageOff12),
+                _ => return Error("unexpected Darwin region reference"),
+            }
+            list.set_word_le(mut code, field, word & keep)
+            list.push(mut refs, archive_object.Fixup(at: field, kind: kind, symbol: 2))
+        }
+    }
+    let object = archive_object.object_darwin(
+        "aarch64-apple-darwin",
+        code,
+        pool,
+        DARWIN_REGION_BYTES,
+        names,
+        refs,
+        14,
+    )
+        ?=> |_| "cannot write the Darwin CI object"
+    Ok(object)
+}
+
 fn ci_image(
     link: layout.Link,
     pool: Bytes,
-    target: member.Target,
+    arm: bool,
     imports: Map[member.Symbol, String],
 ) -> Result[Bytes, String] {
-    let arm = member.is_arm64(target)
-    let darwin = target == member.Aarch64Darwin
-    let prefix = if darwin {
-        "_"
-    } else {
-        ""
-    }
-    let mut asm = ".text\n.p2align 14\n.globl \(prefix)hirsel_core_ci_program\n\(prefix)hirsel_core_ci_program:\n"
+    let mut asm = ".text\n.p2align 14\n.globl hirsel_core_ci_program\nhirsel_core_ci_program:\n"
     let mut pos = 0u64
     if arm {
         if list.word_le::[u32](link.image, 0) != 0xd4200040
             || list.word_le::[u32](link.image, 4) != 0x91000210 {
             return Error("unexpected ARM64 entry")
         }
-        if darwin {
-            string.push(mut asm, "adrp x16, _ci_pool@PAGE\nadd x16, x16, _ci_pool@PAGEOFF\n")
-        } else {
-            string.push(mut asm, "adrp x16, ci_pool\nadd x16, x16, :lo12:ci_pool\n")
-        }
+        string.push(mut asm, "adrp x16, ci_pool\nadd x16, x16, :lo12:ci_pool\n")
         pos = 8
     } else {
         string.push(
@@ -201,75 +290,26 @@ fn ci_image(
             "lea ci_pool(%rip), %rbx\nsub $8, %rsp\nmov %edi, %edi\nmov %rsi, %r12\n",
         )
     }
-    let system = darwin_imports()
     for i in 0u64 .. list.len(link.members) {
-        let row = view link.members[i]
-        let origin = row.header.origin
         let at = link.starts[i]
-        if let Some(name) = map.get(imports, origin) {
-            let jump = if arm {
-                "b"
-            } else {
-                "jmp"
-            }
-            let width = if arm {
-                4u64
-            } else {
-                5u64
-            }
-            if (arm && list.word_le::[u32](link.image, at) != 0xd4200040)
-                || (!arm && list.word_le::[u16](link.image, at) != 0x0b0f) {
-                return Error("unexpected CI import")
-            }
-            ci_segment(mut asm, pos, at)
-            string.push(mut asm, "\(jump) \(prefix)\(name)\n")
-            pos = at + width
-        } else if darwin {
-            let member.Runtime(id) = origin else {
-                continue
-            }
-            if id == DARWIN_REGION {
-                continue
-            }
-            if id >= DARWIN_IMPORT_FIRST {
-                let idx: u64 = int.widen(id - DARWIN_IMPORT_FIRST)
-                if idx >= list.len(system) || list.word_le::[u32](link.image, at) != 0x14000000 {
-                    return Error("unexpected Darwin import")
-                }
-                ci_segment(mut asm, pos, at)
-                string.push(mut asm, "b _\(system[idx])\n")
-                pos = at + 4
-            } else {
-                for r in row.refs {
-                    if r.target != member.Runtime(DARWIN_REGION) {
-                        continue
-                    }
-                    let field = at + r.field
-                    let word: u32 = list.word_le(link.image, field)
-                    let dst = word & 31
-                    ci_segment(mut asm, pos, field)
-                    match r.kind {
-                        member.Page21 => string.push(mut asm, "adrp x\(dst), _ci_region@PAGE\n"),
-                        member.Low12Add => {
-                            let src = (word >> 5) & 31
-                            string.push(mut asm, "add x\(dst), x\(src), _ci_region@PAGEOFF\n")
-                        },
-                        _ => return Error("unexpected Darwin region reference"),
-                    }
-                    pos = field + 4
-                }
-            }
+        let Some(name) = map.get(imports, link.members[i].header.origin) else {
+            continue
         }
+        let (jump, width) = if arm {
+            ("b", 4u64)
+        } else {
+            ("jmp", 5u64)
+        }
+        if (arm && list.word_le::[u32](link.image, at) != 0xd4200040)
+            || (!arm && list.word_le::[u16](link.image, at) != 0x0b0f) {
+            return Error("unexpected CI import")
+        }
+        ci_segment(mut asm, pos, at)
+        string.push(mut asm, "\(jump) \(name)\n")
+        pos = at + width
     }
     ci_segment(mut asm, pos, list.len(link.image))
-    if darwin {
-        string.push(
-            mut asm, ".zerofill __DATA,__bss,_ci_region,\(DARWIN_REGION_BYTES),14\n.const\n",
-        )
-    } else {
-        string.push(mut asm, ".section .rodata\n")
-    }
-    string.push(mut asm, ".p2align 3\n\(prefix)ci_pool:\n")
+    string.push(mut asm, ".section .rodata\n.p2align 3\nci_pool:\n")
     ci_segment(mut asm, list.len(link.image), list.len(link.image) + list.len(pool))
     let mut out: Bytes = []
     list.put_word_le(mut out, string.byte_len(asm))

@@ -59,22 +59,25 @@ runtime_paths() {
 
 link() {
     local target=$1 d=$2
-    (
-        cd "$d"
-        perl -e '
-            read STDIN, my $header, 8 or die "missing assembly";
-            my $n = unpack("Q<", $header);
-            read(STDIN, my $asm, $n) == $n or die "short assembly";
-            open my $file, ">", "program.s" or die $!;
-            print $file $asm;
-            local $/; print scalar <STDIN>;
-        ' <program >body
-        case "$target" in
-            linux-x86_64) as program.s -o program.o;;
-            linux-arm64) aarch64-linux-gnu-as program.s -o program.o;;
-            darwin-arm64) clang-21 -target arm64-apple-macos26 -c program.s -o program.o;;
-        esac
-    )
+    if [[ $target == darwin-arm64 ]]; then
+        mv "$d/program" "$d/program.o"
+    else
+        (
+            cd "$d"
+            perl -e '
+                read STDIN, my $header, 8 or die "missing assembly";
+                my $n = unpack("Q<", $header);
+                read(STDIN, my $asm, $n) == $n or die "short assembly";
+                open my $file, ">", "program.s" or die $!;
+                print $file $asm;
+                local $/; print scalar <STDIN>;
+            ' <program >body
+            case "$target" in
+                linux-x86_64) as program.s -o program.o;;
+                linux-arm64) aarch64-linux-gnu-as program.s -o program.o;;
+            esac
+        )
+    fi
     runtime_paths "$target"
     local rt=("$RT_BUILD" --runtime-build --target="$target")
     "${rt[@]}" --emit=archive "${inputs[@]}" "$native"/{entry,exec}.hirsel \
@@ -88,15 +91,17 @@ link() {
             sed -n '/^.globl hirsel_sigreturn/,/^.macro slot/{/^.macro slot/!p;}' \
                 runtime/kit/prepared_entry_arm64_linux.s | aarch64-linux-gnu-as -o "$d/sys.o"
             objects+=("$d/sys.o")
+        else
+            host+=("$native/darwin_host.hirsel")
         fi
         "${rt[@]}" --emit=obj "${host[@]}" >"$d/host.o"
         objects+=("$d/host.o")
     fi
     if [[ $target == darwin-arm64 ]]; then
-        # LLVM 21 does not recognize the Zig SDK's arm64e.x1 target.
-        perl -0777 -pe 's/,\s*arm64e\.x1-(macos|maccatalyst)//g' "$LIBSYSTEM_TBD" >"$d/libSystem.tbd"
-        ld64.lld-21 -arch arm64 -platform_version macos 26 26 -no_fixup_chains -e _hirsel_core_ci_run \
-            -map "$d/link.map" -o "$d/native-ci" "${objects[@]}" "$d/runtime.a" "$d/libSystem.tbd"
+        # The builder reads only paths beneath the checkout.
+        cp "$LIBSYSTEM_TBD" "$d/libSystem.tbd"
+        "$RT_BUILD" --runtime-link --target=darwin-arm64 --emit=program _hirsel_core_ci_run \
+            "$d/libSystem.tbd" "${objects[@]}" "$d/runtime.a" >"$d/native-ci"
     else
         local cc=(gcc)
         if [[ $target == linux-arm64 ]]; then cc=(aarch64-linux-gnu-gcc "-Wl,-Ttext-segment=0x800000"); fi
@@ -170,18 +175,21 @@ build() {
 }
 
 inspect() {
-    local target=${1:?expected target} d image arch symbol libs undefined
+    local target=${1:?expected target} d image arch symbol libs undefined records
     d=target/hirsel-ci/$target
     image=$d/native-ci
+    records=("$d/symbols")
     case $target in
         linux-x86_64) arch='Advanced Micro Devices X86-64';;
         linux-arm64) arch=AArch64;;
-        darwin-arm64) arch=arm64;;
+        darwin-arm64) ;;
         *) exit 2;;
     esac
     if [[ $target == darwin-* ]]; then
-        file "$image" | grep -F 'Mach-O 64-bit arm64 executable'
-        libs=$(llvm-objdump-21 --macho --dylibs-used "$image" | awk 'NR > 1 {print $1}')
+        target/hirsel-ci/rt-build --runtime-inspect --target=darwin-arm64 "$image" >"$d/symbols"
+        grep -x 'object 16777228 2 native-ci' "$d/symbols"
+        # Kind 14 names dyld.
+        libs=$(sed -n '/^library 14 /d; s/^library [0-9]* //p' "$d/symbols")
         [[ $libs == /usr/lib/libSystem.B.dylib ]]
         echo "$libs"
     else
@@ -190,13 +198,14 @@ inspect() {
         if grep -E 'INTERP|DYNAMIC' "$d/headers"; then exit 1; fi
         undefined=$(nm -u "$image")
         [[ -z $undefined ]]
+        nm "$image" >"$d/symbols"
+        test -s "$d/link.map"
+        records+=("$d/link.map")
     fi
-    llvm-nm-21 "$image" >"$d/symbols"
     for symbol in ci_run ci_program ci_output exec_launch exec_release; do
         grep -Eq "[[:space:]]_?hirsel_core_$symbol$" "$d/symbols"
     done
-    test -s "$d/link.map"
-    if grep -Ei 'rust_eh_personality|__rust_|\.rcgu\.o|\.rlib\b|lib(crypto|ssl|curl|sqlite3?|rustc[^ /]*)\.(a|so|dylib)\b|[[:space:]]_?(OPENSSL_|EVP_|SSL_|sqlite3_|curl_)' "$d/link.map" "$d/symbols"; then
+    if grep -Ei 'rust_eh_personality|__rust_|\.rcgu\.o|\.rlib\b|lib(crypto|ssl|curl|sqlite3?|rustc[^ /]*)\.(a|so|dylib)\b|[[:space:]]_?(OPENSSL_|EVP_|SSL_|sqlite3_|curl_)' "${records[@]}"; then
         exit 1
     fi
     echo "$target native Exec linkage passed"
@@ -247,8 +256,6 @@ fixtures() {
     mkdir "$inputs/macho" "$inputs/launcher"
     "$builder" --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin \
         >"$inputs/macho/libhirsel_rt_darwin_arm64.a"
-    printf '.text\n.globl _entry\n_entry:\n  b _external\n' |
-        llvm-mc-21 -triple=arm64-apple-macos11 -filetype=obj -o "$inputs/macho/reference.o"
     "$stage/runtime-tools/host" "$stage/runtime-tools/driver" launcher runtime "$builder" --fixtures "$inputs/launcher"
 }
 
