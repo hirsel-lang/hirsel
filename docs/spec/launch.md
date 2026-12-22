@@ -5215,7 +5215,8 @@ The public `hirsel` command (the `hirsel-launcher-<host>` release asset) serves 
 It needs no installed toolchain and no manager home, so a host that only runs built programs ships that one file.
 An image that designates a compiler worker is the exception: it runs under the selected toolchain.
 `hirsel run`, `hirsel dev` and `hirsel test` also supply the resolver for programs
-with these grants. A raw `./image` whose grants need it does not start ([launcher
+with these grants. A raw Linux `./image` makes its own `Resolve` lookups. Any other raw
+image whose grants need the resolver does not start ([launcher
 services](#launcher-services)). See [NET-11](net.md#net-11-name-resolution).
 
 `hirsel run` and `hirsel launcher run` give the program the caller's environment, except
@@ -5274,14 +5275,14 @@ and activation names from each test run.
 
 ### Launcher services
 
-Some grants are served by the launcher, never by the executable itself. The executable
-does not start its own resolver or compiler worker: that would give the program
-authority outside the ceiling the launcher enforces. The launcher hands a built
+Some grants are served by the launcher, not by the executable itself. The executable
+does not start its own compiler worker: that would give the program authority outside the
+ceiling the launcher enforces. The launcher hands a built
 executable these services:
 
 | Service | Carried by | Needed by |
 |---|---|---|
-| resolver | descriptor 4 and `HIRSEL_RESOLVER_INSTANCE` (32 hexadecimal digits) | a `Net` parameter whose grant has a `Resolve` rule; a `Cred` parameter whose STS endpoint is a DNS name |
+| resolver | descriptor 4 and `HIRSEL_RESOLVER_INSTANCE` (32 hexadecimal digits) | a `Net` parameter whose grant has a `Resolve` rule, except in a raw Linux executable, which makes its own lookups ([NET-11](net.md#net-11-name-resolution)); a `Cred` parameter whose STS endpoint is a DNS name |
 | compiler worker | `HIRSEL_COMPILER` (the decimal number of an inherited descriptor, a connected Unix stream to the launcher's worker supervisor) | a `Compiler` parameter |
 | places | `HIRSEL_PLACES` (`FD:GENERATION`: the decimal number of an inherited descriptor, a connected Unix stream to the platform host, and the nonzero namespace generation its grants are bound to; `FD` alone serves links only) | `Places`, `places.Seed` or `places.Ref[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |

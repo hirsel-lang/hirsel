@@ -52,8 +52,13 @@ fn refuse_services(input: u64, names: u64, net: bool, cred: bool, compiler: bool
     }
 }
 
+// The value of config word 104 when this process makes its own lookups. It is
+// never a descriptor number, so no socket can be taken for the channel.
 @private_kernel
-fn launch_resolver(cfg: u64, input: u64, names: u64, net: bool, unserved: bool) -> bool noalloc {
+fn in_process() -> u64 noalloc { 1 << 32 }
+
+@private_kernel
+fn launch_resolver(cfg: u64, input: u64, names: u64, net: bool, unserved: bool, placed: bool) -> bool noalloc {
     let rules = if net { root_resolve(input, 0, 0) } else { 0 }
     let key = rt.stack_alloc(32, 8)
     rt.store64(key, 0x525f4c4553524948)
@@ -63,8 +68,10 @@ fn launch_resolver(cfg: u64, input: u64, names: u64, net: bool, unserved: bool) 
     let instance = c.getenv(key)
     let cred = cred_named(cfg)
     let needed = rules == 1 || (rules == 0 && cred)
-    let mut ok = rules == 0 && !cred && instance == 0
-    let unnamed = needed && instance == 0
+    let direct = !placed && rules == 1 && !cred && instance == 0 && system_resolver()
+    let mut ok = direct || (rules == 0 && !cred && instance == 0)
+    let unnamed = needed && instance == 0 && !direct
+    if direct { rt.store64(cfg + 104, in_process()) }
     if unnamed || unserved {
         refuse_services(input, names, unnamed && rules == 1, unnamed && cred, unserved)
     }
@@ -105,6 +112,7 @@ fn resolve_deadline(ctx: u64, kind: u8, clock: u64, at: u64, site: u64, fetch: b
 @private_kernel
 fn resolve_io(ctx: u64, fd: u64, data: u64, n: u64, right: u64, kind: u8, clock: u64, at: u64, site: u64, fetch: bool) -> Outcome noalloc {
     let msg = rt.stack_alloc(160, 8)
+    let channel = fd == rt.load64(config_of(ctx) + 104)
     let mut i = 0
     let mut r = result(0, 0, 0)
     while i < n && r.status == 0u8 && r.error == 0 {
@@ -112,7 +120,7 @@ fn resolve_io(ctx: u64, fd: u64, data: u64, n: u64, right: u64, kind: u8, clock:
         if r.status == 0u8 && r.error == 0 {
             let rc = if right != 0 {
                 c.hirsel_core_host_send(fd, data, 1, right, 1, msg)
-            } else if fd == 4 {
+            } else if channel {
                 c.hirsel_core_host_socket_send(fd, data + i, n - i, if apple() { 0x80080 } else { 64 })
             } else {
                 c.hirsel_core_host_recv(fd, data + i, n - i, 0)
@@ -124,7 +132,7 @@ fn resolve_io(ctx: u64, fd: u64, data: u64, n: u64, right: u64, kind: u8, clock:
             } else {
                 let err = rt.sys_errno(rc)
                 if err == (if apple() { 35 } else { 11 }) {
-                    r = wait_transport(ctx, fd, if fd == 4 { 4 } else { 1 }, kind, clock, at, site, 0, fetch)
+                    r = wait_transport(ctx, fd, if channel { 4 } else { 1 }, kind, clock, at, site, 0, fetch)
                 } else if err != 4 {
                     r = resolve_error(err)
                 }
@@ -235,10 +243,31 @@ fn exchange_resolve(ctx: u64, frame: u64, n: u64, dst: u64, room: u64, kind: u8,
     }
 }
 
+// The lookup thread owns `reply` once it starts. Closing `call` abandons it.
+@private_kernel
+fn system_resolve(ctx: u64, name: u64, dst: u64, room: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let pair = rt.stack_alloc(8, 8)
+    let rc = c.hirsel_core_host_pair(pair)
+    if rc != 0 { resolve_error(rt.sys_errno(rc)) } else {
+        let call = rt.load32(pair)
+        let reply = rt.load32(pair + 4)
+        let flags = resolver_fcntl(reply, 4, 0)
+        let err = if flags != 0 { rt.sys_errno(flags) }
+            else { start_lookup(rt.load64(name), rt.load64(name + 8), room, reply) }
+        let r = if err != 0 {
+            let unsent = c.hirsel_core_host_close(reply)
+            resolve_error(err)
+        } else { read_resolve(ctx, call, dst, room, kind, clock, at, site, false) }
+        let closed = c.hirsel_core_host_close(call)
+        r
+    }
+}
+
 @private_kernel
 fn live_resolve(ctx: u64, name: u64, key: u64, dst: u64, room: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
     let mut r = denied()
-    if rt.load64(config_of(ctx) + 104) == 4 {
+    let port = rt.load64(config_of(ctx) + 104)
+    if port != 0 {
         r = resolve_deadline(ctx, kind, clock, at, site, false)
         if r.status == 0u8 && r.error == 0 {
             if rt.load8(key) != 2 {
@@ -246,6 +275,8 @@ fn live_resolve(ctx: u64, name: u64, key: u64, dst: u64, room: u64, kind: u8, cl
                     store_ip(dst, rt.load8(key), key + 1)
                     r = result(1, 0, 0)
                 }
+            } else if port == in_process() {
+                r = system_resolve(ctx, name, dst, room, kind, clock, at, site)
             } else {
                 let frame = rt.stack_alloc(288, 8)
                 let n = rt.load64(name + 8)

@@ -522,7 +522,16 @@ SOCK_STREAM)` off its control loop. The operator's NSS order and search list app
 including to relative names. The package audit identifies the operation as `host.resolve`.
 
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run IMAGE` and the serving launcher provide the channel.
-A raw executable whose grants include a `Resolve` rule does not start: it names each such
+
+A raw Linux executable makes the lookup itself, for whatever `Resolve` patterns its grants
+declare: exact names, wildcards or `*`. The same checks run first, so an unlisted or
+malformed name is `Denied` without a query. The call is the same host `getaddrinfo`, on its own thread, with the same
+NSS order and search list. It is found when the first lookup runs, starts no other program
+and is not reachable without a `Resolve` rule. A resolved address still needs a `Connect`
+rule, and TLS still verifies the certificate against the host name.
+
+A raw executable with a `Resolve` rule does not start on macOS, as a serving Place, or if
+it also has a `Cred` parameter whose STS endpoint is a DNS name. It names each such
 parameter and asks to be started under a Hirsel launcher
 ([launcher services](launch.md#launcher-services)). An STS credential uses the same
 channel under the bound `Cred` source. The launcher takes the STS endpoint from that source.

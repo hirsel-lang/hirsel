@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -251,6 +253,60 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static unsigned queries;
+
+int getaddrinfo(const char *name, const char *service, const struct addrinfo *hints,
+                struct addrinfo **all) {
+    static struct sockaddr_in v4 = {.sin_family = AF_INET};
+    static struct sockaddr_in6 v6 = {.sin6_family = AF_INET6};
+    static struct addrinfo rows[3];
+    __atomic_fetch_add(&queries, 1, __ATOMIC_SEQ_CST);
+    assert(!service && hints->ai_family == AF_UNSPEC && hints->ai_socktype == SOCK_STREAM);
+    if (!strcmp(name, "absent.test")) return EAI_NONAME;
+    if (!strcmp(name, "again.test")) return EAI_AGAIN;
+    assert(!strcmp(name, "Alpha.Test") || !strcmp(name, "a.wild.test"));
+    memcpy(&v4.sin_addr, (uint8_t[]){192,0,2,7}, 4);
+    memcpy(&v6.sin6_addr, (uint8_t[]){0x20,1,13,184,[15]=1}, 16);
+    rows[0] = rows[1] = (struct addrinfo){.ai_family = AF_INET, .ai_addr = (void *)&v4};
+    rows[2] = (struct addrinfo){.ai_family = AF_INET6, .ai_addr = (void *)&v6};
+    rows[0].ai_next = &rows[1];
+    rows[1].ai_next = &rows[2];
+    *all = rows;
+    return 0;
+}
+
+void freeaddrinfo(struct addrinfo *all) { assert(all); }
+
+static uint8_t standalone(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Ip ips[3];
+    Buffer buf = {ips, 0, 3};
+    assert(lookup(ctx, 2, "other.test", &buf).error == 1);
+    assert(lookup(ctx, 2, "sub.alpha.test", &buf).error == 1);
+    assert(lookup(ctx, 2, "alpha..test", &buf).error == 1);
+    assert(lookup(ctx, 2, "alpha.test/", &buf).error == 1);
+    assert(lookup(ctx, 2, "", &buf).error == 1);
+    assert(!queries && !buf.len);
+    assert(ok(lookup(ctx, 2, "Alpha.Test", &buf)) == 2 && buf.len == 2 && queries == 1);
+    assert(!ips[0].tag && !memcmp(ips[0].v4, (uint8_t[]){192,0,2,7}, 4));
+    assert(ips[1].tag == 1 && !memcmp(ips[1].v6, (uint16_t[]){0x2001,0xdb8,0,0,0,0,0,1}, 16));
+    assert(ok(lookup(ctx, 2, "absent.test", &buf)) == 0 && buf.len == 2);
+    assert(lookup(ctx, 2, "again.test", &buf).error == 3 && queries == 3);
+    assert(lookup(ctx, 2, "wild.test", &buf).error == 1 && queries == 3);
+    buf.len = 0;
+    assert(ok(lookup(ctx, 2, "a.wild.test", &buf)) == 2 && queries == 4);
+    return 0;
+}
+
+static uint8_t standalone_any(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Ip ips[2];
+    Buffer buf = {ips, 0, 2};
+    assert(lookup(ctx, 2, "alpha..test", &buf).error == 1 && !queries);
+    assert(ok(lookup(ctx, 2, "Alpha.Test", &buf)) == 2 && queries == 1);
+    return 0;
+}
+
 static uint8_t unreachable(Word ctx, Word cfg, Word out) {
     (void)ctx; (void)cfg; (void)out;
     assert(0);
@@ -266,14 +322,21 @@ int main(void) {
         {3, [4]=(Word)patterns, [5]=sizeof patterns - 1}
     };
     Word params[] = {1,0,2,0,9,0};
-    Word input[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)rules, [10]=3};
+    Word input[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)rules, [10]=4};
     const char *key = "HIRSEL_RESOLVER_INSTANCE";
     char instance[33];
     for (unsigned i = 0; i < 16; ++i)
         assert(snprintf(instance + 2*i, 3, "%x%X", i, i) == 2);
     assert(!unsetenv(key));
-    assert(hirsel_core_os_run(input, 0, unreachable) == 103);
-    input[10] = 4;
+    char granted[] = "alpha.test,absent.test,again.test,*.wild.test", any[] = "*";
+    Word named[][11] = {{3, [4]=(Word)granted, [5]=sizeof granted - 1}};
+    Word solo[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)named, [10]=1};
+    assert(!hirsel_core_os_run(solo, 0, standalone));
+    queries = 0;
+    named[0][4] = (Word)any;
+    named[0][5] = 1;
+    assert(!hirsel_core_os_run(solo, 0, standalone_any));
+    queries = 0;
     Word tasks[] = {9,0};
     Word sim[40] = {1048576, [5]=512, [7]=(Word)tasks, [8]=1};
     assert(!hirsel_core_os_run(sim, 0, served));
@@ -300,5 +363,6 @@ int main(void) {
     assert(!hirsel_core_os_run(input, 0, live));
     int status;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+    assert(!queries);
     puts("Launcher resolver frames, authority, address delivery, errors and served Net passed");
 }
