@@ -123,24 +123,22 @@ fn adopt_configured(
     opts: u64,
     charge: u64,
 ) -> Outcome noalloc {
-    // A compiler call's Socket sets the word at 120.
-    let p = c.calloc(1, 128)
-    if p == 0 {
+    let row = socket_reserve(socket_table(ctx))
+    if row == 0 {
         let closed = c.hirsel_core_host_close(fd)
         result(0, 13, 0)
     } else {
-        rt.store64(p + 16, kind)
-        rt.store64(p + 24, fd)
-        rt.store64(p + 32, 4)
-        rt.store64(p + 40, net)
-        rt.store64(p + 112, charge)
+        rt.store64(row + 16, kind)
+        rt.store64(row + 24, fd)
+        rt.store64(row + 40, net)
+        rt.store64(row + 112, charge)
         if opts != 0 {
             if kind == 1 {
-                rt.store64(p + 48, 40)
+                rt.store64(row + 48, 40)
             }
-            rt.copy(p + 72, opts, 40)
+            rt.copy(row + 72, opts, 40)
         }
-        result(insert(config_of(ctx), p), 0, 0)
+        result(socket_publish(row), 0, 0)
     }
 }
 
@@ -149,80 +147,78 @@ fn descriptor(ctx: u64, key: u64, kind: u64, part: u64) -> u64 noalloc {
     descriptor_with_options(ctx, key, kind, part, 0)
 }
 
+// The row can be reissued between the lookup and the reads, so check it again after them.
 @private_kernel
 fn descriptor_with_options(ctx: u64, key: u64, kind: u64, part: u64, opts: u64) -> u64 noalloc {
-    let cfg = config_of(ctx)
-    acquire(cfg)
-    let p = rt.load64(find_link(cfg, key & 0xfffffffffffffffc))
+    let row = socket_row(ctx, key, kind, part)
     let mut fd = 0 - 1
-    if p != 0
-        && (key & 3) == (part & 3)
-        && rt.load64(p + 16) == kind
-        && (rt.load64(p + 32) & part) != 0 {
-        fd = rt.load64(p + 24)
-        if opts != 0 && rt.load64(p + 48) == 40 {
-            rt.copy(opts, p + 72, 40)
-            rt.store64(opts + 40, rt.load64(p + 40))
+    if row != 0 {
+        fd = rt.atomic_load64(row + 24, Acquire)
+        if opts != 0 && rt.atomic_load64(row + 48, Acquire) == 40 {
+            let mut i = 0
+            while i < 40 {
+                rt.store64(opts + i, rt.atomic_load64(row + 72 + i, Acquire))
+                i = i + 8
+            }
+            rt.store64(opts + 40, rt.atomic_load64(row + 40, Acquire))
+        }
+        if !socket_serves(row, key, part) {
+            fd = 0 - 1
         }
     }
-    release(cfg)
     fd
 }
 
 @private_kernel
 pub fn hirsel_core_live_socket_drop(ctx: u64, key: u64) noalloc {
-    let cfg = config_of(ctx)
-    acquire(cfg)
-    let link = find_link(cfg, key & 0xfffffffffffffffc)
-    let p = rt.load64(link)
     let part = if (key & 3) == 0 {
         4
     } else {
         key & 3
     }
-    if p != 0 && rt.load64(p + 16) < 4 && part != 3 && (rt.load64(p + 32) & part) != 0 {
-        let left = rt.load64(p + 32) ^ part
-        rt.store64(p + 32, left)
-        if left == 0 {
-            unlink_record(cfg, link)
-            let pool = if rt.load64(p + 16) == 3 {
-                rt.load64(p + 56)
+    let table = socket_table(ctx)
+    let row = if key >> 57 == 1 && part != 3 {
+        socket_at(table, (key >> 2) & 0x7ffffff)
+    } else {
+        0
+    }
+    // Until its closing state clears, the other half cannot close the descriptor.
+    if row != 0 && socket_move(row, key, part, part << 6) {
+        let others = 0xffffffff ^ (part << 6)
+        if part == 2 && (rt.atomic_load64(row + 32, Acquire) & others) != 0 {
+            // NET-7 releases a reader without SHUT_RD. A synthetic read hangup
+            // can otherwise complete the remaining writer's poll prematurely.
+            if rt.load64(row + 56) != 0 {
+                tls_alert(rt.load64(row + 56), true, 0)
+            }
+            let rc = c.hirsel_core_host_shutdown(rt.load64(row + 24), 1)
+        }
+        let word = rt.atomic_fetch_and64(row + 32, 0xffffffffffffffff ^ (part << 6), AcqRel)
+        if (word & others) == 0 {
+            let pool = if rt.load64(row + 16) == 3 {
+                rt.load64(row + 56)
             } else {
                 0
             }
             if pool != 0 && rt.load64(pool + rt.offset_of(UdpPool, members)) > 1 {
                 // A zero designation on the unit poll list retires a detached member.
                 let head = shared_sets(ctx)
-                rt.store64(p, rt.load64(head))
-                rt.store64(p + 8, 0)
-                rt.store64(head, p)
+                rt.store64(row, rt.load64(head))
+                rt.store64(row + 8, 0)
+                rt.store64(head, row)
                 c_void.hirsel_core_shared_pending(ctx)
             } else {
-                destroy(p)
+                socket_destroy(table, row)
             }
-        } else if part == 2 {
-            // NET-7 releases a reader without SHUT_RD. A synthetic read hangup
-            // can otherwise complete the remaining writer's poll prematurely.
-            if rt.load64(p + 56) != 0 {
-                tls_alert(rt.load64(p + 56), true, 0)
-            }
-            let rc = c.hirsel_core_host_shutdown(rt.load64(p + 24), 1)
         }
     }
-    release(cfg)
 }
 
 @private_kernel
 fn transition(ctx: u64, key: u64, before: u64, after: u64) -> bool noalloc {
-    let cfg = config_of(ctx)
-    acquire(cfg)
-    let p = rt.load64(find_link(cfg, key))
-    let ok = p != 0 && rt.load64(p + 16) == 2 && rt.load64(p + 32) == before
-    if ok {
-        rt.store64(p + 32, after)
-    }
-    release(cfg)
-    ok
+    let row = socket_row(ctx, key, 2, 0)
+    let word = socket_word(key, before)
+    row != 0 && rt.atomic_cas64(row + 32, word, socket_word(key, after), AcqRel) == word
 }
 
 @private_kernel
@@ -656,7 +652,7 @@ pub fn hirsel_core_live_recv_bounded(
                 // @observe trace_io(ctx, 12, rc, 0)
                 if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = compiler_socket(ctx, key)
+                    let outside = compiler_socket(ctx, key, 1)
                     answer = wait_work(ctx, fd, 1, kind, clock, at, site, 0, true, outside)
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {
@@ -724,7 +720,7 @@ pub fn hirsel_core_live_send_pair(
                 // @observe trace_io(ctx, 12, rc, 0)
                 if shared_again(rc) {
                     // @observe trace_io(ctx, 7, 0, 0)
-                    let outside = compiler_socket(ctx, key)
+                    let outside = compiler_socket(ctx, key, 2)
                     answer = wait_work(ctx, fd, 4, kind, clock, at, site, 0, true, outside)
                     // @observe trace_io(ctx, 10, 0, 0)
                 } else {

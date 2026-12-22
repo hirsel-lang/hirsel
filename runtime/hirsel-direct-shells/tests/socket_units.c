@@ -1,0 +1,249 @@
+// Eight units share one socket table. They open, split, pass and drop sockets while
+// others try designations that have retired. The peers are plain descriptors, so what
+// they send and see is the oracle.
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <assert.h>
+#include <errno.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sched.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+typedef uintptr_t Word;
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+typedef struct { void *data; Word len, cap; } Buffer;
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_net_split(Word, Word, Word);
+extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
+extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
+extern Address hirsel_core_host_udp_bind_group(Word, Word, uint8_t, Word, Word, uint16_t, Word *, uint16_t, uint32_t, Buffer *, Word);
+extern Outcome hirsel_core_host_udp_try_recv(Word, Word, Buffer *, Buffer *, Word);
+extern void hirsel_core_socket_drop(Word, Word);
+extern Word hirsel_core_live_sockets(Word);
+
+// Local port probes reach listeners on 127.0.0.1.
+#define HOST 0x7f0a1407
+
+enum { UNITS = 8, PAIRS = UNITS / 2, ROUNDS = 400, GROUPS = 60, SENDS = 48 };
+static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
+static struct { _Alignas(128) _Atomic Word half; _Atomic unsigned meet; } pairs[PAIRS];
+static _Atomic Word retired[PAIRS];
+static Word members[UNITS];
+static uint16_t group_port;
+static int left_open;
+static atomic_uchar seen[UNITS][SENDS];
+
+static Word ok(Outcome r) {
+    assert(!r.status && !r.error);
+    return r.value;
+}
+
+static struct sockaddr_in loopback(uint16_t port) {
+    return (struct sockaddr_in){.sin_family = AF_INET, .sin_port = htons(port),
+                                .sin_addr.s_addr = htonl(HOST)};
+}
+
+static int listener(uint16_t *port) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in addr = loopback(0);
+    socklen_t len = sizeof addr;
+    assert(fd >= 0 && !bind(fd, (void *)&addr, len) && !listen(fd, 1));
+    assert(!getsockname(fd, (void *)&addr, &len));
+    *port = ntohs(addr.sin_port);
+    return fd;
+}
+
+static void meet(unsigned pair, unsigned count) {
+    atomic_fetch_add(&pairs[pair].meet, 1);
+    while (atomic_load(&pairs[pair].meet) < count) sched_yield();
+}
+
+static void expect(Word ctx, Word key, Word tag) {
+    Word got = 0;
+    Buffer buf = {&got, 0, sizeof got};
+    while (buf.len < sizeof got)
+        assert(ok(hirsel_core_host_recv_bounded(ctx, key, &buf, sizeof got, 0, 0, 0, 0)));
+    assert(got == tag);
+}
+
+static void refused(Word ctx, unsigned pair) {
+    Word key = atomic_load(&retired[pair]), tag = 0;
+    for (Word half = 0; key && half < 3; ++half) {
+        Buffer buf = {&tag, 0, sizeof tag}, data = {&tag, sizeof tag, sizeof tag}, none = {&tag, 0, 0};
+        assert(hirsel_core_host_recv_bounded(ctx, key | half, &buf, sizeof tag, 0, 0, 0, 0).error == 1);
+        assert(hirsel_core_host_send_pair(ctx, key | half, &data, &none, 0, 0, 0, 0).error == 1);
+        hirsel_core_socket_drop(ctx, key | half);
+    }
+    if (key) {
+        assert(hirsel_core_net_split(ctx, key, 0).error == 1);
+        assert(hirsel_core_net_join(ctx, key | 1, key | 2, 0).error == 1);
+    }
+}
+
+static void ended(int peer) {
+    char byte;
+    struct pollfd p = {peer, POLLIN, 0};
+    assert(poll(&p, 1, 20000) == 1 && !recv(peer, &byte, 1, 0));
+}
+
+// Only a closed descriptor answers later data with a reset. A leaked one accepts it.
+static void closed(int peer) {
+    struct pollfd p = {peer, 0, 0};
+    assert(send(peer, "x", 1, MSG_NOSIGNAL) == 1 || errno == EPIPE || errno == ECONNRESET);
+    assert(poll(&p, 1, 20000) == 1 && (p.revents & (POLLERR | POLLHUP)));
+    close(peer);
+}
+
+static uint8_t opens(Word ctx, unsigned pair) {
+    uint16_t port;
+    int accepting = listener(&port);
+    for (Word round = 0; round < ROUNDS; ++round) {
+        Word key = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        int peer = accept4(accepting, NULL, NULL, SOCK_CLOEXEC), on = 1;
+        assert(peer >= 0 && !setsockopt(peer, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+        Word tag = (Word)pair << 32 | round, back = 0;
+        assert(send(peer, &tag, sizeof tag, MSG_NOSIGNAL) == sizeof tag);
+        refused(ctx, (pair + 1 + round % (PAIRS - 1)) % PAIRS);
+        Outcome halves = hirsel_core_net_split(ctx, key, 0);
+        assert(ok(halves) == key + 1 && halves.written == key + 2);
+        expect(ctx, halves.value, tag);
+        Buffer data = {&tag, sizeof tag, sizeof tag}, none = {&tag, 0, 0};
+        assert(ok(hirsel_core_host_send_pair(ctx, halves.written, &data, &none, 0, 0, 0, 0)) == sizeof tag);
+        assert(recv(peer, &back, sizeof back, MSG_WAITALL) == sizeof back && back == tag);
+        atomic_store(&pairs[pair].half, halves.value);
+        if (round & 1) {
+            // The writer goes while the other unit waits in its receive.
+            hirsel_core_socket_drop(ctx, halves.written);
+            ended(peer);
+            assert(send(peer, &tag, sizeof tag, MSG_NOSIGNAL) == sizeof tag);
+            meet(pair, 2 * round + 2);
+        } else {
+            // Both halves go at once, and one of the two drops closes the descriptor.
+            meet(pair, 2 * round + 2);
+            hirsel_core_socket_drop(ctx, halves.written);
+            ended(peer);
+        }
+        while (atomic_load(&pairs[pair].half)) sched_yield();
+        closed(peer);
+        atomic_store(&retired[pair], key);
+    }
+    close(accepting);
+    return 0;
+}
+
+static uint8_t takes(Word ctx, unsigned pair) {
+    for (Word round = 0; round < ROUNDS; ++round) {
+        Word half;
+        while (!(half = atomic_load(&pairs[pair].half))) sched_yield();
+        if (round & 1) expect(ctx, half, (Word)pair << 32 | round);
+        meet(pair, 2 * round + 2);
+        hirsel_core_socket_drop(ctx, half);
+        refused(ctx, (pair + 1 + round % (PAIRS - 1)) % PAIRS);
+        atomic_store(&pairs[pair].half, 0);
+    }
+    return 0;
+}
+
+static uint8_t streams(Word ctx, Word *result, Word *input) {
+    *result = 0;
+    return *input & 1 ? takes(ctx, *input >> 1) : opens(ctx, *input >> 1);
+}
+
+// Members leave a UDP group while the rest still move its packets between queues.
+static uint8_t datagrams(Word ctx, Word *result, Word *input) {
+    Word unit = *input;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in to = loopback(group_port);
+    assert(fd >= 0);
+    for (Word i = 0; i < SENDS; ++i) {
+        Word tag[2] = {unit << 32 | i, ~(unit << 32 | i)};
+        assert(sendto(fd, tag, sizeof tag, 0, (void *)&to, sizeof to) == sizeof tag);
+        Word bytes[8][2], records[8][8];
+        Buffer data = {bytes, 0, sizeof bytes}, packets = {records, 0, 8};
+        if (i >= SENDS / 2 + unit) continue;
+        Word count = ok(hirsel_core_host_udp_try_recv(ctx, members[unit], &data, &packets, 0));
+        assert(count <= 8 && data.len == count * sizeof *bytes);
+        for (Word j = 0; j < count; ++j) {
+            Word from = bytes[j][0] >> 32, index = (uint32_t)bytes[j][0];
+            assert(bytes[j][1] == ~bytes[j][0] && from < UNITS && index < SENDS);
+            assert(!atomic_exchange(&seen[from][index], 1));
+        }
+        if (i == SENDS / 2 + unit - 1) hirsel_core_socket_drop(ctx, members[unit]);
+    }
+    close(fd);
+    *result = 0;
+    return 0;
+}
+
+static void together(Word ctx, Body body) {
+    Unit unit = {.bridge = body, .layout = words, .input = {8}, .output = {8}};
+    Word tasks[UNITS], result;
+    for (Word i = 0; i < UNITS; ++i) {
+        UnitSpawn s = hirsel_core_spawn_unit(ctx, 10, 262144, &i, &unit, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    for (Word i = 0; i < UNITS; ++i) {
+        Join j = hirsel_core_join(ctx, tasks[i], &result, 0);
+        assert(!j.kind && !j.status && !j.causes);
+    }
+}
+
+static uint8_t exercise(Word ctx, Word cfg, Word out) {
+    (void)out;
+    together(ctx, streams);
+    assert(!hirsel_core_live_sockets(cfg));
+    for (unsigned round = 0; round < GROUPS; ++round) {
+        Word opts[4] = {16UL | (2048UL << 32), 262144UL | (262144UL << 32)};
+        Buffer keys = {members, 0, UNITS};
+        Address a = hirsel_core_host_udp_bind_group(ctx, 2, 0, 0, HOST, 0, opts, UNITS, 0, &keys, 0);
+        assert(!a.status && !a.error && a.port && keys.len == UNITS);
+        group_port = a.port;
+        memset(seen, 0, sizeof seen);
+        together(ctx, datagrams);
+        assert(!hirsel_core_live_sockets(cfg));
+        // The last member closed the shared descriptor, so the port is free again.
+        int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        struct sockaddr_in addr = loopback(a.port);
+        assert(fd >= 0 && !bind(fd, (void *)&addr, sizeof addr));
+        close(fd);
+    }
+    // Teardown closes what a program leaves open.
+    uint16_t port;
+    int accepting = listener(&port);
+    ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+    left_open = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+    close(accepting);
+    return 0;
+}
+
+int main(void) {
+    Word grants[] = {9, 0, 1, 0};
+    Word rules[][11] = {{0, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
+                        {6, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
+                        {7, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)}};
+    Word input[40] = {67108864, [5]=514, [7]=(Word)grants, [8]=2, [9]=(Word)rules, [10]=3, [35]=UNITS};
+    assert(!hirsel_core_os_run(input, 0, exercise));
+    ended(left_open);
+    closed(left_open);
+    puts("Sockets split, passed, dropped and reused across units; retired designations stay refused");
+}

@@ -121,7 +121,7 @@ static void connections(Word ctx, Word set, Channel ch) {
     assert(EMPTY(20).error == 6);
 }
 
-static int peer(Word ctx, Word cfg, Outcome *halves, int *fd) {
+static int peer(Word ctx, Outcome *halves, int *fd) {
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
     socklen_t len = sizeof addr;
@@ -131,20 +131,25 @@ static int peer(Word ctx, Word cfg, Outcome *halves, int *fd) {
     int other = accept(listener, NULL, NULL);
     assert(other >= 0);
     close(listener);
-    // The test config's newest live socket lets the probe set Linux options
+    // Finding the program's end by address lets the probe set Linux options
     // without introducing a shell import for configuring a test fixture.
-    Word *record = *(Word **)(cfg + 88);
-    assert(record[1] == sock);
-    *fd = record[3];
+    struct sockaddr_in near;
+    assert(!getpeername(other, (void *)&addr, &len));
+    for (*fd = 3;; ++*fd) {
+        assert(*fd < 1024);
+        len = sizeof near;
+        if (!getsockname(*fd, (void *)&near, &len) && near.sin_family == AF_INET
+            && near.sin_port == addr.sin_port) break;
+    }
     *halves = hirsel_core_net_split(ctx, sock, 0);
     assert(ok(*halves) && halves->written);
     return other;
 }
 
-static void unread_socket(Word ctx, Word cfg) {
+static void unread_socket(Word ctx) {
     Outcome halves;
     int fd;
-    int other = peer(ctx, cfg, &halves, &fd);
+    int other = peer(ctx, &halves, &fd);
     Word sock = ok(hirsel_core_net_join(ctx, halves.value, halves.written, 0));
     Word row[] = {0, 4, 0, 0}, cross[] = {8, (Word)row, 1};
     Channel c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
@@ -158,10 +163,10 @@ static void unread_socket(Word ctx, Word cfg) {
     close(other);
 }
 
-static void blocked_writer(Word ctx, Word cfg, Word set, Channel ch) {
+static void blocked_writer(Word ctx, Word set, Channel ch) {
     Outcome halves;
     int fd;
-    int other = peer(ctx, cfg, &halves, &fd);
+    int other = peer(ctx, &halves, &fd);
     hirsel_core_socket_drop(ctx, halves.value);
     GOOD(10, halves.written, 42);
     char data[65536] = {0};
@@ -192,10 +197,10 @@ static void blocked_writer(Word ctx, Word cfg, Word set, Channel ch) {
     close(other);
 }
 
-static void live(Word ctx, Word cfg, Word set) {
+static void live(Word ctx, Word set) {
     Outcome a, b;
     int fd, other;
-    int left = peer(ctx, cfg, &a, &fd), right = peer(ctx, cfg, &b, &other);
+    int left = peer(ctx, &a, &fd), right = peer(ctx, &b, &other);
     GOOD(2, a.value, 1, 0);
     GOOD(2, b.value, 2, 8);
     GOOD(10, a.written, 1);
@@ -258,8 +263,8 @@ static void live(Word ctx, Word cfg, Word set) {
     pair(IO(6, (Word)&buf), 2, 0);
     assert(IO(6, (Word)&buf).error == 6 && IO(5, 2, (Word)&buf).error == 5);
     assert(IO(4, 2).error == OTHER(2));
-    left = peer(ctx, cfg, &a, &fd);
-    right = peer(ctx, cfg, &b, &other);
+    left = peer(ctx, &a, &fd);
+    right = peer(ctx, &b, &other);
     GOOD(1, a.value, 8);
     assert(IO(1, b.value, 8).error == OTHER(22));
     assert(hirsel_core_net_join(ctx, b.value, b.written, 0).error);
@@ -272,10 +277,10 @@ static void live(Word ctx, Word cfg, Word set) {
     close(right);
 }
 
-static void stamped(Word ctx, Word cfg, Word set) {
+static void stamped(Word ctx, Word set) {
     Outcome halves;
     int fd;
-    int other = peer(ctx, cfg, &halves, &fd);
+    int other = peer(ctx, &halves, &fd);
     int flags = SOF_TIMESTAMPING_SOFTWARE | SOF_TIMESTAMPING_RX_SOFTWARE |
                 SOF_TIMESTAMPING_TX_SOFTWARE | SOF_TIMESTAMPING_OPT_ID | SOF_TIMESTAMPING_OPT_TSONLY;
     int option_error = setsockopt(fd, SOL_SOCKET, SO_TIMESTAMPING, &flags, sizeof flags);
@@ -433,17 +438,18 @@ static void served(Word ctx, Word set) {
 }
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
+    (void)cfg;
     (void)out;
     Channel ch = hirsel_core_channel_new(ctx, 1, word, 0);
     assert(!ch.status && ch.sender);
     Word set = ch.sender;
     set = ok(IO(0, 77));
     assert(set && EMPTY(25).error == OTHER(22));
-    unread_socket(ctx, cfg);
-    blocked_writer(ctx, cfg, set, ch);
+    unread_socket(ctx);
+    blocked_writer(ctx, set, ch);
     connections(ctx, set, ch);
-    live(ctx, cfg, set);
-    stamped(ctx, cfg, set);
+    live(ctx, set);
+    stamped(ctx, set);
     served(ctx, set);
     served_closed(ctx, set);
     assert(!ok(EMPTY(24)));
