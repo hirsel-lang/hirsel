@@ -143,7 +143,7 @@ typedef struct {
     const void *directory_ops, *process_ops, *socket_activation;
     const hirsel_view (*secret_grants)[3];
     uint64_t secret_grants_len;
-    const void *secret_ops;
+    const uint64_t *sources;
     hirsel_view env_patterns;
     const void *env_ops, *exec_bindings;
     uint64_t exec_bindings_len;

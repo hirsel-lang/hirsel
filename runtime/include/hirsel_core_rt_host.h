@@ -225,8 +225,6 @@ typedef struct HirselCoreProcessOperations HirselCoreProcessOperations;
 extern const HirselCoreProcessOperations hirsel_core_os_process_ops;
 typedef struct HirselCoreSocketActivation HirselCoreSocketActivation;
 extern const HirselCoreSocketActivation hirsel_core_os_socket_activation;
-typedef struct HirselCoreSecretOperations HirselCoreSecretOperations;
-extern const HirselCoreSecretOperations hirsel_core_os_secret_ops;
 typedef struct HirselCoreCredOperations HirselCoreCredOperations;
 extern const HirselCoreCredOperations hirsel_core_os_cred_ops;
 typedef struct HirselCoreEnvOperations HirselCoreEnvOperations;
@@ -260,8 +258,8 @@ typedef struct {
     const HirselCoreSocketActivation *socket_activation;
     const HirselCoreView (*secret_grants)[3]; /* parameter, source label, patterns */
     size_t secret_grants_len;
-    /* Set to &hirsel_core_os_secret_ops for a sourced launch with Secrets. */
-    const HirselCoreSecretOperations *secret_ops;
+    /* Null, or a row count followed by the source rows that locate faults. */
+    const uint64_t *sources;
     HirselCoreView env_patterns;
     /* Set to &hirsel_core_os_env_ops for a sourced launch with Env. */
     const HirselCoreEnvOperations *env_ops;

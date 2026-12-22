@@ -2492,7 +2492,8 @@
     str x13, [x22, x12]
     sub x10, x10, #1
     b 4b
-5:  ldr x9, [x22, #16]
+5:  str x19, [x22, #144] // OsConfig.sources
+    ldr x9, [x22, #16]
     cbz x9, .Largs_done
     add x9, x22, #0x300, lsl #12
     ldp x10, x11, [x9]

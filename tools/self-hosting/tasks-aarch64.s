@@ -1091,6 +1091,7 @@
     mov x9, sp
     str x9, [x22, #8]
 .Largs_done:
+    str x19, [x22, #144] // OsConfig.sources
     mov x0, x22
     sub x1, x23, #4096
     mov x2, #1
