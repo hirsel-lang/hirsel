@@ -853,7 +853,10 @@ Outcome: success.
   whatever else reading those bytes back needs; it makes no name durable. `host.sync_dir(d)`
   returns `Ok(())` once every name in the directory `d` is rooted at that was created,
   renamed or removed before its issue survives a host crash in that state; names in its
-  subdirectories are not covered. A failed sync is an **unknown outcome**: which of those
+  subdirectories are not covered. `host.sync_dir_at(d, p)` is `host.sync_dir` for the directory
+  at `p` beneath `d`, or for `d` itself when `p` is `""` or `"."`. It follows no symbolic link in
+  any component and holds no handle afterwards. It gives `Denied` when a component is a link, is
+  not a directory or escapes `d`, and `NotFound` when one is absent. A failed sync is an **unknown outcome**: which of those
   bytes or names survive a crash is not known, and a later success of the same barrier
   says nothing about them. Each is a cancellation point at its issue only, and the host
   provider completes it at its issue ([CONC-7](tasks.md#conc-7-cancellation-points)), so

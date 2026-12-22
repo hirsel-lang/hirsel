@@ -265,9 +265,9 @@ pub fn name_changes_dir(d: Dir) -> Result[List[NameChange], IoError] waits {
 /// Which non-release operations `ServeGate` counts when `ArmStop` is armed:
 /// - `AllOps`: every non-release operation.
 /// - `WriteOrBarrier`: write opens, writes, zeroing, renames, removes,
-///   mkdir/mktemp, `sync`, and `sync_dir`.
-/// - `BarriersAndRenames`: `rename`, `rename_dir`, `sync`, and `sync_dir`.
-/// - `SyncDirs`: `sync_dir` directory barriers.
+///   mkdir/mktemp, `sync`, `sync_dir`, and `sync_dir_at`.
+/// - `BarriersAndRenames`: `rename`, `rename_dir`, `sync`, `sync_dir`, and `sync_dir_at`.
+/// - `SyncDirs`: `sync_dir` and `sync_dir_at` directory barriers.
 pub type GateScope: send = AllOps | WriteOrBarrier | BarriersAndRenames | SyncDirs
 
 /// Gate commands for `serve_tapped_gated`:
@@ -319,18 +319,18 @@ fn op_in_scope(op: DirOp, scope: GateScope) -> bool noalloc {
                 Mkdtemp(..) => true,
                 Mkstemp(..) => true,
                 Sync(..) => true,
-                SyncDir(..) => true,
+                SyncDir(..) | SyncDirAt(..) => true,
                 _ => false,
             },
             BarriersAndRenames => match op {
                 Rename(..) => true,
                 RenameDir(..) => true,
                 Sync(..) => true,
-                SyncDir(..) => true,
+                SyncDir(..) | SyncDirAt(..) => true,
                 _ => false,
             },
             SyncDirs => match op {
-                SyncDir(..) => true,
+                SyncDir(..) | SyncDirAt(..) => true,
                 _ => false,
             },
         },
@@ -387,6 +387,8 @@ fn gate_stop(fs: Fs, session: Session, c: Call[DirOp], op: DirOp, index: u64) ->
         ZeroAt(file: id, ..) => ("zero", file_handle(session, id).node, 0, 0),
         Sync(file: id) => ("sync", file_handle(session, id).node, 0, 0),
         SyncDir(dir: d) => ("sync_dir", dir_handle(session, d), 0, 0),
+        SyncDirAt(dir: d, path: 0) => ("sync_dir", dir_handle(session, d), 0, 0),
+        SyncDirAt(dir: d, path: n) => ("sync_dir", dir_handle(session, d), 1, n),
         Open(dir: d, path: n, ..) => ("open", dir_handle(session, d), 1, n),
         CreateExecutable(dir: d, path: n) => ("create_executable", dir_handle(session, d), 1, n),
         CreateLink(dir: d, path: n, ..) => ("create_link", dir_handle(session, d), 1, n),
@@ -407,6 +409,49 @@ fn gate_stop(fs: Fs, session: Session, c: Call[DirOp], op: DirOp, index: u64) ->
         }
     }
     GateStop(index, op: clone(kind), path: path_text(take raw))
+}
+
+// The directory a barrier covers: the handle's own for no path, "" and ".".
+fn sync_root(fs: Fs, session: Session, c: Call[DirOp], op: DirOp) -> Result[u64, IoError] {
+    let (dir, n) = match op {
+        SyncDir(dir: d) => (d, 0u64),
+        SyncDirAt(dir: d, path: n) => (d, n),
+        _ => return Error(Denied)
+    }
+    let base = dir_handle(session, dir)
+    if n == 0 || (n == 1 && payload(c, 1, n)? == b".") {
+        return Ok(base)
+    }
+    let p = read_name(c, 1, n)?
+    let node = target(fs, base, p)?
+    if fs.nodes[node].directory {
+        Ok(node)
+    } else {
+        Error(Denied)
+    }
+}
+
+fn sync_names(
+    mut fs: Fs,
+    mut session: Session,
+    mut plan: sim.world.Plan,
+    op: DirOp,
+    fault: Option[sim.world.Fault],
+    mut s: Served[DirOp],
+    take c: Call[DirOp],
+) {
+    let node = match sync_root(fs, session, c, op) {
+        Ok(node) => node,
+        Error(e) => {
+            refuse(mut s, take c, e)
+            return
+        }
+    }
+    let advanced = sync_commits(mut plan, fault)
+    if io_fault(fault) {
+        fs.failure = sim.world.sync_dir_failure(plan)
+    }
+    sync(mut fs, mut session, node, "sync_dir", fault, advanced, mut s, take c)
 }
 
 type ServeState {

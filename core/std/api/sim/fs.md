@@ -11,7 +11,8 @@ the returned image to inspect what survived. For I/O faults or a cut while an
 operation is in flight, use `provide.dir` and the lower-level `serve` variants.
 
 `host.sync` makes the current file bytes and length durable. `host.sync_dir`
-makes the direct children of that directory durable. `crash` recovers the
+makes the direct children of that directory durable, and `host.sync_dir_at`
+those of the directory it names. `crash` recovers the
 durable state, the prefix of later file changes selected by the plan, and a
 subset of the name changes inside that prefix. Directory entries point to
 inodes, so saving a name and saving the bytes it names are independent.
@@ -117,7 +118,7 @@ is unknown to the caller. The server returns when the mount closes.
 serves like `serve_tapped` and accepts `ServeGate` commands (`ArmStop(after,
 scope, fired)` and `Disarm`) on `gates` to freeze the mount before served op
 `after` within `GateScope` (`AllOps`, `WriteOrBarrier`, `BarriersAndRenames`,
-or `SyncDirs`, covering `rename`, `sync`, and `sync_dir`), replying `Closed`
+or `SyncDirs`, covering `rename`, `sync`, `sync_dir`, and `sync_dir_at`), replying `Closed`
 to op `after` and later ops, signaling `true` on `fired`, and publishing
 cumulative `GateCounts` to `ops`.
 
