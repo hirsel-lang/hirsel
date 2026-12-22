@@ -25,11 +25,6 @@ The corpus also checks `fixtures/ice-places-358-*.hirsel` with std. The store ca
 uses its package's manifest. Both malformed programs require diagnostics; the
 plain program with its reserved local renamed to `enc` must check.
 
-A run line may end in `evaluator-only:ENGINE,..` (engines `cranelift`, `llvm`): the case
-harness holds it under the evaluator, and each named native walker requires it to
-disagree. An engine's land that makes it agree removes that engine from the marker and
-its NOT-BUILT row in the same commit; the walker fails until it does.
-
 Every case is checked against the one core package, `core/core/`, as every program is.
 Use `// library: std` for std fixtures or `// library: runner` to load the runner
 and its dependencies from their package manifests. A refusal that a package's API owes
