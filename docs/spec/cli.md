@@ -1450,17 +1450,19 @@ A comment changes no function's code, so a build after one has `compiled` 0. The
 is a comment that moves an `assert` or another check to a new line. The function that prints
 that line number is compiled again.
 
-`hirsel build --self-profile` reports everything `--report-phases` does, and the cost of
-each phase as `profile NAME instructions_u=N heap_bytes=N` lines and `result.profile`, an
-array of `{"name", "instructions_u", "heap_bytes"}`. `instructions_u` counts the user-space
+`hirsel build --self-profile` (and `hirsel check --self-profile`, `hirsel test --self-profile`)
+reports everything `--report-phases` does, and the cost of each phase as
+`profile NAME instructions_u=N heap_bytes=N` lines and `result.profile`, an array of
+`{"name", "instructions_u", "heap_bytes"}`. `instructions_u` counts the user-space
 instructions of all the compiler's threads. It is null in JSON and left out of the line where
 the host does not allow the count or did not take it for the whole phase. `heap_bytes` is the
 change in the bytes the compiler's main thread holds, so it can be negative, and leaves out
 what its workers hold.
 
-`hirsel build --generate-trace FILE` writes the compile as Trace Event JSON, which Perfetto
-and `chrome://tracing` open. Times are microseconds from the start of the trace. `pid` is the
-compiler's process, and `tid` the thread that did the work. The categories are:
+`hirsel build --generate-trace FILE` (and `check` / `test`) writes the compile as Trace Event
+JSON, which Perfetto and `chrome://tracing` open. Times are microseconds from the start of the
+trace. `pid` is the compiler's process, and `tid` the thread that did the work. The categories
+are:
 
 | `cat` | Event |
 | --- | --- |
@@ -1470,9 +1472,10 @@ compiler's process, and `tid` the thread that did the work. The categories are:
 | `limit` | An instant event. The function in `args.unit` reached the limit the event names. It is empty for a constant evaluated outside any function. |
 
 `args.instructions_u` and `args.bytes` of the first three are the instructions the work took
-and the change in the bytes its thread holds. A `unit` or `pass` is written only when it
-crosses a multiple of 10 ms from the start, so short work appears as a sample. The limits
-are `const.steps`, `const.activations`, `const.bytes`, `const.memory` and `const.depth`
+and the change in the bytes its thread holds. A `unit` or `pass` is recorded directly for the
+first 512 events of a compile (so short warm edits emit unit events without needing to cross a
+10 ms boundary) and thereafter whenever it crosses a multiple of 10 ms from the start. The
+limits are `const.steps`, `const.activations`, `const.bytes`, `const.memory` and `const.depth`
 for a constant's evaluation, `rewrite.exploration` for the search of a rewrite and
 `attribution.budget` for a frame report. `otherData.dropped` counts the events
 the trace had no room for. A refused build writes the trace too, without its phases. Both flags need a Linux
@@ -1521,6 +1524,77 @@ line of totals and a `generic NAME requester=NAME origin=NAME KEY=N ...` line fo
 and `result.passes`: the bodies it visited and `changed`, the instructions before and after,
 the `code_bytes` emitted, the bodies where it reached its `limited` budget, and its time. A
 number the pass or tier does not measure is left out of the line and is null in JSON.
+
+`hirsel build`, `hirsel check` and `hirsel test` with `--report-phases` report where the
+compile spent its time and why it did the work, and do not answer from a saved outcome. A
+number that was not measured is null in JSON and left out of a line. Zero is a measurement.
+
+`result.stages` is an array of rows, and `stage NAME within=PARENT KEY=N ...` lines:
+
+| Member | Meaning |
+| --- | --- |
+| `name` | The stage. |
+| `within` | The stage it is part of, or null for a phase of the whole command. |
+| `elapsed_ns` | Time on the main thread. It is null for the parts of `bodies`, which threads share. |
+| `worker_work_ns` | Time summed over the threads that did the work. |
+| `queue_ns` | For work split over threads, the elapsed time beyond the busiest thread's. |
+| `instructions_u`, `heap_bytes` | As in `result.profile`, with `--self-profile` only. |
+| `bytes` | The size of what the stage read or wrote. |
+| `count` | How many items it handled. |
+
+The rows whose `within` is null add up to the command. They are `source_read_parse`, `check`,
+`lowering_passes` and `codegen` (or `lowering_codegen` when they interleave), `layout_link`,
+`save` and the other names in `result.phases`. The rows within `check` add up to it:
+
+| Stage | Work | `count` |
+| --- | --- | --- |
+| `imports` | Resolving packages, aliases and schemas. | Packages and aliases |
+| `headers_bindings` | Checking declarations and binding names. | Declarations |
+| `proof_read` | Loading the last check's saved proofs. | Proofs |
+| `keys_hashes` | Naming and hashing declarations to compare with the last check. | Names |
+| `bodies` | Replaying or checking function bodies. | Bodies |
+| `bodies_merge` | Joining what the threads found. | Bodies |
+| `generic_rounds` | Making the generic copies the last round asked for. | Rounds |
+| `ownership` | Move and borrow checking of bodies that did not replay. | Bodies |
+| `constants` | Evaluating constants and the checks of the whole program. | Constants |
+| `proof_write`, `parse_write` | Packing proofs and parsed files to save. | Items |
+| `unaccounted` | The rest of the check. | null |
+
+A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode`,
+`dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`.
+Their counts cover every round: `dependency_visits` counts the declarations the compared
+proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
+proof that asks for nothing replays without being unpacked.
+
+`result.invalidation` counts the bodies the check `reused`, by replaying their proofs, and
+`rechecked`. A body counts once however many rounds check it. `reasons` divides
+`rechecked` by reason:
+
+| Reason | The body was checked because |
+| --- | --- |
+| `unrecorded` | This check keeps no proofs, as in `hirsel test`. |
+| `no_saved_revision` | No earlier check of this program was saved. |
+| `environment_changed` | The compiler, the target or the settings changed. |
+| `new_body` | The last check did not have it. |
+| `body_changed`, `signature_changed` | Its own text changed. |
+| `dependency_changed` | A declaration it uses changed. |
+| `lookup_changed` | A name it looks up now finds something else. |
+| `instances_changed` | A generic copy it uses changed. |
+| `proof_unreadable`, `replay_failed` | Its saved proof could not be used. |
+
+`bodies` names the first 32 in source order as `{"name", "reason", "via"}`, where `via` is the
+declaration that caused it or null, and `unnamed` counts the rest. As text these are an
+`invalidation` line and `rechecked NAME reason=REASON via=NAME` lines.
+
+Each row of `result.cache` also has the time its tier took, as `queue_ns` (waiting for a lock),
+`connect_ns`, `transfer_ns` (requests that read), `validation_ns` (checking and unpacking what
+was read), `serialization_ns` (packing and signing), `upload_ns` (requests that write) and
+`blocking_ns`, the time the build waited on the tier for all of these.
+
+`hirsel test` reports the phases `plan`, `inputs`, `parse`, `check`, `case_check`, `lower`,
+`codegen`, `link`, `prepare` and `run`, once per package it builds, and one row per name in
+`result.stages`. Counters cover the compiler and not the processes that run tests.
+
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
 (see [profiling](profiling.md)). It changes the build identity and is not built remotely.

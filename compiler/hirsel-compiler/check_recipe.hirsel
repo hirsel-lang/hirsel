@@ -306,7 +306,234 @@ pub fn check_entry_counted(
     selected: Option[MemberEntry],
     mut rechecked: u64,
 ) -> Result[Checked, Refusal] {
-    check_selected(mut m, selected, mut rechecked, false)
+    let mut stats = compile_stats.no_check_stats()
+    check_selected(mut m, selected, mut rechecked, false, mut stats)
+}
+
+/// `check_entry` with an account of where the check spent its time.
+pub fn check_entry_observed(
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    mut stats: compile_stats.CheckStats,
+) -> Result[Checked, Refusal] {
+    let mut rechecked = 0u64
+    check_selected(mut m, selected, mut rechecked, false, mut stats)
+}
+
+fn check_selected(
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    mut rechecked: u64,
+    recipe: bool,
+    mut stats: compile_stats.CheckStats,
+) -> Result[Checked, Refusal] {
+    let (
+        take c,
+        entry,
+        take bases,
+    ) = resolve_member(mut m, selected, mut rechecked, recipe, false, mut stats)?
+    finish_member(m, take c, entry, take bases, selected)
+}
+
+fn resolve_member(
+    mut m: source.syntax.Module,
+    selected: Option[MemberEntry],
+    mut rechecked: u64,
+    recipe: bool,
+    declarations_only: bool,
+    mut stats: compile_stats.CheckStats,
+) -> Result[(Ctx, Option[u32], List[u32]), Refusal] {
+    rechecked = 0
+    check_declarations(m)?
+    payload_anchors(mut m)
+    env_types(mut m)?
+    let schemas = schema_variants(mut m)?
+    schema_paths(m, schemas)?
+    compile_stats.lap(mut stats, compile_stats.IMPORTS, list.len(m.packages) + list.len(m.aliases))
+    let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
+    let mut tys: List[types.TypeRow] = ir.empty_list()
+    ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
+    let mut generic = no_instances()
+    let mut headers = no_headers()
+    let mut settled: List[bool] = ir.empty_list()
+    let mut entered: List[bool] = ir.empty_list()
+    loop {
+        let mut c = context(
+            m,
+            replace(mut tys, ir.empty_list()),
+            replace(mut generic, no_instances()),
+            own,
+            mut headers,
+        )
+        c.entered = replace(mut entered, ir.empty_list())
+        if let Some(row) = view selected {
+            launch_rows(m, mut c, row)
+        }
+        let complete = list.is_empty(settled)
+        let outcome = round(
+            m,
+            mut c,
+            schemas,
+            selected,
+            mut headers,
+            mut settled,
+            recipe,
+            declarations_only,
+            mut stats,
+        )
+        rechecked = entered_count(c.entered)
+        let settle = !requested(c)
+        if settle && complete {
+            let (entry, local_base) = outcome?
+            return Ok((take c, entry, take local_base))
+        }
+        if settle {
+            ir.clear(mut settled)
+        } else {
+            instantiate(mut m, mut c.generic.instances)?
+            compile_stats.lap(mut stats, compile_stats.GENERICS, 1)
+        }
+        let _ = next_round(mut c, mut headers, mut entered, mut tys, mut generic, settle)
+    }
+}
+
+// With stable headers, a body that saw no pending instance cannot discover
+// another copy. Skip it only during discovery. The final round checks every body.
+fn round(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    schemas: List[source.syntax.Range],
+    selected: Option[MemberEntry],
+    mut headers: HeaderCache,
+    mut settled: List[bool],
+    recipe: bool,
+    declarations_only: bool,
+    mut stats: compile_stats.CheckStats,
+) -> Result[(Option[u32], List[u32]), Refusal] {
+    compile_stats.begin_round(mut stats)
+    let (entry, constant_end) = round_headers(m, mut c, schemas, selected, mut headers)?
+    let functions = list.len(m.functions)
+    compile_stats.lap(mut stats, compile_stats.HEADERS, functions)
+    let mut local_base: List[u32] = ir.empty_list()
+    let complete = list.is_empty(settled)
+    if declarations_only || requested(c) {
+        return Ok((entry, local_base))
+    }
+    while list.len(settled) < functions {
+        ir.push(mut settled, false)
+    }
+    let mut skip_moves: List[bool] = ir.empty_list()
+    let mut entered = 0u64
+    let parallel = check_bodies_parallel(
+        m,
+        mut c,
+        entry,
+        complete,
+        false,
+        mut settled,
+        mut local_base,
+        mut skip_moves,
+        mut entered,
+        mut stats,
+    )?
+    if option.is_none(parallel) {
+        for i in 0u64 .. functions {
+            if settled[i] {
+                continue
+            }
+            let f = m.functions[i]
+            ir.push(mut local_base, ir.narrow(list.len(c.local_ty)))
+            if (f.generics.len == 0 || f.codec_value) && !signature_only(f) {
+                c.generic.pending = false
+                compile_stats.start(mut stats)
+                let _ = inspect_body(m, mut c, i, entry)?
+                compile_stats.spent(mut stats, compile_stats.BODY_CHECK, 1, 0)
+                note_recheck(m, i, compile_stats.UNRECORDED, None, mut stats)
+                entered += 1
+                settled[i] = !c.generic.pending
+            }
+        }
+        compile_stats.lap_alone(mut stats, compile_stats.BODIES, entered)
+    }
+    discover_finalizers(m, mut c, complete)
+    // Move checking reads callee parameter modes, which a call awaiting its instance lacks.
+    if complete && !requested(c) {
+        round_moves(m, mut c, local_base, skip_moves, mut stats)?
+        kernel_bodies(m, c, local_base)?
+        validation_hook_graphs(m, c)?
+        round_tail(m, mut c, local_base, constant_end, selected)?
+        compile_stats.lap(mut stats, compile_stats.CONSTANTS, constant_end)
+        if let Some(row) = view selected {
+            if !requested(c) {
+                c.served = selected_authority(m, c, row, local_base, recipe)?
+            }
+        }
+    }
+    Ok((entry, local_base))
+}
+
+fn check_bodies_parallel(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    entry: Option[u32],
+    complete: bool,
+    inspect: bool,
+    mut settled: List[bool],
+    mut local_base: List[u32],
+    mut skip_moves: List[bool],
+    mut checked_count: u64,
+    mut stats: compile_stats.CheckStats,
+) -> Result[Option[bool], Refusal] {
+    let mut r = no_recording()
+    let mut work = no_lookup_work()
+    let mut reused_count = 0u64
+    check_bodies_recorded(
+        mut r,
+        m,
+        mut c,
+        entry,
+        complete,
+        inspect,
+        empty_rev_index(),
+        mut work,
+        mut settled,
+        mut local_base,
+        mut skip_moves,
+        mut checked_count,
+        mut reused_count,
+        mut stats,
+    )
+}
+
+fn round_moves(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    local_base: List[u32],
+    skip_moves: List[bool],
+    mut stats: compile_stats.CheckStats,
+) -> Result[(), Refusal] {
+    let functions = list.len(m.functions)
+    if list.len(skip_moves) == functions
+        && check_moves_parallel(m, mut c, local_base, skip_moves, false, mut stats)? {
+        compile_stats.lap(mut stats, compile_stats.OWNERSHIP, 0)
+        return Ok(())
+    }
+    let mut moved = 0u64
+    for i in 0u64 .. functions {
+        let f = m.functions[i]
+        if (f.generics.len == 0 || f.codec_value) && !signature_only(f) {
+            c.unit = f.unit
+            let end: u64 = if i + 1 == list.len(local_base) {
+                list.len(c.local_ty)
+            } else {
+                int.widen(local_base[i + 1])
+            }
+            moves(m, mut c, i, int.widen(local_base[i]), end)?
+            moved += 1
+        }
+    }
+    compile_stats.lap_alone(mut stats, compile_stats.OWNERSHIP, moved)
+    Ok(())
 }
 
 /// The function an export names: public, not generic, not a test, in the selected package.
@@ -387,7 +614,9 @@ fn replay_result(m: source.syntax.Module, c: Checked, t: u32) -> bool {
 
 pkg fn check_recipe(mut m: source.syntax.Module, entry: MemberEntry) -> Result[Checked, String] {
     let mut count = 0u64
-    let mut c = check_selected(mut m, Some(ir.dup(entry)), mut count, true) ?=> |r| ruled_text(r)
+    let mut stats = compile_stats.no_check_stats()
+    let mut c = check_selected(mut m, Some(ir.dup(entry)), mut count, true, mut stats)
+        ?=> |r| ruled_text(r)
     link_recipe_ops(m, mut c)?
     Ok(take c)
 }

@@ -489,6 +489,191 @@ fn a_compile_trace_names_a_reached_limit_and_leaves_the_executable_alone(root: D
     cli.contains("trace", cli.get(s, "limit.json"), "{\"name\":\"const.steps\",\"cat\":\"limit\"")
 }
 
+fn with_jobs(s: cli.Site, root: Dir, user: String, jobs: u64, line: String) -> cli.Ran waits {
+    let script = "HIRSEL_JOBS=\(jobs) HIRSEL_CACHE_DIR=\"$PWD/\(user)-cache\" exec \(cli.image_path(root)) \(line)"
+    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]
+    cli.finish(line, cli.start_words(s, "shell", take words))
+}
+
+fn counted(doc: std.json.Json, path: String) -> String {
+    match std.json.pointer(doc, path) {
+        Some(v) => match std.json.as_i64(v) {
+            Some(n) => "\(n)",
+            None => "null",
+        },
+        None => fail("no \(path)"),
+    }
+}
+
+// The phases divide the command, and the stages of the check divide the check. A stage that
+// is a whole phase has the counts of its profile.
+fn adds_up(doc: std.json.Json) {
+    let mut ended = 0u64
+    for i in 0u64 .. cli.count_at(doc, "/result/phases") {
+        ended += option.unwrap(cli.u64_at(doc, "/result/phases/\(i)/ns"))
+    }
+    let (mut whole, mut check, mut parts, mut top) = (0u64, 0u64, 0u64, 0u64)
+    for i in 0u64 .. cli.count_at(doc, "/result/stages") {
+        let at = "/result/stages/\(i)"
+        let ns = option.unwrap_or(cli.u64_at(doc, "\(at)/elapsed_ns"), 0)
+        match cli.text_at(doc, "\(at)/within") {
+            None => {
+                whole += ns
+                assert(cli.u64_at(doc, "\(at)/instructions_u") != Some(0))
+                for counter in ["instructions_u", "heap_bytes"] {
+                    cli.same(
+                        counter,
+                        counted(doc, "\(at)/\(counter)"),
+                        counted(doc, "/result/profile/\(top)/\(counter)"),
+                    )
+                }
+                top += 1
+                if cli.text_at(doc, "\(at)/name") == Some("check") {
+                    check = ns
+                }
+            },
+            Some(name) => {
+                if name == "check" {
+                    parts += ns
+                }
+            },
+        }
+    }
+    assert(check > 0 && parts == check && whole == ended)
+}
+
+// The number of workers moves times and never which stages ran or what a phase could count.
+fn same_stages(one: std.json.Json, two: std.json.Json) {
+    adds_up(one)
+    adds_up(two)
+    let mut names: List[List[String]] = [[], []]
+    for i in 0u64 .. cli.count_at(one, "/result/stages") {
+        list.push(mut names[0], option.unwrap(cli.text_at(one, "/result/stages/\(i)/name")))
+    }
+    for i in 0u64 .. cli.count_at(two, "/result/stages") {
+        let name = option.unwrap(cli.text_at(two, "/result/stages/\(i)/name"))
+        // One worker has nothing to join.
+        if name != "bodies_merge" || list.contains(names[0], name) {
+            list.push(mut names[1], take name)
+        }
+    }
+    let mut seen = ["", ""]
+    for i in 0u64 .. 2 {
+        string.join(mut seen[i], names[i], " ")
+    }
+    // One worker lowers and encodes each function in turn, so it times both as one.
+    let mut joined = string.new()
+    std.string.push_replaced(mut joined, seen[1], " lowering_passes codegen ", " lowering_codegen ")
+    cli.same("stages", seen[0], joined)
+}
+
+@test
+fn single_worker_and_warm_traces_keep_counters_and_stages(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "j1-parity")
+    cli.put(s, "app/main.hirsel", wide([]))
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
+    let _ = cli.pass(s, "lock app")
+
+    let r0 = with_jobs(s, root, "plain", 2, "build app -o untraced")
+    assert(r0.status == 0)
+    let r1 = with_jobs(
+        s,
+        root,
+        "j1",
+        1,
+        "build app --json --self-profile --generate-trace j1.trace.json -o out_j1",
+    )
+    assert(r1.status == 0)
+    let r2 = with_jobs(
+        s,
+        root,
+        "j2",
+        2,
+        "build app --json --self-profile --generate-trace j2.trace.json -o out_j2",
+    )
+    assert(r2.status == 0)
+    assert(cli.get_bytes(s, "out_j1") == cli.get_bytes(s, "untraced"))
+    assert(cli.get_bytes(s, "out_j2") == cli.get_bytes(s, "untraced"))
+    region r {
+        let Ok(d1) = std.json.parse(r, r1.out) else {
+            fail("j1 not JSON: \(r1.out)")
+        }
+        let Ok(d2) = std.json.parse(r, r2.out) else {
+            fail("j2 not JSON: \(r2.out)")
+        }
+        same_stages(d1, d2)
+        cli.same(
+            "rechecked", "\(option.unwrap(cli.u64_at(d1, "/result/invalidation/rechecked")))", "\(option.unwrap(cli.u64_at(d2, "/result/invalidation/rechecked")))",
+        )
+    }
+
+    // Warm 1-body edit: sub-10ms trace must still emit unit events and exact invalidation.
+    cli.put(s, "app/main.hirsel", wide([(0u64, "    42u64")]))
+    let rw = with_jobs(
+        s,
+        root,
+        "j1",
+        1,
+        "build app --json --self-profile --generate-trace warm.trace.json -o out_warm",
+    )
+    assert(rw.status == 0)
+    cli.contains("warm trace", cli.get(s, "warm.trace.json"), "\"cat\":\"unit\"")
+    region r {
+        let Ok(dw) = std.json.parse(r, rw.out) else {
+            fail("warm not JSON: \(rw.out)")
+        }
+        adds_up(dw)
+        assert(option.unwrap(cli.u64_at(dw, "/result/invalidation/reused")) > 0)
+        assert(cli.u64_at(dw, "/result/invalidation/rechecked") == Some(1))
+        cli.same(
+            "reason",
+            option.unwrap(cli.text_at(dw, "/result/invalidation/bodies/0/reason")),
+            "body_changed",
+        )
+    }
+
+    // `check --self-profile --generate-trace` and `test --self-profile --generate-trace`.
+    let rc = with_jobs(
+        s,
+        root,
+        "j1",
+        1,
+        "check app --json --self-profile --generate-trace check.trace.json",
+    )
+    assert(rc.status == 0)
+    region r {
+        let Ok(dc) = std.json.parse(r, rc.out) else {
+            fail("check not JSON: \(rc.out)")
+        }
+        assert(cli.count_at(dc, "/result/profile") > 0)
+        adds_up(dc)
+        assert(option.is_some(cli.u64_at(dc, "/result/invalidation/reused")))
+    }
+    cli.contains("check trace", cli.get(s, "check.trace.json"), "\"traceEvents\":")
+
+    cli.put(
+        s,
+        "app/main.hirsel",
+        "fn two() -> u64 {\n    2\n}\n\n@test\nfn ok() {\n    assert(two() == 2)\n}\n\npub fn main() -> Result[(), Exit] { Ok(()) }\n",
+    )
+    let rt = with_jobs(
+        s,
+        root,
+        "j1",
+        1,
+        "test app --all --json --self-profile --generate-trace test.trace.json",
+    )
+    assert(rt.status == 0)
+    region r {
+        let Ok(dt) = std.json.parse(r, rt.out) else {
+            fail("test not JSON: \(rt.out)")
+        }
+        assert(cli.count_at(dt, "/result/profile") > 0)
+        adds_up(dt)
+    }
+    cli.contains("test trace", cli.get(s, "test.trace.json"), "\"traceEvents\":")
+}
+
 @test
 fn a_profiled_run_builds_from_the_users_package_store_and_build_cache(root: Dir, x: Exec) waits {
     let s = cli.site(root, x, "prof-cache")

@@ -2,10 +2,13 @@
 // 4096 and a log of records at 69632. Work shorter than 10 ms is recorded only when it
 // crosses a multiple of 10 ms from the start, and all ones is an unknown count. Header words:
 //   0 log bytes used, 8 log capacity, 16 records dropped, 24 trace start,
-//   32 process counter descriptor plus one, 40 whether threads record their work.
+//   32 process counter descriptor plus one, 40 whether threads record their work,
+//   48 direct unit/pass records written, 56 process counter descriptor of the slower cores
+//   plus one, 64 the kernel's type for those cores, 0 where all cores are alike.
 // Slot words: 0 thread id, 8 counter descriptor plus one, then the open function at 16
 // and its open pass at 48, each as start (0 when closed), instructions, live bytes and
-// label length. The labels are at 128 and 640.
+// label length, and at 80 the counter descriptor of the slower cores plus one. The labels
+// are at 128 and 640.
 // Record words: 0 size, 8 kind, 16 thread, 24 start, 32 end, 40 instructions, 48 heap
 // bytes, 56 name length, 64 function length, then both texts padded to 8 bytes. Kinds:
 // 1 the process's counters at one instant, 2 a function, 3 a pass, 4 a limit reached.
@@ -14,14 +17,39 @@ const trace_request: Inline[u64, 2] = [0x545f4c4553524948, 0x31305f5f45434152]
 
 const trace_table: u64 = 0
 
-// User-space instructions of this thread, or of this process and every thread it
-// starts. Answers the descriptor plus one, or 0 where the kernel refuses.
+// "/sys/devices/cpu_atom/type"
+const slow_cores: Inline[
+    u64,
+    4,
+] = [0x7665642f7379732f, 0x7570632f73656369, 0x79742f6d6f74615f, 0x6570]
+
+// The kernel's type for the slower cores of a processor with two kinds, or 0.
 @private_kernel
-fn count_open(threads: bool) -> u64 noalloc {
+fn slow_type() -> u64 noalloc {
+    let text = rt.stack_alloc(16, 8)
+    let fd = rt.syscall(257, 0 - 100, rt.global(slow_cores), 0x80000, 0)
+    let mut kind = 0
+    if !failed(fd) {
+        let size = rt.syscall(0, fd, text, 16)
+        let closed = rt.syscall(3, fd)
+        let mut i = 0
+        while !failed(size) && i < size && rt.load8(text + i) >= 48 && rt.load8(text + i) < 58 {
+            kind = kind * 10 + rt.load8(text + i) - 48
+            i = i + 1
+        }
+    }
+    kind
+}
+
+// User-space instructions of this thread, or of this process and every thread it
+// starts, on the cores of type `kind`. Answers the descriptor plus one, or 0 where the
+// kernel refuses.
+@private_kernel
+fn count_open(threads: bool, kind: u64) -> u64 noalloc {
     let attr = rt.stack_alloc(96, 8)
     rt.zero(attr, 96)
     rt.store32(attr + 4, 96)
-    rt.store64(attr + 8, 1)
+    rt.store64(attr + 8, kind * 0x100000000 + 1)
     rt.store64(attr + 32, 3)
     rt.store64(
         attr + 40,
@@ -39,17 +67,55 @@ fn count_open(threads: bool) -> u64 noalloc {
     }
 }
 
-// A count the kernel never took, or took for only part of the time, is not a measurement.
+// Opens the counter kept at `at` and, where the cores differ, the one kept at `beside`. One
+// without the other would miss work, so neither is kept then.
 @private_kernel
-fn count_read(slot: u64) -> u64 noalloc {
+fn count_start(at: u64, beside: u64, threads: bool, kind: u64) noalloc {
+    let fast = count_open(threads, 0)
+    let slow = if kind == 0 || fast == 0 {
+        0
+    } else {
+        count_open(threads, kind)
+    }
+    if kind != 0 && fast != 0 && slow == 0 {
+        let closed = rt.syscall(3, fast - 1)
+        rt.store64(at, 0)
+    } else {
+        rt.store64(at, fast)
+    }
+    rt.store64(beside, slow)
+}
+
+// A count the kernel never took, or took for only part of the time, is not a measurement.
+// Work that moves between two kinds of core runs under one counter or the other, so their
+// running times together cover the time either was enabled. The two are opened and read a
+// few microseconds apart, which the comparison allows for.
+@private_kernel
+fn count_read(fast: u64, slow: u64) -> u64 noalloc {
     let row = rt.stack_alloc(24, 8)
-    if slot == 0
-        || rt.syscall(0, slot - 1, row, 24) != 24
-        || rt.load64(row + 16) == 0
-        || rt.load64(row + 8) != rt.load64(row + 16) {
+    let other = rt.stack_alloc(24, 8)
+    rt.zero(other, 24)
+    if fast == 0
+        || rt.syscall(0, fast - 1, row, 24) != 24
+        || (slow != 0 && rt.syscall(0, slow - 1, other, 24) != 24) {
         0xffffffffffffffff
     } else {
-        rt.load64(row)
+        let running = rt.load64(row + 16) + rt.load64(other + 16)
+        let enabled = if rt.load64(row + 8) < rt.load64(other + 8) {
+            rt.load64(other + 8)
+        } else {
+            rt.load64(row + 8)
+        }
+        let apart = if slow == 0 {
+            0
+        } else {
+            20000 + (enabled >> 8)
+        }
+        if running == 0 || running + apart < enabled {
+            0xffffffffffffffff
+        } else {
+            rt.load64(row) + rt.load64(other)
+        }
     }
 }
 
@@ -125,7 +191,16 @@ fn trace_close(t: u64, s: u64, w: u64, now: u64, count: u64, heap: u64) noalloc 
     if start != 0 {
         rt.store64(s + w, 0)
         let began = rt.load64(t + 24)
-        if quotient(start - began, 10000000) != quotient(now - began, 10000000) {
+        let crossed = quotient(start - began, 10000000) != quotient(now - began, 10000000)
+        let mut keep = crossed
+        if !keep {
+            let seen = rt.atomic_load64(t + 48, Acquire)
+            if seen < 512 {
+                let _ = rt.atomic_cas64(t + 48, seen, seen + 1, AcqRel)
+                keep = true
+            }
+        }
+        if keep {
             let from = rt.load64(s + w + 8)
             let instructions = if from == 0xffffffffffffffff || count == 0xffffffffffffffff {
                 0xffffffffffffffff
@@ -204,7 +279,10 @@ fn trace_slot(t: u64, thread: u64) -> u64 noalloc {
             if rt.load64(p + 8) != 0 {
                 let closed = rt.syscall(3, rt.load64(p + 8) - 1)
             }
-            rt.store64(p + 8, count_open(false))
+            if rt.load64(p + 80) != 0 {
+                let closed = rt.syscall(3, rt.load64(p + 80) - 1)
+            }
+            count_start(p + 8, p + 80, false, rt.load64(t + 64))
             rt.store64(p + 16, 0)
             rt.store64(p + 40, 0)
             rt.store64(p + 48, 0)
@@ -233,7 +311,7 @@ fn trace_note(op: u64, text: u64, n: u64) noalloc {
                 thread,
                 now,
                 now,
-                count_read(rt.load64(t + 32)),
+                count_read(rt.load64(t + 32), rt.load64(t + 56)),
                 live_bytes(),
                 text,
                 0,
@@ -243,7 +321,7 @@ fn trace_note(op: u64, text: u64, n: u64) noalloc {
         } else if rt.load64(t + 40) != 0 {
             let s = trace_slot(t, thread)
             if s != 0 {
-                let count = count_read(rt.load64(s + 8))
+                let count = count_read(rt.load64(s + 8), rt.load64(s + 80))
                 let heap = live_bytes()
                 if op == 4 {
                     let m = if rt.load64(s + 16) == 0 {
@@ -299,13 +377,15 @@ fn trace_packet(data: u64, size: u64) -> u64 noalloc {
             fresh
         } else {
             if t == 0 {
-                rt.store64(fresh + 32, count_open(true))
+                rt.store64(fresh + 64, slow_type())
+                count_start(fresh + 32, fresh + 56, true, rt.load64(fresh + 64))
             }
             rt.store64(fresh, 0)
             rt.store64(fresh + 8, 268435456 - 69632)
             rt.store64(fresh + 16, 0)
             rt.store64(fresh + 24, clock.value)
             rt.store64(fresh + 40, value)
+            rt.store64(fresh + 48, 0)
             rt.store64(rt.global(trace_table), fresh)
             rt.store64(data + 16, 0)
             trace_note(5, 0, 0)

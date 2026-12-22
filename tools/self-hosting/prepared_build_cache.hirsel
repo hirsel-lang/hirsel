@@ -1510,27 +1510,13 @@ fn depot_session(depot: Depot, seconds: Option[u64]) -> DepotSession {
         Some(n) => int.saturating_add(host.mono_ns(depot.network.clock), n * 1000000000),
         None => 18446744073709551615u64,
     }
-    let traffic = build_report.Traffic(requests: 0, received: Some(0), sent: Some(0))
+    let traffic = build_report.Traffic(
+        requests: 0,
+        received: Some(0),
+        sent: Some(0),
+        timings: Some(build_report.no_timings()),
+    )
     DepotSession(line: None, until, failure: None, traffic)
-}
-
-fn count_moved(mut total: Option[u64], n: u64) {
-    if let Some(before) = total {
-        total = Some(before + n)
-    }
-}
-
-fn count_traffic(mut total: build_report.Traffic, more: build_report.Traffic) {
-    total.requests += more.requests
-    count_moved(mut total.received, option.unwrap_or(more.received, 0))
-    count_moved(mut total.sent, option.unwrap_or(more.sent, 0))
-}
-
-fn asked_bytes(want: depot_cache.Ask) -> u64 {
-    match view want.body {
-        Some(data) => list.len(data),
-        None => 0,
-    }
 }
 
 fn depot_answer(
@@ -1590,15 +1576,22 @@ fn depot_answer(
         let reused = option.is_some(session.line)
         let mut line = match replace(mut session.line, None) {
             Some(take open) => take open,
-            None => prepared_run.open_line(
-                depot.network,
-                at.0,
-                at.1,
-                at.3,
-                settings.limits.connect_s * 1000000000,
-                settings.limits.read_s * 1000000000,
-                session.until,
-            )?,
+            None => {
+                let from = host.mono_ns(depot.network.clock)
+                let open = prepared_run.open_line(
+                    depot.network,
+                    at.0,
+                    at.1,
+                    at.3,
+                    settings.limits.connect_s * 1000000000,
+                    settings.limits.read_s * 1000000000,
+                    session.until,
+                )
+                let mut tm = session_timings(session)
+                build_report.add_timing(mut tm.connect_ns, since(depot, from))
+                session.traffic.timings = Some(tm)
+                (take open)?
+            },
         }
         session.traffic.requests += 1
         count_moved(mut session.traffic.sent, asked_bytes(want))
@@ -1639,7 +1632,18 @@ fn depot_ask(
     mut session: DepotSession,
     want: depot_cache.Ask,
 ) -> Result[depot_cache.Answer, String] waits {
+    let from = host.mono_ns(depot.network.clock)
+    let connected = option.unwrap_or(session_timings(session).connect_ns, 0)
     let answer = depot_answer(depot, mut session, want)
+    let mut tm = session_timings(session)
+    let connecting = option.unwrap_or(tm.connect_ns, 0) - connected
+    let moving = int.saturating_sub(since(depot, from), connecting)
+    if option.is_some(want.body) {
+        build_report.add_timing(mut tm.upload_ns, moving)
+    } else {
+        build_report.add_timing(mut tm.transfer_ns, moving)
+    }
+    session.traffic.timings = Some(tm)
     match view answer {
         Ok(Answer(status, body, ..)) => {
             count_moved(mut session.traffic.received, list.len(body))
@@ -1689,6 +1693,7 @@ pub fn depot_receive(
         )
         return (take page, "paused")
     }
+    let began = host.mono_ns(depot.network.clock)
     let mut session = depot_session(depot, None)
     let found = depot_cache.receive(
         depot.remote,
@@ -1699,6 +1704,11 @@ pub fn depot_receive(
         },
     )
     end_depot(mut session)
+    let mut tm = session_timings(session)
+    let wall = since(depot, began)
+    build_report.add_timing(mut tm.validation_ns, int.saturating_sub(wall, network_ns(tm)))
+    build_report.add_timing(mut tm.blocking_ns, wall)
+    session.traffic.timings = Some(tm)
     count_traffic(mut traffic, session.traffic)
     let mut reason = "absent"
     if let Some(why) = view session.failure {
@@ -1752,16 +1762,21 @@ pub fn depot_publish(
             at += size
         }
     }
+    let began = host.mono_ns(depot.network.clock)
     let mut session = depot_session(depot, Some(depot.remote.settings.limits.drain_s))
     let until = session.until
     let mut lock: Option[HostFile] = None
     if let Directory(path) = view depot.remote.settings.endpoint {
+        let asked = host.mono_ns(depot.network.clock)
         match lock_depot(depot, path) {
             Ok(take held_lock) => {
                 lock = Some(take held_lock)
+                let mut tm = session_timings(session)
+                build_report.add_timing(mut tm.queue_ns, since(depot, asked))
+                session.traffic.timings = Some(tm)
             },
             Error(why) => {
-                string.push(mut notes, "hirsel: nothing was uploaded: \(why)\n")
+                string.push(mut notes, "hirsel: nothing was uploaded: \(why)\n");
                 return
             },
         }
@@ -1781,6 +1796,11 @@ pub fn depot_publish(
         },
     )
     end_depot(mut session)
+    let mut tm = session_timings(session)
+    let wall = since(depot, began)
+    build_report.add_timing(mut tm.serialization_ns, int.saturating_sub(wall, network_ns(tm)))
+    build_report.add_timing(mut tm.blocking_ns, wall)
+    session.traffic.timings = Some(tm)
     count_traffic(mut traffic, session.traffic)
     if let Some(take file) = take lock {
         release_lock(take file)
@@ -1889,7 +1909,7 @@ fn serve_kit_archive(
     }
     let program = depot_cache.Program(base: take key, name: clone(b"kit"), source: take seed)
     let mut notes = ""
-    let mut traffic = build_report.Traffic(requests: 0, received: Some(0), sent: Some(0))
+    let mut traffic = build_report.traffic(0, Some(0), Some(0))
     if publishing {
         if option.is_none(depot.signer) {
             return Ok(sh_err(3, "this user has no signing key for the remote cache"))

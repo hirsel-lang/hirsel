@@ -1200,6 +1200,7 @@ fn run_check_workers(
     recording: Recording,
     idx: RevIndex,
     work: LookupWork,
+    observe: bool,
 ) -> Option[List[Bytes]] {
     let n = list.len(jobs)
     let base_tys = list.len(c.tys)
@@ -1207,6 +1208,12 @@ fn run_check_workers(
     native.par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
+            let began = if observe {
+                native.clock_ns()
+            } else {
+                0u64
+            }
+            let mut wstats = compile_stats.check_stats(observe)
             let mut wc = worker_ctx(c)
             let mut own = worker_index(idx)
             let mut proofs: Bytes = ir.empty_list()
@@ -1248,6 +1255,7 @@ fn run_check_workers(
                         recording,
                         work,
                         mut proofs,
+                        mut wstats,
                     ) {
                         Error(take r) => {
                             put_u8(mut buf, 1u8)
@@ -1343,7 +1351,13 @@ fn run_check_workers(
                     }
                 }
             }
-            ir.extend(mut buf, proofs)
+            if observe {
+                put_u64(mut buf, list.len(proofs))
+                ir.extend(mut buf, proofs)
+                compile_stats.put_worker(mut buf, wstats, native.clock_ns() - began)
+            } else {
+                ir.extend(mut buf, proofs)
+            }
             take buf
         },
     )
@@ -1540,37 +1554,6 @@ fn apply_body_delta(
 // - `Ok(Some(moves_done))` when all bodies merged cleanly (with `moves_done == true`
 //   meaning `moves` also completed and merged in canonical order)
 // - `Error(r)` on a fail-fast refusal in strict canonical function order.
-fn check_bodies_parallel(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    entry: Option[u32],
-    complete: bool,
-    inspect: bool,
-    mut settled: List[bool],
-    mut local_base: List[u32],
-    mut skip_moves: List[bool],
-    mut checked_count: u64,
-) -> Result[Option[bool], Refusal] {
-    let mut r = no_recording()
-    let mut work = no_lookup_work()
-    let mut reused_count = 0u64
-    check_bodies_recorded(
-        mut r,
-        m,
-        mut c,
-        entry,
-        complete,
-        inspect,
-        empty_rev_index(),
-        mut work,
-        mut settled,
-        mut local_base,
-        mut skip_moves,
-        mut checked_count,
-        mut reused_count,
-    )
-}
-
 fn check_bodies_recorded(
     mut recording: Recording,
     m: source.syntax.Module,
@@ -1585,6 +1568,7 @@ fn check_bodies_recorded(
     mut skip_moves: List[bool],
     mut checked_count: u64,
     mut reused_count: u64,
+    mut stats: compile_stats.CheckStats,
 ) -> Result[Option[bool], Refusal] {
     if !list.is_empty(c.inspection.refusals) {
         return Ok(None)
@@ -1624,6 +1608,12 @@ fn check_bodies_recorded(
     }
     let base_tys = list.len(c.tys)
     let base_inst = list.len(c.generic.instances.rows)
+    let obs = stats.enabled
+    let began = if obs {
+        native.clock_ns()
+    } else {
+        0u64
+    }
     let Some(
         take bufs,
     ) = run_check_workers(
@@ -1637,9 +1627,16 @@ fn check_bodies_recorded(
         recording,
         idx,
         work,
+        obs,
     ) else {
         return Ok(None)
     }
+    let wall = if obs {
+        native.clock_ns() - began
+    } else {
+        0u64
+    }
+    compile_stats.lap(mut stats, compile_stats.BODIES, njobs)
     let mut cursors: List[u64] = list.with_capacity(workers)
     let mut remaps: List[List[u32]] = list.with_capacity(workers)
     let mut copies: List[List[u32]] = list.with_capacity(workers)
@@ -1811,7 +1808,22 @@ fn check_bodies_recorded(
         ir.push(mut skip_moves, skip)
         next_fn += 1
     }
-    if recording.enabled && complete && !requested(c) {
+    if obs {
+        let mut spent = 0u64
+        let mut slowest = 0u64
+        for w in 0u64 .. workers {
+            let mut pos = cursors[w]
+            let end = par_rd_u64(bufs[w], mut pos, mut ok) + pos
+            if recording.enabled && complete && !requested(c) {
+                ir.push(mut recording.fresh, ir.dup(ir.slice_list(bufs[w], pos, end)))
+            }
+            let wt = compile_stats.add_worker(mut stats, bufs[w], end)
+            spent += wt
+            slowest = order.max(slowest, wt)
+        }
+        compile_stats.add_section(mut stats.bodies, spent, int.saturating_sub(wall, slowest))
+        compile_stats.lap(mut stats, compile_stats.MERGE, njobs)
+    } else if recording.enabled && complete && !requested(c) {
         for w in 0u64 .. workers {
             ir.push(
                 mut recording.fresh,
@@ -1829,6 +1841,7 @@ fn run_move_workers(
     jobs: List[u64],
     inspect: bool,
     workers: u64,
+    observe: bool,
 ) -> Option[List[Bytes]] {
     let n = list.len(jobs)
     let nlb = list.len(local_base)
@@ -1837,6 +1850,11 @@ fn run_move_workers(
     native.par_map(
         workers,
         scoped fn(w: u64) -> Bytes {
+            let began = if observe {
+                native.clock_ns()
+            } else {
+                0u64
+            }
             let mut wc = move_worker_ctx(c)
             let mut buf: Bytes = list.with_capacity(4096)
             let mut blk = w
@@ -1874,6 +1892,9 @@ fn run_move_workers(
                 }
             }
             put_u8(mut buf, 0u8)
+            if observe {
+                put_u64(mut buf, native.clock_ns() - began)
+            }
             take buf
         },
     )
@@ -1885,6 +1906,7 @@ fn check_moves_parallel(
     local_base: List[u32],
     skip_moves: List[bool],
     inspect: bool,
+    mut stats: compile_stats.CheckStats,
 ) -> Result[bool, Refusal] {
     let mut jobs: List[u64] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
@@ -1912,11 +1934,24 @@ fn check_moves_parallel(
     if workers <= 1 {
         return Ok(false)
     }
-    let Some(take bufs) = run_move_workers(m, c, local_base, jobs, inspect, workers) else {
+    let obs = stats.enabled
+    let began = if obs {
+        native.clock_ns()
+    } else {
+        0u64
+    }
+    let Some(take bufs) = run_move_workers(m, c, local_base, jobs, inspect, workers, obs) else {
         return Ok(false)
     }
     let mut found: List[(u64, Refusal)] = ir.empty_list()
     let mut ok = true
+    let wall = if obs {
+        native.clock_ns() - began
+    } else {
+        0u64
+    }
+    let mut spent = 0u64
+    let mut slowest = 0u64
     for w in 0u64 .. workers {
         let mut pos = 0u64
         loop {
@@ -1934,6 +1969,15 @@ fn check_moves_parallel(
             }
             ir.push(mut found, (idx, take r))
         }
+        if obs {
+            let wt = par_rd_u64(bufs[w], mut pos, mut ok)
+            spent += wt
+            slowest = order.max(slowest, wt)
+        }
+    }
+    if obs {
+        let queued = int.saturating_sub(wall, slowest)
+        compile_stats.add_section(mut stats.ownership, spent, queued)
     }
     list.sort_stable(
         mut found,

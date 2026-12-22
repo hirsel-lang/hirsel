@@ -21,6 +21,8 @@ pub type Counts {
     started: u64,
     // The same phases with their counters, when the build asked for them.
     profile: List[build_trace.Phase],
+    stages: List[compile_stats.StageRow],
+    invalidation: Option[compile_stats.Invalidation],
     // Nanoseconds of compile work by kind, summed over workers.
     spans: List[(String, u64)],
     // What each compiler pass did to the bodies this build compiled.
@@ -116,6 +118,7 @@ pub type NativeBuild {
 
 pub type PackageTarget =
     CheckMember
+    | CheckObserved
     | BuildMember(
         // The directory a manifest `Exec` policy path is read from.
         workspace: Dir,
@@ -130,6 +133,7 @@ pub type PackageTarget =
         charge_report: Option[String],
         report_reach: bool,
         census: bool,
+        observe: bool,
     )
 
 // Bind the installed tools before opening a request store or handing an
@@ -212,6 +216,7 @@ pub fn build_target(
         charge_report: clone(charge_report),
         report_reach: report_reach,
         census: census,
+        observe: false,
     ))
 }
 
@@ -562,60 +567,6 @@ pub fn remotes(
     ))
 }
 
-pub type WatchCheckCache =
-    NoStore
-    | DefaultStore(self_host.BuildCache, Remotes)
-    | PublicationStore(self_host.BuildCache, Remotes)
-    | Watching(WatchRows, WatchRows)
-
-pub fn watch_check_cache() -> WatchCheckCache {
-    Watching(map.new(), map.new())
-}
-
-// Only the preceding cycle may seed a member. Removed members and failed
-// captures disappear even when compilation never reached the checker.
-pub fn begin_watch_cycle(mut cache: WatchCheckCache) {
-    let Watching(_, take current) = replace(mut cache, NoStore) else {
-        fail("expected watch cache")
-    }
-    cache = Watching(take current, map.new())
-}
-
-fn begin_check(
-    mut cache: WatchCheckCache,
-    member: String,
-    part: CheckPart,
-) -> Option[WatchRevision] {
-    if let Watching(..) = view cache {
-        let Watching(take before, take now) = replace(mut cache, NoStore) else {
-            fail("watch cache")
-        }
-        let mut prior = take before
-        let mut current = take now
-        let key = (clone(member), part)
-        let previous = map.remove(mut prior, key)
-        // Every early refusal leaves a closed, non-replayable entry.
-        map.insert(mut current, take key, RejectedRevision)
-        cache = Watching(take prior, take current)
-        return take previous
-    }
-    None
-}
-
-fn publish_check(
-    mut cache: WatchCheckCache,
-    member: String,
-    part: CheckPart,
-    take checked: WatchRevision,
-) {
-    let Watching(take prior, take now) = replace(mut cache, NoStore) else {
-        fail("watch cache")
-    }
-    let mut current = take now
-    map.insert(mut current, (clone(member), part), take checked)
-    cache = Watching(take prior, take current)
-}
-
 pub fn compile_package(
     tools: Dir,
     mut cache: WatchCheckCache,
@@ -638,7 +589,8 @@ pub fn compile_request(
 ) -> PackageOutcome waits {
     let started = native.boundary()
     let mut total = list.len(capture) + list.len(std_bytes)
-    let mut census = false
+    let mut census = false;
+    let mut observe = false
     let mut charge_report: Option[String] = None
     let mut n_place: Option[u64] = None
     let mut dirs: Option[(Dir, Dir)] = None
@@ -658,6 +610,10 @@ pub fn compile_request(
         bool,
     ) = match take target {
         CheckMember => (None, [], None, None, None, false),
+        CheckObserved => {
+            observe = true;
+            (None, [], None, None, None, false)
+        },
         BuildMember(
             workspace: dir,
             sources: captured,
@@ -670,9 +626,11 @@ pub fn compile_request(
             charge_report: take path_out,
             report_reach: report,
             census: frames,
+            observe: obs,
         ) => {
-            n_place = place
-            census = frames
+            n_place = place;
+            census = frames;
+            observe = obs
             dirs = Some((dir, captured))
             charge_report = take path_out
             total += list.len(image.shell.bytes)
@@ -709,6 +667,7 @@ pub fn compile_request(
                     ParentCheck,
                     false,
                     0,
+                    false,
                     false,
                 ) {
                     Accepted(_, _) => {}
@@ -792,9 +751,10 @@ pub fn compile_request(
         report_reach,
         started,
         census,
+        observe,
     )
     if checking {
-        compute_checked(take outcome, capture, member, std_bytes)
+        begun(compute_checked(take outcome, capture, member, std_bytes), started)
     } else {
         begun(take outcome, started)
     }
@@ -861,6 +821,7 @@ fn compile_input(
     report_reach: bool,
     started: u64,
     census: bool,
+    observe: bool,
 ) -> PackageOutcome waits {
     let root_hex = self_host.content_hex(source_content)
     let mut input = take input
@@ -874,7 +835,7 @@ fn compile_input(
     }
     let required = option.is_some(view code_store)
     let storage = member_store(cache, take code_store)
-    let (release, observe, prof_markers) = match view native_plan {
+    let (release, evidence, prof_markers) = match view native_plan {
         Some(plan) => (plan.release, plan.emit_evidence && !checking, plan.prof_markers),
         None => (false, false, false),
     }
@@ -1200,8 +1161,10 @@ fn compile_input(
             return input_refusal(root_hex, why)
         }
     }
-    let mut discover = 0u64
+    let mut discover = 0u64;
     let mut facts_ns = 0u64
+    let mut stats = compile_stats.begun(observe, parsed_at)
+    compile_stats.lap(mut stats, compile_stats.IMPORTS, list.len(m.packages))
     let mut at = native.clock_ns()
     let next = if record && list.is_empty(m.faults) {
         check.checkpoint_input(m, Some(clone(entry)))
@@ -1209,12 +1172,14 @@ fn compile_input(
         check.no_checkpoint()
     }
     native.lap(mut at, mut facts_ns)
+    compile_stats.lap(mut stats, compile_stats.KEYS, 0)
     let (chosen_rev, take facts) = if let Some(store) = view storage {
         prepared_run.prior_check_revision(store, history, root_hex, next, record)
     } else {
         (None, prepared_run.UncheckedRevision)
     }
     native.lap(mut at, mut discover)
+    compile_stats.lap(mut stats, compile_stats.PROOF_READ, 0)
     if revision != None && !checking {
         let resumed = match view facts {
             prepared_run.UncheckedRevision => 0u64,
@@ -1245,6 +1210,7 @@ fn compile_input(
         // Instance admission walks checked body edges. Keep them for this
         // request without resuming a prior checker or retaining its session.
         let mut fresh = check.session()
+        fresh.stats = take stats
         match check.check_session_refusals_counted(
             mut fresh,
             mut m,
@@ -1256,20 +1222,28 @@ fn compile_input(
             Error(take refusals) => Error(take refusals),
         }
     } else if record && list.is_empty(m.faults) {
-        check.check_checkpoint_from(
+        check.check_checkpoint_observed(
             mut checkpoint,
             take next,
             mut m,
             Some(entry),
             mut counts.rechecked,
+            take stats,
         )
     } else if release || !list.is_empty(m.faults) || !watching && revision == None {
-        check.check_refusals_counted(mut m, Some(entry), checking, mut counts.rechecked)
+        check.check_refusals_observed(
+            mut m,
+            Some(entry),
+            checking,
+            mut counts.rechecked,
+            take stats,
+        )
     } else {
         let mut sess = match take session {
             Some(take resident) => take resident,
             None => check.resume(take rows),
         }
+        sess.stats = take stats
         let res = check.check_session_refusals_counted(
             mut sess,
             mut m,
@@ -1325,11 +1299,14 @@ fn compile_input(
         }
     }
     native.lap(mut save_at, mut facts_ns)
+    compile_stats.lap(mut checked.stats, compile_stats.PARSE_WRITE, 0)
     if checking {
         if started != 0 {
             counts
-                .phases = [("parse", parsed_at - started), ("check", native.clock_ns() - parsed_at)]
+                .phases = [("parse", parsed_at - started), ("check", native.boundary() - parsed_at)]
         }
+        counts.started = started
+        finish_check_telemetry(mut counts, checked.stats)
         // A dependency's own check gives its advice.
         for d in check.discarded_cleanups(m, checked, Some(input.selected)) {
             list.push(
@@ -1381,14 +1358,17 @@ fn compile_input(
     let mut uploaded = 0u64
     let mut looked_up = false
     let mut ours = 0u64
-    let mut traffic = build_report.Traffic(requests: 0, received: Some(0), sent: Some(0))
+    let mut traffic = build_report.traffic(0, Some(0), Some(0));
+    let mut load_disk_ns: Option[u64] = None
     let saved_before = !list.is_empty(history)
     if revision != None {
         at = native.clock_ns()
         if let Some(store) = view storage {
             previous = prepared_run.prior_members(store, history, chosen_rev)
         }
+        let before = discover
         native.lap(mut at, mut discover)
+        load_disk_ns = Some(discover - before)
         if let Some((depot, program)) = view remote {
             let (
                 take all,
@@ -1556,8 +1536,8 @@ fn compile_input(
     }
     code.omit_frames = release
     let remarks = census || prof_markers
-    native.configure_reports(mut code, observe, remarks)
-    if record && !observe && !remarks {
+    native.configure_reports(mut code, evidence, remarks)
+    if record && !evidence && !remarks {
         native.resume_lowering(mut code, checked, checkpoint, take lowering)
     }
     native.lap(mut at, mut discover)
@@ -1569,7 +1549,7 @@ fn compile_input(
                 runtime_sha256: clone(digest),
                 origin: compiler_flags_core.CompiledHere,
             ))
-            if observe {
+            if evidence {
                 counts
                     .evidence_json = match placed_report(
                     counts,
@@ -1769,6 +1749,8 @@ fn compile_input(
                 list.push(mut ends, ("report", native.boundary()))
             }
             counts.phases = native.phase_spans(started, ends)
+            counts.started = started
+            finish_build_telemetry(mut counts, checked.stats, load_disk_ns, waited, list.len(image))
             Accepted(take counts, take image)
         },
         Error(why) => Failed(70, clone(why)),

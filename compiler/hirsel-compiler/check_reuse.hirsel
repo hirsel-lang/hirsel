@@ -7,7 +7,8 @@ pub type Session {
     revision: u64,
     lookup_context: Option[Digest],
     history: List[CachedBody],
-    history_next: u64
+    history_next: u64,
+    stats: compile_stats.CheckStats
 }
 
 pub fn session() -> Session {
@@ -19,6 +20,7 @@ pub fn session() -> Session {
         lookup_context: None,
         history: ir.empty_list(),
         history_next: 0,
+        stats: compile_stats.no_check_stats(),
     )
 }
 
@@ -373,6 +375,18 @@ fn dependency_cause(
         return EnvironmentChanged
     }
     DependencyChanged(dep: label)
+}
+
+fn recheck_cause(cause: BodyCause) -> (u64, Option[String]) {
+    match cause {
+        NewBody => (compile_stats.NEW_BODY, None),
+        SignatureChanged => (compile_stats.SIGNATURE, None),
+        BodyChanged => (compile_stats.BODY_CHANGED, None),
+        DependencyChanged(dep) => (compile_stats.DEPENDENCY, Some(ir.dup(dep))),
+        LookupChanged(name) => (compile_stats.LOOKUP, Some(ir.dup(name))),
+        EnvironmentChanged => (compile_stats.ENVIRONMENT, None),
+        Unchanged => (compile_stats.REPLAY_FAILED, None),
+    }
 }
 
 fn diagnose_body(s: Session, key: BodyKey) -> (Option[u64], BodyCause) {
@@ -1545,9 +1559,12 @@ fn round_with_session(
 ) -> Result[(Option[u32], List[u32], RevisionDiagnosis), Refusal] {
     let inspect = purpose == InspectAll || purpose == RefusalCase
     let one_shot = purpose == RefusalCase || purpose == OneShotFailFast
+    compile_stats.begin_round(mut s.stats)
     c.inspection.enabled = inspect
     c.inspection.source_only = inspect && prelude(m) == None && staged_prelude(m) == None
     let (entry, constant_end) = round_headers(m, mut c, schemas, selected, mut headers)?
+    let declared = list.len(m.records) + list.len(m.sums) + list.len(m.functions)
+    compile_stats.lap(mut s.stats, compile_stats.HEADERS, declared)
     work.rounds += 1
     settle_keys(mut c, mut work)
     // As in `round`: while headers still request copies no body is checked, and a
@@ -1572,8 +1589,11 @@ fn round_with_session(
         }
         bindings = Some(d)
         same_bindings = s.lookup_context == Some(d)
-        if recorded { begin_proofs(m, c, mut s.recording, d, complete) }
+        if recorded {
+            begin_proofs(m, c, mut s.recording, d, complete)
+        }
     }
+    compile_stats.lap(mut s.stats, compile_stats.KEYS, list.len(rev_idx.fn_names))
     let mut refreshed: List[(u64, Digest)] = ir.empty_list()
     let mut promoted: List[(String, u64, Digest)] = ir.empty_list()
     let mut local_base: List[u32] = ir.empty_list()
@@ -1602,6 +1622,7 @@ fn round_with_session(
             mut skip_moves,
             mut checked_count,
             mut reused_count,
+            mut s.stats,
         )? {
             par_done = true;
             par_moves_done = md
@@ -1624,7 +1645,7 @@ fn round_with_session(
                 good,
                 reused,
             ) = inspect_recorded(
-                m, mut c, mut rev_idx, i, entry, complete, s.recording, work, mut proofs,
+                m, mut c, mut rev_idx, i, entry, complete, s.recording, work, mut proofs, mut s.stats,
             )?
             settled[i] = !c.generic.pending
             ir.push(mut skip_moves, reused || !good)
@@ -1639,7 +1660,9 @@ fn round_with_session(
             }
             continue
         }
+        compile_stats.start(mut s.stats)
         let mut key = compute_body_key(m, c, mut rev_idx, i, entry, mut work)
+        compile_stats.spent(mut s.stats, compile_stats.BODY_KEYS, 1, 0)
         ir.push(mut live_names, ir.dup(key.name))
         let (slot_opt, initial) = diagnose_body(s, key)
         let mut cause = initial
@@ -1658,6 +1681,7 @@ fn round_with_session(
         c.unit = f.unit
         let nodes = body_nodes(m, c, mut rev_idx, i, mut key, resolve, take prior)
         if resolve { work.resolved += 1 }
+        compile_stats.spent(mut s.stats, compile_stats.BODY_VISITS, list.len(key.deps), 0)
         let mut did_reuse = false
         if let Some(hi) = hist_opt {
             let dep_cause = if resolve {
@@ -1688,7 +1712,14 @@ fn round_with_session(
                 }
             }
         }
+        compile_stats.spent(mut s.stats, compile_stats.BODY_DECODE, if did_reuse { 1 } else { 0 }, 0)
         let label = fn_canonical_name(m, c, labels, ir.narrow(i))
+        if did_reuse {
+            s.stats.reused += 1
+        } else if s.stats.enabled && !was_revisited(work, i) {
+            let (why, via) = recheck_cause(cause)
+            note_recheck(m, i, why, take via, mut s.stats)
+        }
         ir.push(mut body_diags, BodyDiagnosis(name: label, checked: !did_reuse, cause: cause))
         ir.push(mut skip_moves, did_reuse)
         if did_reuse {
@@ -1705,6 +1736,7 @@ fn round_with_session(
         c.tracing = true
         let (good, facts) = inspect_alone(m, mut c, i, entry)?
         c.tracing = false
+        compile_stats.spent(mut s.stats, compile_stats.BODY_CHECK, 1, 0)
         end_visit(mut c, mut work, i)
         mark_revisited(mut work, i)
         settled[i] = !c.generic.pending
@@ -1735,12 +1767,17 @@ fn round_with_session(
         )
     }
     if recorded && !par_done { ir.push(mut s.recording.fresh, take proofs) }
+    if !par_done {
+        compile_stats.lap_alone(mut s.stats, compile_stats.BODIES, checked_count + reused_count)
+    }
     discover_finalizers(m, mut c, complete)
     if complete && !requested(c) {
-        if !par_moves_done && !check_moves_parallel(m, mut c, local_base, skip_moves, inspect)? {
+        let mut moved = 0u64
+        if !par_moves_done && !check_moves_parallel(m, mut c, local_base, skip_moves, inspect, mut s.stats)? {
         for i in 0u64 .. list.len(m.functions) {
             if (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
                 && !signature_only(m.functions[i]) && !skip_moves[i] {
+                moved += 1
                 c.unit = m.functions[i].unit
                 let end: u64 = if i + 1 == list.len(local_base) { list.len(c.local_ty) } else { int.widen(local_base[i + 1]) }
                 if let Error(take r) = moves(m, mut c, i, int.widen(local_base[i]), end) {
@@ -1750,11 +1787,17 @@ fn round_with_session(
             }
         }
         }
+        if moved > 0 {
+            compile_stats.lap_alone(mut s.stats, compile_stats.OWNERSHIP, moved)
+        } else {
+            compile_stats.lap(mut s.stats, compile_stats.OWNERSHIP, 0)
+        }
         // Never run an initializer or a finalizer against a partial body.
         if list.is_empty(c.inspection.refusals) {
             kernel_bodies(m, c, local_base)?
             validation_hook_graphs(m, c)?
             round_tail(m, mut c, local_base, constant_end, selected)?
+            compile_stats.lap(mut s.stats, compile_stats.CONSTANTS, constant_end)
             if !requested(c) && list.is_empty(c.inspection.refusals) {
                 if let Some(row) = selected { c.served = member_authority(m, c, row, local_base)? }
                 if !one_shot {
@@ -1764,6 +1807,9 @@ fn round_with_session(
                 } else {
                     finish_proofs(m, c, rev_idx, mut s.recording)
                 }
+                compile_stats.lap(
+                    mut s.stats, compile_stats.PROOF_WRITE, if one_shot && !recorded { 0 } else { checked_count },
+                )
             }
         } else if selected != None && !inspect {
             return Error(ir.dup(c.inspection.refusals[0u64].1))
@@ -1865,6 +1911,7 @@ fn session_product_counted(
     env_types(mut m)?
     let schemas = schema_variants(mut m)?
     schema_paths(m, schemas)?
+    compile_stats.lap(mut s.stats, compile_stats.IMPORTS, list.len(m.packages) + list.len(m.aliases))
     let own = (list.len(m.functions), list.len(m.records), list.len(m.sums))
     let mut tys: List[types.TypeRow] = ir.empty_list()
     ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
@@ -1911,9 +1958,11 @@ fn session_product_counted(
             }
             let mut checked = finish_member(m, take c, entry, take local_base, selected)?
             checked.body_nodes = take bodies
+            checked.stats = replace(mut s.stats, compile_stats.no_check_stats())
             return Ok((Accepted(take checked), diag))
         } else {
             instantiate(mut m, mut c.generic.instances)?
+            compile_stats.lap(mut s.stats, compile_stats.GENERICS, 1)
         }
         work.unsettled = next_round(mut c, mut headers, mut entered, mut tys, mut generic, settle)
     }

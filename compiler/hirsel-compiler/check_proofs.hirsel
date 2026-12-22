@@ -14,6 +14,8 @@ pub type ProofRow: codec {
 
 type Recording {
     enabled: bool,
+    // Why a body without a saved proof has none.
+    absent: u64,
     previous: Checkpoint,
     slots: Map[String, u64],
     same_bindings: bool,
@@ -26,6 +28,7 @@ type Recording {
 fn no_recording() -> Recording {
     Recording(
         enabled: false,
+        absent: compile_stats.NEW_BODY,
         previous: no_checkpoint(),
         slots: map.new(),
         same_bindings: false,
@@ -46,6 +49,12 @@ fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
             index_name(mut r.slots, ir.dup(prior.proofs[i].name), i)
         }
         r.previous = take prior
+    } else {
+        r.absent = if list.is_empty(prior.proofs) {
+            compile_stats.NO_REVISION
+        } else {
+            compile_stats.ENVIRONMENT
+        }
     }
     r.next = take next
     r.enabled = true
@@ -252,13 +261,23 @@ fn inspect_recorded(
     r: Recording,
     work: LookupWork,
     mut out: Bytes,
+    mut stats: compile_stats.CheckStats,
 ) -> Result[(bool, bool), Refusal] {
+    compile_stats.start(mut stats)
     if !r.enabled {
-        return Ok((inspect_body(m, mut c, i, entry)?, false))
+        let good = inspect_body(m, mut c, i, entry)?
+        compile_stats.spent(mut stats, compile_stats.BODY_CHECK, 1, 0)
+        note_recheck(m, i, compile_stats.UNRECORDED, None, mut stats)
+        return Ok((good, false))
     }
     leave_items(mut c)
     let key = proof_key(m, c, mut idx, i, entry)
-    if !was_revisited(work, i) && replay_proof(m, mut c, mut idx, i, complete, r, key)? {
+    compile_stats.spent(mut stats, compile_stats.BODY_KEYS, 1, 0)
+    // A body checked in an earlier round was given its reason there.
+    let seen = was_revisited(work, i)
+    let mut miss = Miss(reason: compile_stats.REPLAY_FAILED, via: None)
+    if !seen && replay_proof(m, mut c, mut idx, i, complete, r, key, mut miss, mut stats)? {
+        stats.reused += 1
         return Ok((true, true))
     }
     let local_base = list.len(c.local_ty)
@@ -269,6 +288,10 @@ fn inspect_recorded(
     c.tracing = true
     let (good, facts) = inspect_alone(m, mut c, i, entry)?
     c.tracing = false
+    compile_stats.spent(mut stats, compile_stats.BODY_CHECK, 1, 0)
+    if !seen {
+        note_recheck(m, i, miss.reason, replace(mut miss.via, None), mut stats)
+    }
     let traced = replace(mut c.trace, ir.empty_list())
     if !complete || !good || c.generic.pending || requested(c) {
         return Ok((good, false))
@@ -313,12 +336,96 @@ fn inspect_recorded(
         put_bool(mut out, !list.is_empty(body.visits))
         put_u64(mut out, list.len(packed))
         ir.extend(mut out, packed)
+        compile_stats.spent(mut stats, compile_stats.BODY_CAPTURE, 1, list.len(packed))
     }
     Ok((good, false))
 }
 
-// Whether body `i` is as an earlier check proved it. Names are matched before any row is
-// written, so a proof that does not fit leaves type numbers to the check that follows.
+type Miss {
+    reason: u64,
+    via: Option[String]
+}
+
+fn note_recheck(
+    m: source.syntax.Module,
+    i: u64,
+    reason: u64,
+    take via: Option[String],
+    mut stats: compile_stats.CheckStats,
+) {
+    compile_stats.invalidated(mut stats, reason)
+    if compile_stats.names(stats, i) {
+        compile_stats.add_path(
+            mut stats,
+            compile_stats.Path(body: i, name: def_path(m, i), reason: reason, via: take via),
+        )
+    }
+}
+
+// How a report names the declaration a proof calls `dep`. One that is gone has no name.
+fn dependency_label(m: source.syntax.Module, idx: RevIndex, dep: String) -> Option[String] {
+    if let Some(f) = name_index(idx.fn_by_name, dep) {
+        return Some(def_path(m, int.widen(f)))
+    }
+    if let Some(k) = name_index(idx.const_by_name, dep) {
+        let row = m.constants[int.widen(k)]
+        return Some(item_path(m, row.unit, row.name))
+    }
+    if let Some(r) = name_index(idx.rec_by_name, dep) {
+        let row = m.records[int.widen(r)]
+        return Some(item_path(m, row.unit, row.name))
+    }
+    if let Some(x) = name_index(idx.sum_by_name, dep) {
+        let row = m.sums[int.widen(x)]
+        return Some(item_path(m, row.unit, row.name))
+    }
+    let row = m.aliases[int.widen(name_index(idx.alias_by_name, dep)?)]
+    Some(item_path(m, row.unit, row.name))
+}
+
+// The first declaration the proof read that is not as it was. `found` is what the body's
+// names resolve to now, when that was asked.
+fn changed_read(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    front: ProofFront,
+    blob: Bytes,
+    found: Option[BodyKey],
+) -> Miss {
+    let mut at = front.marks
+    let mut ok = true
+    for k in 0u64 .. list.len(front.deps) {
+        let first = par_rd_u32(blob, mut at, mut ok)
+        let second = par_rd_u32(blob, mut at, mut ok)
+        let now = if let Some(key) = view found {
+            if k >= list.len(key.deps) || key.deps[k].0 != front.deps[k] {
+                return Miss(
+                    reason: compile_stats.LOOKUP,
+                    via: dependency_label(m, idx, front.deps[k]),
+                )
+            }
+            Some(key.deps[k].1)
+        } else {
+            dependency_hash(m, c, mut idx, front.deps[k])
+        }
+        let same = match now {
+            Some(d) => d[0] == first && d[1] == second,
+            None => false,
+        }
+        if !same {
+            return Miss(
+                reason: compile_stats.DEPENDENCY,
+                via: dependency_label(m, idx, front.deps[k]),
+            )
+        }
+    }
+    Miss(reason: compile_stats.LOOKUP, via: None)
+}
+
+// Whether body `i` is as an earlier check proved it, and else why not. Names are matched
+// before any row is written, so a proof that does not fit leaves type numbers to the check
+// that follows.
 fn replay_proof(
     m: source.syntax.Module,
     mut c: Ctx,
@@ -327,45 +434,63 @@ fn replay_proof(
     complete: bool,
     r: Recording,
     key: Digest,
+    mut miss: Miss,
+    mut stats: compile_stats.CheckStats,
 ) -> Result[bool, Refusal] {
     let Some(slot) = name_index(r.slots, idx.fn_names[i]) else {
+        miss.reason = r.absent
         return Ok(false)
     }
     let row = view r.previous.proofs[slot]
     let blob = view r.previous.blob
-    if row.key != key || row.start > list.len(blob) || row.len > list.len(blob) - row.start {
+    if row.key != key {
+        miss.reason = compile_stats.BODY_CHANGED
+        return Ok(false)
+    }
+    miss.reason = compile_stats.UNREADABLE
+    if row.start > list.len(blob) || row.len > list.len(blob) - row.start {
         return Ok(false)
     }
     let mut pos = row.start
     let mut ok = true
     let front = unpack_front(blob, mut pos, mut ok)
+    compile_stats.spent(mut stats, compile_stats.BODY_DECODE, 0, pos - row.start)
     if !ok {
         return Ok(false)
     }
-    if r.same_bindings {
-        if current_reads(m, c, mut idx, front.deps) != Some(row.reads) {
-            return Ok(false)
-        }
+    let mut found: Option[BodyKey] = None
+    let same = if r.same_bindings {
+        current_reads(m, c, mut idx, front.deps) == Some(row.reads)
     } else {
-        let mut found = bare_key(idx.fn_names[i])
-        let _ = body_nodes(m, c, mut idx, i, mut found, true, None)
-        if resolved_reads(found) != (row.reads, row.resolved) {
-            return Ok(false)
-        }
+        let mut now = bare_key(idx.fn_names[i])
+        let _ = body_nodes(m, c, mut idx, i, mut now, true, None)
+        let same = resolved_reads(now) == (row.reads, row.resolved)
+        found = Some(take now)
+        same
+    }
+    if !same && stats.enabled {
+        miss = changed_read(m, c, mut idx, front, blob, found)
     }
     // A body can still name copies that this check has not made. It asks for them again, and
     // the round that makes them is not the last.
-    let named = functions_match(m, c, mut idx, front.functions, front.signatures)
+    let named = same && functions_match(m, c, mut idx, front.functions, front.signatures)
+    compile_stats.spent(mut stats, compile_stats.BODY_VISITS, list.len(front.deps), 0)
+    if !same {
+        return Ok(false)
+    }
     if !named && !row.asks {
+        miss.reason = compile_stats.INSTANCES
         return Ok(false)
     }
     let columns = complete && named && !requested(c)
     if !row.asks && !columns {
         return Ok(true)
     }
+    let front_end = pos
     let Some(take cached) = unpack_proof(take front, blob, pos, row.start + row.len) else {
         return Ok(false)
     }
+    miss.reason = compile_stats.REPLAY_FAILED
     enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
     c.tracing = true
     let mut fits = true
@@ -399,6 +524,8 @@ fn replay_proof(
     if !fits {
         ir.clear(mut c.asked)
     }
+    let rest = row.start + row.len - front_end
+    compile_stats.spent(mut stats, compile_stats.BODY_DECODE, 1, rest)
     Ok(fits)
 }
 

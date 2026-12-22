@@ -1,0 +1,732 @@
+// What a compile spent on each stage of its work, and why it checked each body again.
+// Stages partition the wall clock: each is a list of laps between two counter samples of
+// the main thread. Work inside bodies is summed over the threads that did it, so it has no
+// elapsed time of its own. `None` is a number the compile did not measure, never 0.
+
+// Stages of a check, as positions in `stage_name`.
+pub const IMPORTS: u64 = 0
+
+pub const HEADERS: u64 = 1
+
+pub const PROOF_READ: u64 = 2
+
+pub const KEYS: u64 = 3
+
+pub const BODIES: u64 = 4
+
+pub const MERGE: u64 = 5
+
+pub const GENERICS: u64 = 6
+
+pub const OWNERSHIP: u64 = 7
+
+pub const CONSTANTS: u64 = 8
+
+pub const PROOF_WRITE: u64 = 9
+
+pub const PARSE_WRITE: u64 = 10
+
+const CHECK_STAGES: u64 = 11
+
+// Work inside bodies. Each kind has its nanoseconds, its count and its bytes.
+pub const BODY_KEYS: u64 = 0
+
+pub const BODY_DECODE: u64 = 1
+
+pub const BODY_VISITS: u64 = 2
+
+pub const BODY_CHECK: u64 = 3
+
+pub const BODY_CAPTURE: u64 = 4
+
+const BODY_KINDS: u64 = 5
+
+// Why a body was checked again, as positions in `reason_name`.
+pub const UNRECORDED: u64 = 0
+
+pub const NO_REVISION: u64 = 1
+
+pub const ENVIRONMENT: u64 = 2
+
+pub const NEW_BODY: u64 = 3
+
+pub const BODY_CHANGED: u64 = 4
+
+pub const SIGNATURE: u64 = 5
+
+pub const DEPENDENCY: u64 = 6
+
+pub const LOOKUP: u64 = 7
+
+pub const INSTANCES: u64 = 8
+
+pub const UNREADABLE: u64 = 9
+
+pub const REPLAY_FAILED: u64 = 10
+
+const REASONS: u64 = 11
+
+const REASON_AT: u64 = 15
+
+const WORDS: u64 = 26
+
+/// How many bodies a report names. The rest are counted.
+pub const NAMED_BODIES: u64 = 32
+
+/// One body checked again. `via` is the declaration whose change reached it, when the saved
+/// revision tells.
+pub type Path: key {
+    body: u64,
+    name: String,
+    reason: u64,
+    via: Option[String],
+}
+
+pub type Lap: key {
+    stage: u64,
+    from: u64,
+    to: u64,
+}
+
+pub type CheckStats: key {
+    enabled: bool,
+    // The start of the main thread's open lap, and of this thread's open body work.
+    lap_at: u64,
+    at: u64,
+    laps: List[Lap],
+    counts: List[u64],
+    // Body work by kind, then the bodies checked again by reason.
+    words: List[u64],
+    reused: u64,
+    paths: List[Path],
+    // Work summed over the threads, and the wall time beyond the slowest of them.
+    bodies: Option[(u64, u64)],
+    ownership: Option[(u64, u64)],
+}
+
+/// A row of the report. The laps are read against the counter samples and not reported.
+pub type StageRow: key {
+    name: String,
+    within: Option[String],
+    laps: List[(u64, u64)],
+    elapsed_ns: Option[u64],
+    worker_work_ns: Option[u64],
+    queue_ns: Option[u64],
+    instructions: Option[u64],
+    // Two's complement.
+    heap: Option[u64],
+    byte_count: Option[u64],
+    count: Option[u64],
+}
+
+/// What a caller knows of a phase beside its time.
+pub type PhaseWork: key {
+    phase: String,
+    worker_work_ns: Option[u64],
+    byte_count: Option[u64],
+    count: Option[u64],
+}
+
+pub type Invalidation: key {
+    reused: u64,
+    reasons: List[(String, u64)],
+    paths: List[Path],
+}
+
+pub fn no_check_stats() -> CheckStats {
+    CheckStats(
+        enabled: false,
+        lap_at: 0,
+        at: 0,
+        laps: ir.empty_list(),
+        counts: ir.empty_list(),
+        words: ir.empty_list(),
+        reused: 0,
+        paths: ir.empty_list(),
+        bodies: None,
+        ownership: None,
+    )
+}
+
+pub fn check_stats(on: bool) -> CheckStats {
+    let mut s = no_check_stats()
+    if on {
+        s.enabled = true
+        for _ in 0u64 .. CHECK_STAGES {
+            ir.push(mut s.counts, 0u64)
+        }
+        for _ in 0u64 .. WORDS {
+            ir.push(mut s.words, 0u64)
+        }
+    }
+    take s
+}
+
+/// An account of a check whose first lap began at `at`.
+pub fn begun(on: bool, at: u64) -> CheckStats {
+    let mut s = check_stats(on)
+    s.lap_at = at
+    take s
+}
+
+/// Ends the open lap as `stage`, which did `count` more of its work.
+pub fn lap(mut s: CheckStats, stage: u64, count: u64) {
+    if s.enabled {
+        let now = native.boundary()
+        if s.lap_at != 0 && now >= s.lap_at {
+            ir.push(mut s.laps, Lap(stage: stage, from: s.lap_at, to: now))
+        }
+        s.counts[stage] += count
+        s.lap_at = now
+    }
+}
+
+/// Ends the open lap as a stage whose work this thread did alone.
+pub fn lap_alone(mut s: CheckStats, stage: u64, count: u64) {
+    let from = s.lap_at
+    lap(mut s, stage, count)
+    if s.enabled {
+        let ns = s.lap_at - from
+        if stage == BODIES {
+            add_section(mut s.bodies, ns, 0)
+        } else {
+            add_section(mut s.ownership, ns, 0)
+        }
+    }
+}
+
+/// The time the main thread spent on `stage`, or `None` when it never came to it.
+pub fn stage_ns(s: CheckStats, stage: u64) -> Option[u64] {
+    let mut found: Option[u64] = None
+    for l in s.laps {
+        if l.stage == stage {
+            found = Some(option.unwrap_or(found, 0u64) + (l.to - l.from))
+        }
+    }
+    found
+}
+
+/// Starts this thread's body work.
+pub fn start(mut s: CheckStats) {
+    if s.enabled {
+        s.at = native.clock_ns()
+    }
+}
+
+/// Ends this thread's open body work as `kind`.
+pub fn spent(mut s: CheckStats, kind: u64, count: u64, size: u64) {
+    if s.enabled {
+        let now = native.clock_ns()
+        s.words[3 * kind] += int.saturating_sub(now, s.at)
+        s.words[3 * kind + 1] += count
+        s.words[3 * kind + 2] += size
+        s.at = now
+    }
+}
+
+/// Every round visits the bodies anew, so only the last round's replays count. A check that
+/// records nothing checks every body in its last round.
+pub fn begin_round(mut s: CheckStats) {
+    if s.enabled {
+        s.reused = 0
+        s.words[REASON_AT + UNRECORDED] = 0
+    }
+}
+
+/// Whether a report could name body `i`.
+pub fn names(s: CheckStats, i: u64) -> bool {
+    let n = list.len(s.paths)
+    s.enabled && (n < NAMED_BODIES || i < s.paths[n - 1].body)
+}
+
+pub fn invalidated(mut s: CheckStats, reason: u64) {
+    if s.enabled {
+        s.words[REASON_AT + reason] += 1
+    }
+}
+
+/// Keeps the first bodies in source order, whichever thread met them, each with the reason
+/// it was first given.
+pub fn add_path(mut s: CheckStats, take path: Path) {
+    if !names(s, path.body) {
+        return
+    }
+    let body = path.body
+    let mut out: List[Path] = list.with_capacity(NAMED_BODIES)
+    let mut placed = false
+    for p in s.paths {
+        if !placed && p.body >= body {
+            placed = true
+            if p.body > body {
+                ir.push(mut out, ir.dup(path))
+            }
+        }
+        if list.len(out) < NAMED_BODIES {
+            ir.push(mut out, ir.dup(p))
+        }
+    }
+    if !placed {
+        ir.push(mut out, take path)
+    }
+    s.paths = take out
+}
+
+fn put_text(mut buf: Bytes, text: String) {
+    let raw = string.as_bytes(text)
+    list.put_word_le(mut buf, list.len(raw))
+    ir.extend(mut buf, raw)
+}
+
+fn rd_word(buf: Bytes, mut pos: u64) -> u64 {
+    let v: u64 = list.word_le(buf, pos)
+    pos += 8
+    v
+}
+
+fn rd_text(buf: Bytes, mut pos: u64) -> String {
+    let n = rd_word(buf, mut pos)
+    let raw = ir.dup(ir.slice_list(buf, pos, pos + n))
+    let text = result.unwrap_or(ir.from_utf8(take raw), "")
+    pos += n
+    take text
+}
+
+/// Appends a worker's account to what it answers. `ns` is the time it ran.
+pub fn put_worker(mut buf: Bytes, s: CheckStats, ns: u64) {
+    list.put_word_le(mut buf, ns)
+    for w in s.words {
+        list.put_word_le(mut buf, w)
+    }
+    list.put_word_le(mut buf, s.reused)
+    list.put_word_le(mut buf, list.len(s.paths))
+    for p in s.paths {
+        list.put_word_le(mut buf, p.body)
+        list.put_word_le(mut buf, p.reason)
+        put_text(mut buf, p.name)
+        put_text(mut buf, option.unwrap_or(ir.dup(p.via), ""))
+    }
+}
+
+/// Adds the account `put_worker` wrote at `at`, and answers the time that worker ran.
+pub fn add_worker(mut s: CheckStats, buf: Bytes, at: u64) -> u64 {
+    let mut pos = at
+    let ns = rd_word(buf, mut pos)
+    for i in 0u64 .. WORDS {
+        s.words[i] += rd_word(buf, mut pos)
+    }
+    s.reused += rd_word(buf, mut pos)
+    let n = rd_word(buf, mut pos)
+    for _ in 0u64 .. n {
+        let body = rd_word(buf, mut pos)
+        let reason = rd_word(buf, mut pos)
+        let name = rd_text(buf, mut pos)
+        let via = rd_text(buf, mut pos)
+        add_path(
+            mut s,
+            Path(
+                body: body,
+                name: take name,
+                reason: reason,
+                via: if string.is_empty(via) {
+                    None
+                } else {
+                    Some(take via)
+                },
+            ),
+        )
+    }
+    ns
+}
+
+/// Adds one parallel section: the work of its threads, and its wall time beyond the slowest.
+pub fn add_section(mut total: Option[(u64, u64)], work: u64, queue: u64) {
+    let (w, q) = option.unwrap_or(total, (0u64, 0u64))
+    total = Some((w + work, q + queue))
+}
+
+/// Adds the account of a check of another package.
+pub fn join(mut s: CheckStats, take other: CheckStats) {
+    if !s.enabled || !other.enabled {
+        return
+    }
+    ir.extend(mut s.laps, other.laps)
+    for i in 0u64 .. CHECK_STAGES {
+        s.counts[i] += other.counts[i]
+    }
+    for i in 0u64 .. WORDS {
+        s.words[i] += other.words[i]
+    }
+    s.reused += other.reused
+    if let Some((work, queue)) = other.bodies {
+        add_section(mut s.bodies, work, queue)
+    }
+    if let Some((work, queue)) = other.ownership {
+        add_section(mut s.ownership, work, queue)
+    }
+    let held = list.len(s.paths)
+    let base = if held == 0 {
+        0
+    } else {
+        s.paths[held - 1].body + 1
+    }
+    for p in other.paths {
+        let mut path = ir.dup(p)
+        path.body += base
+        add_path(mut s, take path)
+    }
+}
+
+fn stage_name(stage: u64) -> String {
+    if stage == IMPORTS {
+        "imports"
+    } else if stage == HEADERS {
+        "headers_bindings"
+    } else if stage == PROOF_READ {
+        "proof_read"
+    } else if stage == KEYS {
+        "keys_hashes"
+    } else if stage == BODIES {
+        "bodies"
+    } else if stage == MERGE {
+        "bodies_merge"
+    } else if stage == GENERICS {
+        "generic_rounds"
+    } else if stage == OWNERSHIP {
+        "ownership"
+    } else if stage == CONSTANTS {
+        "constants"
+    } else if stage == PROOF_WRITE {
+        "proof_write"
+    } else {
+        "parse_write"
+    }
+}
+
+fn body_name(kind: u64) -> String {
+    if kind == BODY_KEYS {
+        "body_keys"
+    } else if kind == BODY_DECODE {
+        "proof_decode"
+    } else if kind == BODY_VISITS {
+        "dependency_visits"
+    } else if kind == BODY_CHECK {
+        "recheck"
+    } else {
+        "proof_capture"
+    }
+}
+
+pub fn reason_name(reason: u64) -> String {
+    if reason == UNRECORDED {
+        "unrecorded"
+    } else if reason == NO_REVISION {
+        "no_saved_revision"
+    } else if reason == ENVIRONMENT {
+        "environment_changed"
+    } else if reason == NEW_BODY {
+        "new_body"
+    } else if reason == BODY_CHANGED {
+        "body_changed"
+    } else if reason == SIGNATURE {
+        "signature_changed"
+    } else if reason == DEPENDENCY {
+        "dependency_changed"
+    } else if reason == LOOKUP {
+        "lookup_changed"
+    } else if reason == INSTANCES {
+        "instances_changed"
+    } else if reason == UNREADABLE {
+        "proof_unreadable"
+    } else {
+        "replay_failed"
+    }
+}
+
+fn row(name: String, within: Option[String]) -> StageRow {
+    StageRow(
+        name: ir.dup(name),
+        within: ir.dup(within),
+        laps: ir.empty_list(),
+        elapsed_ns: None,
+        worker_work_ns: None,
+        queue_ns: None,
+        instructions: None,
+        heap: None,
+        byte_count: None,
+        count: None,
+    )
+}
+
+fn phase_stage(phase: String) -> String {
+    if phase == "parse" {
+        "source_read_parse"
+    } else if phase == "lower" {
+        "lowering_passes"
+    } else if phase == "lower_codegen" {
+        "lowering_codegen"
+    } else if phase == "link" {
+        "layout_link"
+    } else {
+        ir.dup(phase)
+    }
+}
+
+fn check_rows(mut out: List[StageRow], ns: u64, s: CheckStats) {
+    let mut left = ns
+    for stage in 0u64 .. CHECK_STAGES {
+        let mut r = row(stage_name(stage), Some("check"))
+        let mut elapsed = 0u64
+        for l in s.laps {
+            if l.stage == stage {
+                elapsed += l.to - l.from
+                ir.push(mut r.laps, (l.from, l.to))
+            }
+        }
+        if list.is_empty(r.laps) {
+            continue
+        }
+        left = int.saturating_sub(left, elapsed)
+        r.elapsed_ns = Some(elapsed)
+        r.count = Some(s.counts[stage])
+        let section = if stage == BODIES {
+            s.bodies
+        } else if stage == OWNERSHIP {
+            s.ownership
+        } else {
+            None
+        }
+        if let Some((worked, queued)) = section {
+            r.worker_work_ns = Some(worked)
+            r.queue_ns = Some(queued)
+        }
+        ir.push(mut out, take r)
+        if stage != BODIES {
+            continue
+        }
+        for kind in 0u64 .. BODY_KINDS {
+            let mut b = row(body_name(kind), Some("bodies"))
+            b.worker_work_ns = Some(s.words[3 * kind])
+            b.count = Some(s.words[3 * kind + 1])
+            if kind == BODY_DECODE || kind == BODY_CAPTURE {
+                b.byte_count = Some(s.words[3 * kind + 2])
+            }
+            ir.push(mut out, take b)
+        }
+    }
+    let mut r = row("unaccounted", Some("check"))
+    r.elapsed_ns = Some(left)
+    ir.push(mut out, take r)
+}
+
+/// The stages of a compile that began at `started`. Each phase is a stage, and those of the
+/// check with what they leave of it add up to it. A phase met again adds to its first row.
+pub fn stage_rows(
+    started: u64,
+    phases: List[(String, u64)],
+    s: CheckStats,
+    work: List[PhaseWork],
+) -> List[StageRow] {
+    let mut tops: List[StageRow] = ir.empty_list()
+    let mut at = started
+    for (phase, ns) in phases {
+        let from = at
+        at += ns
+        let name = phase_stage(phase)
+        let mut k = 0u64
+        while k < list.len(tops) && tops[k].name != name {
+            k += 1
+        }
+        if k == list.len(tops) {
+            let mut r = row(name, None)
+            for w in work {
+                if w.phase == phase {
+                    r.worker_work_ns = w.worker_work_ns
+                    r.byte_count = w.byte_count
+                    r.count = w.count
+                }
+            }
+            ir.push(mut tops, take r)
+        }
+        tops[k].elapsed_ns = Some(option.unwrap_or(tops[k].elapsed_ns, 0u64) + ns)
+        ir.push(mut tops[k].laps, (from, at))
+    }
+    let mut out: List[StageRow] = ir.empty_list()
+    for r in tops {
+        ir.push(mut out, ir.dup(r))
+        if r.name == "check" && s.enabled {
+            check_rows(mut out, option.unwrap_or(r.elapsed_ns, 0u64), s)
+        }
+    }
+    take out
+}
+
+pub fn invalidation_of(s: CheckStats) -> Invalidation {
+    let mut reasons: List[(String, u64)] = ir.empty_list()
+    for i in 0u64 .. REASONS {
+        if s.words[REASON_AT + i] > 0 {
+            ir.push(mut reasons, (reason_name(i), s.words[REASON_AT + i]))
+        }
+    }
+    Invalidation(reused: s.reused, reasons: take reasons, paths: ir.dup(s.paths))
+}
+
+fn rechecked(inv: Invalidation) -> u64 {
+    let mut n = 0u64
+    for (_, count) in inv.reasons {
+        n += count
+    }
+    n
+}
+
+fn number(v: Option[u64]) -> String {
+    match v {
+        Some(n) => "\(n)",
+        None => "null",
+    }
+}
+
+fn signed(x: u64) -> String {
+    if x >> 63 == 1 {
+        "-\(int.wrapping_neg(x))"
+    } else {
+        "\(x)"
+    }
+}
+
+fn quoted(text: String) -> String {
+    let mut out = "\""
+    let raw = string.as_bytes(text)
+    let mut from = 0u64
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == b'"' || raw[i] == b'\\' {
+            string.push(mut out, string.slice(text, from, i))
+            string.push(mut out, "\\")
+            from = i
+        }
+    }
+    string.push(mut out, string.slice(text, from, list.len(raw)))
+    string.push(mut out, "\"")
+    take out
+}
+
+/// The `stages` and `invalidation` JSON members, each led by a comma, or nothing for a
+/// compile that kept no account.
+pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
+    let mut out = ""
+    for i in 0u64 .. list.len(rows) {
+        let r = view rows[i]
+        string.push(
+            mut out,
+            if i == 0 {
+                ",\"stages\":["
+            } else {
+                ","
+            },
+        )
+        let within = match view r.within {
+            Some(name) => quoted(name),
+            None => "null",
+        }
+        let heap = match r.heap {
+            Some(n) => signed(n),
+            None => "null",
+        }
+        string.push(mut out, "{\"name\":\(quoted(r.name)),\"within\":\(within)")
+        string.push(mut out, ",\"elapsed_ns\":\(number(r.elapsed_ns))")
+        string.push(mut out, ",\"worker_work_ns\":\(number(r.worker_work_ns))")
+        string.push(mut out, ",\"queue_ns\":\(number(r.queue_ns))")
+        string.push(mut out, ",\"instructions_u\":\(number(r.instructions))")
+        string.push(mut out, ",\"heap_bytes\":\(heap)")
+        string.push(mut out, ",\"bytes\":\(number(r.byte_count)),\"count\":\(number(r.count))}")
+    }
+    if !list.is_empty(rows) {
+        string.push(mut out, "]")
+    }
+    if let Some(v) = view inv {
+        let n = rechecked(v)
+        string.push(
+            mut out, ",\"invalidation\":{\"reused\":\(v.reused),\"rechecked\":\(n),\"reasons\":{",
+        )
+        for i in 0u64 .. list.len(v.reasons) {
+            string.push(
+                mut out,
+                if i == 0 {
+                    ""
+                } else {
+                    ","
+                },
+            )
+            string.push(mut out, "\(quoted(v.reasons[i].0)):\(v.reasons[i].1)")
+        }
+        string.push(mut out, "},\"bodies\":[")
+        for i in 0u64 .. list.len(v.paths) {
+            let p = view v.paths[i]
+            let via = match view p.via {
+                Some(name) => quoted(name),
+                None => "null",
+            }
+            string.push(
+                mut out,
+                if i == 0 {
+                    ""
+                } else {
+                    ","
+                },
+            )
+            string.push(
+                mut out, "{\"name\":\(quoted(p.name)),\"reason\":\"\(reason_name(p.reason))\"",
+            )
+            string.push(mut out, ",\"via\":\(via)}")
+        }
+        string.push(mut out, "],\"unnamed\":\(int.saturating_sub(n, list.len(v.paths)))}")
+    }
+    take out
+}
+
+/// The same as text, where a number that was not measured is left out.
+pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
+    let mut out = ""
+    for r in rows {
+        string.push(mut out, "stage \(r.name)")
+        if let Some(name) = view r.within {
+            string.push(mut out, " within=\(name)")
+        }
+        if let Some(n) = r.elapsed_ns {
+            string.push(mut out, " elapsed_ns=\(n)")
+        }
+        if let Some(n) = r.worker_work_ns {
+            string.push(mut out, " worker_work_ns=\(n)")
+        }
+        if let Some(n) = r.queue_ns {
+            string.push(mut out, " queue_ns=\(n)")
+        }
+        if let Some(n) = r.instructions {
+            string.push(mut out, " instructions_u=\(n)")
+        }
+        if let Some(n) = r.heap {
+            string.push(mut out, " heap_bytes=\(signed(n))")
+        }
+        if let Some(n) = r.byte_count {
+            string.push(mut out, " bytes=\(n)")
+        }
+        if let Some(n) = r.count {
+            string.push(mut out, " count=\(n)")
+        }
+        string.push(mut out, "\n")
+    }
+    if let Some(v) = view inv {
+        string.push(mut out, "invalidation reused=\(v.reused) rechecked=\(rechecked(v))")
+        for (reason, count) in v.reasons {
+            string.push(mut out, " \(reason)=\(count)")
+        }
+        string.push(mut out, "\n")
+        for p in v.paths {
+            string.push(mut out, "rechecked \(p.name) reason=\(reason_name(p.reason))")
+            if let Some(name) = view p.via {
+                string.push(mut out, " via=\(name)")
+            }
+            string.push(mut out, "\n")
+        }
+    }
+    take out
+}

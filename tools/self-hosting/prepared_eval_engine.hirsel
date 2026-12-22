@@ -213,6 +213,8 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         phases: [],
         started: 0,
         profile: [],
+        stages: [],
+        invalidation: None,
         spans: [],
         passes: [],
         cache: [],
@@ -245,32 +247,162 @@ fn read_trace() -> Option[build_trace.Log] waits {
     build_trace.read(data, dropped)
 }
 
-fn write_trace(
+pub fn with_observe(take target: PackageTarget, observe: bool) -> PackageTarget {
+    if !observe {
+        return take target
+    }
+    match take target {
+        CheckMember => CheckObserved,
+        CheckObserved => CheckObserved,
+        BuildMember(
+            workspace: w,
+            sources: s,
+            build: take b,
+            grants: take g,
+            entry: take e,
+            root_limit: r,
+            instance_limit: il,
+            n_place: np,
+            charge_report: take cr,
+            report_reach: rr,
+            census: c,
+            observe: _,
+        ) => BuildMember(
+            workspace: w,
+            sources: s,
+            build: take b,
+            grants: take g,
+            entry: take e,
+            root_limit: r,
+            instance_limit: il,
+            n_place: np,
+            charge_report: take cr,
+            report_reach: rr,
+            census: c,
+            observe: true,
+        ),
+    }
+}
+
+fn span_of(spans: List[(String, u64)], name: String) -> Option[u64] {
+    for (n, ns) in spans {
+        if n == name {
+            return Some(ns)
+        }
+    }
+    None
+}
+
+fn encode_bytes_of(passes: List[lower.PassRow]) -> Option[u64] {
+    for row in passes {
+        if row.name == "encode" {
+            return row.code_bytes
+        }
+    }
+    None
+}
+
+fn parsed_work(counts: Counts) -> compile_stats.PhaseWork {
+    compile_stats.PhaseWork(
+        phase: "parse",
+        worker_work_ns: None,
+        byte_count: Some(counts.source_bytes),
+        count: Some(counts.files),
+    )
+}
+
+fn finish_check_telemetry(mut counts: Counts, stats: compile_stats.CheckStats) {
+    if !stats.enabled {
+        return
+    }
+    let work: List[compile_stats.PhaseWork] = [parsed_work(counts)]
+    counts.stages = compile_stats.stage_rows(counts.started, counts.phases, stats, work)
+    counts.invalidation = Some(compile_stats.invalidation_of(stats))
+}
+
+fn finish_build_telemetry(
+    mut counts: Counts,
+    stats: compile_stats.CheckStats,
+    load_disk_ns: Option[u64],
+    waited: Option[u64],
+    image_len: u64,
+) {
+    if !stats.enabled {
+        return
+    }
+    for i in 0u64 .. list.len(counts.cache) {
+        if counts.cache[i].tier != "disk" || option.is_some(counts.cache[i].timings) {
+            continue
+        }
+        let mut tm = build_report.no_timings()
+        if counts.cache[i].cache == "executable" {
+            tm.queue_ns = waited
+        } else if counts.cache[i].cache == "checks" {
+            tm.blocking_ns = compile_stats.stage_ns(stats, compile_stats.PROOF_READ)
+        } else if counts.cache[i].cache == "members" {
+            tm.blocking_ns = load_disk_ns
+        } else {
+            continue
+        }
+        counts.cache[i].timings = Some(tm)
+    }
+    let mut work: List[compile_stats.PhaseWork] = [parsed_work(counts)]
+    let spans: List[
+        (String, String, Option[u64], Option[u64]),
+    ] = [
+        ("lower", "lower", None, Some(counts.compiled)),
+        ("codegen", "compile", encode_bytes_of(counts.passes), Some(counts.compiled)),
+        ("link", "layout", Some(image_len), Some(counts.relinked)),
+        ("save", "facts", None, None),
+    ]
+    for (phase, span, size, count) in spans {
+        list.push(
+            mut work,
+            compile_stats.PhaseWork(
+                phase: clone(phase),
+                worker_work_ns: span_of(counts.spans, span),
+                byte_count: size,
+                count: count,
+            ),
+        )
+    }
+    counts.stages = compile_stats.stage_rows(counts.started, counts.phases, stats, work)
+    counts.invalidation = Some(compile_stats.invalidation_of(stats))
+}
+
+fn write_trace_for(
     cwd: Dir,
-    opts: compiler_flags_core.PackageBuild,
+    want_profile: bool,
+    trace_path: Option[String],
     log: build_trace.Log,
     mut counts: Counts,
 ) -> Result[(), String] waits {
     let phases = build_trace.profile(log, counts.started, counts.phases)
-    if let Some(path) = view opts.trace {
+    if let Some(path) = view trace_path {
         let text = build_trace.document(log, counts.started, phases)
         if let Error(_) = std.file.write(cwd, clone(path), string.as_bytes(text)) {
             return Error("hirsel: cannot write --generate-trace \(path)")
         }
     }
-    if opts.report.profile {
+    if want_profile {
+        for i in 0u64 .. list.len(counts.stages) {
+            let (instructions, heap) = build_trace.measure(log, counts.stages[i].laps)
+            counts.stages[i].instructions = instructions
+            counts.stages[i].heap = heap
+        }
         counts.profile = take phases
     }
     Ok(())
 }
 
 /// Writes and reports what the launcher recorded of the compile that made `outcome`.
-pub fn traced(
+pub fn traced_report(
     cwd: Dir,
-    opts: compiler_flags_core.PackageBuild,
+    report: compiler_flags_core.Report,
+    trace: Option[String],
     take outcome: PackageOutcome,
 ) -> Result[PackageOutcome, String] waits {
-    if !opts.report.profile && opts.trace == None {
+    if !report.profile && trace == None {
         return Ok(take outcome)
     }
     let Some(log) = read_trace() else {
@@ -279,16 +411,24 @@ pub fn traced(
     match take outcome {
         Accepted(take made, take image) => {
             let mut counts = take made
-            write_trace(cwd, opts, log, mut counts)?
+            write_trace_for(cwd, report.profile, trace, log, mut counts)?
             Ok(Accepted(take counts, take image))
         },
         Refused(take made, take diagnostics) => {
             let mut counts = take made
-            write_trace(cwd, opts, log, mut counts)?
+            write_trace_for(cwd, report.profile, trace, log, mut counts)?
             Ok(Refused(take counts, take diagnostics))
         },
         take other => Ok(take other),
     }
+}
+
+pub fn traced(
+    cwd: Dir,
+    opts: compiler_flags_core.PackageBuild,
+    take outcome: PackageOutcome,
+) -> Result[PackageOutcome, String] waits {
+    traced_report(cwd, opts.report, opts.trace, take outcome)
 }
 
 // A build that restored its executable checked nothing, so it has no count.
@@ -675,4 +815,133 @@ fn fault_diag(
     }
     d.rule = Some(source.syntax.fault_rule(fault))
     d
+}
+
+pub type WatchCheckCache =
+    NoStore
+    | DefaultStore(self_host.BuildCache, Remotes)
+    | PublicationStore(self_host.BuildCache, Remotes)
+    | Watching(WatchRows, WatchRows)
+
+pub fn watch_check_cache() -> WatchCheckCache {
+    Watching(map.new(), map.new())
+}
+
+// Only the preceding cycle may seed a member. Removed members and failed
+// captures disappear even when compilation never reached the checker.
+pub fn begin_watch_cycle(mut cache: WatchCheckCache) {
+    let Watching(_, take current) = replace(mut cache, NoStore) else {
+        fail("expected watch cache")
+    }
+    cache = Watching(take current, map.new())
+}
+
+fn begin_check(
+    mut cache: WatchCheckCache,
+    member: String,
+    part: CheckPart,
+) -> Option[WatchRevision] {
+    if let Watching(..) = view cache {
+        let Watching(take before, take now) = replace(mut cache, NoStore) else {
+            fail("watch cache")
+        }
+        let mut prior = take before
+        let mut current = take now
+        let key = (clone(member), part)
+        let previous = map.remove(mut prior, key)
+        // Every early refusal leaves a closed, non-replayable entry.
+        map.insert(mut current, take key, RejectedRevision)
+        cache = Watching(take prior, take current)
+        return take previous
+    }
+    None
+}
+
+fn publish_check(
+    mut cache: WatchCheckCache,
+    member: String,
+    part: CheckPart,
+    take checked: WatchRevision,
+) {
+    let Watching(take prior, take now) = replace(mut cache, NoStore) else {
+        fail("watch cache")
+    }
+    let mut current = take now
+    map.insert(mut current, (clone(member), part), take checked)
+    cache = Watching(take prior, take current)
+}
+
+// The requested reports as JSON members, each led by a comma: `frames` lists every
+// linked function's static frame bytes, `generics` who asked for generic code, `phases` the measured compile phases, `work` the
+// compile work inside them, `passes` what each compiler pass did and `cache` what each cache
+// tier answered.
+pub fn report_json(c: Counts, report: compiler_flags_core.Report) -> (String, String, String) {
+    let mut frames = ""
+    if report.frames {
+        frames = ",\"frames\":["
+        for i in 0u64 .. list.len(c.frames) {
+            let row = view c.frames[i]
+            let sep = if i == 0 {
+                ""
+            } else {
+                ","
+            }
+            string.push(
+                mut frames, "\(sep){\"function\":\(quoted(row.0)),\"frame_bytes\":\(row.1)\(row.2)}",
+            )
+        }
+        string.push(mut frames, "],\"generics\":\(standalone.requests_json(c.generics))")
+    }
+    if !report.phases {
+        return (take frames, "", "")
+    }
+    let mut work = ""
+    if !list.is_empty(c.spans) {
+        work = build_report.timed_json("work", c.spans)
+    }
+    let mut phases = build_report.timed_json("phases", c.phases)
+    if !list.is_empty(c.passes) {
+        string.push(mut phases, ",\"passes\":\(lower.passes_json(c.passes))")
+    }
+    string.push(mut phases, build_report.cache_json(c.cache))
+    string.push(mut phases, compile_stats.report_json(c.stages, c.invalidation))
+    if option.is_some(view c.native_artifact) {
+        string.push(mut phases, build_report.counters_json(counters(c)))
+    }
+    if report.profile {
+        string.push(mut phases, build_trace.profile_json(c.profile))
+    }
+    (take frames, take phases, take work)
+}
+
+// The requested reports as lines: `phase NAME NS ns`, `work NAME NS ns`, `pass NAME` with
+// its measured fields, then `frame BYTES FUNCTION`.
+pub fn report_text(c: Counts, report: compiler_flags_core.Report) -> String {
+    let mut out = ""
+    if report.phases {
+        for row in c.phases {
+            string.push(mut out, "phase \(row.0) \(row.1) ns\n")
+        }
+        for row in c.spans {
+            string.push(mut out, "work \(row.0) \(row.1) ns\n")
+        }
+        string.push(mut out, lower.passes_text(c.passes))
+        string.push(mut out, build_report.cache_text(c.cache))
+        string.push(mut out, compile_stats.report_text(c.stages, c.invalidation))
+        string.push(mut out, build_report.counters_text(counters(c)))
+        string.push(mut out, build_trace.profile_text(c.profile))
+    }
+    if report.frames {
+        for row in c.frames {
+            string.push(mut out, "frame \(row.1) \(row.0)\n")
+        }
+        string.push(mut out, standalone.requests_text(c.generics))
+    }
+    take out
+}
+
+fn quoted(value: String) -> String {
+    let mut out = string.new()
+    schema.quote(mut out, value)
+    take out
 }
