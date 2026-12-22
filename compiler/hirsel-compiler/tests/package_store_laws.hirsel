@@ -181,8 +181,13 @@ fn published_store_archive_binds_workspace_member_dependency() -> Result[(), ()]
     let ext_dep = "(\"ext\", Published(package: \"fixture.test/ext\", major: 1, root: \"sha256:\(ext_hex)\", locator: Store, authority: []))"
     let lib_dep =
         "(\"lib\", Path(package: \"fixture.test/lib\", major: 1, path: \"../lib\", authority: []))"
-    let app_deps = "\(ext_dep), \(lib_dep)"
-    let make_cap = fn(lib_deps: String, lib_edges: String) -> Bytes {
+    let ext_cycle = clone(ext_dep)
+    let make_cap = fn(direct: bool, lib_deps: String, lib_edges: String, granted: String, lib_source: String) -> Bytes {
+        let (app_deps, app_edges, run) = if direct {
+            ("\(ext_dep), \(lib_dep)", "\"fixture.test/ext@1\", \"fixture.test/lib@1\"", "ext.answer() + lib.base()")
+        } else {
+            (swap(clone(ext_dep), "authority: []", "authority: [\(granted)]"), "\"fixture.test/ext@1\"", "ext.answer()")
+        }
         let mut cap: Bytes = list.new()
         capture_record(mut cap, "hirsel.hdata", "pkg_v1.Workspace(members: [\"app\", \"lib\"])\n")
         capture_record(
@@ -195,39 +200,62 @@ fn published_store_archive_binds_workspace_member_dependency() -> Result[(), ()]
         )
         capture_record(
             mut cap,
-            "hirsel.lock", "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"fixture.test/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"app\",\n            ),\n            edges: [\"fixture.test/ext@1\", \"fixture.test/lib@1\"],\n        )),\n        (\"fixture.test/ext@1\", LockRow(\n            kind: Published(\n                version: \"1.0.0\",\n                root: \"sha256:\(ext_hex)\",\n                source: Store,\n            ),\n            edges: [\"fixture.test/lib@1\"],\n        )),\n        (\"fixture.test/lib@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"lib\",\n            ),\n            edges: [\(lib_edges)],\n        )),\n    ],\n)\n",
+            "hirsel.lock", "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"fixture.test/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"app\",\n            ),\n            edges: [\(app_edges)],\n        )),\n        (\"fixture.test/ext@1\", LockRow(\n            kind: Published(\n                version: \"1.0.0\",\n                root: \"sha256:\(ext_hex)\",\n                source: Store,\n            ),\n            edges: [\"fixture.test/lib@1\"],\n        )),\n        (\"fixture.test/lib@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"lib\",\n            ),\n            edges: [\(lib_edges)],\n        )),\n    ],\n)\n",
         )
         capture_record(
             mut cap,
             "app/main.hirsel",
-            "pub fn run() -> u64 { ext.answer() + lib.base() }\n",
+            "pub fn run() -> u64 { \(run) }\n",
         )
-        capture_record(mut cap, "lib/main.hirsel", "pub fn base() -> u64 { 19u64 }\n")
+        capture_record(mut cap, "lib/main.hirsel", lib_source)
         store_test_capture_bytes(mut cap, "@store/\(ext_hex)", clone(ext_blob))
         take cap
     }
 
-    let Ok(take ok_in) = check.member_check_input(make_cap("", ""), "app", b"") else {
-        fail("an archive edge to a workspace member must bind the member")
-    }
-    let mut r = check.source_reads(false)
-    let Ok(mut m) = check.read_member(ok_in, 1048576, check.source_reads(false), mut r) else {
-        fail("member dep read")
-    }
-    let Ok(take e) = check.member_entry(ok_in, m, true) else {
-        fail("member dep entry")
-    }
-    let Ok(_) = check.check_entry(mut m, Some(e)) else {
-        fail("member dep check_entry")
+    let plain = "pub fn base() -> u64 { 19u64 }\n"
+    for direct in [true, false] {
+        let Ok(take ok_in) = check.member_check_input(make_cap(direct, "", "", "", plain), "app", b"") else {
+            fail("an archive edge to a workspace member must bind the member")
+        }
+        let mut r = check.source_reads(false)
+        let Ok(mut m) = check.read_member(ok_in, 1048576, check.source_reads(false), mut r) else {
+            fail("member dep read")
+        }
+        let Ok(take e) = check.member_entry(ok_in, m, true) else {
+            fail("member dep entry")
+        }
+        let Ok(_) = check.check_entry(mut m, Some(e)) else {
+            fail("member dep check_entry")
+        }
+
+        // The member reaching back to the archive closes a cycle through it.
+        let Error(
+            cycle,
+        ) = check.member_check_input(make_cap(direct, clone(ext_cycle), "\"fixture.test/ext@1\"", "", plain), "app", b"") else {
+            fail("a member cycle through an archive must refuse")
+        }
+        assert(string.contains(cycle, "member dependency cycle"))
     }
 
-    // The member reaching back to the archive closes a cycle through it.
-    let Error(
-        cycle,
-    ) = check.member_check_input(make_cap(ext_dep, "\"fixture.test/ext@1\""), "app", b"") else {
-        fail("a member cycle through an archive must refuse")
+    // The archive's row is the ceiling of a member that only the archive binds.
+    let random = "fn seen(_r: Random) -> u64 { 19u64 }\npub fn base() -> u64 { seen(provide.random(7u64)) }\n"
+    for (granted, accepted) in [("Random", true), ("", false)] {
+        let Ok(take limited) = check.member_check_input(make_cap(false, "", "", granted, random), "app", b"") else {
+            fail("ceiling input")
+        }
+        let mut reads = check.source_reads(false)
+        let Ok(mut parsed) = check.read_member(limited, 1048576, check.source_reads(false), mut reads) else {
+            fail("ceiling read")
+        }
+        let Ok(take entry) = check.member_entry(limited, parsed, true) else { fail("ceiling entry") }
+        match check.check_entry(mut parsed, Some(take entry)) {
+            Ok(_) => assert(accepted),
+            Error(r) => {
+                if accepted { fail(r.message) }
+                assert(string.contains(r.message, "reaches Random"))
+            },
+        }
     }
-    assert(string.contains(cycle, "member dependency cycle"))
     Ok(())
 }
 
