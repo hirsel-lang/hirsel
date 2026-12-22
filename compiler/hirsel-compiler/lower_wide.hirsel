@@ -413,9 +413,317 @@ fn discard_wide(
     let Some(p) = place(m, c, mut l, v)? else {
         return Ok(true)
     }
+    let gone = wide_local(m, c, v, t) == Some(root) && retire_owner(m, c, mut l, x, root)
     let target = helper(mut l, RELEASE, t)
     let from = spot(mut l, p, 0)
     let _ = call(mut l, target, [ir.ByAddress(from)], 0, false)
-    clear_place(mut l, check.NONE, p, n)
+    if !gone {
+        clear_place(mut l, check.NONE, p, n)
+    }
     Ok(true)
+}
+
+// The words at place `p` of `n` words, taken out and replaced by zeros.
+fn take_place(mut l: Lower, p: Place, n: u64) -> List[ir.ValueId] {
+    if n >= WIDE && !p.byte {
+        let from = spot(mut l, p, 0)
+        let out = wide_copy(mut l, from, n)
+        clear_place(mut l, check.NONE, p, n)
+        return out
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for j in 0u64 .. n {
+        let a = spot(mut l, p, j)
+        ir.push(mut out, load(mut l, a))
+    }
+    clear_place(mut l, check.NONE, p, n)
+    out
+}
+
+// Arm `x` of a valued branch at `level`, its scope from `mark` closed; `None` when it
+// leaves. No other arm uses what the scope holds from `floor`.
+fn arm(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+    level: u8,
+    tail: u64,
+    t: u32,
+    mark: u64,
+    floor: u64,
+) -> Result[Option[Leg], String] {
+    let (root, outer) = (l.root, l.floor)
+    l.root = x.index
+    l.floor = floor
+    let r = held_tail(m, c, mut l, x, level, least(tail, mark), t)?
+    l.root = root
+    l.floor = outer
+    let Some(v) = r else {
+        close_to(m, c, mut l, mark)
+        return Ok(None)
+    }
+    let kept = keep_past(m, c, mut l, x, t, v, mark, level)?
+    let owned = l.owned
+    close_result(m, c, mut l, mark, t, kept)
+    let Some(b) = l.cur else {
+        return Ok(None)
+    }
+    Ok(Some(Leg(block: b, values: kept, owned: owned, fixed: static_text(m, c, x))))
+}
+
+// The value of a block. Its statements and tail each run once.
+fn block_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    stmts: source.syntax.Range,
+    end: Option[source.syntax.ExprId],
+    ty: u32,
+    level: u8,
+    tail: u64,
+) -> Result[Values, String] {
+    let (root, floor) = (l.root, l.floor)
+    if !runs_once(m, c, root, e) {
+        l.floor = list.len(l.scope)
+    }
+    let out = block_words(m, c, mut l, e, stmts, end, ty, level, tail)?
+    l.root = root
+    l.floor = floor
+    Ok(out)
+}
+
+fn block_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    stmts: source.syntax.Range,
+    end: Option[source.syntax.ExprId],
+    ty: u32,
+    level: u8,
+    tail: u64,
+) -> Result[Values, String] {
+    let mark = list.len(l.scope)
+    for s in check.low(stmts) .. check.high(stmts) {
+        l.root = match m.stmts[s] {
+            Let(value: v, ..) | Eval(v) | Assign(value: v, ..) => v.index,
+        }
+        statement(m, c, mut l, s)?
+        if l.cur == None {
+            close_to(m, c, mut l, mark)
+            return Ok(None)
+        }
+    }
+    let r = match end {
+        Some(x) => {
+            l.root = x.index
+            match held_tail(m, c, mut l, x, level, least(tail, mark), ty)? {
+                Some(r) => r,
+                None => {
+                    close_to(m, c, mut l, mark)
+                    return Ok(None)
+                }
+            }
+        }
+        None => ir.empty_list(),
+    }
+    let kept = keep_past(m, c, mut l, e, ty, r, mark, level)?
+    let owned = l.owned
+    if !borrows_temp(m, c.tys, ty) {
+        close_result(m, c, mut l, mark, ty, kept)
+    }
+    l.owned = owned
+    if l.cur == None {
+        return Ok(None)
+    }
+    Ok(Some(kept))
+}
+
+// Whether evaluating the expression `from` evaluates `e`, a part of it, exactly once.
+fn runs_once(
+    m: source.syntax.Module,
+    c: check.Checked,
+    from: u32,
+    e: source.syntax.ExprId,
+) -> bool {
+    if from == check.NONE {
+        return false
+    }
+    let mut x = from
+    while x != e.index {
+        match source.syntax.expr(m, source.syntax.ExprId(index: x)) {
+            Moved(operand: v, ..)
+                | Try(value: v, ..)
+                | Ascribe(value: v, ..)
+                | Match(subject: v, ..)
+                | If(condition: v, ..)
+                | Unary(operand: v, ..)
+                | Field(base: v, ..)
+                | Return(value: Some(v), ..) => {
+                x = v.index
+            }
+            Binary(op: op, left: a, right: b, ..) => {
+                if runs_once(m, c, a.index, e) {
+                    return true
+                }
+                if op == source.syntax.AND || op == source.syntax.OR {
+                    return false
+                }
+                x = b.index
+            }
+            Tuple(items: r, ..) => return part_runs_once(m, c, r, e),
+            Call(args: r, ..) => {
+                let kind = c.kind[int.widen(x)]
+                return (kind == check.FUNCTION || kind == check.RECORD || kind == check.VARIANT)
+                    && part_runs_once(m, c, r, e)
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn part_runs_once(
+    m: source.syntax.Module,
+    c: check.Checked,
+    r: source.syntax.Range,
+    e: source.syntax.ExprId,
+) -> bool {
+    for i in check.low(r) .. check.high(r) {
+        if runs_once(m, c, m.args[i].value.index, e) {
+            return true
+        }
+    }
+    false
+}
+
+fn assigned_whole(m: source.syntax.Module, c: check.Checked, local: u64) -> bool {
+    for s in m.stmts {
+        if let Assign(target: x, ..) = s {
+            if let Name(..) = source.syntax.expr(m, x) {
+                if int.widen(c.target[int.widen(x.index)]) == local {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// End the ownership of `local`, which `e` takes. Every path from here has taken it, so its
+// home keeps the value for the taker and no later exit releases it. The exits before `e`
+// are finished first, while they still release it.
+fn retire_owner(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    local: u64,
+) -> bool {
+    let at = binding(l, local).held
+    let slot = binding(l, local).slot
+    let error_slot = binding(l, local).error_slot
+    if at == NO_MARK
+        || at < l.floor
+        || error_slot
+        || l.program.captured[local]
+        || l.cur == None
+        || l.fail != None
+        || l.cleaning
+        || !runs_once(m, c, l.root, e)
+        || c.local_mut[local] && assigned_whole(m, c, local) {
+        return false
+    }
+    for i in at + 1 .. list.len(l.scope) {
+        match l.scope[i] {
+            Owner(_) | Temp(..) | Spill(..) | ErrorSlot(..) | Gone => {}
+            _ => return false,
+        }
+    }
+    let mut keep: List[Held] = ir.empty_list()
+    while list.len(l.scope) > at + 1 {
+        ir.push(mut keep, pop_hold(m, c, mut l))
+    }
+    let _ = pop_hold(m, c, mut l)
+    ir.push(mut l.scope, Gone)
+    restore_holds(mut l, mut keep)
+    let n = words(m, c, c.local_ty[local])
+    let mut claims: List[(u32, u64)] = ir.empty_list()
+    for row in l.claims {
+        if row != (slot, n) {
+            ir.push(mut claims, row)
+        }
+    }
+    l.claims = take claims
+    true
+}
+
+fn wide_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    t: u32,
+) -> Option[u64] {
+    let Name(..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != check.LOCAL {
+        return None
+    }
+    let local: u64 = int.widen(c.target[at])
+    if c.local_ty[local] != t || words(m, c, t) < WIDE {
+        return None
+    }
+    Some(local)
+}
+
+// The value of the local `x`, which `e` takes, left where it lies.
+fn take_home(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    x: source.syntax.ExprId,
+) -> Option[List[ir.ValueId]] {
+    let local = wide_local(m, c, x, type_at(c, e))?
+    if !retire_owner(m, c, mut l, e, local) {
+        return None
+    }
+    let n = words(m, c, c.local_ty[local])
+    let slot = binding(l, local).slot
+    if binding(l, local).ptr == check.NONE {
+        return Some(run_words(mut l, slot, n))
+    }
+    let from = home(mut l, local, 0)
+    Some(wide_copy(mut l, from, n))
+}
+
+// Bind `local` to the home of the parameter that `v` takes.
+fn rename_home(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    v: source.syntax.ExprId,
+    local: u64,
+) -> bool {
+    let source.syntax.Moved(mode: md, operand: x, ..) = source.syntax.expr(m, v) else {
+        return false
+    }
+    if md != source.syntax.TAKE || l.program.captured[local] {
+        return false
+    }
+    let Some(from) = wide_local(m, c, x, c.local_ty[local]) else {
+        return false
+    }
+    let ptr = binding(l, from).ptr
+    if ptr == check.NONE || !retire_owner(m, c, mut l, v, from) {
+        return false
+    }
+    let row = bind_local(mut l, local)
+    l.locals[row].ptr = ptr
+    hold_owner(mut l, local)
+    true
 }
