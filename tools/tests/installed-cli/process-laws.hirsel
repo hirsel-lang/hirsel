@@ -1,0 +1,130 @@
+const PEER_MANIFEST: String =
+    "pkg_v1.Package(name: \"local/peer\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Net(Listen(cidr: \"127.0.0.0/8\", first_port: 0, last_port: 65535)), Stdout]))))\n"
+
+// Only this program holds the connection, and nothing it reads tells it to stop.
+const PEER: String =
+    #|pub fn main(n: Net, out: Stdout) -> Result[(), Exit] waits {
+    #|    let (take open, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1))
+    #|    let mut listener = take open
+    #|    result.unwrap(stdout.write(out, "\((int.widen(addr.port) : u64))\n"))
+    #|    let (take conn, _) = result.unwrap(host.accept(mut listener, Never))
+    #|    let (take input, take output) = net.split(take conn)
+    #|    let mut read = take input
+    #|    let mut write = take output
+    #|    let _ = result.unwrap(host.send_pair(mut write, b"R", b"", Never))
+    #|    let mut data: Bytes = list.with_capacity(1)
+    #|    let _ = host.recv_bounded(mut read, mut data, 1, Never)
+    #|    Ok(())
+    #|}
+    #|
+
+fn owner_manifest() -> String {
+    "pkg_v1.Package(name: \"local/owner\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Exec(policy: \"exec.hdata\", profiles: [\"peer\"]), Stdout]))))\n"
+}
+
+const OWNER: String =
+    #|pub fn main(e: Exec, out: Stdout) -> Result[(), Exit] waits {
+    #|    let mut words: List[Bytes] = []
+    #|    for word in ["run", "peer", "--package-store", "packages"] {
+    #|        list.push(mut words, clone(string.as_bytes(word)))
+    #|    }
+    #|    let launch = Launch(program: "peer", args: take words, env: [], dir: "work", path: "",
+    #|        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard))
+    #|    let Spawned(take child, _, Some(take pipe), _) = result.unwrap(exec.spawn(e, launch)) else {
+    #|        return Error(Exit(status: 1))
+    #|    }
+    #|    let mut proc = take child
+    #|    let mut input = take pipe
+    #|    let mut line: Bytes = list.with_capacity(16)
+    #|    while list.is_empty(line) || line[list.len(line) - 1] != 10 {
+    #|        if result.unwrap(host.recv_bounded(mut input, mut line, 1, Never)) == 0 {
+    #|            return Error(Exit(status: 2))
+    #|        }
+    #|    }
+    #|    result.unwrap(stdout.write(out, option.unwrap(string.view_utf8(line))))
+    #|    let _ = exec.wait(mut proc, Never)
+    #|    Ok(())
+    #|}
+    #|
+
+fn port_of(mut pipe: ReadHalf) -> u16 waits {
+    let mut line: Bytes = list.with_capacity(16)
+    while list.is_empty(line) || line[list.len(line) - 1] != 10 {
+        let Ok(got) = host.recv_bounded(mut pipe, mut line, 1, Never) else {
+            fail("cannot read the port")
+        }
+        if got == 0 {
+            fail("the launcher ended before the program it runs was ready")
+        }
+    }
+    let Some(text) = string.view_utf8(line) else {
+        fail("the port is not UTF-8")
+    }
+    let Ok(port) = (int.parse(std.string.trim(text)) : Result[u16, ParseError]) else {
+        fail("bad port \(text)")
+    }
+    port
+}
+
+@test
+fn a_program_that_hirsel_run_serves_dies_with_the_process_that_launched_it(
+    root: Dir,
+    x: Exec,
+    n: Net,
+    c: Clock,
+) waits {
+    let s = cli.site(root, x, "nested")
+    let base = cli.root_path(root)
+    cli.put(s, "peer/hirsel.hdata", PEER_MANIFEST)
+    cli.put(s, "peer/main.hirsel", PEER)
+    cli.put(s, "owner/hirsel.hdata", owner_manifest())
+    cli.put(s, "owner/main.hirsel", OWNER)
+    let _ = cli.pass(s, "lock peer")
+    let _ = cli.pass(s, "lock owner")
+    cli.put(
+        s,
+        "exec.hdata", "exec_v1.Policy(profiles: [(\"peer\", Profile(image: \"\(cli.image_path(root))\", argv0: \"hirsel\", args: [[Lit(\"run\"), Lit(\"peer\"), Lit(\"--package-store\"), Lit(\"packages\")]], env: [(\"HOME\", Fixed(\"\(base)/home\")), (\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"HIRSEL_CACHE_DIR\", Fixed(\"\(base)/cache\")), (\"HIRSEL_MAX_JOBS\", Fixed(\"2\"))], dirs: [(\"work\", \"\(base)/nested\")]))])\n",
+    )
+    let _ = cli.pass(s, "build owner -o launcher")
+    let Spawned(
+        take child,
+        _,
+        Some(take stdout),
+        Some(_errors),
+    ) = cli.start_words(
+        s,
+        "launch",
+        [
+            clone(string.as_bytes("--")),
+            clone(string.as_bytes("./launcher")),
+            clone(string.as_bytes("--hirsel-exec=exec.hdata peer")),
+        ],
+    ) else {
+        fail("missing launcher pipe")
+    }
+    let mut p = take child
+    let mut ready = take stdout
+    let port = port_of(mut ready)
+    let Ok(take socket) = host.connect(n, std.net.localhost(port), Never) else {
+        fail("cannot connect")
+    }
+    let (take read, _) = net.split(take socket)
+    let mut input = take read
+    let mut data: Bytes = list.with_capacity(2)
+    let Ok(1) = host.recv_bounded(mut input, mut data, 1, Never) else {
+        fail("the served program did not answer")
+    }
+    let Ok(_) = exec.signal(mut p, SigKill) else {
+        fail("cannot stop the launcher")
+    }
+    let _ = exec.wait(mut p, Never)
+    match host.recv_bounded(
+        mut input,
+        mut data,
+        1,
+        At(c, std.clock.deadline_after_ms(host.mono_ns(c), 30000)),
+    ) {
+        Ok(0) | Error(Reset) => {},
+        _ => fail("the served program outlived its launcher"),
+    }
+}
