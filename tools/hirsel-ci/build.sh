@@ -91,8 +91,6 @@ link() {
             sed -n '/^.globl hirsel_sigreturn/,/^.macro slot/{/^.macro slot/!p;}' \
                 runtime/kit/prepared_entry_arm64_linux.s | aarch64-linux-gnu-as -o "$d/sys.o"
             objects+=("$d/sys.o")
-        else
-            host+=("$native/darwin_host.hirsel")
         fi
         "${rt[@]}" --emit=obj "${host[@]}" >"$d/host.o"
         objects+=("$d/host.o")
