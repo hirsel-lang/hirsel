@@ -480,7 +480,9 @@ keep their configured dispatcher.
 
 `--test-cache DIR` selects the trusted host pass store, a `0700` directory of one
 user on one host whose passes are `Local` (T0) and never shared across trust
-tiers. By default it is `hirsel/store` under the user's cache directory.
+tiers. A directory with a wider mode or another owner is left as it is: the command warns
+on stderr and runs the tests without it. DIR lies under the working directory or the user
+cache root. By default it is `test-passes` under the user cache root.
 `--no-cache-write` reads recorded and received passes but writes none: no pass
 record, no dispute and no upload, as an untrusted runner should.
 `--rerun` executes the selected tests. `--test-timeout` bounds each test's

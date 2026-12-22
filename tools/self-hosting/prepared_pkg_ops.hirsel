@@ -133,11 +133,27 @@ fn ops_add_binder(mut binders: Map[String, String], root_hex: String, id: String
     }
 }
 
+// ` (source …)` of a refused pin, or nothing when only the store could have held it.
+fn from_source(
+    declared: Map[String, source.lock.LockSource],
+    binders: Map[String, String],
+    root_hex: String,
+) -> String {
+    if let Some(loc) = map.get(declared, root_hex) {
+        return " (source \(source.lock.source_display(loc)))"
+    }
+    if let Some(id) = map.get(binders, root_hex) {
+        return " (source \(source.lock.source_display(Via(clone(id)))))"
+    }
+    ""
+}
+
 fn ops_resolve_published(
     d: Dir,
     ws: pkg_resolve.DepWorkspace,
     store_dir_opt: Option[Dir],
     include_tests: bool,
+    offline: Option[String],
 ) -> Result[ResolvedPublished, String] waits {
     let mut reference: Option[check_revision.Reference] = None
     resolve_from_pool(
@@ -149,9 +165,12 @@ fn ops_resolve_published(
         map.new(),
         map.new(),
         toolchain_lock_packages(),
+        offline,
     )
 }
 
+/// `offline` is the flag that forbids fetching, as a refusal names it. Pinned packages then
+/// come from the package store and the toolchain, and no archive is opened.
 fn resolve_from_pool(
     d: Dir,
     mut reference: Option[check_revision.Reference],
@@ -161,6 +180,7 @@ fn resolve_from_pool(
     take initial: Map[String, pkg_archive.DecodedContent],
     records: Map[source.lock.LockSource, Inline[u8, 32]],
     installed: List[pkg_resolve.ToolchainLockEntry],
+    offline: Option[String],
 ) -> Result[ResolvedPublished, String] waits {
     let mut toolchain_table: Map[String, List[pkg_resolve.ToolchainLockBinding]] = map.new()
     for entry in installed {
@@ -211,23 +231,31 @@ fn resolve_from_pool(
                 let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, arg) else {
                     return Error("\(m.id): archive \(arg) escapes the workspace")
                 }
-                let raw = input_regular(d, mut reference, map.new(), arc_rel, DEP_ARCHIVE_LIMIT)?
-                let arc = pkg_archive.verify_package_archive(
-                    take raw,
-                    DEP_ARCHIVE_LIMIT,
-                    DEP_PACKAGE_LIMIT,
-                )?
-                if !pkg_archive.digests_equal(arc.head, root) {
-                    return Error(
-                        "\(m.id): archive \(arg) root \(pkg_archive.format_root_hex(arc.head)) does not match pinned \(pkg_archive.format_root_hex(root))",
-                    )
-                }
-                for item in arc.entries {
-                    let (eroot, econtent) = view item
-                    let ehex = pkg_archive.hex_digest(eroot)
-                    if option.is_none(map.get(pool, ehex)) {
-                        map.insert(mut pool, take ehex, clone(econtent))
-                        list.push(mut pool_roots, eroot)
+                if option.is_none(offline) {
+                    let raw = input_regular(
+                        d,
+                        mut reference,
+                        map.new(),
+                        arc_rel,
+                        DEP_ARCHIVE_LIMIT,
+                    )?
+                    let arc = pkg_archive.verify_package_archive(
+                        take raw,
+                        DEP_ARCHIVE_LIMIT,
+                        DEP_PACKAGE_LIMIT,
+                    )?
+                    if !pkg_archive.digests_equal(arc.head, root) {
+                        return Error(
+                            "\(m.id): archive \(arg) root \(pkg_archive.format_root_hex(arc.head)) does not match pinned \(pkg_archive.format_root_hex(root))",
+                        )
+                    }
+                    for item in arc.entries {
+                        let (eroot, econtent) = view item
+                        let ehex = pkg_archive.hex_digest(eroot)
+                        if option.is_none(map.get(pool, ehex)) {
+                            map.insert(mut pool, take ehex, clone(econtent))
+                            list.push(mut pool_roots, eroot)
+                        }
                     }
                 }
                 // Lockfile stores archive path relative to workspace root.
@@ -306,29 +334,36 @@ fn resolve_from_pool(
                     }
                 }
             } else {
-                let remote = match map.get(declared, rhex) {
-                    Some(loc) => if source.lock.remote_locator(loc) {
-                        source.lock.source_display(loc)
-                    } else {
-                        string.new()
-                    },
-                    None => string.new(),
+                let shown = "\(dep_id) \(pkg_archive.format_root_hex(root))"
+                let mut held: Option[pkg_archive.DecodedContent] = None
+                if let Some(sdir) = store_dir_opt {
+                    held = match ops_load_store_content(sdir, root) {
+                        Ok(take found) => take found,
+                        Error(take why) => {
+                            let Some(flag) = view offline else {
+                                return Error(take why)
+                            }
+                            return Error(
+                                "\(shown) is damaged in the package store, and \(flag) does not fetch\(from_source(declared, binders, rhex))",
+                            )
+                        },
+                    }
                 }
-                let offline = "cannot fetch \(dep_id) from remote \(remote) offline: standalone hirsel has no network grant (Net)"
-                let Some(sdir) = store_dir_opt else {
-                    if !string.is_empty(remote) {
-                        return Error(take offline)
+                let Some(dec) = held else {
+                    if let Some(flag) = view offline {
+                        return Error(
+                            "\(shown) is not in the package store, and \(flag) does not fetch\(from_source(declared, binders, rhex))",
+                        )
+                    }
+                    if let Some(loc) = map.get(declared, rhex) {
+                        if source.lock.remote_locator(loc) {
+                            return Error(
+                                "cannot fetch \(dep_id) from remote \(source.lock.source_display(loc)) offline: standalone hirsel has no network grant (Net)",
+                            )
+                        }
                     }
                     return Error(
-                        "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from local archives and package store; pass --package-store DIR",
-                    )
-                }
-                let Some(dec) = ops_load_store_content(sdir, root)? else {
-                    if !string.is_empty(remote) {
-                        return Error(take offline)
-                    }
-                    return Error(
-                        "\(dep_id) \(pkg_archive.format_root_hex(root)) is missing from the local package store",
+                        "\(shown) is not in the package store and its binding names no source",
                     )
                 }
                 content_id = clone(dec.id)
@@ -512,11 +547,11 @@ fn resolve_inputs(
     ws: pkg_resolve.DepWorkspace,
     store: Option[Dir],
     tests: bool,
-    offline: bool,
+    offline: Option[String],
     libraries: Option[String],
     mut acquired: pkg_archive.Acquisition,
 ) -> Result[ResolvedPublished, dep_edit_core.Refusal] waits {
-    if !offline {
+    if option.is_none(offline) {
         for member in ws.members {
             let mut edges = clone(member.deps)
             if tests {
@@ -526,7 +561,7 @@ fn resolve_inputs(
             }
             for dep in edges {
                 if let Git(..) = view dep.locator {
-                    let arc = pkg_archive.git_bundle(d, mut acquired, dep.locator, store, offline)
+                    let arc = pkg_archive.git_bundle(d, mut acquired, dep.locator, store, false)
                         ?=> |why| dep_edit_core.failed("pin_unavailable", why)
                     if dep.root != Some(arc.head) {
                         return Error(dep_edit_core.failed(
@@ -548,6 +583,7 @@ fn resolve_inputs(
         clone(acquired.contents),
         acquired.records,
         installed,
+        offline,
     )
         ?=> |why| dep_edit_core.failed("pin_unavailable", why)
     let Some(root) = view libraries else {
@@ -577,6 +613,7 @@ fn resolve_inputs(
             clone(acquired.contents),
             acquired.records,
             supplied,
+            offline,
         )
             ?=> |why| dep_edit_core.failed("pin_unavailable", why),
     )
@@ -667,13 +704,18 @@ fn ops_run_lock_or_fetch(
         Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
     }
 
+    let no_fetch = if offline {
+        compiler_flags_core.offline_flag(commands, request)
+    } else {
+        None
+    }
     let mut acquired = pkg_archive.acquisition()
     let resolved_main = match resolve_inputs(
         d,
         ws,
         store_dir_opt,
         false,
-        offline,
+        no_fetch,
         libraries,
         mut acquired,
     ) {
@@ -700,7 +742,7 @@ fn ops_run_lock_or_fetch(
             ws,
             store_dir_opt,
             true,
-            offline,
+            no_fetch,
             libraries,
             mut acquired,
         ) {
@@ -756,9 +798,10 @@ fn verify_workspace_locks(
     d: Dir,
     ws: pkg_resolve.DepWorkspace,
     store_opt: Option[String],
+    offline: Option[String],
 ) -> Result[(), String] waits {
     let mut reference: Option[check_revision.Reference] = None
-    verify_input_locks(d, mut reference, ws, store_opt)
+    verify_input_locks(d, mut reference, ws, store_opt, offline)
 }
 
 pub fn verify_input_locks(
@@ -766,6 +809,7 @@ pub fn verify_input_locks(
     mut reference: Option[check_revision.Reference],
     ws: pkg_resolve.DepWorkspace,
     store_opt: Option[String],
+    offline: Option[String],
 ) -> Result[(), String] waits {
     let store = dep_open_store(store_opt)?
     for tests in [false, true] {
@@ -790,6 +834,7 @@ pub fn verify_input_locks(
             map.new(),
             map.new(),
             toolchain_lock_packages(),
+            offline,
         )?
         let (expected, _, _) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, name, tests)?
         if !ops_bytes_eq(actual, expected) {
@@ -806,7 +851,7 @@ pub fn compute_lock_for_dir(
 ) -> Result[(String, Bytes), String] waits {
     let ws = ops_discover_at(d, map.new(), dir_rel, false)?
     let store_dir_opt = dep_open_store(store_opt)?
-    let lock_data = production_lock(d, ws, store_dir_opt)?
+    let lock_data = production_lock(d, ws, store_dir_opt, None)?
     Ok((dep_join_rel(ws.root_rel, "hirsel.lock"), take lock_data))
 }
 
@@ -814,8 +859,9 @@ pub fn production_lock(
     d: Dir,
     ws: pkg_resolve.DepWorkspace,
     store: Option[Dir],
+    offline: Option[String],
 ) -> Result[Bytes, String] waits {
-    let resolved = ops_resolve_published(d, ws, store, false)?
+    let resolved = ops_resolve_published(d, ws, store, false, offline)?
     let (
         lock_data,
         _,
@@ -1336,6 +1382,7 @@ pub fn publication_lock(
         take pool,
         map.new(),
         toolchain_lock_packages(),
+        None,
     )?
     for i in 0u64 .. list.len(resolved.rows) {
         if source.lock.published(resolved.rows[i]) {

@@ -116,7 +116,7 @@ fn round(
     e: driver_call.Backend,
     member: String,
     purpose: driver_call.CapturePurpose,
-    pkg_store: Option[String],
+    packages: compiler_flags_core.PackageSource,
     libraries: Option[String],
     mut capture: Bytes,
     sources: bool,
@@ -166,7 +166,7 @@ fn round(
     // when another archive or the local store also contains its pinned head.
     if stored {
         if !list.is_empty(plan.git) {
-            let sd = open_package_store(pkg_store)?
+            let sd = open_package_store(packages.store)?
             for (loc, pin) in plan.git {
                 pkg_git.require_record(Some(sd), loc, pin)
                     ?=> |why| render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
@@ -174,6 +174,9 @@ fn round(
             store_dir = Some(sd)
         }
         for path in wanted {
+            if packages.offline {
+                break
+            }
             if let Some(request) = string.strip_prefix(path, "@archive/") {
                 capture_archive(d, mut reference, request, mut contents, mut files)?
             }
@@ -232,7 +235,7 @@ fn round(
             let sdir = match store_dir {
                 Some(sd) => sd,
                 None => {
-                    let sd = open_package_store(pkg_store)?
+                    let sd = open_package_store(packages.store)?
                     store_dir = Some(sd)
                     sd
                 },
@@ -272,12 +275,12 @@ pub fn capture_member(
     e: driver_call.Backend,
     member: String,
     purpose: driver_call.CapturePurpose,
-    pkg_store: Option[String],
+    packages: compiler_flags_core.PackageSource,
     mut diagnostic: Option[diagnostic.Diagnostic],
     mut files: List[String],
 ) -> Result[Planned, render.Output] waits {
     let mut reference: Option[check_revision.Reference] = None
-    capture_from(d, mut reference, e, member, purpose, pkg_store, None, mut diagnostic, mut files)
+    capture_from(d, mut reference, e, member, purpose, packages, None, mut diagnostic, mut files)
 }
 
 fn capture_from(
@@ -286,7 +289,7 @@ fn capture_from(
     e: driver_call.Backend,
     member: String,
     purpose: driver_call.CapturePurpose,
-    pkg_store: Option[String],
+    packages: compiler_flags_core.PackageSource,
     libraries: Option[String],
     mut diagnostic: Option[diagnostic.Diagnostic],
     mut files: List[String],
@@ -308,7 +311,7 @@ fn capture_from(
         e,
         member,
         purpose,
-        pkg_store,
+        packages,
         libraries,
         mut capture,
         false,
@@ -321,7 +324,7 @@ fn capture_from(
         e,
         member,
         purpose,
-        pkg_store,
+        packages,
         libraries,
         mut capture,
         true,
@@ -336,7 +339,7 @@ fn plan(
     e: driver_call.Backend,
     member: String,
     purpose: driver_call.CapturePurpose,
-    pkg_store: Option[String],
+    packages: compiler_flags_core.PackageSource,
     libraries: Option[String],
     mut diagnostic: Option[diagnostic.Diagnostic],
 ) -> Result[Planned, render.Output] waits {
@@ -348,7 +351,7 @@ fn plan(
         e,
         member,
         purpose,
-        pkg_store,
+        packages,
         libraries,
         mut diagnostic,
         mut files,
@@ -764,10 +767,10 @@ fn compile_from(
         Check(json, ..) | Build(_, json, ..) => json,
         _ => false,
     }
-    let (purpose, take pkg_store) = match view goal {
-        Check(_, store, _) => (driver_call.Analysis, clone(store)),
-        Build(_, _, opts) => (driver_call.Production, clone(opts.package_store)),
-        _ => (driver_call.Program, None),
+    let (purpose, take packages) = match view goal {
+        Check(_, found, _) => (driver_call.Analysis, clone(found)),
+        Build(_, _, opts) => (driver_call.Production, clone(opts.packages)),
+        _ => (driver_call.Program, compiler_flags_core.stored(None)),
     }
     let pkg_cmd = match goal {
         Build(..) => "build",
@@ -804,7 +807,7 @@ fn compile_from(
             e,
             name,
             purpose,
-            pkg_store,
+            packages,
             None,
             mut diagnostic,
             mut files,
@@ -1258,7 +1261,15 @@ pub fn capture_package(
     let Planned(
         capture: take raw,
         ..,
-    ) = plan(root, e, member, driver_call.Production, None, None, mut diagnostic)
+    ) = plan(
+        root,
+        e,
+        member,
+        driver_call.Production,
+        compiler_flags_core.stored(None),
+        None,
+        mut diagnostic,
+    )
         ?=> |o| clone(string.trim(o.err))
     Ok((take raw, take member))
 }
@@ -1276,7 +1287,7 @@ pub fn check_member_for_publish(
         t,
         e,
         member_dir,
-        Check(false, clone(pkg_store), CheckReport(cwd: d, metrics: None)),
+        Check(false, compiler_flags_core.stored(pkg_store), CheckReport(cwd: d, metrics: None)),
         mut cache,
     ) {
         Shown(out) => {
@@ -1451,18 +1462,40 @@ fn serve_request(
             return Shown(render.negative(command, contract, "invalid_input", message, field))
         }
     }
-    if let Check(json, store, _) = view chosen {
-        let offline = parse.has_option(commands, request, "--frozen")
-        let locked = offline || parse.has_option(commands, request, "--locked")
+    if let Check(json, packages, _) = view chosen {
+        let offline = compiler_flags_core.offline_flag(commands, request)
+        let locked = offline == Some("--frozen") || parse.has_option(commands, request, "--locked")
         let given = option.unwrap_or(clone(request.positional), ".")
-        match dep_edit_cli.check_lock(d, given, clone(store), locked, offline) {
+        match dep_edit_cli.check_lock(d, given, clone(packages.store), locked, offline) {
             Ok(take text) => {
                 note = take text
             },
             Error(why) => return Shown(lock_refusal(json, why)),
         }
     }
-    if let Tested(filters, exact, fixtures, repro, json, jobs, timeout_secs, opts) = view chosen {
+    if let Tested(filters, exact, fixtures, repro, json, jobs, timeout_secs, asked) = view chosen {
+        let mut opts = clone(asked)
+        if let Some(path) = view asked.cache {
+            match prepared_run.unshared_test_cache(e, path) {
+                Ok(None) => {},
+                Ok(Some(take reason)) => {
+                    if opts.failed {
+                        return Shown(test_problem(
+                            2, "--failed needs its recorded failures, but \(reason)",
+                            json,
+                            opts.listed || opts.explain,
+                        ))
+                    }
+                    note = "hirsel: ignoring \(reason)\n"
+                    opts.cache = None
+                    opts.rerun = true
+                    opts.write = false
+                },
+                Error(
+                    take why,
+                ) => return Shown(test_problem(2, why, json, opts.listed || opts.explain)),
+            }
+        }
         let operand = match request.positional {
             Some(path) if compiler_flags_core.absolute_test_package(path) => Some(clone(path)),
             _ => member(request),
@@ -1561,6 +1594,7 @@ fn serve_request(
                     json: json,
                     jobs: jobs,
                     timeout_secs: timeout_secs,
+                    note: clone(note),
                 )))
             },
         }
@@ -1841,7 +1875,7 @@ fn checked_graph(
             e,
             name,
             driver_call.Tests(true),
-            opts.package_store,
+            opts.packages,
             opts.inputs.libraries,
             mut diagnostic,
         )
@@ -1889,7 +1923,7 @@ fn checked_graph(
                 e,
                 run.member,
                 driver_call.Tests(true),
-                opts.package_store,
+                opts.packages,
                 opts.inputs.libraries,
                 mut diagnostic,
             )
