@@ -29,7 +29,7 @@ Use `clone -q --bare URL DESTINATION` to copy full history for direct branches a
 
 Use `push -q URL SRC:DST` for one branch or tag. The client sends an expected old ID and a complete pack, requests a ref status and rejects force and non-fast-forward changes. After an uncertain response it reads the advertised ref again and reports success only if the intended ID is visible. It never resends the update automatically.
 
-## Compatibility matrix v42
+## Compatibility matrix v43
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -40,7 +40,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `remote` | List, `-v`, `add NAME URL`, `get-url NAME` | Local directory or unquoted HTTPS URL without userinfo. New remotes use the default branch mapping into `refs/remotes/NAME/*`. The network-free client never connects to configured URLs. |
 | `branch --set-upstream-to=REMOTE/BRANCH [LOCAL]` | Creates tracking configuration for existing local and remote-tracking branches. | Defaults to the current branch. A different existing upstream is refused. Read it with `rev-parse [LOCAL]@{u}` or `@{upstream}`. |
 | `fetch` | `-q` or `--quiet`, `--no-tags --no-write-fetch-head DIRECTORY SRC:DST` | One full branch or tag, or a configured remote name and one branch name. A full tracking destination accepts a leading `+` on the refspec for forced refresh. Reads a local directory inside the original grant and updates a bare repository. Requires basic configuration, full history, matching object formats and the `pack-objects` limits. Refuses branch rewinds and tag replacement. A rejected update can leave an unreferenced pack. |
-| `clone` | `-q` or `--quiet`, `--bare [--no-local] DIRECTORY DESTINATION` | Copies direct local branches and tags into a new child directory using one independent pack. Requires basic configuration, full history, symbolic branch HEAD and a source path safe for an unquoted relative origin URL. Publishes by directory rename. |
+| `clone` | `-q` or `--quiet`, `[--bare] [--no-local] DIRECTORY DESTINATION` | Creates an independent pack in a new child directory. A worktree clone checks out the default branch (regular files with UTF-8 paths, no attributes), writes the index, and records tags, origin branches and upstream configuration. Bare clones copy direct branches and tags. Requires basic configuration, full history, symbolic branch HEAD and a source path safe for an unquoted relative origin URL. Publishes by directory rename. |
 | `push` | `-q` or `--quiet`, `DIRECTORY SRC:DST` | One explicit full branch or tag on each side, or a single branch name. A named remote with the default branch mapping requires a bare sender and updates its tracking ref after a successful branch push. Same grant, destination and pack restrictions as `fetch`. Refuses push hooks, force, deletion, tag replacement and non-fast-forward branch updates. |
 | `hash-object` | `--stdin` or one file, `--no-filters`, `-t`, `-w` | Raw bytes. Only blobs can be written. |
 | `rev-parse` | `--show-object-format`, one expression or `--verify [-q\|--quiet] [--default REV] [--end-of-options] [REV]` | Full IDs, unique abbreviations, refs, ancestry, `^{}`, `^{object}`, `^{tag}`, `^{commit}`, `^{tree}`, `^{blob}`, tree or commit followed by a colon and path, `:path` and `:stage:path`. Quiet verification returns status 1 for an invalid revision. Explicit type errors remain visible. |
