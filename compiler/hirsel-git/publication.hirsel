@@ -929,3 +929,143 @@ fn create_branch(
     std.file.replace(parent, leaf, string.as_bytes("\(id)\n")) ?=> |_| "cannot create Git branch"
     Ok(())
 }
+
+fn write_pseudoref(repo: Repository, name: String, line: String) -> Result[(), String] waits {
+    let path = "\(name).lock"
+    let mut lock = host.open(repo.head, path, CreateNew) ?=> |_| "cannot lock \(name)"
+    let staged: Result[Publication, String] = match write_ref_line(mut lock, line) {
+        Ok(()) => Ok(Applied),
+        Error(why) => Error(clone(why)),
+    }
+    let _ = finish_ref(repo.head, name, path, take lock, take staged, false)?
+    Ok(())
+}
+
+fn record_movement(mut repo: Repository, name: String, line: String) -> Result[(), String] waits {
+    let dir = write_parent(repo.common, "logs/\(name)", mut repo.write_dirs)?
+    let file = host.open(dir, std.path.name(name), Append) ?=> |_| "cannot open Git reflog"
+    append_log(dir, take file, line)
+}
+
+type IntegrationKind: key = MergeTip | PullTip
+
+type Integration {
+    tip: object.Id,
+    who: String,
+    action: String,
+    kind: IntegrationKind,
+}
+
+fn move_current(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index: Option[HostFile],
+    request: Integration,
+) -> Result[(), String] waits {
+    let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
+    let outcome = move_branch(mut repo, worktree, mut index, request)
+    let closed = host.close(take head_lock)
+    host.remove(repo.head, "HEAD.lock") ?=> |_| "cannot release Git HEAD lock"
+    closed ?=> |_| "cannot close Git HEAD lock"
+    take outcome
+}
+
+fn move_branch(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index: Option[HostFile],
+    request: Integration,
+) -> Result[(), String] waits {
+    let name = worktree_branch(mut repo)?
+    let parent = write_parent(repo.common, name, mut repo.write_dirs)?
+    let leaf = std.path.name(name)
+    let path = "\(leaf).lock"
+    let mut lock = host.open(parent, path, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
+    let staged = stage_move(mut repo, worktree, mut index, name, request, mut lock)
+    let _ = finish_ref(parent, leaf, path, take lock, take staged, false)?
+    Ok(())
+}
+
+fn stage_move(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index: Option[HostFile],
+    name: String,
+    request: Integration,
+    mut lock: HostFile,
+) -> Result[Publication, String] waits {
+    let Some(from) = direct(repo, name)? else {
+        return Error("expected a committed branch")
+    }
+    let Integration(tip: tip, who: who, action: action, kind: kind) = request
+    let before = object.hex(from)
+    let after = object.hex(tip)
+    let base = pinned(mut repo, from)?
+    let next = pinned(mut repo, tip)?
+    let unchanged = from == tip || is_ancestor(mut repo, after, before)?
+    if !unchanged && !is_ancestor(mut repo, before, after)? {
+        if kind == MergeTip {
+            write_pseudoref(repo, "ORIG_HEAD", before)?
+        }
+        return Error("Not possible to fast-forward, aborting.")
+    }
+    write_pseudoref(repo, "ORIG_HEAD", before)?
+    if unchanged {
+        return Ok(Already)
+    }
+    for path in ["logs/HEAD", "logs/\(name)"] {
+        match host.stat(repo.common, path) {
+            Ok(Stat(kind: File, ..)) | Error(NotFound) => (),
+            _ => return Error("cannot write Git \(path)"),
+        }
+    }
+    let plan = checkout_plan(mut repo, worktree, base.tree, next.tree)?
+    write_ref_lock(mut lock, tip)?
+    let line = "\(before) \(after) \(who)\t\(action): Fast-forward\n"
+    apply_checkout(repo, worktree, mut index, take plan)?
+    record_movement(mut repo, name, line)?
+    record_movement(mut repo, "HEAD", line)?
+    Ok(Applied)
+}
+
+fn check_integration(mut repo: Repository, action: String) -> Result[(), String] waits {
+    let _ = worktree_branch(mut repo)?
+    for path in ["hooks/post-merge", "hooks/pre-merge-commit", "shallow"] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot merge with \(path)")
+        }
+    }
+    for byte in string.as_bytes(action) {
+        if byte < 32 || byte == 127 {
+            return Error("invalid Git reflog message")
+        }
+    }
+    Ok(())
+}
+
+pub fn merge_fast_forward(
+    worktree: Dir,
+    target: String,
+    committer: Signature,
+) -> Result[(), String] waits {
+    let who = signature_line(committer)?
+    let action = "merge \(target)"
+    with_worktree(
+        worktree,
+        scoped fn(mut repo: Repository, mut index: Option[HostFile]) -> Result[(), String] waits {
+            check_integration(mut repo, action)?
+            let tip = revision(mut repo, target)?
+            move_current(
+                mut repo,
+                worktree,
+                mut index,
+                Integration(
+                    tip: clone(tip.id),
+                    who: clone(who),
+                    action: clone(action),
+                    kind: MergeTip,
+                ),
+            )
+        },
+    )
+}
