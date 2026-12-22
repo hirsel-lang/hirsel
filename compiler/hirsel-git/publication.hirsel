@@ -640,6 +640,17 @@ fn worktree_branch(mut repo: Repository) -> Result[String, String] waits {
 }
 
 fn branch_for_operation(mut repo: Repository, merging: bool) -> Result[String, String] waits {
+    check_branch_state(repo, merging, false)?
+    let Some(name) = symbolic_target(mut repo, "HEAD", false)? else {
+        return Error("cannot update branch on a detached HEAD")
+    }
+    if !string.starts_with(name, "refs/heads/") {
+        return Error("expected a local Git branch")
+    }
+    Ok(take name)
+}
+
+fn check_branch_state(repo: Repository, merging: bool, rebasing: bool) -> Result[(), String] waits {
     for path in [
         "commondir",
         "worktrees",
@@ -653,20 +664,14 @@ fn branch_for_operation(mut repo: Repository, merging: bool) -> Result[String, S
         "hooks/reference-transaction",
         "hooks/post-index-change",
     ] {
-        if merging && path == "MERGE_HEAD" {
+        if merging && path == "MERGE_HEAD" || rebasing && path == "rebase-merge" {
             continue
         }
         let Error(NotFound) = host.stat(repo.common, path) else {
             return Error("cannot update branch with \(path)")
         }
     }
-    let Some(name) = symbolic_target(mut repo, "HEAD", false)? else {
-        return Error("cannot update branch on a detached HEAD")
-    }
-    if !string.starts_with(name, "refs/heads/") {
-        return Error("expected a local Git branch")
-    }
-    Ok(take name)
+    Ok(())
 }
 
 fn commit_branch(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome, String] waits {
@@ -940,9 +945,19 @@ fn record_movement(mut repo: Repository, name: String, line: String) -> Result[(
     append_log(dir, take file, line)
 }
 
-type IntegrationKind: key = MergeTip | PullTip | RebaseTip | ContinueMerge | AbortMerge
+type IntegrationKind: key =
+    MergeTip
+    | PullTip
+    | RebaseTip
+    | ContinueMerge
+    | AbortMerge
+    | ResumeRebase(RebaseAction)
 
-pub type IntegrationResult = Updated | Merged(MergeTree, String) | Resumed(String)
+pub type IntegrationResult =
+    Updated
+    | Merged(MergeTree, String)
+    | Resumed(String)
+    | Stopped(MergeTree, String)
 
 type MergeInput {
     author: String,
@@ -964,11 +979,27 @@ fn move_current(
     mut index: Option[HostFile],
     request: Integration,
 ) -> Result[IntegrationResult, String] waits {
-    let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
-    let outcome = move_branch(mut repo, worktree, mut index, request)
-    let closed = host.close(take head_lock)
-    host.remove(repo.head, "HEAD.lock") ?=> |_| "cannot release Git HEAD lock"
-    closed ?=> |_| "cannot close Git HEAD lock"
+    let mut head_lock = host.open(repo.head, "HEAD.lock", CreateNew)
+        ?=> |_| "cannot lock ref 'HEAD'"
+    let mut head: Option[String] = None
+    let outcome = move_branch(mut repo, worktree, mut index, request, mut head)
+    let staged: Result[
+        Publication,
+        String,
+    ] = if let Some(value) = view head && result.is_ok(outcome) {
+        match write_ref_line(mut head_lock, value) {
+            Ok(()) => Ok(Applied),
+            Error(why) => Error(clone(why)),
+        }
+    } else {
+        Ok(Already)
+    }
+    let _ = finish_ref(repo.head, "HEAD", "HEAD.lock", take head_lock, take staged, false)?
+    if let ResumeRebase(_) = request.kind {
+        if let Ok(Updated) = view outcome {
+            clear_rebase(repo)?
+        }
+    }
     take outcome
 }
 
@@ -977,15 +1008,28 @@ fn move_branch(
     worktree: Dir,
     mut index: Option[HostFile],
     request: Integration,
+    mut head: Option[String],
 ) -> Result[IntegrationResult, String] waits {
     let resuming = request.kind == ContinueMerge || request.kind == AbortMerge
-    let name = branch_for_operation(mut repo, resuming)?
+    let name = match request.kind {
+        ResumeRebase(_) => rebase_branch(repo)?,
+        _ => branch_for_operation(mut repo, resuming)?,
+    }
     let parent = write_parent(repo.common, name, mut repo.write_dirs)?
     let leaf = std.path.name(name)
     let path = "\(leaf).lock"
     let mut lock = host.open(parent, path, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
     let mut result: IntegrationResult = Updated
-    let staged = stage_move(mut repo, worktree, mut index, name, request, mut lock, mut result)
+    let staged = stage_move(
+        mut repo,
+        worktree,
+        mut index,
+        name,
+        request,
+        mut lock,
+        mut result,
+        mut head,
+    )
     let _ = finish_ref(parent, leaf, path, take lock, take staged, false)?
     if resuming {
         clear_merge(repo)?
@@ -1001,6 +1045,7 @@ fn stage_move(
     request: Integration,
     mut lock: HostFile,
     mut result: IntegrationResult,
+    mut head: Option[String],
 ) -> Result[Publication, String] waits {
     let Some(from) = direct(repo, name)? else {
         return Error("expected a committed branch")
@@ -1009,7 +1054,7 @@ fn stage_move(
     let before = object.hex(from)
     let after = object.hex(tip)
     let base = pinned(mut repo, from)?
-    let mut next = pinned(mut repo, tip)?
+    let next = pinned(mut repo, tip)?
     if kind == ContinueMerge || kind == AbortMerge {
         return resume_merge(
             mut repo,
@@ -1020,6 +1065,20 @@ fn stage_move(
             base,
             mut lock,
             mut result,
+        )
+    }
+    if let ResumeRebase(_) = kind {
+        return replay_linear(
+            mut repo,
+            worktree,
+            mut index,
+            name,
+            request,
+            base,
+            next,
+            mut lock,
+            mut result,
+            mut head,
         )
     }
     let rebase = kind == RebaseTip
@@ -1064,26 +1123,25 @@ fn stage_move(
             mut result,
         )
     }
-    let mut head_log = string.new()
-    let branch_log = if rebase {
-        string.push(mut head_log, "\(before) \(after) \(who)\trebase (start): checkout \(action)\n")
-        next = replay_linear(mut repo, base, next, who, mut head_log)?
-        let result = object.hex(next.id)
-        string.push(
-            mut head_log, "\(result) \(result) \(who)\trebase (finish): returning to \(name)\n",
-        )
-        "\(before) \(result) \(who)\trebase (finish): \(name) onto \(after)\n"
-    } else {
-        head_log = "\(before) \(after) \(who)\t\(action): Fast-forward\n"
-        clone(head_log)
-    }
-    let plan = checkout_plan(mut repo, worktree, base.tree, next.tree)?
     if rebase {
-        write_pseudoref(repo, "ORIG_HEAD", before)?
+        return replay_linear(
+            mut repo,
+            worktree,
+            mut index,
+            name,
+            request,
+            base,
+            next,
+            mut lock,
+            mut result,
+            mut head,
+        )
     }
+    let head_log = "\(before) \(after) \(who)\t\(action): Fast-forward\n"
+    let plan = checkout_plan(mut repo, worktree, base.tree, next.tree)?
     write_ref_lock(mut lock, next.id)?
     apply_checkout(repo, worktree, mut index, take plan)?
-    record_movement(mut repo, name, branch_log)?
+    record_movement(mut repo, name, head_log)?
     record_movement(mut repo, "HEAD", head_log)?
     Ok(Applied)
 }
@@ -1190,16 +1248,10 @@ fn log_subject(mut line: String, message: String) {
 }
 
 fn check_rebase(mut repo: Repository, worktree: Dir) -> Result[(), String] waits {
-    for path in [
-        "hooks/pre-rebase",
-        "hooks/post-rewrite",
-        "hooks/post-checkout",
-        "hooks/post-commit",
-        "hooks/prepare-commit-msg",
-        "REBASE_HEAD",
-    ] {
-        let Error(NotFound) = host.stat(repo.common, path) else {
-            return Error("cannot rebase with \(path)")
+    check_rebase_hooks(repo)?
+    for path in ["REBASE_HEAD", "MERGE_MSG"] {
+        let Error(NotFound) = host.stat(repo.head, path) else {
+            return Error("unexpected rebase state")
         }
     }
     let status = worktree_status(mut repo, worktree, [], NoFiles)?
@@ -1224,13 +1276,129 @@ fn check_rebase(mut repo: Repository, worktree: Dir) -> Result[(), String] waits
     Ok(())
 }
 
-fn replay_linear(
+fn check_rebase_hooks(repo: Repository) -> Result[(), String] waits {
+    check_merge_hooks(repo)?
+    for path in [
+        "hooks/pre-rebase",
+        "hooks/post-rewrite",
+        "hooks/post-checkout",
+        "shallow",
+        "AUTO_MERGE.lock",
+        "REBASE_HEAD.lock",
+    ] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot rebase with \(path)")
+        }
+    }
+    Ok(())
+}
+
+pub type RebaseAction: key = Continue | Skip | Abort
+
+pub fn resume_rebase(
+    worktree: Dir,
+    action: RebaseAction,
+    committer: Signature,
+) -> Result[IntegrationResult, String] waits {
+    let who = signature_line(committer)?
+    with_worktree(
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[HostFile],
+        ) -> Result[IntegrationResult, String] waits {
+            let tip = state_id(repo, "rebase-merge/onto")?
+            move_current(
+                mut repo,
+                worktree,
+                mut index,
+                Integration(
+                    tip: take tip,
+                    who: clone(who),
+                    action: "",
+                    kind: ResumeRebase(action),
+                    merge: None,
+                ),
+            )
+        },
+    )
+}
+
+fn rebase_branch(repo: Repository) -> Result[String, String] waits {
+    let Some(name) = text(repo.head, "rebase-merge/head-name")? else {
+        return Error("no rebase in progress")
+    }
+    if !string.starts_with(name, "refs/heads/") || !valid_ref(name) {
+        return Error("invalid rebase branch")
+    }
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(repo.head, mut entries, Some("rebase-merge")) ?=> |_| "cannot inspect rebase state"
+    for entry in entries {
+        let File = entry.kind else {
+            return Error("unexpected directory in rebase state")
+        }
+        match entry.name {
+            "head-name"
+                | "orig-head"
+                | "onto"
+                | "stopped-sha"
+                | "head-at-stop"
+                | "git-rebase-todo"
+                | "message"
+                | "quiet"
+                | "interactive" => (),
+            _ => return Error("unsupported rebase state"),
+        }
+    }
+    check_branch_state(repo, false, true)?
+    check_rebase_hooks(repo)?
+    Ok(take name)
+}
+
+type Pick {
+    revision: Revision,
+    parent: Revision,
+    author: String,
+    message: String,
+    subject: String,
+}
+
+fn rebase_pick(mut repo: Repository, id: object.Id) -> Result[Pick, String] waits {
+    let pick = pinned(mut repo, id)?
+    let obj = read(mut repo, id)?
+    let Some(raw) = string.view_utf8(obj.body) else {
+        return Error("expected UTF-8 rebase commit")
+    }
+    let Some(parent) = parent_at(repo, obj, 1)? else {
+        return Error("missing rebase parent")
+    }
+    let author = field(obj.body, "author ", 1)?
+    let committer = field(obj.body, "committer ", 1)?
+    let prefix = "tree \(object.hex(pick.tree))\nparent \(parent)\nauthor \(author)\ncommitter \(committer)\n\n"
+    let Some(message) = string.strip_prefix(raw, prefix) else {
+        return Error("unsupported rebase commit headers")
+    }
+    if string.contains(raw, "\0") || string.contains(author, "\r") {
+        return Error("invalid rebase commit")
+    }
+    let mut subject = string.new()
+    log_subject(mut subject, message)
+    let parent_id = option.unwrap(object.parse(repo.format, parent))
+    let previous = pinned(mut repo, parent_id)?
+    Ok(Pick(
+        revision: take pick,
+        parent: take previous,
+        author: clone(author),
+        message: clone(message),
+        subject: clone(string.trim_ascii(subject)),
+    ))
+}
+
+fn replay_list(
     mut repo: Repository,
     start: Revision,
     onto: Revision,
-    who: String,
-    mut log: String,
-) -> Result[Revision, String] waits {
+) -> Result[List[object.Id], String] waits {
     let bases = merge_bases(mut repo, [object.hex(start.id), object.hex(onto.id)])?
     if list.len(bases) != 1 {
         return Error("rebase requires one merge base")
@@ -1248,45 +1416,219 @@ fn replay_linear(
         list.push(mut picks, take current)
         current = option.unwrap(object.parse(repo.format, parent))
     }
-    let mut previous = pinned(mut repo, current)?
+    Ok(take picks)
+}
+
+fn rebase_todo(mut repo: Repository, picks: List[object.Id]) -> Result[String, String] waits {
+    let mut todo = string.new()
+    for i in 0u64 .. list.len(picks) {
+        let id = view picks[list.len(picks) - i - 1]
+        let pick = rebase_pick(mut repo, id)?
+        string.push(mut todo, "pick \(object.hex(id)) # \(pick.subject)\n")
+        if string.byte_len(todo) > 1048576 {
+            return Error("rebase todo too large")
+        }
+    }
+    Ok(take todo)
+}
+
+fn save_stop(
+    mut repo: Repository,
+    name: String,
+    start: Revision,
+    onto: Revision,
+    next: Revision,
+    pick: Pick,
+    picks: List[object.Id],
+    merged: MergeTree,
+    initial: bool,
+) -> Result[(), String] waits {
+    let todo = rebase_todo(mut repo, picks)?
+    let msg = conflict_message(string.trim_ascii(pick.message), merged.conflicts)?
+    let id = object.hex(pick.revision.id)
+    if initial {
+        host.mkdir(repo.head, "rebase-merge") ?=> |_| "cannot create rebase state"
+    }
+    let dir = durable_child(repo.head, "rebase-merge")?
+    for (
+        path,
+        body,
+    ) in [
+        ("head-name", "\(name)\n"),
+        ("orig-head", "\(object.hex(start.id))\n"),
+        ("onto", "\(object.hex(onto.id))\n"),
+        ("stopped-sha", "\(id)\n"),
+        ("head-at-stop", "\(object.hex(next.id))\n"),
+        ("git-rebase-todo", take todo),
+        ("message", clone(msg)),
+        ("quiet", ""),
+        ("interactive", ""),
+    ] {
+        std.file.replace(dir, path, string.as_bytes(body)) ?=> |_| "cannot save rebase \(path)"
+    }
+    std.file.replace(repo.head, "MERGE_MSG", string.as_bytes(msg)) ?=> |_| "cannot write MERGE_MSG"
+    write_pseudoref(repo, "AUTO_MERGE", object.hex(merged.root))?
+    write_pseudoref(repo, "REBASE_HEAD", id)
+}
+
+fn clear_rebase(repo: Repository) -> Result[(), String] waits {
+    for path in ["REBASE_HEAD", "MERGE_MSG", "AUTO_MERGE"] {
+        host.remove(repo.head, path) ?=> |_| "cannot remove \(path)"
+    }
+    std.dir.remove_all(repo.head, "rebase-merge") ?=> |_| "cannot clear rebase state"
+    host.sync_dir(repo.head) ?=> |_| "cannot sync rebase state"
+    Ok(())
+}
+
+fn replay_linear(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[HostFile],
+    name: String,
+    request: Integration,
+    start: Revision,
+    onto: Revision,
+    mut lock: HostFile,
+    mut result: IntegrationResult,
+    mut head: Option[String],
+) -> Result[Publication, String] waits {
+    let who = view request.who
+    let before = object.hex(start.id)
+    let after = object.hex(onto.id)
+    let mut picks = replay_list(mut repo, start, onto)?
     let mut next = clone(onto)
+    let mut base = clone(start.tree)
+    let mut log = string.new()
+    let mut restore: Option[object.Id] = None
+    let initial = request.kind == RebaseTip
+    if let ResumeRebase(action) = request.kind {
+        let stopped = state_id(repo, "REBASE_HEAD")?
+        let detached = state_id(repo, "HEAD")?
+        if state_id(repo, "ORIG_HEAD")? != start.id
+            || state_id(repo, "rebase-merge/orig-head")? != start.id
+            || state_id(repo, "rebase-merge/stopped-sha")? != stopped
+            || state_id(repo, "rebase-merge/head-at-stop")? != detached
+            || state_id(repo, "rebase-merge/onto")? != onto.id {
+            return Error("branch or HEAD moved during rebase")
+        }
+        next = pinned(mut repo, detached)?
+        let marked = state_id(repo, "AUTO_MERGE")?
+        if action == Abort {
+            let plan = restore_plan(mut repo, worktree, marked, start.tree)?
+            apply_checkout(repo, worktree, mut index_file, take plan)?
+            record_movement(
+                mut repo,
+                "HEAD", "\(object.hex(detached)) \(before) \(who)\trebase (abort): returning to \(name)\n",
+            )?
+            head = Some("ref: \(name)")
+            return Ok(Already)
+        }
+        loop {
+            let Some(id) = list.pop(mut picks) else {
+                return Error("stopped commit outside rebase")
+            }
+            if id == stopped {
+                break
+            }
+        }
+        let todo = rebase_todo(mut repo, picks)?
+        if text(repo.head, "rebase-merge/git-rebase-todo")?
+            != Some(clone(string.trim_ascii(todo))) {
+            return Error("cannot replay an edited todo list")
+        }
+        if action == Skip {
+            restore = Some(take marked)
+        } else {
+            let pick = rebase_pick(mut repo, stopped)?
+            base = write_tree(mut repo, None, false)?
+            check_regular_tree(mut repo, base)?
+            let status = worktree_status(mut repo, worktree, [], NoFiles)?
+            for change in status.tracked {
+                if change.unstaged != None || change.stages != 0 {
+                    return Error("cannot continue with unstaged changes")
+                }
+            }
+            if base != next.tree {
+                let id = commit_object(
+                    mut repo,
+                    base,
+                    [clone(next.id)],
+                    pick.author,
+                    who,
+                    pick.message,
+                )?
+                string.push(
+                    mut log, "\(object.hex(detached)) \(object.hex(id)) \(who)\trebase (continue): \(pick.subject)\n",
+                )
+                next = Revision(id: take id, tree: clone(base))
+            }
+        }
+    } else {
+        string.push(
+            mut log, "\(before) \(after) \(who)\trebase (start): checkout \(request.action)\n",
+        )
+    }
+    let mut stop: Option[(Pick, MergeTree, String)] = None
     while let Some(take id) = list.pop(mut picks) {
-        let pick = pinned(mut repo, id)?
-        let obj = read(mut repo, id)?
-        let Some(raw) = string.view_utf8(obj.body) else {
-            return Error("expected UTF-8 rebase commit")
-        }
-        let author = field(obj.body, "author ", 1)?
-        let committer = field(obj.body, "committer ", 1)?
-        let prefix = "tree \(object.hex(pick.tree))\nparent \(object.hex(previous.id))\nauthor \(author)\ncommitter \(committer)\n\n"
-        let Some(message) = string.strip_prefix(raw, prefix) else {
-            return Error("unsupported rebase commit headers")
-        }
-        if string.contains(raw, "\0") || string.contains(author, "\r") {
-            return Error("invalid rebase commit")
-        }
-        let merged = merge_roots(mut repo, previous, next, pick, "HEAD", object.hex(id))?
+        let pick = rebase_pick(mut repo, id)?
+        let short = abbreviate(mut repo, id)?
+        let label = "\(short) (\(pick.subject))"
+        let merged = merge_roots(mut repo, pick.parent, next, pick.revision, "HEAD", label)?
         if !list.is_empty(merged.conflicts) {
-            return Error("cannot rebase conflicting changes")
+            stop = Some((take pick, take merged, take label))
+            break
         }
-        if merged.root != next.tree || pick.tree == previous.tree {
+        if merged.root != next.tree || pick.revision.tree == pick.parent.tree {
             let rewritten = commit_object(
                 mut repo,
                 merged.root,
                 [clone(next.id)],
-                author,
+                pick.author,
                 who,
-                message,
+                pick.message,
             )?
             string.push(
-                mut log, "\(object.hex(next.id)) \(object.hex(rewritten)) \(who)\trebase (pick):",
+                mut log, "\(object.hex(next.id)) \(object.hex(rewritten)) \(who)\trebase (pick): \(pick.subject)\n",
             )
-            log_subject(mut log, message)
             next = Revision(id: take rewritten, tree: clone(merged.root))
         }
-        previous = take pick
     }
-    Ok(take next)
+    let target = match view stop {
+        Some((_, merged, _)) => clone(merged.root),
+        None => clone(next.tree),
+    }
+    check_regular_tree(mut repo, target)?
+    let mut plan = match view restore {
+        Some(marked) => restore_plan(mut repo, worktree, marked, target)?,
+        None => checkout_plan(mut repo, worktree, base, target)?,
+    }
+    if initial {
+        write_pseudoref(repo, "ORIG_HEAD", before)?
+    }
+    let tip = object.hex(next.id)
+    if let Some((take pick, take merged, take label)) = take stop {
+        plan.index = index.with_conflicts(repo.format, plan.index, merged.conflicts, OBJECT_LIMIT)?
+        save_stop(mut repo, name, start, onto, next, pick, picks, merged, initial)?
+        apply_checkout(repo, worktree, mut index_file, take plan)?
+        if !string.is_empty(log) {
+            record_movement(mut repo, "HEAD", log)?
+        }
+        head = Some(take tip)
+        result = Stopped(take merged, take label)
+        return Ok(Already)
+    }
+    string.push(mut log, "\(tip) \(tip) \(who)\trebase (finish): returning to \(name)\n")
+    write_ref_lock(mut lock, next.id)?
+    apply_checkout(repo, worktree, mut index_file, take plan)?
+    record_movement(
+        mut repo,
+        name, "\(before) \(tip) \(who)\trebase (finish): \(name) onto \(after)\n",
+    )?
+    record_movement(mut repo, "HEAD", log)?
+    if !initial {
+        head = Some("ref: \(name)")
+    }
+    Ok(Applied)
 }
 
 fn check_merge_hooks(repo: Repository) -> Result[(), String] waits {
