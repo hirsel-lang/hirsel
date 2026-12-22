@@ -41,8 +41,12 @@ is unmet is reported as `UNMET`.
 
 Each finished run writes `hirsel-perf/results/UNIX_TIME/result.json` and
 `report.md`. An interrupted run writes neither. The next run compares each row
-with its newest ok result, or with the file given to `--baseline`. Results stay
-when the archive is unpacked again over the directory. Two values compare only
+with its newest ok result, or with the file given to `--baseline`. After three ok
+results it also compares with the best level the row sustained, the best median of
+three runs in a row, so losses too small for one run's limit still add up to a
+regression. Each value is the median of its samples. A row that failed or whose need
+is unmet shows no value of its own, only its last ok value with that value's commit
+and time. Results stay when the archive is unpacked again over the directory. Two values compare only
 when all of these are equal:
 
 - the machine, by a digest of `/etc/machine-id`; without that file nothing compares

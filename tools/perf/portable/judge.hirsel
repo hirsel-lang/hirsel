@@ -27,6 +27,8 @@ pub type Value {
     value: f64,
     /// The baseline's value, only when it is comparable.
     baseline: Option[f64],
+    /// The best level three comparable runs in a row held, which many small losses still miss.
+    sustained: Option[f64],
     limit_pct: Option[u64]
 }
 
@@ -42,7 +44,9 @@ pub type Outcome {
     measured_at: Option[u64],
     status: Status,
     why: String,
-    values: List[Value]
+    values: List[Value],
+    /// What a row without numbers last measured.
+    last_ok: List[Past]
 }
 
 /// Where a run measured. `host` is a digest that names the machine without identifying it, or
@@ -84,11 +88,14 @@ pub type Past {
     engine: String,
     digest: String,
     tools: String,
+    commit: String,
+    measured_at: Option[u64],
     metric: String,
+    unit: String,
     value: f64
 }
 
-/// An earlier result.json.
+/// The ok measurements of earlier results, in time order.
 pub type Baseline {
     setting: Option[String],
     values: List[Past]
@@ -302,6 +309,53 @@ pub fn comparable(b: Baseline, here: Option[String]) -> bool {
     option.is_some(here) && b.setting == here
 }
 
+/// The best median of three neighbours: a level the row held, which one lucky run cannot set.
+fn sustained(higher: bool, earlier: List[f64]) -> Option[f64] {
+    let mut best: Option[f64] = None
+    for i in 2u64 .. list.len(earlier) {
+        let level = median([earlier[i - 2], earlier[i - 1], earlier[i]])
+        let better = match best {
+            Some(b) => worse_pct(higher, level, b) < 0.0,
+            None => true,
+        }
+        if better {
+            best = Some(level)
+        }
+    }
+    best
+}
+
+/// The newest ok measurement of each metric of a row whose files are unchanged. It stands beside
+/// a failed attempt and is never that attempt's value.
+pub fn last_ok(
+    row: String,
+    engine: String,
+    digest: String,
+    here: Option[String],
+    past: Option[Baseline],
+    metrics: List[workload.Metric],
+) -> List[Past] {
+    let mut out: List[Past] = list.new()
+    let Some(b) = past else {
+        return out
+    }
+    if !comparable(b, here) {
+        return out
+    }
+    for m in metrics {
+        let mut found: Option[Past] = None
+        for p in b.values {
+            if p.row == row && p.engine == engine && p.digest == digest && p.metric == m.name {
+                found = Some(clone(p))
+            }
+        }
+        if let Some(p) = found {
+            list.push(mut out, clone(p))
+        }
+    }
+    out
+}
+
 /// The values of one engine's row against the baseline. Only the same workload files and tools
 /// in the same setting compare.
 pub fn judge(
@@ -324,7 +378,7 @@ pub fn judge(
             list.push(mut xs, s[i])
         }
         let value = median(xs)
-        let mut base: Option[f64] = None
+        let mut earlier: List[f64] = list.new()
         if let Some(b) = past {
             for p in b.values {
                 if comparable(b, here)
@@ -333,16 +387,24 @@ pub fn judge(
                     && p.metric == m.name
                     && p.digest == digest
                     && p.tools == tools {
-                    base = Some(p.value)
+                    list.push(mut earlier, p.value)
                 }
             }
         }
+        let base: Option[f64] = if list.is_empty(earlier) {
+            None
+        } else {
+            Some(earlier[list.len(earlier) - 1])
+        }
+        let held = sustained(m.higher, earlier)
         if let Some(limit) = m.limit_pct {
-            if let Some(b) = base {
-                let limit_f: f64 = float.from_int(limit)
-                if worse_pct(m.higher, value, b) > limit_f {
-                    status = Regressed
-                    why = "\(m.name) is more than \(limit)% worse than the baseline"
+            let limit_f: f64 = float.from_int(limit)
+            for (against, name) in [(held, "the best level it sustained"), (base, "the baseline")] {
+                if let Some(b) = against {
+                    if worse_pct(m.higher, value, b) > limit_f {
+                        status = Regressed
+                        why = "\(m.name) is more than \(limit)% worse than \(name)"
+                    }
                 }
             }
         }
@@ -355,6 +417,7 @@ pub fn judge(
                 samples: xs,
                 value: value,
                 baseline: base,
+                sustained: held,
                 limit_pct: m.limit_pct,
             ),
         )
@@ -436,6 +499,9 @@ pub fn result_json(r: Report) -> String {
             if let Some(x) = v.baseline {
                 std.json.builder_field_f64(mut b, "baseline", x)
             }
+            if let Some(x) = v.sustained {
+                std.json.builder_field_f64(mut b, "best_sustained", x)
+            }
             std.json.builder_key(mut b, "samples")
             std.json.begin_array(mut b)
             for x in v.samples {
@@ -445,6 +511,22 @@ pub fn result_json(r: Report) -> String {
             std.json.end_object(mut b)
         }
         std.json.end_array(mut b)
+        if !list.is_empty(o.last_ok) {
+            std.json.builder_key(mut b, "last_ok")
+            std.json.begin_array(mut b)
+            for p in o.last_ok {
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "name", p.metric)
+                std.json.builder_field_str(mut b, "unit", p.unit)
+                std.json.builder_field_f64(mut b, "value", p.value)
+                std.json.builder_field_str(mut b, "commit", p.commit)
+                if let Some(t) = p.measured_at {
+                    std.json.builder_field_u64(mut b, "measured_at", t)
+                }
+                std.json.end_object(mut b)
+            }
+            std.json.end_array(mut b)
+        }
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
@@ -462,6 +544,10 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, std.json.Field
         if std.json.text_field(x, "status")? != "ok" {
             continue
         }
+        let measured_at = match std.json.field(x, "measured_at") {
+            Some(_) => Some(std.json.u64_field(x, "measured_at")?),
+            None => None,
+        }
         let ms = std.json.array_field(x, "metrics")?
         for j in 0u64 .. option.unwrap_or(std.json.array_len(ms), 0u64) {
             if let Some(m) = std.json.array_get(ms, j) {
@@ -472,7 +558,10 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, std.json.Field
                         engine: std.json.text_field(x, "engine")?,
                         digest: std.json.text_field(x, "workload_sha256")?,
                         tools: std.json.text_field(x, "tools")?,
+                        commit: std.json.text_field(x, "commit")?,
+                        measured_at: measured_at,
                         metric: std.json.text_field(m, "name")?,
+                        unit: std.json.text_field(m, "unit")?,
                         value: std.json.f64_field(m, "value")?,
                     ),
                 )
@@ -503,8 +592,7 @@ pub fn baseline(raw: String) -> Result[Baseline, String] {
 }
 
 /// One baseline from results in time order, keeping those measured in the setting `here`. A
-/// later value of the same row, engine and metric follows an earlier one, and judge takes the
-/// last.
+/// later value of the same row, engine and metric follows an earlier one.
 pub fn newest(results: List[Baseline], here: Option[String]) -> Baseline {
     let mut values: List[Past] = list.new()
     for b in results {
@@ -547,6 +635,16 @@ pub fn shown(unit: String, x: f64) -> String {
         scaled(x, 1024.0, ["B", "KiB", "MiB", "GiB"])
     } else {
         "\(fixed(x, if x >= 100.0 { 0u64 } else { 3u64 })) \(unit)"
+    }
+}
+
+fn change(pct: f64) -> String {
+    if pct > -0.05 && pct < 0.05 {
+        string.from("same")
+    } else if pct > 0.0 {
+        "\(fixed(pct, 1))% worse"
+    } else {
+        "\(fixed(-pct, 1))% better"
     }
 }
 
@@ -698,22 +796,23 @@ pub fn report_text(r: Report) -> String {
             "\(short(o.commit)) | \(when(o.landed_at)) | \(tested) | "
         }
         let tail = "\(from)\(status_text(o.status))\(why) |\n"
-        if list.is_empty(o.values) {
+        for p in o.last_ok {
+            string.push(
+                mut out, "\(head) | \(p.metric) | —; last ok \(shown(p.unit, p.value)) at \(short(p.commit)), tested \(when(p.measured_at)) | — | — | \(tail)",
+            )
+        }
+        if list.is_empty(o.values) && list.is_empty(o.last_ok) {
             string.push(mut out, "\(head) | — | — | — | — | \(tail)")
         }
         for v in o.values {
-            let base = match v.baseline {
-                Some(b) => {
-                    let pct = worse_pct(v.higher, v.value, b)
-                    if pct > -0.05 && pct < 0.05 {
-                        string.from("same")
-                    } else if pct > 0.0 {
-                        "\(fixed(pct, 1))% worse"
-                    } else {
-                        "\(fixed(-pct, 1))% better"
-                    }
-                },
+            let mut base = match v.baseline {
+                Some(b) => change(worse_pct(v.higher, v.value, b)),
                 None => string.from("—"),
+            }
+            if let Some(b) = v.sustained {
+                string.push(
+                    mut base, "; best sustained: \(change(worse_pct(v.higher, v.value, b)))",
+                )
             }
             string.push(
                 mut out, "\(head) | \(v.name) | \(shown(v.unit, v.value)) | \(base) | \(peers(r, o, v.name, v.value, v.higher)) | \(tail)",
