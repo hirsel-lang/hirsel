@@ -1,0 +1,270 @@
+// Release helpers of wide values read each part where it lies. A copy of a nested
+// value would need a frame slot, whether or not its cleanup can fail.
+fn rip_in_place(text: String, names: List[String]) {
+    let mut m = read_single(text)
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail("check failed: \(r.message)"),
+    }
+    let mut shared = lower.program(m, c)
+    for i in 0u64 .. list.len(c.signatures) {
+        let _ = result.unwrap(lower.function(m, c, i, mut shared))
+    }
+    let mut seen = 0u64
+    let mut k = 0u64
+    while k < list.len(shared.helpers) {
+        let (kind, ty) = shared.helpers[k]
+        let body = result.unwrap(lower.helper_body(m, c, k, mut shared))
+        if kind == 0 && list.contains(names, types.type_text(m, c.tys, ty)) {
+            wf_verify_direct(body)
+            // The recursion check marks its frame with one slot.
+            assert(rn_slots(body) <= 1)
+            seen += 1
+        }
+        k += 1
+    }
+    assert(seen == list.len(names))
+}
+
+// Whether a cancellation poll stops the task. A running finalizer is shielded from it.
+fn rn_wait_cancelled(vm: RnVm, b: ir.Body, r: ir.Range) -> bool {
+    vm.cancel_wait && ir.spelled(b, r, "task_poll_cancel") && list.is_empty(vm.finalizing)
+}
+
+@test
+fn wide_owners_release_in_place_through_records_sums_arrays_and_closures() {
+    let code =
+        #|type Node {
+        #|    tag: String,
+        #|    next: Option[Box[Node]]
+        #|}
+        #|type InnerPayload {
+        #|    a: u64,
+        #|    b: u64,
+        #|    pad: Inline[u64, 16],
+        #|    name: String,
+        #|    node: Box[Node]
+        #|}
+        #|type OuterRequest {
+        #|    id: u64,
+        #|    pad: Inline[u64, 16],
+        #|    inner: InnerPayload,
+        #|    opt: Option[InnerPayload],
+        #|    tail: String
+        #|}
+        #|type ReqState = Idle | Running(id: u64, pad: Inline[u64, 16], inner: InnerPayload, extra: String)
+        #|
+        #|fn make_node(take s: String) -> Box[Node] {
+        #|    box.new(Node(tag: take s, next: None))
+        #|}
+        #|
+        #|fn make_inner(take s: String) -> InnerPayload {
+        #|    InnerPayload(
+        #|        a: 1,
+        #|        b: 2,
+        #|        pad: [3u64; 16],
+        #|        name: clone(s),
+        #|        node: make_node(take s),
+        #|    )
+        #|}
+        #|
+        #|fn make_outer(take s: String) -> OuterRequest {
+        #|    OuterRequest(
+        #|        id: 7,
+        #|        pad: [4u64; 16],
+        #|        inner: make_inner(clone(s)),
+        #|        opt: Some(make_inner(clone(s))),
+        #|        tail: take s,
+        #|    )
+        #|}
+        #|
+        #|fn drop_state(take s: ReqState) {}
+        #|fn drop_opt(take o: Option[OuterRequest]) {}
+        #|fn drop_inline(take xs: Inline[InnerPayload, 3]) {}
+        #|fn drop_closure(take f: own fn() -> u64) {}
+        #|
+        #|fn main() -> i64 {
+        #|    drop_state(Idle)
+        #|    drop_state(Running(id: 9, pad: [5u64; 16], inner: make_inner("r"), extra: string.from("x")))
+        #|    drop_opt(None)
+        #|    drop_opt(Some(make_outer("o")))
+        #|    drop_inline([make_inner("a"), make_inner("b"), make_inner("c")])
+        #|    let captured = make_outer("cap")
+        #|    let extra = string.from("tail")
+        #|    let f: own fn() -> u64 = fn() -> u64 {
+        #|        captured.id + list.len(string.as_bytes(extra))
+        #|    }
+        #|    let v = f()
+        #|    drop_closure(take f)
+        #|    if v == 11 { 42 } else { 1 }
+        #|}
+        #|
+    rip_in_place(
+        code,
+        [
+            "InnerPayload",
+            "OuterRequest",
+            "Option[OuterRequest]",
+            "ReqState",
+            "Inline[InnerPayload, 3]",
+        ],
+    )
+    assert(rn_gave(code, 42, ""))
+}
+
+// The granted form also settles every resource against the interpreter's budget.
+@test
+fn wide_finalizers_run_once_in_reverse_order_on_every_exit() {
+    let owners =
+        #|resource type Note {
+        #|    out: Stdout,
+        #|    label: String,
+        #|    boom: bool
+        #|} drop(n) {
+        #|    let _ = stdout.write(n.out, n.label)
+        #|    if n.boom {
+        #|        let zero = 0u64
+        #|        let _ = 1u64 / zero
+        #|    }
+        #|}
+        #|type Bundle {
+        #|    pad: Inline[u64, 16],
+        #|    first: Note,
+        #|    mid: String,
+        #|    second: Note,
+        #|    third: Note
+        #|}
+        #|type BundleSum = Empty | Active(pad: Inline[u64, 16], a: Note, b: Note, c: Note)
+        #|resource type Holder {
+        #|    pad: Inline[u64, 16],
+        #|    first: Note,
+        #|    second: Note
+        #|} drop(h) {}
+        #|
+        #|fn make_note(out: Stdout, take label: String, boom: bool) -> Note {
+        #|    let Ok(take n) = Note(out: out, label: take label, boom: boom) else {
+        #|        fail("note alloc")
+        #|    }
+        #|    take n
+        #|}
+        #|
+        #|fn make_bundle(out: Stdout, boom_third: bool) -> Bundle {
+        #|    Bundle(
+        #|        pad: [9u64; 16],
+        #|        first: make_note(out, "1", false),
+        #|        mid: string.from("middle"),
+        #|        second: make_note(out, "2", false),
+        #|        third: make_note(out, "3", boom_third),
+        #|    )
+        #|}
+        #|
+        #|fn no_note(out: Stdout, zero: u64) -> Note {
+        #|    make_note(out, "unmade", 1u64 / zero == 0)
+        #|}
+        #|
+        #|fn drop_bundle(take b: Bundle) {}
+        #|fn drop_opt_bundle(take b: Option[Bundle]) {}
+        #|fn drop_sum(take s: BundleSum) {}
+        #|
+    let exits =
+        #|fn main(out: Stdout) -> i64 {
+        #|    drop_bundle(make_bundle(out, false))
+        #|    let _ = stdout.write(out, "|")
+        #|    let Ok(Error(_)) = isolate(fn() -> i64 {
+        #|        drop_bundle(make_bundle(out, true))
+        #|        0
+        #|    }) else {
+        #|        return 1
+        #|    }
+        #|    let _ = stdout.write(out, "|")
+        #|    drop_opt_bundle(None)
+        #|    drop_opt_bundle(Some(make_bundle(out, false)))
+        #|    let _ = stdout.write(out, "|")
+        #|    drop_sum(Empty)
+        #|    drop_sum(Active(
+        #|        pad: [2u64; 16],
+        #|        a: make_note(out, "a", false),
+        #|        b: make_note(out, "b", false),
+        #|        c: make_note(out, "c", false),
+        #|    ))
+        #|    let _ = stdout.write(out, "|")
+        #|    let Ok(Error(_)) = isolate(fn() -> i64 {
+        #|        drop_sum(Active(
+        #|            pad: [2u64; 16],
+        #|            a: make_note(out, "a", false),
+        #|            b: make_note(out, "b", false),
+        #|            c: make_note(out, "c", true),
+        #|        ))
+        #|        0
+        #|    }) else {
+        #|        return 2
+        #|    }
+        #|    let _ = stdout.write(out, "|")
+        #|    let Ok(Error(_)) = isolate(fn() -> i64 {
+        #|        let Ok(take h) = Holder(
+        #|            pad: [1u64; 16],
+        #|            first: make_note(out, "A", false),
+        #|            second: make_note(out, "B", true),
+        #|        ) else {
+        #|            fail("holder alloc")
+        #|        }
+        #|        drop(take h)
+        #|        0
+        #|    }) else {
+        #|        return 3
+        #|    }
+        #|    let _ = stdout.write(out, "|")
+        #|    let Ok(Error(_)) = isolate(fn() -> i64 {
+        #|        drop_bundle(Bundle(
+        #|            pad: [9u64; 16],
+        #|            first: make_note(out, "1", false),
+        #|            mid: string.from("middle"),
+        #|            second: make_note(out, "2", false),
+        #|            third: no_note(out, 0),
+        #|        ))
+        #|        0
+        #|    }) else {
+        #|        return 4
+        #|    }
+        #|    let _ = stdout.write(out, "|")
+        #|    let first = make_note(out, "1", false)
+        #|    let second = make_note(out, "2", false)
+        #|    let refused = bound bytes 8 {
+        #|        match Holder(pad: [1u64; 16], first: take first, second: take second) {
+        #|            Ok(_) => false,
+        #|            Error(_) => true,
+        #|        }
+        #|    }
+        #|    let Ok(true) = refused else {
+        #|        return 5
+        #|    }
+        #|    42
+        #|}
+        #|
+    let code = "\(owners)\(exits)"
+    rip_in_place(code, ["Option[Bundle]"])
+    assert(rn_gave(code, 42, "321|321|321|cba|cba|BA|21|21"))
+    let granted = swap(owners, "resource type Note {", "resource type Note grant bytes 64 {")
+    for (
+        body,
+        cancel,
+        out,
+    ) in [
+        (
+            "drop_opt_bundle(Some(make_bundle(out, false))); drop_bundle(make_bundle(out, true))",
+            false,
+            "321321",
+        ),
+        (
+            "let a = make_bundle(out, false); let b = Holder(pad: [1u64; 16], first: make_note(out, \"4\", false), second: no_note(out, 0))",
+            false,
+            "4321",
+        ),
+        ("let b = make_bundle(out, false); let _ = stdout.write(out, \"unreached\")", true, "321"),
+    ] {
+        let mut vm = rn_vm()
+        vm.cancel_wait = cancel
+        let ran = rn_run_in("\(granted)fn main(out: Stdout) -> i64 { \(body); 42 }\n", take vm)
+        assert(ran.result == None && ran.out == out && ran.leaked == 0)
+    }
+}

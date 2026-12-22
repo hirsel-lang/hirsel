@@ -22,6 +22,7 @@ type Held =
     | Owner(u64)
     | Spill(slot: u32, ty: u32)
     | ErrorSlot(slot: u32, ty: u32)
+    | FieldAt(ptr: ir.ValueId, offset: u64, ty: u32)
     | Temp(values: List[ir.ValueId], ty: u32)
     // An owner whose local was taken.
     | Gone
@@ -593,6 +594,7 @@ fn release(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
             jump0(mut l, done)
             l.cur = Some(done)
         }
+        FieldAt(ptr: p, offset: off, ty: t) => release_payload(m, c, mut l, t, p, off),
         Temp(values: v, ty: t) => drop_value(m, c, mut l, t, v),
         Gone => {}
     }
@@ -627,7 +629,7 @@ fn drop_above(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64
 fn held_type(c: check.Checked, h: Held) -> Option[u32] {
     match h {
         Owner(local) => Some(c.local_ty[local]),
-        Temp(ty: t, ..) | Spill(ty: t, ..) | ErrorSlot(ty: t, ..) => Some(t),
+        Temp(ty: t, ..) | Spill(ty: t, ..) | ErrorSlot(ty: t, ..) | FieldAt(ty: t, ..) => Some(t),
         _ => None,
     }
 }
@@ -1246,8 +1248,8 @@ fn drop_spine(
     true
 }
 
-// As in release_slot, a wide helper reads its argument before releasing
-// any fields. The node stays live until the call or its cleanup returns.
+// A wide helper releases its argument where it lies. The node stays live
+// until the call or its cleanup returns.
 fn release_payload(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1309,14 +1311,18 @@ fn drop_parts(
                 branch(mut l, is, yes, no)
                 l.cur = Some(yes)
                 let mut fields: List[u32] = ir.empty_list()
-                let mut n = 0u64
                 for local in literal.captures {
-                    let ty = c.local_ty[int.widen(local)]
-                    ir.push(mut fields, ty)
-                    n += words(m, c, ty)
+                    ir.push(mut fields, c.local_ty[int.widen(local)])
                 }
-                let data = read_words(mut l, v[1], 0, n)
-                drop_fields(m, c, mut l, fields, data, 0, Some(Backing(ptr: v[1], header: false)))
+                drop_fields_from_ptr(
+                    m,
+                    c,
+                    mut l,
+                    v[1],
+                    fields,
+                    0,
+                    Some(Backing(ptr: v[1], header: false)),
+                )
                 jump0(mut l, done)
                 l.cur = Some(no)
             }
@@ -1410,7 +1416,7 @@ fn drop_parts(
             drop_reader_fields(m, c, mut l, fields, v, 0)
             return
         }
-        drop_fields(m, c, mut l, types.payload(m, c.tys, c.field_ty, t, 0), v, 0, None)
+        drop_fields(m, c, mut l, types.payload(m, c.tys, c.field_ty, t, 0), v, 0)
         return
     }
     let done = block(mut l, 0)
@@ -1428,7 +1434,7 @@ fn drop_parts(
         if let Some(fields) = reader_fields(m, c, t, k) {
             drop_reader_fields(m, c, mut l, fields, v, 1)
         } else {
-            drop_fields(m, c, mut l, ps, v, 1, None)
+            drop_fields(m, c, mut l, ps, v, 1)
         }
         jump0(mut l, done)
         l.cur = Some(no)
@@ -1470,12 +1476,8 @@ fn drop_fields(
     fs: List[u32],
     v: List[ir.ValueId],
     from: u64,
-    take backing: Option[Held],
 ) {
     let mark = list.len(l.scope)
-    if let Some(take storage) = backing {
-        ir.push(mut l.scope, take storage)
-    }
     let mut at = from
     for t in fs {
         let n = words(m, c, t)
@@ -1554,6 +1556,7 @@ fn drop_fields_from_ptr(
     ptr: ir.ValueId,
     fs: List[u32],
     from: u64,
+    take backing: Option[Held],
 ) {
     let mut parts: List[(u64, u32)] = ir.empty_list()
     let mut at = from
@@ -1564,12 +1567,7 @@ fn drop_fields_from_ptr(
         }
         at += w
     }
-    let mut i = list.len(parts)
-    while i > 0 {
-        i -= 1
-        let (off, ft) = parts[i]
-        release_payload(m, c, mut l, ft, ptr, off)
-    }
+    drop_parts_from_ptr(m, c, mut l, ptr, parts, take backing)
 }
 
 fn drop_reader_fields_from_ptr(
@@ -1590,16 +1588,11 @@ fn drop_reader_fields_from_ptr(
         }
         at += w
     }
-    let mut i = list.len(parts)
-    while i > 0 {
-        i -= 1
-        let (off, ft) = parts[i]
-        release_payload(m, c, mut l, ft, ptr, off)
-    }
+    drop_parts_from_ptr(m, c, mut l, ptr, parts, None)
 }
 
-// Release a wide (> 2 words) non-finalizing value directly from its pointer without
-// copying all words upfront or re-spilling nested wide payloads.
+// Release a wide (> 2 words) value where it lies, without copying its words or
+// spilling nested wide payloads again.
 fn drop_from_ptr(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1615,9 +1608,11 @@ fn drop_from_ptr(
     if let Some((el, count)) = types.inline_parts(c.tys, t) {
         if needs_drop(m, c, mut l, el) {
             let w = words(m, c, el)
+            let mut parts: List[(u64, u32)] = ir.empty_list()
             for i in 0u64 .. count {
-                release_payload(m, c, mut l, el, ptr, i * w)
+                ir.push(mut parts, ((count - 1 - i) * w, el))
             }
+            drop_parts_from_ptr(m, c, mut l, ptr, parts, None)
         }
         return true
     }
@@ -1625,7 +1620,8 @@ fn drop_from_ptr(
         if let Some(fields) = reader_fields(m, c, t, 0) {
             drop_reader_fields_from_ptr(m, c, mut l, ptr, fields, 0)
         } else {
-            drop_fields_from_ptr(m, c, mut l, ptr, types.payload(m, c.tys, c.field_ty, t, 0), 0)
+            let fs = types.payload(m, c.tys, c.field_ty, t, 0)
+            drop_fields_from_ptr(m, c, mut l, ptr, fs, 0, None)
         }
         return true
     }
@@ -1652,7 +1648,7 @@ fn drop_from_ptr(
         if let Some(fields) = reader_fields(m, c, t, k) {
             drop_reader_fields_from_ptr(m, c, mut l, ptr, fields, 1)
         } else {
-            drop_fields_from_ptr(m, c, mut l, ptr, ps, 1)
+            drop_fields_from_ptr(m, c, mut l, ptr, ps, 1, None)
         }
         jump0(mut l, done)
         l.cur = Some(no)
@@ -1846,9 +1842,12 @@ pub fn helper_body(
     }
     let mark = stack_mark(l)
     let mut v: List[ir.ValueId] = ir.empty_list()
-    if kind == RELEASE && n > 2 && !finalizes(m, c, t) {
+    if kind == RELEASE && n > 2 {
         if drop_from_ptr(m, c, mut l, t, ps[first]) {
             ret(m, c, mut l, ir.empty_list())
+            if finalizes(m, c, t) {
+                helper_stack_check(c, mut l, mark, kind)
+            }
             return assemble(take l, mut p)
         }
     }
