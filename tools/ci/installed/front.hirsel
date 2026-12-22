@@ -44,6 +44,7 @@ fn gates(release: bool) -> List[Gate] {
         gate("app-test", "runtime", "exit 1: cannot open package directory app.hirsel"),
     ]
     if !release {
+        list.push(mut held, gate("registry-republish", "compiler", "exit 1: HTTP 400"))
         for (
             name,
             why,
@@ -518,6 +519,196 @@ pub fn hosted(reply: doc.json.Value) -> Result[(), String] {
     Ok(())
 }
 
+const WIDGET: String = "front.test/widget@1.0.0"
+
+type Registry: send {
+    child: Proc,
+    errors: ReadHalf
+}
+
+fn first_line(h: Host, mut pipe: ReadHalf) -> Result[String, String] waits {
+    let until = At(h.clock, host.mono_ns(h.clock) + 30000000000)
+    let mut raw: Bytes = list.with_capacity(4096)
+    while !list.contains(raw, b'\n') {
+        let n = host.recv_bounded(mut pipe, mut raw, 4096 - list.len(raw), until)
+            ?=> |_| "the synthetic registry printed no line"
+        if n == 0 {
+            return Error("the synthetic registry closed its output")
+        }
+    }
+    let found = string.from_utf8(take raw) ?=> |_| "the synthetic registry printed invalid UTF-8"
+    Ok(string.from(string.trim(found)))
+}
+
+// Dropping the child kills the registry, so it lives exactly as long as its journeys.
+fn registry_start(h: Host) -> Result[Registry, String] waits {
+    let _ = std.dir.create_dir_all(h.root, "front/registry") ?=> |_| "cannot create front/registry"
+    let launch = Launch(
+        program: "registry",
+        args: [b"front.test"],
+        env: [],
+        dir: "work",
+        path: "front/registry",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let Spawned(
+        take child,
+        _,
+        Some(take out),
+        Some(take errors),
+    ) = exec.spawn(h.programs, launch) ?=> |_| "cannot start the synthetic registry" else {
+        return Error("the synthetic registry has no pipes")
+    }
+    let mut ready = take out
+    let mut route = "front.test"
+    for word in tool.text.words(first_line(h, mut ready)?) {
+        string.push(mut route, ",\(word)")
+    }
+    put(h, "front/registry/route", route)?
+    Ok(Registry(child: take child, errors: take errors))
+}
+
+// Every registry command names the synthetic registry's own route, keys and TLS root.
+fn pkg(
+    h: Host,
+    program: String,
+    dir: String,
+    verb: String,
+    words: List[String],
+) -> Result[tool.command.Text, String] waits {
+    let mut all: List[
+        String,
+    ] = ["pkg", clone(verb), "--roots", "roots.pem", "--registry", text(h, "front/registry/route")?]
+    for w in words {
+        list.push(mut all, clone(w))
+    }
+    run(h, program, dir, all)
+}
+
+fn done(reply: tool.command.Text) -> Result[(), String] {
+    if reply.code != 0 {
+        return Error(refusal(reply))
+    }
+    Ok(())
+}
+
+fn publish(h: Host, archive: String) -> Result[tool.command.Text, String] waits {
+    pkg(h, "hirsel", "front/seller", "publish", ["1", "seed", clone(archive), "widget", "--json"])
+}
+
+fn buyer(h: Host, dir: String) -> Result[(), String] waits {
+    put(h, "\(dir)/hirsel.hdata", BUYER_PACKAGE)?
+    put(h, "\(dir)/main.hirsel", BUYER_MAIN)?
+    put(h, "\(dir)/laws.hirsel", BUYER_LAW)?
+    put(h, "\(dir)/roots.pem", text(h, "front/registry/ca.pem")?)
+}
+
+fn buyer_law(h: Host) -> Result[(), String] waits {
+    ran(
+        doc.json.parse(
+            cli(h, "front/buyer", ["test", ".", "--all", "--offline", "--no-cache", "--json"])?,
+        )?,
+    )
+}
+
+// Two archives claim widget 1.0.0. Only the first is published.
+fn registry_publish(h: Host) -> Result[(), String] waits {
+    for (name, size) in [("first", 7u64), ("other", 8)] {
+        put(h, "front/seller/\(name)/hirsel.hdata", WIDGET_PACKAGE)?
+        put(h, "front/seller/\(name)/main.hirsel", "pub fn size() -> u64 {\n    \(size)\n}\n")?
+        let packed = cli(
+            h,
+            "front/seller",
+            ["pack", clone(name), "--offline", "-o", "\(name).hpkg"],
+        )?
+        put(h, "front/seller/\(name).root", option.unwrap_or(digest(packed), "no root"))?
+    }
+    put(h, "front/seller/roots.pem", text(h, "front/registry/ca.pem")?)?
+    std.file.write(h.root, "front/seller/seed", read(h, "front/registry/seed")?)
+        ?=> |_| "cannot copy the publisher seed"
+    done(publish(h, "first.hpkg")?)
+}
+
+fn registry_conflict(h: Host, mut registry: Registry) -> Result[(), String] waits {
+    let reply = publish(h, "other.hpkg")?
+    tool.verdict.expect(reply.code != 0, "other content replaced a published version")?
+    tool.verdict.equal(
+        "the registry's reason",
+        first_line(h, mut registry.errors)?,
+        "POST /v1/submit: conflicting registry release",
+    )
+}
+
+// An identical retry returns the original locator (docs/spec/registry.md, admission step 1).
+fn registry_republish(h: Host) -> Result[(), String] waits {
+    done(publish(h, "first.hpkg")?)
+}
+
+// The consumer pins the root that `pack` printed before publication and runs that content.
+fn registry_consume(h: Host) -> Result[(), String] waits {
+    buyer(h, "front/buyer")?
+    done(pkg(h, "hirsel", "front/buyer", "add", ["widget", clone(WIDGET)])?)?
+    let root = text(h, "front/seller/first.root")?
+    for file in ["hirsel.hdata", "hirsel.lock"] {
+        let pinned = digest(text(h, "front/buyer/\(file)")?)
+        tool.verdict.expect(pinned == Some(clone(root)), "\(file) does not pin \(root)")?
+    }
+    buyer_law(h)
+}
+
+// A consumer with a cold cache fails on corrupt content. The release is then retired: new consumers
+// are refused, and the existing lock still verifies and runs.
+fn registry_retire(h: Host) -> Result[(), String] waits {
+    buyer(h, "front/late")?
+    put(h, "front/registry/corrupt", "")?
+    let add: List[String] = ["widget", clone(WIDGET)]
+    let failed = pkg(h, "bare", "front/late", "add", add)?
+    std.file.remove(h.root, "front/registry/corrupt") ?=> |_| "cannot remove corrupt"
+    let words: List[
+        String,
+    ] = [
+        "1",
+        "seed",
+        "front.test/widget@1",
+        text(h, "front/seller/first.root")?,
+        "deprecated",
+        "retired",
+    ]
+    done(pkg(h, "hirsel", "front/seller", "yank", words)?)?
+    tool.verdict.expect(
+        failed.code != 0
+            && string.contains(
+                failed.err,
+                "does not match computed",
+            ), "corrupt content: \(refusal(failed))",
+    )?
+    let late = pkg(h, "bare", "front/late", "add", add)?
+    tool.verdict.expect(
+        late.code != 0
+            && string.contains(
+                late.err,
+                "no eligible release",
+            ), "a new consumer of a retired release: \(refusal(late))",
+    )?
+    tool.verdict.equal("the refused consumer", text(h, "front/late/hirsel.hdata")?, BUYER_PACKAGE)?
+    done(pkg(h, "hirsel", "front/buyer", "verify", [])?)?
+    buyer_law(h)
+}
+
+fn registry(h: Host, mut rows: List[(String, Result[(), String])]) waits {
+    match registry_start(h) {
+        Error(why) => list.push(mut rows, ("registry-publish", Error(why))),
+        Ok(take started) => {
+            let mut server = take started
+            list.push(mut rows, ("registry-publish", registry_publish(h)))
+            list.push(mut rows, ("registry-conflict", registry_conflict(h, mut server)))
+            list.push(mut rows, ("registry-republish", registry_republish(h)))
+            list.push(mut rows, ("registry-consume", registry_consume(h)))
+            list.push(mut rows, ("registry-retire", registry_retire(h)))
+        },
+    }
+}
+
 fn app_step(h: Host, words: List[String]) -> Result[(), String] waits {
     let _ = cli(h, "front/app", words)?
     Ok(())
@@ -525,7 +716,7 @@ fn app_step(h: Host, words: List[String]) -> Result[(), String] waits {
 
 fn front(h: Host, release: bool) -> Result[(), String] waits {
     let _ = std.dir.create_dir_all(h.root, "front/state") ?=> |_| "cannot create front"
-    let rows: List[
+    let mut rows: List[
         (String, Result[(), String]),
     ] = [
         ("place-new", place_new(h)),
@@ -562,6 +753,9 @@ fn front(h: Host, release: bool) -> Result[(), String] waits {
         ),
         ("app-test", app_test(h)),
     ]
+    if !release {
+        registry(h, mut rows)
+    }
     let held = gates(release)
     let mut red = 0u64
     for (name, got) in rows {
