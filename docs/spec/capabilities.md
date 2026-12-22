@@ -456,6 +456,11 @@ the sessions of tenant `abc`. In `hirsel.ai/tenants@1`, keys are built only by `
 writes each component length-prefixed, and `keys.prefix` returns the encoded leading
 components to narrow by ([TEN-1](tenants.md#ten-1-keys)). A `Seed` has no narrowing.
 
+`places.generation` reads the namespace generation the launch bound to a grant, without a
+host effect. A narrowed grant has its parent's. A restore moves the namespace to a new
+generation, so store a pending `Intent` whole: retrying it after a restore then fails
+instead of acting on the restored namespace.
+
 `places.attenuate` makes a weaker `Ref` with fewer rights, a shorter life or fewer
 unanswered calls. Revoking a `Ref` closes it and every `Ref` made from it, and leaves the
 one it came from open ([Place references](launch.md#place-references)).
@@ -465,6 +470,7 @@ pub type Operation: key + send = Ensure | List | Remove | Publish | Upgrade | Fo
 pub fn restrict(p: Places, operations: List[Operation]) -> Places
 pub fn ensure_only(p: Places) -> Places
 pub fn within(p: Places, prefix: Bytes) -> Places
+pub fn generation(p: Places) -> u64
 ```
 
 ### CAP-8: The replay point
