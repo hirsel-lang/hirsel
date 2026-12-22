@@ -74,6 +74,8 @@ The service account owns the local operator socket in the state directory.
 named systemd sockets when activation metadata is present. Otherwise it binds
 the public ports directly on IPv4 and IPv6. It requires a delegated cgroup v2
 subtree in either mode.
+`--settings FILE` reads a `host_v1.Host` document, and `--set NAME=NUMBER` wins over
+the file. A setting the host does not read refuses the launch.
 
 To stop an installed host and all its public sockets, run
 `sudo systemctl stop hirsel-http.socket`. To start them again, run
