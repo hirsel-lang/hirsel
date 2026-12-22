@@ -43,7 +43,11 @@ fn preferred(hints: List[u64], x: u64, locs: List[machine.Loc], limits: Limits) 
     }
     let counts = shift_counts(limits, x, near)
     if !list.is_empty(limits.arg) && limits.arg[x] < machine.ARGS && counts <= ONCE {
-        let r = machine.arg_reg(limits.arg[x])
+        let r = if is_arm(limits.convention) {
+            int.narrow(limits.arg[x])
+        } else {
+            machine.arg_reg(limits.arg[x])
+        }
         if !shuns(limits, x, r) {
             return Some(r)
         }
@@ -58,6 +62,9 @@ fn preferred(hints: List[u64], x: u64, locs: List[machine.Loc], limits: Limits) 
 // A local interval can borrow the status and parallel-move temporaries
 // between fixed-register operations. Other targets supply their own pools.
 type Limits {
+    convention: Convention,
+    // How often the body opens its frame.
+    entered: u64,
     across: List[bool],
     region: List[u64],
     cost: List[u64],
@@ -88,6 +95,8 @@ fn register_limits(
     convention: Convention,
 ) -> Limits {
     let mut m = Limits(
+        convention: convention,
+        entered: ONCE,
         across: ir.empty_list(),
         region: ir.empty_list(),
         cost: ir.empty_list(),
@@ -106,16 +115,22 @@ fn register_limits(
     if !internal && convention != ArmNative {
         return take m
     }
-    m.across = frame.native_homes(b, mut f, internal)
+    let words = b.task_base == 0 && list.len(f.homes) <= COLOR_LIMIT
+    m.across = if internal {
+        frame.native_homes(b, mut f)
+    } else {
+        frame.arm_homes(b, mut f, words)
+    }
     let weight = block_weights(b)
     let names = list.len(f.homes)
     count_uses(b, names, weight, mut m)
     if !list.is_empty(f.saved) && b.task_base == 0 {
         m.ways = ways(b, names, weight)
-        m.worth = register_worth(b, live, f, m.ways, m.value, internal)
+        m.worth = register_worth(b, live, f, m.ways, m.value, convention)
     }
-    // An Arm function preserves no register, and none has a fixed use.
     if !internal {
+        across_drops(b, live, mut m)
+        arm_arguments(b, mut m)
         return take m
     }
     ir.fill(mut m.region, names, 0)
@@ -201,6 +216,77 @@ fn register_limits(
     take m
 }
 
+// A drop is not a place a frame is captured at, so a name that lives across one has no word
+// to wait in and keeps a register only where the call preserves it.
+fn across_drops(b: ir.Body, live: liveness.Live, mut m: Limits) {
+    if live.names > COLOR_LIMIT {
+        return
+    }
+    for i in 0u64 .. list.len(live.sites) {
+        let ir.Drop(..) = b.insts[live.sites[i]] else {
+            continue
+        }
+        for w in 0u64 .. live.words {
+            let mut bits = live.rows[i * live.words + w]
+            while bits != 0 {
+                let x = w * 64 + int.widen(int.trailing_zeros(bits))
+                m.across[x] = true
+                if !list.is_empty(m.worth.across) {
+                    m.worth.across[x] = 0
+                }
+                bits = bits & (bits - 1)
+            }
+        }
+    }
+}
+
+// The argument register each name would arrive or leave in: an Arm function takes x0..x5
+// and returns x0 and x2.
+fn arm_arguments(b: ir.Body, mut m: Limits) {
+    ir.fill(mut m.arg, list.len(m.value), machine.ARGS)
+    for j in 0u64 .. int.widen(b.blocks[0].params.len) {
+        m.arg[ir.value_name(ir.param(b, 0, j))] = j
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Call(call: c) = b.insts[k] else {
+            continue
+        }
+        if machine.inline_call(b, k) {
+            continue
+        }
+        let call = b.calls[int.widen(c.id)]
+        let first: u64 = match call.callee {
+            ir.Closure(_) => 1,
+            _ => 0,
+        }
+        for j in 0u64 .. int.widen(call.args.len) {
+            let x = match b.args[int.widen(call.args.start) + j] {
+                ir.ByValue(v) => ir.value_name(v),
+                ir.ByAddress(a) => ir.address_name(b, a),
+            }
+            prefer(mut m, x, first + j)
+        }
+        prefer_results(b, mut m, call.results)
+    }
+    for blk in b.blocks {
+        if let ir.Return(r) = blk.term {
+            prefer_results(b, mut m, r)
+        }
+    }
+}
+
+fn prefer(mut m: Limits, x: u64, j: u64) {
+    if m.arg[x] == machine.ARGS {
+        m.arg[x] = j
+    }
+}
+
+fn prefer_results(b: ir.Body, mut m: Limits, r: ir.Range) {
+    for j in 0u64 .. int.widen(r.len) {
+        prefer(mut m, ir.value_name(b.pool[int.widen(r.start) + j]), 2 * j)
+    }
+}
+
 // Count the uses and definitions of each name, and how often they run.
 fn count_uses(b: ir.Body, names: u64, weight: List[u64], mut m: Limits) {
     ir.fill(mut m.cost, names, 0)
@@ -243,11 +329,11 @@ fn available(m: Limits, x: u64, r: u8) -> bool {
     if r == machine.RCX && outweighed(m, x) {
         return false
     }
-    if !list.is_empty(m.across) && m.across[x] && !machine.preserved(r) {
+    let arm = is_arm(m.convention)
+    if !list.is_empty(m.across) && m.across[x] && !keeps(m.convention, r) {
         return !list.is_empty(m.worth.across)
             && m.worth.across[x] != 0
-            && r != machine.RDX
-            && r != machine.R11
+            && (arm || r != machine.RDX && r != machine.R11)
     }
     if !list.is_empty(m.region) && (r == machine.RDX || r == machine.R11) {
         return m.region[x] != 0 && m.region[x] != NO_SPILL
@@ -292,8 +378,14 @@ fn remake_constants(b: ir.Body, f: frame.Frame, mut live: liveness.Live, mut m: 
     for x in uses {
         remade[x] = false
     }
+    forget_names(mut live, remade)
+    m.remade = take remade
+}
+
+// Leave the names `gone` marks live nowhere.
+fn forget_names(mut live: liveness.Live, gone: List[bool]) {
     for x in 0u64 .. live.names {
-        if remade[x] {
+        if gone[x] {
             let w = x / 64
             let mask = ~(1u64 << ir.narrow(x % 64))
             let mut at = w
@@ -308,7 +400,23 @@ fn remake_constants(b: ir.Body, f: frame.Frame, mut live: liveness.Live, mut m: 
             }
         }
     }
-    m.remade = take remade
+}
+
+// Leave the names `gone` marks out of every captured set.
+fn forget_homes(mut f: frame.Frame, gone: List[bool]) {
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(f.at) {
+        let r = f.at[i]
+        let start = kept
+        for j in int.widen(r.start) .. ir.end(r) {
+            if !gone[f.saved[j]] {
+                f.saved[kept] = f.saved[j]
+                kept += 1
+            }
+        }
+        f.at[i] = ir.Range(start: ir.narrow(start), len: ir.narrow(kept - start))
+    }
+    ir.truncate(mut f.saved, kept)
 }
 
 fn is_remade(m: Limits, x: u64) -> bool {
@@ -401,25 +509,25 @@ fn return_homes(b: ir.Body, m: Limits, mut h: Homes) {
 // A call-crossing interval also avoids moving a value out of the volatile
 // pool at the call. Opaque calls already pay for every save. At a tie the
 // intervals share one spill word, avoiding all restores on other exits. The
-// frame is entered `entered` times.
-fn price_saves(m: Limits, entered: u64, mut h: Homes) {
+// frame is entered `m.entered` times.
+fn price_saves(m: Limits, mut h: Homes) {
     if m.opaque {
         return
     }
-    let mut cost: Inline[u64, 16] = [0; 16]
+    let mut cost: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
-        if let machine.Reg(r) = h.locs[x] && machine.preserved(r) {
+        if let machine.Reg(r) = h.locs[x] && keeps(m.convention, r) {
             cost[int.widen(r)] += m.value[x]
             if !list.is_empty(m.across) && m.across[x] {
-                cost[int.widen(r)] += entered
+                cost[int.widen(r)] += m.entered
             }
         }
     }
-    let mut slot: Inline[u64, 16] = [0; 16]
+    let mut slot: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
-        if let machine.Reg(r) = h.locs[x] && machine.preserved(r) {
+        if let machine.Reg(r) = h.locs[x] && keeps(m.convention, r) {
             let i: u64 = int.widen(r)
-            if cost[i] <= 2 * entered {
+            if cost[i] <= 2 * m.entered {
                 if slot[i] == 0 {
                     slot[i] = h.frame
                     h.frame += 8
@@ -428,6 +536,46 @@ fn price_saves(m: Limits, entered: u64, mut h: Homes) {
             }
         }
     }
+}
+
+// Take the frame words no name uses out of the captured part of the frame: a name in a
+// register that calls preserve never needs its word.
+fn drop_homes(m: Limits, mut f: frame.Frame, mut h: Homes) {
+    let mut to: List[u64] = ir.empty_list()
+    ir.fill(mut to, list.len(f.homes), frame.NO_HOME)
+    let mut size = frame.HOMES
+    for x in 0u64 .. list.len(f.homes) {
+        if f.homes[x] == frame.NO_HOME {
+            continue
+        }
+        let used = match h.locs[x] {
+            machine.Slot(off) => off == f.homes[x],
+            machine.Reg(r) => !keeps(m.convention, r),
+        }
+        if used {
+            to[x] = size
+            size += 8
+        }
+    }
+    let less = h.status - size
+    for x in 0u64 .. list.len(h.locs) {
+        if let machine.Slot(off) = h.locs[x] && off != NO_SPILL {
+            h.locs[x] = machine.Slot(
+                if off < h.status {
+                    to[x]
+                } else {
+                    off - less
+                },
+            )
+        }
+    }
+    for i in 0u64 .. list.len(h.slots) {
+        h.slots[i] -= less
+    }
+    f.homes = take to
+    f.size = size
+    h.status = size
+    h.frame = align16(h.frame - less)
 }
 
 // Read the original live rows, independently of capture's saved list,
@@ -623,7 +771,7 @@ pkg fn native_selection_with(
     } else {
         ir.empty_list()
     }
-    let (take alloc, take live) = allocation(b, regs, registers, X86Native)?
+    let (take alloc, take live) = allocation(b, regs, registers, X86Native, [])?
     let mut h = take alloc
     let saved = native_saves(b, h)
     h.frame = align16(h.frame + list.len(saved) * 8)
@@ -959,7 +1107,7 @@ type Spans {
     clobbers: List[u64]
 }
 
-fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
+fn live_spans(b: ir.Body, live: liveness.Live, direct: bool, arm: bool) -> Spans {
     let names = live.names
     let nb = list.len(b.blocks)
     let mut blk_start: List[u64] = ir.empty_list()
@@ -983,15 +1131,16 @@ fn live_spans(b: ir.Body, live: liveness.Live, direct: bool) -> Spans {
             match b.insts[k] {
                 ir.Call(..) if machine.inline_call(b, k) => {}
                 ir.Call(call: id) => {
-                    let internal = direct
-                        && !(b.task_base != 0 && keeps_status(b, k))
-                        && (
-                            machine.inline_task_guard(b, k) != None
-                                || match b.calls[int.widen(id.id)].callee {
-                                    ir.Direct(_) => true,
-                                    _ => false,
-                                }
-                        )
+                    let internal = arm && direct && !ir.opens_handler(b, k)
+                        || direct
+                            && !(b.task_base != 0 && keeps_status(b, k))
+                            && (
+                                machine.inline_task_guard(b, k) != None
+                                    || match b.calls[int.widen(id.id)].callee {
+                                        ir.Direct(_) => true,
+                                        _ => false,
+                                    }
+                            )
                     if !internal {
                         ir.push(mut clobbers, pos)
                     }
@@ -1118,7 +1267,7 @@ fn allocation_spans(
             clobbers: ir.empty_list(),
         )
     }
-    let spans = live_spans(b, live, !list.is_empty(limits.across))
+    let spans = live_spans(b, live, !list.is_empty(limits.across), is_arm(limits.convention))
     if !compact {
         return take spans
     }
@@ -1160,7 +1309,7 @@ fn separate_captures(b: ir.Body, live: liveness.Live, h: Homes, take items: List
     if h.status < frame.HOMES || h.status % 8 != 0 || h.status >= h.frame {
         return false
     }
-    let spans = live_spans(b, live, false)
+    let spans = live_spans(b, live, false, false)
     sort_intervals(mut items, spans.lo, spans.hi)
     let mut until: List[u64] = ir.empty_list()
     ir.fill(mut until, (h.status - frame.HOMES) / 8, 0)
@@ -1178,4 +1327,81 @@ fn separate_captures(b: ir.Body, live: liveness.Live, h: Homes, take items: List
         until[i] = spans.hi[x]
     }
     !list.contains(until, 0)
+}
+
+// `folded` marks the constants an Arm selection holds in every instruction that uses them.
+pkg fn allocation(
+    b: ir.Body,
+    regs: List[u8],
+    coalesce: bool,
+    convention: Convention,
+    folded: List[bool],
+) -> Result[(Homes, liveness.Live), SelectError] {
+    let names = ir.names(b)
+    if names > MAX_NAMES {
+        return Error(TooManyNames)
+    }
+    let arm = is_arm(convention)
+    let Ok((take exact, take captured)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
+        return Error(Liveness)
+    }
+    let mut live = take exact
+    let mut f = take captured
+    let internal = convention == X86Native
+    if !list.is_empty(folded) {
+        forget_homes(mut f, folded)
+        forget_names(mut live, folded)
+    }
+    let mut limits = register_limits(b, live, mut f, convention)
+    if arm {
+        limits.remade = clone(folded)
+    } else {
+        remake_constants(b, f, mut live, mut limits)
+    }
+    // A guarded return leaves before anything is saved.
+    if let Some(_) = entry_guard(b, live) {
+        limits.entered = block_weights(b)[2]
+    }
+    if !list.is_empty(regs) && (internal || arm) {
+        limits.bank = float_bank(b, f, live, arm)
+    }
+    let pool = bank_registers(regs, limits.bank)
+    let starts = slot_starts(b)
+    let spans = allocation_spans(b, live, limits, internal, mut f)
+    let status = f.size
+    let hints = edge_preferences(b, names, coalesce)
+    let mut homes = if names > COLOR_LIMIT {
+        allocate_sparse(b, take spans, live, f, pool, take starts, status, hints, limits)
+    } else {
+        allocate_dense(b, live, f, pool, take starts, status, hints, limits)
+    }
+    if internal {
+        if b.task_base != 0 {
+            copy_homes(b, limits, mut homes)
+        }
+        return_homes(b, limits, mut homes)
+        price_saves(limits, mut homes)
+    }
+    if convention == ArmNative {
+        price_saves(limits, mut homes)
+        drop_homes(limits, mut f, mut homes)
+    }
+    if !list.is_empty(limits.worth.runtime) {
+        homes.saves = register_saves(b, f, homes.locs, convention)
+        let mut puts = register_puts(b, limits.ways, homes.saves)
+        homes.loads = register_loads(b, live, limits.ways.flow, homes.saves, mut puts)
+        homes.puts = take puts
+    }
+    place_wides(b, live, mut homes)
+    if internal {
+        if !survives(b, live, homes) {
+            return Error(Liveness)
+        }
+    }
+    lift(b, limits.bank, mut homes)
+    homes.floats = replace(mut limits.bank.held, [])
+    if !arm {
+        homes.keeps = kept_counts(b, live, homes.locs)
+    }
+    Ok((take homes, take live))
 }

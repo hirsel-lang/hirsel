@@ -15,6 +15,37 @@
     ret
 .endm
 
+// Keep x19..x\last for the caller, as every native member does. Each return in the body
+// comes back here to restore them.
+.macro keep last
+    stp x29, x30, [sp, #-(16 + (\last - 17) / 2 * 16)]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    .if \last > 20
+    stp x21, x22, [sp, #32]
+    .endif
+    .if \last > 22
+    stp x23, x24, [sp, #48]
+    .endif
+    .if \last > 24
+    stp x25, x26, [sp, #64]
+    .endif
+    bl .Lbody\@
+    .if \last > 24
+    ldp x25, x26, [sp, #64]
+    .endif
+    .if \last > 22
+    ldp x23, x24, [sp, #48]
+    .endif
+    .if \last > 20
+    ldp x21, x22, [sp, #32]
+    .endif
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #(16 + (\last - 17) / 2 * 16)
+    ret
+.Lbody\@:
+.endm
+
 .section .text.start,"ax"
 .Lstart:
     brk #2
@@ -551,22 +582,31 @@
 
 .section .text.free_list,"ax"
     cbz x0, 1f
-    mov x19, x0
+    mov x11, x0
     ldr x0, [x0]
     release
-    mov x0, x19
+    mov x0, x11
     release
 1:  mov x0, #0
     finish
 
 .section .text.list_reserve,"ax"
-    mov x19, x0
     ldp x5, x6, [x0, #8]
-    adds x20, x5, x2
-    b.cs 9f
-    mul x21, x5, x1
-    cmp x20, x6
-    b.ls 3f
+    adds x7, x5, x2
+    b.cs 8f
+    mul x9, x5, x1
+    cmp x7, x6
+    b.hi 1f
+    str x7, [x0, #8]
+    ldr x0, [x0]
+    add x0, x0, x9
+    finish
+8:  mov x1, #7
+    ret
+1:  keep 23
+    mov x19, x0
+    mov x20, x7
+    mov x21, x9
     adds x22, x6, x6
     b.cs 9f
     cmp x22, x20
@@ -610,13 +650,14 @@
 2:  release
     str x23, [x19]
     str x22, [x19, #16]
-3:  str x20, [x19, #8]
+    str x20, [x19, #8]
     ldr x0, [x19]
     add x0, x0, x21
     finish
 9:  allocation_failure
 
 .section .text.arg_text,"ax"
+    keep 21
     ldr x2, [x0]
     adds x1, x1, #1
     b.cs 4f
@@ -1625,6 +1666,7 @@
     .quad 0x4cc5d4becb3e42b6,0x597f299cfc657e2a,0x5fcb6fab3ad6faec,0x6c44198c4a475817
 
 .section .text.sha256,"ax"
+    keep 21
     sub sp, sp, #80
     str x30, [sp, #72]
     ldp x19, x20, [x0]
@@ -1784,6 +1826,7 @@
 
 // stdin_wait(&Until) returns readiness, zero on expiry or negative errno.
 .section .text.stdin_wait,"ax"
+    keep 20
     sub sp, sp, #32
     mov x20, x0
     mov w0, #0
@@ -1910,6 +1953,7 @@
     ret
 
 .section .text.pipe_send,"ax"
+    keep 20
     sub sp, sp, #64
     mov x20, x0
     mov x19, x1
@@ -1945,6 +1989,7 @@
     pipe_error 64
 
 .section .text.pipe_recv,"ax"
+    keep 23
     sub sp, sp, #32
     mov x20, x0
     mov x19, x1
@@ -1990,6 +2035,7 @@
     pipe_error 32
 
 .section .text.unix_connect,"ax"
+    keep 22
     sub sp, sp, #192
     mov x20, x0
     mov x19, x1
@@ -2187,6 +2233,7 @@
     finish
 
 .section .text.unix_shutdown_write,"ax"
+    keep 21
     mov x19, x1
     ldr w20, [x0]
     mov w0, w20
@@ -2218,6 +2265,7 @@
     finish
 
 .section .text.host_random,"ax"
+    keep 22
     mov x19, x0
     ldr x20, [x19]
     ldr x21, [x19, #16]
@@ -2244,6 +2292,7 @@
     ret
 
 .section .text.dir_windows_backed,"ax"
+    keep 23
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #4096
@@ -2514,6 +2563,7 @@
 // beneath the running executable's verified installation root (launch.md:218-247).
 // Never consults cwd, argv, or env; refuses with stderr + exit 103 before main.
 .section .text.installed_dir_grant,"ax"
+    keep 25
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #20480
@@ -2896,6 +2946,7 @@
 
 // dir_entries(dir, some, path) opens a listing cursor block (8192 B).
 .section .text.dir_entries,"ax"
+    keep 21
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #4096
@@ -2980,6 +3031,7 @@
 
 // entries_next(listing, buf) appends (kind: u8, len: u16 LE, name) records while spare holds them.
 .section .text.entries_next,"ax"
+    keep 25
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #144                 // 128 B struct stat at [sp]
@@ -3115,6 +3167,7 @@
 
 // entries_close(listing) closes the directory fd and unmaps the 8192 B cursor block.
 .section .text.entries_close,"ax"
+    keep 19
     mov x19, x0
     ldr w0, [x19]
     mov x8, #57                      // close

@@ -83,6 +83,37 @@
     csel w0, w9, w0, eq
 .endm
 
+// Keep x19..x\last for the caller, as every native member does. Each return in the body
+// comes back here to restore them.
+.macro keep last
+    stp x29, x30, [sp, #-(16 + (\last - 17) / 2 * 16)]!
+    mov x29, sp
+    stp x19, x20, [sp, #16]
+    .if \last > 20
+    stp x21, x22, [sp, #32]
+    .endif
+    .if \last > 22
+    stp x23, x24, [sp, #48]
+    .endif
+    .if \last > 24
+    stp x25, x26, [sp, #64]
+    .endif
+    bl .Lbody\@
+    .if \last > 24
+    ldp x25, x26, [sp, #64]
+    .endif
+    .if \last > 22
+    ldp x23, x24, [sp, #48]
+    .endif
+    .if \last > 20
+    ldp x21, x22, [sp, #32]
+    .endif
+    ldp x19, x20, [sp, #16]
+    ldp x29, x30, [sp], #(16 + (\last - 17) / 2 * 16)
+    ret
+.Lbody\@:
+.endm
+
 .section .text.start,"ax"
 .Lstart:
     brk #2
@@ -598,6 +629,7 @@
     finish
 
 .section .text.free_list,"ax"
+    keep 19
     cbz x0, 1f
     mov x19, x0
     ldr x0, [x0]
@@ -608,13 +640,22 @@
     finish
 
 .section .text.list_reserve,"ax"
-    mov x19, x0
     ldp x5, x6, [x0, #8]
-    adds x20, x5, x2
-    b.cs 9f
-    mul x21, x5, x1
-    cmp x20, x6
-    b.ls 3f
+    adds x7, x5, x2
+    b.cs 8f
+    mul x9, x5, x1
+    cmp x7, x6
+    b.hi 1f
+    str x7, [x0, #8]
+    ldr x0, [x0]
+    add x0, x0, x9
+    finish
+8:  mov x1, #7
+    ret
+1:  keep 23
+    mov x19, x0
+    mov x20, x7
+    mov x21, x9
     adds x22, x6, x6
     b.cs 9f
     cmp x22, x20
@@ -657,13 +698,14 @@
 2:  release
     str x23, [x19]
     str x22, [x19, #16]
-3:  str x20, [x19, #8]
+    str x20, [x19, #8]
     ldr x0, [x19]
     add x0, x0, x21
     finish
 9:  allocation_failure
 
 .section .text.arg_text,"ax"
+    keep 21
     // x0 points to [argc, argv] saved by Darwin start.
     ldr x2, [x0]
     adds x1, x1, #1
@@ -701,6 +743,7 @@
 9:  allocation_failure
 
 .section .text.sha256,"ax"
+    keep 21
     sub sp, sp, #80
     str x30, [sp, #72]
     ldp x19, x20, [x0]
@@ -853,11 +896,13 @@
 .endm
 
 .section .text.write_bytes,"ax"
+    keep 22
     mov w19, w1
     mov x1, x0
     write_all
 
 .section .text.file_write,"ax"
+    keep 24
     tbz x0, #33, 5f
     mov x19, x0
     write_all 1
@@ -866,6 +911,7 @@
     finish
 
 .section .text.file_write_at,"ax"
+    keep 24
     tbz x0, #33, 5f
     tbnz x0, #34, 5f
     mov x19, x0
@@ -911,11 +957,13 @@
 .endm
 
 .section .text.read_stdin,"ax"
+    keep 23
     mov x1, x0
     mov w19, #0
     read_spare 0
 
 .section .text.file_read,"ax"
+    keep 23
     tbz x0, #32, 5f
     mov w19, w0
     read_spare 1
@@ -935,6 +983,7 @@
     finish
 
 .section .text.file_stat,"ax"
+    keep 19
     stp x29, x30, [sp, #-16]!
     mov w0, w0
     mov x19, x1
@@ -961,6 +1010,7 @@
     finish
 
 .section .text.dir_grant,"ax"
+    keep 23
     stp x29, x30, [sp, #-16]!
     mov x19, x1
     ldp x20, x21, [x0]
@@ -1045,6 +1095,7 @@
     brk #0
 
 .section .text.dir_open,"ax"
+    keep 23
     stp x29, x30, [sp, #-16]!
     mov w19, w0
     mov x20, x2
@@ -1257,6 +1308,7 @@
 
 // stdin_wait(&Until) returns readiness, zero on expiry or negative errno.
 .section .text.stdin_wait,"ax"
+    keep 24
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #32
     mov x20, x0
@@ -1372,6 +1424,7 @@
 // env_raw(stack) maps a List[Bytes] over the environment strings, which Darwin places
 // after the argument pointers. env_release_raw unmaps it.
 .section .text.env_raw,"ax"
+    keep 20
     stp x29, x30, [sp, #-16]!
     ldp x9, x10, [x0]
     add x19, x10, x9, lsl #3
@@ -1424,6 +1477,7 @@
     finish
 
 .section .text.wait_until,"ax"
+    keep 19
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #16
     mov x19, x0
@@ -1455,6 +1509,7 @@
     finish
 
 .section .text.pipe_send,"ax"
+    keep 24
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #64
     mov x20, x0
@@ -1494,6 +1549,7 @@
     pipe_timeout 64
 
 .section .text.pipe_recv,"ax"
+    keep 24
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #32
     mov x20, x0
@@ -1544,6 +1600,7 @@
     pipe_timeout 32
 
 .section .text.unix_connect,"ax"
+    keep 24
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #192
     mov x20, x0
@@ -1731,6 +1788,7 @@
     finish
 
 .section .text.unix_shutdown_write,"ax"
+    keep 21
     stp x29, x30, [sp, #-16]!
     mov x19, x1
     ldr w20, [x0]
@@ -1769,6 +1827,7 @@
     finish
 
 .section .text.host_random,"ax"
+    keep 23
     stp x29, x30, [sp, #-16]!
     mov x19, x0
     ldr x20, [x19]
@@ -1824,6 +1883,7 @@
 // fstatat(AT_SYMLINK_NOFOLLOW) + openat(O_RESOLVE_BENEATH|O_NOFOLLOW_ANY).
 // Never consults cwd, argv, or env; refuses with stderr + _exit(103) before main.
 .section .text.installed_dir_grant,"ax"
+    keep 25
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #24576
@@ -2272,6 +2332,7 @@
 // Cursor block (4096 B mmap): [0]=DIR*, [8]=eof, [16]=has_buf, [24]=buf_kind,
 // [32]=buf_len, [40]=pending_err, [48]=dir_fd, [64..1087]=buf_name.
 .section .text.dir_entries,"ax"
+    keep 22
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #4096
@@ -2373,6 +2434,7 @@
 
 // entries_next(listing, buf) appends whole (kind: u8, len: u16 LE, name) records.
 .section .text.entries_next,"ax"
+    keep 26
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     sub sp, sp, #160                 // 144 B struct stat at [sp]
@@ -2546,6 +2608,7 @@
 
 // entries_close(listing) closes DIR* (and its owned fd) and unmaps the 4096 B cursor block.
 .section .text.entries_close,"ax"
+    keep 19
     stp x29, x30, [sp, #-16]!
     mov x19, x0
     ldr x0, [x19]
@@ -2569,6 +2632,7 @@
     finish
 
 .section .text.file_zero_at,"ax"
+    keep 24
     tbz x0, #33, .Lzero_denied
     tbnz x0, #34, .Lzero_denied
     tbz x0, #35, .Lzero_checked

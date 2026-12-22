@@ -423,10 +423,11 @@ fn direct_line_program_maps_function_start_to_declaration() -> Result[(), ()] {
     Ok(())
 }
 
+// The CFA is `reg + off`. `words` holds, by register, where its word is from the CFA, or 0.
 type SdRule: key {
     reg: u64,
     off: i64,
-    saved: bool
+    words: List[i64]
 }
 
 // Run CIE initial instructions then the FDE program up to `pc - begin`.
@@ -436,13 +437,11 @@ fn sd_cfa_run(
     end: u64,
     code_align: u64,
     data_align: i64,
-    frame: u64,
-    link: u64,
     start: SdRule,
     target: u64,
 ) -> SdRule {
     let mut at = from
-    let mut r = start
+    let mut r = clone(start)
     let mut loc = 0u64
     let mut saved: List[SdRule] = []
     while at < end {
@@ -456,17 +455,9 @@ fn sd_cfa_run(
         } else if high == 2 {
             let (n, a) = sd_uleb(b, at)
             at = a
-            let factored: i64 = int.narrow(n)
-            if low == frame {
-                assert(factored * data_align == -16)
-                r.saved = true
-            } else {
-                // The return address sits just below the CFA.
-                assert(low == link && factored * data_align == -8)
-            }
+            r.words[low] = int.narrow::[u64, i64](n) * data_align
         } else if high == 3 {
-            assert(low == frame || low == link)
-            r.saved = false
+            r.words[low] = start.words[low]
         } else if op == 2 || op == 3 || op == 4 {
             let n = if op == 2 {
                 1u64
@@ -492,7 +483,7 @@ fn sd_cfa_run(
             r.off = int.narrow(off)
             at = a
         } else if op == 0x0A {
-            list.push(mut saved, r)
+            list.push(mut saved, clone(r))
         } else if op == 0x0B {
             let Some(prev) = list.pop(mut saved) else {
                 fail("restore_state without remember_state")
@@ -615,24 +606,162 @@ fn sd_rules(
         leave += unit
         assert(leave + list.len(exit) <= len)
     }
-    let none = SdRule(reg: 99, off: 0, saved: false)
-    let initial = sd_cfa_run(image, ci, ce, unit, data_align, frame, link, none, 0xFFFFFFFF)
+    let initial = sd_cfa_run(image, ci, ce, unit, data_align, sd_no_rule(), 0xFFFFFFFF)
+    // The return address sits just below the CFA, under the frame pointer's word.
+    let mut words = clone(initial.words)
+    words[frame] = -16
+    words[link] = -8
+    let popped_rule = SdRule(reg: stack, off: entry, words: clone(initial.words))
+    let framed = SdRule(reg: frame, off: 16, words: clone(words))
     let expect: List[
         (u64, SdRule),
     ] = [
-        (0, SdRule(reg: stack, off: entry, saved: false)),
-        (prologue[0], SdRule(reg: stack, off: 16, saved: true)),
-        (prologue[1], SdRule(reg: frame, off: 16, saved: true)),
-        (leave, SdRule(reg: frame, off: 16, saved: true)),
-        (leave + popped, SdRule(reg: stack, off: entry, saved: false)),
+        (0, clone(popped_rule)),
+        (prologue[0], SdRule(reg: stack, off: 16, words: words)),
+        (prologue[1], clone(framed)),
+        (leave, framed),
+        (leave + popped, popped_rule),
     ]
     for (pc, rule) in expect {
-        assert(sd_cfa_run(image, fi, fe, unit, data_align, frame, link, initial, pc) == rule)
+        assert(sd_cfa_run(image, fi, fe, unit, data_align, initial, pc) == rule)
     }
+}
+
+fn sd_no_rule() -> SdRule {
+    let mut words: List[i64] = []
+    list.fill(mut words, 32, 0)
+    SdRule(reg: 99, off: 0, words: words)
 }
 
 fn sd_arm_exit() -> Bytes {
     b"\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+}
+
+const SD_WEAVE: String =
+    #|fn weave(n: u64, a: u64, b: u64, c: u64) -> u64 {
+    #|    if n == 0 {
+    #|        return a * 3 + b + c
+    #|    }
+    #|    let x = weave(n - 1, b, c, a)
+    #|    if x == 41 {
+    #|        return x + n
+    #|    }
+    #|    let y = weave(n - 1, c + n, x, b)
+    #|    x * a + y * b + c * n + weave(n - 1, x + y, a, c)
+    #|}
+    #|
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let _ = weave(1, 2, 3, 4)
+    #|    Ok(())
+    #|}
+    #|
+
+// At every step of a run through nested calls and failing guards, the frame descriptions alone
+// lead back to the root caller, with its sp, frame pointer and preserved registers.
+@test
+fn arm_frame_descriptions_unwind_every_step() -> Result[(), ()] {
+    let (image, _, d) = sd_image(member.Aarch64Linux, SD_WEAVE, false)?
+    let mut weave: Option[(u64, u64)] = None
+    for f in d.functions {
+        if f.name == "/guest/weave" {
+            weave = Some((f.start, f.len))
+        }
+    }
+    let Some((start, len)) = weave else {
+        return Error(())
+    }
+    let (at, (ci, ce, align), (fi, fe)) = sd_frame(image, start, len, 4)?
+    let initial = sd_cfa_run(image, ci, ce, 4, align, sd_no_rule(), 0xFFFFFFFF)
+    let mut rules: List[SdRule] = []
+    let mut kept = false
+    for pc in 0u64 .. len / 4 {
+        let rule = sd_cfa_run(image, fi, fe, 4, align, initial, 4 * pc)
+        kept = kept || rule.words[19] != 0
+        list.push(mut rules, take rule)
+    }
+    assert(kept)
+    let Some((text, off, _)) = sd_section(image, ".text.hirsel") else {
+        return Error(())
+    }
+    assert(at == off + start)
+    // The image's loaded bytes at their own addresses.
+    let mut memory: Bytes = []
+    let heads = sd_word(image, 32, 8)
+    for i in 0u64 .. sd_word(image, 56, 2) {
+        let p = heads + 56 * i
+        if sd_word(image, p, 4) == 1 {
+            let (from, home) = (sd_word(image, p + 8, 8), sd_word(image, p + 16, 8))
+            let (size, room) = (sd_word(image, p + 32, 8), sd_word(image, p + 40, 8))
+            assert(home >= list.len(memory) && home + room < 16777216)
+            list.fill(mut memory, home - list.len(memory), 0)
+            list.append(mut memory, list.slice(image, from, from + size))
+            list.fill(mut memory, room - size, 0)
+        }
+    }
+    // The runtime maps its state words above the image, zeroed.
+    list.fill(mut memory, native.BASE + 4096 - list.len(memory), 0)
+    let entry = text + start
+    // The second run overflows inside a nested call.
+    let runs: List[
+        (List[u64], Option[u64]),
+    ] = [([2, 0, 0, 1], Some(47444556)), ([3, 5, 7, 2], None)]
+    for (args, wanted) in runs {
+        let mut c = cpu(memory, [], [], entry, args, 1000000, STACK_WORDS)
+        let mut steps = 0u64
+        let mut deepest = 0u64
+        while c.pc != SENTINEL {
+            let mut x = clone(c.x)
+            let mut sp = c.sp
+            let mut pc = c.pc
+            let mut depth = 0u64
+            while pc != SENTINEL {
+                // A caller waits at its call, not after it.
+                let from = if depth == 0 {
+                    pc
+                } else {
+                    pc - 4
+                }
+                let rule = view rules[(from - entry) / 4]
+                let base = if rule.reg == 31 {
+                    sp
+                } else {
+                    x[rule.reg]
+                }
+                let cfa: u64 = int.narrow(int.narrow::[u64, i64](base) + rule.off)
+                let mut back = clone(x)
+                for r in 19u64 .. 31 {
+                    if rule.words[r] != 0 {
+                        back[
+                            r
+                        ] = load_at(c, int.narrow(int.narrow::[u64, i64](cfa) + rule.words[r]), 8)
+                    }
+                }
+                x = back
+                sp = cfa
+                pc = x[30]
+                depth += 1
+                assert(depth < 8)
+            }
+            assert(sp == STACK_TOP && x[29] == ENTRY_FP)
+            for r in 19u64 .. 28 {
+                assert(x[r] == ENTRY_WORD + r)
+            }
+            deepest = if depth > deepest {
+                depth
+            } else {
+                deepest
+            }
+            exec(mut c, word_at(c.image, c.pc / 4))
+            steps += 1
+            assert(steps < FUEL)
+        }
+        assert(deepest > 2)
+        match wanted {
+            Some(v) => assert(c.x[1] == 0 && c.x[0] == v),
+            None => assert(c.x[1] != 0),
+        }
+    }
+    Ok(())
 }
 
 // The macOS object describes the same frames, each found through the relocated

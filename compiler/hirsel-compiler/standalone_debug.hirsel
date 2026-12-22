@@ -274,89 +274,6 @@ fn x86_leaf_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
     Some(ir.empty_list())
 }
 
-const ARM_PUSH_PAIR: u32 = 0xA9BF7BFD
-
-const ARM_SET_FRAME: u32 = 0x910003FD
-
-const ARM_POP_PAIR: u32 = 0xA8C17BFD
-
-const ARM_RETURN: u32 = 0xD65F03C0
-
-// The same for a body that opens with `stp x29, x30, [sp, #-16]!; mov x29, sp` and leaves
-// only through `ldp x29, x30, [sp], #16; ret`. Distances count instructions.
-fn arm_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
-    let n = list.len(code)
-    let ins = view e.insns
-    if e.entry != 0
-        || n < 8
-        || list.len(ins) < 2
-        || ins[0] != 0
-        || ins[1] != 4
-        || u32_le(code, 0) != ARM_PUSH_PAIR
-        || u32_le(code, 4) != ARM_SET_FRAME {
-        return None
-    }
-    // CFA sp+16 with x29 at CFA-16 and x30 at CFA-8 after the push, then CFA x29+16.
-    let mut prog: Bytes = [0x41u8, 0x0E, 0x10, 0x9D, 0x02, 0x9E, 0x01, 0x41, 0x0D, 0x1D]
-    let mut loc = 8u64
-    for i in 0u64 .. list.len(ins) {
-        let at = ins[i]
-        if at % 4 != 0 || at + 4 > n || (i > 0 && at <= ins[i - 1]) {
-            return None
-        }
-        let word = u32_le(code, at)
-        if word == ARM_POP_PAIR {
-            if at < loc
-                || i + 1 >= list.len(ins)
-                || ins[i + 1] != at + 4
-                || at + 8 > n
-                || u32_le(code, at + 4) != ARM_RETURN {
-                return None
-            }
-            advance_loc(mut prog, (at + 4 - loc) / 4)
-            ir.put_bytes(mut prog, b"\x0a\x0c\x1f\x00\xdd\xde")
-            loc = at + 4
-            if at + 8 < n {
-                ir.put_byte(mut prog, 0x41u8)
-                ir.put_byte(mut prog, 0x0Bu8)
-                loc = at + 8
-            }
-        } else if word == ARM_RETURN && (i == 0 || u32_le(code, ins[i - 1]) != ARM_POP_PAIR) {
-            return None
-        }
-    }
-    Some(take prog)
-}
-
-// The same for a leaf that never moves sp and never writes x29 or x30.
-fn arm_leaf_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
-    if e.entry != 0 || e.frame != 0 || list.is_empty(e.returns) || list.len(code) % 4 != 0 {
-        return None
-    }
-    for i in 0u64 .. list.len(code) / 4 {
-        let w = u32_le(code, i * 4)
-        let rd = w & 31
-        let rn = w >> 5 & 31
-        let call = w & 0xFC000000 == 0x94000000 || w & 0xFE000000 == 0xD6000000 && w != ARM_RETURN
-        let pair = w & 0x3A000000 == 0x28000000
-        let indexed = pair && w & 0x00800000 != 0 || w & 0x3B200400 == 0x38000400
-        // An immediate form without flags names sp as register 31.
-        let into_sp = w & 0x3F000000 == 0x11000000
-            || w & 0x1F800000 == 0x12000000 && w & 0x60000000 != 0x60000000
-        // Bit 26 marks a branch or a vector register.
-        let record = w & 0x04000000 == 0 && (rd == 29 || rd == 30)
-        let second = w >> 10 & 31
-        if call
-            || indexed && rn == 31
-            || into_sp && rd == 31
-            || record
-            || pair && w & 0x04000000 == 0 && (second == 29 || second == 30) {
-            return None
-        }
-    }
-    Some(ir.empty_list())
-}
-
 fn frame_fdes(link: layout.Link, prefix_len: u64, arm: bool) -> List[UnwindFde] {
     let mut out: List[UnwindFde] = ir.empty_list()
     for k in 0u64 .. list.len(link.members) {
@@ -394,10 +311,7 @@ fn frame_fdes(link: layout.Link, prefix_len: u64, arm: bool) -> List[UnwindFde] 
                 },
             ])
         } else if arm {
-            match arm_frame_program(code, mem.exec) {
-                Some(take p) => Some(take p),
-                None => arm_leaf_program(code, mem.exec),
-            }
+            arm_frame_program(code, mem.exec)
         } else {
             match x86_frame_program(code, mem.exec) {
                 Some(take p) => Some(take p),
@@ -614,7 +528,7 @@ fn prologue_frame(code: Bytes, from: u64) -> u64 {
     total
 }
 
-/// The fixed frame each linked x86-64 function reserves below its saved frame pointer,
+/// The fixed frame each linked function reserves below its saved frame pointer,
 /// largest first and then by name: a selected function's planned frame, which the
 /// The plan check proves its emitted prologue reserves, or a hand-written routine's
 /// prologue read back. Members that are not one whole function are left out.
@@ -667,10 +581,12 @@ pub fn frame_census(
                     mem.exec.frame
                 } else {
                     let sec = mem.sections[cs]
-                    prologue_frame(
-                        ir.slice_list(mem.bytes, sec.start, sec.start + sec.len),
-                        mem.exec.entry,
-                    )
+                    let code = ir.slice_list(mem.bytes, sec.start, sec.start + sec.len)
+                    if mem.header.target == member.X86_64Linux {
+                        prologue_frame(code, mem.exec.entry)
+                    } else {
+                        arm_deepest(code, mem.exec)
+                    }
                 }
                 let mut moves = ir.empty_text()
                 if let member.Function(id) = sym && report_moves {

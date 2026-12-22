@@ -8,8 +8,9 @@
 // each whole page as sp passes it; sp, the frame pointer, the link register, x18 and the
 // budget change only in the frame's opening and closing forms and the step charge; x8 is
 // the only far-slot base and must hold a known sp offset where it is one; every frame
-// access lies inside the frame; and every store to the status word holds zero, an
-// immediate code or a callee's status, joined status words staying either.
+// access lies inside the frame; every store to the status word holds zero, an
+// immediate code or a callee's status, joined status words staying either; and each return
+// finds x19..x27 as they were on entry.
 const ARM_REGS: u64 = 48
 
 // Zero or a stored status, where paths storing each join.
@@ -23,6 +24,10 @@ const BITS: u64 = 18446744073709551608
 
 // Scratch registers, forgotten at each instruction boundary.
 const FLOATS: u64 = 8
+
+// What `CALLER + r` marks is the value register `r` of x19..x27 had on entry, which every
+// return must give back.
+const CALLER: u64 = 18446744073709551000
 
 type Arm {
     locs: u64,
@@ -191,6 +196,14 @@ fn index_frame(mut c: Arm, p: direct_aarch64.Plan) {
                 direct_aarch64.Quad(rn: rn, offset: o, ..) => {
                     base = rn
                     addr = o
+                    pair = true
+                }
+                direct_aarch64.Do(aarch64.Pair(index: aarch64.Offset, rn: rn, offset: o, ..)) => {
+                    if o < 0 {
+                        continue
+                    }
+                    base = rn
+                    addr = int.narrow(o)
                     pair = true
                 }
                 _ => {
@@ -516,7 +529,7 @@ fn arm_call(mut s: List[u64], mut f: Facts) {
         s[r] = UNKNOWN
     }
     for r in 0u64 .. 31 {
-        if r != 18 && r != int.widen(direct_aarch64.BUDGET) && r != int.widen(aarch64.FP) {
+        if r < 18 || r == int.widen(aarch64.LR) {
             s[r] = UNKNOWN
         }
     }
@@ -572,7 +585,6 @@ fn arm_access(
     arm_set(c, mut s, at, tag, block, op)
 }
 
-// The effect of one instruction outside the frame's opening and closing forms.
 fn fp_tag(s: List[u64], f: Facts, r: u8, block: u64, op: u64) -> Result[u64, CheckFault] {
     if r >= 16 && r < 32 {
         let tag = s[16 + int.widen(r)]
@@ -602,6 +614,78 @@ fn fp_result(
     float_write(mut f, r, tag, 0, block, op)
 }
 
+// The two words `ldp` or `stp` moves, lowest first.
+fn arm_saved_pair(
+    c: Arm,
+    mut s: List[u64],
+    mut f: Facts,
+    insn: aarch64.Insn,
+    drop_stub: bool,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    let aarch64.Pair(
+        load: load,
+        width: aarch64.X64,
+        index: aarch64.Offset,
+        rt: rt,
+        rt2: rt2,
+        rn: rn,
+        offset: offset,
+    ) = insn else {
+        return Error(Shape(block: block, op: op))
+    }
+    if offset < 0 || rn != aarch64.SP || load && rt == rt2 {
+        return Error(Shape(block: block, op: op))
+    }
+    let kind = if load {
+        aarch64.Load
+    } else {
+        aarch64.Store
+    }
+    let at: u64 = int.narrow(offset)
+    for (r, o) in [(rt, at), (rt2, at + 8)] {
+        let word = aarch64.Scaled(access: kind, size: aarch64.Double, rt: r, rn: rn, offset: o)
+        arm_access(c, mut s, mut f, word, drop_stub, block, op)?
+    }
+    Ok(())
+}
+
+// Whether the frame word at `sp + off` keeps one of the caller's registers.
+fn saves_at(c: Arm, s: List[u64], off: u64) -> bool {
+    match arm_index(c, machine.Slot(c.frame - 8 - off)) {
+        Some(w) => s[w] >= CALLER + 19 && s[w] < CALLER + 28,
+        None => false,
+    }
+}
+
+fn gives_back(s: List[u64]) -> bool {
+    for r in 19u64 .. 28 {
+        if s[r] != CALLER + r {
+            return false
+        }
+    }
+    true
+}
+
+// Whether the operation before `j` puts exactly `bits` into `at`, for a constant made where
+// it is used.
+fn arm_remade(ops: List[direct_aarch64.Op], j: u64, at: machine.Loc, bits: u64) -> bool {
+    if j == 0 {
+        return false
+    }
+    match ops[j - 1] {
+        direct_aarch64.Do(
+            aarch64.MoveWide(op: aarch64.Movz, width: aarch64.X64, rd: rd, imm: imm, shift: 0),
+        ) => at == machine.Reg(rd) && imm == bits,
+        direct_aarch64.Do(
+            aarch64.LogicImm(op: aarch64.Orr, width: aarch64.X64, rd: rd, rn: rn, mask: mask),
+        ) => rn == aarch64.ZR && at == machine.Reg(rd) && mask == bits,
+        _ => false,
+    }
+}
+
+// The effect of one instruction outside the frame's opening and closing forms.
 fn arm_insn(
     c: Arm,
     mut s: List[u64],
@@ -718,6 +802,7 @@ fn arm_insn(
             }
         }
         aarch64.Scaled(..) => arm_access(c, mut s, mut f, insn, drop_stub, block, op)?,
+        aarch64.Pair(..) => arm_saved_pair(c, mut s, mut f, insn, drop_stub, block, op)?,
         // A frame word is only ever reached at a constant offset.
         aarch64.Indexed(access: a, rt: rt, rn: rn, ..) => {
             if rn == aarch64.FAR || !writable(rn) {
@@ -1112,6 +1197,9 @@ fn arm_run(
                 if s[1] != want {
                     return Error(Status(block: i, op: j))
                 }
+                if !gives_back(s) {
+                    return Error(Shape(block: i, op: j))
+                }
                 match body {
                     Some(t) => match b.blocks[t].term {
                         ir.Return(..) => {}
@@ -1152,7 +1240,7 @@ fn arm_run(
                     return Error(Shape(block: i, op: j))
                 }
                 if r == aarch64.SP {
-                    if off >= c.frame || c.frame - 8 - off == c.status {
+                    if off >= c.frame || c.frame - 8 - off == c.status || saves_at(c, s, off) {
                         return Error(Shape(block: i, op: j))
                     }
                 } else {
@@ -1312,7 +1400,11 @@ fn arm_run(
             }
             direct_aarch64.Expect(loc: at, name: name) => {
                 let have = arm_held(c, s, at, name, i, j)?
-                if have != name {
+                let made = match arm_constant(c, name) {
+                    Some(bits) => arm_remade(blk.ops, j, at, bits),
+                    None => false,
+                }
+                if have != name && !made {
                     return Error(Contents(block: i, op: j, want: name, have: have))
                 }
                 ir.push(mut g.expects, name)
@@ -1418,6 +1510,9 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
     ir.fill(mut c.states, cells, TOP)
     for i in 0u64 .. locs {
         c.states[i] = UNKNOWN
+    }
+    for r in 19u64 .. 28 {
+        c.states[r] = CALLER + r
     }
     let entry = b.blocks[0].params
     if int.widen(entry.len) > direct_aarch64.ARGS {

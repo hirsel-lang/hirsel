@@ -1,0 +1,395 @@
+// The call frame programs of AArch64 code, from one walk over its branches that follows sp, the
+// frame pointer and the frame words holding the caller's registers.
+
+const ARM_LOST: u64 = 0xFFFFFFFF
+
+const ARM_FP: u64 = 29
+
+const ARM_LR: u64 = 30
+
+const ARM_SP: u64 = 31
+
+// Where an instruction finds the caller's frame. Distances are in bytes below the CFA, which
+// is the caller's sp.
+type ArmFrame: key {
+    // Of sp, or `ARM_LOST` where the ways here disagree and x29 finds the frame.
+    sp: u64,
+    // Of x29, or 0 while it is still the caller's.
+    fp: u64,
+    // The bit of each register whose caller's word is in the frame.
+    kept: u64
+}
+
+type ArmWalk {
+    frames: List[Option[ArmFrame]],
+    // By register, the distance of the frame word that keeps it.
+    words: List[u64],
+}
+
+fn arm_signed(word: u32, at: u32, bits: u32) -> i64 {
+    let field: i64 = int.widen(word >> at & (1 << bits) - 1)
+    if field >> int.widen(bits - 1) != 0 {
+        field - (1 << int.widen(bits))
+    } else {
+        field
+    }
+}
+
+// The distance `by` bytes above `from`, unless that leaves the frame.
+fn arm_above(from: u64, by: i64) -> Option[u64] {
+    let to = int.narrow::[u64, i64](from) - by
+    if to < 0 || to >= 0x7FFFFFFF {
+        None
+    } else {
+        Some(int.narrow(to))
+    }
+}
+
+fn arm_is_kept(s: ArmFrame, r: u64) -> bool {
+    s.kept >> r & 1 != 0
+}
+
+// Move sp. The words it passes are gone, so their registers hold the caller's words again.
+fn arm_set_sp(w: ArmWalk, mut s: ArmFrame, to: u64) {
+    s.sp = to
+    for r in 19u64 .. 31 {
+        if arm_is_kept(s, r) && w.words[r] > to {
+            s.kept = s.kept ^ (1 << r)
+            if r == ARM_FP {
+                s.fp = 0
+            }
+        }
+    }
+}
+
+// A load or store of general registers `regs` from `at` up, or anywhere off the stack.
+fn arm_moves(
+    mut w: ArmWalk,
+    mut s: ArmFrame,
+    regs: List[u64],
+    load: bool,
+    at: Option[u64],
+) -> Option[()] {
+    for i in 0u64 .. list.len(regs) {
+        let r = regs[i]
+        if r < 19 || r > ARM_LR {
+            continue
+        }
+        let word = match at {
+            Some(d) if d >= 8 * (i + 1) => Some(d - 8 * i),
+            _ => None,
+        }
+        if load {
+            if arm_is_kept(s, r) {
+                if r == ARM_FP {
+                    // The caller's word, or the routine's own frame pointer from an inner record.
+                    s.fp = if word == Some(w.words[r]) {
+                        0
+                    } else {
+                        w.words[r]
+                    }
+                }
+            } else if r >= ARM_FP {
+                return None
+            }
+        } else if !arm_is_kept(s, r) {
+            let Some(d) = word else {
+                continue
+            }
+            if w.words[r] != 0 && w.words[r] != d {
+                return None
+            }
+            w.words[r] = d
+            s.kept = s.kept | 1 << r
+        }
+    }
+    Some(())
+}
+
+// What instruction `x` leaves behind, or None where the caller's frame is out of reach.
+fn arm_step(mut w: ArmWalk, mut s: ArmFrame, x: u32, fixed: u64) -> Option[()] {
+    let rd: u64 = int.widen(x & 31)
+    let rn: u64 = int.widen(x >> 5 & 31)
+    let vector = x & 0x04000000 != 0
+    let pair = x & 0x3A000000 == 0x28000000
+    let single = x & 0x3B200000 == 0x38000000
+    if pair || single || x & 0x3B000000 == 0x39000000 {
+        let size = x >> 30
+        let (by, before, after) = if pair {
+            let scale: i64 = if vector {
+                4 << int.widen(size)
+            } else if size == 2 {
+                8
+            } else {
+                4
+            }
+            let mode = x >> 23 & 3
+            (arm_signed(x, 15, 7) * scale, mode != 1, mode & 1 != 0)
+        } else if single {
+            let mode = x >> 10 & 3
+            (arm_signed(x, 12, 9), mode != 1, mode & 1 != 0)
+        } else {
+            (int.widen(x >> 10 & 4095) << int.widen(size), true, false)
+        }
+        if after && rn == ARM_FP {
+            return None
+        }
+        let mut at: Option[u64] = None
+        let mut to = s.sp
+        if rn == ARM_SP {
+            // A planned frame's opening may lose sp in its page loop, not its fixed size.
+            let from = if s.sp != ARM_LOST {
+                s.sp
+            } else if fixed != 0 {
+                16 + fixed
+            } else {
+                ARM_LOST
+            }
+            if from != ARM_LOST {
+                let moved = arm_above(from, by)?
+                at = Some(
+                    if before {
+                        moved
+                    } else {
+                        from
+                    },
+                )
+                to = moved
+            } else if after {
+                return None
+            }
+        }
+        if !vector {
+            let load = if pair {
+                x & 0x00400000 != 0
+            } else {
+                x & 0x00C00000 != 0
+            }
+            let second: u64 = int.widen(x >> 10 & 31)
+            let regs: List[u64] = if pair {
+                [rd, second]
+            } else {
+                [rd]
+            }
+            arm_moves(mut w, mut s, regs, load, at)?
+        }
+        if after && rn == ARM_SP {
+            arm_set_sp(w, mut s, to)
+        }
+        return Some(())
+    }
+    if x & 0xFC000000 == 0x94000000 || x & 0xFFFFFC1F == 0xD63F0000 {
+        return if arm_is_kept(s, ARM_LR) {
+            Some(())
+        } else {
+            None
+        }
+    }
+    // Branches, system instructions and vector operations write no general register here.
+    if vector {
+        return Some(())
+    }
+    // Only an immediate form without flags names sp as register 31.
+    let adds = x & 0xBF000000 == 0x91000000
+    let into_sp = x & 0x3F000000 == 0x11000000
+        || x & 0x1F800000 == 0x12000000 && x & 0x60000000 != 0x60000000
+    if rd == ARM_SP && !into_sp || rd != ARM_SP && rd < ARM_FP {
+        return Some(())
+    }
+    let mut to: Option[u64] = None
+    if adds && (rn == ARM_SP && s.sp != ARM_LOST || rn == ARM_FP && s.fp != 0) {
+        let from = if rn == ARM_SP {
+            s.sp
+        } else {
+            s.fp
+        }
+        let imm: i64 = int.widen(x >> 10 & 4095)
+        let shifted = if x & 0x00400000 != 0 {
+            imm << 12
+        } else {
+            imm
+        }
+        to = Some(
+            arm_above(
+                from,
+                if x & 0x40000000 != 0 {
+                    0 - shifted
+                } else {
+                    shifted
+                },
+            )?,
+        )
+    }
+    if rd == ARM_SP {
+        match to {
+            Some(d) => arm_set_sp(w, mut s, d),
+            None if s.fp != 0 => {
+                s.sp = ARM_LOST
+            }
+            None => return None,
+        }
+    } else if !arm_is_kept(s, rd) {
+        return None
+    } else if rd == ARM_FP {
+        s.fp = to?
+    }
+    Some(())
+}
+
+// The instruction a local branch at `i` goes to, and whether the next one can run after `x`.
+// A branch that layout resolves names itself until then.
+fn arm_next(i: u64, x: u32) -> (Option[u64], bool) {
+    let mut off = 0i64
+    let mut falls = true
+    if x & 0x7C000000 == 0x14000000 {
+        off = arm_signed(x, 0, 26)
+        falls = x >> 31 != 0
+    } else if x & 0xFF000000 == 0x54000000 || x & 0x7E000000 == 0x34000000 {
+        off = arm_signed(x, 5, 19)
+    } else if x & 0x7E000000 == 0x36000000 {
+        off = arm_signed(x, 5, 14)
+    } else if x & 0xFE000000 == 0xD6000000 {
+        falls = x & 0xFFFFFC1F == 0xD63F0000
+    } else if x & 0xFFE0001F == 0xD4200000 || x >> 16 == 0 {
+        falls = false
+    }
+    let to = int.narrow::[u64, i64](i) + off
+    (
+        if off == 0 || to < 0 {
+            None
+        } else {
+            Some(int.narrow(to))
+        },
+        falls,
+    )
+}
+
+// Where every reached instruction of a routine finds its caller's frame. None where two ways
+// to one instruction disagree, or the routine puts the frame out of reach.
+fn arm_walk(code: Bytes, e: member.Exec) -> Option[ArmWalk] {
+    let n = list.len(code) / 4
+    if e.entry != 0 || n == 0 || list.len(code) % 4 != 0 {
+        return None
+    }
+    let mut frames: List[Option[ArmFrame]] = ir.empty_list()
+    list.fill(mut frames, n, None)
+    let mut words: List[u64] = ir.empty_list()
+    list.fill(mut words, 32, 0)
+    let mut w = ArmWalk(frames: take frames, words: take words)
+    w.frames[0] = Some(ArmFrame(sp: 0, fp: 0, kept: 0))
+    let mut work: List[u64] = [0]
+    while let Some(i) = list.pop(mut work) {
+        let Some(from) = w.frames[i] else {
+            return None
+        }
+        let mut s = from
+        let x = u32_le(code, 4 * i)
+        arm_step(mut w, mut s, x, e.frame)?
+        let (to, falls) = arm_next(i, x)
+        for next in [
+            to,
+            if falls {
+                Some(i + 1)
+            } else {
+                None
+            },
+        ] {
+            let Some(k) = next else {
+                continue
+            }
+            if k >= n {
+                continue
+            }
+            let mut merged = s
+            if let Some(old) = w.frames[k] {
+                if old == s || old.sp == ARM_LOST && old.fp == s.fp && old.kept == s.kept {
+                    continue
+                }
+                if s.fp == 0 || old.fp != s.fp || old.kept != s.kept {
+                    return None
+                }
+                merged.sp = ARM_LOST
+            }
+            w.frames[k] = Some(merged)
+            ir.push(mut work, k)
+        }
+    }
+    Some(take w)
+}
+
+// The most bytes a hand-written routine keeps below its first saved word pair.
+fn arm_deepest(code: Bytes, e: member.Exec) -> u64 {
+    let Some(w) = arm_walk(code, e) else {
+        return 0
+    }
+    let mut most = 16u64
+    for frame in w.frames {
+        if let Some(s) = frame && s.sp != ARM_LOST && s.sp > most {
+            most = s.sp
+        }
+    }
+    most - 16
+}
+
+fn arm_cfa(s: ArmFrame) -> (u64, u64) {
+    if s.fp != 0 {
+        (ARM_FP, s.fp)
+    } else {
+        (ARM_SP, s.sp)
+    }
+}
+
+// The call frame program of a routine, whose advances count instructions.
+fn arm_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
+    let w = arm_walk(code, e)?
+    let mut prog: Bytes = ir.empty_list()
+    let mut now = ArmFrame(sp: 0, fp: 0, kept: 0)
+    // The rules to return to after a way out of the frame.
+    let mut held: Option[ArmFrame] = None
+    let mut loc = 0u64
+    for i in 0u64 .. list.len(w.frames) {
+        let Some(s) = w.frames[i] else {
+            continue
+        }
+        if s.kept == now.kept && arm_cfa(s) == arm_cfa(now) {
+            continue
+        }
+        advance_loc(mut prog, i - loc)
+        loc = i
+        if let Some(h) = held && h.kept == s.kept && arm_cfa(h) == arm_cfa(s) {
+            ir.put_byte(mut prog, 0x0Bu8)
+            held = None
+            now = s
+            continue
+        }
+        let gone = now.kept & ~s.kept
+        if gone != 0 && now.fp != 0 && held == None {
+            ir.put_byte(mut prog, 0x0Au8)
+            held = Some(now)
+        }
+        let (reg, off) = arm_cfa(s)
+        let (old_reg, old_off) = arm_cfa(now)
+        if reg == old_reg && off != old_off {
+            ir.put_byte(mut prog, 0x0Eu8)
+            put_uleb(mut prog, off)
+        } else if reg != old_reg && off == old_off {
+            ir.put_byte(mut prog, 0x0Du8)
+            put_uleb(mut prog, reg)
+        } else if reg != old_reg {
+            ir.put_byte(mut prog, 0x0Cu8)
+            put_uleb(mut prog, reg)
+            put_uleb(mut prog, off)
+        }
+        let come = s.kept & ~now.kept
+        for r in 19u64 .. 31 {
+            if come >> r & 1 != 0 {
+                ir.put_byte(mut prog, int.truncate(0x80 | r))
+                put_uleb(mut prog, w.words[r] / 8)
+            } else if gone >> r & 1 != 0 {
+                ir.put_byte(mut prog, int.truncate(0xC0 | r))
+            }
+        }
+        now = s
+    }
+    Some(take prog)
+}

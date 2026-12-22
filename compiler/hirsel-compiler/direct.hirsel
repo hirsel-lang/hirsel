@@ -376,10 +376,11 @@ fn connect_result(mut m: Clash, x: u64, set: List[u64]) {
 }
 
 fn interference(b: ir.Body, live: liveness.Live) -> Clash {
-    live_clashes(b, live, false)
+    live_clashes(b, live, false, true)
 }
 
-fn live_clashes(b: ir.Body, live: liveness.Live, coalesce: bool) -> Clash {
+// `drops` says whether a drop destroys every register.
+fn live_clashes(b: ir.Body, live: liveness.Live, coalesce: bool, drops: bool) -> Clash {
     let n = live.names
     let words = (n + 63) / 64
     let mut rows: List[u64] = ir.empty_list()
@@ -430,7 +431,7 @@ fn live_clashes(b: ir.Body, live: liveness.Live, coalesce: bool) -> Clash {
                     ] = k + 1 < stop && adjacent_access(b.insts[k + 1], a)
                     false
                 }
-                ir.Drop(..) => true,
+                ir.Drop(..) => drops,
                 ir.Call(..) => ir.opens_handler(b, k),
                 _ => false,
             }
@@ -505,7 +506,7 @@ fn allocate_dense(
     let clash = if list.is_empty(hints) {
         interference(b, live)
     } else {
-        live_clashes(b, live, true)
+        live_clashes(b, live, true, limits.convention != ArmNative)
     }
     let dummy = if list.len(regs) > 0 {
         machine.Reg(regs[0])
@@ -557,77 +558,24 @@ fn allocate_dense(
 // Both targets reserve register 10 for addresses consumed immediately. The
 // remaining homes come from `regs`, the capture frame and compacted spills.
 pub fn allocate(b: ir.Body, regs: List[u8]) -> Result[Homes, SelectError] {
-    let (homes, _) = allocation(b, regs, false, Ordinary)?
+    let (homes, _) = allocation(b, regs, false, Ordinary, [])?
     Ok(take homes)
 }
 
+// Every Arm member preserves x19..x27, whichever way its own homes were chosen.
 pkg type Convention: key = Ordinary | X86Native | ArmOrdinary | ArmNative
 
-pkg fn allocation(
-    b: ir.Body,
-    regs: List[u8],
-    coalesce: bool,
-    convention: Convention,
-) -> Result[(Homes, liveness.Live), SelectError] {
-    let names = ir.names(b)
-    if names > MAX_NAMES {
-        return Error(TooManyNames)
+fn is_arm(c: Convention) -> bool {
+    c == ArmOrdinary || c == ArmNative
+}
+
+// Whether a function of the convention gives its caller `r` back unchanged.
+fn keeps(c: Convention, r: u8) -> bool {
+    match c {
+        X86Native => machine.preserved(r),
+        ArmOrdinary | ArmNative => machine.arm_preserved(r),
+        Ordinary => false,
     }
-    let is_arm = convention == ArmOrdinary || convention == ArmNative
-    let Ok((take exact, take captured)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
-        return Error(Liveness)
-    }
-    let mut live = take exact
-    let mut f = take captured
-    let internal = convention == X86Native
-    let mut limits = register_limits(b, live, mut f, convention)
-    if !is_arm {
-        remake_constants(b, f, mut live, mut limits)
-    }
-    if !list.is_empty(regs) && (internal || is_arm) {
-        limits.bank = float_bank(b, f, live, is_arm)
-    }
-    let pool = bank_registers(regs, limits.bank)
-    let starts = slot_starts(b)
-    let spans = allocation_spans(b, live, limits, internal, mut f)
-    let status = f.size
-    let hints = edge_preferences(b, names, coalesce)
-    let mut homes = if names > COLOR_LIMIT {
-        allocate_sparse(b, take spans, live, f, pool, take starts, status, hints, limits)
-    } else {
-        allocate_dense(b, live, f, pool, take starts, status, hints, limits)
-    }
-    if internal {
-        if b.task_base != 0 {
-            copy_homes(b, limits, mut homes)
-        }
-        return_homes(b, limits, mut homes)
-        // A guarded return leaves before anything is saved.
-        let entered = if let Some(_) = entry_guard(b, live) {
-            block_weights(b)[2]
-        } else {
-            ONCE
-        }
-        price_saves(limits, entered, mut homes)
-    }
-    if !list.is_empty(limits.worth.runtime) {
-        homes.saves = register_saves(b, f, homes.locs, internal)
-        let mut puts = register_puts(b, limits.ways, homes.saves)
-        homes.loads = register_loads(b, live, limits.ways.flow, homes.saves, mut puts)
-        homes.puts = take puts
-    }
-    place_wides(b, live, mut homes)
-    if internal {
-        if !survives(b, live, homes) {
-            return Error(Liveness)
-        }
-    }
-    lift(b, limits.bank, mut homes)
-    homes.floats = replace(mut limits.bank.held, [])
-    if !is_arm {
-        homes.keeps = kept_counts(b, live, homes.locs)
-    }
-    Ok((take homes, take live))
 }
 
 // Emit `dst[i] = src[i]` for all `i` at once: destinations no pending move still reads
@@ -1758,21 +1706,21 @@ fn term_ops(
 
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
-    let (h, _) = allocation(b, pool(), true, Ordinary)?
+    let (h, _) = allocation(b, pool(), true, Ordinary, [])?
     plan(b, h, false, 0, ir.empty_list(), false, ir.empty_list())
 }
 
 // The machine plan of a body of contained code, which may call imports and refills a
 // spent step window through import slot `step_out`.
 pub fn select_contained(b: ir.Body, step_out: u32) -> Result[machine.Plan, SelectError] {
-    let (h0, _) = allocation(b, contained_pool(), false, Ordinary)?
+    let (h0, _) = allocation(b, contained_pool(), false, Ordinary, [])?
     let mut h = h0
     h.frame = h.frame + import_out(b)
     plan(b, h, true, step_out, ir.empty_list(), false, ir.empty_list())
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
-    let (take homes, take live) = allocation(b, pool(), true, Ordinary)?
+    let (take homes, take live) = allocation(b, pool(), true, Ordinary, [])?
     let p = plan(b, homes, false, 0, ir.empty_list(), false, ir.empty_list())?
     Ok((take p, take homes, take live))
 }

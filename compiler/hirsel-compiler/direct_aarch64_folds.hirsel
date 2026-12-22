@@ -1,0 +1,416 @@
+// The pass over a checked AArch64 plan that folds constants, compares and copies into the
+// instructions that use them.
+
+// A discarded value must have no other reader, including an edge copy
+// or a cleanup reached through a failed instruction.
+fn integer_uses(b: ir.Body) -> List[u64] {
+    let mut counts: List[u64] = ir.empty_list()
+    ir.fill(mut counts, ir.names(b), 0)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for inst in view b.insts {
+        ir.operands(b, inst, mut uses, mut defs)
+        for x in uses {
+            counts[x] += 1
+        }
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            counts[x] += 1
+        }
+        ir.clear(mut uses)
+    }
+    take counts
+}
+
+// The constants that every instruction using them holds, which need no register.
+fn folded_constants(b: ir.Body) -> List[bool] {
+    let consts = constants(b)
+    let uses = integer_uses(b)
+    let mut held: List[u64] = ir.empty_list()
+    ir.fill(mut held, list.len(uses), 0)
+    for inst in view b.insts {
+        if let Some((name, _)) = embedded(inst, consts) {
+            held[name] += 1
+        }
+    }
+    let mut out: List[bool] = ir.empty_list()
+    for x in 0u64 .. list.len(uses) {
+        ir.push(mut out, held[x] != 0 && held[x] == uses[x])
+    }
+    take out
+}
+
+// UBFIZ/SBFIZ insert the surviving low bits and restore the canonical
+// extension, including a zero-count truncation. Right shifts use the
+// complete input word, just like their variable-count forms.
+fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, n: u64) {
+    let ir.Binary(op: op, left: l, result: r, ty: ty, fail: f, ..) = inst else {
+        return
+    }
+    if let Some((_, x)) = checked_double(inst, s.consts) {
+        let reg = operand(mut ops, s, T0, x)
+        emit(mut ops, reg3(aarch64.Adds, T0, reg, reg))
+        check_sum(mut ops, ir.Add, ty, s.fail_mb[k])
+        store_to(mut ops, s, ir.value_name(r), T0)
+        return
+    }
+    let lhs = operand(mut ops, s, T0, ir.value_name(l))
+    let dst = destination(s, ir.value_name(r))
+    if (op == ir.Add || op == ir.Sub) && f != None {
+        emit(
+            mut ops,
+            aarch64.ArithImm(op: sum_kind(op), width: aarch64.X64, rd: T0, rn: lhs, imm: n),
+        )
+        check_sum(mut ops, op, ty, s.fail_mb[k])
+        store_to(mut ops, s, ir.value_name(r), T0)
+        return
+    }
+    let insn = match op {
+        ir.Shl | ir.Shr => {
+            let field = if direct.signed(ty) {
+                aarch64.Sbfm
+            } else {
+                aarch64.Ubfm
+            }
+            let (rot, end) = if op == ir.Shl {
+                ((64 - n) % 64, direct.width_of(ty) - 1 - n)
+            } else {
+                (n, 63u64)
+            }
+            aarch64.Bitfield(op: field, width: aarch64.X64, rd: dst, rn: lhs, immr: rot, imms: end)
+        }
+        ir.Add | ir.Sub => aarch64.ArithImm(
+            op: if op == ir.Add {
+                aarch64.Add
+            } else {
+                aarch64.Sub
+            },
+            width: aarch64.X64,
+            rd: dst,
+            rn: lhs,
+            imm: n,
+        ),
+        _ => aarch64.LogicImm(op: logic_kind(op), width: aarch64.X64, rd: dst, rn: lhs, mask: n),
+    }
+    emit(mut ops, insn)
+    store_to(mut ops, s, ir.value_name(r), dst)
+}
+
+fn flags_at(b: ir.Body, t: u64, uses: List[u64]) -> Option[(u64, aarch64.Cond)] {
+    let ir.Branch(condition: v, ..) = b.blocks[t].term else {
+        return None
+    }
+    if uses[ir.value_name(v)] != 1 {
+        return None
+    }
+    if let Some(f) = float_flags(b, t) {
+        return Some(f)
+    }
+    let range = b.blocks[t].insts
+    let mut k = ir.end(range)
+    while k > int.widen(range.start) {
+        k -= 1
+        match b.insts[k] {
+            ir.Const(..) => continue,
+            ir.Compare(
+                op: op,
+                ty: ty,
+                result: r,
+                ..,
+            ) if r == v => return Some((k, compare_cond(op, direct.signed(ty)))),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn skip_copy(p: Plan, to: u64) -> u64 {
+    let blk = view p.blocks[to]
+    if let machine.Edge(..) = blk.kind && list.len(blk.ops) == 1 {
+        if let Goto(toward: aarch64.Jump, to: dest) = blk.ops[0] {
+            return dest
+        }
+    }
+    to
+}
+
+// Only adjacent resolved transfers are paired. Never cross a cycle
+// breaker, and keep the original mapping for descending stack slots.
+fn paired_moves(a: Op, b: Op) -> Option[Op] {
+    let Do(aarch64.Scaled(access: x, size: aarch64.Double, rt: r, rn: base, offset: i)) = a else {
+        return None
+    }
+    let Do(aarch64.Scaled(access: y, size: aarch64.Double, rt: t, rn: other, offset: j)) = b else {
+        return None
+    }
+    if other != base
+        || x != y
+        || (x != aarch64.Load && x != aarch64.Store)
+        || (x == aarch64.Load && (r == t || r == base)) {
+        return None
+    }
+    let (rt, rt2, off) = if i + 8 == j {
+        (r, t, i)
+    } else if j + 8 == i {
+        (t, r, j)
+    } else {
+        return None
+    }
+    if off > 504 {
+        return None
+    }
+    Some(Do(aarch64.Pair(
+        load: x == aarch64.Load,
+        width: aarch64.X64,
+        index: aarch64.Offset,
+        rt: rt,
+        rt2: rt2,
+        rn: base,
+        offset: int.narrow(off),
+    )))
+}
+
+pkg fn pair_moves(mut ops: List[Op]) {
+    let mut base: Option[u64] = None
+    let mut at = 0u64
+    let mut j = 0u64
+    while j < list.len(ops) {
+        match ops[j] {
+            Define(name: name, ..) if base == Some(name) => {
+                base = None
+                j += 1
+                continue
+            }
+            Origin(..) | Word(_) | Expect(..) | Define(..) | ExpectFloat(..) | Term => {
+                j += 1
+                continue
+            }
+            _ => {}
+        }
+        if repeated_base(ops, j, mut base) {
+            if at > 0 && far_page(ops[at - 1]) != None {
+                at -= 1
+            }
+            j += 1
+            continue
+        }
+        if j != at {
+            ops[at] = ops[j]
+        }
+        at += 1
+        j += 1
+    }
+    ir.truncate(mut ops, at)
+    compact_frame_moves(mut ops)
+}
+
+fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
+    let mut incoming: List[u64] = ir.empty_list()
+    ir.fill(mut incoming, list.len(p.blocks), 0)
+    for at in view p.body {
+        for op in view p.blocks[at].ops {
+            if let Goto(to: to, ..) = op {
+                incoming[to] += 1
+            }
+        }
+    }
+    let uses = integer_uses(b)
+    let positive = direct.positive_divisors(b)
+    let mut folded: List[u64] = ir.empty_list()
+    ir.fill(mut folded, list.len(uses), 0)
+    for k in 0u64 .. list.len(b.insts) {
+        let inst = b.insts[k]
+        if let Some((name, _)) = shift_count(b, s, k) {
+            folded[name] += 1
+        }
+        if let Some((name, _)) = embedded(inst, s.consts) {
+            folded[name] += 1
+            if let ir.Binary(op: op, fail: Some(_), ..) = inst && (op == ir.Shl || op == ir.Shr) {
+                p.blocks[s.fail_mb[k]].ops = []
+            }
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let at = p.body[t]
+        let ops = replace(mut p.blocks[at].ops, [])
+        let mut out: List[Op] = list.with_capacity(list.len(ops))
+        let flags = flags_at(b, t, uses)
+        let end = ir.end(b.blocks[t].insts)
+        let mut resume = 0u64
+        let mut keep = true
+        let mut zero: Option[u8] = None
+        for op in view ops {
+            match op {
+                Origin(inst: k) => {
+                    keep = false
+                    if k < resume {
+                        continue
+                    }
+                    let inst = b.insts[k]
+                    if let ir.Place(
+                        address: a,
+                        ..,
+                    ) = inst && destination(s, ir.address_name(b, a)) == T1 {
+                        if let ir.SlotBase(slot) = b.addresses[int.widen(a.id)].base {
+                            let off = sp_offset(s.homes.frame, s.homes.slots[int.widen(slot.id)])
+                            ir.push(mut out, WordAddress(base: aarch64.SP, offset: off))
+                            continue
+                        }
+                    }
+                    if let ir.Const(result: v, bits: bits) = inst {
+                        let name = ir.value_name(v)
+                        if folded[name] == uses[name] {
+                            continue
+                        }
+                        if bits == 0 && destination(s, name) == T0 {
+                            store_to(mut out, s, name, aarch64.ZR)
+                            continue
+                        }
+                    }
+                    if let ir.Compare(left: l, right: r, op: test, ty: ty, result: v) = inst {
+                        let a = operand(mut out, s, T0, ir.value_name(l))
+                        let cond = compare_cond(test, direct.signed(ty))
+                        let branch = flags == Some((k, cond))
+                        if let Some((_, n)) = embedded(inst, s.consts) {
+                            // A later constant may overwrite the tested register.
+                            if branch
+                                && k + 1 == end
+                                && n == 0
+                                && (cond == aarch64.Eq || cond == aarch64.Ne) {
+                                zero = Some(a)
+                                continue
+                            }
+                            emit(mut out, cmp_imm(a, n))
+                        } else {
+                            let c = operand(mut out, s, T1, ir.value_name(r))
+                            emit(mut out, reg3(aarch64.Subs, aarch64.ZR, a, c))
+                        }
+                        if !branch && select_product(mut out, b, s, uses, k, end, v, cond) {
+                            resume = k + 2
+                            continue
+                        }
+                        if !branch {
+                            let dst = destination(s, ir.value_name(v))
+                            emit(mut out, cset(dst, cond))
+                            store_to(mut out, s, ir.value_name(v), dst)
+                        }
+                        continue
+                    }
+                    if masked_shift(mut out, b, s, uses, k, end) {
+                        if s.fail_mb[k + 1] != 0 {
+                            p.blocks[s.fail_mb[k + 1]].ops = []
+                        }
+                        resume = k + 2
+                        continue
+                    }
+                    if proved_arithmetic(mut out, inst, s, positive, k) {
+                        if let ir.Binary(op: ir.Rem, ..) = inst {
+                            p.blocks[s.fail_mb[k]].ops = []
+                        }
+                        continue
+                    }
+                    let summed = multiply_add(mut out, b, s, uses, k, end)
+                    if summed != 0 {
+                        resume = k + summed
+                        continue
+                    }
+                    if let Some(t) = rotation(b, s, uses, k, end) {
+                        let (v, n) = (t.out, t.amount)
+                        let lhs = operand(mut out, s, T0, t.x)
+                        if t.width == aarch64.X64 && k + 3 < end && uses[v] == 1 {
+                            let next = b.insts[k + 3]
+                            if let ir.Binary(
+                                op: ir.BitXor,
+                                left: l,
+                                right: r,
+                                result: z,
+                                ..,
+                            ) = next && ir.value_name(l) == v && embedded(next, s.consts) == None {
+                                let rhs = operand(mut out, s, T1, ir.value_name(r))
+                                let dst = destination(s, ir.value_name(z))
+                                emit(mut out, logic_reg(aarch64.Eor, dst, rhs, lhs, n))
+                                store_to(mut out, s, ir.value_name(z), dst)
+                                resume = k + 4
+                                continue
+                            }
+                        }
+                        let dst = destination(s, v)
+                        emit(
+                            mut out,
+                            aarch64.RotateRight(width: t.width, rd: dst, rn: lhs, amount: n),
+                        )
+                        store_to(mut out, s, v, dst)
+                        resume = k + t.len
+                        continue
+                    }
+                    if shifted_logic(mut out, b, s, uses, k, end) {
+                        resume = k + 2
+                        continue
+                    }
+                    if let Some((_, n)) = embedded(inst, s.consts) {
+                        immediate_op(mut out, s, inst, k, n)
+                        continue
+                    }
+                    keep = true
+                }
+                // A constant that every use holds itself is never set.
+                Word(x) => {
+                    keep = folded[x] == 0 || folded[x] != uses[x]
+                }
+                Term => {
+                    if let Some((_, cond)) = flags {
+                        if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term {
+                            let yes = skip_copy(p, edge_target(b, s, y))
+                            let no = skip_copy(p, edge_target(b, s, n))
+                            let (cc, target) = if yes == at + 1 {
+                                (invert(cond), no)
+                            } else {
+                                (cond, yes)
+                            }
+                            ir.push(
+                                mut out,
+                                match zero {
+                                    Some(reg) => zero_branch(reg, cc == aarch64.Ne, target),
+                                    None => if_cond(cc, target),
+                                },
+                            )
+                            if yes != at + 1 && no != at + 1 {
+                                ir.push(mut out, jump(no))
+                            }
+                            break
+                        }
+                    }
+                    keep = true
+                }
+                Goto(toward: aarch64.Jump, to: to) if keep => {
+                    let mut dest = skip_copy(p, to)
+                    if let machine.Edge(edge: e) = p.blocks[to].kind && incoming[to] == 1 {
+                        let mut moves = replace(mut p.blocks[to].ops, [])
+                        let _ = ir.pop(mut moves)
+                        ir.extend_take(mut out, take moves)
+                        dest = p.body[int.widen(b.edges[e].target.id)]
+                    }
+                    if dest != at + 1 {
+                        ir.push(mut out, jump(dest))
+                    }
+                    continue
+                }
+                _ => {}
+            }
+            if keep {
+                ir.push(mut out, op)
+            }
+        }
+        pair_moves(mut out)
+        p.blocks[at].ops = take out
+    }
+    for edge in s.edge_mb {
+        if edge != 0 {
+            pair_moves(mut p.blocks[edge].ops)
+        }
+    }
+}

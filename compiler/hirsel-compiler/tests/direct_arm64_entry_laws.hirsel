@@ -100,3 +100,396 @@ fn a_foreign_tasks_root_launches_with_its_row_on_every_target() -> Result[(), ()
     }
     Ok(())
 }
+
+// What a register or stack word holds on a walk over a routine: nothing known, the caller's
+// register, a return into the routine, an address from the entry sp, or a small constant.
+const RW_CALLER: u64 = 1000
+
+const RW_CODE: u64 = 1000000
+
+const RW_STACK: u64 = 100000000
+
+const RW_CONST: u64 = 200000000
+
+// The stack words below the entry sp the walk follows, after x0..x30 and sp.
+const RW_WORDS: u64 = 64
+
+fn rw_field(w: u32, at: u64, n: u64) -> u64 {
+    int.widen(w) >> at & (1 << n) - 1
+}
+
+// Add signed `field` of `bits` bits, times `scale`, to `to`.
+fn rw_offset(to: u64, field: u64, bits: u64, scale: u64) -> u64 {
+    if field >> (bits - 1) != 0 {
+        to - ((1 << bits) - field) * scale
+    } else {
+        to + field * scale
+    }
+}
+
+fn rw_word(at: u64) -> Option[u64] {
+    if at >= RW_CONST || at + 8 * RW_WORDS < RW_STACK || at >= RW_STACK || at % 8 != 0 {
+        None
+    } else {
+        Some(32 + (RW_STACK - at) / 8 - 1)
+    }
+}
+
+fn rw_put(mut s: List[u64], r: u64, v: u64) {
+    if r != 31 {
+        s[r] = v
+    }
+}
+
+// Run one word that is no branch. Registers it names as results lose what they held.
+fn rw_step(mut s: List[u64], w: u32) {
+    let rd = rw_field(w, 0, 5)
+    let rn = rw_field(w, 5, 5)
+    let vector = rw_field(w, 26, 1) == 1
+    let pair = w & 0x3A000000 == 0x28000000
+    let near = w & 0x3B200000 == 0x38000000
+    let scaled = w & 0x3B000000 == 0x39000000
+    if pair || near || scaled {
+        let size = rw_field(w, 30, 2)
+        let base = s[rn]
+        let known = base >= RW_STACK - 1000000 && base < RW_CONST
+        let mut at = base
+        let mut post = false
+        let mut back = false
+        if known {
+            if pair {
+                let scale = if vector {
+                    4u64 << size
+                } else if size == 2 {
+                    8
+                } else {
+                    4
+                }
+                at = rw_offset(base, rw_field(w, 15, 7), 7, scale)
+            } else if near {
+                at = rw_offset(base, rw_field(w, 12, 9), 9, 1)
+            } else {
+                at = base + (rw_field(w, 10, 12) << size)
+            }
+        }
+        if pair {
+            post = rw_field(w, 23, 2) == 1
+            back = rw_field(w, 23, 1) == 1
+        } else if near {
+            post = rw_field(w, 10, 2) == 1
+            back = rw_field(w, 10, 1) == 1
+        }
+        let load = if pair {
+            rw_field(w, 22, 1) == 1
+        } else {
+            rw_field(w, 22, 2) != 0
+        }
+        let whole = !vector && (pair && size == 2 || !pair && size == 3)
+        let from = if post {
+            base
+        } else {
+            at
+        }
+        let count = if pair {
+            2u64
+        } else {
+            1
+        }
+        for k in 0u64 .. count {
+            let r = if k == 0 {
+                rd
+            } else {
+                rw_field(w, 10, 5)
+            }
+            let word = if known && whole {
+                rw_word(from + 8 * k)
+            } else {
+                None
+            }
+            if load && !vector {
+                rw_put(
+                    mut s,
+                    r,
+                    match word {
+                        Some(i) => s[i],
+                        None => 0,
+                    },
+                )
+            } else if !load {
+                if let Some(i) = word {
+                    s[i] = if r == 31 {
+                        0
+                    } else {
+                        s[r]
+                    }
+                } else if let Some(i) = rw_word(from / 8 * 8) && known {
+                    s[i] = 0
+                }
+            }
+        }
+        if back {
+            s[rn] = if known {
+                at
+            } else {
+                0
+            }
+        }
+        return
+    }
+    // Conversions and element moves from vector registers name a general result.
+    if vector && rw_field(w, 25, 1) == 1 {
+        let converts = w & 0x5F20FC00 == 0x1E200000 && w & 0x00060000 != 0x00020000
+        if converts && w & 0x00070000 != 0x00070000 || w & 0xBFE0FC00 == 0x0E003C00 {
+            rw_put(mut s, rd, 0)
+        }
+        return
+    }
+    if w & 0x3F000000 == 0x08000000 {
+        // Exclusive and ordered accesses, with the status or old value in rs.
+        rw_put(mut s, rw_field(w, 16, 5), 0)
+        rw_put(mut s, rw_field(w, 10, 5), 0)
+        if rw_field(w, 22, 1) == 1 {
+            rw_put(mut s, rd, 0)
+        }
+        return
+    }
+    if w & 0x3B200C00 == 0x38200800 && rw_field(w, 22, 2) == 0 || w >> 20 == 0xD51 {
+        return
+    }
+    if w >> 25 == 0x6A && w >> 20 != 0xD53 {
+        // `svc` answers in x0.
+        s[0] = 0
+        return
+    }
+    if w & 0xFFE0FFE0 == 0xAA0003E0 {
+        let from = rw_field(w, 16, 5)
+        rw_put(
+            mut s,
+            rd,
+            if from == 31 {
+                0
+            } else {
+                s[from]
+            },
+        )
+    } else if w & 0xBF000000 == 0x91000000 {
+        let shift = 12 * rw_field(w, 22, 1)
+        let by = rw_field(w, 10, 12) << shift
+        let from = s[rn]
+        s[rd] = if from >= RW_STACK - 1000000 && from < RW_CONST {
+            if w >> 30 & 1 == 1 {
+                from - by
+            } else {
+                from + by
+            }
+        } else {
+            0
+        }
+    } else if w & 0xFFE00000 == 0xD2800000 {
+        rw_put(mut s, rd, RW_CONST + rw_field(w, 5, 16))
+    } else if w & 0x3F000000 == 0x11000000 || w & 0x7F800000 == 0x12000000 {
+        s[rd] = 0
+    } else {
+        rw_put(mut s, rd, 0)
+    }
+}
+
+// Why a routine can return without its caller's sp, frame pointer or x19..x27. `ends` are the
+// calls that never return.
+fn rw_fault(code: Bytes, len: u64, ends: List[u64]) -> Option[String] {
+    let n = len / 4
+    let mut states: List[List[u64]] = []
+    for _ in 0u64 .. n {
+        list.push(mut states, [])
+    }
+    let mut entry: List[u64] = []
+    list.fill(mut entry, 32 + RW_WORDS, 0)
+    for r in 19u64 .. 31 {
+        entry[r] = RW_CALLER + r
+    }
+    entry[31] = RW_STACK
+    states[0] = entry
+    let mut work: List[u64] = [0]
+    while let Some(i) = list.pop(mut work) {
+        let w: u32 = list.word_le(code, 4 * i)
+        let mut s = clone(states[i])
+        let mut to: List[u64] = []
+        let call = w & 0xFC000000 == 0x94000000
+        let conditional = w & 0xFF000000 == 0x54000000 || w & 0x7E000000 == 0x34000000
+        let tested = w & 0x7E000000 == 0x36000000
+        let mut leaves = false
+        if call || w & 0xFC000000 == 0x14000000 {
+            let target = rw_offset(RW_CODE + i, rw_field(w, 0, 26), 26, 1) - RW_CODE
+            if list.contains(ends, 4 * i) {
+                continue
+            }
+            if target != i {
+                if call {
+                    s[30] = RW_CODE + i + 1
+                }
+                list.push(mut to, target)
+            } else if call {
+                for r in 0u64 .. 19 {
+                    s[r] = 0
+                }
+                s[30] = 0
+                list.push(mut to, i + 1)
+            } else {
+                leaves = true
+            }
+        } else if conditional || tested {
+            let (at, bits) = if tested {
+                (5u64, 14u64)
+            } else {
+                (5, 19)
+            }
+            list.push(mut to, rw_offset(RW_CODE + i, rw_field(w, at, bits), bits, 1) - RW_CODE)
+            list.push(mut to, i + 1)
+        } else if w & 0xFFFFFC1F == 0xD63F0000 {
+            for r in 0u64 .. 19 {
+                s[r] = 0
+            }
+            s[30] = 0
+            list.push(mut to, i + 1)
+        } else if w & 0xFE000000 == 0xD6000000 {
+            leaves = true
+        } else if w & 0xFFE0001F == 0xD4200000 || w >> 16 == 0 {
+            continue
+        } else if w & 0xFFE0001F == 0xD4000001 && (s[8] == RW_CONST + 93 || s[8] == RW_CONST + 94) {
+            continue
+        } else {
+            rw_step(mut s, w)
+            list.push(mut to, i + 1)
+        }
+        if leaves {
+            if s[30] >= RW_CODE && s[30] < RW_CODE + n {
+                list.push(mut to, s[30] - RW_CODE)
+            } else {
+                if s[31] != RW_STACK {
+                    return Some("leaves at \(4 * i) with a moved sp")
+                }
+                for r in 19u64 .. 31 {
+                    if r != 28 && s[r] != RW_CALLER + r {
+                        return Some("leaves at \(4 * i) without the caller's x\(r)")
+                    }
+                }
+            }
+        }
+        for k in to {
+            if k >= n {
+                return Some("runs past its end at \(4 * i)")
+            }
+            let mut merged = clone(s)
+            if !list.is_empty(states[k]) {
+                for j in 0u64 .. list.len(s) {
+                    if states[k][j] != s[j] {
+                        merged[j] = 0
+                    }
+                }
+            }
+            if merged != states[k] {
+                states[k] = merged
+                list.push(mut work, k)
+            }
+        }
+    }
+    None
+}
+
+// Compiled code keeps words in x19..x27 across every call, so each hand-written routine and
+// adapter gives them back on every way out.
+@test
+fn arm_runtime_routines_give_back_every_preserved_register() {
+    let mut routines: List[(String, Bytes, u64, List[u64])] = []
+    for names in [direct.runtime_names(), direct.host_names()] {
+        for name in names {
+            if let Some((code, literal)) = native.arm_pure(name) {
+                list.push(mut routines, ("linux \(name)", code, literal, []))
+            }
+            if let Some((code, literal, calls)) = native.arm_darwin(name) {
+                let mut ends: List[u64] = []
+                for (at, callee) in calls {
+                    if callee == "_exit" || callee == "exit" || callee == "abort" {
+                        list.push(mut ends, at)
+                    }
+                }
+                list.push(mut routines, ("darwin \(name)", code, literal, ends))
+            }
+        }
+    }
+    for i in 0u64 .. list.len(direct.runtime_names()) {
+        if let Some((code, literal)) = native.arm_allocator(i) {
+            list.push(mut routines, ("tasks allocator \(i)", code, literal, []))
+        }
+    }
+    for target in [member.Aarch64Linux, member.Aarch64Darwin] {
+        let darwin = target == member.Aarch64Darwin
+        let mut i = 0u64
+        for (_, code) in native.task_adapters(target) {
+            list.push(mut routines, ("task adapter \(i), darwin \(darwin)", clone(code), 0, []))
+            i += 1
+        }
+    }
+    let mut faults: List[String] = []
+    for (name, code, literal, ends) in routines {
+        if let Some(why) = rw_fault(code, list.len(code) - literal, ends) {
+            list.push(mut faults, "\(name) \(why)")
+        }
+    }
+    if !list.is_empty(faults) {
+        let mut all = string.new()
+        string.join(mut all, faults, "\n")
+        fail(all)
+    }
+}
+
+// The encoder joins operations after the plan is checked, so only a run shows that each word
+// is written before the call and read back before a joined operation needs it.
+@test
+fn arm_loop_values_outlive_calls_that_change_every_volatile_register() {
+    let source =
+        #|graph v1
+        #|values 18
+        #|b0(v0, v1, v2):
+        #|  v3 = const 0
+        #|  v4 = le v2, v3
+        #|  branch v4, b1, b2
+        #|b1:
+        #|  return v1
+        #|b2:
+        #|  v5 = const 0
+        #|  jump b3(v2, v5)
+        #|b3(v6, v7):
+        #|  v8 = call f1 (v6) fail b5
+        #|  v9 = const 3
+        #|  v10 = shl u64 v0, v9 fail b5
+        #|  v11 = bitxor v1, v10
+        #|  v12 = add v7, v11 fail b5
+        #|  v13 = add v12, v8 fail b5
+        #|  v16 = add v13, v0 fail b5
+        #|  v17 = add v16, v1 fail b5
+        #|  v14 = const 1
+        #|  v15 = sub v6, v14 fail b5
+        #|  branch v15, b3(v15, v17), b4
+        #|b4:
+        #|  return v17
+        #|b5:
+        #|  propagate
+        #|
+    let b = rv_finish(load(source))
+    let m = result.unwrap(native.compile_target(b, 0, member.Aarch64Linux))
+    for (status, turns, value) in [(0u64, 3u64, 150u64), (0u64, 0u64, 9u64), (5u64, 3u64, 0u64)] {
+        let mut words: List[u32] = []
+        for r in 2u32 .. 18 {
+            list.push(mut words, 0x92800000 | r)
+        }
+        list.push(mut words, 0xD2800060)
+        list.push(mut words, 0xD2800001 | (int.narrow::[u64, u32](status) << 5))
+        list.push(mut words, 0xD65F03C0)
+        let members: List[member.Member] = [clone(m), arm_code(words, member.Function(1))]
+        assert(relocations_hold(members))
+        let l = clean(take members)
+        let r = returned(execute(l.image, l.starts[0], [5, 9, turns], 100))
+        assert(r[1] == status && (status != 0 || r[0] == value))
+    }
+}
