@@ -333,6 +333,10 @@ def checkedAdd [Width α] (a b : α) : Except Cause α :=
   | some x => .ok x
   | none => .error .overflow
 
+/-- `a / b` in a body whose only effect is failure. -/
+def checkedDiv [Width α] (a b : α) : Except Cause α :=
+  if Width.toNat b = 0 then .error .division else .ok (Width.ofNat (Width.toNat a / Width.toNat b))
+
 def andAlso (a b : Except Cause Bool) : Except Cause Bool := do
   if ← a then b else return false
 

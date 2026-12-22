@@ -1491,9 +1491,9 @@ commits.
   checks the six fencing invariants separately by exhaustively exploring three nodes, four
   epochs and up to three in-flight claims.
 - **T3 (Code extraction gate).** `hirsel lean probe` runs directly on the production kernel
-  reducer (`step` and `keys`). Only a clean probe opens CoreIR-to-Lean forward-simulation
-  extraction; any unmodelled instruction kinds (such as `Alloc`, `Free`, `Grow` or `Release`)
-  are recorded as explicit T3 gaps without blocking T0–T2.
+  reducer (`step` and `keys`). Only a clean probe opens forward-simulation extraction to
+  Lean; anything the model has no meaning for (such as a runtime operation, a finalizer or an
+  indirect call) is recorded as an explicit T3 gap without blocking T0–T2.
 
 ## FLT-9: The edge Place (`certs@1`) and the edge KEK
 

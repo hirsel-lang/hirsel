@@ -1,12 +1,12 @@
 # Lean proofs
 
-`hirsel lean extract MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...`
+`hirsel lean extract MODULE --inputs MANIFEST -o FILE -- FUNCTION...`
 checks a CorpusManifest and emits Lean for the listed functions and their explicitly
 listed, same-file dependencies, with the types they name from any file of the module.
 Constructors resolve only to the extracted file's types. `noalloc` is accepted and
 ignored: it is an allocation property, and the model does not track allocation.
-The extractor joins syntax spans with checked CoreIR.
-Unsupported instructions, finalizers, indirect calls and unmodelled host operations
+The extractor reads the bodies and types the checker produced for that module.
+Unsupported expressions, finalizers, indirect calls and unmodelled host operations
 refuse extraction before it replaces the output.
 
 Use the same arguments with `hirsel lean status` to compare the current extraction with
@@ -26,10 +26,7 @@ The suite uses the Lean and Lake version in `lean-toolchain`, the same as `proof
 `lakefile.toml` turns every warning into an error. `Statements.lean` restates the full type of each
 headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build.
 
-The command line refuses `hirsel lean extract`, `status` and `probe` with exit 70 since the
-Rust compiler and CLI were removed (`0fdd42c59b`): the extractor's planner
-(`compiler/hirsel-guest-eval/lean_extract.hirsel`) remains, and nothing calls it. The suite cannot pass until they are served, so no
-workflow runs it. The `lean` job of `formal-proofs.yml` builds the modules that need no extraction,
+No workflow runs the suite. The `lean` job of `formal-proofs.yml` builds the modules that need no extraction,
 `Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`:
 
 ```sh

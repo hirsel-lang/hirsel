@@ -74,9 +74,9 @@ def add_source(inputs, package, module, file):
     row['sources'].append(dict(file=str(file), modules=[module], signatures=False))
 
 
-def extract(hirsel, inputs, target, output, store, directory, action='extract'):
+def extract(hirsel, inputs, target, output, directory, action='extract'):
     module, _, functions, *_ = TARGETS[target]
-    return run(hirsel, 'lean', action, module, '--inputs', inputs, '--store', store,
+    return run(hirsel, 'lean', action, module, '--inputs', inputs,
                '-o', output, '--', *functions, directory=directory).stdout
 
 
@@ -113,11 +113,11 @@ def verify_extractions(hirsel, inputs, fleet, work, project, lake):
         produced.add(name)
         first = work / f'{target}-a.lean'
         second = work / f'{target}-b.lean'
-        log = extract(hirsel, plain, target, first, work / 'store-a', work)
-        repeated = extract(hirsel, plain, target, second, work / 'store-b', work)
+        log = extract(hirsel, plain, target, first, work)
+        repeated = extract(hirsel, plain, target, second, work)
         first_bytes = first.read_bytes()
         if first_bytes != second.read_bytes() or log != repeated:
-            raise RuntimeError(f'{target} extraction changed across fresh stores')
+            raise RuntimeError(f'{target} extraction changed between runs')
         write_if_changed(project / 'Generated' / name, first_bytes)
         total = next(line for line in log.splitlines() if line.startswith('TOTAL '))
         print(f'{target} {total}', flush=True)
@@ -144,8 +144,7 @@ def verify_extractions(hirsel, inputs, fleet, work, project, lake):
         for name in functions
     ]
     probe_paths = [f'runner@1/triggers/{name}' for name, *_ in refused] + accepted
-    raw = run(hirsel, 'lean', 'probe', '--inputs', probe_path, '--store',
-              work / 'store-a', '--', *probe_paths, directory=work).stdout
+    raw = run(hirsel, 'lean', 'probe', '--inputs', probe_path, '--', *probe_paths, directory=work).stdout
     probed = {}
     current = None
     for line in raw.splitlines(keepends=True):
@@ -172,8 +171,7 @@ def verify_extractions(hirsel, inputs, fleet, work, project, lake):
 
 def verify_fleet_probes(hirsel, work, inputs):
     fleet = manifest(work / 'fleet.json', inputs)
-    result = run(hirsel, 'lean', 'probe', '--inputs', fleet, '--store',
-                 work / 'fleet-store', '--', REGISTER_PROBE, directory=work)
+    result = run(hirsel, 'lean', 'probe', '--inputs', fleet, '--', REGISTER_PROBE, directory=work)
     if result.stdout != f'{REGISTER_PROBE}: 0 refusals\n':
         raise RuntimeError(result.stdout.strip() or f'{REGISTER_PROBE}: missing probe result')
     print(result.stdout.strip(), flush=True)
@@ -182,7 +180,7 @@ def verify_fleet_probes(hirsel, work, inputs):
 def check_fleet_register(hirsel, inputs, work, project, lake):
     register = project / 'Generated/FleetRegister.lean'
     log = run(hirsel, 'lean', 'extract', REGISTER_MODULE, '--inputs',
-              manifest(work / 'fleet.json', inputs), '--store', work / 'fleet-store',
+              manifest(work / 'fleet.json', inputs),
               '-o', register, '--', *REGISTER_FUNCTIONS, directory=work).stdout
     total = next(line for line in log.splitlines() if line.startswith('TOTAL '))
     print(f'FleetRegister {total}', flush=True)
@@ -223,9 +221,9 @@ def check_break(hirsel, inputs, work, project, lake, target, source, theorem_fil
     generated = project / 'Generated' / f'{target}.lean'
     faithful = generated.read_bytes()
     try:
-        extract(hirsel, seeded_path, target, generated, work / 'store-a', work)
+        extract(hirsel, seeded_path, target, generated, work)
         status = extract(hirsel, manifest(work / 'plain.json', inputs), target, generated,
-                         work / 'store-b', work, action='status')
+                         work, action='status')
         if not status.endswith('stale\n'):
             raise RuntimeError(f'{target} did not report advisory stale status')
         red = run(lake, 'build', theorem_file, directory=project, timeout=600, check=False)
