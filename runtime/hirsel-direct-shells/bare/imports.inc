@@ -70,3 +70,4 @@ extern fn hirsel_core_test_clock(ctx: u64, op: u8, dst: u64) -> bool noalloc
 extern fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool) -> u64 noalloc
 
 extern fn hirsel_core_aes_mode() -> u64 noalloc
+extern fn hirsel_core_field_mode() -> u64 noalloc
