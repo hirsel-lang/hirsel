@@ -1,0 +1,312 @@
+const DEPOT_TOKEN: String = "synthetic-depot-bearer-4c1f"
+
+const SOURCE_TOKEN: String = "synthetic-source-bearer-9a27"
+
+const WRONG_TOKEN: String = "synthetic-wrong-bearer-d0e6"
+
+type Depot: send {
+    address: Addr,
+    signer: String,
+    tls: Secret[Bytes],
+    token: Secret[Bytes],
+    source: Secret[Bytes],
+    err: Stderr,
+    net: Net,
+    clock: Clock,
+    config: Dir,
+    state: Dir,
+}
+
+fn run_depot(take depot: Depot) -> Result[(), String] waits {
+    let service = remote.service.configure(
+        depot.config,
+        depot.address,
+        "edge.test",
+        depot.signer,
+        1048576,
+        depot.tls,
+        depot.token,
+    )?
+    server.main.serve(
+        take service,
+        depot.err,
+        depot.net,
+        depot.clock,
+        depot.config,
+        depot.state,
+        Some(secret.share(depot.source)),
+    )
+}
+
+// Returns once the depot accepts connections.
+fn start(tasks: Tasks, take depot: Depot) -> Result[Task[Result[(), String]], String] waits {
+    let n = depot.net
+    let c = depot.clock
+    let address = depot.address
+    let job = task.spawn(tasks, bytes 67108864, take depot, run_depot)
+    let end = std.clock.deadline_after_ms(host.mono_ns(c), 5000)
+    while result.is_err(host.connect(n, address, At(c, end))) {
+        if host.mono_ns(c) >= end {
+            return Error("depot did not start")
+        }
+        host.wait_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 10)) ?=> |_| "no clock"
+    }
+    Ok(take job)
+}
+
+fn sealed(value: String, policy: String) -> Secret[Bytes] {
+    result.unwrap(secret.seal(clone(string.as_bytes(value)), policy))
+}
+
+fn put(d: Dir, name: String, value: Bytes) waits {
+    result.unwrap(std.file.replace(d, name, value))
+}
+
+// One Direct function with no arguments, instructions or results.
+fn build_request(pin: Bytes) -> Bytes {
+    let mut closure = b"HIRDIR\x01"
+    list.fill(mut closure, 20, 0u8)
+    list.put_word_le(mut closure, 1u32)
+    list.fill(mut closure, 20, 0u8)
+    list.put_word_le(mut closure, 1u32)
+    list.fill(mut closure, 16, 0u8)
+    list.put_word_le(mut closure, 4u32)
+    list.fill(mut closure, 36, 0u8)
+    let root = std.sha256.hash(closure)
+    let mut batch = b"HIRBUILD\x01"
+    list.append(mut batch, pin)
+    list.append(mut batch, b"HIRSCLOS\x01\x03")
+    list.append(mut batch, bytebuf.view_inline(root, 0, 32))
+    list.append(mut batch, closure)
+    take batch
+}
+
+fn status(
+    s: remote.client.Session,
+    take token: Secret[Bytes],
+    audience: Option[String],
+) -> Result[u16, String] waits {
+    let peer = remote.client.Endpoint(
+        address: s.peer.address,
+        authority: clone(s.peer.authority),
+        name: clone(s.peer.name),
+        trust: clone(s.peer.trust),
+        token: take token,
+        source_audience: clone(audience),
+    )
+    let path = "/m/p/\(std.sha256.hex(b"absent"))"
+    let reply = remote.client.exchange(
+        s.net,
+        s.clock,
+        peer,
+        "GET",
+        path,
+        [],
+        [],
+        4096,
+        std.clock.deadline_after_ms(host.mono_ns(s.clock), 5000),
+    )?
+    Ok(reply.status)
+}
+
+fn refused[T](outcome: Result[T, String], reason: String, mut said: String) {
+    let Error(why) = outcome else {
+        fail("accepted: \(reason)")
+    }
+    if why != reason {
+        fail("refused with \(why), not \(reason)")
+    }
+    string.push(mut said, why)
+}
+
+@test
+fn depot_and_publisher_use_their_secrets_only_as_granted(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    parent: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let outcome = check(n, c, tasks, d, r)
+    result.unwrap(std.dir.remove_all(parent, name))
+    if let Error(why) = outcome {
+        fail(why)
+    }
+    Ok(())
+}
+
+fn check(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[(), String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let std.https.Identity(
+        chain: take chain,
+        key: take tls,
+        ..,
+    ) = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let mut pem: Bytes = []
+    for der in chain {
+        result.unwrap(std.pem.write(mut pem, Certificate, der, 65536))
+    }
+    let mut public: Bytes = list.with_capacity(32)
+    let signer = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut public))
+    let signer_hex = std.hex.encode(public)
+    let compiler = std.sha256.hash(b"synthetic compiler")
+    let pin = bytebuf.view_inline(compiler, 0, 32)
+    let audience = std.sha256.hex(b"synthetic audience")
+
+    // Reserve a free loopback port for the depot.
+    let (reserved, address) = result.unwrap(host.listen(n, std.net.localhost(0), 1))
+    drop_listener(take reserved)
+
+    put(d, "chain.pem", pem)
+    put(d, "roots.pem", roots)
+    put(d, "depot.addr", string.as_bytes("127.0.0.1:\(address.port)"))
+    put(d, "depot.name", b"edge.test")
+    put(d, "compiler", string.as_bytes(std.hex.encode(pin)))
+    put(d, "role", b"build")
+    put(d, "release.audience", string.as_bytes(audience))
+    put(d, "release.policy", string.as_bytes(std.sha256.hex(b"synthetic policy")))
+    result.unwrap(host.mkdir(d, "state"))
+    let state = result.unwrap(host.open_dir(d, "state"))
+    let config = host.read_only(d)
+
+    let mut said = string.new()
+    let configure = scoped fn(
+        key: Secret[Bytes],
+        token: Secret[Bytes],
+    ) -> Result[remote.service.Service, String] waits {
+        remote.service.configure(config, address, "edge.test", signer_hex, 1048576, key, token)
+    }
+    refused(
+        configure(tls, sealed(DEPOT_TOKEN, "tls_send(edge.test)")),
+        "cannot bind token",
+        mut said,
+    )
+    let depot_mac = sealed(DEPOT_TOKEN, "mac")
+    let (err, take log) = std.sim.io.start_capture_stderr(tasks, bytes 1048576, 65536, None)
+    refused(
+        server.main.serve(
+            configure(tls, depot_mac)?,
+            err,
+            n,
+            c,
+            d,
+            state,
+            Some(sealed(DEPOT_TOKEN, "mac")),
+        ),
+        "distinct source authority required",
+        mut said,
+    )
+    let mut job = start(
+        tasks,
+        Depot(
+            address,
+            signer: clone(signer_hex),
+            tls: secret.share(tls),
+            token: secret.share(depot_mac),
+            source: sealed(SOURCE_TOKEN, "mac"),
+            err,
+            net: n,
+            clock: c,
+            config: d,
+            state,
+        ),
+    )?
+
+    let request = build_request(pin)
+    let payload = packed
+        .assemble_dedicated
+        .compile_partition(clone(list.slice(request, 41, list.len(request))))?
+    let mut data: Bytes = []
+    list.put_word_le(mut data, list.len(request))
+    list.put_word_le(mut data, list.len(payload))
+    list.append(mut data, request)
+    list.append(mut data, payload)
+
+    let bearer = sealed(DEPOT_TOKEN, "tls_send(edge.test)")
+    let source = sealed(SOURCE_TOKEN, "tls_send(edge.test)")
+    let mut other: Bytes = list.with_capacity(65)
+    let p256 = result.unwrap(secret.sign_key(P256, r, "sign(p256)", mut other))
+    refused(
+        publish(config, n, c, r, sealed(WRONG_TOKEN, "tls_send(edge.test)"), signer, data),
+        "catalog GET HTTP 401",
+        mut said,
+    )
+    refused(
+        publish(config, n, c, r, sealed(DEPOT_TOKEN, "tls_send(other.test)"), signer, data),
+        "cannot open authenticated HTTPS request",
+        mut said,
+    )
+    refused(
+        publish(config, n, c, r, depot_mac, signer, data),
+        "cannot open authenticated HTTPS request",
+        mut said,
+    )
+    refused(publish(config, n, c, r, bearer, p256, data), "invalid signing key", mut said)
+    let session = remote.fleet.session(config, n, c, bearer, "depot")?
+    let (scope, name) = remote.fleet.batch(request, std.hex.encode(pin))?
+    assert(remote.client.lookup(session, public, scope, name)? == None)
+    publish(config, n, c, r, bearer, signer, data)?
+    assert(remote.client.lookup(session, public, scope, name)? == Some(clone(payload)))
+
+    put(d, "role", b"r1build")
+    refused(release_sessions(config, n, c, bearer, p256, source), "invalid signing key", mut said)
+    let (_, private, _) = release_sessions(config, n, c, bearer, signer, source)?
+    assert(private.peer.source_audience == Some(clone(audience)))
+    assert(status(session, secret.share(private.peer.token), Some(clone(audience)))? == 404)
+    assert(status(session, secret.share(bearer), None)? == 404)
+    assert(status(session, secret.share(source), None)? == 401)
+    assert(status(session, secret.share(source), Some(std.sha256.hex(b"other")))? == 401)
+    assert(status(session, secret.share(bearer), Some(clone(audience)))? == 401)
+
+    task.cancel(mut job)
+    let _ = task.join(take job)
+    let mut keyless = start(
+        tasks,
+        Depot(
+            address,
+            signer: clone(signer_hex),
+            tls: secret.share(signer),
+            token: secret.share(depot_mac),
+            source: sealed(SOURCE_TOKEN, "mac"),
+            err,
+            net: n,
+            clock: c,
+            config: d,
+            state,
+        ),
+    )?
+    refused(
+        status(session, secret.share(bearer), None),
+        "cannot open authenticated HTTPS request",
+        mut said,
+    )
+    task.cancel(mut keyless)
+    let _ = task.join(take keyless)
+    let written = result.unwrap(task.join(take log))
+    assert(!list.is_empty(written))
+    string.push(mut said, result.unwrap(string.from_utf8(take written)))
+    let mut stored: List[std.dir.Entry] = []
+    std.dir.list(state, mut stored, None) ?=> |_| "state inventory"
+    for entry in stored {
+        let mut raw: Bytes = []
+        std.file.read_bounded(state, mut raw, entry.name, 1048576) ?=> |_| "state read"
+        string.push(mut said, std.hex.encode(raw))
+    }
+    for token in [DEPOT_TOKEN, SOURCE_TOKEN, WRONG_TOKEN] {
+        assert(!string.contains(said, token))
+        assert(!string.contains(said, std.hex.encode(string.as_bytes(token))))
+    }
+    Ok(())
+}
+
+fn drop_listener(take _listener: Listener) {}
