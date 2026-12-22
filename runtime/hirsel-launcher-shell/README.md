@@ -79,8 +79,8 @@ and stderr. Both slots check the installed executable and the matching
 
 ## Linux resolver
 
-When a sealed Direct image grants a Net parameter a Resolve rule, the
-launcher reads its ceiling from the image's static grant pool. It gives the
+When a sealed Direct image grants a Net parameter a Resolve rule or names a
+DNS endpoint in an `sts:` credential source, the launcher reads its ceiling from the image's static grant pool. It gives the
 child one private Unix stream at fd 4 and a fresh 16-byte instance encoded
 as `HIRSEL_RESOLVER_INSTANCE`. A launcher thread checks the instance and
 name against the sealed rules before calling the system resolver. It sends
@@ -88,9 +88,14 @@ distinct addresses in resolver order up to the requested capacity, then
 closes the per-request reply socket. Closing the channel releases the
 thread and its image mapping.
 
+A credential lookup carries only the SHA-256 digest of its source. The
+launcher compares it with the source in the image and takes the endpoint
+name from there. The client cannot choose another host.
+
 The smoke test checks raw startup refusal and a launcher-backed lookup.
 A separate wire client uses the same compiled grant table to check wrong
-instances and names outside the grant before a successful lookup.
+instances and names outside the grant before a successful lookup. It repeats
+this for an image whose only grant is a credential.
 
 ## Pinned Place client on Linux
 

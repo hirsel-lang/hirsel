@@ -4,6 +4,14 @@ const resolver_env: Inline[
     4,
 ] = [0x525f4c4553524948, 0x5f5245564c4f5345, 0x45434e4154534e49, 0x3d]
 
+// hirsel.resolver.cred
+const cred_tag: Inline[u64, 3] = [0x722e6c6573726968, 0x2e7265766c6f7365, 0x64657263]
+
+const cred_iv: Inline[
+    u64,
+    4,
+] = [0xbb67ae856a09e667, 0xa54ff53a3c6ef372, 0x9b05688c510e527f, 0x5be0cd191f83d9ab]
+
 const resolver_hex: Inline[u64, 2] = [0x3736353433323130, 0x6665646362613938]
 
 @private_kernel
@@ -13,7 +21,11 @@ fn resolver_permits(cfg: u64, name: u64, n: u64) -> bool noalloc {
     let rows = cfg + (rt.load64(cfg + 72) - 0x100000)
     let mut i = 0
     let mut allowed = false
-    while k != 0 && rt.load8(key) == 2 && !allowed && i < rt.load64(cfg + 80) {
+    while (rt.load64(cfg + 40) & 2) != 0
+        && k != 0
+        && rt.load8(key) == 2
+        && !allowed
+        && i < rt.load64(cfg + 80) {
         let row = rows + i * 88
         if rt.load8(row) == 3 {
             allowed = resolve_patterns(
@@ -114,12 +126,80 @@ fn resolver_addresses(fd: u64, head: u64, room: u64) noalloc {
     }
 }
 
+// The digest covers `u64le(20) "hirsel.resolver.cred" u64le(len) source`.
+@private_kernel
+fn cred_digest(source: u64, n: u64, out: u64) -> bool noalloc {
+    let size = (n + 108) & 0xffffffffffffffc0
+    let text = map_args(size)
+    let ok = !failed(text)
+    if ok {
+        let h = rt.stack_alloc(32, 8)
+        rt.store64(text, 20)
+        rt.copy(text + 8, rt.global(cred_tag), 20)
+        rt.store64(text + 28, n)
+        rt.copy(text + 36, source, n)
+        rt.store8(text + 36 + n, 128)
+        rt.copy(h, rt.global(cred_iv), 32)
+        let mut i = 0
+        while i < 8 {
+            rt.store8(text + size - 1 - i, ((n + 36) << 3) >> (i * 8))
+            i = i + 1
+        }
+        c_void.hirsel_core_sha256_blocks(h, text, size >> 6)
+        i = 0
+        while i < 32 {
+            rt.store8(out + i, rt.load8(h + (i ^ 3)))
+            i = i + 1
+        }
+        unmap_args(text, size)
+    }
+    ok
+}
+
+// The frame names no host. Its digest selects this image's own source.
+@private_kernel
+fn cred_permits(cfg: u64, digest: u64, name: u64) -> bool noalloc {
+    let found = rt.stack_alloc(32, 8)
+    let mut ok = rt.load64(cfg + 208) == 1 && resolver_takes(cfg, 14)
+    if ok {
+        let row = cfg + (rt.load64(cfg + 200) - 0x100000)
+        let source = cfg + (rt.load64(row + 16) - 0x100000)
+        let n = rt.load64(row + 24)
+        ok = sts_name(source, n, name) && cred_digest(source, n, found) && same(found, digest, 32)
+    }
+    ok
+}
+
+@private_kernel
+fn resolver_lookup(fd: u64, name: u64, room: u64) noalloc {
+    let hints = rt.stack_alloc(48, 8)
+    let all = rt.stack_alloc(8, 8)
+    rt.zero(hints, 48)
+    rt.store32(hints + 8, 1)
+    let code = c.getaddrinfo(name, 0, hints, all)
+    if code == 0i32 {
+        resolver_addresses(fd, rt.load64(all), room)
+        c_void.freeaddrinfo(rt.load64(all))
+    } else if code == -2i32 || code == -5i32 {
+        resolver_addresses(fd, 0, 0)
+    } else {
+        resolver_error(fd, 1, rt.u64(rt.u32(code)))
+    }
+}
+
 @private_kernel
 fn resolver_query(state: u64, tag: u64, fd: u64, p: u64, len: u64) noalloc {
     if len < 16 {
         resolver_error(fd, 3, 71)
-    } else if !same(p, state + 32, 16) || tag == 2 {
+    } else if !same(p, state + 32, 16) {
         resolver_error(fd, 2, 0)
+    } else if tag == 2 && len == 48 {
+        let name = rt.stack_alloc(256, 8)
+        if cred_permits(rt.load64(state + 16), p + 16, name) {
+            resolver_lookup(fd, name, 64)
+        } else {
+            resolver_error(fd, 2, 0)
+        }
     } else if tag != 1 || len < 25 || rt.load8(p + 24) != len - 25 {
         resolver_error(fd, 3, 71)
     } else if !resolver_permits(rt.load64(state + 16), p + 25, len - 25) {
@@ -127,20 +207,8 @@ fn resolver_query(state: u64, tag: u64, fd: u64, p: u64, len: u64) noalloc {
     } else if rt.load64(state + 48) != 0 {
         place_answers(fd, rt.load64(state + 16), rt.load64(p + 16))
     } else {
-        let hints = rt.stack_alloc(48, 8)
-        let all = rt.stack_alloc(8, 8)
         rt.store8(p + len, 0)
-        rt.zero(hints, 48)
-        rt.store32(hints + 8, 1)
-        let code = c.getaddrinfo(p + 25, 0, hints, all)
-        if code == 0i32 {
-            resolver_addresses(fd, rt.load64(all), rt.load64(p + 16))
-            c_void.freeaddrinfo(rt.load64(all))
-        } else if code == -2i32 || code == -5i32 {
-            resolver_addresses(fd, 0, 0)
-        } else {
-            resolver_error(fd, 1, rt.u64(rt.u32(code)))
-        }
+        resolver_lookup(fd, p + 25, rt.load64(p + 16))
     }
 }
 
