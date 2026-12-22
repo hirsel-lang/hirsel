@@ -211,7 +211,22 @@ fn is_unsupported[T](take outcome: Result[T, NetError]) -> bool {
     }
 }
 
+fn is_timed_out[T](take outcome: Result[T, NetError]) -> bool {
+    match outcome {
+        Error(TimedOut) => true,
+        _ => false,
+    }
+}
+
 fn serve_p3_linux(take input: (Tasks, Net, Clock, Served[NetOp])) waits {
+    serve_linux(take input, false)
+}
+
+fn serve_hardware_stamps(take input: (Tasks, Net, Clock, Served[NetOp])) waits {
+    serve_linux(take input, true)
+}
+
+fn serve_linux(take input: (Tasks, Net, Clock, Served[NetOp]), hw_timestamps: bool) waits {
     let (tasks, network, clock, take port) = take input
     let mut link = std
         .sim
@@ -223,7 +238,7 @@ fn serve_p3_linux(take input: (Tasks, Net, Clock, Served[NetOp])) waits {
             tcp_kernel_bytes: 32768u64,
             udp_kernel_bytes: 65536u64,
             busy_poll_us: 100u32,
-            hw_timestamps: false,
+            hw_timestamps: hw_timestamps,
             os_profile: std.sim.net.LinuxProfile,
         ),
     )
@@ -584,6 +599,40 @@ fn linux_profile_enforces_allowances_and_reads_back_options(tasks: Tasks) waits 
     result.unwrap(task.join(take driver))
 }
 
+fn sent_count(mut s: SharedReceive, notes: Receiver[u64]) -> (u64, u64) waits {
+    loop {
+        match host.shared_writable(mut s) {
+            Error(TimedOut) => {
+                let _ = result.unwrap(channel.receive(notes))
+            },
+            settled => return result.unwrap(settled),
+        }
+    }
+}
+
+// Takes from member 1 until `n` bytes are in `buf`, and returns the last piece's stamp.
+fn taken_stamp(
+    mut s: SharedReceive,
+    notes: Receiver[u64],
+    mut buf: Bytes,
+    n: u64,
+) -> Option[RxStamp] waits {
+    let mut last: Option[RxStamp] = None
+    while list.len(buf) < n {
+        match host.shared_take_stamped(mut s, mut buf) {
+            Error(TimedOut) => {
+                let _ = result.unwrap(channel.receive(notes))
+            },
+            piece => {
+                let (key, count, stamp) = result.unwrap(piece)
+                assert(key == 1u64 && count > 0u64)
+                last = stamp
+            },
+        }
+    }
+    last
+}
+
 // The link delays each direction by 2 ms, so a segment sent at 0 is stamped at
 // 2 ms and the round trip is 4,000 us.
 @test
@@ -599,7 +648,7 @@ fn stamped_sockets_report_link_delay_and_rejoin(tasks: Tasks) waits {
         .stamps = Some(Stamps(
         clock: c,
         domain: Software,
-        mask: TimestampMask(rx: true, tx_sched: false, tx_sw: true, tx_hw: false, tx_ack: false),
+        mask: TimestampMask(rx: true, tx_sched: true, tx_sw: true, tx_hw: false, tx_ack: false),
     ))
     let (take l2_h, addr2) = result.unwrap(host.listen_with(n, std.net.localhost(0), 4, st_opts))
     let mut l2 = take l2_h
@@ -640,6 +689,26 @@ fn stamped_sockets_report_link_delay_and_rejoin(tasks: Tasks) waits {
     result.unwrap(host.shared_add_writer(mut sr, take tx, 2u64))
     let sinfo = result.unwrap(host.shared_info(sr, 1u64))
     assert(sinfo.state == Established && sinfo.rtt_us == 4000u32)
+    // The send is in flight until the server answers. It then owes one wake and its
+    // stamps at the send time, and the bytes land 2 ms later stamped with that time.
+    let at = host.mono_ns(c)
+    assert(is_timed_out(host.shared_send_stamped(mut sr, 2u64, b"z", b"")))
+    assert(sent_count(mut sr, note_rx) == (2u64, 1u64))
+    let last: u32 = int.truncate(sent)
+    let stages: List[TxStage] = [Sched, Software]
+    for stage in stages {
+        assert(
+            result.unwrap(host.shared_tx_stamp(mut sr))
+                == TxStamp(key: 2, seq: last, stage: stage, domain: Software, ns: at),
+        )
+    }
+    assert(is_timed_out(host.shared_tx_stamp(mut sr)))
+    assert(host.shared_tx_stamps_dropped(sr) == 0u64)
+    let mut taken: Bytes = list.with_capacity(8)
+    assert(
+        taken_stamp(mut sr, note_rx, mut taken, sent - got + 1)
+            == Some(RxStamp(domain: Software, quality: Coalesced, ns: at + 2_000_000u64)),
+    )
     // Detach both plain TCP halves from served SharedReceive, rejoin, and exchange a byte.
     let mut residual: Bytes = list.new()
     let rx_det = result.unwrap(host.shared_detach_reader(mut sr, 1u64, mut residual))
@@ -661,6 +730,66 @@ fn stamped_sockets_report_link_delay_and_rejoin(tasks: Tasks) waits {
     let _ = take s2_rx2
     let _ = take s2_w2
     let _ = take l2
+    result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+}
+
+// The NIC clock is 10^15 ns ahead of a wall clock that starts at 0. Scheduling
+// has no NIC time, and a provider that ends a send at once has no ack to report.
+@test
+fn hardware_stamps_use_the_nic_clock(tasks: Tasks) waits {
+    let (world, c) = std.sim.world.new(1, 0, 0)
+    let (n, port) = provide.net(bytes 16384)
+    let driver = task.spawn(tasks, bytes 65536, take world, drive_clock)
+    let server = task.spawn(tasks, bytes 524288, (tasks, n, c, take port), serve_hardware_stamps)
+    let mut opts = net.tcp_defaults()
+    opts
+        .stamps = Some(Stamps(
+        clock: c,
+        domain: Hardware,
+        mask: TimestampMask(rx: true, tx_sched: false, tx_sw: false, tx_hw: false, tx_ack: true),
+    ))
+    assert(is_unsupported(host.listen_with(n, std.net.localhost(0), 4, opts)))
+    opts
+        .stamps = Some(Stamps(
+        clock: c,
+        domain: Hardware,
+        mask: TimestampMask(rx: true, tx_sched: true, tx_sw: true, tx_hw: true, tx_ack: false),
+    ))
+    let (take listening, addr) = result.unwrap(host.listen_with(n, std.net.localhost(0), 4, opts))
+    let mut listener = take listening
+    let client = result.unwrap(host.connect_with(n, addr, opts, Never))
+    let (take accepted, _) = result.unwrap(host.accept(mut listener, Never))
+    let (take client_r, take client_w) = net.split(take client)
+    let (take server_r, take server_w) = net.split(take accepted)
+    let (note_tx, note_rx): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let mut set = result.unwrap(host.shared_receive(note_tx, 9u64))
+    result.unwrap(host.shared_add(mut set, take server_r, 1u64))
+    result.unwrap(host.shared_add_writer(mut set, take client_w, 2u64))
+    let at = host.mono_ns(c)
+    assert(is_timed_out(host.shared_send_stamped(mut set, 2u64, b"z", b"")))
+    assert(sent_count(mut set, note_rx) == (2u64, 1u64))
+    let nic: u64 = 1_000_000_000_000_000
+    let sent: List[
+        (TxStage, TimestampDomain, u64),
+    ] = [(Sched, Software, at), (Hardware, Hardware, nic + at)]
+    for (stage, domain, ns) in sent {
+        assert(
+            result.unwrap(host.shared_tx_stamp(mut set))
+                == TxStamp(key: 2, seq: 0, stage: stage, domain: domain, ns: ns),
+        )
+    }
+    assert(is_timed_out(host.shared_tx_stamp(mut set)))
+    let mut got: Bytes = list.with_capacity(8)
+    assert(
+        taken_stamp(mut set, note_rx, mut got, 1)
+            == Some(RxStamp(domain: Hardware, quality: Coalesced, ns: nic + at + 2_000_000)),
+    )
+    assert(got == b"z")
+    let _ = take set
+    let _ = take client_r
+    let _ = take server_w
+    let _ = take listener
     result.unwrap(task.join(take server))
     result.unwrap(task.join(take driver))
 }

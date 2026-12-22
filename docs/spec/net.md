@@ -2202,6 +2202,15 @@ task waiting on them, on storage it owns, and each call's reply is its one compl
   return `Error(TimedOut)`. Once the previous `Send` has settled, any send before its wake
   is collected returns `Error(TimedOut)` (or its failure) and issues nothing.
   `shared_commit` returns `Error(Other(EINVAL))`.
+- `shared_send_stamped` settles the same way through a `SendStamped` call, so its first
+  answer is `Error(TimedOut)` and its count comes from `shared_writable`. The reply
+  `SentStamped(count, seq, ns, hardware_ns)` queues that send's `TxStamp`s by the time its
+  wake is owed: `Sched` at `ns` if asked for, then one transmit completion, `Hardware` at
+  `hardware_ns` if asked for and not 0, or else `Software` at `ns` if asked for. The call
+  ends when the bytes leave, so it carries no `Ack` time, and `std.sim.net` refuses to open
+  a socket asking for `tx_ack` with `Other(net.OPTION_UNSUPPORTED)`.
+- A read half opened with `rx` stamps issues `RecvStamped` in place of `Recv`, and each
+  piece of its staged bytes carries that reply's `RxStamp`.
 - Removing a member or a half ends its pending call and frees that call's storage. A
   reply the server gives afterwards is `Withdrawn`, and it is no piece or wake of a
   member later added under the same name.
