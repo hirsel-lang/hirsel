@@ -17,6 +17,8 @@ pub type EdgeH3Limits: shareable + send {
 
 const H3_DRIVE_BATCH: u64 = 64u64
 
+const H3_COMMAND_ROUND: u64 = 16u64
+
 const H3_DRIVE_SLOT: u64 = 1280u64
 
 const H3_STREAM_OUT_MAX: u64 = 65536u64
@@ -164,7 +166,8 @@ fn h3_transport_config(limits: EdgeH3Limits) -> quic.TransportConfig {
 
 type H3FrontInbox: send =
     H3UdpReceived(Bytes, List[UdpPacket], u64)
-    | H3UdpSent(Result[u64, NetError], List[Addr], u64)
+    // The flight's buffers come back for the next one.
+    | H3UdpSent(Result[u64, NetError], List[Addr], u64, H3SendRoom)
     | H3UdpFailed(NetError)
     | H3ReadOrder(u32, u64, ClientReadOrder)
     | H3WriteOrder(u32, u64, ClientWriteOrder)
@@ -172,6 +175,11 @@ type H3FrontInbox: send =
     | H3WorkDone(u32, u64)
     | H3PlaceFound(u64, u32, u64, u64, PlaceAnswer)
     | H3Stop(u64)
+
+type H3SendRoom: send {
+    data: Bytes,
+    pkts: List[UdpTx],
+}
 
 type H3UdpCmd: send =
     H3UdpSend(Bytes, List[UdpTx], u64)
@@ -300,7 +308,10 @@ fn h3_udp_io_turn(
                 other => other,
             }
             let sent_at = host.mono_ns(io.clock)
-            let _ = channel.send(io.inbox, H3UdpSent(res, take refused, sent_at))
+            let _ = channel.send(
+                io.inbox,
+                H3UdpSent(res, take refused, sent_at, H3SendRoom(data: take data, pkts: take pkts)),
+            )
             true
         },
         Ok(H3UdpReuse(take buf, take pkts)) => {
@@ -484,6 +495,8 @@ type H3FrontMachine {
     interrupt_hand: ClockHand,
     interrupt_tick: u64,
     udp_send_flight: bool,
+    send_room: Option[H3SendRoom],
+    outputs: List[quic.Output],
     clock: Clock,
     tasks: Tasks,
     stopping: bool,
@@ -1671,8 +1684,9 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
             let _ = h3_send_udp_cmd(mut m, H3UdpReuse(take buf, take pkts))
             true
         },
-        H3UdpSent(res, take refused, sent_at) => {
+        H3UdpSent(res, take refused, sent_at, take room) => {
             m.udp_send_flight = false
+            m.send_room = Some(take room)
             h3_commit_flight(mut m, res, refused, sent_at)
             true
         },
@@ -1831,6 +1845,26 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
     }
 }
 
+// One timer pass and one poll serve a bounded round of queued commands.
+fn h3_on_commands(
+    mut m: H3FrontMachine,
+    take first: H3FrontInbox,
+    inbox: Receiver[H3FrontInbox],
+) -> bool waits {
+    if !h3_on_command(mut m, take first) {
+        return false
+    }
+    for _ in 1u64 .. H3_COMMAND_ROUND {
+        let Ok(take next) = channel.try_receive(inbox) else {
+            return true
+        }
+        if !h3_on_command(mut m, take next) {
+            return false
+        }
+    }
+    true
+}
+
 fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
     h3_drain_relay_gone(mut m)
     let now = host.mono_ns(m.clock)
@@ -1943,13 +1977,21 @@ fn h3_poll_and_send(mut m: H3FrontMachine) -> bool {
         return true
     }
     let now = host.mono_ns(m.clock)
-    let send_room = H3_DRIVE_BATCH * int.widen(m.limits.max_mtu)
-    let mut out: Bytes = list.with_capacity(send_room)
-    let mut tx: List[quic.Output] = list.with_capacity(H3_DRIVE_BATCH + 1u64)
-    m.next_quic_deadline = quic.poll(mut m.ep, mut out, mut tx, now)
-    let mut pkts: List[UdpTx] = list.with_capacity(H3_DRIVE_BATCH)
+    let H3SendRoom(data: take room, pkts: take packets) = match replace(mut m.send_room, None) {
+        Some(take held) => take held,
+        None => H3SendRoom(
+            data: list.with_capacity(H3_DRIVE_BATCH * int.widen(m.limits.max_mtu)),
+            pkts: list.with_capacity(H3_DRIVE_BATCH),
+        ),
+    }
+    let mut out = take room
+    let mut pkts = take packets
+    list.clear(mut out)
+    list.clear(mut pkts)
+    list.clear(mut m.outputs)
+    m.next_quic_deadline = quic.poll(mut m.ep, mut out, mut m.outputs, now)
     let mut send_at = now
-    for o in tx {
+    for o in m.outputs {
         if let Transmit(to: to, at: at, len: len, ecn: ecn, send_at: when) = o {
             list.push(mut pkts, UdpTx(to, at, len, ecn, dscp: 0u8))
             if send_at == now && when > now {
@@ -1958,6 +2000,7 @@ fn h3_poll_and_send(mut m: H3FrontMachine) -> bool {
         }
     }
     if list.len(pkts) == 0u64 {
+        m.send_room = Some(H3SendRoom(data: take out, pkts: take pkts))
         quic.committed(mut m.ep, now, 0u64)
         return true
     }
@@ -2106,6 +2149,8 @@ pub fn serve_edge_h3(
         interrupt_hand: take interrupt_hand,
         interrupt_tick: 0u64,
         udp_send_flight: false,
+        send_room: None,
+        outputs: list.with_capacity(H3_DRIVE_BATCH + 1u64),
         clock,
         tasks,
         stopping: false,
@@ -2136,7 +2181,7 @@ pub fn serve_edge_h3(
             At(clock, wake)
         }
         match channel.receive_until(inbox_rx, until) {
-            Ok(take cmd) => if !h3_on_command(mut m, take cmd) {
+            Ok(take cmd) => if !h3_on_commands(mut m, take cmd, inbox_rx) {
                 break
             },
             Error(Empty) => {},
@@ -2157,7 +2202,7 @@ pub fn serve_edge_h3(
     let _ = h3_poll_and_send(mut m)
     while m.udp_send_flight {
         match channel.receive_until(inbox_rx, At(clock, grace_deadline)) {
-            Ok(H3UdpSent(res, take refused, sent_at)) => {
+            Ok(H3UdpSent(res, take refused, sent_at, _)) => {
                 m.udp_send_flight = false
                 h3_commit_flight(mut m, res, refused, sent_at)
             },
