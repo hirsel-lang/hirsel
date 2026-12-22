@@ -1270,6 +1270,15 @@
     ldp x29, x30, [sp], #16
     finish
 
+.section .text.stdin_terminal,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov w0, #0
+    bl isatty
+    cmp w0, #0
+    cset x0, ne
+    ldp x29, x30, [sp], #16
+    finish
+
 .macro pipe_error frame
     mov x9, #1
     str x9, [x19]
