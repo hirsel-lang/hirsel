@@ -1,0 +1,191 @@
+// Code that handles keys, by the start of a function's name. Every entry must match code in
+// both architectures, so that a rename cannot take a cipher out of the audit.
+fn secret_code() -> List[String] {
+    [
+        "rsa_",
+        "p256_",
+        "p384_",
+        "ed_",
+        "fe_",
+        "x25519",
+        "scalar_",
+        "group_",
+        "agree_",
+        "kem_",
+        "mlkem",
+        "dsa_",
+        "mldsa",
+        "keccak",
+        "sha3",
+        "shake",
+        "sha256",
+        "sha512",
+        "hmac",
+        "hkdf",
+        "aes_",
+        "ghash",
+        "gcm_",
+        "wide_",
+        "auth_",
+        "authenticated_cipher",
+        "chacha",
+        "poly_",
+        "srtp_",
+        "sframe_",
+        "argon_",
+        "secret_",
+        "signature",
+        "envelope",
+    ]
+}
+
+// Instructions whose time depends on their operands on some CPU that runs this code.
+// Branches and addresses that depend on a secret are for Valgrind to find.
+fn variable_time(op: String) -> bool {
+    string.contains(op, "div")
+        || string.contains(op, "sqrt")
+        || string.contains(op, "gather")
+        || list.contains(
+            [
+                "pdep",
+                "pext",
+                "bsf",
+                "bsr",
+                "loop",
+                "loope",
+                "loopne",
+                "repz",
+                "repnz",
+                "scasb",
+                "cmpsb",
+                "cmpsw",
+                "cmpsl",
+                "cmpsq",
+            ],
+            op,
+        )
+}
+
+fn word(text: String) -> String {
+    let mut end = 0u64
+    let raw = string.as_bytes(text)
+    while end < list.len(raw) && raw[end] != 32 && raw[end] != 9 {
+        end += 1
+    }
+    string.lossy_utf8(list.slice(raw, 0, end))
+}
+
+// The faults in one objdump -dr listing. Adds the entries of secret_code it saw to `seen`.
+fn audit_listing(listing: String, mut seen: List[String]) -> List[String] {
+    let mut faults: List[String] = []
+    let families = secret_code()
+    let mut name = ""
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(listing, at, "\n") {
+        at = next
+        if string.ends_with(line, ">:") {
+            let (_, tail) = option.unwrap(string.split_once(line, "<"))
+            let symbol = option.unwrap(string.strip_suffix(tail, ">:"))
+            let short = match string.strip_prefix(symbol, "hirsel_core_") {
+                Some(rest) => clone(rest),
+                None => clone(symbol),
+            }
+            name = ""
+            for prefix in families {
+                if string.starts_with(short, prefix) {
+                    name = clone(symbol)
+                    if !list.contains(seen, prefix) {
+                        list.push(mut seen, clone(prefix))
+                    }
+                }
+            }
+        } else if name != "" {
+            if let Some((_, target)) = string.split_once(line, ": R_") {
+                let (_, callee) = option.unwrap(string.split_once(target, "\t"))
+                let base = match string.split_once(callee, "-") {
+                    Some((base, _)) => clone(base),
+                    None => clone(callee),
+                }
+                if list.contains(["memcmp", "bcmp", "strcmp", "strncmp"], base)
+                    || (
+                        string.starts_with(base, "__")
+                            && (string.contains(base, "div") || string.contains(base, "mod"))
+                    ) {
+                    list.push(mut faults, "\(name) calls \(base)")
+                }
+            }
+            if let Some((_, code)) = string.split_once(line, ":\t") {
+                let op = word(code)
+                if variable_time(op) {
+                    list.push(mut faults, "\(name) runs \(op)")
+                }
+            }
+        }
+    }
+    faults
+}
+
+fn audit_code(h: Host, dir: String) -> Result[(), String] waits {
+    let kind = text(h, dir, ["readelf", "-h", "capabilities.o"])?
+    let objdump = if string.contains(kind, "AArch64") {
+        "aarch64-linux-gnu-objdump"
+    } else {
+        "objdump"
+    }
+    let mut seen: List[String] = []
+    let mut faults: List[String] = []
+    for unit in ["capabilities", "platform"] {
+        let listing = capture(
+            h,
+            dir,
+            [clone(objdump), "-drw", "--no-show-raw-insn", "\(unit).o"],
+            b"",
+        )?
+        extend(mut faults, audit_listing(string.lossy_utf8(listing), mut seen))
+    }
+    for prefix in secret_code() {
+        if !list.contains(seen, prefix) {
+            list.push(mut faults, "no code named \(prefix)")
+        }
+    }
+    let why = joined(faults, "\n")
+    verify(list.is_empty(faults), "\(dir) is not constant time:\n\(why)")?
+    report(h, "No variable-time instructions in the secret code of \(dir)")
+}
+
+// Runs the secret-taint program natively, where it searches dead frames and freed blocks,
+// and under Valgrind, where a secret must not reach a branch or an address. Then audits
+// the machine code of each directory of Direct objects, the first of which is x86-64.
+fn constant_time(h: Host, work: String, dirs: List[String]) -> Result[(), String] waits {
+    let tests = absolute(h, "\(DIRECT)/tests")?
+    let server = absolute(h, "runtime/testdata/tls/server")?
+    let mut wraps = "-Wl"
+    for name in ["host_getrandom", "aes_mode", "field_mode", "alloc", "alloc_admitted", "free"] {
+        wraps = "\(wraps),--wrap=hirsel_core_\(name)"
+    }
+    let mut cmd: List[
+        String,
+    ] = ["cc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", "\(tests)/secrets.c"]
+    for unit in ["capabilities", "kernel", "core", "platform"] {
+        list.push(mut cmd, "\(dirs[0])/\(unit).o")
+    }
+    extend(mut cmd, [wraps, "-pthread", "-Wl,-z,noexecstack", "-o", "secrets"])
+    run(h, work, cmd)?
+    run(h, work, ["ln", "-s", server, "server"])?
+    run(h, work, ["./secrets"])?
+    run(
+        h,
+        work,
+        [
+            "valgrind",
+            "--quiet",
+            "--error-exitcode=1",
+            "--error-limit=no", "--suppressions=\(tests)/secrets.supp",
+            "./secrets",
+        ],
+    )?
+    for dir in dirs {
+        audit_code(h, dir)?
+    }
+    Ok(())
+}
