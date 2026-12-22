@@ -8,7 +8,7 @@ fn row(better: String, limit: String) -> Result[workload.Row, String] {
 }
 
 fn sample(stdout: String) -> judge.Sample {
-    judge.Sample(wall_ns: 1000.0, peak_rss_kib: None, stdout: clone(stdout))
+    judge.Sample(around: [(Wall, 1000.0)], stdout: clone(stdout))
 }
 
 @test
@@ -152,6 +152,126 @@ fn small_losses_add_up_to_a_regression_and_one_lucky_run_does_not() -> Result[()
     Ok(())
 }
 
+fn counted(xs: List[f64], earlier: List[f64]) -> Result[(String, Option[f64]), String] {
+    let w = workload.parse(
+        "{\"schema\":\"hirsel.perf.workload/1\",\"id\":\"w\",\"title\":\"t\",\"rows\":[{\"id\":\"r\",\"engines\":[{\"engine\":\"e\",\"argv\":[\"true\"]}],\"metrics\":[{\"name\":\"p50\",\"unit\":\"n\",\"better\":\"lower\",\"from\":\"counter\",\"path\":\"instructions:u\"},{\"name\":\"wall_ns\",\"unit\":\"ns\",\"better\":\"lower\",\"from\":\"wall\",\"limit_pct\":10}],\"checks\":{\"same\":[\"/x\"]}}]}",
+    )?
+    let here = judge.setting(machine())
+    let mut past: List[judge.Past] = list.new()
+    for x in earlier {
+        list.push(mut past, measured("d", "t", x))
+        let mut wall = measured("d", "t", 100.0)
+        wall.metric = "wall_ns"
+        list.push(mut past, take wall)
+    }
+    let mut samples: List[List[f64]] = list.new()
+    for x in xs {
+        // A wall time 50% over its baseline and its limit.
+        list.push(mut samples, [x, 150.0])
+    }
+    let (
+        got,
+        _,
+        values,
+    ) = judge.judge(
+        "w/r",
+        "e",
+        "d",
+        "t",
+        here,
+        Some(judge.Baseline(setting: clone(here), values: past)),
+        w.rows[0].metrics,
+        samples,
+    )
+    Ok((judge.status_text(got), values[0].noise_pct))
+}
+
+/// A run of noise s in ln steps has thresholds of 3 sqrt(2) s. Wall is 50% worse throughout, so a
+/// row without a deciding loss is never ok.
+@test
+fn a_deciding_count_regresses_only_beyond_its_noise() -> Result[(), String] {
+    let cases: List[(List[f64], List[f64], String)] = [
+        // Identical counts have no noise, so 0.5% is a loss.
+        ([100500.0, 100500.0, 100500.0], [100000.0], "REGRESSED"),
+        // Below the 0.01% floor nothing changed; the time alone does not decide.
+        ([100005.0, 100005.0, 100005.0], [100000.0], "inconclusive"),
+        // Steps of 4% in the samples hide a change of 5%.
+        ([105000.0, 101000.0, 105500.0], [100000.0], "inconclusive"),
+        // One sample and one earlier run show no noise, so 0.5% proves nothing.
+        ([100500.0], [100000.0], "inconclusive"),
+    ]
+    for (xs, earlier, want) in cases {
+        let (got, _) = counted(xs, earlier)?
+        if got != want {
+            return Error("\(xs[0]): \(got), not \(want)")
+        }
+    }
+    // One lasting 10% change among steps of 0.1% is no noise: 0.1% / sqrt(2) remains.
+    let Some(n) = judge.noise([1000.0, 1001.0, 1000.0, 1001.0, 1100.0, 1101.1, 1100.0]) else {
+        return Error("seven values show no noise")
+    }
+    assert(n > 0.0006 && n < 0.0008)
+    Ok(())
+}
+
+/// Sizes 1, 2, 4 and 8. A line with an offset is linear, n^2 lies 12% off its best line.
+@test
+fn a_series_that_bends_does_not_pass() {
+    let mut outcomes: List[judge.Outcome] = list.new()
+    let mut bent: List[judge.Outcome] = list.new()
+    for n in [1u64, 2u64, 4u64, 8u64] {
+        let x: f64 = float.from_int(n)
+        for square in [false, true] {
+            let mut o = outcome(Ok)
+            o.scale = Some(workload.Scale(series: "s", n: n))
+            o.values[0].decides = true
+            o.values[0].value = if square {
+                x * x
+            } else {
+                1000.0 + 3.0 * x
+            }
+            if square {
+                list.push(mut bent, take o)
+            } else {
+                list.push(mut outcomes, take o)
+            }
+        }
+    }
+    assert(judge.passed(outcomes))
+    assert(!judge.passed(bent))
+}
+
+/// 2 and 8 average 4, and halving one of two rows is a ratio of 1/sqrt(2). Another tier and a
+/// metric that is somewhere zero stay out.
+@test
+fn a_tiers_mean_is_geometric_and_its_own() {
+    let mut outcomes: List[judge.Outcome] = list.new()
+    for (
+        tier,
+        value,
+        before,
+        zero,
+    ) in [
+        ("primary", 2.0f64, 4.0f64, 0.0f64),
+        ("primary", 8.0f64, 8.0f64, 5.0f64),
+        ("secondary", 1000.0f64, 1.0f64, 5.0f64),
+    ] {
+        let mut o = outcome(Ok)
+        o.tier = Some(string.from(tier))
+        o.values[0].value = value
+        o.values[0].baseline = Some(before)
+        let mut z = clone(o.values[0])
+        z.name = "count"
+        z.value = zero
+        list.push(mut o.values, take z)
+        list.push(mut outcomes, take o)
+    }
+    let ms = judge.means(outcomes)
+    assert(list.len(ms) == 3 && ms[0].rows == 2 && ms[0].tier == "primary")
+    assert(float.abs(ms[0].value - 4.0) < 0.000001)
+    assert(float.abs(ms[0].ratio * ms[0].ratio - 0.5) < 0.000001)
+}
+
 /// The page shows the older number as older, and the next run cannot take it for this attempt's.
 @test
 fn a_failed_attempt_stands_beside_the_last_ok_value() -> Result[(), String] {
@@ -252,6 +372,10 @@ fn outcome(status: judge.Status) -> judge.Outcome {
         commit: "c",
         landed_at: None,
         measured_at: None,
+        config_epoch: 1,
+        load1: None,
+        tier: None,
+        scale: None,
         status: status,
         why: "",
         values: [
@@ -264,6 +388,9 @@ fn outcome(status: judge.Status) -> judge.Outcome {
                 baseline: None,
                 sustained: None,
                 limit_pct: None,
+                decides: false,
+                noise_pct: None,
+                verdict: Unjudged,
             ),
         ],
         last_ok: list.new(),
@@ -288,7 +415,7 @@ fn only_measured_rows_pass_or_become_a_baseline() -> Result[(), String] {
     assert(!judge.passed(list.new()))
     assert(!judge.passed([outcome(NotRun), outcome(NotRun)]))
     assert(judge.passed([outcome(Ok), outcome(NotRun)]))
-    let bad: List[judge.Status] = [Regressed, Failed, Unmet]
+    let bad: List[judge.Status] = [Regressed, Inconclusive, Failed, Unmet]
     for s in bad {
         assert(!judge.passed([outcome(Ok), outcome(s)]))
         assert(list.is_empty(judge.baseline(judge.result_json(report([outcome(s)])))?.values))
@@ -329,6 +456,10 @@ fn ran(row: String, commit: String, landed: u64, at: u64) -> judge.Outcome {
         commit: clone(commit),
         landed_at: Some(landed),
         measured_at: Some(at),
+        config_epoch: 1,
+        load1: None,
+        tier: None,
+        scale: None,
         status: Ok,
         why: "",
         values: list.new(),

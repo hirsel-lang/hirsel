@@ -7,23 +7,53 @@ pub const FILE: String = "workload.json"
 
 pub const FILE_BYTES_MAX: u64 = 1048576
 
+/// The hardware and kernel events a row may count, as perf names them.
+pub fn events() -> List[String] {
+    ["instructions:u", "cycles:u", "branch-misses", "cache-misses", "faults"]
+}
+
+/// The event whose count repeats closely enough to decide a regression.
+pub const DECIDING: String = "instructions:u"
+
+/// What a linked image's file bytes are for, as a row may ask for them.
+pub fn sections() -> List[String] {
+    ["total", "text", "rodata", "data", "debug"]
+}
+
 /// Where a metric's number comes from in one sample.
-pub type Source: key + send = Wall | PeakRss | Field(String) | Percentile(String, u64)
+pub type Source: key + send =
+    Wall
+    | PeakRss
+    | PeakMemory
+    | Counter(String)
+    | Section(String)
+    | Field(String)
+    | Percentile(String, u64)
 
 /// `per` divides the number by another output field. A change for the worse of more than
-/// `limit_pct` percent against a comparable baseline is a regression.
+/// `limit_pct` percent against a comparable baseline is a regression. Only a metric that says
+/// `zero` may measure zero.
 pub type Metric: key + send {
     name: String,
     unit: String,
     higher: bool,
     source: Source,
     per: Option[String],
-    limit_pct: Option[u64]
+    limit_pct: Option[u64],
+    zero: bool
 }
 
+/// `before` runs ahead of each sample in its directory and is not measured.
 pub type Arm: key + send {
     engine: String,
+    before: List[String],
     argv: List[String]
+}
+
+/// A row's size in a series whose cost must grow linearly with `n`.
+pub type Scale: key + send {
+    series: String,
+    n: u64
 }
 
 /// A process started before each sample. Its first output line starting with `ready` ends
@@ -33,10 +63,12 @@ pub type Server: key + send {
     ready: String
 }
 
-/// What every sample must satisfy: exact output fields, pairs of equal fields, fields every
-/// engine and sample must agree on, an exact stdout, and a command that must exit zero.
+/// What every sample must satisfy: exact output fields, output counts within a budget, pairs of
+/// equal fields, fields every engine and sample must agree on, an exact stdout, and a command
+/// that must exit zero.
 pub type Checks: key + send {
     expect: List[(String, String)],
+    at_most: List[(String, u64)],
     equal: List[(String, String)],
     same: List[String],
     stdout_sha256: Option[String],
@@ -48,7 +80,12 @@ pub type Row: key + send {
     samples: u64,
     warmup: u64,
     timeout_s: u64,
+    /// Rows of one tier share a geometric mean.
+    tier: Option[String],
+    scale: Option[Scale],
     server: Option[Server],
+    /// The linked image a section metric reads.
+    artifact: Option[String],
     arms: List[Arm],
     metrics: List[Metric],
     checks: Checks
@@ -67,6 +104,8 @@ pub type Workload: key + send {
     /// The measured commit and its landing time. None means the bundle's own.
     commit: Option[String],
     landed_at: Option[u64],
+    /// Raised when the numbers of a series stop meaning what they did.
+    config_epoch: u64,
     requires: List[Need],
     setup: List[List[String]],
     rows: List[Row]
@@ -195,33 +234,42 @@ fn id[in r](x: std.json.Json in r, at: String, key: String) -> Result[String, St
     Ok(s)
 }
 
+fn joined(words: List[String]) -> String {
+    let mut out = string.new()
+    std.string.join(mut out, words, ", ")
+    out
+}
+
 fn metric[in r](x: std.json.Json in r, at: String) -> Result[Metric, String] {
-    only(x, at, ["name", "unit", "better", "from", "path", "percentile", "per", "limit_pct"])?
+    only(
+        x,
+        at,
+        ["name", "unit", "better", "from", "path", "percentile", "per", "limit_pct", "zero"],
+    )?
     let from = text(x, at, "from")?
     let path = opt_text(x, at, "path")?
     let rank = match std.json.field(x, "percentile") {
         None => None,
         Some(_) => Some(number(x, at, "percentile", 0u64, 1u64, 100u64)?),
     }
-    let source = match path {
-        None => match rank {
-            None => if from == "wall" {
-                Wall
-            } else if from == "peak_rss" {
-                PeakRss
-            } else {
-                return Error("\(at).from must be wall, peak_rss, or output with a path")
-            },
-            Some(_) => return Error("\(at) has a percentile without a path"),
+    if option.is_some(rank) && from != "output" {
+        return Error("\(at) has a percentile but does not read output")
+    }
+    let source: Source = match (from, path) {
+        ("wall", None) => Wall,
+        ("peak_rss", None) => PeakRss,
+        ("peak_memory", None) => PeakMemory,
+        ("counter", Some(p)) if list.contains(events(), p) => Counter(clone(p)),
+        ("counter", _) => return Error("\(at).path must be one of \(joined(events()))"),
+        ("section", Some(p)) if list.contains(sections(), p) => Section(clone(p)),
+        ("section", _) => return Error("\(at).path must be one of \(joined(sections()))"),
+        ("output", Some(p)) => match rank {
+            Some(q) => Percentile(clone(p), q),
+            None => Field(clone(p)),
         },
-        Some(p) => if from != "output" {
-            return Error("\(at) has a path but does not read output")
-        } else {
-            match rank {
-                Some(q) => Percentile(clone(p), q),
-                None => Field(clone(p)),
-            }
-        },
+        _ => return Error(
+            "\(at).from must be wall, peak_rss or peak_memory, or counter, section or output with a path",
+        ),
     }
     let better = text(x, at, "better")?
     if better != "lower" && better != "higher" {
@@ -237,11 +285,18 @@ fn metric[in r](x: std.json.Json in r, at: String) -> Result[Metric, String] {
             None => None,
             Some(_) => Some(number(x, at, "limit_pct", 0u64, 1u64, 1000u64)?),
         },
+        zero: match std.json.field(x, "zero") {
+            None => false,
+            Some(v) => match std.json.as_bool(v) {
+                Some(b) => b,
+                None => return Error("\(at).zero must be true or false"),
+            },
+        },
     ))
 }
 
 fn checks[in r](x: std.json.Json in r, at: String) -> Result[Checks, String] {
-    only(x, at, ["expect", "equal", "same", "stdout_sha256", "verify"])?
+    only(x, at, ["expect", "at_most", "equal", "same", "stdout_sha256", "verify"])?
     let mut expect: List[(String, String)] = list.new()
     if let Some(e) = std.json.field(x, "expect") {
         let Obj(ms) = e else {
@@ -254,6 +309,21 @@ fn checks[in r](x: std.json.Json in r, at: String) -> Result[Checks, String] {
                     return Error("\(at).expect \(k) must be a single value")
                 }
                 list.push(mut expect, (string.from(k), s))
+            }
+        }
+    }
+    let mut at_most: List[(String, u64)] = list.new()
+    if let Some(e) = std.json.field(x, "at_most") {
+        let Obj(ms) = e else {
+            return Error("\(at).at_most must map output paths to whole numbers")
+        }
+        let index = std.json.index(ms)
+        for i in 0u64 .. seq.len(ms) {
+            if let Some((k, v)) = std.json.shown(index, i) {
+                let Some(n) = std.json.as_u64(v) else {
+                    return Error("\(at).at_most \(k) must be a whole number")
+                }
+                list.push(mut at_most, (string.from(k), n))
             }
         }
     }
@@ -279,17 +349,41 @@ fn checks[in r](x: std.json.Json in r, at: String) -> Result[Checks, String] {
     }
     let digest = opt_text(x, at, "stdout_sha256")?
     if list.is_empty(expect)
+        && list.is_empty(at_most)
         && list.is_empty(equal)
         && list.is_empty(same)
         && list.is_empty(verify)
         && option.is_none(digest) {
         return Error("\(at) checks nothing, so no run could be told from a wrong one")
     }
-    Ok(Checks(expect: expect, equal: equal, same: same, stdout_sha256: digest, verify: verify))
+    Ok(Checks(
+        expect: expect,
+        at_most: at_most,
+        equal: equal,
+        same: same,
+        stdout_sha256: digest,
+        verify: verify,
+    ))
 }
 
 fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
-    only(x, at, ["id", "samples", "warmup", "timeout_s", "server", "engines", "metrics", "checks"])?
+    only(
+        x,
+        at,
+        [
+            "id",
+            "samples",
+            "warmup",
+            "timeout_s",
+            "tier",
+            "scale",
+            "server",
+            "artifact",
+            "engines",
+            "metrics",
+            "checks",
+        ],
+    )?
     let server: Option[Server] = match std.json.field(x, "server") {
         None => None,
         Some(s) => {
@@ -307,14 +401,21 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
     for i in 0u64 .. option.unwrap_or(std.json.array_len(engines), 0u64) {
         if let Some(a) = std.json.array_get(engines, i) {
             let here = "\(at).engines[\(i)]"
-            only(a, here, ["engine", "argv"])?
+            only(a, here, ["engine", "before", "argv"])?
             let engine = id(a, here, "engine")?
             for seen in arms {
                 if seen.engine == engine {
                     return Error("\(at) lists the engine \(engine) twice")
                 }
             }
-            list.push(mut arms, Arm(engine: engine, argv: command(a, here, "argv")?))
+            let before: List[String] = match std.json.field(a, "before") {
+                Some(_) => command(a, here, "before")?,
+                None => list.new(),
+            }
+            list.push(
+                mut arms,
+                Arm(engine: engine, before: before, argv: command(a, here, "argv")?),
+            )
         }
     }
     let mut metrics: List[Metric] = list.new()
@@ -335,6 +436,33 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
     if list.is_empty(arms) || list.is_empty(metrics) {
         return Error("\(at) needs at least one engine and one metric")
     }
+    let artifact = opt_text(x, at, "artifact")?
+    let mut sized = false
+    for m in metrics {
+        match m.source {
+            Section(_) => {
+                sized = true
+            },
+            // The server's memory would count as the command's.
+            PeakMemory if option.is_some(
+                server,
+            ) => return Error("\(at) cannot measure peak_memory beside a server"),
+            _ => (),
+        }
+    }
+    if sized != option.is_some(artifact) {
+        return Error("\(at) needs both an artifact and a section metric, or neither")
+    }
+    let scale: Option[Scale] = match std.json.field(x, "scale") {
+        None => None,
+        Some(s) => {
+            only(s, "\(at).scale", ["series", "n"])?
+            Some(Scale(
+                series: id(s, "\(at).scale", "series")?,
+                n: number(s, "\(at).scale", "n", 0u64, 1u64, 1000000000u64)?,
+            ))
+        },
+    }
     let Ok(rules) = std.json.object_field(x, "checks") else {
         return Error("\(at).checks is missing")
     }
@@ -343,7 +471,13 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
         samples: number(x, at, "samples", 3u64, 1u64, 1000u64)?,
         warmup: number(x, at, "warmup", 0u64, 0u64, 1000u64)?,
         timeout_s: number(x, at, "timeout_s", 600u64, 1u64, 86400u64)?,
+        tier: match std.json.field(x, "tier") {
+            None => None,
+            Some(_) => Some(id(x, at, "tier")?),
+        },
+        scale: scale,
         server: server,
+        artifact: artifact,
         arms: arms,
         metrics: metrics,
         checks: checks(rules, "\(at).checks")?,
@@ -352,7 +486,21 @@ fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
 
 fn workload[in r](x: std.json.Json in r) -> Result[Workload, String] {
     let at = FILE
-    only(x, at, ["schema", "id", "title", "commit", "landed_at", "requires", "setup", "rows"])?
+    only(
+        x,
+        at,
+        [
+            "schema",
+            "id",
+            "title",
+            "commit",
+            "landed_at",
+            "config_epoch",
+            "requires",
+            "setup",
+            "rows",
+        ],
+    )?
     let schema = text(x, at, "schema")?
     if schema != SCHEMA {
         return Error("schema \(schema) is not \(SCHEMA)")
@@ -427,6 +575,7 @@ fn workload[in r](x: std.json.Json in r) -> Result[Workload, String] {
         title: text(x, at, "title")?,
         commit: commit,
         landed_at: landed_at,
+        config_epoch: number(x, at, "config_epoch", 1u64, 1u64, 1000000u64)?,
         requires: requires,
         setup: setup,
         rows: rows,

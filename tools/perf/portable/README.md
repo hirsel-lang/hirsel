@@ -28,17 +28,18 @@ bash hirsel-perf/run [--prepare | --measure] [--rows WORKLOAD[/ROW]]... [--workl
 ```
 
 Without `--rows`, every row runs. The machine must be x86-64 Linux with
-`/usr/bin/bash`, coreutils, `flock` and, for rows that record memory, GNU time at
-`/usr/bin/time`. A workload states anything else it needs, and a row whose need
-is unmet is reported as `UNMET`.
+`/usr/bin/bash` and coreutils. Rows that record `peak_rss` need GNU time at
+`/usr/bin/time`, rows that record `peak_memory` need `systemd-run --user`, and
+rows that record counters need `perf` and `setarch` with user-space counting
+allowed. A workload states anything else it needs, and a row whose need is unmet
+is reported as `UNMET`.
 
 | Exit | Meaning |
 |---:|---|
 | 0 | At least one row ran, and every selected row is ok |
-| 1 | A selected row failed, regressed or could not run |
+| 1 | A selected row failed, regressed, was inconclusive or could not run |
 | 2 | Wrong arguments or an unsupported machine |
 | 3 | The bundle is incomplete or changed; unpack the archive again |
-| 75 | Another benchmark run holds this machine |
 
 Each finished run writes `hirsel-perf/results/UNIX_TIME/result.json` and
 `report.md`. An interrupted run writes neither. The next run compares each row
@@ -54,25 +55,41 @@ when all of these are equal:
 - the processor model, CPU count, allowed CPUs, governor and turbo setting
 - every file of the workload except `README.md`, `.git` and `.hirsel`
 - the first line that each program in `requires` printed
+- the workload's `config_epoch`
 
 The report says how many earlier results it left out.
 
-### On a machine with a timing lock
+### Noise
 
-If measurements on the machine share a lock, split the run so that nothing is
-built, installed or tried while others wait for it:
+A run never repeats, trims or drops a sample to look steady. It reports what it
+saw, with the load average at each row's start, and judges it against the
+values that came before:
+
+- A value's noise is taken from the steps between its successive results: the
+  spread of their logarithms' differences, without steps beyond five deviations,
+  divided by the square root of two. It is never taken below 0.01 %.
+- `instructions:u` decides. A change beyond its noise is `significant`, and one
+  that also matters in size makes the row `REGRESSED`.
+- Wall time or cycles past `limit_pct` while `instructions:u` did not regress is
+  `inconclusive`: the row did not pass, and it is no baseline for a later run.
+- A row without counters is judged by `limit_pct` alone.
+
+Wall time is read from the monotonic clock. Counted commands run without address
+randomization and, on a processor with two kinds of core, on its performance
+cores. A counter that did not run for the whole command fails the row.
+
+### Prepare and measure apart
 
 ```sh
-flock -s LOCK bash hirsel-perf/run --prepare --rows store
-flock -x LOCK bash hirsel-perf/run --measure --rows store
+bash hirsel-perf/run --prepare --rows store
+bash hirsel-perf/run --measure --rows store
 ```
 
 `--prepare` builds the runner, checks each workload's needs, runs its `setup`
 and takes one checked sample of every engine. It names every unmet need, writes
 no result and exits 0 only when every selected row passed. `--measure` runs no
 `setup`. It refuses a row without a passing `--prepare`, or one whose bundle or
-files have changed since, and uses the setup up. Take the lock on the machine
-that measures, not on the one that starts the run.
+files have changed since, and uses the setup up.
 
 To prepare on a build machine and measure on another, copy the whole prepared
 `hirsel-perf` directory and every `--workload` directory to the same absolute
@@ -96,7 +113,6 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 
 | Name | Measures |
 |---|---|
-| `compiler` | Cold, unchanged and one-line-edit builds |
 | `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, and replies alone and under contention |
 | `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
@@ -177,15 +193,36 @@ workloads packed in it, so share it only with people who may see them.
   word after its `ready` line becomes `{port}`.
 - Engines take turns within each sample. Ratios in the report compare the first
   engine with the others.
-- `from` is `wall`, `peak_rss` or `output`. `output` reads a number from the
-  JSON object on the last line of stdout at the JSON pointer `path`. `percentile`
-  takes that rank of an array, and `per` divides by another output field.
-- `limit_pct` makes a larger loss against the baseline a regression.
-- `checks` needs at least one entry. `expect` fixes output fields, `equal`
-  compares two of them, `same` must agree across engines and samples,
+- An engine's `before` commands run before each of its samples, in the sample's
+  working directory and outside the measurement.
+- `from` names where a metric comes from:
+
+  | `from` | Value |
+  |---|---|
+  | `wall` | Monotonic time from start to exit |
+  | `peak_rss` | The largest resident set of any one process, by GNU time |
+  | `peak_memory` | The peak of the whole process tree, by its cgroup's `memory.peak`; not with `server` |
+  | `counter` | `counter` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults` |
+  | `section` | `section` is `total`, `text`, `rodata`, `data` or `debug` of the ELF file the engine's `artifact` names |
+  | `output` | A number in the JSON object on the last line of stdout, at the JSON pointer `path` |
+
+  `percentile` takes that rank of an output array, and `per` divides by another
+  output field.
+- `limit_pct` makes a larger loss against the baseline a regression, or
+  inconclusive where `instructions:u` disagrees.
+- `zero` admits a metric whose value may be zero.
+- `tier` on a row groups it for the report's geometric means. Tiers are never
+  averaged together.
+- `scale` on a row, `{"series": "enum", "n": 1024}`, places it in a series. A
+  series of four or more sizes fails when `instructions:u` strays from a straight
+  line in `n` by more than 5 % of its largest value.
+- `config_epoch` on the workload is a number to raise when the way it measures
+  changes and earlier values no longer compare.
+- `checks` needs at least one entry. `expect` fixes output fields, `at_most`
+  bounds them, `equal` compares two of them, `same` must agree across engines and samples,
   `stdout_sha256` fixes stdout, and `verify` must exit 0 given the file
   `{output}`.
-- A failed check, a missing field or a metric that is not above zero fails the
+- A failed check, a missing field or a metric that is not above its floor fails the
   engine's row, and none of its samples are reported.
 - `{bundle}`, `{workload}`, `{toolchain}`, `{setup}`, `{work}` and `{sample}` name
   the bundle, the workload's directory, the bundled `hirsel` directory, the

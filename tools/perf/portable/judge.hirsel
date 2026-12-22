@@ -3,10 +3,9 @@
 
 pub const RESULT_SCHEMA: String = "hirsel.perf.result/2"
 
-/// One finished launch of one engine.
+/// One finished launch of one engine: what the runner measured around it, and what it printed.
 pub type Sample {
-    wall_ns: f64,
-    peak_rss_kib: Option[f64],
+    around: List[(workload.Source, f64)],
     stdout: String
 }
 
@@ -16,8 +15,12 @@ pub type Reading {
     same: List[String]
 }
 
-/// Ok and Regressed carry measurements. Unmet, Failed and NotRun never do.
-pub type Status: key + send = Ok | Regressed | Failed | Unmet | NotRun
+/// Ok, Regressed and Inconclusive carry measurements. Unmet, Failed and NotRun never do.
+pub type Status: key + send = Ok | Regressed | Inconclusive | Failed | Unmet | NotRun
+
+/// What a change against the baseline amounts to. Unjudged has no baseline or no rule.
+/// Unclear is a change that noise can explain, or noise that would hide one.
+pub type Verdict: key + send = Unjudged | Flat | Significant | Unclear
 
 pub type Value {
     name: String,
@@ -29,7 +32,12 @@ pub type Value {
     baseline: Option[f64],
     /// The best level three comparable runs in a row held, which many small losses still miss.
     sustained: Option[f64],
-    limit_pct: Option[u64]
+    limit_pct: Option[u64],
+    /// Whether this is the count that decides a regression.
+    decides: bool,
+    /// One standard deviation of the value, in percent of it, when enough runs show it.
+    noise_pct: Option[f64],
+    verdict: Verdict
 }
 
 pub type Outcome {
@@ -42,6 +50,11 @@ pub type Outcome {
     commit: String,
     landed_at: Option[u64],
     measured_at: Option[u64],
+    config_epoch: u64,
+    /// The one-minute load average as the row started.
+    load1: Option[f64],
+    tier: Option[String],
+    scale: Option[workload.Scale],
     status: Status,
     why: String,
     values: List[Value],
@@ -105,9 +118,19 @@ pub fn status_text(s: Status) -> String {
     match s {
         Ok => "ok",
         Regressed => "REGRESSED",
+        Inconclusive => "inconclusive",
         Failed => "FAILED",
         Unmet => "UNMET",
         NotRun => "not run",
+    }
+}
+
+fn verdict_text(v: Verdict) -> String {
+    match v {
+        Unjudged => "unjudged",
+        Flat => "flat",
+        Significant => "significant",
+        Unclear => "inconclusive",
     }
 }
 
@@ -202,8 +225,18 @@ fn wants_output(row: workload.Row) -> bool {
         }
     }
     !list.is_empty(row.checks.expect)
+        || !list.is_empty(row.checks.at_most)
         || !list.is_empty(row.checks.equal)
         || !list.is_empty(row.checks.same)
+}
+
+fn around(s: Sample, wanted: workload.Source) -> Option[f64] {
+    for (source, x) in s.around {
+        if source == wanted {
+            return Some(x)
+        }
+    }
+    None
 }
 
 fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Result[Reading, String] {
@@ -214,6 +247,17 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
         }
         if got != want {
             return Error("\(path) is \(got), expected \(want)")
+        }
+    }
+    for (path, budget) in row.checks.at_most {
+        let got: Option[u64] = match std.json.pointer(doc, path) {
+            Some(x) => std.json.as_u64(x),
+            None => None,
+        }
+        match got {
+            Some(n) if n <= budget => (),
+            Some(n) => return Error("\(path) is \(n), over its budget of \(budget)"),
+            None => return Error("the output has no count at \(path)"),
         }
     }
     for (a, b) in row.checks.equal {
@@ -246,13 +290,12 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
     let mut values: List[f64] = list.new()
     for m in row.metrics {
         let raw: f64 = match m.source {
-            Wall => s.wall_ns,
-            PeakRss => match s.peak_rss_kib {
-                Some(k) => k * 1024.0,
-                None => return Error("no peak memory was recorded"),
-            },
             Field(p) => output(doc, p)?,
             Percentile(p, q) => percentile(doc, p, q)?,
+            source => match around(s, source) {
+                Some(x) => x,
+                None => return Error("\(m.name) was not recorded"),
+            },
         }
         let v: f64 = match m.per {
             None => raw,
@@ -264,7 +307,7 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
                 raw / by
             },
         }
-        if !(v > 0.0) {
+        if !(v > 0.0) && !(m.zero && float.eq(v, 0.0)) {
             return Error("\(m.name) is not positive")
         }
         list.push(mut values, v)
@@ -297,6 +340,9 @@ pub fn read(row: workload.Row, s: Sample) -> Result[Reading, String] {
 
 /// How much worse `value` is than `base`, in percent; negative when it is better.
 pub fn worse_pct(higher: bool, value: f64, base: f64) -> f64 {
+    if float.eq(value, base) {
+        return 0.0
+    }
     if higher {
         (base / value - 1.0) * 100.0
     } else {
@@ -356,8 +402,105 @@ pub fn last_ok(
     out
 }
 
+/// A change below this share of the value is no change, however quiet the series.
+const FLOOR: f64 = 0.0001
+
+/// The smallest change worth a verdict of its own.
+const RELEVANT: f64 = 0.002
+
+/// Noise that hides a change of this size makes a row inconclusive whatever it measured.
+const RESOLUTION: f64 = 0.01
+
+/// The relative standard deviation of one value of a series, from the steps between neighbours.
+/// A drift or a lasting change moves few steps, and steps beyond five deviations are left out,
+/// so neither counts as noise. Fewer than two steps show none.
+pub fn noise(xs: List[f64]) -> Option[f64] {
+    if list.len(xs) < 3 {
+        return None
+    }
+    let mut steps: List[f64] = list.new()
+    for i in 1u64 .. list.len(xs) {
+        list.push(mut steps, float.abs(float.ln(xs[i] / xs[i - 1])))
+    }
+    let bound = 5.0 * 1.4826 * median(steps)
+    let mut sum = 0.0f64
+    let mut kept = 0u64
+    for d in steps {
+        if d <= bound {
+            sum += d * d
+            kept += 1
+        }
+    }
+    Some(float.sqrt(sum / float.from_int(kept)) / float.sqrt(2.0f64))
+}
+
+/// The noise of a run's value: what earlier runs of the row show, or what this run's own samples
+/// say of their middle, whichever is larger.
+fn noise_of(samples: List[f64], earlier: List[f64]) -> Option[f64] {
+    let n: f64 = float.from_int(list.len(samples))
+    let within: Option[f64] = match noise(samples) {
+        Some(s) => Some(s / float.sqrt(n)),
+        None => None,
+    }
+    match (within, noise(earlier)) {
+        (Some(a), Some(b)) => Some(
+            if a > b {
+                a
+            } else {
+                b
+            },
+        ),
+        (Some(a), None) => Some(a),
+        (None, b) => b,
+    }
+}
+
+fn step(x: f64, bounds: List[f64]) -> u64 {
+    let mut n = 0u64
+    for b in bounds {
+        if x >= b {
+            n += 1
+        }
+    }
+    n
+}
+
+/// How much a significant change matters, from 0 to 4: half its size, half how far it clears the
+/// noise.
+fn magnitude(change: f64, threshold: f64) -> u64 {
+    (step(change, [0.002, 0.01, 0.02, 0.05]) + step(change / threshold, [1.5, 3.0, 10.0, 25.0])) / 2
+}
+
+/// A deciding count that is `worse` (a share, negative when better) than an earlier level.
+fn weigh(worse: f64, sigma: Option[f64]) -> (Verdict, u64) {
+    let size = float.abs(worse)
+    let Some(s) = sigma else {
+        return if size <= FLOOR {
+            (Flat, 0)
+        } else {
+            (Unclear, 0)
+        }
+    }
+    // Three deviations of the difference between two values.
+    let spread = 3.0 * float.sqrt(2.0f64) * s
+    let threshold = if spread > FLOOR {
+        spread
+    } else {
+        FLOOR
+    }
+    if size > threshold {
+        (Significant, magnitude(size, threshold))
+    } else if threshold > RESOLUTION || size >= RELEVANT {
+        (Unclear, 0)
+    } else {
+        (Flat, 0)
+    }
+}
+
 /// The values of one engine's row against the baseline. Only the same workload files and tools
-/// in the same setting compare.
+/// in the same setting compare. A counted `workload.DECIDING` decides: it regresses on a
+/// significant loss that matters. Time and cycles beyond their limit then regress only with it,
+/// and are inconclusive without it.
 pub fn judge(
     row: String,
     engine: String,
@@ -369,8 +512,10 @@ pub fn judge(
     samples: List[List[f64]],
 ) -> (Status, String, List[Value]) {
     let mut values: List[Value] = list.new()
-    let mut why = string.new()
-    let mut status: Status = Ok
+    let mut lost = string.new()
+    let mut unclear = string.new()
+    // Some(whether it regressed) once a deciding count was compared.
+    let mut decided: Option[bool] = None
     for i in 0u64 .. list.len(metrics) {
         let m = metrics[i]
         let mut xs: List[f64] = list.new()
@@ -397,15 +542,30 @@ pub fn judge(
             Some(earlier[list.len(earlier) - 1])
         }
         let held = sustained(m.higher, earlier)
-        if let Some(limit) = m.limit_pct {
-            let limit_f: f64 = float.from_int(limit)
+        let decides = m.source == Counter(workload.DECIDING)
+        let sigma = if decides {
+            noise_of(xs, earlier)
+        } else {
+            None
+        }
+        let mut verdict: Verdict = Unjudged
+        if decides {
             for (against, name) in [(held, "the best level it sustained"), (base, "the baseline")] {
-                if let Some(b) = against {
-                    if worse_pct(m.higher, value, b) > limit_f {
-                        status = Regressed
-                        why = "\(m.name) is more than \(limit)% worse than \(name)"
-                    }
+                let Some(b) = against else {
+                    continue
                 }
+                let worse = worse_pct(m.higher, value, b)
+                let (v, weight) = weigh(worse / 100.0, sigma)
+                let limit: f64 = float.from_int(option.unwrap_or(m.limit_pct, 0u64))
+                let regressed = v == Significant && worse > limit && weight > 0
+                decided = Some(option.unwrap_or(decided, false) || regressed)
+                if regressed {
+                    lost = "\(m.name) is \(fixed(worse, 2))% worse than \(name)"
+                }
+                if v == Unclear {
+                    unclear = "\(m.name) differs \(fixed(worse, 2))% from \(name), which its noise can explain"
+                }
+                verdict = v
             }
         }
         list.push(
@@ -419,13 +579,237 @@ pub fn judge(
                 baseline: base,
                 sustained: held,
                 limit_pct: m.limit_pct,
+                decides: decides,
+                noise_pct: match sigma {
+                    Some(s) => Some(s * 100.0),
+                    None => None,
+                },
+                verdict: verdict,
             ),
         )
     }
-    (status, why, values)
+    for i in 0u64 .. list.len(metrics) {
+        let Some(limit) = metrics[i].limit_pct else {
+            continue
+        }
+        if values[i].decides {
+            continue
+        }
+        let timed = match metrics[i].source {
+            Wall => true,
+            Counter(_) => true,
+            _ => false,
+        }
+        let limit_f: f64 = float.from_int(limit)
+        for (
+            against,
+            name,
+        ) in [
+            (values[i].sustained, "the best level it sustained"),
+            (values[i].baseline, "the baseline"),
+        ] {
+            let Some(b) = against else {
+                continue
+            }
+            if worse_pct(values[i].higher, values[i].value, b) > limit_f {
+                let what = "\(values[i].name) is more than \(limit)% worse than \(name)"
+                if timed && decided == Some(false) {
+                    values[i].verdict = Unclear
+                    unclear = "\(what), but \(workload.DECIDING) is not"
+                } else {
+                    values[i].verdict = Significant
+                    lost = what
+                }
+            }
+        }
+    }
+    if !string.is_empty(lost) {
+        (Regressed, lost, values)
+    } else if !string.is_empty(unclear) {
+        (Inconclusive, unclear, values)
+    } else {
+        (Ok, "", values)
+    }
 }
 
-/// Whether the run may exit zero: something ran, and everything selected is ok.
+/// One engine's series of sizes and how far its worst point lies from a straight line.
+pub type Growth {
+    workload: String,
+    engine: String,
+    series: String,
+    metric: String,
+    points: u64,
+    /// The largest distance from the least-squares line, in percent of the largest value.
+    off_pct: f64,
+    linear: bool
+}
+
+/// The share of the largest value a point may lie off the line. Doubling sizes put n log n
+/// within 1% of a line, n^1.5 6% and n^2 12% away from one.
+const LINEAR: f64 = 0.05
+
+/// The largest distance of `ys` from their least-squares line over `xs`, as a share of the
+/// largest y.
+pub fn bend(xs: List[f64], ys: List[f64]) -> f64 {
+    let n: f64 = float.from_int(list.len(xs))
+    let mut sx = 0.0f64
+    let mut sy = 0.0f64
+    let mut top = 0.0f64
+    for i in 0u64 .. list.len(xs) {
+        sx += xs[i]
+        sy += ys[i]
+        if ys[i] > top {
+            top = ys[i]
+        }
+    }
+    let mut sxy = 0.0f64
+    let mut sxx = 0.0f64
+    for i in 0u64 .. list.len(xs) {
+        sxy += (xs[i] - sx / n) * (ys[i] - sy / n)
+        sxx += (xs[i] - sx / n) * (xs[i] - sx / n)
+    }
+    let mut worst = 0.0f64
+    for i in 0u64 .. list.len(xs) {
+        let off = float.abs(ys[i] - sy / n - sxy / sxx * (xs[i] - sx / n))
+        if off > worst {
+            worst = off
+        }
+    }
+    worst / top
+}
+
+/// Every series with at least four measured sizes, by its deciding count.
+pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
+    let mut out: List[Growth] = list.new()
+    let mut done: List[String] = list.new()
+    for o in outcomes {
+        let Some(s) = o.scale else {
+            continue
+        }
+        let key = "\(o.workload)/\(s.series)/\(o.engine)"
+        if list.contains(done, key) {
+            continue
+        }
+        list.push(mut done, take key)
+        let mut xs: List[f64] = list.new()
+        let mut ys: List[f64] = list.new()
+        let mut metric = string.new()
+        for p in outcomes {
+            let Some(t) = p.scale else {
+                continue
+            }
+            if p.workload != o.workload || p.engine != o.engine || t.series != s.series {
+                continue
+            }
+            for v in p.values {
+                if v.decides {
+                    list.push(mut xs, float.from_int(t.n))
+                    list.push(mut ys, v.value)
+                    metric = clone(v.name)
+                }
+            }
+        }
+        if list.len(xs) < 4 {
+            continue
+        }
+        let off = bend(xs, ys)
+        list.push(
+            mut out,
+            Growth(
+                workload: clone(o.workload),
+                engine: clone(o.engine),
+                series: clone(s.series),
+                metric: metric,
+                points: list.len(xs),
+                off_pct: off * 100.0,
+                linear: off <= LINEAR,
+            ),
+        )
+    }
+    out
+}
+
+/// One metric's geometric mean over the rows of one tier. `ratio` is against the baseline, over
+/// the `compared` rows that have one.
+pub type Mean {
+    workload: String,
+    tier: String,
+    engine: String,
+    metric: String,
+    unit: String,
+    rows: u64,
+    value: f64,
+    compared: u64,
+    ratio: f64
+}
+
+/// The tiers' means. Zeros have no geometric mean, so a metric that is zero in any row has none.
+pub fn means(outcomes: List[Outcome]) -> List[Mean] {
+    let mut out: List[Mean] = list.new()
+    let mut zeros: List[u64] = list.new()
+    for o in outcomes {
+        let Some(tier) = o.tier else {
+            continue
+        }
+        for v in o.values {
+            let mut at = list.len(out)
+            for i in 0u64 .. list.len(out) {
+                let m = out[i]
+                if m.workload == o.workload
+                    && m.tier == tier
+                    && m.engine == o.engine
+                    && m.metric == v.name {
+                    at = i
+                }
+            }
+            if at == list.len(out) {
+                list.push(
+                    mut out,
+                    Mean(
+                        workload: clone(o.workload),
+                        tier: clone(tier),
+                        engine: clone(o.engine),
+                        metric: clone(v.name),
+                        unit: clone(v.unit),
+                        rows: 0,
+                        value: 0.0,
+                        compared: 0,
+                        ratio: 0.0,
+                    ),
+                )
+                list.push(mut zeros, 0u64)
+            }
+            if !(v.value > 0.0) {
+                zeros[at] += 1
+                continue
+            }
+            out[at].rows += 1
+            out[at].value += float.ln(v.value)
+            if let Some(b) = v.baseline {
+                if b > 0.0 {
+                    out[at].compared += 1
+                    out[at].ratio += float.ln(v.value / b)
+                }
+            }
+        }
+    }
+    let mut kept: List[Mean] = list.new()
+    for i in 0u64 .. list.len(out) {
+        if zeros[i] != 0 {
+            continue
+        }
+        let mut m = clone(out[i])
+        m.value = float.exp(m.value / float.from_int(m.rows))
+        if m.compared != 0 {
+            m.ratio = float.exp(m.ratio / float.from_int(m.compared))
+        }
+        list.push(mut kept, take m)
+    }
+    kept
+}
+
+/// Whether the run may exit zero: something ran, everything selected is ok, and every series
+/// that must grow linearly does.
 pub fn passed(outcomes: List[Outcome]) -> bool {
     let mut ok = 0u64
     for o in outcomes {
@@ -435,6 +819,11 @@ pub fn passed(outcomes: List[Outcome]) -> bool {
             },
             NotRun => (),
             _ => return false,
+        }
+    }
+    for g in growth(outcomes) {
+        if !g.linear {
+            return false
         }
     }
     ok > 0
@@ -478,6 +867,10 @@ pub fn result_json(r: Report) -> String {
         if let Some(t) = o.measured_at {
             std.json.builder_field_u64(mut b, "measured_at", t)
         }
+        std.json.builder_field_u64(mut b, "config_epoch", o.config_epoch)
+        if let Some(x) = o.load1 {
+            std.json.builder_field_f64(mut b, "load1", x)
+        }
         std.json.builder_field_str(mut b, "status", status_text(o.status))
         std.json.builder_field_str(mut b, "why", o.why)
         std.json.builder_key(mut b, "metrics")
@@ -501,6 +894,12 @@ pub fn result_json(r: Report) -> String {
             }
             if let Some(x) = v.sustained {
                 std.json.builder_field_f64(mut b, "best_sustained", x)
+            }
+            if let Some(x) = v.noise_pct {
+                std.json.builder_field_f64(mut b, "noise_pct", x)
+            }
+            if v.verdict != Unjudged {
+                std.json.builder_field_str(mut b, "verdict", verdict_text(v.verdict))
             }
             std.json.builder_key(mut b, "samples")
             std.json.begin_array(mut b)
@@ -527,6 +926,36 @@ pub fn result_json(r: Report) -> String {
             }
             std.json.end_array(mut b)
         }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_key(mut b, "tiers")
+    std.json.begin_array(mut b)
+    for m in means(r.outcomes) {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "tier", "\(m.workload)/\(m.tier)")
+        std.json.builder_field_str(mut b, "engine", m.engine)
+        std.json.builder_field_str(mut b, "metric", m.metric)
+        std.json.builder_field_str(mut b, "unit", m.unit)
+        std.json.builder_field_u64(mut b, "rows", m.rows)
+        std.json.builder_field_f64(mut b, "geomean", m.value)
+        if m.compared != 0 {
+            std.json.builder_field_u64(mut b, "compared", m.compared)
+            std.json.builder_field_f64(mut b, "ratio", m.ratio)
+        }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.builder_key(mut b, "growth")
+    std.json.begin_array(mut b)
+    for g in growth(r.outcomes) {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "series", "\(g.workload)/\(g.series)")
+        std.json.builder_field_str(mut b, "engine", g.engine)
+        std.json.builder_field_str(mut b, "metric", g.metric)
+        std.json.builder_field_u64(mut b, "points", g.points)
+        std.json.builder_field_f64(mut b, "off_line_pct", g.off_pct)
+        std.json.builder_field_bool(mut b, "linear", g.linear)
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
@@ -687,7 +1116,7 @@ fn peers(r: Report, o: Outcome, name: String, value: f64, higher: bool) -> Strin
             continue
         }
         for v in p.values {
-            if v.name == name {
+            if v.name == name && v.value > 0.0 && value > 0.0 {
                 let x = if higher {
                     value / v.value
                 } else {
@@ -736,15 +1165,16 @@ pub fn report_text(r: Report) -> String {
     } else {
         "NOT PASSED"
     }
-    let mut counts: List[u64] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let mut counts: List[u64] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
     let mut compared = 0u64
     for o in r.outcomes {
         let at = match o.status {
             Ok => 0u64,
             Regressed => 1u64,
-            Failed => 2u64,
-            Unmet => 3u64,
-            NotRun => 4u64,
+            Inconclusive => 2u64,
+            Failed => 3u64,
+            Unmet => 4u64,
+            NotRun => 5u64,
         }
         counts[at] += 1
         for v in o.values {
@@ -755,7 +1185,7 @@ pub fn report_text(r: Report) -> String {
         }
     }
     string.push(
-        mut out, "\(verdict): \(counts[0]) ok, \(counts[1]) regressed, \(counts[2]) failed, \(counts[3]) unmet, \(counts[4]) not run, of \(list.len(r.outcomes)) engine rows in the bundle. \(compared) compared with the baseline.\n\n",
+        mut out, "\(verdict): \(counts[0]) ok, \(counts[1]) regressed, \(counts[2]) inconclusive, \(counts[3]) failed, \(counts[4]) unmet, \(counts[5]) not run, of \(list.len(r.outcomes)) engine rows in the bundle. \(compared) compared with the baseline.\n\n",
     )
     let one = shared(r)
     if let Some((commit, landed)) = one {
@@ -814,6 +1244,9 @@ pub fn report_text(r: Report) -> String {
                     mut base, "; best sustained: \(change(worse_pct(v.higher, v.value, b)))",
                 )
             }
+            if v.verdict == Unclear {
+                string.push(mut base, "; inconclusive")
+            }
             string.push(
                 mut out, "\(head) | \(v.name) | \(shown(v.unit, v.value)) | \(base) | \(peers(r, o, v.name, v.value, v.higher)) | \(tail)",
             )
@@ -823,6 +1256,40 @@ pub fn report_text(r: Report) -> String {
         let mut names = string.new()
         std.string.join(mut names, unselected, ", ")
         string.push(mut out, "\nNot run, because they were not selected: \(names).\n")
+    }
+    let tiers = means(r.outcomes)
+    if !list.is_empty(tiers) {
+        string.push(
+            mut out,
+            "\n| Tier | Engine | Metric | Geometric mean | Rows | now / baseline |\n|---|---|---|---:|---:|---:|\n",
+        )
+        for m in tiers {
+            let ratio = if m.compared == 0 {
+                string.from("—")
+            } else {
+                "\(fixed(m.ratio, 4)) over \(m.compared)"
+            }
+            string.push(
+                mut out, "| \(m.workload)/\(m.tier) | \(m.engine) | \(m.metric) | \(shown(m.unit, m.value)) | \(m.rows) | \(ratio) |\n",
+            )
+        }
+    }
+    let series = growth(r.outcomes)
+    if !list.is_empty(series) {
+        string.push(
+            mut out,
+            "\n| Series | Engine | Metric | Sizes | Farthest from a line | Growth |\n|---|---|---|---:|---:|---|\n",
+        )
+        for g in series {
+            let shape = if g.linear {
+                "linear"
+            } else {
+                "NOT LINEAR"
+            }
+            string.push(
+                mut out, "| \(g.workload)/\(g.series) | \(g.engine) | \(g.metric) | \(g.points) | \(fixed(g.off_pct, 1))% | \(shape) |\n",
+            )
+        }
     }
     string.push(mut out, "\nRatios above 1× mean the row's first engine is better.\n")
     out

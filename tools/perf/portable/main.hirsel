@@ -1,6 +1,6 @@
 // The bundle's runner. Grants: the filesystem root, since workloads may be given by path, and
-// one bash profile that starts every command. The launcher has checked the bundle's files,
-// resolved the paths and taken the host's benchmark lock.
+// one bash profile that starts every command. The launcher has checked the bundle's files and
+// resolved the paths.
 
 const FAILED: u8 = 1u8
 
@@ -10,27 +10,33 @@ const WRITE: u8 = 74u8
 
 const CAPTURE_MAX: u64 = 134217728
 
+const IMAGE_MAX: u64 = 536870912
+
 const RESULT_BYTES_MAX: u64 = 67108864
 
 const PREPARE_S: u64 = 3600
 
-/// Starts the server when there is one, waits for its ready line, then times the command
-/// alone. $1 is the working directory, $2 a directory for what the script leaves the runner,
-/// $3 whether to record peak memory, $4 the ready prefix, $5 how many words name the server.
-/// Output goes to files there, so the runner sleeps while the command runs.
+/// Starts the server when there is one, waits for its ready line, then runs the command alone.
+/// $1 is the working directory, $2 a directory for what the script leaves the runner, $3 whether
+/// to record the largest process, $4 whether to record the whole tree's memory, $5 the events to
+/// count, $6 the CPUs to stay on, $7 the ready prefix, $8 how many words name the server.
+/// Output goes to files there, so the runner sleeps while the command runs. A byte on the
+/// runner's pipe marks the command's start and another its end, and the runner's monotonic
+/// clock times them. Counted commands run at fixed addresses, so equal work counts equally.
 fn script() -> String {
     let mut out = string.new()
     for l in [
         "set -u",
-        "exec >\"$2/out\" 2>\"$2/err\" || exit 125",
+        "exec 3>&1 >\"$2/out\" 2>\"$2/err\" || exit 125",
         "cd -- \"$1\" || exit 125",
-        "side=$2 rss=$3 ready=$4 n=$5",
-        "shift 5",
+        "side=$2 rss=$3 memory=$4 events=$5 cpus=$6 ready=$7 n=$8",
+        "shift 8",
+        "unset XDG_RUNTIME_DIR",
         "server=(\"${@:1:n}\")",
         "shift \"$n\"",
         "port=",
         "if ((n)); then",
-        "  \"${server[@]}\" >\"$side/server.out\" 2>\"$side/server.err\" </dev/null &",
+        "  \"${server[@]}\" >\"$side/server.out\" 2>\"$side/server.err\" </dev/null 3>&- &",
         "  pid=$!",
         "  for ((i = 0; i < 600; i++)); do",
         "    while IFS= read -r line; do",
@@ -49,11 +55,14 @@ fn script() -> String {
         "argv=()",
         "for word in \"$@\"; do argv+=(\"${word//'{port}'/$port}\"); done",
         "if [[ $rss == yes ]]; then argv=(/usr/bin/time -f %M -o \"$side/rss\" -- \"${argv[@]}\"); fi",
-        "from=$EPOCHREALTIME",
-        "\"${argv[@]}\"",
+        "if [[ -n $events ]]; then argv=(perf stat --no-big-num -x ';' -o \"$side/counts\" -e \"$events\" -- \"${argv[@]}\"); fi",
+        "if [[ -n $cpus ]]; then argv=(taskset -c \"$cpus\" \"${argv[@]}\"); fi",
+        "if [[ -n $events ]]; then argv=(setarch \"$(uname -m)\" -R \"${argv[@]}\"); fi",
+        "printf . >&3",
+        "\"${argv[@]}\" 3>&-",
         "code=$?",
-        "to=$EPOCHREALTIME",
-        "echo \"$(((${to/./} - ${from/./}) * 1000))\" >\"$side/wall\"",
+        "printf . >&3",
+        "if [[ $memory == yes ]]; then cat \"/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/memory.peak\" >\"$side/memory\" || exit 125; fi",
         "if ((n)); then kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; fi",
         "exit \"$code\"",
     ] {
@@ -62,6 +71,26 @@ fn script() -> String {
     }
     out
 }
+
+/// Puts the script in a memory control group of its own. A systemd that would expand variables in
+/// the command's words is told not to.
+const SCOPED: String =
+    "export XDG_RUNTIME_DIR=/run/user/$UID; words=(); [[ $(systemd-run --help) != *--expand-environment* ]] || words=(--expand-environment=no); exec systemd-run --user --scope --quiet --collect \"${words[@]}\" -- bash -c \"$@\""
+
+/// What the script records beside the command's time.
+type Watch {
+    rss: bool,
+    memory: bool,
+    events: List[String],
+    cpus: String
+}
+
+fn unwatched() -> Watch {
+    Watch(rss: false, memory: false, events: list.new(), cpus: "")
+}
+
+/// The P-cores of a hybrid machine, whose E-cores count events on another unit.
+const PERFORMANCE_CPUS: String = "/sys/devices/cpu_core/cpus"
 
 type Env {
     root: Dir,
@@ -266,7 +295,10 @@ fn digest(env: Env, o: Options, f: Found) -> Result[String, String] waits {
         "digest",
         clone(f.at),
     ]
-    let said = launch(env, work, "\(work)/.runner", false, None, argv, PREPARE_S)
+    let (
+        said,
+        _,
+    ) = launch(env, work, "\(work)/.runner", unwatched(), None, argv, PREPARE_S)
         ?=> |why| "\(f.w.id): cannot digest its files: \(why)"
     cleared(env, work)
     match std.string.split_once(said, " ") {
@@ -368,28 +400,73 @@ fn tail(b: Bytes) -> String {
     }
 }
 
-/// One launch through SCRIPT: stdout of a command that exited zero, or why it did not.
+/// The start and end marks and the end of the script's pipe, with the time between the marks.
+fn marked(env: Env, mut r: ReadHalf, until: Until) -> Result[Option[u64], NetError] waits {
+    let mut marks: Bytes = list.with_capacity(64)
+    let mut first = 0u64
+    let mut last: Option[u64] = None
+    loop {
+        let before = list.len(marks)
+        if before == 2 {
+            list.clear(mut marks)
+        }
+        let got = core.host.recv_bounded(mut r, mut marks, 1, until)?
+        let now = core.host.mono_ns(env.c)
+        if got == 0 {
+            return Ok(last)
+        }
+        if before == 0 {
+            first = now
+        } else if before == 1 {
+            last = Some(now - first)
+        }
+    }
+}
+
+/// One launch through SCRIPT: stdout of a command that exited zero and the nanoseconds it ran,
+/// or why it did not.
 fn launch(
     env: Env,
     dir: String,
     side: String,
-    rss: bool,
+    watch: Watch,
     server: Option[workload.Server],
     argv: List[String],
     timeout_s: u64,
-) -> Result[String, String] waits {
-    let mut words: List[String] = [
-        "-c",
-        script(),
-        "bash",
-        clone(dir),
-        clone(side),
-        if rss {
+) -> Result[(String, f64), String] waits {
+    let mut words: List[String] = if watch.memory {
+        ["-c", SCOPED, "bash", script(), "bash"]
+    } else {
+        ["-c", script(), "bash"]
+    }
+    let yes = fn(b: bool) -> String {
+        if b {
             "yes"
         } else {
             "no"
-        },
-    ]
+        }
+    }
+    let mut events: List[String] = list.new()
+    for e in watch.events {
+        list.push(
+            mut events,
+            if string.is_empty(watch.cpus) {
+                clone(e)
+            } else {
+                host.counters.on_core(e)
+            },
+        )
+    }
+    let mut spelled = string.new()
+    std.string.join(mut spelled, events, ",")
+    let cpus = if list.is_empty(events) {
+        ""
+    } else {
+        clone(watch.cpus)
+    }
+    for w in [clone(dir), clone(side), yes(watch.rss), yes(watch.memory), spelled, cpus] {
+        list.push(mut words, clone(w))
+    }
     match server {
         Some(s) => {
             list.push(mut words, clone(s.ready))
@@ -410,37 +487,50 @@ fn launch(
     for a in words {
         list.push(mut args, string.into_bytes(clone(a)))
     }
-    let ran = host.command.run(
-        env.tasks,
-        env.e,
-        env.c,
-        host.command.Spec(
-            program: "shell",
-            args: args,
-            env: clone(env.vars),
-            dir: "root",
-            path: "",
-            stdout_max: CAPTURE_MAX,
-            stderr_max: 1048576u64,
-            timeout_ns: timeout_s * 1000000000u64,
-        ),
+    let spec = host.command.Spec(
+        program: "shell",
+        args: args,
+        env: clone(env.vars),
+        dir: "root",
+        path: "",
+        stdout_max: 0u64,
+        stderr_max: 0u64,
+        timeout_ns: timeout_s * 1000000000u64,
     )
-        ?=> |e| "\(argv[0]): \(host.command.error_text(e))"
-    match ran.termination {
-        Exited(0) => (),
-        Exited(
-            n,
-        ) => return Error("\(argv[0]) exited \(n): \(complaint(env, side, ran.stderr.data))"),
-        _ => return Error("\(argv[0]) was killed: \(complaint(env, side, ran.stderr.data))"),
+    let until: Until = At(env.c, core.host.mono_ns(env.c) + spec.timeout_ns)
+    let spawned = match std.process.spawn(
+        env.e,
+        host.command.launch(spec, Discard, Piped, Discard),
+    ) {
+        Ok(take x) => take x,
+        Error(GrantDenied(p)) => return Error("exec grant refused profile \(p)"),
+        Error(Failed(_)) => return Error("\(argv[0]): bash did not start"),
     }
-    Ok(read(env, "\(side)/out", CAPTURE_MAX) ?=> |why| "\(argv[0]): \(why)")
+    let Spawned(proc, _, stdout, _) = take spawned
+    let mut child = take proc
+    let Some(pipe) = take stdout else {
+        return Error(string.from("bash has no stdout pipe"))
+    }
+    let mut r = take pipe
+    let ran = match marked(env, mut r, until) {
+        Ok(ns) => ns,
+        Error(TimedOut) => return Error("\(argv[0]) ran longer than \(timeout_s) s"),
+        Error(_) => return Error("\(argv[0]): cannot read the runner's pipe"),
+    }
+    match std.process.wait(mut child, until) {
+        Ok(Exited(0)) => (),
+        Ok(Exited(n)) => return Error("\(argv[0]) exited \(n): \(complaint(env, side))"),
+        Ok(_) => return Error("\(argv[0]) was killed: \(complaint(env, side))"),
+        Error(_) => return Error("\(argv[0]) did not end within \(timeout_s) s"),
+    }
+    let Some(ns) = ran else {
+        return Error("\(argv[0]) ended without a time")
+    }
+    let said = read(env, "\(side)/out", CAPTURE_MAX) ?=> |why| "\(argv[0]): \(why)"
+    Ok((said, float.from_int(ns)))
 }
 
-/// What a failed launch said, or what the shell said when it could not redirect.
-fn complaint(env: Env, side: String, shell: Bytes) -> String waits {
-    if !list.is_empty(shell) {
-        return tail(shell)
-    }
+fn complaint(env: Env, side: String) -> String waits {
     match read(env, "\(side)/err", 16777216u64) {
         Ok(s) => tail(string.into_bytes(take s)),
         Error(why) => why,
@@ -455,13 +545,69 @@ fn side_number(env: Env, side: String, name: String) -> Result[f64, String] wait
     }
 }
 
-fn wants_rss(row: workload.Row) -> bool {
+fn watch_of(env: Env, row: workload.Row) -> Watch waits {
+    let mut w = unwatched()
     for m in row.metrics {
-        if m.source == PeakRss {
-            return true
+        match m.source {
+            PeakRss => {
+                w.rss = true
+            },
+            PeakMemory => {
+                w.memory = true
+            },
+            Counter(e) => list.push(mut w.events, clone(e)),
+            _ => (),
         }
     }
-    false
+    if !list.is_empty(w.events) {
+        w.cpus = kernel_line(env, PERFORMANCE_CPUS, "")
+    }
+    w
+}
+
+/// What the script and the linked image left of one launch.
+fn recorded(
+    env: Env,
+    row: workload.Row,
+    watch: Watch,
+    side: String,
+    wall_ns: f64,
+    vars: List[(String, String)],
+) -> Result[List[(workload.Source, f64)], String] waits {
+    let mut out: List[(workload.Source, f64)] = [(Wall, wall_ns)]
+    if watch.rss {
+        list.push(mut out, (PeakRss, side_number(env, side, "rss")? * 1024.0))
+    }
+    if watch.memory {
+        list.push(mut out, (PeakMemory, side_number(env, side, "memory")?))
+    }
+    if !list.is_empty(watch.events) {
+        let raw = read(env, "\(side)/counts", 65536u64)?
+        let counts = host.counters.parse_either(raw, watch.events)
+            ?=> |e| "perf: \(host.counters.count_error_text(e))"
+        for c in counts {
+            list.push(mut out, (Counter(clone(c.event)), float.from_int(c.value)))
+        }
+    }
+    let Some(artifact) = row.artifact else {
+        return Ok(out)
+    }
+    let path = workload.fill([clone(artifact)], vars)[0]
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(env.root, mut raw, below(path), IMAGE_MAX)
+        ?=> |_| "cannot read the artifact \(path)"
+    let total: f64 = float.from_int(list.len(raw))
+    list.push(mut out, (Section("total"), total))
+    if host.elf.is_elf(raw) {
+        let s = host.elf.sizes(raw)?
+        for (
+            name,
+            n,
+        ) in [("text", s.text), ("rodata", s.rodata), ("data", s.data), ("debug", s.debug)] {
+            list.push(mut out, (Section(clone(name)), float.from_int(n)))
+        }
+    }
+    Ok(out)
 }
 
 fn sample(
@@ -477,24 +623,22 @@ fn sample(
         Some(s) => Some(workload.Server(argv: workload.fill(s.argv, vars), ready: clone(s.ready))),
         None => None,
     }
-    let rss = wants_rss(row)
-    let stdout = launch(env, dir, side, rss, server, workload.fill(arm.argv, vars), row.timeout_s)?
-    let got = judge.Sample(
-        wall_ns: side_number(env, side, "wall")?,
-        peak_rss_kib: if rss {
-            Some(side_number(env, side, "rss")?)
-        } else {
-            None
-        },
-        stdout: stdout,
-    )
+    if !list.is_empty(arm.before) {
+        let argv = workload.fill(arm.before, vars)
+        let _ = launch(env, dir, side, unwatched(), None, argv, PREPARE_S)
+            ?=> |why| "before: \(why)"
+    }
+    let watch = watch_of(env, row)
+    let argv = workload.fill(arm.argv, vars)
+    let (stdout, wall_ns) = launch(env, dir, side, watch, server, argv, row.timeout_s)?
+    let got = judge.Sample(around: recorded(env, row, watch, side, wall_ns, vars)?, stdout: stdout)
     let reading = judge.read(row, got)?
     if !list.is_empty(row.checks.verify) {
         save(env, side, "stdout", got.stdout)?
         let mut more = clone(vars)
         list.push(mut more, ("output", "\(side)/stdout"))
         let argv = workload.fill(row.checks.verify, more)
-        let _ = launch(env, dir, side, false, None, argv, row.timeout_s)
+        let _ = launch(env, dir, side, unwatched(), None, argv, PREPARE_S)
             ?=> |why| "verify refused the sample: \(why)"
     }
     Ok(reading)
@@ -579,6 +723,31 @@ fn line(parts: List[String]) -> String {
     out
 }
 
+/// The programs the runner itself needs for what the workload's rows record.
+fn outside(env: Env, f: Found) -> List[(String, List[String], String)] waits {
+    let mut all = unwatched()
+    for r in f.w.rows {
+        let w = watch_of(env, r)
+        all.rss = all.rss || w.rss
+        all.memory = all.memory || w.memory
+        for e in w.events {
+            list.push(mut all.events, clone(e))
+        }
+    }
+    let mut out: List[(String, List[String], String)] = list.new()
+    if all.rss {
+        list.push(mut out, ("GNU time", ["/usr/bin/time", "--version"], "GNU"))
+    }
+    if all.memory {
+        list.push(mut out, ("systemd-run", ["systemd-run", "--version"], "systemd"))
+    }
+    if !list.is_empty(all.events) {
+        list.push(mut out, ("perf", ["perf", "--version"], "perf version"))
+        list.push(mut out, ("setarch", ["setarch", "--version"], "util-linux"))
+    }
+    out
+}
+
 /// Why the workload cannot run here: every unmet prerequisite, or a failed setup step. Keeps
 /// what each prerequisite said of itself, which names the version.
 fn prepare(
@@ -589,18 +758,11 @@ fn prepare(
 ) -> Result[(), (judge.Status, String)] waits {
     directory(env, "\(work)/.runner") ?=> |why| judge.failed(why)
     let mut needs = clone(f.w.requires)
-    for r in f.w.rows {
-        if wants_rss(r) {
-            list.push(
-                mut needs,
-                workload.Need(
-                    name: "GNU time",
-                    argv: ["/usr/bin/time", "--version"],
-                    expect: "GNU",
-                ),
-            )
-            break
-        }
+    for (name, argv, expect) in outside(env, f) {
+        list.push(
+            mut needs,
+            workload.Need(name: clone(name), argv: clone(argv), expect: clone(expect)),
+        )
     }
     let mut unmet: List[String] = list.new()
     let mut tools: List[String] = list.new()
@@ -609,14 +771,16 @@ fn prepare(
         for a in workload.fill(n.argv, vars) {
             list.push(mut probe, clone(a))
         }
-        match launch(env, work, "\(work)/.runner", false, None, probe, 60u64) {
+        match launch(env, work, "\(work)/.runner", unwatched(), None, probe, 60u64) {
             Ok(
-                s,
+                (s, _),
             ) if string.contains(
                 s,
                 n.expect,
             ) => list.push(mut tools, "\(n.name): \(first_line(s))"),
-            Ok(s) => list.push(mut unmet, "needs \(n.name) (\(n.expect)); found \(first_line(s))"),
+            Ok(
+                (s, _),
+            ) => list.push(mut unmet, "needs \(n.name) (\(n.expect)); found \(first_line(s))"),
             Error(why) => list.push(mut unmet, "needs \(n.name) (\(n.expect)): \(why)"),
         }
     }
@@ -630,7 +794,7 @@ fn prepare(
         let _ = launch(
             env,
             work, "\(work)/.runner",
-            false,
+            unwatched(),
             None,
             workload.fill(argv, vars),
             PREPARE_S,
@@ -803,6 +967,13 @@ fn past(
     Ok((Some(judge.newest(seen, here)), "each row's newest ok measurement in \(results)\(left)"))
 }
 
+fn load1(env: Env) -> Option[f64] waits {
+    match std.string.split_once(kernel_line(env, "/proc/loadavg", ""), " ") {
+        Some((x, _)) => result.ok(std.float.parse64(x)),
+        None => None,
+    }
+}
+
 fn note(env: Env, text: String) waits {
     let _ = stderr.write(env.err, "\(text)\n")
 }
@@ -875,8 +1046,10 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
             }
             let mut measured: List[Result[List[List[f64]], String]] = list.new()
             let mut measured_at: Option[u64] = None
+            let mut load: Option[f64] = None
             if option.is_none(blocked) {
                 note(env, "\(id): \(r.samples) samples of \(list.len(r.arms)) engines")
+                load = load1(env)
                 measured = measure(env, r, work, vars)
                 measured_at = Some(now_s(env))
             }
@@ -921,6 +1094,10 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                             None => Some(b.landed_at),
                         },
                         measured_at: measured_at,
+                        config_epoch: f.w.config_epoch,
+                        load1: load,
+                        tier: clone(r.tier),
+                        scale: clone(r.scale),
                         status: status,
                         why: why,
                         last_ok: if list.is_empty(values) && status != NotRun {
