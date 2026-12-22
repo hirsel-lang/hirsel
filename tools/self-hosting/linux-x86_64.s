@@ -3083,7 +3083,17 @@
     cause 1, 0x776f6c667265764f, 8    # Overflow
     cause 2, 0x6d6954664f74754f, 9    # OutOfTime
     cause 3, 0x73646e756f42, 6        # Bounds
+    cmp edx, 4
+    jne .Lnot_unwrap
+    mov eax, 0x3ff000
+    mov rax, [rax+2240]               # native.FAIL_TEXT
+    test rax, rax
+    je .Lplain_unwrap
+    mov r9, [rax]
+    mov r10, [rax+8]
+.Lplain_unwrap:
     cause 4, 0x706172776e55, 6        # Unwrap
+.Lnot_unwrap:
     cmp edx, 5
     jne .Lnot_fail
     mov eax, 0x3ff000
@@ -3109,7 +3119,9 @@
     movabs rax, 0x292274726573
     mov [rsp+8], rax
     mov edx, 14
-    mov r9d, 0x3ff800
+    mov r9d, 0x3ff860
+    mov r10, [r9-96]
+    sub r9, r10
     jmp .Lcause_name
 .Lother_cause:
     cause 7, 0x7974696361706143, 8    # Capacity
@@ -3140,9 +3152,8 @@
 .Lcause_detail:
     test r9, r9
     je .Lcause_exit
-    mov rdx, [r9]
-    lea rsi, [r9+96]
-    sub rsi, rdx
+    mov rsi, r9
+    mov rdx, r10
     xor r9d, r9d
     jmp .Lcause_write
 .Lcause_exit:

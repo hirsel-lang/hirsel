@@ -150,9 +150,17 @@
     cbz x13, .Lcause
     ldp x1, x2, [x13]
     b .Lreport
-2:  cmp x10, #6
+2:  cmp x10, #4
+    b.ne 3f
+    ldr x13, [x12, #2240]
+    cbz x13, .Lcause
+    ldp x11, x12, [x13]
+    b .Lcause
+3:  cmp x10, #6
     b.ne .Lcause
-    add x11, x12, #2048             // native.ASSERTION
+    add x11, x12, #2144             // native.ASSERTION + 96
+    ldr x12, [x12, #2048]
+    sub x11, x11, x12
 .Lcause:
     adr x1, .Lcauses
 1:  ldrb w2, [x1], #1
@@ -180,9 +188,8 @@
     b .Lreport
 .Ldetail:
     cbz x11, .Lfailed
-    ldr x2, [x11]
-    add x1, x11, #96
-    sub x1, x1, x2
+    mov x1, x11
+    mov x2, x12
     mov x11, #0
     b .Lreport
 .Lfailed:

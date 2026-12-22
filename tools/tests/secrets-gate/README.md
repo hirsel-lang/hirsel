@@ -75,6 +75,7 @@ Nightly runs these:
 | `manifest_unbound` | A manifest that binds a program's secret to a file passes `check`, but `build` and `run` refuse it by name until the operator grants that secret. |
 | `wrap_only`, `sign_only`, `ticket_only` | A program whose only secret use is wrapping, signing or TLS tickets builds and runs. Wrapping and signing work with their own key and refuse another. A forged ticket, another key and a PSK the program sealed itself are refused. |
 | `rules` | `check --json` reports SECRET-1 and SECRET-2 at the offending line and column, and admits the same source without the offence. |
+| `failure_detail` | A failed unwrap writes the error it held, cut at 256 bytes and five nested values, with a secret as `[secret]`. A program that uses host capabilities and one that uses none write the same text. |
 | `redactor_type` | A package can name `secret.Redactor` in a signature, and can hold one only by moving it. |
 | `terminal` | `stdin.read_secret` reads one hidden line from a terminal into a usable key, and answers `NotTerminal` for other input. |
 
@@ -84,7 +85,6 @@ built from `680eae5712`. Move a check into the nightly step when it passes.
 | check | waits for |
 |---|---|
 | `terminal_encrypt` | `hirsel secret encrypt` reading a hidden line, as `set` does. It leaves echo on. |
-| `failure_detail` | the redacted payload in a failed unwrap's message. The compiler lowers `Unwrap` without a detail. |
 | `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
 | `certs_host` | the installed certificate host building. The compiler cannot link a revision of its `advertise`: `unsupported CoreIR expression` in `dns_route53.read_set`. |
 
