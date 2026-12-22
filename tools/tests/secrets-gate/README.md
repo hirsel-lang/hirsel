@@ -20,17 +20,23 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   "$(profile hirsel "$h")" "$(profile bash "$(realpath /usr/bin/bash)")" > "$work/exec.hdata"
 "$h" run tools/tests/secrets-gate --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
-  mac_sha256 mac_sha384 mac_sha512 protocols library render streams delivery grant grant_run terminal
+  mac_sha1 mac_sha256 mac_sha384 mac_sha512 digest base64 argon2id agreement protocols library \
+  render redactor streams delivery grant grant_run grant_empty grant_verify manifest_unbound \
+  runner_rights wrap_only sign_only ticket_only rules redactor_type terminal
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
-`inventory`, `terminal_set` and `app_manifest` all use the same state directory, so give each its
+`inventory`, `malformed`, `terminal_set`, `terminal_encrypt`, `terminal_binary` and `app_manifest`
+all use the same state directory, and `app_state` and `app_lifecycle` the same App. Give each its
 own work directory.
 
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
 operator's own host key. On a machine with a TPM, `hirsel secret init` seals that key with
-`systemd-creds`, which can need privileges. Nightly skips `state` and `inventory` there with a
-warning.
+`systemd-creds`, which can need privileges. Nightly skips `state`, `inventory`, `malformed`,
+`terminal_set`, `terminal_binary` and `app_state` there with a warning.
+
+Exact step charges and more HTTP delivery cases are laws in `core/std/tests` (`work_steps`,
+`http_client`), not checks here.
 
 Every command's output is searched for the synthetic operator values as text, hex and Base64.
 So is every file of a sealed state directory.
@@ -41,28 +47,38 @@ Nightly runs these:
 |---|---|
 | `state` | `hirsel secret` with `--state` seals, rotates, reopens and recovers a value across processes. A repeated set, a wrong generation, name, recipient or recovery key, an empty value and an escaping name are refused and leave every stored byte unchanged. Another host cannot open the state until it recovers it, and the recipient survives recovery. |
 | `inventory` | `hirsel secret status --json` lists each sealed name with its generation and no value. |
-| `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
+| `malformed` | An empty, truncated or foreign value entry makes `hirsel secret status --json` refuse and leaves every stored byte unchanged. The restored entry reads again. |
+| `terminal_set` | `hirsel secret set` reads a value typed at a terminal without showing it, and seals it. |
+| `terminal_binary` | `recovery-public`, `recover` and `set --encrypted` refuse a terminal instead of reading raw bytes from it. |
+| `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Another App, a copied workspace and a changed App directory are refused and change nothing. |
+| `mac_sha1`, `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 2202 or RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
+| `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed and has the known value. A secret for another use, or a use the derivation cannot give, is refused. |
+| `agreement` | One agreement key serves two exchanges, and both sides derive the same key each time. An unsupported use and an all-zero peer key are refused. |
 | `protocols` | Signing, wrapping, TLS server and ticket keys each refuse the other uses. A changed wrapped key does not open. |
 | `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
 | `render` | `secret.render` answers `[secret]` in a program that seals nothing for TLS. |
+| `redactor` | A redactor hides a secret and its Base64 form in a stream, also when split across writes. A secret for another use is refused. |
 | `streams` | SCRAM and bearer writes to a peer that is not a verified TLS stream send no byte. |
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
 | `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. |
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. |
+| `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
+| `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
+| `runner_rights` | `runner.secret_rights()` gives a program the key its launcher passed, under the launcher's policy. A truncated descriptor or one meant for another process refuses the start. |
+| `manifest_unbound` | A manifest that binds a program's secret to a file passes `check`, but `build` and `run` refuse it by name until the operator grants that secret. |
+| `wrap_only`, `sign_only`, `ticket_only` | A program whose only secret use is wrapping, signing or TLS tickets builds and runs. Wrapping and signing work with their own key and refuse another. A forged ticket, another key and a PSK the program sealed itself are refused. |
+| `rules` | `check --json` reports SECRET-1 and SECRET-2 at the offending line and column, and admits the same source without the offence. |
+| `redactor_type` | A package can name `secret.Redactor` in a signature, and can hold one only by moving it. |
 | `terminal` | `stdin.read_secret` reads one hidden line from a terminal into a usable key, and answers `NotTerminal` for other input. |
 
-The installed command does not serve these yet. Move a check into the nightly step when it passes.
+The installed command does not serve these yet. The list is from a run of every check on a compiler
+built from `680eae5712`. Move a check into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
-| `mac_sha1` | a Direct shell with sealed derivation |
-| `digest`, `argon2id`, `agreement` | a Direct shell with sealed derivation and reusable agreement keys |
-| `redactor` | a Direct shell with `secret.Redactor` |
-| `base64` | a Direct shell with sealed derivation and `secret.Redactor`, which shows the result |
-| `grant_verify` | the `verify` policy in a `Secret` build grant |
-| `terminal_set` | a hidden prompt in `hirsel secret set` |
-| `runner_rights` | `runner.secret_rights()` receiving a launcher's rights |
-| `app_lifecycle` | `hirsel secret --app`, then `--manifest` and `hirsel dev` |
+| `terminal_encrypt` | `hirsel secret encrypt` reading a hidden line, as `set` does. It leaves echo on. |
+| `failure_detail` | the redacted payload in a failed unwrap's message. The compiler lowers `Unwrap` without a detail. |
+| `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
 | `app_manifest` | `hirsel login --local`, then `hirsel secret --manifest` |
 
 `app_lifecycle` and `app_manifest` stop at their first missing command, so their later steps have
@@ -74,4 +90,4 @@ These have no positive check, because the installed command cannot do them at al
 |---|---|
 | `protected.qualified` | The runtime refuses every protected call. `library` checks only that a program cannot make one itself. |
 | a recorded run holding secrets | `hirsel run --record` is unavailable, so nothing shows yet that a recording omits them. |
-| sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` checks only that other keys are refused. |
+| sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
