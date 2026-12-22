@@ -776,7 +776,7 @@ pub fn ref_source(
         return Ok((resolve_object(mut repo, revision)?, None))
     }
     let base = string.slice(revision, 0, at)
-    let (hex, ambiguous) = resolve_name(mut repo, base, true)?
+    let (hex, ambiguous) = resolve_name(mut repo, base, true, AnyKind)?
     let id = if at == list.len(raw) {
         option.unwrap(object.parse(repo.format, hex))
     } else {
@@ -793,14 +793,29 @@ pub fn ref_source(
 }
 
 fn resolve(mut repo: Repository, name: String) -> Result[String, String] waits {
-    let (take hex, _) = resolve_name(mut repo, name, false)?
+    let (take hex, _) = resolve_name(mut repo, name, false, AnyKind)?
     Ok(take hex)
+}
+
+type Hint = AnyKind | ExactKind(object.Kind) | PeelKind(object.Kind)
+
+pub fn resolve_with_hint(
+    mut repo: Repository,
+    name: String,
+    kind: object.Kind,
+) -> Result[object.Id, String] waits {
+    if string.contains(name, "^") || string.contains(name, "~") || string.contains(name, ":") {
+        return resolve_object(mut repo, name)
+    }
+    let (hex, _) = resolve_name(mut repo, name, false, ExactKind(clone(kind)))?
+    Ok(option.unwrap(object.parse(repo.format, hex)))
 }
 
 fn resolve_name(
     mut repo: Repository,
     name: String,
     check_ambiguity: bool,
+    hint: Hint,
 ) -> Result[(String, bool), String] waits {
     let exact = if oid(repo.width, name) {
         let mut canonical = clone(name)
@@ -813,7 +828,7 @@ fn resolve_name(
         None
     }
     let mut packed = cached_refs(mut repo)
-    let result = resolve_from(mut repo, name, check_ambiguity, take exact, mut packed)
+    let result = resolve_from(mut repo, name, check_ambiguity, hint, take exact, mut packed)
     repo.packed = take packed
     take result
 }
@@ -849,6 +864,7 @@ fn resolve_from(
     mut repo: Repository,
     name: String,
     check_ambiguity: bool,
+    hint: Hint,
     take exact: Option[String],
     mut packed: Option[PackedRefs],
 ) -> Result[(String, bool), String] waits {
@@ -880,19 +896,64 @@ fn resolve_from(
     }
     if let Some(take id) = take first {
         if !full {
-            if let Ok(Some(_)) = resolve_prefix(mut repo, name) {
+            if let Ok(Some(_)) = resolve_prefix(mut repo, name, AnyKind) {
                 return Ok((take id, true))
             }
         }
         return Ok((take id, false))
     }
-    let Some(take id) = resolve_prefix(mut repo, name)? else {
+    let Some(take id) = resolve_prefix(mut repo, name, hint)? else {
         return Error("ambiguous revision")
     }
     Ok((take id, false))
 }
 
-fn resolve_prefix(mut repo: Repository, name: String) -> Result[Option[String], String] waits {
+fn prefix_match(mut repo: Repository, hex: String, hint: Hint) -> Result[bool, String] waits {
+    let candidate = load(mut repo, hex)?
+    match hint {
+        AnyKind => Ok(true),
+        ExactKind(kind) => Ok(candidate.kind == kind),
+        PeelKind(kind) => {
+            if candidate.kind != Tag {
+                return Ok(candidate.kind == kind || kind == Tree && candidate.kind == Commit)
+            }
+            let (
+                _,
+                value,
+            ) = peel(mut repo, clone(hex), take candidate, Untagged, hex)
+                ?=> |error| resolution_error(error)
+            Ok(value.kind == kind || kind == Tree && value.kind == Commit)
+        },
+    }
+}
+
+fn prefix_candidate(
+    mut first: Option[String],
+    mut others: Map[String, ()],
+    take id: String,
+    hint: Hint,
+) -> Result[bool, String] {
+    if let Some(old) = view first {
+        if old != id {
+            if let AnyKind = hint {
+                return Ok(false)
+            }
+            if map.len(others) >= OBJECT_LIMIT / 64 - 1 && !map.contains(others, id) {
+                return Error("too many Git abbreviation candidates")
+            }
+            map.insert(mut others, take id, ())
+        }
+    } else {
+        first = Some(take id)
+    }
+    Ok(true)
+}
+
+fn resolve_prefix(
+    mut repo: Repository,
+    name: String,
+    hint: Hint,
+) -> Result[Option[String], String] waits {
     let n = string.byte_len(name)
     if n < 4 || n >= repo.width * 2 {
         return Error("unknown revision")
@@ -905,6 +966,7 @@ fn resolve_prefix(mut repo: Repository, name: String) -> Result[Option[String], 
         }
     }
     let mut answer: Option[String] = None
+    let mut others: Map[String, ()] = map.new()
     let fan = string.slice(prefix, 0, 2)
     for (db, base) in repo.databases {
         let mut files: List[std.dir.Entry] = []
@@ -915,39 +977,54 @@ fn resolve_prefix(mut repo: Repository, name: String) -> Result[Option[String], 
         for file in files {
             let id = "\(fan)\(file.name)"
             if string.starts_with(id, prefix) && oid(repo.width, id) {
-                if let Some(prior) = view answer && prior != id {
+                if !prefix_candidate(mut answer, mut others, take id, hint)? {
                     return Ok(None)
                 }
-                answer = Some(take id)
             }
         }
     }
     ensure_indexes(mut repo)?
-    let Some(available) = view repo.indexes else {
-        return Error("cannot list Git packs")
-    }
-    let lower = if n % 2 == 0 {
-        result.unwrap(std.hex.decode_string(prefix))
-    } else {
-        result.unwrap(std.hex.decode_string("\(prefix)0"))
-    }
-    for index in available {
-        let start = prefix_start(index, repo.width, lower)
-        for i in start .. index.count {
-            let id = index_name(index, repo.width, i)
-            if !string.starts_with(id, prefix) {
-                break
+    {
+        let Some(available) = view repo.indexes else {
+            return Error("cannot list Git packs")
+        }
+        let lower = if n % 2 == 0 {
+            result.unwrap(std.hex.decode_string(prefix))
+        } else {
+            result.unwrap(std.hex.decode_string("\(prefix)0"))
+        }
+        for index in available {
+            let start = prefix_start(index, repo.width, lower)
+            for i in start .. index.count {
+                let id = index_name(index, repo.width, i)
+                if !string.starts_with(id, prefix) {
+                    break
+                }
+                if !prefix_candidate(mut answer, mut others, take id, hint)? {
+                    return Ok(None)
+                }
             }
-            if let Some(old) = view answer && old != id {
-                return Ok(None)
-            }
-            answer = Some(take id)
         }
     }
-    if let Some(take id) = take answer {
-        return Ok(Some(take id))
+    let Some(take first) = take answer else {
+        return Error("unknown revision")
     }
-    Error("unknown revision")
+    if map.len(others) == 0 {
+        return Ok(Some(take first))
+    }
+    let mut selected: Option[String] = None
+    if prefix_match(mut repo, first, hint)? {
+        selected = Some(take first)
+    }
+    for (hex, _) in others {
+        if prefix_match(mut repo, hex, hint)? {
+            if option.is_some(selected) {
+                return Ok(None)
+            }
+            selected = Some(clone(hex))
+        }
+    }
+    Ok(take selected)
 }
 
 pub fn abbreviate(mut repo: Repository, id: object.Id) -> Result[String, String] waits {
@@ -969,7 +1046,7 @@ pub fn abbreviate(mut repo: Repository, id: object.Id) -> Result[String, String]
     let full = object.hex(id)
     for n in order.max(7u64, digits) .. string.byte_len(full) {
         let prefix = string.slice(full, 0, n)
-        if let Some(found) = resolve_prefix(mut repo, prefix)? && found == full {
+        if let Some(found) = resolve_prefix(mut repo, prefix, AnyKind)? && found == full {
             return Ok(clone(prefix))
         }
     }
@@ -1359,7 +1436,28 @@ fn expression_object(
     while at < list.len(raw) && raw[at] != b'^' && raw[at] != b'~' {
         at += 1
     }
-    let mut id = resolve(mut repo, string.slice(revision, 0, at)) ?=> |why| InvalidName(clone(why))
+    let hint: Hint = if at == list.len(raw) {
+        match target {
+            Require(Commit) => PeelKind(Commit),
+            Require(Tree) => PeelKind(Tree),
+            _ => AnyKind,
+        }
+    } else {
+        let suffix = string.slice(revision, at, list.len(raw))
+        if string.starts_with(suffix, "^{tree}") {
+            PeelKind(Tree)
+        } else if string.starts_with(suffix, "^{") && !string.starts_with(suffix, "^{commit}") {
+            AnyKind
+        } else {
+            PeelKind(Commit)
+        }
+    }
+    let (
+        take base,
+        _,
+    ) = resolve_name(mut repo, string.slice(revision, 0, at), false, hint)
+        ?=> |why| InvalidName(clone(why))
+    let mut id = take base
     let mut obj = load(mut repo, id) ?=> |why| InvalidName(clone(why))
     let mut roots: Option[Map[String, ()]] = None
     while at < list.len(raw) {
