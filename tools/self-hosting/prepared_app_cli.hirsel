@@ -1527,13 +1527,8 @@ fn op_check_recipe(
             take why,
         ) => return app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
     }
-    let Some(root_fact) = app_review_core.find_recipe_owner_fact(summary, clone(req.key)) else {
+    if option.is_none(app_review_core.find_recipe_owner_fact(summary, clone(req.key))) {
         return app_review_core.err_key(op, "APP-CHECK", "missing recipe owner", clone(req.key), "")
-    }
-    let selector = if root_fact.kind == "Create" {
-        clone(root_fact.selector)
-    } else {
-        clone(root_fact.package)
     }
     let captured = match reviewed_capture(d, t, summary, req.archive) {
         Ok(take p) => take p,
@@ -1543,6 +1538,24 @@ fn op_check_recipe(
         why,
     ) = app_review_core.verify_activation_member(summary, captured.checked, req.key) {
         return app_review_core.err_key(op, "APP-STALE", why, req.key, "")
+    }
+    check_captured_recipe(summary, captured, req.key, recipe)
+}
+
+fn check_captured_recipe(
+    summary: app_review_core.CheckedPlanSummary,
+    captured: AppPlan,
+    key: String,
+    recipe: app_review_core.RecipeSummary,
+) -> app_review_core.WireReply {
+    let op = app_review_core.OP_CHECK_RECIPE
+    let Some(root_fact) = app_review_core.find_recipe_owner_fact(summary, clone(key)) else {
+        return app_review_core.err_key(op, "APP-CHECK", "missing recipe owner", clone(key), "")
+    }
+    let selector = if root_fact.kind == "Create" {
+        clone(root_fact.selector)
+    } else {
+        clone(root_fact.package)
     }
     let mut expected_sources: Map[String, (String, Inline[u8, 32])] = map.new()
     for (sel, p) in captured.packages {
@@ -1569,13 +1582,13 @@ fn op_check_recipe(
             op,
             "APP-CHECK",
             "missing captured recipe member",
-            clone(req.key),
+            clone(key),
             "",
         )
     }
     match app_review_core.check_recipe_for_summary(
         summary,
-        clone(req.key),
+        clone(key),
         clone(owner_pkg.id),
         clone(owner_pkg.grants),
         take root_fact,
@@ -1583,7 +1596,7 @@ fn op_check_recipe(
         recipe,
     ) {
         Ok(()) => app_review_core.ReplyCheckRecipeOk,
-        Error(take why) => app_review_core.err_key(op, "APP-CHECK", take why, clone(req.key), ""),
+        Error(take why) => app_review_core.err_key(op, "APP-CHECK", take why, clone(key), ""),
     }
 }
 
@@ -1846,6 +1859,37 @@ fn app_review_open_ws(d: Dir, workspace: String) -> Result[(Dir, String), String
     }
 }
 
+fn offline_recipes(
+    deploy: service_commands.Deployment,
+    mut plan: AppPlan,
+) -> Result[service_commands.RecipeLookup, (String, String)] waits {
+    let Some(path) = view deploy.code_store else {
+        return Ok(service_commands.RecipeLookup(checked: [], absent: []))
+    }
+    let (
+        store,
+        _,
+        _,
+    ) = driver_call.open_readonly_dir(clone(path)) ?=> |_| ("", "cannot open --code-store \(path)")
+    let summary = app_review_core
+        .parse_checked_plan_summary(string.as_bytes(render_plan_json(plan)))
+        ?=> |why| ("", why)
+    let read = scoped fn(hash: String) -> Result[Option[Bytes], String] waits {
+        compiler_flags_cli.stored_recipe(store, hash)
+    }
+    let check = scoped fn(key: String, raw: Bytes) -> Result[(), String] waits {
+        let recipe = app_review_core.decode_recipe_summary(raw)?
+        match check_captured_recipe(summary, plan, key, recipe) {
+            ReplyErr(diag: diag, ..) => Error(clone(diag.message)),
+            _ => Ok(()),
+        }
+    }
+    let mut unresolved = clone(plan.checked.unresolved)
+    let found = service_commands.resolve_recipes(plan.checked.recipes, mut unresolved, read, check)?
+    plan.checked.unresolved = take unresolved
+    Ok(take found)
+}
+
 pub fn offline_deploy(
     d: Dir,
     t: Dir,
@@ -1906,14 +1950,29 @@ pub fn offline_deploy(
             app_diag("APP-SELECT", why, plan.checked.key, "", None),
         )
     }
+    let lookup = match offline_recipes(deploy, mut plan) {
+        Ok(take found) => take found,
+        Error(
+            (key, why),
+        ) => return render_app_diag("deploy", json, app_diag("APP-CHECK", why, key, "", None)),
+    }
     if let Error(take diag) = revalidate_plan(d, plan) {
         return render_app_diag("deploy", json, take diag)
+    }
+    if let Some((at, why)) = service_commands.host_refusal(plan.checked.provenance) {
+        let (row, site) = view plan.checked.provenance[at]
+        return render_app_diag(
+            "deploy",
+            json,
+            app_plan_diag(app_review_core.diag("APP-CHECK", why, row.key, row.slot, [clone(site)])),
+        )
     }
     app_review_core.apply_release_settings(mut plan.checked, deploy.settings)
     let app = render_plan_json(plan)
     service_commands.offline_output(
         d,
         deploy,
+        lookup,
         json,
         app,
         render_inspect_text(plan),

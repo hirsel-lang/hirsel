@@ -130,7 +130,7 @@ app.new("sites", [
 - The configuration has no SDK, and `app.place` cannot name the same key with a package.
 - The plan records the declared list as the requested and permitted grants, and as the creation ceiling without the store `Dir` that each birth binds. The configuration is resolved without package evidence. `Exec` and `Foreign` still await operator approval, with the composition file as their origin.
 
-**Hosted release limits.** The checker accepts every form above. `hirsel deploy` refuses the forms the host cannot enforce, before it submits a revision:
+**Hosted release limits.** The checker accepts every form above. `hirsel deploy` refuses the forms the host cannot enforce, before it submits a revision. `hirsel deploy --plan --offline` refuses them too, with exit 1 and the declaration's source location:
 
 | Declaration | Refusal |
 |---|---|

@@ -2,6 +2,7 @@ pub type Deployment {
     target: String,
     recipes: Map[String, String],
     settings: List[String],
+    code_store: Option[String],
     plan_out: Option[String]
 }
 
@@ -101,9 +102,15 @@ fn deployment(
     if archive || string.ends_with(target, ".hdata") || map.contains(opts, "--source") {
         return Error("offline planning requires a local App composition")
     }
-    for flag in ["--group", "--context", "--request-id", "--package-store", "--code-store"] {
+    for flag in ["--group", "--context", "--request-id", "--package-store"] {
         if map.contains(opts, flag) {
             return Error("\(flag) is not supported in a local offline App review")
+        }
+    }
+    let code_store = optional(opts, "--code-store")
+    if let Some(path) = view code_store {
+        if path == "" || string.contains(path, "\0") {
+            return Error("--code-store requires a directory")
         }
     }
     app_review_core.sort_strings(mut settings)
@@ -111,6 +118,7 @@ fn deployment(
         target: take target,
         recipes: take recipes,
         settings: take settings,
+        code_store: take code_store,
         plan_out: optional(opts, "--plan-out"),
     )))
 }
@@ -153,9 +161,118 @@ pub fn bind_recipes(
     Ok(())
 }
 
+// Bound recipes the code store supplied and passed, and those it lacks.
+pub type RecipeLookup {
+    checked: List[String],
+    absent: List[(String, String)],
+}
+
+/// Read each bound recipe with `read` and check it against its member.
+/// A recipe the store lacks stays unverified. A damaged or unsuitable one
+/// refuses the plan.
+pub fn resolve_recipes(
+    slots: List[(String, Option[String])],
+    mut unresolved: List[String],
+    read: scoped fn(String) -> Result[Option[Bytes], String] waits,
+    check: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Result[RecipeLookup, (String, String)] waits {
+    let mut out = RecipeLookup(checked: [], absent: [])
+    for (key, bound) in slots {
+        let Some(hash) = bound else {
+            continue
+        }
+        let Some(raw) = read(hash) ?=> |why| (clone(key), why) else {
+            list.push(mut out.absent, (clone(key), clone(hash)))
+            continue
+        }
+        check(key, raw) ?=> |why| (clone(key), why)
+        list.push(mut out.checked, clone(key))
+    }
+    let mut open: List[String] = []
+    for issue in unresolved {
+        let mut settled = false
+        for key in out.checked {
+            if issue == "unverified recipe \(key)" {
+                settled = true
+            }
+        }
+        if !settled {
+            list.push(mut open, clone(issue))
+        }
+    }
+    unresolved = take open
+    Ok(take out)
+}
+
+fn recipe_report(deploy: Deployment, lookup: RecipeLookup) -> String {
+    let Some(store) = view deploy.code_store else {
+        return ""
+    }
+    if map.is_empty(deploy.recipes) {
+        return ""
+    }
+    let mut out = ",\"recipe_resolved\":\(list.is_empty(lookup.absent)),\"recipe_unresolved\":["
+    for i in 0u64 .. list.len(lookup.absent) {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "{\"recipe\":")
+        std.json.push_quoted(mut out, lookup.absent[i].0)
+        string.push(mut out, ",\"hash\":")
+        std.json.push_quoted(mut out, lookup.absent[i].1)
+        string.push(mut out, ",\"stores\":[")
+        std.json.push_quoted(mut out, store)
+        string.push(mut out, "]}")
+    }
+    string.push(mut out, "]")
+    out
+}
+
+/// The first declaration of a checked release that no host enforces, with the reason.
+pub fn host_refusal(
+    rows: List[(app_review_core.PlanFactJson, app_review_core.AppReviewSite)],
+) -> Option[(u64, String)] {
+    let mut facts: List[ReleaseFact] = []
+    for (row, _) in rows {
+        // A job is a program, so its row has no room.
+        let (kind, program): (ReleaseKind, bool) = match app_review_core.kind_json(row.kind) {
+            "Host" => (Hosted, row.program),
+            "Job" => (Hosted, true),
+            "Create" => (Creates, false),
+            "Rooms" => (Selects, false),
+            "Manage" => (Manages, false),
+            "Publications" => (Publishes, false),
+            "Surface" => (Surfaces, false),
+            _ => (Unlimited, false),
+        }
+        list.push(
+            mut facts,
+            ReleaseFact(
+                kind,
+                key: clone(row.key),
+                peer: clone(row.peer),
+                text: clone(
+                    if kind == Hosted {
+                        row.selector
+                    } else {
+                        row.value
+                    },
+                ),
+                program,
+                amount: row.amount,
+            ),
+        )
+    }
+    match check_release(facts) {
+        Ok(_) => None,
+        Error((at, take why)) => Some((at, take why)),
+    }
+}
+
 pub fn offline_output(
     d: Dir,
     deploy: Deployment,
+    lookup: RecipeLookup,
     json: bool,
     app: String,
     text: String,
@@ -169,10 +286,20 @@ pub fn offline_output(
         std.json.push_quoted(mut issues, unresolved[i])
     }
     string.push(mut issues, "]")
-    let report = "{\"v\":2,\"command\":\"deploy\",\"contract\":\"plan\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":{\"mode\":\"offline\",\"app\":\(app),\"unresolved\":\(issues)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    let report = "{\"v\":2,\"command\":\"deploy\",\"contract\":\"plan\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":{\"mode\":\"offline\",\"app\":\(app),\"unresolved\":\(issues)\(recipe_report(deploy, lookup))},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
     if let Some(path) = deploy.plan_out {
         if let Error(_) = new_common.create_exclusive(d, path, string.as_bytes(report)) {
-            return startup_cmds.install_failure_output("deploy", "plan", json, None, Class(Negative()), "io", Some("plan-out"), "cannot create a new --plan-out file", [])
+            return startup_cmds.install_failure_output(
+                "deploy",
+                "plan",
+                json,
+                None,
+                Class(Negative()),
+                "io",
+                Some("plan-out"),
+                "cannot create a new --plan-out file",
+                [],
+            )
         }
     }
     render.Output(
@@ -214,7 +341,22 @@ fn installation_alias(alias: String) -> bool {
 // checked before any host authority is sought, and only an offline plan of a
 // local App archive runs without the host.
 pub fn instance_update(cmd: table.Command, req: parse.Request) -> Result[InstanceUpdate, String] {
-    let allowed: List[String] = ["--instance", "--root", "--plan", "--plan-out", "--recipe", "--code-store", "--context", "--request-id", "--set", "--package-store", "--offline", "--json"]
+    let allowed: List[
+        String,
+    ] = [
+        "--instance",
+        "--root",
+        "--plan",
+        "--plan-out",
+        "--recipe",
+        "--code-store",
+        "--context",
+        "--request-id",
+        "--set",
+        "--package-store",
+        "--offline",
+        "--json",
+    ]
     let mut opts: Map[String, String] = map.new()
     for given in req.options {
         let flag = view cmd.options[given.option].names[0]
@@ -275,13 +417,26 @@ pub fn instance_update(cmd: table.Command, req: parse.Request) -> Result[Instanc
         if !string.ends_with(target, ".hpkg") {
             return Error("a static installation review requires a local .hpkg App archive")
         }
-        for flag in ["--recipe", "--code-store", "--context", "--request-id", "--set", "--package-store"] {
+        for flag in [
+            "--recipe",
+            "--code-store",
+            "--context",
+            "--request-id",
+            "--set",
+            "--package-store",
+        ] {
             if map.contains(opts, flag) {
                 return Error("\(flag) is not supported in a static installation review")
             }
         }
     }
-    Ok(InstanceUpdate(alias: take alias, target: take target, offline, root, plan_out: optional(opts, "--plan-out")))
+    Ok(InstanceUpdate(
+        alias: take alias,
+        target: take target,
+        offline,
+        root,
+        plan_out: optional(opts, "--plan-out"),
+    ))
 }
 
 fn json_strings(items: List[String]) -> String {
@@ -330,19 +485,48 @@ pub fn instance_report(
     std.json.push_quoted(mut out, st.scoped_name)
     string.push(mut out, ",\"version\":")
     std.json.push_quoted(mut out, st.version)
-    string.push(mut out, "},\"previous\":null,\"hold\":\"installation receipt and authenticated floor required\",\"added\":\(json_strings(added)),\"carried\":[],\"reviewable\":false,\"unresolved\":[\"host predecessor\",\"release lineage\",\"version precedence\"]}")
+    string.push(
+        mut out, "},\"previous\":null,\"hold\":\"installation receipt and authenticated floor required\",\"added\":\(json_strings(added)),\"carried\":[],\"reviewable\":false,\"unresolved\":[\"host predecessor\",\"release lineage\",\"version precedence\"]}",
+    )
     Ok(take out)
 }
 
-pub fn instance_output(d: Dir, update: InstanceUpdate, json: bool, review: Result[String, String]) -> render.Output waits {
+pub fn instance_output(
+    d: Dir,
+    update: InstanceUpdate,
+    json: bool,
+    review: Result[String, String],
+) -> render.Output waits {
     let result = match review {
         Ok(r) => clone(r),
-        Error(why) => return startup_cmds.install_failure_output("update", "plan", json, None, Class(Negative()), "check_refused", None, clone(why), []),
+        Error(
+            why,
+        ) => return startup_cmds.install_failure_output(
+            "update",
+            "plan",
+            json,
+            None,
+            Class(Negative()),
+            "check_refused",
+            None,
+            clone(why),
+            [],
+        ),
     }
     let report = "{\"v\":2,\"command\":\"update\",\"contract\":\"plan\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Planned\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
     if let Some(path) = update.plan_out {
         if let Error(_) = new_common.create_exclusive(d, path, string.as_bytes(report)) {
-            return startup_cmds.install_failure_output("update", "plan", json, None, Class(Negative()), "io", Some("plan-out"), "cannot create a new --plan-out file", [])
+            return startup_cmds.install_failure_output(
+                "update",
+                "plan",
+                json,
+                None,
+                Class(Negative()),
+                "io",
+                Some("plan-out"),
+                "cannot create a new --plan-out file",
+                [],
+            )
         }
     }
     render.Output(
