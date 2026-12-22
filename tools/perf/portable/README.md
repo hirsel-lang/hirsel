@@ -209,6 +209,7 @@ workloads packed in it, so share it only with people who may see them.
   | `wall` | Monotonic time from start to exit |
   | `peak_rss` | The largest resident set of any one process, by GNU time |
   | `peak_memory` | The peak of the whole process tree, by its cgroup's `memory.peak`; not with `server` |
+  | `lower_codegen` | Elapsed nanoseconds for the compiler walk, from the combined phase or the sum of its separate lower and codegen phases |
   | `counter` | `path` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults` |
   | `section` | `path` is `total`, `text`, `rodata`, `data` or `debug` of the ELF file the row's `artifact` names |
   | `output` | A number in the JSON object on the last line of stdout, at the JSON pointer `path` |
