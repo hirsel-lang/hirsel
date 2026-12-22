@@ -1195,9 +1195,9 @@
     mov x0, #-95
     b .Ldo_done
 
-// Monotonic nanoseconds into x0 using 16 bytes at [sp], leaving 1e9 in x12.
-.macro monotonic error
-    mov w0, #6                      // CLOCK_MONOTONIC
+// Nanoseconds of a clock into x0 using 16 bytes at [sp], leaving 1e9 in x12.
+.macro clock_nanos clock, error
+    mov w0, #\clock
     mov x1, sp
     bl clock_gettime
     cbnz w0, \error
@@ -1205,6 +1205,10 @@
     movz x12, #0xca00
     movk x12, #0x3b9a, lsl #16
     madd x0, x0, x12, x1
+.endm
+
+.macro monotonic error
+    clock_nanos 6, \error           // CLOCK_MONOTONIC
 .endm
 
 // x20 points to the request; w0 holds the fd; [sp, #0..#23] holds timespec + pollfd.
@@ -1314,19 +1318,26 @@
     finish
 .endm
 
-.section .text.mono_ns,"ax"
+.macro clock_member clock
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #16
-    monotonic .Lclock_error
+    clock_nanos \clock, .Lclock_error\@
     add sp, sp, #16
     ldp x29, x30, [sp], #16
     finish
-.Lclock_error:
+.Lclock_error\@:
     add sp, sp, #16
     ldp x29, x30, [sp], #16
     mov x0, #0
     mov x1, #5
     ret
+.endm
+
+.section .text.mono_ns,"ax"
+    clock_member 6                  // CLOCK_MONOTONIC
+
+.section .text.boot_ns,"ax"
+    clock_member 4                  // CLOCK_MONOTONIC_RAW counts through sleep.
 
 .section .text.private_umask,"ax"
     stp x29, x30, [sp, #-16]!
