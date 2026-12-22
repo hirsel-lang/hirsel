@@ -1166,8 +1166,9 @@ The base concatenates these fields without padding or terminators.
   five borrowed buffer headers by pointer (program, args, env, dir, path),
   and a three-bit stream mask in stdin to stderr order. The loader must
   verify the grant, argument form, environment, image file and cwd beneath
-  the chosen root. Nonzero denies the call and leaves ownership with the
-  loader. Zero transfers a fresh connected Unix stream to Direct.
+  the chosen root. Nonzero refuses the call and leaves ownership with the
+  loader. All ones is `Denied`: the policy or the caller's data refuses it.
+  Any other value is the errno that Direct returns as `Other(errno)`. Zero transfers a fresh connected Unix stream to Direct.
 * The five plan words are the stream fd, borrowed cwd fd, body pointer,
   byte length and loader token. Both descriptors must be above 2. The
   body is the [helper](../hirsel-exec-helper/README.md) spawn tail starting

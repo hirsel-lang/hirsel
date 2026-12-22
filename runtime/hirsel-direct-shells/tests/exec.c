@@ -253,6 +253,11 @@ static void no_children(void) {
     assert(waitpid(-1,&status,WNOHANG) == -1 && errno == ECHILD);
 }
 
+static void refused(Process p, Word code) {
+    assert(!p.outcome.status && p.outcome.error == (4 | (code << 32)));
+    assert(!p.input && !p.output && !p.err);
+}
+
 static Word deadline(void) {
     struct timespec t;
     assert(!clock_gettime(CLOCK_MONOTONIC,&t));
@@ -330,8 +335,17 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
         *pin ^= 1;
     }
     assert(!chmod("exec-worker",0755));
-    assert(launch(ctx,14,"echo",7).outcome.error == 1);
-    assert(!chmod("exec-worker",0555));
+    refused(launch(ctx,14,"echo",7),EACCES);
+    assert(!chmod("exec-worker",0444));
+    refused(launch(ctx,14,"echo",7),EACCES);
+    assert(!chmod("exec-worker",0555) && !rename("exec-worker","exec-worker.real"));
+    refused(launch(ctx,14,"echo",7),ENOENT);
+    assert(!symlink("exec-worker.real","exec-worker"));
+    refused(launch(ctx,14,"echo",7),ELOOP);
+    assert(!rename("exec-worker.real","exec-worker"));
+    assert(!rename("exec-helper","exec-helper.real"));
+    refused(launch(ctx,14,"echo",7),ENOENT);
+    assert(!rename("exec-helper.real","exec-helper"));
     no_children();
     Process p = launch(ctx,14,"echo",7);
     Word proc = ok(p.outcome);
@@ -394,7 +408,7 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
 static uint8_t installed(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(!chmod("../exec-worker",0755));
-    assert(launch(ctx,14,"exit",0).outcome.error == 1);
+    refused(launch(ctx,14,"exit",0),EACCES);
     assert(!chmod("../exec-worker",0555));
     no_children();
     Process p = launch(ctx,14,"exit",0);

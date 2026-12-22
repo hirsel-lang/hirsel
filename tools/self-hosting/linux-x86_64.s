@@ -575,7 +575,8 @@
     syscall
     test rax, rax
     js .Limage_error
-    mov edx, [rbp-120]
+    mov rdx, [rbp-120]
+    mov [rbx+24], rdx
     and edx, 0xf000
     cmp edx, 0x8000
     jne .Limage_error
@@ -4707,7 +4708,8 @@
     syscall
     test rax, rax
     js .Lpolicy_close
-    mov edx, [rbp-120]
+    mov rdx, [rbp-120]
+    mov [rbx+24], rdx
     and edx, 0xf000
     cmp edx, 0x8000
     jne .Lpolicy_close
