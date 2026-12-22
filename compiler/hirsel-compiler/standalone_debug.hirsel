@@ -232,8 +232,11 @@ fn x86_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
 }
 
 const ARM_PUSH_PAIR: u32 = 0xA9BF7BFD
+
 const ARM_SET_FRAME: u32 = 0x910003FD
+
 const ARM_POP_PAIR: u32 = 0xA8C17BFD
+
 const ARM_RETURN: u32 = 0xD65F03C0
 
 // The same for a body that opens with `stp x29, x30, [sp, #-16]!; mov x29, sp` and leaves
@@ -536,16 +539,6 @@ fn prologue_frame(code: Bytes, from: u64) -> u64 {
 /// largest first and then by name: a selected function's planned frame, which the
 /// The plan check proves its emitted prologue reserves, or a hand-written routine's
 /// prologue read back. Members that are not one whole function are left out.
-pub fn frame_reports(
-    m: source.syntax.Module,
-    c: check.Checked,
-    s: native.Session,
-    image: Bytes,
-    report_moves: bool,
-) -> Result[(List[(String, u64, String)], Option[(String, Bytes)]), String] {
-    Ok((frame_census(m, c, s, image, report_moves)?, remarks_sidecar(m, c, s, image)?))
-}
-
 pub fn frame_census(
     m: source.syntax.Module,
     c: check.Checked,
@@ -566,7 +559,7 @@ pub fn frame_census(
     if report_moves
         && !list.is_empty(link.members)
         && link.members[0].header.target == member.X86_64Linux {
-        let (offset, size) = evidence.placed_text(image)?
+        let (offset, size, _) = evidence.placed_text(image)?
         if size < list.len(link.image) {
             return Error("placed text is shorter than the checked link")
         }
@@ -646,18 +639,20 @@ pub fn remarks_json(
     s: native.Session,
     image: Bytes,
 ) -> Result[Bytes, String] {
-    let rows = source_remarks(m, c, s, image)?
+    let mut work = lower.no_passes()
+    let rows = source_remarks(m, c, s, image, mut work)?
     Ok(evidence.remarks_json(rows))
 }
 
-/// A frame-report build's detached debug file for an ELF image: its build-id,
+/// A `--report-frames` or `--prof-markers` build's detached debug file for an ELF image: its build-id,
 /// DWARF and `.debug_hirsel_remarks` rows with each named definition's traced
-/// forwarding decisions and static native cost sites.
+/// forwarding decisions and static native cost sites. `work` gets the attribution's own row.
 pub fn remarks_sidecar(
     m: source.syntax.Module,
     c: check.Checked,
     s: native.Session,
     image: Bytes,
+    mut work: lower.Passes,
 ) -> Result[Option[(String, Bytes)], String] {
     if list.len(image) < 4
         || image[0] != 0x7fu8
@@ -666,94 +661,8 @@ pub fn remarks_sidecar(
         || image[3] != b'F' {
         return Ok(None)
     }
-    let rows = source_remarks(m, c, s, image)?
+    let rows = source_remarks(m, c, s, image, mut work)?
     Ok(Some(evidence.detached_debug(image, evidence.remarks_json(rows))?))
-}
-
-fn source_remarks(
-    m: source.syntax.Module,
-    c: check.Checked,
-    s: native.Session,
-    image: Bytes,
-) -> Result[List[String], String] {
-    let mut rows: List[String] = ir.empty_list()
-    let Some(link) = native.checked_link(s) else {
-        return Ok(take rows)
-    }
-    let sources = evidence.forward_sources(m, c, s)?
-    let mut placed: Option[u64] = None
-    if !list.is_empty(link.members) && link.members[0].header.target == member.X86_64Linux {
-        let (offset, size) = evidence.placed_text(image)?
-        if size < list.len(link.image) {
-            return Error("placed text is shorter than the checked link")
-        }
-        placed = Some(offset + size - list.len(link.image))
-    }
-    let generated = check.generated_files(m)
-    let mut lines: List[List[u32]] = []
-    for k in 0u64 .. list.len(link.members) {
-        let mem = view link.members[k]
-        let Some(cs) = member.code_section(mem) else {
-            continue
-        }
-        for d in mem.defs {
-            if d.role != member.Code || d.section != cs || d.offset != 0 {
-                continue
-            }
-            let member.Function(id) = d.symbol else {
-                continue
-            }
-            let Some(slot) = ir.map_get(s.inputs.index, id) else {
-                continue
-            }
-            let input = view s.inputs.rows[slot]
-            let native.Named(unit: unit, name: name) = native.input_definition(input) else {
-                continue
-            }
-            let Some(
-                src,
-            ) = evidence.definition_source(
-                m,
-                mut lines,
-                generated,
-                int.widen(id),
-                unit,
-                name,
-            ) else {
-                continue
-            }
-            let b = native.input_body(input)
-            let sec = mem.sections[cs]
-            let traffic = if let Some(base) = placed && d.extent == sec.len {
-                Some(evidence.native_traffic(b, mem, image, base + link.starts[k] + sec.start)?)
-            } else {
-                None
-            }
-            let mut forwarding: List[lower.ForwardRemark] = ir.empty_list()
-            if let Some(report) = view s.inputs.forwarding {
-                if let Some(found) = map.get(report.rows, id) {
-                    forwarding = ir.dup(found)
-                }
-            }
-            let target = if member.is_arm64(mem.header.target) {
-                "aarch64"
-            } else {
-                "x86_64"
-            }
-            evidence.definition_rows(
-                mut rows,
-                src,
-                evidence.compiled_body(b)?,
-                target,
-                list.len(mem.exec.insns),
-                list.len(mem.exec.calls),
-                traffic,
-                forwarding,
-                sources,
-            )
-        }
-    }
-    Ok(take rows)
 }
 
 fn sort_functions(mut fs: List[DebugFunction]) {
@@ -781,6 +690,20 @@ type DebugSources {
     // The row of `bodies` and the first source byte of each definition, by task base.
     body_ids: Map[u64, u64],
     starts: Map[u64, Option[u32]],
+}
+
+fn debug_sources(m: source.syntax.Module) -> DebugSources {
+    DebugSources(
+        files: ir.empty_list(),
+        digests: ir.empty_list(),
+        ids: map.new(),
+        units: map.new(),
+        generated: check.generated_files(m),
+        lines: ir.empty_list(),
+        bodies: ir.empty_list(),
+        body_ids: map.new(),
+        starts: map.new(),
+    )
 }
 
 fn debug_file(m: source.syntax.Module, mut d: DebugSources, offset: u32) -> u64 {
@@ -889,14 +812,14 @@ fn debug_body(m: source.syntax.Module, c: check.Checked, mut d: DebugSources, ba
     id
 }
 
-// The place body site `site` names, and the embedded call it is inside.
-fn site_place(
+// Where body site `site` was written, the body it is in, and the embedded call that is.
+fn site_offset(
     m: source.syntax.Module,
     c: check.Checked,
     mut d: DebugSources,
     source: member.CodeSource,
     site: u32,
-) -> (DebugPlace, u64) {
+) -> (Option[u32], u64, u64) {
     let word: u64 = int.widen(site)
     let row = if list.is_empty(source.inlined) {
         0u64
@@ -913,6 +836,18 @@ fn site_place(
         Some(start) if at != 0 => Some(start + ir.narrow(at - 1)),
         _ => None,
     }
+    (offset, base, row)
+}
+
+// The place body site `site` names, and the embedded call it is inside.
+fn site_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut d: DebugSources,
+    source: member.CodeSource,
+    site: u32,
+) -> (DebugPlace, u64) {
+    let (offset, _, row) = site_offset(m, c, mut d, source, site)
     (debug_place(m, mut d, offset), row)
 }
 
@@ -969,17 +904,7 @@ pub fn debug_info(
     prefix_len: u64,
 ) -> ImageDebug {
     let runtime = direct.runtime_names()
-    let mut sources = DebugSources(
-        files: ir.empty_list(),
-        digests: ir.empty_list(),
-        ids: map.new(),
-        units: map.new(),
-        generated: check.generated_files(m),
-        lines: ir.empty_list(),
-        bodies: ir.empty_list(),
-        body_ids: map.new(),
-        starts: map.new(),
-    )
+    let mut sources = debug_sources(m)
     let mut functions: List[DebugFunction] = ir.empty_list()
     for k in 0u64 .. list.len(link.members) {
         if link.cells[k] == 0 {

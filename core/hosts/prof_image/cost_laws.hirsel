@@ -1,0 +1,203 @@
+// `prof costs`: estimates joined to observations through the emitted instructions.
+
+fn cost_remark(line: u32, outcome: String, details: String) -> image.SourceRemark {
+    image.SourceRemark(
+        def_path: "app/pick",
+        instance: "app/pick#1",
+        file: "src/app.hirsel",
+        line: line,
+        col: 9,
+        kind: "direct_copy",
+        outcome: clone(outcome),
+        count: 1,
+        details: "{\"scope\":\"static\",\"reason\":\"source_unchanged_while_used\",\(details)}",
+    )
+}
+
+fn copy_of(size: String, needed: String) -> String {
+    "\"cost\":{\"mechanism\":\"inline_copy\",\"copied_bytes\":\(size),\"needed_bytes\":\(needed)}"
+}
+
+// Line 7 owns two code ranges, line 8 the code between them, and nobody knows where line 9's
+// code is.
+fn cost_remarks() -> List[image.SourceRemark] {
+    [
+        cost_remark(
+            7,
+            "avoidable", "\"emitted\":[4198656,4198672,4198912,4198928],\(copy_of("416", "8"))",
+        ),
+        cost_remark(8, "required", "\"emitted\":[4198672,4198688],\(copy_of("null", "null"))"),
+        cost_remark(9, "unknown", "\"emitted\":null,\(copy_of("64", "null"))"),
+    ]
+}
+
+fn cost_row(r: prof_query.CostsResult, line: u32) -> View[prof_query.CostRow] in r {
+    for i in 0u64 .. list.len(r.rows.rows) {
+        if r.rows.rows[i].line == line {
+            return view r.rows.rows[i]
+        }
+    }
+    fail("no row for line \(line)")
+}
+
+fn cost_capture(counts: Option[Bytes]) -> hprof_format.Hprof {
+    let mut b = prof_import.new_builder(100)
+    let tid = prof_import.intern_thread(mut b, 100, "main", 0)
+    let mapping = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+    let pick = prof_import.intern_function(mut b, Some("app/pick"), "p", "app/pick", "hirsel")
+    let mut at = scoped fn(parent: Option[u64], rel: u64) -> u64 {
+        let frame = prof_import.intern_frame(
+            mut b,
+            Some(mapping),
+            Some(rel),
+            Some(pick),
+            None,
+            None,
+            None,
+            false,
+        )
+        prof_import.intern_callsite(mut b, parent, frame)
+    }
+    // The capture stores a caller as its return address less one, so 0x10f is a call that
+    // ends line 7's first range, and 0x110 is already line 8.
+    let outer = at(None, 0x104)
+    let call = at(Some(outer), 0x10f)
+    let below = at(Some(call), 0x900)
+    let beside = at(None, 0x110)
+    let second = at(None, 0x200)
+    let elsewhere = at(None, 0x210)
+    let mut id = 0u64
+    for (
+        site,
+        period,
+    ) in [(outer, 30u64), (below, 40u64), (beside, 5u64), (second, 10u64), (elsewhere, 15u64)] {
+        id += 1
+        list.push(
+            mut b.hprof.cpu_samples,
+            hprof_format.CpuSampleRow(
+                id: id,
+                ts_ns: id,
+                thread_id: tid,
+                cpu: Some(0),
+                task_id: None,
+                callsite_id: site,
+                raw_pc: 0,
+                event: "cycles",
+                period: period,
+                stack_root: "host",
+                unwind_status: "complete",
+            ),
+        )
+    }
+    for r in cost_remarks() {
+        list.push(
+            mut b.hprof.codegen_remarks,
+            hprof_format.CodegenRemarkRow(
+                function_id: pick,
+                file: clone(r.file),
+                line: r.line,
+                col: r.col,
+                kind: clone(r.kind),
+                outcome: clone(r.outcome),
+                evidence_level: "source_remark",
+                count: r.count,
+                details: clone(r.details),
+            ),
+        )
+    }
+    let mut p = result.unwrap(prof_import.finalize(take b, run_meta(1000)))
+    p
+        .code = hprof_format.CodeSection(
+        arch: "x86_64",
+        bases: [hprof_format.CodeBase(mapping_id: mapping, address: 0x401000)],
+        rows: [],
+        omitted: 0,
+    )
+    if let Some(raw) = counts {
+        result.unwrap(prof_rolling.add_execution_counts(mut p, raw, 1000))
+    }
+    take p
+}
+
+@test
+fn costs_observe_an_expression_at_its_own_instructions() {
+    let mut raw: Bytes = []
+    for n in [0x401100u64, 0x401110u64, 25u64, 3u64] {
+        list.put_word_le(mut raw, n)
+    }
+    let r = result.unwrap(prof_query.query_costs(cost_capture(Some(take raw)), 10))
+    // A recursive stack crosses line 7 twice and is one sample there.
+    let seven = option.unwrap(clone(cost_row(r, 7).observed))
+    assert(seven.own.samples == 2 && seven.own.period == 40)
+    assert(seven.with_callees.samples == 3 && seven.with_callees.period == 80)
+    assert(near(option.unwrap(seven.with_callees.share_pct), 80.0))
+    assert(seven.executions == Some(25) && seven.copied_bytes == Some(25 * 416))
+    // This run recorded no memory, which is not the same as no allocations.
+    assert(option.is_none(seven.allocations) && !r.memory_recorded)
+    let eight = option.unwrap(clone(cost_row(r, 8).observed))
+    assert(eight.with_callees.samples == 1 && eight.with_callees.period == 5)
+    // Its executions are known and its copy's size is not.
+    assert(eight.executions == Some(3) && option.is_none(eight.copied_bytes))
+    assert(option.is_none(cost_row(r, 9).observed))
+    assert(list.contains(r.warnings, "execution_counting_slowed_this_run"))
+}
+
+@test
+fn costs_nobody_observed_stay_unknown() {
+    let built = result.unwrap(prof_query.query_costs_static(cost_remarks(), 10))
+    for line in [7u32, 8u32, 9u32] {
+        assert(option.is_none(cost_row(built, line).observed))
+    }
+    let empty = result.unwrap(prof_query.query_costs_static([], 10))
+    assert(option.is_none(empty.outcomes))
+    // The kernel refused the one counter, so the capture has samples and no executions.
+    let mut raw: Bytes = []
+    list.put_word_le(mut raw, 0x401100u64)
+    list.put_word_le(mut raw, 0xffffffffffffffe4u64)
+    let refused = result.unwrap(prof_query.query_costs(cost_capture(Some(take raw)), 10))
+    let seven = option.unwrap(clone(cost_row(refused, 7).observed))
+    assert(seven.with_callees.samples == 3 && option.is_none(seven.executions))
+    assert(list.contains(refused.warnings, "execution_counts_unavailable"))
+    // Without the image's load address its samples cannot be placed.
+    let mut p = cost_capture(None)
+    p.code.bases = []
+    assert(option.is_none(cost_row(result.unwrap(prof_query.query_costs(p, 10)), 7).observed))
+}
+
+@test
+fn a_counted_position_names_its_expressions_first_instruction() {
+    let remarks = cost_remarks()
+    assert(
+        result
+            .unwrap(prof_rolling.resolve_counts(
+            remarks,
+            ["src/app.hirsel:7", "src/app.hirsel:8:9"],
+        ))
+            == [0x401100u64, 0x401110u64],
+    )
+    for bad in [
+        "src/app.hirsel:9",
+        "src/app.hirsel:7:8",
+        "src/app.hirsel:70",
+        "src/app.hirsel",
+        "src/app.hirsel:0",
+        ":7",
+    ] {
+        assert(result.is_err(prof_rolling.resolve_counts(remarks, [clone(bad)])))
+    }
+    let mut five: List[image.SourceRemark] = []
+    for i in 0u64 .. 5 {
+        let at = 4096 + i * 16
+        list.push(
+            mut five,
+            cost_remark(
+                7,
+                "unknown", "\"emitted\":[\(at),\(at + 8)],\(copy_of("\(i + 1)", "null"))",
+            ),
+        )
+    }
+    assert(result.is_err(prof_rolling.resolve_counts(five, ["src/app.hirsel:7"])))
+    list.truncate(mut five, 4)
+    assert(list.len(result.unwrap(prof_rolling.resolve_counts(five, ["src/app.hirsel:7"]))) == 4)
+}

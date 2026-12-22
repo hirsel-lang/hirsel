@@ -15,7 +15,7 @@ mkdir "$work/files"
 printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_CACHE_DIR", Fixed("%s"))], dirs: [("work", "%s")]))])\n' \
   "$h" "$HOME" "${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "$PWD/$work/files" > "$work/exec.hdata"
 "$h" run tools/tests/optimization --frozen --grant Tasks --grant Stderr \
-  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- hotspot rewrite release
+  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- hotspot costs rewrite release
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice.
@@ -25,6 +25,7 @@ Nightly runs these:
 | check | proves |
 |---|---|
 | `hotspot` | The kernel ranks first, its samples stay apart from its static cost, and the capture names the built image. Debug data of another image is refused and leaves no capture. A path that two files share is refused, and the full path selects one. |
+| `costs` | A copy the caller needs is `required`, and a copy made to read one word is not. Counted executions are exact, uncounted ones are null, and a file with no capture or no debug data never reports zero. |
 | `rewrite` | Replay alone never proves an equivalent rewrite. A wrong one gets an input that separates the two bodies. A loop stays unproved. Evidence from before a dependency changed, or with another rule, is refused. Gathering evidence leaves the ordinary image unchanged. |
 | `release` | A candidate with the same answers and more divisions shows a loss in samples and static cost, on the tuning input and on a held-out one. A later ordinary build reuses its artifact and is byte-identical. |
 

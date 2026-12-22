@@ -923,7 +923,8 @@ fn compile(b: ir.Body, id: u32) -> Result[member.Member, String] {
 // An unproved rewrite keeps the body as lowered, and malformed IR or a
 // failed check of the rewritten body stops the build.
 pkg fn compile_target(b: ir.Body, id: u32, target: member.Target) -> Result[member.Member, String] {
-    compile_target_mode(b, id, target, false)
+    let mut work = lower.no_passes()
+    compile_counted(b, id, target, false, mut work)
 }
 
 pkg fn compile_closed_target(
@@ -931,18 +932,22 @@ pkg fn compile_closed_target(
     id: u32,
     target: member.Target,
 ) -> Result[member.Member, String] {
-    compile_target_mode(b, id, target, true)
+    let mut work = lower.no_passes()
+    compile_counted(b, id, target, true, mut work)
 }
 
-fn compile_target_mode(
+fn compile_counted(
     b: ir.Body,
     id: u32,
     target: member.Target,
     closed: bool,
+    mut work: lower.Passes,
 ) -> Result[member.Member, String] {
     worklog.pass("simplify")
-    let simplified = match lower.simplify(b) {
-        Ok(take s) => s,
+    // A closed image has no memory for the processor answer a kernel's lookups read.
+    let kernels = !closed && !member.is_arm64(target)
+    let rewritten = match lower.compiled_body(b, kernels, mut work, clock_ns) {
+        Ok(take done) => take done,
         Error(take fault) => {
             let why = lower.rewrite_diagnostic(take fault)
             return Error(direct_error.stage_error(
@@ -954,21 +959,9 @@ fn compile_target_mode(
             ))
         }
     }
-    // A closed image has no memory for the processor answer a kernel's lookups read.
-    let kernels = if closed || member.is_arm64(target) {
-        None
-    } else {
-        match view simplified.body {
-            Some(rewritten) => lower.vector_kernels(rewritten),
-            None => lower.vector_kernels(b),
-        }
-    }
-    let mut item = match kernels {
-        Some(rewritten) => compile_selected(rewritten, id, target, closed)?,
-        None => match simplified.body {
-            Some(rewritten) => compile_selected(rewritten, id, target, closed)?,
-            None => compile_selected(b, id, target, closed)?,
-        },
+    let mut item = match view rewritten {
+        Some(w) => compile_selected(w, id, target, closed, mut work)?,
+        None => compile_selected(b, id, target, closed, mut work)?,
     }
     item.exec.source.base = b.source
     item.exec.source.inlined = clone(b.inlined)
@@ -984,8 +977,10 @@ fn compile_selected(
     id: u32,
     target: member.Target,
     closed: bool,
+    mut work: lower.Passes,
 ) -> Result[member.Member, String] {
     worklog.pass("select")
+    let mut at = clock_ns()
     if member.is_arm64(target) {
         let (take plan, take live) = match direct_aarch64.selection(b) {
             Ok(take selected) => take selected,
@@ -1001,9 +996,14 @@ fn compile_selected(
         if let Error(f) = direct_check.arm_plan(b, plan) {
             return Error(stage_error(id, target, "plan check", direct_error.check_fault_text(f)))
         }
+        lower.pass_emitted(mut work, lower.PASS_SELECT, b, 0, mut at, clock_ns)
         worklog.pass("aarch64.encode")
         return match direct_aarch64.encode_native(b, live, take plan, id, target) {
-            Ok(take m) => Ok(take m),
+            Ok(take m) => {
+                let size = list.len(m.bytes)
+                lower.pass_emitted(mut work, lower.PASS_ENCODE, b, size, mut at, clock_ns)
+                Ok(take m)
+            }
             Error(
                 f,
             ) => Error(stage_error(id, target, "encoding", direct_error.aarch64_encode_text(f))),
@@ -1028,6 +1028,7 @@ fn compile_selected(
             direct_error.plan_fault_text(f, b, plan),
         ))
     }
+    lower.pass_emitted(mut work, lower.PASS_SELECT, b, 0, mut at, clock_ns)
     worklog.pass("x86_64.encode")
     let encoded = if closed {
         x86_64.encode_closed(b, live, take plan, id)
@@ -1035,7 +1036,11 @@ fn compile_selected(
         x86_64.encode_native(b, live, take plan, id)
     }
     match encoded {
-        Ok(take m) => Ok(take m),
+        Ok(take m) => {
+            let size = list.len(m.bytes)
+            lower.pass_emitted(mut work, lower.PASS_ENCODE, b, size, mut at, clock_ns)
+            Ok(take m)
+        }
         Error(f) => Error(stage_error(id, target, "encoding", direct_error.x86_encode_text(f))),
     }
 }

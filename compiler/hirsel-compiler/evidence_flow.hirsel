@@ -1,0 +1,1255 @@
+// Where a compiled body's addresses point, what each callee does through its pointer
+// parameters, and what can change a value while a copy of it is in use. An answer is
+// exact, an upper bound, or a reason it is not known. Nothing here changes a body.
+
+const NO_ROOT: u64 = 0
+
+const FRAME: u64 = 1
+
+const NO_DEF: u64 = 18446744073709551615
+
+const OPEN_END: u64 = 18446744073709551615
+
+// Reasons, weakest first. From `CERTAIN` up the event happens on some path.
+const NO_REASON: u8 = 0
+
+const POSSIBLE_ALIAS: u8 = 1
+
+const RELEASE_MAY_END: u8 = 2
+
+const UNKNOWN_CALL: u8 = 3
+
+const PASSED_TO_WRITER: u8 = 4
+
+const CERTAIN: u8 = 10
+
+const SOURCE_RELEASED: u8 = 10
+
+const SOURCE_OVERWRITTEN: u8 = 11
+
+fn change_reason(code: u8) -> String {
+    if code == POSSIBLE_ALIAS {
+        "source_may_alias_a_write"
+    } else if code == RELEASE_MAY_END {
+        "release_may_end_source"
+    } else if code == UNKNOWN_CALL {
+        "unknown_call_may_change_source"
+    } else if code == PASSED_TO_WRITER {
+        "callee_may_change_source"
+    } else if code == SOURCE_RELEASED {
+        "source_released_while_used"
+    } else {
+        "source_changed_while_used"
+    }
+}
+
+// What a pointer was reached through: the frame, a value, a word loaded from memory, or data.
+type Object: key {
+    kind: u8,
+    id: u64,
+    at: u64,
+    part: u64
+}
+
+const VALUE_OBJECT: u8 = 2
+
+const LOADED_OBJECT: u8 = 3
+
+const DATA_OBJECT: u8 = 4
+
+// `at` bytes into object `root`. A nonzero `part` names a computed element, and the access
+// then lies somewhere in `lo .. hi`.
+type Spot: plain {
+    root: u64,
+    at: u64,
+    part: u64,
+    lo: u64,
+    hi: u64
+}
+
+fn no_spot() -> Spot {
+    Spot(root: NO_ROOT, at: 0, part: 0, lo: 0, hi: 0)
+}
+
+// Bytes `lo .. hi` of element `part` of an object, or of the object itself at part zero.
+type Extent: plain {
+    part: u64,
+    lo: u64,
+    hi: u64
+}
+
+// What a body does through one pointer parameter.
+type ParamUse {
+    reads: List[Extent],
+    writes: List[Extent],
+    // Why the bytes read are not all in `reads`, or empty.
+    open: String,
+    wild: bool,
+    // Whether it writes memory reached through the parameter's own pointers.
+    deep: bool,
+    frees: bool,
+    keeps: bool
+}
+
+fn unused_param() -> ParamUse {
+    ParamUse(
+        reads: ir.empty_list(),
+        writes: ir.empty_list(),
+        open: ir.empty_text(),
+        wild: false,
+        deep: false,
+        frees: false,
+        keeps: false,
+    )
+}
+
+fn unknown_param(reason: String) -> ParamUse {
+    let mut u = unused_param()
+    u.open = ir.dup(reason)
+    u.wild = true
+    u.deep = true
+    u.keeps = true
+    u
+}
+
+type BodyUse {
+    params: List[ParamUse],
+    allocates: u64,
+    shares: u64
+}
+
+type Facts {
+    b: ir.Body,
+    starts: List[u64],
+    def: List[u64],
+    live: List[bool],
+    block: List[u64],
+    targets: List[List[u64]],
+    objects: List[Object],
+    spots: List[Spot],
+    values: List[Spot],
+    // The value each computed element was indexed by.
+    // Each computed part: the part it was computed from and the value that chose it.
+    parts: Map[u64, (u64, u64)],
+    // The copy whose first or last operation each instruction is, for copies made whole.
+    begins: Map[u64, u64],
+    ends: Map[u64, u64],
+    params: List[u64],
+    cycles: Map[u64, bool]
+}
+
+pkg type Analysis {
+    pairs: Map[(u64, u64), u64],
+    uses: Map[u32, BodyUse],
+    active: Map[u32, bool],
+    // Instruction visits left for the image. A site met with none left is unknown.
+    budget: u64
+}
+
+pkg fn analysis() -> Analysis {
+    Analysis(pairs: map.new(), uses: map.new(), active: map.new(), budget: 400000000)
+}
+
+/// Whether the analysis ran out of work, so that later answers are `analysis_limit`.
+pkg fn exhausted(a: Analysis) -> bool {
+    a.budget == 0
+}
+
+fn pair(mut a: Analysis, x: u64, y: u64) -> u64 {
+    if let Some(id) = ir.map_get(a.pairs, (x, y)) {
+        return id
+    }
+    let id = map.len(a.pairs) + 1
+    ir.map_insert(mut a.pairs, (x, y), id)
+    id
+}
+
+fn runtime_call(b: ir.Body, row: ir.CallRow) -> Option[String] {
+    if let ir.Runtime(r) = row.callee {
+        return Some(runtime_word(b, r))
+    }
+    None
+}
+
+fn allocating_word(word: String) -> bool {
+    word == "list_new"
+        || word == "list_reserve"
+        || word == "map_alloc"
+        || word == "task_resource_alloc"
+        || word == "task_list_try_reserve"
+        || word == "task_map_try_alloc"
+        || string.starts_with(word, "task_") && string.ends_with(word, "_new")
+}
+
+fn sharing_word(word: String) -> bool {
+    string.starts_with(word, "task_") && string.ends_with(word, "_share")
+        || word == "live_secret_share"
+}
+
+fn releasing_word(word: String) -> bool {
+    word == "free"
+        || word == "free_list"
+        || word == "task_resource_free"
+        || word == "task_shared_release"
+        || string.ends_with(word, "_drop")
+        || string.ends_with(word, "arc_decrement")
+        || string.ends_with(word, "try_unwrap")
+        || word == "task_arc_decrement_for_replay"
+}
+
+// Checks and counters, which touch no memory a program can name.
+fn neutral_word(word: String) -> bool {
+    word == "task_stack_check"
+        || word == "task_tick"
+        || word == "task_work_steps"
+        || word == "narrow"
+        || word == "list_new"
+        || word == "fail_status"
+        || string.starts_with(word, "f32_")
+        || string.starts_with(word, "f64_")
+        || string.starts_with(word, "task_raise_")
+}
+
+fn frame_byte(f: Facts, slot: u64) -> u64 {
+    8 * (f.starts[list.len(f.starts) - 1] - f.starts[slot + 1])
+}
+
+fn constant_of(f: Facts, v: ir.ValueId) -> Option[u64] {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return None
+    }
+    match f.b.insts[k] {
+        ir.Const(bits: bits, ..) => Some(bits),
+        _ => None,
+    }
+}
+
+fn object_id(mut f: Facts, mut ids: Map[Object, u64], o: Object) -> u64 {
+    if let Some(id) = ir.map_get(ids, o) {
+        return id
+    }
+    let id = list.len(f.objects)
+    ir.push(mut f.objects, o)
+    ir.map_insert(mut ids, o, id)
+    id
+}
+
+type Resolver {
+    ids: Map[Object, u64],
+    bounds: Map[u32, u64],
+    spot_done: List[bool],
+    value_done: List[bool]
+}
+
+fn address_spot(mut a: Analysis, mut f: Facts, mut r: Resolver, x: ir.AddressId) -> Spot {
+    let i: u64 = int.widen(x.id)
+    if r.spot_done[i] {
+        return f.spots[i]
+    }
+    r.spot_done[i] = true
+    let row = f.b.addresses[i]
+    let mut s = match row.base {
+        ir.SlotBase(slot) => {
+            let at = frame_byte(f, int.widen(slot.id))
+            Spot(root: FRAME, at: at, part: 0, lo: 0, hi: 0)
+        }
+        ir.ValueBase(v) => value_spot(mut a, mut f, mut r, v),
+        ir.BaseAddress(y) => address_spot(mut a, mut f, mut r, y),
+        ir.DataBase(d) => {
+            let o = object_id(
+                mut f,
+                mut r.ids,
+                Object(kind: DATA_OBJECT, id: int.widen(d), at: 0, part: 0),
+            )
+            Spot(root: o, at: 0, part: 0, lo: 0, hi: 0)
+        }
+        _ => no_spot(),
+    }
+    for j in int.widen(row.steps.start) .. ir.end(row.steps) {
+        if s.root == NO_ROOT {
+            break
+        }
+        match f.b.steps[j] {
+            ir.Field(k) => {
+                s.at = int.wrapping_add(s.at, 8 * int.widen(k))
+            }
+            ir.Lane(offset: o, ..) => {
+                s.at = int.wrapping_add(s.at, int.widen(o))
+            }
+            ir.Deref => {
+                let o = object_id(
+                    mut f,
+                    mut r.ids,
+                    Object(kind: LOADED_OBJECT, id: s.root, at: s.at, part: s.part),
+                )
+                s = Spot(root: o, at: 0, part: 0, lo: 0, hi: 0)
+            }
+            ir.Index(v) | ir.Element(v) | ir.Byte(v) => {
+                s = computed(mut a, mut f, s, v, OPEN_END)
+            }
+        }
+    }
+    f.spots[i] = s
+    s
+}
+
+// `s` moved by a value that is not a constant, over at most `span` bytes.
+fn computed(mut a: Analysis, mut f: Facts, s: Spot, by: ir.ValueId, span: u64) -> Spot {
+    let part = pair(mut a, s.part, ir.value_name(by))
+    ir.map_insert(mut f.parts, part, (s.part, ir.value_name(by)))
+    let lo = if s.part == 0 {
+        s.at
+    } else {
+        s.lo
+    }
+    let end = if s.part == 0 {
+        s.at
+    } else {
+        s.hi
+    }
+    let hi = if span == OPEN_END || end == OPEN_END || end > OPEN_END - span {
+        OPEN_END
+    } else {
+        end + span
+    }
+    let at = if s.part == 0 {
+        0u64
+    } else {
+        s.at
+    }
+    Spot(root: s.root, at: at, part: part, lo: lo, hi: hi)
+}
+
+// The most a computed offset can add when its index was compared with a constant.
+fn index_span(f: Facts, r: Resolver, v: ir.ValueId) -> u64 {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return OPEN_END
+    }
+    let Some((index, stride)) = scaled(f, v) else {
+        return OPEN_END
+    }
+    if let Some(n) = ir.map_get(r.bounds, index.id) {
+        if stride != 0 && n <= OPEN_END / stride {
+            return n * stride
+        }
+    }
+    OPEN_END
+}
+
+// The value and constant whose product `v` is.
+fn scaled(f: Facts, v: ir.ValueId) -> Option[(ir.ValueId, u64)] {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return None
+    }
+    match f.b.insts[k] {
+        ir.Binary(op: ir.Mul, left: x, right: y, ..) => match constant_of(f, y) {
+            Some(n) => Some((x, n)),
+            None => match constant_of(f, x) {
+                Some(n) => Some((y, n)),
+                None => None,
+            },
+        },
+        ir.Binary(op: ir.Shl, left: x, right: y, ..) => match constant_of(f, y) {
+            Some(n) if n < 64 => Some((x, 1u64 << n)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+// The constant number of times block `body` runs with `counter` rising from zero by one.
+fn counted_runs(f: Facts, counter: ir.ValueId, body: u64) -> Option[u64] {
+    let ir.Jump(back) = f.b.blocks[body].term else {
+        return None
+    }
+    let head: u64 = int.widen(f.b.edges[int.widen(back.id)].target.id)
+    let row = f.b.blocks[head].params
+    let mut slot = 0u64
+    while slot < int.widen(row.len) && ir.param(f.b, head, slot) != counter {
+        slot += 1
+    }
+    if slot == int.widen(row.len) {
+        return None
+    }
+    let ir.Branch(condition: more, yes: yes, ..) = f.b.blocks[head].term else {
+        return None
+    }
+    let test = f.def[ir.value_name(more)]
+    if test == NO_DEF || int.widen(f.b.edges[int.widen(yes.id)].target.id) != body {
+        return None
+    }
+    let ir.Compare(op: ir.Lt, left: x, right: y, ..) = f.b.insts[test] else {
+        return None
+    }
+    if x != counter {
+        return None
+    }
+    for i in 0u64 .. list.len(f.b.edges) {
+        let e = f.b.edges[i]
+        if int.widen(e.target.id) != head {
+            continue
+        }
+        let arg = f.b.pool[int.widen(e.args.start) + slot]
+        if i == int.widen(back.id) {
+            let k = f.def[ir.value_name(arg)]
+            if k == NO_DEF {
+                return None
+            }
+            let ir.Binary(op: ir.Add, left: p, right: q, ..) = f.b.insts[k] else {
+                return None
+            }
+            if p != counter || constant_of(f, q) != Some(1) {
+                return None
+            }
+        } else if constant_of(f, arg) != Some(0) {
+            return None
+        }
+    }
+    constant_of(f, y)
+}
+
+fn value_spot(mut a: Analysis, mut f: Facts, mut r: Resolver, v: ir.ValueId) -> Spot {
+    let i = ir.value_name(v)
+    if r.value_done[i] {
+        return f.values[i]
+    }
+    r.value_done[i] = true
+    let k = f.def[i]
+    let mut s = no_spot()
+    let mut own = k == NO_DEF
+    if k != NO_DEF {
+        match f.b.insts[k] {
+            ir.Locate(address: x, ..) => {
+                s = address_spot(mut a, mut f, mut r, x)
+            }
+            ir.Read(address: x, ..) => {
+                let from = address_spot(mut a, mut f, mut r, x)
+                if from.root == NO_ROOT {
+                    own = true
+                } else {
+                    let o = object_id(
+                        mut f,
+                        mut r.ids,
+                        Object(kind: LOADED_OBJECT, id: from.root, at: from.at, part: from.part),
+                    )
+                    s = Spot(root: o, at: 0, part: 0, lo: 0, hi: 0)
+                }
+            }
+            ir.Binary(op: ir.Add, left: x, right: y, ..) => {
+                let left = value_spot(mut a, mut f, mut r, x)
+                let right = value_spot(mut a, mut f, mut r, y)
+                let (
+                    base,
+                    by,
+                ) = if left.root == NO_ROOT || right.root == FRAME && left.root != FRAME {
+                    (right, x)
+                } else {
+                    (left, y)
+                }
+                if base.root != NO_ROOT {
+                    s = match constant_of(f, by) {
+                        Some(n) => {
+                            let mut moved = base
+                            moved.at = int.wrapping_add(base.at, n)
+                            moved
+                        }
+                        None => {
+                            let span = index_span(f, r, by)
+                            computed(mut a, mut f, base, by, span)
+                        }
+                    }
+                }
+            }
+            ir.Call(..) => {
+                own = true
+            }
+            _ => {}
+        }
+    }
+    if own {
+        let o = object_id(mut f, mut r.ids, Object(kind: VALUE_OBJECT, id: i, at: 0, part: 0))
+        s = Spot(root: o, at: 0, part: 0, lo: 0, hi: 0)
+    }
+    f.values[i] = s
+    s
+}
+
+// Selection drops an operation whose result nothing uses, so it costs nothing.
+fn live_operations(b: ir.Body, def: List[u64]) -> List[bool] {
+    let n = list.len(b.insts)
+    let mut live: List[bool] = ir.empty_list()
+    ir.fill(mut live, n, false)
+    let mut address_def: List[u64] = ir.empty_list()
+    ir.fill(mut address_def, list.len(b.addresses), NO_DEF)
+    let mut pending: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let values: u64 = int.widen(b.values)
+    for k in 0u64 .. n {
+        let kept = match b.insts[k] {
+            ir.Const(..) | ir.Compare(..) | ir.Read(..) | ir.Locate(..) => false,
+            ir.Binary(fail: f, ..) => f != None,
+            ir.Place(address: x, fail: f) => {
+                address_def[int.widen(x.id)] = k
+                f != None
+            }
+            _ => true,
+        }
+        if kept {
+            live[k] = true
+            ir.operands(b, b.insts[k], mut pending, mut defs)
+        }
+    }
+    for i in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, i, mut pending)
+    }
+    while let Some(name) = ir.pop(mut pending) {
+        let k = if name < values {
+            def[name]
+        } else {
+            ir.address_operands(b, ir.AddressId(id: ir.narrow(name - values)), mut pending)
+            address_def[name - values]
+        }
+        if k != NO_DEF && !live[k] {
+            live[k] = true
+            ir.operands(b, b.insts[k], mut pending, mut defs)
+        }
+    }
+    live
+}
+
+fn facts(mut a: Analysis, take b: ir.Body) -> Facts {
+    let values: u64 = int.widen(b.values)
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, values, NO_DEF)
+    let mut bounds: Map[u32, u64] = map.new()
+    let mut uses: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(b.insts) {
+        let mut defs: List[u64] = ir.empty_list()
+        ir.clear(mut uses)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        for d in defs {
+            if d < values {
+                def[d] = k
+            }
+        }
+    }
+    let mut block: List[u64] = ir.empty_list()
+    ir.fill(mut block, list.len(b.insts), 0)
+    let mut targets: List[List[u64]] = ir.empty_list()
+    for i in 0u64 .. list.len(b.blocks) {
+        let mut out: List[u64] = ir.empty_list()
+        ir.successors(b, i, mut out)
+        for k in int.widen(b.blocks[i].insts.start) .. ir.end(b.blocks[i].insts) {
+            block[k] = i
+            if let Some(x) = ir.fail_of(b, b.insts[k]) {
+                ir.push(mut out, int.widen(x.id))
+            }
+        }
+        ir.push(mut targets, take out)
+    }
+    let live = live_operations(b, def)
+    let mut params: List[u64] = ir.empty_list()
+    if !list.is_empty(b.blocks) {
+        for i in 0u64 .. int.widen(b.blocks[0].params.len) {
+            ir.push(mut params, ir.value_name(ir.param(b, 0, i)))
+        }
+    }
+    let starts = direct.slot_starts(b)
+    let addresses = list.len(b.addresses)
+    let mut f = Facts(
+        b: take b,
+        starts: take starts,
+        def: take def,
+        live: take live,
+        block: take block,
+        targets: take targets,
+        objects: ir.empty_list(),
+        spots: ir.empty_list(),
+        values: ir.empty_list(),
+        parts: map.new(),
+        begins: map.new(),
+        ends: map.new(),
+        params: take params,
+        cycles: map.new(),
+    )
+    ir.push(mut f.objects, Object(kind: 0, id: 0, at: 0, part: 0))
+    ir.push(mut f.objects, Object(kind: 1, id: 0, at: 0, part: 0))
+    ir.fill(mut f.spots, addresses, no_spot())
+    ir.fill(mut f.values, values, no_spot())
+    for inst in f.b.insts {
+        if let ir.Compare(op: ir.Lt, left: x, right: y, ..) = inst {
+            if let Some(n) = constant_of(f, y) {
+                let most = match ir.map_get(bounds, x.id) {
+                    Some(m) if m > n => m,
+                    _ => n,
+                }
+                ir.map_insert(mut bounds, x.id, most)
+            }
+        }
+    }
+    let mut r = Resolver(
+        ids: map.new(),
+        bounds: take bounds,
+        spot_done: ir.empty_list(),
+        value_done: ir.empty_list(),
+    )
+    ir.fill(mut r.spot_done, addresses, false)
+    ir.fill(mut r.value_done, values, false)
+    for i in 0u64 .. addresses {
+        let _ = address_spot(mut a, mut f, mut r, ir.AddressId(id: ir.narrow(i)))
+    }
+    for i in 0u64 .. values {
+        let _ = value_spot(mut a, mut f, mut r, ir.ValueId(id: ir.narrow(i)))
+    }
+    f
+}
+
+fn spot_of(f: Facts, x: ir.AddressId) -> Spot {
+    f.spots[int.widen(x.id)]
+}
+
+fn value_at(f: Facts, v: ir.ValueId) -> Spot {
+    f.values[ir.value_name(v)]
+}
+
+fn argument_spot(f: Facts, x: ir.Arg) -> Spot {
+    match x {
+        ir.ByValue(v) => value_at(f, v),
+        ir.ByAddress(at) => spot_of(f, at),
+    }
+}
+
+fn access_width(b: ir.Body, x: ir.AddressId) -> u64 {
+    let row = b.addresses[int.widen(x.id)]
+    if row.steps.len != 0 {
+        if let ir.Lane(width: w, ..) = b.steps[ir.end(row.steps) - 1] {
+            return int.widen(w)
+        }
+        if let ir.Byte(_) = b.steps[ir.end(row.steps) - 1] {
+            return 1
+        }
+    }
+    8
+}
+
+// Whether `root` was reached through object `through`.
+fn reached(f: Facts, root: u64, through: u64) -> bool {
+    let mut at = root
+    while at != NO_ROOT {
+        if at == through {
+            return true
+        }
+        let o = f.objects[at]
+        at = if o.kind == LOADED_OBJECT {
+            o.id
+        } else {
+            NO_ROOT
+        }
+    }
+    false
+}
+
+fn outermost(f: Facts, root: u64) -> u64 {
+    let mut at = root
+    while f.objects[at].kind == LOADED_OBJECT {
+        at = f.objects[at].id
+    }
+    at
+}
+
+fn parameter_of(f: Facts, root: u64) -> Option[u64] {
+    let o = f.objects[root]
+    if o.kind == VALUE_OBJECT {
+        for i in 0u64 .. list.len(f.params) {
+            if f.params[i] == o.id {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+// Whether `root` is storage this body allocated itself.
+fn fresh(f: Facts, root: u64) -> bool {
+    let o = f.objects[outermost(f, root)]
+    if o.kind != VALUE_OBJECT || f.def[o.id] == NO_DEF {
+        return false
+    }
+    if let ir.Call(call: id) = f.b.insts[f.def[o.id]] {
+        if let Some(word) = runtime_call(f.b, f.b.calls[int.widen(id.id)]) {
+            return allocating_word(word)
+        }
+    }
+    false
+}
+
+// Whether two objects reached through different roots cannot overlap: one is the frame or
+// storage allocated here, or each comes from its own parameter.
+fn apart(f: Facts, x: u64, y: u64) -> bool {
+    let p = outermost(f, x)
+    let q = outermost(f, y)
+    if x == FRAME || y == FRAME {
+        return x != y
+    }
+    if p == q {
+        return false
+    }
+    fresh(f, x)
+        || fresh(f, y)
+        || parameter_of(f, p) != None && parameter_of(f, q) != None
+        || f.objects[p].kind == DATA_OBJECT
+        || f.objects[q].kind == DATA_OBJECT
+}
+
+// Whether control can pass from the end of block `from` back to it without running `stop`.
+fn repeats(mut f: Facts, from: u64, stop: u64) -> bool {
+    let key = from * (list.len(f.b.insts) + 1)
+        + if stop == NO_DEF {
+            list.len(f.b.insts)
+        } else {
+            stop
+        }
+    if let Some(known) = ir.map_get(f.cycles, key) {
+        return known
+    }
+    let held = if stop == NO_DEF {
+        NO_DEF
+    } else {
+        f.block[stop]
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(f.b.blocks), false)
+    let mut pending = ir.dup(f.targets[from])
+    let mut found = false
+    while let Some(i) = ir.pop(mut pending) {
+        if i == from {
+            found = true
+            break
+        }
+        if seen[i] || i == held {
+            continue
+        }
+        seen[i] = true
+        ir.extend(mut pending, f.targets[i])
+    }
+    if from == held {
+        found = false
+    }
+    ir.map_insert(mut f.cycles, key, found)
+    found
+}
+
+// Whether a computed element is a new one on each turn of a loop that `stop` is outside of.
+fn element_repeats(mut f: Facts, part: u64, stop: u64) -> bool {
+    if part == 0 {
+        return false
+    }
+    let Some((_, v)) = ir.map_get(f.parts, part) else {
+        return false
+    }
+    let k = f.def[v]
+    if k == NO_DEF {
+        return false
+    }
+    let at = f.block[k]
+    repeats(mut f, at, stop)
+}
+
+fn add_extent(mut out: List[Extent], e: Extent) {
+    if e.hi <= e.lo {
+        return
+    }
+    for i in 0u64 .. list.len(out) {
+        if out[i].part == e.part && out[i].lo <= e.lo && e.hi <= out[i].hi {
+            return
+        }
+        if out[i].part == e.part && e.lo <= out[i].hi && out[i].lo <= e.hi {
+            if e.lo < out[i].lo {
+                out[i].lo = e.lo
+            }
+            if e.hi > out[i].hi {
+                out[i].hi = e.hi
+            }
+            return
+        }
+    }
+    ir.push(mut out, e)
+}
+
+// The bytes `extents` cover, each once.
+fn extent_bytes(extents: List[Extent]) -> u64 {
+    let mut sorted = ir.dup(extents)
+    list.sort_stable(
+        mut sorted,
+        fn(x: Extent, y: Extent) -> Order {
+            if x.part != y.part {
+                order.compare(x.part, y.part)
+            } else {
+                order.compare(x.lo, y.lo)
+            }
+        },
+    )
+    let mut total = 0u64
+    let mut part = 0u64
+    let mut end = 0u64
+    for i in 0u64 .. list.len(sorted) {
+        let e = sorted[i]
+        if i == 0 || e.part != part {
+            part = e.part
+            end = e.lo
+        }
+        let from = if e.lo > end {
+            e.lo
+        } else {
+            end
+        }
+        if e.hi > from {
+            total += e.hi - from
+            end = e.hi
+        }
+    }
+    total
+}
+
+fn set_open(mut u: ParamUse, reason: String) {
+    if string.is_empty(u.open) {
+        u.open = ir.dup(reason)
+    }
+}
+
+// Reading `e` of an object already displaced by `s` within a parameter.
+fn shifted(mut a: Analysis, s: Spot, e: Extent) -> Extent {
+    let part = if s.part == 0 {
+        e.part
+    } else if e.part == 0 {
+        s.part
+    } else {
+        pair(mut a, s.part, e.part)
+    }
+    let hi = if e.hi == OPEN_END {
+        OPEN_END
+    } else {
+        int.wrapping_add(e.hi, s.at)
+    }
+    Extent(part: part, lo: int.wrapping_add(e.lo, s.at), hi: hi)
+}
+
+// The parameter an argument is read as, when the call passes one for one.
+fn callee_use(
+    mut a: Analysis,
+    s: native.Session,
+    row: ir.CallRow,
+    target: u32,
+    j: u64,
+) -> ParamUse {
+    body_use(mut a, s, target)
+    let Some(u) = map.get(a.uses, target) else {
+        return unknown_param("recursive_callee")
+    }
+    if list.len(u.params) != int.widen(row.args.len) {
+        return unknown_param("callee_shape")
+    }
+    clone(u.params[j])
+}
+
+fn body_use(mut a: Analysis, s: native.Session, id: u32) {
+    if ir.map_contains(a.uses, id) || ir.map_contains(a.active, id) {
+        return
+    }
+    let Some(slot) = ir.map_get(s.inputs.index, id) else {
+        return
+    }
+    let body = native.input_body(s.inputs.rows[slot])
+    if a.budget < list.len(body.insts) * 4 {
+        a.budget = 0
+        return
+    }
+    a.budget -= list.len(body.insts) * 4
+    ir.map_insert(mut a.active, id, true)
+    let mut f = facts(mut a, clone(body))
+    let found = summarize(mut a, s, mut f)
+    let _ = ir.map_remove(mut a.active, id)
+    map.insert(mut a.uses, id, take found)
+}
+
+fn summarize(mut a: Analysis, s: native.Session, mut f: Facts) -> BodyUse {
+    let mut out = BodyUse(params: ir.empty_list(), allocates: 0, shares: 0)
+    let mut whose: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(f.params) {
+        ir.push(mut out.params, unused_param())
+        let at = f.values[f.params[i]].root
+        ir.map_insert(mut whose, at, i)
+    }
+    for k in 0u64 .. list.len(f.b.insts) {
+        if !f.live[k] {
+            continue
+        }
+        match f.b.insts[k] {
+            ir.Read(address: x, ..) => {
+                let at = spot_of(f, x)
+                if let Some(p) = ir.map_get(whose, at.root) {
+                    if element_repeats(mut f, at.part, NO_DEF) {
+                        set_open(mut out.params[p], "indexed_in_a_loop")
+                    }
+                    let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x))
+                    add_extent(mut out.params[p].reads, e)
+                }
+            }
+            ir.Store(address: x, value: v) => {
+                let at = spot_of(f, x)
+                if let Some(p) = ir.map_get(whose, at.root) {
+                    let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x))
+                    add_extent(mut out.params[p].writes, e)
+                } else if let Some(p) = ir.map_get(whose, outermost(f, at.root)) {
+                    out.params[p].deep = true
+                }
+                if let Some(p) = ir.map_get(whose, value_at(f, v).root) {
+                    out.params[p].keeps = true
+                }
+            }
+            ir.Drop(address: x, ..) => {
+                if let Some(p) = ir.map_get(whose, outermost(f, spot_of(f, x).root)) {
+                    out.params[p].frees = true
+                }
+            }
+            ir.Call(call: id) => {
+                let row = f.b.calls[int.widen(id.id)]
+                call_use(mut a, s, mut f, whose, row, mut out)
+            }
+            _ => {}
+        }
+    }
+    for i in 0u64 .. list.len(f.b.blocks) {
+        let mut names: List[u64] = ir.empty_list()
+        ir.terminator_uses(f.b, i, mut names)
+        for name in names {
+            if name < int.widen(f.b.values) {
+                if let Some(p) = ir.map_get(whose, f.values[name].root) {
+                    out.params[p].keeps = true
+                    set_open(mut out.params[p], "address_returned")
+                }
+            }
+        }
+    }
+    out
+}
+
+fn call_use(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    whose: Map[u64, u64],
+    row: ir.CallRow,
+    mut out: BodyUse,
+) {
+    let word = runtime_call(f.b, row)
+    if let Some(w) = word {
+        if allocating_word(w) {
+            out.allocates += 1
+        } else if sharing_word(w) {
+            out.shares += 1
+        }
+        if neutral_word(w) {
+            return
+        }
+    } else if let ir.Direct(target) = row.callee {
+        body_use(mut a, s, target)
+        if let Some(u) = map.get(a.uses, target) {
+            out.allocates = int.saturating_add(out.allocates, u.allocates)
+            out.shares = int.saturating_add(out.shares, u.shares)
+        }
+    }
+    for j in 0u64 .. int.widen(row.args.len) {
+        let at = argument_spot(f, f.b.args[int.widen(row.args.start) + j])
+        if at.root == NO_ROOT {
+            continue
+        }
+        let own = ir.map_get(whose, at.root)
+        let Some(p) = ir.map_get(whose, outermost(f, at.root)) else {
+            continue
+        }
+        let u = match word {
+            Some(w) => runtime_use(f, w, row, j),
+            None => match row.callee {
+                ir.Direct(target) => callee_use(mut a, s, row, target, j),
+                _ => unknown_param("unknown_callee"),
+            },
+        }
+        if own == None {
+            if u.wild || u.deep || !list.is_empty(u.writes) {
+                out.params[p].deep = true
+            }
+            if u.frees {
+                out.params[p].frees = true
+            }
+            continue
+        }
+        if element_repeats(mut f, at.part, NO_DEF) && !list.is_empty(u.reads) {
+            set_open(mut out.params[p], "indexed_in_a_loop")
+        }
+        for e in u.reads {
+            let moved = shifted(mut a, at, e)
+            add_extent(mut out.params[p].reads, moved)
+        }
+        for e in u.writes {
+            let moved = shifted(mut a, at, e)
+            add_extent(mut out.params[p].writes, moved)
+        }
+        if !string.is_empty(u.open) {
+            set_open(mut out.params[p], u.open)
+        }
+        out.params[p].wild = out.params[p].wild || u.wild
+        out.params[p].deep = out.params[p].deep || u.deep
+        out.params[p].frees = out.params[p].frees || u.frees
+        out.params[p].keeps = out.params[p].keeps || u.keeps
+    }
+}
+
+// What a runtime operation does through argument `j`.
+fn runtime_use(f: Facts, word: String, row: ir.CallRow, j: u64) -> ParamUse {
+    let mut u = unused_param()
+    if neutral_word(word) || sharing_word(word) {
+        return u
+    }
+    if releasing_word(word) {
+        u.frees = true
+        return u
+    }
+    if word == "move_bytes" && row.args.len == 3 {
+        if j == 2 {
+            return u
+        }
+        let ir.ByValue(n) = f.b.args[int.widen(row.args.start) + 2] else {
+            return unknown_param("unknown_length")
+        }
+        match constant_of(f, n) {
+            Some(size) => {
+                let e = Extent(part: 0, lo: 0, hi: size)
+                if j == 0 {
+                    add_extent(mut u.writes, e)
+                } else {
+                    add_extent(mut u.reads, e)
+                }
+            }
+            None if j == 0 => {
+                u.wild = true
+            }
+            None => {
+                u.open = "unknown_length"
+            }
+        }
+        return u
+    }
+    if word == "list_reserve" || word == "task_list_try_reserve" {
+        if j == 0 {
+            // It moves the elements and rewrites the header.
+            add_extent(mut u.reads, Extent(part: 0, lo: 0, hi: 24))
+            add_extent(mut u.writes, Extent(part: 0, lo: 0, hi: 24))
+            u.deep = true
+        } else if j == 5 && word == "task_list_try_reserve" {
+            add_extent(mut u.writes, Extent(part: 0, lo: 0, hi: 16))
+        }
+        return u
+    }
+    if word == "task_shared_new" {
+        if j == 0 {
+            let mut size = OPEN_END
+            if let ir.ByValue(price) = f.b.args[int.widen(row.args.start) + 2] {
+                size = option.unwrap_or(constant_of(f, price), OPEN_END)
+            }
+            add_extent(mut u.reads, Extent(part: 0, lo: 0, hi: size))
+        } else if j == 1 {
+            add_extent(mut u.reads, Extent(part: 0, lo: 0, hi: 40))
+        }
+        return u
+    }
+    if word == "map_alloc" || word == "task_map_try_alloc" {
+        if j == 3 {
+            add_extent(mut u.writes, Extent(part: 0, lo: 0, hi: 16))
+        }
+        return u
+    }
+    if word == "same_bytes" || word == "write_bytes" || word == "utf8_valid" {
+        u.open = "unknown_length"
+        return u
+    }
+    unknown_param("runtime_operation")
+}
+
+fn overlap(at: Spot, width: u64, src: Spot, n: u64) -> bool {
+    let (lo, hi) = spot_range(at, width)
+    let (from, end) = spot_range(src, n)
+    lo < end && from < hi
+}
+
+fn spot_range(at: Spot, width: u64) -> (u64, u64) {
+    if at.part != 0 {
+        return (at.lo, at.hi)
+    }
+    (
+        at.at,
+        if at.at > OPEN_END - width {
+            OPEN_END
+        } else {
+            at.at + width
+        },
+    )
+}
+
+// What writing `width` bytes at `at` means for `n` bytes at `src`.
+fn write_change(f: Facts, at: Spot, width: u64, src: Spot, n: u64) -> u8 {
+    if f.objects[src.root].kind == DATA_OBJECT {
+        return NO_REASON
+    }
+    if at.root == NO_ROOT {
+        return POSSIBLE_ALIAS
+    }
+    if at.root == src.root {
+        if at.part != 0 && at.part == src.part {
+            let clear = at.at >= int.wrapping_add(src.at, n)
+                || src.at >= int.wrapping_add(at.at, width)
+            return if clear {
+                NO_REASON
+            } else {
+                SOURCE_OVERWRITTEN
+            }
+        }
+        if !overlap(at, width, src, n) {
+            return NO_REASON
+        }
+        return if at.part == 0 && src.part == 0 {
+            SOURCE_OVERWRITTEN
+        } else {
+            POSSIBLE_ALIAS
+        }
+    }
+    if apart(f, at.root, src.root) {
+        NO_REASON
+    } else {
+        POSSIBLE_ALIAS
+    }
+}
+
+// What instruction `k` can do to the `n` bytes at `src`.
+fn change_at(mut a: Analysis, s: native.Session, f: Facts, k: u64, src: Spot, n: u64) -> u8 {
+    if src.root == NO_ROOT {
+        return UNKNOWN_CALL
+    }
+    match f.b.insts[k] {
+        ir.Store(address: x, ..) => write_change(f, spot_of(f, x), access_width(f.b, x), src, n),
+        ir.Drop(address: x, ..) => released_change(f, spot_of(f, x), src),
+        ir.Call(call: id) => {
+            let row = f.b.calls[int.widen(id.id)]
+            let word = runtime_call(f.b, row)
+            if let Some(w) = word && (neutral_word(w) || sharing_word(w)) {
+                return NO_REASON
+            }
+            let mut worst = NO_REASON
+            for j in 0u64 .. int.widen(row.args.len) {
+                let at = argument_spot(f, f.b.args[int.widen(row.args.start) + j])
+                if at.root == NO_ROOT {
+                    continue
+                }
+                let u = match word {
+                    Some(w) => runtime_use(f, w, row, j),
+                    None => match row.callee {
+                        ir.Direct(target) => callee_use(mut a, s, row, target, j),
+                        _ => unknown_param("unknown_callee"),
+                    },
+                }
+                let found = argument_change(f, at, u, src, n)
+                if found > worst {
+                    worst = found
+                }
+            }
+            if worst == NO_REASON && word == None && src.root != FRAME {
+                match row.callee {
+                    ir.Direct(_) => {}
+                    _ => {
+                        worst = UNKNOWN_CALL
+                    }
+                }
+            }
+            worst
+        }
+        _ => NO_REASON,
+    }
+}
+
+fn released_change(f: Facts, at: Spot, src: Spot) -> u8 {
+    if at.root == NO_ROOT || f.objects[src.root].kind == DATA_OBJECT {
+        return NO_REASON
+    }
+    if at.root == src.root && src.root != FRAME
+        || at.root != FRAME && reached(f, src.root, at.root) {
+        return SOURCE_RELEASED
+    }
+    if at.root == FRAME {
+        // An aggregate released by address owns what its words point to.
+        let mut o = src.root
+        while f.objects[o].kind == LOADED_OBJECT {
+            if f.objects[o].id == FRAME && f.objects[o].at >= at.at {
+                return RELEASE_MAY_END
+            }
+            o = f.objects[o].id
+        }
+    }
+    if src.root == FRAME
+        || fresh(f, at.root)
+        || parameter_of(f, outermost(f, src.root)) != None
+            && parameter_of(f, outermost(f, at.root)) == None {
+        return NO_REASON
+    }
+    RELEASE_MAY_END
+}
+
+fn argument_change(f: Facts, at: Spot, u: ParamUse, src: Spot, n: u64) -> u8 {
+    let mut worst = NO_REASON
+    if u.frees {
+        worst = released_change(f, at, src)
+    }
+    let owner = at.root != src.root && reached(f, src.root, at.root)
+    if owner && at.root != FRAME && (u.wild || u.deep || !list.is_empty(u.writes)) {
+        return if worst > PASSED_TO_WRITER {
+            worst
+        } else {
+            PASSED_TO_WRITER
+        }
+    }
+    if owner && at.root == FRAME && (u.wild || u.deep) {
+        return PASSED_TO_WRITER
+    }
+    if at.root == src.root {
+        if u.wild {
+            // An object above the source cannot be bounded, so it may hold the source.
+            let (lo, _) = spot_range(at, 8)
+            let (_, end) = spot_range(src, n)
+            if lo < end && worst < PASSED_TO_WRITER {
+                worst = PASSED_TO_WRITER
+            }
+            return worst
+        }
+        for e in u.writes {
+            let mut to = at
+            to.at = int.wrapping_add(at.at, e.lo)
+            let found = if e.part != 0 {
+                POSSIBLE_ALIAS
+            } else {
+                write_change(f, to, e.hi - e.lo, src, n)
+            }
+            if found > worst {
+                worst = found
+            }
+        }
+        return worst
+    }
+    if (u.wild || u.deep || !list.is_empty(u.writes)) && !apart(f, at.root, src.root) {
+        if worst < POSSIBLE_ALIAS {
+            worst = POSSIBLE_ALIAS
+        }
+    }
+    worst
+}

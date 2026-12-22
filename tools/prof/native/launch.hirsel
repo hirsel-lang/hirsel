@@ -139,8 +139,11 @@ pub fn hirsel_core_prof_run(
     status: u64,
     flight: u64,
     heap: u64,
+    counts: u64,
 ) -> u64 noalloc {
     let buf = ring + 168
+    let counters = rt.stack_alloc(48, 8)
+    rt.zero(counters, 48)
     let mut rc = rt.syscall(53, 1, 0x80005, 0, buf)
     if rc == 0 {
         let gate = rt.load32(buf)
@@ -212,6 +215,9 @@ pub fn hirsel_core_prof_run(
                 rt.store64(flight + 456, start)
                 rc = open_cuts(flight)
             }
+            if rc == 0 && counts != 0 {
+                rc = count_hold(pid, counts, counters)
+            }
             if rc == 0 {
                 if rt.syscall(44, gate, buf, 1, 0x4000, 0, 0) != 1 {
                     rc = 0 - 5
@@ -223,6 +229,9 @@ pub fn hirsel_core_prof_run(
                         rc = 0 - 5
                     }
                 }
+            }
+            if rc == 0 && counts != 0 {
+                rc = count_start(pid, image, counts, counters)
             }
             if rc == 0 {
                 if sampled || flight != 0 {
@@ -279,6 +288,9 @@ pub fn hirsel_core_prof_run(
                     )
                 }
             }
+            if rc == 0 && counts != 0 {
+                rc = count_finish(counts, counters)
+            }
             if !plain {
                 close_file(pidfd)
             }
@@ -290,6 +302,142 @@ pub fn hirsel_core_prof_run(
             }
         }
         let closed_gate = rt.syscall(3, gate)
+    }
+    rc
+}
+
+// Execution counts of source expressions, kept in hardware breakpoints so the guest runs the
+// same code it always does. `counts` holds one image address per expression from the checked
+// reader. `count_finish` appends one result for each: a count, or the errno that prevented it.
+// `counters`: +0 how many, +8 why nothing can be counted, +16 up to four descriptors.
+//
+// Stop the child at its exec, when its load address is known and none of its code has run.
+@private_kernel
+fn count_hold(pid: u64, counts: u64, counters: u64) -> u64 noalloc {
+    let size = rt.syscall(8, counts, 0, 2)
+    if size == 0 || size > 32 || (size & 7) != 0 {
+        0 - 71
+    } else {
+        rt.store64(counters, size >> 3)
+        // PTRACE_SEIZE with PTRACE_O_TRACEEXEC and PTRACE_O_EXITKILL
+        rt.store64(counters + 8, rt.syscall(101, 0x4206, pid, 0, 0x100010))
+        0
+    }
+}
+
+@private_kernel
+fn count_start(pid: u64, image: u64, counts: u64, counters: u64) -> u64 noalloc {
+    let mut rc = 0
+    if rt.load64(counters + 8) == 0 {
+        let buf = rt.stack_alloc(1024, 8)
+        let mut stopped = rt.syscall(61, pid, buf, 0x40000000, 0)
+        while stopped == 0 - 4 {
+            stopped = rt.syscall(61, pid, buf, 0x40000000, 0)
+        }
+        // SIGTRAP with PTRACE_EVENT_EXEC
+        if stopped != pid || rt.load32(buf) != 0x4057f {
+            rc = 0 - 5
+        } else {
+            let base = load_base(pid, image, buf)
+            let mut i = 0
+            while i < rt.load64(counters) && rc == 0 {
+                if rt.syscall(17, counts, buf, 8, i * 8) != 8 {
+                    rc = 0 - 5
+                } else {
+                    rt.store64(
+                        counters + 16 + i * 8,
+                        if rt.sys_errno(base) != 0 {
+                            base
+                        } else {
+                            count_open(pid, base + rt.load64(buf))
+                        },
+                    )
+                }
+                i = i + 1
+            }
+            let resumed = rt.syscall(101, 17, pid, 0, 0)
+            if rc == 0 {
+                rc = resumed
+            }
+        }
+    }
+    rc
+}
+
+// The address the kernel loaded the image's address 0 at: AT_ENTRY less the entry it names.
+@private_kernel
+fn load_base(pid: u64, image: u64, buf: u64) -> u64 noalloc {
+    // /proc/%lu/auxv
+    rt.store64(buf, 0x6c252f636f72702f)
+    rt.store64(buf + 8, 0x767875612f75)
+    let n = c.snprintf(buf + 32, 64, buf, pid)
+    let fd = open_file(0 - 100, buf + 32)
+    let mut rc = fd
+    if rt.sys_errno(fd) == 0 {
+        let size = rt.syscall(0, fd, buf, 1024)
+        close_file(fd)
+        let mut at = 0
+        rc = 0 - 5
+        while size <= 1024 && at + 16 <= size {
+            if rt.load64(buf + at) == 9 {
+                let entry = rt.load64(buf + at + 8)
+                rc = if rt.syscall(17, image, buf, 8, 24) == 8 {
+                    entry - rt.load64(buf)
+                } else {
+                    0 - 5
+                }
+                at = size
+            }
+            at = at + 16
+        }
+    }
+    rc
+}
+
+// One user-mode execution breakpoint for every thread of the process.
+@private_kernel
+fn count_open(pid: u64, address: u64) -> u64 noalloc {
+    let attr = rt.stack_alloc(96, 8)
+    rt.zero(attr, 96)
+    rt.store32(attr, 5)
+    rt.store32(attr + 4, 96)
+    // inherit, exclude_kernel, exclude_hv, inherit_thread
+    rt.store64(attr + 40, 0x800000062)
+    rt.store32(attr + 52, 4)
+    rt.store64(attr + 56, address)
+    rt.store64(
+        attr + 64,
+        if rt.linux_arm64() == 1 {
+            4
+        } else {
+            8
+        },
+    )
+    rt.syscall(298, attr, pid, 0 - 1, 0 - 1, 8)
+}
+
+@private_kernel
+fn count_finish(counts: u64, counters: u64) -> u64 noalloc {
+    let buf = rt.stack_alloc(16, 8)
+    let count = rt.load64(counters)
+    let mut rc = 0
+    let mut i = 0
+    while i < count {
+        let fd = rt.load64(counters + 16 + i * 8)
+        if rt.load64(counters + 8) != 0 {
+            rt.store64(buf, rt.load64(counters + 8))
+        } else if rt.sys_errno(fd) != 0 {
+            rt.store64(buf, fd)
+        } else {
+            if rt.syscall(0, fd, buf, 8) != 8 {
+                rt.store64(buf, 0 - 5)
+            }
+            close_file(fd)
+        }
+        if rt.syscall(18, counts, buf, 8, (count + i) * 8) != 8 {
+            rc = 0 - 5
+        }
+        i = i + 1
     }
     rc
 }
@@ -316,7 +464,7 @@ fn sample_open(ring: u64, pid: u64, plan: u64, flags: u64) -> u64 noalloc {
             0,
             rt.load64(plan + 24),
             rt.load64(plan + 32),
-            flags | rt.load64(plan + 56),
+            flags | (rt.load64(plan + 56) & 7),
         )
     }
     if rc == 0 {

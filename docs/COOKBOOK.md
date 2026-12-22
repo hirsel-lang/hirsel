@@ -1013,6 +1013,7 @@ hirsel prof run . --pmu cycles,branch-misses --out run2.hprof
 hirsel prof top run1.hprof --limit 10
 hirsel prof annotate run1.hprof local/app@1/main/work
 hirsel prof annotate run1.hprof local/app@1/main/work --code
+hirsel prof costs run1.hprof
 hirsel prof callers run1.hprof local/app@1/main/work
 hirsel prof diff run1.hprof run2.hprof
 ```
@@ -1022,6 +1023,8 @@ hirsel prof diff run1.hprof run2.hprof
 samples were lost or stacks failed to unwind, so trust the ranking but not small differences.
 `annotate --code` shows the final machine instructions beside their source lines, each with the
 samples taken at its own address.
+`costs` lists the expressions that copy, allocate or call, with the reason for each. It marks
+the ones the program could avoid (see [source costs](spec/profiling.md#source-costs)).
 `--out` refuses an existing file, so give each capture a fresh path.
 
 ## 8. Authorization with proofs

@@ -148,7 +148,7 @@ Check `samples_lost`, `perf_loss_advice` when present, and `profiler_cpu_ns`
 before interpreting the results. Attribution captures are separate from
 timed runs. Unsampled launches have no perf buffers.
 
-Linux `prof run` requests `--report-frames` and `--prof-markers` on its private package build.
+Linux `prof run` requests `--prof-markers` on its private package build, which also writes the debug file.
 The reader looks beside that image for `.build-id/xx/yyyy.debug`.
 An explicit `--debug PATH` takes precedence and is independent of
 `--source-root DIR`. Only verified DWARF supplies a sidecar digest and

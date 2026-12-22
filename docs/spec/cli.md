@@ -1341,9 +1341,15 @@ these counts, as `result.reachable.bodies`, `result.checked_definitions`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
 array of `{"function", "frame_bytes"}`. Neither
 report changes the executable: a build with them writes the same bytes as one without.
+
+`--report-phases` also reports what each optimization pass did, as `pass NAME KEY=N ...` lines
+and `result.passes`: the bodies it visited and `changed`, the instructions before and after,
+the `code_bytes` emitted, the bodies where it reached its `limited` budget, and its time. A
+number the pass does not measure is left out of the line and is null in JSON.
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
 (see [profiling](profiling.md)). It changes the build identity and is not built remotely.
+On Linux it also writes the debug file that `--report-frames` writes.
 
 ### Structured execution
 

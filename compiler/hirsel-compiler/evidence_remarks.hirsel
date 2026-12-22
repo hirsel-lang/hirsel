@@ -1,16 +1,9 @@
 // Rows for the profile reader's `.debug_hirsel_remarks` section and the
-// detached debug file that carries them. Every cost row counts sites in one
-// definition's selected IR or placed code, never executions, and says so.
+// detached debug file that carries them. Every row counts sites in one definition's
+// compiled IR or placed code, never executions, and says so.
 
+// Dispatch on a switch of this many arms or more is a linear compare chain on x86-64.
 const CHAIN_ARMS: u64 = 8
-
-pkg type Costs {
-    alloc: u64,
-    rc: u64,
-    copy: u64,
-    cleanup: u64,
-    chains: List[u64]
-}
 
 pkg type ElfSection {
     name: String,
@@ -31,88 +24,23 @@ fn runtime_word(b: ir.Body, r: ir.Range) -> String {
     }
 }
 
-fn add_runtime_cost(mut t: Costs, word: String) {
-    if word == "list_new"
-        || word == "list_reserve"
-        || word == "map_alloc"
-        || string.starts_with(word, "task_") && string.ends_with(word, "_new") {
-        t.alloc += 1
-    } else if string.ends_with(word, "_share")
-        || string.ends_with(word, "try_unwrap")
-        || string.ends_with(word, "arc_decrement")
-        || word == "task_arc_decrement_for_replay" {
-        t.rc += 1
-    } else if word == "move_bytes" {
-        t.copy += 1
-    } else if word == "free"
-        || word == "free_list"
-        || word == "task_resource_free"
-        || string.ends_with(word, "_drop") {
-        t.cleanup += 1
-    }
-}
-
-// Dispatch on a switch of eight or more arms is a linear compare chain on x86-64.
-pkg fn costs(b: ir.Body) -> Costs {
-    let mut t = Costs(alloc: 0, rc: 0, copy: 0, cleanup: 0, chains: ir.empty_list())
-    for inst in b.insts {
-        match inst {
-            ir.Drop(..) => {
-                t.cleanup += 1
-            }
-            ir.Call(call: id) => {
-                if let ir.Runtime(r) = b.calls[int.widen(id.id)].callee {
-                    add_runtime_cost(mut t, runtime_word(b, r))
-                }
-            }
-            _ => {}
-        }
-    }
-    for block in b.blocks {
-        if let ir.Switch(arms: r, ..) = block.term {
-            let arms: u64 = int.widen(r.len)
-            if arms >= CHAIN_ARMS {
-                ir.push(mut t.chains, arms)
-            }
-        }
-    }
-    t
-}
-
-/// The declaration of named definition `i`, or None for generated source or a
-/// session whose definition no longer matches the module.
-pkg fn definition_source(
+/// Where a row stands: the definition its code belongs to and one place in the source.
+pkg fn placed_source(
     m: source.syntax.Module,
     mut lines: List[List[u32]],
-    generated: List[bool],
-    i: u64,
-    unit: String,
-    name: String,
-) -> Option[ForwardSource] {
-    if i >= list.len(m.functions) {
-        return None
-    }
-    let f = m.functions[i]
-    if m.units[int.widen(f.unit)].name != unit || check.token_text(m, f.name) != name {
-        return None
-    }
-    let at = source.syntax.token(m, f.name).span.start
-    if generated[check.source_file(m, at)] {
-        return None
-    }
-    let path = if string.is_empty(unit) {
-        ir.dup(name)
-    } else {
-        check.def_path(m, i)
-    }
+    def_path: String,
+    id: u32,
+    at: u32,
+) -> ForwardSource {
     let (take file, line, col) = check.source_position(m, mut lines, at)
-    Some(ForwardSource(
-        instance: ir.cat3(path, "#", ir.int_text(i)),
-        def_path: take path,
+    let row: u64 = int.widen(id)
+    ForwardSource(
+        instance: ir.cat3(def_path, "#", ir.int_text(row)),
+        def_path: ir.dup(def_path),
         file: take file,
         line: ir.narrow(line),
         col: ir.narrow(col),
-    ))
+    )
 }
 
 fn push_residual_cost(mut out: String, insns: u64, spills: u64, calls: u64) {
@@ -190,8 +118,158 @@ fn push_cost_row(
     )
 }
 
+/// What one cost row says about the source beyond the site itself.
+pkg type CostText {
+    // The expression the site was written as, when it has a place.
+    expression: Option[String],
+    // The body the expression is in, when that body was embedded in this definition.
+    body: Option[String],
+    callee: Option[String],
+    targets: Option[u64],
+    // The expression in the callee that keeps the call a call.
+    refused_at: Option[(ForwardSource, String)],
+    // The operation up to which the row's facts held. None when none ended them.
+    known_until: Option[(ForwardSource, String)],
+    // The calls whose bodies were embedded around the expression, outermost first.
+    inlined_at: List[ForwardSource],
+    // The addresses of the expression's own instructions, each start with its end.
+    emitted: List[(u64, u64)]
+}
+
+pkg fn cost_text() -> CostText {
+    CostText(
+        expression: None,
+        body: None,
+        callee: None,
+        targets: None,
+        refused_at: None,
+        known_until: None,
+        inlined_at: ir.empty_list(),
+        emitted: ir.empty_list(),
+    )
+}
+
+fn push_kv_opt_u64(mut out: String, key: String, v: Option[u64]) {
+    match v {
+        Some(n) => push_kv_u64(mut out, key, n),
+        None => {
+            ir.put_text(mut out, key)
+            ir.put_text(mut out, "null")
+        }
+    }
+}
+
+fn push_kv_opt_str(mut out: String, key: String, v: Option[String]) {
+    if let Some(text) = v {
+        push_kv_str(mut out, key, text)
+    }
+}
+
+fn cost_kind(kind: CostKind) -> String {
+    match kind {
+        CopyCost => "direct_copy",
+        AllocationCost => "direct_allocation",
+        ReferenceCost => "direct_reference_count",
+        ReleaseCost => "direct_release",
+        InliningCost => "direct_inlining",
+        SpecializationCost => "direct_specialization",
+    }
+}
+
+fn push_position(mut out: String, open: String, at: ForwardSource) {
+    push_kv_str(mut out, open, at.file)
+    push_kv_u32(mut out, ",\"line\":", at.line)
+    push_kv_u32(mut out, ",\"col\":", at.col)
+}
+
+fn push_cost_place(mut out: String, open: String, place: Option[(ForwardSource, String)]) {
+    if let Some((at, words)) = place {
+        push_position(mut out, open, at)
+        push_kv_str(mut out, ",\"expression\":", words)
+        ir.put_text(mut out, "}")
+    }
+}
+
+/// One expression's cost row up to its count, and the rest. Equal sites share both. A size
+/// that belongs to the kind of row but is not known is null, never zero, and one that does
+/// not belong is absent.
+pkg fn cost_row(
+    src: ForwardSource,
+    site: CostSite,
+    text: CostText,
+    target: String,
+) -> (String, String) {
+    let mut head = ir.empty_text()
+    push_kv_str(mut head, "[", src.def_path)
+    push_kv_str(mut head, ",", src.instance)
+    push_kv_str(mut head, ",", src.file)
+    push_kv_u32(mut head, ",", src.line)
+    push_kv_u32(mut head, ",", src.col)
+    push_kv_str(mut head, ",", cost_kind(site.kind))
+    push_kv_str(mut head, ",", site.outcome)
+    ir.put_text(mut head, ",")
+    let mut out = ir.empty_text()
+    ir.put_text(mut out, ",{\"evidence\":\"static\",\"scope\":\"static\"")
+    push_kv_str(mut out, ",\"symbol\":", src.def_path)
+    push_kv_str(mut out, ",\"target\":", target)
+    push_kv_str(mut out, ",\"reason\":", site.reason)
+    push_kv_str(
+        mut out,
+        ",\"at\":",
+        if text.expression == None {
+            "definition"
+        } else {
+            "expression"
+        },
+    )
+    if !list.is_empty(text.inlined_at) {
+        ir.put_text(mut out, ",\"inlined_at\":[")
+        for i in 0u64 .. list.len(text.inlined_at) {
+            if i != 0 {
+                ir.put_text(mut out, ",")
+            }
+            push_position(mut out, "{\"file\":", text.inlined_at[i])
+            ir.put_text(mut out, "}")
+        }
+        ir.put_text(mut out, "]")
+    }
+    ir.put_text(mut out, ",\"emitted\":")
+    if list.is_empty(text.emitted) {
+        // No instruction is known to be this expression's.
+        ir.put_text(mut out, "null")
+    } else {
+        let mut open = "["
+        for (start, end) in text.emitted {
+            push_kv_u64(mut out, open, start)
+            push_kv_u64(mut out, ",", end)
+            open = ","
+        }
+        ir.put_text(mut out, "]")
+    }
+    push_kv_str(mut out, ",\"cost\":{\"mechanism\":", site.mechanism)
+    if !string.is_empty(site.opportunity) {
+        push_kv_str(mut out, ",\"opportunity\":", site.opportunity)
+    }
+    push_kv_opt_str(mut out, ",\"expression\":", text.expression)
+    push_kv_opt_str(mut out, ",\"body\":", text.body)
+    match site.kind {
+        CopyCost => {
+            push_kv_opt_u64(mut out, ",\"copied_bytes\":", site.copied)
+            push_kv_opt_u64(mut out, ",\"needed_bytes\":", site.needed)
+        }
+        AllocationCost => push_kv_opt_u64(mut out, ",\"requested_bytes\":", site.requested),
+        SpecializationCost => push_kv_opt_u64(mut out, ",\"targets\":", text.targets),
+        _ => {}
+    }
+    push_kv_opt_str(mut out, ",\"callee\":", text.callee)
+    push_cost_place(mut out, ",\"refused_at\":{\"file\":", text.refused_at)
+    push_cost_place(mut out, ",\"known_until\":{\"file\":", text.known_until)
+    ir.put_text(mut out, "}}]")
+    (take head, take out)
+}
+
 /// One definition's rows: each traced forwarding decision at its call, its
-/// static native selection summaries, and its static cost sites.
+/// static native selection summaries, and what its placed code spills.
 pkg fn definition_rows(
     mut rows: List[String],
     src: ForwardSource,
@@ -312,33 +390,6 @@ pkg fn definition_rows(
         calls,
         ",\"at\":\"definition\"",
     )
-    let t = costs(b)
-    push_cost_row(
-        mut rows,
-        src,
-        "alloc",
-        t.alloc,
-        "runtime_calls",
-        target,
-        insns,
-        spills,
-        calls,
-        "",
-    )
-    push_cost_row(mut rows, src, "rc", t.rc, "runtime_calls", target, insns, spills, calls, "")
-    push_cost_row(mut rows, src, "copy", t.copy, "runtime_calls", target, insns, spills, calls, "")
-    push_cost_row(
-        mut rows,
-        src,
-        "cleanup",
-        t.cleanup,
-        "drops_and_frees",
-        target,
-        insns,
-        spills,
-        calls,
-        "",
-    )
     if let Some(m) = traffic {
         push_cost_row(
             mut rows,
@@ -377,7 +428,14 @@ pkg fn definition_rows(
             "",
         )
     }
-    for arms in t.chains {
+    for block in b.blocks {
+        let ir.Switch(arms: r, ..) = block.term else {
+            continue
+        }
+        let arms: u64 = int.widen(r.len)
+        if arms < CHAIN_ARMS {
+            continue
+        }
         let mut extra = ir.empty_text()
         push_kv_u64(mut extra, ",\"arms\":", arms)
         push_cost_row(

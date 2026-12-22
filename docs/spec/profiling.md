@@ -596,9 +596,9 @@ would miss everything the process allocated before it.
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
-Except for `prof timeline` (which emits a plain version-1 timeline object),
-every profile query emits a JSON object with `quality` and `result`. Passing
-`--json` to `prof timeline` or any other profile query wraps that payload in an
+Except for `prof costs` (which prints text) and `prof timeline` (which emits a plain
+version-1 timeline object), every profile query emits a JSON object with `quality` and
+`result`. Passing `--json` to any profile query wraps that payload in an
 `{"exit_class":"ok","result":...}` envelope. `quality` contains the
 `run_meta` fields, an `unresolved_pct`, a `host_stack_share` between zero
 and one, a `verdict` and `warnings`. A capture made by `prof run`, `prof attach`
@@ -729,19 +729,81 @@ The linked image's debug product binds the remarks to the current source
 coordinates and carries them into the profile even when the line gets no
 CPU samples.
 
-A native `hirsel build --report-frames` on Linux also writes the image's
-detached debug file at `.build-id/XX/REST.debug` in the output directory. The
-executable is byte-identical to one built without the flag. The file's
-`.debug_hirsel_remarks` rows sit at each definition's declaration.
-`direct_forwarding` rows record each forwarding decision as `applied` or
-`missed`, with a reason when it was missed. `direct_cost` rows count, per
-definition, `alloc`, `rc` and `copy` runtime calls, `cleanup` drops and frees,
-`spill`, `reload` and `register_copy` instructions, and `compare_chain` for each
-switch of at least 8 arms, which the compiler lowers to sequential compares. Every row's
-details carry `"evidence": "static"`: these count emitted sites, not executions.
-CPU samples from `prof run` or `prof attach --debug` show how hot those sites are, and
-`prof replay --mem=exact` counts allocations exactly on a recording-capable kit. The profiler takes the
-rows only from a file whose GNU build ID matches the sampled image.
+A native `hirsel build --report-frames` or `--prof-markers` on Linux also writes the image's
+detached debug file at `.build-id/XX/REST.debug` in the output directory. Writing
+it does not change the executable. `.debug_hirsel_remarks` in it holds the
+[source costs](#source-costs) and, at each definition's declaration, rows about the whole
+definition. `direct_forwarding` records each forwarding decision as `applied` or `missed`,
+with a reason when it was missed. `direct_cost` counts `spill`, `reload` and `register_copy`
+instructions, and `compare_chain` for each switch of at least 8 arms, which the compiler lowers to
+sequential compares. Every row's details carry `"evidence": "static"`: these count emitted
+sites, not executions. The profiler takes the rows only from a file whose GNU build ID
+matches the sampled image. `hirsel prof run` on a package makes the file itself.
+
+### Source costs
+
+`hirsel prof costs FILE` lists the expressions that made a program copy, allocate, count
+references or call, why each cost is there, and what a capture observed at its
+instructions. `FILE` is a capture, an executable with its debug file, or a remarks file.
+The report is text. `--json` gives the same rows as data.
+
+```console
+$ hirsel prof run app --out app.hprof
+$ hirsel prof costs app.hprof
+```
+
+This function reads one element of a row that holds fifty:
+
+```hirsel
+type Row: shareable + cross { id: u64, data: Inline[u64, 50] }
+
+fn part(rows: List[Row], i: u64) -> u64 {
+    let r = rows[i]
+    r.data[3]
+}
+```
+
+Its row names `rows[i]`, with 400 bytes copied, 8 needed, and
+`source_unchanged_while_used`: a borrow would have done. A function that returns `rows[i]`
+must write those bytes for its caller, so its copy is `required` and is not a warning.
+
+| `kind` | One row for each expression that |
+|---|---|
+| `direct_copy` | copies at least 64 bytes, through a runtime call or inline moves |
+| `direct_allocation` | asks for memory |
+| `direct_reference_count` | takes another reference to a shared value |
+| `direct_release` | releases a value, at the end of its use or while cleaning up a failure |
+| `direct_inlining` | calls a function that could not be written into the caller |
+| `direct_specialization` | calls through a function value with more than one possible target |
+
+A shorter copy travels in registers or a few moves by design and has no row.
+
+| `outcome` | Meaning |
+|---|---|
+| `avoidable` | Nothing changes or keeps the duplicate, so a borrow or a move would do. |
+| `oversized` | Something is needed, but less than was copied. |
+| `missed` | The call was left as it is, for the given `reason`. |
+| `unknown` | The compiler could not follow the value. `known_until` is the expression where it lost it. |
+| `required` | The program needs this cost as written. |
+
+`reason` gives the decision in one word. For a refused call, `refused_at` is the expression
+in the callee that stopped it. `inlined_at` is the chain of calls that a function was
+written into, outermost first.
+
+Each JSON row keeps two objects apart. `static` is the compiler's estimate, with
+`copied_bytes`, `needed_bytes` and `requested_bytes` for one execution, and `count` places
+in the code. `dynamic` is what the capture saw at the addresses in `emitted`: samples in
+those instructions, samples with their callees, and sampled allocations. A null is
+unknown, never zero. `dynamic` is null when nothing was captured, and `emitted` is null
+when the file cannot place the instructions. A size that the kind does not have is absent.
+Two rows at one expression share its instructions, so their samples do not add up.
+Samples multiplied by a static size are not traffic.
+
+`hirsel prof run --count FILE:LINE[:COL]` counts how often an expression ran. It takes up to
+four, uses hardware breakpoints, and leaves the program's code as it is. A copy of known
+size then also has `copied_bytes` under `dynamic`. Each execution stops the thread, so do not
+compare the times of a counting run. Without `--count` nothing is counted, and a host that
+cannot count says so in `warnings` and leaves `executions` null.
 
 ### Export
 

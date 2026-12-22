@@ -1,0 +1,565 @@
+// The rows of a frame-report build: what each definition's compiled code costs, told at
+// the expressions that cost it.
+
+const EXCERPT: u64 = 80
+
+// The expressions of one body by where they start. The first to start at a place holds
+// every other that starts there.
+type BodyPlaces {
+    calls: Map[u32, u32],
+    values: Map[u32, u32],
+    // Any other expression, and what the block starting at a place results in.
+    others: Map[u32, u32],
+    results: Map[u32, u32]
+}
+
+type CostRows {
+    sources: DebugSources,
+    lines: List[List[u32]],
+    places: Map[u64, BodyPlaces],
+    refusals: Map[u32, (String, Option[u32])],
+    rows: List[(String, u64, String)],
+    index: Map[String, u64]
+}
+
+fn body_places(m: source.syntax.Module, c: check.Checked, i: u64) -> BodyPlaces {
+    let mut out = BodyPlaces(
+        calls: map.new(),
+        values: map.new(),
+        others: map.new(),
+        results: map.new(),
+    )
+    let body = if i < list.len(m.functions) {
+        if check.signature_only(m.functions[i]) {
+            return out
+        }
+        m.functions[i].body
+    } else if i < list.len(c.signatures) {
+        c.lifted[i - list.len(m.functions)].body
+    } else {
+        let row = i - list.len(c.signatures)
+        if row >= list.len(m.records) {
+            return out
+        }
+        let Some(dropper) = m.records[row].finalizer else {
+            return out
+        }
+        dropper.body
+    }
+    for index in check.body_expressions(m, body) {
+        let e = source.syntax.ExprId(index: index)
+        let at = source.syntax.expr_span(m, e).start
+        match source.syntax.expr(m, e) {
+            Call(..) => {
+                if !ir.map_contains(out.calls, at) {
+                    ir.map_insert(mut out.calls, at, index)
+                }
+                if !ir.map_contains(out.values, at) {
+                    ir.map_insert(mut out.values, at, index)
+                }
+            }
+            Name(..) | Field(..) | Index(..) | Moved(..) | Update(..) | Tuple(..) | Repeat(..) => {
+                if !ir.map_contains(out.values, at) {
+                    ir.map_insert(mut out.values, at, index)
+                }
+            }
+            Block(tail: Some(x), ..) => ir.map_insert(mut out.results, at, x.index),
+            Block(..) => {}
+            _ => {
+                if !ir.map_contains(out.others, at) {
+                    ir.map_insert(mut out.others, at, index)
+                }
+            }
+        }
+    }
+    out
+}
+
+// The text of an expression on one line, cut short when it is long.
+fn excerpt(m: source.syntax.Module, index: u32) -> String {
+    let span = source.syntax.expr_span(m, source.syntax.ExprId(index: index))
+    let start: u64 = int.widen(span.start)
+    let mut raw: Bytes = ir.empty_list()
+    let mut gap = false
+    for x in ir.slice_list(m.source, start, start + int.widen(span.len)) {
+        if x == b' ' || x == b'\n' || x == b'\t' {
+            gap = !list.is_empty(raw)
+            continue
+        }
+        if gap {
+            ir.push(mut raw, b' ')
+            gap = false
+        }
+        // Stop between characters: a byte from 128 to 191 continues one.
+        if list.len(raw) >= EXCERPT && (x < 128 || x >= 192) {
+            list.append(mut raw, string.as_bytes("..."))
+            break
+        }
+        ir.push(mut raw, x)
+    }
+    match string.from_utf8(take raw) {
+        Ok(take text) => take text,
+        Error(_) => ir.empty_text(),
+    }
+}
+
+fn definition_name(m: source.syntax.Module, i: u64) -> String {
+    if string.is_empty(m.units[int.widen(m.functions[i].unit)].name) {
+        clone(check.token_text(m, m.functions[i].name))
+    } else {
+        check.def_path(m, i)
+    }
+}
+
+fn callee_name(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    target: u32,
+) -> Option[String] {
+    let slot = ir.map_get(s.inputs.index, target)?
+    let (take name, _) = def_origin(m, c, s, ir.empty_list(), member.Function(target))
+    match native.input_definition(s.inputs.rows[slot]) {
+        native.Named(..) if int.widen(target) < list.len(m.functions) => {
+            Some(definition_name(m, int.widen(target)))
+        }
+        _ => Some(take name),
+    }
+}
+
+// The declaration a definition's own rows stand at, or None for generated source or a
+// session whose definition no longer matches the module.
+fn declared(
+    m: source.syntax.Module,
+    c: check.Checked,
+    generated: List[bool],
+    mut lines: List[List[u32]],
+    id: u32,
+    d: native.Definition,
+) -> Option[evidence.ForwardSource] {
+    let i: u64 = int.widen(id)
+    let (name, token) = match d {
+        native.Named(unit: unit, name: name) => {
+            if i >= list.len(m.functions) {
+                return None
+            }
+            let f = m.functions[i]
+            if m.units[int.widen(f.unit)].name != unit || check.token_text(m, f.name) != name {
+                return None
+            }
+            (definition_name(m, i), f.name)
+        }
+        native.Lifted(k) => {
+            if k >= list.len(c.lifted) {
+                return None
+            }
+            (ir.numbered("{closure#", k, "}"), c.lifted[k].token)
+        }
+        _ => return None,
+    }
+    let at = source.syntax.token(m, token).span.start
+    if generated[check.source_file(m, at)] {
+        return None
+    }
+    Some(evidence.placed_source(m, mut lines, name, id, at))
+}
+
+fn add_row(mut r: CostRows, take head: String, take tail: String) {
+    let key = ir.cat3(head, "\n", tail)
+    if let Some(i) = map.get(r.index, key) {
+        r.rows[i].1 += 1
+        return
+    }
+    map.insert(mut r.index, take key, list.len(r.rows))
+    ir.push(mut r.rows, (take head, 1, take tail))
+}
+
+type PlacedSite {
+    offset: Option[u32],
+    call: Option[u32],
+    text: evidence.CostText
+}
+
+// The offset and text of a place other than a row's own.
+fn placed_expression(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    code: member.CodeSource,
+    place: u32,
+) -> Option[(evidence.ForwardSource, String)] {
+    if place == 0 || code.base == 0 {
+        return None
+    }
+    let (offset, base, _) = site_offset(m, c, mut r.sources, code, place)
+    let at = offset?
+    if r.sources.generated[check.source_file(m, at)] {
+        return None
+    }
+    let i = based_definition(c, base)?
+    if !ir.map_contains(r.places, i) {
+        map.insert(mut r.places, i, body_places(m, c, i))
+    }
+    let found = map.get(r.places, i)?
+    let index = match ir.map_get(found.values, at) {
+        Some(x) => x,
+        None => ir.map_get(found.others, at)?,
+    }
+    Some((evidence.placed_source(m, mut r.lines, "", 0, at), excerpt(m, index)))
+}
+
+fn inline_path(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    code: member.CodeSource,
+    place: u32,
+) -> List[evidence.ForwardSource] {
+    let mut inward: List[evidence.ForwardSource] = ir.empty_list()
+    if list.is_empty(code.inlined) {
+        return inward
+    }
+    let site: u64 = int.widen(place)
+    let mut row = site >> ir.INLINE_SITE
+    while row != 0 {
+        let call = code.inlined[row - 1].call
+        if let (Some(at), _, _) = site_offset(m, c, mut r.sources, code, call) {
+            if !r.sources.generated[check.source_file(m, at)] {
+                ir.push(mut inward, evidence.placed_source(m, mut r.lines, "", 0, at))
+            }
+        }
+        let outer: u64 = int.widen(call)
+        // An embedded body only holds calls embedded after it.
+        let next = outer >> ir.INLINE_SITE
+        row = if next < row {
+            next
+        } else {
+            0
+        }
+    }
+    let mut out: List[evidence.ForwardSource] = ir.empty_list()
+    while let Some(take at) = ir.pop(mut inward) {
+        ir.push(mut out, take at)
+    }
+    out
+}
+
+// The addresses of each place's own instructions, for code placed at `start`.
+fn emitted_ranges(rows: List[member.CodeRow], start: u64, len: u64) -> Map[u32, List[(u64, u64)]] {
+    let mut out: Map[u32, List[(u64, u64)]] = map.new()
+    for i in 0u64 .. list.len(rows) {
+        let end = if i + 1 < list.len(rows) {
+            rows[i + 1].insn
+        } else {
+            len
+        }
+        if rows[i].at == 0 || end <= rows[i].insn {
+            continue
+        }
+        let mut ranges: List[(u64, u64)] = match map.get(out, rows[i].at) {
+            Some(have) => clone(have),
+            None => ir.empty_list(),
+        }
+        ir.push(mut ranges, (start + rows[i].insn, start + end))
+        map.insert(mut out, rows[i].at, take ranges)
+    }
+    out
+}
+
+fn placed_site(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: CostRows,
+    code: member.CodeSource,
+    ranges: Map[u32, List[(u64, u64)]],
+    site: evidence.CostSite,
+) -> PlacedSite {
+    let mut out = PlacedSite(offset: None, call: None, text: evidence.cost_text())
+    if let Some(have) = map.get(ranges, site.place) {
+        out.text.emitted = clone(have)
+    }
+    out.text.known_until = placed_expression(m, c, mut r, code, site.known_until)
+    out.text.inlined_at = inline_path(m, c, mut r, code, site.place)
+    if site.place == 0 || code.base == 0 {
+        return out
+    }
+    let (offset, base, row) = site_offset(m, c, mut r.sources, code, site.place)
+    let Some(at) = offset else {
+        return out
+    }
+    if r.sources.generated[check.source_file(m, at)] {
+        return out
+    }
+    let Some(i) = based_definition(c, base) else {
+        return out
+    }
+    if !ir.map_contains(r.places, i) {
+        map.insert(mut r.places, i, body_places(m, c, i))
+    }
+    let Some(found) = map.get(r.places, i) else {
+        return out
+    }
+    let mut from = at
+    if site.kind != evidence.ReleaseCost {
+        // A cost of leaving a block with its result is written where the result is.
+        while let Some(tail) = ir.map_get(found.results, from) {
+            from = source.syntax.expr_span(m, source.syntax.ExprId(index: tail)).start
+        }
+    }
+    out.offset = Some(from)
+    out.call = ir.map_get(found.calls, from)
+    let mut shown = ir.map_get(found.values, from)
+    if site.kind != evidence.CopyCost && out.call != None {
+        shown = out.call
+    } else if shown == None {
+        shown = ir.map_get(found.others, from)
+    }
+    if let Some(index) = shown {
+        out.text.expression = Some(excerpt(m, index))
+    }
+    if row != 0 && i < list.len(m.functions) {
+        out.text.body = Some(definition_name(m, i))
+    }
+    out
+}
+
+// The rows of one body's cost sites. A call through a function value that became a choice
+// between bodies is one site however many calls it took.
+fn expression_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    mut a: evidence.Analysis,
+    mut r: CostRows,
+    src: evidence.ForwardSource,
+    id: u32,
+    b: ir.Body,
+    code: member.CodeSource,
+    placed: Option[(u64, u64)],
+    target: String,
+) {
+    let ranges = match placed {
+        Some((start, len)) => emitted_ranges(code.rows, start, len),
+        None => map.new(),
+    }
+    let sites = evidence.cost_sites(mut a, s, clone(b))
+    let mut chosen: Map[u32, List[u32]] = map.new()
+    for site in sites {
+        if let Some(callee) = site.target && site.kind == evidence.InliningCost {
+            let mut seen: List[u32] = match map.get(chosen, site.place) {
+                Some(have) => clone(have),
+                None => ir.empty_list(),
+            }
+            if !list.contains(seen, callee) {
+                ir.push(mut seen, callee)
+                map.insert(mut chosen, site.place, take seen)
+            }
+        }
+    }
+    let mut told: Map[u32, bool] = map.new()
+    for site in sites {
+        let mut row = clone(site)
+        let mut at = placed_site(m, c, mut r, code, ranges, row)
+        let through_value = match at.call {
+            Some(index) => c.kind[int.widen(index)] == check.CALL_VALUE,
+            None => false,
+        }
+        if row.kind == evidence.InliningCost {
+            let Some(callee) = row.target else {
+                continue
+            }
+            let choices = match map.get(chosen, row.place) {
+                Some(seen) => list.len(seen),
+                None => 1u64,
+            }
+            row.outcome = "missed"
+            if through_value && choices > 1 {
+                if ir.map_contains(told, row.place) {
+                    continue
+                }
+                ir.map_insert(mut told, row.place, true)
+                row.kind = evidence.SpecializationCost
+                row.mechanism = "switch_over_targets"
+                row.reason = "several_targets"
+                at.text.targets = Some(choices)
+            } else {
+                refuse(m, c, s, mut r, mut row, mut at, id, callee)
+            }
+        } else if row.kind == evidence.SpecializationCost {
+            row.outcome = "missed"
+            row.reason = if row.mechanism == "shared_dispatcher" {
+                "too_many_targets"
+            } else {
+                "target_unknown_until_run"
+            }
+        }
+        let place = match at.offset {
+            Some(offset) => {
+                evidence.placed_source(m, mut r.lines, src.def_path, id, offset)
+            }
+            None => clone(src),
+        }
+        let (take head, take tail) = evidence.cost_row(place, row, at.text, target)
+        add_row(mut r, take head, take tail)
+    }
+}
+
+fn refuse(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    mut r: CostRows,
+    mut row: evidence.CostSite,
+    mut at: PlacedSite,
+    id: u32,
+    callee: u32,
+) {
+    if !ir.map_contains(r.refusals, callee) {
+        map.insert(mut r.refusals, callee, check.inline_refusal(m, c, int.widen(callee)))
+    }
+    at.text.callee = callee_name(m, c, s, callee)
+    let Some((why, blocker)) = map.get(r.refusals, callee) else {
+        return
+    }
+    if !string.is_empty(why) {
+        row.reason = clone(why)
+    } else if int.widen(id) < list.len(m.functions)
+        && !check.embeds_calls(m, m.functions[int.widen(id)]) {
+        row.reason = "caller_keeps_its_calls"
+    } else {
+        row.reason = "caller_limit"
+    }
+    if let Some(index) = blocker {
+        let offset = source.syntax.expr_span(m, source.syntax.ExprId(index: index)).start
+        if !r.sources.generated[check.source_file(m, offset)] {
+            let stop = evidence.placed_source(m, mut r.lines, "", callee, offset)
+            at.text.refused_at = Some((stop, excerpt(m, index)))
+        }
+    }
+}
+
+fn source_remarks(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+    image: Bytes,
+    mut work: lower.Passes,
+) -> Result[List[String], String] {
+    let mut at = native.clock_ns()
+    let mut spent = 0u64
+    let mut bodies = 0u64
+    let mut limited = 0u64
+    let mut rows: List[String] = ir.empty_list()
+    let Some(link) = native.checked_link(s) else {
+        return Ok(take rows)
+    }
+    let forwards = evidence.forward_sources(m, c, s)?
+    // Where the link starts in the image file and in memory.
+    let mut placed: Option[(u64, u64)] = None
+    if !list.is_empty(image) {
+        let (offset, size, address) = evidence.placed_text(image)?
+        if size < list.len(link.image) {
+            return Error("placed text is shorter than the checked link")
+        }
+        let before = size - list.len(link.image)
+        placed = Some((offset + before, address + before))
+    }
+    let mut a = evidence.analysis()
+    let mut r = CostRows(
+        sources: debug_sources(m),
+        lines: [],
+        places: map.new(),
+        refusals: map.new(),
+        rows: [],
+        index: map.new(),
+    )
+    for k in 0u64 .. list.len(link.members) {
+        let mem = view link.members[k]
+        let Some(cs) = member.code_section(mem) else {
+            continue
+        }
+        for d in mem.defs {
+            if d.role != member.Code || d.section != cs || d.offset != 0 {
+                continue
+            }
+            let member.Function(id) = d.symbol else {
+                continue
+            }
+            let Some(slot) = ir.map_get(s.inputs.index, id) else {
+                continue
+            }
+            let input = view s.inputs.rows[slot]
+            let Some(
+                src,
+            ) = declared(
+                m,
+                c,
+                r.sources.generated,
+                mut r.lines,
+                id,
+                native.input_definition(input),
+            ) else {
+                continue
+            }
+            let b = native.input_body(input)
+            let compiled = evidence.compiled_body(b, mem)?
+            let sec = mem.sections[cs]
+            let at = link.starts[k] + sec.start
+            let traffic = if let Some(
+                (base, _),
+            ) = placed && d.extent == sec.len && mem.header.target == member.X86_64Linux {
+                Some(evidence.native_traffic(compiled, mem, image, base + at)?)
+            } else {
+                None
+            }
+            let mut forwarding: List[lower.ForwardRemark] = ir.empty_list()
+            if let Some(report) = view s.inputs.forwarding {
+                if let Some(found) = map.get(report.rows, id) {
+                    forwarding = ir.dup(found)
+                }
+            }
+            let target = if member.is_arm64(mem.header.target) {
+                "aarch64"
+            } else {
+                "x86_64"
+            }
+            evidence.definition_rows(
+                mut rows,
+                src,
+                compiled,
+                target,
+                list.len(mem.exec.insns),
+                list.len(mem.exec.calls),
+                traffic,
+                forwarding,
+                forwards,
+            )
+            expression_rows(
+                m,
+                c,
+                s,
+                mut a,
+                mut r,
+                src,
+                id,
+                compiled,
+                mem.exec.source,
+                match placed {
+                    Some((_, address)) => Some((address + at, sec.len)),
+                    None => None,
+                },
+                target,
+            )
+            bodies += 1
+            if evidence.exhausted(a) {
+                limited += 1
+            }
+        }
+    }
+    for (head, count, tail) in r.rows {
+        ir.push(mut rows, ir.cat3(head, ir.int_text(count), tail))
+    }
+    native.lap(mut at, mut spent)
+    lower.pass_attributed(mut work, bodies, limited, spent)
+    Ok(take rows)
+}

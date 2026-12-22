@@ -136,6 +136,7 @@ pub type AnnotateRemark {
     features: List[String],
     selected: Option[String],
     residual_cost: Option[image.ResidualCost],
+    cost: Option[image.CostDetails],
     llvm: Option[String],
 }
 
@@ -467,6 +468,7 @@ pub fn query_annotate(
                     features: clone(parsed.features),
                     selected: clone(parsed.selected),
                     residual_cost: clone(parsed.residual_cost),
+                    cost: clone(parsed.cost),
                     llvm: llvm,
                 ),
             )
@@ -618,6 +620,10 @@ pub fn write_annotate(
             if let Some(rc) = r.residual_cost {
                 std.json.builder_key(mut doc, "residual_cost")
                 write_residual_cost(mut doc, rc)
+            }
+            if let Some(cost) = r.cost {
+                std.json.builder_key(mut doc, "cost")
+                write_cost(mut doc, cost)
             }
             if let Some(llvm) = r.llvm {
                 std.json.builder_field_raw(mut doc, "llvm", llvm)
@@ -1240,7 +1246,8 @@ pub type RemarkSiteRef: key {
 pub type RemarkGroupDynamic {
     samples: u64,
     period: u64,
-    share_pct: f64,
+    // Null when the capture attributed no period at all.
+    share_pct: Option[f64],
 }
 
 pub type RemarkGroupRow {
@@ -1262,7 +1269,8 @@ pub type RemarksStaticSummary {
     missed_sites: u64,
     other_sites: u64,
     total_static_count: u64,
-    residual_cost: image.ResidualCost,
+    // Null when no remark reported one.
+    residual_cost: Option[image.ResidualCost],
 }
 
 pub type RemarksDynamicContext {
@@ -1285,12 +1293,21 @@ type RemarkGroupAcc {
     features: List[String],
     static_sites: u64,
     static_count: u64,
-    has_residual_cost: bool,
-    insns: u64,
-    spills: u64,
-    calls: u64,
+    residual_cost: Option[image.ResidualCost],
     sample_sites: List[RemarkSiteRef],
     lines: List[FileLineKey],
+}
+
+fn add_residual(mut total: Option[image.ResidualCost], more: Option[image.ResidualCost]) {
+    let Some(rc) = more else {
+        return
+    }
+    let had = option.unwrap_or(total, image.ResidualCost(insns: 0, spills: 0, calls: 0))
+    total = Some(image.ResidualCost(
+        insns: had.insns + rc.insns,
+        spills: had.spills + rc.spills,
+        calls: had.calls + rc.calls,
+    ))
 }
 
 fn add_remark_acc(
@@ -1315,11 +1332,7 @@ fn add_remark_acc(
         summary.other_sites += 1
     }
     summary.total_static_count += count
-    if let Some(rc) = details.residual_cost {
-        summary.residual_cost.insns += rc.insns
-        summary.residual_cost.spills += rc.spills
-        summary.residual_cost.calls += rc.calls
-    }
+    add_residual(mut summary.residual_cost, details.residual_cost)
 
     let site = RemarkSiteRef(
         def_path: clone(def_path),
@@ -1345,12 +1358,7 @@ fn add_remark_acc(
         Some(gi) => {
             groups[gi].static_sites += 1
             groups[gi].static_count += count
-            if let Some(rc) = details.residual_cost {
-                groups[gi].has_residual_cost = true
-                groups[gi].insns += rc.insns
-                groups[gi].spills += rc.spills
-                groups[gi].calls += rc.calls
-            }
+            add_residual(mut groups[gi].residual_cost, details.residual_cost)
             if list.len(groups[gi].sample_sites) < 5
                 && !list.contains(groups[gi].sample_sites, site) {
                 list.push(mut groups[gi].sample_sites, take site)
@@ -1362,10 +1370,6 @@ fn add_remark_acc(
             list.push(mut sites, take site)
             let mut lines: List[FileLineKey] = list.new()
             list.push(mut lines, FileLineKey(file: clone(file), line: line))
-            let (has_rc, insns, spills, calls) = match details.residual_cost {
-                Some(rc) => (true, rc.insns, rc.spills, rc.calls),
-                None => (false, 0u64, 0u64, 0u64),
-            }
             list.push(
                 mut groups,
                 RemarkGroupAcc(
@@ -1376,10 +1380,7 @@ fn add_remark_acc(
                     features: clone(details.features),
                     static_sites: 1,
                     static_count: count,
-                    has_residual_cost: has_rc,
-                    insns: insns,
-                    spills: spills,
-                    calls: calls,
+                    residual_cost: clone(details.residual_cost),
                     sample_sites: take sites,
                     lines: take lines,
                 ),
@@ -1448,12 +1449,8 @@ fn has_file_line(lines: List[FileLineKey], file: String, line: u32) -> bool noal
     false
 }
 
-// Summarize optimization remarks stored in an `.hprof` profile, strictly separating
-// static remark counts/residual costs from joined dynamic attributed samples/periods.
-pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult, String] {
-    if limit == 0 {
-        return Error("--limit must be positive")
-    }
+// The primary event's samples and period over the whole capture.
+fn remarks_context(p: hprof_format.Hprof) -> Result[RemarksDynamicContext, String] {
     let q = compute_quality(p)?
     let mut total_samples = 0u64
     let mut total_period = 0u64
@@ -1473,14 +1470,27 @@ pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult,
             }
         }
     }
+    Ok(RemarksDynamicContext(
+        primary_event: clone(q.primary_event),
+        total_samples: total_samples,
+        total_period: total_period,
+    ))
+}
 
+// Summarize optimization remarks stored in an `.hprof` profile, strictly separating
+// static remark counts/residual costs from joined dynamic attributed samples/periods.
+pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let context = remarks_context(p)?
     let mut summary = RemarksStaticSummary(
         total_sites: 0,
         applied_sites: 0,
         missed_sites: 0,
         other_sites: 0,
         total_static_count: 0,
-        residual_cost: image.ResidualCost(insns: 0, spills: 0, calls: 0),
+        residual_cost: None,
     )
     let mut groups: List[RemarkGroupAcc] = list.new()
     for i in 0u64 .. list.len(p.codegen_remarks) {
@@ -1526,22 +1536,10 @@ pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult,
         let mut dyn_period = 0u64
         for li in 0u64 .. list.len(p.line_cpu_summary) {
             let lr = p.line_cpu_summary[li]
-            if lr.event == q.primary_event && has_file_line(g.lines, lr.file, lr.line) {
+            if lr.event == context.primary_event && has_file_line(g.lines, lr.file, lr.line) {
                 dyn_samples += lr.sample_count
                 dyn_period += lr.self_total
             }
-        }
-        let share: f64 = if total_period == 0 {
-            0.0
-        } else {
-            let dp_f: f64 = float.from_int(dyn_period)
-            let tp_f: f64 = float.from_int(total_period)
-            dp_f * 100.0 / tp_f
-        }
-        let rc = if g.has_residual_cost {
-            Some(image.ResidualCost(insns: g.insns, spills: g.spills, calls: g.calls))
-        } else {
-            None
         }
         list.push(
             mut rows,
@@ -1553,23 +1551,19 @@ pub fn query_remarks(p: hprof_format.Hprof, limit: u64) -> Result[RemarksResult,
                 features: clone(g.features),
                 static_sites: g.static_sites,
                 static_count: g.static_count,
-                residual_cost: rc,
+                residual_cost: clone(g.residual_cost),
                 sample_sites: clone(g.sample_sites),
                 dynamic: Some(RemarkGroupDynamic(
                     samples: dyn_samples,
                     period: dyn_period,
-                    share_pct: share,
+                    share_pct: prof_export.ratio(dyn_period, context.total_period, 100.0),
                 )),
             ),
         )
     }
     Ok(RemarksResult(
         static_summary: summary,
-        dynamic_context: Some(RemarksDynamicContext(
-            primary_event: clone(q.primary_event),
-            total_samples: total_samples,
-            total_period: total_period,
-        )),
+        dynamic_context: Some(take context),
         groups: prof_export.Table(rows: take rows, limit: limit, total: total_groups),
     ))
 }
@@ -1589,7 +1583,7 @@ pub fn query_remarks_static(
         missed_sites: 0,
         other_sites: 0,
         total_static_count: 0,
-        residual_cost: image.ResidualCost(insns: 0, spills: 0, calls: 0),
+        residual_cost: None,
     )
     let mut groups: List[RemarkGroupAcc] = list.new()
     for r in remarks {
@@ -1618,11 +1612,6 @@ pub fn query_remarks_static(
     list.truncate(mut groups, limit)
     let mut rows: List[RemarkGroupRow] = list.with_capacity(list.len(groups))
     for g in groups {
-        let rc = if g.has_residual_cost {
-            Some(image.ResidualCost(insns: g.insns, spills: g.spills, calls: g.calls))
-        } else {
-            None
-        }
         list.push(
             mut rows,
             RemarkGroupRow(
@@ -1633,7 +1622,7 @@ pub fn query_remarks_static(
                 features: clone(g.features),
                 static_sites: g.static_sites,
                 static_count: g.static_count,
-                residual_cost: rc,
+                residual_cost: clone(g.residual_cost),
                 sample_sites: clone(g.sample_sites),
                 dynamic: None,
             ),
@@ -1644,6 +1633,22 @@ pub fn query_remarks_static(
         dynamic_context: None,
         groups: prof_export.Table(rows: take rows, limit: limit, total: total_groups),
     ))
+}
+
+fn write_remarks_context(mut doc: std.json.Builder, context: Option[RemarksDynamicContext]) {
+    match context {
+        Some(dc) => {
+            std.json.begin_object(mut doc)
+            std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
+            std.json.builder_field_str(mut doc, "primary_event", dc.primary_event)
+            std.json.builder_key(mut doc, "total_samples")
+            prof_export.write_count(mut doc, dc.total_samples)
+            std.json.builder_key(mut doc, "total_period")
+            prof_export.write_count(mut doc, dc.total_period)
+            std.json.end_object(mut doc)
+        },
+        None => std.json.builder_null(mut doc),
+    }
 }
 
 pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
@@ -1667,23 +1672,14 @@ pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
     std.json.builder_key(mut doc, "total_static_count")
     prof_export.write_count(mut doc, r.static_summary.total_static_count)
     std.json.builder_key(mut doc, "residual_cost")
-    write_residual_cost(mut doc, r.static_summary.residual_cost)
+    match r.static_summary.residual_cost {
+        Some(rc) => write_residual_cost(mut doc, rc),
+        None => std.json.builder_null(mut doc),
+    }
     std.json.end_object(mut doc)
 
     std.json.builder_key(mut doc, "dynamic")
-    match r.dynamic_context {
-        Some(dc) => {
-            std.json.begin_object(mut doc)
-            std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
-            std.json.builder_field_str(mut doc, "primary_event", dc.primary_event)
-            std.json.builder_key(mut doc, "total_samples")
-            prof_export.write_count(mut doc, dc.total_samples)
-            std.json.builder_key(mut doc, "total_period")
-            prof_export.write_count(mut doc, dc.total_period)
-            std.json.end_object(mut doc)
-        },
-        None => std.json.builder_null(mut doc),
-    }
+    write_remarks_context(mut doc, r.dynamic_context)
 
     std.json.builder_field_array(mut doc, "groups")
     for g in r.groups.rows {
@@ -1721,7 +1717,8 @@ pub fn write_remarks(mut doc: std.json.Builder, r: RemarksResult) {
                 prof_export.write_count(mut doc, dg.samples)
                 std.json.builder_key(mut doc, "period")
                 prof_export.write_count(mut doc, dg.period)
-                std.json.builder_field_f64(mut doc, "share_pct", dg.share_pct)
+                std.json.builder_key(mut doc, "share_pct")
+                prof_export.write_real(mut doc, dg.share_pct)
                 std.json.end_object(mut doc)
             },
             None => std.json.builder_null(mut doc),

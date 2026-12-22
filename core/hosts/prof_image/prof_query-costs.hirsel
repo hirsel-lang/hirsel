@@ -1,0 +1,884 @@
+// --- Source costs: what each source expression costs, and what the capture saw there ---
+//
+// `static` holds the compiler's estimates from the compiled code. `dynamic` holds what a
+// capture observed at the instructions the compiler emitted for the expression. They are
+// never added together, and a value nobody measured is null rather than zero. Rows about
+// one expression share its instructions, so observations do not add up across rows.
+
+const max_sites: u64 = 8
+
+// One place the expression was compiled into.
+pub type CostSiteRow {
+    definition: String,
+    inlined_at: List[image.CallPlace],
+    // None when the build did not say which instructions are the expression's.
+    emitted: Option[List[(u64, u64)]],
+}
+
+pub type CostRow {
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    reason: Option[String],
+    cost: image.CostDetails,
+    sites: List[CostSiteRow],
+    static_count: u64,
+    observed: Option[CostObservation],
+}
+
+pub type CostObservation {
+    // Samples stopped in the expression's own instructions.
+    own: CostSamples,
+    // Those, and the samples in what its instructions called.
+    with_callees: CostSamples,
+    // None when the capture did not record memory.
+    allocations: Option[(u64, u64)],
+    // How often the expression's first instruction ran. None unless this run counted it at
+    // every site.
+    executions: Option[u64],
+    // Bytes those executions copied. None when the copy's size is not fixed.
+    copied_bytes: Option[u64],
+    // Sites whose instructions are unknown. What they cost is not in the numbers above.
+    unmapped_sites: u64,
+}
+
+pub type CostSamples {
+    samples: u64,
+    period: u64,
+    share_pct: Option[f64],
+}
+
+pub type CostOutcome {
+    kind: String,
+    outcome: String,
+    expressions: u64,
+    static_count: u64,
+}
+
+pub type CostsResult {
+    // None when the file carries no compiler remarks, so nothing is known about its costs.
+    outcomes: Option[List[CostOutcome]],
+    dynamic_context: Option[RemarksDynamicContext],
+    memory_recorded: bool,
+    // Why the observations may be incomplete, as `prof summary` reports it.
+    warnings: List[String],
+    rows: prof_export.Table[CostRow],
+}
+
+type CostKey: key {
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    reason: Option[String],
+    cost: image.CostDetails,
+}
+
+type CostTable {
+    index: Map[CostKey, u64],
+    rows: List[CostRow],
+}
+
+fn add_cost(
+    mut t: CostTable,
+    definition: String,
+    file: String,
+    line: u32,
+    col: u32,
+    kind: String,
+    outcome: String,
+    count: u64,
+    take details: image.RemarkDetails,
+) {
+    let Some(cost) = details.cost else {
+        return
+    }
+    let same = CostKey(
+        file: clone(file),
+        line: line,
+        col: col,
+        kind: clone(kind),
+        outcome: clone(outcome),
+        reason: clone(details.reason),
+        cost: clone(cost),
+    )
+    let site = CostSiteRow(
+        definition: clone(definition),
+        inlined_at: clone(details.inlined_at),
+        emitted: clone(details.emitted),
+    )
+    if let Some(at) = option.copied(map.get(t.index, same)) {
+        t.rows[at].static_count += count
+        list.push(mut t.rows[at].sites, take site)
+        return
+    }
+    map.insert(mut t.index, take same, list.len(t.rows))
+    list.push(
+        mut t.rows,
+        CostRow(
+            file: clone(file),
+            line: line,
+            col: col,
+            kind: clone(kind),
+            outcome: clone(outcome),
+            reason: clone(details.reason),
+            cost: clone(cost),
+            sites: [take site],
+            static_count: count,
+            observed: None,
+        ),
+    )
+}
+
+// Work the program could do without first, then what the compiler could not decide,
+// then what the program asked for.
+fn cost_tier(outcome: String) -> u64 {
+    if outcome == "avoidable" || outcome == "oversized" || outcome == "missed" {
+        0
+    } else if outcome == "unknown" {
+        1
+    } else {
+        2
+    }
+}
+
+fn known_or_zero(a: image.Amount) -> u64 noalloc {
+    match a {
+        Known(n) => n,
+        _ => 0,
+    }
+}
+
+// Orders rows only. It is never printed, so an unknown size may count as nothing here.
+fn cost_weight(r: CostRow) -> u64 {
+    let copied = int.saturating_sub(
+        known_or_zero(r.cost.copied_bytes),
+        known_or_zero(r.cost.needed_bytes),
+    )
+    int.saturating_mul(int.saturating_add(copied, 1), r.static_count)
+}
+
+fn sort_costs(mut rows: List[CostRow]) {
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: CostRow, b: CostRow) -> Order {
+            let mut o = order.compare(cost_tier(a.outcome), cost_tier(b.outcome))
+            if o != Equal {
+                return o
+            }
+            if let (Some(x), Some(y)) = (view a.observed, view b.observed) {
+                o = order.compare(y.with_callees.period, x.with_callees.period)
+                if o != Equal {
+                    return o
+                }
+            }
+            o = order.compare(cost_weight(b), cost_weight(a))
+            if o != Equal {
+                return o
+            }
+            o = order.compare(a.file, b.file)
+            if o != Equal {
+                return o
+            }
+            o = std.order.then(order.compare(a.line, b.line), order.compare(a.col, b.col))
+            if o != Equal {
+                return o
+            }
+            std.order.then(order.compare(a.kind, b.kind), order.compare(a.reason, b.reason))
+        },
+    )
+}
+
+fn cost_outcomes(rows: List[CostRow]) -> List[CostOutcome] {
+    let mut out: List[CostOutcome] = list.new()
+    for r in rows {
+        let mut found = false
+        for i in 0u64 .. list.len(out) {
+            if out[i].kind == r.kind && out[i].outcome == r.outcome {
+                out[i].expressions += 1
+                out[i].static_count += r.static_count
+                found = true
+                break
+            }
+        }
+        if !found {
+            list.push(
+                mut out,
+                CostOutcome(
+                    kind: clone(r.kind),
+                    outcome: clone(r.outcome),
+                    expressions: 1,
+                    static_count: r.static_count,
+                ),
+            )
+        }
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: CostOutcome, b: CostOutcome) -> Order {
+            std.order.then(
+                order.compare(a.kind, b.kind),
+                std.order.then(
+                    order.compare(cost_tier(a.outcome), cost_tier(b.outcome)),
+                    order.compare(a.outcome, b.outcome),
+                ),
+            )
+        },
+    )
+    take out
+}
+
+fn finish_costs(
+    take t: CostTable,
+    remarks: u64,
+    take context: Option[RemarksDynamicContext],
+    memory_recorded: bool,
+    take warnings: List[String],
+    limit: u64,
+) -> CostsResult {
+    let CostTable(rows: take merged, ..) = take t
+    let mut rows = take merged
+    let outcomes = if remarks == 0 {
+        None
+    } else {
+        Some(cost_outcomes(rows))
+    }
+    sort_costs(mut rows)
+    CostsResult(
+        outcomes: take outcomes,
+        dynamic_context: take context,
+        memory_recorded: memory_recorded,
+        warnings: take warnings,
+        rows: prof_export.capped(take rows, limit),
+    )
+}
+
+type CostSpan {
+    start: u64,
+    end: u64,
+    // The furthest end of this span and every one before it.
+    reach: u64,
+    row: u64,
+}
+
+fn cost_spans(rows: List[CostRow]) -> List[CostSpan] {
+    let mut out: List[CostSpan] = list.new()
+    for i in 0u64 .. list.len(rows) {
+        for site in rows[i].sites {
+            if let Some(ranges) = site.emitted {
+                for (start, end) in ranges {
+                    list.push(mut out, CostSpan(start: start, end: end, reach: 0, row: i))
+                }
+            }
+        }
+    }
+    std.list.sort_stable(
+        mut out,
+        scoped fn(a: CostSpan, b: CostSpan) -> Order {
+            order.compare(a.start, b.start)
+        },
+    )
+    let mut reach = 0u64
+    for i in 0u64 .. list.len(out) {
+        reach = std.order.max(reach, out[i].end)
+        out[i].reach = reach
+    }
+    take out
+}
+
+// The rows whose instructions hold `address`. A row can appear more than once.
+fn rows_at(spans: List[CostSpan], address: u64, mut found: List[u64]) {
+    let mut lo = 0u64
+    let mut hi = list.len(spans)
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if spans[mid].start <= address {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    while lo > 0 && spans[lo - 1].reach > address {
+        lo -= 1
+        if spans[lo].end > address {
+            list.push(mut found, spans[lo].row)
+        }
+    }
+}
+
+type CostHits {
+    own: List[(u64, u64)],
+    with_callees: List[(u64, u64)],
+}
+
+// Give each row the weights of the stacks that end in its instructions, and of those that
+// pass through them. A caller's address already names its call, not the return address.
+fn join_stacks(
+    p: hprof_format.Hprof,
+    bases: Map[u64, u64],
+    spans: List[CostSpan],
+    rows: u64,
+    weights: Map[u64, (u64, u64)],
+) -> CostHits {
+    let mut hits = CostHits(
+        own: std.list.filled(rows, (0u64, 0u64)),
+        with_callees: std.list.filled(rows, (0u64, 0u64)),
+    )
+    let mut seen: List[u64] = std.list.filled(rows, 0u64)
+    let mut walk = 0u64
+    for (first, (count, weight)) in weights {
+        walk += 1
+        let mut next = Some(first)
+        let mut leaf = true
+        let mut steps = 0u64
+        while steps < 4096 {
+            let Some(id) = next else {
+                break
+            }
+            steps += 1
+            let Some(site) = hprof_format.find_callsite(p, id) else {
+                break
+            }
+            next = site.parent_id
+            let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+                continue
+            }
+            if let (Some(mapping), Some(rel)) = (frame.mapping_id, frame.rel_pc) {
+                if let Some(base) = map.get(bases, mapping) {
+                    let mut found: List[u64] = []
+                    rows_at(spans, int.wrapping_add(base, rel), mut found)
+                    for row in found {
+                        if seen[row] == walk {
+                            continue
+                        }
+                        seen[row] = walk
+                        let (n, w) = hits.with_callees[row]
+                        hits.with_callees[row] = (n + count, w + weight)
+                        if leaf {
+                            let (n, w) = hits.own[row]
+                            hits.own[row] = (n + count, w + weight)
+                        }
+                    }
+                }
+            }
+            leaf = false
+        }
+    }
+    take hits
+}
+
+fn add_weight(mut weights: Map[u64, (u64, u64)], callsite: u64, count: u64, weight: u64) {
+    let (n, w) = option.unwrap_or(option.copied(map.get(weights, callsite)), (0u64, 0u64))
+    map.insert(mut weights, callsite, (n + count, w + weight))
+}
+
+fn cost_samples(hit: (u64, u64), total: u64) -> CostSamples {
+    let (samples, period) = hit
+    CostSamples(
+        samples: samples,
+        period: period,
+        share_pct: prof_export.ratio(period, total, 100.0),
+    )
+}
+
+fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: RemarksDynamicContext) {
+    // Without the main image's load address no sample can be placed in the build's code.
+    if list.is_empty(p.code.bases) {
+        return
+    }
+    let mut bases: Map[u64, u64] = map.new()
+    for base in p.code.bases {
+        map.insert(mut bases, base.mapping_id, base.address)
+    }
+    let spans = cost_spans(rows)
+    let mut cpu: Map[u64, (u64, u64)] = map.new()
+    for s in p.cpu_samples {
+        if s.event == context.primary_event {
+            add_weight(mut cpu, s.callsite_id, 1, s.period)
+        }
+    }
+    let sampled = join_stacks(p, bases, spans, list.len(rows), cpu)
+    let mut heap: Map[u64, (u64, u64)] = map.new()
+    for a in p.mem_alloc_agg {
+        add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)
+    }
+    let allocated = join_stacks(p, bases, spans, list.len(rows), heap)
+    let memory_recorded = hprof_format.meta_get(p, "memory_enabled") == Some("1")
+    let mut counted: Map[u64, u64] = map.new()
+    for c in p.runtime_counters {
+        if c.entity_kind == "code_address" && c.counter == "executions" {
+            map.insert(mut counted, c.entity_id, c.value)
+        }
+    }
+    for i in 0u64 .. list.len(rows) {
+        let mut unmapped = 0u64
+        let mut executions = Some(0u64)
+        for site in rows[i].sites {
+            let Some(ranges) = view site.emitted else {
+                unmapped += 1
+                executions = None
+                continue
+            }
+            let (start, _) = ranges[0]
+            executions = match (executions, map.get(counted, start)) {
+                (Some(sum), Some(n)) => Some(sum + n),
+                _ => None,
+            }
+        }
+        if unmapped == list.len(rows[i].sites) {
+            continue
+        }
+        let copied = match (executions, rows[i].cost.copied_bytes) {
+            (Some(n), Known(size)) => int.checked_mul(n, size),
+            _ => None,
+        }
+        rows[i]
+            .observed = Some(CostObservation(
+            own: cost_samples(sampled.own[i], context.total_period),
+            with_callees: cost_samples(sampled.with_callees[i], context.total_period),
+            allocations: if memory_recorded {
+                Some(allocated.with_callees[i])
+            } else {
+                None
+            },
+            executions: executions,
+            copied_bytes: copied,
+            unmapped_sites: unmapped,
+        ))
+    }
+}
+
+/// The source costs a capture carries, with what it observed at each one's instructions.
+pub fn query_costs(p: hprof_format.Hprof, limit: u64) -> Result[CostsResult, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let context = remarks_context(p)?
+    let quality = compute_quality(p)?
+    let mut t = CostTable(index: map.new(), rows: list.new())
+    for r in p.codegen_remarks {
+        let parsed = image.parse_remark_details(r.details)?
+        if option.is_none(parsed.cost) {
+            continue
+        }
+        if parsed.scope != Some("static") {
+            return Error("source cost scope must be 'static'")
+        }
+        let definition = match hprof_format.find_function(p, r.function_id) {
+            Some(f) => option.unwrap_or(clone(f.def_path), clone(f.name)),
+            None => "",
+        }
+        add_cost(mut t, definition, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
+    }
+    observe_costs(p, mut t.rows, context)
+    Ok(finish_costs(
+        take t,
+        list.len(p.codegen_remarks),
+        Some(take context),
+        hprof_format.meta_get(p, "memory_enabled") == Some("1"),
+        clone(quality.warnings),
+        limit,
+    ))
+}
+
+/// The source costs of a build's debug file or remarks JSON, which observed nothing.
+pub fn query_costs_static(
+    remarks: List[image.SourceRemark],
+    limit: u64,
+) -> Result[CostsResult, String] {
+    if limit == 0 {
+        return Error("--limit must be positive")
+    }
+    let mut t = CostTable(index: map.new(), rows: list.new())
+    for r in remarks {
+        let parsed = image.validate_direct_remark(r)?
+        add_cost(mut t, r.def_path, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
+    }
+    Ok(finish_costs(take t, list.len(remarks), None, false, [], limit))
+}
+
+fn write_amount(mut doc: std.json.Builder, key: String, a: image.Amount) {
+    match a {
+        NotReported => {},
+        Unknown => {
+            std.json.builder_key(mut doc, key)
+            std.json.builder_null(mut doc)
+        },
+        Known(n) => {
+            std.json.builder_key(mut doc, key)
+            prof_export.write_count(mut doc, n)
+        },
+    }
+}
+
+fn write_present(mut doc: std.json.Builder, key: String, value: Option[String]) {
+    if let Some(text) = value {
+        std.json.builder_field_str(mut doc, key, text)
+    }
+}
+
+fn write_cost(mut doc: std.json.Builder, c: image.CostDetails) {
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(mut doc, "mechanism", c.mechanism)
+    write_present(mut doc, "opportunity", c.opportunity)
+    write_present(mut doc, "expression", c.expression)
+    write_present(mut doc, "body", c.body)
+    write_present(mut doc, "callee", c.callee)
+    write_amount(mut doc, "copied_bytes", c.copied_bytes)
+    write_amount(mut doc, "needed_bytes", c.needed_bytes)
+    write_amount(mut doc, "requested_bytes", c.requested_bytes)
+    write_amount(mut doc, "targets", c.targets)
+    write_place(mut doc, "refused_at", c.refused_at)
+    write_place(mut doc, "known_until", c.known_until)
+    std.json.end_object(mut doc)
+}
+
+fn write_position(mut doc: std.json.Builder, file: String, line: u32, col: u32) {
+    std.json.builder_field_str(mut doc, "file", file)
+    std.json.builder_key(mut doc, "line")
+    prof_export.write_count(mut doc, int.widen(line))
+    std.json.builder_key(mut doc, "col")
+    prof_export.write_count(mut doc, int.widen(col))
+}
+
+fn write_place(mut doc: std.json.Builder, key: String, place: Option[image.CostPlace]) {
+    if let Some(at) = place {
+        std.json.builder_key(mut doc, key)
+        std.json.begin_object(mut doc)
+        write_position(mut doc, at.file, at.line, at.col)
+        std.json.builder_field_str(mut doc, "expression", at.expression)
+        std.json.end_object(mut doc)
+    }
+}
+
+fn write_sites(mut doc: std.json.Builder, sites: List[CostSiteRow]) {
+    std.json.builder_key(mut doc, "total_sites")
+    prof_export.write_count(mut doc, list.len(sites))
+    std.json.builder_field_array(mut doc, "sites")
+    for i in 0u64 .. std.order.min(list.len(sites), max_sites) {
+        std.json.begin_object(mut doc)
+        std.json.builder_field_str(mut doc, "definition", sites[i].definition)
+        std.json.builder_field_array(mut doc, "inlined_at")
+        for call in sites[i].inlined_at {
+            std.json.begin_object(mut doc)
+            write_position(mut doc, call.file, call.line, call.col)
+            std.json.end_object(mut doc)
+        }
+        std.json.end_array(mut doc)
+        std.json.builder_key(mut doc, "emitted")
+        match sites[i].emitted {
+            Some(ranges) => {
+                std.json.begin_array(mut doc)
+                for (start, end) in ranges {
+                    std.json.begin_object(mut doc)
+                    std.json.builder_field_str(mut doc, "start", "0x\(start:x)")
+                    std.json.builder_field_str(mut doc, "end", "0x\(end:x)")
+                    std.json.end_object(mut doc)
+                }
+                std.json.end_array(mut doc)
+            },
+            None => std.json.builder_null(mut doc),
+        }
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+}
+
+fn write_samples(mut doc: std.json.Builder, key: String, s: CostSamples) {
+    std.json.builder_key(mut doc, key)
+    std.json.begin_object(mut doc)
+    std.json.builder_key(mut doc, "samples")
+    prof_export.write_count(mut doc, s.samples)
+    std.json.builder_key(mut doc, "period")
+    prof_export.write_count(mut doc, s.period)
+    std.json.builder_key(mut doc, "share_pct")
+    prof_export.write_real(mut doc, s.share_pct)
+    std.json.end_object(mut doc)
+}
+
+fn write_known(mut doc: std.json.Builder, value: Option[u64]) {
+    match value {
+        Some(n) => prof_export.write_count(mut doc, n),
+        None => std.json.builder_null(mut doc),
+    }
+}
+
+fn write_observation(mut doc: std.json.Builder, o: CostObservation) {
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
+    std.json.builder_field_str(mut doc, "scope", "emitted_instructions")
+    write_samples(mut doc, "own", o.own)
+    write_samples(mut doc, "with_callees", o.with_callees)
+    std.json.builder_key(mut doc, "allocations")
+    match o.allocations {
+        Some((count, size)) => {
+            std.json.begin_object(mut doc)
+            std.json.builder_key(mut doc, "count")
+            prof_export.write_count(mut doc, count)
+            std.json.builder_key(mut doc, "bytes")
+            prof_export.write_count(mut doc, size)
+            std.json.end_object(mut doc)
+        },
+        None => std.json.builder_null(mut doc),
+    }
+    std.json.builder_key(mut doc, "executions")
+    write_known(mut doc, o.executions)
+    std.json.builder_key(mut doc, "copied_bytes")
+    write_known(mut doc, o.copied_bytes)
+    std.json.builder_key(mut doc, "unmapped_sites")
+    prof_export.write_count(mut doc, o.unmapped_sites)
+    std.json.end_object(mut doc)
+}
+
+pub fn write_costs(mut doc: std.json.Builder, r: CostsResult) {
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(
+        mut doc,
+        "measurement_separation",
+        "static_and_dynamic_never_combined",
+    )
+    std.json.builder_key(mut doc, "static")
+    match r.outcomes {
+        Some(outcomes) => {
+            std.json.begin_object(mut doc)
+            std.json.builder_field_str(mut doc, "measurement_basis", "static")
+            std.json.builder_field_array(mut doc, "outcomes")
+            for o in outcomes {
+                std.json.begin_object(mut doc)
+                std.json.builder_field_str(mut doc, "kind", o.kind)
+                std.json.builder_field_str(mut doc, "outcome", o.outcome)
+                std.json.builder_key(mut doc, "expressions")
+                prof_export.write_count(mut doc, o.expressions)
+                std.json.builder_key(mut doc, "count")
+                prof_export.write_count(mut doc, o.static_count)
+                std.json.end_object(mut doc)
+            }
+            std.json.end_array(mut doc)
+            std.json.end_object(mut doc)
+        },
+        None => std.json.builder_null(mut doc),
+    }
+    std.json.builder_key(mut doc, "dynamic")
+    write_remarks_context(mut doc, r.dynamic_context)
+    std.json.builder_field_array(mut doc, "warnings")
+    for w in r.warnings {
+        std.json.builder_string(mut doc, w)
+    }
+    std.json.end_array(mut doc)
+    std.json.builder_field_array(mut doc, "rows")
+    for row in r.rows.rows {
+        std.json.begin_object(mut doc)
+        write_position(mut doc, row.file, row.line, row.col)
+        std.json.builder_field_str(mut doc, "kind", row.kind)
+        std.json.builder_field_str(mut doc, "outcome", row.outcome)
+        std.json.builder_field_opt_str(mut doc, "reason", row.reason)
+        write_sites(mut doc, row.sites)
+        std.json.builder_key(mut doc, "static")
+        std.json.begin_object(mut doc)
+        std.json.builder_field_str(mut doc, "measurement_basis", "static")
+        std.json.builder_key(mut doc, "count")
+        prof_export.write_count(mut doc, row.static_count)
+        std.json.builder_key(mut doc, "cost")
+        write_cost(mut doc, row.cost)
+        std.json.end_object(mut doc)
+        std.json.builder_key(mut doc, "dynamic")
+        match row.observed {
+            Some(o) => write_observation(mut doc, o),
+            None => std.json.builder_null(mut doc),
+        }
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+    prof_export.write_table_cap(mut doc, r.rows)
+    std.json.end_object(mut doc)
+}
+
+// A reason or mechanism is one word with underscores.
+fn spoken(word: String) -> String {
+    let mut out = ""
+    std.string.push_replaced(mut out, word, "_", " ")
+    take out
+}
+
+fn spoken_kind(kind: String) -> String {
+    match string.strip_prefix(kind, "direct_") {
+        Some(rest) => spoken(rest),
+        None => spoken(kind),
+    }
+}
+
+fn plural(n: u64, word: String) -> String {
+    if n == 1 {
+        "1 \(word)"
+    } else {
+        "\(n) \(word)s"
+    }
+}
+
+fn amount_text(a: image.Amount, unknown: String) -> String {
+    match a {
+        Known(n) => plural(n, "byte"),
+        _ => clone(unknown),
+    }
+}
+
+// What the compiled code does for one row.
+fn cost_sentence(r: CostRow) -> String {
+    let c = view r.cost
+    let mut out = spoken(c.mechanism)
+    if c.copied_bytes != NotReported {
+        string.push(mut out, " of \(amount_text(c.copied_bytes, "an unknown size"))")
+        if let Known(n) = c.needed_bytes {
+            string.push(mut out, ", \(n) needed")
+        } else if r.outcome != "required" {
+            string.push(mut out, ", needed size unknown")
+        }
+    }
+    if c.requested_bytes != NotReported {
+        string.push(mut out, " of \(amount_text(c.requested_bytes, "a size chosen at run time"))")
+    }
+    if let Some(callee) = c.callee {
+        string.push(mut out, " of \(callee)")
+    }
+    match c.targets {
+        Known(n) => string.push(mut out, ", \(plural(n, "possible target"))"),
+        Unknown => string.push(mut out, ", targets unknown"),
+        NotReported => {},
+    }
+    if r.static_count != 1 {
+        string.push(mut out, ", in \(r.static_count) places")
+    }
+    take out
+}
+
+fn cost_row_text(mut out: String, r: CostRow, context: Option[RemarksDynamicContext]) {
+    string.push(mut out, "\n  \(r.file):\(r.line):\(r.col)")
+    if let Some(expression) = r.cost.expression {
+        string.push(mut out, "  \(expression)")
+    }
+    string.push(mut out, "\n    estimate: \(cost_sentence(r))\n")
+    if let Some(reason) = r.reason {
+        string.push(mut out, "    \(r.outcome): \(spoken(reason))")
+        if let Some(way) = r.cost.opportunity {
+            string.push(mut out, " (could \(spoken(way)))")
+        }
+        string.push_char(mut out, '\n')
+    }
+    if let Some(at) = r.cost.refused_at {
+        string.push(mut out, "    because of \(at.file):\(at.line):\(at.col)  \(at.expression)\n")
+    }
+    if let Some(at) = r.cost.known_until {
+        string.push(mut out, "    held until \(at.file):\(at.line):\(at.col)  \(at.expression)\n")
+    }
+    site_text(mut out, r)
+    let Some(c) = view context else {
+        return
+    }
+    let Some(o) = view r.observed else {
+        string.push(mut out, "    observed: unknown, the capture cannot place its instructions\n")
+        return
+    }
+    string.push(mut out, "    observed: ")
+    samples_text(mut out, o.with_callees, c.primary_event)
+    if o.with_callees.samples != 0 {
+        string.push(mut out, ", \(o.own.samples) of them in its own instructions")
+    }
+    if let Some((count, size)) = o.allocations {
+        string.push(mut out, ", \(plural(count, "allocation")) of \(plural(size, "byte"))")
+    }
+    if let Some(n) = o.executions {
+        string.push(mut out, ", \(plural(n, "execution"))")
+        if let Some(size) = o.copied_bytes {
+            string.push(mut out, " copying \(plural(size, "byte"))")
+        }
+    }
+    if o.unmapped_sites != 0 {
+        string.push(mut out, ", without \(plural(o.unmapped_sites, "unplaced site"))")
+    }
+    string.push_char(mut out, '\n')
+}
+
+fn samples_text(mut out: String, s: CostSamples, event: String) {
+    string.push(mut out, plural(s.samples, "sample"))
+    if let Some(share) = s.share_pct {
+        string.push(mut out, " (")
+        std.float.push_fixed64(mut out, share, 1)
+        string.push(mut out, "% of \(event))")
+    }
+}
+
+fn site_text(mut out: String, r: CostRow) {
+    let first = view r.sites[0]
+    string.push(mut out, "    in \(first.definition)")
+    if let Some(body) = r.cost.body {
+        string.push(mut out, ", inlined from \(body)")
+        for call in first.inlined_at {
+            string.push(mut out, " at \(call.file):\(call.line):\(call.col)")
+        }
+    }
+    match first.emitted {
+        Some(ranges) => {
+            let (start, end) = ranges[0]
+            string.push(mut out, ", code 0x\(start:x)-0x\(end:x)")
+            if list.len(ranges) > 1 {
+                string.push(mut out, " and \(plural(list.len(ranges) - 1, "more range"))")
+            }
+        },
+        None => string.push(mut out, ", code address unknown"),
+    }
+    if list.len(r.sites) > 1 {
+        string.push(mut out, ", and \(plural(list.len(r.sites) - 1, "more site"))")
+    }
+    string.push_char(mut out, '\n')
+}
+
+/// The same result for a person to read.
+pub fn costs_text(r: CostsResult) -> String {
+    let Some(outcomes) = view r.outcomes else {
+        return "This file carries no compiler remarks, so its source costs are unknown.\nCapture with `hirsel prof run`, or build with `hirsel build --report-frames`.\n"
+    }
+    let mut out = "Estimates count sites in the compiled code, not executions.\n"
+    for o in outcomes {
+        let kind = spoken_kind(o.kind)
+        string.push(mut out, "  \(kind), \(o.outcome): \(plural(o.expressions, "expression"))\n")
+    }
+    match r.dynamic_context {
+        Some(c) => {
+            let memory = if r.memory_recorded {
+                ""
+            } else {
+                ", memory not recorded"
+            }
+            let samples = plural(c.total_samples, "sample")
+            string.push(
+                mut out, "Observations are for the expression's own instructions: \(samples) of \(c.primary_event)\(memory).\n",
+            )
+            for w in r.warnings {
+                string.push(mut out, "  observations may be incomplete: \(spoken(w))\n")
+            }
+        }
+        None => string.push(mut out, "Nothing was observed: this file is not a capture.\n"),
+    }
+    let headings = ["Could be avoided", "Could not be decided", "Required by the program"]
+    for tier in 0u64 .. 3 {
+        let mut opened = false
+        for row in r.rows.rows {
+            if cost_tier(row.outcome) == tier {
+                if !opened {
+                    string.push(mut out, "\n\(headings[tier])\n")
+                    opened = true
+                }
+                cost_row_text(mut out, row, r.dynamic_context)
+            }
+        }
+    }
+    if prof_export.truncated(r.rows) {
+        string.push(
+            mut out, "\n\(list.len(r.rows.rows)) of \(r.rows.total) rows shown. Raise --limit for the rest.\n",
+        )
+    }
+    take out
+}

@@ -7,6 +7,8 @@ type InlineBudget {
     fails: bool,
     /// The function whose own body is judged, its calls to others taken as they stand.
     own: Option[u64],
+    /// The expression being judged, which is the one that refused once a judgement fails.
+    at: u32,
 }
 
 // Whether a call to `id` is lowered as the callee's body, and if so whether that body can
@@ -14,7 +16,7 @@ type InlineBudget {
 // fit within the same budget, so none is recursive. The caller's key binds each callee
 // this accepts.
 pkg fn inlined(m: source.syntax.Module, c: Checked, id: u64) -> Option[bool] {
-    let mut budget = InlineBudget(left: INLINE_NODES, fails: false, own: None)
+    let mut budget = InlineBudget(left: INLINE_NODES, fails: false, own: None, at: NONE)
     if inline_own(m, c, id) && inline_function(m, c, id, mut budget) {
         Some(budget.fails)
     } else {
@@ -54,6 +56,75 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
         && inline_expr(m, c, f.body, mut budget)
 }
 
+/// Why calls to `id` stay calls, and the expression in its body that decides it when one
+/// does. Empty when nothing about `id` does.
+pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, Option[u32]) {
+    if inlined(m, c, id) != None {
+        return ("", None)
+    }
+    if id >= list.len(m.functions) || id >= list.len(c.local_base) {
+        return ("closure_body", None)
+    }
+    let f = view m.functions[id]
+    if signature_only(f) {
+        return ("foreign_function", None)
+    }
+    if f.waits {
+        return ("callee_waits", None)
+    }
+    if !inline_ordinary(m, c, id) {
+        return ("reserved_callee", None)
+    }
+    if ends_in_return(m, f.body) {
+        return ("callee_ends_in_return", None)
+    }
+    let sig = view c.signatures[id]
+    let mut width = INLINE_WORDS
+    for k in 0u64 .. list.len(sig.params) {
+        let held = if sig.modes[k] == source.syntax.MUT {
+            inline_place(m, c, sig.params[k])
+        } else if sig.modes[k] == source.syntax.PLAIN {
+            inline_viewed(m, c, sig.params[k], mut width)
+        } else {
+            return ("callee_takes_ownership", None)
+        }
+        if !held {
+            return if width == 0 {
+                ("parameters_too_wide", None)
+            } else {
+                ("parameter_type", None)
+            }
+        }
+    }
+    let mut result = INLINE_WORDS
+    if sig.result != types.UNIT && !inline_result(m, c, sig.result, mut result) {
+        return if result == 0 {
+            ("result_too_wide", None)
+        } else {
+            ("result_type", None)
+        }
+    }
+    let mut own = InlineBudget(left: INLINE_NODES, fails: false, own: Some(id), at: NONE)
+    let alone = inline_function(m, c, id, mut own)
+    let mut whole = InlineBudget(left: INLINE_NODES, fails: false, own: None, at: NONE)
+    if alone {
+        let _ = inline_function(m, c, id, mut whole)
+        return if whole.left == 0 {
+            ("callee_too_large_with_its_calls", None)
+        } else {
+            ("unsupported_expression", Some(whole.at))
+        }
+    }
+    let at: u64 = int.widen(own.at)
+    if own.left == 0 {
+        ("callee_too_large", None)
+    } else if c.kind[at] == FUNCTION && int.widen(c.target[at]) == id {
+        ("recursive_callee", Some(own.at))
+    } else {
+        ("unsupported_expression", Some(own.at))
+    }
+}
+
 // Whether `id` can be embedded as far as its own body tells. Ending in `return` holds a
 // function apart from its callers.
 fn inline_own(m: source.syntax.Module, c: Checked, id: u64) -> bool {
@@ -62,7 +133,7 @@ fn inline_own(m: source.syntax.Module, c: Checked, id: u64) -> bool {
         && ends_in_return(m, m.functions[id].body) {
         return false
     }
-    let mut budget = InlineBudget(left: INLINE_NODES, fails: false, own: Some(id))
+    let mut budget = InlineBudget(left: INLINE_NODES, fails: false, own: Some(id), at: NONE)
     inline_function(m, c, id, mut budget)
 }
 
@@ -299,6 +370,7 @@ fn inline_expr(
         return false
     }
     budget.left -= 1
+    budget.at = e.index
     if c.constant[at] {
         return true
     }
@@ -325,6 +397,7 @@ fn inline_expr(
             }
             for i in low(arms) .. high(arms) {
                 let arm = m.arms[i]
+                budget.at = arm.body.index
                 let guarded = match arm.guard {
                     Some(g) => inline_expr(m, c, g, mut budget),
                     None => true,
@@ -400,6 +473,7 @@ fn inline_expr(
 fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBudget) -> bool {
     match m.stmts[s] {
         Let(name: n, value: x, ..) => {
+            budget.at = x.index
             let mut words = INLINE_WORDS
             !spelled(m, n, "_")
                 && inline_value(m, c, c.local_ty[int.widen(c.binds[s])], mut words)
@@ -407,6 +481,7 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
         }
         Eval(x) => inline_expr(m, c, x, mut budget),
         Assign(op: op, target: x, value: y, ..) => {
+            budget.at = x.index
             let mut words = INLINE_WORDS
             budget.fails = budget.fails || op != source.syntax.SET
             inline_target(m, c, x)
@@ -464,6 +539,7 @@ fn inline_call(
     }
     for i in 0u64 .. int.widen(args.len) {
         let a = arg(m, args, i)
+        budget.at = a.value.index
         let ok = if a.mode == source.syntax.MUT {
             inline_target(m, c, a.value)
         } else if a.mode == source.syntax.VIEW {
@@ -479,6 +555,7 @@ fn inline_call(
     if kind != FUNCTION {
         return true
     }
+    budget.at = ir.narrow(at)
     let id: u64 = int.widen(c.target[at])
     if let Some(own) = budget.own {
         return id != own

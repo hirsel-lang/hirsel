@@ -257,11 +257,144 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     } else {
         HeapFile(clone("heap"), false)
     }
-    let (take p, take notes) = assemble_capture(d, take bundle, r.mem_rate, take heap)?
+    let (take captured, take notes) = assemble_capture(d, take bundle, r.mem_rate, take heap)?
+    let mut p = take captured
+    if !list.is_empty(r.counts) {
+        // A live snapshot is cut before the counters are read.
+        let raw = if ordinal == 0 {
+            read_dir_bytes(d, "counts")?
+        } else {
+            []
+        }
+        add_execution_counts(mut p, raw, end)?
+    }
     if r.op == "run" || (r.op == "exec" && !list.is_empty(r.second)) {
         return Ok(encode_capture_output(hprof_format.encode(p), notes))
     }
     Ok(hprof_format.encode(p))
+}
+
+// How many expressions one run can count: the processor's execution breakpoints.
+const COUNT_LIMIT: u64 = 4
+
+// A FILE:LINE or FILE:LINE:COL source position.
+fn count_position(text: String) -> Option[(String, u32, Option[u32])] {
+    let (head, last) = string.rsplit_once(text, ":")?
+    let Ok(n) = int.parse_uint(last, 10) else {
+        return None
+    }
+    if n == 0 || n > 0xffffffffu64 {
+        return None
+    }
+    if let Some((file, middle)) = string.rsplit_once(head, ":") {
+        if let Ok(line) = int.parse_uint(middle, 10) {
+            if line == 0 || line > 0xffffffffu64 || string.is_empty(file) {
+                return None
+            }
+            return Some((string.from(file), int.truncate(line), Some(int.truncate(n))))
+        }
+    }
+    if string.is_empty(head) {
+        return None
+    }
+    Some((string.from(head), int.truncate(n), None))
+}
+
+/// The first instruction of each expression a run was asked to count, as image addresses.
+pub fn resolve_counts(
+    remarks: List[image.SourceRemark],
+    counts: List[String],
+) -> Result[List[u64], String] {
+    let mut out: List[u64] = []
+    for text in counts {
+        let Some((file, line, col)) = count_position(text) else {
+            return Error("--count needs FILE:LINE or FILE:LINE:COL, not '\(text)'")
+        }
+        let mut known = false
+        let mut placed = false
+        for r in remarks {
+            if r.file != file || r.line != line || option.unwrap_or(col, r.col) != r.col {
+                continue
+            }
+            let details = image.validate_direct_remark(r)?
+            if option.is_none(details.cost) {
+                continue
+            }
+            known = true
+            if let Some(ranges) = details.emitted {
+                placed = true
+                let (start, _) = ranges[0]
+                if !list.contains(out, start) {
+                    list.push(mut out, start)
+                }
+            }
+        }
+        if !known {
+            return Error("--count \(text): the compiler reports no cost there")
+        }
+        if !placed {
+            return Error("--count \(text): the compiler does not know that expression's code")
+        }
+    }
+    if list.len(out) > COUNT_LIMIT {
+        return Error(
+            "--count names \(list.len(out)) code addresses, and one run counts \(COUNT_LIMIT). Name fewer lines, or a column",
+        )
+    }
+    Ok(take out)
+}
+
+pub fn count_addresses(d: Dir, r: supervisor.Request) -> Result[Bytes, String] waits {
+    let debug = if list.is_empty(r.run_debug) {
+        ""
+    } else {
+        "debug"
+    }
+    let (main_img, _, _) = load_main_image(d, "main.exe", debug, true)?
+    let mut out: Bytes = []
+    for address in resolve_counts(main_img.remarks, r.counts)? {
+        list.put_word_le(mut out, address)
+    }
+    Ok(take out)
+}
+
+/// Store the launcher's counts: the addresses, then a count or a kernel refusal for each.
+pub fn add_execution_counts(mut p: hprof_format.Hprof, raw: Bytes, end: u64) -> Result[(), String] {
+    let sites = list.len(raw) / 16
+    if list.len(raw) % 16 != 0 || sites > COUNT_LIMIT {
+        return Error("invalid execution counts")
+    }
+    let mut c = std.cursor.new(raw)
+    let mut addresses: List[u64] = []
+    for _ in 0u64 .. sites {
+        list.push(mut addresses, cap_u64(mut c)?)
+    }
+    let mut refused = sites == 0
+    for address in addresses {
+        let value = cap_u64(mut c)?
+        if value > 0xfffffffffffff000u64 {
+            refused = true
+            continue
+        }
+        list.push(
+            mut p.runtime_counters,
+            hprof_format.RuntimeCounterRow(
+                tid: 0,
+                ts_ns: end,
+                counter: "executions",
+                entity_kind: "code_address",
+                entity_id: address,
+                value: value,
+            ),
+        )
+    }
+    let status = if refused {
+        "unavailable"
+    } else {
+        "enabled"
+    }
+    hprof_format.meta_set(mut p.meta, "execution_counts", status, false)
+    Ok(())
 }
 
 const DIRECT_HEAP_CHUNK: u64 = 163840

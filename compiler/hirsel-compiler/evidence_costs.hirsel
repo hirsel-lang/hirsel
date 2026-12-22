@@ -1,0 +1,1797 @@
+// The copies, allocations, reference counts, releases and calls a compiled body makes, each
+// at the place it was written, with why it is there. Everything is read off the body after
+// it is compiled: a build that asks for no report never runs this, and counts are sites in
+// the code, never executions.
+
+// A shorter aggregate travels in registers or a few moves, by design.
+const COPY_BYTES: u64 = 64
+
+pkg type CostKind: key =
+    CopyCost
+    | AllocationCost
+    | ReferenceCost
+    | ReleaseCost
+    | InliningCost
+    | SpecializationCost
+
+pkg type CostSite {
+    place: u32,
+    cleaning: bool,
+    kind: CostKind,
+    mechanism: String,
+    outcome: String,
+    reason: String,
+    // `borrow`, `move` or `copy_less` when the site could be avoided or made smaller.
+    opportunity: String,
+    copied: Option[u64],
+    needed: Option[u64],
+    requested: Option[u64],
+    target: Option[u32],
+    // The operation that ended what was known about the source or the copy, or zero.
+    known_until: u32
+}
+
+// The strongest thing that happens to a value while its duplicate is in use, and where.
+type Change: plain {
+    code: u8,
+    place: u32
+}
+
+fn no_change() -> Change {
+    Change(code: NO_REASON, place: 0)
+}
+
+fn strengthen(mut into: Change, found: Change) -> bool {
+    if found.code <= into.code {
+        return false
+    }
+    into = found
+    true
+}
+
+type CopySite {
+    first: u64,
+    last: u64,
+    dst: Spot,
+    src: Spot,
+    size: Option[u64],
+    inline: bool,
+    // Whether the operation at `first` stands for all of it: a call, or the loop that
+    // moves one word each time around.
+    whole: bool
+}
+
+type CopyFate {
+    needs: List[Extent],
+    open: String,
+    open_at: u32,
+    late: Change,
+    modified: bool,
+    modified_at: u32,
+    larger: bool
+}
+
+fn cost_site(b: ir.Body, k: u64, kind: CostKind, mechanism: String) -> CostSite {
+    let o = b.origins[k]
+    CostSite(
+        place: ir.written_at(o),
+        cleaning: ir.cleaning(o),
+        kind: kind,
+        mechanism: ir.dup(mechanism),
+        outcome: "required",
+        reason: ir.empty_text(),
+        opportunity: ir.empty_text(),
+        copied: None,
+        needed: None,
+        requested: None,
+        target: None,
+        known_until: 0,
+    )
+}
+
+fn call_at(b: ir.Body, k: u64) -> Option[ir.CallRow] {
+    if let ir.Call(call: id) = b.insts[k] {
+        return Some(b.calls[int.widen(id.id)])
+    }
+    None
+}
+
+fn copy_sites(f: Facts) -> List[CopySite] {
+    let mut out: List[CopySite] = ir.empty_list()
+    for block in f.b.blocks {
+        let mut run: Option[CopySite] = None
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if !f.live[k] {
+                continue
+            }
+            match f.b.insts[k] {
+                ir.Store(address: x, value: v) => {
+                    let to = spot_of(f, x)
+                    let from = f.def[ir.value_name(v)]
+                    let mut src = no_spot()
+                    if from != NO_DEF && from >= int.widen(block.insts.start) && from < k {
+                        if let ir.Read(address: y, ..) = f.b.insts[from] {
+                            if access_width(f.b, x) == 8 && access_width(f.b, y) == 8 {
+                                src = spot_of(f, y)
+                            }
+                        }
+                    }
+                    if src.root == NO_ROOT || to.root == NO_ROOT {
+                        flush_run(mut out, take run)
+                        run = None
+                        continue
+                    }
+                    if let Some(take site) = loop_copy(f, from, k, src, to) {
+                        flush_run(mut out, take run)
+                        run = None
+                        ir.push(mut out, take site)
+                        continue
+                    }
+                    let mut extended = false
+                    if let Some(mut r) = run {
+                        let n = option.unwrap_or(r.size, 0)
+                        if follows(r.dst, to, n) && follows(r.src, src, n) {
+                            r.size = Some(n + 8)
+                            r.last = k
+                            extended = true
+                        }
+                    }
+                    if !extended {
+                        flush_run(mut out, take run)
+                        run = Some(CopySite(
+                            first: from,
+                            last: k,
+                            dst: to,
+                            src: src,
+                            size: Some(8),
+                            inline: true,
+                            whole: false,
+                        ))
+                    }
+                }
+                ir.Call(call: id) => {
+                    let row = f.b.calls[int.widen(id.id)]
+                    let Some(word) = runtime_call(f.b, row) else {
+                        continue
+                    }
+                    if word != "move_bytes" || row.args.len != 3 {
+                        continue
+                    }
+                    let at: u64 = int.widen(row.args.start)
+                    let size = match f.b.args[at + 2] {
+                        ir.ByValue(n) => constant_of(f, n),
+                        ir.ByAddress(_) => None,
+                    }
+                    ir.push(
+                        mut out,
+                        CopySite(
+                            first: k,
+                            last: k,
+                            dst: argument_spot(f, f.b.args[at]),
+                            src: argument_spot(f, f.b.args[at + 1]),
+                            size: size,
+                            inline: false,
+                            whole: true,
+                        ),
+                    )
+                }
+                _ => {}
+            }
+        }
+        flush_run(mut out, take run)
+    }
+    out
+}
+
+// The copy a loop makes by moving the word at its counter each time around.
+fn loop_copy(f: Facts, first: u64, last: u64, src: Spot, dst: Spot) -> Option[CopySite] {
+    let (from, by) = ir.map_get(f.parts, src.part)?
+    let (to, same) = ir.map_get(f.parts, dst.part)?
+    if by != same {
+        return None
+    }
+    let (counter, stride) = scaled(f, ir.ValueId(id: ir.narrow(by)))?
+    let count = counted_runs(f, counter, f.block[last])?
+    if stride != 8 || count > OPEN_END / 8 {
+        return None
+    }
+    Some(CopySite(
+        first: first,
+        last: last,
+        dst: started(dst, to),
+        src: started(src, from),
+        size: Some(count * 8),
+        inline: true,
+        whole: true,
+    ))
+}
+
+// Where a computed spot begins: the spot in `part` it was computed from.
+fn started(at: Spot, part: u64) -> Spot {
+    if part == 0 {
+        Spot(root: at.root, at: at.lo, part: 0, lo: 0, hi: 0)
+    } else {
+        Spot(root: at.root, at: at.at, part: part, lo: at.lo, hi: OPEN_END)
+    }
+}
+
+fn follows(start: Spot, next: Spot, size: u64) -> bool {
+    start.root == next.root
+        && start.part == next.part
+        && int.wrapping_add(start.at, size) == next.at
+}
+
+fn flush_run(mut out: List[CopySite], take run: Option[CopySite]) {
+    if let Some(take r) = run {
+        if option.unwrap_or(r.size, 0) >= COPY_BYTES {
+            ir.push(mut out, take r)
+        }
+    }
+}
+
+type CopyState {
+    // One bit for each word that still holds what was copied.
+    live: List[u64],
+    late: Change,
+    written: bool,
+    written_at: u32
+}
+
+type CopyWalk {
+    base: u64,
+    size: u64,
+    stop: u64,
+    // Where the operation being taken was written.
+    at: u32,
+    fate: CopyFate
+}
+
+fn any_live(st: CopyState) -> bool {
+    for w in st.live {
+        if w != 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn open_fate(mut w: CopyWalk, reason: String) {
+    if string.is_empty(w.fate.open) {
+        w.fate.open = ir.dup(reason)
+        w.fate.open_at = w.at
+    }
+}
+
+fn note_late(mut w: CopyWalk, st: CopyState) {
+    if st.written && !w.fate.modified {
+        w.fate.modified = true
+        w.fate.modified_at = st.written_at
+    }
+    let _ = strengthen(mut w.fate.late, st.late)
+}
+
+// A read of `e` within the object at `at`, through a call when `passed`.
+fn note_read(
+    mut a: Analysis,
+    mut f: Facts,
+    mut w: CopyWalk,
+    st: CopyState,
+    at: Spot,
+    e: Extent,
+    passed: bool,
+) {
+    if at.root != FRAME {
+        return
+    }
+    let end = w.base + w.size
+    if at.part == 0 && e.part == 0 {
+        let lo = int.wrapping_add(at.at, e.lo)
+        let hi = if e.hi == OPEN_END {
+            OPEN_END
+        } else {
+            int.wrapping_add(at.at, e.hi)
+        }
+        let mut from = if lo > w.base {
+            lo
+        } else {
+            w.base
+        }
+        let to = if hi < end {
+            hi
+        } else {
+            end
+        }
+        let mut found = false
+        while from < to {
+            let word = (from - w.base) / 8
+            let mut next = w.base + (word + 1) * 8
+            if next > to {
+                next = to
+            }
+            if (st.live[word / 64] >> (word & 63)) & 1 == 1 {
+                add_extent(mut w.fate.needs, Extent(part: 0, lo: from - w.base, hi: next - w.base))
+                found = true
+            }
+            from = next
+        }
+        if found {
+            note_late(mut w, st)
+            if passed && at.at < w.base {
+                w.fate.larger = true
+            }
+        }
+        return
+    }
+    if !any_live(st) {
+        return
+    }
+    let (lo, hi) = if at.part == 0 {
+        (at.at, OPEN_END)
+    } else {
+        (at.lo, at.hi)
+    }
+    if hi <= w.base || lo >= end {
+        return
+    }
+    note_late(mut w, st)
+    if lo < w.base {
+        open_fate(mut w, "part_of_larger_value")
+        return
+    }
+    if element_repeats(mut f, at.part, w.stop) {
+        open_fate(mut w, "indexed_in_a_loop")
+        return
+    }
+    let moved = shifted(mut a, at, e)
+    add_extent(mut w.fate.needs, moved)
+}
+
+fn mark_written(w: CopyWalk, mut st: CopyState) {
+    if !st.written {
+        st.written = true
+        st.written_at = w.at
+    }
+}
+
+// Whether a pointer to `at` can reach the copied bytes.
+fn covers(w: CopyWalk, at: Spot) -> bool {
+    if at.root != FRAME {
+        return false
+    }
+    if at.part == 0 {
+        return at.at < w.base + w.size
+    }
+    at.hi > w.base && at.lo < w.base + w.size
+}
+
+fn overwrite(mut w: CopyWalk, mut st: CopyState, at: Spot, size: u64) {
+    if at.root != FRAME {
+        return
+    }
+    let end = w.base + w.size
+    if at.part != 0 {
+        if at.hi > w.base && at.lo < end {
+            mark_written(w, mut st)
+        }
+        return
+    }
+    let hi = at.at + size
+    if hi <= w.base || at.at >= end {
+        return
+    }
+    mark_written(w, mut st)
+    let first = if at.at > w.base {
+        (at.at - w.base + 7) / 8
+    } else {
+        0u64
+    }
+    let last = (
+        if hi < end {
+            hi
+        } else {
+            end
+        } -
+            w.base
+    )
+        / 8
+    for word in first .. last {
+        let i = word / 64
+        st.live[i] = st.live[i] & ~(1u64 << (word & 63))
+    }
+}
+
+fn join_copy(mut into: Option[CopyState], st: CopyState) -> bool {
+    match into {
+        None => {
+            into = Some(clone(st))
+            true
+        }
+        Some(mut have) => {
+            let mut grew = false
+            for i in 0u64 .. list.len(st.live) {
+                let both = have.live[i] | st.live[i]
+                if both != have.live[i] {
+                    have.live[i] = both
+                    grew = true
+                }
+            }
+            grew = strengthen(mut have.late, st.late) || grew
+            if st.written && !have.written {
+                have.written = true
+                have.written_at = st.written_at
+                grew = true
+            }
+            grew
+        }
+    }
+}
+
+// How the bytes one copy leaves in the frame are used, until it runs again or they are
+// overwritten on every path.
+fn copy_fate(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    sites: List[CopySite],
+    mut known: List[Option[CopyFate]],
+    mut active: List[bool],
+    i: u64,
+) -> CopyFate {
+    if let Some(done) = view known[i] {
+        return clone(done)
+    }
+    let site = view sites[i]
+    let mut w = CopyWalk(
+        base: site.dst.at,
+        size: option.unwrap_or(site.size, 0),
+        stop: site.first,
+        at: 0,
+        fate: CopyFate(
+            needs: ir.empty_list(),
+            open: ir.empty_text(),
+            open_at: 0,
+            late: no_change(),
+            modified: false,
+            modified_at: 0,
+            larger: false,
+        ),
+    )
+    if active[i] {
+        w.fate.open = "copied_in_a_cycle"
+        return clone(w.fate)
+    }
+    active[i] = true
+    if captured(f, w) {
+        w.fate.open = "address_captured"
+    }
+    let words = (w.size + 7) / 8
+    let mut st = CopyState(live: ir.empty_list(), late: no_change(), written: false, written_at: 0)
+    ir.fill(mut st.live, (words + 63) / 64, OPEN_END)
+    if words & 63 != 0 {
+        let top = list.len(st.live) - 1
+        st.live[top] = (1u64 << (words & 63)) - 1
+    }
+    for k in site.first .. site.last {
+        if f.live[k] {
+            let code = change_at(mut a, s, f, k, site.src, w.size)
+            let _ = strengthen(mut st.late, change_of(f, k, code))
+        }
+    }
+    let blocks = list.len(f.b.blocks)
+    let mut entry: List[Option[CopyState]] = ir.empty_list()
+    for _ in 0u64 .. blocks {
+        ir.push(mut entry, None)
+    }
+    let mut pending: List[(u64, u64)] = [(f.block[site.last], site.last + 1)]
+    let mut begun = false
+    while let Some((at, from)) = ir.pop(mut pending) {
+        if !string.is_empty(w.fate.open) {
+            break
+        }
+        let mut now = if begun {
+            match view entry[at] {
+                Some(have) => clone(have),
+                None => continue,
+            }
+        } else {
+            begun = true
+            clone(st)
+        }
+        let mut stopped = false
+        let end = ir.end(f.b.blocks[at].insts)
+        for k in from .. end {
+            if k == site.first {
+                stopped = true
+                break
+            }
+            if a.budget == 0 {
+                open_fate(mut w, "analysis_limit")
+                break
+            }
+            a.budget -= 1
+            if !f.live[k] {
+                continue
+            }
+            copy_step(mut a, s, mut f, sites, mut known, mut active, i, mut w, mut now, k)
+            if let Some(x) = ir.fail_of(f.b, f.b.insts[k]) {
+                let to: u64 = int.widen(x.id)
+                if join_copy(mut entry[to], now) {
+                    ir.push(mut pending, (to, int.widen(f.b.blocks[to].insts.start)))
+                }
+            }
+        }
+        if stopped || !any_live(now) {
+            continue
+        }
+        copy_leave(mut w, f, now, at)
+        let mut next: List[u64] = ir.empty_list()
+        ir.successors(f.b, at, mut next)
+        for to in next {
+            if join_copy(mut entry[to], now) {
+                ir.push(mut pending, (to, int.widen(f.b.blocks[to].insts.start)))
+            }
+        }
+    }
+    active[i] = false
+    known[i] = Some(clone(w.fate))
+    clone(w.fate)
+}
+
+// Whether the address of the copied bytes, or of a value that can hold them, is itself
+// stored or passed between blocks, so not every use of it is in sight.
+fn captured(f: Facts, w: CopyWalk) -> bool {
+    for k in 0u64 .. list.len(f.b.insts) {
+        if f.live[k] {
+            if let ir.Store(value: v, ..) = f.b.insts[k] {
+                if covers(w, value_at(f, v)) {
+                    return true
+                }
+            }
+        }
+    }
+    for e in f.b.edges {
+        for i in int.widen(e.args.start) .. ir.end(e.args) {
+            if covers(w, value_at(f, f.b.pool[i])) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn change_of(f: Facts, k: u64, code: u8) -> Change {
+    Change(code: code, place: ir.written_at(f.b.origins[k]))
+}
+
+fn copy_step(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    sites: List[CopySite],
+    mut known: List[Option[CopyFate]],
+    mut active: List[bool],
+    i: u64,
+    mut w: CopyWalk,
+    mut st: CopyState,
+    k: u64,
+) {
+    w.at = ir.written_at(f.b.origins[k])
+    match f.b.insts[k] {
+        ir.Read(address: x, ..) => {
+            if moved_step(mut a, s, mut f, sites, mut known, mut active, mut w, mut st, k) {
+                return
+            }
+            let e = Extent(part: 0, lo: 0, hi: access_width(f.b, x))
+            let at = spot_of(f, x)
+            note_read(mut a, mut f, mut w, st, at, e, false)
+            return
+        }
+        ir.Store(address: x, ..) => {
+            if !ir.map_contains(f.ends, k) {
+                overwrite(mut w, mut st, spot_of(f, x), access_width(f.b, x))
+            }
+        }
+        ir.Drop(address: x, ..) => {
+            if covers(w, spot_of(f, x)) {
+                open_fate(mut w, "released_by_address")
+            }
+        }
+        ir.Call(..) => {}
+        _ => return,
+    }
+    let code = change_at(mut a, s, f, k, sites[i].src, w.size)
+    let _ = strengthen(mut st.late, change_of(f, k, code))
+    let Some(row) = call_at(f.b, k) else {
+        return
+    }
+    let word = runtime_call(f.b, row)
+    if word == Some("move_bytes") && row.args.len == 3 {
+        let _ = moved_step(mut a, s, mut f, sites, mut known, mut active, mut w, mut st, k)
+        return
+    }
+    for j in 0u64 .. int.widen(row.args.len) {
+        let at = argument_spot(f, f.b.args[int.widen(row.args.start) + j])
+        if !covers(w, at) {
+            continue
+        }
+        let u = match word {
+            Some(name) => runtime_use(f, name, row, j),
+            None => match row.callee {
+                ir.Direct(target) => callee_use(mut a, s, row, target, j),
+                _ => unknown_param("unknown_callee"),
+            },
+        }
+        for e in u.reads {
+            note_read(mut a, mut f, mut w, st, at, e, true)
+        }
+        let inside = at.part != 0 || at.at >= w.base
+        if u.wild || !string.is_empty(u.open) || u.keeps {
+            if any_live(st) {
+                open_fate(
+                    mut w,
+                    if !inside {
+                        "may_be_part_of_larger_value"
+                    } else if string.is_empty(u.open) {
+                        "address_kept_by_callee"
+                    } else {
+                        u.open
+                    },
+                )
+            }
+            continue
+        }
+        for e in u.writes {
+            let lo = int.wrapping_add(at.at, e.lo)
+            let hi = int.wrapping_add(at.at, e.hi)
+            if at.part != 0 || e.part != 0 || lo < w.base + w.size && hi > w.base {
+                mark_written(w, mut st)
+            }
+        }
+    }
+}
+
+// A later copy out of these bytes needs only what its own copy needs.
+fn moved_step(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    sites: List[CopySite],
+    mut known: List[Option[CopyFate]],
+    mut active: List[bool],
+    mut w: CopyWalk,
+    mut st: CopyState,
+    k: u64,
+) -> bool {
+    let Some(q) = ir.map_get(f.begins, k) else {
+        return false
+    }
+    let next = clone(sites[q])
+    if covers(w, next.src) {
+        match next.size {
+            None => {
+                if any_live(st) {
+                    open_fate(mut w, "unknown_length")
+                }
+            }
+            Some(n) => {
+                let mut needs: List[Extent] = [Extent(part: 0, lo: 0, hi: n)]
+                if next.dst.root == FRAME && next.dst.part == 0 {
+                    let fate = copy_fate(mut a, s, mut f, sites, mut known, mut active, q)
+                    if string.is_empty(fate.open) {
+                        needs = clone(fate.needs)
+                    }
+                }
+                for e in needs {
+                    note_read(mut a, mut f, mut w, st, next.src, e, true)
+                }
+            }
+        }
+    }
+    match next.size {
+        Some(n) => overwrite(mut w, mut st, next.dst, n),
+        None => {
+            if covers(w, next.dst) {
+                mark_written(w, mut st)
+            }
+        }
+    }
+    true
+}
+
+fn copy_leave(mut w: CopyWalk, f: Facts, st: CopyState, block: u64) {
+    w.at = 0
+    if let ir.Raise(cause: why, ..) = f.b.blocks[block].term {
+        let mut read: List[ir.AddressId] = ir.empty_list()
+        match why {
+            ir.Fail(x) => ir.push(mut read, x),
+            ir.Unwrap(Some(x)) => ir.push(mut read, x),
+            ir.Assert(text: t, left: l, right: r, ..) => {
+                ir.push(mut read, t)
+                ir.push(mut read, l)
+                ir.push(mut read, r)
+            }
+            _ => {}
+        }
+        for x in read {
+            if covers(w, spot_of(f, x)) {
+                open_fate(mut w, "reported_by_a_failure")
+            }
+        }
+    }
+}
+
+fn outside_reason(f: Facts, at: Spot) -> String {
+    if at.root == NO_ROOT {
+        "unknown_destination"
+    } else if fresh(f, at.root) {
+        "fills_new_storage"
+    } else if parameter_of(f, at.root) != None {
+        "written_for_caller"
+    } else {
+        "stored_outside_frame"
+    }
+}
+
+fn copy_costs(mut a: Analysis, s: native.Session, mut f: Facts, mut out: List[CostSite]) {
+    let sites = copy_sites(f)
+    let mut known: List[Option[CopyFate]] = ir.empty_list()
+    let mut active: List[bool] = ir.empty_list()
+    for q in 0u64 .. list.len(sites) {
+        ir.push(mut known, None)
+        ir.push(mut active, false)
+        if sites[q].whole {
+            ir.map_insert(mut f.begins, sites[q].first, q)
+            ir.map_insert(mut f.ends, sites[q].last, q)
+        }
+    }
+    for i in 0u64 .. list.len(sites) {
+        let site = clone(sites[i])
+        if let Some(n) = site.size && n < COPY_BYTES {
+            continue
+        }
+        let mut row = cost_site(
+            f.b,
+            site.last,
+            CopyCost,
+            if site.inline {
+                "inline_moves"
+            } else {
+                "move_bytes"
+            },
+        )
+        row.copied = site.size
+        if site.dst.root != FRAME {
+            if site.dst.root == NO_ROOT {
+                row.outcome = "unknown"
+            }
+            row.reason = outside_reason(f, site.dst)
+            ir.push(mut out, take row)
+            continue
+        }
+        let Some(n) = site.size else {
+            row.outcome = "unknown"
+            row.reason = "unknown_length"
+            ir.push(mut out, take row)
+            continue
+        }
+        if site.dst.part != 0 {
+            row.reason = "stored_in_an_element"
+            ir.push(mut out, take row)
+            continue
+        }
+        let fate = copy_fate(mut a, s, mut f, sites, mut known, mut active, i)
+        if !string.is_empty(fate.open) {
+            row.outcome = "unknown"
+            row.reason = ir.dup(fate.open)
+            row.known_until = fate.open_at
+            ir.push(mut out, take row)
+            continue
+        }
+        let needed = extent_bytes(fate.needs)
+        row.needed = Some(needed)
+        let spare = needed < n && n - needed >= COPY_BYTES
+        if needed != 0 && (fate.larger || fate.modified || fate.late.code != NO_REASON) {
+            row.reason = if fate.modified {
+                row.known_until = fate.modified_at
+                "copy_changed_while_used"
+            } else if fate.larger {
+                "part_of_larger_value"
+            } else {
+                row.known_until = fate.late.place
+                change_reason(fate.late.code)
+            }
+            if spare {
+                row.outcome = "oversized"
+                row.opportunity = "copy_less"
+            } else if !fate.modified && !fate.larger && fate.late.code < CERTAIN {
+                row.outcome = "unknown"
+            }
+        } else {
+            row.outcome = "avoidable"
+            row.opportunity = "borrow"
+            row.reason = if needed == 0 {
+                "copy_never_read"
+            } else {
+                "source_unchanged_while_used"
+            }
+        }
+        ir.push(mut out, take row)
+    }
+}
+
+// What becomes of an owned handle after the operation that made it.
+type HandleFate {
+    released: u64,
+    uses: u64,
+    returned: bool,
+    stored: bool,
+    moved: bool,
+    unreleased: bool,
+    modified: bool,
+    modified_at: u32,
+    late: Change,
+    open: String,
+    open_at: u32
+}
+
+type HandleState {
+    // The frame words that hold it.
+    words: List[u64],
+    late: Change
+}
+
+fn join_handle(mut into: Option[HandleState], st: HandleState) -> bool {
+    match into {
+        None => {
+            into = Some(clone(st))
+            true
+        }
+        Some(mut have) => {
+            let mut grew = false
+            for w in st.words {
+                if !list.contains(have.words, w) {
+                    ir.push(mut have.words, w)
+                    grew = true
+                }
+            }
+            strengthen(mut have.late, st.late) || grew
+        }
+    }
+}
+
+type HandleWalk {
+    start: u64,
+    place: u32,
+    // What it duplicates, or no root, and the memory that was read from.
+    from: u64,
+    src: Option[Spot],
+    held: List[bool],
+    roots: Map[u64, bool],
+    // Storage it was given by growing, by the pointer the growth returned.
+    grown: Map[u64, bool],
+    fate: HandleFate
+}
+
+fn hold(f: Facts, mut w: HandleWalk, v: u64) -> bool {
+    if w.held[v] {
+        return false
+    }
+    w.held[v] = true
+    let root = f.values[v].root
+    if root != NO_ROOT && root != FRAME {
+        ir.map_insert(mut w.roots, root, true)
+    }
+    true
+}
+
+fn through_held(f: Facts, w: HandleWalk, root: u64) -> bool {
+    let mut at = root
+    while at != NO_ROOT && at != FRAME {
+        if ir.map_get(w.roots, at) != None || ir.map_get(w.grown, at) != None {
+            return true
+        }
+        at = if f.objects[at].kind == LOADED_OBJECT {
+            f.objects[at].id
+        } else {
+            NO_ROOT
+        }
+    }
+    false
+}
+
+fn used_handle(mut w: HandleWalk, st: HandleState) {
+    w.fate.uses += 1
+    let _ = strengthen(mut w.fate.late, st.late)
+}
+
+fn changed_handle(f: Facts, mut w: HandleWalk, k: u64) {
+    if !w.fate.modified {
+        w.fate.modified = true
+        w.fate.modified_at = ir.written_at(f.b.origins[k])
+    }
+}
+
+// Whether a store at the duplicate's own place gives it what its source held. Library code
+// inlined there is written at the same place, and may go on to change the duplicate.
+fn fills(f: Facts, w: HandleWalk, at: Spot, v: ir.ValueId) -> bool {
+    if w.from == NO_ROOT || ir.map_get(w.roots, at.root) != None || w.held[ir.value_name(v)] {
+        return true
+    }
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return false
+    }
+    match f.b.insts[k] {
+        ir.Read(address: x, ..) => reached(f, spot_of(f, x).root, w.from),
+        ir.Call(..) => true,
+        _ => false,
+    }
+}
+
+fn remove_words(mut st: HandleState, lo: u64, hi: u64) {
+    let mut kept: List[u64] = ir.empty_list()
+    for x in st.words {
+        if x < lo || x >= hi {
+            ir.push(mut kept, x)
+        }
+    }
+    st.words = take kept
+}
+
+fn handle_fate(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    start: u64,
+    seeds: List[u64],
+    words: List[u64],
+    from: u64,
+) -> HandleFate {
+    let mut w = HandleWalk(
+        start: start,
+        place: ir.written_at(f.b.origins[start]),
+        from: from,
+        src: if from == NO_ROOT {
+            None
+        } else {
+            Some(handle_cell(f, from))
+        },
+        held: ir.empty_list(),
+        roots: map.new(),
+        grown: map.new(),
+        fate: HandleFate(
+            released: 0,
+            uses: 0,
+            returned: false,
+            stored: false,
+            moved: false,
+            unreleased: false,
+            modified: false,
+            modified_at: 0,
+            late: no_change(),
+            open: ir.empty_text(),
+            open_at: 0,
+        ),
+    )
+    ir.fill(mut w.held, int.widen(f.b.values), false)
+    for v in seeds {
+        let _ = hold(f, mut w, v)
+    }
+    let mut entry: List[Option[HandleState]] = ir.empty_list()
+    for _ in 0u64 .. list.len(f.b.blocks) {
+        ir.push(mut entry, None)
+    }
+    let mut begun = false
+    let mut pending: List[(u64, u64)] = [(f.block[start], start + 1)]
+    while let Some((at, from)) = ir.pop(mut pending) {
+        let mut now = if begun {
+            match view entry[at] {
+                Some(have) => clone(have),
+                None => continue,
+            }
+        } else {
+            begun = true
+            HandleState(words: clone(words), late: no_change())
+        }
+        let mut ended = false
+        for k in from .. ir.end(f.b.blocks[at].insts) {
+            if k == start {
+                w.fate.uses += 1
+                w.fate.unreleased = true
+                ended = true
+                break
+            }
+            if a.budget == 0 {
+                w.fate.open = "analysis_limit"
+                return clone(w.fate)
+            }
+            a.budget -= 1
+            if !f.live[k] {
+                continue
+            }
+            ended = handle_step(mut a, s, f, mut w, mut now, k)
+            if let Some(x) = ir.fail_of(f.b, f.b.insts[k]) {
+                let to: u64 = int.widen(x.id)
+                if !ended && join_handle(mut entry[to], now) {
+                    ir.push(mut pending, (to, int.widen(f.b.blocks[to].insts.start)))
+                }
+            }
+            if ended {
+                break
+            }
+        }
+        if ended {
+            continue
+        }
+        if let ir.Return(r) = f.b.blocks[at].term {
+            let mut out = false
+            for i in int.widen(r.start) .. ir.end(r) {
+                out = out || w.held[ir.value_name(f.b.pool[i])]
+            }
+            if out {
+                w.fate.returned = true
+            } else {
+                w.fate.unreleased = true
+            }
+            continue
+        }
+        handle_edges(f, mut w, mut entry, mut pending, now, at)
+    }
+    clone(w.fate)
+}
+
+fn handle_edges(
+    f: Facts,
+    mut w: HandleWalk,
+    mut entry: List[Option[HandleState]],
+    mut pending: List[(u64, u64)],
+    now: HandleState,
+    at: u64,
+) {
+    let mut edges: List[ir.EdgeId] = ir.empty_list()
+    match f.b.blocks[at].term {
+        ir.Jump(e) => ir.push(mut edges, e),
+        ir.Branch(yes: y, no: n, ..) => {
+            ir.push(mut edges, y)
+            ir.push(mut edges, n)
+        }
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                ir.push(mut edges, f.b.arms[i].edge)
+            }
+            ir.push(mut edges, o)
+        }
+        ir.Raise(cleanup: Some(c), ..) => {
+            let to: u64 = int.widen(c.id)
+            if join_handle(mut entry[to], now) {
+                ir.push(mut pending, (to, int.widen(f.b.blocks[to].insts.start)))
+            }
+        }
+        _ => {}
+    }
+    for e in edges {
+        let edge = f.b.edges[int.widen(e.id)]
+        let to: u64 = int.widen(edge.target.id)
+        let mut grew = false
+        for i in 0u64 .. int.widen(edge.args.len) {
+            if w.held[ir.value_name(f.b.pool[int.widen(edge.args.start) + i])] {
+                let p = ir.value_name(ir.param(f.b, to, i))
+                grew = hold(f, mut w, p) || grew
+            }
+        }
+        if join_handle(mut entry[to], now) || grew {
+            ir.push(mut pending, (to, int.widen(f.b.blocks[to].insts.start)))
+        }
+    }
+}
+
+fn helper_action(s: native.Session, target: u32) -> Option[u8] {
+    if let Some(slot) = ir.map_get(s.inputs.index, target) {
+        if let native.Helper(action: action, ..) = native.input_definition(s.inputs.rows[slot]) {
+            return Some(action)
+        }
+    }
+    None
+}
+
+// Take instruction `k`, and tell whether the handle ends there.
+fn handle_step(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    mut w: HandleWalk,
+    mut st: HandleState,
+    k: u64,
+) -> bool {
+    let inst = f.b.insts[k]
+    let row = match inst {
+        ir.Read(result: r, address: x) => {
+            let at = spot_of(f, x)
+            if at.root == FRAME {
+                if at.part == 0 && list.contains(st.words, at.at) {
+                    let _ = hold(f, mut w, ir.value_name(r))
+                }
+            } else if through_held(f, w, at.root) {
+                used_handle(mut w, st)
+            }
+            return false
+        }
+        ir.Store(address: x, value: v) => {
+            let at = spot_of(f, x)
+            let own = w.held[ir.value_name(v)]
+            if at.root == FRAME && at.part == 0 {
+                if own && !list.contains(st.words, at.at) {
+                    ir.push(mut st.words, at.at)
+                } else if !own {
+                    remove_words(mut st, at.at, at.at + 8)
+                }
+            } else {
+                if own {
+                    w.fate.stored = true
+                }
+                if ir.map_get(w.roots, at.root) != None && at.at == 0 && at.part == 0 {
+                    // An owner whose first word is overwritten has given up what it held.
+                    w.fate.stored = true
+                }
+                if through_held(f, w, at.root)
+                    && (ir.written_at(f.b.origins[k]) != w.place || !fills(f, w, at, v)) {
+                    changed_handle(f, mut w, k)
+                }
+            }
+            note_source(mut a, s, f, w, mut st, k)
+            return false
+        }
+        ir.Drop(address: x, ..) => {
+            let at = spot_of(f, x)
+            for word in st.words {
+                if at.root == FRAME && at.at <= word {
+                    w.fate.released += 1
+                    return true
+                }
+            }
+            return false
+        }
+        ir.Call(call: id) => f.b.calls[int.widen(id.id)],
+        _ => return false,
+    }
+    note_source(mut a, s, f, w, mut st, k)
+    let word = runtime_call(f.b, row)
+    if word == Some("move_bytes") && row.args.len == 3 {
+        moved_handle(f, mut w, mut st, row, k)
+        return false
+    }
+    if let Some(name) = word && neutral_word(name) {
+        return false
+    }
+    if word == Some("list_reserve") && row.args.len != 0 && row.results.len != 0 {
+        let to = argument_spot(f, f.b.args[int.widen(row.args.start)])
+        let made = value_at(f, f.b.pool[int.widen(row.results.start)])
+        if ir.map_get(w.roots, to.root) != None && made.root != NO_ROOT && made.root != FRAME {
+            ir.map_insert(mut w.grown, made.root, true)
+        }
+    }
+    let mut ended = false
+    for j in 0u64 .. int.widen(row.args.len) {
+        let arg = f.b.args[int.widen(row.args.start) + j]
+        let at = argument_spot(f, arg)
+        let own = match arg {
+            ir.ByValue(v) => w.held[ir.value_name(v)],
+            ir.ByAddress(_) => false,
+        }
+        let u = match word {
+            Some(name) => runtime_use(f, name, row, j),
+            None => match row.callee {
+                ir.Direct(target) => callee_use(mut a, s, row, target, j),
+                _ => unknown_param("unknown_callee"),
+            },
+        }
+        let mut inside = false
+        if !own && at.root == FRAME && at.part == 0 {
+            for x in st.words {
+                for e in u.reads {
+                    if at.at + e.lo <= x && (e.hi == OPEN_END || x < at.at + e.hi) {
+                        inside = true
+                    }
+                }
+                if inside && word == Some("task_shared_new") {
+                    w.fate.stored = true
+                    inside = false
+                }
+                if x >= at.at && (u.wild || !string.is_empty(u.open)) {
+                    w.fate.open = "passed_to_unknown_code"
+                    w.fate.open_at = ir.written_at(f.b.origins[k])
+                }
+            }
+        }
+        if !own && !inside {
+            if at.root != FRAME && through_held(f, w, at.root) {
+                used_handle(mut w, st)
+                if u.wild || u.deep || !list.is_empty(u.writes) {
+                    changed_handle(f, mut w, k)
+                }
+            }
+            continue
+        }
+        let helper = match row.callee {
+            ir.Direct(target) => helper_action(s, target) != None,
+            _ => word != None,
+        }
+        if u.frees && helper {
+            if !ir.cleaning(f.b.origins[k]) {
+                w.fate.released += 1
+            }
+            ended = true
+            continue
+        }
+        if u.frees || u.keeps && word == None {
+            w.fate.moved = true
+            ended = true
+            continue
+        }
+        if ir.written_at(f.b.origins[k]) != w.place {
+            used_handle(mut w, st)
+            if u.wild || u.deep || !list.is_empty(u.writes) {
+                changed_handle(f, mut w, k)
+            }
+        }
+    }
+    ended
+}
+
+fn note_source(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    w: HandleWalk,
+    mut st: HandleState,
+    k: u64,
+) {
+    if let Some(src) = w.src {
+        let code = change_at(mut a, s, f, k, src, 8)
+        let _ = strengthen(mut st.late, change_of(f, k, code))
+    }
+}
+
+fn moved_handle(f: Facts, mut w: HandleWalk, mut st: HandleState, row: ir.CallRow, k: u64) {
+    let at: u64 = int.widen(row.args.start)
+    let dst = argument_spot(f, f.b.args[at])
+    let src = argument_spot(f, f.b.args[at + 1])
+    let size = match f.b.args[at + 2] {
+        ir.ByValue(n) => constant_of(f, n),
+        ir.ByAddress(_) => None,
+    }
+    if through_held(f, w, src.root) {
+        used_handle(mut w, st)
+    }
+    if through_held(f, w, dst.root) && ir.written_at(f.b.origins[k]) != w.place {
+        changed_handle(f, mut w, k)
+    }
+    let mut added: List[u64] = ir.empty_list()
+    if src.root == FRAME {
+        for x in st.words {
+            let n = option.unwrap_or(size, OPEN_END - src.at)
+            if src.part != 0 || x >= src.at && x - src.at < n {
+                if dst.root == FRAME && dst.part == 0 && src.part == 0 && size != None {
+                    ir.push(mut added, dst.at + (x - src.at))
+                } else {
+                    w.fate.stored = true
+                }
+            }
+        }
+    }
+    if dst.root == FRAME && dst.part == 0 {
+        if let Some(n) = size {
+            remove_words(mut st, dst.at, dst.at + n)
+        }
+    }
+    for x in added {
+        if !list.contains(st.words, x) {
+            ir.push(mut st.words, x)
+        }
+    }
+}
+
+// The memory a handle was read from.
+fn handle_cell(f: Facts, root: u64) -> Spot {
+    let o = f.objects[root]
+    if o.kind == LOADED_OBJECT {
+        return Spot(root: o.id, at: o.at, part: o.part, lo: 0, hi: OPEN_END)
+    }
+    Spot(root: root, at: 0, part: 0, lo: 0, hi: 0)
+}
+
+// The frame word that owns what `root` was reached through, if any.
+fn owning_word(f: Facts, root: u64) -> Option[u64] {
+    let mut at = root
+    while f.objects[at].kind == LOADED_OBJECT {
+        let o = f.objects[at]
+        if o.id == FRAME {
+            return if o.part == 0 {
+                Some(o.at)
+            } else {
+                None
+            }
+        }
+        at = o.id
+    }
+    None
+}
+
+// Whether the value `root` was reached through has no use after instruction `k` but its
+// release, so what `k` duplicated could have been handed over.
+fn last_use(mut a: Analysis, s: native.Session, f: Facts, k: u64, root: u64) -> bool {
+    let Some(word) = owning_word(f, root) else {
+        return false
+    }
+    let fate = handle_fate(mut a, s, f, k, ir.empty_list(), [word], NO_ROOT)
+    string.is_empty(fate.open)
+        && fate.released > 0
+        && fate.uses == 0
+        && !fate.unreleased
+        && !fate.returned
+        && !fate.stored
+        && !fate.moved
+}
+
+// Whether block `at` runs only when `root`, or what `root` was loaded from, is static data.
+// That has no storage to hand over.
+fn only_static(f: Facts, at: u64, root: u64) -> bool {
+    let o = f.objects[root]
+    let mut to = at
+    for _ in 0u64 .. list.len(f.targets) {
+        let mut before: Option[u64] = None
+        for i in 0u64 .. list.len(f.targets) {
+            if list.contains(f.targets[i], to) {
+                if option.is_some(before) {
+                    return false
+                }
+                before = Some(i)
+            }
+        }
+        let Some(b) = before else {
+            return false
+        }
+        if let ir.Branch(condition: v, yes: yes, ..) = f.b.blocks[b].term {
+            if int.widen(f.b.edges[int.widen(yes.id)].target.id) == to {
+                if let Some(x) = static_when(f, v) {
+                    let tested = value_at(f, x)
+                    if tested.root != NO_ROOT && tested.at == 0 && tested.part == 0 {
+                        if tested.root == root || o.kind == LOADED_OBJECT && tested.root == o.id {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        to = b
+    }
+    false
+}
+
+// The pointer that condition `v` finds to be static data, in either form `fixed_buffer` takes.
+fn static_when(f: Facts, v: ir.ValueId) -> Option[ir.ValueId] {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return None
+    }
+    match f.b.insts[k] {
+        ir.Compare(
+            op: ir.Lt,
+            left: x,
+            right: y,
+            ..,
+        ) if constant_of(f, y) == Some(native.STATE) => Some(x),
+        ir.Binary(op: ir.BitOr, left: x, right: y, ..) => match null_test(f, x) {
+            Some(p) => within_room(f, y, p),
+            None => match null_test(f, y) {
+                Some(p) => within_room(f, x, p),
+                None => None,
+            },
+        },
+        _ => None,
+    }
+}
+
+fn null_test(f: Facts, v: ir.ValueId) -> Option[ir.ValueId] {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return None
+    }
+    match f.b.insts[k] {
+        ir.Compare(op: ir.Eq, left: p, right: z, ..) if constant_of(f, z) == Some(0) => Some(p),
+        _ => None,
+    }
+}
+
+// `p` when `v` tests that it lies in the constant number of bytes after some base.
+fn within_room(f: Facts, v: ir.ValueId, p: ir.ValueId) -> Option[ir.ValueId] {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return None
+    }
+    if let ir.Compare(op: ir.Lt, left: off, right: room, ..) = f.b.insts[k] {
+        let d = f.def[ir.value_name(off)]
+        if d != NO_DEF && option.is_some(constant_of(f, room)) {
+            if let ir.Binary(op: ir.Sub, left: from, ..) = f.b.insts[d] && from == p {
+                return Some(p)
+            }
+        }
+    }
+    None
+}
+
+// Judge a duplicate by its fate: one released here, unchanged, while its source stood
+// unchanged was never needed.
+fn judge(mut row: CostSite, fate: HandleFate, copied: bool, spent: bool) {
+    if fate.returned || fate.stored || fate.moved || fate.unreleased {
+        row.reason = if fate.returned {
+            "returned"
+        } else if fate.stored {
+            "stored"
+        } else if fate.moved {
+            "handed_to_callee"
+        } else {
+            "outlives_this_body"
+        }
+        if spent {
+            row.outcome = "avoidable"
+            row.opportunity = "move"
+            row.reason = "source_released_unused"
+        }
+        return
+    }
+    if !string.is_empty(fate.open) {
+        row.outcome = "unknown"
+        row.reason = ir.dup(fate.open)
+        row.known_until = fate.open_at
+        return
+    }
+    if fate.released == 0 {
+        row.outcome = "unknown"
+        row.reason = "no_release_found"
+        return
+    }
+    if !copied {
+        row.reason = "scratch_released_here"
+        return
+    }
+    if spent {
+        row.outcome = "avoidable"
+        row.opportunity = "move"
+        row.reason = "source_released_unused"
+    } else if fate.modified {
+        row.reason = "changed_before_release"
+        row.known_until = fate.modified_at
+    } else if fate.late.code != NO_REASON {
+        if fate.late.code < CERTAIN {
+            row.outcome = "unknown"
+        }
+        row.reason = change_reason(fate.late.code)
+        row.known_until = fate.late.place
+    } else {
+        row.outcome = "avoidable"
+        row.opportunity = "borrow"
+        row.reason = "released_unchanged_here"
+    }
+}
+
+// The one run of bytes copied into storage made at `place`, when that is all that fills it.
+fn cloned_from(f: Facts, place: u32) -> Option[Spot] {
+    let mut found: Option[Spot] = None
+    if place == 0 {
+        return None
+    }
+    for k in 0u64 .. list.len(f.b.insts) {
+        if !f.live[k] || ir.written_at(f.b.origins[k]) != place {
+            continue
+        }
+        let Some(row) = call_at(f.b, k) else {
+            continue
+        }
+        if runtime_call(f.b, row) == Some("move_bytes") && row.args.len == 3 {
+            let at: u64 = int.widen(row.args.start)
+            if !fresh(f, argument_spot(f, f.b.args[at]).root) {
+                continue
+            }
+            if option.is_some(found) {
+                return None
+            }
+            found = Some(argument_spot(f, f.b.args[at + 1]))
+        }
+    }
+    found
+}
+
+fn constant_argument(f: Facts, row: ir.CallRow, j: u64) -> Option[u64] {
+    if j >= int.widen(row.args.len) {
+        return None
+    }
+    match f.b.args[int.widen(row.args.start) + j] {
+        ir.ByValue(v) => constant_of(f, v),
+        ir.ByAddress(_) => None,
+    }
+}
+
+// The bytes an allocation asks for, when the code fixes them.
+fn requested_bytes(f: Facts, word: String, row: ir.CallRow) -> Option[u64] {
+    if word == "list_new" {
+        return Some(24)
+    }
+    if word == "map_alloc" || word == "task_map_try_alloc" {
+        return constant_argument(f, row, 0)
+    }
+    if word == "task_shared_new" {
+        return constant_argument(f, row, 2)
+    }
+    if word != "list_reserve" && word != "task_list_try_reserve" {
+        return None
+    }
+    let x = constant_argument(f, row, 1)?
+    let y = constant_argument(f, row, 2)?
+    if y != 0 && x > OPEN_END / y {
+        None
+    } else {
+        Some(x * y)
+    }
+}
+
+const COPY_HELPER: u8 = 1
+
+fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, mut out: List[CostSite]) {
+    let mut fates: Map[u64, CostSite] = map.new()
+    for k in 0u64 .. list.len(f.b.insts) {
+        if !f.live[k] {
+            continue
+        }
+        if let ir.Drop(..) = f.b.insts[k] {
+            ir.push(mut out, release_row(f, k, "drop"))
+            continue
+        }
+        let Some(row) = call_at(f.b, k) else {
+            continue
+        }
+        let first: u64 = int.widen(row.args.start)
+        let results: List[u64] = if row.results.len == 0 {
+            ir.empty_list()
+        } else {
+            [ir.value_name(f.b.pool[int.widen(row.results.start)])]
+        }
+        if let Some(word) = runtime_call(f.b, row) {
+            if releasing_word(word) {
+                ir.push(mut out, release_row(f, k, word))
+            } else if sharing_word(word) {
+                let mut site = cost_site(f.b, k, ReferenceCost, word)
+                if row.args.len == 0 || list.is_empty(results) {
+                    site.outcome = "unknown"
+                    site.reason = "unknown_result"
+                } else {
+                    let root = argument_spot(f, f.b.args[first]).root
+                    duplicate(mut a, s, f, k, mut site, results, ir.empty_list(), root)
+                }
+                ir.push(mut out, take site)
+            } else if word == "list_reserve" || word == "task_list_try_reserve" {
+                let mut site = cost_site(f.b, k, AllocationCost, word)
+                let header = match f.b.args[first] {
+                    ir.ByValue(v) => ir.value_name(v),
+                    ir.ByAddress(_) => NO_DEF,
+                }
+                match map.get(fates, header) {
+                    Some(made) if made.place == site.place => {
+                        site.outcome = ir.dup(made.outcome)
+                        site.reason = ir.dup(made.reason)
+                        site.opportunity = ir.dup(made.opportunity)
+                        site.known_until = made.known_until
+                    }
+                    _ => {
+                        site.reason = "grows_storage"
+                    }
+                }
+                site.requested = requested_bytes(f, word, row)
+                ir.push(mut out, take site)
+            } else if allocating_word(word) {
+                let mut site = cost_site(f.b, k, AllocationCost, word)
+                site.requested = requested_bytes(f, word, row)
+                if list.is_empty(results) {
+                    site.outcome = "unknown"
+                    site.reason = "unknown_result"
+                } else {
+                    let from = if word == "list_new" {
+                        cloned_from(f, site.place)
+                    } else {
+                        None
+                    }
+                    match from {
+                        Some(
+                            src,
+                        ) => duplicate(
+                            mut a,
+                            s,
+                            f,
+                            k,
+                            mut site,
+                            results,
+                            ir.empty_list(),
+                            src.root,
+                        ),
+                        None => {
+                            let fate = handle_fate(
+                                mut a,
+                                s,
+                                f,
+                                k,
+                                results,
+                                ir.empty_list(),
+                                NO_ROOT,
+                            )
+                            judge(mut site, fate, false, false)
+                        }
+                    }
+                    map.insert(mut fates, results[0], clone(site))
+                }
+                ir.push(mut out, take site)
+            }
+            continue
+        }
+        let ir.Direct(target) = row.callee else {
+            let mut site = cost_site(f.b, k, SpecializationCost, "indirect_call")
+            if let ir.Import(..) = row.callee {
+                continue
+            }
+            if let ir.TaskEntry(_) = row.callee {
+                continue
+            }
+            site.outcome = "missed"
+            ir.push(mut out, take site)
+            continue
+        }
+        let Some(action) = helper_action(s, target) else {
+            let mut site = cost_site(f.b, k, InliningCost, "direct_call")
+            site.target = Some(target)
+            ir.push(mut out, take site)
+            continue
+        }
+        if action == DISPATCH_HELPER {
+            let mut site = cost_site(f.b, k, SpecializationCost, "shared_dispatcher")
+            site.target = Some(target)
+            ir.push(mut out, take site)
+            continue
+        }
+        body_use(mut a, s, target)
+        let (allocates, shares, frees) = match map.get(a.uses, target) {
+            Some(u) => {
+                let mut frees = false
+                for p in u.params {
+                    frees = frees || p.frees
+                }
+                (u.allocates, u.shares, frees)
+            }
+            None => (0u64, 0u64, false),
+        }
+        if action == COPY_HELPER {
+            let kind = if allocates != 0 {
+                AllocationCost
+            } else {
+                ReferenceCost
+            }
+            if allocates == 0 && shares == 0 {
+                continue
+            }
+            let mut site = cost_site(f.b, k, kind, "copy_helper")
+            copied_by_helper(mut a, s, f, k, row, mut site, results)
+            ir.push(mut out, take site)
+        } else if frees {
+            ir.push(mut out, release_row(f, k, "release_helper"))
+        }
+    }
+}
+
+const DISPATCH_HELPER: u8 = 26
+
+fn copied_by_helper(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    k: u64,
+    row: ir.CallRow,
+    mut site: CostSite,
+    results: List[u64],
+) {
+    let first: u64 = int.widen(row.args.start)
+    if !list.is_empty(results) {
+        let mut all: List[u64] = ir.empty_list()
+        for i in int.widen(row.results.start) .. ir.end(row.results) {
+            ir.push(mut all, ir.value_name(f.b.pool[i]))
+        }
+        for j in 0u64 .. int.widen(row.args.len) {
+            let root = argument_spot(f, f.b.args[first + j]).root
+            if root != NO_ROOT {
+                duplicate(mut a, s, f, k, mut site, all, ir.empty_list(), root)
+                return
+            }
+        }
+    } else if row.args.len >= 2 {
+        // The copy is written through the first argument.
+        let to = argument_spot(f, f.b.args[first])
+        if to.root != FRAME {
+            site.reason = outside_reason(f, to)
+            return
+        }
+        let ir.Direct(target) = row.callee else {
+            return
+        }
+        let u = callee_use(mut a, s, row, target, 0)
+        let mut words: List[u64] = ir.empty_list()
+        if to.part == 0 && !u.wild {
+            for e in u.writes {
+                if e.part == 0 {
+                    for q in e.lo / 8 .. e.hi / 8 {
+                        ir.push(mut words, to.at + q * 8)
+                    }
+                }
+            }
+        }
+        if !list.is_empty(words) {
+            let root = argument_spot(f, f.b.args[first + 1]).root
+            duplicate(mut a, s, f, k, mut site, ir.empty_list(), words, root)
+            return
+        }
+    }
+    site.outcome = "unknown"
+    site.reason = "unknown_result"
+}
+
+fn duplicate(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    k: u64,
+    mut site: CostSite,
+    seeds: List[u64],
+    words: List[u64],
+    root: u64,
+) {
+    if root == NO_ROOT {
+        site.outcome = "unknown"
+        site.reason = "unknown_source"
+        return
+    }
+    let fate = handle_fate(mut a, s, f, k, seeds, words, root)
+    let spent = last_use(mut a, s, f, k, root) && !only_static(f, f.block[k], root)
+    judge(mut site, fate, true, spent)
+}
+
+fn release_row(f: Facts, k: u64, word: String) -> CostSite {
+    let mut site = cost_site(f.b, k, ReleaseCost, word)
+    site.reason = if site.cleaning {
+        "failure_cleanup"
+    } else {
+        "end_of_use"
+    }
+    site
+}
+
+/// Every cost site of compiled body `b`, in the order its code runs down the page.
+pkg fn cost_sites(mut a: Analysis, s: native.Session, take b: ir.Body) -> List[CostSite] {
+    let mut out: List[CostSite] = ir.empty_list()
+    let mut f = facts(mut a, take b)
+    copy_costs(mut a, s, mut f, mut out)
+    let copies = list.len(out)
+    handle_costs(mut a, s, f, mut out)
+    // What fills storage that need not exist need not be copied either.
+    for i in 0u64 .. copies {
+        if out[i].reason != "fills_new_storage" {
+            continue
+        }
+        for j in copies .. list.len(out) {
+            if out[j].place == out[i].place
+                && out[j].kind == AllocationCost
+                && out[j].outcome == "avoidable" {
+                out[i].outcome = "avoidable"
+                out[i].reason = ir.dup(out[j].reason)
+                out[i].opportunity = ir.dup(out[j].opportunity)
+                break
+            }
+        }
+    }
+    out
+}
