@@ -336,7 +336,8 @@ in any of these situations:
 - a case with no `refuse` line;
 - an unbuilt construct or a resource refusal ([PROG-6](#prog-6-one-meaning)).
 
-A refusal case runs on every `hirsel test` of its package, whatever tests are selected. It
+A refusal case runs on every `hirsel test` of its whole package. A run that selects tests
+with `--filter` or `--exact` checks the cases only with `--refusals`. A case
 reports a row beside the test rows ([CLI](cli.md#test-rounds-and-explanation)). The
 package's own sources must be accepted first. A refused package runs no case.
 

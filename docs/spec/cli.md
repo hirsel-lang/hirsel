@@ -1266,7 +1266,11 @@ counts the second compile as `facts`.
 `hirsel build --report-frames` reports each
 linked x86-64 function's static frame, the bytes its prologue reserves below the saved
 frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns`,
-`work NAME NS ns` and `frame BYTES FUNCTION` lines after the build. With `--json`,
+`work NAME NS ns` and `frame BYTES FUNCTION` lines after the build. `--report-phases` also
+prints `count NAME N` lines: the `reachable` bodies linked, the checked `definitions` and
+how many were `rechecked`, and the bodies `compiled` and `reused`. JSON always carries
+these counts, as `result.reachable.bodies`, `result.checked_definitions`,
+`result.rechecked`, `result.native.compiled` and `result.native.reused`. With `--json`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
 array of `{"function", "frame_bytes"}`. Neither
 report changes the executable: a build with them writes the same bytes as one without.

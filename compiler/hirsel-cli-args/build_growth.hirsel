@@ -1,0 +1,170 @@
+// Compile cost against reachable code, read from saved `hirsel build --json --report-phases`
+// responses. Rows name a response by its position, never by path or package.
+
+pub type Build {
+    reachable: u64,
+    definitions: u64,
+    rechecked: u64,
+    compiled: u64,
+    reused: u64,
+    discoveries: u64,
+    probes: u64,
+    // Phases, then the work summed over workers inside them as `work NAME`.
+    phases: List[(String, u64)],
+}
+
+fn count(doc: std.json.Json, path: List[String]) -> Result[u64, String] {
+    let name = path[0]
+    let Some(next) = std.json.field(doc, name) else {
+        return Error("no \(name)")
+    }
+    if list.len(path) > 1 {
+        return count(next, list.slice(path, 1, list.len(path)))
+    }
+    let Some(n) = std.json.as_u64(next) else {
+        return Error("\(name) is not a count")
+    }
+    Ok(n)
+}
+
+fn push_timed(
+    mut out: List[(String, u64)],
+    rows: std.json.Json,
+    prefix: String,
+) -> Result[(), String] {
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
+        let Some(item) = std.json.array_get(rows, i) else {
+            break
+        }
+        let Some(label) = std.json.field(item, "name") else {
+            return Error("a phase has no name")
+        }
+        let Some(name) = std.json.as_text(label) else {
+            return Error("a phase has no name")
+        }
+        list.push(mut out, ("\(prefix)\(name)", count(item, ["ns"])?))
+    }
+    Ok(())
+}
+
+/// One build's counts, its phases and the work inside them.
+pub fn read(response: String) -> Result[Build, String] {
+    region heap {
+        let Ok(doc) = std.json.parse(heap, response) else {
+            return Error("not a JSON build response")
+        }
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error("no build result")
+        }
+        let Some(items) = std.json.field(result, "phases") else {
+            return Error("no phases; build with --json --report-phases")
+        }
+        let mut phases: List[(String, u64)] = []
+        push_timed(mut phases, items, "")?
+        if list.is_empty(phases) {
+            return Error("the build measured no phase; it reused a finished executable")
+        }
+        if let Some(rows) = std.json.field(result, "work") {
+            push_timed(mut phases, rows, "work ")?
+        }
+        Ok(Build(
+            reachable: count(doc, ["result", "reachable", "bodies"])?,
+            definitions: count(doc, ["result", "checked_definitions"])?,
+            rechecked: count(doc, ["result", "rechecked"])?,
+            compiled: count(doc, ["result", "native", "compiled"])?,
+            reused: count(doc, ["result", "native", "reused"])?,
+            discoveries: count(doc, ["result", "native", "lowering_hits"])?,
+            probes: count(doc, ["result", "native", "probe_hits"])?,
+            phases: take phases,
+        ))
+    }
+}
+
+fn phase_ns(b: Build, name: String) -> Option[u64] {
+    for row in b.phases {
+        if row.0 == name {
+            return Some(row.1)
+        }
+    }
+    None
+}
+
+fn hundredths(n: u64) -> String {
+    let rest = n % 100
+    let pad = if rest < 10 {
+        "0"
+    } else {
+        ""
+    }
+    "\(n / 100).\(pad)\(rest)"
+}
+
+fn percent(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return "-"
+    }
+    "\(int.saturating_mul(part, 100) / whole)%"
+}
+
+// How much faster a phase grew than reachable code did: 1.00 is linear.
+fn growth(low: Build, high: Build, name: String) -> Option[String] {
+    let from = phase_ns(low, name)? / 1000
+    let to = phase_ns(high, name)? / 1000
+    let top = int.checked_mul(int.checked_mul(to, low.reachable)?, 100)?
+    let bottom = int.checked_mul(from, high.reachable)?
+    if bottom == 0 {
+        return None
+    }
+    Some(hundredths(top / bottom))
+}
+
+/// Each build's phase times and invalidation, then each phase's growth between the smallest and
+/// largest builds that reused no compiled code.
+pub fn table(builds: List[Build]) -> String {
+    let mut names: List[String] = []
+    let mut low: Option[u64] = None
+    let mut high: Option[u64] = None
+    for i in 0u64 .. list.len(builds) {
+        let b = view builds[i]
+        for row in b.phases {
+            if !list.contains(names, row.0) {
+                list.push(mut names, clone(row.0))
+            }
+        }
+        if b.reused != 0 {
+            continue
+        }
+        if option.is_none(low) || b.reachable < builds[option.unwrap(low)].reachable {
+            low = Some(i)
+        }
+        if option.is_none(high) || b.reachable > builds[option.unwrap(high)].reachable {
+            high = Some(i)
+        }
+    }
+    let mut out = ""
+    for i in 0u64 .. list.len(builds) {
+        let b = view builds[i]
+        string.push(
+            mut out, "build \(i + 1): reachable \(b.reachable), rechecked \(b.rechecked)/\(b.definitions) (\(percent(b.rechecked, b.definitions))), compiled \(b.compiled)/\(b.compiled + b.reused) (\(percent(b.compiled, b.compiled + b.reused))), replayed \(b.discoveries) discoveries and \(b.probes) probes\n",
+        )
+        for row in b.phases {
+            let each = if b.reachable == 0 {
+                "-"
+            } else {
+                "\(row.1 / b.reachable)"
+            }
+            string.push(
+                mut out, "  \(row.0) \(hundredths(row.1 / 10000)) ms, \(each) ns per reachable body\n",
+            )
+        }
+    }
+    if let (Some(a), Some(z)) = (low, high) && builds[a].reachable < builds[z].reachable {
+        string.push(mut out, "growth from build \(a + 1) to build \(z + 1) (1.00 is linear):")
+        for name in names {
+            let rate = option.unwrap_or(growth(builds[a], builds[z], name), "-")
+            string.push(mut out, " \(name) \(rate)")
+        }
+        string.push(mut out, "\n")
+    }
+    take out
+}

@@ -1146,8 +1146,16 @@ and SQLite v9 storage are retired.
 
 ## Offline symbolization and check-removal residue
 
-Two additional `hirsel prof` subcommands work offline without reading a `.hprof`
-file: `hirsel prof symbolize PANIC-LOG IMAGE` symbolizes a runtime panic log
+Three `hirsel prof` subcommands work offline without reading a `.hprof`
+file. `hirsel prof builds REPORT.json...` reads saved `hirsel build
+--json --report-phases` responses. For each it prints the reachable bodies, how many
+checked definitions were rechecked, how many reachable bodies were compiled again, how
+many saved call discoveries and lowering probes were replayed, and the time of each
+phase and each kind of work inside the phases, in total and per reachable body. When two
+builds that reused no compiled body differ in reachable bodies, a last line gives each
+phase's growth from the smallest to the largest, relative to the growth in reachable
+bodies: 1.00 is linear, more is worse. Builds are numbered in
+argument order. `hirsel prof symbolize PANIC-LOG IMAGE` symbolizes a runtime panic log
 against its exact executable (and detached debug data), and
 `hirsel prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...`
 writes a tab-separated report of CoreIR check-removal outcomes (`implied`/`open`,

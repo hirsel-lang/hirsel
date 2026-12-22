@@ -514,8 +514,8 @@ fn prepare_cases(
     if !request.include_cases {
         return Ok(None)
     }
-    // Definition selectors run the selected bodies. Only a full suite can
-    // report coverage across engines. Refusals apply to every selection.
+    // Only a full suite can report coverage across engines. A request that includes cases
+    // without one asked for the refusals alone.
     let mut runs = if let Tests(_, _, opts) = view request.invocation && opts.run_coverage {
         evaluator.run_cases.plan_suites(input.cases.runs, wrappers)
     } else {
@@ -1622,4 +1622,301 @@ fn argument(text: String) -> Result[Bytes, ExecError] {
     let mut buffer = clone(string.as_bytes(text))
     list.push(mut buffer, 0)
     Ok(take buffer)
+}
+
+// A built test image after the launch facts its inputs fixed: its streams and its purity.
+type TestImage = (u32, bool, Bytes)
+
+// The parts of `image_inputs` in order, as a lookup record names the first that changed.
+const IMAGE_PARTS: Inline[String, 5] = ["compiler", "target", "grants", "options", "sources"]
+
+fn stage_start(progress: Progress) -> u64 waits {
+    if progress.pid == 0 {
+        return 0
+    }
+    sample_time()
+}
+
+// Reports `name` as the time since `at`, which becomes the start of the next stage.
+fn stage(mut progress: Progress, name: String, mut at: u64) -> Result[(), PrepareError] waits {
+    if progress.pid == 0 {
+        return Ok(())
+    }
+    let now = sample_time()
+    phase(mut progress, name, at, Some(now), None) ?=> prepare_exec
+    at = now
+    Ok(())
+}
+
+// A walk that interleaved lowering with codegen marks neither, and reports one span.
+fn emit_stages(
+    mut progress: Progress,
+    marks: native.Marks,
+    mut at: u64,
+) -> Result[(), PrepareError] waits {
+    if progress.pid != 0 && marks.lowered >= at && marks.encoded >= marks.lowered {
+        phase(mut progress, "lower", at, Some(marks.lowered), None) ?=> prepare_exec
+        phase(mut progress, "codegen", marks.lowered, Some(marks.encoded), None) ?=> prepare_exec
+        at = marks.encoded
+        return stage(mut progress, "link", mut at)
+    }
+    stage(mut progress, "codegen", mut at)
+}
+
+fn note_lookup(mut progress: Progress, name: String, hit: bool, reason: Option[String]) waits {
+    if progress.pid != 0 {
+        let line = evaluator.test_report.cache_lookup(progress.pid, name, hit, reason)
+        let _ = append_line(mut progress, line)
+    }
+}
+
+fn run_input(
+    tools: Dir,
+    request: Request,
+    tests: bool,
+) -> Result[(check.MemberInput, Bytes, Bytes), PrepareError] waits {
+    let (
+        mut input,
+        take standard,
+        take shell,
+    ) = source_input(tools, request.capture, request.member, tests)?
+    if let Tests(_, _, opts) = view request.invocation {
+        configure(mut input, opts)?
+        if opts.doc {
+            doc_input(mut input, request.capture, request.member)?
+        }
+    }
+    Ok((take input, take standard, take shell))
+}
+
+fn seeded_build(
+    launcher: Launcher,
+    request: Request,
+    fixtures: List[HeldFixture],
+) -> Result[bool, PrepareError] waits {
+    let Tests(names, _, opts) = view request.invocation else {
+        return Ok(false)
+    }
+    let mut seeded = seeded_run(opts)
+    if opts.failed {
+        if let Some(store) = test_store(launcher, opts, false)? {
+            seeded = test_controls.failed_images(recorded_failures(store)?, names).0
+        }
+    }
+    if seeded && !list.is_empty(fixtures) {
+        return Error(CheckFailed("simulation of live test grants is unsupported"))
+    }
+    Ok(seeded)
+}
+
+fn sorted_text(rows: List[String]) -> Bytes {
+    let mut sorted = clone(rows)
+    list.sort(
+        mut sorted,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut out: Bytes = []
+    for row in sorted {
+        list.append(mut out, string.as_bytes("\(row)\u{0}"))
+    }
+    take out
+}
+
+// Digests of everything a test image is built from, except the member and its selection.
+// None when the run binds a live fixture, whose identity the image carries, or when it needs
+// more of the build than its image.
+fn image_inputs(
+    launcher: Launcher,
+    request: Request,
+    fixtures: List[HeldFixture],
+    seeded: bool,
+) -> Option[List[Bytes]] {
+    let Tests(names, fx_names, opts) = view request.invocation else {
+        return None
+    }
+    if list.is_empty(names) || !list.is_empty(fx_names) || !list.is_empty(fixtures) {
+        return None
+    }
+    if seeded
+        || option.is_some(opts.controls.corpus)
+        || option.is_some(opts.controls.sweep)
+        || option.is_some(opts.controls.reactor)
+        || !list.is_empty(opts.controls.rebinds)
+        || !list.is_empty(opts.dirs) {
+        return None
+    }
+    let mut tools = clone(launcher.compiler)
+    for pin in [standard_pin(), shell_pin(), tasks_shell_pin(), descriptor_pin()] {
+        list.append(mut tools, standalone.sha256_bytes(pin))
+    }
+    let native_plan = compiler_flags_core.native_identity(request.native)
+    let workers = option.unwrap_or(request.native.workers, 0u64)
+    let tried = if let Some((path, count)) = view opts.try_sends {
+        "\(path):\(count)"
+    } else {
+        ""
+    }
+    let limit = option.unwrap_or(opts.inputs.root_limit, 0u64)
+    let options = "\(opts.doc)/\(opts.inputs.laws)/\(opts.run_coverage)/\(limit)/\(tried)"
+    Some([
+        standalone.sha256_bytes(tools),
+        standalone.sha256_bytes(string.as_bytes("\(native_plan)/w:\(workers)")),
+        standalone.sha256_bytes(sorted_text(opts.grants)),
+        standalone.sha256_bytes(string.as_bytes(options)),
+        standalone.sha256_bytes(request.capture),
+    ])
+}
+
+fn image_scope() -> Bytes {
+    standalone.sha256_bytes(b"hirsel.test.binary.v2")
+}
+
+fn last_inputs_scope() -> Bytes {
+    standalone.sha256_bytes(b"hirsel.test.inputs.v1")
+}
+
+// The member and its selected tests, bound to `parts`, or to the member's location for the
+// inputs of its last build.
+fn image_key(request: Request, parts: Option[List[Bytes]]) -> Bytes {
+    let mut buf: Bytes = []
+    if let Tests(names, _, opts) = view request.invocation {
+        match view parts {
+            Some(rows) => for row in rows {
+                list.append(mut buf, row)
+            },
+            None => list.append(mut buf, standalone.sha256_bytes(string.as_bytes(opts.location))),
+        }
+        list.append(mut buf, standalone.sha256_bytes(string.as_bytes(request.member)))
+        list.append(mut buf, sorted_text(names))
+    }
+    standalone.sha256_bytes(buf)
+}
+
+fn reused_image(
+    launcher: Launcher,
+    request: Request,
+    inputs: Option[List[Bytes]],
+    mut progress: Progress,
+) -> Option[TestImage] waits {
+    if let Member(_) = view request.invocation {
+        return None
+    }
+    let Some(parts) = view inputs else {
+        note_lookup(mut progress, "test_binary", false, Some("uncacheable"))
+        return None
+    }
+    let Ok(
+        cache,
+    ) = self_host.cache_open_default(launcher.workspace, launcher, None, None, true) else {
+        note_lookup(mut progress, "test_binary", false, Some("unavailable"))
+        return None
+    }
+    let codec: std.codec.Codec[TestImage] = std.codec.of()
+    let key = image_key(request, Some(clone(parts)))
+    if let Ok(Some((body, _))) = self_host.cache_lookup(cache, image_scope(), key) {
+        if let Ok(
+            take held,
+        ) = std.codec.decode(
+            codec,
+            body,
+        ) && compiler_flags_core.executable_header(request.native.triple, held.2) {
+            note_lookup(mut progress, "test_binary", true, None)
+            return Some(take held)
+        }
+    }
+    if progress.pid != 0 {
+        let reason = miss_reason(cache, request, parts)
+        note_lookup(mut progress, "test_binary", false, Some(reason))
+    }
+    None
+}
+
+// Names which input differs from the last build of this selection, never its value.
+fn miss_reason(cache: self_host.BuildCache, request: Request, parts: List[Bytes]) -> String waits {
+    let found = self_host.cache_lookup_quiet(cache, last_inputs_scope(), image_key(request, None))
+    let Ok(Some((last, _))) = found else {
+        return "first_run"
+    }
+    if list.len(last) != list.len(parts) * 32 + 1 {
+        return "first_run"
+    }
+    for i in 0u64 .. list.len(parts) {
+        if list.slice(last, i * 32, (i + 1) * 32) != parts[i] {
+            return clone(IMAGE_PARTS[i])
+        }
+    }
+    if last[list.len(parts) * 32] == 0 {
+        return "uncacheable"
+    }
+    "evicted"
+}
+
+// A policy read from disk, a foreign archive or the installed indexes is outside the inputs.
+fn fixed_grants(grants: List[native.Grant]) -> bool {
+    let fixed: List[u32] = [types.DIR, types.NET, types.CLOCK, types.RANDOM, types.TELEMETRY]
+    for g in grants {
+        if !list.contains(fixed, g.kind) || g.installed || option.is_some(view g.policy) {
+            return false
+        }
+    }
+    true
+}
+
+fn keep_image(
+    launcher: Launcher,
+    request: Request,
+    parts: List[Bytes],
+    streams: u32,
+    pure: bool,
+    image: Bytes,
+    reusable: bool,
+) waits {
+    let Ok(
+        cache,
+    ) = self_host.cache_open_default(launcher.workspace, launcher, None, None, true) else {
+        return
+    }
+    let mut stored = false
+    if reusable {
+        let codec: std.codec.Codec[TestImage] = std.codec.of()
+        let mut body: Bytes = []
+        let row: TestImage = (streams, pure, clone(image))
+        if result.is_ok(std.codec.encode(codec, mut body, row)) {
+            let key = image_key(request, Some(clone(parts)))
+            stored = result.is_ok(self_host.cache_store(cache, image_scope(), key, body))
+        }
+    }
+    let mut last: Bytes = []
+    for part in parts {
+        list.append(mut last, part)
+    }
+    list.push(
+        mut last,
+        if stored {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    let _ = self_host.cache_store(cache, last_inputs_scope(), image_key(request, None), last)
+}
+
+// The case plan of a reused image. Only its run suites need the member's syntax.
+fn reused_cases(tools: Dir, request: Request) -> Result[Option[CasePlan], PrepareError] waits {
+    if !request.include_cases {
+        return Ok(None)
+    }
+    let (input, standard, shell) = run_input(tools, request, true)?
+    let mut wrappers: List[evaluator.run_cases.Wrapper] = []
+    if let Tests(
+        _,
+        _,
+        opts,
+    ) = view request.invocation && opts.run_coverage && !list.is_empty(input.cases.runs) {
+        let m = read_target(input, shell)?
+        wrappers = run_wrappers(input, m)
+    }
+    prepare_cases(request, input, standard, shell, wrappers)
 }

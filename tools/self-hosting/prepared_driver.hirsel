@@ -659,7 +659,7 @@ pub fn discover_tests(
             take edges,
             take names,
         ),
-        !list.is_empty(input.cases.refusals)
+        opts.run_refusals && !list.is_empty(input.cases.refusals)
             || opts.run_coverage && !list.is_empty(input.cases.runs),
         take groups,
     ))
@@ -1201,17 +1201,18 @@ fn emit_run(
         Tests(_, _, _) => true,
         Member(_) => false
     }
-    let (
-        mut input,
-        take standard,
-        take shell,
-    ) = source_input(tools, request.capture, request.member, tests)?
-    if let Tests(_, _, opts) = view request.invocation {
-        configure(mut input, opts)?
-        if opts.doc {
-            doc_input(mut input, request.capture, request.member)?
-        }
+    let mut at = stage_start(progress)
+    let seeded = seeded_build(launcher, request, fixtures)?
+    let inputs = image_inputs(launcher, request, fixtures, seeded)
+    if let Some(
+        (streams, pure, take image),
+    ) = reused_image(launcher, request, inputs, mut progress) {
+        let cases = reused_cases(tools, request)?
+        stage(mut progress, "inputs", mut at)?
+        return Ok((streams, take image, take cases, pure, []))
     }
+    let (mut input, take standard, take shell) = run_input(tools, request, tests)?
+    stage(mut progress, "inputs", mut at)?
     if let Tests(names, _, _) = view request.invocation && list.is_empty(names) {
         let cases = prepare_cases(request, input, standard, shell, [])?
         if !option.is_some(cases) {
@@ -1220,22 +1221,21 @@ fn emit_run(
         return Ok((input.streams, [], take cases, false, []))
     }
     let mut m = read_target(input, shell)?
-    let mut seeded = false
+    stage(mut progress, "parse", mut at)?
     let mut probed = false
     let mut entry = match view request.invocation {
         Member(_) => check.member_entry(input, m, false) ?=> |_| Refused,
         Tests(names, fx_names, opts) => {
             let e = check.member_test_suite_with_fixtures(input, m, names, fx_names)
                 ?=> |why| CheckFailed(clone(why.1))
-            seeded = seeded_run(opts)
             probed = option.is_some(opts.controls.sweep) || option.is_some(opts.controls.reactor)
-            if opts.failed {
-                if let Some(store) = test_store(launcher, opts, false)? {
-                    seeded = test_controls.failed_images(recorded_failures(store)?, names).0
+            if !seeded {
+                let bound = !list.is_empty(fixtures)
+                    || !list.is_empty(opts.controls.rebinds)
+                    || !list.is_empty(opts.dirs)
+                if let Some(kind) = check.unapproved_test_grant(input, m, e, opts.grants, bound) {
+                    return Error(CheckFailed("missing --grant \(kind)"))
                 }
-            }
-            if seeded && !list.is_empty(fixtures) {
-                return Error(CheckFailed("simulation of live test grants is unsupported"))
             }
             take e
         },
@@ -1293,15 +1293,8 @@ fn emit_run(
         worker_grant(entry.streams, request.native) ?=> |why| CheckFailed(clone(why))
     }
     let effective_streams = entry.streams
-    let start = if progress.pid == 0 {
-        0u64
-    } else {
-        sample_time()
-    }
-    let result = selected_check(launcher, request, input, mut m, take entry)
-    if progress.pid != 0 {
-        phase(mut progress, "compile_check", start, Some(sample_time()), None) ?=> prepare_exec
-    }
+    let result = selected_check(launcher, request, input, mut m, take entry, mut progress)
+    stage(mut progress, "compile_check", mut at)?
     let mut checked = match take result {
         Ok(take c) => take c,
         Error(r) => {
@@ -1337,6 +1330,7 @@ fn emit_run(
         }
     }
     let cases = prepare_cases(request, input, standard, shell, run_wrappers(input, m))?
+    stage(mut progress, "case_check", mut at)?
     if list.len(fixtures) == 1 {
         let fx = view fixtures[0]
         check.bind_test_fixture(mut checked, fx.name, fx.device, fx.inode)
@@ -1415,39 +1409,12 @@ fn emit_run(
         && !option.is_some(foreign)
         && !lower.task_root(checked)
         && !lower.scoped_root(checked)
-    if tests
-        && list.is_empty(fixtures)
-        && list.is_empty(grants)
-        && option.is_none(foreign)
+    let reusable = option.is_none(foreign)
         && list.is_empty(rights)
-        && option.is_none(view run_cache) {
-        if let Some(shell_digest) = view pin.shell_digest {
-            if let Some(tb_key) = test_binary_key(
-                launcher,
-                request,
-                standard,
-                active_shell,
-                shell_digest,
-                seeded,
-            ) {
-                if let Ok(
-                    tb_cache,
-                ) = self_host.cache_open_default(launcher.workspace, launcher, None, None, true) {
-                    let tb_scope = test_binary_scope()
-                    if let Ok(
-                        Some((take cached_img, _)),
-                    ) = self_host.cache_lookup(tb_cache, tb_scope, tb_key)
-                        && compiler_flags_core.executable_header(
-                            standalone.shell_triple(active_shell),
-                            cached_img,
-                        ) {
-                        return Ok((effective_streams, take cached_img, take cases, pure, take rights))
-                    }
-                    run_cache = Some((take tb_cache, take tb_scope, take tb_key))
-                }
-            }
-        }
-    }
+        && !lower.host_exec(checked)
+        && option.is_none(view checked.test_indexes)
+        && list.is_empty(checked.bindings.secrets)
+        && fixed_grants(grants)
     let mut code = native.one_shot()
     let image = match standalone.compile_standalone_with(
         mut code,
@@ -1466,6 +1433,10 @@ fn emit_run(
             standalone.ShellMissing(what: why),
         ) => return Error(Compile("target shell missing \(why)")),
         Error(why) => return Error(Compile(standalone.fault_text(why))),
+    }
+    emit_stages(mut progress, code.marks, mut at)?
+    if let Some(parts) = view inputs {
+        keep_image(launcher, request, parts, effective_streams, pure, image, reusable)
     }
     if let Some((cache, scope, key)) = view run_cache {
         let _ = self_host.cache_store(cache, scope, key, image) ?=> |why| CheckFailed(clone(why))

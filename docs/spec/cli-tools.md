@@ -502,6 +502,10 @@ reference transitively. Only the selected entries get run rows. Non-test
 declarations and dependency checks still apply. Use `hirsel check` to check
 every test body, including those outside the selection.
 
+A selector that matches no test is refused before any body is checked. So is a
+selected test whose signature needs a capability no manifest or `--grant` option
+approves: the command exits 1 with `missing --grant KIND`, naming the first one.
+
 - **`--list`** prints the selected test instances. It honors every selection, seed
   and round option, runs no test or refusal case, and reads and writes no pass.
   The terminal prints one `DEFINITION` or `DEFINITION (seed S)` line per instance.
@@ -515,7 +519,7 @@ every test body, including those outside the selection.
   canonical package directory. Executing any instance of a test replaces that test's
   entire failure set, leaving other definitions alone. `--list` and `--explain` never
   change failure history and show an empty selection if nothing matches it. Execution
-  with no selected instances exits 2 unless there are refusal cases, which still run.
+  with no selected instances exits 2 unless the run includes refusal cases.
   `--failed` conflicts with `--sim`, `--seed`, `--seeds` and `--seed-base`. Remote tests
   select from client history, including an explicitly empty history, never the worker's.
 - **`-j N`** runs up to N test instances at once. Without `-j` the width is the CPU
@@ -701,7 +705,17 @@ to read the JSON envelope on stdout as usual.
 - **Records.** The compiler and its test workers append newline-terminated JSON
   records, one write each. A phase record has `phase`, `start_ns`, `end_ns` and
   `pid`, plus `store` timing when the phase touched the store. Clock values are
-  monotonic nanoseconds and only comparable within one invocation.
+  monotonic nanoseconds and only comparable within one invocation. A test build
+  reports `inputs` (reading sources and identifying cached work), `parse`,
+  `compile_check`, `case_check` (preparing refusal cases), `lower`, `codegen` and
+  `link`. A phase that did not run has no record.
+- **Cache lookups.** A lookup record has `lookup`, `outcome` and `pid`. `lookup` is
+  `test_binary`, the linked tests, or `member_check`, the check of the package's own
+  bodies. `outcome` is `hit` or `miss`. A `test_binary` miss also has `reason`: the
+  first input that changed since this selection was last built (`compiler`, `target`,
+  `grants`, `options` or `sources`), `first_run` when it never was, `evicted` when
+  nothing changed but the binary is gone, `uncacheable` when the build may not be
+  reused, or `unavailable` when the cache cannot be opened. Records name kinds of input only, never a path, value or source text.
 - **Envelope.** With `--json`, the `test` result envelope (an executed run or
   `--list`) is appended to the file in place of stdout. It is the one record with
   `v: 2` and `command: "test"`. For one local package, its `result.mode` is
@@ -773,15 +787,16 @@ with it when it is given again. `--debug` refuses `--replay`, `--property-corpus
 `--link-only`. Without `--debug`, `hirsel test` writes no tape.
 
 The package's [refusal cases](programs.md#refusal-cases) run before its tests.
-They run in every round and are not affected by test selection. `--explain` and
-`--link-only` run no case. The terminal prints `pass checked refusal PATH` or
+A run without `--filter` or `--exact` checks every case, in every round. With
+either selector the cases are skipped; `--refusals` checks them as well.
+`--explain` and `--link-only` run no case. The terminal prints `pass checked refusal PATH` or
 `fail checked refusal PATH` for each case, followed by one indented line per
 failure, and the summary names each failed case as `refusal case PATH`. A case
 counts once as passed or failed. Under `--json` each case is a row of `tests`
 with keys `definition` (the case's path as `tests.refusals` lists it),
 `refusal: true`, `passed`, `source: "checked"` and `failures`, a list of
 strings. `hirsel test` exits 0 when every selected test and every case passes,
-1 when any fails, and 2 when the package has neither a selected test nor a
+1 when any fails, and 2 when the run has neither a selected test nor a
 refusal case.
 
 A local `hirsel test --all --fixture NAME=DIR` makes an existing directory available
