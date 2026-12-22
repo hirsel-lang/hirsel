@@ -1,6 +1,13 @@
+// A commit's objects, from a repository on this machine or from the pack a server sent.
+type Objects = Local(git.repository.Repository) | Fetched(Arc[git.wire.Pack])
+
 pub type Snapshot {
-    repo: git.repository.Repository,
-    revision: git.repository.Revision,
+    objects: Objects,
+    tree: git.object.Id
+}
+
+pub fn committed(repo: git.repository.Repository, revision: git.repository.Revision) -> Snapshot {
+    Snapshot(objects: Local(clone(repo)), tree: clone(revision.tree))
 }
 
 pub fn snapshot(
@@ -19,11 +26,227 @@ pub fn snapshot(
     }
     let revision = git.repository.pinned(mut repo, id)
         ?=> |why| "\(path) has no commit \(rev): \(why)"
-    Ok(Snapshot(repo: take repo, revision: take revision))
+    Ok(committed(repo, revision))
+}
+
+fn entry_at(
+    mut objects: Objects,
+    parent: git.object.Id,
+    key: git.object.Path,
+) -> Result[Option[git.tree.Entry], String] waits {
+    match objects {
+        Local(mut repo) => git.repository.lookup(mut repo, parent, key),
+        Fetched(pack) => {
+            for entry in git.wire.tree_entries(pack, git.object.raw_id(parent))? {
+                if entry.name == git.object.path_bytes(key) {
+                    return Ok(Some(clone(entry)))
+                }
+            }
+            Ok(None)
+        },
+    }
+}
+
+fn blob(mut objects: Objects, id: git.object.Id) -> Result[Bytes, String] waits {
+    match objects {
+        Local(mut repo) => {
+            let obj = git.repository.read(mut repo, id)?
+            if obj.kind != Blob {
+                return Error("Git object \(git.object.hex(id)) is not a blob")
+            }
+            let git.repository.Object(body: take raw, ..) = take obj
+            Ok(take raw)
+        },
+        Fetched(pack) => git.wire.object(pack, git.object.raw_id(id), Blob),
+    }
+}
+
+const DISCOVERY: String = "/info/refs?service=git-upload-pack"
+
+/// One request of a fetch. `body` is absent for the discovery GET.
+pub type Ask {
+    url: String,
+    body: Option[Bytes]
+}
+
+/// Reads one answer as its bytes arrive.
+pub opaque type Answer {
+    discovery: bool,
+    moved: Option[String],
+    parser: git.wire.Response,
+    budget: git.wire.Budget,
+    damaged: bool,
+}
+
+/// Judges an answer's head. False means its body is not wanted.
+pub fn answered(mut a: Answer, raw: Bytes, head: std.http1.Head) -> Result[bool, String] {
+    let mut location: Option[String] = None
+    let mut coding: Option[String] = None
+    for i in 0u64 .. head.count {
+        let f = head.fields[i]
+        let name = list.slice(raw, f.name.start, f.name.end)
+        let value = list.slice(raw, f.value.start, f.value.end)
+        if std.http1.equal_ascii(name, b"content-encoding") {
+            coding = Some(git.wire.quote(value))
+        } else if std.http1.equal_ascii(name, b"location") {
+            if option.is_some(location) {
+                return Error("the server answered \(head.status)")
+            }
+            location = match string.view_utf8(value) {
+                Some(text) => Some(clone(text)),
+                None => None,
+            }
+        }
+    }
+    if a.discovery && head.status >= 300 && head.status < 400 {
+        if option.is_none(location) {
+            return Error("the server answered \(head.status)")
+        }
+        a.moved = take location
+        return Ok(false)
+    }
+    if head.status == 401 || head.status == 403 {
+        return Error(
+            "the repository does not exist or requires authentication; no Git credential was sent",
+        )
+    }
+    if head.status != 200 {
+        return Error("the server answered \(head.status)")
+    }
+    if let Some(name) = coding {
+        return Error("the server answered with Content-Encoding \(name)")
+    }
+    Ok(true)
+}
+
+/// Takes the next body bytes. True means the answer is complete.
+pub fn received(mut a: Answer, chunk: Bytes) -> Result[bool, String] {
+    let done = git.wire.consume(mut a.parser, mut a.budget, chunk)
+    if result.is_err(done) {
+        a.damaged = git.wire.damaged(a.parser)
+    }
+    done
+}
+
+fn redirect(from: String, location: String) -> Result[String, String] {
+    let shown = git.wire.quote(string.as_bytes(location))
+    let bad = "redirected to \(shown), which is not a Git endpoint"
+    let base = std.uri.parse(from) ?=> |_| clone(bad)
+    let reference = std.uri.parse(location) ?=> |_| clone(bad)
+    let mut next = string.new()
+    let _ = std.uri.resolve(from, base, location, reference, mut next) ?=> |_| clone(bad)
+    if !string.starts_with(next, "https://") {
+        return Error("redirected to \(shown), which is not https")
+    }
+    let uri = std.uri.parse(next) ?=> |_| clone(bad)
+    let Some(origin) = string.strip_suffix(next, DISCOVERY) else {
+        return Error(take bad)
+    }
+    if uri.userinfo != None || string.contains(origin, "?") {
+        return Error(take bad)
+    }
+    Ok(clone(origin))
+}
+
+type Failure = Conversation(String) | Damage(String)
+
+fn converse(
+    url: String,
+    rev: String,
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[Snapshot, Failure] waits {
+    let mut base = clone(url)
+    let mut hops = 0u64
+    let caps = loop {
+        let mut a = Answer(
+            discovery: true,
+            moved: None,
+            parser: git.wire.response(git.wire.Discover, false),
+            budget: clone(budget),
+            damaged: false,
+        )
+        let asked = "\(base)\(DISCOVERY)"
+        exchange(Ask(url: clone(asked), body: None), mut a) ?=> Conversation
+        budget = clone(a.budget)
+        if let Some(location) = view a.moved {
+            if hops >= 3 {
+                return Error(Conversation("too many redirects"))
+            }
+            hops += 1
+            base = redirect(asked, location) ?=> Conversation
+            continue
+        }
+        let Answer(parser: take parser, ..) = take a
+        match git.wire.finish(take parser) ?=> Conversation {
+            Advertised(caps) => break clone(caps),
+            _ => return Error(Conversation("the server does not speak Git protocol version 2")),
+        }
+    }
+    let wants = git.wire.fetch(caps, rev) ?=> Conversation
+    let mut a = Answer(
+        discovery: false,
+        moved: None,
+        parser: git.wire.response(git.wire.Upload(caps.format, clone(rev)), false),
+        budget: clone(budget),
+        damaged: false,
+    )
+    let sent = exchange(Ask(url: "\(base)/git-upload-pack", body: Some(take wants)), mut a)
+    budget = clone(a.budget)
+    if let Error(take why) = sent {
+        return Error(
+            if a.damaged {
+                Damage(take why)
+            } else {
+                Conversation(take why)
+            },
+        )
+    }
+    let complete = git.wire.damaged(a.parser)
+    let Answer(parser: take parser, ..) = take a
+    let reply = git.wire.finish(take parser)
+        ?=> |why| if complete {
+            Damage(why)
+        } else {
+            Conversation(why)
+        }
+    let Received(take pack) = take reply else {
+        return Error(Conversation("the server sent a malformed fetch response"))
+    }
+    let raw = git.wire.root(pack, rev) ?=> Damage
+    let Some(take tree) = git.object.from_bytes(caps.format, raw) else {
+        return Error(Damage("commit \(rev) has no tree"))
+    }
+    Ok(Snapshot(objects: Fetched(arc.new(take pack)), tree: take tree))
+}
+
+/// Fetches a source's pinned commit over Git's smart HTTPS protocol. `id` names the package
+/// that binds it, when one does.
+pub fn fetch(
+    loc: source.lock.LockSource,
+    id: Option[String],
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[Snapshot, String] waits {
+    let Git(url: url, rev: rev, ..) = view loc else {
+        return Error("expected a Git source")
+    }
+    let shown = source.lock.source_display(loc)
+    let who = match id {
+        Some(id) => "\(id): ",
+        None => ""
+    }
+    Ok(
+        converse(url, rev, mut budget, exchange)
+            ?=> |why| match why {
+                Conversation(cause) => "\(who)fetching \(shown) failed: \(cause)",
+                Damage(cause) => "\(who)\(shown) sent a bad pack: \(cause)",
+            },
+    )
 }
 
 fn walk(
-    mut repo: git.repository.Repository,
+    mut objects: Objects,
     root: git.object.Id,
     path: String,
     folder: bool,
@@ -49,9 +272,7 @@ fn walk(
         let Some(key) = git.object.path(string.as_bytes(part)) else {
             return Error("invalid Git path \(path)")
         }
-        let Some(
-            entry,
-        ) = git.repository.lookup(mut repo, parents[list.len(parents) - 1], key)? else {
+        let Some(entry) = entry_at(mut objects, parents[list.len(parents) - 1], key)? else {
             return Ok(None)
         }
         match entry.mode {
@@ -65,15 +286,14 @@ fn walk(
                 if links > 40 {
                     return Error("\(path) does not resolve to a regular file")
                 }
-                let obj = git.repository.read(mut repo, entry.id)?
-                if obj.kind != Blob
-                    || list.is_empty(obj.body)
-                    || list.len(obj.body) > 4096
-                    || obj.body[0] == b'/'
-                    || std.list.find_byte(obj.body, 0, list.len(obj.body), 0) != None {
+                let body = blob(mut objects, entry.id)?
+                if list.is_empty(body)
+                    || list.len(body) > 4096
+                    || body[0] == b'/'
+                    || std.list.find_byte(body, 0, list.len(body), 0) != None {
                     return Error("\(path) resolves outside the package")
                 }
-                let Some(target) = string.view_utf8(obj.body) else {
+                let Some(target) = string.view_utf8(body) else {
                     return Error("\(path) resolves outside the package")
                 }
                 let more = if start <= string.byte_len(pending) {
@@ -101,10 +321,10 @@ fn walk(
 }
 
 pub fn directory(mut source: Snapshot, base: String, path: String) -> Result[String, String] waits {
-    let Some((root, _)) = walk(mut source.repo, source.revision.tree, base, true)? else {
+    let Some((root, _)) = walk(mut source.objects, source.tree, base, true)? else {
         return Error("\(base): missing Git directory")
     }
-    let Some((_, identity)) = walk(mut source.repo, root, path, true)? else {
+    let Some((_, identity)) = walk(mut source.objects, root, path, true)? else {
         return Error("\(path): missing Git directory")
     }
     Ok(dep_edit_core.dep_join_rel(base, identity))
@@ -116,17 +336,16 @@ pub fn file(
     path: String,
     limit: u64,
 ) -> Result[Option[Bytes], String] waits {
-    let Some((root, _)) = walk(mut source.repo, source.revision.tree, base, true)? else {
+    let Some((root, _)) = walk(mut source.objects, source.tree, base, true)? else {
         return Ok(None)
     }
-    let Some((id, _)) = walk(mut source.repo, root, path, false)? else {
+    let Some((id, _)) = walk(mut source.objects, root, path, false)? else {
         return Ok(None)
     }
-    let obj = git.repository.read(mut source.repo, id)?
-    if obj.kind != Blob || list.len(obj.body) > limit {
+    let raw = blob(mut source.objects, id)?
+    if list.len(raw) > limit {
         return Error("invalid or oversized Git blob \(path)")
     }
-    let git.repository.Object(body: take raw, ..) = take obj
     Ok(Some(take raw))
 }
 
@@ -193,6 +412,20 @@ pub fn bind(
     std.file.replace(dir, record_name(loc), raw) ?=> |_| "cannot write Git commit record"
     host.sync_dir(store) ?=> |_| "cannot sync Git commit records"
     Ok(())
+}
+
+/// The refusal for a commit that packs to another root than its binding pins.
+pub fn mismatch(
+    id: Option[String],
+    loc: source.lock.LockSource,
+    found: Inline[u8, 32],
+    pinned: Inline[u8, 32],
+) -> String {
+    let who = match id {
+        Some(id) => "\(id): ",
+        None => ""
+    }
+    "\(who)\(source.lock.source_display(loc)) holds \(source.lock.root_display(found)), but the binding pins \(source.lock.root_display(pinned))"
 }
 
 pub fn require_record(

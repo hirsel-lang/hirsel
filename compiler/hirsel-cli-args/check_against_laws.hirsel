@@ -1139,7 +1139,7 @@ fn git_package_reached_members(parent: Dir) waits {
         string.as_bytes("tree \(git.object.hex(root))\n\ncommit\n"),
     ))
     let revision = result.unwrap(git.repository.pinned(mut repo, id))
-    let mut snap = pkg_git.Snapshot(repo: take repo, revision: take revision)
+    let mut snap = pkg_git.committed(repo, revision)
     for dir in ["app", "alias"] {
         let ws = match pkg_resolve.git_workspace(mut snap, dir) {
             Ok(take w) => take w,
@@ -1250,5 +1250,154 @@ fn check_against_batch_verifies_pinned_objects_across_repack(parent: Dir) waits 
         }
         assert(why == "Git object identity mismatch")
         result.unwrap(std.dir.remove_all(parent, name))
+    }
+}
+
+// What `git upload-pack --stateless-rpc` 2.43 answered for a commit holding `secret`,
+// `lib/source.hirsel` and the links `lib/main.hirsel -> source.hirsel` and
+// `lib/out -> ../secret`.
+const SERVED_REV: String = "be3f9a51d78ac0f0b1141624bd9ee6edd9d5d084"
+
+const SERVED_CAPABILITIES: String =
+    "001e# service=git-upload-pack\n0000000eversion 2\n0015agent=git/2.43.0\n0013ls-refs=unborn\n0020fetch=shallow wait-for-done\n0012server-option\n0017object-format=sha1\n0010object-info\n0000"
+
+const SERVED_WANT: String =
+    "0012command=fetch\n0017object-format=sha1\n0001000eofs-delta\n0010no-progress\n000ddeepen 1\n0032want be3f9a51d78ac0f0b1141624bd9ee6edd9d5d084\n0009done\n0000"
+
+const SERVED_PACK: String =
+    "303031317368616c6c6f772d696e666f0a303033347368616c6c6f77206265336639613531643738616330663062313134313632346264396565366564643964356430383430303031303030647061636b66696c650a30316137015041434b00000002000000079208789c85ca510a83300c00d0ff9e22ffc24848d7ae30c4abc4366503bb0e8de0f1f506beef67ab2a68ac845c286362f1be842745cfa1a63873120a7392ca98c9c96e9fbe82c05b263da4fd177d986e36c22b784418f0e2726fed6ba6b7d1f59fba13c18425bea004789c33310002859ccc24864bbf9f3a5ebf3739f8838af336f559b7e6c8e5cd6031343030333151284e4d2e4a2d61b85913b776e98da30a95cc72ef19d99738734d133f0a004faa19d1af06789c333432000285dcc4cc3cbd8ccca2e2d41c869d493635ac76ca6b7b389647abd597292eefeb3a630851965f5ac230af6775e49ca2d89d7c5ea54b3f769c13be21a89b6d6860606662a2509c5f5a949c0a3367cfb69a4f2f530c7e17e5bc8baefb56e51f2738cd1600c3d92bae3d789c2bce2f2d4a4ed5cbc82c2a4ecd0100254c054739789cd3d3d32f4e4d2e4a2d01000d2b0312b102789c2b284d5248cb53c8cfd6d054d0b55348cacfcf51a8e652008292a2d254ae5a2e00a62b095437789c2b4e4d2e4a2de102000b6202919211f58be0214ec0536f1bde48471a8df8dc8130303036017730303030"
+
+fn serve_git(mut a: pkg_git.Answer, reply: Bytes) -> Result[(), String] {
+    let mut head = std.http1.head()
+    let mut cursor = std.http1.response_cursor()
+    assert(std.http1.resume(reply, mut head, mut cursor) == Complete)
+    if !pkg_git.answered(mut a, reply, head)? {
+        return Ok(())
+    }
+    let middle = (head.end + list.len(reply)) / 2
+    if !pkg_git.received(mut a, list.slice(reply, head.end, middle))? {
+        let _ = pkg_git.received(mut a, list.slice(reply, middle, list.len(reply)))?
+    }
+    Ok(())
+}
+
+fn git_reply(head: String, body: Bytes) -> Bytes {
+    let mut out = clone(string.as_bytes("HTTP/1.1 \(head)\r\n\r\n"))
+    list.append(mut out, body)
+    out
+}
+
+// Each reply answers the next request. The requests' URLs are returned in order.
+fn fetch_served(replies: List[Bytes]) -> (Result[pkg_git.Snapshot, String], List[String]) waits {
+    let loc = result.unwrap(source.lock.git_source("https://git.example.test/r", SERVED_REV, None))
+    let mut budget = git.wire.budget("outer")
+    let mut asked: List[String] = []
+    let got = pkg_git.fetch(
+        loc,
+        Some("example.test/lib@1"),
+        mut budget,
+        scoped fn(ask: pkg_git.Ask, mut a: pkg_git.Answer) -> Result[(), String] waits {
+            if let Some(body) = view ask.body {
+                assert(body == string.as_bytes(SERVED_WANT))
+            }
+            let at = list.len(asked)
+            list.push(mut asked, clone(ask.url))
+            serve_git(mut a, replies[at])
+        },
+    )
+    (take got, take asked)
+}
+
+@test
+fn git_https_fetch_reads_what_git_serves_and_names_each_failure() waits {
+    let offer = git_reply("200 OK", string.as_bytes(SERVED_CAPABILITIES))
+    let pack = result.unwrap(std.hex.decode_string(SERVED_PACK))
+    let moved = git_reply(
+        "301 Moved\r\nLocation: https://forge.example.test/a/r.git/info/refs?service=git-upload-pack",
+        b"",
+    )
+    let (
+        take got,
+        take asked,
+    ) = fetch_served([clone(moved), clone(offer), git_reply("200 OK", pack)])
+    let mut snap = match take got {
+        Ok(take snap) => take snap,
+        Error(why) => fail(why),
+    }
+    let want: List[
+        String,
+    ] = [
+        "https://git.example.test/r/info/refs?service=git-upload-pack",
+        "https://forge.example.test/a/r.git/info/refs?service=git-upload-pack",
+        "https://forge.example.test/a/r.git/git-upload-pack",
+    ]
+    assert(asked == want)
+    let through_link = pkg_git.required(mut snap, "lib", "main.hirsel", 100)
+    assert(through_link == Ok(b"pub fn ok() -> bool {\n    true\n}\n"))
+    assert(result.is_err(pkg_git.required(mut snap, "lib", "out", 100)))
+    let mut torn = clone(pack)
+    let mark = option.unwrap(std.list.find_byte(torn, 0, list.len(torn), 0x9c))
+    torn[mark + 8] = torn[mark + 8] ^ 1
+    let cases: List[
+        (List[Bytes], String, bool),
+    ] = [
+        (
+            [git_reply("401 No", b"")],
+            "the repository does not exist or requires authentication; no Git credential was sent",
+            false,
+        ),
+        ([git_reply("500 No", b"")], "the server answered 500", false),
+        (
+            [git_reply("200 OK\r\nContent-Encoding: gzip", string.as_bytes(SERVED_CAPABILITIES))],
+            "the server answered with Content-Encoding gzip",
+            false,
+        ),
+        (
+            [
+                git_reply(
+                    "302 Go\r\nLocation: http://git.example.test/r/info/refs?service=git-upload-pack",
+                    b"",
+                ),
+            ],
+            "redirected to http://git.example.test/r/info/refs?service=git-upload-pack, which is not https",
+            false,
+        ),
+        (
+            [git_reply("302 Go\r\nLocation: /login", b"")],
+            "redirected to /login, which is not a Git endpoint",
+            false,
+        ),
+        ([clone(moved), clone(moved), clone(moved), clone(moved)], "too many redirects", false),
+        (
+            [git_reply("200 OK", b"<html>")],
+            "the server does not speak Git protocol version 2",
+            false,
+        ),
+        ([clone(offer), clone(moved)], "the server answered 301", false),
+        (
+            [
+                clone(offer),
+                git_reply(
+                    "200 OK",
+                    b"0049ERR upload-pack: not our ref 1111111111111111111111111111111111111111",
+                ),
+            ], "the server would not send commit \(SERVED_REV)",
+            false,
+        ),
+        ([clone(offer), git_reply("200 OK", torn)], "", true),
+    ]
+    for (replies, cause, damaged) in cases {
+        let (got, _) = fetch_served(replies)
+        let Error(why) = got else {
+            fail("accepted: \(cause)")
+        }
+        let shown = "git:https://git.example.test/r#\(SERVED_REV)"
+        if damaged {
+            assert(string.starts_with(why, "example.test/lib@1: \(shown) sent a bad pack: "))
+        } else {
+            if why != "example.test/lib@1: fetching \(shown) failed: \(cause)" {
+                fail(why)
+            }
+        }
     }
 }

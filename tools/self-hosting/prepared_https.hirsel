@@ -1,7 +1,36 @@
+/// The clock and randomness an outgoing TLS connection needs.
+pub type Network {
+    clock: Clock,
+    random: Random
+}
+
+/// The same launcher for a command that may fetch the sources its manifests pin.
+pub fn networked(launcher: Launcher, clock: Clock, random: Random) -> Launcher {
+    let mut next = clone(launcher)
+    next.network = Some(Network(clock: clone(clock), random: clone(random)))
+    next
+}
+
+pub fn network(launcher: Launcher) -> Option[Network] {
+    clone(launcher.network)
+}
+
+pub fn within(launcher: Launcher, root: String, member: String, target: String) -> Launcher {
+    naming(launcher, site_paths.within(launcher.sites, root, member, target))
+}
+
+pub fn plain(launcher: Launcher) -> Launcher {
+    naming(launcher, site_paths.plain(launcher.sites))
+}
+
+// With a clock, each read or write has IDLE_NS to finish instead of the shared deadline.
 type Channel {
     fd: u64,
-    deadline: u64
+    deadline: u64,
+    idle: Option[Clock]
 }
+
+const IDLE_NS: u64 = 60000000000
 
 type Traffic {
     key: Bytes,
@@ -59,17 +88,37 @@ fn nonce(mut state: Traffic) -> Bytes {
     take result
 }
 
+fn wire(
+    ch: Channel,
+    mut out: Bytes,
+    op: u64,
+    data: Bytes,
+    failure: String,
+) -> Result[(), String] waits {
+    let deadline = match ch.idle {
+        Some(clock) => host.mono_ns(clock) + IDLE_NS,
+        None => ch.deadline,
+    }
+    if registry_io(mut out, op, ch.fd, data, deadline) == 1 {
+        return Ok(())
+    }
+    if let Some(clock) = ch.idle {
+        if host.mono_ns(clock) >= deadline {
+            return Error("the server sent nothing for 60 s")
+        }
+    }
+    Error(clone(failure))
+}
+
 fn send_wire(ch: Channel, data: Bytes) -> Result[(), String] waits {
     let mut empty: Bytes = []
-    if registry_io(mut empty, 1, ch.fd, data, ch.deadline) != 1 {
-        return Error("TLS write failed")
-    }
-    Ok(())
+    wire(ch, mut empty, 1, data, "TLS write failed")
 }
 
 fn read_wire(ch: Channel, n: u64) -> Result[Bytes, String] waits {
     let mut result: Bytes = list.with_capacity(n)
-    if registry_io(mut result, 2, ch.fd, b"", ch.deadline) != 1 || list.len(result) != n {
+    wire(ch, mut result, 2, b"", "incomplete TLS record")?
+    if list.len(result) != n {
         return Error("incomplete TLS record")
     }
     Ok(take result)
@@ -336,25 +385,21 @@ fn handshake(
     ))
 }
 
-type Reply {
-    location: Option[String],
-    payload: Bytes
-}
-
+// Reads one response through `part`, which gets the head with every byte read so far, then
+// each piece of the body. It returns false when it wants no more.
 fn response(
     ch: Channel,
     mut rx: Traffic,
     limit: u64,
-    mut method: String,
-) -> Result[Reply, String] waits {
+    bodiless: bool,
+    part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
+) -> Result[(), String] waits {
     let mut buffer: Bytes = []
     let mut head = std.http1.head()
     let mut cursor = std.http1.response_cursor()
     let mut pending = std.tls_record.handshake_buffer()
     let mut decoder = std.http.decoder(Empty, head, limit, std.http1.HEAD_MAX)
     let mut headers = true
-    let mut location: Option[String] = None
-    let mut payload: Bytes = []
     loop {
         let (kind, data) = read_record(ch, mut rx, false)?
         if kind == 22 {
@@ -379,14 +424,13 @@ fn response(
                 Complete => {},
                 _ => return Error("invalid HTTP response"),
             }
-            let frame = std.http.response_framing(buffer, view head, method == "HEAD", limit)
+            if !part(head, true, buffer)? {
+                return Ok(())
+            }
+            let frame = std.http.response_framing(buffer, view head, bodiless, limit)
                 ?=> |_| "invalid HTTP framing or response too large"
             if frame == CloseDelimited {
                 return Error("missing HTTP length or chunked encoding")
-            }
-            location = response_location(buffer, head, method)?
-            if head.status == 303 {
-                method = "GET"
             }
             decoder = std.http.decoder(frame, head, limit, std.http1.HEAD_MAX)
             headers = false
@@ -396,14 +440,16 @@ fn response(
             let progress = std.http.decode(mut decoder, list.slice(buffer, at, list.len(buffer)))
             match progress {
                 Data(span) => {
-                    list.append(mut payload, list.slice(buffer, at + span.start, at + span.end))
+                    if !part(head, false, list.slice(buffer, at + span.start, at + span.end))? {
+                        return Ok(())
+                    }
                     at += decoder.used
                 },
                 Done => {
                     if at + decoder.used != list.len(buffer) {
                         return Error("excess HTTP data")
                     }
-                    return Ok(Reply(location: take location, payload: take payload))
+                    return Ok(())
                 },
                 More => break,
                 Failed(e) => {
@@ -418,17 +464,19 @@ fn response(
     }
 }
 
+// One request on its own connection. `fields` are its header lines after Host.
 fn http_exchange(
     ch: Channel,
     clock: Clock,
     random: Random,
     roots: std.x509_key.AnchorSet,
     dest: Destination,
-    mut method: String,
-    bearer: Bytes,
+    method: String,
+    fields: Bytes,
     body: Bytes,
     limit: u64,
-) -> Result[Reply, String] waits {
+    part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
+) -> Result[(), String] waits {
     let (
         take send,
         take recv,
@@ -436,13 +484,9 @@ fn http_exchange(
         ?=> |why| "TLS verification failed for \(dest.authority): \(why)"
     let mut tx = take send
     let mut rx = take recv
-    let head = "\(method) \(dest.target) HTTP/1.1\r\nHost: \(dest.authority)\r\nUser-Agent: https-client\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: \(list.len(body))\r\n"
+    let head = "\(method) \(dest.target) HTTP/1.1\r\nHost: \(dest.authority)\r\nUser-Agent: https-client\r\nConnection: close\r\n"
     let mut wire = clone(string.as_bytes(head))
-    if !list.is_empty(bearer) {
-        list.append(mut wire, b"Authorization: Bearer ")
-        list.append(mut wire, bearer)
-        list.append(mut wire, b"\r\n")
-    }
+    list.append(mut wire, fields)
     list.append(mut wire, b"\r\n")
     send_record(ch, mut tx, 23, wire)?
     let mut at = 0u64
@@ -451,7 +495,67 @@ fn http_exchange(
         send_record(ch, mut tx, 23, list.slice(body, at, end))?
         at = end
     }
-    response(ch, mut rx, limit, mut method)
+    response(ch, mut rx, limit, method == "HEAD", part)
+}
+
+fn trust_roots(deadline: u64) -> Result[std.x509_key.AnchorSet, String] waits {
+    let mut bundle: Bytes = list.with_capacity(4194304)
+    if registry_io(mut bundle, 4, 0, b"", deadline) != 1 {
+        return Error("cannot read trust roots")
+    }
+    let (take parsed, _) = std.x509_key.anchors_from_pem_parsable(bundle)
+    Ok(take parsed)
+}
+
+fn dial(dest: Destination, deadline: u64) -> Result[u64, String] waits {
+    let mut empty: Bytes = []
+    let fd = registry_io(mut empty, 0, dest.port, string.as_bytes(dest.host_name), deadline)
+    if fd == 0 {
+        return Error("cannot fetch from \(dest.authority)")
+    }
+    Ok(fd)
+}
+
+/// One anonymous request of Git's smart HTTPS protocol, never redirected: a discovery GET, or
+/// a fetch POST with `body`. `part` reads the answer and sets its limits.
+pub fn git_exchange(
+    network: Network,
+    url: String,
+    body: Option[Bytes],
+    part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
+) -> Result[(), String] waits {
+    let dest = destination(url, Pinned)?
+    let deadline = host.mono_ns(network.clock) + IDLE_NS
+    let trust = trust_roots(deadline)?
+    let fd = dial(dest, deadline)?
+    let mut fields = b"Accept-Encoding: identity\r\nGit-Protocol: version=2\r\n"
+    let mut method = "GET"
+    let mut sent: Bytes = []
+    if let Some(data) = body {
+        method = "POST"
+        sent = clone(data)
+        list.append(
+            mut fields,
+            string.as_bytes(
+                "Content-Type: application/x-git-upload-pack-request\r\nAccept: application/x-git-upload-pack-result\r\nContent-Length: \(list.len(data))\r\n",
+            ),
+        )
+    }
+    let done = http_exchange(
+        Channel(fd, deadline, idle: Some(clone(network.clock))),
+        network.clock,
+        network.random,
+        trust,
+        dest,
+        method,
+        fields,
+        sent,
+        0xffffffffffff,
+        part,
+    )
+    let mut empty: Bytes = []
+    let _ = registry_io(mut empty, 3, fd, b"", deadline)
+    done
 }
 
 pub fn registry_request(
@@ -507,22 +611,20 @@ pub fn https_exchange(
             return Error("invalid bearer token")
         }
     }
-    let local = option.is_some(roots)
-    let mut dest = destination(url, local)?
+    let reach: Reach = if option.is_some(roots) {
+        Loopback
+    } else {
+        Releases
+    }
+    let mut dest = destination(url, reach)?
     let trust = if let Some(pem) = roots {
         std.x509_key.anchors_from_pem(pem) ?=> |_| "TLS verification failed: invalid roots"
     } else {
-        let mut bundle: Bytes = list.with_capacity(4194304)
-        if registry_io(mut bundle, 4, 0, b"", deadline) != 1 {
-            return Error("cannot read trust roots")
-        }
-        let (take parsed, _) = std.x509_key.anchors_from_pem_parsable(bundle)
-        take parsed
+        trust_roots(deadline)?
     }
     let mut method = clone(verb)
     let mut current = clone(url)
     let mut seen: List[String] = []
-    let mut remaining = limit
     let mut authorized = true
     loop {
         for previous in seen {
@@ -534,35 +636,49 @@ pub fn https_exchange(
             return Error("too many redirects")
         }
         list.push(mut seen, clone(current))
-        let mut empty: Bytes = []
-        let fd = registry_io(mut empty, 0, dest.port, string.as_bytes(dest.host_name), deadline)
-        if fd == 0 {
-            return Error("cannot fetch from \(dest.authority)")
+        let fd = dial(dest, deadline)?
+        let mut fields = clone(string.as_bytes(
+            "Content-Type: application/octet-stream\r\nContent-Length: \(list.len(body))\r\n",
+        ))
+        if authorized && !list.is_empty(bearer) {
+            list.append(mut fields, b"Authorization: Bearer ")
+            list.append(mut fields, bearer)
+            list.append(mut fields, b"\r\n")
         }
-        let token = if authorized {
-            clone(bearer)
-        } else {
-            b""
-        }
-        let result = http_exchange(
-            Channel(fd, deadline),
+        let mut location: Option[String] = None
+        let mut payload: Bytes = []
+        let mut status = 0u16
+        let done = http_exchange(
+            Channel(fd, deadline, idle: None),
             clock,
             random,
             trust,
             dest,
-            mut method,
-            token,
+            method,
+            fields,
             body,
-            remaining,
+            limit,
+            scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] {
+                if opening {
+                    status = head.status
+                    location = response_location(data, head, method)?
+                    return Ok(option.is_none(location))
+                }
+                list.append(mut payload, data)
+                Ok(true)
+            },
         )
+        let mut empty: Bytes = []
         let _ = registry_io(mut empty, 3, fd, b"", deadline)
-        let Reply(take location, take payload) = result?
+        done?
         let Some(next) = location else {
             return Ok(take payload)
         }
-        remaining -= list.len(payload)
+        if status == 303 {
+            method = "GET"
+        }
         current = redirect_url(current, next)?
-        let target = destination(current, local)?
+        let target = destination(current, reach)?
         authorized = authorized && reuse && target.authority == dest.authority
         dest = take target
     }

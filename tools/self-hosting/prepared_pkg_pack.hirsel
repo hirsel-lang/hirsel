@@ -570,6 +570,7 @@ fn pack_output_aliases(
 
 pub fn serve_pack(
     d: Dir,
+    network: Option[prepared_run.Network],
     commands: List[table.Command],
     request: parse.Request,
     check_member: scoped fn(Dir, String) -> Result[(), String] waits,
@@ -709,6 +710,7 @@ pub fn serve_pack(
         pool,
     ) = match dep_edit_cli.pack_inputs(
         d,
+        network,
         clone(ws_root_rel),
         clone(package_store_opt),
         compiler_flags_core.offline_flag(commands, request),
@@ -944,10 +946,14 @@ pub type Acquisition {
     active: Map[source.lock.LockSource, bool],
     admitted: bool,
     remaining: u64,
+    network: Option[prepared_run.Network],
+    budget: git.wire.Budget,
 }
 
-pub fn acquisition() -> Acquisition {
+pub fn acquisition(network: Option[prepared_run.Network]) -> Acquisition {
     Acquisition(
+        network: clone(network),
+        budget: git.wire.budget(""),
         snapshots: map.new(),
         records: map.new(),
         contents: map.new(),
@@ -1024,10 +1030,28 @@ fn closure(
     Ok(Some(verify_package_archive(take raw, ARCHIVE_LIMIT, PACKAGE_LIMIT)?))
 }
 
+/// Fetches a binding's commit and checks that it packs to the pinned root.
+pub fn git_pinned(
+    d: Dir,
+    mut state: Acquisition,
+    loc: source.lock.LockSource,
+    id: Option[String],
+    pin: Inline[u8, 32],
+    store: Option[Dir],
+) -> Result[(), String] waits {
+    let found = git_bundle(d, mut state, loc, id, store, false)?.head
+    if found == pin {
+        return Ok(())
+    }
+    Error(pkg_git.mismatch(id, loc, found, pin))
+}
+
+/// `id` names the package that binds the commit, when one does.
 pub fn git_bundle(
     d: Dir,
     mut state: Acquisition,
     loc: source.lock.LockSource,
+    id: Option[String],
     store: Option[Dir],
     offline: bool,
 ) -> Result[DecodedPackageArchive, String] waits {
@@ -1051,11 +1075,16 @@ pub fn git_bundle(
     if offline {
         return Error("\(spelling) is absent from the offline package store")
     }
-    if !string.starts_with(url, "file:///") {
-        return Error("\(spelling): Git transport is unavailable")
-    }
     if map.contains(state.active, loc) {
         return Error("\(spelling): cyclic Git dependency")
+    }
+    if map.is_empty(state.active) {
+        state.budget = git.wire.budget(
+            match id {
+                Some(name) => "\(name): \(spelling)",
+                None => clone(spelling),
+            },
+        )
     }
     map.insert(mut state.active, clone(loc), true)
     let selected = option.unwrap_or(clone(dir), "")
@@ -1063,15 +1092,47 @@ pub fn git_bundle(
     let mut snap = if let Some(existing) = map.get(state.snapshots, key) {
         clone(existing)
     } else {
-        if list.len(state.fetched) >= 256 {
-            return Error("over the limit of 256 Git fetches")
+        git.wire.begin_fetch(mut state.budget)?
+        let opened = if string.starts_with(url, "file:///") {
+            pkg_git.snapshot(
+                loc,
+                scoped fn(path: String) -> Result[(Dir, u64, u64), String] waits {
+                    Ok(
+                        driver_call.open_readonly_dir(path)
+                            ?=> |_| "cannot open Git directory \(path)",
+                    )
+                },
+            )?
+        } else {
+            let Some(network) = state.network else {
+                return Error("\(spelling): this command cannot fetch it; run hirsel fetch first")
+            }
+            pkg_git.fetch(
+                loc,
+                id,
+                mut state.budget,
+                scoped fn(
+                    ask: pkg_git.Ask,
+                    mut answer: pkg_git.Answer,
+                ) -> Result[(), String] waits {
+                    prepared_run.git_exchange(
+                        network,
+                        ask.url,
+                        ask.body,
+                        scoped fn(
+                            head: std.http1.Head,
+                            opening: bool,
+                            data: Bytes,
+                        ) -> Result[bool, String] {
+                            if opening {
+                                return pkg_git.answered(mut answer, data, head)
+                            }
+                            Ok(!pkg_git.received(mut answer, data)?)
+                        },
+                    )
+                },
+            )?
         }
-        let opened = pkg_git.snapshot(
-            loc,
-            scoped fn(path: String) -> Result[(Dir, u64, u64), String] waits {
-                Ok(driver_call.open_readonly_dir(path) ?=> |_| "cannot open Git directory \(path)")
-            },
-        )?
         map.insert(mut state.snapshots, take key, clone(opened))
         list.push(mut state.fetched, clone(spelling))
         take opened
@@ -1094,10 +1155,8 @@ pub fn git_bundle(
             }
             match view dep.locator {
                 Git(..) => {
-                    let child = git_bundle(d, mut state, dep.locator, store, offline)?
-                    if child.head != pin {
-                        return Error("\(dep.alias): Git fetch mismatch")
-                    }
+                    let child = Some("\(dep.package_name)@\(dep.major)")
+                    git_pinned(d, mut state, dep.locator, child, pin, store)?
                 },
                 Archive(path) => {
                     let Some(full) = resolve_rel_from(member.dir_rel, path) else {

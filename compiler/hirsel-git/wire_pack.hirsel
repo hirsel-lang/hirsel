@@ -1,0 +1,341 @@
+const OBJECT_LIMIT: u64 = 536870912
+
+const LARGE: String = "over the limit of 512 MiB object"
+
+type Base: key + shareable + send = Whole(u8) | Offset(u64) | ById(Bytes)
+
+type Entry: shareable + send {
+    offset: u64,
+    base: Base,
+    data: u64,
+    size: u64,
+    result: u64,
+    depth: u64
+}
+
+pub opaque type Pack: shareable + send {
+    format: object.Format,
+    wire: Bytes,
+    entries: List[Entry],
+    kinds: Bytes,
+    ids: Map[Bytes, u64]
+}
+
+fn header(wire: Bytes) -> Result[u64, String] {
+    if list.len(wire) >= 4 && list.slice(wire, 0, 4) != b"PACK" {
+        return Error("bad header")
+    }
+    if list.len(wire) < 12 {
+        return Error("truncated at \(list.len(wire))")
+    }
+    let version: u32 = list.word_be(wire, 4)
+    if version != 2 && version != 3 {
+        return Error("bad header")
+    }
+    let count: u32 = list.word_be(wire, 8)
+    if count > 4194304 {
+        return Error("over the limit of 4194304 objects")
+    }
+    Ok(int.widen(count))
+}
+
+fn checksum(format: object.Format, wire: Bytes, at: u64) -> Result[(), String] {
+    let end = at + object.width(format)
+    if end > list.len(wire) {
+        return Error("truncated at \(list.len(wire))")
+    }
+    let input = list.slice(wire, 0, at)
+    let mut sum: Bytes = list.new()
+    match format {
+        Sha1 => for b in std.sha1.hash(input) {
+            list.push(mut sum, b)
+        },
+        Sha256 => for b in std.sha256.hash(input) {
+            list.push(mut sum, b)
+        },
+    }
+    if sum != list.slice(wire, at, end) {
+        return Error("checksum mismatch")
+    }
+    if end < list.len(wire) {
+        return Error("trailing bytes at \(end)")
+    }
+    Ok(())
+}
+
+fn base_offset(distance: u64, offset: u64, entries: List[Entry]) -> Result[u64, String] {
+    if distance > offset {
+        return Error("delta base at -\(distance - offset) is not an earlier entry")
+    }
+    let target = offset - distance
+    let mut low: u64 = 0
+    let mut high = list.len(entries)
+    while low < high {
+        let mid = (low + high) / 2
+        if entries[mid].offset == target {
+            return Ok(mid)
+        }
+        if entries[mid].offset < target {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    Error("delta base at \(target) is not an earlier entry")
+}
+
+fn add_size(mut total: u64, result: u64) -> Result[(), String] {
+    if result > OBJECT_LIMIT {
+        return Error(LARGE)
+    }
+    total += result
+    if total > 4294967296 {
+        return Error("over the limit of 4 GiB inflated")
+    }
+    Ok(())
+}
+
+type Scan: key = Header | Object | Size | Distance | Identity | Body | Trailer | Verified
+
+type Stream {
+    pack: Pack,
+    phase: Scan,
+    count: u64,
+    total: u64,
+    at: u64,
+    offset: u64,
+    kind: u8,
+    size: u64,
+    shift: u64,
+    distance: u64,
+    written: u64,
+    measured: bool,
+    prefix: Bytes,
+    decoder: std.flate.Decoder,
+    out: Bytes,
+}
+
+fn stream(format: object.Format) -> Stream {
+    Stream(
+        pack: Pack(
+            format,
+            wire: list.new(),
+            entries: list.new(),
+            kinds: list.new(),
+            ids: map.new(),
+        ),
+        phase: Header,
+        count: 0,
+        total: 0,
+        at: 0,
+        offset: 0,
+        kind: 0,
+        size: 0,
+        shift: 0,
+        distance: 0,
+        written: 0,
+        measured: false,
+        prefix: list.new(),
+        decoder: std.flate.decoder(Zlib),
+        out: list.with_capacity(65536),
+    )
+}
+
+fn start_body(mut s: Stream, take base: Base, depth: u64) -> Result[(), String] {
+    if depth > 4095 {
+        return Error("over the limit of 4095 delta links")
+    }
+    if s.size > OBJECT_LIMIT {
+        return Error(LARGE)
+    }
+    s.measured = s.kind <= 4
+    if s.measured {
+        add_size(mut s.total, s.size)?
+    }
+    list.push(
+        mut s.pack.entries,
+        Entry(offset: s.offset, base: take base, data: s.at, size: s.size, result: s.size, depth),
+    )
+    s.written = 0
+    list.clear(mut s.prefix)
+    s.phase = Body
+    Ok(())
+}
+
+fn after_size(mut s: Stream) -> Result[(), String] {
+    match s.kind {
+        1 | 2 | 3 | 4 => {
+            let kind = s.kind
+            start_body(mut s, Whole(kind), 0)?
+        },
+        6 => {
+            s.phase = Distance;
+            s.distance = 0
+        },
+        7 => {
+            s.phase = Identity
+        },
+        _ => return Error("object at \(s.offset) has an unknown type"),
+    }
+    Ok(())
+}
+
+fn inflate_chunk(mut s: Stream) -> Result[bool, String] {
+    list.clear(mut s.out)
+    let Ok(
+        step,
+    ) = std.flate.decode_step(
+        mut s.decoder,
+        mut s.out,
+        s.pack.wire,
+        s.at,
+        list.len(s.pack.wire),
+    ) else {
+        return Error("object at \(s.offset) does not inflate")
+    }
+    s.at += step.consumed
+    if !s.measured {
+        let keep = order.min(20 - list.len(s.prefix), list.len(s.out))
+        list.append(mut s.prefix, list.slice(s.out, 0, keep))
+        let mut pos: u64 = 0
+        if let Ok((_, n)) = delta.sizes(s.prefix, mut pos) {
+            add_size(mut s.total, n)?
+            let last = list.len(s.pack.entries) - 1
+            s.pack.entries[last].result = n
+            s.measured = true
+        }
+    }
+    s.written += step.produced
+    if s.written > OBJECT_LIMIT {
+        return Error(LARGE)
+    }
+    match step.stop {
+        NeedInput => return Ok(false),
+        NeedOutput => {},
+        Done => {
+            if s.written != s.size {
+                return Error("object at \(s.offset) inflates to \(s.written) bytes, not \(s.size)")
+            }
+            if !s.measured {
+                return Error("delta at \(s.offset) does not apply to its base")
+            }
+            std.flate.next_member(mut s.decoder)
+            s.phase = Object
+        },
+    }
+    Ok(true)
+}
+
+fn feed(mut s: Stream, chunk: Bytes) -> Result[(), String] {
+    list.append(mut s.pack.wire, chunk)
+    let end = list.len(s.pack.wire)
+    let len = object.width(s.pack.format)
+    loop {
+        match s.phase {
+            Header => {
+                if end < 12 {
+                    break
+                }
+                s.count = header(s.pack.wire)?
+                s.at = 12
+                s.phase = Object
+            },
+            Object => {
+                if list.len(s.pack.entries) == s.count {
+                    s.phase = Trailer;
+                    continue
+                }
+                if s.at == end {
+                    break
+                }
+                s.offset = s.at
+                let b = s.pack.wire[s.at]
+                s.at += 1
+                s.kind = (b >> 4) & 7
+                s.size = int.widen(b & 15)
+                s.shift = 4
+                if b >= 128 {
+                    s.phase = Size
+                } else {
+                    after_size(mut s)?
+                }
+            },
+            Size => {
+                if s.at == end {
+                    break
+                }
+                let b = s.pack.wire[s.at]
+                s.at += 1
+                if s.shift > 57 {
+                    return Error(LARGE)
+                }
+                let part: u64 = int.widen(b & 127)
+                s.size |= part << s.shift
+                s.shift += 7
+                if b < 128 {
+                    after_size(mut s)?
+                }
+            },
+            Distance => {
+                if s.at == end {
+                    break
+                }
+                let b = s.pack.wire[s.at]
+                let carry: u64 = if s.pack.wire[s.at - 1] >= 128 {
+                    1
+                } else {
+                    0
+                }
+                s.at += 1
+                s.distance = if s.distance > 0x01ffffffffffffff - carry {
+                    0xffffffffffffffff
+                } else {
+                    ((s.distance + carry) << 7) | int.widen(b & 127)
+                }
+                if b < 128 {
+                    let index = base_offset(s.distance, s.offset, s.pack.entries)?
+                    let depth = s.pack.entries[index].depth + 1
+                    start_body(mut s, Offset(index), depth)?
+                }
+            },
+            Identity => {
+                if end - s.at < len {
+                    break
+                }
+                let id = clone(list.slice(s.pack.wire, s.at, s.at + len))
+                s.at += len
+                start_body(mut s, ById(take id), 0)?
+            },
+            Body => if !inflate_chunk(mut s)? {
+                break
+            },
+            Trailer => {
+                if end - s.at < len {
+                    break
+                }
+                checksum(s.pack.format, s.pack.wire, s.at)?
+                s.phase = Verified
+            },
+            Verified => {
+                if end != s.at + len {
+                    return Error("trailing bytes at \(s.at + len)")
+                }
+                break
+            },
+        }
+    }
+    Ok(())
+}
+
+fn close_pack(take s: Stream) -> Result[Pack, String] {
+    if s.phase == Header {
+        let _ = header(s.pack.wire)?
+    }
+    if s.phase != Verified {
+        return Error("truncated at \(list.len(s.pack.wire))")
+    }
+    let Stream(pack: take pack, ..) = take s
+    let mut out = take pack
+    identify(mut out)?
+    Ok(take out)
+}

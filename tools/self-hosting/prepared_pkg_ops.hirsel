@@ -577,13 +577,12 @@ fn resolve_inputs(
             }
             for dep in edges {
                 if let Git(..) = view dep.locator {
-                    let arc = pkg_archive.git_bundle(d, mut acquired, dep.locator, store, false)
-                        ?=> |why| dep_edit_core.unresolved(why)
-                    if dep.root != Some(arc.head) {
-                        return Error(dep_edit_core.unresolved(
-                            "\(dep.alias): Git fetch mismatch for \(source.lock.source_display(dep.locator)), found \(pkg_archive.format_root_hex(arc.head))",
-                        ))
+                    let id = Some("\(dep.package_name)@\(dep.major)")
+                    let Some(pin) = dep.root else {
+                        return Error(dep_edit_core.unresolved("\(dep.alias): missing root"))
                     }
+                    pkg_archive.git_pinned(d, mut acquired, dep.locator, id, pin, store)
+                        ?=> |why| dep_edit_core.unresolved(why)
                 }
             }
         }
@@ -637,6 +636,7 @@ fn resolve_inputs(
 
 fn ops_run_lock_or_fetch(
     d: Dir,
+    network: Option[prepared_run.Network],
     commands: List[table.Command],
     request: parse.Request,
     is_fetch: bool,
@@ -725,7 +725,7 @@ fn ops_run_lock_or_fetch(
     } else {
         None
     }
-    let mut acquired = pkg_archive.acquisition()
+    let mut acquired = pkg_archive.acquisition(network)
     let resolved_main = match resolve_inputs(
         d,
         ws,
@@ -871,6 +871,7 @@ pub fn verify_input_locks(
 /// published packages they reach.
 pub fn pack_inputs(
     d: Dir,
+    network: Option[prepared_run.Network],
     dir_rel: String,
     store_opt: Option[String],
     offline: Option[String],
@@ -888,7 +889,7 @@ pub fn pack_inputs(
             Error(_) => None,
         },
     }
-    let mut acquired = pkg_archive.acquisition()
+    let mut acquired = pkg_archive.acquisition(network)
     let resolved = resolve_inputs(d, ws, store, false, offline, libraries, mut acquired)?
     let (
         lock,
@@ -897,6 +898,51 @@ pub fn pack_inputs(
     ) = pkg_resolve.build_lock(ws, resolved.rows, "hirsel.lock", false, resolved.minimums)
         ?=> |why| dep_edit_core.unresolved(why)
     Ok((dep_join_rel(ws.root_rel, "hirsel.lock"), take lock, clone(resolved.pool)))
+}
+
+/// Fetches and installs the commits `rows` pin that the package store lacks. A row names the
+/// package it binds, when the caller knows it.
+fn acquire_git(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    store_opt: Option[String],
+    rows: List[(Option[String], source.lock.LockSource, Inline[u8, 32])],
+) -> Result[(), String] waits {
+    let store = result.unwrap_or(dep_open_store(store_opt), None)
+    let mut acquired = pkg_archive.acquisition(prepared_run.network(launcher))
+    for (id, loc, pin) in rows {
+        if let Some(dir) = store {
+            let hex = pkg_archive.hex_digest(pin)
+            let entry = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+            if pkg_git.record(dir, loc)? == Some(pin) && result.is_ok(host.stat(dir, entry)) {
+                continue
+            }
+        }
+        pkg_archive.git_pinned(d, mut acquired, loc, id, pin, store)?
+    }
+    pkg_archive.install_acquisition(d, store_opt, acquired)
+}
+
+/// Every commit `rows` pin is recorded in the package store, fetched first unless `offline`.
+pub fn require_git(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    store_opt: Option[String],
+    offline: bool,
+    rows: List[(source.lock.LockSource, Inline[u8, 32])],
+) -> Result[(), String] waits {
+    if !offline {
+        let mut wanted: List[(Option[String], source.lock.LockSource, Inline[u8, 32])] = []
+        for (loc, pin) in rows {
+            list.push(mut wanted, (None, clone(loc), pin))
+        }
+        acquire_git(d, launcher, store_opt, wanted)?
+    }
+    let store = dep_open_store(store_opt)?
+    for (loc, pin) in rows {
+        pkg_git.require_record(store, loc, pin)?
+    }
+    Ok(())
 }
 
 pub fn production_lock(
@@ -916,20 +962,20 @@ pub fn production_lock(
 
 pub fn serve_lock(
     d: Dir,
-    _t: Dir,
+    network: Option[prepared_run.Network],
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
-    ops_run_lock_or_fetch(d, commands, request, false)
+    ops_run_lock_or_fetch(d, network, commands, request, false)
 }
 
 pub fn serve_fetch(
     d: Dir,
-    _t: Dir,
+    network: Option[prepared_run.Network],
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
-    ops_run_lock_or_fetch(d, commands, request, true)
+    ops_run_lock_or_fetch(d, network, commands, request, true)
 }
 
 // =========================================================================
@@ -1095,13 +1141,16 @@ fn reread(
             ))
         },
         Git(
-            url: url,
             ..,
-        ) if string.starts_with(
-            url,
-            "file:///",
         ) => Ok(Some(
-            pkg_archive.git_bundle(d, mut acquired, dep.locator, store, offline)
+            pkg_archive.git_bundle(
+                d,
+                mut acquired,
+                dep.locator,
+                Some("\(dep.package_name)@\(dep.major)"),
+                store,
+                offline,
+            )
                 ?=> |why| dep_edit_core.unresolved(why),
         )),
         locator if source.lock.remote_locator(
@@ -1124,6 +1173,7 @@ fn update_receipt(
 fn update(
     d: Dir,
     t: Dir,
+    network: Option[prepared_run.Network],
     tools: Result[Dir, String],
     commands: List[table.Command],
     request: parse.Request,
@@ -1154,7 +1204,7 @@ fn update(
     let wanted = dep_edit_core.ops_target_requested_version(target)
     let ws = ops_discover_at(d, map.new(), "", true)
         ?=> |why| dep_edit_core.failed("missing_file", why)
-    let mut acquired = pkg_archive.acquisition()
+    let mut acquired = pkg_archive.acquisition(network)
     let store = edit_store(opts.store)?
 
     let mut tables: List[
@@ -1342,12 +1392,13 @@ fn update(
 pub fn serve_update(
     d: Dir,
     t: Dir,
+    network: Option[prepared_run.Network],
     tools: Result[Dir, String],
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
     let opts = edit_options(commands, request)
-    match update(d, t, tools, commands, request, opts) {
+    match update(d, t, network, tools, commands, request, opts) {
         Ok(take out) => take out,
         Error(why) => refused_edit("update", opts.plan, opts.json, why),
     }
