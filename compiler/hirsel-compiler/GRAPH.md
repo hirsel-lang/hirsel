@@ -107,12 +107,12 @@ descriptors and immutable environment snapshots live until process exit.
 Opening a root or constructing a snapshot must succeed before calling user
 code. The wrapper returns the program's `Result[(), Exit]` unchanged.
 
-A `ReadOnlyDirView` grant sends every directory parameter through the launcher's
+A `ReadOnlyDirView` or `DirView` grant sends every directory parameter through the launcher's
 registry. The launch block then holds one slot per directory, and each parameter row
 names its slot by position.
 
 Standalone Direct objects without that grant have no run-local directory registry. They
-refuse `DirView` grants and refuse emission of `host.restrict`, `host.open_regular`,
+refuse emission of `host.restrict`, `host.open_regular`,
 `host.classify_executable`, `host.read_link`, `host.create_executable` and
 `host.create_link`. The checker still verifies the argument, result and waiting
 requirements of each call.

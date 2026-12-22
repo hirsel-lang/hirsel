@@ -32,9 +32,11 @@ from any source: each operation resolves it under the supplied live `Dir` when i
 
 A program receives a [directory view](../../../docs/spec/capabilities.md#cap-4-entry-grants)
 from `ReadOnlyDirView("path")` in its manifest or `--grant ReadOnlyDirView=path`. The view is
-read-only and holds `host.ReadLinkData` and `host.ClassifyExecutable`. No launch grant carries
-a create right. Ordinary and served roots start with no extra rights. Descending
-preserves the effective rights. `host.read_only(d)` removes both create rights.
+read-only and holds `host.ReadLinkData` and `host.ClassifyExecutable`. A manifest
+`DirView(path: "out", read_only: false, rights: [CreateExecutable, CreateLink])` grants a
+writable view with the listed rights. No command-line grant carries a create right.
+Ordinary and served roots start with no extra rights. Descending preserves the
+effective rights. `host.read_only(d)` removes both create rights.
 `dir.restrict(d, rights)` returns a fresh view of the same directory. It gives
 `Denied` for repeated choices or a request that exceeds the parent. Two views of
 one directory keep separate rights, even across a rename.
@@ -58,7 +60,7 @@ missing object. An empty target, a NUL or a length above the platform limit
 never follows the target. No right authorizes starting a program.
 
 These operations require live execution. Recording and replay refuse them.
-Standalone Direct objects without a `ReadOnlyDirView` grant lack a view registry and refuse emission. Darwin
+Standalone Direct objects without a directory view grant lack a view registry and refuse emission. Darwin
 refuses regular capture until it can guarantee the same pinned object.
 
 ## Narrowing

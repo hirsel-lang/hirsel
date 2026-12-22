@@ -143,14 +143,18 @@ launcher's registry, which creates no missing directory. The build refuses the g
 beside `Exec` or `InstalledDir`, in a test, and on a launch transport that cannot carry
 the view.
 
-A typed `DirView` binds one path, its read-only state and its ordered rights to
-one directory parameter by position. The choices are `ReadLinkData`,
+`DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
+view that holds exactly the listed rights. The choices are `ReadLinkData`,
 `ClassifyExecutable`, `CreateExecutable` and `CreateLink`. An unknown or repeated
-choice fails checking. A read-only view rejects either create right. Other
-directory grants have no extra rights. Two views of the same path remain
-separate. No directory right allows starting a process. A launch transport
-that cannot carry the view refuses it before use. Recording and replay
-cannot accept a `DirView`.
+choice fails checking. A read-only view rejects either create right. No
+command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
+to every view.
+
+Each view binds one directory parameter by position. It may share its path with
+another view or with one plain directory grant, and each parameter keeps its own
+access and rights. Two plain grants of one path fail checking. Other directory
+grants have no extra rights. No directory right allows starting a process.
+Recording and replay cannot accept a directory view.
 
 Native launches resolve relative directory grants and Secret source files against the
 program's working directory. When a startup refusal concerns a path the host could

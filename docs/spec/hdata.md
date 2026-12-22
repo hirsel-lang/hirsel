@@ -568,7 +568,7 @@ define the two subsets used by test overrides.
 | `Dir(String)` | Writable directory path. Directory grants are supplied in parameter order. |
 | `ReadOnlyDir(String)` | Read-only directory path. The directory must already exist. |
 | `ReadOnlyDirView(String)` | Read-only directory path with the `ReadLinkData` and `ClassifyExecutable` rights. Program grants only. See [entry grants](capabilities.md#cap-4-entry-grants). |
-| `DirView(path: String, read_only: bool, rights: List[DirRight])` | Path grant with an ordered list of extra rights. See [entry grants](capabilities.md#cap-4-entry-grants). |
+| `DirView(path: String, read_only: bool, rights: List[DirRight])` | Path grant with a list of extra rights. Program grants only. See [entry grants](capabilities.md#cap-4-entry-grants). |
 | `InstalledDir(String)` | Read-only directory beneath the installation root, the directory that holds the running image. `.` or a relative path without `.` or `..` components. See [installed directories](launch.md#installed-directories). |
 | `ScopedDir` | Writable directory. `kind: DirectoryKind` is `ConfigDir`, `CacheDir`, `DataDir` or `StateDir`. `app: String` names the application. |
 | Bare cases | `Compiler`, `Clock`, `Random`, `Tasks`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Telemetry`, `Handover`. |
