@@ -90,27 +90,6 @@ fn pack_open_store_readonly(store_opt: Option[String]) -> Result[Option[Dir], St
     }
 }
 
-fn pack_load_store_by_dir(
-    store_dir: Dir,
-    root: Inline[u8, 32],
-) -> Result[Option[DecodedContent], String] waits {
-    let hex = hex_of(root)
-    let entry_rel = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
-    let mut raw: Bytes = list.new()
-    match std.file.read(store_dir, mut raw, entry_rel) {
-        Ok(()) => {
-            if list.len(raw) > CONTENT_LIMIT {
-                return Error("store entry \(hex) exceeds content limit")
-            }
-            let dec = decode_content(take raw, root)?
-            Ok(Some(take dec))
-        },
-        Error(Io(NotFound)) => Ok(None),
-        Error(Io(e)) => Error("package store \(hex): \(io_err_msg(e))"),
-        Error(NotUtf8) => Error("package store \(hex): read error"),
-    }
-}
-
 fn member_index(ws: LoadedWorkspace, id: String) -> Option[u64] {
     for i in 0u64 .. list.len(ws.members) {
         if ws.members[i].id == id {
@@ -153,16 +132,13 @@ fn pack_collect_published_closure(
     ws: LoadedWorkspace,
     order: List[u64],
     lock_roots: Map[String, Inline[u8, 32]],
-    store_opt: Option[String],
-    libraries_rel: Option[String],
+    pool: Map[String, DecodedContent],
+    store: Option[Dir],
     mut entries: List[(Inline[u8, 32], Bytes)],
     mut entry_meta: List[(String, String, Inline[u8, 32])],
     mut seen_hex: Map[String, bool],
 ) -> Result[(), String] waits {
-    let mut pool_list: List[(Inline[u8, 32], DecodedContent)] = list.new()
-    let mut pool_idx: Map[String, u64] = map.new()
     let mut queue: List[(String, Inline[u8, 32])] = list.new()
-
     for idx in order {
         let m = view ws.members[idx]
         for dep in m.deps {
@@ -170,34 +146,13 @@ fn pack_collect_published_closure(
                 continue
             }
             let dep_id = "\(dep.package_name)@\(dep.major)"
-            let dep_root = match dep.root {
-                Some(r) => r,
-                None => match map.get(lock_roots, dep_id) {
-                    Some(r) => r,
-                    None => return Error(
-                        "\(m.id): published dependency \(dep_id) has no pinned root",
-                    ),
-                },
-            }
-            if let Archive(arg) = view dep.locator {
-                let _ = admit_archive_into_pool(
-                    d,
-                    m.dir_rel,
-                    clone(libraries_rel),
-                    arg,
-                    mut pool_list,
-                    mut pool_idx,
-                )?
+            let Some(dep_root) = dep.root else {
+                return Error("\(m.id): published dependency \(dep_id) has no pinned root")
             }
             list.push(mut queue, (take dep_id, dep_root))
         }
     }
 
-    if list.is_empty(queue) {
-        return Ok(())
-    }
-
-    let store_dir_opt = pack_open_store_readonly(store_opt)?
     let mut head = 0u64
     while head < list.len(queue) {
         let (dep_id, root) = clone(queue[head])
@@ -206,22 +161,17 @@ fn pack_collect_published_closure(
         if option.is_some(map.get(seen_hex, rhex)) {
             continue
         }
-        let content = match option.copied(map.get(pool_idx, rhex)) {
-            Some(pi) => clone(pool_list[pi].1),
-            None => match store_dir_opt {
-                Some(sdir) => match pack_load_store_by_dir(sdir, root)? {
-                    Some(take dec) => take dec,
-                    None => return Error(
-                        "\(dep_id) \(root_display(root)) is missing from local archives and package store",
-                    ),
-                },
-                None => return Error(
-                    "\(dep_id) \(root_display(root)) is missing from local archives; pass --package-store DIR",
-                ),
+        let found = match map.get(pool, rhex) {
+            Some(held) => Some(clone(held)),
+            None => match store {
+                Some(dir) => pkg_archive_core.store_read(dir, root)?,
+                None => None,
             },
         }
-        if content.id != dep_id {
-            return Error("\(dep_id): \(root_display(root)) is \(content.id)")
+        let Some(content) = found else {
+            return Error(
+                "\(dep_id) \(root_display(root)) is not in the package store and its binding names no source",
+            )
         }
         map.insert(mut seen_hex, take rhex, true)
         for b in content.bindings {
@@ -446,8 +396,8 @@ fn staged_library(d: Dir, name: String) -> Result[Bytes, String] waits {
         ws,
         [0u64],
         map.new(),
-        Some("core/vendor"),
-        None,
+        map.new(),
+        pack_open_store_readonly(Some("core/vendor"))?,
         mut entries,
         mut meta,
         mut seen,
@@ -515,8 +465,8 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
         ws,
         [0u64],
         map.new(),
-        Some("vendor"),
-        None,
+        map.new(),
+        pack_open_store_readonly(Some("vendor"))?,
         mut entries,
         mut meta,
         mut seen,
@@ -550,12 +500,79 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
     atomic_write_rel(d, "", "\(name)-1.hpkg", take archive)
 }
 
+fn pack_identity(d: Dir, path: String) -> Result[Option[(u64, u64, i64)], String] waits {
+    match host.stat(d, path) {
+        Ok(meta) => Ok(Some((meta.inode, meta.size, meta.modified_ns))),
+        Error(NotFound) => Ok(None),
+        Error(e) => Error("\(path): \(io_err_msg(e))"),
+    }
+}
+
+// Whether `output` names or is a manifest, a captured file, a lock or a package entry.
+fn pack_output_aliases(
+    d: Dir,
+    ws: LoadedWorkspace,
+    lock: String,
+    store: Option[String],
+    pool: Map[String, DecodedContent],
+    output: String,
+) -> Result[bool, String] waits {
+    let mut inputs: List[String] = [clone(lock), join_rel(ws.root_rel, "hirsel.hdata")]
+    for m in ws.members {
+        let mut files: List[String] = ["hirsel.hdata"]
+        for (path, _) in m.sources {
+            list.push(mut files, clone(path))
+        }
+        for path in m.assets {
+            list.push(mut files, clone(path))
+        }
+        for (_, code) in m.foreign {
+            match view code {
+                check.NativeCode(native) => {
+                    for archive in native.archives {
+                        list.push(mut files, clone(archive.file))
+                    }
+                },
+                check.ContainedCode(wasm) => list.push(mut files, clone(wasm.file)),
+            }
+        }
+        for dep in m.deps {
+            if let Archive(path) = view dep.locator {
+                list.push(mut files, clone(path))
+            }
+        }
+        for file in files {
+            if let Some(path) = resolve_rel_from(m.dir_rel, file) {
+                list.push(mut inputs, take path)
+            }
+        }
+    }
+    let found = pack_identity(d, output)?
+    for path in inputs {
+        if path == output || (option.is_some(found) && pack_identity(d, path)? == found) {
+            return Ok(true)
+        }
+    }
+    let Some(held) = pack_open_store_readonly(store)? else {
+        return Ok(false)
+    }
+    if option.is_none(found) {
+        return Ok(false)
+    }
+    for (hex, _) in pool {
+        let entry = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
+        if pack_identity(held, entry)? == found {
+            return Ok(true)
+        }
+    }
+    Ok(false)
+}
+
 pub fn serve_pack(
     d: Dir,
     commands: List[table.Command],
     request: parse.Request,
-    compute_lock: scoped fn(Dir, String, Option[String]) -> Result[(String, Bytes), String] waits,
-    check_member: scoped fn(Dir, String, Option[String]) -> Result[(), String] waits,
+    check_member: scoped fn(Dir, String) -> Result[(), String] waits,
 ) -> render.Output waits {
     let cmd = view commands[request.command]
     let mut output_opt: Option[String] = None
@@ -615,7 +632,7 @@ pub fn serve_pack(
         || signer_key_opt != None
         || signer_agent_key_opt != None {
         return pack_error(
-            Class(Negative()),
+            Class(Invalid()),
             "grant_missing",
             "App archive (.happ) packing/signing requires ungranted host signing key / SSH agent authority",
             json,
@@ -624,22 +641,10 @@ pub fn serve_pack(
 
     let Some((out_parent, out_leaf)) = split_rel_file(clone(output_given)) else {
         return pack_error(
-            Class(Negative()),
+            Class(Invalid()),
             "invalid_input", "\(output_given): path must be relative to the current working directory (Dir=.)",
             json,
         )
-    }
-
-    let libraries_rel = match libraries_opt {
-        Some(lpath) => match norm_dir_rel(clone(lpath)) {
-            Some(take r) => Some(take r),
-            None => return pack_error(
-                Class(Negative()),
-                "invalid_input", "--libraries \(lpath): path must be relative to the current working directory (Dir=.)",
-                json,
-            ),
-        },
-        None => None,
     }
 
     let (ws, ws_root_rel) = match pub_load_workspace_and_selection(d, clone(given)) {
@@ -647,18 +652,18 @@ pub fn serve_pack(
         Error(take msg) => {
             if msg == "NO_MANIFEST" {
                 return pack_error(
-                    Class(Negative()),
+                    Class(Invalid()),
                     "missing_file", "\(given) has no workspace manifest",
                     json,
                 )
             }
-            return pack_error(Class(Negative()), "data_invalid", take msg, json)
+            return pack_error(Class(Invalid()), "data_invalid", take msg, json)
         },
     }
 
     let Some(sel_idx) = ws.selected_idx else {
         return pack_error(
-            Class(Negative()),
+            Class(Invalid()),
             "invalid_input", "\(given) selects no package member to pack",
             json,
         )
@@ -666,7 +671,7 @@ pub fn serve_pack(
     let sel_pkg = view ws.members[sel_idx]
     if sel_pkg.has_driver && closed_example_opt == None {
         return pack_error(
-            Class(Negative()),
+            Class(Invalid()),
             "input_required", "pack: \(sel_pkg.id) is a driver; pass --closed-example DIR, its author's closed example client",
             json,
         )
@@ -674,14 +679,26 @@ pub fn serve_pack(
 
     let order = match pub_topological_order(ws, false) {
         Ok(take ord) => take ord,
-        Error(take msg) => return pack_error(Class(Negative()), "data_invalid", take msg, json),
+        Error(take msg) => return pack_error(Class(Invalid()), "data_invalid", take msg, json),
     }
 
+    let mut named: List[u64] = [sel_idx]
+    list.append(mut named, order)
+    for idx in named {
+        let m = view ws.members[idx]
+        if !pub_is_scoped_name(m.name) {
+            return pack_error(
+                Class(Invalid()),
+                "package_check_failed", "\(join_rel(m.dir_rel, "hirsel.hdata")): \(m.name) is a local name. Offline packing requires a scoped name such as example.com/pkg. Registry enrollment is only required to publish.",
+                json,
+            )
+        }
+    }
     for idx in order {
         let m = view ws.members[idx]
         let mpath = join_rel(m.dir_rel, "hirsel.hdata")
         if let Error(take why) = source.hdata.check_minimum_hirsel(m.min_hirsel, false) {
-            return pack_error(Class(Negative()), "package_check_failed", "\(mpath): \(why)", json)
+            return pack_error(Class(Invalid()), "package_check_failed", "\(mpath): \(why)", json)
         }
     }
 
@@ -689,9 +706,34 @@ pub fn serve_pack(
     let (
         lock_rel,
         expected_lock,
-    ) = match compute_lock(d, clone(ws_root_rel), clone(package_store_opt)) {
-        Ok(take pair) => take pair,
-        Error(take why) => return pack_error(Class(Negative()), "edit_failed", take why, json),
+        pool,
+    ) = match dep_edit_cli.pack_inputs(
+        d,
+        clone(ws_root_rel),
+        clone(package_store_opt),
+        compiler_flags_core.offline_flag(commands, request),
+        libraries_opt,
+    ) {
+        Ok(take inputs) => take inputs,
+        Error(why) => return pack_error(why.exit, why.code, why.message, json),
+    }
+    match pack_output_aliases(
+        d,
+        ws,
+        lock_rel,
+        package_store_opt,
+        pool,
+        join_rel(out_parent, out_leaf),
+    ) {
+        Ok(false) => {},
+        Ok(
+            true,
+        ) => return pack_error(
+            Class(Invalid()),
+            "invalid_input", "--output \(output_given) is an input of this command",
+            json,
+        ),
+        Error(take why) => return pack_error(Class(Invalid()), "filesystem", take why, json),
     }
     let old_lock_opt = match read_optional_regular(
         d,
@@ -701,23 +743,17 @@ pub fn serve_pack(
         Ok(take opt) => take opt,
         Error(
             take why,
-        ) => return pack_error(Class(Negative()), "filesystem", "\(lock_rel): \(why)", json),
+        ) => return pack_error(Class(Invalid()), "filesystem", "\(lock_rel): \(why)", json),
     }
-    let lock_matches = match view old_lock_opt {
-        Some(old_raw) => list.len(old_raw) == list.len(expected_lock) && old_raw == expected_lock,
-        None => false,
-    }
-    if locked && !lock_matches {
-        let flag = if frozen {
-            "--frozen"
-        } else {
-            "--locked"
-        }
-        let reason = match old_lock_opt {
-            None => "\(lock_rel) is missing under \(flag); nothing was written",
-            Some(_) => "\(lock_rel) is out of date under \(flag); nothing was written",
-        }
-        return pack_error(Class(Negative()), "conflict", reason, json)
+    let lock_matches = match pkg_resolve.reconcile_lock(
+        lock_rel,
+        old_lock_opt,
+        expected_lock,
+        locked,
+        frozen,
+    ) {
+        Ok(changed) => !changed,
+        Error(take why) => return pack_error(Class(Invalid()), "conflict", take why, json),
     }
     if let Ok(take rows) = source.lock.read(clone(expected_lock)) {
         for row in rows {
@@ -738,20 +774,20 @@ pub fn serve_pack(
         ws,
         order,
         lock_roots,
-        clone(package_store_opt),
-        libraries_rel,
+        pool,
+        None,
         mut entries,
         mut entry_meta,
         mut seen_hex,
     ) {
-        return pack_error(Class(Negative()), "package_check_failed", take why, json)
+        return pack_error(Class(Invalid()), "package_check_failed", take why, json)
     }
 
     let mut staged_lock_written = false
     if !lock_matches {
         if let Some((lparent, lleaf)) = split_rel_file(clone(lock_rel)) {
             if let Error(take why) = atomic_write_rel(d, lparent, lleaf, clone(expected_lock)) {
-                return pack_error(Class(Negative()), "filesystem", "\(lock_rel): \(why)", json)
+                return pack_error(Class(Invalid()), "filesystem", "\(lock_rel): \(why)", json)
             }
             staged_lock_written = true
         }
@@ -765,7 +801,7 @@ pub fn serve_pack(
             Error(
                 e,
             ) => return pack_error(
-                Class(Negative()),
+                Class(Invalid()),
                 "filesystem", "\(ws_root_rel): \(io_err_msg(e))",
                 json,
             ),
@@ -795,7 +831,7 @@ pub fn serve_pack(
         Some(_) => d,
         None => ws_dir,
     }
-    if let Error(take diag) = check_member(check_dir, check_target, clone(package_store_opt)) {
+    if let Error(take diag) = check_member(check_dir, check_target) {
         if staged_lock_written {
             match old_lock_opt {
                 Some(take prev) => {
@@ -809,11 +845,11 @@ pub fn serve_pack(
             }
         }
         let mpath = join_rel(sel_pkg.dir_rel, "hirsel.hdata")
-        return pack_error(
-            Class(Negative()),
-            "package_check_failed", "pack: \(mpath) does not check; nothing was written\n\(diag)",
-            json,
-        )
+        let last = "pack: \(mpath) does not check; nothing was written"
+        if json {
+            return pack_error(Class(Invalid()), "package_check_failed", "\(last)\n\(diag)", json)
+        }
+        return render.Output(status: 2u8, out: "", err: "\(diag)\nhirsel: \(last)\n")
     }
 
     let mut head_root: Inline[u8, 32] = [0u8; 32]
@@ -826,7 +862,7 @@ pub fn serve_pack(
             root,
         ) = match pub_encode_v7_content(d, ws, clone(m), staged, lock_roots, false, false) {
             Ok(take pair) => take pair,
-            Error(take why) => return pack_error(Class(Negative()), "internal", take why, json),
+            Error(take why) => return pack_error(Class(Invalid()), "internal", take why, json),
         }
         map.insert(
             mut staged,
@@ -854,14 +890,14 @@ pub fn serve_pack(
 
     let archive_bytes = match encode_library_archive(head_root, entries) {
         Ok(take data) => take data,
-        Error(take why) => return pack_error(Class(Negative()), "internal", take why, json),
+        Error(take why) => return pack_error(Class(Invalid()), "internal", take why, json),
     }
 
     if let Error(take why) = pack_ensure_dir(d, clone(out_parent)) {
-        return pack_error(Class(Negative()), "filesystem", "\(output_given): \(why)", json)
+        return pack_error(Class(Invalid()), "filesystem", "\(output_given): \(why)", json)
     }
     if let Error(take why) = atomic_write_rel(d, out_parent, out_leaf, clone(archive_bytes)) {
-        return pack_error(Class(Negative()), "filesystem", "\(output_given): \(why)", json)
+        return pack_error(Class(Invalid()), "filesystem", "\(output_given): \(why)", json)
     }
 
     if let Some(store_given) = package_store_opt {

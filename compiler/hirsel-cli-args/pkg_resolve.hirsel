@@ -429,7 +429,7 @@ pub fn dep_build_lock_bytes(
     build_lock(ws, old_rows, lock_name, include_tests, map.new())
 }
 
-fn build_lock(
+pub fn build_lock(
     ws: DepWorkspace,
     old_rows: List[source.lock.LockRow],
     lock_name: String,
@@ -648,8 +648,10 @@ fn resolve_pool(
     let mut toolchain_seen: Map[String, bool] = map.new()
     let mut toolchain_ids: List[String] = list.new()
     let mut constraints: List[pkg_archive_core.DecodedBinding] = []
+    let mut graph: List[GraphEdge] = []
+    let mut twice: Option[String] = None
     let mut minimums: Map[String, (u32, u32, u32)] = map.new()
-    for (_, choice) in selected {
+    for (id, choice) in selected {
         let hex = pkg_archive_core.hex_of(choice.root)
         if let Git(..) = view choice.locator {
             pkg_git.require_record(store_dir_opt, choice.locator, choice.root)?
@@ -662,7 +664,8 @@ fn resolve_pool(
                 let Some(d) = disk else {
                     return Error("archive selection needs a directory")
                 }
-                read_archive(d, path, choice.root, mut pool, mut pool_roots)?
+                let raw = dep_read_regular(d, map.new(), path, pkg_archive_core.ARCHIVE_LIMIT)?
+                admit_archive(id, choice.locator, raw, choice.root, mut pool, mut pool_roots)?
             }
         }
         if choice.locator != source.lock.Store {
@@ -680,6 +683,9 @@ fn resolve_pool(
         }
         for dep in deps {
             let dep_id = "\(dep.package_name)@\(dep.major)"
+            if dep.kind == DEP_KIND_TOOLCHAIN || dep.kind == DEP_KIND_PATH {
+                list.push(mut graph, GraphEdge(binder: clone(m.id), id: clone(dep_id), pin: None))
+            }
             if dep.kind == DEP_KIND_TOOLCHAIN {
                 list.push(mut toolchain_queue, take dep_id)
                 continue
@@ -698,13 +704,19 @@ fn resolve_pool(
                 let Some(arc_rel) = dep_edit_core.dep_resolve_rel_from(m.dir_rel, arg) else {
                     return Error("\(m.id): archive \(arg) escapes the workspace")
                 }
+                loc = Archive(dep_edit_core.dep_relative_path(ws.root_rel, arc_rel))
                 if !offline {
                     let Some(d) = disk else {
                         return Error("archive dependency needs a directory")
                     }
-                    read_archive(d, arc_rel, root, mut pool, mut pool_roots)?
+                    let raw = dep_read_regular(
+                        d,
+                        map.new(),
+                        arc_rel,
+                        pkg_archive_core.ARCHIVE_LIMIT,
+                    )?
+                    admit_archive(dep_id, loc, raw, root, mut pool, mut pool_roots)?
                 }
-                loc = Archive(dep_edit_core.dep_relative_path(ws.root_rel, arc_rel))
             }
             if loc != source.lock.Store && option.is_none(map.get(ws.by_id, dep_id)) {
                 let rhex = pkg_archive_core.hex_of(root)
@@ -717,6 +729,7 @@ fn resolve_pool(
                     return Error("\(dep_id) is pinned exactly by \(m.id)")
                 }
             }
+            list.push(mut graph, exact_edge(m.id, dep_id, root))
             list.push(mut queue, (take dep_id, root))
         }
     }
@@ -752,6 +765,7 @@ fn resolve_pool(
                     return Error("\(tid): bad toolchain pin \(b.root)")
                 }
                 ops_add_binder(mut binders, clone(b.root), clone(tid))
+                list.push(mut graph, exact_edge(tid, b.id, broot))
                 list.push(mut queue, (clone(b.id), broot))
             }
         }
@@ -763,7 +777,7 @@ fn resolve_pool(
             }
             if let Some(prior) = map.get(row_by_id, dep_id) {
                 if prior.root != Some(root) {
-                    return Error("\(dep_id) is bound to more than one root")
+                    twice = Some(option.unwrap_or(take twice, dep_id))
                 }
                 continue
             }
@@ -806,7 +820,7 @@ fn resolve_pool(
                         return Error(take offline)
                     }
                     return Error(
-                        "\(dep_id) \(pkg_archive_core.root_display(root)) is missing from local archives and package store; pass --package-store DIR",
+                        "\(dep_id) \(pkg_archive_core.root_display(root)) is not in the package store and its binding names no source",
                     )
                 }
                 let Some(dec) = pkg_archive_core.store_read(sdir, root)? else {
@@ -814,7 +828,7 @@ fn resolve_pool(
                         return Error(take offline)
                     }
                     return Error(
-                        "\(dep_id) \(pkg_archive_core.root_display(root)) is missing from the local package store",
+                        "\(dep_id) \(pkg_archive_core.root_display(root)) is not in the package store and its binding names no source",
                     )
                 }
                 content_id = clone(dec.id)
@@ -832,6 +846,14 @@ fn resolve_pool(
             if let Some(content) = map.get(pool, rhex) {
                 map.insert(mut minimums, clone(dep_id), content.min_hirsel)
                 for binding in content.bindings {
+                    list.push(
+                        mut graph,
+                        GraphEdge(
+                            binder: clone(dep_id),
+                            id: clone(binding.id),
+                            pin: Some(clone(binding)),
+                        ),
+                    )
                     if let Some(pin) = binding.root {
                         list.push(mut constraints, clone(binding))
                         if let Some(choice) = map.get(selected, binding.id) {
@@ -899,6 +921,9 @@ fn resolve_pool(
         }
     }
 
+    if let Some(id) = twice {
+        return Error(diamond(ws, graph, id, pool, vendored, store_dir_opt)?)
+    }
     let mut claims: Map[(String, String), Inline[u8, 32]] = map.new()
     for edge in constraints {
         let Some(row) = map.get(row_by_id, edge.id) else {
@@ -1057,7 +1082,6 @@ fn validate_graph(
     minimums: Map[String, (u32, u32, u32)],
 ) -> Result[(), String] {
     let mut marks: Map[String, u8] = map.new()
-    let mut required: Map[String, (u32, u32, u32)] = map.new()
     for start in ids {
         if map.contains(marks, start) {
             continue
@@ -1083,35 +1107,11 @@ fn validate_graph(
                 }
                 continue
             }
-            let mut minimum = option.unwrap_or(
-                option.copied(map.get(minimums, id)),
-                (0u32, 0u32, 0u32),
-            )
-            if let Some(i) = option.copied(map.get(ws.by_id, id)) {
-                minimum = ws.members[i].minimum
-            }
-            let declared = minimum
-            for child in row.edges {
-                let Some(bound) = option.copied(map.get(required, child)) else {
-                    return Error("unresolved dependency \(child)")
-                }
-                if pkg_archive_core.core_less(minimum, bound) {
-                    minimum = bound
-                }
-            }
-            if row.kind == source.lock.Member
-                && declared != (0u32, 0u32, 0u32)
-                && declared != minimum {
-                return Error(
-                    "\(id) declares min_hirsel \(declared.0).\(declared.1).\(declared.2), but the dependency closure requires Hirsel \(minimum.0).\(minimum.1).\(minimum.2)",
-                )
-            }
-            map.insert(mut required, clone(id), minimum)
             map.insert(mut marks, take id, 2u8)
             let _ = list.pop(mut stack)
         }
     }
-    Ok(())
+    check_minimums(ws, rows, minimums)
 }
 
 pub type Selection {
@@ -1179,35 +1179,6 @@ fn selections(ws: DepWorkspace) -> Result[Map[String, Selection], String] {
     Ok(take result)
 }
 
-fn read_archive(
-    d: Dir,
-    path: String,
-    root: Inline[u8, 32],
-    mut pool: Map[String, pkg_archive_core.DecodedContent],
-    mut roots: List[Inline[u8, 32]],
-) -> Result[(), String] waits {
-    let raw = dep_read_regular(d, map.new(), path, pkg_archive_core.ARCHIVE_LIMIT)?
-    let arc = pkg_archive_core.verify_package_archive(
-        raw,
-        pkg_archive_core.ARCHIVE_LIMIT,
-        pkg_archive_core.PACKAGE_LIMIT,
-    )?
-    if arc.head != root {
-        return Error(
-            "\(path): archive does not match pinned \(pkg_archive_core.root_display(root))",
-        )
-    }
-    for item in arc.entries {
-        let (digest, content) = view item
-        let hex = pkg_archive_core.hex_of(digest)
-        if !map.contains(pool, hex) {
-            map.insert(mut pool, take hex, clone(content))
-            list.push(mut roots, digest)
-        }
-    }
-    Ok(())
-}
-
 fn member_pin(
     id: String,
     rows: List[source.lock.LockRow],
@@ -1254,7 +1225,7 @@ pub fn sync_locks(
         let path = dep_edit_core.dep_join_rel(ws.root_rel, name)
         let prior = dep_read_optional(d, map.new(), path, dep_edit_core.dep_hdata_limits().bytes)?
         let result = resolve(d, ws, store, packages, bundled, test, offline)?
-        if pkg_archive_core.reconcile_lock(path, prior, result.lock, locked, offline)? {
+        if reconcile_lock(path, prior, result.lock, locked, offline)? {
             list.push(mut pending, (take path, take prior, clone(result.lock)))
         }
         if option.is_some(fetch_store) {

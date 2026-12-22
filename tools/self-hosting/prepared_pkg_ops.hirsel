@@ -121,6 +121,7 @@ type ResolvedPublished {
     rows: List[source.lock.LockRow],
     pool: Map[String, pkg_archive.DecodedContent],
     pool_roots: List[Inline[u8, 32]],
+    minimums: Map[String, (u32, u32, u32)],
 }
 
 fn ops_add_binder(mut binders: Map[String, String], root_hex: String, id: String) {
@@ -201,6 +202,9 @@ fn resolve_from_pool(
     let mut toolchain_queue: List[String] = list.new()
     let mut toolchain_seen: Map[String, bool] = map.new()
     let mut toolchain_ids: List[String] = list.new()
+    let mut graph: List[pkg_resolve.GraphEdge] = []
+    let mut twice: Option[String] = None
+    let mut minimums: Map[String, (u32, u32, u32)] = map.new()
 
     for m in ws.members {
         let mut deps = clone(m.deps)
@@ -211,6 +215,12 @@ fn resolve_from_pool(
         }
         for dep in deps {
             let dep_id = "\(dep.package_name)@\(dep.major)"
+            if dep.kind == DEP_KIND_TOOLCHAIN || dep.kind == DEP_KIND_PATH {
+                list.push(
+                    mut graph,
+                    pkg_resolve.GraphEdge(binder: clone(m.id), id: clone(dep_id), pin: None),
+                )
+            }
             if dep.kind == DEP_KIND_TOOLCHAIN {
                 list.push(mut toolchain_queue, take dep_id)
                 continue
@@ -231,6 +241,8 @@ fn resolve_from_pool(
                 let Some(arc_rel) = dep_resolve_rel_from(m.dir_rel, arg) else {
                     return Error("\(m.id): archive \(arg) escapes the workspace")
                 }
+                // Lockfile stores archive path relative to workspace root.
+                loc = Archive(dep_relative_path(ws.root_rel, arc_rel))
                 if option.is_none(offline) {
                     let raw = input_regular(
                         d,
@@ -239,27 +251,8 @@ fn resolve_from_pool(
                         arc_rel,
                         DEP_ARCHIVE_LIMIT,
                     )?
-                    let arc = pkg_archive.verify_package_archive(
-                        take raw,
-                        DEP_ARCHIVE_LIMIT,
-                        DEP_PACKAGE_LIMIT,
-                    )?
-                    if !pkg_archive.digests_equal(arc.head, root) {
-                        return Error(
-                            "\(m.id): archive \(arg) root \(pkg_archive.format_root_hex(arc.head)) does not match pinned \(pkg_archive.format_root_hex(root))",
-                        )
-                    }
-                    for item in arc.entries {
-                        let (eroot, econtent) = view item
-                        let ehex = pkg_archive.hex_digest(eroot)
-                        if option.is_none(map.get(pool, ehex)) {
-                            map.insert(mut pool, take ehex, clone(econtent))
-                            list.push(mut pool_roots, eroot)
-                        }
-                    }
+                    pkg_resolve.admit_archive(dep_id, loc, raw, root, mut pool, mut pool_roots)?
                 }
-                // Lockfile stores archive path relative to workspace root.
-                loc = Archive(dep_relative_path(ws.root_rel, arc_rel))
             }
             if loc != source.lock.Store && option.is_none(map.get(ws.by_id, dep_id)) {
                 let rhex = pkg_archive.hex_digest(root)
@@ -267,6 +260,7 @@ fn resolve_from_pool(
                     map.insert(mut declared, take rhex, take loc)
                 }
             }
+            list.push(mut graph, pkg_resolve.exact_edge(m.id, dep_id, root))
             list.push(mut queue, (take dep_id, root))
         }
     }
@@ -297,6 +291,7 @@ fn resolve_from_pool(
                     return Error("\(tid): bad toolchain pin \(b.root)")
                 }
                 ops_add_binder(mut binders, clone(b.root), clone(tid))
+                list.push(mut graph, pkg_resolve.exact_edge(tid, b.id, broot))
                 list.push(mut queue, (clone(b.id), broot))
             }
         }
@@ -305,7 +300,7 @@ fn resolve_from_pool(
             head += 1
             if let Some(prior) = map.get(row_by_id, dep_id) {
                 if prior.root != Some(root) {
-                    return Error("\(dep_id) is bound to more than one root")
+                    twice = Some(option.unwrap_or(take twice, dep_id))
                 }
                 continue
             }
@@ -377,6 +372,19 @@ fn resolve_from_pool(
             if content_id != dep_id {
                 return Error("\(dep_id): \(pkg_archive.format_root_hex(root)) is \(content_id)")
             }
+            if let Some(content) = map.get(pool, rhex) {
+                map.insert(mut minimums, clone(dep_id), content.min_hirsel)
+                for binding in content.bindings {
+                    list.push(
+                        mut graph,
+                        pkg_resolve.GraphEdge(
+                            binder: clone(dep_id),
+                            id: clone(binding.id),
+                            pin: Some(clone(binding)),
+                        ),
+                    )
+                }
+            }
             let mut edges: List[String] = list.new()
             for item in bound {
                 let (bid, broot) = clone(item)
@@ -417,6 +425,9 @@ fn resolve_from_pool(
         }
     }
 
+    if let Some(id) = twice {
+        return Error(pkg_resolve.diamond(ws, graph, id, pool, vendored, store_dir_opt)?)
+    }
     let no_root: Option[Inline[u8, 32]] = None
     let mut rows: List[source.lock.LockRow] = list.new()
     for tid in toolchain_ids {
@@ -473,7 +484,12 @@ fn resolve_from_pool(
         }
         list.push(mut rows, take out)
     }
-    Ok(ResolvedPublished(rows: take rows, pool: take pool, pool_roots: take pool_roots))
+    Ok(ResolvedPublished(
+        rows: take rows,
+        pool: take pool,
+        pool_roots: take pool_roots,
+        minimums: take minimums,
+    ))
 }
 
 fn commit_inputs(
@@ -487,7 +503,7 @@ fn commit_inputs(
     let mut edits: List[pkg_resolve.Edit] = []
     for (path, data) in locks {
         let prior = dep_read_optional(d, map.new(), path, dep_hdata_limits().bytes)?
-        if pkg_archive_core.reconcile_lock(path, prior, data, locked, frozen)? {
+        if pkg_resolve.reconcile_lock(path, prior, data, locked, frozen)? {
             list.push(mut edits, (clone(path), take prior, clone(data)))
         }
     }
@@ -562,10 +578,10 @@ fn resolve_inputs(
             for dep in edges {
                 if let Git(..) = view dep.locator {
                     let arc = pkg_archive.git_bundle(d, mut acquired, dep.locator, store, false)
-                        ?=> |why| dep_edit_core.failed("pin_unavailable", why)
+                        ?=> |why| dep_edit_core.unresolved(why)
                     if dep.root != Some(arc.head) {
-                        return Error(dep_edit_core.failed(
-                            "pin_unavailable", "\(dep.alias): Git fetch mismatch for \(source.lock.source_display(dep.locator)), found \(pkg_archive.format_root_hex(arc.head))",
+                        return Error(dep_edit_core.unresolved(
+                            "\(dep.alias): Git fetch mismatch for \(source.lock.source_display(dep.locator)), found \(pkg_archive.format_root_hex(arc.head))",
                         ))
                     }
                 }
@@ -585,7 +601,7 @@ fn resolve_inputs(
         installed,
         offline,
     )
-        ?=> |why| dep_edit_core.failed("pin_unavailable", why)
+        ?=> |why| dep_edit_core.unresolved(why)
     let Some(root) = view libraries else {
         return Ok(take resolved)
     }
@@ -615,7 +631,7 @@ fn resolve_inputs(
             supplied,
             offline,
         )
-            ?=> |why| dep_edit_core.failed("pin_unavailable", why),
+            ?=> |why| dep_edit_core.unresolved(why),
     )
 }
 
@@ -662,7 +678,7 @@ fn ops_run_lock_or_fetch(
     }
     let Some(target_rel) = dep_norm_dir_rel(clone(given)) else {
         return render.Output(
-            status: 1u8,
+            status: 2u8,
             out: "",
             err: "hirsel: \(given): path must be relative to the current working directory (Dir=.)\n",
         )
@@ -670,7 +686,7 @@ fn ops_run_lock_or_fetch(
 
     let ws = match ops_discover_at(d, map.new(), target_rel, true) {
         Ok(take w) => take w,
-        Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+        Error(take msg) => return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n"),
     }
 
     let store: Result[Option[Dir], String] = match view store_opt {
@@ -701,7 +717,7 @@ fn ops_run_lock_or_fetch(
     }
     let store_dir_opt = match store {
         Ok(s) => s,
-        Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+        Error(take msg) => return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n"),
     }
 
     let no_fetch = if offline {
@@ -727,9 +743,15 @@ fn ops_run_lock_or_fetch(
         lock_bytes,
         _,
         _,
-    ) = match pkg_resolve.dep_build_lock_bytes(ws, resolved_main.rows, "hirsel.lock", false) {
+    ) = match pkg_resolve.build_lock(
+        ws,
+        resolved_main.rows,
+        "hirsel.lock",
+        false,
+        resolved_main.minimums,
+    ) {
         Ok(take triple) => take triple,
-        Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+        Error(take msg) => return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n"),
     }
 
     let lock_rel = dep_join_rel(ws.root_rel, "hirsel.lock")
@@ -753,14 +775,15 @@ fn ops_run_lock_or_fetch(
             tlock_bytes,
             _,
             _,
-        ) = match pkg_resolve.dep_build_lock_bytes(
+        ) = match pkg_resolve.build_lock(
             ws,
             resolved_test.rows,
             "hirsel.test.lock",
             true,
+            resolved_test.minimums,
         ) {
             Ok(take triple) => take triple,
-            Error(take msg) => return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n"),
+            Error(take msg) => return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n"),
         }
         let tlock_rel = dep_join_rel(ws.root_rel, "hirsel.test.lock")
         list.push(mut locks, (take tlock_rel, take tlock_bytes))
@@ -768,7 +791,7 @@ fn ops_run_lock_or_fetch(
     }
 
     if let Error(take msg) = commit_inputs(d, store_opt, acquired, locks, locked, frozen) {
-        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+        return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n")
     }
     if is_fetch {
         if let Some(store_given) = store_opt {
@@ -776,11 +799,11 @@ fn ops_run_lock_or_fetch(
                 if let Error(
                     take msg,
                 ) = ops_install_pool_to_rel_store(d, clone(store_rel), resolved_main) {
-                    return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+                    return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n")
                 }
                 if let Some(take rt) = take resolved_test_opt {
                     if let Error(take msg) = ops_install_pool_to_rel_store(d, store_rel, rt) {
-                        return render.Output(status: 1u8, out: "", err: "hirsel: \(msg)\n")
+                        return render.Output(status: 2u8, out: "", err: "hirsel: \(msg)\n")
                     }
                 }
             }
@@ -822,9 +845,7 @@ pub fn verify_input_locks(
             "hirsel.lock"
         }
         let path = dep_join_rel(ws.root_rel, name)
-        let Some(take actual) = input_optional(d, mut reference, map.new(), path, 16777216)? else {
-            return Error("\(path) is missing under --locked/--frozen")
-        }
+        let actual = input_optional(d, mut reference, map.new(), path, 16777216)?
         let resolved = resolve_from_pool(
             d,
             mut reference,
@@ -836,23 +857,46 @@ pub fn verify_input_locks(
             toolchain_lock_packages(),
             offline,
         )?
-        let (expected, _, _) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, name, tests)?
-        if !ops_bytes_eq(actual, expected) {
-            return Error("\(path) is out of date under --locked/--frozen")
-        }
+        let (
+            expected,
+            _,
+            _,
+        ) = pkg_resolve.build_lock(ws, resolved.rows, name, tests, resolved.minimums)?
+        let _ = pkg_resolve.reconcile_lock(path, actual, expected, true, option.is_some(offline))?
     }
     Ok(())
 }
 
-pub fn compute_lock_for_dir(
+/// What `pack` archives: the workspace's lock path, the lock its bindings derive, and the
+/// published packages they reach.
+pub fn pack_inputs(
     d: Dir,
     dir_rel: String,
     store_opt: Option[String],
-) -> Result[(String, Bytes), String] waits {
-    let ws = ops_discover_at(d, map.new(), dir_rel, false)?
-    let store_dir_opt = dep_open_store(store_opt)?
-    let lock_data = production_lock(d, ws, store_dir_opt, None)?
-    Ok((dep_join_rel(ws.root_rel, "hirsel.lock"), take lock_data))
+    offline: Option[String],
+    libraries: Option[String],
+) -> Result[(String, Bytes, Map[String, pkg_archive.DecodedContent]), dep_edit_core.Refusal] waits {
+    let ws = ops_discover_at(d, map.new(), dir_rel, false) ?=> |why| dep_edit_core.invalid(why)
+    let store = match view store_opt {
+        Some(path) => match driver_call.open_readonly_dir(clone(path)) {
+            Ok((dir, _, _)) => Some(dir),
+            Error(why) if dep_edit_core.allow_absent_store(path, why, true) => None,
+            Error(_) => return Error(dep_edit_core.invalid("cannot open package store \(path)")),
+        },
+        None => match driver_call.open_default_store() {
+            Ok(dir) => Some(dir),
+            Error(_) => None,
+        },
+    }
+    let mut acquired = pkg_archive.acquisition()
+    let resolved = resolve_inputs(d, ws, store, false, offline, libraries, mut acquired)?
+    let (
+        lock,
+        _,
+        _,
+    ) = pkg_resolve.build_lock(ws, resolved.rows, "hirsel.lock", false, resolved.minimums)
+        ?=> |why| dep_edit_core.unresolved(why)
+    Ok((dep_join_rel(ws.root_rel, "hirsel.lock"), take lock, clone(resolved.pool)))
 }
 
 pub fn production_lock(
@@ -866,7 +910,7 @@ pub fn production_lock(
         lock_data,
         _,
         _,
-    ) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
+    ) = pkg_resolve.build_lock(ws, resolved.rows, "hirsel.lock", false, resolved.minimums)?
     Ok(take lock_data)
 }
 
@@ -1058,7 +1102,7 @@ fn reread(
             "file:///",
         ) => Ok(Some(
             pkg_archive.git_bundle(d, mut acquired, dep.locator, store, offline)
-                ?=> |why| dep_edit_core.failed("pin_unavailable", why),
+                ?=> |why| dep_edit_core.unresolved(why),
         )),
         locator if source.lock.remote_locator(
             locator,
@@ -1389,6 +1433,10 @@ pub fn publication_lock(
             resolved.rows[i].kind = Published(Store)
         }
     }
-    let (data, _, _) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, "hirsel.lock", false)?
+    let (
+        data,
+        _,
+        _,
+    ) = pkg_resolve.build_lock(ws, resolved.rows, "hirsel.lock", false, resolved.minimums)?
     Ok(take data)
 }

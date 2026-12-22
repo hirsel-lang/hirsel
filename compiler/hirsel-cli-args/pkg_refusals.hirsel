@@ -1,0 +1,270 @@
+/// One edge of a resolved graph, from `binder` to `id`. Member and toolchain edges have no pin.
+pub type GraphEdge {
+    binder: String,
+    id: String,
+    pin: Option[pkg_archive_core.DecodedBinding],
+}
+
+/// An edge that accepts only `root`.
+pub fn exact_edge(binder: String, id: String, root: Pin) -> GraphEdge {
+    let (name, major) = option.unwrap_or(pkg_archive_core.split_pkg_id(id), (clone(id), 0u32))
+    GraphEdge(
+        binder: clone(binder),
+        id: clone(id),
+        pin: Some(pkg_archive_core.DecodedBinding(
+            alias: "",
+            id: clone(id),
+            name: take name,
+            major: major,
+            tag: 1,
+            root: Some(root),
+            floor_minor: 0,
+            floor_patch: 0,
+        )),
+    )
+}
+
+/// Admits the archive `id` is bound to, which must be a complete package archive headed by `pin`.
+pub fn admit_archive(
+    id: String,
+    locator: source.lock.LockSource,
+    raw: Bytes,
+    pin: Pin,
+    mut pool: Map[String, pkg_archive_core.DecodedContent],
+    mut roots: List[Pin],
+) -> Result[(), String] {
+    let shown = source.lock.source_display(locator)
+    let archive = pkg_archive_core.verify_package_archive(
+        raw,
+        pkg_archive_core.ARCHIVE_LIMIT,
+        pkg_archive_core.PACKAGE_LIMIT,
+    )
+        ?=> |why| "\(id): \(shown) is not a package archive: \(why)"
+    if archive.head != pin {
+        return Error(
+            "\(id): \(shown) holds \(pkg_archive_core.root_display(archive.head)), but the binding pins \(pkg_archive_core.root_display(pin))",
+        )
+    }
+    for (root, content) in archive.entries {
+        let hex = pkg_archive_core.hex_of(root)
+        if !map.contains(pool, hex) {
+            map.insert(mut pool, take hex, clone(content))
+            list.push(mut roots, root)
+        }
+    }
+    Ok(())
+}
+
+/// The shortest path to every package from the members no other member binds, ties by identity.
+fn routes(ws: DepWorkspace, edges: List[GraphEdge]) -> Result[Map[String, String], String] {
+    let mut below: Map[String, List[String]] = map.new()
+    let mut bound: Map[String, bool] = map.new()
+    for edge in edges {
+        let mut children = option.unwrap_or(map.remove(mut below, edge.binder), [])
+        list.push(mut children, clone(edge.id))
+        map.insert(mut below, clone(edge.binder), take children)
+        if edge.binder != edge.id {
+            map.insert(mut bound, clone(edge.id), true)
+        }
+    }
+    let mut queue: List[String] = []
+    for m in ws.members {
+        if !map.contains(bound, m.id) {
+            list.push(mut queue, clone(m.id))
+        }
+    }
+    source.lock.sort_ids(mut queue)?
+    let mut paths: Map[String, String] = map.new()
+    for id in queue {
+        map.insert(mut paths, clone(id), clone(id))
+    }
+    let mut at = 0u64
+    while at < list.len(queue) {
+        let id = clone(queue[at])
+        at += 1
+        let Some(mut children) = map.remove(mut below, id) else {
+            continue
+        }
+        source.lock.sort_ids(mut children)?
+        let path = clone(option.unwrap(map.get(paths, id)))
+        for child in children {
+            if !map.contains(paths, child) {
+                map.insert(mut paths, clone(child), "\(path) -> \(child)")
+                list.push(mut queue, clone(child))
+            }
+        }
+    }
+    Ok(take paths)
+}
+
+/// Why `id` has more than one root. The releases behind its roots come from what was resolved.
+pub fn diamond(
+    ws: DepWorkspace,
+    edges: List[GraphEdge],
+    id: String,
+    pool: Map[String, pkg_archive_core.DecodedContent],
+    vendored: Map[String, ToolchainLockEntry],
+    store: Option[Dir],
+) -> Result[String, String] waits {
+    let paths = routes(ws, edges)?
+    let mut order: List[(String, u64)] = []
+    let mut seen: Map[(String, Pin), bool] = map.new()
+    for i in 0u64 .. list.len(edges) {
+        let edge = view edges[i]
+        let Some(pin) = view edge.pin else {
+            continue
+        }
+        let (true, Some(root)) = (edge.id == id, pin.root) else {
+            continue
+        }
+        let binder = match map.get(paths, edge.binder) {
+            Some(path) => clone(path),
+            None => clone(edge.binder),
+        }
+        let path = "\(binder) -> \(id)"
+        if !map.contains(seen, (clone(path), root)) {
+            map.insert(mut seen, (clone(path), root), true)
+            list.push(mut order, (take path, i))
+        }
+    }
+    list.sort_ordered(mut order)
+    let mut lines = ""
+    let mut plain = ""
+    let mut binders = ""
+    let mut named: Map[String, bool] = map.new()
+    let mut releases: Map[String, Pin] = map.new()
+    let mut twice: Option[String] = None
+    let mut settled = false
+    for (path, i) in order {
+        let edge = view edges[i]
+        let Some(pin) = view edge.pin else {
+            continue
+        }
+        let Some(root) = pin.root else {
+            continue
+        }
+        let shown = pkg_archive_core.root_display(root)
+        let bound = if pin.tag == 2 {
+            "floor \(pin.major).\(pin.floor_minor).\(pin.floor_patch)"
+        } else {
+            "exact"
+        }
+        string.push(mut lines, "  \(path) = \(shown) \(bound)\n")
+        string.push(mut plain, "\n  \(path) = \(shown)")
+        if pin.tag != 2 && !map.contains(named, edge.binder) {
+            map.insert(mut named, clone(edge.binder), true)
+            if !string.is_empty(binders) {
+                string.push(mut binders, ", ")
+            }
+            string.push(mut binders, edge.binder)
+        }
+        let Some(version) = release(root, pool, vendored, store) else {
+            continue
+        }
+        if let Some(other) = option.copied(map.get(releases, version)) {
+            if other != root {
+                twice = Some(clone(version))
+            }
+        }
+        map.insert(mut releases, clone(version), root)
+        let number = source.hdata.package_version(version)?
+        let mut accepted = true
+        for (_, j) in order {
+            if let Some(bound) = view edges[j].pin {
+                accepted = accepted && pkg_archive_core.accepts_binding(bound, root, number)
+            }
+        }
+        settled = settled || accepted
+    }
+    if let Some(version) = twice {
+        return Ok("\(id) \(version) is two roots:\(plain)")
+    }
+    let remedy = if settled {
+        "to choose one root for every edge, run: hirsel update \(id)"
+    } else {
+        "no single root satisfies every edge; the exact edges of \(binders) must name one root"
+    }
+    Ok("\(id) is bound to more than one root:\n\(lines)\(remedy)")
+}
+
+fn release(
+    root: Pin,
+    pool: Map[String, pkg_archive_core.DecodedContent],
+    vendored: Map[String, ToolchainLockEntry],
+    store: Option[Dir],
+) -> Option[String] waits {
+    let hex = pkg_archive_core.hex_of(root)
+    if let Some(content) = map.get(pool, hex) {
+        return Some(clone(content.version))
+    }
+    if let Some(entry) = map.get(vendored, hex) {
+        return Some(clone(entry.version))
+    }
+    let Some(dir) = store else {
+        return None
+    }
+    match pkg_archive_core.store_read(dir, root) {
+        Ok(Some(content)) => Some(clone(content.version)),
+        _ => None,
+    }
+}
+
+/// Every member's minimum covers each package it reaches.
+fn check_minimums(
+    ws: DepWorkspace,
+    rows: Map[String, source.lock.LockRow],
+    minimums: Map[String, (u32, u32, u32)],
+) -> Result[(), String] {
+    for member in ws.members {
+        if member.minimum == (0u32, 0u32, 0u32) || !map.contains(rows, member.id) {
+            continue
+        }
+        let mut paths: Map[String, String] = map.new()
+        map.insert(mut paths, clone(member.id), clone(member.id))
+        let mut queue: List[String] = [clone(member.id)]
+        let mut nearest: Option[(String, (u32, u32, u32))] = None
+        let mut needed = member.minimum
+        let mut at = 0u64
+        while at < list.len(queue) {
+            let id = clone(queue[at])
+            at += 1
+            let minimum = match option.copied(map.get(ws.by_id, id)) {
+                Some(i) => ws.members[i].minimum,
+                None => option.unwrap_or(option.copied(map.get(minimums, id)), (0u32, 0u32, 0u32)),
+            }
+            if pkg_archive_core.core_less(needed, minimum) {
+                needed = minimum
+                if option.is_none(nearest) {
+                    nearest = Some((clone(id), minimum))
+                }
+            }
+            let Some(row) = map.get(rows, id) else {
+                return Error("unresolved dependency \(id)")
+            }
+            let path = clone(option.unwrap(map.get(paths, id)))
+            for child in row.edges {
+                if !map.contains(paths, child) {
+                    map.insert(mut paths, clone(child), "\(path) -> \(child)")
+                    list.push(mut queue, clone(child))
+                }
+            }
+        }
+        let Some((id, minimum)) = view nearest else {
+            continue
+        }
+        let version = option.unwrap(map.get(rows, id)).version
+        let select = if map.contains(ws.by_id, id) {
+            ""
+        } else {
+            ", or select a release of \(id) that fits"
+        }
+        return Error(
+            "\(member.manifest_rel): min_hirsel: \(member.id) declares \(core_text(member.minimum)), but \(id) \(version) requires Hirsel \(core_text(minimum))\n  \(option.unwrap(map.get(paths, id)))\n  set min_hirsel: \"\(core_text(needed))\" in \(member.manifest_rel)\(select)",
+        )
+    }
+    Ok(())
+}
+
+fn core_text(version: (u32, u32, u32)) -> String {
+    "\(version.0).\(version.1).\(version.2)"
+}
