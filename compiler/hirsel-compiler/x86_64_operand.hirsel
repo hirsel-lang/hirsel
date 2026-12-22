@@ -195,6 +195,35 @@ fn settled_branch(w: Words, ops: List[machine.Op], j: u64) -> Option[(u64, bool)
     Some((k, meets(c, word_in(w, l)?, word_in(w, r)?)?))
 }
 
+// Append the extension of the low `width` bytes of `d`, reading what `d` was just copied
+// from.
+fn push_extend(mut out: List[machine.Op], d: u8, width: u8, signed: bool) {
+    let mut at = list.len(out)
+    while at > 0 && silent(out[at - 1]) {
+        at -= 1
+    }
+    if at > 0 {
+        if let machine.Move(
+            dst: machine.Reg(to),
+            src: machine.Reg(from),
+        ) = out[at - 1] && to == d && from < 16 {
+            out[at - 1] = machine.Extend(dst: d, src: from, width: width, signed: signed)
+            return
+        }
+    }
+    ir.push(mut out, machine.Extend(dst: d, src: d, width: width, signed: signed))
+}
+
+// The bytes a mask in register `r` keeps.
+fn masked(w: Words, r: u8) -> Option[u8] {
+    match word_in(w, r)? {
+        255 => Some(1),
+        65535 => Some(2),
+        4294967295 => Some(4),
+        _ => None,
+    }
+}
+
 // Append a shift by a constant, joined to one of the same register before it.
 fn push_shift(mut out: List[machine.Op], op: machine.ShiftOp, d: u8, count: u8) {
     if count == 0 {
@@ -217,6 +246,24 @@ fn push_shift(mut out: List[machine.Op], op: machine.ShiftOp, d: u8, count: u8) 
         ) = out[at - 1] && before == op && r == d && n + count < 64 {
             out[at - 1] = machine.ShiftImm(op: op, dst: d, count: n + count)
             return
+        }
+        // Up and back down is an extension of the low bytes.
+        if let machine.ShiftImm(
+            op: machine.ShiftLeft,
+            dst: r,
+            count: n,
+        ) = out[at - 1] && r == d && op != machine.ShiftLeft && n >= count {
+            let width = 64 - count
+            if width == 32 && op == machine.ShiftRight
+                || n == count && (width == 8 || width == 16 || width == 32) {
+                if n == count {
+                    out[at - 1] = machine.Term
+                } else {
+                    out[at - 1] = machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n - count)
+                }
+                push_extend(mut out, d, width / 8, op == machine.ShiftArith)
+                return
+            }
         }
     }
     ir.push(mut out, machine.ShiftImm(op: op, dst: d, count: count))
@@ -319,6 +366,27 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                     && flags_dead(ops, j) {
                     continue
                 }
+                if ao == machine.And && flags_dead(ops, j) {
+                    if word_in(w, s) == Some(int.U64_MAX) {
+                        continue
+                    }
+                    let (from, kept) = match (masked(w, s), masked(w, d)) {
+                        (Some(width), _) => (d, Some(width)),
+                        (None, width) => (s, width),
+                    }
+                    if let Some(width) = kept {
+                        if from == d {
+                            push_extend(mut out, d, width, false)
+                        } else {
+                            ir.push(
+                                mut out,
+                                machine.Extend(dst: d, src: from, width: width, signed: false),
+                            )
+                        }
+                        w.known = w.known & ~reg_bit(d)
+                        continue
+                    }
+                }
                 if let Some(folded) = arith_immediate(w, ops, j, ao, d, s) {
                     made = folded
                 } else if ao != machine.Sub {
@@ -334,6 +402,11 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                     w.known = w.known & ~reg_bit(d)
                     continue
                 }
+            }
+            machine.ShiftImm(op: so, dst: d, count: count) if flags_dead(ops, j) => {
+                push_shift(mut out, so, d, count)
+                w.known = w.known & ~reg_bit(d)
+                continue
             }
             _ => {}
         }
@@ -382,6 +455,7 @@ fn drop_dead_words(mut p: machine.Plan) {
             let dead = match ops[j] {
                 machine.Imm(dst: d, ..)
                     | machine.Move(dst: machine.Reg(d), ..)
+                    | machine.Extend(dst: d, ..)
                     | machine.Address(dst: d, ..) => d < 16 && live & reg_bit(d) == 0,
                 machine.Arith(dst: d, ..)
                     | machine.ArithImm(dst: d, ..)

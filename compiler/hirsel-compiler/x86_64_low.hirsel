@@ -1,0 +1,202 @@
+// Operations on the low bytes of a register: extensions, 32-bit forms of word operations
+// whose upper half is dropped, and rotations by a constant.
+
+fn low_op(
+    mut a: Asm,
+    code: Bytes,
+    reg: u8,
+    rm: u8,
+    wide: bool,
+    byte_reg: bool,
+) -> Result[(), EncodeFault] {
+    start(mut a)
+    let prefix = rex(wide, reg, rm)
+    // Without a prefix, 4 to 7 name the high bytes of the first four registers.
+    if prefix != 0x40 || byte_reg && rm >= 4 {
+        byte(mut a, prefix)?
+    }
+    for c in code {
+        byte(mut a, c)?
+    }
+    byte(mut a, modrm(3, reg, rm))
+}
+
+fn extend_op(mut a: Asm, d: u8, s: u8, width: u8, signed: bool) -> Result[(), EncodeFault] {
+    match (width, signed) {
+        (4, false) => low_op(mut a, [0x89], s, d, false, false),
+        (4, true) => low_op(mut a, [0x63], d, s, true, false),
+        (2, false) => low_op(mut a, [0x0F, 0xB7], d, s, false, false),
+        (2, true) => low_op(mut a, [0x0F, 0xBF], d, s, true, false),
+        (_, false) => low_op(mut a, [0x0F, 0xB6], d, s, false, true),
+        (_, true) => low_op(mut a, [0x0F, 0xBE], d, s, true, true),
+    }
+}
+
+// The end of a word operation at `j` and the zero extension of its low half right after it,
+// which its 32-bit form does alone, and the register they write.
+fn low_result(ops: List[machine.Op], j: u64) -> Option[(u64, u8)] {
+    let d = match ops[j] {
+        machine.Arith(dst: d, ..) | machine.ArithImm(dst: d, ..) | machine.Address(dst: d, ..) => d,
+        machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) if n < 32 => d,
+        _ => return None,
+    }
+    let mut at = j + 1
+    let k = next_op(ops, mut at)?
+    let machine.Extend(dst: r, src: s, width: 4, signed: false) = ops[k] else {
+        return None
+    }
+    if r != d || s != d || !flags_dead(ops, k) {
+        return None
+    }
+    // A rotation takes the extension with it.
+    if let Some(_) = word_rotate(ops, k) {
+        at = k
+    }
+    Some((at, d))
+}
+
+// Clear the width bit of the word instruction emitted at `from`, or drop its prefix when
+// that says nothing else.
+fn drop_wide(mut a: Asm, from: u64) {
+    a.bytes[from] = a.bytes[from] & ~8u8
+    if a.bytes[from] == 0x40 {
+        for i in from + 1 .. list.len(a.bytes) {
+            a.bytes[i - 1] = a.bytes[i]
+        }
+        ir.truncate(mut a.bytes, list.len(a.bytes) - 1)
+    }
+}
+
+// `dst` = `src` rotated left by `count`, over the whole word when `wide` and else over the
+// low half, zero-extended. It stands for the ops before `end` and leaves other words in the
+// registers `dead`.
+type Turn {
+    end: u64,
+    src: u8,
+    dst: u8,
+    count: u8,
+    wide: bool,
+    dead: u64,
+}
+
+fn rotate_op(mut a: Asm, t: Turn) -> Result[(), EncodeFault] {
+    if t.src != t.dst {
+        low_op(mut a, [0x89], t.src, t.dst, t.wide, false)?
+    }
+    low_op(mut a, [0xC1], 0, t.dst, t.wide, false)?
+    byte(mut a, t.count)
+}
+
+// The rotation that begins at `j`: the word copied, shifted both ways and joined. A half
+// word is zero-extended first and its joined halves after.
+fn word_rotate(ops: List[machine.Op], j: u64) -> Option[Turn] {
+    if silent(ops[j]) {
+        return None
+    }
+    let mut at = j + 1
+    let mut first = j
+    let mut from: Option[u8] = None
+    let mut held = 0u8
+    if let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[first] {
+        from = Some(s)
+        held = d
+        first = next_op(ops, mut at)?
+    }
+    let bits = if from == None {
+        64u8
+    } else {
+        32
+    }
+    let machine.Move(dst: machine.Reg(left), src: machine.Reg(src)) = ops[first] else {
+        return None
+    }
+    if left == src || from != None && src != held {
+        return None
+    }
+    let machine.ShiftImm(op: op1, dst: d1, count: n1) = ops[next_op(ops, mut at)?] else {
+        return None
+    }
+    if d1 != left
+        || n1 == 0
+        || n1 >= bits
+        || (op1 != machine.ShiftLeft && op1 != machine.ShiftRight) {
+        return None
+    }
+    let mut back = ops[next_op(ops, mut at)?]
+    let mut right = src
+    if let machine.Move(dst: machine.Reg(r), src: machine.Reg(s)) = back && s == src && r != left {
+        right = r
+        back = ops[next_op(ops, mut at)?]
+    }
+    let machine.ShiftImm(op: op2, dst: d2, count: n2) = back else {
+        return None
+    }
+    if d2 != right
+        || op2 == op1
+        || n2 != bits - n1
+        || (op2 != machine.ShiftLeft && op2 != machine.ShiftRight) {
+        return None
+    }
+    let mut last = next_op(ops, mut at)?
+    let machine.Arith(op: machine.Or, dst: joined, src: s) = ops[last] else {
+        return None
+    }
+    if !((joined == left && s == right) || (joined == right && s == left)) {
+        return None
+    }
+    let mut dst = joined
+    let mut spent = reg_bit(left) | reg_bit(right)
+    if from != None {
+        last = next_op(ops, mut at)?
+        let machine.Extend(dst: d, src: s, width: 4, signed: false) = ops[last] else {
+            return None
+        }
+        if s != joined {
+            return None
+        }
+        dst = d
+        spent = spent | reg_bit(held)
+    }
+    let origin = option.unwrap_or(from, src)
+    let reserved = reg_bit(machine.RSP) | reg_bit(machine.RBP)
+    if (spent | reg_bit(origin) | reg_bit(dst)) & reserved != 0 || !flags_dead(ops, last) {
+        return None
+    }
+    Some(Turn(
+        end: at,
+        src: origin,
+        dst: dst,
+        count: if op1 == machine.ShiftLeft {
+            n1
+        } else {
+            n2
+        },
+        wide: from == None,
+        dead: spent & ~reg_bit(dst),
+    ))
+}
+
+// `op rm, reg` between two registers.
+fn reg_op(mut a: Asm, opcode: u8, reg: u8, rm: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, rex(true, reg, rm))?
+    byte(mut a, opcode)?
+    byte(mut a, modrm(3, reg, rm))
+}
+
+// `add`, `or`, `and`, `sub`, `xor` or `cmp` (groups 0, 1, 4, 5, 6 and 7) of register `r`
+// and the sign-extended `n`.
+fn adjust(mut a: Asm, r: u8, group: u8, n: i32) -> Result[(), EncodeFault] {
+    start(mut a)
+    byte(mut a, rex(true, 0, r))?
+    byte(
+        mut a,
+        if short_imm(n) {
+            0x83
+        } else {
+            0x81
+        },
+    )?
+    byte(mut a, modrm(3, group, r))?
+    immediate(mut a, n)
+}
