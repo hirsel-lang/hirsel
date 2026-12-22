@@ -1,43 +1,44 @@
-// Members share the intake and each other's queues, so `lock` covers both and `refs`.
+// An IoGroup, one IoMember per member, the intake and the member queues follow. The
+// intake's cursor belongs to whoever holds `drain`. Only that holder adds to a queue and
+// only the member takes from it, so neither needs a lock: `state` is the depth, which
+// publishes a filled slot and then its reuse, with the top bit set once the member is gone.
 type UdpPool {
-    lock: u64,
-    refs: u64,
     members: u64,
     steer: u64,
     slots: u64,
     stride: u64,
-    charge: u64,
-    kernel: u64,
     family: u64,
     receiving: u64,
+    singles: u64,
+    stamped: u64,
+    refs: u64,
+    charge: u64,
+    kernel: u64,
     next_record: u64,
     records: u64,
-    singles: u64,
-    stamped: u64
+    unused: Inline[u64, 3]
 }
 
 @private_kernel
-fn lock_pool(base: u64) noalloc {
-    while rt.atomic_cas64(base + rt.offset_of(UdpPool, lock), 0, 1, Acquire) != 0 {}
+fn udp_header_bytes(members: u64) -> u64 noalloc {
+    bytes[UdpPool] + bytes[IoGroup] + bytes[IoMember] * members
 }
 
 @private_kernel
-fn unlock_pool(base: u64) noalloc {
-    rt.atomic_store64(base + rt.offset_of(UdpPool, lock), 0, Release)
+fn udp_member(base: u64, index: u64) -> u64 noalloc {
+    base + udp_header_bytes(index)
 }
 
 @private_kernel
 fn release_udp_member(p: u64) noalloc {
     let base = rt.load64(p + 56)
     let pool = rt.borrow_mut(UdpPool, base)
-    lock_pool(base)
-    pool.refs = pool.refs - 1
-    let last = pool.refs == 0
-    if !last {
-        rt.store64(base + bytes[UdpPool] + 24 * rt.load64(p + 64), 0xffffffffffffffff)
-    }
-    unlock_pool(base)
-    if last {
+    let state = udp_member(base, rt.load64(p + 64)) + rt.offset_of(IoMember, state)
+    let open = rt.atomic_fetch_or64(state, 0x8000000000000000, AcqRel)
+    if rt.atomic_fetch_sub64(base + rt.offset_of(UdpPool, refs), 1, AcqRel) == 1 {
+        if pool.members > 1 {
+            c_void.hirsel_core_group_close(base + bytes[UdpPool])
+        }
         let closed = c.hirsel_core_host_close(rt.load64(p + 24))
         release_buffers(true, pool.kernel)
         c_void.hirsel_core_free(base, pool.charge)
@@ -66,6 +67,15 @@ fn udp_handles(ctx: u64, net: u64, fd: u64, base: u64, out: u64) -> Outcome noal
     }
     let mut key = 0
     pool.refs = i
+    let group = rt.borrow_mut(IoGroup, base + bytes[UdpPool])
+    group.fd = fd
+    group.members = pool.members
+    group.first = udp_member(base, 0)
+    let mut at = 0
+    while at < pool.members {
+        rt.store64(udp_member(base, at) + rt.offset_of(IoMember, group), base + bytes[UdpPool])
+        at = at + 1
+    }
     while list != 0 {
         let next = rt.load64(list)
         i = i - 1
@@ -294,8 +304,8 @@ fn live_udp(
                 }
             )
         let charge = space + n * 8
-        let header = bytes[UdpPool] + n * 24
-        let alloc = c.hirsel_core_alloc(ctx, 0, header + space, 8, charge, false, 0u8)
+        let header = udp_header_bytes(n)
+        let alloc = c.hirsel_core_alloc(ctx, 0, header + space, 64, charge, false, 0u8)
         let base = alloc.ptr
         if base == 0 {
             c_void.hirsel_core_raise_capacity(ctx, site, alloc.requested, alloc.available)
@@ -340,8 +350,8 @@ fn live_udp(
 fn udp_adopt(ctx: u64, row: u64) noalloc {
     if rt.load64(row + 56) == 0 && rt.atomic_cas64(row + 64, 1, 0, AcqRel) == 1 {
         let space = 64 * 2048
-        let header = bytes[UdpPool] + 24
-        let base = c.hirsel_core_alloc(ctx, 0, header + space, 8, space + 8, false, 0u8).ptr
+        let header = udp_header_bytes(1)
+        let base = c.hirsel_core_alloc(ctx, 0, header + space, 64, space + 8, false, 0u8).ptr
         if base != 0 {
             let fd = rt.load64(row + 24)
             let family = rt.u64(local_addr(fd, result(0, 0, 0)).family)

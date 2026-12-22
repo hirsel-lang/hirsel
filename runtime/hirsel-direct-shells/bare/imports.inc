@@ -86,6 +86,11 @@ extern fn hirsel_core_provide_random_tape(ctx: u64, src: u64, site: u64) -> Outc
 extern fn hirsel_core_test_io_probe(ctx: u64, op: u64, site: u64) -> bool noalloc
 extern fn hirsel_core_test_clock(ctx: u64, op: u8, dst: u64) -> bool noalloc
 extern fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool) -> u64 noalloc
+extern fn hirsel_core_group_wake(group: u64) noalloc
+extern fn hirsel_core_group_arm(group: u64) noalloc
+extern fn hirsel_core_group_close(group: u64) noalloc
+struct IoMember { state: u64, tail: u64, woken: u64, ticket: u64, head: u64, group: u64, unused: Inline[u64,2] }
+struct IoGroup { drain: u64, woken: u64, idle: u64, armed: u64, fired: u64, next: u64, poller: u64, fd: u64, members: u64, first: u64, ticket: Inline[u64,10], unused: Inline[u64,4] }
 
 extern fn hirsel_core_aes_mode() -> u64 noalloc
 extern fn hirsel_core_field_mode() -> u64 noalloc
