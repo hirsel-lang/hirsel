@@ -1335,6 +1335,9 @@ together before enabling remote legs. There is no protocol fallback.
   allowance for link health and tenure revocations. Every admitted logical session occupies one
   ordered bidirectional stream (`PlaceSessionStream`) drawn from the remaining finite stream
   grant.
+- **Session end.** A session ends with `SessionRefused` or `SessionClose`, the sender's last
+  message, sent with FIN. The sender reads and drops what still arrives. The receiver resets its
+  own half once it has read that message, so both halves end and the stream returns to the grant.
 - **Control protection and bounded shares.** Place-data connection count is capped so Fleet
   control retains its member slots. Each link enforces a per-Place active stream cap, and each
   drive round commits Fleet control packets before releasing at most one bounded Place-data

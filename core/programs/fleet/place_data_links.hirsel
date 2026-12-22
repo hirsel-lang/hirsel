@@ -204,6 +204,9 @@ type PlaceDataLink {
     stream_kinds: Map[quic.StreamId, PlaceDataStreamKind],
     rx_buffers: Map[quic.StreamId, Bytes],
     pending_reads: Map[quic.StreamId, bool],
+    /// Session streams on which this host has sent its last message. What the peer still
+    /// sends is read and dropped until it ends its half.
+    ended: std.set.Set[quic.StreamId],
     data_in_flight: u64,
     pending: bool,
     control_pending: bool,
@@ -754,12 +757,12 @@ pub fn place_data_open_session(
             Ok(s)
         },
         Ok(false) => {
-            let _ = quic.reset(mut h.ep, link.handle, s, PLACE_DATA_RESET_SESSION_LOST, 0)
+            place_data_abandon(mut h, link.handle, s, PLACE_DATA_RESET_SESSION_LOST)
             map.insert(mut h.place_data.links, node, take link)
             Error(Transport(Limit))
         },
         Error(e) => {
-            let _ = quic.reset(mut h.ep, link.handle, s, PLACE_DATA_RESET_SESSION_LOST, 0)
+            place_data_abandon(mut h, link.handle, s, PLACE_DATA_RESET_SESSION_LOST)
             map.insert(mut h.place_data.links, node, take link)
             Error(Transport(e))
         },
@@ -851,6 +854,7 @@ pub fn place_data_close_session(
     dec_place_count(mut link.place_counts, removed.place_key)
     let _ = map.remove(mut link.rx_buffers, s)
     let _ = map.remove(mut link.stream_kinds, s)
+    let _ = std.set.insert(mut link.ended, s)
     let codec: std.codec.Codec[PlaceDataSessionMsg] = std.codec.of()
     if let Ok(
         take encoded,
@@ -949,6 +953,7 @@ fn place_data_maintain(mut h: HostLinks, now: u64) {
                     stream_kinds: map.new(),
                     rx_buffers: map.new(),
                     pending_reads: map.new(),
+                    ended: std.set.new(),
                     data_in_flight: 0,
                     pending: false,
                     control_pending: false,
@@ -1030,6 +1035,7 @@ fn accept_place_data(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
             stream_kinds: take stream_kinds,
             rx_buffers: map.new(),
             pending_reads: map.new(),
+            ended: std.set.new(),
             data_in_flight: 0,
             pending: control_pending,
             control_pending,
@@ -1244,7 +1250,7 @@ fn place_data_on_stream_lost(
         list.push(mut h.place_data.events, PlaceDataDown(node))
         return
     }
-    forget_session(mut h, mut link, s, code)
+    place_data_reset_inbound(mut h, mut link, s, code)
     map.insert(mut h.place_data.links, node, take link)
 }
 
@@ -1259,6 +1265,13 @@ fn forget_session(mut h: HostLinks, mut link: PlaceDataLink, s: quic.StreamId, c
     let _ = map.remove(mut link.pending_reads, s)
     let _ = map.remove(mut link.rx_buffers, s)
     let _ = map.remove(mut link.stream_kinds, s)
+    let _ = std.set.remove(mut link.ended, s)
+}
+
+/// Ends both halves. A stream counts against the opener's limit until each half has ended.
+fn place_data_abandon(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.StreamId, code: u64) {
+    let _ = quic.reset(mut h.ep, c, s, code, 0)
+    let _ = quic.stop(mut h.ep, c, s, code)
 }
 
 fn place_data_reset_inbound(
@@ -1268,8 +1281,7 @@ fn place_data_reset_inbound(
     code: u64,
 ) {
     forget_session(mut h, mut link, s, code)
-    let _ = quic.reset(mut h.ep, link.handle, s, code, 0)
-    let _ = quic.stop(mut h.ep, link.handle, s, code)
+    place_data_abandon(mut h, link.handle, s, code)
 }
 
 fn place_data_admit_open(
@@ -1377,11 +1389,22 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
         map.insert(mut h.place_data.links, node, take link)
         return
     }
+    if std.set.contains(link.ended, s) {
+        if got_fin {
+            forget_session(mut h, mut link, s, PLACE_DATA_RESET_SESSION_LOST)
+        }
+        map.insert(mut h.place_data.links, node, take link)
+        return
+    }
     let kind = match option.copied(map.get(link.stream_kinds, s)) {
         Some(k) => k,
         None => {
             if list.len(buf) == 0 {
-                map.insert(mut link.rx_buffers, s, take buf)
+                if got_fin {
+                    place_data_reset_inbound(mut h, mut link, s, PLACE_DATA_RESET_PROTOCOL)
+                } else {
+                    map.insert(mut link.rx_buffers, s, take buf)
+                }
                 map.insert(mut h.place_data.links, node, take link)
                 return
             }
@@ -1525,6 +1548,9 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                             link.pending = true
                                         }
                                         let _ = map.remove(mut link.stream_kinds, s)
+                                        if !got_fin {
+                                            let _ = std.set.insert(mut link.ended, s)
+                                        }
                                         keep_stream = false
                                         break
                                     },
@@ -1581,7 +1607,12 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                     break
                                 }
                                 dec_place_count(mut link.place_counts, sess_held.place_key)
-                                let _ = map.remove(mut link.stream_kinds, s)
+                                place_data_reset_inbound(
+                                    mut h,
+                                    mut link,
+                                    s,
+                                    PLACE_DATA_RESET_SESSION_LOST,
+                                )
                                 list.push(
                                     mut h.place_data.events,
                                     PlaceDataSessionRefused(
@@ -1632,7 +1663,12 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                         ),
                                     )
                                 }
-                                let _ = map.remove(mut link.stream_kinds, s)
+                                place_data_reset_inbound(
+                                    mut h,
+                                    mut link,
+                                    s,
+                                    PLACE_DATA_RESET_SESSION_LOST,
+                                )
                                 keep_stream = false
                                 break
                             },
@@ -1653,19 +1689,7 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
             }
             if keep_stream {
                 if got_fin {
-                    if let Some(take removed) = map.remove(mut link.sessions, s) {
-                        dec_place_count(mut link.place_counts, removed.place_key)
-                        let _ = map.remove(mut link.stream_kinds, s)
-                        list.push(
-                            mut h.place_data.events,
-                            PlaceDataSessionReset(
-                                node,
-                                stream: s,
-                                code: PLACE_DATA_RESET_SESSION_LOST,
-                                session_id: removed.session_id,
-                            ),
-                        )
-                    }
+                    place_data_reset_inbound(mut h, mut link, s, PLACE_DATA_RESET_SESSION_LOST)
                 } else {
                     map.insert(mut link.rx_buffers, s, take buf)
                 }
