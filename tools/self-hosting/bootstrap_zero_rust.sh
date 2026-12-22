@@ -12,17 +12,13 @@ if [[ ${1:-} == --reader ]]; then
     [[ ! -e $out ]] || { echo "reader destination already exists" >&2; exit 1; }
     scratch=$(mktemp -d)
     trap 'rm -rf -- "$scratch"' EXIT
-    # The seed binds its own launcher ABI. Compile the current staging logic
-    # against that ABI once, then use the reader on the unmodified checkout.
+    # The seed binds its own launcher ABI. Compile that revision's staging logic
+    # once, then use the reader on the unmodified checkout.
     cd "$root"
     git archive "$(git rev-parse --verify --end-of-options "$rev^{commit}")" | tar -xf - -C "$scratch"
-    # Keep the new launcher's module inventory and its installed package
-    # readers together. The seed itself still stages its original inventory.
-    cp tools/self-hosting/prepared_{self_host_stage,self_host_gen,self_host_helpers,launcher_bind,build_cache,pkg_pack,dep_edit_hdata}.hirsel \
-        "$scratch/tools/self-hosting/"
-    cp compiler/hirsel-compiler/check_package.hirsel "$scratch/compiler/hirsel-compiler/"
-    cp compiler/hirsel-read-source/content.hirsel "$scratch/compiler/hirsel-read-source/"
-    cp compiler/hirsel-cli-args/startup_version_core.hirsel "$scratch/compiler/hirsel-cli-args/"
+    # The seed stages its own revision, whose pins it holds. The reader takes
+    # this checkout's pins with it.
+    cp tools/self-hosting/prepared_dep_edit_hdata.hirsel "$scratch/tools/self-hosting/"
     if [[ -d $scratch/compiler/hirsel-git && ! -f ${seed%/*}/core-packages/git_core-1.hpkg ]]; then
         # A depth-one checkout can only supply HEAD. Project the Git sources
         # into the private launcher's module list, which older seeds do read.
