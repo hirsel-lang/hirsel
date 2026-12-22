@@ -1,0 +1,228 @@
+// A payload is the program's request as `core.compiler` writes it: u64 lengths and digests
+// as 64 hex digits. Operation 2 carries each library's C bytes after their length;
+// operation 3 carries the lengths and then streams the bytes.
+const REJECTED: u8 = 1
+
+const INPUT_LIMIT: u8 = 3
+
+const OUTPUT_LIMIT: u8 = 7
+
+const UNAVAILABLE: u8 = 9
+
+const MINIMUM: u8 = 11
+
+const FRAME_END: u32 = 0
+
+const STREAM_END: u32 = 4294967295
+
+const FRAME_MAX: u32 = 65536
+
+/// A refusal's reply tag and payload.
+type Stop {
+    tag: u8,
+    payload: Bytes
+}
+
+type Plan {
+    roots: List[Bytes],
+    starts: List[u64],
+    lengths: List[u64],
+    history: List[registry.manifest.History]
+}
+
+fn stop(tag: u8, why: String) -> Stop {
+    Stop(tag: tag, payload: clone(string.as_bytes(why)))
+}
+
+fn rejected(why: String) -> Stop {
+    stop(REJECTED, why)
+}
+
+/// The most payload bytes a request within its limits can take. A history row is charged
+/// 44 bytes and its texts, and takes 96 and its texts here.
+fn payload_limit(job: reader.worker.Job) -> u64 {
+    let rows = int.saturating_mul(job.history_bytes, 3)
+    let entries = int.saturating_mul(int.saturating_add(job.packages, 1), 80)
+    let framing = int.saturating_add(int.saturating_add(rows, entries), 16)
+    if job.operation == 2 {
+        int.saturating_add(framing, job.total_bytes)
+    } else {
+        framing
+    }
+}
+
+fn take_word(data: Bytes, mut at: u64) -> Result[u64, Stop] {
+    if list.len(data) - at < 8 {
+        return Error(rejected("truncated check request"))
+    }
+    let n: u64 = list.word_le(data, at)
+    at += 8
+    Ok(n)
+}
+
+fn take_start(data: Bytes, mut at: u64, n: u64) -> Result[u64, Stop] {
+    if n > list.len(data) - at {
+        return Error(rejected("truncated check request"))
+    }
+    let start = at
+    at += n
+    Ok(start)
+}
+
+fn take_root(data: Bytes, mut at: u64, what: String) -> Result[Bytes, Stop] {
+    let n = take_word(data, mut at)?
+    let start = take_start(data, mut at, n)?
+    let digits = list.slice(data, start, at)
+    let mut canonical = n == 64
+    for b in digits {
+        canonical = canonical && (b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f')
+    }
+    let mut out: Bytes = []
+    if !canonical || !std.hex.decode(mut out, digits) {
+        return Error(rejected("invalid \(what) digest"))
+    }
+    Ok(take out)
+}
+
+fn take_history_text(data: Bytes, mut at: u64, what: String) -> Result[String, Stop] {
+    let n = take_word(data, mut at)?
+    let start = take_start(data, mut at, n)?
+    let Some(text) = string.view_utf8(list.slice(data, start, at)) else {
+        return Error(rejected("invalid UTF-8 in history \(what)"))
+    }
+    Ok(clone(text))
+}
+
+/// Reads one request. A length over its limit is refused before anything is allocated for it.
+fn plan(data: Bytes, job: reader.worker.Job) -> Result[Plan, Stop] {
+    let mut at = 0u64
+    let mut used = 0u64
+    let mut out = Plan(roots: [], starts: [], lengths: [], history: [])
+    let mut count = 1u64
+    let mut i = 0u64
+    while i < count {
+        let what = if i == 0 {
+            "head"
+        } else {
+            "closure"
+        }
+        list.push(mut out.roots, take_root(data, mut at, what)?)
+        let n = take_word(data, mut at)?
+        let which = if i == 0 {
+            "head content"
+        } else {
+            "closure[\(i - 1)] content"
+        }
+        if n > job.raw_bytes {
+            return Error(stop(INPUT_LIMIT, "\(which) length \(n) exceeds \(job.raw_bytes) bytes"))
+        }
+        used += n
+        if used > job.total_bytes {
+            return Error(stop(
+                INPUT_LIMIT, "total \(which) bytes \(used) exceed \(job.total_bytes) bytes",
+            ))
+        }
+        list.push(mut out.lengths, n)
+        if job.operation == 2 {
+            list.push(mut out.starts, take_start(data, mut at, n)?)
+        }
+        if i == 0 {
+            let children = take_word(data, mut at)?
+            if children >= job.packages {
+                return Error(stop(
+                    INPUT_LIMIT, "closure count \(children) exceeds limit of \(job.packages) packages",
+                ))
+            }
+            count += children
+        }
+        i += 1
+    }
+    let rows = take_word(data, mut at)?
+    if job.history_bytes < 4 || rows > (job.history_bytes - 4) / 44 {
+        return Error(stop(
+            INPUT_LIMIT, "history count \(rows) exceeds \(job.history_bytes) byte metadata limit",
+        ))
+    }
+    let mut metadata = 4u64
+    for _ in 0u64 .. rows {
+        let from = at
+        let origin = take_history_text(data, mut at, "origin")?
+        let id = take_history_text(data, mut at, "identity")?
+        let version = take_history_text(data, mut at, "version")?
+        metadata += 44 + (at - from - 24)
+        if metadata > job.history_bytes {
+            return Error(stop(
+                INPUT_LIMIT, "history metadata size \(metadata) exceeds \(job.history_bytes) bytes",
+            ))
+        }
+        let root = take_root(data, mut at, "history")?
+        list.push(
+            mut out.history,
+            registry.manifest.History(
+                origin: one_line(origin),
+                id: one_line(id),
+                version: one_line(version),
+                root: "\(root:x)",
+            ),
+        )
+    }
+    if at != list.len(data) {
+        return Error(rejected("trailing bytes in check request"))
+    }
+    Ok(take out)
+}
+
+// Every permitted history spelling is unchanged by escaping. A refused spelling keeps its
+// controls and quotes inside one diagnostic line.
+fn one_line(value: String) -> String {
+    let shown = reader.content.quoted(value)
+    clone(string.slice(shown, 1, string.byte_len(shown) - 1))
+}
+
+/// Reads the staged C bytes of `lengths` in order. `read` appends exactly the asked number
+/// of bytes, or answers false at an earlier end of input.
+fn staged(
+    lengths: List[u64],
+    read: scoped fn(mut Bytes, u64) -> bool waits,
+) -> Result[List[Bytes], Stop] waits {
+    let mut out: List[Bytes] = list.with_capacity(list.len(lengths))
+    for i in 0u64 .. list.len(lengths) {
+        let mut content: Bytes = list.with_capacity(lengths[i])
+        loop {
+            let n = frame(read)?
+            if n == FRAME_END {
+                break
+            }
+            if n > FRAME_MAX {
+                return Error(rejected("staged library \(i) has no end"))
+            }
+            let size: u64 = int.widen(n)
+            if size > lengths[i] - list.len(content) {
+                return Error(rejected(
+                    "staged library \(i) is longer than its \(lengths[i]) declared bytes",
+                ))
+            }
+            if !read(mut content, size) {
+                return Error(rejected("staged library \(i) is truncated"))
+            }
+        }
+        if list.len(content) != lengths[i] {
+            return Error(rejected(
+                "staged library \(i) holds \(list.len(content)) of its \(lengths[i]) declared bytes",
+            ))
+        }
+        list.push(mut out, take content)
+    }
+    if frame(read)? != STREAM_END {
+        return Error(rejected("staged libraries exceed the manifest"))
+    }
+    Ok(take out)
+}
+
+fn frame(read: scoped fn(mut Bytes, u64) -> bool waits) -> Result[u32, Stop] waits {
+    let mut head: Bytes = list.with_capacity(4)
+    if !read(mut head, 4) {
+        return Error(rejected("staged libraries are truncated"))
+    }
+    Ok(list.word_le(head, 0))
+}

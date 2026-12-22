@@ -34,23 +34,24 @@ fn framed32(mut out: Bytes, text: String) {
     list.append(mut out, string.as_bytes(text))
 }
 
-// A frame read by the release `major`.`minor`.`patch`; 0.0.0 is a local build.
-fn frame_at(archive: Bytes, request: Bytes, limit: u64, major: u64, minor: u64, patch: u64) -> Bytes {
+fn payload(archive: Bytes, request: Bytes, limit: u64) -> Bytes {
     let mut f: Bytes = list.new()
-    le64(mut f, LIMIT)
     le64(mut f, limit)
     le64(mut f, list.len(request))
-    le64(mut f, list.len(archive))
-    le64(mut f, major)
-    le64(mut f, minor)
-    le64(mut f, patch)
     list.append(mut f, request)
     list.append(mut f, archive)
     f
 }
 
-fn frame(archive: Bytes, request: Bytes, limit: u64) -> Bytes {
-    frame_at(archive, request, limit, 0, 0, 0)
+fn job(raw_bytes: u64) -> worker.Job {
+    worker.Job(
+        operation: 4, raw_bytes: raw_bytes, total_bytes: LIMIT, packages: 1, history_bytes: 0,
+        output_bytes: LIMIT, length: 0,
+    )
+}
+
+fn local() -> content.Release {
+    content.Release(major: 0, minor: 0, patch: 0)
 }
 
 fn member(path: String) -> Bytes {
@@ -61,7 +62,7 @@ fn member(path: String) -> Bytes {
 }
 
 fn ask(archive: Bytes, request: Bytes, limit: u64) -> Result[Bytes, u8] {
-    serve(frame(archive, request, limit))
+    serve(payload(archive, request, limit), job(LIMIT), local())
 }
 
 fn expect_status(what: String, got: Result[Bytes, u8], want: u8) -> Result[(), String] {
@@ -294,53 +295,54 @@ fn windows_page_at_160_lines() -> Result[(), String] {
     expect_status("absent member", ask(c, window(0, 1, "nope.hirsel"), 262144), query.MISSING_PATH)
 }
 
-fn frame_words(request_len: u64, content_len: u64, content_limit: u64) -> Bytes {
-    let mut f: Bytes = list.new()
-    le64(mut f, content_limit)
-    le64(mut f, 13)
-    le64(mut f, request_len)
-    le64(mut f, content_len)
-    le64(mut f, 0)
-    le64(mut f, 0)
-    le64(mut f, 0)
-    f
-}
-
-/// bug: a frame longer or shorter than its header says, or past its limits, is answered.
-/// oracle: the frame rules: request at most 1041 bytes, content within its limit, release
-/// words within u32, nothing after the content, nothing missing.
+/// bug: a request length past the payload or its own bound is read as archive bytes, or C
+/// bytes over `raw_bytes` are decoded.
+/// oracle: the frame rules: request at most 1041 bytes and inside the payload, content
+/// within its limit, an unfunded content is the Input refusal, tag 3.
 @test
-fn malformed_frames_exit_2() -> Result[(), String] {
+fn payload_lengths_are_checked_before_the_archive() -> Result[(), String] {
+    let archive = member_archive()
     let request = member("src/one.hirsel")
-    let mut short = frame(member_archive(), request, 13)
-    list.pop(mut short)
-    expect_status("short", serve(short), 2)?
-    let mut long = frame(member_archive(), request, 13)
-    list.push(mut long, 0u8)
-    expect_status("trailing", serve(long), 2)?
-    expect_status("request over 1041", serve(frame_words(1042, 0, LIMIT)), 2)?
-    expect_status("content over limit", serve(frame_words(0, 10, 9)), 2)?
-    let over = frame_at(member_archive(), request, 13, 0, 4294967296, 0)
-    expect_status("release word over u32", serve(over), 2)?
-    expect_status("unknown operation", ask(member_archive(), b"\x04src/one.hirsel", 13), query.INVALID_PATH)?
-    expect_status("empty request", ask(member_archive(), list.new(), 13), query.INVALID_PATH)
+    expect_status("no words", serve(b"\x0d\x00", job(LIMIT), local()), BAD_FRAME)?
+    let mut past = payload([], request, 13)
+    list.pop(mut past)
+    expect_status("request past the end", serve(past, job(LIMIT), local()), BAD_FRAME)?
+    let mut long: Bytes = []
+    list.fill(mut long, 1042, 0u8)
+    expect_status("request over 1041", ask(archive, long, 13), BAD_FRAME)?
+    let size = list.len(archive)
+    expect_status("content over limit", serve(payload(archive, request, 13), job(size - 1), local()), 3)?
+    expect_reply("content at limit", serve(payload(archive, request, 13), job(size), local()), one_text())?
+    expect_status("unknown operation", ask(archive, b"\x04src/one.hirsel", 13), query.INVALID_PATH)?
+    expect_status("empty request", ask(archive, list.new(), 13), query.INVALID_PATH)
 }
 
-fn read_at(major: u64, minor: u64, patch: u64) -> Result[Bytes, u8] {
-    serve(frame_at(member_archive(), member("src/one.hirsel"), 13, major, minor, patch))
+fn one_text() -> Bytes {
+    b"// \xe7\x8c\xab\x0a// \xce\xb1\x0a"
+}
+
+fn read_at(version: String) -> Result[Bytes, u8] {
+    let mut slot = clone(string.as_bytes(version))
+    list.fill(mut slot, 128 - list.len(slot), 0u8)
+    let (running, spelled) = worker.release(slot)
+    if version != "" && spelled != version {
+        return Error(BAD_FRAME)
+    }
+    serve(payload(member_archive(), member("src/one.hirsel"), 13), job(LIMIT), running)
 }
 
 /// bug: the worker reads every archive as a local build, so a released toolchain reads an
 /// archive that needs a later release, or refuses one its own release meets.
 /// oracle: packages §1: an archive whose minimum is after the running release is malformed;
-/// a local build (0.0.0) reads any minimum. `member_archive` needs 0.6.0.
+/// an unstamped worker is a local build and reads any minimum. `member_archive` needs 0.6.0.
 @test
-fn the_running_release_gates_the_archive_minimum() -> Result[(), String] {
-    let text = b"// \xe7\x8c\xab\x0a// \xce\xb1\x0a"
-    expect_status("0.5.9 reads a 0.6.0 archive", read_at(0, 5, 9), query.MALFORMED_ARCHIVE)?
-    expect_reply("0.6.0", read_at(0, 6, 0), text)?
-    expect_reply("0.10.0", read_at(0, 10, 0), text)?
-    expect_reply("local build", read_at(0, 0, 0), text)
+fn the_stamped_release_gates_the_archive_minimum() -> Result[(), String] {
+    expect_status("0.5.9 reads a 0.6.0 archive", read_at("0.5.9"), query.MALFORMED_ARCHIVE)?
+    expect_status("0.5.10-rc.9", read_at("0.5.10-rc.9"), query.MALFORMED_ARCHIVE)?
+    for version in ["0.6.0", "0.10.0", "0.6.0-rc.1", "1.0.0+b.7", ""] {
+        expect_reply(version, read_at(version), one_text())?
+    }
+    Ok(())
 }
 
 // A published foo.bar/bot@1 archive, followed by independent SHA-256 vectors

@@ -16,6 +16,8 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `core-packages/*` | the core and std package images and the Store source archive | Hirsel |
 | `libexec/hirsel/hirsel-read-source` | the bounded Hirsel source archive reader | Hirsel |
 | `libexec/hirsel/hirsel-read-source.*.pin` | the source reader digest for the program target | Hirsel |
+| `libexec/hirsel/hirsel-check-library` | the confined Hirsel library checker, linked with the shipped runtime archive | Hirsel |
+| `libexec/hirsel/hirsel-check-library.toolchain` | the std and toolchain package sources the library checker reads | Hirsel |
 | `libexec/hirsel/hirsel-guest` | the self-hosted Hirsel guest producer, linked with the shipped runtime archive | Hirsel |
 | `libexec/hirsel/hirsel-guest.manifest` | the source inventory of the guest producer | Hirsel |
 | `libexec/hirsel/hirsel-guest.providers` | the source provider inventory of the guest producer | Hirsel |
@@ -138,6 +140,14 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the source reader digest for the program target",
    "path": "libexec/hirsel/hirsel-read-source.*.pin"
+  },
+  {
+   "contents": "the confined Hirsel library checker, linked with the shipped runtime archive",
+   "path": "libexec/hirsel/hirsel-check-library"
+  },
+  {
+   "contents": "the std and toolchain package sources the library checker reads",
+   "path": "libexec/hirsel/hirsel-check-library.toolchain"
   },
   {
    "contents": "the self-hosted Hirsel guest producer, linked with the shipped runtime archive",

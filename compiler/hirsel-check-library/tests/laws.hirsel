@@ -1,0 +1,336 @@
+// Archives are hand-encoded C bytes (packages §1, encoding 7).
+
+fn put(mut out: Bytes, text: String) {
+    list.push(mut out, int.narrow(string.byte_len(text)))
+    list.append(mut out, string.as_bytes(text))
+}
+
+// A library `name` 1.2.0 at minimum 0.6.0, or 0.0.0 for a toolchain name, with the already
+// encoded `bindings` rows and one member, `lib.hirsel` in module `lib`.
+fn library(name: String, count: u8, bindings: Bytes, text: String) -> Bytes {
+    let mut out = b"\x07\x00\x06\x00"
+    if !string.contains(name, "/") {
+        out[2] = 0
+    }
+    put(mut out, name)
+    list.append(
+        mut out,
+        b"\x01\x02\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10",
+    )
+    list.push(mut out, count)
+    list.append(mut out, bindings)
+    list.append(mut out, b"\x01\x0alib.hirsel\x01\x03lib")
+    put(mut out, text)
+    list.append(mut out, b"\x00\x00")
+    out
+}
+
+const LEAF: String = "fixture.test/leaf"
+
+const HEAD: String = "fixture.test/head"
+
+fn row(alias: String, name: String, tag: u8, root: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    put(mut out, alias)
+    put(mut out, name)
+    list.push(mut out, 1)
+    list.push(mut out, tag)
+    list.append(mut out, root)
+    out
+}
+
+fn checked(take contents: List[Bytes], running: String) -> Result[String, Stop] {
+    let mut roots: List[Bytes] = []
+    for c in contents {
+        list.push(mut roots, reader.package_archive.root(c))
+    }
+    let release = reader.content.Release(
+        major: 0,
+        minor: if running == "0.5.0" {
+            5
+        } else {
+            6
+        },
+        patch: 0,
+    )
+    let store = library("store", 0, [], "pub fn open() -> u64 { 7 }\n")
+    let policy = reader.content.policy(reader.content.Release(major: 0, minor: 0, patch: 0))
+    let kit = Toolchain(
+        compiler: "",
+        standard: [],
+        packages: [
+            reader.package_archive.Library(
+                root: reader.package_archive.root(store),
+                encoded: clone(store),
+                content: result.unwrap(reader.content.decode_library(store, policy, "store", true)),
+            ),
+        ],
+    )
+    check(roots, take contents, [], kit, reader.content.policy(release), running)
+}
+
+fn refusal(got: Result[String, Stop], tag: u8, text: String) -> Result[(), String] {
+    match got {
+        Ok(facts) => Error("accepted: \(facts)"),
+        Error(why) => {
+            let shown = string.lossy_utf8(why.payload)
+            if why.tag != tag || shown != text {
+                return Error("tag \(why.tag): \(shown)")
+            }
+            Ok(())
+        },
+    }
+}
+
+/// bug: a dependency is checked without its pinned source, its public functions count as the
+/// head's, or the head's reach through it is lost.
+/// oracle: only the head's one export appears, with the Clock its signature takes and the
+/// kind its call into the leaf reaches; the root is the head's content root.
+@test
+fn a_head_is_checked_against_its_pinned_dependency() -> Result[(), String] {
+    let leaf = library(LEAF, 0, [], "pub fn up(c: Clock) -> u64 { host.boot_ns(c) }\n")
+    let pinned = "\(reader.package_archive.root(leaf):x)"
+    let pin = row("leaf", LEAF, 1, reader.package_archive.root(leaf))
+    let head = library(HEAD, 1, pin, "pub fn at(c: Clock) -> u64 { leaf.lib.up(c) }\n")
+    let root = "\(reader.package_archive.root(head):x)"
+    let facts = checked([take head, take leaf], "0.6.0") ?=> |why| string.lossy_utf8(why.payload)
+    for part in [
+        "{\"authority\":{\"carried\":{\"lib/at\":{\"returns\":[],\"takes\":[\"Clock\"]}},\"reached\":{\"lib/at\":{", "\"bindings\":[[\"leaf\",\"fixture.test/leaf@1\",\"exact\",\"\(pinned)\"]]",
+        "\"header\":{\"charge\":\"charge-v1\",\"identity\":\"fixture.test/head@1\",\"min_hirsel\":\"0.6.0\",\"version\":\"1.2.0\"}",
+        "\"package\":{\"name\":\"fixture.test/head\",\"version\":\"1\"}",
+        "\"verdict\":[\"Clock\"]", "\"root\":\"\(root)\"}",
+    ] {
+        if !string.contains(facts, part) {
+            return Error("\(part) is missing from \(facts)")
+        }
+    }
+    if string.contains(facts, "lib/up\":{") {
+        return Error("the leaf's function is reported: \(facts)")
+    }
+    Ok(())
+}
+
+/// bug: a head that binds a toolchain package is checked against nothing, or against
+/// another package.
+/// oracle: the shipped `store` declares `open`, which returns u64, and nothing else.
+@test
+fn a_toolchain_binding_reaches_the_kits_package() -> Result[(), String] {
+    let store = row("store", "store", 0, [])
+    let used = library(HEAD, 1, store, "pub fn at() -> u64 { store.lib.open() }\n")
+    let facts = checked([take used], "0.6.0") ?=> |why| string.lossy_utf8(why.payload)
+    if !string.contains(facts, "\"bindings\":[[\"store\",\"store@1\",\"toolchain\"]]") {
+        return Error(facts)
+    }
+    refusal(
+        checked([library(HEAD, 1, store, "pub fn a() -> bool { store.lib.open() }\n")], "0.6.0"),
+        REJECTED,
+        "fixture.test/head@1/lib.hirsel:1:36: LANG-11: expected `bool`, found `u64`",
+    )
+}
+
+/// bug: a refusal loses the file and line it concerns, or a request the worker cannot
+/// answer is reported as the library's fault.
+/// oracle: the positions counted in the source texts and `Refusal`'s tag for each cause.
+@test
+fn refusals_name_their_source_and_cause() -> Result[(), String] {
+    refusal(
+        checked([library(HEAD, 0, [], "pub fn a() {}\npub fn b( {}\n")], "0.6.0"),
+        REJECTED,
+        "fixture.test/head@1/lib.hirsel:2:11: expected a name",
+    )?
+    refusal(
+        checked([library(HEAD, 0, [], "// é\npub fn a() -> u64 { true }\n")], "0.6.0"),
+        REJECTED,
+        "fixture.test/head@1/lib.hirsel:2:21: LANG-11: expected `u64`, found `bool`",
+    )?
+    refusal(
+        checked([library(HEAD, 0, [], "pub fn a() {}\n")], "0.5.0"),
+        MINIMUM,
+        "\u{5}\0\0\00.6.0\u{5}\0\0\00.5.0",
+    )?
+    refusal(
+        checked([library(HEAD, 1, row("runner", "runner", 0, []), "pub fn a() {}\n")], "0.6.0"),
+        UNAVAILABLE,
+        "the library checker does not carry toolchain package runner@1",
+    )
+}
+
+fn job(operation: u64) -> reader.worker.Job {
+    reader.worker.Job(
+        operation: operation,
+        raw_bytes: 5,
+        total_bytes: 8,
+        packages: 2,
+        history_bytes: 48,
+        output_bytes: 100,
+        length: 0,
+    )
+}
+
+fn words(xs: List[u64]) -> Bytes {
+    let mut out: Bytes = []
+    for x in xs {
+        list.put_word_le(mut out, x)
+    }
+    out
+}
+
+fn put_root(mut out: Bytes) {
+    list.put_word_le(mut out, 64u64)
+    list.fill(mut out, 64, b'a')
+}
+
+// The manifest of a head of `n` bytes and `children`, then history rows count `rows`.
+fn manifest(n: u64, count: u64, children: List[u64], rows: u64) -> Bytes {
+    let mut out: Bytes = []
+    put_root(mut out)
+    list.append(mut out, words([n, count]))
+    for size in children {
+        put_root(mut out)
+        list.put_word_le(mut out, size)
+    }
+    list.put_word_le(mut out, rows)
+    out
+}
+
+fn planned(data: Bytes, tag: u8, text: String) -> Result[(), String] {
+    match plan(data, job(3)) {
+        Ok(_) => Error("accepted a request over its limits"),
+        Error(why) => {
+            let shown = string.lossy_utf8(why.payload)
+            if why.tag == tag && shown == text {
+                Ok(())
+            } else {
+                Error("tag \(why.tag): \(shown)")
+            }
+        },
+    }
+}
+
+/// bug: an extent is accepted before the aggregate limit is checked, so staged bytes the
+/// caller did not fund are allocated.
+/// oracle: the limits of `job`: 5 bytes a package, 8 in all, 2 packages, 48 metadata bytes.
+@test
+fn request_limits_precede_body_reads() -> Result[(), String] {
+    let Ok(exact) = plan(manifest(5, 1, [3], 0), job(3)) else {
+        return Error("refused a request at its limits")
+    }
+    if exact.lengths != [5u64, 3] {
+        return Error("wrong extents")
+    }
+    planned(manifest(6, 0, [], 0), INPUT_LIMIT, "head content length 6 exceeds 5 bytes")?
+    planned(manifest(5, 1, [4], 0), INPUT_LIMIT, "total closure[0] content bytes 9 exceed 8 bytes")?
+    planned(manifest(1, 2, [1, 1], 0), INPUT_LIMIT, "closure count 2 exceeds limit of 2 packages")?
+    planned(
+        manifest(1, 0, [], 18446744073709551615),
+        INPUT_LIMIT,
+        "history count 18446744073709551615 exceeds 48 byte metadata limit",
+    )?
+    let mut long = manifest(1, 0, [], 1)
+    list.append(mut long, words([1]))
+    list.append(mut long, b"a")
+    list.append(mut long, words([0, 0]))
+    put_root(mut long)
+    planned(long, INPUT_LIMIT, "history metadata size 49 exceeds 48 bytes")?
+    let mut cut = manifest(5, 0, [], 0)
+    list.push(mut cut, 0)
+    planned(cut, REJECTED, "trailing bytes in check request")
+}
+
+fn stream(data: Bytes, lengths: List[u64]) -> Result[List[Bytes], Stop] waits {
+    let mut at = 0u64
+    staged(
+        lengths,
+        scoped fn(mut buf: Bytes, n: u64) -> bool waits {
+            if n > list.len(data) - at {
+                return false
+            }
+            list.append(mut buf, list.slice(data, at, at + n))
+            at += n
+            true
+        },
+    )
+}
+
+/// bug: a producer that stops early, overruns an extent or adds one is checked as complete.
+/// oracle: the producer frames: u32 length and bytes, 0 at an extent's end, all ones last.
+@test
+fn a_staged_library_must_match_its_declared_bytes() -> Result[(), String] waits {
+    let whole =
+        b"\x02\x00\x00\x00ab\x01\x00\x00\x00c\x00\x00\x00\x00\x01\x00\x00\x00d\x00\x00\x00\x00\xff\xff\xff\xff"
+    let Ok(got) = stream(whole, [3, 1]) else {
+        return Error("refused a whole stream")
+    }
+    if got != [b"abc", b"d"] {
+        return Error("wrong staged bytes")
+    }
+    let wrong: List[List[u64]] = [[4, 1], [2, 1], [3, 2]]
+    for lengths in wrong {
+        if result.is_ok(stream(whole, lengths)) {
+            return Error("accepted wrong extents")
+        }
+    }
+    if result.is_ok(stream(whole, [3])) || result.is_ok(stream(whole, [3, 1, 0])) {
+        return Error("accepted another library count")
+    }
+    for end in 0u64 .. list.len(whole) {
+        if result.is_ok(stream(list.slice(whole, 0, end), [3, 1])) {
+            return Error("accepted a stream cut at \(end)")
+        }
+    }
+    Ok(())
+}
+
+fn text32(mut out: Bytes, texts: List[String]) {
+    for text in texts {
+        let n: u32 = int.narrow(string.byte_len(text))
+        list.put_word_le(mut out, n)
+        list.append(mut out, string.as_bytes(text))
+    }
+}
+
+const FACTS: String =
+    "{\"authority\":{\"carried\":{\"m.f\":{\"returns\":[],\"takes\":[\"Clock\"]}},\"reached\":{\"m.f\":{\"contained\":[\"Exec\"],\"kinds\":[\"Net\"],\"operations\":[\"net.connect\"],\"provided\":[],\"unresolved\":\"why\"}},\"verdict\":[\"Net\"]},\"bindings\":[[\"a\",\"store@1\",\"toolchain\"],[\"b\",\"x.y/b@1\",\"exact\",\"01\"],[\"c\",\"x.y/c@1\",\"floor\",\"02\",\"1.3.0\"]],\"header\":{\"charge\":\"charge-v1\",\"identity\":\"x.y/h@1\",\"min_hirsel\":\"0.6.0\",\"version\":\"1.2.0\"},\"interface\":{\"modules\":[{\"doc\":null,\"extends_core\":true,\"items\":[{\"definition\":\"d\",\"doc\":\"hi\\n\",\"kind\":\"fn\",\"name\":\"f\",\"signature\":\"s\"}],\"path\":[\"m\",\"n\"]}],\"package\":{\"name\":\"x.y/h\",\"version\":\"1.2.0\"},\"version\":1},\"root\":\"ab\"}"
+
+/// bug: a reply field is written out of the order `core.compiler_reply` reads it, so a
+/// program reads one fact as another.
+/// oracle: that decoder's field order, spelled out by hand for facts that use every case.
+@test
+fn the_reply_follows_the_decoders_layout() -> Result[(), String] {
+    let mut want: Bytes = []
+    text32(mut want, ["ab", "x.y/h@1", "1.2.0", "0.6.0", "charge-v1"])
+    list.append(mut want, b"\x03\x00\x00\x00\x00")
+    text32(mut want, ["a", "store@1"])
+    list.push(mut want, 1)
+    text32(mut want, ["b", "x.y/b@1", "01"])
+    list.push(mut want, 2)
+    text32(mut want, ["c", "x.y/c@1", "02", "1.3.0"])
+    list.append(mut want, b"\x01\x00\x00\x00")
+    text32(mut want, ["x.y/h", "1.2.0"])
+    list.append(mut want, b"\x01\x00\x00\x00\x02\x00\x00\x00")
+    text32(mut want, ["m", "n"])
+    list.append(mut want, b"\x01\x00\x01\x00\x00\x00")
+    text32(mut want, ["d", "f", "fn", "s"])
+    list.push(mut want, 1)
+    text32(mut want, ["hi\n"])
+    list.append(mut want, b"\x01\x00\x00\x00")
+    text32(mut want, ["m.f"])
+    list.append(mut want, b"\x01\x00\x00\x00")
+    text32(mut want, ["Clock"])
+    list.append(mut want, b"\x00\x00\x00\x00\x01\x00\x00\x00")
+    text32(mut want, ["m.f"])
+    list.append(mut want, b"\x01\x00\x00\x00")
+    text32(mut want, ["Net"])
+    list.append(mut want, b"\x01\x00\x00\x00")
+    text32(mut want, ["net.connect"])
+    list.append(mut want, b"\x00\x00\x00\x00\x01\x00\x00\x00")
+    text32(mut want, ["Exec"])
+    list.push(mut want, 1)
+    text32(mut want, ["why"])
+    list.append(mut want, b"\x03\x01\x00\x00\x00")
+    text32(mut want, ["Net", std.sha256.hex(string.as_bytes(FACTS)), FACTS, "cc"])
+    if checked_reply(FACTS, "cc") != want {
+        return Error("wrong reply layout")
+    }
+    Ok(())
+}

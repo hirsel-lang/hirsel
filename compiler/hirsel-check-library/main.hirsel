@@ -1,0 +1,118 @@
+// The library check worker, run as `<exe> __check-library` for operations 2 and 3. Its input
+// is the kit's toolchain file, then the frame every compiler worker reads. A frame
+// that breaks the worker contract, or any other argument list, exits 2.
+
+const WORKER_ARG: String = "__check-library"
+
+const ADMITTED: u8 = 255
+
+fn malformed(err: Stderr) -> Exit waits {
+    let _ = stderr.write(err, "hirsel-check-library: malformed check request\n")
+    Exit(status: 2)
+}
+
+fn payload(input: Stdin, job: reader.worker.Job) -> Result[Option[Bytes], stdin.StdinError] waits {
+    let mut data: Bytes = []
+    if !reader.worker.fill(input, mut data, job.length)? {
+        return Ok(None)
+    }
+    Ok(Some(take data))
+}
+
+/// Reads and checks the payload's libraries and returns the reply payload.
+fn serve(
+    input: Stdin,
+    out: Stdout,
+    take data: Bytes,
+    job: reader.worker.Job,
+    packed: Bytes,
+) -> Result[Bytes, Stop] waits {
+    let Plan(
+        roots: take roots,
+        starts: take starts,
+        lengths: take lengths,
+        history: take history,
+    ) = plan(data, job)?
+    let contents = if job.operation == 2 {
+        let mut parts: List[Bytes] = []
+        for i in 0u64 .. list.len(starts) {
+            list.push(mut parts, clone(list.slice(data, starts[i], starts[i] + lengths[i])))
+        }
+        take parts
+    } else {
+        stdout.write_bytes(out, [ADMITTED])
+            ?=> |_| stop(UNAVAILABLE, "check worker lost its reply stream")
+        staged(
+            lengths,
+            scoped fn(mut buf: Bytes, n: u64) -> bool waits {
+                let end = list.len(buf) + n
+                match reader.worker.fill(input, mut buf, end) {
+                    Ok(full) => full,
+                    Error(_) => false,
+                }
+            },
+        )?
+    }
+    drop(take data)
+    let (running, spelled) = reader.worker.running()
+    let policy = reader.content.policy(running)
+    let kit = toolchain(packed)
+    let facts = check(roots, take contents, history, kit, policy, spelled)?
+    let reply = checked_reply(facts, kit.compiler)
+    if list.len(reply) > job.output_bytes {
+        return Error(stop(OUTPUT_LIMIT, "check reply exceeds \(job.output_bytes) bytes"))
+    }
+    Ok(take reply)
+}
+
+pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    let named = match args.get(argv, 0) {
+        Some(arg) => args.len(argv) == 1 && arg == WORKER_ARG,
+        None => false,
+    }
+    if !named {
+        let _ = stderr.write(
+            err,
+            "hirsel-check-library: expected the single argument __check-library\n",
+        )
+        return Error(Exit(status: 2))
+    }
+    let mut size: Bytes = list.with_capacity(8)
+    let Ok(true) = reader.worker.fill(input, mut size, 8) else {
+        return Error(malformed(err))
+    }
+    let mut packed: Bytes = []
+    let Ok(true) = reader.worker.fill(input, mut packed, list.word_le(size, 0)) else {
+        return Error(malformed(err))
+    }
+    let mut header: Bytes = list.with_capacity(reader.worker.HEADER)
+    let Ok(true) = reader.worker.fill(input, mut header, reader.worker.HEADER) else {
+        return Error(malformed(err))
+    }
+    let job = reader.worker.job(header)
+    if job.operation != 2 && job.operation != 3 {
+        return Error(malformed(err))
+    }
+    let reply = if job.length > payload_limit(job) {
+        Error(stop(INPUT_LIMIT, "check request exceeds its limits"))
+    } else {
+        let Ok(Some(take data)) = payload(input, job) else {
+            return Error(malformed(err))
+        }
+        serve(input, out, take data, job, packed)
+    }
+    match take reply {
+        Ok(data) => reader.worker.answer(out, 0, data) ?=> |_| Exit(status: 2),
+        Error(why) => {
+            if why.tag == INPUT_LIMIT || why.tag == OUTPUT_LIMIT {
+                let _ = stderr.write(
+                    err, "hirsel-check-library: \(string.lossy_utf8(why.payload))\n",
+                )
+                reader.worker.answer(out, why.tag, b"") ?=> |_| Exit(status: 2)
+            } else {
+                reader.worker.answer(out, why.tag, why.payload) ?=> |_| Exit(status: 2)
+            }
+        },
+    }
+    Ok(())
+}

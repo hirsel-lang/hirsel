@@ -1536,6 +1536,7 @@ refuses startup with status 103 and the lines of
 [Launcher services](../../docs/spec/launch.md#launcher-services). The grant is
 handle 16.
 
+The global ELF function `hirsel_core_compiler_open` marks op 252.
 `hirsel_core_host_io(ctx, 252, 16, 0, operation, site)` opens one call. It makes
 a Unix stream pair and sends the operation as one byte on the bound stream,
 with the supervisor's end as an `SCM_RIGHTS` descriptor. Operation 3 makes a

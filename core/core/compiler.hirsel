@@ -149,20 +149,90 @@ pub type Refusal =
     | Unavailable(String)
     | Internal(String)
 
-// This private row receives only component lengths and bytes. It writes one
-// complete reply to the empty owned carrier before returning its refusal tag.
-fn check(c: Compiler, request: Bytes, mut reply: Bytes) -> u64 waits
+// Open a stream on which the launcher's compiler worker serves one operation:
+// 1 limits, 2 check, 4 archive.
+fn open_call(c: Compiler, operation: u64) -> Result[Socket, ()] waits
 
+// Open the producer stream and the call stream of one staged admission.
 fn open_library_input(c: Compiler) -> Result[(Socket, Socket), ()] waits
 
-fn check_input(c: Compiler, take receiver: Socket, manifest: Bytes, mut reply: Bytes) -> u64 waits
+fn no_reply(mut reply: Bytes) -> u64 {
+    list.clear(mut reply)
+    list.append(mut reply, b"the compiler worker closed the call without a reply")
+    9
+}
+
+fn receive_reply(mut input: ReadHalf, mut into: Bytes, size: u64) -> Result[(), NetError] waits {
+    while list.len(into) < size {
+        let have = list.len(into)
+        let next = order.min(size - have, order.max(have, 65536))
+        list.reserve(mut into, next)
+        if host.recv_bounded(mut input, mut into, next, Never)? == 0 {
+            return Error(Reset)
+        }
+    }
+    Ok(())
+}
+
+// Send `head` and `body` as one request, then read its tag and reply bytes. A worker may
+// refuse before it reads the whole request, so a failed send still reads the reply.
+fn exchange(take call: Socket, head: Bytes, body: Bytes, mut reply: Bytes) -> u64 waits {
+    let (take reading, take writing) = net.split(take call)
+    let mut input = take reading
+    let mut output = take writing
+    let mut first: Bytes = list.with_capacity(8 + list.len(head))
+    list.put_word_le(mut first, list.len(head) + list.len(body))
+    list.append(mut first, head)
+    let start = list.len(first)
+    let end = start + list.len(body)
+    let mut sent = 0u64
+    while sent < end {
+        let from = if sent < start {
+            sent
+        } else {
+            start
+        }
+        let next = host.send_pair(
+            mut output,
+            list.slice(first, from, start),
+            list.slice(body, sent - from, list.len(body)),
+            Never,
+        )
+        match next {
+            Ok(n) if n > 0 => {
+                sent += n
+            },
+            _ => break,
+        }
+    }
+    let mut header: Bytes = list.with_capacity(9)
+    let Ok(()) = receive_reply(mut input, mut header, 9) else {
+        return no_reply(mut reply)
+    }
+    let Ok(()) = receive_reply(mut input, mut reply, list.word_le(header, 1)) else {
+        return no_reply(mut reply)
+    }
+    int.widen(header[0u64])
+}
+
+fn check(c: Compiler, request: Bytes, mut reply: Bytes) -> u64 waits {
+    let operation: u64 = if list.is_empty(request) {
+        1
+    } else {
+        2
+    }
+    let Ok(take call) = compiler.open_call(c, operation) else {
+        return no_reply(mut reply)
+    }
+    exchange(take call, b"", request, mut reply)
+}
 
 /// Create the endpoints for one staged admission.
 pub fn library_input(c: Compiler) -> Result[(LibraryProducer, LibraryInput), Refusal] waits {
-    let Ok((take producer, take receiver)) = open_library_input(c) else {
+    let Ok((take producer, take call)) = compiler.open_library_input(c) else {
         return Error(Unavailable("compiler library input unavailable"))
     }
-    Ok((LibraryProducer(socket: take producer), LibraryInput(socket: take receiver)))
+    Ok((LibraryProducer(socket: take producer), LibraryInput(socket: take call)))
 }
 
 fn library_input_credit(mut writer: LibraryWriter) -> Result[(), NetError] waits {
@@ -257,7 +327,15 @@ fn read_archive(
     request: Bytes,
     limit: u64,
     mut reply: Bytes,
-) -> u64 waits
+) -> u64 waits {
+    let Ok(take call) = compiler.open_call(c, 4) else {
+        return no_reply(mut reply)
+    }
+    let mut head: Bytes = list.with_capacity(16 + list.len(request))
+    list.put_word_le(mut head, limit)
+    put_bytes(mut head, request)
+    exchange(take call, head, content, mut reply)
+}
 
 /// Read one UTF-8 member by its canonical relative path in a library's C bytes.
 /// The caller verifies the release root before reading. The limit is in bytes.
@@ -611,7 +689,7 @@ pub fn check_library_input(
     put_history(mut data, manifest.history)?
     let LibraryInput(socket: take socket) = take input
     let mut reply: Bytes = list.new()
-    let tag = check_input(c, take socket, data, mut reply)
+    let tag = exchange(take socket, b"", data, mut reply)
     check_reply(tag, take reply)
 }
 

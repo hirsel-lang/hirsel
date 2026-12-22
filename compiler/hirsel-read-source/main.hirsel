@@ -1,99 +1,89 @@
-// The archive source worker. Run as `<exe> __read-source`, it reads one request from
-// standard input: seven little-endian u64 words (content limit, reply limit, request length,
-// content length, and the major, minor and patch of the release reading the archive), the
-// request, the C bytes, then end of input. It answers on standard output with exit status 0,
-// or exits with the status that refuses the request. A frame that breaks those rules, or any
-// other argument list, exits 2.
+// The archive source worker, run as `<exe> __read-source` for operation 4. The payload is a
+// u64 reply limit, a u64 request length, the request and the C bytes. A frame that breaks
+// those rules, or any other argument list, exits 2.
 
 pub const WORKER_ARG: String = "__read-source"
 
 /// The longest request: an operation byte, two window coordinates and a member path.
 pub const MAX_REQUEST: u64 = 1041
 
-const HEADER: u64 = 56
+const OPERATION: u64 = 4
 
-const RELEASE_MAX: u64 = 4294967295
+const PREFIX: u64 = 16
 
-/// Answer one framed request: the reply bytes, or the exit status refusing it.
-pub fn serve(frame: Bytes) -> Result[Bytes, u8] {
-    if list.len(frame) < HEADER {
-        return Error(2)
+const INPUT_LIMIT: u8 = 3
+
+const BAD_FRAME: u8 = 255
+
+/// Answer one payload read by the release `running`: the reply bytes or the refusal tag.
+fn serve(payload: Bytes, job: worker.Job, running: content.Release) -> Result[Bytes, u8] {
+    if list.len(payload) < PREFIX {
+        return Error(BAD_FRAME)
     }
-    let content_limit: u64 = list.word_le(frame, 0)
-    let limit: u64 = list.word_le(frame, 8)
-    let request_len: u64 = list.word_le(frame, 16)
-    let content_len: u64 = list.word_le(frame, 24)
-    if request_len > MAX_REQUEST || content_len > content_limit {
-        return Error(2)
+    let limit: u64 = list.word_le(payload, 0)
+    let request_len: u64 = list.word_le(payload, 8)
+    if request_len > MAX_REQUEST || request_len > list.len(payload) - PREFIX {
+        return Error(BAD_FRAME)
     }
-    let major: u64 = list.word_le(frame, 32)
-    let minor: u64 = list.word_le(frame, 40)
-    let patch: u64 = list.word_le(frame, 48)
-    if major > RELEASE_MAX || minor > RELEASE_MAX || patch > RELEASE_MAX {
-        return Error(2)
+    let start = PREFIX + request_len
+    if list.len(payload) - start > job.raw_bytes {
+        return Error(INPUT_LIMIT)
     }
-    let p = content.policy(content.Release(
-        major: int.narrow(major),
-        minor: int.narrow(minor),
-        patch: int.narrow(patch),
-    ))
-    if list.len(frame) - HEADER != request_len + content_len {
-        return Error(2)
-    }
-    let request = clone(list.slice(frame, HEADER, HEADER + request_len))
-    let data = clone(list.slice(frame, HEADER + request_len, list.len(frame)))
-    let Ok(archive) = content.decode(data, p) else {
+    let request = clone(list.slice(payload, PREFIX, start))
+    let data = clone(list.slice(payload, start, list.len(payload)))
+    let Ok(archive) = content.decode(data, content.policy(running)) else {
         return Error(query.MALFORMED_ARCHIVE)
     }
-    query.answer(data, archive, request, limit)
+    let most = if limit < job.output_bytes {
+        limit
+    } else {
+        job.output_bytes
+    }
+    query.answer(data, archive, request, most)
 }
 
-// The whole request, refused once it is longer than its header allows.
-fn read_frame(input: Stdin) -> Result[Bytes, u8] waits {
-    let mut frame: Bytes = list.new()
-    loop {
-        let mut chunk: Bytes = list.with_capacity(65536)
-        let Ok(n) = stdin.read(input, mut chunk, Never) else {
-            return Error(2)
-        }
-        if n == 0 {
-            return Ok(take frame)
-        }
-        list.append(mut frame, list.slice(chunk, 0, n))
-        if list.len(frame) >= HEADER {
-            let content_limit: u64 = list.word_le(frame, 0)
-            let request_len: u64 = list.word_le(frame, 16)
-            let content_len: u64 = list.word_le(frame, 24)
-            if request_len > MAX_REQUEST || content_len > content_limit {
-                return Error(2)
-            }
-            if list.len(frame) - HEADER > request_len + content_len {
-                return Error(2)
-            }
-        }
-    }
+fn malformed(err: Stderr) -> Exit waits {
+    let _ = stderr.write(err, "hirsel-read-source: malformed source request\n")
+    Exit(status: 2)
 }
 
 pub fn main(argv: Args, input: Stdin, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    let Some(arg) = args.get(argv, 0) else {
-        return Error(Exit(status: 2))
+    let named = match args.get(argv, 0) {
+        Some(arg) => args.len(argv) == 1 && arg == WORKER_ARG,
+        None => false,
     }
-    if args.len(argv) != 1 || arg != WORKER_ARG {
+    if !named {
         let _ = stderr.write(err, "hirsel-read-source: expected the single argument __read-source\n")
         return Error(Exit(status: 2))
     }
-    let frame = match read_frame(input) {
-        Ok(take f) => f,
-        Error(status) => {
-            let _ = stderr.write(err, "hirsel-read-source: malformed source request\n")
-            return Error(Exit(status: int.widen(status)))
-        }
+    let mut header: Bytes = list.with_capacity(worker.HEADER)
+    let Ok(true) = worker.fill(input, mut header, worker.HEADER) else {
+        return Error(malformed(err))
     }
-    match serve(frame) {
-        Ok(reply) => {
-            stdout.write_bytes(out, reply) ?=> |_| Exit(status: 2)
-            Ok(())
-        }
-        Error(status) => Error(Exit(status: int.widen(status))),
+    let job = worker.job(header)
+    if job.operation != OPERATION {
+        return Error(malformed(err))
     }
+    let (running, _) = worker.running()
+    let reply = if job.length > PREFIX + MAX_REQUEST && job.length - PREFIX - MAX_REQUEST > job.raw_bytes {
+        Error(INPUT_LIMIT)
+    } else {
+        let mut payload: Bytes = []
+        let Ok(true) = worker.fill(input, mut payload, job.length) else {
+            return Error(malformed(err))
+        }
+        let Ok(true) = worker.ended(input) else {
+            return Error(malformed(err))
+        }
+        serve(payload, job, running)
+    }
+    match reply {
+        Ok(data) => worker.answer(out, 0, data) ?=> |_| Exit(status: 2),
+        Error(tag) => if tag == BAD_FRAME {
+            return Error(malformed(err))
+        } else {
+            worker.answer(out, tag, b"") ?=> |_| Exit(status: 2)
+        },
+    }
+    Ok(())
 }

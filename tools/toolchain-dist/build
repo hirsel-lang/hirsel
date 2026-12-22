@@ -202,6 +202,10 @@ def check_glibc_elfs(elfs, required, *, target=HOST_TARGET):
 
 
 X86_64 = 'x86_64-unknown-linux-gnu'
+READER = 'hirsel-read-source'
+CHECKER = 'hirsel-check-library'
+# Packages a library may not bind: the compiler and the programs built on it.
+UNCHECKED = {'git_core', 'hcompiler', 'runner', 'runner_driver', 'workspace_analysis'}
 
 
 def baseline_cpu(target):
@@ -326,19 +330,29 @@ def assemble(output, work):
     registration_path.write_text(json.dumps(registration, separators=(',', ':')))
     hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
     hdata.programs(compiler, scratch, 'linux', output=output / 'libexec/hirsel')
-    # Register the source reader. Neither tool holds Compiler. Direct writes
-    # only inside the checkout, so both build into the scratch directory.
-    built = scratch / 'hirsel-read-source'
-    binder = scratch / 'hirsel-pin-source'
-    standalone = shutil.copytree(ROOT / 'compiler' / binder.name, scratch / 'binder')
-    for package, program in ((ROOT / 'compiler' / built.name, built), (standalone, binder)):
-        subprocess.run([compiler, 'build', os.path.relpath(package, ROOT), '--no-debug-bundle',
-                        '-o', os.path.relpath(program, ROOT)],
+    # Direct writes only inside the checkout, so these build into the scratch directory.
+    def program(package, name, *options):
+        subprocess.run([compiler, 'build', f'compiler/{package}', '--no-debug-bundle', *options,
+                        '-o', os.path.relpath(scratch / name, ROOT)],
                        cwd=ROOT, env=env, stdout=subprocess.DEVNULL, check=True)
-    reader = output / 'libexec/hirsel' / built.name
-    shutil.copy2(built, reader)
-    with reader.open('rb') as source, reader.with_suffix(f'.{X86_64}.pin').open('wb') as pin:
-        subprocess.run([binder, str(reader.stat().st_size)], stdin=source, stdout=pin, env=env, check=True)
+        return scratch / name
+    streams = [word for grant in ('Stdin', 'Stdout', 'Stderr') for word in ('--grant', grant)]
+    shutil.copy2(program(READER, READER), output / 'libexec/hirsel' / READER)
+    shutil.copy2(program(CHECKER, CHECKER, *streams), output / 'libexec/hirsel' / CHECKER)
+    binder = program(CHECKER, 'bind', '--entry', 'local/hirsel_check_library@0/main/bind', *streams)
+    bind_toolchain(output, binder, env)
+
+
+def bind_toolchain(output, binder, env):
+    """Write the toolchain file the library checker reads before each request."""
+    version = subprocess.check_output([output / 'hirsel', '--version'], env=env)
+    packages = [path for path in sorted((output / 'core-packages').glob('*.hpkg'))
+                if path.name.rpartition('-')[0] not in UNCHECKED]
+    parts = [version, (output / 'toolchain/std@1.capture').read_bytes(),
+             *(path.read_bytes() for path in packages)]
+    framed = b''.join(len(part).to_bytes(8, 'little') + part for part in parts)
+    bound = subprocess.run([binder], input=framed, stdout=subprocess.PIPE, env=env, check=True).stdout
+    (output / 'libexec/hirsel' / f'{CHECKER}.toolchain').write_bytes(bound)
 
 
 def sha256(path):
@@ -562,18 +576,15 @@ def produce_docs_sidecar(output, release_tag, commit, *, producer, signing_key=N
     return output / 'share/hirsel/docs/manifest.v1'
 
 
-def check_reader(prefix, target):
-    reader = prefix / 'libexec/hirsel/hirsel-read-source'
-    pin = reader.with_suffix(f'.{target}.pin')
-    if not os.access(reader, os.X_OK) or not reader.is_file() or not pin.is_file():
-        raise SystemExit(f'missing source reader or registration for {target}')
+def register_reader(prefix, target):
+    """Write the digest of the stamped source reader."""
+    reader = prefix / 'libexec/hirsel' / READER
     with reader.open('rb') as binary:
         digest = hashlib.sha256((16).to_bytes(8, 'little') + b'hirsel.worker.v1'
                                 + reader.stat().st_size.to_bytes(8, 'little'))
         for chunk in iter(lambda: binary.read(1 << 20), b''):
             digest.update(chunk)
-    if pin.read_bytes() != digest.digest():
-        raise SystemExit(f'source reader registration mismatch for {target}')
+    reader.with_suffix(f'.{target}.pin').write_bytes(digest.digest())
 
 
 def release_images(work):
@@ -591,20 +602,22 @@ def release_images(work):
     return work / 'release-images'
 
 
-def stamp(images, compiler, tag, *, darwin):
-    if compiler.is_symlink() or not compiler.is_file():
-        raise ValueError(f'expected a regular compiler at {compiler}')
+def stamp(images, image, tag, *, darwin):
+    if image.is_symlink() or not image.is_file():
+        raise ValueError(f'expected a regular image at {image}')
     # Keep hard-linked inputs untouched, even if signing fails.
-    with tempfile.TemporaryDirectory(prefix='.release-version-', dir=compiler.parent) as raw:
-        copy = Path(raw) / compiler.name
+    with tempfile.TemporaryDirectory(prefix='.release-version-', dir=image.parent) as raw:
+        # The stamping tool reads the image it is to stamp as ./hirsel.
+        shutil.copyfile(image, Path(raw) / 'hirsel')
+        copy = Path(raw) / 'stamped'
         with copy.open('xb') as output:
-            subprocess.run([images, 'stamp', tag], cwd=compiler.parent, stdout=output, check=True)
-        shutil.copystat(compiler, copy)
+            subprocess.run([images, 'stamp', tag], cwd=raw, stdout=output, check=True)
+        shutil.copystat(image, copy)
         if darwin:
             subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none',
-                            '--identifier', 'hirsel', copy], check=True)
+                            '--identifier', image.name, copy], check=True)
             subprocess.run(['/usr/bin/codesign', '--verify', '--strict', copy], check=True)
-        copy.replace(compiler)
+        copy.replace(image)
 
 
 def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGET,
@@ -618,6 +631,9 @@ def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGE
     build_record = output / 'hirsel-build.json'
     try:
         stamp(images, output / "hirsel", release_tag, darwin=darwin_llvm is not None)
+        workers = (READER,) if darwin_llvm is not None else (READER, CHECKER)
+        for worker in workers:
+            stamp(images, output / 'libexec/hirsel' / worker, release_tag, darwin=darwin_llvm is not None)
         # Package resolution checks the installed version against the compiler stamp.
         # Complete the record after the compiler produces the packs and optional docs.
         build_record.write_text(json.dumps({'version': version}, indent=2) + '\n')
@@ -628,7 +644,7 @@ def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGE
             trust_root=docs_trust_root,
             trust_keys=docs_trust_keys,
         )
-        check_reader(output, target)
+        register_reader(output, target)
         # Remote execution preserves executability but not the read-only bits.
         (output / 'libexec/hirsel/hirsel-precompile').chmod(0o555)
         inventory = inventory_at(PRODUCT, target, output)

@@ -508,10 +508,12 @@ SemVer, a label, or a valid proof from another scope's registry cannot establish
 Exact pins require the matching child's C; toolchain bindings come from the installed
 toolchain. No native linking, foreign initialization, package tests or publisher code run.
 
-The worker is the toolchain's pinned guest producer, the same executable that evaluates
-compile-time code. It checks the head over the closure from the request's bytes and the
-installed standard sources alone: it reads no package image, writes none and opens no
-remote.
+The worker is the toolchain's library checker, `hirsel-check-library`. It checks the head
+over the closure from two inputs: the request's bytes, and the toolchain file installed
+beside it, which holds the standard sources and the toolchain packages that a library may
+bind. It reads no package image, writes none and opens no remote. A binding to any other
+toolchain package is `Unavailable`. `read_source` and the source index run in a separate
+reader, `hirsel-read-source`, which has no toolchain file.
 
 Return bindings in C order. `InterfaceV1` is the unfiltered interface projection of
 `hirsel inspect --interface --json` for the head package (version, package, modules with

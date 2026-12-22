@@ -143,15 +143,9 @@ def build(output, work, archives, images):
         shutil.copy2(llvm / name, output / name)
     hdata.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
-    # Register the final signed executable. Neither tool holds Compiler.
     reader = output / 'libexec/hirsel/hirsel-read-source'
-    binder = scratch / 'hirsel-pin-source'
-    standalone = shutil.copytree(ROOT / 'compiler' / binder.name, scratch / 'binder')
-    for package, program in ((ROOT / 'compiler' / reader.name, reader), (standalone, binder)):
-        run([output / 'hirsel', 'build', package, '--no-debug-bundle',
-             '-o', program], env=install, stdout=subprocess.DEVNULL)
-    with reader.open('rb') as source, reader.with_suffix(f'.{TARGET}.pin').open('wb') as pin:
-        run([binder, str(reader.stat().st_size)], stdin=source, stdout=pin, env=install)
+    run([output / 'hirsel', 'build', ROOT / 'compiler' / reader.name, '--no-debug-bundle',
+         '-o', reader], env=install, stdout=subprocess.DEVNULL)
     pack_host = output / 'libexec/hirsel/pack_host'
     shutil.copy2(pack, pack_host)
     run(['/usr/bin/codesign', '--force', '--sign', '-', pack_host])

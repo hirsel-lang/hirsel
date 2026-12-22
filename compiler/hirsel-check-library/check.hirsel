@@ -1,0 +1,334 @@
+const LIMIT: u64 = 67108864
+
+const WINDOW: u64 = 134217728
+
+const STANDARD: String = "std@1"
+
+/// The kit's compiler identity, std capture and the packages a library may bind.
+type Toolchain {
+    compiler: String,
+    standard: Bytes,
+    packages: List[reader.package_archive.Library]
+}
+
+fn admit(
+    mut seen: Map[Bytes, bool],
+    claimed: Bytes,
+    take raw: Bytes,
+    policy: reader.content.Policy,
+    running: String,
+) -> Result[reader.package_archive.Library, Stop] {
+    let root = reader.package_archive.root(raw)
+    if root != claimed {
+        return Error(rejected(
+            "root mismatch: expected sha256:\(claimed:x), computed sha256:\(root:x)",
+        ))
+    }
+    if option.is_some(map.get(seen, root)) {
+        return Error(rejected("duplicate package root sha256:\(root:x)"))
+    }
+    if let Some(r) = reader.content.unsatisfied_minimum(raw, policy.running) {
+        let mut payload: Bytes = []
+        put_text(mut payload, "\(r.major).\(r.minor).\(r.patch)")
+        put_text(mut payload, running)
+        return Error(Stop(tag: MINIMUM, payload: take payload))
+    }
+    let content = reader.content.decode_verified(raw, policy, "sha256:\(root:x)")
+        ?=> |why| rejected("content sha256:\(root:x): \(why)")
+    map.insert(mut seen, clone(root), true)
+    Ok(reader.package_archive.Library(root: take root, encoded: take raw, content: take content))
+}
+
+fn pin(lib: reader.package_archive.Library, b: reader.content.Bound) -> Bytes {
+    clone(list.slice(lib.encoded, b.pin, b.pin + 32))
+}
+
+fn release_row(lib: reader.package_archive.Library) -> registry.manifest.Library {
+    let c = view lib.content
+    let mut links: List[registry.manifest.Link] = []
+    for b in c.bindings {
+        list.push(
+            mut links,
+            registry.manifest.Link(
+                alias: clone(b.alias),
+                id: "\(b.name)@\(b.major)",
+                tested: if b.tag == 0 {
+                    ""
+                } else {
+                    "\(pin(lib, b):x)"
+                },
+                floor: if b.tag == 2 {
+                    "\(b.major).\(b.minor).\(b.patch)"
+                } else {
+                    ""
+                },
+            ),
+        )
+    }
+    let core = "\(c.major).\(c.minor).\(c.patch)"
+    registry.manifest.Library(
+        root: "\(lib.root:x)",
+        id: reader.package_archive.identity(lib),
+        version: if string.is_empty(c.pre) {
+            take core
+        } else {
+            "\(core)-\(c.pre)"
+        },
+        minimum: "\(c.minimum.major).\(c.minimum.minor).\(c.minimum.patch)",
+        links: take links,
+    )
+}
+
+/// Decodes the body `bind` wrote. The kit's own packages meet its release, so their minimums
+/// are not compared with it.
+fn toolchain(body: Bytes) -> Toolchain {
+    let policy = reader.content.policy(reader.content.Release(major: 0, minor: 0, patch: 0))
+    let mut raw: Bytes = []
+    result.unwrap(std.zstd.decode(mut raw, body, LIMIT, WINDOW))
+    let mut parts: List[Bytes] = []
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let n: u64 = list.word_le(raw, at)
+        list.push(mut parts, clone(list.slice(raw, at + 8, at + 8 + n)))
+        at += 8 + n
+    }
+    let mut packages: List[reader.package_archive.Library] = []
+    while list.len(parts) > 2 {
+        let part = option.unwrap(list.pop(mut parts))
+        let content = result
+            .unwrap(reader.content.decode_library(part, policy, "toolchain package", true))
+        list.push(
+            mut packages,
+            reader.package_archive.Library(
+                root: reader.package_archive.root(part),
+                encoded: take part,
+                content: take content,
+            ),
+        )
+    }
+    let standard = option.unwrap(list.pop(mut parts))
+    let compiler = result.unwrap(string.from_utf8(option.unwrap(list.pop(mut parts))))
+    Toolchain(compiler: take compiler, standard: take standard, packages: take packages)
+}
+
+/// Adds the toolchain packages `libraries` reach and reports whether they reach std.
+fn add_toolchain(
+    mut libraries: List[reader.package_archive.Library],
+    shipped: List[reader.package_archive.Library],
+) -> Result[bool, Stop] {
+    let mut owners: Map[String, Bytes] = map.new()
+    for lib in libraries {
+        let id = reader.package_archive.identity(lib)
+        if let Some(other) = map.get(owners, id) {
+            return Error(rejected(
+                "\(id) is bound to both sha256:\(other:x) and sha256:\(lib.root:x)",
+            ))
+        }
+        map.insert(mut owners, take id, clone(lib.root))
+    }
+    let mut standard = false
+    let mut next = 0u64
+    while next < list.len(libraries) {
+        let mut wanted: List[(String, Option[Bytes])] = []
+        for b in libraries[next].content.bindings {
+            let root = if b.tag == 0 {
+                None
+            } else {
+                Some(pin(libraries[next], b))
+            }
+            list.push(mut wanted, ("\(b.name)@\(b.major)", take root))
+        }
+        next += 1
+        for (id, root) in wanted {
+            if id == STANDARD {
+                standard = true
+                continue
+            }
+            if let Some(owner) = map.get(owners, id) {
+                if let Some(r) = root {
+                    if r != owner {
+                        return Error(rejected(
+                            "\(id) is bound to both sha256:\(owner:x) and sha256:\(r:x)",
+                        ))
+                    }
+                }
+                continue
+            }
+            let mut found = false
+            for lib in shipped {
+                if reader.package_archive.identity(lib) == id {
+                    map.insert(mut owners, clone(id), clone(lib.root))
+                    list.push(mut libraries, clone(lib))
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                return Error(stop(
+                    UNAVAILABLE, "the library checker does not carry toolchain package \(id)",
+                ))
+            }
+        }
+    }
+    Ok(standard)
+}
+
+fn root_module(name: String) -> String {
+    let mut out: Bytes = []
+    for b in string.as_bytes(name) {
+        if b == b'/' {
+            list.clear(mut out)
+        } else {
+            list.push(
+                mut out,
+                if b == b'-' {
+                    b'_'
+                } else {
+                    b
+                },
+            )
+        }
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn verified(lib: reader.package_archive.Library) -> Result[hcompiler.check.VerifiedArchive, Stop] {
+    let c = view lib.content
+    let id = reader.package_archive.identity(lib)
+    let mut aliases: List[(String, String)] = []
+    for b in c.bindings {
+        list.push(mut aliases, (clone(b.alias), "\(b.name)@\(b.major)"))
+    }
+    let mut units: List[hcompiler.check.VerifiedArchiveUnit] = []
+    for m in c.members {
+        list.push(
+            mut units,
+            hcompiler.check.VerifiedArchiveUnit(
+                name: "\(id)/\(m.path)",
+                module: clone(m.module),
+                content: clone(list.slice(lib.encoded, m.start, m.start + m.len)),
+            ),
+        )
+    }
+    let mut at = c.tail
+    let foreign = hcompiler.check.read_foreign_rows(lib.encoded, mut at, units)
+        ?=> |why| rejected("\(id): \(why)")
+    Ok(hcompiler.check.VerifiedArchive(
+        bounds: clone(c.bounds),
+        root: "sha256:\(lib.root:x)",
+        root_module: root_module(c.name),
+        aliases: take aliases,
+        units: take units,
+        foreign: take foreign,
+        comptime: hcompiler.check.default_comptime(),
+        id: take id,
+    ))
+}
+
+// `offset` as a unit name, line and column, for a source that did not parse.
+fn place(input: hcompiler.check.MemberInput, offset: u32) -> String {
+    let at: u64 = int.widen(offset)
+    for unit in input.units {
+        if at >= unit.start && at <= unit.start + unit.len {
+            let mut line = 1u64
+            let mut column = 1u64
+            for b in list.slice(input.text, unit.start, at) {
+                if b == b'\n' {
+                    line += 1
+                    column = 1
+                } else if b & 0xC0 != 0x80 {
+                    column += 1
+                }
+            }
+            return "\(unit.name):\(line):\(column)"
+        }
+    }
+    "<unknown>"
+}
+
+fn refused(m: source.syntax.Module, r: hcompiler.check.Refusal) -> Stop {
+    let mut lines: List[List[u32]] = []
+    let site = hcompiler.check.source_site(m, mut lines, r.span.start)
+    match hcompiler.check.finding(r) {
+        Some(f) => rejected("\(site): \(f.rule): \(f.message)"),
+        None => rejected("\(site): \(r.message)"),
+    }
+}
+
+/// Checks the libraries, the head first, and returns the canonical facts.
+fn check(
+    roots: List[Bytes],
+    take contents: List[Bytes],
+    history: List[registry.manifest.History],
+    kit: Toolchain,
+    policy: reader.content.Policy,
+    running: String,
+) -> Result[String, Stop] {
+    let mut seen: Map[Bytes, bool] = map.new()
+    let mut libraries: List[reader.package_archive.Library] = []
+    let mut rows: List[registry.manifest.Library] = []
+    list.reverse(mut contents)
+    for claimed in roots {
+        let raw = option.unwrap(list.pop(mut contents))
+        let lib = admit(mut seen, claimed, take raw, policy, running)?
+        list.push(mut rows, release_row(lib))
+        list.push(mut libraries, take lib)
+    }
+    let head = registry.manifest.check_closure(rows[0].root, rows, history) ?=> |why| rejected(why)
+    let capture = if add_toolchain(mut libraries, kit.packages)? {
+        clone(kit.standard)
+    } else {
+        []
+    }
+    let mut archives: List[hcompiler.check.VerifiedArchive] = []
+    for lib in libraries {
+        list.push(mut archives, verified(lib)?)
+    }
+    let input = hcompiler.check.archive_input(capture, archives, 0) ?=> |why| rejected(why)
+    let mut next = hcompiler.check.source_reads(false)
+    let mut m = match hcompiler.check.read_member(
+        input,
+        LIMIT,
+        hcompiler.check.source_reads(false),
+        mut next,
+    ) {
+        Ok(take module) => take module,
+        Error(source.syntax.Lexical(r)) => {
+            if r.code == source.lex.TOO_LARGE {
+                return Error(stop(
+                    UNAVAILABLE, "library sources exceed the checker's \(LIMIT) bytes",
+                ))
+            }
+            return Error(rejected("\(place(input, r.span.start)): lexical refusal \(r.code)"))
+        },
+        Error(source.syntax.Syntax(code: code, span: span)) => {
+            return Error(rejected("\(place(input, span.start)): \(source.syntax.fault_text(code))"))
+        },
+    }
+    let entry = hcompiler.check.archive_entry(input, m) ?=> |why| rejected(why)
+    let checked = match hcompiler.check.check_entry(mut m, Some(take entry)) {
+        Ok(take c) => take c,
+        Error(r) => return Error(refused(m, r)),
+    }
+    let card = match hcompiler.check.library_card(m, checked, input.selected, []) {
+        Ok(take c) => take c,
+        Error(r) => return Error(refused(m, r)),
+    }
+    let mut exports: List[registry.manifest.Export] = []
+    for e in card.exports {
+        list.push(
+            mut exports,
+            registry.manifest.Export(
+                name: clone(e.name),
+                takes: clone(e.takes),
+                returns: clone(e.returns),
+                contained: clone(e.contained),
+                kinds: clone(e.kinds),
+                operations: clone(e.operations),
+                provided: clone(e.provided),
+                unresolved: clone(e.unresolved),
+            ),
+        )
+    }
+    Ok(registry.manifest.facts(rows[head], card.interface, card.unresolved, card.kinds, exports))
+}

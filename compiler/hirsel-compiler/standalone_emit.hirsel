@@ -77,7 +77,6 @@ fn check_shell_pin(shell: Shell, pin: Pin) -> Result[(), Fault] {
     }
     if (
         shell.exec_binding != None
-            || shell.compiler_binding != None
             || list.is_empty(shell.exports)
             || list.len(shell.exports) == NETWORK_EXPORTS
             || sim_inventory(list.len(shell.exports))
@@ -417,32 +416,13 @@ pub fn lay_out(
     place(shell_bytes, shell, pin, prog, link, None, [], None)
 }
 
-// The object word and Compiler launch grant table have no caller-selected site
-// or addend. They follow all callable words and the mutable payload begins on
-// the next page under PT_GNU_RELRO.
-type CompilerTablePlan {
-    offset: u64,
-    table: u64,
-    source_pin: Bytes,
-    guest_pin: Bytes
-}
+// The object word has no caller-selected site or addend. It follows all callable
+// words and the mutable payload begins on the next page under PT_GNU_RELRO.
 
 type ImportPrefix {
     words: List[u64],
-    compiler: Option[CompilerTablePlan],
     size: u64,
     rows: u64
-}
-
-pub fn valid_compiler_pin(pin: Bytes) -> bool {
-    if list.len(pin) != 32 {
-        return false
-    }
-    let mut nz = 0u8
-    for i in 0u64 .. 32 {
-        nz = nz | pin[i]
-    }
-    nz != 0
 }
 
 fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
@@ -454,7 +434,6 @@ fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
         ir.push(mut words, addr)
     }
     let mut has_exec = false
-    let mut comp_pins: Option[(Bytes, Bytes)] = None
     let mut dynamic_rows = list.len(prog.imports) + list.len(prog.data_relocs)
     for i in 0u64 .. list.len(prog.data_relocs) {
         match view prog.data_relocs[i] {
@@ -467,23 +446,11 @@ fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
                 }
                 has_exec = true
             }
-            RelCompilerOps(source_pin: sp, guest_pin: gp) => {
-                if !valid_compiler_pin(sp) || !valid_compiler_pin(gp) {
-                    return Error(CompilerPinInvalid)
-                }
-                if shell.compiler_binding == None || comp_pins != None {
-                    return Error(RelocInvalid(index: i))
-                }
-                comp_pins = Some((ir.dup(sp), ir.dup(gp)))
-            }
             _ => {}
         }
     }
     if shell.exec_binding != None && !has_exec {
         return Error(RelocInvalid(index: list.len(prog.data_relocs)))
-    }
-    if shell.compiler_binding != None && comp_pins == None {
-        return Error(CompilerPinInvalid)
     }
     if has_exec {
         let Some(eb) = shell.exec_binding else {
@@ -494,36 +461,18 @@ fn import_prefix(shell: Shell, prog: Program) -> Result[ImportPrefix, Fault] {
     let Some(word_bytes) = int.checked_mul(list.len(words), 8) else {
         return Error(GeometryOverflow)
     }
-    let mut compiler: Option[CompilerTablePlan] = None
-    let mut used_bytes = word_bytes
-    if let Some((take sp, take gp)) = take comp_pins {
-        let Some(cb) = shell.compiler_binding else {
-            return Error(RelocInvalid(index: 0))
-        }
-        let Some(after) = int.checked_add(word_bytes, COMPILER_OPS_BYTES) else {
-            return Error(GeometryOverflow)
-        }
-        used_bytes = after
-        compiler = Some(CompilerTablePlan(
-            offset: word_bytes,
-            table: cb.table,
-            source_pin: take sp,
-            guest_pin: take gp,
-        ))
-    }
-    let typed = has_exec || option.is_some(compiler)
-    let size = if typed {
-        let Some(n) = page_ceil(used_bytes, shell.page) else {
+    let size = if has_exec {
+        let Some(n) = page_ceil(word_bytes, shell.page) else {
             return Error(GeometryOverflow)
         }
         n
     } else {
-        used_bytes
+        word_bytes
     }
-    if typed && prog.relro_growth != size {
+    if has_exec && prog.relro_growth != size {
         return Error(RelroGrowth(growth: prog.relro_growth))
     }
-    Ok(ImportPrefix(words: take words, compiler: take compiler, size: size, rows: dynamic_rows))
+    Ok(ImportPrefix(words: take words, size: size, rows: dynamic_rows))
 }
 
 fn place(
@@ -725,14 +674,11 @@ fn place(
                     0x91000210u32
                 }
                 let ordinary = !load && prog.relro_growth == 0 && import_bytes == 0
-                let compiler_data = !load
-                    && shell.compiler_binding != None
-                    && prog.relro_growth == prefix.size
                 let task_ok = has_task_exports(shell) && prog.relro_growth == shell.page
                 if shell.target != member.Aarch64Linux
                     || pin.shell_digest == None
                     || (shell.exec_binding != None && list.len(shell.exports) != SIM_EXPORTS)
-                    || (!ordinary && !compiler_data && !task_ok)
+                    || (!ordinary && !task_ok)
                     || site % 4 != 0
                     || site > text_len
                     || text_len - site < 8
@@ -801,16 +747,9 @@ fn place(
         ir.push(mut added_addends, Some(prefix.words[i]))
         set_u64_le(mut out, data_file + site, prefix.words[i])
     }
-    if let Some(cp) = view prefix.compiler {
-        ir.push(mut added_sites, ByteRange(start: d + cp.offset, len: 8))
-        ir.push(mut added_addends, Some(cp.table))
-        set_u64_le(mut out, data_file + cp.offset, cp.table)
-        list.copy_from_slice(mut out, data_file + cp.offset + 8, cp.source_pin)
-        list.copy_from_slice(mut out, data_file + cp.offset + 40, cp.guest_pin)
-    }
     for i in 0u64 .. list.len(prog.data_relocs) {
         let (site_off, target_addr) = match view prog.data_relocs[i] {
-            RelExecOps | RelCompilerOps(..) => continue,
+            RelExecOps => continue,
             RelCode(site: site, code_offset: off) | RelCodeDelta(site: site, code_offset: off) => {
                 if off >= text_len {
                     return Error(RelocInvalid(index: i))
@@ -1318,15 +1257,12 @@ pub fn verify_filled(shell_bytes: Bytes, pin: Pin, filled: Bytes) -> Result[(), 
     if shell.exec_binding != None {
         return Error(ExecClosed)
     }
-    if shell.compiler_binding != None {
-        return Error(CompilerPinInvalid)
-    }
     verify_image(
         shell_bytes,
         shell,
         pin,
         filled,
-        ImportPrefix(words: ir.empty_list(), compiler: None, size: 0, rows: 0),
+        ImportPrefix(words: ir.empty_list(), size: 0, rows: 0),
         [],
         None,
     )
@@ -1565,7 +1501,7 @@ fn verify_image(
         return Error(RelroGrowth(growth: relro_growth))
     }
 
-    let typed_binding = shell.exec_binding != None || shell.compiler_binding != None
+    let typed_binding = shell.exec_binding != None
     if typed_binding {
         if relro_growth != prefix.size {
             return Error(RelroGrowth(growth: relro_growth))
@@ -1591,24 +1527,7 @@ fn verify_image(
                 return Error(VerifyRelocation(row: i))
             }
         }
-        let used_end = if let Some(cp) = view prefix.compiler {
-            if !valid_compiler_pin(cp.source_pin) || !valid_compiler_pin(cp.guest_pin) {
-                return Error(CompilerPinInvalid)
-            }
-            if u64_le(filled, data_offset + cp.offset) != cp.table {
-                return Error(VerifyRelocation(row: list.len(prefix.words)))
-            }
-            if !bytes_eq_at(filled, data_offset + cp.offset + 8, cp.source_pin, 0, 32) {
-                return Error(VerifyUnauthorized(at: data_offset + cp.offset + 8))
-            }
-            if !bytes_eq_at(filled, data_offset + cp.offset + 40, cp.guest_pin, 0, 32) {
-                return Error(VerifyUnauthorized(at: data_offset + cp.offset + 40))
-            }
-            cp.offset + COMPILER_OPS_BYTES
-        } else {
-            list.len(prefix.words) * 8
-        }
-        for i in used_end .. prefix.size {
+        for i in list.len(prefix.words) * 8 .. prefix.size {
             if filled[data_offset + i] != 0 {
                 return Error(VerifyStray(at: data_offset + i))
             }
@@ -1692,11 +1611,6 @@ fn verify_image(
         }
         let mut seen_sites: List[u64] = ir.empty_list()
         let word_rows = list.len(prefix.words)
-        let comp_rows = if option.is_some(prefix.compiler) {
-            1u64
-        } else {
-            0u64
-        }
         for r in 0u64 .. added {
             let at = ro_off + (lead + r) * RELA_SIZE
             let site = u64_le(filled, at)
@@ -1720,25 +1634,11 @@ fn verify_image(
                     }
                     continue
                 }
-                if r == word_rows && comp_rows == 1 {
-                    let Some(cp) = view prefix.compiler else {
-                        return Error(VerifyRelocation(row: lead + r))
-                    }
-                    if site != data_addr + cp.offset || addend != cp.table {
-                        return Error(VerifyRelocation(row: lead + r))
-                    }
-                    continue
-                }
                 if site - data_addr < prefix.size {
                     return Error(VerifyRelocation(row: lead + r))
                 }
                 if let Some(b) = shell.exec_binding {
                     if addend == b.object {
-                        return Error(VerifyRelocation(row: lead + r))
-                    }
-                }
-                if let Some(cb) = shell.compiler_binding {
-                    if addend == cb.table {
                         return Error(VerifyRelocation(row: lead + r))
                     }
                 }

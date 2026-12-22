@@ -43,7 +43,7 @@ def worker_sources(compiler=PACKAGE):
         raise Refused("guest archive input differs from the reader inventory")
     paths = [(reader / name, unit) for name, unit in selected]
     for name in ("guest_worker.hirsel", "guest_overlay.hirsel", "guest_installed.hirsel", "guest_resolve.hirsel",
-                 "guest_library.hirsel", "sizing.hirsel"):
+                 "sizing.hirsel"):
         paths.append((compiler / name, "guest_worker"))
     paths.append((compiler / "guest_entry.hirsel", "main"))
     return tuple((path.relative_to(compiler.parent), unit, path.read_bytes()) for path, unit in paths)

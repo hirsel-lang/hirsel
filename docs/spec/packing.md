@@ -585,8 +585,8 @@ every droppable reply leaves.
 
 **Library checks.** A `check_library` request
 ([registry, compiler admission](registry.md#2-compiler-admission)) has two inputs: the
-request's own bytes and the installed standard sources. The worker reads no package image
-and holds no reply.
+request's own bytes and the installed toolchain file. The worker is a separate executable
+from the one that evaluates and compiles. It reads no package image and holds no reply.
 
 **Authority and bounds.**
 
