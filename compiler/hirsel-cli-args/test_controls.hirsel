@@ -424,6 +424,10 @@ pub type Sim {
     capture: Option[String],
     // The virtual-time horizon in nanoseconds of elapsed common time.
     until: Option[u64],
+    // Search a failing schedule for a shorter script that fails the same way.
+    minimize: bool,
+    // Fail a run that left a ready Unit or task unrun.
+    starvation: bool,
 }
 
 // Child controls for one simulated launch. Only a replay's own seed may run beside it.
@@ -484,7 +488,7 @@ pub fn sim_identity(sim: Option[Sim]) -> String {
         Some(ns) => "\(ns)",
         None => "unbounded",
     }
-    "skew=\(skew);strategy=\(strategy);until_ns=\(until)"
+    "skew=\(skew);strategy=\(strategy);until_ns=\(until);starvation=\(plan.starvation)"
 }
 
 fn lower_hex(s: String, n: u64) -> bool {
@@ -530,6 +534,34 @@ fn capture_members(doc: std.json.Json, key: String, tasks: bool) -> Result[List[
     Ok(take out)
 }
 
+fn capture_pairs(doc: std.json.Json, key: String) -> Result[List[(u64, u64)], String] {
+    let bad = "the simulation capture has a malformed \(key)"
+    let items = std.json.array_field(doc, key) ?=> |_| clone(bad)
+    let Some(n) = std.json.array_len(items) else {
+        return Error(clone(bad))
+    }
+    let mut out: List[(u64, u64)] = []
+    for i in 0u64 .. n {
+        let Some(item) = std.json.array_get(items, i) else {
+            return Error(clone(bad))
+        }
+        if std.json.array_len(item) != Some(2) {
+            return Error(clone(bad))
+        }
+        let (Some(a), Some(b)) = (std.json.array_get(item, 0), std.json.array_get(item, 1)) else {
+            return Error(clone(bad))
+        }
+        let (Some(step), Some(value)) = (std.json.as_u64(a), std.json.as_u64(b)) else {
+            return Error(clone(bad))
+        }
+        if i > 0 && step <= out[i - 1].0 {
+            return Error(clone(bad))
+        }
+        list.push(mut out, (step, value))
+    }
+    Ok(take out)
+}
+
 // Read a capture strictly: a partial, truncated or inconsistent record is an error,
 // never a pass.
 pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String] {
@@ -549,6 +581,14 @@ pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String
         }
         let now = std.json.u64_field(doc, "now_world_ns")
             ?=> |_| "the simulation capture has no now_world_ns"
+        let root_seed = std.json.u64_field(doc, "root_seed")
+            ?=> |_| "the simulation capture has no root_seed"
+        let skew_mode = std.json.text_field(doc, "skew_mode")
+            ?=> |_| "the simulation capture has no skew_mode"
+        let preemptions = std.json.u64_field(doc, "preemptions")
+            ?=> |_| "the simulation capture has no preemptions"
+        let matched = std.json.bool_field(doc, "script_matched")
+            ?=> |_| "the simulation capture has no script_matched"
         let outcome = std.json.text_field(doc, "outcome") ?=> |_| ""
         let mut exited: Option[u8] = None
         let mut horizon: Option[evaluator.test_report.SimHorizon] = None
@@ -605,6 +645,13 @@ pub fn parse_capture(data: Bytes) -> Result[evaluator.test_report.SimRun, String
             unrun_units: capture_members(doc, "unrun_units", false)?,
             unrun_tasks: capture_members(doc, "unrun_tasks", true)?,
             verified: false,
+            root_seed: root_seed,
+            skew_mode: take skew_mode,
+            preemptions: preemptions,
+            matched: matched,
+            overrides: capture_pairs(doc, "sparse_overrides")?,
+            skews: capture_pairs(doc, "skew_events")?,
+            reduction: None,
         ))
     }
 }
@@ -619,9 +666,14 @@ fn horizon_text(h: evaluator.test_report.SimHorizon) -> String {
 }
 
 // Settle a simulated row from its capture. A horizon cut is incomplete and never a
-// pass. A missing, malformed or contradicting capture fails a run that would pass;
-// a run that already failed keeps its own failure.
-pub fn simulated(mut row: evaluator.test_report.TestResult, data: Result[Bytes, String]) {
+// pass. A missing, malformed or contradicting capture fails every run that exited; a
+// run that had already failed names its own failure beside it. With `starvation`, a run
+// that left a ready Unit or task unrun fails as well.
+pub fn simulated(
+    mut row: evaluator.test_report.TestResult,
+    data: Result[Bytes, String],
+    starvation: bool,
+) {
     if row.timed_out {
         return
     }
@@ -631,12 +683,22 @@ pub fn simulated(mut row: evaluator.test_report.TestResult, data: Result[Bytes, 
     }
     let capture = match parsed {
         Ok(take capture) => take capture,
-        Error(take why) => {
-            if evaluator.test_report.succeeded(row) {
-                row.status = Exited(1u8)
-                row.cause = Some("sim_capture")
-                row.detail = Some(take why)
+        Error(take lost) => {
+            let mut why = take lost
+            let Exited(_) = row.status else {
+                return
             }
+            if !evaluator.test_report.succeeded(row) {
+                let kind = option.unwrap_or(clone(row.cause), "failure")
+                let detail = option.unwrap_or(clone(row.detail), "")
+                string.push(mut why, "; the test itself failed: \(kind)")
+                if !string.is_empty(detail) {
+                    string.push(mut why, ": \(detail)")
+                }
+            }
+            row.status = Exited(1u8)
+            row.cause = Some("sim_capture")
+            row.detail = Some(take why)
             return
         },
     }
@@ -652,11 +714,39 @@ pub fn simulated(mut row: evaluator.test_report.TestResult, data: Result[Bytes, 
     } else if let Some(h) = view capture.horizon {
         row.cause = Some("horizon_exceeded")
         row.detail = Some(horizon_text(h))
+    } else if !capture.matched {
+        row.status = Exited(1u8)
+        row.cause = Some("replay_diverged")
+        row.detail = Some("the run did not take every step its --sim-replay script names")
+    } else if starvation && evaluator.test_report.succeeded(row) {
+        if let Some(take why) = starved(capture) {
+            row.status = Exited(1u8)
+            row.cause = Some("starvation")
+            row.detail = Some(take why)
+        }
     }
     row.sim = Some(take capture)
 }
 
-fn divergence(
+fn starved(run: evaluator.test_report.SimRun) -> Option[String] {
+    let units = list.len(run.unrun_units)
+    let tasks = list.len(run.unrun_tasks)
+    if units == 0 && tasks == 0 {
+        return None
+    }
+    Some("\(units) ready Unit(s) and \(tasks) ready task(s) never ran")
+}
+
+fn same_end(a: evaluator.test_report.TestResult, b: evaluator.test_report.TestResult) -> bool {
+    let status = match (a.status, b.status) {
+        (Exited(x), Exited(y)) => x == y,
+        (Signalled(x), Signalled(y)) => x == y,
+        _ => false,
+    }
+    status && a.cause == b.cause && a.site == b.site && a.detail == b.detail
+}
+
+pub fn divergence(
     first: evaluator.test_report.SimRun,
     again: Option[evaluator.test_report.SimRun],
 ) -> Option[String] {
@@ -674,17 +764,28 @@ fn divergence(
     None
 }
 
-// A replay counts as verified only when a second run publishes the same record;
-// otherwise it fails closed. A horizon cut is never verified.
+// A replay counts as verified only when a second run publishes the same record and ends
+// the same way; otherwise it fails closed. A horizon cut is never verified.
 pub fn verify_replay(
     mut row: evaluator.test_report.TestResult,
     again: evaluator.test_report.TestResult,
 ) {
     let why = match view row.sim {
-        Some(first) => if first.horizon != None || row.cause == Some("sim_capture") {
+        Some(
+            first,
+        ) => if first.horizon != None
+            || row.cause == Some("sim_capture")
+            || row.cause == Some("replay_diverged") {
             return
         } else {
-            divergence(first, again.sim)
+            match divergence(first, again.sim) {
+                Some(take why) => Some(take why),
+                None => if !same_end(row, again) {
+                    Some("its second run ended differently")
+                } else {
+                    None
+                },
+            }
         },
         None => return,
     }

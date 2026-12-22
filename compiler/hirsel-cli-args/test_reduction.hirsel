@@ -1,0 +1,215 @@
+// The schedule script an `hsim1` token carries: scheduler choices by step, and clock
+// skews by step in nanoseconds. Both lists ascend by step. Without an explicit skew map
+// the replay draws its skews from the seed again.
+pub type Script {
+    overrides: List[(u64, u64)],
+    skews: List[(u64, u64)],
+    explicit: bool,
+}
+
+const TOKEN_ROWS: u64 = 1000000
+
+fn put_uleb(mut out: Bytes, n: u64) {
+    let mut rest = n
+    while rest > 127 {
+        list.push(mut out, int.narrow(rest & 127 | 128))
+        rest = rest >> 7
+    }
+    list.push(mut out, int.narrow(rest))
+}
+
+fn put_rows(mut out: Bytes, rows: List[(u64, u64)]) {
+    put_uleb(mut out, list.len(rows))
+    let mut last = 0u64
+    for (step, value) in rows {
+        put_uleb(mut out, step - last)
+        put_uleb(mut out, value)
+        last = step
+    }
+}
+
+fn base32(data: Bytes) -> String {
+    let digits = "abcdefghijklmnopqrstuvwxyz234567"
+    let mut out = string.new()
+    let mut held = 0u64
+    let mut bits = 0u64
+    for b in data {
+        held = (held << 8 | int.widen(b)) & 4095
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let d = (held >> bits) & 31
+            string.push(mut out, string.slice(digits, d, d + 1))
+        }
+    }
+    if bits > 0 {
+        let d = (held << (5 - bits)) & 31
+        string.push(mut out, string.slice(digits, d, d + 1))
+    }
+    take out
+}
+
+// None when the script has more rows than a token can carry.
+pub fn script_token(build: u64, seed: u64, mode: String, script: Script) -> Option[String] {
+    if list.len(script.overrides) > TOKEN_ROWS || list.len(script.skews) > TOKEN_ROWS {
+        return None
+    }
+    for (_, index) in script.overrides {
+        if index > 65535 {
+            return None
+        }
+    }
+    let mut data: Bytes = [
+        1,
+        if script.explicit {
+            1u8
+        } else {
+            0u8
+        },
+    ]
+    put_rows(mut data, script.overrides)
+    if script.explicit {
+        put_rows(mut data, script.skews)
+    }
+    Some("hsim1:\(hex16(build)):\(hex16(seed)):\(mode):\(base32(data))")
+}
+
+// Delta debugging: drop ever smaller chunks while `attempt` still accepts what is left.
+// `more` ends the search early with the smallest list accepted so far.
+pub fn reduce(
+    rows: List[(u64, u64)],
+    attempt: scoped fn(List[(u64, u64)]) -> bool waits,
+    more: scoped fn() -> bool waits,
+) -> List[(u64, u64)] waits {
+    let mut kept = clone(rows)
+    if list.is_empty(kept) || !more() {
+        return take kept
+    }
+    if attempt([]) {
+        return []
+    }
+    let mut parts = 2u64
+    while list.len(kept) > 1 {
+        let n = list.len(kept)
+        let size = (n + parts - 1) / parts
+        let mut at = 0u64
+        let mut found = false
+        while at < n && !found {
+            if !more() {
+                return take kept
+            }
+            let mut left = clone(list.slice(kept, 0, at))
+            let end = if at + size < n {
+                at + size
+            } else {
+                n
+            }
+            for row in list.slice(kept, end, n) {
+                list.push(mut left, row)
+            }
+            if attempt(left) {
+                kept = take left
+                found = true
+            }
+            at += size
+        }
+        if found {
+            parts = if parts > 2 {
+                parts - 1
+            } else {
+                2
+            }
+        } else if parts >= n {
+            break
+        } else {
+            parts = if parts * 2 < n {
+                parts * 2
+            } else {
+                n
+            }
+        }
+    }
+    take kept
+}
+
+// Seeded output holds the test's observation records, whose counts follow the schedule.
+fn same_output(a: Bytes, b: Bytes) -> bool {
+    a == b
+        || (
+            result.is_ok(evaluator.test_report.read_witnesses(clone(a)))
+                && result.is_ok(evaluator.test_report.read_witnesses(clone(b)))
+        )
+}
+
+// Whether a scripted run shows the same failure as the seeded run it came from. The
+// reported strategy is not compared: a script replaces it.
+pub fn reproduces(
+    row: evaluator.test_report.TestResult,
+    again: evaluator.test_report.TestResult,
+) -> Result[(), String] {
+    let (Some(first), Some(second)) = (view row.sim, view again.sim) else {
+        return Error("the scripted run published no capture")
+    }
+    if !second.matched
+        || second.root_seed != first.root_seed
+        || second.skew_mode != first.skew_mode {
+        return Error("the scripted run did not follow its script")
+    }
+    if evaluator.test_report.succeeded(again) {
+        return Error("the scripted run passed")
+    }
+    if again.timed_out || !same_end(row, again) {
+        return Error("the scripted run failed differently")
+    }
+    if first.ran_units != second.ran_units
+        || first.ran_tasks != second.ran_tasks
+        || first.unrun_units != second.unrun_units
+        || first.unrun_tasks != second.unrun_tasks {
+        return Error("the scripted run changed which Units and tasks ran")
+    }
+    if !same_output(row.stdout, again.stdout) {
+        return Error("the scripted run changed the test's output")
+    }
+    Ok(())
+}
+
+// Whether a failure can be given as a script: the seeded run ended with a whole record.
+pub fn reducible(row: evaluator.test_report.TestResult) -> bool {
+    let Some(run) = view row.sim else {
+        return false
+    }
+    !evaluator.test_report.succeeded(row)
+        && !row.timed_out
+        && run.horizon == None
+        && run.reduction == None
+        && row.cause != Some("sim_capture")
+}
+
+// Give a failing row its verified script, or the reason it has none.
+pub fn publish_script(
+    mut row: evaluator.test_report.TestResult,
+    script: Result[(String, evaluator.test_report.SimRun), String],
+    minimized: bool,
+) {
+    let Some(take first) = replace(mut row.sim, None) else {
+        return
+    }
+    let (token, withheld): (Option[String], Option[String]) = match view script {
+        Ok((token, _)) => (Some(clone(token)), None),
+        Error(why) => (None, Some(clone(why))),
+    }
+    let mut shown = match script {
+        Ok((_, run)) => clone(run),
+        Error(_) => clone(first),
+    }
+    shown
+        .reduction = Some(evaluator.test_report.SimReduction(
+        original_trace_digest: clone(first.trace_digest),
+        original_preemptions: first.preemptions,
+        minimized: minimized && token != None,
+        preemptions: shown.preemptions,
+        token: take token,
+        withheld: take withheld,
+    ))
+    row.sim = Some(take shown)
+}

@@ -713,6 +713,10 @@ pub type TestResult {
     detail: Option[String],
     // A simulated run's capture, once the runner has read and checked it.
     sim: Option[SimRun],
+    // What `--property-corpus` did with this test's saved input.
+    corpus: Option[String],
+    // This test's coverage, as the JSON its row reports.
+    coverage: Option[String],
 }
 
 pub type SimProgress: key {
@@ -744,6 +748,27 @@ pub type SimRun: key {
     unrun_tasks: List[u64],
     // A replay whose second run published the same record.
     verified: bool,
+    root_seed: u64,
+    skew_mode: String,
+    preemptions: u64,
+    // Whether the run took every step of its script. A run without one always did.
+    matched: bool,
+    // Scheduler choices other than the first ready task, and clock skews, by step.
+    overrides: List[(u64, u64)],
+    skews: List[(u64, u64)],
+    reduction: Option[SimReduction],
+}
+
+// The verified script a failing seeded run was given. The record beside it is then the
+// scripted run's; the seed's own schedule keeps its digest here.
+pub type SimReduction: key {
+    original_trace_digest: String,
+    original_preemptions: u64,
+    minimized: bool,
+    preemptions: u64,
+    token: Option[String],
+    // Why the failure has no script.
+    withheld: Option[String],
 }
 
 fn ids_json(mut out: String, key: String, ids: List[u64]) {
@@ -782,7 +807,54 @@ fn sim_json(mut out: String, s: SimRun) {
     } else {
         "null"
     }
-    string.push(mut out, ",\"replay\":\(replay)}")
+    string.push(mut out, ",\"replay\":\(replay)")
+    if let Some(r) = view s.reduction {
+        string.push(
+            mut out, ",\"original_trace_digest\":\(quoted(r.original_trace_digest)),\"original_preemptions\":\(r.original_preemptions),\"minimized\":\(if r.minimized { "true" } else { "false" }),\"minimized_preemptions\":\(r.preemptions),\"token\":",
+        )
+        push_opt_json(mut out, clone(r.token))
+        string.push(mut out, ",\"withheld_reason\":")
+        push_opt_json(mut out, clone(r.withheld))
+    }
+    string.push(mut out, "}")
+}
+
+// The command that runs a failure's script instead of its seed. A token names the image it
+// was recorded on, so a test that ran in an image of several needs the drift allowed.
+fn script_repro(
+    row: TestResult,
+    operand: String,
+    settings: List[String],
+    alone: bool,
+) -> Option[String] {
+    let Some(run) = view row.sim else {
+        return None
+    }
+    let Some(reduction) = view run.reduction else {
+        return None
+    }
+    let Some(token) = view reduction.token else {
+        return None
+    }
+    let mut kept: List[String] = []
+    let mut i = 0u64
+    while i < list.len(settings) {
+        let word = view settings[i]
+        if word == "--sim-skew" || word == "--sim-strategy" {
+            i += 2
+            continue
+        }
+        if word != "--sim-minimize" && word != "--no-sim-minimize" {
+            list.push(mut kept, clone(word))
+        }
+        i += 1
+    }
+    list.push(mut kept, "--sim-replay")
+    list.push(mut kept, clone(token))
+    if !alone {
+        list.push(mut kept, "--allow-build-drift")
+    }
+    Some(repro(operand, row.name, None, kept))
 }
 
 fn signal_name(n: u8) -> String {
@@ -953,6 +1025,8 @@ pub fn restore_pass(name: String, data: Bytes, laws: bool) -> Result[Option[Test
         detail: None,
         site: None,
         sim: None,
+        corpus: None,
+        coverage: None,
     )))
 }
 
@@ -973,6 +1047,8 @@ pub fn not_run(name: String, seed: Option[u64]) -> TestResult {
         detail: None,
         site: None,
         sim: None,
+        corpus: None,
+        coverage: None,
     )
 }
 
@@ -1012,7 +1088,30 @@ pub fn output_stem(row: TestResult) -> Option[String] {
     Some(clone(row.name))
 }
 
-fn native_text(mut out: String, row: TestResult, ok: bool, command: String, saved: Option[String]) {
+fn script_text(mut out: String, row: TestResult, script: Option[String]) {
+    if let Some(command) = script {
+        string.push(mut out, "  sim replay: \(command)\n")
+        return
+    }
+    let Some(run) = view row.sim else {
+        return
+    }
+    let Some(reduction) = view run.reduction else {
+        return
+    }
+    if let Some(why) = view reduction.withheld {
+        string.push(mut out, "  no sim replay: \(why)\n")
+    }
+}
+
+fn native_text(
+    mut out: String,
+    row: TestResult,
+    ok: bool,
+    command: String,
+    saved: Option[String],
+    script: Option[String],
+) {
     let mut label = instance(row.name, row.seed)
     if !list.is_empty(row.models) {
         string.push(mut label, " \(weakest(row.models))")
@@ -1059,6 +1158,10 @@ fn native_text(mut out: String, row: TestResult, ok: bool, command: String, save
         }
         stream_lines(mut out, "stdout", display(row.stdout))
         string.push(mut out, "  repro: \(command)\n")
+        script_text(mut out, row, script)
+    }
+    if let Some(what) = view row.corpus {
+        string.push(mut out, "  property corpus: \(what)\n")
     }
     if let Some(labels) = view row.witnessed {
         for model in row.models {
@@ -1082,7 +1185,14 @@ pub type ModelRow: codec {
     witnessed: List[(String, u64)],
 }
 
-fn native_json(mut out: String, row: TestResult, ok: bool, command: String, saved: Option[String]) {
+fn native_json(
+    mut out: String,
+    row: TestResult,
+    ok: bool,
+    command: String,
+    saved: Option[String],
+    script: Option[String],
+) {
     string.push(
         mut out, "{\"definition\":\(quoted(row.name)),\"passed\":\(if ok { "true" } else { "false" })",
     )
@@ -1152,6 +1262,12 @@ fn native_json(mut out: String, row: TestResult, ok: bool, command: String, save
         }
         sim_json(mut out, s)
     }
+    if let Some(what) = view row.corpus {
+        string.push(mut out, ",\"property_corpus\":\(quoted(what))")
+    }
+    if let Some(sites) = view row.coverage {
+        string.push(mut out, ",\"coverage\":\(sites)")
+    }
     if let Some(path) = view saved {
         string.push(mut out, ",\"stderr_path\":\(quoted(path))")
     }
@@ -1165,6 +1281,9 @@ fn native_json(mut out: String, row: TestResult, ok: bool, command: String, save
             string.push(mut out, ",\"signal\":\(sig)")
         }
         string.push(mut out, "},\"repro\":\(quoted(command))")
+        if let Some(words) = script {
+            string.push(mut out, ",\"sim_replay\":\(quoted(words))")
+        }
     }
     string.push(mut out, ",\"engine\":\"direct\"}")
 }
@@ -1209,9 +1328,18 @@ pub fn native(
     let mut incomplete = 0u64
     let mut cached = 0u64
     let mut skipped = 0u64
+    let mut alone = true
+    for row in evidence {
+        alone = alone && row.name == evidence[0].name
+    }
     for i in 0u64 .. list.len(evidence) {
         let row = view evidence[i]
         let ok = succeeded(row)
+        let script = if ok {
+            None
+        } else {
+            script_repro(row, operand, settings, alone)
+        }
         let command = if ok {
             ""
         } else {
@@ -1229,9 +1357,9 @@ pub fn native(
             if i != 0 {
                 string.push(mut rows, ",")
             }
-            native_json(mut rows, row, ok, command, saved)
+            native_json(mut rows, row, ok, command, saved, script)
         } else {
-            native_text(mut rows, row, ok, command, saved)
+            native_text(mut rows, row, ok, command, saved, script)
         }
         if row.cause == Some("not_run") {
             skipped += 1;

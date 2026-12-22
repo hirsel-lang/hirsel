@@ -14,7 +14,8 @@ mkdir "$work/files"
 printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel", args: [[Rest]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s")), ("HIRSEL_CACHE_DIR", Fixed("%s"))], dirs: [("work", "%s")]))])\n' \
   "$h" "$HOME" "${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "$PWD/$work/files" > "$work/exec.hdata"
 "$h" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
-  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" evidence race
+  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" \
+  evidence race shell repro reduction starvation laws
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice.
@@ -25,15 +26,16 @@ Nightly runs these:
 |---|---|
 | `evidence` | A test keeps its verdict and simulation record alone, grouped and at one seed. A missing record never passes. A missing grant is refused before execution. |
 | `race` | Sixteen uniform seeds find both orders of a race, and the printed command repeats the failure and its record. |
+| `shell` | A simulated selection publishes a record when no test takes `Tasks`. |
+| `repro` | The printed command of a plain `--sim` run repeats its verdict and record. |
+| `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. |
+| `starvation` | `--sim-fail-on-starvation` fails a run that leaves a ready Unit or task unrun. |
+| `laws` | `--laws` reports the bounds of a property that changes its configuration. |
 
 The installed command does not serve these yet. Move a check into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
-| `shell` | a simulation record for a selection in which no test takes `Tasks` |
-| `repro` | `--sim` in the printed command of a plain `--sim` run |
-| `reduction` | `--sim-minimize`, `--no-sim-minimize` and a verified replay token |
-| `starvation` | `--sim-fail-on-starvation` |
 | `corpus` | `--property-corpus` |
 | `rebind` | `--rebind-dir` |
 | `coverage_seeds` | `--coverage` with `--sim --seeds` |

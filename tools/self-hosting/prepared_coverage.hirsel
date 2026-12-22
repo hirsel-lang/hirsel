@@ -397,3 +397,287 @@ fn prepare_cases(
         prior: [],
     )))
 }
+
+// Settle a collected row: its law observations, then the evidence in its test
+// directory, then for a replay a second run that must reproduce it.
+fn collected(
+    p: Prepared,
+    root: String,
+    opts: driver.TestOptions,
+    names: List[String],
+    idx: u64,
+    seed: Option[u64],
+    mut row: evaluator.test_report.TestResult,
+    replaying: bool,
+    timeout_secs: Option[u64],
+    mut progress: Progress,
+) -> Result[(), ExecError] waits {
+    observed(mut row, opts, mut progress)
+    finish_test_dir(p.workspace, "\(root)/\(idx)", opts, mut row)?
+    if replaying && option.is_some(row.sim) {
+        let Some(plan) = view opts.controls.sim else {
+            return Error(Other(5))
+        }
+        let limit = verify_limit(row, timeout_secs)
+        let again = sim_again(p, "\(root)/\(idx)-replay", opts, plan, names, idx, seed, limit)?
+        test_controls.verify_replay(mut row, again)
+    }
+    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
+        progress.stopped = true
+    }
+    Ok(())
+}
+
+// Read and remove a test's directory once its child has exited. For a reactor run a
+// child failure stands, a pass without a valid report fails, and a valid report is its
+// evidence; a simulated run settles from its capture.
+fn finish_test_dir(
+    workspace: Dir,
+    cwd: String,
+    opts: driver.TestOptions,
+    mut row: evaluator.test_report.TestResult,
+) -> Result[(), ExecError] waits {
+    let Some(kind) = view opts.controls.reactor else {
+        if option.is_some(opts.controls.sim) {
+            let data = test_controls.read_capture(workspace, "\(cwd)/\(TEST_REPORT)")
+            test_controls.simulated(
+                mut row,
+                data,
+                match view opts.controls.sim {
+                    Some(plan) => plan.starvation,
+                    None => false,
+                },
+            )
+        }
+        std.dir.remove_all(workspace, cwd) ?=> |_| Other(5)
+        return Ok(())
+    }
+    let mut data: Bytes = list.new()
+    let report = match std.file.read(workspace, mut data, "\(cwd)/\(TEST_REPORT)") {
+        Ok(()) => Some(take data),
+        Error(_) => None,
+    }
+    std.dir.remove_all(workspace, cwd) ?=> |_| Other(5)
+    match test_controls.reactor_verdict(kind, evaluator.test_report.succeeded(row), report) {
+        Ok(None) => {},
+        Ok(Some(take evidence)) => {
+            let mut all = option.unwrap_or(replace(mut row.witnessed, None), [])
+            for (label, count) in evidence {
+                list.push(mut all, (clone(label), count))
+            }
+            row.witnessed = Some(take all)
+        },
+        Error(take why) => {
+            row.status = Exited(1u8)
+            row.cause = Some("reactor_reuse")
+            row.detail = Some(clone(why))
+        },
+    }
+    Ok(())
+}
+
+// How long the search for a shorter script may run for one failure. A search cut short
+// keeps the shortest script that already failed the same way.
+const REDUCTION_BUDGET_NS: u64 = 5000000000
+
+// A repeat of a finished run gets the test's own timeout, else ample room over its time.
+fn verify_limit(row: evaluator.test_report.TestResult, timeout_secs: Option[u64]) -> u64 {
+    if let Some(secs) = timeout_secs && secs < 86400000 {
+        return secs * 1000000000
+    }
+    REDUCTION_BUDGET_NS + row.elapsed_ns * 10
+}
+
+// Launch one test in a fresh directory and stop it after `limit_ns`.
+fn sim_again(
+    p: Prepared,
+    cwd: String,
+    opts: driver.TestOptions,
+    plan: test_controls.Sim,
+    names: List[String],
+    idx: u64,
+    seed: Option[u64],
+    limit_ns: u64,
+) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+    let mut quiet = progress(0)
+    std.dir.create_dir(p.workspace, cwd) ?=> |_| Other(5)
+    std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
+    let controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
+    let argv = test_control_args(test_argv(p, names, idx, seed)?, controls)?
+    let (
+        take proc,
+        take slot,
+    ) = spawn_test(p, cwd, idx, names[idx], argv, seed != None, mut quiet, 0)?
+    let mut procs: List[Proc] = list.new()
+    list.push(mut procs, take proc)
+    let ms = limit_ns / 1000000 + 1
+    let wait: i64 = if ms > 2147483647 {
+        2147483647
+    } else {
+        int.narrow(ms)
+    }
+    let ready = poll_ready(procs, wait)?
+    let Some(take child) = list.pop(mut procs) else {
+        return Error(Other(5))
+    }
+    let mut row = if ready == 0 {
+        let mut done = take child
+        let status = exec.wait(mut done, Never)?
+        finish_active(take slot, status, sample_time(), None, mut quiet, 0)?
+    } else {
+        // Dropping the child kills its process group.
+        let _ = take child
+        let why = Some(("timed_out", "the repeated run timed out"))
+        finish_active(take slot, Signalled(9u8), sample_time(), take why, mut quiet, 0)?
+    }
+    observed(mut row, opts, mut quiet)
+    finish_test_dir(p.workspace, cwd, opts, mut row)?
+    Ok(take row)
+}
+
+fn scripted_plan(
+    p: Prepared,
+    plan: test_controls.Sim,
+    first: evaluator.test_report.SimRun,
+    script: test_controls.Script,
+) -> Option[(String, test_controls.Sim)] {
+    let build = test_controls.build_id(p.image)
+    let token = test_controls.script_token(build, first.root_seed, first.skew_mode, script)?
+    let Ok(take replay) = test_controls.parse_replay(token) else {
+        return None
+    }
+    Some((
+        take token,
+        test_controls.Sim(
+            skew: None,
+            strategy: None,
+            replay: Some(take replay),
+            capture: None,
+            until: plan.until,
+            minimize: false,
+            starvation: plan.starvation,
+        ),
+    ))
+}
+
+// The script of one failing seeded run, reduced when asked, once two runs of it published
+// one record and failed as the seed did.
+fn scripted(
+    p: Prepared,
+    root: String,
+    opts: driver.TestOptions,
+    plan: test_controls.Sim,
+    names: List[String],
+    idx: u64,
+    seed: Option[u64],
+    row: evaluator.test_report.TestResult,
+    timeout_secs: Option[u64],
+    cancel: scoped fn() -> bool waits,
+) -> Result[Result[(String, evaluator.test_report.SimRun), String], ExecError] waits {
+    let Some(first) = view row.sim else {
+        return Ok(Error("the seeded run published no capture"))
+    }
+    let cwd = "\(root)/\(idx)-script"
+    let explicit = !list.is_empty(first.skews)
+    let limit = verify_limit(row, timeout_secs)
+    let mut overrides = clone(first.overrides)
+    let mut skews = clone(first.skews)
+    if plan.minimize {
+        let end = sample_time() + REDUCTION_BUDGET_NS
+        let more = scoped fn() -> bool waits {
+            sample_time() < end && !cancel()
+        }
+        let fails = scoped fn(a: List[(u64, u64)], b: List[(u64, u64)]) -> bool waits {
+            let script = test_controls.Script(
+                overrides: clone(a),
+                skews: clone(b),
+                explicit: explicit,
+            )
+            let Some((_, trial)) = scripted_plan(p, plan, first, script) else {
+                return false
+            }
+            match sim_again(p, cwd, opts, trial, names, idx, seed, limit) {
+                Ok(again) => result.is_ok(test_controls.reproduces(row, again)),
+                Error(_) => {
+                    let _ = std.dir.remove_all(p.workspace, cwd)
+                    false
+                },
+            }
+        }
+        overrides = test_controls.reduce(
+            overrides,
+            scoped fn(left: List[(u64, u64)]) -> bool waits {
+                fails(left, skews)
+            },
+            more,
+        )
+        skews = test_controls.reduce(
+            skews,
+            scoped fn(left: List[(u64, u64)]) -> bool waits {
+                fails(overrides, left)
+            },
+            more,
+        )
+    }
+    let script = test_controls.Script(
+        overrides: take overrides,
+        skews: take skews,
+        explicit: explicit,
+    )
+    let Some((take token, take trial)) = scripted_plan(p, plan, first, script) else {
+        return Ok(Error("the schedule is too long for a script"))
+    }
+    let once = sim_again(p, cwd, opts, trial, names, idx, seed, limit)?
+    if let Error(take why) = test_controls.reproduces(row, once) {
+        return Ok(Error(take why))
+    }
+    let twice = sim_again(p, cwd, opts, trial, names, idx, seed, limit)?
+    let Some(run) = view once.sim else {
+        return Ok(Error("the scripted run published no capture"))
+    }
+    if let Some(take why) = test_controls.divergence(run, twice.sim) {
+        return Ok(Error("the scripted run did not repeat: \(why)"))
+    }
+    if !plan.minimize && run.trace_digest != first.trace_digest {
+        return Ok(Error("the scripted run took another schedule"))
+    }
+    Ok(Ok((take token, clone(run))))
+}
+
+// Give each failing seeded row a script that replays it. The seed's verdict stands
+// whether or not a script could be verified.
+fn reduce_failures(
+    p: Prepared,
+    root: String,
+    opts: driver.TestOptions,
+    names: List[String],
+    seed: Option[u64],
+    mut rows: List[evaluator.test_report.TestResult],
+    timeout_secs: Option[u64],
+    cancel: scoped fn() -> bool waits,
+) -> Result[(), ExecError] waits {
+    let Some(plan) = view opts.controls.sim else {
+        return Ok(())
+    }
+    if seed == None || option.is_some(plan.replay) || list.len(p.image) != 32 {
+        return Ok(())
+    }
+    for i in 0u64 .. list.len(rows) {
+        if test_controls.reducible(rows[i]) {
+            let script = scripted(
+                p,
+                root,
+                opts,
+                plan,
+                names,
+                i,
+                seed,
+                rows[i],
+                timeout_secs,
+                cancel,
+            )?
+            test_controls.publish_script(mut rows[i], script, plan.minimize)
+        }
+    }
+    Ok(())
+}
