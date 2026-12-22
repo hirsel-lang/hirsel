@@ -7,13 +7,16 @@
 #include <errno.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
 #include <sched.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -24,11 +27,16 @@ typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { void *data; Word len, cap; } Buffer;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern void hirsel_core_cancel(Word, Word);
+extern void hirsel_core_causes_drop(Word);
+extern bool hirsel_core_direct_yield(Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
@@ -37,13 +45,14 @@ extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern Address hirsel_core_host_udp_bind_group(Word, Word, uint8_t, Word, Word, uint16_t, Word *, uint16_t, uint32_t, Buffer *, Word);
 extern Outcome hirsel_core_host_udp_try_recv(Word, Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_host_udp_recv(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
 extern Word hirsel_core_live_sockets(Word);
 
 // Local port probes reach listeners on 127.0.0.1.
 #define HOST 0x7f0a1407
 
-enum { UNITS = 8, PAIRS = UNITS / 2, ROUNDS = 400, GROUPS = 60, SENDS = 48 };
+enum { UNITS = 8, PAIRS = UNITS / 2, ROUNDS = 400, GROUPS = 60, SENDS = 48, BURSTS = 1500, EACH = 4, LAPS = 200 };
 static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
 static struct { _Alignas(128) _Atomic Word half; _Atomic unsigned meet; } pairs[PAIRS];
 static _Atomic Word retired[PAIRS];
@@ -194,6 +203,158 @@ static uint8_t datagrams(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+// A burst goes to parked members and the next waits until every packet has arrived, so
+// no later traffic can hide a lost wake. Each packet names its member by the group's steering.
+typedef struct { uint8_t form, unused; uint16_t member; uint32_t burst; Word index; } Steered;
+static _Atomic Word burst;
+static _Atomic unsigned arrived;
+static _Atomic Word taken[UNITS][EACH];
+
+static Word nanos(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (Word)t.tv_sec * 1000000000 + (Word)t.tv_nsec;
+}
+
+static void nap(Word ns) {
+    nanosleep(&(struct timespec){.tv_nsec = (long)ns}, NULL);
+}
+
+// A worker that only naps would hold back a unit queued behind this one.
+static void rest(Word ctx) {
+    nap(20000);
+    hirsel_core_direct_yield(ctx);
+}
+
+static void steer(int fd, Word unit, Word round, Word index) {
+    struct sockaddr_in to = loopback(group_port);
+    Steered packet = {0, 0, htons((uint16_t)unit), (uint32_t)round, index};
+    assert(sendto(fd, &packet, sizeof packet, 0, (void *)&to, sizeof to) == sizeof packet);
+}
+
+static Outcome before(Word ctx, Word unit, Steered *got, Word at) {
+    Word records[1][8];
+    Buffer data = {got, 0, sizeof *got}, packets = {records, 0, 1};
+    Outcome r = hirsel_core_host_udp_recv(ctx, members[unit], &data, &packets, 1, 3, at, 0);
+    assert(!r.status && packets.len == !r.error && data.len == packets.len * sizeof *got);
+    return r;
+}
+
+// Packets for siblings neither end a quiet member's wait nor hide its deadline. Then one
+// packet at a time passes around the group, and each must end a wait before its deadline.
+static uint8_t deadlines(Word ctx, Word *result, Word *input) {
+    static _Atomic unsigned quiet;
+    Word unit = *input;
+    Steered got;
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    assert(fd >= 0);
+    for (Word round = 0; round < LAPS; ++round) {
+        if (unit % 2) {
+            Word at = nanos() + 200000 + round * 7919 % 300000;
+            assert(before(ctx, unit, &got, at).error == 6 && nanos() >= at);
+        } else {
+            steer(fd, unit, round, 0);
+            assert(!before(ctx, unit, &got, nanos() + 10000000000).error);
+            assert(ntohs(got.member) == unit && got.burst == round);
+        }
+    }
+    atomic_fetch_add(&quiet, 1);
+    while (atomic_load(&quiet) < UNITS) rest(ctx);
+    for (Word round = 0; round < LAPS; ++round) {
+        if (!unit) steer(fd, 1, round, 1);
+        assert(!before(ctx, unit, &got, nanos() + 10000000000).error);
+        assert(ntohs(got.member) == unit && got.burst == round && got.index == 1);
+        if (unit) steer(fd, (unit + 1) % UNITS, round, 1);
+    }
+    close(fd);
+    *result = 0;
+    return 0;
+}
+
+static unsigned share(Word round, Word unit) { return 1 + (round * 7 + unit * 3) % EACH; }
+
+// Returns once its share has arrived. A cancelled or expired receive holds no packet.
+static uint8_t receives(Word ctx, Word *left, Word *input) {
+    Word unit = input[0], round = input[1], wait = input[2];
+    *left = input[3];
+    while (*left) {
+        // Two packets fill the buffer, which can leave the rest of a kernel batch untaken.
+        Steered got[2];
+        Word records[8][8];
+        Buffer data = {got, 0, sizeof got}, packets = {records, 0, 8};
+        Outcome r = hirsel_core_host_udp_recv(ctx, members[unit], &data, &packets, wait != 0,
+                                              wait ? 3 : 0, wait ? nanos() + wait : 0, 0);
+        assert(data.len == packets.len * sizeof *got && packets.len <= *left);
+        for (Word i = 0; i < packets.len; ++i) {
+            assert(ntohs(got[i].member) == unit && got[i].burst == round && got[i].index < share(round, unit));
+            assert(atomic_exchange(&taken[unit][got[i].index], round + 1) != round + 1);
+        }
+        *left -= packets.len;
+        atomic_fetch_add(&arrived, (unsigned)packets.len);
+        if (r.status) return r.status;
+        assert(!r.error || (wait && r.error == 6));
+        if (r.error) break;
+    }
+    return 0;
+}
+
+static uint8_t parks(Word ctx, Word *result, Word *input) {
+    static const Layout child = {{32, 8, 32, 0}, {8, 8, 8, 0}};
+    Word unit = *input;
+    for (Word round = 0; round < BURSTS; ++round) {
+        while (atomic_load(&burst) < round) rest(ctx);
+        Word left = share(round, unit), mode = (round + unit) % 3;
+        // Leave some waits by cancellation and some by deadline before the last stays.
+        for (Word turn = 0; left; ++turn) {
+            bool cancel = mode == 1 && turn < 8;
+            Word before = left;
+            Word args[4] = {unit, round, mode == 2 && turn < 8 ? 1 + (round * 7919 + turn * 104729) % 60000 : 0, left};
+            Spawn s = hirsel_core_spawn(ctx, 10, 65536, args, receives, child, 0);
+            assert(s.task && !s.status);
+            for (Word i = 0; cancel && i < (round + turn) % 64; ++i) hirsel_core_direct_yield(ctx);
+            if (cancel) hirsel_core_cancel(ctx, s.task);
+            Join j = hirsel_core_join(ctx, s.task, &left, 0);
+            assert(!j.status && (!j.kind || (cancel && j.kind == 2)));
+            if (j.kind) {
+                hirsel_core_causes_drop(j.causes);
+                left = 0;
+                for (Word i = 0; i < share(round, unit); ++i) left += atomic_load(&taken[unit][i]) != round + 1;
+            }
+            assert(left <= before);
+        }
+    }
+    hirsel_core_socket_drop(ctx, members[unit]);
+    *result = 0;
+    return 0;
+}
+
+static void *bursts(void *unused) {
+    int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    assert(fd >= 0);
+    for (Word round = 0; round < BURSTS; ++round) {
+        // Vary how many members have parked when the packets land.
+        nap(round * 7919 % 100000);
+        unsigned sent = 0;
+        for (Word index = 0; index < EACH; ++index) {
+            for (Word i = 0; i < UNITS; ++i) {
+                Word unit = (i + round) % UNITS;
+                if (index >= share(round, unit)) continue;
+                steer(fd, unit, round, index);
+                ++sent;
+            }
+        }
+        for (Word until = nanos() + 20000000000; atomic_load(&arrived) < sent; nap(10000)) {
+            if (nanos() < until) continue;
+            fprintf(stderr, "burst %lu: %u of %u packets arrived\n", (unsigned long)round, atomic_load(&arrived), sent);
+            abort();
+        }
+        atomic_store(&arrived, 0);
+        atomic_store(&burst, round + 1);
+    }
+    close(fd);
+    return unused;
+}
+
 static void together(Word ctx, Body body) {
     Unit unit = {.bridge = body, .layout = words, .input = {8}, .output = {8}};
     Word tasks[UNITS], result;
@@ -227,6 +388,16 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         assert(fd >= 0 && !bind(fd, (void *)&addr, sizeof addr));
         close(fd);
     }
+    Word opts[4] = {16UL | (2048UL << 32), 262144UL | (262144UL << 32)};
+    Buffer keys = {members, 0, UNITS};
+    Address a = hirsel_core_host_udp_bind_group(ctx, 2, 0, 0, HOST, 0, opts, UNITS, 1, &keys, 0);
+    assert(!a.status && !a.error && keys.len == UNITS);
+    group_port = a.port;
+    together(ctx, deadlines);
+    pthread_t sender;
+    assert(!pthread_create(&sender, NULL, bursts, NULL));
+    together(ctx, parks);
+    assert(!pthread_join(sender, NULL) && !hirsel_core_live_sockets(cfg));
     // Teardown closes what a program leaves open.
     uint16_t port;
     int accepting = listener(&port);
@@ -237,13 +408,13 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
 }
 
 int main(void) {
-    Word grants[] = {9, 0, 1, 0};
+    Word grants[] = {9, 0, 1, 0, 2, 0};
     Word rules[][11] = {{0, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {6, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {7, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)}};
-    Word input[40] = {67108864, [5]=514, [7]=(Word)grants, [8]=2, [9]=(Word)rules, [10]=3, [35]=UNITS};
+    Word input[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=3, [35]=UNITS};
     assert(!hirsel_core_os_run(input, 0, exercise));
     ended(left_open);
     closed(left_open);
-    puts("Sockets split, passed, dropped and reused across units; retired designations stay refused");
+    puts("Sockets split, passed, dropped and reused across units; retired designations stay refused. Parked group members receive every packet");
 }
