@@ -1,0 +1,328 @@
+const INLINE_NODES: u64 = 64
+
+const INLINE_WORDS: u64 = 16
+
+type InlineBudget {
+    left: u64,
+    fails: bool,
+}
+
+// Whether a call to `id` is lowered as the callee's body, and if so whether that body can
+// fail. Every call in the body must qualify within the same budget, so none is recursive.
+// The caller's key binds each callee this accepts.
+pkg fn inlined(m: source.syntax.Module, c: Checked, id: u64) -> Option[bool] {
+    let mut budget = InlineBudget(left: INLINE_NODES, fails: false)
+    if inline_function(m, c, id, mut budget) {
+        Some(budget.fails)
+    } else {
+        None
+    }
+}
+
+// The unit whose private functions the target's own members can replace.
+pkg fn native_unit(m: source.syntax.Module, u: u32) -> bool {
+    let unit = view m.units[int.widen(u)]
+    unit.name == "native"
+        || unit.module == ["native"]
+            && m.packages[int.widen(unit.package)].id == "local/hirsel_compiler@0"
+}
+
+fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: InlineBudget) -> bool {
+    if id >= list.len(m.functions) || id >= list.len(c.local_base) {
+        return false
+    }
+    let f = view m.functions[id]
+    if signature_only(f)
+        || f.waits
+        || f.test
+        || f.secret_fn
+        || f.private_kernel
+        || f.codec_value
+        || f.generics.len != 0
+        || f.visibility != source.syntax.PUBLIC && native_unit(m, f.unit)
+        || m.units[int.widen(f.unit)].package <= STD_PACKAGE {
+        return false
+    }
+    let sig = view c.signatures[id]
+    let mut words = INLINE_WORDS
+    for k in 0u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        let ok = if sig.modes[k] == source.syntax.MUT {
+            inline_place(m, c, t)
+        } else {
+            sig.modes[k] == source.syntax.PLAIN
+                && (t == types.STRING || is_list(c, t) || inline_value(m, c, t, mut words))
+        }
+        if !ok {
+            return false
+        }
+    }
+    let mut result = INLINE_WORDS
+    (sig.result == types.UNIT || inline_value(m, c, sig.result, mut result))
+        && inline_expr(m, c, f.body, mut budget)
+}
+
+fn is_list(c: Checked, t: u32) -> bool {
+    types.element(c.tys, t) != None
+}
+
+fn inline_place(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.STRING
+    }
+    match c.tys[int.widen(t)] {
+        types.ListOf(_) => true,
+        types.RecordOf(r) => {
+            !m.records[int.widen(r)].is_resource && !m.records[int.widen(r)].is_scoped
+        }
+        _ => false,
+    }
+}
+
+// Scalars and small records of scalars, which are words and own nothing.
+fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
+    if types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR {
+        if words == 0 {
+            return false
+        }
+        words -= 1
+        return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let row = view m.records[int.widen(r)]
+    if row.is_resource || row.is_scoped || row.finalizer != None {
+        return false
+    }
+    for i in low(row.fields) .. high(row.fields) {
+        if !inline_value(m, c, c.field_ty[i], mut words) {
+            return false
+        }
+    }
+    true
+}
+
+fn inline_expr(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    mut budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    let ty = c.types[at]
+    if budget.left == 0 || ty == types.NEVER {
+        return false
+    }
+    budget.left -= 1
+    if c.constant[at] {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        Unit(..) => true,
+        Literal(..) => {
+            let mut words = 1u64
+            inline_value(m, c, ty, mut words)
+        }
+        Name(..) => c.kind[at] == LOCAL || c.kind[at] == CONSTANT,
+        Field(base: x, ..) => c.kind[at] == FIELD && inline_expr(m, c, x, mut budget),
+        Unary(operand: x, ..) => {
+            budget.fails = budget.fails || types.is_integer(ty)
+            inline_expr(m, c, x, mut budget)
+        }
+        Binary(left: a, right: b, ..) => {
+            budget.fails = budget.fails || types.is_integer(ty)
+            inline_expr(m, c, a, mut budget) && inline_expr(m, c, b, mut budget)
+        }
+        Index(base: a, index: b, ..) => {
+            budget.fails = true
+            let mut words = INLINE_WORDS
+            is_list(c, c.types[int.widen(a.index)])
+                && inline_value(m, c, ty, mut words)
+                && inline_expr(m, c, a, mut budget)
+                && inline_expr(m, c, b, mut budget)
+        }
+        If(condition: x, yes: y, no: n, ..) => {
+            inline_expr(m, c, x, mut budget)
+                && inline_expr(m, c, y, mut budget)
+                && match n {
+                    Some(z) => inline_expr(m, c, z, mut budget),
+                    None => true,
+                }
+        }
+        Block(stmts: stmts, tail: tail, ..) => {
+            for s in low(stmts) .. high(stmts) {
+                if !inline_stmt(m, c, s, mut budget) {
+                    return false
+                }
+            }
+            match tail {
+                Some(x) => inline_expr(m, c, x, mut budget),
+                None => true,
+            }
+        }
+        Call(args: args, ..) => inline_call(m, c, at, args, mut budget),
+        _ => false,
+    }
+}
+
+fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBudget) -> bool {
+    match m.stmts[s] {
+        Let(name: n, mutable: mutable, value: x, ..) => {
+            let mut words = INLINE_WORDS
+            !mutable
+                && !spelled(m, n, "_")
+                && inline_value(m, c, c.local_ty[int.widen(c.binds[s])], mut words)
+                && inline_expr(m, c, x, mut budget)
+        }
+        Eval(x) => inline_expr(m, c, x, mut budget),
+        Assign(op: op, target: x, value: y, ..) => {
+            let mut words = INLINE_WORDS
+            budget.fails = budget.fails || op != source.syntax.SET
+            inline_target(m, c, x)
+                && inline_value(m, c, c.types[int.widen(x.index)], mut words)
+                && inline_expr(m, c, x, mut budget)
+                && inline_expr(m, c, y, mut budget)
+        }
+    }
+}
+
+fn inline_target(m: source.syntax.Module, c: Checked, x: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        Name(..) => c.kind[at] == LOCAL && inline_place(m, c, c.types[at]),
+        Field(base: b, ..) => c.kind[at] == FIELD && inline_target(m, c, b),
+        _ => false,
+    }
+}
+
+fn inline_call(
+    m: source.syntax.Module,
+    c: Checked,
+    at: u64,
+    args: source.syntax.Range,
+    mut budget: InlineBudget,
+) -> bool {
+    let kind = c.kind[at]
+    let safe = kind == LIST_LEN
+        || kind == LIST_IS_EMPTY
+        || kind == WRAPPING
+        || kind == WRAPPING_NEG
+        || kind == SATURATING
+        || kind == SAME_WORDS
+        || kind == TRUNCATE
+        || kind == FLOAT_CALL
+        || kind == FLOAT_FROM_INT
+        || kind == COUNT_ONES
+        || kind == LEADING_ZEROS
+        || kind == TRAILING_ZEROS
+        || kind == ORDER
+        || kind == RECORD
+    if !safe && kind != LIST_PUSH && kind != PUT_WORD_LE && kind != NARROW && kind != FUNCTION {
+        return false
+    }
+    budget.fails = budget.fails || !safe && kind != FUNCTION
+    let mut words = INLINE_WORDS
+    if c.types[at] != types.UNIT && !inline_value(m, c, c.types[at], mut words) {
+        return false
+    }
+    for i in 0u64 .. int.widen(args.len) {
+        let a = arg(m, args, i)
+        let ok = if a.mode == source.syntax.MUT {
+            inline_target(m, c, a.value)
+        } else {
+            a.mode == source.syntax.PLAIN
+        }
+        if !ok || !inline_expr(m, c, a.value, mut budget) {
+            return false
+        }
+    }
+    kind != FUNCTION || inline_function(m, c, int.widen(c.target[at]), mut budget)
+}
+
+// The callees whose bodies this expression can embed, each once.
+fn inline_callees(m: source.syntax.Module, c: Checked, e: u32, mut out: List[u64]) {
+    let at: u64 = int.widen(e)
+    if c.kind[at] == FUNCTION {
+        inline_callee(m, c, int.widen(c.target[at]), mut out)
+    } else if c.kind[at] == CALL_VALUE {
+        for (id, t) in c.called {
+            if types.fits_callable(c.tys, t, c.target[at]) {
+                inline_callee(m, c, int.widen(id), mut out)
+            }
+        }
+    }
+}
+
+fn inline_callee(m: source.syntax.Module, c: Checked, id: u64, mut out: List[u64]) {
+    for seen in out {
+        if seen == id {
+            return
+        }
+    }
+    if inlined(m, c, id) != None {
+        ir.push(mut out, id)
+    }
+}
+
+// `own`, then where each body whose failures `i` can name starts.
+fn inline_sites(
+    m: source.syntax.Module,
+    c: Checked,
+    i: u64,
+    mut lines: List[List[u32]],
+    take own: String,
+) -> String {
+    let mut out = take own
+    let mut found: List[u64] = ir.empty_list()
+    inline_body_callees(m, c, i, mut found)
+    let mut k = 0u64
+    while k < list.len(found) {
+        let id = found[k]
+        k += 1
+        if inlined(m, c, id) == Some(true) {
+            let start = source.syntax.expr_span(m, m.functions[id].body).start
+            out = ir.cat3(out, " ", source_site(m, mut lines, start))
+            inline_body_callees(m, c, id, mut found)
+        }
+    }
+    out
+}
+
+fn inline_body_callees(m: source.syntax.Module, c: Checked, i: u64, mut out: List[u64]) {
+    if i < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[i] {
+            for e in nodes.exprs {
+                inline_callees(m, c, e, mut out)
+            }
+            return
+        }
+    }
+    let nodes = checkpoint_nodes(m, i)
+    for e in nodes.exprs {
+        inline_callees(m, c, e, mut out)
+    }
+}
+
+// Mark the functions whose source a failure in a marked body can name.
+pkg fn inline_sources(m: source.syntax.Module, c: Checked, mut live: List[bool]) {
+    let mut pending: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        if live[i] && !signature_only(m.functions[i]) {
+            ir.push(mut pending, i)
+        }
+    }
+    while let Some(i) = ir.pop(mut pending) {
+        let mut found: List[u64] = ir.empty_list()
+        inline_body_callees(m, c, i, mut found)
+        for id in found {
+            if !live[id] && inlined(m, c, id) == Some(true) {
+                live[id] = true
+                ir.push(mut pending, id)
+            }
+        }
+    }
+}
