@@ -331,3 +331,184 @@ fn intersects(path: object.Path, roots: List[object.Path]) -> bool noalloc {
 fn change_order(a: Change, b: Change) -> Order {
     list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
 }
+
+pub type Untracked = AllFiles | Normal | NoFiles
+
+pub type TrackedChange {
+    path: object.Path,
+    staged: Option[Status],
+    unstaged: Option[Status],
+    stages: u8,
+}
+
+pub type WorkStatus {
+    tracked: List[TrackedChange],
+    untracked: List[String],
+}
+
+fn untracked_paths(
+    repo: Repository,
+    worktree: Dir,
+    roots: List[object.Path],
+    mode: Untracked,
+    tracked: Map[String, ()],
+    dirs: Map[String, ()],
+) -> Result[List[String], String] waits {
+    let mut result: List[String] = []
+    if let NoFiles = mode {
+        return Ok([])
+    }
+    let mut included: Map[String, ()] = map.new()
+    let mut scan = std.dir.walk(worktree, None)
+    while let Some(file) = std.dir.next(mut scan) ?=> |_| "cannot list worktree" {
+        let name = view file.name
+        if name == ".git" {
+            std.dir.skip(mut scan)
+            continue
+        }
+        let Some(path) = object.path(string.as_bytes(name)) else {
+            return Error("invalid worktree path")
+        }
+        if let Directory = file.kind {
+            if !selected(path, roots) {
+                let mut ancestor = false
+                for root in roots {
+                    if below(object.path_bytes(root), object.path_bytes(path)) {
+                        ancestor = true
+                        break
+                    }
+                }
+                if !ancestor {
+                    std.dir.skip(mut scan)
+                }
+                continue
+            }
+            if !map.contains(dirs, name) {
+                if ignored_path(repo, worktree, name, true)? != None {
+                    std.dir.skip(mut scan)
+                    continue
+                }
+                let Error(NotFound) = host.stat(worktree, "\(name)/.git") else {
+                    return Error("nested worktree repository")
+                }
+            }
+            continue
+        }
+        if map.contains(tracked, name) || !selected(path, roots) {
+            continue
+        }
+        if let Other = file.kind {
+            continue
+        }
+        if ignored_path(repo, worktree, name, false)? != None {
+            continue
+        }
+        let mut output = clone(name)
+        if let Normal = mode {
+            let mut start = 0u64
+            while let Some(at) = string.find(name, start, "/") {
+                let prefix = string.slice(name, 0, at)
+                if !map.contains(dirs, prefix) {
+                    let part = option.unwrap(object.path(string.as_bytes(prefix)))
+                    if selected(part, roots) {
+                        output = "\(prefix)/"
+                        break
+                    }
+                }
+                start = at + 1
+            }
+        }
+        if !map.contains(included, output) {
+            map.insert(mut included, clone(output), ())
+            list.push(mut result, take output)
+        }
+    }
+    list.sort_ordered(mut result)
+    Ok(take result)
+}
+
+pub fn worktree_status(
+    mut repo: Repository,
+    worktree: Dir,
+    roots: List[object.Path],
+    untracked: Untracked,
+) -> Result[WorkStatus, String] waits {
+    if !repo.worktree_ref_writes {
+        return Error("status requires basic worktree configuration")
+    }
+    let entries = staged(repo)?
+    let base = if let Some(current) = head(mut repo)? {
+        Some(clone(current.tree))
+    } else {
+        None
+    }
+    let changes = staged_changes(mut repo, base, entries, roots)?
+    let mut first: Map[object.Path, Status] = map.new()
+    for change in changes {
+        map.insert(mut first, clone(change.path), change.status)
+    }
+    let mut tracked: List[TrackedChange] = []
+    let mut paths: Map[String, ()] = map.new()
+    let mut dirs: Map[String, ()] = map.new()
+    let mut at = 0u64
+    while at < list.len(entries) {
+        let row = view entries[at]
+        let Some(name) = string.view_utf8(object.path_bytes(row.path)) else {
+            return Error("expected UTF-8 worktree paths")
+        }
+        map.insert(mut paths, clone(name), ())
+        let mut start = 0u64
+        while let Some(end) = string.find(name, start, "/") {
+            map.insert(mut dirs, clone(string.slice(name, 0, end)), ())
+            start = end + 1
+        }
+        let mut stages = 0u8
+        while at < list.len(entries) && entries[at].path == row.path {
+            if entries[at].stage > 0 {
+                stages |= 1u8 << (int.narrow::[u16, u8](entries[at].stage) - 1)
+            }
+            at += 1
+        }
+        if !selected(row.path, roots) {
+            continue
+        }
+        let staged = map.remove(mut first, row.path)
+        let mut unstaged: Option[Status] = None
+        if stages == 0 && !row.skip_worktree && !row.assume_valid {
+            if row.mode == Submodule {
+                return Error("unsupported worktree submodule")
+            }
+            file_policy(repo, worktree, name, entries)?
+            unstaged = match worktree_file(repo, worktree, name, Some(row.mode), None)? {
+                None => Some(Deleted),
+                Some((mode, body)) => if row.intent_to_add {
+                    Some(Added)
+                } else if regular_mode(mode) != regular_mode(row.mode) {
+                    Some(TypeChanged)
+                } else if (mode == Executable) != (row.mode == Executable)
+                    || object.identify(repo.format, Blob, body) != row.id {
+                    Some(Modified)
+                } else {
+                    None
+                },
+            }
+        }
+        if staged != None || unstaged != None || stages != 0 {
+            list.push(mut tracked, TrackedChange(path: clone(row.path), staged, unstaged, stages))
+        }
+    }
+    for (path, status) in first {
+        list.push(
+            mut tracked,
+            TrackedChange(path: clone(path), staged: Some(status), unstaged: None, stages: 0),
+        )
+    }
+    list.sort_stable(
+        mut tracked,
+        fn(a: TrackedChange, b: TrackedChange) -> Order {
+            list.compare_bytes(object.path_bytes(a.path), object.path_bytes(b.path))
+        },
+    )
+    let other = untracked_paths(repo, worktree, roots, untracked, paths, dirs)?
+    Ok(WorkStatus(tracked: take tracked, untracked: take other))
+}

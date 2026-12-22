@@ -586,7 +586,10 @@ pub fn commit_index(
     )
     with_worktree(
         worktree,
-        scoped fn(mut repo: Repository) -> Result[CommitOutcome, String] waits {
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[HostFile],
+        ) -> Result[CommitOutcome, String] waits {
             lock_commit(mut repo, input)
         },
     )
@@ -594,18 +597,21 @@ pub fn commit_index(
 
 fn with_worktree[T](
     worktree: Dir,
-    operation: scoped fn(mut repo: Repository) -> Result[T, String] waits,
+    operation: scoped fn(
+        mut repo: Repository,
+        mut index: Option[HostFile],
+    ) -> Result[T, String] waits,
 ) -> Result[T, String] waits {
     let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
     let mut repo = open(dir, dir)?
     if !repo.worktree_ref_writes {
         return Error("expected a worktree with basic configuration and branch reflogs")
     }
-    let index = index_lock(repo)?
+    let mut index = Some(index_lock(repo)?)
     let outcome = match host.open(repo.common, "packed-refs.lock", CreateNew) {
         Error(_) => Error("cannot acquire Git packed reference lock"),
         Ok(take guard) => {
-            let staged = operation(mut repo)
+            let staged = operation(mut repo, mut index)
             let closed = host.close(take guard)
             if result.is_err(host.remove(repo.common, "packed-refs.lock"))
                 || result.is_err(closed) {
@@ -615,7 +621,9 @@ fn with_worktree[T](
             }
         },
     }
-    finish_index(repo, take index, Ok(None))?
+    if let Some(take file) = take index {
+        finish_index(repo, take file, Ok(None))?
+    }
     take outcome
 }
 
@@ -778,11 +786,20 @@ pub fn switch_branch(
     let who = signature_line(committer)?
     with_worktree(
         worktree,
-        scoped fn(mut repo: Repository) -> Result[(), String] waits {
+        scoped fn(mut repo: Repository, mut index: Option[HostFile]) -> Result[(), String] waits {
             let mut lock = host.open(repo.head, "HEAD.lock", CreateNew)
                 ?=> |_| "cannot lock ref 'HEAD'"
             let mut held: List[(Dir, String)] = []
-            let staged = stage_switch(mut repo, target, create, who, mut lock, mut held)
+            let staged = stage_switch(
+                mut repo,
+                worktree,
+                mut index,
+                target,
+                create,
+                who,
+                mut lock,
+                mut held,
+            )
             let outcome = finish_ref(repo.head, "HEAD", "HEAD.lock", take lock, take staged, false)
             let mut failed = false
             for (dir, path) in held {
@@ -814,6 +831,8 @@ fn hold_branch(
 
 fn stage_switch(
     mut repo: Repository,
+    worktree: Dir,
+    mut index: Option[HostFile],
     target: String,
     create: bool,
     who: String,
@@ -865,8 +884,12 @@ fn stage_switch(
     }
     let base = pinned(mut repo, from)?
     let to = option.unwrap_or(take destination, clone(from))
-    if to != from && pinned(mut repo, to)?.tree != base.tree {
-        return Error("switch would change worktree files")
+    let mut plan: Option[Checkout] = None
+    if to != from {
+        let next = pinned(mut repo, to)?
+        if next.tree != base.tree {
+            plan = Some(checkout_plan(mut repo, worktree, base.tree, next.tree)?)
+        }
     }
     check_commit_input(mut repo, base.tree, Tree)?
     let before = object.hex(from)
@@ -875,6 +898,9 @@ fn stage_switch(
     write_ref_line(mut lock, "ref: \(target)")?
     let logs = write_parent(repo.common, "logs/HEAD", mut repo.write_dirs)?
     let head_file = host.open(logs, "HEAD", Append) ?=> |_| "cannot open Git HEAD reflog"
+    if let Some(take edit) = take plan {
+        apply_checkout(repo, worktree, mut index, take edit)?
+    }
     if create {
         let created = create_branch(mut repo, parent, target, after, who)
         if let Error(why) = created {

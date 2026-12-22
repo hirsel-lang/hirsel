@@ -229,6 +229,7 @@ fn ignored_path(
     repo: Repository,
     worktree: Dir,
     name: String,
+    is_directory: bool,
 ) -> Result[Option[String], String] waits {
     let mut rules: List[IgnoreRule] = []
     ignore_rules(mut rules, repo.common, "info/exclude", 0)?
@@ -236,7 +237,7 @@ fn ignored_path(
     while let Some((leaf, next)) = string.next_split(name, at, "/") {
         let prefix = string.slice(name, 0, at)
         ignore_rules(mut rules, worktree, "\(prefix).gitignore", at)?
-        let directory = next <= string.byte_len(name)
+        let directory = is_directory || next <= string.byte_len(name)
         let mut ignored = false
         for rule in rules {
             if rule.directories && !directory {
@@ -288,6 +289,72 @@ fn file_policy(
     Ok(())
 }
 
+fn worktree_file(
+    repo: Repository,
+    worktree: Dir,
+    name: String,
+    previous: Option[tree.Mode],
+    executable: Option[bool],
+) -> Result[Option[(tree.Mode, Bytes)], String] waits {
+    let meta = match host.stat(worktree, name) {
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot inspect worktree path"),
+        Ok(stat) => stat,
+    }
+    let dir = if let Some(parent) = std.path.parent(name) {
+        host.open_dir(worktree, parent) ?=> |_| "cannot open worktree directory"
+    } else {
+        worktree
+    }
+    let leaf = host.component(clone(string.as_bytes(std.path.name(name))))
+        ?=> |_| "invalid worktree filename"
+    if let Symlink = meta.kind {
+        if executable != None {
+            return Error("cannot chmod a symbolic link")
+        }
+        let mut target: Bytes = list.with_capacity(4096)
+        let _ = host.read_link(dir, leaf, mut target) ?=> |_| "cannot read worktree link"
+        return Ok(Some((Link, take target)))
+    }
+    let File = meta.kind else {
+        return Error("expected a regular worktree file")
+    }
+    if meta.size > OBJECT_LIMIT {
+        return Error("expected a bounded regular worktree file")
+    }
+    let mut file = host.open_regular(dir, leaf) ?=> |_| "cannot open worktree file"
+    let mode: tree.Mode = match executable {
+        Some(true) => Executable,
+        Some(false) => File,
+        None if !repo.trust_filemode => if previous == Some(Executable) {
+            Executable
+        } else {
+            File
+        },
+        None => if host.classify_executable(mut file) ?=> |_| "cannot inspect worktree mode" {
+            Executable
+        } else {
+            File
+        },
+    }
+    let mut body: Bytes = list.with_capacity(meta.size + 1)
+    while list.len(body) <= meta.size {
+        let n = host.read(mut file, mut body) ?=> |_| "cannot read worktree file"
+        if n == 0 {
+            break
+        }
+    }
+    let after = host.stat_file(mut file) ?=> |_| "cannot verify worktree file"
+    host.close(take file) ?=> |_| "cannot close worktree file"
+    if list.len(body) != meta.size
+        || after.inode != meta.inode
+        || after.modified_ns != meta.modified_ns
+        || after.size != meta.size {
+        return Error("worktree file changed while reading")
+    }
+    Ok(Some((mode, take body)))
+}
+
 fn stage_file(
     repo: Repository,
     worktree: Dir,
@@ -311,9 +378,9 @@ fn stage_file(
     }
     file_policy(repo, worktree, name, index.entries(draft))?
     if !force {
-        if let Some(take excluded) = ignored_path(repo, worktree, name)? {
+        if let Some(take excluded) = ignored_path(repo, worktree, name, false)? {
             if previous == None {
-                if let Ok(Stat(kind: File, ..)) = host.stat(worktree, name) {
+                if let Ok(_) = host.stat(worktree, name) {
                     ignored = Some(take excluded)
                     return Ok(None)
                 }
@@ -322,29 +389,15 @@ fn stage_file(
             }
         }
     }
-    match host.stat(worktree, name) {
-        Error(NotFound) => {
-            if previous == None {
-                return Error("pathspec '\(name)' did not match any files")
-            }
-            if executable != None {
-                return Error("cannot chmod a missing path")
-            }
-            return index.edited(take draft, Remove)
-        },
-        Ok(Stat(kind: File, ..)) => (),
-        _ => return Error("expected a regular worktree file"),
+    let Some((mode, take body)) = worktree_file(repo, worktree, name, previous, executable)? else {
+        if previous == None {
+            return Error("pathspec '\(name)' did not match any files")
+        }
+        if executable != None {
+            return Error("cannot chmod a missing path")
+        }
+        return index.edited(take draft, Remove)
     }
-    let mode: tree.Mode = match executable {
-        Some(true) => Executable,
-        Some(false) => File,
-        None if repo.trust_filemode => return Error("expected --chmod=+x or --chmod=-x"),
-        None if previous == Some(Executable) => Executable,
-        None => File,
-    }
-    let mut body: Bytes = []
-    std.file.read_bounded(worktree, mut body, name, OBJECT_LIMIT)
-        ?=> |_| "cannot read worktree file"
     let (id, location, raw) = loose_object(repo.format, Blob, body)?
     let updated = index.edited(take draft, CacheInfo(mode, clone(id), true))?
     let parent = durable_parent(repo.common, location)?
@@ -913,4 +966,148 @@ fn merge_entry(
     list.append(mut data, string.as_bytes(">>>>>>> \(right)\n"))
     merged.id = write(repo, Blob, data)?
     Ok((take merged, true))
+}
+
+type CheckoutEdit {
+    name: String,
+    old: Option[object.Id],
+    body: Option[Bytes],
+}
+
+type Checkout {
+    index: Bytes,
+    edits: List[CheckoutEdit],
+}
+
+fn checkout_plan(
+    mut repo: Repository,
+    worktree: Dir,
+    base: object.Id,
+    target: object.Id,
+) -> Result[Checkout, String] waits {
+    let current = staged(repo)?
+    let staged = staged_changes(mut repo, Some(clone(base)), current, [])?
+    if !list.is_empty(staged) {
+        return Error("cannot switch trees with staged changes")
+    }
+    for row in current {
+        if row.intent_to_add || row.skip_worktree || row.assume_valid || row.stage != 0 {
+            return Error("unsupported Git index entry")
+        }
+    }
+    let obj = read(mut repo, target)?
+    let files = tree_files(mut repo, Some(take obj))?
+    let raw = index.from_tree(repo.format, index_data(repo)?, files, OBJECT_LIMIT)?
+    let mut previous: Map[object.Path, u64] = map.new()
+    for i in 0u64 .. list.len(current) {
+        map.insert(mut previous, clone(current[i].path), i)
+    }
+    let mut next: Map[object.Path, u64] = map.new()
+    for i in 0u64 .. list.len(files) {
+        map.insert(mut next, clone(files[i].0), i)
+    }
+    let changes = tree_changes(mut repo, base, target, [])?
+    let mut edits: List[CheckoutEdit] = []
+    let mut remaining = OBJECT_LIMIT
+    for change in changes {
+        let Some(name) = string.view_utf8(object.path_bytes(change.path)) else {
+            return Error("expected UTF-8 checkout paths")
+        }
+        file_policy(repo, worktree, name, current)?
+        let mut old: Option[object.Id] = None
+        if let Some(i) = map.get(previous, change.path) {
+            let entry = view current[i]
+            if !regular_mode(entry.mode) {
+                return Error("unsupported checkout mode")
+            }
+            let Some(
+                (mode, body),
+            ) = worktree_file(repo, worktree, name, Some(entry.mode), None)? else {
+                return Error("switch would change worktree files")
+            }
+            if mode != entry.mode || object.identify(repo.format, Blob, body) != entry.id {
+                return Error("local changes would be overwritten by checkout: \(name)")
+            }
+            let original = read(mut repo, entry.id)?
+            if original.kind != Blob || original.body != body {
+                return Error("missing original checkout blob")
+            }
+            old = Some(clone(entry.id))
+        } else {
+            let Error(NotFound) = host.stat(worktree, name) else {
+                return Error("untracked file would be overwritten by checkout: \(name)")
+            }
+        }
+        let mut replacement: Option[Bytes] = None
+        if let Some(i) = map.get(next, change.path) {
+            let entry = view files[i].1
+            if entry.mode != File {
+                return Error("unsupported checkout mode")
+            }
+            if std.path.name(name) == ".gitattributes" {
+                return Error("cannot switch checkout attributes")
+            }
+            let Object(kind, body: take body) = read(mut repo, entry.id)?
+            if kind != Blob || list.len(body) > remaining {
+                return Error("invalid or oversized checkout")
+            }
+            remaining -= list.len(body)
+            replacement = Some(take body)
+        }
+        list.push(mut edits, CheckoutEdit(name: clone(name), old: take old, body: take replacement))
+    }
+    Ok(Checkout(index: take raw, edits: take edits))
+}
+
+fn create_checkout_file(worktree: Dir, name: String, body: Bytes) -> Result[(), String] waits {
+    let parent = durable_parent(worktree, name)?
+    let mut file = host.open(parent, std.path.name(name), CreateNew)
+        ?=> |_| "cannot create checkout file \(name)"
+    host.write(mut file, body) ?=> |_| "cannot write checkout file \(name)"
+    host.sync(mut file) ?=> |_| "cannot sync checkout file \(name)"
+    host.close(take file) ?=> |_| "cannot close checkout file \(name)"
+    host.sync_dir(parent) ?=> |_| "cannot sync checkout parent"
+    Ok(())
+}
+
+fn apply_checkout(
+    repo: Repository,
+    worktree: Dir,
+    mut index: Option[HostFile],
+    take checkout: Checkout,
+) -> Result[(), String] waits {
+    let Checkout(index: take raw, edits: take edits) = take checkout
+    let mut backup = string.with_capacity(16 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut backup, "checkout-")
+    let saved = std.dir.create_temp(repo.head, mut backup) ?=> |_| "cannot create checkout backup"
+    host.sync_dir(repo.head) ?=> |_| "cannot sync checkout backup"
+    // Move the original out of the way and recheck what actually moved. New
+    // names are exclusive, so a racing writer is never replaced by a checkout.
+    for edit in edits {
+        if let Some(old) = edit.old {
+            let parent = durable_parent(saved, edit.name)?
+            host.rename(worktree, edit.name, ".git/\(backup)/\(edit.name)")
+                ?=> |_| "cannot save \(edit.name)"
+            host.sync_dir(parent) ?=> |_| "cannot sync saved worktree file"
+            let parent_path = if let Some(prefix) = std.path.parent(edit.name) {
+                clone(prefix)
+            } else {
+                "."
+            }
+            host.sync_dir_at(worktree, parent_path) ?=> |_| "cannot sync worktree directory"
+            let mut original: Bytes = []
+            std.file.read_bounded(saved, mut original, edit.name, OBJECT_LIMIT)
+                ?=> |_| "cannot inspect saved worktree file"
+            if object.identify(repo.format, Blob, original) != old {
+                return Error("worktree changed during checkout, original saved in .git/\(backup)")
+            }
+        }
+        if let Some(body) = edit.body {
+            create_checkout_file(worktree, edit.name, body)?
+        }
+    }
+    let file = option.unwrap(replace(mut index, None))
+    finish_index(repo, take file, Ok(Some(take raw)))?
+    std.dir.remove_all(repo.head, backup) ?=> |_| "cannot remove checkout backup"
+    Ok(())
 }

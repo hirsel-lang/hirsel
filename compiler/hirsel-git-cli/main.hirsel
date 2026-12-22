@@ -185,10 +185,10 @@ fn batch(mut repo: git.repository.Repository, words: List[String]) -> Result[Byt
     Ok(take out)
 }
 
-fn quote_path(mut out: Bytes, raw: Bytes) {
+fn quote_path(mut out: Bytes, raw: Bytes, spaces: bool) {
     let mut quote = false
     for b in raw {
-        if b < 32 || b >= 127 || b == 34 || b == 92 {
+        if b < 32 || spaces && b == 32 || b >= 127 || b == 34 || b == 92 {
             quote = true
             break
         }
@@ -534,12 +534,15 @@ fn pathspecs(words: List[String], start: u64) -> Result[List[git.object.Path], S
 }
 
 fn emit_path(mut out: Bytes, path: git.object.Path, nul: bool) {
-    let raw = git.object.path_bytes(path)
+    emit_name(mut out, git.object.path_bytes(path), nul, false)
+}
+
+fn emit_name(mut out: Bytes, raw: Bytes, nul: bool, spaces: bool) {
     if nul {
         list.append(mut out, raw)
         list.push(mut out, 0)
     } else {
-        quote_path(mut out, raw)
+        quote_path(mut out, raw, spaces)
         list.push(mut out, b'\n')
     }
 }
@@ -552,6 +555,84 @@ fn diff_tree_id(
         return git.repository.resolve_object(mut repo, name)
     }
     git.repository.resolve_object(mut repo, "\(name)^{tree}")
+}
+
+fn status_code(status: Option[git.repository.Status]) -> u8 {
+    match status {
+        Some(Added) => b'A',
+        Some(Deleted) => b'D',
+        Some(Modified) => b'M',
+        Some(TypeChanged) => b'T',
+        Some(Unmerged) => b'U',
+        None => b' ',
+    }
+}
+
+fn status(worktree: Dir, words: List[String]) -> Result[Bytes, String] waits {
+    let mut nul = false
+    let mut short = false
+    let mut no_renames = false
+    let mut untracked: git.repository.Untracked = Normal
+    let mut roots: List[git.object.Path] = []
+    for i in 1u64 .. list.len(words) {
+        let w = view words[i]
+        if w == "--" {
+            roots = pathspecs(words, i + 1)?;
+            break
+        }
+        match w {
+            "-z" => {
+                nul = true
+            },
+            "--short" | "-s" | "--porcelain" | "--porcelain=v1" => {
+                short = true
+            },
+            "--no-renames" => {
+                no_renames = true
+            },
+            "-uno" | "--untracked-files=no" => {
+                untracked = NoFiles
+            },
+            "-u" | "-uall" | "--untracked-files" | "--untracked-files=all" => {
+                untracked = AllFiles
+            },
+            "-unormal" | "--untracked-files=normal" => {
+                untracked = Normal
+            },
+            _ => return Error("unsupported status argument '\(w)'"),
+        }
+    }
+    if !short && !nul {
+        return Error("expected short or porcelain status")
+    }
+    let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
+    let mut repo = git.repository.open(dir, dir)?
+    let rows = git.repository.worktree_status(mut repo, worktree, roots, untracked)?
+    let mut out: Bytes = []
+    let mut added = false
+    let mut deleted = false
+    for row in rows.tracked {
+        if row.stages != 0 {
+            let codes = [b"", b"DD", b"AU", b"UD", b"UA", b"DU", b"AA", b"UU"]
+            list.append(mut out, codes[int.widen::[u8, u64](row.stages)])
+        } else {
+            let x = status_code(row.staged)
+            added = added || x == b'A'
+            deleted = deleted || x == b'D'
+            list.push(mut out, x)
+            list.push(mut out, status_code(row.unstaged))
+        }
+        list.push(mut out, b' ')
+        emit_name(mut out, git.object.path_bytes(row.path), nul, true)
+    }
+    if !no_renames && added && deleted {
+        return Error("expected --no-renames for possible staged renames")
+    }
+    for name in rows.untracked {
+        list.append(mut out, b"?? ")
+        emit_name(mut out, string.as_bytes(name), nul, true)
+    }
+    Ok(take out)
 }
 
 fn diff(mut repo: git.repository.Repository, words: List[String]) -> Result[Bytes, String] waits {
@@ -609,13 +690,7 @@ fn diff(mut repo: git.repository.Repository, words: List[String]) -> Result[Byte
     let mut out: Bytes = []
     for row in changes {
         if status {
-            let code = match row.status {
-                Added => b'A',
-                Deleted => b'D',
-                Modified => b'M',
-                TypeChanged => b'T',
-                Unmerged => b'U',
-            }
+            let code = status_code(Some(row.status))
             list.push(mut out, code)
             list.push(
                 mut out,
@@ -1373,6 +1448,7 @@ fn invalid_branch(name: String) -> String {
 fn switch_local(
     d: Dir,
     words: List[String],
+    mut diagnostics: Diagnostics,
     get: scoped fn(name: String) -> Result[String, String],
 ) -> Result[Bytes, String] waits {
     let switch = words[0] == "switch"
@@ -1405,7 +1481,23 @@ fn switch_local(
         return Error(invalid_branch(name))
     }
     let who = commit_signature(get, "COMMITTER")?
-    git.repository.switch_branch(d, name, create, who)?
+    if let Error(why) = git.repository.switch_branch(d, name, create, who) {
+        if let Some(
+            path,
+        ) = string.strip_prefix(why, "local changes would be overwritten by checkout: ") {
+            return command_error(
+                mut diagnostics, "Your local changes to the following files would be overwritten by checkout:\n\t\(path)\nPlease commit your changes or stash them before you switch branches.\nAborting",
+            )
+        }
+        if let Some(
+            path,
+        ) = string.strip_prefix(why, "untracked file would be overwritten by checkout: ") {
+            return command_error(
+                mut diagnostics, "The following untracked working tree files would be overwritten by checkout:\n\t\(path)\nPlease move or remove them before you switch branches.\nAborting",
+            )
+        }
+        return Error(clone(why))
+    }
     Ok([])
 }
 
@@ -2257,11 +2349,14 @@ fn command(
     if words[0] == "init" {
         return init(d, words)
     }
+    if words[0] == "status" {
+        return status(d, words)
+    }
     if words[0] == "add" {
         return add_file(d, words, mut diagnostics)
     }
     if words[0] == "switch" || words[0] == "checkout" {
-        return switch_local(d, words, get)
+        return switch_local(d, words, mut diagnostics, get)
     }
     if words[0] == "commit" {
         return commit_staged(d, words, input, streams, get, mut diagnostics)
