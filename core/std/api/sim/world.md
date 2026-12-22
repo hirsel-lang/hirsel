@@ -171,7 +171,9 @@ chance is.
 
 After the fault phase, a harness runs a fault-free convergence phase with a
 step budget. `liveness(budget)` starts it, `tick` takes one step and
-`progress` records the last point the system moved forward. Once the budget
+`progress` records each point the system moves forward to. Only the first
+arrival at a point counts, so a stuck loop that repeats or cycles through its
+points cannot renew its last progress. Once the budget
 is spent, `tick` returns `liveness: not converged within <budget> fault-free
 steps; last progress at step <n>: <point>`.
 
@@ -199,8 +201,17 @@ target index `i` at arity `n`, it finds the least word `w` satisfying
 `floor(w * n / 2^64) >= i` using wide multiplication. A changed arity can
 therefore change a word's outcome.
 
-The first failure returns the concrete `Script`, original case index, and
-world seed. `script_tape(mut out, s, providers, max_draws)` appends the
+```hirsel
+pub type CampaignOutcome = Falsified(ScriptCase) | Vacuous | Saturated | Sampled
+pub type CampaignResult { cases: u64, features: u64, dropped_draws: u64, features_saturated: bool, outcome: CampaignOutcome }
+```
+
+`outcome` grades the evidence. A campaign that runs no case or observes no
+feature is `Vacuous`. One that dropped a draw or excluded a new feature is
+`Saturated`. Only `Sampled` is an unqualified pass.
+
+`Falsified` holds the first failure's concrete `Script`, original case index,
+and world seed. It takes precedence over the other outcomes. `script_tape(mut out, s, providers, max_draws)` appends the
 words and continuations `script_gen` with the same provider count and prefix
 limit reads to make the same first `max_draws` draws per provider as `s`,
 reserving their whole length before the first write. A seeded tail's words

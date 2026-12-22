@@ -9,7 +9,12 @@ Use a common time axis across clients. You can record operations in any order.
 A definite return strictly
 before another invocation orders the two operations. Equal timestamps
 overlap. A return earlier than its own invocation yields
-`InvalidHistory(operation)`.
+`InvalidHistory(operation)`, which takes precedence over every other verdict.
+
+A history in which no operation has a definite response yields `Vacuous`,
+whatever the bounds. This covers an empty history and one whose operations are
+all `Indeterminate`. A key without a definite response adds no constraint when
+another key has one.
 
 Use `Returned(time, output)` for a definite response and `Indeterminate` for
 an in-flight call, a crash or a timeout with unknown outcome. An indeterminate

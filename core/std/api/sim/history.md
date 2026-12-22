@@ -19,5 +19,11 @@ A retry can return the saved result more than once, in a round at or above
 the original commit. A retry that reports the
 committed result missing supplies `None`.
 
+Call `finish` at the end of the law. It refuses a history that never tested
+the contract, with the first missing evidence: a committed reply
+(`NoAcknowledgement`), a `recovered` position after a client observation
+(`NoRecovery`), or a read at or above every acknowledged version after the
+last reply and recovery (`NoFinalRead`).
+
 `check` fails the law with the seed, anomaly class and version stamps. VOPR
 keeps the corresponding SEM-8 recording with the failing seed.

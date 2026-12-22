@@ -19,7 +19,7 @@ fn versioned_history_case(seed: u64) -> Result[(), std.sim.history.Violation] {
         3 => {
             let live = std.sim.history.request(history, 1, Live)
             std.sim.history.read(mut history, live, version + 1, b"after")?
-            std.sim.history.recovered(history, version)
+            std.sim.history.recovered(mut history, version)
         },
         4 => {
             std.sim.history.committed(mut history, b"retry", version, b"reply")?
@@ -59,13 +59,13 @@ fn versioned_history_case(seed: u64) -> Result[(), std.sim.history.Violation] {
             let caught_up = std.sim.history.request(history, 1, Follower(version + 1))
             std.sim.history.read(mut history, caught_up, version + 1, b"after")?
             std.sim.history.reply(mut history, 2, b"retry", version + 1, Some(b"reply"))?
-            std.sim.history.recovered(history, version + 1)
+            std.sim.history.recovered(mut history, version + 1)
         },
     }
 }
 
 @test
-fn versioned_history_anomalies() {
+fn versioned_history_anomalies() -> Result[(), ()] {
     let expected: Inline[
         std.sim.history.Anomaly,
         10,
@@ -84,14 +84,200 @@ fn versioned_history_anomalies() {
     for i in 0u64 .. 10 {
         let seed = i + 1
         let Error(bad) = versioned_history_case(seed) else {
-            fail("unexpected result")
+            fail("history case \(seed) reported no violation")
         }
-        if bad.seed != seed || bad.anomaly != expected[i] {
-            fail("unexpected result")
+        assert(bad.seed == seed && bad.anomaly == expected[i])
+    }
+    assert(anomaly(versioned_history_case(11)) == None)
+    Ok(())
+}
+
+fn anomaly(verdict: Result[(), std.sim.history.Violation]) -> Option[std.sim.history.Anomaly] {
+    match verdict {
+        Ok(()) => None,
+        Error(bad) => Some(bad.anomaly),
+    }
+}
+
+fn versions() -> std.sim.history.History {
+    let mut history = std.sim.history.new(1)
+    for at in 0u64 .. 3 {
+        std.sim.history.model(mut history, at, small_value(at))
+    }
+    history
+}
+
+fn small_value(at: u64) -> Bytes {
+    let mut value: Bytes = []
+    list.put_word_le(mut value, at)
+    take value
+}
+
+fn look(
+    mut history: std.sim.history.History,
+    session: u64,
+    mode: std.sim.history.Mode,
+    at: u64,
+) -> Option[std.sim.history.Anomaly] {
+    let started = std.sim.history.request(history, session, mode)
+    anomaly(std.sim.history.read(mut history, started, at, small_value(at)))
+}
+
+@test
+fn unacknowledged_commit_sets_no_fresh_floor() -> Result[(), ()] {
+    let mut history = versions()
+    assert(anomaly(std.sim.history.committed(mut history, b"key", 2, b"reply")) == None)
+    assert(look(mut history, 1, Fresh, 1) == None)
+    assert(anomaly(std.sim.history.reply(mut history, 1, b"key", 2, Some(b"reply"))) == None)
+    assert(look(mut history, 1, Fresh, 1) == Some(ReadYourWrites))
+    assert(look(mut history, 2, Fresh, 1) == Some(Freshness))
+    Ok(())
+}
+
+@test
+fn failed_read_leaves_every_floor() -> Result[(), ()] {
+    let mut history = versions()
+    let started = std.sim.history.request(history, 1, Live)
+    let forged = std.sim.history.read(mut history, started, 2, b"discarded attempt")
+    assert(anomaly(forged) == Some(ModelMismatch))
+    assert(look(mut history, 1, AtLeast(2), 1) == Some(Freshness))
+    // Neither the session's read floor nor the recovery floor moved to 2.
+    assert(look(mut history, 1, Live, 1) == None)
+    assert(anomaly(std.sim.history.recovered(mut history, 1)) == None)
+    Ok(())
+}
+
+type Event = Ack(u64) | Look(u64, bool, u64) | Recover(u64)
+
+const EVENTS: u64 = 17
+
+// Session 1 owns the write at version 1, and session 2 the one at version 2.
+fn event(code: u64) -> Event {
+    if code < 2 {
+        Ack(code + 1)
+    } else if code < 14 {
+        let n = code - 2
+        Look(n / 6 + 1, n / 3 % 2 == 1, n % 3)
+    } else {
+        Recover(code - 14)
+    }
+}
+
+// Judge event i directly from the events before it.
+fn event_oracle(events: List[Event], i: u64) -> Option[std.sim.history.Anomaly] {
+    let mut read_above = false
+    let mut own_above = false
+    let mut ack_above = false
+    let mut any_above = false
+    let (session, at) = match events[i] {
+        Ack(_) => return None,
+        Look(session, _, at) => (session, at),
+        Recover(at) => (0, at),
+    }
+    for j in 0 .. i {
+        match events[j] {
+            Ack(version) if version > at => {
+                ack_above = true
+                any_above = true
+                own_above = own_above || version == session
+            },
+            Look(reader, _, version) if version > at => {
+                any_above = true
+                read_above = read_above || reader == session
+            },
+            _ => (),
         }
     }
-    if let Ok(()) = versioned_history_case(11) {
-        return
+    match events[i] {
+        Look(_, _, _) if read_above => Some(NonMonotone),
+        Look(_, true, _) if own_above => Some(ReadYourWrites),
+        Look(_, true, _) if ack_above => Some(Freshness),
+        Recover(_) if any_above => Some(OutputGate),
+        _ => None,
     }
-    fail("unexpected result")
+}
+
+fn finish_oracle(events: List[Event]) -> Option[std.sim.history.Anomaly] {
+    let n = list.len(events)
+    let mut acked = false
+    let mut recovered = false
+    let mut settled = false
+    for i in 0 .. n {
+        match events[i] {
+            Ack(_) => {
+                acked = true
+            },
+            Recover(_) => {
+                for j in 0 .. i {
+                    match events[j] {
+                        Recover(_) => (),
+                        _ => {
+                            recovered = true
+                        },
+                    }
+                }
+            },
+            Look(_, _, at) => {
+                let mut last = true
+                for j in 0 .. n {
+                    match events[j] {
+                        Ack(version) if j > i || version > at => {
+                            last = false
+                        },
+                        Recover(_) if j > i => {
+                            last = false
+                        },
+                        _ => (),
+                    }
+                }
+                settled = settled || last
+            },
+        }
+    }
+    if !acked {
+        Some(NoAcknowledgement)
+    } else if !recovered {
+        Some(NoRecovery)
+    } else if !settled {
+        Some(NoFinalRead)
+    } else {
+        None
+    }
+}
+
+@test
+fn agrees_with_small_history_oracle() -> Result[(), ()] {
+    let mut finished: u64 = 0
+    for code in 0 .. EVENTS * EVENTS * EVENTS {
+        let events: List[
+            Event,
+        ] = [event(code / (EVENTS * EVENTS)), event(code / EVENTS % EVENTS), event(code % EVENTS)]
+        let mut history = versions()
+        assert(anomaly(std.sim.history.committed(mut history, b"one", 1, b"1")) == None)
+        assert(anomaly(std.sim.history.committed(mut history, b"two", 2, b"2")) == None)
+        let mut valid = true
+        for i in 0 .. list.len(events) {
+            let found = match events[i] {
+                Ack(1) => anomaly(std.sim.history.reply(mut history, 1, b"one", 1, Some(b"1"))),
+                Ack(at) => anomaly(std.sim.history.reply(mut history, 2, b"two", at, Some(b"2"))),
+                Look(session, true, at) => look(mut history, session, Fresh, at),
+                Look(session, false, at) => look(mut history, session, Live, at),
+                Recover(at) => anomaly(std.sim.history.recovered(mut history, at)),
+            }
+            assert(found == event_oracle(events, i))
+            if option.is_some(found) {
+                valid = false
+                break
+            }
+        }
+        if valid {
+            let found = anomaly(std.sim.history.finish(history))
+            assert(found == finish_oracle(events))
+            if option.is_none(found) {
+                finished += 1
+            }
+        }
+    }
+    assert(finished != 0)
+    Ok(())
 }
