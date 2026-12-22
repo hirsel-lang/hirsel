@@ -227,6 +227,7 @@ fn admission(m: source.syntax.Module, c: check.Checked) -> Result[(), String] {
         if !m.staged[i]
             || check.bound_cell(m, i)
             || check.bound_handover(m, i)
+            || check.bound_kernels(m, i)
             || check.foreign_unit(m, ir.narrow(i)) {
             continue
         }
@@ -346,6 +347,29 @@ fn leaf_expression(
     }
 }
 
+// The native body of an operation a bound kernel module declares. Protected invocations have
+// no native entry, so their forms, the secret fns and the credential steps trap if reached.
+fn kernel_operation(
+    m: source.syntax.Module,
+    mut l: Lower,
+    f: source.syntax.Function,
+    args: List[List[ir.ValueId]],
+) -> Option[List[ir.ValueId]] {
+    if m.units[int.widen(f.unit)].module == ["ct"] {
+        if check.spelled(m, f.name, "opaque_word") {
+            return Some(runtime(mut l, "ct_barrier", [args[0][0]], 1, false))
+        }
+        if check.spelled(m, f.name, "require_shape") {
+            inline_bounds(mut l, args[0][0])
+            return Some(ir.empty_list())
+        }
+    }
+    let never = constant(mut l, 0)
+    inline_bounds(mut l, never)
+    close(mut l, ir.Unreachable)
+    None
+}
+
 fn build(
     m: source.syntax.Module,
     c: check.Checked,
@@ -357,8 +381,10 @@ fn build(
     let sig = view c.signatures[index]
     let declaration = index < nf && check.signature_only(m.functions[index])
     let cell_op = declaration && check.bound_cell(m, int.widen(m.functions[index].unit))
+    let kernels = index < nf && check.bound_kernels(m, int.widen(m.functions[index].unit))
+    let native_op = cell_op || declaration && kernels
     let foreign_op = declaration && check.foreign_unit(m, m.functions[index].unit)
-    if declaration && !cell_op && !foreign_op && !is_minimum_spawn(m, index) {
+    if declaration && !native_op && !foreign_op && !is_minimum_spawn(m, index) {
         return Error("a staged module is outside the native subset")
     }
     if index < nf && (m.functions[index].generics.len > 0 || is_minimum_spawn(m, index)) {
@@ -433,13 +459,20 @@ fn build(
         }
     }
     // Signature-only operations have ABI parameters but no checked body locals.
-    let mut cell_args: List[List[ir.ValueId]] = ir.empty_list()
+    let mut op_args: List[List[ir.ValueId]] = ir.empty_list()
     let mut word = fixed
     for k in 0u64 .. list.len(sig.params) {
         let w = words(m, c, sig.params[k])
         if sig.modes[k] == source.syntax.MUT
-            || (shared_width(l, w) && !cell_op && sig.modes[k] != source.syntax.TAKE && k >= skip) {
+            || (
+                shared_width(l, w) && !native_op && sig.modes[k] != source.syntax.TAKE && k >= skip
+            ) {
             let at = unit(mut l, all, regs, next)
+            if kernels && declaration {
+                ir.push(mut op_args, [at])
+                next += 1
+                continue
+            }
             let row = bind_local(mut l, base + k - skip)
             l.locals[row].ptr = at.id
             l.locals[row].shared = sig.modes[k] != source.syntax.MUT
@@ -451,7 +484,10 @@ fn build(
         if by_address(m, c, sig, k) {
             let at = unit(mut l, all, regs, next)
             origin = at.id
-            if !cell_op && k >= skip && sig.modes[k] == source.syntax.TAKE && w >= LARGE_ARGUMENT {
+            if !native_op
+                && k >= skip
+                && sig.modes[k] == source.syntax.TAKE
+                && w >= LARGE_ARGUMENT {
                 let local = base + k - skip
                 let row = bind_local(mut l, local)
                 // A caller moves an owner by the address of its own private copy.
@@ -478,8 +514,8 @@ fn build(
                 word += 1
             }
         }
-        if cell_op {
-            ir.push(mut cell_args, take x)
+        if native_op {
+            ir.push(mut op_args, take x)
             continue
         }
         if k < skip {
@@ -518,9 +554,16 @@ fn build(
         l.view_out = dest.id
     }
     if cell_op {
-        let r = cell_body(m, c, mut l, index, cell_args)?
+        let r = cell_body(m, c, mut l, index, op_args)?
         ret(m, c, mut l, r)
         close_to(m, c, mut l, 0)
+        return Ok(())
+    }
+    if kernels && (declaration || m.functions[index].secret_fn) {
+        if let Some(r) = kernel_operation(m, mut l, m.functions[index], op_args) {
+            ret(m, c, mut l, r)
+            close_to(m, c, mut l, 0)
+        }
         return Ok(())
     }
     if skip == 1 {

@@ -1,6 +1,16 @@
 // The refusal checking the core units `units`, each a module and its text, staged with the
 // bodies of their kernels and secret fns kept.
 fn core_refusal(units: List[(String, String)]) -> String {
+    match core_graph(units) {
+        Ok(_) => "",
+        Error(take why) => take why,
+    }
+}
+
+// The same units, read and checked.
+fn core_graph(
+    units: List[(String, String)],
+) -> Result[(source.syntax.Module, check.Checked), String] {
     let mut raw: Bytes = list.new()
     let mut names: List[String] = []
     let mut owners: List[source.syntax.Owner] = []
@@ -27,12 +37,12 @@ fn core_refusal(units: List[(String, String)]) -> String {
         Ok(take m) => {
             let mut checked = take m
             match check.check(mut checked) {
-                Ok(_) => "",
-                Error(r) => clone(r.message),
+                Ok(take c) => Ok((take checked, take c)),
+                Error(r) => Error(clone(r.message)),
             }
         },
-        Error(source.syntax.Syntax(code: c, span: s)) => "syntax \(c) at \(s.start)",
-        Error(_) => "unread",
+        Error(source.syntax.Syntax(code: c, span: s)) => Error("syntax \(c) at \(s.start)"),
+        Error(_) => Error("unread"),
     }
 }
 
@@ -251,5 +261,160 @@ fn every_core_kernel_and_secret_fn_checks(d: Dir) -> Result[(), String] waits {
         ),
     )
     assert(core_refusal(units) == PRIVATE_USE)
+    Ok(())
+}
+
+// Core modules read from `d`.
+fn core_units(d: Dir, names: List[String]) -> Result[List[(String, String)], String] waits {
+    let mut units: List[(String, String)] = []
+    for name in names {
+        let mut text = string.new()
+        std.file.read_string(d, mut text, "\(name).hirsel") ?=> |_| "cannot read \(name)"
+        list.push(mut units, (clone(name), take text))
+    }
+    Ok(take units)
+}
+
+// Eighty consecutive bytes from `first`, in hex.
+fn eighty_from(first: u64) -> String {
+    let mut run: Bytes = []
+    for i in 0u64 .. 80 {
+        list.push(mut run, int.narrow(first + i))
+    }
+    std.hex.encode(run)
+}
+
+fn hex_bytes(text: String) -> Bytes {
+    result.unwrap(std.hex.decode_string(text))
+}
+
+// A Bytes header in the evaluator's memory over a copy of `content`.
+fn rn_bytes_at(mut vm: RnVm, content: Bytes) -> u64 {
+    let n = list.len(content)
+    let data = rn_alloc(mut vm, n)
+    for i in 0u64 .. n {
+        rn_put_byte(mut vm, data + i, int.widen(content[i]))
+    }
+    let header = rn_alloc(mut vm, 24)
+    rn_store(mut vm, header, data)
+    rn_store(mut vm, header + 8, n)
+    rn_store(mut vm, header + 16, n)
+    header
+}
+
+// The place of a `mut Bytes` argument: a word that holds the header's address.
+fn rn_place_of(mut vm: RnVm, header: u64) -> u64 {
+    let at = rn_alloc(mut vm, 8)
+    rn_store(mut vm, at, header)
+    at
+}
+
+fn function_named(m: source.syntax.Module, name: String) -> u64 {
+    for i in 0u64 .. list.len(m.functions) {
+        if check.spelled(m, m.functions[i].name, name) {
+            return i
+        }
+    }
+    fail("no function \(name)")
+}
+
+@test
+fn lowered_hkdf_kernels_give_the_rfc_5869_outputs(d: Dir) -> Result[(), String] waits {
+    // CT-1: each kernel a program reads has native code, and the HKDF ones compute RFC 5869
+    // A.2 and A.3: a salt longer than one block with a three-block output, and an
+    // absent salt and info.
+    let units = core_units(d, ["ct", "protected", "protected_hkdf_sha256", "cred_intake"])?
+    let (m, c) = core_graph(units)?
+    let bodies = native.bodies(m, c)?
+    let cases = [
+        (
+            eighty_from(0),
+            eighty_from(0x60),
+            eighty_from(0xb0),
+            "b11e398dc80327a1c8e7f78c596a49344f012eda2d4efad8a050cc4c19afa97c59045a99cac7827271cb41c65e590e09da3275600c2f09b8367793a9aca3db71cc30c58179ec3e87c14c01d5c1f3434f1d87",
+        ),
+        (
+            "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b",
+            "",
+            "",
+            "8da4e775a563c18f715f802a063c5a31b8a11f5c5ee1879ec3454e5f3c738d2d9d201395faa4b61a96c8",
+        ),
+    ]
+    for (ikm, salt, info, want) in cases {
+        let mut vm = rn_vm()
+        rn_statics(mut vm, c)
+        let mut blank: Bytes = []
+        list.fill(mut blank, 192, 0)
+        let held = rn_bytes_at(mut vm, blank)
+        let scratch = rn_place_of(mut vm, held)
+        list.truncate(mut blank, string.byte_len(want) / 2)
+        let output = rn_bytes_at(mut vm, blank)
+        let out = rn_place_of(mut vm, output)
+        let (
+            key,
+            salted,
+            label,
+        ) = (
+            rn_bytes_at(mut vm, hex_bytes(ikm)),
+            rn_bytes_at(mut vm, hex_bytes(salt)),
+            rn_bytes_at(mut vm, hex_bytes(info)),
+        )
+        // Native code takes the places before the values.
+        let extract = function_named(m, "hkdf_extract")
+        assert(rn_body(mut vm, bodies, extract, [scratch, key, salted]) == Some([]))
+        let expand = function_named(m, "hkdf_expand")
+        assert(rn_body(mut vm, bodies, expand, [scratch, out, label]) == Some([]))
+        let mut got: Bytes = []
+        for i in 0u64 .. string.byte_len(want) / 2 {
+            list.push(mut got, int.narrow(rn_byte(vm, rn_load(vm, rn_load(vm, out)) + i)))
+        }
+        if std.hex.encode(got) != want {
+            fail("\(std.hex.encode(got)) is not \(want)")
+        }
+    }
+    Ok(())
+}
+
+// The refusal linking a program that derives a key and declares `probe`.
+fn region_refusal(probe: String) -> Result[String, String] {
+    let source =
+        #|fn derive() -> bool {
+        #|    let key = result.unwrap(secret.seal(b"kkkk", "kdf"))
+        #|    match secret.derive_hkdf_sha256(key, b"", b"", 32, "mac") {
+        #|        Ok(_) => true,
+        #|        Error(_) => false,
+        #|    }
+        #|}
+        #|pub fn main(n: Net) -> Result[(), Exit] waits {
+        #|    let _ = derive()
+        #|    probe()
+        #|    Ok(())
+        #|}
+    let text = "\(source)\n\(probe)\n"
+    let mut m = check.read(clone(string.as_bytes(text)), 1048576) ?=> |_| "unread"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    let grants: List[
+        native.Grant,
+    ] = [option.unwrap(native.grant("Net=UdpBind 127.0.0.0/8 0-65535"))]
+    let mut session = native.session()
+    match native.standalone_link(mut session, m, c, grants) {
+        Ok(_) => Ok(""),
+        Error(take why) => Ok(take why),
+    }
+}
+
+@test
+fn a_program_reading_the_kernels_cannot_hold_a_private_region() -> Result[(), String] {
+    // Deriving a key brings core.ct in, whose region has no native form: the program that names
+    // the type and the ones that only infer it are refused, not trapped when they run.
+    assert(region_refusal("fn probe() {}")? == "")
+    for probe in [
+        "fn hold(r: ct.PrivateRegion) {}\nfn probe() {}",
+        "fn probe() { let _ = ct.allocate(8) }",
+        "fn probe() { let _ = ct.from_bytes(b\"a\") }",
+    ] {
+        let got = region_refusal(probe)?
+        assert(string.ends_with(got, ": resource cleanup is outside the native subset"))
+    }
     Ok(())
 }
