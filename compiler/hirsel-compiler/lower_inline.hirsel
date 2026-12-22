@@ -164,3 +164,227 @@ fn embedded(
     l.inline_row = row
     Ok(take out)
 }
+
+fn loan_size(loans: List[(u64, u64)], stride: u64) -> u64 {
+    for loan in loans {
+        if loan.0 == stride {
+            return loan.1
+        }
+    }
+    0
+}
+
+// Whether `size` bytes at `stride` widened `loans`.
+fn widen_loan(mut loans: List[(u64, u64)], stride: u64, size: u64) -> bool {
+    for i in 0u64 .. list.len(loans) {
+        if loans[i].0 == stride {
+            if loans[i].1 >= size {
+                return false
+            }
+            loans[i] = (stride, size)
+            return true
+        }
+    }
+    ir.push(mut loans, (stride, size))
+    true
+}
+
+// Three-word units for the descriptors of `headers`, then the inline elements each can lend.
+fn header_units(headers: List[ViewHeader], loans: List[(u64, u64)]) -> u64 {
+    let mut units = list.len(headers)
+    for header in headers {
+        units += (loan_size(loans, header.stride) + 23) / 24
+    }
+    units
+}
+
+fn header_plan(p: Program) -> List[u64] {
+    let mut out = ir.dup(p.header_counts)
+    for i in 0u64 .. list.len(p.inline_loans) {
+        for loan in p.inline_loans[i] {
+            ir.extend(mut out, [i, loan.0, loan.1])
+        }
+    }
+    take out
+}
+
+fn inline_source(m: source.syntax.Module, c: check.Checked, id: u32) -> Option[(u64, u64)] {
+    let at: u64 = int.widen(id)
+    if c.kind[at] != check.INLINE_VIEW && c.kind[at] != check.INLINE_AS_LIST {
+        return None
+    }
+    let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: id)) else {
+        return None
+    }
+    let (el, n) = types.inline_parts(c.tys, type_at(c, check.arg(m, args, 0).value))?
+    let stride = element_size(m, c, el)
+    if stride == 0 || n == 0 {
+        return None
+    }
+    Some((stride, stride * n))
+}
+
+// A view made from an inline array points into the frame that made it. Record what each
+// function can lend from its own arrays and from those of the callees whose views it holds.
+fn plan_inline_loans(m: source.syntax.Module, c: check.Checked, mut p: Program) {
+    let n = list.len(p.header_counts)
+    let nf = list.len(m.functions)
+    // The last row stands for every function a callable value can reach.
+    let mut rows: List[List[(u64, u64)]] = ir.empty_list()
+    let mut users: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. n + 1 {
+        ir.push(mut rows, ir.empty_list())
+        ir.push(mut users, ir.empty_list())
+    }
+    let mut lends = false
+    for kind in c.kind {
+        if kind == check.INLINE_VIEW || kind == check.INLINE_AS_LIST {
+            lends = true
+            break
+        }
+    }
+    if lends {
+        let mut queue: List[u64] = ir.empty_list()
+        for i in 0u64 .. n {
+            let body = if i < nf {
+                if m.functions[i].generics.len > 0 || check.signature_only(m.functions[i]) {
+                    continue
+                }
+                m.functions[i].body
+            } else if i - nf < list.len(c.lifted) {
+                c.lifted[i - nf].body
+            } else {
+                continue
+            }
+            for id in check.body_expressions(m, body) {
+                if let Some((stride, size)) = inline_source(m, c, id) {
+                    let _ = widen_loan(mut rows[i], stride, size)
+                    continue
+                }
+                let at: u64 = int.widen(id)
+                let kind = c.kind[at]
+                let callee = if kind == check.FUNCTION {
+                    int.widen(c.target[at])
+                } else if kind == check.CLOSURE {
+                    nf + int.widen(c.target[at])
+                } else if kind == check.CALL_VALUE {
+                    n
+                } else {
+                    continue
+                }
+                if callee == n || callee < n && p.header_counts[callee] != 0 {
+                    ir.push(mut users[callee], i)
+                }
+            }
+            if !list.is_empty(rows[i]) {
+                ir.push(mut queue, i)
+            }
+        }
+        for (id, _) in c.called {
+            let i: u64 = int.widen(id)
+            if i < n && p.header_counts[i] != 0 {
+                ir.push(mut users[i], n)
+            }
+        }
+        for i in nf .. n {
+            if p.header_counts[i] != 0 {
+                ir.push(mut users[i], n)
+            }
+        }
+        while let Some(i) = ir.pop(mut queue) {
+            let row = ir.dup(rows[i])
+            for user in users[i] {
+                let mut wider = false
+                for loan in row {
+                    if widen_loan(mut rows[user], loan.0, loan.1) {
+                        wider = true
+                    }
+                }
+                if wider {
+                    ir.push(mut queue, user)
+                }
+            }
+        }
+    }
+    let _ = ir.pop(mut rows)
+    for i in 0u64 .. n {
+        if p.header_counts[i] != 0 && !list.is_empty(rows[i]) {
+            let t = c.signatures[i].result
+            let headers = headers_for(m, c, t, view_result(m, c, i))
+            p.header_counts[i] = header_units(headers, rows[i])
+        }
+    }
+    p.inline_loans = take rows
+}
+
+// None has a zero payload, while an inactive Result payload can contain arbitrary
+// words from the other variant. Every loan bounds the inline arrays of its stride, so
+// a longer sequence lies outside the frame and only its descriptor moves.
+fn copy_headers(
+    mut l: Lower,
+    headers: List[ViewHeader],
+    dest: ir.ValueId,
+    mut values: List[ir.ValueId],
+) {
+    let mut area = 24 * list.len(headers)
+    for k in 0u64 .. list.len(headers) {
+        let i = headers[k].word
+        let src = values[i]
+        let zero = constant(mut l, 0)
+        let mut active = compare(mut l, ir.Ne, types.U64, src, zero)
+        for tag in headers[k].tags {
+            let expected = constant(mut l, tag.1)
+            let matches = compare(mut l, ir.Eq, types.U64, values[tag.0], expected)
+            active = wrap(mut l, ir.BitAnd, active, matches)
+        }
+        let present = block(mut l, 0)
+        let done = block(mut l, 1)
+        let yes = edge(mut l, present, ir.empty_list())
+        let no = edge(mut l, done, [src])
+        close(mut l, ir.Branch(condition: active, yes: yes, no: no))
+        l.cur = Some(present)
+        let offset = constant(mut l, k * 24)
+        let ptr = wrap(mut l, ir.Add, dest, offset)
+        let mut data = read_word(mut l, src, 0)
+        let len = read_word(mut l, src, 1)
+        let cap = read_word(mut l, src, 2)
+        let size = loan_size(l.inline_loans, headers[k].stride)
+        if size != 0 {
+            let to = constant(mut l, area)
+            let own = wrap(mut l, ir.Add, dest, to)
+            data = lent_elements(mut l, own, data, len, headers[k].stride, size)
+            area += (size + 23) / 24 * 24
+        }
+        store_word(mut l, ptr, 0, data)
+        store_word(mut l, ptr, 1, len)
+        store_word(mut l, ptr, 2, cap)
+        jump1(mut l, done, ptr)
+        l.cur = Some(done)
+        values[i] = one(params_of(l, done))
+    }
+}
+
+// `data`, or the copy at `own` of its `len` elements when they can be an inline array.
+fn lent_elements(
+    mut l: Lower,
+    own: ir.ValueId,
+    data: ir.ValueId,
+    len: ir.ValueId,
+    stride: u64,
+    size: u64,
+) -> ir.ValueId {
+    let limit = constant(mut l, size / stride)
+    let fits = compare(mut l, ir.Le, types.U64, len, limit)
+    let inside = block(mut l, 0)
+    let done = block(mut l, 1)
+    let yes = edge(mut l, inside, ir.empty_list())
+    let no = edge(mut l, done, [data])
+    close(mut l, ir.Branch(condition: fits, yes: yes, no: no))
+    l.cur = Some(inside)
+    let width = constant(mut l, stride)
+    let count = wrap(mut l, ir.Mul, len, width)
+    let _ = runtime3(mut l, "move_bytes", own, data, count, 0, false)
+    jump1(mut l, done, own)
+    l.cur = Some(done)
+    one(params_of(l, done))
+}
