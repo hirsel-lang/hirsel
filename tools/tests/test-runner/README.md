@@ -43,7 +43,7 @@ Nightly runs these:
 
 `corpus` and `rebind` need a `hirsel` built from `eb103fb190` or later. An older one exits 70 with
 "test is not served by the Hirsel command line yet". `entry` and `timeouts` need one whose
-`hirsel check --help` lists `--compile-timeout`. At `30ff5ca339` the other eleven checks pass.
+`hirsel check --help` lists `--compile-timeout`. At `21809613c1` all fifteen checks pass.
 
 `starvation` cuts a run at its start to leave two ready Units unrun. That run already fails. A run
 that exits 0 cannot starve: a parent waits for every child it drops or cancels
