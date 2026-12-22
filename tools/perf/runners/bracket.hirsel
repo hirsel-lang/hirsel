@@ -22,15 +22,19 @@ pub type Arm: key {
 
 pub type Metric: key = Cycles | Wall
 
-/// One workload. `exe` is below the arm's directory; `stdin`, `copy` are below the bundle's
-/// `inputs`. `copy` names a directory each run gets a fresh copy of, and `then` a program
-/// the timed command leaves behind whose output is the one checked.
+/// One workload. `exe` is below the arm's directory; `stdin`, `copy` and `edit` are below the
+/// bundle's `inputs`. `copy` names a directory each run gets a fresh copy of, and `then` a
+/// program the timed command leaves behind whose output is the one checked. `before` is a first
+/// call of `exe` that is not timed, and `edit` a directory written over the copy after it, so a
+/// case can time a build that follows an edit.
 pub type Case: key {
     name: String,
     exe: String,
     args: List[String],
     stdin: Option[String],
     copy: Option[String],
+    before: List[String],
+    edit: Option[String],
     then: Option[String],
     want: String,
     metric: Metric,
@@ -120,6 +124,26 @@ fn arm_of(j: std.json.Json) -> Result[Arm, String] {
     Ok(Arm(name: name, commit: commit, landed: landed))
 }
 
+fn words_of(j: std.json.Json, k: String) -> Result[List[String], String] {
+    let mut out: List[String] = list.new()
+    let Some(xs) = std.json.field(j, k) else {
+        return Ok(out)
+    }
+    let Some(n) = std.json.array_len(xs) else {
+        return Error("\(k) is not a list")
+    }
+    for i in 0u64 .. n {
+        let Some(a) = std.json.array_get(xs, i) else {
+            break
+        }
+        let Some(s) = std.json.as_text(a) else {
+            return Error("\(k) \(i) is not text")
+        }
+        list.push(mut out, string.from(s))
+    }
+    Ok(out)
+}
+
 fn case_of(j: std.json.Json) -> Result[Case, String] {
     let name = text(j, "name")?
     if !word(name, "") {
@@ -138,17 +162,11 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
         "wall" => Wall,
         m => return Error("case \(name): metric \(m) is neither cycles nor wall"),
     }
-    let mut argv: List[String] = list.new()
-    if let Some(xs) = std.json.field(j, "args") {
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(xs), 0u64) {
-            let Some(a) = std.json.array_get(xs, i) else {
-                break
-            }
-            let Some(s) = std.json.as_text(a) else {
-                return Error("case \(name): argument \(i) is not text")
-            }
-            list.push(mut argv, string.from(s))
-        }
+    let argv = words_of(j, "args") ?=> |e| "case \(name): \(e)"
+    let before = words_of(j, "before") ?=> |e| "case \(name): \(e)"
+    let edit = path_or_none(j, "edit")?
+    if edit != None && list.is_empty(before) {
+        return Error("case \(name): edit needs a before command to follow")
     }
     Ok(Case(
         name: name,
@@ -156,6 +174,8 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
         args: argv,
         stdin: path_or_none(j, "stdin")?,
         copy: path_or_none(j, "copy")?,
+        before: before,
+        edit: edit,
         then: path_or_none(j, "then")?,
         want: want,
         metric: metric,
@@ -300,9 +320,9 @@ fn quoted(s: String) -> String {
     out
 }
 
-fn command(c: Case) -> String {
+fn command(c: Case, words: List[String]) -> String {
     let mut out = "./arm/\(c.exe)"
-    for x in c.args {
+    for x in words {
         string.push(mut out, " \(quoted(x))")
     }
     out
@@ -332,8 +352,15 @@ pub fn script(p: Plan) -> String {
                     Some(f) => clone(f),
                     None => string.from("-"),
                 }
+                if !list.is_empty(c.before) {
+                    let edit = match c.edit {
+                        Some(f) => clone(f),
+                        None => string.from("-"),
+                    }
+                    string.push(mut out, "before \(edit) \(command(c, c.before))\n")
+                }
                 string.push(
-                    mut out, "run \(p.arms[a].name) \(warm) \(p.cpus) \(c.limit_s) \(input) \(then) \(copied) \(command(c))\n",
+                    mut out, "run \(p.arms[a].name) \(warm) \(p.cpus) \(c.limit_s) \(input) \(then) \(copied) \(command(c, c.args))\n",
                 )
             }
             string.push(mut out, "endblock\n")
@@ -556,13 +583,15 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
 // ---- provenance ---------------------------------------------------------------------------
 
 /// What a build says it wrote. `plan` joins the build settings every arm must share; it and
-/// `root` are empty for a compiler kit, which its own record identifies.
+/// `root` are empty for a compiler kit, which its own record identifies. `code` is the size of
+/// its machine code, or None for a file that is not an ELF executable.
 pub type Built: key {
     arm: u64,
     exe: String,
     identity: String,
     root: String,
-    plan: String
+    plan: String,
+    code: Option[u64]
 }
 
 /// Reads a `hirsel build --json` response.
@@ -600,6 +629,7 @@ pub fn built_of(arm: u64, exe: String, response: String) -> Result[Built, String
             identity: text(native, "identity")?,
             root: text(result, "root")?,
             plan: joined,
+            code: None,
         ))
     }
 }
@@ -616,6 +646,7 @@ pub fn kit_of(arm: u64, exe: String, record: String) -> Result[Built, String] {
             identity: text(doc, "digest")?,
             root: string.new(),
             plan: string.new(),
+            code: None,
         ))
     }
 }
@@ -682,30 +713,44 @@ pub type Verdict: key = Faster | Slower | Inconclusive(Doubt)
 /// median, and what the same reading gives the parent against itself.
 pub type Effect {
     variant: u64,
+    reading: Reading,
+    drift: f64,
+    instructions: f64,
+    cycles: f64,
+    wall: f64,
+    rss_kib: (u64, u64),
+    size: (u64, u64),
+    /// None when either size is unknown.
+    code: Option[(u64, u64)]
+}
+
+/// Two variants of one case, each read against its own neighbouring parents in the same block.
+pub type Contrast {
+    variant: u64,
+    other: u64,
+    reading: Reading
+}
+
+/// A median of paired log ratios with its bounds, and the most the parent differed from itself
+/// within a block.
+pub type Reading {
     verdict: Verdict,
     rounds: u64,
     delta: f64,
     low: f64,
     high: f64,
-    drift: f64,
-    control: f64,
-    instructions: f64,
-    cycles: f64,
-    wall: f64,
-    rss_kib: (u64, u64),
-    size: (u64, u64)
+    control: f64
+}
+
+/// One case's variants against the parent, in plan order, and against each other.
+pub type Scored {
+    effects: List[Effect],
+    contrasts: List[Contrast]
 }
 
 fn ln_of(n: u64) -> f64 {
     let x: f64 = float.from_int(n)
     float.ln(x)
-}
-
-fn reading(r: Run, m: Metric) -> f64 {
-    match m {
-        Cycles => ln_of(r.cycles),
-        Wall => ln_of(r.wall_ns),
-    }
 }
 
 fn size_of(x: f64) -> f64 {
@@ -745,112 +790,185 @@ fn exe_of(p: Plan, w: Window, c: Case, arm: u64) -> Result[(String, u64), Refusa
     }
 }
 
-fn effect(p: Plan, w: Window, ci: u64, variant: u64) -> Result[Effect, Refusal] {
-    let c = p.cases[ci]
-    let (parent_id, parent_size) = exe_of(p, w, c, 0u64)?
-    let (variant_id, variant_size) = exe_of(p, w, c, variant)?
-    let mut deltas: List[f64] = list.new()
+/// The variant's change in every timed block of a case, against the parents on either side.
+fn changes(w: Window, ci: u64, variant: u64, read: fn(Run) -> f64) -> List[f64] {
+    let mut out: List[f64] = list.new()
+    for b in w.blocks {
+        if b.case != ci || b.round == 0u64 {
+            continue
+        }
+        for i in 0u64 .. list.len(b.runs) {
+            if b.runs[i].arm == variant {
+                let around = read(b.runs[i - 1u64]) + read(b.runs[i + 1u64])
+                list.push(mut out, read(b.runs[i]) - around / 2.0)
+            }
+        }
+    }
+    out
+}
+
+fn reader(m: Metric) -> fn(Run) -> f64 {
+    match m {
+        Cycles => cycles_of,
+        Wall => wall_of,
+    }
+}
+
+fn cycles_of(r: Run) -> f64 {
+    ln_of(r.cycles)
+}
+
+fn wall_of(r: Run) -> f64 {
+    ln_of(r.wall_ns)
+}
+
+fn instructions_of(r: Run) -> f64 {
+    ln_of(r.instructions)
+}
+
+/// What the parent did to itself in one case: the change within each block, and its median
+/// in the second half of the window over the first.
+fn parent_moves(w: Window, ci: u64, read: fn(Run) -> f64) -> (List[f64], f64) {
     let mut control: List[f64] = list.new()
     let mut parents: List[f64] = list.new()
-    let mut insts: List[f64] = list.new()
-    let mut cycles: List[f64] = list.new()
-    let mut wall: List[f64] = list.new()
-    let mut rss = (0u64, 0u64)
     for b in w.blocks {
-        if b.case != ci {
+        if b.case != ci || b.round == 0u64 {
             continue
         }
-        if b.round == 0u64 {
-            rss = (b.runs[0].rss_kib, b.runs[variant].rss_kib)
-            continue
-        }
-        let last = list.len(b.runs) - 1u64
-        let mut parent: f64 = 0.0
+        let mut sum: f64 = 0.0
         let mut seen: f64 = 0.0
-        for i in 0u64 .. last + 1u64 {
-            let r = b.runs[i]
+        for r in b.runs {
             if r.arm == 0u64 {
-                parent = parent + reading(r, c.metric)
+                sum = sum + read(r)
                 seen = seen + 1.0
             }
-            if r.arm != variant {
-                continue
-            }
-            let x = b.runs[i - 1u64]
-            let y = b.runs[i + 1u64]
-            list.push(
-                mut deltas,
-                reading(r, c.metric) - (reading(x, c.metric) + reading(y, c.metric)) / 2.0,
-            )
-            list.push(
-                mut insts,
-                ln_of(r.instructions) - (ln_of(x.instructions) + ln_of(y.instructions)) / 2.0,
-            )
-            list.push(mut cycles, ln_of(r.cycles) - (ln_of(x.cycles) + ln_of(y.cycles)) / 2.0)
-            list.push(mut wall, ln_of(r.wall_ns) - (ln_of(x.wall_ns) + ln_of(y.wall_ns)) / 2.0)
         }
-        list.push(mut control, reading(b.runs[last], c.metric) - reading(b.runs[0], c.metric))
-        list.push(mut parents, parent / seen)
+        list.push(mut parents, sum / seen)
+        list.push(mut control, read(b.runs[list.len(b.runs) - 1u64]) - read(b.runs[0]))
     }
-    let n = list.len(deltas)
+    let n = list.len(parents)
     let half = n / 2u64
-    let drift = if half == 0u64 {
-        0.0
-    } else {
-        mid(list.slice(parents, n - half, n)) - mid(list.slice(parents, 0u64, half))
+    if half == 0u64 {
+        return (control, 0.0)
     }
-    let variants: f64 = float.from_int(list.len(p.arms) - 1u64)
+    let drift = mid(list.slice(parents, n - half, n)) - mid(list.slice(parents, 0u64, half))
+    (control, drift)
+}
+
+fn judge(deltas: List[f64], control: List[f64], drift: f64, same: bool, alpha: f64) -> Reading {
+    let n = list.len(deltas)
     let delta = mid(deltas)
-    let mut low: f64 = 0.0
-    let mut high: f64 = 0.0
-    let mut bound: f64 = 0.0
-    let verdict: Verdict = match rank(n, ALPHA / variants) {
-        None => Inconclusive(FewRounds(n)),
-        Some(k) => {
-            let (lo, hi) = bounds(deltas, k)
-            let (a, b) = bounds(control, k)
-            low = lo
-            high = hi
-            bound = if size_of(a) > size_of(b) {
-                size_of(a)
-            } else {
-                size_of(b)
-            }
-            if parent_id == variant_id {
-                Inconclusive(SameExecutable)
-            } else if lo <= 0.0 && hi >= 0.0 {
-                Inconclusive(Unresolved)
-            } else if size_of(delta) <= size_of(drift) {
-                Inconclusive(Drift)
-            } else if size_of(delta) <= bound {
-                Inconclusive(ParentNoise)
-            } else if delta < 0.0 {
-                Faster
-            } else {
-                Slower
-            }
-        },
+    let Some(k) = rank(n, alpha) else {
+        return Reading(
+            verdict: Inconclusive(FewRounds(n)),
+            rounds: n,
+            delta: delta,
+            low: 0.0,
+            high: 0.0,
+            control: 0.0,
+        )
     }
+    let (low, high) = bounds(deltas, k)
+    let (a, b) = bounds(control, k)
+    let bound = if size_of(a) > size_of(b) {
+        size_of(a)
+    } else {
+        size_of(b)
+    }
+    let verdict: Verdict = if same {
+        Inconclusive(SameExecutable)
+    } else if low <= 0.0 && high >= 0.0 {
+        Inconclusive(Unresolved)
+    } else if size_of(delta) <= size_of(drift) {
+        Inconclusive(Drift)
+    } else if size_of(delta) <= bound {
+        Inconclusive(ParentNoise)
+    } else if delta < 0.0 {
+        Faster
+    } else {
+        Slower
+    }
+    Reading(verdict: verdict, rounds: n, delta: delta, low: low, high: high, control: bound)
+}
+
+fn code_of(bs: List[Built], arm: u64, exe: String) -> Option[u64] {
+    for b in bs {
+        if b.arm == arm && b.exe == exe {
+            return b.code
+        }
+    }
+    None
+}
+
+fn effect(p: Plan, w: Window, bs: List[Built], ci: u64, variant: u64) -> Result[Effect, Refusal] {
+    let c = view p.cases[ci]
+    let (parent_id, parent_size) = exe_of(p, w, c, 0u64)?
+    let (variant_id, variant_size) = exe_of(p, w, c, variant)?
+    let read = reader(c.metric)
+    let mut rss = (0u64, 0u64)
+    for b in w.blocks {
+        if b.case == ci && b.round == 0u64 {
+            rss = (b.runs[0].rss_kib, b.runs[variant].rss_kib)
+        }
+    }
+    let (control, drift) = parent_moves(w, ci, read)
+    let variants: f64 = float.from_int(list.len(p.arms) - 1u64)
     Ok(Effect(
         variant: variant,
-        verdict: verdict,
-        rounds: n,
-        delta: delta,
-        low: low,
-        high: high,
+        reading: judge(
+            changes(w, ci, variant, read),
+            control,
+            drift,
+            parent_id == variant_id,
+            ALPHA / variants,
+        ),
         drift: drift,
-        control: bound,
-        instructions: mid(insts),
-        cycles: mid(cycles),
-        wall: mid(wall),
+        instructions: mid(changes(w, ci, variant, instructions_of)),
+        cycles: mid(changes(w, ci, variant, cycles_of)),
+        wall: mid(changes(w, ci, variant, wall_of)),
         rss_kib: rss,
         size: (parent_size, variant_size),
+        code: match (code_of(bs, 0u64, c.exe), code_of(bs, variant, c.exe)) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        },
     ))
 }
 
-/// Every case's effects, variants in plan order.
-pub fn score(p: Plan, w: Window, bs: List[Built]) -> Result[List[List[Effect]], Refusal] {
-    let mut out: List[List[Effect]] = list.new()
+/// Every pair of variants. Both changes of a block share its host conditions, so the parent's
+/// drift over the window cancels. Its spread within a block does not, and still bounds them.
+fn contrasts(p: Plan, w: Window, ci: u64) -> Result[List[Contrast], Refusal] {
+    let c = view p.cases[ci]
+    let read = reader(c.metric)
+    let variants = list.len(p.arms) - 1u64
+    let pairs: f64 = float.from_int(order.max(variants * (variants - 1u64) / 2u64, 1u64))
+    let (control, _) = parent_moves(w, ci, read)
+    let mut out: List[Contrast] = list.new()
+    for a in 1u64 .. variants + 1u64 {
+        for b in a + 1u64 .. variants + 1u64 {
+            let (one, _) = exe_of(p, w, c, a)?
+            let (two, _) = exe_of(p, w, c, b)?
+            let mut deltas = changes(w, ci, a, read)
+            let others = changes(w, ci, b, read)
+            for i in 0u64 .. list.len(deltas) {
+                deltas[i] = deltas[i] - others[i]
+            }
+            list.push(
+                mut out,
+                Contrast(
+                    variant: a,
+                    other: b,
+                    reading: judge(deltas, control, 0.0, one == two, ALPHA / pairs),
+                ),
+            )
+        }
+    }
+    Ok(out)
+}
+
+/// Every case's comparisons, cases in plan order.
+pub fn score(p: Plan, w: Window, bs: List[Built]) -> Result[List[Scored], Refusal] {
+    let mut out: List[Scored] = list.new()
     for ci in 0u64 .. list.len(p.cases) {
         let c = p.cases[ci]
         let mut row: List[Effect] = list.new()
@@ -866,10 +984,10 @@ pub fn score(p: Plan, w: Window, bs: List[Built]) -> Result[List[List[Effect]], 
                 ))
             }
             if a > 0u64 {
-                list.push(mut row, effect(p, w, ci, a)?)
+                list.push(mut row, effect(p, w, bs, ci, a)?)
             }
         }
-        list.push(mut out, take row)
+        list.push(mut out, Scored(effects: take row, contrasts: contrasts(p, w, ci)?))
     }
     Ok(out)
 }
@@ -894,7 +1012,7 @@ fn guard(e: Effect) -> String {
     if e.instructions <= float.ln(1.005) {
         return string.from("")
     }
-    if let Inconclusive(_) = e.verdict {
+    if let Inconclusive(_) = e.reading.verdict {
         return string.from(", more instructions, cycle guard undecided")
     }
     if e.cycles > float.ln(1.03) {
@@ -916,8 +1034,8 @@ fn rounds_needed(variants: u64) -> u64 {
 }
 
 /// Why a row is inconclusive, and what would settle it.
-fn doubt(p: Plan, e: Effect, d: Doubt) -> (String, String) {
-    let delta = percent(size_of(e.delta))
+fn doubt(p: Plan, r: Reading, d: Doubt) -> (String, String) {
+    let delta = percent(size_of(r.delta))
     match d {
         FewRounds(
             n,
@@ -925,8 +1043,8 @@ fn doubt(p: Plan, e: Effect, d: Doubt) -> (String, String) {
             "\(n) timed rounds cannot bound a median", "with room in budget_s for \(rounds_needed(list.len(p.arms) - 1u64)) rounds or more",
         ),
         SameExecutable => (
-            string.from("the parent and the variant are the same executable"),
-            string.from("once the variant builds a different executable"),
+            string.from("both arms are the same executable"),
+            string.from("once the arms build different executables"),
         ),
         Unresolved => (
             string.from("the interval includes zero"),
@@ -966,7 +1084,14 @@ fn identity(p: Plan, bs: List[Built], dir: String) -> String {
         }
     }
     for c in p.cases {
-        string.push(mut out, "\(c.name): \(command(c))")
+        string.push(mut out, "\(c.name): ")
+        if !list.is_empty(c.before) {
+            string.push(mut out, "\(command(c, c.before)), untimed, then ")
+            if let Some(f) = c.edit {
+                string.push(mut out, "inputs/\(f) over the copy, then ")
+            }
+        }
+        string.push(mut out, command(c, c.args))
         if let Some(f) = c.stdin {
             string.push(mut out, " < inputs/\(f)")
         }
@@ -975,59 +1100,94 @@ fn identity(p: Plan, bs: List[Built], dir: String) -> String {
     out
 }
 
-/// The report of a window that gave no scores.
-pub fn unscored(p: Plan, bs: List[Built], dir: String, r: Refusal) -> String {
-    let what = match r {
-        Refused(
-            why,
-        ) => "inconclusive, the host refused the run: \(why)\nretry once the host can run it",
-        TimedOut(
-            why,
-        ) => "inconclusive, timed out: \(why)\nretry with a higher limit or a smaller input",
-        Missing(
-            why,
-        ) => "inconclusive, data missing: \(why)\nretry once every arm has its build record and the window returns every run",
-        Broken(why) => "void: \(why)\nno variant was timed against the plan; correct this first",
-    }
-    "\(identity(p, bs, dir))\n\(what)\n"
+type Ending {
+    outcome: String,
+    why: String,
+    retry: String
 }
 
-pub fn render(
-    p: Plan,
-    w: Window,
-    bs: List[Built],
-    dir: String,
-    scored: List[List[Effect]],
-) -> String {
+fn ending(r: Refusal) -> Ending {
+    match r {
+        Refused(
+            why,
+        ) => Ending(
+            outcome: string.from("inconclusive, the host refused the run"),
+            why: clone(why),
+            retry: string.from("once the host can run it"),
+        ),
+        TimedOut(
+            why,
+        ) => Ending(
+            outcome: string.from("inconclusive, timed out"),
+            why: clone(why),
+            retry: string.from("with a higher limit or a smaller input"),
+        ),
+        Missing(
+            why,
+        ) => Ending(
+            outcome: string.from("inconclusive, data missing"),
+            why: clone(why),
+            retry: string.from(
+                "once every arm has its build record and the window returns every run",
+            ),
+        ),
+        Broken(
+            why,
+        ) => Ending(
+            outcome: string.from("void"),
+            why: clone(why),
+            retry: string.from("once this is corrected; no variant was timed against the plan"),
+        ),
+    }
+}
+
+/// The report of a window that gave no scores.
+pub fn unscored(p: Plan, bs: List[Built], dir: String, r: Refusal) -> String {
+    let e = ending(r)
+    "\(identity(p, bs, dir))\n\(e.outcome): \(e.why)\nretry \(e.retry)\n"
+}
+
+fn verdict_text(p: Plan, r: Reading) -> (String, String) {
+    match r.verdict {
+        Faster => (string.from("faster"), string.new()),
+        Slower => (string.from("slower"), string.new()),
+        Inconclusive(d) => {
+            let (why, how) = doubt(p, r, d)
+            ("inconclusive (\(why))", "    retry \(how)\n")
+        },
+    }
+}
+
+fn interval(r: Reading) -> String {
+    match r.verdict {
+        Inconclusive(FewRounds(_)) => string.new(),
+        _ => " \(percent(r.delta)) [\(percent(r.low)), \(percent(r.high))] over \(r.rounds) rounds",
+    }
+}
+
+pub fn render(p: Plan, w: Window, bs: List[Built], dir: String, scored: List[Scored]) -> String {
     let mut out = "\(identity(p, bs, dir))\(w.host), \(w.cpu), Linux \(w.kernel), CPUs \(p.cpus), load1 \(w.load1)\ntested \(model.amsterdam.text(w.started_at)) to \(model.amsterdam.text(w.ended_at))\n"
     if w.stopped {
         string.push(mut out, "the window's budget ended the run before its last round\n")
     }
     for ci in 0u64 .. list.len(p.cases) {
-        let c = p.cases[ci]
+        let c = view p.cases[ci]
         let by = match c.metric {
             Cycles => "cycles",
             Wall => "wall time",
         }
         string.push(mut out, "\n\(c.name), by \(by) against \(p.arms[0].name)\n")
-        for e in scored[ci] {
-            let (verdict, retry) = match e.verdict {
-                Faster => (string.from("faster"), string.new()),
-                Slower => (string.from("slower"), string.new()),
-                Inconclusive(d) => {
-                    let (why, how) = doubt(p, e, d)
-                    ("inconclusive (\(why))", "    retry \(how)\n")
-                },
-            }
-            string.push(mut out, "  \(p.arms[e.variant].name): \(verdict)")
-            match e.verdict {
-                Inconclusive(FewRounds(_)) => string.push(mut out, "\n"),
+        for e in scored[ci].effects {
+            let (verdict, retry) = verdict_text(p, e.reading)
+            string.push(mut out, "  \(p.arms[e.variant].name): \(verdict)\(interval(e.reading))")
+            match e.reading.verdict {
+                Inconclusive(FewRounds(_)) => (),
                 _ => string.push(
-                    mut out, " \(percent(e.delta)) [\(percent(e.low)), \(percent(e.high))] over \(e.rounds) rounds; parent drift \(percent(e.drift)), parent against itself up to \(percent(e.control))\n",
+                    mut out, "; parent drift \(percent(e.drift)), parent against itself up to \(percent(e.reading.control))",
                 ),
             }
-            string.push(mut out, retry)
-            if e.rounds > 0u64 {
+            string.push(mut out, "\n\(retry)")
+            if e.reading.rounds > 0u64 {
                 string.push(
                     mut out, "    instructions \(percent(e.instructions)), cycles \(percent(e.cycles)), wall \(percent(e.wall))\(guard(e))\n",
                 )
@@ -1035,11 +1195,177 @@ pub fn render(
             let (parent_rss, rss) = e.rss_kib
             let (parent_size, size) = e.size
             string.push(
-                mut out, "    peak RSS \(parent_rss) -> \(rss) KiB, executable \(parent_size) -> \(size) bytes\n",
+                mut out, "    peak RSS \(parent_rss) -> \(rss) KiB, executable \(parent_size) -> \(size) bytes",
+            )
+            if let Some((before, after)) = e.code {
+                string.push(mut out, ", code \(before) -> \(after) bytes")
+            }
+            string.push(mut out, "\n")
+        }
+        for x in scored[ci].contrasts {
+            let (verdict, retry) = verdict_text(p, x.reading)
+            string.push(
+                mut out, "  \(p.arms[x.variant].name) against \(p.arms[x.other].name): \(verdict)\(interval(x.reading))\n\(retry)",
             )
         }
     }
     out
+}
+
+fn write_percent(mut b: std.json.Builder, name: String, x: f64) {
+    std.json.builder_key(mut b, name)
+    std.json.builder_f64(mut b, float.expm1(x) * 100.0)
+}
+
+fn write_reading(mut b: std.json.Builder, p: Plan, r: Reading) {
+    let (word, reason) = match r.verdict {
+        Faster => ("faster", ""),
+        Slower => ("slower", ""),
+        Inconclusive(d) => (
+            "inconclusive",
+            match d {
+                FewRounds(_) => "few_rounds",
+                SameExecutable => "same_executable",
+                Unresolved => "unresolved",
+                Drift => "parent_drift",
+                ParentNoise => "parent_noise",
+            },
+        ),
+    }
+    std.json.builder_field_str(mut b, "verdict", word)
+    std.json.builder_field_u64(mut b, "rounds", r.rounds)
+    if let Inconclusive(d) = r.verdict {
+        let (_, how) = doubt(p, r, d)
+        std.json.builder_field_str(mut b, "reason", reason)
+        std.json.builder_field_str(mut b, "retry", how)
+        if let FewRounds(_) = d {
+            return
+        }
+    }
+    write_percent(mut b, "change_pct", r.delta)
+    write_percent(mut b, "low_pct", r.low)
+    write_percent(mut b, "high_pct", r.high)
+    write_percent(mut b, "parent_noise_pct", r.control)
+}
+
+fn write_both(mut b: std.json.Builder, name: String, both: (u64, u64)) {
+    let (parent, variant) = both
+    std.json.builder_key(mut b, name)
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "parent", parent)
+    std.json.builder_field_u64(mut b, "variant", variant)
+    std.json.end_object(mut b)
+}
+
+fn write_identity(mut b: std.json.Builder, p: Plan, bs: List[Built], dir: String) {
+    std.json.builder_field_str(mut b, "id", p.id)
+    std.json.builder_field_opt_str(mut b, "owner", p.owner)
+    std.json.builder_field_str(mut b, "plan", "\(dir)/plan.json")
+    std.json.builder_field_str(mut b, "evidence", "\(dir)/raw.tsv")
+    std.json.builder_field_array(mut b, "arms")
+    for i in 0u64 .. list.len(p.arms) {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", p.arms[i].name)
+        std.json.builder_field_str(mut b, "commit", p.arms[i].commit)
+        std.json.builder_field_array(mut b, "executables")
+        for x in bs {
+            if x.arm == i {
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "exe", x.exe)
+                std.json.builder_field_str(mut b, "identity", x.identity)
+                std.json.end_object(mut b)
+            }
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+/// `unscored` as data.
+pub fn unscored_json(p: Plan, bs: List[Built], dir: String, r: Refusal) -> String {
+    let e = ending(r)
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    write_identity(mut b, p, bs, dir)
+    std.json.builder_field_str(mut b, "outcome", e.outcome)
+    std.json.builder_field_str(mut b, "why", e.why)
+    std.json.builder_field_str(mut b, "retry", e.retry)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+/// `render` as data.
+pub fn render_json(
+    p: Plan,
+    w: Window,
+    bs: List[Built],
+    dir: String,
+    scored: List[Scored],
+) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    write_identity(mut b, p, bs, dir)
+    std.json.builder_field_str(mut b, "outcome", "scored")
+    std.json.builder_field_str(mut b, "host", w.host)
+    std.json.builder_field_str(mut b, "cpu", w.cpu)
+    std.json.builder_field_str(mut b, "cpus", p.cpus)
+    std.json.builder_field_str(mut b, "load1", w.load1)
+    std.json.builder_field_u64(mut b, "started_at", w.started_at)
+    std.json.builder_field_u64(mut b, "ended_at", w.ended_at)
+    std.json.builder_field_array(mut b, "cases")
+    for ci in 0u64 .. list.len(p.cases) {
+        let c = view p.cases[ci]
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", c.name)
+        if !list.is_empty(c.before) {
+            std.json.builder_field_str(mut b, "before", command(c, c.before))
+        }
+        if let Some(f) = c.edit {
+            std.json.builder_field_str(mut b, "edit", f)
+        }
+        std.json.builder_field_str(mut b, "command", command(c, c.args))
+        std.json.builder_field_str(
+            mut b,
+            "metric",
+            match c.metric {
+                Cycles => "cycles",
+                Wall => "wall",
+            },
+        )
+        std.json.builder_field_array(mut b, "variants")
+        for e in scored[ci].effects {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "name", p.arms[e.variant].name)
+            write_reading(mut b, p, e.reading)
+            if e.reading.rounds > 0u64 {
+                write_percent(mut b, "parent_drift_pct", e.drift)
+                write_percent(mut b, "instructions_pct", e.instructions)
+                write_percent(mut b, "cycles_pct", e.cycles)
+                write_percent(mut b, "wall_pct", e.wall)
+            }
+            write_both(mut b, "peak_rss_kib", e.rss_kib)
+            write_both(mut b, "executable_bytes", e.size)
+            if let Some(both) = e.code {
+                write_both(mut b, "code_bytes", both)
+            }
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_field_array(mut b, "between_variants")
+        for x in scored[ci].contrasts {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "name", p.arms[x.variant].name)
+            std.json.builder_field_str(mut b, "against", p.arms[x.other].name)
+            write_reading(mut b, p, x.reading)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
 }
 
 // ---- window -------------------------------------------------------------------------------
@@ -1052,7 +1378,7 @@ pub const WINDOW: String =
     #|exec 2>&1
     #|local id=$1 budget_s=$2
     #|R=$HOME/.cache/hirsel-scratch/hirsel-perf-bracket-$id
-    #|START=$SECONDS seq=0 longest=0
+    #|START=$SECONDS seq=0 longest=0 EDIT=- FIRST=()
     #|note() { printf '%s\t' "$@" | sed 's/\t$//'; echo; }
     #|finish() {
     #|  local rc=$?
@@ -1082,24 +1408,32 @@ pub const WINDOW: String =
     #|  BLOCK=$SECONDS; round=$1 name=$2
     #|}
     #|endblock() { local s=$(( SECONDS - BLOCK )); (( s > longest )) && longest=$s; :; }
+    #|# before EDIT COMMAND... is what the next run does first, untimed.
+    #|before() { EDIT=$1; shift; FIRST=("$@"); }
     #|# run ARM WARM CPUS LIMIT_S STDIN THEN COPY COMMAND...
     #|run() {
     #|  local arm=$1 warm=$2 cpus=$3 limit=$4 input=$5 then=$6 copy=$7; shift 7
-    #|  local W=$R/work rss=0 rc b0 b1 t0 t1
+    #|  local W=$R/work rss=0 rc=0 b0=0 b1=0 t0=0 t1=0 edit=$EDIT first=("${FIRST[@]}")
+    #|  EDIT=- FIRST=()
     #|  find "$W" -mindepth 1 -maxdepth 1 ! -name inputs -exec rm -rf {} +; ln -s "../arms/$arm" "$W/arm"
     #|  [[ $copy == - ]] || cp -r "$W/inputs/$copy" "$W/"
     #|  local E=(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$W" TMPDIR="$W" HIRSEL_CACHE_DIR="$W/cache" HIRSEL_MAX_JOBS=2 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null)
     #|  cd "$W"
-    #|  if (( warm )); then
+    #|  if (( ${#first[@]} )); then
+    #|    timeout -k 5 "$limit" "${E[@]}" taskset -c "$cpus" "${first[@]}" </dev/null >"$R/stdout" 2>"$R/stderr"; rc=$?
+    #|    [[ $edit == - ]] || cp -r "$W/inputs/$edit/." "$W/" || rc=1
+    #|  fi
+    #|  if (( rc )); then : >"$R/counts"
+    #|  elif (( warm )); then
     #|    timeout -k 5 "$limit" "${E[@]}" taskset -c "$cpus" /usr/bin/time -f %M -o "$R/rss" "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
-    #|    rss=$(tail -n 1 "$R/rss"); : >"$R/counts"; t0=0 t1=0 b0=0 b1=0
+    #|    rss=$(tail -n 1 "$R/rss"); : >"$R/counts"
     #|  else
     #|    b0=$(busy) t0=$(date +%s%N)
     #|    timeout -k 5 "$limit" sudo -n setpriv --reuid=ops --regid=ops --init-groups --inh-caps=+perfmon --ambient-caps=+perfmon \
     #|      "${E[@]}" taskset -c "$cpus" perf stat --no-big-num -x ';' -o "$R/counts" -e "$EV" -- "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
     #|    t1=$(date +%s%N) b1=$(busy)
     #|  fi
-    #|  [[ $then == - ]] || { "${E[@]}" "$then" <"$input" >"$R/stdout" 2>>"$R/stderr" || rc=$((rc ? rc : 1)); }
+    #|  [[ $then == - || $rc != 0 ]] || { "${E[@]}" "$then" <"$input" >"$R/stdout" 2>>"$R/stderr" || rc=$((rc ? rc : 1)); }
     #|  cd "$R"
     #|  note run "$seq" "$round" "$name" "$arm" "$warm" "$rc" "$(sha256sum <"$R/stdout" | cut -c1-64)" "$(stat -c %s "$R/stdout")" "$rss" "$(( (b1 - b0) * (1000000000 / hz) ))" "$(( t1 - t0 ))"
     #|  grep -v '^#' "$R/counts" | sed -n "/./s/^/count\t$seq\t/p"
