@@ -1,0 +1,269 @@
+// Socket operations. An address crosses as its family, two words and a
+// port, and a deadline as a flag, its clock and its limit.
+type NetResult: plain + key = Opened | Halves | Rejoined
+
+const HOST_SHORT: u64 = 8
+
+const TLS_FAILURE: u32 = 8
+
+fn net_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u16, NetResult)] {
+    let (q, n) = check.intrinsic_member(m, f)?
+    match (check.token_text(m, q), check.token_text(m, n)) {
+        ("host", "connect") => Some((19, Opened)),
+        ("host", "recv_bounded") => Some((22, Opened)),
+        ("host", "send_pair") => Some((23, Opened)),
+        ("host", "resolve") => Some((40, Opened)),
+        ("host", "connect_unix") => Some((106, Opened)),
+        ("host", "recv_ready") => Some((117, Opened)),
+        ("net", "split") => Some((25, Halves)),
+        ("net", "join") => Some((64, Rejoined)),
+        _ => None,
+    }
+}
+
+fn deadline_type(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    let types.SumOf(s) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let arms = m.sums[int.widen(s)].variants
+    if check.high(arms) - check.low(arms) != 2 || !list.is_empty(layout_fields(m, c, t, 0)) {
+        return false
+    }
+    let limit = layout_fields(m, c, t, 1)
+    list.len(limit) == 2 && limit[0] == types.CLOCK && limit[1] == types.U64
+}
+
+fn endpoint_type(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    let types.RecordOf(_) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let parts = layout_fields(m, c, t, 0)
+    if list.len(parts) != 2 || parts[1] != types.U16 {
+        return false
+    }
+    if let types.SumOf(_) = c.tys[int.widen(parts[0])] {
+        return true
+    }
+    false
+}
+
+// Four parts fold most significant first into one word.
+fn packed_parts(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ip: u32,
+    arm: u32,
+    from: u32,
+) -> Result[u32, Issue] {
+    let (part, unit) = if arm == 0 {
+        (types.U8, 256u64)
+    } else {
+        (types.U16, 65536u64)
+    }
+    let scale = literal(mut w, types.U64, unit)?
+    let mut total = literal(mut w, types.U64, 0)?
+    for k in 0u32 .. 4 {
+        let at = field_place(c, ids, mut w, ip, arm, from + k, part)?
+        let narrow = read(mut w, at, part)?
+        let word = widen_unsigned(mut w, narrow, part, types.U64)?
+        let (high, _) = arithmetic(mut w, 2, total, scale, false)?
+        let (sum, _) = arithmetic(mut w, 0, high, word, false)?
+        total = sum
+    }
+    Ok(total)
+}
+
+fn endpoint_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    ty: u32,
+    mut row: List[(u64, u32)],
+) -> Result[(), Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let base = declared_place(mut w, 1, v, layout.row)
+    let ip = field_place(c, ids, mut w, base, 0, 0, layout_fields(m, c, ty, 0)[0])?
+    let family = selector(mut w, ip)?
+    let zero = literal(mut w, types.U64, 0)?
+    let hi = slot(mut w, types.U64)?
+    write(mut w, hi, zero)
+    let lo = slot(mut w, types.U64)?
+    let wide = block(mut w)
+    let short = block(mut w)
+    let done = block(mut w)
+    let v4 = literal(mut w, types.U32, 0)?
+    let test = binary(mut w, source.syntax.EQ, types.U32, family, v4)?
+    split(mut w, test, short, wide)
+    start(mut w, short, 0)
+    let v4_word = packed_parts(c, ids, mut w, ip, 0, 0)?
+    write(mut w, lo, v4_word)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, wide, 0)
+    for (word, from) in [(hi, 0u32), (lo, 4u32)] {
+        let part = packed_parts(c, ids, mut w, ip, 1, from)?
+        write(mut w, word, part)
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    let (octet, _) = try_narrow(mut w, family, types.U8)?
+    ir.push(mut row, (HOST_OCTET, octet))
+    ir.push(mut row, (HOST_WORD, read(mut w, hi, types.U64)?))
+    ir.push(mut row, (HOST_WORD, read(mut w, lo, types.U64)?))
+    let port = field_place(c, ids, mut w, base, 0, 1, types.U16)?
+    ir.push(mut row, (HOST_SHORT, read(mut w, port, types.U16)?))
+    Ok(())
+}
+
+// A TLS failure keeps its case in the low octet of the code and its
+// certificate, alert or setting in the next.
+fn tls_failure(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    code: u32,
+) -> Result[(), Issue] {
+    let low = literal(mut w, types.U32, 255)?
+    let case = combine(mut w, 7, types.U32, code, low)?
+    let by = literal(mut w, types.U32, 24)?
+    let turned = combine(mut w, 14, types.U32, code, by)?
+    let detail = combine(mut w, 7, types.U32, turned, low)?
+    let done = block(mut w)
+    let mut arms: List[(u32, u32)] = ir.empty_list()
+    for arm in 0u32 .. 12 {
+        ir.push(mut arms, (arm, block(mut w)))
+    }
+    switch_to(mut w, case, ir.slice_list(arms, 0, 11), arms[11].1)
+    for (arm, target) in arms {
+        start(mut w, target, 0)
+        set_case(mut w, at, arm)
+        let parts = layout_fields(m, c, ty, arm)
+        if !list.is_empty(parts) {
+            let part = parts[0]
+            let field = field_place(c, ids, mut w, at, arm, 0, part)?
+            if part == types.U8 {
+                let (octet, _) = try_narrow(mut w, detail, types.U8)?
+                write(mut w, field, octet)
+            } else if let types.SumOf(s) = c.tys[int.widen(part)] {
+                let cases = m.sums[int.widen(s)].variants
+                set_word_case(mut w, field, detail, ir.narrow(check.high(cases) - check.low(cases)))
+            } else {
+                return Error(Layout(part))
+            }
+        }
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(())
+}
+
+fn net_error(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    ty: u32,
+    out: HostOutcome,
+) -> Result[(), Issue] {
+    let done = block(mut w)
+    let other = block(mut w)
+    let mut arms: List[(u32, u32)] = ir.empty_list()
+    let wire: List[u32] = [1, 2, 3, 4, 5, 6, 7, 9, 10, 12, 13, 14]
+    for status in wire {
+        ir.push(mut arms, (status, block(mut w)))
+    }
+    let key = widen_unsigned(mut w, out.status, types.U8, types.U32)?
+    switch_to(mut w, key, arms, other)
+    // An unknown status answers as the provider's own code.
+    ir.push(mut arms, (8u32, other))
+    for (status, target) in arms {
+        start(mut w, target, 0)
+        let arm = if status <= 10 {
+            status - 1
+        } else {
+            status - 2
+        }
+        set_case(mut w, at, arm)
+        let parts = layout_fields(m, c, ty, arm)
+        if !list.is_empty(parts) {
+            let field = field_place(c, ids, mut w, at, arm, 0, parts[0])?
+            if arm == TLS_FAILURE {
+                tls_failure(m, c, ids, mut w, field, parts[0], out.code)?
+            } else {
+                write(mut w, field, out.code)
+            }
+        }
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+    Ok(())
+}
+
+fn net_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    host: u16,
+    shape: NetResult,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
+    let out = host_request(mut w, host, row)?
+    release_text(mut w, mark)
+    let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    let halves = [(0u32, out.value), (1u32, out.extra)]
+    if shape == Halves {
+        for (k, v) in halves {
+            let at = field_place(c, ids, mut w, dst, 0, k, types.U64)?
+            write(mut w, at, v)
+        }
+        return Ok(address_of(mut w, dst, layout_row))
+    }
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let good = block(mut w)
+    let bad = block(mut w)
+    let done = block(mut w)
+    let zero = literal(mut w, types.U8, 0)?
+    let success = binary(mut w, source.syntax.EQ, types.U8, out.status, zero)?
+    split(mut w, success, good, bad)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    if shape == Rejoined {
+        // A refused join gives both halves back.
+        for (k, v) in halves {
+            let at = field_place(c, ids, mut w, error, 0, k, types.U64)?
+            write(mut w, at, v)
+        }
+    } else {
+        net_error(m, c, ids, mut w, error, err, out)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    answer_word(c, ids, mut w, dst, 0, ok, out.value)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout_row))
+}
