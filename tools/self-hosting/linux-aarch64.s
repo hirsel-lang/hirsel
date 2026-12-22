@@ -3,6 +3,13 @@
 // the next 64 KiB boundary even on kernels with smaller pages.
 .arch armv8-a+crypto
 .equ STATE, 0x400000
+
+// Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
+// bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
+.equ CACHE, 1152
+.equ CACHE_FULL, 512
+.equ CACHE_LIMIT, 33554432
+
 .macro finish
     mov x1, #0
     ret
@@ -280,6 +287,9 @@
     ldr x10, [x9, #24]
     adds x10, x10, x7
     b.cs \denied
+.Lretry\@:
+    cmp x6, #64, lsl #12
+    b.hi .Ldirect\@
     mov x11, x6
     lsr x12, x6, #4
     cmp x6, #2048
@@ -299,6 +309,7 @@
     cbz x0, .Lbump\@
     ldr x14, [x0, #8]
     str x14, [x13, #64]
+.Lreused\@:
     .if \zero
     add x13, x0, #16
     subs x14, x6, #64
@@ -338,12 +349,78 @@
     mov x8, #222
     svc #0
     cmn x0, #4095
-    b.cs 99f
+    b.cs .Lrefused\@
     add x13, x0, x1
     str x13, [x9, #8]
     add x15, x0, x14
 .Lfit\@:
     str x15, [x9]
+    b .Lcommit\@
+.Ldirect\@:
+    mov x12, #255
+    mov x13, #16415
+    adds x1, x6, x13
+    b.cs \denied
+    and x1, x1, #-16384
+    mov x13, #CACHE_LIMIT
+    cmp x1, x13
+    b.hi .Lmap\@
+    // Round up in eighths of a power of two, so that near sizes share mappings.
+    sub x13, x1, #1
+    clz x14, x13
+    mov x15, #60
+    sub x14, x15, x14
+    lsr x13, x13, x14
+    add x13, x13, #1
+    lsl x1, x13, x14
+    add x13, x9, #CACHE
+    ldr x14, [x13]
+.Lseek\@:
+    cbz x14, .Lmap\@
+    add x15, x13, x14
+    sub x14, x14, #16
+    ldp x0, x2, [x15]
+    cmp x2, x1
+    b.ne .Lseek\@
+    ldp x2, x3, [x13]
+    add x4, x13, x2
+    sub x2, x2, #16
+    sub x3, x3, x1
+    stp x2, x3, [x13]
+.Lclose\@:
+    cmp x15, x4
+    b.eq .Lclosed\@
+    ldp x2, x3, [x15, #16]
+    stp x2, x3, [x15], #16
+    b .Lclose\@
+.Lclosed\@:
+    add x0, x0, #16
+    b .Lreused\@
+    // A refusal may be for want of what the cache still maps.
+.Lrefused\@:
+    add x13, x9, #CACHE
+    ldr x14, [x13]
+    cbz x14, 99f
+.Lflush\@:
+    add x0, x13, x14
+    ldp x0, x1, [x0]
+    mov x8, #215
+    svc #0
+    subs x14, x14, #16
+    b.ne .Lflush\@
+    stp xzr, xzr, [x13]
+    b .Lretry\@
+.Lmap\@:
+    mov x0, #0
+    mov x2, #3
+    mov x3, #0x4022
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmn x0, #4095
+    b.cs .Lrefused\@
+    str x1, [x0], #16
 .Lcommit\@:
     ldr x13, [x9, #40]
     orr x12, x12, x13
@@ -375,10 +452,56 @@
     csel x7, x7, xzr, hs
     str x7, [x5]
     and x2, x2, #255
+    cmp x2, #255
+    b.eq .Lunmap\@
     add x4, x4, x2, lsl #3
     ldr x3, [x4, #64]
     stp x2, x3, [x0]
     str x0, [x4, #64]
+    b .Ldone\@
+.Lunmap\@:
+    ldr x1, [x0, #-16]!
+    mov x7, #CACHE_LIMIT
+    cmp x1, x7
+    b.hi .Lreturn\@
+    add x4, x4, #CACHE
+.Lkeep\@:
+    ldp x2, x3, [x4]
+    add x3, x3, x1
+    cmp x3, x7
+    b.hi .Levict\@
+    cmp x2, #CACHE_FULL
+    b.eq .Levict\@
+    add x2, x2, #16
+    stp x2, x3, [x4]
+    add x2, x2, x4
+    stp x0, x1, [x2]
+    b .Ldone\@
+.Levict\@:
+    mov x5, x0
+    mov x6, x1
+    ldp x0, x1, [x4, #16]
+    ldp x2, x3, [x4]
+    sub x2, x2, #16
+    sub x3, x3, x1
+    stp x2, x3, [x4]
+    add x2, x2, x4
+    mov x3, x4
+.Lslide\@:
+    cmp x3, x2
+    b.eq .Lslid\@
+    ldp x9, x10, [x3, #32]
+    stp x9, x10, [x3, #16]!
+    b .Lslide\@
+.Lslid\@:
+    mov x8, #215
+    svc #0
+    mov x0, x5
+    mov x1, x6
+    b .Lkeep\@
+.Lreturn\@:
+    mov x8, #215
+    svc #0
 .Ldone\@:
 .endm
 

@@ -16,6 +16,12 @@
     add \reg, \reg, #0x300, lsl #12
 .endm
 
+// Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
+// bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
+.equ CACHE, 1152
+.equ CACHE_FULL, 512
+.equ CACHE_LIMIT, 33554432
+
 .macro finish
     mov x1, #0
     ret
@@ -322,6 +328,9 @@
     ldr x10, [x9, #24]
     adds x10, x10, x7
     b.cs \denied
+.Lretry\@:
+    cmp x6, #64, lsl #12
+    b.hi .Ldirect\@
     mov x11, x6
     lsr x12, x6, #4
     cmp x6, #2048
@@ -341,6 +350,7 @@
     cbz x0, .Lbump\@
     ldr x14, [x0, #8]
     str x14, [x13, #64]
+.Lreused\@:
     .if \zero
     add x13, x0, #16
     subs x14, x6, #64
@@ -394,12 +404,92 @@
     ldp x7, x9, [sp, #16]
     ldp x29, x30, [sp], #80
     cmn x0, #1                      // MAP_FAILED
-    b.eq 99f
+    b.eq .Lrefused\@
     add x13, x0, x1
     str x13, [x9, #8]
     add x15, x0, x14
 .Lfit\@:
     str x15, [x9]
+    b .Lcommit\@
+.Ldirect\@:
+    mov x12, #255
+    mov x13, #16415
+    adds x1, x6, x13
+    b.cs \denied
+    and x1, x1, #-16384
+    mov x13, #CACHE_LIMIT
+    cmp x1, x13
+    b.hi .Lmap\@
+    // Round up in eighths of a power of two, so that near sizes share mappings.
+    sub x13, x1, #1
+    clz x14, x13
+    mov x15, #60
+    sub x14, x15, x14
+    lsr x13, x13, x14
+    add x13, x13, #1
+    lsl x1, x13, x14
+    add x13, x9, #CACHE
+    ldr x14, [x13]
+.Lseek\@:
+    cbz x14, .Lmap\@
+    add x15, x13, x14
+    sub x14, x14, #16
+    ldp x0, x2, [x15]
+    cmp x2, x1
+    b.ne .Lseek\@
+    ldp x2, x3, [x13]
+    add x4, x13, x2
+    sub x2, x2, #16
+    sub x3, x3, x1
+    stp x2, x3, [x13]
+.Lclose\@:
+    cmp x15, x4
+    b.eq .Lclosed\@
+    ldp x2, x3, [x15, #16]
+    stp x2, x3, [x15], #16
+    b .Lclose\@
+.Lclosed\@:
+    add x0, x0, #16
+    b .Lreused\@
+    // A refusal may be for want of what the cache still maps.
+.Lrefused\@:
+    add x13, x9, #CACHE
+    ldr x14, [x13]
+    cbz x14, 99f
+.Lflush\@:
+    add x0, x13, x14
+    ldp x0, x1, [x0]
+    stp x29, x30, [sp, #-64]!
+    stp x7, x9, [sp, #16]
+    stp x10, x6, [sp, #32]
+    stp x13, x14, [sp, #48]
+    bl munmap
+    ldp x7, x9, [sp, #16]
+    ldp x10, x6, [sp, #32]
+    ldp x13, x14, [sp, #48]
+    ldp x29, x30, [sp], #64
+    subs x14, x14, #16
+    b.ne .Lflush\@
+    stp xzr, xzr, [x13]
+    b .Lretry\@
+.Lmap\@:
+    stp x29, x30, [sp, #-64]!
+    stp x7, x9, [sp, #16]
+    stp x10, x6, [sp, #32]
+    stp x1, x12, [sp, #48]
+    mov x0, #0
+    mov w2, #3
+    mov w3, #0x1002
+    mov w4, #-1
+    mov x5, #0
+    bl mmap
+    ldp x1, x12, [sp, #48]
+    ldp x10, x6, [sp, #32]
+    ldp x7, x9, [sp, #16]
+    ldp x29, x30, [sp], #64
+    cmn x0, #1
+    b.eq .Lrefused\@
+    str x1, [x0], #16
 .Lcommit\@:
     ldr x13, [x9, #40]
     orr x12, x12, x13
@@ -431,10 +521,62 @@
     csel x7, x7, xzr, hs
     str x7, [x5]
     and x2, x2, #255
+    cmp x2, #255
+    b.eq .Lunmap\@
     add x4, x4, x2, lsl #3
     ldr x3, [x4, #64]
     stp x2, x3, [x0]
     str x0, [x4, #64]
+    b .Ldone\@
+.Lunmap\@:
+    ldr x1, [x0, #-16]!
+    mov x7, #CACHE_LIMIT
+    cmp x1, x7
+    b.hi .Lreturn\@
+    add x4, x4, #CACHE
+.Lkeep\@:
+    ldp x2, x3, [x4]
+    add x3, x3, x1
+    cmp x3, x7
+    b.hi .Levict\@
+    cmp x2, #CACHE_FULL
+    b.eq .Levict\@
+    add x2, x2, #16
+    stp x2, x3, [x4]
+    add x2, x2, x4
+    stp x0, x1, [x2]
+    b .Ldone\@
+.Levict\@:
+    mov x5, x0
+    mov x6, x1
+    ldp x0, x1, [x4, #16]
+    ldp x2, x3, [x4]
+    sub x2, x2, #16
+    sub x3, x3, x1
+    stp x2, x3, [x4]
+    add x2, x2, x4
+    mov x3, x4
+.Lslide\@:
+    cmp x3, x2
+    b.eq .Lslid\@
+    ldp x9, x10, [x3, #32]
+    stp x9, x10, [x3, #16]!
+    b .Lslide\@
+.Lslid\@:
+    stp x29, x30, [sp, #-48]!
+    stp x4, x5, [sp, #16]
+    stp x6, x7, [sp, #32]
+    bl munmap
+    ldp x4, x5, [sp, #16]
+    ldp x6, x7, [sp, #32]
+    ldp x29, x30, [sp], #48
+    mov x0, x5
+    mov x1, x6
+    b .Lkeep\@
+.Lreturn\@:
+    stp x29, x30, [sp, #-16]!
+    bl munmap
+    ldp x29, x30, [sp], #16
 .Ldone\@:
 .endm
 

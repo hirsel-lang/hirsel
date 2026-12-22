@@ -8,6 +8,13 @@
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
 
+# Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
+# bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
+# Only the boot thread keeps any, so the bound is the process's.
+.equ CACHE, 1152
+.equ CACHE_FULL, 512
+.equ CACHE_LIMIT, 33554432
+
 # The native observer writes (time, address, payload, class, caller) atomically.
 # Class 256 retires the address before it can be reused.
 .equ OBSERVE, STATE+2304
@@ -129,6 +136,7 @@
     je .Lbump\@
     mov rdx, [rax + 8]
     mov [r10], rdx
+.Lreused\@:
     .if \zero
     # Payloads are whole multiples of 16 bytes.
     lea r10, [rax + 16]
@@ -178,7 +186,7 @@
     syscall
     movabs rcx, -4096
     cmp rax, rcx
-    ja 99f
+    ja .Lrefused\@
     load_state rdi, rdx, rcx, r8
     mov edx, STATE
     cmp rdi, rdx
@@ -207,6 +215,60 @@
     add r8, 4127
     jc \denied
     and r8, -4096
+    cmp r8, CACHE_LIMIT
+    ja .Lmap\@
+    # Round up in eighths of a power of two, so that near sizes share mappings.
+    lea rax, [r8 - 1]
+    bsr rcx, rax
+    sub ecx, 3
+    shr rax, cl
+    add rax, 1
+    shl rax, cl
+    mov r8, rax
+    mov rcx, [rdi + CACHE]
+.Lseek\@:
+    test rcx, rcx
+    je .Lmap\@
+    lea rdx, [rdi + rcx + CACHE]
+    sub rcx, 16
+    cmp [rdx + 8], r8
+    jne .Lseek\@
+    mov rax, [rdx]
+    sub [rdi + CACHE + 8], r8
+    mov rcx, [rdi + CACHE]
+    lea r10, [rdi + rcx + CACHE]
+    sub rcx, 16
+    mov [rdi + CACHE], rcx
+.Lclose\@:
+    cmp rdx, r10
+    je .Lclosed\@
+    movups xmm0, [rdx + 16]
+    movups [rdx], xmm0
+    add rdx, 16
+    jmp .Lclose\@
+.Lclosed\@:
+    add rax, 16
+    mov r9d, DIRECT_CLASS
+    jmp .Lreused\@
+    # A refusal may be for want of what the cache still maps.
+.Lrefused\@:
+    load_state r8, rdx, rcx, r9
+    mov rdx, [r8 + CACHE]
+    test rdx, rdx
+    je 99f
+.Lflush\@:
+    mov rdi, [r8 + rdx + CACHE]
+    mov rsi, [r8 + rdx + CACHE + 8]
+    mov eax, 11
+    syscall
+    sub rdx, 16
+    jne .Lflush\@
+    mov [r8 + CACHE], rdx
+    mov [r8 + CACHE + 8], rdx
+    mov rdi, r8
+    mov rsi, [rdi + 16]
+    jmp .Ladmit\@
+.Lmap\@:
     mov [rdi + 16], rsi
     mov [rdi + 48], r8
     mov rsi, r8
@@ -219,7 +281,7 @@
     syscall
     movabs rcx, -4096
     cmp rax, rcx
-    ja 99f
+    ja .Lrefused\@
     load_state rdi, rdx, rcx, r8
     mov r8, [rdi + 48]
     mov rsi, [rdi + 16]
@@ -290,6 +352,53 @@
 .Lunmap\@:
     sub rdi, 16
     mov rsi, [rdi]
+    mov eax, STATE
+    cmp r11, rax
+    jne .Lreturn\@
+    cmp rsi, CACHE_LIMIT
+    ja .Lreturn\@
+    mov r8, r11
+.Lkeep\@:
+    mov rcx, [r8 + CACHE]
+    mov rdx, [r8 + CACHE + 8]
+    add rdx, rsi
+    cmp rdx, CACHE_LIMIT
+    ja .Levict\@
+    cmp rcx, CACHE_FULL
+    je .Levict\@
+    add rcx, 16
+    mov [r8 + CACHE], rcx
+    mov [r8 + CACHE + 8], rdx
+    mov [r8 + rcx + CACHE], rdi
+    mov [r8 + rcx + CACHE + 8], rsi
+    jmp .Ldone\@
+.Levict\@:
+    mov r10, rdi
+    mov rdx, rsi
+    mov rdi, [r8 + CACHE + 16]
+    mov rsi, [r8 + CACHE + 24]
+    sub [r8 + CACHE + 8], rsi
+    mov eax, 11
+    syscall
+    mov rcx, [r8 + CACHE]
+    sub rcx, 16
+    mov [r8 + CACHE], rcx
+    lea rax, [r8 + CACHE + 16]
+    add rcx, rax
+.Lslide\@:
+    cmp rax, rcx
+    je .Lslid\@
+    mov rsi, [rax + 16]
+    mov [rax], rsi
+    mov rsi, [rax + 24]
+    mov [rax + 8], rsi
+    add rax, 16
+    jmp .Lslide\@
+.Lslid\@:
+    mov rdi, r10
+    mov rsi, rdx
+    jmp .Lkeep\@
+.Lreturn\@:
     mov eax, 11
     syscall
 .Ldone\@:
