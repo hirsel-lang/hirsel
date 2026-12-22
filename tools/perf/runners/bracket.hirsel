@@ -1,0 +1,1042 @@
+// Interleaved comparison of up to three variants with one common parent on one machine, in
+// one exclusive window. Every block of a case runs `P V1 P V2 P V3 P`, so each variant is
+// read against the parent runs on either side of it. The parent's own spread and drift
+// bound what counts as a change: a variant inside either is inconclusive, never a win.
+
+pub const VARIANTS_MAX: u64 = 3u64
+
+pub const ROUNDS_MAX: u64 = 64u64
+
+/// The exclusive window's cap, from taking the box lock to releasing it.
+pub const BUDGET_MAX_S: u64 = 1200u64
+
+pub const RAW_BYTES_MAX: u64 = 16777216u64
+
+const ALPHA: f64 = 0.05
+
+pub type Arm: key {
+    name: String,
+    commit: String,
+    landed: Option[u64]
+}
+
+pub type Metric: key = Cycles | Wall
+
+/// One workload. `exe` is below the arm's directory; `stdin`, `copy` are below the bundle's
+/// `inputs`. `copy` names a directory each run gets a fresh copy of, and `then` a program
+/// the timed command leaves behind whose output is the one checked.
+pub type Case: key {
+    name: String,
+    exe: String,
+    args: List[String],
+    stdin: Option[String],
+    copy: Option[String],
+    then: Option[String],
+    want: String,
+    metric: Metric,
+    limit_s: u64
+}
+
+/// The first arm is the common parent. `library_change` admits arms whose source roots differ.
+pub type Plan: key {
+    id: String,
+    cpus: String,
+    rounds: u64,
+    wait_s: u64,
+    budget_s: u64,
+    library_change: bool,
+    arms: List[Arm],
+    cases: List[Case]
+}
+
+// ---- plan ---------------------------------------------------------------------------------
+
+fn word(s: String, extra: String) -> bool {
+    if string.is_empty(s) || string.starts_with(s, "-") || string.starts_with(s, ".") {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        let ok = (b >= b'a' && b <= b'z')
+            || (b >= b'A' && b <= b'Z')
+            || (b >= b'0' && b <= b'9')
+            || b == b'-'
+            || b == b'_'
+            || b == b'.'
+        if !ok && !list.contains(string.as_bytes(extra), b) {
+            return false
+        }
+    }
+    true
+}
+
+fn below(path: String) -> bool {
+    word(path, "/") && !string.contains(path, "..") && !string.ends_with(path, "/")
+}
+
+fn text(j: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.opt_text_field(j, k) {
+        Ok(Some(s)) => Ok(string.from(s)),
+        _ => Error("\(k) is missing or not text"),
+    }
+}
+
+fn path_or_none(j: std.json.Json, k: String) -> Result[Option[String], String] {
+    match std.json.opt_text_field(j, k) {
+        Ok(Some(s)) => if below(s) {
+            Ok(Some(string.from(s)))
+        } else {
+            Error("\(k) \(s) is not a plain relative path")
+        },
+        Ok(None) => Ok(None),
+        Error(_) => Error("\(k) is not text"),
+    }
+}
+
+fn number(j: std.json.Json, k: String, lo: u64, hi: u64) -> Result[u64, String] {
+    match std.json.opt_u64_field(j, k) {
+        Ok(Some(n)) => if n >= lo && n <= hi {
+            Ok(n)
+        } else {
+            Error("\(k) must be \(lo) to \(hi)")
+        },
+        _ => Error("\(k) is missing or not a whole number"),
+    }
+}
+
+fn arm_of(j: std.json.Json) -> Result[Arm, String] {
+    let name = text(j, "name")?
+    let commit = text(j, "commit")?
+    if !word(name, "") {
+        return Error("arm name \(name) is not a plain word")
+    }
+    if !model.wire.is_commit(commit) {
+        return Error("arm \(name) needs its full commit")
+    }
+    let landed = match std.json.opt_u64_field(j, "landed") {
+        Ok(n) => n,
+        Error(_) => return Error("arm \(name): landed is not a Unix time"),
+    }
+    Ok(Arm(name: name, commit: commit, landed: landed))
+}
+
+fn case_of(j: std.json.Json) -> Result[Case, String] {
+    let name = text(j, "name")?
+    if !word(name, "") {
+        return Error("case name \(name) is not a plain word")
+    }
+    let exe = text(j, "exe")?
+    if !below(exe) {
+        return Error("case \(name): exe \(exe) is not a plain relative path")
+    }
+    let want = text(j, "want")?
+    if !model.wire.is_hex(want, 64) {
+        return Error("case \(name): want is not the SHA-256 of the expected output")
+    }
+    let metric: Metric = match text(j, "metric")? {
+        "cycles" => Cycles,
+        "wall" => Wall,
+        m => return Error("case \(name): metric \(m) is neither cycles nor wall"),
+    }
+    let mut argv: List[String] = list.new()
+    if let Some(xs) = std.json.field(j, "args") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(xs), 0u64) {
+            let Some(a) = std.json.array_get(xs, i) else {
+                break
+            }
+            let Some(s) = std.json.as_text(a) else {
+                return Error("case \(name): argument \(i) is not text")
+            }
+            list.push(mut argv, string.from(s))
+        }
+    }
+    Ok(Case(
+        name: name,
+        exe: exe,
+        args: argv,
+        stdin: path_or_none(j, "stdin")?,
+        copy: path_or_none(j, "copy")?,
+        then: path_or_none(j, "then")?,
+        want: want,
+        metric: metric,
+        limit_s: number(j, "limit_s", 1u64, 600u64)?,
+    ))
+}
+
+fn distinct(names: List[String], what: String) -> Result[(), String] {
+    let mut seen: List[String] = list.new()
+    for n in names {
+        if list.contains(seen, n) {
+            return Error("\(what) \(n) appears twice")
+        }
+        list.push(mut seen, clone(n))
+    }
+    Ok(())
+}
+
+pub fn plan_of(raw: String) -> Result[Plan, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return Error(string.from("plan.json is not JSON"))
+        }
+        let id = text(doc, "id")?
+        if !word(id, "") {
+            return Error("id \(id) is not a plain word")
+        }
+        let cpus = text(doc, "cpus")?
+        for b in string.as_bytes(cpus) {
+            if (b < b'0' || b > b'9') && b != b',' && b != b'-' {
+                return Error("cpus \(cpus) is not a CPU list")
+            }
+        }
+        let mut arms: List[Arm] = list.new()
+        let mut names: List[String] = list.new()
+        let Some(xs) = std.json.field(doc, "arms") else {
+            return Error(string.from("arms is missing"))
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(xs), 0u64) {
+            let Some(x) = std.json.array_get(xs, i) else {
+                break
+            }
+            let a = arm_of(x)?
+            list.push(mut names, clone(a.name))
+            list.push(mut arms, take a)
+        }
+        if list.len(arms) < 2u64 || list.len(arms) > VARIANTS_MAX + 1u64 {
+            return Error("a window compares one parent with 1 to \(VARIANTS_MAX) variants")
+        }
+        distinct(names, "arm")?
+        let mut cases: List[Case] = list.new()
+        list.clear(mut names)
+        let Some(ys) = std.json.field(doc, "cases") else {
+            return Error(string.from("cases is missing"))
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(ys), 0u64) {
+            let Some(y) = std.json.array_get(ys, i) else {
+                break
+            }
+            let c = case_of(y)?
+            list.push(mut names, clone(c.name))
+            list.push(mut cases, take c)
+        }
+        if list.is_empty(cases) {
+            return Error(string.from("the plan has no case"))
+        }
+        distinct(names, "case")?
+        let library_change = match std.json.opt_bool_field(doc, "library_change") {
+            Ok(b) => option.unwrap_or(b, false),
+            Error(_) => return Error(string.from("library_change is not true or false")),
+        }
+        Ok(Plan(
+            id: id,
+            cpus: if string.is_empty(cpus) {
+                return Error(string.from("cpus is empty"))
+            } else {
+                cpus
+            },
+            rounds: number(doc, "rounds", 1u64, ROUNDS_MAX)?,
+            wait_s: number(doc, "wait_s", 0u64, 7200u64)?,
+            budget_s: number(doc, "budget_s", 120u64, BUDGET_MAX_S)?,
+            library_change: library_change,
+            arms: arms,
+            cases: cases,
+        ))
+    }
+}
+
+// ---- schedule -----------------------------------------------------------------------------
+
+/// The arm indexes of one timed block: a parent run before, between and after the variants,
+/// whose order rotates and reverses from round to round.
+pub fn block(round: u64, variants: u64) -> List[u64] {
+    let mut out: List[u64] = [0u64]
+    for k in 0u64 .. variants {
+        let slot = if round % 2u64 == 0u64 {
+            k
+        } else {
+            variants - 1u64 - k
+        }
+        list.push(mut out, 1u64 + (slot + round / 2u64) % variants)
+        list.push(mut out, 0u64)
+    }
+    out
+}
+
+/// Round 0 warms every arm once and reads its peak memory; it is never timed.
+fn arms_in(p: Plan, round: u64) -> List[u64] {
+    let variants = list.len(p.arms) - 1u64
+    if round > 0u64 {
+        return block(round, variants)
+    }
+    let mut out: List[u64] = list.new()
+    for a in 0u64 .. variants + 1u64 {
+        list.push(mut out, a)
+    }
+    out
+}
+
+fn quoted(s: String) -> String {
+    let mut out = string.from("'")
+    let mut at = 0u64
+    let mut first = true
+    while let Some((part, next)) = string.next_split(s, at, "'") {
+        at = next
+        if !first {
+            string.push(mut out, "'\\''")
+        }
+        first = false
+        string.push(mut out, part)
+    }
+    string.push(mut out, "'")
+    out
+}
+
+/// The run list WINDOW sources from the bundle.
+pub fn script(p: Plan) -> String {
+    let mut out = string.new()
+    for round in 0u64 .. p.rounds + 1u64 {
+        for c in p.cases {
+            string.push(mut out, "block \(round) \(c.name)\n")
+            for a in arms_in(p, round) {
+                let warm = if round == 0u64 {
+                    1u64
+                } else {
+                    0u64
+                }
+                let input = match c.stdin {
+                    Some(f) => "inputs/\(f)",
+                    None => string.from("/dev/null"),
+                }
+                let then = match c.then {
+                    Some(f) => "./\(f)",
+                    None => string.from("-"),
+                }
+                let copied = match c.copy {
+                    Some(f) => clone(f),
+                    None => string.from("-"),
+                }
+                string.push(
+                    mut out, "run \(p.arms[a].name) \(warm) \(p.cpus) \(c.limit_s) \(input) \(then) \(copied) ./arm/\(c.exe)",
+                )
+                for x in c.args {
+                    string.push(mut out, " \(quoted(x))")
+                }
+                string.push(mut out, "\n")
+            }
+            string.push(mut out, "endblock\n")
+        }
+    }
+    out
+}
+
+// ---- transcript ---------------------------------------------------------------------------
+
+pub type Run: key {
+    arm: u64,
+    rss_kib: u64,
+    instructions: u64,
+    cycles: u64,
+    wall_ns: u64
+}
+
+pub type Block: key {
+    round: u64,
+    case: u64,
+    runs: List[Run]
+}
+
+pub type Window {
+    host: String,
+    cpu: String,
+    kernel: String,
+    drained_at: u64,
+    load1: String,
+    ended_at: u64,
+    stopped: bool,
+    /// What each repeated block had shared the box with.
+    spoiled: List[String],
+    /// The digest and size of every executable, by its path below the bundle.
+    exes: Map[String, (String, u64)],
+    blocks: List[Block]
+}
+
+/// Busy: the box was not free, so nothing was compared. Unrestored: the box's executor did
+/// not come back. Broken: the evidence does not say what the plan asked for.
+pub type Refusal: key = Busy(String) | Unrestored(String) | Broken(String)
+
+fn tabs(line: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((f, next)) = string.next_split(line, at, "\t") {
+        list.push(mut out, string.from(f))
+        at = next
+    }
+    out
+}
+
+fn whole(s: String, what: String) -> Result[u64, Refusal] {
+    match int.parse_uint(s, 10) {
+        Ok(n) => Ok(n),
+        Error(_) => Error(Broken("\(what) \(s) is not a whole number")),
+    }
+}
+
+fn events() -> List[String] {
+    ["instructions:u", "cycles:u", "duration_time"]
+}
+
+fn measured(mut r: Run, counts: String, at: String) -> Result[(), Refusal] {
+    let cs = host.counters.parse_either(counts, events())
+        ?=> |e| Broken("\(at): \(host.counters.count_error_text(e))")
+    r.instructions = cs[0].value
+    r.cycles = cs[1].value
+    r.wall_ns = cs[2].value
+    if r.instructions == 0u64 || r.cycles == 0u64 || r.wall_ns == 0u64 {
+        return Error(Broken("\(at) executed nothing"))
+    }
+    Ok(())
+}
+
+/// Reads a transcript against its plan. Every run must be the planned one, exit zero, print
+/// the expected output and carry full counts; only whole blocks count.
+pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
+    let mut w = Window(
+        host: string.new(),
+        cpu: string.new(),
+        kernel: string.new(),
+        drained_at: 0u64,
+        load1: string.new(),
+        ended_at: 0u64,
+        stopped: false,
+        spoiled: list.new(),
+        exes: map.new(),
+        blocks: list.new(),
+    )
+    let mut refused: Option[String] = None
+    let mut ended: Option[(String, String)] = None
+    let mut failure = string.new()
+    let mut finished = false
+    let mut rows: List[List[String]] = list.new()
+    let mut counts: Map[String, String] = map.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let f = tabs(line)
+        let n = list.len(f)
+        match f[0] {
+            "host" if n == 5u64 => {
+                w.host = clone(f[1])
+                w.cpu = clone(f[2])
+                w.kernel = clone(f[3])
+            },
+            "exe" if n
+                == 4u64 => map.insert(
+                mut w.exes,
+                clone(f[1]),
+                (clone(f[2]), whole(f[3], "an executable size")?),
+            ),
+            "drained" if n == 3u64 => {
+                w.drained_at = whole(f[1], "the drain time")?
+                w.load1 = clone(f[2])
+            },
+            "run" if n == 12u64 => list.push(mut rows, take f),
+            "count" if n == 3u64 => {
+                let mut all = option.unwrap_or(map.remove(mut counts, f[1]), string.new())
+                string.push(mut all, "\(f[2])\n")
+                map.insert(mut counts, clone(f[1]), take all)
+            },
+            "stderr" if n >= 3u64 => {
+                failure = clone(f[2])
+            },
+            "refused" if n >= 2u64 => {
+                refused = Some(clone(f[1]))
+            },
+            "spoiled" if n >= 4u64 => list.push(mut w.spoiled, clone(f[3])),
+            "stopped" => {
+                w.stopped = true
+            },
+            "finished" => {
+                finished = true
+            },
+            "end" if n == 5u64 => {
+                w.ended_at = whole(f[2], "the end time")?
+                ended = Some((clone(f[1]), clone(f[4])))
+            },
+            _ => (),
+        }
+    }
+    let Some((status, service)) = ended else {
+        return Error(Unrestored(string.from(
+            "the transcript has no end record, so the box's executor was not confirmed active",
+        )))
+    }
+    if service != "active" && service != "undrained" {
+        return Error(Unrestored("the box's executor is \(service) after the window"))
+    }
+    if let Some(why) = refused {
+        return Error(Busy(clone(why)))
+    }
+    if status != "0" || (!finished && !w.stopped) || service != "active" {
+        return Error(Broken("the window ended early with status \(status): \(failure)"))
+    }
+    let mut seq = 0u64
+    for round in 0u64 .. p.rounds + 1u64 {
+        for ci in 0u64 .. list.len(p.cases) {
+            let c = p.cases[ci]
+            let order = arms_in(p, round)
+            if seq == list.len(rows) && w.stopped {
+                return Ok(w)
+            }
+            let mut b = Block(round: round, case: ci, runs: list.new())
+            for a in order {
+                let here = "run \(seq) (round \(round), \(c.name), \(p.arms[a].name))"
+                if seq >= list.len(rows) {
+                    return Error(Broken("\(here) is missing"))
+                }
+                let f = rows[seq]
+                let warm = if round == 0u64 {
+                    "1"
+                } else {
+                    "0"
+                }
+                if f[1] != "\(seq)"
+                    || f[2] != "\(round)"
+                    || f[3] != c.name
+                    || f[4] != p.arms[a].name
+                    || f[5] != warm {
+                    return Error(Broken("\(here) is not the run the plan scheduled there"))
+                }
+                if f[6] != "0" {
+                    return Error(Broken("\(here) exited \(f[6]): \(failure)"))
+                }
+                if f[7] != c.want {
+                    return Error(Broken("\(here) printed the wrong output, SHA-256 \(f[7])"))
+                }
+                let mut r = Run(
+                    arm: a,
+                    rss_kib: whole(f[9], "a peak RSS")?,
+                    instructions: 0u64,
+                    cycles: 0u64,
+                    wall_ns: 0u64,
+                )
+                if round > 0u64 {
+                    let text = option.unwrap_or(map.remove(mut counts, f[1]), string.new())
+                    measured(mut r, text, here)?
+                } else if r.rss_kib == 0u64 {
+                    return Error(Broken("\(here) has no peak RSS"))
+                }
+                list.push(mut b.runs, r)
+                seq += 1u64
+            }
+            list.push(mut w.blocks, take b)
+        }
+    }
+    if seq != list.len(rows) {
+        return Error(Broken(string.from("the transcript has runs the plan did not schedule")))
+    }
+    Ok(w)
+}
+
+// ---- provenance ---------------------------------------------------------------------------
+
+/// What a build says it wrote. `plan` joins the build settings every arm must share; it and
+/// `root` are empty for a compiler kit, which its own record identifies.
+pub type Built: key {
+    arm: u64,
+    exe: String,
+    identity: String,
+    root: String,
+    plan: String
+}
+
+/// Reads a `hirsel build --json` response.
+pub fn built_of(arm: u64, exe: String, response: String) -> Result[Built, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, response) else {
+            return Error(string.from("build response is not JSON"))
+        }
+        if std.json.opt_u64_field(doc, "exit") != Ok(Some(0u64)) {
+            return Error(string.from("the build did not succeed"))
+        }
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error(string.from("build response has no result"))
+        }
+        let Some(native) = std.json.field(result, "native") else {
+            return Error(string.from("the build made no native executable"))
+        }
+        if std.json.opt_bool_field(native, "linked") != Ok(Some(true)) {
+            return Error(string.from("the build linked no executable"))
+        }
+        let Some(plan) = std.json.field(native, "plan") else {
+            return Error(string.from("build response has no native plan"))
+        }
+        let profile = text(plan, "profile")?
+        if profile != "release" {
+            return Error("the build profile is \(profile), not release")
+        }
+        let mut joined = string.new()
+        for k in ["profile", "codegen", "target", "abi", "linker", "runtime"] {
+            string.push(mut joined, "\(k)=\(text(plan, k)?) ")
+        }
+        Ok(Built(
+            arm: arm,
+            exe: clone(exe),
+            identity: text(native, "identity")?,
+            root: text(result, "root")?,
+            plan: joined,
+        ))
+    }
+}
+
+/// Reads a compiler kit's `record.json`.
+pub fn kit_of(arm: u64, exe: String, record: String) -> Result[Built, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, record) else {
+            return Error(string.from("kit record is not JSON"))
+        }
+        Ok(Built(
+            arm: arm,
+            exe: clone(exe),
+            identity: text(doc, "digest")?,
+            root: string.new(),
+            plan: string.new(),
+        ))
+    }
+}
+
+/// Every arm of a case must come from the same source and settings, unless the plan says the
+/// library itself changed.
+pub fn matched(p: Plan, bs: List[Built]) -> Result[(), String] {
+    for b in bs {
+        for o in bs {
+            if o.arm != 0u64 || o.exe != b.exe {
+                continue
+            }
+            if b.plan != o.plan {
+                return Error(
+                    "\(b.exe): \(p.arms[b.arm].name) was built \(b.plan)but the parent \(o.plan)",
+                )
+            }
+            if b.root != o.root && !p.library_change {
+                return Error(
+                    "\(b.exe): \(p.arms[b.arm].name) has another source root than the parent; set library_change if the library is what changed",
+                )
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---- score --------------------------------------------------------------------------------
+
+/// The rank k for which the k-th smallest and k-th largest of n paired deltas bound their
+/// median with at least 1 - alpha confidence, or None when n is too small for any.
+pub fn rank(n: u64, alpha: f64) -> Option[u64] {
+    let mut each: f64 = 1.0
+    for _ in 0u64 .. n {
+        each = each / 2.0
+    }
+    let mut tail: f64 = 0.0
+    let mut k = 0u64
+    while k < n / 2u64 {
+        tail = tail + each
+        if tail * 2.0 > alpha {
+            break
+        }
+        let up: f64 = float.from_int(n - k)
+        let down: f64 = float.from_int(k + 1u64)
+        each = each * up / down
+        k += 1u64
+    }
+    if k == 0u64 {
+        None
+    } else {
+        Some(k)
+    }
+}
+
+pub type Verdict: key = Faster | Slower | Inconclusive(String)
+
+/// Log ratios of a variant over its neighbouring parents: the median, the bounds of that
+/// median, and what the same reading gives the parent against itself.
+pub type Effect {
+    variant: u64,
+    verdict: Verdict,
+    rounds: u64,
+    delta: f64,
+    low: f64,
+    high: f64,
+    drift: f64,
+    control: f64,
+    instructions: f64,
+    cycles: f64,
+    wall: f64,
+    rss_kib: (u64, u64),
+    size: (u64, u64)
+}
+
+fn ln_of(n: u64) -> f64 {
+    let x: f64 = float.from_int(n)
+    float.ln(x)
+}
+
+fn reading(r: Run, m: Metric) -> f64 {
+    match m {
+        Cycles => ln_of(r.cycles),
+        Wall => ln_of(r.wall_ns),
+    }
+}
+
+fn size_of(x: f64) -> f64 {
+    if x < 0.0 {
+        -x
+    } else {
+        x
+    }
+}
+
+fn mid(xs: List[f64]) -> f64 {
+    option.unwrap_or(model.verdict.median(xs), 0.0)
+}
+
+fn bounds(xs: List[f64], k: u64) -> (f64, f64) {
+    let mut s = clone(xs)
+    list.sort(
+        mut s,
+        fn(a: f64, b: f64) -> Order {
+            if a < b {
+                Less
+            } else if a > b {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    (s[k - 1u64], s[list.len(s) - k])
+}
+
+fn exe_of(p: Plan, w: Window, c: Case, arm: u64) -> Result[(String, u64), Refusal] {
+    let path = "arms/\(p.arms[arm].name)/\(c.exe)"
+    match map.get(w.exes, path) {
+        Some(x) => Ok(clone(x)),
+        None => Error(Broken("\(path) was not in the window")),
+    }
+}
+
+fn effect(p: Plan, w: Window, ci: u64, variant: u64) -> Result[Effect, Refusal] {
+    let c = p.cases[ci]
+    let (parent_id, parent_size) = exe_of(p, w, c, 0u64)?
+    let (variant_id, variant_size) = exe_of(p, w, c, variant)?
+    let mut deltas: List[f64] = list.new()
+    let mut control: List[f64] = list.new()
+    let mut parents: List[f64] = list.new()
+    let mut insts: List[f64] = list.new()
+    let mut cycles: List[f64] = list.new()
+    let mut wall: List[f64] = list.new()
+    let mut rss = (0u64, 0u64)
+    for b in w.blocks {
+        if b.case != ci {
+            continue
+        }
+        if b.round == 0u64 {
+            rss = (b.runs[0].rss_kib, b.runs[variant].rss_kib)
+            continue
+        }
+        let last = list.len(b.runs) - 1u64
+        let mut parent: f64 = 0.0
+        let mut seen: f64 = 0.0
+        for i in 0u64 .. last + 1u64 {
+            let r = b.runs[i]
+            if r.arm == 0u64 {
+                parent = parent + reading(r, c.metric)
+                seen = seen + 1.0
+            }
+            if r.arm != variant {
+                continue
+            }
+            let x = b.runs[i - 1u64]
+            let y = b.runs[i + 1u64]
+            list.push(
+                mut deltas,
+                reading(r, c.metric) - (reading(x, c.metric) + reading(y, c.metric)) / 2.0,
+            )
+            list.push(
+                mut insts,
+                ln_of(r.instructions) - (ln_of(x.instructions) + ln_of(y.instructions)) / 2.0,
+            )
+            list.push(mut cycles, ln_of(r.cycles) - (ln_of(x.cycles) + ln_of(y.cycles)) / 2.0)
+            list.push(mut wall, ln_of(r.wall_ns) - (ln_of(x.wall_ns) + ln_of(y.wall_ns)) / 2.0)
+        }
+        list.push(mut control, reading(b.runs[last], c.metric) - reading(b.runs[0], c.metric))
+        list.push(mut parents, parent / seen)
+    }
+    let n = list.len(deltas)
+    let half = n / 2u64
+    let drift = if half == 0u64 {
+        0.0
+    } else {
+        mid(list.slice(parents, n - half, n)) - mid(list.slice(parents, 0u64, half))
+    }
+    let variants: f64 = float.from_int(list.len(p.arms) - 1u64)
+    let delta = mid(deltas)
+    let mut low: f64 = 0.0
+    let mut high: f64 = 0.0
+    let mut bound: f64 = 0.0
+    let verdict: Verdict = match rank(n, ALPHA / variants) {
+        None => Inconclusive("\(n) rounds are too few to bound a median"),
+        Some(k) => {
+            let (lo, hi) = bounds(deltas, k)
+            let (a, b) = bounds(control, k)
+            low = lo
+            high = hi
+            bound = if size_of(a) > size_of(b) {
+                size_of(a)
+            } else {
+                size_of(b)
+            }
+            if parent_id == variant_id {
+                Inconclusive(string.from("the parent and the variant are the same executable"))
+            } else if lo <= 0.0 && hi >= 0.0 {
+                Inconclusive(string.from("no change resolved"))
+            } else if size_of(delta) <= size_of(drift) {
+                Inconclusive(string.from("parent drift is as large"))
+            } else if size_of(delta) <= bound {
+                Inconclusive(string.from("the parent differs from itself as much"))
+            } else if delta < 0.0 {
+                Faster
+            } else {
+                Slower
+            }
+        },
+    }
+    Ok(Effect(
+        variant: variant,
+        verdict: verdict,
+        rounds: n,
+        delta: delta,
+        low: low,
+        high: high,
+        drift: drift,
+        control: bound,
+        instructions: mid(insts),
+        cycles: mid(cycles),
+        wall: mid(wall),
+        rss_kib: rss,
+        size: (parent_size, variant_size),
+    ))
+}
+
+/// Every case's effects, variants in plan order.
+pub fn score(p: Plan, w: Window, bs: List[Built]) -> Result[List[List[Effect]], Refusal] {
+    let mut out: List[List[Effect]] = list.new()
+    for ci in 0u64 .. list.len(p.cases) {
+        let c = p.cases[ci]
+        let mut row: List[Effect] = list.new()
+        for a in 0u64 .. list.len(p.arms) {
+            let (digest, _) = exe_of(p, w, c, a)?
+            let mut known = false
+            for b in bs {
+                known = known || (b.arm == a && b.exe == c.exe && b.identity == digest)
+            }
+            if !known {
+                return Error(Broken(
+                    "arms/\(p.arms[a].name)/\(c.exe) is not the executable its build recorded",
+                ))
+            }
+            if a > 0u64 {
+                list.push(mut row, effect(p, w, ci, a)?)
+            }
+        }
+        list.push(mut out, take row)
+    }
+    Ok(out)
+}
+
+// ---- report -------------------------------------------------------------------------------
+
+fn percent(x: f64) -> String {
+    let v = float.expm1(x) * 100.0
+    let mut s = if v < 0.0 {
+        string.new()
+    } else {
+        string.from("+")
+    }
+    std.float.push_fixed64(mut s, v, 2u64)
+    string.push(mut s, "%")
+    s
+}
+
+/// Verification's instruction guard: more than half a percent more instructions fails only
+/// together with more than three percent more cycles.
+fn guard(e: Effect) -> String {
+    if e.instructions <= float.ln(1.005) {
+        string.from("")
+    } else if e.cycles > float.ln(1.03) {
+        string.from(", GUARD B TRIPPED")
+    } else {
+        string.from(", more instructions but within the cycle guard")
+    }
+}
+
+pub fn render(p: Plan, w: Window, scored: List[List[Effect]]) -> String {
+    let mut out = "\(w.host), \(w.cpu), Linux \(w.kernel), CPUs \(p.cpus), load1 \(w.load1)\ntested \(model.amsterdam.text(w.drained_at)) to \(model.amsterdam.text(w.ended_at)), executor active again\n"
+    for a in p.arms {
+        let landed = match a.landed {
+            Some(t) => "landed \(model.amsterdam.text(t))",
+            None => string.from("not landed"),
+        }
+        string.push(mut out, "\(a.name): \(a.commit), \(landed)\n")
+    }
+    if w.stopped {
+        string.push(mut out, "the window's budget ended the run before its last round\n")
+    }
+    if !list.is_empty(w.spoiled) {
+        string.push(
+            mut out, "\(list.len(w.spoiled)) blocks ran again because other compiler work shared the box, first \(w.spoiled[0])\n",
+        )
+    }
+    for ci in 0u64 .. list.len(p.cases) {
+        let c = p.cases[ci]
+        let by = match c.metric {
+            Cycles => "cycles",
+            Wall => "wall time",
+        }
+        string.push(mut out, "\n\(c.name), by \(by) against \(p.arms[0].name)\n")
+        for e in scored[ci] {
+            let verdict = match e.verdict {
+                Faster => string.from("faster"),
+                Slower => string.from("slower"),
+                Inconclusive(why) => "inconclusive (\(why))",
+            }
+            let (parent_rss, rss) = e.rss_kib
+            let (parent_size, size) = e.size
+            string.push(
+                mut out, "  \(p.arms[e.variant].name): \(verdict) \(percent(e.delta)) [\(percent(e.low)), \(percent(e.high))] over \(e.rounds) rounds; parent drift \(percent(e.drift)), parent against itself up to \(percent(e.control))\n    instructions \(percent(e.instructions)), cycles \(percent(e.cycles)), wall \(percent(e.wall))\(guard(e))\n    peak RSS \(parent_rss) -> \(rss) KiB, executable \(parent_size) -> \(size) bytes\n",
+            )
+        }
+    }
+    out
+}
+
+// ---- window -------------------------------------------------------------------------------
+
+/// The box side, read by `box-lock -x -- bash -s -- ID BUDGET_S` from the head of a stream
+/// whose rest is the gzipped bundle. `box-lock` leaves its locks on descriptors 8 and 9. The exit trap restarts the executor, deletes the scratch
+/// directory and releases the lock; a timer restarts the executor if this shell is lost.
+pub const WINDOW: String =
+    #|main() {
+    #|set -uo pipefail
+    #|exec 2>&1
+    #|local id=$1 budget_s=$2
+    #|R=$HOME/.cache/hirsel-scratch/hirsel-perf-bracket-$id
+    #|service=kiln-executor.service
+    #|timer=hirsel-perf-bracket-$id-restore
+    #|slice=/sys/fs/cgroup/kiln.slice/kiln-executor.slice/kiln-executor.service
+    #|START=$SECONDS drained=0 seq=0 longest=0 spoiled=
+    #|note() { printf '%s\t' "$@" | sed 's/\t$//'; echo; }
+    #|foreign() { ps -u ops -o comm=,args= | awk '$1=="hirsel" && $3 ~ /^(test|build|check|self-host)$/' | cut -c1-140; }
+    #|restore() {
+    #|  local rc=$? state
+    #|  trap - EXIT; trap '' HUP TERM INT PIPE; set +e
+    #|  if (( drained )); then
+    #|    sudo -n systemctl start "$service"
+    #|    state=$(systemctl is-active "$service")
+    #|    [[ $state == active ]] || { sleep 2; sudo -n systemctl start "$service"; state=$(systemctl is-active "$service"); }
+    #|    [[ $state == active ]] && sudo -n systemctl stop "$timer.timer" 2>/dev/null
+    #|    note end "$rc" "$(date +%s)" "$service" "$state"
+    #|  else
+    #|    note end "$rc" "$(date +%s)" "$service" undrained
+    #|  fi
+    #|  sudo -n rm -rf "$R"
+    #|  flock -u 9; flock -u 8
+    #|  exit "$rc"
+    #|}
+    #|trap restore EXIT
+    #|trap 'exit 74' HUP TERM INT PIPE
+    #|fail() { note refused "$*"; exit 75; }
+    #|[[ ! -e $R ]] || fail "$R exists"
+    #|mkdir -p "$R" && tar -xzf - -C "$R" || fail "the bundle did not unpack"
+    #|mkdir -p "$R/work" "$R/inputs" && mv "$R/inputs" "$R/work/inputs" || fail "no work directory"
+    #|note host "$(hostname)" "$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo)" "$(uname -r)" "$(cat /proc/sys/kernel/random/boot_id)"
+    #|(cd "$R" && find arms -type f -perm -u+x -exec sha256sum {} + | sort -k2 | while read -r h p; do note exe "$p" "$h" "$(stat -c %s "$p")"; done)
+    #|for _ in $(seq 60); do [[ -z $(foreign) ]] && break; sleep 5; done
+    #|[[ -z $(foreign) ]] || fail "other compiler work ran on for 5 min under the lock"
+    #|for _ in $(seq 24); do compgen -G "$slice/kiln-action.*" >/dev/null || break; sleep 5; done
+    #|compgen -G "$slice/kiln-action.*" >/dev/null && fail "the executor stayed busy for 2 min"
+    #|sudo -n systemd-run --quiet --collect --unit="$timer" --on-active=$(( budget_s - (SECONDS - START) ))s --timer-property=AccuracySec=1s /usr/bin/systemctl start "$service" || fail "no restore timer"
+    #|drained=1
+    #|sudo -n systemctl stop "$service" || fail "the executor did not stop"
+    #|load() { cut -d' ' -f1 /proc/loadavg; }
+    #|idle() { awk -v l="$(load)" 'BEGIN{exit !(l < 1)}'; }
+    #|for _ in $(seq 60); do idle && break; sleep 5; done
+    #|idle || fail "load1 $(load) never fell below 1"
+    #|note drained "$(date +%s)" "$(load)"
+    #|if [[ -d /sys/devices/cpu_core ]]; then EV=cpu_core/instructions/u,cpu_core/cycles/u,duration_time; else EV=instructions:u,cycles:u,duration_time; fi
+    #|busy() { awk '/^cpu /{print $2+$3+$4+$7+$8+$9}' /proc/stat; }
+    #|hz=$(getconf CLK_TCK)
+    #|# A block runs whole or not at all, so every variant keeps a parent on each side.
+    #|block() {
+    #|  local left=$(( budget_s - 60 - (SECONDS - START) ))
+    #|  if (( left < longest * 5 / 4 + 5 )); then note stopped "$1" "$2" "$left"; exit 0; fi
+    #|  BLOCK=$SECONDS; round=$1 name=$2
+    #|}
+    #|endblock() { local s=$(( SECONDS - BLOCK )); (( s > longest )) && longest=$s; :; }
+    #|# A block that shared the box with other compiler work is run again once that work is done;
+    #|# its own numbers are never printed.
+    #|clean() {
+    #|  local first=$seq
+    #|  while :; do
+    #|    eval "$1"
+    #|    seq=$first spoiled=; : >"$R/rows"
+    #|    eval "$2"
+    #|    [[ -n $spoiled ]] || break
+    #|    note spoiled "$round" "$name" "$spoiled"
+    #|    until [[ -z $(foreign) ]] && idle; do
+    #|      (( budget_s - 60 - (SECONDS - START) > longest )) || break
+    #|      sleep 5
+    #|    done
+    #|  done
+    #|  cat "$R/rows"
+    #|  endblock
+    #|}
+    #|# run ARM WARM CPUS LIMIT_S STDIN THEN COPY COMMAND...
+    #|run() {
+    #|  local arm=$1 warm=$2 cpus=$3 limit=$4 input=$5 then=$6 copy=$7; shift 7
+    #|  local W=$R/work rss=0 rc b0 b1 t0 t1
+    #|  [[ -z $spoiled ]] || return 0
+    #|  find "$W" -mindepth 1 -maxdepth 1 ! -name inputs -exec rm -rf {} +; ln -s "../arms/$arm" "$W/arm"
+    #|  [[ $copy == - ]] || cp -r "$W/inputs/$copy" "$W/"
+    #|  local E=(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$W" TMPDIR="$W" HIRSEL_CACHE_DIR="$W/cache" HIRSEL_MAX_JOBS=2 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null)
+    #|  cd "$W"
+    #|  if (( warm )); then
+    #|    timeout -k 5 "$limit" "${E[@]}" taskset -c "$cpus" /usr/bin/time -f %M -o "$R/rss" "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
+    #|    rss=$(tail -n 1 "$R/rss"); : >"$R/counts"; t0=0 t1=0 b0=0 b1=0
+    #|  else
+    #|    b0=$(busy) t0=$(date +%s%N)
+    #|    timeout -k 5 "$limit" sudo -n setpriv --reuid=ops --regid=ops --init-groups --inh-caps=+perfmon --ambient-caps=+perfmon \
+    #|      "${E[@]}" taskset -c "$cpus" perf stat --no-big-num -x ';' -o "$R/counts" -e "$EV" -- "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
+    #|    t1=$(date +%s%N) b1=$(busy)
+    #|  fi
+    #|  [[ $then == - ]] || { "${E[@]}" "$then" <"$input" >"$R/stdout" 2>>"$R/stderr" || rc=$((rc ? rc : 1)); }
+    #|  cd "$R"
+    #|  note run "$seq" "$round" "$name" "$arm" "$warm" "$rc" "$(sha256sum <"$R/stdout" | cut -c1-64)" "$(stat -c %s "$R/stdout")" "$rss" "$(( (b1 - b0) * (1000000000 / hz) ))" "$(( t1 - t0 ))" >>"$R/rows"
+    #|  grep -v '^#' "$R/counts" | sed -n "/./s/^/count\t$seq\t/p" >>"$R/rows"
+    #|  (( rc == 0 )) || head -c 300 "$R/stderr" | tr '\n\t' '  ' | sed "s/^/stderr\t$seq\t/;s/$/\n/" >>"$R/rows"
+    #|  seq=$((seq + 1))
+    #|  spoiled=$(foreign | head -n 1)
+    #|  [[ -z $spoiled ]] || return 0
+    #|  (( ! warm || rc == 0 )) || { cat "$R/rows"; fail "$name $arm exited $rc on its warm run"; }
+    #|}
+    #|cd "$R" || fail "no scratch directory"
+    #|local line head= body=
+    #|while IFS= read -r line <&7; do
+    #|  case $line in
+    #|    'block '*) head=$line body= ;;
+    #|    endblock) clean "$head" "$body" ;;
+    #|    *) body+=$line$'\n' ;;
+    #|  esac
+    #|done 7<runs
+    #|note finished "$(date +%s)" "$(load)"
+    #|}
+    #|main "$@"; exit
+    #|

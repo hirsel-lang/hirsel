@@ -177,6 +177,17 @@ pub fn read_bounded(
     Ok((take buf, truncated))
 }
 
+fn send(mut w: WriteHalf, data: Bytes, until: Until) -> Result[(), String] waits {
+    match std.net.send_all(mut w, data, b"", until) {
+        Ok(()) => Ok(()),
+        Error(e) => match e.cause {
+            Network(TimedOut) => Error(string.from("ssh stdin write timed out")),
+            ShortWrite => Error(string.from("ssh stdin closed early")),
+            Network(_) => Error(string.from("ssh stdin write failed")),
+        },
+    }
+}
+
 /// Runs the pinned ssh launch, writes the whole frame to its stdin, closes it, then reads
 /// stdout up to max bytes until the monotonic deadline. Stderr is discarded; every
 /// diagnostic the entry point owes the controller travels on stdout.
@@ -188,6 +199,61 @@ pub fn exchange(
     max: u64,
     deadline_ns: u64,
 ) -> Result[Reply, String] waits {
+    let until: Until = At(c, deadline_ns)
+    converse(
+        e,
+        s,
+        max,
+        until,
+        scoped fn(mut w: WriteHalf) -> Result[(), String] waits {
+            send(mut w, frame, until)
+        },
+    )
+}
+
+/// As `exchange`, with stdin `head` and then the rest of `body`, read in bounded chunks. A
+/// remote side that stops reading ends the send, and its stdout says why.
+pub fn stream(
+    e: Exec,
+    c: Clock,
+    s: host.command.Spec,
+    head: Bytes,
+    mut body: HostFile,
+    max: u64,
+    deadline_ns: u64,
+) -> Result[Reply, String] waits {
+    let until: Until = At(c, deadline_ns)
+    converse(
+        e,
+        s,
+        max,
+        until,
+        scoped fn(mut w: WriteHalf) -> Result[(), String] waits {
+            let mut buf: Bytes = list.with_capacity(READ_CHUNK_BYTES)
+            if let Error(_) = send(mut w, head, until) {
+                return Ok(())
+            }
+            loop {
+                list.clear(mut buf)
+                match std.file.read_into(mut body, mut buf) {
+                    Ok(0) => return Ok(()),
+                    Ok(_) => if let Error(_) = send(mut w, buf, until) {
+                        return Ok(())
+                    },
+                    Error(_) => return Error(string.from("cannot read the stream's body")),
+                }
+            }
+        },
+    )
+}
+
+fn converse(
+    e: Exec,
+    s: host.command.Spec,
+    max: u64,
+    until: Until,
+    feed: scoped fn(mut WriteHalf) -> Result[(), String] waits,
+) -> Result[Reply, String] waits {
     let l = host.command.launch(s, Piped, Piped, Discard)
     let spawned = match std.process.spawn(e, l) {
         Ok(take x) => take x,
@@ -196,19 +262,11 @@ pub fn exchange(
     }
     let Spawned(proc, stdin, stdout, _) = take spawned
     let mut child = take proc
-    let until: Until = At(c, deadline_ns)
     let Some(input) = take stdin else {
         return Error(string.from("ssh stdin was not piped"))
     }
     let mut w = take input
-    match std.net.send_all(mut w, frame, b"", until) {
-        Ok(()) => (),
-        Error(e) => match e.cause {
-            Network(TimedOut) => return Error(string.from("ssh stdin write timed out")),
-            ShortWrite => return Error(string.from("ssh stdin closed early")),
-            Network(_) => return Error(string.from("ssh stdin write failed")),
-        },
-    }
+    feed(mut w)?
     drop(take w)
     let Some(output) = take stdout else {
         return Error(string.from("ssh stdout was not piped"))
