@@ -1,6 +1,6 @@
 // A runtime routine preserves no register, so a value live across a call to one needs a
 // frame word there. It can still hold a register between those calls: its word is written
-// before each call that destroys the register and read back after it.
+// before any call that destroys the register and read back after each.
 
 // `name` lives in a register that call `inst` destroys, and in frame word `slot` meanwhile.
 pub type Save {
@@ -12,14 +12,37 @@ pub type Save {
 const RANKS: u64 = 1u64 << 43
 
 // What a register saves each name live across a runtime call: a frame access at each use
-// and definition, less a store and a load at each such call. `across` also counts the
+// and definition, less the stores such calls need and a load at each. `across` also counts the
 // calls to functions, which destroy only some registers.
 type Worth {
     runtime: List[u64],
     across: List[u64]
 }
 
-fn register_worth(b: ir.Body, f: frame.Frame, weight: List[u64]) -> Worth {
+// What the frame word of each name costs at the calls in `losses`.
+fn word_costs(b: ir.Body, w: Ways, pairs: List[(u64, u64)]) -> List[u64] {
+    let names = list.len(w.defined)
+    let losses = group_losses(names, pairs)
+    let mut g = between(w)
+    let mut chosen: List[u64] = ir.empty_list()
+    let mut out: List[u64] = ir.empty_list()
+    ir.fill(mut out, names, 0)
+    for x in 0u64 .. names {
+        let from = losses.first[x]
+        let to = losses.first[x + 1]
+        if from == to {
+            continue
+        }
+        let mut cost = cheapest_puts(w, mut g, w.defined[x], losses.at, from, to, mut chosen)
+        for i in from .. to {
+            cost += w.weight[point_block(losses.at[i])]
+        }
+        out[x] = cost
+    }
+    out
+}
+
+fn register_worth(b: ir.Body, f: frame.Frame, w: Ways) -> Worth {
     let mut worth = Worth(runtime: ir.empty_list(), across: ir.empty_list())
     if b.task_base != 0 || list.is_empty(f.saved) || list.len(f.homes) > COLOR_LIMIT {
         return worth
@@ -27,66 +50,63 @@ fn register_worth(b: ir.Body, f: frame.Frame, weight: List[u64]) -> Worth {
     let names = list.len(f.homes)
     let mut gain: List[u64] = ir.empty_list()
     ir.fill(mut gain, names, 0)
-    let mut owner: List[u64] = ir.empty_list()
-    ir.fill(mut owner, list.len(b.insts), 0)
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let blk = b.blocks[t]
         for j in 0u64 .. int.widen(blk.params.len) {
-            gain[ir.value_name(ir.param(b, t, j))] += weight[t]
+            gain[ir.value_name(ir.param(b, t, j))] += w.weight[t]
         }
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            owner[k] = weight[t]
             ir.clear(mut uses)
             ir.clear(mut defs)
             ir.operands(b, b.insts[k], mut uses, mut defs)
             for x in uses {
-                gain[x] += weight[t]
+                gain[x] += w.weight[t]
             }
             for x in defs {
-                gain[x] += weight[t]
+                gain[x] += w.weight[t]
             }
         }
         ir.clear(mut uses)
         ir.terminator_uses(b, t, mut uses)
         for x in uses {
-            gain[x] += weight[t]
+            gain[x] += w.weight[t]
         }
     }
-    let mut runtime: List[u64] = ir.empty_list()
-    let mut every: List[u64] = ir.empty_list()
-    ir.fill(mut runtime, names, 0)
-    ir.fill(mut every, names, 0)
+    let blocks = inst_blocks(b)
+    let mut runtime: List[(u64, u64)] = ir.empty_list()
+    let mut calls: List[(u64, u64)] = ir.empty_list()
     for i in 0u64 .. list.len(f.sites) {
         let k = f.sites[i]
         let ir.Call(call: id) = b.insts[k] else {
             continue
         }
         let direct = is_direct(b.calls[int.widen(id.id)].callee)
+        let t = blocks[k]
+        let at = point(t, k - int.widen(b.blocks[t].insts.start))
         for j in int.widen(f.at[i].start) .. ir.end(f.at[i]) {
             let x = f.saved[j]
-            every[x] += 2 * owner[k]
+            if f.homes[x] == frame.NO_HOME {
+                continue
+            }
+            ir.push(mut calls, (x, at))
             if !direct {
-                runtime[x] += 2 * owner[k]
+                ir.push(mut runtime, (x, at))
             }
         }
     }
+    worth.runtime = word_costs(b, w, runtime)
+    worth.across = word_costs(b, w, calls)
     for x in 0u64 .. names {
-        let total = gain[x]
-        runtime[x] = if f.homes[x] == frame.NO_HOME {
+        let kept = if f.homes[x] == frame.NO_HOME {
             0
         } else {
-            int.saturating_sub(total, runtime[x])
+            gain[x]
         }
-        every[x] = if f.homes[x] == frame.NO_HOME {
-            0
-        } else {
-            int.saturating_sub(total, every[x])
-        }
+        worth.runtime[x] = int.saturating_sub(kept, worth.runtime[x])
+        worth.across[x] = int.saturating_sub(kept, worth.across[x])
     }
-    worth.runtime = take runtime
-    worth.across = take every
     worth
 }
 
@@ -149,17 +169,8 @@ fn saved_at(saves: List[Save], from: u64, k: u64, x: u64) -> Option[u64] {
     }
 }
 
-// Wrap the call that `ops` selected from `from` on in its saves. A name has one definition,
-// so a word this block already wrote still holds it: `wrote` keeps the block of each
-// name's last save.
-fn keep_across_call(
-    h: Homes,
-    t: u64,
-    k: u64,
-    from: u64,
-    mut wrote: List[u64],
-    mut ops: List[machine.Op],
-) {
+// Read back the names that the call `ops` selected from `from` on took from their registers.
+fn keep_across_call(h: Homes, k: u64, from: u64, mut ops: List[machine.Op]) {
     let saves = view h.saves
     if list.is_empty(saves) {
         return
@@ -186,16 +197,6 @@ fn keep_across_call(
         ir.push(mut tail, ops[j])
     }
     ir.truncate(mut ops, from + 1)
-    if list.is_empty(wrote) {
-        ir.fill(mut wrote, list.len(h.locs), 0)
-    }
-    for i in first .. at {
-        let s = saves[i]
-        if wrote[s.name] != t + 1 {
-            wrote[s.name] = t + 1
-            ir.push(mut ops, machine.Move(dst: machine.Slot(s.slot), src: h.locs[s.name]))
-        }
-    }
     for o in tail {
         ir.push(mut ops, o)
         match o {
