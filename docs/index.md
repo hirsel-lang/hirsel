@@ -7,7 +7,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 ## Getting started
 
 - App or library: `hirsel new app` or `hirsel new app --lib`. In `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`
-- Place: `hirsel new notes --place`. In `notes/`, run `hirsel test --all` and `hirsel dev`, then open the sign-in link. `guide/places`
+- Place: `hirsel new notes --place`. In `notes/`, run the `hirsel test` command that `hirsel new` prints and `hirsel dev`, then open the sign-in link. `guide/places`
 - Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
 - Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`. Readiness: `guide/status`
 - Working with a coding agent: `guide/with-agents`
@@ -22,7 +22,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 
 ## Capabilities, grants and permissions (abilities)
 
-- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants require rules. To listen on one loopback port, use `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. Declare grants in `hirsel.hdata` for tests. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
+- Effects arrive as parameters. Use `--grant Stdout` for output or `--dir PATH` for a directory. Network grants require rules. To listen on one loopback port, use `hirsel run --grant 'Net=Listen 127.0.0.1/32 8080-8080'`. For tests, declare grants in `hirsel.hdata` and approve each kind: `hirsel test --all --grant Stdout`. `guide/first-day#grant-a-capability-to-a-test`, `spec/capabilities#cap-4-entry-grants`, `spec/net`
 - Dependency authority: `hirsel audit`. `guide/packages#auditing-package-authority`
 
 ## HTTP, web servers, JSON, files and tasks

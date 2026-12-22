@@ -32,7 +32,7 @@ You should see `Hello, Hirsel!`. Edit `main.hirsel` and run the same checks to t
 
 If a test takes `out: Stdout`, change `grants: []` to `grants: [Stdout]` inside the existing `tests: Some(Tests(...))` in `hirsel.hdata`. A named test can override those grants through [`tests.runs`](spec/hdata.md#tests).
 
-`hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. Run `hirsel test --all` to verify that the test can start and run.
+`hirsel check` reports CAP-4 when a declared test suite or per-test override lacks a required grant. A manifest only declares what a test needs. Approve it when you run the tests, once per kind: `hirsel test --all --grant Stdout`. Without the flag the run refuses with `missing --grant Stdout`.
 
 ## Read a file
 
@@ -73,8 +73,10 @@ tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(
 ```sh
 printf 'hello\n' > note.txt
 hirsel run --dir . --grant Stdout -- note.txt
-hirsel test --all
+hirsel test --all --grant Stdout --grant Fs
 ```
+
+`--grant Fs` approves a test's `Dir`, `ReadOnlyDir` or other local directory.
 
 ## Add a library
 
@@ -83,7 +85,7 @@ From `hello`, add the decimal library and review the resulting authority.
 ```sh
 hirsel add hirsel.ai/decimal@1.0.2
 hirsel audit
-hirsel test --all
+hirsel test --all --grant Stdout --grant Fs
 ```
 
 Hirsel resolves this package through the preview registry. Naming an exact version lets you select a release before the registry's automatic-selection wait ends. Commit both `hirsel.hdata` and `hirsel.lock` with the change.

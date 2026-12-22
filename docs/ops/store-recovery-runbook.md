@@ -29,7 +29,7 @@ For a sealed backup, set `SOURCE` to its directory and pass `--custody "$CUSTODY
 
 Set `SOURCE=@/absolute/path/archive.json`. Supply the reader's `HIRSEL_RESTORE_PLACE_ACCESS_KEY_ID` and `HIRSEL_RESTORE_PLACE_SECRET_ACCESS_KEY` in the environment, plus `HIRSEL_RESTORE_PLACE_SESSION_TOKEN` and its RFC 3339 `HIRSEL_RESTORE_PLACE_SESSION_EXPIRATION` for temporary credentials. The CLI hands the key pair to the bucket helper on its secret-rights pipe, never in its environment. The drill requires read-only credentials.
 
-Keep the live source offline from selection through verification. Set `XDG_STATE_HOME` and `TMPDIR` to directories outside both stores. Keep the release executable and its identity with the external evidence.
+Run the drill from a directory that holds the backup, the custody directory and the new child, and give their paths relative to it: `hirsel store` refuses an absolute local path here. Keep the live source offline from selection through verification. Set `XDG_STATE_HOME` and `TMPDIR` to directories outside both stores. Keep the release executable and its identity with the external evidence.
 
 ```sh
 hirsel store restore --from "$SOURCE" --custody "$CUSTODY" --target "version:main,$VERSION" --to "$CHILD" --plan --json > "$EVIDENCE/plan.json"

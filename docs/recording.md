@@ -27,6 +27,8 @@ the manifest. An explicit value fails package checking.
 | `run --record PATH` | 75 | `run --record requires a recording runtime entry unavailable in Direct` |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
 | `test --all --replay` | 2 | `--replay requires a Direct target shell with recording and sealed replay` |
+| `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
+| `test --all --tape FILE` | 2 | `--tape requires --replay` |
 | `test --all --debug` | 2 | `test failure tapes require a recording-capable Direct target shell` |
 | `tape capture GROUP --for DURATION` | 75 | `Direct has no recording runtime entry for capture` |
 | `tape replay FILE` | 75 | `Direct has no recording runtime entry for replay` |

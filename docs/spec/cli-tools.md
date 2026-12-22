@@ -199,6 +199,8 @@ on the rollback command.
 Direct cannot capture or replay a tape. `verify`, `inspect`, `prune` and `export` read an
 existing tape offline and run no program. Every tape is
 [credential-bearing](../recording.md#credentials), pruned and exported copies included.
+`TAPE` and `FILE` are paths below the working directory. An absolute path, or one that leaves
+the directory with `..`, is refused with exit 2 before any file is written.
 
 | Command | Result |
 |---|---|
@@ -323,6 +325,11 @@ again: a `TARGET` that already holds a committed backup answers with that backup
 The native command line does not serve `dev[:DIR]` or `@PROFILE.json` sources, nor
 `store restore` from a profile or with `--context`. Each is refused with exit 70 before any
 I/O.
+
+Local paths (`DIR`, `DEST`, `EXE`, `--state`, `--custody` and other file operands) lie below the
+working directory. An absolute path, or one that leaves the directory with `..`, is refused with
+`the path must stay inside the working directory`. Only the read-only `SOURCE` of `inspect`,
+`stats` and `rows` may be absolute.
 
 SOURCE is a store directory, a Bucket Place (`@place.json`, serving or retired, read through the §15.3 Replay mount with the Place's read-only credential and never written), `group:NAME[@INCARNATION]` for the store of a group a host serves, or `dev[:DIR]` for the live Place served by a local `hirsel dev` session (defaulting to `.`). A hosted `group:` source takes `--state DIR` on the host or `--context NAME`, the selectors `status` and `logs` take, and reads through the host's operator socket ([RUNNER-SPEC §14.13](../../core/programs/runner/RUNNER-SPEC.md#1413-the-host-desk-service)): only the host's operator can, every command reads one pinned snapshot of the serving Place's head, and a pin unused for `place.desk.lease_ms`, or older than `place.desk.pin_ms`, is refused with `SnapshotExpired`. Each read is a `DeskRead` event in `hirsel logs`, with counts and no row. A cold group is refused with its store directory, which is then the SOURCE. A `dev[:DIR]` source reads through the `hirsel dev` UID-checked control socket over the same six read-only frames and credential/reserved-table redaction, and supports `--at version:BRANCH,V` and `--at at:BRANCH,MS` against the session's bounded in-memory history of captured Store states ([`host.dev.desk.timeline_bytes`](../launch-settings.md#host-dev-desk-timeline-bytes)), which outlives Place restarts until a restore or reset. Only branch 0 is captured. A version the history never captured between two neighbours is refused with `Gap` when a capture was lost there and `VersionAbsent` otherwise, and a held historical read keeps its state from eviction for at most 60 seconds unused and 10 minutes in all, during which captures that do not fit are recorded as gaps. `store diff dev[:DIR]` compares two boundaries of that history (`version:V` is short for `version:0,V`), and `--last`, which only a `dev` source takes, compares the commit before the head with the head. Both boundaries are pinned before any row is read, and a boundary older than the timeline holds is refused with `BelowFloor` naming the oldest version it still holds, so no partial diff is printed. No form writes a row.
 

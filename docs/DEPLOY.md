@@ -11,7 +11,7 @@ This guide follows `main` (upcoming `v0.6.0-pre`), where `app.hirsel` declares t
 From the `notes` directory, check the project and generate bindings for this release.
 
 ```sh
-hirsel test --all
+hirsel test --all --grant Clock --grant Random --grant Telemetry --grant Tasks --grant Net
 hirsel sdk ts . -o web/dist/sdk/main
 ```
 
