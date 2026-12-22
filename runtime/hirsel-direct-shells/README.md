@@ -577,6 +577,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 250 | 6 | places.withdraw | grant, timeout_ms | call status | 0 |
 | 251 | 0 | packet.seal_into | seq, src*, from, dst*, aad_at, extra* | bytes appended or requested bytes | available bytes on Capacity |
 | 252 | 1 to 4 | compiler_open | 0 | call Socket | producer Socket in mode 3, otherwise 0 |
+| 253 | 0 to 2 | host.command (path, search, shell) | the [host command](#host-commands) block | Proc | 0 |
 
 See [Place references](#place-references), [Places management](#places-management) and [Compiler calls](#compiler-calls).
 
@@ -1603,6 +1604,60 @@ worker. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86
 The next argument selects an existing build-host helper image. Pass an
 empty string to build the helper locally. On ARM64 the following argument
 selects the emulator, as in the [dispatch command](#linux-arm64).
+
+### Host commands
+
+The global function `hirsel_core_host_command_io` marks support for
+`hirsel_core_host_io(ctx, 253, 28, operand, mode, site)`. Mode 0 runs a path,
+1 searches the child's `PATH` and 2 runs `/bin/sh -c`. No mode retries as
+another. [EXEC-10](../../docs/spec/exec.md#exec-10-a-host-command-runs-a-program-the-user-chose) gives the semantics.
+
+The kind 27 parameter (mask bit 27, handle 28) grants the op. The compiler sets
+the bit and the `{27, 0}` row in `OsConfig`, which keeps its 320 bytes. The words at 176, 184 and
+192 must be zero and bit 13 clear, because one run holds fixed profiles or host
+commands. Startup binds the working directory and the environment, and refuses with one
+line on standard error and status 103.
+
+Startup refuses any launcher state that it can see. `hirsel run`, `test` and
+`deploy` must still refuse `Exec=host` themselves, since a launch that passes
+no such state looks like a standalone start.
+
+The operand is an 8-byte-aligned block of thirteen u64 words. A text or list is
+the address of a borrowed `{pointer, length, capacity}` header, and a list's elements are such headers.
+
+| Byte offset | Contents |
+|---|---|
+| 0 | program* text: the path, the name or the shell text |
+| 8 | args* list of texts, without `argv[0]` |
+| 16 | 1 inherits the startup environment, 0 starts empty |
+| 24 | set* list of 48-byte name and value pairs |
+| 32 | remove* list of names |
+| 40 | cwd* text, empty for the startup directory, otherwise taken from it |
+| 48, 56, 64 | stdin, stdout, stderr: 0 caller, 1 pipe, 2 discard |
+| 72 | 1 gives the command the terminal, otherwise 0 |
+| 80, 88, 96 | on success, the stdin, stdout and stderr pipe handles, or 0 |
+
+Success returns the Proc in `value`. A failure leaves the last three words
+unchanged. Every handle is owned: use `hirsel_core_exec_wait` and
+`hirsel_core_exec_signal`, drop the Proc with `hirsel_core_media_drop`, and use the pipe
+exports of [Exec](#served-exec-and-places-prefixes). The wait value is the
+exit status, or 256 plus the signal number.
+
+| `error` | Cause |
+|---|---|
+| 1 | no grant, another handle, a zero operand or an unknown mode |
+| 3 | the task is cancelled |
+| 5 | no memory within the task's budget |
+| `4 \| (7 << 32)` | over 65536 arguments or `PATH` entries, 4096 changes, or 8 MiB of text or candidates |
+| `4 \| (22 << 32)` | a malformed operand |
+| `4 \| (errno << 32)` | any other failure, including the child's own `execve` |
+
+A recording run returns the unsupported outcome before it reads the operand.
+Terminal entry and exit are part of the launch and the wait, and have no op.
+
+The [host-command probe](tests/command.c) covers the modes, environment,
+streams, terminal and refusals. Run it with `"$d/launch" "$d/driver" "$out" direct-command x86_64`.
+On macOS, compile it with the capabilities, kernel, core and platform objects.
 
 ### Places prefixes
 

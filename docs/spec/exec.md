@@ -1,12 +1,15 @@
 # Process creation
 
-A program starts a native process only through an `Exec` capability. An `Exec` grant names
+A program starts a native process only through an `Exec` or `HostExec` capability. An `Exec` grant names
 **launch profiles** that the operator approved when starting the run. Each profile names an
 executable image by its path and lists the argument forms, environment and working
 directories a child may receive. The program supplies literal argument bytes and owns the
 child through a `Proc` handle, with pipes or a controlling terminal.
 
-The rules are EXEC-1 to EXEC-9. The core declarations and source example are checked.
+A standalone executable may instead carry a `HostExec` grant, which runs commands that its
+user chooses (EXEC-10). The two grants are separate and neither stands in for the other.
+
+The rules are EXEC-1 to EXEC-11. EXEC-1 to EXEC-9 govern `Exec` alone. The core declarations and source example are checked.
 The laws describe the required runtime behavior.
 
 ## Trust
@@ -911,3 +914,144 @@ and stderr is discarded. Drain stdout before waiting. The compiler forwards
 the child's exit status or 128 plus its terminating signal number. A successful
 send alone does not establish that the child succeeded. The existing spawn,
 pipe, wait and release rules apply, including EXEC-8 for recording and replay.
+
+## Host commands
+
+### EXEC-10: A host command runs a program the user chose
+
+`HostExec` is a capability type of its own. The grant is `Exec=host`, given when a standalone
+executable is built, and the application root must declare it. A dependency can take a
+`HostExec` parameter but cannot add the grant. An `Exec` declaration, an `Exec` grant or a
+missing profile never authorizes a host command, and `HostExec` never opens a profile.
+
+**Authority.** A host command has the whole authority of the OS user. It can use files, the
+network and services that the program's other grants exclude. EXEC-1's promises about
+descriptors, run memory and new privileges hold. Its promises about the image, the inputs
+and the launch group do not.
+
+**Where it runs.** Only a standalone executable on Linux or macOS runs with `Exec=host`.
+`hirsel run`, `hirsel test` and `hirsel deploy` refuse the grant and never read a standalone
+grant in place of an operator's approval. An embedded launch and the iOS targets refuse it.
+A recorded run refuses each launch, and so does every simulated provider. One executable
+holds `Exec=host` or fixed profiles, not both.
+
+**Startup.** The run binds two things before `main`: its working directory, held open, and a
+copy of its environment. Nothing from the build host takes part. A start that succeeds
+prints nothing. A start that cannot bind runs no part of the program, exits 103 and prints
+one line on standard error, `not started: Exec=host ` followed by one of:
+
+| Text | Cause |
+| --- | --- |
+| `requires an unprivileged run` | a user ID is 0, or the run holds a capability |
+| `requires clone3 with CLONE_PIDFD and close_range (Linux 5.9 or later)` | the kernel lacks either call |
+| `requires open standard input, output and error` | descriptor 0, 1 or 2 is closed |
+| `runs only as a standalone executable, outside a launcher` | the environment or arguments carry launcher state |
+| `cannot open the working directory` | the directory is gone or cannot be searched |
+| `cannot read the environment` | there is no memory for the copy |
+| `has a malformed binding` | the executable's grants disagree |
+
+**The launch mode is part of the call.** There are three:
+
+- *Path* runs the file at the given path, taken from the child's working directory. The
+  kernel runs an executable script through its `#!` line.
+- *Search* takes a name without `/` and tries each directory of the child's `PATH` in order.
+  An empty entry is the child's working directory. The search passes over a missing file and
+  a file it may not execute. It returns `EACCES` when it found only the latter, and `ENOENT`
+  when it found neither or the child has no `PATH`.
+- *Shell* runs `/bin/sh -c TEXT ARG…`. The first argument is the shell's `$0`.
+
+Path and search pass every argument literally. A file the kernel cannot run returns
+`ENOEXEC`. No mode falls back to another, and only the shell mode starts a shell.
+
+**Environment.** The call chooses the startup environment or an empty one, then names the
+variables to set and to remove. Later changes inside the run do not reach a child. This is
+separate from an `Env` grant, which governs what the program itself may read. The runtime
+adds no variable. A repeated name, a name both set and removed, an empty name, a name with
+`=` or any text with a NUL byte is refused.
+
+**Working directory.** The child starts in the directory bound at startup, or in a path taken
+from it. A change of directory inside the run has no effect.
+
+**Streams.** Standard input, output and error are each the caller's own stream, a pipe to the
+program, or discarded. The child holds no other descriptor of the run.
+
+**Process state.** The child keeps the user's `umask`. It starts with default signal actions
+and an empty signal mask. On Linux it starts with no new privileges, so a set-user-ID program
+such as `sudo` gains nothing.
+
+**Custody.** The child leads its own process group in the caller's session. `Proc` waits,
+signals and releases as in EXEC-5: a signal goes to the group, and a release kills the group
+and reaps the leader. A descendant that moves itself to another group escapes. On Linux a
+command launched from the main thread also dies with the run.
+
+**Foreground.** A launch may ask for the caller's terminal. The run must have a controlling
+terminal (`ENOTTY` otherwise) and be its foreground group, with no other foreground command
+running (`EBUSY` otherwise).
+
+- The terminal's keys, such as Ctrl-C, signal the command and not the run. The wait reports
+  the signal.
+- When the command stops, the run takes the terminal back, restores its own terminal modes
+  and stops its own process group, so the user's shell sees one stopped job. When the shell
+  continues the job in the foreground, the command gets the terminal and its modes back.
+- When the command ends, fails to start or is released, the run takes the terminal back and
+  restores the modes it had at launch.
+
+These steps happen while the program waits on the command. Without the foreground choice, a
+command that stops to use the terminal makes the wait return `ENOTTY`. Host commands offer no
+fresh session with its own pseudo-terminal; that belongs to `Exec` (EXEC-3).
+
+Laws:
+
+- no launch outside the shell mode starts a shell, whatever the file's contents;
+- a child's environment is exactly the chosen base with the call's changes;
+- a run without the `Exec=host` grant, or with only fixed profiles, starts no host command;
+- a run with `Exec=host` starts no profile;
+- the terminal's foreground group and modes after a foreground command equal those before it.
+
+## Standalone policy
+
+### EXEC-11: A standalone executable carries its policy record
+
+A standalone executable holds one policy record, which states the rules it was built with.
+The compiler writes the record and the startup configuration from the same checked grants.
+The runtime does not read the record. A reader describes a binary with it, without running
+the binary or resolving any resource. The record makes no claim that a binary is genuine.
+
+**Placement.** A Linux executable has one non-allocated `SHT_NOTE` section named
+`.note.hirsel.policy` with 4-byte alignment. It holds one note of owner `Hirsel` (name size 7
+with its NUL, padded to 8) and type 1. The
+descriptor is the record and its size is the record's size. Zeros after it pad the section to 4 bytes.
+A macOS executable has one `__TEXT,__hirsel_policy` section that holds the record alone.
+
+**Layout, version 1.** Every integer is an unsigned 32-bit little-endian word. A *string* is
+an integer byte length and that many bytes of UTF-8 with no NUL. Fields follow each other
+without padding.
+
+| Field | Contents |
+| --- | --- |
+| magic | the 8 bytes `HRSLPOL` and NUL |
+| version | 1 |
+| size | the bytes of the whole record, digest included |
+| target | string, the target triple, such as `linux-x86_64` |
+| entry | string, the checked identity of the entry function |
+| process mode | 0 no child processes, 1 fixed profiles, 2 host commands |
+| grant count | the number of grants |
+| grants | for each grant: origin, name, scope |
+| digest | the 32-byte SHA-256 of every preceding byte |
+
+A grant's *origin* is 1 for a build option and 2 for a declaration of the application root.
+Its *name* and *scope* are strings, the canonical grant text on each side of `=`. The scope is
+empty for a grant without one. Environment rules, directory roots, network rules and resolver
+rules are the scopes of the `Env`, `Dir`, `Net` and `Resolve` grants. Grants ascend by the
+bytes of the name and then of the scope, and none repeats.
+
+**Rules only.** The record and the startup configuration hold no value of a builder's
+environment, no builder working directory or resolved path, no secret and no handle. A grant
+that would need one is refused at build.
+
+**Reading.** A reader refuses a record with another magic or version, a size that disagrees
+with its container, bytes left over before the digest, a wrong digest, an unknown origin or
+mode, misordered or repeated grants, or more than one record. It also refuses a mode that
+disagrees with the grants: mode 2 needs the `Exec` grant with scope `host` and no other
+`Exec` grant, mode 1 needs `Exec` grants without that scope, and mode 0 needs none. A child's
+effective authority follows from the mode: none, the named profiles, or the whole OS user.

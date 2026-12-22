@@ -61,10 +61,11 @@ struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64 }
 
 // The registry owns the descriptor (encoded as fd + 1) or served slot.
 // The high bits distinguish these handles from sockets, even across runs.
+// `host` is the address of a host command's HostChild, and zero for every other record.
 // A native Proc retains a partially received exit frame across withdrawals.
 struct ExecResource {
     next: u64, key: u64, kind: u64, port: u64, target: u64, cached: u64,
-    id: u64, have: u64, wait_error: u64, loader: u64, token: u64, frame: Inline[u64,4]
+    id: u64, have: u64, wait_error: u64, loader: u64, token: u64, frame: Inline[u64,4], host: u64
 }
 extern fn hirsel_core_provide_exec(ctx: u64, n: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_call_secret(ctx: u64, id: u64, i: u64, site: u64) -> Outcome noalloc

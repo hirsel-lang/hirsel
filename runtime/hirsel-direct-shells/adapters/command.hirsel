@@ -1,0 +1,941 @@
+// "not started: Exec=host "
+const command_prefix: Inline[u64, 3] = [
+    0x7261747320746f6e, 0x657845203a646574, 0x2074736f683d63,
+]
+
+// One refusal per line, numbered from 1:
+// 1 requires an unprivileged run
+// 2 requires clone3 with CLONE_PIDFD and close_range (Linux 5.9 or later)
+// 3 requires open standard input, output and error
+// 4 runs only as a standalone executable, outside a launcher
+// 5 cannot open the working directory
+// 6 cannot read the environment
+// 7 has a malformed binding
+const command_refusals: Inline[u64, 37] = [
+    0x7365726975716572, 0x72706e75206e6120, 0x646567656c697669, 0x7165720a6e757220,
+    0x6c63207365726975, 0x7469772033656e6f, 0x5f454e4f4c432068, 0x6e61204446444950,
+    0x5f65736f6c632064, 0x4c282065676e6172, 0x392e352078756e69, 0x6574616c20726f20,
+    0x69757165720a2972, 0x6e65706f20736572, 0x7261646e61747320, 0x2c7475706e692064,
+    0x2074757074756f20, 0x6f72726520646e61, 0x6f20736e75720a72, 0x6120736120796c6e,
+    0x6c61646e61747320, 0x6365786520656e6f, 0x202c656c62617475, 0x206564697374756f,
+    0x68636e75616c2061, 0x6f6e6e61630a7265, 0x74206e65706f2074, 0x696b726f77206568,
+    0x636572696420676e, 0x6e61630a79726f74, 0x6461657220746f6e, 0x766e652065687420,
+    0x746e656d6e6f7269, 0x6d2061207361680a, 0x64656d726f666c61, 0x676e69646e696220,
+    0xa,
+]
+
+// The launcher's private names after `HIRSEL_`, one per line:
+// RESOLVER_INSTANCE, COMPILER, PLACES, STORE, ASSETS, SECRET_RIGHTS,
+// CONTROL_FD, HOST_PID, INGRESS, JOURNAL, FLEET_UDP, FLEET_STREAM
+const command_launcher_names: Inline[u64, 16] = [
+    0x5245564c4f534552, 0x434e4154534e495f, 0x4c49504d4f430a45, 0x4543414c500a5245,
+    0xa45524f54530a53, 0x530a535445535341, 0x49525f5445524345, 0x4e4f430a53544847,
+    0xa44465f4c4f5254, 0x4449505f54534f48, 0x53534552474e490a, 0x4c414e52554f4a0a,
+    0x555f5445454c460a, 0x5445454c460a5044, 0xa4d41455254535f, 0x0,
+]
+
+// "/bin/sh", whose tail is also the shell's argv[0]
+const command_shell: u64 = 0x68732f6e69622f
+
+// "-c"
+const command_flag: u64 = 0x632d
+
+// "/dev/tty"
+const command_tty: Inline[u64, 2] = [
+    0x7974742f7665642f, 0x0,
+]
+
+// "/dev/null"
+const command_null: Inline[u64, 2] = [
+    0x6c756e2f7665642f, 0x6c,
+]
+
+// The startup state of one `Exec=host` run. Its environment copy holds a zero-ended
+// pointer list. `terminal` is 1 while one foreground command holds the terminal.
+struct HostBinding { cwd: u64, env: u64, count: u64, terminal: u64 }
+
+// Shared with platform/host/command.hirsel and darwin/host/command.hirsel. A stdio source
+// equal to its own number is the caller's stream. `terminal` is a descriptor plus one.
+struct HostPlan {
+    cwd: u64, programs: u64, argv: u64, env: u64, stdio: Inline[u64,3], terminal: u64,
+    pid: u64, watch: u64
+}
+
+// Follows the ExecResource in one allocation. `paused` means that the command is stopped
+// and this run's group holds the terminal again.
+struct HostChild {
+    binding: u64, pid: u64, terminal: u64, paused: u64,
+    ours: Inline[u64,10], theirs: Inline[u64,10]
+}
+
+extern fn hirsel_core_host_command_probe() -> u64 noalloc
+extern fn hirsel_core_host_command_environ() -> u64 noalloc
+extern fn hirsel_core_host_command_dir(base: u64, path: u64) -> u64 noalloc
+extern fn hirsel_core_host_command_pipe(out: u64) -> u64 noalloc
+extern fn hirsel_core_host_command_start(plan: u64) -> u64 noalloc
+extern fn hirsel_core_host_command_event(pid: u64, watch: u64, action: u64, out: u64) -> u64 noalloc
+extern fn hirsel_core_host_command_terminal(fd: u64, op: u64, buf: u64) -> u64 noalloc
+extern fn hirsel_core_host_command_group() -> u64 noalloc
+
+@private_kernel
+fn command_refuse(which: u64) -> bool noalloc {
+    let mut at = rt.global(command_refusals)
+    let mut line = 1
+    let mut n = 0
+    while line <= which {
+        at = at + n
+        n = 1
+        while rt.load8(at + n - 1) != 10 {
+            n = n + 1
+        }
+        line = line + 1
+    }
+    let reported = launch_write(2, rt.global(command_prefix), 23) && launch_write(2, at, n)
+    false
+}
+
+@private_kernel
+fn command_launched() -> bool noalloc {
+    let name = rt.stack_alloc(40, 8)
+    rt.store64(name, 0x5f4c4553524948)
+    let mut at = rt.global(command_launcher_names)
+    let mut found = false
+    while !found && rt.load8(at) != 0 {
+        let mut n = 0
+        while rt.load8(at + n) != 10 {
+            rt.store8(name + 7 + n, rt.load8(at + n))
+            n = n + 1
+        }
+        rt.store8(name + 7 + n, 0)
+        found = c.getenv(name) != 0
+        at = at + n + 1
+    }
+    found
+}
+
+// Runs before the launch opens anything, so a refusal has no effect.
+@private_kernel
+fn command_admit(input: u64) -> bool noalloc {
+    if (rt.load64(input + 40) & (1 << 27)) == 0 {
+        true
+    } else if (rt.load64(input + 40) & (1 << 13)) != 0
+        || rt.load64(input + 176) != 0
+        || rt.load64(input + 184) != 0
+        || rt.load64(input + 192) != 0 {
+        command_refuse(7)
+    } else if command_launched() || rt.load64(input + 224) != 0 {
+        command_refuse(4)
+    } else {
+        let rc = c.hirsel_core_host_command_probe()
+        rc == 0 || command_refuse(rc)
+    }
+}
+
+@private_kernel
+fn command_environment(binding: u64) -> bool noalloc {
+    let b = rt.borrow_mut(HostBinding, binding)
+    let env = c.hirsel_core_host_command_environ()
+    let mut size = 8
+    let mut n = 0
+    while env != 0 && rt.load64(env + 8 * n) != 0 {
+        size = size + 9 + command_length(rt.load64(env + 8 * n))
+        n = n + 1
+    }
+    let held = c.calloc(1, size)
+    if held != 0 {
+        let mut i = 0
+        let mut at = held + 8 * (n + 1)
+        while i < n {
+            let entry = rt.load64(env + 8 * i)
+            let len = command_length(entry)
+            rt.store64(held + 8 * i, at)
+            rt.copy(at, entry, len)
+            at = at + len + 1
+            i = i + 1
+        }
+    }
+    b.env = held
+    b.count = n
+    held != 0
+}
+
+// `launched` covers launcher state found after admission and any consumed `--hirsel-` option.
+@private_kernel
+fn command_bind(cfg: u64, binding: u64, seen: u64, mask: u64, launched: bool) -> bool noalloc {
+    let bit = 1 << 27
+    if (seen & bit) != (mask & bit) {
+        command_refuse(7)
+    } else if (mask & bit) == 0 {
+        true
+    } else if launched {
+        command_refuse(4)
+    } else {
+        let here = [46u64]
+        let cwd = c.hirsel_core_host_command_dir(0 - 1, rt.ptr(here))
+        if rt.sys_errno(cwd) != 0 {
+            command_refuse(5)
+        } else {
+            rt.store64(binding, cwd + 1)
+            rt.store64(cfg + 432, binding)
+            command_environment(binding) || command_refuse(6)
+        }
+    }
+}
+
+@private_kernel
+fn command_unbind(binding: u64) noalloc {
+    let b = rt.borrow_mut(HostBinding, binding)
+    if b.cwd != 0 {
+        let closed = c.hirsel_core_host_close(b.cwd - 1)
+    }
+    c_void.free(b.env)
+}
+
+@private_kernel
+fn command_length(p: u64) -> u64 noalloc {
+    let mut n = 0
+    while rt.load8(p + n) != 0 {
+        n = n + 1
+    }
+    n
+}
+
+@private_kernel
+fn command_find(p: u64, n: u64, byte: u64) -> u64 noalloc {
+    let mut i = 0
+    while i < n && rt.load8(p + i) != byte {
+        i = i + 1
+    }
+    i
+}
+
+@private_kernel
+fn command_named(rows: u64, count: u64, stride: u64, p: u64, n: u64) -> u64 noalloc {
+    let mut i = 0
+    while i < count
+        && (rt.load64(rows + stride * i + 8) != n || !same(rt.load64(rows + stride * i), p, n)) {
+        i = i + 1
+    }
+    i
+}
+
+// Zero, or the errno of the first text that cannot reach a child.
+@private_kernel
+fn command_texts(rows: u64, count: u64, size: u64) -> u64 noalloc {
+    let mut i = 0
+    let mut code = 0
+    while code == 0 && i < count {
+        let n = rt.load64(rows + 24 * i + 8)
+        if n > 0x800000 || rt.load64(size) > 0x800000 {
+            code = 7
+        } else if !no_nul(rt.load64(rows + 24 * i), n) {
+            code = 22
+        } else {
+            rt.store64(size, rt.load64(size) + n + 1)
+        }
+        i = i + 1
+    }
+    code
+}
+
+@private_kernel
+fn command_names(rows: u64, count: u64, stride: u64) -> bool noalloc {
+    let mut i = 0
+    let mut ok = true
+    while ok && i < count {
+        let p = rt.load64(rows + stride * i)
+        let n = rt.load64(rows + stride * i + 8)
+        ok = n != 0 && command_find(p, n, 61) == n && command_named(rows, i, stride, p, n) == i
+        i = i + 1
+    }
+    ok
+}
+
+// Checks every operand word and sums the copied texts into `size`.
+@private_kernel
+fn command_check(operand: u64, mode: u8, size: u64) -> u64 noalloc {
+    let program = rt.load64(operand)
+    let args = rt.load64(operand + 8)
+    let set = rt.load64(operand + 24)
+    let remove = rt.load64(operand + 32)
+    let cwd = rt.load64(operand + 40)
+    let mut code = 0
+    if program == 0
+        || args == 0
+        || set == 0
+        || remove == 0
+        || cwd == 0
+        || rt.load64(operand + 16) > 1
+        || rt.load64(operand + 48) > 2
+        || rt.load64(operand + 56) > 2
+        || rt.load64(operand + 64) > 2
+        || rt.load64(operand + 72) > 1 {
+        code = 22
+    } else if rt.load64(args + 8) > 65536
+        || rt.load64(set + 8) > 4096
+        || rt.load64(remove + 8) > 4096 {
+        code = 7
+    } else {
+        code = command_texts(program, 1, size)
+        if code == 0 {
+            code = command_texts(cwd, 1, size)
+        }
+        if code == 0 {
+            code = command_texts(rt.load64(args), rt.load64(args + 8), size)
+        }
+        if code == 0 {
+            code = command_texts(rt.load64(set), 2 * rt.load64(set + 8), size)
+        }
+        if code == 0 {
+            code = command_texts(rt.load64(remove), rt.load64(remove + 8), size)
+        }
+        let name = rt.load64(program)
+        let n = rt.load64(program + 8)
+        if code == 0
+            && (
+                n == 0
+                    || (mode == 1u8 && command_find(name, n, 47) != n)
+                    || !command_names(rt.load64(set), rt.load64(set + 8), 48)
+                    || !command_names(rt.load64(remove), rt.load64(remove + 8), 24)
+            ) {
+            code = 22
+        }
+        let mut i = 0
+        while code == 0 && i < rt.load64(set + 8) {
+            let key = rt.load64(set) + 48 * i
+            if command_named(
+                rt.load64(remove),
+                rt.load64(remove + 8),
+                24,
+                rt.load64(key),
+                rt.load64(key + 8),
+            )
+                != rt.load64(remove + 8) {
+                code = 22
+            }
+            i = i + 1
+        }
+    }
+    code
+}
+
+// Whether an inherited `NAME=VALUE` reaches the child unchanged.
+@private_kernel
+fn command_keeps(operand: u64, entry: u64) -> bool noalloc {
+    let set = rt.load64(operand + 24)
+    let remove = rt.load64(operand + 32)
+    let n = command_find(entry, command_length(entry), 61)
+    command_named(rt.load64(set), rt.load64(set + 8), 48, entry, n) == rt.load64(set + 8)
+        && command_named(rt.load64(remove), rt.load64(remove + 8), 24, entry, n)
+            == rt.load64(remove + 8)
+}
+
+@private_kernel
+fn command_copy(at: u64, text: u64) -> u64 noalloc {
+    let n = rt.load64(text + 8)
+    rt.copy(at, rt.load64(text), n)
+    at + n + 1
+}
+
+// The child's own PATH as a pointer and a length. The pointer is zero without one.
+@private_kernel
+fn command_path(operand: u64, env: u64, out: u64) noalloc {
+    let name = [0x48544150u64]
+    let set = rt.load64(operand + 24)
+    let i = command_named(rt.load64(set), rt.load64(set + 8), 48, rt.ptr(name), 4)
+    rt.zero(out, 16)
+    if i < rt.load64(set + 8) {
+        rt.copy(out, rt.load64(set) + 48 * i + 24, 16)
+        if rt.load64(out + 8) == 0 {
+            rt.store64(out, rt.global(command_flag))
+        }
+    } else {
+        let mut at = env
+        while rt.load64(out) == 0 && rt.load64(at) != 0 {
+            let entry = rt.load64(at)
+            if command_find(entry, command_length(entry), 61) == 4 && same(entry, rt.ptr(name), 4) {
+                rt.store64(out, entry + 5)
+                rt.store64(out + 8, command_length(entry + 5))
+            }
+            at = at + 8
+        }
+    }
+}
+
+// Lists each PATH directory's candidate. An empty entry is the child's directory.
+@private_kernel
+fn command_candidates(path: u64, program: u64, rows: u64, text: u64) noalloc {
+    let end = rt.load64(path + 8)
+    let mut start = 0
+    let mut row = rows
+    let mut at = text
+    while start <= end {
+        let n = command_find(rt.load64(path) + start, end - start, 58)
+        rt.store64(row, at)
+        if n != 0 {
+            rt.copy(at, rt.load64(path) + start, n)
+            rt.store8(at + n, 47)
+            at = at + n + 1
+        }
+        at = command_copy(at, program)
+        row = row + 8
+        start = start + n + 1
+    }
+}
+
+// Fills `plan` from one zeroed block and returns zero or an errno. `block` receives the
+// allocation and its length, which the caller wipes and frees.
+@private_kernel
+fn command_build(operand: u64, mode: u8, binding: u64, plan: u64, block: u64) -> u64 noalloc {
+    let b = rt.borrow(HostBinding, binding)
+    let s = rt.borrow_mut(HostPlan, plan)
+    let program = rt.load64(operand)
+    let args = rt.load64(operand + 8)
+    let set = rt.load64(operand + 24)
+    let total = rt.stack_alloc(8, 8)
+    rt.store64(total, 0)
+    let mut code = command_check(operand, mode, total)
+    if code == 0 {
+        let count = rt.load64(args + 8)
+        let pairs = rt.load64(set + 8)
+        let inherited = if rt.load64(operand + 16) == 1 {
+            b.count
+        } else {
+            0
+        }
+        let vectors = 8 * (count + 4 + inherited + pairs + 1)
+        let size = vectors + rt.load64(total)
+        let p = c.calloc(1, size)
+        if p == 0 {
+            code = 12
+        } else {
+            rt.store64(block, p)
+            rt.store64(block + 8, size)
+            let mut at = p + vectors
+            let mut row = p
+            let name = at
+            at = command_copy(at, program)
+            if mode == 2u8 {
+                rt.store64(row, rt.global(command_shell) + 5)
+                rt.store64(row + 8, rt.global(command_flag))
+                row = row + 16
+            }
+            rt.store64(row, name)
+            let mut i = 0
+            while i < count {
+                row = row + 8
+                rt.store64(row, at)
+                at = command_copy(at, rt.load64(args) + 24 * i)
+                i = i + 1
+            }
+            let env = row + 16
+            row = env
+            i = 0
+            while i < inherited {
+                let entry = rt.load64(b.env + 8 * i)
+                if command_keeps(operand, entry) {
+                    rt.store64(row, entry)
+                    row = row + 8
+                }
+                i = i + 1
+            }
+            i = 0
+            while i < pairs {
+                let pair = rt.load64(set) + 48 * i
+                rt.store64(row, at)
+                at = command_copy(at, pair)
+                rt.store8(at - 1, 61)
+                at = command_copy(at, pair + 24)
+                row = row + 8
+                i = i + 1
+            }
+            let dir = rt.load64(operand + 40)
+            s.cwd = b.cwd - 1
+            if rt.load64(dir + 8) != 0 {
+                let copied = command_copy(at, dir)
+                let fd = c.hirsel_core_host_command_dir(b.cwd - 1, at)
+                code = rt.sys_errno(fd)
+                s.cwd = fd
+            }
+            s.argv = p
+            s.env = env
+            if code == 0 {
+                code = command_programs(operand, mode, name, plan, block)
+            }
+        }
+    }
+    code
+}
+
+@private_kernel
+fn command_programs(operand: u64, mode: u8, name: u64, plan: u64, block: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(HostPlan, plan)
+    let path = rt.stack_alloc(16, 8)
+    let mut rows = 1
+    let mut size = 0
+    let mut code = 0
+    if mode == 1u8 {
+        command_path(operand, s.env, path)
+        let mut i = 0
+        while i < rt.load64(path + 8) {
+            if rt.load8(rt.load64(path) + i) == 58 {
+                rows = rows + 1
+            }
+            i = i + 1
+        }
+        if rt.load64(path) == 0 {
+            code = 2
+        } else if rows > 65536 {
+            code = 7
+        } else {
+            size = rt.load64(path + 8) + rows * (rt.load64(rt.load64(operand) + 8) + 2)
+            if size > 0x800000 {
+                code = 7
+            }
+        }
+    }
+    if code == 0 {
+        let p = c.calloc(1, 8 * (rows + 1) + size)
+        if p == 0 {
+            code = 12
+        } else {
+            rt.store64(block + 16, p)
+            rt.store64(block + 24, 8 * (rows + 1) + size)
+            s.programs = p
+            if mode == 0u8 {
+                rt.store64(p, name)
+            } else if mode == 1u8 {
+                command_candidates(path, rt.load64(operand), p, p + 8 * (rows + 1))
+            } else {
+                rt.store64(p, rt.global(command_shell))
+            }
+        }
+    }
+    code
+}
+
+// Opens /dev/null or /dev/tty for reading and writing.
+@private_kernel
+fn command_device(path: u64) -> u64 noalloc {
+    let fd = c.open(
+        path,
+        if apple() {
+            0x1020002i32
+        } else {
+            0x80102i32
+        },
+    )
+    if fd < 0i32 {
+        0 - rt.errno()
+    } else {
+        rt.u64(fd)
+    }
+}
+
+// `ends` receives this run's nonblocking pipe ends as descriptors plus one.
+@private_kernel
+fn command_streams(operand: u64, plan: u64, ends: u64) -> u64 noalloc {
+    let sources = plan + rt.offset_of(HostPlan, stdio)
+    let pair = rt.stack_alloc(8, 8)
+    let mut code = 0
+    let mut i = 0
+    while i < 3 {
+        rt.store64(sources + 8 * i, i)
+        i = i + 1
+    }
+    i = 0
+    while code == 0 && i < 3 {
+        let mode = rt.load64(operand + 48 + 8 * i)
+        if mode == 2 {
+            let fd = command_device(rt.global(command_null))
+            code = rt.sys_errno(fd)
+            if code == 0 {
+                rt.store64(sources + 8 * i, fd)
+            }
+        } else if mode == 1 {
+            code = rt.sys_errno(c.hirsel_core_host_command_pipe(pair))
+            if code == 0 {
+                let side = if i == 0 {
+                    0
+                } else {
+                    4
+                }
+                let own = rt.load32(pair + 4 - side)
+                rt.store64(sources + 8 * i, rt.load32(pair + side))
+                rt.store64(ends + 8 * i, own + 1)
+                let flags = resolver_fcntl(own, 3, 0)
+                code = rt.sys_errno(
+                    resolver_fcntl(
+                        own,
+                        4,
+                        flags
+                            | (
+                                if apple() {
+                                    4
+                                } else {
+                                    2048
+                                }
+                            ),
+                    ),
+                )
+            }
+        }
+        i = i + 1
+    }
+    code
+}
+
+// A group outside the foreground may only move the terminal with SIGTTOU blocked.
+@private_kernel
+fn command_hand(child: u64, group: u64, modes: u64) noalloc {
+    let h = rt.borrow(HostChild, child)
+    let buf = [0x200000u64, 0, group]
+    let p = rt.ptr(buf)
+    let blocked = c.hirsel_core_host_rt_sigprocmask(0, p, p + 8)
+    let owner = c.hirsel_core_host_command_terminal(h.terminal - 1, 1, p + 16)
+    let modes_set = c.hirsel_core_host_command_terminal(h.terminal - 1, 3, modes)
+    if blocked == 0 {
+        let restored = c.hirsel_core_host_rt_sigprocmask(2, p + 8, 0)
+    }
+}
+
+@private_kernel
+fn command_owns(child: u64) -> bool noalloc {
+    let h = rt.borrow(HostChild, child)
+    let owner = [0u64]
+    c.hirsel_core_host_command_terminal(h.terminal - 1, 0, rt.ptr(owner)) == 0
+        && rt.load32(rt.ptr(owner)) == c.hirsel_core_host_command_group()
+}
+
+@private_kernel
+fn command_terminal(child: u64) -> u64 noalloc {
+    let h = rt.borrow_mut(HostChild, child)
+    let lock = h.binding + rt.offset_of(HostBinding, terminal)
+    let mut code = 0
+    if rt.atomic_cas64(lock, 0, 1, Acquire) != 0 {
+        code = 16
+    } else {
+        let fd = command_device(rt.global(command_tty))
+        if rt.sys_errno(fd) != 0 {
+            code = 25
+            rt.atomic_store64(lock, 0, Release)
+        } else {
+            h.terminal = fd + 1
+            if !command_owns(child) {
+                code = 16
+            } else {
+                code = rt.sys_errno(
+                    c.hirsel_core_host_command_terminal(fd, 2, child + rt.offset_of(HostChild, ours)),
+                )
+            }
+            if code != 0 {
+                command_forget(child)
+            }
+        }
+    }
+    code
+}
+
+@private_kernel
+fn command_forget(child: u64) noalloc {
+    let h = rt.borrow_mut(HostChild, child)
+    let closed = c.hirsel_core_host_close(h.terminal - 1)
+    h.terminal = 0
+    rt.atomic_store64(h.binding + rt.offset_of(HostBinding, terminal), 0, Release)
+}
+
+@private_kernel
+fn command_restore(child: u64) noalloc {
+    let h = rt.borrow(HostChild, child)
+    if h.terminal != 0 {
+        if h.paused == 0 {
+            command_hand(
+                child,
+                c.hirsel_core_host_command_group(),
+                child + rt.offset_of(HostChild, ours),
+            )
+        }
+        command_forget(child)
+    }
+}
+
+// The command stopped. Take the terminal back and stop this run's own group with it, so
+// the caller's shell sees one stopped job. An orphaned group ignores the stop.
+@private_kernel
+fn command_suspend(child: u64) noalloc {
+    let h = rt.borrow_mut(HostChild, child)
+    let saved = c.hirsel_core_host_command_terminal(
+        h.terminal - 1,
+        2,
+        child + rt.offset_of(HostChild, theirs),
+    )
+    command_hand(
+        child,
+        c.hirsel_core_host_command_group(),
+        child + rt.offset_of(HostChild, ours),
+    )
+    h.paused = 1
+    let stopped = c.hirsel_core_host_kill(
+        0,
+        if apple() {
+            18
+        } else {
+            20
+        },
+    )
+    // Another thread may take the signal. Let the stop land before asking for the terminal.
+    let row = [0u64]
+    let slept = c.hirsel_core_host_poll(rt.ptr(row), 0, 50)
+}
+
+@private_kernel
+fn command_resume(child: u64) noalloc {
+    let h = rt.borrow_mut(HostChild, child)
+    command_hand(child, h.pid, child + rt.offset_of(HostChild, theirs))
+    h.paused = 0
+    let continued = c.hirsel_core_host_kill(
+        0 - h.pid,
+        if apple() {
+            19
+        } else {
+            18
+        },
+    )
+}
+
+// 0 running, 1 exited, 2 stopped for a terminal it was not given, or a negated errno.
+@private_kernel
+fn command_poll(p: u64) -> u64 noalloc {
+    let r = rt.borrow_mut(ExecResource, p)
+    let h = rt.borrow(HostChild, r.host)
+    let event = rt.stack_alloc(16, 8)
+    let rc = c.hirsel_core_host_command_event(h.pid, r.target - 1, 0, event)
+    let kind = rt.load64(event)
+    let value = rt.load64(event + 8)
+    if rc != 0 {
+        rc
+    } else if kind == 1 {
+        r.cached = value + 1
+        command_restore(r.host)
+        1
+    } else if h.terminal == 0 {
+        if kind == 2 && (value == 21 || value == 22) {
+            2
+        } else {
+            0
+        }
+    } else {
+        if h.paused != 0 {
+            if command_owns(r.host) {
+                command_resume(r.host)
+            }
+        } else if kind == 2 {
+            let taken = c.hirsel_core_host_command_event(h.pid, r.target - 1, 1, event)
+            command_suspend(r.host)
+        }
+        0
+    }
+}
+
+@private_kernel
+fn command_wait(ctx: u64, p: u64, timed: bool, at: u64) -> Outcome noalloc {
+    let cached = p + rt.offset_of(ExecResource, cached)
+    let row = rt.stack_alloc(8, 8)
+    rt.store64(row, (rt.load64(p + rt.offset_of(ExecResource, target)) - 1) | 0x100000000)
+    let mut answer = result(0, 3, 0)
+    let mut pending = true
+    while pending {
+        let ns = if timed {
+            now(monotonic())
+        } else {
+            0
+        }
+        if rt.load64(cached) != 0 {
+            pending = false
+            answer = result(rt.load64(cached) - 1, 0, 0)
+        } else if c.hirsel_core_cancel_visible(ctx) != 0u8 {
+            pending = false
+        } else {
+            let state = command_poll(p)
+            if state == 1 {
+                pending = false
+                answer = result(rt.load64(cached) - 1, 0, 0)
+            } else if state != 0 {
+                pending = false
+                answer = helper_error(
+                    if state == 2 {
+                        25
+                    } else {
+                        rt.sys_errno(state)
+                    },
+                )
+            } else if timed && ns >= at {
+                pending = false
+                answer = result(0, 2, 0)
+            } else if !c.hirsel_core_direct_yield(ctx) {
+                let ms = if !timed || at - ns >= 50000000 {
+                    50
+                } else {
+                    millis(at - ns - 1) + 1
+                }
+                let ready = c.hirsel_core_host_poll(row, 1, ms)
+            }
+        }
+    }
+    answer
+}
+
+@private_kernel
+fn command_control(
+    ctx: u64,
+    p: u64,
+    tag: u64,
+    signal: u64,
+    kind: u8,
+    clock: u64,
+    at: u64,
+) -> Outcome noalloc {
+    if !valid_until(ctx, kind, clock) {
+        denied()
+    } else if tag == 1 {
+        command_wait(ctx, p, kind == 1u8, at)
+    } else {
+        let h = rt.borrow(HostChild, rt.load64(p + rt.offset_of(ExecResource, host)))
+        let number = if signal == 0 {
+            2
+        } else if signal == 1 {
+            15
+        } else {
+            9
+        }
+        let code = rt.sys_errno(c.hirsel_core_host_kill(0 - h.pid, number))
+        // Darwin answers EPERM for a group whose only member has exited.
+        if code == 0 || code == 3 || (apple() && code == 1 && command_poll(p) == 1) {
+            result(0, 0, 0)
+        } else {
+            helper_error(code)
+        }
+    }
+}
+
+// The unreaped leader pins its group, so the signal cannot reach another process.
+@private_kernel
+fn command_release(p: u64) noalloc {
+    let r = rt.borrow(ExecResource, p)
+    let h = rt.borrow(HostChild, r.host)
+    let event = rt.stack_alloc(16, 8)
+    let group = c.hirsel_core_host_kill(0 - h.pid, 9)
+    let direct = c.hirsel_core_host_kill(h.pid, 9)
+    let reaped = c.hirsel_core_host_command_event(h.pid, r.target - 1, 2, event)
+    command_restore(r.host)
+}
+
+// Closes descriptors above 2 stored as themselves plus `bias`.
+@private_kernel
+fn command_close(ends: u64, bias: u64) noalloc {
+    let mut i = 0
+    while i < 3 {
+        let fd = rt.load64(ends + 8 * i)
+        if fd > 2 {
+            let closed = c.hirsel_core_host_close(fd - bias)
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn command_launch(operand: u64, mode: u8, binding: u64, p: u64, ends: u64) -> u64 noalloc {
+    let child = p + bytes[ExecResource]
+    rt.zero(p, bytes[ExecResource] + bytes[HostChild])
+    let h = rt.borrow_mut(HostChild, child)
+    h.binding = binding
+    let plan = rt.stack_alloc(bytes[HostPlan], 8)
+    rt.zero(plan, bytes[HostPlan])
+    let s = rt.borrow_mut(HostPlan, plan)
+    let block = rt.stack_alloc(32, 8)
+    rt.zero(block, 32)
+    let mut code = command_build(operand, mode, binding, plan, block)
+    if code == 0 {
+        code = command_streams(operand, plan, ends)
+        if code == 0 && rt.load64(operand + 72) == 1 {
+            code = command_terminal(child)
+        }
+        if code == 0 {
+            s.terminal = h.terminal
+            code = c.hirsel_core_host_command_start(plan)
+            h.pid = s.pid
+            rt.store64(p + rt.offset_of(ExecResource, target), s.watch + 1)
+            if code != 0 {
+                command_restore(child)
+            }
+        }
+        command_close(plan + rt.offset_of(HostPlan, stdio), 0)
+        if code != 0 {
+            command_close(ends, 1)
+        }
+    }
+    if s.cwd > 2 && rt.sys_errno(s.cwd) == 0 && s.cwd + 1 != rt.load64(binding) {
+        let closed = c.hirsel_core_host_close(s.cwd)
+    }
+    let mut i = 0
+    while i < 2 {
+        let at = rt.load64(block + 16 * i)
+        if at != 0 {
+            rt.wipe(at, rt.load64(block + 16 * i + 8))
+            c_void.free(at)
+        }
+        i = i + 1
+    }
+    code
+}
+
+@private_kernel
+pub fn hirsel_core_host_command_io(ctx: u64, handle: u64, operand: u64, mode: u8, site: u64) -> Outcome noalloc {
+    if handle != 28 || operand == 0 || mode > 2u8 || !granted(ctx, handle) {
+        denied()
+    } else if recording(ctx) {
+        result(0, recording_unsupported(), 0)
+    } else if rt.load64(config_of(ctx) + 432) == 0 {
+        denied()
+    } else if c.hirsel_core_cancel_visible(ctx) != 0u8 {
+        result(0, 3, 0)
+    } else if c.hirsel_core_test_io_probe(ctx, 72, site) {
+        result(0, 0x500000004, 0)
+    } else {
+        let mut charge = 8
+        let mut i = 0
+        while i < 3 {
+            if rt.load64(operand + 48 + 8 * i) == 1 {
+                charge = charge + 8
+            }
+            i = i + 1
+        }
+        let a = c.hirsel_core_alloc(
+            ctx,
+            0,
+            bytes[ExecResource] + bytes[HostChild],
+            8,
+            charge,
+            false,
+            0u8,
+        )
+        let ends = rt.stack_alloc(24, 8)
+        rt.zero(ends, 24)
+        if a.ptr == 0 {
+            result(a.requested, 5, a.available)
+        } else {
+            let code = command_launch(operand, mode, rt.load64(config_of(ctx) + 432), a.ptr, ends)
+            if code != 0 {
+                c_void.hirsel_core_free(a.ptr, charge)
+                helper_error(code)
+            } else {
+                let target = rt.load64(a.ptr + rt.offset_of(ExecResource, target))
+                let proc = publish_exec(ctx, 0, target, 0, a.ptr, a.ptr + bytes[ExecResource])
+                rt.store64(operand + 80, publish_exec(ctx, 0, rt.load64(ends), 2, 0, 0))
+                rt.store64(operand + 88, publish_exec(ctx, 0, rt.load64(ends + 8), 1, 0, 0))
+                rt.store64(operand + 96, publish_exec(ctx, 0, rt.load64(ends + 16), 1, 0, 0))
+                result(proc, 0, 0)
+            }
+        }
+    }
+}

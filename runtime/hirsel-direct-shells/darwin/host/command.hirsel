@@ -1,0 +1,218 @@
+extern fn fork() -> i32 noalloc
+extern fn _exit(code: i32) noalloc
+extern fn waitid(kind: u32, pid: u32, info: u64, options: i32) -> i32 noalloc
+extern fn sigaction(sig: i32, action: u64, old: u64) -> i32 noalloc
+extern fn setpgid(pid: i32, group: i32) -> i32 noalloc
+extern fn getuid() -> u32 noalloc
+extern fn _NSGetEnviron() -> u64 noalloc
+
+// Matches HostPlan in adapters/command.hirsel.
+struct CommandPlan {
+    cwd: u64, programs: u64, argv: u64, env: u64, stdio: Inline[u64,3], terminal: u64,
+    pid: u64, watch: u64
+}
+
+// 0 ready, 1 privileged, or 3 a closed standard stream.
+@private_kernel
+pub fn hirsel_core_host_command_probe() -> u64 noalloc {
+    let mut code = if c.getuid() == 0u32 || c.geteuid() == 0u32 { 1 } else { 0 }
+    let mut fd = 0
+    while fd < 3 {
+        if code == 0 && rt.sys_errno(hirsel_core_host_fcntl(fd, 1, 0)) != 0 { code = 3 }
+        fd = fd + 1
+    }
+    if code == 0 {
+        let action = rt.stack_alloc(16, 8)
+        rt.zero(action, 16)
+        // An inherited ignored SIGCHLD would discard every exit status.
+        if c.sigaction(20i32, action, 0) != 0i32 { code = 1 }
+    }
+    code
+}
+
+@private_kernel
+pub fn hirsel_core_host_command_environ() -> u64 noalloc { rt.load64(c._NSGetEnviron()) }
+
+// The maximum base stands for the working directory.
+@private_kernel
+pub fn hirsel_core_host_command_dir(base: u64, path: u64) -> u64 noalloc {
+    let dir = if base == 0 - 1 { -2i32 } else { rt.i32(base) }
+    status(c.openat(dir, path, 0x1100000i32, 0u32))
+}
+
+@private_kernel
+pub fn hirsel_core_host_command_pipe(out: u64) -> u64 noalloc { hirsel_core_host_pipe(out) }
+
+@private_kernel
+pub fn hirsel_core_host_command_group() -> u64 noalloc { hirsel_core_host_getpgid(0) }
+
+// Operations: 0 read and 1 set the foreground group, 2 read and 3 set the modes.
+@private_kernel
+pub fn hirsel_core_host_command_terminal(fd: u64, op: u64, buf: u64) -> u64 noalloc {
+    let request = if op == 0 { 0x40047477 }
+        else if op == 1 { 0x80047476 }
+        else if op == 2 { 0x40487413 }
+        else { 0x80487414 }
+    hirsel_core_host_ioctl(fd, request, buf)
+}
+
+// Actions: 0 peeks at an exit or stop, 1 takes a stop, 2 waits for the exit and reaps it.
+// `out` receives 0 none, 1 exited or 2 stopped, then the status or the stop signal.
+@private_kernel
+pub fn hirsel_core_host_command_event(pid: u64, watch: u64, action: u64, out: u64) -> u64 noalloc {
+    let info = rt.stack_alloc(128, 8)
+    rt.zero(info, 128)
+    rt.zero(out, 16)
+    let options = if action == 0 { 0x2di32 } else if action == 1 { 9i32 } else { 4i32 }
+    let mut rc = status(c.waitid(1u32, rt.u32(pid), info, options))
+    while rc == 0 - 4 { rc = status(c.waitid(1u32, rt.u32(pid), info, options)) }
+    if rc == 0 && rt.load32(info + 12) != 0 {
+        let code = rt.load32(info + 8)
+        let value = rt.load32(info + 20) & 255
+        if code == 5 {
+            rt.store64(out, 2)
+            rt.store64(out + 8, value)
+        } else {
+            rt.store64(out, 1)
+            rt.store64(out + 8, value | (if code == 1 { 0 } else { 256 }))
+        }
+    }
+    rc
+}
+
+// SETEXEC replaces this forked child and closes every descriptor except the three streams.
+@private_kernel
+fn command_child(plan: u64, actions: u64, attr: u64, buf: u64) -> u64 noalloc {
+    let s = rt.borrow(CommandPlan, plan)
+    let mut rc = status(c.setpgid(0i32, 0i32))
+    if rc == 0 && s.terminal != 0 {
+        rt.store64(buf, hirsel_core_host_getpid())
+        rc = hirsel_core_host_command_terminal(s.terminal - 1, 1, buf)
+    }
+    let mut i = 0
+    while i < 3 {
+        // SETEXEC refuses a file action on a close-on-exec descriptor.
+        let src = rt.load64(plan + rt.offset_of(CommandPlan, stdio) + 8 * i)
+        if rc == 0 {
+            if src != i { rc = hirsel_core_host_dup2(src, i) }
+            if rt.sys_errno(rc) == 0 { rc = hirsel_core_host_fcntl(i, 2, 0) }
+        }
+        i = i + 1
+    }
+    if rc == 0 { rc = status(c.fchdir(rt.i32(s.cwd))) }
+    if rc == 0 {
+        // The search passes over what execvp passes over and remembers a refused file. A
+        // file the kernel cannot run is a failure here, never a shell script.
+        let mut code = 2
+        let mut row = s.programs
+        while rt.load64(row) != 0 {
+            let refused = rt.u64(c.posix_spawn(buf, rt.load64(row), actions, attr, s.argv, s.env))
+            row = row + 8
+            if refused == 13 {
+                code = 13
+            } else if refused != 2 && refused != 20 && refused != 19 && refused != 70 && refused != 60 {
+                code = refused
+                row = s.programs
+                while rt.load64(row) != 0 { row = row + 8 }
+            } else if code == 2 && rt.load64(s.programs + 8) == 0 {
+                code = refused
+            }
+        }
+        rc = 0 - code
+    }
+    rt.sys_errno(rc)
+}
+
+// A kqueue that stays readable once the child has exited.
+@private_kernel
+fn command_watch(pid: u64) -> u64 noalloc {
+    let q = hirsel_core_host_kqueue()
+    let mut result = q
+    if rt.sys_errno(q) == 0 {
+        let mut rc = hirsel_core_host_watch_child(q, pid, pid)
+        if rc == 0 - 3 {
+            rc = hirsel_core_host_waker(q, pid)
+            if rc == 0 { rc = hirsel_core_host_wake(q, pid) }
+        }
+        if rc != 0 {
+            let closed = hirsel_core_host_close(q)
+            result = rc
+        }
+    }
+    result
+}
+
+@private_kernel
+fn command_fork(plan: u64, actions: u64, attr: u64) -> u64 noalloc {
+    let s = rt.borrow_mut(CommandPlan, plan)
+    let buf = rt.stack_alloc(48, 8)
+    let ends = buf + 16
+    let mut code = rt.sys_errno(hirsel_core_host_pipe(ends))
+    if code == 0 {
+        rt.store64(buf, 0xffffffff)
+        let blocked = hirsel_core_host_rt_sigprocmask(2, buf, buf + 24)
+        let pid = status(c.fork())
+        if pid == 0 {
+            rt.store64(buf, command_child(plan, actions, attr, buf + 32))
+            let mut sent = hirsel_core_host_write(rt.load32(ends + 4), buf, 8)
+            while sent == 0 - 4 { sent = hirsel_core_host_write(rt.load32(ends + 4), buf, 8) }
+            c_void._exit(127i32)
+        }
+        let unblocked = hirsel_core_host_rt_sigprocmask(2, buf + 24, 0)
+        let writer = hirsel_core_host_close(rt.load32(ends + 4))
+        code = rt.sys_errno(pid)
+        if code == 0 {
+            let mut n = hirsel_core_host_read(rt.load32(ends), buf, 8)
+            while n == 0 - 4 { n = hirsel_core_host_read(rt.load32(ends), buf, 8) }
+            let mut watch = 0
+            if n != 0 {
+                code = if n == 8 { rt.load64(buf) } else { 5 }
+            } else {
+                watch = command_watch(pid)
+                code = rt.sys_errno(watch)
+            }
+            if code != 0 {
+                let group = hirsel_core_host_kill(0 - pid, 9)
+                let direct = hirsel_core_host_kill(pid, 9)
+                let reaped = hirsel_core_host_command_event(pid, 0, 2, buf)
+            } else {
+                s.pid = pid
+                s.watch = watch
+            }
+        }
+        let reader = hirsel_core_host_close(rt.load32(ends))
+    }
+    code
+}
+
+// Zero once the program has replaced the child, or an errno with no child left.
+@private_kernel
+pub fn hirsel_core_host_command_start(plan: u64) -> u64 noalloc {
+    let actions = rt.stack_alloc(16, 8)
+    let attr = actions + 8
+    let mut rc = c.posix_spawn_file_actions_init(actions)
+    if rc == 0i32 {
+        let mut i = 0
+        while i < 3 && rc == 0i32 {
+            rc = c.posix_spawn_file_actions_adddup2(actions, rt.i32(i), rt.i32(i))
+            i = i + 1
+        }
+        let mut code = rt.u64(rc)
+        if code == 0 {
+            rc = c.posix_spawnattr_init(attr)
+            if rc == 0i32 {
+                rc = spawn_attributes(attr)
+                if rc == 0i32 { rc = c.posix_spawnattr_setflags(attr, 0x404ci16) }
+                code = rt.u64(rc)
+                if code == 0 { code = command_fork(plan, actions, attr) }
+                let attr_drop = c.posix_spawnattr_destroy(attr)
+            } else {
+                code = rt.u64(rc)
+            }
+        }
+        let actions_drop = c.posix_spawn_file_actions_destroy(actions)
+        code
+    } else {
+        rt.u64(rc)
+    }
+}
