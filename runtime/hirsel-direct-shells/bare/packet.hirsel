@@ -100,12 +100,28 @@ fn packet_keys(s: u64, space: u64, local: bool, mask: bool, next: bool, dst: u64
                 12,
             )
     }
-    if ok && !mask && suite < 2 {
-        gcm_prepare(suite, dst + 16, dst + 88, c.hirsel_core_aes_mode())
+    if ok && suite < 2 {
+        let mode = c.hirsel_core_aes_mode()
+        if mask {
+            aes_schedule(suite, dst + 16, dst + 88, mode)
+        } else {
+            gcm_prepare(suite, dst + 16, dst + 88, mode)
+        }
         rt.wipe(dst + 16, width)
     }
     rt.wipe(tmp, 48)
     ok
+}
+
+// Every call borrows its affine packet child, so the record outlives the
+// call and a sealer has one caller. No lock is needed.
+@private_kernel
+fn packet_record(handle: u64, kind: u64) -> u64 noalloc {
+    if handle != 0 && (handle & 7) == 0 && rt.load64(handle + 16) == kind {
+        handle + 56
+    } else {
+        0
+    }
 }
 
 @private_kernel
@@ -182,10 +198,12 @@ fn packet_child(
             kind == 11 && rt.load64(flag) != 0
         }
         if !issued {
-            let size = if kind != 13 && rt.load64(s + 8) < 2 {
-                88 + 976
-            } else {
+            let size = if rt.load64(s + 8) == 2 {
                 88
+            } else if kind == 13 {
+                88 + 240
+            } else {
+                88 + 976
             }
             let a = reserve_media(
                 ctx,
@@ -277,25 +295,24 @@ pub fn hirsel_core_packet_mask(
     out: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let cfg = config_of(ctx)
-    let tmp = rt.stack_alloc(64, 8)
-    rt.zero(tmp, 64)
-    acquire(cfg)
-    let p = lookup(cfg, handle, 13)
+    let p = packet_record(handle, 13)
     let mut ok = false
     if p != 0 && at <= rt.load64(sample + 8) && rt.load64(sample + 8) - at >= 16 {
         let src = rt.load64(sample) + at
         let suite = rt.load64(p + 8)
+        let tmp = rt.stack_alloc(64, 8)
         if suite == 2 {
             chacha_block(p + 16, rt.load32(src), src + 4, tmp)
+            rt.wipe(tmp + 16, 48)
         } else {
-            aes_mask(suite, p + 16, src, tmp)
+            aes_mask(suite, p + 88, src, tmp)
         }
-        rt.copy(out, tmp, 5)
+        rt.store32(out, rt.load32(tmp))
+        rt.store8(out + 4, rt.load8(tmp + 4))
+        rt.store64(tmp, 0)
+        rt.store64(tmp + 8, 0)
         ok = true
     }
-    release(cfg)
-    rt.wipe(tmp, 64)
     result(
         0,
         if ok {
@@ -307,9 +324,137 @@ pub fn hirsel_core_packet_mask(
     )
 }
 
+// Each result below packs a PacketError code in the low three bits, zero
+// for none, under the bytes added to or missing from the output.
 @private_kernel
-fn packet(
-    ctx: u64,
+fn packet_result(r: u64, out: u64) -> Outcome noalloc {
+    let code = r & 7
+    result(
+        r >> 3,
+        code,
+        if code == 5 {
+            spare(out)
+        } else {
+            0
+        },
+    )
+}
+
+@private_kernel
+fn packet_crypt(
+    enc: bool,
+    p: u64,
+    path: u64,
+    seq: u64,
+    aad: u64,
+    len: u64,
+    extra: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) -> bool noalloc {
+    let state = rt.stack_alloc(72, 8)
+    let suite = rt.load64(p + 8)
+    let tail = rt.load64(p + 52) ^ rt.reverse64(seq)
+    let more = rt.load64(extra + 8)
+    rt.store64(state + 32, rt.load32(p + 48) ^ (rt.reverse64(path) >> 32) ^ (tail << 32))
+    rt.store64(state + 40, (tail >> 32) | 0x0100000000000000)
+    let ok = if suite < 2 && c.hirsel_core_aes_mode() == 2 {
+        rt.store64(state + 48, aad)
+        rt.store64(state + 56, len)
+        rt.store64(state + 64, len + more)
+        wide_run(enc, wide_schedule(p + 88), state, rt.load64(extra), src, n, dst)
+    } else {
+        crypt_record(
+            enc,
+            suite,
+            p + 16,
+            p + 88,
+            true,
+            state + 32,
+            aad,
+            len,
+            rt.load64(extra),
+            more,
+            src,
+            n,
+            dst,
+        )
+    }
+    rt.store64(state + 32, 0)
+    rt.store64(state + 40, 0)
+    if !ok && n != 0 {
+        rt.wipe(dst, n)
+    }
+    ok
+}
+
+@private_kernel
+fn seal_packet(
+    handle: u64,
+    seq: u64,
+    src: u64,
+    from: u64,
+    out: u64,
+    start: u64,
+    end: u64,
+    extra: u64,
+) -> u64 noalloc {
+    let p = packet_record(handle, 11)
+    let len = rt.load64(src + 8)
+    if p == 0 || start > end || from > len {
+        2
+    } else {
+        let path = rt.load64(p + 64)
+        let n = len - from
+        let added = if out == src {
+            16
+        } else {
+            n + 16
+        }
+        if !in_range(rt.load64(p), path, seq) {
+            2
+        } else if seq < rt.load64(p + 72) || rt.load64(p + 80) != 0 {
+            1
+        } else if n > 0x7fffffff || end - start > 0x7fffffff || rt.load64(extra + 8) > 0x7fffffff {
+            3
+        } else if spare(out) < added {
+            (added << 3) | 5
+        } else {
+            let at = rt.load64(src) + from
+            rt.store64(p + 72, seq + 1)
+            if seq == 0xffffffffffffffff {
+                rt.store64(p + 80, 1)
+            }
+            let ok = packet_crypt(
+                true,
+                p,
+                path,
+                seq,
+                rt.load64(out) + start,
+                end - start,
+                extra,
+                at,
+                n,
+                if out == src {
+                    at
+                } else {
+                    tail_ptr(out)
+                },
+            )
+            if ok {
+                advance(out, added)
+                added << 3
+            } else {
+                4
+            }
+        }
+    }
+}
+
+// A zero `out` opens in place and drops the tag from `buf`.
+@private_kernel
+fn open_packet(
     handle: u64,
     domain: u64,
     seq: u64,
@@ -318,122 +463,54 @@ fn packet(
     at: u64,
     extra: u64,
     out: u64,
-    enc: bool,
-    site: u64,
-) -> Outcome noalloc {
-    let cfg = config_of(ctx)
+) -> u64 noalloc {
+    let p = packet_record(handle, 12)
     let len = rt.load64(buf + 8)
-    let mut value = 0
-    let mut code = 2
-    let mut room = 0
-    acquire(cfg)
-    let p = lookup(
-        cfg,
-        handle,
-        if enc {
-            11
-        } else {
-            12
-        },
-    )
-    let into = enc && out != 0
-    let head = if into {
-        out
+    if p == 0 || start > at || at > len || !in_range(rt.load64(p), domain, seq) {
+        2
     } else {
-        buf
-    }
-    let end = if into {
-        rt.load64(out + 8)
-    } else {
-        at
-    }
-    if p != 0 && start <= end && at <= len {
-        let path = if enc {
-            rt.load64(p + 64)
-        } else {
-            domain
-        }
         let size = len - at
-        let n = if enc {
-            size
-        } else if size >= 16 {
+        let n = if size >= 16 {
             size - 16
         } else {
             0
         }
-        let added = if into {
-            n + 16
-        } else {
-            16
-        }
-        if !in_range(rt.load64(p), path, seq) {
-            code = 2
-        } else if enc && (seq < rt.load64(p + 72) || rt.load64(p + 80) != 0) {
-            code = 1
-        } else if n > 0x7fffffff || end - start > 0x7fffffff || rt.load64(extra + 8) > 0x7fffffff {
-            code = 3
-        } else if enc && spare(head) < added {
-            value = added
-            code = 5
-            room = spare(head)
+        if n > 0x7fffffff || at - start > 0x7fffffff || rt.load64(extra + 8) > 0x7fffffff {
+            3
         } else if out != 0 && spare(out) < n {
-            value = n
-            code = 5
-            room = spare(out)
-        } else if !enc && size < 16 {
-            code = 4
+            (n << 3) | 5
+        } else if size < 16 {
+            4
         } else {
-            let iv = rt.stack_alloc(16, 8)
-            rt.store32(iv, rt.load32(p + 48) ^ (rt.reverse64(path) >> 32))
-            rt.store64(iv + 4, rt.load64(p + 52) ^ rt.reverse64(seq))
-            let src = rt.load64(buf) + at
-            let dst = if out != 0 {
-                tail_ptr(out)
-            } else {
-                src
-            }
-            if enc {
-                rt.store64(p + 72, seq + 1)
-                if seq == 0xffffffffffffffff {
-                    rt.store64(p + 80, 1)
-                }
-            }
-            if crypt_record(
-                enc,
-                rt.load64(p + 8),
-                p + 16,
-                p + 88,
-                true,
-                iv,
-                rt.load64(head) + start,
-                end - start,
-                rt.load64(extra),
-                rt.load64(extra + 8),
-                src,
+            let base = rt.load64(buf)
+            let ok = packet_crypt(
+                false,
+                p,
+                domain,
+                seq,
+                base + start,
+                at - start,
+                extra,
+                base + at,
                 n,
-                dst,
-            ) {
-                if enc {
-                    advance(head, added)
-                } else if out == 0 {
-                    rt.store64(buf + 8, len - 16)
+                if out != 0 {
+                    tail_ptr(out)
                 } else {
-                    advance(out, n)
-                }
-                value = if enc {
-                    added
-                } else {
-                    n
-                }
-                code = 0
+                    base + at
+                },
+            )
+            if !ok {
+                4
             } else {
-                code = 4
+                if out != 0 {
+                    advance(out, n)
+                } else {
+                    rt.store64(buf + 8, len - 16)
+                }
+                n << 3
             }
-            rt.wipe(iv, 16)
         }
     }
-    release(cfg)
-    result(value, code, room)
 }
 
 @private_kernel
@@ -447,7 +524,7 @@ pub fn hirsel_core_packet_seal(
     extra: u64,
     site: u64,
 ) -> Outcome noalloc {
-    packet(ctx, id, 0, seq, buf, start, at, extra, 0, true, site)
+    packet_result(seal_packet(id, seq, buf, at, buf, start, at, extra), buf)
 }
 
 @private_kernel
@@ -462,7 +539,7 @@ pub fn hirsel_core_packet_seal_into(
     extra: u64,
     site: u64,
 ) -> Outcome noalloc {
-    packet(ctx, id, 0, seq, src, aad_at, from, extra, dst, true, site)
+    packet_result(seal_packet(id, seq, src, from, dst, aad_at, rt.load64(dst + 8), extra), dst)
 }
 
 @private_kernel
@@ -477,7 +554,7 @@ pub fn hirsel_core_packet_open(
     extra: u64,
     site: u64,
 ) -> Outcome noalloc {
-    packet(ctx, id, domain, seq, buf, start, at, extra, 0, false, site)
+    packet_result(open_packet(id, domain, seq, buf, start, at, extra, 0), 0)
 }
 
 @private_kernel
@@ -493,5 +570,5 @@ pub fn hirsel_core_packet_open_into(
     out: u64,
     site: u64,
 ) -> Outcome noalloc {
-    packet(ctx, id, domain, seq, buf, start, at, extra, out, false, site)
+    packet_result(open_packet(id, domain, seq, buf, start, at, extra, out), out)
 }
