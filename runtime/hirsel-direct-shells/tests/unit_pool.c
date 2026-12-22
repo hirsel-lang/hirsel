@@ -33,6 +33,15 @@ extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
+extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
+extern Outcome hirsel_core_host_wait_until(Word, Word, Word, Word);
+extern void hirsel_core_hostfile_drop(Word, Word);
+extern Outcome hirsel_core_provide_dir(Word, Word, Word);
+extern Outcome hirsel_core_port_next(Word, Word, Word);
+extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+typedef struct { char *data; Word len, cap; } Buffer;
+typedef struct { Outcome outcome; Word inode; } StatOutcome;
+extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern UnitSpawn hirsel_core_spawn_unit_on(Word, Word, Word, Word, Word *, const Unit *, Word);
 extern uint32_t hirsel_core_cores_available(Word);
 extern Allocation hirsel_core_cores_split(Word, Word, uint32_t);
@@ -454,6 +463,110 @@ static uint8_t contention(Word ctx, Word config, Word out) {
     return 0;
 }
 
+enum { CLOCKS = 24, SLEEPERS = 3 };
+static struct { Word value, hand; } clocks[CLOCKS];
+static Word directory;
+
+static uint8_t drive(Word ctx, Word *result, Word *input) {
+    for (;;) {
+        Outcome next = hirsel_core_clock_idle(ctx, clocks[*input].hand, 0);
+        assert(!next.status);
+        if (!next.written) break;
+        assert(!hirsel_core_clock_advance_to(ctx, clocks[*input].hand, next.value, 0).status);
+    }
+    *result = 0;
+    return 0;
+}
+
+static uint8_t calls_at_deadlines(Word ctx, Word *result, Word *input) {
+    Word clock = *input % CLOCKS, sleeper = *input / CLOCKS;
+    for (Word at = 1 + sleeper; at <= 12; at += SLEEPERS) {
+        Outcome r = hirsel_core_host_wait_until(ctx, clocks[clock].value, at, 0);
+        assert(!r.status && !r.error);
+    }
+    // Only an advanced clock lets this call reach the port.
+    Buffer path = {"x", 1, 0};
+    StatOutcome r = hirsel_core_host_stat(ctx, 46, directory, &path, 0, 0);
+    assert(!r.outcome.status && r.outcome.error);
+    *result = 0;
+    return 0;
+}
+
+static uint8_t forever(Word ctx, Word *result, Word *input) {
+    Outcome r = hirsel_core_host_wait_until(ctx, clocks[*input].value, UINT64_MAX, 0);
+    assert(!r.status && r.error == 7);
+    *result = r.error;
+    return 0;
+}
+
+static uint8_t closes(Word ctx, Word *result, Word *input) {
+    hirsel_core_hostfile_drop(ctx, clocks[*input].hand);
+    *result = 0;
+    return 0;
+}
+
+static uint8_t idle_once(Word ctx, Word *result, Word *input) {
+    Outcome next = hirsel_core_clock_idle(ctx, clocks[*input].hand, 0);
+    assert(!next.status);
+    *result = 0;
+    return 0;
+}
+
+static unsigned serve(Word ctx, Word port) {
+    for (unsigned calls = 0;; ++calls) {
+        Outcome call = hirsel_core_port_next(ctx, port, 0);
+        assert(!call.status && !call.error);
+        if (!call.written) return calls;
+        Outcome r = hirsel_core_port_reply(ctx, port, call.value, 1, 1, 0, 0, 0, 0, 0, 0);
+        assert(!r.status && !r.error);
+    }
+}
+
+// A port ends exactly when no idle hand can still reach a pending deadline.
+// Ending early loses calls. A timer counted after it retired, or after its
+// hand closed, keeps the port open forever.
+static uint8_t deadlines(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Outcome dir = hirsel_core_provide_dir(ctx, 16384, 0);
+    assert(dir.value && dir.written);
+    directory = dir.value;
+    for (unsigned round = 0; round < 8; ++round) {
+        Word sleepers[CLOCKS * SLEEPERS], drivers[CLOCKS];
+        for (unsigned i = 0; i < CLOCKS; ++i) {
+            Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+            assert(clock.value && clock.written);
+            clocks[i].value = clock.value;
+            clocks[i].hand = clock.written;
+            drivers[i] = launch(ctx, drive, i, 4096);
+        }
+        for (unsigned i = 0; i < CLOCKS * SLEEPERS; ++i) sleepers[i] = launch(ctx, calls_at_deadlines, i, 4096);
+        assert(serve(ctx, dir.written) == CLOCKS * SLEEPERS);
+        for (unsigned i = 0; i < CLOCKS * SLEEPERS; ++i) collect(ctx, sleepers[i]);
+        for (unsigned i = 0; i < CLOCKS; ++i) collect(ctx, drivers[i]);
+
+        // Idle entry and exit, closing and cancelled timers race on every clock.
+        Word waits[CLOCKS], idles[CLOCKS], drops[CLOCKS];
+        for (unsigned i = 0; i < CLOCKS; ++i) {
+            waits[i] = launch(ctx, forever, i, 4096);
+            idles[i] = launch(ctx, idle_once, i, 4096);
+        }
+        for (unsigned i = 0; i < CLOCKS; ++i) {
+            drops[i] = launch(ctx, closes, i, 4096);
+            if (i & 1) hirsel_core_cancel(ctx, waits[i]);
+        }
+        assert(!serve(ctx, dir.written));
+        for (unsigned i = 0; i < CLOCKS; ++i) {
+            hirsel_core_cancel(ctx, waits[i]);
+            assert(collect(ctx, waits[i]) == 7);
+            collect(ctx, idles[i]);
+            collect(ctx, drops[i]);
+        }
+        assert(!serve(ctx, dir.written));
+    }
+    hirsel_core_hostfile_drop(ctx, dir.written);
+    return 0;
+}
+
 int main(void) {
     initial_thread = pthread_self();
     startup();
@@ -475,11 +588,14 @@ int main(void) {
         created = joined = 0;
         assert(!hirsel_core_os_run(input, 0, contention));
         assert(created == width && joined == width);
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, deadlines));
+        assert(created == width && joined == width);
     }
     input[35] = 65536;
     assert(hirsel_core_os_run(input, 0, exercise) == 103);
     input[35] = 1;
     input[5] = input[8] = 0;
     assert(hirsel_core_os_run_with_units(input, 0, 0, exercise, false) == 103);
-    puts("Direct worker startup, affinity, refusal, nested joins, timers, cancellation, step exhaustion and core loans passed");
+    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion and core loans passed");
 }

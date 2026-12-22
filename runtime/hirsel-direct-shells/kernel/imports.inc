@@ -18,7 +18,7 @@ extern fn hirsel_core_host_dir_fd(ctx: u64, form: u64, id: u64, out: u64) -> boo
 struct DirHandle { key: u64, peer: u64, kind: u64, rights: u64 }
 extern fn hirsel_core_shared_poll(ctx: u64, finish: bool) noalloc
 struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate: u64, pending: u64, parked: u64, poll_lock: u64, poller: u64,
-    providers: u64, calls: u64, sockets: u64,
+    providers: u64, calls: u64, sockets: u64, timers: u64,
     // @observe trace: u64,
 }
 struct UnitEntry { bridge: fn(u64, u64, u64) -> u8, adapter: u64, layout: TaskLayout }

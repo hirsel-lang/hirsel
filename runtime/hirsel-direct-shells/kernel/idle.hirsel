@@ -97,8 +97,11 @@ fn run_quiet(ctx: u64, provider: bool) -> bool noalloc {
     // A real descriptor can wake an otherwise quiet run. Check under the
     // registry lock before examining wait words, so a new waiter cannot
     // publish a sleeping predicate in between. Clock hands must still be
-    // able to advance the virtual deadline of a live I/O wait.
-    let mut quiet = !provider || !active_io(ctx)
+    // able to advance the virtual deadline of a live I/O wait. A hand that
+    // sleeps in its idle round is still counted, since it leaves that round
+    // under this lock before it gives up its count.
+    let mut quiet = !provider
+        || (!active_io(ctx) && rt.atomic_load64(active_timers(root), Acquire) == 0)
     while quiet && at != 0 {
         let node = rt.borrow(IdleTask, idle_task(at))
         let task = rt.load64(at + 232)
@@ -159,29 +162,55 @@ fn quiet_round(ctx: u64, provider: bool) -> bool noalloc {
 }
 
 @private_kernel
-fn active_timer(ctx: u64) -> bool noalloc {
-    // A virtual deadline can make progress only if its hand is waiting
-    // for an idle round. An abandoned timer cannot keep a port open.
-    let root = rt.load64(ctx + 344)
-    lock(root + 352)
-    let mut p = rt.load64(root + 336)
-    let mut active = false
-    while p != 0 && !active {
-        if rt.load64(p + 8) == 2 && rt.atomic_load64(p + 64, Acquire) != 0 {
-            lock(p + 16)
-            active = rt.load64(p + 48) != 0 && rt.atomic_load64(p + 56, Acquire) == 0
-            unlock(p + 16)
-        }
-        p = rt.load64(p)
+fn active_timers(root: u64) -> u64 noalloc {
+    idle_task(root) + rt.offset_of(IdleTask, timers)
+}
+
+// A virtual deadline can make progress only if its hand is waiting
+// for an idle round. An abandoned timer cannot keep a port open.
+@private_kernel
+fn clock_active(p: u64) -> bool noalloc {
+    rt.load64(p + 64) != 0 && rt.load64(p + 48) != 0 && rt.atomic_load64(p + 56, Acquire) == 0
+}
+
+// The root counts its active clocks. Every write to a clock's idle count,
+// deadline list or closed word holds the clock lock and settles its share.
+// The registry lock may be held around the clock lock, never inside it.
+@private_kernel
+fn count_clock(p: u64, before: bool) noalloc {
+    let after = clock_active(p)
+    if after && !before {
+        let old = rt.atomic_fetch_add64(rt.load64(p + 80), 1, AcqRel)
+    } else if before && !after {
+        let old = rt.atomic_fetch_sub64(rt.load64(p + 80), 1, AcqRel)
     }
-    unlock(root + 352)
-    active
+}
+
+@private_kernel
+fn enter_idle(p: u64) noalloc {
+    lock(p + 16)
+    let before = clock_active(p)
+    rt.store64(p + 64, rt.load64(p + 64) + 1)
+    count_clock(p, before)
+    unlock(p + 16)
+}
+
+// Closing never replaces a withdrawal.
+@private_kernel
+fn close_clock(p: u64, state: u64) noalloc {
+    lock(p + 16)
+    let before = clock_active(p)
+    if rt.atomic_load64(p + 56, Acquire) < state {
+        rt.atomic_store64(p + 56, state, Release)
+    }
+    count_clock(p, before)
+    unlock(p + 16)
 }
 
 @private_kernel
 pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc {
     let p = virtual_clock(ctx, hand)
-    let entered = rt.atomic_fetch_add64(p + 64, 1, AcqRel)
+    enter_idle(p)
     let mut status = hirsel_core_poll_cancel(ctx, site)
     let word = rt.stack_alloc(24, 8)
     while status == 0u8 && !quiet_round(ctx, false) {
@@ -193,14 +222,16 @@ pub fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Outcome noalloc
         status = hirsel_core_poll_cancel(ctx, site)
     }
     lock(p + 16)
+    let before = clock_active(p)
     let first = rt.load64(p + 48)
     let answer = if first == 0 {
         outcome(0, 0, status)
     } else {
         outcome(rt.load64(first + 8), 1, status)
     }
+    rt.store64(p + 64, rt.load64(p + 64) - 1)
+    count_clock(p, before)
     unlock(p + 16)
-    let left = rt.atomic_fetch_sub64(p + 64, 1, AcqRel)
     answer
 }
 
@@ -224,7 +255,11 @@ pub fn hirsel_core_hostfile_drop(ctx: u64, handle: u64) noalloc {
     } else if p == 0 {
         c_void.hirsel_core_drop_call(ctx, handle)
     } else {
-        let previous = rt.atomic_cas64(p + 56, 0, 1, AcqRel)
+        if rt.load64(p + 8) == 2 {
+            close_clock(p, 1)
+        } else {
+            let previous = rt.atomic_cas64(p + 56, 0, 1, AcqRel)
+        }
         if rt.load64(p + 8) == 0x636f7265 {
             let mutex = rt.load64(ctx + 344) + 352
             lock(mutex)
