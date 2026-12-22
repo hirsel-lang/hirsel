@@ -102,41 +102,6 @@ fn compact_word(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, width: u64) -> 
     one(integer_call(mut l, check.WORD_LE, word, [data, pos]))
 }
 
-// MEM-9 encodes a sequence with its holder's W and a standalone one with u64. A span
-// view does not carry W, so every holder of one element type must agree on it.
-fn indexed_width(m: source.syntax.Module, name: u32) -> Result[u64, String] {
-    let mut found = 0u64
-    for r in m.records {
-        if r.compact != source.syntax.NO_TOKEN { held_width(m, r.unit, r.fields, compact_width(m, r.compact), name, mut found)? }
-    }
-    for s in m.sums {
-        if s.compact == source.syntax.NO_TOKEN { continue }
-        for i in check.low(s.variants) .. check.high(s.variants) {
-            held_width(m, s.unit, m.variants[i].fields, compact_width(m, s.compact), name, mut found)?
-        }
-    }
-    Ok(if found == 0 { 8 } else { found })
-}
-
-fn held_width(
-    m: source.syntax.Module, unit: u32, fields: source.syntax.Range, width: u64, name: u32, mut found: u64,
-) -> Result[(), String] {
-    for i in check.low(fields) .. check.high(fields) {
-        let Some((held, Some(_))) = check.compact_projection(m, unit, m.fields[i].ty, unit) else { continue }
-        if held != name { continue }
-        if found != 0 && found != width { return Error("an indexed span element is held at two compact widths") }
-        found = width
-    }
-    Ok(())
-}
-
-fn span_width(m: source.syntax.Module, c: check.Checked, t: u32) -> Result[u64, String] {
-    let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(t)] else {
-        return Error("expected an indexed compact span")
-    }
-    indexed_width(m, name)
-}
-
 // Published compact text has validated UTF-8. A returned view
 // copies this header into caller storage, never the bytes.
 fn compact_string(mut l: Lower, values: List[ir.ValueId]) -> ir.ValueId {
@@ -223,13 +188,6 @@ fn stream_store_byte(mut l: Lower, root: ir.ValueId, at: ir.ValueId, value: ir.V
     emit(mut l, ir.Store(address: a, value: value))
 }
 
-fn compact_scalar_bytes(t: u32) -> u64 {
-    if t == types.U8 || t == types.I8 || t == types.BOOL { return 1 }
-    if t == types.U16 || t == types.I16 { return 2 }
-    if t == types.U32 || t == types.I32 || t == types.F32 || t == types.CHAR { return 4 }
-    8
-}
-
 // Scalars are stored without alignment padding. Read floating-point
 // payloads as bits, preserving the sign and NaN payload of either width.
 fn compact_scalar(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, sc: u32) -> List[ir.ValueId] {
@@ -237,10 +195,6 @@ fn compact_scalar(mut l: Lower, data: ir.ValueId, pos: ir.ValueId, sc: u32) -> L
         else if sc == types.CHAR || sc == types.F32 { types.U32 }
         else if sc == types.F64 { types.U64 } else { sc }
     integer_call(mut l, check.WORD_LE, read, [data, pos])
-}
-
-fn compact_width(m: source.syntax.Module, token: u32) -> u64 {
-    if check.spelled(m, token, "u16") { 2 } else if check.spelled(m, token, "u64") { 8 } else { 4 }
 }
 
 // Text views carry the buffer, first byte and length. Resolving the
@@ -254,7 +208,7 @@ fn compact_field(
         let field = m.fields[check.low(fields) + j].ty
         if let Some(sc) = check.compact_scalar_type(m, unit, field) {
             if j == k { return Ok(compact_scalar(mut l, v[0], pos, sc)) }
-            pos = compact_add(mut l, pos, compact_scalar_bytes(sc))
+            pos = compact_add(mut l, pos, check.compact_scalar_bytes(sc))
         } else if check.link_target(m, unit, field, unit) != None {
             if j == k {
                 let back = compact_word(mut l, v[0], pos, width)
@@ -277,7 +231,7 @@ fn compact_record_field(
 ) -> Result[List[ir.ValueId], String] {
     let types.CompactRef(name: name, ..) = c.tys[int.widen(base)] else { return Error("expected a compact record") }
     for r in m.records {
-        if r.name == name { return compact_field(m, mut l, r.unit, r.fields, compact_width(m, r.compact), v, v[1], k) }
+        if r.name == name { return compact_field(m, mut l, r.unit, r.fields, check.compact_width(m, r.compact), v, v[1], k) }
     }
     Error("missing compact record")
 }
@@ -354,14 +308,6 @@ fn stream_free_offsets(mut l: Lower, frame: ir.ValueId) {
     l.cur = Some(done)
 }
 
-fn stream_is_indexed(c: check.Checked, item: u32) -> bool {
-    if int.widen(item) < types.FIRST_COMPOSITE { return false }
-    match c.tys[int.widen(item)] {
-        types.CompactRef(indexed: ix, ..) => ix,
-        _ => false,
-    }
-}
-
 fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32, width: u64, overflow: u32) -> ir.ValueId {
     let zero = constant(mut l, 0)
     let frame = scratch_words(mut l, 4)
@@ -373,7 +319,7 @@ fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32
         let start = stream_reserve(mut l, root, prefix, overflow)
         store_word(mut l, frame, 1, start)
         store_word(mut l, frame, 2, prefix)
-    } else if stream_is_indexed(c, item) {
+    } else if check.stream_is_indexed(c, item) {
         let head = constant(mut l, 2 * width)
         let start = stream_reserve(mut l, root, head, overflow)
         let offsets = one(runtime0(mut l, "list_new", 1, true))
@@ -386,15 +332,11 @@ fn stream_open_frame(c: check.Checked, mut l: Lower, root: ir.ValueId, item: u32
     frame
 }
 
-fn stream_max(width: u64) -> u64 {
-    if width == 2 { 65535 } else if width == 4 { 4294967295 } else { 18446744073709551615 }
-}
-
 fn stream_write_text(mut l: Lower, root: ir.ValueId, text: ir.ValueId, width: u64, overflow: u32) {
     let src = read_word(mut l, text, 0)
     let slen = read_word(mut l, text, 1)
     let prefix = constant(mut l, width)
-    let max = constant(mut l, stream_max(width) - width)
+    let max = constant(mut l, check.stream_max(width) - width)
     let small = compare(mut l, ir.Le, types.U64, slen, max)
     let ok = block(mut l, 0)
     branch(mut l, small, ok, overflow)
@@ -568,14 +510,6 @@ fn invoke_stream_cb(
     Ok(if l.cur == None { None } else { Some(joined) })
 }
 
-fn stream_cb_item(c: check.Checked, cb_expr: source.syntax.ExprId) -> Option[u32] {
-    let types.CallableOf(params: ps, ..) = c.tys[int.widen(type_at(c, cb_expr))] else { return None }
-    let items = types.items(c.tys, ps)
-    if list.len(items) != 1 { return None }
-    let types.Stream(item: item, ..) = c.tys[int.widen(items[0])] else { return None }
-    Some(item)
-}
-
 fn stream_run_child(
     m: source.syntax.Module,
     c: check.Checked,
@@ -611,19 +545,6 @@ fn stream_run_child(
     Ok(())
 }
 
-fn stream_width(m: source.syntax.Module, c: check.Checked, item: u32) -> u64 {
-    if item == types.STRING { return 8 }
-    let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else { return 8 }
-    for r in m.records { if r.name == name { return compact_width(m, r.compact) } }
-    for s in m.sums { if s.name == name { return compact_width(m, s.compact) } }
-    4
-}
-
-fn stream_is_sum(m: source.syntax.Module, name: u32) -> bool {
-    for s in m.sums { if s.name == name { return true } }
-    false
-}
-
 fn stream_emit_literal(
     m: source.syntax.Module,
     c: check.Checked,
@@ -642,8 +563,8 @@ fn stream_emit_literal(
     let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else {
         return Error("unsupported stream operand")
     }
-    let width = stream_width(m, c, item)
-    if stream_is_sum(m, name) {
+    let width = check.stream_width(m, c, item)
+    if check.stream_is_sum(m, name) {
         let one = constant(mut l, 1)
         let pos = stream_reserve(mut l, root, one, overflow)
         let tag = constant(mut l, int.widen(c.target[at]))
@@ -657,7 +578,7 @@ fn stream_emit_literal(
                 if let Name(token: n) = source.syntax.expr(m, f) {
                     if check.spelled(m, n, "emit") && fa.len == 1 {
                         let cb = m.args[check.low(fa)].value
-                        let Some(fi) = stream_cb_item(c, cb) else {
+                        let Some(fi) = check.stream_cb_item(c, cb) else {
                             return Error("expected a writer callback")
                         }
                         stream_run_child(m, c, mut l, root, fi, width, cb, overflow)?
@@ -686,7 +607,7 @@ fn stream_emit_literal(
             l.cur = ok_cur
             close_to(m, c, mut l, mark)
         } else if types.is_integer(fty) || types.is_float(fty) || fty == types.BOOL || fty == types.CHAR {
-            let w = compact_scalar_bytes(fty)
+            let w = check.compact_scalar_bytes(fty)
             let ov_local = block(mut l, 0)
             let w_val = constant(mut l, w)
             let pos = stream_reserve(mut l, root, w_val, ov_local)
@@ -712,16 +633,16 @@ fn stream_build(m: source.syntax.Module, c: check.Checked, mut l: Lower, args: s
     let cap = one(sub(m, c, mut l, m.args[start + 1].value)?)
     if l.cur == None { return Ok(None) }
     let cb = m.args[start + 2].value
-    let Some(item) = stream_cb_item(c, cb) else {
+    let Some(item) = check.stream_cb_item(c, cb) else {
         return refuse(m, cb, "expected a writer callback")
     }
-    if let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(item)] && indexed_width(m, name)? != 8 {
+    if let types.CompactRef(name: name, indexed: true, ..) = c.tys[int.widen(item)] && check.indexed_width(m, name)? != 8 {
         return refuse(m, cb, "a standalone indexed span is u64-wide but its element is held at a narrower width")
     }
     let zero = constant(mut l, 0)
     let one_v = constant(mut l, 1)
-    let width = stream_width(m, c, item)
-    let maximum = constant(mut l, stream_max(width))
+    let width = check.stream_width(m, c, item)
+    let maximum = constant(mut l, check.stream_max(width))
     let alloc_blk = block(mut l, 0)
     let overflow = block(mut l, 0)
     let join = block(mut l, 4)
@@ -773,12 +694,12 @@ fn dest_build_lower(m: source.syntax.Module, c: check.Checked, mut l: Lower, arg
     let cap = one(sub(m, c, mut l, m.args[start + 1].value)?)
     if l.cur == None { return Ok(None) }
     let cb = m.args[start + 2].value
-    let Some(item) = stream_cb_item(c, cb) else {
+    let Some(item) = check.stream_cb_item(c, cb) else {
         return refuse(m, cb, "expected a destination callback")
     }
     let zero = constant(mut l, 0)
     let one_v = constant(mut l, 1)
-    let maximum = constant(mut l, stream_max(stream_width(m, c, item)))
+    let maximum = constant(mut l, check.stream_max(check.stream_width(m, c, item)))
     let alloc_blk = block(mut l, 0)
     let overflow = block(mut l, 0)
     let join = block(mut l, 4)
@@ -850,8 +771,8 @@ fn dest_put_lower(
         Call(args: a, ..) => a,
         _ => return refuse(m, ctor_expr, "expected a construction literal"),
     }
-    let is_sum = stream_is_sum(m, name)
-    let width = stream_width(m, c, item)
+    let is_sum = check.stream_is_sum(m, name)
+    let width = check.stream_width(m, c, item)
     let mut child_ids: List[ir.ValueId] = ir.empty_list()
     let mut vals: List[ir.ValueId] = ir.empty_list()
     let mut widths: List[u64] = ir.empty_list()
@@ -874,7 +795,7 @@ fn dest_put_lower(
                 }
             }
         }
-        let w = compact_scalar_bytes(fty)
+        let w = check.compact_scalar_bytes(fty)
         ir.push(mut vals, one(v))
         ir.push(mut widths, w)
         ir.push(mut links, false)
@@ -1028,7 +949,7 @@ fn stream_close_text(mut l: Lower, frame: ir.ValueId, root: ir.ValueId, overflow
         branch(mut l, same, write, next)
         l.cur = Some(write)
         if n < 8 {
-            let max = constant(mut l, stream_max(n))
+            let max = constant(mut l, check.stream_max(n))
             let fits = compare(mut l, ir.Le, types.U64, len, max)
             let ok = block(mut l, 0)
             branch(mut l, fits, ok, overflow)
@@ -1106,7 +1027,7 @@ fn doc_stream_write(
         if item == types.STRING {
             stream_close_text(mut l, frame, root, overflow)
         } else {
-            let width = span_width(m, c, item)?
+            let width = check.span_width(m, c, item)?
             let fstart = read_word(mut l, frame, 1)
             let used = read_word(mut l, root, 2)
             let count = read_word(mut l, frame, 2)
@@ -1117,7 +1038,7 @@ fn doc_stream_write(
             let head_end = wrap(mut l, ir.Add, fstart, head)
             let payload = wrap(mut l, ir.Sub, used, head_end)
             if width < 8 {
-                let max = constant(mut l, stream_max(width))
+                let max = constant(mut l, check.stream_max(width))
                 let fits = compare(mut l, ir.Le, types.U64, payload, max)
                 let ok = block(mut l, 0)
                 branch(mut l, fits, ok, overflow)
@@ -1152,10 +1073,10 @@ fn doc_stream_write(
         jump(mut l, join, ir.dup(ok_args))
     } else if check.spelled(m, name, "append") {
         let cb = m.args[start + 1].value
-        let Some(el_item) = stream_cb_item(c, cb) else {
+        let Some(el_item) = check.stream_cb_item(c, cb) else {
             return refuse(m, cb, "expected a writer callback")
         }
-        let width = span_width(m, c, item)?
+        let width = check.span_width(m, c, item)?
         let elem_start = read_word(mut l, root, 2)
         let head = constant(mut l, 2 * width)
         let fstart = read_word(mut l, frame, 1)

@@ -44,6 +44,7 @@ type Writer {
     scopes: List[ActiveScope],
     erased_drops: u32,
     text_row: u32,
+    document_row: u32,
     output_live: bool,
     output_cleanup: u32,
     intrinsics: List[Bytes],
@@ -322,6 +323,7 @@ fn writer(base: u32) -> Writer {
         scopes: ir.empty_list(),
         erased_drops: 0,
         text_row: check.NONE,
+        document_row: check.NONE,
         output_live: false,
         output_cleanup: check.NONE,
         intrinsics: ir.empty_list(),
@@ -508,7 +510,8 @@ fn lower_body(
     }
     for k in 0u64 .. list.len(sig.params) {
         let t = sig.params[k]
-        if sig.modes[k] == source.syntax.TAKE && !empty_type(t) {
+        // A writer is lent for one build, so nothing here drops it.
+        if sig.modes[k] == source.syntax.TAKE && !empty_type(t) && !document_writer(c, t) {
             let reg = w.locals[k]
             if let Some(layout) = declared(c, ids, t) {
                 let at = declared_place(mut w, 1, reg, layout.row)
@@ -532,7 +535,8 @@ fn lower_body(
             }
             continue
         }
-        if sig.modes[k] != source.syntax.MUT || empty_type(t) {
+        let writes = document_writer(c, t) && c.local_mut[int.widen(base + ir.narrow(k))]
+        if sig.modes[k] != source.syntax.MUT && !writes || empty_type(t) {
             continue
         }
         if let Some(layout) = declared(c, ids, sig.params[k]) {
@@ -551,6 +555,7 @@ fn lower_body(
     w.borrowed = w.registers
     w.result = sig.result
     w.text_row = ids.text
+    w.document_row = ids.document
     if let Some(id) = lifted {
         let start: u64 = int.widen(source.syntax.token(m, c.lifted[int.widen(id)].token).span.start)
         for k in 0u64 .. list.len(m.units) {
@@ -606,14 +611,19 @@ fn return_value(
     site: u32,
 ) -> Result[(), Issue] {
     if let Some(layout) = declared(c, ids, w.result) {
-        let anchored = option.is_some(ir.map_get(ids.view_results, w.function))
+        let anchor = ir.map_get(ids.view_results, w.function)
+        let anchored = option.is_some(anchor)
+        let lends = match anchor {
+            Some(vr) => !vr.moves,
+            None => false,
+        }
         if !anchored && octets(c, w.result) && v < w.borrowed {
             return Error(Expression(site))
         }
         if v != check.NONE && !points_at(w, v, w.output) {
             let from = declared_place(mut w, 1, v, layout.row)
             let dst = w.output
-            if anchored {
+            if lends {
                 op(mut w, 24)
                 id(mut w, dst)
                 id(mut w, from)
@@ -1626,7 +1636,7 @@ fn expression_to(
                 return holder_field(m, c, ids, mut w, b, c.target[i], t)
             }
             let from = operand(m, c, ids, mut w, b)?
-            get_field(c, ids, mut w, from, 0, c.target[i], t)
+            part_value(m, c, ids, mut w, base_ty, from, 0, c.target[i], t)
         },
         Tuple(..) => construct(m, c, ids, mut w, x, output),
         Block(stmts: stmts, tail: tail, ..) => {
@@ -1641,7 +1651,11 @@ fn expression_to(
                 }
             }
             let v = if let Some(y) = tail {
-                expression_to(m, c, ids, mut w, y, output)?
+                if leaves_owner(m, c, w, y, mark, output) {
+                    take_local(m, c, ids, mut w, y, output)?
+                } else {
+                    expression_to(m, c, ids, mut w, y, output)?
+                }
             } else {
                 check.NONE
             }
@@ -1655,26 +1669,7 @@ fn expression_to(
                 return move_callable(m, c, ids, mut w, v, output)
             }
             if c.kind[int.widen(v.index)] == check.LOCAL {
-                clear_move_flag(mut w, c.target[int.widen(v.index)])
-                if w.normal
-                    && types.owns(m, c.tys, c.field_ty, t, 0)
-                    && !scoped_record(m, c, t)
-                    && option.is_none(resource_layout(c, ids, t)) {
-                    // Materialize the move before leaving the source scope. A
-                    // conditional drop still ends all loans of its old slot.
-                    let Some(layout) = declared(c, ids, t) else {
-                        return Error(Layout(t))
-                    }
-                    let value = expression(m, c, ids, mut w, v)?
-                    if output == check.NONE {
-                        return Ok(snapshot(mut w, layout, value))
-                    }
-                    if !points_at(w, value, output) {
-                        let src = declared_place(mut w, 1, value, layout.row)
-                        transfer(mut w, output, src)
-                    }
-                    return Ok(address_of(mut w, output, layout.row))
-                }
+                return take_local(m, c, ids, mut w, v, output)
             }
             expression(m, c, ids, mut w, v)
         },
@@ -1709,6 +1704,12 @@ fn expression_to(
             body: b,
             ..,
         ) if w.normal => bound_bytes_expr(m, c, ids, mut w, x, s, b, output),
+        Call(
+            callee: f,
+            args: args,
+            ..,
+        ) if w.normal
+            && document_kind(c.kind[i]) => document_call(m, c, ids, mut w, x, f, args, output),
         RegionBlock(body: b, ..) if w.normal => region_expr(m, c, ids, mut w, x, b, output),
         StepBound(
             size: s,

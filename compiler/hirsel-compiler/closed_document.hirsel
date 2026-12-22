@@ -7,6 +7,9 @@ const REGION_OPEN: u8 = 54
 
 const REGION_CLOSE: u8 = 55
 
+// The writer's code for a block that lives as long as its region.
+const REGION_BLOCK: u8 = 6
+
 fn region_expr(
     m: source.syntax.Module,
     c: check.Checked,
@@ -38,4 +41,1231 @@ fn region_expr(
     }
     let _ = ir.pop(mut w.scopes)
     Ok(value)
+}
+
+fn composite(t: u32) -> bool {
+    int.widen(t) >= types.FIRST_COMPOSITE
+}
+
+fn region_type(c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.RegionParam => true,
+        _ => false,
+    }
+}
+
+fn stream_role(c: check.Checked, t: u32) -> Option[u8] {
+    match c.tys[int.widen(t)] {
+        types.Stream(role: k, ..) => Some(k),
+        _ => None,
+    }
+}
+
+// A writer lends the state of the build it belongs to.
+fn document_writer(c: check.Checked, t: u32) -> bool {
+    stream_role(c, t) == Some(types.WRITER)
+}
+
+fn document_type(c: check.Checked, t: u32) -> bool {
+    match c.tys[int.widen(t)] {
+        types.CompactRef(..) => true,
+        _ => stream_role(c, t) == Some(types.BUILDER),
+    }
+}
+
+// The region token of the first document a type carries, or None when it
+// carries no document at all.
+fn document_region(m: source.syntax.Module, c: check.Checked, t: u32, depth: u32) -> Option[u32] {
+    if depth > 16 || !composite(t) {
+        return None
+    }
+    match c.tys[int.widen(t)] {
+        types.CompactRef(region: r, ..) => return Some(r),
+        types.Stream(role: k, region: r, ..) => return if k == types.BUILDER {
+            Some(r)
+        } else {
+            None
+        },
+        types.OptionViewOf(..)
+            | types.TupleOf(..)
+            | types.OptionOf(_)
+            | types.ResultOf(..)
+            | types.RecordOf(_)
+            | types.SumOf(_) => {},
+        _ => return None,
+    }
+    let tags = types.tags(m, c.tys, t)
+    let count = if tags == 0 {
+        1u32
+    } else {
+        tags
+    }
+    for arm in 0u32 .. count {
+        for part in layout_fields(m, c, t, arm) {
+            if let Some(r) = document_region(m, c, part, depth + 1) {
+                return Some(r)
+            }
+        }
+    }
+    None
+}
+
+fn holds_document(m: source.syntax.Module, c: check.Checked, t: u32, depth: u32) -> bool {
+    option.is_some(document_region(m, c, t, depth))
+}
+
+// The parameter whose bytes a returned document lies in: the region it names,
+// or the first argument that already carries that region.
+fn document_anchor(
+    m: source.syntax.Module,
+    c: check.Checked,
+    def: source.syntax.Function,
+    sig: check.Signature,
+    root: Option[u32],
+) -> u64 {
+    let absent = list.len(sig.params)
+    let Some(r) = root else {
+        return absent
+    }
+    for k in 0u64 .. absent {
+        let name = m.params[check.low(def.params) + k].name
+        if region_type(c, sig.params[k]) && check.same_name(m, name, r) {
+            return k
+        }
+    }
+    for k in 0u64 .. absent {
+        if document_region(m, c, sig.params[k], 0) == root {
+            return k
+        }
+    }
+    absent
+}
+
+fn document_fixed(row: u32, size: u64, align: u64) -> Fixed {
+    Fixed(row: row, logical: size, size: size, align: align, spare: empty_niche())
+}
+
+fn document_layout(c: check.Checked, mut ids: Indices, t: u32) -> Option[Fixed] {
+    let role = stream_role(c, t)
+    if !document_type(c, t) && role != Some(types.WRITER) && role != Some(types.CHILD) {
+        return None
+    }
+    if ids.document == check.NONE {
+        ids.document = add_row(mut ids, Plain)
+        ids.doc_root = add_row(mut ids, Plain)
+        ids.doc_child = add_row(mut ids, Plain)
+        let _ = text_layout(mut ids)
+        if ids.storage == check.NONE {
+            storage_layout(mut ids)
+        }
+        ids.work = 0
+    }
+    ir.map_insert(mut ids.regional, t, ())
+    Some(
+        if role == Some(types.WRITER) {
+            document_fixed(ids.doc_root, 72, 8)
+        } else if role == Some(types.CHILD) {
+            document_fixed(ids.doc_child, 1, 1)
+        } else {
+            document_fixed(ids.document, 40, 8)
+        },
+    )
+}
+
+// The row of a type that already has one under another region.
+fn regional_layout(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut ids: Indices,
+    t: u32,
+) -> Option[Fixed] {
+    ir.map_insert(mut ids.regional, t, ())
+    let name = check.normal_type(m, c, t)?
+    let Some(first) = ir.map_get(ids.regional_names, name) else {
+        ir.map_insert(mut ids.regional_names, take name, t)
+        return None
+    }
+    let layout = ir.dup(ir.map_get(ids.fixed, first)?)
+    bind_layout(mut ids.fixed, t, layout)
+    Some(layout)
+}
+
+fn document_shape(name: String, fields: List[(String, DataField)], is_scoped: bool) -> DataShape {
+    DataShape(
+        name: ir.dup(name),
+        cases: [DataCase(name: "", fields: ir.dup(fields))],
+        variant: false,
+        is_scoped: is_scoped,
+        word: None,
+        empty: false,
+        held: false,
+        sendable: false,
+    )
+}
+
+fn document_shapes(ids: Indices, mut shapes: Map[u32, DataShape]) {
+    if ids.document == check.NONE {
+        return
+    }
+    let octet = DataEdge(lists: 1, item: ScalarField(6))
+    let word = single(ScalarField(9))
+    ir.map_insert(
+        mut shapes,
+        ids.document,
+        document_shape(
+            "core@1/core/Document",
+            [("data", ViewEdge(ir.dup(octet))), ("pos", ir.dup(word)), ("len", ir.dup(word))],
+            true,
+        ),
+    )
+    ir.map_insert(
+        mut shapes,
+        ids.doc_root,
+        document_shape(
+            "core@1/core/DocumentBuild",
+            [
+                ("bytes", Edge(ir.dup(octet))),
+                ("marks", Edge(octet)),
+                ("cap", ir.dup(word)),
+                ("start", ir.dup(word)),
+                ("count", word),
+            ],
+            false,
+        ),
+    )
+    ir.map_insert(
+        mut shapes,
+        ids.doc_child,
+        document_shape("core@1/core/DocumentChild", [("done", single(ScalarField(6)))], false),
+    )
+}
+
+// A field of a synthetic record, which has no checked type to look up.
+fn document_place(mut w: Writer, base: u32, index: u32, row: u32) -> Result[u32, Issue] {
+    let dst = w.paths
+    w.paths += 1
+    ir.put_byte(mut w.addresses, 2u8)
+    ir.put_word_le(mut w.addresses, base)
+    ir.put_word_le(mut w.addresses, 1u32)
+    ir.put_byte(mut w.addresses, 1u8)
+    ir.put_word_le(mut w.addresses, index)
+    if row == check.NONE {
+        ir.put_bytes3(mut w.addresses, 0u8, 0, tag(types.U64)?)
+    } else {
+        bind_row(mut w.core.address_rows, dst, row)
+        ir.put_byte(mut w.addresses, 1u8)
+        ir.put_word_le(mut w.addresses, row)
+    }
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    Ok(dst)
+}
+
+fn document_word(mut w: Writer, base: u32, index: u32) -> Result[u32, Issue] {
+    let at = document_place(mut w, base, index, check.NONE)?
+    read(mut w, at, types.U64)
+}
+
+fn document_set(mut w: Writer, base: u32, index: u32, value: u32) -> Result[(), Issue] {
+    let at = document_place(mut w, base, index, check.NONE)?
+    write(mut w, at, value)
+    Ok(())
+}
+
+type Document: plain {
+    data: u32,
+    pos: u32,
+    len: u32,
+}
+
+fn document_at(mut w: Writer, at: u32) -> Result[Document, Issue] {
+    let data = document_place(mut w, at, 0, 0)?
+    let pos = document_word(mut w, at, 1)?
+    let len = document_word(mut w, at, 2)?
+    Ok(Document(data: data, pos: pos, len: len))
+}
+
+fn document_of(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[Document, Issue] {
+    let ptr = expression(m, c, ids, mut w, x)?
+    let at = declared_place(mut w, 1, ptr, ids.document)
+    document_at(mut w, at)
+}
+
+fn lend_document(ids: Indices, mut w: Writer, at: u32, doc: Document) -> Result[(), Issue] {
+    let data = document_place(mut w, at, 0, 0)?
+    op(mut w, 24)
+    id(mut w, data)
+    id(mut w, doc.data)
+    byte(mut w, 0)
+    byte(mut w, 2)
+    document_set(mut w, at, 1, doc.pos)?
+    document_set(mut w, at, 2, doc.len)
+}
+
+fn document_value(ids: Indices, mut w: Writer, output: u32, doc: Document) -> Result[u32, Issue] {
+    let at = if output == check.NONE {
+        declared_slot(mut w, ids.document, 40)
+    } else {
+        output
+    }
+    lend_document(ids, mut w, at, doc)?
+    Ok(address_of(mut w, at, ids.document))
+}
+
+fn sum_of(mut w: Writer, a: u32, b: u32) -> Result[u32, Issue] {
+    let (value, _) = arithmetic(mut w, 0, a, b, false)?
+    Ok(value)
+}
+
+fn plus(mut w: Writer, a: u32, n: u64) -> Result[u32, Issue] {
+    let right = literal(mut w, types.U64, n)?
+    sum_of(mut w, a, right)
+}
+
+fn less(mut w: Writer, a: u32, b: u32) -> Result[u32, Issue] {
+    let (value, _) = arithmetic(mut w, 1, a, b, false)?
+    Ok(value)
+}
+
+fn width_type(width: u64) -> u32 {
+    if width == 1 {
+        types.U8
+    } else if width == 2 {
+        types.U16
+    } else if width == 4 {
+        types.U32
+    } else {
+        types.U64
+    }
+}
+
+fn document_le(mut w: Writer, data: u32, pos: u32, width: u64) -> Result[u32, Issue] {
+    let ty = width_type(width)
+    let at = word_at(mut w, data, pos, ty)?
+    let value = read(mut w, at, ty)?
+    widen_unsigned(mut w, value, ty, types.U64)
+}
+
+fn store_le(mut w: Writer, data: u32, pos: u32, width: u64, value: u32) -> Result[(), Issue] {
+    let ty = width_type(width)
+    let mut word = value
+    if width != 8 {
+        word = register(mut w, ty)?
+        op(mut w, 7)
+        id(mut w, word)
+        byte(mut w, 0)
+        id(mut w, value)
+        byte(mut w, 1)
+    }
+    let at = word_at(mut w, data, pos, ty)?
+    write(mut w, at, word)
+    Ok(())
+}
+
+fn document_string(ids: Indices, mut w: Writer, doc: Document) -> Result[u32, Issue] {
+    let dst = declared_slot(mut w, ids.text, 24)
+    let all = header_word(mut w, doc.data, 1)?
+    let hi = sum_of(mut w, doc.pos, doc.len)?
+    let ordered = binary(mut w, source.syntax.LE, types.U64, doc.pos, hi)?
+    let within = binary(mut w, source.syntax.LE, types.U64, hi, all)?
+    let valid = combine(mut w, 7, types.BOOL, ordered, within)?
+    let yes = block(mut w)
+    let no = block(mut w)
+    split(mut w, valid, yes, no)
+    start(mut w, no, 0)
+    end(mut w, 68)
+    start(mut w, yes, 0)
+    op(mut w, 52)
+    id(mut w, dst)
+    byte(mut w, 2)
+    id(mut w, doc.data)
+    id(mut w, doc.pos)
+    id(mut w, hi)
+    Ok(address_of(mut w, dst, ids.text))
+}
+
+// Allocate `size` bytes in a region, as a list that already has that length.
+fn region_bytes(ids: Indices, mut w: Writer, region_at: u32, size: u32) -> Result[u32, Issue] {
+    let one = literal(mut w, types.U64, 1)?
+    let (price, invalid) = price_bytes(mut w, size, one, true, check.NONE)?
+    let null = pointer(mut w, ids.storage)
+    op(mut w, 0)
+    id(mut w, null)
+    operand_bits(mut w, 0u64)
+    let data = pointer(mut w, ids.storage)
+    let available = register(mut w, types.U64)?
+    let entry = register(mut w, types.U64)?
+    op(mut w, 19)
+    id(mut w, data)
+    id(mut w, available)
+    byte(mut w, 1)
+    id(mut w, entry)
+    byte(mut w, REGION_BLOCK)
+    byte(mut w, 2)
+    id(mut w, region_at)
+    id(mut w, price)
+    byte(mut w, 1)
+    id(mut w, invalid)
+    byte(mut w, 0)
+    id(mut w, size)
+    operand_bits(mut w, 8u64)
+    let got = binary(mut w, source.syntax.NE, types.U64, data, null)?
+    let ok = block(mut w)
+    let refused = block(mut w)
+    split(mut w, got, ok, refused)
+    start(mut w, refused, 0)
+    end(mut w, 69)
+    byte(mut w, 4)
+    id(mut w, price)
+    id(mut w, available)
+    failure_edge(mut w)
+    start(mut w, ok, 0)
+    let dst = declared_slot(mut w, 0, 24)
+    op(mut w, 52)
+    id(mut w, dst)
+    byte(mut w, 1)
+    id(mut w, data)
+    id(mut w, size)
+    id(mut w, size)
+    Ok(dst)
+}
+
+// Copy `count` bytes of a list or string, which may be none at all.
+fn copy_bytes(
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    at: u32,
+    origin: u32,
+    count: u32,
+) -> Result[(), Issue] {
+    let zero = literal(mut w, types.U64, 0)?
+    let present = binary(mut w, source.syntax.NE, types.U64, count, zero)?
+    let some = block(mut w)
+    let done = block(mut w)
+    split(mut w, present, some, done)
+    start(mut w, some, 0)
+    let from = word_at(mut w, origin, zero, types.U8)?
+    copy_range(ids, mut w, dst, at, from, count)?
+    jump_to(mut w, done)
+    Ok(())
+}
+
+// The state of one build: its bytes, the offsets of open spans, the byte
+// limit, and the start and count of the innermost open frame.
+type Build: plain {
+    root: u32,
+    fail: u32,
+}
+
+fn build_list(mut w: Writer, b: Build, index: u32) -> Result[(u32, u32), Issue] {
+    let at = document_place(mut w, b.root, index, 0)?
+    let used = header_word(mut w, at, 1)?
+    Ok((at, used))
+}
+
+fn grow_to(mut w: Writer, at: u32, used: u32) -> Result[(), Issue] {
+    let size = place(mut w, 2, at, Some(1), types.U64)?
+    write(mut w, size, used)
+    Ok(())
+}
+
+// Make room for `need` more bytes, or leave for the overflow arm.
+fn build_room(ids: Indices, mut w: Writer, b: Build, need: u32) -> Result[u32, Issue] {
+    let (at, used) = build_list(mut w, b, 0)?
+    let cap = document_word(mut w, b.root, 2)?
+    let left = less(mut w, cap, used)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, need, left)?
+    let ok = block(mut w)
+    split(mut w, fits, ok, b.fail)
+    start(mut w, ok, 0)
+    let ptr = address_of(mut w, at, 0)
+    reserve_bytes(mut w, ids, ptr, need)?
+    Ok(used)
+}
+
+fn append_le(ids: Indices, mut w: Writer, b: Build, width: u64, value: u32) -> Result[u32, Issue] {
+    let need = literal(mut w, types.U64, width)?
+    let used = build_room(ids, mut w, b, need)?
+    let at = document_place(mut w, b.root, 0, 0)?
+    store_le(mut w, at, used, width, value)?
+    let next = sum_of(mut w, used, need)?
+    grow_to(mut w, at, next)?
+    Ok(used)
+}
+
+fn append_text(ids: Indices, mut w: Writer, b: Build, text: u32) -> Result[(), Issue] {
+    let n = string_length(mut w, ids, text)?
+    let used = build_room(ids, mut w, b, n)?
+    let at = document_place(mut w, b.root, 0, 0)?
+    let from = declared_place(mut w, 1, text, ids.text)
+    copy_bytes(ids, mut w, at, used, from, n)?
+    let next = sum_of(mut w, used, n)?
+    grow_to(mut w, at, next)
+}
+
+fn append_scalar(ids: Indices, mut w: Writer, b: Build, ch: u32) -> Result[(), Issue] {
+    let c32 = widen_unsigned(mut w, ch, types.CHAR, types.U32)?
+    let c64 = widen_unsigned(mut w, c32, types.U32, types.U64)?
+    let n = utf8_len_word(mut w, c64)?
+    let used = build_room(ids, mut w, b, n)?
+    let at = document_place(mut w, b.root, 0, 0)?
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let commit = block(mut w)
+    let mut j = range_head(mut w, zero, n, commit)?
+    let octet = utf8_byte_word(mut w, c64, n, j.result)?
+    let pos = sum_of(mut w, used, j.result)?
+    let to = word_at(mut w, at, pos, types.U8)?
+    write(mut w, to, octet)
+    advance(mut w, mut j, one)?
+    start(mut w, commit, 0)
+    let next = sum_of(mut w, used, n)?
+    grow_to(mut w, at, next)
+}
+
+fn within_width(mut w: Writer, b: Build, value: u32, limit: u64) -> Result[(), Issue] {
+    let max = literal(mut w, types.U64, limit)?
+    let fits = binary(mut w, source.syntax.LE, types.U64, value, max)?
+    let ok = block(mut w)
+    split(mut w, fits, ok, b.fail)
+    start(mut w, ok, 0)
+    Ok(())
+}
+
+// Text is framed by its length, whose width its holder chooses. A writer
+// can cross a call, so the frame records that width in place of a count.
+fn close_text(mut w: Writer, b: Build) -> Result[(), Issue] {
+    let (at, used) = build_list(mut w, b, 0)?
+    let opened = document_word(mut w, b.root, 3)?
+    let width = document_word(mut w, b.root, 4)?
+    let body = sum_of(mut w, opened, width)?
+    let n = less(mut w, used, body)?
+    let done = block(mut w)
+    for size in [2u64, 4] {
+        let want = literal(mut w, types.U64, size)?
+        let same = binary(mut w, source.syntax.EQ, types.U64, width, want)?
+        let yes = block(mut w)
+        let no = block(mut w)
+        split(mut w, same, yes, no)
+        start(mut w, yes, 0)
+        within_width(mut w, b, n, check.stream_max(size))?
+        store_le(mut w, at, opened, size, n)?
+        end(mut w, 64)
+        edge(mut w, done)
+        start(mut w, no, 0)
+    }
+    store_le(mut w, at, opened, 8, n)?
+    jump_to(mut w, done)
+    Ok(())
+}
+
+fn close_span(ids: Indices, mut w: Writer, b: Build, width: u64) -> Result[(), Issue] {
+    let (_, used) = build_list(mut w, b, 0)?
+    let opened = document_word(mut w, b.root, 3)?
+    let count = document_word(mut w, b.root, 4)?
+    let body = plus(mut w, opened, 2 * width)?
+    let payload = less(mut w, used, body)?
+    if width < 8 {
+        within_width(mut w, b, payload, check.stream_max(width))?
+    }
+    let stride = literal(mut w, types.U64, width)?
+    let (trailer, _) = arithmetic(mut w, 2, count, stride, false)?
+    let table = build_room(ids, mut w, b, trailer)?
+    let at = document_place(mut w, b.root, 0, 0)?
+    store_le(mut w, at, opened, width, count)?
+    let second = sum_of(mut w, opened, stride)?
+    store_le(mut w, at, second, width, payload)?
+    let (marks, held) = build_list(mut w, b, 1)?
+    let eight = literal(mut w, types.U64, 8)?
+    let (mine, _) = arithmetic(mut w, 2, count, eight, false)?
+    let base = less(mut w, held, mine)?
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let done = block(mut w)
+    let mut j = range_head(mut w, zero, count, done)?
+    step(mut w)
+    let (off, _) = arithmetic(mut w, 2, j.result, eight, false)?
+    let from = sum_of(mut w, base, off)?
+    let rel = document_le(mut w, marks, from, 8)?
+    let (slot_at, _) = arithmetic(mut w, 2, j.result, stride, false)?
+    let to = sum_of(mut w, table, slot_at)?
+    store_le(mut w, at, to, width, rel)?
+    advance(mut w, mut j, one)?
+    start(mut w, done, 0)
+    let next = sum_of(mut w, table, trailer)?
+    grow_to(mut w, at, next)?
+    grow_to(mut w, marks, base)
+}
+
+// Open the frame of one child, run its callback, and put the frame of its
+// parent back. A child that overflows ends the whole build.
+fn build_child(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    b: Build,
+    width: u64,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    let Some(item) = check.stream_cb_item(c, x) else {
+        return Error(Expression(x.index))
+    }
+    let opened = document_word(mut w, b.root, 3)?
+    let count = document_word(mut w, b.root, 4)?
+    let zero = literal(mut w, types.U64, 0)?
+    if item == types.STRING {
+        let at = append_le(ids, mut w, b, width, zero)?
+        let size = literal(mut w, types.U64, width)?
+        document_set(mut w, b.root, 3, at)?
+        document_set(mut w, b.root, 4, size)?
+    } else if check.stream_is_indexed(c, item) {
+        let Ok(word) = check.span_width(m, c, item) else {
+            return Error(Layout(item))
+        }
+        let at = append_le(ids, mut w, b, word, zero)?
+        let _ = append_le(ids, mut w, b, word, zero)?
+        document_set(mut w, b.root, 3, at)?
+        document_set(mut w, b.root, 4, zero)?
+    }
+    let mark = list.len(w.owned_text)
+    let (kind, callee, number) = callback_target(m, c, ids, mut w, c.types[int.widen(x.index)], x)?
+    let sig = ir.dup(ids.callables[int.widen(number - ids.direct)].1)
+    let ptr = address_of(mut w, b.root, ids.doc_root)
+    let none = source.syntax.Range(start: 0, len: 0)
+    let value = prepared_call(m, c, ids, mut w, kind, callee, number, sig, none, [ptr], check.NONE)?
+    release_text(mut w, mark)
+    let Some(layout) = declared(c, ids, sig.result) else {
+        return Error(Layout(sig.result))
+    }
+    let ok = block(mut w)
+    tag_test(mut w, value, layout.row, 0, ok, b.fail)?
+    start(mut w, ok, 0)
+    document_set(mut w, b.root, 3, opened)?
+    document_set(mut w, b.root, 4, count)
+}
+
+// Fill `dst` with the overflow error of a stream result.
+fn overflowed(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    t: u32,
+) -> Result[(), Issue] {
+    let types.ResultOf(err: err, ..) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    set_case(mut w, dst, 1)
+    if empty_type(err) {
+        return Ok(())
+    }
+    let at = field_place(c, ids, mut w, dst, 1, 0, err)?
+    if option.is_some(declared(c, ids, err)) {
+        set_case(mut w, at, 0)
+        return Ok(())
+    }
+    let zero = literal(mut w, field_carrier(ids, err), 0)?
+    write(mut w, at, zero)
+    Ok(())
+}
+
+fn build_document(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ResultOf(ok: built, ..) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let owner = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    let cap = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    let child = check.arg(m, args, 2).value
+    let Some(item) = check.stream_cb_item(c, child) else {
+        return Error(Expression(child.index))
+    }
+    if check.stream_is_indexed(c, item) && check.span_width(m, c, item) != Ok(8) {
+        return Error(Expression(child.index))
+    }
+    let width = check.stream_width(m, c, item)
+    step(mut w)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let zero = literal(mut w, types.U64, 0)?
+    let root = declared_slot(mut w, ids.doc_root, 72)
+    for k in 0u32 .. 2 {
+        let at = document_place(mut w, root, k, 0)?
+        let _ = empty_sequence(mut w, at, 0)
+    }
+    document_set(mut w, root, 2, cap)?
+    document_set(mut w, root, 3, zero)?
+    document_set(mut w, root, 4, zero)?
+    let mark = list.len(w.owned_text)
+    let ptr = address_of(mut w, root, ids.doc_root)
+    track_place_owner(mut w, check.NONE, ptr, root, ids.doc_root)?
+    let b = Build(root: root, fail: block(mut w))
+    let done = block(mut w)
+    within_width(mut w, b, cap, check.stream_max(width))?
+    build_child(m, c, ids, mut w, b, width, child)?
+    let (from, used) = build_list(mut w, b, 0)?
+    // A region block is never empty, even for a build that wrote nothing.
+    let size = plus(mut w, used, 1)?
+    let kept = region_bytes(ids, mut w, owner, size)?
+    grow_to(mut w, kept, used)?
+    copy_bytes(ids, mut w, kept, zero, from, used)?
+    set_case(mut w, dst, 0)
+    let at = field_place(c, ids, mut w, dst, 0, 0, built)?
+    let data = document_place(mut w, at, 0, 0)?
+    transfer(mut w, data, kept)
+    if item == types.STRING {
+        let eight = literal(mut w, types.U64, 8)?
+        let n = less(mut w, used, eight)?
+        document_set(mut w, at, 1, eight)?
+        document_set(mut w, at, 2, n)?
+    } else {
+        document_set(mut w, at, 1, zero)?
+        document_set(mut w, at, 2, zero)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, b.fail, 0)
+    overflowed(c, ids, mut w, dst, t)?
+    jump_to(mut w, done)
+    release_text(mut w, mark)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// Evaluate a string that only this write reads, and drop it on both ways out.
+fn write_text(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    b: Build,
+    x: source.syntax.ExprId,
+    width: Option[u64],
+) -> Result[(), Issue] {
+    let mark = list.len(w.owned_text)
+    let text = expression(m, c, ids, mut w, x)?
+    lend_text(m, mut w, x, text)
+    let held = list.len(w.owned_text) != mark
+    let inner = if held {
+        Build(root: b.root, fail: block(mut w))
+    } else {
+        b
+    }
+    if let Some(n) = width {
+        let size = string_length(mut w, ids, text)?
+        within_width(mut w, inner, size, check.stream_max(n) - n)?
+        let _ = append_le(ids, mut w, inner, n, size)?
+    }
+    append_text(ids, mut w, inner, text)?
+    if held {
+        let live = block(mut w)
+        end(mut w, 64)
+        edge(mut w, live)
+        start(mut w, inner.fail, 0)
+        exit_scopes(mut w, mark, list.len(w.scopes))
+        end(mut w, 64)
+        edge(mut w, b.fail)
+        start(mut w, live, 0)
+    }
+    release_text(mut w, mark)
+    Ok(())
+}
+
+fn write_literal(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    b: Build,
+    item: u32,
+    x: source.syntax.ExprId,
+) -> Result[(), Issue] {
+    let args = match source.syntax.expr(m, x) {
+        Name(..) => source.syntax.Range(start: 0, len: 0),
+        Call(args: a, ..) => a,
+        _ => return Error(Expression(x.index)),
+    }
+    let types.CompactRef(name: name, indexed: false, ..) = c.tys[int.widen(item)] else {
+        return Error(Expression(x.index))
+    }
+    let width = check.stream_width(m, c, item)
+    if check.stream_is_sum(m, name) {
+        let arm = literal(mut w, types.U64, int.widen(c.target[int.widen(x.index)]))?
+        let _ = append_le(ids, mut w, b, 1, arm)?
+    }
+    for j in check.low(args) .. check.high(args) {
+        let field = m.args[j].value
+        let at: u64 = int.widen(field.index)
+        let ty = c.types[at]
+        if c.kind[at] == check.STREAM_LITERAL {
+            let Call(args: inner, ..) = source.syntax.expr(m, field) else {
+                return Error(Expression(field.index))
+            }
+            if inner.len != 1 {
+                return Error(Expression(field.index))
+            }
+            build_child(m, c, ids, mut w, b, width, check.arg(m, inner, 0).value)?
+        } else if ty == types.STRING {
+            write_text(m, c, ids, mut w, b, field, Some(width))?
+        } else if types.is_integer(ty)
+            || types.is_float(ty)
+            || ty == types.BOOL
+            || ty == types.CHAR {
+            let value = expression(m, c, ids, mut w, field)?
+            let need = literal(mut w, types.U64, check.compact_scalar_bytes(ty))?
+            let used = build_room(ids, mut w, b, need)?
+            let data = document_place(mut w, b.root, 0, 0)?
+            let to = word_at(mut w, data, used, ty)?
+            write(mut w, to, value)
+            let next = sum_of(mut w, used, need)?
+            grow_to(mut w, data, next)?
+        } else {
+            return Error(Expression(field.index))
+        }
+        if w.terminated {
+            return Error(Expression(field.index))
+        }
+    }
+    Ok(())
+}
+
+fn write_document(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    callee: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let name = match source.syntax.expr(m, callee) {
+        Name(token: n) => n,
+        Field(name: n, ..) => n,
+        _ => return Error(Expression(x.index)),
+    }
+    let t = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let types.ResultOf(ok: made, ..) = c.tys[int.widen(t)] else {
+        return Error(Layout(t))
+    }
+    let writer_x = check.arg(m, args, 0).value
+    let types.Stream(item: item, ..) = c.tys[int.widen(c.types[int.widen(writer_x.index)])] else {
+        return Error(Expression(writer_x.index))
+    }
+    let ptr = expression(m, c, ids, mut w, writer_x)?
+    let root = declared_place(mut w, 1, ptr, ids.doc_root)
+    step(mut w)
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let b = Build(root: root, fail: block(mut w))
+    let done = block(mut w)
+    let emits = check.spelled(m, name, "emit")
+    if check.spelled(m, name, "push") || emits && item == types.STRING {
+        write_text(m, c, ids, mut w, b, check.arg(m, args, 1).value, None)?
+        if emits {
+            close_text(mut w, b)?
+        }
+    } else if check.spelled(m, name, "scalar") {
+        let ch = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+        append_scalar(ids, mut w, b, ch)?
+    } else if check.spelled(m, name, "close") && item == types.STRING {
+        close_text(mut w, b)?
+    } else if check.spelled(m, name, "close") || check.spelled(m, name, "append") {
+        let Ok(width) = check.span_width(m, c, item) else {
+            return Error(Layout(item))
+        }
+        if check.spelled(m, name, "close") {
+            close_span(ids, mut w, b, width)?
+        } else {
+            let (_, used) = build_list(mut w, b, 0)?
+            let opened = document_word(mut w, b.root, 3)?
+            let body = plus(mut w, opened, 2 * width)?
+            let rel = less(mut w, used, body)?
+            let (marks, held) = build_list(mut w, b, 1)?
+            let eight = literal(mut w, types.U64, 8)?
+            let list_ptr = address_of(mut w, marks, 0)
+            reserve_bytes(mut w, ids, list_ptr, eight)?
+            store_le(mut w, marks, held, 8, rel)?
+            let next = sum_of(mut w, held, eight)?
+            grow_to(mut w, marks, next)?
+            let count = document_word(mut w, b.root, 4)?
+            let more = plus(mut w, count, 1)?
+            document_set(mut w, b.root, 4, more)?
+            build_child(m, c, ids, mut w, b, width, check.arg(m, args, 1).value)?
+        }
+    } else if emits {
+        write_literal(m, c, ids, mut w, b, item, check.arg(m, args, 1).value)?
+    } else {
+        return Error(Expression(x.index))
+    }
+    set_case(mut w, dst, 0)
+    if stream_role(c, made) == Some(types.CHILD) {
+        let at = field_place(c, ids, mut w, dst, 0, 0, made)?
+        child_token(mut w, at)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, b.fail, 0)
+    overflowed(c, ids, mut w, dst, t)?
+    jump_to(mut w, done)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn child_token(mut w: Writer, base: u32) -> Result[(), Issue] {
+    let dst = w.paths
+    w.paths += 1
+    ir.put_byte(mut w.addresses, 2u8)
+    ir.put_word_le(mut w.addresses, base)
+    ir.put_word_le(mut w.addresses, 1u32)
+    ir.put_byte(mut w.addresses, 1u8)
+    ir.put_word_le(mut w.addresses, 0u32)
+    ir.put_bytes3(mut w.addresses, 0u8, 0, tag(types.U8)?)
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    let zero = literal(mut w, types.U8, 0)?
+    write(mut w, dst, zero)
+    Ok(())
+}
+
+// One stored field of a compact record or variant, whose bytes start at
+// `start`. Everything before the last field has a size known from its type
+// or its own length prefix.
+fn document_part(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    from: u32,
+    arm: u32,
+    k: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    let types.CompactRef(name: name, ..) = c.tys[int.widen(base)] else {
+        return Error(Layout(base))
+    }
+    let mut unit = 0u32
+    let mut fields = source.syntax.Range(start: 0, len: 0)
+    for r in m.records {
+        if r.name == name {
+            unit = r.unit
+            fields = r.fields
+        }
+    }
+    let is_sum = check.stream_is_sum(m, name)
+    for s in m.sums {
+        if s.name == name {
+            unit = s.unit
+            fields = m.variants[check.low(s.variants) + int.widen(arm)].fields
+        }
+    }
+    let width = check.stream_width(m, c, base)
+    let doc = document_at(mut w, from)?
+    let mut pos = if is_sum {
+        plus(mut w, doc.pos, 1)?
+    } else {
+        doc.pos
+    }
+    for j in 0u32 .. fields.len {
+        let field = m.fields[check.low(fields) + int.widen(j)].ty
+        let found = j == k
+        if let Some(scalar) = check.compact_scalar_type(m, unit, field) {
+            if found {
+                let at = word_at(mut w, doc.data, pos, scalar)?
+                return read(mut w, at, scalar)
+            }
+            pos = plus(mut w, pos, check.compact_scalar_bytes(scalar))?
+        } else if check.link_target(m, unit, field, unit) != None {
+            if found {
+                let back = document_le(mut w, doc.data, pos, width)?
+                let at = less(mut w, pos, back)?
+                return document_value(
+                    ids,
+                    mut w,
+                    check.NONE,
+                    Document(data: doc.data, pos: at, len: doc.len),
+                )
+            }
+            pos = plus(mut w, pos, width)?
+        } else if check.compact_projection(m, unit, field, unit)
+            == Some((source.syntax.NO_TOKEN, None)) {
+            let n = document_le(mut w, doc.data, pos, width)?
+            let body = plus(mut w, pos, width)?
+            if found {
+                let part = Document(data: doc.data, pos: body, len: n)
+                return if t == types.STRING {
+                    document_string(ids, mut w, part)
+                } else {
+                    document_value(ids, mut w, check.NONE, part)
+                }
+            }
+            pos = sum_of(mut w, body, n)?
+        } else if found {
+            return document_value(
+                ids,
+                mut w,
+                check.NONE,
+                Document(data: doc.data, pos: pos, len: doc.len),
+            )
+        } else {
+            return Error(Layout(base))
+        }
+    }
+    Error(Layout(base))
+}
+
+fn part_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    base: u32,
+    from: u32,
+    arm: u32,
+    index: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    if composite(base) && document_type(c, base) {
+        return document_part(m, c, ids, mut w, base, from, arm, index, t)
+    }
+    get_field(c, ids, mut w, from, arm, index, t)
+}
+
+fn document_element(mut w: Writer, doc: Document, i: u32, width: u64) -> Result[u32, Issue] {
+    let length = plus(mut w, doc.pos, width)?
+    let size = document_le(mut w, doc.data, length, width)?
+    let body = plus(mut w, doc.pos, 2 * width)?
+    let table = sum_of(mut w, body, size)?
+    let stride = literal(mut w, types.U64, width)?
+    let (index, _) = arithmetic(mut w, 2, i, stride, false)?
+    let entry = sum_of(mut w, table, index)?
+    let offset = document_le(mut w, doc.data, entry, width)?
+    sum_of(mut w, body, offset)
+}
+
+fn document_iteration(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    r: source.syntax.ExprId,
+    body: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let t = c.types[int.widen(r.index)]
+    let Ok(width) = check.span_width(m, c, t) else {
+        return Error(Layout(t))
+    }
+    let doc = document_of(m, c, ids, mut w, r)?
+    let to = document_le(mut w, doc.data, doc.pos, width)?
+    let zero = literal(mut w, types.U64, 0)?
+    let cursor = slot(mut w, types.U64)?
+    write(mut w, cursor, zero)
+    let head = block(mut w)
+    let enter = block(mut w)
+    let step_next = block(mut w)
+    let done = block(mut w)
+    jump_to(mut w, head)
+    let index = read(mut w, cursor, types.U64)?
+    let more = binary(mut w, source.syntax.LT, types.U64, index, to)?
+    split(mut w, more, enter, done)
+    start(mut w, enter, 0)
+    let mark = list.len(w.owned_text)
+    let pos = document_element(mut w, doc, index, width)?
+    let elem = document_value(
+        ids,
+        mut w,
+        check.NONE,
+        Document(data: doc.data, pos: pos, len: doc.len),
+    )?
+    bind_parts(m, c, ids, mut w, p, elem, r.index)?
+    let outer = w.iteration
+    w
+        .iteration = Some(Iteration(
+        head: step_next,
+        exit: done,
+        mark: mark,
+        scope_mark: list.len(w.scopes),
+        limit_counter: check.NONE,
+        limit_bound: check.NONE,
+    ))
+    let _ = expression(m, c, ids, mut w, body)?
+    w.iteration = outer
+    if !w.terminated {
+        end(mut w, 64)
+        edge(mut w, step_next)
+    }
+    start(mut w, step_next, 0)
+    step(mut w)
+    let cur = read(mut w, cursor, types.U64)?
+    let next = plus(mut w, cur, 1)?
+    write(mut w, cursor, next)
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, done, 0)
+    Ok(check.NONE)
+}
+
+// Whether a checked call reads or writes compact documents.
+fn document_kind(kind: u8) -> bool {
+    kind == check.BUILD_STREAM
+        || kind == check.STREAM_WRITE
+        || kind == check.STREAM_FINISH
+        || kind == check.SEQ_LEN
+        || kind == check.INDEXED_GET
+        || kind == check.TEXT_AS_STRING
+        || kind == check.TEXT_COPY_IN
+}
+
+fn document_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    callee: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let kind = c.kind[int.widen(x.index)]
+    if kind == check.BUILD_STREAM {
+        return build_document(m, c, ids, mut w, x, args, output)
+    }
+    if kind == check.STREAM_WRITE {
+        return write_document(m, c, ids, mut w, x, callee, args, output)
+    }
+    let first = check.arg(m, args, 0).value
+    // Everything a build leaves in its region is already in final form.
+    if kind == check.STREAM_FINISH {
+        let ptr = expression(m, c, ids, mut w, first)?
+        step(mut w)
+        return Ok(ptr)
+    }
+    if kind == check.TEXT_COPY_IN {
+        let owner = expression(m, c, ids, mut w, first)?
+        let second = check.arg(m, args, 1).value
+        let mark = list.len(w.owned_text)
+        let text = expression(m, c, ids, mut w, second)?
+        lend_text(m, mut w, second, text)
+        step(mut w)
+        let n = string_length(mut w, ids, text)?
+        let eight = literal(mut w, types.U64, 8)?
+        let zero = literal(mut w, types.U64, 0)?
+        let size = sum_of(mut w, n, eight)?
+        let kept = region_bytes(ids, mut w, owner, size)?
+        store_le(mut w, kept, zero, 8, n)?
+        let from = declared_place(mut w, 1, text, ids.text)
+        copy_bytes(ids, mut w, kept, eight, from, n)?
+        let dst = if output == check.NONE {
+            declared_slot(mut w, ids.document, 40)
+        } else {
+            output
+        }
+        let data = document_place(mut w, dst, 0, 0)?
+        transfer(mut w, data, kept)
+        document_set(mut w, dst, 1, eight)?
+        document_set(mut w, dst, 2, n)?
+        release_text(mut w, mark)
+        return Ok(address_of(mut w, dst, ids.document))
+    }
+    let t = c.types[int.widen(first.index)]
+    if !composite(t) || !document_type(c, t) {
+        return Error(Expression(x.index))
+    }
+    let doc = document_of(m, c, ids, mut w, first)?
+    if kind == check.TEXT_AS_STRING {
+        step(mut w)
+        return document_string(ids, mut w, doc)
+    }
+    if kind == check.SEQ_LEN && !check.stream_is_indexed(c, t) {
+        step(mut w)
+        return Ok(doc.len)
+    }
+    let Ok(width) = check.span_width(m, c, t) else {
+        return Error(Layout(t))
+    }
+    if kind == check.SEQ_LEN {
+        step(mut w)
+        return document_le(mut w, doc.data, doc.pos, width)
+    }
+    let index = expression(m, c, ids, mut w, check.arg(m, args, 1).value)?
+    step(mut w)
+    let found = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, found) else {
+        return Error(Layout(found))
+    }
+    let types.OptionViewOf(payload: item, ..) = c.tys[int.widen(found)] else {
+        return Error(Layout(found))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let n = document_le(mut w, doc.data, doc.pos, width)?
+    let present = binary(mut w, source.syntax.LT, types.U64, index, n)?
+    let some = block(mut w)
+    let none = block(mut w)
+    let done = block(mut w)
+    split(mut w, present, some, none)
+    start(mut w, none, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, some, 0)
+    let pos = document_element(mut w, doc, index, width)?
+    set_case(mut w, dst, 1)
+    let at = field_place(c, ids, mut w, dst, 1, 0, item)?
+    lend_document(ids, mut w, at, Document(data: doc.data, pos: pos, len: doc.len))?
+    jump_to(mut w, done)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+// Compact text compares by its bytes.
+fn document_relation(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    operator: u8,
+    left: source.syntax.ExprId,
+    right: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let x = document_of(m, c, ids, mut w, left)?
+    let y = document_of(m, c, ids, mut w, right)?
+    let a = document_string(ids, mut w, x)?
+    let b = document_string(ids, mut w, y)?
+    if operator == source.syntax.EQ || operator == source.syntax.NE {
+        return key_equality(m, c, ids, mut w, operator, types.STRING, a, b)
+    }
+    key_ordering(m, c, ids, mut w, operator, types.STRING, a, b)
 }
