@@ -7,7 +7,7 @@ API, and that API is what other packages use. A call into native code takes a `F
 capability that only an entry grant makes. Arguments and results are fixed-width scalars,
 call-scoped loans of scalar lists and opaque handles that the run checks before every call.
 A call either runs on the host stack or, when declared `waits`, on a helper thread while its
-task is parked. An interface may pin its calls to one OS thread. An archive imports only
+task is parked, except that a root task alone in its run makes the call itself. An interface may pin its calls to one OS thread. An archive imports only
 the audited symbols of the system libraries its manifest row declares. A unit whose static
 closure reaches native code is never recorded or replayed (FFI-8): a native-reaching root
 has no recording build, while a recordable root may spawn native-reaching helper units that
@@ -620,7 +620,7 @@ rules already hold a call's arguments: a view argument's place is frozen
 arguments are refused ([OWN-11](ownership.md#own-11-call-arguments)). So the callee never sees
 an exclusive range that overlaps another range of the same call. Handles in use stay in flight
 (FFI-6), and the `Foreign` argument's designation stays live. For a `waits` call this holds
-until the helper's C call returns, and the issuing task stays parked until then (FFI-7). The
+until the C call returns, and the issuing task does not run until then (FFI-7). The
 loans are passed without copying. Copying into worker-owned buffers, which the report
 proposed, is not needed. The only other code that can reach the lent storage while the task
 is parked is another task reading through an `Arc` payload, which is immutable
@@ -750,7 +750,7 @@ cancellation point.
 
 A foreign function declared `waits` runs on a **helper**, a thread of the run's helper pool,
 with at least `native_call_stack_min` bytes of native stack while the issuing task is parked.
-The host binds [`host.foreign.helper_width`](../operator-settings.md#host-foreign-helper-width) and
+The one exception is a call of a solitary root, defined below. The host binds [`host.foreign.helper_width`](../operator-settings.md#host-foreign-helper-width) and
 [`host.foreign.helper_stack`](../operator-settings.md#host-foreign-helper-stack) before starting the pool. The thread count and all
 page-rounded stacks, including a guard page each, must fit the host's thread and byte limits.
 The pool starts before `main` when the program's reach holds a `waits` foreign
@@ -780,6 +780,30 @@ steps in order:
 
 A call on the host stack takes steps 2, 4 and 5 on its own thread, with the same preflight and
 the same reserved slot, and it has no entry cancellation point and no queue.
+
+**Solitary root.** A `waits` call runs on the issuing thread instead of a helper when nothing
+else in the run could progress while C blocks. The run decides this at step 3, in the same
+atomic moment as the issue, and only when all of these hold:
+
+- The issuing task is the root of a launched program, and it has not ended. An embedded run, a
+  test run and a simulated run always use a helper, and so do the releases at the run's end.
+- The function's interface is not pinned, and the run has no `Initial` lane, so the root is on
+  the process's initial thread.
+- The run has no worker threads, and the root has no other task. A task that sleeps, that waits
+  for a timer, a socket or another call, or that has finished and is not yet joined counts as
+  another task.
+- No call is queued, no task is ready to run, and no clock or socket wait is outstanding.
+- `host.foreign.helper_stack` has its default value of 8 MiB. Any other value is honoured by a
+  helper of that size.
+
+The call then runs on a guarded 8 MiB stack that the run keeps for reuse. It is still a `waits`
+call: steps 1, 2, 4 and 5 are unchanged, including the entry cancellation point and the
+uncancelled release, and step 3 finds no queue to join. The run holds no lock while C runs. No
+task can start before C returns, so no other task is ever delayed by the call. In every other
+case the call takes a helper, and the guarantees below for tasks beside an issued call hold. A
+native function may therefore see the initial thread or a helper, and one that depends on the
+thread's identity pins its interface. A signal that the initial thread takes can interrupt a
+system call of the function with `EINTR`, as in any C program.
 
 A task parked at steps 4 and 5 is in an **issued** foreign call. It is waiting on the host, so
 it is an outstanding operation under [FAIL-15](failure.md#fail-15-run-stops)'s `Deadlock`

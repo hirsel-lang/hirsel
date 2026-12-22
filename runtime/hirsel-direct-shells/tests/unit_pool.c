@@ -59,11 +59,12 @@ extern bool hirsel_core_step_enter(Word, Word, Word);
 extern Word hirsel_core_step_remaining(Word);
 extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
 extern Pair hirsel_core_step_catch(Word);
+extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
 static unsigned width, created, joined, refuse;
 static pthread_t initial_thread;
 static bool eager;
 static const Word pool_reach = 1UL << 61;
-static pthread_t threads[4];
+static pthread_t threads[8];
 static pthread_barrier_t ready;
 static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
 
@@ -402,6 +403,47 @@ static void startup(void) {
     assert(!sched_setaffinity(0, sizeof old, &old));
 }
 
+static Word caller(Word *args) {
+    (void)args;
+    return (Word)pthread_self();
+}
+
+static uint8_t echo(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    *result = *input;
+    return 0;
+}
+
+// The worker pool outlives its units, so a root that has joined every one
+// still takes a helper.
+static uint8_t pooled_call(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    Word call[6] = {(Word)caller, [4]=1UL << 8}, args[2] = {0}, thread;
+    unsigned workers = width;
+    if (!created) {
+        assert(!hirsel_core_foreign_call(ctx, call, args, &thread, 0));
+        assert(pthread_equal((pthread_t)thread, initial_thread) && !created);
+        assert(collect(ctx, launch(ctx, echo, 9, 4096)) == 9);
+    }
+    width += 4;
+    assert(!hirsel_core_foreign_call(ctx, call, args, &thread, 0) && created == width);
+    unsigned i = workers;
+    while (i < width && !pthread_equal((pthread_t)thread, threads[i])) ++i;
+    assert(i < width);
+    return 0;
+}
+
+static void foreign_calls(void) {
+    Word params[] = {9, 0, 12, 0};
+    Word input[40] = {1048576, [5]=(1 << 9) | (1 << 12), [7]=(Word)params, [8]=2};
+    for (unsigned requested = 0; requested <= 2; ++requested) {
+        width = requested ? requested : 2;
+        input[35] = requested;
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, pooled_call) && created == width && joined == width);
+    }
+}
+
 static uint8_t stepped(Word ctx, Word *result, Word *input) {
     assert(hirsel_core_step_enter(ctx, 0, 65539));
     assert(!hirsel_core_work_steps(ctx, 65536, 0, 0, 311));
@@ -571,6 +613,7 @@ int main(void) {
     initial_thread = pthread_self();
     startup();
     core_grants();
+    foreign_calls();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
     for (unsigned requested = 0; requested <= 4; ++requested) {

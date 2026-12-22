@@ -731,8 +731,9 @@ refuses the launch with status 103.
 | `host.foreign.helper_stack` | 2,097,152 to 2^63 - 1 | 8,388,608 |
 | `host.foreign.wasm_stack` | 1 to 1,048,576 | 1,048,576 |
 
-The helper pool starts at the first `waits` foreign call. Setting its width
-or stack in a program granted Foreign starts it before main. A host that
+The helper pool starts at the first `waits` foreign call that needs a helper.
+A solitary root makes its own ([FFI-7](../../docs/spec/foreign.md#ffi-7-host-stack-and-waits)).
+Setting the pool's width or stack in a program granted Foreign starts it before main. A host that
 cannot start every helper refuses that run with `foreign helpers: errno N`
 and status 103. Stacks round up to 16 KiB.
 

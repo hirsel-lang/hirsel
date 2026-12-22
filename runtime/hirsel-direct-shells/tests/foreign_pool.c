@@ -1,10 +1,15 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/prctl.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -16,6 +21,7 @@ typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
@@ -26,6 +32,8 @@ extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern bool hirsel_core_direct_yield(Word);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
+extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
@@ -299,6 +307,221 @@ static uint8_t configured(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static pthread_t initial;
+static atomic_bool asleep, woke;
+static int wire[2], custody[2];
+static pid_t kept;
+
+static Word caller(Word *args) {
+    (void)args;
+    return (Word)pthread_self();
+}
+
+static bool on_helper(pthread_t id, unsigned first) {
+    assert(created >= first + 4);
+    for (unsigned i = first; i < first + 4; ++i) if (pthread_equal(id, threads[i])) return true;
+    return false;
+}
+
+static void round_up(void) {
+#if defined(__x86_64__)
+    uint32_t mode;
+    __asm__ volatile("stmxcsr %0" : "=m"(mode));
+    mode = (mode & ~0x6000u) | 0x4000;
+    __asm__ volatile("ldmxcsr %0" : : "m"(mode));
+#else
+    uint64_t mode = 1 << 22;
+    __asm__ volatile("msr fpcr, %0; isb" : : "r"(mode));
+#endif
+}
+
+// The frame needs most of the 8 MiB that a helper would have offered.
+static Word deep(Word *args) {
+    volatile unsigned char frame[7 << 20];
+    for (size_t i = 0; i < sizeof frame; i += 4096) frame[i] = (unsigned char)args[0];
+    assert(frame[4096] == (unsigned char)args[0] && pthread_equal(pthread_self(), initial));
+    round_up();
+    return 0xfff4000000000001;
+}
+
+static Word cancel_inside(Word *args) {
+    atomic_store((_Atomic uint8_t *)(args[0] + 176), 1);
+    return 5;
+}
+
+static Word freed_inside(Word *args) {
+    assert(args[1] == (Word)&objects[0] && pthread_equal(pthread_self(), initial));
+    ++released;
+    return 0;
+}
+
+static Word inside_kind[] = {(Word)freed_inside, 1};
+
+static Word keep_child(Word *args) {
+    (void)args;
+    int ready[2];
+    char byte;
+    assert(!pipe(ready));
+    pid_t pid = fork();
+    if (!pid) {
+        if (prctl(PR_SET_PDEATHSIG, SIGKILL) || write(ready[1], "r", 1) != 1) _exit(1);
+        _exit(read(custody[0], &byte, 1) != 1);
+    }
+    assert(pid > 0 && read(ready[0], &byte, 1) == 1);
+    close(ready[0]);
+    close(ready[1]);
+    return (Word)pid;
+}
+
+// C keeps its thread until the sibling has run again.
+static Word await_sibling(Word *args) {
+    if (args[0]) assert(write(wire[1], "w", 1) == 1);
+    for (unsigned i = 0; !atomic_load(&woke) && i < 10000; ++i) usleep(1000);
+    assert(atomic_load(&woke));
+    return (Word)pthread_self();
+}
+
+static uint8_t dozing(Word ctx, Word *result, Word *input) {
+    atomic_store(&asleep, true);
+    if (*input) {
+        char byte;
+        hirsel_core_io_wait(ctx, wire[0], 1, 0, UINT64_MAX, 0, false);
+        assert(recv(wire[0], &byte, 1, MSG_DONTWAIT) == 1);
+    } else {
+        Outcome r = hirsel_core_host_io(ctx, 248, 3, nanos(CLOCK_MONOTONIC) + 20000000, 0, 0);
+        assert(!r.status && !r.error);
+    }
+    atomic_store(&woke, true);
+    *result = 0;
+    return 0;
+}
+
+static pthread_t issue(Word ctx, Word (*body)(Word *), Word arg, Word lane) {
+    Word descriptor[6] = {(Word)body, [4]=1UL << 8, [5]=lane}, args[2] = {arg, 0}, result;
+    assert(!hirsel_core_foreign_call(ctx, descriptor, args, &result, 77));
+    return (pthread_t)result;
+}
+
+static uint8_t solitary(Word ctx, Word config, Word out) {
+    (void)config, (void)out;
+    Word result, args[2] = {7, 0}, floating[6] = {(Word)deep, [4]=2 | 1UL << 8};
+    assert(!hirsel_core_foreign_call(ctx, floating, args, &result, 77));
+    volatile double one = 1, tiny = 0x1p-60;
+    assert(result == 0x7ff8000000000000 && one + tiny == 1);
+
+    // A request made while C runs waits for the next cancellation point. The
+    // release is not one.
+    Word owner[6] = {(Word)make, [3]=(Word)inside_kind, [4]=1UL << 8}, arg[2] = {(Word)&objects[0], 0};
+    assert(!hirsel_core_foreign_call(ctx, owner, arg, &handle, 77));
+    assert(issue(ctx, cancel_inside, ctx, 0) == (pthread_t)5);
+    Word refused[6] = {(Word)keep_child, [4]=1UL << 8};
+    assert(hirsel_core_foreign_call(ctx, refused, args, &result, 77) == 1);
+    Word *causes = (Word *)(ctx + 200);
+    hirsel_core_causes_drop(*causes);
+    *causes = 0;
+    Word params[2] = {(Word)inside_kind, 0}, taken[2] = {handle, 0};
+    Word dispose[6] = {(Word)freed_inside, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
+    assert(!hirsel_core_foreign_call(ctx, dispose, taken, &result, 77) && released == 1);
+    atomic_store((_Atomic uint8_t *)(ctx + 176), 0);
+
+    kept = (pid_t)issue(ctx, keep_child, 0, 0);
+    assert(!created);
+    for (Word socket = 0; socket < 2; ++socket) {
+        atomic_store(&asleep, false);
+        atomic_store(&woke, false);
+        Word task = hirsel_core_spawn(ctx, 10, 65536, &socket, dozing, words, 0).task;
+        while (!atomic_load(&asleep)) assert(hirsel_core_direct_yield(ctx));
+        assert(!atomic_load(&woke));
+        assert(on_helper(issue(ctx, await_sibling, socket, 0), 0));
+        Join j = hirsel_core_join(ctx, task, &result, 0);
+        assert(!j.kind && !j.status);
+        assert(pthread_equal(issue(ctx, caller, 0, 0), initial));
+    }
+    return 0;
+}
+
+static Word pinned_release(Word *args) {
+    assert(args[1] == (Word)&objects[0] && pthread_equal(pthread_self(), threads[0]));
+    ++released;
+    return 0;
+}
+
+static Word pinned_kind[] = {(Word)pinned_release, 1 | 1UL << 32};
+
+static uint8_t own_lane(Word ctx, Word config, Word out) {
+    (void)config, (void)out;
+    Word owner[6] = {(Word)make, [3]=(Word)pinned_kind, [4]=1UL << 8, [5]=1};
+    Word args[2] = {(Word)&objects[0], 0}, result;
+    assert(!hirsel_core_foreign_call(ctx, owner, args, &handle, 77) && created == 1);
+    assert(pthread_equal(issue(ctx, caller, 0, 1), threads[0]));
+    assert(pthread_equal(issue(ctx, caller, 0, 0), initial) && created == 1);
+    Word params[2] = {(Word)pinned_kind, 0}, taken[2] = {handle, 0};
+    Word dispose[6] = {(Word)pinned_release, (Word)params, 1, 0, 1UL << 8 | 1UL << 16, 1};
+    assert(!hirsel_core_foreign_call(ctx, dispose, taken, &result, 77) && released == 1);
+    // This one is released at the run's end.
+    assert(!hirsel_core_foreign_call(ctx, owner, args, &handle, 77));
+    return 0;
+}
+
+static uint8_t initial_lane(Word ctx, Word config, Word out) {
+    (void)config, (void)out;
+    assert(created == 1 && pthread_equal(pthread_self(), threads[0]));
+    assert(pthread_equal(issue(ctx, caller, 0, 1), initial));
+    assert(on_helper(issue(ctx, caller, 0, 0), 1) && created == 5);
+    return 0;
+}
+
+static Word linger(Word *args) {
+    (void)args;
+    for (;;) {
+        assert(write(custody[1], "p", 1) == 1);
+        pause();
+    }
+}
+
+static uint8_t lingering(Word ctx, Word config, Word out) {
+    (void)config, (void)out;
+    issue(ctx, linger, 0, 0);
+    return 0;
+}
+
+static void alone(void) {
+    Word params[] = {9,0,12,0,2,0,8,0};
+    Word input[40] = {1048576, [5]=(1 << 9) | (1 << 12) | 4, [7]=(Word)params, [8]=3};
+    initial = pthread_self();
+    assert(!pipe(custody) && !socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, wire));
+    created = joined = released = 0;
+    // Four helpers and the poller of the socket wait.
+    assert(!hirsel_core_os_run(input, 0, solitary) && created == 5 && joined == 5 && released == 1);
+    // The child asked to die with the thread that made it.
+    int status;
+    assert(write(custody[1], "x", 1) == 1);
+    assert(waitpid(kept, &status, 0) == kept && !status);
+
+    uint8_t mode = 1;
+    input[36] = (Word)&mode;
+    input[37] = 1;
+    created = joined = released = 0;
+    assert(!hirsel_core_os_run(input, 0, own_lane) && created == 1 && joined == 1 && released == 2);
+    mode = 2;
+    created = joined = 0;
+    assert(!hirsel_core_os_run(input, 0, initial_lane) && created == 5 && joined == 5);
+
+    // The first signal is a request. The second ends the process inside C.
+    input[36] = input[37] = 0;
+    input[5] |= 1 << 8;
+    input[8] = 4;
+    pid_t pid = fork();
+    if (!pid) {
+        alarm(60);
+        hirsel_core_os_run(input, 0, lingering);
+        _exit(1);
+    }
+    char byte;
+    for (int i = 0; i < 2; ++i) assert(read(custody[0], &byte, 1) == 1 && !kill(pid, SIGTERM));
+    assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM);
+}
+
 static void settings(Word *input) {
     const char *text[] = {"--hirsel-set=host.foreign.helper_width=1",
         "--hirsel-set=host.foreign.helper_stack=4194304"};
@@ -328,6 +551,7 @@ int main(void) {
         assert(!calls[5] && !calls[7] && !calls[9]);
     }
     alarm(120);
+    alone();
     for (int i = 0; i < 2; i++) {
         created = joined = released = 0;
         napping = awake = false;
@@ -336,5 +560,5 @@ int main(void) {
         assert(!hirsel_core_os_run(input, 0, parked));
         assert(created == 6 && joined == 6 && released == 1);
     }
-    puts("Foreign helper limit, FIFO cancellation, reuse, parking, release and joins passed");
+    puts("Foreign helper limit, FIFO cancellation, reuse, parking, release, solitary calls and joins passed");
 }
