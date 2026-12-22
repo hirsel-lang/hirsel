@@ -31,7 +31,7 @@ cached or unobserved bodies. The 16 nightly parts must report all 54 distinct su
 The laws run with `hirsel test tools/ci/cli --all`.
 
 Use `--suite-group direct-pr --seed 15485863` for focused native checks or
-`--suite-group direct-nightly --seed N` for both full packages. Each group compares
+`--suite-group direct-nightly --seed N --grant Fs` for both full packages. Each group compares
 registered source declarations with native discovery before running any selected
 body in that package. Both require fresh execution and matching seeds. The minimum
 inventories are 2,099 compiler laws and 239 packed-place laws.

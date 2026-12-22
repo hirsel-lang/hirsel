@@ -1,0 +1,1209 @@
+type Outcome: key = Carried | Untranslated(String) | Refused(String) | Unchecked(String)
+
+// Every authority a recipe entry may take, so that a probe is refused for the operation
+// it calls and never for a missing grant.
+const PROBE_GRANTS: String =
+    "Dir(\".\"), Net(Connect(cidr: \"::/0\", first_port: 1, last_port: 2)), Clock, Random, Stdin, Stdout, Stderr, Tasks, Telemetry, Cores(1), Args, Compiler, Places, Secret(parameter: \"held\", source: File(\"q.key\"), policy: \"mac\")"
+
+const PROBE_PARAMETERS: String =
+    "_a: Dir, _n: Net, _c: Clock, _r: Random, _i: Stdin, _o: Stdout, _x: Stderr, _t: Tasks, _m: Telemetry, _k: Cores, _s: places.Seed, _g: Args, _z: Compiler, _l: places.Places, held: Secret[Bytes]"
+
+// The checked program whose `main` names each of `names` from `code`. `std` is the archive
+// of the standard library the program depends on, or empty.
+fn probe_program(
+    names: List[String],
+    code: String,
+    std: Bytes,
+) -> Result[hcompiler.release.Prepared, String] {
+    let (exec, kind) = if string.contains(code, " exec.") {
+        (", InstalledExec(policy: \"engine.hdata\", profiles: [\"tool\"])", ", _w: Exec")
+    } else {
+        ("", "")
+    }
+    let mut main = "pub fn main(\(PROBE_PARAMETERS)\(kind)) waits {\n"
+    for name in names {
+        string.push(mut main, "    let _ = \(name)\n")
+    }
+    let program = "grants: Some([\(PROBE_GRANTS)\(exec)])"
+    let text = "\(main)}\n\(code)"
+    let capture = if list.is_empty(std) {
+        recipe_capture(program, text)
+    } else {
+        codec_capture(program, text)
+    }
+    hcompiler.release.prepare(capture, ".", std, recipe_options())
+}
+
+fn outcome(names: List[String], code: String, std: Bytes) -> Outcome {
+    let plan = match probe_program(names, code, std) {
+        Ok(take plan) => take plan,
+        Error(take why) => return Unchecked(take why),
+    }
+    let groups = match hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry) {
+        Ok(take groups) => take groups,
+        Error(take why) => return Refused(take why),
+    }
+    match hcompiler.release.emit_recipe_from_normalized(plan, take groups, b"") {
+        Ok(_) => Carried,
+        Error(take why) => Refused(take why),
+    }
+}
+
+fn argument_mode(word: String) -> bool {
+    word == "take"
+        || word == "mut"
+        || word == "view"
+        || word == "scoped"
+        || word == "bytes"
+        || word == "steps"
+}
+
+fn exported_type(m: source.syntax.Module, unit: u32, name: String) -> bool {
+    for r in m.records {
+        if r.unit == unit
+            && r.visibility == source.syntax.PUBLIC
+            && hcompiler.check.token_text(m, r.name) == name {
+            return true
+        }
+    }
+    for r in m.sums {
+        if r.unit == unit
+            && r.visibility == source.syntax.PUBLIC
+            && hcompiler.check.token_text(m, r.name) == name {
+            return true
+        }
+    }
+    for r in m.aliases {
+        if r.unit == unit
+            && r.visibility == source.syntax.PUBLIC
+            && hcompiler.check.token_text(m, r.name) == name {
+            return true
+        }
+    }
+    false
+}
+
+// A concrete argument for each type parameter. A length is a literal.
+fn stand_in(unit: String, operation: String, name: String, bounds: u32) -> String {
+    if name == "F" && unit == "code" {
+        "fn(u64) -> u64"
+    } else if name == "N" && bounds < 2 {
+        "4"
+    } else if unit == "float" && name != "I" {
+        "f64"
+    } else if unit == "secret" {
+        "Bytes"
+    } else if name == "A" && (unit == "inline" || unit == "bytebuf") {
+        "Inline[u8, 16]"
+    } else if name == "T"
+        && (unit == "writer" || operation == "as_list" || string.ends_with(operation, "lanes")) {
+        "u8"
+    } else {
+        "u64"
+    }
+}
+
+// The type written from token `at` of function `f`'s declaration, with the function's type
+// parameters replaced and the types of its own module qualified, and the token after it.
+fn written_type(m: source.syntax.Module, f: u64, start: u32, result: bool) -> (String, u32) {
+    let row = m.functions[f]
+    let unit = unit_name(m, row.unit)
+    let operation = hcompiler.check.token_text(m, row.name)
+    let mut out = ""
+    let mut depth = 0u64
+    let mut at = start
+    loop {
+        let word = hcompiler.check.token_text(m, at)
+        let before = m.tokens[int.widen(at - 1)].span
+        let here = m.tokens[int.widen(at)].span
+        if depth == 0
+            && (
+                word == ","
+                    || word == ")"
+                    || word == "{"
+                    || word == ""
+                    || result
+                        && list.contains(
+                            [
+                                "noalloc",
+                                "waits",
+                                "where",
+                                "pub",
+                                "pkg",
+                                "fn",
+                                "type",
+                                "const",
+                                "opaque",
+                                "@",
+                            ],
+                            word,
+                        )
+                        && at != start
+            ) {
+            break
+        }
+        if word == "(" || word == "[" {
+            depth += 1
+        } else if word == ")" || word == "]" {
+            depth -= 1
+        }
+        if at != start && before.start + before.len < here.start {
+            string.push(mut out, " ")
+        }
+        let mut shown = string.from(word)
+        if hcompiler.check.token_text(m, at - 1) != "." {
+            let mut generic = false
+            for g in row.generics.start .. row.generics.start + row.generics.len {
+                let bound = m.generics[int.widen(g)]
+                if !bound.is_region && hcompiler.check.token_text(m, bound.name) == word {
+                    shown = stand_in(unit, operation, word, bound.bounds.len)
+                    generic = true
+                }
+            }
+            if !generic && unit != "core" && unit != "deque" && exported_type(m, row.unit, word) {
+                shown = "\(unit).\(word)"
+            }
+        }
+        string.push(mut out, shown)
+        at += 1
+    }
+    (take out, at)
+}
+
+// `pub fn NAME(PARAMETERS) -> RESULT { OPERATION(ARGUMENTS) }` from the declaration.
+fn derived_probe(m: source.syntax.Module, f: u64, name: String) -> String {
+    let row = m.functions[f]
+    let unit = unit_name(m, row.unit)
+    let operation = hcompiler.check.token_text(m, row.name)
+    let mut parameters = ""
+    let mut arguments = ""
+    let mut after = row.name + 1
+    for k in row.params.start .. row.params.start + row.params.len {
+        let p = m.params[int.widen(k)]
+        if k != row.params.start {
+            string.push(mut parameters, ", ")
+            string.push(mut arguments, ", ")
+        }
+        let mut first = p.name
+        while argument_mode(hcompiler.check.token_text(m, first - 1)) {
+            first -= 1
+        }
+        for t in first .. p.name {
+            let word = hcompiler.check.token_text(m, t)
+            if word != "bytes" && word != "steps" {
+                string.push(mut parameters, "\(word) ")
+            }
+            if word != "view" && word != "scoped" {
+                string.push(mut arguments, "\(word) ")
+            }
+        }
+        let (ty, next) = written_type(m, f, p.name + 2, false)
+        string.push(mut arguments, hcompiler.check.token_text(m, p.name))
+        string.push(mut parameters, "\(hcompiler.check.token_text(m, p.name)): \(ty)")
+        after = next
+    }
+    let called = if unit == "core" {
+        string.from(operation)
+    } else {
+        "\(unit).\(operation)"
+    }
+    let waits = if row.waits {
+        " waits"
+    } else {
+        ""
+    }
+    let mut result = "()"
+    if option.is_some(row.result) {
+        while hcompiler.check.token_text(m, after) != "->" {
+            after += 1
+        }
+        let (ty, _) = written_type(m, f, after + 1, true)
+        result = take ty
+    }
+    let mut regions = ""
+    for g in row.generics.start .. row.generics.start + row.generics.len {
+        let bound = m.generics[int.widen(g)]
+        if bound.is_region {
+            let lead = if regions == "" {
+                "["
+            } else {
+                ", "
+            }
+            string.push(mut regions, "\(lead)in \(hcompiler.check.token_text(m, bound.name))")
+        }
+    }
+    if regions != "" {
+        string.push(mut regions, "]")
+    }
+    if string.contains(result, "View[") || string.contains(result, " in ") {
+        return "pub fn \(name)\(regions)(\(parameters)) -> ()\(waits) { let _ = \(called)(\(arguments)) }\n"
+    }
+    "pub fn \(name)\(regions)(\(parameters)) -> \(result)\(waits) { \(called)(\(arguments)) }\n"
+}
+
+fn unit_name(m: source.syntax.Module, unit: u32) -> String {
+    clone(m.units[int.widen(unit)].name)
+}
+
+// Every module of `core/core`, read as the compiler's source reader reads it.
+fn core_library(d: Dir) -> source.syntax.Module waits {
+    let mut entries: List[std.dir.Entry] = []
+    let Ok(_) = std.dir.list(d, mut entries, None) else {
+        fail("cannot list core")
+    }
+    let mut text = ""
+    let mut names: List[String] = []
+    let mut owners: List[source.syntax.Owner] = []
+    let mut ends: List[u64] = []
+    let mut signatures: List[bool] = []
+    for e in entries {
+        let Some(module) = string.strip_suffix(e.name, ".hirsel") else {
+            continue
+        }
+        let mut body = string.new()
+        let Ok(_) = std.file.read_string(d, mut body, e.name) else {
+            fail("cannot read \(e.name)")
+        }
+        string.push(mut text, body)
+        list.push(mut names, clone(module))
+        list.push(mut owners, source.syntax.Owner(package: 0, module: [clone(module)]))
+        list.push(mut ends, string.byte_len(text))
+        list.push(mut signatures, true)
+    }
+    match source.syntax.read_staged_units(
+        string.into_bytes(take text),
+        names,
+        owners,
+        ends,
+        [source.syntax.Package(id: "core", root: "core", aliases: [])],
+        1 << 26,
+        signatures,
+    ) {
+        Ok(take m) => take m,
+        Error(
+            Syntax(code: code, span: at),
+        ) => fail("core does not parse at byte \(at.start): \(source.syntax.fault_text(code))"),
+        Error(_) => fail("core does not lex"),
+    }
+}
+
+// Operations whose call the declaration alone does not give, each in a program whose `w`
+// calls it.
+fn written_calls() -> List[(String, String)] {
+    [
+        (
+            "core.build_stream_in core.emit core.finish indexed.get seq.len writer.append writer.push writer.scalar writer.close",
+            #|@compact(u32)
+            #|type Doc = Num(u64) | Str(Text) | Arr(IndexedSpan[Doc])
+            #|fn word[in r](take t: Writer[Text, in r]) -> Result[Child[Text], BuildError] {
+            #|    writer.push(mut t, "x")?
+            #|    writer.scalar(mut t, 'y')?
+            #|    writer.close(take t)
+            #|}
+            #|fn item[in r](take x: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+            #|    emit(take x, Str(emit(fn(take t: Writer[Text, in r]) -> Result[Child[Text], BuildError] { word(take t) })))
+            #|}
+            #|fn fill[in r](take d: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+            #|    emit(take d, Arr(emit(fn(take xs: Writer[IndexedSpan[Doc], in r]) -> Result[Child[IndexedSpan[Doc]], BuildError] {
+            #|        writer.append(mut xs, fn(take x: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] { item(take x) })?
+            #|        writer.close(take xs)
+            #|    })))
+            #|}
+            #|fn make(r: Region, n: u64) -> Result[Doc in r, BuildError] {
+            #|    match build_stream_in(r, bytes n, fn(take d: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] { fill(take d) }) {
+            #|        Ok(take b) => Ok(finish(take b)),
+            #|        Error(e) => Error(e),
+            #|    }
+            #|}
+            #|fn first(x: Doc) -> Option[View[Doc]] in x {
+            #|    match x {
+            #|        Arr(xs) => indexed.get(xs, 0),
+            #|        _ => None
+            #|    }
+            #|}
+            #|pub fn w(n: u64) -> u64 {
+            #|    region r {
+            #|        let Ok(d) = make(r, n) else { return 0u64 }
+            #|        let mut found = 0u64
+            #|        if let Arr(xs) = d { found = seq.len(xs) }
+            #|        if option.is_some(first(d)) { found += 1 }
+            #|        found
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "core.finish_trim",
+            #|pub fn w(n: u64) -> u64 {
+            #|    region r {
+            #|        let Ok(take b) = build_stream_in(r, bytes n, fn(take w: Writer[Text, in r]) -> Result[Child[Text], BuildError] { emit(take w, "x") }) else { return 0u64 }
+            #|        text.len(finish_trim(take b))
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "writer.completed writer.last_completed",
+            #|@compact(u32)
+            #|type Doc = Num(u64) | Arr(IndexedSpan[Doc])
+            #|fn fill[in r](take d: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+            #|    emit(take d, Arr(emit(fn(take xs: Writer[IndexedSpan[Doc], in r]) -> Result[Child[IndexedSpan[Doc]], BuildError] {
+            #|        writer.append(mut xs, fn(take x: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] { emit(take x, Num(7)) })?
+            #|        let last: Option[View[Doc]] = writer.last_completed(xs)
+            #|        let first: Option[View[Doc]] = writer.completed(xs, 0)
+            #|        if option.is_none(last) || option.is_none(first) { fail("no element") }
+            #|        writer.close(take xs)
+            #|    })))
+            #|}
+            #|fn make(r: Region, n: u64) -> Result[Doc in r, BuildError] {
+            #|    match build_stream_in(r, bytes n, fn(take d: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] { fill(take d) }) {
+            #|        Ok(take b) => Ok(finish(take b)),
+            #|        Error(e) => Error(e),
+            #|    }
+            #|}
+            #|pub fn w(n: u64) -> bool {
+            #|    region r {
+            #|        let Ok(_) = make(r, n) else { return false }
+            #|        true
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "core.build_in dest.put",
+            #|@compact(u32)
+            #|type Stamp { n: u64 }
+            #|pub fn w(n: u64) -> u64 {
+            #|    region r {
+            #|        match build_in(r, bytes 8, fn(mut d: Dest[Stamp]) -> Result[Child[Stamp], BuildError] { dest.put(mut d, Stamp(n: n)) }) {
+            #|            Ok(take b) => finish(take b).n,
+            #|            Error(_) => 0u64,
+            #|        }
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "span.builder",
+            #|pub fn w() -> u64 {
+            #|    region r {
+            #|        let mut b: SpanBuilder[u64, in r] = span.builder(r)
+            #|        1u64
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "span.with_capacity span.push span.finish",
+            #|pub fn w(n: u64) -> u64 {
+            #|    region r {
+            #|        let mut b: SpanBuilder[u64, in r] = span.with_capacity(r, n)
+            #|        span.push(mut b, n)
+            #|        let s = span.finish(take b)
+            #|        span.len(s) + option.unwrap_or(span.get(s, 0), 0)
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "columns.lanes",
+            #|type Row { value: u64 }
+            #|pub fn w(rows: Columns[Row]) -> Simd[u64, 2] { columns.lanes(rows.value, 0) }
+            #|
+            ,
+        ),
+        (
+            "columns.set_lanes",
+            #|type Row { value: u64 }
+            #|pub fn w(mut rows: Columns[Row], a: Simd[u64, 2]) { columns.set_lanes(mut rows.value, 0, a) }
+            #|
+            ,
+        ),
+        (
+            "core.fail",
+            #|pub fn w(take why: String) { if string.is_empty(why) { fail(take why) } }
+            #|
+            ,
+        ),
+        (
+            "core.isolate core.fail_causes",
+            #|pub fn w() -> u64 {
+            #|    match isolate(fn() -> u64 { 1u64 }) {
+            #|        Ok(Ok(n)) => n,
+            #|        Ok(Error(take causes)) => core.fail_causes(take causes),
+            #|        Error(_) => 0u64,
+            #|    }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "code.bind",
+            #|fn id(x: u64) -> u64 { x }
+            #|pub fn w() -> Code[fn(u64) -> u64] { code.bind(id) }
+            #|
+            ,
+        ),
+        (
+            "code.describe",
+            #|fn id(x: u64) -> u64 { x }
+            #|pub fn w() -> StaticFn[fn(u64) -> u64] { code.describe(id) }
+            #|
+            ,
+        ),
+        (
+            "code.dispatch",
+            #|pub fn w(s: CodeSlot[fn(u64) -> u64]) -> bool { result.is_ok(code.dispatch(s, 1u64)) }
+            #|
+            ,
+        ),
+        (
+            "code.take_as",
+            #|type Row: send { n: u64 }
+            #|pub fn w(take h: Held[send]) -> bool { result.is_ok(code.take_as::[Row](take h)) }
+            #|
+            ,
+        ),
+        (
+            "list.with_capacity_aligned",
+            #|pub fn w(n: u64) -> Bytes { list.with_capacity_aligned(n, 4096) }
+            #|
+            ,
+        ),
+        (
+            "seq.get seq.index_in",
+            #|pub fn w(xs: SeqSpan[u64]) -> bool { region r { option.is_some(seq.get(seq.index_in(r, xs), 0)) } }
+            #|
+            ,
+        ),
+        (
+            "cell.with",
+            #|fn add(mut x: u64, take n: u64) -> u64 { x += n; x }
+            #|pub fn w(c: Cell[u64]) -> u64 { cell.with(c, 1u64, add) }
+            #|
+            ,
+        ),
+        (
+            "rc.with_unique",
+            #|pub fn w(mut h: Rc[u64]) -> bool { option.is_some(rc.with_unique(mut h, scoped fn(mut x: u64) -> u64 { x })) }
+            #|
+            ,
+        ),
+        (
+            "deque.new deque.push_back deque.pop_front deque.get deque.len",
+            #|pub fn w() -> u64 {
+            #|    let mut q: Deque[u64] = deque.new()
+            #|    deque.push_back(mut q, 1)
+            #|    if deque.is_empty(q) || option.is_none(deque.get(q, 0)) { return deque.len(q) }
+            #|    option.unwrap_or(deque.pop_front(mut q), 0)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.wrapping_add",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.wrapping_add(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.wrapping_sub",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.wrapping_sub(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.saturating_add",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.saturating_add(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.saturating_sub",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.saturating_sub(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.wrapping_mul",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.wrapping_mul(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.eq",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.eq(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.lt",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.lt(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.swizzle",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.swizzle(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.bitmask simd.splat",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    simd.bitmask(a) + simd.bitmask(b)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.any",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    if simd.any(a) { simd.bitmask(b) } else { 0u64 }
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.cast",
+            #|pub fn w(x: u64) -> u64 {
+            #|    let a: Simd[u64, 2] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.cast(a)
+            #|    simd.bitmask(b)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.from",
+            #|pub fn w(x: Inline[u8, 16]) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.from(x)
+            #|    simd.bitmask(a)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.pack_saturating",
+            #|pub fn w(x: i16) -> u64 {
+            #|    let a: Simd[i16, 8] = simd.splat(x)
+            #|    let b: Simd[i16, 8] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.pack_saturating(a, b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.mulhi_i16",
+            #|pub fn w(x: i16) -> u64 {
+            #|    let a: Simd[i16, 8] = simd.splat(x)
+            #|    let b: Simd[i16, 8] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.pack_saturating(simd.mulhi_i16(a, b), b)
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.madd_i16",
+            #|pub fn w(x: i16) -> u64 {
+            #|    let a: Simd[i16, 8] = simd.splat(x)
+            #|    let b: Simd[i16, 8] = simd.splat(7)
+            #|    let c: Simd[i32, 4] = simd.madd_i16(a, b)
+            #|    let d: Simd[u8, 16] = simd.cast(c)
+            #|    simd.bitmask(d)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.shuffle",
+            #|pub fn w(x: u8) -> u64 {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    let b: Simd[u8, 16] = simd.splat(7)
+            #|    let c: Simd[u8, 16] = simd.shuffle(a, b, [0, 17, 2, 19, 4, 21, 6, 23, 8, 25, 10, 27, 12, 29, 14, 31])
+            #|    simd.bitmask(c)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.extract",
+            #|pub fn w(x: f32) -> f32 {
+            #|    let a: Simd[f32, 4] = simd.splat(x)
+            #|    simd.extract(a, 1)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "simd.from_bits",
+            #|pub fn w(x: u32) {
+            #|    let a: Simd[u32, 4] = simd.splat(x)
+            #|    let _: Simd[f32, 4] = simd.from_bits(a)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "list.lanes",
+            #|pub fn w(xs: Bytes) -> u64 {
+            #|    let a: Simd[u8, 16] = list.lanes(xs, 0)
+            #|    simd.bitmask(a)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "list.set_lanes",
+            #|pub fn w(mut xs: Bytes, x: u8) {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    list.set_lanes(mut xs, 0, a)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "list.put_lanes",
+            #|pub fn w(mut xs: Bytes, x: u8) {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    list.put_lanes(mut xs, a, 3)
+            #|}
+            #|
+            ,
+        ),
+        (
+            "inline.set_lanes",
+            #|pub fn w(mut xs: Inline[u8, 32], x: u8) {
+            #|    let a: Simd[u8, 16] = simd.splat(x)
+            #|    inline.set_lanes(mut xs, 8, a)
+            #|}
+            #|
+            ,
+        ),
+    ]
+}
+
+// As `recipe_capture`, for a program that depends on `std` and names its codec. The
+// `places` calls that encode with the codec check only in a program that names it.
+fn codec_capture(program: String, code: String) -> Bytes {
+    let mut capture: Bytes = []
+    recipe_file(
+        mut capture,
+        "hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"src/main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], build: Some(Build(root_limit: Some(67108865))), place: Some(Place(n_place: Some(1048576))), program: Some(Program(\(program))))\n",
+    )
+    recipe_file(
+        mut capture,
+        "hirsel.lock",
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \".\",\n            ),\n            edges: [\"std@1\"],\n        )),\n        (\"std@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n    ],\n)\n",
+    )
+    let named =
+        #|fn encoded(x: u64) -> Bytes {
+        #|    let mut out: Bytes = []
+        #|    let _ = std.codec.encode(std.codec.of(), mut out, x)
+        #|    out
+        #|}
+        #|
+    recipe_file(mut capture, "src/main.hirsel", "\(code)\(named)")
+    take capture
+}
+
+// The package `std` as a capture: its manifest and every file the manifest names.
+fn std_library(d: Dir) -> Bytes waits {
+    let mut manifest = string.new()
+    let Ok(_) = std.file.read_string(d, mut manifest, "hirsel.hdata") else {
+        fail("cannot read the std manifest")
+    }
+    let mut capture: Bytes = []
+    let mut rest = string.from(manifest)
+    while let Some((_, after)) = string.split_once(rest, "        (\"") {
+        let Some((path, following)) = string.split_once(after, "\"") else {
+            fail("a source row does not end")
+        }
+        if string.ends_with(path, ".hirsel") {
+            let mut body = string.new()
+            let Ok(_) = std.file.read_string(d, mut body, path) else {
+                fail("cannot read \(path)")
+            }
+            recipe_file(mut capture, path, body)
+        }
+        rest = string.from(following)
+    }
+    recipe_file(mut capture, "hirsel.hdata", manifest)
+    take capture
+}
+
+const CODEC_OPERATIONS: String = " call control end endpoint expose grant status "
+
+// The operations no recipe carries, by the refusal each program that calls one gets.
+fn refused_operations() -> List[(String, List[String])] {
+    [
+        (
+            "code recipes cannot carry",
+            [
+                "argon2: id",
+                "bytebuf: file_pair try_reserve_hint",
+                "clock: advance_common",
+                "code: hold take_as",
+                "compiler: check_app check_library check_library_input effective_lock index_release library_input limits list_source plan_dependencies prepare_app prepared_index read_source read_window",
+                "crc32c: combine",
+                "crc64nvme: update",
+                "ct: barrier_u16 barrier_u32 barrier_u64 eq_fixed select_u32",
+                "ed25519: verify",
+                "exec: narrow resize signal spawn wait",
+                "host: bind_datagram component connect_datagram connect_with create_executable create_link listen listen_unix listen_with name_bytes name_text open_datagram open_regular read_link recv_datagram recv_stamped restrict send_datagram send_to shared_abort_writer shared_add shared_add_credit shared_add_writer shared_commit shared_credit shared_detach_reader shared_detach_writer shared_forget shared_hints shared_info shared_receive shared_remove shared_remove_writer shared_reserve shared_send shared_send_stamped shared_take shared_take_selected shared_take_stamped shared_tx_stamp shared_tx_stamps_dropped shared_watch shared_writable sync_dir_at tcp_quick_ack tcp_set_option udp_bind udp_bind_group udp_local_addr udp_open udp_recv udp_send udp_try_recv",
+                "hse1: open open_chunk recipient seal seal_chunk",
+                "inline: from_bytes lanes prefetch",
+                "list: prefetch",
+                "log: finish_samples",
+                "mldsa65: verify",
+                "mlkem: decapsulate encapsulate generate public_from_bytes",
+                "net: denials info listener_addr local_addr narrow peer_addr permits_connect read_info tcp_options write_info",
+                "p256: verify verify_der verify_der_sha384 verify_der_sha512",
+                "p384: verify verify_der verify_der_sha256 verify_der_sha512",
+                "packet: mask open open_into seal seal_into",
+                "places: attenuate call delegate ref revoke withdraw",
+                "provide: dir_op dir_reply exec_op exec_reply fill_packets",
+                "rsa: verify_pkcs1_sha256 verify_pkcs1_sha384 verify_pkcs1_sha512 verify_pss_sha256 verify_pss_sha384 verify_pss_sha512",
+                "schedule: application dtls12 finished header_mask import_sframe import_srtp import_traffic inspect key_update next_opener opener quic_initial retire sealer sealer_pair sframe_opener sframe_ratchet sframe_sealer sframe_send_overlaps srtp tls13 tls13_pq verify_finished",
+                "secret: aead_open aead_seal agree agree_with agreement_key answer_server derive_argon2id derive_digest derive_hkdf_sha256 finish_client key_share offer_client redact redact_finish redactor redactor_add render scram_final_len scram_sha256 scram_verify seal sign_tls_server_verify ticket_key ticket_open ticket_seal",
+                "sha1: blocks",
+                "simd: abs add aes_round clmul div dot from_int ge gt is_finite is_nan le max min mul mul_add narrow narrow_pair ne neg reduce_max reduce_min select sqrt sub sum to_bits widen widen_high widen_low",
+                "stderr: is_terminal size",
+                "stdin: is_terminal read_secret try_read",
+                "stdout: is_terminal size",
+                "string: with_capacity",
+                "tls: accept accept_profiled accept_verified accept_verified_profiled accept_with_tickets alpn_offers binder binder_finished_key binder_key client_early_traffic_secret connect_presenting connect_presenting_profiled credential_algorithms early_secret handshake_psk hello profile_code quic_early_keys resumption_master_secret server_name ticket_psk validation verified_name verify_binder",
+            ],
+        ),
+        (
+            "unsupported CoreIR layout",
+            [
+                "code: activate bind checked dispatch run_step share",
+                "columns: clear fill get lanes len new pop push reserve set set_lanes swap_remove truncate try_reserve with_capacity",
+                "core: build_in",
+                "dest: put",
+                "float: to_int",
+                "host: narrow_component open_component remove_component rename_component rename_dir_component stat_component",
+                "rc: new share try_unwrap",
+                "simd: to_int",
+                "span: builder finish get len push with_capacity",
+            ],
+        ),
+        (
+            "missing CoreIR body",
+            [
+                "handover: begin claim commit decline stage_listener stage_socket wait_request",
+                "target: unsupported",
+            ],
+        ),
+        ("unsupported CoreIR expression", ["map: include_owned include_source index_of"]),
+    ]
+}
+
+// The operations no recipe entry can call, by why the program that calls one does not check.
+fn uncallable_operations() -> List[(String, List[String])] {
+    [
+        (
+            "outside its entry grants",
+            [
+                "code: load slot",
+                "cred: acquire fetch renew use_access",
+                "env: get len name narrow",
+                "exec: host_path host_search host_shell",
+                "host: stopped",
+                "process: trigger",
+            ],
+        ),
+        (
+            "unknown module",
+            [
+                "code: prepare refill replace step",
+                "ct: allocate from_bytes wipe",
+                "foreign: guest_read guest_read_into guest_size guest_write load_u32 load_u64 store_u32 store_u64",
+                "protected: combine combine2 combine3 combine4 disclose disclose2 disclose3 disclose4 draw reveal reveal2 reveal3 reveal4 seal seal2 seal3 seal4 seal_private update update2 update3 update4",
+            ],
+        ),
+        (
+            "outside the subset",
+            [
+                "columns: capacity",
+                "compiler: admit_module closure compile_module evaluate export_abi",
+                "core_ryu: power5",
+                "crc64nvme: combine",
+                "ct: lookup_u8",
+                "ed25519: weak_point",
+                "flow: advance end finish new next port push sink stage",
+                "inline: swap",
+                "log: cursor_reads",
+                "places: recv send",
+                "rc: with_unique",
+                "seq: get index_in nth",
+                "string: fill_within integer_byte push_within",
+            ],
+        ),
+        ("the codec of", ["places: control end endpoint expose grant status"]),
+        ("compact values require", ["writer: completed last_completed"]),
+        ("unknown function", ["core: clone_in"]),
+        ("member capability unsupported", ["telemetry: cell drain"]),
+    ]
+}
+
+// The operations a recipe carries and a packed Place does not translate, by what stops it.
+fn untranslated_operations() -> List[(String, List[String])] {
+    [
+        (
+            "projection into a counted field",
+            ["arc: try_unwrap", "hashbank: add draft patch release seal"],
+        ),
+        (
+            "projection into an opaque place",
+            [
+                "compiler: end_library_entry finish_library_input start_library_input write_library_chunk",
+            ],
+        ),
+        ("unsupported integer vector operation", ["simd: mulhi_i16 pack_saturating"]),
+        ("SimdLane", ["simd: extract"]),
+    ]
+}
+
+fn words(line: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut rest = string.from(line)
+    while let Some((word, after)) = string.split_once(rest, " ") {
+        list.push(mut out, string.from(word))
+        rest = string.from(after)
+    }
+    list.push(mut out, take rest)
+    take out
+}
+
+// The reason `table` gives each of its operations.
+fn reasons(table: List[(String, List[String])]) -> Map[String, String] {
+    let mut out: Map[String, String] = map.new()
+    for (why, rows) in table {
+        for row in rows {
+            let Some((unit, names)) = string.split_once(row, ": ") else {
+                fail("a row names no module: \(row)")
+            }
+            for name in words(names) {
+                let operation = "\(unit).\(name)"
+                if map.contains(out, operation) {
+                    fail("listed twice: \(operation)")
+                }
+                map.insert(mut out, take operation, clone(why))
+            }
+        }
+    }
+    take out
+}
+
+type Probe {
+    operation: String,
+    name: String,
+    code: String,
+    codec: bool,
+    written: bool,
+}
+
+// The archive `p` needs, of a program that depends on `std` or on nothing.
+fn library(p: Probe, std: Bytes) -> View[Bytes] in std {
+    list.slice(
+        std,
+        0,
+        if p.codec {
+            list.len(std)
+        } else {
+            0
+        },
+    )
+}
+
+fn found(p: Probe, std: Bytes) -> Outcome {
+    let got = match isolate(
+        fn() -> Outcome {
+            outcome([clone(p.name)], p.code, library(p, std))
+        },
+    ) {
+        Ok(Ok(take got)) => take got,
+        _ => return Refused("the compiler failed"),
+    }
+    if got == Carried {
+        if let Some(why) = unverified_reason([clone(p.name)], p.code, library(p, std)) {
+            return Untranslated(why)
+        }
+    }
+    take got
+}
+
+fn shown(got: Outcome) -> String {
+    match got {
+        Carried => "carried",
+        Untranslated(why) => "carried but its recipe does not verify: \(why)",
+        Refused(why) => "refused: \(why)",
+        Unchecked(why) => "does not check: \(why)",
+    }
+}
+
+// One probe for each public operation of `core/core`.
+fn probes(core: Dir) -> List[Probe] waits {
+    let m = core_library(core)
+    let mut written: Map[String, String] = map.new()
+    for (operations, code) in written_calls() {
+        for operation in words(operations) {
+            map.insert(mut written, clone(operation), clone(code))
+        }
+    }
+    let mut out: List[Probe] = []
+    for f in 0u64 .. list.len(m.functions) {
+        let row = m.functions[f]
+        if row.visibility != source.syntax.PUBLIC {
+            continue
+        }
+        let unit = unit_name(m, row.unit)
+        let name = hcompiler.check.token_text(m, row.name)
+        let operation = "\(unit).\(name)"
+        let probe = match map.remove(mut written, operation) {
+            Some(
+                take code,
+            ) => Probe(
+                operation: take operation,
+                name: "w",
+                code: take code,
+                codec: false,
+                written: true,
+            ),
+            None => {
+                let entry = "w\(f)"
+                Probe(
+                    operation: take operation,
+                    code: derived_probe(m, f, entry),
+                    name: take entry,
+                    codec: unit == "places" && string.contains(CODEC_OPERATIONS, " \(name) "),
+                    written: false,
+                )
+            },
+        }
+        list.push(mut out, take probe)
+    }
+    for (operation, _) in written {
+        fail("a written call names no operation: \(operation)")
+    }
+    take out
+}
+
+// The listed operations whose outcome `accepts` does not take, and the stale entries.
+fn listed_faults(
+    core: Dir,
+    std: Dir,
+    table: List[(String, List[String])],
+    accepts: fn(Outcome, String) -> bool,
+) -> String waits {
+    let mut listed = reasons(table)
+    let codec = std_library(std)
+    let mut faults = ""
+    for p in probes(core) {
+        let Some(why) = map.remove(mut listed, p.operation) else {
+            continue
+        }
+        let got = found(p, codec)
+        if !accepts(got, why) {
+            string.push(mut faults, "\(p.operation) is listed as \"\(why)\" but \(shown(got))\n")
+        }
+    }
+    for (operation, _) in listed {
+        string.push(mut faults, "\(operation) is listed but is no operation\n")
+    }
+    take faults
+}
+
+// Why the recipe that calls `names` does not verify, or nothing.
+fn unverified_reason(names: List[String], code: String, std: Bytes) -> Option[String] {
+    match isolate(
+        fn() -> Option[String] {
+            match probe_program(names, code, std) {
+                Ok(plan) => match reached_plan(plan) {
+                    Ok(_) => None,
+                    Error(take why) => Some(take why),
+                },
+                Error(take why) => Some(take why),
+            }
+        },
+    ) {
+        Ok(Ok(take why)) => take why,
+        Ok(Error(causes)) => {
+            for cause in causes {
+                if let Fail(message) = cause.kind {
+                    return Some("panics: \(message)")
+                }
+            }
+            Some("panics")
+        },
+        Error(_) => Some("exceeds the limits"),
+    }
+}
+
+fn unverified(group: List[Probe], std: Bytes) -> String {
+    let mut names: List[String] = []
+    let mut code = ""
+    for p in group {
+        list.push(mut names, clone(p.name))
+        string.push(mut code, p.code)
+    }
+    let archive = library(group[0], std)
+    let Some(why) = unverified_reason(names, code, archive) else {
+        return ""
+    }
+    let mut faults = ""
+    for p in group {
+        let got = found(p, std)
+        if got != Carried {
+            string.push(mut faults, "\(p.operation) is not listed but \(shown(got))\n")
+        }
+    }
+    if faults == "" {
+        for p in group {
+            string.push(mut faults, "\(p.operation) ")
+        }
+        string.push(mut faults, "do not verify in one recipe: \(why)\n")
+    }
+    take faults
+}
+
+// Every operation of `core/core` is carried by a recipe that verifies, or is listed above.
+@test
+fn recipes_carry_every_core_operation_not_listed(core: Dir, std: Dir) waits {
+    let refused = reasons(refused_operations())
+    let untranslated = reasons(untranslated_operations())
+    let uncallable = reasons(uncallable_operations())
+    let codec = std_library(std)
+    let mut faults = ""
+    let mut plain: List[Probe] = []
+    for take p in probes(core) {
+        if map.contains(refused, p.operation)
+            || map.contains(untranslated, p.operation)
+            || map.contains(uncallable, p.operation) {
+            continue
+        }
+        if p.written || p.codec {
+            string.push(mut faults, unverified([take p], codec))
+        } else {
+            list.push(mut plain, take p)
+            if list.len(plain) == 12 {
+                string.push(mut faults, unverified(plain, codec))
+                list.clear(mut plain)
+            }
+        }
+    }
+    if !list.is_empty(plain) {
+        string.push(mut faults, unverified(plain, codec))
+    }
+    if faults != "" {
+        fail(faults)
+    }
+}
+
+@test
+fn recipes_refuse_the_listed_core_operations(core: Dir, std: Dir) waits {
+    let faults = listed_faults(
+        core,
+        std,
+        refused_operations(),
+        fn(got: Outcome, why: String) -> bool {
+            match got {
+                Refused(text) => string.contains(text, why),
+                _ => false,
+            }
+        },
+    )
+    if faults != "" {
+        fail(faults)
+    }
+}
+
+@test
+fn packed_places_translate_no_listed_core_operation(core: Dir, std: Dir) waits {
+    let faults = listed_faults(
+        core,
+        std,
+        untranslated_operations(),
+        fn(got: Outcome, why: String) -> bool {
+            match got {
+                Untranslated(text) => string.contains(text, why),
+                _ => false,
+            }
+        },
+    )
+    if faults != "" {
+        fail(faults)
+    }
+}
+
+@test
+fn no_recipe_entry_calls_the_listed_core_operations(core: Dir, std: Dir) waits {
+    let faults = listed_faults(
+        core,
+        std,
+        uncallable_operations(),
+        fn(got: Outcome, why: String) -> bool {
+            match got {
+                Unchecked(text) => string.contains(text, why),
+                _ => false,
+            }
+        },
+    )
+    if faults != "" {
+        fail(faults)
+    }
+}
