@@ -20,7 +20,28 @@ Run `cat-file --batch-all-objects` with each set of arguments below. Before meas
 
 The p5303 adaptation isolates pack index enumeration. Save the first 1,000 first-parent commit IDs from Git history at `853bdae27a93482a3a1a93da3d4aff6e287877b3`. Use the same packing command on groups of 1,000, 20 and 1 consecutive IDs to build 1, 50 and 1,000 nonempty packs in three bare databases. Only commit objects enter these packs. Run the sorted operation and compare with the saved IDs sorted by bytes. This measures neither a graph walk nor repacking.
 
+The p5303 `metadata` rows keep every object type and delta chain. Split the first-parent history at the same commit into 1, 50 or 1,000 consecutive pushes. Pack each push with `git pack-objects --revs --delta-base-offset --threads=1`, giving it the new tip and the excluded earlier tip, and index each pack. No pack is empty. Run `cat-file --batch-all-objects --batch-check` in both clients and compare every byte. For SHA-256, convert the history with `fast-export` and `fast-import` first, without the submodule entry, which SHA-256 repositories cannot name. The imported deltas differ, so compare clients within a format and never across formats.
+
+For `header-only`, run `cat-file -s` on the largest blob in the single-pack repository of each format.
+
 For the libgit2 size comparison, run the fixture executable with `1024`, `102400` or `10485760` to prepare a file filled with lowercase x. Run `hash-object --stdin` from each object format with that file as stdin. Compare the full ID including LF with the pinned reference.
+
+## Receiving a pack
+
+The p5302 adaptation feeds one fetch reply to a pack reader without a network. Save the reply of `git upload-pack --stateless-rpc` to a depth-1 protocol v2 fetch of the pinned Git commit, with a first line naming the wanted commit. Save the pack inside it separately. Time the fixture program's `receive` operation on the reply, and `git index-pack --threads=1 --stdin` on the pack in an empty bare repository. Compare object counts. Both check every object ID, delta and the trailing checksum. Only `index-pack` writes the pack and its index, so this row measures verification and flatters Hirsel by those writes.
+
+## Tree comparison
+
+The p4000 adaptation covers name and status output only. List the newest 101 first-parent commits of the pinned history without merges. For each consecutive pair, oldest first within the pair, run one `diff --no-renames --name-status OLD NEW` process. Compare the concatenated output. No diff algorithm runs on file contents.
+
+## Concurrent agents
+
+Use a bare repository holding the pinned Git history. Give each run a fresh copy with hard links to the same packs. Start 1, 2, 8 or 32 agents together. Each agent reads one regular file at the pinned commit, appends a line, commits and publishes a ref with an expected old value. `disjoint` spreads agents evenly over the sorted file list. `same-file` gives them one file and separate refs. In `one-ref` they edit different files and publish to one ref, and a loser reapplies its line to the current tip.
+
+* The Hirsel agent is one `compiler/hirsel-git-changes/agent` process per agent with arguments `TOPIC COMMIT PATH LINE`. It reads and edits a snapshot and leaves no checkout.
+* The Git agent uses `worktree add -q --detach`, a file append, `commit -q -am` and `update-ref REF HEAD OLD`. After a lost race it runs `reset --hard` to the current ref. Concurrent `worktree add` calls can fail while reading another registration, so retry them and report the count.
+
+Record the time to each agent's first read of its file and the number of correct proposals per second. After the timer stops, use stock Git to check each parent and a one-line difference per proposal. For `one-ref` require one commit per agent, no merges and every line. The timer excludes removing worktrees. Git pays here for a complete checkout, which a build or test would need and a snapshot does not provide.
 
 ## Loose ref updates
 

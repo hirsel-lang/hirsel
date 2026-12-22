@@ -1,0 +1,90 @@
+type Task {
+    topic: String,
+    base: String,
+    path: git.object.Path,
+    line: Bytes,
+}
+
+fn task(argv: Args) -> Result[Task, String] {
+    if args.len(argv) != 4 {
+        return Error("expected TOPIC BASE PATH LINE")
+    }
+    let Some(path) = git.object.path(string.as_bytes(option.unwrap(args.get(argv, 2)))) else {
+        return Error("invalid path")
+    }
+    Ok(Task(
+        topic: clone(option.unwrap(args.get(argv, 0))),
+        base: clone(option.unwrap(args.get(argv, 1))),
+        path: take path,
+        line: string.into_bytes("\(option.unwrap(args.get(argv, 3)))\n"),
+    ))
+}
+
+// Reads one file at the pinned base, appends a line and publishes the commit. A lost race
+// starts over from the current proposal.
+fn propose(d: Dir, clock: Clock, out: Stdout, t: Task) -> Result[git.object.Id, String] waits {
+    let author = proposals.changes.Author(
+        name: "Agent",
+        email: "agent@example.org",
+        seconds: 1700000000,
+    )
+    let mut seen = false
+    loop {
+        let mut repo = git.repository.open(d, d)?
+        let base = match git.repository.direct(repo, "refs/proposals/\(t.topic)")? {
+            Some(id) => git.object.hex(id),
+            None => clone(t.base),
+        }
+        let stack = match proposals.changes.begin(mut repo, t.topic, base) {
+            Ok(take fresh) => take fresh,
+            Error("stale proposal base") => continue,
+            Error(take why) => return Error(take why),
+        }
+        let source = proposals.changes.checkout(mut repo, stack)?
+        let Some(file) = views.workspace.read(mut repo, source, t.path)? else {
+            return Error("missing file")
+        }
+        if !seen {
+            stdout.write_line(out, "read \(list.len(file.body))") ?=> |_| "cannot report the read"
+            seen = true
+        }
+        let Some(entry) = views.workspace.lookup(mut repo, source, t.path)? else {
+            return Error("missing file")
+        }
+        let mut body = clone(file.body)
+        list.append(mut body, t.line)
+        let change = views.workspace.edit(
+            mut repo,
+            source,
+            t.path,
+            Some(views.workspace.Version(mode: entry.mode, id: clone(entry.id))),
+            Some(views.workspace.Content(mode: file.mode, body: take body)),
+        )?
+        let next = proposals.changes.push(mut repo, stack, change, author, "Edit")?
+        loop {
+            match proposals.changes.publish(repo, next)? {
+                Applied | Already => return Ok(clone(proposals.changes.tip(next).id)),
+                Busy => std.clock.sleep_ns(clock, 200000),
+                Stale(None) => return Error("the proposal disappeared"),
+                Stale(Some(_)) => break,
+            }
+        }
+    }
+}
+
+pub fn main(argv: Args, out: Stdout, err: Stderr, clock: Clock, d: Dir) -> Result[(), Exit] waits {
+    let done = match task(argv) {
+        Ok(t) => propose(d, clock, out, t),
+        Error(take why) => Error(take why),
+    }
+    match done {
+        Ok(id) => {
+            stdout.write_line(out, git.object.hex(id)) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write_line(err, why)
+            Error(Exit(status: 1))
+        },
+    }
+}
