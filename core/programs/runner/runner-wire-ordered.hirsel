@@ -297,7 +297,7 @@ fn wire_post_ordered_core(
         return Error(1008u16)
     }
     if let CrossHead(_) = head {
-        let Some(queue_id) = option.copied(map.get(state.retained.cross_queue_ids, number)) else {
+        let Some(queue_id) = wire_cross_queue(state.retained.claims, number) else {
             return Error(1008u16)
         }
         let (position, local, digest, maximum) = queue_operation_info(op)
@@ -657,29 +657,6 @@ fn wire_ordered_output[G: send](
     Ok(None)
 }
 
-fn cross_queue_handle_active(
-    handles: Map[u64, WireQueueHandle],
-    queue_ids: Map[u64, u64],
-    handle: u64,
-    queue_id: u64,
-) -> bool {
-    if option.copied(map.get(queue_ids, handle)) != Some(queue_id) {
-        return false
-    }
-    match map.get(handles, handle) {
-        Some(qh) => latest.read(qh.watch),
-        None => false,
-    }
-}
-
-fn advance_cross_emitted(mut emitted: Map[u64, Option[u64]], handle: u64, pos: u64) {
-    let next = match option.copied(map.get(emitted, handle)) {
-        Some(Some(prev)) => Some(order.max(prev, pos)),
-        _ => Some(pos),
-    }
-    map.insert(mut emitted, handle, next)
-}
-
 fn wire_cross_queue_reply_into(
     mut wire: WireOrdered,
     queue_handles: Map[u64, WireQueueHandle],
@@ -750,14 +727,7 @@ fn wire_cross_queue_replies(mut state: WireProgress, take replies: List[CrossQue
 }
 
 fn wire_cross_queue_fenced(mut work: WireWork, queue_id: u64) {
-    let mut fenced_handle: Option[u64] = None
-    for (handle, qid) in work.state.retained.cross_queue_ids {
-        if qid == queue_id {
-            fenced_handle = Some(handle)
-            break
-        }
-    }
-    let Some(handle) = fenced_handle else {
+    let Some(handle) = wire_cross_handle(work.state.retained.claims, queue_id) else {
         return
     }
     if let Some(qh) = map.get(work.state.retained.queue_handles, handle) {
@@ -796,7 +766,7 @@ fn wire_cross_queue_checked(
             idx += 1u64
             if status == CROSS_PRE_ISSUED {
                 if let Some((handle, _, pos)) = queue_port_get(wire.port, send_id) {
-                    advance_cross_emitted(mut state.retained.cross_emitted, handle, pos)
+                    wire_cross_sent(mut state.retained.claims, handle, pos)
                 }
                 list.push(mut checked, WriteQueueUnit(QueueValue(take row)))
             } else if status == CROSS_PRE_REVOKED {
@@ -806,10 +776,7 @@ fn wire_cross_queue_checked(
                 list.push(mut checked, AwaitQueuePrefix(take row))
             }
         }
-        let wm_fence = match view state.retained.cross_watermark {
-            Some(wm) => latest.read(wm).owner_fence_epoch,
-            None => 0u64,
-        }
+        let wm_fence = wire_cross_watermark(state.retained.cross_watermark).owner_fence_epoch
         // Rows came off the front of `staged` sorted by position, and newer rows may have
         // queued behind them during the check. Put them back at the front, lowest position
         // first, so a batch-size cut can never ship a queue's later row ahead of them.
@@ -820,10 +787,7 @@ fn wire_cross_queue_checked(
                     let qid = match queue_port_get(wire.port, sid) {
                         Some(
                             (h, _, _),
-                        ) => option.unwrap_or(
-                            option.copied(map.get(state.retained.cross_queue_ids, h)),
-                            0u64,
-                        ),
+                        ) => option.unwrap_or(wire_cross_queue(state.retained.claims, h), 0u64),
                         None => 0u64,
                     }
                     map.insert(mut wire.cross_pre, sid, (qid, CROSS_PRE_ISSUED, wm_fence))
@@ -883,23 +847,7 @@ fn wire_ordered_handoff_core(
         if list.len(rows) == 0u64 {
             return Ok(None)
         }
-        let wm = match view work.state.retained.cross_watermark {
-            Some(root) => {
-                let r = latest.read(root)
-                ReleaseWatermark(
-                    durable_version: r.durable_version,
-                    generation: r.generation,
-                    owner_fence_epoch: r.owner_fence_epoch,
-                    halted: r.halted,
-                )
-            },
-            None => ReleaseWatermark(
-                durable_version: 0u64,
-                generation: 0u64,
-                owner_fence_epoch: 0u64,
-                halted: false,
-            ),
-        }
+        let wm = wire_cross_watermark(work.state.retained.cross_watermark)
         if wm.halted {
             return Error(1013u16)
         }
@@ -918,18 +866,13 @@ fn wire_ordered_handoff_core(
                 ) if status == CROSS_PRE_ISSUED
                     && wm.durable_version >= row.version
                     && wm.owner_fence_epoch == fence_ep
-                    && cross_queue_handle_active(
-                        work.state.retained.queue_handles,
-                        work.state.retained.cross_queue_ids,
-                        handle,
-                        qid,
-                    ) => 1u8,
+                    && cross_queue_handle_active(work.state.retained, handle, qid) => 1u8,
                 Some((_, status, _)) if status == CROSS_PRE_REVOKED => 2u8,
                 _ => 0u8,
             }
             let fast = cross_fast_gate(mut held, handle, raw)
             if fast == 1u8 {
-                advance_cross_emitted(mut work.state.retained.cross_emitted, handle, pos)
+                wire_cross_sent(mut work.state.retained.claims, handle, pos)
                 list.push(mut checked, WriteQueueUnit(QueueValue(take row)))
             } else if fast == 2u8 {
                 let QueueStaged(credit: take credit, ..) = take row
@@ -972,10 +915,7 @@ fn wire_ordered_handoff_core(
             let qid = match queue_port_get(wire.port, send_id) {
                 Some(
                     (h, _, _),
-                ) => option.unwrap_or(
-                    option.copied(map.get(work.state.retained.cross_queue_ids, h)),
-                    0u64,
-                ),
+                ) => option.unwrap_or(wire_cross_queue(work.state.retained.claims, h), 0u64),
                 None => 0u64,
             }
             let (kind, pos) = match view row.position {
@@ -1158,7 +1098,7 @@ fn wire_resume_queue_core(
         || claim.epoch == 0u64 {
         return Error(1008u16)
     }
-    if work.state.retained.next_handle == int.U64_MAX
+    if wire_next_handle(work.state.retained.claims) == int.U64_MAX
         || (
             map.len(work.state.retained.queue_handles) >= WIRE_WANTS_MAX
                 && option.is_none(placed_queue(work.state.retained.queue_handles, claim.stream))
@@ -1276,7 +1216,7 @@ fn wire_install_queue(
 ) {
     let status: QueuePlacementStatus = match take claim {
         QueueReady(take owner, c, q) => {
-            let mut handle = work.state.retained.next_handle
+            let mut handle = wire_next_handle(work.state.retained.claims)
             let mut reported = c
             if let Some(old) = placed_queue(work.state.retained.queue_handles, stream) {
                 let prior = option.unwrap(map.remove(mut work.state.retained.queue_handles, old))
@@ -1285,13 +1225,11 @@ fn wire_install_queue(
                     reported = prior.reported
                 } else if let Some(i) = wire_pending_cursor(work, prior.owner) {
                     let _ = list.remove(mut work.state.requests.queue_cursors, i)
-                    if let Some(valid) = work.state.retained.cursor_valid {
-                        latest.publish(valid, arc.new(false))
-                    }
+                    wire_cursors_revoke(work.state.retained.claims)
                 }
             }
-            if handle == work.state.retained.next_handle {
-                work.state.retained.next_handle += 1u64
+            if handle == wire_next_handle(work.state.retained.claims) {
+                wire_handle_used(mut work.state.retained.claims)
             }
             map.insert(
                 mut work.state.retained.queue_handles,
@@ -1329,11 +1267,7 @@ fn wire_install_cross_queue(
     wire_install_queue(mut work, stream, epoch, take watch, take claim)
     if was_ready {
         if let Some(h) = placed_queue(work.state.retained.queue_handles, stream) {
-            let prev_qid = option.copied(map.get(work.state.retained.cross_queue_ids, h))
-            map.insert(mut work.state.retained.cross_queue_ids, h, queue_id)
-            if prev_qid != Some(queue_id) {
-                map.insert(mut work.state.retained.cross_emitted, h, settled_c)
-            }
+            wire_cross_installed(mut work.state.retained.claims, h, queue_id, settled_c)
         }
     }
 }
@@ -1368,22 +1302,18 @@ fn wire_report_cursors_core(
     if list.len(cursors) > WIRE_WANTS_MAX {
         return Error(1008u16)
     }
-    if option.is_none(work.state.retained.cursor_valid) {
-        work.state.retained.cursor_valid = Some(latest.new(arc.new(true)))
-    }
+    wire_cursors_open(mut work.state.retained.claims)
     if is_cross {
         let Open(caller: caller, ..) = view seat.handshake else {
             return Error(1008u16)
         }
         for cursor in cursors {
             let through = cursor.through
-            let Some(
-                queue_id,
-            ) = option.copied(map.get(work.state.retained.cross_queue_ids, cursor.handle)) else {
+            let Some(queue_id) = wire_cross_queue(work.state.retained.claims, cursor.handle) else {
                 return Error(1008u16)
             }
-            match option.copied(map.get(work.state.retained.cross_emitted, cursor.handle)) {
-                Some(Some(emitted)) if through <= emitted => (),
+            match wire_cross_emitted(work.state.retained.claims, cursor.handle) {
+                Some(emitted) if through <= emitted => (),
                 _ => return Error(1008u16),
             }
             {
@@ -1439,7 +1369,10 @@ fn wire_report_cursors_core(
             }
             let pending = wire_pending_cursor(work, queue.owner)
             let request = if option.is_none(pending) {
-                let Some(valid) = view work.state.retained.cursor_valid else {
+                let Some(claims) = view work.state.retained.claims else {
+                    return Error(1011u16)
+                }
+                let Some(valid) = view claims.cursor_valid else {
                     return Error(1011u16)
                 }
                 Some(

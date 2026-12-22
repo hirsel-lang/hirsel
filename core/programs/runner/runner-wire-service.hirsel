@@ -102,17 +102,13 @@ type WireRetainedProgress: send {
     item_max: u64,
     ordered: Option[Box[WireOrdered]],
     queue_handles: Map[u64, WireQueueHandle],
-    next_handle: u64,
-    cursor_valid: Option[Latest[bool]],
     window: Option[Latest[CreditUpdate]],
     announced: Option[Arc[CreditUpdate]],
     head: WireHeadUse,
     cross_unit: bool,
     cross_watermark: Option[Latest[ReleaseWatermark]],
-    cross_queue_ids: Map[u64, u64],
-    cross_emitted: Map[u64, Option[u64]],
-    cross_granted_reqs: Map[u64, Tick],
-    cross_next_req_id: u64,
+    cross_next_request: u64,
+    claims: Option[Box[WireClaims]],
     deadline: Option[u64],
     drain: Option[Latest[Option[DrainWindow]]],
     abandoned: u64,
@@ -180,17 +176,13 @@ fn wire_progress() -> WireProgress {
         item_max: 0u64,
         ordered: None,
         queue_handles: map.new(),
-        next_handle: 1u64,
-        cursor_valid: None,
         window: None,
         announced: None,
         head: NoHead,
         cross_unit: false,
         cross_watermark: None,
-        cross_queue_ids: map.new(),
-        cross_emitted: map.new(),
-        cross_granted_reqs: map.new(),
-        cross_next_req_id: 1u64,
+        cross_next_request: 1u64,
+        claims: None,
         deadline: None,
         drain: None,
         abandoned: 0u64,
@@ -504,7 +496,7 @@ type WireServiceSeat: send {
     generation: u64,
     joined: Option[u64],
     waiting: SeatWait,
-    join_lease: Option[WireJoinLease],
+    join_lease: Option[Box[WireJoinLease]],
     subscription_room: OwnerQuota,
     // The largest Complete-bearing Batch this session may send: its Hello offer within the
     // session's own record limit.
@@ -514,7 +506,6 @@ type WireServiceSeat: send {
     pub_subs: List[u32],
     reset_seen: bool,
     holding: bool,
-    leaving: List[WireJoinLease],
     deferred_subs: List[DeferredSub],
     next_sub: u64,
     // §3 "Repair": the drain token's sender, made at each join; the publisher holds the receiver.
@@ -523,19 +514,9 @@ type WireServiceSeat: send {
     // and the `complete`s taken for this join.
     taken: Option[Latest[Taken]],
     completes: u64,
-    // The client's queue progress by handle; `sent` is false until a Round after the last Reset
-    // carries the terminal.
-    queue_progress: List[WireQueueProgress],
-    // Progress on a claim this session has not installed yet, newest last.
-    queue_parked: List[QueueAdvance],
+    backlog: Option[Box[SeatBacklog]],
     // The newest publisher version this session staged, where a parked Round may follow.
     progress_at: u64
-}
-
-type WireQueueProgress: send {
-    handle: u64,
-    terminal: Option[u64],
-    sent: bool
 }
 
 type WireCallState[G: send]: send {
@@ -1197,8 +1178,7 @@ fn wire_start_granted[G: send](
             },
             None => deadline
         }
-        let req_id = work.state.retained.cross_next_req_id
-        work.state.retained.cross_next_req_id += 1u64
+        let req_id = wire_cross_request(mut work.state.retained)
         if let Error(
             _,
         ) = conn.try_send(
@@ -1238,7 +1218,7 @@ fn wire_start_granted[G: send](
         map.insert(mut s.calls.held, take key, take held)
         wire_set_deadline(mut work, until, clone(time_tick))
         map.insert(mut work.state.granted, generation, cost)
-        map.insert(mut work.state.retained.cross_granted_reqs, req_id, take time_tick)
+        wire_cross_granted(mut work.state.retained.claims, req_id, take time_tick)
         return Ok(())
     }
     let mint = match s.grants {
@@ -1654,10 +1634,8 @@ fn wire_step_input[G: send](
             return Ok(())
         },
         WPoll(writable) => {
-            if let Some(valid) = work.state.retained.cursor_valid {
-                if !latest.read(valid) {
-                    return Error(1008u16)
-                }
+            if wire_cursors_revoked(work.state.retained.claims) {
+                return Error(1008u16)
             }
             wire_poll_admit(mut s, mut work)
             wire_retry_subscribe(mut s, mut work)?
@@ -1875,8 +1853,7 @@ fn wire_owned_input[G: send](
                     if work.state.reading {
                         return Error(1008u16)
                     }
-                    let req_id = work.state.retained.cross_next_req_id
-                    work.state.retained.cross_next_req_id += 1u64
+                    let req_id = wire_cross_request(mut work.state.retained)
                     if let Error(
                         _,
                     ) = conn.try_send(

@@ -101,9 +101,8 @@ fn serve_rows_cross[C: send, S: send](
             HasOwner(id) => Ok(RowFlag(option.is_some(seat_position(owners, id)))),
             HasOpening(id) => Ok(RowFlag(
                 match seat_value(owners, id) {
-                    Some(SessionTask(opening: Some(_), ..)) => true,
-                    Some(SessionTask(link: Some(_), ..)) => true,
-                    _ => false,
+                    None | Some(SessionTask(opening: NotOpening, ..)) => false,
+                    _ => true,
                 },
             )),
             PassingHeld => Ok(RowFlag(passing_held(owners))),
@@ -364,7 +363,7 @@ fn serve_rows_cross[C: send, S: send](
             },
             OpeningChunk(id, front, take part) => {
                 if let Some(i) = seat_position(owners, id) {
-                    if let Some(mut pending) = owners.rows[i].1.opening {
+                    if let FrontOpening(mut pending) = owners.rows[i].1.opening {
                         let port = FrontPort(
                             session: front,
                             output: channel.sender(front_fence.responses),
@@ -393,7 +392,7 @@ fn serve_rows_cross[C: send, S: send](
             OpeningVerified(id, take payload) => {
                 if let Some(i) = seat_position(owners, id) {
                     let front = owners.rows[i].1.front
-                    if let Some(mut pending) = owners.rows[i].1.opening {
+                    if let FrontOpening(mut pending) = owners.rows[i].1.opening {
                         let port = FrontPort(
                             session: option.unwrap(front),
                             output: channel.sender(front_fence.responses),
@@ -415,7 +414,7 @@ fn serve_rows_cross[C: send, S: send](
             },
             OpeningWritten(id, front, count) => {
                 if let Some(i) = seat_position(owners, id) {
-                    if let Some(mut pending) = owners.rows[i].1.opening {
+                    if let FrontOpening(mut pending) = owners.rows[i].1.opening {
                         let port = FrontPort(
                             session: front,
                             output: channel.sender(front_fence.responses),
@@ -516,13 +515,16 @@ fn serve_rows_cross[C: send, S: send](
                     time,
                 )?
                 let has_opening = option.is_some(opening)
+                let handshake = match take opening {
+                    Some(take pending) => FrontOpening(take pending),
+                    None => NotOpening,
+                }
                 seat_store(
                     mut owners,
                     id,
                     SessionTask(
                         front: Some(front),
-                        opening: take opening,
-                        link: None,
+                        opening: take handshake,
                         retirement: take retirement,
                         row: None,
                         seated: false,
@@ -543,7 +545,7 @@ fn serve_rows_cross[C: send, S: send](
                     ..,
                 ) = box.unbox(take exchange)
                 deque.push_back(mut queues.effects, Seat(id))
-                let opening = Some(box
+                let opening = FrontOpening(box
                     .new(OpeningSeat(
                     handshake: WireOpening(
                         socket: take stream,
@@ -562,7 +564,6 @@ fn serve_rows_cross[C: send, S: send](
                     SessionTask(
                         front: Some(front),
                         opening: take opening,
-                        link: None,
                         retirement: take retirement,
                         row: None,
                         seated: false,
@@ -582,8 +583,7 @@ fn serve_rows_cross[C: send, S: send](
                     id,
                     SessionTask(
                         front: None,
-                        opening: None,
-                        link: Some(box
+                        opening: LinkOpen(box
                             .new(LinkSeat(
                             pending: take wire_slot,
                             service: take boxed,
@@ -717,8 +717,8 @@ fn serve_rows_cross[C: send, S: send](
                 for i in 0 .. list.len(owners.rows) {
                     let id = owners.rows[i].0
                     let held = match owners.rows[i].1.row {
-                        Some(Resident(row)) => option.is_some(row.transport.post_retry),
-                        Some(Parked(row, _)) => option.is_some(row.transport.post_retry),
+                        Some(Resident(row)) => option.is_some(row.turn.due.post_retry),
+                        Some(Parked(..)) => false,
                         None => false,
                     }
                     if held {
@@ -992,9 +992,9 @@ fn wire_owner_pull_mail[C: send](mut st: WireRow[C]) -> bool {
             deque.len(st.work.state.writes.output.items) != 0u64
                 || option.is_some(st.work.state.writes.transfer)
         )
-    let (take taken_mail, took_update) = wire_take_mail_ready(mut st.transport.mail, output_full)
+    let (take taken_mail, took_update) = wire_take_mail_ready(mut st.turn.intake.mail, output_full)
     let Some(take mail) = take taken_mail else {
-        if deque.len(st.transport.mail) == 0u64 {
+        if deque.len(st.turn.intake.mail) == 0u64 {
             if (st.transport.run != 0u64 || st.work.state.writes.cross_freed != 0u32)
                 && wire_needs_drained_wake(st.work) {
                 wire_owner_drained(mut st)
@@ -1003,9 +1003,10 @@ fn wire_owner_pull_mail[C: send](mut st: WireRow[C]) -> bool {
         } else if st.work.state.writes.cross_freed != 0u32 && wire_needs_drained_wake(st.work) {
             let _ = wire_owner_step(mut st, WCrossSlots)
         }
-        if st.work.state.writes.cross_freed != 0u32 && option.is_none(st.transport.post_retry) {
+        if st.work.state.writes.cross_freed != 0u32 && option.is_none(st.turn.due.post_retry) {
             st
-                .transport
+                .turn
+                .due
                 .post_retry = Some(std.clock.deadline_after_ms(
                 host.mono_ns(st.turn.turn_route.clock),
                 1u64,
@@ -1035,7 +1036,7 @@ fn wire_take_updates[C: send](mut st: WireRow[C], mut updates: List[Update]) {
     if !wire_cross_write_busy(st) {
         let before = list.len(updates)
         let wakes = wire_take_queued(
-            mut st.transport.mail,
+            mut st.turn.intake.mail,
             mut st.transport.run,
             SESSION_OUTPUT_C,
             mut updates,
@@ -1343,14 +1344,12 @@ fn wire_service_in_generation[G: send](
         pub_subs: list.new(),
         reset_seen: false,
         holding: false,
-        leaving: list.new(),
         deferred_subs: list.new(),
         next_sub: 0u64,
         progress: None,
         taken: None,
         completes: 0u64,
-        queue_progress: list.new(),
-        queue_parked: list.new(),
+        backlog: None,
         progress_at: 0u64,
     )
     let context = WireSession(
@@ -1424,9 +1423,7 @@ fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[Parked
     } else {
         None
     }
-    if list.len(wire_seat.leaving) == 0u64 {
-        wire_seat.leaving = list.new()
-    }
+    wire_settle_backlog(mut wire_seat)
     if list.len(wire_seat.deferred_subs) == 0u64 {
         wire_seat.deferred_subs = list.new()
     }
@@ -1461,8 +1458,7 @@ fn wire_begin_hello[G: send](
         } else {
             clone(s.seat.anonymous)
         }
-        let req_id = work.state.retained.cross_next_req_id
-        work.state.retained.cross_next_req_id += 1u64
+        let req_id = wire_cross_request(mut work.state.retained)
         if let Error(
             _,
         ) = conn.try_send(
@@ -1673,11 +1669,14 @@ fn deliver_row_event_checked[C: send, S: send](
     }
     let delivered = match owners.rows[i].1.row {
         Some(Parked(mut row, _)) => {
-            deque.push_back(mut row.transport.mail, take arrived)
+            wire_open_parked(mut row.turn)
+            if let Some(mut turn) = row.turn {
+                deque.push_back(mut turn.intake.mail, take arrived)
+            }
             true
         },
         Some(Resident(mut row)) => {
-            deque.push_back(mut row.transport.mail, take arrived)
+            deque.push_back(mut row.turn.intake.mail, take arrived)
             true
         },
         None => false,

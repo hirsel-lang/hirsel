@@ -7,19 +7,14 @@ type WireRowWithWork[C: send, W, T] {
 
 type WireTransport {
     output_seq: prof.Word,
-    arguments: Map[u64, HeldArgument],
-    draining_arguments: Map[u64, (u32, u32)],
     id: u64,
     hooked: bool,
     end_reported: bool,
     // The session task told this row of the drain, behind every earlier Front Close.
     drain_told: bool,
-    session_work: Option[SessionWork],
+    session_work: Option[Box[SessionWork]],
     ready: bool,
     window_lease: Option[CreditEpoch],
-    credit_sent: Option[Arc[CreditUpdate]],
-    credit_end: Option[u64],
-    mail: Deque[WireEvent],
     idle: bool,
     read_have: u64,
     read_lent: u64,
@@ -28,15 +23,11 @@ type WireTransport {
     read_over: bool,
     hello_seen: bool,
     auth_end: Option[u64],
-    post_retry: Option[u64],
     run: u64,
     busy: bool,
     closing: bool,
-    renewing: Option[u16],
-    close_armed: bool,
     read_closed: bool,
     write_closed: bool,
-    close_at: Option[u64],
     expired: bool,
     port: RowPort
 }
@@ -58,11 +49,53 @@ type WireTurn[C: send] {
     requests: WireRequestTurn,
     output: WireOutputTurn,
     deferred: WireDeferredTurn,
-    binding: WireBindingTurn
+    binding: WireBindingTurn,
+    intake: WireIntake,
+    due: WireDueTurn
 }
 
+// Boxed while the row holds a binding check, an input it has yet to run or a draining argument.
 type WireParkedTurn {
-    binding: Option[Box[WireBindingTurn]]
+    binding: WireBindingTurn,
+    intake: WireIntake
+}
+
+// Inputs the row has yet to run, with the Call arguments they are still assembling.
+type WireIntake {
+    mail: Deque[WireEvent],
+    arguments: Map[u64, HeldArgument],
+    draining: Map[u64, (u32, u32)]
+}
+
+// Wakes and refusals only an unquiet row owes.
+type WireDueTurn {
+    credit_sent: Option[Arc[CreditUpdate]],
+    credit_end: Option[u64],
+    post_retry: Option[u64],
+    renewing: Option[u16],
+    close_at: Option[u64],
+    close_armed: bool
+}
+
+fn wire_intake() -> WireIntake {
+    WireIntake(mail: deque.new(), arguments: map.new(), draining: map.new())
+}
+
+fn wire_due_turn() -> WireDueTurn {
+    WireDueTurn(
+        credit_sent: None,
+        credit_end: None,
+        post_retry: None,
+        renewing: None,
+        close_at: None,
+        close_armed: false,
+    )
+}
+
+fn wire_open_parked(mut turn: Option[Box[WireParkedTurn]]) {
+    if option.is_none(turn) {
+        turn = Some(box.new(WireParkedTurn(binding: wire_binding_turn(), intake: wire_intake())))
+    }
 }
 
 type WireOpeningTurn {
@@ -132,7 +165,7 @@ fn wire_open_refusal(why: WireOpenRefusal) -> Frame {
 
 type WireRow[C: send] = WireRowWithWork[C, WireWork, WireTurn[C]]
 
-type ParkedWireRow[C: send] = WireRowWithWork[C, WireRetainedProgress, WireParkedTurn]
+type ParkedWireRow[C: send] = WireRowWithWork[C, WireRetainedProgress, Option[Box[WireParkedTurn]]]
 
 fn wire_work_is_quiet(work: WireWork) -> bool noalloc {
     let state = view work.state
@@ -293,7 +326,7 @@ fn wire_owner_requeue[C: send](mut st: WireRow[C], take unrun: Deque[WireQueued]
     let mut back = take unrun
     while let Some((take f, at, take parts)) = deque.pop_back(mut back) {
         st.transport.run = int.saturating_sub(st.transport.run, 1u64)
-        deque.push_front(mut st.transport.mail, wire_event(Input(take f, at, take parts, None)))
+        deque.push_front(mut st.turn.intake.mail, wire_event(Input(take f, at, take parts, None)))
     }
 }
 
@@ -303,7 +336,18 @@ fn wire_parked_message[C: send](
     payload: Bytes,
     separate: Option[Bytes],
 ) {
-    wire_row_message(mut row.transport, row.work, None, mut shared, payload, separate)
+    wire_open_parked(mut row.turn)
+    if let Some(mut turn) = row.turn {
+        wire_row_message(
+            mut row.transport,
+            mut turn.intake,
+            row.work,
+            None,
+            mut shared,
+            payload,
+            separate,
+        )
+    }
 }
 
 fn wire_resident_message[C: send](
@@ -318,6 +362,7 @@ fn wire_resident_message[C: send](
     }
     wire_row_message(
         mut row.transport,
+        mut row.turn.intake,
         row.work.state.retained,
         take relay_to,
         mut shared,
@@ -329,8 +374,8 @@ fn wire_resident_message[C: send](
 fn wire_parked_front_probe[C: send](mut row: ParkedWireRow[C], time: Clock, tasks: Tasks) {
     let port = copy_row_port(row.transport.port)
     let auth_end = row.transport.auth_end
-    if let Some(mut binding) = row.turn.binding {
-        wire_front_probe(take port, auth_end, mut binding, time, tasks)
+    if let Some(mut turn) = row.turn {
+        wire_front_probe(take port, auth_end, mut turn.binding, time, tasks)
     }
 }
 
@@ -381,11 +426,14 @@ fn deliver_front_control[C: send, S: send](
     }
     let delivered = match owners.rows[i].1.row {
         Some(Parked(mut row, _)) => {
-            wire_row_signal(mut row.transport, kind, payload, time, idle_ms)
+            wire_open_parked(mut row.turn)
+            if let Some(mut turn) = row.turn {
+                wire_row_signal(mut row.transport, mut turn.intake, kind, payload, time, idle_ms)
+            }
             true
         },
         Some(Resident(mut row)) => {
-            wire_row_signal(mut row.transport, kind, payload, time, idle_ms)
+            wire_row_signal(mut row.transport, mut row.turn.intake, kind, payload, time, idle_ms)
             true
         },
         None => false,
@@ -405,8 +453,8 @@ fn deliver_front_guard_probe[C: send, S: send](
         return
     }
     let previous: Option[Task[()]] = match owners.rows[i].1.row {
-        Some(Parked(mut row, _)) => match row.turn.binding {
-            Some(mut binding) => replace(mut binding.front_probe, None),
+        Some(Parked(mut row, _)) => match row.turn {
+            Some(mut turn) => replace(mut turn.binding.front_probe, None),
             None => None,
         },
         Some(Resident(mut row)) => replace(mut row.turn.binding.front_probe, None),
@@ -458,17 +506,23 @@ fn wire_turn_is_quiet[C: send](turn: WireTurn[C]) -> bool noalloc {
     true
 }
 
+fn wire_due_is_quiet(due: WireDueTurn) -> bool noalloc {
+    option.is_none(due.credit_sent)
+        && option.is_none(due.credit_end)
+        && option.is_none(due.post_retry)
+        && option.is_none(due.renewing)
+        && option.is_none(due.close_at)
+}
+
 fn row_is_quiet[C: send](row: WireRow[C]) -> bool noalloc {
     let t = view row.transport
     t.hello_seen
         && !t.busy
         && !t.closing
         && t.idle
-        && deque.len(t.mail) == 0u64
-        && map.len(t.arguments) == 0u64
-        && option.is_none(t.post_retry)
-        && option.is_none(t.credit_end)
-        && option.is_none(t.renewing)
+        && deque.len(row.turn.intake.mail) == 0u64
+        && map.len(row.turn.intake.arguments) == 0u64
+        && wire_due_is_quiet(row.turn.due)
         && wire_turn_is_quiet(row.turn)
         && wire_work_is_quiet(row.work)
 }
@@ -477,26 +531,27 @@ fn row_is_quiet[C: send](row: WireRow[C]) -> bool noalloc {
 // Keep the binding live for Front probes and discard empty collection backing.
 fn park_wire_row[C: send](take row: WireRow[C]) -> ParkedWireRow[C] {
     let WireRowWithWork(
-        transport: take held_transport,
+        transport: take transport,
         service: take service,
         work: take work,
         turn: take turn,
     ) = take row
-    let mut transport = take held_transport
-    transport.mail = deque.new()
-    transport.arguments = map.new()
     let WireWork(state: take state, ..) = take work
     let WireProgress(retained: take kept, ..) = box.unbox(take state)
     let mut retained = take kept
     if let Some(mut wire) = retained.ordered {
         wire.answers = None
     }
-    let WireTurn(binding: take binding_work, ..) = take turn
-    let binding = if option.is_some(binding_work.auth_guard)
-        || option.is_some(binding_work.auth_watch)
-        || option.is_some(binding_work.auth_close)
-        || option.is_some(binding_work.front_probe) {
-        Some(box.new(take binding_work))
+    wire_settle_claims(mut retained.claims)
+    let WireTurn(binding: take binding, intake: take held_intake, ..) = take turn
+    let WireIntake(draining: take draining, ..) = take held_intake
+    let parked = if map.len(draining) != 0u64
+        || option.is_some(binding.auth_guard)
+        || option.is_some(binding.auth_watch)
+        || option.is_some(binding.auth_close)
+        || option.is_some(binding.front_probe) {
+        let intake = WireIntake(mail: deque.new(), arguments: map.new(), draining: take draining)
+        Some(box.new(WireParkedTurn(binding: take binding, intake: take intake)))
     } else {
         None
     }
@@ -504,7 +559,7 @@ fn park_wire_row[C: send](take row: WireRow[C]) -> ParkedWireRow[C] {
         transport: take transport,
         service: take service,
         work: take retained,
-        turn: WireParkedTurn(binding: take binding),
+        turn: take parked,
     )
 }
 
@@ -519,10 +574,9 @@ fn resume_wire_row[C: send](
         work: take work,
         turn: take turn,
     ) = take row
-    let WireParkedTurn(binding: take binding_work) = take turn
-    let binding = match take binding_work {
-        Some(take active) => box.unbox(take active),
-        None => wire_binding_turn(),
+    let WireParkedTurn(binding: take binding, intake: take intake) = match take turn {
+        Some(take held) => box.unbox(take held),
+        None => WireParkedTurn(binding: wire_binding_turn(), intake: wire_intake()),
     }
     let framing = result.unwrap(row_framing(transport.port, config))
     WireRowWithWork(
@@ -538,6 +592,8 @@ fn resume_wire_row[C: send](
             output: wire_output_turn(None),
             deferred: wire_deferred_turn(),
             binding: take binding,
+            intake: take intake,
+            due: wire_due_turn(),
         ),
     )
 }
@@ -867,7 +923,7 @@ fn wire_owner_join[C: send](mut st: WireRow[C], mut effects: Deque[ServeInput]) 
         if option.is_none(st.turn.output.done) {
             st.turn.output.done = Some(box.new(wire_event(Published(take frame))))
         } else {
-            deque.push_front(mut st.transport.mail, wire_event(Published(take frame)))
+            deque.push_front(mut st.turn.intake.mail, wire_event(Published(take frame)))
         }
     }
 }
@@ -1015,4 +1071,106 @@ fn wire_grant_read[C: send](mut st: WireRow[C]) -> () {
         )
     }
     st.transport.read_have += 1u64
+}
+
+fn wire_row_message[C: send](
+    mut transport: WireTransport,
+    mut intake: WireIntake,
+    retained: WireRetainedProgress,
+    take relay_to: Option[Sender[ReaderLegCommand]],
+    mut shared: WireShared[C],
+    payload: Bytes,
+    separate: Option[Bytes],
+) {
+    if transport.read_over {
+        return
+    }
+    let now = host.mono_ns(shared.clock)
+    wire_row_heard_at(mut transport, now, shared.limits.idle_ms)
+    if let Some(to_leg) = take relay_to {
+        transport.read_have = int.saturating_sub(transport.read_have, 1u64)
+        let coding: std.codec.Codec[Frame] = std.codec.of()
+        let Ok(take next) = std.codec.decode(coding, payload) else {
+            wire_transport_read_over(mut transport, mut intake, Protocol, 1007u16)
+            return
+        }
+        if let Error(_) = channel.try_send(to_leg, LegSend(take next)) {
+            wire_transport_read_over(mut transport, mut intake, PeerLost, 1012u16)
+        }
+        return
+    }
+    let epoch = match retained.window {
+        Some(state) => latest.read(state).epoch,
+        None => 0u64
+    }
+    match shared_message(
+        mut shared,
+        payload,
+        separate,
+        now,
+        epoch,
+        mut intake.arguments,
+        mut intake.draining,
+        retained.queue_handles,
+        retained.item_max,
+    ) {
+        Ok(Some(Decoded(take frame, at, take parts, take backing))) => {
+            if prof.enabled() {
+                if let Fronted(front) = transport.port {
+                    wire_admitted_calls(front.session, retained.queue_handles, frame, parts)
+                }
+            }
+            transport.read_have = int.saturating_sub(transport.read_have, 1u64)
+            deque.push_back(
+                mut intake.mail,
+                wire_event(Input(take frame, at, take parts, take backing)),
+            )
+        },
+        Ok(
+            Some(IncompleteEnded(take failure)),
+        ) => deque.push_back(mut intake.mail, wire_event(ArgumentEnded(take failure))),
+        Ok(_) => {},
+        Error(
+            Protocol(code),
+        ) => wire_transport_read_over(mut transport, mut intake, Protocol, code),
+        Error(_) => wire_transport_read_over(mut transport, mut intake, Protocol, 1013u16),
+    }
+}
+
+fn wire_row_signal(
+    mut transport: WireTransport,
+    mut intake: WireIntake,
+    kind: u8,
+    payload: Bytes,
+    clock: Clock,
+    idle_ms: u64,
+) {
+    if transport.read_over {
+        return
+    }
+    wire_row_heard_at(mut transport, host.mono_ns(clock), idle_ms)
+    if kind == 9u8 {
+        transport.read_have = int.saturating_sub(transport.read_have, 1u64)
+        deque.push_back(mut intake.mail, wire_event(Control(10u8, wire_control_payload(payload))))
+    }
+}
+
+fn wire_row_heard_at(mut transport: WireTransport, now: u64, idle_ms: u64) noalloc {
+    transport.read_lent = int.saturating_sub(transport.read_lent, 1u64)
+    transport.probing = false
+    transport.heard_by = std.clock.deadline_after_ms(now, idle_ms)
+}
+
+fn wire_transport_read_over(
+    mut transport: WireTransport,
+    mut intake: WireIntake,
+    why: CloseCause,
+    code: u16,
+) {
+    transport.read_over = true
+    deque.push_back(mut intake.mail, wire_event(ReadClosed(why, wire_close_control(code))))
+}
+
+fn wire_row_read_over[C: send](mut st: WireRow[C], why: CloseCause, code: u16) {
+    wire_transport_read_over(mut st.transport, mut st.turn.intake, why, code)
 }
