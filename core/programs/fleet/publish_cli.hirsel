@@ -1,0 +1,501 @@
+// `fleet_ask publish - MODE` reads a release from stdin and prints the digest of the revision
+// it would save. `publish DIGEST MODE` saves and deploys exactly that revision. A caller records
+// the digest between the two, so it can always name the host's current revision.
+//
+// The input is a little-endian u64 length, that many bytes of JSON, then the bytes of every
+// listed file back to back. MODE `approve` accepts a held member that adds no Foreign or Exec
+// grant, no class, no migration and no held trigger row. `review` accepts none.
+
+const RELEASE_BYTES: u64 = 67108864
+
+const PUBLISH_MS: u64 = 600000
+
+const APPROVE_ROUNDS: u64 = 8
+
+type ReleaseFile {
+    path: String,
+    len: u64,
+}
+
+type ReleaseMember {
+    name: String,
+    tenant: String,
+    package: String,
+    memory: Option[u64],
+    grants: List[String],
+    dirs: List[String],
+    args: List[String],
+    files: List[ReleaseFile],
+}
+
+type Release {
+    name: String,
+    previous: List[String],
+    members: List[ReleaseMember],
+    blobs: Map[Bytes, Bytes],
+    digests: List[List[Bytes]],
+}
+
+fn release_words(x: std.json.Json, key: String) -> Option[List[String]] {
+    let Ok(items) = std.json.array_field(x, key) else {
+        return None
+    }
+    let mut out: List[String] = []
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(items), 0) {
+        let Some(item) = std.json.array_get(items, i) else {
+            return None
+        }
+        list.push(mut out, clone(std.json.as_text(item)?))
+    }
+    Some(take out)
+}
+
+fn release_member(x: std.json.Json) -> Option[ReleaseMember] {
+    let Ok(listed) = std.json.array_field(x, "files") else {
+        return None
+    }
+    let mut files: List[ReleaseFile] = []
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(listed), 0) {
+        let Some(file) = std.json.array_get(listed, i) else {
+            return None
+        }
+        list.push(
+            mut files,
+            ReleaseFile(
+                path: result.ok(std.json.text_field(file, "path"))?,
+                len: result.ok(std.json.u64_field(file, "len"))?,
+            ),
+        )
+    }
+    Some(ReleaseMember(
+        name: result.ok(std.json.text_field(x, "name"))?,
+        tenant: result.ok(std.json.text_field(x, "tenant"))?,
+        package: result.ok(std.json.text_field(x, "package"))?,
+        memory: result.ok(std.json.opt_u64_field(x, "memory"))?,
+        grants: release_words(x, "grants")?,
+        dirs: release_words(x, "dirs")?,
+        args: release_words(x, "args")?,
+        files: take files,
+    ))
+}
+
+fn read_release(raw: Bytes) -> Option[Release] {
+    let mut at = 0u64
+    let size = result.ok(std.codec.take_u64(raw, mut at))?
+    if size > list.len(raw) - at {
+        return None
+    }
+    let text = string.view_utf8(list.slice(raw, at, at + size))?
+    at += size
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return None
+        }
+        let Ok(listed) = std.json.array_field(doc, "members") else {
+            return None
+        }
+        let mut members: List[ReleaseMember] = []
+        let mut blobs: Map[Bytes, Bytes] = map.new()
+        let mut digests: List[List[Bytes]] = []
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(listed), 0) {
+            let Some(row) = std.json.array_get(listed, i) else {
+                return None
+            }
+            let member = release_member(row)?
+            let mut hashes: List[Bytes] = []
+            for file in member.files {
+                if file.len > list.len(raw) - at {
+                    return None
+                }
+                let body = list.slice(raw, at, at + file.len)
+                at += file.len
+                let digest = digest_bytes(body)
+                map.insert(mut blobs, clone(digest), clone(body))
+                list.push(mut hashes, take digest)
+            }
+            list.push(mut digests, take hashes)
+            list.push(mut members, take member)
+        }
+        if at != list.len(raw) || list.is_empty(members) {
+            return None
+        }
+        Some(Release(
+            name: result.ok(std.json.text_field(doc, "name"))?,
+            previous: release_words(doc, "previous")?,
+            members: take members,
+            blobs: take blobs,
+            digests: take digests,
+        ))
+    }
+}
+
+fn digest_bytes(raw: Bytes) -> Bytes {
+    let digest = std.sha256.hash(raw)
+    clone(bytebuf.view_inline(digest, 0, 32))
+}
+
+fn release_manifest(member: ReleaseMember, digests: List[Bytes]) -> Bytes {
+    let mut files: List[platform.launcher.ManifestFile] = []
+    for i in 0u64 .. list.len(member.files) {
+        list.push(
+            mut files,
+            platform.launcher.ManifestFile(
+                path: clone(member.files[i].path),
+                digest: clone(digests[i]),
+                len: member.files[i].len,
+            ),
+        )
+    }
+    let codec: std.codec.Codec[platform.launcher.Manifest] = std.codec.of()
+    let mut out: Bytes = []
+    let _ = std.codec.encode(
+        codec,
+        mut out,
+        platform.launcher.Manifest(
+            package: clone(member.package),
+            grants: clone(member.grants),
+            dirs: clone(member.dirs),
+            required_entries: [],
+            files: take files,
+        ),
+    )
+    take out
+}
+
+fn release_registration(member: ReleaseMember) -> platform.operator.Registration {
+    let mut desired = "[\"hirsel.deploy.desired.v1\",{"
+    std.json.push_quoted(mut desired, member.name)
+    string.push(mut desired, ":{\"recipe\":null}}]")
+    platform.operator.Registration(
+        name: clone(member.name),
+        tenant: clone(member.tenant),
+        trusted: true,
+        listen: "127.0.0.1:0",
+        memory: member.memory,
+        args: clone(member.args),
+        record: None,
+        fronts: [],
+        packages: [],
+        classes: [],
+        desired: string.into_bytes(take desired),
+        assets: None,
+        pitr_days: None,
+        affinity: None,
+        net_allowances: None,
+        core_allowances: None,
+        stream_listen: "",
+    )
+}
+
+/// The request ID follows from the revision it replaces and from everything else it asks, so a
+/// repeated publish rejoins its own requests and a later one never reuses a settled one.
+fn release_root(
+    member: ReleaseMember,
+    digests: List[Bytes],
+    subject: platform.operator.Precondition,
+    previous: Option[Bytes],
+) -> platform.operator.DeploymentMember {
+    let manifest = release_manifest(member, digests)
+    let spec = release_registration(member)
+    let ask = scoped fn(id: Bytes) -> Bytes {
+        platform.operator.ask_bytes(
+            if option.is_none(subject.predecessor) {
+                RegisterAsk(
+                    clone(id),
+                    clone(spec),
+                    SourceInput(clone(manifest)),
+                    [],
+                    [],
+                    clone(subject),
+                    false,
+                )
+            } else {
+                BeginAsk(
+                    clone(id),
+                    clone(subject),
+                    SourceBegin(clone(manifest), false),
+                    [],
+                    [],
+                    clone(spec),
+                    false,
+                )
+            },
+        )
+    }
+    let mut seed: Bytes = b"hirsel.release.request.v1"
+    if let Some(head) = previous {
+        list.append(mut seed, head)
+    }
+    list.append(mut seed, ask([]))
+    let digest = std.sha256.hash(seed)
+    let begin = ask(clone(bytebuf.view_inline(digest, 0, 16)))
+    platform.operator.DeploymentMember(
+        intent_digest: digest_bytes(begin),
+        begin: take begin,
+        dependencies: [],
+        job: false,
+    )
+}
+
+type PublishRefusal = (u8, String)
+
+fn client_refusal(e: platform.operator.ClientError) -> PublishRefusal {
+    match e {
+        Conflict(why) => (1u8, clone(why)),
+        Refusal(BusyClass, why) => (75u8, clone(why)),
+        Refusal(_, why) => (1u8, clone(why)),
+        UnknownOutcome(..) => (74u8, "the host stopped answering; the same command resumes"),
+        _ => (75u8, "no operator answers on STATE/operator.sock"),
+    }
+}
+
+/// Only the revision the host calls current can be replaced.
+fn current_revision(
+    client: platform.operator.OperatorClient,
+    candidates: List[String],
+    until: Until,
+) -> Result[Option[Bytes], PublishRefusal] waits {
+    for text in candidates {
+        let digest = std.hex.decode_string(text) ?=> |_| (65u8, "invalid previous revision")
+        match platform.operator.revision_status(client, digest, until) {
+            Ok(status) => if status.current {
+                return Ok(Some(take digest))
+            },
+            Error(Refusal(..)) | Error(Conflict(_)) => (),
+            Error(e) => return Error(client_refusal(e)),
+        }
+    }
+    Ok(None)
+}
+
+fn release_plan(
+    release: Release,
+    previous: Option[Bytes],
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> Result[platform.operator.DeploymentPlan, PublishRefusal] waits {
+    let mut roots: List[platform.operator.DeploymentMember] = []
+    for i in 0u64 .. list.len(release.members) {
+        let member = view release.members[i]
+        let subject = match send(ObserveGroupAsk(clone(member.name))) {
+            Some(PreconditionAnswer(take subject)) => take subject,
+            Some(ErrorAnswer(_, why)) => return Error((1, clone(why))),
+            _ => return Error((75, "no operator answers on STATE/operator.sock")),
+        }
+        list.push(mut roots, release_root(member, release.digests[i], subject, previous))
+    }
+    Ok(platform.operator.DeploymentPlan(
+        name: clone(release.name),
+        previous: clone(previous),
+        parallel: 1,
+        roots: take roots,
+        installation: None,
+    ))
+}
+
+fn plainly_approved(d: platform.operator.Decision) -> bool {
+    option.is_none(d.migration)
+        && list.is_empty(d.classes)
+        && !platform.operator.shows_held(d)
+        && !list.any(
+            d.grants.added,
+            fn(grant: String) -> bool {
+                platform.launcher.foreign_or_exec(grant)
+            },
+        )
+}
+
+fn approve_member(
+    revision: Bytes,
+    request: Bytes,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+) -> bool waits {
+    let Some(PlanAnswer(plan, digest)) = send(PlanAsk(clone(request))) else {
+        return false
+    }
+    if !plainly_approved(plan.facts) {
+        return false
+    }
+    let review = platform.operator.DeploymentApproval(
+        request: clone(request),
+        digest: clone(digest),
+        fates: runner.fate.none(),
+    )
+    match send(DeploymentDecideAsk(clone(revision), [take review])) {
+        Some(DeploymentStatusAnswer(..)) => true,
+        _ => false,
+    }
+}
+
+fn outcome_line(member: platform.operator.PublishedMember) -> (String, bool) {
+    let (state, why): (String, Option[String]) = match member.outcome {
+        Ok(MemberInstalled(..)) => ("installed", None),
+        Ok(MemberUnchanged(..)) => ("unchanged", None),
+        Ok(MemberRetired) => ("retired", None),
+        Ok(MemberHeld(_)) => ("held", Some("the host holds this change for review")),
+        Ok(MemberNotStarted(why)) => ("not_started", Some(clone(why))),
+        Ok(MemberFailed(_, why)) => ("failed", Some(clone(why))),
+        Error(Client(e)) => ("refused", Some(clone(client_refusal(e).1))),
+        Error(
+            MissingObject(_),
+        ) => ("refused", Some("the host asked for a file this release does not list")),
+        Error(Declined) => ("refused", Some("the publication was declined")),
+    }
+    let mut out = "{\"member\":"
+    std.json.push_quoted(mut out, member.name)
+    string.push(mut out, ",\"state\":\"\(state)\"")
+    if let Some(text) = why {
+        string.push(mut out, ",\"message\":")
+        std.json.push_quoted(mut out, text)
+    }
+    string.push(mut out, "}\n")
+    (take out, option.is_none(why))
+}
+
+/// Deploys `plan` and prints one line per member. True means every member runs this release.
+fn deploy_release(
+    client: platform.operator.OperatorClient,
+    release: Release,
+    plan: platform.operator.DeploymentPlan,
+    approve: bool,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    until: Until,
+) -> Result[(String, bool), PublishRefusal] waits {
+    let object = scoped fn(wanted: platform.launcher.Wanted) -> Option[Bytes] waits {
+        match wanted {
+            BlobKey(digest) => match map.get(release.blobs, digest) {
+                Some(blob) => Some(clone(blob)),
+                None => None,
+            },
+            _ => None,
+        }
+    }
+    let mut rounds = 0u64
+    loop {
+        let published = platform.operator.publish_revision(
+            client,
+            plan,
+            scoped fn(_: platform.operator.Operation) -> bool waits {
+                true
+            },
+            object,
+            scoped fn(_: platform.operator.Shown) -> bool waits {
+                false
+            },
+            until,
+        )
+            ?=> |e| client_refusal(e)
+        if approve && rounds < APPROVE_ROUNDS && !list.is_empty(published.members) {
+            let last = view published.members[list.len(published.members) - 1]
+            if let (
+                Ok(MemberHeld(_)),
+                platform.operator.Revision(revision),
+            ) = (view last.outcome, view published.saved) {
+                let request = member_request(plan, last.name)
+                if approve_member(revision, option.unwrap(request), send) {
+                    rounds += 1
+                    continue
+                }
+            }
+        }
+        let mut out = ""
+        let mut done = true
+        for member in published.members {
+            let (line, ok) = outcome_line(member)
+            string.push(mut out, line)
+            done = done && ok
+        }
+        return Ok((take out, done))
+    }
+}
+
+fn member_request(plan: platform.operator.DeploymentPlan, name: String) -> Option[Bytes] {
+    for root in plan.roots {
+        match platform.operator.decode_ask(root.begin) {
+            Some(BeginAsk(id, target, ..)) if target.name == name => return Some(clone(id)),
+            Some(RegisterAsk(id, spec, ..)) if spec.name == name => return Some(clone(id)),
+            _ => (),
+        }
+    }
+    None
+}
+
+fn ask_publish(
+    n: Net,
+    c: Clock,
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (Some(wanted), Some(mode)) = (args.get(argv, 1), args.get(argv, 2)) else {
+        return Error(refuse(err, "publish", "expected a revision digest or -, and a mode", 64))
+    }
+    if args.len(argv) != 3 || (mode != "approve" && mode != "review") {
+        return Error(refuse(err, "publish", "expected the mode approve or review", 64))
+    }
+    let mut raw: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let got = stdin.read(input, mut chunk, Never)
+            ?=> |_| refuse(err, "publish", "cannot read the release", 74)
+        if got == 0 {
+            break
+        }
+        list.append(mut raw, chunk)
+        if list.len(raw) > RELEASE_BYTES {
+            return Error(refuse(err, "publish", "the release exceeds \(RELEASE_BYTES) bytes", 65))
+        }
+    }
+    let Some(release) = read_release(raw) else {
+        return Error(refuse(err, "publish", "invalid release input", 65))
+    }
+    let until = within(c, PUBLISH_MS)
+    let send = scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
+        platform.operator.exchange(
+            n,
+            "fleet",
+            "operator.sock",
+            ask,
+            platform.operator.MAX_FRAME,
+            until,
+        )
+    }
+    let Some(CatalogAnswer(hi, lo)) = send(IdentifyAsk) else {
+        return Error(refuse(err, "publish", "no operator answers on STATE/operator.sock", 75))
+    }
+    let catalog = platform.operator.CatalogStore(hi, lo)
+    let client = platform.operator.unix_client(n, "fleet", catalog, platform.operator.MAX_FRAME)
+    let answer = publish_answer(client, catalog, release, wanted, mode == "approve", send, until)
+    match answer {
+        Ok((text, done)) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 74)
+            if done {
+                Ok(())
+            } else {
+                Error(Exit(status: 1))
+            }
+        },
+        Error((status, why)) => Error(refuse(err, "publish", why, status)),
+    }
+}
+
+fn publish_answer(
+    client: platform.operator.OperatorClient,
+    catalog: platform.operator.CatalogStore,
+    release: Release,
+    wanted: String,
+    approve: bool,
+    send: scoped fn(platform.operator.Ask) -> Option[platform.operator.Answer] waits,
+    until: Until,
+) -> Result[(String, bool), PublishRefusal] waits {
+    let previous = current_revision(client, release.previous, until)?
+    let plan = release_plan(release, previous, send)?
+    let digest = std.hex.encode(platform.operator.revision_digest(catalog, plan))
+    if wanted == "-" {
+        return Ok(("\(digest)\n", true))
+    }
+    if wanted != digest {
+        return Error((75, "the host changed since this release was planned"))
+    }
+    deploy_release(client, release, plan, approve, send, until)
+}

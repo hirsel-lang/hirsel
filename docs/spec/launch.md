@@ -1550,9 +1550,25 @@ at `/place/<key>/hirsel`. Dev edges (lowered from published HTTP sites) also rou
 `/place/<key>/` to selected Places unless the site declares a route at that prefix.
 A more specific site route takes precedence.
 
-**Addresses.** Dev binds to `127.0.0.1`. Every listener defaults to port 0,
-so the OS assigns ports and sessions from different checkouts can run side by side.
-Pass `--port PORT` to choose one selected Place's public port. Dev refuses an occupied
+For an App, dev starts one development host beside itself and publishes the selected
+Places to it as one release. Each edit that changes the checked plan's inputs publishes the
+next release. A failed check or a refused release is reported and the last release keeps
+serving. `--no-reload` publishes once, and exits 1 when that release does not serve.
+HUP, INT, QUIT and TERM stop the host. When it stops cleanly, dev exits 0.
+
+Dev holds the App's state directory through that host, which locks it while it runs. A
+second session and the App's [`hirsel secret`](app.md) verbs refuse a locked App. Dev reads its
+sealed values from its vault before it starts the host and passes them through a pipe, never
+in an argument, a file or a variable. A release approves the grants the App declares, except
+Exec and Foreign grants, new classes and migrations, which it reports as held.
+
+An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
+refuses the other options, a selected job or local program, a site, an interface binding
+between members, a policy and a readiness rule before it starts the host.
+
+**Addresses.** Dev binds to `127.0.0.1`. The public port defaults to a free one that dev
+chooses, and every other listener to port 0, so sessions from different checkouts can run
+side by side. Pass `--port PORT` to choose the public port. Dev refuses an occupied
 port and derives its public origin from the bound address. The inherited listener behind
 the public proxy, the `--link` relay and each dev edge remain OS-assigned.
 Dev binds every selected member's listeners before it starts any member, and an

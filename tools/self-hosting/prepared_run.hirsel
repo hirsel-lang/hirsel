@@ -650,7 +650,7 @@ pub fn serving_helpers() -> List[String] {
     ]
 }
 
-fn serving_pin(name: String) -> Result[Bytes, PrepareError] {
+pub fn serving_pin(name: String) -> Result[Bytes, PrepareError] {
     let names = serving_helpers()
     let pins = serving_pins()
     if list.len(pins) != 32 * list.len(names) {
@@ -1259,6 +1259,48 @@ pub fn install_join(
 // Mode 5 verifies the state directory on the descriptor used for chdir.
 // Mode 6 also binds chdir to the identity retained by context lookup.
 // The piped slot keeps stdout and stderr separate from the CLI envelope.
+/// Starts the pinned helper `name` in `cwd` with `input`. `ids` are the state directory's device
+/// and inode where `mode` binds them.
+pub fn spawn_bound(
+    launcher: Launcher,
+    name: String,
+    cwd: String,
+    words: List[String],
+    ids: List[u64],
+    input: Bytes,
+    mode: u64,
+) -> Result[(Proc, HostFile, HostFile), String] waits {
+    let pin = serving_pin(name) ?=> |_| "no pinned \(name) in the installed toolchain"
+    let (take file, specs, take bound) = prepare_libexec(launcher, "libexec/hirsel/\(name)", pin, cwd, words, mode, 268435456)
+        ?=> |_| "cannot verify installed \(name)"
+    let mut identity = take bound
+    list.append(mut identity, ids)
+    let started = issue_piped(file, launcher.toolchain, specs, input, identity)
+    let _ = host.close(take file)
+    Ok((take started) ?=> |_| "cannot launch \(name) in operator-owned private state")
+}
+
+pub fn helper_answer(
+    take started: (Proc, HostFile, HostFile),
+    limit: u64,
+) -> (u8, Bytes, Bytes) waits {
+    let (take child, take output, take errors) = take started
+    let mut proc = take child
+    // Once issued, a failed wait or lost receipt cannot prove no mutation.
+    let status = match exec.wait(mut proc, Never) {
+        Ok(Exited(code)) => code,
+        Ok(Signalled(signal)) => 128u8 + signal,
+        Error(_) => return (74, b"", b"cannot wait for Fleet helper"),
+    }
+    let Ok(take out) = captured_with_limit(take output, limit) else {
+        return (74, b"", b"cannot read Fleet reply")
+    }
+    let Ok(take err) = captured_with_limit(take errors, 1048576) else {
+        return (74, b"", b"cannot read Fleet diagnostic")
+    }
+    (status, take out, take err)
+}
+
 pub fn run_fleet_helper(
     launcher: Launcher,
     name: String,
@@ -1272,7 +1314,6 @@ pub fn run_fleet_helper(
     if (name != "fleet_ask" && name != "fleet_dev") || string.is_empty(cwd) {
         return Error("expected a Fleet client and private state directory")
     }
-    let pin = serving_pin(name) ?=> |_| "no pinned \(name) in the installed toolchain"
     let mut args = clone(argv)
     let mut state_ids: List[u64] = []
     let mode = if name == "fleet_ask"
@@ -1300,40 +1341,14 @@ pub fn run_fleet_helper(
     for word in args {
         list.push(mut words, clone(word))
     }
-    let (
-        take file,
-        specs,
-        identity,
-    ) = prepare_libexec(launcher, "libexec/hirsel/\(name)", pin, cwd, words, mode, 268435456)
-        ?=> |_| "cannot verify installed \(name)"
-    let mut bound = take identity
-    list.append(mut bound, state_ids)
-    let started = issue_piped(file, launcher.toolchain, specs, b"", bound)
-    let _ = host.close(take file)
-    let (
-        take child,
-        take output,
-        take errors,
-    ) = (take started) ?=> |_| "cannot launch \(name) in operator-owned private state"
-    let mut proc = take child
-    // Once issued, a failed wait or lost receipt cannot prove no mutation.
-    let status = match exec.wait(mut proc, Never) {
-        Ok(Exited(code)) => code,
-        Ok(Signalled(signal)) => 128u8 + signal,
-        Error(_) => return Ok((74, b"", b"cannot wait for Fleet helper")),
-    }
+    let started = spawn_bound(launcher, name, cwd, words, state_ids, b"", mode)?
     // A Store export or snapshot is as large as one a Store helper may answer.
     let limit = if !list.is_empty(argv) && string.starts_with(argv[0], "store-") {
         268435456u64
     } else {
         16777216u64
     }
-    let Ok(take out) = captured_with_limit(take output, limit) else {
-        return Ok((74, b"", b"cannot read Fleet reply"))
-    }
-    let Ok(take err) = captured_with_limit(take errors, 1048576) else {
-        return Ok((74, b"", b"cannot read Fleet diagnostic"))
-    }
+    let (status, take out, take err) = helper_answer(take started, limit)
     if ready_pin {
         if status != 0 || list.len(out) != 16 || !list.is_empty(err) {
             return Error("missing readiness receipt")
@@ -1430,21 +1445,14 @@ pub fn run_registry_keygen(
     } else {
         "--text"
     }
-    let argv: List[String] = ["hirsel", "registry-keygen", clone(path), mode]
-    run_libexec(
-        launcher,
-        launcher.workspace,
-        "libexec/hirsel/place-starter",
-        place_starter_pin(),
-        "",
-        argv,
-        0u64,
-        16777216,
-    )
+    run_starter(launcher, launcher.workspace, ["hirsel", "registry-keygen", clone(path), mode])
 }
 
 pub fn run_cache_key(launcher: Launcher, dir: Dir, path: String) -> Result[u8, PrepareError] waits {
-    let argv: List[String] = ["hirsel", "cache-key", clone(path)]
+    run_starter(launcher, dir, ["hirsel", "cache-key", clone(path)])
+}
+
+fn run_starter(launcher: Launcher, dir: Dir, argv: List[String]) -> Result[u8, PrepareError] waits {
     run_libexec(
         launcher,
         dir,
@@ -1501,9 +1509,14 @@ pub fn dir_identity(base: Dir, path: String) -> Result[(u64, u64), IoError] wait
     stat_dir(base, string.as_bytes(path))
 }
 
+/// Whether `child` ends within `ms`.
+pub fn ended_within(child: List[Proc], ms: i64) -> bool waits {
+    let Ok(0) = poll_ready(child, ms) else { return false }
+    true
+}
+
 pub fn pause_ms(ms: i64) waits {
-    let empty: List[Proc] = list.new()
-    let _ = poll_ready(empty, ms)
+    let _ = ended_within([], ms)
 }
 
 pub fn cache_root_dir() -> Result[Dir, IoError] waits {

@@ -427,6 +427,9 @@ or other access, and the expected identity on the descriptor used for
 `chdir`. A stale identity refuses the launch. The CLI captures both output
 streams and renders one command envelope.
 
+Mode 15 is the same launch for `fleet_ask publish DIGEST MODE`, with one release
+of 1 byte to 64 MiB as its input. `DIGEST` is `-` or the revision the caller expects.
+
 `fleet_ask` uses its existing local socket grants. Readiness checks
 `fleet.sock` and, unless `--fleet-only` was requested, `operator.sock`.
 A bucket host must report node 1 enrolled and a ready journal. Polling
@@ -455,6 +458,10 @@ them ends the host.
 The second form is the development host. It serves cleartext HTTP on PORT of
 127.0.0.1 only and tracks its direct children by pidfd. STATE is an existing
 owned 0700 directory with an absolute path.
+
+The CLI starts it as a child through slot 16 with mode 14 and the state directory's device
+and inode. The shell puts the child in its own session, forwards HUP, INT, QUIT and TERM to
+it, and returns while it runs. The slot's input holds the sealed values, or is empty.
 
 The development host takes an App's sealed values on descriptor 7, the read end
 of a pipe that is filled and closed before host-run starts. Without values

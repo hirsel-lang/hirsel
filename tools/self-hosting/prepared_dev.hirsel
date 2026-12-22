@@ -7,8 +7,12 @@ const MAX_DEV_MANIFEST_BYTES: u64 = 1048576u64
 pub fn serve_dev(
     d: Dir,
     t: Dir,
+    launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
 ) -> render.Output waits {
     let parsed = match dev_launch_core.validate_dev_request(commands, request) {
         Ok(take p) => take p,
@@ -124,20 +128,25 @@ pub fn serve_dev(
     if let Error(take invalid) = dev_launch_core.validate_dev_target(parsed, is_app) {
         return take invalid
     }
-    let mut output = dev_launch_core.dev_supervisor_unavailable(parsed)
-    if is_app {
-        let projection = match app_cli.dev_projection(d, t, parsed) {
-            Ok(take text) => take text,
-            Error(msg) => return dev_launch_core.dev_invalid(parsed.json, msg),
-        }
-        if parsed.json {
-            output
-                .out = "{\"v\":2,\"kind\":\"plan\",\"subject\":{\"kind\":\"dev\"},\"payload\":\(projection)}\n\(output.out)"
-        } else {
-            output.out = take projection
-        }
+    if !is_app {
+        return dev_launch_core.dev_supervisor_unavailable(parsed)
     }
-    take output
+    let app = match app_cli.dev_projection(d, t, parsed) {
+        Ok(take app) => take app,
+        Error(msg) => return dev_launch_core.dev_invalid(parsed.json, msg),
+    }
+    let shown = if parsed.json {
+        "{\"v\":2,\"kind\":\"plan\",\"subject\":{\"kind\":\"dev\"},\"payload\":\(app.text)}\n"
+    } else {
+        clone(app.text)
+    }
+    if let Error(_) = stdout.write(out, shown) {
+        return render.Output(status: 1, out: "", err: "")
+    }
+    match serve_app(d, t, launcher, parsed, take app, random, out, err) {
+        Ok(take output) => take output,
+        Error(gone) => render.Output(status: gone.status, out: "", err: ""),
+    }
 }
 
 /// How a refused or failed launch reads in a command result.
@@ -235,4 +244,729 @@ pub fn launch_dev_control(
             render.launch_output(json, cmd, contract, "dev-control", "run", fault(take e))
         },
     }
+}
+
+// A running `hirsel dev` session: one host-run beside the CLI, a release published to it for
+// every edit, and the records that report both.
+
+/// The files of one release, with the document that lists them, may hold this many bytes.
+const RELEASE_BYTES: u64 = 67108864
+
+const READY_POLLS: u64 = 1500
+
+const POLL_MS: i64 = 40
+
+// Every this many polls the watch reads file contents, not only their metadata.
+const FULL_CHECK: u64 = 25
+
+const PUBLISH_TRIES: u64 = 20
+
+const DEV_RECORD: String = "dev-release"
+
+type Session {
+    launcher: prepared_run.Launcher,
+    json: bool,
+    out: Stdout,
+    err: Stderr,
+    // The App's state directory, from the working directory and from the root.
+    root: String,
+    state: String,
+    address: String,
+    arguments: List[String],
+}
+
+type Step = Continue() | Ended(Result[u8, String])
+
+fn dev_event(
+    session: Session,
+    place: String,
+    payload: String,
+    text: String,
+) -> Result[(), Exit] waits {
+    if session.json {
+        let at = app_cli.app_quote_json(place)
+        stdout.write(
+            session
+                .out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":\(payload)}\n",
+        )
+            ?=> main.stdout_exit
+    } else {
+        stderr.write(session.err, "hirsel dev: \(place): \(text)\n") ?=> main.stderr_exit
+    }
+    Ok(())
+}
+
+/// A failure that leaves the session running.
+fn dev_problem(session: Session, message: String) -> Result[(), Exit] waits {
+    if session.json {
+        let r = render.refusal_envelope(
+            "dev",
+            "execute",
+            Class(Negative()),
+            "failed",
+            Input(),
+            message,
+            Some("dev"),
+        )
+        let shown = render.stream_refused("{\"kind\":\"dev\"}", r)
+        // The record before the `end` one, which a live session does not write.
+        if let Some((record, _)) = string.split_once(shown.out, "\n") {
+            stdout.write(session.out, "\(record)\n") ?=> main.stdout_exit
+        }
+    } else {
+        stderr.write(session.err, "hirsel: \(message)\n") ?=> main.stderr_exit
+    }
+    Ok(())
+}
+
+fn hex_id(key: String) -> String {
+    let digest = std.sha256.hash(string.as_bytes(key))
+    std.hex.encode(bytebuf.view_inline(digest, 0, 16))
+}
+
+fn owned_dir(path: String) -> Result[Dir, String] waits {
+    let (dir, _, _) = prepared_run.readonly_dir(path) ?=> |_| "cannot open \(path)"
+    Ok(dir)
+}
+
+/// The process ID in the first field of /proc/self/stat, or 0 where there is none.
+fn own_pid() -> u64 waits {
+    let Ok((dir, _, _)) = prepared_run.readonly_dir("/proc/self") else {
+        return 0
+    }
+    let mut text = ""
+    if result.is_err(std.file.read_string_bounded(dir, mut text, "stat", 4096)) {
+        return 0
+    }
+    match string.split_once(text, " ") {
+        Some((first, _)) => result.unwrap_or(int.parse::[u64](first), 0),
+        None => 0,
+    }
+}
+
+fn address_path(session: Session, key: String) -> String {
+    "\(session.root)/members/\(hex_id(key))"
+}
+
+fn write_addresses(
+    d: Dir,
+    session: Session,
+    places: List[app_cli.DevPlace],
+    id: String,
+) -> Result[(), String] waits {
+    let root = std.dir.narrow(d, session.root) ?=> |_| "cannot open \(session.root)"
+    let pid = own_pid()
+    for place in places {
+        let at = "members/\(hex_id(place.key))"
+        let dir = std.dir.create_dir_all(root, at) ?=> |_| "cannot create \(session.root)/\(at)"
+        let text = "{\"place\":\(app_cli.app_quote_json(place.key)),\"public\":\"\(session.address)\",\"link\":null,\"edges\":{},\"session\":\"\(id)\",\"pid\":\(pid)}\n"
+        std.file.replace(dir, "addresses.json", string.as_bytes(text))
+            ?=> |_| "cannot write \(session.root)/\(at)/addresses.json"
+    }
+    Ok(())
+}
+
+fn remove_addresses(d: Dir, session: Session, places: List[app_cli.DevPlace]) waits {
+    for place in places {
+        let _ = std.file.remove(d, "\(address_path(session, place.key))/addresses.json")
+    }
+}
+
+fn candidates(d: Dir, session: Session) -> List[String] waits {
+    let mut text = ""
+    let mut found: List[String] = []
+    if result
+        .is_err(std.file.read_string_bounded(
+        d,
+        mut text, "\(session.root)/\(DEV_RECORD)",
+        1048576,
+    )) {
+        return take found
+    }
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(text, at, "\n") {
+        at = next
+        if line == "" {
+            continue
+        }
+        list.push(mut found, clone(line))
+    }
+    take found
+}
+
+fn record_candidates(d: Dir, session: Session, held: List[String]) -> Result[(), String] waits {
+    let root = std.dir.narrow(d, session.root) ?=> |_| "cannot open \(session.root)"
+    let mut text = ""
+    for digest in held {
+        string.push(mut text, digest)
+        string.push(mut text, "\n")
+    }
+    std.file.replace(root, DEV_RECORD, string.as_bytes(text))
+        ?=> |_| "cannot write \(session.root)/\(DEV_RECORD)"
+    Ok(())
+}
+
+fn session_members(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    mut seen: Map[String, Bytes],
+) -> Result[List[release_input.Member], String] waits {
+    let mut members: List[release_input.Member] = []
+    for place in app.places {
+        let files = app_cli.dev_files(d, app.secrets.workspace, place)?
+        for (path, body) in files {
+            map.insert(mut seen, app_cli.app_join_rel(app.secrets.workspace, path), clone(body))
+        }
+        list.push(
+            mut members,
+            release_input.Member(
+                name: clone(place.key),
+                package: clone(place.selector),
+                memory: place.memory,
+                grants: clone(place.grants),
+                dirs: clone(place.dirs),
+                args: release_input.place_args(session.arguments, session.address),
+                files: take files,
+            ),
+        )
+    }
+    Ok(take members)
+}
+
+fn helper_reason(code: u8, err: Bytes) -> String {
+    let text = string.view_utf8(err)
+    match text {
+        Some(text) if !string.is_empty(string.trim(text)) => clone(string.trim(text)),
+        _ => "the release client exited with status \(code)",
+    }
+}
+
+/// Publishes `members`. The digest is on disk before the host can call it current, so a session
+/// that stops in between still names the revision the next one replaces.
+fn publish(
+    d: Dir,
+    session: Session,
+    app: String,
+    members: List[release_input.Member],
+) -> Result[List[release_input.Outcome], String] waits {
+    let mut last = ""
+    for _ in 0u64 .. PUBLISH_TRIES {
+        let held = candidates(d, session)
+        let release = release_input.encode(app, held, members)
+        if list.len(release) > RELEASE_BYTES {
+            return Error("the release is larger than \(RELEASE_BYTES) bytes")
+        }
+        let (
+            status,
+            out,
+            err,
+        ) = publish_release(session.launcher, session.state, "-", "approve", release)?
+        if status != 0 {
+            last = helper_reason(status, err)
+            if status != 75 {
+                return Error(take last)
+            }
+            prepared_run.pause_ms(100)
+            continue
+        }
+        let Some(text) = string.view_utf8(out) else {
+            return Error("unreadable release digest")
+        }
+        let digest: String = clone(string.trim(text))
+        // Newest first: it is the likely current one.
+        let mut next: List[String] = [clone(digest)]
+        for old in held {
+            if old != digest {
+                list.push(mut next, clone(old))
+            }
+        }
+        record_candidates(d, session, next)?
+        let (
+            code,
+            answer,
+            why,
+        ) = publish_release(session.launcher, session.state, digest, "approve", release)?
+        if code == 75 && list.is_empty(answer) {
+            last = helper_reason(code, why)
+            prepared_run.pause_ms(100)
+            continue
+        }
+        let Some(text) = string.view_utf8(answer) else {
+            return Error("unreadable release outcome")
+        }
+        let Some(take rows) = release_input.outcomes(text) else {
+            return Error("unreadable release outcome")
+        }
+        if code != 0 && list.is_empty(rows) {
+            return Error(helper_reason(code, why))
+        }
+        if code == 0 {
+            record_candidates(d, session, [take digest])?
+        }
+        return Ok(take rows)
+    }
+    Error(take last)
+}
+
+/// Whether every Place runs the release, after reporting each one.
+fn report(
+    session: Session,
+    places: List[app_cli.DevPlace],
+    rows: List[release_input.Outcome],
+) -> Result[bool, Exit] waits {
+    let mut all = true
+    for place in places {
+        let mut failed: Option[(String, String)] = None
+        for row in rows {
+            if row.member == place.key {
+                if let Some(why) = row.message {
+                    failed = Some((clone(row.state), clone(why)))
+                }
+            }
+        }
+        match failed {
+            Some((state, why)) => {
+                all = false
+                let shown = app_cli.app_quote_json(why)
+                dev_event(
+                    session,
+                    place
+                        .key, "{\"state\":\"Failed\",\"outcome\":\"\(state)\",\"message\":\(shown)}",
+                    why,
+                )?
+            },
+            None => dev_event(session, place.key, "{\"state\":\"Serving\"}", "serving")?,
+        }
+    }
+    Ok(all)
+}
+
+fn announce(session: Session, places: List[app_cli.DevPlace]) -> Result[(), Exit] waits {
+    for place in places {
+        let line = if session.json {
+            let at = app_cli.app_quote_json(place.key)
+            "{\"v\":2,\"kind\":\"address\",\"subject\":{\"kind\":\"dev\",\"place\":\(at)},\"payload\":{\"service\":\"public\",\"address\":\"\(session.address)\"}}\n"
+        } else {
+            "hirsel dev listen service=public address=\(session.address) place=\(place.key)\n"
+        }
+        stdout.write(session.out, line) ?=> main.stdout_exit
+    }
+    Ok(())
+}
+
+fn child_step(mut child: List[Proc]) -> Step waits {
+    match exec.wait(mut child[0], Never) {
+        Ok(Exited(0)) => Ended(Ok(0)),
+        Ok(Exited(code)) => Ended(Error("the development host exited with status \(code)")),
+        Ok(Signalled(signal)) => Ended(Error("the development host stopped on signal \(signal)")),
+        Error(_) => Ended(Error("cannot wait for the development host")),
+    }
+}
+
+fn step(mut child: List[Proc], ms: i64) -> Step waits {
+    if prepared_run.ended_within(child, ms) {
+        child_step(mut child)
+    } else {
+        Continue()
+    }
+}
+
+fn wait_ready(session: Session, mut child: List[Proc]) -> Step waits {
+    for _ in 0u64 .. READY_POLLS {
+        if let Ended(take code) = step(mut child, POLL_MS) {
+            return Ended(take code)
+        }
+        if let Ok(
+            (0, _, _),
+        ) = prepared_run.run_fleet_helper(
+            session.launcher,
+            "fleet_ask",
+            session.state,
+            ["ready", "operator"],
+        ) {
+            return Continue()
+        }
+    }
+    Ended(Error("the development host did not become ready"))
+}
+
+fn stop(mut child: List[Proc]) waits {
+    let _ = exec.signal(mut child[0], SigTerm)
+    let _ = exec.wait(mut child[0], Never)
+}
+
+fn watch_dirs(files: List[String]) -> List[String] {
+    let mut dirs: List[String] = []
+    for path in files {
+        watch_cli.add_unique(mut dirs, watch_cli.parent_dir(path))
+    }
+    take dirs
+}
+
+fn watched(app: app_cli.DevApp) -> List[String] {
+    let ws = view app.secrets.workspace
+    let mut files: List[
+        String,
+    ] = [
+        clone(app.source),
+        app_cli.app_join_rel(ws, "hirsel.hdata"),
+        app_cli.app_join_rel(ws, "hirsel.lock"),
+    ]
+    for place in app.places {
+        for file in place.files {
+            watch_cli.add_unique(mut files, app_cli.app_join_rel(ws, file.path))
+        }
+    }
+    take files
+}
+
+fn absolute(relative: String) -> Result[String, String] waits {
+    let Some(cwd) = generation_platform.working_directory()? else {
+        return Error("this launcher cannot name the working directory")
+    }
+    Ok(app_cli.app_join_rel(cwd, relative))
+}
+
+fn refusal(parsed: dev_launch_core.DevParsed, app: app_cli.DevApp) -> Option[String] {
+    if let Some(name) = parsed.unsupported {
+        return Some("hirsel dev does not run an App with \(name) yet")
+    }
+    if let Some(what) = app.unsupported {
+        return Some("hirsel dev does not serve \(what) yet")
+    }
+    if list.is_empty(app.places) {
+        return Some("the App selects no local Place to serve")
+    }
+    if !list.is_empty(parsed.arguments) && list.len(app.places) != 1 {
+        return Some("arguments after -- need exactly one selected Place; choose it with --member")
+    }
+    None
+}
+
+fn dev_host_installed() -> Result[(), String] {
+    for name in ["host-run", "platform_main", "fleet_ask"] {
+        let _ = prepared_run.serving_pin(name)
+            ?=> |_| "no pinned \(name) in the installed toolchain"
+    }
+    Ok(())
+}
+
+/// Starts host-run beside the CLI for the App state directory `state`, which is absolute.
+/// It takes that directory's lock, so the caller has released it. `rights` holds the App's
+/// sealed values, or nothing. A stop signal sent to the CLI reaches the host.
+fn start_dev_host(
+    launcher: prepared_run.Launcher,
+    state: String,
+    settings: String,
+    port: u64,
+    rights: Bytes,
+) -> Result[Proc, String] waits {
+    let main = prepared_run.serving_pin("platform_main") ?=> |_| "no pinned platform_main"
+    let platform = prepared_run.host_platform_path(launcher) ?=> |_| "no installed platform_main"
+    let (_, dev, ino) = prepared_run.readonly_dir(state) ?=> |_| "cannot open \(state)"
+    let pins = "\(std.hex.encode(main))\(prepared_run.compiler_hex(launcher))"
+    let words: List[
+        String,
+    ] = [
+        "HIRSEL_SERVING_PINS=\(pins)",
+        "host-run",
+        clone(state),
+        "dev-launcher",
+        take platform,
+        clone(settings), "\(port)",
+    ]
+    let (
+        take child,
+        take output,
+        take errors,
+    ) = prepared_run.spawn_bound(launcher, "host-run", state, words, [dev, ino], rights, 14)?
+    let _ = host.close(take output)
+    let _ = host.close(take errors)
+    Ok(take child)
+}
+
+/// `fleet_ask publish WANTED MODE` in `state` with one release as its input.
+fn publish_release(
+    launcher: prepared_run.Launcher,
+    state: String,
+    wanted: String,
+    mode: String,
+    release: Bytes,
+) -> Result[(u8, Bytes, Bytes), String] waits {
+    let (_, dev, ino) = prepared_run.readonly_dir(state) ?=> |_| "cannot open \(state)"
+    let words: List[String] = ["fleet_ask", "publish", clone(wanted), clone(mode)]
+    let started = prepared_run.spawn_bound(
+        launcher,
+        "fleet_ask",
+        state,
+        words,
+        [dev, ino],
+        release,
+        15,
+    )?
+    Ok(prepared_run.helper_answer(take started, 16777216))
+}
+
+/// The TCP ports that /proc/self/net/tcp lists as listening. Another program may still take a
+/// port before the host binds it, and the host then refuses to start.
+fn listening() -> Result[List[u64], String] waits {
+    let (
+        dir,
+        _,
+        _,
+    ) = prepared_run.readonly_dir("/proc/self/net") ?=> |_| "cannot read the listening ports"
+    let mut text = ""
+    std.file.read_string_bounded(dir, mut text, "tcp", 16777216)
+        ?=> |_| "cannot read the listening ports"
+    let mut ports: List[u64] = []
+    let mut at = 0u64
+    // `  0: 0100007F:4E20 00000000:0000 0A ...`: the local address, the peer and the state.
+    while let Some((line, next)) = string.next_split(text, at, "\n") {
+        at = next
+        let Some((_, rest)) = string.split_once(line, ": ") else {
+            continue
+        }
+        let raw = string.as_bytes(rest)
+        if list.len(raw) < 30 || list.slice(raw, 28, 30) != b"0A" {
+            continue
+        }
+        let mut port = 0u64
+        for ch in list.slice(raw, 9, 13) {
+            let digit = if ch >= b'A' {
+                ch - b'A' + 10
+            } else {
+                ch - b'0'
+            }
+            port = port * 16 + int.widen(digit)
+        }
+        list.push(mut ports, port)
+    }
+    Ok(take ports)
+}
+
+fn free_port(random: Random, wanted: u64) -> Result[u64, String] waits {
+    let taken = listening()?
+    if wanted != 0 {
+        if list.contains(taken, wanted) {
+            return Error("port \(wanted) is in use")
+        }
+        return Ok(wanted)
+    }
+    for _ in 0u64 .. 16 {
+        let mut seed: Bytes = list.with_capacity(2)
+        host.random(random, mut seed)
+        // Below the range the system hands to outgoing connections.
+        let port = 20000 + int.widen::[u16, u64](list.word_le::[u16](seed, 0)) % 12000
+        if !list.contains(taken, port) {
+            return Ok(port)
+        }
+    }
+    Error("cannot find a free port; choose one with --port")
+}
+
+/// Runs the App until the user stops it. The last record is in the returned output.
+fn serve_app(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    parsed: dev_launch_core.DevParsed,
+    take app: app_cli.DevApp,
+    random: Random,
+    out: Stdout,
+    err: Stderr,
+) -> Result[render.Output, Exit] waits {
+    if let Some(why) = refusal(parsed, app) {
+        return Ok(dev_launch_core.dev_blocked(parsed.json, why))
+    }
+    let json = parsed.json
+    let blocked = fn(why: String) -> render.Output {
+        dev_launch_core.dev_blocked(json, why)
+    }
+    if let Error(why) = dev_host_installed() {
+        return Ok(blocked(why))
+    }
+    let port = match free_port(random, parsed.port) {
+        Ok(port) => port,
+        Error(why) => return Ok(blocked(why)),
+    }
+    let (root, take rights) = match secret_runner.app_session(d, app.secrets) {
+        Ok(take made) => take made,
+        Error(why) => return Ok(blocked(why)),
+    }
+    let mut sealed = take rights
+    let state = match absolute(root) {
+        Ok(state) => state,
+        Error(why) => {
+            secret_crypto.zero_bytes(mut sealed)
+            return Ok(blocked(why))
+        },
+    }
+    let started = start_dev_host(launcher, state, "", port, sealed)
+    secret_crypto.zero_bytes(mut sealed)
+    let mut child: List[Proc] = list.with_capacity(1)
+    match take started {
+        Ok(take host) => list.push(mut child, take host),
+        Error(why) => return Ok(blocked(why)),
+    }
+    let session = Session(
+        launcher: clone(launcher),
+        json: parsed.json,
+        out,
+        err,
+        root: take root,
+        state: take state,
+        address: "127.0.0.1:\(port)",
+        arguments: clone(parsed.arguments),
+    )
+    let mut seed: Bytes = list.with_capacity(16)
+    host.random(random, mut seed)
+    let places = clone(app.places)
+    let ended = match wait_ready(session, mut child) {
+        Ended(take code) => take code,
+        Continue => match write_addresses(d, session, places, std.hex.encode(seed)) {
+            Error(why) => {
+                stop(mut child)
+                Error(why)
+            },
+            Ok(_) => {
+                let answer = follow(d, t, session, parsed, take app, mut child)
+                if result.is_err(answer) {
+                    stop(mut child)
+                }
+                remove_addresses(d, session, places)
+                answer?
+            },
+        },
+    }
+    Ok(
+        match take ended {
+            Ok(_) => finished(parsed.json),
+            Error(
+                why,
+            ) => dev_launch_core.dev_stream_failure(
+                parsed.json,
+                Class(Negative()),
+                "failed",
+                Transport(),
+                why,
+            ),
+        },
+    )
+}
+
+fn finished(json: bool) -> render.Output {
+    if !json {
+        return render.Output(status: 0, out: "", err: "")
+    }
+    let done = render.finished("dev", "execute", "Passed", "none", "null", [], "[]")
+    let envelope = clone(string.trim(done.out))
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"kind\":\"end\",\"subject\":{\"kind\":\"dev\"},\"payload\":\(envelope)}\n",
+        err: "",
+    )
+}
+
+/// Publishes each version of the App until the host ends. The inner result says how.
+fn follow(
+    d: Dir,
+    t: Dir,
+    session: Session,
+    parsed: dev_launch_core.DevParsed,
+    take first: app_cli.DevApp,
+    mut child: List[Proc],
+) -> Result[Result[u8, String], Exit] waits {
+    let mut app = take first
+    let mut files = watched(app)
+    let mut announced = false
+    loop {
+        let mut seen: Map[String, Bytes] = map.new()
+        map.insert(mut seen, clone(app.source), clone(app.source_bytes))
+        let published = match session_members(d, session, app, mut seen) {
+            Ok(members) => publish(d, session, app.secrets.key, members),
+            Error(why) => Error(why),
+        }
+        let mut snap = watch_cli.build_snapshot(d, files, watch_dirs(files), seen)
+        // A stop during the publish also ends the publish.
+        if let Ended(take code) = step(mut child, 0) {
+            return Ok(take code)
+        }
+        let served = match published {
+            Ok(rows) => {
+                if !announced {
+                    announce(session, app.places)?
+                    announced = true
+                }
+                report(session, app.places, rows)?
+            },
+            Error(why) => {
+                dev_problem(session, why)?
+                false
+            },
+        }
+        if !served && parsed.no_reload {
+            stop(mut child)
+            return Ok(Error("the App is not serving"))
+        }
+        let mut polls = 0u64
+        loop {
+            if let Ended(take code) = step(mut child, POLL_MS) {
+                return Ok(take code)
+            }
+            polls += 1
+            if parsed.no_reload
+                || !watch_cli.snapshot_changed(d, mut snap, polls % FULL_CHECK == 0) {
+                continue
+            }
+            // Before the plan, so that an edit made while it runs is seen.
+            snap = watch_cli.build_snapshot(d, files, watch_dirs(files), map.new())
+            let next = match app_cli.dev_projection(d, t, parsed) {
+                Ok(take next) => take next,
+                Error(why) => {
+                    dev_problem(session, why)?
+                    continue
+                },
+            }
+            if let Some(why) = refusal(parsed, next) {
+                dev_problem(session, why)?
+                continue
+            }
+            if !same_places(app, next) {
+                dev_problem(
+                    session,
+                    "the App's Places or sealed values changed; restart hirsel dev",
+                )?
+                continue
+            }
+            app = take next
+            files = watched(app)
+            break
+        }
+    }
+}
+
+// The addresses, the state directory and the sealed values are fixed when a session starts.
+fn same_places(a: app_cli.DevApp, b: app_cli.DevApp) -> bool {
+    if a.secrets.key != b.secrets.key
+        || list.len(a.secrets.required) != list.len(b.secrets.required)
+        || list.len(a.places) != list.len(b.places) {
+        return false
+    }
+    for i in 0u64 .. list.len(a.secrets.required) {
+        if a.secrets.required[i].name != b.secrets.required[i].name {
+            return false
+        }
+    }
+    for place in a.places {
+        if !list.any(
+            b.places,
+            fn(other: app_cli.DevPlace) -> bool {
+                other.key == place.key
+            },
+        ) {
+            return false
+        }
+    }
+    true
 }
