@@ -1,6 +1,8 @@
 // Links between Places on one host. The protocol answers in the value word.
 // Any host failure but a refused allowance is an unavailable link.
-type LinkOp: plain + key = LinkBytes | LinkSplit | LinkSend | LinkReceive | LinkAccept
+type LinkOp: plain + key = LinkBytes | LinkSplit | LinkSend | LinkReceive | LinkAccept | LinkWire
+
+const LINK_OPEN: u16 = 81
 
 const LINK_SEND: u16 = 82
 
@@ -27,6 +29,7 @@ fn link_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[Li
         "send_out" => Some(LinkSend),
         "recv_in" => Some(LinkReceive),
         "accept" => Some(LinkAccept),
+        "wire" => Some(LinkWire),
         _ => None,
     }
 }
@@ -49,10 +52,12 @@ fn link_status(mut w: Writer, out: HostOutcome) -> Result[u32, Issue] {
     read(mut w, word, types.U64)
 }
 
-fn link_error(mut w: Writer, at: u32, status: u32, framed: bool) -> Result[(), Issue] {
+fn link_error(mut w: Writer, at: u32, status: u32, member: LinkOp) -> Result[(), Issue] {
     let mut codes: List[(u32, u32)] = [(3, 1), (4, 0), (10, 2)]
-    if framed {
+    if member != LinkAccept {
         ir.push(mut codes, (20u32, 3u32))
+    }
+    if member == LinkSend || member == LinkReceive {
         ir.push(mut codes, (21u32, 4u32))
     }
     let done = block(mut w)
@@ -86,6 +91,9 @@ fn link_call(
     member: LinkOp,
 ) -> Result[u32, Issue] {
     let ty = c.types[int.widen(x.index)]
+    if member == LinkWire {
+        return link_open(m, c, ids, mut w, args, ty, output)
+    }
     let mark = list.len(w.owned_text)
     let mut row: List[(u64, u32)] = ir.empty_list()
     host_arguments(m, c, ids, mut w, args, mut row)?
@@ -130,7 +138,7 @@ fn link_call(
     start(mut w, bad, 0)
     set_case(mut w, dst, 1)
     let error = field_place(c, ids, mut w, dst, 1, 0, err)?
-    link_error(mut w, error, status, member != LinkAccept)?
+    link_error(mut w, error, status, member)?
     exit_scopes(mut w, mark, list.len(w.scopes), None)
     end(mut w, 64)
     edge(mut w, done)
@@ -154,6 +162,137 @@ fn link_call(
     edge(mut w, done)
     start(mut w, done, 0)
     Ok(address_of(mut w, dst, layout_row))
+}
+
+// The target is the birth key text, then the policy. A key of any other
+// length names no Place here. The answer is the ordinal of the new link.
+fn link_open(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let first = check.low(args)
+    let reach_at = m.args[first + 2].value
+    let reach_ty = c.types[int.widen(reach_at.index)]
+    let Some(reach_layout) = declared(c, ids, reach_ty) else {
+        return Error(Layout(reach_ty))
+    }
+    let mark = list.len(w.owned_text)
+    let places_in = host_input(m, c, ids, mut w, m.args[first])?
+    let net_in = host_input(m, c, ids, mut w, m.args[first + 1])?
+    let reach = lent_operand(m, c, ids, mut w, reach_at, reach_layout.row)?
+    let Octet(policy) = host_input(m, c, ids, mut w, m.args[first + 3])? else {
+        return Error(Expression(m.args[first + 3].value.index))
+    }
+    let room = expression(m, c, ids, mut w, m.args[first + 4].value)?
+    step(mut w)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    for (k, input) in [(0u64, places_in), (1u64, net_in)] {
+        let t = c.types[int.widen(m.args[first + k].value.index)]
+        host_words(m, c, ids, mut w, input, t, mut row)?
+    }
+    let from = declared_place(mut w, 1, reach, reach_layout.row)
+    let key_ty = layout_fields(m, c, reach_ty, 0)[0]
+    let key = field_place(c, ids, mut w, from, 0, 0, key_ty)?
+    let text = field_place(c, ids, mut w, key, 0, 0, types.STRING)?
+    let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
+    let target = empty_sequence(mut w, check.NONE, 0)
+    hold(mut w, target, 0)
+    let reply = empty_sequence(mut w, check.NONE, 0)
+    hold(mut w, reply, 0)
+    let named = block(mut w)
+    let denied = block(mut w)
+    let done = block(mut w)
+    let birth = literal(mut w, types.U64, BIRTH_BYTES)?
+    let zero = literal(mut w, types.U64, 0)?
+    let len = header_word(mut w, text, 1)?
+    let whole = binary(mut w, source.syntax.EQ, types.U64, len, birth)?
+    split(mut w, whole, named, denied)
+    start(mut w, denied, 0)
+    link_refusal(c, ids, mut w, dst, err, 0)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, named, 0)
+    let size = literal(mut w, types.U64, BIRTH_BYTES + 1)?
+    reserve_bytes(mut w, ids, target, size)?
+    let packed = declared_place(mut w, 1, target, 0)
+    let source_at = word_at(mut w, text, zero, types.U8)?
+    copy_range(ids, mut w, packed, zero, source_at, birth)?
+    let last = word_at(mut w, packed, birth, types.U8)?
+    write(mut w, last, policy)
+    grow_to(mut w, packed, size)?
+    let base = field_place(c, ids, mut w, from, 0, 1, types.STRING)?
+    ir.push(mut row, (HOST_BUFFER, target))
+    ir.push(mut row, (HOST_TEXT, address_of(mut w, base, ids.text)))
+    ir.push(mut row, (HOST_WORD, room))
+    ir.push(mut row, (HOST_BUFFER, reply))
+    let out = host_request(mut w, LINK_OPEN, row)?
+    let status = link_status(mut w, out)?
+    let answered = block(mut w)
+    let unlinked = block(mut w)
+    let public = block(mut w)
+    let failed = block(mut w)
+    let linked = binary(mut w, source.syntax.EQ, types.U64, status, zero)?
+    split(mut w, linked, answered, unlinked)
+    start(mut w, unlinked, 0)
+    let one = literal(mut w, types.U64, 1)?
+    let dialed = binary(mut w, source.syntax.EQ, types.U64, status, one)?
+    split(mut w, dialed, public, failed)
+    start(mut w, public, 0)
+    set_case(mut w, dst, 0)
+    let direct = field_place(c, ids, mut w, dst, 0, 0, ok)?
+    set_case(mut w, direct, 1)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, failed, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    link_error(mut w, error, status, LinkWire)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, answered, 0)
+    let malformed = block(mut w)
+    let answer = declared_place(mut w, 1, reply, 0)
+    let given = header_word(mut w, answer, 1)?
+    let least = literal(mut w, types.U64, 8)?
+    let sized = binary(mut w, source.syntax.GE, types.U64, given, least)?
+    require_peer(mut w, sized, malformed)
+    let ordinal = document_le(mut w, answer, zero, 8)?
+    let live = binary(mut w, source.syntax.NE, types.U64, ordinal, zero)?
+    require_peer(mut w, live, malformed)
+    set_case(mut w, dst, 0)
+    let opened = field_place(c, ids, mut w, dst, 0, 0, ok)?
+    set_case(mut w, opened, 0)
+    let wire = field_place(c, ids, mut w, opened, 0, 0, types.U64)?
+    write(mut w, wire, ordinal)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, malformed, 0)
+    link_refusal(c, ids, mut w, dst, err, 5)?
+    jump_to(mut w, done)
+    release_text(mut w, mark)
+    Ok(address_of(mut w, dst, layout_row))
+}
+
+fn link_refusal(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    err: u32,
+    arm: u32,
+) -> Result[(), Issue] {
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    set_case(mut w, error, arm)
+    Ok(())
 }
 
 fn peer_octet(mut w: Writer, base: u32, at: u64) -> Result[u32, Issue] {
