@@ -99,6 +99,7 @@ pub fn serve_search(
     random: Random,
     commands: List[table.Command],
     request: parse.Request,
+    release: Option[String],
 ) -> render.Output waits {
     let (has_lock, dep_rows) = disc_load_locked_deps(d)
     discovery_cli_core.serve_search(
@@ -106,6 +107,7 @@ pub fn serve_search(
         request,
         has_lock,
         take dep_rows,
+        release,
         scoped fn(
             url: String,
             arguments: String,
@@ -143,4 +145,237 @@ pub fn serve_info(
             directory_ask(d, clock, random, commands, request, url, arguments)
         },
     )
+}
+
+// The interface of one source by itself, or its first syntax error.
+fn overlay_source(id: String, file: DecodedSource, location: String) -> docs_overlay.Source {
+    let mut packages = check.toolchain()
+    let package: u32 = int.narrow(list.len(packages))
+    list.push(mut packages, source.syntax.Package(id: clone(id), root: "", aliases: []))
+    let interface = compiler_flags_cli.units_interface(
+        clone(file.body),
+        [clone(location)],
+        [source.syntax.Owner(package, module: clone(file.module))],
+        [list.len(file.body)],
+        take packages,
+        [false],
+        package,
+    )
+    docs_overlay.Source(
+        location: clone(location),
+        module: clone(file.module),
+        body: clone(file.body),
+        interface: take interface,
+    )
+}
+
+fn overlay_member(
+    root: Dir,
+    member: pkg_resolve.DepMember,
+    alias: Option[String],
+    mut overlay: docs_overlay.Overlay,
+) waits {
+    let mut sources: List[docs_overlay.Source] = []
+    for (path, module) in member.sources {
+        let location = join_rel(member.dir_rel, path)
+        let found = match read_optional_regular(root, location, 4194304) {
+            Ok(Some(take body)) => Ok(take body),
+            Ok(None) => Error("\(location): file is missing"),
+            Error(take why) => Error(take why),
+        }
+        match take found {
+            Ok(
+                take body,
+            ) => list.push(
+                mut sources,
+                overlay_source(
+                    member.id,
+                    DecodedSource(path: clone(path), module: clone(module), body: take body),
+                    location,
+                ),
+            ),
+            Error(
+                take why,
+            ) => list.push(
+                mut sources,
+                docs_overlay.Source(
+                    location: clone(location),
+                    module: clone(module),
+                    body: [],
+                    interface: Error(take why),
+                ),
+            ),
+        }
+    }
+    let scope = docs_overlay.Scope(
+        alias: clone(alias),
+        package: clone(member.id),
+        version: clone(member.version_str),
+        root: None,
+        dir: if string.is_empty(member.dir_rel) {
+            "."
+        } else {
+            clone(member.dir_rel)
+        },
+    )
+    docs_overlay.add_package(mut overlay, scope, take sources)
+}
+
+fn overlay_path(
+    root: Dir,
+    from: String,
+    dep: pkg_resolve.DepEntry,
+    mut overlay: docs_overlay.Overlay,
+) -> Result[(), String] waits {
+    let Some(dir) = dep_edit_core.dep_resolve_rel_from(from, dep.path) else {
+        return Error("\(dep.path) is outside the workspace")
+    }
+    let Some((take member, _)) = dep_edit_cli.package_at(root, dir)? else {
+        return Error("\(dir) holds no package")
+    }
+    overlay_member(root, member, Some(clone(dep.alias)), mut overlay)
+    Ok(())
+}
+
+fn overlay_published(
+    stores: List[Dir],
+    alias: String,
+    row: source.lock.LockRow,
+    mut overlay: docs_overlay.Overlay,
+) -> Result[(), String] waits {
+    let Some(root) = clone(row.root) else {
+        return Error("`hirsel.lock` records no content for it")
+    }
+    let shown = root_display(root)
+    for store in stores {
+        let Some(content) = pkg_archive_core.store_read(store, root)? else {
+            continue
+        }
+        let mut sources: List[docs_overlay.Source] = []
+        for file in content_sources(content.raw)? {
+            list.push(mut sources, overlay_source(content.id, file, file.path))
+        }
+        let scope = docs_overlay.Scope(
+            alias: Some(clone(alias)),
+            package: clone(content.id),
+            version: clone(content.version),
+            root: Some(clone(shown)),
+            dir: "",
+        )
+        docs_overlay.add_package(mut overlay, scope, take sources)
+        return Ok(())
+    }
+    Error("\(row.id) \(row.version), root \(shown), is not in the local package store")
+}
+
+/// The public declarations of the package that holds `d` and of its locked direct dependencies.
+/// Whatever cannot be read becomes a notice.
+pub fn package_docs(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    store: Option[String],
+) -> docs_overlay.Overlay waits {
+    let mut overlay = docs_overlay.empty()
+    let loaded = scoped fn() -> Result[Option[(Dir, pkg_resolve.DepMember, String)], String] waits {
+        let Some((root, member)) = driver.containing_workspace(d, ".")? else {
+            return Ok(None)
+        }
+        let Some(target) = dep_edit_core.dep_norm_dir_rel(member) else {
+            return Error("\(member): the package is outside its workspace")
+        }
+        let Some((take package, take above)) = dep_edit_cli.package_at(root, target)? else {
+            return Ok(None)
+        }
+        Ok(Some((root, take package, take above)))
+    }
+    let (root, package, above) = match loaded() {
+        Ok(Some(take found)) => take found,
+        Ok(None) => return take overlay,
+        Error(why) => {
+            docs_overlay.note(
+                mut overlay,
+                "hirsel.hdata", "cannot read the current package; showing built-in docs only: \(why)",
+            )
+            return take overlay
+        },
+    }
+    overlay_member(root, package, None, mut overlay)
+    if !list.any(
+        package.deps,
+        fn(dep: ManifestDep) -> bool {
+            dep.kind != DEP_TOOLCHAIN
+        },
+    ) {
+        return take overlay
+    }
+    let rows = match read_optional_regular(root, join_rel(above, "hirsel.lock"), 4194304) {
+        Ok(Some(raw)) => match source.lock.read(raw) {
+            Ok(take rows) => take rows,
+            Error(_) => {
+                docs_overlay.note(
+                    mut overlay,
+                    "hirsel.lock",
+                    "hirsel.lock is not a valid lock; dependency docs are unavailable",
+                )
+                return take overlay
+            },
+        },
+        Ok(None) => {
+            docs_overlay.note(
+                mut overlay,
+                "hirsel.lock",
+                "no hirsel.lock found; dependency docs are unavailable (run `hirsel lock` to lock dependencies)",
+            )
+            return take overlay
+        },
+        Error(why) => {
+            docs_overlay.note(mut overlay, "hirsel.lock", why)
+            return take overlay
+        },
+    }
+    let mut stores: List[Dir] = []
+    if let Ok(packages) = driver_call.open_toolchain_packages(launcher) {
+        if let Ok(vendor) = std.dir.narrow(packages, "vendor") {
+            list.push(mut stores, vendor)
+        }
+    }
+    let selected_store = match store {
+        Some(path) => driver.open_operand(d, path),
+        None => driver_call.open_default_store(),
+    }
+    if let Ok(dir) = selected_store {
+        list.push(mut stores, dir)
+    }
+    for dep in package.deps {
+        if dep.kind == DEP_TOOLCHAIN {
+            continue
+        }
+        let id = "\(dep.package_name)@\(dep.major)"
+        let mut locked: Option[source.lock.LockRow] = None
+        for row in rows {
+            if row.id == id {
+                locked = Some(clone(row))
+            }
+        }
+        let Some(row) = locked else {
+            docs_overlay.note(
+                mut overlay,
+                dep
+                    .alias, "dependency `\(dep.alias)` (\(id)) is absent from hirsel.lock; its docs are unavailable",
+            )
+            continue
+        }
+        let read = if dep.kind == DEP_PATH {
+            overlay_path(root, package.dir_rel, dep, mut overlay)
+        } else {
+            overlay_published(stores, dep.alias, row, mut overlay)
+        }
+        if let Error(why) = read {
+            docs_overlay.note(
+                mut overlay,
+                dep.alias, "docs of locked dependency `\(dep.alias)` are unavailable: \(why)",
+            )
+        }
+    }
+    take overlay
 }
