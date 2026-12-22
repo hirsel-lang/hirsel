@@ -5330,7 +5330,8 @@ answers for a worker that breaks one, crashes or replies outside its protocol. A
 that ends a call or exits stops its workers.
 
 Each start of a program with a `Compiler` grant gets its own supervisor. It lives outside the
-program's process group and session and ends when the program closes the stream. It runs the
+program's process group and session and ends when the program closes the stream, or on
+`SIGINT` or `SIGTERM`. Either way it first stops its workers and removes their cgroup. It runs the
 installed `libexec/hirsel/hirsel-read-source` and `libexec/hirsel/hirsel-check-library`, and
 each must be a regular file of root or the launching user that nobody else can write. Without
 them every call that needs a worker answers `Unavailable`. The workers run in a cgroup of

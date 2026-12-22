@@ -112,8 +112,9 @@ When a sealed Direct image takes a Compiler parameter, `os_start` calls
 `hirsel_core_compiler_launch` from
 [compiler_launch.hirsel](../hirsel-serving-linux/compiler_launch.hirsel) with the toolchain
 directory and names the returned stream in `HIRSEL_COMPILER`. The supervisor is a detached
-process that ends when the program closes that stream. It finds the installed workers
-at `libexec/hirsel/` in or beside the toolchain directory.
+process that ends when the program closes that stream or on `SIGINT` or `SIGTERM`, and
+removes its cgroup first. The launcher does not wait for it, but a systemd unit's stop
+does. It finds the installed workers at `libexec/hirsel/` in or beside the toolchain directory.
 
 `hirsel_core_issue_run` takes the session byte alone, or followed by the thirteen
 little-endian u64 words of `compiler.Limits`. Out-of-range words fail the start with EINVAL.
