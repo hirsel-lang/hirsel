@@ -26,12 +26,14 @@ fn unlock(p: u64) noalloc { rt.atomic_store64(p, 0, Release) }
 @private_kernel
 fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 
-// A root retains at most 16 mappings at 4/8/32/64/128 KiB, 256 mappings
-// at 16 KiB (slab class, 4 MiB max), at most 4 mappings at each large
+// A root retains at most 16 mappings at 4/8/32/64/128 KiB, 1024 mappings
+// at 16 KiB (slab class, 16 MiB max), at most 4 mappings at each large
 // class (256 KiB to 2 MiB plus one page so exact power-of-two payloads fit
 // without doubling size or aliasing on 2 MiB cache-set boundaries), plus
-// 128 guarded stacks with their deeper pages discarded.
-struct PageBin { mutex: u64, count: u64, slots: Inline[u64,256] }
+// 128 guarded stacks with their deeper pages discarded. Every live unit pins
+// a slab of its own, so that class is a list through the first word of each
+// mapping, headed by the first slot.
+struct PageBin { mutex: u64, count: u64, scrub: u64, slots: Inline[u64,128] }
 
 @private_kernel
 fn page_bin(root: u64, index: u64) -> u64 noalloc {
@@ -40,7 +42,7 @@ fn page_bin(root: u64, index: u64) -> u64 noalloc {
 
 @private_kernel
 fn page_bin_limit(index: u64) -> u64 noalloc {
-    if index == 2 { 256 } else if index == 10 { 128 } else if index <= 5 { 16 } else { 4 }
+    if index == 2 { 1024 } else if index == 10 { 128 } else if index <= 5 { 16 } else { 4 }
 }
 
 @private_kernel
@@ -64,7 +66,13 @@ fn take_mapping(root: u64, index: u64) -> u64 noalloc {
     let mut p = 0
     if count != 0 {
         rt.store64(bin + 8, count - 1)
-        p = rt.load64(bin + rt.offset_of(PageBin, slots) + (count - 1) * 8)
+        let slots = bin + rt.offset_of(PageBin, slots)
+        if index == 2 {
+            p = rt.load64(slots)
+            rt.store64(slots, rt.load64(p))
+        } else {
+            p = rt.load64(slots + (count - 1) * 8)
+        }
     }
     unlock(bin)
     p
@@ -77,7 +85,13 @@ fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
     lock(bin)
     let count = rt.load64(bin + 8)
     if count < limit {
-        rt.store64(bin + rt.offset_of(PageBin, slots) + count * 8, p)
+        let slots = bin + rt.offset_of(PageBin, slots)
+        if index == 2 {
+            rt.store64(p, rt.load64(slots))
+            rt.store64(slots, p)
+        } else {
+            rt.store64(slots + count * 8, p)
+        }
         rt.store64(bin + 8, count + 1)
     }
     unlock(bin)
@@ -89,11 +103,10 @@ fn drain_mappings(root: u64) noalloc {
     let mut i = 0
     while i <= 10 {
         let n = if i == 10 { rt.load64(root + 368) + guard_size() } else { page_bin_size(i) }
-        let bin = page_bin(root, i)
-        let mut j = 0
-        while j < rt.load64(bin + 8) {
-            unmap(rt.load64(bin + rt.offset_of(PageBin, slots) + j * 8), n)
-            j = j + 1
+        let mut p = take_mapping(root, i)
+        while p != 0 {
+            unmap(p, n)
+            p = take_mapping(root, i)
         }
         i = i + 1
     }
