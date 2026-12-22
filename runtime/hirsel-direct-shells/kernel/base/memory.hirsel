@@ -26,14 +26,16 @@ fn unlock(p: u64) noalloc { rt.atomic_store64(p, 0, Release) }
 @private_kernel
 fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 
-// A root retains at most 16 mappings at 4/8/32/64/128 KiB, 1024 mappings
-// at 16 KiB (slab class, 16 MiB max), at most 4 mappings at each large
+// A root retains at most 16 mappings at 4/8/32/64/128 KiB, 1280 mappings
+// at 16 KiB (slab class, 20 MiB max), at most 4 mappings at each large
 // class (256 KiB to 2 MiB plus one page so exact power-of-two payloads fit
 // without doubling size or aliasing on 2 MiB cache-set boundaries), plus
 // 1024 guarded stacks with their deeper pages discarded. Contained stacks and
-// linear memories follow, at most 16 each. Every live unit pins a slab and a
-// stack of its own, so those two classes are lists through a word of each
-// mapping, headed by the first slot.
+// linear memories follow, at most 16 each. Every live unit pins a slab, and a
+// stack once it runs, so those two classes are lists through a word of each
+// mapping, headed by the first slot. The slab class allows a quarter more for
+// the blocks 1024 units share. Its next two slots bound the unused part of the
+// last slab batch.
 struct PageBin { mutex: u64, count: u64, scrub: u64, slots: Inline[u64,16] }
 
 @private_kernel
@@ -43,7 +45,7 @@ fn page_bin(root: u64, index: u64) -> u64 noalloc {
 
 @private_kernel
 fn page_bin_limit(index: u64) -> u64 noalloc {
-    if index == 2 || index == 10 { 1024 } else if index <= 5 || index > 10 { 16 } else { 4 }
+    if index == 2 { 1280 } else if index == 10 { 1024 } else if index <= 5 || index > 10 { 16 } else { 4 }
 }
 
 // A stack links through its top word. Its bottom page is the guard.
@@ -127,6 +129,10 @@ fn drain_mappings(root: u64) noalloc {
         }
         i = i + 1
     }
+    let batch = page_bin(root, 2) + rt.offset_of(PageBin, slots) + 8
+    let next = rt.load64(batch)
+    let end = rt.load64(batch + 8)
+    if next != end { unmap(next, end - next) }
 }
 
 // A final refund or remote drop may outlive its originating run. Only
@@ -156,6 +162,24 @@ fn release_pages(p: u64, n: u64) noalloc {
         let i = page_class(n)
         if root == 0 || !keep_mapping(root, i, p) { unmap(p, page_bin_size(i)) }
     }
+}
+
+// Linux keeps 1 MiB clear below every growable stack, and its search for a
+// smaller mapping tries each of those gaps in turn. Map slabs 1.25 MiB at a
+// time so the search passes over them. Slabs are still unmapped singly.
+@private_kernel
+fn map_slab(root: u64) -> u64 noalloc {
+    let bin = page_bin(root, 2)
+    let batch = bin + rt.offset_of(PageBin, slots) + 8
+    lock(bin)
+    let mut p = rt.load64(batch)
+    if p == rt.load64(batch + 8) {
+        p = pages(1310720)
+        rt.store64(batch + 8, p + 1310720)
+    }
+    rt.store64(batch, p + 16384)
+    unlock(bin)
+    p
 }
 
 // One active 16 KiB slab per payload class (224, 256, 512, 1056, 2080,
@@ -191,8 +215,9 @@ fn slab_head(ctx: u64, stride: u64) -> u64 noalloc {
 // here and touches each page so that warm tasks never fault.
 @private_kernel
 fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
-    let cached = take_mapping(rt.load64(ctx + 344), 2)
-    let s = if cached == 0 { pages(16384) } else {
+    let root = rt.load64(ctx + 344)
+    let cached = take_mapping(root, 2)
+    let s = if cached == 0 { map_slab(root) } else {
         rt.zero(cached, 192)
         rt.store64(cached + 4096, 0)
         rt.store64(cached + 8192, 0)
