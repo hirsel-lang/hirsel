@@ -28,21 +28,6 @@ fn mcp_split_once_byte(s: String, sep: u8) -> Option[(String, String)] {
     None
 }
 
-fn mcp_rsplit_once_byte(s: String, sep: u8) -> Option[(String, String)] {
-    let raw = string.as_bytes(s)
-    let n = list.len(raw)
-    let mut i = n
-    while i > 0u64 {
-        i -= 1u64
-        if raw[i] == sep {
-            let left = clone(string.slice(s, 0u64, i))
-            let right = clone(string.slice(s, i + 1u64, n))
-            return Some((take left, take right))
-        }
-    }
-    None
-}
-
 fn mcp_is_hex32(text: String) -> bool {
     let b = string.as_bytes(text)
     if list.len(b) != 32u64 {
@@ -123,52 +108,61 @@ fn mcp_validate_hosted_caller(text: String) -> Result[(), String] {
     Ok(())
 }
 
-fn mcp_read_file(d: Dir, raw_path: String) -> Result[Bytes, String] waits {
-    let (parent_path, leaf): (String, String) = match mcp_rsplit_once_byte(clone(raw_path), b'/') {
-        Some((p, l)) => if string.is_empty(p) {
-            ("/", take l)
-        } else {
-            (take p, take l)
-        },
-        None => (".", clone(raw_path)),
+// The manifest SERVER publishes. A manifest file or `-` is read as it is, and a built Place
+// describes itself in a child that gets no Exec approval.
+fn server_manifest(
+    d: Dir,
+    cmd: table.Command,
+    request: parse.Request,
+    server: String,
+    input: Stdin,
+    json: bool,
+) -> Result[Bytes, render.Output] waits {
+    if server == "-" {
+        return Ok(
+            mcp_read_stdin(input) ?=> |why| call_err(json, Class(Negative()), "missing_file", why),
+        )
     }
-    if string.is_empty(leaf) {
-        return Error("\(raw_path) is not a server executable")
+    let image = dev_cli.read_image_bytes(d, server)
+        ?=> |why| call_err(json, Class(Negative()), "missing_file", why)
+    if mcp_starts_with_json_object(image) {
+        return Ok(take image)
     }
-    let parent_dir = if parent_path == "." {
-        host.read_only(d)
-    } else {
-        match prepared_run.readonly_dir(clone(parent_path)) {
-            Ok((opened, _, _)) => opened,
-            Error(_) => return Error("\(raw_path) is not a server executable"),
+    let allowance = sdk_plan.place_allowance(image, call_setting(cmd, request, "place.n_place"))
+        ?=> |why| call_err(json, Class(Negative()), "invalid_input", "\(server): \(why)")
+    let launch = sdk_describe.Launch(
+        program: clone(server),
+        n_place: allowance,
+        timeout_ms: option.unwrap_or(
+            call_setting(cmd, request, "build.place_timeout_ms"),
+            build_describe_core.PLACE_TIMEOUT_MS,
+        ),
+        grants: [],
+        preview: false,
+    )
+    let raw = sdk_web.place_child(d, image, launch, b"")
+        ?=> |why| call_err(json, Class(Negative()), "launch_failed", "\(server): \(why)")
+    let (
+        manifest,
+        _,
+    ) = sdk_describe.render(raw, allowance)
+        ?=> |why| call_err(json, Class(Negative()), "invalid_reply", "\(server): \(why)")
+    Ok(clone(string.as_bytes(manifest)))
+}
+
+fn call_setting(cmd: table.Command, request: parse.Request, key: String) -> Option[u64] {
+    for opt in request.options {
+        if mcp_opt_has(cmd, opt, "--set") {
+            if let Some(raw) = opt.value {
+                if let Some((name, value)) = string.split_once(raw, "=") {
+                    if name == key {
+                        return build_describe_core.parse_u64_pos(clone(value))
+                    }
+                }
+            }
         }
     }
-    let Ok(take f) = generation_platform.open(parent_dir, clone(leaf)) else {
-        return Error("\(raw_path) is not a server executable")
-    }
-    let mut fh = take f
-    let mut out: Bytes = list.new()
-    let mut failed = false
-    loop {
-        // A longer file is kept just past the cap, so its decode refuses the size.
-        if list.len(out) > evaluator.mcp_schema.MANIFEST_LIMIT_BYTES {
-            break
-        }
-        let mut chunk: Bytes = list.with_capacity(65536u64)
-        match host.read(mut fh, mut chunk) {
-            Ok(0u64) => break,
-            Ok(n) => list.append(mut out, list.slice(chunk, 0u64, n)),
-            Error(_) => {
-                failed = true
-                break
-            },
-        }
-    }
-    let _ = host.close(take fh)
-    if failed {
-        return Error("cannot read \(raw_path)")
-    }
-    Ok(take out)
+    None
 }
 
 // SERVER `-`: the manifest on standard input, kept just past the cap like a file.
@@ -286,23 +280,13 @@ fn launch_client(
     digest: String,
     args: List[String],
 ) -> render.Output waits {
-    let mut timeout = "30000"
-    for opt in request.options {
-        if mcp_opt_has(cmd, opt, "--set") {
-            if let Some(raw) = opt.value {
-                if let Some(value) = string.strip_prefix(raw, "cli.call_timeout_ms=") {
-                    timeout = clone(value)
-                }
-            }
-        }
-    }
+    let timeout = option.unwrap_or(call_setting(cmd, request, "cli.call_timeout_ms"), 30000)
     let mut argv: List[
         String,
     ] = [
         clone(mode),
         clone(url),
-        option.unwrap_or(clone(credential), ""),
-        take timeout,
+        option.unwrap_or(clone(credential), ""), "\(timeout)",
         "hybrid",
         option.unwrap_or(clone(stream), ""),
         clone(digest),
@@ -508,22 +492,9 @@ pub fn serve_call(
 
     let mut digest = ""
     if let Some(server_path) = request.positional {
-        let read = if server_path == "-" {
-            mcp_read_stdin(input)
-        } else {
-            mcp_read_file(d, clone(server_path))
-        }
-        let raw_bytes = match read {
-            Ok(take b) => b,
-            Error(msg) => return call_err(json, Class(Negative()), "missing_file", msg),
-        }
-        if !mcp_starts_with_json_object(raw_bytes) {
-            return call_err(
-                json,
-                Class(Blocked()),
-                "unavailable",
-                "standalone hirsel call cannot describe or dial a compiled Place binary without ungranted host execution and Net WebSocket services; pass a Place manifest to inspect entries offline",
-            )
+        let raw_bytes = match server_manifest(d, cmd, request, server_path, input, json) {
+            Ok(take data) => take data,
+            Error(take refused) => return take refused,
         }
         let manifest = match evaluator.mcp_schema.decode_manifest(raw_bytes) {
             Ok(take m) => m,

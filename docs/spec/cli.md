@@ -104,7 +104,13 @@ another host; that refusal removes the pending state. See [Starting the host](la
 
 `hirsel call [SERVER] --url URL [--set cli.call_timeout_ms=MS] -- ENTRY [--FLAG VALUE...]`
 calls or reads an entry using the Place's codec schemas. With SERVER, the
-command reads Describe from the built artifact. For a retained Packed module,
+command runs the built executable once to describe itself, as `hirsel sdk` does. When
+that Describe carries a launch digest, the Place at the URL must publish the same one; a
+standalone executable describes itself with an empty digest, so a different release at
+the URL is not detected. That child gets no Exec approval,
+and `--set` accepts its [deadline](../launch-settings.md#build-place-timeout-ms) and
+[registration allowance](../launch-settings.md#place-n-place). A file that is not a
+built Place is refused before it runs. For a retained Packed module,
 the launcher can provide the full Describe reported by Runner at the requested
 allowance. The command checks that the Describe names the exact module digest.
 Otherwise it fetches the
