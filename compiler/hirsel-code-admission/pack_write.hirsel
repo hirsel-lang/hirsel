@@ -1,0 +1,416 @@
+// One table of rows shared by every body in a pack. `ids` finds a row by what
+// identifies it: a shape by its type name, any other row by its wire.
+type RowPool {
+    rows: List[Bytes],
+    ids: Map[Bytes, u32],
+    keys: List[Bytes],
+    used: List[u64],
+}
+
+type RowPools {
+    shapes: RowPool,
+    signatures: RowPool,
+    pointees: RowPool,
+    instances: RowPool,
+}
+
+// Where each local row of a body went. NOWHERE marks a row not placed yet.
+type Placed {
+    shapes: List[u32],
+    signatures: List[u32],
+    pointees: List[u32],
+}
+
+const NOWHERE: u32 = 0xffffffff
+
+fn row_pool() -> RowPool {
+    RowPool(rows: list.new(), ids: map.new(), keys: list.new(), used: list.new())
+}
+
+fn add_row(mut p: RowPool, take key: Bytes, take row: Bytes) -> u32 {
+    let id: u32 = int.truncate(list.len(p.rows))
+    map.insert(mut p.ids, clone(key), id)
+    list.push(mut p.keys, take key)
+    list.push(mut p.rows, take row)
+    list.push(mut p.used, 0u64)
+    id
+}
+
+fn keep_rows(mut p: RowPool, n: u64) {
+    while list.len(p.rows) > n {
+        let _ = list.pop(mut p.rows)
+        let _ = list.pop(mut p.used)
+        if let Some(take key) = list.pop(mut p.keys) {
+            let _ = map.remove(mut p.ids, key)
+        }
+    }
+}
+
+// Note that body `stamp` uses `id`, or refuse a second use. A reader maps a
+// pool row to one local row, so two equal rows in a body cannot share it.
+fn first_use(mut p: RowPool, id: u32, stamp: u64) -> bool {
+    let i: u64 = int.widen(id)
+    if p.used[i] == stamp {
+        return false
+    }
+    p.used[i] = stamp
+    true
+}
+
+// The wire of `r` with its table references moved to the pool, or None while
+// it names a row not placed yet. A shape's hooks stay with its body.
+fn pool_row(raw: Bytes, r: TableRow, to: Placed) -> Option[Bytes] {
+    let mut out: Bytes = list.with_capacity(r.end - r.start + 8)
+    let mut at = r.start
+    for link in r.refs {
+        let i: u64 = int.widen(link.id)
+        let id = match link.kind {
+            LayoutRef => to.shapes[i],
+            SignatureRef => to.signatures[i],
+            PointeeRef => to.pointees[i],
+            _ => continue,
+        }
+        if id == NOWHERE {
+            return None
+        }
+        list.append(mut out, list.slice(raw, at, link.start))
+        bytebuf.append_uleb(mut out, int.widen(id))
+        at = link.end
+    }
+    if r.hook_at != 0 {
+        list.append(mut out, list.slice(raw, at, r.hook_at))
+        list.append(mut out, b"\x00\x00\x00")
+        at = r.grant_at
+    }
+    list.append(mut out, list.slice(raw, at, r.end))
+    Some(take out)
+}
+
+fn place_rows(
+    raw: Bytes,
+    rows: List[TableRow],
+    signatures: bool,
+    mut to: Placed,
+    mut p: RowPool,
+    stamp: u64,
+) -> Option[u64] {
+    let mut moved = 0u64
+    for i in 0u64 .. list.len(rows) {
+        let done = if signatures {
+            to.signatures[i]
+        } else {
+            to.pointees[i]
+        }
+        if done != NOWHERE {
+            continue
+        }
+        let Some(take row) = pool_row(raw, rows[i], to) else {
+            continue
+        }
+        let id = match map.get(p.ids, row) {
+            Some(old) => old,
+            None => add_row(mut p, clone(row), take row),
+        }
+        if !first_use(mut p, id, stamp) {
+            return None
+        }
+        if signatures {
+            to.signatures[i] = id
+        } else {
+            to.pointees[i] = id
+        }
+        moved += 1
+    }
+    Some(moved)
+}
+
+// Place every type row of a body, or refuse a body whose rows cannot share.
+fn place_types(
+    raw: Bytes,
+    shapes: List[TableRow],
+    signatures: List[TableRow],
+    pointees: List[TableRow],
+    mut pools: RowPools,
+    stamp: u64,
+) -> Option[Placed] {
+    let mut to = Placed(
+        shapes: list.with_capacity(list.len(shapes)),
+        signatures: list.filled(list.len(signatures), NOWHERE),
+        pointees: list.filled(list.len(pointees), NOWHERE),
+    )
+    // Types refer to each other in cycles, so every shape gets its row first.
+    let known = list.len(pools.shapes.rows)
+    for r in shapes {
+        if let Some(_) = view r.presentation {
+            return None
+        }
+        let key = clone(string.as_bytes(r.name))
+        let id = match map.get(pools.shapes.ids, key) {
+            Some(old) => old,
+            None => add_row(mut pools.shapes, take key, list.new()),
+        }
+        if !first_use(mut pools.shapes, id, stamp) {
+            return None
+        }
+        list.push(mut to.shapes, id)
+    }
+    // Signatures and pointees nest between shapes, never in a cycle.
+    let mut left = list.len(signatures) + list.len(pointees)
+    while left != 0 {
+        let a = place_rows(raw, signatures, true, mut to, mut pools.signatures, stamp)?
+        let b = place_rows(raw, pointees, false, mut to, mut pools.pointees, stamp)?
+        if a + b == 0 {
+            return None
+        }
+        left -= a + b
+    }
+    for i in 0u64 .. list.len(shapes) {
+        let row = pool_row(raw, shapes[i], to)?
+        let id: u64 = int.widen(to.shapes[i])
+        if id >= known {
+            pools.shapes.rows[id] = take row
+        } else if pools.shapes.rows[id] != row {
+            return None
+        }
+    }
+    Some(take to)
+}
+
+fn put_ids(mut out: Bytes, ids: List[u32]) {
+    bytebuf.append_uleb(mut out, list.len(ids))
+    for id in ids {
+        bytebuf.append_uleb(mut out, int.widen(id))
+    }
+}
+
+fn put_span(mut out: Bytes, data: Bytes) {
+    bytebuf.append_uleb(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn put_hooks(mut out: Bytes, shapes: List[TableRow]) {
+    let mut rows: Bytes = list.new()
+    let mut n = 0u64
+    for i in 0u64 .. list.len(shapes) {
+        let mut mask = 0u8
+        let mut bit = 1u8
+        let mut ids: List[u32] = list.new()
+        for hook in shapes[i].hooks {
+            if let Some(f) = hook {
+                mask = mask | bit
+                list.push(mut ids, f)
+            }
+            bit = bit << 1
+        }
+        if mask == 0 {
+            continue
+        }
+        n += 1
+        bytebuf.append_uleb(mut rows, i)
+        list.push(mut rows, mask)
+        for f in ids {
+            bytebuf.append_uleb(mut rows, int.widen(f))
+        }
+    }
+    bytebuf.append_uleb(mut out, n)
+    list.append(mut out, rows)
+}
+
+// Append one body to the pack. False leaves the pack as it was.
+fn pack_body(
+    raw: Bytes,
+    annex: Bytes,
+    hash: Inline[u8, 32],
+    mut pools: RowPools,
+    mut out: Bytes,
+    stamp: u64,
+    mut d: Debit,
+) -> Result[bool, AdmissionError] {
+    let mut at = header(raw, b"HIRBODY\x00\x0e\x00", d)?
+    let shapes = table_rows(raw, mut at, mut d, LayoutRef, false)?
+    let signatures = table_rows(raw, mut at, mut d, SignatureRef, false)?
+    let pointees = table_rows(raw, mut at, mut d, PointeeRef, false)?
+    let statics = at
+    let _ = static_rows(raw, mut at, mut d)?
+    let statics_end = at
+    let instances = table_rows(raw, mut at, mut d, InstanceRef, false)?
+    let marks = [
+        list.len(pools.shapes.rows),
+        list.len(pools.signatures.rows),
+        list.len(pools.pointees.rows),
+    ]
+    let Some(take to) = place_types(raw, shapes, signatures, pointees, mut pools, stamp) else {
+        keep_rows(mut pools.shapes, marks[0])
+        keep_rows(mut pools.signatures, marks[1])
+        keep_rows(mut pools.pointees, marks[2])
+        return Ok(false)
+    }
+    let mut keys: List[u32] = list.with_capacity(list.len(instances))
+    for r in instances {
+        let Some(take row) = pool_row(raw, r, to) else {
+            return Error(Malformed("instance names no packed type"))
+        }
+        list.push(
+            mut keys,
+            match map.get(pools.instances.ids, row) {
+                Some(old) => old,
+                None => add_row(mut pools.instances, clone(row), take row),
+            },
+        )
+    }
+    list.append(mut out, pin_bytes(hash))
+    put_ids(mut out, to.shapes)
+    put_hooks(mut out, shapes)
+    put_ids(mut out, to.signatures)
+    put_ids(mut out, to.pointees)
+    put_ids(mut out, keys)
+    put_span(mut out, list.slice(raw, statics, statics_end))
+    put_span(mut out, list.slice(raw, at, list.len(raw)))
+    put_span(mut out, annex)
+    Ok(true)
+}
+
+fn put_pool(mut out: Bytes, p: RowPool) {
+    bytebuf.append_uleb(mut out, list.len(p.rows))
+    for row in p.rows {
+        list.append(mut out, row)
+    }
+}
+
+// The code of a recipe, as its bundle names it.
+pub type PackedRecipe {
+    recipe: Bytes,
+    root: Inline[u8, 32],
+    packs: List[(Inline[u8, 32], Bytes)],
+    // Bodies that share no rows, which the recipe still names as objects.
+    loose: List[BodyRef],
+}
+
+type OpenPack {
+    pools: RowPools,
+    entries: Bytes,
+    members: List[u64],
+    held: u64,
+}
+
+fn open() -> OpenPack {
+    OpenPack(
+        pools: RowPools(
+            shapes: row_pool(),
+            signatures: row_pool(),
+            pointees: row_pool(),
+            instances: row_pool(),
+        ),
+        entries: list.new(),
+        members: list.new(),
+        held: 0,
+    )
+}
+
+fn seal(take p: OpenPack) -> Result[(Inline[u8, 32], Bytes), AdmissionError] {
+    let mut raw = b"HIRPACK\x00\x03\x00"
+    put_pool(mut raw, p.pools.shapes)
+    put_pool(mut raw, p.pools.signatures)
+    put_pool(mut raw, p.pools.pointees)
+    put_pool(mut raw, p.pools.instances)
+    bytebuf.append_uleb(mut raw, list.len(p.members))
+    list.append(mut raw, p.entries)
+    let mut frame: Bytes = list.new()
+    std.zstd.encode(mut frame, raw, option.unwrap(std.zstd.checked_level(3)))
+    Ok((object_hash(0, frame)?, take frame))
+}
+
+fn put_object(mut out: Bytes, obj: ObjectRef) {
+    list.append(mut out, pin_bytes(obj.hash))
+    bytebuf.append_uleb(mut out, obj.len)
+}
+
+/// Move the bodies of a recipe that names only loose bodies into packs, whose
+/// bodies share one copy of each type row. A pack takes bodies in hash order until
+/// they reach `pack_bytes`, so a reader needs one open pack at a time. Every body
+/// keeps its hash; the recipe gets a new root.
+pub fn pack_recipe(
+    raw: Bytes,
+    body_of: Map[Inline[u8, 32], Bytes],
+    annex_of: Map[Inline[u8, 32], Bytes],
+    pack_bytes: u64,
+    limits: Limits,
+) -> Result[PackedRecipe, AdmissionError] {
+    let mut d = debit(limits, [0; 32])
+    let recipe = decode_recipe(raw, mut d)?
+    if !list.is_empty(recipe.packs) {
+        return Error(Malformed("recipe already has packs"))
+    }
+    // Only the pack and body lists change. Walk to them, past the form number.
+    let mut walk = debit(limits, [0; 32])
+    let mut start = header(raw, b"HIRRECIP\x00\x11\x00", walk)? + 2
+    let _ = exports(raw, mut start, mut walk)?
+    let groups = refs(raw, mut start, mut walk, "unordered group references")?
+    let _ = inline_groups(raw, mut start, mut walk, groups)?
+    let mut end = start
+    let _ = refs(raw, mut end, mut walk, "unordered pack references")?
+    let _ = bodies(raw, mut end, mut walk, 0)?
+    let mut sealed: List[(Inline[u8, 32], Bytes)] = list.new()
+    let mut owner = list.filled(list.len(recipe.bodies), 0u64)
+    let mut current = open()
+    let mut loose: List[BodyRef] = list.new()
+    for i in 0u64 .. list.len(recipe.bodies) {
+        let pair = view recipe.bodies[i]
+        let Some(body) = map.get(body_of, pair.body.hash) else {
+            return Error(Missing(digest_key(pair.body.hash)))
+        }
+        let Some(annex) = map.get(annex_of, pair.annex.hash) else {
+            return Error(Missing(digest_key(pair.annex.hash)))
+        }
+        let mut scratch = debit(limits, [0; 32])
+        if !pack_body(
+            body,
+            annex,
+            pair.body.hash,
+            mut current.pools,
+            mut current.entries,
+            i + 1,
+            mut scratch,
+        )? {
+            list.push(mut loose, clone(pair))
+            continue
+        }
+        list.push(mut current.members, i)
+        current.held += list.len(body)
+        owner[i] = list.len(sealed) + 1
+        if current.held >= pack_bytes {
+            list.push(mut sealed, seal(replace(mut current, open()))?)
+        }
+    }
+    if !list.is_empty(current.members) {
+        list.push(mut sealed, seal(take current)?)
+    }
+    // The recipe lists packs by hash, and a body names its pack by position.
+    let mut order: List[u64] = list.new()
+    for i in 0u64 .. list.len(sealed) {
+        list.push(mut order, i)
+    }
+    list.sort_stable(
+        mut order,
+        fn(a: u64, b: u64) -> Order {
+            hash_order(sealed[a].0, sealed[b].0)
+        },
+    )
+    let mut place = list.filled(list.len(sealed) + 1, 0u64)
+    let mut out = clone(list.slice(raw, 0, start))
+    bytebuf.append_uleb(mut out, list.len(order))
+    for i in 0u64 .. list.len(order) {
+        let (hash, frame) = view sealed[order[i]]
+        put_object(mut out, ObjectRef(hash: hash, len: list.len(frame)))
+        place[order[i] + 1] = i + 1
+    }
+    bytebuf.append_uleb(mut out, list.len(recipe.bodies))
+    for i in 0u64 .. list.len(recipe.bodies) {
+        put_object(mut out, recipe.bodies[i].body)
+        put_object(mut out, recipe.bodies[i].annex)
+        bytebuf.append_uleb(mut out, place[owner[i]])
+    }
+    list.append(mut out, list.slice(raw, end, list.len(raw)))
+    let root = hash_parts("hirsel.release-recipe.v17", b"", out)
+    Ok(PackedRecipe(recipe: take out, root: root, packs: take sealed, loose: take loose))
+}
