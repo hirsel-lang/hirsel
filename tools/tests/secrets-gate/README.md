@@ -20,7 +20,7 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   "$(profile hirsel "$h")" "$(profile bash "$(realpath /usr/bin/bash)")" > "$work/exec.hdata"
 "$h" run tools/tests/secrets-gate --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
-  mac_sha256 mac_sha384 mac_sha512 protocols library render streams delivery grant grant_run
+  mac_sha256 mac_sha384 mac_sha512 protocols library render streams delivery grant grant_run terminal
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
@@ -49,17 +49,17 @@ Nightly runs these:
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
 | `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. |
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. |
+| `terminal` | `stdin.read_secret` reads one hidden line from a terminal into a usable key, and answers `NotTerminal` for other input. |
 
 The installed command does not serve these yet. Move a check into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
-| `mac_sha1` | `secret.hmac_sha1` in the native backend |
-| `digest`, `argon2id`, `agreement` | `secret.derive_digest`, `derive_argon2id`, and `agreement_key` with `agree_with` |
-| `redactor` | `secret.redactor` |
-| `base64` | `secret.derive_base64` and `secret.redactor`, which shows the result |
+| `mac_sha1` | a Direct shell with sealed derivation |
+| `digest`, `argon2id`, `agreement` | a Direct shell with sealed derivation and reusable agreement keys |
+| `redactor` | a Direct shell with `secret.Redactor` |
+| `base64` | a Direct shell with sealed derivation and `secret.Redactor`, which shows the result |
 | `grant_verify` | the `verify` policy in a `Secret` build grant |
-| `terminal` | `stdin.read_secret` on a terminal, and `NotTerminal` elsewhere |
 | `terminal_set` | a hidden prompt in `hirsel secret set` |
 | `runner_rights` | `runner.secret_rights()` receiving a launcher's rights |
 | `app_lifecycle` | `hirsel secret --app`, then `--manifest` and `hirsel dev` |
