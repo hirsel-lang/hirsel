@@ -1379,7 +1379,7 @@ hirsel prof snapshot <FILE.hprof>
 hirsel prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N] [--json]
 hirsel prof view <FILE.hprof> -o FILE.html [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N]
 hirsel prof symbolize PANIC-LOG IMAGE
-hirsel prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...
+hirsel prof residue MODULE --inputs MANIFEST -o FILE -- FUNCTION...
 hirsel prof summary <FILE.hprof> [--json]
 hirsel prof tail <FILE.hprof> [--limit N] [--json]
 hirsel prof schema <FILE.hprof> [--json]
@@ -1415,27 +1415,25 @@ version-1 object directly in a self-contained offline HTML report (the viewer at
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/) accepts both the plain object
 and the `--json` envelope).
 
-The residue command checks and links the named functions and writes a tab-separated
-report for their call closure. Each row identifies the function, enclosing natural
-loop headers, block, instruction or terminator, source location and condition.
-An empty header field denotes a site outside a natural loop. The status is the
-analysis result: `implied` means the analysis establishes the condition at that
-site, and `open` gives the fact still needed. The outcome is what the planner did
-with the check, independently of the status. `removed` means the planned CoreIR no
-longer performs it and `kept` means no removal was planned. A planned removal the
-check survived names its cause:
+The residue command checks the packages of a corpus manifest and writes a tab-separated
+row for each runtime check of the named functions and of every function they call. A row
+names the function, the first blocks of the loops around the check, its block and
+instruction, its place in the source, its kind and what rules the failure out, such as
+`v7 != 0`. Blocks and instructions are numbered in the lowered body, before any rewrite.
+An empty header field means no loop, a `term` instruction is the branch that ends the
+block, and `-` stands for a check nothing in the source wrote.
 
-| Outcome | Cause |
+| Kind | Check |
 |---|---|
-| `exhausted:BOUND` | The removal verifier stopped at its `bytes`, `members`, `slots`, `depth` or `deadline` bound, so the whole function keeps its checks. |
-| `invalid` | The removal verifier refused the function's input. |
-| `unverified` | The removal verifier did not confirm this site. |
-| `shared-address` | Another evaluation of the same address keeps its bounds check. |
-| `rolled-back` | The rewritten function failed its facts check and was restored whole. |
+| `arithmetic` | The result fits its type, the divisor is valid or the shift count is in range. |
+| `bounds`, `unwrap`, `assert`, `capacity`, `fail`, `raise` | A branch that stops the function, by the cause it raises. |
+| `call` | The callee does not fail. |
 
-A fast loop row has the outcome `versioned`. The report includes source decisions
-and checks on failure or growth paths. The counts describe checked CoreIR before
-backend optimization.
+The outcome is what the compiler did: `removed` means the planned body no longer makes the
+check, and `kept` means it does. The status is what the analysis establishes: `implied`
+means the failure can't happen, and `open` means the fact in the row is still needed. A
+check that is implied but kept is one that a further round of the same rewrites removes.
+The rows describe the program before machine code is selected.
 
 See [live capture](profiling.md#linux-sampling), [tape replay](profiling.md#tape-replay),
 [memory and budgets](profiling.md#memory-and-budgets),

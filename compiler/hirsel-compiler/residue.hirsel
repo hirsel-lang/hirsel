@@ -1,0 +1,308 @@
+/// The runtime checks of `roots` and all they reach: one tab-separated row for each arithmetic
+/// operation, call and branch that can stop the function, with what the rewrites before code
+/// selection did to it. Blocks and instructions are numbered as lowered.
+pub fn residue(
+    m: source.syntax.Module,
+    c: check.Checked,
+    roots: List[u32],
+) -> Result[String, String] {
+    let mut d = debug_sources(m)
+    let (take p, bodies) = reached_bodies(m, c, roots)?
+    let mut out = "function\tloop_headers\tblock\tinstruction\tsite\tkind\tstatus\toutcome\tfact\n"
+    for (id, body) in bodies {
+        let name = bundle_name(m, c, p, int.widen(id))
+        for row in residue_rows(m, c, p, body)? {
+            let place = match row.at {
+                Some(k) => body_place(m, c, mut d, body, ir.written_at(body.origins[k])),
+                None => NO_PLACE,
+            }
+            let site = if place.file == 0 {
+                "-"
+            } else {
+                "\(d.files[place.file - 1]):\(place.line):\(place.column)"
+            }
+            let inst = match row.inst {
+                Some(k) => ir.int_text(k),
+                None => "term",
+            }
+            let status = if row.implied {
+                "implied"
+            } else {
+                "open"
+            }
+            let outcome = if row.removed {
+                "removed"
+            } else {
+                "kept"
+            }
+            ir.put_text(
+                mut out, "\(name)\t\(row.headers)\tb\(row.block)\t\(inst)\t\(site)\t\(row.kind)\t\(status)\t\(outcome)\t\(row.fact)\n",
+            )
+        }
+    }
+    Ok(take out)
+}
+
+type ResidueRow {
+    headers: String,
+    block: u64,
+    // None for the branch that ends the block.
+    inst: Option[u64],
+    // The instruction whose place in the source the check has.
+    at: Option[u64],
+    kind: String,
+    implied: bool,
+    removed: bool,
+    // What rules the failure out.
+    fact: String
+}
+
+// The checks a rewritten body still makes, by the names of the body it came from.
+type ResidueLeft {
+    values: List[bool],
+    calls: List[bool],
+    // Whether each block is reached.
+    reach: List[bool],
+    // The blocks each reached block leaves for.
+    next: List[List[u64]]
+}
+
+fn residue_left(b: ir.Body) -> ResidueLeft {
+    let reach = direct.reached_blocks(b)
+    let mut values: List[bool] = ir.empty_list()
+    ir.fill(mut values, int.widen(b.values), false)
+    let mut calls: List[bool] = ir.empty_list()
+    ir.fill(mut calls, list.len(b.calls), false)
+    let mut next: List[List[u64]] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let mut to: List[u64] = ir.empty_list()
+        if reach[t] {
+            ir.successors(b, t, mut to)
+            for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                match b.insts[k] {
+                    ir.Binary(result: r, fail: Some(_), ..) => {
+                        values[ir.value_name(r)] = true
+                    }
+                    ir.Call(call: r) => {
+                        calls[int.widen(r.id)] = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ir.push(mut next, take to)
+    }
+    ResidueLeft(values: take values, calls: take calls, reach: take reach, next: take next)
+}
+
+// Whether the check that sends block `t` to `stop` is still made. A rewrite may move the
+// branch of an empty block into those that jump to it.
+fn residue_branches(before: ResidueLeft, after: ResidueLeft, t: u64, stop: u64) -> bool {
+    if after.reach[t] {
+        return list.contains(after.next[t], stop)
+    }
+    for p in 0u64 .. list.len(after.next) {
+        if list.contains(after.next[p], stop) && !list.contains(before.next[p], stop) {
+            return true
+        }
+    }
+    false
+}
+
+fn residue_rows(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    b: ir.Body,
+) -> Result[List[ResidueRow], String] {
+    let planned = match (lower.simplify(b) ?=> lower.rewrite_diagnostic).body {
+        Some(take done) => take done,
+        None => ir.dup(b),
+    }
+    let before = residue_left(b)
+    let after = residue_left(planned)
+    // The rewrites run once. What they prove when run again on their own result is implied,
+    // though the compiled body still checks it.
+    let last = match lower.reuse_words(planned) {
+        Some(again) => residue_left(again),
+        None => residue_left(planned),
+    }
+    let headers = direct.loop_headers(b)
+    let mut defs: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut defs, int.widen(b.values), None)
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Const(result: r, ..) | ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => {
+                defs[ir.value_name(r)] = Some(k)
+            }
+            _ => {}
+        }
+    }
+    let mut out: List[ResidueRow] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        if !before.reach[t] {
+            continue
+        }
+        let mut within = ir.empty_text()
+        for h in headers[t] {
+            if !string.is_empty(within) {
+                ir.put_text(mut within, ",")
+            }
+            ir.put_text(mut within, "b\(h)")
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if ir.fail_of(b, b.insts[k]) == None {
+                continue
+            }
+            let (kind, fact, kept, held) = match b.insts[k] {
+                ir.Binary(
+                    op: op,
+                    ty: ty,
+                    result: r,
+                    left: x,
+                    right: y,
+                    ..,
+                ) => (
+                    "arithmetic",
+                    arithmetic_fact(b, defs, op, ty, x, y),
+                    after.values[ir.value_name(r)],
+                    last.values[ir.value_name(r)],
+                ),
+                ir.Call(
+                    call: r,
+                ) => (
+                    "call", "\(residue_callee(m, c, p, b, b.calls[int.widen(r.id)].callee)) does not fail",
+                    after.calls[int.widen(r.id)],
+                    last.calls[int.widen(r.id)],
+                ),
+                _ => ("memory", "the operation does not fail", after.reach[t], last.reach[t]),
+            }
+            ir.push(
+                mut out,
+                ResidueRow(
+                    headers: ir.dup(within),
+                    block: t,
+                    inst: Some(k),
+                    at: Some(k),
+                    kind: ir.dup(kind),
+                    implied: !held,
+                    removed: !kept,
+                    fact: ir.dup(fact),
+                ),
+            )
+        }
+        let ir.Branch(condition: on, yes: yes, no: no) = b.blocks[t].term else {
+            continue
+        }
+        for (edge, holds) in [(yes, false), (no, true)] {
+            let stop: u64 = int.widen(b.edges[int.widen(edge.id)].target.id)
+            let ir.Raise(cause: cause, ..) = b.blocks[stop].term else {
+                continue
+            }
+            let kind = match cause {
+                ir.Bounds => "bounds",
+                ir.Unwrap(_) => "unwrap",
+                ir.Fail(_) => "fail",
+                ir.Assert(..) => "assert",
+                ir.Capacity(..) => "capacity",
+                ir.Recorded => "raise",
+            }
+            let def = defs[ir.value_name(on)]
+            ir.push(
+                mut out,
+                ResidueRow(
+                    headers: ir.dup(within),
+                    block: t,
+                    inst: None,
+                    at: def,
+                    kind: ir.dup(kind),
+                    implied: !residue_branches(before, last, t, stop),
+                    removed: !residue_branches(before, after, t, stop),
+                    fact: condition_fact(b, defs, on, holds),
+                ),
+            )
+        }
+    }
+    Ok(take out)
+}
+
+fn value_text(b: ir.Body, defs: List[Option[u64]], v: ir.ValueId) -> String {
+    if let Some(k) = defs[ir.value_name(v)] {
+        if let ir.Const(bits: bits, ..) = b.insts[k] {
+            return ir.int_text(bits)
+        }
+    }
+    "v\(v.id)"
+}
+
+fn arithmetic_fact(
+    b: ir.Body,
+    defs: List[Option[u64]],
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    x: ir.ValueId,
+    y: ir.ValueId,
+) -> String {
+    let left = value_text(b, defs, x)
+    let right = value_text(b, defs, y)
+    let (name, signed, bits) = match ty {
+        ir.U64 => ("u64", false, 64u64),
+        ir.U32 => ("u32", false, 32u64),
+        ir.U16 => ("u16", false, 16u64),
+        ir.U8 => ("u8", false, 8u64),
+        ir.I64 => ("i64", true, 64u64),
+        ir.I32 => ("i32", true, 32u64),
+        ir.I16 => ("i16", true, 16u64),
+        ir.I8 => ("i8", true, 8u64),
+    }
+    match op {
+        ir.Div | ir.Rem => if signed {
+            "\(right) != 0 and not (\(left) == \(name) minimum and \(right) == -1)"
+        } else {
+            "\(right) != 0"
+        },
+        ir.Shl | ir.Shr => "\(right) < \(bits)",
+        ir.Add => "\(left) + \(right) fits \(name)",
+        ir.Sub => "\(left) - \(right) fits \(name)",
+        ir.Mul => "\(left) * \(right) fits \(name)",
+        ir.BitAnd | ir.BitOr | ir.BitXor | ir.Min | ir.Max => "the result fits \(name)",
+    }
+}
+
+// What makes the condition `on` come out as `holds`.
+fn condition_fact(b: ir.Body, defs: List[Option[u64]], on: ir.ValueId, holds: bool) -> String {
+    if let Some(k) = defs[ir.value_name(on)] {
+        if let ir.Compare(op: op, left: x, right: y, ..) = b.insts[k] {
+            let word = match (op, holds) {
+                (ir.Eq, true) | (ir.Ne, false) => "==",
+                (ir.Ne, true) | (ir.Eq, false) => "!=",
+                (ir.Lt, true) | (ir.Ge, false) => "<",
+                (ir.Le, true) | (ir.Gt, false) => "<=",
+                (ir.Gt, true) | (ir.Le, false) => ">",
+                (ir.Ge, true) | (ir.Lt, false) => ">=",
+            }
+            return "\(value_text(b, defs, x)) \(word) \(value_text(b, defs, y))"
+        }
+    }
+    let value = value_text(b, defs, on)
+    if holds {
+        "\(value) != 0"
+    } else {
+        "\(value) == 0"
+    }
+}
+
+fn residue_callee(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    b: ir.Body,
+    callee: ir.Callee,
+) -> String {
+    match callee {
+        ir.Direct(id) | ir.TaskEntry(id) => bundle_name(m, c, p, int.widen(id)),
+        ir.Runtime(r) => ir.dup(ir.slice_text(b.spelling, int.widen(r.start), ir.end(r))),
+        ir.Import(row: row, ..) => "import \(row)",
+        ir.Indirect(_) | ir.Closure(_) => "the function value",
+    }
+}

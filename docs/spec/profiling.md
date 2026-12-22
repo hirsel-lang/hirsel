@@ -1277,8 +1277,8 @@ phase's growth from the smallest to the largest, relative to the growth in reach
 bodies: 1.00 is linear, more is worse. Builds are numbered in
 argument order. `hirsel prof symbolize PANIC-LOG IMAGE` symbolizes a runtime panic log
 against its exact executable (and detached debug data), and
-`hirsel prof residue MODULE --inputs MANIFEST --store DIRECTORY -o FILE -- FUNCTION...`
-writes a tab-separated report of CoreIR check-removal outcomes (`implied`/`open`,
-`removed`/`kept`/`versioned`, and refusal causes) for the named call closure.
+`hirsel prof residue MODULE --inputs MANIFEST -o FILE -- FUNCTION...`
+writes a tab-separated report of the runtime checks in the named functions and all they
+call: whether planning `removed` or `kept` each one, and whether it is `implied` or `open`.
 See the [CLI profiling reference](cli.md#cpu-profiles) for full option syntax and
 outcome tables.
