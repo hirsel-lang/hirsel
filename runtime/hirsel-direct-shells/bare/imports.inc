@@ -59,6 +59,18 @@ struct ExecLoader {
 }
 struct ExecPlan { channel: u64, cwd: u64, body: u64, length: u64, token: u64, nofile: u64 }
 
+// A secret record is one designation: the common header, its policy, then this
+// view. The record that admitted the bytes continues with their backing, the
+// caches and the bytes, and stays allocated until the last view of them drops.
+struct SecretView { flags: u64, backing: u64, charge: u64 }
+
+// `record` names the admitting record, whose designation is the backing's id.
+// `layout` is zero for Bytes.
+struct SecretBacking {
+    record: u64, data: u64, capacity: u64, views: u64, pins: u64, spent: u64,
+    layout: Inline[u64, 4], cached: u64
+}
+
 // The registry owns the descriptor (encoded as fd + 1) or served slot.
 // The high bits distinguish these handles from sockets, even across runs.
 // `host` is the address of a host command's HostChild, and zero for every other record.

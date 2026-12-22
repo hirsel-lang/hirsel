@@ -251,6 +251,25 @@ static void charges(Word ctx) {
         hirsel_core_secret_drop(ctx, held);
     }
     hirsel_core_limit_exit(ctx);
+
+    // A narrow of any length charges 32, a refused one nothing.
+    static unsigned char raw[8192] = {1};
+    Buffer big = {raw, sizeof raw, 0};
+    assert(hirsel_core_limit_enter(ctx, sizeof raw + 64).ptr);
+    for (int twice = 0; twice < 2; ++twice) {
+        unsigned char before[32], after[32];
+        Word id = ok(hirsel_core_secret_seal(ctx, &big, &mac, 0));
+        ok(hirsel_core_secret_hmac_sha256(ctx, id, &msg, before, 0));
+        refused(hirsel_core_secret_narrow(ctx, id, &kdf, 0), 1);
+        Word held = ok(hirsel_core_secret_narrow(ctx, id, &mac, 0));
+        hirsel_core_secret_drop(ctx, id);
+        refused(hirsel_core_secret_narrow(ctx, held, &kdf, 0), 1);
+        full(hirsel_core_secret_narrow(ctx, held, &mac, 0), 32, 0);
+        ok(hirsel_core_secret_hmac_sha256(ctx, held, &msg, after, 0));
+        assert(!memcmp(before, after, 32));
+        hirsel_core_secret_drop(ctx, held);
+    }
+    hirsel_core_limit_exit(ctx);
 }
 
 static void imports(Word ctx) {

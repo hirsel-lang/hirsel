@@ -1394,9 +1394,9 @@ Seal and unwrap charge `round_up_8(patterns + len + 32)`. `patterns` counts 32
 for each `tls_send` and `mtls_client_id` pattern, plus the bytes of its name.
 Every narrow makes a new designation with a new handle and charges
 `round_up_8(patterns + 32)`. It keeps the charge of the sealed bytes held until
-the last designation of them drops. The runtime copies the bytes for a narrow, so
-one over 4096 bytes that the program sealed also charges its copy. A granted
-secret never does, because the charge would show its length.
+the last designation of them drops. That drop zeroes the bytes and any key cached
+from them. A narrow never copies the bytes, so its charge and a refusal show
+nothing of their length.
 
 A `file:` grant holds `tls_serve` alone, or any of `wrap`, `mac` or `verify`,
 `kdf`, one `sign(<alg>)`, `redact(<max>)`, `tls_send` and `mtls_client_id`. An

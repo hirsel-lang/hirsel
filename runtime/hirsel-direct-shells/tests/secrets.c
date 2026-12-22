@@ -21,6 +21,7 @@ extern Outcome hirsel_core_schedule_tls13_pq(Word, Word, Word, Word, Word, Buffe
 extern Outcome hirsel_core_schedule_finished(Word, Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_wrap(Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_unwrap(Word, Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_hmac_sha256(Word, Word, Buffer *, void *, Word);
 extern Outcome hirsel_core_secret_hmac_sha512(Word, Word, Buffer *, void *, Word);
 extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffer *, Word, Buffer *, Word);
@@ -212,6 +213,14 @@ static void refused(Outcome r, Word error) {
 static Word seal(Word ctx, void *p, Word n, const char *uses) {
     Buffer key = {p, n, 0}, policy = {(char *)uses, strlen(uses), 0};
     return ok(CALL(hirsel_core_secret_seal(ctx, &key, &policy, 0)));
+}
+
+// Keep only a narrowed designation, so that the last drop is not the sealed one.
+static Word narrowed(Word ctx, Word key, const char *uses) {
+    Buffer policy = {(void *)uses, strlen(uses), 0};
+    Word next = ok(CALL(hirsel_core_secret_narrow(ctx, key, &policy, 0)));
+    hirsel_core_secret_drop(ctx, key);
+    return next;
 }
 
 static Outcome public_key(Word ctx, Word key, Word alg, Buffer *out) {
@@ -461,6 +470,7 @@ static void aead(Word ctx) {
         Buffer out = {sealed, 0, sizeof sealed}, back = {opened, 0, sizeof opened};
         assert(ok(CALL(hirsel_core_secret_aead_seal(ctx, key, alg, 0, &nonce, 0, 0, &aad, &src, &out, 0))) == n + 16);
         publish(sealed, n + 16);
+        key = narrowed(ctx, key, uses[alg]);
         assert(ok(CALL(hirsel_core_secret_aead_open(ctx, key, alg, 0, &nonce, 0, 0, &aad, &out, &back, 0))) == n);
         sealed[n] ^= 1;
         refused(CALL(hirsel_core_secret_aead_open(ctx, key, alg, 0, &nonce, 0, 0, &aad, &out, &back, 0)), 3);
@@ -476,6 +486,7 @@ static void mac(Word ctx) {
         Word key = seal(ctx, raw, n, "mac kdf");
         ok(CALL(hirsel_core_secret_hmac_sha256(ctx, key, &data, tag, 0)));
         publish(tag, 32);
+        key = narrowed(ctx, key, "mac kdf");
         ok(CALL(hirsel_core_secret_hmac_sha512(ctx, key, &data, tag, 0)));
         publish(tag, 64);
         Word next = ok(CALL(hirsel_core_secret_derive_hkdf_sha256(ctx, key, &salt, &data, 100, &child, 0)));
