@@ -1,0 +1,168 @@
+const BINDING: String = "Secret(parameter: \"proof\", source: Sealed(\"probe\"), policy: \"mac\"),"
+
+// A starter Place that serves only when the sealed value makes this tag of `boot`.
+fn starter(s: Suite, name: String, tag: String) -> Result[(), String] waits {
+    let _ = hirsel(s, ["new", clone(name), "--place"], b"", 0)?
+    let data = text(s.work, "\(name)/hirsel.hdata")?
+    let granted = swap(data, "grants: Some([", "grants: Some([\(BINDING)")?
+    put(s.work, "\(name)/hirsel.hdata", string.as_bytes(granted))?
+    let source = text(s.work, "\(name)/main.hirsel")?
+    let entry = swap(source, "fn main(", "fn main(proof: Secret[Bytes],")?
+    let serving = swap(entry, "fn serve(", "fn serve(proof: Secret[Bytes],")?
+    let gate = "if secret.verify_hmac_sha256(proof, b\"boot\", result.unwrap(std.hex.decode_string(\"\(tag)\"))) != Ok(true) { return Error(Exit(status: 1u8)) }\n    runner.serve_main("
+    let gated = swap(serving, "runner.serve_main(", gate)?
+    put(s.work, "\(name)/main.hirsel", string.as_bytes(gated))?
+    let _ = expect(s, "hirsel", name, ["lock", "."], b"", 0)?
+    Ok(())
+}
+
+fn app(
+    s: Suite,
+    verb: List[String],
+    target: String,
+    input: Bytes,
+    code: u8,
+) -> Result[Reply, String] waits {
+    hirsel(s, joined(["secret"], joined(verb, ["--app", clone(target)])), input, code)
+}
+
+fn blocked(s: Suite, verb: List[String], target: String, why: String) -> Result[(), String] waits {
+    let words = joined(["secret"], joined(verb, ["--app", clone(target)]))
+    let reply = launch(s, "hirsel", "", words, "", string.as_bytes(FIRST))?
+    want(
+        reply.code != 0
+            && std.string.contains(
+                reply.stderr,
+                why,
+            ), "\(verb[0]) --app \(target): expected \(why), got \(reply.code): \(reply.stderr)",
+    )
+}
+
+fn shell(s: Suite, script: String) -> Result[(), String] waits {
+    let _ = expect(s, "bash", "", ["-c", clone(script)], b"", 0)?
+    Ok(())
+}
+
+// Provision a stopped App, rotate its value, then serve with the rotated one.
+fn app_lifecycle(s: Suite) -> Result[(), String] waits {
+    let tag = expect(
+        s,
+        "bash",
+        "",
+        ["-c", "printf boot | openssl dgst -sha256 -hmac \(SECOND) -r"],
+        b"",
+        0,
+    )?
+    starter(s, "app", string.from(string.slice(tag.stdout, 0, 64)))?
+    shell(
+        s,
+        "ln -s app alias && cp -r app copy && sed 's/app.new(\"app\"/app.new(\"other\"/' app/app.hirsel > app/other.hirsel",
+    )?
+    let create: List[String] = ["init", "--recovery-recipient", RECOVERY]
+    let verbs: List[List[String]] = [["set", "probe"], ["status"], ["rotate", "probe"]]
+    for verb in verbs {
+        blocked(s, verb, "app", "No such file")?
+    }
+    blocked(s, joined(create, ["--state", "elsewhere"]), "app", "choose --app")?
+    blocked(s, joined(create, ["--context", "elsewhere"]), "app", "choose --app")?
+    blocked(s, create, "app/hirsel.hdata", "--app requires")?
+    want(
+        result.is_err(std.dir.stat(s.work, "app/.hirsel-dev"))
+            && result.is_err(std.dir.stat(s.work, "elsewhere")),
+        "a refused command created App state",
+    )?
+
+    let _ = app(s, create, "alias", b"", 0)?
+    let missing = app(s, ["status", "--manifest", "app/app.hirsel", "--json"], "app", b"", 1)?
+    field(missing.stdout, "/result/summary/missing", "1")?
+    let _ = app(s, ["set", "probe"], "app/app.hirsel", string.as_bytes(FIRST), 0)?
+    let one = app(s, ["status", "--json"], "app", b"", 0)?
+    field(one.stdout, "/result/secrets", "[{\"generation\":1,\"name\":\"probe\"}]")?
+    let _ = app(s, ["rotate", "probe"], "alias", string.as_bytes(SECOND), 0)?
+    let bound = app(s, ["status", "--manifest", "app", "--json"], "app", b"", 0)?
+    field(
+        bound.stdout,
+        "/result/bindings",
+        "[{\"generation\":2,\"members\":[\"app\"],\"name\":\"probe\",\"policies\":[\"mac\"],\"status\":\"present\"}]",
+    )?
+
+    let stored = contents(s, "app/.hirsel-dev")?
+    for path in ["app/other.hirsel", "copy"] {
+        blocked(
+            s,
+            ["status", "--manifest", clone(path)],
+            "app",
+            "must name the same workspace and App",
+        )?
+        blocked(s, ["rotate", "probe"], path, "No such file")?
+    }
+    shell(s, "chmod 755 app/.hirsel-dev/apps/*/catalog")?
+    blocked(s, ["rotate", "probe"], "app", "private directory")?
+    shell(
+        s,
+        "cd app/.hirsel-dev/apps/* && chmod 700 catalog && mv catalog \"$OLDPWD/saved\" && ln -s \"$OLDPWD/saved\" catalog",
+    )?
+    blocked(s, ["set", "wrong"], "app", "private App directory")?
+    shell(s, "cd app/.hirsel-dev/apps/* && rm catalog && mv \"$OLDPWD/saved\" catalog")?
+    want(contents(s, "app/.hirsel-dev")? == stored, "a refused command changed the App state")?
+
+    serving(s, verbs, create)?
+    let after = app(s, ["status", "--json"], "app", b"", 0)?
+    field(after.stdout, "/result/secrets", "[{\"generation\":2,\"name\":\"probe\"}]")
+}
+
+fn serving(s: Suite, verbs: List[List[String]], create: List[String]) -> Result[(), String] waits {
+    let mut argv: List[Bytes] = []
+    for word in ["dev", "app/app.hirsel", "--no-reload", "--json"] {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let l = Launch(
+        program: "hirsel",
+        args: take argv,
+        env: [home(s)],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let Ok(Spawned(take child, _, Some(take output), _)) = exec.spawn(s.cli, l) else {
+        return Error("cannot start hirsel dev")
+    }
+    let mut process = take child
+    let mut events = take output
+    let mut seen = ""
+    while !std.string.contains(seen, "\"state\":\"Serving\"") {
+        let mut block: Bytes = list.with_capacity(65536)
+        let n = host.recv_bounded(mut events, mut block, 65536, Never)
+            ?=> |_| "hirsel dev: no output"
+        if n == 0 {
+            return Error("hirsel dev ended before it served: \(seen)")
+        }
+        string.push(mut seen, string.lossy_utf8(block))
+    }
+    for verb in verbs {
+        blocked(s, verb, "app", "is locked")?
+    }
+    blocked(s, create, "app", "is locked")?
+    exec.signal(mut process, SigTerm) ?=> |_| "cannot stop hirsel dev"
+    string.push(mut seen, string.lossy_utf8(drain(Some(take events))?))
+    let Ok(Exited(0)) = exec.wait(mut process, Never) else {
+        return Error("hirsel dev did not stop cleanly: \(seen)")
+    }
+    want(!plaintext(seen), "hirsel dev printed a secret value")
+}
+
+// Reads the bindings of an App through the operator's own login context.
+fn app_manifest(s: Suite) -> Result[(), String] waits {
+    let _ = initialize(s)?
+    starter(s, "hub", RECOVERY)?
+    let _ = hirsel(s, ["login", "state", "--local"], b"", 0)?
+    let status: List[String] = ["secret", "status", "--manifest", "hub", "--json"]
+    let missing = hirsel(s, status, b"", 1)?
+    field(missing.stdout, "/exit", "1")?
+    field(missing.stdout, "/result/summary/missing", "1")?
+    let _ = hirsel(s, ["secret", "set", "probe"], string.as_bytes(FIRST), 0)?
+    let present = hirsel(s, status, b"", 0)?
+    field(present.stdout, "/exit", "0")?
+    field(present.stdout, "/result/summary/present", "1")?
+    field(present.stdout, "/result/summary/missing", "0")
+}

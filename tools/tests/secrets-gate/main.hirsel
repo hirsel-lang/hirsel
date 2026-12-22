@@ -1,0 +1,251 @@
+type Suite {
+    tasks: Tasks,
+    cli: Exec,
+    repo: Dir,
+    work: Dir,
+    root: String
+}
+
+type Reply: send {
+    code: u8,
+    stdout: String,
+    stderr: String
+}
+
+const FIRST: String = "synthetic-first-5e1f0c93a7"
+
+const SECOND: String = "synthetic-second-b84d2706fe"
+
+const BEARER: String = "synthetic-bearer-7c41d9035a"
+
+fn want(ok: bool, why: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(clone(why))
+    }
+}
+
+fn text(d: Dir, path: String) -> Result[String, String] waits {
+    let mut raw = ""
+    std.file.read_string(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(d, path, data) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn folder(s: Suite, path: String) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(s.work, path) ?=> |_| "cannot create \(path)"
+    Ok(())
+}
+
+fn fixture(s: Suite, name: String) -> Result[String, String] waits {
+    text(s.repo, "tools/tests/secrets-gate/fixtures/\(name).hirsel")
+}
+
+fn swap(source: String, from: String, to: String) -> Result[String, String] {
+    let Some((head, tail)) = std.string.split_once(source, from) else {
+        return Error("the source no longer contains \(from)")
+    }
+    Ok("\(head)\(to)\(tail)")
+}
+
+// A program can leak a value as itself, as hex or as Base64.
+fn plaintext(shown: String) -> bool {
+    for value in [FIRST, SECOND, BEARER] {
+        let mut encoded = ""
+        std.base64.encode_unpadded(mut encoded, string.as_bytes(value))
+        if std.string.contains(shown, value)
+            || std.string.contains(shown, std.hex.encode(string.as_bytes(value)))
+            || std.string.contains(shown, encoded) {
+            return true
+        }
+    }
+    false
+}
+
+fn drain(take half: Option[ReadHalf]) -> Result[Bytes, String] waits {
+    let mut data: Bytes = list.new()
+    if let Some(mut pipe) = take half {
+        loop {
+            if list.len(data) > 4194304 {
+                return Error("output is over 4 MiB")
+            }
+            let mut block: Bytes = list.with_capacity(65536)
+            // A terminal reports its last close as an error.
+            let Ok(n) = host.recv_bounded(mut pipe, mut block, 65536, Never) else {
+                break
+            }
+            if n == 0 {
+                break
+            }
+            list.append(mut data, block)
+        }
+    }
+    Ok(take data)
+}
+
+// The host key lives here, never in the operator's own configuration.
+fn home(s: Suite) -> (String, Bytes) {
+    ("XDG_CONFIG_HOME", string.into_bytes("\(s.root)/config"))
+}
+
+fn launch(
+    s: Suite,
+    program: String,
+    at: String,
+    words: List[String],
+    config: String,
+    input: Bytes,
+) -> Result[Reply, String] waits {
+    let mut argv: List[Bytes] = []
+    let mut shown = clone(program)
+    for word in words {
+        string.push(mut shown, " \(word)")
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let place = if string.byte_len(config) == 0 {
+        home(s)
+    } else {
+        ("XDG_CONFIG_HOME", clone(string.as_bytes(config)))
+    }
+    let l = Launch(
+        program: clone(program),
+        args: take argv,
+        env: [take place],
+        dir: "work",
+        path: clone(at),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+    let Ok(Spawned(take child, take stdin, take stdout, take stderr)) = exec.spawn(s.cli, l) else {
+        return Error("cannot start \(shown)")
+    }
+    let mut process = take child
+    if let Some(mut pipe) = take stdin {
+        // A command that refuses before reading closes its end first.
+        let _ = host.send_pair(mut pipe, input, b"", Never)
+    }
+    let out = drain(take stdout)?
+    let err = drain(take stderr)?
+    let Ok(Exited(code)) = exec.wait(mut process, Never) else {
+        return Error("\(shown): did not exit")
+    }
+    let reply = Reply(code: code, stdout: string.lossy_utf8(out), stderr: string.lossy_utf8(err))
+    if plaintext(reply.stdout) || plaintext(reply.stderr) {
+        return Error("\(shown): printed a secret value")
+    }
+    Ok(take reply)
+}
+
+fn expect(
+    s: Suite,
+    program: String,
+    at: String,
+    words: List[String],
+    input: Bytes,
+    code: u8,
+) -> Result[Reply, String] waits {
+    let reply = launch(s, program, at, words, "", input)?
+    if reply.code != code {
+        let mut shown = clone(program)
+        for word in words {
+            string.push(mut shown, " \(word)")
+        }
+        return Error(
+            "\(shown): expected exit \(code), got \(reply.code): \(reply.stdout)\(reply.stderr)",
+        )
+    }
+    Ok(take reply)
+}
+
+fn hirsel(s: Suite, words: List[String], input: Bytes, code: u8) -> Result[Reply, String] waits {
+    expect(s, "hirsel", "", words, input, code)
+}
+
+fn joined(first: List[String], second: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for word in first {
+        list.push(mut out, clone(word))
+    }
+    for word in second {
+        list.push(mut out, clone(word))
+    }
+    take out
+}
+
+fn get(doc: String, at: String) -> Result[String, String] {
+    region r {
+        let tree = std.json.parse(r, doc) ?=> |_| "not a JSON document: \(doc)"
+        let mut out = ""
+        if let Some(found) = std.json.pointer(tree, at) {
+            std.json.push_canonical(mut out, found) ?=> |_| "\(at): not canonical JSON"
+        }
+        Ok(take out)
+    }
+}
+
+fn field(doc: String, at: String, value: String) -> Result[(), String] {
+    let got = get(doc, at)?
+    want(got == value, "\(at): expected \(value), got \(got) in \(doc)")
+}
+
+fn check(s: Suite, mode: String) -> Result[(), String] waits {
+    match mode {
+        "state" => state(s),
+        "mac_sha256" => mac(s, "sha256"),
+        "protocols" => protocols(s),
+        "library" => library(s),
+        "streams" => streams(s),
+        "delivery" => delivery(s),
+        "grant" => grant(s),
+        "mac_sha1" => mac(s, "sha1"),
+        "mac_sha384" => mac(s, "sha384"),
+        "mac_sha512" => mac(s, "sha512"),
+        "digest" => consumer(s, "digest", []),
+        "base64" => consumer(s, "base64", []),
+        "argon2id" => consumer(s, "argon2id", []),
+        "agreement" => consumer(s, "agreement", ["--grant", "Random"]),
+        "redactor" => consumer(s, "redactor", []),
+        "render" => consumer(s, "render", []),
+        "grant_verify" => grant_verify(s),
+        "grant_run" => grant_run(s),
+        "terminal" => terminal(s),
+        "terminal_set" => terminal_set(s),
+        "runner_rights" => runner_rights(s),
+        "inventory" => inventory(s),
+        "app_lifecycle" => app_lifecycle(s),
+        "app_manifest" => app_manifest(s),
+        _ => Error("unknown check; README.md lists them"),
+    }
+}
+
+pub fn main(
+    a: Args,
+    tasks: Tasks,
+    cli: Exec,
+    repo: Dir,
+    work: Dir,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let (Some(root), Some(_)) = (args.get(a, 0), args.get(a, 1)) else {
+        let _ = stderr.write_line(err, "expected WORK_DIRECTORY CHECK...")
+        return Error(Exit(status: 2))
+    }
+    let s = Suite(tasks: tasks, cli: cli, repo: repo, work: work, root: clone(root))
+    let mut failed = false
+    for i in 1 .. args.len(a) {
+        if let Some(mode) = args.get(a, i) {
+            if let Error(why) = check(s, mode) {
+                let _ = stderr.write_line(err, "\(mode): \(why)")
+                failed = true
+            }
+        }
+    }
+    if failed {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

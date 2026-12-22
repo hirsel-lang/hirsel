@@ -1,0 +1,349 @@
+const STD: String = "(\"std\", Toolchain(package: \"std\", major: 1, authority: []))"
+
+const PROGRAM: String =
+    "program: Some(Program(module: Some(\"main\"))), build: Some(Build(root_limit: Some(268435456)))"
+
+fn manifest(name: String, source: String, dependencies: String, rest: String) -> String {
+    "pkg_v1.Package(name: \"local/\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"\(source).hirsel\", \"\(source)\")], dependencies: [\(dependencies)], \(rest))\n"
+}
+
+fn package(s: Suite, at: String, source: String, dependencies: String) -> Result[(), String] waits {
+    folder(s, at)?
+    put(s.work, "\(at)/main.hirsel", string.as_bytes(source))?
+    let data = manifest("consumer", "main", dependencies, PROGRAM)
+    put(s.work, "\(at)/hirsel.hdata", string.as_bytes(data))
+}
+
+fn lock(s: Suite, at: String) -> Result[(), String] waits {
+    let _ = expect(s, "hirsel", at, ["lock", ".", "--offline"], b"", 0)?
+    Ok(())
+}
+
+// Runs a fixture as a package a consumer would own. Its exit code names the failed step.
+fn program(
+    s: Suite,
+    at: String,
+    source: String,
+    grants: List[String],
+    code: u8,
+) -> Result[Reply, String] waits {
+    package(s, at, source, STD)?
+    lock(s, at)?
+    expect(s, "hirsel", at, joined(["run", ".", "--frozen"], grants), b"", code)
+}
+
+fn consumer(s: Suite, name: String, grants: List[String]) -> Result[(), String] waits {
+    let _ = program(s, name, fixture(s, name)?, grants, 0)?
+    Ok(())
+}
+
+// RFC 2202 and RFC 4231, test case 2.
+fn mac(s: Suite, alg: String) -> Result[(), String] waits {
+    let tag = match alg {
+        "sha1" => "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79",
+        "sha256" => "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+        "sha384" =>
+            "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649",
+        _ =>
+            "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737",
+    }
+    let mut source = ""
+    std.string.push_replaced(mut source, fixture(s, "mac")?, "ALG", alg)
+    let _ = program(s, "mac_\(alg)", swap(source, "TAG", tag)?, [], 0)?
+    Ok(())
+}
+
+fn protocols(s: Suite) -> Result[(), String] waits {
+    consumer(s, "protocols", ["--grant", "Random"])
+}
+
+const CONTROL: String = "let _ = length(value)"
+
+fn library(s: Suite) -> Result[(), String] waits {
+    let at = "library"
+    folder(s, "\(at)/custody")?
+    put(s.work, "\(at)/hirsel.hdata", b"pkg_v1.Workspace(members: [\"consumer\", \"custody\"])\n")?
+    let owned = manifest(
+        "custody",
+        "custody",
+        STD,
+        "build: Some(Build(root_limit: Some(268435456)))",
+    )
+    put(s.work, "\(at)/custody/hirsel.hdata", string.as_bytes(owned))?
+    put(s.work, "\(at)/custody/custody.hirsel", string.as_bytes(fixture(s, "custody")?))?
+    let custody =
+        "(\"custody\", Path(package: \"local/custody\", major: 1, path: \"../custody\", authority: []))"
+    package(s, "\(at)/consumer", fixture(s, "library")?, "\(custody), \(STD)")?
+    lock(s, at)?
+    let words: List[String] = ["run", "consumer", "--frozen", "--grant", "Random"]
+    let _ = expect(s, "hirsel", at, words, b"", 0)?
+
+    // The same program is accepted, so each refusal is about its one changed line.
+    let sealed = fixture(s, "sealed_value")?
+    let _ = program(s, "sealed_value", sealed, [], 0)?
+    let refusals = [
+        ("reveal", CONTROL, "let _: Bytes = secret.reveal(value)", 7u64),
+        ("format", CONTROL, "let _ = \"\\(value)\"", 7),
+        ("compare", CONTROL, "let _ = value == value", 7),
+        ("convert", CONTROL, "let _ = list.len(value)", 7),
+        ("qualified", CONTROL, "let _ = protected.qualified(value)", 7),
+        ("declare", "fn length", "secret fn length", 1),
+    ]
+    for (name, from, to, at_line) in refusals {
+        package(s, name, swap(sealed, from, to)?, STD)?
+        lock(s, name)?
+        let reply = launch(s, "hirsel", name, ["run", ".", "--frozen"], "", b"")?
+        want(
+            reply.code != 0
+                && std.string.contains(
+                    reply.stderr, "main.hirsel:\(at_line):",
+                ), "\(to): expected a refusal at line \(at_line), got \(reply.code): \(reply.stderr)",
+        )?
+    }
+    Ok(())
+}
+
+fn streams(s: Suite) -> Result[(), String] waits {
+    folder(s, "streams")?
+    let policy = "exec_v1.Policy(profiles: [(\"cat\", Profile(image: \"/usr/bin/cat\", argv0: \"cat\", args: [[]], env: [], dirs: [(\"work\", \"\(s.root)\")]))])\n"
+    put(s.work, "streams/exec.hdata", string.as_bytes(policy))?
+    consumer(s, "streams", ["--grant", "Tasks", "--grant", "Exec=exec.hdata cat"])
+}
+
+const CERTIFICATES: String =
+    #|set -eu
+    #|key="-newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes"
+    #|openssl req -x509 $key -keyout ca.key -out ca.pem -days 2 -subj /CN=synthetic \
+    #|    -addext keyUsage=critical,keyCertSign
+    #|openssl req $key -keyout leaf.key -out leaf.csr -subj /CN=alpha.test
+    #|printf 'subjectAltName=DNS:alpha.test\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' > ext
+    #|openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+    #|    -extfile ext -out leaf.pem
+
+// OpenSSL is the peer. What it received goes to a file, since that holds the bearer.
+const EXCHANGE: String =
+    #|coproc S {
+    #|    exec timeout 60 openssl s_server -accept 127.0.0.1:0 -naccept 1 -tls1_3 \
+    #|        -cert leaf.pem -key leaf.key 2>&1
+    #|}
+    #|exec 3<&"${S[0]}"
+    #|input=${S[1]}
+    #|port=
+    #|while read -r -t 20 line <&3; do
+    #|    case "$line" in ACCEPT*) port=${line##*:}; break ;; esac
+    #|done
+    #|./app "$port" "$1"
+    #|code=$?
+    #|exec {input}>&-
+    #|cat <&3 > "seen.$1"
+    #|exit "$code"
+
+fn exchange(s: Suite, scope: String, code: u8) -> Result[String, String] waits {
+    let _ = expect(s, "bash", "delivery", ["-c", EXCHANGE, "bash", clone(scope)], b"", code)?
+    let seen = text(s.work, "delivery/seen.\(scope)")?
+    want(
+        std.string.contains(
+            seen,
+            "1 server accepts that finished",
+        ), "\(scope): no finished handshake: \(seen)",
+    )?
+    Ok(take seen)
+}
+
+fn delivery(s: Suite) -> Result[(), String] waits {
+    let at = "delivery"
+    package(s, at, fixture(s, "delivery")?, STD)?
+    lock(s, at)?
+    let _ = expect(s, "bash", at, ["-c", CERTIFICATES], b"", 0)?
+    put(s.work, "delivery/bearer", string.as_bytes(BEARER))?
+    let digest = expect(s, "bash", at, ["-c", "sha256sum < ca.pem"], b"", 0)?
+    let Some((roots, _)) = std.string.split_once(digest.stdout, " ") else {
+        return Error("sha256sum printed \(digest.stdout)")
+    }
+    let words: List[
+        String,
+    ] = [
+        "build",
+        ".",
+        "--frozen",
+        "--grant",
+        "Clock",
+        "--grant",
+        "Args",
+        "--dir",
+        ".",
+        "--grant", "Net=Connect 127.0.0.1/32 1-65535;Tls alpha.test 1-65535 Roots=sha256:\(roots)",
+        "--grant",
+        "Secret:bearer=file:bearer tls_send(alpha.test)",
+        "-o",
+        "app",
+    ]
+    let _ = expect(s, "hirsel", at, words, b"", 0)?
+    let seen = exchange(s, "granted", 0)?
+    want(
+        std.string.contains(seen, "authorization: Bearer \(BEARER)"),
+        "the peer did not receive the bearer",
+    )?
+    let refused = exchange(s, "other", 20)?
+    want(
+        !plaintext(refused) && !std.string.contains(refused, "GET /x"),
+        "a key for another name reached the peer",
+    )
+}
+
+fn build(s: Suite, at: String, grants: List[String], out: String) -> Result[(), String] waits {
+    let words = joined(["build", ".", "--frozen", "-o", clone(out)], grants)
+    let _ = expect(s, "hirsel", at, words, b"", 0)?
+    Ok(())
+}
+
+fn start(s: Suite, at: String, out: String, code: u8) -> Result[(), String] waits {
+    let _ = expect(s, "bash", at, ["-c", "exec ./\(out)"], b"", code)?
+    Ok(())
+}
+
+// The host reads the value at each start and applies the policy the grant names.
+fn grant(s: Suite) -> Result[(), String] waits {
+    let at = "grant"
+    package(s, at, fixture(s, "grant")?, STD)?
+    lock(s, at)?
+    let bare = launch(s, "hirsel", at, ["build", ".", "--frozen", "-o", "bare"], "", b"")?
+    want(
+        bare.code != 0 && result.is_err(std.dir.stat(s.work, "grant/bare")),
+        "a program without its Secret grant was built",
+    )?
+    build(s, at, ["--grant", "Secret:proof=file:proof.key mac"], "app")?
+    build(s, at, ["--grant", "Secret:proof=file:proof.key kdf"], "narrow")?
+    start(s, at, "app", 103)?
+    put(s.work, "grant/proof.key", b"Jefe")?
+    start(s, at, "app", 0)?
+    start(s, at, "narrow", 11)?
+    put(s.work, "grant/proof.key", string.as_bytes(SECOND))?
+    start(s, at, "app", 10)
+}
+
+fn grant_verify(s: Suite) -> Result[(), String] waits {
+    let at = "grant_verify"
+    package(s, at, fixture(s, "grant")?, STD)?
+    lock(s, at)?
+    put(s.work, "grant_verify/proof.key", b"Jefe")?
+    build(s, at, ["--grant", "Secret:proof=file:proof.key verify"], "app")?
+    start(s, at, "app", 12)
+}
+
+fn grant_run(s: Suite) -> Result[(), String] waits {
+    folder(s, "grant_run")?
+    put(s.work, "grant_run/proof.key", b"Jefe")?
+    let words: List[String] = ["--grant", "Secret:proof=file:proof.key mac"]
+    let _ = program(s, "grant_run", fixture(s, "grant")?, words, 0)?
+    Ok(())
+}
+
+// Announces when the command has turned echo off. Typing earlier would show the value.
+const PROMPT: String =
+    #|(
+    #|    for _ in {1..600}; do
+    #|        case "$(stty -a </dev/tty)" in *" -echo "*) echo "[prompted]"; exit ;; esac
+    #|        read -rt 0.05 <> <(:)
+    #|    done
+    #|) &
+    #|exec bash -c "$TYPED"
+
+// Runs `command` on its own terminal and types `value` at its prompt.
+fn typed(
+    s: Suite,
+    at: String,
+    command: String,
+    value: String,
+    code: u8,
+) -> Result[(), String] waits {
+    let script =
+        "export PROMPT=$1 TYPED=$2 SHELL=/bin/bash; exec script -qe --echo always -c 'exec bash -c \"$PROMPT\"' /dev/null"
+    let mut argv: List[Bytes] = []
+    let words: List[String] = ["-c", script, "bash", PROMPT, clone(command)]
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    let l = Launch(
+        program: "bash",
+        args: take argv,
+        env: [home(s)],
+        dir: "work",
+        path: clone(at),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Ok(
+        Spawned(take child, Some(take input), Some(take output), _),
+    ) = exec.spawn(s.cli, l) else {
+        return Error("cannot start a terminal")
+    }
+    let mut process = take child
+    let mut keys = take input
+    let mut screen = take output
+    let mut shown: Bytes = list.new()
+    while !std.string.contains(string.lossy_utf8(shown), "[prompted]") {
+        let mut block: Bytes = list.with_capacity(4096)
+        let Ok(n) = host.recv_bounded(mut screen, mut block, 4096, Never) else {
+            break
+        }
+        if n == 0 {
+            break
+        }
+        list.append(mut shown, block)
+    }
+    let _ = host.send_pair(mut keys, string.as_bytes(value), b"\n", Never)
+    list.append(mut shown, drain(Some(take screen))?)
+    let Ok(Exited(got)) = exec.wait(mut process, Never) else {
+        return Error("\(command): did not exit")
+    }
+    let seen = string.lossy_utf8(shown)
+    want(!std.string.contains(seen, value), "the terminal showed the typed value")?
+    want(
+        got == code
+            && std.string.contains(
+                seen,
+                "[prompted]",
+            ), "expected a hidden prompt and exit \(code), got \(got): \(seen)",
+    )
+}
+
+fn terminal(s: Suite) -> Result[(), String] waits {
+    let at = "terminal"
+    package(s, at, fixture(s, "terminal")?, STD)?
+    lock(s, at)?
+    build(s, at, ["--grant", "Tasks", "--grant", "Stdin"], "app")?
+    typed(s, at, "./app", "Jefe", 0)?
+    start(s, at, "app", 11)
+}
+
+fn terminal_set(s: Suite) -> Result[(), String] waits {
+    let _ = initialize(s)?
+    let command = "\"$HIRSEL\" secret set api_token --state state"
+    typed(s, "", command, FIRST, 0)?
+    installed(s, ["rotate", "api_token"], string.as_bytes(SECOND), 2)
+}
+
+// One launcher right as launch.md lays it out: version 1, set 1 number 3, policy wrap.
+const RIGHTS: String =
+    #|exec 7< <(printf '\1\3\0\0\0\1\0\0\0\4\0wrap\40\0\0\0%s' 0123456789abcdef0123456789abcdef | head -c "$1")
+    #|HIRSEL_SECRET_RIGHTS=$2:7 ./app
+    #|exit $?
+
+fn runner_rights(s: Suite) -> Result[(), String] waits {
+    let at = "runner_rights"
+    let runner = "(\"runner\", Toolchain(package: \"runner\", major: 1, authority: []))"
+    package(s, at, fixture(s, "runner_rights")?, "\(runner), \(STD)")?
+    lock(s, at)?
+    build(s, at, [], "app")?
+    start(s, at, "app", 10)?
+    let granted = swap(RIGHTS, "$2", "$$")?
+    let _ = expect(s, "bash", at, ["-c", clone(granted), "bash", "51"], b"", 0)?
+    for (script, size) in [(granted, "50"), (swap(RIGHTS, "$2", "1")?, "51")] {
+        let reply = launch(s, "bash", at, ["-c", clone(script), "bash", clone(size)], "", b"")?
+        want(
+            reply.code != 0 && reply.code != 10,
+            "a program started with an invalid rights descriptor",
+        )?
+    }
+    Ok(())
+}

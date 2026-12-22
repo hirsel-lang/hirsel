@@ -1,0 +1,140 @@
+// The X25519 key pair of Bob in RFC 7748 section 6.1 serves as the recovery key.
+const RECOVERY_KEY: String = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb"
+
+const RECOVERY: String = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f"
+
+fn recovery_key() -> Bytes {
+    result.unwrap(std.hex.decode_string(RECOVERY_KEY))
+}
+
+fn vault(s: Suite, verb: List[String], input: Bytes, code: u8) -> Result[String, String] waits {
+    let Reply(
+        stdout: take out,
+        ..,
+    ) = hirsel(s, joined(["secret"], joined(verb, ["--state", "state"])), input, code)?
+    Ok(take out)
+}
+
+fn initialize(s: Suite) -> Result[String, String] waits {
+    let _ = vault(s, ["init", "--recovery-recipient", RECOVERY], b"", 0)?
+    recipient(s)
+}
+
+fn recipient(s: Suite) -> Result[String, String] waits {
+    let shown = vault(s, ["status", "--json"], b"", 0)?
+    field(shown, "/result/recovery", "\"\(RECOVERY)\"")?
+    let quoted = get(shown, "/result/recipient")?
+    want(
+        string.byte_len(quoted) == 66
+            && !std.string.contains(
+                quoted,
+                RECOVERY,
+            ), "expected the host's own recipient in \(shown)",
+    )?
+    Ok(string.from(string.slice(quoted, 1, 65)))
+}
+
+// Every file under a directory with its bytes, which must hold no secret value.
+fn contents(s: Suite, at: String) -> Result[String, String] waits {
+    let mut walker = std.dir.walk(s.work, Some(clone(at)))
+    let mut out = ""
+    loop {
+        let found = std.dir.next(mut walker) ?=> |_| "cannot list \(at)"
+        let Some(entry) = take found else {
+            break
+        }
+        string.push(mut out, "\(entry.name)\n")
+        if match entry.kind {
+            File => true,
+            _ => false
+        } {
+            let mut raw: Bytes = list.new()
+            std.file.read(s.work, mut raw, entry.name) ?=> |_| "cannot read \(entry.name)"
+            want(!plaintext(string.lossy_utf8(raw)), "\(entry.name) holds a secret value")?
+            string.push(mut out, "\(std.hex.encode(raw))\n")
+        }
+    }
+    want(string.byte_len(out) != 0, "\(at) is empty")?
+    Ok(take out)
+}
+
+fn refuses(s: Suite, verb: List[String], input: Bytes, before: String) -> Result[(), String] waits {
+    let _ = vault(s, verb, input, 1)?
+    want(contents(s, "state")? == before, "a refused \(verb[0]) changed the state")
+}
+
+fn installed(s: Suite, verb: List[String], input: Bytes, number: u64) -> Result[(), String] waits {
+    let shown = vault(s, verb, input, 0)?
+    want(shown == "api_token generation \(number)\n", "expected generation \(number), got \(shown)")
+}
+
+fn envelope(s: Suite, name: String, to: String, number: u64) -> Result[Bytes, String] waits {
+    let words: List[
+        String,
+    ] = ["secret", "encrypt", clone(name), "--recipient", clone(to), "--generation", "\(number)"]
+    let Reply(stdout: take out, ..) = hirsel(s, words, string.as_bytes(FIRST), 0)?
+    Ok(string.into_bytes(take out))
+}
+
+fn elsewhere(s: Suite, verb: List[String], input: Bytes, code: u8) -> Result[(), String] waits {
+    let words = joined(["secret"], joined(verb, ["--state", "state"]))
+    let reply = launch(s, "hirsel", "", words, "\(s.root)/replacement", input)?
+    want(
+        reply.code
+            == code, "replacement host, \(verb[0]): expected exit \(code), got \(reply.code): \(reply.stderr)",
+    )
+}
+
+// Each command is a new process, so every step reopens what the last one stored.
+fn state(s: Suite) -> Result[(), String] waits {
+    let public = hirsel(s, ["secret", "recovery-public"], recovery_key(), 0)?
+    want(public.stdout == "\(RECOVERY)\n", "recovery-public printed \(public.stdout)")?
+
+    let _ = vault(s, ["set", "api_token"], string.as_bytes(FIRST), 1)?
+    let _ = vault(s, ["status"], b"", 1)?
+    want(result.is_err(std.dir.stat(s.work, "state")), "a refused command created the state")?
+
+    let host = initialize(s)?
+    let empty = contents(s, "state")?
+    refuses(s, ["rotate", "api_token"], string.as_bytes(FIRST), empty)?
+    refuses(s, ["set", "api_token"], b"", empty)?
+    refuses(s, ["set", "../escape"], string.as_bytes(FIRST), empty)?
+    refuses(s, ["init", "--recovery-recipient", RECOVERY], b"", empty)?
+    installed(s, ["set", "api_token"], string.as_bytes(FIRST), 1)?
+
+    let first = contents(s, "state")?
+    refuses(s, ["set", "api_token"], string.as_bytes(SECOND), first)?
+    installed(s, ["rotate", "api_token"], string.as_bytes(SECOND), 2)?
+    want(contents(s, "state")? != first, "rotate left the old value in place")?
+
+    let second = contents(s, "state")?
+    let stale = envelope(s, "api_token", host, 2)?
+    let ahead = envelope(s, "api_token", host, 4)?
+    let renamed = envelope(s, "other", host, 3)?
+    let misdirected = envelope(s, "api_token", RECOVERY, 3)?
+    for wrong in [stale, ahead, renamed, misdirected] {
+        refuses(s, ["rotate", "api_token", "--encrypted"], wrong, second)?
+    }
+    installed(s, ["rotate", "api_token", "--encrypted"], envelope(s, "api_token", host, 3)?, 3)?
+
+    // A backup opens on another machine only with the recovery key, and keeps its recipient.
+    let third = contents(s, "state")?
+    elsewhere(s, ["status"], b"", 1)?
+    elsewhere(s, ["recover"], b"0123456789abcdef0123456789abcdef", 1)?
+    want(contents(s, "state")? == third, "a refused recover changed the state")?
+    elsewhere(s, ["recover"], recovery_key(), 0)?
+    elsewhere(s, ["rotate", "api_token"], string.as_bytes(SECOND), 0)?
+    let _ = vault(s, ["status"], b"", 1)?
+    let _ = vault(s, ["recover"], recovery_key(), 0)?
+    want(recipient(s)? == host, "recovery changed the host recipient")?
+    let _ = contents(s, "state")?
+    Ok(())
+}
+
+fn inventory(s: Suite) -> Result[(), String] waits {
+    let _ = initialize(s)?
+    installed(s, ["set", "api_token"], string.as_bytes(FIRST), 1)?
+    installed(s, ["rotate", "api_token"], string.as_bytes(SECOND), 2)?
+    let shown = vault(s, ["status", "--json"], b"", 0)?
+    field(shown, "/result/secrets", "[{\"generation\":2,\"name\":\"api_token\"}]")
+}
