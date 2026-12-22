@@ -71,7 +71,7 @@ The gate spawns these external programs through an Exec policy, one profile each
 | Profile | Program | Restriction |
 | --- | --- | --- |
 | `hirsel` | the CLI | none |
-| `endpoint` | `/usr/bin/env` | runs only the two endpoint paths the gate builds |
+| `endpoint` | GNU `env` | runs only the two endpoint paths the gate builds |
 | `identity` | the Go oracle `tools/tests/_support/identity.go` | `cert-ed25519` only |
 | `docker` | docker | `build`; `interop` adds `version`, `pull`, `image inspect`, `ps`, `compose` |
 | `git` | git | `rev-parse HEAD` and `archive -o` of the runner checkout |
