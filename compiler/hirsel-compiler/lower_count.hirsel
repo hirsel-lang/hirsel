@@ -11,7 +11,6 @@ fn counted_payload(c: check.Checked, t: u32) -> Option[u32] {
 }
 
 // OWN-8 follows the checked chain of holders without moving any of them.
-// A Box starts at word zero. Counted payloads start after the count.
 fn held_words(
     m: source.syntax.Module,
     c: check.Checked,
@@ -20,23 +19,181 @@ fn held_words(
     v: List[ir.ValueId],
     want: u32,
 ) -> Option[List[ir.ValueId]] {
+    held_range(m, c, mut l, t, v, want, 0, words(m, c, want))
+}
+
+// Words `start .. start + count` of the payload `want` held by `v`. A Box starts at word
+// zero. Counted payloads start after the count.
+fn held_range(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: List[ir.ValueId],
+    want: u32,
+    start: u64,
+    count: u64,
+) -> Option[List[ir.ValueId]] {
+    if t == want {
+        return Some(slice(v, start, count))
+    }
     let mut cur = t
     let mut data = ir.dup(v)
     while cur != want {
-        if let types.SharedOf(item) = c.tys[int.widen(cur)] && l.program.tasks {
-            data = shared_words(m, c, mut l, item, data[0])?
-            cur = item
-            continue
+        let inner = types.held(c.tys, cur)
+        if inner == types.NO_TYPE {
+            return None
         }
-        let (inner, offset) = match c.tys[int.widen(cur)] {
-            types.BoxOf(x) => (x, 0u64),
-            types.ArcOf(x) | types.RcOf(x) => (x, 1u64),
+        let (from, n) = if inner == want {
+            (start, count)
+        } else {
+            (0u64, words(m, c, inner))
+        }
+        data = match c.tys[int.widen(cur)] {
+            types.BoxOf(_) => read_words(mut l, data[0], from, n),
+            types.ArcOf(_) | types.RcOf(_) => read_words(mut l, data[0], 1 + from, n),
+            types.SharedOf(_) if l.program.tasks => {
+                shared_words(m, c, mut l, inner, data[0], from, n)?
+            }
             _ => return None,
         }
-        data = read_words(mut l, data[0], offset, words(m, c, inner))
         cur = inner
     }
     Some(take data)
+}
+
+// The holder that a chain of fields reads through, and the chain's offset in its payload.
+fn held_field(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+) -> Option[(source.syntax.ExprId, u64)] {
+    match source.syntax.expr(m, x) {
+        source.syntax.Moved(
+            mode: md,
+            operand: o,
+            ..,
+        ) if md == source.syntax.VIEW => held_field(m, c, o),
+        source.syntax.Field(base: b, ..) => {
+            let t = type_at(c, b)
+            let base = held_base(c, t)
+            if !types.is_product(c.tys, base)
+                || resource_of(m, c, base) != None
+                || compact(c, base) {
+                return None
+            }
+            let (h, k) = if base == t {
+                held_field(m, c, b)?
+            } else {
+                (b, 0u64)
+            }
+            Some((h, k + offset_of(m, c, base, int.widen(c.target[int.widen(x.index)]))))
+        }
+        _ => None,
+    }
+}
+
+// The word read from each holder of `t`, outermost first, to reach `count` payload words at
+// `start`. None when a Shared node does not keep those words together.
+fn held_steps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    t: u32,
+    start: u64,
+    count: u64,
+) -> Option[List[u64]] {
+    let mut steps: List[u64] = ir.empty_list()
+    let mut cur = t
+    while types.held(c.tys, cur) != types.NO_TYPE {
+        let inner = types.held(c.tys, cur)
+        let (from, n) = if types.held(c.tys, inner) == types.NO_TYPE {
+            (start, count)
+        } else {
+            (0u64, 1u64)
+        }
+        let step = match c.tys[int.widen(cur)] {
+            types.BoxOf(_) => from,
+            types.ArcOf(_) | types.RcOf(_) => 1 + from,
+            types.SharedOf(_) if l.program.tasks => shared_offset(m, c, inner, from, n)?,
+            _ => return None,
+        }
+        ir.push(mut steps, step)
+        cur = inner
+    }
+    Some(take steps)
+}
+
+// The pointer word of a holder local that lives in values.
+fn held_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    x: source.syntax.ExprId,
+) -> Option[ir.ValueId] {
+    let at: u64 = int.widen(x.index)
+    match source.syntax.expr(m, x) {
+        source.syntax.Moved(
+            mode: md,
+            operand: o,
+            ..,
+        ) if md == source.syntax.VIEW => held_local(m, c, l, o),
+        source.syntax.Name(..) if c.kind[at] == check.LOCAL => {
+            let local: u64 = int.widen(c.target[at])
+            if has_home(l, local) || list.len(binding(l, local).words) != 1 {
+                return None
+            }
+            Some(binding(l, local).words[0])
+        }
+        _ => None,
+    }
+}
+
+fn can_borrow_held(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    h: source.syntax.ExprId,
+    start: u64,
+    count: u64,
+    root: u64,
+) -> bool {
+    held_steps(m, c, l, type_at(c, h), start, count) != None
+        && (held_local(m, c, l, h) != None || can_borrow_place(m, c, l, h, root))
+}
+
+fn borrow_held(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    h: source.syntax.ExprId,
+    start: u64,
+    count: u64,
+    root: u64,
+) -> Result[Option[Place], String] {
+    let Some(steps) = held_steps(m, c, l, type_at(c, h), start, count) else {
+        return Ok(None)
+    }
+    if let Some(held) = held_local(m, c, l, h) {
+        let at = real(mut l, held)
+        return Ok(Some(held_place(mut l, at, steps)))
+    }
+    let Some(p) = borrow_place(m, c, mut l, h, root)? else {
+        return Ok(None)
+    }
+    let slot = spot(mut l, p, 0)
+    let at = load(mut l, slot)
+    Ok(Some(held_place(mut l, at, steps)))
+}
+
+fn held_place(mut l: Lower, holder: ir.ValueId, steps: List[u64]) -> Place {
+    let mut p = Place(local: 0, at: Some(holder), offset: steps[0], byte: false)
+    for i in 1u64 .. list.len(steps) {
+        let slot = spot(mut l, p, 0)
+        p.at = Some(load(mut l, slot))
+        p.offset = steps[i]
+    }
+    p
 }
 
 fn held_base(c: check.Checked, t: u32) -> u32 {
@@ -216,23 +373,74 @@ fn shared_parts(
     true
 }
 
+// Where a Shared node holds `count` words of `item` from `start`, when they lie together
+// there as they do in the value. A sequence header or a sum with one moves what follows.
+fn shared_offset(
+    m: source.syntax.Module,
+    c: check.Checked,
+    item: u32,
+    start: u64,
+    count: u64,
+) -> Option[u64] {
+    let mut parts: List[SharedPart] = ir.empty_list()
+    if !shared_parts(m, c, item, mut parts) {
+        return None
+    }
+    let mut found: Option[u64] = None
+    let mut at = 0u64
+    let mut offset = 1u64
+    for part in parts {
+        let (n, size) = match part {
+            InlineWords(n, plan) => (n, plan.size),
+            SequenceHeader(_) => (1u64, 3u64),
+        }
+        if start < at + n && at < start + count {
+            if size != n {
+                return None
+            }
+            if start >= at {
+                found = Some(offset + start - at)
+            }
+        }
+        at += n
+        offset += size
+    }
+    found
+}
+
 fn shared_words(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     item: u32,
     node: ir.ValueId,
+    start: u64,
+    count: u64,
 ) -> Option[List[ir.ValueId]] {
     let mut parts: List[SharedPart] = ir.empty_list()
     if !shared_parts(m, c, item, mut parts) {
         return None
     }
     let mut data: List[ir.ValueId] = ir.empty_list()
+    let end = start + count
+    let mut at = 0u64
     let mut offset = 1u64
     for part in parts {
         if let InlineWords(n, plan) = part {
-            let mut held = read_words(mut l, node, offset, n)
-            if plan.size > n {
+            let from = if start > at {
+                least(start - at, n)
+            } else {
+                0u64
+            }
+            let to = if end > at {
+                least(end - at, n)
+            } else {
+                0u64
+            }
+            if from < to && plan.size == n {
+                ir.extend(mut data, read_words(mut l, node, offset + from, to - from))
+            } else if from < to {
+                let mut held = read_words(mut l, node, offset, n)
                 let live = constant(mut l, 1)
                 shared_headers(
                     mut l,
@@ -244,14 +452,18 @@ fn shared_words(
                     live,
                     mut held,
                 )
+                ir.extend(mut data, slice(held, from, to - from))
             }
-            ir.extend(mut data, held)
+            at += n
             offset += plan.size
         } else {
-            let header = address(mut l, ir.ValueBase(node), [ir.Field(ir.narrow(offset))])
-            let ptr = value(mut l)
-            emit(mut l, ir.Locate(result: ptr, address: header))
-            ir.push(mut data, ptr)
+            if start <= at && at < end {
+                let header = address(mut l, ir.ValueBase(node), [ir.Field(ir.narrow(offset))])
+                let ptr = value(mut l)
+                emit(mut l, ir.Locate(result: ptr, address: header))
+                ir.push(mut data, ptr)
+            }
+            at += 1
             offset += 3
         }
     }
@@ -419,34 +631,6 @@ fn shared_arms(
             at += 1
         }
     }
-}
-
-fn held_field_value(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    bt: u32,
-    v: List[ir.ValueId],
-    k: u64,
-    ty: u32,
-) -> Option[List[ir.ValueId]] {
-    let cur = held_base(c, bt)
-    if !types.is_product(c.tys, cur) {
-        return None
-    }
-    let offset = offset_of(m, c, cur, k)
-    let n = words(m, c, ty)
-    // A single, flat holder need only read the selected field. Shared
-    // nodes and nested holders still use their full unpacking rules.
-    match c.tys[int.widen(bt)] {
-        types.BoxOf(x) if x == cur => return Some(read_words(mut l, v[0], offset, n)),
-        types.ArcOf(x) | types.RcOf(x) if x == cur => {
-            return Some(read_words(mut l, v[0], 1 + offset, n))
-        }
-        _ => {}
-    }
-    let vals = held_words(m, c, mut l, bt, v, cur)?
-    Some(slice(vals, offset, n))
 }
 
 fn observed_arc(c: check.Checked, l: Lower, ty: u32) -> bool {
