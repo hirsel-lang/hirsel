@@ -447,7 +447,8 @@ descriptor state of its own:
    the error channel. Placing a descriptor on an occupied number would close that number's
    occupant.
 2. It enters the resolved cwd by its descriptor.
-3. It closes every descriptor except 0, 1, 2 and a close-on-exec error channel.
+3. It closes every descriptor except 0, 1, 2, the verified image and the error channel. Both
+   stay close-on-exec and open until `execveat` runs the image from its descriptor.
 4. It creates a new session before unblocking signals, discards any terminal
    interrupt, quit or suspend signal pending from that group, and restores the default dispositions and
    an empty mask. It sets no-new-privileges. It arms the
@@ -455,7 +456,7 @@ descriptor state of its own:
    executing the image if the run has already died.
 5. For a terminal launch it acquires descriptor 0 as its controlling terminal with
    `TIOCSCTTY`. The supervisor opens both ends with `O_NOCTTY` and closes its slave copies.
-6. It executes the verified image directly at its real path.
+6. It executes the verified image from its open descriptor (EXEC-4).
 
 On macOS a stream launch executes the checked image with `posix_spawn`. A terminal
 launch starts the supervisor image in a new session, suspended. The supervisor checks
@@ -547,16 +548,26 @@ when it passes the same checks, with no new approval. Whoever may replace the fi
 directory on its path is trusted as the image is (EXEC-1). An installed profile's launch
 also checks the image's recorded SHA-256 once ([installed profiles](#installed-profiles)).
 
+On Linux the kernel gives an image run this way a synthetic `AT_EXECFN` of `/dev/fd/N`, where
+`N` is the image's descriptor number in the child. The child may not open that path: the
+descriptor closes on exec. `argv[0]` is the profile's `argv0`, and `/proc/self/exe` names the
+real file. An image that takes its own name from `AT_EXECFN` is not descriptor-compatible. It
+starts, then fails by its own rules, which the launcher does not detect or work around. The
+uutils multicall binary behind `cat` on Ubuntu 26.04 is one such image. There the profile names
+a compatible tool, such as `/usr/bin/gnucat`.
+
 Executing in place preserves `$ORIGIN` (Linux) and `@executable_path` (macOS) library
-resolution and satisfies platform launch constraints on system binaries such as `/bin/sh`
-and `/bin/cat`. The image's dynamic loader and shared libraries are host files resolved at
-each exec.
+resolution and satisfies platform launch constraints on system binaries. A system tool works as
+a profile image when its path is a regular file, not a symlink, and on Linux when that file is a
+descriptor-compatible ELF executable. Where `/bin/sh` or `/bin/cat` is a
+symlink, the profile names the file it resolves to, if that file is compatible. The image's
+dynamic loader and shared libraries are host files resolved at each exec.
 
 Laws:
 
 - each spawn executes the file at the profile's path in place, with no clone and no memfd,
-  including `/bin/sh`, `/bin/cat`, and a tool that resolves `$ORIGIN` (Linux) or
-  `@executable_path` (macOS);
+  including a system tool that is a regular file and, on Linux, a descriptor-compatible ELF
+  executable, and a tool that resolves `$ORIGIN` (Linux) or `@executable_path` (macOS);
 - a profile path that is a symlink, a directory, a file without an execute bit or a file
   that someone other than a root owner may write refuses the launch, and the same change
   after launch makes later spawns refuse with `Other(errno)`.
