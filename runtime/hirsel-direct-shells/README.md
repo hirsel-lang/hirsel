@@ -384,7 +384,7 @@ query (cell 1 in region `UINT64_MAX`).
 ## Direct host I/O operations
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Ops 220 and 241
-take a Net handle. Op 224 mode 4 and ops 232, 234, 236 and 239 require handle zero.
+take a Net handle. Op 224 mode 4 and ops 232, 234, 236 mode 0 and 239 require handle zero.
 Other op 224 modes ignore the handle. Op 237 takes a moved X25519 KeyShare.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Op 240 takes a direct buffer pointer in modes 0 and 1 and a
@@ -600,6 +600,7 @@ into Runner. A second take returns zero. The normal socket drop applies.
 | 3 | transfer (stream mode) | Journal object stream |
 | 4 | 0, 1 | Edge UDP, Fleet UDP |
 | 7 | 0 or transfer | Inherited Fleet route or transferred route |
+| 8, 9, 10 | 0 | Journal data, control and object stream from the rights descriptor |
 | 16, 17 | transfer | Fork Place, optional code stream |
 
 Start each transfer with a strictly increasing nonzero index. Take its
@@ -607,6 +608,23 @@ remaining streams in order before starting the next transfer. The runtime
 validates the entire datagram before releasing any right. A listenerless
 attachment still needs the role 2 take. Ingress and Fleet require Net.
 Journal passes connected streams only and supplies bucket authority separately.
+
+Modes 4 to 8 of op 242 read the rights descriptor instead. Zero is None.
+
+| Mode | Index (`handle`) | Role (`operand`) | Value |
+|---:|---|---|---|
+| 4, 5 | 0 | 0 | Bucket Net and bucket Cred |
+| 6 | position | 0 | A share of the public Secret at that position |
+| 7 | position | 0 | The label of the same Secret |
+| 8 | label | 0 | A share of a private Secret |
+| 8 | label | 1 | A private Cred |
+
+Modes 6 and 7 walk one sequence of set 1 and 2 records in descriptor order.
+It has no gaps and never changes. Private rights are not counted in it. Mode 8
+needs the exact label and the matching kind: `3 << 32 | 16` for the
+checkpoint key, or a set 6 or 7 label for a Cred. It never finds a public
+right or an entry parameter. Drop each Secret share with
+`hirsel_core_secret_drop`. A Cred stays valid for the run.
 
 The global ELF function `hirsel_core_net_denials_io` marks op 241. It snapshots
 the underlying provider's counters across all its narrowed Nets without
@@ -1034,8 +1052,9 @@ Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The
 kind-14 entry parameter must match the name in the OsConfig row at byte
 200 (count at 208). Before opening other grants the host consumes
 `HIRSEL_SECRET_RIGHTS=PPID:FD` and closes the inherited pipe. Its version-1
-descriptor must contain exactly one entry Cred (set 5, ordinal 0) with
-policy `kdf`. Missing or mismatched rights refuse launch with status 103.
+descriptor starts with that entry Cred (set 5, ordinal 0) with policy `kdf`,
+or with the first labelled record when no `Cred` is granted. Missing or
+mismatched rights refuse launch with status 103.
 There is no served Cred.
 
 Any other source text is live and takes policy `mac` or `kdf`. The
@@ -1048,17 +1067,39 @@ is tag 2, u16 length 48, the 16-byte instance and the 32-byte source binding.
 The shell zeroes the token file, requests and replies before freeing them.
 
 A version-2 descriptor for the Fleet controller holds two Creds, then the
-endpoint, region, bucket and prefix as `u32` length and bytes. Version-1
-records may follow, in any order and once each, with set 3 and policy `text`:
+endpoint, region, bucket and prefix as `u32` length and bytes. Labelled
+records may follow in either version, in any order:
 
-| Number | Text | Seat text index |
-|---:|---|---:|
-| 12 | Erase job, 1 to 2048 ASCII bytes | 4 |
-| 15 | Protected opener, exactly `1` | 5 |
+| Set | Number | Policy | Value |
+|---:|---|---|---|
+| 1 | any | `wrap` | 32-byte key |
+| 2 | any | one `tls_send(...)` | bearer |
+| 3 | see below | | |
+| 6 | any | `kdf` | permanent key document: empty `Token`, `never` |
+| 7 | 0, 1 | `kdf` | key document |
 
-Op 243 mode 1 reads them through fields 35 (length) and 36 (byte). An absent
-text has length zero. Any other record refuses launch, including checkpoint
-identity (17 to 19), whose key right Direct does not accept.
+Set 3 is a closed list. A bucket holder is a version-2 seat.
+
+| Number | Policy | Value | Seat | Read through |
+|---:|---|---|---|---|
+| 0 to 3 | `text` | endpoint, region, bucket, prefix | streamed | text 0 to 3 |
+| 10, 11, 13 | `fd` | data, control and object stream | streamed | op 242 roles 8 to 10 |
+| 12 | `text` | erase job, 1 to 2048 ASCII bytes | bucket holder | text 4 |
+| 15 | `text` | protected opener, exactly `1` | bucket holder | text 5 |
+| 16 | `sign(ed25519)` | checkpoint key, 48-byte PKCS#8 | bucket holder | op 242 mode 8 |
+| 17, 18 | `text` | deployment and tenant, 1 to 255 bytes | bucket holder | text 6, 7 |
+| 19 | `text` | the checkpoint key's public half in hex | bucket holder | text 8 |
+
+Numbers 16 to 19 come together, and 19 must match 16. A streamed seat has all
+three streams and its coordinates, no bucket Cred, and only a `--hirsel-wake`
+launch. Each stream is a distinct, connected, unnamed Unix stream above
+descriptor 7, written as a canonical decimal. The launch closes the streams
+no one takes.
+
+Op 243 mode 1 reads the texts through fields 35 (length) and 36 (byte). An
+absent text has length zero. Any other set, number, policy or value refuses
+launch, as does a repeated label. That includes the entry binding sets 4 and
+5. Labelled records need Linux.
 
 The global ELF function `hirsel_core_cred_fetch` marks support for op 223
 without adding an import slot. It takes the host C arguments
@@ -1110,6 +1151,67 @@ child policies and incorrect seed lengths return Invalid (2). Capacity
 (4) reports required and available bytes in `value` and `written` for
 either public room or child admission. Cancellation sets status 1.
 Failures leave the public buffer unchanged.
+
+## Sealed derivation and reusable agreement keys
+
+The global ELF function `hirsel_core_secret_derive_io` marks modes 1 to 7 of
+op 236. Call `hirsel_core_host_io(ctx, 236, key, operand, mode, site)`. The
+operand points to native u64 words. A star marks a pointer to a buffer header
+`[data, len, capacity]`, except `out*` in mode 1, which points to 20 bytes.
+
+| Mode | Operand words | Right | Result in `value` |
+|---:|---|---|---|
+| 1 HMAC-SHA1 | `data*, out*` | `mac` | 0 |
+| 2 HMAC-SHA1 verify | `data*, tag*` | `mac` or `verify` | 1 or 0 |
+| 3 digest | `alg, inner, prefix*, suffix*, uses*` | `digest` | Secret |
+| 4 Base64 | `prefix*, suffix*, uses*` | the child's uses | Secret |
+| 5 Argon2id | `salt*, kib, passes, lanes, len, uses*` | `kdf` | Secret |
+| 6 agreement key | `group, public*` | Random in `handle` | key |
+| 7 agree | `peer*, uses*` | agreement key | Secret |
+
+Mode 3 hashes prefix, value and suffix with MD5 (0) or SHA-256 (1). `inner`
+1 encodes the value as Base64 first. The child holds 16 or 32 bytes and
+cannot have `digest` or `kdf`. SHA-256 of the raw value alone is refused,
+because it equals the key HMAC-SHA256 uses for a long value.
+
+Mode 4 encodes prefix, value and suffix together. Its child may only hold
+`tls_send` scopes the parent already covers and a `redact` class wide enough
+for the encoded parent class. Prefix and suffix total at most 1024 bytes. A
+value over 2048 bytes is refused. The charge is always 4128 bytes, so it
+does not show the value's length.
+
+Mode 5 takes the limits of mode 0 and a `len` from 16 to 8160. It charges the
+child and the workspace, and wipes the workspace.
+
+Modes 3 to 5 take one step, and mode 5 takes another for each block
+compression. They return error 1 for a refusal and 2 for Capacity, with
+requested bytes in `value` and available bytes in `written`.
+
+Mode 6 takes the groups of op 237's shares: X25519 (0), P-256 (1) and P-384
+(2). It appends the public key and returns a key that mode 7 borrows any
+number of times. No outcome of mode 7 consumes it. The one-shot agreement
+and TLS schedule operations refuse it. Mode 7 refuses a shared secret that a
+TLS schedule already used, and a later schedule refuses one that mode 7
+released. While the key lives, other live shares keep 48 charged bytes per
+agreement for that check. Errors are those of op 237. Free the key with
+`hirsel_core_media_drop`.
+
+## Secret charges
+
+Seal and unwrap charge `round_up_8(patterns + len + 32)`. `patterns` counts 32
+for each `tls_send` and `mtls_client_id` pattern, plus the bytes of its name.
+Every narrow makes a new designation with a new handle and charges
+`round_up_8(patterns + 32)`. It keeps the charge of the sealed bytes held until
+the last designation of them drops. Direct copies the bytes for a narrow, so
+one over 4096 bytes that the program sealed also charges its copy. A granted
+secret never does, because the charge would show its length.
+
+A `file:` grant holds `tls_serve` alone, or any of `wrap`, `mac` or `verify`,
+`kdf`, `sign(ed25519)`, `tls_send` and `mtls_client_id`. An empty file refuses
+before `main` with exit 103.
+
+`srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
+uses as `traffic_import` does. Direct has no SRTP master-key import yet.
 
 ## Virtual process stops
 

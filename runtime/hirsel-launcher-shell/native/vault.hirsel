@@ -21,6 +21,9 @@ const vault_temp: Inline[u64, 1] = [0x2d77656e2e]
 
 const vault_session: Inline[u64, 3] = [0, 0, 0]
 
+// 0 is idle, 1 held and 2 quiet, then the saved and quiet terminal modes.
+const line_state: Inline[u64, 21] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
 @private_kernel
 fn vault_dir(base: u64, name: u64, create: bool, strict: bool) -> u64 noalloc {
     let mut fd = os_open(base, name, 3, 6)
@@ -193,6 +196,210 @@ fn vault_key(dst: u64, create: bool) -> u64 noalloc {
 }
 
 @private_kernel
+fn line_set(modes: u64) -> u64 noalloc {
+    let mut rc = line_modes(modes, true)
+    while rc == 0 - 4 {
+        rc = line_modes(modes, true)
+    }
+    rc
+}
+
+// Drop unread input and restore the saved modes, even from the background.
+@private_kernel
+fn line_restore(saved: u64) -> u64 noalloc {
+    let mask = [1 << 21]
+    let old = rt.stack_alloc(8, 8)
+    let blocked = c.hirsel_core_host_rt_sigprocmask(0, rt.ptr(mask), old)
+    let mut rc = line_set(saved)
+    if rc == 0 {
+        rc = line_flush()
+    }
+    if blocked == 0 {
+        let prior = c.hirsel_core_host_rt_sigprocmask(2, old, 0)
+    }
+    rc
+}
+
+// Restore only the modes this process set, then end as the signal would.
+@private_kernel
+fn line_signal(sig: i32) noalloc {
+    let state = rt.global(line_state)
+    if rt.atomic_load64(state, Acquire) == 2 {
+        let live = rt.stack_alloc(80, 8)
+        rt.zero(live, 80)
+        let mut ok = line_modes(live, false) == 0
+        let mut i = 0
+        while ok && i < 80 {
+            let changed = rt.load32(live + i) ^ rt.load32(state + 88 + i)
+            ok = (changed & line_transient(i)) == changed
+            i = i + 4
+        }
+        if ok {
+            let restored = line_restore(state + 8)
+        }
+    }
+    let action = rt.stack_alloc(152, 8)
+    rt.zero(action, 152)
+    let none = [0]
+    let reset = c.sigaction(sig, action, 0)
+    let raised = c.raise(sig)
+    let opened = c.hirsel_core_host_rt_sigprocmask(2, rt.ptr(none), 0)
+    line_exit(128 + rt.u64(sig))
+}
+
+// Handle HUP, INT, QUIT and TERM where their action is the default.
+@private_kernel
+fn line_handlers(install: bool, prior: u64) -> bool noalloc {
+    let action = rt.stack_alloc(152, 8)
+    let live = rt.stack_alloc(152, 8)
+    rt.zero(action, 152)
+    rt.store64(action, rt.ptr(line_signal))
+    let mut ok = true
+    let mut i = 0
+    while i < 4 {
+        let sig = if i == 3 {
+            15i32
+        } else {
+            rt.i32(i + 1)
+        }
+        let row = prior + i * 160
+        if c.sigaction(sig, 0, live) != 0i32 {
+            ok = false
+        } else if install && rt.load64(live) == 0 {
+            if c.sigaction(sig, action, row + 8) == 0i32 {
+                rt.store64(row, 1)
+            } else {
+                ok = false
+            }
+        } else if !install && rt.load64(row) != 0 && rt.load64(live) == rt.ptr(line_signal) {
+            ok = c.sigaction(sig, row + 8, 0) == 0i32 && ok
+        }
+        i = i + 1
+    }
+    ok
+}
+
+// Read one line without its end. Zero is an empty, overlong or ended line.
+// The watch's signal handler only sets a flag, on any thread, so look for it.
+@private_kernel
+fn line_input(data: u64, limit: u64, saved: u64) -> u64 noalloc {
+    let erase = line_key(saved, 0)
+    let kill = line_key(saved, 1)
+    let eof = line_key(saved, 2)
+    let buf = rt.stack_alloc(256, 8)
+    let mut n = 0
+    let mut lost = false
+    let mut done = false
+    let mut ok = true
+    while !done {
+        let ready = [1 << 32]
+        let waited = c.hirsel_core_host_poll(rt.ptr(ready), 1, 250)
+        let count = if waited == 0 {
+            0 - 4
+        } else if failed(waited) {
+            waited
+        } else {
+            c.hirsel_core_host_read(0, buf, 256)
+        }
+        if rt.atomic_load64(rt.global(stopped), Acquire) != 0 {
+            ok = false
+            done = true
+        } else if failed(count) {
+            let code = 0 - count
+            if code != 4 && code != 11 && code != 35 {
+                ok = false
+                done = true
+            }
+        } else {
+            done = count == 0
+            let mut i = 0
+            while !done && i < count {
+                let b = rt.load8(buf + i)
+                if b == 10 {
+                    done = true
+                    if n > 0 && rt.load8(data + n - 1) == 13 {
+                        n = n - 1
+                    }
+                    let newline = [10]
+                    let wrote = c.hirsel_core_host_write(0, rt.ptr(newline), 1)
+                } else if b == eof {
+                    done = true
+                } else if b == erase {
+                    let mut more = !lost
+                    let mut j = 0
+                    while more && n != 0 && j < 4 {
+                        n = n - 1
+                        more = (rt.load8(data + n) & 192) == 128
+                        j = j + 1
+                    }
+                } else if b == kill {
+                    n = 0
+                    lost = false
+                } else if n < 1025 {
+                    rt.store8(data + n, b)
+                    n = n + 1
+                } else {
+                    lost = true
+                }
+                i = i + 1
+            }
+        }
+    }
+    rt.wipe(buf, 256)
+    if ok && !lost && n <= limit {
+        n
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn line_read(data: u64, limit: u64, state: u64) -> u64 noalloc {
+    let saved = state + 8
+    let quiet = state + 88
+    rt.zero(saved, 80)
+    let mut n = 0
+    if line_modes(saved, false) == 0 {
+        rt.copy(quiet, saved, 80)
+        line_quiet(quiet)
+        let prior = rt.stack_alloc(640, 8)
+        rt.zero(prior, 640)
+        if line_handlers(true, prior) {
+            rt.atomic_store64(state, 2, Release)
+            if line_set(quiet) == 0 {
+                n = line_input(data, limit, saved)
+                if line_restore(saved) != 0 {
+                    n = 0
+                }
+            }
+            rt.atomic_store64(state, 1, Release)
+        }
+        if !line_handlers(false, prior) {
+            n = 0
+        }
+    }
+    n
+}
+
+@private_kernel
+fn vault_line(body: u64) -> u64 noalloc {
+    let limit = rt.load64(body)
+    let state = rt.global(line_state)
+    rt.wipe(body, 8)
+    let mut n = 0
+    if limit > 0 && limit <= 1024 && rt.atomic_cas64(state, 0, 1, Acquire) == 0 {
+        n = line_read(body, limit, state)
+        rt.wipe(body + n, 1032 - n)
+        rt.atomic_store64(state, 0, Release)
+    }
+    if n == 0 {
+        0 - 13
+    } else {
+        n
+    }
+}
+
+@private_kernel
 fn vault_packet(data: u64) -> u64 noalloc {
     // The main unit holds one directory lock from selection through publish
     // or delivery. Paths after selection are single components under held fds.
@@ -221,6 +428,9 @@ fn vault_packet(data: u64) -> u64 noalloc {
             rc = control_clock(body)
         } else if op == 18 {
             rc = vault_input()
+            if n == 8 && rc != 0 {
+                rc = vault_line(body)
+            }
         } else if dir != 0 {
             if op == 5 {
                 close_fd(values)

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -26,6 +27,10 @@ extern Word hirsel_core_secret_share(Word, Word);
 extern void hirsel_core_secret_drop(Word, Word);
 extern Outcome hirsel_core_secret_derive_hmac_sha256(Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_jws_hmac_sign(Word, Word, Buffer *, unsigned char *, Word, Word);
+extern Outcome hirsel_core_provide_random_tape(Word, Buffer *, Word);
+extern Outcome hirsel_core_secret_sign(Word, Word, Word, Word, Buffer *, Buffer *, Word);
+extern Outcome hirsel_core_net_split(Word, Word, Word);
+extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
@@ -213,17 +218,151 @@ static uint8_t controller(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// RFC 8032 section 7.1 test 1.
+static const unsigned char pkcs8[48] = {
+    0x30,0x2e,0x02,0x01,0x00,0x30,0x05,0x06,0x03,0x2b,0x65,0x70,0x04,0x22,0x04,0x20,
+    0x9d,0x61,0xb1,0x9d,0xef,0xfd,0x5a,0x60,0xba,0x84,0x4a,0xf4,0x92,0xec,0x2c,0xc4,
+    0x44,0x49,0xc5,0x69,0x7b,0x32,0x69,0x19,0x70,0x3b,0xac,0x03,0x1c,0xae,0x7f,0x60};
+static const char signer[] = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+
 typedef struct { Word label; const char *policy, *text; Word claimed; } Record;
 static size_t append(unsigned char *wire, size_t at, Record r) {
     uint16_t k = strlen(r.policy);
-    uint32_t n = r.claimed ? r.claimed : strlen(r.text);
-    Word label = 3UL << 32 | r.label;
+    size_t size = r.text == (const char *)pkcs8 ? sizeof pkcs8 : strlen(r.text);
+    uint32_t n = r.claimed ? r.claimed : size;
+    Word label = r.label >> 32 ? r.label : 3UL << 32 | r.label;
     memcpy(wire + at, &label, 8);
     memcpy(wire + at + 8, &k, 2);
     memcpy(wire + at + 10, r.policy, k);
     memcpy(wire + at + 10 + k, &n, 4);
-    memcpy(wire + at + 14 + k, r.text, strlen(r.text));
-    return at + 14 + k + strlen(r.text);
+    memcpy(wire + at + 14 + k, r.text, size);
+    return at + 14 + k + size;
+}
+
+static int launch(Word *input, Word *names, const unsigned char *wire, size_t n, Entry body) {
+    int pair[2];
+    assert(!pipe(pair) && write(pair[1], wire, n) == (ssize_t)n && !close(pair[1]));
+    char env[64];
+    snprintf(env, sizeof env, "%d:%d", getppid(), pair[0]);
+    assert(!setenv(RIGHTS, env, 1));
+    int status = hirsel_core_os_run(input, (Word)names, body);
+    assert(!getenv(RIGHTS) && fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+    return status;
+}
+
+static Word claim(Word ctx, Word index, Word role, uint8_t mode) {
+    Outcome r = hirsel_core_host_io(ctx, 242, index, role, mode, 0);
+    assert(!r.status && !r.error && !r.written);
+    return r.value;
+}
+
+#define SET(set, number) ((Word)(set) << 32 | (number))
+#define WRAP_A "0123456789abcdef0123456789abcdef"
+#define WRAP_B "fedcba9876543210fedcba9876543210"
+static const Word public[] = {SET(1, 5), SET(2, 9), SET(1, 6)};
+
+static uint8_t labelled(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Word held[3];
+    for (Word i = 0; i < 3; ++i) {
+        assert(claim(ctx, i, 0, 7) == public[i]);
+        held[i] = claim(ctx, i, 0, 6);
+        assert(held[i] && (!i || held[i] != held[i - 1]));
+        hirsel_core_secret_drop(ctx, held[i]);
+        assert(claim(ctx, i, 0, 6) == held[i]);
+        hirsel_core_secret_drop(ctx, held[i]);
+        assert(!claim(ctx, i, 1, 6) && !claim(ctx, i, 1, 7));
+        assert(!claim(ctx, public[i], 0, 8) && !claim(ctx, public[i], 1, 8));
+    }
+    assert(!claim(ctx, 3, 0, 6) && !claim(ctx, 3, 0, 7) && !claim(ctx, UINT64_MAX, 0, 6));
+    Word key = claim(ctx, SET(3, 16), 0, 8), dns = claim(ctx, SET(6, 2), 1, 8);
+    Word fresh = claim(ctx, SET(7, 0), 1, 8);
+    assert(key && dns && fresh && key != dns && dns != fresh);
+    assert(!claim(ctx, SET(3, 16), 1, 8) && !claim(ctx, SET(6, 2), 0, 8));
+    const Word absent[] = {SET(6, 3), SET(7, 1), SET(3, 17), SET(5, 0), SET(5, 1), 16, 0};
+    for (unsigned i = 0; i < sizeof absent / sizeof *absent; ++i)
+        assert(!claim(ctx, absent[i], 0, 8) && !claim(ctx, absent[i], 1, 8));
+    for (Word i = 0; i < 2; ++i) {
+        unsigned char a[16], b[16];
+        Buffer id = {a, 0, 16}, token = {b, 0, 16};
+        Word args[] = {(Word)&id, (Word)&token, 0, 0, 0};
+        assert(FETCH(key).error == 6 && FETCH(held[0]).error == 6);
+        Outcome r = FETCH(i ? fresh : dns);
+        assert(!r.status && !r.error && r.value && id.len == 2);
+        assert(!memcmp(a, i ? "ID" : "WK", 2) && token.len == 3 * i && !memcmp(b, "abc", token.len));
+        hirsel_core_secret_drop(ctx, r.value);
+    }
+    unsigned char sig[64], expected[64];
+    const char hex[] = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155"
+                       "5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+    for (unsigned i = 0; i < 64; ++i) assert(sscanf(hex + 2 * i, "%2hhx", expected + i) == 1);
+    Buffer empty = {0}, room = {sig, 0, 64};
+    Word random = hirsel_core_provide_random_tape(ctx, &room, 0).value;
+    assert(random);
+    Outcome r = hirsel_core_secret_sign(ctx, key, 0, random, &empty, &room, 0);
+    assert(!r.status && !r.error && room.len == 64 && !memcmp(sig, expected, 64));
+    hirsel_core_secret_drop(ctx, key);
+    const char *texts[] = {"deployment", "caf\xc3\xa9", signer};
+    for (Word i = 0; i < 3; ++i) {
+        size_t n = strlen(texts[i]);
+        assert(hirsel_core_host_io(ctx, 243, 35, 6 + i, 1, 0).value == n);
+        for (size_t j = 0; j <= n; ++j)
+            assert(hirsel_core_host_io(ctx, 243, 36, (6 + i) << 32 | j, 1, 0).value == (unsigned char)texts[i][j]);
+    }
+    return 0;
+}
+
+static int peers[3];
+static uint8_t streamed(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(!claim(ctx, 0, 0, 4) && !claim(ctx, 0, 0, 5) && !claim(ctx, 1, 8, 2));
+    for (Word i = 0; i < 4; ++i)
+        assert(hirsel_core_host_io(ctx, 243, 35, i, 1, 0).value == strlen(coords[i]));
+    // Leave the object stream for launch cleanup to close.
+    for (Word i = 0; i < 2; ++i) {
+        Word s = claim(ctx, 0, 8 + i, 2);
+        assert(s && !claim(ctx, 0, 8 + i, 2));
+        Buffer byte = {(unsigned char *)"dc" + i, 1, 0}, empty = {0};
+        Outcome halves = hirsel_core_net_split(ctx, s, 0);
+        Outcome r = hirsel_core_host_send_pair(ctx, halves.written, &byte, &empty, 0, 0, 0, 0);
+        char got;
+        assert(!r.status && !r.error && read(peers[i], &got, 1) == 1 && got == "dc"[i]);
+    }
+    return 0;
+}
+
+// Coordinates and streams of a journal seat, which holds no bucket Cred.
+static void journal_rights(void) {
+    Word flag[] = {(Word)"--hirsel-wake", 13};
+    for (int test = 0; test < 7; ++test) {
+        int fds[3];
+        char names[3][16];
+        for (int i = 0; i < 3; ++i) {
+            int pair[2];
+            assert(!(test == 5 && i == 2 ? pipe(pair) : socketpair(AF_UNIX, SOCK_STREAM, 0, pair)));
+            fds[i] = fcntl(pair[0], F_DUPFD, test == 6 && i == 2 ? 3 : 20);
+            peers[i] = pair[1];
+            assert(fds[i] > 0 && !close(pair[0]));
+            snprintf(names[i], sizeof names[i], "%d", fds[test == 2 && i == 2 ? 1 : i]);
+        }
+        const Record records[] = {
+            {0, "text", coords[0], 0}, {10, "fd", names[0], 0}, {1, "text", coords[1], 0},
+            {2, "text", coords[2], 0}, {3, "text", coords[3], 0}, {11, "fd", names[1], 0},
+            {13, "fd", names[2], 0}, {12, "text", coords[4], 0}};
+        unsigned char wire[1024] = {1};
+        size_t at = 1;
+        for (int i = 0; i < 7 - (test == 1) + (test == 3); ++i) at = append(wire, at, records[i]);
+        Word input[40] = {1048576, [1]=(Word)flag, [2]=test != 4};
+        assert(launch(input, NULL, wire, at, test ? unreachable : streamed) == (test ? 103 : 0));
+        char end;
+        for (int i = 0; i < 3; ++i) {
+            if (!test) {
+                assert(!read(peers[i], &end, 1));
+                assert(fcntl(fds[i], F_GETFD) == -1 && errno == EBADF);
+            } else close(fds[i]);
+            close(peers[i]);
+        }
+    }
 }
 
 static void fleet_rights(void) {
@@ -232,7 +371,7 @@ static void fleet_rights(void) {
     Word row[] = {(Word)"credential", 10, (Word)"sealed:fleet_control_write", 26, (Word)"kdf", 3};
     Word input[40] = {1048576, [5]=2, [7]=(Word)params, [8]=2, [9]=(Word)net, [10]=1,
                       [25]=(Word)row, [26]=1};
-    const char worker[] = "{\"AccessKeyId\":\"WK\",\"SecretAccessKey\":\"worker\",\"Token\":\"\",\"Expiration\":\"never\"}";
+    static const char worker[] = "{\"AccessKeyId\":\"WK\",\"SecretAccessKey\":\"worker\",\"Token\":\"\",\"Expiration\":\"never\"}";
     static char job[2050];
     memset(job, 'a', 2049);
     const Record job_text = {12, "text", coords[4], 0}, opener = {15, "text", coords[5], 0};
@@ -250,7 +389,33 @@ static void fleet_rights(void) {
         {{17, "text", "deployment", 0}, {18, "text", "tenant", 0}},
         {{0, "text", "https://other.invalid", 0}},
     };
-    for (int test = 0; test < 7 + (int)(sizeof extra / sizeof *extra); ++test) {
+    const Record key = {16, "sign(ed25519)", (const char *)pkcs8, 0}, deployment = {17, "text", "deployment", 0};
+    const Record tenant = {18, "text", "caf\xc3\xa9", 0}, checked = {19, "text", signer, 0};
+    const Record wrap = {SET(1, 5), "wrap", WRAP_A, 0}, dns = {SET(6, 2), "kdf", worker, 0};
+    // Case 0 is accepted. Private rows between public ones leave no index gap.
+    const Record labels[][9] = {
+        {key, wrap, dns, {SET(2, 9), "tls_send(api.test)", "bearer", 0}, tenant,
+         {SET(7, 0), "kdf", session, 0}, checked, {SET(1, 6), "wrap", WRAP_B, 0}, deployment},
+        {wrap, wrap},
+        {dns, dns},
+        {key, key, deployment, tenant, checked},
+        {key, deployment, tenant},
+        {deployment, tenant, checked},
+        {key, deployment, tenant, {19, "text", "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511b", 0}},
+        {{16, "mac", (const char *)pkcs8, 0}, deployment, tenant, checked},
+        {{SET(1, 5), "wrap", "0123456789abcdef0123456789abcde", 0}},
+        {{SET(1, 5), "mac", WRAP_A, 0}},
+        {{SET(2, 9), "tls_send(api.test) mac", "bearer", 0}},
+        {{SET(6, 2), "kdf", session, 0}},
+        {{SET(6, 2), "text", worker, 0}},
+        {{SET(7, 2), "kdf", worker, 0}},
+        {{SET(4, 0), "sign(ed25519)", (const char *)pkcs8, 0}},
+        {{SET(5, 2), "kdf", worker, 0}},
+        {{SET(8, 0), "kdf", worker, 0}},
+        {{10, "fd", "20", 0}},
+    };
+    const int old = 7 + sizeof extra / sizeof *extra;
+    for (int test = 0; test < old + (int)(sizeof labels / sizeof *labels); ++test) {
         unsigned char wire[4096] = {2};
         size_t at = 1;
         for (Word i = 0; i < 2; ++i) {
@@ -269,25 +434,23 @@ static void fleet_rights(void) {
             memcpy(wire + at + 4, coords[i], n);
             at += 4 + n;
         }
-        for (int i = 0; test >= 7 && i < 2 && extra[test - 7][i].text; ++i)
+        for (int i = 0; test >= 7 && test < old && i < 2 && extra[test - 7][i].text; ++i)
             at = append(wire, at, extra[test - 7][i]);
+        for (int i = 0; test >= old && i < 9 && labels[test - old][i].text; ++i)
+            at = append(wire, at, labels[test - old][i]);
         texts = test == 7 ? 6 : 4;
         if (test == 3) --at;
         if (test == 4) ++at;
         row[3] = test == 5 ? 25 : 26;
         input[5] = test == 6 ? 0 : 2;
-        int pair[2];
-        assert(!pipe(pair) && write(pair[1], wire, at) == (ssize_t)at && !close(pair[1]));
-        char env[64];
-        snprintf(env, sizeof env, "%d:%d", getppid(), pair[0]);
-        assert(!setenv(RIGHTS, env, 1));
-        assert(hirsel_core_os_run(input, (Word)names, test && test != 7 ? unreachable : controller) == (test && test != 7 ? 103 : 0));
-        assert(!getenv(RIGHTS) && fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
+        Entry body = test == old ? labelled : test && test != 7 ? unreachable : controller;
+        assert(launch(input, names, wire, at, body) == (body == unreachable ? 103 : 0));
     }
 }
 
 int main(void) {
     fleet_rights();
+    journal_rights();
     Word params[][2] = {{2, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"aws", 3};
     Word row[] = {(Word)"aws", 3, (Word)"sealed:TEST", 11, (Word)"kdf", 3};
@@ -326,6 +489,6 @@ int main(void) {
         assert(!hirsel_core_os_run(input, (Word)names, exercise));
         assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     }
-    puts("Sealed Cred launch, fetch, cancellation, Room, expiry, admission and opaque KDF passed");
+    puts("Sealed Cred launch, labelled rights, seat streams, fetch, cancellation, Room, expiry, admission and opaque KDF passed");
     return 0;
 }

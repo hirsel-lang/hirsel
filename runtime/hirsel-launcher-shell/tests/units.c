@@ -1,11 +1,18 @@
 // Independent consumer of the private ABI. No link-time kernel references.
+#define _GNU_SOURCE
 #include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -220,4 +227,101 @@ void launcher_unit_laws(Slot *slots, W cpus, W view, W file) {
     alarm(0);
     assert(!pthread_barrier_destroy(&barrier) && !pthread_key_delete(key));
     puts("two concurrent kernel units, loans, join, failure, cancellation, isolation and teardown passed");
+}
+
+static int master, slave;
+
+static bool vault_line(Slot *slots, W n, W limit, const char *expected) {
+    static union { Byte b[65824]; W w[8228]; } p;
+    memset(&p,0,sizeof p);
+    memcpy(p.b,"HIRSEL_VAULT__01",16);
+    p.w[2] = 18;
+    p.w[3] = n;
+    p.w[36] = limit;
+    W buf[] = {(W)&p,sizeof p,sizeof p}, *arg = buf, out[3] = {0};
+    Reply r = slots[26](out,&arg);
+    assert(!r.fault);
+    if (!expected) {
+        for (size_t i=288; i<sizeof p; i++) assert(!p.b[i]);
+        return out[0] == 1;
+    }
+    size_t len = strlen(expected);
+    return !out[0] && out[1] == 288+len && !memcmp(p.b+288,expected,len);
+}
+
+// Type once echo is off, or signal the whole process if there is no text.
+static void *type(void *text) {
+    struct termios modes;
+    do {
+        usleep(1000);
+        assert(!tcgetattr(slave,&modes));
+    } while (modes.c_lflag & ECHO);
+    if (!text) {
+        assert(!kill(getpid(),SIGTERM));
+        return NULL;
+    }
+    assert(write(master,text,strlen(text)) == (ssize_t)strlen(text));
+    return NULL;
+}
+
+static void typed(Slot *slots, char *text, W limit, const char *expected) {
+    struct termios before, after;
+    memset(&before,0,sizeof before);
+    memset(&after,0,sizeof after);
+    assert(!tcgetattr(slave,&before) && (before.c_lflag & ECHO));
+    pthread_t writer;
+    assert(!pthread_create(&writer,NULL,type,text));
+    assert(vault_line(slots,8,limit,expected) && !pthread_join(writer,NULL));
+    assert(!tcgetattr(slave,&after) && !memcmp(&before,&after,sizeof before));
+    char echo[64];
+    assert(read(master,echo,sizeof echo) == 2 && !memcmp(echo,"\r\n",2));
+}
+
+void launcher_vault_laws(Slot *slots) {
+    int saved = dup(0), channel[2];
+    assert(saved >= 0 && !pipe(channel) && write(channel[1],"q",1) == 1);
+    alarm(30);
+    assert(dup2(channel[0],0) == 0 && vault_line(slots,8,64,""));
+    char b;
+    assert(read(0,&b,1) == 1 && b == 'q');
+    assert(!close(0) && vault_line(slots,8,64,NULL));
+
+    master = posix_openpt(O_RDWR|O_NOCTTY);
+    assert(master > 0 || (master = dup(master)) > 0);
+    assert(!grantpt(master) && !unlockpt(master));
+    slave = open(ptsname(master),O_RDWR|O_NOCTTY);
+    assert(slave >= 0 && dup2(slave,0) == 0);
+    assert(vault_line(slots,0,0,NULL) && vault_line(slots,8,1025,NULL));
+    typed(slots,"correct horse\n",13,"correct horse");
+    typed(slots,"correct horse\n",12,NULL);
+    typed(slots,"\n",64,NULL);
+
+    struct termios before, after;
+    memset(&before,0,sizeof before);
+    memset(&after,0,sizeof after);
+    assert(!tcgetattr(slave,&before));
+    // The watch's handler cancels the read; the default action ends the process.
+    for (int unhandled=0; unhandled<2; unhandled++) {
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (!pid) {
+            pthread_t writer;
+            alarm(10);
+            if (unhandled) assert(signal(SIGTERM,SIG_DFL) != SIG_ERR);
+            assert(!pthread_create(&writer,NULL,type,NULL));
+            _exit(!vault_line(slots,8,64,NULL));
+        }
+        int status;
+        assert(waitpid(pid,&status,0) == pid);
+        assert(unhandled ? WIFSIGNALED(status) && WTERMSIG(status) == SIGTERM : !status);
+        assert(!tcgetattr(slave,&after) && !memcmp(&before,&after,sizeof before));
+    }
+    alarm(0);
+    assert(dup2(saved,0) == 0);
+    close(saved);
+    close(slave);
+    close(master);
+    close(channel[0]);
+    close(channel[1]);
+    puts("vault line input, limits, pipe passthrough and terminal restoration passed");
 }

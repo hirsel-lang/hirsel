@@ -360,6 +360,26 @@ pass. One timer covers the nearer limit. When it fires, the launcher writes the
 `timeout:` line, stops the processes it started and exits 71, whatever the compiler
 threads are doing. Changing a note takes no system call.
 
+## Sealed line input
+
+A 65,824-byte slot 26 buffer starting `HIRSEL_VAULT__01` carries an operation
+at 16, a payload length at 24, a name at 32 and the payload at 288. Operation
+18 prepares sealed input from descriptor 0. Its eight-byte payload is a limit
+from 1 to 1024.
+
+| Descriptor 0 | Result |
+|---|---|
+| Terminal | 288 plus the line length, with the line at 288 |
+| No terminal | 288. Nothing was read, so the caller reads the exact bytes itself |
+
+The terminal read turns echo off, then drops unread input and restores the
+saved modes on return and on HUP, INT, QUIT or TERM. A signal with the default
+action still ends the process. One caught by the launcher's watch cancels the
+read. Other handlers and ignored signals are left alone.
+An empty line, end of input, a line over the limit, a closed descriptor or
+any terminal error refuses and wipes the payload. An empty payload only
+checks that descriptor 0 is not a terminal.
+
 ## Local Fleet clients
 
 The prepared CLI verifies the installed helper digest, then uses slot 16

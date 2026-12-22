@@ -24,6 +24,7 @@ extern struct {
 extern void hirsel_core_boot(char **, void *, void *);
 extern W hirsel_core_slot_laws(void);
 extern void launcher_unit_laws(Slot *, W, W, W);
+extern void launcher_vault_laws(Slot *);
 
 #define CALL(i, ...) invoke(i, (W[]){0, ##__VA_ARGS__, 0, 0, 0, 0, 0, 0} + 1)
 #define ARG(x) ((W)&(x))
@@ -384,6 +385,7 @@ int main(int argc, char **argv, char **envp) {
     CALL(4);
     W live_view = ok();
     launcher_unit_laws(hirsel_launcher_abi.slot, cpus, live_view, file);
+    launcher_vault_laws(hirsel_launcher_abi.slot);
     assert(fcntl((int)file,F_GETFD) == FD_CLOEXEC);
     CALL(23,live_view,0);
     assert(ok());

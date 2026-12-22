@@ -148,6 +148,83 @@ static void failures(Word ctx) {
     consumed(ctx, id);
 }
 
+static Word reusable(Word ctx, const char *scalar) {
+    uint8_t bytes[32], point[32];
+    hex(bytes, scalar);
+    Buffer tape = {bytes, 32, 0}, out = {point, 0, 32};
+    Word rng = ok(hirsel_core_provide_random_tape(ctx, &tape, 0));
+    Word args[] = {0, (Word)&out};
+    refused(hirsel_core_host_io(ctx, 236, 0, args, 6, 0), 1);
+    Word id = ok(hirsel_core_host_io(ctx, 236, rng, args, 6, 0));
+    assert(id && out.len == 32 && !memcmp(point, scalar == alice ? point_a : point_b, 32));
+    return id;
+}
+
+static Outcome again(Word ctx, Word id, Buffer *peer, Buffer *policy) {
+    Buffer *args[] = {peer, policy};
+    return hirsel_core_host_io(ctx, 236, id, args, 7, 0);
+}
+
+static void reuse(Word ctx) {
+    uint8_t zero[32] = {0}, tag[32], expected[32];
+    Buffer low = {zero, 32, 0}, data = {"agreement", 9, 0};
+    hex(expected, "ff0ac2f7b8cd6fe1dec8a494cd2fad72bc50b200e09b51ec6408e89d99dae5f3");
+    Word key = reusable(ctx, alice);
+    // No failure or one-shot operation may consume the key.
+    refused(again(ctx, key, &low, &mac), 2);
+    refused(again(ctx, key, &b, &(Buffer){"wrap", 4, 0}), 2);
+    refused(again(ctx, key, &b, NULL), 1);
+    refused(agree(ctx, key, &b, &mac), 1);
+    refused(schedule(ctx, key, &b, 0), 2);
+    assert(hirsel_core_limit_enter(ctx, 111).ptr);
+    Outcome r = again(ctx, key, &b, &mac);
+    assert(!r.status && r.error == 4 && r.value == 112 && r.written == 111);
+    hirsel_core_limit_exit(ctx);
+    for (int i = 0; i < 2; i++) {
+        Word shared = ok(again(ctx, key, &b, &mac));
+        assert(!ok(hirsel_core_secret_hmac_sha256(ctx, shared, &data, tag, 0)));
+        assert(!memcmp(tag, expected, 32));
+        hirsel_core_secret_drop(ctx, shared);
+    }
+    // A one-shot share is not reusable, and stays usable.
+    Word once = share(ctx, alice);
+    refused(again(ctx, once, &b, &mac), 1);
+    Word shared = ok(again(ctx, key, &b, &mac));
+    hirsel_core_secret_drop(ctx, shared);
+    refused(schedule(ctx, once, &b, 0), 3); // This key already released the same secret.
+    once = share(ctx, alice);
+    hirsel_core_media_drop(ctx, key);
+    refused(again(ctx, key, &b, &mac), 1);
+
+    key = reusable(ctx, alice);
+    Word client = ok(schedule(ctx, once, &b, 0));
+    refused(again(ctx, key, &b, &mac), 1);
+    shared = ok(again(ctx, key, &a, &mac));
+    hirsel_core_secret_drop(ctx, shared);
+    hirsel_core_media_drop(ctx, client);
+    hirsel_core_media_drop(ctx, key);
+}
+
+// Each side computes the P-384 secret from the other's point, one with a
+// reusable key and one with a share.
+static void p384(Word ctx) {
+    uint8_t scalars[96], points[2][97], tags[2][32];
+    for (unsigned i = 0; i < 96; i++) scalars[i] = 1 + i;
+    Buffer tape = {scalars, 96, 0}, data = {"agreement", 9, 0};
+    Buffer out[] = {{points[0], 0, 97}, {points[1], 0, 97}};
+    Word rng = ok(hirsel_core_provide_random_tape(ctx, &tape, 0));
+    Word args[] = {2, (Word)&out[0]};
+    Word key = ok(hirsel_core_host_io(ctx, 236, rng, args, 6, 0));
+    Word once = ok(hirsel_core_secret_key_share(ctx, rng, 2, &out[1], 0));
+    Word shared[] = {ok(again(ctx, key, &out[1], &mac)), ok(agree(ctx, once, &out[0], &mac))};
+    for (unsigned i = 0; i < 2; i++) {
+        assert(!ok(hirsel_core_secret_hmac_sha256(ctx, shared[i], &data, tags[i], 0)));
+        hirsel_core_secret_drop(ctx, shared[i]);
+    }
+    assert(!memcmp(tags[0], tags[1], 32));
+    hirsel_core_media_drop(ctx, key);
+}
+
 static void retirement(Word ctx) {
     Word anchor = share(ctx, bob), ids[17];
     for (unsigned i = 0; i < 17; i++) ids[i] = share(ctx, alice);
@@ -177,6 +254,8 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     agreement(ctx);
     failures(ctx);
+    reuse(ctx);
+    p384(ctx);
     retirement(ctx);
     runs++;
     return 0;
@@ -187,6 +266,6 @@ int main(void) {
     hex(point_b, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
     Word tasks[] = {9, 0}, input[40] = {1048576, [5]=512, [7]=(Word)tasks, [8]=1};
     assert(!hirsel_core_os_run(input, 0, exercise) && runs == 1);
-    puts("Direct X25519 agreement, ownership, refusals and TLS schedule exclusion passed");
+    puts("Direct X25519 agreement, reusable keys, ownership, refusals and TLS schedule exclusion passed");
     return 0;
 }
