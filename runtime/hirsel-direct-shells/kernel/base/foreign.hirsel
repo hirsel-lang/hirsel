@@ -110,11 +110,17 @@ pub fn hirsel_core_foreign_stack(thunk: fn(u64) -> u64, args: u64, tag: u8) -> u
 }
 
 // The task owns its frame through delivery. The run lock serializes
-// cancellation and dequeue. A helper owns a dequeued frame until its
-// completion store. Shielded releases never publish a cancellation slot.
+// cancellation, dequeue and completion. Shielded releases never publish
+// a cancellation slot.
 struct ForeignJob {
     invoke: fn(u64) -> u64, args: u64, tag: u64, value: u64,
-    done: u64, cancel_slot: u64, prev: u64, next: u64
+    wait: u64, cancel_slot: u64, prev: u64, next: u64
+}
+// The first three words are a wait predicate with no clock. The producer
+// signals it under a lock that the waiter takes before leaving its frame.
+struct ForeignWait {
+    ready: u64, clock: u64, deadline: u64, ctx: u64, next: u64,
+    cleanup: Inline[u64,6]
 }
 struct ForeignPool {
     lock: u64, ticket: u64, closing: u64, first: u64, last: u64,
@@ -151,18 +157,42 @@ fn unlink_foreign(pool: u64, job: u64) noalloc {
     }
 }
 
+// A request cannot end an issued call, so it must not make the task
+// runnable. An empty cleanup state hides it until the predicate is set.
+@private_kernel
+fn park_foreign(ctx: u64, wait: u64) noalloc {
+    let cleanup = rt.load64(ctx + 184)
+    rt.store64(ctx + 184, wait + rt.offset_of(ForeignWait, cleanup))
+    while rt.atomic_load64(wait, Acquire) == 0 {
+        park_word(ctx, wait, 0xffffffffffffffff)
+    }
+    rt.store64(ctx + 184, cleanup)
+}
+
+// Returns the worker pool to notify once the caller's lock is free.
+@private_kernel
+fn signal_foreign(wait: u64, ready: u64) -> u64 noalloc {
+    let ctx = rt.load64(wait + rt.offset_of(ForeignWait, ctx))
+    rt.atomic_store64(wait, ready, Release)
+    notify_ready(ctx, 0)
+}
+
 @private_kernel
 fn cancel_task(child: u64) noalloc {
     let pool = foreign_pool(child)
     lock(pool)
     rt.atomic_store8(child + 176, 1, Release)
-    notify_unit(child)
     let job = rt.load64(foreign_state(child))
-    if job != 0 {
+    let owed = if job == 0 {
+        notify_ready(child, 0)
+    } else {
         unlink_foreign(pool, job)
-        rt.atomic_store64(job + rt.offset_of(ForeignJob, done), 2, Release)
+        signal_foreign(rt.load64(job + rt.offset_of(ForeignJob, wait)), 2)
     }
     unlock(pool)
+    if owed != 0 {
+        notify_pool(owed)
+    }
     promote_task(child)
 }
 
@@ -183,7 +213,12 @@ fn foreign_helper(pool: u64) -> u64 noalloc {
         unlock(pool)
         if job != 0 {
             invoke_foreign(job)
-            rt.atomic_store64(job + rt.offset_of(ForeignJob, done), 1, Release)
+            lock(pool)
+            let owed = signal_foreign(rt.load64(job + rt.offset_of(ForeignJob, wait)), 1)
+            unlock(pool)
+            if owed != 0 {
+                notify_pool(owed)
+            }
         } else if live {
             park_worker(signal, ticket)
         }
@@ -240,7 +275,10 @@ fn wait_foreign(
     j.invoke = thunk
     j.args = args
     j.tag = rt.u64(tag)
-    j.done = 0
+    let wait = rt.stack_alloc(bytes[ForeignWait], 8)
+    rt.zero(wait, bytes[ForeignWait])
+    rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
+    j.wait = wait
     j.cancel_slot = if shield || rt.load64(ctx + 184) != 0 {
         0
     } else {
@@ -267,10 +305,10 @@ fn wait_foreign(
         }
         unlock(pool)
         notify_workers(pool + rt.offset_of(ForeignPool, ticket))
-        while rt.atomic_load64(job + rt.offset_of(ForeignJob, done), Acquire) == 0 {
-            turn(ctx)
-        }
-        if j.done == 2 {
+        park_foreign(ctx, wait)
+        lock(pool)
+        unlock(pool)
+        if rt.load64(wait) == 2 {
             hirsel_core_poll_cancel(ctx, site)
         } else {
             rt.store64(out, j.value)
@@ -367,23 +405,48 @@ fn ffi_error(ctx: u64, site: u64, reason: u64) -> u8 noalloc {
     1u8
 }
 
+// A row's busy word is zero when live, one during a call, or the head of
+// the releases waiting for that call.
+@private_kernel
+fn wait_handle(ctx: u64, root: u64, row: u64) noalloc {
+    let wait = rt.stack_alloc(bytes[ForeignWait], 8)
+    rt.zero(wait, bytes[ForeignWait])
+    rt.store64(wait + rt.offset_of(ForeignWait, ctx), ctx)
+    rt.store64(wait + rt.offset_of(ForeignWait, next), rt.load64(row + 32))
+    rt.store64(row + 32, wait)
+    unlock(root + 496)
+    park_foreign(ctx, wait)
+    lock(root + 496)
+}
+
+// Returns an error, or the busy row that a release must wait for.
 @private_kernel
 fn preflight(root: u64, params: u64, args: u64, count: u64, releasing: bool) -> u64 noalloc {
     let mut i = 0
     let mut error = 0
     while i < count && error == 0 {
         let kind = rt.load64(params + i * 16)
-        if rt.load8(params + i * 16 + 8) != 0 { error = 6 }
-        else if kind != 0 {
+        if rt.load8(params + i * 16 + 8) != 0 {
+            error = 6
+        } else if kind != 0 {
             let id = rt.load64(args + i * 16)
             let row = rt.load64(owner_link(root, id))
-            if row == 0 { error = 2 }
-            else if rt.load64(row + 24) != kind { error = 4 }
-            else if rt.load64(row + 32) != 0 { error = if releasing { 1 } else { 3 } }
-            else {
+            if row == 0 {
+                error = 2
+            } else if rt.load64(row + 24) != kind {
+                error = 4
+            } else if rt.load64(row + 32) != 0 {
+                error = if releasing {
+                    row
+                } else {
+                    3
+                }
+            } else {
                 let mut j = 0
                 while j < i {
-                    if rt.load64(params + j * 16) != 0 && rt.load64(args + j * 16) == id { error = 3 }
+                    if rt.load64(params + j * 16) != 0 && rt.load64(args + j * 16) == id {
+                        error = 3
+                    }
                     j = j + 1
                 }
             }
@@ -394,16 +457,29 @@ fn preflight(root: u64, params: u64, args: u64, count: u64, releasing: bool) -> 
 }
 
 @private_kernel
-fn mark_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) noalloc {
+fn mark_handles(root: u64, params: u64, args: u64, count: u64, busy: u64) -> u64 noalloc {
     let mut i = 0
+    let mut owed = 0
     while i < count {
         if rt.load64(params + i * 16) != 0 {
             let row = rt.load64(owner_link(root, rt.load64(args + i * 16)))
+            let mut wait = rt.load64(row + 32)
             rt.store64(row + 32, busy)
-            if busy != 0 { rt.store64(args + i * 16 + 8, rt.load64(row + 16)) }
+            while wait > 1 {
+                let next = rt.load64(wait + rt.offset_of(ForeignWait, next))
+                let woken = signal_foreign(wait, 1)
+                if woken != 0 {
+                    owed = woken
+                }
+                wait = next
+            }
+            if busy != 0 {
+                rt.store64(args + i * 16 + 8, rt.load64(row + 16))
+            }
         }
         i = i + 1
     }
+    owed
 }
 
 @private_kernel
@@ -446,20 +522,25 @@ fn invoke_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noallo
     let waiting = rt.load8(call + 33) != 0
     let releasing = rt.load8(call + 34) != 0
     let mut status = 0u8
-    if rt.load32(call + 36) != 0 { status = ffi_error(ctx, site, 8) }
-    else if waiting && !releasing && hirsel_core_poll_cancel(ctx, site) != 0u8 { status = 1u8 }
-    else {
+    if rt.load32(call + 36) != 0 {
+        status = ffi_error(ctx, site, 8)
+    } else if waiting && !releasing && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        status = 1u8
+    } else {
         lock(root + 496)
         let mut reason = preflight(root, params, args, count, releasing)
-        while reason == 1 {
-            unlock(root + 496)
-            turn(ctx)
-            lock(root + 496)
+        let mut owed = 0
+        while reason > 9 {
+            wait_handle(ctx, root, reason)
             reason = preflight(root, params, args, count, releasing)
         }
         if reason == 0 {
-            let row = if kind == 0 { 0 } else { block(ctx, 0, 56, 8, 0) }
-            mark_handles(root, params, args, count, 1)
+            let row = if kind == 0 {
+                0
+            } else {
+                block(ctx, 0, 56, 8, 0)
+            }
+            owed = mark_handles(root, params, args, count, 1)
             if releasing {
                 let link = owner_link(root, rt.load64(args))
                 let old = rt.load64(link)
@@ -468,13 +549,19 @@ fn invoke_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noallo
             }
             unlock(root + 496)
             let bits = rt.stack_alloc(8, 8)
-            if waiting { status = wait_foreign(ctx, thunk.invoke, args, tag, bits, site, releasing) }
-            else { rt.store64(bits, hirsel_core_foreign_stack(thunk.invoke, args, tag)) }
+            if waiting {
+                status = wait_foreign(ctx, thunk.invoke, args, tag, bits, site, releasing)
+            } else {
+                rt.store64(bits, hirsel_core_foreign_stack(thunk.invoke, args, tag))
+            }
             lock(root + 496)
-            if !releasing { mark_handles(root, params, args, count, 0) }
+            if !releasing {
+                owed = mark_handles(root, params, args, count, 0)
+            }
             if kind != 0 {
-                if status != 0u8 || rt.load64(bits) == 0 { discard(row) }
-                else {
+                if status != 0u8 || rt.load64(bits) == 0 {
+                    discard(row)
+                } else {
                     let id = deliver_owner(root, row, kind, rt.load64(bits), 0)
                     if id == 0 {
                         discard(row)
@@ -483,10 +570,17 @@ fn invoke_call(ctx: u64, call: u64, args: u64, out: u64, site: u64) -> u8 noallo
                     rt.store64(bits, id)
                 }
             }
-            if status == 0u8 && reason == 0 { rt.store64(out, rt.load64(bits)) }
+            if status == 0u8 && reason == 0 {
+                rt.store64(out, rt.load64(bits))
+            }
         }
         unlock(root + 496)
-        if reason != 0 { status = ffi_error(ctx, site, reason) }
+        if owed != 0 {
+            notify_pool(owed)
+        }
+        if reason != 0 {
+            status = ffi_error(ctx, site, reason)
+        }
     }
     status
 }
@@ -498,13 +592,13 @@ fn release_foreign(ctx: u64, id: u64) noalloc {
     let mut link = owner_link(root, id)
     let contained = rt.load64(link) != 0 && rt.load64(rt.load64(link) + 48) != 0
     while !contained && rt.load64(link) != 0 && rt.load64(rt.load64(link) + 32) != 0 {
-        unlock(root + 496)
-        turn(ctx)
-        lock(root + 496)
+        wait_handle(ctx, root, rt.load64(link))
         link = owner_link(root, id)
     }
     let row = rt.load64(link)
-    if row != 0 && !contained { rt.store64(link, rt.load64(row)) }
+    if row != 0 && !contained {
+        rt.store64(link, rt.load64(row))
+    }
     unlock(root + 496)
     if contained { release_contained(ctx, id) } else if row != 0 {
         let kind = rt.load64(row + 24)

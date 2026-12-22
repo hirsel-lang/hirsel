@@ -5,6 +5,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
+#include <unistd.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -13,9 +15,13 @@ typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern void hirsel_core_foreign_cleanup(Word, Word, Word, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern bool hirsel_core_direct_yield(Word);
 extern void hirsel_core_cancel(Word, Word);
@@ -23,7 +29,7 @@ extern void hirsel_core_causes_drop(Word);
 
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
-static pthread_t threads[4];
+static pthread_t threads[8];
 static unsigned created, joined, released, active, entered, submitted;
 static unsigned calls[10], order[6], permits;
 static Word objects[2], handle;
@@ -34,7 +40,7 @@ extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(
 extern int __real_pthread_join(pthread_t, void **);
 
 int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
-    assert(created < 4);
+    assert(created < 8);
     int rc = __real_pthread_create(id, attr, start, arg);
     if (!rc) threads[created++] = *id;
     return rc;
@@ -141,6 +147,138 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static const Layout words = {{8,8,8,0}, {8,8,8,0}};
+static bool napping, awake, cleanup;
+static uint64_t ended;
+
+static uint64_t nanos(clockid_t clock) {
+    struct timespec t;
+    assert(!clock_gettime(clock, &t));
+    return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+}
+
+static Word nap(Word *args) {
+    (void)args;
+    pthread_mutex_lock(&mutex);
+    napping = true;
+    pthread_cond_broadcast(&changed);
+    pthread_mutex_unlock(&mutex);
+    struct timespec t = {.tv_nsec=200000000};
+    assert(!nanosleep(&t, NULL));
+    ended = nanos(CLOCK_MONOTONIC);
+    return 42;
+}
+
+static Word await_nap(Word *args) {
+    (void)args;
+    pthread_mutex_lock(&mutex);
+    while (!napping) pthread_cond_wait(&changed, &mutex);
+    pthread_mutex_unlock(&mutex);
+    return 0;
+}
+
+static Word freed(Word *args) {
+    assert(args[1] == (Word)&objects[0] && awake);
+    ++released;
+    return 0;
+}
+
+static Word awake_kind[] = {(Word)freed, 1};
+
+static uint8_t sleeper(Word ctx, Word *result, Word *input) {
+    Word params[2] = {(Word)awake_kind, 0}, args[2] = {*input, 0};
+    Word descriptor[5] = {(Word)nap, (Word)params, 1, 0, 1UL << 8};
+    uint8_t status = hirsel_core_foreign_call(ctx, descriptor, args, result, 73);
+    uint64_t late = nanos(CLOCK_MONOTONIC) - ended;
+    assert(!status && *result == 42 && late < 50000000);
+    awake = true;
+    return 0;
+}
+
+// The sleeper's C call is running, so its cancellation stays pending and
+// the release waits for its handle. Neither wait may keep a thread busy.
+static uint8_t releaser(Word ctx, Word *result, Word *input) {
+    Word waiting[5] = {(Word)await_nap, [4]=1UL << 8};
+    assert(!hirsel_core_foreign_call(ctx, waiting, NULL, result, 74));
+    assert(!awake);
+    hirsel_core_cancel(ctx, *input);
+    if (cleanup) {
+        Word paths[2] = {0, 0};
+        hirsel_core_foreign_cleanup(ctx, (Word)&handle, (Word)paths, 2);
+    } else {
+        Word params[2] = {(Word)awake_kind, 0}, args[2] = {handle, 0};
+        Word descriptor[5] = {(Word)freed, (Word)params, 1, 0, 1UL << 8 | 1UL << 16};
+        assert(!hirsel_core_foreign_call(ctx, descriptor, args, result, 75));
+    }
+    assert(awake && released == 1);
+    return 0;
+}
+
+static Word next(Word *args) { return args[0] + 1; }
+
+static uint8_t repeated(Word ctx, Word *result, Word *input) {
+    Word descriptor[5] = {(Word)next, [4]=1UL << 8};
+    uint8_t status = 0;
+    for (Word i = 0; !status && i < *input; ++i) {
+        Word args[2] = {i, 0};
+        status = hirsel_core_foreign_call(ctx, descriptor, args, result, 76);
+        assert(status || *result == i + 1);
+    }
+    return status;
+}
+
+static uint8_t parked(Word ctx, Word config, Word out) {
+    (void)config;
+    (void)out;
+    Word owner[5] = {(Word)make, [3]=(Word)awake_kind}, arg[] = {(Word)&objects[0], 0};
+    assert(!hirsel_core_foreign_call(ctx, owner, arg, &handle, 70));
+    Word result;
+    uint64_t cpu = nanos(CLOCK_PROCESS_CPUTIME_ID);
+    assert(!sleeper(ctx, &result, &handle));
+    assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < 20000000);
+
+    napping = awake = false;
+    cpu = nanos(CLOCK_PROCESS_CPUTIME_ID);
+    Spawn nap_task = hirsel_core_spawn(ctx, 10, 65536, &handle, sleeper, words, 0);
+    Spawn release_task = hirsel_core_spawn(ctx, 10, 65536, &nap_task.task, releaser, words, 0);
+    assert(nap_task.task && release_task.task);
+    Join j = hirsel_core_join(ctx, release_task.task, &result, 0);
+    assert(!j.kind && !j.status);
+    j = hirsel_core_join(ctx, nap_task.task, &result, 0);
+    assert(!j.status && !j.kind && result == 42);
+    assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < 20000000);
+
+    // Completions and cancellations race waiters that are about to park.
+    Unit unit = {.bridge=repeated, .layout=words, .input={8}, .output={8}};
+    Word tasks[6], count = 2000;
+    for (unsigned i = 0; i < 6; ++i) {
+        tasks[i] = i < 3 ? hirsel_core_spawn(ctx, 10, 65536, &count, repeated, words, 0).task
+                         : hirsel_core_spawn_unit(ctx, 10, 65536, &count, &unit, 0).task;
+        assert(tasks[i]);
+    }
+    assert(!repeated(ctx, &result, &count) && result == count);
+    for (unsigned i = 0; i < 6; ++i) {
+        j = hirsel_core_join(ctx, tasks[i], &result, 0);
+        assert(!j.kind && !j.status && result == count);
+    }
+    count = UINTPTR_MAX;
+    for (unsigned round = 0; round < 100; ++round) {
+        for (unsigned i = 0; i < 6; ++i) {
+            tasks[i] = hirsel_core_spawn_unit(ctx, 10, 65536, &count, &unit, 0).task;
+            assert(tasks[i]);
+        }
+        Word turns = round;
+        assert(!repeated(ctx, &result, &turns));
+        for (unsigned i = 0; i < 6; ++i) {
+            hirsel_core_cancel(ctx, tasks[i]);
+            j = hirsel_core_join(ctx, tasks[i], &result, 0);
+            assert(j.kind == 2 && !j.status);
+            hirsel_core_causes_drop(j.causes);
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     Word params[] = {9,0,12,0};
     Word input[40] = {1048576, [5]=(1 << 9) | (1 << 12), [7]=(Word)params, [8]=2};
@@ -151,5 +289,14 @@ int main(void) {
         assert(created == 4 && joined == 4 && released == 2 && entered == 6);
         assert(!calls[5] && !calls[7] && !calls[9]);
     }
-    puts("Foreign helper limit, FIFO cancellation, reuse, release and joins passed");
+    alarm(120);
+    for (int i = 0; i < 2; i++) {
+        created = joined = released = 0;
+        napping = awake = false;
+        cleanup = i;
+        input[35] = i ? 2 : 0;
+        assert(!hirsel_core_os_run(input, 0, parked));
+        assert(created == 6 && joined == 6 && released == 1);
+    }
+    puts("Foreign helper limit, FIFO cancellation, reuse, parking, release and joins passed");
 }
