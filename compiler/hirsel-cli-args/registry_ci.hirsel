@@ -1,0 +1,300 @@
+type Remote {
+    host: String,
+    path: String,
+}
+
+/// The value of `url` under `[remote "origin"]` in a Git configuration file.
+fn origin_url(config: String) -> Option[String] {
+    let mut inside = false
+    let mut found: Option[String] = None
+    for line in pkg_registry.split_text(config, "\n") {
+        let text = string.trim(line)
+        if string.starts_with(text, "[") {
+            inside = text == "[remote \"origin\"]"
+        } else if inside {
+            if let Some((name, value)) = string.split_once(text, "=") {
+                if string.trim(name) == "url" {
+                    found = Some(clone(string.trim(value)))
+                }
+            }
+        }
+    }
+    found
+}
+
+fn component(text: String) -> bool {
+    if string.is_empty(text) || text == "." || text == ".." {
+        return false
+    }
+    for b in string.as_bytes(text) {
+        let letter = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+        if !letter && !(b >= b'0' && b <= b'9') && !list.contains(b"_-.~", b) {
+            return false
+        }
+    }
+    true
+}
+
+/// The forge host and repository path of an SSH or HTTPS remote.
+fn remote_of(url: String) -> Option[Remote] {
+    let mut rest: Option[String] = None
+    for scheme in ["https://", "ssh://"] {
+        if let Some(tail) = string.strip_prefix(url, scheme) {
+            rest = Some(clone(tail))
+        }
+    }
+    let (login, path) = match rest {
+        Some(tail) => {
+            let (authority, path) = string.split_once(tail, "/")?
+            (clone(authority), clone(path))
+        },
+        None => {
+            let (_, tail) = string.split_once(url, "@")?
+            let (host, path) = string.split_once(tail, ":")?
+            (clone(host), clone(path))
+        },
+    }
+    let named = match string.rsplit_once(login, "@") {
+        Some((_, host)) => clone(host),
+        None => clone(login),
+    }
+    let mut host = take named
+    string.make_ascii_lower(mut host)
+    let mut repo = clone(path)
+    if let Some(bare) = string.strip_suffix(repo, "/") {
+        repo = clone(bare)
+    }
+    if let Some(bare) = string.strip_suffix(repo, ".git") {
+        repo = clone(bare)
+    }
+    let steps = pkg_registry.split_text(repo, "/")
+    if list.len(steps) < 2 || !component(host) || !string.contains(host, ".") {
+        return None
+    }
+    for step in steps {
+        if !component(step) {
+            return None
+        }
+    }
+    Some(Remote(host: take host, path: take repo))
+}
+
+/// Installs the exact release that wrote the job, then publishes with it.
+fn publish_script(release: String, indent: String) -> String {
+    let mut out = ""
+    for line in [
+        "set -eu",
+        "dir=$(mktemp -d)",
+        "curl -q --proto '=https' --proto-redir '=https' --max-redirs 5 -fsSL \\",
+        "  -o \"$dir/install.sh\" \\", "  https://github.com/hirsel-lang/hirsel/releases/download/v\(release)/install.sh", "HIRSEL_VERSION=v\(release) HIRSEL_INSTALL_DIR=\"$dir/hirsel\" sh \"$dir/install.sh\" --no-modify-path",
+        "\"$dir/hirsel/bin/hirsel\" publish --json",
+    ] {
+        string.push(mut out, "\(indent)\(line)\n")
+    }
+    out
+}
+
+fn forgejo_job(release: String) -> String {
+    let head =
+        #|name: Hirsel publish
+        #|on:
+        #|  push:
+        #|    tags: ['v*']
+        #|jobs:
+        #|  publish:
+        #|    runs-on: ubuntu-24.04
+        #|    steps:
+        #|      - uses: https://github.com/actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        #|        with:
+        #|          persist-credentials: false
+        #|      - env:
+        #|          HIRSEL_SIGNING_KEY: ${{ secrets.HIRSEL_SIGNING_KEY }}
+        #|        run: |
+    "\(string.trim(head))\n\(publish_script(release, "          "))"
+}
+
+fn sourcehut_job(at: Remote, release: String) -> String {
+    let steps = pkg_registry.split_text(at.path, "/")
+    let name = steps[list.len(steps) - 1]
+    "image: ubuntu/24.04\nsources:\n  - https://\(at.host)/\(at.path)\n# List under `secrets:` the build secret that exports HIRSEL_SIGNING_KEY.\ntasks:\n  - publish: |\n      cd \(name)\n      git describe --tags --exact-match --match 'v*' HEAD || exit 0\n\(publish_script(release, "      "))"
+}
+
+/// Grants a new Ed25519 key a publisher role and writes the job that signs with it. The key
+/// is kept outside the project, for the owner to store as a CI secret.
+fn set_up_ci(
+    job: registry_admin_core.Job,
+    work: registry_admin_core.CiWork,
+    release: Option[String],
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+    save: scoped fn(String, Bytes, FileChange) -> Result[(), String] waits,
+    seed: scoped fn() -> Bytes waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let Ok(Some((config, _))) = read(".git/config", 1048576) else {
+        return Error(pkg_registry.usage(
+            "run ci init at the root of a Git repository with an origin remote",
+        ))
+    }
+    let text = string.from_utf8(take config) ?=> |_| pkg_registry.usage("invalid .git/config")
+    let mut found: Option[Remote] = None
+    if let Some(url) = origin_url(text) {
+        found = remote_of(url)
+    }
+    let Some(at) = found else {
+        return Error(pkg_registry.usage("origin must name a forge repository over SSH or HTTPS"))
+    }
+    let forge = if work.forge != "auto" {
+        clone(work.forge)
+    } else if at.host == "github.com" {
+        "github"
+    } else if at.host == "gitlab.com" {
+        "gitlab"
+    } else if at.host == "codeberg.org" || at.host == "gitea.com" {
+        "forgejo"
+    } else if at.host == "git.sr.ht" {
+        "sourcehut"
+    } else {
+        return Error(pkg_registry.usage("select --forge github, gitlab, forgejo or sourcehut"))
+    }
+    if forge == "github" || forge == "gitlab" {
+        return Error(pkg_registry.refusal(
+            Refused(),
+            "registry_authority",
+            registry_admin_core.NO_WORKLOAD,
+        ))
+    }
+    if work.environment {
+        return Error(pkg_registry.usage(
+            "the selected forge's workflow has no deployment environment",
+        ))
+    }
+    let Some(version) = release else {
+        return Error(pkg_registry.usage(
+            "this is a development build, so a CI job has no matching release to install",
+        ))
+    }
+    let (file, workflow) = if forge == "forgejo" {
+        (".forgejo/workflows/hirsel-publish.yml", forgejo_job(version))
+    } else {
+        (".build.yml", sourcehut_job(at, version))
+    }
+    let present = read(file, 1048576) ?=> |why| pkg_registry.usage(why)
+    let mut written = false
+    if let Some((data, _)) = present {
+        if data != string.as_bytes(workflow) {
+            let mut why = pkg_registry.usage("the workflow file already exists")
+            why.details = [("file", schema.text(file)), ("workflow", schema.text(workflow))]
+            return Error(take why)
+        }
+        written = true
+    }
+    let digest = std.sha256.hash(string.as_bytes("\(at.host)/\(at.path)"))
+    let leaf = "ci/\(pkg_archive_core.hex_of(digest)).p8"
+    let Some(path) = pkg_registry.data_path(env, leaf) else {
+        return Error(pkg_registry.usage("CI signing keys need an absolute XDG_DATA_HOME or HOME"))
+    }
+    let mut subject: Option[String] = None
+    if let Some(data) = owned(path, 65536, read)? {
+        let key = pkg_registry.read_key(data, path) ?=> |why| pkg_registry.usage(why)
+        let name = pkg_registry.subject_of(key)
+        if !string.starts_with(name, "[\"ed25519\",") {
+            return Error(pkg_registry.usage("\(path): the CI signing key must be Ed25519"))
+        }
+        subject = Some(take name)
+    }
+    let trust = pkg_registry.route_for_scope(routes, work.scope) ?=> |why| pkg_registry.usage(why)
+    let history = pkg_registry.fresh_history(trust, store, clock(), exchange)?
+    let Some(held) = pkg_registry.scope_grants(history, work.scope) else {
+        return Error(unclaimed(work.scope))
+    }
+    let ring = pkg_registry.keyring(job.key, job.agent, [clone(work.scope)], env, read)?
+    let current = pkg_registry.rebinding(history, work.scope, held.rows)?
+    let signer = pkg_registry.choose(history, current, ring)?
+    let mut notes: List[
+        (String, schema.Value),
+    ] = [
+        ("forge", schema.text(forge)),
+        ("file", schema.text(file)),
+        ("signing_key", schema.text(path)),
+    ]
+    if job.dry_run {
+        list.push(mut notes, ("workflow", schema.text(workflow)))
+        if option.is_none(subject) {
+            let owner = pkg_registry.subject_of(signer)
+            let mut facts: List[
+                (String, schema.Value),
+            ] = [
+                ("verb", schema.text("ci init")),
+                ("origin", schema.text(trust.origin)),
+                ("dry_run", schema.flag(true)),
+                ("scope", schema.text(work.scope)),
+                ("generation", schema.text("\(held.generation)")),
+                ("next_generation", schema.text("\(held.generation + 1)")),
+                (
+                    "signer",
+                    pkg_registry.signer_facts(Owner, owner) ?=> |why| pkg_registry.untrusted(why),
+                ),
+                (
+                    "grant",
+                    schema
+                        .object([
+                        ("role", schema.text("publisher")),
+                        ("kind", schema.text("ed25519")),
+                        ("generate", schema.text("ci")),
+                    ]),
+                ),
+                ("intent_digest", schema.null()),
+            ]
+            for (name, value) in notes {
+                list.push(mut facts, (clone(name), clone(value)))
+            }
+            return Ok(done(
+                schema.object(facts),
+                ["ci init \(work.scope) on \(trust.origin)", "would write \(file) and \(path)"],
+            ))
+        }
+    } else {
+        confirm_owners(job.yes, pkg_registry.owner_count(held.rows), false)?
+    }
+    let name = match subject {
+        Some(kept) => clone(kept),
+        None => {
+            let secret = seed()
+            let key = pkg_registry.ed25519_signer(secret, path) ?=> |why| unsaved(why)
+            let pem = pkg_registry.ed25519_pem(secret)
+            save(path, string.as_bytes(pem), Create) ?=> |why| unsaved(why)
+            pkg_registry.subject_of(key)
+        },
+    }
+    let row = pkg_registry.grant_row(Publisher(clone(work.labels), false), name)
+    let next = pkg_registry.with_grant(held.rows, row) ?=> |why| pkg_registry.untrusted(why)
+    let mut out = apply_grants(
+        job,
+        "ci init",
+        work.scope,
+        history,
+        next,
+        signer,
+        notes,
+        exchange,
+        clock,
+    )?
+    if !job.dry_run && !written {
+        save(file, string.as_bytes(workflow), Create)
+            ?=> |cause| {
+                let mut why = unsaved(cause)
+                why.effect = Committed
+                why.details = [("file", schema.text(file)), ("workflow", schema.text(workflow))]
+                why
+            }
+        out.changed = true
+    }
+    list.push(mut out.lines, "workflow \(file)")
+    list.push(mut out.lines, "CI secret HIRSEL_SIGNING_KEY uses \(path)")
+    warn_recovery(mut out, work.scope, env, read)
+    Ok(take out)
+}

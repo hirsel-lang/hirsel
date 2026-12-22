@@ -858,7 +858,7 @@ finds the root and its previous event itself from the verified logs. `--withdraw
 current OSV record for that ID with `withdrawn` and `modified` set. A mutating command derives
 the scope's current generation from the verified release log; it never takes one as input.
 
-`publish`, `scope`, `retire`, `reinstate`, `advise` and `takedown` accept
+`publish` and every `registry` command except `keygen` accept
 `--registry SCOPE,ORIGIN,LOG,STATUS,LEGAL_HEX`, which pins one route for that command, and
 `--roots PEM_FILE`, which trusts a CA bundle for registries on `127.0.0.1` only.
 `takedown` signs only with the key file that `--key` or `HIRSEL_SIGNING_KEY` names; no
@@ -890,7 +890,16 @@ GitLab job declares `id_tokens` with `HIRSEL_ID_TOKEN` and audience equal to the
 the command refuses with `usage` and carries the job text in the refusal. For a forge without
 an OIDC issuer, the command makes a new Ed25519 key, grants it a publisher role, writes its
 private key to a mode 0600 file, and reports the path for the CI secret read through
-`HIRSEL_SIGNING_KEY`.
+`HIRSEL_SIGNING_KEY`. The file is `$XDG_DATA_HOME/hirsel/ci/ID.p8`, where ID is the SHA-256
+of `HOST/PATH` in lowercase hex, and a later run uses the same key. The grant comes first, so
+a job never exists without one. The job installs the release of the `hirsel` that wrote it;
+a development build refuses with `usage`. A different job file already in place is a `usage`
+refusal that carries the job text.
+
+This client cannot yet read a GitHub or GitLab repository ID or sign as its workflow.
+For those forges `ci init`, `grant --ci` and `enroll --ci` exit 3 with
+`registry_authority` and change nothing. `grant` accepts the workflow's `oidc` subject array
+from a file.
 
 With one registry scope, `hirsel registry ci init --dry-run --forge github --json`
 returns a v2 `plan` with outcome `Planned` and effect `none`. Its result contains
@@ -898,8 +907,7 @@ returns a v2 `plan` with outcome `Planned` and effect `none`. Its result contain
 The requirements give the issuer, workflow, environment, event name, ref, source commit
 placeholder `$GITHUB_SHA`, per-intent audience template and built-in Preview trust
 (origin, quorum and pin digest). This offline plan neither discovers the repository
-nor verifies deployment protection, user routes or grants. Direct refuses installation
-and automatic forge discovery without authority.
+nor verifies deployment protection, user routes or grants.
 
 `hirsel publish` and `hirsel registry publish` share the same options. For a library,
 `--oidc-subject FILE --oidc-context FILE --oidc-token-command FILE --source-commit HEX`
