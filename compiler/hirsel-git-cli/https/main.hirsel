@@ -1,4 +1,4 @@
-type Command: key = Fetch | CloneBare
+type Command: key = Fetch | CloneBare | Push
 
 type Request: key {
     command: Command,
@@ -19,14 +19,19 @@ fn parse(words: List[String]) -> Result[Request, String] {
         }
         return Ok(Request(command: CloneBare, url: clone(words[3]), from: "", to: clone(words[4])))
     }
-    if list.len(words) != 6
-        || words[0] != "fetch"
-        || !list.contains(words, "--no-tags")
-        || !list.contains(words, "--no-write-fetch-head")
-        || !(list.contains(words, "-q") || list.contains(words, "--quiet")) {
+    let n = list.len(words)
+    let push = n == 4 && words[0] == "push" && (words[1] == "-q" || words[1] == "--quiet")
+    if !push
+        && (
+            list.len(words) != 6
+                || words[0] != "fetch"
+                || !list.contains(words, "--no-tags")
+                || !list.contains(words, "--no-write-fetch-head")
+                || !(list.contains(words, "-q") || list.contains(words, "--quiet"))
+        ) {
         return Error("expected fetch -q --no-tags --no-write-fetch-head URL SRC:DST")
     }
-    let Some((from, to)) = string.split_once(words[5], ":") else {
+    let Some((from, to)) = string.split_once(words[n - 1], ":") else {
         return Error("expected a full source and destination ref")
     }
     for name in [clone(from), clone(to)] {
@@ -37,9 +42,18 @@ fn parse(words: List[String]) -> Result[Request, String] {
             return Error("expected a full branch or tag name")
         }
     }
-    let _ = network.client.endpoint(Git(clone(words[4])))
+    let _ = network.client.endpoint(Git(clone(words[n - 2])))
         ?=> |_| "expected an HTTPS Git repository URL"
-    Ok(Request(command: Fetch, url: clone(words[4]), from: clone(from), to: clone(to)))
+    Ok(Request(
+        command: if push {
+            Push
+        } else {
+            Fetch
+        },
+        url: clone(words[n - 2]),
+        from: clone(from),
+        to: clone(to),
+    ))
 }
 
 fn import_pack(
@@ -174,6 +188,51 @@ fn receive(
     git.repository.fetch_local(mut repo, mut destination, request.from, request.to)
 }
 
+fn send(
+    d: Dir,
+    request: Request,
+    remote: network.package_fetch.Remote,
+) -> Result[(), String] waits {
+    let dir = match host.open_dir(d, ".git") {
+        Ok(dir) => dir,
+        Error(NotFound) => d,
+        Error(_) => return Error("cannot open Git repository"),
+    }
+    let mut repo = git.repository.open(dir, dir)?
+    git.repository.check_push_source(repo)?
+    let format = git.repository.format(repo)
+    let wire: network.git.Format = match format {
+        Sha1 => Sha1,
+        Sha256 => Sha256
+    }
+    let Some(take tip) = git.repository.direct(repo, request.from)? else {
+        return Error("missing Git source ref")
+    }
+    let desired = git.object.hex(tip)
+    let old = network.package_fetch.push_tip(remote, request.to, wire)?
+    if old == Some(clone(desired)) {
+        return Ok(())
+    }
+    let branch = string.starts_with(request.to, "refs/heads/")
+    if branch && git.repository.read(mut repo, tip)?.kind != Commit {
+        return Error("expected a commit for a branch")
+    }
+    if let Some(value) = old {
+        if !branch {
+            return Error("would clobber existing tag")
+        }
+        let Some(id) = git.object.parse(format, value) else {
+            return Error("invalid remote Git object ID")
+        }
+        if git.repository.object_kind(mut repo, id)? != Some(Commit)
+            || !git.repository.is_ancestor(mut repo, value, desired)? {
+            return Error("non-fast-forward")
+        }
+    }
+    let pack = git.repository.pack_objects(mut repo, [take tip], true)?
+    network.package_fetch.send_pack(remote, request.to, old, desired, take pack)
+}
+
 fn perform(
     argv: Args,
     root: Dir,
@@ -213,6 +272,9 @@ fn perform(
         request.url,
         take bearer,
     )?
+    if request.command == Push {
+        return send(d, request, remote)
+    }
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let staging = std.dir.create_temp(d, mut name) ?=> |_| "cannot stage Git transfer"
     let result = receive(d, staging, request, mut remote)

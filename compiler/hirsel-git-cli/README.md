@@ -27,7 +27,9 @@ Use `fetch -q --no-tags --no-write-fetch-head URL SRC:DST` in a bare repository.
 
 Use `clone -q --bare URL DESTINATION` to copy full history for direct branches and tags. The source must have a symbolic HEAD pointing to an advertised branch. The client records the URL as `origin` and publishes only after verifying the pack and refs.
 
-## Compatibility matrix v37
+Use `push -q URL SRC:DST` for one branch or tag. The client sends an expected old ID and a complete pack, requests a ref status and rejects force and non-fast-forward changes. After an uncertain response it reads the advertised ref again and reports success only if the intended ID is visible. It never resends the update automatically.
+
+## Compatibility matrix v38
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
