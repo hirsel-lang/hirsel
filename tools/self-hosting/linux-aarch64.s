@@ -210,7 +210,7 @@
 .Lalloc_fd:
     .asciz "HIRSEL_PROF_ALLOC_FD=198"
 .Lcauses:
-    .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division"
+    .ascii "\010Overflow\011OutOfTime\006Bounds\006Unwrap\004Fail\016Fail(\"assert\")\010Capacity\010Division\005Stack"
 .Lcpu_msgs:
     .ascii "\030CpuFeature: missing aes\n"
     .ascii "\032CpuFeature: missing pmull\n"

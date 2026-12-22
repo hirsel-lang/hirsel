@@ -1,0 +1,253 @@
+// The stack allowance of a program without tasks. Its entry sets the floor from where its
+// own frame lies, and a body that can recur compares a word of its frame with that floor
+// before any of its code runs. A task's allowance is checked by `task_stack_check`.
+const STACK_ALLOWANCE: u64 = 7864320
+
+// What cleanup after a refusal may use below the allowance.
+const STACK_MARGIN: u64 = 262144
+
+// Where a body starts once its parameters are bound and held.
+type StackMark {
+    block: Option[u32],
+    insts: u64,
+    scope: u64
+}
+
+fn stack_mark(l: Lower) -> StackMark {
+    StackMark(
+        block: l.cur,
+        insts: match l.cur {
+            Some(b) => list.len(l.drafts[int.widen(b)].insts),
+            None => 0,
+        },
+        scope: list.len(l.scope),
+    )
+}
+
+fn has_stack_floor(c: check.Checked, l: Lower) -> bool {
+    c.entry != None && !l.program.tasks && l.program.component_headers == None
+}
+
+// Find the functions on a cycle of calls the source names. A cycle through a callable value
+// has a body that dispatches, and one through a helper has a helper that `can_recur`.
+fn plan_recursion(m: source.syntax.Module, c: check.Checked, mut p: Program) {
+    if c.entry == None || p.tasks {
+        return
+    }
+    let n = list.len(c.signatures)
+    let nf = list.len(m.functions)
+    ir.fill(mut p.recursive, n, false)
+    let mut next: List[List[u64]] = ir.empty_list()
+    for i in 0u64 .. n {
+        let mut out: List[u64] = ir.empty_list()
+        let body = if i < nf {
+            if m.functions[i].generics.len > 0 || check.signature_only(m.functions[i]) {
+                None
+            } else {
+                Some(m.functions[i].body)
+            }
+        } else if i - nf < list.len(c.lifted) {
+            Some(c.lifted[i - nf].body)
+        } else {
+            None
+        }
+        if let Some(root) = body {
+            for id in check.body_expressions(m, root) {
+                let at: u64 = int.widen(id)
+                let kind = c.kind[at]
+                let callee = if kind == check.FUNCTION || kind == check.FUNCTION_VALUE {
+                    int.widen(c.target[at])
+                } else if kind == check.CLOSURE {
+                    nf + int.widen(c.target[at])
+                } else {
+                    continue
+                }
+                if callee == i {
+                    p.recursive[i] = true
+                } else if callee < n {
+                    ir.push(mut out, callee)
+                }
+            }
+        }
+        ir.push(mut next, take out)
+    }
+    let mut work = check.codec_graph_work()
+    for group in check.shared_cycles(next, mut work) {
+        for i in group {
+            p.recursive[i] = true
+        }
+    }
+}
+
+fn function_recurs(l: Lower, index: u64) -> bool {
+    l.dispatches || index < list.len(l.program.recursive) && l.program.recursive[index]
+}
+
+// Whether a helper of this kind calls a body that can lead back to it.
+fn can_recur(l: Lower, kind: u8) -> bool {
+    for row in view l.calls {
+        match row.callee {
+            ir.Direct(f) => {
+                let at: u64 = int.widen(f)
+                if at < l.first_helper {
+                    return true
+                }
+                let (called, _) = l.program.helpers[at - l.first_helper]
+                if kind == RELEASE && (called == RELEASE || called == FINALIZE)
+                    || called == DISPATCH
+                    || called == COPY
+                    || called == MAP_HASH
+                    || called == LIST_ORDER
+                    || called == INDIRECT_EQUAL
+                    || called == INDIRECT_ORDER
+                    || called == INDIRECT_PROBE {
+                    return true
+                }
+            }
+            ir.Indirect(..) => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+// Moves what follows the mark to a block of its own and leaves the mark's block open.
+fn split_at(mut l: Lower, mark: StackMark, from: u32) -> u32 {
+    let rest = block(mut l, 0)
+    let to: u64 = int.widen(rest)
+    let at: u64 = int.widen(from)
+    let end = list.len(l.drafts[at].insts)
+    for i in mark.insts .. end {
+        let inst = l.drafts[at].insts[i]
+        let origin = l.drafts[at].origins[i]
+        ir.push(mut l.drafts[to].insts, inst)
+        ir.push(mut l.drafts[to].origins, origin)
+    }
+    ir.truncate(mut l.drafts[at].insts, mark.insts)
+    ir.truncate(mut l.drafts[at].origins, mark.insts)
+    let term = l.drafts[at].term
+    l.drafts[to].term = term
+    l.drafts[to].raise_site = replace(mut l.drafts[at].raise_site, 0)
+    l.drafts[to].cleared = replace(mut l.drafts[at].cleared, None)
+    l.cur = Some(from)
+    rest
+}
+
+fn frame_address(mut l: Lower) -> ir.ValueId {
+    let slot = slots_for(mut l, 1)
+    let at = slot_address(mut l, slot)
+    let here = value(mut l)
+    emit(mut l, ir.Locate(result: here, address: at))
+    here
+}
+
+// Where a refusal at the mark continues, the cleanup of what is held there, when the body
+// is checked.
+fn refusal_cleanup(
+    c: check.Checked,
+    mut l: Lower,
+    mark: StackMark,
+    recurs: bool,
+) -> Option[ir.BlockId] {
+    if !recurs || !has_stack_floor(c, l) {
+        return None
+    }
+    let depth = replace(mut l.depth, mark.scope)
+    let target = fail_block(mut l)
+    l.depth = depth
+    Some(target)
+}
+
+// Sets the floor from this frame, unless an entry further out has.
+fn stack_entry(mut l: Lower) {
+    let rest = block(mut l, 0)
+    let first = block(mut l, 0)
+    let state = state_address(mut l, native.STACK_FLOOR)
+    let floor = read_word(mut l, state, 0)
+    branch(mut l, floor, rest, first)
+    l.cur = Some(first)
+    let here = frame_address(mut l)
+    let allowance = constant(mut l, STACK_ALLOWANCE)
+    let lowest = wrap(mut l, ir.Sub, here, allowance)
+    store_word(mut l, state, 0, lowest)
+    let margin = constant(mut l, STACK_MARGIN)
+    let cleaning = wrap(mut l, ir.Sub, lowest, margin)
+    store_word(mut l, state, 1, cleaning)
+    jump0(mut l, rest)
+    l.cur = Some(rest)
+}
+
+fn stack_check(mut l: Lower, mark: StackMark, cleanup: ir.BlockId, site: Option[String]) {
+    let Some(from) = mark.block else {
+        return
+    }
+    let rest = split_at(mut l, mark, from)
+    let refused = block(mut l, 0)
+    let here = frame_address(mut l)
+    let state = state_address(mut l, native.STACK_FLOOR)
+    let floor = read_word(mut l, state, 0)
+    let past = compare(mut l, ir.Lt, types.U64, here, floor)
+    branch(mut l, past, refused, rest)
+    l.cur = Some(refused)
+    let cleaning = read_word(mut l, state, 1)
+    store_word(mut l, state, 0, cleaning)
+    l.site = 0
+    if let Some(text) = site {
+        ir.push(mut l.sites, ir.dup(text))
+        l.site = ir.narrow(list.len(l.sites))
+    }
+    close(mut l, ir.Raise(cause: ir.Stack, cleanup: Some(cleanup)))
+}
+
+// Whether a copy of a value of type `root` can hold another copied the same way.
+fn copy_recurs(m: source.syntax.Module, c: check.Checked, root: u32) -> bool {
+    let mut todo: List[u32] = [root]
+    let mut seen: List[u32] = ir.empty_list()
+    while let Some(t) = ir.pop(mut todo) {
+        let mut held: List[u32] = ir.empty_list()
+        if let Some(shape) = owned_shape(c, t) {
+            for (part, _) in shape_parts(m, c, shape) {
+                ir.push(mut held, part)
+            }
+        } else if let Some((element, _)) = types.inline_parts(c.tys, t) {
+            ir.push(mut held, element)
+        } else {
+            let n: u32 = if types.is_product(c.tys, t) {
+                1
+            } else {
+                types.tags(m, c.tys, t)
+            }
+            for k in 0u32 .. n {
+                ir.extend(mut held, types.payload(m, c.tys, c.field_ty, t, k))
+            }
+        }
+        for x in held {
+            if x == root {
+                return true
+            }
+            if position(seen, x) == None {
+                ir.push(mut seen, x)
+                ir.push(mut todo, x)
+            }
+        }
+    }
+    false
+}
+
+// A helper holds nothing. Its caller gives the site.
+fn helper_stack_check(c: check.Checked, mut l: Lower, mark: StackMark, kind: u8) {
+    if !can_recur(l, kind) {
+        return
+    }
+    if l.program.tasks && kind == COPY {
+        let Some(from) = mark.block else {
+            return
+        }
+        let rest = split_at(mut l, mark, from)
+        task_stack_check(mut l)
+        jump0(mut l, rest)
+    } else if has_stack_floor(c, l) {
+        let cleanup = fail_block(mut l)
+        stack_check(mut l, mark, cleanup, None)
+    }
+}

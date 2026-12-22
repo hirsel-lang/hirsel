@@ -26,6 +26,8 @@ pub type Program {
     // For each function, the widest inline array a view leaving it can lend, as an
     // element stride and a size in bytes.
     inline_loans: List[List[(u64, u64)]],
+    // The functions on a cycle of calls, when a stack floor is kept.
+    recursive: List[bool],
     positions: List[u64],
     captured: List[bool],
     // How many expressions and closures name each local.
@@ -72,6 +74,7 @@ fn blank() -> Program {
         read: ir.empty_list(),
         header_counts: ir.empty_list(),
         inline_loans: ir.empty_list(),
+        recursive: ir.empty_list(),
         positions: ir.empty_list(),
         captured: ir.empty_list(),
         mentions: ir.empty_list(),
@@ -144,6 +147,7 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         program: take p,
         out: check.NONE,
         view_out: check.NONE,
+        dispatches: false,
         returned: check.NONE,
         inline_loans: ir.empty_list(),
         loops: ir.empty_list(),
@@ -579,6 +583,11 @@ fn build(
         hex_chunk(mut l, all)
         return Ok(())
     }
+    let first = c.entry == Some(ir.narrow(index)) || index < nf && m.functions[index].test
+    if first && !whole && has_stack_floor(c, l) {
+        stack_entry(mut l)
+    }
+    let mark = stack_mark(l)
     if l.program.tasks || c.entry != None || l.program.placed {
         l.program.source_base = task_base(task_source(m, c, index) + c.task_offset)
         let span = source.syntax.expr_span(m, body)
@@ -629,6 +638,7 @@ fn build(
         None => ir.empty_list(),
     }
     ret(m, c, mut l, r)
+    let cleanup = refusal_cleanup(c, mut l, mark, !whole && function_recurs(l, index))
     close_to(m, c, mut l, 0)
     if let Some(take exit) = ir.pop(mut l.propagations) {
         l.cur = Some(exit.at)
@@ -639,6 +649,11 @@ fn build(
         if let Some(reduction) = recursive_reduction(l, ir.narrow(index)) {
             share_recursive_calls(mut l, ir.narrow(index), reduction)
         }
+    }
+    if let Some(target) = cleanup {
+        let start = source.syntax.expr_span(m, body).start
+        let site = check.source_site(m, mut l.program.lines, start)
+        stack_check(mut l, mark, target, Some(site))
     }
     Ok(())
 }
@@ -1401,6 +1416,7 @@ pub fn plan_bodies(
         }
     }
     plan_inline_loans(m, c, mut p)
+    plan_recursion(m, c, mut p)
     current = probes()
     if let Error(_) = view p.admission {
         return take p
@@ -1837,121 +1853,6 @@ fn share_exit(mut b: ir.Body) {
     let insts = ir.Range(start: ir.narrow(list.len(b.insts)), len: 0)
     ir.push(mut b.blocks, ir.Block(params: none, insts: insts, term: ir.Return(none)))
     ir.push(mut b.raises, 0)
-}
-
-type ViewHeader {
-    word: u64,
-    stride: u64,
-    tags: List[(u64, u64)]
-}
-
-fn headers_for(
-    m: source.syntax.Module,
-    c: check.Checked,
-    t: u32,
-    borrowed: bool,
-) -> List[ViewHeader] {
-    let mut out: List[ViewHeader] = ir.empty_list()
-    header_words(m, c, t, 0, borrowed, mut out)
-    out
-}
-
-// A reader carries its own fields by value. Only descriptors for borrowed
-// sequences need caller storage, including slices created in the callee.
-fn field_headers(
-    m: source.syntax.Module,
-    c: check.Checked,
-    fs: source.syntax.Range,
-    base: u64,
-    mut out: List[ViewHeader],
-) {
-    let mut at = base
-    for i in check.low(fs) .. check.high(fs) {
-        let viewed = check.mentions_view(m, m.fields[i].ty)
-        header_words(m, c, c.field_ty[i], at, viewed, mut out)
-        at += words(m, c, c.field_ty[i])
-    }
-}
-
-fn header_words(
-    m: source.syntax.Module,
-    c: check.Checked,
-    t: u32,
-    base: u64,
-    borrowed: bool,
-    mut out: List[ViewHeader],
-) {
-    if borrowed {
-        let element = if t == types.STRING {
-            Some(types.U8)
-        } else {
-            types.element(c.tys, t)
-        }
-        if let Some(el) = element {
-            let stride = element_size(m, c, el)
-            ir.push(mut out, ViewHeader(word: base, stride: stride, tags: ir.empty_list()))
-            return
-        }
-    }
-    if int.widen(t) < types.FIRST_COMPOSITE {
-        return
-    }
-    match c.tys[int.widen(t)] {
-        types.OptionViewOf(payload: p, ..) => header_words(m, c, p, base + 1, true, mut out),
-        types.OptionOf(p) => header_words(m, c, p, base + 1, false, mut out),
-        types.ResultOf(ok: o, err: e) => {
-            let start = list.len(out)
-            header_words(m, c, o, base + 1, borrowed, mut out)
-            let errors = list.len(out)
-            header_words(m, c, e, base + 1, false, mut out)
-            for i in start .. list.len(out) {
-                let tag = if i < errors {
-                    0u64
-                } else {
-                    1u64
-                }
-                ir.push(mut out[i].tags, (base, tag))
-            }
-        }
-        types.TupleOf(head: h, rest: r) => {
-            header_words(m, c, h, base, borrowed, mut out)
-            header_words(m, c, r, base + words(m, c, h), borrowed, mut out)
-        }
-        types.RecordOf(r) if m.records[int.widen(r)].is_scoped => {
-            field_headers(m, c, m.records[int.widen(r)].fields, base, mut out)
-        }
-        types.SumOf(s) if m.sums[int.widen(s)].is_scoped => {
-            let variants = m.sums[int.widen(s)].variants
-            for i in check.low(variants) .. check.high(variants) {
-                let start = list.len(out)
-                field_headers(m, c, m.variants[i].fields, base + 1, mut out)
-                for j in start .. list.len(out) {
-                    ir.push(mut out[j].tags, (base, i - check.low(variants)))
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-// A retained assignment can outlive this iteration's call or slice.
-fn keep_headers(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    t: u32,
-    mut values: List[ir.ValueId],
-) {
-    if list.is_empty(l.loops) || !borrows_temp(m, c.tys, t) {
-        return
-    }
-    let headers = headers_for(m, c, t, false)
-    if list.is_empty(headers) {
-        return
-    }
-    let units = header_units(headers, l.inline_loans)
-    let dest = scratch_words(mut l, 3 * units)
-    copy_headers(mut l, headers, dest, mut values)
 }
 
 // Drop the frame's owners and return `r`, through the caller's destination when it has one.

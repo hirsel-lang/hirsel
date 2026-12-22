@@ -3132,6 +3132,7 @@
 .Lother_cause:
     cause 7, 0x7974696361706143, 8    # Capacity
     cause 8, 0x6e6f697369766944, 8    # Division
+    cause 9, 0x6b63617453, 5          # Stack
     ud2
 .Lcause_name:
     mov rsi, rsp
