@@ -21,7 +21,7 @@ fn test_seq_discarded_declaration_identity(c: Clock) -> Result[(), Error] waits 
     }
     law_stage_seq_pair(mut db)?
     let snap = snapshot(db)
-    match catalog.readable(snap.roots, prior.catalog_key, prior.catalog_page, prior.id) {
+    match catalog.readable(snap.roots, prior.catalog_key, prior.id) {
         Error(Stale(_)) => Ok(()),
         Ok(()) => fail("discarded ordinary handle still matches the sequence row catalog identity"),
         Error(take problem) => Error(take problem),
@@ -805,7 +805,8 @@ fn seq_price_check(
     assert(fence_level(db) == 3)
     assert(t.rows.counter.id == original.counter.id && t.rows.rows.id != original.rows.id)
     assert(
-        indexes.table_origin(catalog_entry(db, t.rows.rows.catalog_key)?) == Some(original.rows.id),
+        indexes.table_origin(catalog_entry(db, t.rows.rows.catalog_key.key)?)
+            == Some(original.rows.id),
     )
     assert(ev_numbers(db, t.rows.rows)? == 1)
     if tiered {
@@ -957,13 +958,13 @@ fn test_seq_catalog_transition(c: Clock) -> Result[(), Error] waits {
     let a = law_bind_seq(mut dec, "a")?
     let b = law_bind_seq(mut dec, "b")?
     let _ = seal(mut db, take dec)?
-    let raw = encode_catalog(catalog_entry(db, a.rows.catalog_key)?)?
-    let second = encode_catalog(catalog_entry(db, b.rows.catalog_key)?)?
+    let raw = encode_catalog(catalog_entry(db, a.rows.catalog_key.key)?)?
+    let second = encode_catalog(catalog_entry(db, b.rows.catalog_key.key)?)?
     assert(a.rows.id == 1 && a.counter.id == 2 && b.rows.id == 3 && b.counter.id == 4)
     let mut wrong = decode_catalog(raw)?
     wrong.record = CatalogTable
     let wrong_kind = transfer.CatalogChange(
-        key: clone(a.rows.catalog_key),
+        key: clone(a.rows.catalog_key.key),
         before: Some(clone(raw)),
         after: Some(encode_catalog(wrong)?),
     )
@@ -979,7 +980,7 @@ fn test_seq_catalog_transition(c: Clock) -> Result[(), Error] waits {
                         list.push(
                             mut edits,
                             transfer.CatalogChange(
-                                key: clone(a.rows.catalog_key),
+                                key: clone(a.rows.catalog_key.key),
                                 before: Some(clone(raw)),
                                 after: None,
                             ),
@@ -988,7 +989,7 @@ fn test_seq_catalog_transition(c: Clock) -> Result[(), Error] waits {
                             list.push(
                                 mut edits,
                                 transfer.CatalogChange(
-                                    key: clone(b.rows.catalog_key),
+                                    key: clone(b.rows.catalog_key.key),
                                     before: Some(clone(second)),
                                     after: None,
                                 ),
@@ -1412,7 +1413,8 @@ fn test_seq_repeated_conversion(c: Clock) -> Result[(), Error] waits {
         assert(first.rows.id < middle.rows.id && middle.rows.id < end.rows.id)
         assert(first.counter.id == middle.counter.id && first.counter.id == end.counter.id)
         assert(
-            indexes.table_origin(catalog_entry(db, end.rows.catalog_key)?) == Some(first.rows.id),
+            indexes.table_origin(catalog_entry(db, end.rows.catalog_key.key)?)
+                == Some(first.rows.id),
         )
         let rd = reader(db)?
         let after = snapshot(db)
@@ -1540,4 +1542,172 @@ fn seq_tiered_spill(
     assert(option.is_none(transfer.deploy_result(next(rd, mut scan))?))
     transfer.deploy_result(seq_check_counter(rd, at, t, 81))?
     transfer.deploy_result(close(take reopened))
+}
+
+fn unsealed_keys(_key: u64, value: u64) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(1)
+    list.push(mut keys, value)
+    Ok(take keys)
+}
+
+fn unsealed_bytes_keys(_key: u64, value: Bytes) -> Result[List[u64], Capacity] {
+    let mut keys: List[u64] = list.with_capacity(1)
+    list.push(mut keys, list.len(value))
+    Ok(take keys)
+}
+
+type UnsealedNumber {
+    table: Table[u64, u64],
+    by: Index[u64, u64, u64, ()]
+}
+
+fn unsealed_draft(db: Db) -> Result[UnsealedNumber, Error] {
+    let mut d = declare(db, Migrate)?
+    let mut draft = declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let by = index(mut d, mut draft, "by", Many, unsealed_keys, std.codec.key_u64())?
+    Ok(UnsealedNumber(table: finish(mut d, take draft)?, by: take by))
+}
+
+fn unsealed_refused(
+    db: Db,
+    snap: Snapshot,
+    table: Table[u64, u64],
+    by: Index[u64, u64, u64, ()],
+) -> Result[(), Error] waits {
+    if let Error(Stale(id)) = get(reader(db)?, snap, table, 1) {
+        assert(id == table.id)
+    } else {
+        fail("an unsealed Table read a later table's row")
+    }
+    if let Error(Stale(id)) = find(reader(db)?, snap, by, Unbounded, Unbounded) {
+        assert(id == by.id)
+    } else {
+        fail("an unsealed Index read a later index")
+    }
+    Ok(())
+}
+
+fn unsealed_never_names(mut db: Db, old: UnsealedNumber) -> Result[(), Error] waits {
+    let (
+        live,
+        _,
+    ) = law_indexed(
+        mut db,
+        "rows",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+        "by",
+        unsealed_bytes_keys,
+        std.codec.key_u64(),
+    )?
+    assert(live.id == old.table.id)
+    let wrote = run(
+        mut db,
+        None,
+        copy_env(live),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 1, clone(b"\x08\x00\x00\x00\x00\x00\x00\x00"))
+        },
+    )
+    if let Ok(Committed(_)) = wrote {} else {
+        fail("the live table refused its row")
+    }
+    unsealed_refused(db, snapshot(db), old.table, old.by)?
+    if typed_put(mut db, old.table, 2, 7) {
+        fail("an unsealed Table wrote into a later table")
+    }
+    let from = snapshot(db)
+    let (side, _) = fork(mut db, "side", from)?
+    unsealed_refused(db, snapshot_of(db, side)?, old.table, old.by)
+}
+
+// L16: a declaration that never seals takes no id, so the next one is given the same ids for
+// other rows. A handle the first one returned must not read or write them, on any branch.
+@test
+fn unsealed_handles_never_name_a_later_table(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 16777216)
+    let old = unsealed_draft(db)?
+    unsealed_never_names(mut db, old)
+}
+
+// L16: a reopen keeps the StoreId and rereads `next_table`, so it reissues ids the same way.
+@test
+fn unsealed_handles_never_name_a_reopened_table(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    d: Dir,
+) -> Result[(), Error] waits {
+    let directory = disk_test_directory(d)
+    let first = open_funded(tasks, directory, c, r, disk_crash_options("install"))?
+    let old = unsealed_draft(first)?
+    close(take first)?
+    let mut db = open_funded(tasks, directory, c, r, disk_crash_options("install"))?
+    unsealed_never_names(mut db, old)?
+    close(take db)
+}
+
+fn unsealed_credit_schema(
+    mut s: std.codec.Schema,
+    _dictionary: std.codec.Codec[NewAccount],
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.define(mut s, "store.tests.Account", 0)?
+    if std.codec.record(mut s, 2)? {
+        return Ok(())
+    }
+    std.codec.field(mut s, "balance")?
+    std.codec.schema_u64(mut s)
+    std.codec.field_default(mut s, "credit", std.codec.of_u64(), 9)?
+    std.codec.close(mut s)
+    Ok(())
+}
+
+// D1: an unsealed declaration's schema number is reissued under the same table id, so its
+// handle must not decode or write rows of the schema that took the number.
+@test
+fn unsealed_schemas_never_decode_a_later_schema(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 16777216)
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), old_codec())?
+    let base = table(mut db, "rows", std.codec.key_u64(), old_codec())?
+    let mut abandoned = declare(db, Migrate)?
+    let draft = declare_table_with(mut abandoned, "rows", std.codec.key_u64(), new_codec())?
+    let old = finish(mut abandoned, take draft)?
+    let _ = take abandoned
+    let refused = run(
+        mut db,
+        None,
+        copy_env(old),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 1, NewAccount(balance: 10, bonus: 20))
+        },
+    )
+    if let Ok(Aborted(Undone(value: Stale(id), ..))) = refused {
+        assert(id == old.id)
+    } else {
+        fail("a row was written under a schema that never sealed")
+    }
+    let credit = std.codec.make(new_put, new_take, unsealed_credit_schema, 16)
+    let _ = law_table(mut db, "rows", std.codec.key_u64(), clone(credit))?
+    let live = table(mut db, "rows", std.codec.key_u64(), take credit)?
+    assert(live.id == old.id && live.readers.current == old.readers.current)
+    let wrote = run(
+        mut db,
+        None,
+        copy_env(live),
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, 1, NewAccount(balance: 10, bonus: 20))
+        },
+    )
+    if let Ok(Committed(_)) = wrote {} else {
+        fail("the live schema refused its row")
+    }
+    if let Error(Stale(id)) = get(reader(db)?, snapshot(db), old, 1) {
+        assert(id == old.id)
+    } else {
+        fail("an unsealed schema decoded a later schema's row")
+    }
+    if let Ok(_) = get(reader(db)?, snapshot(db), base, 9) {} else {
+        fail("a sealed handle went stale when a schema was appended")
+    }
+    Ok(())
 }

@@ -242,7 +242,7 @@ pub fn declare_table_with[K, V](mut d: Declare, name: String, take key: std.code
 pub fn declare_seq_table[V](mut d: Declare, name: String, take value: std.codec.Codec[V]) -> Result[TableDecl[u64, V], Error]
 pub fn finish_seq[V](mut d: Declare, take t: TableDecl[u64, V]) -> Result[SeqTable[V], Error]
 pub fn seq_table_identity[V](t: SeqTable[V]) -> (StoreId, u32)
-pub fn seq_schemas[V](t: SeqTable[V]) -> Arc[RowSchemas]
+pub fn seq_schemas[V](t: SeqTable[V]) -> Result[RowSchemas, Error]  // encoded from the codecs on each call; no handle keeps them
 pub fn seq_key_span[V](t: SeqTable[V], lo: Bound[u64], hi: Bound[u64]) -> Result[Read, Error]
 pub fn declared_table[K, V](t: TableDecl[K, V]) -> Result[Table[K, V], Error]
 
@@ -439,9 +439,10 @@ PostgreSQL GIN keeps a short posting list with its term and moves larger lists t
 A table built by a hop, compaction or seed stores its first incarnation id as four big-endian bytes in the catalog identity blob (`by` on an index). An ordinary table starts with an empty blob. A rewrite preserves the original id through later builds and renames. A fresh seed starts its own line. Prepared validation requires the identity bytes to stay equal for edits to an existing id.
 
 **Read handles (I3).** A table or index id names one incarnation: ids come from the `next_table` counter and are never reused, so a table recreated after `former` deleted it, or written as a new incarnation by `evolve`, `compact` or a seed, has a new id.
-- Every read (`fetch`, `range`, `count`, `lookup`, `entries`, the prefix forms, and the `Reader` forms of §1.5, also inside `look`) first looks up the handle's catalog key in the catalog tree of the roots it reads: the Tx's roots, or the Snapshot's. If the key is absent, or holds another id, the read is `Stale(id)`, with nothing read and nothing recorded. A catalog root byte-identical to the one-leaf root the handle was resolved against answers without the lookup (I3).
+- Every read (`fetch`, `range`, `count`, `lookup`, `entries`, the prefix forms, and the `Reader` forms of §1.5, also inside `look`) first looks up the handle's catalog key in the catalog tree of the roots it reads: the Tx's roots, or the Snapshot's. If the key is absent, or its row does not match the handle, the read is `Stale(id)`, with nothing read and nothing recorded.
+- A row matches when it holds the handle's id and the same description: the key schema and every value schema the row and the handle both hold, or for an index its key schema, extractor, form, payload schemas and projection, with its table's row matching too. The id alone is not enough. A declaration that never seals gives its table ids and schema numbers back, on this open or the next, so a later declaration can hold them for other rows. A handle keeps a 64-bit hash of the description, made when it was resolved, and no catalog bytes. The epoch, row counts, and a schema or index added later are not part of it, so those changes leave the handle readable. A handle that holds a schema the row does not have yet reads a Snapshot from before that schema, but a `put`, `cell_set` or `append` with it is `Stale(id)`.
 - So a handle from before a drop is `Stale` against a current Tx or a later Snapshot, and reads its rows from a Snapshot or pin older than the drop. A handle made after the drop is `Stale` against that older Snapshot.
-- Cost: one catalog lookup per read call, not per row.
+- Cost: one catalog lookup per read call, not per row, and a second for an index's table.
 
 **Value schemas (D1).**
 - **Schema numbers.** Each table's catalog entry lists the value schemas its rows were written in, as (number u16, schema bytes, fingerprint). The list is append-only, and a number is never reused. Every row value starts with its schema number (§2.4).

@@ -1,77 +1,228 @@
 // I3's read-handle checks (STORE-SPEC §1.2 "Read handles"): a handle's
-// catalog key must still name its id in the roots a read sees, and an index
-// handle's record must also be Public.
+// catalog key must still name its id in the roots a read sees, and the row
+// there must describe what the handle decodes. A declaration that never
+// seals gives its ids back, so the id alone does not name one incarnation.
+// An index handle's record must also be Public.
+pkg type CatalogName: shareable + send {
+    key: Bytes,
+    shape: u64,
+    // The value schemas the row held, and their parts of `shape` when it held several.
+    count: u16,
+    parts: Option[List[u64]],
+    // An index's table, whose rows its reads also decode.
+    owner: Option[Arc[CatalogName]]
+}
+
 pkg fn catalog_key_handle(take key: Bytes) -> Result[Arc[Bytes], store.Error] {
     Ok(arc.new(take key))
 }
 
-// The catalog root page bytes a handle resolved against, for `readable`: empty
-// when the root is a branch or holds a BLOB cell, whose lookup reads more than
-// the root's bytes.
-pkg fn catalog_page(catalog: pages.PageTree) -> Result[Arc[Bytes], store.Error] {
-    let image = page_layout.image_of(catalog.root)
-    if page_layout.level(image) != 0 {
-        return Ok(arc.new(list.new()))
+pkg fn catalog_name(
+    take key: Bytes,
+    row: Option[View[Bytes]],
+    take owner: Option[Arc[CatalogName]],
+) -> Result[Arc[CatalogName], store.Error] {
+    let mut name = CatalogName(
+        key: take key,
+        shape: SHAPE_MALFORMED,
+        count: 0,
+        parts: None,
+        owner: take owner,
+    )
+    if let Some(raw) = row {
+        let (count, take parts) = schema_parts(raw)
+        name.count = count
+        name.parts = take parts
+        let (shape, _) = row_shape(raw, name)
+        name.shape = shape
     }
-    if let Some(_) = page_layout.body(catalog.root, 0) {
-        return Ok(arc.new(list.new()))
-    }
-    Ok(arc.new(clone(page_layout.payload(image))))
+    Ok(arc.new(take name))
 }
 
-// I3's catalog check. `page` is the catalog root page the handle was resolved
-// against when that root was one leaf without BLOB cells, and empty otherwise.
-// A lookup in such a leaf reads only its bytes, so a root with the same bytes
-// lists the handle's id under its key and the lookup is skipped.
-// An index read also needs its record Public (§1.2). On the fast path the
-// record is the one the handle saw, so the handle's flag answers.
-pkg fn index_readable(
-    roots: pages.Roots,
-    key: Bytes,
-    page: Bytes,
-    id: u32,
-    public: bool,
-) -> Result[(), store.Error] {
-    if page_layout.payload(page_layout.image_of(roots.catalog.root)) == page {
-        if public {
-            return Ok(())
+// Not a hash: the row does not parse.
+const SHAPE_MALFORMED: u64 = 1
+
+// The end of the blob at `at`, or a value past the row's end.
+fn shape_blob(raw: Bytes, at: u64) -> u64 noalloc {
+    if at > list.len(raw) || list.len(raw) - at < 4 {
+        return list.len(raw) + 1
+    }
+    let n: u32 = list.word_le(raw, at)
+    at + 4 + int.widen(n)
+}
+
+// Order-dependent, so equal parts in different places do not cancel.
+fn shape_mix(hash: u64, part: u64) -> u64 noalloc {
+    int.wrapping_add(int.wrapping_mul(hash, 0x9E3779B185EBCA87u64), part)
+}
+
+fn schema_part(raw: Bytes, at: u64) -> u64 noalloc {
+    let number: u16 = list.word_le(raw, at)
+    int.wrapping_add(list.word_le(raw, at + 2), int.widen(number))
+}
+
+fn schema_parts(raw: Bytes) -> (u16, Option[List[u64]]) {
+    let len = list.len(raw)
+    let mut at = shape_blob(raw, 17)
+    if at > len || len - at < 2 || raw[0] == kind_byte(IndexKind) {
+        return (0, None)
+    }
+    let count: u16 = list.word_le(raw, at)
+    if count < 2 {
+        return (count, None)
+    }
+    at += 2
+    let mut parts: List[u64] = list.with_capacity(int.widen(count))
+    for _ in 0 .. int.widen(count) {
+        if at > len || len - at < 10 {
+            return (count, None)
         }
-        return Error(NotReady(declaration_index_name(key)?))
+        list.push(mut parts, schema_part(raw, at))
+        at = shape_blob(raw, at + 10)
     }
-    let Some(raw) = pages.get_page_row(roots.catalog, key) else {
-        return Error(Stale(id))
+    (count, Some(take parts))
+}
+
+// A hash of the parts of a catalog row that stay fixed while its id lives,
+// and whether the row holds every value schema `name` does. Value schemas are
+// only appended, so either row can be the older one: the hash covers the
+// schemas both hold, then the rest of the handle's own.
+fn row_shape(raw: Bytes, name: CatalogName) -> (u64, bool) noalloc {
+    let len = list.len(raw)
+    let mut at = shape_blob(raw, 17)
+    if at > len || len - at < 2 {
+        return (SHAPE_MALFORMED, true)
     }
-    if list.len(raw) < 5 {
-        return Error(pages.malformed(0))
+    if raw[0] == kind_byte(IndexKind) {
+        return (index_shape(raw, at), true)
     }
-    if format.read_le(raw, 1, 4) != int.widen(id) {
-        return Error(Stale(id))
+    let mut shape = int.wrapping_add(std.check.xxh3(raw, 17, at), int.widen(raw[0]))
+    let held: u16 = list.word_le(raw, at)
+    at += 2
+    for _ in 0 .. int.widen(order.min(held, name.count)) {
+        if at > len || len - at < 10 {
+            return (SHAPE_MALFORMED, true)
+        }
+        shape = shape_mix(shape, schema_part(raw, at))
+        at = shape_blob(raw, at + 10)
     }
-    if !record_public(raw) {
-        return Error(NotReady(declaration_index_name(key)?))
+    if held >= name.count {
+        return (shape, true)
+    }
+    if let Some(parts) = view name.parts {
+        for i in int.widen(held) .. list.len(parts) {
+            shape = shape_mix(shape, parts[i])
+        }
+    }
+    (shape, false)
+}
+
+// The key schema, extractor, form, payload schemas and projection.
+fn index_shape(raw: Bytes, key: u64) -> u64 noalloc {
+    let len = list.len(raw)
+    let mut at = shape_blob(raw, shape_blob(raw, key + 4))
+    if at > len || len - at < 3 {
+        return SHAPE_MALFORMED
+    }
+    at += 1
+    // Two spans, since a hash of more than 240 bytes takes a slower path.
+    let mut shape = if at - 17 <= 240 {
+        std.check.xxh3(raw, 17, at)
+    } else {
+        shape_mix(std.check.xxh3(raw, 17, key), std.check.xxh3(raw, key, at))
+    }
+    let count: u16 = list.word_le(raw, at)
+    at += 2
+    for _ in 0 .. int.widen(count) {
+        let start = at
+        at = shape_blob(raw, at)
+        if at > len {
+            return SHAPE_MALFORMED
+        }
+        shape = shape_mix(shape, std.check.xxh3(raw, start, at))
+    }
+    let end = shape_blob(raw, shape_blob(raw, at))
+    if end > len {
+        return SHAPE_MALFORMED
+    }
+    if end - at > 8 {
+        shape = shape_mix(shape, std.check.xxh3(raw, at, end))
+    }
+    shape
+}
+
+pkg fn index_readable(roots: pages.Roots, name: CatalogName, id: u32) -> Result[(), store.Error] {
+    let owner = match view name.owner {
+        Some(table) => pages.get_page_row(roots.catalog, table.key),
+        None => None,
+    }
+    index_readable_row(pages.get_page_row(roots.catalog, name.key), owner, name, id)
+}
+
+pkg fn index_readable_row(
+    row: Option[View[Bytes]],
+    owner: Option[View[Bytes]],
+    name: CatalogName,
+    id: u32,
+) -> Result[(), store.Error] {
+    readable_row(row, name, id)?
+    if let Some(table) = view name.owner {
+        if let Error(Stale(_)) = readable_row(owner, table, list.word_be(name.key, 1)) {
+            return Error(Stale(id))
+        }
+    }
+    if let Some(raw) = row {
+        if !record_public(raw) {
+            return Error(NotReady(declaration_index_name(name.key)?))
+        }
     }
     Ok(())
 }
 
-pkg fn readable(roots: pages.Roots, key: Bytes, page: Bytes, id: u32) -> Result[(), store.Error] {
-    if page_layout.payload(page_layout.image_of(roots.catalog.root)) == page {
-        return Ok(())
-    }
-    readable_row(pages.get_page_row(roots.catalog, key), id)
+pkg fn readable(roots: pages.Roots, name: CatalogName, id: u32) -> Result[(), store.Error] {
+    readable_row(pages.get_page_row(roots.catalog, name.key), name, id)
 }
 
-pkg fn readable_row(row: Option[View[Bytes]], id: u32) -> Result[(), store.Error] {
-    match row {
-        Some(raw) => {
-            if list.len(raw) < 5 {
-                return Error(pages.malformed(0))
-            }
-            if format.read_le(raw, 1, 4) == int.widen(id) {
-                Ok(())
-            } else {
-                Error(Stale(id))
-            }
-        },
-        None => Error(Stale(id))
+pkg fn readable_row(
+    row: Option[View[Bytes]],
+    name: CatalogName,
+    id: u32,
+) -> Result[(), store.Error] {
+    let _ = holds_schemas(row, name, id)?
+    Ok(())
+}
+
+pkg fn writable(roots: pages.Roots, name: CatalogName, id: u32) -> Result[(), store.Error] {
+    if holds_schemas(pages.get_page_row(roots.catalog, name.key), name, id)? {
+        Ok(())
+    } else {
+        Error(Stale(id))
     }
+}
+
+// Whether the row, once it matches, holds the schema the handle writes. A
+// Snapshot from before that schema reads, but nothing may write it there.
+pkg fn holds_schemas(
+    row: Option[View[Bytes]],
+    name: CatalogName,
+    id: u32,
+) -> Result[bool, store.Error] {
+    let Some(raw) = row else {
+        return Error(Stale(id))
+    }
+    if list.len(raw) < 17 {
+        return Error(pages.malformed(0))
+    }
+    let found: u32 = list.word_le(raw, 1)
+    if found != id {
+        return Error(Stale(id))
+    }
+    let (shape, whole) = row_shape(raw, name)
+    if shape == SHAPE_MALFORMED {
+        return Error(pages.malformed(17))
+    }
+    if shape != name.shape {
+        return Error(Stale(id))
+    }
+    Ok(whole)
 }

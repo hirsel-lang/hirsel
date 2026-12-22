@@ -1057,8 +1057,7 @@ pub type RowSchemas: codec + shareable + send {
 pub opaque type Readers[V]: shareable + send {
     codec: std.codec.Codec[V],
     current: u16,
-    older: List[Option[std.codec.Reader[V]]],
-    schemas: Arc[RowSchemas]
+    older: List[Option[std.codec.Reader[V]]]
 }
 
 /// A typed table. A row's value stays inline in its leaf while its encoding is at
@@ -1067,8 +1066,7 @@ pub opaque type Readers[V]: shareable + send {
 pub opaque type Table[K, V]: shareable + send {
     store: StoreId,
     id: u32,
-    catalog_key: Arc[Bytes],
-    catalog_page: Arc[Bytes],
+    catalog_key: Arc[catalog.CatalogName],
     key: std.codec.Key[K],
     readers: Arc[Readers[V]]
 }
@@ -1078,8 +1076,7 @@ pub type IndexKind: key + shareable + send = Many | Unique
 pub opaque type Index[J, K, V, P]: shareable + send {
     store: StoreId,
     id: u32,
-    catalog_key: Arc[Bytes],
-    catalog_page: Arc[Bytes],
+    catalog_key: Arc[catalog.CatalogName],
     table: u32,
     key: std.codec.Key[J],
     primary: std.codec.Key[K],
@@ -1087,7 +1084,7 @@ pub opaque type Index[J, K, V, P]: shareable + send {
     kind: IndexKind,
     payload: Option[Arc[Readers[P]]],
     payload_codec: std.codec.Codec[P],
-    // The record was Public in the catalog root page `catalog_page` names.
+    // The record was Public when the handle was resolved.
     public: bool,
     // Current payload rows decode with the built-in List[i8] decoder, so next_i8_entry may lend them.
     lendable: bool
@@ -1100,8 +1097,8 @@ type PageRows[K, V]: send {
     decoder: RowDecoder[K, V]
 }
 
-pub fn row_schemas[K, V](t: Table[K, V]) -> Arc[RowSchemas] {
-    arc.share(t.readers.schemas)
+pub fn row_schemas[K, V](t: Table[K, V]) -> Result[RowSchemas, Error] {
+    described(t.key, t.readers.codec)
 }
 
 fn typed_bound[K](k: std.codec.Key[K], limit: Bound[K]) -> Result[Bound[Bytes], Error] {
@@ -1113,20 +1110,13 @@ fn typed_bound[K](k: std.codec.Key[K], limit: Bound[K]) -> Result[Bound[Bytes], 
 }
 
 fn writable[K, V](tx: Tx, t: Table[K, V]) -> Result[List[(u64, indexes.Catalog)], Error] {
-    writable_bytes(tx, t.store, t.id, t.catalog_key, t.catalog_page, t.readers.current)
+    writable_bytes(tx, t.store, t.id, t.catalog_key, t.readers.current)
 }
 
 /// Borrow the stored schema tag and codec bytes, including any staged write.
 pub fn fetch_bytes[K, V](tx: Tx, t: Table[K, V], k: K) -> Result[Option[View[Bytes]], Error] in tx {
     let key_len = std.codec.encoded_key_len(t.key, k)
-    let mut p = prepare_table_fetch_bytes(
-        tx,
-        t.store,
-        t.id,
-        t.catalog_key,
-        t.catalog_page,
-        key_len,
-    )?
+    let mut p = prepare_table_fetch_bytes(tx, t.store, t.id, t.catalog_key, key_len)?
     std.codec.encode_key(t.key, mut p, k)
     finish_table_fetch_bytes(tx, take p)
 }
@@ -1139,14 +1129,7 @@ pub fn fetch_bytes[K, V](tx: Tx, t: Table[K, V], k: K) -> Result[Option[View[Byt
 /// A key page that cannot be read fails both; no lookup or I/O failure is `Ok(false)`.
 pub fn contains[K, V](tx: Tx, t: Table[K, V], k: K) -> Result[bool, Error] {
     let key_len = std.codec.encoded_key_len(t.key, k)
-    let mut p = prepare_table_fetch_bytes(
-        tx,
-        t.store,
-        t.id,
-        t.catalog_key,
-        t.catalog_page,
-        key_len,
-    )?
+    let mut p = prepare_table_fetch_bytes(tx, t.store, t.id, t.catalog_key, key_len)?
     std.codec.encode_key(t.key, mut p, k)
     finish_table_contains(tx, take p)
 }
@@ -1257,15 +1240,11 @@ fn readers[V](
     value: std.codec.Codec[V],
     c: indexes.Catalog,
     current: u16,
-    schema: Bytes,
     mut noted: Evolution,
     name: String,
     rows: u64,
 ) -> Result[Arc[Readers[V]], Error] {
-    let mut older: List[Option[std.codec.Reader[V]]] = list.with_capacity(int.widen(c.next))
-    for _ in 0u64 .. int.widen(c.next) {
-        list.push(mut older, None)
-    }
+    let mut older: List[Option[std.codec.Reader[V]]] = list.new()
     resolve_reader_schemas(
         c,
         current,
@@ -1274,12 +1253,16 @@ fn readers[V](
         rows,
         scoped fn(number: u16, writer: Bytes) -> Result[(), List[std.codec.Mismatch]] {
             let resolved = std.codec.resolve(value, writer)?
-            let _ = list.set(mut older, int.widen(number), Some(take resolved))
+            let slot: u64 = int.widen(number)
+            list.reserve(mut older, int.saturating_sub(slot + 1, list.len(older)))
+            while list.len(older) <= slot forever {
+                list.push(mut older, None)
+            }
+            let _ = list.set(mut older, slot, Some(take resolved))
             Ok(())
         },
     )?
-    let schemas = reader_schemas(c.key, schema)?
-    Ok(arc.new(Readers(codec: value, current: current, older: take older, schemas: take schemas)))
+    Ok(arc.new(Readers(codec: value, current: current, older: take older)))
 }
 
 pub fn table[K, V](
@@ -1312,18 +1295,22 @@ fn stage_named_table[K, V](
     std.codec.schema(value, mut schema) ?=> |_| Schema(0)
     let (number, found, rows, fp) = stage_named_table_match(mut plan, name, c, key_schema, schema)?
     // Resolve before publishing a schema addition: Schema is always without effect.
-    let resolved = readers(value, c, number, schema, mut plan.evolution, name, rows)?
+    let resolved = readers(value, c, number, mut plan.evolution, name, rows)?
     record_row_validator(mut plan.evolution, value, resolved, name, c.id)?
     let id = c.id
-    let (
-        take key_handle,
-        take seen,
-    ) = stage_named_table_commit(mut plan, take k, mut c, number, found, fp, take schema)?
+    let key_handle = stage_named_table_commit(
+        mut plan,
+        take k,
+        mut c,
+        number,
+        found,
+        fp,
+        take schema,
+    )?
     Ok(Table(
         store: plan.store,
         id: id,
         catalog_key: take key_handle,
-        catalog_page: take seen,
         key: key,
         readers: take resolved,
     ))
@@ -1354,13 +1341,13 @@ fn named_table_handle[K, V](
     std.codec.schema(value, mut schema) ?=> |_| Schema(0)
     let number = named_table_handle_match(c, key_schema, schema)?
     let mut none = no_evolution()
-    let resolved = readers(value, c, number, schema, mut none, name, 0)?
-    let (take key_handle, take seen) = named_table_handle_handles(catalog_tree, take k)?
+    let resolved = readers(value, c, number, mut none, name, 0)?
+    let row = pages.get_page_row(catalog_tree, k)
+    let key_handle = catalog.catalog_name(clone(k), row, None)?
     Ok(Table(
         store: store_id,
         id: c.id,
         catalog_key: take key_handle,
-        catalog_page: take seen,
         key: key,
         readers: take resolved,
     ))
@@ -1370,12 +1357,13 @@ fn catalog_index_handle[J, K, V, P](
     catalog_tree: pages.PageTree,
     t: Table[K, V],
     c: indexes.Catalog,
-    take k: Bytes,
+    k: Bytes,
     take key: std.codec.Key[J],
     take payload: Option[Arc[Readers[P]]],
     payload_codec: std.codec.Codec[P],
 ) -> Result[Index[J, K, V, P], Error] {
-    let public = match pages.get_page_row(catalog_tree, k) {
+    let row = pages.get_page_row(catalog_tree, k)
+    let public = match row {
         Some(raw) => catalog.record_public(raw),
         None => false,
     }
@@ -1383,8 +1371,7 @@ fn catalog_index_handle[J, K, V, P](
     Ok(Index(
         store: t.store,
         id: c.id,
-        catalog_key: catalog.catalog_key_handle(take k)?,
-        catalog_page: catalog.catalog_page(catalog_tree)?,
+        catalog_key: catalog.catalog_name(clone(k), row, Some(arc.share(t.catalog_key)))?,
         table: t.id,
         key: key,
         primary: t.key,
@@ -1576,7 +1563,7 @@ fn typed_put(mut db: Db, t: Table[u64, u64], k: u64, v: u64) -> bool waits {
 }
 
 fn check_table_write[K, V](tx: Tx, t: Table[K, V]) -> Result[List[(u64, indexes.Catalog)], Error] {
-    check_table_write_bytes(tx, t.store, t.id, t.catalog_key, t.catalog_page, t.readers.current)
+    check_table_write_bytes(tx, t.store, t.id, t.catalog_key, t.readers.current)
 }
 
 /// Writes `v` under `k`. An encoding of `v` longer than `INLINE_VALUE_MAX` (1,022)
@@ -1586,7 +1573,7 @@ pub fn put[K, V](mut tx: Tx, t: Table[K, V], k: K, v: V) -> Result[(), Error] {
         take indexes,
         take p0,
         tail,
-    ) = prepare_table_put(tx, t.store, t.id, t.catalog_key, t.catalog_page, t.readers.current)?
+    ) = prepare_table_put(tx, t.store, t.id, t.catalog_key, t.readers.current)?
     let mut p = take p0
     std.codec.encode_key(t.key, mut p, k)
     let ops = option.unwrap(tx.indexes)
@@ -1605,14 +1592,7 @@ pub fn put[K, V](mut tx: Tx, t: Table[K, V], k: K, v: V) -> Result[(), Error] {
 }
 
 pub fn delete[K, V](mut tx: Tx, t: Table[K, V], k: K) -> Result[bool, Error] {
-    let indexes = check_table_write_bytes(
-        tx,
-        t.store,
-        t.id,
-        t.catalog_key,
-        t.catalog_page,
-        t.readers.current,
-    )?
+    let indexes = check_table_write_bytes(tx, t.store, t.id, t.catalog_key, t.readers.current)?
     let key = catalog.encode_key(t.key, k)?
     remove_indexed(mut tx, t.id, t.readers.current, indexes, key)
 }
