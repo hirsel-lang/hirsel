@@ -1,7 +1,5 @@
 # Core contract laws
 
-Run these laws with the shared [core and std walker](../../std/tests/README.md).
-Use `core.<file-stem>` filters. Private laws begin with `// test-of: core.<module>`;
-evaluator-only misuse laws also declare `// test-backend: evaluator` and their
-reason. The shared README documents exact oracles, backend targets and reporting.
-These files are never canonical library or product inputs.
+`hirsel.hdata` describes the package `local/coretests`. Every `@test` in its sources is a law
+of a public `core` operation. It is a sibling of the
+[std law packages](../../std/tests/README.md), which documents how to run all three.
