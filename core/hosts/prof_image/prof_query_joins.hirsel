@@ -956,7 +956,9 @@ fn build_resource_totals(
     }
     for i in 0u64 .. list.len(p.runtime_counters) {
         let c = p.runtime_counters[i]
-        add_res_total(mut rows, "counter", c.counter, 1, c.value)
+        if !prof_import.is_mark_sample(c.counter) {
+            add_res_total(mut rows, "counter", c.counter, 1, c.value)
+        }
     }
     for i in 0u64 .. list.len(p.stage_intervals) {
         let s = p.stage_intervals[i]
@@ -1103,6 +1105,412 @@ fn write_interval_costs(mut b: std.json.Builder, t: prof_export.Table[IntervalCo
             prof_export.write_optional_count(mut out, r.attributed_requests)
             prof_export.write_optional_count(mut out, r.attributed_ns)
             std.json.builder_opt_str(mut out, r.boundary)
+        },
+    )
+}
+
+// The marking task's running totals at one stage mark. A repeated timestamp
+// with different totals cannot be paired with its mark.
+type MarkSample {
+    task_id: u64,
+    allocations: Option[u64],
+    allocated_bytes: Option[u64],
+    conflict: bool,
+}
+
+// What one marked interval allocated on the task that marked it. The amounts
+// are null unless `status` is `exact`, `spawned` or `spawn_unknown`.
+pub type IntervalAllocation {
+    interval_id: u64,
+    stage: String,
+    entity_kind: String,
+    entity_id: u64,
+    task_id: Option[u64],
+    allocations: Option[u64],
+    allocated_bytes: Option[u64],
+    spawned_tasks: Option[u64],
+    status: String,
+}
+
+// Exact intervals only. `qualified` counts the other intervals with amounts
+// and `withheld` those without.
+pub type StageAllocation {
+    stage: String,
+    entity_kind: String,
+    exact: u64,
+    zero: u64,
+    qualified: u64,
+    withheld: u64,
+    allocations: Option[u64],
+    allocated_bytes: Option[u64],
+    min_allocations: Option[u64],
+    p50_allocations: Option[u64],
+    max_allocations: Option[u64],
+    min_bytes: Option[u64],
+    p50_bytes: Option[u64],
+    max_bytes: Option[u64],
+}
+
+fn joined_sample(old: Option[u64], value: u64) -> (Option[u64], bool) noalloc {
+    match old {
+        Some(v) => (Some(v), v != value),
+        None => (Some(value), false),
+    }
+}
+
+fn mark_samples(p: hprof_format.Hprof) -> Map[(u64, u64), MarkSample] {
+    let mut out: Map[(u64, u64), MarkSample] = map.new()
+    for c in p.runtime_counters {
+        if !prof_import.is_mark_sample(c.counter) {
+            continue
+        }
+        let tid: u64 = int.widen(c.tid)
+        let key = (tid, c.ts_ns)
+        let mut sample = match map.remove(mut out, key) {
+            Some(take old) => take old,
+            None => MarkSample(
+                task_id: c.entity_id,
+                allocations: None,
+                allocated_bytes: None,
+                conflict: false,
+            ),
+        }
+        let differs = if c.counter == prof_import.MARK_ALLOCATIONS {
+            let (value, differs) = joined_sample(sample.allocations, c.value)
+            sample.allocations = value
+            differs
+        } else {
+            let (value, differs) = joined_sample(sample.allocated_bytes, c.value)
+            sample.allocated_bytes = value
+            differs
+        }
+        if differs || sample.task_id != c.entity_id {
+            sample.conflict = true
+        }
+        map.insert(mut out, key, take sample)
+    }
+    out
+}
+
+// Creation times of each task's direct children, ascending.
+fn spawn_times(p: hprof_format.Hprof) -> Map[u64, List[u64]] {
+    let mut spawns: List[(u64, u64)] = list.new()
+    for t in p.tasks {
+        if let (Some(parent), Some(start)) = (t.parent_id, t.start_ns) {
+            list.push(mut spawns, (p.tasks[parent - 1].runtime_id, start))
+        }
+    }
+    std.list.sort_stable(
+        mut spawns,
+        scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut out: Map[u64, List[u64]] = map.new()
+    let mut i = 0u64
+    while i < list.len(spawns) {
+        let parent = spawns[i].0
+        let mut times: List[u64] = list.new()
+        while i < list.len(spawns) && spawns[i].0 == parent {
+            list.push(mut times, spawns[i].1)
+            i += 1
+        }
+        map.insert(mut out, parent, take times)
+    }
+    out
+}
+
+fn sample_at(
+    samples: Map[(u64, u64), MarkSample],
+    tid: Option[u32],
+    ts: Option[u64],
+) -> Option[View[MarkSample]] in samples {
+    match (tid, ts) {
+        (Some(t), Some(at)) => {
+            let thread: u64 = int.widen(t)
+            map.get(samples, (thread, at))
+        },
+        _ => None,
+    }
+}
+
+fn build_interval_allocations(p: hprof_format.Hprof) -> List[IntervalAllocation] {
+    let samples = mark_samples(p)
+    let spawns = spawn_times(p)
+    let mut lost = false
+    for g in p.runtime_gaps {
+        if g.category != "memory" {
+            lost = true
+        }
+    }
+    let mut rows: List[IntervalAllocation] = list.new()
+    for s in p.stage_intervals {
+        let mut row = IntervalAllocation(
+            interval_id: s.id,
+            stage: clone(s.stage),
+            entity_kind: clone(s.entity_kind),
+            entity_id: s.entity_id,
+            task_id: None,
+            allocations: None,
+            allocated_bytes: None,
+            spawned_tasks: None,
+            status: "",
+        )
+        if let Some(boundary) = s.boundary {
+            row.status = clone(boundary)
+            list.push(mut rows, take row)
+            continue
+        }
+        let begin = sample_at(samples, s.begin_tid, s.start_ns)
+        let end = sample_at(samples, s.end_tid, s.end_ns)
+        match (begin, end) {
+            (Some(a), Some(z)) => {
+                if a.conflict || z.conflict {
+                    row.status = "ambiguous"
+                } else if a.task_id != z.task_id {
+                    row.status = "cross_task"
+                } else if let (
+                    Some(a_n),
+                    Some(z_n),
+                    Some(a_b),
+                    Some(z_b),
+                ) = (a.allocations, z.allocations, a.allocated_bytes, z.allocated_bytes) {
+                    let n = int.checked_sub(z_n, a_n)
+                    let size = int.checked_sub(z_b, a_b)
+                    if option.is_none(n) || option.is_none(size) {
+                        row.status = "ambiguous"
+                    } else {
+                        let children = match map.get(spawns, a.task_id) {
+                            Some(times) => spawned_between(times, s.start_ns, s.end_ns),
+                            None => 0u64,
+                        }
+                        let unknown = loss_overlaps(p, s.start_ns, s.end_ns)
+                        row.task_id = Some(a.task_id)
+                        row.allocations = n
+                        row.allocated_bytes = size
+                        row.spawned_tasks = if unknown {
+                            None
+                        } else {
+                            Some(children)
+                        }
+                        row.status = if unknown {
+                            "spawn_unknown"
+                        } else if children == 0 {
+                            "exact"
+                        } else {
+                            "spawned"
+                        }
+                    }
+                } else {
+                    row.status = "unavailable"
+                }
+            },
+            _ => {
+                // A point mark spans nothing and carries no sample.
+                if s.start_ns == s.end_ns && s.begin_tid == s.end_tid {
+                    continue
+                }
+                row.status = if lost {
+                    "event_loss"
+                } else {
+                    "unavailable"
+                }
+            },
+        }
+        list.push(mut rows, take row)
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: IntervalAllocation, b: IntervalAllocation) -> Order {
+            std.order.then(
+                order.compare(b.allocated_bytes, a.allocated_bytes),
+                order.compare(a.interval_id, b.interval_id),
+            )
+        },
+    )
+    rows
+}
+
+// Whether a lost record inside the interval could be a task creation.
+fn loss_overlaps(p: hprof_format.Hprof, start: Option[u64], end: Option[u64]) -> bool noalloc {
+    let (Some(from), Some(to)) = (start, end) else {
+        return true
+    }
+    for g in p.runtime_gaps {
+        if g.category != "memory" && g.first_ns <= to && g.last_ns >= from {
+            return true
+        }
+    }
+    false
+}
+
+fn spawned_between(times: List[u64], start: Option[u64], end: Option[u64]) -> u64 noalloc {
+    let (Some(from), Some(to)) = (start, end) else {
+        return 0
+    }
+    let first = std.list.partition_point(
+        times,
+        from,
+        fn(t: u64, at: u64) -> bool noalloc {
+            t < at
+        },
+    )
+    let last = std.list.partition_point(
+        times,
+        to,
+        fn(t: u64, at: u64) -> bool noalloc {
+            t <= at
+        },
+    )
+    last - first
+}
+
+fn build_stage_allocations(
+    intervals: List[IntervalAllocation],
+    limit: u64,
+) -> prof_export.Table[StageAllocation] {
+    let mut groups: Map[(String, String), List[u64]] = map.new()
+    for i in 0u64 .. list.len(intervals) {
+        let key = (clone(intervals[i].stage), clone(intervals[i].entity_kind))
+        let mut members = match map.remove(mut groups, key) {
+            Some(take old) => take old,
+            None => list.new(),
+        }
+        list.push(mut members, i)
+        map.insert(mut groups, take key, take members)
+    }
+    let mut rows: List[StageAllocation] = list.new()
+    for (key, members) in groups {
+        let mut counts: List[u64] = list.new()
+        let mut sizes: List[u64] = list.new()
+        let mut zero = 0u64
+        let mut qualified = 0u64
+        let mut total = 0u64
+        let mut total_bytes = 0u64
+        for i in members {
+            let r = intervals[i]
+            if r.status == "spawned" || r.status == "spawn_unknown" {
+                qualified += 1
+            } else if let (Some(n), Some(size)) = (r.allocations, r.allocated_bytes) {
+                if n == 0 {
+                    zero += 1
+                }
+                total += n
+                total_bytes += size
+                list.push(mut counts, n)
+                list.push(mut sizes, size)
+            }
+        }
+        std.list.sort_ordered(mut counts)
+        std.list.sort_ordered(mut sizes)
+        let exact = list.len(counts)
+        list.push(
+            mut rows,
+            StageAllocation(
+                stage: clone(key.0),
+                entity_kind: clone(key.1),
+                exact: exact,
+                zero: zero,
+                qualified: qualified,
+                withheld: list.len(members) - exact - qualified,
+                allocations: if exact == 0 {
+                    None
+                } else {
+                    Some(total)
+                },
+                allocated_bytes: if exact == 0 {
+                    None
+                } else {
+                    Some(total_bytes)
+                },
+                min_allocations: nearest_rank(counts, 0),
+                p50_allocations: nearest_rank(counts, 50),
+                max_allocations: nearest_rank(counts, 100),
+                min_bytes: nearest_rank(sizes, 0),
+                p50_bytes: nearest_rank(sizes, 50),
+                max_bytes: nearest_rank(sizes, 100),
+            ),
+        )
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: StageAllocation, b: StageAllocation) -> Order {
+            std.order.then(
+                order.compare(b.allocated_bytes, a.allocated_bytes),
+                std.order.then(
+                    order.compare(a.stage, b.stage),
+                    order.compare(a.entity_kind, b.entity_kind),
+                ),
+            )
+        },
+    )
+    prof_export.capped(take rows, limit)
+}
+
+fn write_stage_allocations(mut b: std.json.Builder, t: prof_export.Table[StageAllocation]) {
+    prof_export.write_table(
+        mut b,
+        [
+            "stage",
+            "entity_kind",
+            "exact",
+            "zero",
+            "qualified",
+            "withheld",
+            "allocations",
+            "allocated_bytes",
+            "min_allocations",
+            "p50_allocations",
+            "max_allocations",
+            "min_bytes",
+            "p50_bytes",
+            "max_bytes",
+        ],
+        t,
+        scoped fn(mut out: std.json.Builder, r: StageAllocation) {
+            std.json.builder_string(mut out, r.stage)
+            std.json.builder_string(mut out, r.entity_kind)
+            prof_export.write_count(mut out, r.exact)
+            prof_export.write_count(mut out, r.zero)
+            prof_export.write_count(mut out, r.qualified)
+            prof_export.write_count(mut out, r.withheld)
+            prof_export.write_optional_count(mut out, r.allocations)
+            prof_export.write_optional_count(mut out, r.allocated_bytes)
+            prof_export.write_optional_count(mut out, r.min_allocations)
+            prof_export.write_optional_count(mut out, r.p50_allocations)
+            prof_export.write_optional_count(mut out, r.max_allocations)
+            prof_export.write_optional_count(mut out, r.min_bytes)
+            prof_export.write_optional_count(mut out, r.p50_bytes)
+            prof_export.write_optional_count(mut out, r.max_bytes)
+        },
+    )
+}
+
+fn write_interval_allocations(mut b: std.json.Builder, t: prof_export.Table[IntervalAllocation]) {
+    prof_export.write_table(
+        mut b,
+        [
+            "interval_id",
+            "stage",
+            "entity_kind",
+            "entity_id",
+            "task_id",
+            "allocations",
+            "allocated_bytes",
+            "spawned_tasks",
+            "status",
+        ],
+        t,
+        scoped fn(mut out: std.json.Builder, r: IntervalAllocation) {
+            prof_export.write_count(mut out, r.interval_id)
+            std.json.builder_string(mut out, r.stage)
+            std.json.builder_string(mut out, r.entity_kind)
+            prof_export.write_count(mut out, r.entity_id)
+            prof_export.write_optional_count(mut out, r.task_id)
+            prof_export.write_optional_count(mut out, r.allocations)
+            prof_export.write_optional_count(mut out, r.allocated_bytes)
+            prof_export.write_optional_count(mut out, r.spawned_tasks)
+            std.json.builder_string(mut out, r.status)
         },
     )
 }
@@ -1371,6 +1779,8 @@ pub type StagesDetail {
     linked_waits: Option[prof_export.Table[LinkedWaitRow]],
     resource_totals: prof_export.Table[ResourceTotalRow],
     interval_costs: prof_export.Table[IntervalCost],
+    stage_allocations: prof_export.Table[StageAllocation],
+    interval_allocations: prof_export.Table[IntervalAllocation],
     post_release: prof_post_release.PostReleaseReport,
 }
 
@@ -1639,6 +2049,9 @@ fn query_stages_core(
     let mut cgroups: List[CounterGroup] = list.new()
     for i in 0u64 .. list.len(p.runtime_counters) {
         let c = p.runtime_counters[i]
+        if prof_import.is_mark_sample(c.counter) {
+            continue
+        }
         let mut found = false
         for ci in 0u64 .. list.len(cgroups) {
             if cgroups[ci].counter == c.counter {
@@ -1703,10 +2116,13 @@ fn query_stages_core(
                 ),
             )
         }
+        let allocations = build_interval_allocations(p)
         Some(StagesDetail(
             linked_waits: linked_waits,
             resource_totals: build_resource_totals(p, spans, limit),
             interval_costs: build_interval_costs(p, spans, limit),
+            stage_allocations: build_stage_allocations(allocations, limit),
+            interval_allocations: prof_export.capped(take allocations, limit),
             post_release: prof_post_release.query_post_release(p, pr_spans, coverage_ok, limit)?,
         ))
     } else {
@@ -1862,6 +2278,10 @@ pub fn write_stages(mut b: std.json.Builder, s: StagesResult) {
         write_resource_totals(mut b, d.resource_totals)
         std.json.builder_key(mut b, "interval_costs")
         write_interval_costs(mut b, d.interval_costs)
+        std.json.builder_key(mut b, "stage_allocations")
+        write_stage_allocations(mut b, d.stage_allocations)
+        std.json.builder_key(mut b, "interval_allocations")
+        write_interval_allocations(mut b, d.interval_allocations)
         std.json.builder_key(mut b, "post_release")
         prof_post_release.write_post_release(mut b, d.post_release)
     }

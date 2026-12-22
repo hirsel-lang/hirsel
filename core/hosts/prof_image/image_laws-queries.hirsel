@@ -921,7 +921,7 @@ fn obs_gap_rec(ts: u64, tid: u32, cause: u64, dropped: u64) -> prof_import.ObsRe
         tid: tid,
         kind: 28,
         sequence: 0,
-        words: [cause, dropped],
+        words: [cause, dropped, ts, ts, 1],
         payload: list.new(),
     )
 }
@@ -1084,6 +1084,120 @@ fn read_bench_probe_join_and_swapped_field_rejection() {
     assert(inc.hprof.stage_intervals[2].boundary == Some("unopened"))
     let ledger = prof_query_joins.derive_loss_ledger(inc.hprof)
     assert(list.len(ledger) >= 1)
+}
+
+fn mark_with_totals(
+    mut b: prof_import.ProfileBuilder,
+    ts: u64,
+    tid: u32,
+    edge: u64,
+    id: u64,
+    totals: (u64, u64, u64),
+) {
+    let (task, allocations, size) = totals
+    result.unwrap(prof_import.ingest_join(mut b, obs_count_rec(ts, tid, 55, 3, task, allocations)))
+    result.unwrap(prof_import.ingest_join(mut b, obs_count_rec(ts, tid, 56, 3, task, size)))
+    result.unwrap(prof_import.ingest_join(mut b, obs_mark_rec(ts, tid, 7, edge, 1, id, 1, 0, 0)))
+}
+
+@test
+fn marked_operations_report_exact_allocations_or_say_why_not() {
+    let mut b = prof_import.new_builder(1)
+    // Task 1 runs operations 1 (3 blocks, 640 bytes) and 2 (none) and moves to
+    // another thread inside 1. Task 2 allocates throughout on thread 2.
+    mark_with_totals(mut b, 100, 1, 1, 1, (1, 10, 1000))
+    mark_with_totals(mut b, 110, 2, 1, 3, (2, 500, 70000))
+    mark_with_totals(mut b, 200, 3, 2, 1, (1, 13, 1640))
+    mark_with_totals(mut b, 210, 3, 1, 2, (1, 13, 1640))
+    mark_with_totals(mut b, 220, 3, 2, 2, (1, 13, 1640))
+    mark_with_totals(mut b, 230, 2, 2, 3, (2, 900, 170000))
+    // 4 begins on task 1 and ends on task 2.
+    mark_with_totals(mut b, 300, 3, 1, 4, (1, 13, 1640))
+    mark_with_totals(mut b, 310, 2, 2, 4, (2, 901, 170100))
+    // 5 spawns task 3, whose own allocations are not in the count.
+    mark_with_totals(mut b, 400, 3, 1, 5, (1, 14, 1700))
+    mark_with_totals(mut b, 420, 3, 2, 5, (1, 16, 1900))
+    // 6 has marks without samples. 7 never ends. 8 has two totals at one time.
+    for edge in 1u64 .. 3 {
+        let rec = obs_mark_rec(500 + edge, 3, 7, edge, 1, 6, 1, 0, 0)
+        result.unwrap(prof_import.ingest_join(mut b, rec))
+    }
+    mark_with_totals(mut b, 600, 3, 1, 7, (1, 16, 1900))
+    mark_with_totals(mut b, 700, 3, 1, 8, (1, 16, 1900))
+    result.unwrap(prof_import.ingest_join(mut b, obs_count_rec(700, 3, 55, 3, 1, 17)))
+    mark_with_totals(mut b, 710, 3, 2, 8, (1, 18, 2000))
+    let tasks: List[(u64, u64)] = [(1, 50), (2, 60), (3, 410)]
+    for (id, start) in tasks {
+        list.push(
+            mut b.hprof.tasks,
+            hprof_format.TaskRow(
+                id: id,
+                parent_id: if id == 1 {
+                    None
+                } else {
+                    Some(1)
+                },
+                unit_id: 1,
+                runtime_id: id,
+                start_ns: Some(start),
+                end_ns: None,
+            ),
+        )
+    }
+    let want: List[
+        (u64, Option[u64], Option[u64], String),
+    ] = [
+        (1, Some(3), Some(640), "exact"),
+        (2, Some(0), Some(0), "exact"),
+        (3, Some(400), Some(100000), "exact"),
+        (4, None, None, "cross_task"),
+        (5, Some(2), Some(200), "spawned"),
+        (6, None, None, "unavailable"),
+        (7, None, None, "open"),
+        (8, None, None, "ambiguous"),
+    ]
+    let stages = result.unwrap(prof_query_joins.query_stages(b.hprof, 64))
+    let Some(detail) = stages.detail else {
+        fail("query_stages must return its detail")
+    }
+    assert(detail.interval_allocations.total == 8)
+    for (id, allocations, size, status) in want {
+        let mut found = false
+        for r in detail.interval_allocations.rows {
+            if r.entity_id == id {
+                found = r.allocations == allocations
+                    && r.allocated_bytes == size
+                    && r.status == status
+            }
+        }
+        assert(found)
+    }
+    let serve = detail.stage_allocations.rows[0]
+    assert(serve.exact == 3 && serve.zero == 1 && serve.qualified == 1 && serve.withheld == 4)
+    assert(serve.allocations == Some(403) && serve.allocated_bytes == Some(100640))
+    assert(serve.min_bytes == Some(0) && serve.p50_bytes == Some(640))
+    // Running totals are not deltas.
+    assert(option.is_none(counter_total(stages, prof_import.MARK_ALLOCATIONS)))
+
+    // Records lost inside 2 may hide a task creation, and may explain why 6
+    // has no totals.
+    result.unwrap(prof_import.ingest_join(mut b, obs_gap_rec(215, 9, 1, 3)))
+    let partial = result.unwrap(prof_query_joins.query_stages(b.hprof, 64))
+    let Some(partial_detail) = partial.detail else {
+        fail("query_stages must return its detail")
+    }
+    for r in partial_detail.interval_allocations.rows {
+        if r.entity_id == 1 {
+            assert(r.status == "exact" && r.allocations == Some(3))
+        }
+        if r.entity_id == 2 {
+            assert(r.status == "spawn_unknown" && r.allocations == Some(0))
+            assert(option.is_none(r.spawned_tasks))
+        }
+        if r.entity_id == 6 {
+            assert(r.status == "event_loss" && option.is_none(r.allocations))
+        }
+    }
 }
 
 @test

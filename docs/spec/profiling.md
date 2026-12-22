@@ -1055,7 +1055,7 @@ requests by duration, and `tail_stage` sums the spans of the requests at or
 above the nearest-rank p99 by stage. One sync appears in the latency of
 every request it released and once in `stage_busy`.
 
-`prof stages` also returns three derived tables computed from the profile:
+`prof stages` also returns five derived tables computed from the profile:
 
 - `linked_waits` follows membership from each request and its members to
   their containers. A wait reached through several paths appears once per
@@ -1082,7 +1082,33 @@ every request it released and once in `stage_busy`.
   measurement. The totals cover recorded rows only. Consult the loss
   ledger before comparing them. CPU samples and callsite allocation
   summaries carry no request membership. Separate totals can describe
-  the same work and must not be added together.
+  the same work and must not be added together. Running totals sampled at
+  marks are left out of the counter sums here and in `counters`.
+- [`interval_allocations`](../../core/hosts/prof_image/prof_query_joins.hirsel)
+  gives the blocks and requested bytes that the marking task allocated
+  between the begin and end mark of one interval. Work on other tasks never
+  enters the count, including tasks that the interval messages or waits
+  for. `status` qualifies each row:
+
+  | Status | Amounts | Meaning |
+  | --- | --- | --- |
+  | `exact` | counted | One task marked both ends. Zero means it allocated nothing |
+  | `spawned` | counted | It also created `spawned_tasks` direct children, whose own allocations are excluded |
+  | `spawn_unknown` | counted | Records lost during the interval may include a task creation |
+  | `cross_task` | null | Different tasks marked the two ends |
+  | `ambiguous` | null | One thread and timestamp carried different totals |
+  | `event_loss` | null | No totals at a mark in a capture that lost records |
+  | `unavailable` | null | No totals at a mark, as from a producer that does not sample them |
+  | `open`, `unopened`, `reopened` | null | The interval lacks a boundary |
+
+  Frees do not reduce the counts, which measure traffic rather than retention.
+  Allocation records from `--mem` carry no task and stay separate.
+- [`stage_allocations`](../../core/hosts/prof_image/prof_query_joins.hirsel)
+  summarizes `interval_allocations` by stage and entity kind before the row
+  limit. Totals, minimum, nearest-rank median and maximum cover the `exact`
+  intervals only. `zero` counts those without an allocation, `qualified` the
+  `spawned` and `spawn_unknown` ones and `withheld` every interval with null
+  amounts.
 
 `prof stages` also computes `post_release` from existing tables without
 changing `request` or `request_stage_span`. Each closed `request` joins its
