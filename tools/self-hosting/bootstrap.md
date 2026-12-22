@@ -14,10 +14,17 @@ every worktree reuses one another's packs. Receipts then report absolute
 `pack` paths. With no cache root they use `target/hirsel-cache` in the
 workspace. `--cache` selects a workspace-relative cache instead.
 
-C1 is built in process from the `--compiler` sources with the registered target
-shell. C2 is built by C1, and C3 by C2, each in a sealed sandbox. C2 and C3 must
-be byte-identical. The fixed point is stored in the build cache under the
-compiler sources, the seed and the shell. `--out` writes the driver image.
+The bootstrap first links the x86-64 program shell from source. The seed and its
+registered shell build the compiler, which builds `hirsel-runtime-build`, and that
+builder emits the shell. The driver and every x86-64 program in a staged kit use
+this shell, so no byte of the seed's shell reaches the kit. The build cache holds
+the shell under the seed, its shell and the builder's sources. `--fresh` links it
+again and requires the same bytes.
+
+C1 is built in process from the `--compiler` sources with the new shell. C2 is
+built by C1, and C3 by C2, each in a sealed sandbox. C2 and C3 must be
+byte-identical. The fixed point is stored in the build cache under the compiler
+sources, the seed and the shell. `--out` writes the driver image.
 
 The receipt on stdout is one JSON object. Its `fixpoint` says what this run
 established:

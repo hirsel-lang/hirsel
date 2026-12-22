@@ -601,12 +601,9 @@ fn sh_empty_ctx(
 ) -> Result[(BuildCache, DriverBoot, Bytes, Bytes), String] waits {
     let cache = cache_open_default(d, launcher, cache_rel, None, true)?
     let boot = bootstrap_driver(d, t, launcher, cache, "compiler", false)?
-    let (empty_shell, empty_desc) = match prepared_run.load_empty_shell(t) {
-        Ok(take p) => take p,
-        Error(_) => return Error("failed to load empty-shell"),
-    }
-    ce_check_empty_abi(empty_shell, "empty-shell")?
-    Ok((take cache, take boot, take empty_shell, take empty_desc))
+    let shell = clone(boot.shell)
+    let descriptor = clone(boot.descriptor)
+    Ok((take cache, take boot, take shell, take descriptor))
 }
 
 fn run_protected_policy(
@@ -752,7 +749,7 @@ fn run_prof_image(
     } else {
         None
     }
-    let (take data, hit) = build_profiler(d, t, cache, boot.image, boot.digest, shell_bytes)?
+    let (take data, hit) = build_profiler(d, cache, boot, shell_bytes)?
     let digest = sha256_vec(data)
     write_staged_rel(d, clone(out_rel), data, MODE_STAGE_EXEC)?
     let mut out = "{\"ok\":true,\"out\":"
@@ -1363,20 +1360,13 @@ fn bind_worker_toolchain(
 /// Stages both workers and the checker's toolchain file, and returns their record.json rows.
 fn stage_compiler_workers(
     d: Dir,
-    t: Dir,
     cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
+    boot: DriverBoot,
     compiler_sha: Bytes,
     compiler_rel: String,
     libraries: List[String],
     out_rel: String,
 ) -> Result[String, String] waits {
-    let (
-        shell,
-        desc,
-    ) = prepared_run.load_empty_shell(t)
-        ?=> |_| "failed to load verified empty-shell from toolchain"
     let (_, take std_entries) = capture_std_library(d)?
     let std_capture = frame_capture(std_entries)
     let dir = "\(out_rel)/toolchain/libexec/hirsel"
@@ -1390,11 +1380,11 @@ fn stage_compiler_workers(
         ) = st_build_package(
             d,
             cache,
-            driver_c3,
-            driver_digest,
+            boot.image,
+            boot.digest,
             compiler_sha,
-            shell,
-            desc,
+            boot.shell,
+            boot.descriptor,
             std_capture,
             compiler_rel,
             worker,
@@ -1411,7 +1401,7 @@ fn stage_compiler_workers(
                 cache,
                 image,
                 digest,
-                driver_digest,
+                boot.digest,
                 libraries,
                 out_rel,
             )?
@@ -1556,4 +1546,264 @@ fn st_build_package(
     let _ = cache_store(cache, scope, key, out_bytes)?
     let digest = sha256_vec(out_bytes)
     Ok((take out_bytes, take digest, false))
+}
+
+// `hit` means reused: no C2 == C3 comparison ran in this call, so it is not fixed-point evidence.
+type DriverBoot {
+    image: Bytes,
+    digest: Bytes,
+    shell: Bytes,
+    descriptor: Bytes,
+    pack_rel: String,
+    hit: bool,
+    cache_confirmed: bool,
+    c1_digest: Bytes,
+    c1_ns: u64,
+    c2_ns: u64,
+    c3_ns: u64,
+}
+
+// Links the x86-64 program shell from this checkout's runtime builder. The input
+// toolchain's shell only carries the compiler and builder that produce it, so none
+// of its bytes are staged.
+fn native_shell(
+    d: Dir,
+    cache: BuildCache,
+    seed_shell: Bytes,
+    seed_descriptor: Bytes,
+    compiler_pin: Bytes,
+    compiler_rel: String,
+    snap: CompilerSnapshot,
+    fresh: bool,
+) -> Result[(Bytes, Bytes), String] waits {
+    let role = "hirsel-runtime-build"
+    let inputs_hex = st_inputs_fingerprint(d, compiler_rel, role, "", "")?
+    let Some(
+        (scope, key),
+    ) = cache_auth.derive_component_key(
+        compiler_pin,
+        compiler_pin,
+        seed_descriptor,
+        seed_shell,
+        "x86_64-unknown-linux-gnu",
+        "native-program-shell",
+        list.new(),
+        [("inputs", string.into_bytes(clone(inputs_hex)))],
+        [("compiler", clone(snap.manifest_digest))],
+    ) else {
+        return Error("failed to derive program shell cache key")
+    }
+    let cached = cache_lookup(cache, scope, key)?
+    if !fresh {
+        if let Some((shell, _)) = cached {
+            let descriptor = program_shell_descriptor(shell)?
+            return Ok((clone(shell), take descriptor))
+        }
+    }
+    let (
+        take image,
+        _,
+        _,
+    ) = compile_c1_in_process(seed_shell, hex_encode(seed_descriptor), snap.units)?
+    let (_, take std_entries) = capture_std_library(d)?
+    let (
+        builder,
+        _,
+        _,
+    ) = st_build_package(
+        d,
+        cache,
+        image,
+        sha256_vec(image),
+        snap.manifest_digest,
+        seed_shell,
+        seed_descriptor,
+        frame_capture(std_entries),
+        compiler_rel,
+        role,
+        role,
+        clone(inputs_hex),
+        false,
+        SOURCE_TOOL_LIMIT_BYTES,
+    )?
+    let argv: List[
+        String,
+    ] = [clone(role), "--runtime-link", "--target=linux-x86_64", "--emit=shell"]
+    let (
+        status,
+        timed_out,
+        take shell,
+        take err_bytes,
+    ) = prepared_run.run_sealed_piped(d, builder, argv, [], STAGE_TIMEOUT_MS)
+        ?=> |_| "program shell link failed to run"
+    if timed_out {
+        return Error("program shell link timed out")
+    }
+    if status != 0u8 || !list.is_empty(err_bytes) {
+        return Error("program shell link failed (rc \(status)): \(string.lossy_utf8(err_bytes))")
+    }
+    let descriptor = program_shell_descriptor(shell)?
+    if st_inputs_fingerprint(d, compiler_rel, role, "", "")? != inputs_hex {
+        return Error("runtime builder inputs changed during the program shell link")
+    }
+    if let Some((prior, _)) = cached {
+        if prior != shell {
+            return Error("cached program shell differs from a fresh link")
+        }
+    }
+    let _ = cache_store(cache, scope, key, shell)?
+    Ok((take shell, take descriptor))
+}
+
+fn program_shell_descriptor(shell: Bytes) -> Result[Bytes, String] {
+    ce_check_empty_abi(shell, "program shell")?
+    let parsed = standalone.read_shell(member.X86_64Linux, shell) ?=> |f| standalone.fault_text(f)
+    if !list.is_empty(parsed.exports) {
+        return Error("program shell must expose zero host imports")
+    }
+    Ok(clone(parsed.descriptor_digest))
+}
+
+fn bootstrap_driver(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    cache: BuildCache,
+    compiler_rel: String,
+    fresh: bool,
+) -> Result[DriverBoot, String] waits {
+    let (seed_shell, seed_descriptor) = match prepared_run.load_shell(t) {
+        Ok(take pair) => take pair,
+        Error(_) => return Error("failed to load verified target shell from toolchain"),
+    }
+    let compiler_pin = prepared_run.compiler_digest(launcher)
+    let snap1 = load_compiler_snapshot(d, clone(compiler_rel))?
+    let (
+        take shell,
+        take descriptor,
+    ) = native_shell(
+        d,
+        cache,
+        seed_shell,
+        seed_descriptor,
+        compiler_pin,
+        clone(compiler_rel),
+        snap1,
+        fresh,
+    )?
+    let descriptor_hex = hex_encode(descriptor)
+    let Some(
+        (scope, key),
+    ) = cache_auth.derive_component_key(
+        compiler_pin,
+        compiler_pin,
+        descriptor,
+        shell,
+        "x86_64-unknown-linux-gnu",
+        "hirsel-compiler-fixed-point",
+        list.new(),
+        snap1.units,
+        [("compiler-manifest", clone(snap1.manifest_digest))],
+    ) else {
+        return Error("failed to derive component cache key")
+    }
+
+    let mut prior: Option[Bytes] = None
+    if let Some((take image, take pack_rel)) = cache_lookup(cache, scope, key)? {
+        if fresh {
+            prior = Some(take image)
+        } else {
+            if !is_elf_within_cap(image) {
+                return Error("cached driver image is not a valid ELF within 16 MiB cap")
+            }
+            let snap2 = load_compiler_snapshot(d, clone(compiler_rel))?
+            if !snapshots_equal(snap1, snap2) {
+                return Error("compiler inputs changed during driver cache reuse")
+            }
+            let digest = cache_auth.inline32_to_bytes(std.sha256.hash(image))
+            return Ok(DriverBoot(
+                image: take image,
+                digest: clone(digest),
+                shell: take shell,
+                descriptor: take descriptor,
+                pack_rel: take pack_rel,
+                hit: true,
+                cache_confirmed: false,
+                c1_digest: take digest,
+                c1_ns: 0,
+                c2_ns: 0,
+                c3_ns: 0,
+            ))
+        }
+    }
+
+    let t_c1 = prepared_run.now_ns()
+    let (
+        take c1,
+        take payload,
+        take unit_args,
+    ) = compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?
+    let c1_ns = prepared_run.now_ns() - t_c1
+
+    let t_c2 = prepared_run.now_ns()
+    let c2 = run_bootstrap_stage(
+        d,
+        "c2",
+        c1,
+        list.len(shell),
+        clone(descriptor_hex),
+        unit_args,
+        payload,
+    )?
+    let c2_ns = prepared_run.now_ns() - t_c2
+
+    let t_c3 = prepared_run.now_ns()
+    let c3 = run_bootstrap_stage(
+        d,
+        "c3",
+        c2,
+        list.len(shell),
+        clone(descriptor_hex),
+        unit_args,
+        payload,
+    )?
+    let c3_ns = prepared_run.now_ns() - t_c3
+
+    if c2 != c3 {
+        let d2 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c2)))
+        let d3 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c3)))
+        return Error("no fixpoint: C2 \(d2) differs from C3 \(d3)")
+    }
+
+    let snap2 = load_compiler_snapshot(d, clone(compiler_rel))?
+    if !snapshots_equal(snap1, snap2) {
+        return Error("compiler inputs changed during bootstrap")
+    }
+
+    let mut cache_confirmed = false
+    if let Some(cached) = prior {
+        if cached != c3 {
+            let dc = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(cached)))
+            let d3 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c3)))
+            return Error("cached driver \(dc) differs from fresh C3 \(d3)")
+        }
+        cache_confirmed = true
+    }
+
+    let pack_rel = cache_store(cache, scope, key, c3)?
+    let c1_digest = cache_auth.inline32_to_bytes(std.sha256.hash(c1))
+    let c3_digest = cache_auth.inline32_to_bytes(std.sha256.hash(c3))
+    Ok(DriverBoot(
+        image: take c3,
+        digest: take c3_digest,
+        shell: take shell,
+        descriptor: take descriptor,
+        pack_rel: take pack_rel,
+        hit: false,
+        cache_confirmed: cache_confirmed,
+        c1_digest: take c1_digest,
+        c1_ns: c1_ns,
+        c2_ns: c2_ns,
+        c3_ns: c3_ns,
+    ))
 }

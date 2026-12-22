@@ -762,146 +762,6 @@ fn serve_cache_get(
     }
 }
 
-// `hit` means reused: no C2 == C3 comparison ran in this call, so it is not fixed-point evidence.
-type DriverBoot {
-    image: Bytes,
-    digest: Bytes,
-    pack_rel: String,
-    hit: bool,
-    cache_confirmed: bool,
-    c1_digest: Bytes,
-    c1_ns: u64,
-    c2_ns: u64,
-    c3_ns: u64,
-}
-
-fn bootstrap_driver(
-    d: Dir,
-    t: Dir,
-    launcher: prepared_run.Launcher,
-    cache: BuildCache,
-    compiler_rel: String,
-    fresh: bool,
-) -> Result[DriverBoot, String] waits {
-    let (shell, descriptor) = match prepared_run.load_shell(t) {
-        Ok(take pair) => take pair,
-        Error(_) => return Error("failed to load verified target shell from toolchain"),
-    }
-    let descriptor_hex = hex_encode(descriptor)
-    let compiler_pin = prepared_run.compiler_digest(launcher)
-    let snap1 = load_compiler_snapshot(d, clone(compiler_rel))?
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
-        compiler_pin,
-        compiler_pin,
-        descriptor,
-        shell,
-        "x86_64-unknown-linux-gnu",
-        "hirsel-compiler-fixed-point",
-        list.new(),
-        snap1.units,
-        [("compiler-manifest", clone(snap1.manifest_digest))],
-    ) else {
-        return Error("failed to derive component cache key")
-    }
-
-    let mut prior: Option[Bytes] = None
-    if let Some((take image, take pack_rel)) = cache_lookup(cache, scope, key)? {
-        if fresh {
-            prior = Some(take image)
-        } else {
-            if !is_elf_within_cap(image) {
-                return Error("cached driver image is not a valid ELF within 16 MiB cap")
-            }
-            let snap2 = load_compiler_snapshot(d, clone(compiler_rel))?
-            if !snapshots_equal(snap1, snap2) {
-                return Error("compiler inputs changed during driver cache reuse")
-            }
-            let digest = cache_auth.inline32_to_bytes(std.sha256.hash(image))
-            return Ok(DriverBoot(
-                image: take image,
-                digest: clone(digest),
-                pack_rel: take pack_rel,
-                hit: true,
-                cache_confirmed: false,
-                c1_digest: take digest,
-                c1_ns: 0,
-                c2_ns: 0,
-                c3_ns: 0,
-            ))
-        }
-    }
-
-    let t_c1 = prepared_run.now_ns()
-    let (
-        take c1,
-        take payload,
-        take unit_args,
-    ) = compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?
-    let c1_ns = prepared_run.now_ns() - t_c1
-
-    let t_c2 = prepared_run.now_ns()
-    let c2 = run_bootstrap_stage(
-        d,
-        "c2",
-        c1,
-        list.len(shell),
-        clone(descriptor_hex),
-        unit_args,
-        payload,
-    )?
-    let c2_ns = prepared_run.now_ns() - t_c2
-
-    let t_c3 = prepared_run.now_ns()
-    let c3 = run_bootstrap_stage(
-        d,
-        "c3",
-        c2,
-        list.len(shell),
-        clone(descriptor_hex),
-        unit_args,
-        payload,
-    )?
-    let c3_ns = prepared_run.now_ns() - t_c3
-
-    if c2 != c3 {
-        let d2 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c2)))
-        let d3 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c3)))
-        return Error("no fixpoint: C2 \(d2) differs from C3 \(d3)")
-    }
-
-    let snap2 = load_compiler_snapshot(d, clone(compiler_rel))?
-    if !snapshots_equal(snap1, snap2) {
-        return Error("compiler inputs changed during bootstrap")
-    }
-
-    let mut cache_confirmed = false
-    if let Some(cached) = prior {
-        if cached != c3 {
-            let dc = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(cached)))
-            let d3 = hex_encode(cache_auth.inline32_to_bytes(std.sha256.hash(c3)))
-            return Error("cached driver \(dc) differs from fresh C3 \(d3)")
-        }
-        cache_confirmed = true
-    }
-
-    let pack_rel = cache_store(cache, scope, key, c3)?
-    let c1_digest = cache_auth.inline32_to_bytes(std.sha256.hash(c1))
-    let c3_digest = cache_auth.inline32_to_bytes(std.sha256.hash(c3))
-    Ok(DriverBoot(
-        image: take c3,
-        digest: take c3_digest,
-        pack_rel: take pack_rel,
-        hit: false,
-        cache_confirmed: cache_confirmed,
-        c1_digest: take c1_digest,
-        c1_ns: c1_ns,
-        c2_ns: c2_ns,
-        c3_ns: c3_ns,
-    ))
-}
-
 fn serve_bootstrap_driver(
     d: Dir,
     t: Dir,
@@ -1172,7 +1032,7 @@ fn serve_stage_toolchain(
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
     }
-    let staged = match stage_toolchain(d, t, cache, boot.image, boot.digest, None, clone(out_rel)) {
+    let staged = match stage_toolchain(d, cache, boot, None, clone(out_rel)) {
         Ok(take s) => take s,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1700,13 +1560,8 @@ pub fn serve_stage_config_export(
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
     }
-    let (empty_shell, empty_desc) = match prepared_run.load_empty_shell(t) {
-        Ok(take pair) => take pair,
-        Error(_) => return sh_err(1, "failed to load verified empty-shell from toolchain"),
-    }
-    if let Error(msg) = ce_check_empty_abi(empty_shell, "empty-shell") {
-        return sh_err(1, msg)
-    }
+    let empty_shell = view boot.shell
+    let empty_desc = view boot.descriptor
 
     let mut gen_units = match ce_load_unit_pairs(d, ce_generator_paths()) {
         Ok(take u) => take u,
