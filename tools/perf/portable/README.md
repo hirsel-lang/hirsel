@@ -41,9 +41,16 @@ is unmet is reported as `UNMET`.
 
 Each finished run writes `hirsel-perf/results/UNIX_TIME/result.json` and
 `report.md`. An interrupted run writes neither. The next run compares each row
-with its newest ok result on the same processor model under the same
-`workload.json`, or with the file given to `--baseline`. Other values are not
-compared. Results stay when the archive is unpacked again over the directory.
+with its newest ok result, or with the file given to `--baseline`. Results stay
+when the archive is unpacked again over the directory. Two values compare only
+when all of these are equal:
+
+- the machine, by a digest of `/etc/machine-id`; without that file nothing compares
+- the processor model, CPU count, allowed CPUs, governor and turbo setting
+- every file of the workload except `README.md`, `.git` and `.hirsel`
+- the first line that each program in `requires` printed
+
+The report says how many earlier results it left out.
 
 ### On a machine with a timing lock
 
@@ -55,12 +62,12 @@ flock -s LOCK bash hirsel-perf/run --prepare --rows store
 flock -x LOCK bash hirsel-perf/run --measure --rows store
 ```
 
-`--prepare` builds the runner, checks each workload's needs, runs its `setup` and
-takes one checked sample of every engine. It writes no result and exits 0 only
-when every selected row passed. `--measure` runs no `setup`. It refuses a row
-without a passing `--prepare`, or one whose `workload.json` has changed since, and
-uses the setup up. Take the lock on the machine that measures, not on the one that
-starts the run.
+`--prepare` builds the runner, checks each workload's needs, runs its `setup`
+and takes one checked sample of every engine. It names every unmet need, writes
+no result and exits 0 only when every selected row passed. `--measure` runs no
+`setup`. It refuses a row without a passing `--prepare`, or one whose bundle or
+files have changed since, and uses the setup up. Take the lock on the machine
+that measures, not on the one that starts the run.
 
 ## Keep the results
 
@@ -73,8 +80,8 @@ hirsel-perf ... run portable --evidence results/UNIX_TIME --commit SHA --host HO
 
 `HOST` is a configured measuring machine and must match the recorded processor.
 The directory sits under the data directory. A row is recorded only when every
-engine ran, and a new `workload.json` starts a new series. Workloads outside the
-catalog, such as your own, stay in `results/`.
+engine ran, and a change to anything in the list above starts a new series.
+Workloads outside the catalog, such as your own, stay in `results/`.
 
 ## Workloads
 
@@ -146,7 +153,8 @@ workloads packed in it, so share it only with people who may see them.
 ```
 
 - Commands get your `PATH` and `HOME`, `LC_ALL=C` and no other variable.
-- `requires`: the command must exit 0 and print `expect`.
+- `requires`: the command must exit 0 and print `expect`. Its first line should name
+  the version and nothing that varies between runs.
 - `setup` runs once before the rows. `server` starts before every sample. The
   word after its `ready` line becomes `{port}`.
 - Engines take turns within each sample. Ratios in the report compare the first

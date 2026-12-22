@@ -85,10 +85,11 @@ type Options {
     baseline: Option[String]
 }
 
-/// A workload and the directory that holds its files.
+/// A workload, the directory that holds its files, and their digest once it is selected.
 type Found {
     at: String,
-    w: workload.Workload
+    w: workload.Workload,
+    digest: String
 }
 
 type Bundle {
@@ -234,7 +235,7 @@ fn find(env: Env, o: Options) -> Result[List[Found], String] waits {
                 return Error("\(f.at) and \(at) both define the workload \(w.id)")
             }
         }
-        list.push(mut out, Found(at: clone(at), w: w))
+        list.push(mut out, Found(at: clone(at), w: w, digest: ""))
     }
     Ok(out)
 }
@@ -251,25 +252,103 @@ fn chosen(o: Options, id: String) -> bool {
     false
 }
 
+/// SHA-256 over the names and contents of a workload's files, so a changed driver is another
+/// workload. Prose and what a build or checkout keeps beside the files do not count.
+fn digest(env: Env, o: Options, f: Found) -> Result[String, String] waits {
+    let work = "\(o.bundle)/work/digest"
+    directory(env, "\(work)/.runner")?
+    let argv: List[
+        String,
+    ] = [
+        "bash",
+        "-c",
+        "set -euo pipefail; cd -- \"$1\"; find -L . \\( -name .git -o -name .hirsel \\) -prune -o -type f ! -name README.md -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum",
+        "digest",
+        clone(f.at),
+    ]
+    let said = launch(env, work, "\(work)/.runner", false, None, argv, PREPARE_S)
+        ?=> |why| "\(f.w.id): cannot digest its files: \(why)"
+    cleared(env, work)
+    match std.string.split_once(said, " ") {
+        Some((hex, _)) if string.byte_len(hex) == 64 => Ok(string.from(hex)),
+        _ => Error("\(f.w.id): sha256sum printed no digest"),
+    }
+}
+
+/// The value of `key` in a /proc file of `key: value` lines.
+fn proc_field(text: String, key: String) -> Option[String] {
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(text, at) {
+        at = next
+        if let Some((k, v)) = std.string.split_once(l, ":") {
+            if string.trim(k) == key {
+                return Some(string.from(string.trim(v)))
+            }
+        }
+    }
+    None
+}
+
+/// One line of a kernel file, or `other` where the machine has none.
+fn kernel_line(env: Env, path: String, other: String) -> String waits {
+    match read(env, path, 4096u64) {
+        Ok(s) => string.from(string.trim(s)),
+        Error(_) => clone(other),
+    }
+}
+
 fn machine(env: Env) -> Result[judge.Machine, String] waits {
     let info = read(env, "/proc/cpuinfo", 16777216u64)?
-    let mut cpu = string.new()
+    let Some(cpu) = proc_field(info, "model name") else {
+        return Error("/proc/cpuinfo names no processor model")
+    }
     let mut cores = 0u64
     let mut at = 0u64
     while let Some((l, next)) = string.next_line(info, at) {
         at = next
-        if let Some((k, v)) = std.string.split_once(l, ":") {
-            if string.trim(k) == "model name" {
-                cpu = string.from(string.trim(v))
-                cores += 1
-            }
+        if string.starts_with(l, "model name") {
+            cores += 1
         }
     }
-    if string.is_empty(cpu) {
-        return Error("/proc/cpuinfo names no processor model")
+    let Some(
+        allowed,
+    ) = proc_field(read(env, "/proc/self/status", 65536u64)?, "Cpus_allowed_list") else {
+        return Error("/proc/self/status names no allowed CPUs")
     }
-    let kernel = read(env, "/proc/sys/kernel/osrelease", 4096u64)?
-    Ok(judge.Machine(cpu: cpu, cores: cores, kernel: string.from(string.trim(kernel))))
+    let total = option.unwrap_or(proc_field(read(env, "/proc/meminfo", 65536u64)?, "MemTotal"), "")
+    let memory: Option[u64] = match std.string.split_once(total, " ") {
+        Some((n, _)) => result.ok(int.parse_uint(n, 10)),
+        None => None,
+    }
+    let Some(memory_kib) = memory else {
+        return Error("/proc/meminfo names no total memory")
+    }
+    let id = kernel_line(env, "/etc/machine-id", "")
+    let cpu_at = "/sys/devices/system/cpu"
+    let turbo = match (
+        kernel_line(env, "\(cpu_at)/intel_pstate/no_turbo", ""),
+        kernel_line(env, "\(cpu_at)/cpufreq/boost", ""),
+    ) {
+        ("0", _) => "on",
+        ("1", _) => "off",
+        (_, "1") => "on",
+        (_, "0") => "off",
+        _ => "unknown",
+    }
+    Ok(judge.Machine(
+        host: if string.is_empty(id) {
+            ""
+        } else {
+            string.from(string.slice(std.sha256.hex(string.as_bytes("hirsel-perf \(id)")), 0, 16))
+        },
+        cpu: cpu,
+        cores: cores,
+        allowed: allowed,
+        governor: kernel_line(env, "\(cpu_at)/cpu0/cpufreq/scaling_governor", "unknown"),
+        turbo: turbo,
+        memory_kib: memory_kib,
+        kernel: string.from(string.trim(read(env, "/proc/sys/kernel/osrelease", 4096u64)?)),
+    ))
 }
 
 fn tail(b: Bytes) -> String {
@@ -500,7 +579,8 @@ fn line(parts: List[String]) -> String {
     out
 }
 
-/// Why the workload cannot run here: an unmet prerequisite or a failed setup step.
+/// Why the workload cannot run here: every unmet prerequisite, or a failed setup step. Keeps
+/// what each prerequisite said of itself, which names the version.
 fn prepare(
     env: Env,
     f: Found,
@@ -522,21 +602,30 @@ fn prepare(
             break
         }
     }
+    let mut unmet: List[String] = list.new()
+    let mut tools: List[String] = list.new()
     for n in needs {
         let mut probe: List[String] = ["bash", "-c", "\"$@\" 2>&1", "bash"]
         for a in workload.fill(n.argv, vars) {
             list.push(mut probe, clone(a))
         }
         match launch(env, work, "\(work)/.runner", false, None, probe, 60u64) {
-            Ok(s) if string.contains(s, n.expect) => (),
             Ok(
                 s,
-            ) => return Error((
-                Unmet, "needs \(n.name) (\(n.expect)); found \(tail(string.into_bytes(take s)))",
-            )),
-            Error(why) => return Error((Unmet, "needs \(n.name) (\(n.expect)): \(why)")),
+            ) if string.contains(
+                s,
+                n.expect,
+            ) => list.push(mut tools, "\(n.name): \(first_line(s))"),
+            Ok(s) => list.push(mut unmet, "needs \(n.name) (\(n.expect)); found \(first_line(s))"),
+            Error(why) => list.push(mut unmet, "needs \(n.name) (\(n.expect)): \(why)"),
         }
     }
+    if !list.is_empty(unmet) {
+        let mut all = string.new()
+        std.string.join(mut all, unmet, "; ")
+        return Error((Unmet, all))
+    }
+    save(env, work, TOOLS, line(tools)) ?=> |why| judge.failed(why)
     for argv in f.w.setup {
         let _ = launch(
             env,
@@ -553,6 +642,25 @@ fn prepare(
 
 /// The file in a prepared workload's setup that names what its dry run covered.
 const PREPARED: String = ".prepared"
+
+/// The file in a workload's setup that names the outside programs it was set up with.
+const TOOLS: String = ".tools"
+
+fn first_line(s: String) -> String {
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(s, at) {
+        at = next
+        if !string.is_empty(string.trim(l)) {
+            return string.from(string.trim(l))
+        }
+    }
+    string.new()
+}
+
+/// What a dry run stands for: this commit's programs running these files.
+fn dry_ran(b: Bundle, f: Found) -> String {
+    "\(b.commit) \(f.digest)"
+}
 
 /// The rows of the workload a run measures.
 fn selected(o: Options, f: Found) -> List[workload.Row] {
@@ -576,7 +684,13 @@ fn variables(o: Options, f: Found, work: String) -> List[(String, String)] {
 
 /// Clears what earlier runs left, then sets up every selected workload and takes one checked
 /// sample of each engine. Keeps the setup and records the rows that passed. True when all did.
-fn dry_run(env: Env, o: Options, found: List[Found], runs: String) -> Result[bool, String] waits {
+fn dry_run(
+    env: Env,
+    o: Options,
+    b: Bundle,
+    found: List[Found],
+    runs: String,
+) -> Result[bool, String] waits {
     let mut all = true
     for f in found {
         let rows = selected(o, f)
@@ -614,13 +728,19 @@ fn dry_run(env: Env, o: Options, found: List[Found], runs: String) -> Result[boo
                 all = false
             }
         }
-        save(env, work, PREPARED, workload.prepared_text(f.w.digest, passed))?
+        save(env, work, PREPARED, workload.prepared_text(dry_ran(b, f), passed))?
     }
     Ok(all)
 }
 
 /// Why a selected row has no setup and passing dry run to measure from.
-fn unprepared(env: Env, o: Options, found: List[Found], runs: String) -> Option[String] waits {
+fn unprepared(
+    env: Env,
+    o: Options,
+    b: Bundle,
+    found: List[Found],
+    runs: String,
+) -> Option[String] waits {
     for f in found {
         let mut ids: List[String] = list.new()
         for r in selected(o, f) {
@@ -633,7 +753,7 @@ fn unprepared(env: Env, o: Options, found: List[Found], runs: String) -> Option[
             Ok(s) => s,
             Error(_) => return Some("\(f.w.id) is not prepared"),
         }
-        if let Error(why) = workload.covers(raw, f.w.digest, ids) {
+        if let Error(why) = workload.covers(raw, dry_ran(b, f), ids) {
             return Some("\(f.w.id): \(why)")
         }
     }
@@ -645,27 +765,42 @@ fn now_s(env: Env) -> u64 {
 }
 
 /// The baseline and what the report calls it: the file given, or each row's newest ok
-/// measurement under results/ on this processor model.
+/// measurement under results/ in this setting.
 fn past(
     env: Env,
     o: Options,
-    cpu: String,
+    here: Option[String],
 ) -> Result[(Option[judge.Baseline], String), String] waits {
     if let Some(p) = o.baseline {
         let b = judge.baseline(read(env, p, RESULT_BYTES_MAX)?) ?=> |why| "\(p): \(why)"
-        return Ok((Some(b), clone(p)))
+        let name = if judge.comparable(b, here) {
+            clone(p)
+        } else {
+            "none; \(p) was measured on another machine or CPU setting"
+        }
+        return Ok((Some(b), name))
     }
     let results = "\(o.bundle)/results"
     let mut seen: List[judge.Baseline] = list.new()
+    let mut skipped = 0u64
     for n in names(env, results)? {
         let path = "\(results)/\(n)/result.json"
-        let b = judge.baseline(read(env, path, RESULT_BYTES_MAX)?) ?=> |why| "\(path): \(why)"
-        list.push(mut seen, take b)
+        match judge.baseline(read(env, path, RESULT_BYTES_MAX)?) {
+            Ok(take b) if judge.comparable(b, here) => list.push(mut seen, take b),
+            _ => {
+                skipped += 1
+            },
+        }
+    }
+    let left = if skipped == 0 {
+        ""
+    } else {
+        "; \(skipped) results of another machine, CPU setting or format left out"
     }
     if list.is_empty(seen) {
-        return Ok((None, "none; this is the bundle's first run"))
+        return Ok((None, "none; this is the first run in this setting\(left)"))
     }
-    Ok((Some(judge.newest(seen, cpu)), "each row's newest ok measurement in \(results)"))
+    Ok((Some(judge.newest(seen, here)), "each row's newest ok measurement in \(results)\(left)"))
 }
 
 fn note(env: Env, text: String) waits {
@@ -675,13 +810,12 @@ fn note(env: Env, text: String) waits {
 /// The finished run, or None after a dry run that passed.
 fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
     let b = bundle(env, o.bundle)?
-    let found = find(env, o)?
+    let mut found = find(env, o)?
     let mut any = false
-    for f in found {
-        for r in f.w.rows {
-            if chosen(o, "\(f.w.id)/\(r.id)") {
-                any = true
-            }
+    for i in 0u64 .. list.len(found) {
+        if !list.is_empty(selected(o, found[i])) {
+            any = true
+            found[i].digest = digest(env, o, found[i])?
         }
     }
     if !any {
@@ -689,7 +823,7 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
     }
     let runs = "\(o.bundle)/work/runs"
     if o.phase == Measure {
-        if let Some(why) = unprepared(env, o, found, runs) {
+        if let Some(why) = unprepared(env, o, b, found, runs) {
             return Error("\(why); run the same selection with --prepare first")
         }
     } else {
@@ -700,14 +834,15 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
         }
     }
     if o.phase == Prepare {
-        return if dry_run(env, o, found, runs)? {
+        return if dry_run(env, o, b, found, runs)? {
             Ok(None)
         } else {
             Error("a selected row is not ready to measure")
         }
     }
     let host_is = machine(env)?
-    let (base, base_name) = past(env, o, host_is.cpu)?
+    let here = judge.setting(host_is)
+    let (base, base_name) = past(env, o, here)?
     let started = now_s(env)
     let mut outcomes: List[judge.Outcome] = list.new()
     for f in found {
@@ -723,6 +858,11 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
             let mut at_setup = clone(vars)
             list.push(mut at_setup, ("work", clone(work)))
             prepare(env, f, work, at_setup)
+        }
+        let tools = if result.is_ok(ready) {
+            read(env, "\(work)/\(TOOLS)", workload.FILE_BYTES_MAX)?
+        } else {
+            ""
         }
         for r in f.w.rows {
             let id = "\(f.w.id)/\(r.id)"
@@ -754,8 +894,9 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                         ) => judge.judge(
                             id,
                             arm.engine,
-                            f.w.digest,
-                            host_is.cpu,
+                            f.digest,
+                            tools,
+                            here,
                             base,
                             r.metrics,
                             xs,
@@ -769,7 +910,8 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                         workload: clone(f.w.id),
                         row: clone(r.id),
                         engine: clone(arm.engine),
-                        digest: clone(f.w.digest),
+                        digest: clone(f.digest),
+                        tools: clone(tools),
                         commit: match f.w.commit {
                             Some(c) => clone(c),
                             None => clone(b.commit),

@@ -1,7 +1,7 @@
 // What a run's samples say: each metric's number, whether the sample was valid, how it
 // compares with a baseline, and the two documents the runner writes.
 
-pub const RESULT_SCHEMA: String = "hirsel.perf.result/1"
+pub const RESULT_SCHEMA: String = "hirsel.perf.result/2"
 
 /// One finished launch of one engine.
 pub type Sample {
@@ -34,7 +34,9 @@ pub type Outcome {
     workload: String,
     row: String,
     engine: String,
+    /// SHA-256 over the workload's files, and the programs it found outside the bundle.
     digest: String,
+    tools: String,
     commit: String,
     landed_at: Option[u64],
     measured_at: Option[u64],
@@ -43,10 +45,28 @@ pub type Outcome {
     values: List[Value]
 }
 
+/// Where a run measured. `host` is a digest that names the machine without identifying it, or
+/// empty when the machine has no id.
 pub type Machine: key + send {
+    host: String,
     cpu: String,
     cores: u64,
+    /// The CPUs the run was allowed to use.
+    allowed: String,
+    governor: String,
+    turbo: String,
+    memory_kib: u64,
     kernel: String
+}
+
+/// What must be equal for two runs' numbers to compare, or None on a machine without an id.
+pub fn setting(m: Machine) -> Option[String] {
+    if string.is_empty(m.host) {
+        return None
+    }
+    Some(
+        "host \(m.host), \(m.cpu), \(m.cores) CPUs, allowed \(m.allowed), governor \(m.governor), turbo \(m.turbo)",
+    )
 }
 
 pub type Report {
@@ -63,13 +83,14 @@ pub type Past {
     row: String,
     engine: String,
     digest: String,
+    tools: String,
     metric: String,
     value: f64
 }
 
 /// An earlier result.json.
 pub type Baseline {
-    cpu: String,
+    setting: Option[String],
     values: List[Past]
 }
 
@@ -276,13 +297,19 @@ pub fn worse_pct(higher: bool, value: f64, base: f64) -> f64 {
     }
 }
 
-/// The values of one engine's row against the baseline. Only the same workload definition on
-/// the same processor model compares.
+/// Whether an earlier result was measured in the setting `here`.
+pub fn comparable(b: Baseline, here: Option[String]) -> bool {
+    option.is_some(here) && b.setting == here
+}
+
+/// The values of one engine's row against the baseline. Only the same workload files and tools
+/// in the same setting compare.
 pub fn judge(
     row: String,
     engine: String,
     digest: String,
-    cpu: String,
+    tools: String,
+    here: Option[String],
     past: Option[Baseline],
     metrics: List[workload.Metric],
     samples: List[List[f64]],
@@ -300,11 +327,12 @@ pub fn judge(
         let mut base: Option[f64] = None
         if let Some(b) = past {
             for p in b.values {
-                if b.cpu == cpu
+                if comparable(b, here)
                     && p.row == row
                     && p.engine == engine
                     && p.metric == m.name
-                    && p.digest == digest {
+                    && p.digest == digest
+                    && p.tools == tools {
                     base = Some(p.value)
                 }
             }
@@ -358,9 +386,17 @@ pub fn result_json(r: Report) -> String {
     std.json.builder_field_bool(mut b, "passed", passed(r.outcomes))
     std.json.builder_field_str(mut b, "bundle_commit", r.bundle)
     std.json.builder_field_str(mut b, "toolchain", r.toolchain)
+    std.json.builder_field_str(mut b, "host", r.machine.host)
     std.json.builder_field_str(mut b, "cpu", r.machine.cpu)
     std.json.builder_field_u64(mut b, "cores", r.machine.cores)
+    std.json.builder_field_str(mut b, "allowed_cpus", r.machine.allowed)
+    std.json.builder_field_str(mut b, "governor", r.machine.governor)
+    std.json.builder_field_str(mut b, "turbo", r.machine.turbo)
+    std.json.builder_field_u64(mut b, "memory_kib", r.machine.memory_kib)
     std.json.builder_field_str(mut b, "kernel", r.machine.kernel)
+    if let Some(s) = setting(r.machine) {
+        std.json.builder_field_str(mut b, "setting", s)
+    }
     std.json.builder_field_str(mut b, "baseline", r.baseline)
     std.json.builder_field_u64(mut b, "started_at", r.started_at)
     std.json.builder_field_u64(mut b, "finished_at", r.finished_at)
@@ -371,6 +407,7 @@ pub fn result_json(r: Report) -> String {
         std.json.builder_field_str(mut b, "row", "\(o.workload)/\(o.row)")
         std.json.builder_field_str(mut b, "engine", o.engine)
         std.json.builder_field_str(mut b, "workload_sha256", o.digest)
+        std.json.builder_field_str(mut b, "tools", o.tools)
         std.json.builder_field_str(mut b, "commit", o.commit)
         if let Some(t) = o.landed_at {
             std.json.builder_field_u64(mut b, "landed_at", t)
@@ -434,6 +471,7 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, std.json.Field
                         row: std.json.text_field(x, "row")?,
                         engine: std.json.text_field(x, "engine")?,
                         digest: std.json.text_field(x, "workload_sha256")?,
+                        tools: std.json.text_field(x, "tools")?,
                         metric: std.json.text_field(m, "name")?,
                         value: std.json.f64_field(m, "value")?,
                     ),
@@ -441,7 +479,11 @@ fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, std.json.Field
             }
         }
     }
-    Ok(Baseline(cpu: std.json.text_field(doc, "cpu")?, values: values))
+    let setting = match std.json.field(doc, "setting") {
+        Some(_) => Some(std.json.text_field(doc, "setting")?),
+        None => None,
+    }
+    Ok(Baseline(setting: setting, values: values))
 }
 
 /// The ok measurements of an earlier result.json.
@@ -460,18 +502,19 @@ pub fn baseline(raw: String) -> Result[Baseline, String] {
     }
 }
 
-/// One baseline from results in time order, keeping those measured on `cpu`. A later value of
-/// the same row, engine and metric follows an earlier one, and judge takes the last.
-pub fn newest(results: List[Baseline], cpu: String) -> Baseline {
+/// One baseline from results in time order, keeping those measured in the setting `here`. A
+/// later value of the same row, engine and metric follows an earlier one, and judge takes the
+/// last.
+pub fn newest(results: List[Baseline], here: Option[String]) -> Baseline {
     let mut values: List[Past] = list.new()
     for b in results {
-        if b.cpu == cpu {
+        if comparable(b, here) {
             for p in b.values {
                 list.push(mut values, clone(p))
             }
         }
     }
-    Baseline(cpu: clone(cpu), values: values)
+    Baseline(setting: clone(here), values: values)
 }
 
 fn fixed(x: f64, digits: u64) -> String {
@@ -596,6 +639,7 @@ pub fn report_text(r: Report) -> String {
         "NOT PASSED"
     }
     let mut counts: List[u64] = [0u64, 0u64, 0u64, 0u64, 0u64]
+    let mut compared = 0u64
     for o in r.outcomes {
         let at = match o.status {
             Ok => 0u64,
@@ -605,9 +649,15 @@ pub fn report_text(r: Report) -> String {
             NotRun => 4u64,
         }
         counts[at] += 1
+        for v in o.values {
+            if option.is_some(v.baseline) {
+                compared += 1
+                break
+            }
+        }
     }
     string.push(
-        mut out, "\(verdict): \(counts[0]) ok, \(counts[1]) regressed, \(counts[2]) failed, \(counts[3]) unmet, \(counts[4]) not run, of \(list.len(r.outcomes)) engine rows in the bundle.\n\n",
+        mut out, "\(verdict): \(counts[0]) ok, \(counts[1]) regressed, \(counts[2]) failed, \(counts[3]) unmet, \(counts[4]) not run, of \(list.len(r.outcomes)) engine rows in the bundle. \(compared) compared with the baseline.\n\n",
     )
     let one = shared(r)
     if let Some((commit, landed)) = one {
@@ -616,7 +666,7 @@ pub fn report_text(r: Report) -> String {
         )
     }
     string.push(
-        mut out, "- Bundle \(short(r.bundle)), toolchain \(r.toolchain)\n- \(r.machine.cpu), \(r.machine.cores) CPUs, Linux \(r.machine.kernel)\n- Started \(when(Some(r.started_at))), finished \(when(Some(r.finished_at)))\n- Baseline: \(r.baseline)\n\n",
+        mut out, "- Bundle \(short(r.bundle)), toolchain \(r.toolchain)\n- \(r.machine.cpu), \(r.machine.cores) CPUs, allowed \(r.machine.allowed), governor \(r.machine.governor), turbo \(r.machine.turbo), Linux \(r.machine.kernel)\n- Started \(when(Some(r.started_at))), finished \(when(Some(r.finished_at)))\n- Baseline: \(r.baseline)\n\n",
     )
     let (names, rules) = if option.is_some(one) {
         ("", "")
