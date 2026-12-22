@@ -50,6 +50,7 @@ type Endpoint {
     write_closed: bool,
     black_holed: bool,
     reset: bool,
+    timed_out: bool,
     opts: TcpOptionConfig,
     kernel_charge: u64,
     tx_byte_cursor: u32,
@@ -89,6 +90,10 @@ type State {
     resolves: Map[String, u64],
     listeners: Map[u64, Listening],
     pipes: Map[u64, Pipe],
+    // When each end's oldest dropped bytes were accepted, and when its waiting
+    // send first met a stalled link.
+    dropped: Map[u64, u64],
+    waiting: Map[u64, u64],
     tls_hellos: Map[u64, (Bytes, Bytes)],
     tls_results: Map[u64, Result[Handshake, TlsFailure]],
     ready_waiters: Map[u64, Call[NetOp]],
@@ -408,7 +413,7 @@ fn encode_tcp_info(n: Network, state: State, id: u64) -> Option[Bytes] {
                 Some(remote) => (remote.write_closed, pipe_capacity(n, local, remote)),
                 None => (true, n.config.queue_bytes),
             }
-            let st: u64 = if local.reset {
+            let st: u64 = if ended(local) {
                 6u64
             } else if local.write_closed && peer_write_closed {
                 5u64
@@ -536,6 +541,7 @@ fn pipe(
             write_closed: false,
             black_holed: false,
             reset: false,
+            timed_out: false,
             opts: opts,
             kernel_charge: kernel_charge,
             tx_byte_cursor: 0u32,
@@ -681,6 +687,79 @@ fn accept(
     None
 }
 
+fn ended(e: Endpoint) -> bool noalloc {
+    e.reset || e.timed_out
+}
+
+fn note(mut since: Map[u64, u64], id: u64, now: u64) {
+    if !map.contains(since, id) {
+        map.insert(mut since, id, now)
+    }
+}
+
+// When each running user timeout expires, and whether bytes were dropped.
+fn deadlines(state: State) -> List[(u64, u64, bool)] {
+    let mut out: List[(u64, u64, bool)] = list.new()
+    for lost in [true, false] {
+        for (id, since) in if lost {
+            state.dropped
+        } else {
+            state.waiting
+        } {
+            if let Some(local) = endpoint(state, id) {
+                let ms: u64 = int.widen(local.opts.user_timeout_ms)
+                if ms != 0 && !ended(local) {
+                    list.push(mut out, (id, int.saturating_add(since, ms * 1000000), lost))
+                }
+            }
+        }
+    }
+    take out
+}
+
+// Whether a send of `id` still waits; a withdrawn call has no payload.
+fn sending(pending: Deque[Call[NetOp]], id: u64) -> bool {
+    let mut none: Bytes = []
+    for i in 0 .. deque.len(pending) {
+        let c = option.unwrap(deque.get(pending, i))
+        let op = provide.net_op(c)
+        if waiter(op) == Some((id, 1)) {
+            let tail = match op {
+                SendSecret(..) => 0u64,
+                _ => provide.payload_prefix(c, 2, 0, mut none),
+            }
+            return tail + provide.payload_prefix(c, 1, 0, mut none) != 0
+        }
+    }
+    false
+}
+
+// Ends each socket whose user timeout ran out. Its peer hears nothing: the
+// link carries neither a reset nor a FIN.
+fn expire(mut state: State, clock: Clock, pending: Deque[Call[NetOp]]) {
+    let running = deadlines(state)
+    if list.len(running) == 0 {
+        return
+    }
+    let now = host.mono_ns(clock)
+    for (id, at, lost) in running {
+        if at > now {
+            continue
+        }
+        if lost || sending(pending, id) {
+            let _ = map.update(
+                mut state.pipes,
+                id,
+                scoped fn(mut p: Pipe) {
+                    p.info.timed_out = true
+                    p.info.black_holed = true
+                },
+            )
+        }
+        let _ = map.remove(mut state.waiting, id)
+    }
+}
+
 fn wake_accept(n: Network, mut state: State, id: u64, mut s: Served[NetOp]) {
     if let Some(take waiting) = map.remove(mut state.accept_waiters, id) {
         let _ = accept(n, mut state, id, mut s, take waiting)
@@ -777,6 +856,8 @@ fn release(n: Network, mut state: State, id: u64, part: Part, mut s: Served[NetO
     )
     let other = endpoint(state, info.peer)
     if read_closed && write_closed {
+        let _ = map.remove(mut state.dropped, id)
+        let _ = map.remove(mut state.waiting, id)
         match other {
             None => {
                 let _ = map.remove(mut state.pipes, id)
@@ -849,7 +930,7 @@ fn receive(
         let remote = source.info
         let limit = order.min(n.config.fragment_bytes, order.min(room, source.landed))
         let flying = list.len(source.outgoing) != source.landed
-        if local.reset || remote.reset {
+        if ended(local) || remote.reset {
             return reject(mut s, take c, Reset)
         }
         match disrupted(n, remote.addr.ip, local.addr.ip) {
@@ -932,7 +1013,7 @@ fn ready(
         Some(p) => (p.info, p.landed, list.len(p.outgoing) != p.landed),
         None => return reject(mut s, take c, Reset)
     }
-    if local.reset || remote.reset {
+    if ended(local) || remote.reset {
         return reject(mut s, take c, Reset)
     }
     match disrupted(n, remote.addr.ip, local.addr.ip) {
@@ -975,15 +1056,21 @@ fn transmit(
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Reset)
     }
-    if remote.read_closed || remote.reset || local.reset {
+    if remote.read_closed || remote.reset || ended(local) {
         return reject(mut s, take c, Reset)
     }
+    let offered = prefix + tail
     match disrupted(n, local.addr.ip, remote.addr.ip) {
-        Some(Stall) => return Some(take c),
+        Some(Stall) => {
+            if offered != 0 {
+                note(mut state.waiting, id, now)
+            }
+            return Some(take c)
+        },
         Some(Break) => return reject(mut s, take c, Reset),
         None => ()
     }
-    let offered = prefix + tail
+    let _ = map.remove(mut state.waiting, id)
     let cap = pipe_capacity(n, local, remote)
     let space = if local.black_holed {
         cap
@@ -1042,7 +1129,9 @@ fn transmit(
                 }
             },
         )
-        if !local.black_holed {
+        if local.black_holed {
+            note(mut state.dropped, id, now)
+        } else {
             if latency == 0 {
                 wake_ready(n, mut state, local.peer, mut s)
             } else {
@@ -1289,7 +1378,7 @@ fn peer_handshake(
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Tls(Closed))
     }
-    if local.reset || remote.reset || remote.read_closed || remote.write_closed {
+    if ended(local) || remote.reset || remote.read_closed || remote.write_closed {
         return reject(mut s, take c, Tls(Closed))
     }
     let has_hello = match map.get(state.tls_hellos, local.peer) {
@@ -1329,7 +1418,7 @@ fn server_hello(
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Tls(Closed))
     }
-    if local.reset || remote.reset || remote.write_closed {
+    if ended(local) || remote.reset || remote.write_closed {
         return reject(mut s, take c, Tls(Closed))
     }
     let Some((name_bytes, alpn_bytes)) = map.get(state.tls_hellos, id) else {
@@ -1401,7 +1490,9 @@ pub fn answer_name(n: Network, mut served: Served[NetOp], take call: Call[NetOp]
 fn send_secret(
     n: Network,
     mut state: State,
+    clock: Clock,
     id: u64,
+    size: u64,
     mut s: Served[NetOp],
     take c: Call[NetOp],
 ) -> Option[Call[NetOp]] {
@@ -1411,16 +1502,26 @@ fn send_secret(
     let Some(remote) = endpoint(state, local.peer) else {
         return reject(mut s, take c, Reset)
     }
-    if local.reset || remote.reset || remote.read_closed {
+    if ended(local) || remote.reset || remote.read_closed {
         return reject(mut s, take c, Reset)
     }
+    let timed = size != 0 && local.opts.user_timeout_ms != 0
     match disrupted(n, local.addr.ip, remote.addr.ip) {
-        Some(Stall) => return Some(take c),
+        Some(Stall) => {
+            if timed {
+                note(mut state.waiting, id, host.mono_ns(clock))
+            }
+            return Some(take c)
+        },
         Some(Break) => return reject(mut s, take c, Reset),
         None => ()
     }
+    let _ = map.remove(mut state.waiting, id)
     if sim.control.answer(mut s, take c, Done) {
         state.secret_sends += 1
+        if timed && local.black_holed {
+            note(mut state.dropped, id, host.mono_ns(clock))
+        }
     }
     None
 }
@@ -1446,7 +1547,7 @@ fn tcp_set_option(
     let Some(local) = endpoint(state, id) else {
         return reject(mut s, take c, Reset)
     }
-    if local.reset {
+    if ended(local) {
         return reject(mut s, take c, Reset)
     }
     let _ = map.update(
@@ -1489,7 +1590,7 @@ fn tcp_quick_ack(
     let Some(local) = endpoint(state, id) else {
         return reject(mut s, take c, Reset)
     }
-    if local.reset {
+    if ended(local) {
         return reject(mut s, take c, Reset)
     }
     let _ = map.update(
@@ -1641,7 +1742,11 @@ fn attempt(
             alpn: alpnlen,
             ..,
         ) => server_accept(n, mut state, id, alpnlen, mut port, take c),
-        SendSecret(socket: id, ..) => send_secret(n, mut state, id, mut port, take c),
+        SendSecret(
+            socket: id,
+            wire: wire,
+            ..,
+        ) => send_secret(n, mut state, clock, id, wire, mut port, take c),
         Released(id: id, part: part) => {
             release(n, mut state, id, part, mut port);
             None
@@ -1738,6 +1843,8 @@ pub fn serve(
         resolves: map.new(),
         listeners: map.new(),
         pipes: map.new(),
+        dropped: map.new(),
+        waiting: map.new(),
         tls_hellos: map.new(),
         tls_results: map.new(),
         ready_waiters: map.new(),
@@ -1750,12 +1857,16 @@ pub fn serve(
         if let Some(next) = deque.front(state.flight) {
             sim.control.arm_alarm(tasks, mut timers, network, clock, next.at, ALARM_PATH)
         }
+        for (_, at, _) in deadlines(state) {
+            sim.control.arm_alarm(tasks, mut timers, network, clock, at, ALARM_PATH)
+        }
         let Some(take incoming) = provide.next(mut port) else {
             break
         }
         if deque.len(state.flight) != 0 {
             land(net, mut state, clock, mut port)
         }
+        expire(mut state, clock, pending)
         let op = provide.net_op(incoming)
         if let ConnectUnix(root, path) = op {
             if let Some(
@@ -1809,8 +1920,11 @@ pub fn serve(
         } else {
             for _ in 0 .. deque.len(pending) {
                 let c = option.unwrap(deque.pop_front(mut pending))
-                if !same_waiter(provide.net_op(c), op) {
+                let old = provide.net_op(c)
+                if !same_waiter(old, op) {
                     deque.push_back(mut pending, take c)
+                } else if let Some((id, 1)) = waiter(old) {
+                    let _ = map.remove(mut state.waiting, id)
                 }
             }
             deque.push_back(mut pending, take incoming)
