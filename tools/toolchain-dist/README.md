@@ -149,7 +149,8 @@ The [Hirsel release cases](ready) exercise recording, refusal, reuse and
 publication recovery in disposable Git repositories. The [fixture host](fixtures/verification.py)
 names the local tools and replaces signing, uploads and workflow dispatch with
 local services. Run the cases from the repository root with `HIRSEL_BIN` set
-to the absolute path of the native compiler.
+to the absolute path of the native compiler. The catalog cases build
+`hirsel-release` from the checkout unless `HIRSEL_RELEASE_TOOL` names one.
 
 ```sh
 python3 -B tools/toolchain-dist/fixtures/verification.py

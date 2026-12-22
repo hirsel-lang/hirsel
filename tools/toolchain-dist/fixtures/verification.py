@@ -28,9 +28,18 @@ def run_driver():
                             '--grant', 'Clock', '--grant', 'Stderr', '-o', 'decision'], cwd=root, check=True)
             tools['decision'] = root / 'decision'
             tools['decision'].chmod(0o500)
+
+        def release_tool():
+            if built := os.getenv('HIRSEL_RELEASE_TOOL'):
+                return Path(built).resolve(strict=True)
+            out = scratch / 'release'
+            subprocess.run([compiler, 'self-host', 'stage', '--distribution', 'hirsel-release', '--out', out],
+                           cwd=DIST.parents[1], stdout=subprocess.DEVNULL, check=True)
+            return out / 'hirsel-release'
+
         inputs = {'FIXTURE_POLICY': hdata.policy, 'FIXTURE_VERIFY': hdata.verifier,
                   'FIXTURE_IMAGES': lambda: build_api()['release_images'](scratch),
-                  'HIRSEL_RELEASE_TOOL': lambda: Path(os.environ['HIRSEL_RELEASE_TOOL']).resolve(strict=True)}
+                  'HIRSEL_RELEASE_TOOL': release_tool}
         for key in plan['required']:
             env[key] = str(inputs[key]())
         if 'HIRSEL_RELEASE_TOOL' in env:
@@ -249,6 +258,14 @@ def canary(op, args):
 def catalog(op, args):
     import io
     from types import SimpleNamespace
+    import release_record
+
+    # A rolling record carries both Linux hosts, whichever of them the product ships today.
+    product = hdata.release_product()
+    x86, arm = 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'
+    product['hosts'].setdefault(arm, product['hosts'][x86] | {'platform': 'Linux-aarch64'})
+    product['slots'].setdefault(arm, product['slots'][x86])
+    hdata.release_product = release_record.release_product = lambda: product
 
     root = Path.cwd()
     tool = Path(os.environ['HIRSEL_RELEASE_TOOL'])
@@ -268,9 +285,9 @@ def catalog(op, args):
         signing.update(api=settings['api'].__getitem__, receipt=lambda *words: trace(*words) or settings['receipt'])
         return signing['evidence'](args[0], args[1], int(args[2]))
     if op == 'product':
-        return hdata.release_product()
+        return product
     if op == 'inventory':
-        return hdata.inventory_at(hdata.release_product(), args[0], Path('prefix'))
+        return hdata.inventory_at(product, args[0], Path('prefix'))
     if op == 'sign':
         return sign(['--tool', str(tool), *args])
 
@@ -453,6 +470,13 @@ def build(op, args):
                build=lambda out, *a, **kw: shutil.copytree('input', out),
                release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
                relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)
+    if op == 'floor':
+        target = api['HOST_TARGET']
+        api['PRODUCT']['hosts'][target]['linux_floor'] = {
+            'glibc': '2.28', 'shared_libraries': ['libc.so.6'], 'interpreter': '/lib64/ld-linux-x86-64.so.2'}
+        api['subprocess'] = subprocess
+        api['check_glibc'](root / 'prefix')
+        return
     if op == 'witness':
         return api['witness'](root / 'input', args[0])
     if op != 'main':

@@ -62,10 +62,8 @@ ready_check() {
     shift
     cp -R "$repo/tools/toolchain-dist/ready" ready
     install -m500 "$cli" sdk
-    local grants=(--grant ReadOnlyDir=/usr/bin)
-    if [[ $mode == install ]]; then
-        grants+=(--grant "ReadOnlyDir=$runtimes" --grant "ReadOnlyDir=$kit" --grant "ReadOnlyDir=$(dirname "$HIRSEL")")
-    fi
+    local grants=()
+    if [[ $mode == install ]]; then grants=(--grant "ReadOnlyDir=$runtimes"); fi
     "$HIRSEL" build ready --frozen --entry "local/ready_cut@1/main/${mode}_profiles" --dir . \
         "${grants[@]}" --grant Stderr -o profiles
     ./profiles "$PWD" "$@"
@@ -86,7 +84,7 @@ install_test() (
     trap 'rm -f keys/record.der wrong/record.der; if [[ -n $scratch ]]; then rm -rf -- "$scratch"; fi' EXIT
     (cd "$sdk" && "$HIRSEL" config export host-inventory-v1.hdata --json) >inventory.json
     for i in 1 2 3; do
-        clang-21 -Wall -Wextra -Werror "-DVERSION=\"1.0.$i\"" "$sdk/candidate.c" -o "candidate-$i"
+        "${CC:-cc}" -Wall -Wextra -Werror "-DVERSION=\"1.0.$i\"" "$sdk/candidate.c" -o "candidate-$i"
     done
     install -m500 "$kit/hirsel-candidate" signer
     install -m500 "$kit/hirsel-install-mirror" mirror
@@ -127,11 +125,6 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     done
     ./check "--hirsel-exec=$grant" bindings "$tsc" "${TYPE_ROOTS:-$(dirname "$tsc")/../../@types}"
     exit
-fi
-test_sdk=false
-if [[ ${1:-} == --test ]]; then
-    test_sdk=true
-    shift
 fi
 work=$(realpath -m "${1:?expected a fresh build directory}")
 arch=${SDK_ARCH:-x86_64}
@@ -189,13 +182,4 @@ mv hirsel-sdk-dist hirsel-release "$work/"
 if [[ $arch == x86_64 ]]; then
     "$HIRSEL" build install --frozen --no-debug-bundle -o hirsel-install-mirror
     mv hirsel-install-mirror "$work/"
-fi
-if "$test_sdk"; then
-    "$HIRSEL" test cli --all --grant Tasks --frozen --rerun --no-cache-write -j 2 --test-timeout 300 --json |
-        tee laws.json
-    "$bootstrap/project" sdk-laws
-    cd "$repo"
-    cli=$work/hirsel-sdk-dist
-    install_test
-    HIRSEL_RELEASE_TOOL="$work/hirsel-release" python3 -B tools/toolchain-dist/fixtures/verification.py --catalog
 fi

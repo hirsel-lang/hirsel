@@ -91,8 +91,8 @@ advance their existing sequence.
 A host has `host`, `name`, `size`, `sha256`, `targets` and `assets`. The archive basename is exactly
 `hirsel-<tag>-<host>.tar.gz`. The positive size and SHA-256 describe its compressed bytes. A triple
 has at least three hyphen-separated nonempty components containing lowercase ASCII letters,
-digits or underscores. The unique target triples include the host and describe the runtime
-registrations in this archive. An absent requested host or target cannot be supplied by a
+digits or underscores. The unique target triples are the host and the targets of the runtime
+registrations in this archive. A Linux archive that registers no runtime lists the host alone. An absent requested host or target cannot be supplied by a
 different release.
 
 The archive digest also authenticates `hirsel-host.json`. Its version 1 inventory names the
