@@ -1,0 +1,337 @@
+// A native link adds the decimal runtime as a library and lowers the other
+// operations below to instructions or runtime calls. A recipe carries them all
+// as source, since every function it calls must have a body.
+const RECIPE_OPS_UNIT: String = "core.recipe_ops"
+
+/// Reads whose module also holds the operations a recipe carries as source.
+pkg fn recipe_reads() -> SourceReads {
+    let mut next = source_reads(false)
+    next.recipe = true
+    take next
+}
+
+fn append_recipe_ops(mut all: Bytes, mut every: List[String], mut stops: List[u64]) {
+    for (unit, code) in [(DECIMAL_OPS_UNIT, DECIMAL_SOURCE), (RECIPE_OPS_UNIT, RECIPE_OPS_SOURCE)] {
+        ir.put_bytes(mut all, string.as_bytes(code))
+        ir.push(mut every, ir.dup(unit))
+        ir.push(mut stops, list.len(all))
+    }
+}
+
+fn recipe_op(m: source.syntax.Module, unit: String, name: String) -> Result[u32, String] {
+    if let Some(u) = synthetic_unit(m, unit) {
+        if let Some(rows) = map.get(m.symbols, string.as_bytes(name)) {
+            for row in rows {
+                if row.unit == u && row.kind == source.syntax.FUNCTION_NAME {
+                    return Ok(row.row)
+                }
+            }
+        }
+    }
+    Error(ir.cat4("recipe sources lack ", unit, ".", name))
+}
+
+fn link_recipe_ops(m: source.syntax.Module, mut c: Checked) -> Result[(), String] {
+    let decimals = ir.decimal_ops()
+    let floats = float_ops()
+    for i in 0u64 .. list.len(c.kind) {
+        let kind = c.kind[i]
+        let row = if kind == DECIMAL_CALL {
+            recipe_op(m, DECIMAL_OPS_UNIT, decimals[int.widen(c.target[i])].1)?
+        } else if kind == SCALAR_COUNT {
+            recipe_op(m, RECIPE_OPS_UNIT, "scalar_count")?
+        } else if kind == FLOAT_CALL {
+            let code = c.target[i] / 256
+            if code != 0 && (code < 2 || code > 6) && code != MUL_ADD {
+                continue
+            }
+            let width = if c.target[i] % 256 == types.F32 {
+                "32"
+            } else {
+                "64"
+            }
+            recipe_op(m, RECIPE_OPS_UNIT, ir.cat2(floats[int.widen(code)], width))?
+        } else {
+            continue
+        }
+        c.kind[i] = FUNCTION
+        c.target[i] = row
+    }
+    Ok(())
+}
+
+const RECIPE_OPS_SOURCE: String =
+    #|fn exponent_bias(single: bool) -> u64 noalloc {
+    #|    if single { 127 } else { 1023 }
+    #|}
+    #|
+    #|fn fraction_bits(single: bool) -> u64 noalloc {
+    #|    if single { 23 } else { 52 }
+    #|}
+    #|
+    #|fn sign_place(single: bool) -> u64 noalloc {
+    #|    if single { 31 } else { 63 }
+    #|}
+    #|
+    #|fn infinite(single: bool) -> u64 noalloc {
+    #|    if single { 0x7f800000 } else { 0x7ff0000000000000 }
+    #|}
+    #|
+    #|fn unordered(single: bool) -> u64 noalloc {
+    #|    if single { 0x7fc00000 } else { 0x7ff8000000000000 }
+    #|}
+    #|
+    #|fn single_bits(x: f32) -> u64 noalloc { int.widen(float.to_bits32(x)) }
+    #|
+    #|fn single_of(x: u64) -> f32 noalloc { float.from_bits32(int.truncate(x)) }
+    #|
+    #|fn sticky(rest: u64) -> u64 noalloc {
+    #|    if rest != 0 { 1 } else { 0 }
+    #|}
+    #|
+    #|// The four directions, then nearest with ties away from zero and ties to even.
+    #|type Rounding: key = Down | Up | Inward | Away | Even
+    #|
+    #|fn rounded(x: u64, single: bool, how: Rounding) -> u64 noalloc {
+    #|    let p = fraction_bits(single)
+    #|    let bias = exponent_bias(single)
+    #|    let top = sign_place(single)
+    #|    let negative = (x >> top) & 1 != 0
+    #|    let size = x & ((1u64 << top) - 1)
+    #|    if size > infinite(single) { return unordered(single) }
+    #|    let field = size >> p
+    #|    if size == 0 || field >= bias + p { return x }
+    #|    let lead = x - size
+    #|    if field < bias {
+    #|        let up = match how {
+    #|            Down => negative,
+    #|            Up => !negative,
+    #|            Inward => false,
+    #|            Away => field == bias - 1,
+    #|            Even => size > (bias - 1) << p,
+    #|        }
+    #|        return if up { lead | (bias << p) } else { lead }
+    #|    }
+    #|    // The exponent is odd at one, so its low bit stands for the hidden bit.
+    #|    let cut = bias + p - field
+    #|    let unit = 1u64 << cut
+    #|    let rest = size & (unit - 1)
+    #|    let kept = size - rest
+    #|    let half = unit >> 1
+    #|    let up = match how {
+    #|        Down => negative && rest != 0,
+    #|        Up => !negative && rest != 0,
+    #|        Inward => false,
+    #|        Away => rest >= half,
+    #|        Even => rest > half || (rest == half && kept & unit != 0),
+    #|    }
+    #|    lead | (if up { kept + unit } else { kept })
+    #|}
+    #|
+    #|// One root bit a step, with an extra bit below the fraction for rounding.
+    #|// A root never ends exactly halfway.
+    #|fn root(x: u64, single: bool) -> u64 noalloc {
+    #|    let p = fraction_bits(single)
+    #|    let bias = exponent_bias(single)
+    #|    let size = x & ((1u64 << sign_place(single)) - 1)
+    #|    if size > infinite(single) { return unordered(single) }
+    #|    if size == 0 { return x }
+    #|    if size != x { return unordered(single) }
+    #|    if size == infinite(single) { return x }
+    #|    let hidden = 1u64 << p
+    #|    let field = size >> p
+    #|    let mut m = size
+    #|    let mut power = bias + 1
+    #|    if field != 0 {
+    #|        m = (size & (hidden - 1)) | hidden
+    #|        power = bias + field
+    #|    }
+    #|    while m < hidden {
+    #|        m = m << 1
+    #|        power -= 1
+    #|    }
+    #|    if power & 1 != 0 {
+    #|        m = m << 1
+    #|        power -= 1
+    #|    }
+    #|    let mut rest = m << 1
+    #|    let mut q = 0u64
+    #|    let mut s = 0u64
+    #|    let mut bit = hidden << 1
+    #|    while bit != 0 {
+    #|        let t = s + bit
+    #|        if t <= rest {
+    #|            s = t + bit
+    #|            rest -= t
+    #|            q += bit
+    #|        }
+    #|        rest = rest << 1
+    #|        bit = bit >> 1
+    #|    }
+    #|    if rest != 0 { q += q & 1 }
+    #|    ((power / 2 - 1) << p) + (q >> 1)
+    #|}
+    #|
+    #|// The magnitude with its top bit set, and the power of two of its lowest bit.
+    #|fn significand(size: u64, single: bool) -> (u64, i64) noalloc {
+    #|    let p = fraction_bits(single)
+    #|    let field = size >> p
+    #|    let mut m = size
+    #|    let mut power = 1u64
+    #|    if field != 0 {
+    #|        m = (size & ((1u64 << p) - 1)) | (1u64 << p)
+    #|        power = field
+    #|    }
+    #|    let mut e: i64 = int.narrow(power)
+    #|    let below: i64 = int.narrow(exponent_bias(single) + p)
+    #|    e -= below
+    #|    while m >> 63 == 0 {
+    #|        m = m << 1
+    #|        e -= 1
+    #|    }
+    #|    (m, e)
+    #|}
+    #|
+    #|// The product and the addend are exact 128-bit integers. Bits an alignment
+    #|// shifts out leave the lowest bit set, and the sum rounds once.
+    #|fn fused(a: u64, b: u64, c: u64, single: bool) -> u64 noalloc {
+    #|    let p = fraction_bits(single)
+    #|    let top = sign_place(single)
+    #|    let inf = infinite(single)
+    #|    let mask = (1u64 << top) - 1
+    #|    let x = a & mask
+    #|    let y = b & mask
+    #|    let z = c & mask
+    #|    let mut sign = ((a ^ b) >> top) & 1
+    #|    let mut other = (c >> top) & 1
+    #|    if x > inf || y > inf || z > inf { return unordered(single) }
+    #|    if x == inf || y == inf {
+    #|        if x == 0 || y == 0 || (z == inf && sign != other) { return unordered(single) }
+    #|        return (sign << top) | inf
+    #|    }
+    #|    if z == inf { return c }
+    #|    if x == 0 || y == 0 {
+    #|        return if z == 0 { (sign & other) << top } else { c }
+    #|    }
+    #|    let (u, eu) = significand(x, single)
+    #|    let (v, ev) = significand(y, single)
+    #|    let (high, low) = int.mul_wide(u, v)
+    #|    let mut e = eu + ev + 1
+    #|    let mut hi = high >> 1
+    #|    let mut lo = (high << 63) | (low >> 1)
+    #|    if z != 0 {
+    #|        let (w, ew) = significand(z, single)
+    #|        let f = ew - 63
+    #|        let mut more = w >> 1
+    #|        let mut less = w << 63
+    #|        if e < f {
+    #|            let h = hi
+    #|            let l = lo
+    #|            let g = sign
+    #|            hi = more
+    #|            lo = less
+    #|            more = h
+    #|            less = l
+    #|            sign = other
+    #|            other = g
+    #|        }
+    #|        let gap: u64 = int.narrow(if e < f { f - e } else { e - f })
+    #|        if e < f { e = f }
+    #|        if gap >= 128 {
+    #|            less = 1
+    #|            more = 0
+    #|        } else if gap > 64 {
+    #|            less = (more >> (gap - 64)) | sticky(less | (more << (128 - gap)))
+    #|            more = 0
+    #|        } else if gap == 64 {
+    #|            less = more | sticky(less)
+    #|            more = 0
+    #|        } else if gap > 0 {
+    #|            less = (more << (64 - gap)) | (less >> gap) | sticky(less << (64 - gap))
+    #|            more = more >> gap
+    #|        }
+    #|        if sign == other {
+    #|            lo = int.wrapping_add(lo, less)
+    #|            hi = hi + more + (if lo < less { 1u64 } else { 0u64 })
+    #|        } else {
+    #|            let borrow = if lo < less { 1u64 } else { 0u64 }
+    #|            lo = int.wrapping_sub(lo, less)
+    #|            hi = int.wrapping_sub(int.wrapping_sub(hi, more), borrow)
+    #|            if hi >> 63 != 0 {
+    #|                hi = int.wrapping_sub(int.wrapping_sub(0u64, hi), sticky(lo))
+    #|                lo = int.wrapping_sub(0u64, lo)
+    #|                sign = sign ^ 1
+    #|            }
+    #|            if hi == 0 && lo == 0 { return 0 }
+    #|        }
+    #|        if hi == 0 {
+    #|            hi = lo
+    #|            lo = 0
+    #|            e -= 64
+    #|        }
+    #|    }
+    #|    while hi >> 63 == 0 {
+    #|        hi = (hi << 1) | (lo >> 63)
+    #|        lo = lo << 1
+    #|        e -= 1
+    #|    }
+    #|    let bias: i64 = int.narrow(exponent_bias(single))
+    #|    let power = e + 127 + bias
+    #|    let mut m = hi | sticky(lo)
+    #|    let mut field = 0u64
+    #|    if power > 0 {
+    #|        field = int.narrow(power - 1)
+    #|        if field + 1 >= inf >> p { return (sign << top) | inf }
+    #|    } else {
+    #|        let under: u64 = int.narrow(1 - power)
+    #|        if under > 63 { return sign << top }
+    #|        m = (m >> under) | sticky(m << (64 - under))
+    #|    }
+    #|    let cut = 63 - p
+    #|    let q = m >> cut
+    #|    let rest = m & ((1u64 << cut) - 1)
+    #|    let half = 1u64 << (cut - 1)
+    #|    let up = if rest > half || (rest == half && q & 1 != 0) { 1u64 } else { 0u64 }
+    #|    (sign << top) | ((field << p) + q + up)
+    #|}
+    #|
+    #|pub fn sqrt64(x: f64) -> f64 noalloc { float.from_bits64(root(float.to_bits64(x), false)) }
+    #|
+    #|pub fn sqrt32(x: f32) -> f32 noalloc { single_of(root(single_bits(x), true)) }
+    #|
+    #|pub fn floor64(x: f64) -> f64 noalloc { float.from_bits64(rounded(float.to_bits64(x), false, Down)) }
+    #|
+    #|pub fn floor32(x: f32) -> f32 noalloc { single_of(rounded(single_bits(x), true, Down)) }
+    #|
+    #|pub fn ceil64(x: f64) -> f64 noalloc { float.from_bits64(rounded(float.to_bits64(x), false, Up)) }
+    #|
+    #|pub fn ceil32(x: f32) -> f32 noalloc { single_of(rounded(single_bits(x), true, Up)) }
+    #|
+    #|pub fn trunc64(x: f64) -> f64 noalloc { float.from_bits64(rounded(float.to_bits64(x), false, Inward)) }
+    #|
+    #|pub fn trunc32(x: f32) -> f32 noalloc { single_of(rounded(single_bits(x), true, Inward)) }
+    #|
+    #|pub fn round64(x: f64) -> f64 noalloc { float.from_bits64(rounded(float.to_bits64(x), false, Away)) }
+    #|
+    #|pub fn round32(x: f32) -> f32 noalloc { single_of(rounded(single_bits(x), true, Away)) }
+    #|
+    #|pub fn round_even64(x: f64) -> f64 noalloc { float.from_bits64(rounded(float.to_bits64(x), false, Even)) }
+    #|
+    #|pub fn round_even32(x: f32) -> f32 noalloc { single_of(rounded(single_bits(x), true, Even)) }
+    #|
+    #|pub fn mul_add64(a: f64, b: f64, c: f64) -> f64 noalloc {
+    #|    float.from_bits64(fused(float.to_bits64(a), float.to_bits64(b), float.to_bits64(c), false))
+    #|}
+    #|
+    #|pub fn mul_add32(a: f32, b: f32, c: f32) -> f32 noalloc {
+    #|    single_of(fused(single_bits(a), single_bits(b), single_bits(c), true))
+    #|}
+    #|
+    #|/// A string has one byte that does not continue another for each scalar.
+    #|pub fn scalar_count(s: String) -> u64 noalloc {
+    #|    let mut n = 0u64
+    #|    for b in string.as_bytes(s) {
+    #|        if b & 0xc0 != 0x80 { n += 1 }
+    #|    }
+    #|    n
+    #|}
