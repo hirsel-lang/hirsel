@@ -570,6 +570,10 @@ command declares 0, 1, 2 and 75 and a registry command 0 to 7, each with its
 own additions. A command may also forward the status of a program it runs.
 The CLI treats an undeclared exit as an internal error.
 
+When the reader of standard output closes it, as in `hirsel help | head -1`, the command
+stops writing and exits 0 without a message. When the reader of standard error closes it,
+the command exits 141. Any other failed write to either stream exits 74.
+
 Reading a known failed operation succeeds. Its phase and effect describe the
 observed operation. Pending and reconciling installations report possible
 effects, and Installed reports committed even when the first start failed.
