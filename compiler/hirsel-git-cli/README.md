@@ -1,29 +1,29 @@
 # Native Git client
 
-Build from the checkout with `hirsel build compiler/hirsel-git-cli --release --output target/hirsel-git`. Run the resulting executable inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams, six Git identity variables and an optional worktree root. Its writable directory view allows reading link targets, inspecting the owner execute bit, and creating symbolic links and executable files. It has no network or program execution grant.
+From a Linux x86-64 checkout with an installed Hirsel kit, run
+
+```console
+make -f compiler/hirsel-git-cli/Makefile install
+```
+
+Set `HIRSEL=/absolute/path/to/hirsel` on that command if the kit isn't on PATH. Copy the resulting `target/hirsel-git` directory to a compatible glibc system. It contains this README and a single native `hirsel-git` executable. No checkout, Hirsel launcher or stock Git is needed there. Set `DEST=path/to/new-directory` to choose another output directory. Installation refuses an existing destination and leaves PATH and Git configuration alone.
+
+Run `hirsel-git` inside a repository or pass a relative directory with `-C`. The process receives its current directory, arguments, standard streams, six Git identity variables and an optional worktree root. Its writable directory view allows reading link targets, inspecting the owner execute bit, and creating symbolic links and executable files. It cannot run other programs. The default installation has no network access.
 
 Worktree checkout supports regular files, executables and symbolic links at UTF-8 paths. Git modes distinguish the owner execute bit only. Newly created files are private to the owner. Link targets are raw bytes and may point to absent files. The client never follows a link to read or write its target. It refuses empty targets, embedded NULs, targets longer than 4095 bytes on Linux or 1023 bytes on other platforms, and links named `.gitmodules`. Submodule checkout is unsupported.
 
 ## HTTPS
 
-The filesystem-only executable has no network or credential grants. The HTTPS executable accepts only commands with explicit HTTPS URLs. Both use the same Git source. Stage the CLI and the network client into a fresh build directory from the repository root.
+To include HTTPS in the same executable, give the installer a specific server IP address and port. For example, to allow a loopback server with a private CA, run
 
 ```console
-mkdir -p target/git-web
-hirsel build tools/distribution/stage --grant Args --dir . --dir target/git-web --grant Stdout --grant Stderr -o target/git-stage
-target/git-stage git-https
-cd target/git-web
-hirsel lock .
-hirsel build https --release -o hirsel-git-https
+make -f compiler/hirsel-git-cli/Makefile install DEST=target/client HTTPS_HOST=127.0.0.1 HTTPS_PORT=8443 HTTPS_TRUST=Roots=sha256:$(sha256sum ca.pem | cut -d' ' -f1)
+target/client/hirsel-git --ca-file ca.pem clone -q --bare https://127.0.0.1:8443/project.git copy
 ```
 
-The example manifest restricts connections to IPv4 loopback with system trust. Set the connect range and TLS name and port in the staged manifest to the intended peer before building. DNS names also need a matching resolve rule. To use a private CA, replace `System` with `Roots=sha256:HEX` for the exact PEM bytes and pass `--ca-file PATH` before the command. The path is relative to the original directory. Redirects and credentials in URLs are refused.
+The defaults are port 443 and system trust. For a private CA, the installer pins the exact PEM bytes. Pass `--ca-file PATH` relative to the original directory before the command. The certificate must cover the IP address. Standalone Linux programs cannot use Hirsel's launcher resolver, so DNS names are unsupported. Local commands receive no network handle. The client refuses redirects and credentials in URLs.
 
-For protected repositories, bind a private token file explicitly when building the authenticated entry. Choose an absolute file path outside the repository. Set `HIRSEL_GIT_ORIGIN` to the exact HTTPS repository URL on invocation. The command sends the granted value as a bearer token only to that repository.
-
-```console
-hirsel build https_auth --release --grant Args --grant Stderr --dir . --grant Clock --grant Tasks --grant Env=HIRSEL_GIT_ORIGIN --grant 'Secret:token=file:/path/to/token tls_send(127.0.0.1)' --grant 'Net=Connect 127.0.0.1/32 443-443;Tls 127.0.0.1 443-443 System' -o hirsel-git-https-auth
-```
+For authentication, add `--basic USER` or `--bearer` before the command, then type the token on the terminal and press Enter. There is no prompt or echo. Pipes and token arguments are unsupported. The token stays in protected storage and is scoped to the explicit repository URL for that invocation.
 
 Use `fetch -q --no-tags --no-write-fetch-head URL SRC:DST` in a bare repository. Use full branch or tag names. To update a remote-tracking ref, use a destination under `refs/remotes/`, for example `+refs/heads/main:refs/remotes/origin/main`. Only tracking refs accept the leading `+` for rewinds. The client requests full history, verifies the received objects in a temporary repository and publishes under the same constraints as local fetch.
 
