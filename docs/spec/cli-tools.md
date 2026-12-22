@@ -387,7 +387,8 @@ pins, forks and restores from before it read the old rows only under the old id.
 opens this store after activation`, the same with `only if it declares a default for
 each of: …`, or `rollback: the previous release is refused this store after activation:
 …`. A plan with a refusal exits 1, and stderr carries `migration refused: ` and the first
-refusal.
+refusal. `--json` puts the report in `result.report` of one [envelope](cli.md#machine-output),
+also when the plan has a refusal.
 
 | Exit status | Meaning |
 |---|---|
