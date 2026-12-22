@@ -4,19 +4,49 @@
 const FOREIGN_SYMBOL_PREFIX_MAX_BYTES: u64 = 32
 const FOREIGN_TARGET_MAX_BYTES: u64 = 64
 
-// `archives` lists each `ArchiveFile` row as its target, file and SHA-256; a read
-// names the file from the workspace root.
-pub type NativeSymbols { prefix: String, thread: String, archives: List[(String, String, String)] }
+// One `ArchiveFile` row. A read names the file from the workspace root.
+pub type ArchiveRow { target: String, file: String, sha256: String, system: List[String] }
 
-// The module paths `Package.foreign` lists, each with whether it is Contained, checked
-// against `sources`, `test_sources` and the other rows. Each row's files are added to
-// `archives`.
-fn foreign_modules(
+pub type NativeSymbols { prefix: String, thread: String, archives: List[ArchiveRow] }
+
+// FFI-10: one pinned Wasm module. A read names the file from the workspace root.
+// `refusal` is why the member that lists the row can be neither checked nor packed.
+pub type ContainedModule { prefix: String, file: String, sha256: String, refusal: Option[String] }
+
+pub type ForeignCode = NativeCode(NativeSymbols) | ContainedCode(ContainedModule)
+
+// Refuses a row that uses a Contained field nothing here implements.
+pub fn implemented_row(code: ForeignCode) -> Result[(), String] {
+    if let ContainedCode(wasm) = view code {
+        if let Some(why) = view wasm.refusal { return Error(ir.dup(why)) }
+    }
+    Ok(())
+}
+
+// `code` with its files named from the workspace root, for the member in `dir`.
+fn rooted_code(dir: String, code: ForeignCode) -> ForeignCode {
+    match view code {
+        NativeCode(native) => {
+            let mut rows: List[ArchiveRow] = ir.empty_list()
+            for row in native.archives {
+                ir.push(mut rows, ArchiveRow(target: ir.dup(row.target), file: member_file(dir, row.file),
+                    sha256: ir.dup(row.sha256), system: ir.dup(row.system)))
+            }
+            NativeCode(NativeSymbols(prefix: ir.dup(native.prefix), thread: ir.dup(native.thread), archives: take rows))
+        }
+        ContainedCode(wasm) => ContainedCode(ContainedModule(prefix: ir.dup(wasm.prefix),
+            file: member_file(dir, wasm.file), sha256: ir.dup(wasm.sha256), refusal: ir.dup(wasm.refusal))),
+    }
+}
+
+// The module paths `Package.foreign` lists, each with its code, checked against `sources`,
+// `test_sources` and the other rows. Each row's files are added to `archives`.
+pub fn foreign_modules(
     doc: source.hdata.Document, root: source.hdata.NodeId,
     sources: List[(String, List[String])], test_sources: List[(String, List[String])],
     mut archives: List[(String, List[String])],
-) -> Result[List[(List[String], Option[NativeSymbols])], String] {
-    let mut modules: List[(List[String], Option[NativeSymbols])] = ir.empty_list()
+) -> Result[List[(List[String], ForeignCode)], String] {
+    let mut modules: List[(List[String], ForeignCode)] = ir.empty_list()
     let Some(table) = cfg_option(doc, root, "foreign")? else { return Ok(take modules) }
     let mut prefixes: List[(String, String)] = ir.empty_list()
     for (key, value) in cfg_pairs_of(doc, table, "foreign")? {
@@ -41,21 +71,31 @@ fn foreign_modules(
         }
         if let Error(why) = cfg_fields(doc, value, fields) { return Error(ir.cat3(site, ": ", why)) }
         let symbols = cfg_text(doc, cfg_get(doc, value, "symbols")?)?
-        if !symbol_prefix(symbols) {
+        let bare = contained && string.is_empty(symbols)
+        if !bare && !symbol_prefix(symbols) {
             return Error(ir.cat6(site, ": symbol prefix `", symbols, "` is not 1 to ", ir.int_text(FOREIGN_SYMBOL_PREFIX_MAX_BYTES), " ASCII letters, digits and `_` starting with a letter"))
         }
         for (other, prefix) in prefixes {
-            if prefix == symbols { return Error(ir.cat5(site, ": symbol prefix `", symbols, "` is also the prefix of foreign.", other)) }
+            if !bare && prefix == symbols { return Error(ir.cat5(site, ": symbol prefix `", symbols, "` is also the prefix of foreign.", other)) }
         }
         ir.push(mut prefixes, (ir.dup(key), ir.dup(symbols)))
         if contained {
-            // FFI-10's file rule; the rest of the contained shape is FFI-11's, checked when it builds.
+            let mut refusal: Option[String] = None
+            for name in ["imports", "export", "byte_results", "imported_memory", "allocator", "loans", "memory", "initialize"] {
+                if refusal == None && option.is_some(cfg_option(doc, value, name)?) {
+                    refusal = Some(ir.cat4(site, ": Contained field `", name, "` is not supported yet"))
+                }
+            }
+            if let Some(mode) = cfg_option(doc, value, "instances")? && refusal == None && !cfg_is(doc, mode, source.hdata.NAME, "Task") {
+                refusal = Some(ir.cat2(site, ": Contained instances other than Task are not supported yet"))
+            }
+            // FFI-10's file rule; the module's own shape is FFI-11's, checked when it builds.
             let file = cfg_text(doc, cfg_get(doc, value, "file")?)?
             if !valid_member_path(file, ".wasm") { return Error(ir.cat4(site, ": file `", file, "` is not a direct member path ending in .wasm")) }
             let digest = cfg_text(doc, cfg_get(doc, value, "sha256")?)?
             if !lower_hex(digest, 64) { return Error(ir.cat4(site, ": sha256 of ", file, " is not 64 lower-case hex digits")) }
-            ir.push(mut archives, (take file, ir.empty_list()))
-            ir.push(mut modules, (take module, None))
+            ir.push(mut archives, (ir.dup(file), ir.empty_list()))
+            ir.push(mut modules, (take module, ContainedCode(ContainedModule(prefix: take symbols, file: take file, sha256: take digest, refusal: take refusal))))
             continue
         }
         let mut mode = "any"
@@ -69,15 +109,15 @@ fn foreign_modules(
             }
         }
         let rows = archive_rows(doc, cfg_get(doc, value, "archives")?, site, mut archives)?
-        ir.push(mut modules, (take module, Some(NativeSymbols(prefix: take symbols, thread: take mode, archives: take rows))))
+        ir.push(mut modules, (take module, NativeCode(NativeSymbols(prefix: take symbols, thread: take mode, archives: take rows))))
     }
     Ok(take modules)
 }
 
 fn archive_rows(
     doc: source.hdata.Document, rows: source.hdata.NodeId, site: String, mut archives: List[(String, List[String])],
-) -> Result[List[(String, String, String)], String] {
-    let mut out: List[(String, String, String)] = ir.empty_list()
+) -> Result[List[ArchiveRow], String] {
+    let mut out: List[ArchiveRow] = ir.empty_list()
     let n = source.hdata.node(doc, rows)
     if n.kind != source.hdata.LIST { return Error(ir.cat2(site, ": expected archives list")) }
     let mut targets: List[String] = ir.empty_list()
@@ -94,23 +134,23 @@ fn archive_rows(
         if !valid_member_path(file, ".a") { return Error(ir.cat4(site, ": archive file `", file, "` is not a direct member path ending in .a")) }
         let digest = cfg_text(doc, cfg_get(doc, row, "sha256")?)?
         if !lower_hex(digest, 64) { return Error(ir.cat4(site, ": sha256 of ", file, " is not 64 lower-case hex digits")) }
+        let mut system: List[String] = ir.empty_list()
         if let Some(names) = cfg_option(doc, row, "system")? {
             let list_node = source.hdata.node(doc, names)
             if list_node.kind != source.hdata.LIST { return Error(ir.cat2(site, ": expected system list")) }
-            let mut seen: List[String] = ir.empty_list()
             for k in 0u32 .. list_node.count {
                 let name = cfg_text(doc, source.hdata.child(doc, names, k))?
-                if has_string(seen, name) { return Error(ir.cat5(site, ": system library ", name, " is listed twice for ", target)) }
+                if has_string(system, name) { return Error(ir.cat5(site, ": system library ", name, " is listed twice for ", target)) }
                 // The Apple names are the toolchain registry's, which FFI-3 reads when it links.
                 let apple = ir.starts_with(target, "aarch64-apple-") || ir.starts_with(target, "x86_64-apple-")
                 let linux = target == "x86_64-unknown-linux-gnu" || target == "aarch64-unknown-linux-gnu"
                 if !apple && !(linux && linux_system_library(name)) {
                     return Error(ir.cat5(site, ": ", name, " is not a system library of ", target))
                 }
-                ir.push(mut seen, take name)
+                ir.push(mut system, take name)
             }
         }
-        ir.push(mut out, (ir.dup(target), ir.dup(file), take digest))
+        ir.push(mut out, ArchiveRow(target: ir.dup(target), file: ir.dup(file), sha256: take digest, system: take system))
         ir.push(mut targets, take target)
         ir.push(mut archives, (take file, ir.empty_list()))
     }
@@ -201,13 +241,15 @@ type MarkerUse {
 
 // FFI-4..6 on the resolved headers of every foreign function.
 // FFI-7: every function of a pinned interface is declared `waits`.
-fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32]) -> Result[(), Refusal] {
+// FFI-12: a contained function returns Result[T, foreign.GuestStop] and takes no Dir.
+fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32], contained: List[u32]) -> Result[(), Refusal] {
     let mut interfaces: List[MarkerUse] = ir.empty_list()
     let mut kinds: List[MarkerUse] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
         let f = view m.functions[i]
         if !foreign_unit(m, f.unit) || i >= list.len(c.signatures) { continue }
         let sig = view c.signatures[i]
+        let wasm = list.contains(contained, f.unit)
         let first = low(f.params)
         if list.is_empty(sig.params) { return Error(refuse(m, f.name, "FFI-2: a foreign function takes Foreign first")) }
         let site = type_token(m, m.params[first].ty)
@@ -238,6 +280,7 @@ fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32]) -> Result
             let t = sig.params[k]
             let mode = sig.modes[k]
             let at = type_token(m, m.params[first + k].ty)
+            if wasm && t == types.DIR { return Error(refuse(m, at, "FFI-12: a contained function takes no Dir")) }
             if let Some(kind) = marker_argument(m, c, t, "core.foreign", "Ptr") {
                 if mode != source.syntax.PLAIN && mode != source.syntax.TAKE {
                     return Error(refuse(m, at, "FFI-5: parameter is not a foreign ABI type and mode"))
@@ -261,7 +304,13 @@ fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32]) -> Result
             None => f.name,
         }
         let mut made: Option[u32] = None
-        let r = sig.result
+        let mut r = sig.result
+        if wasm {
+            let Some(value) = guest_value(m, c, r) else {
+                return Error(refuse(m, result_at, "FFI-12: a contained function returns Result[T, foreign.GuestStop]"))
+            }
+            r = value
+        }
         if int.widen(r) >= types.FIRST_COMPOSITE {
             let types.OptionOf(p) = c.tys[int.widen(r)] else {
                 return Error(refuse(m, result_at, "FFI-5: result is not a foreign ABI type"))
@@ -284,6 +333,58 @@ fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32]) -> Result
         }
     }
     Ok(())
+}
+
+// FFI-12: `T` of the contained result `Result[T, foreign.GuestStop]`.
+fn guest_value(m: source.syntax.Module, c: Ctx, t: u32) -> Option[u32] {
+    if int.widen(t) < types.FIRST_COMPOSITE { return None }
+    let types.ResultOf(ok: ok, err: stop) = c.tys[int.widen(t)] else { return None }
+    if int.widen(stop) < types.FIRST_COMPOSITE { return None }
+    let types.SumOf(i) = c.tys[int.widen(stop)] else { return None }
+    let row = view m.sums[int.widen(i)]
+    if m.units[int.widen(row.unit)].name != "core.foreign" || !spelled(m, row.name, "GuestStop") { return None }
+    Some(ok)
+}
+
+// FFI-12: the records the headers of the `contained` units name as handle kinds, whose
+// handles are neither `send` nor `cross`.
+fn contained_kinds(m: source.syntax.Module, contained: List[u32]) -> List[u32] {
+    let mut out: List[u32] = ir.empty_list()
+    if list.is_empty(contained) { return take out }
+    for f in m.functions {
+        if !list.contains(contained, f.unit) { continue }
+        let mut pending: List[source.syntax.TypeId] = ir.empty_list()
+        for k in low(f.params) .. high(f.params) { ir.push(mut pending, m.params[k].ty) }
+        if let Some(r) = f.result { ir.push(mut pending, r) }
+        while let Some(id) = ir.pop(mut pending) {
+            let Some((unit, name, args)) = named_in(m, f.unit, id) else { continue }
+            for k in low(args) .. high(args) { ir.push(mut pending, m.type_args[k]) }
+            if args.len != 1 || m.units[int.widen(unit)].name != "core.foreign" || !spelled(m, name, "Ptr") { continue }
+            let Some((home, kind, _)) = named_in(m, f.unit, m.type_args[low(args)]) else { continue }
+            for r in 0u64 .. list.len(m.records) {
+                let row = view m.records[r]
+                if row.unit == home && token_text(m, row.name) == token_text(m, kind) && !has_u32(out, ir.narrow(r)) {
+                    ir.push(mut out, ir.narrow(r))
+                }
+            }
+        }
+    }
+    out
+}
+
+// What a selected member's manifest adds to a fresh context.
+fn launch_rows(m: source.syntax.Module, mut c: Ctx, row: MemberEntry) {
+    c.stated_loops = ir.dup(row.stated_loops)
+    c.contained_kinds = contained_kinds(m, row.contained)
+}
+
+// Whether `t` is `foreign.Ptr` of a contained handle kind.
+fn contained_handle(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if list.is_empty(c.contained_kinds) { return false }
+    let Some(kind) = marker_argument(m, c, t, "core.foreign", "Ptr") else { return false }
+    if int.widen(kind) < types.FIRST_COMPOSITE { return false }
+    let types.RecordOf(r) = c.tys[int.widen(kind)] else { return false }
+    has_u32(c.contained_kinds, r)
 }
 
 fn note_kind(
@@ -558,7 +659,7 @@ fn foreign_order(a: source.foreign_header.Function, b: source.foreign_header.Fun
     order.compare(a.symbol, b.symbol)
 }
 
-fn foreign_function(m: source.syntax.Module, c: Ctx, i: u64, prefix: String) -> Result[source.foreign_header.Function, String] {
+fn foreign_function(m: source.syntax.Module, c: Ctx, i: u64, prefix: String, contained: bool) -> Result[source.foreign_header.Function, String] {
     let f = view m.functions[i]
     let sig = view c.signatures[i]
     let mut params: List[source.foreign_header.Argument] = ir.empty_list()
@@ -575,7 +676,12 @@ fn foreign_function(m: source.syntax.Module, c: Ctx, i: u64, prefix: String) -> 
             ir.push(mut params, source.foreign_header.Handle(kind: handle_identity(m, c, t)?, release: mode == source.syntax.TAKE))
         }
     }
-    let r = sig.result
+    let r = if contained {
+        let Some(value) = guest_value(m, c, sig.result) else { return Error("expected a contained result") }
+        value
+    } else {
+        sig.result
+    }
     let result = if r == types.UNIT {
         source.foreign_header.Unit
     } else if let types.OptionOf(p) = c.tys[int.widen(r)] {
@@ -588,26 +694,30 @@ fn foreign_function(m: source.syntax.Module, c: Ctx, i: u64, prefix: String) -> 
 }
 
 pub fn inspect_foreign(input: MemberInput, mut m: source.syntax.Module, path: String, abi_only: bool) -> Result[String, String] {
-    let mut selected: Option[(u64, NativeSymbols)] = None
-    for (i, symbols) in input.foreign {
+    let mut selected: Option[(u64, ForeignCode)] = None
+    for (i, code) in input.foreign {
         let unit = view input.units[i]
         let mut name = ir.dup(input.packages[int.widen(unit.package)].id)
         for part in unit.module { ir.put_text(mut name, ir.cat2("/", part)) }
-        if name == path { selected = Some((i, ir.dup(symbols))) }
+        if name == path { selected = Some((i, ir.dup(code))) }
     }
-    let Some((unit, symbols)) = view selected else { return Error(ir.cat2(path, " is not a foreign module")) }
+    let Some((unit, code)) = view selected else { return Error(ir.cat2(path, " is not a foreign module")) }
+    let (prefix, thread, contained) = match view code {
+        NativeCode(native) => (ir.dup(native.prefix), ir.dup(native.thread), false),
+        ContainedCode(wasm) => (ir.dup(wasm.prefix), "any", true),
+    }
     let entry = member_entry(input, m, true)?
     let mut count = 0u64
     let (take c, _, _) = resolve_member(mut m, Some(take entry), mut count, false, true) ?=> |r| ir.dup(r.message)
-    foreign_headers(m, c, pinned_units(input)) ?=> |r| ir.dup(r.message)
+    foreign_headers(m, c, pinned_units(input), contained_units(input)) ?=> |r| ir.dup(r.message)
     let mut functions: List[source.foreign_header.Function] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
         if int.widen::[u32, u64](m.functions[i].unit) == unit {
-            ir.push(mut functions, foreign_function(m, c, i, symbols.prefix)?)
+            ir.push(mut functions, foreign_function(m, c, i, prefix, contained)?)
         }
     }
     list.sort(mut functions, foreign_order)
-    let Ok(take rendered) = ir.from_utf8(source.foreign_header.render(functions, symbols.thread, false, abi_only)) else {
+    let Ok(take rendered) = ir.from_utf8(source.foreign_header.render(functions, thread, contained, abi_only)) else {
         return Error("invalid foreign header text")
     }
     Ok(take rendered)
@@ -616,8 +726,17 @@ pub fn inspect_foreign(input: MemberInput, mut m: source.syntax.Module, path: St
 // The foreign units whose thread declaration pins their interface (FFI-7).
 pub fn pinned_units(input: MemberInput) -> List[u32] {
     let mut out: List[u32] = ir.empty_list()
-    for (u, symbols) in input.foreign {
-        if symbols.thread != "any" { ir.push(mut out, ir.narrow(u)) }
+    for (u, code) in input.foreign {
+        if let NativeCode(native) = view code && native.thread != "any" { ir.push(mut out, ir.narrow(u)) }
+    }
+    out
+}
+
+// The foreign units that are contained modules (FFI-10).
+pub fn contained_units(input: MemberInput) -> List[u32] {
+    let mut out: List[u32] = ir.empty_list()
+    for (u, code) in input.foreign {
+        if let ContainedCode(_) = view code { ir.push(mut out, ir.narrow(u)) }
     }
     out
 }
