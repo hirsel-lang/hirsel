@@ -269,6 +269,85 @@ Twenty laws use simulated I/O. The TCP FIN and duplex cases use live loopback.
     --grant Tasks --grant Clock --grant Net --rerun -j 2 --test-timeout 300
 ```
 
+### RSA signer checks
+
+Two harnesses check the [RSA signer](bare/rsa_sign.hirsel) in the `runtime.o` built above. Both
+link a test copy of it that exposes the signer's local functions, and make
+their keys at run time. They are Linux x86-64 only. They are test evidence,
+not an audit, and support no claim of production security.
+
+Build the pinned OpenSSL once.
+
+```sh
+url=https://github.com/openssl/openssl/releases/download/openssl-3.5.5/openssl-3.5.5.tar.gz
+sum=b28c91532a8b65a1f983b4c28b7488174e4a01008e29ce8e69bd789f28bc2a89
+curl -fsSLo target/openssl.tar.gz "$url"
+echo "$sum  target/openssl.tar.gz" | sha256sum -c
+tar -xzf target/openssl.tar.gz -C target
+(cd target/openssl-3.5.5 && ./Configure linux-x86_64 no-shared no-tests no-apps no-docs no-module no-engine && make -sj"$(nproc)" build_libs)
+ssl=target/openssl-3.5.5
+```
+
+The arguments of `rsa-fuzz` are the OpenSSL directory, a seed and a number
+of rounds. Those of `rsa-fault` are the directory, a seed, the number of
+data and of control faults, and the stride through the bits of the 3072 and
+4096-bit sites. With these arguments each takes under a minute on four cores.
+
+```sh
+"$d/launch" "$d/driver" "$out" rsa-fuzz x86_64 "$ssl" 1 1
+"$d/launch" "$d/driver" "$out" rsa-fault x86_64 "$ssl" 1 500 8
+```
+
+[rsa-fuzz](tests/rsa_fuzz.c) draws 6000 keys and documents a round, valid
+and malformed, and gives each to the signer and to OpenSSL. PKCS#1 v1.5
+signatures must be identical and PSS signatures must verify both ways. An
+optional last argument names a program that answers as the `oracle` mode of
+`ring-rsa` in hirsel-benchmarks does, which adds ring. A failure prints its
+seed and case. `"$out/rsa_fuzz" SEED =CASE` runs that case again.
+
+The signer refuses these documents, which OpenSSL accepts. Any other
+document that OpenSSL accepts and the signer refuses fails the check.
+
+| Refused | Reason |
+| --- | --- |
+| A modulus outside 2048 to 4096 bits | Shorter keys are weak. The buffers hold 4096 bits. |
+| `e` below 3 or at least 2^33 | The verifier's bounds. They also bound the cost of checking each signature. |
+| `d` not below `n` | RFC 8017 requires it, and `d` is read at the width of `n`. |
+| A prime wider than half the modulus | Each half runs at that fixed width. |
+| A prime that is 1 modulo 2^64 | The exponent check strips the factors of two from the low word of `p - 1` only. A random prime has this form with a chance near 2^-63. |
+| More than 2560 bytes | The size of the fixed buffer for the document. |
+| A PKCS#8 or RSA version above 0 | No separate public key and no third prime. |
+| An algorithm other than rsaEncryption with NULL | The signer does not apply the limits that an RSASSA-PSS key sets. |
+| Bytes that are not the DER of the key | One encoding per key. OpenSSL also reads BER. |
+
+It accepts two kinds that OpenSSL refuses. It does not test primality, so a
+key with a composite factor loads. Such a key signs only when the result
+verifies. It also skips the contents of the PKCS#8 attributes.
+
+[rsa-fault](tests/rsa_fault.c) debugs its own process and flips one bit once,
+after `rsa_private` starts and before it begins to verify.
+
+* A site fault hits a value that a CRT half or the recombination hands on:
+  the q half when computed and when held, the p half, its difference from the
+  q half, that times `qInv`, that times `q`, and the signature.
+* A data fault hits the working memory, `out`, the key, or, once the first
+  half has read it, `input`, before a random instruction.
+* A control fault hits a general register or another live stack word.
+
+After a site or data fault the call must return the exact signature, or
+return false with `out` wiped. A control: the refused value reveals a prime
+through `gcd(s^e - m, n)` for each fault in one half. The site faults also run
+through `hirsel_core_secret_sign` and both roles of a TLS 1.3 handshake, whose
+OpenSSL peer must receive no CertificateVerify.
+
+A control fault can also move an address or a length. It may crash or hang the process, send
+a store into the caller's buffer, or spoil the copy of a result that passed
+the check. The run counts these. It fails if a released signature
+reveals a prime or a refused call leaves a piece of the faulty one.
+
+Faults in the verification or after it, in `input` before both halves have
+read it, in vector or flag registers or in code, and two or more faults are not covered.
+
 ## Cross-building executables on Linux x86-64
 
 Use a prepared host CLI with a current host Tasks shell. The Linux arm64
