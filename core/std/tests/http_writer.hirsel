@@ -1,0 +1,274 @@
+// A field with framing authority or invalid wire syntax is a typed error.
+@test
+fn response_refuses_framing_and_injected_fields() {
+    assert(
+        match std.http.empty_reply(101, false) {
+            Error(StatusInvalid) => true,
+            _ => false,
+        },
+    )
+    let mut r = result.unwrap(std.http.response(200, list.new(), false))
+    assert(result.is_err(std.http.header(mut r, b"hIrSeL-bUDgEt", b"forged")))
+    assert(
+        match std.http.header(mut r, b"TrAnSfEr-EnCoDiNg", b"chunked") {
+            Error(HeaderReserved) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match std.http.header(mut r, b"X-Value", b"ok\r\nInjected: value") {
+            Error(HeaderInvalid) => true,
+            _ => false,
+        },
+    )
+}
+
+// RFC 9110 5.6.7 IMF-fixdate. 951782400 seconds is 2000-02-29 00:00 UTC. The
+// 8,030 years from 1970 through 9999 contain 2,007 - 80 + 20 leap days, so year
+// 10000 starts after 2,932,897 days, and the day before it is a Friday.
+@test
+fn cached_date_follows_the_wall_clock() {
+    let mut cache = std.http_writer.date_cache()
+    let mut out: Bytes = list.with_capacity(64)
+    for (
+        wall,
+        expected,
+    ) in [
+        (951782400000u64, "Date: Tue, 29 Feb 2000 00:00:00 GMT\r\n"),
+        (951782400999u64, "Date: Tue, 29 Feb 2000 00:00:00 GMT\r\n"),
+        (951782401000u64, "Date: Tue, 29 Feb 2000 00:00:01 GMT\r\n"),
+        (951782400000u64, "Date: Tue, 29 Feb 2000 00:00:00 GMT\r\n"),
+        (253402300799999u64, "Date: Fri, 31 Dec 9999 23:59:59 GMT\r\n"),
+    ] {
+        list.clear(mut out)
+        result.unwrap(std.http_writer.append_date(mut out, wall, mut cache))
+        assert(out == string.as_bytes(expected))
+    }
+    list.clear(mut out)
+    assert(
+        match std.http_writer.append_date(mut out, 253402300800000, mut cache) {
+            Error(DateInvalid) => true,
+            _ => false,
+        },
+    )
+    assert(list.len(out) == 0)
+}
+
+// RFC 9112 3.2.2: the authority of an absolute-form target wins over Host.
+@test
+fn absolute_target_authority_wins() {
+    let raw = b"GET http://[2001:0DB8::7]:65535/a?raw=%ff HTTP/1.1\r\nHost: origin.example\r\n\r\n"
+    let mut h = std.http1.head()
+    assert(std.http1.request(raw, mut h) == Complete)
+    let (meta, _) = result.unwrap(std.http_connection_fields.request_policy(raw, view h))
+    let auth = option.unwrap(meta.authority)
+    let spans_match = list.slice(raw, auth.start, auth.end)
+        == string.as_bytes("[2001:0DB8::7]:65535")
+        && list.slice(raw, meta.path.start, meta.path.end) == string.as_bytes("/a")
+        && list.slice(raw, meta.query.start, meta.query.end) == string.as_bytes("raw=%ff")
+    let names_valid = std.http.valid_authority(string.as_bytes("LocalHost:80"))
+        && std.http.valid_authority(string.as_bytes("abcdefgh%20.example"))
+    let bad_names_refused = !std.http.valid_authority(b"abcdefg\xc1.example")
+        && !std.http.valid_authority(string.as_bytes("abcdefgh%2G.example"))
+    assert(spans_match && names_valid && bad_names_refused)
+}
+
+fn request_refused(raw: Bytes, status: u16) -> bool {
+    let mut h = std.http1.head()
+    if std.http1.request(raw, mut h) != Complete {
+        return false
+    }
+    match std.http_connection_fields.request_policy(raw, view h) {
+        Error(s) => s == status,
+        Ok(_) => false,
+    }
+}
+
+// RFC 9112 3.2: a missing, repeated or malformed Host is 400, on an absolute-form
+// target too. RFC 9110 10.1.1: an unsupported expectation is 417.
+@test
+fn request_policy_refusals() {
+    for (
+        raw,
+        status,
+    ) in [
+        (
+            b"POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nExpect: later\r\nTransfer-Encoding: chunked\r\n\r\n",
+            417u16,
+        ),
+        (b"GET / HTTP/1.1\r\n\r\n", 400u16),
+        (b"GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n", 400u16),
+        (b"GET http://other/ HTTP/1.1\r\nHost: a:65536\r\n\r\n", 400u16),
+        (b"GET http://[1::2::3]/ HTTP/1.1\r\nHost: a\r\n\r\n", 400u16),
+        (b"GET a:80 HTTP/1.1\r\nHost: a\r\n\r\n", 501u16),
+        (b"GET * HTTP/1.1\r\nHost: a\r\n\r\n", 400u16),
+        (b"POST / HTTP/1.1\r\nHost: a\r\nExpect: later\r\n\r\n", 417u16),
+    ] {
+        assert(request_refused(raw, status))
+    }
+}
+
+// Bug: a file that grew while its body was sent arrived cut at its old length as
+// a whole response.
+@test
+fn file_changed_mid_send_is_not_whole(d: Dir) waits {
+    let mut first: Bytes = list.new()
+    list.fill(mut first, 300, b'a')
+    result.unwrap(std.file.write(d, "page.js", first))
+    let hashed = result.unwrap(std.dir.stat(d, "page.js"))
+    let span = std.http_writer.FileSpan(
+        root: d,
+        path: string.from("page.js"),
+        size: 300,
+        modified_ns: hashed.modified_ns,
+        offset: 0,
+        length: 300,
+    )
+    let mut source = result.unwrap(std.file.open(d, "page.js", Read))
+    let mut block: Bytes = list.with_capacity(128)
+    let mut flushed = 0u64
+    let whole = std.http_writer.pump_file(
+        mut source,
+        span,
+        mut block,
+        scoped fn(data: Bytes) -> bool waits {
+            if flushed == 0 {
+                let mut second: Bytes = list.new()
+                list.fill(mut second, 400, b'b')
+                result.unwrap(std.file.write(d, "page.js", second))
+            }
+            flushed += list.len(data)
+            true
+        },
+    )
+    assert(!whole && flushed < 300)
+}
+
+fn query_param_reply(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut text = string.from("pre")
+    let status: u16 = match std.http.query_param(req, mut text, "a") {
+        Ok(true) => 200,
+        Ok(false) => 404,
+        Error(Escape) => 400,
+        Error(Repeated) => 409,
+        Error(Utf8) => 422,
+    }
+    Ok(Reply(std.http.response(status, std.http.copy_bytes(string.as_bytes(text)), true)?))
+}
+
+// Keys and values are form-decoded after pairs are split. The sink's "pre" stays
+// in front of a value and alone after an error.
+fn query_params(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(query_param_reply)))
+    let (
+        _server,
+        addr,
+    ) = listen_requests(n, c, tasks, discard_diagnostics(), request_config(), take routes, ())
+    for (
+        target,
+        status,
+        body,
+    ) in [
+        ("/?a=1&a=2", 409u16, "pre"),
+        ("/?a=1&%61=2", 409u16, "pre"),
+        ("/?a=x%ed%a0%80", 422u16, "pre"),
+        ("/?a=x%2x", 400u16, "pre"),
+        ("http://a/?&&%61=a+b=c;d&&", 200u16, "prea b=c;d"),
+        ("/?a=a%2Bb+c", 200u16, "prea+b c"),
+        ("/?a=", 200u16, "pre"),
+        ("/?b=1", 404u16, "pre"),
+    ] {
+        let mut ask = string.from("GET ")
+        string.push(mut ask, target)
+        string.push(mut ask, " HTTP/1.1\r\nHost: a\r\n\r\n")
+        let reply = exchange(n, c, addr, string.as_bytes(ask), b"")
+        let mut head = std.http1.head()
+        assert(std.http1.response(reply, mut head) == Complete)
+        assert(head.status == status)
+        assert(list.slice(reply, head.end, list.len(reply)) == string.as_bytes(body))
+    }
+    true
+}
+
+@test
+fn query_param_decodes_after_splitting(tasks: Tasks) waits {
+    assert(coalesced_wire(tasks, query_params))
+}
+
+fn typed_reply(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let text: std.json.Format[String] = result.unwrap(std.json.typed())
+    let payload: std.json.Format[Bytes] = result.unwrap(std.json.typed())
+    let wide: std.json.Format[u64] = result.unwrap(std.json.typed())
+    let real: std.json.Format[f64] = result.unwrap(std.json.typed())
+    let interop: std.json.Format[u64] = result.unwrap(std.json.interop(IgnoreUnknown))
+    let top = 18446744073709551615u64
+    let mut reply = result.unwrap(
+        match std.http.query(req) {
+            b"text" => std.http.response_typed(200, text, "é\n/\"\\\u{001f}"),
+            b"bytes" => std.http.response_typed(200, payload, b"M"),
+            b"wide" => std.http.response_typed(200, wide, top),
+            b"real" => std.http.response_typed(200, real, -0.0),
+            _ => std.http.response_typed(200, interop, top),
+        },
+    )
+    Ok(Reply(take reply))
+}
+
+fn reply_field(wire: Bytes, head: std.http1.Head, name: Bytes) -> Bytes {
+    let mut found: Bytes = list.new()
+    for i in 0 .. head.count {
+        let f = head.fields[i]
+        if std.http1.equal_ascii(list.slice(wire, f.name.start, f.name.end), name) {
+            list.append(mut found, list.slice(wire, f.value.start, f.value.end))
+        }
+    }
+    take found
+}
+
+// Content-Length is measured before the body is written, so the two must agree.
+fn typed_replies(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(typed_reply)))
+    let (
+        _server,
+        addr,
+    ) = listen_requests(n, c, tasks, discard_diagnostics(), request_config(), take routes, ())
+    for (
+        query,
+        length,
+        body,
+    ) in [
+        ("text", "21", "\"é\\u000A/\\\"\\\\\\u001F\""),
+        ("bytes", "6", "\"TQ==\""),
+        ("wide", "22", "\"18446744073709551615\""),
+        ("real", "2", "-0"),
+        ("interop", "20", "18446744073709551615"),
+    ] {
+        let mut ask = string.from("GET /?")
+        string.push(mut ask, query)
+        string.push(mut ask, " HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        let reply = exchange(n, c, addr, string.as_bytes(ask), b"")
+        let mut head = std.http1.head()
+        assert(std.http1.response(reply, mut head) == Complete && head.status == 200)
+        assert(reply_field(reply, head, b"content-length") == string.as_bytes(length))
+        assert(reply_field(reply, head, b"content-type") == b"application/json")
+        assert(list.slice(reply, head.end, list.len(reply)) == string.as_bytes(body))
+    }
+    true
+}
+
+@test
+fn typed_response_length_matches_its_json(tasks: Tasks) waits {
+    assert(coalesced_wire(tasks, typed_replies))
+}

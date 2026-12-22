@@ -17,7 +17,7 @@ its core and standard library:
 
 `--filter map_laws/` selects the laws of one module, and `--exact` selects one law.
 `--grant Fs` covers the read-only directories the `core/std/tests` manifest declares. `Net` covers its
-loopback and test TLS rules. For example:
+loopback, Unix socket, refused-address and test TLS rules. For example:
 
     hirsel test core/std/tests --all --rerun --grant Net --grant Tasks --grant Clock --exact local/stdtests@1/uri_laws/rfc_normal
 

@@ -1569,3 +1569,262 @@ fn cumulative_chunk_work_bounds_both_directions_law(tasks: Tasks, seed_grant: En
         cumulative_chunk_work_bounds_both_directions,
     ))
 }
+
+// The server retires a closed connection after its client has seen the end, and
+// a connection made before that counts against its limits.
+fn settle(c: Clock) waits {
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 10))
+}
+
+// A route's body policy may tighten the route limit and never widen it, for
+// Content-Length and chunked bodies, under the plan current at each head.
+fn head_policy_refines_fixed_and_chunked_admission(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let root = latest.new(test_plan(201, true))
+    let (
+        take server,
+        addr,
+        take _observed,
+        take _joined,
+        take _connections,
+        take halt,
+    ) = launch_plans(n, c, tasks, latest.handle(root), false)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let (take from, take to) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take from
+    let mut output = take to
+    send_request(
+        mut output,
+        b"POST http://origin.test/p/met%61data.json?version=1 HTTP/1.1\r\nHost: ignored.test\r\nContent-Length: 2\r\n\r\nxy",
+        until,
+    )
+    assert(status(mut input, until) == 201)
+    latest.publish(root, test_plan(202, false))
+    send_request(
+        mut output,
+        b"POST /p/metadata.json?version=1 HTTP/1.1\r\nHost: origin.test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+        until,
+    )
+    assert(status(mut input, until) == 202)
+    send_request(
+        mut output,
+        b"POST /p/metadata.json?version=1 HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 2\r\nExpect: 100-continue\r\n\r\n",
+        until,
+    )
+    assert(status(mut input, until) == 413)
+    settle(c)
+    assert(
+        cap_status(
+            n,
+            addr,
+            b"POST /p/budget HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n",
+            until,
+        )
+            == 503,
+    )
+    settle(c)
+    assert(
+        cap_status(
+            n,
+            addr,
+            b"POST /p/deny HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 1\r\nExpect: 100-continue\r\n\r\n",
+            until,
+        )
+            == 413,
+    )
+    settle(c)
+    assert(
+        cap_status(
+            n,
+            addr,
+            b"POST /p/wide HTTP/1.1\r\nHost: origin.test\r\nContent-Length: 4097\r\nExpect: 100-continue\r\n\r\n",
+            until,
+        )
+            == 413,
+    )
+    settle(c)
+    assert(
+        cap_status(
+            n,
+            addr,
+            b"POST /p/metadata.json?version=1 HTTP/1.1\r\nHost: origin.test\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n1\r\ny\r\n0\r\n\r\n",
+            until,
+        )
+            == 413,
+    )
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    result.unwrap(task.join(take server))
+    true
+}
+
+@test
+fn head_policy_refines_fixed_and_chunked_admission_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        head_policy_refines_fixed_and_chunked_admission,
+    ))
+}
+
+fn request_progress_starts_with_pull_and_expires_at_total(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> bool waits {
+    let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
+    let server = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        PaceServer(listener: take listener, c, tasks),
+        run_pace,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 2000))
+    // The first pull starts 40 ms after the head, past a head-anchored 25 ms body deadline.
+    settle(c)
+    assert(
+        cap_status(
+            n,
+            addr,
+            b"POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nxyz",
+            until,
+        )
+            == 204,
+    )
+    // Three 15 ms gaps total 45 ms; each fits one 25 ms progress allowance.
+    settle(c)
+    let (take from, take to) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take from
+    let mut output = take to
+    send_request(
+        mut output,
+        b"POST /pull HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n",
+        until,
+    )
+    assert(status(mut input, until) == 100)
+    for part in [b"x", b"y", b"z"] {
+        host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 15))
+        send_request(mut output, part, until)
+    }
+    assert(status(mut input, until) == 204)
+    // A pull that sees no bytes expires its progress allowance before the handler deadline.
+    settle(c)
+    assert(
+        cap_status(n, addr, b"POST /pull HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\n", until)
+            == 408,
+    )
+    // Supplied bytes never extend the handler deadline: the third withheld pull starts at
+    // 120 ms, past the 100 ms total.
+    settle(c)
+    let (take delayed, take write) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut final_input = take delayed
+    let mut final_out = take write
+    send_request(
+        mut final_out,
+        b"POST /hold HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\nExpect: 100-continue\r\n\r\n",
+        until,
+    )
+    assert(status(mut final_input, until) == 100)
+    send_request(mut final_out, b"x", until)
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), 15))
+    send_request(mut final_out, b"y", until)
+    assert(status(mut final_input, until) == 503)
+    let _ = std.task.cancel_join(take server)
+    true
+}
+
+@test
+fn request_progress_starts_with_pull_and_expires_at_total_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        request_progress_starts_with_pull_and_expires_at_total,
+    ))
+}
+
+@test
+fn unix_http_admission_and_stop(n: Net, c: Clock, tasks: Tasks) waits {
+    let listener = result.unwrap(host.listen_unix(n, "origin", "origin.sock", 8))
+    let source = arc
+        .new(std.http.SourcePolicy(
+        prefixes: list.new(),
+        trusted_pre_head_max: Some(2),
+        resolve: unix_source,
+    ))
+    let mut builder: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut builder, "GET", "/origin", std.router.raw(unix_reply)))
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let cfg = admission_config()
+    let budget = admission_supervisor_bytes(cfg)
+    let server = task.spawn(
+        tasks,
+        bytes budget,
+        AdmissionServer(
+            ingress: UnixIngress(take listener, take source),
+            clock: c,
+            tasks,
+            config: take cfg,
+            routes: result.unwrap(std.router.build(take builder)),
+            stop: Some(take stop),
+        ),
+        start,
+    )
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 5000))
+    let (
+        take first_in,
+        take first_out,
+    ) = net.split(result.unwrap(host.connect_unix(n, "origin", "origin.sock", until)))
+    let (
+        take second_in,
+        take second_out,
+    ) = net.split(result.unwrap(host.connect_unix(n, "origin", "origin.sock", until)))
+    let (
+        take extra_in,
+        take _extra_out,
+    ) = net.split(result.unwrap(host.connect_unix(n, "origin", "origin.sock", until)))
+    let mut excess = take extra_in
+    assert(status(mut excess, until) == 503)
+    let mut left = take first_in
+    let mut to_left = take first_out
+    let mut right = take second_in
+    let mut to_right = take second_out
+    let a = b"GET /origin HTTP/1.1\r\nHost: a\r\nX-Test-Client: 192.0.2.1\r\n\r\n"
+    let b = b"GET /origin?second HTTP/1.1\r\nHost: a\r\nX-Test-Client: 192.0.2.2\r\n\r\n"
+    let moved = b"GET /origin?moved HTTP/1.1\r\nHost: a\r\nX-Test-Client: 192.0.2.3\r\n\r\n"
+    send_request(mut to_left, a, until)
+    assert(status(mut left, until) == 204)
+    send_request(
+        mut to_left,
+        b"GET /missing HTTP/1.1\r\nHost: a\r\nX-Test-Client: 192.0.2.1\r\n\r\n",
+        until,
+    )
+    assert(status(mut left, until) == 404)
+    // A successful re-attribution on this socket changes the handler's IP
+    // and charges the new source, not the source of the first request.
+    send_request(mut to_left, moved, until)
+    assert(status(mut left, until) == 204)
+    send_request(mut to_right, b, until)
+    assert(status(mut right, until) == 204)
+    send_request(mut to_right, moved, until)
+    assert(status(mut right, until) == 503)
+    let (
+        take fresh_in,
+        take fresh_out,
+    ) = net.split(result.unwrap(host.connect_unix(n, "origin", "origin.sock", until)))
+    let mut fresh = take fresh_in
+    let mut to_fresh = take fresh_out
+    send_request(mut to_fresh, b"GET /origin HTTP/1.1\r\nHost: a\r\n\r\n", until)
+    assert(status(mut fresh, until) == 400)
+    result.unwrap(channel.send(halt, host.mono_ns(c)))
+    result.unwrap(task.join(take server))
+    assert(
+        match host.connect_unix(n, "origin", "origin.sock", until) {
+            Error(Refused) => true,
+            _ => false,
+        },
+    )
+    assert(
+        match host.listen_unix(n, "origin", "origin.sock", 8) {
+            Error(InUse) => true,
+            _ => false,
+        },
+    )
+}
