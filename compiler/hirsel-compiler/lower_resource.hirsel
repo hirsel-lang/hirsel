@@ -277,8 +277,9 @@ fn resource_value(
         return Error("a finalizer grant requires the task runtime")
     }
     let storage = resource_storage(m, c, int.widen(record))
-    let overflow = storage > int.U64_MAX - 39
-    let charge = if overflow { int.U64_MAX } else { ((storage + 7) & ~7u64) + 32 }
+    let physical = 8 + 8 * list.len(values)
+    let overflow = storage > int.U64_MAX - 32 || physical > 0xf0000000
+    let charge = if overflow { int.U64_MAX } else { storage + 32 }
     let used = limit_word(mut l)
     let all_ones = constant(mut l, int.U64_MAX)
     let avail = binary_op(mut l, ir.BitXor, types.U64, used, all_ones)
@@ -298,17 +299,15 @@ fn resource_value(
     let err = variant_value(m, c, mut l, ty, 1, returned)
     jump(mut l, done, err)
     l.cur = Some(admitted)
-    let next_used = wrap(mut l, ir.Add, used, req)
-    set_limit(mut l, next_used)
-    let h = one(runtime0(mut l, "list_new", 1, true))
-    let n = list.len(values)
-    if n > 0 {
-        let count = constant(mut l, n)
-        let first = extend_list(mut l, h, ListLayout(stride: 8, logical: 0), count, 0)
-        for j in 0u64 .. n {
-            store_word(mut l, first, ir.narrow(j), values[j])
-        }
-    }
+    let size = constant(mut l, physical)
+    let outer = l.fail
+    l.fail = Some(ir.BlockId(id: denied))
+    let h = one(runtime2(mut l, "map_alloc", size, req, 1, true))
+    l.fail = outer
+    let offset = constant(mut l, 8)
+    let data = wrap(mut l, ir.Add, h, offset)
+    store_word(mut l, h, 0, data)
+    store_words(mut l, data, 0, values)
     let ok = variant_value(m, c, mut l, ty, 0, [h])
     jump(mut l, done, ok)
     l.cur = Some(done)
@@ -441,12 +440,29 @@ fn drop_resource(
     l.cur = Some(some)
     if m.records[r].finalizer != None {
         let granted = l.program.tasks
-        let saved_limit = if granted { zero } else { limit_word(mut l) }
-        if granted {
-            let _ = runtime1(mut l, "task_finalizer_begin", h, 0, false)
+        let fin_bound = if granted {
+            zero
         } else {
+            let saved = limit_word(mut l)
+            let clock = state_address(mut l, native.EPOCH)
+            let prior = read_word(mut l, clock, 0)
+            let stride = constant(mut l, 256)
+            let epoch = binary_op(mut l, ir.Add, types.U64, prior, stride)
+            store_word(mut l, clock, 0, epoch)
+            let top = state_address(mut l, native.BOUND)
+            let parent = read_word(mut l, top, 0)
+            let base = slots_for(mut l, 3)
+            store_slots(mut l, base, [saved, parent, epoch])
+            let record = value(mut l)
+            let a = slot_address(mut l, base)
+            emit(mut l, ir.Locate(result: record, address: a))
+            store_word(mut l, top, 0, record)
             let full = constant(mut l, int.U64_MAX)
             set_limit(mut l, full)
+            record
+        }
+        if granted {
+            let _ = runtime1(mut l, "task_finalizer_begin", h, 0, false)
         }
         let target = helper(mut l, FINALIZE, t)
         let cleanup = block(mut l, 0)
@@ -458,7 +474,7 @@ fn drop_resource(
         if granted {
             let _ = runtime1(mut l, "task_finalizer_end", h, 0, false)
         } else {
-            set_limit(mut l, saved_limit)
+            leave_bound(mut l, fin_bound)
         }
         mechanical_release(m, c, mut l, t, h)
         release_fields(m, c, mut l, t, h)
@@ -467,7 +483,7 @@ fn drop_resource(
         if granted {
             let _ = runtime1(mut l, "task_finalizer_end", h, 0, false)
         } else {
-            set_limit(mut l, saved_limit)
+            leave_bound(mut l, fin_bound)
         }
         mechanical_release(m, c, mut l, t, h)
     }
@@ -555,7 +571,7 @@ fn resource_backing(
         let r = option.unwrap(resource_of(m, c, t))
         ResourceBacking(ptr: h, storage: resource_storage(m, c, r))
     } else {
-        Backing(ptr: h, header: true)
+        Backing(ptr: h, header: false)
     }
 }
 
