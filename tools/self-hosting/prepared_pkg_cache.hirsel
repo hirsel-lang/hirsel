@@ -38,12 +38,27 @@ pub fn serve_cache(
             return collected
         }
     }
+    if out.status == render.exit_status(Class(Blocked())) {
+        let done = match cmd.name {
+            "cache clean" => cache_clean(),
+            "cache export" => cache_export(d, launcher, commands, request),
+            "cache verdict get" | "cache verdict put" => {
+                return option.unwrap_or(cache_verdict(d, launcher, commands, request), take out)
+            },
+            _ => Ok(None),
+        }
+        match done {
+            Ok(Some(take text)) => return render.Output(status: 0, out: take text, err: ""),
+            Ok(None) => {},
+            Error(take why) => return cache_failed(cmd.name, take why),
+        }
+    }
     out
 }
 
-fn gc_refused(message: String) -> render.Output {
+fn cache_failed(command: String, message: String) -> render.Output {
     cache_cli_core.cache_error_output(
-        "cache gc",
+        command,
         "execute",
         false,
         Class(Negative()),
@@ -75,7 +90,7 @@ fn cache_gc(commands: List[table.Command], request: parse.Request) -> Option[ren
     }
     match collect_cache(root, limit, resized) {
         Ok(take text) => Some(render.Output(status: 0, out: take text, err: "")),
-        Error(take why) => Some(gc_refused(why)),
+        Error(take why) => Some(cache_failed("cache gc", why)),
     }
 }
 
@@ -174,6 +189,498 @@ fn evict_oldest(
         ""
     }
     Ok("\(name): freed \(freed) bytes in \(removed) files, kept \(kept) bytes\(excess)\n")
+}
+
+// None when no user cache root is configured, leaving the standalone refusal.
+fn cache_clean() -> Result[Option[String], String] waits {
+    let Ok(Some(_)) = generation_platform.cache_root() else {
+        return Ok(None)
+    }
+    let Ok(root) = prepared_run.cache_root_dir() else {
+        return Ok(None)
+    }
+    let mut locks: List[HostFile] = list.new()
+    let cleaned = clean_classes(root, mut locks)
+    while let Some(take lock) = list.pop(mut locks) {
+        self_host.release_lock(take lock)
+    }
+    Ok(Some(cleaned?))
+}
+
+fn clean_classes(root: Dir, mut locks: List[HostFile]) -> Result[String, String] waits {
+    let mut found: List[(String, List[(String, u64)])] = list.new()
+    for (name, rel) in cache_classes() {
+        if !class_present(root, rel)? {
+            continue
+        }
+        if name == "store" || name == "test-passes" {
+            // A store's history is rewritten only under its lock.
+            list.push(mut locks, self_host.acquire_lock(root, "\(rel).lock", true)?)
+            let format = "\(rel)/FORMAT"
+            let held = self_host.read_regular_bounded(root, format, root_state.FORMAT_BOUND)?
+            let root_state.Current(_) = root_state.parse_format(held) else {
+                return Error("\(rel) is not a build cache of this format")
+            }
+        }
+        list.push(mut found, (clone(name), cleanable(root, rel)?))
+    }
+    let mut text = ""
+    for (name, files) in found {
+        let mut freed = 0u64
+        for (path, size) in files {
+            match std.file.remove(root, path) {
+                Ok(()) | Error(NotFound) => {},
+                Error(_) => return Error("cannot remove the cache entry \(path)"),
+            }
+            freed += size
+        }
+        string.push(mut text, "\(name): freed \(freed) bytes in \(list.len(files)) files\n")
+    }
+    Ok(take text)
+}
+
+// The files `cache clean` removes from one class directory.
+fn cleanable(root: Dir, rel: String) -> Result[List[(String, u64)], String] waits {
+    let mut files: List[(String, u64)] = list.new()
+    let mut w = std.dir.walk(root, Some(clone(rel)))
+    loop {
+        let e = match std.dir.next(mut w) {
+            Ok(Some(e)) => e,
+            Ok(None) => break,
+            Error(e) => return Error("cannot read the cache entry \(e.path)"),
+        }
+        let below = string.slice(e.name, string.byte_len(rel) + 1, string.byte_len(e.name))
+        let action = match e.kind {
+            Directory => cache_cli_core.cleaned(rel, below, true),
+            File => cache_cli_core.cleaned(rel, below, false),
+            _ => Foreign,
+        }
+        match action {
+            Keeps => {},
+            Foreign => return Error(
+                "\(e.name) is not a cache entry hirsel wrote, so nothing was removed",
+            ),
+            Removes => match host.stat(root, clone(e.name)) {
+                Ok(Stat(kind: File, size, ..)) => list.push(mut files, (clone(e.name), size)),
+                Error(NotFound) => {},
+                _ => return Error("cannot read the cache entry \(e.name)"),
+            },
+        }
+    }
+    Ok(take files)
+}
+
+type ExportedCatalog {
+    path: String,
+    data: Bytes,
+    listed: List[depot_pack.Listed],
+    own: bool,
+    chosen: List[depot_pack.Listed],
+}
+
+fn depot_file(from: Dir, source: String, path: String) -> Result[Option[(i64, u64)], String] waits {
+    match host.stat(from, path) {
+        Ok(Stat(kind: File, size, modified_ns, ..)) => Ok(Some((modified_ns, size))),
+        Error(NotFound) => Ok(None),
+        _ => Error("\(source)/\(path): cannot read it"),
+    }
+}
+
+// Writes one file beneath the export directory, wherever that is.
+fn put_exported(
+    launcher: prepared_run.Launcher,
+    place: Option[(Dir, String)],
+    into: String,
+    path: String,
+    data: Bytes,
+) -> Result[(), String] waits {
+    if let Some((dir, base)) = view place {
+        return self_host.atomic_write_rel(dir, "\(base)/\(path)", data)
+    }
+    prepared_run.private_file(launcher, "\(into)/\(path)", data, prepared_run.CreateFile)
+}
+
+// Where `cache export DIR` writes: beneath a directory this command may write, or None for an
+// absolute path elsewhere.
+fn export_place(d: Dir, into: String) -> Result[Option[(Dir, String)], String] waits {
+    let place = if string.starts_with(into, "/") {
+        prepared_run.writable_place(d, into)?
+    } else {
+        let Some(rel) = compiler_flags_core.normalize_rel(into) else {
+            return Error("\(into): use an absolute path or one beneath the working directory")
+        }
+        Some((d, rel))
+    }
+    let mut usable = false
+    let mut listed: Option[Dir] = None
+    match view place {
+        Some((dir, rel)) => match host.stat(dir, clone(rel)) {
+            Error(NotFound) => {
+                usable = true
+            },
+            _ => {
+                if let Ok(under) = host.open_dir(dir, clone(rel)) {
+                    listed = Some(under)
+                }
+            },
+        },
+        None => match prepared_run.readonly_dir(into) {
+            Ok((under, _, _)) => {
+                listed = Some(under)
+            },
+            Error(NotFound) => {
+                usable = true
+            },
+            Error(_) => {},
+        },
+    }
+    if let Some(under) = listed {
+        let mut entries: List[std.dir.Entry] = list.new()
+        usable = result.is_ok(std.dir.list(under, mut entries, None)) && list.is_empty(entries)
+    }
+    if usable {
+        return Ok(take place)
+    }
+    Error("\(into) is not an absent or empty directory")
+}
+
+// None when no user cache root is configured, leaving the standalone refusal.
+fn cache_export(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[Option[String], String] waits {
+    let mut remaining = 18446744073709551615u64
+    let mut age: Option[u64] = None
+    for opt in request.options {
+        let names = view commands[request.command].options[opt.option].names
+        let Some(raw) = clone(opt.value) else {
+            continue
+        }
+        if opt_has_name(names, "--max-bytes") {
+            remaining = option.unwrap_or(cache_cli_core.cache_u64_parse(raw, true), remaining)
+        } else if opt_has_name(names, "--older-than") {
+            age = Some(cache_cli_core.cache_parse_older_than(raw)?)
+        }
+    }
+    let Ok(Some(_)) = generation_platform.cache_root() else {
+        return Ok(None)
+    }
+    let missing = "cache export needs a remote cache with a file:// url in config.hdata"
+    let Some(settings) = self_host.depot_settings(launcher, commands, request)? else {
+        return Error(missing)
+    }
+    let Directory(source) = view settings.endpoint else {
+        return Error(missing)
+    }
+    let signer = self_host.depot_signer(settings)?
+    let mut keys = clone(settings.trusted)
+    let mut own: Option[Bytes] = None
+    if let Some(b) = view signer {
+        let key = depot_cache.builder_key(b)
+        if !std.list.contains(keys, key) {
+            list.push(mut keys, clone(key))
+        }
+        own = Some(take key)
+    }
+    if list.is_empty(keys) {
+        return Error("cache export needs a trusted builder or a signing_key in config.hdata")
+    }
+    let into = option.unwrap_or(clone(request.positional), "")
+    let place = export_place(d, into)?
+    let Ok((from, _, _)) = prepared_run.readonly_dir(source) else {
+        return Error("\(source): cannot open it")
+    }
+
+    let since = match age {
+        None => None,
+        Some(ms) => {
+            let Some(network) = prepared_run.network(launcher) else {
+                return Error("cache export --older-than cannot read the clock")
+            }
+            let now = host.wall_ms(network.clock)
+            Some(int.saturating_sub(now, ms))
+        },
+    }
+    let domain = self_host.depot_domain(launcher)
+    let mut catalogs: List[ExportedCatalog] = list.new()
+    let mut packs: List[(i64, u64, u64)] = list.new()
+    for key in keys {
+        let full = depot_cache.catalog_path(domain, settings.space, key)
+        let path = clone(string.slice(full, 1, string.byte_len(full)))
+        if option.is_none(depot_file(from, source, path)?) {
+            continue
+        }
+        let data = self_host.read_regular_bounded(from, path, settings.limits.work_bytes)
+            ?=> |why| "\(source)/\(why)"
+        let Some(take listed) = depot_pack.open_catalog(data, key) else {
+            return Error("\(source)/\(path) is not a catalog its builder signed")
+        }
+        for i in 0u64 .. list.len(listed) {
+            let pack = pack_file(settings.space, listed[i])
+            let Some((written, size)) = depot_file(from, source, pack)? else {
+                continue
+            }
+            if size != listed[i].size {
+                return Error("\(source)/\(pack) is not the pack its catalog lists")
+            }
+            let recent = match since {
+                Some(ms) => written >= 0 && (int.narrow(written / 1000000) : u64) >= ms,
+                None => true,
+            }
+            if recent {
+                list.push(mut packs, (written, list.len(catalogs), i))
+            }
+        }
+        let mine = own == Some(clone(key))
+        list.push(
+            mut catalogs,
+            ExportedCatalog(path, data: take data, listed: take listed, own: mine, chosen: []),
+        )
+    }
+    list.sort_ordered(mut packs)
+
+    let mut chosen: List[depot_pack.Listed] = list.new()
+    while let Some((_, at, i)) = list.pop(mut packs) {
+        let pack = clone(catalogs[at].listed[i])
+        let mut cost = if list.is_empty(catalogs[at].chosen) {
+            list.len(catalogs[at].data)
+        } else {
+            0u64
+        }
+        let copied = std.list.any(
+            chosen,
+            scoped fn(other: depot_pack.Listed) -> bool {
+                other.digest == pack.digest
+            },
+        )
+        if !copied {
+            cost = int.saturating_add(cost, pack.size)
+        }
+        if cost > remaining {
+            continue
+        }
+        remaining -= cost
+        if !copied {
+            list.push(mut chosen, clone(pack))
+        }
+        list.push(mut catalogs[at].chosen, take pack)
+    }
+
+    // The oldest goes first, so the copies keep their order. The catalogs go last: until then
+    // an interrupted export only misses.
+    let count = list.len(chosen)
+    let mut total = 0u64
+    while let Some(take pack) = list.pop(mut chosen) {
+        let path = pack_file(settings.space, pack)
+        let data = self_host.read_regular_bounded(from, path, pack.size)
+            ?=> |why| "\(source)/\(why)"
+        if depot_pack.digest(data) != pack.digest {
+            return Error("\(source)/\(path) is not the pack its catalog lists")
+        }
+        put_exported(launcher, place, into, path, data)?
+        total += pack.size
+    }
+    for catalog in catalogs {
+        if list.is_empty(catalog.chosen) {
+            continue
+        }
+        let data = match view signer {
+            Some(b) if catalog.own => depot_cache.signed_catalog(b, catalog.chosen),
+            _ => clone(catalog.data),
+        }
+        put_exported(launcher, place, into, catalog.path, data)?
+        total += list.len(data)
+    }
+    Ok(Some("exported \(count) packs, \(total) bytes with their catalogs, to \(into)\n"))
+}
+
+fn pack_file(space: String, pack: depot_pack.Listed) -> String {
+    let path = depot_cache.pack_path(space, pack.digest)
+    clone(string.slice(path, 1, string.byte_len(path)))
+}
+
+// The outcome's JSON, its wall time in milliseconds, and its standard output and error.
+type VerdictRecord = (String, Option[u64], Option[Bytes], Option[Bytes])
+
+// None when there is neither a --test-cache nor a user cache root.
+fn cache_verdict(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Option[render.Output] waits {
+    let command = view commands[request.command].name
+    let json = parse.has_option(commands, request, "--json")
+    let contract = if command == "cache verdict put" {
+        "execute"
+    } else {
+        "read"
+    }
+    let refusal = match take_verdict(d, launcher, commands, request) {
+        Ok(None) => return None,
+        Ok(Some((take result, take text))) => {
+            if !json {
+                return Some(render.Output(status: 0, out: take text, err: ""))
+            }
+            let (kind, effect) = if contract == "read" {
+                ("Observed", "none")
+            } else {
+                ("Applied", "committed")
+            }
+            return Some(render.finished(command, contract, kind, effect, take result, [], "[]"))
+        },
+        Error(take why) => take why,
+    }
+    if !json || !string.is_empty(refusal) {
+        let text = if string.is_empty(refusal) {
+            "no recorded verdict"
+        } else {
+            take refusal
+        }
+        return Some(cache_cli_core.cache_error_output(
+            command,
+            contract,
+            json,
+            Class(Negative()),
+            "filesystem",
+            text,
+        ))
+    }
+    let mut r = render.refusal_envelope(
+        command,
+        contract,
+        Class(Negative()),
+        "verdict_missing",
+        render.concern_for(Class(Negative()), "verdict_missing"),
+        "no recorded verdict",
+        None,
+    )
+    r.result = "{\"hit\":false}"
+    Some(render.refused(r))
+}
+
+const EVIDENCE_LIMIT: u64 = 67108864
+
+// Answers the rendered JSON result and the text. An empty error is a miss.
+fn take_verdict(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[Option[(String, String)], String] waits {
+    let cmd = view commands[request.command]
+    let mut domain = ""
+    let mut key = ""
+    let mut config = ""
+    let mut outcome = ""
+    let mut wall_ms: Option[u64] = None
+    let mut stdout: Option[String] = None
+    let mut stderr: Option[String] = None
+    let mut given: Option[String] = None
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        let Some(raw) = clone(opt.value) else {
+            continue
+        }
+        if opt_has_name(names, "--domain") {
+            domain = raw
+        } else if opt_has_name(names, "--key") {
+            key = raw
+        } else if opt_has_name(names, "--config") {
+            config = raw
+        } else if opt_has_name(names, "--outcome") {
+            outcome = raw
+        } else if opt_has_name(names, "--wall-ms") {
+            wall_ms = cache_cli_core.cache_u64_parse(raw, false)
+        } else if opt_has_name(names, "--stdout") {
+            stdout = Some(raw)
+        } else if opt_has_name(names, "--stderr") {
+            stderr = Some(raw)
+        } else if opt_has_name(names, "--test-cache") {
+            given = Some(raw)
+        }
+    }
+    let put = cmd.name == "cache verdict put"
+    let (base, rel) = match view given {
+        Some(path) => {
+            if let Some(take why) = prepared_run.unshared_test_cache(launcher, path)? {
+                return Error(take why)
+            }
+            prepared_run.test_cache_place(launcher, path)?
+        },
+        None => {
+            let Ok(Some(_)) = generation_platform.cache_root() else {
+                return Ok(None)
+            }
+            let Ok(root) = prepared_run.cache_root_dir() else {
+                return Error("cannot open the user cache root")
+            }
+            (root, clone(prepared_run.DEFAULT_TEST_STORE))
+        },
+    }
+    let settings = self_host.depot_settings(launcher, commands, request)?
+    let scope = depot_pack.framed([clone(b"hirsel.verdict.v1"), clone(string.as_bytes(domain))])
+    let address = cache_cli_core.verdict_address(
+        scope,
+        key,
+        config,
+        match view settings {
+            Some(chosen) => depot_cache.epoch_of(chosen, domain),
+            None => 0,
+        },
+    )
+    let codec: std.codec.Codec[VerdictRecord] = std.codec.of()
+    if put {
+        let mut read: List[Option[Bytes]] = list.new()
+        for path in [stdout, stderr] {
+            list.push(
+                mut read,
+                match path {
+                    Some(name) => Some(compiler_flags_cli.read_any_file(d, name, EVIDENCE_LIMIT)?),
+                    None => None,
+                },
+            )
+        }
+        let err = option.unwrap(list.pop(mut read))
+        let out = option.unwrap(list.pop(mut read))
+        // White space between JSON tokens may not end the one-line reply.
+        let record = (cache_cli_core.one_line(outcome), wall_ms, take out, take err)
+        let mut data: Bytes = []
+        std.codec.encode(codec, mut data, record) ?=> |_| "cannot encode the verdict"
+        let store = self_host.cache_open(base, launcher, rel, None, true)?
+        let _ = self_host.cache_store(store, scope, address, data)?
+        return Ok(Some(("{\"stored\":true}", "stored\n")))
+    }
+    if let Error(NotFound) = host.stat(base, clone(rel)) {
+        return Error("")
+    }
+    let store = self_host.cache_open(base, launcher, rel, None, false)?
+    let Some((data, _)) = self_host.cache_lookup_quiet(store, scope, address)? else {
+        return Error("")
+    }
+    let (
+        recorded,
+        wall_ms,
+        out,
+        err,
+    ) = std.codec.decode(codec, data) ?=> |_| "the recorded verdict is malformed"
+    for (path, held) in [(stdout, out), (stderr, err)] {
+        let Some(name) = path else {
+            continue
+        }
+        // A verdict without the evidence asked for does not answer this request.
+        let Some(evidence) = held else {
+            return Error("")
+        }
+        compiler_flags_cli.write_any_file(d, name, evidence)?
+    }
+    let wall = match wall_ms {
+        Some(ms) => "\(ms)",
+        None => "null",
+    }
+    Ok(Some(("{\"hit\":true,\"outcome\":\(recorded),\"wall_ms\":\(wall)}", "\(recorded)\n")))
 }
 
 // The archive this installation was unpacked from, by the receipt its installer left. None for a

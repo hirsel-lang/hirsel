@@ -1581,8 +1581,8 @@ toolchain also keeps sealed build packs in `native-build-cache`, with
 staging and the native `check`, `build` and `test` share it across every
 workspace when no explicit cache or `--store` is given. Only stores in the
 workspace or the user cache root are written: `check` and `build` refuse any
-other absolute `--store`, and `test` only reads one. Removing the three
-entries clears it. Nothing else under the cache is Hirsel's.
+other absolute `--store`, and `test` only reads one. `hirsel cache clean` empties
+them. Nothing else under the cache is Hirsel's.
 
 `hirsel cache stats [--json]` reports the files and their bytes in `native-build-cache`
 (under `store`), `packages`, `guest-archives` and the test pass cache (`test-passes`).
@@ -1604,46 +1604,39 @@ abandoned debug reports in the selected test cache (the default compiler
 store if no directory is given). It reports the count and bytes removed and
 the count and bytes skipped because their invocations are active. It does
 not run the ordinary sweep and cannot be combined with `--max-bytes`.
-`hirsel cache clean` checks every directory before it removes anything,
-and refuses, naming the first offending path and changing nothing, unless
-each is Hirsel's. It renames the compiler store aside and removes it unless
-it holds test reports, in which case it removes the other store entries in
-place so the report paths remain valid. It cleans only a directory that is
-a compiler store: the root is a directory,
-not a symlink, and either `FORMAT` in it is a regular file, not a symlink,
-holding exactly `hirsel store 1` and a newline, or `FORMAT` is absent or
-empty and every entry in the root is one the store writes (`bytes`,
-`packs`, `tmp`, `links`, `slab`,
-`support`, `code-store`, `products`, `images`, `locks`, `disputes`,
-`tapes`, `test-reports`). A directory that holds anything else without the current `FORMAT`,
-or any non-empty `FORMAT` other than `hirsel store 1` and a newline, is
-therefore never removed. It refuses while another Hirsel process has the store
-open.
-It removes every fetched package and guest archive, and keeps each
-registry's verified state: the checkpoints the package store trusts.
-`cache export DIR [--max-bytes N] [--older-than D]` selects signed packs in
-most-recently-used order from the configured file depot. The byte limit
-includes catalogs. D takes a duration in seconds, minutes, hours or days
-(`s`, `m`, `h`, `d`). The destination must be absent or empty. The exporter
-can merge and re-sign small packs belonging to its signing key. It preserves
-other builders' signed catalogs and immutable pack bytes.
+`hirsel cache clean` removes the sealed build packs, the test pass cache's records, every
+fetched package and every guest archive, and prints the bytes and files freed from each
+directory. It keeps each registry's verified state, the checkpoints the package store
+trusts, and each store's `FORMAT`, lookup counts and locks. It checks all four directories
+before it removes anything: when one holds an entry Hirsel does not write, or a store's
+`FORMAT` is missing or not current, it exits 1, names that path and removes nothing.
+Builds may run meanwhile, and a removed pack is a miss.
+
+`cache export DIR [--max-bytes N] [--older-than D]` copies signed packs from the
+configured `file://` depot into a depot at `DIR`, which must be absent or an empty
+directory. It takes the packs of the current compiler and namespace that a trusted builder
+or the configured signer listed, newest written first, while they and their catalogs fit
+`N` bytes. A pack that does not fit is skipped. `--older-than D` leaves out packs written
+more than `D` ago, a duration in seconds, minutes, hours or days (`s`, `m`, `h`, `d`).
+Every catalog must verify and every copied pack must match its catalog's digest, or the
+command exits 1 naming the file. The signer's own catalog is signed again for the packs
+that were copied, and another builder's is copied unchanged.
 
 `cache verdict get --domain DOMAIN --key HEX [--config HEX] [--tier TIER] [--signed-only] [--stdout FILE] [--stderr FILE] [--test-cache DIR] [--offline] [--no-cache-write] [--json]`
 looks up a verified positive `VerdictRecord` for `DOMAIN` (`host:<triple>:<compiler>`
 or `tool:<name>-v<N>`), 64-hex-digit `KEY`, and the current configured
-`verdict_epochs` value for `DOMAIN`. It exits 0 on a verified hit (writing
-standard output/error evidence to `--stdout`/`--stderr` when given) and 1 on a
-miss (`error.code: verdict_missing` and `result.hit: false` in JSON). On a JSON hit,
-`result.hit` is true and `result.outcome` contains the verdict. When `--tier` is above `local`, only signed remote verdicts from testers
-still listed at that tier or above are eligible; `--no-cache-write` verifies
-remote verdicts in memory without writing to disk. `--signed-only` skips local pass-store hits, requires a signed remote verdict, implies `--no-cache-write`, and reads `HIRSEL_VERDICT_MIRROR` (when set to an absolute directory path) as a local `file://` mirror of signed packs while keeping operator trust policy from user config.
+`verdict_epochs` value for `DOMAIN`. It reads `--test-cache`, else the user's test pass cache. It exits 0 on a verified
+hit, writing standard output and error evidence to `--stdout` and `--stderr` when given, and 1 on a
+miss (`error.code: verdict_missing` and `result.hit: false` in JSON). A verdict recorded
+without evidence that was asked for is a miss. On a JSON hit, `result.hit` is true,
+`result.outcome` contains the verdict and `result.wall_ms` the recorded time or null.
 `cache verdict put --domain DOMAIN --key HEX --outcome JSON [--config HEX] [--wall-ms MS] [--stdout FILE] [--stderr FILE] [--tier TIER] [--test-cache DIR] [--offline] [--json]`
 records a strictly positive verdict (`Passed`, `Exhaustive`, `Proved`,
 `RefutedExpected` with non-empty label, or `Sampled` with `seeds_lo <= seeds_hi`)
-in `--test-cache` (or the user store) and publishes a signed `.hpack` verdict to
-the configured tester depot when `--tier` is not `local`. Negative or unclosed
-outcomes and tier claims unsupported by the active tester signing session are
-refused. Its JSON reply reports `result.stored` on success.
+in the same store. Negative or unclosed outcomes are refused. Each evidence file holds at
+most 64 MiB. Its JSON reply reports `result.stored` on success.
+Both commands use only local records. A `--tier` above `local`, and `--signed-only`, need
+verdicts signed by a tester's remote, which they do not read or write, and exit 1.
 
 Use the `result.cache_key` returned by `hirsel -C DIR cache info --json` verbatim
 as the Actions cache key. The command discovers the workspace containing DIR.

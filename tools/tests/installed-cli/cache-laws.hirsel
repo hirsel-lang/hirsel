@@ -69,9 +69,20 @@ const OTHER: String = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0
 
 // Configures `user`, who has their own cache and trusts `trusted`.
 fn configure(s: cli.Site, root: Dir, user: String, trusted: String, extra: String) waits {
+    configure_depot(s, root, user, "depot", trusted, extra)
+}
+
+fn configure_depot(
+    s: cli.Site,
+    root: Dir,
+    user: String,
+    depot: String,
+    trusted: String,
+    extra: String,
+) waits {
     let home = "\(cli.root_path(root))/\(s.name)"
     cli.put(
-        s, "\(user)/config/hirsel/config.hdata", "user_v1.Config(routes: [], cache: Some(Remote(url: \"file://\(home)/depot\", trusted: [\"\(trusted)\"],\(extra) settings: Some(RemoteSettings(record_bytes: Some(268435456), blob_bytes: Some(1073741824), work_bytes: Some(2147483648))))))\n",
+        s, "\(user)/config/hirsel/config.hdata", "user_v1.Config(routes: [], cache: Some(Remote(url: \"file://\(home)/\(depot)\", trusted: [\"\(trusted)\"],\(extra) settings: Some(RemoteSettings(record_bytes: Some(268435456), blob_bytes: Some(1073741824), work_bytes: Some(2147483648))))))\n",
     )
 }
 
@@ -84,6 +95,10 @@ fn as_user(s: cli.Site, root: Dir, user: String, line: String) -> cli.Ran waits 
 // Builds `app` as `user` and answers how many members the build compiled.
 fn built_by(s: cli.Site, root: Dir, user: String, trusted: String, extra: String) -> u64 waits {
     configure(s, root, user, trusted, extra)
+    compiled(s, root, user)
+}
+
+fn compiled(s: cli.Site, root: Dir, user: String) -> u64 waits {
     let line = "build app -o \(user)-app --json"
     let ran = as_user(s, root, user, line)
     if ran.status != 0 {
@@ -114,6 +129,123 @@ fn a_build_reuses_the_configured_remote_cache_of_a_trusted_builder_only(root: Di
     assert(built_by(s, root, "stranger", OTHER, "") > 0)
     assert(cli.get_bytes(s, "writer-app") == cli.get_bytes(s, "reader-app"))
     assert(cli.get_bytes(s, "writer-app") == cli.get_bytes(s, "stranger-app"))
+}
+
+@test
+fn an_exported_cache_serves_a_trusting_reader_and_never_carries_a_changed_pack(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "cache-export")
+    cli.put(s, "app/main.hirsel", package_files.MAIN)
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
+    let _ = cli.pass(s, "lock app")
+    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    list.append(mut der, std.list.filled(32, 0u8))
+    cli.put_bytes(s, "builder.pk8", der)
+    let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
+    assert(built_by(s, root, "writer", BUILDER, signing) > 0)
+
+    let ran = as_user(s, root, "writer", "cache export carried")
+    if ran.status != 0 {
+        fail("cache export exited \(ran.status)\n\(ran.err)")
+    }
+    configure_depot(s, root, "reader", "carried", BUILDER, "")
+    assert(compiled(s, root, "reader") == 0)
+    // A limit below one pack carries none, so its reader compiles.
+    assert(as_user(s, root, "writer", "cache export none --max-bytes 1").status == 0)
+    configure_depot(s, root, "bare", "none", BUILDER, "")
+    assert(compiled(s, root, "bare") > 0)
+    assert(as_user(s, root, "writer", "cache export carried").status == 1)
+
+    let pack = first_pack(s)
+    let mut data = cli.get_bytes(s, pack)
+    data[30] = data[30] ^ 1
+    cli.remove(s, pack)
+    cli.put_bytes(s, pack, data)
+    let refused = as_user(s, root, "writer", "cache export changed")
+    assert(refused.status == 1)
+    cli.contains("changed pack", refused.err, pack)
+}
+
+@test
+fn cache_clean_empties_only_what_hirsel_wrote_and_keeps_registry_state(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "cache-clean")
+    cli.put(s, "app/main.hirsel", package_files.MAIN)
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
+    let _ = cli.pass(s, "lock app")
+    let _ = accepted(s, root, "build app -o one")
+    let package = "user-cache/packages/0b/\(string.slice(OTHER, 2, 64))"
+    let commit = "user-cache/packages/git/\(OTHER)"
+    let checkpoint = "user-cache/packages/registry-\(OTHER)-\(BUILDER).history"
+    for path in [clone(package), clone(commit), clone(checkpoint)] {
+        cli.put(s, path, "held")
+    }
+    let foreign = "user-cache/packages/registry.saved"
+    cli.put(s, foreign, "not written by hirsel")
+
+    let before = stored_bytes(s, root)
+    let refused = cached(s, root, "cache clean")
+    assert(refused.status == 1)
+    cli.contains("foreign entry", refused.err, "packages/registry.saved")
+    assert(stored_bytes(s, root) == before && cli.exists(s, package))
+
+    cli.remove(s, foreign)
+    let _ = accepted(s, root, "cache clean")
+    assert(!cli.exists(s, package) && !cli.exists(s, commit) && cli.exists(s, checkpoint))
+    assert(stored_bytes(s, root) < before)
+    let _ = accepted(s, root, "build app -o two")
+    assert(cli.get_bytes(s, "one") == cli.get_bytes(s, "two"))
+}
+
+@test
+fn a_recorded_verdict_answers_only_its_own_key_and_epoch(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "cache-verdict")
+    cli.put(s, "proof.txt", "the evidence")
+    configure(s, root, "ci", BUILDER, "")
+    let at = "--domain tool:lean-v1 --config \(BUILDER)"
+    let put = as_user(
+        s,
+        root,
+        "ci", "cache verdict put \(at) --key \(OTHER) --outcome '{\"Proved\":{\"axioms\":[\"a\"]}}' --stdout proof.txt",
+    )
+    if put.status != 0 {
+        fail("cache verdict put exited \(put.status)\n\(put.err)")
+    }
+    let get = "cache verdict get \(at) --key \(OTHER) --json"
+    let hit = as_user(s, root, "ci", "\(get) --stdout held.txt")
+    assert(hit.status == 0)
+    cli.contains("verdict", hit.out, "\"outcome\":{\"Proved\":{\"axioms\":[\"a\"]}}")
+    cli.same("evidence", cli.get(s, "held.txt"), "the evidence")
+
+    // Nothing recorded the standard error this asks for, this key or this domain.
+    for line in [
+        "\(get) --stderr other.txt", "cache verdict get \(at) --key \(BUILDER) --json", "cache verdict get --domain tool:lean-v2 --config \(BUILDER) --key \(OTHER) --json",
+    ] {
+        let miss = as_user(s, root, "ci", line)
+        assert(miss.status == 1)
+        cli.contains(line, miss.out, "\"hit\":false")
+    }
+    cli.absent(s, "other.txt")
+    configure(
+        s,
+        root,
+        "ci",
+        BUILDER,
+        " verdict_epochs: [VerdictEpoch(domain: \"tool:lean-v1\", epoch: 1)],",
+    )
+    assert(as_user(s, root, "ci", get).status == 1)
+}
+
+fn first_pack(s: cli.Site) -> String waits {
+    let mut names: List[std.dir.Entry] = list.new()
+    let Ok(packs) = host.open_dir(s.home, "depot/m/p") else {
+        fail("the depot holds no pack")
+    }
+    let Ok(_) = std.dir.list(packs, mut names, None) else {
+        fail("cannot list the depot's packs")
+    }
+    "depot/m/p/\(names[0].name)"
 }
 
 fn key_of(s: cli.Site, root: Dir, user: String, line: String) -> Option[String] waits {

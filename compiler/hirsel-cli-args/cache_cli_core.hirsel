@@ -43,6 +43,7 @@ pub fn cache_u64_parse(s: String, allow_plus: bool) -> Option[u64] {
     Some(acc)
 }
 
+/// The milliseconds of an `--older-than` duration.
 pub fn cache_parse_older_than(age: String) -> Result[u64, String] {
     let b = string.as_bytes(age)
     let n = list.len(b)
@@ -53,10 +54,10 @@ pub fn cache_parse_older_than(age: String) -> Result[u64, String] {
         let Some(days) = cache_u64_parse(clone(string.slice(age, 0, n - 1)), true) else {
             return Error("invalid --older-than duration")
         }
-        if days > 18446744073709551615u64 / 86400u64 {
+        if days > 18446744073709551615u64 / 86400000u64 {
             return Error("age too large")
         }
-        return Ok(days * 86400u64)
+        return Ok(days * 86400000u64)
     }
     let Some(ms) = duration_ms(age) else {
         return Error("invalid --older-than duration")
@@ -129,6 +130,73 @@ pub fn cache_error_output(
     render.refused(render.refusal_envelope(command, contract, exit, code, concern, message, None))
 }
 
+/// What `cache clean` does with an entry of a class directory.
+pub type Cleaned: key = Removes | Keeps | Foreign
+
+fn lower_hex(text: String, size: u64) -> bool {
+    let b = string.as_bytes(text)
+    for c in b {
+        if (c < b'0' || c > b'9') && (c < b'a' || c > b'f') {
+            return false
+        }
+    }
+    list.len(b) == size
+}
+
+/// Whether `cache clean` removes the entry at `path` in the class directory `class`.
+pub fn cleaned(class: String, path: String, directory: bool) -> Cleaned {
+    let (first, rest) = match string.split_once(path, "/") {
+        Some((above, below)) => (above, below),
+        None => (path, ""),
+    }
+    if class != "packages" && class != "guest-archives" {
+        return if first == "packs" && !directory {
+            Removes
+        } else {
+            Keeps
+        }
+    }
+    let nested = class == "packages" && (first == "git" || lower_hex(first, 2))
+    if class == "packages"
+        && (
+            first == "registry"
+                || (
+                    string.starts_with(first, "registry-")
+                        && string.ends_with(first, ".history")
+                        && string.is_empty(rest)
+                        && !directory
+                )
+        ) {
+        return Keeps
+    }
+    if directory {
+        return if nested && string.is_empty(rest) {
+            Keeps
+        } else {
+            Foreign
+        }
+    }
+    let name = if nested {
+        rest
+    } else {
+        path
+    }
+    // Another command may still be writing it.
+    if string.starts_with(name, ".hirsel-tmp-") && !string.contains(name, "/") {
+        return Keeps
+    }
+    let digits = if nested && first != "git" {
+        62u64
+    } else {
+        64u64
+    }
+    if lower_hex(name, digits) {
+        Removes
+    } else {
+        Foreign
+    }
+}
+
 pub fn verdict_word_ok(text: String) -> bool {
     let b = string.as_bytes(text)
     if list.is_empty(b) {
@@ -159,6 +227,27 @@ pub fn verdict_is_hex64(text: String) -> bool {
         }
     }
     true
+}
+
+/// The store address of the verdict for one key, configuration digest and epoch in a domain.
+pub fn verdict_address(scope: Bytes, key: String, config: String, epoch: u64) -> Bytes {
+    let mut parts: List[Bytes] = [clone(scope)]
+    for text in [clone(key), clone(config)] {
+        list.push(mut parts, std.result.unwrap_or(std.hex.decode_string(text), []))
+    }
+    let mut version: Bytes = []
+    list.put_word_le(mut version, epoch)
+    list.push(mut parts, take version)
+    depot_pack.framed(parts)
+}
+
+/// Valid JSON on one line: its line breaks can only stand between tokens.
+pub fn one_line(json: String) -> String {
+    let mut out = ""
+    string.push_replaced(mut out, json, "\n", " ")
+    let mut line = ""
+    string.push_replaced(mut line, out, "\r", " ")
+    take line
 }
 
 pub fn verdict_validate_domain(text: String) -> Result[(), String] {
@@ -443,8 +532,7 @@ pub fn serve_cache_verdict(cmd: table.Command, request: parse.Request) -> render
     let mut outcome_arg: Option[String] = None
     let mut wall_ms_arg: Option[String] = None
     let mut tier_arg: Option[String] = None
-    let mut test_cache: Option[String] = None
-    let mut offline = false
+    let mut signed_only = false
     let mut json = false
 
     for opt in request.options {
@@ -461,10 +549,8 @@ pub fn serve_cache_verdict(cmd: table.Command, request: parse.Request) -> render
             wall_ms_arg = clone(opt.value)
         } else if opt_has_name(names, "--tier") {
             tier_arg = clone(opt.value)
-        } else if opt_has_name(names, "--test-cache") {
-            test_cache = clone(opt.value)
-        } else if opt_has_name(names, "--offline") {
-            offline = true
+        } else if opt_has_name(names, "--signed-only") {
+            signed_only = true
         } else if opt_has_name(names, "--json") {
             json = true
         }
@@ -524,7 +610,8 @@ pub fn serve_cache_verdict(cmd: table.Command, request: parse.Request) -> render
             )
         }
     }
-    if let Some(tier_raw) = clone(tier_arg) {
+    let mut tier = "local"
+    if let Some(take tier_raw) = tier_arg {
         if let Error(msg) = verdict_validate_tier(clone(tier_raw)) {
             return cache_error_output(
                 cmd_name,
@@ -535,6 +622,7 @@ pub fn serve_cache_verdict(cmd: table.Command, request: parse.Request) -> render
                 msg,
             )
         }
+        tier = take tier_raw
     }
     if cmd_name == "cache verdict put" {
         let Some(outcome_raw) = outcome_arg else {
@@ -557,35 +645,24 @@ pub fn serve_cache_verdict(cmd: table.Command, request: parse.Request) -> render
                 msg,
             )
         }
-        if let Some(tier_raw) = clone(tier_arg) {
-            if tier_raw != "local" {
-                return cache_error_output(
-                    cmd_name,
-                    contract,
-                    json,
-                    Class(Negative()),
-                    "unavailable", "tier \(tier_raw) requires a configured signing tester remote (standalone hirsel is not granted $XDG_CONFIG_HOME or Net access)",
-                )
-            }
-        }
     }
 
-    let extra = if option.is_some(test_cache) {
-        " and private owner-verified test-cache store access"
-    } else {
-        ""
-    }
-    let net_note = if offline {
-        ""
-    } else {
-        " and remote verdict Net transport"
+    if signed_only || tier != "local" {
+        return cache_error_output(
+            cmd_name,
+            contract,
+            json,
+            Class(Negative()),
+            "unavailable",
+            "signed verdicts need a signing tester remote, which this hirsel cannot read or write; use --tier local without --signed-only",
+        )
     }
     cache_error_output(
         cmd_name,
         contract,
         json,
         Class(Blocked()),
-        "unavailable", "\(cmd_name) requires $XDG_CACHE_HOME compiler/verdict store, $XDG_CONFIG_HOME cache config\(net_note)\(extra), which are not granted to standalone hirsel",
+        "unavailable", "\(cmd_name) needs --test-cache, or an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME",
     )
 }
 
@@ -737,7 +814,7 @@ pub fn serve_cache_pure(
             false,
             Class(Blocked()),
             "unavailable",
-            "cache clean requires $XDG_CACHE_HOME compiler store access, which are not granted to standalone hirsel",
+            "cache clean needs an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME",
         )
     }
 
@@ -792,7 +869,7 @@ pub fn serve_cache_pure(
             false,
             Class(Blocked()),
             "unavailable",
-            "cache export requires $XDG_CONFIG_HOME cache depot config and $XDG_CACHE_HOME compiler store access, which are not granted to standalone hirsel",
+            "cache export needs an absolute HIRSEL_CACHE_DIR, XDG_CACHE_HOME or HOME",
         )
     }
 
