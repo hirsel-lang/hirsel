@@ -79,7 +79,7 @@ for target in "${targets[@]}"; do
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
     if [[ $target == linux-x86_64 ]]; then
-        chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"*
+        chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"* "$t"/runtime/*/*/hirsel-exec-helper
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == darwin-arm64 ]]; then
@@ -116,7 +116,7 @@ for target in "${targets[@]}"; do
     # The inspector reads the kit without a mode right; the modes are this script's.
     for x in "$dest"/runtime/*/*/hirsel-exec-helper "$dest"/libexec/hirsel/*; do test -x "$x"; done
     if [[ $target == linux-x86_64 ]]; then
-        for x in "$t"/lsp/hirsel-lsp "$t"/libexec/hirsel/*; do test -x "$x"; done
+        for x in "$t"/lsp/hirsel-lsp "$t"/libexec/hirsel/* "$t"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     fi
     tar -C "$dest" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . |
         gzip -n >"$out/hirsel-$target.tar.gz"
