@@ -23,6 +23,8 @@ pub type Program {
     known: List[List[(u32, u64)]],
     read: List[u64],
     header_counts: List[u64],
+    // Functions whose direct `View[T]` return (>2 words) is lowered as an 8-byte pointer.
+    view_ptrs: List[bool],
     // For each function, the widest inline array a view leaving it can lend, as an
     // element stride and a size in bytes.
     inline_loans: List[List[(u64, u64)]],
@@ -73,6 +75,7 @@ fn blank() -> Program {
         known: ir.empty_list(),
         read: ir.empty_list(),
         header_counts: ir.empty_list(),
+        view_ptrs: ir.empty_list(),
         inline_loans: ir.empty_list(),
         recursive: ir.empty_list(),
         positions: ir.empty_list(),
@@ -171,6 +174,7 @@ fn fresh(c: check.Checked, result: u32, take p: Program) -> Lower {
         own: ir.empty_list(),
         first_helper: list.len(c.signatures),
         view_ok: false,
+        view_ptr: false,
         result_slots: source.syntax.Range(start: 0, len: 0),
         returns: OWN,
     )
@@ -399,7 +403,8 @@ fn build(
     if index < list.len(l.program.known) {
         l.own = ir.dup(l.program.known[index])
     }
-    let hidden = !whole && list.len(l.own) == 0 && words(m, c, sig.result) > 2
+    l.view_ptr = !whole && is_view_ptr(l.program, index)
+    let hidden = !whole && !l.view_ptr && list.len(l.own) == 0 && words(m, c, sig.result) > 2
     let mut fixed: u64 = if hidden {
         1
     } else {
@@ -449,7 +454,10 @@ fn build(
         let w = words(m, c, sig.params[k])
         if sig.modes[k] == source.syntax.MUT
             || (
-                shared_width(l, w) && !native_op && sig.modes[k] != source.syntax.TAKE && k >= skip
+                (shared_width(l, w) || l.view_ptr && w > 1)
+                    && !native_op
+                    && sig.modes[k] != source.syntax.TAKE
+                    && k >= skip
             ) {
             let at = unit(mut l, all, regs, next)
             if kernels && declaration {
@@ -460,6 +468,7 @@ fn build(
             let row = bind_local(mut l, base + k - skip)
             l.locals[row].ptr = at.id
             l.locals[row].shared = sig.modes[k] != source.syntax.MUT
+            l.locals[row].outliving = l.view_ptr && sig.modes[k] == source.syntax.PLAIN
             next += 1
             continue
         }
@@ -516,6 +525,7 @@ fn build(
             let row = bind_local(mut l, local)
             l.locals[row].words = x
             l.locals[row].origin = origin
+            l.locals[row].outliving = l.view_ptr && sig.modes[k] == source.syntax.PLAIN
         }
     }
     if (c.seeded_test || c.observe_laws) && index < nf {
@@ -612,13 +622,19 @@ fn build(
         }
         l.verifier_work = covered
     }
-    let returned = result_name(m, c, mut l, body)
-    l.returned = returned
-    let r = match tail_value(m, c, mut l, body, l.returns, 0)? {
-        Some(r) => r,
-        None => ir.empty_list(),
+    if l.view_ptr {
+        if let Some(ptr) = view_ptr_value(m, c, mut l, body)? {
+            ret(m, c, mut l, [ptr])
+        }
+    } else {
+        let returned = result_name(m, c, mut l, body)
+        l.returned = returned
+        let r = match tail_value(m, c, mut l, body, l.returns, 0)? {
+            Some(r) => r,
+            None => ir.empty_list(),
+        }
+        ret(m, c, mut l, r)
     }
-    ret(m, c, mut l, r)
     let cleanup = refusal_cleanup(c, mut l, mark, !whole && function_recurs(l, index))
     close_to(m, c, mut l, 0)
     if let Some(take exit) = ir.pop(mut l.propagations) {
@@ -626,7 +642,7 @@ fn build(
         let out = variant_value(m, c, mut l, l.result, exit.tag, exit.payload)
         ret(m, c, mut l, out)
     }
-    if !whole && !l.program.tasks && list.len(l.calls) == 2 {
+    if !whole && !l.view_ptr && !l.program.tasks && list.len(l.calls) == 2 {
         if let Some(reduction) = recursive_reduction(l, ir.narrow(index)) {
             share_recursive_calls(mut l, ir.narrow(index), reduction)
         }
@@ -1132,6 +1148,7 @@ fn initial_probes(
                     mut wlidx,
                     i,
                     wp.header_counts,
+                    wp.view_ptrs,
                     wp.inline_loans,
                     wp.recursive,
                     wp.verifier_units,
@@ -1395,14 +1412,7 @@ pub fn plan_bodies(
     let mut users: List[List[u64]] = ir.empty_list()
     let mut unread: List[List[(u32, u64)]] = ir.empty_list()
     let mut queue: List[u64] = ir.empty_list()
-    let mut width: List[u64] = ir.empty_list()
     for i in 0u64 .. n {
-        ir.push(mut width, result_width(m, c, i))
-    }
-    p.read = demanded(m, c, p, width)
-    for i in 0u64 .. n {
-        let e = width[i] > 2 && (width[i] < LARGE_ARGUMENT || few_read(p.read[i], width[i]))
-        ir.push(mut p.known, ir.empty_list())
         let mut count = 0u64
         if i >= list.len(m.functions) || m.functions[i].generics.len == 0 {
             let t = c.signatures[i].result
@@ -1412,6 +1422,23 @@ pub fn plan_bodies(
             }
         }
         ir.push(mut p.header_counts, count)
+    }
+    plan_view_ptrs(m, c, mut p)
+    let mut width: List[u64] = ir.empty_list()
+    for i in 0u64 .. n {
+        ir.push(
+            mut width,
+            if is_view_ptr(p, i) {
+                0u64
+            } else {
+                result_width(m, c, i)
+            },
+        )
+    }
+    p.read = demanded(m, c, p, width)
+    for i in 0u64 .. n {
+        let e = width[i] > 2 && (width[i] < LARGE_ARGUMENT || few_read(p.read[i], width[i]))
+        ir.push(mut p.known, ir.empty_list())
         ir.push(mut open, e)
         ir.push(mut queued, e)
         ir.push(mut users, ir.empty_list())
@@ -1484,6 +1511,7 @@ pub fn plan_bodies(
                 mut lidx,
                 i,
                 p.header_counts,
+                p.view_ptrs,
                 p.inline_loans,
                 p.recursive,
                 p.verifier_units,

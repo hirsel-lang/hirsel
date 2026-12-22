@@ -50,7 +50,10 @@ fn pattern_lends_wide_imm(
         source.syntax.Bind(name: name, mutable: false) => {
             c.pat_kind[at] == patterns.P_BIND
                 && !explicit_take_bind(m, name, false)
-                && words(m, c, c.pat_ty[at]) >= SHARED_ARGUMENT
+                && (
+                    words(m, c, c.pat_ty[at]) >= SHARED_ARGUMENT
+                        || l.view_ptr && view_ptr_local_bindable(m, c, c.pat_ty[at])
+                )
                 && !l.program.captured[int.widen(c.pat_target[at])]
         }
         source.syntax.Ctor(fields: fs, ..)
@@ -94,7 +97,10 @@ fn pattern_lends_wide_imm_local(
             c.pat_kind[at] == patterns.P_BIND
                 && int.widen(c.pat_target[at]) == local
                 && !explicit_take_bind(m, name, false)
-                && words(m, c, c.pat_ty[at]) >= SHARED_ARGUMENT
+                && (
+                    words(m, c, c.pat_ty[at]) >= SHARED_ARGUMENT
+                        || l.view_ptr && view_ptr_local_bindable(m, c, c.pat_ty[at])
+                )
                 && !l.program.captured[local]
         }
         source.syntax.Ctor(fields: fs, ..)
@@ -242,8 +248,15 @@ fn match_expr(
     ty: u32,
     level: u8,
     tail: u64,
+    want_ptr: bool,
 ) -> Result[Values, String] {
     if let Some(kept) = compute_scalar.kept_arm(m, c, x, arms) {
+        if want_ptr {
+            let Some(ptr) = view_ptr_value(m, c, mut l, kept)? else {
+                return Ok(None)
+            }
+            return Ok(Some([ptr]))
+        }
         return tail_value(m, c, mut l, kept, level, tail)
     }
     let kind = c.kind[int.widen(x.index)]
@@ -279,6 +292,7 @@ fn match_expr(
     // A subject this wide is read where it lies, since most arms want its tag or a few words.
     let wide = words(m, c, st) >= WIDE && !arms_lend_mut(m, c, arms)
     let mut imm_root = 0u64
+    let mut lend_view_ptr = false
     let lend_imm = if !lend_root
         && !check.spelled(m, tok, "|")
         && kind != check.VIEW_BINDING
@@ -290,8 +304,39 @@ fn match_expr(
         && types.held(c.tys, st) == types.NO_TYPE
         && !borrows_temp(m, c.tys, st)
         && !arms_take_bind(m, c, arms)
-        && (wide || arms_lend_wide_imm(m, c, l, arms)) {
-        if let Some(
+        && (wide || arms_lend_wide_imm(m, c, l, arms) || l.view_ptr || has_view_ptr_root(m, c, l.program, x)) {
+        if has_view_ptr_root(m, c, l.program, x) && can_view_ptr_place(m, c, l, x) {
+            let ok = match view_ptr_anchor_info(m, c, l.program, x) {
+                AnchorStatic => true,
+                AnchorLocal(root) => {
+                    if l.program.captured[root]
+                        && c.local_mut[root]
+                        && (arms_lend_wide_imm(m, c, l, arms) || arms_have_guard(m, arms)) {
+                        false
+                    } else {
+                        let mut safe = true
+                        for i in 0u64 .. int.widen(arms.len) {
+                            let a = m.arms[int.widen(arms.start) + i]
+                            if let Some(g) = a.guard && expr_may_modify_local(m, c, g, root) {
+                                safe = false
+                                break
+                            }
+                            if pattern_lends_wide_imm(m, c, l, a.pattern)
+                                && expr_may_modify_local(m, c, a.body, root) {
+                                safe = false
+                                break
+                            }
+                        }
+                        safe
+                    }
+                }
+                AnchorUnknown => false,
+            }
+            if ok {
+                lend_view_ptr = true
+            }
+            ok
+        } else if let Some(
             root,
         ) = borrow_root(
             m,
@@ -332,7 +377,7 @@ fn match_expr(
         false
     }
     let lazy = (lend_root || lend_imm)
-        && words(m, c, st) >= SHARED_ARGUMENT
+        && (words(m, c, st) >= SHARED_ARGUMENT || (l.view_ptr || lend_view_ptr) && words(m, c, st) > 2)
         && !compact(c, st)
         && resource_of(m, c, st) == None
         && types.held(c.tys, st) == types.NO_TYPE
@@ -357,7 +402,12 @@ fn match_expr(
         origin = Some(base)
         Some(take loaded)
     } else if lend_imm {
-        let Some(base) = borrow_place(m, c, mut l, x, imm_root)? else {
+        let found = if lend_view_ptr {
+            view_ptr_place(m, c, mut l, x)?
+        } else {
+            borrow_place(m, c, mut l, x, imm_root)?
+        }
+        let Some(base) = found else {
             return Ok(None)
         }
         if base.byte {
@@ -484,7 +534,11 @@ fn match_expr(
     } else {
         words(m, c, ty)
     }
-    let join = join_block(mut l, width)
+    let join = if want_ptr {
+        block(mut l, 1)
+    } else {
+        join_block(mut l, width)
+    }
     let mut entries: List[u32] = ir.empty_list()
     let mut key_pool: List[u64] = ir.empty_list()
     let mut arm_keys: List[Option[ir.Range]] = ir.empty_list()
@@ -569,6 +623,7 @@ fn match_expr(
         }
     }
     let mut legs: List[Leg] = ir.empty_list()
+    let mut any_ptr = false
     let sole = sole_arm(m, c, l, e, arms)
     for step in 0u64 .. n {
         let i = if sole == n || step < sole {
@@ -602,13 +657,20 @@ fn match_expr(
         if !tests[i].by_key {
             let through = !list.is_empty(holder) && c.pat_ty[int.widen(p.index)] == st
             if through {
-                test_place(m, c, mut l, p, v, fails[i], keyed, 0, 0, payload_origin, false)?
+                test_place(m, c, mut l, p, v, fails[i], keyed, 0, 0, payload_origin, 0u8)?
             } else if !list.is_empty(holder) {
-                test_place(m, c, mut l, p, holder, fails[i], keyed, own, 0, origin, false)?
+                test_place(m, c, mut l, p, holder, fails[i], keyed, own, 0, origin, 0u8)?
             } else if !list.is_empty(lent) {
                 test_lent(m, c, mut l, p, v, fails[i], own, lent)?
             } else {
-                test_place(m, c, mut l, p, v, fails[i], keyed, own, 0, origin, lend_imm)?
+                let imm_mode: u8 = if !lend_imm {
+                    0u8
+                } else if l.view_ptr && (lend_view_ptr || binding(l, imm_root).outliving) {
+                    2u8
+                } else {
+                    1u8
+                }
+                test_place(m, c, mut l, p, v, fails[i], keyed, own, 0, origin, imm_mode)?
             }
         }
         let taken = replace(mut l.taken, ir.empty_list())
@@ -641,9 +703,29 @@ fn match_expr(
                 }
             }
         }
-        if let Some(g) = arm(m, c, mut l, a.body, level, tail, ty, mark, floor)? {
+        if want_ptr {
+            let (root, outer) = (l.root, l.floor)
+            l.root = a.body.index
+            l.floor = floor
+            let r = view_ptr_value(m, c, mut l, a.body)?
+            l.root = root
+            l.floor = outer
+            close_to(m, c, mut l, mark)
+            if let Some(ptr) = r && l.cur != None {
+                jump(mut l, join, [ptr])
+                any_ptr = true
+            }
+        } else if let Some(g) = arm(m, c, mut l, a.body, level, tail, ty, mark, floor)? {
             ir.push(mut legs, take g)
         }
+    }
+    if want_ptr {
+        if !any_ptr {
+            l.cur = None
+            return Ok(None)
+        }
+        l.cur = Some(join)
+        return Ok(Some(params_of(l, join)))
     }
     join_legs(m, c, mut l, e, legs, join, ty)?
     if ty == types.NEVER {
@@ -773,7 +855,7 @@ fn test_lent(
             part_own,
             at,
             None,
-            false,
+            0u8,
         )?
     }
     Ok(())
@@ -1253,7 +1335,7 @@ fn test(
     own: u8,
     offset: u64,
 ) -> Result[(), String] {
-    test_place(m, c, mut l, p, v, fail, decided, own, offset, None, false)
+    test_place(m, c, mut l, p, v, fail, decided, own, offset, None, 0u8)
 }
 
 fn lazy_word0(mut l: Lower, v: List[ir.ValueId], offset: u64, origin: Option[Place]) -> ir.ValueId {
@@ -1315,7 +1397,7 @@ fn test_place(
     own: u8,
     offset: u64,
     origin: Option[Place],
-    imm_lend: bool,
+    imm_lend: u8,
 ) -> Result[(), String] {
     if l.cur == None {
         return Ok(())
@@ -1340,10 +1422,13 @@ fn test_place(
                 let taking = own == 1 || own == 2 && explicit_take
                 let w = words(m, c, ty)
                 let mut_lend = mutable && !taking
-                let wide_imm_lend = imm_lend
+                let wide_imm_lend = imm_lend != 0
                     && !mutable
                     && !taking
-                    && w >= SHARED_ARGUMENT
+                    && (
+                        w >= SHARED_ARGUMENT
+                            || imm_lend == 2 && view_ptr_local_bindable(m, c, ty)
+                    )
                     && !l.program.captured[local]
                     && binding(l, local).slot == check.NONE
                 if mut_lend || wide_imm_lend {
@@ -1359,6 +1444,7 @@ fn test_place(
                             let row = bind_local(mut l, local)
                             l.locals[row].ptr = ptr.id
                             l.locals[row].shared = wide_imm_lend
+                            l.locals[row].outliving = imm_lend == 2 && wide_imm_lend
                         }
                         return Ok(())
                     }
@@ -1387,6 +1473,9 @@ fn test_place(
                     settle_copy(mut l, local, vals)
                 } else {
                     bind_words(mut l, local, take vals)
+                    if imm_lend == 2 && !taking {
+                        l.locals[l.program.positions[local]].outliving = true
+                    }
                 }
             }
         }
@@ -1464,7 +1553,7 @@ fn test_place(
                             start,
                             idx,
                         )?
-                        test_place(m, c, mut l, q, part, fail, false, 0, 0, None, false)?
+                        test_place(m, c, mut l, q, part, fail, false, 0, 0, None, 0u8)?
                     }
                 }
                 return Ok(())
@@ -1516,7 +1605,7 @@ fn test_place(
                     && words(m, c, c.local_ty[local]) > 0
                     && (
                         pattern_lends_local(m, c, p, local)
-                            || imm_lend && pattern_lends_wide_imm_local(m, c, l, p, local)
+                            || imm_lend != 0 && pattern_lends_wide_imm_local(m, c, l, p, local)
                     ) {
                     ir.push(mut lent, local)
                 } else if binding(l, local).slot == check.NONE {
@@ -1528,6 +1617,11 @@ fn test_place(
             let matched = block(mut l, list.len(lent))
             for i in int.widen(is.start) .. ir.end(ir.Range(start: is.start, len: is.len)) {
                 let next = block(mut l, 0)
+                let alt_lend: u8 = if imm_lend == 2 {
+                    1u8
+                } else {
+                    imm_lend
+                }
                 test_place(
                     m,
                     c,
@@ -1539,7 +1633,7 @@ fn test_place(
                     0,
                     offset,
                     origin,
-                    imm_lend,
+                    alt_lend,
                 )?
                 if l.cur != None {
                     let mut ptrs: List[ir.ValueId] = ir.empty_list()
