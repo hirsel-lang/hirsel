@@ -62,7 +62,9 @@ loads, and no symbol a member defines can stand in for one of the runtime's, the
 code's or the system libraries'. So a process with no `Foreign` grant runs no foreign code,
 before `main`, at exit, or in describe or preview. A system library that the image links for
 an archive (FFI-3) runs its own initializers when the image loads, as the libc does. That is
-host code, and it enters no archive code.
+host code, and it enters no archive code. A bundle library (FFI-3) runs its initializers when
+the image loads too, and it registers its Objective-C classes then, whether or not the run
+holds a grant. It is the application's own code, trusted as the executable is.
 
 **Native threads.** A **native thread** is an OS thread on which archive code runs outside a
 foreign call. It is a thread the archive creates, or a thread of a system library or of the
@@ -95,7 +97,7 @@ thread.
 
 **The audit and the operator.** The audit unit of a foreign module is its wrapper, its
 foreign module's headers (the ABI text of FFI-3), the archive of each target row, the system
-libraries that row declares and everything the archive links; the pin names exactly the
+and bundle libraries that row declares and everything the archive links; the pin names exactly the
 audited bytes. A `Foreign` grant is
 explicit at launch: it is given on the command that starts the run, `--grant Foreign=D` for
 `hirsel run`, `hirsel test` and `hirsel deploy`, and never only by a package's configuration
@@ -139,7 +141,11 @@ foreign: Some([
         ArchiveFile(target: "aarch64-apple-darwin",
                     file: "native/aarch64-apple-darwin/libhirsel_window.a",
                     sha256: "<64 lower-case hex digits>",
-                    system: Some(["AppKit", "Foundation", "QuartzCore", "objc"])),
+                    system: Some(["AppKit", "Foundation", "QuartzCore", "objc"]),
+                    bundle: Some([
+                        BundleLibrary(path: "@executable_path/../Frameworks/libFixture.dylib",
+                                      symbols: ["OBJC_CLASS_$_fixture_Service"]),
+                    ])),
         ArchiveFile(target: "x86_64-unknown-linux-gnu",
                     file: "native/x86_64-unknown-linux-gnu/libhirsel_window.a",
                     sha256: "<64 lower-case hex digits>",
@@ -171,13 +177,22 @@ foreign: Some([
   in ascending order bytewise. A name given twice, or a name FFI-3 does not define for the
   row's target, is refused as a bad field, at the name, for example
   `hirsel: window/hirsel.hdata: foreign.window: Cocoa is not a system library of aarch64-apple-darwin`.
+  `bundle` lists the row's **bundle libraries**, the dynamic libraries that ship inside the
+  application and that the archive imports from. An omitted field is the empty list. Only an
+  `aarch64-apple-darwin` row may list one. `path` is the load path the image records. It is
+  `@executable_path/`, then at most one `../`, then one or more components separated by `/`,
+  each of `[A-Za-z0-9._+-]` and not starting with `.`. It ends in `.dylib` and is at most 255
+  bytes. `symbols` is the nonempty list of C symbols the archive imports from it, each without
+  the platform's leading `_`, of ASCII letters, digits, `_`, `$` and `.`, and at most 1024
+  bytes. The order of either list means nothing. A path or a symbol given twice in its list is
+  refused.
 - A `Package.foreign` key that names no source module, a module formed by more than one
   source file, or a module that a test-only file joins is refused as a bad field
   ([packages](packages.md#9-diagnostics)), for example
   `hirsel: sqlite/hirsel.hdata: foreign.native: module native is formed by 2 files`.
 
 A published library's content `C` holds each foreign module's prefix, its thread declaration,
-its archive table with each row's system libraries and the archives' bytes ([packages](packages.md#1-canonical-library-content)), so its root pins
+its archive table with each row's system and bundle libraries and the archives' bytes ([packages](packages.md#1-canonical-library-content)), so its root pins
 exactly the audited archives. The pin covers every byte the linker reads, because FFI-3 admits
 only self-contained archives whose members are inside those bytes.
 
@@ -246,7 +261,7 @@ alignment. Initialized thread-local storage and the other thread-local models ar
 Linux, because no loader or `__tls_get_addr` runs for an archive; compile such a member with
 `-ftls-model=local-exec`. The compiler's own helper libraries are no link input either, so an
 AArch64 member that uses C atomics needs GCC's `-mno-outline-atomics`. An archive adds no link input of its own choosing: the only inputs the driver
-adds for it are the stubs of the system libraries its row declares (below), and the driver
+adds for it are the stubs of the system and bundle libraries its row declares (below), and the driver
 passes the linker no other library, search path or option for it. A member that needs
 another library never pulls one in: the import check below refuses it before the linker
 runs.
@@ -283,8 +298,8 @@ refused the same way. The pinned clang emits none: each call loads its selector 
 (an ELF global or weak symbol in `SHN_UNDEF`; a Mach-O external `N_UNDF` symbol with no
 size, or an `N_PBUD` one), weak or not, must be defined by another member of the same
 archive, another admitted archive, the runtime, the program's generated objects, the
-target's base list, or the list of a system library that the archive's row declares, and
-nothing else. An import that records a kind (an ELF `STT_FUNC` or `STT_OBJECT` symbol) must
+target's base list, the list of a system library that the archive's row declares, or the
+symbols that the row lists for a bundle library, and nothing else. An import that records a kind (an ELF `STT_FUNC` or `STT_OBJECT` symbol) must
 record the list entry's kind, and an import that records a symbol version must record the
 list entry's version. An import that records neither takes the list entry's, which the link
 binds through the library's stub, generated from the list. The first failing import, in
@@ -295,12 +310,14 @@ the build:
 |---|---|
 | is in the list of a system library `L` of the target that the row does not declare | `FFI-3: archive F of P for T: member N imports S of system library L, which its row does not declare` |
 | records a kind `K` other than the list of `L`'s kind `K2`, or a version `K` other than the list's version `K2` | `FFI-3: archive F of P for T: member N imports S as K, which the list of L gives as K2` |
+| is a symbol that another row lists for bundle library `B`, and this row does not | `FFI-3: archive F of P for T: member N imports S of bundle library B, which its row does not list` |
 | is in no admitted input and no list of the target | `FFI-3: archive F of P for T: member N imports S, which no admitted input defines` |
 
 After the imports, a row that declares a system library from which no member imports is
 refused, for the least such name: `FFI-3: archive F of P for T declares system library L and
 imports nothing from it`. So a row's `system` list is exactly the set of system libraries its
-archive links.
+archive links. A symbol that a row lists for a bundle library and no member imports is refused
+the same way: `FFI-3: archive F of P for T lists S of bundle library B and does not import it`.
 
 **System libraries.** A **system library** is a shared library of the host that an image may
 link for a foreign archive. For each target Hirsel owns a closed set of them, and for each
@@ -349,6 +366,32 @@ Its recipe answers by defining the call itself, for example with a package funct
 calls `fcntl(F_FULLFSYNC)`, so a database inside a foreign archive never has weaker
 durability on macOS than the Store. Package authors build a Darwin row with their
 own C toolchain. Hirsel ships none and redistributes no Apple file.
+
+**Bundle libraries.** A **bundle library** is a dynamic library that the application's author
+builds, signs and ships beside the executable, such as a Swift library in an app bundle's
+`Contents/Frameworks`. Its row names it by a path relative to the executable and lists every
+symbol the archive takes from it. No build reads the library, so its bytes are outside the
+archive's pin and the package's root.
+
+- A listed symbol has one home. It is refused, as
+  `FFI-3: archive F of P for T: bundle library B offers S, which X`, if the base list or a
+  system library that a linked row declares exports it, an admitted archive defines it, or a
+  different bundle library offers it. The linker refuses one that the runtime or the program
+  defines. So a bundle library never stands in for any other input's symbol.
+- Two rows may name one path. The image links it once, for the union of the symbols that the
+  linked rows list.
+- An image links a bundle library exactly when it would link the row's system libraries (below).
+  It records `path` as an `LC_LOAD_DYLIB` after the system libraries, with current and
+  compatibility version 0, and binds each listed symbol to that library alone.
+- The path starts at the executable's directory and leaves it at most once, so it names a file
+  of the application and never one found by a search. The image has no `LC_RPATH`, and `@rpath`,
+  `@loader_path` and absolute paths are refused.
+- The host's loader loads the library when the process starts. A missing library or symbol
+  refuses to start the process, with the loader's own message. Under the hardened runtime the
+  loader also checks its signature. The application signs the library, and it signs the
+  executable again when it assembles the bundle.
+- `hirsel run` and `hirsel test` start an executable that is in no bundle, so a program that
+  links a bundle library starts only from the assembled application.
 
 **Linking a system library.** An image links a system library exactly when its checked reach
 (FFI-8) holds a foreign function of a module whose selected row declares it. It links
@@ -441,7 +484,8 @@ of its interface whether or not the entry reaches a call to it. Only reach place
 in leaves. An archive's bytes are an object of the code store, named
 by that SHA-256, and they are transferred, reserved, collected and reassembled as the
 recipe's other objects are. [Launch](launch.md#release-recipe-and-host-assembly) defines the
-recipe root. A recipe with a native foreign leaf has no `Replay` export. A program that reaches
+recipe root. A leaf has no form for a bundle library, because a recipe has no application bundle to ship one
+in: a release recipe refuses a module any of whose rows lists one. A recipe with a native foreign leaf has no `Replay` export. A program that reaches
 no foreign function has an empty foreign modules part.
 Its foreign archives part holds the pins its entry grants select, if any. Recipe admission walks the leaves as launch's admission steps 6 and 7 say. So
 `hirsel build --recipe R` links exactly the pinned bytes the addresses select, and two

@@ -6,7 +6,12 @@ const FOREIGN_TARGET_MAX_BYTES: u64 = 64
 
 // One `ArchiveFile` row. A workspace row's file is named from the workspace root; a
 // package archive's row holds its library in `data`, checked against `sha256`.
-pub type ArchiveRow { target: String, file: String, sha256: String, system: List[String], data: Option[Bytes] }
+// `bundle` holds each bundle library's path and the symbols the archive imports from it,
+// both in ascending order.
+pub type ArchiveRow {
+    target: String, file: String, sha256: String, system: List[String], bundle: List[(String, List[String])],
+    data: Option[Bytes]
+}
 
 pub type NativeSymbols { prefix: String, thread: String, archives: List[ArchiveRow] }
 
@@ -32,7 +37,8 @@ fn rooted_code(dir: String, code: ForeignCode) -> ForeignCode {
             let mut rows: List[ArchiveRow] = ir.empty_list()
             for row in native.archives {
                 ir.push(mut rows, ArchiveRow(target: ir.dup(row.target), file: member_file(dir, row.file),
-                    sha256: ir.dup(row.sha256), system: ir.dup(row.system), data: ir.dup(row.data)))
+                    sha256: ir.dup(row.sha256), system: ir.dup(row.system), bundle: ir.dup(row.bundle),
+                    data: ir.dup(row.data)))
             }
             NativeCode(NativeSymbols(prefix: ir.dup(native.prefix), thread: ir.dup(native.thread), archives: take rows))
         }
@@ -61,16 +67,17 @@ pub fn read_foreign_rows(
         }
         if formed != 1 { return Error("damaged package store entry: a foreign module is not one source file") }
         let symbols = pkg_store_text(encoded, mut at)?
-        let tag = store_uleb(encoded, mut at, 3)?
+        let tag = store_uleb(encoded, mut at, 4)?
         if tag == 2 { return Error("damaged package store entry: unsupported Wasm binding revision") }
-        if tag == 0 || !string.is_empty(symbols) {
+        let native = tag == 0 || tag == 4
+        if native || !string.is_empty(symbols) {
             if !symbol_prefix(symbols) || has_string(prefixes, symbols) {
                 return Error(ir.cat2("damaged package store entry: bad symbol prefix ", symbols))
             }
             ir.push(mut prefixes, ir.dup(symbols))
         }
-        let code = if tag == 0 {
-            NativeCode(read_native_rows(encoded, mut at, take symbols)?)
+        let code = if native {
+            NativeCode(read_native_rows(encoded, mut at, take symbols, tag == 4)?)
         } else {
             let file = pkg_store_text(encoded, mut at)?
             if !valid_member_path(file, ".wasm") { return Error(ir.cat2("damaged package store entry: invalid module path ", file)) }
@@ -90,7 +97,7 @@ pub fn read_foreign_rows(
     Ok(take modules)
 }
 
-fn read_native_rows(encoded: Bytes, mut at: u64, take prefix: String) -> Result[NativeSymbols, String] {
+fn read_native_rows(encoded: Bytes, mut at: u64, take prefix: String, bundled: bool) -> Result[NativeSymbols, String] {
     let thread = match store_uleb(encoded, mut at, 2)? {
         1 => "own",
         2 => "initial",
@@ -111,13 +118,22 @@ fn read_native_rows(encoded: Bytes, mut at: u64, take prefix: String) -> Result[
         let mut system: List[String] = ir.empty_list()
         let libraries = store_uleb(encoded, mut at, 1024)?
         for _ in 0u64 .. libraries { ir.push(mut system, pkg_store_text(encoded, mut at)?) }
+        let mut bundle: List[(String, List[String])] = ir.empty_list()
+        let paths = if bundled { store_uleb(encoded, mut at, 1024)? } else { 0 }
+        for _ in 0u64 .. paths {
+            let path = pkg_store_text(encoded, mut at)?
+            let mut names: List[String] = ir.empty_list()
+            let offered = store_uleb(encoded, mut at, 4096)?
+            for _ in 0u64 .. offered { ir.push(mut names, pkg_store_text(encoded, mut at)?) }
+            ir.push(mut bundle, (take path, take names))
+        }
         let data = store_frame(encoded, mut at)?
         let digest = store_hex_of(pin)
         if store_hex_inline(sha256.hash(data)) != digest {
             return Error(ir.cat3("damaged package store entry: ", file, " does not match its pin"))
         }
         ir.push(mut archives, ArchiveRow(target: take target, file: take file, sha256: take digest,
-            system: take system, data: Some(take data)))
+            system: take system, bundle: take bundle, data: Some(take data)))
     }
     Ok(NativeSymbols(prefix: take prefix, thread: take thread, archives: take archives))
 }
@@ -218,7 +234,7 @@ fn archive_rows(
     for i in 0u32 .. n.count {
         let row = source.hdata.child(doc, rows, i)
         if !cfg_is(doc, row, source.hdata.CALL, "ArchiveFile") { return Error(ir.cat2(site, ": expected ArchiveFile")) }
-        if let Error(why) = cfg_fields(doc, row, ["target", "file", "sha256", "system"]) { return Error(ir.cat3(site, ": ", why)) }
+        if let Error(why) = cfg_fields(doc, row, ["target", "file", "sha256", "system", "bundle"]) { return Error(ir.cat3(site, ": ", why)) }
         let target = cfg_text(doc, cfg_get(doc, row, "target")?)?
         if !foreign_target(target) {
             return Error(ir.cat6(site, ": target `", target, "` is not 1 to ", ir.int_text(FOREIGN_TARGET_MAX_BYTES), " bytes of [a-z0-9_.-]"))
@@ -244,11 +260,88 @@ fn archive_rows(
                 ir.push(mut system, take name)
             }
         }
-        ir.push(mut out, ArchiveRow(target: ir.dup(target), file: ir.dup(file), sha256: take digest, system: take system, data: None))
+        let bundle = bundle_rows(doc, row, site, target)?
+        ir.push(mut out, ArchiveRow(target: ir.dup(target), file: ir.dup(file), sha256: take digest, system: take system,
+            bundle: take bundle, data: None))
         ir.push(mut targets, take target)
         ir.push(mut archives, (take file, ir.empty_list()))
     }
     Ok(take out)
+}
+
+// The bundle libraries of one archive row, each with the symbols the archive imports from it.
+fn bundle_rows(
+    doc: source.hdata.Document, row: source.hdata.NodeId, site: String, target: String,
+) -> Result[List[(String, List[String])], String] {
+    let mut out: List[(String, List[String])] = ir.empty_list()
+    let Some(rows) = cfg_option(doc, row, "bundle")? else { return Ok(take out) }
+    let n = source.hdata.node(doc, rows)
+    if n.kind != source.hdata.LIST { return Error("\(site): expected bundle list") }
+    if n.count > 0 && target != "aarch64-apple-darwin" { return Error("\(site): \(target) has no bundle libraries") }
+    for i in 0u32 .. n.count {
+        let library = source.hdata.child(doc, rows, i)
+        if !cfg_is(doc, library, source.hdata.CALL, "BundleLibrary") { return Error("\(site): expected BundleLibrary") }
+        if let Error(why) = cfg_fields(doc, library, ["path", "symbols"]) { return Error("\(site): \(why)") }
+        let path = cfg_text(doc, cfg_get(doc, library, "path")?)?
+        if !bundle_path(path) {
+            return Error("\(site): bundle library `\(path)` is not `@executable_path/`, at most one `../` and a plain path ending in .dylib")
+        }
+        for (other, _) in out {
+            if other == path { return Error("\(site): bundle library \(path) is listed twice for \(target)") }
+        }
+        let names = cfg_get(doc, library, "symbols")?
+        let listed = source.hdata.node(doc, names)
+        if listed.kind != source.hdata.LIST { return Error("\(site): expected symbols list") }
+        if listed.count == 0 { return Error("\(site): bundle library \(path) lists no symbols") }
+        let mut symbols: List[String] = ir.empty_list()
+        for k in 0u32 .. listed.count {
+            let symbol = cfg_text(doc, source.hdata.child(doc, names, k))?
+            if !bundle_symbol(symbol) { return Error("\(site): `\(symbol)` of bundle library \(path) is not a C symbol name") }
+            if has_string(symbols, symbol) { return Error("\(site): symbol \(symbol) of bundle library \(path) is listed twice") }
+            ir.push(mut symbols, take symbol)
+        }
+        list.sort(mut symbols, order.compare)
+        ir.push(mut out, (take path, take symbols))
+    }
+    list.sort(mut out, fn(a: (String, List[String]), b: (String, List[String])) -> Order {
+        let (left, _) = view a
+        let (right, _) = view b
+        order.compare(left, right)
+    })
+    Ok(take out)
+}
+
+// A path dyld resolves inside the application that holds the executable.
+fn bundle_path(s: String) -> bool {
+    if string.byte_len(s) > 255 || !string.ends_with(s, ".dylib") { return false }
+    let root = "@executable_path/"
+    if !ir.starts_with(s, root) { return false }
+    let b = string.as_bytes(s)
+    let mut start = string.byte_len(root)
+    if ir.starts_with(s, "@executable_path/../") { start += 3 }
+    let mut first = true
+    for i in start .. list.len(b) {
+        let c = b[i]
+        if c == b'/' {
+            if first { return false }
+            first = true
+            continue
+        }
+        let letter = (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+        let plain_byte = letter || (c >= b'0' && c <= b'9') || c == b'_' || c == b'-' || c == b'+'
+        if !plain_byte && (c != b'.' || first) { return false }
+        first = false
+    }
+    !first
+}
+
+fn bundle_symbol(s: String) -> bool {
+    if string.is_empty(s) || string.byte_len(s) > 1024 { return false }
+    for c in string.as_bytes(s) {
+        let letter = (c >= b'A' && c <= b'Z') || (c >= b'a' && c <= b'z')
+        if !letter && !(c >= b'0' && c <= b'9') && c != b'_' && c != b'$' && c != b'.' { return false }
+    }
+    true
 }
 
 // The sonames of the Linux system libraries of FFI-3.

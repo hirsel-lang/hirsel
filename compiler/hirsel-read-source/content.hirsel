@@ -64,6 +64,7 @@ fn system_row(linux: bool, name: String, from: Release) -> SystemLibrary {
 pub fn policy(running: Release) -> Policy {
     let base = since(0, 4, 4)
     let later = since(0, 4, 5)
+    let latest = since(0, 6, 0)
     let mut system: List[SystemLibrary] = list.new()
     for name in ["pipewire-0.3", "vulkan", "wayland-client", "xkbcommon"] {
         list.push(mut system, system_row(true, name, base))
@@ -76,6 +77,12 @@ pub fn policy(running: Release) -> Policy {
     }
     for name in ["ApplicationServices", "Carbon", "CoreMedia", "CoreServices", "ScreenCaptureKit"] {
         list.push(mut system, system_row(false, name, later))
+    }
+    for name in [
+        "AVFoundation", "AVKit", "AuthenticationServices", "CoreImage", "LocalAuthentication", "MapKit", "PDFKit",
+        "QuickLookUI", "UniformTypeIdentifiers", "UserNotifications", "WebKit",
+    ] {
+        list.push(mut system, system_row(false, name, latest))
     }
     let mut toolchain: List[ToolchainPackage] = list.new()
     // std, then core/programs/toolchain-packages.hdata, each at major 1.
@@ -431,6 +438,84 @@ fn symbol_prefix(name: String) -> bool {
         }
     }
     true
+}
+
+// A path dyld resolves inside the application that holds the executable: at most one `../`
+// after `@executable_path/`, then components that start with no `.`.
+fn bundle_path(path: String) -> bool {
+    let root = "@executable_path/"
+    if string.byte_len(path) > 255 || !string.starts_with(path, root) || !string.ends_with(path, ".dylib") {
+        return false
+    }
+    let b = string.as_bytes(path)
+    let mut start = string.byte_len(root)
+    if string.starts_with(path, "@executable_path/../") {
+        start += 3
+    }
+    let mut first = true
+    for i in start .. list.len(b) {
+        let c = b[i]
+        if c == b'/' {
+            if first {
+                return false
+            }
+            first = true
+            continue
+        }
+        let word = lower(c) || upper(c) || digit(c) || c == b'_' || c == b'-' || c == b'+'
+        if !word && (c != b'.' || first) {
+            return false
+        }
+        first = false
+    }
+    !first
+}
+
+fn bundle_symbol(name: String) -> bool {
+    for c in string.as_bytes(name) {
+        if !(lower(c) || upper(c) || digit(c) || c == b'_' || c == b'$' || c == b'.') {
+            return false
+        }
+    }
+    !string.is_empty(name) && string.byte_len(name) <= 1024
+}
+
+// The bundle libraries of one archive row, each with the symbols the archive imports from it.
+fn bundle_libraries(mut r: Reader, target: String, minimum: Release, name: String) -> Result[u64, String] {
+    let n = count(mut r)?
+    if !is_local(minimum) && release_before(minimum, since(0, 6, 0)) {
+        return Error("min_hirsel: bundle libraries require Hirsel 0.6.0 or later")
+    }
+    if n > 0 && target != "aarch64-apple-darwin" {
+        return Error("\(name): \(target) has no bundle libraries")
+    }
+    let mut last = string.new()
+    for i in 0u64 .. n {
+        let path = text(mut r)?
+        if !bundle_path(path) {
+            return Error("bad bundle library \(quoted(path)) of \(name)")
+        }
+        if i > 0 && !before(last, path) {
+            return Error("bundle libraries out of order at \(path)")
+        }
+        let symbols = count(mut r)?
+        if symbols == 0 {
+            return Error("bundle library \(path) of \(name) lists no symbols")
+        }
+        let mut previous = string.new()
+        for k in 0u64 .. symbols {
+            let symbol = text(mut r)?
+            if !bundle_symbol(symbol) {
+                return Error("bad symbol \(quoted(symbol)) of bundle library \(path)")
+            }
+            if k > 0 && !before(previous, symbol) {
+                return Error("symbols of bundle library \(path) out of order at \(symbol)")
+            }
+            previous = take symbol
+        }
+        last = take path
+    }
+    Ok(n)
 }
 
 fn target_name(name: String) -> bool {
@@ -790,17 +875,19 @@ fn foreign_modules(
             return Error("foreign module \(name) is formed by \(forming) files")
         }
         let symbols = text(mut r)?
-        let code = number(mut r, 3)?
+        let code = number(mut r, 4)?
         if code == 2 {
             return Error("unsupported Wasm binding revision")
         }
-        if code == 0 || !string.is_empty(symbols) {
+        let native = code == 0 || code == 4
+        if native || !string.is_empty(symbols) {
             if !symbol_prefix(symbols) || option.is_some(map.get(prefixes, symbols)) {
                 return Error("bad symbol prefix \(quoted(symbols)) of \(name)")
             }
             map.insert(mut prefixes, take symbols, true)
         }
-        if code == 0 {
+        if native {
+            let mut bundled = 0u64
             number(mut r, 2)?
             let rows = count(mut r)?
             total = add_files(total, rows)?
@@ -826,11 +913,17 @@ fn foreign_modules(
                     system_library(p, target, library, minimum, name)?
                     previous = take library
                 }
+                if code == 4 {
+                    bundled += bundle_libraries(mut r, target, minimum, name)?
+                }
                 if !pinned(mut r, pin)? {
                     return Error("archive \(quoted(path)) of \(name) for \(target) does not match its pin")
                 }
                 list.push(mut paths, take path)
                 last = take target
+            }
+            if code == 4 && bundled == 0 {
+                return Error("redundant bundle library rows of \(name)")
             }
         } else {
             total = add_files(total, 1)?

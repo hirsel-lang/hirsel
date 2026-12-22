@@ -81,7 +81,11 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    their count, then each as the namespace (a text) and the bound module path, encoded as in
    item 6, in strictly ascending bytewise order of namespace. Tag `3` carries the
    same row followed by the non-default host declaration in FFI-16 order,
-   encoding layout and byte cap as numbers.
+   encoding layout and byte cap as numbers. Tag `4` (native with bundle libraries) is tag `0`
+   with each row's system libraries followed by its bundle libraries: their count, then each,
+   in strictly ascending order of path, as the path (a text), the number of its symbols, and
+   each symbol as a text in strictly ascending order. A module uses tag `4` exactly when one of
+   its rows lists a bundle library.
    Only contained modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
    path order. Each row holds the path as text and the byte length as a number followed
@@ -216,7 +220,14 @@ store. It refuses, and its first failure is reported in these words:
 | a symbol prefix outside FFI-2's form, or two foreign modules with one prefix | `bad symbol prefix "<prefix>" of <m>` |
 | a target that is not 1 to 64 bytes of `[a-z0-9_.-]` | `bad target "<target>" of <m>` |
 | an archive whose bytes do not hash to its pin | `archive "<path>" of <m> for <target> does not match its pin` |
-| a containment tag above 2 | `bad number at byte <offset>` |
+| a containment tag above 4 | `bad number at byte <offset>` |
+| a bundle library outside FFI-2's form | `bad bundle library "<path>" of <m>` |
+| a bundle library in a row of a target other than `aarch64-apple-darwin` | `<m>: <target> has no bundle libraries` |
+| a bundle library with no symbol | `bundle library <path> of <m> lists no symbols` |
+| a bundle library's symbol outside FFI-2's form | `bad symbol "<symbol>" of bundle library <path>` |
+| bundle libraries, or one's symbols, out of order or repeated | `bundle libraries out of order at <path>` or `symbols of bundle library <path> out of order at <symbol>` |
+| tag `4` with no bundle library in any row | `redundant bundle library rows of <m>` |
+| tag `4` in a package whose minimum is below `0.6.0` | `min_hirsel: bundle libraries require Hirsel 0.6.0 or later` |
 | a contained module whose bytes do not hash to its pin | `module "<path>" of <m> does not match its pin` |
 | bytes that end inside an item | `truncated at <offset>` |
 | bytes left over at the end | `trailing bytes at <offset>` |
@@ -570,6 +581,7 @@ closure, or below the first Hirsel that reads the encoding it writes (MIN-6).
 A native archive row may declare a system library only if the package's minimum
 covers the library's first admitting release (`since`), regardless of the host or
 selected target. The release belongs to the library, not to individual symbols.
+A row may list a bundle library only if that minimum is at least `0.6.0`.
 
 Each binding keeps its alias. Offline `pack` writes exact pins.
 Registry publication may encode a tested stable registry or workspace dependency as a floor before

@@ -602,7 +602,9 @@ allocation, loan policies, initialization, and instance pooling
 ([FFI-11](foreign.md#ffi-11-a-contained-module-is-admitted-by-its-pin-and-its-shape)).
 `Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
 Each `ArchiveFile` requires `target: String`, `file: String` and `sha256: String`,
-and takes `system: Option[List[String]]`, the row's system libraries, empty when omitted.
+and takes `system: Option[List[String]]`, the row's system libraries, and
+`bundle: Option[List[BundleLibrary]]`, its bundle libraries, each empty when omitted.
+`BundleLibrary` requires `path: String` and `symbols: List[String]`.
 See [FFI-2](foreign.md#ffi-2-foreign-modules) and
 [FFI-10](foreign.md#ffi-10-contained-modules-and-their-build) for module,
 file, symbol and pin checks.

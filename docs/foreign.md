@@ -95,7 +95,7 @@ When a library needs direct native performance or host OS calls, such as [`hirse
 Three enforcement gates keep native FFI visible from manifest to launch:
 
 1. Any workspace depending on a package that reaches native code must declare `authority: [Foreign]` on that dependency row, or `hirsel check` and `hirsel audit` refuse the build.
-2. Before the compiler links an object, `FFI-3` verifies the archive's SHA-256 pin, rejects disallowed ELF or Mach-O features (executable stacks, `IFUNC`, `STB_GNU_UNIQUE`), requires every global or weak symbol to start with the declared prefix, checks `.hirsel_abi` against reached headers, verifies zero symbol collisions, and refuses undeclared system library imports.
+2. Before the compiler links an object, `FFI-3` verifies the archive's SHA-256 pin, rejects disallowed ELF or Mach-O features (executable stacks, `IFUNC`, `STB_GNU_UNIQUE`), requires every global or weak symbol to start with the declared prefix, checks `.hirsel_abi` against reached headers, verifies zero symbol collisions, and refuses undeclared system library imports. On macOS a row may also list the symbols it imports from a dynamic library in your own app bundle (`bundle`, [bundle libraries](/docs/spec/foreign/#ffi-3-archives-are-admitted-by-their-pin-before-linking)); that library is your trusted code and the loader runs its initializers at start, before any grant is checked.
 3. No native foreign code executes unless the operator passes `--grant Foreign=D` at launch (`FFI-4`). Before program code starts, the launcher prints a `foreign:` line to `stderr` listing every admitted archive pin and thread mode.
 
 ### Recording refusal (`FFI-8`)
