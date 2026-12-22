@@ -35,7 +35,7 @@ if [[ "$target" == darwin-arm64 ]]; then
         "${out#/}"/{hirsel,platform,host,hybrid}.o "${lib#/}") >"$out/hirsel"
 else
     aarch64-linux-gnu-as -I "$kit" "$kit/prepared_entry_arm64_linux.s" -o "$out/entry.o"
-    aarch64-linux-gnu-gcc -static -no-pie -Wl,-Ttext-segment=0x800000,-z,noexecstack,-Map,"$out/hirsel.map" \
+    aarch64-linux-gnu-gcc -static -pthread -no-pie -Wl,-Ttext-segment=0x800000,-z,noexecstack,-Map,"$out/hirsel.map" \
         -o "$out/hirsel" "$out"/{entry,hirsel,platform,host,hybrid}.o "$lib"
 fi
 chmod 500 "$out/hirsel"

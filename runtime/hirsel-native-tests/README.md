@@ -3,8 +3,8 @@
 Run from the repository root on Linux x86-64. Use a writable directory
 relative to the checkout for the tools, archives and per-run files.
 The checked [driver](main.hirsel) sends argument vectors and file actions
-to a bare Hirsel [launcher](launcher.hirsel). The launcher uses glibc
-`posix_spawnp` and inherited descriptors. Only pass it a trusted driver.
+to a bare Hirsel [launcher](launcher.hirsel). The launcher uses
+`fork`, `execvp` and inherited descriptors. Only pass it a trusted driver.
 Test diagnostics go to stderr. A failure leaves the work directory for inspection.
 
 ## Build

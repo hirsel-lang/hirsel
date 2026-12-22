@@ -28,15 +28,27 @@ spawn() {
     local name=$1
     shift
     while ((${#running[@]} >= max_jobs)); do reap; done
-    "$@" >"$logs/$name" 2>&1 &
+    (
+        job_status=$logs/$name.status
+        trap 'echo $? >"$job_status"' EXIT
+        "$@"
+    ) >"$logs/$name" 2>&1 &
     running[$!]=$name
 }
 # Collect the next job to finish and print its log. After a failure, let the
 # others finish, then show the failed log and exit with its status.
 reap() {
-    local pid status=0 name
-    wait -n -p pid "${!running[@]}" || status=$?
+    local pid status name
+    # Bash before 5.1 cannot name the job that `wait -n` collected.
+    while true; do
+        for pid in "${!running[@]}"; do
+            kill -0 "$pid" 2>/dev/null || break 2
+        done
+        wait -n || true
+    done
     name=${running[$pid]}
+    # A killed job leaves no status.
+    status=$(cat "$logs/$name.status") || status=1
     unset "running[$pid]"
     if ((status)); then
         wait || true

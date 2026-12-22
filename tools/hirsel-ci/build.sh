@@ -106,7 +106,7 @@ link() {
     else
         local cc=(gcc)
         if [[ $target == linux-arm64 ]]; then cc=(aarch64-linux-gnu-gcc "-Wl,-Ttext-segment=0x800000"); fi
-        "${cc[@]}" -static -no-pie "-Wl,-z,noexecstack,-Map,$d/link.map,--defsym,main=hirsel_core_ci_run" \
+        "${cc[@]}" -static -pthread -no-pie "-Wl,-z,noexecstack,-Map,$d/link.map,--defsym,main=hirsel_core_ci_run" \
             "${objects[@]}" "$d/runtime.a" -o "$d/native-ci"
     fi
     chmod 500 "$d/native-ci"

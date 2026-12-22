@@ -39,7 +39,7 @@ for target in "${targets[@]}"; do
         else
             cc=(aarch64-linux-gnu-gcc "-Wl,-Ttext-segment=0x800000")
         fi
-        "${cc[@]}" -static -no-pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_guard_entry "$work/guard.o" "$work/program.o" "$archive" -o "$image"
+        "${cc[@]}" -static -pthread -no-pie -Wl,-z,noexecstack,--defsym,main=hirsel_core_guard_entry "$work/guard.o" "$work/program.o" "$archive" -o "$image"
     fi
     chmod 500 "$image"
 done
