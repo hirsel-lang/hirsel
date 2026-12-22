@@ -218,7 +218,7 @@ To fork a brand-new Place from an exact commit of a parent Place:
 1. Declare a label table `Table[K, store.Position]` in the parent Place's schema.
 2. Inside the main-branch transaction that writes the milestone state, call `store.mark_version(mut tx, tables.labels, id)?`. The `Position` commits atomically with your rows and rolls back on abort.
 3. From a read snapshot, call `runner.fork_at(p, parent_key, expected_source, request_id, r, snap, tables.labels, id)?`. It returns `Some(cut)` with a `places.CutId`, or `None` if the label is absent. A label from another Store fails with `Read(Foreign)`.
-4. Call `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), request_id)?`. `Cut(cut)` is the `ForkAt::Cut` selector. The result is a `places.Forked` carrying the child's `Created` or `Exists` outcome and the source cut. You can also select the source main branch with `Latest`, `Version(u64)`, or `At(u64)` (recorded Unix milliseconds).
+4. Call `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), intent)?`. `Cut(cut)` is the `ForkAt::Cut` selector. The result is a `places.Forked` carrying the child's `Created` or `Exists` outcome and the source cut. You can also select the source main branch with `Latest`, `Version(u64)`, or `At(u64)` (recorded Unix milliseconds).
 
 The fork reseals the selected data under a new Store identity. The child has its own writer, stream authority, and reclamation.
 

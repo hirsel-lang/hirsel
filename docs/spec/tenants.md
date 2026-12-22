@@ -138,11 +138,10 @@ See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tena
   and `drive` and `census` run there. A transact or query entry never holds `Places`:
   `stage` and `repair` only write jobs, and a Hub that wants a `census` before `repair`
   runs it in a granted entry and passes the keys on.
-- **`Ensure`** calls `places.ensure(p, key, seed)` with the application's seed bytes, through
-  `places.on(p, template)` when the row names a template. `Created` and `Exists` both
-  answer `Reached(reach)`. **`Remove`** calls `places.remove(p, key, expected)` and answers
+- **`Ensure`** calls `places.ensure(p, key, seed, room, intent)` with the application's seed bytes. `Created` and `Exists` both
+  answer `Reached(reach)`. **`Remove`** calls `places.remove(p, key, expected, intent)` and answers
   `Removed`. A refusal answers `Refused(r)`. **`Upgrade(template, fates)`** calls
-  `places.upgrade(places.on(p, template), key, expected, activation, request_id, fates)` and answers `Moved(m)` or
+  `places.upgrade(p, key, expected, template, activation, fates, intent)` and answers `Moved(m)` or
   `Unmoved(r)` (TEN-8).
 - **The answer is recorded by the fold.** `drive` runs the call as one keyed step and then
   the application's `fold` as one fenced transaction. The fold calls `settle`, which
@@ -184,9 +183,9 @@ See the [`reconcile` module](https://github.com/hirsel-lang/durable/blob/main/te
 
 ### TEN-7: The Hub in the middle
 
-The operator can approve a `Hub(parameter, entry)` grant for a typed entry of the child's
-owning Hub ([Launch, "Child calls to the Hub"](launch.md#child-calls-to-the-hub)). The
-child invokes it with `places.hub_call(slot, take arg, timeout_ms)`. The
+The operator can approve a `Ref(parameter, entry)` grant for a typed entry of the Hub
+([Launch, "Place references"](launch.md#place-references)). The child invokes it with
+`places.call(r, Wake, take arg, timeout_ms)`. The
 handler receives the platform-stamped birth `PlaceKey` separately from the request data.
 When a call requires an active membership, the Hub checks that its directory row is
 `Active` and its recorded `Reach.place` matches that `PlaceKey` (TEN-3). An application key
@@ -194,10 +193,9 @@ can name a later birth, so it cannot substitute for that check. Calls over the F
 the callee's application authentication.
 
 A child can also hold delegated `Places(parameter, class)` in another approved class
-of the same Hub. Its [rights and budgets](app.md) apply along the entire chain. `places.delegated_prefix` gives the child its
-birth prefix. To name a session, append `keys.join([session])` to that prefix and pass
-the complete key to `ensure`. The registry checks the prefix and any narrower `within`
-or `on` selection. Every delegated creation counts against the target class's ordinary
+of the same Hub. Its [rights and budgets](app.md) apply along the entire chain. To name a
+session, append `keys.join([session])` to the grant's prefix and pass the complete key to
+`ensure`. The registry checks the prefix and any narrower `within`. Every delegated creation counts against the target class's ordinary
 bound. The Hub can require application policy such as `Active` membership by exposing a
 typed Hub entry that checks the directory before using its own class grant.
 
@@ -212,7 +210,7 @@ the fates of each move and how to handle a refusal.
 See the [`rollout` module](https://github.com/hirsel-lang/durable/blob/main/tenants/rollout.hirsel) for its public declarations.
 
 - **`page`** runs in the granted entry (TEN-4). It reads one page of
-  `places.list(places.on(p, old), after, n)` and answers its children with their Reaches, and in `next`
+  `places.list(p, generation, after, n)`, keeps the children whose rows name `old` and answers them with their Reaches, and in `next`
   where the following page starts, or `None` after the last page.
 - **`step`** is one transaction over a page. For each listed child whose birth matches a wanted entry and whose row names a template other than `template`, it stages the job
   `Upgrade(template, fates)` (TEN-4) and answers the key in `staged`. A key no row
@@ -233,8 +231,8 @@ See the [`rollout` module](https://github.com/hirsel-lang/durable/blob/main/tena
   answers `Error(Lifecycle(Unknown))` for an id with no row and
   `Error(Lifecycle(NotActive))` for a removed entry or one without a recorded Reach.
 - **Quiescence.** A rollout is done when a pass over every page stages nothing. Then every
-  row of an entry whose child the platform moved names `new`, and `places.list` through
-  `on(p, old)` names only children whose rows hold a refusal, each of which the last pass
+  row of an entry whose child the platform moved names `new`, and
+  the only rows that name `old` hold a refusal, each of which the last pass
   returned.
 - Steps are bounded by the page, and a rollout resumes from any page: a child moved
   between two pages is no longer listed on `old`, and a child listed twice is staged

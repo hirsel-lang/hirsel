@@ -342,7 +342,7 @@ No sites are selected by default. A site without a dedicated hostname and
 verified HTTPS remains unavailable.
 
 The manager explicitly exposes a service with `places.expose`. Use
-`places.endpoint(p, birth)` on the owning manager to check the current
+`places.endpoint(p, generation, birth)` on the owning manager to check the current
 binding. `Private` means there is no open service. `Unavailable` means
 the binding could not be verified. Only
 `Bound(origin, publication, activation, surface)` identifies a usable
@@ -443,8 +443,8 @@ Use the manager's reviewed interface to submit the checked publication
 input, the original 16-byte `result.distribution.operation`, the 32-byte
 `result.revision`, the child key and the installation ID. Only the manager
 stages packages and assets, retains the finished handle and calls
-`places.publish(p, tree, operation, Installed(revision))`. It can recover
-with `places.publication(p, operation)`. On creation it uses the installation
+`places.publish(p, tree, Installed(revision), intent)`. It can recover
+with `places.publication(p, intent)`. On creation it uses the installation
 ID as the seed and wakes the child. If publication remains in doubt,
 keep the same operation, revision, tree and finished asset handle.
 Reuse the saved decision to check settlement. The CLI checks the birth

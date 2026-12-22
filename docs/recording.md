@@ -1711,24 +1711,13 @@ prefix through the launch arguments to find and verify the pin.
 - The `GRANT` frame of an `Args` grant holds the argument vector as `bytes`. Every other
   kind's frame holds nothing after its kind, and a kind no tape grants (`Foreign`,
   `Compiler`, `Loader`, `Telemetry`, `TelemetrySource`) is `Corrupt`.
-- The `GRANT` frame of a `Places`, `Hub` or `ChildCall` grant (a call slot) holds the exact
-  canonical `launcher.Binding` the provider verified at start: `kind`, `slot`, `param`,
-  `values`, `policy` and `hub`, in the platform's value codec. It is a carrier like the
-  `Exec` snapshot: the total length, the first chunk, then `DATA` frames. A binding that
-  does not decode, carries trailing bytes, or names a kind other than the frame's is
-  `Corrupt`. Replay rebuilds the designation from it and the entry's compiled
-  requirement flags (`called_places`, `manager_places`, `bound_hub`, `bound_child_call`).
-  A call slot never crosses a unit, so a unit snapshot that carries one, or a `Seed`, is
-  `Corrupt`.
+- No tape grants `Places` or `places.Ref`. An execution that holds either is refused at
+  startup when it asks to record, and a tape that names one is `Corrupt`. A `Seed` never
+  crosses a unit, so a unit snapshot that carries one is `Corrupt`.
 - A `Seed` grant's frame holds nothing. Its three parts (seed bytes, application key,
   PlaceKey text) reach the guest only through `SEED_READ` deliveries, whose payload is the
   part's bytes. Like a `CRED_FETCH` answer, the payload is protected input.
-- `PLACES_CALL`, `HUB_CALL` and `CHILD_CALL` are ordinary per-call issues and deliveries,
-  with the grant as object and the call's `exchange::Message::Issue` tail (`slot`,
-  `timeout_ms`, target and argument, never `exchange_id`) as canonical arguments. The
-  delivery's `value` is 0 and its payload is the answer: `00` followed by the reply, or one
-  status byte, exactly as `exchange::valid_reply` admits it, and replay checks it with that
-  function. `PLACE_LINK_OPEN`
+- `PLACE_LINK_OPEN`
   answers `00` followed by the link ordinal and stamped peer, or one refusal byte;
   `PLACE_LINK_SEND` answers one status byte and its arguments are the frame's digest;
   `PLACE_LINK_RECV` answers `00` followed by the full frame. A failed delivery carries no

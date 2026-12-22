@@ -22,9 +22,9 @@ Instead of provisioning databases by hand, a Hub Place creates and manages child
 
 An operator approves the class once in the Hub's deploy decision: its template recipe, its child grants, and its `app.ClassPolicy` (`children`, `memory`, `retire`, `room`, `fork`, `origin`, `asset_bytes`, `net_allowances`, and `delegation`). The Hub then creates or removes children through ordinary calls:
 
-- `places.ensure(p, key, seed)` registers a child Place in one catalog commit and returns `Created` or `Exists`. The child's identity is an HMAC of `key` under a per-class secret; children open no public socket of their own. Classes with an `origin` are reached at `https://<PlaceKey>.<suffix>/hirsel` (plain HTTP birth routes return empty `403`), while origin-free classes are reached through the Front at `/place/<PlaceKey>/hirsel*`.
+- `places.ensure(p, key, seed, room, intent)` registers a child Place in one catalog commit and returns `Created` or `Exists`. The child's identity is an HMAC of `key` under a per-class secret; children open no public socket of their own. Classes with an `origin` are reached at `https://<PlaceKey>.<suffix>/hirsel` (plain HTTP birth routes return empty `403`), while origin-free classes are reached through the Front at `/place/<PlaceKey>/hirsel*`.
 - `places.ensure_only(p)` attenuates a `Places` capability so a helper can ensure children without removing them.
-- `places.remove(p, key, expected)` retires a child permanently (`Gone` afterwards; on Bucket-seated children with `retire: Delete`, Store installs a permanent `PlaceTombstone` before sweeping objects).
+- `places.remove(p, key, expected, intent)` retires a child permanently (`Gone` afterwards; on Bucket-seated children with `retire: Delete`, Store installs a permanent `PlaceTombstone` before sweeping objects).
 
 The [`hirsel.ai/tenants@1`](/docs/spec/tenants/) package layers a complete multi-tenant control plane on top of Place Classes:
 
@@ -40,9 +40,9 @@ For a bucket-backed Place, use an operator-approved Open Place Class to admit `p
 
 Places communicate through explicit, bounded boundaries rather than shared memory or distributed transactions.
 
-### Hub, ChildCall, Room, and pack pools
+### References, Room, and pack pools
 
-A Hub calls child Places with `places.child_call[A, R]`, and a child calls back into its Hub with `places.hub_call[A, R]`. Both sides exchange typed codec payloads (`HubBindings`, `HubTicket`) verified under the target Place's own `Caller` policy.
+One Place calls an entry of another through a `places.Ref[A, R]` and `places.call`. The reference names one birth, so a call never reaches a newer Place under the same key.
 
 Alongside durable Store tables, `runner.room` provides ephemeral pub/sub presence and messaging channels scoped by a `query_as` admission view (`GrantSet`) and funded out of session memory. Rooms carry live presence, cursors, or signaling without writing transient churn to the Store journal.
 
@@ -61,7 +61,7 @@ Instead, multi-Place workflows compose atomic single-Place commits with two patt
 
 Label a parent commit with `store.mark_version(mut tx, labels, key)`. From a read snapshot, call
 `runner.fork_at(p, parent_key, expected_source, request_id, reader, snap, labels, key)` to resolve that label to a `places.CutId`.
-Provision the child with `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), request_id)`.
+Provision the child with `places.ensure_from(p, child_key, seed, parent_key, expected_source, Cut(cut), intent)`.
 `Cut(cut)` selects `ForkAt::Cut`. See [Place Store](/docs/place-store/#cross-place-exact-version-forks) for the return values and selectors.
 
 The child receives a separately resealed copy of the selected data with its own Store identity and commit history. Inherited intents stay inert, so a fork cannot send on or fence its origin's call streams.

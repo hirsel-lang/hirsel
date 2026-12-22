@@ -309,16 +309,26 @@ operations of a `Places` grant. Forking through `ensure_from` additionally requi
 [explicit class approval](launch.md#ensure_from); it confers no Store or backup grant. Their provider is the platform host that granted the class, reached
 through the launcher's `places` service. Each waits, and its issue and delivery pass the
 replay point ([CAP-8](#cap-8-the-replay-point)). [Place classes](launch.md#place-classes)
-states what each one answers. A Published class adds `places.publish`, `places.publication` and `places.upgrade`, which
-are provider operations of the same grant, and the narrowing `places.on`
-([Published classes](launch.md#published-classes)). `publish` takes
-source and `on` takes the hash of a recipe the host admitted itself, so the sentence below
-still holds: no operation takes a recipe or a grant the host did not check.
+states what each one answers. A Published class adds `places.publish`, `places.publication`
+and `places.upgrade`, which are provider operations of the same grant
+([Published classes](launch.md#published-classes)). `publish` takes source and `upgrade`
+takes the hash of a recipe the host admitted itself, so the sentence below still holds: no
+operation takes a recipe or a grant the host did not check.
+
+`places.ref` makes a `Ref[A, R]` from a grant that allows `Refer`. A `Ref` parameter is
+granted one directly. `call`, `revoke`, `delegate` and `withdraw` are provider operations
+of the `Ref` ([Place references](launch.md#place-references)).
 
 ```hirsel signatures core/places
 pub opaque type Places
 pub opaque type Seed
 pub opaque type PlaceKey: codec + key + send
+pub opaque type Ref[A: codec, R: codec]: send
+pub type CallStart: codec + send = RunningOnly | Wake
+pub type Right: key + send = Call | Wake | Delegate
+pub type CallError: codec + send = Denied | Gone | Busy | Deadline | TooLarge | Malformed | Unavailable | Failed | InDoubt
+pub type Room: codec + key + send = Process | Packed
+pub type Intent: codec + send { generation: u64, operation: Inline[u8, 16] }
 pub type Reach: codec + send { place: PlaceKey, base: String }
 pub type Child: codec + send { key: Bytes, reach: Reach }
 pub type Inspection: codec + send { place: PlaceKey, activation: u64 }
@@ -349,18 +359,24 @@ pub type Fates: codec + send { all: Option[HeldFate], entries: List[EntryFate] }
 ```
 
 ```hirsel signatures core/places
-pub fn ensure(p: Places, key: Bytes, seed: Bytes) -> Result[Ensured, Refused] waits
-pub fn inspect(p: Places, key: Bytes) -> Result[Inspection, Refused] waits
-pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, request_id: Bytes) -> Result[Forked, ForkRefused] waits
-pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, request_id: Bytes) -> Result[CutId, ForkRefused] waits
+pub fn ref[A: codec, R: codec](p: Places, generation: u64, birth: PlaceKey, entry: String) -> Result[Ref[A, R], CallError]
+pub fn call[A: codec, R: codec](r: Ref[A, R], start: CallStart, take arg: A, timeout_ms: u32) -> Result[R, CallError] waits
+pub fn attenuate[A: codec, R: codec](r: Ref[A, R], rights: List[Right], validity_ms: u32, credits: u32) -> Result[Ref[A, R], CallError]
+pub fn revoke[A: codec, R: codec](r: Ref[A, R], timeout_ms: u32) -> Result[(), CallError] waits
+pub fn delegate[A: codec, R: codec](r: Ref[A, R], generation: u64, birth: PlaceKey, rights: List[Right], validity_ms: u32, credits: u32, request: Inline[u8, 16], timeout_ms: u32) -> Result[u64, CallError] waits
+pub fn withdraw[A: codec, R: codec](r: Ref[A, R], grant: u64, timeout_ms: u32) -> Result[(), CallError] waits
+pub fn ensure(p: Places, key: Bytes, seed: Bytes, room: Room, intent: Intent) -> Result[Ensured, Refused] waits
+pub fn inspect(p: Places, generation: u64, key: Bytes, expected: Option[PlaceKey]) -> Result[Inspection, Refused] waits
+pub fn ensure_from(p: Places, key: Bytes, seed: Bytes, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, intent: Intent) -> Result[Forked, ForkRefused] waits
+pub fn resolve_cut(p: Places, parent_key: Bytes, expected_source: PlaceKey, at: ForkAt, mode: CutMode, intent: Intent) -> Result[CutId, ForkRefused] waits
 pub fn append_cut_id_prefix(mut out: Bytes, store_hi: u64, store_lo: u64, branch: u32, boundary: CutBoundary) -> bool noalloc
 pub fn cut_id_bytes(id: CutId) -> Bytes
 pub fn cut_id_of_bytes(raw: Bytes) -> Result[CutId, ForkRefused]
-pub fn remove(p: Places, key: Bytes, expected: PlaceKey) -> Result[(), Refused] waits
-pub fn list(p: Places, after: Option[PlaceKey], limit: u32) -> Result[List[Child], Refused] waits
-pub fn publish(p: Places, tree: Tree, request_id: Bytes, guard: PublicationGuard) -> Result[Published, PublishRefused] waits
-pub fn publication(p: Places, request_id: Bytes) -> Result[Published, PublishRefused] waits
-pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, activation: u64, request_id: Bytes, fates: Fates) -> Result[Moved, MoveRefused] waits
+pub fn remove(p: Places, key: Bytes, expected: PlaceKey, intent: Intent) -> Result[(), Refused] waits
+pub fn list(p: Places, generation: u64, after: Option[Bytes], limit: u32) -> Result[List[Child], Refused] waits
+pub fn publish(p: Places, tree: Tree, guard: PublicationGuard, intent: Intent) -> Result[Published, PublishRefused] waits
+pub fn publication(p: Places, intent: Intent) -> Result[Published, PublishRefused] waits
+pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, activation: u64, fates: Fates, intent: Intent) -> Result[Moved, MoveRefused] waits
 
 pub fn seed_bytes(s: Seed) -> Bytes
 pub fn seed_key(s: Seed) -> Bytes
@@ -377,11 +393,11 @@ base manifest digest.
 constructor: a program gets one only inside a `Reach` or from its own `Seed`
 ([CAP-2](#cap-2-capabilities-are-opaque)). No operation takes a group name, a recipe, a
 grant, a store path, a listener, a tenant or a memory size, so a `Places` reaches only
-children of its own class. `Denied` means the grant was narrowed past this call
+children of its own class. `Ref` is plain and `send`. It has no codec, so a program cannot
+store one or send one to another Place: `delegate` is the only way to give another birth a grant. `Denied` means the grant was narrowed past this call
 ([CAP-7](#cap-7-attenuation)). `Unavailable` means the host gave no answer. The call changed
 the catalog or it did not, and calling again with the same arguments is safe. `InDoubt`
-means the same for a call the owning Hub forwarded and whose answer was lost
-([Child calls to the Hub](launch.md#child-calls-to-the-hub)). `Busy` means the host
+means that the request was sent and its answer was lost. Repeat it with the same `Intent`. `Busy` means the host
 refused the call for now, and `RequestTooLarge` that the request exceeds the frame the
 `places` stream carries.
 
@@ -425,35 +441,30 @@ and returns its unlent remainder to its nearest live ancestor. Returning a lent 
 helper spawned with `task.spawn_unit_on` is joined or cleaned is a refund of previously lent
 capacity, never a widening.
 
-`ensure_only` excludes removal, copying, upgrade, staging and publication.
-`without_fork` excludes copying and cut resolution. An excluded call answers `Error(Denied)` before any frame is sent.
+`places.restrict` keeps only the listed operations of the ones a grant already allows.
+`ensure_only` keeps `Ensure` and `List`. An excluded call answers `Error(Denied)` before any
+frame is sent. `Refer` allows `places.ref`, `Link` allows `places.wire`, and `List` also
+allows `inspect`.
 `within` keeps only application keys that start with `prefix`. This applies to both the
 new and parent keys of `ensure_from`; it also applies to `inspect`, `resolve_cut`, `ensure`, `remove`, `upgrade`
 and the children returned by `list`. Narrowing twice keeps both prefixes and never
-restores a dropped operation. The prefix is a byte prefix and the test knows nothing of how a
+restores a dropped operation. Publication, staging and service operations name no key, so
+they answer `Error(Denied)` through a grant narrowed by `within`. The prefix is a byte prefix and the test knows nothing of how a
 key was built, so a caller that builds composite keys must make them prefix-free: with
 keys of the form tenant id followed by session id, `within(sessions, "ab")` also reaches
 the sessions of tenant `abc`. In `hirsel.ai/tenants@1`, keys are built only by `keys.join`, which
 writes each component length-prefixed, and `keys.prefix` returns the encoded leading
-components to narrow by ([TEN-1](tenants.md#ten-1-keys)). `on` keeps one template of a
-[Published class](launch.md#published-classes). Narrowing to two different templates
-leaves no permitted operations. Every call, including `remove`, then answers `Error(Denied)`
-without a host effect, as `upgrade` does through a grant with no template. A Published class
-requires `.on` for `ensure_from`; the host checks current and historical template scope.
-`in_pool` keeps one manager partition: a label of 1–64 bytes of `[a-z0-9][a-z0-9_-]*`,
-compared without trimming or case folding. Every request through the narrowed grant
-names it, and every later narrowing keeps it. Narrowing again to the same label changes
-nothing. An invalid label, a second different label or an `in_pool` of a delegated grant
-leaves a grant that answers `Error(Denied)` to every call before any frame is sent, and so
-does `publish` through a partition. The host seats a partition only for a `ScopedPool` class birth; any other
-class answers `Denied` to a partitioned request. A `Seed` has no narrowing.
+components to narrow by ([TEN-1](tenants.md#ten-1-keys)). A `Seed` has no narrowing.
+
+`places.attenuate` makes a weaker `Ref` with fewer rights, a shorter life or fewer
+unanswered calls. Revoking a `Ref` closes it and every `Ref` made from it, and leaves the
+one it came from open ([Place references](launch.md#place-references)).
 
 ```hirsel signatures core/places
+pub type Operation: key + send = Ensure | List | Remove | Publish | Upgrade | Fork | Expose | Grant | End | Status | Control | Link | Refer
+pub fn restrict(p: Places, operations: List[Operation]) -> Places
 pub fn ensure_only(p: Places) -> Places
-pub fn without_fork(p: Places) -> Places
 pub fn within(p: Places, prefix: Bytes) -> Places
-pub fn on(p: Places, template: Template) -> Places
-pub fn in_pool(p: Places, partition: String) -> Places
 ```
 
 ### CAP-8: The replay point

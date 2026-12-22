@@ -119,7 +119,8 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Socket`, `ReadHalf`, `WriteHalf`, `Listener`, `UdpSocket` ([NET-16](net.md#net-16-udp-sockets-and-batches)), `SharedReceive` ([NET-20](net.md#net-20-shared-receives)) | resource, mechanical | `send` | 8 | resource |
 | `UnixListener`, `UnixDatagram` ([NET-13](net.md#net-13-unix-streams), [NET-14](net.md#net-14-unix-datagrams)), `Proc` ([EXEC-3](exec.md#exec-3-spawn)) | resource, mechanical | `send` | 8 | resource |
 | `Dir`, `Net`, `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Telemetry`, `TelemetrySource` ([CAP-11](capabilities.md#cap-11-the-telemetry-sink)), `Compiler` ([PACK-1](packing.md#pack-1-trust)), `Handover` ([NET-21](net.md#net-21-live-tcp-handover)) | plain | `shareable`, `send` | 8 | capability |
-| `Places`, `Seed`, `ServingEntry`, `Hub[A, R]`, `ChildCall[A, R]` ([CAP-4](capabilities.md#cap-4-entry-grants)) | plain | `shareable`, `send` | 8 | capability |
+| `Places`, `Seed`, `ServingEntry` ([CAP-4](capabilities.md#cap-4-entry-grants)) | plain | `shareable`, `send` | 8 | capability |
+| `places.Ref[A, R]` ([CAP-4](capabilities.md#cap-4-entry-grants)) | plain | `send` | 8 | capability |
 | `Cores` ([CONC-15](tasks.md#conc-15-units)) | resource, mechanical | `send` | 8 | capability |
 | `Code[F]`, `CodeSlot[F]` ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)) | resource, mechanical | `send` | 8 | resource |
 | `Secret[T]` ([TLS-5](tls.md#tls-5-secrets)) | resource, mechanical | `send` | 8 | resource |

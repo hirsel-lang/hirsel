@@ -384,7 +384,7 @@ A Place has durable state and named entries. Use `hirsel new notes --place` to c
 one and `hirsel dev` from the package directory to serve it locally. Declare multi-member
 composition and deployment policy in `app.hirsel` (with authority ceilings in `hirsel.hdata`).
 A `Places` capability admits calls to
-configured places. `places.ensure_from(p, key, seed, parent_key, expected_source, at, request_id)`
+configured places. `places.ensure_from(p, key, seed, parent_key, expected_source, at, intent)`
 accepts `Latest`, `Version(u64)`, `At(u64)`, or `Cut(CutId)` as the `ForkAt`
 selector. Resolve a cut with `places.resolve_cut`.
 [Place guide](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

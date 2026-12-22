@@ -2090,7 +2090,7 @@ store. Grants are approved per group at each deploy.
   pays for both. Each group has its own Store and grant bindings. A class
   child's Room governs process sharing ("The class line" below). Ordinary wire calls
   between groups follow the callee's `Caller` policy (RUNNER-SPEC rule 13). A class child
-  with an approved called grant can also call its owning Hub ("Child calls to the Hub").
+  with an approved `Ref` can also call the entry it names ("Place references").
 - **What an untrusted author submits.** An author whom the operator has not named a trusted
   publisher submits source only. The platform publishes that source itself with the normal
   checker, under its own compiler caches and package images and the limits of "Authority"
@@ -3510,12 +3510,10 @@ class's selected template, it also selects which admitted recipe the child runs.
 
 #### `ensure_from`
 
-`places.ensure_from(p, key, seed, parent_key, expected_source, at, request_id)` registers a named sibling in the same
+`places.ensure_from(p, key, seed, parent_key, expected_source, at, intent)` registers a named sibling in the same
 class. The operator must explicitly approve copying retained state between the class's children
-(`fork`, off when omitted). A change holds for approval. A Published class also
-requires `places.on` for the source's current template and the selected historical release.
-Both application keys must satisfy all grant prefixes and the class key-size bound.
-A parent outside template scope is indistinguishable from a missing parent.
+(`fork`, off when omitted). A change holds for approval. Both application keys must satisfy all grant prefixes and the class key-size bound.
+A parent outside the grant's prefix is indistinguishable from a missing parent.
 
 `Latest`, `Version(v)`, `At(unix_ms)` and `Cut(id)` select a boundary; `Latest`,
 `Version(v)` and `At(unix_ms)` select main (branch 0), while `Cut(id)` selects the exact
@@ -3550,7 +3548,7 @@ pinned intent keeps its refusal under the same key and cannot silently select ag
 The caller and native attenuation are defined here; hosts must not enable classes for
 forking until the trusted Hub handoff, Store foundation and seating path are available.
 
-`places.resolve_cut(p, parent_key, expected_source, at, mode, request_id)` (management request tag 7) resolves a
+`places.resolve_cut(p, parent_key, expected_source, at, mode, intent)` (management request tag 7) resolves a
 selector on `parent_key` into a fixed 101-byte little-endian `CutId` carrying the Store
 identity, branch, `CutBoundary` (`source_kind` 0 backup or 2 Place; 1 is retired) and
 32-byte root commitment over the signed base manifest (`cut_id_bytes` / `cut_id_of_bytes`).
@@ -3558,7 +3556,7 @@ identity, branch, `CutBoundary` (`source_kind` 0 backup or 2 Place; 1 is retired
 bounded Fleet GC root (refused with `Unsupported` until GC pins land). `resolve_cut` follows
 the same narrowing as `ensure_from`, and under recording both tag 7 and `ForkAt` selector 3
 fail closed with `Unavailable` before send. Retry an ambiguous answer with the original
-source birth, selector, mode and request ID. The receipt returns the selected cut after
+source birth, selector, mode and `Intent`. The receipt returns the selected cut after
 source retirement. An `EvaluateOnly` receipt does not extend retention. On a Bucket host,
 the reader requires checkpoint custody for the source tenant. A missing custody record
 returns `Unsupported`, including in local dev. If the source retires before selection,
@@ -3602,15 +3600,19 @@ empty registry, so no child of the new class shares a name with a child of the o
 
 #### `ensure`
 
-`ensure(p, key, seed)` is one transaction of the Hub's Store, answered directly by the Hub's
+`ensure(p, key, seed, room, intent)` is one transaction of the Hub's Store, answered directly by the Hub's
 runner without relaying to the Catalog:
 
 | The Hub's Store has | Answer | Effect |
 |---|---|---|
 | no registration for the application key | `Ok(Created(reach))` | advance the class counter, index the key, write the live child and charge it in one commit |
-| a `Live` row with the same seed digest | `Ok(Exists(reach))` | none |
-| a `Live` row with a different seed digest | `Error(Conflict)` | none |
+| a `Live` row with the same room and seed digest | `Ok(Exists(reach))` | none |
+| a `Live` row with a different room or seed digest | `Error(Conflict)` | none |
 | no row, and the class at its bound | `Error(Full(Class(n)))` | none |
+
+`room` is `Process` or `Packed`, and the first `ensure` fixes it for the birth. `intent` holds
+the nonzero generation of the namespace and a 16-byte operation identity. A program that
+retries sends the same `Intent`.
 
 The seed digest is SHA-256 of the seed bytes. A key or seed over its size setting is
 refused before the Store is read. Tenant group bounds are checked when the child's first
@@ -3626,16 +3628,16 @@ arrival fills the Catalog's cache row (`HostChild` -> `PlaceChild`).
   arrival (`sought` -> `HostChild` -> `PlaceChild`), in the same transaction that asks Fleet
   for a Place on a bucket host.
 - **Retrying creation.** A manager that lost the answer can repeat the same `ensure` and
-  gets `Exists` with the same `Reach` if the row survived. Delegated calls can report
-  `InDoubt` ("Child calls to the Hub").
+  gets `Exists` with the same `Reach` if the row survived. A request whose answer was lost
+  after it was sent reports `InDoubt`.
 - **The seed binds once.** The first `ensure` fixes the seed. No operation replaces it.
 - **A new birth has a fresh identity.** After removal, ensuring the same application key
   creates a new PlaceKey, route and empty Store. A bucket seat receives a new Fleet
   Place number and prefix. The old route continues to answer 404 and the terminal head
   at the old prefix remains final.
 
-`list(p, after, limit)` answers up to `limit` children of the class in ascending
-`PlaceKey` order, starting after `after`. It names registered children only, never a
+`list(p, generation, after, limit)` answers up to `limit` children of the class in
+application key order, starting after the key `after`. It names registered children only, never a
 retiring or removed one. It reads one committed catalog state and wakes no child.
 
 #### Front route
@@ -3680,77 +3682,54 @@ wake rules apply to authorized routes that permit wake:
 The owner of the Place route agreed these three on 2026-12-01. They change one earlier
 rule of that route: a registered cold Place used to answer 404 or 503.
 
-Front traffic remains subject to the application's `Caller` policy. A serving Hub can
-instead call a `FromHub` entry of its own registered child through an approved `ChildCall`
-slot. Runner authenticates the owning Hub and both births on private host channels; this
-operation does not use `Reach.base` or `Net`.
+Front traffic remains subject to the application's `Caller` policy. A Place can
+instead call an entry of another birth through a `Ref`, which does not use `Reach.base` or
+`Net`.
 
-#### Child calls to the Hub
+#### Place references
 
-For either code source the operator can approve calls to the Hub in the class ceiling.
-`Hub(parameter: "vendor", entry: "complete")` binds the child's typed `places.Hub[A, R]`
-parameter to one host-only entry of its owning Hub. The Hub registers that entry with
-`runner.hub_entry` and includes its exact entry key in a bounded call mint. The host checks
-the entry and both codec schemas against the ceiling, the template request and the serving
-assignment. Preview names the source class, parameter and types, owning Hub, destination
-and call bounds. A child can send anything it can read and receive anything the Hub returns.
+A `places.Ref[A, R]` names one entry of one birth in one namespace generation. The same type
+serves every direction of a call. The operator grants one with
+`Ref(parameter: "vendor", entry: "complete")`, and a program with a `Places` grant that
+allows `Refer` makes one with `places.ref(p, generation, birth, entry)`. Making a `Ref`
+sends nothing. Its first use confirms the claim, so a wrong entry, codec or birth answers
+there. A `Ref` never moves to the newer birth of a key that was removed and created again:
+it answers `Gone`.
 
-`places.hub_call` sends one bounded request and gets one bounded reply through the
-child's execution-bound `places` stream. The Catalog derives the caller from the accepted
-serving generation and supplies its birth `PlaceKey` to the Hub separately from the
-application arguments. The Hub checks the live birth and the entry grant before dispatch.
-The application still decides what that birth may do. A cold Hub can wake for the call.
-If the host cannot establish whether a dispatched call completed, it returns `InDoubt`
-without retrying it. Only a serving assignment can confer a called grant, and `Seed`
-access requires its own installed grant.
+`places.call(r, start, take arg, timeout_ms)` sends one bounded request and returns
+`Result[R, places.CallError]`. `start` is `RunningOnly` or `Wake`. The argument and the reply
+each have a 65,536-byte maximum. Zero timeout returns `Deadline`, and longer timeouts are
+capped at 10 seconds, including the wake. An attachment has eight outstanding slots; a full
+window answers `Busy` before the request is sent. The launcher stamps the caller's birth
+from the attachment. No frame names it, and the callee receives it apart from the argument.
 
-`places.hub_call(slot, take arg, timeout_ms)` returns `Result[R, places.HubError]`
-and waits. `places.child_call(slot, expected, start, take arg, timeout_ms)` uses a
-separate, class-bound outgoing slot of the serving Hub. Its target is the expected
-birth, never a name resolved to the newest child. Both operations share one source
-window on the execution-bound attachment (`ServingFields.source_window: u32le`,
-installed by the host; default 8, range 1–32). Management traffic does not consume
-a call slot. A full window refuses a new issue with `Busy` before dispatch.
+`InDoubt` means that the whole request was sent and no answer arrived. The callee may have
+run it. Nothing repeats the call, so a retry of an effect needs the application's own
+durable operation ID. A failure in an admitted handler can return `Failed` after an effect.
+Cancellation keeps the slot and the credit until an answer.
 
-Every call frame starts with `u64le(body length)`. Within the body, `id` and
-`slot` are `u64le`, `ms` is `u32le`, `registration` is `u64le`, and `field(A)` is `u64le(len) ‖ A`:
-
-| Body | Meaning |
+| Right | Allows |
 |---|---|
-| `09 ‖ id ‖ slot ‖ ms ‖ field(A)` | Child → Hub, including delegated Places |
-| `0a ‖ id ‖ slot ‖ ms ‖ start:u8 ‖ birth:41 ‖ field(A)` | Hub → child; `0` running only, `1` allow wake; canonical ASCII birth |
-| `0b ‖ id` | Cancel one exchange; not proof its worker stopped |
-| `0c ‖ id ‖ ms:u32 ‖ birth:41 ‖ field(base) ‖ designation ‖ policy:u8` | Child → launcher: a same-host link to `birth`; shares the `09`/`0a` ids, window and `0b` |
-| `80 ‖ id ‖ status:u8 ‖ payload` | Complete only this exchange; only success (`00`) carries bytes |
-| `80 ‖ id ‖ 00 ‖ 00`, `‖ 00 ‖ 01 ‖ registration ‖ token:16`, `‖ 00 ‖ 02 ‖ registration` | Answer to `0c` only: Public, Tier 0, or Tier 1 with exactly one descriptor; else one of `3 4 5 10 20` |
-| `81 ‖ offer ‖ kind ‖ carrier ‖ registration ‖ source ‖ [token:16]` | Launcher → holder: an inbound link (kind `00` Wire, `01` Lifecycle; carrier `01` Tier 0 with token, `02` Tier 1 with one descriptor; source `00` Hub, `01 ‖ birth:41`, `02` host); never answered |
+| `Call` | a call to a birth that is running |
+| `Wake` | with `Call`, a call that may start the birth |
+| `Delegate` | a durable grant of part of the reference to another birth |
 
-The launcher answers a `0c` in two steps. It first relays `0c ‖ end_ns ‖ birth ‖ field(base) ‖
-designation` to the host as `PlacesAsked`. The Hub's scope check answers `00` when the
-link is admitted, or one of `3 4 5 10 20`. Any other answer, including `00 00` or
-`00 01`, is `5`, because only the Front directory names a holder. The launcher keeps the policy on the numbered request through both steps.
-After scope approval, policy `00` (PublicOnly) returns `00 00` immediately.
-For `01` (SamePack) and `02` (AnyHostLink) the launcher
-orders the ingress `Link(5, ticket, end_ns, birth)` (see "Ingress rights"), and the
-directory's `Linked` answer becomes the caller's `80`. For SamePack the launcher returns Public unless the same PackHost holds
-both children. This decision precedes any holder offer or socket creation. A matching
-pack gets a fresh Tier 0 token. Only the explicit AnyHostLink carrier probe can receive
-a Tier 1 socket for a separate holder. Other policy bytes are invalid. With no ready ingress, or when the ingress is lost before it answers,
-the caller hears `5`. A cancel or the cutoff still answers `20` at once, and a later
-answer is stale.
+`places.attenuate(r, rights, validity_ms, credits)` makes a weaker `Ref`. Credits bound the
+unanswered calls of a `Ref` and everything made from it. Zero validity or credits adds no
+limit of that kind. `places.revoke(r, timeout_ms)` closes the `Ref` and its descendants at
+once, and its parent and siblings keep working. `Ok` means that every request already sent
+through them was answered. After `Deadline` or `InDoubt` the `Ref` is still closed, and
+revoking again waits again.
 
-IDs start at 1 on each attachment, advance in issue order, and never repeat or
-wrap. Replies may arrive out of order; a cancellation or timeout on one ID cannot
-complete another. Source, target and byte credits survive possible dispatch until
-positive completion or fence. The caller does not supply a window or a principal.
+`places.delegate` gives another birth a durable grant and answers its number. It needs
+`Delegate` and a `Ref` that was not attenuated. Validity is 1 to 300,000 ms and credits are
+nonzero. `request` is a 16-byte operation identity: reuse it to ask again after `InDoubt`.
+`places.withdraw` ends that grant and everything delegated from it.
 
-The request carries one canonical argument. The argument and successful reply each have a 65,536-byte
-maximum. The entry may declare a smaller reply limit. Zero timeout returns
-`Deadline`. Larger timeouts are capped at 10 seconds, including the wake. A
-failure in an admitted handler can return `Failed` after an effect. An explicit
-retry of an effect needs the application's own durable operation ID.
+The [native shell reference](../../runtime/hirsel-direct-shells/README.md#place-references)
+specifies the frames.
 
-`places.wire(p, n, reach, policy, room)` returns `Result[places.WireOpen, places.HubError]` and
+`places.wire(p, n, reach, policy, room)` returns `Result[places.WireOpen, places.CallError]` and
 waits. `WireOpen` is `Linked(PlaceWire)` or `Public`. The host first checks, before it
 writes a byte, that `n` permits the public route of `reach.base`. The Hub's registry then
 checks that `reach.place` lies inside `p`'s scope and that `reach.base` equals the base it
@@ -3778,45 +3757,37 @@ it all count against the room of their direction. At the run's end every link
 closes without waiting on its peer, and its carrier threads are joined, so every charge is
 refunded before the run's limits retire.
 A re-registration, stop, move or revocation closes the link, and the next `wire` resolves
-again. On the holder's side, `places.accept(a: Args, room: u64)` returns
-`Result[places.Inbound, places.HubError]` and waits for the next link the launcher offered
-this serving run. `a` is the run's own `Args`, so an inbound link reaches only the run
+again. On the holder's side, `places.accept(entry: ServingEntry, room: u64)` returns
+`Result[places.Inbound, places.CallError]` and waits for the next link the launcher offered
+this serving run. `entry` is the run's own entry, so an inbound link reaches only the run
 that holds it. The accepting task pays `places.link_bytes(room)` for each accepted link,
 as `wire` does. A run that is not serving answers `Denied`. `Inbound` carries the
 `PlaceWire`, its `LinkKind` (`WireLink` or `LifecycleLink`), the holder's registration and
 the launcher-stamped `LinkSource` (`SourceHub`, `SourceChild(PlaceKey)` or `SourceHost`).
 An image that reaches `PLACE_LINK_ACCEPT` records `accepts_place_links` in its release
 recipe's launch facts, and admission refuses a recipe whose fact differs from its
-closure. The launcher then passes it the `places` stream even without a `Places`, `Seed`,
-`Hub` or `ChildCall` grant, and a run without the fact refuses the stream. Host operations 225–229 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`,
+closure. The launcher then passes it the `places` stream even without a `Places`, `Seed`
+or `Ref` grant, and a run without the fact refuses the stream. Host operations 225–229 (`PLACE_LINK_OPEN`, `PLACE_LINK_SEND`, `PLACE_LINK_RECV`,
 `PLACE_LINK_ACCEPT`, `PLACE_LINK_CLOSE`) open a link, carry one protocol frame each,
 accept one and close one or both sides (mask `1` inbound, `2` outbound, `3` both).
 Closing never waits or allocates, and closing a closed side does nothing.
-Host operation 168 (`PLACE_HOSTED`) needs no grant. It takes the run's serving entry and
-exactly one kind-21 hosted application frame, sends it on the run's own `places` stream,
-and refuses every other frame without sending it.
 
-`Places(parameter: "sessions", class: "session_pool")` uses that same call path to
-the Hub's registry. The source template needs the reviewed binding and the target
-class must approve the requested operation in its [delegation policy](app.md).
-The first delegated edge consumes one level of depth. A further edge needs
-`Delegate` and cannot add rights. Replacing a birth changes the principal.
+`Places(parameter: "sessions", class: "session_pool")` gives a child a delegated grant in
+another approved class of its Hub. The target class must approve the requested operation in
+its [delegation policy](app.md). The first delegated edge consumes one level of depth. A
+further edge needs `Delegate` and cannot add rights. Replacing a birth changes the principal.
 Revoking an issuer fences new work through it. The Hub retains its independent
 children and their charges until it explicitly retires them.
 
-`places.delegated_prefix` returns the canonical length-prefixed `PlaceKey` of the
-calling birth. Keys are absolute and must append at least one complete canonical key
-component ([TEN-1](tenants.md#ten-1-keys)). Both keys of a copy must satisfy the
-same restrictions. `within` and `on` can only narrow a grant. A Published target
-requires an admitted template for `ensure`. The registry checks an existing row's
-selected template before returning `Exists`. `Created` requires a positive durability
-acknowledgement. Loss of confirmation can leave the outcome `InDoubt`.
+Keys are absolute and must start with the prefix of the delegated grant. Both keys of a copy
+must satisfy the same restrictions. The registry checks an existing row before returning
+`Exists`. `Created` requires a positive durability acknowledgement. Loss of confirmation
+leaves the outcome `InDoubt`.
 
-`List` also permits scoped inspection. Resolving a cut needs `Fork`, and creating
-a copy needs both `Fork` and `Ensure`. Class-wide staging and publication require
-their own rights and refuse any additional key, partition or template restriction.
-Upload handles and publication reuse are scoped to the issuing birth. A copied
-child receives its own approved bindings.
+`List` also permits inspection. Resolving a cut needs `Fork`, and creating a copy needs both
+`Fork` and `Ensure`. Staging and publication require `Publish` and refuse a grant with a key
+prefix. Upload handles and publication reuse are scoped to the issuing birth. A copied child
+receives its own approved bindings.
 
 #### Cold children
 
@@ -3930,8 +3901,7 @@ child's public origin is a loopback origin of its own birth.
 
 **The operations.** A Published class can stage files and package roots, publish templates and upgrade children.
 Staging and publication require class-wide authority. A prefix (including an empty
-prefix), selected template or partition excludes both operations, including reuse
-of a cached publication.
+prefix) excludes both operations, including reuse of a cached publication.
 
 ```text
 pub opaque type Template: codec + key + send
@@ -3945,17 +3915,16 @@ pub type PublishRefused: codec + send = Uncompiled(String) | Conflict | Gone | I
 pub type Moved: codec + send = Moved | Current
 pub type MoveRefused: codec + send = Unpublished | Unsettled(Bytes) | Failed(String) | Gone | Denied | Full(Limit) | Busy | Unavailable | Conflict | InDoubt
 
-pub fn begin_assets(p: Places, manifest: AssetManifest) -> Result[Upload, PublishRefused] waits
+pub fn begin_assets(p: Places, generation: u64, manifest: AssetManifest) -> Result[Upload, PublishRefused] waits
 pub type PackageRoot: codec + send { root: Inline[u8, 32], len: u64 }
-pub fn begin_packages(p: Places, roots: List[PackageRoot]) -> Result[Upload, PublishRefused] waits
+pub fn begin_packages(p: Places, generation: u64, roots: List[PackageRoot]) -> Result[Upload, PublishRefused] waits
 pub fn finish_packages(p: Places, upload: Upload) -> Result[(), PublishRefused] waits
 pub fn need(p: Places, upload: Upload, cursor: u64) -> Result[AssetPage, PublishRefused] waits
 pub fn put(p: Places, upload: Upload, digest: Inline[u8, 32], offset: u64, chunk: Bytes) -> Result[(), PublishRefused] waits
 pub fn finish_assets(p: Places, upload: Upload) -> Result[AssetSet, PublishRefused] waits
-pub fn publish(p: Places, tree: Tree, request_id: Bytes, guard: PublicationGuard) -> Result[Published, PublishRefused] waits
-pub fn publication(p: Places, request_id: Bytes) -> Result[Published, PublishRefused] waits
-pub fn on(p: Places, template: Template) -> Places
-pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, activation: u64, request_id: Bytes, fates: Fates) -> Result[Moved, MoveRefused] waits
+pub fn publish(p: Places, tree: Tree, guard: PublicationGuard, intent: Intent) -> Result[Published, PublishRefused] waits
+pub fn publication(p: Places, intent: Intent) -> Result[Published, PublishRefused] waits
+pub fn upgrade(p: Places, key: Bytes, expected: PlaceKey, template: Template, activation: u64, fates: Fates, intent: Intent) -> Result[Moved, MoveRefused] waits
 ```
 
 An assetless `Template` names its admitted recipe's 32-byte digest. A template with files
@@ -3988,25 +3957,16 @@ the runner. `Limit` gains
 is `01 ‖ kind ‖ u64le(bound)` with kinds 0–14 in declaration order (`Pools` is 13, a
 `ScopedPool` class's distinct registered partitions, and `AssetBytes` is 14); the host refuses any other kind.
 
-`on(p, template)` narrows the grant to one template
-([CAP-7](capabilities.md#cap-7-attenuation)). It asks the host nothing. Through the
-narrowed grant, `ensure` registers children on that template, `upgrade` moves a child to
-it, and `list`, `inspect` and `remove` can reach only children that run it. `ensure` and
-`upgrade` through a Published grant that is not narrowed answer `Error(Denied)`, and so does
-every operation through `on` of a Pinned class's grant. `publish` through a Pinned class's
-grant answers `Error(Denied("the class pins its code"))`. Narrowing twice keeps both
-templates, as `within` keeps both prefixes: through `on` of two different templates,
-`ensure`, `list` and `upgrade` answer `Error(Denied)` without a host effect, and so does
-`upgrade` through a grant with no template. `within` limits the key of `upgrade` as it
-limits `ensure`'s.
+`publish` through a Pinned class's grant answers
+`Error(Denied("the class pins its code"))`, and `upgrade` answers `Error(Denied)`.
 
 **`publish`.** The Hub supplies source and an optional staged file set. It never supplies a recipe, a
 code object, an image or a verdict ("What an untrusted author submits"), and the grant
 list in its tree is a request the host checks, never a statement the host trusts.
 
-The Hub chooses a fresh 16-byte request ID and retains it with the exact tree and
+The Hub chooses an `Intent` with a fresh 16-byte operation and retains it with the exact tree and
 guard. An installed Hub supplies `Installed(revision)` with its 32-byte installation
-head. An ordinary Hub supplies `None`. Inside the tag 5 field, the ID precedes one
+head. An ordinary Hub supplies `None`. Inside the tag 5 field, the operation precedes one
 byte selecting ordinary publication (0), installed publication (1, followed by
 the revision), or readback (2, no further bytes). A submission continues with the
 length-prefixed asset handle and tree.
@@ -4014,7 +3974,7 @@ length-prefixed asset handle and tree.
 Before dispatch the Catalog durably records the intent digest, Hub birth and
 activation, issuer, class birth and line, installation guard, toolchain, package
 roots and file generation. One unresolved request excludes another publication
-of that class and a successor installation. `places.publication(p, request_id)`
+of that class and a successor installation. `places.publication(p, intent)`
 returns `Gone` for an unknown ID, `InDoubt` for pending work, or the recorded
 answer. A different Hub, issuer or birth cannot use the receipt. Replay the
 identical request to resume pending admission. A changed request conflicts.
@@ -4054,8 +4014,8 @@ Each admission uses the following checks.
    `Error(Red(rows))`. A lost gate answers `Error(Unavailable)`.
 4. **The recipe.** The host checks each verified binding of R against the approved valued
    ceiling. A `Places` parameter requires a matching delegated binding to another approved
-   class of this Hub. A typed `Hub` parameter requires its approved entry and schemas
-   ("Child calls to the Hub"). A root limit over the class's `memory_bytes` answers
+   class of this Hub. A `Ref` parameter requires its approved entry and schemas
+   ("Place references"). A root limit over the class's `memory_bytes` answers
    `Error(Full(Memory(n)))`.
 5. **The image.** The launcher assembles R. An image over [`host.places.image_bytes`](../launch-settings.md#host-places-image-bytes)
    answers `Error(Full(ImageBytes(n)))`. For a packed image, the serving pool's mask must admit its
@@ -4083,14 +4043,13 @@ operation that names a dropped template answers `Error(Unpublished)`, and publis
 tree again under a fresh request ID gives the same `Template`. The class's templates are roots of the launcher's
 collection ("Collect") beside `groups`, `deploys` and `pins`.
 
-**`ensure`.** Through `on(p, template)`, `ensure` is the transaction of "`ensure`" with
-one more row: a template the class does not hold answers `Error(Unpublished)` and changes
-nothing. The child's group row names the template's assembly and file generation. An upgrade that changes the generation starts a replacement with its own directory descriptor, including in a pool. A template is no
-part of a child's identity, and `ensure` never moves a child: of an existing key it
-answers `Exists` only through the template the child runs and `Denied` through any other,
-as `list` names only that template's children.
+**`ensure`.** `ensure` of a class that holds no template answers `Error(Unpublished)` and
+changes nothing. The child's group row names the template's assembly and file generation. An
+upgrade that changes the generation starts a replacement with its own directory descriptor,
+including in a pool. A template is no part of a child's identity, and `ensure` never moves a
+child to another one.
 
-**`upgrade`.** `upgrade(on(p, template), key, expected, activation, request_id, fates)` moves one child to `template`:
+**`upgrade`.** `upgrade(p, key, expected, template, activation, fates, intent)` moves one child to `template`:
 
 | The catalog has | Answer |
 |---|---|
@@ -4237,15 +4196,15 @@ build. The Hub's publish step turns one proposal into one template and one move:
    `grants` the tree asks for, and every file. The workspace includes its `hirsel.lock`,
    and each root the lock pins must be one of the line's `package_roots` or be supplied
    through class-scoped package staging and proven pure by the build.
-2. **Publish.** It calls `places.publish(p, tree, request_id, guard)`. One tree gives one `Template`, and a
+2. **Publish.** It calls `places.publish(p, tree, guard, intent)`. One tree gives one `Template`, and a
    tree the class holds answers from the class row, so a step that runs again after a
    crash or a lost answer compiles nothing twice.
 3. **The entries.** It reads `Published.describe` and checks each entry the Hub calls on
    the child: its kind, its identity and both codec fingerprints. A template that lacks
    one, or changes one, settles the proposal Rejected, and no child moves.
-4. **Move.** It calls `places.upgrade(places.on(p, template), key, expected, activation, request_id, fates)`. The Hub saves the
-   `place` and `activation` from `places.inspect(p, key)` with a fresh 16-byte request ID.
-   The same request binds both guards, the target and explicit fates. Reusing the ID with
+4. **Move.** It calls `places.upgrade(p, key, expected, template, activation, fates, intent)`. The Hub saves the
+   `place` and `activation` from `places.inspect(p, generation, key, None)` with a fresh `Intent`.
+   The same request binds both guards, the target and explicit fates. Reusing the operation with
    changed terms gives `Conflict`. A successful retry cannot move a later activation.
 
 The step settles the proposal in a transaction of the Hub's store:
@@ -5268,7 +5227,7 @@ executable these services:
 |---|---|---|
 | resolver | descriptor 4 and `HIRSEL_RESOLVER_INSTANCE` (32 hexadecimal digits) | a `Net` parameter whose grant has a `Resolve` rule; a `Cred` parameter whose STS endpoint is a DNS name |
 | compiler worker | `HIRSEL_LAUNCH_COMPILER` (an absolute path) | a `Compiler` parameter |
-| places | `HIRSEL_PLACES` (the decimal number of an inherited descriptor, a connected Unix stream to the platform host) | `Places`, `places.Seed` or `places.Hub[A, R]` |
+| places | `HIRSEL_PLACES` (the decimal number of an inherited descriptor, a connected Unix stream to the platform host) | `Places`, `places.Seed` or `places.Ref[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |
 | staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hdata](hdata.md#deployment-declarations)) |
 
@@ -5309,10 +5268,10 @@ stream, at descriptor 8 of a Process child or with the packed execution's start 
 host, and relays requests to the platform host (RUNNER-SPEC §14.5 "The places relay").
 Manager operations address classes of the group that holds the grant. A class child with
 `Seed` reads its own seed at startup. A serving execution keeps the stream for an installed
-`places.Hub[A, R]` or delegated `Places` grant, including when it declares no `Seed`.
+`places.Ref[A, R]` or delegated `Places` grant, including when it declares no `Seed`.
 The host resolves those calls from the accepted serving execution and its slot assignment
-("Child calls to the Hub"). The launcher and Catalog each check the installed
-Seed grant for opcode `04`. Recording an execution with installed called slots is
+("Place references"). The launcher and Catalog each check the installed
+Seed grant for opcode `04`. Recording an execution with a `Places` or `Ref` grant is
 refused at startup. A describe or preview child binds no grant and gets no stream.
 `hirsel dev` and `hirsel test` supply the installation's `places_harness` helper. It keeps
 classes and their children in memory with the platform host's catalog code. Each test
@@ -5329,9 +5288,9 @@ example `place_seed: Some(PlaceSeed(key: b"repo", body: b"seed"))`. Both byte st
 are empty when the field is omitted and in dev sessions. At the first seed request the
 harness registers the child with the catalog's `ensure`. Every start reads that row.
 Classes default to `Code::Pinned` in the harness (`publish` answers
-`Denied("the class pins its code")`, and `upgrade` and operations through `places.on` answer
+`Denied("the class pins its code")`, and `upgrade` answers
 `Denied`). A named `TestRun` can select `Code::Published` for specific `Places` parameters
-with `open_places: Some(["apps"])`. Those classes support `publish`, `places.on` and
+with `open_places: Some(["apps"])`. Those classes support `publish` and
 `upgrade` against the harness catalog with an empty grant ceiling. A test with a `Cred`
 parameter whose grant source is `sealed:<name>` can supply its fixture JSON file in its
 named `TestRun` with `sealed_creds: Some([("credential",
