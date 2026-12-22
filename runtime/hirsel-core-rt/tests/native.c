@@ -133,6 +133,42 @@ static void stage(void *ctx) {
     assert(state == 10 && transformed == 4);
 }
 
+static void failed(void *ctx, Outcome r, word site, word requested, word available) {
+    typedef struct Cause { word data, length, cap, site; struct Cause *next; } Cause;
+    extern Cause *hirsel_core_causes_take(void *);
+    extern void hirsel_core_causes_drop(Cause *);
+    Cause *cause = hirsel_core_causes_take(ctx);
+    assert(r.status == 1 && cause && cause->site == site && !cause->next);
+    assert(cause->data == requested && cause->length == available);
+    hirsel_core_causes_drop(cause);
+}
+
+static void served_failures(void *ctx) {
+    typedef struct { word next, id, fields[9], data, len, dst, room, written, reply, secret; } Row;
+    typedef struct { word next, family, lock, reserved[4], closed, id, hand, kind, a, b, boot, length; Row *pending, *held; } Cell;
+    word net = hirsel_core_provide_net(ctx, 1, 0).written;
+    Cell *port = (Cell *)((word *)ctx)[42];
+    assert(net && port->hand == net && !port->pending && !port->held);
+    word reply[7] = {0};
+    byte output[3] = {0}, storage[4] = {0};
+    Row row = {.data=(word)"abc", .len=3, .dst=(word)output, .room=3, .reply=(word)reply};
+    port->pending = &row;
+    word id = hirsel_core_port_next(ctx, net, 0).value;
+    Buffer b = {storage, 2, 4};
+    word buf = (word)&b;
+    assert(id);
+    failed(ctx, hirsel_core_call_payload(ctx, id, 1, buf, 61), 61, 0, 0);
+    failed(ctx, hirsel_core_call_payload(ctx, id, 0, buf, 62), 62, 3, 2);
+    failed(ctx, hirsel_core_call_secret(ctx, id, 0, 63), 63, 0, 0);
+    failed(ctx, hirsel_core_port_fill(ctx, net + 1, id, buf, 64), 64, 0, 0);
+    failed(ctx, hirsel_core_udp_fill_packets(ctx, net, id, buf, 65), 65, 0, 0);
+    failed(ctx, hirsel_core_port_reply(ctx, net + 1, id, 0, 0, 0, 0, 0, 0, 0, 66), 66, 0, 0);
+    assert(!row.written && port->held == &row);
+    assert(!hirsel_core_port_reply(ctx, net, id, 0, 0, 0, 0, 0, 0, 0, 0).status && !port->held);
+    failed(ctx, hirsel_core_call_word(ctx, id, 0, 67), 67, 0, 0);
+    failed(ctx, hirsel_core_port_next(ctx, net + 1, 68), 68, 0, 0);
+}
+
 static byte exercise(void *ctx, word *cfg, byte *result) {
     assert(hirsel_core_args_len(ctx, 0) == 1 && (word)hirsel_core_args_get(ctx, 0, 0) == cfg[1]);
     assert(!hirsel_core_args_get(ctx, 0, 1));
@@ -141,11 +177,12 @@ static byte exercise(void *ctx, word *cfg, byte *result) {
     hirsel_core_contain_leave(ctx, 0x12);
     Outcome process = hirsel_core_provide_process(ctx, 0);
     assert(process.value && process.written && process.written != process.value);
-    assert(hirsel_core_process_trigger(ctx, process.value, 0).status == 1);
+    failed(ctx, hirsel_core_process_trigger(ctx, process.value, 59), 59, 0, 0);
     assert(!hirsel_core_process_trigger(ctx, process.written, 0).status);
     Outcome port = hirsel_core_provide_dir(ctx, 256, 0);
     assert(port.written && !hirsel_core_port_next(ctx, port.written, 0).written);
-    assert(hirsel_core_port_next(ctx, process.written, 0).status == 1);
+    failed(ctx, hirsel_core_port_next(ctx, process.written, 60), 60, 0, 0);
+    served_failures(ctx);
     Outcome clock = hirsel_core_provide_clock(ctx, 100, 7, 0);
     assert(clock.value && !hirsel_core_clock_advance_to(ctx, clock.written, 130, 0).status);
     assert(!hirsel_core_clock_advance_to(ctx, clock.written, 90, 0).status);
