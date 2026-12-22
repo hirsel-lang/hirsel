@@ -2,8 +2,8 @@
 
 Run from the checkout root with a staged CLI and permission to sample a
 child process. The workload reads its PID from its own proc directory.
-The driver checks CPU samples from attach, all eleven readers against a
-spin capture, a self diff, the HTML view, pprof and folded exports, and
+The driver checks CPU samples from attach, a launch with 201 threads and an
+80,000-row function, all eleven readers against a spin capture, a self diff, the HTML view, pprof and folded exports, and
 allocation estimates with a sampling rate of one.
 
 ```bash
@@ -18,6 +18,8 @@ echo "$work"
 cp -R "$d/spin" "$d/alloc" "$work/"
 "$h" build "$d" --frozen --entry local/prof_gate@1/main/workload --grant ReadOnlyDir=/proc/self --grant Stdout --grant Clock -o "$scratch/workload"
 chmod 0555 "$scratch/workload"
+seq 80000 | sed 's/.*/x += &;/' > "$scratch/lines.h"
+cc -g -pthread -I "$scratch" "$d/threads.c" -o "$scratch/threads"
 policy="$scratch/exec.hdata"
 cat > "$policy" <<EOF
 exec_v1.Policy(profiles: [

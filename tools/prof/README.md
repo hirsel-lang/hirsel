@@ -122,13 +122,23 @@ working directory. Use a fresh output name on every platform.
 ## Linux sampling and detached debug
 
 Before opening perf descriptors, the launcher asks the pinned checked reader
-to size one ring per thread and selected event. Launch starts with one thread
-behind the exec gate. Attach counts the target's tasks. Each ring includes a
-metadata page. The planner uses the smaller of 64 MiB and the locked-memory
-allowance, and counts available descriptors after the launcher's open files
-and a rescan slot. New threads must fit with every event at the chosen size.
-An insufficient minimum refuses capture. The kernel can still refuse a
-mapping if other processes have consumed the shared perf allowance.
+to size the rings. A launch opens one ring per online CPU and selected event,
+and every thread of the program shares them. The launcher merges those rings
+by time as it writes the capture. Attach opens one ring per thread and event,
+starting from the target's tasks, and so does a launch whose CPUs do not fit
+at the smallest ring size. Each ring includes a metadata page. The planner
+uses the smaller of 64 MiB and the locked-memory allowance, and counts
+available descriptors after the launcher's open files and a rescan slot. With
+rings per thread, new threads must fit with every event at the chosen size. An
+insufficient minimum refuses capture. The kernel can still refuse a mapping if
+other processes have consumed the shared perf allowance.
+
+With rings per CPU, the kernel counts each thread's sampling period separately
+on every CPU, as it does for `perf record`. A thread can therefore lose up to
+one unfinished period on each CPU it visits. This is negligible for steady
+threads, but totals read low for many threads that each run briefly. In
+frequency mode each of these counts also starts at a period of one, which adds
+small samples at the start. Every sample carries its own period as its weight.
 
 In JSON, `quality.perf_buffers` reports peak concurrent rings, data bytes per
 ring, peak mapped bytes including metadata, the highest pending byte count

@@ -80,13 +80,16 @@ type CuFuncIndex {
     ranges: List[FuncRange],
 }
 
+// `lines` names each line table offset's slot in `programs`. A program holds every
+// row of its unit, so lookups borrow it in place.
 pub type LookupCache {
-    lines: Map[u64, Option[dwarf_line.LineProgram]],
+    programs: List[dwarf_line.LineProgram],
+    lines: Map[u64, Option[u64]],
     cu_funcs: Map[u64, CuFuncIndex],
 }
 
 pub fn new_cache() -> LookupCache {
-    LookupCache(lines: map.new(), cu_funcs: map.new())
+    LookupCache(programs: list.new(), lines: map.new(), cu_funcs: map.new())
 }
 
 type DieRef = UnitRel(u64) | SectionAbs(u64)
@@ -1882,45 +1885,42 @@ fn best_chain_by_walk(idx: DwarfIndex, uidx: u64, pc: u64) -> List[MatchedDie] {
     take best
 }
 
-fn load_line_cached(
-    idx: DwarfIndex,
-    mut cache: LookupCache,
-    uidx: u64,
-) -> Option[dwarf_line.LineProgram] {
+fn line_slot(idx: DwarfIndex, mut cache: LookupCache, uidx: u64) -> Option[u64] {
     let cu = view idx.units[uidx]
-    let Some(sl) = cu.stmt_list else {
-        return None
+    let sl = cu.stmt_list?
+    if let Some(known) = option.copied(map.get(cache.lines, sl)) {
+        return known
     }
-    if let Some(cached) = map.get(cache.lines, sl) {
-        return clone(cached)
-    }
-    let parsed = dwarf_line.parse_unit(
+    let slot = match dwarf_line.parse_unit(
         idx.secs.debug_line,
         sl,
         cu.addr_size,
         cu.comp_dir,
         idx.secs.debug_str,
         idx.secs.debug_line_str,
-    )
-    map.insert(mut cache.lines, sl, clone(parsed))
-    take parsed
+    ) {
+        Some(take parsed) => {
+            list.push(mut cache.programs, take parsed)
+            Some(list.len(cache.programs) - 1)
+        },
+        None => None,
+    }
+    map.insert(mut cache.lines, sl, slot)
+    slot
 }
 
 fn build_resolved_frames(
     idx: DwarfIndex,
     uidx: u64,
     best: List[MatchedDie],
-    line_prog: Option[dwarf_line.LineProgram],
+    line: Option[u64],
     pc: u64,
     mut cache: LookupCache,
-    use_cache: bool,
 ) -> Result[Option[List[ResolvedFrame]], String] {
-    let secs = view idx.secs
-    let units = view idx.units
-    let cu = view units[uidx]
+    let cu = view idx.units[uidx]
 
-    let pc_loc = match line_prog {
-        Some(lp) => dwarf_line.lookup(lp, pc),
+    let pc_loc = match line {
+        Some(slot) => dwarf_line.lookup(cache.programs[slot], pc),
         None => None,
     }
 
@@ -1995,8 +1995,8 @@ fn build_resolved_frames(
         } else {
             let child = view best[frame_idx + 1]
             let cf = match child.attrs.call_file {
-                Some(fi) => match line_prog {
-                    Some(lp) => dwarf_line.file_path(lp, fi),
+                Some(fi) => match line {
+                    Some(slot) => dwarf_line.file_path(cache.programs[slot], fi),
                     None => None,
                 },
                 None => None,
@@ -2034,27 +2034,13 @@ fn build_resolved_frames(
                 Some(du),
             ) = (facts.decl_file, facts.decl_line, facts.decl_unit_idx) {
                 if dl != 0 {
-                    let decl_lp = if du == uidx {
-                        clone(line_prog)
-                    } else if use_cache {
-                        load_line_cached(idx, mut cache, du)
+                    let decl_line = if du == uidx {
+                        line
                     } else {
-                        match units[du].stmt_list {
-                            Some(
-                                sl,
-                            ) => dwarf_line.parse_unit(
-                                secs.debug_line,
-                                sl,
-                                units[du].addr_size,
-                                units[du].comp_dir,
-                                secs.debug_str,
-                                secs.debug_line_str,
-                            ),
-                            None => None,
-                        }
+                        line_slot(idx, mut cache, du)
                     }
-                    if let Some(lp) = decl_lp {
-                        if let Some(path) = dwarf_line.file_path(lp, df) {
+                    if let Some(slot) = decl_line {
+                        if let Some(path) = dwarf_line.file_path(cache.programs[slot], df) {
                             loc_file = Some(clone(path))
                             loc_line = Some(dl)
                             loc_col = facts.decl_col
@@ -2079,36 +2065,30 @@ fn build_resolved_frames(
     Ok(Some(take frames))
 }
 
+// The unit holding `pc` and the slot of its line program.
+fn unit_at(idx: DwarfIndex, mut cache: LookupCache, pc: u64) -> Option[(u64, Option[u64])] {
+    if let Some(uidx) = find_unit_by_ranges(idx.ranges, pc) {
+        return Some((uidx, line_slot(idx, mut cache, uidx)))
+    }
+    for uidx in idx.line_fallback_units {
+        if let Some(slot) = line_slot(idx, mut cache, uidx) {
+            if option.is_some(dwarf_line.lookup(cache.programs[slot], pc)) {
+                return Some((uidx, Some(slot)))
+            }
+        }
+    }
+    None
+}
+
 pub fn find_frames_cached(
     idx: DwarfIndex,
     mut cache: LookupCache,
     pc: u64,
 ) -> Result[Option[List[ResolvedFrame]], String] {
-    if list.is_empty(idx.units) {
+    let Some((uidx, line)) = unit_at(idx, mut cache, pc) else {
         return Ok(None)
     }
-    let mut found_idx = find_unit_by_ranges(idx.ranges, pc)
-    let mut found_line: Option[dwarf_line.LineProgram] = None
-    if option.is_none(found_idx) {
-        for i in 0u64 .. list.len(idx.line_fallback_units) {
-            let uidx = idx.line_fallback_units[i]
-            if let Some(lp) = load_line_cached(idx, mut cache, uidx) {
-                if option.is_some(dwarf_line.lookup(lp, pc)) {
-                    found_idx = Some(uidx)
-                    found_line = Some(take lp)
-                    break
-                }
-            }
-        }
-    }
-    let Some(uidx) = found_idx else {
-        return Ok(None)
-    }
-    let line_prog = match found_line {
-        Some(lp) => Some(clone(lp)),
-        None => load_line_cached(idx, mut cache, uidx),
-    }
-    if option.is_none(map.get(cache.cu_funcs, uidx)) {
+    if !map.contains(cache.cu_funcs, uidx) {
         let built = build_cu_func_index(idx, uidx)
         map.insert(mut cache.cu_funcs, uidx, take built)
     }
@@ -2116,66 +2096,18 @@ pub fn find_frames_cached(
         Some(fidx) => best_chain_from_func_index(fidx, pc),
         None => list.new(),
     }
-    build_resolved_frames(idx, uidx, take best, take line_prog, pc, mut cache, true)
+    build_resolved_frames(idx, uidx, take best, line, pc, mut cache)
 }
 
 pub fn find_frames_indexed(
     idx: DwarfIndex,
     pc: u64,
 ) -> Result[Option[List[ResolvedFrame]], String] {
-    if list.is_empty(idx.units) {
+    let mut cache = new_cache()
+    let Some((uidx, line)) = unit_at(idx, mut cache, pc) else {
         return Ok(None)
     }
-    let secs = view idx.secs
-    let mut found_idx = find_unit_by_ranges(idx.ranges, pc)
-    let mut found_line: Option[dwarf_line.LineProgram] = None
-    if option.is_none(found_idx) {
-        for i in 0u64 .. list.len(idx.line_fallback_units) {
-            let uidx = idx.line_fallback_units[i]
-            let cu = view idx.units[uidx]
-            if let Some(sl) = cu.stmt_list {
-                if let Some(
-                    lp,
-                ) = dwarf_line.parse_unit(
-                    secs.debug_line,
-                    sl,
-                    cu.addr_size,
-                    cu.comp_dir,
-                    secs.debug_str,
-                    secs.debug_line_str,
-                ) {
-                    if option.is_some(dwarf_line.lookup(lp, pc)) {
-                        found_idx = Some(uidx)
-                        found_line = Some(take lp)
-                        break
-                    }
-                }
-            }
-        }
-    }
-    let Some(uidx) = found_idx else {
-        return Ok(None)
-    }
-    let cu = view idx.units[uidx]
-    let line_prog = match found_line {
-        Some(lp) => Some(clone(lp)),
-        None => match cu.stmt_list {
-            Some(
-                sl,
-            ) => dwarf_line.parse_unit(
-                secs.debug_line,
-                sl,
-                cu.addr_size,
-                cu.comp_dir,
-                secs.debug_str,
-                secs.debug_line_str,
-            ),
-            None => None,
-        },
-    }
-    let best = best_chain_by_walk(idx, uidx, pc)
-    let mut empty = new_cache()
-    build_resolved_frames(idx, uidx, take best, take line_prog, pc, mut empty, false)
+    build_resolved_frames(idx, uidx, best_chain_by_walk(idx, uidx, pc), line, pc, mut cache)
 }
 
 pub fn find_frames(secs: DwarfSections, pc: u64) -> Result[Option[List[ResolvedFrame]], String] {

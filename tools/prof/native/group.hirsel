@@ -1,14 +1,17 @@
-// Each sampled thread has one ring per selected event. Only its first ring
-// emits lifetime records. All drains share the launcher's record scratch.
+// A launch has one ring per online CPU and selected event, inherited by every
+// thread. An attach has one ring per thread and event, as does a launch whose
+// CPUs would not fit. The first event of each CPU or thread emits lifetime
+// records. All drains share the launcher's record scratch.
 // Primary ring +96 holds the descriptor table, +104 its length, +112 the
 // shared scratch pointer, +120 the rescan flag, +128 the plan, +136 the PID.
+// +232 is set for rings per CPU, +240 the peak ring count.
 @private_kernel
-fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
+fn group_add(root: u64, tid: u64, cpu: u64, first: bool, launch: u64) -> u64 noalloc {
     let plan = rt.load64(root + 128)
-    // Reserve a whole TID before opening any of its events. The leader
-    // already owns the first ring, and +104 excludes that ring.
+    // Reserve every event before opening any. The leader already owns the
+    // first ring, and +104 excludes that ring.
     let before = rt.load64(root + 104)
-    let extra = if tid == rt.load64(root + 136) {
+    let extra = if first {
         0
     } else {
         1
@@ -45,11 +48,11 @@ fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
         }
         if n == 1024 {
             rc = 0 - 24
-        } else if tid != rt.load64(root + 136) || index != 0 {
+        } else if !first || index != 0 {
             rc = hirsel_core_prof_open(
                 slot,
                 tid,
-                0 - 1,
+                cpu,
                 rt.load64(root + 200),
                 index,
                 software,
@@ -63,8 +66,8 @@ fn group_add(root: u64, tid: u64, launch: u64) -> u64 noalloc {
                 rt.store64(slot + 112, root + 256)
                 rt.store64(slot + 136, tid)
                 rt.store64(root + 104, n + 1)
-                if n + 2 > rt.load64(root + 232) {
-                    rt.store64(root + 232, n + 2)
+                if n + 2 > rt.load64(root + 240) {
+                    rt.store64(root + 240, n + 2)
                 }
                 if launch == 0 {
                     rc = hirsel_core_prof_control(slot, 1)
@@ -138,7 +141,7 @@ fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
                             j = j + 1
                         }
                         if !seen {
-                            rc = group_add(root, tid, 0)
+                            rc = group_add(root, tid, 0 - 1, false, 0)
                             if rc == 0 - 3 {
                                 rc = 0
                             }
@@ -158,16 +161,87 @@ fn group_scan(root: u64, counter: u64, fds: bool) -> u64 noalloc {
 }
 
 @private_kernel
-fn group_start(root: u64, plan: u64, pid: u64, flags: u64) -> u64 noalloc {
+fn group_start(root: u64, plan: u64, pid: u64, cpus: u64, flags: u64) -> u64 noalloc {
     rt.store64(root + 128, plan)
     rt.store64(root + 136, pid)
     let slots = c.calloc(1024, 160)
     rt.store64(root + 96, slots)
     let mut rc = 0 - 12
     if slots != 0 {
-        rc = group_add(root, pid, flags & 4)
-        if rc == 0 && (flags & 4) == 0 {
-            rc = group_scan(root, 0, false)
+        if rt.load64(root + 232) != 0 {
+            let mut i = 0
+            let mut cpu = online_cpu(cpus, 0)
+            rc = 0
+            while rc == 0 && cpu != 0 - 1 {
+                rc = group_add(root, pid, cpu, i == 0, 4)
+                i = i + 1
+                cpu = online_cpu(cpus, i)
+            }
+        } else {
+            rc = group_add(root, pid, 0 - 1, true, flags & 4)
+            if rc == 0 && (flags & 4) == 0 {
+                rc = group_scan(root, 0, false)
+            }
+        }
+    }
+    rc
+}
+
+// A thread's records are spread over the rings of the CPUs it ran on. Write
+// them in time order, as the reader consumes them. A live pass leaves the last
+// millisecond in place because another CPU may still publish an earlier record.
+@private_kernel
+fn group_merge(root: u64, perf: u64, live: u64) -> u64 noalloc {
+    let none = 0xffffffffffffffff
+    let count = rt.load64(root + 104)
+    let slots = rt.load64(root + 96)
+    let mut rc = 0
+    let mut cutoff = none
+    if live != 0 {
+        let now = hirsel_core_prof_now(root + 256)
+        if rt.sys_errno(now) != 0 {
+            rc = now
+        }
+        cutoff = now - 1000000
+    }
+    let mut i = 0
+    while i <= count && rc == 0 {
+        let ring = if i == 0 {
+            root
+        } else {
+            slots + (i - 1) * 160
+        }
+        rt.store64(ring + 80, rt.load64(root + 80))
+        rc = hirsel_core_prof_drain_until(ring, perf, 0)
+        i = i + 1
+    }
+    let mut more = true
+    while more && rc == 0 {
+        let mut from = root
+        let mut first = rt.load64(root + 152)
+        let mut next = cutoff
+        i = 0
+        while i < count {
+            let ring = slots + i * 160
+            let time = rt.load64(ring + 152)
+            if time < first {
+                if first < next {
+                    next = first
+                }
+                first = time
+                from = ring
+            } else if time < next {
+                next = time
+            }
+            i = i + 1
+        }
+        if first >= cutoff {
+            more = false
+        } else {
+            rc = hirsel_core_prof_drain_until(from, perf, next)
+            if rt.load64(from + 56) > rt.load64(root + 56) {
+                rt.store64(root + 56, rt.load64(from + 56))
+            }
         }
     }
     rc
@@ -175,6 +249,15 @@ fn group_start(root: u64, plan: u64, pid: u64, flags: u64) -> u64 noalloc {
 
 @private_kernel
 fn group_drain(root: u64, perf: u64, live: u64) -> u64 noalloc {
+    if rt.load64(root + 232) != 0 {
+        group_merge(root, perf, live)
+    } else {
+        group_threads(root, perf, live)
+    }
+}
+
+@private_kernel
+fn group_threads(root: u64, perf: u64, live: u64) -> u64 noalloc {
     let mut rc = hirsel_core_prof_drain(root, perf)
     // Only the first event reports exit. Keep each TID's slots together
     // and drain every sibling before reclaiming the whole reservation.
