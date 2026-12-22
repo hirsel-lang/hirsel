@@ -1,4 +1,3 @@
-extern fn _NSGetExecutablePath(path: u64, size: u64) -> i32 noalloc
 extern fn __error() -> u64 noalloc
 
 @private_kernel

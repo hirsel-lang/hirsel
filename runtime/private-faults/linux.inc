@@ -8,6 +8,9 @@ fn disk_image_path(path: u64) -> bool noalloc {
 }
 
 extern fn __errno_location() -> u64 noalloc
+extern fn openat(dir: i32, name: u64, flags: i32, mode: u32) -> i32 noalloc
+extern fn fdopendir(fd: i32) -> u64 noalloc
+extern fn closedir(cursor: u64) -> i32 noalloc
 
 @private_kernel
 fn disk_reset_errno() noalloc { rt.store32(c.__errno_location(), 0) }
