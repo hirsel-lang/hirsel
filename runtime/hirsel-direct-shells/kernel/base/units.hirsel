@@ -29,8 +29,10 @@ fn park_dispatcher(signal: u64, ticket: u64, at: u64) noalloc {
     }
 }
 
-// Main and dedicated dispatchers wait on +8. Only interchangeable pool
-// workers wait on +12, so one runnable unit can wake exactly one of them.
+// A root without a task record waits here, on its pool's +8 once it has one.
+// The initial thread of a pooled root waits on +8 too. A dedicated unit waits
+// on its own +192, so a wake reaches only the unit it names. Interchangeable
+// pool workers wait on +12, so one runnable unit can wake exactly one of them.
 @private_kernel
 fn wait_signal(ctx: u64) -> u64 noalloc {
     let root = rt.load64(ctx + 344)
@@ -44,10 +46,12 @@ fn wait_signal(ctx: u64) -> u64 noalloc {
 
 @private_kernel
 fn notify_dispatchers(ctx: u64) noalloc {
-    let signal = wait_signal(ctx)
-    notify_parked(signal)
-    if signal != rt.load64(ctx + 344) + 180 {
-        let pool = signal - 8
+    let root = rt.load64(ctx + 344)
+    let pool = rt.atomic_load64(root + 248, Acquire)
+    if pool == 0 || rt.load64(root + 232) == 0 {
+        notify_parked(wait_signal(root))
+    }
+    if pool != 0 {
         lock(pool + 40)
         let mut t = rt.load64(pool + 48)
         while t != 0 {
@@ -174,13 +178,16 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
 @private_kernel
 fn dedicated_main(t: u64) -> u64 noalloc {
     let q = t + 128
-    let signal = wait_signal(rt.load64(t + 16))
+    let signal = t + 192
+    let pool = rt.load64(rt.load64(t + 16) + 248)
     while rt.load64(q) != 0 {
+        // Read the ticket before checking readiness to avoid a lost wake.
         let ticket = rt.atomic_load32(signal, Acquire)
-        let at = idle_deadline(q, 0xffffffffffffffff)
+        let at = link_virtual(pool, t, idle_deadline(q, 0xffffffffffffffff))
         if at != 0 {
             park_dispatcher(signal, ticket, at)
         }
+        unlink_virtual(pool, t)
         let ran = run_one(q)
     }
     finish_unit(t, 0)
@@ -447,8 +454,10 @@ fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
     let task = rt.load64(unit + 232)
     let pool = rt.atomic_load64(rt.load64(ctx + 344) + 248, Acquire)
     let mut owed = 0
-    if pool == 0 || task == 0 || rt.load64(task + 112) != 0 {
+    if pool == 0 || task == 0 {
         notify_parked(wait_signal(ctx))
+    } else if rt.load64(task + 112) != 0 {
+        notify_parked(task + 192)
     } else {
         let mut retry = true
         while retry {
@@ -500,10 +509,10 @@ fn unlink_virtual(pool: u64, t: u64) noalloc {
     }
 }
 
+// Recheck after linking, because an advance before the link woke no one.
 @private_kernel
-fn suspend_unit(w: u64, t: u64) noalloc {
-    let pool = rt.load64(w + rt.offset_of(Worker, pool))
-    let mut deadline = idle_deadline(t + 128, 0xffffffffffffffff)
+fn link_virtual(pool: u64, t: u64, at: u64) -> u64 noalloc {
+    let mut deadline = at
     if deadline != 0 {
         let mut item = rt.load64(t + 128)
         let mut virtual = false
@@ -525,6 +534,13 @@ fn suspend_unit(w: u64, t: u64) noalloc {
             unlock(pool + 40)
         }
     }
+    deadline
+}
+
+@private_kernel
+fn suspend_unit(w: u64, t: u64) noalloc {
+    let pool = rt.load64(w + rt.offset_of(Worker, pool))
+    let mut deadline = link_virtual(pool, t, idle_deadline(t + 128, 0xffffffffffffffff))
     lock(w)
     let claim = rt.atomic_load64(t + 192, Acquire)
     if deadline != 0 && (claim & (1 << 18)) != 0 {
@@ -959,7 +975,7 @@ fn spawn_unit(
                     hirsel_core_share(cores, true)
                     rt.store64(r.task + 112, cores)
                     if !cooperative
-                        && c.pthread_create(r.task + 120, 0, dedicated_main, r.task) != 0i32 {
+                        && c.pthread_create(r.task + 200, 0, dedicated_main, r.task) != 0i32 {
                         stop(102)
                     }
                 }

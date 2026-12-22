@@ -52,6 +52,13 @@ extern Pair hirsel_core_try_join(Word, Word, Word *);
 extern uint8_t hirsel_core_task_drop(Word, Word);
 extern void hirsel_core_cancel(Word, Word);
 extern bool hirsel_core_direct_yield(Word);
+typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
+typedef struct { uint8_t kind, status; } Transfer;
+extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern Transfer hirsel_core_send(Word, Word, const Word *, Word);
+extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
+extern void hirsel_core_sender_drop(Word);
+extern uint8_t hirsel_core_receiver_drop(Word, Word);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern int __real_pthread_join(pthread_t, void **);
 
@@ -609,11 +616,128 @@ static uint8_t deadlines(Word ctx, Word config, Word out) {
     return 0;
 }
 
+enum { EXCHANGES = 20000, TICKS = 200 };
+static Channel request, reply;
+static atomic_int sleeping[2];
+
+static uint8_t answer(Word ctx, Word *result, Word *input) {
+    Word value;
+    for (Word i = 0; i < *input; ++i) {
+        assert(hirsel_core_receive(ctx, request.receiver, &value, 0).kind == 1 && value == i);
+        assert(hirsel_core_send(ctx, reply.sender, &value, 0).kind == 1);
+    }
+    *result = 0;
+    return 0;
+}
+
+static uint8_t ask(Word ctx, Word *result, Word *input) {
+    Word value;
+    for (Word i = 0; i < *input; ++i) {
+        assert(hirsel_core_send(ctx, request.sender, &i, 0).kind == 1);
+        assert(hirsel_core_receive(ctx, reply.receiver, &value, 0).kind == 1 && value == i);
+    }
+    *result = 0;
+    return 0;
+}
+
+static uint8_t siblings(Word ctx, Word *result, Word *input) {
+    Spawn s = hirsel_core_spawn(ctx, 10, 16384, input, answer, words, 0);
+    assert(s.task && !s.status && !ask(ctx, result, input));
+    return collect(ctx, s.task);
+}
+
+static uint8_t ticks(Word ctx, Word *result, Word *input) {
+    atomic_store(&sleeping[*input], gettid());
+    for (Word at = 1 + *input; at <= TICKS; ++at) {
+        Outcome r = hirsel_core_host_wait_until(ctx, clocks[0].value, at, 0);
+        assert(!r.status && !r.error);
+    }
+    *result = 0;
+    return 0;
+}
+
+static Word place(Word ctx, Word cores, Body body, Word input) {
+    Unit unit = {.bridge=body, .layout=words, .input={8}, .output={8}};
+    UnitSpawn s = cores ? hirsel_core_spawn_unit_on(ctx, 10, cores, 65536, &input, &unit, 0)
+                        : hirsel_core_spawn_unit(ctx, 10, 65536, &input, &unit, 0);
+    assert(s.task && !s.status);
+    return s.task;
+}
+
+// How often a thread has blocked. A spurious wake of a parked one adds a block.
+static unsigned long blocks(int tid, bool parked) {
+    char path[64], line[128], state = 0;
+    unsigned long count = 0;
+    do {
+        snprintf(path, sizeof path, "/proc/self/task/%d/status", tid);
+        FILE *f = fopen(path, "r");
+        assert(f);
+        while (fgets(line, sizeof line, f)) {
+            sscanf(line, "State: %c", &state);
+            sscanf(line, "voluntary_ctxt_switches: %lu", &count);
+        }
+        fclose(f);
+    } while (parked && state != 'S' && !sched_yield());
+    return count;
+}
+
+static uint8_t dedicated(Word ctx, Word config, Word out) {
+    (void)out;
+    Word root = hirsel_core_entry_grant(config, 23, 0), sleepers[2];
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+    assert(root && clock.value && clock.written);
+    clocks[0].value = clock.value;
+    clocks[0].hand = clock.written;
+    request = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    reply = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    assert(request.sender && reply.sender);
+    int idle[3] = {getpid()};
+    for (unsigned i = 0; i < 2; ++i) {
+        atomic_store(&sleeping[i], 0);
+        sleepers[i] = place(ctx, root, ticks, i);
+        while (!(idle[i + 1] = atomic_load(&sleeping[i]))) sched_yield();
+    }
+    unsigned long before = 0, after = 0;
+    for (unsigned i = 0; i < 3; ++i) before += blocks(idle[i], true);
+    // A send between tasks of one unit concerns no other thread.
+    collect(ctx, place(ctx, root, siblings, EXCHANGES));
+    for (unsigned i = 0; i < 3; ++i) after += blocks(idle[i], false);
+    assert(after - before < 64);
+
+    // Both sides park for nearly every value, so one lost wake hangs here.
+    for (unsigned pooled = 0; pooled < 2; ++pooled) {
+        Word other = place(ctx, pooled ? 0 : root, answer, EXCHANGES);
+        collect(ctx, place(ctx, root, ask, EXCHANGES));
+        collect(ctx, other);
+    }
+
+    // Only the clock's hand can wake these units, once for each tick.
+    Word done, hand = 0;
+    assert(!drive(ctx, &done, &hand));
+    for (unsigned i = 0; i < 2; ++i) collect(ctx, sleepers[i]);
+    hirsel_core_sender_drop(request.sender);
+    hirsel_core_sender_drop(reply.sender);
+    assert(!hirsel_core_receiver_drop(ctx, request.receiver) && !hirsel_core_receiver_drop(ctx, reply.receiver));
+    return 0;
+}
+
+static void dedicated_wakes(void) {
+    Word params[] = {9, 0, 2, 0, 23, 0};
+    Word input[40] = {1048576, [5]=(1 << 9) | 4 | (1 << 23), [7]=(Word)params, [8]=3, [38]=4 + 1};
+    for (unsigned requested = 1; requested <= 2; ++requested) {
+        width = requested + 6;
+        input[35] = requested;
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, dedicated) && created == width && joined == width);
+    }
+}
+
 int main(void) {
     initial_thread = pthread_self();
     startup();
     core_grants();
     foreign_calls();
+    dedicated_wakes();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
     for (unsigned requested = 0; requested <= 4; ++requested) {
@@ -640,5 +764,5 @@ int main(void) {
     input[35] = 1;
     input[5] = input[8] = 0;
     assert(hirsel_core_os_run_with_units(input, 0, 0, exercise, false) == 103);
-    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion and core loans passed");
+    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans and dedicated wakes passed");
 }
