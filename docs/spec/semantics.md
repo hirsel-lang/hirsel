@@ -900,19 +900,33 @@ The float operation table gives the comparison result types.
   - `simd.madd_i16(a, b)` takes two `Simd[i16, n]` and returns a `Simd[i32, n/2]` whose
     lane i is `a[2i] × b[2i] + a[2i+1] × b[2i+1]` modulo 2^32 as an `i32`. The sum
     leaves the `i32` range only when all four lanes are −32768, and gives −2^31 there.
+  - `simd.madd_saturating_u8_i8(a, b)` takes a `Simd[u8, n]` and a `Simd[i8, n]` and returns
+    a `Simd[i16, n/2]` whose lane i is `a[2i] × b[2i] + a[2i+1] × b[2i+1]`, reading `a`
+    unsigned and `b` signed, clamped to the `i16` range. The operands do not commute. Each
+    product is exact, and only their sum is clamped: two bytes of 255 times 127 sum to 64770
+    and give 32767, and times −128 give −32768. No sum is clamped where the two lanes of `b`
+    have magnitudes that add up to at most 128. There,
+    `simd.madd_i16(simd.madd_saturating_u8_i8(a, b), simd.splat(1))` is the exact dot product
+    of each four bytes, as an `i32`; elsewhere it is not.
+  - `simd.sad_u8(a, b)` takes two `Simd[u8, n]` and returns a `Simd[u64, n/8]` whose lane i is
+    the exact sum of `|a[j] − b[j]|` for j from 8i to 8i + 7, at most 2040. Against zeros it
+    sums each eight bytes of `a`.
   - `simd.pack_saturating(a, b)` takes two `Simd[S, n]` and returns a `Simd[T, 2n]`, `T`
     taken from the expected type: `T` is `i8` or `u8` with `S` = `i16`, or `i16` or `u16`
     with `S` = `i32`, and any other `T` is refused. Lane i comes from lane i of `a` when
     i < n and from lane i − n of `b` otherwise, across the whole vector, and is clamped to
     `T`'s range: a negative lane packs to 0 when `T` is unsigned.
 
-  On x86-64 these are `pmulhw`, `pmaddwd`, `packsswb`, `packuswb`, `packssdw` and
-  `packusdw`; at v3 the 32-byte forms are the `v` forms, whose results lie in two 16-byte
-  halves, so a pack's lanes are put in order by a `vpermq` after it. On ARM64 `mulhi_i16`
-  is `smull` and `smull2` followed by `uzp2` of their 16-bit halves (not `sqdmulh`, which
-  doubles and saturates), `madd_i16` is `smull` and `smull2` followed by `addp`, which
-  adds modulo 2^32, and the packs are `sqxtn` and `sqxtn2` for a signed `T` and `sqxtun`
-  and `sqxtun2` for an unsigned one.
+  On x86-64 these are `pmulhw`, `pmaddwd`, `pmaddubsw`, `psadbw`, `packsswb`, `packuswb`,
+  `packssdw` and `packusdw`; at v3 the 32-byte forms are the `v` forms, whose results lie in
+  two 16-byte halves, so a pack's lanes are put in order by a `vpermq` after it. On ARM64
+  `mulhi_i16` is `smull` and `smull2` followed by `uzp2` of their 16-bit halves (not
+  `sqdmulh`, which doubles and saturates), `madd_i16` is `smull` and `smull2` followed by
+  `addp`, which adds modulo 2^32, `madd_saturating_u8_i8` widens and multiplies each byte
+  exactly and adds neighbours with `sqadd`, or is `umull`, `umull2` and `addp` where constant
+  weights rule out a negative or clamped sum, `sad_u8` is `uabd` and three `uaddlp`, and the
+  packs are `sqxtn` and `sqxtn2` for a signed `T` and `sqxtun` and `sqxtun2` for an unsigned
+  one.
 - **Masks.** `simd.eq(a, b)` and `simd.lt(a, b)` take two vectors of one type and return a
   **mask** of that type, whose lanes are all ones where the lanes compare true and 0 where
   they do not; `lt` compares as `T`, signed or unsigned.

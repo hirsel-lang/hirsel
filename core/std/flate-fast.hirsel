@@ -936,62 +936,76 @@ fn bulk(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
     }
 }
 
-const ADLER_EVEN: Inline[i16, 16] = [32, 30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 10, 8, 6, 4, 2]
+// How often each byte of a row counts in b. Products of two neighbours stay below 2^15.
+const ADLER_ROW: Inline[
+    i8,
+    32,
+] = [
+    32,
+    31,
+    30,
+    29,
+    28,
+    27,
+    26,
+    25,
+    24,
+    23,
+    22,
+    21,
+    20,
+    19,
+    18,
+    17,
+    16,
+    15,
+    14,
+    13,
+    12,
+    11,
+    10,
+    9,
+    8,
+    7,
+    6,
+    5,
+    4,
+    3,
+    2,
+    1,
+]
 
-const ADLER_ODD: Inline[i16, 16] = [31, 29, 27, 25, 23, 21, 19, 17, 15, 13, 11, 9, 7, 5, 3, 1]
-
-// The sum of eight lanes that together stay below 2^32.
-fn sum_i32x8(v: Simd[i32, 8]) -> u64 noalloc {
+fn sum_u64x4(v: Simd[u64, 4]) -> u64 noalloc {
     let mut words: Inline[u64, 4] = [0; 4]
-    let pairs: Simd[u64, 4] = simd.cast(v)
-    inline.set_lanes(mut words, 0, pairs)
-    let both = int.wrapping_add(
-        int.wrapping_add(words[0], words[1]),
-        int.wrapping_add(words[2], words[3]),
-    )
-    (both & 0xffffffff) + (both >> 32)
+    inline.set_lanes(mut words, 0, v)
+    int.wrapping_add(int.wrapping_add(words[0], words[1]), int.wrapping_add(words[2], words[3]))
 }
 
 fn adler(mut a: u32, mut b: u32, out: Bytes, lo: u64, hi: u64) noalloc {
     let mut at = lo
     let mut a64: u64 = int.widen(a)
     let mut b64: u64 = int.widen(b)
+    let zero: Simd[u8, 32] = simd.splat(0)
+    let ones: Simd[i16, 16] = simd.splat(1)
     while hi - at >= 32 {
-        // Each 16-bit column holds at most 128 * 255. Adjacent columns
-        // fit in u16 together, so no carry can cross a packed boundary.
-        let n = order.min((hi - at) / 32, 128) * 32
+        // The 32-bit lanes of 4096 rows add up to less than 2^30.
+        let n = order.min((hi - at) / 32, 4096) * 32
         let end = at + n
-        let mask: Simd[u64, 4] = simd.splat(0x00ff00ff00ff00ff)
-        let pairs: Simd[u64, 4] = simd.splat(0x0000ffff0000ffff)
-        let mut even: Simd[u64, 4] = simd.splat(0)
-        let mut odd: Simd[u64, 4] = simd.splat(0)
+        let mut total: Simd[u64, 4] = simd.splat(0)
         let mut prior: Simd[u64, 4] = simd.splat(0)
+        let mut weighted: Simd[i32, 8] = simd.splat(0)
         while at < end {
-            let raw: Simd[u8, 32] = list.lanes(out, at)
-            let word: Simd[u64, 4] = simd.cast(raw)
-            let columns = simd.wrapping_add(even, odd)
-            prior = simd.wrapping_add(
-                prior,
-                simd.wrapping_add(columns & pairs, (columns >> 16) & pairs),
-            )
-            even = simd.wrapping_add(even, word & mask)
-            odd = simd.wrapping_add(odd, (word >> 8) & mask)
+            let row: Simd[u8, 32] = list.lanes(out, at)
+            let pairs = simd.madd_saturating_u8_i8(row, simd.from(ADLER_ROW))
+            weighted = simd.wrapping_add(weighted, simd.madd_i16(pairs, ones))
+            prior = simd.wrapping_add(prior, total)
+            total = simd.wrapping_add(total, simd.sad_u8(row, zero))
             at += 32
         }
-        let columns = simd.wrapping_add(even, odd)
-        let total: Simd[
-            i32,
-            8,
-        ] = simd.cast(simd.wrapping_add(columns & pairs, (columns >> 16) & pairs))
-        let even16: Simd[i16, 16] = simd.cast(even)
-        let odd16: Simd[i16, 16] = simd.cast(odd)
-        let weighted = simd.wrapping_add(
-            simd.madd_i16(even16, simd.from(ADLER_EVEN)),
-            simd.madd_i16(odd16, simd.from(ADLER_ODD)),
-        )
-        let previous: Simd[i32, 8] = simd.cast(prior)
-        b64 = (b64 + a64 * n + sum_i32x8(simd.wrapping_add(previous << 5, weighted))) % 65521
-        a64 = (a64 + sum_i32x8(total)) % 65521
+        let halves = sum_u64x4(simd.cast(weighted))
+        let within = (halves & 0xffffffff) + (halves >> 32)
+        b64 = (b64 + a64 * n + sum_u64x4(prior) * 32 + within) % 65521
+        a64 = (a64 + sum_u64x4(total)) % 65521
     }
     for i in at .. hi {
         a64 += int.widen(out[i])

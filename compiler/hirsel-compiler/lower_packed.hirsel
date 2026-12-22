@@ -20,6 +20,10 @@ type Pk {
     flow: PrFlow,
     idom: List[u64],
     depth: List[u64],
+    // Whether the innermost loop around each block makes a call that keeps no vector register.
+    busy: List[bool],
+    // Whether a failure can lead to each block, so that one before it may not have ended.
+    caught: List[bool],
     sums: Sums,
     consts: List[Option[u64]],
     // The block and instruction defining each word, a parameter's being PR_NONE.
@@ -60,6 +64,7 @@ pkg fn whole_vectors(b: ir.Body) -> Option[ir.Body] {
     pk_build(b, mut w, p)
     pk_canonical(mut w)
     pk_unused(mut w)
+    pk_early(mut w)
     Some(w)
 }
 
@@ -100,7 +105,7 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
         return None
     }
     let idom = pr_idoms(flow, n)
-    let depth = pk_depths(flow, idom, n)
+    let (take depth, take busy) = pk_loops(b, flow, idom, n)
     let mut before: List[List[ir.Inst]] = list.with_capacity(list.len(b.insts) + n)
     for _ in 0u64 .. list.len(b.insts) + n {
         ir.push(mut before, ir.empty_list())
@@ -114,9 +119,10 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
         ir.push(mut joined, ir.empty_list())
     }
     Some(Pk(
-        flow: take flow,
         idom: take idom,
         depth: take depth,
+        busy: take busy,
+        caught: pk_caught(flow, n),
         sums: plain_sums(b),
         consts: take consts,
         block: take block,
@@ -129,13 +135,17 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
         before: take before,
         out: take out,
         joined: take joined,
+        flow: take flow,
     ))
 }
 
-// How many loops hold each block.
-fn pk_depths(f: PrFlow, idom: List[u64], n: u64) -> List[u64] {
+// How many loops hold each block, and whether the innermost is busy.
+fn pk_loops(b: ir.Body, f: PrFlow, idom: List[u64], n: u64) -> (List[u64], List[bool]) {
     let mut depth: List[u64] = ir.empty_list()
     ir.fill(mut depth, n, 0)
+    let mut busy: List[bool] = ir.empty_list()
+    ir.fill(mut busy, n, false)
+    let mut held: List[u64] = ir.empty_list()
     let mut seen: List[u64] = ir.empty_list()
     ir.fill(mut seen, n, PR_NONE)
     let mut pending: List[u64] = ir.empty_list()
@@ -150,18 +160,65 @@ fn pk_depths(f: PrFlow, idom: List[u64], n: u64) -> List[u64] {
         }
         seen[head] = head
         depth[head] += 1
+        ir.clear(mut held)
+        ir.push(mut held, head)
         while let Some(t) = ir.pop(mut pending) {
             if seen[t] == head {
                 continue
             }
             seen[t] = head
             depth[t] += 1
+            ir.push(mut held, t)
             for p in f.preds[t] {
                 ir.push(mut pending, p)
             }
         }
+        let mut calls = false
+        for t in held {
+            calls = calls || pk_calls(b, t)
+        }
+        for t in held {
+            busy[t] = calls
+        }
     }
-    depth
+    (take depth, take busy)
+}
+
+fn pk_caught(f: PrFlow, n: u64) -> List[bool] {
+    let mut caught: List[bool] = ir.empty_list()
+    ir.fill(mut caught, n, false)
+    let mut pending: List[u64] = ir.empty_list()
+    for t in 0u64 .. n {
+        if f.exc[t] {
+            ir.push(mut pending, t)
+        }
+    }
+    while let Some(t) = ir.pop(mut pending) {
+        if caught[t] {
+            continue
+        }
+        caught[t] = true
+        for s in f.succs[t] {
+            ir.push(mut pending, s)
+        }
+    }
+    caught
+}
+
+fn pk_calls(b: ir.Body, t: u64) -> bool {
+    let r = b.blocks[t].insts
+    for k in int.widen(r.start) .. ir.end(r) {
+        let calls = match b.insts[k] {
+            ir.Drop(..) => true,
+            ir.Tick(..) => b.task_base != 0,
+            ir.Call(..) => machine.pack_call(b, k) == None && !machine.inline_call(b, k),
+            _ => false,
+        }
+        if calls {
+            return true
+        }
+    }
+    false
 }
 
 fn pk_wide(mut p: Pk, block: u64, at: u64) -> u64 {
@@ -304,17 +361,21 @@ fn pk_first(b: ir.Body, t: u64) -> u64 {
 }
 
 // Where to compute from something `def` defines at `at` what block `use` reads: the block
-// in the fewest loops on the way back, nearest the use, and the place in it.
+// in the fewest loops on the way back, nearest the use, and the place in it. A vector live
+// across a call has no register anywhere, so one read in a loop without calls stays inside
+// the first loop around it that makes any.
 fn pk_spot(b: ir.Body, p: Pk, def: u64, at: u64, use: u64) -> (u64, u64) {
     let mut best = use
     let mut x = use
-    while x != def && p.idom[x] != x {
+    while x != def && p.idom[x] != x && (p.busy[use] || !p.busy[best]) {
         x = p.idom[x]
         if p.depth[x] < p.depth[best] {
             best = x
         }
     }
-    if best == def && at != PR_NONE {
+    if best != use && !p.caught[use] {
+        (best, ir.end(b.blocks[best].insts))
+    } else if best == def && at != PR_NONE {
         (best, at + 1)
     } else {
         (best, pk_first(b, best))
@@ -520,9 +581,13 @@ fn pk_pair(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64, t: u64) -> u
 }
 
 // A constant vector. It has no definition to follow, so its place is the block in the fewest
-// loops around the use.
+// loops around the use. One a single instruction makes is not worth a frame word.
 fn pk_bits(b: ir.Body, mut w: ir.Body, mut p: Pk, x: u64, y: u64, t: u64) -> u64 {
-    let spot = pk_spot(b, p, 0, PR_NONE, t)
+    let spot = if p.busy[t] && x == y && (x == 0 || x == PK_ONES) {
+        (t, pk_first(b, t))
+    } else {
+        pk_spot(b, p, 0, PR_NONE, t)
+    }
     let key = PkKey(op: machine.PackOnes, left: x, right: y, block: spot.0)
     if let Some(have) = ir.map_get(p.made, key) {
         return have
@@ -1147,4 +1212,81 @@ fn pk_unused(mut w: ir.Body) {
         }
     }
     pr_apply(mut w, ir.empty_list(), gone)
+}
+
+// Moves each operation on vectors up to where the last thing it waits for is done, when a
+// vector it reads ends with it. It then holds a register in place of that vector, so nowhere
+// are more vectors live, and the halves of a wider one are worked out one after the other.
+fn pk_early(mut w: ir.Body) {
+    let mut defs: List[u64] = ir.empty_list()
+    let total = word_uses(w, mut defs)
+    let mut seen: List[u64] = ir.empty_list()
+    ir.fill(mut seen, ir.names(w), 0)
+    let mut home: List[u64] = ir.empty_list()
+    ir.fill(mut home, ir.names(w), PR_NONE)
+    let mut insts = ir.dup(w.insts)
+    let mut origins = ir.dup(w.origins)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut reads: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(w.blocks) {
+        let ps = w.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            home[ir.value_name(w.pool[i])] = t
+        }
+        let first = pk_first(w, t)
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(w, w.insts[k], mut uses, mut defs)
+            for d in defs {
+                home[d] = t
+            }
+            for u in uses {
+                seen[u] += 1
+            }
+            let Some(op) = machine.inline_pack(w, k) else {
+                continue
+            }
+            if !machine.pack_wide(op) {
+                continue
+            }
+            // A bit for each operand nothing reads after this.
+            let mut ending = 0u64
+            for i in 0u64 .. list.len(uses) {
+                let u = uses[i]
+                if u >= int.widen(w.packed) && home[u] == t && seen[u] == total[u] {
+                    ending = ending | (1u64 << i)
+                }
+            }
+            let mut at = k
+            while at > first {
+                ir.clear(mut reads)
+                ir.clear(mut defs)
+                ir.operands(w, insts[at - 1], mut reads, mut defs)
+                for i in 0u64 .. list.len(uses) {
+                    for x in reads {
+                        if x == uses[i] {
+                            ending = ending & (ending ^ (1u64 << i))
+                        }
+                    }
+                    for d in defs {
+                        if d == uses[i] {
+                            ending = 0
+                        }
+                    }
+                }
+                if ending == 0 {
+                    break
+                }
+                insts[at] = insts[at - 1]
+                origins[at] = origins[at - 1]
+                at -= 1
+            }
+            insts[at] = w.insts[k]
+            origins[at] = w.origins[k]
+        }
+    }
+    w.insts = take insts
+    w.origins = take origins
 }
