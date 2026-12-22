@@ -1,8 +1,11 @@
 // Checks the compiler workers of the toolchain that runs this program: they read a source file,
 // accept a valid library and reject one that calls `dep.two`, which its dependency does not define.
+// They prepare an App whose archive then checks, and bind a dependency whose lock then holds.
 // Contents and roots follow docs/spec/packages.md section 1. The facts digest is the one
 // core/core/tests/compiler.hirsel derives. Exec kills the detached worker supervisor, so run this
 // straight from a shell in a delegated control group.
+const LEAF: String = "69b7a10d247b86797d9ab69b080e6d22bbe9cdce188affd45010971c8e8dbe5d"
+
 pub fn main(c: Compiler, out: Stdout) -> Result[(), Exit] waits {
     let leaf =
         b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x01\x0bleaf.hirsel\x01\x04leaf\x1apub fn one() -> u64 { 1 }\x0a\x00\x00"
@@ -22,11 +25,15 @@ pub fn main(c: Compiler, out: Stdout) -> Result[(), Exit] waits {
         "79a0a38fb27fddfad69d0e242143072dcdc7b080ac663b5ae43ad3ab222552ce",
         b"\x07\x00\x06\x00\x1agithub.com/example/checked\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x01\x03dep\x17github.com/example/leaf\x01\x01i\xb7\xa1\x0d${\x86y}\x9a\xb6\x9b\x08\x0em\x22\xbb\xe9\xcd\xce\x18\x8a\xff\xd4P\x10\x97\x1c\x8e\x8d\xbe]\x01\x0echecked.hirsel\x01\x07checked\xeb\x01/// Carries designations and resolves a hostname.\x0apub fn inspect(c: Compiler, n: Net, f: fn(u64) -> u64) -> u64 waits {\x0a    let mut ips: List[Ip] = list.new()\x0a    let _ = host.resolve(n, \x22example.test\x22, mut ips, Never)\x0a    dep.two()\x0a}\x0a\x00\x00",
     )
-    stdout.write(out, "\(source)\(good)\n\(bad)\n") ?=> |_| Exit(status: 74)
+    let app = prepared(c)
+    let bound = locked(c, leaf)
+    stdout.write(out, "\(source)\(good)\n\(bad)\n\(app)\n\(bound)\n") ?=> |_| Exit(status: 74)
     if source == "pub fn one() -> u64 { 1 }\n"
         && good == "facts 4a641f4ecfa8507816562dc4eaef9d74773edca66021cfb4d6cdf9fab84b7de1"
         && string.starts_with(bad, "rejected ")
-        && string.contains(bad, "dep.two") {
+        && string.contains(bad, "dep.two")
+        && app == "app checks"
+        && bound == "locked \(LEAF)" {
         Ok(())
     } else {
         Error(Exit(status: 1))
@@ -37,18 +44,103 @@ fn checked(c: Compiler, leaf: Bytes, root: String, content: Bytes) -> String wai
     let request = compiler.CheckLibrary(
         root: clone(root),
         content: clone(content),
-        closure: [
-            compiler.LibraryEntry(
-                root: "69b7a10d247b86797d9ab69b080e6d22bbe9cdce188affd45010971c8e8dbe5d",
-                content: clone(leaf),
-            ),
-        ],
+        closure: [compiler.LibraryEntry(root: LEAF, content: clone(leaf))],
         history: [],
     )
     match compiler.check_library(c, request) {
         Ok(library) => "facts \(library.facts_digest)",
-        Error(Rejected(why)) => "rejected \(why)",
-        Error(Unavailable(why)) => "unavailable \(why)",
-        Error(_) => "failed",
+        Error(why) => refused(why),
+    }
+}
+
+fn refused(why: compiler.Refusal) -> String {
+    match why {
+        Rejected(text) => "rejected \(text)",
+        Unavailable(text) => "unavailable \(text)",
+        _ => "failed",
+    }
+}
+
+fn file(path: String, content: String) -> compiler.WorkspaceFile {
+    compiler.WorkspaceFile(path: clone(path), content: clone(string.as_bytes(content)))
+}
+
+const API: String =
+    "pkg_v1.Package(name: \"local/api\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))], program: Some(Program(grants: Some([]))))\n"
+
+const COMPOSE: String =
+    "pub fn compose() -> app.App {\n    let a = app.place(\"api\", \"api\")\n    app.new(\"notes\", [app.host(a, app.Process)])\n}\n"
+
+fn prepared(c: Compiler) -> String waits {
+    let sources = compiler.AppSources(
+        files: [
+            file("hirsel.hdata", "pkg_v1.Workspace(members: [\"api\"])\n"),
+            file("app.hirsel", COMPOSE),
+            file("api/hirsel.hdata", API),
+            file("api/main.hirsel", "pub fn main() -> Result[(), Exit] {\n    Ok(())\n}\n"),
+        ],
+        libraries: [],
+        review: None,
+    )
+    let made = match compiler.prepare_app(c, sources) {
+        Ok(take app) => take app,
+        Error(why) => return refused(why),
+    }
+    match compiler.check_app(c, made.archive) {
+        Ok(app) => if app.root == made.app.root {
+            "app checks"
+        } else {
+            "app root \(app.root) is not \(made.app.root)"
+        },
+        Error(why) => refused(why),
+    }
+}
+
+fn dependency_refused(why: compiler.DependencyError) -> String {
+    match why {
+        DependencyRefusal(refusal) => refused(refusal),
+        DependencyDiagnostics(message: text, ..) => clone(text),
+    }
+}
+
+fn locked(c: Compiler, leaf: Bytes) -> String waits {
+    let main = file("main.hirsel", "pub fn main() -> Result[(), Exit] {\n    Ok(())\n}\n")
+    let manifest =
+        "pkg_v1.Package(name: \"local/tool\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+    let mut request = compiler.DependencyRequest(
+        files: [file("hirsel.hdata", manifest), clone(main)],
+        member: ".",
+        pins: [compiler.LibraryEntry(root: LEAF, content: clone(leaf))],
+        edits: [
+            compiler.BindDependency(
+                alias: "dep",
+                root: LEAF,
+                registry: None,
+                allow: [],
+                tests: false,
+            ),
+        ],
+        policy: None,
+    )
+    let plan = match compiler.plan_dependencies(c, request) {
+        Ok(take planned) => take planned,
+        Error(why) => return dependency_refused(why),
+    }
+    request.edits = []
+    request.files = clone(plan.manifests)
+    list.push(mut request.files, take main)
+    for lock in plan.locks {
+        list.push(
+            mut request.files,
+            compiler.WorkspaceFile(path: clone(lock.path), content: clone(lock.content)),
+        )
+    }
+    match compiler.effective_lock(c, request, false) {
+        Ok(lock) => {
+            let mut out = "locked "
+            string.join(mut out, lock.roots, " ")
+            take out
+        },
+        Error(why) => dependency_refused(why),
     }
 }
