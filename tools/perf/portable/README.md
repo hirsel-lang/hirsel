@@ -104,6 +104,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `loops` | Range and bounds checks in loops |
 | `calls` | Registers and spills across calls |
 | `dispatch` | Switches and indirect calls |
+| `lookup` | One table of six read by a closed sum, by the same sum from another package, and by a raw byte whose check must stay |
 | `vector` | Vectorized kernels |
 | `memory` | Allocation, reuse and pointer chasing |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
