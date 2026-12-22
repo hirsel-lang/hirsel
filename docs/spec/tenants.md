@@ -70,6 +70,8 @@ See the [`directory` module](https://github.com/hirsel-lang/durable/blob/main/te
   its child is ensured on. The row names it until a move to another template answers
   `Ok` (TEN-8). For `Code::Pinned`, the class line selects the template and every row's
   `template` is `None`.
+- **Room.** `add` takes the [room](launch.md#ensure) its child runs in, and every `ensure` for
+  that epoch names it. A live key ensured in another room answers `Conflict`.
   `unmoved` holds the refusal of the last move the child was asked to make, with the
   template it was asked to move to, until a move answers `Ok`. An entry added again
   after its removal takes the template `add` names and no refusal.
@@ -124,7 +126,7 @@ together. A granted worker entry of the Hub drives the job.
 See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tenants/effects.hirsel) for its public declarations.
 
 - **A job names a class key.** `stage` writes `Job(directory, id, call)`. Ensure carries
-  the membership epoch, seed body and template. Remove carries the expected PlaceKey.
+  the membership epoch, seed body and room. Remove carries the expected PlaceKey.
   Upgrade carries both the membership epoch and expected PlaceKey. The worker stages
   nothing for `Nothing`. `worker` names the Hub's granted entry that the jobs run on, and
   that entry calls `run` with a body that calls `drive`. The Hub hosts its place with
@@ -150,6 +152,10 @@ See the [`effects` module](https://github.com/hirsel-lang/durable/blob/main/tena
   for the previous membership's answer, removes its exact birth if one was
   created, then ensures the new membership with the unchanged application seed. A remove answer changes no row. An
   answer to an `Upgrade` is recorded as TEN-8 states.
+- **One namespace generation per job.** The job's first step records `places.generation(p)`.
+  Each later call builds its `Intent` from that recorded generation and an operation
+  identity hashed from the durable step key, so a repeated step sends the same `Intent`
+  even after a restore.
 - **A lost answer is safe.** Both calls change the catalog or do not, and calling again
   with the same arguments is safe ([CAP-5](capabilities.md#cap-5-provider-operations)).
   A step left in doubt is resolved by making the same call again, and an `upgrade` made
@@ -209,9 +215,11 @@ the fates of each move and how to handle a refusal.
 
 See the [`rollout` module](https://github.com/hirsel-lang/durable/blob/main/tenants/rollout.hirsel) for its public declarations.
 
-- **`page`** runs in the granted entry (TEN-4). It reads one page of
-  `places.list(p, generation, after, n)`, keeps the children whose rows name `old` and answers them with their Reaches, and in `next`
-  where the following page starts, or `None` after the last page.
+- **`running`** answers the ids of the entries whose rows name `old`, in a transaction.
+- **`page`** runs in the granted entry (TEN-4) with those ids. It reads one page of
+  `places.list(p, generation, after, n)`, keeps the children the ids name and answers them with
+  their Reaches and activations, and in `next` the key after which the following page starts, or
+  `None` after the last page. A page can keep no child and still have a next one.
 - **`step`** is one transaction over a page. For each listed child whose birth matches a wanted entry and whose row names a template other than `template`, it stages the job
   `Upgrade(template, fates)` (TEN-4) and answers the key in `staged`. A key no row
   accounts for is TEN-5's and is skipped.
