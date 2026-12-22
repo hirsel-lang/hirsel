@@ -4,6 +4,7 @@ type ConnectionSignal: send =
     | Source(u64, Ip, Sender[bool])
     | ClaimRoute(u64, Arc[router.RouteName], Option[u64], Sender[bool])
     | ReleaseRoute(u64)
+    | Closing(u64, u64)
     | EndNotice
     | Refused(u64)
     | Accepted(Socket, TransportPeer, u64, Option[ExchangeTarget])
@@ -175,6 +176,8 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     routes: HeadRouting[S, P],
     inbox: Sender[ConnectionSignal],
     slot: u64,
+    // Tells this connection from a later one in the same slot.
+    turn: u64,
     stop: Option[DrainSignal],
     completion: Completion,
     request_done: Option[fn(S, RequestEnd) waits]
@@ -292,6 +295,7 @@ fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, 
         routes: take routes,
         inbox: take inbox,
         slot,
+        turn,
         stop: take signal,
         completion: take notice,
         request_done,
@@ -328,6 +332,7 @@ fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, 
         channel.sender(completion.done),
         mut completion.trace,
         slot,
+        turn,
         signal,
         request_done,
         take exchange_target,
@@ -382,6 +387,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     done_tx: Sender[ChildSlot],
     mut trace: Option[RequestTrace],
     slot: u64,
+    turn: u64,
     signal: Option[DrainSignal],
     request_done: Option[fn(S, RequestEnd) waits],
     take exchange_target: Option[ExchangeTarget],
@@ -830,6 +836,10 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
     }
     discard(take scratch)
+    if option.is_none(exchange_target) {
+        // Queued before the shutdown, so it precedes any connection the peer opens on seeing it.
+        let _ = channel.send(inbox, Closing(slot, turn))
+    }
     let _ = net.finish(
         take writer,
         take reader,
@@ -1033,8 +1043,17 @@ type HttpSlot {
     promoted: bool,
     reading: bool,
     active: bool,
+    // Its reply is done and only `net.finish`, bounded by `linger_ms`, remains.
+    closing: bool,
+    turn: u64,
     ip: Option[Ip],
     route: Option[Arc[router.RouteName]]
+}
+
+// A socket held until the closing connection of its slot ends.
+type WaitingSocket: send {
+    socket: Socket,
+    peer: TransportPeer
 }
 
 type PromotedSlot {
@@ -1232,6 +1251,44 @@ fn has_sockets(group: ServerTasks) -> bool noalloc {
 
 fn discard_socket(take socket: Socket) noalloc {}
 
+// A closing slot no socket waits for, whose end relieves the source and first-phase caps
+// named as met. Every closing slot counts against the other caps.
+fn closing_slot(
+    slots: List[Option[HttpSlot]],
+    waiting: List[Option[WaitingSocket]],
+    source_met: bool,
+    source: Option[Ip],
+    first_met: bool,
+) -> Option[u64] noalloc {
+    for i in 0 .. list.len(slots) {
+        if let Some(held) = slots[i] {
+            if held.closing
+                && option.is_none(waiting[i])
+                && (!source_met || held.ip == source)
+                && (!first_met || held.first) {
+                return Some(i)
+            }
+        }
+    }
+    None
+}
+
+fn ready_socket(
+    slots: List[Option[HttpSlot]],
+    mut waiting: List[Option[WaitingSocket]],
+) -> Option[WaitingSocket] noalloc {
+    for i in 0 .. list.len(waiting) {
+        let ended = match slots[i] {
+            Some(held) => !held.closing,
+            None => true
+        }
+        if ended && option.is_some(waiting[i]) {
+            return replace(mut waiting[i], None)
+        }
+    }
+    None
+}
+
 // Proof that a positive grant reply was accepted by the requester's channel.
 // Only `deliver_grant` and `deliver_read_grant` construct it, so a slot state
 // transition cannot commit before the reply send returns `Ok(())`.
@@ -1317,7 +1374,7 @@ fn drain_done[Q: send, R: send, K: send](
             HttpChild(i) => {
                 let ended = replace(mut group.connections[i], None)
                 if let Some(take s) = take ended {
-                    let HttpSlot(child: take child, first, ip, ..) = take s
+                    let HttpSlot(child: take child, first, turn, ip, ..) = take s
                     let retirement = if has_context {
                         replace(mut retiring[i], None)
                     } else {
@@ -1349,6 +1406,8 @@ fn drain_done[Q: send, R: send, K: send](
                             promoted: false,
                             reading: false,
                             active: true,
+                            closing: false,
+                            turn,
                             ip,
                             route: None,
                         ))
@@ -1528,8 +1587,11 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         1u64,
     )
     let (done_tx, done_rx): (Sender[ChildSlot], Receiver[ChildSlot]) = channel.new(done_cap)
+    let mut waiting: List[Option[WaitingSocket]] = list.with_capacity(http_slots)
+    let mut waiters: u64 = 0
     for _ in 0 .. http_slots {
         let _ = list.push(mut slots, None)
+        list.push(mut waiting, None)
     }
     for _ in 0 .. promoted_slots {
         let _ = list.push(mut promoted, None)
@@ -1592,23 +1654,49 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let child_bytes = bytes_for_connection(settings)
     let mut in_first_phase: u64 = 0
     let mut generation: u64 = 0
+    let mut turn: u64 = 0
     let mut stopping = false
-    while let Ok(take event) = channel.receive(rx) {
-        drain_done(
-            mut group,
-            tasks,
-            tx,
-            done_tx,
-            done_rx,
-            has_context,
-            mut retiring,
-            mut follow,
-            mut in_first_phase,
-            mut generation,
-            hooks,
-            needs_retirement,
-            retire,
-        )?
+    let mut pending: Option[ConnectionSignal] = None
+    loop {
+        if option.is_none(pending) {
+            let Ok(take received) = channel.receive(rx) else {
+                break
+            }
+            pending = Some(take received)
+            drain_done(
+                mut group,
+                tasks,
+                tx,
+                done_tx,
+                done_rx,
+                has_context,
+                mut retiring,
+                mut follow,
+                mut in_first_phase,
+                mut generation,
+                hooks,
+                needs_retirement,
+                retire,
+            )?
+        }
+        // A socket whose slot has ended is admitted before the pending event.
+        let ready = if waiters != 0 {
+            ready_socket(group.connections, mut waiting)
+        } else {
+            None
+        }
+        let waited = option.is_some(ready)
+        let event = match take ready {
+            Some(take held) => {
+                waiters -= 1
+                let WaitingSocket(socket: take socket, peer) = take held
+                Accepted(take socket, peer, host.mono_ns(c), None)
+            },
+            None => match replace(mut pending, None) {
+                Some(take received) => take received,
+                None => continue,
+            },
+        }
         match take event {
             Accepted(take socket, peer, at, take exchange_target) => {
                 let (charged, source_max) = initial_charge(source, peer, settings)
@@ -1646,7 +1734,23 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     || admitted >= settings.sockets_max
                     || from_source >= source_max
                     || in_first_phase >= settings.conns_max {
-                    refuse(mut group.refusals, take socket, at)
+                    let closing = if waited || option.is_some(exchange_target) {
+                        None
+                    } else {
+                        closing_slot(
+                            group.connections,
+                            waiting,
+                            from_source >= source_max,
+                            charged,
+                            in_first_phase >= settings.conns_max,
+                        )
+                    }
+                    if let Some(i) = closing {
+                        waiting[i] = Some(WaitingSocket(socket: take socket, peer))
+                        waiters += 1
+                    } else {
+                        refuse(mut group.refusals, take socket, at)
+                    }
                 } else {
                     // A refused reservation and a recoverable failure inside the
                     // factory both refuse only this socket (HTTP-15). Effects the
@@ -1703,6 +1807,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         routes: share_routing(routing),
                         inbox: channel.sender(tx),
                         slot: vacant,
+                        turn,
                         stop: share_signal(signal),
                         completion: take completion,
                         request_done,
@@ -1727,9 +1832,12 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 promoted: false,
                                 reading: false,
                                 active: false,
+                                closing: false,
+                                turn,
                                 ip: charged,
                                 route: None,
                             ))
+                            turn = int.wrapping_add(turn, 1)
                             in_first_phase += 1
                         },
                         Error((cap, take refused)) => {
@@ -1789,6 +1897,10 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     latest.publish(s.deadline, take deadline)
                     stopping = true
                     close_admission(mut group)
+                    for i in 0 .. http_slots {
+                        waiting[i] = None
+                    }
+                    waiters = 0
                 }
             },
             StopExpired => {
@@ -1980,6 +2092,15 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     }
                     group.promoted[slot] = Some(take s)
                 }
+            },
+            Closing(
+                slot,
+                ended,
+            ) => if let Some(take held) = replace(mut group.connections[slot], None) {
+                let mut ending = take held
+                // The slot may have been freed and reused while this was queued.
+                ending.closing = !ending.retiring && ending.turn == ended
+                group.connections[slot] = Some(take ending)
             },
             EndNotice => {},
             Refused(slot) => {

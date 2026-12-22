@@ -173,6 +173,13 @@ backlog holds later connections. The accept queue order applies among accepted s
 refuses a socket if admission would exceed any socket, HTTP, first-phase or per-source cap,
 or if spawning its connection returns `Capacity`.
 
+A connection whose last reply is sent keeps its slot until its peer closes or `linger_ms`
+passes. A client that sees the server's close and reconnects can therefore arrive before its
+old slot ends. A socket that meets a cap waits for a closing slot whose end would relieve it,
+instead of being refused. One socket waits per closing slot. When that connection task ends,
+the socket is admitted or refused and does not wait again. A slot running a retirement hook
+is not closing. Exchange arrivals do not wait.
+
 IP listeners and Front exchanges supply `IpPeer(ip)`. Outside a trusted pending
 pool, the server charges this IP immediately. `UnixIngress` takes one owned
 `UnixListener` and its source policy. It supplies `UnixPeer` to the resolver
@@ -187,7 +194,8 @@ policy requires one canonical `X-Forwarded-For` literal from a configured peer.
 [Ingress policy](../../core/programs/runner/ingress_policy.md)
 
 A refusal slot buys a static 503 with `Connection: close` and the transport refusal retry delay,
-followed by `net.finish`, all by accept + `refuse_ms`. With no free slot the supervisor
+followed by `net.finish`, all by accept + `refuse_ms`, or the end of its wait + `refuse_ms` for a
+socket that waited. With no free slot the supervisor
 closes immediately without a response. Refusals occupy their own population and never wait
 on a client in the supervisor.
 
@@ -203,14 +211,15 @@ final HEADERS, including when that stream has no DATA credit. A local dial repor
 | Population | Admission | Release |
 |---|---|---|
 | Accepted but awaiting the supervisor | At most `inbox_cap` plus one held per listener | Supervisor takes socket |
+| Waiting for a closing slot | At accept, one per closing HTTP connection | The closing connection's task ends, or `Stop` |
 | Admitted socket | At accept admission | Last connection, stream or protocol task ends |
 | HTTP connection | At accept admission | Connection task ends, including overlap at promotion |
 | First-phase socket | At accept admission | End of first response, stream handover or upgraded protocol's `Established` (Hello accepted for WebSocket) |
 | Stream or upgrade | At promotion, before the head | Group or protocol task ends |
 | Refusal | Free refusal slot | Refusal task ends |
 
-The total socket bound is `sockets_max + refuse_max + inbox_cap + listener_count`. HTTP-15
-gives the logical byte bound. Calls reserve connection bytes at spawn. A socket whose
+The total socket bound is `sockets_max + min(http_max, sockets_max) + refuse_max + inbox_cap +
+listener_count`. HTTP-15 gives the logical byte bound. Calls reserve connection bytes at spawn. A socket whose
 connection reservation the supervisor cannot admit is refused like any other, and HTTP-12
 reports the reservation requested and the bytes available. No promotion depends on capacity
 obtained after committing its head.
@@ -670,7 +679,7 @@ promotion while the connection still owns its slot.
 
 | Reservation | Contents and release |
 |---|---|
-| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. A refusal worker costs `R = T(0) + 64 + I`. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
+| 1, 7, 7a · Fixed supervisor | Task, event inbox, router, config, one waiting-socket entry per HTTP slot, `T(0) + 64` per acceptor and `refuse_max × R` at serve, refunded at stop. A refusal worker costs `R = T(0) + 64 + I`. Diagnostics require one worker with a 256-byte formatting allowance and a one-slot report channel. One 32-byte cause cell funds the isolation of each connection factory call (FAIL-16). The supervisor calls factories one at a time, so one cell suffices, and the cell is refunded or reused once the call ends. |
 | 2–6, 9a–9b · Connection C | `T(0) + B_r + round8(out_cap) + I + J + handler_bytes + max(X, P)` across exchanges. `B_r = round8(head_max + pipeline_max + body_inline)`. The head and decoder cursor are inline. Body, drain and finish share one scratch allowance. P is the promotion reply reservation. |
 | 8–9 · Handler | X funds the shared input carrier, a one-slot demand channel, a one-slot reply channel and a task with a result large enough for the state handle and handler outcome. The target and its normalized segments draw on `handler_bytes`; the child gets the balance. It returns state on success. The connection funds the failure write independently. Measured response callbacks remain in the child’s account through their last flush. |
 | 13c · Stream handover | The handler funds one block of `round8(out_cap + state_max)` for the head and encoded state. The charge survives until the writer copies the head and the source releases the block. |
