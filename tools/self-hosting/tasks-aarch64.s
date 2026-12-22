@@ -27,6 +27,26 @@
     ret
 .endm
 
+// Keep AT_HWCAP for routines that choose by CPU feature, before its page is sealed. The
+// auxiliary vector follows the environment on the entry stack.
+.macro HWCAP stack
+    ldr x9, [\stack]
+    add x9, \stack, x9, lsl #3
+    add x9, x9, #16
+.Lhwenv\@:
+    ldr x10, [x9], #8
+    cbnz x10, .Lhwenv\@
+.Lhwaux\@:
+    ldp x10, x11, [x9], #16
+    cbz x10, .Lhwdone\@
+    cmp x10, #16                    // AT_HWCAP
+    b.ne .Lhwaux\@
+    mov x10, #0x400000
+    sub x10, x10, #1016             // native.ARM_HWCAP
+    str x11, [x10]
+.Lhwdone\@:
+.endm
+
 .macro FINISH
     mov w0, wzr
     and w9, w1, #255
@@ -345,6 +365,7 @@
 2:  mov x9, #0x400000
     sub x9, x9, #4096
     str x24, [x9]
+    HWCAP x24
     mov x0, x22
     mov x1, x23
     mov x2, #1
@@ -1123,6 +1144,7 @@
     mov x9, sp
     str x9, [x22, #8]
 .Largs_done:
+    HWCAP x24
     str x19, [x22, #144] // OsConfig.sources
     mov x0, x22
     sub x1, x23, #4096

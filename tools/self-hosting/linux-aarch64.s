@@ -15,6 +15,26 @@
     ret
 .endm
 
+// Keep AT_HWCAP for routines that choose by CPU feature, before its page is sealed. The
+// auxiliary vector follows the environment on the entry stack.
+.macro HWCAP stack
+    ldr x9, [\stack]
+    add x9, \stack, x9, lsl #3
+    add x9, x9, #16
+.Lhwenv\@:
+    ldr x10, [x9], #8
+    cbnz x10, .Lhwenv\@
+.Lhwaux\@:
+    ldp x10, x11, [x9], #16
+    cbz x10, .Lhwdone\@
+    cmp x10, #16                    // AT_HWCAP
+    b.ne .Lhwaux\@
+    mov x10, #0x400000
+    sub x10, x10, #1016             // native.ARM_HWCAP
+    str x11, [x10]
+.Lhwdone\@:
+.endm
+
 // Keep x19..x\last for the caller, as every native member does. Each return in the body
 // comes back here to restore them.
 .macro keep last
@@ -121,6 +141,7 @@
     mov x0, #7
     b.ne .Lexit
 .Lseal:
+    HWCAP x25
     mov x0, #0x100000
     mov x1, #0x300000
     mov x2, #1
