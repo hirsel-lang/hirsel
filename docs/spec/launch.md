@@ -5378,7 +5378,9 @@ starts it. Its `Reach.base` is the Place's Front route alone.
 A run that declares a `places.Seed` is a child of the harness's class `seed`. A test can
 choose its application key and seed bytes in its named `TestRun` in `hirsel.hdata`, for
 example `place_seed: Some(PlaceSeed(key: b"repo", body: b"seed"))`. Both byte strings
-are empty when the field is omitted and in dev sessions. At the first seed request the
+are empty when the field is omitted and in dev sessions. `hirsel test` starts no harness for
+a `Seed`. It derives the birth that `places.seed_place` returns from the declared key, so equal
+keys name one birth, and a test that calls it without a `place_seed` fails. At the first seed request the
 harness registers the child with the catalog's `ensure`. Every start reads that row.
 Classes default to `Code::Pinned` in the harness (`publish` answers
 `Denied("the class pins its code")`, and `upgrade` answers
