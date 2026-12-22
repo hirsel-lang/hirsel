@@ -1,0 +1,240 @@
+// Block order. A transfer to the next block costs nothing, so the blocks that run most
+// follow the ones control reaches them from, and failures come last.
+
+const APART: u64 = 18446744073709551615
+
+// How often each block runs, where body block `t` runs `weight[t]` times.
+fn plan_weights(p: machine.Plan, weight: List[u64]) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    ir.fill(mut out, list.len(p.blocks), 0)
+    out[0] = weight[0]
+    for t in 0u64 .. list.len(p.body) {
+        out[p.body[t]] = weight[t]
+    }
+    for i in 0u64 .. list.len(p.blocks) {
+        for o in view p.blocks[i].ops {
+            let to = match o {
+                machine.Branch(to: t, ..) | machine.Jump(to: t) if t < list.len(p.blocks) => t,
+                _ => continue,
+            }
+            if let machine.Edge(..) = p.blocks[to].kind {
+                out[to] = if let Some(next) = leaves_for(p.blocks[to].ops) {
+                    lesser(out[i], out[next])
+                } else {
+                    out[i]
+                }
+            }
+        }
+    }
+    out
+}
+
+fn lesser(a: u64, b: u64) -> u64 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// Where a block that ends in a jump goes.
+fn leaves_for(ops: List[machine.Op]) -> Option[u64] {
+    if list.is_empty(ops) {
+        return None
+    }
+    if let machine.Jump(to: t) = ops[list.len(ops) - 1] {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+// The other way on from a block that ends in a branch and a jump.
+fn branches_for(ops: List[machine.Op]) -> Option[u64] {
+    if list.len(ops) < 2 {
+        return None
+    }
+    if let machine.Branch(to: t, ..) = ops[list.len(ops) - 2] {
+        Some(t)
+    } else {
+        None
+    }
+}
+
+// Larger for larger weights, below 1024.
+fn weight_class(w: u64) -> u64 {
+    if w == 0 {
+        return 0
+    }
+    let zeros: u64 = int.widen(int.leading_zeros(w))
+    let top = (w << ir.narrow(zeros)) >> 59
+    (63 - zeros) * 16 + (top & 15)
+}
+
+// The blocks in the order they are laid out. Joining the heaviest transfers first puts a
+// loop's test after its body: of two equal transfers the one that is a block's only way on
+// goes first, and the jump back to the test is one. Then the arm a branch names first.
+fn block_order(p: machine.Plan, runs: List[u64]) -> List[u64] {
+    let n = list.len(p.blocks)
+    let mut keys: List[u64] = list.with_capacity(2 * n)
+    for i in 0u64 .. n {
+        let Some(on) = leaves_for(p.blocks[i].ops) else {
+            continue
+        }
+        let other = branches_for(p.blocks[i].ops)
+        let mut share = runs[i]
+        if let Some(t) = other && t < n && runs[t] > 1 && on < n && runs[on] > 1 {
+            share = share / 2
+        }
+        if on < n && runs[i] != 0 && runs[on] != 0 {
+            let w = weight_class(lesser(share, runs[on]))
+            let forked = if other == None {
+                0u64
+            } else {
+                1u64
+            }
+            ir.push(mut keys, ((1023 - w) << 42) | (forked << 41) | (i << 1) | 1)
+        }
+        if let Some(t) = other && t < n && runs[i] != 0 && runs[t] != 0 {
+            let w = weight_class(lesser(share, runs[t]))
+            ir.push(mut keys, ((1023 - w) << 42) | (1u64 << 41) | (i << 1))
+        }
+    }
+    list.sort_ordered(mut keys)
+    let mut after: List[u64] = ir.empty_list()
+    ir.fill(mut after, n, APART)
+    // The other end of the chain a first or last block is in, and whether a block is joined
+    // to one before it.
+    let mut end: List[u64] = list.with_capacity(n)
+    let mut joined: List[bool] = ir.empty_list()
+    ir.fill(mut joined, n, false)
+    for i in 0u64 .. n {
+        ir.push(mut end, i)
+    }
+    joined[0] = true
+    for key in keys {
+        let i = (key >> 1) & ((1u64 << 40) - 1)
+        let to = if key & 1 == 1 {
+            leaves_for(p.blocks[i].ops)
+        } else {
+            branches_for(p.blocks[i].ops)
+        }
+        let Some(t) = to else {
+            continue
+        }
+        if after[i] != APART || joined[t] || end[i] == t {
+            continue
+        }
+        after[i] = t
+        joined[t] = true
+        let first = end[i]
+        let last = end[t]
+        end[first] = last
+        end[last] = first
+    }
+    let mut chains: List[u64] = ir.empty_list()
+    for i in 1u64 .. n {
+        if !joined[i] {
+            let mut most = 0u64
+            let mut at = i
+            while at != APART {
+                if runs[at] > most {
+                    most = runs[at]
+                }
+                at = after[at]
+            }
+            ir.push(mut chains, ((1023 - weight_class(most)) << 42) | i)
+        }
+    }
+    list.sort_ordered(mut chains)
+    let mut out: List[u64] = list.with_capacity(n)
+    let mut at = 0u64
+    while at != APART {
+        ir.push(mut out, at)
+        at = after[at]
+    }
+    for key in chains {
+        at = key & ((1u64 << 42) - 1)
+        while at != APART {
+            ir.push(mut out, at)
+            at = after[at]
+        }
+    }
+    out
+}
+
+// Lay the blocks of `p` out, given how often each body block runs. The entry stays first.
+pkg fn lay_out(mut p: machine.Plan, weight: List[u64]) {
+    let n = list.len(p.blocks)
+    let arrive = arrivals(p)
+    let mut falls = true
+    for i in 0u64 .. n - 1 {
+        let len = list.len(p.blocks[i].ops)
+        falls = if len == 0 {
+            falls || arrive[i] > 0
+        } else {
+            match p.blocks[i].ops[len - 1] {
+                machine.Jump(..) | machine.Ret | machine.Trap => false,
+                _ => true,
+            }
+        }
+        if falls {
+            ir.push(mut p.blocks[i].ops, machine.Jump(to: i + 1))
+        }
+    }
+    let runs = plan_weights(p, weight)
+    let placed = block_order(p, runs)
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, n, 0)
+    for i in 0u64 .. n {
+        at[placed[i]] = i
+    }
+    let mut blocks: List[machine.MBlock] = list.with_capacity(n)
+    for i in placed {
+        let kind = p.blocks[i].kind
+        let mut ops = replace(mut p.blocks[i].ops, [])
+        for j in 0u64 .. list.len(ops) {
+            match ops[j] {
+                machine.Branch(cond: c, to: t) if t < n => {
+                    ops[j] = machine.Branch(cond: c, to: at[t])
+                }
+                machine.Jump(to: t) if t < n => {
+                    ops[j] = machine.Jump(to: at[t])
+                }
+                machine.TaskGuard(tick: k, sym: s, site: l, site_bits: b, to: t) if t < n => {
+                    ops[j] = machine.TaskGuard(tick: k, sym: s, site: l, site_bits: b, to: at[t])
+                }
+                _ => {}
+            }
+        }
+        ir.push(mut blocks, machine.MBlock(kind: kind, ops: take ops))
+    }
+    p.blocks = take blocks
+    for t in 0u64 .. list.len(p.body) {
+        p.body[t] = at[p.body[t]]
+    }
+    follow_branches(mut p)
+}
+
+// Branch on the condition that lets the other arm follow, or on the one that fails.
+fn follow_branches(mut p: machine.Plan) {
+    for i in 0u64 .. list.len(p.blocks) - 1 {
+        let len = list.len(p.blocks[i].ops)
+        if len < 2 {
+            continue
+        }
+        let machine.Branch(cond: c, to: yes) = p.blocks[i].ops[len - 2] else {
+            continue
+        }
+        let machine.Jump(to: no) = p.blocks[i].ops[len - 1] else {
+            continue
+        }
+        if c == machine.Overflow || failure_key(p, p.blocks[yes]) != None {
+            continue
+        }
+        if yes == i + 1 || no != i + 1 && failure_key(p, p.blocks[no]) != None {
+            p.blocks[i].ops[len - 2] = machine.Branch(cond: opposite(c), to: no)
+            p.blocks[i].ops[len - 1] = machine.Jump(to: yes)
+        }
+    }
+}
