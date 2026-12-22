@@ -29,11 +29,12 @@
 
 .macro FINISH
     mov w0, wzr
-    cbz x1, .Ldone\@
-    lsr x2, x1, #8
     and w9, w1, #255
+    cbz w9, .Ldone\@
+    ubfx x2, x1, #8, #55
     cmp w9, #255
-    b.eq .Lfailed\@
+    b.eq .Lrecorded\@
+    mov x10, x1
     mov w1, #0
     cmp w9, #1
     b.eq .Lraise\@
@@ -45,8 +46,26 @@
     b.eq .Lraise\@
     mov w1, #3
 .Lraise\@:
+    tbz x10, #63, .Lappend\@
+    orr w1, w1, #128
+.Lappend\@:
     mov x0, x28
     IMPORT
+    b .Lfailed\@
+.Lrecorded\@:
+    cbz x2, .Lfailed\@
+    ldr x10, [x28, #200]
+    cbz x10, .Lfailed\@
+    tbnz x1, #63, .Lset_site\@
+.Ltail_site\@:
+    ldr x11, [x10, #32]
+    cbz x11, .Lset_site\@
+    mov x10, x11
+    b .Ltail_site\@
+.Lset_site\@:
+    ldr x11, [x10, #24]
+    cbnz x11, .Lfailed\@
+    str x2, [x10, #24]
 .Lfailed\@:
     mov w0, #1
 .Ldone\@:

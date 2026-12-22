@@ -138,10 +138,34 @@
     mov x8, #134
     svc #0
     add sp, sp, #32
+    // Raise soft RLIMIT_NOFILE to hard limit.
+    sub sp, sp, #16
+    mov x0, #0
+    mov x1, #7
+    mov x2, #0
+    mov x3, sp
+    mov x8, #261
+    svc #0
+    cbnz x0, .Lnofile_done
+    ldp x9, x10, [sp]
+    cmp x9, x10
+    b.hs .Lnofile_done
+    str x10, [sp]
+    mov x0, #0
+    mov x1, #7
+    mov x2, sp
+    mov x3, #0
+    mov x8, #261
+    svc #0
+.Lnofile_done:
+    add sp, sp, #16
     ldr x9, .Llimit
     cbz x9, 1f
     mov x10, #STATE
     str x9, [x10, #24]
+    mvn x11, x9
+    add x11, x11, #288
+    str x11, [x10, #2248]
 1:
     // Only standalone program entry owns the process environment.
     tbz x20, #2, .Lready
@@ -186,6 +210,8 @@
 .Luncaught:
     lsr x9, x1, #8
     and x10, x1, #255
+    cmp x10, #255
+    b.eq .Lfailed
     mov x11, #0
     mov x12, #STATE
     cmp x10, #5
@@ -318,7 +344,12 @@
     mov x9, #STATE
     ldr x10, [x9, #24]
     adds x10, x10, x7
-    b.cs \denied
+    b.cc .Lretry\@
+    ldr x10, [x9, #24]
+    mvn x10, x10
+    str x7, [x9, #2224]
+    str x10, [x9, #2232]
+    b \denied
 .Lretry\@:
     cmp x6, #64, lsl #12
     b.hi .Ldirect\@
@@ -658,40 +689,55 @@
 9:  allocation_failure
 
 .section .text.arg_text,"ax"
-    keep 21
-    ldr x2, [x0]
-    adds x1, x1, #1
-    b.cs 4f
-    cmp x1, x2
-    b.hs 4f
-    add x0, x0, #8
-    ldr x19, [x0, x1, lsl #3]
-    mov x20, #0
-1:  ldrb w3, [x19, x20]
-    cbz w3, 2f
-    add x20, x20, #1
-    b 1b
-2:  mov x0, #24
-    allocate 9f, zero=0
-    mov x21, x0
-    mov x0, x20
-    allocate 8f, zero=0
-    stp x0, x20, [x21]
-    str x20, [x21, #16]
-    mov x1, #0
-    cbz x20, 5f
-3:  ldrb w2, [x19, x1]
-    strb w2, [x0, x1]
-    add x1, x1, #1
-    cmp x1, x20
-    b.lo 3b
-5:  mov x0, x21
+    // arg_text(stack=x0, skip=x1) -> unmetered List[String] header [ptr_array, n, 0]
+    keep 23
+    mov x19, x0
+    mov x20, x1
+    ldr x2, [x19]
+    adds x3, x20, #1
+    mov x21, #0
+    b.cs 1f
+    cmp x2, x3
+    b.ls 1f
+    sub x21, x2, x3
+1:  lsl x1, x21, #5
+    add x1, x1, #24
+    mov x0, #0
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    cmn x0, #4095
+    b.hs 9f
+    mov x22, x0
+    add x2, x22, #24
+    stp x2, x21, [x22]
+    str xzr, [x22, #16]
+    add x3, x2, x21, lsl #3
+    add x4, x19, x20, lsl #3
+    add x4, x4, #16
+    mov x5, #0
+2:  cmp x5, x21
+    b.hs 5f
+    ldr x6, [x4, x5, lsl #3]
+    mov x7, #0
+3:  ldrb w9, [x6, x7]
+    cbz w9, 4f
+    add x7, x7, #1
+    b 3b
+4:  str x3, [x2, x5, lsl #3]
+    stp x6, x7, [x3]
+    str xzr, [x3, #16]
+    add x3, x3, #24
+    add x5, x5, #1
+    b 2b
+5:  mov x0, x22
     finish
-4:  mov x0, #0
-    finish
-8:  mov x0, x21
-    release
-9:  allocation_failure
+9:  mov x0, #102
+    mov x8, #94
+    svc #0
 
 .section .text.list_at,"ax"
     ldp x3, x4, [x0]

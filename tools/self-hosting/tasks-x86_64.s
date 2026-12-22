@@ -32,13 +32,17 @@
 # Translate the remaining checked scalar failures at the callback boundary.
 .macro FINISH
     mov eax, 0
-    test rdx, rdx
-    je .Ldone\@
-    mov r10, rdx
-    shr r10, 8
+    mov r11, rdx
     and edx, 255
+    test edx, edx
+    je .Ldone\@
+    mov r10, r11
+    shr r10, 8
+    shl r10, 9
+    shr r10, 9
+    shr r11, 63
     cmp edx, 255
-    je .Lfailed\@
+    je .Lrecorded\@
     mov esi, 0
     cmp edx, 1
     je .Lraise\@
@@ -50,9 +54,33 @@
     je .Lraise\@
     mov esi, 3
 .Lraise\@:
+    test r11, r11
+    je .Lappend\@
+    add esi, 128
+.Lappend\@:
     mov rdi, r14
     mov rdx, r10
     IMPORT
+    jmp .Lfailed\@
+.Lrecorded\@:
+    test r10, r10
+    je .Lfailed\@
+    mov rax, [r14 + 200]
+    test rax, rax
+    je .Lfailed\@
+    test r11, r11
+    jne .Lset_site\@
+.Ltail_site\@:
+    mov rcx, [rax + 32]
+    test rcx, rcx
+    je .Lset_site\@
+    mov rax, rcx
+    jmp .Ltail_site\@
+.Lset_site\@:
+    mov rcx, [rax + 24]
+    test rcx, rcx
+    jne .Lfailed\@
+    mov [rax + 24], r10
 .Lfailed\@:
     mov eax, 1
 .Ldone\@:

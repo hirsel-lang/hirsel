@@ -176,10 +176,31 @@
     mov w0, #13                     // SIGPIPE
     mov x1, #1                      // SIG_IGN
     bl signal
+    // Raise soft RLIMIT_NOFILE up to min(hard, OPEN_MAX=10240).
+    sub sp, sp, #16
+    mov w0, #8
+    mov x1, sp
+    bl getrlimit
+    cbnz w0, .Lnofile_done
+    ldp x9, x10, [sp]
+    mov x11, #10240
+    cmp x10, x11
+    csel x10, x10, x11, lo
+    cmp x9, x10
+    b.hs .Lnofile_done
+    str x10, [sp]
+    mov w0, #8
+    mov x1, sp
+    bl setrlimit
+.Lnofile_done:
+    add sp, sp, #16
     ldr x9, .Llimit
     cbz x9, 1f
     load_state x10
     str x9, [x10, #24]
+    mvn x11, x9
+    add x11, x11, #288
+    str x11, [x10, #2248]
 1:
     // Only standalone program entry owns the process environment.
     tbz x20, #2, .Lready
@@ -224,6 +245,8 @@
 .Luncaught:
     lsr x21, x1, #8
     and x10, x1, #255
+    cmp x10, #255
+    b.eq .Lfailed
     mov x22, #0
     load_state x12
     cmp x10, #5
@@ -359,7 +382,12 @@
     load_state x9
     ldr x10, [x9, #24]
     adds x10, x10, x7
-    b.cs \denied
+    b.cc .Lretry\@
+    ldr x10, [x9, #24]
+    mvn x10, x10
+    str x7, [x9, #2224]
+    str x10, [x9, #2232]
+    b \denied
 .Lretry\@:
     cmp x6, #64, lsl #12
     b.hi .Ldirect\@
@@ -705,42 +733,57 @@
 9:  allocation_failure
 
 .section .text.arg_text,"ax"
-    keep 21
+    // arg_text(stack=x0, skip=x1) -> unmetered List[String] header [ptr_array, n, 0]
     // x0 points to [argc, argv] saved by Darwin start.
-    ldr x2, [x0]
-    adds x1, x1, #1
-    b.cs 4f
-    cmp x1, x2
-    b.hs 4f
-    ldr x0, [x0, #8]
-    ldr x19, [x0, x1, lsl #3]
-    cbz x19, 4f
-    mov x20, #0
-1:  ldrb w3, [x19, x20]
-    cbz w3, 2f
-    add x20, x20, #1
-    b 1b
-2:  mov x0, #24
-    allocate 9f, zero=0
-    mov x21, x0
-    mov x0, x20
-    allocate 8f, zero=0
-    stp x0, x20, [x21]
-    str x20, [x21, #16]
-    mov x1, #0
-    cbz x20, 5f
-3:  ldrb w2, [x19, x1]
-    strb w2, [x0, x1]
-    add x1, x1, #1
-    cmp x1, x20
-    b.lo 3b
-5:  mov x0, x21
+    keep 23
+    mov x19, x0
+    mov x20, x1
+    ldr x2, [x19]
+    adds x3, x20, #1
+    mov x21, #0
+    b.cs 1f
+    cmp x2, x3
+    b.ls 1f
+    sub x21, x2, x3
+1:  lsl x1, x21, #5
+    add x1, x1, #24
+    mov x0, #0
+    mov w2, #3                      // PROT_READ | PROT_WRITE
+    mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON
+    mov w4, #-1
+    mov x5, #0
+    bl mmap
+    cmn x0, #1
+    b.eq 9f
+    mov x22, x0
+    add x2, x22, #24
+    stp x2, x21, [x22]
+    str xzr, [x22, #16]
+    add x3, x2, x21, lsl #3
+    ldr x4, [x19, #8]
+    add x4, x4, x20, lsl #3
+    add x4, x4, #8
+    mov x5, #0
+2:  cmp x5, x21
+    b.hs 5f
+    ldr x6, [x4, x5, lsl #3]
+    mov x7, #0
+    cbz x6, 4f
+3:  ldrb w9, [x6, x7]
+    cbz w9, 4f
+    add x7, x7, #1
+    b 3b
+4:  str x3, [x2, x5, lsl #3]
+    stp x6, x7, [x3]
+    str xzr, [x3, #16]
+    add x3, x3, #24
+    add x5, x5, #1
+    b 2b
+5:  mov x0, x22
     finish
-4:  mov x0, #0
-    finish
-8:  mov x0, x21
-    release
-9:  allocation_failure
+9:  mov w0, #102
+    bl _exit
+    brk #0
 
 .section .text.sha256,"ax"
     keep 21

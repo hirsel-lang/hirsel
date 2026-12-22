@@ -584,45 +584,72 @@
     ret
 
 .section .text.arg_text,"ax"
-    mov r8, [rdi]
-    add rsi, 1
-    jc .Lmissing
-    cmp rsi, r8
-    jae .Lmissing
-    mov r12, [rdi + 8*rsi + 8]
-    xor r13d, r13d
-.Lscan:
-    movzx edx, byte ptr [r12 + r13]
-    test edx, edx
-    je .Largument
-    add r13, 1
-    jmp .Lscan
-.Largument:
-    mov esi, 24
-    allocate rsi, .Larg_denied, zero=0
-    mov rbx, rax
-    mov rsi, r13
-    allocate rsi, .Larg_cleanup, zero=0
-    mov [rbx], rax
-    mov [rbx + 8], r13
-    mov [rbx + 16], r13
+    # arg_text(stack=rdi, skip=rsi) -> unmetered List[String] header [ptr_array, n, 0]
+    # where each entry points to a (cstr, len, 0) header in host memory outside every limit.
+    sub rsp, 24
+    mov [rsp], rdi
+    mov [rsp + 8], rsi
+    mov rax, [rdi]
+    lea rcx, [rsi + 1]
+    xor r8d, r8d
+    cmp rcx, rsi
+    jb .Larg_count_ok
+    cmp rax, rcx
+    jbe .Larg_count_ok
+    mov r8, rax
+    sub r8, rcx
+.Larg_count_ok:
+    mov [rsp + 16], r8
+    mov rsi, r8
+    shl rsi, 5
+    add rsi, 24
+    xor edi, edi
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    movabs rcx, -4096
+    cmp rax, rcx
+    ja .Larg_host_oom
+    mov rdi, [rsp]
+    mov rsi, [rsp + 8]
+    mov r8, [rsp + 16]
+    lea rdx, [rax + 24]
+    mov [rax], rdx
+    mov [rax + 8], r8
+    mov QWORD PTR [rax + 16], 0
+    lea r9, [rdx + r8 * 8]
+    lea rsi, [rdi + rsi * 8 + 16]
     xor ecx, ecx
-.Larg_copy:
-    cmp rcx, r13
-    je .Larg_done
-    movzx edx, byte ptr [r12 + rcx]
-    mov [rax + rcx], dl
+.Larg_loop:
+    cmp rcx, r8
+    jae .Larg_done
+    mov r10, [rsi + rcx * 8]
+    xor r11d, r11d
+.Larg_scan:
+    movzx edi, BYTE PTR [r10 + r11]
+    test edi, edi
+    je .Larg_store
+    add r11, 1
+    jmp .Larg_scan
+.Larg_store:
+    mov [rdx + rcx * 8], r9
+    mov [r9], r10
+    mov [r9 + 8], r11
+    mov QWORD PTR [r9 + 16], 0
+    add r9, 24
     add rcx, 1
-    jmp .Larg_copy
-.Larg_cleanup:
-    mov rdi, rbx
-    release
-    jmp .Larg_denied
-.Lmissing:
-    xor ebx, ebx
+    jmp .Larg_loop
 .Larg_done:
-    mov rax, rbx
-    finish .Larg_denied
+    add rsp, 24
+    xor edx, edx
+    ret
+.Larg_host_oom:
+    mov edi, 102
+    mov eax, 231
+    syscall
 
 .section .text.sha256,"ax"
     push rbp

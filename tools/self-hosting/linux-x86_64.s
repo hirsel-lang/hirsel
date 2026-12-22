@@ -3070,6 +3070,8 @@
     mov r8, rdx
     shr r8, 8
     and edx, 255
+    cmp edx, 255
+    je .Lcause_exit
     xor r9d, r9d
     sub rsp, 16
     .macro cause last, word, size
