@@ -1544,6 +1544,8 @@ second pair and sends `[call, producer]`. The program's ends return as Sockets.
 Another handle, a nonzero operand or an unknown operation returns error 1 and
 sends nothing. Other failures use the Net error encoding, with a gone
 supervisor reported as Reset. The op waits only while the bound stream is full.
+The supervisor works outside the run, so `clock.idle` does not return while a
+task waits in the op or on either Socket.
 
 | Operation | Call | Request on the call Socket |
 |---|---|---|

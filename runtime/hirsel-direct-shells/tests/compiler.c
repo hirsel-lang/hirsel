@@ -2,6 +2,9 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,6 +23,11 @@ typedef uint8_t (*Entry)(Word, Word, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { void *data; Word len, cap; } Buffer;
 typedef struct { const char *data; Word len; } View;
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 extern uint8_t hirsel_core_os_run(Word *, View *, Entry);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
@@ -27,6 +35,13 @@ extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_
 extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
+extern Outcome hirsel_core_host_connect(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern Outcome hirsel_core_host_sleep_until(Word, Word, Word, Word);
+extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
+extern Outcome hirsel_core_clock_idle(Word, Word, Word);
+extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 
 enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE };
 enum { INPUT = 3, CPU, WALL, MEMORY, OUTPUT, BUSY, UNAVAILABLE, INTERNAL };
@@ -305,6 +320,100 @@ static uint8_t bare(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static Word spawn(Word ctx, Body body, Word arg) {
+    Value word = {8, 8, 8, 0};
+    Spawn s = hirsel_core_spawn(ctx, 10, 4096, &arg, body, (Layout){word, word}, 1);
+    assert(s.task && !s.status);
+    return s.task;
+}
+
+static void join(Word ctx, Word task) {
+    Word value;
+    Join j = hirsel_core_join(ctx, task, &value, 1);
+    assert(!j.status && !j.kind);
+}
+
+static Word virtual_time;
+static atomic_uint asked, answered;
+
+static uint8_t sleeper(Word ctx, Word *result, Word *input) {
+    *result = 0;
+    ok(hirsel_core_host_sleep_until(ctx, virtual_time, *input, 7));
+    return 0;
+}
+
+static uint8_t expires(Word ctx, Word *result, Word *input) {
+    char byte;
+    Buffer b = {&byte, 0, 1};
+    *result = 0;
+    Outcome r = hirsel_core_host_recv_bounded(ctx, *input | 1, &b, 1, 1, virtual_time, 50, 7);
+    assert(!r.status && r.error == 6);
+    return 0;
+}
+
+static uint8_t replied(Word ctx, Word *result, Word *input) {
+    char byte;
+    *result = 0;
+    atomic_fetch_add(&asked, 1);
+    take(ctx, *input, &byte, 1);
+    return 0;
+}
+
+// Answers on the call and then the producer, each long after its task began to wait.
+static void *slow(void *unused) {
+    char tag, room[CMSG_SPACE(2 * sizeof(int))];
+    struct iovec part = {&tag, 1};
+    struct msghdr m = {.msg_iov = &part, .msg_iovlen = 1, .msg_control = room, .msg_controllen = sizeof room};
+    int ends[2];
+    assert(recvmsg(channel[1], &m, 0) == 1 && tag == LIBRARY);
+    assert(CMSG_FIRSTHDR(&m)->cmsg_len == CMSG_LEN(sizeof ends));
+    memcpy(ends, CMSG_DATA(CMSG_FIRSTHDR(&m)), sizeof ends);
+    for (unsigned i = 0; i < 2; ++i) {
+        while (atomic_load(&asked) == i) usleep(1000);
+        usleep(100000);
+        atomic_store(&answered, i + 1);
+        assert(write(ends[i], "", 1) == 1);
+    }
+    assert(!close(ends[0]) && !close(ends[1]));
+    return unused;
+}
+
+static uint8_t idle(Word ctx, Word cfg, Word out) {
+    (void)cfg, (void)out;
+    ++runs;
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t len = sizeof addr;
+    assert(listener >= 0 && !bind(listener, (void *)&addr, len) && !listen(listener, 1));
+    assert(!getsockname(listener, (void *)&addr, &len));
+    Word live = ok(hirsel_core_host_connect(ctx, 2, 0, 0, INADDR_LOOPBACK, ntohs(addr.sin_port), 0, 0, 0, 0));
+    ok(hirsel_core_net_split(ctx, live, 7));
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+    virtual_time = ok(clock);
+
+    // An open call no task waits on leaves live waits and their virtual deadlines alone.
+    Outcome call = begin(ctx, LIBRARY);
+    Word waiting = spawn(ctx, expires, live);
+    Outcome next = hirsel_core_clock_idle(ctx, clock.written, 0);
+    assert(ok(next) == 50 && next.written == 1);
+    ok(hirsel_core_clock_advance_to(ctx, clock.written, 50, 0));
+    join(ctx, waiting);
+
+    Word sockets[] = {call.value, call.written}, asleep = spawn(ctx, sleeper, 73);
+    for (unsigned i = 0; i < 2; ++i) {
+        waiting = spawn(ctx, replied, sockets[i]);
+        next = hirsel_core_clock_idle(ctx, clock.written, 0);
+        assert(atomic_load(&answered) == i + 1 && ok(next) == 73 && next.written == 1);
+        join(ctx, waiting);
+        finish(ctx, sockets[i]);
+    }
+    ok(hirsel_core_clock_advance_to(ctx, clock.written, 73, 0));
+    join(ctx, asleep);
+    finish(ctx, live);
+    assert(!close(listener));
+    return 0;
+}
+
 static uint8_t start(int granted, Entry entry) {
     Word params[] = {15, 0};
     Word input[40] = {[0] = 65536, [5] = granted ? 1 << 15 : 0, [7] = (Word)params, [8] = granted};
@@ -393,6 +502,14 @@ int main(int argc, char **argv) {
     assert(!start(0, bare) && runs == 1);
     designate();
     assert(!start(1, alone) && runs == 2);
+    designate();
+    pthread_t far;
+    assert(!pthread_create(&far, NULL, slow, NULL));
+    Word params[] = {15, 0, 1, 0}, rule[11] = {0, 0, INADDR_LOOPBACK, 32 | (1UL << 16) | (65535UL << 32)};
+    Word input[40] = {[0] = 1 << 20, [5] = 1 << 15 | 2, [7] = (Word)params, [8] = 2, [9] = (Word)rule, [10] = 1};
+    View names[] = {{"judge", 5}, {"net", 3}};
+    assert(!hirsel_core_os_run(input, names, idle) && runs == 3);
+    assert(!pthread_join(far, NULL) && !close(channel[1]));
     int image = open("/proc/self/exe", O_RDONLY | O_CLOEXEC);
     int kit = memfd_create("toolchain", MFD_CLOEXEC);
     assert(image >= 0 && kit >= 0);
@@ -406,6 +523,6 @@ int main(int argc, char **argv) {
     serve(argv[1], image, -1, absent);
     limits[WALL_MS] = 200;
     serve(argv[1], image, kit, overdue);
-    assert(runs == 6);
-    puts("Compiler binding, calls, producer credits, worker failures, limits and queue passed");
+    assert(runs == 7);
+    puts("Compiler binding, idle clocks, calls, producer credits, worker failures, limits and queue passed");
 }
