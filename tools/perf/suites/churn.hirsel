@@ -1,0 +1,216 @@
+// Short-lived stateful actors on one host: Hirsel, RivetKit and workerd each serve the same seeded
+// schedule of openings, durable writes and retirements. The comparison harness runs outside this
+// tree and writes one receipt per subject; this reads the three receipts of one comparison.
+
+pub const ROUTE: String = "suites/churn"
+
+/// The harness's receipt and workload identities.
+const RECEIPT: String = "hirsel-benchmarks/receipt/1"
+
+const WORKLOAD: String = "actor-churn/1"
+
+pub const NODE_VERSION: String = "24.23.0"
+
+const ACTORS: u64 = 1000
+
+pub const ROW: String = "churn/local-fsync/1000"
+
+/// One compared system: its engine name, the version a peer is pinned to and how the harness
+/// places its actors.
+pub type Subject: key {
+    engine: String,
+    version: Option[String],
+    placement: String
+}
+
+pub fn subjects() -> List[Subject] {
+    [
+        Subject(engine: "hirsel", version: None, placement: "packed"),
+        Subject(engine: "rivetkit", version: Some("3.1.2"), placement: "dedicated"),
+        Subject(engine: "workerd", version: Some("1.20261202.1"), placement: "dedicated"),
+    ]
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let f = runners.decl.Family(
+        route: ROUTE,
+        shard: "churn",
+        cadence: Weekly,
+        owner: "peers",
+        host_class: "i9",
+        requires: ["reserved-cores", "disk"],
+        budget: model.catalog.Budget(wall_s: 1200u64, rss_bytes: 17179869184u64, cpus: 24u64),
+    )
+    let metrics: List[
+        model.wire.MetricDecl,
+    ] = [
+        runners.decl.wall_ns("ack_p99_ns"),
+        runners.decl.wall_ns("ack_p50_ns"),
+        runners.decl.wall_ns("cold_ack_p99_ns"),
+        runners.decl.wall_ns("warm_ack_p99_ns"),
+        runners.decl.tally("failed_writes"),
+        runners.decl.size("pss_per_actor_bytes"),
+    ]
+    let mut r = runners.decl.row(f, ROW, take metrics)
+    r.disposition = ReceiptOnly
+    [take r]
+}
+
+/// What identifies a comparison: a new peer version or workload starts a new series.
+pub fn method(r: model.catalog.Row) -> model.identity.Method {
+    let mut pins: List[model.wire.Pin] = [model.wire.Pin(name: "node", value: NODE_VERSION)]
+    for s in subjects() {
+        if let Some(v) = s.version {
+            list.push(mut pins, model.wire.Pin(name: clone(s.engine), value: clone(v)))
+        }
+    }
+    model.identity.Method(
+        workload: clone(r.id),
+        corpus: WORKLOAD,
+        metrics: clone(r.metrics),
+        oracle: "acknowledged-writes+kill-recovery",
+        timing: "planned-send-to-ack",
+        build: "direct-release",
+        pins: take pins,
+    )
+}
+
+/// One subject's receipt: what it measured, when, and the conditions its peers must share.
+pub type Reading: key {
+    engine: String,
+    measured_at: u64,
+    metrics: List[model.wire.Metric],
+    conditions: String
+}
+
+fn whole(x: f64) -> Result[u64, std.json.FieldError] {
+    match (float.to_int(float.round(x)) : Result[u64, FloatError]) {
+        Ok(n) => Ok(n),
+        Error(_) => Error(NumberRange),
+    }
+}
+
+fn value(metrics: std.json.Json, name: String) -> Result[f64, std.json.FieldError] {
+    std.json.f64_field(std.json.object_field(metrics, name)?, "value")
+}
+
+/// The machine both processes ran on and the processors each was given.
+fn conditions(doc: std.json.Json) -> Result[String, std.json.FieldError] {
+    let harness = std.json.object_field(doc, "harness")?
+    let mut out = "harness \(std.json.text_field(harness, "commit")?)"
+    let nodes = std.json.array_field(std.json.object_field(doc, "host")?, "nodes")?
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(nodes), 0u64) {
+        if let Some(n) = std.json.array_get(nodes, i) {
+            for key in ["role", "cpu_model", "cpuset", "kernel", "storage", "filesystem"] {
+                string.push(mut out, " \(key)=\(std.json.text_field(n, key)?)")
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn identity(
+    doc: std.json.Json,
+    s: Subject,
+    commit: String,
+) -> Result[Option[String], std.json.FieldError] {
+    let subject = std.json.object_field(doc, "subject")?
+    let want_case = "churn/single-host/local-fsync/\(s.placement)/n=\(ACTORS)"
+    let refusals = std.json.array_field(doc, "refusals")?
+    if std.json.text_field(doc, "schema")? != RECEIPT
+        || std.json.text_field(doc, "suite")? != "actor-churn"
+        || std.json.text_field(doc, "case")? != want_case {
+        return Ok(Some("is not a \(RECEIPT) of \(want_case)"))
+    }
+    if !std.json.bool_field(doc, "qualified")? || std.json.array_len(refusals) != Some(0u64) {
+        return Ok(Some("is not qualified"))
+    }
+    if std.json.bool_field(std.json.object_field(doc, "harness")?, "dirty")? {
+        return Ok(Some("came from a modified harness"))
+    }
+    if std.json.text_field(subject, "name")? != s.engine {
+        return Ok(Some("measures another subject"))
+    }
+    match s.version {
+        Some(v) => if std.json.text_field(subject, "version")? != v {
+            return Ok(Some("is not of the pinned version \(v)"))
+        },
+        None => {
+            let release = std.json.object_field(subject, "release")?
+            if std.json.text_field(release, "source_commit")? != commit {
+                return Ok(Some("was not built from \(commit)"))
+            }
+        },
+    }
+    Ok(None)
+}
+
+fn reading(doc: std.json.Json, s: Subject) -> Result[Reading, std.json.FieldError] {
+    let m = std.json.object_field(doc, "metrics")?
+    let mut metrics: List[model.wire.Metric] = list.new()
+    for (
+        name,
+        from,
+    ) in [
+        ("ack_p99_ns", "latency_p99_ms"),
+        ("ack_p50_ns", "latency_p50_ms"),
+        ("cold_ack_p99_ns", "cold_first_write_p99_ms"),
+        ("warm_ack_p99_ns", "warm_write_p99_ms"),
+    ] {
+        list.push(mut metrics, runners.decl.whole(name, whole(value(m, from)? * 1000000.0)?))
+    }
+    let planned = value(m, "planned_writes")?
+    let failed = whole(value(m, "failed_or_slow_fraction")? * planned)?
+    list.push(mut metrics, runners.decl.whole("failed_writes", failed))
+    let pss = whole(value(m, "pss_per_awake_actor_bytes")?)?
+    list.push(mut metrics, runners.decl.whole("pss_per_actor_bytes", pss))
+    let at = match std.time.parse_rfc3339(std.json.text_field(doc, "measured_at")?) {
+        Ok((t, _)) => (int.try_narrow(std.time.unix_secs(t)) : Option[u64]),
+        Error(_) => None,
+    }
+    let Some(measured_at) = at else {
+        return Error(UnexpectedKind)
+    }
+    Ok(Reading(
+        engine: clone(s.engine),
+        measured_at: measured_at,
+        metrics: take metrics,
+        conditions: "\(conditions(doc)?) planned=\(whole(planned)?)",
+    ))
+}
+
+/// One subject's receipt. A run that acknowledged no write has no latency and is refused.
+pub fn receipt(s: Subject, raw: String, commit: String) -> Result[Reading, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            return Error("the \(s.engine) receipt is not JSON")
+        }
+        match identity(doc, s, commit) {
+            Ok(None) => (),
+            Ok(Some(why)) => return Error("the \(s.engine) receipt \(why)"),
+            Error(_) => return Error("the \(s.engine) receipt lacks a field"),
+        }
+        match reading(doc, s) {
+            Ok(x) => Ok(x),
+            Error(_) => Error("the \(s.engine) receipt lacks a measured value"),
+        }
+    }
+}
+
+/// The three receipts of one comparison, in subjects() order: one harness, machine, processor
+/// split and schedule, so their ratios compare the systems alone.
+pub fn comparison(raws: List[String], commit: String) -> Result[List[Reading], String] {
+    let all = subjects()
+    if list.len(raws) != list.len(all) {
+        return Error("a comparison has one receipt per subject")
+    }
+    let mut out: List[Reading] = list.new()
+    for i in 0u64 .. list.len(all) {
+        let x = receipt(all[i], raws[i], commit)?
+        if i > 0u64 && x.conditions != out[0u64].conditions {
+            return Error("the \(x.engine) receipt ran under other conditions than hirsel's")
+        }
+        list.push(mut out, take x)
+    }
+    Ok(out)
+}

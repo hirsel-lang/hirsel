@@ -44,37 +44,6 @@ pub fn store_files(k: registry.Kit) -> List[String] {
     out
 }
 
-/// The store kit manifest over its files, given as (name, bytes) in path order.
-pub fn store_manifest(sha: String, images: List[(String, Bytes)]) -> String {
-    let mut files: List[host.bundle.Entry] = list.new()
-    for (name, data) in images {
-        list.push(
-            mut files,
-            host.bundle.Entry(
-                path: clone(name),
-                size: list.len(data),
-                sha256: std.sha256.hex(data),
-            ),
-        )
-    }
-    // A manifest lists its files in bytewise path order.
-    list.sort(
-        mut files,
-        fn(a: host.bundle.Entry, b: host.bundle.Entry) -> Order {
-            if a.path < b.path {
-                Less
-            } else if b.path < a.path {
-                Greater
-            } else {
-                Equal
-            }
-        },
-    )
-    host
-        .bundle
-        .render_manifest(host.bundle.Manifest(kit: "store", source: clone(sha), files: take files))
-}
-
 pub fn store_build(k: registry.Kit) -> List[String] {
     let mut args: List[String] = ["build", clone(k.package)]
     for flag in k.flags {
@@ -116,14 +85,9 @@ fn store_revision(env: Env, source: String) -> Result[String, Fail] waits {
     Ok(sha)
 }
 
-fn publish_store(
-    env: Env,
-    k: registry.Kit,
-    source: String,
-    sha: String,
-    work: String,
-    out: String,
-) -> Result[String, Fail] waits {
+/// Builds each image in its own workspace below `work` and collects them, their build
+/// responses and the toolchain record in `work`/kit.
+fn store_kit(env: Env, k: registry.Kit, sha: String, work: String) -> Result[(), Fail] waits {
     let images = registry.store_images(k)
     let mut arms: List[String] = list.new()
     for (arm, _) in images {
@@ -131,7 +95,7 @@ fn publish_store(
             continue
         }
         let _ = subdir(env.data, "\(work)/\(arm)")?
-        let _ = exec(env, STAGE, [clone(arm), clone(source), "\(work)/\(arm)"], "", 120)?
+        let _ = exec(env, STAGE, [clone(arm), CHECKOUT, "\(work)/\(arm)"], "", 120)?
         let _ = exec(
             env,
             TOOLCHAIN,
@@ -140,66 +104,20 @@ fn publish_store(
         )?
         list.push(mut arms, clone(arm))
     }
-    if store_revision(env, source)? != sha {
+    if store_revision(env, CHECKOUT)? != sha {
         return Error(Invalid("Store source changed while staging \(sha)"))
     }
     let kit = subdir(env.data, "\(work)/kit")?
-    let mut staged: List[(String, Bytes)] = list.new()
     for (arm, image) in images {
         let ws = "\(work)/\(arm)"
         let response = exec(env, TOOLCHAIN, store_build(image), ws, 2700)?
         let _ = built(string.new(), clone(response)) ?=> |why| Producer("\(image.image): \(why)")
         core.host.rename(env.data, "\(ws)/\(image.image)", "\(work)/kit/\(image.image)")
             ?=> |e| Unavailable("stage \(image.image): \(host.durable.io_text(e))")
-        let data = read_bytes(kit, image.image, host.bundle.KIT_FILE_BYTES_MAX)?
-        if list.is_empty(data) {
-            return Error(Producer("empty Store image \(image.image)"))
-        }
-        list.push(mut staged, (clone(image.image), take data))
-        let name = "\(image.image).response.json"
-        put(kit, name, clone(response))?
-        list.push(mut staged, (name, string.into_bytes(take response)))
+        put(kit, "\(image.image).response.json", response)?
     }
     // The toolchain's record names the commit compiler and the runtime shells it stages.
-    let record = read_bytes(env.data, "toolchain/record.json", 1048576u64)?
-    put_bytes(kit, TOOLCHAIN_RECORD, clone(record))?
-    list.push(mut staged, (TOOLCHAIN_RECORD, take record))
-    let text = store_manifest(sha, staged)
-    let digest = std.sha256.hex(string.as_bytes(text))
-    put(kit, host.bundle.MANIFEST_NAME, text)?
-    let _ = host.bundle.verify(kit, digest, k.family, sha)
-        ?=> |e| Producer(host.bundle.bundle_error_text(e))
-    if let Some((parent, _)) = std.string.rsplit_once(out, "/") {
-        let _ = subdir(env.data, string.from(parent))?
-    }
-    match core.host.rename_dir(env.data, "\(work)/kit", out) {
-        Ok(()) => (),
-        Error(Exists) => {
-            let existing = std.dir.narrow(env.data, out) ?=> |_| Invalid("cannot open \(out)")
-            let _ = host.bundle.verify(existing, digest, k.family, sha)
-                ?=> |e| Invalid("\(out): \(host.bundle.bundle_error_text(e))")
-        },
-        Error(e) => return Error(Unavailable("publish \(out): \(host.durable.io_text(e))")),
-    }
-    Ok("store images source \(sha) manifest sha256:\(digest)")
-}
-
-fn store_kit(env: Env, k: registry.Kit, source: String, out: String) -> Result[String, Fail] waits {
-    if !std.path.is_valid(source) || !std.path.is_valid(out) {
-        return Error(Invalid("Store source and output must be paths below the data directory"))
-    }
-    let sha = store_revision(env, source)?
-    if string.starts_with(out, "kits/") && out != "kits/\(sha)/store" {
-        return Error(Invalid("Store checkout is at \(sha), cannot stage \(out)"))
-    }
-    let mut work = string.with_capacity(64)
-    string.push(mut work, "store-build-")
-    let _ = std.dir.create_temp(env.data, mut work)
-        ?=> |e| Unavailable("Store workspace: \(host.durable.io_text(e))")
-    let result = publish_store(env, k, source, sha, work, out)
-    std.dir.remove_all(env.data, work)
-        ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
-    result
+    put_bytes(kit, TOOLCHAIN_RECORD, read_bytes(env.data, "toolchain/record.json", 1048576u64)?)
 }
 
 /// How a box runs one Store row from the Store kit: the workload its build response is checked

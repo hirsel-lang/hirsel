@@ -1,0 +1,701 @@
+// `hirsel-perf report`: the published board.json as one compact Markdown page. Rows that share
+// their first three path segments share a line, whose status counts every series behind it, so
+// a line never reads as passing while one of its series regressed, went stale or has no value.
+
+/// The sections, in page order, each with the title of its table.
+pub fn groups() -> List[String] {
+    ["Compile", "Language", "Multicore / Runtime / Regress", "Store", "Systems"]
+}
+
+/// The largest board.json the report reads.
+pub const BOARD_BYTES_MAX: u64 = 67108864
+
+/// A board older than this is called out: the publisher runs every five minutes.
+const FRESH_S: u64 = 1800
+
+/// Metrics that can stand for a line, best first. A line without any shows its first metric.
+fn headlines() -> List[String] {
+    [
+        "geomean_vs_rust",
+        "kernel_ns",
+        "keys_per_s",
+        "direct_bytes_per_s",
+        "direct_signatures_per_s",
+        "direct_handshakes_per_s",
+        "direct_client_cpu_ns_per_op",
+        "useful_per_s",
+        "ns_per_op",
+        "startup_ns",
+        "stripped_bytes",
+        "wall_ns",
+        "ack_p99_ns",
+        "p50_ns",
+        "wake_p50_ns",
+        "p99_ns",
+    ]
+}
+
+/// The peers a `direct_` metric is paired with in the same row.
+fn peer_engines() -> List[String] {
+    ["openssl", "ring", "libzstd"]
+}
+
+pub type Value: key {
+    value: String,
+    commit: String,
+    measured_at: u64,
+    baseline: Option[String],
+    verdict: String
+}
+
+pub type Series: key {
+    id: String,
+    metric: String,
+    host: String,
+    engine: String,
+    value: Option[Value],
+    /// The newest attempt's commit and time.
+    latest: Option[(String, u64)],
+    stale: Option[String],
+    coverage: String
+}
+
+pub type Family: key {
+    id: String,
+    rows: List[Series]
+}
+
+pub type Section: key {
+    title: String,
+    updated_at: Option[u64],
+    refusal: Option[String]
+}
+
+pub type Board: key {
+    generation: u64,
+    now: u64,
+    health: List[String],
+    families: List[Family],
+    sections: List[Section]
+}
+
+// ---- reading ---------------------------------------------------------------------------------
+
+/// `host H method M engine E ...`: the host and the engine.
+fn series_parts(s: String) -> (String, String) {
+    let mut host = string.new()
+    let mut engine = string.new()
+    let mut label = string.new()
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(s, at, " ") {
+        at = next
+        if label == "host" {
+            host = string.from(w)
+        } else if label == "engine" {
+            engine = string.from(w)
+        }
+        label = string.from(w)
+    }
+    (host, engine)
+}
+
+fn series[in r](x: std.json.Json in r) -> Result[Series, std.json.FieldError] {
+    let value: Option[Value] = match std.json.field(x, "eligible") {
+        None => None,
+        Some(Null) => None,
+        Some(
+            e,
+        ) => Some(Value(
+            value: std.json.text_field(e, "value")?,
+            commit: std.json.text_field(e, "commit")?,
+            measured_at: std.json.u64_field(e, "measured_at")?,
+            baseline: std.json.opt_text_field(e, "baseline")?,
+            verdict: std.json.text_field(e, "verdict")?,
+        )),
+    }
+    let latest: Option[(String, u64)] = match std.json.field(x, "latest") {
+        None => None,
+        Some(Null) => None,
+        Some(l) => Some((std.json.text_field(l, "commit")?, std.json.u64_field(l, "at")?)),
+    }
+    let (host, engine) = series_parts(option.unwrap_or(std.json.opt_text_field(x, "series")?, ""))
+    Ok(Series(
+        id: std.json.text_field(x, "id")?,
+        metric: std.json.text_field(x, "metric")?,
+        host: host,
+        engine: engine,
+        value: value,
+        latest: latest,
+        stale: std.json.opt_text_field(x, "stale")?,
+        coverage: std.json.text_field(x, "coverage")?,
+    ))
+}
+
+fn board_of[in r](doc: std.json.Json in r) -> Result[Board, std.json.FieldError] {
+    let mut health: List[String] = list.new()
+    let found = std.json.array_field(doc, "health")?
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(found), 0) {
+        if let Some(f) = std.json.array_get(found, i) {
+            list.push(
+                mut health, "\(std.json.text_field(f, "level")?) \(std.json.text_field(f, "code")?)",
+            )
+        }
+    }
+    let mut families: List[Family] = list.new()
+    let fams = std.json.array_field(doc, "families")?
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(fams), 0) {
+        let Some(f) = std.json.array_get(fams, i) else {
+            break
+        }
+        let mut rows: List[Series] = list.new()
+        let raw = std.json.array_field(f, "rows")?
+        for j in 0u64 .. option.unwrap_or(std.json.array_len(raw), 0) {
+            if let Some(r) = std.json.array_get(raw, j) {
+                list.push(mut rows, series(r)?)
+            }
+        }
+        list.push(mut families, Family(id: std.json.text_field(f, "id")?, rows: rows))
+    }
+    let mut sections: List[Section] = list.new()
+    let secs = std.json.array_field(doc, "sections")?
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(secs), 0) {
+        if let Some(s) = std.json.array_get(secs, i) {
+            list.push(
+                mut sections,
+                Section(
+                    title: std.json.text_field(s, "title")?,
+                    updated_at: std.json.opt_u64_field(s, "updated_at")?,
+                    refusal: std.json.opt_text_field(s, "refusal")?,
+                ),
+            )
+        }
+    }
+    Ok(Board(
+        generation: std.json.u64_field(doc, "generation")?,
+        now: std.json.u64_field(doc, "now")?,
+        health: health,
+        families: families,
+        sections: sections,
+    ))
+}
+
+/// The board one published board.json states.
+pub fn parse(text: String) -> Result[Board, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            return Error("not JSON")
+        }
+        if std.json.text_field(doc, "schema") != Ok(string.from(board.board.SCHEMA))
+            || std.json.u64_field(doc, "version") != Ok(board.board.VERSION) {
+            return Error("not a \(board.board.SCHEMA) version \(board.board.VERSION) document")
+        }
+        match board_of(doc) {
+            Ok(b) => Ok(b),
+            Error(_) => Error("a board field is missing or has another type"),
+        }
+    }
+}
+
+// ---- lines -----------------------------------------------------------------------------------
+
+/// The first three path segments of a row id.
+fn head_of(id: String) -> String {
+    let b = string.as_bytes(id)
+    let mut seen = 0u64
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'/' {
+            seen += 1
+            if seen == 3 {
+                return string.from(string.slice(id, 0, i))
+            }
+        }
+    }
+    clone(id)
+}
+
+/// The section a family's rows belong to, as an index into groups().
+pub fn group_of(family: String) -> u64 {
+    match std.path.name(family) {
+        "compile" => 0,
+        "awfy" => 1,
+        "peers" => 1,
+        "arena" => 1,
+        "unicode" => 1,
+        "sr" => 3,
+        "parquet" => 3,
+        "systems" => 4,
+        "http" => 4,
+        "network" => 4,
+        _ => 2,
+    }
+}
+
+fn higher_is_better(metric: String) -> bool {
+    string.ends_with(metric, "_per_s")
+        || string.ends_with(metric, "_rps")
+        || metric == "concurrency"
+}
+
+fn number(s: String) -> Option[f64] {
+    match std.float.parse64(s) {
+        Ok(x) => Some(x),
+        Error(_) => None,
+    }
+}
+
+/// The geometric mean, or None unless every value is positive.
+fn geomean(xs: List[f64]) -> Option[f64] {
+    if list.is_empty(xs) {
+        return None
+    }
+    let mut sum: f64 = 0.0
+    for x in xs {
+        if !(x > 0.0) {
+            return None
+        }
+        sum += std.float.ln(x)
+    }
+    let n: f64 = float.from_int(list.len(xs))
+    Some(std.float.exp(sum / n))
+}
+
+fn fixed(x: f64, digits: u64) -> String {
+    let mut out = string.new()
+    std.float.push_fixed64(mut out, x, digits)
+    out
+}
+
+fn scaled(x: f64, steps: List[(f64, String)]) -> String {
+    for (size, unit) in steps {
+        if x >= size {
+            return "\(fixed(x / size, 2))\(unit)"
+        }
+    }
+    fixed(x, 2)
+}
+
+fn amount(metric: String, x: f64) -> String {
+    if string.ends_with(metric, "_ns")
+        || metric == "ns_per_op"
+        || string.ends_with(metric, "_ns_per_op") {
+        return scaled(x, [(1e9, " s"), (1e6, " ms"), (1e3, " µs"), (0.0, " ns")])
+    }
+    if string.ends_with(metric, "bytes_per_s") {
+        return "\(scaled(x, [(1073741824.0, " GiB"), (1048576.0, " MiB"), (1024.0, " KiB"), (0.0, " B")]))/s"
+    }
+    if string.ends_with(metric, "_bytes") {
+        return scaled(
+            x,
+            [(1073741824.0, " GiB"), (1048576.0, " MiB"), (1024.0, " KiB"), (0.0, " B")],
+        )
+    }
+    let shown = scaled(x, [(1e9, " G"), (1e6, " M"), (1e3, " k")])
+    if string.ends_with(metric, "_per_s") {
+        "\(shown)/s"
+    } else {
+        shown
+    }
+}
+
+fn ratio(x: Option[f64]) -> Option[String] {
+    match x {
+        Some(r) => Some("\(fixed(r, 3))×"),
+        None => None,
+    }
+}
+
+/// Whether a series carries the measured system rather than a peer.
+fn ours(s: Series) -> bool {
+    s.engine == "hirsel"
+}
+
+/// Whether the source measured this value: the same row, host and commit, so the pair ran
+/// against one build.
+fn matched(a: Series, x: Value, b: Series, y: Value) -> bool {
+    a.id == b.id && a.host == b.host && x.commit == y.commit
+}
+
+/// The peer ratios of the headline cells: another engine's same metric, the same row's peer
+/// twin of a `direct_` metric, or a ratio the row itself measured.
+fn peers(rows: List[Series], cells: List[(Series, Value)], metric: String) -> String {
+    let mut names: List[(String, String, List[f64])] = list.new()
+    if let Some(peer) = string.strip_prefix(metric, "geomean_vs_") {
+        for (_, v) in cells {
+            if let Some(x) = number(v.value) {
+                list.push(mut names, (string.from(peer), clone(v.commit), [x]))
+            }
+        }
+    }
+    for (a, x) in cells {
+        for b in rows {
+            let Some(y) = b.value else {
+                continue
+            }
+            if !matched(a, x, b, y) {
+                continue
+            }
+            let mut peer: Option[String] = None
+            let mut value: Option[f64] = match (number(x.value), number(y.value)) {
+                (Some(n), Some(d)) => if d > 0.0 {
+                    Some(n / d)
+                } else {
+                    None
+                },
+                _ => None,
+            }
+            if !ours(b) && b.metric == metric {
+                peer = Some(clone(b.engine))
+            }
+            if let Some(rest) = string.strip_prefix(metric, "direct_") {
+                for p in peer_engines() {
+                    if b.metric == "\(p)_\(rest)" {
+                        peer = Some(clone(p))
+                    }
+                }
+            }
+            if let Some(p) = string.strip_prefix(b.metric, "ratio_vs_") {
+                peer = Some(string.from(p))
+                value = number(y.value)
+            }
+            let Some(name) = peer else {
+                continue
+            }
+            let Some(r) = value else {
+                continue
+            }
+            let mut found = false
+            for i in 0u64 .. list.len(names) {
+                if names[i].0 == name {
+                    list.push(mut names[i].2, r)
+                    found = true
+                }
+            }
+            if !found {
+                list.push(mut names, (name, clone(x.commit), [r]))
+            }
+        }
+    }
+    let mut out: List[String] = list.new()
+    for (name, _, rs) in names {
+        if let Some(r) = ratio(geomean(rs)) {
+            list.push(mut out, "\(r) \(name)")
+        }
+    }
+    joined(out, ", ")
+}
+
+fn joined(xs: List[String], by: String) -> String {
+    let mut out = string.new()
+    string.join(mut out, xs, by)
+    out
+}
+
+/// Producer text inside a table cell: no column separator, tag or line break.
+fn cell(s: String) -> String {
+    let mut a = string.new()
+    string.push_replaced(mut a, s, "|", "\\|")
+    let mut b = string.new()
+    string.push_replaced(mut b, a, "<", "\\<")
+    let mut c = string.new()
+    string.push_replaced(mut c, b, "\n", " ")
+    c
+}
+
+fn dash(s: String) -> String {
+    if string.is_empty(s) {
+        "—"
+    } else {
+        clone(s)
+    }
+}
+
+/// The state of every enabled series behind a line, worst first, as counts of the whole.
+fn status(rows: List[Series], commit: String) -> String {
+    let mut counts: List[
+        (String, u64),
+    ] = [
+        ("**regressed**", 0),
+        ("stale", 0),
+        ("unmeasured", 0),
+        ("at older commits", 0),
+        ("no baseline yet", 0),
+        ("improved", 0),
+        ("held", 0),
+        ("unjudged", 0),
+    ]
+    let mut total = 0u64
+    let mut gated = false
+    for s in rows {
+        if s.coverage == board.board.coverage_text(Off("")) {
+            continue
+        }
+        total += 1
+        gated = gated || s.coverage == board.board.coverage_text(Gated)
+        let at: u64 = match s.value {
+            None => 2,
+            Some(v) => if string.contains(v.verdict, "regressed") {
+                0
+            } else if s.stale != None {
+                1
+            } else if v.commit != commit {
+                3
+            } else if string.contains(v.verdict, "unscored") {
+                4
+            } else if string.contains(v.verdict, "improved") {
+                5
+            } else if string.contains(v.verdict, "held") {
+                6
+            } else {
+                7
+            },
+        }
+        counts[at].1 += 1
+    }
+    let mut parts: List[String] = list.new()
+    for (name, n) in counts {
+        if n > 0 {
+            list.push(mut parts, "\(name) \(n)/\(total)")
+        }
+    }
+    let text = joined(parts, ", ")
+    if gated {
+        text
+    } else {
+        "\(text) (ungated)"
+    }
+}
+
+/// The headline of a line: its metric, the newest commit that measured it, and that commit's
+/// cells. None when no series of ours has a value.
+fn headline(rows: List[Series]) -> Option[(String, Value, List[(Series, Value)])] {
+    let mut names: List[String] = headlines()
+    for s in rows {
+        if ours(s) && !list.contains(names, s.metric) {
+            list.push(mut names, clone(s.metric))
+        }
+    }
+    for metric in names {
+        let mut newest: Option[Value] = None
+        for s in rows {
+            if !ours(s) || s.metric != metric {
+                continue
+            }
+            if let Some(v) = s.value {
+                let later = match newest {
+                    Some(n) => v.measured_at > n.measured_at,
+                    None => true,
+                }
+                if later {
+                    newest = Some(clone(v))
+                }
+            }
+        }
+        let Some(n) = newest else {
+            continue
+        }
+        let mut cells: List[(Series, Value)] = list.new()
+        for s in rows {
+            if let Some(v) = s.value {
+                if ours(s) && s.metric == metric && v.commit == n.commit {
+                    list.push(mut cells, (clone(s), clone(v)))
+                }
+            }
+        }
+        return Some((clone(metric), n, cells))
+    }
+    None
+}
+
+type Tested {
+    commit: String,
+    at: u64
+}
+
+/// Commit, landing time and test time, the three cells every table ends its data with.
+fn provenance(t: Option[Tested], landed: Map[String, u64]) -> String {
+    let Some(x) = t else {
+        return "— | — | —"
+    }
+    let when = match map.get(landed, x.commit) {
+        Some(at) => model.amsterdam.text(at),
+        None => "not on main",
+    }
+    "`\(string.slice(x.commit, 0, order.min(10, string.byte_len(x.commit))))` | \(when) | \(model.amsterdam.text(x.at))"
+}
+
+fn line(key: String, rows: List[Series], landed: Map[String, u64]) -> Option[String] {
+    let (metric, newest, cells) = headline(rows)?
+    let mut values: List[f64] = list.new()
+    let mut based: List[f64] = list.new()
+    for (_, v) in cells {
+        let Some(x) = number(v.value) else {
+            continue
+        }
+        list.push(mut values, x)
+        if let Some(b) = v.baseline {
+            if let Some(y) = number(b) {
+                if y > 0.0 {
+                    list.push(mut based, x / y)
+                }
+            }
+        }
+    }
+    let shown = if list.len(values) == 1 {
+        amount(metric, values[0])
+    } else {
+        match geomean(values) {
+            Some(g) => "\(amount(metric, g)) (geomean of \(list.len(values)))",
+            None => "\(list.len(values)) cells, some zero",
+        }
+    }
+    let better = if higher_is_better(metric) {
+        "↑"
+    } else {
+        "↓"
+    }
+    let base = option.unwrap_or(ratio(geomean(based)), "—")
+    let peer = dash(peers(rows, cells, metric))
+    let when = provenance(
+        Some(Tested(commit: clone(newest.commit), at: newest.measured_at)),
+        landed,
+    )
+    Some(
+        "| \(key) | `\(metric)` \(better) \(shown) | \(base) | \(peer) | \(when) | \(status(rows, newest.commit)) |\n",
+    )
+}
+
+/// Every full commit the page names, for its landing times.
+pub fn commits(b: Board) -> List[String] {
+    let mut seen: Map[String, bool] = map.new()
+    for f in b.families {
+        for s in f.rows {
+            if let Some(v) = s.value {
+                map.insert(mut seen, clone(v.commit), true)
+            }
+            if let Some((c, _)) = s.latest {
+                map.insert(mut seen, clone(c), true)
+            }
+        }
+    }
+    let mut out: List[String] = list.new()
+    for (c, _) in seen {
+        list.push(mut out, clone(c))
+    }
+    out
+}
+
+const TABLE: String =
+    "| Row | Latest | vs baseline | vs peer | Commit | Landed | Tested | Status |\n|---|---|---|---|---|---|---|---|\n"
+
+/// The page. `landed` maps a commit on main to when it landed, in Unix seconds; `now` is the
+/// reader's clock.
+pub fn render(b: Board, landed: Map[String, u64], now: u64) -> String {
+    let mut out = "# Hirsel performance\n\nBoard generation \(b.generation), published \(model.amsterdam.text(b.now)). Times are Europe/Amsterdam. ↓ lower is better, ↑ higher is better; ratios are measured over baseline or peer.\n"
+    if now > b.now && now - b.now > FRESH_S {
+        string.push(
+            mut out, "\n**Outdated board:** last published \((now - b.now) / 60) minutes ago.\n",
+        )
+    }
+    if !list.is_empty(b.health) {
+        string.push(mut out, "\n**Controller health:** \(joined(b.health, ", ")).\n")
+    }
+    let titles = groups()
+    for g in 0u64 .. list.len(titles) {
+        string.push(mut out, "\n## \(titles[g])\n\n")
+        let mut body = string.new()
+        for f in b.families {
+            if group_of(f.id) != g {
+                continue
+            }
+            let mut keys: List[String] = list.new()
+            let mut split: List[List[Series]] = list.new()
+            let mut at: Map[String, u64] = map.new()
+            for s in f.rows {
+                let k = head_of(s.id)
+                match map.get(at, k) {
+                    Some(i) => list.push(mut split[i], clone(s)),
+                    None => {
+                        map.insert(mut at, clone(k), list.len(keys))
+                        list.push(mut keys, take k)
+                        list.push(mut split, [clone(s)])
+                    },
+                }
+            }
+            for i in 0u64 .. list.len(keys) {
+                if let Some(l) = line(keys[i], split[i], landed) {
+                    string.push(mut body, l)
+                }
+            }
+        }
+        if string.is_empty(body) {
+            string.push(mut out, "Nothing measured.\n")
+        } else {
+            string.push(mut out, TABLE)
+            string.push(mut out, body)
+        }
+    }
+    string.push(mut out, "\n## Unmeasured Suites\n\n")
+    string.push(
+        mut out,
+        "| Suite | Rows without a value | Why | Last attempt | Landed | Tested | Status |\n|---|---|---|---|---|---|---|\n",
+    )
+    for f in b.families {
+        string.push(mut out, unmeasured(f, landed))
+    }
+    for s in b.sections {
+        if s.refusal == None && s.updated_at != None {
+            continue
+        }
+        let why = option.unwrap_or(s.refusal, "never ingested")
+        string.push(
+            mut out, "| \(cell(s.title)) | all | \(cell(why)) | \(provenance(None, landed)) | not measured |\n",
+        )
+    }
+    out
+}
+
+/// One line for a family's rows that have no value at all, or nothing when all have one.
+fn unmeasured(f: Family, landed: Map[String, u64]) -> String {
+    let mut rows: Map[String, bool] = map.new()
+    let mut reasons: List[String] = list.new()
+    let mut last: Option[Tested] = None
+    for s in f.rows {
+        let has = s.value != None || map.get(rows, s.id) == Some(true)
+        map.insert(mut rows, clone(s.id), has)
+    }
+    let mut without = 0u64
+    let mut total = 0u64
+    for (_, has) in rows {
+        total += 1
+        if !has {
+            without += 1
+        }
+    }
+    if without == 0 {
+        return ""
+    }
+    for s in f.rows {
+        if map.get(rows, s.id) == Some(true) {
+            continue
+        }
+        let why = option.unwrap_or(s.stale, "never measured")
+        if !list.contains(reasons, why) {
+            list.push(mut reasons, take why)
+        }
+        if let Some((c, at)) = s.latest {
+            let later = match last {
+                Some(l) => at > l.at,
+                None => true,
+            }
+            if later {
+                last = Some(Tested(commit: clone(c), at: at))
+            }
+        }
+    }
+    let state = if without == total {
+        "not measured"
+    } else {
+        "partly measured"
+    }
+    "| \(std.path.name(f.id)) | \(without)/\(total) | \(cell(joined(reasons, "; "))) | \(provenance(last, landed)) | \(state) |\n"
+}

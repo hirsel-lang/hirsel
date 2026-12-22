@@ -1,0 +1,507 @@
+// Staged kits. Every consumer (the nightly flight, a queued build, `run` and `kit`) takes
+// kits/SHA/FAMILY from ensure_kit, which hands out only a tree that still matches its manifest
+// and the inputs it was built from, and builds any other tree again.
+
+/// How long a staging run waits for the kit lock another one holds: longer than one cold
+/// compiler cycle and kit build.
+const KIT_LOCK_WAIT_S: u64 = 5400u64
+
+const KIT_LOCK_RETRY_S: u64 = 5u64
+
+/// A verified kit: its directory below the data directory, and whether it was reused or why
+/// it was built.
+pub type Staged: key {
+    at: String,
+    how: String
+}
+
+/// The kit lock, held over the checkouts, the toolchain and kits/. The kernel releases it when
+/// its holder dies.
+fn hold_kits(env: Env) -> Result[std.file.Lock, Fail] waits {
+    let root = subdir(env.data, "kits")?
+    let deadline = int.saturating_add(core.host.mono_ns(env.c), KIT_LOCK_WAIT_S * 1000000000u64)
+    loop {
+        match host.durable.lock(root) {
+            Ok(take l) => return Ok(take l),
+            Error(Busy) => if core.host.mono_ns(env.c) >= deadline {
+                return Error(Unavailable(
+                    "another hirsel-perf process held the kit lock for \(KIT_LOCK_WAIT_S) s; let its build finish or stop it, then run this again",
+                ))
+            },
+            Error(e) => return Error(Unavailable("kit lock: \(host.durable.lock_fail_text(e))")),
+        }
+        std.clock.sleep_ns(env.c, KIT_LOCK_RETRY_S * 1000000000u64)
+    }
+}
+
+/// Whether a top-level data entry is the work directory of a kit build.
+pub fn kit_scratch(name: String) -> bool {
+    name == PLACE_LOAD_WORK
+        || string.starts_with(name, "kit-build-")
+        || string.starts_with(name, "store-build-")
+}
+
+/// Removes what interrupted builds left. The caller holds the kit lock, so no build is live.
+fn sweep_kits(env: Env) -> Result[(), Fail] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(env.data, mut entries, None) ?=> |_| Unavailable("cannot list the data directory")
+    for en in entries {
+        if kit_scratch(en.name) {
+            absent(std.dir.remove_all(env.data, en.name), "remove \(en.name)")?
+        }
+    }
+    Ok(())
+}
+
+fn needs_benchmarks(k: registry.Kit) -> bool {
+    string.starts_with(k.package, "bench/")
+}
+
+/// The digest of every build argv behind a kit.
+fn recipe(k: registry.Kit) -> String {
+    let mut steps: List[List[String]] = list.new()
+    if k.family == "store" {
+        for (arm, image) in registry.store_images(k) {
+            list.push(mut steps, [clone(arm)])
+            list.push(mut steps, store_build(image))
+        }
+    } else if k.family == registry.SYSTEMS {
+        list.push(mut steps, registry.place_load_lock(PLACE_LOAD_STORE))
+        for image in [registry.PLACE_SERVE, registry.PLACE_LOAD] {
+            list.push(mut steps, registry.place_load_build(clone(k), image, PLACE_LOAD_STORE))
+        }
+    } else {
+        list.push(mut steps, kit_build(k, CHECKOUT, BENCHMARKS, k.image))
+    }
+    if k.family == "awfy" {
+        list.push(mut steps, awfy_show())
+    }
+    let mut text = string.new()
+    for argv in steps {
+        string.push(mut text, line(argv))
+        string.push(mut text, "\n")
+    }
+    std.sha256.hex(string.as_bytes(text))
+}
+
+/// What a staged kit was built from, kept beside it as kits/SHA/FAMILY.inputs and written
+/// after the kit itself: a kit without its exact receipt is not one to measure.
+pub fn kit_receipt(k: registry.Kit, sha: String, manifest: String) -> String {
+    let benchmarks = pick(needs_benchmarks(k), registry.BENCHMARKS_PIN, "none")
+    "hirsel.perf.kit-inputs 1\nkit \(k.family)\nsource \(sha)\nbenchmarks \(benchmarks)\nrecipe \(recipe(k))\nmanifest \(manifest)\n"
+}
+
+/// Why the tree at `at` cannot be measured, or None when it is the kit its receipt describes.
+/// Every file is hashed.
+fn unusable(env: Env, k: registry.Kit, sha: String, at: String) -> Option[String] waits {
+    let dir = match std.dir.narrow(env.data, at) {
+        Ok(d) => d,
+        Error(NotFound) => return Some(string.from("missing")),
+        Error(e) => return Some("unreadable: \(host.durable.io_text(e))"),
+    }
+    let manifest = match read_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX) {
+        Ok(Some(t)) => t,
+        Ok(None) => return Some("partial: no \(host.bundle.MANIFEST_NAME)"),
+        Error(f) => return Some("corrupt: \(fail_text(f))"),
+    }
+    let digest = std.sha256.hex(string.as_bytes(manifest))
+    if let Error(e) = host.bundle.verify(dir, digest, k.family, sha) {
+        return Some("corrupt: \(host.bundle.bundle_error_text(e))")
+    }
+    match read_text(env.data, "\(at).inputs", 4096u64) {
+        Ok(Some(r)) => if r == kit_receipt(k, sha, digest) {
+            None
+        } else {
+            Some(string.from("stale: built from other inputs"))
+        },
+        Ok(None) => Some(string.from("partial: no input receipt")),
+        Error(f) => Some("corrupt: \(fail_text(f))"),
+    }
+}
+
+/// kits/SHA/FAMILY as a kit that verifies: the one there when it does, otherwise one built
+/// now from the commit, the pinned benchmarks and the commit's own toolchain, and renamed into
+/// place whole.
+fn ensure_kit(env: Env, family: String, sha: String) -> Result[Staged, Fail] waits {
+    let Some(k) = registry.kit(family) else {
+        return Error(Invalid(
+            "no native kit recipe for \(family); kits: \(registry.kit_families())",
+        ))
+    }
+    if !model.wire.is_commit(sha) {
+        return Error(Invalid("\(sha) is not a commit"))
+    }
+    let held = hold_kits(env)?
+    let at = "kits/\(sha)/\(family)"
+    let Some(why) = unusable(env, k, sha, at) else {
+        return Ok(Staged(at: at, how: "verified, reused"))
+    }
+    sweep_kits(env)?
+    checkout_at(env, CHECKOUT, sha)?
+    if needs_benchmarks(k) {
+        checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
+    }
+    toolchain(env, sha)?
+    let mut work = string.with_capacity(64)
+    string.push(mut work, "kit-build-")
+    let _ = std.dir.create_temp(env.data, mut work)
+        ?=> |e| Unavailable("kit workspace: \(host.durable.io_text(e))")
+    let result = publish_kit(env, k, sha, work, at)
+    std.dir.remove_all(env.data, work)
+        ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
+    result?
+    Ok(Staged(at: at, how: "built (\(why))"))
+}
+
+/// Puts a checkout the controller owns at `sha`, restoring whatever an interrupted checkout
+/// left. It fetches only when the commit is not here yet.
+fn checkout_at(env: Env, repo: String, sha: String) -> Result[(), Fail] waits {
+    if let Ok(_) = exec(env, GIT, checkout_argv(sha), repo, 300u64) {
+        return Ok(())
+    }
+    let _ = exec(env, GIT, ["fetch", "--quiet", "origin", "main"], repo, 300u64)
+        ?=> |f| Unavailable("\(sha) is not in DATA/\(repo) and cannot be fetched: \(fail_text(f))")
+    let _ = exec(env, GIT, checkout_argv(sha), repo, 300u64)
+        ?=> |f| Invalid("cannot check out \(sha) in DATA/\(repo): \(fail_text(f))")
+    Ok(())
+}
+
+pub fn checkout_argv(sha: String) -> List[String] {
+    ["checkout", "--quiet", "--force", "--detach", clone(sha)]
+}
+
+/// Builds and verifies the kit in `work`, replaces the tree at `at` with it, and records its
+/// inputs last.
+fn publish_kit(
+    env: Env,
+    k: registry.Kit,
+    sha: String,
+    work: String,
+    at: String,
+) -> Result[(), Fail] waits {
+    build_kit(env, k, sha, work)?
+    let built = "\(work)/kit"
+    let kit = std.dir.narrow(env.data, built) ?=> |_| Invalid("cannot open \(built)")
+    let text = kit_manifest(
+        k.family,
+        sha,
+        host.bundle.scan(kit) ?=> |e| Producer(host.bundle.bundle_error_text(e)),
+    )?
+    let digest = std.sha256.hex(string.as_bytes(text))
+    put(kit, host.bundle.MANIFEST_NAME, text)?
+    let _ = host.bundle.verify(kit, digest, k.family, sha)
+        ?=> |e| Producer(host.bundle.bundle_error_text(e))
+    let receipt = "\(at).inputs"
+    absent(std.file.remove(env.data, receipt), "remove \(receipt)")?
+    absent(std.dir.remove_all(env.data, at), "remove \(at)")?
+    let _ = subdir(env.data, "kits/\(sha)")?
+    core.host.rename_dir(env.data, built, at)
+        ?=> |e| Unavailable("publish \(at): \(host.durable.io_text(e))")
+    put(env.data, receipt, kit_receipt(k, sha, digest))
+}
+
+/// The manifest of a built kit tree: every regular file in byte order of its path. A link or
+/// special file is refused, since the receiver would not copy it.
+pub fn kit_manifest(
+    family: String,
+    sha: String,
+    found: List[host.bundle.Found],
+) -> Result[String, Fail] {
+    let mut files: List[host.bundle.Entry] = list.new()
+    for f in found {
+        match f.node {
+            FileNode(
+                size,
+                digest,
+            ) => list.push(
+                mut files,
+                host.bundle.Entry(path: clone(f.path), size: size, sha256: clone(digest)),
+            ),
+            DirNode => (),
+            _ => return Error(Producer("\(f.path) in the \(family) kit is not a regular file")),
+        }
+    }
+    if list.is_empty(files) {
+        return Error(Producer("the \(family) kit is empty"))
+    }
+    list.sort(
+        mut files,
+        fn(a: host.bundle.Entry, b: host.bundle.Entry) -> Order {
+            list.compare_bytes(string.as_bytes(a.path), string.as_bytes(b.path))
+        },
+    )
+    Ok(host
+        .bundle
+        .render_manifest(host.bundle.Manifest(
+        kit: clone(family),
+        source: clone(sha),
+        files: take files,
+    )))
+}
+
+/// The per-commit toolchain every kit builds with: DATA/toolchain, staged from the controller
+/// checkout at `sha` by the checkout's compiler cycle and recorded in
+/// DATA/toolchain/revision. Its compiler and its launcher, Tasks and Exec shells are all the
+/// commit's own, so a kit image runs the commit's runtime. One staged from the same revision
+/// is kept. A new one replaces the old by rename, so a build sees either toolchain whole; a
+/// commit that cannot be staged fails with the cycle's reason and leaves the old one in place.
+fn toolchain(env: Env, sha: String) -> Result[(), Fail] waits {
+    if let Some(r) = read_text(env.data, "toolchain/revision", 128u64)? {
+        if string.trim(r) == sha {
+            return Ok(())
+        }
+    }
+    let staged = "\(CHECKOUT)/\(TOOLCHAIN_STAGE)"
+    absent(std.dir.remove_all(env.data, staged), "remove \(staged)")?
+    let _ = exec(env, COMPILER_CYCLE, compiler_cycle(), CHECKOUT, 3600u64)
+        ?=> |f| Producer("cannot stage the toolchain at \(sha): \(fail_text(f))")
+    let at = std.dir.narrow(env.data, staged) ?=> |_| Producer("no toolchain at \(staged)")
+    put(at, "revision", "\(sha)\n")?
+    // The swap is two renames: a process cut between them leaves no toolchain image, which
+    // the launcher refuses, and rerunning the installer stages one again.
+    absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
+    match core.host.rename_dir(env.data, "toolchain", "toolchain.old") {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        Error(e) => return Error(Unavailable("retire toolchain: \(host.durable.io_text(e))")),
+    }
+    core.host.rename_dir(env.data, staged, "toolchain")
+        ?=> |e| Unavailable("install toolchain: \(host.durable.io_text(e))")
+    absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
+    Ok(())
+}
+
+/// The compiler-cycle argv: python3 writes no bytecode into the checkout.
+pub fn compiler_cycle() -> List[String] {
+    ["-B", "-c", COMPILER_CYCLE_PROGRAM]
+}
+
+/// The hirsel argv that builds a non-Store kit's image from the benchmarks checkout against
+/// the source checkout's core.
+pub fn kit_build(
+    k: registry.Kit,
+    source: String,
+    benchmarks: String,
+    image: String,
+) -> List[String] {
+    let root = if string.starts_with(k.package, "tools/") {
+        clone(source)
+    } else {
+        clone(benchmarks)
+    }
+    let mut args: List[
+        String,
+    ] = ["build", "\(root)/\(k.package)", "--release", "--libraries", "\(source)/core"]
+    for f in k.flags {
+        list.push(mut args, clone(f))
+    }
+    list.push(mut args, "-o")
+    list.push(mut args, clone(image))
+    args
+}
+
+/// Builds the kit's files into `work`/kit.
+fn build_kit(env: Env, k: registry.Kit, sha: String, work: String) -> Result[(), Fail] waits {
+    let out = "\(work)/kit"
+    let dir = subdir(env.data, out)?
+    if k.family == "store" {
+        return store_kit(env, k, sha, work)
+    }
+    if k.family == registry.SYSTEMS {
+        return place_load_kit(env, k, out)
+    }
+    let argv = kit_build(k, CHECKOUT, BENCHMARKS, "\(out)/\(k.image)")
+    let response = exec(env, TOOLCHAIN, argv, "", 2700u64)?
+    if k.family == "synth" {
+        put(dir, "build.json", response)?
+    }
+    if k.family == "awfy" {
+        put(dir, runners.awfy.RAP_FILE, rap_document(env)?)?
+    }
+    if k.corpora {
+        write_corpora(env, dir)?
+    }
+    Ok(())
+}
+
+/// The checkout's compiler sources in path order, concatenated until `limit` bytes: the
+/// real-text input of the paired utf8-validate fixture.
+fn compiler_head(d: Dir, root: String, limit: u64) -> Result[String, Fail] waits {
+    let mut out = string.new()
+    // Paths still to visit, the next on top, each with whether it is a directory.
+    let mut stack: List[(String, bool)] = [(clone(root), true)]
+    while let Some((path, is_dir)) = list.pop(mut stack) {
+        if string.byte_len(out) >= limit {
+            break
+        }
+        if !is_dir {
+            string.push(mut out, need_text(d, path, 16777216u64)?)
+            continue
+        }
+        let sub = match std.dir.narrow(d, path) {
+            Ok(x) => x,
+            Error(_) => return Error(Invalid("cannot open \(path)")),
+        }
+        let mut entries: List[std.dir.Entry] = list.new()
+        match std.dir.list(sub, mut entries, None) {
+            Ok(()) => (),
+            Error(_) => return Error(Invalid("cannot list \(path)")),
+        }
+        let mut names: List[String] = list.new()
+        let mut dirs: List[String] = list.new()
+        for en in entries {
+            match en.kind {
+                Directory => {
+                    list.push(mut dirs, clone(en.name))
+                    list.push(mut names, clone(en.name))
+                },
+                File => if string.ends_with(en.name, ".hirsel") {
+                    list.push(mut names, clone(en.name))
+                },
+                _ => (),
+            }
+        }
+        list.sort_ordered(mut names)
+        let mut i = list.len(names)
+        while i > 0u64 {
+            i -= 1u64
+            list.push(mut stack, ("\(path)/\(names[i])", list.contains(dirs, names[i])))
+        }
+    }
+    if string.is_empty(out) {
+        return Error(Invalid("no compiler sources under \(root)"))
+    }
+    Ok(take out)
+}
+
+/// Lays out the core-std kit's case declarations and corpora (cli/corpora.hirsel).
+fn write_corpora(env: Env, dir: Dir) -> Result[(), Fail] waits {
+    let cases = need_text(env.data, "\(BENCHMARKS)/bench/core-std/cases.json", 1048576u64)?
+    put(dir, "cases.json", cases)?
+    let crypto = need_text(
+        env.data, "\(BENCHMARKS)/bench/core-std/fixtures/crypto.json",
+        1048576u64,
+    )?
+    let head = compiler_head(env.data, "\(CHECKOUT)/compiler", corpora.SIZE)?
+    let files = match corpora.files(crypto, head) {
+        Ok(take f) => take f,
+        Error(e) => return Error(Invalid(e)),
+    }
+    for f in files {
+        match std.string.rsplit_once(f.path, "/") {
+            Some((parent, name)) => {
+                let d = subdir(dir, string.from(parent))?
+                put_bytes(d, string.from(name), f.data)?
+            },
+            None => put_bytes(dir, f.path, f.data)?,
+        }
+    }
+    Ok(())
+}
+
+/// The packages the place-load workspace holds beside its own, by their directory in the source
+/// checkout. Their manifests name each other as siblings.
+fn place_load_members() -> List[String] {
+    [
+        "compiler/hirsel-source",
+        "compiler/hirsel-unicode-text",
+        "compiler/hirsel-guest-eval",
+        "compiler/hirsel-cli-args",
+        "core/net_client",
+        "core/programs/claim_rule",
+        "core/programs/store",
+        "core/programs/runner",
+    ]
+}
+
+fn copy_file(env: Env, from: String, to: String) -> Result[(), Fail] waits {
+    std.file.write(env.data, to, read_bytes(env.data, from, 16777216u64)?)
+        ?=> |e| Unavailable("write \(to): \(host.durable.io_text(e))")
+    Ok(())
+}
+
+/// Lays the place-load workspace out as tools/distribution/stage does for its `place-load`
+/// mode, from copies of the source checkout's packages.
+fn place_load_workspace(env: Env, work: String) -> Result[(), Fail] waits {
+    let mut members = string.new()
+    let mut scratch: Bytes = list.with_capacity(1048576u64)
+    let limits = std.dir.CopyLimits(entries: 100000u64, bytes: 1073741824u64)
+    let mut copies: List[(String, String)] = [("tools/self-hosting/place-client", "place-load")]
+    for m in place_load_members() {
+        list.push(mut copies, (clone(m), clone(std.path.name(m))))
+    }
+    for (from, name) in copies {
+        let src = std.dir.narrow(env.data, "\(CHECKOUT)/\(from)")
+            ?=> |_| Invalid("cannot open \(CHECKOUT)/\(from)")
+        let dst = subdir(env.data, "\(work)/\(name)")?
+        let _ = std.dir.copy_tree(src, dst, limits, mut scratch)
+            ?=> |_| Unavailable("copy \(from) into \(work)")
+        string.push(mut members, "\"\(name)\", ")
+    }
+    for (
+        from,
+        to,
+    ) in [
+        ("tools/self-hosting/place-client/load.hdata", "place-load/hirsel.hdata"),
+        ("tools/self-hosting/place-client/render.hdata", "hirsel-cli-args/hirsel.hdata"),
+        ("core/net_client/loopback_identity.hirsel", "place-load/loopback_identity.hirsel"),
+        ("core/programs/wire/load_stats.hirsel", "place-load/load_stats.hirsel"),
+    ] {
+        copy_file(env, "\(CHECKOUT)/\(from)", "\(work)/\(to)")?
+    }
+    let root = std.dir.narrow(env.data, work) ?=> |_| Invalid("cannot open \(work)")
+    put(root, "hirsel.hdata", "pkg_v1.Workspace(members: [\(members)])\n")
+}
+
+/// The Place server and load client, built in a workspace of the source checkout's packages.
+fn place_load_kit(env: Env, k: registry.Kit, out: String) -> Result[(), Fail] waits {
+    let work = PLACE_LOAD_WORK
+    absent(std.dir.remove_all(env.data, work), "remove \(work)")?
+    place_load_workspace(env, work)?
+    let _ = exec(env, TOOLCHAIN, registry.place_load_lock(PLACE_LOAD_STORE), work, 120u64)?
+    for image in [registry.PLACE_SERVE, registry.PLACE_LOAD] {
+        let argv = registry.place_load_build(clone(k), image, PLACE_LOAD_STORE)
+        let _ = exec(env, TOOLCHAIN, argv, work, 2700u64)?
+        core.host.rename(env.data, "\(work)/\(image)", "\(out)/\(image)")
+            ?=> |e| Unavailable("stage \(image): \(host.durable.io_text(e))")
+    }
+    absent(std.dir.remove_all(env.data, work), "remove \(work)")?
+    Ok(())
+}
+
+/// The bare upstream clone the AWFY reference document comes from.
+pub const UPSTREAM_AWFY: String = "upstream/awfy"
+
+pub fn awfy_fetch() -> List[String] {
+    ["fetch", "--quiet", "--depth", "1", runners.awfy.AWFY_URL, runners.awfy.AWFY_PIN]
+}
+
+pub fn awfy_show() -> List[String] {
+    ["show", "\(runners.awfy.AWFY_PIN):\(runners.awfy.RAP_SOURCE)"]
+}
+
+/// Json's reference document, from upstream's pinned commit. The commit id names its bytes, so
+/// one already fetched needs no network.
+fn rap_document(env: Env) -> Result[String, Fail] waits {
+    if let Error(_) = std.dir.stat(env.data, "\(UPSTREAM_AWFY)/HEAD") {
+        let _ = exec(env, GIT, ["init", "--quiet", "--bare", UPSTREAM_AWFY], "", 60u64)?
+    }
+    let source = match exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64) {
+        Ok(s) => s,
+        Error(_) => {
+            let _ = exec(env, GIT, awfy_fetch(), UPSTREAM_AWFY, 300u64)?
+            exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64)?
+        },
+    }
+    Ok(runners.awfy.rap_document(source) ?=> |why| Producer(why))
+}
+
+/// Stages one family's kit by hand, by the path every scheduled consumer takes.
+pub fn kit(env: Env, family: String, commit: Option[String]) -> Result[Report, Fail] waits {
+    let sha = match commit {
+        Some(c) => clone(c),
+        None => head(env)?,
+    }
+    let k = ensure_kit(env, family, sha)?
+    Ok(said("kit \(family) at \(k.at): \(k.how)\n"))
+}

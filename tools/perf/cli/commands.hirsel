@@ -542,9 +542,8 @@ fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
                 ), "no native kit recipe for \(q.suite); kits: \(registry.kit_families())",
             )
         }
-        let out = "kits/\(q.sha)/\(k.family)"
-        return match stage(env, k.family, q.sha, out) {
-            Ok(()) => (string.from("ok"), "staged \(out)"),
+        return match ensure_kit(env, k.family, q.sha) {
+            Ok(kit) => (string.from("ok"), "\(kit.at) \(kit.how)"),
             Error(f) => (string.from("build-error"), fail_text(f)),
         }
     }
@@ -756,6 +755,20 @@ fn night(
                     )
                 }
                 ran = Some(present)
+            }
+            if evidence == None {
+                let began = core.host.mono_ns(env.c)
+                let kits = prepare_flight(env, d, f.head, f.rows)
+                    ?=> |e| Unavailable(
+                        "night \(f.day) not opened, nothing recorded: \(fail_text(e)); fix this and rerun nightly before 23:35 UTC",
+                    )
+                string.push(mut text, kits)
+                let spent = (core.host.mono_ns(env.c) - began) / 1000000000u64
+                if spent >= f.lease_left {
+                    return Error(Unavailable(
+                        "night \(f.day) not opened, nothing recorded: staging its kits took \(spent) s and the last lease start was in \(f.lease_left) s",
+                    ))
+                }
             }
             let planned = control.nightly.record(
                 f.day,
@@ -1020,14 +1033,6 @@ fn fly(
     if list.is_empty(need) {
         return Some(string.from("no selected row to measure"))
     }
-    let sha = if string.is_empty(f.head) {
-        match head(env) {
-            Ok(h) => h,
-            Error(e) => return Some(fail_text(e)),
-        }
-    } else {
-        clone(f.head)
-    }
     let mut failures: List[String] = list.new()
     for (class, family, rows) in need {
         let mut runs: List[String] = list.new()
@@ -1050,7 +1055,7 @@ fn fly(
         if list.is_empty(runs) {
             continue
         }
-        if let Error(why) = fly_group(env, d, p, f.day, sha, class, family, runs) {
+        if let Error(why) = fly_group(env, d, p, f.day, f.head, class, family, runs) {
             list.push(mut failures, "\(family) on \(class): \(why)")
         }
     }
@@ -1073,151 +1078,87 @@ fn fly_group(
     family: String,
     rows: List[String],
 ) -> Result[(), String] waits {
+    let (id, remote) = flight_host(d, class)?
+    let kit = ensure_kit(env, family, sha) ?=> |e| fail_text(e)
+    let dir = std.dir.narrow(env.data, kit.at) ?=> |_| "cannot open \(kit.at)"
+    let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
+        ?=> |e| fail_text(e)
+    let r = control.measure.Request(
+        lease: "\(day)-\(id)-\(family)-\(env.now)",
+        host: clone(id),
+        class: clone(class),
+        family: clone(family),
+        kit: std.sha256.hex(string.as_bytes(manifest)),
+        commit: clone(sha),
+        rows: clone(rows),
+    )
+    let receiver = control.measure.Box(host: clone(id), class: clone(class))
+    check_transfer(dir, r, receiver, manifest) ?=> |why| "\(kit.at): \(why)"
+    let deadline = int.saturating_add(core.host.mono_ns(env.c), LOCK_WAIT_S * 1000000000u64)
+    let mut reply = string.new()
+    loop {
+        upload(env, remote, dir, clone(r.kit), clone(manifest)) ?=> |why| "\(id): \(why)"
+        let body = string.into_bytes(control.measure.request_text(clone(r)))
+        reply = ask_box(env, remote, "receive", body, WINDOW_WAIT_S) ?=> |why| "\(id): \(why)"
+        if !string.starts_with(reply, "deferred: \(control.lease.LOCK_HELD)")
+            || core.host.mono_ns(env.c) >= deadline {
+            break
+        }
+        std.clock.sleep_ns(env.c, LOCK_RETRY_S * 1000000000u64)
+    }
+    let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
+    Ok(())
+}
+
+/// The first enabled host of a class, with the transport its timed windows need.
+fn flight_host(
+    d: control.plan.Deployment,
+    class: String,
+) -> Result[(String, control.plan.Remote), String] {
     for h in d.hosts {
-        if !h.decl.enabled || h.decl.class != class {
-            continue
-        }
-        let Some(remote) = h.remote else {
-            return Error("\(h.decl.id) has no remote transport for timed windows")
-        }
-        let at = "kits/\(sha)/\(family)"
-        stage(env, family, sha, at) ?=> |e| "cannot stage \(at): \(fail_text(e))"
-        let dir = std.dir.narrow(env.data, at)
-            ?=> |_| "no staged \(family) kit at \(at)/\(host.bundle.MANIFEST_NAME)"
-        let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
-            ?=> |e| fail_text(e)
-        let r = control.measure.Request(
-            lease: "\(day)-\(h.decl.id)-\(family)-\(env.now)",
-            host: clone(h.decl.id),
-            class: clone(class),
-            family: clone(family),
-            kit: std.sha256.hex(string.as_bytes(manifest)),
-            commit: clone(sha),
-            rows: clone(rows),
-        )
-        let receiver = control.measure.Box(host: clone(h.decl.id), class: clone(h.decl.class))
-        check_transfer(dir, r, receiver, manifest) ?=> |why| "\(at): \(why)"
-        let deadline = int.saturating_add(core.host.mono_ns(env.c), LOCK_WAIT_S * 1000000000u64)
-        let mut reply = string.new()
-        loop {
-            upload(env, remote, dir, clone(r.kit), clone(manifest)) ?=> |why| "\(h.decl.id): \(why)"
-            let body = string.into_bytes(control.measure.request_text(clone(r)))
-            reply = ask_box(env, remote, "receive", body, WINDOW_WAIT_S)
-                ?=> |why| "\(h.decl.id): \(why)"
-            if !string.starts_with(reply, "deferred: \(control.lease.LOCK_HELD)")
-                || core.host.mono_ns(env.c) >= deadline {
-                break
+        if h.decl.enabled && h.decl.class == class {
+            let Some(remote) = h.remote else {
+                return Error("\(h.decl.id) has no remote transport for timed windows")
             }
-            std.clock.sleep_ns(env.c, LOCK_RETRY_S * 1000000000u64)
+            return Ok((clone(h.decl.id), clone(remote)))
         }
-        let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
-        return Ok(())
     }
     Error("no enabled \(class) host in the deployment")
 }
 
-/// Stages kits/SHA/FAMILY once: detaches the checkout at sha, builds the family's kit in a
-/// scratch directory, writes and verifies its manifest, then renames it into place. A kit
-/// already staged there is kept as it is; fly checks it against the request either way.
-fn stage(env: Env, family: String, sha: String, at: String) -> Result[(), Fail] waits {
-    if let Ok(d) = std.dir.narrow(env.data, at) {
-        if let Some(_) = read_text(d, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)? {
-            return Ok(())
-        }
-        return Error(Invalid(
-            "\(at) exists without \(host.bundle.MANIFEST_NAME); remove it to restage",
-        ))
-    }
-    let Some(k) = registry.kit(family) else {
-        return Error(Invalid(
-            "no native kit recipe for \(family); kits: \(registry.kit_families())",
-        ))
-    }
-    if !model.wire.is_commit(sha) {
-        return Error(Invalid("\(sha) is not a commit"))
-    }
-    let _ = exec(env, GIT, ["fetch", "--quiet", "origin", "main"], CHECKOUT, 120u64)?
-    let _ = exec(env, GIT, ["checkout", "--quiet", "--detach", clone(sha)], CHECKOUT, 120u64)?
-    if k.family == "store" {
-        let _ = build_kit(env, k, CHECKOUT, BENCHMARKS, at)?
-        return Ok(())
-    }
-    let mut work = string.with_capacity(64)
-    string.push(mut work, "kit-build-")
-    let _ = std.dir.create_temp(env.data, mut work)
-        ?=> |e| Unavailable("kit workspace: \(host.durable.io_text(e))")
-    let result = publish_kit(env, k, sha, work, at)
-    std.dir.remove_all(env.data, work)
-        ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
-    result
-}
-
-fn publish_kit(
+/// Everything a flight needs before it opens: a host and a verified kit for each group a box
+/// window measures. Every group is tried, so one failure names them all.
+fn prepare_flight(
     env: Env,
-    k: registry.Kit,
+    d: control.plan.Deployment,
     sha: String,
-    work: String,
-    at: String,
-) -> Result[(), Fail] waits {
-    let built = "\(work)/kit"
-    let _ = build_kit(env, k, CHECKOUT, BENCHMARKS, built)?
-    let kit = std.dir.narrow(env.data, built) ?=> |_| Invalid("cannot open \(built)")
-    let text = kit_manifest(
-        k.family,
-        sha,
-        host.bundle.scan(kit) ?=> |e| Producer(host.bundle.bundle_error_text(e)),
-    )?
-    let digest = std.sha256.hex(string.as_bytes(text))
-    put(kit, host.bundle.MANIFEST_NAME, text)?
-    let _ = host.bundle.verify(kit, digest, k.family, sha)
-        ?=> |e| Producer(host.bundle.bundle_error_text(e))
-    let _ = subdir(env.data, "kits/\(sha)")?
-    match core.host.rename_dir(env.data, built, at) {
-        Ok(()) => Ok(()),
-        Error(
-            Exists,
-        ) => Error(Unavailable("\(at) appeared while staging; fly checks it next time")),
-        Error(e) => Error(Unavailable("publish \(at): \(host.durable.io_text(e))")),
-    }
-}
-
-/// The manifest of a built kit tree: every regular file in byte order of its path. A link or
-/// special file is refused, since the receiver would not copy it.
-pub fn kit_manifest(
-    family: String,
-    sha: String,
-    found: List[host.bundle.Found],
-) -> Result[String, Fail] {
-    let mut files: List[host.bundle.Entry] = list.new()
-    for f in found {
-        match f.node {
-            FileNode(
-                size,
-                digest,
-            ) => list.push(
-                mut files,
-                host.bundle.Entry(path: clone(f.path), size: size, sha256: clone(digest)),
-            ),
-            DirNode => (),
-            _ => return Error(Producer("\(f.path) in the \(family) kit is not a regular file")),
+    rows: List[String],
+) -> Result[String, Fail] waits {
+    let mut done = string.new()
+    let mut failures: List[String] = list.new()
+    for (class, family, ids) in groups(registry.rows(), rows) {
+        let mut wanted = false
+        for id in ids {
+            wanted = wanted || no_window(id) == None
+        }
+        if !wanted {
+            continue
+        }
+        if let Error(why) = flight_host(d, class) {
+            list.push(mut failures, "\(family) on \(class): \(why)")
+            continue
+        }
+        match ensure_kit(env, family, sha) {
+            Ok(k) => string.push(mut done, "kit \(k.at): \(k.how)\n"),
+            Error(e) => list.push(mut failures, "\(family) kit at \(sha): \(fail_text(e))"),
         }
     }
-    if list.is_empty(files) {
-        return Error(Producer("the \(family) kit is empty"))
+    if list.is_empty(failures) {
+        return Ok(done)
     }
-    list.sort(
-        mut files,
-        fn(a: host.bundle.Entry, b: host.bundle.Entry) -> Order {
-            list.compare_bytes(string.as_bytes(a.path), string.as_bytes(b.path))
-        },
-    )
-    Ok(host
-        .bundle
-        .render_manifest(host.bundle.Manifest(
-        kit: clone(family),
-        source: clone(sha),
-        files: take files,
-    )))
+    let mut why = string.new()
+    string.join(mut why, failures, "; ")
+    Error(Unavailable(why))
 }
 
 fn ask_box(
@@ -1337,6 +1278,54 @@ pub fn render(env: Env, out: String) -> Result[Report, Fail] waits {
     Ok(said(
         "rendered generation \(p.generation) into \(out): \(control.publish.INDEX_HTML), \(control.publish.BOARD_JSON), \(control.publish.ALERTS_JSON), \(control.publish.PERF_MD)\n",
     ))
+}
+
+/// When a commit reached main: its committer time.
+fn landed_at(mut repo: git_core.repository.Repository, sha: String) -> Option[u64] waits {
+    let Ok(id) = git_core.repository.resolve_object(mut repo, sha) else {
+        return None
+    }
+    let Ok(commit) = git_core.repository.read(mut repo, id) else {
+        return None
+    }
+    let Ok(text) = string.from_utf8(clone(commit.body)) else {
+        return None
+    }
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(text, at) {
+        at = next
+        if string.is_empty(l) {
+            return None
+        }
+        if let Some(rest) = string.strip_prefix(l, "committer ") {
+            let (before, _) = std.string.rsplit_once(rest, " ")?
+            let (_, secs) = std.string.rsplit_once(before, " ")?
+            return ledger.segment.parse_u64(secs)
+        }
+    }
+    None
+}
+
+/// The published board as one Markdown page (report.hirsel). A commit counts as landed only
+/// when it is on the first-parent line of the last fetched origin/main.
+pub fn report(env: Env) -> Result[Report, Fail] waits {
+    let text = need_text(env.site, control.publish.BOARD_JSON, report.BOARD_BYTES_MAX)?
+    let b = report.parse(text) ?=> |why| Invalid("\(control.publish.BOARD_JSON): \(why)")
+    let mut repo = checkout_repo(env.data, CHECKOUT) ?=> |why| Unavailable(clone(why))
+    let mut main: Map[String, bool] = map.new()
+    for id in git_core.repository.first_parent(mut repo, "refs/remotes/origin/main", Some(20000))
+        ?=> |why| Unavailable("cannot read origin/main: \(why)") {
+        map.insert(mut main, git_core.object.hex(id), true)
+    }
+    let mut landed: Map[String, u64] = map.new()
+    for sha in report.commits(b) {
+        if map.get(main, sha) != None {
+            if let Some(at) = landed_at(mut repo, sha) {
+                map.insert(mut landed, clone(sha), at)
+            }
+        }
+    }
+    Ok(said(report.render(b, landed, env.now)))
 }
 
 pub fn health(env: Env, json: bool) -> Result[Report, Fail] waits {
@@ -1629,311 +1618,12 @@ fn put_bytes(d: Dir, name: String, data: Bytes) -> Result[(), Fail] waits {
     }
 }
 
-/// The checkout's compiler sources in path order, concatenated until `limit` bytes: the
-/// real-text input of the paired utf8-validate fixture.
-fn compiler_head(d: Dir, root: String, limit: u64) -> Result[String, Fail] waits {
-    let mut out = string.new()
-    // Paths still to visit, the next on top, each with whether it is a directory.
-    let mut stack: List[(String, bool)] = [(clone(root), true)]
-    while let Some((path, is_dir)) = list.pop(mut stack) {
-        if string.byte_len(out) >= limit {
-            break
-        }
-        if !is_dir {
-            string.push(mut out, need_text(d, path, 16777216u64)?)
-            continue
-        }
-        let sub = match std.dir.narrow(d, path) {
-            Ok(x) => x,
-            Error(_) => return Error(Invalid("cannot open \(path)")),
-        }
-        let mut entries: List[std.dir.Entry] = list.new()
-        match std.dir.list(sub, mut entries, None) {
-            Ok(()) => (),
-            Error(_) => return Error(Invalid("cannot list \(path)")),
-        }
-        let mut names: List[String] = list.new()
-        let mut dirs: List[String] = list.new()
-        for en in entries {
-            match en.kind {
-                Directory => {
-                    list.push(mut dirs, clone(en.name))
-                    list.push(mut names, clone(en.name))
-                },
-                File => if string.ends_with(en.name, ".hirsel") {
-                    list.push(mut names, clone(en.name))
-                },
-                _ => (),
-            }
-        }
-        list.sort_ordered(mut names)
-        let mut i = list.len(names)
-        while i > 0u64 {
-            i -= 1u64
-            list.push(mut stack, ("\(path)/\(names[i])", list.contains(dirs, names[i])))
-        }
-    }
-    if string.is_empty(out) {
-        return Error(Invalid("no compiler sources under \(root)"))
-    }
-    Ok(take out)
-}
-
-/// Lays out the core-std kit's case declarations and corpora (cli/corpora.hirsel).
-fn write_corpora(
-    env: Env,
-    source: String,
-    benchmarks: String,
-    dir: Dir,
-) -> Result[u64, Fail] waits {
-    let cases = need_text(env.data, "\(benchmarks)/bench/core-std/cases.json", 1048576u64)?
-    put(dir, "cases.json", cases)?
-    let crypto = need_text(
-        env.data, "\(benchmarks)/bench/core-std/fixtures/crypto.json",
-        1048576u64,
-    )?
-    let head = compiler_head(env.data, "\(source)/compiler", corpora.SIZE)?
-    let files = match corpora.files(crypto, head) {
-        Ok(take f) => take f,
-        Error(e) => return Error(Invalid(e)),
-    }
-    for f in files {
-        match std.string.rsplit_once(f.path, "/") {
-            Some((parent, name)) => {
-                let d = subdir(dir, string.from(parent))?
-                put_bytes(d, string.from(name), f.data)?
-            },
-            None => put_bytes(dir, f.path, f.data)?,
-        }
-    }
-    Ok(list.len(files) + 1u64)
-}
-
 fn absent(r: Result[(), IoError], what: String) -> Result[(), Fail] {
     match r {
         Ok(()) => Ok(()),
         Error(NotFound) => Ok(()),
         Error(e) => Error(Unavailable("\(what): \(host.durable.io_text(e))")),
     }
-}
-
-/// The compiler-cycle argv: python3 writes no bytecode into the checkout.
-pub fn compiler_cycle() -> List[String] {
-    ["-B", "-c", COMPILER_CYCLE_PROGRAM]
-}
-
-/// The per-commit toolchain every kit builds with: DATA/toolchain, staged from the source
-/// checkout at its HEAD by the checkout's compiler cycle and recorded in
-/// DATA/toolchain/revision. Its compiler and its launcher, Tasks and Exec shells are all the
-/// commit's own, so a kit image runs the commit's runtime. One staged from the same revision
-/// is kept. A new one replaces the old by rename, so a build sees either toolchain whole; a
-/// commit that cannot be staged fails with the cycle's reason and leaves the old one in place.
-fn toolchain(env: Env, source: String) -> Result[String, Fail] waits {
-    let sha = store_head(env.data, source) ?=> |why| Invalid("toolchain source: \(why)")
-    if let Some(r) = read_text(env.data, "toolchain/revision", 128u64)? {
-        if string.trim(r) == sha {
-            return Ok(sha)
-        }
-    }
-    let staged = "\(source)/\(TOOLCHAIN_STAGE)"
-    absent(std.dir.remove_all(env.data, staged), "remove \(staged)")?
-    let _ = exec(env, COMPILER_CYCLE, compiler_cycle(), clone(source), 3600u64)
-        ?=> |f| Producer("cannot stage the toolchain at \(sha): \(fail_text(f))")
-    let at = std.dir.narrow(env.data, staged) ?=> |_| Producer("no toolchain at \(staged)")
-    put(at, "revision", "\(sha)\n")?
-    // The swap is two renames: a process cut between them leaves no toolchain image, which
-    // the launcher refuses, and rerunning the installer stages one again.
-    absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
-    match core.host.rename_dir(env.data, "toolchain", "toolchain.old") {
-        Ok(()) => (),
-        Error(NotFound) => (),
-        Error(e) => return Error(Unavailable("retire toolchain: \(host.durable.io_text(e))")),
-    }
-    core.host.rename_dir(env.data, staged, "toolchain")
-        ?=> |e| Unavailable("install toolchain: \(host.durable.io_text(e))")
-    absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
-    Ok(sha)
-}
-
-/// The hirsel argv that builds a non-Store kit's image from the benchmarks checkout against
-/// the source checkout's core.
-pub fn kit_build(
-    k: registry.Kit,
-    source: String,
-    benchmarks: String,
-    image: String,
-) -> List[String] {
-    let root = if string.starts_with(k.package, "tools/") {
-        clone(source)
-    } else {
-        clone(benchmarks)
-    }
-    let mut args: List[
-        String,
-    ] = ["build", "\(root)/\(k.package)", "--release", "--libraries", "\(source)/core"]
-    for f in k.flags {
-        list.push(mut args, clone(f))
-    }
-    list.push(mut args, "-o")
-    list.push(mut args, clone(image))
-    args
-}
-
-fn build_kit(
-    env: Env,
-    k: registry.Kit,
-    source: String,
-    benchmarks: String,
-    out: String,
-) -> Result[String, Fail] waits {
-    let _ = toolchain(env, source)?
-    if k.family == "store" {
-        return store_kit(env, k, source, out)
-    }
-    let dir = subdir(env.data, out)?
-    if k.family == registry.SYSTEMS {
-        return place_load_kit(env, k, source, out)
-    }
-    let image = "\(out)/\(k.image)"
-    let response = exec(env, TOOLCHAIN, kit_build(k, source, benchmarks, image), "", 2700u64)?
-    if k.family == "synth" {
-        put(dir, "build.json", response)?
-        return Ok(
-            "built \(image) and build.json, pair with the pinned Rust image in the synthetic driver",
-        )
-    }
-    if k.family == "awfy" {
-        put(dir, runners.awfy.RAP_FILE, rap_document(env)?)?
-        return Ok("built \(image) and \(runners.awfy.RAP_FILE)")
-    }
-    if !k.corpora {
-        return Ok("built \(image) (release, no debug lines)")
-    }
-    let n = write_corpora(env, source, benchmarks, dir)?
-    Ok(
-        "built \(image) (release, no debug lines), cases.json and \(n) corpus files; no SOTA arm, so the board's check and measure need a control image beside it",
-    )
-}
-
-/// The packages the place-load workspace holds beside its own, by their directory in the source
-/// checkout. Their manifests name each other as siblings.
-fn place_load_members() -> List[String] {
-    [
-        "compiler/hirsel-source",
-        "compiler/hirsel-unicode-text",
-        "compiler/hirsel-guest-eval",
-        "compiler/hirsel-cli-args",
-        "core/net_client",
-        "core/programs/claim_rule",
-        "core/programs/store",
-        "core/programs/runner",
-    ]
-}
-
-fn copy_file(env: Env, from: String, to: String) -> Result[(), Fail] waits {
-    std.file.write(env.data, to, read_bytes(env.data, from, 16777216u64)?)
-        ?=> |e| Unavailable("write \(to): \(host.durable.io_text(e))")
-    Ok(())
-}
-
-/// Lays the place-load workspace out as tools/distribution/stage does for its `place-load`
-/// mode, from copies of the source checkout's packages.
-fn place_load_workspace(env: Env, source: String, work: String) -> Result[(), Fail] waits {
-    let mut members = string.new()
-    let mut scratch: Bytes = list.with_capacity(1048576u64)
-    let limits = std.dir.CopyLimits(entries: 100000u64, bytes: 1073741824u64)
-    let mut copies: List[(String, String)] = [("tools/self-hosting/place-client", "place-load")]
-    for m in place_load_members() {
-        list.push(mut copies, (clone(m), clone(std.path.name(m))))
-    }
-    for (from, name) in copies {
-        let src = std.dir.narrow(env.data, "\(source)/\(from)")
-            ?=> |_| Invalid("cannot open \(source)/\(from)")
-        let dst = subdir(env.data, "\(work)/\(name)")?
-        let _ = std.dir.copy_tree(src, dst, limits, mut scratch)
-            ?=> |_| Unavailable("copy \(from) into \(work)")
-        string.push(mut members, "\"\(name)\", ")
-    }
-    for (
-        from,
-        to,
-    ) in [
-        ("tools/self-hosting/place-client/load.hdata", "place-load/hirsel.hdata"),
-        ("tools/self-hosting/place-client/render.hdata", "hirsel-cli-args/hirsel.hdata"),
-        ("core/net_client/loopback_identity.hirsel", "place-load/loopback_identity.hirsel"),
-        ("core/programs/wire/load_stats.hirsel", "place-load/load_stats.hirsel"),
-    ] {
-        copy_file(env, "\(source)/\(from)", "\(work)/\(to)")?
-    }
-    let root = std.dir.narrow(env.data, work) ?=> |_| Invalid("cannot open \(work)")
-    put(root, "hirsel.hdata", "pkg_v1.Workspace(members: [\(members)])\n")
-}
-
-/// The Place server and load client, built in a workspace of the source checkout's packages.
-fn place_load_kit(
-    env: Env,
-    k: registry.Kit,
-    source: String,
-    out: String,
-) -> Result[String, Fail] waits {
-    if source != CHECKOUT {
-        return Error(Invalid("the \(k.family) kit builds from \(CHECKOUT) only"))
-    }
-    let work = PLACE_LOAD_WORK
-    absent(std.dir.remove_all(env.data, work), "remove \(work)")?
-    place_load_workspace(env, source, work)?
-    let _ = exec(env, TOOLCHAIN, registry.place_load_lock(PLACE_LOAD_STORE), work, 120u64)?
-    for image in [registry.PLACE_SERVE, registry.PLACE_LOAD] {
-        let argv = registry.place_load_build(clone(k), image, PLACE_LOAD_STORE)
-        let _ = exec(env, TOOLCHAIN, argv, work, 2700u64)?
-        core.host.rename(env.data, "\(work)/\(image)", "\(out)/\(image)")
-            ?=> |e| Unavailable("stage \(image): \(host.durable.io_text(e))")
-    }
-    absent(std.dir.remove_all(env.data, work), "remove \(work)")?
-    Ok("built \(registry.PLACE_SERVE) and \(registry.PLACE_LOAD) in \(out)")
-}
-
-/// The bare upstream clone the AWFY reference document comes from.
-pub const UPSTREAM_AWFY: String = "upstream/awfy"
-
-pub fn awfy_fetch() -> List[String] {
-    ["fetch", "--quiet", "--depth", "1", runners.awfy.AWFY_URL, runners.awfy.AWFY_PIN]
-}
-
-pub fn awfy_show() -> List[String] {
-    ["show", "\(runners.awfy.AWFY_PIN):\(runners.awfy.RAP_SOURCE)"]
-}
-
-/// Json's reference document, from upstream's pinned commit. The commit id names its bytes, so
-/// one already fetched needs no network.
-fn rap_document(env: Env) -> Result[String, Fail] waits {
-    if let Error(_) = std.dir.stat(env.data, "\(UPSTREAM_AWFY)/HEAD") {
-        let _ = exec(env, GIT, ["init", "--quiet", "--bare", UPSTREAM_AWFY], "", 60u64)?
-    }
-    let source = match exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64) {
-        Ok(s) => s,
-        Error(_) => {
-            let _ = exec(env, GIT, awfy_fetch(), UPSTREAM_AWFY, 300u64)?
-            exec(env, GIT, awfy_show(), UPSTREAM_AWFY, 60u64)?
-        },
-    }
-    Ok(runners.awfy.rap_document(source) ?=> |why| Producer(why))
-}
-
-pub fn kit(
-    env: Env,
-    family: String,
-    source: String,
-    benchmarks: String,
-    out: String,
-) -> Result[Report, Fail] waits {
-    let Some(k) = registry.kit(family) else {
-        return Error(Invalid(
-            "no native kit recipe for \(family); kits: \(registry.kit_families())",
-        ))
-    }
-    let made = build_kit(env, k, source, benchmarks, out)?
-    Ok(said("kit \(family) in \(out): \(made)\n"))
 }
 
 /// The ELF budget of every image present in both kits: `.text` growth past 2% fails.
@@ -2326,6 +2016,7 @@ pub fn qualify(
                     mut attempts,
                     Attempted(
                         row: clone(ra[i].row),
+                        measured_at: None,
                         arms: [
                             (control.qualify.ARM_A, clone(ra[i])),
                             (control.qualify.ARM_B, clone(rb[i])),
@@ -2455,11 +2146,13 @@ pub type Verified: key {
 /// and b for the two runs of one build that make an A/A window).
 pub type Attempted: key {
     row: String,
+    /// When it was measured, if not when it is recorded.
+    measured_at: Option[u64],
     arms: List[(String, Verified)]
 }
 
 fn single(v: Verified) -> Attempted {
-    Attempted(row: clone(v.row), arms: [(string.new(), clone(v))])
+    Attempted(row: clone(v.row), measured_at: None, arms: [(string.new(), clone(v))])
 }
 
 /// The ledger records that make each verified Store run a published sample of its own
@@ -2771,7 +2464,7 @@ pub fn records(
                 ledger.fold.COMPLETE,
                 "",
                 clone(host_id),
-                "head", "=\(at)",
+                "head", "=\(control.publish.stamp(option.unwrap_or(t.measured_at, now)))",
                 clone(at),
                 clone(x.evidence),
                 clone(x.method),
@@ -3482,6 +3175,58 @@ fn run_peers(
     ))
 }
 
+/// One actor-churn comparison: `ENGINE.json` for each compared system beside the box's `cpuinfo`.
+fn run_churn(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    picked: List[String],
+    ev: args.Evidence,
+) -> Result[Report, Fail] waits {
+    let label = "run churn \(ev.dir)"
+    admissible(registry.rows(), picked, d, ev.host, [suites.churn.ROW])
+        ?=> |why| Invalid("\(label): \(why)")
+    let base = open_evidence(env, ev.dir)?
+    let cpuinfo = need_text(base, "cpuinfo", 4194304u64)?
+    verify_hardware(d, ev.host, cpuinfo) ?=> |why| Invalid("\(label): \(why)")
+    let mut raws: List[String] = list.new()
+    for s in suites.churn.subjects() {
+        list.push(mut raws, need_text(base, "\(s.engine).json", EVIDENCE_MAX)?)
+    }
+    let readings = suites.churn.comparison(raws, ev.commit) ?=> |why| Invalid("\(label): \(why)")
+    let Some(r) = declared_row(registry.rows(), suites.churn.ROW) else {
+        return Error(Invalid("\(label): \(suites.churn.ROW) is not a declared row"))
+    }
+    let method = method_of(r.id, suites.churn.method(r), ev.commit)
+        ?=> |why| Invalid("\(label): \(why)")
+    let mut attempts: List[Attempted] = list.new()
+    for i in 0u64 .. list.len(readings) {
+        let x = clone(readings[i])
+        if x.measured_at > env.now {
+            return Error(Invalid("\(label): the \(x.engine) receipt is dated in the future"))
+        }
+        let v = Verified(
+            row: clone(r.id),
+            engine: clone(x.engine),
+            method: clone(method),
+            metrics: clone(x.metrics),
+            evidence: std.sha256.hex(string.as_bytes(raws[i])),
+        )
+        list.push(
+            mut attempts,
+            Attempted(
+                row: clone(r.id),
+                measured_at: Some(x.measured_at),
+                arms: [(string.new(), v)],
+            ),
+        )
+    }
+    let generation = record_runs(env, p, ev, label, attempts)?
+    Ok(said(
+        "recorded \(list.len(attempts)) actor-churn subjects at \(ev.commit) on \(ev.host), generation \(generation)\n",
+    ))
+}
+
 fn local_run(
     d: control.plan.Deployment,
     base: Dir,
@@ -3774,6 +3519,9 @@ pub fn run(
         if suite == "peers" {
             return run_peers(env, d, p, picked, ev)
         }
+        if suite == "churn" {
+            return run_churn(env, d, p, picked, ev)
+        }
         let local: List[
             String,
         ] = [
@@ -3818,13 +3566,14 @@ pub fn run(
     let f = control.nightly.Flight(
         day: control.nightly.day_of(env.now),
         base: string.new(),
-        head: string.new(),
+        head: head(env)?,
         rebase: true,
         prep_left: 0u64,
         lease_left: 0u64,
         end_left: 0u64,
         rows: clone(picked),
     )
+    let _ = prepare_flight(env, d, f.head, picked)?
     match fly(env, d, p, f) {
         Some(why) => Error(Unavailable("run \(suite): \(list.len(picked)) rows: \(why)")),
         None => Ok(said("ran \(list.len(picked)) rows\n")),
