@@ -8,6 +8,11 @@ const KIT_LOCK_WAIT_S: u64 = 5400u64
 
 const KIT_LOCK_RETRY_S: u64 = 5u64
 
+/// How long a kit builder may take for one kit, its own wait for the kit lock included.
+const REMOTE_KIT_S: u64 = 7200u64
+
+const KIT_ARCHIVE_MAX: u64 = 268435456u64
+
 /// A verified kit: its directory below the data directory, and whether it was reused or why
 /// it was built.
 pub type Staged: key {
@@ -122,7 +127,7 @@ fn unusable(env: Env, k: registry.Kit, sha: String, at: String) -> Option[String
 
 /// kits/SHA/FAMILY as a kit that verifies: the one there when it does, otherwise one built
 /// now from the commit, the pinned benchmarks and the commit's own toolchain, and renamed into
-/// place whole.
+/// place whole. A deployment that names a kit builder has it built there.
 fn ensure_kit(env: Env, family: String, sha: String) -> Result[Staged, Fail] waits {
     let Some(k) = registry.kit(family) else {
         return Error(Invalid(
@@ -138,20 +143,87 @@ fn ensure_kit(env: Env, family: String, sha: String) -> Result[Staged, Fail] wai
         return Ok(Staged(at: at, how: "verified, reused"))
     }
     sweep_kits(env)?
-    checkout_at(env, CHECKOUT, sha)?
-    if needs_benchmarks(k) {
-        checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
+    let builder = builder_of(env)?
+    if builder == None {
+        checkout_at(env, CHECKOUT, sha)?
+        if needs_benchmarks(k) {
+            checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
+        }
+        toolchain(env, sha)?
     }
-    toolchain(env, sha)?
     let mut work = string.with_capacity(64)
     string.push(mut work, "kit-build-")
     let _ = std.dir.create_temp(env.data, mut work)
         ?=> |e| Unavailable("kit workspace: \(host.durable.io_text(e))")
-    let result = publish_kit(env, k, sha, work, at)
+    let result = publish_kit(env, builder, k, sha, work, at)
     std.dir.remove_all(env.data, work)
         ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
     result?
-    Ok(Staged(at: at, how: "built (\(why))"))
+    let by = match builder {
+        Some((id, _)) => " on \(id)",
+        None => string.new(),
+    }
+    Ok(Staged(at: at, how: "built\(by) (\(why))"))
+}
+
+/// The host that builds this controller's kits, or None when they are built here.
+fn builder_of(env: Env) -> Result[Option[(String, control.plan.Remote)], Fail] waits {
+    match read_text(env.root, registry.DEPLOYMENT, control.plan.DEPLOYMENT_BYTES_MAX)? {
+        Some(src) => {
+            let d = control.plan.deployment(src)
+                ?=> |e| Invalid("\(registry.DEPLOYMENT): \(control.plan.error_text(e))")
+            Ok(kit_builder(d))
+        },
+        None => Ok(None),
+    }
+}
+
+/// Has `remote` build the kit and unpacks it as `work`/kit. Its receipt must be the one this
+/// program would write for the same tree, so another recipe or commit is refused.
+fn fetch_kit(
+    env: Env,
+    id: String,
+    remote: control.plan.Remote,
+    k: registry.Kit,
+    sha: String,
+    work: String,
+) -> Result[(), Fail] waits {
+    let mut to = clone(remote)
+    if let Some(program) = remote.kits {
+        to.entry = clone(program)
+    }
+    let mut args = control.transport.ssh_args(to, k.family)
+    list.push(mut args, clone(sha))
+    let r = spawn_for(env, SSH, args, "", REMOTE_KIT_S, KIT_ARCHIVE_MAX)?
+    if !host.command.clean(r) {
+        let why = text_of(r.stderr.data, "\(id) stderr")?
+        return Error(Producer("\(id) did not build the kit: \(string.trim(why))"))
+    }
+    let dir = std.dir.narrow(env.data, work) ?=> |_| Unavailable("cannot open \(work)")
+    match host.durable.publish(dir, "kit.tar.gz", r.stdout.data) {
+        Committed => (),
+        Kept(e) => return Error(Unavailable("kit archive: \(host.durable.io_text(e))")),
+        Indeterminate(e) => return Error(Unavailable("kit archive: \(host.durable.io_text(e))")),
+    }
+    let _ = exec(env, TAR, ["-xf", "\(work)/kit.tar.gz", "-C", clone(work)], "", 600u64)?
+    let manifest = need_text(
+        dir, "\(k.family)/\(host.bundle.MANIFEST_NAME)",
+        host.bundle.MANIFEST_BYTES_MAX,
+    )?
+    let digest = std.sha256.hex(string.as_bytes(manifest))
+    if need_text(dir, "\(k.family).inputs", 4096u64)? != kit_receipt(k, sha, digest) {
+        return Error(Producer(
+            "\(id) built the \(k.family) kit from other inputs; install this hirsel-perf there",
+        ))
+    }
+    let got = std.dir.narrow(dir, k.family) ?=> |_| Producer("\(id) sent no \(k.family) kit")
+    let _ = host.bundle.verify(got, digest, k.family, sha)
+        ?=> |e| Producer("the kit from \(id): \(host.bundle.bundle_error_text(e))")
+    core.host.rename_dir(dir, k.family, "kit")
+        ?=> |e| Unavailable("unpack \(k.family): \(host.durable.io_text(e))")
+    let _ = std.file.remove(dir, "kit/\(host.bundle.MANIFEST_NAME)")
+        ?=> |e| Unavailable("unpack \(k.family): \(host.durable.io_text(e))")
+    Ok(())
 }
 
 /// Puts a checkout the controller owns at `sha`, restoring whatever an interrupted checkout
@@ -174,16 +246,20 @@ pub fn checkout_argv(sha: String) -> List[String] {
     ["checkout", "--quiet", "--force", "--detach", clone(sha)]
 }
 
-/// Builds and verifies the kit in `work`, replaces the tree at `at` with it, and records its
-/// inputs last.
+/// Builds or fetches the kit in `work`, verifies it, replaces the tree at `at` with it, and
+/// records its inputs last.
 fn publish_kit(
     env: Env,
+    builder: Option[(String, control.plan.Remote)],
     k: registry.Kit,
     sha: String,
     work: String,
     at: String,
 ) -> Result[(), Fail] waits {
-    build_kit(env, k, sha, work)?
+    match builder {
+        Some((id, remote)) => fetch_kit(env, id, remote, k, sha, work)?,
+        None => build_kit(env, k, sha, work)?,
+    }
     let built = "\(work)/kit"
     let kit = std.dir.narrow(env.data, built) ?=> |_| Invalid("cannot open \(built)")
     let text = kit_manifest(

@@ -123,6 +123,25 @@ sudo systemctl daemon-reload && sudo systemctl enable --now hirsel-perf-lease.pa
 install -m 0555 hirsel-perf-entry ~/.local/bin/hirsel-perf-entry
 ```
 
+A deployment host whose `remote` names a `kits` program also builds the
+controller's kits, so the controller compiles nothing. Install `hirsel-perf` on
+that host as on a controller, with its own data directory and no
+`deployment.json`, and put this program at the named path:
+
+```
+#!/bin/sh
+set -eu
+cd "$HOME/.local/share/hirsel-perf-native"
+bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage" \
+  kit "$1" --commit "$2" >&2
+exec tar -czf - -C "kits/$2" "$1" "$1.inputs"
+```
+
+The controller checks every file of the kit it receives, and refuses one built
+from other inputs than its own `hirsel-perf` names. After an update that changes
+a kit recipe, install it on both hosts. `hirsel-perf bundle` runs on the build
+host too.
+
 Ten failed starts in five minutes trip the unit's start limit, which also
 stops the path unit. After fixing the cause, run
 `sudo systemctl reset-failed hirsel-perf-lease.service hirsel-perf-lease.path`
