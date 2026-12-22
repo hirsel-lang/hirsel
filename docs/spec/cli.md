@@ -775,9 +775,9 @@ external compiler or linker. Under `--product compute`, it also encodes
 `--emit staticlib --target TRIPLE -o DIR` on `x86_64-unknown-linux-gnu` and
 `aarch64-unknown-linux-gnu`. A compute build accepts only `--target`,
 `--emit` (`wasm` for Wasm32, `staticlib` for native), `--product`, `-o`,
-`--entry`, `--state`, `--package-store`, `--locked`, `--frozen` and
-`--offline`; any other option, including `--release` and `--json`, exits 2
-with `OPTION is unavailable for compute`. A Wasm32 module takes exports of
+`--entry`, `--state`, `--package-store`, `--locked`, `--frozen`, `--offline`
+and, for a Wasm32 module, `--json`; any other option, including `--release`,
+exits 2 with `OPTION is unavailable for compute`. A Wasm32 module takes exports of
 every [role](#compute-export-roles) with any codec types. A native library
 takes stateless scalar call exports (immutable `u64` parameters and a `u64`
 result) only, and a package that names a state type is refused there with
@@ -785,6 +785,16 @@ result) only, and a package that names a state type is refused there with
 `hirsel sdk ts` builds the same Wasm32 module and writes its
 [TypeScript bindings](sdk.md#freestanding-compute-bindings).
 `sdk swift --product compute` refuses to generate Compute bindings.
+
+With a Wasm32 build, `--json` writes a size report to standard output. The
+`result` lists the selected `exports` and `state`, the module's `sha256`, its
+`raw_bytes`, and its `compressed` byte count at Zstandard level 9.
+`retained_symbols` lists the module's code bodies and data blocks, each with a
+`section`, a `name` and its `bytes`. A code symbol that comes from source also
+has a `definition`, the full definition path; one that begins an export is named
+`DEFINITION$entry`, and a closure or generated helper is numbered after the
+definition that holds it. Symbols exclude section headers and the compute
+descriptor, so their sizes add up to less than `raw_bytes`.
 
 ## Compute export roles
 

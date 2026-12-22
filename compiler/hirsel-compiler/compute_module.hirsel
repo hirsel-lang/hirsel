@@ -24,8 +24,19 @@ pub const STEP: u8 = 2
 
 pub const VIEW: u8 = 3
 
+// Bytes of the code or data section under one name.
+pub type Symbol {
+    name: String,
+    data: bool,
+    // The definition the bytes come from, when source has one.
+    definition: Option[String],
+    bytes: u64,
+}
+
 pub type Module {
     image: Bytes,
+    // Every function, in index order, then every block of constant data.
+    symbols: List[Symbol],
     // The place each failure site names, in site order from one.
     places: List[u64],
     // Whether the code reads the words that seed map hashing.
@@ -557,11 +568,13 @@ fn reach(
 // The decimal library's bodies that `names` reach, with the operation each one is.
 type Decimal {
     bodies: List[(u32, ir.Body)],
+    // Each body's definition.
+    paths: List[String],
     roots: List[(String, u32)],
 }
 
 fn decimal(mut code: Code) -> Result[Decimal, String] {
-    let mut out = Decimal(bodies: ir.empty_list(), roots: ir.empty_list())
+    let mut out = Decimal(bodies: ir.empty_list(), paths: ir.empty_list(), roots: ir.empty_list())
     let mut wanted: List[(String, String)] = ir.empty_list()
     for row in ir.decimal_ops() {
         if ir.map_contains(code.known, row.0) {
@@ -611,6 +624,10 @@ fn decimal(mut code: Code) -> Result[Decimal, String] {
             }
         }
         ir.push(mut out.bodies, (id, take b))
+        ir.push(
+            mut out.paths,
+            ir.cat2("decimal.", check.token_text(m, m.functions[int.widen(id)].name)),
+        )
     }
     Ok(take out)
 }
@@ -719,6 +736,8 @@ const STAGING: String = "hc_fixture_grants"
 // Where everything lies in memory, and the bytes of what is constant.
 type Layout {
     data: Bytes,
+    // The size of each constant the code names, as they are numbered.
+    constants: List[u64],
     // The end of the descending static headers, where the state words start.
     end: u64,
     roles: u64,
@@ -756,12 +775,14 @@ fn layout(
         kept[next] = row
     }
     let mut rows: List[(u64, u64, u64)] = ir.empty_list()
+    let mut constants: List[u64] = ir.empty_list()
     for row in kept {
         while list.len(data) % 16 != 0 {
             ir.put_byte(mut data, 0)
         }
         let (at, len, cap) = stored[row]
         ir.push(mut rows, (base + list.len(data), len, cap))
+        ir.push(mut constants, len)
         if ir.map_contains(named, row) {
             let mut i = 0u64
             while i + 8 <= len {
@@ -805,7 +826,7 @@ fn layout(
             " bytes required",
         ))
     }
-    Ok(Layout(data: take data, end, roles, floor, top, heap: top))
+    Ok(Layout(data: take data, constants: take constants, end, roles, floor, top, heap: top))
 }
 
 fn segment(mut out: Bytes, at: u64, data: Bytes) {
@@ -821,6 +842,64 @@ fn word_segment(mut out: Bytes, at: u64, values: List[u64]) {
         ir.put_word_le(mut data, v)
     }
     segment(mut out, at, data)
+}
+
+fn name_symbol(
+    mut out: List[Symbol],
+    take name: String,
+    data: bool,
+    take definition: Option[String],
+    size: u64,
+) {
+    if size != 0 {
+        ir.push(mut out, Symbol(name: take name, data, definition: take definition, bytes: size))
+    }
+}
+
+// The name of a reached function and the definition its code is of. A closure or a function that
+// lowering made is numbered under the definition that holds or first reached it.
+fn reached_name(
+    m: source.syntax.Module,
+    c: check.Checked,
+    code: Code,
+    makers: Map[u32, u32],
+    f: u32,
+) -> (String, Option[String]) {
+    for k in 0u64 .. list.len(code.roots) {
+        if code.roots[k].0 == f {
+            let label = view code.roots[k].1
+            return (ir.cat2(label, "$entry"), Some(ir.dup(label)))
+        }
+    }
+    let mut from = f
+    while from >= code.helpers {
+        let Some(next) = ir.map_get(makers, from) else {
+            break
+        }
+        from = next
+    }
+    let declared = list.len(m.functions)
+    let row: u64 = int.widen(from)
+    let own: u64 = int.widen(f)
+    if own < declared {
+        let path = check.def_path(m, own)
+        return (ir.dup(path), Some(ir.dup(path)))
+    }
+    let number = ir.int_text(own - declared)
+    let holder = if row < declared {
+        Some(row)
+    } else if row - declared < list.len(c.lifted) {
+        enclosing(m, source.syntax.expr_span(m, c.lifted[row - declared].body).start)
+    } else {
+        None
+    }
+    match holder {
+        Some(i) => {
+            let path = check.def_path(m, i)
+            (ir.cat3(path, "$", number), Some(ir.dup(path)))
+        }
+        None => (ir.cat2("$", number), None),
+    }
 }
 
 // `labels` name the entries in a refusal.
@@ -910,6 +989,11 @@ pub fn build(
     let raise_at = option.unwrap(ir.map_get(runtime.indices, "raise_at"))
     let both = option.unwrap(ir.map_get(runtime.indices, "both"))
     let enter = option.unwrap(ir.map_get(runtime.indices, "enter"))
+    let mut symbols: List[Symbol] = ir.empty_list()
+    let mut makers: Map[u32, u32] = map.new()
+    for (f, from, _) in code.parents {
+        ir.map_insert(mut makers, f, from)
+    }
     let mut types = Types(
         ids: map.new(),
         rows: ir.empty_list(),
@@ -920,11 +1004,26 @@ pub fn build(
     let mut bodies: Bytes = ir.empty_list()
     declare(mut types, words(6))
     ir.put_bytes(mut bodies, dispatcher(entries, functions)?)
+    name_symbol(mut symbols, ir.dup(compute_runtime.DISPATCH), false, None, list.len(bodies))
+    let mut routine_names: List[String] = ir.empty_list()
+    for _ in 0u64 .. 1 + list.len(runtime.codes) {
+        ir.push(mut routine_names, ir.empty_text())
+    }
+    for (name, index) in runtime.indices {
+        routine_names[int.widen(index)] = ir.dup(name)
+    }
     for sign in runtime.signatures {
         declare(mut types, ir.dup(sign))
     }
-    for body in runtime.codes {
-        ir.put_bytes(mut bodies, body)
+    for k in 0u64 .. list.len(runtime.codes) {
+        ir.put_bytes(mut bodies, runtime.codes[k])
+        name_symbol(
+            mut symbols,
+            ir.dup(routine_names[k + 1]),
+            false,
+            None,
+            list.len(runtime.codes[k]),
+        )
     }
     let mut sites = compute_code.no_sites()
     let mut placed: Map[u32, u64] = map.new()
@@ -952,14 +1051,18 @@ pub fn build(
         let made = compute_code.function(b, links, mut sites)
             ?=> |take why| blame(m, code, f, ir.empty_list(), None, why)
         ir.put_bytes(mut bodies, made)
+        let (name, definition) = reached_name(m, c, code, makers, f)
+        name_symbol(mut symbols, take name, false, take definition, list.len(made))
     }
     links.functions = take internal
     links.helpers = 0
-    for (_, b) in library.bodies {
+    for k in 0u64 .. list.len(library.bodies) {
+        let (_, b) = view library.bodies[k]
         declare(mut types, words(int.widen(b.blocks[0].params.len)))
         let made = compute_code.function(b, links, mut sites)
             ?=> |take why| ir.cat2("decimal library: ", why)
         ir.put_bytes(mut bodies, made)
+        name_symbol(mut symbols, ir.dup(library.paths[k]), false, None, list.len(made))
     }
     let mut out: Bytes = ir.empty_list()
     ir.put_bytes(mut out, b"\x00asm\x01\x00\x00\x00")
@@ -1006,8 +1109,19 @@ pub fn build(
     )
     segment(mut data, compute_runtime.TABLES, place.data)
     counted(mut out, 11, 4, data)
+    name_symbol(mut symbols, "runtime tables", true, None, list.len(runtime.tables))
+    name_symbol(mut symbols, "entry roles", true, None, list.len(entries))
+    for k in 0u64 .. list.len(place.constants) {
+        name_symbol(
+            mut symbols,
+            ir.cat2("constant ", ir.int_text(k)),
+            true,
+            None,
+            place.constants[k],
+        )
+    }
     let compute_code.Sites(places: take places, ..) = take sites
-    Ok(Module(image: take out, places: take places, keyed: code.keyed))
+    Ok(Module(image: take out, symbols: take symbols, places: take places, keyed: code.keyed))
 }
 
 // Adds a custom section to a module.
