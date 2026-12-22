@@ -132,8 +132,8 @@ that host as on a controller, with its own data directory and no
 #!/bin/sh
 set -eu
 cd "$HOME/.local/share/hirsel-perf-native"
-bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage" \
-  kit "$1" --commit "$2" >&2
+why=$(bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage" \
+  kit "$1" --commit "$2" 2>&1) || { printf '%s\n' "$why" | grep -v '^exec: '; exit 1; }
 exec tar -czf - -C "kits/$2" "$1" "$1.inputs"
 ```
 
