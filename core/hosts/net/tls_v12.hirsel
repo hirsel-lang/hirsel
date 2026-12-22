@@ -1,0 +1,306 @@
+// RFC 5246 with RFC 7627, from the server's Certificate on. The handshake is
+// always full. Both directions use one epoch-zero schedule from Finished on.
+fn tls12_suite(suite: u16) -> Option[schedule.Suite12] noalloc {
+    match suite {
+        0xc02b | 0xc02f => Some(Aes128GcmSha256),
+        0xc02c | 0xc030 => Some(Aes256GcmSha384),
+        0xcca8 | 0xcca9 => Some(ChaCha20Poly1305Sha256),
+        _ => None,
+    }
+}
+
+fn hello_failure(e: std.tls_handshake.HandshakeError) -> NetError noalloc {
+    Tls(Protocol(
+        match e {
+            IllegalParameter => 47,
+            UnsupportedExtension => 110,
+            _ => 50,
+        },
+    ))
+}
+
+fn push_be64(mut out: Bytes, value: u64) {
+    for i in 0u64 .. 8 {
+        list.push(mut out, int.truncate(value >> (56 - 8 * i)))
+    }
+}
+
+fn tls12_aad(seq: u64, kind: u8, size: u64) -> Bytes {
+    let mut aad: Bytes = list.with_capacity(13)
+    push_be64(mut aad, seq)
+    list.push(mut aad, kind)
+    list.append(mut aad, b"\x03\x03")
+    list.push(mut aad, int.truncate(size >> 8))
+    list.push(mut aad, int.truncate(size))
+    take aad
+}
+
+fn tls12_seal(
+    mut state: std.tls_record.RecordState,
+    mut tx: packet.Sealer,
+    explicit: u64,
+    kind: u8,
+    body: Bytes,
+) -> Result[Bytes, NetError] {
+    let n = list.len(body)
+    if n > std.tls_record.MAX_PLAINTEXT {
+        return Error(Tls(Protocol(22)))
+    }
+    let seq = std.tls_record.take_send_seq(mut state) ?=> |e| record_failure(e)
+    let size = explicit + n + std.tls_record.TAG_LEN
+    let mut data: Bytes = list.with_capacity(5 + size)
+    list.push(mut data, kind)
+    list.append(mut data, b"\x03\x03")
+    list.push(mut data, int.truncate(size >> 8))
+    list.push(mut data, int.truncate(size))
+    if explicit != 0 {
+        push_be64(mut data, seq)
+    }
+    let at = list.len(data)
+    list.append(mut data, body)
+    let tag = packet.seal(mut tx, seq, mut data, at, at, tls12_aad(seq, kind, n)) ?=> |_| Tls(Key)
+    assert(tag == std.tls_record.TAG_LEN)
+    Ok(take data)
+}
+
+// `overhead` is the explicit nonce and tag of a protected record.
+fn tls12_frame(wire: TlsWire, overhead: u64) -> Result[Bytes, NetError] waits {
+    let mut data: Bytes = list.with_capacity(5)
+    tls_fill(wire, mut data, 5)?
+    let size: u64 = (int.widen(data[3]) << 8) | int.widen(data[4])
+    if data[1] != 3 || data[2] != 3 {
+        return Error(Tls(Protocol(70)))
+    }
+    if size > std.tls_record.MAX_PLAINTEXT + overhead {
+        return Error(Tls(Protocol(22)))
+    }
+    if size < overhead {
+        return Error(Tls(Protocol(20)))
+    }
+    tls_fill(wire, mut data, 5 + size)?
+    Ok(take data)
+}
+
+fn tls12_fragment(
+    wire: TlsWire,
+    mut state: std.tls_record.RecordState,
+    rx: packet.Opener,
+    explicit: u64,
+) -> Result[TlsFragment, NetError] waits {
+    let mut data = tls12_frame(wire, explicit + std.tls_record.TAG_LEN)?
+    let kind = data[0]
+    let at = 5 + explicit
+    let size = list.len(data) - at - std.tls_record.TAG_LEN
+    let seq = std.tls_record.take_recv_seq(mut state) ?=> |e| record_failure(e)
+    let nonce = if explicit == 0 {
+        seq
+    } else {
+        list.word_be::[u64](data, 5)
+    }
+    let n = packet.open(rx, 0, nonce, mut data, at, at, tls12_aad(seq, kind, size))
+        ?=> |_| Tls(Protocol(20))
+    let body = list.slice(data, at, at + n)
+    if kind == std.tls_record.ALERT {
+        return Error(peer_alert(body))
+    }
+    Ok(TlsFragment(kind, body: clone(body)))
+}
+
+// Any handshake message here would start a renegotiation.
+fn tls12_read(
+    wire: TlsWire,
+    mut state: std.tls_record.RecordState,
+    rx: packet.Opener,
+    explicit: u64,
+) -> Result[Bytes, NetError] waits {
+    loop {
+        let TlsFragment(kind, body: take body) = tls12_fragment(wire, mut state, rx, explicit)?
+        if kind != std.tls_record.APPLICATION_DATA {
+            return Error(Tls(Protocol(10)))
+        }
+        if !list.is_empty(body) {
+            std.tls_record.note_data(mut state)
+            return Ok(take body)
+        }
+        std.tls_record.note_control(mut state) ?=> |e| record_failure(e)
+    }
+}
+
+fn tls12_plain(
+    wire: TlsWire,
+    mut state: std.tls_record.RecordState,
+    kind: u8,
+) -> Result[Bytes, NetError] waits {
+    std.tls_record.note_control(mut state) ?=> |e| record_failure(e)
+    let data = tls12_frame(wire, 0)?
+    let body = clone(list.slice(data, 5, list.len(data)))
+    if data[0] == std.tls_record.ALERT {
+        return Error(peer_alert(body))
+    }
+    if data[0] != kind {
+        return Error(Tls(Protocol(10)))
+    }
+    Ok(take body)
+}
+
+fn tls12_message(
+    wire: TlsWire,
+    mut state: std.tls_record.RecordState,
+    mut pending: std.tls_record.HandshakeBuffer,
+    mut t: std.tls_handshake.Transcript,
+) -> Result[std.tls_record.HandshakeMessage, NetError] waits {
+    loop {
+        let next = std.tls_record.handshake_next(mut pending) ?=> |e| record_failure(e)
+        if let Some(take msg) = next {
+            tls_record_message(mut t, msg)
+            return Ok(take msg)
+        }
+        let body = tls12_plain(wire, mut state, std.tls_record.HANDSHAKE)?
+        std.tls_record.handshake_push(mut pending, body) ?=> |e| record_failure(e)
+    }
+}
+
+fn tls12_start(
+    wire: TlsWire,
+    target: TlsTarget,
+    clock: Clock,
+    mut t: std.tls_handshake.Transcript,
+    mut pending: std.tls_record.HandshakeBuffer,
+    hello: std.tls_handshake.ClientHello,
+    reply: std.tls_handshake.ServerHello12,
+    take shares: TlsShares,
+) -> Result[TlsChannel, NetError] waits {
+    // RFC 8446 §4.1.3: this server speaks TLS 1.3, so someone changed the offer.
+    let sentinel = list.slice(reply.random, 24, 32)
+    if sentinel == b"DOWNGRD\x01" || sentinel == b"DOWNGRD\x00" {
+        return Error(Tls(Protocol(47)))
+    }
+    let Some(suite) = tls12_suite(reply.suite) else {
+        return Error(Tls(Protocol(47)))
+    }
+    if !reply.extended_master_secret {
+        return Error(Tls(Protocol(40)))
+    }
+    if reply.server_name_ack && option.is_none(target.sni) {
+        return Error(Tls(Protocol(110)))
+    }
+    if let Some(selected) = view reply.alpn {
+        if selected != b"http/1.1" {
+            return Error(Tls(Alpn))
+        }
+    }
+    let explicit: u64 = match suite {
+        ChaCha20Poly1305Sha256 => 0,
+        _ => 8,
+    }
+    let mut state = std.tls_record.record_state(reply.suite, true, false) ?=> |e| record_failure(e)
+    let mut msg = tls12_message(wire, mut state, mut pending, mut t)?
+    if msg.msg_type != std.tls_handshake.CERTIFICATE {
+        return Error(Tls(Protocol(10)))
+    }
+    let chain = std.tls_handshake.decode_certificate12(msg.body) ?=> |_| Tls(Chain)
+    trust.verify_with_clock(chain, target.anchors, ServerName(clone(target.name)), clock)
+        ?=> |e| Tls(Certificate(e))
+    msg = tls12_message(wire, mut state, mut pending, mut t)?
+    if msg.msg_type != std.tls_handshake.SERVER_KEY_EXCHANGE {
+        return Error(Tls(Protocol(10)))
+    }
+    let kx = std.tls_handshake.decode_server_key_exchange(msg.body) ?=> |e| hello_failure(e)
+    if !std.tls_handshake.verify_server_key_exchange(
+        chain[0],
+        reply.suite,
+        kx,
+        hello.random,
+        reply.random,
+    ) {
+        return Error(Tls(Protocol(51)))
+    }
+    let Some(take share) = tls_share(take shares, kx.group) else {
+        return Error(Tls(Protocol(47)))
+    }
+    msg = tls12_message(wire, mut state, mut pending, mut t)?
+    let mut flight: Bytes = list.new()
+    if msg.msg_type == std.tls_handshake.CERTIFICATE_REQUEST {
+        std.tls_handshake.check_certificate_request12(msg.body) ?=> |_| Tls(Protocol(50))
+        std.tls_handshake.encode_handshake_header(std.tls_handshake.CERTIFICATE, 3, mut flight)
+        list.append(mut flight, b"\x00\x00\x00")
+        msg = tls12_message(wire, mut state, mut pending, mut t)?
+    }
+    if msg.msg_type != std.tls_handshake.SERVER_HELLO_DONE
+        || !list.is_empty(msg.body)
+        || std.tls_record.handshake_pending(pending) {
+        return Error(Tls(Protocol(10)))
+    }
+    for entry in hello.key_shares {
+        if entry.group == kx.group {
+            std.tls_handshake.encode_client_key_exchange(entry.exchange, mut flight)
+                ?=> |_| Tls(Protocol(47))
+        }
+    }
+    std.tls_handshake.transcript_record(mut t, flight)
+    let session = std.tls_handshake.transcript_hash(t, reply.suite)
+    let Ok(
+        take schedule_keys,
+    ) = schedule.dtls12(
+        suite,
+        Client,
+        0,
+        take share,
+        kx.point,
+        hello.random,
+        reply.random,
+        Some(clone(session)),
+    ) else {
+        return Error(Tls(Key))
+    }
+    let mut keys = take schedule_keys
+    let mut finished: Bytes = list.with_capacity(16)
+    std.tls_handshake.encode_handshake_header(std.tls_handshake.FINISHED, 12, mut finished)
+    let _ = schedule.finished(keys, Client, session, mut finished) ?=> |_| Tls(Key)
+    std.tls_handshake.transcript_record(mut t, finished)
+    let mut tx = schedule.sealer(mut keys, Application, 0, 0) ?=> |_| Tls(Key)
+    let rx = schedule.opener(keys, Application) ?=> |_| Tls(Key)
+    let mut out: Bytes = list.new()
+    std.tls_record.encode_plaintext_record(std.tls_record.HANDSHAKE, flight, mut out)
+        ?=> |e| record_failure(e)
+    std.tls_record.encode_plaintext_record(std.tls_record.CHANGE_CIPHER_SPEC, b"\x01", mut out)
+        ?=> |e| record_failure(e)
+    let sealed = tls12_seal(mut state, mut tx, explicit, std.tls_record.HANDSHAKE, finished)?
+    list.append(mut out, sealed)
+    tls_flush(wire, out)?
+    if tls12_plain(wire, mut state, std.tls_record.CHANGE_CIPHER_SPEC)? != b"\x01" {
+        return Error(Tls(Protocol(10)))
+    }
+    let last = tls12_fragment(wire, mut state, rx, explicit)?
+    if last.kind != std.tls_record.HANDSHAKE {
+        return Error(Tls(Protocol(10)))
+    }
+    let hash = std.tls_handshake.transcript_hash(t, reply.suite)
+    if list.len(last.body) != 16 || !list.starts_with(last.body, b"\x14\x00\x00\x0c") {
+        return Error(Tls(Protocol(50)))
+    }
+    let valid = schedule.verify_finished(keys, Server, hash, list.slice(last.body, 4, 16))
+        ?=> |_| Tls(Key)
+    if !valid {
+        return Error(Tls(Protocol(51)))
+    }
+    let Some(take binding) = std.tls_record.channel_binding(chain[0]) else {
+        return Error(Tls(Chain))
+    }
+    let Some(limit) = std.tls_record.confidentiality_limit(reply.suite) else {
+        return Error(Tls(UnsupportedProfile))
+    }
+    Ok(TlsChannel(
+        endpoint: wire.endpoint,
+        keys: take keys,
+        rx: take rx,
+        tx: take tx,
+        state: take state,
+        pending: std.tls_record.handshake_buffer(),
+        binding: take binding,
+        limit,
+        remaining: limit - 1,
+        legacy: Some(explicit),
+        failed: false,
+    ))
+}

@@ -78,6 +78,10 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
   trailing dot is removed. An IP literal is verified against the certificate's IP
   subject alternative names and is not sent as SNI (RFC 6066 §3). The certificate must
   be valid for `name`. A certificate valid only for the socket's address is not enough.
+- **TLS 1.2.** The client offers it beside TLS 1.3, with the ECDHE suites that use AES-GCM
+  or ChaCha20-Poly1305. It requires the extended master secret (RFC 7627 §5.2). It refuses
+  a TLS 1.2 ServerHello whose random ends in a downgrade sentinel (RFC 8446 §4.1.3), and
+  every renegotiation. Any later HelloRequest gives `Tls(Protocol(10))`.
 - **Trust.** `System` uses the host's root store. On Linux and macOS the OS provider
   loads it once per run, at the first `System` handshake. `Roots(b)` trusts exactly the
   certificates in the PEM bundle `b`, and the host store is not used. On iOS `System` is
