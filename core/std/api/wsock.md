@@ -101,7 +101,8 @@ writer that produces any other length fails closed with 1011. A refused
 reservation is Capacity; a caller that wants it as a value calls
 `list.try_reserve(mut out, n + 14)` first. `stage` takes ownership of one such
 buffer for the sole Writer. Busy returns the offered bytes unchanged. `flush`
-commits send prefixes and retains its cursor across TimedOut. Completion clears
+commits send prefixes and retains its cursor across TimedOut. It is true, and
+`drained` holds, only once the TLS ciphertext has reached the socket too. Completion clears
 the buffer, keeping its capacity, and an owed Pong is encoded into it.
 `pong` records an inline control debt, even while a frame is blocked. It drains
 after that frame and before accepting new data. Repeated Pings may coalesce to

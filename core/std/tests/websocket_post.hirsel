@@ -87,6 +87,9 @@ fn play(take script: Script) waits {
     let request = option.unwrap(next_call(mut s))
     let whole: u64 = list.len(offered(request))
     answer(mut s, take request, Count(whole))
+    let drain = option.unwrap(next_call(mut s))
+    assert(list.is_empty(offered(drain)))
+    answer(mut s, take drain, Count(0))
     give(mut s, opening())
     for step in steps {
         match step {
@@ -223,6 +226,7 @@ fn session_frames_follow_a_posted_one(c: Clock, tasks: Tasks) waits {
             Broke(tail(hello_wire(), 4), TimedOut),
             Took(tail(hello_wire(), 4), 7),
             Took(ping_wire(), 6),
+            Took(list.new(), 0),
         ],
     )
     let mut s = take opened
@@ -246,6 +250,7 @@ fn session_frames_follow_a_posted_one(c: Clock, tasks: Tasks) waits {
             Gave(clone(b"\x89\x02ok\x81\x01x")),
             Took(tail(hello_wire(), 4), 7),
             Took(pong_wire(), 8),
+            Took(list.new(), 0),
         ],
     )
     let mut s = take opened
@@ -556,4 +561,180 @@ fn cancelled_flush_cuts_the_last_frame(n: Net, c: Clock, tasks: Tasks) waits {
         let heard = result.unwrap(task.join(take peer))
         assert(heard.data <= whole + 1 && heard.pings == 0 && !heard.close)
     }
+}
+
+type Deaf: send {
+    listener: Listener,
+    clock: Clock,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    upgrade: bool,
+    go: Receiver[()]
+}
+
+// Accepts TLS, answers an upgrade if asked, then holds the stream open and reads nothing.
+fn never_reads(take job: Deaf) waits {
+    let Deaf(
+        listener: take listener,
+        clock,
+        chain: take chain,
+        key: take key,
+        upgrade,
+        go,
+    ) = take job
+    let mut listening = take listener
+    let until = At(clock, far(clock))
+    let (take socket, _) = result.unwrap(host.accept(mut listening, until))
+    let hello = result.unwrap(tls.hello(take socket, until))
+    let alpn: List[String] = list.new()
+    let (take rx, take tx, _) = result.unwrap(tls.accept(take hello, chain, key, alpn, until))
+    let mut input = take rx
+    let mut output = take tx
+    if upgrade {
+        let mut head: Bytes = list.with_capacity(4096)
+        while list.len(head) < 4
+            || list.slice(head, list.len(head) - 4, list.len(head)) != b"\r\n\r\n" {
+            assert(result.unwrap(host.recv_bounded(mut input, mut head, 1024, until)) > 0)
+        }
+        let answer = opening()
+        let split = list.len(answer) - 2
+        let named: Bytes = clone(b"Sec-WebSocket-Protocol: hirsel.17\r\n\r\n")
+        result.unwrap(net.send_all(mut output, list.slice(answer, 0, split), named, until))
+    }
+    let _ = channel.receive(go)
+}
+
+fn stalled(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    upgrade: bool,
+) -> (ReadHalf, WriteHalf, Task[()], Sender[()]) waits {
+    let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let (take go, take gone): (Sender[()], Receiver[()]) = channel.new(1)
+    let (take chain, take key, take roots) = support.server_identity()
+    let peer = task.spawn(
+        tasks,
+        bytes 2097152,
+        Deaf(
+            listener: take listener,
+            clock: c,
+            chain: take chain,
+            key: take key,
+            upgrade,
+            go: take gone,
+        ),
+        never_reads,
+    )
+    let until = At(c, far(c))
+    let socket = result.unwrap(host.connect(n, address, until))
+    let none: List[String] = list.new()
+    let (
+        take input,
+        take output,
+        _,
+    ) = result.unwrap(tls.connect(n, take socket, "127.0.0.1", Roots(take roots), none, until))
+    (take input, take output, take peer, take go)
+}
+
+// TLS-2: a send may take a record's last byte and hold its ciphertext at the deadline, and
+// an empty send succeeds only once none is held. So after any full write that reports
+// success on a peer that stopped reading, the empty send succeeds too.
+@test
+fn stalled_tls_write_reports_only_sent_bytes(n: Net, c: Clock, tasks: Tasks) waits {
+    for writer in 0u64 .. 3 {
+        let (take input, take output, take peer, take go) = stalled(n, c, tasks, false)
+        let mut w = take output
+        let data = numbered(0)
+        let mut whole = 0u64
+        loop {
+            assert(whole < MOST)
+            let end = std.clock.deadline_after_ms(host.mono_ns(c), 60)
+            let done = if writer == 0 {
+                match std.http.write_wire(mut w, data, b"", c, end) {
+                    Ok(()) => true,
+                    Error(TimedOut) => false,
+                    _ => fail("unexpected HTTP write error"),
+                }
+            } else if writer == 1 {
+                match net.send_all(mut w, b"", data, At(c, end)) {
+                    Ok(()) => true,
+                    Error(SendError(written, cause: Network(TimedOut))) => {
+                        assert(written == list.len(data))
+                        false
+                    },
+                    _ => fail("unexpected stream write error"),
+                }
+            } else {
+                match std.wsock.send_response(mut w, data, b"", At(c, end)) {
+                    Ok(()) => true,
+                    Error(Network(TimedOut)) => false,
+                    _ => fail("unexpected upgrade write error"),
+                }
+            }
+            if !done {
+                break
+            }
+            whole += 1
+            let soon = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 500))
+            assert(result.is_ok(host.send_pair(mut w, b"", b"", soon)))
+        }
+        assert(whole > 0)
+        let _ = take w
+        let _ = take input
+        result.unwrap(channel.send(go, ()))
+        result.unwrap(task.join(take peer))
+    }
+}
+
+// A timed-out flush can have committed the whole frame. The cursor must not go
+// backwards and neither flush operation can report the writer drained yet.
+@test
+fn stalled_tls_flush_is_not_drained(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take input, take output, take peer, take go) = stalled(n, c, tasks, true)
+    let mut config = std.wsock.defaults(std.http_origin.native_origin())
+    config.max_frame = 16384
+    let r = masks()
+    let opened = std.wsock.client(
+        take input,
+        take output,
+        b"127.0.0.1",
+        "/hirsel",
+        config,
+        c,
+        r,
+        None,
+    )
+    let mut client = result.unwrap(take opened)
+    let mut frames = 0u64
+    loop {
+        assert(frames < MOST)
+        let mut frame: Bytes = list.new()
+        result.unwrap(std.wsock.encode(mut client.outgoing, mut frame, true, 2, numbered(frames)))
+        let mut cursor = 0u64
+        let end = std.clock.deadline_after_ms(host.mono_ns(c), 60)
+        match std.wsock.flush_bytes(mut client.writer, frame, mut cursor, At(c, end)) {
+            Ok(true) => {
+                assert(std.wsock.drained(client.writer))
+                frames += 1
+            },
+            Error(Network(TimedOut)) => {
+                assert(cursor == list.len(frame))
+                break
+            },
+            _ => fail("expected one TLS record"),
+        }
+    }
+    assert(frames > 0 && !std.wsock.drained(client.writer))
+    let again = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 60))
+    assert(
+        match std.wsock.flush(mut client.writer, mut client.outgoing, again) {
+            Error(Network(TimedOut)) => true,
+            _ => false,
+        },
+    )
+    assert(!std.wsock.drained(client.writer))
+    let _ = take client
+    result.unwrap(channel.send(go, ()))
+    result.unwrap(task.join(take peer))
 }

@@ -175,7 +175,9 @@ service-class selection over `host.shared_hints` and `host.shared_take_selected`
 one absolute deadline. An empty span requires no write of its own. On
 failure, `SendError.written` counts the bytes already accepted across the
 two spans. The cause is `Network(NetError)` or `ShortWrite` when the
-transport returns zero with bytes remaining.
+transport returns zero with bytes remaining. Success on a TLS stream means the
+ciphertext has reached the socket too. If the deadline passes while the last
+record is still held, the result is `Network(TimedOut)` with every byte counted.
 
 `read_exact_to(mut r, mut out, end, until)` fills out to the absolute length
 end. A buffer already at or beyond end returns `Complete` without reading.
