@@ -1,0 +1,1182 @@
+// Vector kernels. A packet is a run of words, and lowering works on each word alone. Where a
+// block computes the two halves of sixteen bytes alike, this puts the whole computation,
+// from its loads to its masks, stores and results, into one call that keeps every value in a
+// vector register. The call stands where the last instruction it replaces stood.
+
+const VEC_REGS: u64 = 16
+
+const VEC_NODES: u64 = 512
+
+const VEC_SPAN: u64 = 4096
+
+const VEC_ONES: u64 = 18446744073709551615
+
+const VEC_EACH: u64 = 0x0101010101010101
+
+// Sixteen bytes. `Halves` are two words from outside, `Loaded` is memory at a word.
+type VecNode: key + plain =
+    Halves(lo: u64, hi: u64)
+    | Bits(lo: u64, hi: u64)
+    | Loaded(base: u64, offset: u32)
+    | Paired(code: u8, left: u64, right: u64)
+    | Shifted(left: bool, of: u64, count: u8)
+
+// Two words a node holds.
+type VecWords: plain {
+    lo: u64,
+    hi: u64,
+    node: u64
+}
+
+type VecRoot: plain =
+    MaskOf(inst: u64, node: u64)
+    | SaveOf(first: u64, second: u64, node: u64, base: u64, offset: u32)
+    | ValuesOf(node: u64)
+
+type Packs {
+    // The instructions a kernel may take.
+    from: u64,
+    end: u64,
+    nodes: List[VecNode],
+    made: Map[VecNode, u64],
+    words: List[VecWords],
+    at: Map[(u64, u64), u64],
+    // Each root and its last instruction, in the order of these.
+    roots: List[(VecRoot, u64)]
+}
+
+// What the pass knows about the body it reads.
+type VecFacts {
+    sums: Sums,
+    consts: List[Option[u64]],
+    // The instruction defining each name.
+    def: List[u64],
+    uses: List[u64],
+    // Whether a block other than its own uses each name.
+    abroad: List[bool],
+    // The vector opcode of each call, or how it differs.
+    calls: List[VecCall]
+}
+
+type VecCall: key + plain = NotPacked | Packed(u8) | Below | SignBits | Lookup
+
+type Kernel {
+    pos: u64,
+    gone: List[u64],
+    args: List[u64],
+    results: List[u64],
+    steps: List[machine.VecStep]
+}
+
+pkg fn vector_kernels(b: ir.Body) -> Option[ir.Body] {
+    let mut calls: List[VecCall] = list.with_capacity(list.len(b.calls))
+    ir.fill(mut calls, list.len(b.calls), NotPacked)
+    let mut any = false
+    for k in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: c) = b.insts[k] {
+            let what = if machine.inline_swizzle(b, k) {
+                Lookup
+            } else {
+                match machine.inline_simd(b, k) {
+                    Some(machine.PltuB8) => Below,
+                    Some(machine.PmovmskB16) => SignBits,
+                    Some(op) => match machine.simd_code(op) {
+                        Some(code) => Packed(code),
+                        None => NotPacked,
+                    },
+                    None => NotPacked,
+                }
+            }
+            calls[int.widen(c.id)] = what
+            any = any || what != NotPacked
+        }
+    }
+    if !any {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let before = word_uses(b, mut defs)
+    if !pr_single(b, clone(defs)) {
+        return None
+    }
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, ir.names(b), None)
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, ir.names(b), PR_NONE)
+    let mut uses: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(b.insts) {
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        for d in defs {
+            def[d] = k
+        }
+        if let ir.Const(result: r, bits: bits) = b.insts[k] {
+            consts[ir.value_name(r)] = Some(bits)
+        }
+    }
+    let mut abroad: List[bool] = ir.empty_list()
+    ir.fill(mut abroad, ir.names(b), false)
+    for at in 0u64 .. list.len(b.blocks) {
+        let row = b.blocks[at].insts
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        for k in int.widen(row.start) .. ir.end(row) {
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+        }
+        ir.terminator_uses(b, at, mut uses)
+        for u in uses {
+            let d = def[u]
+            if d == PR_NONE || d < int.widen(row.start) || d >= ir.end(row) {
+                abroad[u] = true
+            }
+        }
+    }
+    let facts = VecFacts(
+        sums: plain_sums(b),
+        consts: take consts,
+        def: take def,
+        uses: clone(before),
+        abroad: take abroad,
+        calls: take calls,
+    )
+    let mut kernels: List[Kernel] = ir.empty_list()
+    for blk in b.blocks {
+        let end = ir.end(blk.insts)
+        let mut from: u64 = int.widen(blk.insts.start)
+        while from < end {
+            let packs = vec_packs(b, facts, from, end)
+            if list.is_empty(packs.roots) {
+                break
+            }
+            match vec_best(b, facts, packs) {
+                Some(take k) => {
+                    from = k.pos + 1
+                    ir.push(mut kernels, take k)
+                }
+                None => {
+                    let (_, last) = packs.roots[0]
+                    from = last + 1
+                }
+            }
+        }
+    }
+    if list.is_empty(kernels) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    for k in kernels {
+        for i in k.gone {
+            gone[i] = true
+        }
+        gone[k.pos] = false
+        w.insts[k.pos] = vec_call(mut w, k)
+    }
+    pr_apply(mut w, ir.empty_list(), gone)
+    if let Some(f) = pr_flow(w) {
+        let _ = drop_unused(mut w, f, before)
+    }
+    Some(w)
+}
+
+fn vec_call(mut w: ir.Body, k: Kernel) -> ir.Inst {
+    let args = list.len(w.args)
+    for v in k.args {
+        ir.push(mut w.args, ir.ByValue(ir.ValueId(id: ir.narrow(v))))
+    }
+    let results = list.len(w.pool)
+    for v in k.results {
+        ir.push(mut w.pool, ir.ValueId(id: ir.narrow(v)))
+    }
+    let text = machine.vec_spelling(k.steps)
+    let start = string.byte_len(w.spelling)
+    ir.put_text(mut w.spelling, text)
+    let row = ir.CallRow(
+        callee: ir
+            .Runtime(ir.Range(start: ir.narrow(start), len: ir.narrow(string.byte_len(text)))),
+        args: ir.Range(start: ir.narrow(args), len: ir.narrow(list.len(k.args))),
+        results: ir.Range(start: ir.narrow(results), len: ir.narrow(list.len(k.results))),
+        fail: None,
+    )
+    ir.push(mut w.calls, row)
+    ir.Call(call: ir.CallId(id: ir.narrow(list.len(w.calls) - 1)))
+}
+
+fn vec_max(x: u64, y: u64) -> u64 {
+    if x > y {
+        x
+    } else {
+        y
+    }
+}
+
+fn vec_node(mut p: Packs, n: VecNode) -> u64 {
+    if let Some(have) = ir.map_get(p.made, n) {
+        return have
+    }
+    let at = list.len(p.nodes)
+    ir.push(mut p.nodes, n)
+    ir.map_insert(mut p.made, n, at)
+    at
+}
+
+// The node holding `lo` and `hi`, found from the two computations side by side.
+fn vec_pack(b: ir.Body, f: VecFacts, mut p: Packs, lo: u64, hi: u64) -> u64 {
+    if let Some(have) = ir.map_get(p.at, (lo, hi)) {
+        return have
+    }
+    let node = match vec_match(b, f, mut p, lo, hi) {
+        Some(n) => n,
+        None => match (f.consts[lo], f.consts[hi]) {
+            (Some(x), Some(y)) => vec_node(mut p, Bits(lo: x, hi: y)),
+            _ => vec_node(mut p, Halves(lo: lo, hi: hi)),
+        }
+    }
+    ir.map_insert(mut p.at, (lo, hi), node)
+    ir.push(mut p.words, VecWords(lo: lo, hi: hi, node: node))
+    node
+}
+
+fn vec_inside(f: VecFacts, p: Packs, v: u64) -> bool {
+    f.def[v] != PR_NONE && f.def[v] >= p.from && f.def[v] < p.end
+}
+
+fn vec_match(b: ir.Body, f: VecFacts, mut p: Packs, lo: u64, hi: u64) -> Option[u64] {
+    if lo == hi || !vec_inside(f, p, lo) || !vec_inside(f, p, hi) || list.len(p.nodes) > VEC_NODES {
+        return None
+    }
+    match (b.insts[f.def[lo]], b.insts[f.def[hi]]) {
+        (ir.Read(address: x, ..), ir.Read(address: y, ..)) => {
+            let (base, offset) = vec_adjacent(b, f, x, y)?
+            Some(vec_node(mut p, Loaded(base: base, offset: offset)))
+        }
+        (
+            ir.Binary(op: op, ty: ty, left: l0, right: r0, fail: None, ..),
+            ir.Binary(op: op1, ty: ty1, left: l1, right: r1, fail: None, ..),
+        ) => {
+            if op != op1 {
+                return None
+            }
+            let l = (ir.value_name(l0), ir.value_name(l1))
+            let r = (ir.value_name(r0), ir.value_name(r1))
+            let code = match op {
+                ir.BitAnd => machine.VEC_AND,
+                ir.BitOr => machine.VEC_OR,
+                ir.BitXor => machine.VEC_XOR,
+                ir.Shl | ir.Shr => {
+                    let count = f.consts[r.0]?
+                    if ty != ir.U64 || ty1 != ir.U64 || f.consts[r.1] != Some(count) || count > 63 {
+                        return None
+                    }
+                    let of = vec_pack(b, f, mut p, l.0, l.1)
+                    let node = Shifted(left: op == ir.Shl, of: of, count: ir.narrow(count))
+                    return Some(vec_node(mut p, node))
+                }
+                _ => return None,
+            }
+            Some(vec_pair_up(b, f, mut p, code, l, r))
+        }
+        (ir.Call(call: c0), ir.Call(call: c1)) => {
+            let what = f.calls[int.widen(c0.id)]
+            if what != f.calls[int.widen(c1.id)] {
+                return None
+            }
+            let x = b.calls[int.widen(c0.id)]
+            let y = b.calls[int.widen(c1.id)]
+            match what {
+                Packed(code) => {
+                    let l = (vec_arg(b, x, 0), vec_arg(b, y, 0))
+                    let r = (vec_arg(b, x, 1), vec_arg(b, y, 1))
+                    Some(vec_pair_up(b, f, mut p, code, l, r))
+                }
+                Below => {
+                    let left = vec_pack(b, f, mut p, vec_arg(b, x, 0), vec_arg(b, y, 0))
+                    let right = vec_pack(b, f, mut p, vec_arg(b, x, 1), vec_arg(b, y, 1))
+                    Some(vec_below(mut p, left, right))
+                }
+                Lookup => {
+                    let first: u64 = int.widen(x.results.start)
+                    if c0 != c1 || ir.value_name(b.pool[first]) != lo {
+                        return None
+                    }
+                    let table = vec_pack(b, f, mut p, vec_arg(b, x, 0), vec_arg(b, x, 1))
+                    let index = vec_pack(b, f, mut p, vec_arg(b, x, 2), vec_arg(b, x, 3))
+                    let small = vec_index(mut p, index)
+                    let look = Paired(code: machine.VEC_LOOKUP, left: table, right: small)
+                    Some(vec_node(mut p, look))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn vec_arg(b: ir.Body, row: ir.CallRow, i: u64) -> u64 {
+    match b.args[int.widen(row.args.start) + i] {
+        ir.ByValue(v) => ir.value_name(v),
+        ir.ByAddress(_) => PR_NONE,
+    }
+}
+
+// The value and offset two addresses eight bytes apart share, the lower one first.
+fn vec_adjacent(b: ir.Body, f: VecFacts, x: ir.AddressId, y: ir.AddressId) -> Option[(u64, u32)] {
+    let lower = held_at(b, f.sums, x)?
+    let upper = held_at(b, f.sums, y)?
+    let ir.ValueBase(base) = b.addresses[int.widen(x.id)].base else {
+        return None
+    }
+    if !same_place(lower, upper)
+        || lower.index != PR_NONE
+        || lower.width != 8
+        || upper.width != 8
+        || int.wrapping_sub(upper.offset, lower.offset) != 8 {
+        return None
+    }
+    let offset = int.wrapping_sub(lower.offset, f.sums.offset[ir.value_name(base)])
+    if offset > 0x7fff0000 {
+        return None
+    }
+    Some((ir.value_name(base), ir.narrow(offset)))
+}
+
+fn vec_commutes(code: u8) -> bool {
+    match code {
+        0x00 | 0x6C | 0x6D | 0xF8 | 0xF9 | 0xFA | 0xD8 | 0xD9 => false,
+        _ => true,
+    }
+}
+
+fn vec_alike(b: ir.Body, f: VecFacts, p: Packs, x: u64, y: u64) -> u64 {
+    if x == y {
+        return 1
+    }
+    match (f.consts[x], f.consts[y]) {
+        (Some(_), Some(_)) => return 2,
+        (None, None) => {}
+        _ => return 0,
+    }
+    if !vec_inside(f, p, x) || !vec_inside(f, p, y) {
+        return 0
+    }
+    let same = match (b.insts[f.def[x]], b.insts[f.def[y]]) {
+        (ir.Read(address: a, ..), ir.Read(address: c, ..)) => vec_adjacent(b, f, a, c) != None,
+        (ir.Binary(op: op, ..), ir.Binary(op: op1, ..)) => op == op1,
+        (ir.Call(call: c0), ir.Call(call: c1)) => {
+            f.calls[int.widen(c0.id)] == f.calls[int.widen(c1.id)]
+        }
+        _ => false,
+    }
+    if same {
+        2
+    } else {
+        0
+    }
+}
+
+// `code` over two pairs of words. The upper half may name its operands the other way round.
+fn vec_pair_up(
+    b: ir.Body,
+    f: VecFacts,
+    mut p: Packs,
+    code: u8,
+    l: (u64, u64),
+    r: (u64, u64),
+) -> u64 {
+    let straight = vec_alike(b, f, p, l.0, l.1) + vec_alike(b, f, p, r.0, r.1)
+    let crossed = vec_alike(b, f, p, l.0, r.1) + vec_alike(b, f, p, r.0, l.1)
+    let swap = vec_commutes(code) && crossed > straight
+    let left = vec_pack(
+        b,
+        f,
+        mut p,
+        l.0,
+        if swap {
+            r.1
+        } else {
+            l.1
+        },
+    )
+    let right = vec_pack(
+        b,
+        f,
+        mut p,
+        r.0,
+        if swap {
+            l.1
+        } else {
+            r.1
+        },
+    )
+    vec_node(mut p, Paired(code: code, left: left, right: right))
+}
+
+fn vec_every(x: u64, y: u64, least: u64, most: u64) -> bool {
+    for word in [x, y] {
+        for i in 0u64 .. 8 {
+            let each = (word >> (i * 8)) & 255
+            if each < least || each > most {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// `left < right` in unsigned bytes. SSE2 has only the greater, the lesser and equality.
+fn vec_below(mut p: Packs, left: u64, right: u64) -> u64 {
+    if let Bits(lo: x, hi: y) = p.nodes[right] && vec_every(x, y, 1, 255) {
+        let most = vec_node(mut p, Bits(lo: x - VEC_EACH, hi: y - VEC_EACH))
+        let low = vec_node(mut p, Paired(code: machine.VEC_MIN, left: left, right: most))
+        return vec_node(mut p, Paired(code: machine.VEC_EQ, left: low, right: left))
+    }
+    if let Bits(lo: x, hi: y) = p.nodes[left] && vec_every(x, y, 0, 254) {
+        let least = vec_node(mut p, Bits(lo: x + VEC_EACH, hi: y + VEC_EACH))
+        let high = vec_node(mut p, Paired(code: machine.VEC_MAX, left: right, right: least))
+        return vec_node(mut p, Paired(code: machine.VEC_EQ, left: high, right: right))
+    }
+    let high = vec_node(mut p, Paired(code: machine.VEC_MAX, left: left, right: right))
+    let least = vec_node(mut p, Paired(code: machine.VEC_EQ, left: high, right: left))
+    let ones = vec_node(mut p, Bits(lo: VEC_ONES, hi: VEC_ONES))
+    vec_node(mut p, Paired(code: machine.VEC_XOR, left: least, right: ones))
+}
+
+// `pshufb` reads zero only for an index with its top bit set, and `swizzle16` for every one
+// past the table.
+fn vec_index(mut p: Packs, index: u64) -> u64 {
+    let small = match p.nodes[index] {
+        Bits(lo: x, hi: y) => vec_every(x, y, 0, 15),
+        Paired(code: c, left: l, right: r) if c == machine.VEC_AND => {
+            let mut masked = false
+            for side in [l, r] {
+                if let Bits(lo: x, hi: y) = p.nodes[side] {
+                    masked = masked || vec_every(x, y, 0, 15)
+                }
+            }
+            masked
+        }
+        _ => false,
+    }
+    if small {
+        return index
+    }
+    let past = vec_node(mut p, Bits(lo: VEC_EACH * 0x70, hi: VEC_EACH * 0x70))
+    vec_node(mut p, Paired(code: machine.VEC_ADD_SATURATING, left: index, right: past))
+}
+
+fn vec_computed(p: Packs, node: u64) -> bool {
+    match p.nodes[node] {
+        Paired(..) | Shifted(..) => true,
+        _ => false,
+    }
+}
+
+// Every mask, store and result from instruction `from` on that packs.
+fn vec_packs(b: ir.Body, f: VecFacts, from: u64, end: u64) -> Packs {
+    let mut p = Packs(
+        from: from,
+        end: end,
+        nodes: ir.empty_list(),
+        made: map.new(),
+        words: ir.empty_list(),
+        at: map.new(),
+        roots: ir.empty_list(),
+    )
+    let mut saves: List[(u64, HeldWord)] = ir.empty_list()
+    for k in from .. end {
+        match b.insts[k] {
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                match f.calls[int.widen(c.id)] {
+                    SignBits => {
+                        let node = vec_pack(b, f, mut p, vec_arg(b, row, 0), vec_arg(b, row, 1))
+                        vec_root(mut p, MaskOf(inst: k, node: node), k)
+                    }
+                    Lookup => {
+                        let first: u64 = int.widen(row.results.start)
+                        let lo = ir.value_name(b.pool[first])
+                        let hi = ir.value_name(b.pool[first + 1])
+                        let node = vec_pack(b, f, mut p, lo, hi)
+                        vec_root(mut p, ValuesOf(node: node), k)
+                    }
+                    _ => {}
+                }
+            }
+            ir.Store(address: a, value: v) => if let Some(at) = held_at(b, f.sums, a) {
+                let mut other = PR_NONE
+                for i in 0u64 .. list.len(saves) {
+                    let (_, have) = saves[i]
+                    let apart = int.wrapping_sub(at.offset, have.offset)
+                    if same_place(have, at) && (apart == 8 || apart == int.wrapping_sub(0, 8)) {
+                        other = i
+                    }
+                }
+                if other == PR_NONE {
+                    ir.push(mut saves, (k, at))
+                    continue
+                }
+                let (j, _) = saves[other]
+                vec_save(b, f, mut p, j, k)
+                let last = ir.pop(mut saves)
+                if other < list.len(saves) {
+                    if let Some(moved) = last {
+                        saves[other] = moved
+                    }
+                }
+                let _ = v
+            },
+            _ => {}
+        }
+    }
+    vec_grow(b, f, mut p)
+    p
+}
+
+fn vec_save(b: ir.Body, f: VecFacts, mut p: Packs, j: u64, k: u64) {
+    let ir.Store(address: x, value: v) = b.insts[j] else {
+        return
+    }
+    let ir.Store(address: y, value: u) = b.insts[k] else {
+        return
+    }
+    let (found, lo, hi) = match vec_adjacent(b, f, x, y) {
+        Some(at) => (Some(at), v, u),
+        None => (vec_adjacent(b, f, y, x), u, v),
+    }
+    let Some((base, offset)) = found else {
+        return
+    }
+    let node = vec_pack(b, f, mut p, ir.value_name(lo), ir.value_name(hi))
+    if vec_computed(p, node) {
+        let root = SaveOf(first: j, second: k, node: node, base: base, offset: offset)
+        vec_root(mut p, root, k)
+    }
+}
+
+fn vec_root(mut p: Packs, root: VecRoot, last: u64) {
+    ir.push(mut p.roots, (root, last))
+    let mut i = list.len(p.roots) - 1
+    while i > 0 && vec_last(p.roots[i - 1]) > last {
+        p.roots[i] = p.roots[i - 1]
+        i -= 1
+    }
+    p.roots[i] = (root, last)
+}
+
+fn vec_last(root: (VecRoot, u64)) -> u64 {
+    let (_, last) = root
+    last
+}
+
+// Follows the packed words to the operations that use them alike, such as the running `or`
+// of a loop.
+fn vec_grow(b: ir.Body, f: VecFacts, mut p: Packs) {
+    if list.is_empty(p.roots) {
+        return
+    }
+    // The packing users of a word in order, each with the row after it.
+    let mut users: List[(u64, u64)] = ir.empty_list()
+    let mut first: Map[u64, u64] = map.new()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut k = p.end
+    while k > p.from {
+        k -= 1
+        let packs = match b.insts[k] {
+            ir.Binary(fail: None, ..) => true,
+            ir.Call(call: c) => match f.calls[int.widen(c.id)] {
+                Packed(_) | Below => true,
+                _ => false,
+            },
+            _ => false,
+        }
+        if !packs {
+            continue
+        }
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        for u in uses {
+            if !vec_inside(f, p, u) || f.consts[u] != None {
+                continue
+            }
+            ir.push(mut users, (k, option.unwrap_or(ir.map_get(first, u), PR_NONE)))
+            ir.map_insert(mut first, u, list.len(users) - 1)
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(p.words) && list.len(p.nodes) < VEC_NODES {
+        let words = p.words[i]
+        i += 1
+        if !vec_computed(p, words.node) {
+            continue
+        }
+        let mut found: List[(u64, u64)] = ir.empty_list()
+        let mut above = option.unwrap_or(ir.map_get(first, words.lo), PR_NONE)
+        while above != PR_NONE {
+            let (x, further) = users[above]
+            above = further
+            let mut beside = option.unwrap_or(ir.map_get(first, words.hi), PR_NONE)
+            while beside != PR_NONE {
+                let (y, next) = users[beside]
+                beside = next
+                if x != y && vec_alike(b, f, p, vec_result(b, x), vec_result(b, y)) == 2 {
+                    ir.push(mut found, (vec_result(b, x), vec_result(b, y)))
+                    break
+                }
+            }
+        }
+        for pair in found {
+            let (lo, hi) = pair
+            if ir.map_get(p.at, (lo, hi)) != None {
+                continue
+            }
+            let node = vec_pack(b, f, mut p, lo, hi)
+            if vec_computed(p, node) {
+                let last = vec_max(f.def[lo], f.def[hi])
+                vec_root(mut p, ValuesOf(node: node), last)
+            }
+        }
+    }
+}
+
+fn vec_result(b: ir.Body, k: u64) -> u64 {
+    match b.insts[k] {
+        ir.Binary(result: r, ..) => ir.value_name(r),
+        ir.Call(call: c) => {
+            ir.value_name(b.pool[int.widen(b.calls[int.widen(c.id)].results.start)])
+        }
+        _ => PR_NONE,
+    }
+}
+
+// The kernel over every root, or over the longest run of the first ones that works.
+fn vec_best(b: ir.Body, f: VecFacts, p: Packs) -> Option[Kernel] {
+    let all = list.len(p.roots)
+    if let Some(take k) = vec_kernel(b, f, p, all) {
+        return Some(take k)
+    }
+    let mut best: Option[Kernel] = None
+    for n in 1u64
+        .. (
+            if all < 48 {
+                all
+            } else {
+                48
+            }
+        ) {
+        if let Some(take k) = vec_kernel(b, f, p, n) {
+            best = Some(take k)
+        }
+    }
+    best
+}
+
+fn vec_barrier(b: ir.Body, f: VecFacts, k: u64) -> bool {
+    match b.insts[k] {
+        ir.Drop(..) | ir.Tick(..) => true,
+        ir.Call(call: c) => !f.sums.quiet[int.widen(c.id)],
+        _ => false,
+    }
+}
+
+fn vec_overlap(b: ir.Body, f: VecFacts, x: ir.AddressId, y: ir.AddressId) -> bool {
+    match (held_at(b, f.sums, x), held_at(b, f.sums, y)) {
+        (Some(p), Some(q)) => may_overlap(f.sums, p, q),
+        _ => true,
+    }
+}
+
+// The kernel over the first `n` roots, when moving their work to the last instruction among
+// them changes nothing and saves some.
+fn vec_kernel(b: ir.Body, f: VecFacts, p: Packs, n: u64) -> Option[Kernel] {
+    let mut wanted: List[bool] = ir.empty_list()
+    ir.fill(mut wanted, list.len(p.nodes), false)
+    let mut last = p.from
+    let mut masks: List[(u64, u64)] = ir.empty_list()
+    let mut saves: List[(u64, u64, u64, u64, u32)] = ir.empty_list()
+    let mut members: Map[u64, bool] = map.new()
+    for i in 0u64 .. n {
+        let (root, _) = p.roots[i]
+        match root {
+            MaskOf(inst: k, node: x) => {
+                wanted[x] = true
+                ir.push(mut masks, (k, x))
+                ir.map_insert(mut members, k, false)
+                last = vec_max(last, k)
+            }
+            SaveOf(first: j, second: k, node: x, base: base, offset: offset) => {
+                wanted[x] = true
+                ir.push(mut saves, (j, k, x, base, offset))
+                ir.map_insert(mut members, j, false)
+                ir.map_insert(mut members, k, false)
+                last = vec_max(last, k)
+            }
+            ValuesOf(node: x) => {
+                wanted[x] = true
+            }
+        }
+    }
+    // A node comes after its operands.
+    let mut packed = false
+    for i in 0u64 .. list.len(p.nodes) {
+        let x = list.len(p.nodes) - 1 - i
+        if !wanted[x] {
+            continue
+        }
+        match p.nodes[x] {
+            Paired(code: c, left: l, right: r) => {
+                wanted[l] = true
+                wanted[r] = true
+                packed = packed
+                    || c != machine.VEC_AND && c != machine.VEC_OR && c != machine.VEC_XOR
+            }
+            Shifted(of: y, ..) => {
+                wanted[y] = true
+            }
+            _ => {}
+        }
+    }
+    if !packed && list.is_empty(masks) {
+        return None
+    }
+    let mut needed: Map[u64, bool] = map.new()
+    for w in p.words {
+        if !wanted[w.node] {
+            continue
+        }
+        match p.nodes[w.node] {
+            Halves(lo: lo, hi: hi) => {
+                ir.map_insert(mut needed, lo, true)
+                ir.map_insert(mut needed, hi, true)
+            }
+            Bits(..) => {}
+            other => {
+                if let Loaded(base: base, ..) = other {
+                    ir.map_insert(mut needed, base, true)
+                }
+                for v in [w.lo, w.hi] {
+                    ir.map_insert(mut members, f.def[v], false)
+                    last = vec_max(last, f.def[v])
+                }
+            }
+        }
+    }
+    for save in saves {
+        ir.map_insert(mut needed, save.3, true)
+    }
+    if last - p.from > VEC_SPAN {
+        return None
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    // Whatever stays before the kernel keeps what it reads, and so does a failure there.
+    let mut fails = false
+    let mut k = last + 1
+    while k > p.from {
+        k -= 1
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        if ir.map_get(members, k) != None {
+            let mut keep = false
+            for d in defs {
+                keep = keep || ir.map_get(needed, d) != None || fails && f.abroad[d]
+            }
+            if !keep {
+                continue
+            }
+            if k == last {
+                return None
+            }
+            ir.map_insert(mut members, k, true)
+        }
+        fails = fails || ir.fail_of(b, b.insts[k]) != None
+        for u in uses {
+            ir.map_insert(mut needed, u, true)
+        }
+    }
+    for mask in masks {
+        if ir.map_get(members, mask.0) == Some(true) {
+            return None
+        }
+    }
+    if !vec_moves(b, f, p, members, last) {
+        return None
+    }
+    let mut inner: Map[u64, u64] = map.new()
+    let mut gone: List[u64] = ir.empty_list()
+    let mut before = 0u64
+    for k in p.from .. last + 1 {
+        if ir.map_get(members, k) != Some(false) {
+            continue
+        }
+        ir.push(mut gone, k)
+        before += vec_weight(b, f, k)
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        for u in uses {
+            ir.map_insert(mut inner, u, option.unwrap_or(ir.map_get(inner, u), 0) + 1)
+        }
+    }
+    let mut takes: List[(u64, u64, bool)] = ir.empty_list()
+    let mut taken: Map[u64, bool] = map.new()
+    for w in p.words {
+        if !wanted[w.node] {
+            continue
+        }
+        match p.nodes[w.node] {
+            Halves(..) | Bits(..) => continue,
+            _ => {}
+        }
+        for side in [(w.lo, false), (w.hi, true)] {
+            let (v, high) = side
+            if ir.map_get(members, f.def[v]) != Some(false)
+                || ir.map_get(taken, v) != None
+                || f.uses[v] == option.unwrap_or(ir.map_get(inner, v), 0) {
+                continue
+            }
+            ir.map_insert(mut taken, v, true)
+            ir.push(mut takes, (v, w.node, high))
+        }
+    }
+    let mut out = vec_steps(b, f, p, wanted, saves, masks, takes)?
+    let mut after = 0u64
+    for step in out.steps {
+        after += match step {
+            machine.VecPair(code: c, ..) if c == machine.VEC_LOOKUP => 3,
+            machine.VecBits(..) => 2,
+            _ => 1,
+        }
+    }
+    if after >= before {
+        return None
+    }
+    out.pos = last
+    out.gone = take gone
+    Some(take out)
+}
+
+// Machine instructions the word at a time form of an instruction takes.
+fn vec_weight(b: ir.Body, f: VecFacts, k: u64) -> u64 {
+    match b.insts[k] {
+        ir.Call(call: c) => match f.calls[int.widen(c.id)] {
+            Lookup => 16,
+            Below => 7,
+            _ => 4,
+        },
+        _ => 1,
+    }
+}
+
+// Whether every access can wait for instruction `last`. A kernel loads before it stores.
+fn vec_moves(b: ir.Body, f: VecFacts, p: Packs, members: Map[u64, bool], last: u64) -> bool {
+    for i in p.from .. last + 1 {
+        if ir.map_get(members, i) == None {
+            continue
+        }
+        match b.insts[i] {
+            ir.Read(address: x, ..) => {
+                for j in p.from .. last + 1 {
+                    if j > i && vec_barrier(b, f, j) {
+                        return false
+                    }
+                    if let ir.Store(address: y, ..) = b.insts[j] {
+                        let member = ir.map_get(members, j) != None
+                        if member != (j > i) && vec_overlap(b, f, x, y) {
+                            return false
+                        }
+                    }
+                }
+            }
+            ir.Store(address: x, ..) => {
+                for j in i + 1 .. last + 1 {
+                    let clash = match b.insts[j] {
+                        ir.Store(address: y, ..) => vec_overlap(b, f, x, y),
+                        ir.Read(address: y, ..) => {
+                            ir.map_get(members, j) != Some(false) && vec_overlap(b, f, x, y)
+                        }
+                        ir.Locate(..) => false,
+                        _ => vec_barrier(b, f, j) || ir.fail_of(b, b.insts[j]) != None,
+                    }
+                    if clash && !vec_in_order(b, p, i, j) {
+                        return false
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+// Whether two stores belong to roots that store in the same order. Those that share a root
+// touch different words.
+fn vec_in_order(b: ir.Body, p: Packs, i: u64, j: u64) -> bool {
+    let ir.Store(..) = b.insts[j] else {
+        return false
+    }
+    for x in p.roots {
+        let (root, _) = x
+        if let SaveOf(first: a, second: c, ..) = root {
+            if a == i || c == i {
+                if a == j || c == j {
+                    return true
+                }
+                for y in p.roots {
+                    let (other, _) = y
+                    if let SaveOf(first: d, second: e, ..) = other && (d == j || e == j) {
+                        return vec_max(a, c) < d && vec_max(a, c) < e
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+type VecCode {
+    steps: List[machine.VecStep],
+    args: List[u64],
+    // The register of each node, or VEC_REGS, and how many uses it has left.
+    reg: List[u64],
+    left: List[u64],
+    // The free registers, one bit each.
+    free: u64
+}
+
+fn vec_steps(
+    b: ir.Body,
+    f: VecFacts,
+    p: Packs,
+    wanted: List[bool],
+    saves: List[(u64, u64, u64, u64, u32)],
+    masks: List[(u64, u64)],
+    takes: List[(u64, u64, bool)],
+) -> Option[Kernel] {
+    let mut c = VecCode(
+        steps: ir.empty_list(),
+        args: ir.empty_list(),
+        reg: ir.empty_list(),
+        left: ir.empty_list(),
+        free: (1u64 << ir.narrow(VEC_REGS)) - 1,
+    )
+    let nodes = list.len(p.nodes)
+    ir.fill(mut c.reg, nodes, VEC_REGS)
+    ir.fill(mut c.left, nodes, 0)
+    // Registers the subtree of a node needs at once.
+    let mut depth: List[u64] = ir.empty_list()
+    ir.fill(mut depth, nodes, 1)
+    for x in 0u64 .. nodes {
+        if !wanted[x] {
+            continue
+        }
+        match p.nodes[x] {
+            Paired(left: l, right: r, ..) => {
+                c.left[l] += 1
+                c.left[r] += 1
+                depth[x] = if depth[l] == depth[r] {
+                    depth[l] + 1
+                } else {
+                    vec_max(depth[l], depth[r])
+                }
+            }
+            Shifted(of: y, ..) => {
+                c.left[y] += 1
+                depth[x] = depth[y]
+            }
+            Halves(..) => {
+                depth[x] = 2
+            }
+            _ => {}
+        }
+    }
+    for save in saves {
+        c.left[save.2] += 1
+    }
+    for mask in masks {
+        c.left[mask.1] += 1
+    }
+    for each in takes {
+        c.left[each.1] += 1
+    }
+    for save in saves {
+        let _ = vec_value(f, p, depth, mut c, save.2)?
+    }
+    for mask in masks {
+        let _ = vec_value(f, p, depth, mut c, mask.1)?
+    }
+    for each in takes {
+        let _ = vec_value(f, p, depth, mut c, each.1)?
+    }
+    for save in saves {
+        let arg = vec_arg_of(mut c, save.3)
+        let x: u8 = ir.narrow(c.reg[save.2])
+        ir.push(mut c.steps, machine.VecSave(x: x, arg: arg, offset: save.4))
+        vec_used(mut c, save.2)
+    }
+    let mut results: List[u64] = ir.empty_list()
+    for mask in masks {
+        let ir.Call(call: call) = b.insts[mask.0] else {
+            return None
+        }
+        let first: u64 = int.widen(b.calls[int.widen(call.id)].results.start)
+        let out: u32 = ir.narrow(list.len(results))
+        ir.push(mut results, ir.value_name(b.pool[first]))
+        ir.push(mut c.steps, machine.VecMask(x: ir.narrow(c.reg[mask.1]), out: out))
+        vec_used(mut c, mask.1)
+    }
+    for upper in [false, true] {
+        let mut moved: Map[u64, bool] = map.new()
+        for each in takes {
+            let (v, node, high) = each
+            if high != upper {
+                continue
+            }
+            let x: u8 = ir.narrow(c.reg[node])
+            if high && ir.map_get(moved, node) == None {
+                ir.push(mut c.steps, machine.VecPair(code: machine.VEC_HIGH, x: x, y: x))
+                ir.map_insert(mut moved, node, true)
+            }
+            let out: u32 = ir.narrow(list.len(results))
+            ir.push(mut results, v)
+            ir.push(mut c.steps, machine.VecTake(x: x, out: out))
+        }
+    }
+    Some(Kernel(
+        pos: 0,
+        gone: ir.empty_list(),
+        args: clone(c.args),
+        results: take results,
+        steps: clone(c.steps),
+    ))
+}
+
+fn vec_arg_of(mut c: VecCode, v: u64) -> u32 {
+    for i in 0u64 .. list.len(c.args) {
+        if c.args[i] == v {
+            return ir.narrow(i)
+        }
+    }
+    ir.push(mut c.args, v)
+    ir.narrow(list.len(c.args) - 1)
+}
+
+fn vec_used(mut c: VecCode, node: u64) {
+    c.left[node] -= 1
+    if c.left[node] == 0 {
+        vec_release(mut c, c.reg[node])
+    }
+}
+
+fn vec_release(mut c: VecCode, x: u64) {
+    c.free = c.free | (1u64 << ir.narrow(x))
+}
+
+fn vec_register(mut c: VecCode) -> Option[u8] {
+    if c.free == 0 {
+        return None
+    }
+    let x = int.trailing_zeros(c.free)
+    c.free = c.free & (c.free - 1)
+    Some(ir.narrow(x))
+}
+
+// Computes `node` into a register unless one has it.
+fn vec_value(f: VecFacts, p: Packs, depth: List[u64], mut c: VecCode, node: u64) -> Option[u8] {
+    if c.reg[node] != VEC_REGS {
+        return Some(ir.narrow(c.reg[node]))
+    }
+    let x = match p.nodes[node] {
+        Halves(lo: lo, hi: hi) => vec_words(f, mut c, lo, hi, false)?,
+        Bits(lo: lo, hi: hi) => vec_words(f, mut c, lo, hi, true)?,
+        Loaded(base: base, offset: offset) => {
+            let x = vec_register(mut c)?
+            let arg = vec_arg_of(mut c, base)
+            ir.push(mut c.steps, machine.VecLoad(x: x, arg: arg, offset: offset))
+            x
+        }
+        Shifted(left: left, of: of, count: count) => {
+            let y = vec_value(f, p, depth, mut c, of)?
+            let x = vec_over(mut c, of, y)?
+            ir.push(mut c.steps, machine.VecShift(left: left, x: x, count: count))
+            x
+        }
+        Paired(code: code, left: l, right: r) => {
+            if depth[r] > depth[l] {
+                let _ = vec_value(f, p, depth, mut c, r)?
+            }
+            let left = vec_value(f, p, depth, mut c, l)?
+            let right = vec_value(f, p, depth, mut c, r)?
+            if l == r {
+                c.left[l] -= 1
+                let x = vec_over(mut c, l, left)?
+                ir.push(mut c.steps, machine.VecPair(code: code, x: x, y: x))
+                x
+            } else if c.left[l] > 1 && c.left[r] == 1 && vec_commutes(code) {
+                let x = vec_over(mut c, r, right)?
+                ir.push(mut c.steps, machine.VecPair(code: code, x: x, y: left))
+                vec_used(mut c, l)
+                x
+            } else {
+                let x = vec_over(mut c, l, left)?
+                ir.push(mut c.steps, machine.VecPair(code: code, x: x, y: right))
+                vec_used(mut c, r)
+                x
+            }
+        }
+    }
+    c.reg[node] = int.widen(x)
+    Some(x)
+}
+
+// A register holding `node` to overwrite: its own at the last use, or a copy.
+fn vec_over(mut c: VecCode, node: u64, x: u8) -> Option[u8] {
+    c.left[node] -= 1
+    if c.left[node] == 0 {
+        return Some(x)
+    }
+    let fresh = vec_register(mut c)?
+    ir.push(mut c.steps, machine.VecPair(code: machine.VEC_COPY, x: fresh, y: x))
+    Some(fresh)
+}
+
+// Puts two words, or two constants, side by side.
+fn vec_words(f: VecFacts, mut c: VecCode, lo: u64, hi: u64, bits: bool) -> Option[u8] {
+    let x = vec_register(mut c)?
+    if bits && lo == hi && (lo == 0 || lo == VEC_ONES) {
+        let code = if lo == 0 {
+            machine.VEC_XOR
+        } else {
+            machine.VEC_EQ_WIDE
+        }
+        ir.push(mut c.steps, machine.VecPair(code: code, x: x, y: x))
+        return Some(x)
+    }
+    vec_half(f, mut c, x, lo, bits)
+    if lo == hi {
+        ir.push(mut c.steps, machine.VecPair(code: machine.VEC_LOW, x: x, y: x))
+        return Some(x)
+    }
+    let y = vec_register(mut c)?
+    vec_half(f, mut c, y, hi, bits)
+    ir.push(mut c.steps, machine.VecPair(code: machine.VEC_LOW, x: x, y: y))
+    vec_release(mut c, int.widen(y))
+    Some(x)
+}
+
+fn vec_half(f: VecFacts, mut c: VecCode, x: u8, word: u64, bits: bool) {
+    let known = if bits {
+        Some(word)
+    } else {
+        f.consts[word]
+    }
+    let step = match known {
+        Some(n) => machine.VecBits(x: x, bits: n),
+        None => machine.VecWord(x: x, arg: vec_arg_of(mut c, word)),
+    }
+    ir.push(mut c.steps, step)
+}
