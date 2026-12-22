@@ -113,9 +113,11 @@ fn ct_eval(
 ) -> CtStep {
     let floor = list.len(ev.jobs)
     let mut next = GoEval(e)
+    let mut cur = e
     loop {
         next = match next {
             GoEval(x) => {
+                cur = x
                 let at: u64 = int.widen(x.index)
                 let before = list.len(ev.pool)
                 match ct_open(m, ev, x, c.kind[at], c.target[at], c.constant[at], c.bits[at]) {
@@ -134,6 +136,7 @@ fn ct_eval(
                 }
             }
             GoRead(x) => {
+                cur = x
                 let at: u64 = int.widen(x.index)
                 match ct_open(m, ev, x, c.kind[at], c.target[at], c.constant[at], c.bits[at]) {
                     OpenLeaf(r) => GoDone(r),
@@ -141,10 +144,12 @@ fn ct_eval(
                 }
             }
             GoDone(r) => {
+                if list.is_empty(ev.trail) && ct_stopped(r) { ct_trail(m, mut ev, cur) }
                 if list.len(ev.jobs) == floor {
                     return r
                 }
                 let Some(j) = ir.pop(mut ev.jobs) else { return r }
+                cur = j.e
                 if j.phase == JOB_WRAP {
                     if let CtOk(v) = r {
                         if ct_holds(v) { ct_held(mut ev, j.a, v) }
@@ -158,6 +163,53 @@ fn ct_eval(
             }
         }
     }
+}
+
+// Whether `r` ends the run with a failure or a spent budget.
+fn ct_stopped(r: CtStep) -> bool {
+    match r {
+        CtFail | CtDivZero | CtOverflow | CtUnwrap | CtBounds | CtOutOfTime | CtActivations | CtBytes => true,
+        _ => false,
+    }
+}
+
+// Record where the run stopped, at `e` or its failing part, and the calls and reads around it.
+fn ct_trail(m: source.syntax.Module, mut ev: CtEval, e: source.syntax.ExprId) {
+    let at = if ev.part == NONE { e } else { source.syntax.ExprId(index: ev.part) }
+    ct_hop(m, mut ev, StopSite, at)
+    let mut i = list.len(ev.jobs)
+    while i > 0 {
+        i -= 1
+        let j = ev.jobs[i]
+        if j.phase == JOB_CALL {
+            ct_hop(m, mut ev, CallSite(1), j.e)
+        } else if j.phase == JOB_CONST {
+            ct_hop(m, mut ev, ReadSite, j.e)
+        }
+    }
+}
+
+// Add `e` to the trail. A failure inside core is at the call from outside it (FAIL-2), and a
+// repeated call site is counted at its innermost place.
+fn ct_hop(m: source.syntax.Module, mut ev: CtEval, role: SiteRole, e: source.syntax.ExprId) {
+    let span = source.syntax.expr_span(m, e)
+    if m.units[source_file(m, span.start)].package == CORE_PACKAGE { return }
+    if list.is_empty(ev.trail) {
+        ir.push(mut ev.trail, (StopSite, span))
+        return
+    }
+    if role == CallSite(1) {
+        for i in 0u64 .. list.len(ev.trail) {
+            let (known, at) = ev.trail[i]
+            if let CallSite(n) = known {
+                if at == span {
+                    ev.trail[i] = (CallSite(n + 1), span)
+                    return
+                }
+            }
+        }
+    }
+    ir.push(mut ev.trail, (role, span))
 }
 
 // How `x` opens, from its checker words alone (kind, target, whether constant, bits).
@@ -598,7 +650,10 @@ fn ct_path(
     for p in base + 1 .. list.len(ev.ops) {
         let w = ct_word(ev, p)
         let CtGroup(start: start, len: len) = old else { return ct_drop(mut ev, base, CtNonConst) }
-        if w >= int.widen(len) { return ct_drop(mut ev, base, CtBounds) }
+        if w >= int.widen(len) {
+            ev.part = x.index
+            return ct_drop(mut ev, base, CtBounds)
+        }
         old = ev.pool[int.widen(start) + w]
     }
     if op == source.syntax.SET {
@@ -633,6 +688,7 @@ fn ct_assigned(
         match ct_store(mut ev, root, base + 1, path_end, val) {
             CtOk(v) => v,
             other => {
+                if let Assign(target: x, ..) = m.stmts[ct_stmt_at(m, e, i)] { ev.part = x.index }
                 ir.truncate(mut ev.ops, base)
                 return GoDone(other)
             }
@@ -646,13 +702,27 @@ fn ct_assigned(
     ct_stmts(m, c, mut ev, e, i + 1, held)
 }
 
+// Loop `e` ran as many times as its limit allows: a failure at the `limit` that guards its body.
+fn ct_turned(m: source.syntax.Module, mut ev: CtEval, e: source.syntax.ExprId) -> CtStep {
+    let mut at = match source.syntax.expr(m, e) {
+        Loop(body: b, ..) | While(body: b, ..) => b,
+        _ => e,
+    }
+    if let Block(tail: Some(x), ..) = source.syntax.expr(m, at) {
+        if let Match(arms: arms, ..) = source.syntax.expr(m, x) { at = m.arms[int.widen(arms.start)].body }
+    }
+    ev.part = at.index
+    ev.said = Some("loop limit")
+    CtFail
+}
+
 // The next iteration of `loop` `e`, past its limit `max` (a word, or unit for none) a failure.
 fn ct_loop(m: source.syntax.Module, mut ev: CtEval, e: source.syntax.ExprId, count: u64, max: CtVal) -> CtGo {
     let Loop(body: b, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
     let mut next = count
     if let CtBits(n) = max {
         if count >= n {
-            return GoDone(CtFail)
+            return GoDone(ct_turned(m, mut ev, e))
         }
         next += 1
     }
@@ -702,7 +772,7 @@ fn ct_range_enter(
         return GoDone(CtOk(CtUnit))
     }
     if !ct_match_pat(m, c, mut ev, pt, CtBits(cur)) {
-        return GoDone(CtFail)
+        return GoDone(CtNonConst)
     }
     if let Some(res) = ct_fast_for_range(m, c, mut ev, pt, b, cur, end, inc, signed) {
         return GoDone(res)
@@ -727,7 +797,7 @@ fn ct_range_step(
         return GoDone(CtOk(CtUnit))
     }
     if !ct_match_pat(m, c, mut ev, pt, CtBits(cur)) {
-        return GoDone(CtFail)
+        return GoDone(CtNonConst)
     }
     ct_job(mut ev, e, JOB_FOR_RANGE, 0, cur, end, CtUnit)
     GoEval(b)
@@ -759,7 +829,7 @@ fn ct_item_step(
         _ => CtUnit,
     }
     if !ct_match_pat(m, c, mut ev, pt, item) {
-        return GoDone(CtFail)
+        return GoDone(CtNonConst)
     }
     ct_job(mut ev, e, JOB_FOR_ITEM, i, 0, 0, src)
     GoEval(b)
@@ -788,7 +858,7 @@ fn ct_arms(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Exp
             }
         }
     }
-    GoDone(CtFail)
+    GoDone(CtNonConst)
 }
 
 // The items of tuple, list, format or constructor `e`.
@@ -940,7 +1010,7 @@ fn ct_flow(m: source.syntax.Module, mut ev: CtEval, j: CtJob, r: CtStep) -> CtGo
         let mut count = j.a
         if let CtBits(n) = j.v {
             if count >= n {
-                return GoDone(CtFail)
+                return GoDone(ct_turned(m, mut ev, e))
             }
             count += 1
         }
@@ -1065,7 +1135,10 @@ fn ct_resume(
         let CtBits(a) = j.v else { return ct_drop(mut ev, j.b, CtNonConst) }
         return match ct_arith(op, c.types[int.widen(x.index)], a, b) {
             CtOk(val) => ct_assigned(m, c, mut ev, e, j.i, j.a, j.b, val),
-            other => ct_drop(mut ev, j.b, other),
+            other => {
+                ev.part = x.index
+                ct_drop(mut ev, j.b, other)
+            }
         }
     }
     let v = match r {

@@ -9,7 +9,9 @@ type CtFastOp: plain {
     ty: u32,
     dst: u64,
     a: u64,
-    b: u64
+    b: u64,
+    // The source expression of an operation that can fail.
+    e: u32
 }
 
 type CtFastBuild {
@@ -71,7 +73,11 @@ fn ct_fast_alloc(mut b: CtFastBuild, init: u64) -> u64 {
 }
 
 fn ct_fast_emit(mut ops: List[CtFastOp], kind: u8, op: u8, ty: u32, dst: u64, a: u64, b: u64) {
-    ir.push(mut ops, CtFastOp(kind: kind, op: op, ty: ty, dst: dst, a: a, b: b))
+    ir.push(mut ops, CtFastOp(kind: kind, op: op, ty: ty, dst: dst, a: a, b: b, e: NONE))
+}
+
+fn ct_fast_from(mut ops: List[CtFastOp], x: source.syntax.ExprId) {
+    ops[list.len(ops) - 1].e = x.index
 }
 
 fn ct_fast_local_reg(ev: CtEval, mut b: CtFastBuild, local: u32) -> Option[u64] {
@@ -159,6 +165,7 @@ fn ct_fast_compile_expr(
             }
             let dst = ct_fast_alloc(mut b, 0)
             ct_fast_emit(mut ops, FOP_UNARY, op, ty, dst, src, 0)
+            ct_fast_from(mut ops, x)
             Some((false, dst))
         }
         Binary(op: op, left: l, right: r, ..) => {
@@ -243,6 +250,7 @@ fn ct_fast_compile_expr(
             } else {
                 ct_fast_emit(mut ops, FOP_BIN_RR, op, op_ty, dst, lv, rv)
             }
+            ct_fast_from(mut ops, x)
             Some((false, dst))
         }
         _ => None,
@@ -367,6 +375,7 @@ fn ct_fast_compile_block(
                             } else {
                                 ct_fast_emit(mut ops, FOP_BIN_RR, op, tty, treg, treg, vv)
                             }
+                            ct_fast_from(mut ops, tx)
                             true
                         },
                         None => false,
@@ -461,7 +470,8 @@ fn ct_fast_bin(op: u8, ty: u32, a: u64, b: u64) -> CtStep {
     ct_arith(op, ty, a, b)
 }
 
-fn ct_fast_exec(ops: List[CtFastOp], mut regs: List[u64]) -> CtStep {
+// Run `ops`, leaving the expression that failed, if one did, in `part`.
+fn ct_fast_exec(ops: List[CtFastOp], mut regs: List[u64], mut part: u32) -> CtStep {
     let n = list.len(ops)
     let mut pc = 0u64
     while pc < n {
@@ -470,6 +480,7 @@ fn ct_fast_exec(ops: List[CtFastOp], mut regs: List[u64]) -> CtStep {
         let k = op.kind
         if k == FOP_ADD_U64_RC {
             let Some(v) = int.checked_add(regs[op.a], op.b) else {
+                part = op.e
                 return CtOverflow
             }
             regs[op.dst] = v
@@ -481,6 +492,7 @@ fn ct_fast_exec(ops: List[CtFastOp], mut regs: List[u64]) -> CtStep {
             }
         } else if k == FOP_SUB_U64_RC {
             let Some(v) = int.checked_sub(regs[op.a], op.b) else {
+                part = op.e
                 return CtOverflow
             }
             regs[op.dst] = v
@@ -493,28 +505,40 @@ fn ct_fast_exec(ops: List[CtFastOp], mut regs: List[u64]) -> CtStep {
                 CtOk(CtBits(v)) => {
                     regs[op.dst] = v
                 }
-                other => return other,
+                other => {
+                    part = op.e
+                    return other
+                }
             }
         } else if k == FOP_BIN_RC {
             match ct_fast_bin(op.op, op.ty, regs[op.a], op.b) {
                 CtOk(CtBits(v)) => {
                     regs[op.dst] = v
                 }
-                other => return other,
+                other => {
+                    part = op.e
+                    return other
+                }
             }
         } else if k == FOP_BIN_CR {
             match ct_fast_bin(op.op, op.ty, op.a, regs[op.b]) {
                 CtOk(CtBits(v)) => {
                     regs[op.dst] = v
                 }
-                other => return other,
+                other => {
+                    part = op.e
+                    return other
+                }
             }
         } else if k == FOP_UNARY {
             match ct_unary(op.op, op.ty, regs[op.a]) {
                 CtOk(CtBits(v)) => {
                     regs[op.dst] = v
                 }
-                other => return other,
+                other => {
+                    part = op.e
+                    return other
+                }
             }
         } else if k == FOP_JZ {
             if regs[op.a] == 0 {
@@ -567,7 +591,7 @@ fn ct_while_enter(
     let mut result = CtOk(CtUnit)
     loop {
         if !cond_const {
-            match ct_fast_exec(cond_ops, mut b.regs) {
+            match ct_fast_exec(cond_ops, mut b.regs, mut ev.part) {
                 CtOk(_) => {}
                 other => {
                     result = other
@@ -582,12 +606,12 @@ fn ct_while_enter(
         }
         if has_limit {
             if turns >= max_turns {
-                result = CtFail
+                result = ct_turned(m, mut ev, e)
                 break
             }
             turns += 1
         }
-        match ct_fast_exec(body_ops, mut b.regs) {
+        match ct_fast_exec(body_ops, mut b.regs, mut ev.part) {
             CtOk(_) | CtContinue => {
                 if ev.steps >= ev.limit {
                     result = CtOutOfTime
@@ -631,12 +655,12 @@ fn ct_loop_enter(
     loop {
         if has_limit {
             if turns >= max_turns {
-                result = CtFail
+                result = ct_turned(m, mut ev, e)
                 break
             }
             turns += 1
         }
-        match ct_fast_exec(body_ops, mut b.regs) {
+        match ct_fast_exec(body_ops, mut b.regs, mut ev.part) {
             CtOk(_) | CtContinue => {
                 if ev.steps >= ev.limit {
                     result = CtOutOfTime
@@ -688,7 +712,7 @@ fn ct_fast_for_range(
         if has_var {
             b.regs[loop_reg] = cval
         }
-        match ct_fast_exec(body_ops, mut b.regs) {
+        match ct_fast_exec(body_ops, mut b.regs, mut ev.part) {
             CtOk(_) | CtContinue => {
                 if ev.steps >= ev.limit {
                     result = CtOutOfTime

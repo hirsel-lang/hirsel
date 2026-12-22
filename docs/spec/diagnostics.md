@@ -54,7 +54,9 @@ line ending. Incomplete and resource diagnostics use these same sites.
 
 Each element of `secondary` has a `site`, a `role` and an optional `label`. The role is one of
 `declared_here`, `conflicts_here`, `moved_here`, `viewed_here`,
-`lent_mut_here`, `reserved_here`, `opened_here` or `derived_here`.
+`lent_mut_here`, `reserved_here`, `opened_here`, `derived_here`, `stopped_here`,
+`called_here` or `read_here`. The last three trace the run of a refused constant
+([LANG-20](language.md#lang-20-constants)).
 
 A failed call fit can include a `comparison` with its `kind`, the resolved `call`,
 `provided` and `expected` leaves and paths, and an `origin`. Indices in paths and

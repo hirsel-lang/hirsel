@@ -546,7 +546,10 @@ fn ct_run(
 ) -> CtStep {
     match ct_enter(mut ev) {
         CtOk(_) => {}
-        other => return other,
+        other => {
+            ct_trail(m, mut ev, e)
+            return other
+        }
     }
     ev.active = 1
     ct_eval(m, c, local_base, mut ev, e)
@@ -774,9 +777,14 @@ fn ct_builtin(
         return CtOk(CtBits(bits_of(c, e)))
     }
     if kind == ASSERT {
-        return if a == 0 { CtFail } else { CtOk(CtUnit) }
+        if a != 0 { return CtOk(CtUnit) }
+        ev.said = Some("assert")
+        return CtFail
     }
     if kind == FAIL {
+        if let CtBuffer(i) = x {
+            if let Ok(take said) = ir.from_utf8(ir.dup(ev.buffers[i])) { ev.said = Some(take said) }
+        }
         return CtFail
     }
     if kind == LIST_LEN || kind == LIST_IS_EMPTY {
@@ -890,6 +898,7 @@ fn ct_builtin(
         }
         let CtBits(hi) = vals[2] else { return CtNonConst }
         if ct_compare(source.syntax.GT, ty, b, hi) {
+            ev.said = Some("assert")
             return CtFail
         }
         let capped = if ct_compare(source.syntax.GT, ty, a, hi) { hi } else { a }
@@ -1156,32 +1165,80 @@ fn ct_store(mut ev: CtEval, group: CtVal, at: u64, end: u64, value: CtVal) -> Ct
     CtOk(CtGroup(start: ir.narrow(dst), len: n))
 }
 
+// Refuse constant `def` for `cause`, naming it and the sites its run left in `trail`.
+fn refuse_run(
+    m: source.syntax.Module, def: source.syntax.Constant, take trail: List[(SiteRole, source.lex.Span)], cause: String,
+) -> Refusal {
+    let assertion = spelled(m, def.name, "_")
+    let what = if assertion { "assertion `const _`" } else { ir.cat3("constant `", token_text(m, def.name), "`") }
+    let mut r = refuse(m, if assertion { def.name - 1 } else { def.name }, ir.cat3(what, " is refused: ", cause))
+    r.detail = detail(Finding(
+        rule: "LANG-20", at: r.span, message: ir.dup(r.message), declared: None, required: None,
+        related: take trail, shape: None,
+    ))
+    take r
+}
+
 // Charge a returned run of `def` to its package; the first past its budget is refused (MEM-34).
 fn charged(
-    m: source.syntax.Module, mut spent: List[u64], def: source.syntax.Constant, ev: CtEval, at: u32, b: Comptime,
+    m: source.syntax.Module, mut spent: List[u64], def: source.syntax.Constant, ev: CtEval, b: Comptime,
 ) -> Result[(), Refusal] {
     let p: u64 = int.widen(m.units[int.widen(def.unit)].package)
     if ev.steps > b.package_steps - spent[p] {
         let cause = ir.cat3("it exceeds its package's budget (OutOfTime, MEM-34, package_steps=", ir.int_text(b.package_steps), ")")
-        let what = if at == def.name { "constant" } else { "assertion `const _`" }
-        return Error(refuse(m, at, ir.cat3(what, " is refused: ", cause)))
+        return Error(refuse_run(m, def, ir.empty_list(), cause))
     }
     spent[p] += ev.steps
     Ok(())
 }
 
-// Why the budget or the host stopped the run of `what` (MEM-34), or None. Host exhaustion
-// is an implementation limit, not a language refusal.
-fn ct_stop(ev: CtEval, r: CtStep, what: String) -> Option[String] {
+// The budget that stopped a run (MEM-34), or None.
+fn ct_spent(ev: CtEval, r: CtStep) -> Option[String] {
+    let (kind, name, limit) = match r {
+        CtOutOfTime => ("OutOfTime", "steps", ev.limit),
+        CtActivations => ("Activations", "activations", ev.activations),
+        CtBytes => ("Capacity", "bytes", ev.bytes),
+        _ => return None,
+    }
+    Some(ir.cat3(ir.cat3("it exceeds its budget (", kind, ", MEM-34, "), ir.cat3(name, "=", ir.int_text(limit)), ")"))
+}
+
+// The host limit that stopped a run, or None. It is an implementation limit, not a language refusal.
+fn ct_host(r: CtStep) -> Option[String] {
     match r {
-        CtOutOfTime => Some(ir.cat4(what, " is refused: it exceeds its budget (OutOfTime, MEM-34, steps=", ir.int_text(ev.limit), ")")),
-        CtActivations =>
-            Some(ir.cat4(what, " is refused: it exceeds its budget (Activations, MEM-34, activations=", ir.int_text(ev.activations), ")")),
-        CtBytes => Some(ir.cat4(what, " is refused: it exceeds its budget (Capacity, MEM-34, bytes=", ir.int_text(ev.bytes), ")")),
         CtHost => Some("host exhausted memory for this initializer"),
         CtDeep => Some("host exhausted its call depth for this initializer"),
         _ => None,
     }
+}
+
+// The primary cause a run failed with (FAIL-2), or None.
+fn ct_cause(ev: CtEval, r: CtStep) -> Option[String] {
+    match r {
+        CtFail => Some(match view ev.said {
+            Some(said) => ir.cat3("Fail(", quote_literal(said), ")"),
+            None => "Fail",
+        }),
+        CtDivZero => Some("Division"),
+        CtOverflow => Some("Overflow"),
+        CtUnwrap => Some("Unwrap"),
+        CtBounds => Some("Bounds"),
+        _ => None,
+    }
+}
+
+// Why the run of constant or assertion `def` that ended with `r` gave no value.
+fn run_refused(m: source.syntax.Module, def: source.syntax.Constant, ev: CtEval, r: CtStep) -> Refusal {
+    if let Some(why) = ct_host(r) {
+        return refuse(m, if spelled(m, def.name, "_") { def.name - 1 } else { def.name }, ir.dup(why))
+    }
+    if !ev.unknown_text {
+        if let Some(cause) = ct_spent(ev, r) { return refuse_run(m, def, ir.dup(ev.trail), cause) }
+        if let Some(cause) = ct_cause(ev, r) {
+            return refuse_run(m, def, ir.dup(ev.trail), ir.cat2("it fails with ", cause))
+        }
+    }
+    refuse(m, def.name, "constant needs a value known before run time")
 }
 
 // Run assertion `def`, charging its steps to its package's `spent`.
@@ -1195,18 +1252,9 @@ fn asserted(
 ) -> Result[(), Refusal] {
     let mut ev = evaluator(b)
     let answer = ct_run(m, c, local_base, mut ev, def.value)
-    if ev.unknown_text { return Error(refuse(m, def.name, "constant needs a value known before run time")) }
-    if let Some(take why) = ct_stop(ev, answer, "assertion `const _`") {
-        return Error(refuse(m, def.name - 1, take why))
-    }
     match answer {
-        CtOk(_) => charged(m, mut spent, def, ev, def.name - 1, b),
-        CtFail => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Fail")),
-        CtDivZero => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Division")),
-        CtOverflow => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Overflow")),
-        CtUnwrap => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Unwrap")),
-        CtBounds => Error(refuse(m, def.name - 1, "assertion `const _` is refused: it fails with Bounds")),
-        _ => Error(refuse(m, def.name, "constant needs a value known before run time")),
+        CtOk(_) if !ev.unknown_text => charged(m, mut spent, def, ev, b),
+        other => Error(run_refused(m, def, ev, other)),
     }
 }
 
@@ -1250,29 +1298,24 @@ fn computed_words(
     let def = m.constants[k]
     let mut ev = evaluator(b)
     let answer = ct_run(m, c, local_base, mut ev, def.value)
-    if let Some(take why) = ct_stop(ev, answer, "constant") {
-        return Error(refuse(m, def.name, take why))
-    }
-    if let CtOk(v) = answer {
-        if ev.unknown_text { return Error(refuse(m, def.name, "constant needs a value known before run time")) }
+    let CtOk(v) = answer else { return Error(run_refused(m, def, ev, answer)) }
+    if !ev.unknown_text {
         let ty = c.const_ty[k]
         if types.static_buffer(c.tys, ty) {
             let CtBuffer(i) = v else {
                 return Error(refuse(m, def.name, "constant needs a value known before run time"))
             }
             let capacity = if ty == types.STRING { 0u64 } else { list.len(ev.buffers[i]) }
-            charged(m, mut spent, def, ev, def.name, b)?
+            charged(m, mut spent, def, ev, b)?
             return Ok([store_buffer(m, mut c, def.name, ev.buffers[i], capacity)?])
         }
         let mut words: List[u64] = ir.empty_list()
         let mut visits = 4 * CT_MAX_POOL
         let walked = ct_words(ev, v, mut words, mut visits)
-        if let Some(take why) = ct_stop(ev, walked, "constant") {
-            return Error(refuse(m, def.name, take why))
-        }
+        if ct_host(walked) != None { return Error(run_refused(m, def, ev, walked)) }
         if let CtOk(_) = walked {
             if list.len(words) > 0 && types.stored_words(m, c.tys, c.field_ty, ty, words) != None {
-                charged(m, mut spent, def, ev, def.name, b)?
+                charged(m, mut spent, def, ev, b)?
                 return Ok(take words)
             }
         }

@@ -1096,7 +1096,13 @@ A computed constant is refused when its run fails
 ([FAIL-2](failure.md#fail-2-causes)), reaches a function on the closed list or a foreign
 function, or exceeds its budget or its package's (MEM-34). The refusal names the constant, the cause (a
 failure's primary cause with its message, the closed-list or foreign function, or the budget
-that ran out), and the chain of calls from the initialiser to the site, innermost first. An
+that ran out), and the chain of calls from the initialiser to the site, innermost first. The
+primary site is the constant's name, or the `const` of an assertion. The secondary sites are
+the expression or loop `limit` the run stopped at, `stopped_here`, then each call around it, `called_here`, and
+each read of a constant whose own run it was, `read_here`. A failure or a spent budget inside a
+core function is at the call from outside core. A call site the chain passes more than once
+appears once, at its innermost place, and its label counts the calls. A refusal for the
+package's `package_steps` follows a run that returned, so it has no such sites. An
 initialiser that reaches a body refused already, or reads a constant whose initialiser does,
 is not run: that body's refusal stands for the constant's.
 
