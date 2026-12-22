@@ -1,0 +1,289 @@
+// viewer_chrome WORK_PATH CHROME
+//     Open the timeline page `hirsel prof` writes in headless Chrome: it opens on the incident's
+//     frame, refuses malformed timelines, shows hostile names as text and requests nothing.
+//     WORK_PATH is the absolute path of the directory granted for the pages.
+
+type J = doc.json.Value
+
+type Page {
+    driver: wd.driver.Driver,
+    session: String,
+    pages: String
+}
+
+fn call(p: Page, path: String, body: J) -> Result[J, String] waits {
+    wd.driver.request(p.driver, "POST", "\(p.session)\(path)", body)
+}
+
+fn js(p: Page, script: String) -> Result[J, String] waits {
+    call(p, "/execute/sync", Obj([("args", Arr([])), ("script", Str(clone(script)))]))
+}
+
+fn text(p: Page, css: String) -> Result[String, String] waits {
+    match js(p, "return document.querySelector('\(css)')?.textContent ?? '';")? {
+        Str(s) => Ok(clone(s)),
+        _ => Error("\(css) has no text"),
+    }
+}
+
+fn need(ok: bool, why: String) -> Result[(), String] {
+    if ok {
+        Ok(())
+    } else {
+        Error(clone(why))
+    }
+}
+
+fn truth(p: Page, expression: String, why: String) -> Result[(), String] waits {
+    let holds = match js(p, "return \(expression);")? {
+        True => true,
+        _ => false,
+    }
+    need(holds, why)
+}
+
+fn shows(p: Page, css: String, wanted: String) -> Result[(), String] waits {
+    let found = text(p, css)?
+    need(string.contains(found, wanted), "\(css) shows \"\(found)\", not \"\(wanted)\"")
+}
+
+fn open(p: Page, name: String) -> Result[(), String] waits {
+    let _ = call(p, "/url", Obj([("url", Str("\(p.pages)/\(name).html"))]))?
+    // The viewer lays out in animation frames after the document loads.
+    let _ = call(
+        p,
+        "/execute/async",
+        Obj([
+            ("args", Arr([])),
+            (
+                "script",
+                Str("requestAnimationFrame(() => requestAnimationFrame(() => arguments[0]()));"),
+            ),
+        ]),
+    )?
+    Ok(())
+}
+
+fn log(p: Page, kind: String) -> Result[List[J], String] waits {
+    match call(p, "/se/log", Obj([("type", Str(clone(kind)))]))? {
+        Arr(rows) => Ok(clone(rows)),
+        _ => Error("invalid \(kind) log"),
+    }
+}
+
+/// Every request the page tried since the last call, except for its own file. The console names
+/// the ones the page's own content policy stopped, and any script error.
+fn requests(p: Page) -> Result[List[String], String] waits {
+    let mut out: List[String] = list.new()
+    for row in log(p, "browser")? {
+        list.push(mut out, option.unwrap_or(doc.json.str_at(row, "message"), "a console error"))
+    }
+    for row in log(p, "performance")? {
+        let Some(raw) = doc.json.str_at(row, "message") else {
+            return Error("a performance record has no message")
+        }
+        let message = wd.driver.need(doc.json.parse(raw)?, "message")?
+        let params = wd.driver.need(message, "params")?
+        match doc.json.str_at(message, "method") {
+            Some("Network.requestWillBeSent") => {
+                let url = option.unwrap_or(
+                    doc.json.str_at(wd.driver.need(params, "request")?, "url"),
+                    "?",
+                )
+                if !string.starts_with(url, "file:")
+                    || doc.json.str_at(params, "type") != Some("Document") {
+                    list.push(mut out, clone(url))
+                }
+            },
+            Some("Network.webSocketCreated") | Some("Network.webTransportCreated") => {
+                list.push(mut out, option.unwrap_or(doc.json.str_at(params, "url"), "a socket"))
+            },
+            _ => {},
+        }
+    }
+    Ok(take out)
+}
+
+fn quiet(p: Page) -> Result[(), String] waits {
+    let sent = requests(p)?
+    if !list.is_empty(sent) {
+        return Error("the page requested or logged \(sent[0])")
+    }
+    truth(
+        p,
+        "localStorage.length + sessionStorage.length + document.cookie.length === 0",
+        "the page stored something",
+    )
+}
+
+/// Without this, a request log that records nothing would pass every other check.
+fn sees_requests(p: Page) -> Result[(), String] waits {
+    open(p, "ordinary")?
+    let _ = call(
+        p,
+        "/execute/async",
+        Obj([
+            ("args", Arr([])),
+            (
+                "script",
+                Str(
+                    "const done = arguments[0]; fetch('http://127.0.0.1:9/control').catch(() => done());",
+                ),
+            ),
+        ]),
+    )?
+    let sent = requests(p)?
+    for line in sent {
+        if string.contains(line, "http://127.0.0.1:9/control") {
+            return Ok(())
+        }
+    }
+    Error("the logs missed a fetch")
+}
+
+fn opens_on_the_trigger(p: Page) -> Result[(), String] waits {
+    open(p, "ordinary")?
+    truth(
+        p,
+        "location.hash === '#sel=event%3Astudio%3Amain%3A7'",
+        "the incident's frame is not selected",
+    )?
+    shows(p, "#details h2", "Frame 7")?
+    shows(p, "#details .subtitle", "studio · main")?
+    let body = text(p, "#details")?
+    let start = "18\u{2009}446\u{2009}744\u{2009}073\u{2009}060\u{2009}000\u{2009}000 ns"
+    need(string.contains(body, start), "the start is not exact: \(body)")?
+    need(string.contains(body, "83.00 ms"), "the frame's duration is missing: \(body)")?
+    quiet(p)
+}
+
+fn refuses_malformed(p: Page) -> Result[(), String] waits {
+    let mut i = 0u64
+    for (_, why) in malformed() {
+        open(p, "malformed-\(i)")?
+        shows(p, "#landing-error", "embedded timeline: \(why)")?
+        truth(p, "document.getElementById('main').hidden", "malformed \(i) was drawn")?
+        quiet(p)?
+        i += 1
+    }
+    Ok(())
+}
+
+fn shows_hostile_text(p: Page) -> Result[(), String] waits {
+    open(p, "hostile")?
+    shows(p, "#details h2", "Frame 7")?
+    shows(p, "#details .subtitle", "\(SCRIPT) · \(IMAGE)")?
+    shows(p, "#details", FRAME)?
+    shows(p, "#notices", WARNING)?
+    truth(p, "window.pwned === undefined", "a hostile name ran as script")?
+    truth(
+        p,
+        "document.querySelectorAll('img, iframe, b, [onload], [onerror]').length === 0",
+        "a hostile name became an element",
+    )?
+    quiet(p)
+}
+
+fn write_pages(d: Dir) -> Result[(), String] waits {
+    let mut pages: List[(String, String)] = [("ordinary", ordinary()), ("hostile", hostile())]
+    for (body, _) in malformed() {
+        let name = "malformed-\(list.len(pages) - 2)"
+        list.push(mut pages, (take name, clone(body)))
+    }
+    for (name, body) in pages {
+        std.file.write(d, "\(name).html", string.as_bytes(prof.prof_export.view_html(body)))
+            ?=> |_| "cannot write \(name).html"
+    }
+    Ok(())
+}
+
+fn checks(driver: wd.driver.Driver, chrome: String, pages: String) -> Result[(), String] waits {
+    let opts: J = Obj([
+        ("binary", Str(clone(chrome))),
+        ("args", doc.json.strs(["--headless", "--no-proxy-server"])),
+    ])
+    let caps: J = Obj([
+        ("browserName", Str("chrome")),
+        ("goog:chromeOptions", take opts),
+        ("goog:loggingPrefs", Obj([("browser", Str("ALL")), ("performance", Str("ALL"))])),
+    ])
+    let made = wd.driver.request(
+        driver,
+        "POST",
+        "/session",
+        Obj([("capabilities", Obj([("alwaysMatch", take caps)]))]),
+    )?
+    let Some(id) = doc.json.str_at(made, "sessionId") else {
+        return Error("missing session id")
+    }
+    let p = Page(driver: driver, session: "/session/\(id)", pages: "file://\(pages)")
+    let result1 = cases(p)
+    let closed = wd.driver.request(driver, "DELETE", p.session, Null)
+    result1?
+    let _ = closed?
+    Ok(())
+}
+
+fn cases(p: Page) -> Result[(), String] waits {
+    sees_requests(p) ?=> |why| "request log: \(why)"
+    opens_on_the_trigger(p) ?=> |why| "trigger: \(why)"
+    refuses_malformed(p) ?=> |why| "malformed: \(why)"
+    shows_hostile_text(p) ?=> |why| "hostile: \(why)"
+    Ok(())
+}
+
+fn run(work: Dir, argv: Args, net: Net, c: Clock, x: Exec) -> Result[(), String] waits {
+    let (Some(pages), Some(chrome)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("usage: viewer_chrome WORK_PATH CHROME")
+    }
+    write_pages(work)?
+    let child = exec.spawn(
+        x,
+        Launch(
+            program: "chromedriver",
+            args: [b"--port=0"],
+            env: [],
+            dir: "work",
+            path: "",
+            io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+        ),
+    )
+        ?=> |_| "cannot launch ChromeDriver"
+    let Spawned(take endpoint, _, Some(take output), _) = take child else {
+        return Error("no ChromeDriver stdout")
+    }
+    let mut process = take endpoint
+    let mut pipe = take output
+    let result1 = match wd.driver.started(c, mut pipe) {
+        Ok(port) => {
+            let driver = wd.driver.Driver(net: net, clock: c, port: port)
+            let result1 = checks(driver, chrome, pages)
+            let _ = wd.driver.request(driver, "GET", "/shutdown", Null)
+            result1
+        },
+        Error(why) => Error(clone(why)),
+    }
+    let _ = std.exec.run_until(
+        mut process,
+        c,
+        std.clock.deadline_after_ms(host.mono_ns(c), 1500),
+        1000000000,
+    )
+        ?=> |_| "cannot reap ChromeDriver"
+    result1
+}
+
+pub fn main(
+    work: Dir,
+    argv: Args,
+    net: Net,
+    c: Clock,
+    err: Stderr,
+    x: Exec,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(work, argv, net, c, x) {
+        let _ = stderr.write_line(err, "viewer_chrome: \(why)")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

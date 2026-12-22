@@ -6,6 +6,7 @@
 //   tiers watchdog REPO HEAD --now SECS --run-url URL [--dry-run]
 //       post ci/watchdog on HEAD (--dry-run prints the post instead)
 //   tiers status CONTEXT REPORTS OUT --needs JSON --window W [--law-parts N] [--strict true]
+//                [--sha SHA [--previous PATH]]
 //       print the job summary and write OUT as {"state", "description"} JSON
 //
 // A served `hirsel run` reads no environment and no clock, so NEEDS, WINDOW, LAW_PARTS, STRICT,
@@ -27,6 +28,10 @@
 // red and names the label, window and owner area. With `--strict true` (a release call) the
 // baseline is empty: every red fails.
 //
+// A nightly passes its commit as SHA, and OUT then also keeps its labels. PREVIOUS is the OUT of
+// the nightly before it. The summary reports `known-reds:rot`, without turning the status red,
+// for each entry that passed in both and whose first_red is older than the previous nightly.
+//
 // Tier N's law-board job runs the workspace members in LAW_PARTS parts. Each part names each red
 // law with its own label (`law:<package>@<major>/<module>/<law>`, or `law:<package>@<major>:infra`
 // for a member that failed with no red law to name) and each required evidence loss
@@ -36,7 +41,7 @@
 // counts no completed body, or when the job failed with no label at all.
 
 const USAGE: String =
-    "usage: tiers (tested REPO HEAD | watchdog REPO HEAD --now SECS --run-url URL [--dry-run] | status CONTEXT REPORTS OUT --needs JSON --window W [--law-parts N] [--strict true])"
+    "usage: tiers (tested REPO HEAD | watchdog REPO HEAD --now SECS --run-url URL [--dry-run] | status CONTEXT REPORTS OUT --needs JSON --window W [--law-parts N] [--strict true] [--sha SHA [--previous PATH]])"
 
 const BASELINE: String = "tools/ci/known-reds.hdata"
 
@@ -53,20 +58,30 @@ fn say(h: Host, s: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn run(h: Host, program: String, args: List[String]) -> Result[String, String] waits {
+fn reply(h: Host, program: String, args: List[String]) -> Result[tool.command.Text, String] waits {
     let cmd = tool.command.new(program, "repo", args)
-    let reply = tool.command.run(
+    tool.command.run(
         h.tasks,
         h.programs,
         cmd,
         tool.command.Limits(stdout: 16777216, stderr: 4194304),
         Never,
-    )?
-    tool.command.success(program, take reply)
+    )
+}
+
+fn run(h: Host, program: String, args: List[String]) -> Result[String, String] waits {
+    tool.command.success(program, reply(h, program, args)?)
 }
 
 fn git(h: Host, args: List[String]) -> Result[String, String] waits {
     run(h, "git", args)
+}
+
+// Whether older is an ancestor of newer. Only exit 1 says it is not: an entry whose first_red
+// this checkout cannot resolve counts as old.
+fn is_ancestor(h: Host, older: String, newer: String) -> Result[bool, String] waits {
+    let args: List[String] = ["merge-base", "--is-ancestor", clone(older), clone(newer)]
+    Ok(reply(h, "git", args)?.code != 1)
 }
 
 fn gh(h: Host, args: List[String]) -> Result[String, String] waits {
@@ -250,10 +265,27 @@ fn status(h: Host, o: Options) -> Result[(), String] waits {
     let window = tiers.short_window(o.window)
     let v = tiers.evaluate(outcomes.failing, baseline, window, o.a)
     let mut lines = clone(v.lines)
+    if let Some(previous) = tiers.nightly(read_optional(h, o.previous)) {
+        let mut rotted: List[String] = list.new()
+        for label in tiers.passed_twice(baseline, outcomes, previous.outcomes) {
+            let first_red = option.unwrap(tiers.red(baseline, label)).first_red
+            if is_ancestor(h, first_red, previous.sha)? {
+                list.push(mut rotted, clone(label))
+            }
+        }
+        for l in tiers.rot_lines(baseline, rotted, previous.sha) {
+            list.push(mut lines, clone(l))
+        }
+    }
     for l in tiers.tail(baseline, outcomes) {
         list.push(mut lines, clone(l))
     }
-    let json = tiers.status_json(v.state, v.description)
+    let kept = if o.sha == "" {
+        None
+    } else {
+        Some(tiers.Nightly(sha: clone(o.sha), outcomes: take outcomes))
+    }
+    let json = tiers.status_json(v.state, v.description, kept)
     std.file.write(h.root, o.c, string.as_bytes(json)) ?=> |_| "cannot write \(o.c)"
     let mut summary = string.new()
     string.join(mut summary, lines, "\n")
@@ -276,6 +308,8 @@ type Options {
     has_window: bool,
     law_parts: u64,
     strict: bool,
+    sha: String,
+    previous: String,
 }
 
 fn options(words: List[String]) -> Result[Options, String] {
@@ -295,6 +329,8 @@ fn options(words: List[String]) -> Result[Options, String] {
         has_window: false,
         law_parts: 0,
         strict: false,
+        sha: string.new(),
+        previous: string.new(),
     )
     let mut positional: List[String] = list.new()
     let n = list.len(words)
@@ -307,6 +343,8 @@ fn options(words: List[String]) -> Result[Options, String] {
             || w == "--window"
             || w == "--law-parts"
             || w == "--strict"
+            || w == "--sha"
+            || w == "--previous"
         if valued {
             if i + 1 >= n {
                 return Error("\(w) needs a value")
@@ -329,6 +367,10 @@ fn options(words: List[String]) -> Result[Options, String] {
                 if v != "" {
                     o.law_parts = int.parse(v) ?=> |_| "--law-parts is not a number: \(v)"
                 }
+            } else if w == "--sha" {
+                o.sha = take v
+            } else if w == "--previous" {
+                o.previous = take v
             } else {
                 o.strict = v == "true"
             }

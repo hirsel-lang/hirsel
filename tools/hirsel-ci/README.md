@@ -230,7 +230,7 @@ workflow's generated YAML, in registry order, and by no other workflow;
 | doc-refs | Repository paths, line numbers, Markdown links and anchors, onboarding release pins and Hirsel CLI names in documentation resolve |
 | doc-registry | `docs/gated-documents.txt` names tracked files, known gates and byte caps, and every Markdown file with a Hirsel fence is registered or exempt |
 | agent-docs | Commands and options taught in Markdown exist in `hirsel help --json` from the policy's CLI. Fences carry a language tag, stale phrases stay out, and agent documents stay within their byte budgets. |
-| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `linux-ci` runs the documentation gates and this gate, and `darwin-antirot` runs `darwin-archive`. Other gates have no workflow home. |
+| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `linux-ci` runs the documentation gates and this gate, and `darwin-antirot` runs `darwin-archive`. The other nine (`lint`, `style`, `attribution`, `file-size`, `repo-hygiene`, `manifest-pin`, `std-api-index`, `metadata`, `perf-smoke`) have no workflow home; run them by hand. |
 
 ## Runtime archive and bootstrap seed
 

@@ -30,7 +30,7 @@ Nightly runs these:
 | `shell` | A simulated selection publishes a record when no test takes `Tasks`. |
 | `repro` | The printed command of a plain `--sim` run repeats its verdict and record. |
 | `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. |
-| `starvation` | `--sim-fail-on-starvation` fails a run that leaves a ready Unit or task unrun. |
+| `starvation` | `--sim-fail-on-starvation` keeps the verdict of a run that ran everything, also when it drops or cancels its children. |
 | `laws` | `--laws` reports the bounds of a property that changes its configuration. |
 | `coverage_seeds` | `--coverage` folds a seeded sweep and counts passed and failed runs at each site. |
 | `coverage_laws` | `--laws` and `--coverage` each report the same rows alone and together, and coverage keeps the test's own output. |
@@ -44,5 +44,7 @@ The installed command does not serve these yet. Move a check into the nightly st
 | `corpus` | `--property-corpus` |
 | `rebind` | `--rebind-dir` |
 
-`starvation` cuts a run at its start to leave two ready Units unrun. That run already fails, so
-the check does not cover a run that exits 0 and fails only for starvation.
+`starvation` cuts a run at its start to leave two ready Units unrun. That run already fails. A run
+that exits 0 cannot starve: a parent waits for every child it drops or cancels
+([CONC-8](../../../docs/spec/tasks.md)). The check runs dropped and cancelled children at four seeds
+and requires that all of them ran and that the flag keeps each pass.

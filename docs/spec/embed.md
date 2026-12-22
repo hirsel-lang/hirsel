@@ -865,11 +865,11 @@ object cannot link into a simulator archive or vice versa.
 
 ## EMB-9: Qualification
 
-The [Mac workflow](../../.github/workflows/mac-ci.yml) owns the simulator and macOS gates.
-It plans them only for a release cut (`tools/ci/check mac-aggregate`).
-[Embedding verification](../../tools/tests/embed/VERIFICATION.md) lists their oracles and
-the signed-device qualification criteria. The simulator probe packages link a gate-only
-runtime archive (Cargo feature `embed-gate`) that adds Pipe controls: a one-shot pause
+No workflow runs the simulator or macOS gates. The
+[Mac workflow](../../.github/workflows/mac-ci.yml) leaves them out for a release cut too.
+[Embedding verification](../../tools/tests/embed/VERIFICATION.md) says how to run the probes on
+a Mac and lists their oracles, their gaps and the signed-device qualification criteria. The simulator probe packages link a gate-only
+runtime archive (the runtime driver's `embed-gate` mode) that adds Pipe controls: a one-shot pause
 between an empty receive and its wait, a switch that stops the I/O thread reading the
 Place, a byte observer that reports what one pipe holds against its charge, and an
 injector that feeds bytes to the pipe's decoder. Shipped archives and CounterGate's size

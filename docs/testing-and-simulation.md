@@ -81,7 +81,7 @@ Key `--sim` flags:
 | `--sim-strategy pct\|pct2\|pct3\|pct4\|uniform\|adversarial` | Override the seed's swarm-selected cross-Unit scheduling strategy (`PCT-d`, uniform, or adversarial arrival delay) |
 | `--sim-skew off\|bounded\|adversarial` | Override the crossing-point clock skew mode |
 | `--sim-minimize` / `--no-sim-minimize` | Search up to five seconds for a shorter schedule and skew script after a failure (default on). Disabling reduction still verifies a script before publishing it |
-| `--sim-fail-on-starvation` | Fail a closed simulation if a ready Unit or task never ran, even if the test returned success |
+| `--sim-fail-on-starvation` | Fail a closed simulation if a ready Unit or task never ran. A run that returned success ran them all |
 | `--sim-until DURATION` | Stop each run once common virtual time would pass `DURATION` (`5s`, `500ms`, `100us`, `1000ns`). A cut run reports `incomplete`, never a pass, and is never cached |
 | `--sim-replay TOKEN` | Run an `hsim1:...` script using its embedded seed and skew mode. The script replaces the strategy. Keep the other test settings. Incompatible with `--sim-skew`, `--sim-strategy` and `--sim-minimize` |
 | `--allow-build-drift` | With `--sim-replay`, permit replaying a token from a different build digest for diagnostics |
@@ -153,7 +153,7 @@ The runner runs the exact encoded candidate twice on the same executable before 
 
 `sim.token` is that script and `sim.minimized` says whether it was reduced. The rest of the `sim` record then describes the scripted run. `sim.original_trace_digest` and `sim.original_preemptions` keep the seed's own schedule. A token names the executable it was recorded on. The command for a test that ran beside others therefore adds `--allow-build-drift`.
 
-`sim.ran_units` and `sim.ran_tasks` list what ran. `sim.unrun_units` and `sim.unrun_tasks` list what became ready but never ran. Task IDs are pairs of Unit ID and local task ID. A changed set, a passing replay, an incomplete capture or a different failure withholds the token, and `sim.withheld_reason` says which. Starvation already present in the original run must survive reduction. The optional starvation check changes the test verdict without changing scheduling or imposing fairness. A test process that succeeds can therefore have the failed verdict `starvation`.
+`sim.ran_units` and `sim.ran_tasks` list what ran. `sim.unrun_units` and `sim.unrun_tasks` list what became ready but never ran. Task IDs are pairs of Unit ID and local task ID. A changed set, a passing replay, an incomplete capture or a different failure withholds the token, and `sim.withheld_reason` says which. Starvation already present in the original run must survive reduction. The optional starvation check changes the test verdict without changing scheduling or imposing fairness. A successful run has nothing left to report, because a parent waits for its children ([CONC-8](spec/tasks.md)). Only a run that was cut or failed can starve.
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 

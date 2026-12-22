@@ -285,6 +285,137 @@ jobs:
           path: target/direct-laws/receipts
           if-no-files-found: error
           retention-days: 30
+  support-laws:
+    name: Support package laws and browser clients
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    env:
+      HIRSEL_SEED_LINUX_X86_64: ${{ vars.HIRSEL_SEED_LINUX_X86_64 }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: "22.21.1"
+      - name: Stage the native compiler and host dependencies
+        id: native-cli
+        timeout-minutes: 15
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm zstd
+          if [[ -L /bin/cat ]]; then
+            cp -L -- /bin/cat "$RUNNER_TEMP/hirsel-cat"
+            sudo install -m 0755 -- "$RUNNER_TEMP/hirsel-cat" /bin/cat
+          fi
+          [[ -f /bin/cat && -x /bin/cat && ! -L /bin/cat ]]
+          compiler=$(tools/compiler-cycle native)
+          test -x "$compiler"
+          echo "HIRSEL_BIN=$compiler" >> "$GITHUB_ENV"
+      - name: Run the compiler, release and tool packages Linux CI leaves out
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 60
+        run: |
+          set -euo pipefail
+          export HIRSEL_MAX_JOBS=2
+          red=()
+          while read -r dir args; do
+            read -r -a flags <<< "$args"
+            "$HIRSEL_BIN" test "$dir" "${flags[@]}" --all --rerun -j 2 --test-timeout 300 < /dev/null || red+=("$dir")
+          done <<'PACKAGES'
+          compiler/hirsel-build-worker --frozen --package-store core/vendor
+          compiler/hirsel-core-diag --frozen --package-store core/vendor
+          compiler/hirsel-lsp --frozen --package-store core/vendor
+          compiler/hirsel-pkg-loopback --frozen --package-store core/vendor --grant Fs
+          compiler/hirsel-remote-client --frozen --package-store core/vendor
+          compiler/hirsel-source --frozen --package-store core/vendor
+          compiler/hirsel-source-laws --frozen --package-store core/vendor
+          runtime/hirsel-rt-host --frozen --package-store core/vendor
+          tools/ci/edge_latency --frozen --package-store core/vendor
+          tools/ci/store_host --frozen --package-store core/vendor
+          tools/ci/wire_autobahn --frozen --package-store core/vendor
+          tools/distribution --frozen --package-store core/vendor --grant Tasks
+          tools/distribution/stage --frozen --package-store core/vendor --grant Tasks
+          tools/perf/git --frozen --package-store core/vendor --grant Fs
+          tools/qns/gate --frozen --package-store core/vendor
+          tools/sdk-compute --frozen --package-store core/vendor
+          tools/store-chaos --frozen --package-store core/vendor --grant Fs --grant Stdout
+          tools/tests/checkbox-stage --frozen --package-store core/vendor
+          tools/tests/direct --frozen --package-store core/vendor
+          tools/tests/edge-fixture --frozen --package-store core/vendor
+          tools/toolchain-dist/images --frozen --package-store core/vendor
+          tools/toolchain-dist/programs --frozen --package-store core/vendor --grant Tasks
+          tools/toolchain-dist/ready --frozen --package-store core/vendor
+          PACKAGES
+          { echo 'exec_v1.Policy(profiles: ['
+            echo "(\"cat\", Profile(image: \"$(realpath /bin/cat)\", argv0: \"cat\", args: [[]], env: [], dirs: [(\"repo\", \"$PWD\")])),"
+            echo "(\"sh\", Profile(image: \"$(realpath /bin/sh)\", argv0: \"sh\", args: [[Lit(\"-c\"), Any]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\"))], dirs: [(\"repo\", \"$PWD\")]))"
+            echo '])'; } > target/tooling-exec.hdata
+          "$HIRSEL_BIN" test tools/ci/tooling/exec_laws --frozen --all --rerun -j 2 --test-timeout 300 --grant Clock --grant Tasks --grant 'Exec=target/tooling-exec.hdata cat,sh' || red+=(tools/ci/tooling/exec_laws)
+          if (( ${#red[@]} )); then printf 'red package laws: %s\n' "${red[*]}" >&2; exit 1; fi
+      - name: Run the package laws that need a staged workspace
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export HIRSEL_MAX_JOBS=2
+          compiler=$(realpath "$HIRSEL_BIN")
+          mkdir -p target
+          work=$(mktemp -d target/staged-laws.XXXXXXXX)
+          mkdir "$work/git" "$work/dist" "$work/dist/ci"
+          "$compiler" build tools/distribution/stage --dir . --dir "$work/git" --grant Stdout --grant Stderr -o "$work/stage"
+          "$work/stage" git-https
+          "$compiler" lock "$work/git" --offline --package-store core/vendor
+          status=0
+          "$compiler" test "$work/git/https" --frozen --package-store core/vendor --all --rerun -j 2 --test-timeout 300 --grant Fs --grant Tasks || status=1
+          cp -R tools/ci/{check,projection,tooling} "$work/dist/ci/"
+          cp -R tools/toolchain-dist tools/distribution "$work/dist/"
+          find "$work/dist" -name hirsel.lock -delete
+          echo 'pkg_v1.Workspace(members: ["ci/check","ci/projection","ci/tooling","distribution","distribution/kit","toolchain-dist/images","toolchain-dist/product","toolchain-dist/verification"])' > "$work/dist/hirsel.hdata"
+          store=$PWD/core/vendor
+          cd "$work/dist"
+          "$compiler" lock . --offline --package-store "$store"
+          for dir in distribution/kit toolchain-dist/product toolchain-dist/verification; do
+            "$compiler" test "$dir" --frozen --package-store "$store" --all --rerun -j 2 --test-timeout 300 --grant Tasks || status=1
+          done
+          exit "$status"
+      - name: Open the profile timeline page in Chrome
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          compiler=$(realpath "$HIRSEL_BIN")
+          mkdir -p target
+          work=$(mktemp -d "$PWD/target/viewer-chrome.XXXXXXXX")
+          mkdir "$work/pages"
+          cp tools/ci/viewer_chrome/*.hirsel "$work/"
+          cp tools/ci/viewer_chrome/workspace.hdata "$work/hirsel.hdata"
+          cp -R tools/ci/projection tools/ci/webdriver core/hosts/prof_image "$work/"
+          install -m 0500 "$(realpath "$(command -v chromedriver)")" "$work/chromedriver"
+          printf 'exec_v1.Policy(profiles: [("chromedriver", Profile(image: "%s", argv0: "chromedriver", args: [[Lit("--port=0")]], env: [("PATH", Fixed("/usr/bin:/bin")), ("HOME", Fixed("%s"))], dirs: [("work", "%s")]))])\n' \
+            "$work/chromedriver" "$work/pages" "$work/pages" > "$work/exec.hdata"
+          cd "$work"
+          "$compiler" lock . --offline
+          "$compiler" build . --frozen --grant Clock --grant Stderr --grant 'Net=Connect 127.0.0.1/32 1-65535' \
+            --grant 'Exec=exec.hdata chromedriver' --dir pages -o viewer
+          ./viewer '--hirsel-exec=exec.hdata chromedriver' "$work/pages" "$(command -v google-chrome)"
+      - name: Run the SDK client board laws in process
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          work=$(mktemp -d target/sdk-board.XXXXXXXX)
+          mkdir "$work/tests"
+          cp -R tools/sdk-bindings/client/dist "$work/client"
+          cp -R tools/sdk-bindings/client/protocol tools/sdk-bindings/client/http-subscribe.* "$work/client/"
+          cp -R tools/sdk-bindings/client/tests/board "$work/tests/"
+          echo '{"private":true,"type":"module"}' > "$work/package.json"
+          cd "$work"
+          node --test --test-concurrency=1 tests/board/board.test.ts
   frontend-fuzz:
     name: Frontend fuzzing and Fleet scale
     needs:
