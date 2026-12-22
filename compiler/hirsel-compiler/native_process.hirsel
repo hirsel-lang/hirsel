@@ -525,9 +525,34 @@ const ELF_APPROVAL: String =
     #|}
 
 const MACH_APPROVAL: String =
+    #|fn wide(image: Bytes, at: u64) -> u64 {
+    #|    let mut v = 0u64
+    #|    for i in at .. at + 4 { v = (v << 8) | int.widen(image[i]) }
+    #|    v
+    #|}
+    #|
+    #|fn native(image: Bytes, at: u64, size: u64) -> bool {
+    #|    size >= 32 && list.word_le::[u32](image, at) == 0xfeedfacf
+    #|        && list.word_le::[u32](image, at + 4) == 0x100000c && list.word_le::[u32](image, at + 12) == 2
+    #|}
+    #|
     #|fn interpreter(image: Bytes) -> Option[Bytes] {
-    #|    if list.len(image) < 32 || list.word_le::[u32](image, 0) != 0xfeedfacf
-    #|        || list.word_le::[u32](image, 4) != 0x100000c || list.word_le::[u32](image, 12) != 2 { return None }
+    #|    let size = list.len(image)
+    #|    if size < 8 { return None }
+    #|    let mut found = false
+    #|    if wide(image, 0) == 0xcafebabe {
+    #|        let count = wide(image, 4)
+    #|        if count > (size - 8) / 20 { return None }
+    #|        for i in 0u64 .. count {
+    #|            let row = 8 + i * 20
+    #|            if wide(image, row) != 0x100000c { continue }
+    #|            let at = wide(image, row + 8)
+    #|            let n = wide(image, row + 12)
+    #|            if at > size || n > size - at || !native(image, at, n) { return None }
+    #|            found = true
+    #|        }
+    #|    } else { found = native(image, 0, size) }
+    #|    if !found { return None }
     #|    let mut name: Bytes = list.new()
     #|    for b in [100u8, 121u8, 108u8, 100u8] { list.push(mut name, b) }
     #|    Some(take name)
@@ -582,9 +607,32 @@ fn c_path(mut pool: Bytes, path: String) -> u64 {
     at
 }
 
+// A macOS program without a scheduler or a scoped grant starts its children itself.
+pub fn loads_exec(c: check.Checked, target: member.Target) -> bool {
+    lower.host_exec(c)
+        && (target != member.Aarch64Darwin || check.task_root(c) || check.scoped_root(c))
+}
+
+// The words that `policy_data` writes for a binding. A macOS pool puts the refusal text after them.
+pub fn binding_size(beneath: bool) -> u64 {
+    if beneath {
+        80
+    } else {
+        48
+    }
+}
+
+fn unapproved_text(request: String) -> String {
+    let names = match string.rsplit_once(request, " ") {
+        Some((_, names)) => ir.dup(names),
+        None => ir.dup(request),
+    }
+    "not started: Exec[\(names)] is not approved: `--hirsel-exec=\(request)` must be the first argument\n"
+}
+
 // Profile and directory rows carry paths until launch. Only the launcher's
 // private copy receives descriptors. Everything else stays in the frozen pool.
-fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy) -> u64 {
+fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy, macos: bool) -> u64 {
     let approval = c_path(mut pool, ir.cat2("--hirsel-exec=", value))
     let file = c_path(mut pool, policy.path)
     let digest = frozen(mut pool, policy.digest, 32)
@@ -725,6 +773,9 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy) -> u64 {
     }
     for word in located {
         ir.put_word_le(mut pool, word)
+    }
+    if macos {
+        let _ = text_data(mut pool, unapproved_text(value))
     }
     start
 }
@@ -1169,6 +1220,7 @@ fn relative_policy(mut pool: Bytes, mut sites: List[u64], base: u64, beneath: bo
     let _ = relative(mut pool, mut sites, base + 8)
     let _ = relative_list(mut pool, mut sites, base + 16)
     let (rows, count) = relative_list(mut pool, mut sites, base + 24)
+    let _ = relative(mut pool, mut sites, base + binding_size(beneath))
     if beneath {
         let _ = relative_list(mut pool, mut sites, base + 48)
         let _ = relative_list(mut pool, mut sites, base + 56)
@@ -1187,8 +1239,13 @@ fn relative_policy(mut pool: Bytes, mut sites: List[u64], base: u64, beneath: bo
         let approval = relative(mut pool, mut sites, row + 16)
         let _ = relative_list(mut pool, mut sites, approval)
         let shared = relative(mut pool, mut sites, approval + 8)
+        let messages = relative(mut pool, mut sites, approval + 16)
         if !suffix {
             let _ = relative(mut pool, mut sites, shared)
+            let texts = relative(mut pool, mut sites, messages)
+            for j in 0u64 .. list.word_le(pool, messages + 8) {
+                let _ = relative_list(mut pool, mut sites, texts + j * 8)
+            }
             suffix = true
         }
         let _ = relative_list(mut pool, mut sites, row + 24)
@@ -1258,13 +1315,11 @@ fn all_darwin_imports() -> List[String] {
         "readdir_r",
         "renameat",
         "renameatx_np",
-        "fclonefileat",
         "getegid",
         "getgid",
         "getuid",
         "kill",
         "mkdirat",
-        "mkdtemp",
         "pipe",
         "posix_spawn",
         "posix_spawn_file_actions_adddup2",
@@ -1277,7 +1332,6 @@ fn all_darwin_imports() -> List[String] {
         "posix_spawnattr_setpgroup",
         "posix_spawnattr_setsigdefault",
         "posix_spawnattr_setsigmask",
-        "rmdir",
         "unlinkat",
         "waitid",
         "waitpid",
@@ -1443,11 +1497,7 @@ fn scoped_exec(
         || list.contains(string.as_bytes(request), 0u8) {
         return Error("invalid Exec binding")
     }
-    let names = match string.rsplit_once(request, " ") {
-        Some((_, names)) => ir.dup(names),
-        None => ir.dup(request),
-    }
-    let refusal = "not started: Exec[\(names)] is not approved: `--hirsel-exec=\(request)` must be the first argument\n"
+    let refusal = unapproved_text(request)
     let text = check.STATIC + list.len(pool)
     ir.put_bytes(mut pool, string.as_bytes(refusal))
     while list.len(pool) % 8 != 0 {

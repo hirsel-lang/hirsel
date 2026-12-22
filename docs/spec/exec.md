@@ -666,6 +666,12 @@ each child's PID through reap and observes the run's lifetime on the EMB-3 socke
 the caller crashes, EOF transfers every held group to release and the surviving helper drains its direct reaps. The kernel closes
 the socket even when the caller receives SIGKILL.
 
+*Not yet built for macOS.* A macOS program that takes `Exec` and no `Tasks` or scoped grant
+starts its children itself, without this second instance. If such a run crashes or is killed,
+its children keep running and nobody reaps them. It spawns by the current path of the image
+it opened at launch. A macOS build that combines `Exec` with `Tasks` or a scoped grant is
+refused. A Linux program that takes `Exec` builds only on its own Linux target.
+
 Group membership and signal permissions determine which workers receive a signal. A worker
 that changes session or process group can survive. No group request certifies that all
 workers have exited.

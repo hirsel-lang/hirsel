@@ -177,6 +177,7 @@
     ldr x9, .Lconfig
     tbz x9, #0, .Lexit
     cbz x0, .Lexit
+    tbnz x0, #1, .Lrefused          // lower.refuse_exec
     and x0, x2, #255
     tbnz x9, #61, .Lexit            // native.exit_config
     sub x10, x0, #101               // 0 and 101 to 103 exit 1
