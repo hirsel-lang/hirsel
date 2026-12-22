@@ -272,6 +272,56 @@ static void busy_siblings(Context *ctx) {
     }
 }
 
+enum { Timers = 32 };
+static Channel *quiet;
+static unsigned expired;
+
+static uint8_t expire(Context *ctx, void *result, void *input) {
+    Word at = *(Word *)input, value = 0;
+    HirselCoreConnReceive r = hirsel_core_conn_receive_until(ctx, quiet, &value, 1, 0, at, 0);
+    if (r.kind == 256) return 1;
+    assert(r.kind == 3 && nanos(CLOCK_MONOTONIC) >= at);
+    ++expired;
+    *(Word *)result = at;
+    return 0;
+}
+
+static uint8_t spin(Context *ctx, void *result, void *input) {
+    while (expired < Timers) assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = *(Word *)input;
+    return 0;
+}
+
+static HirselCoreTask *spawn_timer(Context *ctx, Word at) {
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, &at, expire,
+                                         (HirselCoreTaskLayout){word, word}, 0);
+    assert(s.task && !s.status);
+    return s.task;
+}
+
+// Every deadline among many sleepers ends its own wait, never early, whether
+// a ready sibling keeps the queue turning or the whole queue sleeps.
+static void staggered_timers(Context *ctx) {
+    Word cross[] = {8, 0, 0};
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    quiet = c.receiver;
+    for (unsigned busy = 0; busy < 2; ++busy) {
+        expired = 0;
+        HirselCoreTask *forever = spawn_timer(ctx, UINTPTR_MAX), *tasks[Timers];
+        Word start = nanos(CLOCK_MONOTONIC) + 1000000;
+        for (Word i = 0; i < Timers; ++i) tasks[i] = spawn_timer(ctx, start + (Timers - i) * 200000);
+        if (busy) assert(join(ctx, spawn(ctx, spin, 5)) == 5);
+        for (Word i = 0; i < Timers; ++i) assert(join(ctx, tasks[i]) == start + (Timers - i) * 200000);
+        Word out;
+        assert(hirsel_core_try_join(ctx, forever, &out).kind == 3);
+        assert(!hirsel_core_task_drop(ctx, forever));
+    }
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+}
+
 static uint8_t send_buffer(Context *ctx, void *result, void *input) {
     Word buffer[] = {(Word)"data", 4, 0};
     HirselCoreConnSend r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
@@ -500,6 +550,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     wakeups(ctx, c);
     waiter_sweep(ctx);
     busy_siblings(ctx);
+    staggered_timers(ctx);
     budget_wait(ctx);
     port_limits(ctx);
     stack_isolation(ctx);
