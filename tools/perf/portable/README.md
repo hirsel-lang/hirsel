@@ -15,7 +15,8 @@ bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-c
 ```
 
 `SHA` is a full commit on `main` and defaults to its head. Missing, stale or
-damaged kits are built first. The archive is `bundles/hirsel-perf-SHA10.tar.gz`,
+damaged kits are built first. A controller whose deployment builds kits on another
+host refuses `bundle`; run it on that host. The archive is `bundles/hirsel-perf-SHA10.tar.gz`,
 and each workload added by path extends its name with `+ID`. The command prints
 the archive's name and what the added workloads need on the other machine.
 
@@ -72,6 +73,10 @@ no result and exits 0 only when every selected row passed. `--measure` runs no
 `setup`. It refuses a row without a passing `--prepare`, or one whose bundle or
 files have changed since, and uses the setup up. Take the lock on the machine
 that measures, not on the one that starts the run.
+
+To prepare on a build machine and measure on another, copy the whole prepared
+`hirsel-perf` directory and every `--workload` directory to the same absolute
+paths on the measuring machine, then run `--measure` there with the same arguments.
 
 ## Keep the results
 
