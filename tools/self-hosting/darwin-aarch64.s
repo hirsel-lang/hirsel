@@ -311,7 +311,9 @@
 .endm
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 and x29/x30 survive.
-.macro allocate denied, charge=x6
+// A reused block keeps its old bytes under zero=0, for a caller that writes every byte a
+// reader can reach.
+.macro allocate denied, charge=x6, zero=1
     adds x6, x0, #15
     b.cs \denied
     and x6, x6, #-16
@@ -339,13 +341,26 @@
     cbz x0, .Lbump\@
     ldr x14, [x0, #8]
     str x14, [x13, #64]
+    .if \zero
     add x13, x0, #16
-    mov x14, x6
-    cbz x14, .Lcommit\@
+    subs x14, x6, #64
+    b.lo .Lclear_rest\@
 .Lclear\@:
+    stp xzr, xzr, [x13]
+    stp xzr, xzr, [x13, #16]
+    stp xzr, xzr, [x13, #32]
+    stp xzr, xzr, [x13, #48]
+    add x13, x13, #64
+    subs x14, x14, #64
+    b.hs .Lclear\@
+.Lclear_rest\@:
+    adds x14, x14, #64
+    b.eq .Lcommit\@
+.Lclear_block\@:
     stp xzr, xzr, [x13], #16
     subs x14, x14, #16
-    b.ne .Lclear\@
+    b.ne .Lclear_block\@
+    .endif
     b .Lcommit\@
 .Lbump\@:
     ldp x0, x13, [x9]
@@ -472,16 +487,30 @@
     adds x5, x5, #7
     b.cs 9f
     and x5, x5, #-8
-    allocate 9f, x5
+    allocate 9f, x5, zero=0
     mov x23, x0
     ldr x0, [x19]
-    mov x1, #0
-    cbz x21, 2f
-1:  ldrb w2, [x0, x1]
-    strb w2, [x23, x1]
-    add x1, x1, #1
-    cmp x1, x21
-    b.lo 1b
+    // Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
+    mov x1, x0
+    mov x2, x23
+    subs x3, x21, #32
+    b.lo 4f
+1:  ldp q0, q1, [x1], #32
+    stp q0, q1, [x2], #32
+    subs x3, x3, #32
+    b.hs 1b
+4:  adds x3, x3, #32
+    b 6f
+5:  ldr x4, [x1], #8
+    str x4, [x2], #8
+6:  subs x3, x3, #8
+    b.hs 5b
+    adds x3, x3, #8
+    b.eq 2f
+7:  ldrb w4, [x1], #1
+    strb w4, [x2], #1
+    subs x3, x3, #1
+    b.ne 7b
 2:  release
     str x23, [x19]
     str x22, [x19, #16]
@@ -507,10 +536,10 @@
     add x20, x20, #1
     b 1b
 2:  mov x0, #24
-    allocate 9f
+    allocate 9f, zero=0
     mov x21, x0
     mov x0, x20
-    allocate 8f
+    allocate 8f, zero=0
     stp x0, x20, [x21]
     str x20, [x21, #16]
     mov x1, #0
@@ -565,7 +594,7 @@
     bl __hirsel_sha256_blocks
     ldr x30, [sp, #72]
     mov x0, #32
-    allocate 8f
+    allocate 8f, zero=0
     mov x19, x0
     mov x4, #0
 4:  ldr x5, [sp, x4, lsl #3]

@@ -89,8 +89,9 @@
 .Lstate_ok\@:
 .endm
 
-# rsi is the payload size. rbx and r12..r15 survive.
-.macro allocate charge, denied, caller=0
+# rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
+# old bytes under zero=0, for a caller that writes every byte a reader can reach.
+.macro allocate charge, denied, caller=0, zero=1
     add rsi, 15
     jc \denied
     and rsi, -16
@@ -128,16 +129,31 @@
     je .Lbump\@
     mov rdx, [rax + 8]
     mov [r10], rdx
+    .if \zero
+    # Payloads are whole multiples of 16 bytes.
     lea r10, [rax + 16]
     mov rcx, rsi
-    xor edx, edx
+    pxor xmm0, xmm0
+    sub rcx, 64
+    jb .Lclear_rest\@
 .Lclear\@:
-    test rcx, rcx
+    movups [r10], xmm0
+    movups [r10 + 16], xmm0
+    movups [r10 + 32], xmm0
+    movups [r10 + 48], xmm0
+    add r10, 64
+    sub rcx, 64
+    jae .Lclear\@
+.Lclear_rest\@:
+    add rcx, 64
     je .Lcommit\@
-    mov [r10], rdx
-    add r10, 8
-    sub rcx, 8
-    jmp .Lclear\@
+.Lclear_block\@:
+    movups [r10], xmm0
+    add r10, 16
+    sub rcx, 16
+    jne .Lclear_block\@
+    .endif
+    jmp .Lcommit\@
 .Lbump\@:
     mov rax, [rdi]
     lea r10, [r8 + 16]
@@ -364,13 +380,26 @@
     and rax, -8
     push rbx
     mov rbx, rax
-    allocate rbx, .Lrestore_denied, 8
+    allocate rbx, .Lrestore_denied, 8, zero=0
     pop rbx
     mov r9, rax
     mov rdi, rax
     mov rsi, [r15]
     mov rcx, r12
-    # Copy whole words then trailing bytes; the first borrow restores 0..7.
+    # Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
+    sub rcx, 32
+    jb .Lcopy_words
+.Lcopy_wide:
+    movups xmm0, [rsi]
+    movups xmm1, [rsi + 16]
+    movups [rdi], xmm0
+    movups [rdi + 16], xmm1
+    add rsi, 32
+    add rdi, 32
+    sub rcx, 32
+    jae .Lcopy_wide
+.Lcopy_words:
+    add rcx, 32
     jmp .Lcopy_check
 .Lcopy_word:
     mov rax, [rsi]
@@ -445,10 +474,10 @@
     jmp .Lscan
 .Largument:
     mov esi, 24
-    allocate rsi, .Larg_denied
+    allocate rsi, .Larg_denied, zero=0
     mov rbx, rax
     mov rsi, r13
-    allocate rsi, .Larg_cleanup
+    allocate rsi, .Larg_cleanup, zero=0
     mov [rbx], rax
     mov [rbx + 8], r13
     mov [rbx + 16], r13
@@ -515,7 +544,7 @@
     shr rdx, 6
     call .+5
     mov esi, 32
-    allocate rsi, .Lsha_cleanup, 104
+    allocate rsi, .Lsha_cleanup, 104, zero=0
     mov rbx, rax
     lea rsi, [rbp - 80]
     xor ecx, ecx
