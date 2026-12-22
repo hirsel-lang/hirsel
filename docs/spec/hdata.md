@@ -457,9 +457,8 @@ The launch setting links give the accepted ranges and defaults.
 | `Build.compile_timeout` | `Option[CompileTimeout]` | [Compile budget](cli.md#time-limits) of each command. `CompileTimeout` takes optional `check`, `build` and `test` durations such as `"90s"`, or `"none"`. |
 | `Place.n_place` | `Option[u64]` | [Place registration allowance](../launch-settings.md#place-n-place). |
 
-Build, run and dev use the selected package's `Build.root_limit` when set.
-The CLI can supply `--set build.root_limit=BYTES` when the manifest omits it.
-Supplying both is refused. The compiler accepts an omitted allowance in both profiles.
+Build, run and dev use the selected package's `Build.root_limit` when set, with or without a `program` entry.
+In build and run, `--set build.root_limit=BYTES` replaces the manifest's value for that command. The compiler accepts an omitted allowance in both profiles.
 Assembly from `--recipe` reads the allowance from the recipe.
 
 `Build.workers` is the only source of a standalone executable's worker count.

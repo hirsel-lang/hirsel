@@ -198,7 +198,7 @@ version. [Workspace resolution](spec/packages.md#5-resolution)
 Use `--release` for a separate cache identity. It leaves code generation
 unchanged. You can omit the root limit in either profile. To set a budget
 on a source build, pass `--set build.root_limit=BYTES` or specify it in the
-manifest. A limit below the entry charge fails with `build root limit below entry charge`.
+manifest. The command line wins when both are set. A limit below the entry charge fails with `build root limit below entry charge`.
 
 See the [output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
 
