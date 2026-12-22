@@ -964,7 +964,8 @@ pub type IntegrationResult =
     Updated
     | Merged(MergeTree, String)
     | Resumed(String)
-    | Stopped(MergeTree, String)
+    | Rebased(Resolution)
+    | Stopped(MergeTree, String, Option[Resolution])
 
 type MergeInput {
     author: String,
@@ -1003,8 +1004,9 @@ fn move_current(
     }
     let _ = finish_ref(repo.head, "HEAD", "HEAD.lock", take head_lock, take staged, false)?
     if let ResumeRebase(_) = request.kind {
-        if let Ok(Updated) = view outcome {
-            clear_rebase(repo)?
+        match view outcome {
+            Ok(Updated) | Ok(Rebased(_)) => clear_rebase(repo)?,
+            _ => (),
         }
     }
     take outcome
@@ -1487,6 +1489,59 @@ fn clear_rebase(repo: Repository) -> Result[(), String] waits {
     Ok(())
 }
 
+pub type Resolution {
+    short: String,
+    subject: String,
+    changes: List[Change],
+    added: u64,
+    deleted: u64,
+}
+
+fn resolution_blob(
+    mut repo: Repository,
+    root: object.Id,
+    path: object.Path,
+) -> Result[Bytes, String] waits {
+    let Some(entry) = lookup(mut repo, root, path)? else {
+        return Ok([])
+    }
+    let Object(kind: Blob, body: take body) = read(mut repo, entry.id)? else {
+        return Error("invalid resolution blob")
+    }
+    Ok(take body)
+}
+
+fn resolution_summary(
+    mut repo: Repository,
+    parent: object.Id,
+    tree: object.Id,
+    id: object.Id,
+    subject: String,
+) -> Result[Resolution, String] waits {
+    let changes = tree_changes(mut repo, parent, tree, [])?
+    let mut added = 0u64
+    let mut deleted = 0u64
+    for change in changes {
+        let old = resolution_blob(mut repo, parent, change.path)?
+        let new = resolution_blob(mut repo, tree, change.path)?
+        if list.contains(old, 0u8) || list.contains(new, 0u8) {
+            continue
+        }
+        let lines = line_offsets(old)?
+        for edit in text_edits(old, lines, new)? {
+            added += list.len(line_offsets(edit.replacement)?) - 1
+            deleted += edit.end - edit.start
+        }
+    }
+    Ok(Resolution(
+        short: abbreviate(mut repo, id)?,
+        subject: clone(subject),
+        changes: take changes,
+        added,
+        deleted,
+    ))
+}
+
 fn replay_linear(
     mut repo: Repository,
     worktree: Dir,
@@ -1507,6 +1562,7 @@ fn replay_linear(
     let mut base = clone(start.tree)
     let mut log = string.new()
     let mut restore: Option[object.Id] = None
+    let mut summary: Option[Resolution] = None
     let initial = request.kind == RebaseTip
     if let ResumeRebase(action) = request.kind {
         let stopped = state_id(repo, "REBASE_HEAD")?
@@ -1567,6 +1623,7 @@ fn replay_linear(
                 string.push(
                     mut log, "\(object.hex(detached)) \(object.hex(id)) \(who)\trebase (continue): \(pick.subject)\n",
                 )
+                summary = Some(resolution_summary(mut repo, next.tree, base, id, pick.subject)?)
                 next = Revision(id: take id, tree: clone(base))
             }
         }
@@ -1621,7 +1678,7 @@ fn replay_linear(
             record_movement(mut repo, "HEAD", log)?
         }
         head = Some(take tip)
-        result = Stopped(take merged, take label)
+        result = Stopped(take merged, take label, take summary)
         return Ok(Already)
     }
     string.push(mut log, "\(tip) \(tip) \(who)\trebase (finish): returning to \(name)\n")
@@ -1632,6 +1689,9 @@ fn replay_linear(
         name, "\(before) \(tip) \(who)\trebase (finish): \(name) onto \(after)\n",
     )?
     record_movement(mut repo, "HEAD", log)?
+    if let Some(take report) = take summary {
+        result = Rebased(take report)
+    }
     if !initial {
         head = Some("ref: \(name)")
     }
