@@ -83,6 +83,9 @@ type RuntimeMember: plain + key =
     | ArgumentAt
     | SharedSecret
     | Checksum(u8)
+    | RootLimit
+    | StepsLeft
+    | MeasuredSteps
 
 fn runtime_member(
     m: source.syntax.Module,
@@ -109,6 +112,9 @@ fn runtime_member(
         ("secret", "share") => Some(SharedSecret),
         ("crc32c", "update") => Some(Checksum(67)),
         ("crc32", "update_bytes") => Some(Checksum(151)),
+        ("runtime", "root_limit") => Some(RootLimit),
+        ("runtime", "remaining_steps") => Some(StepsLeft),
+        ("runtime", "measured_steps") => Some(MeasuredSteps),
         _ => None,
     }
 }
@@ -123,6 +129,9 @@ fn runtime_member_call(
     output: u32,
     member: RuntimeMember,
 ) -> Result[u32, Issue] {
+    if member == MeasuredSteps {
+        return measured_steps(m, c, ids, mut w, args, ty, output)
+    }
     let mark = list.len(w.owned_text)
     let mut v: List[u32] = ir.empty_list()
     for k in check.low(args) .. check.high(args) {
@@ -158,6 +167,9 @@ fn runtime_member_call(
             ptr_runtime_call(mut w, op, ids.storage, 0, 0, [v[0], data, n], sum)
             sum
         },
+        RootLimit => word_query(mut w, 202)?,
+        StepsLeft => word_query(mut w, 154)?,
+        MeasuredSteps => return Error(Layout(ty)),
     }
     release_text(mut w, mark)
     Ok(out)
@@ -326,4 +338,214 @@ fn record_scalar(
     write(mut w, to, v)
     size += width
     Ok(())
+}
+
+// A runtime operation over words alone.
+fn word_op(mut w: Writer, op_code: u8, args: List[u32], results: List[u32]) {
+    op(mut w, 17)
+    byte(mut w, 4)
+    byte(mut w, op_code)
+    id(mut w, ir.narrow(list.len(args)))
+    for v in args {
+        byte(mut w, 0)
+        id(mut w, v)
+    }
+    id(mut w, ir.narrow(list.len(results)))
+    for v in results {
+        id(mut w, v)
+    }
+    byte(mut w, 0)
+}
+
+fn word_query(mut w: Writer, op_code: u8) -> Result[u32, Issue] {
+    let v = register(mut w, types.U64)?
+    word_op(mut w, op_code, ir.empty_list(), [v])
+    Ok(v)
+}
+
+// The callback runs in its own step account and isolation cell. Its balance
+// is read before the account closes, on success and on failure alike.
+fn measured_steps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let parts = layout_fields(m, c, ty, 0)
+    let types.ResultOf(ok: caught_ty, err: capacity_ty) = c.tys[int.widen(parts[0])] else {
+        return Error(Layout(ty))
+    }
+    let types.ResultOf(ok: timed_ty, err: _) = c.tys[int.widen(caught_ty)] else {
+        return Error(Layout(ty))
+    }
+    let types.ResultOf(ok: r_ty, err: late_ty) = c.tys[int.widen(timed_ty)] else {
+        return Error(Layout(ty))
+    }
+    let mark = list.len(w.owned_text)
+    let n = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let x = check.arg(m, args, 1).value
+    let ft = c.types[int.widen(x.index)]
+    let (kind, callee, signature) = callback_target(m, c, ids, mut w, ft, x)?
+    let sig = view ids.callables[int.widen(signature - ids.direct)].1
+    let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+    let left_at = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    let done = block(mut w)
+    let mut late = Join(
+        block: block(mut w),
+        result: register(mut w, types.U64)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    let fits = register(mut w, types.BOOL)?
+    let refused_at = register(mut w, types.U64)?
+    let entered = block(mut w)
+    let refused = block(mut w)
+    word_op(mut w, 30, [n], [fits, refused_at])
+    split(mut w, fits, entered, refused)
+    start(mut w, refused, 0)
+    write(mut w, left_at, n)
+    leg(mut w, mut late, refused_at)?
+
+    start(mut w, entered, 0)
+    let isolated = register(mut w, types.BOOL)?
+    let room = register(mut w, types.U64)?
+    let invoke = block(mut w)
+    let full = block(mut w)
+    let failed = block(mut w)
+    word_op(mut w, 27, ir.empty_list(), [isolated, room])
+    split(mut w, isolated, invoke, full)
+    start(mut w, full, 0)
+    emit_step_leave(mut w)
+    write(mut w, left_at, n)
+    let outcome = field_place(c, ids, mut w, dst, 0, 0, parts[0])?
+    set_case(mut w, outcome, 1)
+    let short = field_place(c, ids, mut w, outcome, 1, 0, capacity_ty)?
+    let cell = literal(mut w, types.U64, 32)?
+    task_capacity(c, ids, mut w, short, cell, room)?
+    end(mut w, 64)
+    edge(mut w, done)
+
+    start(mut w, invoke, 0)
+    let outer = w.call_cleanup
+    w.call_cleanup = failed
+    let val = prepared_call(
+        m,
+        c,
+        ids,
+        mut w,
+        kind,
+        callee,
+        signature,
+        sig,
+        source.syntax.Range(start: 0, len: 0),
+        ir.empty_list(),
+        check.NONE,
+    )?
+    w.call_cleanup = outer
+    if !w.terminated {
+        word_op(mut w, 28, ir.empty_list(), ir.empty_list())
+        let over = word_query(mut w, 154)?
+        write(mut w, left_at, over)
+        emit_step_leave(mut w)
+        let outcome = field_place(c, ids, mut w, dst, 0, 0, parts[0])?
+        set_case(mut w, outcome, 0)
+        let caught = field_place(c, ids, mut w, outcome, 0, 0, caught_ty)?
+        set_case(mut w, caught, 0)
+        let timed = field_place(c, ids, mut w, caught, 0, 0, timed_ty)?
+        write_bound_ok(c, ids, mut w, timed, r_ty, val)?
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+
+    // Closing the account tells its own exhaustion from any other failure.
+    start(mut w, failed, 0)
+    let unused = word_query(mut w, 154)?
+    let exhausted = register(mut w, types.BOOL)?
+    let site = register(mut w, types.U64)?
+    let ended = block(mut w)
+    let other = block(mut w)
+    word_op(mut w, 32, ir.empty_list(), [exhausted, site])
+    split(mut w, exhausted, ended, other)
+    start(mut w, other, 0)
+    let causes = catch_causes(mut w)
+    write(mut w, left_at, unused)
+    let outcome = field_place(c, ids, mut w, dst, 0, 0, parts[0])?
+    set_case(mut w, outcome, 0)
+    let caught = field_place(c, ids, mut w, outcome, 0, 0, caught_ty)?
+    write_causes(mut w, caught, causes)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, ended, 0)
+    word_op(mut w, 28, ir.empty_list(), ir.empty_list())
+    write(mut w, left_at, zero)
+    leg(mut w, mut late, site)?
+
+    let spent_at = resume(mut w, late)
+    let outcome = field_place(c, ids, mut w, dst, 0, 0, parts[0])?
+    set_case(mut w, outcome, 0)
+    let caught = field_place(c, ids, mut w, outcome, 0, 0, caught_ty)?
+    set_case(mut w, caught, 0)
+    let timed = field_place(c, ids, mut w, caught, 0, 0, timed_ty)?
+    out_of_time(m, c, ids, mut w, timed, late_ty, n, spent_at)?
+    jump_to(mut w, done)
+    let left = field_place(c, ids, mut w, dst, 0, 1, types.U64)?
+    let balance = read(mut w, left_at, types.U64)?
+    write(mut w, left, balance)
+    let at = address_of(mut w, dst, row)
+    release_text(mut w, mark)
+    Ok(at)
+}
+
+fn out_of_time(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    err_ty: u32,
+    steps: u32,
+    site: u32,
+) -> Result[(), Issue] {
+    let fields = types.payload(m, c.tys, c.field_ty, err_ty, 0)
+    if list.len(fields) != 2 {
+        return Error(Layout(err_ty))
+    }
+    set_case(mut w, dst, 1)
+    let at = field_place(c, ids, mut w, dst, 1, 0, err_ty)?
+    let steps_at = field_place(c, ids, mut w, at, 0, 0, types.U64)?
+    let record = field_place(c, ids, mut w, at, 0, 1, fields[1])?
+    let site_at = field_place(c, ids, mut w, record, 0, 0, types.U64)?
+    write(mut w, steps_at, steps)
+    write(mut w, site_at, site)
+    Ok(())
+}
+
+fn catch_causes(mut w: Writer) -> u32 {
+    let causes = pointer(mut w, CAUSE_TOKEN)
+    op(mut w, 17)
+    byte(mut w, 7)
+    byte(mut w, 29)
+    id(mut w, CAUSE_TOKEN)
+    id(mut w, 0)
+    id(mut w, 0)
+    id(mut w, 0)
+    id(mut w, 1)
+    id(mut w, causes)
+    failure_edge(mut w)
+    causes
+}
+
+fn write_causes(mut w: Writer, at: u32, causes: u32) {
+    set_case(mut w, at, 1)
+    let field = pointer_case(mut w, at, 1, CAUSE_TOKEN)
+    write(mut w, field, causes)
 }
