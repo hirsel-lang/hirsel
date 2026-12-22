@@ -201,8 +201,7 @@ on a source build, pass `--set build.root_limit=BYTES` or specify it in the
 manifest. A limit below the entry charge fails with `build root limit below entry charge`.
 
 The only native backend is `--backend direct`. Direct rejects `--opt-goal`
-in both profiles. For example, `--opt-goal speed` exits 2 with
-`--opt-goal speed is unavailable with Direct`. See the
+as an unknown option in both profiles. See the
 [output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
 
 ```sh
@@ -259,7 +258,6 @@ appears for a relative grant.
 
 `--target` defaults to the host. Cross-build with `hirsel build` and run the
 result on its target. Local `run` and `test` require the host target.
-Direct refuses `--cc`, `--emulator`, `--sysroot` and `--debug-lines`.
 
 ## Call compute from a native host
 

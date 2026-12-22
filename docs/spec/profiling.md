@@ -6,7 +6,7 @@ This chapter specifies the sampler, the profile file and the queries it supports
 The standalone compiler uses Direct for development and release. Direct always
 applies its optimizations. The LLVM and Cranelift unwind, symbol and remark
 descriptions below apply to images produced by those engines. Direct
-accepts neither engine and refuses `--debug-lines`.
+accepts neither engine.
 
 ## Native unwind information
 
@@ -155,9 +155,7 @@ than CLI flags. The executable receives only the arguments after `--`.
 The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`,
-`--tasks`, `--backend`, `--debug-lines`, `--record` and `--opt-goal`
-(for example, `--opt-goal speed` or `--opt-goal size` exits 2 with
-`unknown capture option --opt-goal`), and refuses other `--set` keys
+`--tasks`, `--backend` and `--record` as unknown options, and refuses other `--set` keys
 such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.

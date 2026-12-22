@@ -731,7 +731,7 @@ and `--emit module`. Under `--product compute`, it accepts `--emit wasm` for
 [embedding](embed.md#emb-1-output-kinds) for embedded Place kits.
 
 Direct rejects `--opt-goal` for native build, run, test and cache requests.
-Both `speed` and `size` exit 2 with `--opt-goal VALUE is unavailable with Direct`.
+The option belongs to [`sdk ts`](sdk.md) alone; elsewhere it exits 2 as unknown.
 The [native options](#native-build-options) describe engine and target selection.
 
 ### Wasm compute
@@ -756,7 +756,7 @@ external compiler or linker. Under `--product compute`, it also encodes
 `aarch64-unknown-linux-gnu`. A compute build accepts only `--target`,
 `--emit` (`wasm` for Wasm32, `staticlib` for native), `--product`, `-o`,
 `--entry` and `--package-store`; any other option, including `--release`,
-`--opt-goal`, `--state` and `--json`, exits 2 with
+`--state` and `--json`, exits 2 with
 `OPTION is unavailable for compute`. Standalone `hirsel` builds stateless
 scalar call exports (immutable `u64` parameters and a `u64` result) only: a
 package that names a [state type](#compute-export-roles) is refused with
@@ -1208,9 +1208,9 @@ with the build's `result.native.plan` ([native selection](programs.md#prog-10-co
 
 ## Native build options
 
-Use `--backend direct` or omit the backend. A different engine or an explicit
-`--cc`, `--debug-lines`, `--emulator` or `--sysroot` request on commands
-recognizing the flag exits 2 with `FLAG VALUE is unavailable with Direct`.
+Use `--backend direct` or omit the backend. A different engine
+exits 2 with `--backend VALUE is unavailable with Direct`. There is no option
+to choose a C compiler, sysroot, emulator or embedded line table.
 Local `run` and `test` require the host target. Cross-build with `build`.
 
 | Target | Linker |
@@ -1606,8 +1606,7 @@ gives `result.key`, `hirsel vendor --archive FILE` saves the locked closure and
 into a new store ([Packages §7](packages.md#7-package-archives-fetching-and-the-store)).
 Skip dependency caching when `vendor info` reports a `result.skip` reason.
 
-Direct refuses both values of `--debug-lines`. See
-[panic symbolization](../building.md#symbolize-a-runtime-panic) for the
+See [panic symbolization](../building.md#symbolize-a-runtime-panic) for the
 build identity and symbols needed to resolve a particular image.
 
 Native commands default to the compiler host's target. Use `--target` for a
@@ -1670,7 +1669,7 @@ x86-64 Linux executable. It may hold `Clock`, `Random`, `Stdin`, `Stdout`,
 `Stderr`, `Args`, `Tasks`, `Dir` and `Net` grants. The client refuses foreign
 code, host policies, other grants, explicit worker counts, native instance
 limits and program arguments, before compiling.
-`--store`, `--metrics` and `--opt-goal` are unavailable remotely.
+`--store` and `--metrics` are unavailable remotely.
 The client checks the package locally and sends a batch containing the
 compiler identity and normalized recipe closure to the trusted builder.
 Treat that closure as source code because it contains names and literals.

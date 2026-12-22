@@ -1323,9 +1323,8 @@ hirsel prof export <FILE.hprof> --format pprof|folded --out <PATH>
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`), and forwards arguments after
 `--` to the program. Grants come from the package manifest. The native profiler
-refuses `--grant`, `--tasks`, `--backend`, `--debug-lines`, `--record` and
-`--opt-goal` (for example, `--opt-goal size` exits 2 with
-`unknown capture option --opt-goal`), and refuses other `--set` keys such as
+refuses `--grant`, `--tasks`, `--backend` and `--record` as unknown options,
+and refuses other `--set` keys such as
 `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns` (exit 2 with
 `unsupported profiling setting KEY=VALUE`). Task capture, rolling capture
 (including `prof snapshot`) and profiling a replay require a kit with a
