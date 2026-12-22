@@ -47,7 +47,7 @@ see the `Extends` column in [API-INDEX.md](API-INDEX.md)) merges into core's nam
 in [logical charges](../../docs/spec/budgets.md#mem-24-logical-charges). A comparator failure
 preserves every element in unspecified order, and Capacity leaves the list unchanged.
 The Deque ring is a List of `Option` slots,
-and the Heap sifts by swaps over one List. Their modules are in `core/core`, with no
+and the Heap sifts over one List. Their modules are in `core/core`, with no
 std copies or re-exports. `string.make_ascii_upper` and `string.make_ascii_lower` are core too, written over the carrier without a second UTF-8 pass; std no longer defines them, and callers keep the same names. Modules that are std's alone (`omap`, `set`, `bitset`, `pool`, `tally`, `dir`,
 `file`, and the rest with blank `Extends` in [API-INDEX.md](API-INDEX.md)) are reached from another
 package through the package name: `std.omap.Map[K, V]`, `std.set.Set[u64]`, `std.bitset.BitSet`,
