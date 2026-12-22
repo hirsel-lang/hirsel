@@ -391,6 +391,7 @@ type FleetEvent: send =
     | FleetOpening(u64, RemoteWriteLeg)
     | FleetUnregistered(Bytes, u64)
     | FleetOutput(u64, Option[Bytes])
+    | FleetWritten(u64)
 
 type FleetRoute {
     guard: FleetIngressGuard,
@@ -403,7 +404,13 @@ type FleetRoute {
 type FleetLeg {
     revision: Option[u64],
     guard: FleetIngressGuard,
-    output: core.Client[Bytes],
+    // None once the helper closed the leg: its writer finishes the frames it holds.
+    frames: Option[Sender[(Bytes, u64)]],
+    room: Receiver[()],
+    // Bytes queued for the writer, and how many of them it has delivered.
+    queued: u64,
+    written: Latest[u64],
+    writing: Task[()],
     reading: Task[()],
 }
 
@@ -423,6 +430,12 @@ type FleetBridge {
 fn fleet_until(clock: Clock) -> Until waits {
     At(clock, int.saturating_add(host.mono_ns(clock), EDGE_HANDSHAKE_NS))
 }
+
+/// Events queued for the bridge. A queued order stays charged to the order reader, so
+/// FLEET_ORDERS_BYTES holds a full queue of INGRESS_MAX_FRAME orders and the one being decoded.
+const FLEET_EVENTS: u64 = 4u64
+
+const FLEET_ORDERS_BYTES: u64 = 2097152u64
 
 fn read_fleet_orders(take job: (ReadHalf, Sender[FleetEvent])) waits {
     let (take source, take events) = take job
@@ -483,7 +496,10 @@ fn end_fleet_leg(mut b: FleetBridge, id: u64, why: RemoteRouteRefusal) waits {
     if let Some((_, take leg, _)) = map.remove(mut b.pending, id) {
         remote_leg_refuse(take leg, why)
     }
-    if let Some(FleetLeg(reading: take reading, ..)) = map.remove(mut b.live, id) {
+    if let Some(
+        FleetLeg(writing: take writing, reading: take reading, ..),
+    ) = map.remove(mut b.live, id) {
+        let _ = task.cancel_join(take writing)
         let _ = task.cancel_join(take reading)
     }
 }
@@ -575,7 +591,7 @@ fn register_fleet_route(
         )
         let mut ids: List[u64] = list.new()
         for (id, leg) in b.live {
-            if leg.revision == Some(revision) {
+            if leg.revision == Some(revision) && option.is_some(leg.frames) {
                 list.push(mut ids, id)
             }
         }
@@ -640,7 +656,7 @@ fn start_fleet_leg(
     revision: Option[u64],
     guard: FleetIngressGuard,
     take ends: (core.Client[Bytes], Inbox[Bytes]),
-) -> bool {
+) -> bool waits {
     let (take to, take from) = take ends
     let Ok(
         take reading,
@@ -652,12 +668,146 @@ fn start_fleet_leg(
     ) else {
         return false
     }
+    let (
+        frames,
+        queued,
+    ): (Sender[(Bytes, u64)], Receiver[(Bytes, u64)]) = channel.new(FLEET_LEG_FRAMES)
+    let (taken, room): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let written = latest.new(arc.new(0u64))
+    let Ok(
+        take writing,
+    ) = task.try_spawn(
+        b.tasks,
+        bytes 16384u64,
+        FleetLegWrites(
+            id,
+            output: take to,
+            queued: take queued,
+            taken: take taken,
+            written: latest.handle(written),
+            events: channel.sender(b.events),
+            clock: b.clock,
+        ),
+        write_fleet_leg,
+    ) else {
+        let _ = task.cancel_join(take reading)
+        return false
+    }
     map.insert(
         mut b.live,
         id,
-        FleetLeg(revision, guard: clone(guard), output: take to, reading: take reading),
+        FleetLeg(
+            revision,
+            guard: clone(guard),
+            frames: Some(take frames),
+            room: take room,
+            queued: 0u64,
+            written: take written,
+            writing: take writing,
+            reading: take reading,
+        ),
     )
     true
+}
+
+/// Frames a leg may hold for a reader that is behind.
+const FLEET_LEG_FRAMES: u64 = 4u64
+
+/// Bytes all legs may hold together. Past it the leg furthest behind ends.
+const FLEET_HELD_BYTES: u64 = 2097152u64
+
+/// How long the bridge waits for a full leg to take a frame before ending it.
+/// The other legs wait too, so this stays well under the helper's one-second send limit.
+const FLEET_LEG_ROOM_NS: u64 = 250000000u64
+
+type FleetLegWrites: send {
+    id: u64,
+    output: core.Client[Bytes],
+    queued: Receiver[(Bytes, u64)],
+    taken: Sender[()],
+    written: Latest[u64],
+    events: Sender[FleetEvent],
+    clock: Clock,
+}
+
+fn write_fleet_leg(take job: FleetLegWrites) waits {
+    let FleetLegWrites(
+        id,
+        output: take output,
+        queued: take queued,
+        taken: take taken,
+        written: take written,
+        events: take events,
+        clock,
+    ) = take job
+    let mut total = 0u64
+    while let Ok((take frame, deadline)) = channel.receive(queued) {
+        // wake-only: one pending token already tells the bridge to retry.
+        let _ = channel.try_send(taken, ())
+        if !put_fleet_frame(output, frame, clock, deadline) {
+            break
+        }
+        total += list.len(frame)
+        latest.publish(written, arc.new(total))
+    }
+    let _ = channel.send(events, FleetWritten(id))
+}
+
+fn make_fleet_room(mut b: FleetBridge, need: u64) -> bool waits {
+    loop {
+        let mut total = need
+        let mut most = 0u64
+        let mut behind = 0u64
+        for (id, leg) in b.live {
+            let written: u64 = latest.read(leg.written)
+            let held = leg.queued - written
+            total += held
+            if held > most {
+                most = held
+                behind = id
+            }
+        }
+        if total <= FLEET_HELD_BYTES || most == 0u64 {
+            return true
+        }
+        end_fleet_leg(mut b, behind, Unavailable)
+        if !fleet_notify(mut b, LegClosed(behind, Some(1u64))) {
+            return false
+        }
+    }
+}
+
+fn queue_fleet_frame(leg: FleetLeg, take data: Bytes, deadline: u64, clock: Clock) -> bool waits {
+    let Some(frames) = leg.frames else {
+        return false
+    }
+    let until = At(clock, int.saturating_add(host.mono_ns(clock), FLEET_LEG_ROOM_NS))
+    let mut item = (take data, deadline)
+    loop {
+        match channel.try_send(frames, take item) {
+            Ok(()) => return true,
+            Error(Closed(_)) => return false,
+            Error(Full(take back)) => {
+                item = take back
+                if let Error(_) = channel.receive_until(leg.room, until) {
+                    return false
+                }
+            },
+        }
+    }
+}
+
+// The peer closed after its last frame, so a reader still behind gets those frames first.
+fn finish_fleet_leg(mut b: FleetBridge, id: u64) -> bool waits {
+    let end = int.saturating_add(std.clock.boot_ns(b.clock), EDGE_HANDSHAKE_NS)
+    option.is_some(map.update(
+        mut b.live,
+        id,
+        scoped fn(mut leg: FleetLeg) {
+            leg.frames = None
+            leg.guard.deadline = order.min(leg.guard.deadline, end)
+        },
+    ))
 }
 
 fn fleet_binding(b: FleetBridge, key: Bytes, revision: u64) -> Option[RemoteHolderBinding] {
@@ -701,37 +851,21 @@ fn fleet_accept(mut b: FleetBridge, id: u64, guard: FleetIngressGuard) -> bool w
 }
 
 // The local Wire connection accepts one LOCAL_CHUNK at a time. Recheck
-// the boot clock after backpressure, including a suspend during the wait.
+// the boot clock between chunks: a suspend may outlast the guard.
 fn put_fleet_frame(
     output: core.Client[Bytes],
     payload: Bytes,
     clock: Clock,
     deadline: u64,
 ) -> bool waits {
-    let end = int.saturating_add(host.mono_ns(clock), EDGE_HANDSHAKE_NS)
     let mut at = 0u64
     while at < list.len(payload) {
+        if std.clock.boot_ns(clock) >= deadline {
+            return false
+        }
         let next = order.min(list.len(payload), at + std.wsock.LOCAL_CHUNK)
-        let mut item = clone(list.slice(payload, at, next))
-        let mut pause = 1000000u64
-        loop {
-            let now = host.mono_ns(clock)
-            let boot = std.clock.boot_ns(clock)
-            if now >= end || boot >= deadline {
-                return false
-            }
-            match conn.try_send(output, take item) {
-                Ok(()) => break,
-                Error(Closed(_)) => return false,
-                Error(Full(take back)) => {
-                    item = take back
-                    host.sleep_until(
-                        clock,
-                        now + order.min(end - now, order.min(pause, deadline - boot)),
-                    )
-                    pause = order.min(16000000u64, pause * 2u64)
-                },
-            }
+        if let Error(_) = conn.send(output, clone(list.slice(payload, at, next))) {
+            return false
         }
         at = next
     }
@@ -829,20 +963,41 @@ fn apply_fleet_order(mut b: FleetBridge, take envelope: FleetIngressEnvelope) ->
                 if !same_fleet_grant(leg.guard, g) {
                     return true
                 }
-                if put_fleet_frame(
-                    leg.output,
-                    data,
-                    b.clock,
-                    order.min(g.deadline, leg.guard.deadline),
-                ) {
+                if option.is_none(leg.frames) {
                     return true
                 }
+            }
+            let size = list.len(data)
+            if !make_fleet_room(mut b, size) {
+                return false
+            }
+            let mut taken = false
+            {
+                let Some(leg) = map.get(b.live, id) else {
+                    return true
+                }
+                let deadline = order.min(g.deadline, leg.guard.deadline)
+                // The copy is charged to the bridge. The original would use up the order reader's
+                // budget and stop every leg.
+                taken = queue_fleet_frame(leg, clone(data), deadline, b.clock)
+            }
+            if taken {
+                let _ = map.update(
+                    mut b.live,
+                    id,
+                    scoped fn(mut leg: FleetLeg) {
+                        leg.queued += size
+                    },
+                )
+                return true
             }
             end_fleet_leg(mut b, id, Unavailable)
             fleet_notify(mut b, LegClosed(id, Some(1u64)))
         },
         LegClose(id, code) => {
-            end_fleet_leg(mut b, id, SessionReset(option.unwrap_or(code, 0u64)))
+            if option.is_some(code) || !finish_fleet_leg(mut b, id) {
+                end_fleet_leg(mut b, id, SessionReset(option.unwrap_or(code, 0u64)))
+            }
             true
         },
         PlaceHint(take key, at) => {
@@ -881,10 +1036,18 @@ fn step_fleet_bridge(mut b: FleetBridge, take event: FleetEvent) -> bool waits {
         FleetUnregistered(take key, revision) => {
             option.is_none(fleet_binding(b, key, revision)) || stop_fleet_route(mut b, key)
         },
+        FleetWritten(id) => {
+            let closed = match map.get(b.live, id) {
+                Some(leg) => option.is_none(leg.frames),
+                None => return true,
+            }
+            end_fleet_leg(mut b, id, Unavailable)
+            closed || fleet_notify(mut b, LegClosed(id, Some(1u64)))
+        },
         FleetOutput(id, take data) => {
             let deadline: u64 = match map.get(b.live, id) {
-                Some(leg) => leg.guard.deadline,
-                None => return true,
+                Some(leg) if option.is_some(leg.frames) => leg.guard.deadline,
+                _ => return true,
             }
             if let Some(take payload) = take data {
                 if std.clock.boot_ns(b.clock) < deadline {
@@ -918,7 +1081,7 @@ fn fleet_bridge_job(
     tasks: Tasks,
     clock: Clock,
 ) -> FleetBridgeJob {
-    let (events, incoming): (Sender[FleetEvent], Receiver[FleetEvent]) = channel.new(8u64)
+    let (events, incoming): (Sender[FleetEvent], Receiver[FleetEvent]) = channel.new(FLEET_EVENTS)
     FleetBridgeJob(
         socket: take socket,
         directory: share_directory(directory),
@@ -986,7 +1149,7 @@ fn serve_fleet_bridge(take job: FleetBridgeJob) waits {
     let (take input, take output) = net.split(take socket)
     let reading = task.spawn(
         tasks,
-        bytes 2097152u64,
+        bytes FLEET_ORDERS_BYTES,
         (take input, channel.sender(events)),
         read_fleet_orders,
     )
@@ -1069,7 +1232,8 @@ fn serve_fleet_bridge(take job: FleetBridgeJob) waits {
     for take (_, (_, take leg, _)) in take pending {
         remote_leg_refuse(take leg, Unavailable)
     }
-    for take (_, FleetLeg(reading: take reader, ..)) in take live {
+    for take (_, FleetLeg(writing: take writer, reading: take reader, ..)) in take live {
+        let _ = task.cancel_join(take writer)
         let _ = task.cancel_join(take reader)
     }
     for take (

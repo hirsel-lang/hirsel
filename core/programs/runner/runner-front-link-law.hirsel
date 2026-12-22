@@ -753,6 +753,130 @@ fn ingress_fleet_restart_retires_partial_stream_before_reusing_leg_ids(
 }
 
 @test
+fn ingress_fleet_unread_leg_does_not_delay_another(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take directory, take serving) = result.unwrap(front_directory(tasks, None))
+    let (take helper, take ingress) = cold_control_pair(n)
+    let bridge = task.spawn(
+        tasks,
+        bytes FLEET_BRIDGE_BYTES,
+        (take ingress, share_directory(directory), tasks, c),
+        fn(take job: (Socket, FrontDirectory, Tasks, Clock)) waits {
+            let (take socket, take dir, workers, clock) = take job
+            serve_fleet_ingress(take socket, dir, workers, clock)
+        },
+    )
+    let (take source, take sink) = net.split(take helper)
+    let mut input = take source
+    let mut out = take sink
+    let until = fleet_until(c)
+    let guard = fleet_law_guard(c)
+    let binding = remote_law_valid_binding(9u64)
+    fleet_law_order(mut out, guard, RegisterRoute(b"orders", clone(binding)))
+    fleet_law_order(mut out, guard, DialHolder(2u64, b"orders", b"peer"))
+    let HolderRefused(2u64, Unavailable) = fleet_law_notice(mut input, until, "route") else {
+        fail("the route did not start")
+    }
+    let mut held: List[(core.Client[Bytes], Inbox[Bytes])] = list.new()
+    let mut stuck: List[u64] = list.new()
+    for _ in 0u64 .. 8u64 {
+        let dial = fleet_law_dial(directory, tasks, c)
+        let id = fleet_law_open(mut input, until, binding, "stuck")
+        fleet_law_order(mut out, guard, LegAccepted(id))
+        list.push(mut held, result.unwrap(result.unwrap(task.join(take dial))))
+        list.push(mut stuck, id)
+    }
+    let live_dial = fleet_law_dial(directory, tasks, c)
+    let live = fleet_law_open(mut input, until, binding, "live")
+    fleet_law_order(mut out, guard, LegAccepted(live))
+    let (_live_to, live_from) = result.unwrap(result.unwrap(task.join(take live_dial)))
+    // Together these outgrow the order reader's budget.
+    for _ in 0u64 .. 4u64 {
+        for id in stuck {
+            let mut unread: Bytes = list.new()
+            list.fill(mut unread, 260000u64, 7u8)
+            fleet_law_order(mut out, guard, LegFrame(id, take unread))
+        }
+    }
+    fleet_law_order(mut out, guard, LegFrame(live, b"beside"))
+    // The helper drops the link and every leg on it once one send has waited a second.
+    let soon = std.clock.deadline_after_ms(host.mono_ns(c), 1000u64)
+    let Ok(got) = conn.receive_until(live_from, At(c, soon)) else {
+        fail("an unread leg held up another leg")
+    }
+    assert(got == b"beside")
+    drop(take held)
+    drop(take out)
+    result.unwrap(task.join(take bridge))
+    drop(take directory)
+    result.unwrap(task.join(take serving))
+    Ok(())
+}
+
+@test
+fn ingress_fleet_leg_keeps_frames_through_renewal_burst_and_close(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let (take directory, take serving) = result.unwrap(front_directory(tasks, None))
+    let mut fleet = FleetStream(transfer: 0u64, active: None)
+    let (take helper, take ingress) = cold_control_pair(n)
+    assert(
+        attach_fleet_stream(mut fleet, 1u64, take ingress, directory, tasks, c) == INGRESS_ATTACHED,
+    )
+    let (take source, take sink) = net.split(take helper)
+    let mut input = take source
+    let mut out = take sink
+    let until = fleet_until(c)
+    let binding = remote_law_valid_binding(9u64)
+    let renewed = fleet_law_guard(c)
+    let mut brief = clone(renewed)
+    brief.deadline = std.clock.boot_ns(c) + 1000000000u64
+    fleet_law_order(mut out, brief, RegisterRoute(b"orders", clone(binding)))
+    fleet_law_order(mut out, brief, DialHolder(2u64, b"orders", b"peer"))
+    let HolderRefused(2u64, Unavailable) = fleet_law_notice(mut input, until, "route") else {
+        fail("the route did not start")
+    }
+    let opening = fleet_law_dial(directory, tasks, c)
+    let id = fleet_law_open(mut input, until, binding, "leg")
+    fleet_law_order(mut out, brief, LegAccepted(id))
+    let (_to, from) = result.unwrap(result.unwrap(task.join(take opening)))
+    fleet_law_order(mut out, renewed, RegisterRoute(b"orders", clone(binding)))
+    while std.clock.boot_ns(c) <= brief.deadline {
+        host.sleep_until(c, host.mono_ns(c) + 50000000u64)
+    }
+    fleet_law_order(mut out, renewed, LegFrame(id, b"renewed"))
+    let Ok(first) = conn.receive_until(from, until) else {
+        fail("a renewed leg ended at its first deadline")
+    }
+    assert(first == b"renewed")
+    // The leg's reader is behind by more frames than the bridge holds, then the peer closes.
+    let mut sent: Bytes = list.new()
+    for i in 0u64 .. 32u64 {
+        let mut part: Bytes = list.new()
+        list.fill(mut part, 1000u64, int.narrow(i))
+        list.extend(mut sent, part)
+        fleet_law_order(mut out, renewed, LegFrame(id, take part))
+    }
+    fleet_law_order(mut out, renewed, LegClose(id, None))
+    let mut got: Bytes = list.new()
+    while let Ok(part) = conn.receive_until(from, until) {
+        list.extend(mut got, part)
+    }
+    if got != sent {
+        fail("the leg delivered \(list.len(got)) of \(list.len(sent)) bytes")
+    }
+    stop_fleet_stream(mut fleet)
+    drop(take directory)
+    result.unwrap(task.join(take serving))
+    Ok(())
+}
+
+@test
 fn ingress_fleet_guard_expires_idle_legs_and_refuses_missing_proof(
     n: Net,
     c: Clock,
