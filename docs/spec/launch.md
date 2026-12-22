@@ -537,7 +537,8 @@ version and these parts:
 - every body in that closure, as its hash and byte length with its annex's hash and byte
   length, in strictly ascending order of body hash;
 - the **source rows**: each file an annex of the closure names, as its path and the 32-byte
-  digest of its text, in strictly ascending order of path. A file's digest is here and in no
+  digest of its text, in strictly ascending order of path. An annex names at least the file its
+  member comes from, unless the installed toolchain supplied it. A file's digest is here and in no
   annex. Binding a recipe's sites refuses a site whose file has no row;
 - every **value** a body of that closure binds to a computed constant (PROG-10), as its value
   hash and byte length, in strictly ascending order of hash. A value object holds the value
