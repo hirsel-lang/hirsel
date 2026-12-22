@@ -7074,8 +7074,9 @@ It reads `[--lo, --hi)`, or the one key `--key`, through `Page` frames of 1,024 
 An atom key (an integer, `bool` or `String`) is written and printed as its value; any other key
 as `0x` and its key bytes in hex. A value is printed as JSON through the walker, or as `0x` hex
 when its schema number is not retained. `--limit N` stops after N rows and prints
-`next KEY`, the key to pass as `--lo` to continue. `--json` prints one
-`{"key":..,"value":..}` object per row and `{"next":..}`. `--at latest` is the default; see
+`next KEY`, the key to pass as `--lo` to continue. `--json` prints one result whose `result.rows`
+holds a `{"key":..,"value":..}` object per row, each `value` the printed text, and whose
+`result.next` is that key or `null`. `--at latest` is the default; see
 "Selectors". A served source (`group:NAME[@INCARNATION]` with `--state DIR` or
 `--context NAME`) has no history window, so any other selector refuses `NoWindow`; it reads its
 pin, taken at the first frame, and answers the same lines.

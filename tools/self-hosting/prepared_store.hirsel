@@ -404,6 +404,16 @@ fn no_window() -> render.Output {
     render.Output(status: 1, out: "", err: "hirsel store: refused: NoWindow\n")
 }
 
+// The desk reads the store beside a live writer, so an absolute SOURCE, such as a mounted
+// volume, names it as well as a path inside the working directory does.
+fn source_dir(d: Dir, given: String) -> Result[String, String] waits {
+    if string.starts_with(given, "/") {
+        let _ = prepared_run.readonly_dir(given) ?=> |e| "\(given): \(io_message(e))"
+        return Ok(clone(given))
+    }
+    store_dir(d, given)
+}
+
 fn store_dir(d: Dir, given: String) -> Result[String, String] waits {
     let rel = relative(given)?
     let _ = host.open_dir(d, clone(rel)) ?=> |e| "\(given): \(io_message(e))"
@@ -615,6 +625,8 @@ fn desk_argv(
                         None => "",
                     },
                 )
+            } else if flag == "--json" {
+                list.push(mut argv, "--json")
             }
         }
     } else if verb == "diff" {
@@ -673,6 +685,67 @@ fn desk_argv(
     Ok(Some(take argv))
 }
 
+// The desk prints one `{"key":..,"value":..}` line per row, then `{"next":KEY}` when `--limit`
+// stopped it early.
+fn rows_result(out: String) -> String {
+    let mut rows = string.new()
+    let mut next = "null"
+    let mut at = 0u64
+    while let Some((line, after)) = std.string.next_line(out, at) {
+        at = after
+        if let Some(rest) = std.string.strip_prefix(line, "{\"next\":") {
+            if let Some(key) = std.string.strip_suffix(rest, "}") {
+                next = clone(key)
+            }
+        } else if !string.is_empty(line) {
+            if !string.is_empty(rows) {
+                string.push(mut rows, ",")
+            }
+            string.push(mut rows, line)
+        }
+    }
+    "{\"v\":2,\"command\":\"store rows\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":{\"rows\":[\(rows)],\"next\":\(next)},\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+}
+
+fn rows_json(take ran: Result[(u8, Bytes, Bytes), String]) -> render.Output {
+    match ran {
+        Ok((status, out, err)) => if status == 0 {
+            render.Output(status: 0, out: rows_result(string.lossy_utf8(out)), err: "")
+        } else {
+            let why = string.lossy_utf8(err)
+            render.refusal_output(
+                true,
+                "store rows",
+                "read",
+                ForwardedStatus(status),
+                "refused",
+                std.string.trim(why),
+                None,
+            )
+        },
+        Error(why) => {
+            let missing = string.starts_with(why, "no pinned ")
+            render.refusal_output(
+                true,
+                "store rows",
+                "read",
+                if missing {
+                    Class(Missing())
+                } else {
+                    Class(Refused())
+                },
+                if missing {
+                    "missing"
+                } else {
+                    "refused"
+                },
+                why,
+                None,
+            )
+        },
+    }
+}
+
 fn serve_desk(
     d: Dir,
     launcher: prepared_run.Launcher,
@@ -681,11 +754,15 @@ fn serve_desk(
 ) -> render.Output waits {
     let name = clone(commands[request.command].name)
     let all = given(commands, request)
-    if option.is_some(value(all, "--json")) {
+    let json = option.is_some(value(all, "--json"))
+    if json && name != "store rows" {
         return render.unserved("\(name) --json")
     }
+    let invalid = scoped fn(why: String) -> render.Output {
+        render.refusal_output(json, name, "read", Class(Invalid()), "invalid_input", why, None)
+    }
     let Some(source) = request.positional else {
-        return invalid(name, "usage: hirsel \(commands[request.command].usage)")
+        return invalid("usage: hirsel \(commands[request.command].usage)")
     }
     if source == "dev" || string.starts_with(source, "dev:") {
         return render.unserved("\(name) dev")
@@ -698,38 +775,51 @@ fn serve_desk(
     }
     let argv = match desk_argv(name, all, request.arguments) {
         Ok(Some(take words)) => take words,
-        Ok(None) => return no_window(),
-        Error(
-            why,
-        ) => return invalid(name, "\(why)\nusage: hirsel \(commands[request.command].usage)"),
+        Ok(None) => return if json {
+            render.refusal_output(
+                true,
+                name,
+                "read",
+                Class(Refused()),
+                "refused",
+                "refused: NoWindow",
+                None,
+            )
+        } else {
+            no_window()
+        },
+        Error(why) => return invalid("\(why)\nusage: hirsel \(commands[request.command].usage)"),
     }
-    let rel = match store_dir(d, source) {
+    let rel = match source_dir(d, source) {
         Ok(take rel) => take rel,
-        Error(why) => return invalid(name, why),
+        Error(why) => return invalid(why),
     }
     let mut input: Bytes = list.new()
     if let Some(state) = value(all, "--state") {
         input = match horizon_input(launcher, d, state) {
             Ok(take lines) => take lines,
-            Error(why) => return invalid(name, why),
+            Error(why) => return invalid(why),
         }
     }
     let mut out: Option[String] = None
     if name == "store export" {
         let Some(given_out) = value(all, "--out") else {
-            return invalid(name, "store export requires --out")
+            return invalid("store export requires --out")
         }
         let target = match relative(given_out) {
             Ok(take rel) => take rel,
-            Error(why) => return invalid(name, why),
+            Error(why) => return invalid(why),
         }
         match host.stat(d, clone(target)) {
             Error(NotFound) => (),
-            _ => return invalid(name, "store export --out requires a new directory"),
+            _ => return invalid("store export --out requires a new directory"),
         }
         out = Some(take target)
     }
     let ran = prepared_run.run_store_helper(launcher, "store_desk", [clone(rel)], argv, input)
+    if json {
+        return rows_json(take ran)
+    }
     let Some(target) = out else {
         return helper_output(name, take ran)
     }
@@ -746,7 +836,7 @@ fn serve_desk(
     }
     match publish_export(d, clone(target), files) {
         Ok(()) => render.Output(status: 0, out: "\(target)/manifest.json\n", err: ""),
-        Error(why) => invalid(name, why),
+        Error(why) => invalid(why),
     }
 }
 
