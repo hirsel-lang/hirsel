@@ -4231,6 +4231,10 @@
     jmp .Ldisp_init_loop
 .Ldisp_init_done:
     mov qword ptr [rcx + 2312], 1
+    # The stack floor is the calling thread's. A worker has a stack of its own.
+    mov rax, [rcx + 2256]
+    mov [rbp - 624], rax
+    mov qword ptr [rcx + 2256], 0
     mov rdi, rdx
     shl rdi, 15
     add rdi, 352
@@ -4242,6 +4246,8 @@
     call rax
     movzx r15d, al
     mov ecx, 0x3ff000
+    mov rax, [rbp - 624]
+    mov [rcx + 2256], rax
     mov qword ptr [rcx + 2312], 0
     mov qword ptr [rcx + 2344], 0
     mov r14, [rbp - 56]
