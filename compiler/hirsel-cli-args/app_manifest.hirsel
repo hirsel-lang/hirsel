@@ -1,0 +1,508 @@
+// Reads and renders package manifests for native Apps: the portable form drops
+// development fields, sorts maps and expands inherited dependencies.
+
+fn quoted(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+pub fn string_value(doc: source.hdata.Document, id: source.hdata.NodeId) -> Option[String] {
+    let n = source.hdata.node(doc, id)
+    if n.kind != source.hdata.LITERAL {
+        return None
+    }
+    let tok = source.hdata.token(doc, n.token)
+    if tok.kind != source.lex.STRING {
+        return None
+    }
+    let mut out: Bytes = list.new()
+    if !source.lex.decode(doc.source, tok, mut out, 65536u64) {
+        return None
+    }
+    match string.from_utf8(take out) {
+        Ok(take s) => Some(take s),
+        Error(_) => None,
+    }
+}
+
+pub fn call_name(doc: source.hdata.Document, id: source.hdata.NodeId) -> Option[String] {
+    let n = source.hdata.node(doc, id)
+    if n.kind != source.hdata.CALL && n.kind != source.hdata.NAME {
+        return None
+    }
+    let tok = source.hdata.token(doc, n.token)
+    let slice = list.slice(doc.source, int.widen(tok.span.start), source.lex.end(tok.span))
+    match string.view_utf8(slice) {
+        Some(s) => Some(clone(s)),
+        None => None,
+    }
+}
+
+// The type name in the root's `module.Type(...)`.
+fn root_type(doc: source.hdata.Document) -> source.lex.Span {
+    let first: u64 = int.widen(source.hdata.node(doc, source.hdata.root()).token.index)
+    let mut dots = 0u64
+    let mut last = doc.tokens[first].span
+    for i in first + 1 .. list.len(doc.tokens) {
+        let token = doc.tokens[i]
+        if token.kind == source.lex.COMMENT || token.kind == source.lex.DOC {
+            continue
+        }
+        last = token.span
+        if dots == 1 {
+            break
+        }
+        dots += 1
+    }
+    last
+}
+
+pub fn some_value(
+    doc: source.hdata.Document,
+    id: source.hdata.NodeId,
+) -> Option[source.hdata.NodeId] {
+    let n = source.hdata.node(doc, id)
+    if n.kind == source.hdata.CALL && n.count == 1u32 {
+        if let Some(name) = call_name(doc, id) {
+            if name == "Some" {
+                return Some(source.hdata.child(doc, id, 0u32))
+            }
+        }
+    }
+    None
+}
+
+pub fn raw_slice(doc: source.hdata.Document, id: source.hdata.NodeId) -> String {
+    let n = source.hdata.node(doc, id)
+    if n.kind == source.hdata.LITERAL {
+        if let Some(s) = string_value(doc, id) {
+            return quoted(s)
+        }
+    }
+    let sp = source.hdata.token(doc, n.token).span
+    let start: u64 = int.widen(sp.start)
+    let end: u64 = source.lex.end(sp)
+    if end <= list.len(doc.source) && start <= end {
+        match string.view_utf8(list.slice(doc.source, start, end)) {
+            Some(s) => clone(s),
+            None => "",
+        }
+    } else {
+        ""
+    }
+}
+
+fn is_none(doc: source.hdata.Document, id: source.hdata.NodeId) -> bool {
+    let n = source.hdata.node(doc, id)
+    if n.kind == source.hdata.NAME {
+        return raw_slice(doc, id) == "None"
+    }
+    if n.kind == source.hdata.CALL && n.count == 0u32 {
+        return match call_name(doc, id) {
+            Some(cn) => cn == "None",
+            None => false,
+        }
+    }
+    false
+}
+
+fn render_node(
+    doc: source.hdata.Document,
+    id: source.hdata.NodeId,
+    inherited: Map[String, String],
+    is_dep_value: bool,
+    dep_alias: String,
+    is_locator: bool,
+) -> Result[String, String] {
+    if is_locator {
+        return Ok("Store")
+    }
+    let n = source.hdata.node(doc, id)
+    if n.kind == source.hdata.LITERAL {
+        if let Some(s) = string_value(doc, id) {
+            return Ok(quoted(s))
+        }
+        return Ok(raw_slice(doc, id))
+    }
+    if n.kind == source.hdata.NEGATE && n.count == 1u32 {
+        let inner = render_node(
+            doc,
+            source.hdata.child(doc, id, 0u32),
+            inherited,
+            false,
+            "",
+            false,
+        )?
+        return Ok("-\(inner)")
+    }
+    if n.kind == source.hdata.GROUP && n.count == 1u32 {
+        return render_node(
+            doc,
+            source.hdata.child(doc, id, 0u32),
+            inherited,
+            is_dep_value,
+            dep_alias,
+            is_locator,
+        )
+    }
+    if n.kind == source.hdata.UNIT {
+        return Ok("()")
+    }
+    if n.kind == source.hdata.NAME {
+        let name = raw_slice(doc, id)
+        if is_dep_value && name == "Inherit" {
+            let Some(rep) = map.get(inherited, dep_alias) else {
+                return Error("missing workspace dependency")
+            }
+            return Ok(clone(rep))
+        }
+        if name == "WorkspaceCharge" {
+            return Ok("ChargeV1")
+        }
+        return Ok(take name)
+    }
+    if n.kind == source.hdata.TUPLE {
+        let mut out = "("
+        for i in 0u32 .. n.count {
+            if i > 0u32 {
+                string.push(mut out, ", ")
+            }
+            let rendered = render_node(
+                doc,
+                source.hdata.child(doc, id, i),
+                inherited,
+                false,
+                "",
+                false,
+            )?
+            string.push(mut out, rendered)
+        }
+        string.push(mut out, ")")
+        return Ok(take out)
+    }
+    if n.kind == source.hdata.LIST {
+        let mut out = "["
+        for i in 0u32 .. n.count {
+            if i > 0u32 {
+                string.push(mut out, ", ")
+            }
+            let rendered = render_node(
+                doc,
+                source.hdata.child(doc, id, i),
+                inherited,
+                false,
+                "",
+                false,
+            )?
+            string.push(mut out, rendered)
+        }
+        string.push(mut out, "]")
+        return Ok(take out)
+    }
+    if n.kind == source.hdata.CALL || n.kind == source.hdata.ROOT {
+        let name = match call_name(doc, id) {
+            Some(take s) => take s,
+            None => return Error("invalid manifest constructor"),
+        }
+        if is_dep_value && name == "Inherit" {
+            let Some(rep) = map.get(inherited, dep_alias) else {
+                return Error("missing workspace dependency")
+            }
+            return Ok(clone(rep))
+        }
+        let eff_name = if name == "WorkspaceCharge" {
+            "ChargeV1"
+        } else {
+            clone(name)
+        }
+        if n.count == 0u32 {
+            return Ok(take eff_name)
+        }
+        let mut is_labelled = false
+        for i in 0u32 .. n.count {
+            let ch = source.hdata.child(doc, id, i)
+            if source.hdata.node(doc, ch).kind == source.hdata.LABELLED {
+                is_labelled = true
+                break
+            }
+        }
+        let mut out = "\(eff_name)("
+        let mut emitted = 0u64
+        for i in 0u32 .. n.count {
+            let ch = source.hdata.child(doc, id, i)
+            let cn = source.hdata.node(doc, ch)
+            if is_labelled && cn.kind == source.hdata.LABELLED {
+                let fsp = source.hdata.token(doc, cn.token).span
+                let fname = match string
+                    .view_utf8(list.slice(doc.source, int.widen(fsp.start), source.lex.end(fsp))) {
+                    Some(s) => clone(s),
+                    None => "",
+                }
+                let fval = source.hdata.child(doc, ch, 0u32)
+                if fname == "toolchain" || is_none(doc, fval) {
+                    continue
+                }
+                if emitted > 0u64 {
+                    string.push(mut out, ", ")
+                }
+                emitted += 1u64
+                let f_is_loc = fname == "locator"
+                let val_str = render_node(doc, fval, inherited, false, "", f_is_loc)?
+                string.push(mut out, "\(fname): \(val_str)")
+            } else {
+                if emitted > 0u64 {
+                    string.push(mut out, ", ")
+                }
+                emitted += 1u64
+                let val_str = render_node(doc, ch, inherited, false, "", false)?
+                string.push(mut out, val_str)
+            }
+        }
+        string.push(mut out, ")")
+        return Ok(take out)
+    }
+    Ok(raw_slice(doc, id))
+}
+
+fn render_map(
+    doc: source.hdata.Document,
+    list_id: source.hdata.NodeId,
+    inherited: Map[String, String],
+    is_deps: bool,
+    filter_keys: Option[List[String]],
+) -> Result[(String, u64), String] {
+    let ln = source.hdata.node(doc, list_id)
+    if ln.kind != source.hdata.LIST {
+        return Error("invalid manifest map")
+    }
+    let mut keys_enc: List[Bytes] = list.new()
+    let mut pairs: Map[String, String] = map.new()
+    let mut key_to_str: Map[String, String] = map.new()
+    for i in 0u32 .. ln.count {
+        let pair = source.hdata.child(doc, list_id, i)
+        let pn = source.hdata.node(doc, pair)
+        if pn.kind != source.hdata.TUPLE || pn.count != 2u32 {
+            return Error("invalid manifest map entry")
+        }
+        let Some(k) = string_value(doc, source.hdata.child(doc, pair, 0u32)) else {
+            return Error("invalid manifest key")
+        }
+        if let Some(allowed) = view filter_keys {
+            if !list.contains(allowed, k) {
+                continue
+            }
+        }
+        let v_str = render_node(
+            doc,
+            source.hdata.child(doc, pair, 1u32),
+            inherited,
+            is_deps,
+            clone(k),
+            false,
+        )?
+        let kenc = app_review_core.encode_string_item(clone(k))
+        let khex = app_review_core.hex_digest(std.sha256.hash(clone(kenc)))
+        if option.is_some(map.get(pairs, khex)) {
+            return Error("duplicate manifest key")
+        }
+        list.push(mut keys_enc, take kenc)
+        map.insert(mut pairs, clone(khex), "(\(quoted(clone(k))), \(v_str))")
+        map.insert(mut key_to_str, take khex, clone(k))
+    }
+    app_review_core.sort_bytes_list(mut keys_enc)
+    let mut out = "["
+    let count = list.len(keys_enc)
+    for i in 0u64 .. count {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        let khex = app_review_core.hex_digest(std.sha256.hash(clone(keys_enc[i])))
+        if let Some(entry) = map.get(pairs, khex) {
+            string.push(mut out, entry)
+        }
+    }
+    string.push(mut out, "]")
+    Ok((take out, count))
+}
+
+pub fn render_package(
+    doc: source.hdata.Document,
+    pkg_node: source.hdata.NodeId,
+    inherited: Map[String, String],
+) -> Result[String, String] {
+    let n = source.hdata.node(doc, pkg_node)
+    let mut out = "Package("
+    let mut emitted = 0u64
+    for i in 0u32 .. n.count {
+        let ch = source.hdata.child(doc, pkg_node, i)
+        let cn = source.hdata.node(doc, ch)
+        if cn.kind != source.hdata.LABELLED {
+            continue
+        }
+        let fsp = source.hdata.token(doc, cn.token).span
+        let fname = match string
+            .view_utf8(list.slice(doc.source, int.widen(fsp.start), source.lex.end(fsp))) {
+            Some(s) => clone(s),
+            None => "",
+        }
+        let fval = source.hdata.child(doc, ch, 0u32)
+        if fname == "tests" || fname == "toolchain" || is_none(doc, fval) {
+            continue
+        }
+        if emitted > 0u64 {
+            string.push(mut out, ", ")
+        }
+        emitted += 1u64
+        if fname == "dependencies" {
+            let (mstr, _) = render_map(doc, fval, inherited, true, None)?
+            string.push(mut out, "dependencies: \(mstr)")
+        } else if fname == "foreign" {
+            let Some(modules) = some_value(doc, fval) else {
+                return Error("invalid manifest map")
+            }
+            let (mstr, _) = render_map(doc, modules, inherited, false, None)?
+            string.push(mut out, "foreign: Some(\(mstr))")
+        } else if fname == "sources" || fname == "assets" {
+            let (mstr, _) = render_map(doc, fval, inherited, false, None)?
+            string.push(mut out, "\(fname): \(mstr)")
+        } else {
+            let vstr = render_node(doc, fval, inherited, false, "", false)?
+            string.push(mut out, "\(fname): \(vstr)")
+        }
+    }
+    string.push(mut out, ")")
+    Ok(take out)
+}
+
+pub fn inherited_dependencies(root_bytes: Bytes) -> Result[Map[String, String], String] {
+    let doc = match source.hdata.read(clone(root_bytes), source.hdata.limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid root manifest"),
+    }
+    let mut out: Map[String, String] = map.new()
+    let root_sp = root_type(doc)
+    if !source.lex.spelled(doc.source, root_sp, "Workspace") {
+        return Ok(take out)
+    }
+    if let Ok(Some(dn)) = source.hdata.field(doc, source.hdata.root(), "dependencies") {
+        if let Some(inner) = some_value(doc, dn) {
+            let ln = source.hdata.node(doc, inner)
+            if ln.kind == source.hdata.LIST {
+                let empty_map: Map[String, String] = map.new()
+                for i in 0u32 .. ln.count {
+                    let pair = source.hdata.child(doc, inner, i)
+                    let pn = source.hdata.node(doc, pair)
+                    if pn.kind == source.hdata.TUPLE && pn.count == 2u32 {
+                        if let Some(
+                            alias,
+                        ) = string_value(doc, source.hdata.child(doc, pair, 0u32)) {
+                            let vstr = render_node(
+                                doc,
+                                source.hdata.child(doc, pair, 1u32),
+                                empty_map,
+                                false,
+                                "",
+                                false,
+                            )?
+                            map.insert(mut out, take alias, take vstr)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(take out)
+}
+
+pub fn portable_manifest(
+    raw: Bytes,
+    reached_members: List[String],
+    reached_selections: List[String],
+    inherited: Map[String, String],
+) -> Result[Bytes, String] {
+    let doc = match source.hdata.read(clone(raw), source.hdata.limits()) {
+        Ok(take d) => take d,
+        Error(_) => return Error("invalid App manifest"),
+    }
+    let root_node = source.hdata.root()
+    let root_sp = root_type(doc)
+    if source.lex.spelled(doc.source, root_sp, "Package") {
+        let body = render_package(doc, root_node, inherited)?
+        return Ok(clone(string.as_bytes("pkg_v1.\(body)")))
+    }
+    if !source.lex.spelled(doc.source, root_sp, "Workspace") {
+        return Error("expected Package or Workspace manifest")
+    }
+    let mut non_root: List[String] = list.new()
+    for m in reached_members {
+        if m != "." {
+            list.push(mut non_root, clone(m))
+        }
+    }
+    app_review_core.sort_strings(mut non_root)
+    non_root = app_review_core.plan_dedup_sorted(non_root)
+
+    let mut out = "pkg_v1.Workspace(members: ["
+    for i in 0u64 .. list.len(non_root) {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, quoted(non_root[i]))
+    }
+    string.push(mut out, "]")
+    if list.contains(reached_members, ".") {
+        if let Ok(Some(rpn)) = source.hdata.field(doc, root_node, "root_package") {
+            if let Some(inner) = some_value(doc, rpn) {
+                let pbody = render_package(doc, inner, inherited)?
+                string.push(mut out, ", root_package: Some(\(pbody))")
+            }
+        }
+    }
+    if let Ok(Some(sn)) = source.hdata.field(doc, root_node, "selections") {
+        if let Some(inner) = some_value(doc, sn) {
+            let (
+                sstr,
+                scount,
+            ) = render_map(doc, inner, inherited, false, Some(clone(reached_selections)))?
+            if scount > 0u64 {
+                string.push(mut out, ", selections: Some(\(sstr))")
+            }
+        }
+    }
+    string.push(mut out, ")")
+    Ok(clone(string.as_bytes(out)))
+}
+
+fn push_file(mut files: List[String], doc: source.hdata.Document, row: source.hdata.NodeId) {
+    if let Ok(Some(file)) = source.hdata.field(doc, row, "file") {
+        if let Some(path) = string_value(doc, file) {
+            list.push(mut files, take path)
+        }
+    }
+}
+
+// The archives and Wasm modules named by the package's `foreign` rows.
+pub fn foreign_files(doc: source.hdata.Document, pkg: source.hdata.NodeId) -> List[String] {
+    let mut files: List[String] = list.new()
+    let Ok(Some(field)) = source.hdata.field(doc, pkg, "foreign") else {
+        return take files
+    }
+    let Some(modules) = some_value(doc, field) else {
+        return take files
+    }
+    for i in 0u32 .. source.hdata.node(doc, modules).count {
+        let pair = source.hdata.child(doc, modules, i)
+        if source.hdata.node(doc, pair).count != 2 {
+            continue
+        }
+        let code = source.hdata.child(doc, pair, 1)
+        push_file(mut files, doc, code)
+        if let Ok(Some(archives)) = source.hdata.field(doc, code, "archives") {
+            for k in 0u32 .. source.hdata.node(doc, archives).count {
+                push_file(mut files, doc, source.hdata.child(doc, archives, k))
+            }
+        }
+    }
+    take files
+}
