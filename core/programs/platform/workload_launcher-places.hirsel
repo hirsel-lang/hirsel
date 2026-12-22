@@ -1,12 +1,17 @@
 // The Places stream of each child. The Catalog decides who holds what. This
-// side keeps the confirmations it gave, checks every later frame against them
-// and answers in the Catalog's place once an ask runs out of time.
+// side keeps the confirmations it gave, checks every later frame against them,
+// carries the calls they cover and answers in the Catalog's place once an ask
+// runs out of time.
 type Confirmed {
     parameter: u64,
     // Generation, birth, grant and fence, exactly as the child repeats them.
     binding: Bytes,
     rights: u32,
     expires: u64,
+    // The birth the Catalog knows the child by, and the group that answers.
+    generation: u64,
+    birth: Inline[u8, 41],
+    target: launcher.Group,
     entry: String
 }
 
@@ -14,13 +19,55 @@ type PlacesAsk {
     opcode: u8,
     parameter: u64,
     // A management request waits as long as the Catalog takes.
-    due: Option[u64]
+    due: Option[u64],
+    link: Option[LinkAsk]
+}
+
+type LinkAsk {
+    birth: String,
+    policy: u8,
+    // The ingress order that looks for the holder, once the Catalog agreed.
+    ticket: Option[u64]
 }
 
 type PlacesSide {
     child: launcher.Child,
     asks: Map[u64, PlacesAsk],
     held: List[Confirmed]
+}
+
+// The stream and the request that wait for a call's answer.
+type CallSource {
+    op: u64,
+    id: u64
+}
+
+type PlacesCall {
+    source: CallSource,
+    // The namespace generation and number of the grant it runs under.
+    grant: (u64, u64),
+    generation: u64,
+    birth: Inline[u8, 41],
+    target: launcher.Group,
+    entry: String,
+    // On the host's monotonic clock.
+    end_ns: u64,
+    input: Bytes
+}
+
+// A call its target has not answered. It outlives the wait of its caller, so
+// that a withdrawal never drains under it.
+type SentCall {
+    source: Option[CallSource],
+    grant: (u64, u64),
+    op: u64,
+    cancelled: bool
+}
+
+type Withdrawal {
+    sequence: u64,
+    generation: u64,
+    grants: List[u64]
 }
 
 const PLACES_CONFIRM: u8 = 22
@@ -36,6 +83,8 @@ const PLACES_LINK_CANCEL: u8 = 11
 const PLACES_LINK_OPEN: u8 = 12
 
 const PLACES_ANSWER: u8 = 128
+
+const STATUS_GONE: u8 = 3
 
 const STATUS_DENIED: u8 = 4
 
@@ -79,6 +128,19 @@ const PLACES_MANAGED: u64 = 1u64 << 63
 
 const PLACES_HELD: u64 = 4096
 
+// Unanswered calls of one target. With a cancel for each, they still leave its
+// command queue room for the Catalog.
+const PLACES_SENT: u64 = 16
+
+const LINK_PUBLIC_ONLY: u8 = 0
+
+const LINK_SAME_PACK: u8 = 1
+
+const LINK_ANY_HOST: u8 = 2
+
+// An open with an empty base: its header, the authority trailer and the policy.
+const LINK_OPEN_BYTES: u64 = 62 + 8 + 8 + 9 + 1
+
 fn places_answer(id: u64, status: u8, payload: Bytes) -> Bytes {
     let mut out: Bytes = list.with_capacity(10 + list.len(payload))
     std.codec.put_u8(mut out, PLACES_ANSWER)
@@ -102,28 +164,96 @@ fn u32_at(raw: Bytes, start: u64) -> u32 {
     result.unwrap(std.codec.take_u32(raw, mut at))
 }
 
-// What an expired or cancelled ask means to the child that sent it. Only a
-// confirmation has no effect to be in doubt about.
+// What an expired or cancelled ask means to the child that sent it. Neither a
+// confirmation nor a link has an effect to be in doubt about.
 fn lapsed(opcode: u8) -> u8 {
-    if opcode == PLACES_CONFIRM {
+    if opcode == PLACES_CONFIRM || opcode == PLACES_LINK_OPEN {
         STATUS_DEADLINE
     } else {
         STATUS_IN_DOUBT
     }
 }
 
-fn drop_ask(mut side: PlacesSide, op: u64, id: u64, mut out: List[Action]) {
+fn same_source(a: CallSource, op: u64, id: u64) -> bool noalloc {
+    a.op == op && a.id == id
+}
+
+// Takes back a call that no target has seen.
+fn unqueue_call(mut l: State, op: u64, id: u64) -> bool {
+    for i in 0u64 .. list.len(l.queued_calls) {
+        if same_source(l.queued_calls[i].source, op, id) {
+            let _ = list.remove(mut l.queued_calls, i)
+            return true
+        }
+    }
+    false
+}
+
+// Asks the target to stop a call. It still answers, unless nobody waits.
+fn cancel_call(mut l: State, op: u64, id: u64, waits: bool, mut out: List[Action]) {
+    let mut found: Option[u64] = None
+    for (serial, sent) in l.sent_calls {
+        if let Some(source) = sent.source {
+            if same_source(source, op, id) {
+                found = Some(serial)
+            }
+        }
+    }
+    let Some(serial) = found else {
+        return
+    }
+    if let Some(take held) = map.remove(mut l.sent_calls, serial) {
+        let mut sent = take held
+        if !sent.cancelled {
+            sent.cancelled = true
+            list.push(mut out, Write(sent.op, HostPlaceCancel(serial)))
+        }
+        if !waits {
+            sent.source = None
+        }
+        map.insert(mut l.sent_calls, serial, take sent)
+    }
+}
+
+// Nobody waits for this ask any more, so whoever works on it stops.
+fn stop_ask(
+    mut l: State,
+    child: launcher.Child,
+    op: u64,
+    id: u64,
+    ask: PlacesAsk,
+    mut out: List[Action],
+) {
+    let ordered = match ask.link {
+        Some(link) => option.is_some(link.ticket),
+        None => false,
+    }
+    if ask.opcode == PLACES_CALL {
+        if !unqueue_call(mut l, op, id) {
+            cancel_call(mut l, op, id, false, mut out)
+        }
+    } else if !ordered {
+        tell(mut out, PlacesCancelled(clone(child), id))
+    }
+}
+
+fn drop_ask(mut l: State, mut side: PlacesSide, op: u64, id: u64, mut out: List[Action]) {
     if let Some(take ask) = map.remove(mut side.asks, id) {
-        tell(mut out, PlacesCancelled(clone(side.child), id))
-        places_refuse(op, id, lapsed(ask.opcode), mut out)
+        let unsent = ask.opcode == PLACES_CALL && unqueue_call(mut l, op, id)
+        if unsent {
+            places_refuse(op, id, STATUS_DEADLINE, mut out)
+        } else {
+            stop_ask(mut l, side.child, op, id, ask, mut out)
+            places_refuse(op, id, lapsed(ask.opcode), mut out)
+        }
     }
 }
 
 // The child's stream is over: it broke the protocol, closed it or ended.
 fn places_lost(mut l: State, op: u64, mut out: List[Action]) {
     if let Some(take side) = map.remove(mut l.places, op) {
-        for (id, _) in side.asks {
-            tell(mut out, PlacesCancelled(clone(side.child), id))
+        for (id, ask) in side.asks {
+            stop_ask(mut l, side.child, op, id, ask, mut out)
         }
         list.push(mut out, ClosePlaces(op))
     }
@@ -158,7 +288,17 @@ fn places_asked(
         if size != 9 {
             return false
         }
-        drop_ask(mut side, op, u64_at(frame, 1), mut out)
+        let id = u64_at(frame, 1)
+        let sent = match map.get(side.asks, id) {
+            Some(ask) => ask.opcode == PLACES_CALL && !unsent_call(l, op, id),
+            None => false,
+        }
+        if sent {
+            // Its target knows whether it already took effect.
+            cancel_call(mut l, op, id, true, mut out)
+        } else {
+            drop_ask(mut l, mut side, op, id, mut out)
+        }
         return true
     }
     let numbered = opcode == PLACES_LINK_OPEN
@@ -166,7 +306,7 @@ fn places_asked(
     if !numbered {
         l.places_serial += 1
         let id = PLACES_MANAGED | l.places_serial
-        map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: 0, due: None))
+        map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: 0, due: None, link: None))
         tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
         return true
     }
@@ -177,26 +317,264 @@ fn places_asked(
     if id == 0 || id >= PLACES_MANAGED || map.contains(side.asks, id) {
         return false
     }
-    if opcode == PLACES_LINK_OPEN {
-        places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
-        return true
-    }
-    let left: u64 = int.widen(u32_at(frame, 17))
+    let left: u64 = int.widen(u32_at(
+        frame,
+        if opcode == PLACES_LINK_OPEN {
+            9
+        } else {
+            17
+        },
+    ))
+    let due = l.now + order.min(left, PLACES_WAIT_MS) * 1000000
     let refusal = if left == 0 {
         Some(STATUS_DEADLINE)
     } else if numbered_asks(side) >= PLACES_ASKS {
         Some(STATUS_BUSY)
+    } else if opcode == PLACES_LINK_OPEN {
+        link_asked(mut side, id, frame, due)
+    } else if opcode == PLACES_CONFIRM {
+        if size < 29 || u64_at(frame, 21) != size - 29 {
+            Some(STATUS_MALFORMED)
+        } else {
+            None
+        }
     } else {
-        places_refusal(side, opcode, frame, l.now)
+        match covering_grant(side, opcode, frame, l.now) {
+            Error(status) => Some(status),
+            Ok(_) if opcode != PLACES_CALL => None,
+            Ok(i) => place_call(mut l, side.held[i], CallSource(op, id), frame, due, mut out),
+        }
     }
     if let Some(status) = refusal {
         places_refuse(op, id, status, mut out)
         return true
     }
-    let due = l.now + order.min(left, PLACES_WAIT_MS) * 1000000
-    map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: u64_at(frame, 9), due: Some(due)))
-    tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
+    if opcode != PLACES_LINK_OPEN {
+        let ask = PlacesAsk(opcode, parameter: u64_at(frame, 9), due: Some(due), link: None)
+        map.insert(mut side.asks, id, take ask)
+    }
+    if opcode != PLACES_CALL {
+        tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
+    }
     true
+}
+
+// Op, id, milliseconds left, birth, base, authority trailer, policy.
+fn link_asked(mut side: PlacesSide, id: u64, frame: Bytes, due: u64) -> Option[u8] {
+    let size = list.len(frame)
+    if size < LINK_OPEN_BYTES || u64_at(frame, 54) > size - LINK_OPEN_BYTES {
+        return Some(STATUS_DENIED)
+    }
+    let policy = frame[size - 1]
+    let Ok(take birth) = string.from_utf8(clone(list.slice(frame, 13, 54))) else {
+        return Some(STATUS_DENIED)
+    }
+    if policy > LINK_ANY_HOST {
+        return Some(STATUS_DENIED)
+    }
+    map.insert(
+        mut side.asks,
+        id,
+        PlacesAsk(
+            opcode: PLACES_LINK_OPEN,
+            parameter: u64_at(frame, 62 + u64_at(frame, 54)),
+            due: Some(due),
+            link: Some(LinkAsk(birth: take birth, policy, ticket: None)),
+        ),
+    )
+    None
+}
+
+fn unsent_call(l: State, op: u64, id: u64) -> bool noalloc {
+    for call in l.queued_calls {
+        if same_source(call.source, op, id) {
+            return true
+        }
+    }
+    false
+}
+
+// The serving child that answers for a group: selected, with its Store accepted.
+fn call_target(l: State, g: launcher.Group) -> Option[u64] {
+    let generation = supervision.selected_front(l.supervisor, g)?
+    let child = launcher.Child(group: clone(g), role: Serving(generation))
+    let row = supervision.inspect(l.supervisor, child)?
+    if !row.store_accepted {
+        return None
+    }
+    endpoint(l, child)
+}
+
+// The status that refuses the call, or none once it is sent or waits for its
+// target to wake.
+fn place_call(
+    mut l: State,
+    grant: Confirmed,
+    source: CallSource,
+    frame: Bytes,
+    due: u64,
+    mut out: List[Action],
+) -> Option[u8] {
+    let Some(origin) = l.origin else {
+        return Some(STATUS_UNAVAILABLE)
+    }
+    if map.get(l.groups, grant.target) == Some(true) {
+        return Some(STATUS_GONE)
+    }
+    let call = PlacesCall(
+        source,
+        grant: (u64_at(grant.binding, 0), u64_at(grant.binding, 49)),
+        generation: grant.generation,
+        birth: grant.birth,
+        target: clone(grant.target),
+        entry: clone(grant.entry),
+        end_ns: origin + due,
+        input: clone(list.slice(frame, 95, list.len(frame))),
+    )
+    if let Some(op) = call_target(l, call.target) {
+        return send_call(mut l, op, take call, mut out)
+    }
+    if frame[86] == 0 {
+        return Some(STATUS_UNAVAILABLE)
+    }
+    tell(mut out, PlacesWake(clone(call.target)))
+    list.push(mut l.queued_calls, take call)
+    None
+}
+
+fn send_call(mut l: State, op: u64, take call: PlacesCall, mut out: List[Action]) -> Option[u8] {
+    let mut unanswered = 0u64
+    for (_, sent) in l.sent_calls {
+        if sent.op == op {
+            unanswered += 1
+        }
+    }
+    if unanswered >= PLACES_SENT {
+        return Some(STATUS_BUSY)
+    }
+    // The Runner takes only rising numbers, so a call gets its own when it goes.
+    l.places_serial += 1
+    let serial = l.places_serial
+    let sent = SentCall(source: Some(call.source), grant: call.grant, op, cancelled: false)
+    map.insert(mut l.sent_calls, serial, take sent)
+    let PlacesCall(generation, birth, entry: take entry, end_ns, input: take input, ..) = take call
+    list.push(
+        mut out,
+        Write(op, HostPlaceCall(serial, generation, birth, take entry, end_ns, take input)),
+    )
+    None
+}
+
+// Settles a waiting call, or answers for one its target can no longer answer.
+fn answer_call(
+    mut l: State,
+    source: CallSource,
+    status: u8,
+    payload: Bytes,
+    mut out: List[Action],
+) {
+    if let Some(take held) = map.remove(mut l.places, source.op) {
+        let mut side = take held
+        if option.is_some(map.remove(mut side.asks, source.id)) {
+            let body = places_answer(source.id, status, payload)
+            list.push(mut out, AnswerPlaces(source.op, take body))
+        }
+        map.insert(mut l.places, source.op, take side)
+    }
+}
+
+type CallFate = Send(u64) | Refuse(u8)
+
+// Every call that waits for this group leaves the queue, in the order it came.
+fn release_calls(mut l: State, g: launcher.Group, fate: CallFate, mut out: List[Action]) {
+    let mut kept: List[PlacesCall] = list.new()
+    for take call in replace(mut l.queued_calls, list.new()) {
+        if !launcher.same_group(call.target, g) {
+            list.push(mut kept, take call)
+            continue
+        }
+        let source = call.source
+        let refusal = match fate {
+            Send(op) => send_call(mut l, op, take call, mut out),
+            Refuse(status) => Some(status),
+        }
+        if let Some(status) = refusal {
+            answer_call(mut l, source, status, b"", mut out)
+        }
+    }
+    l.queued_calls = take kept
+}
+
+// The group may have a child that answers calls now.
+fn group_serves(mut l: State, g: launcher.Group, mut out: List[Action]) {
+    if let Some(op) = call_target(l, g) {
+        release_calls(mut l, g, Send(op), mut out)
+    }
+}
+
+// What the Catalog found for a wake. A woken group releases its calls itself.
+fn call_found(mut l: State, name: String, finding: launcher.Finding, mut out: List[Action]) {
+    let status = match finding {
+        Unregistered => STATUS_GONE,
+        Unwakeable => STATUS_UNAVAILABLE,
+        Waking => return,
+    }
+    let mut groups: List[launcher.Group] = list.new()
+    for call in l.queued_calls {
+        if call.target.name == name {
+            list.push(mut groups, clone(call.target))
+        }
+    }
+    for g in groups {
+        release_calls(mut l, g, Refuse(status), mut out)
+    }
+}
+
+// Removes a call its target is done with, whatever its caller still hears.
+fn settle_call(mut l: State, serial: u64, status: u8, payload: Bytes, mut out: List[Action]) {
+    if let Some(take sent) = map.remove(mut l.sent_calls, serial) {
+        if let Some(source) = sent.source {
+            answer_call(mut l, source, status, payload, mut out)
+        }
+        drain_withdrawals(mut l, mut out)
+    }
+}
+
+fn place_called(mut l: State, op: u64, serial: u64, body: Bytes, mut out: List[Action]) {
+    let answers = match map.get(l.sent_calls, serial) {
+        Some(sent) => sent.op == op,
+        None => false,
+    }
+    if !answers {
+        return
+    }
+    let size = list.len(body)
+    let status = if size == 0 || size > 1 + PLACES_INPUT_BYTES {
+        STATUS_IN_DOUBT
+    } else {
+        match body[0] {
+            0 | 3 | 4 | 5 | 10 | 20 | 21 | 22 | 23 | 24 => body[0],
+            _ => STATUS_IN_DOUBT,
+        }
+    }
+    let mut payload: Bytes = list.new()
+    if status == 0 {
+        list.append(mut payload, list.slice(body, 1, size))
+    }
+    settle_call(mut l, serial, status, payload, mut out)
+}
+
+// The target is gone with the calls it had not answered.
+fn target_lost(mut l: State, op: u64, mut out: List[Action]) {
+    let mut lost: List[u64] = list.new()
+    for (serial, sent) in l.sent_calls {
+        if sent.op == op {
+            list.push(mut lost, serial)
+        }
+    }
+    for serial in lost {
+        settle_call(mut l, serial, STATUS_IN_DOUBT, b"", mut out)
+    }
 }
 
 fn numbered_asks(side: PlacesSide) -> u64 {
@@ -209,14 +587,9 @@ fn numbered_asks(side: PlacesSide) -> u64 {
     n
 }
 
-fn places_refusal(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Option[u8] {
+// The held confirmation a frame repeats exactly, or the status that refuses it.
+fn covering_grant(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Result[u64, u8] {
     let size = list.len(frame)
-    if opcode == PLACES_CONFIRM {
-        if size < 29 || u64_at(frame, 21) != size - 29 {
-            return Some(STATUS_MALFORMED)
-        }
-        return None
-    }
     let shaped = if opcode == PLACES_DELEGATE {
         size == 163
     } else if opcode == PLACES_WITHDRAW {
@@ -225,7 +598,7 @@ fn places_refusal(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Optio
         size >= 95 && frame[86] <= 1 && u64_at(frame, 87) == size - 95
     }
     if !shaped {
-        return Some(STATUS_MALFORMED)
+        return Error(STATUS_MALFORMED)
     }
     let need = if opcode != PLACES_CALL {
         RIGHT_DELEGATE
@@ -235,22 +608,19 @@ fn places_refusal(side: PlacesSide, opcode: u8, frame: Bytes, now: u64) -> Optio
         RIGHT_CALL | RIGHT_WAKE
     }
     let binding = list.slice(frame, 21, 21 + BINDING_BYTES)
-    for grant in side.held {
+    for i in 0u64 .. list.len(side.held) {
+        let grant = view side.held[i]
         if grant.parameter == u64_at(frame, 9)
             && grant.expires > now
             && list.slice(grant.binding, 0, BINDING_BYTES) == binding {
-            if grant.rights & need != need {
-                return Some(STATUS_DENIED)
-            }
-            // The Runner takes no reference call yet, and the Catalog never does.
-            return if opcode == PLACES_CALL {
-                Some(STATUS_UNAVAILABLE)
+            return if grant.rights & need != need {
+                Error(STATUS_DENIED)
             } else {
-                None
+                Ok(i)
             }
         }
     }
-    Some(STATUS_DENIED)
+    Error(STATUS_DENIED)
 }
 
 fn places_answered(
@@ -270,6 +640,10 @@ fn places_answered(
     if let Some(take ask) = map.remove(mut side.asks, id) {
         if option.is_none(ask.due) {
             list.push(mut out, AnswerPlaces(op, clone(body)))
+        } else if ask.opcode == PLACES_LINK_OPEN {
+            if let Some(take kept) = link_admitted(mut l, op, id, take ask, body, mut out) {
+                map.insert(mut side.asks, id, take kept)
+            }
         } else if list.len(body) == 0 {
             places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
         } else if body[0] != 0 {
@@ -304,11 +678,121 @@ fn places_answered(
     map.insert(mut l.places, op, take side)
 }
 
+// The Catalog decides whether the parameter may reach the birth. The ingress
+// then looks for its holder. Returns the ask while it still waits.
+fn link_admitted(
+    mut l: State,
+    op: u64,
+    id: u64,
+    take ask: PlacesAsk,
+    body: Bytes,
+    mut out: List[Action],
+) -> Option[PlacesAsk] {
+    let PlacesAsk(opcode, parameter, due: Some(due), link: Some(take asked)) = take ask else {
+        return None
+    }
+    let mut link = take asked
+    if option.is_some(link.ticket) {
+        return Some(PlacesAsk(opcode, parameter, due: Some(due), link: Some(take link)))
+    }
+    if body != b"\x00" {
+        places_refuse(op, id, link_refusal(body), mut out)
+        return None
+    }
+    if link.policy == LINK_PUBLIC_ONLY {
+        list.push(mut out, AnswerPlaces(op, places_answer(id, 0, b"\x00")))
+        return None
+    }
+    let Some(origin) = l.origin else {
+        places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
+        return None
+    }
+    l.places_serial += 1
+    let ticket = l.places_serial
+    link.ticket = Some(ticket)
+    let mut rest: Bytes = list.new()
+    std.codec.put_u64(mut rest, origin + due)
+    list.append(mut rest, string.as_bytes(link.birth))
+    list.push(mut out, OrderIngress(ingress_order(INGRESS_LINK, ticket, rest)))
+    Some(PlacesAsk(opcode, parameter, due: Some(due), link: Some(take link)))
+}
+
+// The child's runtime takes no other status for an open.
+fn link_refusal(body: Bytes) -> u8 {
+    if list.len(body) != 1 {
+        return STATUS_UNAVAILABLE
+    }
+    match body[0] {
+        3 | 4 | 5 | 10 | 20 => body[0],
+        _ => STATUS_UNAVAILABLE,
+    }
+}
+
+fn link_of(l: State, ticket: u64) -> Option[CallSource] {
+    for (op, side) in l.places {
+        for (id, ask) in side.asks {
+            if let Some(link) = ask.link {
+                if link.ticket == Some(ticket) {
+                    return Some(CallSource(op, id))
+                }
+            }
+        }
+    }
+    None
+}
+
+// The ingress has no live holder for a link it was ordered to find.
+fn link_sought(l: State, ticket: u64, key: String, mut out: List[Action]) {
+    let Some(source) = link_of(l, ticket) else {
+        return
+    }
+    let Some(side) = map.get(l.places, source.op) else {
+        return
+    }
+    let Some(ask) = map.get(side.asks, source.id) else {
+        return
+    }
+    if let Some(link) = ask.link {
+        if link.birth == key && option.unwrap_or(ask.due, 0) > l.now {
+            let child = clone(side.child)
+            tell(mut out, PlaceLink(take child, string.from(key), "", ask.parameter))
+        }
+    }
+}
+
+// The ingress names a holder on this host by its transfer number. This launcher
+// passes no stream between two children, so such a holder takes no link: the
+// caller dials the public route if it allowed for that.
+fn link_found(mut l: State, ticket: u64, answer: Bytes, mut out: List[Action]) {
+    let Some(source) = link_of(l, ticket) else {
+        return
+    }
+    let Some(take held) = map.remove(mut l.places, source.op) else {
+        return
+    }
+    let mut side = take held
+    if let Some(ask) = map.remove(mut side.asks, source.id) {
+        let same_pack = match ask.link {
+            Some(link) => link.policy == LINK_SAME_PACK,
+            None => false,
+        }
+        let local = list.len(answer) == 10 && list.starts_with(answer, b"\x00\x01")
+        if answer == b"\x00\x00" || local && same_pack {
+            let body = places_answer(source.id, 0, b"\x00")
+            list.push(mut out, AnswerPlaces(source.op, take body))
+        } else {
+            places_refuse(source.op, source.id, link_refusal(answer), mut out)
+        }
+    }
+    map.insert(mut l.places, source.op, take side)
+}
+
 // The status, the binding, then rights, validity and credits. What follows
 // names the caller and the target and is for this launcher alone.
 const CONFIRMED_BYTES: u64 = 1 + BINDING_BYTES + 12
 
-fn entry_of(body: Bytes) -> Option[String] {
+// The target group and its entry.
+fn target_of(body: Bytes) -> Option[(launcher.Group, String)] {
     let mut at = CONFIRMED_BYTES + 8 + 41 + 8
     if at > list.len(body) {
         return None
@@ -326,7 +810,10 @@ fn entry_of(body: Bytes) -> Option[String] {
     if at != list.len(body) || string.byte_len(texts[1]) == 0 {
         return None
     }
-    list.pop(mut texts)
+    let entry = list.pop(mut texts)?
+    let name = list.pop(mut texts)?
+    let incarnation = u64_at(body, CONFIRMED_BYTES + 8 + 41)
+    Some((launcher.Group(name: take name, incarnation), take entry))
 }
 
 fn confirm(
@@ -339,7 +826,7 @@ fn confirm(
     if list.len(body) < CONFIRMED_BYTES {
         return STATUS_UNAVAILABLE
     }
-    let Some(take entry) = entry_of(body) else {
+    let Some((take target, take entry)) = target_of(body) else {
         return STATUS_UNAVAILABLE
     }
     let rights = u32_at(body, 66)
@@ -370,6 +857,10 @@ fn confirm(
     if list.len(side.held) >= PLACES_HELD {
         return STATUS_BUSY
     }
+    let mut birth: Inline[u8, 41] = [0; 41]
+    for at in 0u64 .. 41 {
+        birth[at] = body[CONFIRMED_BYTES + 8 + at]
+    }
     list.push(
         mut side.held,
         Confirmed(
@@ -377,10 +868,34 @@ fn confirm(
             binding: clone(binding),
             rights,
             expires: now + int.widen(validity) * 1000000,
+            generation: u64_at(body, CONFIRMED_BYTES),
+            birth,
+            target: take target,
             entry: take entry,
         ),
     )
     0
+}
+
+fn withdrawn_from(grant: (u64, u64), generation: u64, grants: List[u64]) -> bool {
+    grant.0 == generation && list.contains(grants, grant.1)
+}
+
+// Tells the Catalog of each withdrawal that no running call holds back.
+fn drain_withdrawals(mut l: State, mut out: List[Action]) {
+    let mut held: List[Withdrawal] = list.new()
+    for take w in replace(mut l.withdrawals, list.new()) {
+        let mut running = false
+        for (_, sent) in l.sent_calls {
+            running = running || withdrawn_from(sent.grant, w.generation, w.grants)
+        }
+        if running {
+            list.push(mut held, take w)
+        } else {
+            tell(mut out, PlacesDrained(w.sequence))
+        }
+    }
+    l.withdrawals = take held
 }
 
 // Every holder of a withdrawn grant loses it here, before the Catalog hears
@@ -418,7 +933,18 @@ fn places_withdrawn(
             map.insert(mut l.places, op, take side)
         }
     }
-    tell(mut out, PlacesDrained(sequence))
+    let mut refused: List[CallSource] = list.new()
+    for call in l.queued_calls {
+        if withdrawn_from(call.grant, generation, grants) {
+            list.push(mut refused, call.source)
+        }
+    }
+    for source in refused {
+        let _ = unqueue_call(mut l, source.op, source.id)
+        answer_call(mut l, source, STATUS_DENIED, b"", mut out)
+    }
+    list.push(mut l.withdrawals, Withdrawal(sequence, generation, grants: clone(grants)))
+    drain_withdrawals(mut l, mut out)
 }
 
 // The monotonic time at which the next unanswered ask lapses.
@@ -450,7 +976,7 @@ pub fn passed(mut l: State, now: u64) -> List[Action] {
     for (op, id) in late {
         if let Some(take held) = map.remove(mut l.places, op) {
             let mut side = take held
-            drop_ask(mut side, op, id, mut out)
+            drop_ask(mut l, mut side, op, id, mut out)
             map.insert(mut l.places, op, take side)
         }
     }

@@ -44,6 +44,8 @@ pub type Report: send =
     | StreamClosed(u64, bool)
     | CommandWritten(u64)
     | CommandUnsent(u64)
+    // The number of a Places call its target's command queue had no room for.
+    | CallUnsent(u64)
     | IngressNoticed(Bytes)
     // The transfer number a Front went out under. 0 when its process had gone.
     | FrontSent(u64, u64)
@@ -106,7 +108,12 @@ pub opaque type State {
     places: Map[u64, PlacesSide],
     places_serial: u64,
     // The newest withdrawal fence of each namespace generation.
-    fences: Map[u64, u64]
+    fences: Map[u64, u64],
+    // Zero of this process's clock on the host's, which other processes read.
+    origin: Option[u64],
+    queued_calls: List[PlacesCall],
+    sent_calls: Map[u64, SentCall],
+    withdrawals: List[Withdrawal]
 }
 
 const INSTALL_ANSWER_BYTES: u64 = 16
@@ -127,6 +134,10 @@ pub fn initial() -> State {
         places: map.new(),
         places_serial: 0,
         fences: map.new(),
+        origin: None,
+        queued_calls: list.new(),
+        sent_calls: map.new(),
+        withdrawals: list.new(),
     )
 }
 
@@ -824,6 +835,7 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
             take outcome,
         ) => cutover_events(mut l, Answer(clone(child), take token, take outcome), mut out),
         PlaceMailboxDepth(_, _) | PlaceHistory(_, _) => (),
+        PlaceCalled(serial, body) => place_called(mut l, op, serial, body, mut out),
         take other => {
             match other {
                 PlaceDeposed(..) | PlaceStoreMismatch(..) => {
@@ -847,6 +859,7 @@ fn replied(mut l: State, op: u64, take reply: runner.HostReply, mut out: List[Ac
 
 fn close_stream(mut l: State, op: u64, clean: bool, mut out: List[Action]) {
     places_lost(mut l, op, mut out)
+    target_lost(mut l, op, mut out)
     if let Some(take held) = take_run(mut l, op) {
         let mut run = take held
         run.closed = true
@@ -895,10 +908,12 @@ fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
                 }
             }
             move_front(mut l, child.group, mut out)
+            group_serves(mut l, child.group, mut out)
         },
         CommandUnsent(op) => if let Some(take child) = child_of(l, op) {
             refused_command(mut out, child, "the child does not read its commands")
         },
+        CallUnsent(serial) => settle_call(mut l, serial, STATUS_UNAVAILABLE, b"", mut out),
         IngressNoticed(notice) => ingress_noticed(mut l, notice, mut out),
         FrontSent(op, number) => front_sent(mut l, op, number, mut out),
         ListenerBound(id, answer) => listener_bound(mut l, id, answer, mut out),
@@ -1241,6 +1256,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             move_front(mut l, g, mut out)
             drop_listener(mut l, g, mut out)
             let _ = map.remove(mut l.groups, g)
+            release_calls(mut l, g, Refuse(STATUS_UNAVAILABLE), mut out)
             for c in group_children(l, g) {
                 stop(mut l, c, mut out)
             }
@@ -1248,6 +1264,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         },
         Retire(take g) => {
             let children = group_children(l, g)
+            release_calls(mut l, g, Refuse(STATUS_GONE), mut out)
             if map.contains(l.groups, g) {
                 map.insert(mut l.groups, clone(g), true)
                 supervision.clear_front(mut l.supervisor, g)
@@ -1292,6 +1309,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         SelectServing(c, cut) => if map.get(l.groups, c.group) == Some(false) {
             let _ = supervision.select_front(mut l.supervisor, c, cut)
             move_front(mut l, c.group, mut out)
+            group_serves(mut l, c.group, mut out)
         },
         CutoverAck(take c, a) => {
             let _ = supervision.cutover(mut l.supervisor, Ack(take c, a))
@@ -1335,6 +1353,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             }
             let order = ingress_order(INGRESS_FOUND, answer, string.as_bytes(key))
             list.push(mut out, OrderIngress(take order))
+            call_found(mut l, key, finding, mut out)
         },
         PlacesAnswered(c, id, body) => places_answered(mut l, c, id, body, mut out),
         PlacesWithdrawn(
@@ -1355,6 +1374,8 @@ const INGRESS_FOUND: u8 = 3
 
 const INGRESS_ROUTES: u8 = 4
 
+const INGRESS_LINK: u8 = 5
+
 const INGRESS_REFUSED: u8 = 2
 
 const INGRESS_WITHDRAWN: u8 = 3
@@ -1365,6 +1386,8 @@ const INGRESS_SOUGHT: u8 = 5
 
 const INGRESS_FRONT_CAPACITY: u8 = 6
 
+const INGRESS_LINKED: u8 = 8
+
 fn ingress_order(kind: u8, word: u64, rest: Bytes) -> Bytes {
     let mut order: Bytes = list.with_capacity(9 + list.len(rest))
     std.codec.put_u8(mut order, kind)
@@ -1373,7 +1396,8 @@ fn ingress_order(kind: u8, word: u64, rest: Bytes) -> Bytes {
     take order
 }
 
-// Only an ordinary seek, ticket 0, asks the Catalog for its key.
+// An ordinary seek has ticket 0. Any other ticket is a link's, and only the
+// link that it still belongs to may wake its birth.
 fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
     let mut at = 0u64
     let Ok(kind) = std.codec.take_u8(notice, mut at) else {
@@ -1396,11 +1420,20 @@ fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
         front_gone(mut l, ticket, Some((requested, available)), mut out)
         return
     }
-    if kind != INGRESS_SOUGHT || ticket != 0 {
+    let rest = list.slice(notice, at, list.len(notice))
+    if kind == INGRESS_LINKED {
+        link_found(mut l, ticket, rest, mut out)
         return
     }
-    if let Ok(take key) = string.from_utf8(clone(list.slice(notice, at, list.len(notice)))) {
-        tell(mut out, PlaceSought(take key))
+    if kind != INGRESS_SOUGHT {
+        return
+    }
+    if let Ok(take key) = string.from_utf8(clone(rest)) {
+        if ticket == 0 {
+            tell(mut out, PlaceSought(take key))
+        } else {
+            link_sought(l, ticket, key, mut out)
+        }
     }
 }
 
@@ -1992,6 +2025,7 @@ pub fn serve(
         read_custody,
     )
     let mut l = initial()
+    l.origin = runner.lifecycle_origin(c)
     let mut sides: Map[u64, ChildSide] = map.new()
     let mut running = true
     while running {
@@ -2101,9 +2135,17 @@ pub fn serve(
                     },
                     Write(op, take sent) => if let Some(side) = map.get(sides, op) {
                         if let Some(commands) = side.commands {
+                            let unsent = match sent {
+                                HostPlaceCall(serial, ..) => Some(CallUnsent(serial)),
+                                // The call still ends at its own deadline.
+                                HostPlaceCancel(_) => None,
+                                _ => Some(CommandUnsent(op)),
+                            }
                             if result.is_err(channel.try_send(commands, take sent)) {
-                                for take more in reported(mut l, CommandUnsent(op)) {
-                                    list.push(mut next, take more)
+                                if let Some(take report) = take unsent {
+                                    for take more in reported(mut l, take report) {
+                                        list.push(mut next, take more)
+                                    }
                                 }
                             }
                         }

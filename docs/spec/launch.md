@@ -3777,7 +3777,15 @@ The Catalog confirms a claim, and the launcher holds each confirmation until it 
 across a Catalog restart. A call, delegation or withdrawal must repeat a held confirmation
 exactly: parameter, generation, birth, grant and fence. Any other is `Denied` without reaching
 the Catalog, and calls never reach it. The launcher keeps the time limit itself. When a limit
-passes, a claim answers `Deadline`, and a delegation or withdrawal answers `InDoubt`.
+passes, a claim answers `Deadline`, and a delegation or withdrawal answers `InDoubt`. A call
+answers `Deadline` if it never left the launcher and `InDoubt` if it did.
+
+The launcher sends a call to the selected serving child of the birth's group once that child's
+Store is accepted, with the caller's birth from the confirmation. With no such child,
+`RunningOnly` answers `Unavailable`. `Wake` sends the Catalog one `PlacesWake(group)` and holds
+the call. `PlaceFound` with `Unregistered` answers it `Gone`, and with `Unwakeable`
+`Unavailable`. A target has at most 16 unanswered calls, and the next one answers `Busy`. A
+target that ends leaves its unanswered calls `InDoubt`.
 
 Every withdrawal and every new Catalog tenure raises the durable fence of its namespace
 generation. The Catalog gives the launcher the new fence and the withdrawn grants. The
@@ -3792,7 +3800,9 @@ checks that `reach.place` lies inside `p`'s scope and that `reach.base` equals t
 issued for that birth byte for byte, all before the Front directory is consulted. A
 failed check answers `Denied`, so a forged `Reach` naming a live sibling never reaches the
 directory. The directory picks the carrier, never an address. A remote, unresolved or
-moving holder answers `Public`, and the caller dials `reach.base` as before. `PlaceWire`
+moving holder answers `Public`, and the caller dials `reach.base` as before. The Hirsel
+launcher joins no two children yet, so a holder on the same host answers `Public` under
+`SamePack` and `Unavailable` under `AnyHostLink`. `PlaceWire`
 is a resource with no constructor or codec. It is the authority for its link's frames:
 `places.send(w, frame)` and `places.recv(w)` take only the link. Dropping it closes the
 link, and the peer's next receive answers `Gone`. `places.split(take w)` returns
@@ -4767,8 +4777,8 @@ about a key under which no Place is live, and the launcher relays it to the cata
 as `PlaceSought(key)`. The host answers `PlaceFound(key, finding)`, which the launcher
 orders as `Found(3, finding, key)`: 1 no Place is registered under the key, 2 the host
 does not wake the Place, 3 the host is waking it. For a non-PublicOnly `0c` the Catalog admitted, the launcher orders
-`Link(5, ticket, end_ns, key)`. Its key is the target's birth, and its ticket is never
-reused on an ingress. On a cold birth the directory sends `Sought(5, ticket, key)`
+`Link(5, ticket, end_ns, key)`. Its key is the target's birth, `end_ns` is on the host's
+monotonic clock, and its ticket is never reused on an ingress. On a cold birth the directory sends `Sought(5, ticket, key)`
 with the nonzero link ticket. The launcher checks the live request, birth and
 deadline before sending `PlaceLink(child, key, parameter, position)` to the host.
 The host checks the serving grant and class before looking up or waking the birth.

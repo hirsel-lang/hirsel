@@ -98,11 +98,15 @@ fn seen(actions: List[Action]) -> String {
                 PlacesAsked(_, n, _, _) => "asked-\(n)",
                 PlacesCancelled(_, n) => "cancelled-\(n)",
                 PlacesDrained(sequence) => "drained-\(sequence)",
+                PlacesWake(g) => "wake-\(g.name)-\(g.incarnation)",
+                PlaceLink(_, key, _, position) => "link-\(key)-\(position)",
                 _ => "event",
             },
             Resolve(op, _) => "resolve-\(op)",
             Run(op, _) => "run-\(op)",
             SignalProcess(op, kill) => "signal-\(op)-\(kill)",
+            Write(op, HostPlaceCall(..)) => "call-\(op)",
+            Write(op, HostPlaceCancel(_)) => "uncall-\(op)",
             Write(op, _) => "write-\(op)",
             DrainStream(op) => "drain-\(op)",
             OrderIngress(order) => "ingress-\(order:x)",
@@ -556,15 +560,30 @@ fn confirmed(
 }
 
 fn confirmed_as(mut l: State, op: u64, id: u64, binding: Bytes, status: u8) -> Result[(), String] {
+    confirmed_for(mut l, op, id, binding, 5, status)
+}
+
+fn confirmed_for(
+    mut l: State,
+    op: u64,
+    id: u64,
+    binding: Bytes,
+    rights: u64,
+    status: u8,
+) -> Result[(), String] {
     let ask = places_ask(22, id, 5000, word(0))
     expect(reported(mut l, PlacesFrame(op, take ask)), "asked-\(id)")?
-    let answer: launcher.Request = PlacesAnswered(child(1), id, found_reference(binding, 5, 1000))
+    let answer: launcher.Request = PlacesAnswered(
+        child(1),
+        id,
+        found_reference(binding, rights, 1000),
+    )
     let mut want: Bytes = [128]
     list.append(mut want, word(id))
     list.push(mut want, status)
     if status == 0 {
         list.append(mut want, binding)
-        list.append(mut want, packed([(4, 5), (4, 1000), (4, 2)]))
+        list.append(mut want, packed([(4, rights), (4, 1000), (4, 2)]))
     }
     expect(asked(mut l, take answer), "answer-\(op)-\(want:x)")
 }
@@ -644,4 +663,301 @@ fn a_late_place_answer_reaches_nobody() -> Result[(), String] {
     expect(reported(mut l, PlacesFrame(op, places_ask(22, 4, 40, word(0)))), "asked-4")?
     expect(reported(mut l, PlacesClosed(op)), "cancelled-4 unplace-\(op)")?
     expect(asked(mut l, PlacesAnswered(child(1), 4, [4])), "")
+}
+
+// The group that every reference in these laws names.
+fn room() -> launcher.Group {
+    launcher.Group(name: "room", incarnation: 9)
+}
+
+fn room_child() -> launcher.Child {
+    launcher.Child(group: room(), role: Serving(1))
+}
+
+// It serves with its Store accepted, so only the selection is missing.
+fn room_ready(mut l: State) -> Result[u64, String] {
+    let _ = asked(mut l, Bind(room(), "", ""))
+    let mut launch = serving(1, 0, None)
+    launch.group = room()
+    let op = running(mut l, take launch)?
+    let _ = reported(mut l, ChildReplied(op, PlaceOpened(ready())))
+    let _ = asked(mut l, Command(room_child(), HostStoreAccepted))
+    expect(reported(mut l, CommandWritten(op)), "")?
+    Ok(op)
+}
+
+fn room_selected(mut l: State) -> List[Action] {
+    let mut out: List[Action] = list.new()
+    for take action in asked(mut l, SelectServing(room_child(), 1)) {
+        match action {
+            AttachFront(..) => (),
+            _ => list.push(mut out, take action),
+        }
+    }
+    take out
+}
+
+// A serving room, and a caller that may call and wake it under grant 11.
+fn caller_and_room(mut l: State) -> Result[(u64, u64), String] {
+    l.origin = Some(1000)
+    let op = placed(mut l, 1)?
+    confirmed_for(mut l, op, 1, reference(11, 2), 7, 0)?
+    let room = room_ready(mut l)?
+    expect(room_selected(mut l), "")?
+    Ok((op, room))
+}
+
+fn call_ask(id: u64, left: u64, grant: u64, start: u8, input: Bytes) -> Bytes {
+    let mut rest = reference(grant, 2)
+    list.push(mut rest, start)
+    list.append(mut rest, word(list.len(input)))
+    list.append(mut rest, input)
+    places_ask(23, id, left, rest)
+}
+
+fn called(mut l: State, op: u64, id: u64, left: u64) -> Result[u64, String] {
+    for action in reported(mut l, PlacesFrame(op, call_ask(id, left, 11, 0, b"in"))) {
+        if let Write(_, HostPlaceCall(serial, ..)) = action {
+            return Ok(serial)
+        }
+    }
+    Error("the call did not reach its target")
+}
+
+fn answered_with(op: u64, id: u64, status: u8, payload: Bytes) -> String {
+    let mut want: Bytes = [128]
+    list.append(mut want, word(id))
+    list.push(mut want, status)
+    list.append(mut want, payload)
+    "answer-\(op)-\(want:x)"
+}
+
+@test
+fn a_place_call_carries_its_confirmed_caller() -> Result[(), String] {
+    let mut l = hosted()
+    let (op, room) = caller_and_room(mut l)?
+    expect(passed(mut l, 500), "")?
+    let sent = reported(mut l, PlacesFrame(op, call_ask(2, 40, 11, 0, b"in")))
+    expect(sent, "call-\(room)")?
+    let Write(_, HostPlaceCall(first, generation, birth, entry, end_ns, input)) = sent[0] else {
+        return Error("no call")
+    }
+    let mut born: Inline[u8, 41] = [5; 41]
+    // The room reads the cutoff on the host's clock, whose zero is 1000 ns back.
+    if generation != 3 || birth != born || entry != "read" || end_ns != 40001500 || input != b"in" {
+        return Error("the room heard another caller, entry, cutoff or input")
+    }
+    let second = called(mut l, op, 3, 5000)?
+    if second <= first {
+        return Error("call numbers must rise")
+    }
+    // Nobody but the room answers its calls, and it answers each once.
+    expect(reported(mut l, ChildReplied(op, PlaceCalled(first, b"\x00no"))), "")?
+    let yes: Report = ChildReplied(room, PlaceCalled(first, b"\x00yes"))
+    expect(reported(mut l, take yes), answered_with(op, 2, 0, b"yes"))?
+    expect(reported(mut l, ChildReplied(room, PlaceCalled(first, b"\x00yes"))), "")?
+    // A status the protocol does not have cannot say what the call did.
+    let odd: Report = ChildReplied(room, PlaceCalled(second, b"\x63"))
+    expect(reported(mut l, take odd), refused_with(op, 3, 24))?
+    let third = called(mut l, op, 4, 5000)?
+    expect(reported(mut l, CallUnsent(third)), refused_with(op, 4, 5))
+}
+
+@test
+fn a_place_call_needs_its_grant_and_its_shape() -> Result[(), String] {
+    let mut l = hosted()
+    let (op, _) = caller_and_room(mut l)?
+    confirmed_for(mut l, op, 2, reference(12, 2), 5, 0)?
+    confirmed_for(mut l, op, 3, reference(13, 2), 4, 0)?
+    let mut long = call_ask(4, 5000, 11, 0, b"in")
+    list.push(mut long, 0)
+    let mut newer = reference(11, 3)
+    list.append(mut newer, packed([(1, 0), (8, 0)]))
+    let refused: List[
+        (Bytes, u8),
+    ] = [
+        (call_ask(4, 5000, 14, 0, b""), 4),
+        (places_ask(23, 4, 5000, newer), 4),
+        (call_ask(4, 5000, 12, 1, b""), 4),
+        (call_ask(4, 5000, 13, 0, b""), 4),
+        (call_ask(4, 5000, 11, 2, b""), 22),
+        (take long, 22),
+        (call_ask(4, 0, 11, 0, b""), 20),
+    ]
+    for (frame, status) in refused {
+        expect(reported(mut l, PlacesFrame(op, clone(frame))), refused_with(op, 4, status))?
+    }
+    // The same number is free again, and the grant without `Wake` does call.
+    expect(passed(mut l, 999999999), "")?
+    let _ = called(mut l, op, 4, 5000)?
+    expect(passed(mut l, 1000000000), "")?
+    expect(reported(mut l, PlacesFrame(op, call_ask(5, 5000, 11, 0, b""))), refused_with(op, 5, 4))
+}
+
+@test
+fn a_starting_call_waits_for_its_target() -> Result[(), String] {
+    let mut l = hosted()
+    l.origin = Some(1000)
+    let op = placed(mut l, 1)?
+    confirmed_for(mut l, op, 1, reference(11, 2), 7, 0)?
+    let asleep = call_ask(2, 5000, 11, 0, b"")
+    expect(reported(mut l, PlacesFrame(op, take asleep)), refused_with(op, 2, 5))?
+    let found = "ingress-03\(word(1):x)\(b"room":x)"
+    expect(reported(mut l, PlacesFrame(op, call_ask(2, 5000, 11, 1, b""))), "wake-room-9")?
+    let gone = asked(mut l, PlaceFound("room", Unregistered))
+    expect(gone, "\(found) \(refused_with(op, 2, 3))")?
+    expect(reported(mut l, PlacesFrame(op, call_ask(3, 40, 11, 1, b""))), "wake-room-9")?
+    expect(reported(mut l, PlacesFrame(op, call_ask(4, 5000, 11, 1, b""))), "wake-room-9")?
+    expect(reported(mut l, PlacesFrame(op, call_ask(5, 5000, 11, 1, b""))), "wake-room-9")?
+    expect(asked(mut l, PlaceFound("room", Waking)), "ingress-03\(word(3):x)\(b"room":x)")?
+    // Neither the call that ran out of time nor the cancelled one had any effect.
+    expect(passed(mut l, 40000000), refused_with(op, 3, 20))?
+    let mut cancel: Bytes = [11]
+    list.append(mut cancel, word(5))
+    expect(reported(mut l, PlacesFrame(op, take cancel)), refused_with(op, 5, 20))?
+    let room = room_ready(mut l)?
+    expect(room_selected(mut l), "call-\(room)")
+}
+
+@test
+fn a_withdrawal_waits_for_the_calls_it_ends() -> Result[(), String] {
+    let mut l = hosted()
+    let (op, room) = caller_and_room(mut l)?
+    let late = called(mut l, op, 2, 40)?
+    let other = called(mut l, op, 3, 5000)?
+    expect(asked(mut l, PlacesWithdrawn(5, 7, 3, [11])), "")?
+    // An unrelated withdrawal does not wait for them.
+    expect(asked(mut l, PlacesWithdrawn(6, 7, 4, [12])), "drained-6")?
+    // The caller stops waiting. The call still runs.
+    expect(passed(mut l, 40000000), "uncall-\(room) \(refused_with(op, 2, 24))")?
+    let mut cancel: Bytes = [11]
+    list.append(mut cancel, word(3))
+    expect(reported(mut l, PlacesFrame(op, take cancel)), "uncall-\(room)")?
+    let stopped: Report = ChildReplied(room, PlaceCalled(other, b"\x18"))
+    expect(reported(mut l, take stopped), refused_with(op, 3, 24))?
+    expect(reported(mut l, ChildReplied(room, PlaceCalled(late, b"\x18"))), "drained-5")?
+
+    // A call that never left is refused, and a lost target ends its own.
+    let mut m = hosted()
+    m.origin = Some(1000)
+    let from = placed(mut m, 1)?
+    confirmed_for(mut m, from, 1, reference(11, 2), 7, 0)?
+    let _ = reported(mut m, PlacesFrame(from, call_ask(2, 5000, 11, 1, b"")))
+    let drained = asked(mut m, PlacesWithdrawn(5, 7, 3, [11]))
+    expect(drained, "\(refused_with(from, 2, 4)) drained-5")?
+    let mut k = hosted()
+    let (caller, target) = caller_and_room(mut k)?
+    let _ = called(mut k, caller, 2, 5000)?
+    expect(asked(mut k, PlacesWithdrawn(5, 7, 3, [11])), "")?
+    let lost = seen(reported(mut k, StreamClosed(target, true)))
+    if !string.contains(lost, "\(refused_with(caller, 2, 24)) drained-5") {
+        return Error("a lost target kept its call: \(lost)")
+    }
+    Ok(())
+}
+
+const LAW_BIRTH: String = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+fn link_ask(id: u64, left: u64, policy: u8) -> Bytes {
+    let mut out: Bytes = [12]
+    list.append(mut out, packed([(8, id), (4, left)]))
+    list.append(mut out, string.as_bytes(LAW_BIRTH))
+    // The base, then parameter 40 with no prefix and its nine zeros.
+    list.append(mut out, word(4))
+    list.append(mut out, b"base")
+    list.append(mut out, packed([(8, 40), (8, 0), (8, 0), (1, 0)]))
+    list.push(mut out, policy)
+    take out
+}
+
+// The ticket of the ingress order for an admitted link.
+fn link_ordered(mut l: State, op: u64, id: u64, left: u64, policy: u8) -> Result[Bytes, String] {
+    expect(reported(mut l, PlacesFrame(op, link_ask(id, left, policy))), "asked-\(id)")?
+    let end = word(1000 + l.now + left * 1000000)
+    for action in asked(mut l, PlacesAnswered(child(1), id, [0])) {
+        if let OrderIngress(order) = action {
+            if order[0] == 5
+                && list.slice(order, 9, 17) == end
+                && list.slice(order, 17, list.len(order)) == string.as_bytes(LAW_BIRTH) {
+                return Ok(clone(list.slice(order, 1, 9)))
+            }
+        }
+    }
+    Error("the link was not ordered from the ingress")
+}
+
+fn link_notice(kind: u8, ticket: Bytes, rest: Bytes) -> Report {
+    let mut notice: Bytes = [kind]
+    list.append(mut notice, ticket)
+    list.append(mut notice, rest)
+    IngressNoticed(take notice)
+}
+
+@test
+fn a_place_link_is_admitted_before_it_is_looked_for() -> Result[(), String] {
+    let mut l = hosted()
+    l.origin = Some(1000)
+    let op = placed(mut l, 1)?
+    expect(reported(mut l, PlacesFrame(op, link_ask(1, 5000, 3))), refused_with(op, 1, 4))?
+    expect(reported(mut l, PlacesFrame(op, link_ask(1, 0, 1))), refused_with(op, 1, 20))?
+    for (
+        body,
+        status,
+    ) in [(b"\x04", 4u8), (b"\x03", 3u8), (b"\x16", 5u8), (b"", 5u8), (b"\x00\x00", 5u8)] {
+        expect(reported(mut l, PlacesFrame(op, link_ask(1, 5000, 1))), "asked-1")?
+        let refused = asked(mut l, PlacesAnswered(child(1), 1, clone(body)))
+        expect(refused, refused_with(op, 1, status))?
+    }
+    // The public route alone needs no holder.
+    expect(reported(mut l, PlacesFrame(op, link_ask(1, 5000, 0))), "asked-1")?
+    let public = asked(mut l, PlacesAnswered(child(1), 1, [0]))
+    expect(public, answered_with(op, 1, 0, b"\x00"))?
+    let mut cancel: Bytes = [11]
+    list.append(mut cancel, word(1))
+    expect(reported(mut l, PlacesFrame(op, link_ask(1, 5000, 1))), "asked-1")?
+    let stopped = reported(mut l, PlacesFrame(op, take cancel))
+    expect(stopped, "cancelled-1 \(refused_with(op, 1, 20))")
+}
+
+@test
+fn a_place_link_takes_the_answer_of_its_own_ticket() -> Result[(), String] {
+    let mut l = hosted()
+    l.origin = Some(1000)
+    let op = placed(mut l, 1)?
+    let birth = string.as_bytes(LAW_BIRTH)
+    let first = link_ordered(mut l, op, 1, 5000, 1)?
+    expect(asked(mut l, PlacesAnswered(child(1), 1, [4])), "")?
+    // Only the live link wakes its birth, and no other.
+    expect(reported(mut l, link_notice(5, first, birth)), "link-\(LAW_BIRTH)-40")?
+    expect(reported(mut l, link_notice(5, first, b"notes")), "")?
+    expect(reported(mut l, link_notice(5, word(900), birth)), "")?
+    expect(reported(mut l, link_notice(8, word(900), b"\x00\x00")), "")?
+    let public = answered_with(op, 1, 0, b"\x00")
+    expect(reported(mut l, link_notice(8, first, b"\x00\x00")), public)?
+    expect(reported(mut l, link_notice(8, first, b"\x00\x00")), "")?
+    expect(reported(mut l, link_notice(5, first, birth)), "")?
+    // This launcher joins no two children, so a holder on this host is reached
+    // by the public route, or not at all.
+    let local = b"\x00\x01\x07\x00\x00\x00\x00\x00\x00\x00"
+    for (
+        policy,
+        answer,
+        want,
+    ) in [
+        (1u8, clone(local), answered_with(op, 2, 0, b"\x00")),
+        (2u8, clone(local), refused_with(op, 2, 5)),
+        (2u8, b"\x03", refused_with(op, 2, 3)),
+        (1u8, b"\x0a", refused_with(op, 2, 10)),
+        (1u8, b"\x63", refused_with(op, 2, 5)),
+    ] {
+        let ticket = link_ordered(mut l, op, 2, 5000, policy)?
+        if ticket == first {
+            return Error("a ticket was reused")
+        }
+        expect(reported(mut l, link_notice(8, ticket, answer)), want)?
+    }
+    let late = link_ordered(mut l, op, 3, 40, 1)?
+    expect(passed(mut l, 40000000), refused_with(op, 3, 20))?
+    expect(reported(mut l, link_notice(5, late, birth)), "")?
+    expect(reported(mut l, link_notice(8, late, b"\x00\x00")), "")
 }
