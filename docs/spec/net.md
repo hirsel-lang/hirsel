@@ -1481,6 +1481,9 @@ nothing and waits only as NET-1's queries do.
 The host receives into a slot and copies the payload to the caller's `buf` at delivery, so a
 slot is never lent to program memory. A slot returns to the pool once every datagram in it has
 been delivered.
+The Edge's inherited UDP socket gets a pool of 64 slots of 2,048 bytes at its first receive,
+charged to the receiving task. If that task cannot pay, the socket still serves, one datagram
+per receive.
 The first 256 bytes of each slot are reserved for the host's per-record header (the source
 address, the control messages, and the record's length and cursor, NET-17); the rest is the
 slot's payload room. When `slot_bytes` is 65,792 the payload room is 65,536. That is more
