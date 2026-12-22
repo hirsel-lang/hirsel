@@ -55,8 +55,11 @@ its throughput. Only `mixed` and `lab-mixed` runs write the trace described here
 ## Running a case
 
 ```sh
-DRIVER --scenario scenario.json --case budget --trace trace.json
+DRIVER --scenario scenario.json --case budget --trace trace.json [--server-address 127.0.0.2]
 ```
+
+`--server-address` is where the server binds and what the client connects to. A
+driver that runs both peers in one process needs it to use an emulated path.
 
 Exit 0 means the trace is complete. Exit 3 means the case does not apply
 to this transport, as with packet loss on a carrier that has no packets. Any
@@ -107,6 +110,41 @@ its request with the end of the stream and reads the reply to its end. Request
 `n` uses the bytes of stream `n`, its reply those of stream `n + 128`. The
 timeout runs from the due time. A call that could not be sent before its timeout
 is `missed`.
+
+## The path
+
+[`../link`](../link/main.hirsel) measures a path over TCP before a run and prints
+the four fields of `link`. Build it once, start `serve` at the server's address,
+then `probe` from the client:
+
+```sh
+hirsel build tools/perf/portable/link --release --grant Args --grant Stdout --grant Stderr \
+  --grant Tasks --grant Clock \
+  --grant 'Net=Listen 0.0.0.0/0 1-65535;Connect 0.0.0.0/0 1-65535' -o link
+./link serve 127.0.0.2:47811 &
+./link probe 127.0.0.2:47811 > link.json
+```
+
+It takes about 20 s, and `serve` returns after one probe. It counts payload, so a
+1 Gbit/s link reads as about 956 Mbit/s.
+
+A private network namespace emulates the 150 ms, 1 Gbit/s path on one machine.
+Traffic to 127.0.0.2 is the way up and traffic to 127.0.0.1 the way down. In a
+root shell from `sudo unshare -n`, whose settings vanish with it:
+
+```sh
+ip link set lo mtu 1500 up
+ethtool -K lo tso off gso off gro off
+tc qdisc add dev lo root handle 1: prio bands 3
+tc qdisc add dev lo parent 1:1 handle 11: netem delay 75ms rate 1gbit limit 200000
+tc qdisc add dev lo parent 1:2 handle 12: netem delay 75ms rate 1gbit limit 200000
+tc filter add dev lo parent 1: protocol ip u32 match ip dst 127.0.0.2/32 flowid 1:1
+tc filter add dev lo parent 1: protocol ip u32 match ip dst 127.0.0.1/32 flowid 1:2
+```
+
+Run the probe and the driver there as an ordinary user, and name the medium
+`emulated-wan`. The queues are deep enough that they drop nothing. `tc -s qdisc
+show dev lo` shows whether that held.
 
 ## The trace
 

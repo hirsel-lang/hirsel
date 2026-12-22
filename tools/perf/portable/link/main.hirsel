@@ -1,0 +1,316 @@
+// link serve ADDR   answers one probe
+// link probe ADDR   prints the path to a serving peer, which the judge needs for a real run
+//
+// Measures the path a run will use, over TCP and between the same two addresses. Rates are
+// counted where bytes arrive, over many connections, because one connection's window cannot
+// fill a long path.
+
+const CONNECTIONS: u64 = 32
+
+const ECHOES: u64 = 21
+
+const WARM_NS: u64 = 3000000000
+
+const COUNT_NS: u64 = 5000000000
+
+const GRACE_NS: u64 = 30000000000
+
+const CHUNK: u64 = 262144
+
+const TASK_BYTES: u64 = 4194304
+
+const ECHO: u8 = 101u8
+
+const UP: u8 = 117u8
+
+const DOWN: u8 = 100u8
+
+const QUIT: u8 = 113u8
+
+type Side: send {
+    from: ReadHalf,
+    to: WriteHalf,
+    c: Clock
+}
+
+fn refused(what: String, e: NetError) -> String {
+    let why = match e {
+        Denied => "not granted",
+        Refused => "refused",
+        Unreachable => "unreachable",
+        InUse => "address in use",
+        Reset => "reset",
+        TimedOut => "timed out",
+        Other(code) => "error \((int.widen(code): u64))",
+        _ => "network failure",
+    }
+    "\(what): \(why)"
+}
+
+fn never_sent(e: std.net.SendError) -> String {
+    match e.cause {
+        Network(why) => refused("cannot send", why),
+        ShortWrite => "a short write",
+    }
+}
+
+/// Reads until the end, the count's end plus grace, or an error, and returns the bytes that
+/// came in the counted time.
+fn count(mut r: ReadHalf, c: Clock, past_end: bool) -> Result[u64, String] waits {
+    let t0 = host.mono_ns(c)
+    let first = t0 + WARM_NS
+    let last = first + COUNT_NS
+    let mut buf: Bytes = list.with_capacity(CHUNK)
+    let mut n = 0u64
+    loop {
+        list.clear(mut buf)
+        let got = host.recv_bounded(mut r, mut buf, CHUNK, At(c, last + GRACE_NS))
+            ?=> |e| refused("the transfer failed", e)
+        let now = host.mono_ns(c)
+        if got == 0 {
+            return if now >= last {
+                Ok(n)
+            } else {
+                Error("the transfer ended early")
+            }
+        }
+        if now >= first && now < last {
+            n += got
+        }
+        if now >= last && !past_end {
+            return Ok(n)
+        }
+    }
+}
+
+/// Sends until the count is over at the other end, or until that end leaves.
+fn fill(mut w: WriteHalf, c: Clock, extra_ns: u64) waits {
+    let stop = host.mono_ns(c) + WARM_NS + COUNT_NS + extra_ns
+    let mut chunk: Bytes = list.with_capacity(CHUNK)
+    for _ in 0u64 .. CHUNK {
+        list.push(mut chunk, 0u8)
+    }
+    while host.mono_ns(c) < stop {
+        if let Error(_) = std.net.send_all(mut w, chunk, b"", At(c, stop + GRACE_NS)) {
+            return
+        }
+    }
+}
+
+fn number(n: u64) -> Bytes {
+    let mut out: Bytes = list.new()
+    for i in 0u64 .. 8 {
+        list.push(mut out, int.truncate(n >> (8 * i)))
+    }
+    out
+}
+
+fn numbered(b: Bytes) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. 8 {
+        n = n | (int.widen(b[i]) << (8 * i))
+    }
+    n
+}
+
+fn echo(take s: Side) waits {
+    let Side(from: take from, to: take to, c) = take s
+    let mut r = take from
+    let mut w = take to
+    let mut buf: Bytes = list.with_capacity(16)
+    loop {
+        list.clear(mut buf)
+        match host.recv_bounded(mut r, mut buf, 16, At(c, host.mono_ns(c) + GRACE_NS)) {
+            Ok(0) => return,
+            Ok(_) => {},
+            Error(_) => return,
+        }
+        if let Error(_) = std.net.send_all(mut w, buf, b"", At(c, host.mono_ns(c) + GRACE_NS)) {
+            return
+        }
+    }
+}
+
+fn sink(take s: Side) waits {
+    let Side(from: take from, to: take to, c) = take s
+    let mut r = take from
+    let mut w = take to
+    if let Ok(n) = count(mut r, c, true) {
+        let _ = std.net.send_all(mut w, number(n), b"", At(c, host.mono_ns(c) + GRACE_NS))
+    }
+}
+
+fn source(take s: Side) waits {
+    let Side(from: take _, to: take to, c) = take s
+    let mut w = take to
+    fill(mut w, c, 2000000000u64)
+}
+
+/// Answers one probe, then returns.
+fn serve(n: Net, tasks: Tasks, c: Clock, at: Addr) -> Result[(), String] waits {
+    let (take listening, _) = host.listen(n, at, 64) ?=> |e| refused("cannot listen", e)
+    let mut listener = take listening
+    let mut jobs: List[Task[()]] = list.new()
+    loop {
+        let (take socket, _) = host.accept(mut listener, Never) ?=> |e| refused("cannot accept", e)
+        let (take from, take to) = net.split(take socket)
+        let mut r = take from
+        let mut ask: Bytes = list.new()
+        let until: Until = At(c, host.mono_ns(c) + GRACE_NS)
+        if !(std.net.read_exact(mut r, mut ask, 1, until) ?=> |e| refused("no request", e)) {
+            continue
+        }
+        let s = Side(from: take r, to: take to, c: c)
+        if ask[0] == ECHO {
+            list.push(mut jobs, task.spawn(tasks, bytes TASK_BYTES, take s, echo))
+        } else if ask[0] == UP {
+            list.push(mut jobs, task.spawn(tasks, bytes TASK_BYTES, take s, sink))
+        } else if ask[0] == DOWN {
+            list.push(mut jobs, task.spawn(tasks, bytes TASK_BYTES, take s, source))
+        } else if ask[0] == QUIT {
+            break
+        } else {
+            return Error("an unknown request")
+        }
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        task.join(take job) ?=> |_| "a transfer failed"
+    }
+    Ok(())
+}
+
+fn open(n: Net, c: Clock, at: Addr) -> Result[Side, String] waits {
+    let until: Until = At(c, host.mono_ns(c) + GRACE_NS)
+    let socket = host.connect(n, at, until) ?=> |e| refused("cannot connect", e)
+    let (take from, take to) = net.split(take socket)
+    Ok(Side(from: take from, to: take to, c: c))
+}
+
+fn request(mut w: WriteHalf, c: Clock, what: u8) -> Result[(), String] waits {
+    let until: Until = At(c, host.mono_ns(c) + GRACE_NS)
+    std.net.send_all(mut w, [what], b"", until) ?=> |e| never_sent(e)
+    Ok(())
+}
+
+fn upload(take s: Side) -> Result[u64, String] waits {
+    let Side(from: take from, to: take to, c) = take s
+    let mut r = take from
+    let mut w = take to
+    request(mut w, c, UP)?
+    fill(mut w, c, 1000000000u64)
+    drop(take w)
+    let mut out: Bytes = list.new()
+    let whole = std.net.read_exact(mut r, mut out, 8, At(c, host.mono_ns(c) + GRACE_NS))
+        ?=> |e| refused("no count came back", e)
+    if whole {
+        Ok(numbered(out))
+    } else {
+        Error("no count came back")
+    }
+}
+
+fn download(take s: Side) -> Result[u64, String] waits {
+    let Side(from: take from, to: take to, c) = take s
+    let mut r = take from
+    let mut w = take to
+    request(mut w, c, DOWN)?
+    count(mut r, c, false)
+}
+
+fn rate(n: Net, tasks: Tasks, c: Clock, at: Addr, ask: u8) -> Result[u64, String] waits {
+    // Every connection is up before the first one counts, so they all count at once.
+    let mut sides: List[Side] = list.new()
+    for _ in 0u64 .. CONNECTIONS {
+        list.push(mut sides, open(n, c, at)?)
+    }
+    let mut jobs: List[Task[Result[u64, String]]] = list.new()
+    while let Some(take s) = list.pop(mut sides) {
+        let job = if ask == UP {
+            task.spawn(tasks, bytes TASK_BYTES, take s, upload)
+        } else {
+            task.spawn(tasks, bytes TASK_BYTES, take s, download)
+        }
+        list.push(mut jobs, take job)
+    }
+    let mut n = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        n += (task.join(take job) ?=> |_| "a transfer failed")?
+    }
+    Ok(n * 8 / (COUNT_NS / 1000000000))
+}
+
+fn round_trip_us(n: Net, c: Clock, at: Addr) -> Result[u64, String] waits {
+    let Side(from: take from, to: take to, c: _) = open(n, c, at)?
+    let mut r = take from
+    let mut w = take to
+    request(mut w, c, ECHO)?
+    let mut times: List[u64] = list.new()
+    for _ in 0u64 .. ECHOES {
+        let t = host.mono_ns(c)
+        let until: Until = At(c, t + GRACE_NS)
+        std.net.send_all(mut w, b"x", b"", until) ?=> |e| never_sent(e)
+        let mut back: Bytes = list.new()
+        if !(std.net.read_exact(mut r, mut back, 1, until) ?=> |e| refused("no echo", e)) {
+            return Error("no echo")
+        }
+        list.push(mut times, (host.mono_ns(c) - t) / 1000)
+    }
+    list.sort_ordered(mut times)
+    Ok(times[ECHOES / 2])
+}
+
+fn probe(n: Net, tasks: Tasks, c: Clock, at: Addr) -> Result[String, String] waits {
+    let rtt = round_trip_us(n, c, at)?
+    let up = rate(n, tasks, c, at, UP)?
+    let down = rate(n, tasks, c, at, DOWN)?
+    let Side(from: take _, to: take to, c: _) = open(n, c, at)?
+    let mut last = take to
+    request(mut last, c, QUIT)?
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "rtt_us", rtt)
+    std.json.builder_field_u64(mut b, "up_bps", up)
+    std.json.builder_field_u64(mut b, "down_bps", down)
+    std.json.builder_field_str(
+        mut b,
+        "method", "TCP: median of \(ECHOES) one-byte echoes, then bytes received in 5 s by \(CONNECTIONS) connections after 3 s",
+    )
+    std.json.end_object(mut b)
+    Ok(std.json.finish_builder(take b))
+}
+
+fn answer(argv: Args, n: Net, tasks: Tasks, c: Clock) -> Result[String, String] waits {
+    let text = match args.get(argv, 1) {
+        Some(t) => string.from(t),
+        None => "",
+    }
+    let at = std.net.parse_addr(text) ?=> |_| "usage: link serve|probe ADDRESS:PORT"
+    match args.get(argv, 0) {
+        Some("serve") => {
+            serve(n, tasks, c, at)?
+            Ok("")
+        },
+        Some("probe") => Ok("\(probe(n, tasks, c, at)?)\n"),
+        _ => Error("usage: link serve|probe ADDRESS:PORT"),
+    }
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+) -> Result[(), Exit] waits {
+    match answer(argv, n, tasks, c) {
+        Ok(text) => {
+            stdout.write(out, text) ?=> |_| Exit(status: 74u8)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "link: \(why)\n")
+            Error(Exit(status: 1u8))
+        },
+    }
+}
