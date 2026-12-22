@@ -383,6 +383,37 @@ static uint8_t restricted(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// Any provider other than Direct's own handle list stands for a tape.
+static uint8_t recorded(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    static Word tape[6];
+    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot;
+    *slot = (Word)tape;
+    static const struct { Word options[4], error; } cases[] = {
+        {{1UL | (1536UL << 32), 0, 50}, 0x4000000300000008},
+        {{1UL | (1536UL << 32), 0, 0x101UL << 32, 3}, 0x4000000300000008},
+        {{1UL | (1536UL << 32), 1UL << 31, 50}, 0x1600000008},
+        {{3UL | (1536UL << 32), 0, 50}, 0x1600000008},
+        {{1UL | (1536UL << 32), 4096}, 0},
+        {{1UL | (1536UL << 32)}, 0},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        Word options[4];
+        memcpy(options, cases[i].options, sizeof options);
+        Outcome open = hirsel_core_host_udp_open(ctx, 2, false, options, 0);
+        Address bind = hirsel_core_host_udp_bind(ctx, 2, 0, 0, 0x7f000001, 0, options, 0);
+        assert(!open.status && open.error == cases[i].error && !open.value == !!open.error);
+        assert(!bind.status && bind.error == cases[i].error && !bind.value == !!bind.error);
+        if (!open.error) {
+            hirsel_core_socket_drop(ctx, open.value);
+            hirsel_core_socket_drop(ctx, bind.value);
+        }
+    }
+    *slot = own;
+    return 0;
+}
+
 int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input, 0, run));
@@ -392,6 +423,11 @@ int main(void) {
     assert(!hirsel_core_os_run(live, 0, restricted));
     live[10] = 2;
     assert(!hirsel_core_os_run(live, 0, dscp));
+    Word timed[] = {9, 0, 1, 0, 2, 0};
+    live[5] |= 4;
+    live[7] = (Word)timed;
+    live[8] = 3;
+    assert(!hirsel_core_os_run(live, 0, recorded));
     puts("Direct UDP rejects unauthorized DSCP batches before issue and preserves ECN");
     puts("Served ConnectUnix alarm, grants, deadline, stream I/O, release and reply validation passed");
     puts("Direct served UDP bind, open, grants, packet staging, invalid replies and release passed");

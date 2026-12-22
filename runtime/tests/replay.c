@@ -34,7 +34,7 @@ extern byte hirsel_core_fail_causes(void *, word);
 static Descriptor descriptor = {.length=4, .id={3,'a','d','d'}};
 static unsigned runs, helpers;
 static int mismatch;
-static struct { word now, result, tuned[2]; byte random[32], file[5], digest[32]; uint16_t port; } observed, saved;
+static struct { word now, result, tuned[2], dials[3], datagrams[2], bound; byte random[32], file[5], digest[32]; uint16_t port; } observed, saved;
 static byte handover[] = {11,0,0,0,1,0,8,41,0,0,0,0,0,0,0};
 
 static void check_epoch(void *ctx, word clock, word expected) {
@@ -128,6 +128,22 @@ static void unrecorded(void *ctx, word net) {
     assert(hirsel_core_host_io(ctx,245,net,(hirsel_buffer *)invalid,0,0).error == 0x1600000008);
     invalid[5] = 0;
     assert(hirsel_core_host_io(ctx,245,net + 1,(hirsel_buffer *)invalid,0,0).error == 2);
+    assert(hirsel_core_host_connect(ctx,net,0,0,0x7f000002,observed.port,0,0,0,0).error == 2);
+    static const struct { word options[4], error; } udp[] = {
+        {{64|1536UL<<32,0,50},0x4000000300000008},
+        {{64|1536UL<<32,0,0x101UL<<32,3},0x4000000300000008},
+        {{65|1536UL<<32,0,50},0x1600000008},
+        {{64|1536UL<<32,1UL<<31},0x1600000008},
+        {{64|1536UL<<32,0,1UL<<32,3},0x1600000008},
+    };
+    for (word i = 0; i < sizeof udp / sizeof *udp; i++) {
+        word options[4];
+        memcpy(options,udp[i].options,sizeof options);
+        hirsel_outcome open = hirsel_core_host_udp_open(ctx,net,false,options,0);
+        assert(open.error == udp[i].error && !open.value && !open.status);
+        hirsel_address_outcome bind = hirsel_core_host_udp_bind(ctx,net,0,0,0x7f000001,0,options,0);
+        assert(bind.error == udp[i].error && !bind.value && !bind.status && !bind.port);
+    }
 }
 
 static byte root(void *ctx, word *cfg, byte *out) {
@@ -167,6 +183,25 @@ static byte root(void *ctx, word *cfg, byte *out) {
         assert(!tuned.error && !tuned.status && tuned.value && args[3] && args[2] == 0x7f000001);
         observed.tuned[extended] = args[3];
     }
+    hirsel_outcome dial = hirsel_core_host_connect(ctx,grants[3],0,0,0x7f000001,observed.port,0,0,0,0);
+    assert(!dial.error && !dial.status && dial.value);
+    observed.dials[0] = dial.value;
+    word target[14] = {0,0,0x7f000001,observed.port,0,1};
+    dial = hirsel_core_host_io(ctx,246,grants[3],(hirsel_buffer *)target,7,0);
+    assert(!dial.error && !dial.status && dial.value && dial.value != observed.dials[0]);
+    observed.dials[1] = dial.value;
+    dial = hirsel_core_host_connect(ctx,grants[3],0,0,0x7f000001,1,0,0,0,0);
+    assert((dial.error & 255) == 5 && dial.error >> 32 && !dial.value && !dial.status);
+    observed.dials[2] = dial.error;
+    word options[4] = {64|1536UL<<32,4096|4096UL<<32};
+    hirsel_outcome open = hirsel_core_host_udp_open(ctx,grants[3],false,options,0);
+    assert(!open.error && !open.status && open.value);
+    observed.datagrams[0] = open.value;
+    options[1] = 0;
+    hirsel_address_outcome bind = hirsel_core_host_udp_bind(ctx,grants[3],0,0,0x7f000001,0,options,0);
+    assert(!bind.error && !bind.status && bind.value && bind.lo == 0x7f000001 && bind.port);
+    observed.datagrams[1] = bind.value;
+    observed.bound = bind.port;
     word room = **(word **)ctx;
     word bound[8];
     assert(hirsel_core_step_enter_at(ctx, bound, 500, 0));
@@ -267,12 +302,14 @@ void replay_checks(void) {
         {.dir=0,.family=1,.reach=1,.first=443,.last=443},
         {.dir=1,.family=1,.lo=1,.bits=128,.last=65535},
         {.dir=1,.lo=0x7f000001,.bits=32,.last=65535},
+        {.dir=0,.lo=0x7f000001,.bits=32,.first=1,.last=65535},
+        {.dir=6,.lo=0x7f000001,.bits=32,.last=65535},
     };
     hirsel_view directory = {(byte *)".",1};
     hirsel_os_config config = {
         .root_limit=65536, .directories=&directory, .directories_len=1,
         .grant_mask=(1<<1)|(1<<2)|(1<<3)|(1<<9), .parameters=grants,
-        .parameters_len=5, .net_rules=rules, .net_rules_len=3,
+        .parameters_len=5, .net_rules=rules, .net_rules_len=5,
     };
     hirsel_os_config *os = &config;
     descriptor.code = (word)child - (word)&descriptor;

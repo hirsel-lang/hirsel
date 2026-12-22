@@ -28,23 +28,28 @@ memory gaps before relying on release totals. The other row counts are
 `incompatible` and `empty`. `envelope_bytes`, `commits` and `refusals`
 are separate from payload counts. Ordinary shells omit these probes.
 
-## Read-only directory inspection
+## Directory views
 
 A kind 0 directory slot carries a byte pointer and length. The explicit
 `ReadOnlyDirView` spelling is `\0view:ro:read_link_data,classify_executable:PATH`,
-with one leading NUL byte. Either right may be omitted. The registry sets
-read-only (16), `DIR_RIGHT_VIEW_INSPECT` (32) and the selected low bits.
-Plain paths and `\0ro:PATH` have no inspection rights. Writable views,
-create rights, unknown names and repeated rights refuse launch.
+with one leading NUL byte. The writable `DirView` spelling is
+`\0view:rw:RIGHTS:PATH` and also takes `create_executable` and `create_link`.
+Any right may be omitted. The registry sets read-only (16) for `ro`, and
+`DIR_RIGHT_VIEW_INSPECT` (32) with the selected low bits. Plain paths and
+`\0ro:PATH` have none of these rights. Create rights in a read-only view,
+unknown names and repeated rights refuse launch.
 
 | `host_dir_entry` op | Required bit | Handle | Name and data | Success value |
 | --- | --- | --- | --- | --- |
 | 82 | 2 | HostFile | Both null | 1 if the open file has owner execute permission (0100), otherwise 0 |
 | 83 | 1 | Dir | Single component and mutable output buffer | Byte count appended from the link itself |
+| 84 | 4 | Dir | Single component and null data | HostFile open for writing on a new file with mode 0700 |
+| 85 | 8 | Dir | Single component and link target | 0 after creating the symlink |
 | 86 | none | Dir | Relative path (nested segments, `.`, or empty) and null data | 0 after opening beneath `Dir` without following symlinks, calling `fsync` / `F_FULLFSYNC`, and closing the temporary descriptor |
 
-Ops 82 and 83 require bit 32 and return `Denied` without the selected
-right. A short output buffer gives `NoSpace` without modifying the buffer.
+Ops 82 to 85 require bit 32 and return `Denied` without the selected
+right. Ops 84 and 85 also refuse a read-only view and return `Exists` for
+a taken name. A short output buffer gives `NoSpace` without modifying the buffer.
 Op 86 (`host.sync_dir_at`) validates the path against escape or traversal,
 rejects symlinks in any component, returns `Result[(), IoError]`, and never
 retains a file descriptor across the call.
@@ -52,6 +57,13 @@ Child directories and files inherit the opening view. `host_dir_restrict`
 accepts only a subset of the low rights. An empty subset drops inspection
 and preserves read-only access. The original view and open files keep their
 own rights.
+
+A local `Dir` also serves `host_op` 6 (mkdir), 7 (temporary directory), 8
+(remove), 9 (remove tree), 17 (sync), 44 (open a listing), 45 (next entries)
+and 119 (temporary file), and `host_dir_entry` 14 (rename) and 214 (rename
+without replacing). Names may be nested, but no parent component may be a
+symlink. Listing and sync work on every view. The others return `Denied` on
+a read-only one. Removing a tree unlinks symlinks without following them.
 
 ## Scheduler operations
 
@@ -510,6 +522,7 @@ tx_hw and tx_ack. Live Linux rejects hardware stamps with Exhausted.
 Use op 246 mode 8 for stamped listeners. Op 245 lacks a stamp clock.
 Under a recording provider, ops 245 and 246 on a live Net accept only default
 listen and connect options. Other calls return code 0x40000003 without a host call.
+UDP open and bind return the same code for a busy poll or timestamps.
 
 Mode 0 writes six words. Each pair packs the first u32 low.
 

@@ -50,10 +50,12 @@ duplicate kinds, directory count, network rule and grant mask. [Operations](bare
 records choice, issue and completion for synchronous requests with up to
 64 KiB of answer bytes. Replay uses recorded answers without calling live
 providers. The recorded launch grants are Args, stdout, stderr, Clock,
-Random, a read-only directory, Net Listen under a multi-rule policy and Tasks. The recorder
+Random, a read-only directory, Net listens, connects and UDP binds under a
+multi-rule policy and Tasks. The recorder
 refuses live-only Env, Secret and Compiler bindings before opening the tape.
-A default `listen_with` records and replays as `listen`. Other tuned listens or
-connects, TCP option changes, statistics and stamped receives return
+Default `listen_with` and `connect_with` calls record and replay as `listen` and
+`connect`. UDP opens and binds record too, with any buffer sizes. Tuned listens or
+connects, UDP busy polling or timestamps, TCP option changes, statistics and stamped receives return
 `Unsupported(RECORDING_UNSUPPORTED)` without a host call or a frame.
 
 [Live launches](bare/bindings.hirsel) snapshot an exact comma-separated

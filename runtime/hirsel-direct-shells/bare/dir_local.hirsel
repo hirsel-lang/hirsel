@@ -1,0 +1,395 @@
+// Ops on a directory whose descriptor the run registry holds.
+
+struct Branch { above: u64, parent: u64, fd: u64, stream: u64 }
+
+// Opens a directory below dir for reading. No component may be a symlink.
+@private_kernel
+fn open_directory(dir: u64, path: u64) -> u64 noalloc {
+    // Linux handles are O_PATH, which can neither list nor sync.
+    let flags = rt.u64(directory_flags())
+    c.hirsel_core_host_beneath(
+        dir,
+        path,
+        if apple() {
+            flags
+        } else {
+            flags & 0xffdfffff
+        },
+        0,
+        0,
+        rt.stack_alloc(24, 8),
+    )
+}
+
+@private_kernel
+fn directory_error(rc: u64) -> Outcome noalloc {
+    if rt.sys_errno(rc) == 20 {
+        result(0, 2, 0)
+    } else {
+        file_error(rc)
+    }
+}
+
+@private_kernel
+fn io_done(rc: u64) -> Outcome noalloc {
+    if rt.sys_errno(rc) != 0 {
+        file_error(rc)
+    } else {
+        result(0, 0, 0)
+    }
+}
+
+@private_kernel
+fn nested_name(name: u64) -> bool noalloc {
+    name != 0 && rt.load64(name) != 0 && rt.load64(name + 8) < 4096 && listing_path(name)
+}
+
+// Copies a nested name, points leaf at its last component and returns a
+// descriptor for the parent, which is dir itself for a single component.
+@private_kernel
+fn pin_parent(dir: u64, name: u64, path: u64, leaf: u64) -> u64 noalloc {
+    let n = rt.load64(name + 8)
+    let mut i = n
+    rt.copy(path, rt.load64(name), n)
+    rt.store8(path + n, 0)
+    while i != 0 && rt.load8(path + i - 1) != 47 {
+        i = i - 1
+    }
+    rt.store64(leaf, path + i)
+    if i == 0 {
+        dir
+    } else {
+        rt.store8(path + i - 1, 0)
+        open_directory(dir, path)
+    }
+}
+
+@private_kernel
+fn unpin(dir: u64, parent: u64) noalloc {
+    if parent != dir {
+        let closed = c.hirsel_core_host_close(parent)
+    }
+}
+
+@private_kernel
+fn change_entry(dir: u64, op: u8, name: u64) -> Outcome noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let leaf = rt.stack_alloc(8, 8)
+    let parent = pin_parent(dir, name, path, leaf)
+    if rt.sys_errno(parent) != 0 {
+        directory_error(parent)
+    } else {
+        let at = rt.load64(leaf)
+        let rc = if op == 6u8 {
+            c.hirsel_core_host_mkdirat(parent, at, 448)
+        } else if op == 8u8 {
+            c.hirsel_core_host_unlinkat(parent, at, 0)
+        } else {
+            remove_tree(parent, at)
+        }
+        unpin(dir, parent)
+        io_done(rc)
+    }
+}
+
+@private_kernel
+fn move_entry(dir: u64, from: u64, to: u64, exclusive: bool) -> Outcome noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let other = rt.stack_alloc(4096, 8)
+    let leaf = rt.stack_alloc(16, 8)
+    let src = pin_parent(dir, from, path, leaf)
+    if rt.sys_errno(src) != 0 {
+        directory_error(src)
+    } else {
+        let dst = pin_parent(dir, to, other, leaf + 8)
+        let answer = if rt.sys_errno(dst) != 0 {
+            directory_error(dst)
+        } else {
+            let rc = move_name(src, rt.load64(leaf), dst, rt.load64(leaf + 8), exclusive)
+            unpin(dir, dst)
+            io_done(rc)
+        }
+        unpin(dir, src)
+        answer
+    }
+}
+
+// Local directory changes. The caller has checked cancellation.
+@private_kernel
+fn local_change(
+    ctx: u64,
+    op: u8,
+    id: u64,
+    dir: u64,
+    name: u64,
+    to: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let moving = op == 14u8 || op == 214u8
+    if (dir_bits(dir, id) & 16) != 0 || !nested_name(name) || (moving && !nested_name(to)) {
+        result(0, 2, 0)
+    } else if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
+        result(0, 0x500000005, 0)
+    } else if moving {
+        move_entry(rt.load64(dir), name, to, op == 214u8)
+    } else {
+        change_entry(rt.load64(dir), op, name)
+    }
+}
+
+@private_kernel
+fn local_temporary(ctx: u64, op: u8, id: u64, dir: u64, name: u64, site: u64) -> Outcome noalloc {
+    let path = rt.stack_alloc(256, 8)
+    let nonce = rt.stack_alloc(16, 8)
+    let whole = [path, 0, 0]
+    if name == 0 || (dir_bits(dir, id) & 16) != 0 {
+        result(0, 2, 0)
+    } else if spare(name) < 32 {
+        c_void.hirsel_core_raise_builtin(ctx, 1u8, site)
+        cancelled()
+    } else if rt.load64(name + 8) > 223 {
+        result(0, 2, 0)
+    } else if !draw(nonce, 16) {
+        result(0, 0x500000005, 0)
+    } else {
+        let n = rt.load64(name + 8)
+        rt.copy(path, rt.load64(name), n)
+        let mut i = 0
+        while i < 32 {
+            let digit = (rt.load8(nonce + (i >> 1)) >> ((i & 1) * 4)) & 15
+            rt.store8(
+                path + n + i,
+                digit
+                    + (
+                        if digit < 10 {
+                            48
+                        } else {
+                            87
+                        }
+                    ),
+            )
+            i = i + 1
+        }
+        rt.store8(path + n + 32, 0)
+        rt.store64(rt.ptr(whole) + 8, n + 32)
+        let answer = if op == 119u8 {
+            regular(ctx, id, rt.ptr(whole), 3u8, false, op, site)
+        } else if !component_name(rt.ptr(whole), 0) {
+            result(0, 2, 0)
+        } else if c.hirsel_core_test_io_probe(ctx, rt.u64(op), site) {
+            result(0, 0x500000005, 0)
+        } else {
+            let rc = c.hirsel_core_host_mkdirat(rt.load64(dir), path, 448)
+            if rt.sys_errno(rc) != 0 {
+                file_error(rc)
+            } else {
+                let fd = c.hirsel_core_host_beneath(
+                    rt.load64(dir),
+                    path,
+                    rt.u64(directory_flags()),
+                    0,
+                    0,
+                    rt.stack_alloc(24, 8),
+                )
+                file_record(config_of(ctx), fd, 15, dir_bits(dir, id))
+            }
+        }
+        if answer.error == 0 {
+            rt.copy(tail_ptr(name), path + n, 32)
+            advance(name, 32)
+        }
+        answer
+    }
+}
+
+@private_kernel
+fn local_entries(ctx: u64, id: u64, dir: u64, name: u64, site: u64) -> Outcome noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    if name != 0 && !nested_name(name) {
+        result(0, 2, 0)
+    } else if c.hirsel_core_test_io_probe(ctx, 44, site) {
+        result(0, 0x500000005, 0)
+    } else {
+        if name == 0 {
+            rt.store16(path, 46)
+        } else {
+            let n = rt.load64(name + 8)
+            rt.copy(path, rt.load64(name), n)
+            rt.store8(path + n, 0)
+        }
+        let fd = open_directory(rt.load64(dir), path)
+        if rt.sys_errno(fd) != 0 {
+            directory_error(fd)
+        } else {
+            let stream = list_open(fd)
+            if stream == 0 {
+                let closed = c.hirsel_core_host_close(fd)
+                file_error(0 - 12)
+            } else {
+                let answer = registry_record(config_of(ctx), stream, 28, 0)
+                if answer.error != 0 {
+                    list_close(stream)
+                }
+                answer
+            }
+        }
+    }
+}
+
+// Appends whole records: kind, u16 length, name. The buffer advances only
+// when every read succeeds.
+@private_kernel
+fn local_next(ctx: u64, listing: u64, buf: u64, site: u64) -> Outcome noalloc {
+    if buf == 0 {
+        result(0, 2, 0)
+    } else if spare(buf) < 1026 {
+        file_error(0 - 22)
+    } else if c.hirsel_core_test_io_probe(ctx, 45, site) {
+        result(0, 0x500000005, 0)
+    } else {
+        let row = rt.stack_alloc(16, 8)
+        let room = spare(buf)
+        let mut used = 0
+        let mut count = 0
+        let mut rc = 0
+        let mut end = false
+        while rc == 0 && !end && room - used >= 1026 {
+            rc = list_read(rt.load64(listing), row)
+            let name = rt.load64(row)
+            if rc == 0 && name == 0 {
+                end = true
+            } else if rc == 0 && !dot_name(name) {
+                let n = text_length(name)
+                let kind = rt.load64(row + 8)
+                let out = tail_ptr(buf) + used
+                rt.store8(
+                    out,
+                    if kind == 8 {
+                        0
+                    } else if kind == 4 {
+                        1
+                    } else if kind == 10 {
+                        2
+                    } else {
+                        3
+                    },
+                )
+                rt.store16(out + 1, n)
+                rt.copy(out + 3, name, n)
+                used = used + 3 + n
+                count = count + 1
+            }
+        }
+        if rc != 0 {
+            file_error(rc)
+        } else {
+            advance(buf, used)
+            result(count, 0, 0)
+        }
+    }
+}
+
+@private_kernel
+fn dot_name(name: u64) -> bool noalloc {
+    rt.load8(name) == 46
+        && (rt.load8(name + 1) == 0 || (rt.load8(name + 1) == 46 && rt.load8(name + 2) == 0))
+}
+
+@private_kernel
+fn text_length(p: u64) -> u64 noalloc {
+    let mut n = 0
+    while rt.load8(p + n) != 0 {
+        n = n + 1
+    }
+    n
+}
+
+// Opens a directory to empty and returns its frame. Anything else, including
+// a symlink that replaced it, is unlinked and returns 0.
+@private_kernel
+fn open_branch(parent: u64, name: u64, above: u64) -> u64 noalloc {
+    let fd = open_directory(parent, name)
+    let err = rt.sys_errno(fd)
+    if err == 20 || err == link_loop_error() {
+        c.hirsel_core_host_unlinkat(parent, name, 0)
+    } else if err != 0 {
+        fd
+    } else {
+        let n = text_length(name) + 1
+        let frame = c.calloc(1, bytes[Branch] + n)
+        let stream = if frame == 0 {
+            0
+        } else {
+            list_open(fd)
+        }
+        if stream == 0 {
+            let closed = c.hirsel_core_host_close(fd)
+            c_void.free(frame)
+            0 - 12
+        } else {
+            let branch = rt.borrow_mut(Branch, frame)
+            branch.above = above
+            branch.parent = parent
+            branch.fd = fd
+            branch.stream = stream
+            rt.copy(frame + bytes[Branch], name, n)
+            frame
+        }
+    }
+}
+
+// Every open ancestor stays pinned until its own directory is empty. Depth is
+// limited only by descriptors and memory, whose exhaustion is an error.
+@private_kernel
+fn remove_tree(parent: u64, name: u64) -> u64 noalloc {
+    let row = rt.stack_alloc(16, 8)
+    let first = open_branch(parent, name, 0)
+    let mut rc = if rt.sys_errno(first) != 0 {
+        first
+    } else {
+        0
+    }
+    let mut top = if rc == 0 {
+        first
+    } else {
+        0
+    }
+    while top != 0 {
+        let branch = rt.borrow(Branch, top)
+        let mut empty = false
+        if rc == 0 {
+            rc = list_read(branch.stream, row)
+            let child = rt.load64(row)
+            if rc == 0 && child == 0 {
+                empty = true
+            } else if rc == 0 && !dot_name(child) {
+                let below = open_branch(branch.fd, child, top)
+                if rt.sys_errno(below) != 0 {
+                    rc = below
+                } else if below != 0 {
+                    top = below
+                }
+            }
+        }
+        if rc != 0 || empty {
+            let above = branch.above
+            list_close(branch.stream)
+            if empty {
+                rc = c.hirsel_core_host_unlinkat(
+                    branch.parent,
+                    top + bytes[Branch],
+                    remove_directory_flag(),
+                )
+            }
+            c_void.free(top)
+            top = above
+        }
+    }
+    rc
+}
+
+// The compiler drops files and listings without a close call.
+@private_kernel
+pub fn hirsel_core_file_drop(ctx: u64, handle: u64) noalloc {
+    let closed = close_local(config_of(ctx), handle)
+}

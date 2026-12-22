@@ -16,6 +16,22 @@ typedef uint8_t byte;
 static unsigned runs, no_beneath;
 static int receiver;
 static uint16_t port;
+// The size the host set on the UDP socket bound to a loopback port.
+static int receive_size(uint16_t bound) {
+    for (int fd = 3; fd < 256; fd++) {
+        struct sockaddr_in at;
+        socklen_t len = sizeof at;
+        int type = 0, size = 0;
+        socklen_t n = sizeof type;
+        if (getsockname(fd,(void *)&at,&len) || at.sin_family != AF_INET || ntohs(at.sin_port) != bound) continue;
+        if (getsockopt(fd,SOL_SOCKET,SO_TYPE,&type,&n) || type != SOCK_DGRAM) continue;
+        n = sizeof size;
+        assert(!getsockopt(fd,SOL_SOCKET,SO_RCVBUF,&size,&n));
+        return size;
+    }
+    return 0;
+}
+
 static byte root(void *ctx, word *cfg, byte *out) {
     (void)out;
     runs++;
@@ -54,8 +70,22 @@ static byte root(void *ctx, word *cfg, byte *out) {
     word options[4] = {64 | (1536UL << 32)};
     assert(hirsel_core_host_udp_bind(ctx,net,1,0,1,0,options,1).error == 2);
     options[0]++;
-    assert(hirsel_core_host_udp_open(ctx,net,false,options,1).error == 2);
+    assert(hirsel_core_host_udp_open(ctx,net,false,options,1).error == 0x1600000008);
     options[0]--;
+    options[2] = 50;
+    assert(hirsel_core_host_udp_open(ctx,net,false,options,1).error == 0x4000000200000008);
+    options[2] = 0;
+    options[1] = 4096;
+    hirsel_address_outcome sized = hirsel_core_host_udp_bind(ctx,net,0,0,LOOP,0,options,1);
+    assert(sized.value && !sized.error);
+    int small = receive_size(sized.port);
+#ifdef __linux__
+    assert(small == 8192);
+#else
+    assert(small == 4096);
+#endif
+    hirsel_core_socket_drop(ctx,sized.value);
+    options[1] = 0;
     hirsel_address_outcome udp = hirsel_core_host_udp_bind(ctx,net,0,0,LOOP,0,options,1);
     assert(udp.value && udp.port >= 42000 && udp.port <= 42127);
     byte tx[96] = {0};

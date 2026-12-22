@@ -3,6 +3,7 @@ extern fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc
 extern fn hirsel_core_socket_drop(ctx: u64, key: u64) noalloc
 extern fn hirsel_core_tls_hello_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_hse1_drop(ctx: u64, handle: u64) noalloc
+extern fn hirsel_core_file_drop(ctx: u64, handle: u64) noalloc
 extern fn hirsel_core_poll_port(ctx: u64, served: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_drop_call(ctx: u64, id: u64) noalloc
 extern fn hirsel_core_reactor_controls() -> u64 noalloc

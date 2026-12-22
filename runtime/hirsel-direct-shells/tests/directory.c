@@ -910,7 +910,7 @@ static void launch_views(void) {
                    SLOT("\0view:ro:read_link_data:.")};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 4, [7] = (Word)params, [8] = 4};
     assert(!hirsel_core_os_run(input, 0, inspect));
-    Word invalid[][2] = {{SLOT("\0view:rw:read_link_data:.")}, {SLOT("\0view:rw::.")},
+    Word invalid[][2] = {{SLOT("\0view:rw:create_link,create_link:.")}, {SLOT("\0view:rw:unknown:.")},
                          {SLOT("\0view:ro:create_link:.")}, {SLOT("\0view:ro:create_executable:.")},
                          {SLOT("\0view:ro:read_link_data,read_link_data:.")},
                          {SLOT("\0view:ro:unknown:.")}, {SLOT("\0view:ro:read_link_data:.\0x")}};
@@ -1000,10 +1000,173 @@ static void launch_sync_dir_at(void) {
     assert(!chdir("..") && !rmdir(tmp));
 }
 
+static Word entry_mode(const char *path) {
+    struct stat st;
+    return lstat(path, &st) ? 0 : st.st_mode & (S_IFMT | 0777);
+}
+
+static void refuses_changes(Word ctx, Word dir) {
+    char name[64] = "tmp", bytes[1100];
+    Buffer kept = {"kept", 4, 0}, full = {"full", 4, 0}, fresh = {"fresh", 5, 0};
+    Buffer tmp = {name, 3, sizeof name}, buf = {bytes, 0, sizeof bytes};
+    denied(hirsel_core_host_op(ctx, 6, dir, &fresh, 0, 0));
+    denied(hirsel_core_host_op(ctx, 7, dir, &tmp, 0, 0));
+    denied(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
+    denied(hirsel_core_host_op(ctx, 8, dir, &kept, 0, 0));
+    denied(hirsel_core_host_op(ctx, 9, dir, &full, 0, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 14, dir, &kept, &fresh, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 214, dir, &full, &fresh, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &fresh, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, dir, &fresh, &kept, 0));
+    assert(tmp.len == 3 && access("fresh", F_OK) == -1);
+    ok(hirsel_core_host_op(ctx, 17, dir, NULL, 0, 0));
+    Word entries = ok(hirsel_core_host_op(ctx, 44, dir, &full, 0, 0));
+    assert(ok(hirsel_core_host_op(ctx, 45, entries, &buf, 0, 0)) == 1);
+    assert(buf.len == 8 && !memcmp(bytes, "\0\5\0inner", 8));
+    ok(hirsel_core_host_op(ctx, 3, entries, NULL, 0, 0));
+}
+
+static uint8_t writable_views(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0), plain = hirsel_core_entry_grant(cfg, 0, 1);
+    refuses_changes(ctx, dir | (1UL << 62));
+    refuses_changes(ctx, hirsel_core_entry_grant(cfg, 0, 2));
+
+    char name[64] = "tmp", bytes[8192];
+    Buffer sub = {"sub", 3, 0}, deep = {"sub/deep", 8, 0}, tool = {"tool", 4, 0}, link = {"link", 4, 0};
+    Buffer away = {"../outside", 10, 0}, moved = {"sub/moved", 9, 0}, full = {"full", 4, 0};
+    Buffer kept = {"kept", 4, 0}, through = {"door/x", 6, 0}, tmp = {name, 3, sizeof name};
+    Buffer buf = {bytes, 0, sizeof bytes};
+    unsigned fds = count_open_fds();
+
+    // Creation rights are separate from plain write access.
+    denied(hirsel_core_host_dir_entry(ctx, 84, plain, &tool, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, plain, &link, &away, 0));
+    Word programs = ok(hirsel_core_host_dir_restrict(ctx, dir, 4, 0));
+    Word links = ok(hirsel_core_host_dir_restrict(ctx, dir, 8, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, programs, &link, &away, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, links, &tool, NULL, 0));
+    denied(hirsel_core_host_dir_restrict(ctx, programs, 12, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &deep, NULL, 0));
+
+    mode_t mask = umask(0277);
+    Word file = ok(hirsel_core_host_dir_entry(ctx, 84, programs, &tool, NULL, 0));
+    umask(mask);
+    assert(entry_mode("tool") == (S_IFREG | 0700));
+    Buffer text = {"abc", 3, 0};
+    Outcome wrote = hirsel_core_host_op(ctx, 2, file, &text, 0, 0);
+    assert(!ok(wrote) && wrote.written == 3);
+    denied(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    assert(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0).error == 4);
+    assert(hirsel_core_host_dir_entry(ctx, 84, dir, &tool, NULL, 0).error == 3);
+    file = ok(hirsel_core_host_dir_entry(ctx, 81, dir, &tool, NULL, 0));
+    assert(ok(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0)) == 1);
+    hirsel_core_hostfile_drop(ctx, file);
+
+    ok(hirsel_core_host_dir_entry(ctx, 85, links, &link, &away, 0));
+    assert(hirsel_core_host_dir_entry(ctx, 85, links, &link, &away, 0).error == 3);
+    assert(ok(hirsel_core_host_dir_entry(ctx, 83, dir, &link, &buf, 0)) == 10);
+    assert(buf.len == 10 && !memcmp(bytes, "../outside", 10));
+    denied(hirsel_core_host_dir_entry(ctx, 83, links, &link, &buf, 0));
+
+    ok(hirsel_core_host_op(ctx, 6, plain, &sub, 0, 0));
+    ok(hirsel_core_host_op(ctx, 6, dir, &deep, 0, 0));
+    assert(entry_mode("sub/deep") == (S_IFDIR | 0700));
+    assert(hirsel_core_host_op(ctx, 6, dir, &sub, 0, 0).error == 3);
+    denied(hirsel_core_host_op(ctx, 6, dir, &through, 0, 0));
+    denied(hirsel_core_host_op(ctx, 6, dir, &away, 0, 0));
+    assert(hirsel_core_host_dir_entry(ctx, 214, dir, &deep, &full, 0).error == 3);
+    ok(hirsel_core_host_dir_entry(ctx, 214, dir, &deep, &moved, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 14, dir, &tool, &kept, 0));
+    assert(entry_mode("kept") == (S_IFREG | 0700) && !entry_mode("tool") && entry_mode("sub/moved"));
+    denied(hirsel_core_host_dir_entry(ctx, 14, dir, &kept, &through, 0));
+
+    file = ok(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
+    assert(tmp.len == 35 && entry_mode(name) == (S_IFREG | 0600));
+    hirsel_core_hostfile_drop(ctx, file);
+    ok(hirsel_core_host_op(ctx, 8, dir, &tmp, 0, 0));
+    assert(!entry_mode(name));
+    tmp.len = 3;
+    Word child = ok(hirsel_core_host_op(ctx, 7, dir, &tmp, 0, 0));
+    assert(tmp.len == 35 && entry_mode(name) == (S_IFDIR | 0700));
+    file = ok(hirsel_core_host_dir_entry(ctx, 84, child, &tool, NULL, 0));
+    hirsel_core_hostfile_drop(ctx, file);
+    assert(hirsel_core_host_op(ctx, 8, dir, &tmp, 0, 0).error);
+    ok(hirsel_core_host_op(ctx, 9, dir, &tmp, 0, 0));
+    assert(!entry_mode(name));
+
+    // Removal unlinks a symlink and never enters it.
+    child = ok(hirsel_core_host_op(ctx, 43, dir, &full, 0, 0));
+    ok(hirsel_core_host_dir_entry(ctx, 85, child, &link, &(Buffer){"../../outside", 13, 0}, 0));
+    ok(hirsel_core_host_op(ctx, 6, child, &sub, 0, 0));
+    ok(hirsel_core_host_op(ctx, 6, child, &deep, 0, 0));
+    ok(hirsel_core_host_op(ctx, 9, dir, &full, 0, 0));
+    assert(!entry_mode("full") && entry_mode("../outside/safe"));
+    ok(hirsel_core_host_op(ctx, 17, dir, NULL, 0, 0));
+
+    Word many = ok(hirsel_core_host_op(ctx, 44, dir, &(Buffer){"many", 4, 0}, 0, 0));
+    bool seen[300] = {0};
+    Word total = 0, n;
+    do {
+        buf.len = 0;
+        buf.cap = 1100;
+        n = ok(hirsel_core_host_op(ctx, 45, many, &buf, 0, 0));
+        Word at = 0;
+        for (Word i = 0; i < n; ++i) {
+            assert(at + 7 <= buf.len && bytes[at] == 0 && bytes[at + 1] == 4 && !bytes[at + 2]);
+            char digits[5] = {0};
+            memcpy(digits, bytes + at + 3, 4);
+            Word index = strtoul(digits, NULL, 10);
+            assert(index < 300 && !seen[index]);
+            seen[index] = true;
+            at += 7;
+        }
+        assert(at == buf.len);
+        total += n;
+    } while (n);
+    assert(total == 300);
+    buf.cap = buf.len + 1025;
+    assert(hirsel_core_host_op(ctx, 45, many, &buf, 0, 0).error == (5 | (22UL << 32)));
+    hirsel_core_hostfile_drop(ctx, many);
+    assert(hirsel_core_host_op(ctx, 45, many, &buf, 0, 0).error == 4);
+    denied(hirsel_core_host_op(ctx, 44, dir, &(Buffer){"door", 4, 0}, 0, 0));
+    // The restricted views and the two child directories stay open.
+    assert(count_open_fds() == fds + 4);
+    return 0;
+}
+
+static void launch_writable_views(void) {
+    char tmp[] = "writable-view-XXXXXX", rel[16];
+    assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("outside", 0700) && !mkdir("root", 0700) && !chdir("root"));
+    const char *files[] = {"kept", "full/inner", "../outside/safe"};
+    assert(!mkdir("full", 0700) && !mkdir("many", 0700) && !symlink("../outside", "door"));
+    for (unsigned i = 0; i < 3; ++i) assert(!close(open(files[i], O_CREAT | O_EXCL | O_WRONLY, 0600)));
+    for (unsigned i = 0; i < 300; ++i) {
+        assert(snprintf(rel, sizeof rel, "many/%04u", i) == 9);
+        assert(!close(open(rel, O_CREAT | O_EXCL | O_WRONLY, 0600)));
+    }
+    Word params[] = {0, 0, 0, 1, 0, 2};
+#define SLOT(s) (Word)(s), sizeof(s) - 1
+    Word dirs[] = {SLOT("\0view:rw:read_link_data,classify_executable,create_executable,create_link:."),
+                   SLOT("."), SLOT("\0view:ro:read_link_data,classify_executable:.")};
+#undef SLOT
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 3, [7] = (Word)params, [8] = 3};
+    assert(!hirsel_core_os_run(input, 0, writable_views));
+    for (unsigned i = 0; i < 300; ++i) {
+        assert(snprintf(rel, sizeof rel, "many/%04u", i) == 9);
+        assert(!unlink(rel));
+    }
+    assert(!rmdir("many") && !unlink("door") && !unlink("link") && !unlink("kept"));
+    assert(!rmdir("sub/moved") && !rmdir("sub") && !chdir("..") && !rmdir("root"));
+    assert(!unlink("outside/safe") && !rmdir("outside") && !chdir("..") && !rmdir(tmp));
+}
+
 int main(void) {
     assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
     launch_views();
     launch_sync_dir_at();
+    launch_writable_views();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));
