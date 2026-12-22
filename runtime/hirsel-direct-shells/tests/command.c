@@ -28,9 +28,16 @@
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { void *data; Word len, cap; } Buffer;
 typedef struct { Outcome outcome; Word input, output, err; } Process;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
                                       uint8_t, uint16_t, uint16_t, Word);
@@ -226,6 +233,36 @@ static Word now(void) {
     return t.tv_sec * 1000000000UL + t.tv_nsec;
 }
 
+static Word spent(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t));
+    return t.tv_sec * 1000000000UL + t.tv_nsec;
+}
+
+static uint8_t wait_task(Word ctx, Word *out, Word *arg) {
+    *out = ok(hirsel_core_exec_wait(ctx, *arg, 0, 0, 0, 0));
+    return 0;
+}
+
+// Two parked waits must not keep each other running.
+static void idle(Word ctx) {
+    Word pipes[3], code = 0;
+    Options sleeps = {.args = {"100"}, .in = DISCARD};
+    Word first = ok(start(ctx, PATH, "/bin/sleep", sleeps, pipes));
+    Word second = ok(start(ctx, PATH, "/bin/sleep", sleeps, pipes));
+    Value word = {8, 8, 8, 0};
+    Spawn task = hirsel_core_spawn(ctx, 10, 65536, &first, wait_task, (Layout){word, word}, 0);
+    assert(task.task && !task.status);
+    Word cpu = spent(), due = now() + 300000000;
+    assert(hirsel_core_exec_wait(ctx, second, 1, 3, due, 0).error == 2);
+    assert(now() >= due && spent() - cpu < 100000000);
+    ok(hirsel_core_exec_signal(ctx, first, 1, 0));
+    Join j = hirsel_core_join(ctx, task.task, &code, 0);
+    assert(!j.status && !j.kind && code == SIGNALLED(SIGTERM));
+    hirsel_core_media_drop(ctx, first);
+    hirsel_core_media_drop(ctx, second);
+}
+
 static void lifetime(Word ctx) {
     Word pipes[3];
     Word proc = ok(start(ctx, PATH, "/bin/sleep", (Options){.args = {"100"}, .in = DISCARD}, pipes));
@@ -252,6 +289,7 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     environment(ctx);
     streams(ctx);
     lifetime(ctx);
+    idle(ctx);
     return 0;
 }
 

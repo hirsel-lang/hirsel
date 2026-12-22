@@ -265,6 +265,12 @@ static Word deadline(void) {
     return t.tv_sec * 1000000000UL + t.tv_nsec;
 }
 
+static Word spent(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID,&t));
+    return t.tv_sec * 1000000000UL + t.tv_nsec;
+}
+
 static uint8_t wait_task(Word ctx, Word *out, Word *arg) {
     Outcome r = hirsel_core_exec_wait(ctx,*arg,0,0,0,0);
     assert(!r.status);
@@ -353,6 +359,13 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+1000000,0).error == 2);
     Word wait = start(ctx,wait_task,proc), read = start(ctx,read_task,p.output);
     assert(hirsel_core_direct_yield(ctx) && hirsel_core_direct_yield(ctx));
+    // Neither the parked siblings nor this deadline may spin while the children are idle.
+    Process quiet = launch(ctx,14,"echo",1);
+    Word cpu = spent(), due = deadline()+300000000;
+    assert(hirsel_core_exec_wait(ctx,ok(quiet.outcome),1,3,due,0).error == 2);
+    assert(deadline() >= due && spent()-cpu < 100000000);
+    hirsel_core_socket_drop(ctx,quiet.input);
+    hirsel_core_media_drop(ctx,quiet.outcome.value);
     hirsel_core_cancel(ctx,wait);
     hirsel_core_cancel(ctx,read);
     assert(join(ctx,wait,false) == 3 && join(ctx,read,false) == 7);
