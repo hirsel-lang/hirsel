@@ -64,7 +64,8 @@ target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD"
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources "$OUTPUT/linux-x86_64/libexec/hirsel/prof" target/release-prof/hirsel "$SPIN_PACKAGE"
 ```
 
-An empty `LIBSYSTEM_TBD` selects Linux x86-64 alone. With the SDK stub,
+An empty `LIBSYSTEM_TBD` selects Linux x86-64 alone and `linux-arm64` both Linux
+targets. With the SDK stub,
 the cross build emits objects for the same checked reader and links them with
 the target runtime. The Linux binaries use static libc. Darwin links libSystem.
 The pinned release CLIs predate the `prof` subcommand. Invoke the installed

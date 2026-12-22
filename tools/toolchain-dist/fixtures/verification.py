@@ -32,10 +32,15 @@ def run_driver():
         def release_tool():
             if built := os.getenv('HIRSEL_RELEASE_TOOL'):
                 return Path(built).resolve(strict=True)
-            out = scratch / 'release'
-            subprocess.run([compiler, 'self-host', 'stage', '--distribution', 'hirsel-release', '--out', out],
-                           cwd=DIST.parents[1], stdout=subprocess.DEVNULL, check=True)
-            return out / 'hirsel-release'
+            # The compiler stages only inside the checkout.
+            checkout = DIST.parents[1]
+            (checkout / 'target').mkdir(exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix='release-tool-', dir=checkout / 'target') as staged:
+                out = Path(staged).relative_to(checkout) / 'stage'
+                subprocess.run([compiler, 'self-host', 'stage', '--no-refresh-units', '--distribution',
+                                'hirsel-release', '--out', out],
+                               cwd=checkout, stdout=subprocess.DEVNULL, check=True)
+                return Path(shutil.copy2(checkout / out / 'hirsel-release', scratch / 'hirsel-release'))
 
         inputs = {'FIXTURE_POLICY': hdata.policy, 'FIXTURE_VERIFY': hdata.verifier,
                   'FIXTURE_IMAGES': lambda: build_api()['release_images'](scratch),
@@ -173,8 +178,7 @@ def fixture_command(service, argv, **data):
     if 'write' in effects:
         path, report = effects['write']
         Path(path).write_text(json.dumps(report))
-    if 'produce' in effects:
-        path, content = effects['produce']
+    for path, content in effects.get('produce', []):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         Path(path).write_text(content)
     if status := effects.get('status'):
@@ -197,13 +201,9 @@ def canary(op, args):
     barrier = Barrier(len(release_prepare.TARGETS), timeout=5)
 
     def invoke(*command, **kwargs):
-        from contextlib import chdir
         compiler = kwargs.get('env', {}).get('HIRSEL')
         trace(*command, *([compiler] if compiler else []), path='commands')
-        # A staged distribution program lands relative to the checkout.
-        checkout = root if op == 'host' else api['CHECKOUT']
-        with chdir(checkout if 'self-host' in map(str, command) else root):
-            return fixture_command('canary', command, settings=settings)
+        return fixture_command('canary', command, settings=settings)
 
     def smoke(checkout, target, tag, work, release, candidate, digest, invoke):
         trace(target, digest, (work / 'qualified.json').exists(), path='smoke-' + target)
@@ -258,15 +258,8 @@ def canary(op, args):
 def catalog(op, args):
     import io
     from types import SimpleNamespace
-    import release_record
 
-    # A rolling record carries both Linux hosts, whichever of them the product ships today.
     product = hdata.release_product()
-    x86, arm = 'x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu'
-    product['hosts'].setdefault(arm, product['hosts'][x86] | {'platform': 'Linux-aarch64'})
-    product['slots'].setdefault(arm, product['slots'][x86])
-    hdata.release_product = release_record.release_product = lambda: product
-
     root = Path.cwd()
     tool = Path(os.environ['HIRSEL_RELEASE_TOOL'])
     os.environ.update(HIRSEL_RELEASE_STATE=str(root / 'state'), XDG_STATE_HOME=str(root / 'state'),
@@ -435,9 +428,7 @@ def kit(op, args):
 
 def build_api():
     from unittest.mock import patch
-    hosts = {'x86_64-unknown-linux-gnu': {'platform': 'Linux-x86_64'}}
-    with (patch.object(hdata, 'release_product', return_value={'hosts': hosts}),
-          patch.object(hdata, 'host_target', return_value=next(iter(hosts)))):
+    with patch.object(hdata, 'host_target', return_value='x86_64-unknown-linux-gnu'):
         return runpy.run_path(str(DIST / 'build'))['main'].__globals__
 
 
@@ -466,8 +457,17 @@ def build(op, args):
         trace(name, compiler.name, compiler.is_file(), work.is_dir(), 'QEMU_LD_PREFIX' in (env or {}))
         return []
 
+    def assemble(out, target, programs=None):
+        shutil.copytree('input', out)
+        kits = root / 'kits'
+        kits.mkdir()
+        if target == api['HOST_TARGET']:
+            return out / 'hirsel', kits
+        shutil.copyfile('builder', kits / 'hirsel')
+        return kits / 'hirsel', kits
+
     api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: 'a' * 40 if argv[1] == 'rev-parse' else ''),
-               build=lambda out, *a, **kw: shutil.copytree('input', out),
+               build=assemble,
                release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
                relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)
     if op == 'floor':

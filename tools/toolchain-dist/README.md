@@ -102,7 +102,16 @@ copies `kits/linux-x86_64` into the prefix and installs the core products, packs
 and helpers with the kit's own `hirsel`. Set `HIRSEL_BIN` to the seed compiler.
 `--check-glibc PREFIX` keeps every dynamic helper at or below `GLIBC_2.28`, and the
 static `hirsel` runs under host `qemu-x86_64 -cpu Nehalem` (`x86-64-v2`).
-Only Linux x86-64 builds this way; Linux ARM64 follows once its kit assembles without Buck.
+
+Both Linux hosts build on x86-64. `--linux-target aarch64-unknown-linux-gnu`
+cross-builds the ARM64 host with the x86-64 kit's compiler, and needs the GNU
+AArch64 cross tools and static `qemu-aarch64`. Only the ARM64 CLI runs under
+QEMU: to install its products, state its version and lock the fixture companion.
+The remote build worker runs as it is bound to a kit's compiler, so the ARM64 host
+omits `libexec/hirsel/build-worker`. The relocation and `--check-fresh` checks need
+the target's own machine.
+`--programs DIR` also writes the installer, launcher, fault worker and release
+verifier for that host.
 
 ### Release decision
 
@@ -171,8 +180,8 @@ The signing host cuts a prerelease with
 `tools/toolchain-dist/cut pre TAG --commit SHA --key KEY`. SHA must be the head
 of origin's `release/X.Y.Z` branch, and origin must not have TAG yet. Before any
 tag exists the cut takes the same fast path as a canary: it runs the release
-gates at SHA, builds the Linux x86-64 host and smokes it through a clean
-install-and-run, in about 15 to 20 minutes. It does not wait on tier M's
+gates at SHA, builds both Linux hosts and smokes each through a clean
+install-and-run. It does not wait on tier M's
 `ci/main`, a nightly delta or the workspace law board; those keep judging main
 continuously under `ci/watchdog`, and the hosted Release workflow runs the full Linux
 suite for stable tags, where every red fails. Only an approved candidate pushes the
@@ -180,8 +189,10 @@ annotated tag, through `tools/ci-dispatch release.yml TAG --push-tag` from the
 builder checkout at SHA, so the tag records a passed gate and a red never burns
 a version. Without `--key` the cut stops after pushing the tag.
 A canary checks notices and both exact clean install-and-run results.
-Prerelease and canary builds produce the Linux x86-64 host on the signing host.
-The host checks the glibc floor and smokes a clean install before it publishes. Stable promotion takes `--stable-run RUN` and checks
+Prerelease and canary builds produce both Linux hosts on the x86-64 signing host.
+It checks each host's glibc floor and smokes a clean install before it publishes.
+The ARM64 smoke runs in a `linux/arm64` container under the host's QEMU 9.2 or
+later, registered with binfmt under the open-binary flag (`O`). Signing refuses a missing or extra Linux host. Stable promotion takes `--stable-run RUN` and checks
 the full green release and attested exact Linux inventory before it signs a
 pointer. Signing keys remain on that host.
 

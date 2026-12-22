@@ -1625,46 +1625,6 @@
     mov x1, #5
     ret
 
-.section .text.boot_ns,"ax"
-    sub sp, sp, #16
-    mov x0, #7
-    mov x1, sp
-    mov x8, #113
-    svc #0
-    tbnz x0, #63, .Lboot_failed
-    ldp x0, x1, [sp]
-    movz x12, #0xca00
-    movk x12, #0x3b9a, lsl #16
-    madd x0, x0, x12, x1
-    add sp, sp, #16
-    finish
-.Lboot_failed:
-    add sp, sp, #16
-    mov x0, #0
-    mov x1, #5
-    ret
-
-.section .text.wall_ms,"ax"
-    sub sp, sp, #16
-    mov x0, #0
-    mov x1, sp
-    mov x8, #113
-    svc #0
-    tbnz x0, #63, .Lwall_failed
-    ldp x0, x1, [sp]
-    mov x12, #0x4240
-    movk x12, #15, lsl #16
-    udiv x1, x1, x12
-    mov x12, #1000
-    madd x0, x0, x12, x1
-    add sp, sp, #16
-    finish
-.Lwall_failed:
-    add sp, sp, #16
-    mov x0, #0
-    mov x1, #5
-    ret
-
 .section .text.wait_until,"ax"
     sub sp, sp, #16
     movz x12, #0xca00
@@ -2907,16 +2867,16 @@
 
 // dir_create_readonly(dir, path) atomically creates a read-only (0444, subject to
 // umask) write-only handle beneath a writable Dir without following any symlink.
-.section .text.dir_create_readonly,"ax"
-    tbnz x0, #32, .Lcr_denied
+.macro create_beneath mode
+    tbnz x0, #32, .Ldenied\@
     mov w0, w0
     ldp x4, x5, [x1]
     cmp x5, #4096
-    b.hs .Lcr_long
+    b.hs .Llong\@
     sub sp, sp, #32
     movz x11, #0x00c1                // O_WRONLY | O_CREAT | O_EXCL
     movk x11, #0x0008, lsl #16       // | O_CLOEXEC (0x80000)
-    mov x12, #292                    // 0444, subject to umask
+    mov x12, #\mode                  // subject to umask
     stp x11, x12, [sp]
     mov x3, #14                      // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
     str x3, [sp, #16]
@@ -2951,18 +2911,429 @@
     svc #0
     add sp, sp, #4096
     add sp, sp, #32
-    tbnz x0, #63, .Lcr_done
+    tbnz x0, #63, .Ldone\@
     mov x10, #0x200000000
     orr x0, x0, x10
-.Lcr_done:
+.Ldone\@:
     finish
 5:  add sp, sp, #4096
     add sp, sp, #32
-.Lcr_denied:
+.Ldenied\@:
     mov x0, #-13
     finish
-.Lcr_long:
+.Llong\@:
     mov x0, #-36
+    finish
+.endm
+
+.section .text.dir_create_readonly,"ax"
+    create_beneath 292               // 0444
+
+.section .text.dir_create_private,"ax"
+    create_beneath 384               // 0600
+
+// name_check(bytes, out): host.component's rules in its order. out[0] is the NameError
+// tag plus one (Empty, Dot, Separator, Nul, TooLong) or zero, out[1] the offending index.
+.section .text.name_check,"ax"
+    ldp x4, x5, [x0]
+    mov x2, #1
+    cbz x5, .Lname_done
+    mov x2, #5
+    cmp x5, #1023
+    b.hi .Lname_done
+    mov x2, #2
+    cmp x5, #2
+    b.hi .Lname_scan
+    ldrb w3, [x4]
+    cmp w3, #46
+    b.ne .Lname_scan
+    cmp x5, #1
+    b.eq .Lname_done
+    ldrb w3, [x4, #1]
+    cmp w3, #46
+    b.eq .Lname_done
+.Lname_scan:
+    mov x6, #0
+.Lname_byte:
+    ldrb w3, [x4, x6]
+    mov x2, #3
+    cmp w3, #47
+    b.eq .Lname_found
+    mov x2, #4
+    cbz w3, .Lname_found
+    add x6, x6, #1
+    cmp x6, x5
+    b.lo .Lname_byte
+    mov x2, #0
+    b .Lname_done
+.Lname_found:
+    str x6, [x1, #8]
+.Lname_done:
+    str x2, [x1]
+    finish
+
+.macro enter_frame bytes
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #\bytes
+.endm
+.macro leave_frame
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish
+.endm
+
+// Copies the String at x1 to \buffer as a terminated path without empty, "." or ".."
+// components. x6 ends at the terminator. x3..x7 are scratch.
+.macro beneath_path buffer, denied, long
+    ldp x4, x5, [x1]
+    cmp x5, #4096
+    b.hs \long
+    mov x6, \buffer
+    mov x7, #0
+.Lpath_copy\@:
+    cbz x5, .Lpath_last\@
+    ldrb w3, [x4], #1
+    cbz w3, \denied
+    strb w3, [x6], #1
+    sub x5, x5, #1
+    cmp w3, #47
+    b.eq .Lpath_separator\@
+    cmp w3, #46
+    b.ne .Lpath_ordinary\@
+    add x7, x7, #1
+    b .Lpath_copy\@
+.Lpath_ordinary\@:
+    mov x7, #3
+    b .Lpath_copy\@
+.Lpath_separator\@:
+    cmp x7, #3
+    b.lo \denied
+    mov x7, #0
+    b .Lpath_copy\@
+.Lpath_last\@:
+    cmp x7, #3
+    b.lo \denied
+    strb wzr, [x6]
+.endm
+
+// Splits the path at \buffer before its last component, moving \end back from its
+// terminator. \parent opens beneath the Dir in x9, or stays x9 for a single component.
+// [sp, #0..#23] holds the open_how.
+.macro parent_open end, buffer, leaf, parent, resolve, fail
+    mov \leaf, \buffer
+.Lparent_back\@:
+    cmp \end, \buffer
+    b.eq .Lparent_kept\@
+    ldrb w3, [\end, #-1]!
+    cmp w3, #47
+    b.ne .Lparent_back\@
+    strb wzr, [\end]
+    add \leaf, \end, #1
+    mov x3, #0x4000                  // O_DIRECTORY
+    movk x3, #0x0028, lsl #16        // | O_PATH | O_CLOEXEC
+    mov x4, #\resolve
+    stp x3, xzr, [sp]
+    str x4, [sp, #16]
+    mov x0, x9
+    mov x1, \buffer
+    mov x2, sp
+    mov x3, #24
+    mov x8, #437
+    svc #0
+    tbnz x0, #63, \fail
+    mov \parent, x0
+.Lparent_kept\@:
+.endm
+.macro parent_close parent
+    cmp \parent, x9
+    b.eq .Lparent_closed\@
+    mov x3, x0
+    mov x0, \parent
+    mov x8, #57
+    svc #0
+    mov x0, x3
+.Lparent_closed\@:
+.endm
+
+// dir_mkdir(dir, path) makes a 0700 directory in a writable Dir. The parent prefix opens
+// beneath the Dir, and the leaf is created there without following anything.
+.section .text.dir_mkdir,"ax"
+    enter_frame 4096
+    sub sp, sp, #32
+    mov w9, w0
+    mov x12, x9
+    tbnz x0, #32, .Lmkdir_denied
+    add x10, sp, #32
+    beneath_path x10, .Lmkdir_denied, .Lmkdir_long
+    parent_open x6, x10, x11, x12, 10, .Lmkdir_done
+    mov x0, x12
+    mov x1, x11
+    mov x2, #448
+    mov x8, #34
+    svc #0
+    b .Lmkdir_done
+.Lmkdir_long:
+    mov x0, #-36
+    b .Lmkdir_done
+.Lmkdir_denied:
+    mov x0, #-13
+.Lmkdir_done:
+    parent_close x12
+    leave_frame
+
+// The lowest hex digits of a word, at least one, written at x6.
+.macro hex_word reg
+    clz x3, \reg
+    mov x4, #15
+    subs x3, x4, x3, lsr #2
+    csel x3, x3, xzr, hs
+    lsl x3, x3, #2
+.Lhex_digit\@:
+    lsr x4, \reg, x3
+    and w4, w4, #15
+    add w5, w4, #48
+    cmp w4, #10
+    add w4, w4, #87
+    csel w4, w5, w4, lo
+    strb w4, [x6], #1
+    subs x3, x3, #4
+    b.pl .Lhex_digit\@
+.endm
+
+// dir_mktemp(dir, name, file) makes a 0700 directory, or with file a 0600 write-only file,
+// named the prefix plus h{pid}x{n} in a writable Dir and appends that suffix to the name. n
+// starts at the monotonic clock and moves past every taken name, at most 128 times. The name
+// is one component, so opening it without following a link stays beneath the Dir.
+.section .text.dir_mktemp,"ax"
+    enter_frame 4096
+    sub sp, sp, #32
+    tbnz x0, #32, .Ltemp_denied
+    mov w9, w0
+    mov x10, x1
+    mov x11, x2
+    ldp x4, x5, [x1]
+    cmp x5, #4064
+    b.hs .Ltemp_long
+    add x7, sp, #16
+    mov x12, x7
+    cbz x5, .Ltemp_prefixed
+.Ltemp_byte:
+    ldrb w3, [x4], #1
+    cbz w3, .Ltemp_denied
+    cmp w3, #47
+    b.eq .Ltemp_denied
+    strb w3, [x12], #1
+    subs x5, x5, #1
+    b.ne .Ltemp_byte
+.Ltemp_prefixed:
+    mov x8, #172
+    svc #0
+    mov x13, x0
+    mov x0, #1
+    mov x1, sp
+    mov x8, #113
+    svc #0
+    ldp x3, x4, [sp]
+    movz x5, #0xca00
+    movk x5, #0x3b9a, lsl #16
+    madd x14, x3, x5, x4
+    mov x15, #128
+.Ltemp_attempt:
+    mov x6, x12
+    mov w3, #104
+    strb w3, [x6], #1
+    hex_word x13
+    mov w3, #120
+    strb w3, [x6], #1
+    hex_word x14
+    strb wzr, [x6]
+    mov x0, x9
+    mov x1, x7
+    cbnz x11, .Ltemp_file
+    mov x2, #448
+    mov x8, #34
+    svc #0
+    b .Ltemp_tried
+.Ltemp_file:
+    mov x2, #0x00c1                  // O_WRONLY | O_CREAT | O_EXCL
+    movk x2, #0x0008, lsl #16        // | O_CLOEXEC
+    mov x3, #384
+    mov x8, #56
+    svc #0
+.Ltemp_tried:
+    add x14, x14, #1
+    cmn x0, #17
+    b.ne .Ltemp_made
+    subs x15, x15, #1
+    b.ne .Ltemp_attempt
+    mov x0, #-11
+    b .Ltemp_done
+.Ltemp_made:
+    tbnz x0, #63, .Ltemp_done
+    cbnz x11, .Ltemp_tag
+    mov x0, x9
+    mov x1, x7
+    mov x2, #0xc000                  // O_DIRECTORY | O_NOFOLLOW
+    movk x2, #0x0008, lsl #16        // | O_CLOEXEC
+    mov x3, #0
+    mov x8, #56
+    svc #0
+    tbz x0, #63, .Ltemp_opened
+    mov x13, x0
+    mov x0, x9
+    mov x1, x7
+    mov x2, #0x200                   // AT_REMOVEDIR
+    mov x8, #35
+    svc #0
+    mov x0, x13
+    b .Ltemp_done
+.Ltemp_tag:
+    orr x0, x0, #0x200000000
+.Ltemp_opened:
+    ldp x4, x5, [x10]
+    add x4, x4, x5
+.Ltemp_copy:
+    ldrb w3, [x12], #1
+    strb w3, [x4], #1
+    add x5, x5, #1
+    cmp x12, x6
+    b.ne .Ltemp_copy
+    str x5, [x10, #8]
+    b .Ltemp_done
+.Ltemp_long:
+    mov x0, #-36
+    b .Ltemp_done
+.Ltemp_denied:
+    mov x0, #-13
+.Ltemp_done:
+    leave_frame
+
+// dir_rename(dir, from, to) moves a directory to a free name in a writable Dir. Neither
+// parent prefix crosses a link, and a target beneath the source is refused.
+.section .text.dir_rename,"ax"
+    enter_frame 4096
+    sub sp, sp, #4096
+    sub sp, sp, #160
+    mov w9, w0
+    mov x12, x9
+    mov x16, x9
+    tbnz x0, #32, .Lrename_denied
+    mov x14, x1
+    mov x15, x2
+    add x10, sp, #160
+    add x11, x10, #4096
+    beneath_path x10, .Lrename_denied, .Lrename_long
+    mov x17, x6
+    mov x1, x15
+    beneath_path x11, .Lrename_denied, .Lrename_long
+    parent_open x17, x10, x13, x12, 12, .Lrename_done
+    mov x0, x12
+    mov x1, x13
+    add x2, sp, #32
+    mov x3, #0x100                   // AT_SYMLINK_NOFOLLOW
+    mov x8, #79
+    svc #0
+    cbnz x0, .Lrename_done
+    ldr w3, [sp, #48]
+    and w3, w3, #0xf000
+    cmp w3, #0x4000
+    b.ne .Lrename_denied
+    ldp x4, x5, [x14]
+    ldp x1, x7, [x15]
+    cmp x7, x5
+    b.ls .Lrename_target
+.Lrename_prefix:
+    ldrb w3, [x4], #1
+    ldrb w8, [x1], #1
+    cmp w3, w8
+    b.ne .Lrename_target
+    subs x5, x5, #1
+    b.ne .Lrename_prefix
+    ldrb w3, [x1]
+    cmp w3, #47
+    b.eq .Lrename_denied
+.Lrename_target:
+    parent_open x6, x11, x17, x16, 12, .Lrename_done
+    mov x0, x16
+    mov x1, x17
+    add x2, sp, #32
+    mov x3, #0x100
+    mov x8, #79
+    svc #0
+    cmn x0, #2
+    b.eq .Lrename_move
+    cbnz x0, .Lrename_done
+    ldr w3, [sp, #48]
+    and w3, w3, #0xf000
+    cmp w3, #0xa000
+    b.eq .Lrename_denied
+    mov x0, #-17
+    b .Lrename_done
+.Lrename_move:
+    mov x0, x12
+    mov x1, x13
+    mov x2, x16
+    mov x3, x17
+    mov x4, #1                       // RENAME_NOREPLACE
+    mov x8, #276
+    svc #0
+    cmn x0, #22
+    b.ne .Lrename_done
+    b .Lrename_denied
+.Lrename_long:
+    mov x0, #-36
+    b .Lrename_done
+.Lrename_denied:
+    mov x0, #-13
+.Lrename_done:
+    parent_close x12
+    parent_close x16
+    leave_frame
+
+.section .text.env_raw,"ax"
+    ldr x9, [x0]
+    add x9, x0, x9, lsl #3
+    add x9, x9, #16
+    mov x10, #0
+1:  ldr x11, [x9, x10, lsl #3]
+    cbz x11, 2f
+    add x10, x10, #1
+    b 1b
+2:  lsl x1, x10, #5
+    add x1, x1, #24
+    mov x0, #0
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    tbnz x0, #63, 6f
+    add x11, x0, #24
+    stp x11, x10, [x0]
+    add x12, x11, x10, lsl #3
+3:  cbz x10, 5f
+    str x12, [x11], #8
+    ldr x13, [x9], #8
+    mov x14, x13
+4:  ldrb w15, [x14], #1
+    cbnz w15, 4b
+    sub x14, x14, x13
+    sub x14, x14, #1
+    stp x13, x14, [x12], #24
+    sub x10, x10, #1
+    b 3b
+5:  finish
+6:  mov x1, #7
+    ret
+
+.section .text.env_release_raw,"ax"
+    ldr x1, [x0, #8]
+    lsl x1, x1, #5
+    add x1, x1, #24
+    mov x8, #215
+    svc #0
     finish
 
 .section .text.exec_resize,"ax"
@@ -3079,214 +3450,3 @@
 .Lzero_denied:
     mov x0, #-13
     finish
-
-.section .text.sha1_compress,"ax"
-    // sha1_compress(state, blocks, n): five words of state, one to a doubleword.
-    cbz x2, 9f
-    sub sp, sp, #320
-1:  mov x3, sp
-    mov w4, #16
-2:  ldr w5, [x1], #4
-    rev w5, w5
-    str w5, [x3], #4
-    subs w4, w4, #1
-    b.ne 2b
-    mov w4, #64
-3:  ldur w5, [x3, #-12]
-    ldur w6, [x3, #-32]
-    eor w5, w5, w6
-    ldur w6, [x3, #-56]
-    eor w5, w5, w6
-    ldur w6, [x3, #-64]
-    eor w5, w5, w6
-    ror w5, w5, #31
-    str w5, [x3], #4
-    subs w4, w4, #1
-    b.ne 3b
-    ldr w5, [x0]
-    ldr w6, [x0, #8]
-    ldr w7, [x0, #16]
-    ldr w8, [x0, #24]
-    ldr w9, [x0, #32]
-    mov x3, sp
-    mov w4, #0
-4:  cmp w4, #20
-    b.hs 5f
-    eor w10, w7, w8
-    and w10, w10, w6
-    eor w10, w10, w8
-    mov w11, #0x7999
-    movk w11, #0x5a82, lsl #16
-    b 8f
-5:  cmp w4, #40
-    b.hs 6f
-    eor w10, w6, w7
-    eor w10, w10, w8
-    mov w11, #0xeba1
-    movk w11, #0x6ed9, lsl #16
-    b 8f
-6:  cmp w4, #60
-    b.hs 7f
-    orr w10, w6, w7
-    and w10, w10, w8
-    and w12, w6, w7
-    orr w10, w10, w12
-    mov w11, #0xbcdc
-    movk w11, #0x8f1b, lsl #16
-    b 8f
-7:  eor w10, w6, w7
-    eor w10, w10, w8
-    mov w11, #0xc1d6
-    movk w11, #0xca62, lsl #16
-8:  ldr w12, [x3], #4
-    ror w13, w5, #27
-    add w13, w13, w10
-    add w13, w13, w9
-    add w13, w13, w11
-    add w13, w13, w12
-    mov w9, w8
-    mov w8, w7
-    ror w7, w6, #2
-    mov w6, w5
-    mov w5, w13
-    add w4, w4, #1
-    cmp w4, #80
-    b.lo 4b
-    ldr w10, [x0]
-    add w10, w10, w5
-    str x10, [x0]
-    ldr w10, [x0, #8]
-    add w10, w10, w6
-    str x10, [x0, #8]
-    ldr w10, [x0, #16]
-    add w10, w10, w7
-    str x10, [x0, #16]
-    ldr w10, [x0, #24]
-    add w10, w10, w8
-    str x10, [x0, #24]
-    ldr w10, [x0, #32]
-    add w10, w10, w9
-    str x10, [x0, #32]
-    subs x2, x2, #1
-    b.ne 1b
-    add sp, sp, #320
-9:  mov x0, #0
-    finish
-
-.section .text.sha512_blocks,"ax"
-    // sha512_blocks(state, blocks, n).
-    cbz x2, 5f
-    sub sp, sp, #640
-    adr x17, 6f
-1:  mov x3, sp
-    mov x4, #16
-2:  ldr x5, [x1], #8
-    rev x5, x5
-    str x5, [x3], #8
-    subs x4, x4, #1
-    b.ne 2b
-    mov x4, #64
-3:  ldur x5, [x3, #-120]
-    ror x6, x5, #1
-    eor x6, x6, x5, ror #8
-    eor x6, x6, x5, lsr #7
-    ldur x5, [x3, #-16]
-    ror x7, x5, #19
-    eor x7, x7, x5, ror #61
-    eor x7, x7, x5, lsr #6
-    ldur x5, [x3, #-128]
-    add x5, x5, x6
-    ldur x6, [x3, #-56]
-    add x5, x5, x6
-    add x5, x5, x7
-    str x5, [x3], #8
-    subs x4, x4, #1
-    b.ne 3b
-    ldp x8, x9, [x0]
-    ldp x10, x11, [x0, #16]
-    ldp x12, x13, [x0, #32]
-    ldp x14, x15, [x0, #48]
-    mov x3, sp
-    mov x4, x17
-    mov x16, #80
-4:  ror x5, x12, #14
-    eor x5, x5, x12, ror #18
-    eor x5, x5, x12, ror #41
-    eor x6, x13, x14
-    and x6, x6, x12
-    eor x6, x6, x14
-    add x5, x5, x6
-    add x5, x5, x15
-    ldr x6, [x3], #8
-    ldr x7, [x4], #8
-    add x5, x5, x6
-    add x5, x5, x7
-    add x11, x11, x5
-    ror x6, x8, #28
-    eor x6, x6, x8, ror #34
-    eor x6, x6, x8, ror #39
-    and x7, x8, x9
-    orr x15, x8, x9
-    and x15, x15, x10
-    orr x7, x7, x15
-    add x6, x6, x7
-    add x5, x5, x6
-    mov x15, x14
-    mov x14, x13
-    mov x13, x12
-    mov x12, x11
-    mov x11, x10
-    mov x10, x9
-    mov x9, x8
-    mov x8, x5
-    subs x16, x16, #1
-    b.ne 4b
-    ldp x5, x6, [x0]
-    add x8, x8, x5
-    add x9, x9, x6
-    stp x8, x9, [x0]
-    ldp x5, x6, [x0, #16]
-    add x10, x10, x5
-    add x11, x11, x6
-    stp x10, x11, [x0, #16]
-    ldp x5, x6, [x0, #32]
-    add x12, x12, x5
-    add x13, x13, x6
-    stp x12, x13, [x0, #32]
-    ldp x5, x6, [x0, #48]
-    add x14, x14, x5
-    add x15, x15, x6
-    stp x14, x15, [x0, #48]
-    subs x2, x2, #1
-    b.ne 1b
-    add sp, sp, #640
-5:  mov x0, #0
-    finish
-6:
-    .quad 0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f
-    .quad 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019
-    .quad 0x923f82a4af194f9b, 0xab1c5ed5da6d8118, 0xd807aa98a3030242
-    .quad 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2
-    .quad 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235
-    .quad 0xc19bf174cf692694, 0xe49b69c19ef14ad2, 0xefbe4786384f25e3
-    .quad 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275
-    .quad 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5
-    .quad 0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f
-    .quad 0xbf597fc7beef0ee4, 0xc6e00bf33da88fc2, 0xd5a79147930aa725
-    .quad 0x06ca6351e003826f, 0x142929670a0e6e70, 0x27b70a8546d22ffc
-    .quad 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df
-    .quad 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6
-    .quad 0x92722c851482353b, 0xa2bfe8a14cf10364, 0xa81a664bbc423001
-    .quad 0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218
-    .quad 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8
-    .quad 0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99
-    .quad 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb
-    .quad 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3, 0x748f82ee5defb2fc
-    .quad 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec
-    .quad 0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915
-    .quad 0xc67178f2e372532b, 0xca273eceea26619c, 0xd186b8c721c0c207
-    .quad 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba
-    .quad 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b
-    .quad 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc
-    .quad 0x431d67c49c100d4c, 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a
-    .quad 0x5fcb6fab3ad6faec, 0x6c44198c4a475817

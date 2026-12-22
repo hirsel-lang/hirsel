@@ -3,6 +3,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
@@ -100,6 +101,21 @@ def release_product():
         if floor := floors[target]:
             host['linux_floor'] = floor
     return data | config
+
+
+def user_emulator(machine):
+    for name in (f'qemu-{machine}', f'qemu-{machine}-static'):
+        if qemu := shutil.which(name):
+            return qemu
+    raise SystemExit(f'this step needs qemu-{machine} (qemu-user) on PATH')
+
+
+def emulator(target):
+    """The command prefix that runs a `target` image here, empty on its own machine."""
+    machine = target.partition('-')[0]
+    if not target.endswith('-linux-gnu') or machine == platform.machine():
+        return []
+    return [user_emulator(machine)]
 
 
 def libraries(names):
@@ -204,9 +220,7 @@ def notices(action, bundle=None, target='', llvm=None):
                 continue
             program = package(ROOT / 'core' / helper['source_package'], compiler())['program']
             dirs.update(g['fields'][0] for g in program.get('grants') or [] if g['case'] == 'InstalledDir')
-        registry = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
-        request.update(libraries=libraries(sorted(dirs)),
-                       foreign=verify('foreign-files', libraries=[f'{name}.tbd' for name in registry['apple_runtime']]))
+        request['libraries'] = libraries(sorted(dirs))
     if bundle is not None:
         request.update(entries=[p.name for p in bundle.iterdir()], bundle=file_inventory(bundle))
         if llvm is not None:
@@ -272,7 +286,8 @@ def driver(host, package, scratch, tools, arguments, **options):
     return subprocess.call([scratch / 'driver', '--hirsel-exec=' + grant, *arguments], cwd=scratch)
 
 
-def programs(image, work, mode, *, output=None, node=None, tsc=None):
+def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None):
+    """Run the product program checks or builds. `target` cross-builds the Linux helpers."""
     with tempfile.TemporaryDirectory(prefix='programs-', dir=work) as raw:
         scratch = Path(raw).resolve()
         run = scratch / 'work'
@@ -282,13 +297,17 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None):
             (run / 'toolchain').mkdir()
             for name in ('std@1.capture', 'shell', 'tasks-shell'):
                 shutil.copyfile(installed / name, run / 'toolchain' / name)
+            if target is None:
+                # The build worker compiles the command line, whose tables are generated.
+                subprocess.run([image.resolve(), 'self-host', 'gen-units', '--write'], cwd=ROOT,
+                               stdout=subprocess.DEVNULL, check=True)
         tools = {'hirsel': image}
         if node:
             tools['node'] = node
         script = str(tsc.resolve()) if tsc else ''
         # Up to HIRSEL_JOBS product helper builds run at once.
         jobs = os.environ.get('HIRSEL_JOBS') or '4'
-        arguments = [mode, ROOT, jobs] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
+        arguments = [mode, ROOT, jobs, *([target] if target else [])] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
         status = driver(image.resolve() if output else compiler(), 'programs', scratch, tools,
                         arguments, mode=mode, tsc=script)
         if status:

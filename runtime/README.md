@@ -113,7 +113,8 @@ By default the desktop build produces all three archives. To build a subset,
 append one or more of `linux-x86_64`, `linux-arm64` and `darwin-arm64`.
 The input list contains one path per line relative to the runtime directory.
 Select ordinary, sdk, recording, embed or embed-gate. An empty SDK selects
-only Linux x86-64 for helper builds and the target inventory.
+only Linux x86-64 for helper builds and the target inventory, and `linux-arm64`
+selects both Linux targets.
 
 ```sh
 "$runner/host" "$runner/driver" inputs runtime linux-x86_64 ordinary
@@ -159,12 +160,13 @@ Cross-linking does not exercise the Swift fixtures or provide their launch grant
 ## Desktop kits
 
 Use a fresh stage directory containing a prepared Linux x86-64 `hirsel`
-and its sibling `toolchain/`. Supply `linux-arm64/` and `darwin-arm64/`
-under that directory, each with its prepared `hirsel.o` and matching
-`toolchain/`. The stage owns these compiler inputs. The runtime build
+and its sibling `toolchain/`. For all three targets, supply `darwin-arm64/`
+under that directory with its prepared `hirsel.o` and matching `toolchain/`.
+The builder stages the Linux ARM64 CLI itself. The stage owns these compiler inputs. The runtime build
 uses this checkout's emitter, runtime sources and SDK source lists.
 Set `DOWNLOADS` to a directory holding the pinned Zig libSystem.tbd under
-its SHA-256 name, such as `~/.cache/hirsel/native-kit/downloads`.
+its SHA-256 name, such as `~/.cache/hirsel/native-kit/downloads`, or to
+`linux-arm64` to build both Linux kits without Darwin.
 The Darwin kit carries the Darwin Sim archive and shell, which the compiler links
 itself, so native builds, tests and Tasks programs link on a Mac.
 

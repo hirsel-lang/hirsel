@@ -53,24 +53,23 @@ target/runtime-tools/host target/runtime-tools/driver launcher runtime "$RT_BUIL
 shell=target/launcher/linux-x86_64
 pin=$(sha256sum "$shell" | cut -d' ' -f1)
 "$SEED" self-host stage --launcher-shell "$shell" "$pin" --out target/kit
-for os in linux darwin; do
-    triple=aarch64-unknown-linux-gnu
-    if test "$os" = darwin; then triple=aarch64-apple-darwin; fi
-    program=target/$os-shell
-    "$SEED" self-host stage --no-refresh-units --out "target/kit/$os-arm64" \
-        --launcher-shell "$shell" "$pin" --emit-launcher-object "$triple" \
-        --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)"
-    "$t/link-prepared-arm64.sh" "$os-arm64" "target/kit/$os-arm64" \
-        "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
-done
+program=target/darwin-shell
+"$SEED" self-host stage --no-refresh-units --out target/kit/darwin-arm64 \
+    --launcher-shell "$shell" "$pin" --emit-launcher-object aarch64-apple-darwin \
+    --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)"
+"$t/link-prepared-arm64.sh" darwin-arm64 target/kit/darwin-arm64 \
+    "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
 ```
 
-Write the Linux ARM64 empty target shell to `target/linux-shell` with
-`"$RT_BUILD" --runtime-link --target=linux-arm64 --emit=shell` and supply the Darwin
-program stub as `target/darwin-shell`. Set `ARCHIVES` to the [runtime archive
-directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the LLVM-compatible
-macOS 26 SDK stub. Linux linking requires the GNU AArch64 cross tools. The
-runtime builder links Darwin itself.
+Supply the Darwin program stub as `target/darwin-shell`. Set `ARCHIVES` to the
+[runtime archive directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the
+LLVM-compatible macOS 26 SDK stub. The runtime builder links Darwin itself.
+
+The Linux ARM64 CLI pins its own target's Sim and Exec shells, Exec helper,
+profiler, Place client and serving helpers, so its stage needs them built first.
+`bootstrap_zero_rust.sh STAGE LISTS linux-arm64` followed by
+`build_3target_kits.sh STAGE INSTALL LISTS` builds them, stages the CLI with
+`tools/compiler-cycle stage-arm64` and links it with the GNU AArch64 cross tools.
 
 The client offers TLS 1.3 X25519MLKEM768 and X25519 shares, SHA-256,
 AES-128-GCM and ChaCha20-Poly1305. Both shares are present in the first

@@ -9,8 +9,6 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | Path | Contents | Notices |
 |---|---|---|
 | `hirsel` | the native Hirsel compiler and launcher | Hirsel |
-| `runtime/*/*/libhirsel_core_rt.a` | the Hirsel runtime archive a program links, per target | Hirsel |
-| `runtime/*/*/libhirsel_data_decode_component.a` | the Hirsel data decoding component linked with the runtime, per target | Hirsel |
 | `runtime/*/*/hirsel-exec-helper` | the executable that supervises embedded Exec children, per desktop target | Hirsel |
 | `hirsel-core-toolchain.json` | the installation record | Hirsel |
 | `core-packages/*` | the core and std package images and the Store source archive | Hirsel |
@@ -63,9 +61,14 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `libexec/hirsel/std@1/*` | the pinned Hirsel standard library capture and read-only sources for installed helpers | Hirsel |
 | `libexec/hirsel/hdata_schemas@1/*` | the pinned Hirsel configuration schema capture and read-only sources for installed helpers | Hirsel |
 | `libexec/hirsel/explain` | the Hirsel rule, guide and library explainer `hirsel explain` runs, linked with the shipped runtime archive | Hirsel |
-| `libexec/hirsel/.hirsel-debug/*.debug` | detached debug information for the platform executables | Hirsel |
-| `libexec/hirsel/darwin-foreign/*` | Hirsel's Darwin foreign archive scripts, input pins and link stubs | Hirsel |
 | `share/hirsel/docs/*` | the signed offline documentation and symbol index sidecar | Hirsel |
+| `lib/libhirsel_core_rt.a` | the Hirsel runtime archive for this host | Hirsel |
+| `lib/libhirsel_pq_*.a` | the Hirsel post-quantum key exchange archive for this host | Hirsel |
+| `toolchain/*` | the compiler's program shells, standard library, schemas, sources and confined helpers | Hirsel |
+| `libexec/hirsel/host-run` | the Hirsel Direct confined program runner | Hirsel |
+| `libexec/hirsel/host-units` | the Hirsel renderer of a host's systemd units | Hirsel |
+| `libexec/hirsel/job-launcher` | the Hirsel Direct job launcher | Hirsel |
+| `libexec/hirsel/platform_main` | the Hirsel launcher that serves Places, linked with the shipped runtime archive | Hirsel |
 
 ## C and C++ runtime notices
 
@@ -111,15 +114,6 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the native Hirsel compiler and launcher",
    "path": "hirsel"
-  },
-  {
-   "contents": "the Hirsel runtime archive a program links, per target",
-   "path": "runtime/*/*/libhirsel_core_rt.a",
-   "required": true
-  },
-  {
-   "contents": "the Hirsel data decoding component linked with the runtime, per target",
-   "path": "runtime/*/*/libhirsel_data_decode_component.a"
   },
   {
    "contents": "the executable that supervises embedded Exec children, per desktop target",
@@ -330,16 +324,38 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
    "path": "libexec/hirsel/explain"
   },
   {
-   "contents": "detached debug information for the platform executables",
-   "path": "libexec/hirsel/.hirsel-debug/*.debug"
-  },
-  {
-   "contents": "Hirsel's Darwin foreign archive scripts, input pins and link stubs",
-   "path": "libexec/hirsel/darwin-foreign/*"
-  },
-  {
    "contents": "the signed offline documentation and symbol index sidecar",
    "path": "share/hirsel/docs/*"
+  },
+  {
+   "contents": "the Hirsel runtime archive for this host",
+   "path": "lib/libhirsel_core_rt.a",
+   "required": true
+  },
+  {
+   "contents": "the Hirsel post-quantum key exchange archive for this host",
+   "path": "lib/libhirsel_pq_*.a"
+  },
+  {
+   "contents": "the compiler's program shells, standard library, schemas, sources and confined helpers",
+   "path": "toolchain/*",
+   "required": true
+  },
+  {
+   "contents": "the Hirsel Direct confined program runner",
+   "path": "libexec/hirsel/host-run"
+  },
+  {
+   "contents": "the Hirsel renderer of a host's systemd units",
+   "path": "libexec/hirsel/host-units"
+  },
+  {
+   "contents": "the Hirsel Direct job launcher",
+   "path": "libexec/hirsel/job-launcher"
+  },
+  {
+   "contents": "the Hirsel launcher that serves Places, linked with the shipped runtime archive",
+   "path": "libexec/hirsel/platform_main"
   }
  ],
  "host_runtimes": {

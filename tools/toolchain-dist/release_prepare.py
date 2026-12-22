@@ -15,9 +15,8 @@ from release_queue import read_json, remember, sync_directory, sync_files, write
 from release_record import check, decode, encode
 
 DIST = Path("tools/toolchain-dist")
-# Linux ARM64 follows once its kit assembles without Buck.
-TARGETS = ("x86_64-unknown-linux-gnu",)
-X86, = TARGETS
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+X86 = TARGETS[0]
 STRIP = "/usr/bin/llvm-strip"
 MEMORY_FLOOR = 25 * 10**9
 
@@ -79,18 +78,13 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
                   root=str(docs_trust_root) if docs_trust_root else environment.get("HIRSEL_DOCS_TRUST_ROOT") or None,
                   keys=str(docs_trust_keys) if docs_trust_keys else environment.get("HIRSEL_DOCS_TRUST_KEYS") or None)
     invoke(*plan["assemble"], env=environment)
-    # The candidate compiler stages each distribution program inside the checkout.
-    staged = checkout / "target" / f"distribution-{target}"
-    shutil.rmtree(staged, ignore_errors=True)
     for name, destination, worker in plan["helpers"]:
-        invoke(prefix / "hirsel", "self-host", "stage", "--distribution", name,
-               "--out", staged.relative_to(checkout), env=environment)
         asset = Path(destination)
-        shutil.copyfile(staged / name, asset)
+        shutil.copyfile(work / "programs" / name, asset)
         asset.chmod(0o755)
         if worker:
             invoke(STRIP, asset)
-    shutil.rmtree(staged)
+    shutil.rmtree(work / "programs")
     invoke(*plan["check"])
     invoke(*plan["pack"], env=environment)
     if plan["signer"]:
@@ -230,7 +224,9 @@ def build_candidate(queue, directory, request, *, docs_signing_key=None):
     started = time.monotonic()
     proven = gates(directory, request, x86)
     cache = queue.directory / "archives"
-    builds = {X86: build_one(directory, request, x86, X86, cache, docs_signing_key=docs_signing_key)}
+    # Both builds share the compiler's build cache, so the ARM64 one reuses the x86-64 stages.
+    builds = {target: build_one(directory, request, x86, target, cache, docs_signing_key=docs_signing_key)
+              for target in TARGETS}
     ready = seal(directory, request, x86, {"gates": proven, "builds": builds})
     ready["attempt_seconds"] = round(time.monotonic() - started, 3)
     return ready

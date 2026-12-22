@@ -19,6 +19,8 @@ HIRSEL="$H" target/runtime-tools/host target/runtime-tools/driver exec-helper ru
 "$d/launch" "$d/driver" "$d" exec "$H" "$d/helpers/linux-arm64/hirsel-exec-helper" "$QEMU_AARCH64_STATIC"
 ```
 
+Pass `linux-arm64` in place of the SDK stub to build both Linux helpers alone.
+
 The same x86-64 client and child fixtures exercise both Linux helpers.
 The wait failure test uses strace to inject EIO after the startup probe.
 Use static QEMU with openat2, CLONE_PIDFD, waitid, execveat and TIOCGPTPEER

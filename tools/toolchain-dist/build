@@ -2,14 +2,17 @@
 """Build an isolated distribution bundle.
 
     tools/toolchain-dist/build --output /tmp/dist
+    tools/toolchain-dist/build --linux-target aarch64-unknown-linux-gnu --output /tmp/dist
     tools/toolchain-dist/build --host aarch64-apple-darwin --output /tmp/dist --runtime-archives DIR [--work DIR]
 
 A bundle build requires RELEASE_TAG. For an unpublished build, set
 RELEASE_TAG=v0.0.0-local. Stamping happens after the build, before the
 bundle inventory and digests are recorded. The tag never enters a compiler
-build action. A Linux x86-64 bundle stages this checkout's compiler from the
+build action. A Linux bundle builds on Linux x86-64: it stages this checkout's compiler from the
 seed (`HIRSEL_BIN`), builds its runtime and kit with the zero-Rust kit scripts
-in `tools/self-hosting/`, and assembles the prefix from that kit. Direct builds
+in `tools/self-hosting/`, and assembles the prefix from that kit. A Linux ARM64
+bundle is cross-built with the x86-64 kit's compiler. It also needs
+`gcc-aarch64-linux-gnu`, and qemu-user for the ARM64 CLI's own install. Direct builds
 refuse runtimes and outputs outside the checkout, so the Linux work directory
 lies under `target/`. Releases build on a clean runner in the pinned glibc 2.28
 image; `--check-glibc` holds every shipped ELF to that floor.
@@ -32,7 +35,7 @@ import tempfile
 import time
 
 import hdata
-from hdata import host_target, inventory_at, notices, release_product
+from hdata import emulator, host_target, inventory_at, notices, release_product, user_emulator
 
 HOST_INVENTORY = 'hirsel-host.json'
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,7 +73,7 @@ def check_glibc(prefix, workers=(), *, target=HOST_TARGET):
         parts = Path(relative).parts
         if len(parts) > 2 and parts[0] == 'runtime':
             image_target = parts[1]
-        elif len(parts) > 3 and parts[:2] == ('link', 'kit'):
+        elif len(parts) > 3 and parts[:2] in (('link', 'kit'), ('toolchain', 'targets')):
             image_target = parts[2]
         elif int.from_bytes(header[16:18], 'little') == 1:
             # Release std contains relocatable objects for both Linux targets.
@@ -119,11 +122,16 @@ def check_shared_libraries(prefix, elfs, target):
     prefix = prefix.resolve()
     failures = []
     for relative, path in elfs:
-        if relative.startswith(('link/kit/', 'libexec/hirsel/.hirsel-debug/')):
+        if relative.startswith('link/kit/'):
             continue
         parts = Path(relative).parts
         is_exec_helper = len(parts) == 4 and parts[0] == 'runtime' and parts[-1] == 'hirsel-exec-helper'
-        image_target = parts[1] if is_exec_helper else target
+        if is_exec_helper:
+            image_target = parts[1]
+        elif parts[:2] == ('toolchain', 'targets'):
+            image_target = parts[2]
+        else:
+            image_target = target
         floor = PRODUCT['hosts'][image_target]['linux_floor']
         libraries = set(floor['shared_libraries'])
         loader = Path(floor['interpreter']).name
@@ -202,6 +210,7 @@ def check_glibc_elfs(elfs, required, *, target=HOST_TARGET):
 
 
 X86_64 = 'x86_64-unknown-linux-gnu'
+ARM64 = 'aarch64-unknown-linux-gnu'
 READER = 'hirsel-read-source'
 CHECKER = 'hirsel-check-library'
 # Packages a library may not bind: the compiler and the programs built on it.
@@ -216,10 +225,7 @@ def baseline_cpu(target):
     versions to the floor."""
     if target != X86_64:
         return None
-    qemu = shutil.which('qemu-x86_64') or shutil.which('qemu-x86_64-static')
-    if qemu is None:
-        raise SystemExit('the x86-64-v2 baseline check needs qemu-x86_64 (qemu-user) on PATH')
-    return [qemu, '-cpu', 'Nehalem']
+    return [user_emulator('x86_64'), '-cpu', 'Nehalem']
 
 
 def run_on_baseline(cpu, name, command, **options):
@@ -251,7 +257,7 @@ def check_cpu_baseline(elfs, *, target=HOST_TARGET):
         return
     executables = []
     for relative, path in elfs:
-        if relative.startswith('link/kit/') or '/.hirsel-debug/' in f'/{relative}':
+        if relative.startswith('link/kit/'):
             continue
         parts = Path(relative).parts
         if parts[0] == 'runtime' and len(parts) > 2 and parts[1] != target:
@@ -276,55 +282,90 @@ def check_cpu_baseline(elfs, *, target=HOST_TARGET):
     print(f'dist: x86-64-v2 baseline passed for {len(executables)} executables', flush=True)
 
 
-def linux_kit(work):
+def linux_kits(work, target):
     """Stage this checkout's compiler from the seed and build its runtime and
-    Linux x86-64 kit with the zero-Rust kit scripts. Return the kit."""
+    Linux kits with the zero-Rust kit scripts. Return the x86-64 kit, whose
+    compiler runs here, and the kit for `target`."""
     from tools.compiler_cycle.cache import find_hirsel_seed, stage_shell_kit
     stage, lists, install = work / 'stage', work / 'lists', work / 'install'
     stage_shell_kit(stage, seed=find_hirsel_seed())
     scripts = ROOT / 'tools/self-hosting'
-    subprocess.run(['bash', scripts / 'bootstrap_zero_rust.sh', stage, lists], cwd=ROOT, check=True)
+    extra = ['linux-arm64'] if target == ARM64 else []
+    subprocess.run(['bash', scripts / 'bootstrap_zero_rust.sh', stage, lists, *extra], cwd=ROOT, check=True)
     install.mkdir()
     subprocess.run(['bash', scripts / 'build_3target_kits.sh', stage, install, lists], cwd=ROOT, check=True)
-    return install / 'kits/linux-x86_64'
+    kits = install / 'kits'
+    return kits / 'linux-x86_64', kits / {X86_64: 'linux-x86_64', ARM64: 'linux-arm64'}[target]
 
 
-def build(output):
-    """Assemble a Linux x86-64 prefix from the kit built from this checkout: the
-    kit's compiler installs the core product over it, registers the kit's Exec
-    helper, packs the role packages and builds the product helpers and the pinned
-    source reader. Direct builds refuse runtimes and outputs outside the
-    checkout, temporaries included, so the kit work lies under `target/`."""
+DISTRIBUTION = ('hirsel-install', 'hirsel-launcher', 'fault-worker', 'hirsel-release')
+
+
+def distribution_programs(stage, target, output):
+    """Build the installer, launcher, fault worker and release verifier for `target`."""
+    from tools.compiler_cycle.cache import stage_distribution
+    output.mkdir(parents=True)
+    for name in DISTRIBUTION:
+        shutil.copyfile(stage_distribution(stage, name, stage.parent / f'program-{name}', arm64=target == ARM64),
+                        output / name)
+        (output / name).chmod(0o755)
+
+
+def build(output, target, programs=None):
+    """Assemble the Linux prefix for `target` from the kits built from this
+    checkout, and the distribution programs in `programs`. Return the compiler that built it, which runs on this machine.
+    Direct builds refuse runtimes and outputs outside the checkout, temporaries
+    included, so the kit work lies under `target/`. The caller removes it."""
     (ROOT / 'target').mkdir(exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='toolchain-dist-', dir=ROOT / 'target'))
     temporary = work / 'tmp'
     temporary.mkdir()
     os.environ['TMPDIR'] = str(temporary)
     tempfile.tempdir = None
-    assemble(output, work)
-    shutil.rmtree(work)
+    compiler = assemble(output, work, target)
+    if programs is not None:
+        distribution_programs(work / 'stage', target, programs)
+    return compiler, work
 
 
-def assemble(output, work):
-    kit = linux_kit(work)
-    scratch = work / 'install-scratch'
-    scratch.mkdir()
+def install_core(kit, prefix, target, env):
+    """Copy `kit` to `prefix`, let its compiler install the core product over it
+    and register the kit's Exec helper. Return the installed compiler."""
     # Keep the kit's modes. The Exec loader refuses an image or helper its owner
     # can write, and a driver binds the helper inside its compiler's toolchain.
-    shutil.copytree(kit, output, symlinks=True)
+    shutil.copytree(kit, prefix, symlinks=True)
+    compiler = prefix / 'hirsel'
+    # The product holds the installing CLI's own shells and companions.
+    # The compiler refuses a product output outside its working directory.
+    subprocess.run([*emulator(target), compiler, 'core-product', '--install', prefix.name], cwd=prefix.parent, env=env,
+                   stdout=subprocess.DEVNULL, check=True)
+    helper, = (prefix / 'runtime' / target).glob('*/hirsel-exec-helper')
+    registration_path = prefix / 'hirsel-core-toolchain.json'
+    registration = json.loads(registration_path.read_text())
+    registration['exec_helpers'] = {target: helper.relative_to(prefix).as_posix()}
+    registration_path.write_text(json.dumps(registration, separators=(',', ':')))
+    return compiler
+
+
+def assemble(output, work, target):
+    """Install the kit's core product, pack the role packages and build the
+    product helpers and the pinned source reader."""
+    host_kit, kit = linux_kits(work, target)
+    scratch = work / 'install-scratch'
+    scratch.mkdir()
     env = dict(os.environ, SOURCE_DATE_EPOCH='0', TMPDIR=str(scratch),
                XDG_CACHE_HOME=str(scratch / 'cache'), XDG_STATE_HOME=str(scratch / 'state'))
-    compiler = output / 'hirsel'
-    # The compiler refuses a product output outside its working directory.
-    subprocess.run([compiler, 'core-product', '--install', output.name], cwd=output.parent, env=env,
-                   stdout=subprocess.DEVNULL, check=True)
-    helper, = (output / 'runtime' / X86_64).glob('*/hirsel-exec-helper')
-    registration_path = output / 'hirsel-core-toolchain.json'
-    registration = json.loads(registration_path.read_text())
-    registration['exec_helpers'] = {X86_64: helper.relative_to(output).as_posix()}
-    registration_path.write_text(json.dumps(registration, separators=(',', ':')))
-    hdata.programs(compiler, scratch, 'pack', output=output / 'core-packages')
-    hdata.programs(compiler, scratch, 'linux', output=output / 'libexec/hirsel')
+    installed = install_core(kit, output, target, env)
+    foreign = None if target == HOST_TARGET else target
+    cross = ['--target', target] if foreign else []
+    compiler = installed
+    if foreign:
+        compiler = install_core(host_kit, work / 'builder', HOST_TARGET, env)
+    packages = scratch / 'core-packages'
+    hdata.programs(compiler, scratch, 'pack', output=packages)
+    for prefix in {output, compiler.parent}:
+        shutil.copytree(packages, prefix / 'core-packages', dirs_exist_ok=True)
+    hdata.programs(compiler, scratch, 'linux', output=output / 'libexec/hirsel', target=foreign)
     # Direct writes only inside the checkout, so these build into the scratch directory.
     def program(package, name, *options):
         subprocess.run([compiler, 'build', f'compiler/{package}', '--no-debug-bundle', *options,
@@ -332,15 +373,16 @@ def assemble(output, work):
                        cwd=ROOT, env=env, stdout=subprocess.DEVNULL, check=True)
         return scratch / name
     streams = [word for grant in ('Stdin', 'Stdout', 'Stderr') for word in ('--grant', grant)]
-    shutil.copy2(program(READER, READER), output / 'libexec/hirsel' / READER)
-    shutil.copy2(program(CHECKER, CHECKER, *streams), output / 'libexec/hirsel' / CHECKER)
+    shutil.copy2(program(READER, READER, *cross), output / 'libexec/hirsel' / READER)
+    shutil.copy2(program(CHECKER, CHECKER, *cross, *streams), output / 'libexec/hirsel' / CHECKER)
     binder = program(CHECKER, 'bind', '--entry', 'local/hirsel_check_library@0/main/bind', *streams)
-    bind_toolchain(output, binder, env)
+    bind_toolchain(output, binder, env, target)
+    return compiler
 
 
-def bind_toolchain(output, binder, env):
+def bind_toolchain(output, binder, env, target):
     """Write the toolchain file the library checker reads before each request."""
-    version = subprocess.check_output([output / 'hirsel', '--version'], env=env)
+    version = subprocess.check_output([*emulator(target), output / 'hirsel', '--version'], env=env)
     packages = [path for path in sorted((output / 'core-packages').glob('*.hpkg'))
                 if path.name.rpartition('-')[0] not in UNCHECKED]
     parts = [version, (output / 'toolchain/std@1.capture').read_bytes(),
@@ -425,11 +467,8 @@ def witness(output, target):
         raise
 
 
-def fresh_witness(prefix, *, linux_only=False):
+def fresh_witness(prefix):
     """Run the installed CLI in an empty root with a read-only prefix."""
-    targets = [triple for triple, row in PRODUCT['runtime_targets'].items()
-               if 'platform' in row and (not linux_only or '-linux-' in triple)]
-
     relocated = '/opt/relocated-hirsel'
     sandbox = ['bwrap', '--unshare-all', '--die-with-parent',
                '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
@@ -454,7 +493,8 @@ def fresh_witness(prefix, *, linux_only=False):
     loader_files = [arg for path in sorted(libraries) for arg in ('--ro-bind', path, path)]
     passed = subprocess.run([*sandbox, *loader_files, '--', '/bin/sh', '-c', FRESH_SEQUENCE],
                             capture_output=True, text=True, env={})
-    accept_fresh(passed, prefix, targets)
+    # A Linux prefix registers its own Exec helper alone.
+    accept_fresh(passed, prefix, [HOST_TARGET])
     with tempfile.TemporaryDirectory(prefix='hirsel-host-') as home:
         work = Path(home)
         # A mount visible to the witness lets it check the real operator
@@ -609,10 +649,12 @@ def stamp(images, image, tag, *, darwin):
         copy.replace(image)
 
 
-def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGET,
+def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGET, builder=None,
              linux_only=False, docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
     """Stamp the prefix and complete its record. The stamped compiler produces
-    its own docs."""
+    its own docs, except in a foreign bundle, whose `builder` does."""
+    if (target != HOST_TARGET and darwin_llvm is None) != (builder is not None):
+        raise ValueError(f'a {target} bundle on {HOST_TARGET} needs the builder compiler exactly when it is foreign')
     def command(*args):
         return subprocess.check_output(args, cwd=ROOT, text=True).strip()
     commit = command('git', 'rev-parse', 'HEAD')
@@ -628,7 +670,7 @@ def manifest(output, release_tag, *, images, darwin_llvm=None, target=HOST_TARGE
         build_record.write_text(json.dumps({'version': version}, indent=2) + '\n')
         docs_manifest = produce_docs_sidecar(
             output, release_tag, commit,
-            producer=output / 'hirsel',
+            producer=builder or output / 'hirsel',
             signing_key=docs_signing_key,
             trust_root=docs_trust_root,
             trust_keys=docs_trust_keys,
@@ -671,11 +713,17 @@ def main():
     parser.add_argument('--check-worker', type=Path, metavar='WORKER', action='append', default=[],
                         help='also check a worker against the Linux glibc floor (repeatable)')
     parser.add_argument('--host', choices=[darwin_host.TARGET],
-                        help='build or check natively on this host instead of the Linux x86-64 kit')
+                        help='build or check natively on this host instead of a Linux kit')
+    parser.add_argument('--linux-target', default=HOST_TARGET,
+                        choices=[triple for triple, row in PRODUCT['hosts'].items()
+                                 if row['platform'].startswith('Linux-')],
+                        help='Linux bundle host triple (default: this machine)')
+    parser.add_argument('--programs', type=Path, metavar='DIR',
+                        help='also build the installer, launcher, fault worker and release verifier in this new directory')
     parser.add_argument('--runtime-archives', type=Path, metavar='DIR',
                         help='for a Darwin build, use archives exported on Linux with hdata.py export-runtimes')
     parser.add_argument('--work', type=Path)
-    parser.add_argument('--linux-only', action='store_true', help='check only Linux targets for a release')
+    parser.add_argument('--linux-only', action='store_true', help='record a Linux-only release bundle')
     parser.add_argument('--docs-signing-key', type=Path,
                         help='Ed25519 PKCS#8 DER key to sign share/hirsel/docs/manifest.v1 (or HIRSEL_DOCS_SIGNING_KEY)')
     parser.add_argument('--docs-trust-root', type=Path, help='override release-trust root.pub for docs signing')
@@ -697,14 +745,16 @@ def main():
         docs_trust_root=docs_trust_root.resolve() if docs_trust_root else None,
         docs_trust_keys=docs_trust_keys.resolve() if docs_trust_keys else None,
     )
-    target = HOST_TARGET
+    target = args.linux_target
     if args.runtime_archives is not None and (args.host is None or args.output is None):
         parser.error('--runtime-archives requires --host and --output')
+    if args.programs is not None and (args.host is not None or args.output is None):
+        parser.error('--programs requires a Linux --output')
     release_tag = os.environ.get('RELEASE_TAG', '').strip()
     if args.output is not None and not release_tag.removeprefix('v').strip():
         parser.error('set RELEASE_TAG to the release tag or an explicit unpublished tag such as v0.0.0-local')
     if args.host is not None:
-        if args.linux_only or args.check_glibc:
+        if args.linux_only or args.check_glibc or target != HOST_TARGET:
             parser.error('--host takes --output with --runtime-archives, or --check-fresh, and optionally --work')
         def accept(passed, prefix):
             accept_fresh(passed, prefix, {darwin_host.TARGET})
@@ -729,24 +779,30 @@ def main():
         darwin_host.check(output, images, FRESH_SEQUENCE, accept, relocation_witness)
         return
     if args.check_glibc is not None or args.check_fresh is not None:
+        if args.check_fresh is not None and target != HOST_TARGET:
+            parser.error('run the fresh-machine check on the target architecture')
         prefix = (args.check_glibc or args.check_fresh).resolve()
         elfs = check_glibc(prefix, args.check_worker, target=target)
         check_cpu_baseline(elfs, target=target)
         if args.check_fresh is not None:
-            fresh_witness(prefix, linux_only=args.linux_only)
+            fresh_witness(prefix)
         return
-    if target != X86_64:
-        parser.error(f'a Linux bundle builds on {X86_64}, not {target}')
+    if HOST_TARGET != X86_64:
+        parser.error(f'a Linux bundle builds on {X86_64}, not {HOST_TARGET}')
     output = args.output.resolve()
     if output.exists():
         parser.error('output already exists; use a fresh directory')
     if output.is_relative_to(ROOT):
         parser.error('output must be outside the checkout')
+    programs = args.programs.resolve() if args.programs else None
+    if programs is not None and programs.exists():
+        parser.error('--programs already exists; use a fresh directory')
     work = args.work.resolve() if args.work else output.with_name(output.name + '-work')
     images = release_images(work)
-    build(output)
+    compiler, kits = build(output, target, programs)
     manifest(output, release_tag, images=images, target=target,
-             linux_only=args.linux_only, **docs_opts)
+             builder=compiler if target != HOST_TARGET else None, linux_only=args.linux_only, **docs_opts)
+    shutil.rmtree(kits)
     witness(output, target)
 
 if __name__ == '__main__':

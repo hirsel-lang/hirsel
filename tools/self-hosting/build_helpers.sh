@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Cross-build all desktop helpers with the same compiler identity as the kit.
-# The optional third argument is the pinned downloads directory holding the Zig
-# libSystem.tbd by SHA-256. Without it only Linux x86-64 is built. Independent builds run at most HIRSEL_JOBS (default 4) at once.
+# Linux x86-64 is always built. The optional third argument is `linux-arm64` to
+# add that target, or the pinned downloads directory holding the Zig libSystem.tbd
+# by SHA-256 to add it and Darwin. Independent builds run at most HIRSEL_JOBS (default 4) at once.
 # Arguments after the output directory name the only serving helpers to build, for Linux x86-64.
 set -euo pipefail
 export LC_ALL=C
@@ -52,17 +53,18 @@ await() {
         while [[ " ${running[*]} " == *" $name "* ]]; do reap; done
     done
 }
-if [[ -n $downloads ]]; then
+sdk=$downloads
+if [[ -n $downloads && $downloads != linux-arm64 ]]; then
     downloads=$(realpath "$downloads")
     zig=$downloads/$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     test -f "$zig"
+    sdk=$scratch/sdk.tbd
 fi
 tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'wait; rm -rf -- "$scratch" "$tests"' EXIT
 make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$kit/hirsel" RT_BUILD="$work/rt-build"
 runtime=("$tests/rt/host" "$tests/rt/driver")
-sdk=${downloads:+$scratch/sdk.tbd}
-if [[ -n $sdk ]]; then "${runtime[@]}" llvm21-sdk "$zig" "$sdk"; fi
+if [[ $sdk == /* ]]; then "${runtime[@]}" llvm21-sdk "$zig" "$sdk"; fi
 "${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
 mapfile -t targets <"$tests/targets"
 "${runtime[@]}" inventory programs >"$tests/serving_programs"
@@ -83,9 +85,11 @@ mkdir "$xkit"
 cp -R "$kit/hirsel" "$kit/toolchain" "$xkit/"
 declare -A shells=([linux-x86_64]=$xkit/toolchain/tasks-shell)
 if [[ -n $sdk ]]; then
+    shells[linux-arm64]=$xkit/toolchain/targets/aarch64-unknown-linux-gnu/tasks-shell
+fi
+if [[ $sdk == /* ]]; then
     "${runtime[@]}" direct runtime "$work/rt-build" "$tests/mac" "$kit/hirsel" darwin-arm64 "$sdk"
     "${runtime[@]}" stage-darwin runtime "$work/rt-build" "$xkit" "$tests/mac" "$zig"
-    shells[linux-arm64]=$xkit/toolchain/targets/aarch64-unknown-linux-gnu/tasks-shell
     shells[darwin-arm64]=$xkit/toolchain/targets/aarch64-apple-darwin/tasks-shell
 fi
 # Build in a private directory. Only publish the set after every image for

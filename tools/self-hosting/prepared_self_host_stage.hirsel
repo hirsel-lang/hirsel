@@ -1,5 +1,6 @@
-// The native stage binds a complete x86-64 image. --emit-launcher-object
-// writes ARM64 hirsel.o for the platform linker without publishing a host CLI.
+// The native stage binds a complete x86-64 image. --emit-launcher-object writes
+// ARM64 hirsel.o for the platform linker without publishing a host CLI. The Linux
+// ARM64 object pins an ARM64 toolchain, which the stage writes beside it.
 
 const CONTRACT_PREPARED_SHA: String =
     "c9aec0bae387e3495328eddab3a140df1f3c7ed50af02beef4b14079d50d568b"
@@ -932,6 +933,7 @@ pub fn serve_stage(
     let mut out_rel = "target/self-host-stage"
     let mut compiler_rel = "compiler"
     let mut prof_shell: Option[String] = None
+    let mut prof_image: Option[String] = None
     let mut serving_dir: Option[String] = None
     let mut remote_client: Option[String] = None
     let mut remote_runner: Option[String] = None
@@ -992,6 +994,9 @@ pub fn serve_stage(
             i += 2
         } else if w == "--prof-shell" && i + 1 < list.len(words) {
             prof_shell = Some(clone(words[i + 1]))
+            i += 2
+        } else if w == "--prof-image" && prof_image == None && i + 1 < list.len(words) {
+            prof_image = Some(clone(words[i + 1]))
             i += 2
         } else if w == "--program-shell" && program_shell == None && i + 2 < list.len(words) {
             program_shell = Some((clone(words[i + 1]), clone(words[i + 2])))
@@ -1081,6 +1086,44 @@ pub fn serve_stage(
         take raw
     }
     let launcher_shell_digest = sha256_vec(launcher_shell)
+    let (program, program_descriptor) = if let Some((path, digest)) = program_shell {
+        let Ok(take image) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
+            return sh_err(1, "cannot read program shell")
+        }
+        let pin = sha256_vec(image)
+        if hex_encode(pin) != digest {
+            return sh_err(1, "program shell digest mismatch")
+        }
+        if object_target == Some("aarch64-apple-darwin") {
+            if standalone.shell_target(image) != member.Aarch64Darwin {
+                return sh_err(1, "expected Darwin libSystem.tbd")
+            }
+            (take image, take pin)
+        } else {
+            if object_target != Some("aarch64-unknown-linux-gnu") {
+                return sh_err(2, "--program-shell requires an ARM64 object target")
+            }
+            let Ok(parsed) = standalone.read_shell(member.Aarch64Linux, image) else {
+                return sh_err(1, "invalid Linux ARM64 program shell")
+            }
+            if !list.is_empty(parsed.exports) {
+                return sh_err(1, "expected the Direct empty shell")
+            }
+            (take image, clone(parsed.descriptor_digest))
+        }
+    } else {
+        if object_target != None {
+            return sh_err(2, "cross staging requires --program-shell")
+        }
+        (clone(shell), clone(descriptor))
+    }
+    let cross = object_target != None
+    let arm_linux = object_target == Some("aarch64-unknown-linux-gnu")
+    let foreign = if arm_linux {
+        Some((clone(program), clone(program_descriptor)))
+    } else {
+        None
+    }
 
     let snap1 = match load_compiler_snapshot(d, clone(compiler_rel)) {
         Ok(take s) => take s,
@@ -1094,7 +1137,15 @@ pub fn serve_stage(
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
     }
-    let staged = match stage_toolchain(d, t, cache, boot.image, boot.digest, clone(out_rel)) {
+    let staged = match stage_toolchain(
+        d,
+        t,
+        cache,
+        boot.image,
+        boot.digest,
+        foreign,
+        clone(out_rel),
+    ) {
         Ok(take s) => take s,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1137,14 +1188,29 @@ pub fn serve_stage(
     } else {
         None
     }
-    if option.is_some(prof_shell_bytes) {
-        let (
-            take prof,
-            _,
-        ) = match build_profiler(d, t, cache, boot.image, boot.digest, prof_shell_bytes) {
-            Ok(take pair) => take pair,
+    let profiler: Option[Bytes] = if let Some(path) = prof_image {
+        if !arm_linux {
+            return sh_err(2, "--prof-image requires a Linux ARM64 object target")
+        }
+        let Ok(take raw) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
+            return sh_err(1, "cannot read profiler image")
+        }
+        if !matches_shell(program, raw, LAUNCHER_LIMIT_BYTES) {
+            return sh_err(1, "wrong profiler image")
+        }
+        Some(take raw)
+    } else if option.is_some(prof_shell_bytes) {
+        if cross {
+            return sh_err(2, "--prof-shell requires an x86-64 Linux kit")
+        }
+        match build_profiler(d, t, cache, boot.image, boot.digest, prof_shell_bytes) {
+            Ok((take prof, _)) => Some(take prof),
             Error(msg) => return sh_err(1, msg),
         }
+    } else {
+        None
+    }
+    if let Some(prof) = profiler {
         prof_digest = sha256_vec(prof)
         if let Error(
             msg,
@@ -1155,37 +1221,6 @@ pub fn serve_stage(
         msg,
     ) = prepared_run.remove_stale(d, "\(out_rel)/toolchain/libexec/hirsel/prof") {
         return sh_err(1, msg)
-    }
-    let (program, program_descriptor) = if let Some((path, digest)) = program_shell {
-        let Ok(take image) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
-            return sh_err(1, "cannot read program shell")
-        }
-        let pin = sha256_vec(image)
-        if hex_encode(pin) != digest {
-            return sh_err(1, "program shell digest mismatch")
-        }
-        if object_target == Some("aarch64-apple-darwin") {
-            if standalone.shell_target(image) != member.Aarch64Darwin {
-                return sh_err(1, "expected Darwin libSystem.tbd")
-            }
-            (take image, take pin)
-        } else {
-            if object_target != Some("aarch64-unknown-linux-gnu") {
-                return sh_err(2, "--program-shell requires an ARM64 object target")
-            }
-            let Ok(parsed) = standalone.read_shell(member.Aarch64Linux, image) else {
-                return sh_err(1, "invalid Linux ARM64 program shell")
-            }
-            if !list.is_empty(parsed.exports) {
-                return sh_err(1, "expected the empty target shell")
-            }
-            (take image, clone(parsed.descriptor_digest))
-        }
-    } else {
-        if object_target != None {
-            return sh_err(2, "cross staging requires --program-shell")
-        }
-        (clone(shell), clone(descriptor))
     }
     let exec_pins = match stage_exec_runtime(
         d,
@@ -1254,7 +1289,7 @@ pub fn serve_stage(
         Ok(take pins) => take pins,
         Error(msg) => return sh_err(1, msg),
     }
-    let place_pin = match stage_place_client(d, out_rel, place_client, object_target != None) {
+    let place_pin = match stage_place_client(d, out_rel, place_client, program) {
         Ok(take pin) => take pin,
         Error(msg) => return sh_err(1, msg),
     }
@@ -1306,7 +1341,6 @@ pub fn serve_stage(
         Error(msg) => return sh_err(1, msg),
     }
 
-    let cross = object_target != None
     let triple = option.unwrap_or(take object_target, "x86_64-unknown-linux-gnu")
     let Some(
         (l_scope, l_key),
@@ -1597,7 +1631,7 @@ fn st_build_package(
         driver_digest,
         empty_desc,
         empty_shell,
-        "x86_64-unknown-linux-gnu", "source-tools.\(role)",
+        standalone.shell_triple(empty_shell), "source-tools.\(role)",
         list.new(),
         [("inputs", string.into_bytes(clone(inputs_hex)))],
         [("compiler", clone(compiler_sha))],
@@ -1605,7 +1639,7 @@ fn st_build_package(
         return Error("failed to derive cache key for \(role)")
     }
     if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
-        if !is_valid_elf_x86_64(cached, SOURCE_TOOL_LIMIT_BYTES) {
+        if !matches_shell(empty_shell, cached, SOURCE_TOOL_LIMIT_BYTES) {
             return Error("cached \(role) image is invalid")
         }
         if check_empty {
@@ -1699,7 +1733,7 @@ fn st_build_package(
         }
         return Error("\(role) compile failed (rc \(status)): \(msg)")
     }
-    if !is_valid_elf_x86_64(out_bytes, SOURCE_TOOL_LIMIT_BYTES) {
+    if !matches_shell(empty_shell, out_bytes, SOURCE_TOOL_LIMIT_BYTES) {
         return Error("\(role) output is not a valid ELF")
     }
     if check_empty {

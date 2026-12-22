@@ -21,6 +21,7 @@ from tools.lib.hashutil import sha256_bytes
 
 ROOT = Path(__file__).resolve().parents[2]
 SELF_HOST_STAGE_CMD = "hirsel self-host stage --out target/self-host-stage"
+ARM64_LINUX = "aarch64-unknown-linux-gnu"
 os.environ["LC_ALL"] = "C"
 
 
@@ -239,9 +240,9 @@ def _tree_fields(h: hashlib._Hash, base: Path) -> None:
         _hash_field(h, b"link:" + os.fsencode(os.readlink(path)) if path.is_symlink() else _read_regular_nofollow(path))
 
 
-def build_place_client(cli: Path, root: Path = ROOT) -> tuple[bytes, bool]:
-    """The Linux x86-64 Place client that `hirsel call` and `hirsel mcp` launch, built with `cli`, and
-    whether it came from the user cache.
+def build_place_client(cli: Path, root: Path = ROOT, *, arm64_shell: Path | None = None) -> tuple[bytes, bool]:
+    """The Linux Place client that `hirsel call` and `hirsel mcp` launch, built with `cli`, and whether it
+    came from the user cache. It runs on x86-64, or on ARM64 when linked with `arm64_shell`.
 
     It holds no Dir. The launcher replaces its 21 placeholder Net rows and its credential Env per run.
     The cache key covers `cli`, the build arguments and every file of the generated, locked workspace."""
@@ -249,6 +250,7 @@ def build_place_client(cli: Path, root: Path = ROOT) -> tuple[bytes, bool]:
     grants = ["Stdin", "Stdout", "Stderr", "Clock", "Random", "Tasks", f"Net={rows}", "Env=HIRSEL_PLACE_CREDENTIAL"]
     build = ["build", "place-client", "--frozen", "--entry", "local/place_client@1/main/main",
              "--set", "build.root_limit=536870912", *(w for g in grants for w in ("--grant", g))]
+    runtime = [] if arm64_shell is None else ["--target", ARM64_LINUX, "--runtime", str(arm64_shell)]
     store = str(root / "core/vendor")
 
     def run(cwd: Path, argv: list[str]) -> None:
@@ -268,13 +270,15 @@ def build_place_client(cli: Path, root: Path = ROOT) -> tuple[bytes, bool]:
         h = hashlib.sha256(b"hirsel.place-client.v1\0")
         _hash_field(h, bytes.fromhex(sha256_bytes(_read_regular_nofollow(cli))))
         _hash_field(h, "\0".join(build).encode())
+        if arm64_shell is not None:
+            _hash_field(h, _read_regular_nofollow(arm64_shell, max_bytes=64 << 20))
         _tree_fields(h, ws)
         cached = cache_root() / "place-client" / h.hexdigest()
         if cached.is_file() and not cached.is_symlink():
             data = _read_regular_nofollow(cached, max_bytes=256 << 20)
             if data[:4] == b"\x7fELF":
                 return data, True
-        run(ws, [str(cli), *build, "--package-store", store, "-o", "place-client.elf"])
+        run(ws, [str(cli), *build, *runtime, "--package-store", store, "-o", "place-client.elf"])
         data = _read_regular_nofollow(ws / "place-client.elf", max_bytes=256 << 20)
         cached.parent.mkdir(parents=True, exist_ok=True)
         atomic_write_bytes(cached, data, mode=0o400)
@@ -491,6 +495,70 @@ def pin_serving_helpers(kit: Path, helpers: Path, out: Path, *, root: Path = ROO
                  place_client=_read_regular_nofollow(toolchain / "libexec/hirsel/place-client", max_bytes=256 << 20),
                  serving_helpers=helpers)
     return out / "hirsel"
+
+
+def _arm64_program_shell(kit: Path, path: Path) -> None:
+    proc = subprocess.run([str(kit / "rt-build"), "--runtime-link", "--target=linux-arm64", "--emit=shell"],
+                          capture_output=True)
+    if proc.returncode:
+        raise Refused(f"ARM64 program shell build failed: {proc.stderr.decode(errors='replace').strip()}")
+    path.write_bytes(proc.stdout)
+
+
+def _arm64_object(kit: Path, program: Path, launcher_shell: Path, out: Path, extra: list[str], root: Path) -> None:
+    """Emit one launcher object. Native staging takes checkout-relative paths."""
+    proc = subprocess.run([
+        str(kit / "hirsel"), "self-host", "stage", "--no-refresh-units", "--out", _within(out, root),
+        "--emit-launcher-object", ARM64_LINUX, "--program-shell", *_pinned(program, root),
+        "--launcher-shell", *_pinned(launcher_shell, root), *extra], cwd=root, capture_output=True, text=True)
+    if proc.returncode:
+        raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
+
+
+def _within(path: Path, root: Path) -> str:
+    return str(path.resolve().relative_to(root.resolve()))
+
+
+def _pinned(path: Path, root: Path) -> list[str]:
+    return [_within(path, root), sha256_bytes(_read_regular_nofollow(path, max_bytes=64 << 20))]
+
+
+def stage_distribution(kit: Path, name: str, out: Path, *, arm64: bool, root: Path = ROOT) -> Path:
+    """Build distribution program `name` with the x86-64 `kit` into the new directory `out`."""
+    if not arm64:
+        proc = subprocess.run([str(kit / "hirsel"), "self-host", "stage", "--no-refresh-units",
+                               "--distribution", name, "--out", _within(out, root)],
+                              cwd=root, capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(f"cannot build {name} ({proc.returncode}): {proc.stderr.strip()}")
+        return out / name
+    with tempfile.TemporaryDirectory(dir=root, prefix=".arm64-") as work:
+        program = Path(work) / "program-shell"
+        _arm64_program_shell(kit, program)
+        _arm64_object(kit, program, kit / "shells/linux-arm64", out, ["--distribution", name], root)
+    # The link script names its input and output after the CLI.
+    (out / f"{name}.o").rename(out / "hirsel.o")
+    subprocess.run(["bash", str(root / "tools/self-hosting/link-prepared-arm64.sh"), "linux-arm64",
+                    str(out), str(kit / "rt-build"), str(kit)], cwd=root, check=True)
+    return (out / "hirsel").rename(out / name)
+
+
+def stage_arm64(kit: Path, helpers: Path, shells: Path, launcher_shell: Path, out: Path, *,
+                root: Path = ROOT) -> Path:
+    """Stage the Linux ARM64 toolchain and `hirsel.o` into `out` with the x86-64 `kit`.
+
+    `helpers` is the build_helpers.sh output and `shells` the ARM64 Direct shells. The CLI pins both."""
+    built = helpers / "linux-arm64"
+    with tempfile.TemporaryDirectory(dir=root, prefix=".arm64-") as work:
+        program, client = Path(work) / "program-shell", Path(work) / "place-client"
+        _arm64_program_shell(kit, program)
+        client.write_bytes(build_place_client(kit / "hirsel", root, arm64_shell=shells / "sim.shell")[0])
+        _arm64_object(kit, program, launcher_shell, out, [
+            "--tasks-shell", _within(shells / "sim.shell", root),
+            "--exec-shell", _within(shells / "exec.shell", root), _within(built / "hirsel-exec-helper", root),
+            "--prof-image", _within(built / "libexec/hirsel/prof", root), "--place-client", _within(client, root),
+            "--serving-helpers", _within(built / "libexec/hirsel", root)], root)
+    return out / "hirsel.o"
 
 
 def stage_config_export() -> Path:

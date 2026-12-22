@@ -46,40 +46,26 @@ if [[ ${1:-} == --reader ]]; then
 fi
 if [[ ${1:-} == --cross ]]; then
     stage=$(realpath "${2:?pass the prepared x86 stage}")
-    target=${3:?pass linux-arm64 or darwin-arm64}
+    target=darwin-arm64
+    triple=aarch64-apple-darwin
     cd "$root"
-    case $target in
-        linux-arm64) triple=aarch64-unknown-linux-gnu ;;
-        darwin-arm64) triple=aarch64-apple-darwin ;;
-        *) exit 64 ;;
-    esac
     [[ $stage == "$root"/* ]] || { echo "cross stage must be inside $root" >&2; exit 64; }
     out=${stage#"$root"/}/$target
     mkdir "$out"
     cli=$stage/hirsel
-    tasks=()
-    if [[ $target == linux-arm64 ]]; then
-        program=$out/hirsel-target-shell
-        "$cli" build compiler/hirsel-runtime-build --frozen -o "$out/rt-build"
-        "$out/rt-build" --runtime-link --target="$target" --emit=shell >"$program"
-        descriptor=$("$cli" self-host empty-shell --target "$triple" --shell "$program" --json |
-            jq -er .descriptor_digest)
-    else
-        asset=$(realpath "${4:?pass the Zig libSystem.tbd}")
-        program=$out/program.tbd
-        "$cli" self-host darwin-tbd --zig-tbd "$asset" >"$program"
-        descriptor=$(sha256sum "$program" | cut -d' ' -f1)
-        # The Darwin CLI pins the Sim shell its native Tasks programs link.
-        make -sf runtime/tests/Makefile OUT="$out/rt" HIRSEL="$cli"
-        runtime=("$out/rt/host" "$out/rt/driver")
-        "${runtime[@]}" llvm21-sdk "$asset" "$out/sdk.tbd"
-        "${runtime[@]}" direct runtime "$out/rt/rt-build" "$out/sim" "$cli" darwin-arm64 "$out/sdk.tbd"
-        tasks=(--tasks-shell "$out/sim/sim.shell")
-    fi
+    asset=$(realpath "${3:?pass the Zig libSystem.tbd}")
+    program=$out/program.tbd
+    "$cli" self-host darwin-tbd --zig-tbd "$asset" >"$program"
+    descriptor=$(sha256sum "$program" | cut -d' ' -f1)
+    # The Darwin CLI pins the Sim shell its native Tasks programs link.
+    make -sf runtime/tests/Makefile OUT="$out/rt" HIRSEL="$cli"
+    runtime=("$out/rt/host" "$out/rt/driver")
+    "${runtime[@]}" llvm21-sdk "$asset" "$out/sdk.tbd"
+    "${runtime[@]}" direct runtime "$out/rt/rt-build" "$out/sim" "$cli" darwin-arm64 "$out/sdk.tbd"
     [[ $descriptor =~ ^[0-9a-f]{64}$ ]]
     "$cli" self-host stage --no-refresh-units --out "$out" --emit-launcher-object "$triple" \
-        --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)" "${tasks[@]}"
-    # stage-toolchain writes the build host's shells even for an ARM object.
+        --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)" --tasks-shell "$out/sim/sim.shell"
+    # The stage writes the build host's shells for a Darwin object.
     for name in shell empty-shell; do
         install -m400 "$program" "$out/toolchain/$name"
     done
@@ -91,13 +77,14 @@ if [[ ${1:-} == --cross ]]; then
 fi
 stage=$(realpath "${1:?pass a prepared stage with hirsel and toolchain}")
 lists=$(realpath -m "${2:?pass a new source list directory}")
-# Without the pinned downloads directory only Linux x86-64 is built.
+# Linux x86-64 is always built. `linux-arm64` adds that target and the pinned
+# downloads directory adds it and Darwin.
 downloads=${3:-}
-if [[ -n $downloads ]]; then downloads=$(realpath "$downloads"); fi
+[[ -z $downloads || $downloads == linux-arm64 ]] || downloads=$(realpath "$downloads")
 cd "$root"
 mkdir "$lists"
-sdk=
-if [[ -n $downloads ]]; then
+sdk=$downloads
+if [[ $downloads == /* ]]; then
     # Carry the Zig libSystem.tbd for the kit and helper builds.
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     mkdir "$lists/downloads"
@@ -120,6 +107,6 @@ tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'rm -rf -- "$tests"' EXIT
 make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$stage/hirsel" RT_BUILD="$stage/rt-build"
 runtime=("$tests/rt/host" "$tests/rt/driver")
-"${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
-mapfile -t targets <"$tests/targets"
+"${runtime[@]}" inventory targets "$sdk" >"$lists/targets"
+mapfile -t targets <"$lists/targets"
 "${runtime[@]}" build runtime "$stage/rt-build" "$stage" "${targets[@]}"

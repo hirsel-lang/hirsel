@@ -5,7 +5,7 @@ export LC_ALL=C TZ=UTC
 umask 077
 work=$(realpath "${1:?pass stage work directory}")
 install=$(realpath "${2:?pass stage installation}")
-inputs=$(realpath "${3:?pass the bootstrap_zero_rust.sh inputs with downloads}")
+inputs=$(realpath "${3:?pass the bootstrap_zero_rust.sh inputs}")
 cd "$(dirname "$0")/../.."
 tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'rm -rf -- "$tests"' EXIT
@@ -22,17 +22,15 @@ mkdir -p target
 "$work/hirsel" build tools/ci/check --frozen -o target/ci-check
 check=$PWD/target/ci-check
 slots=$PWD/tools/self-hosting/prepared_link.hirsel
-# Without the pinned downloads only Linux x86-64 is packaged.
-sdk=
-helper_downloads=
+mapfile -t targets <"$inputs/targets"
+extra=
+[[ " ${targets[*]} " != *" linux-arm64 "* ]] || extra=linux-arm64
 if [[ -d $inputs/downloads ]]; then
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     sdk=$work/sdk.tbd
     "${runtime[@]}" llvm21-sdk "$inputs/downloads/$tbd" "$sdk"
-    helper_downloads=$inputs/downloads
+    extra=$inputs/downloads
 fi
-"${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
-mapfile -t targets <"$tests/targets"
 for target in "${targets[@]}"; do
     dest=$out/$target
     t=$dest/toolchain
@@ -40,16 +38,24 @@ for target in "${targets[@]}"; do
     mkdir -p "$t" "$dest/lib"
     install -m400 "$lib" "$dest/lib/libhirsel_core_rt.a"
     install -m400 "$work/libhirsel_pq_${target//-/_}.a" "$dest/lib/"
-    if [[ $target == linux-x86_64 ]]; then
-        install -m500 "$work/hirsel" "$dest/hirsel"
-        cp -R "$work/toolchain/." "$t/"
+    if [[ $target == linux-* ]]; then
+        stage=$work
+        if [[ $target == linux-arm64 ]]; then
+            # Its CLI pins the helpers that the x86-64 iteration built for it.
+            stage=$work/$target
+            "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
+            python3 -B tools/compiler-cycle stage-arm64 "$work" "$work/helpers" "$work/arm" "$work/shells/$target" "$stage"
+            bash tools/self-hosting/link-prepared-arm64.sh "$target" "$stage" "$work/rt-build" "$work"
+        fi
+        install -m500 "$stage/hirsel" "$dest/hirsel"
+        cp -R "$stage/toolchain/." "$t/"
         tar --null -T "$inputs/compiler.list" -cf - | tar -xf - -C "$t"
         (
             cd "$t/compiler"
             echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
             "$work/hirsel" lock .
         )
-        if [[ -n $sdk ]]; then
+        if [[ $target == linux-x86_64 && -n $extra ]]; then
             "${runtime[@]}" direct runtime "$work/rt-build" "$work/arm" "$work/hirsel" aarch64
             arm=$t/targets/aarch64-unknown-linux-gnu
             mkdir -p "$arm"
@@ -85,12 +91,12 @@ for target in "${targets[@]}"; do
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +
     find "$t" -type f -exec chmod 400 {} +
-    if [[ $target == linux-x86_64 ]]; then
+    if [[ $target == linux-* ]]; then
         chmod 500 "$t/lsp/hirsel-lsp" "$t/libexec/hirsel/"* "$t"/runtime/*/*/hirsel-exec-helper
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then
-        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$helper_downloads" "$work/helpers"
+        bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$extra" "$work/helpers"
         # `dev`, `host` and `store` start only the serving helpers their CLI pins, and the helpers are
         # built with that CLI's compiler. Stage it again with their digests.
         python3 -B tools/compiler-cycle pin-serving-helpers "$work" \
@@ -119,7 +125,7 @@ for target in "${targets[@]}"; do
     (cd "$dest" && "$check" kit-inspect kit "$target" <"$slots")
     # The inspector reads the kit without a mode right; the modes are this script's.
     for x in "$dest"/runtime/*/*/hirsel-exec-helper "$dest"/libexec/hirsel/*; do test -x "$x"; done
-    if [[ $target == linux-x86_64 ]]; then
+    if [[ $target == linux-* ]]; then
         for x in "$t"/lsp/hirsel-lsp "$t"/libexec/hirsel/* "$t"/runtime/*/*/hirsel-exec-helper; do test -x "$x"; done
     fi
     tar -C "$dest" --format=gnu --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . |
