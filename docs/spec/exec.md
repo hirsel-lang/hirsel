@@ -942,13 +942,27 @@ one line on standard error, `not started: Exec=host ` followed by one of:
 
 | Text | Cause |
 | --- | --- |
-| `requires an unprivileged run` | a user ID is 0, or the run holds a capability |
-| `requires clone3 with CLONE_PIDFD and close_range (Linux 5.9 or later)` | the kernel lacks either call |
-| `requires open standard input, output and error` | descriptor 0, 1 or 2 is closed |
 | `runs only as a standalone executable, outside a launcher` | the environment or arguments carry launcher state |
 | `cannot open the working directory` | the directory is gone or cannot be searched |
 | `cannot read the environment` | there is no memory for the copy |
 | `has a malformed binding` | the executable's grants disagree |
+
+**Runs that launch nothing.** Every launch gives `Denied`, with no host effect, when one of
+these held at startup:
+
+- the run gained privilege: its real, effective and saved user IDs differ, or its group IDs
+  do, or on Linux the kernel set `AT_SECURE`;
+- the user ID is 0 and the group ID is not;
+- on Linux, the user ID is not 0 and the run holds a capability;
+- the Linux kernel lacks `close_range` (Linux 5.9 or later);
+- descriptor 0, 1 or 2 is closed.
+
+macOS compares only the real and effective IDs. The run itself starts and prints nothing
+about the condition, so a program that launches no host command is unaffected. It binds
+neither the working directory nor the environment. The answer holds for the whole run:
+opening a descriptor later does not change it.
+
+A run whose user and group IDs are all 0 launches host commands as root, as in a container.
 
 **The launch mode is part of the call.** There are three:
 
@@ -1006,6 +1020,7 @@ Laws:
 - a child's environment is exactly the chosen base with the call's changes;
 - a run without the `Exec=host` grant, or with only fixed profiles, starts no host command;
 - a run with `Exec=host` starts no profile;
+- a run that gained privilege or started with a closed standard stream starts no host command;
 - the terminal's foreground group and modes after a foreground command equal those before it.
 
 ## Standalone policy

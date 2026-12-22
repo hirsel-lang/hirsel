@@ -1618,6 +1618,10 @@ the bit and the `{27, 0}` row in `OsConfig`, which keeps its 320 bytes. The word
 commands. Startup binds the working directory and the environment, and refuses with one
 line on standard error and status 103.
 
+Before it opens a descriptor, startup also checks for gained privilege, a kernel
+without `close_range` and a closed standard stream. Such a run starts without the binding, and
+op 253 returns error 1 for every launch in it. An ordinary root run passes the check.
+
 Startup refuses any launcher state that it can see. `hirsel run`, `test` and
 `deploy` must still refuse `Exec=host` themselves, since a launch that passes
 no such state looks like a standalone start.
@@ -1645,7 +1649,7 @@ exit status, or 256 plus the signal number.
 
 | `error` | Cause |
 |---|---|
-| 1 | no grant, another handle, a zero operand or an unknown mode |
+| 1 | no grant, another handle, a zero operand, an unknown mode, or a run that may not launch host commands |
 | 3 | the task is cancelled |
 | 5 | no memory within the task's budget |
 | `4 \| (7 << 32)` | over 65536 arguments or `PATH` entries, 4096 changes, or 8 MiB of text or candidates |
@@ -1657,6 +1661,8 @@ Terminal entry and exit are part of the launch and the wait, and have no op.
 
 The [host-command probe](tests/command.c) covers the modes, environment,
 streams, terminal and refusals. Run it with `"$d/launch" "$d/driver" "$out" direct-command x86_64`.
+Run the built `$out/command` again as root, on the host and in a container with the default
+seccomp filter, to cover root launches and raised IDs.
 On macOS, compile it with the capabilities, kernel, core and platform objects.
 
 ### Places prefixes

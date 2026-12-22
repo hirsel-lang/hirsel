@@ -16,7 +16,12 @@
 #ifdef __APPLE__
 #include <util.h>
 #else
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <pty.h>
+#include <stddef.h>
+#include <sys/auxv.h>
+#include <sys/prctl.h>
 #endif
 
 typedef uintptr_t Word;
@@ -258,7 +263,7 @@ static uint8_t isolated(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-static uint8_t ungranted(Word ctx, Word cfg, Word out) {
+static uint8_t denied(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     for (uint8_t mode = PATH; mode <= SHELL; ++mode)
         refuses(ctx, mode, "/usr/bin/touch", (Options){.args = {"effect"}}, 1);
@@ -271,6 +276,7 @@ static uint8_t entered(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static Entry running;
 static Word input[40] = {1048576};
 static Word rows[] = {2, 0, 27, 0};
 
@@ -284,6 +290,35 @@ static void started(void) {}
 static void launcher(void) { assert(!setenv("HIRSEL_PLACES", "3", 1)); }
 static void managed(void) { assert(!setenv("HIRSEL_HOST_PID", "1", 1)); }
 static void closed_stdin(void) { assert(!close(0)); }
+static void closed_stdout(void) { assert(!close(1)); }
+static void closed_stderr(void) { assert(!close(2)); }
+#ifdef __linux__
+static void old_kernel(void) {
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 436, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | ENOSYS),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog filter = {sizeof code / sizeof *code, code};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0));
+    assert(!prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter));
+}
+// An ordinary user whose permitted capabilities outlived the change from root.
+static void capable(void) {
+    assert(!prctl(PR_SET_KEEPCAPS, 1, 0, 0, 0));
+    assert(!setresgid(1, 1, 1) && !setresuid(1, 1, 1));
+}
+static void raised_user(void) { assert(!setresuid(1, 0, 0)); }
+static void raised_group(void) { assert(!setresgid(1, 0, 0)); }
+static void other_group(void) { assert(!setresgid(1, 1, 1)); }
+// The kernel marks this start as secure, and the new image then evens out its IDs.
+static void secure(void) {
+    raised_user();
+    execl("/proc/self/exe", "command", running == entered ? "entered" : "denied", NULL);
+    assert(!"exec");
+}
+#endif
 static void both_kinds(void) { input[5] |= 1 << 13; }
 static void no_row(void) { input[8] = 1; }
 static void no_mask(void) { input[5] = 1 << 2; }
@@ -292,6 +327,7 @@ static void no_mask(void) { input[5] = 1 << 2; }
 static const char *startup(void (*change)(void), Entry entry, int want) {
     static char data[4096];
     int ends[2], status;
+    running = entry;
     assert(!pipe(ends));
     pid_t pid = fork();
     assert(pid >= 0);
@@ -320,6 +356,13 @@ static void refused(void (*change)(void), const char *reason) {
     if (reason && strcmp(said, reason)) fprintf(stderr, "startup said <%s>, expected <%s>\n", said, reason);
     assert(!reason || !strcmp(said, reason));
     assert(access("effect", F_OK) == -1);
+}
+
+// The run completes with no message, and no launch in it has an effect.
+static void launches_nothing(void (*change)(void)) {
+    assert(!*startup(change, entered, 0));
+    assert(!unlink("effect"));
+    assert(!*startup(change, denied, 0));
 }
 
 static struct termios saved_modes;
@@ -423,8 +466,17 @@ static void terminal(void) {
     close(fd);
 }
 
-int main(void) {
+int main(int argc, char **argv) {
     alarm(60);
+#ifdef __linux__
+    if (argc > 1) {
+        assert(getauxval(AT_SECURE) && !setresuid(0, 0, 0));
+        grant();
+        return hirsel_core_os_run(input, 0, strcmp(argv[1], "entered") ? denied : entered);
+    }
+#else
+    (void)argc; (void)argv;
+#endif
     if (setsid() == -1) {
         pid_t pid = fork();
         assert(pid >= 0);
@@ -449,12 +501,26 @@ int main(void) {
     assert(!setenv("PATH", path, 1) && !setenv("KEEP", "1", 1));
     assert(!setenv("CHANGE", "old", 1) && !setenv("DROP", "2", 1));
 
-    assert(!*startup(started, ungranted, 0));
+    assert(!*startup(started, denied, 0));
     grant();
     assert(!*startup(started, isolated, 0));
     refused(launcher, "not started: Exec=host runs only as a standalone executable, outside a launcher\n");
     refused(managed, "not started: Exec=host runs only as a standalone executable, outside a launcher\n");
-    refused(closed_stdin, "not started: Exec=host requires open standard input, output and error\n");
+    launches_nothing(closed_stdin);
+    launches_nothing(closed_stdout);
+    launches_nothing(closed_stderr);
+#ifdef __linux__
+    launches_nothing(old_kernel);
+    if (!getuid()) {
+        // The changed IDs still have to reach the working directory.
+        assert(!chmod(".", 0777));
+        launches_nothing(capable);
+        launches_nothing(raised_user);
+        launches_nothing(raised_group);
+        launches_nothing(other_group);
+        launches_nothing(secure);
+    }
+#endif
     refused(both_kinds, "not started: Exec=host has a malformed binding\n");
     refused(no_row, "not started: Exec=host has a malformed binding\n");
     refused(no_mask, NULL);
