@@ -338,11 +338,11 @@ fn transfers(
 }
 
 fn edge_target(b: ir.Body, s: Sel, e: ir.EdgeId) -> u64 {
-    let edge = b.edges[int.widen(e.id)]
-    if edge.args.len > 0 {
-        s.edge_mb[int.widen(e.id)]
+    let id: u64 = int.widen(e.id)
+    if s.edge_mb[id] != 0 {
+        s.edge_mb[id]
     } else {
-        1 + int.widen(edge.target.id)
+        1 + int.widen(b.edges[id].target.id)
     }
 }
 
@@ -1453,6 +1453,7 @@ fn stub_ops(b: ir.Body, s: Sel, k: u64, mut ops: List[Op]) -> Result[(), SelectF
         }
         _ => access(mut ops, aarch64.Store, STATUS, at),
     }
+    get_words(s, s.homes.loads.stubs, k, mut ops)?
     if k < list.len(b.origins) && b.origins[k].site != 0 {
         ir.push(mut ops, failure_site(b, b.origins[k].site))
     }
@@ -1635,7 +1636,9 @@ pkg fn selection(b: ir.Body) -> Result[(Plan, Native), SelectFault] {
 }
 
 fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Native), SelectFault] {
-    let (take h, take live) = arm_allocation(b, convention) ?=> Refused
+    let (take allocated, take live) = arm_allocation(b, convention) ?=> Refused
+    let mut h = take allocated
+    read_early(b, mut h)
     if h.frame > FRAME_LIMIT {
         return Error(Frame(size: h.frame))
     }
@@ -1644,7 +1647,7 @@ fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Nativ
     let mut next = 1 + n
     let mut edge_mb: List[u64] = ir.empty_list()
     for e in 0u64 .. list.len(b.edges) {
-        if b.edges[e].args.len > 0 {
+        if b.edges[e].args.len > 0 || direct.has_loads(h.loads.edges, e) {
             ir.push(mut edge_mb, next)
             next += 1
         } else {
@@ -1700,39 +1703,26 @@ fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Nativ
     float_constants(b, s, mut ops, mut pool)?
     ir.push(mut ops, jump(1))
     ir.push(mut blocks, Block(kind: machine.Entry, ops: take ops))
+    let mut put = 0u64
     for t in 0u64 .. n {
         let mut ops: List[Op] = ir.empty_list()
         let range = b.blocks[t].insts
+        put = put_words(s, t, 0, put, mut ops)?
         for k in int.widen(range.start) .. ir.end(range) {
+            get_words(s, s.homes.loads.insts, k, mut ops)?
             inst_ops(b, s, k, mut ops, mut pool)?
+            put = put_words(s, t, k + 1 - int.widen(range.start), put, mut ops)?
         }
+        get_words(s, s.homes.loads.terms, t, mut ops)?
         term_ops(b, s, t, mut ops, mut pool)?
         ir.push(mut blocks, Block(kind: machine.Body(block: t), ops: take ops))
     }
     for e in 0u64 .. list.len(b.edges) {
-        let edge = b.edges[e]
-        if edge.args.len == 0 {
+        if s.edge_mb[e] == 0 {
             continue
         }
-        let target: u64 = int.widen(edge.target.id)
         let mut ops: List[Op] = ir.empty_list()
-        let mut dst: List[machine.Loc] = ir.empty_list()
-        let mut src: List[machine.Loc] = ir.empty_list()
-        let mut wide: List[bool] = ir.empty_list()
-        let mut vectors = false
-        for i in 0u64 .. int.widen(edge.args.len) {
-            let whole = machine.is_wide(b, ir.param(b, target, i))
-            ir.push(mut wide, whole)
-            vectors = vectors || whole
-            ir.push(mut dst, home(s, ir.value_name(ir.param(b, target, i))))
-            ir.push(mut src, home(s, ir.value_name(b.pool[int.widen(edge.args.start) + i])))
-        }
-        if vectors {
-            bank_transfers(mut ops, frame, take dst, take src, wide, false)
-        } else {
-            transfers(mut ops, frame, dst, src)?
-        }
-        ir.push(mut ops, jump(1 + target))
+        edge_ops(b, s, e, mut ops)?
         ir.push(mut blocks, Block(kind: machine.Edge(edge: e), ops: take ops))
     }
     for k in 0u64 .. list.len(b.insts) {
@@ -2028,7 +2018,7 @@ pkg fn pair_moves(mut ops: List[Op]) {
                 j += 1
                 continue
             }
-            Origin(..) | Expect(..) | Define(..) | ExpectFloat(..) | Term => {
+            Origin(..) | Word(_) | Expect(..) | Define(..) | ExpectFloat(..) | Term => {
                 j += 1
                 continue
             }
@@ -2064,7 +2054,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
     let uses = integer_uses(b)
     let positive = direct.positive_divisors(b)
     let mut folded: List[u64] = ir.empty_list()
-    ir.fill(mut folded, list.len(s.consts), 0)
+    ir.fill(mut folded, list.len(uses), 0)
     for k in 0u64 .. list.len(b.insts) {
         let inst = b.insts[k]
         if let Some((name, _)) = shift_count(b, s, k) {
@@ -2198,6 +2188,10 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         continue
                     }
                     keep = true
+                }
+                // A constant that every use holds itself is never set.
+                Word(x) => {
+                    keep = folded[x] == 0 || folded[x] != uses[x]
                 }
                 Term => {
                     if let Some((_, cond)) = flags {
