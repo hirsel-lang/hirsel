@@ -27,8 +27,7 @@ extra=
 [[ " ${targets[*]} " != *" linux-arm64 "* ]] || extra=linux-arm64
 if [[ -d $inputs/downloads ]]; then
     tbd=$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
-    sdk=$work/sdk.tbd
-    "${runtime[@]}" llvm21-sdk "$inputs/downloads/$tbd" "$sdk"
+    sdk=$inputs/downloads/$tbd
     extra=$inputs/downloads
 fi
 for target in "${targets[@]}"; do
@@ -67,7 +66,7 @@ for target in "${targets[@]}"; do
         # Cross staging also built host-only LSP and development executables.
         install -m400 "$work/$target/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,*.capture,*.sha256} "$t/"
         bash tools/self-hosting/link-prepared-arm64.sh "$target" "$work/$target" \
-            "$work/rt-build" "$work" "$work/sdk.tbd"
+            "$work/rt-build" "$work" "$sdk"
         install -m500 "$work/$target/hirsel" "$dest/hirsel"
         "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
         install -m400 "$work/shells/$target" "$t/launcher-shell"

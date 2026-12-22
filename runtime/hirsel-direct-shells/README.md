@@ -447,9 +447,8 @@ linux_arm=target/direct-aarch64
 
 ## Darwin ARM64
 
-On a Darwin ARM64 host, put LLVM tools on PATH and bootstrap from the
-checkout root. The default native target uses the macOS SDK from xcrun
-and ld64.lld. Set LD64_LLD to override the linker.
+On a Darwin ARM64 host, bootstrap from the checkout root. The default
+native target uses the macOS SDK from xcrun.
 
 ```sh
 make -sf runtime/tests/Makefile HIRSEL="$cli"
@@ -457,8 +456,7 @@ target/runtime-tools/host target/runtime-tools/driver direct runtime target/runt
 ```
 
 On Linux, use the native builder above, the kit CLI and an
-absolute path to an arm64 macOS 26 libSystem text stub. The cross-link
-needs LLVM tools and `ld64.lld-21`. The [Darwin builder](../hirsel-native-tests/direct_darwin.hirsel)
+absolute path to an arm64 macOS 26 libSystem text stub. The [Darwin builder](../hirsel-native-tests/direct_darwin.hirsel)
 uses the kit CLI to build the checkout's compiler in its temporary directory.
 It runs the same checks as `darwin-link` in the output directory.
 
@@ -474,8 +472,8 @@ an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
 link into `__DATA_CONST,__const` outside the 240 slot exports.
 
 The cross-link checks the complete slot export list of each library and
-libSystem-only imports for each library and scoped HKDF executable. LLD
-links the libraries and `rt-build` links the executables. The Exec link uses
+libSystem-only imports for each library and scoped HKDF executable.
+`rt-build` links both. The Exec link uses
 the Sim program object and explicitly requires the binding. Execution
 requires macOS.
 

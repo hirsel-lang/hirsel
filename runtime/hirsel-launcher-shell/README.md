@@ -17,7 +17,7 @@ builder=$runner/rt-build
 
 The first command emits the object, entry object and unbound shell. Do not
 execute the shell before binding. Linux builds use GNU binutils for the target.
-The Darwin inspection link assembles with Clang and links with `rt-build`.
+`rt-build` compiles and links the Darwin shell itself.
 Set `LIBSYSTEM_TBD` to the macOS SDK's `libSystem.tbd`, which must list every import.
 The `--fixtures` and `--verify` modes also build this target. The ARM entry placeholders
 are literal addresses. The x86 binder uses a pool immediate and a rel32 jump.

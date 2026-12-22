@@ -63,7 +63,7 @@ program=target/darwin-shell
 
 Supply the Darwin program stub as `target/darwin-shell`. Set `ARCHIVES` to the
 [runtime archive directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the
-LLVM-compatible macOS 26 SDK stub. The runtime builder links Darwin itself.
+macOS 26 SDK stub. The runtime builder links Darwin itself.
 
 The Linux ARM64 CLI pins its own target's Sim and Exec shells, Exec helper,
 profiler, Place client and serving helpers, so its stage needs them built first.
@@ -113,7 +113,7 @@ symlink. Repeat an interrupted activation to repair the link. GC retains
 active, prior and leased generations.
 
 The integration fixtures use a development kit on PATH, Node.js, the
-openssl command for a disposable server certificate, clang-21, jq and flock.
+openssl command for a disposable server certificate, a C compiler, jq and flock.
 For ARM64, append `--qemu` to each command with static QEMU 11 on PATH.
 
 ```sh

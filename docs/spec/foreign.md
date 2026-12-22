@@ -347,9 +347,8 @@ The Darwin base list leaves out `fsync` and `fdatasync`, which on macOS return b
 drive has flushed. A C library that calls them is refused for Darwin with the symbol named.
 Its recipe answers by defining the call itself, for example with a package function that
 calls `fcntl(F_FULLFSYNC)`, so a database inside a foreign archive never has weaker
-durability on macOS than the Store. Package authors build a Darwin row on any host with the
-pinned clang and the pinned Zig's Darwin headers at build time. Hirsel redistributes no
-Apple file.
+durability on macOS than the Store. Package authors build a Darwin row with their
+own C toolchain. Hirsel ships none and redistributes no Apple file.
 
 **Linking a system library.** An image links a system library exactly when its checked reach
 (FFI-8) holds a foreign function of a module whose selected row declares it. It links
@@ -1484,7 +1483,7 @@ signed Mach-O image's read-execute `__TEXT` segment. Loading it requires no JIT 
 Wasm trap stays within its instance and a fault outside Wasm follows the
 runtime's ordinary action.
 
-**Native execution.** Cranelift and LLVM use the same contained ABI on
+**Native execution.** One contained ABI serves
 x86-64 Linux, AArch64 Linux and Apple Silicon macOS. iOS and constant
 evaluation refuse contained calls. The separate compute ABI refuses imports.
 

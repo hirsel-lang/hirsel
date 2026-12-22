@@ -147,73 +147,18 @@ def installer(hosts, tag, release):
                  template=(DIST / 'install.sh.in').read_text())
 
 
-def stage_archive(spec, stage, supplied):
-    import tarfile
-    from tools.lib.hashutil import fetch_verified
-
-    digest = spec['sha256']
-    cache = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'hirsel/llvm-source'
-    archive = Path(supplied) if supplied else cache / (digest + '.tar.xz')
-    if not supplied and not archive.exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=cache) as raw:
-            partial = fetch_verified(spec['url'], Path(raw) / 'archive', sha256=digest, size=spec.get('size'))
-            partial.replace(archive)
-    if sha256_file(archive) != digest or ('size' in spec and archive.stat().st_size != spec['size']):
-        raise ValueError(f'{archive} differs from its LLVM pin')
-    names, prefixes = set(spec['files']), tuple(spec['prefixes'])
-    with tarfile.open(archive, 'r|*') as tar:
-        for member in tar:
-            if not member.isfile():
-                continue
-            parts = Path(member.name).parts[spec['strip']:]
-            if not parts or '..' in parts or '/' in parts:
-                continue
-            name = '/'.join(parts)
-            if name in names or name.startswith(prefixes):
-                dest = stage / name
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                with tar.extractfile(member) as source, dest.open('xb') as out:
-                    shutil.copyfileobj(source, out)
-
-
 def file_inventory(bundle):
     return {p.relative_to(bundle).as_posix(): dict(sha256=sha256_file(p), size=p.stat().st_size)
             for p in bundle.rglob('*') if p.is_file() and 'notices' not in p.relative_to(bundle).parts
             and p.name != 'hirsel-build.json'}
 
 
-def install_foreign(output, kit, target):
-    native = ROOT / 'tools/native-toolchain'
-    source = native / 'darwin'
-    row = json.loads((kit / 'manifest.json').read_bytes())['targets'][target]
-    plan = verify('foreign-kit', row=row, target=target, lock=(native / 'llvm-23.lock').read_text(),
-                  zig=json.loads((source / 'zig-headers.lock.json').read_bytes()))
-    output.mkdir(parents=True)
-    (output / 'lib').mkdir()
-    for name, digest in plan['metadata']['link_stubs'].items():
-        stub = output / 'lib' / name
-        shutil.copyfile(kit / target / name, stub)
-        if sha256_file(stub) != digest:
-            raise ValueError(f'Darwin link stub differs from the manifest: {name}')
-    for name in plan['sources']:
-        shutil.copyfile(source / name, output / name)
-    shutil.copyfile(source / 'foreign-cc.sh', output / 'darwin-cc')
-    (output / 'darwin-cxx').symlink_to('darwin-cc')
-    for name in ('darwin-cc', 'foreign-archive.sh'):
-        (output / name).chmod(0o755)
-    (output / 'target.sh').write_text(plan['script'])
-    (output / 'inputs.json').write_text(json.dumps(plan['metadata'], indent=2, sort_keys=True) + '\n')
-    if sorted(p.relative_to(output).as_posix() for p in output.rglob('*') if not p.is_dir()) != plan['files']:
-        raise ValueError('unexpected Darwin foreign kit inventory')
-
-
-def notices(action, bundle=None, target='', llvm=None):
+def notices(action, bundle=None, target=''):
     data = release_product()
     if bundle is not None and not target:
         target = host_target(data['hosts'])
     request = dict(product=data, action=action, target=target)
-    if action in ('check', 'collect') and llvm is None:
+    if action in ('check', 'collect'):
         dirs = set()
         for name, helper in data['helpers'].items():
             if helper.get('embedded') or name == 'store_retain' or not helper.get('source_package'):
@@ -223,16 +168,10 @@ def notices(action, bundle=None, target='', llvm=None):
         request['libraries'] = libraries(sorted(dirs))
     if bundle is not None:
         request.update(entries=[p.name for p in bundle.iterdir()], bundle=file_inventory(bundle))
-        if llvm is not None:
-            request['tools'] = file_inventory(llvm)
     if action == 'check':
         return query('notices', directory=ROOT, **request)
     with tempfile.TemporaryDirectory(prefix='.notices-', dir=bundle.parent if bundle else None) as raw:
         stage = Path(raw).resolve()
-        request['plan'] = query('notice-plan', directory=ROOT, target=target)
-        for name, spec in request['plan'].items():
-            supplied = os.environ.get('HIRSEL_LLVM_SOURCE_ARCHIVE') if name == 'source' else None
-            stage_archive(spec, stage / name, supplied)
         result = query('notices', directory=ROOT, destination=stage, **request)
         if action == 'collect':
             if file_inventory(bundle) != request['bundle']:
@@ -342,15 +281,14 @@ def main():
     compute.add_argument('--tsc', type=Path)
     notice = sub.add_parser('notices')
     action = notice.add_mutually_exclusive_group(required=True)
-    for mode in ('check', 'write', 'check-native'):
+    for mode in ('check', 'write'):
         action.add_argument('--' + mode, dest='action', action='store_const', const=mode)
     notice.add_argument('--bundle', type=Path)
     for op in ('matrix', 'linux-matrix', 'target'):
         sub.add_parser(op)
-    for op in ('asset', 'fixture-asset', 'llvm-path', 'assets', 'installer'):
+    for op in ('asset', 'fixture-asset', 'assets', 'installer'):
         cmd = sub.add_parser(op)
-        if not op.startswith('llvm-'):
-            cmd.add_argument('tag')
+        cmd.add_argument('tag')
         if op == 'installer':
             cmd.add_argument('release', type=Path)
         if op in ('installer', 'assets'):
@@ -404,7 +342,7 @@ def main():
         else:
             print(*query(op, hosts=selected, tag=args.tag), sep='\n')
     else:
-        print(query(op, hosts=hosts, tag=getattr(args, 'tag', ''), target=args.target or host_target(hosts)))
+        print(query(op, hosts=hosts, tag=args.tag, target=args.target or host_target(hosts)))
 
 
 if __name__ == '__main__':

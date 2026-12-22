@@ -17,7 +17,7 @@ from release_record import check, decode, encode
 DIST = Path("tools/toolchain-dist")
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 X86 = TARGETS[0]
-STRIP = "/usr/bin/llvm-strip"
+STRIP = dict(zip(TARGETS, ("/usr/bin/strip", "/usr/bin/aarch64-linux-gnu-strip")))
 MEMORY_FLOOR = 25 * 10**9
 
 
@@ -83,7 +83,7 @@ def build_host(checkout, target, tag, work, release, *, invoke, rolling=False, a
         shutil.copyfile(work / "programs" / name, asset)
         asset.chmod(0o755)
         if worker:
-            invoke(STRIP, asset)
+            invoke(STRIP[target], asset)
     shutil.rmtree(work / "programs")
     invoke(*plan["check"])
     invoke(*plan["pack"], env=environment)

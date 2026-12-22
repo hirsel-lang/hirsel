@@ -157,7 +157,7 @@ The test checks ELF relocations and links a PIE with `aarch64-linux-gnu-gcc`.
 The [C fixture](tests/abi.c) calls [Hirsel](tests/package/native/matrix.hirsel)
 and receives callbacks with a receiver and context, spilled integer and
 floating arguments, and guarded aggregate results. The same calls run on
-Linux x86-64 and cross-link with Clang for Darwin arm64.
+Linux x86-64.
 It runs `_Unwind_Backtrace` through three emitted frames under
 `qemu-aarch64-static` (override with `QEMU_AARCH64`). If the checkout contains
 `runtime/hirsel-rt-host` and `runtime/hirsel-rt-contained`, it also compares

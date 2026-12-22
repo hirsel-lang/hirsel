@@ -159,8 +159,7 @@ def product(path, compiler=None):
 def product_fields(data):
     for field in ('hosts', 'runtime_targets', 'runtime_slots', 'helpers'):
         data[field] = dict(data[field])
-    for group, field in [('hosts', 'llvm_library'), ('runtime_targets', 'slots'),
-                         ('runtime_slots', 'crate_name'), ('helpers', 'package'),
+    for group, field in [('runtime_targets', 'slots'), ('runtime_slots', 'crate_name'), ('helpers', 'package'),
                          ('helpers', 'source_workspace'), ('helpers', 'source_package'),
                          ('helpers', 'root_limit')]:
         for row in data[group].values():

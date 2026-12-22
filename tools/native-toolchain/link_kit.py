@@ -220,7 +220,6 @@ def darwin_kit(output, allowlists, zig_tbd, apple, registry):
         }
     return {
         "floor": apple["floor"],
-        "llvm_triple": apple["llvm_triple"],
         "platform_version_name": platform,
         "libraries": [f"{library}.tbd" for library in registry["apple_runtime"]],
         "system": {} if ios else {
@@ -252,7 +251,7 @@ def ios_kit(output):
         names = set()
         for library in row["libraries"]:
             names |= tbd_exports((output / triple / library).read_text(), row["platform_version_name"])
-        (output / f"{triple}.references").write_text("".join(f"-Wl,-u,{name}\n" for name in sorted(names)))
+        (output / f"{triple}.references").write_text("".join(f"-u {name}\n" for name in sorted(names)))
     write_manifest(output, {"targets": targets})
 
 

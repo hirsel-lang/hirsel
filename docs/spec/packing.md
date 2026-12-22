@@ -39,7 +39,7 @@ it serves (PACK-9).
 3. **The compiler is trusted and the source is not.** The front end and checker are the
    security boundary for a program. The `Compiler` caps (PACK-3) bound what a hostile
    source can cost. They do not contain a faulty compiler.
-4. **No linker in the serving host.** A pack host contains no `ld.lld`, no `dlopen` of
+4. **No linker in the serving host.** A pack host contains no linker, no `dlopen` of
    Place code, no ELF or Mach-O reader and no compiler. It contains the `.hirsel-mod`
    reader and the loader.
 

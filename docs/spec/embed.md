@@ -67,16 +67,10 @@ the observable anchor reference, the linker could resolve the common names from 
 archive alone, extract nothing from the second, and let the second program's bindings start
 the first program. Internal symbols never collide, because they carry the build prefix.
 
-**The archiver.** An archive is written by the installation's own `bin/llvm-ar` with
-`rcsD`: deterministic, with zero timestamps, owners and modes. It uses the target's format:
-`--format=darwin` <!-- doc-ref: external --> for Mach-O targets and
-`--format=gnu` <!-- doc-ref: external --> for ELF targets, as the foreign recipe already
-does ([foreign](foreign.md)). No host archiver is consulted, and `/usr/bin/libtool` is
-never used.
-
-The installation ships `bin/llvm-ar` and `bin/llvm-objcopy` beside `bin/ld.lld`. The
-toolchain manifest records the SHA-256 of each, as it records `ld.lld`'s. So a changed
-archiver changes the toolchain identity, and with it every key below.
+**The archiver.** The compiler writes the archive itself. It is deterministic, with zero
+timestamps, owners and modes, and uses the target's format: BSD for Mach-O targets and GNU
+for ELF targets. No host archiver is consulted. The compiler's identity is part of the
+toolchain identity, and so of every key below.
 
 **The import audit.** A static library is not linked, so a reference to a name that the
 target's link kit does not export would only fail later, in the host's link. The driver
@@ -126,7 +120,6 @@ record.
 | `triple` (Hirsel, the only accepted spelling) | `aarch64-apple-darwin` | `aarch64-apple-ios` | `aarch64-apple-ios-sim` |
 | `macho_platform` ([Mach-O `LC_BUILD_VERSION`](https://github.com/llvm/llvm-project/blob/main/llvm/include/llvm/BinaryFormat/MachO.h)) | 1 (`PLATFORM_MACOS`) | 2 (`PLATFORM_IOS`) | 7 (`PLATFORM_IOSSIMULATOR`) |
 | `platform_version_name` (linker) | `macos` | `ios` | `ios-simulator` |
-| `llvm_os` | `macos` | `ios` | `ios` with environment `simulator` |
 | `deployment_env` | `MACOSX_DEPLOYMENT_TARGET` | `IPHONEOS_DEPLOYMENT_TARGET` | `IPHONEOS_DEPLOYMENT_TARGET` |
 | `swiftpm_platform` | `macOS` | `iOS` | `iOS` |
 | `xcframework_slice` | `macos-arm64` | `ios-arm64` | `ios-arm64-simulator` |

@@ -446,7 +446,7 @@ def build(op, args):
             return subprocess.run(argv, **kwargs)
         return fixture_command('build', argv)
 
-    def collect(action, prefix, target, _):
+    def collect(action, prefix, target):
         files = hdata.file_inventory(prefix)
         trace(action, target, 'hirsel-build.json' in files)
         (prefix / 'notices').mkdir()

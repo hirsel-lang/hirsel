@@ -58,13 +58,12 @@ if [[ -n $downloads && $downloads != linux-arm64 ]]; then
     downloads=$(realpath "$downloads")
     zig=$downloads/$(jq -er '.link_kit["libSystem-tbd"].sha256' tools/native-toolchain/native.lock.json)
     test -f "$zig"
-    sdk=$scratch/sdk.tbd
+    sdk=$zig
 fi
 tests=$(mktemp -d native-tests-XXXXXXXX.tmp)
 trap 'wait; rm -rf -- "$scratch" "$tests"' EXIT
 make -sf runtime/tests/Makefile OUT="$tests/rt" HIRSEL="$kit/hirsel" RT_BUILD="$work/rt-build"
 runtime=("$tests/rt/host" "$tests/rt/driver")
-if [[ $sdk == /* ]]; then "${runtime[@]}" llvm21-sdk "$zig" "$sdk"; fi
 "${runtime[@]}" inventory targets "$sdk" >"$tests/targets"
 mapfile -t targets <"$tests/targets"
 "${runtime[@]}" inventory programs >"$tests/serving_programs"

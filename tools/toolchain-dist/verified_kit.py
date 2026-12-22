@@ -158,8 +158,8 @@ def parallel_smoke(compiler, scratch, env):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         counts = [len(rows) for rows in pool.map(link, projects)]
-    print(f'verified kit: parallel shared-cache LLVM links passed ({counts[0]} + {counts[1]})', file=sys.stderr)
-    return {'engine': 'llvm', 'linked_per_request': counts}
+    print(f'verified kit: parallel shared-cache links passed ({counts[0]} + {counts[1]})', file=sys.stderr)
+    return {'linked_per_request': counts}
 
 
 def figments_smoke(compiler, repo, sha, scratch, env, cache, cap):

@@ -52,7 +52,7 @@ The producer checks that the Hirsel SHA is in `origin/main` history and runs
 the notices check before building the dist kit. The installed compiler binds
 `store@1` and `runner@1` offline, records and replays a test to `Sealed`, runs the
 Figments fixed-class control law, links the MCP laws with a fresh object store
-under the 4 GiB cap, and links two LLVM test batches against the shared cache.
+under the 4 GiB cap, and links two test batches against the shared cache.
 
 On success, stdout contains one JSON receipt. Use `path`, `version`, `compiler`,
 `rev` and `storeFormat` from it in Figments' `hirsel-toolchain.json`. The same
@@ -282,22 +282,16 @@ The release notice records are `NOTICES.md` and `NOTICES-aarch64.md`.
 Regenerate both with `python3 tools/toolchain-dist/hdata.py notices --write`.
 Add `--bundle DIR` to check a local installation before writing its record.
 
-`notice-sources.json` classifies each shipped file. Linux notices use the
-vendored runtime texts in `licenses/` and need no LLVM archive. For a macOS
-bundle the generator verifies the linker, archive tools and shared library
-against the Darwin tools pin. It checks the source archive against `source_sha256`
-and retains the upstream texts selected by `native_text_rule`. Set
-`HIRSEL_LLVM_SOURCE_ARCHIVE` to a local copy or let the generator cache
-it under `$XDG_CACHE_HOME/hirsel/llvm-source`.
+`notice-sources.json` classifies each shipped file. Notices use the vendored
+texts in `licenses/`.
 
 Run `python3 tools/toolchain-dist/hdata.py notices --check` to check the declared
-files and vendored texts offline. Packaging refuses a stale record, an
-unclassified file or a mismatched native binary. Distribute the whole prefix
+files and vendored texts offline. Packaging refuses a stale record or an
+unclassified file. Distribute the whole prefix
 including the `notices/` directory.
 
-The manifest records the pinned archive provenance,
-upstream text paths and hashes, source/build-input hashes, and every bundled
-file's hash. It has no timestamps, checkout paths or host identifiers. Notice
+The manifest records license text paths and hashes, source and build-input
+hashes, and every bundled file's hash. It has no timestamps, checkout paths or host identifiers. Notice
 collection checks that existing file bytes did not change; compiler identity,
 ordinary std products remain untouched. `hirsel-build.json` records the
 notice manifest hash and a canonical digest of the `core-packages` file map.
@@ -307,7 +301,7 @@ minimum role memberships, file kinds and host ABIs for v1. The build writes
 `hirsel-host.json` using this contract and the target's installed registration. The archive digest in the release record signs this inventory too.
 It lists the platform and catalog, ingress, certificates, Fleet,
 storage, and assembly inputs. The assembly role owns the compiler and host runtime archives.
-On macOS it also owns the linker, link kit, archive tool and shared LLVM library. The v1 contract still
+On macOS it also owns the link kit. The v1 contract still
 describes the serving pack role (`libexec/hirsel/pack_host`); release bundles omit it, and installers
 check it only in older bundles that carry it.
 
@@ -318,7 +312,7 @@ The x86-64 loader is `/lib64/ld-linux-x86-64.so.2`. The arm64 loader is
 `/lib/ld-linux-aarch64.so.1`. These paths and SONAMEs are part of the signed inventory.
 
 Every packaged build renames the prefix and uses the compiler there to create
-a project, compile a std-using program in two modes (development and release on Linux), and check
+a project, compile a std-using program in development and release modes, and check
 both executables' stdout. It restores the prefix after both runs pass and
 removes the bundle on failure.
 
@@ -348,12 +342,10 @@ RELEASE_TAG=v0.0.0-local tools/toolchain-dist/build --host aarch64-apple-darwin 
   --runtime-archives /tmp/darwin-runtime-archives --output /tmp/hirsel-darwin
 ```
 
-The Darwin builder checks the staged compiler and helpers with `codesign`,
-installs the LLVM tools and Clang from the pins in `llvm-23.lock`, and
-generates the Darwin link kit's text stubs. It installs the six standalone runtime
+The Darwin builder checks the staged compiler and helpers with `codesign` and
+generates the Darwin link kit's text stubs. The compiler links and archives in process. It installs the six standalone runtime
 archives and the embedded archive from
-`--runtime-archives`. The bundle ships `hirsel`, the linker and archive tools, and `lib/libLLVM.23.1.dylib` from the pinned
-tree, the runtimes, Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
+`--runtime-archives`. The bundle ships `hirsel`, the runtimes, Exec helper and link kit for `aarch64-apple-darwin` only, the core and std
 images, the toolchain packages and the helpers in `libexec/hirsel/`. The last two
 come from the [Hirsel distribution driver](programs), which also builds the Places harness for Linux CI. The native kit supplies the signed Exec,
 precompile and Store images. The kit inspection checks the architecture,
@@ -374,9 +366,6 @@ for any unpacked bundle. Each Mach-O's load commands must match its file class:
 |---|---|---|---|
 | `hirsel` | libSystem | none | |
 | `libexec/hirsel/store_retain`, `libexec/hirsel/hirsel-precompile` | libSystem | none | cross-linked native helpers |
-| `bin/ld.lld` | libSystem, libc++, libz, `@rpath/libLLVM.23.1.dylib` | `@loader_path/../lib` | same bytes as the pinned tree |
-| `bin/llvm-ar`, `bin/llvm-objcopy` | libSystem, libc++, `@rpath/libLLVM.23.1.dylib` | `@loader_path/../lib` | same bytes as the pinned tree |
-| `lib/libLLVM.23.1.dylib` | libSystem, libc++, libz | none | id `@rpath/libLLVM.23.1.dylib`, same bytes as the pinned tree |
 | the other `libexec/hirsel/*` and the programs the check builds | a subset of the link kit's libraries | none | no initializer entries |
 | `<program>.dSYM/.../DWARF/<program>` beside those | nothing | none | MH_DSYM with its program's UUID, unsigned |
 | `core-packages/<std>/native/o/**` | nothing | none | MH_OBJECT, unsigned; the final link sets its platform version |
@@ -384,10 +373,10 @@ for any unpacked bundle. Each Mach-O's load commands must match its file class:
 Every signed image is a thin arm64 file with LC_UUID, minos at the
 floor, no segment whose maximum protection is both writable and executable, and a
 signature that passes `codesign -v --strict`; a Mach-O of no class fails.
-Without `MACOSX_DEPLOYMENT_TARGET`, rustc 1.99 stamps minos 11.0. The check then packs the bundle,
+The check then packs the bundle,
 unpacks it into an empty read-only prefix and runs the fresh-machine sequence above
 under `env -i` (PATH holding only the prefix, `/usr/bin` and `/bin`), then builds
-the relocation program on both backends and checks every program it built.
+the relocation program in development and release modes and checks every program it built.
 
 `tools/toolchain-dist/check-repro --tag TAG --archive hirsel-TAG-x86_64-unknown-linux-gnu.tar.gz
 --output DIR` rebuilds the tag in a fresh local checkout and keeps the bundle

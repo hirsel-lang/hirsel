@@ -6,11 +6,10 @@ RT_BUILD = $(OUT)/rt-build
 ifeq ($(shell uname -s),Darwin)
 OS = darwin
 TARGET = darwin-arm64
-ENTRY = -Wl,-e,_hirsel_core_test_main
+SDK = $(shell xcrun --sdk macosx --show-sdk-path)/usr/lib/libSystem.tbd
 else
 OS = linux
 TARGET = linux-x86_64
-ENTRY = -Wl,-z,noexecstack,--defsym,main=hirsel_core_test_main
 endif
 
 .PHONY: all
@@ -22,6 +21,11 @@ ifeq ($(RT_BUILD),$(OUT)/rt-build)
 endif
 	cat runtime/tests/native/host.hirsel runtime/tests/native/posix.inc runtime/tests/native/posix.hirsel runtime/tests/native/$(OS).hirsel >"$(OUT)/host.hirsel"
 	"$(RT_BUILD)" --runtime-build --target=$(TARGET) --emit=obj <"$(OUT)/host.hirsel" >"$(OUT)/host.o"
-	cc $(ENTRY) "$(OUT)/host.o" -o "$(OUT)/host"
+ifeq ($(OS),darwin)
+	cp "$(SDK)" "$(OUT)/libSystem.tbd"
+	"$(RT_BUILD)" --runtime-link --target=$(TARGET) --emit=program _hirsel_core_test_main "$(OUT)/libSystem.tbd" "$(OUT)/host.o" >"$(OUT)/host"
+else
+	cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_test_main "$(OUT)/host.o" -o "$(OUT)/host"
+endif
 	chmod 500 "$(OUT)/host"
-	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LD64_LLD,LIBSYSTEM_TBD,QEMU_LD_PREFIX
+	"$(HIRSEL)" build runtime/tests/driver --frozen -o "$(OUT)/driver" --grant Stdin --grant Stdout --grant Stderr --grant Env=HIRSEL,HIRSEL_LIBRARIES,HOME,LIBSYSTEM_TBD,QEMU_LD_PREFIX

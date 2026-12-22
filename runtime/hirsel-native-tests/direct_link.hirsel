@@ -11,8 +11,8 @@ fn inspect_output(h: Host, name: String, cmd: List[String]) -> String waits {
     text(h, path)
 }
 
-fn exported_names(h: Host, nm: String, image: String) -> List[String] waits {
-    let raw = inspect_output(h, "\(image).nm", [clone(nm), "-g", "--defined-only", clone(image)])
+fn exported_names(h: Host, image: String) -> List[String] waits {
+    let raw = inspect_output(h, "\(image).nm", ["nm", "-g", "--defined-only", clone(image)])
     let mut names: List[String] = []
     for line in lines(raw) {
         if line != "" && !string.ends_with(line, ":") {
@@ -33,7 +33,7 @@ fn exported_names(h: Host, nm: String, image: String) -> List[String] waits {
 fn inspect_elf(h: Host, image: String, reject: String) waits {
     let d = view h.tools
     let imports = inspect_output(h, "\(image).undefined", ["nm", "-u", clone(image)])
-    let names = exported_names(h, "nm", image)
+    let names = exported_names(h, image)
     let mut data = string.new()
     for name in names {
         string.push(mut data, "\(name)\n")
@@ -105,55 +105,64 @@ fn direct_linkage(h: Host) waits {
     expect(h, h.tools, [], ["grep", "-E", clone(reject), "dispatch.map", "tls.map"], 1)
 }
 
+fn rejects_names(h: Host, names: List[String], pattern: String) waits {
+    let mut all = string.new()
+    for name in names {
+        string.push(mut all, "\(name)\n")
+    }
+    let path = "\(h.work)/names"
+    put(h, path, string.as_bytes(all))
+    expect(h, "", [], ["grep", "-Ei", clone(pattern), path], 1)
+}
+
 fn darwin_link(h: Host) waits {
     let d = view h.tools
+    let builder = build_arg(h, 3)
+    // The builder reads only paths beneath its working directory.
+    let stub = "libSystem.tbd"
+    run(h, ["cp", clone(h.cli), "\(d)/\(stub)"])
     for kind in darwin_kinds() {
         let lib = "libhirsel_direct_\(kind)_v1.a"
-        let symbols = inspect_output(h, "\(lib).symbols", ["llvm-nm", "-g", clone(lib)])
+        let members = darwin_report(h, builder, d, lib)
         for marker in ["scram_io", "telemetry_io", "place_link_io"] {
-            assert(string.contains(symbols, " T _hirsel_core_\(marker)\n"))
+            assert(list.contains(members, "define _hirsel_core_\(marker)"))
         }
-        expect(h, d, [], ["grep", "-E", TEST_SYMBOLS, "\(lib).symbols"], 1)
+        let mut symbols = report_names(members, "define")
+        append_args(mut symbols, report_names(members, "private"))
+        append_args(mut symbols, report_names(members, "import"))
+        rejects_names(h, symbols, TEST_SYMBOLS)
         let exec = kind == "exec"
-        for name in ["__hirsel_atom_exec_binding", "_hirsel_core_os_exec_ops"] {
-            assert(string.contains(symbols, " \(name)\n") == exec)
+        let bound = ["__hirsel_atom_exec_binding", "_hirsel_core_os_exec_ops"]
+        for name in bound {
+            assert(list.contains(symbols, name) == exec)
         }
         if exec {
-            let binding = inspect_output(
-                h,
-                "binding.reloc",
-                ["llvm-objdump", "--macho", "--reloc", "binding.o"],
+            assert(
+                report_names(darwin_report(h, builder, d, "binding.o"), "reloc __DATA,__const")
+                    == ["0 _hirsel_core_os_exec_ops"],
             )
-            assert(string.contains(binding, "(__DATA,__const) 1 entries"))
-            assert(string.contains(binding, " _hirsel_core_os_exec_ops\n"))
-            let _ = inspect_output(h, "exec.linked", ["llvm-nm", "-m", "exec.hkdf"])
-            for name in ["__hirsel_atom_exec_binding", "_hirsel_core_os_exec_ops"] {
-                matches_row(h, "\(d)/exec.linked", "[(]__DATA_CONST,__const[)] .* \(name)$")
+            // The linker makes the table read-only after rebasing it.
+            let placed = report_names(
+                darwin_report(h, builder, d, "exec.hkdf"),
+                "in __DATA_CONST,__const",
+            )
+            for name in bound {
+                let mut found = false
+                for row in placed {
+                    found = found || string.ends_with(row, " \(name)")
+                }
+                assert(found)
             }
         }
         let dylib = "libhirsel_direct_\(kind)_v1.dylib"
-        expect(
+        runtime_link(
             h,
             d,
-            [],
-            [
-                arg_or(h, 5, "ld64.lld-21"),
-                "-arch",
-                "arm64",
-                "-platform_version",
-                "macos",
-                "26",
-                "26",
-                "-no_fixup_chains",
-                "-dylib",
-                "-install_name", "@rpath/\(dylib)",
-                "-exported_symbols_list", "\(kind).exports", "\(kind).shell",
-                clone(lib),
-                clone(h.cli),
-                "-o",
-                clone(dylib),
-            ],
-            0,
+            builder,
+            "darwin-arm64",
+            "dylib",
+            ["@rpath/\(dylib)", "\(kind).exports", clone(stub), "\(kind).shell", clone(lib)],
+            dylib,
         )
         let slots = lines(text(
             h,
@@ -172,32 +181,25 @@ fn darwin_link(h: Host) waits {
                 },
         )
         for image in [clone(dylib), "\(kind).hkdf"] {
-            let used = inspect_output(
-                h, "\(image).dylibs",
-                ["llvm-objdump", "--macho", "--dylibs-used", clone(image)],
-            )
+            let rows = darwin_report(h, builder, d, image)
+            // LC_LOAD_DYLIB is 12. Kinds 13 and 14 name the image and the loader.
             let mut deps: List[String] = []
-            for row in lines(used) {
-                if string.contains(row, "compatibility version") {
-                    let (name, _) = option.unwrap(string.split_once(string.trim(row), " "))
-                    if name != "@rpath/\(image)" {
-                        list.push(mut deps, clone(name))
-                    }
+            for row in report_names(rows, "library") {
+                if !string.starts_with(row, "13 ") && !string.starts_with(row, "14 ") {
+                    list.push(mut deps, clone(row))
                 }
             }
-            assert(deps == ["/usr/lib/libSystem.B.dylib"])
-            let _ = inspect_output(h, "\(image).undefined", ["llvm-nm", "-ug", clone(image)])
-            expect(
+            assert(deps == ["12 /usr/lib/libSystem.B.dylib"])
+            rejects_names(
                 h,
-                d,
-                [],
-                ["grep", "-Ei", "hirsel|rust|openssl|evp_|libcrypto|libssl", "\(image).undefined"],
-                1,
+                report_names(rows, "import"),
+                "hirsel|rust|openssl|evp_|libcrypto|libssl",
             )
             if image == dylib {
-                assert(exported_names(h, "llvm-nm", image) == slots)
+                assert(report_names(rows, "define") == slots)
             }
             note(h, "\(image) links libSystem only")
         }
     }
+    run(h, ["rm", "\(d)/\(stub)"])
 }

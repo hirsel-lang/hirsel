@@ -1836,19 +1836,6 @@ Both counts are decimal without leading zeros. An empty, zero, malformed or out-
 value fails every command with status 2 and one line on standard error that names the
 setting. The compiler does no work first.
 
-The compiler sets the memory limit for tools it starts, including the link editor
-and the macOS archive tools `llvm-ar` and `llvm-objcopy`. On Linux that is the
-compiler's own memory limit (`HIRSEL_MEMORY_LIMIT`, 4G when unset), set as
-the tool's soft `RLIMIT_DATA` when it starts. On macOS the compiler's limit
-is its own allocator's arena, which a tool does not share, so a tool runs
-with no memory limit. A tool writes no core file. A tool the limit stops
-fails the build with the memory-limit refusal in place of its own output,
-such as `memory limit 4G reached (HIRSEL_MEMORY_LIMIT); ld.lld ran out of
-memory`, or `... ld.lld could not start a thread` when the limit refused a
-thread's stack. The compiler itself stayed within its limit, so the build
-fails with its usual status, not 71. Any other tool failure reports the
-tool's exit status or signal and its standard error.
-
 If the compiler reaches its own limit during `test --workspace`, it exits 71
 and prints the workspace member and phase in progress to standard error, if
 known. It does not emit a completed JSON test verdict.

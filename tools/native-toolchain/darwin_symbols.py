@@ -4,11 +4,11 @@
 # ///
 """Extract Hirsel's Mach-O import lists from the floor SDK. No SDK text is copied."""
 import argparse
+import ctypes
 import json
 from pathlib import Path, PurePosixPath
-import subprocess
+import platform
 import sys
-import tempfile
 
 import yaml
 
@@ -163,14 +163,15 @@ def extract(sdk, registry, floor):
     return output
 
 
-def verify_arm64_libsystem(sdk, floor):
-    # A matching arm64e stub row alone cannot establish that ld accepts the
-    # literal spellings for arm64. Link relocations (not C header aliases).
-    with tempfile.TemporaryDirectory() as tmp:
-        subprocess.run(['xcrun', 'clang', '-target', f'arm64-apple-macos{floor}', '-isysroot', str(sdk),
-                        '-dynamiclib', '-nostdlib', '-x', 'assembler', '-', '-lSystem',
-                        '-o', str(Path(tmp) / 'probe.dylib')], check=True, text=True,
-                       input='.section __DATA,__data\n.globl _probe\n_probe:\n.quad _realpath\n.quad _realpath$DARWIN_EXTSN\n.quad _umask\n')
+def verify_arm64_libsystem():
+    # A matching arm64e stub row alone cannot establish that arm64 code resolves
+    # the literal spellings. dlsym takes the name without its Mach-O underscore.
+    if (sys.platform, platform.machine()) != ('darwin', 'arm64'):
+        raise ValueError('run with an arm64 Python on macOS')
+    library = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    for name in ('realpath', 'realpath$DARWIN_EXTSN', 'umask'):
+        if not hasattr(library, name):
+            raise ValueError(f'_{name}: libSystem does not export it to arm64')
 
 
 def main():
@@ -182,7 +183,7 @@ def main():
     registry = json.loads((TOOLCHAIN / 'system-libraries.json').read_text())
     floor = json.loads((TOOLCHAIN / 'apple-targets.json').read_text())['targets']['macos']['floor']
     output = extract(args.sdk, registry, floor)
-    verify_arm64_libsystem(args.sdk, floor)
+    verify_arm64_libsystem()
     for lib, row in output.items():
         path = args.output / f'{lib}.symbols'
         encoded = (json.dumps(row, indent=2, ensure_ascii=True) + '\n').encode()

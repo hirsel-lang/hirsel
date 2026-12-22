@@ -60,8 +60,7 @@ if [[ ${1:-} == --cross ]]; then
     # The Darwin CLI pins the Sim shell its native Tasks programs link.
     make -sf runtime/tests/Makefile OUT="$out/rt" HIRSEL="$cli"
     runtime=("$out/rt/host" "$out/rt/driver")
-    "${runtime[@]}" llvm21-sdk "$asset" "$out/sdk.tbd"
-    "${runtime[@]}" direct runtime "$out/rt/rt-build" "$out/sim" "$cli" darwin-arm64 "$out/sdk.tbd"
+    "${runtime[@]}" direct runtime "$out/rt/rt-build" "$out/sim" "$cli" darwin-arm64 "$asset"
     [[ $descriptor =~ ^[0-9a-f]{64}$ ]]
     "$cli" self-host stage --no-refresh-units --out "$out" --emit-launcher-object "$triple" \
         --program-shell "$program" "$(sha256sum "$program" | cut -d' ' -f1)" --tasks-shell "$out/sim/sim.shell"

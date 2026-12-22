@@ -7,8 +7,8 @@ installs it under `runtime/<triple>/<content hash>/hirsel-exec-helper`.
 
 Build the [native test driver](../hirsel-native-tests/README.md) first.
 Use its relative tool directory for the archives and an absolute CLI path.
-The helper build runs `exec-inspect` on each linked image. Set `HIRSEL` to the checked CLI. Run `exec` without an image to build
-and probe the standalone x86-64 helper.
+The helper build runs `exec-inspect` on each linked image. Set `HIRSEL` to the
+checked CLI. Run `exec` without an image to build and probe the standalone x86-64 helper.
 
 ```sh
 set -eu

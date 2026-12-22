@@ -422,7 +422,6 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
    "version": "2.28-251.el8_10.53"
   }
  },
- "native": [],
  "schema": 1
 }
 ```

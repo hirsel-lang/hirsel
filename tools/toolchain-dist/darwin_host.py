@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import runpy
 import shutil
 import subprocess
 import sys
@@ -15,16 +14,14 @@ NATIVE = ROOT / 'tools/native-toolchain'
 sys.path.insert(0, str(NATIVE))
 from apple_records import AppleRecords, SOURCE  # noqa: E402
 import link_kit  # noqa: E402
+from tools.lib.hashutil import fetch_verified  # noqa: E402
 
-INPUTS = runpy.run_path(str(NATIVE / 'darwin/prepare-inputs.py'))
 APPLE = AppleRecords((ROOT / SOURCE).read_text()).rows['macos']
 TARGET = APPLE['triple']
 FLOOR = APPLE['floor']
-PRODUCT = hdata.product(Path(__file__).with_name('product.hdata'), hdata.compiler())
 REGISTRY = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
 DARWIN = link_kit.darwin_libraries(REGISTRY)
 SYSTEM = {name: DARWIN[name] for name in REGISTRY['apple_runtime']}
-LIBLLVM = PRODUCT['hosts'][TARGET]['llvm_library']
 
 
 def run(command, **options):
@@ -52,7 +49,7 @@ def check_signatures(root, relatives):
 
 def check_machos(root, images, *, witness=False):
     signed = subprocess.check_output(
-        [images, 'check-witness' if witness else 'check', TARGET, FLOOR, str(APPLE['macho_platform']), LIBLLVM,
+        [images, 'check-witness' if witness else 'check', TARGET, FLOOR, str(APPLE['macho_platform']),
          SYSTEM['libSystem'], SYSTEM['CoreFoundation'], SYSTEM['Security']], cwd=root)
     programs = [path.decode() for path in signed.split(b'\0') if path]
     failures = check_signatures(root, programs)
@@ -62,34 +59,7 @@ def check_machos(root, images, *, witness=False):
           flush=True)
 
 
-def llvm_tree(work):
-    plan = hdata.verify('darwin-bootstrap', lock=(NATIVE / 'llvm-23.lock').read_text(), library=LIBLLVM)
-    cache = work / 'cache'
-    cache.mkdir(exist_ok=True)
-    llvm = work / 'llvm'
-    with tempfile.TemporaryDirectory(dir=work) as raw:
-        stage = Path(raw)
-        tools = stage / 'tools'
-        binaries, resources = plan['binaries'], plan['resources']
-        INPUTS['extract'](INPUTS['fetch'](plan['tools'], cache), tools)
-        INPUTS['extract'](INPUTS['fetch'](plan['compiler'], cache), stage,
-                          lambda path: path in binaries or path.startswith(resources + '/'))
-        tree = shutil.copytree(tools, stage / 'tree')
-        for src, dst in binaries.items():
-            shutil.copy2(stage / src, tree / dst)
-        shutil.copytree(stage / resources, tree / plan['destination'])
-        for name in plan['required']:
-            if not (tree / name).is_file():
-                raise ValueError(f'missing Darwin LLVM input: {name}')
-        for tool in plan['probe']:
-            run([tree / 'bin' / tool, '--version'])
-        if llvm.exists():
-            llvm.rename(stage / 'previous')
-        tree.rename(llvm)
-    return llvm
-
-
-def link_kit_tree(work, llvm):
+def link_kit_tree(work):
     kit = work / 'kit'
     if kit.exists():
         shutil.rmtree(kit)
@@ -97,12 +67,10 @@ def link_kit_tree(work, llvm):
     allowlists = {library: ROOT / f'tools/native-toolchain/darwin/{library}.symbols'
                   for library in DARWIN}
     pin = json.loads((NATIVE / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
-    stub = INPUTS['fetch'](pin, work / 'cache').read_text()
+    stub = fetch_verified(pin['url'], work / 'libSystem.tbd', sha256=pin['sha256'],
+                          size=pin['size']).read_text()
     row = link_kit.darwin_kit(kit, allowlists, stub, APPLE, REGISTRY)
-    linker = kit / 'ld.lld'
-    shutil.copy2(llvm / 'bin/ld.lld', linker)
-    link_kit.write_manifest(kit, {'targets': {TARGET: row},
-                                 'installed_tools': {'ld.lld': link_kit.sha256(linker)}})
+    link_kit.write_manifest(kit, {'targets': {TARGET: row}})
     return kit
 
 
@@ -123,25 +91,20 @@ def build(output, work, archives, images):
     profiler_image = helpers / 'prof'
     for binary in (helper_image, retain, validator, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
-    llvm = llvm_tree(work)
-    kit = link_kit_tree(work, llvm)
+    kit = link_kit_tree(work)
     scratch = work / 'install'
     if scratch.exists():
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True)
     jobs = os.environ.get('HIRSEL_JOBS') or str(os.cpu_count() or 1)
-    install = dict(os.environ, **{APPLE['deployment_env']: FLOOR}, LLVM_SYS_231_PREFIX=str(llvm),
-                   SOURCE_DATE_EPOCH='0', TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),
+    install = dict(os.environ, **{APPLE['deployment_env']: FLOOR}, SOURCE_DATE_EPOCH='0',
+                   TMPDIR=str(scratch), XDG_CACHE_HOME=str(scratch / 'cache'),
                    XDG_STATE_HOME=str(scratch / 'state'), HIRSEL_JOBS=jobs)
     run([compiler, 'core-product', '--install', output], env=install, stdout=subprocess.DEVNULL)
     run([compiler, 'std-product', '--install', output,
          *[option for slot, archive in archives.items() for option in (f'--{slot}', archive)],
          '--target', TARGET, '--link-kit', kit, '--exec-helper', helper_image],
         env=install, stdout=subprocess.DEVNULL)
-    for name in (LIBLLVM, 'bin/llvm-ar', 'bin/llvm-objcopy'):
-        (output / name).parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(llvm / name, output / name)
-    hdata.install_foreign(output / 'libexec/hirsel/darwin-foreign', kit, TARGET)
     shutil.copy2(profiler_image, output / 'libexec/hirsel/prof')
     reader = output / 'libexec/hirsel/hirsel-read-source'
     run([output / 'hirsel', 'build', ROOT / 'compiler' / reader.name, '--no-debug-bundle',
@@ -158,7 +121,6 @@ def build(output, work, archives, images):
     run(['/usr/bin/codesign', '-v', '--strict', host])
     if subprocess.check_output([images, 'embedded'], cwd=output) != host.read_bytes():
         raise ValueError('the installed compiler does not embed the platform host built from this checkout')
-    return llvm
 
 
 def check(prefix, images, sequence=None, accept=None, relocation=None):
