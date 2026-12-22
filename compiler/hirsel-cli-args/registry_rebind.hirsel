@@ -1,0 +1,200 @@
+fn needs_yes(message: String) -> pkg_registry.Refusal {
+    pkg_registry.refusal(NeedsFlag(), "needs_yes", message)
+}
+
+/// Requires `--yes` for the two grant changes that can lock an owner out.
+fn confirm_owners(yes: bool, owners: u64, revokes_signer: bool) -> Result[(), pkg_registry.Refusal] {
+    if yes {
+        return Ok(())
+    }
+    if revokes_signer {
+        return Error(needs_yes("this change revokes the signing owner; re-run with --yes to confirm"))
+    }
+    if owners == 1 {
+        return Error(needs_yes(
+            "this change leaves the scope with one owner; re-run with --yes to confirm",
+        ))
+    }
+    Ok(())
+}
+
+fn read_subject(
+    path: String,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+) -> Result[String, pkg_registry.Refusal] waits {
+    let Some((data, _)) = read(path, 65536) ?=> |why| pkg_registry.usage(why) else {
+        return Error(pkg_registry.usage("\(path): no such public key file"))
+    }
+    let Some(subject) = pkg_registry.public_subject(data) else {
+        return Error(pkg_registry.usage(
+            "give a file with one OpenSSH public key or one canonical subject array",
+        ))
+    }
+    Ok(clone(subject))
+}
+
+fn edit_grants(
+    job: registry_admin_core.Job,
+    work: registry_admin_core.GrantWork,
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let faulty = fn(why: String) -> pkg_registry.Refusal {
+        pkg_registry.untrusted(why)
+    }
+    let added = match work.edit {
+        AddGrant(path, role) => Some(pkg_registry.grant_row(role, read_subject(path, read)?)),
+        DropGrant(_) => None,
+    }
+    let trust = pkg_registry.route_for_scope(routes, work.scope)
+        ?=> |why| pkg_registry.usage(why)
+    let history = pkg_registry.fresh_history(trust, store, clock(), exchange)?
+    let Some(held) = pkg_registry.scope_grants(history, work.scope) else {
+        return Error(unclaimed(work.scope))
+    }
+    let ring = pkg_registry.keyring(job.key, job.agent, [clone(work.scope)], env, read)?
+    let current = pkg_registry.rebinding(history, work.scope, held.rows)?
+    let signer = pkg_registry.choose(history, current, ring)?
+    let next = match work.edit {
+        AddGrant(..) => pkg_registry.with_grant(held.rows, option.unwrap_or(added, ""))
+            ?=> |why| faulty(why),
+        DropGrant(target) => {
+            let named = pkg_registry.named_subjects(held.rows, target) ?=> |why| faulty(why)
+            if list.is_empty(named) {
+                return Error(pkg_registry.usage("no grant names that fingerprint or workflow"))
+            }
+            if list.len(named) > 1 {
+                return Error(pkg_registry.usage(
+                    "that workflow names multiple grants; use a fingerprint",
+                ))
+            }
+            pkg_registry.without_grant(held.rows, named[0]) ?=> |why| faulty(why)
+        },
+    }
+    let mut out = apply_grants(job, work.verb, work.scope, history, next, signer, exchange, clock)?
+    warn_recovery(mut out, work.scope, env, read)
+    Ok(take out)
+}
+
+/// Logs `next` as the whole grant set of an enrolled scope, signed by one of its owners.
+fn apply_grants(
+    job: registry_admin_core.Job,
+    verb: String,
+    scope: String,
+    history: pkg_registry.History,
+    next: List[String],
+    signer: pkg_registry.Signer,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    clock: scoped fn() -> u64 waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let faulty = fn(why: String) -> pkg_registry.Refusal {
+        pkg_registry.untrusted(why)
+    }
+    let origin = pkg_registry.origin(history)
+    let Some(held) = pkg_registry.scope_grants(history, scope) else {
+        return Error(unclaimed(scope))
+    }
+    let subject = pkg_registry.subject_of(signer)
+    let (kind, print) = pkg_registry.fingerprint(subject) ?=> |why| faulty(why)
+    let report = scoped fn(
+        generation: u64,
+        more: List[(String, schema.Value)],
+        lines: List[String],
+    ) -> Result[Done, pkg_registry.Refusal] {
+        let mut facts: List[
+            (String, schema.Value),
+        ] = [
+            ("verb", schema.text(verb)),
+            ("origin", schema.text(origin)),
+            ("dry_run", schema.flag(job.dry_run)),
+            ("scope", schema.text(scope)),
+            ("generation", schema.text("\(generation)")),
+            ("signer", pkg_registry.signer_facts(Owner, subject) ?=> |why| faulty(why)),
+            ("grants", pkg_registry.grants_facts(next) ?=> |why| faulty(why)),
+        ]
+        for (name, value) in more {
+            list.push(mut facts, (clone(name), clone(value)))
+        }
+        let mut shown: List[String] = ["\(verb) \(scope) on \(origin)"]
+        for line in lines {
+            list.push(mut shown, clone(line))
+        }
+        let mut out = done(schema.object(facts), shown)
+        warn_classical(mut out, next)
+        Ok(take out)
+    }
+    if next == held.rows {
+        let mut out = report(
+            held.generation,
+            [("unchanged", schema.flag(true))],
+            ["the grant already matches"],
+        )?
+        out.changed = false
+        return Ok(take out)
+    }
+    let owners = pkg_registry.owner_count(next)
+    if owners == 0 {
+        return Error(pkg_registry.refusal(
+            Refused(),
+            "registry_no_owner",
+            "the scope must keep at least one owner",
+        ))
+    }
+    if pkg_registry.workflow_owner(next) {
+        return Error(pkg_registry.refusal(
+            Refused(),
+            "registry_owner_must_be_key",
+            "a CI workflow cannot be an owner",
+        ))
+    }
+    let revokes = !list.contains(next, pkg_registry.grant_row(Owner, subject))
+    if !job.dry_run {
+        confirm_owners(job.yes, owners, revokes)?
+    }
+    let plan = pkg_registry.rebinding(history, scope, next)?
+    let after = held.generation + 1
+    let mut more: List[
+        (String, schema.Value),
+    ] = [
+        ("intent_digest", shown_digest(pkg_registry.intent_digest(plan))),
+        ("next_generation", schema.text("\(after)")),
+    ]
+    if job.dry_run {
+        let planned = schema
+            .object([
+            ("intent", schema.raw(pkg_registry.plan_intent(plan))),
+            ("log", schema.text("release")),
+            ("needs_yes", schema.flag(owners == 1 || revokes)),
+        ])
+        let shown = json(planned)
+        list.push(mut more, ("plan", take planned))
+        return report(held.generation, more, [shown])
+    }
+    let sent = pkg_registry.deliver(exchange, clock, history, plan, signer)?
+    let logged = match pkg_registry.binding_at(sent.history, sent.index) {
+        Some(row) => row.scope == scope
+            && row.generation == after
+            && row.rows == next
+            && row.signer == subject,
+        None => false,
+    }
+    if !logged {
+        let mut why = pkg_registry.untrusted(
+            "the verified rebind differs from the authorized intent",
+        )
+        why.effect = Possible
+        return Error(take why)
+    }
+    list.push(mut more, ("leaf", schema.text("\(sent.index)")))
+    report(
+        after,
+        more,
+        [
+            "generation \(held.generation) to \(after)", "signer \(kind) \(print) (\(pkg_registry.signer_source(signer)))",
+        ],
+    )
+}

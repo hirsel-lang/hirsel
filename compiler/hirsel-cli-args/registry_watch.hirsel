@@ -1,0 +1,205 @@
+/// How `save` changes one private file. `Create` never replaces an existing file.
+pub type FileChange = Create | Replace | Remove
+
+type Seen {
+    leaf: u64,
+    row: schema.Value,
+}
+
+fn seen(
+    action: String,
+    leaf: u64,
+    signer: String,
+    expected: List[String],
+    fields: List[(String, schema.Value)],
+) -> Result[(schema.Value, bool), pkg_registry.Refusal] {
+    let (_, print) = pkg_registry.fingerprint(signer) ?=> |why| pkg_registry.untrusted(why)
+    let stray = !list.contains(expected, print)
+    Ok((
+        schema
+            .object([
+            ("action", schema.text(action)),
+            ("leaf", schema.text("\(leaf)")),
+            ("signer", schema.text(print)),
+            ("unexpected", schema.flag(stray)),
+            ("fields", schema.object(fields)),
+        ]),
+        stray,
+    ))
+}
+
+fn in_order(mut rows: List[Seen], leaf: u64, row: schema.Value) {
+    let mut at = list.len(rows)
+    while at > 0 && rows[at - 1].leaf > leaf {
+        at -= 1
+    }
+    list.insert(mut rows, at, Seen(leaf, row: clone(row)))
+}
+
+/// Reports every logged change to the watched scopes since the last run, and with
+/// `retire` retires each release an unexpected key signed.
+fn watch(
+    job: registry_admin_core.Job,
+    work: registry_admin_core.WatchWork,
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+    names: scoped fn(String) -> List[String] waits,
+    save: scoped fn(String, Bytes, FileChange) -> Result[(), String] waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let Some(state) = pkg_registry.state_path(env, "watch") else {
+        return Error(pkg_registry.usage("watch needs an absolute XDG_STATE_HOME or HOME"))
+    }
+    let mut expected = clone(work.expect)
+    if list.is_empty(expected) {
+        let ring = pkg_registry.keyring(job.key, job.agent, stored_keys(env, names), env, read)?
+        for item in known_signers(ring)? {
+            list.push(mut expected, clone(item.print))
+        }
+    }
+    let mut out = done(schema.null(), [])
+    let mut origins: List[String] = []
+    let mut reports: List[schema.Value] = []
+    out.changed = false
+    for scope in work.scopes {
+        let trust = pkg_registry.route_for_scope(routes, scope) ?=> |why| pkg_registry.usage(why)
+        if !list.contains(origins, trust.origin) {
+            list.push(mut origins, clone(trust.origin))
+        }
+        warn_recovery(mut out, scope, env, read)
+        let path = "\(state)/\(pkg_registry.watch_name(trust,scope))"
+        let marks = match read(path, 4096) ?=> |why| pkg_registry.usage(why) {
+            Some((data, _)) => Some(pkg_registry.read_marks(data)
+                ?=> |why| pkg_registry.untrusted("\(path): \(why)")),
+            None => None,
+        }
+        let (take history, first, next) = pkg_registry.continued_history(
+            trust,
+            store,
+            clock(),
+            marks,
+            exchange,
+        )?
+        let mut logged: List[Seen] = []
+        let mut events: List[Seen] = []
+        let mut strays: List[(String, String)] = []
+        for item in pkg_registry.bindings_of(history, scope) {
+            if item.leaf < first || item.generation == 1 {
+                continue
+            }
+            let (row, _) = seen(
+                "scope-rebind",
+                item.leaf,
+                item.signer,
+                expected,
+                [
+                    ("scope", schema.text(scope)),
+                    ("old_generation", schema.text("\(item.generation-1)")),
+                ],
+            )?
+            in_order(mut logged, item.leaf, row)
+        }
+        let releases = pkg_registry.releases_in(history, scope)
+        let mut roots: List[Inline[u8, 32]] = []
+        for item in releases {
+            list.push(mut roots, item.root)
+            if item.index < first {
+                continue
+            }
+            let (row, stray) = seen(
+                "release",
+                item.index,
+                item.signer,
+                expected,
+                [
+                    ("identity", schema.text(item.id)),
+                    ("version", schema.text(item.version)),
+                    ("root", schema.text(pkg_archive_core.hex_of(item.root))),
+                ],
+            )?
+            in_order(mut logged, item.index, row)
+            if stray && work.retire && !item.retired && !item.taken_down {
+                if let Some((name, _)) = pkg_archive_core.split_pkg_id(item.id) {
+                    list.push(mut strays, (clone(name), clone(item.version)))
+                }
+            }
+        }
+        for item in pkg_registry.changes_of(history, roots) {
+            if item.leaf < next {
+                continue
+            }
+            let (row, _) = seen(
+                item.action,
+                item.leaf,
+                item.signer,
+                expected,
+                [("root", schema.text(pkg_archive_core.hex_of(item.root)))],
+            )?
+            in_order(mut events, item.leaf, row)
+        }
+        let mut rows: List[schema.Value] = []
+        for item in logged {
+            list.push(mut rows, clone(item.row))
+        }
+        for item in events {
+            list.push(mut rows, clone(item.row))
+        }
+        let mut retirements: List[schema.Value] = []
+        for (name, version) in strays {
+            let order = registry_admin_core.StatusWork(
+                verb: "retire",
+                name: clone(name),
+                version: clone(version),
+                reason: "security",
+                message: "unexpected registry signer",
+                osv: None,
+                withdraw: None,
+            )
+            match change_status(job, order, routes, store, clock, exchange, env, read) {
+                Ok(one) => {
+                    out.changed = true
+                    list.push(mut retirements, clone(one.result))
+                },
+                Error(take why) => {
+                    let mut r = take why
+                    list.push(mut r.details, ("retirements", schema.array(take retirements)))
+                    if out.changed {
+                        r.effect = Committed
+                    }
+                    return Error(take r)
+                },
+            }
+        }
+        if !job.dry_run {
+            save(path, string.into_bytes(pkg_registry.marks_text(history)), Replace)
+                ?=> |why| {
+                    let mut r = pkg_registry.refusal(Negative(), "internal", why)
+                    if out.changed {
+                        r.effect = Committed
+                    }
+                    r
+                }
+        }
+        let report = schema
+            .object([
+            ("scope", schema.text(scope)),
+            ("origin", schema.text(trust.origin)),
+            ("events", schema.array(take rows)),
+            ("retirements", schema.array(take retirements)),
+        ])
+        list.push(mut out.lines, json(report))
+        list.push(mut reports, take report)
+    }
+    out
+        .result = schema
+        .object([
+        ("verb", schema.text("watch")),
+        ("origin", schema.texts(origins)),
+        ("scopes", schema.array(take reports)),
+        ("dry_run", schema.flag(job.dry_run)),
+    ])
+    Ok(take out)
+}

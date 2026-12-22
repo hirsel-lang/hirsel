@@ -30,7 +30,7 @@ fn admin(
             TIME
         },
         scoped fn(url: String, data: Bytes, _limit: u64) -> Result[Bytes, String] waits {
-            if !list.is_empty(data) {
+            if string.ends_with(url, "/v1/submit") {
                 p.posts += 1
             }
             answer(mut p.registry, d, url, data)
@@ -43,12 +43,49 @@ fn admin(
             }
         },
         scoped fn(path: String, _limit: u64) -> Result[Option[(Bytes, bool)], String] waits {
-            match map.get(files, path) {
-                Some(data) => Ok(Some((clone(data), true))),
-                None => Ok(None),
+            if let Some(data) = map.get(files, path) {
+                return Ok(Some((clone(data), true)))
+            }
+            Ok(match saved(d, path) {
+                Some(data) => Some((clone(data), true)),
+                None => None,
+            })
+        },
+        scoped fn(path: String) -> List[String] waits {
+            let mut out: List[String] = []
+            for (file, _) in files {
+                if let Some(name) = string.strip_prefix(file, "\(path)/") {
+                    list.push(mut out, clone(name))
+                }
+            }
+            take out
+        },
+        scoped fn(
+            path: String,
+            data: Bytes,
+            change: cli.registry_cli.FileChange,
+        ) -> Result[(), String] waits {
+            match change {
+                Create if option.is_some(saved(d, path)) => Error("\(path) already exists"),
+                Create | Replace => Ok(std.file.write(d, on_disk(path), data) ?=> |_| "write failed"),
+                Remove => Ok(std.file.remove(d, on_disk(path)) ?=> |_| "remove failed"),
             }
         },
     )
+}
+
+/// Where the fixture keeps the private file the client calls `path`.
+fn on_disk(path: String) -> String {
+    let hex = cli.pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(path)))
+    "private-\(hex)"
+}
+
+fn saved(d: Dir, path: String) -> Option[Bytes] waits {
+    let mut data: Bytes = []
+    match std.file.read(d, mut data, on_disk(path)) {
+        Ok(()) => Some(take data),
+        Error(_) => None,
+    }
 }
 
 /// A registry holding `one.test/base@1.2.0`, and that release's root in hex.
@@ -248,5 +285,202 @@ fn a_scope_report_shows_only_verified_facts(d: Dir) -> Result[(), String] waits 
     exits(forged, 6)
     shows(forged, "/error/code", "\"registry_trust\"")
     assert(p.posts == 1)
+    Ok(())
+}
+
+/// An OpenSSH public key line for the raw key `key`.
+fn ssh_line(key: Bytes) -> Bytes {
+    let mut blob = clone(b"\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20")
+    list.append(mut blob, key)
+    string.into_bytes("ssh-ed25519 \(std.base64.encode_string(blob)) tester@host\n")
+}
+
+/// The grants of release-log row `i`, which must be a rebind of `one.test` from `old`.
+fn rebound(p: Peer, i: u64, old: String) -> String {
+    let row = parts(result.unwrap(string.from_utf8(clone(p.registry.releases[i]))))
+    same(list.slice(row, 0, 3), ["\"scope-rebind\"", "\"one.test\"", "\"\(old)\""])
+    clone(row[3])
+}
+
+@test
+fn only_an_owner_changes_the_grants(d: Dir) -> Result[(), String] waits {
+    let mut p = peer(d)?
+    let held = clone(p.registry)
+    let owner = cli.pkg_registry.subject_of(p.registry.owner)
+    let added = cli.ed25519_core.ed25519_public_key(bytes_of([7; 32]))
+    let subject = "[\"ed25519\",\"\(std.base64.encode_string(added))\"]"
+    let publisher = "[\"publisher\",\(subject),[\"a\",\"b\"],[\"advise\",\"publish\"]]"
+    let mut files = owner_keys()
+    map.insert(mut files, "team.pub", ssh_line(added))
+    let mut stranger: Map[String, Bytes] = map.new()
+    map.insert(mut stranger, "team.pub", ssh_line(added))
+    map.insert(
+        mut stranger,
+        "/home/tester/.local/share/hirsel/keys/one.test",
+        pem(bytes_of([7; 32])),
+    )
+    let grant: List[
+        String,
+    ] = ["grant", "one.test", "team.pub", "--role", "publisher", "--labels", "b,a", "--advise"]
+    let wrong = admin(mut p, d, grant, stranger)
+    exits(wrong, 3)
+    shows(wrong, "/error/code", "\"registry_role\"")
+    let unasked = admin(mut p, d, grant, files)
+    exits(unasked, 4)
+    shows(unasked, "/error/code", "\"needs_yes\"")
+    assert(p.posts == 0)
+    assert(unchanged(p.registry, held))
+
+    let mut sure = clone(grant)
+    list.push(mut sure, "--yes")
+    let done = admin(mut p, d, sure, files)
+    exits(done, 0)
+    shows(done, "/result/generation", "\"2\"")
+    shows(done, "/result/leaf", "\"1\"")
+    let both = if cli.dep_edit_core.dep_str_lt(owner, subject) {
+        "[[\"owner\",\(owner)],\(publisher)]"
+    } else {
+        "[\(publisher),[\"owner\",\(owner)]]"
+    }
+    same([rebound(p, 1, "1")], [take both])
+    let again = admin(mut p, d, sure, files)
+    exits(again, 0)
+    shows(again, "/outcome/kind", "\"Unchanged\"")
+    let limited = admin(mut p, d, grant, stranger)
+    exits(limited, 3)
+    shows(limited, "/error/code", "\"registry_role\"")
+    assert(p.posts == 1)
+
+    let (_, print) = result.unwrap(cli.pkg_registry.fingerprint(owner))
+    let last = admin(mut p, d, ["revoke", "one.test", print, "--yes"], files)
+    exits(last, 3)
+    shows(last, "/error/code", "\"registry_no_owner\"")
+    let missing = admin(mut p, d, ["revoke", "one.test", "ci.yml", "--yes"], files)
+    exits(missing, 2)
+    assert(p.posts == 1)
+    let (_, theirs) = result.unwrap(cli.pkg_registry.fingerprint(subject))
+    let gone = admin(mut p, d, ["revoke", "one.test", theirs, "--yes"], files)
+    exits(gone, 0)
+    shows(gone, "/result/generation", "\"3\"")
+    same([rebound(p, 2, "2")], ["[[\"owner\",\(owner)]]"])
+    Ok(())
+}
+
+/// The fixture's Directory reply, which the client may not trust.
+fn hint(mut p: Peer, scopes: List[String]) {
+    let mut rows = "["
+    for scope in scopes {
+        let comma = if rows == "[" {
+            ""
+        } else {
+            ","
+        }
+        string.push(
+            mut rows, "\(comma){\"scope\":\"\(scope)\",\"role\":\"owner\",\"bind_leaf_index\":\"0\"}",
+        )
+    }
+    string.push_char(mut rows, ']')
+    map.insert(mut p.registry.files, "/hints", string.into_bytes(take rows))
+}
+
+@test
+fn whoami_lists_only_grants_the_log_proves(d: Dir) -> Result[(), String] waits {
+    let mut p = peer(d)?
+    let (_, print) = result.unwrap(cli.pkg_registry.fingerprint(
+        cli.pkg_registry.subject_of(p.registry.owner),
+    ))
+    hint(mut p, ["one.test", "ghost.test"])
+    let mine = admin(mut p, d, ["whoami"], owner_keys())
+    exits(mine, 0)
+    shows(mine, "/contract", "\"read\"")
+    shows(mine, "/result/origin", "[\"https://127.0.0.1:8443\"]")
+    shows(mine, "/result/signers/0/fingerprint", "\"\(print)\"")
+    shows(mine, "/result/signers/0/scopes/0/name", "\"one.test\"")
+    shows(mine, "/result/signers/0/scopes/0/generation", "\"1\"")
+    shows(mine, "/result/signers/0/scopes/0/grant/role", "\"owner\"")
+    shows(mine, "/result/signers/0/scopes/1", "missing")
+
+    let mut stranger: Map[String, Bytes] = map.new()
+    map.insert(mut stranger, "/home/tester/.ssh/id_ed25519", pem(bytes_of([7; 32])))
+    map.insert(mut stranger, "/home/tester/.local/share/hirsel/recovery/one.test.txt", b"x")
+    let other = admin(mut p, d, ["whoami"], stranger)
+    exits(other, 0)
+    shows(other, "/result/signers/0/scopes", "[]")
+    shows(other, "/diagnostics/0/code", "\"registry_recovery_on_disk\"")
+
+    hint(mut p, ["not a scope"])
+    let bad = admin(mut p, d, ["whoami"], owner_keys())
+    exits(bad, 6)
+    shows(bad, "/error/code", "\"registry_trust\"")
+    map.remove(mut p.registry.files, "/hints")
+    let broad = admin(mut p, d, ["whoami"], owner_keys())
+    exits(broad, 3)
+    shows(broad, "/error/code", "\"registry_invalid\"")
+    assert(p.posts == 0)
+    Ok(())
+}
+
+@test
+fn watch_reports_each_change_once_and_retires_a_stray_release(
+    d: Dir,
+) -> Result[(), String] waits {
+    let (mut p, hex) = released(d)?
+    let (_, print) = result.unwrap(cli.pkg_registry.fingerprint(
+        cli.pkg_registry.subject_of(p.registry.owner),
+    ))
+    let stray = "SHA256:AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    let quiet: List[String] = ["watch", "one.test", "--expect", clone(print)]
+    let mut plain = clone(quiet)
+    list.push(mut plain, "--dry-run")
+    let first = "{\"action\":\"release\",\"fields\":{\"identity\":\"one.test/base@1\",\"root\":\"\(hex)\",\"version\":\"1.2.0\"},\"leaf\":\"1\",\"signer\":\"\(print)\",\"unexpected\":false}"
+    for line in [plain, clone(quiet)] {
+        let shown = admin(mut p, d, line, map.new())
+        exits(shown, 0)
+        shows(shown, "/result/scopes/0/events", "[\(first)]")
+    }
+    let idle = admin(mut p, d, quiet, map.new())
+    exits(idle, 0)
+    shows(idle, "/result/scopes/0/events", "[]")
+    assert(p.posts == 1)
+
+    let mut fresh: Map[String, Bytes] = map.new()
+    map.insert(mut fresh, "/home/tester/.ssh/id_ed25519", pem(bytes_of([7; 32])))
+    let state = "/home/tester/.local/state/hirsel/watch"
+    let name = cli.pkg_registry.watch_name(p.registry.trust, "one.test")
+    result.unwrap(std.file.remove(d, on_disk("\(state)/\(name)")))
+    let guard: List[String] = ["watch", "one.test", "--expect", clone(stray), "--retire-unexpected"]
+    let denied = admin(mut p, d, guard, fresh)
+    exits(denied, 3)
+    shows(denied, "/error/code", "\"registry_role\"")
+    shows(denied, "/result/retirements", "[]")
+    assert(list.is_empty(p.registry.status))
+
+    let done = admin(mut p, d, guard, owner_keys())
+    exits(done, 0)
+    shows(done, "/result/scopes/0/events/0/unexpected", "true")
+    shows(done, "/result/scopes/0/retirements/0/event", "\"0\"")
+    same(
+        event(p, 0),
+        [
+            "\"retire\"",
+            "\"\(hex)\"",
+            "null",
+            "\"security\"",
+            "\"unexpected registry signer\"",
+        ],
+    )
+    let after = admin(mut p, d, quiet, map.new())
+    exits(after, 0)
+    shows(after, "/result/scopes/0/events/0/action", "\"retire\"")
+    shows(after, "/result/scopes/0/events/1", "missing")
+
+    let held = option.unwrap(saved(d, "\(state)/\(name)"))
+    let forged = parts(result.unwrap(string.from_utf8(clone(held))))
+    let zeros = "\"0000000000000000000000000000000000000000000000000000000000000000\""
+    let line = "[\(forged[0]),\(zeros),\(forged[2]),\(forged[3])]"
+    result.unwrap(std.file.write(d, on_disk("\(state)/\(name)"), string.as_bytes(line)))
+    let split = admin(mut p, d, quiet, map.new())
+    exits(split, 6)
+    shows(split, "/error/code", "\"registry_trust\"")
     Ok(())
 }

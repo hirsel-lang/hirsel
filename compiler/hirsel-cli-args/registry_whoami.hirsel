@@ -1,0 +1,196 @@
+/// The key-store files `whoami` and `watch` try, one per scope.
+fn stored_keys(
+    env: scoped fn(String) -> Option[String] waits,
+    names: scoped fn(String) -> List[String] waits,
+) -> List[String] waits {
+    let mut out: List[String] = []
+    if let Some(path) = pkg_registry.data_path(env, "keys") {
+        for name in names(path) {
+            if !string.starts_with(name, ".") {
+                list.push(mut out, clone(name))
+            }
+        }
+    }
+    dep_edit_core.dep_sort_strings(mut out)
+    out
+}
+
+fn directory_refusal(why: String) -> pkg_registry.Refusal {
+    let mut code = "registry_busy"
+    let mut said = "the Directory lookup failed"
+    if let Some(at) = string.find(why, 0, "HTTP ") {
+        let rest = string.slice(why, at + 5, string.byte_len(why))
+        let end = option.unwrap_or(string.find(rest, 0, " "), string.byte_len(rest))
+        let status = string.slice(rest, 0, end)
+        if status == "422" {
+            return pkg_registry.refusal(
+                Refused(),
+                "registry_invalid",
+                "the Directory could not enumerate candidate scopes for this fingerprint",
+            )
+        }
+        if status == "429" {
+            code = "registry_rate_limited"
+        }
+        said = "the Directory lookup returned HTTP \(status)"
+    }
+    let mut r = pkg_registry.refusal(Transient(), code, said)
+    r.retry = Some(1)
+    r
+}
+
+/// The scopes one registry's Directory suggests for a fingerprint. They are hints, not facts.
+fn directory_scopes(
+    origin: String,
+    print: String,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+) -> Result[List[String], pkg_registry.Refusal] waits {
+    let ask = string.into_bytes("{\"fingerprint\":\"\(print)\"}")
+    let raw = exchange("\(origin)/v1/discovery/subject_scopes", ask, 1048576)
+        ?=> |why| directory_refusal(why)
+    let malformed = fn() -> pkg_registry.Refusal {
+        pkg_registry.untrusted("invalid Directory lookup reply")
+    }
+    let reply = string.from_utf8(clone(raw)) ?=> |_| malformed()
+    let mut out: List[String] = []
+    region r {
+        let doc = std.json.parse(r, reply) ?=> |_| malformed()
+        let named = std.json.text_field(doc, "fingerprint") ?=> |_| malformed()
+        if named != print {
+            return Error(pkg_registry.untrusted("Directory lookup returned another fingerprint"))
+        }
+        let Some(Arr(rows)) = std.json.field(doc, "scopes") else {
+            return Error(malformed())
+        }
+        for row in rows {
+            let scope = std.json.text_field(row, "scope") ?=> |_| malformed()
+            if !publish_core.pub_valid_registry_scope(scope) {
+                return Error(pkg_registry.untrusted("invalid scope in discovery response"))
+            }
+            if !list.contains(out, scope) {
+                list.push(mut out, clone(scope))
+            }
+        }
+    }
+    dep_edit_core.dep_sort_strings(mut out)
+    Ok(take out)
+}
+
+/// One usable key and every place it was found.
+type Known {
+    print: String,
+    kind: String,
+    subject: String,
+    sources: List[String],
+}
+
+fn known_signers(ring: pkg_registry.Keyring) -> Result[List[Known], pkg_registry.Refusal] {
+    let mut out: List[Known] = []
+    for signer in ring.signers {
+        let subject = pkg_registry.subject_of(signer)
+        let source = pkg_registry.signer_source(signer)
+        let (kind, print) = pkg_registry.fingerprint(subject) ?=> |why| pkg_registry.untrusted(why)
+        let mut at = 0u64
+        while at < list.len(out) && dep_edit_core.dep_str_lt(out[at].print, print) {
+            at += 1
+        }
+        if at < list.len(out) && out[at].print == print {
+            list.push(mut out[at].sources, clone(source))
+            continue
+        }
+        let row = Known(
+            print: clone(print),
+            kind: clone(kind),
+            subject: clone(subject),
+            sources: [clone(source)],
+        )
+        list.insert(mut out, at, take row)
+    }
+    Ok(take out)
+}
+
+fn whoami(
+    job: registry_admin_core.Job,
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+    names: scoped fn(String) -> List[String] waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let faulty = fn(why: String) -> pkg_registry.Refusal {
+        pkg_registry.untrusted(why)
+    }
+    let ring = pkg_registry.keyring(job.key, job.agent, stored_keys(env, names), env, read)?
+    let known = known_signers(ring)?
+    let mut held: List[List[schema.Value]] = []
+    for _ in known {
+        list.push(mut held, [])
+    }
+    let mut origins: List[String] = []
+    for trust in pkg_registry.route_trusts(routes) {
+        list.push(mut origins, clone(trust.origin))
+        let mut hinted: List[(u64, String)] = []
+        for i in 0u64 .. list.len(known) {
+            for scope in directory_scopes(trust.origin, known[i].print, exchange)? {
+                let route = pkg_registry.route_for_scope(routes, scope)
+                    ?=> |_| faulty("invalid scope in discovery response")
+                if route.origin == trust.origin {
+                    list.push(mut hinted, (i, clone(scope)))
+                }
+            }
+        }
+        if list.is_empty(hinted) {
+            continue
+        }
+        let history = pkg_registry.fresh_history(trust, store, clock(), exchange)?
+        for (i, scope) in hinted {
+            let Some(binding) = pkg_registry.scope_grants(history, scope) else {
+                continue
+            }
+            for row in binding.rows {
+                if (pkg_registry.row_subject(row) ?=> |why| faulty(why)) != known[i].subject {
+                    continue
+                }
+                let grant = schema
+                    .object([
+                    ("name", schema.text(scope)),
+                    ("origin", schema.text(trust.origin)),
+                    ("generation", schema.text("\(binding.generation)")),
+                    ("grant", pkg_registry.grant_facts(row) ?=> |why| faulty(why)),
+                ])
+                list.push(mut held[i], take grant)
+            }
+        }
+    }
+    let mut out = done(schema.null(), [])
+    let mut signers: List[schema.Value] = []
+    for i in 0u64 .. list.len(known) {
+        let item = view known[i]
+        let row = schema
+            .object([
+            ("kind", schema.text(item.kind)),
+            ("fingerprint", schema.text(item.print)),
+            ("sources", schema.texts(item.sources)),
+            ("scopes", schema.array(clone(held[i]))),
+        ])
+        list.push(mut out.lines, json(row))
+        list.push(mut signers, take row)
+    }
+    if let Some(path) = pkg_registry.data_path(env, "recovery") {
+        for name in names(path) {
+            if string.ends_with(name, ".txt") {
+                list.push(mut out.warnings, recovery_on_disk())
+            }
+        }
+    }
+    out
+        .result = schema
+        .object([
+        ("verb", schema.text("whoami")),
+        ("origin", schema.texts(origins)),
+        ("signers", schema.array(take signers)),
+    ])
+    Ok(take out)
+}
