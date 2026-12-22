@@ -534,6 +534,28 @@ fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32], contained
             return Error(refuse(m, u.site, "FFI-5: a made foreign handle kind has exactly one release"))
         }
     }
+    for i in 0u64 .. list.len(c.generic.instances.rows) {
+        let x = c.generic.instances.rows[i]
+        if x.index == NONE || x.kind != GENERIC_RECORD { continue }
+        let row = view m.records[int.widen(x.template)]
+        if m.units[int.widen(row.unit)].name != PRELUDE_UNIT || !spelled(m, row.name, "Foreign") { continue }
+        let args = args_of(c, x)
+        let mut valid = false
+        if list.len(args) == 1 && int.widen(args[0]) >= types.FIRST_COMPOSITE {
+            if let types.RecordOf(r) = c.tys[int.widen(args[0])] {
+                for u in interfaces {
+                    if u.record == r {
+                        valid = true
+                        break
+                    }
+                }
+            }
+        }
+        if !valid {
+            let at = if x.at != source.syntax.NO_TOKEN { x.at } else { row.name }
+            return Error(refuse_rule(m, at, "FFI-4", "Foreign takes a foreign interface"))
+        }
+    }
     Ok(())
 }
 
@@ -722,9 +744,49 @@ fn handle_shape(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     }
 }
 
-// FFI-6 at a written type: refuse the first type argument that holds a raw handle under a
-// type other than `Option`, `Result` or a tuple.
+// FFI-6: whether `t` holds a raw handle whose kind belongs to another package.
+fn foreign_handle_outside(m: source.syntax.Module, c: Ctx, t: u32, pkg: u32) -> bool {
+    let mut pending: List[u32] = [t]
+    let mut seen: List[u32] = ir.empty_list()
+    while let Some(x) = ir.pop(mut pending) {
+        if int.widen(x) < types.FIRST_COMPOSITE || has_u32(seen, x) { continue }
+        ir.push(mut seen, x)
+        if let Some(kind) = marker_argument(m, c, x, "core.foreign", "Ptr") {
+            let mut own_pkg = false
+            if int.widen(kind) >= types.FIRST_COMPOSITE {
+                if let types.RecordOf(r) = c.tys[int.widen(kind)] {
+                    own_pkg = m.units[int.widen(m.records[int.widen(r)].unit)].package == pkg
+                }
+            }
+            if !own_pkg { return true }
+            continue
+        }
+        match c.tys[int.widen(x)] {
+            types.RecordOf(r) if m.records[int.widen(r)].is_resource => {}
+            types.BoxOf(e) | types.ListOf(e) | types.DequeOf(e) | types.ColumnsOf(e) | types.CellOf(e) | types.ArcOf(e)
+                | types.RcOf(e) | types.SharedOf(e) | types.InlineOf(element: e, ..) => ir.push(mut pending, e),
+            types.MapOf(k: k, v: v) => {
+                ir.push(mut pending, k)
+                ir.push(mut pending, v)
+            }
+            _ => {
+                let n = if types.is_product(c.tys, x) { 1u32 } else { types.tags(m, c.tys, x) }
+                for tag in 0u32 .. n { ir.extend(mut pending, types.payload(m, c.tys, c.field_ty, x, tag)) }
+            }
+        }
+    }
+    false
+}
+
+// FFI-6 at a written type: refuse a raw handle outside its package, and refuse the first
+// type argument that holds a raw handle under a type other than `Option`, `Result` or a tuple.
 fn handle_site(m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId) -> Result[(), Refusal] {
+    let pkg = m.units[int.widen(unit)].package
+    if let Ok(t) = resolve_type(m, mut c, unit, id)
+        && option.is_some(marker_argument(m, c, t, "core.foreign", "Ptr"))
+        && foreign_handle_outside(m, c, t, pkg) {
+        return Error(refuse_rule(m, type_token(m, id), "FFI-6", "a raw handle is private to its package"))
+    }
     let (args, open) = match source.syntax.type_expr_of(m, id) {
         Named(name: n, args: a) => (a, spelled(m, n, "Option") || spelled(m, n, "Result")),
         Qualified(args: a, ..) => (a, false),
@@ -788,8 +850,12 @@ fn handle_placement(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] 
     for i in 0u64 .. list.len(m.records) {
         let r = view m.records[i]
         if option.is_some(instanced(c, GENERIC_RECORD, ir.narrow(i))) { continue }
+        let pkg = m.units[int.widen(r.unit)].package
         for k in low(r.fields) .. high(r.fields) {
             if k >= list.len(c.field_ty) || !holds_handle(m, c, c.field_ty[k]) { continue }
+            if foreign_handle_outside(m, c, c.field_ty[k], pkg) {
+                return Error(refuse_rule(m, type_token(m, m.fields[k].ty), "FFI-6", "a raw handle is private to its package"))
+            }
             let drop = r.is_resource && option.is_some(r.finalizer)
             if drop && r.visibility == source.syntax.PUBLIC && !r.sealed {
                 return Error(refuse(m, r.name, "FFI-6: a pub resource that holds a raw handle is opaque"))
@@ -801,10 +867,14 @@ fn handle_placement(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] 
     for i in 0u64 .. list.len(m.sums) {
         let s = view m.sums[i]
         if option.is_some(instanced(c, GENERIC_SUM, ir.narrow(i))) { continue }
+        let pkg = m.units[int.widen(s.unit)].package
         for v in low(s.variants) .. high(s.variants) {
             let fs = m.variants[v].fields
             for k in low(fs) .. high(fs) {
                 if k < list.len(c.field_ty) && holds_handle(m, c, c.field_ty[k]) {
+                    if foreign_handle_outside(m, c, c.field_ty[k], pkg) {
+                        return Error(refuse_rule(m, type_token(m, m.fields[k].ty), "FFI-6", "a raw handle is private to its package"))
+                    }
                     return Error(refuse(m, m.fields[k].name, HANDLE_FIELD))
                 }
             }
@@ -823,6 +893,19 @@ fn handle_placement(m: source.syntax.Module, mut c: Ctx) -> Result[(), Refusal] 
         let mut held = holds_handle(m, c, c.signatures[i].result)
         for t in c.signatures[i].params { held = held || holds_handle(m, c, t) }
         if !held { continue }
+        let pkg = m.units[int.widen(f.unit)].package
+        if f.generics.len == 0 {
+            for k in low(f.params) .. high(f.params) {
+                let pt = c.signatures[i].params[k - low(f.params)]
+                if foreign_handle_outside(m, c, pt, pkg) {
+                    return Error(refuse_rule(m, type_token(m, m.params[k].ty), "FFI-6", "a raw handle is private to its package"))
+                }
+            }
+            if foreign_handle_outside(m, c, c.signatures[i].result, pkg) {
+                let site = match f.result { Some(r) => type_token(m, r), None => f.name }
+                return Error(refuse_rule(m, site, "FFI-6", "a raw handle is private to its package"))
+            }
+        }
         if f.visibility == source.syntax.PUBLIC {
             return Error(refuse(m, f.name, "FFI-6: a pub function outside a foreign module takes and returns no raw handle"))
         }

@@ -563,6 +563,118 @@ pub fn hdata_insert_field(
     hdata_splice(raw, last_end, last_end, ins)
 }
 
+fn dep_str_less(a: String, b: String) -> bool {
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    let na = list.len(ab)
+    let nb = list.len(bb)
+    let n = if na < nb { na } else { nb }
+    for i in 0u64 .. n {
+        if ab[i] != bb[i] {
+            return ab[i] < bb[i]
+        }
+    }
+    na < nb
+}
+
+fn hdata_is_hws(b: u8) -> bool {
+    b == b' ' || b == b'\t'
+}
+
+fn hdata_line_start(raw: Bytes, pos: u64) -> u64 {
+    let mut i = pos
+    while i > 0 && raw[i - 1] != b'\n' {
+        i -= 1
+    }
+    i
+}
+
+fn hdata_only_hws(raw: Bytes, start: u64, end: u64) -> bool {
+    for i in start .. end {
+        if !hdata_is_hws(raw[i]) && raw[i] != b'\r' {
+            return false
+        }
+    }
+    true
+}
+
+fn hdata_has_newline(raw: Bytes, start: u64, end: u64) -> bool {
+    for i in start .. end {
+        if raw[i] == b'\n' {
+            return true
+        }
+    }
+    false
+}
+
+fn hdata_has_comment(raw: Bytes, start: u64, end: u64) -> bool {
+    if end < start + 2 {
+        return false
+    }
+    for i in start .. end - 1 {
+        if raw[i] == b'/' && raw[i + 1] == b'/' {
+            return true
+        }
+    }
+    false
+}
+
+// Skip optional spaces, optional single comma, optional spaces, optional `//...`
+// comment, and the terminating newline. Returns (after_newline, saw_comma) when
+// nothing else appears on the line before `limit`.
+fn hdata_line_tail(raw: Bytes, start: u64, limit: u64, allow_comma: bool) -> Option[(u64, bool)] {
+    let mut i = start
+    while i < limit && hdata_is_hws(raw[i]) {
+        i += 1
+    }
+    let mut saw_comma = false
+    if allow_comma && i < limit && raw[i] == b',' {
+        saw_comma = true
+        i += 1
+        while i < limit && hdata_is_hws(raw[i]) {
+            i += 1
+        }
+    }
+    if i + 1 < limit && raw[i] == b'/' && raw[i + 1] == b'/' {
+        i += 2
+        while i < limit && raw[i] != b'\n' {
+            i += 1
+        }
+    }
+    if i < limit && raw[i] == b'\r' {
+        i += 1
+    }
+    if i < limit && raw[i] == b'\n' {
+        return Some((i + 1, saw_comma))
+    }
+    None
+}
+
+// Find the insertion offset before `next_start` in a multiline list so whole-line
+// comments immediately preceding `next_start` stay attached to `next_start`, while
+// any inline comment on the previous item's line stays with the previous item.
+fn hdata_insert_before_offset(raw: Bytes, prev_end: u64, next_start: u64, after_item: bool) -> u64 {
+    let mut cur = prev_end
+    if let Some((after_nl, _)) = hdata_line_tail(raw, prev_end, next_start, after_item) {
+        cur = after_nl
+    }
+    while cur < next_start {
+        let mut p = cur
+        while p < next_start && hdata_is_hws(raw[p]) {
+            p += 1
+        }
+        if p < next_start && raw[p] == b'\r' {
+            p += 1
+        }
+        if p < next_start && raw[p] == b'\n' {
+            cur = p + 1
+            continue
+        }
+        return p
+    }
+    next_start
+}
+
 pub fn hdata_upsert_in_list(
     raw: Bytes,
     doc: source.hdata.Document,
@@ -574,6 +686,8 @@ pub fn hdata_upsert_in_list(
     if ln.kind != source.hdata.LIST {
         return Error("dependencies field is not a list")
     }
+    let mut keys: List[String] = list.new()
+    let mut all_keyed = true
     for i in 0u32 .. ln.count {
         let pair = source.hdata.child(doc, list_id, i)
         let pn = source.hdata.node(doc, pair)
@@ -585,17 +699,75 @@ pub fn hdata_upsert_in_list(
                     let e: u64 = int.widen(source.lex.end(val_node.span))
                     return Ok(hdata_splice(raw, s, e, string.as_bytes(rhs_literal)))
                 }
+                list.push(mut keys, take k)
+                continue
+            }
+        }
+        all_keyed = false
+    }
+    let entry = "(\(dep_quote_hdata(alias)), \(rhs_literal))"
+    let list_start: u64 = int.widen(ln.span.start)
+    let list_end: u64 = int.widen(source.lex.end(ln.span))
+    if ln.count == 0 {
+        return Ok(hdata_splice(raw, list_start, list_end, string.as_bytes("[\(entry)]")))
+    }
+    let mut is_sorted = all_keyed
+    if is_sorted {
+        for i in 1u64 .. list.len(keys) {
+            if dep_str_less(keys[i], keys[i - 1]) {
+                is_sorted = false
+                break
             }
         }
     }
-    let entry = "(\(dep_quote_hdata(alias)), \(rhs_literal))"
-    if ln.count == 0 {
-        let s: u64 = int.widen(ln.span.start)
-        let e: u64 = int.widen(source.lex.end(ln.span))
-        return Ok(hdata_splice(raw, s, e, string.as_bytes("[\(entry)]")))
+    let mut pos: u32 = ln.count
+    if is_sorted {
+        for i in 0u32 .. ln.count {
+            if dep_str_less(alias, keys[int.widen(i)]) {
+                pos = i
+                break
+            }
+        }
     }
-    let last = source.hdata.child(doc, list_id, ln.count - 1)
-    let last_end: u64 = int.widen(source.lex.end(source.hdata.node(doc, last).span))
+    if pos < ln.count {
+        let next_node = source.hdata.node(doc, source.hdata.child(doc, list_id, pos))
+        let next_start: u64 = int.widen(next_node.span.start)
+        let prev_end: u64 = if pos == 0 {
+            list_start + 1
+        } else {
+            int.widen(source.lex.end(source.hdata.node(doc, source.hdata.child(doc, list_id, pos - 1)).span))
+        }
+        let at = hdata_insert_before_offset(raw, prev_end, next_start, pos > 0)
+        let ls = hdata_line_start(raw, at)
+        if ls > list_start && hdata_only_hws(raw, ls, at) {
+            let mut ins: Bytes = list.new()
+            list.append(mut ins, string.as_bytes(entry))
+            list.append(mut ins, b",\n")
+            list.append(mut ins, list.slice(raw, ls, at))
+            return Ok(hdata_splice(raw, at, at, take ins))
+        }
+        return Ok(hdata_splice(raw, at, at, string.as_bytes("\(entry), ")))
+    }
+    let last_node = source.hdata.node(doc, source.hdata.child(doc, list_id, ln.count - 1))
+    let last_start: u64 = int.widen(last_node.span.start)
+    let last_end: u64 = int.widen(source.lex.end(last_node.span))
+    let close = list_end - 1
+    if hdata_has_newline(raw, last_end, close) {
+        if let Some((after_nl, saw_comma)) = hdata_line_tail(raw, last_end, close, true) {
+            let ls = hdata_line_start(raw, last_start)
+            let mut ins: Bytes = list.new()
+            if ls > list_start && hdata_only_hws(raw, ls, last_start) {
+                list.append(mut ins, list.slice(raw, ls, last_start))
+            }
+            list.append(mut ins, string.as_bytes(entry))
+            list.append(mut ins, b",\n")
+            if saw_comma {
+                return Ok(hdata_splice(raw, after_nl, after_nl, take ins))
+            }
+            let with_row = hdata_splice(raw, after_nl, after_nl, take ins)
+            return Ok(hdata_splice(with_row, last_end, last_end, b","))
+        }
+    }
     Ok(hdata_splice(raw, last_end, last_end, string.as_bytes(", \(entry)")))
 }
 
@@ -609,40 +781,70 @@ pub fn hdata_remove_from_list(
     if ln.kind != source.hdata.LIST {
         return Error("dependencies field is not a list")
     }
-    let mut found = false
-    let mut rebuilt: Bytes = list.new()
-    list.push(mut rebuilt, b'[')
-    let mut kept = 0u64
+    let mut target: Option[u32] = None
     for i in 0u32 .. ln.count {
         let pair = source.hdata.child(doc, list_id, i)
         let pn = source.hdata.node(doc, pair)
-        let mut is_target = false
         if pn.kind == source.hdata.TUPLE && pn.count == 2 {
             if let Some(k) = dep_cfg_text(doc, source.hdata.child(doc, pair, 0)) {
                 if k == alias {
-                    is_target = true
+                    target = Some(i)
+                    break
                 }
             }
         }
-        if is_target {
-            found = true
-            continue
-        }
-        if kept > 0 {
-            list.append(mut rebuilt, b", ")
-        }
-        let ps: u64 = int.widen(pn.span.start)
-        let pe: u64 = int.widen(source.lex.end(pn.span))
-        list.append(mut rebuilt, list.slice(raw, ps, pe))
-        kept += 1
     }
-    list.push(mut rebuilt, b']')
-    if !found {
+    let Some(idx) = target else {
         return Ok((clone(raw), false))
     }
-    let ls: u64 = int.widen(ln.span.start)
-    let le: u64 = int.widen(source.lex.end(ln.span))
-    Ok((hdata_splice(raw, ls, le, take rebuilt), true))
+    let pn = source.hdata.node(doc, source.hdata.child(doc, list_id, idx))
+    let ps: u64 = int.widen(pn.span.start)
+    let pe: u64 = int.widen(source.lex.end(pn.span))
+    let list_start: u64 = int.widen(ln.span.start)
+    let list_end: u64 = int.widen(source.lex.end(ln.span))
+    let left_bound: u64 = if idx == 0 {
+        list_start + 1
+    } else {
+        int.widen(source.lex.end(source.hdata.node(doc, source.hdata.child(doc, list_id, idx - 1)).span))
+    }
+    let right_bound: u64 = if idx + 1 == ln.count {
+        list_end - 1
+    } else {
+        int.widen(source.hdata.node(doc, source.hdata.child(doc, list_id, idx + 1)).span.start)
+    }
+    let ls = hdata_line_start(raw, ps)
+    if ls > list_start && hdata_only_hws(raw, ls, ps) {
+        if let Some((after_nl, _)) = hdata_line_tail(raw, pe, right_bound, true) {
+            if ln.count == 1
+                && !hdata_has_comment(raw, list_start + 1, ls)
+                && !hdata_has_comment(raw, after_nl, list_end - 1) {
+                return Ok((hdata_splice(raw, list_start + 1, list_end - 1, b""), true))
+            }
+            return Ok((hdata_splice(raw, ls, after_nl, b""), true))
+        }
+    }
+    let mut comma: Option[u64] = None
+    for i in pe .. right_bound {
+        if raw[i] == b',' {
+            comma = Some(i)
+            break
+        }
+    }
+    let (del_start, del_end) = match comma {
+        Some(cpos) => {
+            let mut e = cpos + 1
+            while e < right_bound && hdata_is_hws(raw[e]) {
+                e += 1
+            }
+            (ps, e)
+        },
+        None => if idx > 0 {
+            (left_bound, pe)
+        } else {
+            (ps, pe)
+        },
+    }
+    Ok((hdata_splice(raw, del_start, del_end, b""), true))
 }
 
 pub fn hdata_package_container(doc: source.hdata.Document) -> Result[source.hdata.NodeId, String] {
@@ -806,8 +1008,10 @@ pub fn hdata_edit_remove_binding(
     if !removed {
         return Ok((take edited, false))
     }
-    let formatted = hdata_format_and_verify(take edited)?
-    Ok((take formatted, true))
+    if let Error(_) = source.hdata.read(clone(edited), dep_hdata_limits()) {
+        return Error("edited manifest failed HDATA verification")
+    }
+    Ok((take edited, true))
 }
 
 pub fn format_authority_names(names: List[String]) -> String {
