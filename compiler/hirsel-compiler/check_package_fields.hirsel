@@ -681,31 +681,6 @@ fn enqueue_callback_body(
     }
 }
 
-fn scheduler_handle_call(m: source.syntax.Module, kind: u8, target: u32, expr: u32) -> bool {
-    if kind == UNIQUE_NEW
-        || kind == TERMINAL_QUERY
-        || kind == STDIN_SECRET
-        || kind == TELEMETRY && target != 2 {
-        return true
-    }
-    // Only the two-argument list constructor needs the aligned allocator.
-    if kind == LIST_NEW {
-        let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: expr)) else {
-            return false
-        }
-        return args.len == 2
-    }
-    if kind != HANDLE_CALL && kind != HANDLE_TAKE {
-        return false
-    }
-    let Some((q, op)) = handle_call_target(m, expr) else {
-        return false
-    }
-    (spelled(m, q, "channel") || spelled(m, q, "posted")) && spelled(m, op, "new")
-        || spelled(m, q, "task") && (spelled(m, op, "give_back") || spelled(m, op, "widen"))
-        || spelled(m, q, "runtime") && spelled(m, op, "measured_steps")
-}
-
 // `At(clock, ns)` hands its clock to whichever wait receives the deadline.
 fn clock_deadline(
     m: source.syntax.Module,
@@ -808,7 +783,8 @@ fn needs_call_selection(m: source.syntax.Module, c: Ctx, i: u64) -> bool {
         || clock_deadline(m, c.tys, c.kind[i], c.target[i], c.types[i]) {
         return true
     }
-    if scheduler_handle_call(m, c.kind[i], c.target[i], ir.narrow(i)) {
+    if scheduler_handle_call(m, c.kind[i], c.target[i], ir.narrow(i))
+        || scheduled_operation(m, c.kind[i], ir.narrow(i)) {
         return true
     }
     if c.kind[i] == STDIN_READ || random_constructor(c.kind[i], c.target[i], c.types[i]) {
@@ -840,9 +816,10 @@ pub fn runner_hook(m: source.syntax.Module, i: u64) -> Option[u64] {
     None
 }
 
-fn select_entry_calls(m: source.syntax.Module, mut c: Checked, row: u32) {
+// Returns the first operation the entry reaches that only a scheduler can run, or NONE.
+fn select_entry_calls(m: source.syntax.Module, mut c: Checked, row: u32) -> u32 {
     c.test_entry = m.functions[int.widen(row)].test
-    let (take callbacks, served, launch, pool, take foreign) = selected_calls(m, c, row)
+    let (take callbacks, served, launch, pool, take foreign, scheduled) = selected_calls(m, c, row)
     c.bindings.unit_pool = pool
     c.bindings.foreign_reach = take foreign
     c.runner_launch = launch
@@ -850,6 +827,7 @@ fn select_entry_calls(m: source.syntax.Module, mut c: Checked, row: u32) {
         c.test_callbacks = take callbacks
     }
     c.served = served
+    scheduled
 }
 
 /// Lower every directory operation against the launcher's registry, which alone
@@ -868,24 +846,30 @@ fn selected_calls(
     m: source.syntax.Module,
     c: Checked,
     entry: u32,
-) -> (List[bool], ServedProviders, bool, bool, List[bool]) {
+) -> (List[bool], ServedProviders, bool, bool, List[bool], u32) {
     let mut pool = false
     let mut foreign: List[bool] = ir.empty_list()
     let mut launch = false
     let mut served = c.served
     let mut waits_clock = false
-    let mut pending: List[source.syntax.ExprId] = [m.functions[int.widen(entry)].body]
+    let mut scheduled = NONE
+    // Finalizers sit below the entry and so are walked last: an unused resource's
+    // finalizer is checked but never lowered, and reaches nothing for the entry.
+    let mut pending: List[source.syntax.ExprId] = ir.empty_list()
+    for i in 0u64 .. list.len(c.finalizer_self) {
+        if let Some(dropper) = m.records[i].finalizer && c.finalizer_self[i] != NONE {
+            ir.push(mut pending, dropper.body)
+        }
+    }
+    let finalizers = list.len(pending)
+    let mut entry_reach = true
+    ir.push(mut pending, m.functions[int.widen(entry)].body)
     for (row, _) in c.test_dispatch {
         ir.push(mut pending, m.functions[int.widen(row)].body)
     }
     for item in m.constants {
         if item.value.index != source.syntax.NO_BODY {
             ir.push(mut pending, item.value)
-        }
-    }
-    for i in 0u64 .. list.len(c.finalizer_self) {
-        if let Some(dropper) = m.records[i].finalizer && c.finalizer_self[i] != NONE {
-            ir.push(mut pending, dropper.body)
         }
     }
     let mut seen: List[bool] = ir.empty_list()
@@ -905,6 +889,7 @@ fn selected_calls(
         args: ir.empty_list(),
     )
     while let Some(body) = ir.pop(mut pending) {
+        entry_reach = entry_reach && list.len(pending) >= finalizers
         ir.clear(mut nodes.exprs)
         ir.clear(mut nodes.stmts)
         ir.clear(mut nodes.pats)
@@ -956,6 +941,9 @@ fn selected_calls(
             }
             if scheduler_handle_call(m, c.kind[at], c.target[at], expr) {
                 served.scheduler = true
+            }
+            if entry_reach && scheduled == NONE && scheduled_operation(m, c.kind[at], expr) {
+                scheduled = expr
             }
             if c.kind[at] == HANDLE_CALL && c.target[at] == types.DIR {
                 served.dir = true
@@ -1035,7 +1023,7 @@ fn selected_calls(
     }
     // Keep c.called complete for direct_only, borrowed results and ABI
     // planning. Only dispatch may omit a checked function value.
-    (take enabled, served, launch, pool, take foreign)
+    (take enabled, served, launch, pool, take foreign, scheduled)
 }
 
 pub fn bind_worker_threads(mut c: Checked, input: MemberInput) -> Result[(), String] {

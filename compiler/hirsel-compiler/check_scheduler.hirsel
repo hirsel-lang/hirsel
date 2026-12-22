@@ -1,0 +1,250 @@
+fn scheduler_handle_call(m: source.syntax.Module, kind: u8, target: u32, expr: u32) -> bool {
+    if kind == UNIQUE_NEW
+        || kind == TERMINAL_QUERY
+        || kind == STDIN_SECRET
+        || kind == TELEMETRY && target != 2 {
+        return true
+    }
+    // Only the two-argument list constructor needs the aligned allocator.
+    if kind == LIST_NEW {
+        let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: expr)) else {
+            return false
+        }
+        return args.len == 2
+    }
+    if kind != HANDLE_CALL && kind != HANDLE_TAKE {
+        return false
+    }
+    let Some((q, op)) = handle_call_target(m, expr) else {
+        return false
+    }
+    (spelled(m, q, "channel") || spelled(m, q, "posted")) && spelled(m, op, "new")
+        || spelled(m, q, "task") && (spelled(m, op, "give_back") || spelled(m, op, "widen"))
+        || spelled(m, q, "runtime") && spelled(m, op, "measured_steps")
+}
+
+fn has_task_param(c: Checked, row: u32) -> bool {
+    list.contains(c.signatures[int.widen(row)].params, types.TASKS) && hostable_test(c, row)
+}
+
+// With a foreign module in the read, any composite record grant but a `places.Ref` is a
+// `Foreign[I]`, the only other one a checked test or entry can take.
+fn foreign_grant(c: Checked, ty: u32) -> bool {
+    if !c.served.foreign
+        || int.widen(ty) < types.FIRST_COMPOSITE
+        || list.contains(c.place_refs, ty) {
+        return false
+    }
+    match c.tys[int.widen(ty)] {
+        types.RecordOf(_) => true,
+        _ => false,
+    }
+}
+
+fn hostable_test(c: Checked, row: u32) -> bool {
+    for ty in view c.signatures[int.widen(row)].params {
+        if foreign_grant(c, ty) {
+            continue
+        }
+        if ty != types.TASKS
+            && ty != types.CORES
+            && ty != types.DIR
+            && ty != types.EXEC
+            && ty != types.COMPILER
+            && ty != types.CLOCK
+            && ty != types.RANDOM
+            && !types.is_stream(ty)
+            && ty != types.ENV
+            && ty != types.LOADER
+            && ty != types.SEED {
+            return false
+        }
+    }
+    true
+}
+
+// Virtual Random and Process handles name cells in the scheduler's registry.
+fn needs_scheduler(c: Checked, testing: bool) -> bool {
+    c.served.scheduler
+        || c.served.dir
+        || c.served.exec
+        || c.served.random
+        || c.served.process
+        || c.served.foreign
+        || c.served.mlkem
+        || testing && (c.seeded_test || c.probed_test)
+        || !testing && constructs_granted_resource(c)
+}
+
+// A grant is a prepaid runtime obligation. It needs a Context even when
+// the entry takes no Tasks capability. A declaration alone needs no shell.
+pub fn constructs_granted_resource(c: Checked) -> bool {
+    map.len(c.resource_grants) != 0
+}
+
+pub fn task_root(c: Checked) -> bool {
+    let Some(entry) = c.entry else {
+        return false
+    }
+    let params = view c.signatures[int.widen(entry)].params
+    if !list.is_empty(c.test_dispatch) {
+        let mut hostable = true
+        for (row, _) in c.test_dispatch {
+            if has_task_param(c, row) {
+                return true
+            }
+            hostable = hostable && hostable_test(c, row)
+        }
+        return hostable && needs_scheduler(c, true)
+    }
+    if c.test_entry {
+        return has_task_param(c, entry) || hostable_test(c, entry) && needs_scheduler(c, true)
+    }
+    let mut tasks = false
+    for ty in params {
+        if types.is_stream(ty)
+            || ty == types.ARGS
+            || ty == types.DIR
+            || ty == types.CLOCK
+            || ty == types.RANDOM
+            || ty == types.EXEC
+            || ty == types.ENV
+            || ty == types.PROCESS
+            || foreign_grant(c, ty) {
+            continue
+        }
+        if tasks || ty != types.TASKS {
+            return false
+        }
+        tasks = true
+    }
+    tasks || needs_scheduler(c, false)
+}
+
+pub fn requires_scope(ty: u32) -> bool {
+    ty == types.CORES
+        || ty == types.NET
+        || ty == types.SECRET_BYTES_GRANT
+        || ty == types.CRED
+        || ty == types.TELEMETRY
+        || ty == types.PLACES
+        || ty == types.PLACE_REF_GRANT
+        || ty == types.SEED
+        || ty == types.COMPILER
+        || ty == types.HOST_EXEC
+}
+
+// A test wrapper builds its own Seed and reads its Compiler from the installed indexes.
+// A program's come from the launch.
+fn entry_scope(c: Checked, ty: u32) -> bool {
+    requires_scope(launch_grant(c, ty))
+        && !(c.test_entry && (ty == types.SEED || ty == types.COMPILER && !c.served.compiler))
+}
+
+pub fn configured_launch(c: Checked) -> bool {
+    c.charge_report != None || c.worker_count != None || c.try_sends != None
+}
+
+pub fn entry_takes(c: Checked, ty: u32) -> bool {
+    let Some(entry) = c.entry else {
+        return false
+    }
+    if list.contains(c.signatures[int.widen(entry)].params, ty) {
+        return true
+    }
+    for (row, _) in c.test_dispatch {
+        if list.contains(c.signatures[int.widen(row)].params, ty) {
+            return true
+        }
+    }
+    false
+}
+
+// FFI-1: the grant word is erased, but its launch row binds the run's foreign owners.
+fn entry_foreign(c: Checked) -> bool {
+    let Some(entry) = c.entry else {
+        return false
+    }
+    for ty in view c.signatures[int.widen(entry)].params {
+        if foreign_grant(c, ty) {
+            return true
+        }
+    }
+    for (row, _) in c.test_dispatch {
+        for ty in view c.signatures[int.widen(row)].params {
+            if foreign_grant(c, ty) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// A shared operation must receive registry designations for both the
+// live and provided handle. Unreachable constructors keep the raw ABI.
+pub fn provider_scope(c: Checked) -> bool {
+    // Fetched and derived keys share the registry used by seal, share and drop.
+    // A probed test reports through the OS launch even when it runs alone.
+    c.runner_launch
+        || c.probed_test
+        || c.bindings.unit_pool
+        || !list.is_empty(c.bindings.foreign_modes)
+        || c.fault_runtime
+        || c.bindings.dir_views
+        || option.is_some(c.exec_helper)
+        || c.served.key_ops
+        || entry_takes(c, types.CORES)
+        || entry_foreign(c)
+        || (c.served.sleep || c.served.clock) && entry_takes(c, types.CLOCK)
+        || c.served.random && entry_takes(c, types.RANDOM)
+        || c.served.process && entry_takes(c, types.PROCESS)
+        || c.served.stdin
+            && entry_takes(c, types.STDIN)
+            && (entry_takes(c, types.TASKS) || task_root(c))
+}
+
+pub fn scoped_root(c: Checked) -> bool {
+    if configured_launch(c) || provider_scope(c) {
+        return true
+    }
+    let Some(entry) = c.entry else {
+        return false
+    }
+    for (row, _) in c.test_dispatch {
+        for ty in view c.signatures[int.widen(row)].params {
+            if entry_scope(c, ty) {
+                return true
+            }
+        }
+    }
+    for ty in view c.signatures[int.widen(entry)].params {
+        if entry_scope(c, ty) {
+            return true
+        }
+    }
+    false
+}
+
+// The operations that lower only where a scheduler runs. A reachable constructor starts one.
+fn scheduled_operation(m: source.syntax.Module, kind: u8, expr: u32) -> bool {
+    if kind != HANDLE_CALL && kind != HANDLE_TAKE {
+        return false
+    }
+    let Some((q, _)) = handle_call_target(m, expr) else {
+        return false
+    }
+    spelled(m, q, "channel") || spelled(m, q, "posted")
+}
+
+// A program can reach a channel operation without a call that would start its scheduler.
+fn scheduled_program(m: source.syntax.Module, c: Checked, reached: u32) -> Result[(), Refusal] {
+    if reached == NONE || c.test_entry || task_root(c) || scoped_root(c) {
+        return Ok(())
+    }
+    let Some((q, op)) = handle_call_target(m, reached) else {
+        return Ok(())
+    }
+    let (family, name) = (token_text(m, q), token_text(m, op))
+    let message = "`\(family).\(name)` needs `Tasks`: add a `Tasks` parameter to the program entry and `Tasks` to its grants"
+    Error(refuse(m, q, take message))
+}
