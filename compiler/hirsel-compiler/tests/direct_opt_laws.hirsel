@@ -3,28 +3,7 @@
 // 2. Nested Inline indexing through a mut parameter (zero memmove; snapshot preserved on mutation).
 // 3. const Inline in .rodata, simd.from constant fold, and packed_inline stack-copy loop.
 // 4. Inline fast paths for unit-variant / Option equality and small Inline repeats.
-// 5. movdqu copy fusion without pshufd, plus list.prefetch / inline.prefetch on x86-64 and AArch64.
-
-fn opt_has_bytes(haystack: Bytes, needle: Bytes) -> bool {
-    let n = list.len(haystack)
-    let m = list.len(needle)
-    if m == 0 || m > n {
-        return false
-    }
-    for i in 0u64 .. (n - m + 1) {
-        let mut ok = true
-        for j in 0u64 .. m {
-            if haystack[i + j] != needle[j] {
-                ok = false
-                break
-            }
-        }
-        if ok {
-            return true
-        }
-    }
-    false
-}
+// 5. movdqu copy fusion through spilled words, plus list.prefetch / inline.prefetch on x86-64 and AArch64.
 
 fn has_bounds_raise(b: ir.Body) -> bool {
     for blk in b.blocks {
@@ -205,9 +184,8 @@ fn unit_enum_option_eq_and_small_inline_repeat_avoid_work_steps() -> Result[(), 
 }
 
 @test
-fn movdqu_copy_fuses_without_pshufd_on_16_and_32_bytes() {
-    // 64B lanes->set_lanes copy forces Simd stack-slot homes with only 4 register params;
-    // slots_only_movdqu must suppress pshufd $0x4e on every load and store.
+fn movdqu_copy_fuses_spilled_lanes() {
+    // 64B lanes->set_lanes copy forces Simd stack-slot homes with only 4 register params.
     let copy64_src =
         #|fn copy64(src: Bytes, mut dst: Bytes, at: u64, to: u64) noalloc {
         #|    let v0: Simd[u8, 32] = list.lanes(src, at)
@@ -219,8 +197,6 @@ fn movdqu_copy_fuses_without_pshufd_on_16_and_32_bytes() {
     let m = x86_native_member(copy64_src, false)
     assert(has_opcode(m, 0x0F6F))
     assert(has_opcode(m, 0x0F7F))
-    // Direct movdqu copy must not emit pshufd $0x4e (66 0F 70 C0/C9 4E).
-    assert(!opt_has_bytes(m.bytes, b"\x66\x0f\x70"))
 
     let ran = rn_run_object(
         #|fn copy64(src: Bytes, mut dst: Bytes, at: u64, to: u64) noalloc {
@@ -249,6 +225,192 @@ fn movdqu_copy_fuses_without_pshufd_on_16_and_32_bytes() {
         ,
     )
     assert(ran.result == Some([1]) && ran.leaked == 0)
+}
+
+const SPILL_FROM: u64 = 0xA0000000
+
+const SPILL_TO: u64 = 0xB0000000
+
+const SPILL_FROM_SLOT: u64 = 16
+
+const SPILL_TO_SLOT: u64 = 24
+
+// Copy word `k` between a spill slot and the field of the pointer spilled at `base`.
+fn spill_word(mut ops: List[machine.Op], base: u64, slot: u64, k: u64, load: bool) {
+    let rax = machine.Reg(machine.RAX)
+    list.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(base)))
+    list.push(mut ops, machine.Field(base: machine.R10, offset: int.narrow(8 * k)))
+    if load {
+        list.push(mut ops, machine.Load(dst: machine.RAX))
+        list.push(mut ops, machine.Move(dst: machine.Slot(slot), src: rax))
+    } else {
+        list.push(mut ops, machine.Move(dst: rax, src: machine.Slot(slot)))
+        list.push(mut ops, machine.Store(src: machine.RAX))
+    }
+}
+
+fn spill_encoded(take blocks: List[machine.MBlock]) -> member.Member {
+    encoded(
+        machine.Plan(
+            sites: [],
+            blocks: take blocks,
+            body: [],
+            params: [],
+            homes: [],
+            frame: 1024,
+            status: 1016,
+        ),
+        0,
+        0,
+    )
+}
+
+// The memory `m` leaves, entered with both pointers spilled and rbx not zero.
+fn spill_ran(m: member.Member) -> Map[u64, u64] {
+    let mut regs: List[u64] = list.new()
+    for r in 0u64 .. 16 {
+        list.push(mut regs, copy_reg_start(r))
+    }
+    let mut mem: Map[u64, u64] = map.new()
+    map.insert(mut mem, COPY_RBP - 8 - SPILL_FROM_SLOT, SPILL_FROM)
+    map.insert(mut mem, COPY_RBP - 8 - SPILL_TO_SLOT, SPILL_TO)
+    copy_exec(m.bytes, mut regs, mut mem)
+    take mem
+}
+
+// Words pass through spill slots in order whether each side becomes 16-byte pairs, a word
+// loop or single moves. A base already in r10 or a free counter picks the loop, and a
+// store starting one word later pairs the slots differently.
+@test
+fn x86_spilled_copies_keep_word_order_across_loops_and_pairs() {
+    let none: Map[u64, u64] = map.new()
+    let mut looped = 0u64
+    let mut paired = 0u64
+    for n in 2u64 .. 8 {
+        for choice in 0u64 .. 32 {
+            let up = choice & 1 == 0
+            let first = (choice >> 1) & 1
+            let mut slots: List[u64] = list.new()
+            for k in 0u64 .. n {
+                list.push(
+                    mut slots,
+                    if up {
+                        200 + 8 * k
+                    } else {
+                        400 - 8 * k
+                    },
+                )
+            }
+            let mut ops: List[machine.Op] = list.new()
+            if choice & 4 != 0 {
+                list.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(SPILL_FROM_SLOT)),
+                )
+                list.push(mut ops, machine.Field(base: machine.R10, offset: 256))
+                list.push(mut ops, machine.Load(dst: machine.RCX))
+            }
+            for k in 0u64 .. n {
+                spill_word(mut ops, SPILL_FROM_SLOT, slots[k], k, true)
+            }
+            if choice & 8 != 0 {
+                list.push(
+                    mut ops,
+                    machine.Move(dst: machine.Reg(machine.R10), src: machine.Slot(SPILL_TO_SLOT)),
+                )
+                list.push(mut ops, machine.Field(base: machine.R10, offset: 256))
+                list.push(mut ops, machine.Load(dst: machine.RSI))
+            }
+            for i in 0u64 .. n {
+                let k = (first + i) % n
+                spill_word(mut ops, SPILL_TO_SLOT, slots[k], k, false)
+            }
+            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+            if choice & 16 != 0 {
+                list.push(mut ops, machine.Imm(dst: machine.R11, bits: 0))
+            }
+            list.push(mut ops, machine.Ret)
+            let m = spill_encoded([machine.MBlock(kind: machine.Entry, ops: take ops)])
+            let Ok(insns) = direct_check.decode(m.bytes) else {
+                fail("spilled copy does not decode")
+            }
+            let mut loops = false
+            for x in insns {
+                loops = loops || x.opcode == 0x75
+            }
+            if loops {
+                looped += 1
+            }
+            if has_opcode(m, 0x0F6F) {
+                paired += 1
+            }
+            let mem = spill_ran(m)
+            for k in 0u64 .. n {
+                assert(copy_mem(mem, SPILL_TO + 8 * k) == copy_mem(none, SPILL_FROM + 8 * k))
+            }
+        }
+    }
+    assert(looped != 0 && paired != 0)
+}
+
+// A fused copy keeps the words it leaves in slots a branch target reads, though the
+// fall-through path rewrites them or returns.
+@test
+fn x86_fused_copies_keep_slots_a_branch_target_reads() {
+    let none: Map[u64, u64] = map.new()
+    for words in [2u64, 4] {
+        for rewrites in [true, false] {
+            let mut ops: List[machine.Op] = list.new()
+            for load in [true, false] {
+                for k in 0u64 .. words {
+                    let base = if load {
+                        SPILL_FROM_SLOT
+                    } else {
+                        SPILL_TO_SLOT
+                    }
+                    // The two pairs leave a slot between them unused.
+                    spill_word(mut ops, base, 200 + 8 * k + 8 * (k / 2), k, load)
+                }
+            }
+            list.push(mut ops, machine.Test(machine.RBX))
+            list.push(mut ops, machine.Branch(cond: machine.NonZero, to: 1))
+            list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+            if rewrites {
+                for k in 0u64 .. words {
+                    list.push(
+                        mut ops,
+                        machine.Move(
+                            dst: machine.Slot(200 + 8 * k + 8 * (k / 2)),
+                            src: machine.Reg(machine.RAX),
+                        ),
+                    )
+                }
+            }
+            list.push(mut ops, machine.Ret)
+            let mut reads: List[machine.Op] = list.new()
+            for k in 0u64 .. words {
+                list.push(
+                    mut reads,
+                    machine.Move(
+                        dst: machine.Reg(machine.RAX),
+                        src: machine.Slot(200 + 8 * k + 8 * (k / 2)),
+                    ),
+                )
+                list.push(mut reads, machine.Field(base: machine.RBX, offset: int.narrow(8 * k)))
+                list.push(mut reads, machine.Store(src: machine.RAX))
+            }
+            list.push(mut reads, machine.Ret)
+            let mem = spill_ran(spill_encoded([
+                machine.MBlock(kind: machine.Entry, ops: take ops),
+                machine.MBlock(kind: machine.Body(block: 0), ops: take reads),
+            ]))
+            for k in 0u64 .. words {
+                let want = copy_mem(none, SPILL_FROM + 8 * k)
+                assert(copy_mem(mem, SPILL_TO + 8 * k) == want)
+                assert(copy_mem(mem, COPY_RBX + 8 * k) == want)
+            }
+        }
+    }
 }
 
 @test
