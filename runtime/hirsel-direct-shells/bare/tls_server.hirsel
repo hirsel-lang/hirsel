@@ -189,6 +189,7 @@ fn tls_select(stream: u64, list: u64, n: u64) -> u64 noalloc {
     selected
 }
 
+// Returns 0 for a missing or malformed vector and 1 when no entry fits.
 @private_kernel
 fn tls_find_share(ext: u64, group: u64) -> u64 noalloc {
     let mut selected = 0
@@ -217,9 +218,90 @@ fn tls_find_share(ext: u64, group: u64) -> u64 noalloc {
         0
     } else if selected != 0 {
         selected
-    } else {
+    } else if p256 != 0 {
         p256
+    } else {
+        1
     }
+}
+
+// RFC 8446 section 4.1.2. A second ClientHello repeats everything the
+// first one decided, up to the extensions a retry may change.
+@private_kernel
+fn tls_same_hello(first: u64, first_end: u64, second: u64, second_end: u64) -> bool noalloc {
+    let suites = 35 + rt.load8(first + 34)
+    let n = suites + 4 + number(first + suites, 2)
+    let old = rt.stack_alloc(512, 8)
+    let new = rt.stack_alloc(512, 8)
+    let mut ok = second_end - second > n
+        && same(first, second, n)
+        && tls_extensions(first + n, first_end, old)
+        && tls_extensions(second + n, second_end, new)
+    let kinds = [0, 10, 13, 16, 43]
+    let mut i = 0
+    while ok && i < 5 {
+        let kind = rt.load64(rt.ptr(kinds) + i * 8) * 8
+        let a = rt.load64(old + kind)
+        let b = rt.load64(new + kind)
+        ok = (a == 0) == (b == 0)
+            && (a == 0 || (number(a, 2) == number(b, 2) && same(a, b, 2 + number(a, 2))))
+        i = i + 1
+    }
+    ok
+}
+
+// Ask for a share of s.group and read the second ClientHello into table.
+// Returns its share, or 0 after an alert or a transport error.
+@private_kernel
+fn tls_server_retry(io: u64, table: u64) -> u64 noalloc {
+    let a = rt.borrow(TlsIo, io)
+    let s = rt.borrow_mut(TlsStream, a.stream)
+    let first = s.used
+    let mut share = 0
+    if tls_transcript_reserve(a.stream, first + 88) {
+        let p = s.transcript + first + 4
+        let session = rt.load8(s.message + 34)
+        rt.store16(p, 0x0303)
+        rt.copy(p + 2, rt.global(tls_retry_random), 32)
+        rt.copy(p + 34, s.message + 34, session + 1)
+        let q = p + 35 + session
+        big_endian(q, 2, 0x1301 + s.suite)
+        rt.store8(q + 2, 0)
+        big_endian(q + 3, 2, 12)
+        tls_extension(q + 5, 43, 2)
+        big_endian(q + 9, 2, 0x0304)
+        tls_extension(q + 11, 51, 2)
+        big_endian(q + 15, 2, s.group)
+        if tls_emit(io, 2, false, 52 + session) {
+            let read = tls_read_message(io, false) == 1 && s.left == 0
+            if read
+                && tls_same_hello(
+                    s.transcript + 4,
+                    s.transcript + first,
+                    s.message,
+                    s.message + s.size,
+                )
+                && tls_hash_hello(a.stream, first)
+                && tls_parse_hello(a.stream, table, false) {
+                share = tls_find_share(rt.load64(table + 408), s.group)
+            }
+            if share <= 1 || number(share - 2, 2) != s.group {
+                share = 0
+                if a.error == 0 && a.stopped == 0 {
+                    tls_alert(
+                        a.stream,
+                        false,
+                        if read {
+                            47
+                        } else {
+                            10
+                        },
+                    )
+                }
+            }
+        }
+    }
+    share
 }
 
 @private_kernel
@@ -360,8 +442,11 @@ fn tls_negotiate(
     let suites = s.message + 35 + rt.load8(s.message + 34)
     let public = s.group == 29
     let share = tls_find_share(rt.load64(table + 408), s.group)
-    if share != 0 {
+    let groups = rt.load64(table + 80)
+    if share > 1 {
         s.group = number(share - 2, 2)
+    } else if public && !tls_vector_has(groups, 29) {
+        s.group = 23
     }
     let selected = tls_select(a.stream, list, len)
     let size = if parsed {
@@ -388,11 +473,11 @@ fn tls_negotiate(
         tls_failure(4)
     } else if !tls_vector_has(rt.load64(table + 104), scheme)
         || share == 0
-        || !tls_vector_has(rt.load64(table + 80), s.group)
+        || !tls_vector_has(groups, s.group)
         || s.suite == 3 {
         tls_alert(a.stream, false, 40)
         tls_failure(
-            if profile != 0 && (share == 0 || (!aes256 && !public)) {
+            if profile != 0 && (share <= 1 || (!aes256 && !public)) {
                 11
             } else {
                 4
@@ -405,8 +490,14 @@ fn tls_negotiate(
         let tickets = rt.stack_alloc(bytes[TlsTickets], 8)
         rt.zero(tickets, bytes[TlsTickets])
         let chain = rt.load64(args + 8)
-        let ok = (keys == 0 || tls_prepare_tickets(io, tickets, keys, chain, table))
-            && tls_server_flight(io, chain, scheme, scalar, selected, share, tickets)
+        let peer = if share == 1 {
+            tls_server_retry(io, table)
+        } else {
+            share
+        }
+        let ok = peer != 0
+            && (keys == 0 || tls_prepare_tickets(io, tickets, keys, chain, table))
+            && tls_server_flight(io, chain, scheme, scalar, selected, peer, tickets)
         rt.wipe(tickets, bytes[TlsTickets])
         if ok {
             tls_free_handshake(a.stream)

@@ -7,6 +7,13 @@
 #include <string.h>
 #include <unistd.h>
 
+// OpenSSL sends a share for its first group only. The server supports no
+// P-384 exchange, so those offers need a HelloRetryRequest.
+static const struct { const char *offer; int chosen; } groups[] = {
+    {"X25519", NID_X25519}, {"P-256", NID_X9_62_prime256v1},
+    {"P-384:X25519:P-256", NID_X25519}, {"P-384:P-256", NID_X9_62_prime256v1}
+}, *group;
+_Static_assert(sizeof groups / sizeof *groups == TICKET_GROUPS, "both peers run every group");
 static int scenario, received;
 static SSL_SESSION *first, *rotated;
 
@@ -60,6 +67,7 @@ static void connect_case(SSL_CTX *ctx, int port) {
     } else {
         if (rc != 1) ERR_print_errors_fp(stderr);
         assert(rc == 1 && SSL_get_verify_result(s) == X509_V_OK);
+        assert(SSL_get_negotiated_group(s) == group->chosen);
         assert(SSL_session_reused(s) == (scenario == ROTATE || scenario == NEW_KEY || scenario == READ_ONLY));
         const unsigned char *proto;
         unsigned int len;
@@ -83,8 +91,9 @@ int main(int argc, char **argv) {
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
     SSL_CTX_sess_set_new_cb(ctx, ticket);
-    for (int i = 0; i < 2 * PUBLIC_SUITES; i++) {
-        assert(SSL_CTX_set1_groups_list(ctx, i >= PUBLIC_SUITES ? "P-256" : "X25519"));
+    for (int i = 0; i < TICKET_GROUPS * PUBLIC_SUITES; i++) {
+        group = &groups[i / PUBLIC_SUITES];
+        assert(SSL_CTX_set1_groups_list(ctx, group->offer));
         assert(SSL_CTX_set_ciphersuites(ctx, public_suites[i % PUBLIC_SUITES]));
         for (scenario = EMPTY; scenario < TICKET_CASES; scenario++) connect_case(ctx, atoi(argv[1]));
         SSL_SESSION_free(first);

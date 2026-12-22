@@ -38,11 +38,13 @@ extern Outcome hirsel_core_served_cell(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_dir_restrict(Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Buffer *, Buffer *, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern Outcome hirsel_core_port_next(Word, Word, Word);
 extern uint8_t hirsel_core_step_out(Word, Word);
+extern bool hirsel_core_direct_yield(Word);
 extern Outcome hirsel_core_call_word(Word, Word, Word, Word);
 extern Outcome hirsel_core_call_payload_prefix(Word, Word, Word, Word, Buffer *, Word);
 extern Outcome hirsel_core_call_payload(Word, Word, Word, Buffer *, Word);
@@ -139,11 +141,43 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+// The low bit of the aligned stream id selects Stderr.
+static uint8_t closed_writer(Word ctx, Word *result, Word *input) {
+    Buffer text = {"x", 1, 0};
+    Outcome r = hirsel_core_host_io(ctx, 12 + (*input & 1), *input & ~1UL, &text, 0, 0);
+    assert(!r.status && r.error == 4 && !r.written);
+    *result = 1;
+    return 0;
+}
+
 static Word spawn(Word ctx, Word port, Body body) {
     Value word = {8, 8, 8, 0};
     Spawn s = hirsel_core_spawn(ctx, 10, 65536, &port, body, (Layout){word, word}, 1);
     assert(s.task && !s.status);
     return s.task;
+}
+
+// provider-operations.md: a dropped Call and every call on a sealed stream,
+// whether taken, queued or later, answer Closed.
+static void sealed_streams(Word ctx) {
+    for (Word err = 0; err <= 1; err++) {
+        Outcome port = hirsel_core_served_cell(ctx, 8 + err, 64, 0);
+        Word stream = ok(port) | err, value = 0, tasks[3];
+        tasks[0] = spawn(ctx, stream, closed_writer);
+        hirsel_core_hostfile_drop(ctx, request(ctx, port.written, 0, 1, 0, 0));
+        tasks[1] = spawn(ctx, stream, closed_writer);
+        Word taken = request(ctx, port.written, 0, 1, 0, 0);
+        tasks[2] = spawn(ctx, stream, closed_writer);
+        assert(hirsel_core_direct_yield(ctx));
+        hirsel_core_hostfile_drop(ctx, port.written);
+        for (int i = 0; i < 3; i++) {
+            value = 0;
+            Join j = hirsel_core_join(ctx, tasks[i], &value, 1);
+            assert(!j.status && !j.kind && value == 1);
+        }
+        hirsel_core_hostfile_drop(ctx, taken);
+        assert(!closed_writer(ctx, &value, &stream));
+    }
 }
 
 static uint8_t stat_waiter(Word ctx, Word *result, Word *input) {
@@ -722,6 +756,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     cancelled_stat(ctx, dir);
     views(ctx);
     rejected_views(ctx);
+    sealed_streams(ctx);
     hirsel_core_hostfile_drop(ctx, dir);
     for (fault = 0; fault <= 6; fault++) rejected(ctx, &target);
     preempted_client(ctx, &target);

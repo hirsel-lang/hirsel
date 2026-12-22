@@ -834,6 +834,9 @@ and P-256, send an X25519 share first and accept one HelloRetryRequest
 for P-256. The retry keeps the original client random, echoes any cookie
 and binds the final ServerHello to the selected suite and group. Public
 servers prefer X25519 and accept an offered uncompressed P-256 share.
+A client that offers a supported group without a share gets one
+HelloRetryRequest for it. Its second ClientHello must repeat the first
+one's version, suites, groups, signature schemes, name and protocols.
 Bridge profiles keep their single X25519MLKEM768 or ML-KEM-1024 group.
 
 Clients verify and offer ECDSA P-256/SHA-256 and P-384/SHA-384, RSA-PSS
