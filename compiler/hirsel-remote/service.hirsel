@@ -71,32 +71,135 @@ pub fn enable_checkpoints(
     Ok(())
 }
 
+const CONNECTIONS: u64 = 24
+
+// A connection holds one request and one reply, each within the transfer limit.
+fn connection_bytes(limit: u64) -> u64 {
+    2 * limit + 4194304
+}
+
+type Ask: send {
+    request: wire.Request,
+    reply: Sender[Result[wire.Reply, u16]],
+}
+
+type Front: send {
+    net: Net,
+    tasks: Tasks,
+    address: Addr,
+    site: Site,
+}
+
+type Site: send {
+    identity: std.https.Server,
+    access: wire.Access,
+    limit: u64,
+    depot: bool,
+    clock: Clock,
+    err: Stderr,
+    admit: fn(wire.Request, u64) -> Result[(), u16],
+    up: Sender[Ask],
+}
+
+type Connection: send {
+    socket: Socket,
+    site: Site,
+}
+
+fn share(s: Site) -> Site {
+    Site(
+        identity: std.https.share(s.identity),
+        access: clone(s.access),
+        limit: s.limit,
+        depot: s.depot,
+        clock: s.clock,
+        err: s.err,
+        admit: s.admit,
+        up: channel.sender(s.up),
+    )
+}
+
+fn converse(take c: Connection) waits {
+    let Connection(socket: take socket, site: take site) = take c
+    let served = wire.serve_connection(
+        take socket,
+        site.identity,
+        site.access,
+        site.limit,
+        site.clock,
+        site.depot,
+        site.admit,
+        scoped fn(take request: wire.Request) -> Result[wire.Reply, u16] waits {
+            let (
+                reply,
+                answer,
+            ): (Sender[Result[wire.Reply, u16]], Receiver[Result[wire.Reply, u16]]) = channel.new(1)
+            channel.send(site.up, Ask(request: take request, reply: take reply)) ?=> |_| 503u16
+            channel.receive(answer) ?=> |_| 503u16
+        },
+    )
+    if let Error(why) = served {
+        // log-only: a lost diagnostic must not end the service.
+        let _ = stderr.write(site.err, "\(why)\n")
+    }
+}
+
+fn front(take f: Front) -> Result[(), String] waits {
+    let Front(net: n, tasks: tasks, address: address, site: take site) = take f
+    crowd(
+        n,
+        address,
+        site.clock,
+        tasks,
+        CONNECTIONS,
+        bytes connection_bytes(site.limit),
+        scoped fn(take socket: Socket) -> Connection {
+            Connection(socket: take socket, site: share(site))
+        },
+        converse,
+        scoped fn() -> Result[(), String] waits {
+            Ok(())
+        },
+    )
+}
+
+/// Runs `dispatch` on one authenticated request at a time, in the calling task. Each
+/// connection's handshake, reading, refusal and reply run in its own task, so none of
+/// them waits for another client.
 pub fn serve(
     s: Service,
     n: Net,
     c: Clock,
+    tasks: Tasks,
     err: Stderr,
-    admit: scoped fn(wire.Request, u64) -> Result[(), u16],
+    admit: fn(wire.Request, u64) -> Result[(), u16],
     dispatch: scoped fn(wire.Request) -> Result[wire.Reply, u16] waits,
 ) -> Result[(), String] waits {
-    let (take owned, _) = host.listen(n, s.address, 32) ?=> |_| "cannot bind service"
-    let mut listener = take owned
-    loop {
-        let (take socket, _) = host.accept(mut listener, Never) ?=> |_| "accept failed"
-        if let Error(
-            why,
-        ) = wire.serve_connection(
-            take socket,
-            s.identity,
-            s.access,
-            s.limit,
-            c,
-            s.depot,
-            admit,
-            dispatch,
-        ) {
-            stderr.write(err, "\(why)\n") ?=> |_| "service log failed"
-        }
+    let (up, asks): (Sender[Ask], Receiver[Ask]) = channel.new(CONNECTIONS)
+    let site = Site(
+        identity: std.https.share(s.identity),
+        access: clone(s.access),
+        limit: s.limit,
+        depot: s.depot,
+        clock: c,
+        err,
+        admit,
+        up: take up,
+    )
+    let listening = task.spawn(
+        tasks,
+        bytes (CONNECTIONS + 1) * connection_bytes(s.limit),
+        Front(net: n, tasks, address: s.address, site: take site),
+        front,
+    )
+    while let Ok(take ask) = channel.receive(asks) {
+        let Ask(request: take request, reply: take reply) = take ask
+        // log-only: the client may have gone.
+        let _ = channel.send(reply, dispatch(request))
+    }
+    match task.join(take listening) {
+        Ok(take outcome) => take outcome,
+        Error(Failed(causes)) | Error(Cancelled(causes)) => Error(std.task.causes_text(causes)),
     }
 }
 

@@ -54,7 +54,7 @@ the job launcher are SHA-256 digests of the installed files.
 Use lowercase hex throughout.
 
 * Depot takes `LISTEN_IP TLS_NAME SIGNER_HEX WORK_BYTES`. Bind `Args`,
-  `Stderr`, `Clock`, a Net listen rule for TCP 17443, `ReadOnlyDir=config`,
+  `Stderr`, `Clock`, `Tasks`, a Net listen rule for TCP 17443, `ReadOnlyDir=config`,
   `Dir=state`, `Secret:tls=file:tls.key tls_serve` and
   `Secret:token=file:token mac`. Install the PEM chain in `config/chain.pem`
   and the matching PKCS#8 DER private key in `tls.key`. The signer is the
