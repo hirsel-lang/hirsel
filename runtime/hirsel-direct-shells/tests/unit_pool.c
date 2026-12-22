@@ -384,7 +384,8 @@ static void startup(void) {
     input[36] = (Word)modes;
     for (unsigned n = 0; n <= 3; ++n) {
         unsigned lanes = n == 0 ? 0 : n - 1;
-        width = count > lanes ? count - lanes : 1;
+        // The interface in mode 1 also starts a thread of its own.
+        width = (count > lanes ? count - lanes : 1) + (n > 1);
         input[37] = n;
         created = joined = 0;
         assert(!hirsel_core_os_run(input, 0, short_entry) && created == width && joined == width);
