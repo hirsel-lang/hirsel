@@ -869,8 +869,21 @@ InvalidServerName. The client then receives `internal_error`. The chain is
 checked before the name, and the name before the grant. A refused client
 receives `certificate_required`, `unknown_ca`, `bad_certificate`,
 `certificate_unknown`, `access_denied` or `decrypt_error`. The peer words
-hold the leaf's SHA-256 only on success. This mode takes live sockets and
-live Net only.
+hold the leaf's SHA-256 only on success. An extended key usage on the client's
+root must include `clientAuth`.
+
+On served Net this mode issues Verify (internal op 28). The Net must come from
+the provider that accepted the socket. Word 5 is the 253-byte name room, word 6
+the profile and word 7 the length of the canonical expected name. Fields 1
+through 4 are the chain, ALPN, roots and expected name. The provider fills the
+ten receipt bytes when word 6 is nonzero, then the client's name, and replies
+Secured. The name must be canonical, covered by one rule and equal to any
+expected name. A bad name fails the provider and gives the program Reset. A
+bad receipt gives UnsupportedProfile.
+
+SCRAM on a verified stream, live or served, checks the secret's `tls_send`
+patterns against the client's name. A `p=` header gives Binding, since a server
+stream has no channel binding.
 
 On served Net, internal op 6 with nonzero word 5 exposes Present (tag 30).
 Word 5 is the byte count of field 4, a sequence of little-endian u32
@@ -1132,6 +1145,27 @@ and Capacity (5, with requested and available in `value` and `written`).
 Retirement denies a missing schedule or unsupported mode, returns Invalid
 for an inapplicable space and returns Spent on repeated retirement.
 Both operations use the existing host I/O slot.
+
+## Media schedules
+
+These entries take the context first and the call site last. They are linked by
+symbol and are not yet in the startup table.
+
+| Symbol suffix | Arguments | Success |
+|---|---|---|
+| `schedule_import_srtp` | profile, secret | schedule |
+| `schedule_import_sframe` | suite, secret | schedule |
+| `schedule_srtp` | DTLS 1.2 schedule, profile | SRTP schedule |
+| `schedule_sframe_sealer` | schedule, steps, KID, counter floor | sealer |
+| `schedule_sframe_opener` | schedule, steps ahead, KID | opener |
+| `schedule_sframe_ratchet` | schedule, steps | 0 |
+| `schedule_sframe_send_overlaps` | schedule, first KID, count | 1 or 0 |
+
+SRTP profiles are AES-128-CM-SHA1-80 (0), AES-128-GCM (1) and AES-256-GCM (2).
+The only SFrame suite is AES-128-GCM-SHA256 (0). Errors use the ScheduleError
+codes above. An import refused with Denied, Invalid suite, Spent or Capacity
+sets bit 32 of the error and leaves the secret with its caller. Wrong key
+length consumes the secret. Every alias of an imported secret is spent.
 
 ## Served Exec and Places prefixes
 

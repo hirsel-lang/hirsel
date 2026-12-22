@@ -19,6 +19,35 @@ pub fn hirsel_core_tls_check_hello(dst: u64, n: u64, written: u64) -> bool noall
     }
 }
 
+// The client name a Verify reply staged, checked while the caller waits.
+// Success leaves its length after the fill pointer and its key in the ask.
+@private_kernel
+pub fn hirsel_core_tls_check_verified(ctx: u64, fields: u64, n: u64) -> bool noalloc {
+    let ask = rt.load64(fields + 56)
+    let v = rt.borrow_mut(TlsVerified, ask)
+    let name = ask + rt.offset_of(TlsVerified, name)
+    let data = rt.load64(fields + 32) + rt.load64(fields + 64)
+    let key = rt.stack_alloc(256, 8)
+    let text = rt.stack_alloc(256, 8)
+    let size = if n == 0 || n > 253 {
+        0
+    } else {
+        resolve_name(data, n, key)
+    }
+    let mut ok = size != 0
+        && matches_text(data, n, text, tls_name(key, size, text))
+        && (v.size == 0 || matches_text(key, size, name, v.size))
+    if ok {
+        rt.copy(name, key, size)
+        ok = tls_client_granted(ctx, ask, size)
+    }
+    if ok {
+        v.size = size
+        rt.store64(fields + 40, n)
+    }
+    ok
+}
+
 @private_kernel
 fn served_hello(ctx: u64, args: u64, site: u64) -> Outcome noalloc {
     let socket = rt.load64(args)
@@ -109,6 +138,8 @@ fn served_hello_finish(ctx: u64, handle: u64, args: u64, mode: u8, site: u64) ->
                 rt.store64(row + 24, 4)
                 if mode == 3u8 || (mode == 4u8 && tls_valid_tickets(ctx, args)) {
                     answer = tls_accept(ctx, socket, args, site, 0)
+                } else if mode == 5u8 {
+                    answer = hirsel_core_tls_accept_verified_v2(ctx, socket, args, site)
                 }
                 if answer.status != 0u8 || answer.error != 0 {
                     hirsel_core_socket_drop(ctx, socket)
@@ -129,6 +160,7 @@ fn served_accept(
     wire: u64,
     n: u64,
     site: u64,
+    ask: u64,
 ) -> Outcome noalloc {
     let owner = rt.stack_alloc(8, 8)
     let row = virtual_row(ctx, socket, 2, 4, owner)
@@ -139,28 +171,84 @@ fn served_accept(
     } else {
         let packed = [data, tls_pack_chain(chain, data, true), 0]
         let alpn = [wire, n, 0]
-        let fields = [rt.ptr(packed), rt.ptr(alpn), 0, rt.load64(rt.load64(args + 24) + 8)]
+        let offers = rt.load64(rt.load64(args + 24) + 8)
         let profile = rt.load64(args + 56)
+        let text = rt.stack_alloc(256, 8)
+        let expected = [text, 0, 0]
+        let fields = rt.stack_alloc(72, 8)
         let words = [27, rt.load64(row + 8), rt.load64(rt.ptr(packed) + 8), n, 0, 0, profile, 0, 0]
+        rt.zero(fields, 72)
+        rt.store64(fields, rt.ptr(packed))
+        rt.store64(fields + 8, rt.ptr(alpn))
+        let stage = if ask == 0 {
+            rt.store64(fields + 24, offers)
+            fields + 16
+        } else {
+            let v = rt.borrow(TlsVerified, ask)
+            if v.size != 0 {
+                rt.store64(
+                    rt.ptr(expected) + 8,
+                    tls_name(ask + rt.offset_of(TlsVerified, name), v.size, text),
+                )
+            }
+            rt.store64(fields + 16, v.roots)
+            rt.store64(fields + 24, rt.ptr(expected))
+            rt.store64(fields + 48, offers)
+            rt.store64(fields + 56, ask)
+            rt.store64(
+                fields + 64,
+                if profile != 0 {
+                    10
+                } else {
+                    0
+                },
+            )
+            rt.store64(rt.ptr(words), 28)
+            rt.store64(rt.ptr(words) + 32, rt.load64(v.roots + 8))
+            rt.store64(rt.ptr(words) + 40, 253)
+            rt.store64(rt.ptr(words) + 56, rt.load64(rt.ptr(expected) + 8))
+            fields + 32
+        }
         let reply = rt.stack_alloc(56, 8)
         let r = dispatch_until(
             ctx,
             rt.load64(owner),
             6,
             rt.ptr(words),
-            rt.ptr(fields),
+            fields,
             reply,
             rt.u8(rt.load64(args + 32)),
             rt.load64(args + 40),
             rt.load64(args + 48),
             site,
         )
-        let staged = rt.load64(rt.ptr(fields) + 16)
-        let answer = if r.status != 0u8 || r.error != 0 {
-            r
-        } else if rt.load64(reply) != 19 {
-            denied()
+        let staged = rt.load64(stage)
+        let done = r.status == 0u8 && r.error == 0
+        let writer = if done && ask != 0 && rt.load64(reply) == 11 {
+            new_media(ctx, 17, 16 + rt.load64(fields + 40))
         } else {
+            0
+        }
+        let answer = if !done {
+            r
+        } else if rt.load64(reply)
+            != (
+                if ask == 0 {
+                    19
+                } else {
+                    11
+                }
+            ) {
+            denied()
+        } else if ask != 0 && writer == 0 {
+            result(0, 13, 0)
+        } else {
+            if ask != 0 {
+                rt.store64(writer + 56, socket)
+                rt.copy(writer + 72, staged + rt.load64(fields + 64), rt.load64(fields + 40))
+                let designation = insert(config_of(ctx), writer)
+                rt.copy(args + 104, reply + 24, 32)
+            }
             if profile != 0 {
                 rt.store64(args + 64, rt.load64(staged + 2))
             }

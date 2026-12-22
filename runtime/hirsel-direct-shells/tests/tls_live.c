@@ -547,7 +547,7 @@ static void check_signatures(Word ctx) {
 
 // tls.accept_verified. The rule covers beta.test and 192.0.2.7 under
 // server/client-ca.pem. Names and digests come from the fixtures.
-enum { WHOLE, ADDRESS_ONLY, OTHER_PORT, PROVIDED };
+enum { WHOLE, ADDRESS_ONLY, OTHER_PORT, PROVIDED, USAGE };
 enum { DIRECT, NONE, OPENSSL, FORGED };
 static const struct Verified {
     char *leaf, *expected, *bundle;
@@ -559,6 +559,7 @@ static const struct Verified {
     {"client-reordered", "beta.test", "client-ca", WHOLE, DIRECT, 0, 0, UINT64_C(0xe161eccf7600e660)},
     {"client-reordered", "192.0.2.7", "client-ca", ADDRESS_ONLY, DIRECT, 0, 0, UINT64_C(0xe161eccf7600e660)},
     {"client-singleton", 0, "client-ca", WHOLE, OPENSSL, 0, 0, UINT64_C(0x9334df7ace134b7a)},
+    {"client-usage", 0, "client-usage-ca", USAGE, DIRECT, 0, 0, UINT64_C(0xf7664b3883a654ec)},
     {"client-singleton", 0, "client-ca", WHOLE, FORGED, TLS(4<<8), 51, 0},
     {0, 0, "client-ca", WHOLE, NONE, TLS(5<<8), 116, 0},
     {"alpha", "alpha.test", "client-ca", WHOLE, DIRECT, TLS(0), 48, 0},
@@ -577,9 +578,15 @@ static const struct Verified {
     {"client-singleton", 0, 0, WHOLE, DIRECT, TLS(3), 80, 0},
     {"client-singleton", "*.test", "client-ca", WHOLE, DIRECT, TLS(1), 80, 0}
 }, *want;
-static Word client_nets[4];
+static Word client_nets[5];
 static unsigned char client_pin[] = {0xf7,0x0b,0xdc,0x5e,0xe7,0x34,0xda,0xc1,0xc0,0xe1,0x84,0xf5,0xaf,0x5a,0xcb,0xe1,
                                      0xc2,0x19,0x37,0xe7,0x82,0x55,0x69,0xea,0x8c,0x72,0x42,0xfe,0x41,0x58,0xb9,0xf8};
+static unsigned char usage_pin[] = {0xb2,0xa9,0x4d,0x62,0xa5,0x2e,0x20,0x10,0xc9,0x39,0xba,0xfc,0xec,0x16,0x5c,0xb9,
+                                    0xbc,0x8b,0x0e,0x59,0xab,0xa4,0x0a,0xbe,0x38,0xcb,0x94,0xe0,0x57,0x1b,0xd6,0x04};
+// RFC 7677's exchange, sent by a server to a client it verified.
+#define NONCE "rOprNGfwEbeRWgbNEkqO"
+#define SCRAM_NONCE NONCE "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0"
+#define PROOF "c=biws,r=" SCRAM_NONCE ",p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ="
 
 static uint8_t verify(Word ctx, Word *result, Word *arg) {
     char pem[4096], leaf[4096], doc[4096], path[64];
@@ -611,7 +618,23 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
         assert(r.value == a.value && r.written == 1 && req[8] == receipt(0x100, 2));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
         receive(ctx, ok(halves), "ping");
-        send_text(ctx, halves.written, "reply");
+        if (!strcmp(want->leaf, "client-multi")) {
+            Buffer first = text("n,,n=user,r=" NONCE), none = {0};
+            Buffer last = text("r=" SCRAM_NONCE ",s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096");
+            Buffer bound = text("p=tls-server-end-point,,n=user,r=" NONCE);
+            Word other = seal(ctx, text("pencil"), "tls_send(alpha.test)");
+            Word good = seal(ctx, text("pencil"), "tls_send(beta.test)");
+            Word proof[] = {halves.written, other, (Word)&first, (Word)&last, (Word)&none, (Word)&none, 0,0,0};
+            assert(hirsel_core_host_io(ctx, 238, 0, proof, 0, 0).error == 1);
+            proof[1] = good;
+            proof[2] = (Word)&bound;
+            assert(hirsel_core_host_io(ctx, 238, 0, proof, 0, 0).error == 4);
+            proof[2] = (Word)&first;
+            Word pending = ok(hirsel_core_host_io(ctx, 238, 0, proof, 0, 0));
+            assert(!ok(hirsel_core_host_io(ctx, 238, pending, NULL, 3, 0)));
+            hirsel_core_secret_drop(ctx, other);
+            hirsel_core_secret_drop(ctx, good);
+        } else send_text(ctx, halves.written, "reply");
         hirsel_core_socket_drop(ctx, halves.written);
         hirsel_core_socket_drop(ctx, halves.value);
     }
@@ -647,14 +670,14 @@ static void present(Word ctx, uint16_t port) {
         assert(r.error == TLS(4 | want->alert<<8) && !b.len);
     } else {
         send_text(ctx, halves.written, "ping");
-        receive(ctx, ok(halves), "reply");
+        receive(ctx, ok(halves), strcmp(want->leaf, "client-multi") ? "reply" : PROOF);
     }
     hirsel_core_socket_drop(ctx, halves.written);
     hirsel_core_socket_drop(ctx, halves.value);
 }
 
-static Word narrow_client(Word ctx, char *pattern, Word low, Word high) {
-    Buffer names = text(pattern), digest = {client_pin, sizeof client_pin, 0};
+static Word narrow_client(Word ctx, char *pattern, Word low, Word high, unsigned char *pin) {
+    Buffer names = text(pattern), digest = {pin, 32, 0};
     Word row[15] = {4, (Word)&names, low, high, (Word)&digest};
     Buffer rules = {row, 1, 0};
     return ok(hirsel_core_host_io(ctx, 24, 2, &rules, 0, 0));
@@ -663,8 +686,9 @@ static Word narrow_client(Word ctx, char *pattern, Word low, Word high) {
 static void check_verified(Word ctx, Word listener, uint16_t port) {
     Value v = {8,8,8,0};
     client_nets[WHOLE] = 2;
-    client_nets[ADDRESS_ONLY] = narrow_client(ctx, "192.0.2.7", port, port);
-    client_nets[OTHER_PORT] = narrow_client(ctx, "*", 1, 1);
+    client_nets[ADDRESS_ONLY] = narrow_client(ctx, "192.0.2.7", port, port, client_pin);
+    client_nets[OTHER_PORT] = narrow_client(ctx, "*", 1, 1, client_pin);
+    client_nets[USAGE] = narrow_client(ctx, "beta.test", port, port, usage_pin);
     client_nets[PROVIDED] = ok(hirsel_core_provide_net(ctx, 128, 0));
     for (size_t i = 0; i < sizeof verified / sizeof *verified; i++) {
         want = &verified[i];
@@ -791,17 +815,19 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
 
 int main(void) {
     check_aes_dispatch();
-    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[5][11] = {
+    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[6][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,1},
         {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,0},
-        {8,0,0,(1UL<<16) | (65535UL<<32),(Word)"beta.test,192.0.2.7",19,1}
+        {8,0,0,(1UL<<16) | (65535UL<<32),(Word)"beta.test,192.0.2.7",19,1},
+        {8,0,0,(1UL<<16) | (65535UL<<32),(Word)"beta.test",9,1}
     };
     unsigned char pin[] = {0x92,0x4e,0xd5,0x61,0x7f,0x2b,0x56,0x74,0x9a,0x7b,0x1f,0x21,0x74,0xd9,0x51,0x09,
                            0xb7,0xd9,0xbd,0xde,0xa1,0x71,0x12,0x05,0x55,0x71,0xe7,0x14,0xf6,0xdc,0x7b,0x4e};
     memcpy((char *)rules[2]+49, pin, sizeof pin);
     memcpy((char *)rules[4]+49, client_pin, sizeof client_pin);
+    memcpy((char *)rules[5]+49, usage_pin, sizeof usage_pin);
     View names[] = {VIEW("tasks"), VIEW("server"), VIEW("net"), VIEW("bearer"),
                     VIEW("rng"), VIEW("mac"), VIEW("signer"), VIEW("root")};
     Binding rows[] = {
@@ -819,7 +845,7 @@ int main(void) {
     fixture("mac.key", mac, sizeof mac);
     fixture("signer.key", signer, sizeof signer);
     Word input[40] = {4194304, [5]=(1 << 9) | (1 << 1) | (1 << 3),
-                      [7]=(Word)grants, [8]=sizeof names / sizeof *names, [9]=(Word)rules, [10]=5,
+                      [7]=(Word)grants, [8]=sizeof names / sizeof *names, [9]=(Word)rules, [10]=6,
                       [16]=(Word)rows, [17]=SECRET_COUNT};
     bad_bindings(input, names, rows);
     assert(!hirsel_core_os_run(input, (Word)names, exercise));

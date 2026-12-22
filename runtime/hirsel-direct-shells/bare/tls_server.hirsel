@@ -406,8 +406,9 @@ fn tls_client_granted(ctx: u64, ask: u64, size: u64) -> bool noalloc {
     let name = ask + rt.offset_of(TlsVerified, name)
     let mut layer = net_layer(ctx, v.net)
     let input = rt.load64(config_of(ctx) + 48)
-    let mut more = live_network(ctx, v.net) && input != 0
-    let mut ok = more
+    let live = live_network(ctx, v.net)
+    let mut more = layer != 0 || live
+    let mut ok = !live || input != 0
     while ok && more {
         more = layer != 0
         let count = if more {
@@ -437,27 +438,28 @@ fn tls_client_granted(ctx: u64, ask: u64, size: u64) -> bool noalloc {
         }
         if more {
             layer = rt.load64(layer + 24)
+            more = layer != 0 || live
         }
     }
     ok
 }
 
+// `owner` is the root Net that accepted the socket on local `port`.
 @private_kernel
-fn tls_client_ask(ctx: u64, stream: u64, args: u64, ask: u64) -> Outcome noalloc {
+fn tls_client_ask(ctx: u64, owner: u64, port: u64, args: u64, ask: u64) -> Outcome noalloc {
     let v = rt.borrow_mut(TlsVerified, ask)
     let mode = rt.load64(args + 88)
     let text = rt.load64(args + 96)
-    let addr = rt.stack_alloc(40, 8)
     rt.zero(ask, bytes[TlsVerified])
     v.net = rt.load64(args + 72)
     v.roots = rt.load64(args + 80)
-    rt.store64(addr + 32, 32)
-    if !live_network(ctx, v.net)
+    v.port = port
+    if port == 0
         || mode > 1
-        || c.hirsel_core_host_getsockname(rt.borrow(TlsStream, stream).fd, addr, addr + 32) != 0 {
+        || net_root(ctx, v.net) != owner
+        || (owner == 2 && !live_network(ctx, v.net)) {
         denied()
     } else {
-        v.port = number(addr + 2, 2)
         if !tls_roots(v.roots, ask + rt.offset_of(TlsVerified, pin)) {
             tls_failure(3)
         } else if !tls_client_granted(ctx, ask, 0) {
@@ -738,6 +740,8 @@ fn tls_client_chain(io: u64, ask: u64, leaf: u64) -> u64 noalloc {
         }
     }
     if detail == 6 {
+        let top = rt.borrow_mut(TlsCert, last)
+        top.client = 1
         let loaded = tls_bundle(last, rt.load64(v.roots), rt.load64(v.roots + 8))
         let trusted = rt.borrow(TlsCert, last).trusted
         if !loaded || trusted == 2 {
@@ -996,6 +1000,7 @@ fn tls_negotiate(
             }
             if ask != 0 {
                 let v = rt.borrow(TlsVerified, ask)
+                s.server = 2
                 s.name_len = v.size
                 rt.copy(
                     a.stream + rt.offset_of(TlsStream, name),
@@ -1019,6 +1024,29 @@ fn tls_accept(ctx: u64, stream: u64, args: u64, site: u64, keys: u64) -> Outcome
     tls_complete(ctx, stream, args, site, keys, 0)
 }
 
+// The local port of an accepted socket, or zero. `stream` is a live TLS
+// stream or a served socket.
+@private_kernel
+fn tls_accepted_port(ctx: u64, stream: u64, owner: u64) -> u64 noalloc {
+    rt.store64(owner, 2)
+    if stream >> 63 != 0 {
+        let row = virtual_row(ctx, stream, 2, 4, owner)
+        if row == 0 {
+            0
+        } else {
+            rt.load16(row + 22)
+        }
+    } else {
+        let addr = rt.stack_alloc(40, 8)
+        rt.store64(addr + 32, 32)
+        if c.hirsel_core_host_getsockname(rt.borrow(TlsStream, stream).fd, addr, addr + 32) != 0 {
+            0
+        } else {
+            number(addr + 2, 2)
+        }
+    }
+}
+
 @private_kernel
 pub fn hirsel_core_tls_accept_verified_v2(
     ctx: u64,
@@ -1029,13 +1057,17 @@ pub fn hirsel_core_tls_accept_verified_v2(
     let ask = rt.stack_alloc(bytes[TlsVerified], 8)
     rt.store64(args + 64, 0)
     rt.zero(args + 104, 32)
+    let owner = rt.stack_alloc(8, 8)
+    let port = tls_accepted_port(ctx, stream, owner)
     let refusal = if tls_authorized(ctx, rt.load64(args + 16), 0, 0) {
-        tls_client_ask(ctx, stream, args, ask)
+        tls_client_ask(ctx, rt.load64(owner), port, args, ask)
     } else {
         denied()
     }
     if refusal.error != 0 {
-        tls_alert(stream, false, 80)
+        if stream >> 63 == 0 {
+            tls_alert(stream, false, 80)
+        }
         refusal
     } else {
         tls_complete(ctx, stream, args, site, 0, ask)
@@ -1078,7 +1110,7 @@ fn tls_complete(
         if n > 4096 {
             tls_failure(2)
         } else if stream >> 63 != 0 {
-            served_accept(ctx, stream, args, wire, n, site)
+            served_accept(ctx, stream, args, wire, n, site, ask)
         } else {
             let scalar = rt.stack_alloc(1824, 8)
             let scheme = tls_scalar(ctx, chain, key, scalar)
