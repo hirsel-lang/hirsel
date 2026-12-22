@@ -5192,8 +5192,9 @@ An image that designates a compiler worker is the exception: it runs under the s
 with these grants. A raw `./image` whose grants need it does not start ([launcher
 services](#launcher-services)). See [NET-11](net.md#net-11-name-resolution).
 
-On Linux `hirsel run` and `hirsel launcher run` pass their own `SSL_CERT_FILE` to the
-program, so its `System` roots are the ones a raw `./image` would read.
+`hirsel run` and `hirsel launcher run` give the program the caller's environment, except
+the names [no `Env` grant covers](#child-environments). Its `System` roots are the ones a
+raw `./image` would read. A replay gets none of it.
 
 ### Child environments
 

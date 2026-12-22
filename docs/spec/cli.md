@@ -49,6 +49,7 @@ installs a managed founder controller unit (`hirsel-fleet-control.service`) runn
 `hirsel host run` with `--external-controller` so `hirsel.service` waits on its
 `fleet.sock`. An external founder with `--fleet-listen` requires the bucket coordinates and
 sealed credentials in [Fleet founding](fleet.md#flt-3-control-place-fleet1-and-controller-takeover).
+Every `hirsel fleet dev` command needs `--state DIR`, a private directory you name. It has no default.
 For local development, `hirsel fleet dev start` accepts `--store-share-bytes N`, `--handler-bytes N`
 and `--max-connections N` for its loopback bucket. Each takes a positive integer.
 The defaults are 64 MiB for the Store, 16 connections, and the smaller of the
