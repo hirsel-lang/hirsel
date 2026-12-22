@@ -1093,20 +1093,51 @@ fn test_l96_memory_backup_admission_and_budget(
     deploy_result(close(take db))
 }
 
-// §15.6 "A repairing open". A Directory store's data pack A is damaged at
-// rest after the writer closed, so no resident copy survives. An open whose
-// plan lists no image, or only an image whose copy of A is gone, returns
-// `Corrupt` naming A and writes nothing: MANIFEST keeps its bytes. With an
-// image of this store taken before the damage, the open loads A from the
-// image, cuts once before returning, and so A is not listed, the damage set
-// is empty with one pack repaired, every row reads its hand-written value,
-// and a later open with no source succeeds.
-@test
-fn disk_test_repairing_open_from_image(
+// §15.6 "A repairing open". Packs a Directory store lists are damaged at rest
+// after the writer closed, so no resident copy survives. A plain open, or one
+// whose only image lost the last damaged pack too, returns `Corrupt` naming a
+// damaged pack and writes nothing: MANIFEST keeps its bytes. With an image of
+// this store taken before the damage, the open loads each pack from the image
+// and cuts once before returning, so no damaged pack is listed, the damage set
+// is empty with each pack repaired, every row reads its hand-written value,
+// and a later open with no source succeeds. The checkpoint index is derived
+// from the pages it lists, so its damage needs no copy in the image.
+type RepairVictim: key = DataVictim | ListVictim | IndexVictim
+
+fn repair_victim_pack(db: Db, victim: RepairVictim) -> u64 {
+    let locations = view manifest.pack_locations(disk_state(db).packs)
+    if let IndexVictim = victim {
+        return option.unwrap(locations.checkpoint).pack
+    }
+    let class = if let DataVictim = victim {
+        0u8
+    } else {
+        2u8
+    }
+    let mut cursor = std.omap.range(locations.packs.values, Unbounded, Unbounded)
+    while let Some((seq, pack)) = std.omap.next(mut cursor) forever {
+        if pack.class == class && pack.live != 0 {
+            return seq
+        }
+    }
+    fail("the store must list a pack of the damaged class")
+}
+
+// Flips one byte halfway through the index, which its root node does not cover.
+fn repair_damage_index(path: Dir, seq: u64) -> Result[(), Error] waits {
+    let name = failure_result_from_rep(manifest.paged_pack_path(seq))?
+    let mut raw = failure_result_from_rep(manifest.disk_read_paged_file(path, name, 67108864))?
+    let middle = list.len(raw) / 2
+    raw[middle] = raw[middle] ^ 1u8
+    failure_result_from_rep(manifest.disk_write_synced(path, name, raw))
+}
+
+fn repairing_open_case(
     d: Dir,
     c: Clock,
     r: Random,
     tasks: Tasks,
+    victims: List[RepairVictim],
 ) -> Result[(), Error] waits {
     let path = disk_test_directory(d)
     let mut options = result.unwrap(bind_settings(Directory, 2147483648u64, default_settings()))
@@ -1116,50 +1147,87 @@ fn disk_test_repairing_open_from_image(
     let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
     scrub_fill(mut db, t, 2000, 0)?
     let _ = checkpoint(mut db)?
-    let (a, _) = repair_listing(db, path)?
-    let a_name = failure_result_from_rep(manifest.paged_pack_path(a))?
+    let mut packs: List[u64] = list.new()
+    let mut names: List[String] = list.new()
+    let mut needs_copy = false
+    for victim in victims {
+        let seq = repair_victim_pack(db, victim)
+        list.push(mut packs, seq)
+        list.push(mut names, failure_result_from_rep(manifest.paged_pack_path(seq))?)
+        needs_copy = needs_copy || victim != IndexVictim
+    }
+    let last = clone(names[list.len(names) - 1])
     let (take good_src, good_ledger) = l89s_seal_repair_source(mut db, d, r, None)?
     let (
         take lacking_src,
         lacking_ledger,
-    ) = l89s_seal_repair_source(mut db, d, r, Some(clone(a_name)))?
+    ) = l89s_seal_repair_source(mut db, d, r, Some(clone(last)))?
     close(take db)?
-    let _ = repair_damage_first_frame(path, a)?
+    for i in 0 .. list.len(victims) {
+        if let IndexVictim = victims[i] {
+            repair_damage_index(path, packs[i])?
+        } else {
+            let _ = repair_damage_first_frame(path, packs[i])?
+        }
+    }
     let before = failure_result_from_rep(manifest.read_page_manifest_bytes(path))?
-    // 1. No repair source -> Corrupt naming A, writes nothing.
+    // 1. No repair source -> Corrupt naming a damaged pack, writes nothing.
     match open_funded_with_repair(tasks, path, c, r, clone(options), list.new()) {
-        Error(Corrupt(fault)) if fault.file == a_name => (),
-        _ => fail("without a verifying copy the open must refuse naming the damaged pack"),
+        Error(Corrupt(fault)) if list.contains(names, fault.file) => (),
+        _ => fail("without a repair source the open must refuse naming a damaged pack"),
     }
     if failure_result_from_rep(manifest.read_page_manifest_bytes(path))? != before {
         fail("a refused repairing open must write nothing")
     }
-    // 2. Sealed backup lacking pack A -> Corrupt naming A, writes nothing, 0 charges left.
-    let mut offered_lacking: List[RepairSource] = list.new()
-    list.push(mut offered_lacking, take lacking_src)
-    match open_funded_with_repair(tasks, path, c, r, clone(options), take offered_lacking) {
-        Error(Corrupt(fault)) if fault.file == a_name => (),
-        _ => fail("without a verifying copy the open must refuse naming the damaged pack"),
+    let source = if needs_copy {
+        // 2. Sealed backup lacking the pack -> Corrupt naming it, writes nothing, 0 charges left.
+        let mut offered_lacking: List[RepairSource] = list.new()
+        list.push(mut offered_lacking, take lacking_src)
+        match open_funded_with_repair(tasks, path, c, r, clone(options), take offered_lacking) {
+            Error(Corrupt(fault)) if fault.file == last => (),
+            _ => fail("without a verifying copy the open must refuse naming the damaged pack"),
+        }
+        if failure_result_from_rep(manifest.read_page_manifest_bytes(path))? != before
+            || l89s_count_entries(lacking_ledger) != 0 {
+            fail("a refused repairing open must write nothing and leave zero ledger charges")
+        }
+        take good_src
+    } else {
+        take lacking_src
     }
-    if failure_result_from_rep(manifest.read_page_manifest_bytes(path))? != before
+    // 3. The usable backup repairs every damaged pack and leaves zero charges.
+    let Image(image, take grant) = take source
+    let status = repair_open(tasks, path, image, take grant, c, r)?
+    if status.damaged != 0
+        || status.repaired != list.len(victims)
+        || l89s_count_entries(good_ledger) != 0
         || l89s_count_entries(lacking_ledger) != 0 {
-        fail("a refused repairing open must write nothing and leave zero ledger charges")
-    }
-    // 3. Sealed backup holding pack A -> repairs A via range read, leaves zero charges.
-    let Image(good_dir, take good_grant) = take good_src
-    let status = repair_open(tasks, path, good_dir, take good_grant, c, r)?
-    if status.damaged != 0 || status.repaired != 1 || l89s_count_entries(good_ledger) != 0 {
-        fail("the repairing open must repair exactly the damaged pack and release its charges")
+        fail("the repairing open must repair exactly the damaged packs and release its charges")
     }
     let mut reopened = open_funded(tasks, path, c, r, options)?
-    if repair_listed(reopened, a) {
-        fail("the repairing open must cut the damaged pack out of the listing")
+    for seq in packs {
+        if repair_listed(reopened, seq) {
+            fail("the repairing open must cut the damaged pack out of the listing")
+        }
     }
     let again = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_u64())?
     if !repair_rows_are(reopened, again, 2000, 0)? {
         fail("after the repairing open a plain open must read every row")
     }
     close(take reopened)
+}
+
+@test
+fn disk_test_repairing_open_from_image(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    repairing_open_case(d, c, r, tasks, [DataVictim])?
+    repairing_open_case(d, c, r, tasks, [ListVictim])?
+    repairing_open_case(d, c, r, tasks, [IndexVictim])?
+    repairing_open_case(d, c, r, tasks, [IndexVictim, ListVictim, DataVictim])
 }
 
 fn recipe_law_offer(

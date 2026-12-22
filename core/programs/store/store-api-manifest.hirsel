@@ -75,15 +75,22 @@ fn load_listed_pack(
     ],
     mut repaired: Map[u64, ()],
 ) -> Result[manifest.LoadedPack, Error] waits {
-    let fault = match manifest.disk_load_page_pack(d, store_key_to_rep(id), seq, pack, next_stamp) {
+    let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+    let fault: types.Failure = match manifest.disk_load_page_pack(
+        d,
+        store_key_to_rep(id),
+        seq,
+        pack,
+        next_stamp,
+    ) {
         Ok(take loaded) => return Ok(take loaded),
-        Error(Corrupt(take fault)) => take fault,
+        Error(Corrupt(take fault)) => Corrupt(take fault),
+        Error(Io(NotFound)) if list.len(images) != 0 => format.disk_fault(path, 0, Absent),
         Error(take other) => return Error(failure_from_rep(take other)),
     }
     let Some(read_file) = read_pack_file else {
-        return Error(failure_from_rep(Corrupt(take fault)))
+        return Error(failure_from_rep(take fault))
     }
-    let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
     let limit = if pack.class == 0 {
         manifest.PAGE_LIMIT
     } else {
@@ -110,50 +117,86 @@ fn load_listed_pack(
             }
         }
     }
-    Error(failure_from_rep(Corrupt(take fault)))
+    Error(failure_from_rep(take fault))
 }
 
+// The first image's copy of class-2 pack `seq` that passes the pack check with a
+// frame at each of `offsets`, and holds `page` when the walk names one. The
+// MANIFEST does not list a class-2 pack's frame count, so the length the
+// backup's signed manifest gives bounds the read.
+fn load_list_pack_copy(
+    id: types.StoreKey,
+    seq: u64,
+    next_stamp: u64,
+    offsets: List[u64],
+    page: Option[page_layout.PagePtr],
+    images: List[RepairSource],
+    read_pack_file: Option[
+        fn(Dir, BackupOpen, String, u64) -> Result[Option[Bytes], manifest.BackupOpError] waits,
+    ],
+) -> Result[Option[(Bytes, pages.PagePack)], types.Failure] waits {
+    let Some(read_file) = read_pack_file else {
+        return Ok(None)
+    }
+    let path = manifest.paged_pack_path(seq)?
+    for source in images {
+        let Image(image, grant) = source
+        let Ok(
+            Some(take raw),
+        ) = read_file(image, grant, clone(path), 18446744073709551615u64) else {
+            continue
+        }
+        let Ok(
+            checked,
+        ) = manifest.check_list_pack_bytes(path, id, seq, next_stamp, offsets, raw) else {
+            continue
+        }
+        if let Some(ptr) = page {
+            if let Error(_) = list_page_in_copy(path, id, ptr, raw) {
+                continue
+            }
+        }
+        return Ok(Some((take raw, checked)))
+    }
+    Ok(None)
+}
+
+fn list_page_in_copy(
+    path: String,
+    id: types.StoreKey,
+    ptr: page_layout.PagePtr,
+    raw: Bytes,
+) -> Result[page_layout.Image, types.Failure] {
+    let width: u64 = int.widen(ptr.len)
+    if ptr.offset > list.len(raw) || 16 + width > list.len(raw) - ptr.offset {
+        return Error(format.disk_fault(path, ptr.offset, Malformed))
+    }
+    let wire = types.copied(list.slice(raw, ptr.offset, ptr.offset + 16 + width))?
+    manifest.decode_list_page(path, id, ptr, take wire)
+}
+
+// `index` is the MANIFEST's checkpoint index, or None when a repairing open
+// found it damaged: list pages are then checked against their own pointers. A
+// class-2 pack that fails is read from `images`, as `load_listed_pack` reads a
+// data pack.
 fn directory_list_roots(
     d: Dir,
     id: StoreId,
     page_record: manifest.PageManifest,
-    indexed_inventory: bool,
-) -> Result[manifest.ListedPages, Error] waits {
-    let mut reader: Option[manifest.CheckpointReader] = if indexed_inventory {
-        if let Some(root) = page_record.checkpoint {
-            Some(
-                failure_result_from_rep(manifest.open_checkpoint_reader(
-                    d,
-                    store_key_to_rep(id),
-                    root,
-                    page_record.next_stamp,
-                ))?,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    }
-    let lists = directory_list_roots_with_reader(d, id, page_record, mut reader)?
-    if let Some(take opened) = take reader {
-        failure_result_from_rep(manifest.close_checkpoint_reader(take opened))?
-    }
-    Ok(take lists)
-}
-
-fn directory_list_roots_with_reader(
-    d: Dir,
-    id: StoreId,
-    page_record: manifest.PageManifest,
+    index: Option[page_layout.CheckpointRoot],
     mut reader: Option[manifest.CheckpointReader],
+    images: List[RepairSource],
+    read_pack_file: Option[
+        fn(Dir, BackupOpen, String, u64) -> Result[Option[Bytes], manifest.BackupOpError] waits,
+    ],
+    mut repaired: Map[u64, ()],
 ) -> Result[manifest.ListedPages, Error] waits {
+    let mut copies: Map[u64, Bytes] = map.new()
     let graph = manifest.PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
     // A Directory inventory can still list class-3/4 packs after demotion.
     // The graph walk checks the residency of each reachable collection.
     let mut lists = manifest.empty_listed_pages(true, take graph)
     let mut final_item: Option[u64] = None
-    let checkpoint = page_record.checkpoint
     let mut directory = d
     let read_list = scoped fn(
         mut dir: Dir,
@@ -163,10 +206,39 @@ fn directory_list_roots_with_reader(
         if let Some(mut source) = reader {
             return manifest.reader_list_page(mut source, ptr)
         }
-        if let Some(root) = checkpoint {
-            return manifest.indexed_list_page(dir, store, root, ptr)
+        let path = manifest.paged_pack_path(ptr.pack)?
+        if let Some(raw) = map.get(copies, ptr.pack) {
+            let image = list_page_in_copy(path, store, ptr, raw)?
+            return Ok((take path, take image))
         }
-        manifest.read_list_page(mut dir, store, ptr)
+        let read = if let Some(root) = index {
+            manifest.indexed_list_page(dir, store, root, ptr)
+        } else {
+            manifest.read_list_page(mut dir, store, ptr)
+        }
+        let fault = match take read {
+            Error(Corrupt(take fault)) => take fault,
+            take other => return take other,
+        }
+        let Some(
+            (take raw, _),
+        ) = load_list_pack_copy(
+            store,
+            ptr.pack,
+            page_record.next_stamp,
+            [ptr.offset],
+            Some(ptr),
+            images,
+            read_pack_file,
+        )? else {
+            return Error(Corrupt(take fault))
+        }
+        let image = list_page_in_copy(path, store, ptr, raw)?
+        types.capacity(map.try_reserve(mut copies, 1))?
+        map.insert(mut copies, ptr.pack, take raw)
+        types.capacity(map.try_reserve(mut repaired, 1))?
+        map.insert(mut repaired, ptr.pack, ())
+        Ok((take path, take image))
     }
     failure_result_from_rep(manifest.read_page_list(
         mut directory,
@@ -220,14 +292,44 @@ fn directory_list_roots_with_reader(
                 return Error(failure_from_rep(format.disk_fault("MANIFEST", 72, Malformed)))
             }
             take item
+        } else if let Some(raw) = map.get(copies, seq) {
+            let path = failure_result_from_rep(manifest.paged_pack_path(seq))?
+            failure_result_from_rep(manifest.check_list_pack_bytes(
+                path,
+                store_key_to_rep(id),
+                seq,
+                page_record.next_stamp,
+                pack,
+                raw,
+            ))?
         } else {
-            failure_result_from_rep(journal.check_list_pack(
+            match journal.check_list_pack(
                 d,
                 store_key_to_rep(id),
                 seq,
                 page_record.next_stamp,
                 pack,
-            ))?
+            ) {
+                Error(Corrupt(take fault)) => {
+                    let Some(
+                        (_, copied),
+                    ) = failure_result_from_rep(load_list_pack_copy(
+                        store_key_to_rep(id),
+                        seq,
+                        page_record.next_stamp,
+                        pack,
+                        None,
+                        images,
+                        read_pack_file,
+                    ))? else {
+                        return Error(failure_from_rep(Corrupt(take fault)))
+                    }
+                    failure_result_from_rep(types.capacity(map.try_reserve(mut repaired, 1)))?
+                    map.insert(mut repaired, seq, ())
+                    copied
+                },
+                take other => failure_result_from_rep(take other)?,
+            }
         }
         failure_result_from_rep(types.capacity(map.try_reserve(mut lists.packs, 1)))?
         map.insert(mut lists.packs, seq, checked)
@@ -248,19 +350,46 @@ fn walk_directory_repairing(
     ],
     mut repaired: Map[u64, ()],
 ) -> Result[manifest.ValidatedPageManifest, Error] waits {
-    if let Some(index) = page_record.checkpoint {
+    let mut index = page_record.checkpoint
+    if let Some(root) = page_record.checkpoint {
         if walk_cold {
             failure_result_from_rep(manifest.scrub_checkpoint_index(
                 d,
                 store_key_to_rep(id),
-                index,
+                root,
                 settled.below,
             ))?
+        } else if list.len(images) != 0 {
+            // Every index node, but no frame: the opening cut inherits rows
+            // from an index that passes and derives a new one otherwise.
+            match manifest.scrub_checkpoint_index(
+                d,
+                store_key_to_rep(id),
+                root,
+                18446744073709551615u64,
+            ) {
+                Error(Corrupt(_)) => {
+                    failure_result_from_rep(types.capacity(map.try_reserve(mut repaired, 1)))?
+                    map.insert(mut repaired, root.pack, ())
+                    index = None
+                },
+                take other => failure_result_from_rep(take other)?,
+            }
         } else {
-            failure_result_from_rep(manifest.check_checkpoint_root(d, store_key_to_rep(id), index))?
+            failure_result_from_rep(manifest.check_checkpoint_root(d, store_key_to_rep(id), root))?
         }
     }
-    let lists = directory_list_roots(d, id, page_record, false)?
+    let mut reader: Option[manifest.CheckpointReader] = None
+    let lists = directory_list_roots(
+        d,
+        id,
+        page_record,
+        index,
+        mut reader,
+        images,
+        read_pack_file,
+        mut repaired,
+    )?
     let mut data: Map[u64, manifest.LoadedPack] = map.new()
     for (seq, pack) in lists.packs {
         if pack.class != 2 && seq < settled.below {
@@ -458,7 +587,16 @@ fn select_page_manifest_repairing(
                     page_record.next_stamp,
                 ))?,
             )
-            let lists = directory_list_roots_with_reader(d, id, page_record, mut reader)?
+            let lists = directory_list_roots(
+                d,
+                id,
+                page_record,
+                Some(index),
+                mut reader,
+                images,
+                None,
+                mut repaired,
+            )?
             note_open_event(diagnostics, WakePhase(WAKE_STORE_MANIFEST_DECODED))
             let prefix = select_directory_prefix(d, id, page_record.first_live, c, poll_ns)?
             let _ = failure_result_from_rep(catalog.stamp_after(prefix.high_stamp))?

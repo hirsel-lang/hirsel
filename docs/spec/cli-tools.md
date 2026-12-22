@@ -299,7 +299,7 @@ Directory Store commands grant the installed `store_tool` the source and destina
 | `hirsel store verify DIR --release EXE` | on a copy, declares the release's schema, scrubs, and checks every Public index against its table under the release's extractors; prints each changed revision, fault and wrong entry; changes nothing |
 | `hirsel store scrub DIR` | checks the stopped Directory in place under LOCK. Prints the pack bytes, reachable pages and journal bytes examined on success. A corrupt file gives its name and offset and exit 1. A held writer gives exit 75. |
 | `hirsel store repair DIR --release EXE` | on DIR itself: demotes each index with a wrong entry and builds every index to the end; refuses while a deploy's export lease is held |
-| `hirsel store repair DIR --from SRC --custody C [--pointer POINTER]` | on DIR itself: a repairing open with the sealed backup `SRC` read under `C`'s restore grant (and optional `--pointer`) as its source, then close; prints `repair N packs`, and exits nonzero with the fault when `SRC` holds no verifying copy of a damaged pack (STORE-SPEC §15.6) |
+| `hirsel store repair DIR --from SRC --custody C [--pointer POINTER]` | on DIR itself: a repairing open with the sealed backup `SRC` read under `C`'s restore grant (and optional `--pointer`) as its source, then close; prints `repair N packs`, and exits nonzero with the fault when `SRC` holds no verifying copy of a damaged pack; a damaged checkpoint index is rebuilt and needs no copy (STORE-SPEC §15.6) |
 
 For an explicit host-wide context, the pinned operator session takes the same restore
 source, selector and destination. The source and destination are absolute paths on
