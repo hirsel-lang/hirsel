@@ -212,118 +212,240 @@ const LAUNCH_GRANT_FNS: String =
     #|}
     #|
 
-// CONC-3. A named function and a literal both need a plain callable context.
-// In particular, inferring the literal as scoped would let it borrow its parent.
+pub fn spawn_call(m: source.syntax.Module, expr: u32) -> Option[u32] {
+    let (q, op) = handle_call_target(m, expr)?
+    if spelled(m, q, "task") && spawn_use(m.source, source.syntax.token(m, op).span) != 0 { Some(op) } else { None }
+}
+
+pub fn spawn_inputs(args: source.syntax.Range, dedicated: bool) -> source.syntax.Range {
+    let first = if dedicated { 3u32 } else { 2u32 }
+    source.syntax.Range(start: args.start + first, len: args.len - first - 1)
+}
+
+pub fn task_payload(tys: List[types.TypeRow], worker: u32) -> u32 {
+    let types.CallableOf(params: ps, ..) = tys[int.widen(worker)] else { return types.NO_TYPE }
+    if ps == types.NO_TYPE { return types.UNIT }
+    let types.TupleOf(head: x, rest: tail) = tys[int.widen(ps)] else { return types.NO_TYPE }
+    if tail == types.NO_TYPE { x } else { ps }
+}
+
+fn task_input_bound(m: source.syntax.Module, mut c: Ctx, a: source.syntax.Arg, x: u32, bound: String) -> Result[(), Refusal] {
+    let mut seen: List[u32] = ir.empty_list()
+    if !has_bound(m, mut c, x, bound, mut seen) {
+        let at = if a.mode == source.syntax.TAKE { guard_mode_token(m, a.value) } else { token_of(m, a.value) }
+        let mut r = refuse(m, at, "CONC-2", ir.cat2("a task input must be ", bound))
+        compare_constraint(m, c, mut r, x, ir.dup(bound))
+        return Error(take r)
+    }
+    Ok(())
+}
+
 fn task_spawn(
     m: source.syntax.Module,
     mut c: Ctx,
     n: u32,
     args: source.syntax.Range,
+    want: u32,
+    ok_hint: u32,
     explicit: Option[(source.syntax.Range, u32)],
 ) -> Result[u32, Refusal] {
     let dedicated = spelled(m, n, "spawn_unit_on")
-    let budget = if dedicated {
-        2u64
-    } else {
-        1u64
+    let unit = dedicated || spelled(m, n, "spawn_unit")
+    let attempt = unit || spelled(m, n, "try_spawn")
+    let budget = if dedicated { 2u64 } else { 1u64 }
+    let last = int.widen::[u32, u64](args.len)
+    if last < budget + 2 {
+        return Error(refuse(m, n, "CONC-3", "expected a task budget, inputs and a final worker"))
     }
-    arity(m, n, args, budget + 3)?
+    arity(m, n, args, last)?
     no_alloc(m, c, n)?
     let _ = plain_arg(m, mut c, args, 0, types.TASKS)?
-    if dedicated {
-        let _ = plain_arg(m, mut c, args, 1, types.CORES)?
-    }
+    if dedicated { let _ = plain_arg(m, mut c, args, 1, types.CORES)? }
     let _ = plain_arg(m, mut c, args, budget, types.U64)?
-    let body = arg(m, args, budget + 2).value
-    let mut input = types.NO_TYPE
-    let mut result = types.NO_TYPE
-    let mut generic_f = NONE
-    if let Some((r, at)) = explicit {
-        if r.len != 2 {
-            return Error(refuse(m, at, "LANG-12", "expected two type arguments"))
+    let inputs = spawn_inputs(args, dedicated)
+    let count: u64 = int.widen(inputs.len)
+    let body = arg(m, args, last - 1).value
+    let at = token_of(m, body)
+    let hint = if attempt {
+        match types.result_parts(c.tys, want) { Some((ok, _)) => ok, None => ok_hint }
+    } else { want }
+    let mut result = match c.tys[int.widen(hint)] { types.TaskOf(r) => r, _ => types.NO_TYPE }
+    let mut params: List[u32] = ir.empty_list()
+    let mut modes: List[u8] = ir.empty_list()
+    let mut actual = types.NO_TYPE
+    let mut inferred = false
+    if let Some((r, mark)) = explicit {
+        if r.len != inputs.len + 1 {
+            return Error(refuse(m, mark, "LANG-12", "expected one type per task input and the result type"))
         }
-        input = type_argument(m, mut c, c.unit, m.type_args[low(r)])?
-        result = type_argument(m, mut c, c.unit, m.type_args[low(r) + 1])?
-    } else if let Some(f) = named_function(m, c, body)? {
+        for i in low(r) .. high(r) - 1 {
+            ir.push(mut params, type_argument(m, mut c, c.unit, m.type_args[i])?)
+        }
+        result = type_argument(m, mut c, c.unit, m.type_args[high(r) - 1])?
+    }
+    if let Some(f) = named_function(m, c, body)? {
         let i: u64 = int.widen(f)
-        if m.functions[i].generics.len == 0 {
-            if list.len(c.signatures[i].params) == 1 {
-                input = c.signatures[i].params[0]
+        let def = m.functions[i]
+        worker_arity(m, at, inputs, int.widen(def.params.len))?
+        if let Some(r) = def.result {
+            if anchored_within(m, r) || !list.is_empty(result_regions(m, def)?) {
+                return Error(refuse(m, at, "CONC-2", "a task cannot return a borrow"))
             }
-            result = c.signatures[i].result
-        } else {
-            generic_f = f
+        }
+        for j in low(def.params) .. high(def.params) {
+            ir.push(mut modes, m.params[j].mode)
+        }
+        if explicit == None {
+            if def.generics.len == 0 {
+                if c.inspection.enabled { require_header(mut c, i)? }
+                params = ir.dup(c.signatures[i].params)
+                result = c.signatures[i].result
+            } else {
+                result = generic_call(m, mut c, body, f, at, inputs, result, types.NO_TYPE, None)?
+                inferred = true
+                for j in low(inputs) .. high(inputs) {
+                    ir.push(mut params, c.types[int.widen(m.args[j].value.index)])
+                }
+            }
         }
     } else if let Closure(params: ps, result: r, ..) = source.syntax.expr(m, body) {
-        if ps.len == 1 {
-            let p = m.params[low(ps)]
-            input = match source.syntax.type_expr_of(m, p.ty) {
-                Inferred(..) => types.NO_TYPE,
-                _ => literal_parameter(m, mut c, p)?,
+        worker_arity(m, at, inputs, int.widen(ps.len))?
+        if let Some(t) = r {
+            if anchored_within(m, t) { return Error(refuse(m, at, "CONC-2", "a task cannot return a borrow")) }
+        }
+        for j in low(ps) .. high(ps) {
+            let p = m.params[j]
+            ir.push(mut modes, p.mode)
+            if explicit == None {
+                let t = match source.syntax.type_expr_of(m, p.ty) {
+                    Inferred(..) => types.NO_TYPE,
+                    _ => literal_parameter(m, mut c, p)?,
+                }
+                ir.push(mut params, t)
             }
         }
-        result = match r {
-            Some(t) => resolve_type(m, mut c, c.unit, t)?,
-            None => types.UNIT,
+        if explicit == None {
+            result = match r { Some(t) => closure_result_type(m, mut c, t)?, None => types.UNIT }
         }
-    }
-    let unit = dedicated || spelled(m, n, "spawn_unit")
-    let bound = if unit {
-        "cross"
     } else {
-        "send"
-    }
-    let x = handle_input(m, mut c, args, budget + 1, input)?
-    let mut seen: List[u32] = ir.empty_list()
-    if !has_bound(m, mut c, x, bound, mut seen) {
-        let a = arg(m, args, budget + 1)
-        let at = if a.mode == source.syntax.TAKE {
-            guard_mode_token(m, a.value)
-        } else {
-            token_of(m, a.value)
+        actual = plain_arg(m, mut c, args, last - 1, types.NO_TYPE)?
+        let Some((take ps, r)) = types.callable_parts(c.tys, actual) else {
+            return Error(refuse(m, at, "CONC-3", "expected a plain task worker as the last argument"))
         }
-        let mut r = refuse(m, at, "CONC-2", ir.cat2("a task input must be ", bound))
-        compare_constraint(m, c, mut r, x, take bound)
-        return Error(take r)
-    }
-    if generic_f != NONE {
-        result = generic_task_result(m, mut c, generic_f, x, token_of(m, body))?
-    }
-    let mut actual = types.NO_TYPE
-    if result == types.NO_TYPE {
-        actual = plain_arg(m, mut c, args, budget + 2, types.NO_TYPE)?
-        let Some((_, r)) = types.callable_parts(c.tys, actual) else {
-            return Error(refuse(m, token_of(m, body), "CONC-3", "expected a task function"))
+        worker_arity(m, at, inputs, list.len(ps))?
+        if explicit == None {
+            params = take ps
+            result = r
         }
-        result = r
+        modes = types.callable_modes(c.tys, actual)
     }
-    let want = callable(
-        m,
-        mut c,
-        n,
-        source.syntax.PLAIN,
-        [x],
-        [source.syntax.TAKE],
-        result,
-        true,
-        false,
-    )?
+    let bound = if unit { "cross" } else { "send" }
+    for i in 0u64 .. count {
+        let a = arg(m, inputs, i)
+        let x = if inferred {
+            check_handle_move(m, c, a, params[i])?
+            params[i]
+        } else { handle_input(m, mut c, inputs, i, params[i])? }
+        task_input_bound(m, mut c, a, x, bound)?
+        params[i] = x
+        if modes[i] != source.syntax.PLAIN || owning_type(m, c, x) {
+            modes[i] = source.syntax.TAKE
+        }
+    }
+    let worker = callable(m, mut c, at, source.syntax.PLAIN, params, modes, result, true, false)?
     if actual == types.NO_TYPE {
-        let _ = passed(m, mut c, args, budget + 2, want)?
+        let _ = passed(m, mut c, args, last - 1, worker)?
     } else {
-        expect(m, c, body, actual, want)?
+        expect(m, c, body, actual, worker)?
     }
     let handle = intern(mut c, types.TaskOf(result))
-    handle_bound(m, mut c, n, handle)?
+    handle_bound(m, mut c, at, handle)?
     if unit {
-        let mut rseen: List[u32] = ir.empty_list()
-        if !has_bound(m, mut c, result, "cross", mut rseen) {
-            return Error(refuse(m, n, "CONC-2", "a task result must be cross"))
+        let mut seen: List[u32] = ir.empty_list()
+        if !has_bound(m, mut c, result, "cross", mut seen) {
+            return Error(refuse(m, at, "CONC-2", "a task result must be cross"))
         }
     }
-    if spelled(m, n, "try_spawn") || unit {
-        let back = pair_of(mut c, types.CAPACITY, x)
+    if attempt {
+        let back = pair_of(mut c, types.CAPACITY, task_payload(c.tys, worker))
         return Ok(res_of(mut c, handle, back))
     }
     Ok(handle)
+}
+
+fn worker_arity(m: source.syntax.Module, at: u32, inputs: source.syntax.Range, count: u64) -> Result[(), Refusal] {
+    let found: u64 = int.widen(inputs.len)
+    if found != count {
+        let site = if found > count { token_of(m, arg(m, inputs, count).value) } else { at }
+        let suffix = if count == 1 { " input, found " } else { " inputs, found " }
+        return Error(refuse(m, site, "CONC-3", ir.cat4("the worker expects ", ir.int_text(count), suffix, ir.int_text(found))))
+    }
+    Ok(())
+}
+
+fn spawn_value_name(name: String, modes: List[u8]) -> String {
+    let mut out = ir.cat3("task_", name, "_")
+    for mode in modes {
+        string.push(mut out, if mode == source.syntax.TAKE { "t" } else { "p" })
+    }
+    take out
+}
+
+fn spawn_value_source(m: source.syntax.Module, uses: u64) -> String {
+    let mut out = ir.empty_text()
+    let mut seen: Map[String, bool] = map.new()
+    let names: List[String] = ["spawn", "try_spawn", "spawn_unit", "spawn_unit_on"]
+    for ty in m.types {
+        let FnType(params: ps, ..) = ty else { continue }
+        if ps.len < 3 { continue }
+        let Named(name: t, ..) = source.syntax.type_expr_of(m, m.params[low(ps)].ty) else { continue }
+        if !spelled(m, t, "Tasks") { continue }
+        let mut modes: List[u8] = ir.empty_list()
+        for i in low(ps) .. high(ps) { ir.push(mut modes, m.params[i].mode) }
+        for k in 0u64 .. list.len(names) {
+            if (uses & (1u64 << (27 + k))) == 0 { continue }
+            let start = if k == 3 { 3u64 } else { 2u64 }
+            if list.len(modes) <= start { continue }
+            let key = spawn_value_name(names[k], modes)
+            if ir.map_contains(seen, key) { continue }
+            ir.map_insert(mut seen, ir.dup(key), true)
+            let bound = if k < 2 { "send" } else { "cross" }
+            let mut types_text = ir.cat2("F, R: ", bound)
+            let mut params = if k == 3 { "t: Tasks, c: Cores, n: u64" } else { "t: Tasks, n: u64" }
+            let mut args = if k == 3 { "t, c, bytes n" } else { "t, bytes n" }
+            let mut payload = ir.empty_text()
+            for j in start .. list.len(modes) - 1 {
+                let mode = if modes[j] == source.syntax.TAKE { "take " } else { "" }
+                let index = ir.int_text(j)
+                put4(mut types_text, ", X", index, ": ", bound)
+                put4(mut params, ", ", mode, "x", index)
+                put2(mut params, ": X", index)
+                put4(mut args, ", ", mode, "x", index)
+                if j != start { string.push(mut payload, ", ") }
+                put2(mut payload, "X", index)
+            }
+            if list.len(modes) != start + 2 { payload = ir.cat3("(", payload, ")") }
+            let ret = if k == 0 { "Task[R]" } else { ir.cat3("Result[Task[R], (Capacity, ", payload, ")]") }
+            put4(mut out, "\nfn ", key, "[", types_text)
+            put4(mut out, "](", params, ", worker: F) -> ", ret)
+            put4(mut out, " { task.", names[k], "(", args)
+            string.push(mut out, ", worker) }\n")
+        }
+    }
+    take out
+}
+
+fn spawn_value(
+    m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId, n: u32, want: u32,
+) -> Result[u32, Refusal] {
+    let why = "a task spawn value requires a fixed callable signature"
+    let Some((params, _)) = types.callable_parts(c.tys, want) else { return Error(refuse(m, n, "CONC-3", take why)) }
+    let modes = types.callable_modes(c.tys, want)
+    let name = spawn_value_name(token_text(m, n), modes)
+    let Some(host) = host_unit(m) else { return Error(refuse(m, n, "CONC-3", take why)) }
+    let Some(f) = sibling_function(m, host, name) else { return Error(refuse(m, n, "CONC-3", take why)) }
+    if types.callable_scope(c.tys, params[list.len(params)-1]) != Some(source.syntax.PLAIN) {
+        return Error(refuse(m, n, "CONC-3", "the last parameter must be a plain task worker"))
+    }
+    function_value(m, mut c, e, f, n, want)
 }

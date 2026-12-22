@@ -875,3 +875,180 @@ fn embedded_leaves_write_list_elements_through_their_mut_parameters() {
         assert(past.result == None && past.leaked == 0)
     }
 }
+
+@test
+fn spawn_worker_parameters_fix_each_input() -> Result[(), ()] {
+    let source =
+        #|fn same[T: send](take left: T, take right: T) -> T { left }
+        #|fn none() -> u64 { 4 }
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    let zero = task.spawn(t, bytes 4096, none)
+        #|    let pair = task.spawn(t, bytes 4096, (1u8, 2u8), fn(take p: (u8, u8)) -> u8 { p.1 })
+        #|    let many = task.spawn(t, bytes 4096, 1u32, 3, same)
+        #|    let lit = task.try_spawn(t, bytes 4096, 1u8, 2u32, fn(a, b) -> u32 { int.widen(a) + b })
+        #|    assert(result.unwrap(task.join(take zero)) == 4)
+        #|    assert(result.unwrap(task.join(take pair)) == 2)
+        #|    assert(result.unwrap(task.join(take many)) == 1)
+        #|    assert(result.unwrap(task.join(result.unwrap(take lit))) == 3)
+        #|    Ok(())
+        #|}
+        #|
+    task_root_lowers(source)?
+    assert(checked(swap(source, "3, same", "3u8, same")) == Error("expected u32, found u8"))
+    assert(
+        checked(swap(source, "3, same", "same")) == Error("the worker expects 2 inputs, found 1"),
+    )
+    assert(
+        checked(swap(source, "(1u8, 2u8)", "1u8, 2u8"))
+            == Error("the worker expects 1 input, found 2"),
+    )
+    assert(checked(swap(source, "a) + b", "a) + result.unwrap(task.join(take many))")) != Ok(()))
+    Ok(())
+}
+
+@test
+fn spawn_checks_every_owner_and_unit_crossing() {
+    let source =
+        #|fn deliver(a: u64, take tx: Sender[u64]) waits { let _ = channel.send(tx, a) }
+        #|fn start(t: Tasks, take tx: Sender[u64]) {
+        #|    let _ = task.try_spawn(t, bytes 4096, 3, take tx, deliver)
+        #|}
+        #|
+    assert(twins(swap(source, "3, take tx", "3, tx"), source, "a moving place requires `take`"))
+    assert(twins(swap(source, "try_spawn", "spawn_unit"), source, "a task input must be cross"))
+    assert(twins(
+        swap(source, "take tx: Sender[u64]) {", "tx: Sender[u64]) {"),
+        source,
+        "cannot move out of a view",
+    ))
+    let scalar =
+        #|fn start(t: Tasks, a: u32) {
+        #|    let _ = task.spawn(t, bytes 4096, 3u32, a, fn(x, y) { assert(x != y) })
+        #|}
+        #|
+    assert(twins(swap(scalar, "x != y", "x != a"), scalar, "a plain function cannot capture"))
+    assert(checked(swap(scalar, "fn(x, y)", "fn(x, mut y)")) != Ok(()))
+    assert(checked(swap(scalar, "fn(x, y)", "scoped fn(x, y)")) != Ok(()))
+    let borrowed =
+        #|fn head(s: String) -> View[String] in s { string.slice(s, 0, 1) }
+        #|fn start(t: Tasks) { let _ = task.spawn(t, bytes 4096, "abc", head) }
+        #|
+    assert(checked(borrowed) == Error("a task cannot return a borrow"))
+    let output =
+        #|fn work(a: u64, b: u64) -> Sender[u64] { fail("missing sender") }
+        #|fn start(t: Tasks) { let _ = task.spawn_unit(t, bytes 0, 1, 2, work) }
+        #|
+    assert(twins(output, swap(output, "spawn_unit", "try_spawn"), "a task result must be cross"))
+}
+
+fn worker_entry_steps(m: source.syntax.Module, bodies: List[ir.Body]) -> u64 {
+    for call in bodies[wf_fn_index(m, "start")].calls {
+        let ir.TaskEntry(id) = call.callee else {
+            continue
+        }
+        let mut steps = 0u64
+        for index in [wf_fn_index(m, "work"), int.widen::[u32, u64](id)] {
+            let b = view bodies[index]
+            for row in b.calls {
+                if let ir.Runtime(name) = row.callee {
+                    if ir.spelled(b, name, "task_tick") {
+                        steps += 1
+                    }
+                }
+            }
+        }
+        return steps
+    }
+    fail("missing task entry")
+}
+
+@test
+fn spawn_emits_the_hand_packed_parent() {
+    let direct =
+        #|fn start(t: Tasks) -> Task[u64] {
+        #|    task.spawn(t, bytes 4096, 1u64, 2u64, work)
+        #|}
+        #|fn work(a: u64, b: u64) -> u64 { a + b }
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    assert(result.unwrap(task.join(start(t))) == 3)
+        #|    Ok(())
+        #|}
+        #|
+    let packed = swap(
+        swap(direct, "1u64, 2u64", "(1u64, 2u64)"),
+        "a: u64, b: u64) -> u64 {",
+        "take p: (u64, u64)) -> u64 { let (a, b) = take p\n",
+    )
+    let (a, _, left) = wf_lower(direct)
+    let (b, _, right) = wf_lower(packed)
+    let parent = view left[wf_fn_index(a, "start")]
+    wf_verify_direct(parent)
+    assert(calls_runtime(parent, "task_spawn"))
+    assert(graph.print(parent) == graph.print(right[wf_fn_index(b, "start")]))
+    assert(worker_entry_steps(a, left) == 1 && worker_entry_steps(b, right) == 1)
+}
+
+@test
+fn spawn_values_require_a_fixed_signature() -> Result[(), ()] {
+    let source =
+        #|fn plus(a: u64, b: u64) -> u64 { a + b }
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    let run: fn(Tasks, u64, u64, u64, fn(u64, u64) -> u64) -> Task[u64] = task.spawn
+        #|    let child = run(t, 4096, 40, 2, plus)
+        #|    assert(result.unwrap(task.join(take child)) == 42)
+        #|    Ok(())
+        #|}
+        #|
+    task_root_lowers(source)?
+    assert(
+        checked("fn test() { let run = task.spawn }\n")
+            == Error("a task spawn value requires a fixed callable signature"),
+    )
+    Ok(())
+}
+
+@test
+fn spawn_unwinds_staged_owners_and_cancels_before_entry() {
+    let source =
+        #|fn work(take a: Secret[Bytes], take b: Secret[Bytes], n: u64) -> u64 waits {
+        #|    drop(take a)
+        #|    drop(take b)
+        #|    n
+        #|}
+        #|fn launch(t: Tasks, take a: Secret[Bytes], take b: Secret[Bytes], last: Option[u64]) -> Task[u64] {
+        #|    task.spawn(t, bytes 4096, take a, take b, option.unwrap(last), work)
+        #|}
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits { Ok(()) }
+        #|
+    let (m, _, bodies) = wf_lower(source)
+    let launch = wf_fn_index(m, "launch")
+    let mut parent = rn_vm()
+    let missing = rn_alloc(mut parent, 16)
+    assert(rn_body(mut parent, bodies, launch, [missing, 1, 23, 45]) == None)
+    assert(parent.secret_drops == [45u64, 23])
+    for row in bodies[launch].calls {
+        let ir.TaskEntry(id) = row.callee else {
+            continue
+        }
+        for cancel in [false, true] {
+            let mut child = rn_vm()
+            let data = rn_alloc(mut child, 32)
+            rn_store(mut child, data, 4096)
+            rn_store(mut child, data + 8, 23)
+            rn_store(mut child, data + 16, 45)
+            rn_store(mut child, data + 24, 67)
+            let out = rn_alloc(mut child, 8)
+            child.cancel = cancel
+            let got = rn_body(mut child, bodies, int.widen(id), [out, data])
+            if cancel {
+                assert(got == None && rn_load(child, out) == 0)
+                assert(child.secret_drops == [45u64, 23])
+            } else {
+                assert(got == Some([0u64]) && rn_load(child, out) == 67)
+                assert(child.secret_drops == [23u64, 45])
+            }
+        }
+        return
+    }
+    fail("missing task entry")
+}

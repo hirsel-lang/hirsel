@@ -551,15 +551,10 @@ Tasks within a unit share nothing except values moved through `task.spawn`, chan
 types. Use `Shared[T]` to share immutable values between units.
 
 ```hirsel
-type Work: send {
-  input: Receiver[u64],
-  output: Sender[u64]
-}
-
-fn worker(take w: Work) -> u64 waits {
+fn worker(take input: Receiver[u64], take output: Sender[u64]) -> u64 waits {
   let mut done: u64 = 0
-  while let Ok(x) = channel.receive(w.input) {
-    match channel.send(w.output, x * x) {
+  while let Ok(x) = channel.receive(input) {
+    match channel.send(output, x * x) {
       Ok(()) => { done += 1 },
       Error(_) => break,
     }
@@ -577,7 +572,7 @@ fn sum_unit(take xs: List[u64]) -> u64 {
 fn fan_out_and_unit(tasks: Tasks) -> Result[(), ()] waits {
   let (tx_in, rx_in): (Sender[u64], Receiver[u64]) = channel.new(4)
   let (tx_out, rx_out): (Sender[u64], Receiver[u64]) = channel.new(4)
-  let h = task.spawn(tasks, bytes 8192, Work(input: take rx_in, output: take tx_out), worker)
+  let h = task.spawn(tasks, bytes 8192, take rx_in, take tx_out, worker)
 
   for n in 1u64 .. 5 {
     result.unwrap(channel.send(tx_in, n))

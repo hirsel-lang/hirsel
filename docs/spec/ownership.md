@@ -1296,8 +1296,8 @@ after a failure ([FAIL-7](failure.md#fail-7-one-owner-per-survivor)).
 
 | row | operation | success | failure | owner after failure |
 |---|---|---|---|---|
-| T7.1 | `task.spawn(.., take x, f)` | `chg` (commit); the child owns `x` | `chg` refused: failure `Capacity` | `x` a statement temporary, dropped by the cleanup; prop |
-| T7.1a | `task.try_spawn(.., take x, f)` | as T7.1 | `chg` refused | the value `Error((c, x))` owns `x` |
+| T7.1 | `task.spawn(.., inputs…, f)` | `chg` (commit); the child owns the [input payload](tasks.md#conc-3-spawn) `x` | `chg` refused: failure `Capacity` | `x` a statement temporary, dropped by the cleanup; prop |
+| T7.1a | `task.try_spawn(.., inputs…, f)` | as T7.1 | `chg` refused | the value `Error((c, x))` owns `x` |
 | T7.2 | `send(tx, take x)` | recorded publication (commit); the queue owns `x` | `Closed` | the error owns `x` |
 | T7.3 | cancelled before publication | | `Cancelled` | the sender's cleanup drops `x` |
 | T7.4 | `receive(rx)` | the receiver owns the item | `Closed` | |

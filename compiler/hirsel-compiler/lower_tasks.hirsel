@@ -234,36 +234,59 @@ fn task_body(
     let first = block(mut l, 2)
     l.cur = Some(first)
     let args = params_of(l, first)
-    let lifted = int.widen::[u32, u64](f) >= list.len(m.functions)
-    let input = sig.params[
-        if lifted {
-            1u64
-        } else {
-            0u64
-        }
-    ]
-    let count = words(m, c, input)
-    if unit {
-        unpack_unit(mut l, unit_plan(m, c, input, true)?, args[1], count)
+    // A scalar leaf omits its own entry step. A spawned leaf still enters a task.
+    if l.program.component_headers == None && small_task_leaf(m, c, int.widen(f)) {
+        l.program.source_base = task_base(task_source(m, c, int.widen(f)) + c.task_offset)
+        body_start(mut l)
+        task_tick(mut l)
     }
-    // The callee owns the input block, which outlives the body.
-    let in_place = count >= LARGE_ARGUMENT
-    let x: List[ir.ValueId] = if in_place {
-        ir.empty_list()
+    let lifted = int.widen::[u32, u64](f) >= list.len(m.functions)
+    let start = if lifted {
+        1u64
     } else {
-        read_words(mut l, args[1], 1, count)
+        0u64
+    }
+    if unit {
+        let mut count = 0u64
+        for i in start .. list.len(sig.params) {
+            count += words(m, c, sig.params[i])
+        }
+        let mut plan = ConnLayout(size: count + 1, rows: ir.empty_list())
+        let mut at = 1u64
+        for i in start .. list.len(sig.params) {
+            if !connection_rows(m, c, sig.params[i], at, mut plan) {
+                return Error("unsupported cross input")
+            }
+            at += words(m, c, sig.params[i])
+        }
+        unpack_unit(mut l, plan, args[1], count)
+    }
+    let mut values: List[List[ir.ValueId]] = ir.empty_list()
+    let mut places: List[Place] = ir.empty_list()
+    let mut pointers: List[bool] = ir.empty_list()
+    if lifted {
+        ir.push(mut values, [constant(mut l, 0)])
+        ir.push(mut places, Place(local: 0, at: None, offset: 0, byte: false))
+        ir.push(mut pointers, false)
+    }
+    let mut offset = 1u64
+    for i in start .. list.len(sig.params) {
+        let count = words(m, c, sig.params[i])
+        let in_place = count > 1
+        let v: List[ir.ValueId] = if in_place {
+            ir.empty_list()
+        } else {
+            read_words(mut l, args[1], offset, count)
+        }
+        ir.push(mut values, take v)
+        ir.push(mut places, Place(local: 0, at: Some(args[1]), offset: offset, byte: false))
+        ir.push(mut pointers, in_place)
+        offset += count
     }
     let n = words(m, c, sig.result)
     let base = unseen_base(mut l, f, n)?
     let mut passed: List[ir.Arg] = ir.empty_list()
-    let input_place = Place(local: 0, at: Some(args[1]), offset: 1, byte: false)
-    if lifted {
-        let env = constant(mut l, 0)
-        let none = Place(local: 0, at: None, offset: 0, byte: false)
-        marshal(mut l, [[env], take x], [none, input_place], [false, in_place], base, mut passed)?
-    } else {
-        marshal(mut l, [take x], [input_place], [in_place], base, mut passed)?
-    }
+    marshal(mut l, values, places, pointers, base, mut passed)?
     let result = direct_result(mut l, f, n, base, take passed)
     store_words(mut l, args[0], 0, result)
     if unit {
@@ -383,8 +406,9 @@ fn spawn_task(
     let unit = dedicated || name == "spawn_unit"
     let attempt = name != "spawn"
     let first = check.low(args)
-    let budget_at = check.high(args) - 3
-    let callback = m.args[budget_at + 2].value
+    let inputs = check.spawn_inputs(args, dedicated)
+    let budget_at = check.low(inputs) - 1
+    let callback = m.args[check.high(inputs)].value
     let at: u64 = int.widen(callback.index)
     let direct = c.kind[at] == check.FUNCTION_VALUE || c.kind[at] == check.CLOSURE
     let targets: List[u64] = if c.kind[at] == check.FUNCTION_VALUE {
@@ -398,7 +422,7 @@ fn spawn_task(
         }
         callable_targets(m, c, ft, true)
     }
-    let input_ty = type_at(c, m.args[budget_at + 1].value)
+    let input_ty = check.task_payload(c.tys, type_at(c, callback))
     for f in targets {
         let sig = view c.signatures[f]
         let lifted = f >= list.len(m.functions)
@@ -410,9 +434,7 @@ fn spawn_task(
         } else {
             0u64
         }
-        if list.len(sig.params) != param + 1
-            || sig.modes[param] != source.syntax.TAKE
-            || sig.params[param] != input_ty
+        if list.len(sig.params) != param + int.widen(inputs.len)
             || sig.result != c.signatures[targets[0]].result
             || l.program.header_counts[f] != 0
             || sig.result == types.NEVER {
@@ -426,7 +448,7 @@ fn spawn_task(
         None
     }
     let budget = one(sub(m, c, mut l, m.args[budget_at].value)?)
-    let Some(take input) = value_at(m, c, mut l, m.args[budget_at + 1].value, MOVE)? else {
+    let Some(take input) = tuple_value(m, c, mut l, inputs, false)? else {
         return Ok(None)
     }
     if l.cur == None {

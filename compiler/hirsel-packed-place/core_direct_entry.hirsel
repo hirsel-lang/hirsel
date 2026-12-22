@@ -161,7 +161,7 @@ fn task_layout(raw: Bytes, shapes: Shapes, placements: Placements, t: u32) -> Re
     Ok((p.size, p.align))
 }
 
-fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32,
+fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32, split: bool,
                    args: List[hcompiler.ir.ValueId], slots: u64, mut b: hcompiler.ir.Body,
                    mut out: Out) -> Result[List[hcompiler.ir.ValueId], String] {
     let (size, align) = task_layout(raw, shapes, placements, x)?
@@ -176,7 +176,7 @@ fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r
         let n = constant(mut b, mut out, size)
         import_call(mut b, out.rows.memmove, false, false, [data, args[1], n], [])
     }
-    let entry = recipe_ref(mut b, mut out, SpawnTask(x, r))
+    let entry = recipe_ref(mut b, mut out, SpawnTask(x, r, split))
     // After sret, context, Tasks, bytes, input and entry, the layout and
     // site are stack arguments. The child always cleans its own input.
     let mut words: List[hcompiler.ir.ValueId] = [args[3], args[0], input, entry]
@@ -202,23 +202,18 @@ fn task_word(raw: Bytes, row: admission.publication.TableRow) -> TaskWord {
     Scalar(if raw[at+1] == 1 { 12u8 } else { raw[at+2] })
 }
 
-// The runtime's (context, result, input) callback invokes the compiler's internal
-// convention: destination if any, null environment, then the carried input.
-fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32) -> Result[Recipe, String] {
-    let mut b = hcompiler.ir.empty()
-    let mut out = entry_out(3)
-    let c = entry_params(mut b, 3)
-    let failed = new_block(mut out)
-    let result = hcompiler.ir.ValueId(id: 1)
-    let input = hcompiler.ir.ValueId(id: 2)
-    let code = load_word(mut b, mut out, input, 0)
-    let returned = task_word(raw, shapes[int.widen(r)])
-    if let Address = returned { list.push(mut b.args, hcompiler.ir.ByValue(result)) }
-    let env = constant(mut b, mut out, 0)
-    list.push(mut b.args, hcompiler.ir.ByValue(env))
-    let (_, align) = task_layout(raw, shapes, placements, x)?
-    let offset = if align < 8 { 8u64 } else { align }
-    match task_word(raw, shapes[int.widen(x)]) {
+fn task_fields(raw: Bytes, row: admission.publication.TableRow, x: u32, worker: admission.publication.TableRow) -> bool {
+    if row.is_variant || list.len(row.field_ranges) < 2 { return false }
+    if list.len(worker.params) != 2 || worker.params[1].mode != 1 { return true }
+    let mut at = worker.params[1].at
+    if raw[at] == 0 { return true }
+    at += 1
+    count(leb(raw, mut at)) != x
+}
+
+fn task_operand(mut b: hcompiler.ir.Body, mut out: Out, input: hcompiler.ir.ValueId,
+                offset: u64, word: TaskWord) -> Result[(), String] {
+    match word {
         Absent => {},
         Address => {
             let data = cleanup_pointer(mut b, mut out, input, offset)
@@ -233,6 +228,47 @@ fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32
             list.push(mut b.args, hcompiler.ir.ByValue(v))
         },
     }
+    Ok(())
+}
+
+// The runtime's (context, result, input) callback invokes the compiler's internal
+// convention: destination if any, null environment, then the carried input.
+fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32, split: bool) -> Result[Recipe, String] {
+    let mut b = hcompiler.ir.empty()
+    let mut out = entry_out(3)
+    let c = entry_params(mut b, 3)
+    let failed = new_block(mut out)
+    let result = hcompiler.ir.ValueId(id: 1)
+    let input = hcompiler.ir.ValueId(id: 2)
+    let code = load_word(mut b, mut out, input, 0)
+    let returned = task_word(raw, shapes[int.widen(r)])
+    if let Address = returned { list.push(mut b.args, hcompiler.ir.ByValue(result)) }
+    let env = constant(mut b, mut out, 0)
+    list.push(mut b.args, hcompiler.ir.ByValue(env))
+    let (_, align) = task_layout(raw, shapes, placements, x)?
+    let offset = if align < 8 { 8u64 } else { align }
+    if split {
+        let Some(p) = view placements[int.widen(x)] else { return Error("missing task payload") }
+        let row = view shapes[int.widen(x)]
+        for i in 0u64 .. list.len(row.field_ranges) {
+            let at = row.field_ranges[i].start
+            let mut cursor = at+1
+            let word = match raw[at] {
+                0 => Scalar(raw[at+1]),
+                8 => Scalar(12),
+                1 => match task_word(raw, shapes[leb(raw, mut cursor)]) {
+                    Absent => Absent,
+                    _ => Address,
+                },
+                _ => Address,
+            }
+            task_operand(mut b, mut out, input, offset+p.cases[0][i], word)?
+        }
+    } else {
+        task_operand(mut b, mut out, input, offset, task_word(raw, shapes[int.widen(x)]))?
+    }
+    let (keep, _, words) = call_shape(list.len(b.args), 1)
+    let _ = arguments(mut b, mut out, 0, keep, words, 0)?
     let v = fresh(mut out)
     let results = if let Scalar(_) = returned { pool_values(mut b, [v]) } else { empty_range() }
     let args = hcompiler.ir.Range(start: 0, len: count(list.len(b.args)))

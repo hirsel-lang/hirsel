@@ -294,8 +294,9 @@ fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, mis
 A function that calls a `waits` function declares `waits`. A function may also declare
 `waits` as a conservative bound on its behavior. Program entry and finalizers have their
 own rules. A waiting operation may observe cancellation. Tasks share nothing:
-`task.spawn(tasks, bytes n, take payload, f)` moves a `send` payload into a new task (`task.cancel_join`
-cancels and joins it), and channels carry values between tasks. To isolate work into a separate **unit** (no shared
+`task.spawn(tasks, bytes n, take tx, take message, deliver)` runs `deliver` in a new task with two
+`send` inputs. Supply one input per worker parameter, including none for a worker with no parameters.
+`task.cancel_join` cancels and joins a task. Channels carry values between tasks. To isolate work into a separate **unit** (no shared
 mutable memory, charging transferred `List`/`String` bytes to the helper's limit), use
 `task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` (`T: shareable + cross`) to share immutable
 values between units:

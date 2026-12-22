@@ -59,10 +59,26 @@ type Job: send { id: u64, cache: Rc[Node] }            // refused: CONC-2, Rc is
 
 ### CONC-3: Spawn
 
-`task.spawn(tasks, bytes n, take x, f) -> Task[R]` starts a task
-that runs `f(take x)`, where `x: X`, `X` and `R` are `send`, and `f: fn(take X) -> R waits`
-is a plain callable, which captures nothing ([LANG-13](language.md#lang-13-callables)).
-Everything the child owns arrives as `x`. Spawn admits the task charge
+`task.spawn(tasks, bytes n, inputs…, f) -> Task[R]` starts a task that calls
+`f(inputs…)`. After the authority, any placement and the budget, all four spawn
+operations take zero or more inputs and one final plain worker. The worker captures
+nothing ([LANG-13](language.md#lang-13-callables)) and may wait even though spawn
+itself does not wait. Its parameters fix the input count and types. Infer generic
+arguments jointly from the inputs and the worker's signature. The signature must
+be fully determined, including when a context takes the spawn operation as a
+function value. A tuple supplied as one input occupies one parameter.
+
+Each input and the result must be `send` for a local task or `cross` for a helper.
+Copyable inputs may be copied. Other inputs require owning parameters and ordinary
+moves. No borrow, mutable loan, scoped callable or borrowed result crosses this boundary.
+
+The parent evaluates arguments once in source order. If an evaluation fails, it
+cleans earlier temporaries in reverse order. Write `x: X` for the resulting payload.
+It is `()` for zero inputs, the input itself for one, and an ordered tuple for many.
+The child receives those slots directly. Cancellation before entry cleans them once
+without running the worker.
+
+Spawn admits the task charge
 ([MEM-24](budgets.md#mem-24-logical-charges)), which includes `n`, against the spawner's
 current limit, and the child's root limit is `n` ([MEM-19](budgets.md#mem-19-limits)). So `n`
 both reserves and caps: the spawner's limit is debited by all of `n` at spawn whether or not the
@@ -75,7 +91,7 @@ bound's last step follows the event order ([MEM-30](budgets.md#mem-30-step-bound
 that keeps computing while its child runs therefore needs a bound that covers both. Admission is the
 commit point; a refused one raises `Capacity` ([MEM-21](budgets.md#mem-21-admission)) and
 has not taken `x` ([T7.1](ownership.md#own-26-the-transition-table)).
-`task.try_spawn(tasks, bytes n, take x, f) -> Result[Task[R], (Capacity, X)]` is the same
+`task.try_spawn(tasks, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]` is the same
 except that a refusal is the value `Error((c, x))`, for a caller that answers it in place,
 as a server refuses a connection it cannot run.
 
@@ -552,9 +568,9 @@ case it holds move as a record's fields do, and nothing of another case moves or
 The **content charge** of a value is the sum, over the lists and strings it holds, of
 length × element size rounded up to 8; a `Shared` holder's payload is not part of it.
 
-`task.spawn_unit(tasks, bytes n, take x, f) -> Result[Task[R], (Capacity, X)]`, where
-`X` and `R` are `cross` and `f: fn(take X) -> R waits` is a plain callable as in
-[CONC-3](#conc-3-spawn), starts a task that runs `f(take x)` as the root of a new unit, a
+`task.spawn_unit(tasks, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]`, where
+each input and `R` are `cross` and `f` is a plain worker as in
+[CONC-3](#conc-3-spawn), starts a task that runs `f(inputs…)` as the root of a new unit, a
 **helper** owned by the spawner's unit. It first admits the task charge, 256 + size(R) + 32
 + `n` ([MEM-24](budgets.md#mem-24-logical-charges)), against the spawner's current limit,
 and then admits `x`'s content charge against `n`. Either refusal returns `Error((c, x))`,
@@ -566,7 +582,7 @@ the bound that granted them once, when its handle is joined or cleaned, whatever
 ([MEM-30](budgets.md#mem-30-step-bounds)). An `X` or `R` that is not
 `cross` is refused at the call.
 
-`task.spawn_unit_on(tasks, cores, bytes n, take x, f) -> Result[Task[R], (Capacity, X)]`
+`task.spawn_unit_on(tasks, cores, bytes n, inputs…, f) -> Result[Task[R], (Capacity, X)]`
 starts a helper unit like `task.spawn_unit` while lending one unlent core from `cores`
 ([CAP-4](capabilities.md#cap-4-entry-grants)) to run that helper on a dedicated shard
 (an exclusive worker with co-located poller and timers) for its lifetime. Admission proceeds
