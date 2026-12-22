@@ -1,10 +1,10 @@
 # Target shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
-[startup table](shell-abi.txt) selects 183 or 240 entries.
+[startup table](shell-abi.txt) selects 185 or 242 entries.
 
 For a host or installed Exec grant, the [compiler](../../compiler/hirsel-compiler/standalone.hirsel)
-checks the same 240 functions as Sim and an additional Exec binding.
+checks the same 242 functions as Sim and an additional Exec binding.
 A separate read-only pointer immediately after the function table
 binds `hirsel_core_os_exec_ops` to the [host loader](../hirsel-exec-loader/layout.hirsel).
 The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinary
@@ -522,11 +522,11 @@ It runs the same checks as `darwin-link` in the output directory.
 ```
 
 The compiler emits one Mach-O branch and relocation per slot. Network has
-183 slots. Sim and Exec share 240 ordered names. Exec uses the ABI header
+185 slots. Sim and Exec share 242 ordered names. Exec uses the ABI header
 `hirsel-direct-exec-v1 darwin-lp64 live` so its pool has a distinct pin.
 Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
-link into `__DATA_CONST,__const` outside the 240 slot exports.
+link into `__DATA_CONST,__const` outside the 242 slot exports.
 
 The cross-link checks the complete slot export list of each library and
 libSystem-only imports for each library and scoped HKDF executable.
@@ -673,8 +673,8 @@ closes the newly opened descriptor, leaving an existing listener usable.
 
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
-slot 42 on Network and 64 on Sim and Exec. The export counts remain
-183/240/240. Each non-null operand points to 8-byte-aligned little-endian
+slot 46 on Network and 68 on Sim and Exec. The export counts remain
+185/242/242. Each non-null operand points to 8-byte-aligned little-endian
 u64 words. Brackets give word counts. Pass `[0, 0, 0]` for Never and
 `[1, clock, deadline_ns]` for At. Caller-owned output buffers and result
 blocks stay unchanged on refusal.
@@ -732,8 +732,8 @@ scalar arguments are u64.
 
 | Network | Sim / Exec | Function and arguments | Result |
 |---|---|---|---|
-| 44 | 68 | `hirsel_core_host_udp_bind_group(ctx, net, family:u8, hi, lo, port:u16, opts*, members:u16, steer:u32, out*, site)` | AddressOutcome |
-| 49 | 73 | `hirsel_core_host_udp_try_recv(ctx, socket, buf*, packets*, site)` | Outcome |
+| 56 | 80 | `hirsel_core_host_udp_bind_group(ctx, net, family:u8, hi, lo, port:u16, opts*, members:u16, steer:u32, out*, site)` | AddressOutcome |
+| 61 | 85 | `hirsel_core_host_udp_try_recv(ctx, socket, buf*, packets*, site)` | Outcome |
 
 UDP options occupy four words. Pack slots and slot_bytes, recv_bytes and
 send_bytes, busy_poll_us and stamp flags as low/high u32 pairs, followed

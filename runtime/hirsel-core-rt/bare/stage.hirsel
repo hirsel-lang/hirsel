@@ -1,4 +1,4 @@
-struct Stage { span: u64, index: u64, output: u64, budget: u64, code: u64, adapter: fn(u64,u64,u64,u64,u64,u64,u64,u64) -> u8, site: u64, value: u64, prepared: u64, done: u64 }
+struct Stage { span: u64, index: u64, output: u64, budget: u64, code: u64, adapter: fn(u64,u64,u64,u64,u64,u64,u64,u64) -> u8, site: u64, value: u64, prepared: u64, done: u64, context: u64, state: u64, fuel: u64, used: u64 }
 
 @private_kernel
 fn flow_stage(ctx: u64, g: u64, args: u64, out: u64, site: u64) noalloc {
@@ -9,9 +9,9 @@ fn flow_stage(ctx: u64, g: u64, args: u64, out: u64, site: u64) noalloc {
     let size = rt.load64(args + 64)
     let working = rt.load64(args + 16)
     let state_len = rt.load64(args + 40)
-    let span = saturate(saturate(state_len, width), bytes[Stage] + 583)
+    let span = saturate(saturate(state_len, width), bytes[Stage] + stage_room() + 7)
     let extra_charge = saturate(saturate(working, rt.load64(args + 48)), 320)
-    let cost = if size > 0xffffffef { 0xffffffffffffffff } else { saturate(64 + (16 + size) * cap, extra_charge) }
+    let cost = saturate(port_charge(size, cap), extra_charge)
     let payer = rt.load64(ctx)
     let room = rt.load64(payer)
     if graph.started != 0 { rt.store64(out, 2) }
@@ -25,7 +25,7 @@ fn flow_stage(ctx: u64, g: u64, args: u64, out: u64, site: u64) noalloc {
         let p = core_pages(span)
         let input = core_pages(bytes[Endpoint])
         if p == 0 || input == 0 { rt.store64(out, 4) } else {
-            wire(ctx, g, rt.load64(args), cap, size, width, out)
+            wire(ctx, g, rt.load64(args), cap, cost, width, out)
         }
         if rt.load64(out) != 0 {
             release(p, span)
@@ -33,9 +33,6 @@ fn flow_stage(ctx: u64, g: u64, args: u64, out: u64, site: u64) noalloc {
         } else {
             let item = rt.borrow_mut(Endpoint, graph.endpoints)
             item.internal = 1
-            item.charge = cost
-            rt.store64(payer, room - cost)
-            rt.store64(payer + 8, rt.load64(payer + 8) + extra_charge)
             let stage = rt.borrow_mut(Stage, p)
             stage.output = graph.endpoints
             stage.span = span
@@ -44,14 +41,15 @@ fn flow_stage(ctx: u64, g: u64, args: u64, out: u64, site: u64) noalloc {
             stage.site = site
             stage.budget = rt.load64(args + 24)
             rt.copy(p + rt.offset_of(Stage, code), args + 72, 16)
-            let private = p + bytes[Stage]
-            init_local(private, private + 512, working)
-            rt.store64(private + 160, rt.load64(ctx + 160))
-            rt.copy(private + 576, rt.load64(args + 32), state_len)
-            stage.value = (private + 583 + state_len) & (0 - 8)
+            // The stage may use the steps its owner had left here, at most.
+            stage.fuel = hirsel_core_step_remaining(ctx)
+            stage.state = p + bytes[Stage] + stage_room()
+            item.charge = item.charge - open_stage(ctx, p, working)
+            rt.copy(stage.state, rt.load64(args + 32), state_len)
+            stage.value = (stage.state + 7 + state_len) & (0 - 8)
             let port = rt.borrow_mut(Endpoint, input)
             port.link = graph.endpoints
-            port.id = hirsel_core_dest_id()
+            port.id = flow_id()
             port.stage = p
             port.span = bytes[Endpoint]
             port.internal = 1
@@ -62,28 +60,20 @@ fn flow_stage(ctx: u64, g: u64, args: u64, out: u64, site: u64) noalloc {
 }
 
 @private_kernel
-fn prepare_stage(p: u64, key: u64, src: u64) noalloc {
+fn prepare_stage(ctx: u64, g: u64, p: u64, key: u64, src: u64) noalloc {
     let stage = rt.borrow_mut(Stage, p)
-    let ctx = p + bytes[Stage]
-    let present = rt.stack_alloc(8, 8)
-    let bound = rt.stack_alloc(32, 8)
-    rt.zero(present, 8)
     stage.prepared = 3
-    if stage.budget != 0 && hirsel_core_step_enter_at(ctx, bound, stage.budget, stage.site) {
-        let old = rt.tls_get()
-        rt.tls_set(ctx)
-        let status = stage.adapter(ctx, stage.code, ctx + 576, key, src, stage.value, present, stage.site)
-        rt.tls_set(old)
-        let cause = rt.load64(ctx + 200)
-        if cause != 0 && rt.load64(cause + 16) == 0x8000000000000007 { stage.prepared = 3 }
-        else if status != 0u8 || cause != 0 { stage.prepared = 4 }
-        else { stage.prepared = if rt.load8(present) == 0 { 1 } else { 2 } }
-        hirsel_core_step_leave(ctx)
+    if stage.budget != 0 && stage.fuel >= stage.budget {
+        stage.used = 0
+        run_stage(ctx, p, key, src)
+        if stage.fuel != 0xffffffffffffffff { stage.fuel = stage.fuel - stage.used }
+        let graph = rt.borrow_mut(Graph, g)
+        graph.steps = saturate(graph.steps, stage.used)
     }
 }
 
 @private_kernel
-fn motion(g: u64, id: u64, p: u64) -> bool noalloc {
+fn motion(ctx: u64, g: u64, id: u64, p: u64) -> bool noalloc {
     let stage = rt.borrow_mut(Stage, p)
     let output_port = rt.borrow_mut(Endpoint, stage.output)
     let best = flow_best(g, id)
@@ -103,7 +93,7 @@ fn motion(g: u64, id: u64, p: u64) -> bool noalloc {
         } else {
             let at = best + bytes[Endpoint] + src.front * (8 + src.width)
             let key = rt.load64(at)
-            if stage.prepared == 0 { prepare_stage(p, key, at + 8) }
+            if stage.prepared == 0 { prepare_stage(ctx, g, p, key, at + 8) }
             if stage.prepared == 2 && output_port.count == output_port.cap && output_port.closed == 0 {
                 moved = false
             } else {
@@ -120,7 +110,7 @@ fn motion(g: u64, id: u64, p: u64) -> bool noalloc {
                     stage.done = 1
                     output_port.ended = 2
                 } else if stage.prepared == 2 {
-                    if output_port.closed != 0 { stage.done = 1 } else {
+                    if output_port.count == output_port.cap { stage.done = 1 } else {
                         let dst = stage.output + bytes[Endpoint] + output_port.back * (8 + output_port.width)
                         rt.store64(dst, key)
                         rt.copy(dst + 8, stage.value, output_port.width)
@@ -143,7 +133,7 @@ fn motion(g: u64, id: u64, p: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn pump_flow(g: u64, drain: bool) noalloc {
+fn pump_flow(ctx: u64, g: u64, drain: bool) noalloc {
     let mut changed = true
     while changed {
         changed = false
@@ -151,7 +141,7 @@ fn pump_flow(g: u64, drain: bool) noalloc {
         while link != 0 {
             let row = rt.borrow_mut(Endpoint, link)
             if row.stage != 0 && rt.load64(row.stage + rt.offset_of(Stage, done)) == 0 {
-                if motion(g, row.id, row.stage) { changed = true }
+                if motion(ctx, g, row.id, row.stage) { changed = true }
             }
             if drain && row.sink != 0 && row.count != 0 && rt.load64(endpoint(g, row.sink) + rt.offset_of(Endpoint, stage)) == 0 {
                 row.count = 0
@@ -164,7 +154,7 @@ fn pump_flow(g: u64, drain: bool) noalloc {
 }
 
 @private_kernel
-fn finish_flow(g: u64, out: u64) noalloc {
+fn finish_flow(ctx: u64, g: u64, out: u64) noalloc {
     let graph = rt.borrow(Graph, g)
     let mut link = graph.endpoints
     while link != 0 {
@@ -172,7 +162,7 @@ fn finish_flow(g: u64, out: u64) noalloc {
         if row.sink != 0 && row.internal == 0 { row.ended = 1 }
         link = row.link
     }
-    pump_flow(g, true)
+    pump_flow(ctx, g, true)
     if graph.failure != 0 {
         rt.store64(out, 1)
         rt.store64(out + 8, graph.failure - 1)

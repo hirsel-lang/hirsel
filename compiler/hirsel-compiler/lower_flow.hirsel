@@ -1,0 +1,450 @@
+// CONC-14: Native lowering for `flow.*` operations and stage transform adapters.
+
+const FLOW_STAGE: u8 = 65
+
+fn flow_logical_size(m: source.syntax.Module, c: check.Checked, ty: u32) -> u64 {
+    match types.logical_size(m, c.tys, c.field_ty, ty) {
+        Some(n) => n,
+        None => words(m, c, ty) * 8,
+    }
+}
+
+fn flow_raise_bounds(mut l: Lower) {
+    let cleanup = Some(fail_block(mut l))
+    close(mut l, ir.Raise(cause: ir.Bounds, cleanup: cleanup))
+}
+
+fn flow_check_status(mut l: Lower, status: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    let ok = compare(mut l, ir.Eq, types.U64, status, zero)
+    let fine = block(mut l, 0)
+    let bad = block(mut l, 0)
+    branch(mut l, ok, fine, bad)
+    l.cur = Some(bad)
+    flow_raise_bounds(mut l)
+    l.cur = Some(fine)
+}
+
+fn flow_check_wire_capacity(mut l: Lower, tag: ir.ValueId, out_ptr: ir.ValueId) {
+    let four = constant(mut l, 4)
+    let oom = compare(mut l, ir.Eq, types.U64, tag, four)
+    let bad = block(mut l, 0)
+    let fine = block(mut l, 0)
+    branch(mut l, oom, bad, fine)
+    l.cur = Some(bad)
+    let req = read_word(mut l, out_ptr, 1)
+    let avail = read_word(mut l, out_ptr, 2)
+    let site = task_site(mut l)
+    let _ = runtime3(mut l, "task_raise_capacity", site, req, avail, 0, true)
+    close(mut l, ir.Unreachable)
+    l.cur = Some(fine)
+}
+
+fn flow_call_rt(
+    mut l: Lower,
+    g: ir.ValueId,
+    cmd: u64,
+    args_ptr: ir.ValueId,
+    out_ptr: ir.ValueId,
+) -> ir.ValueId {
+    let site = task_site(mut l)
+    let cmd_v = constant(mut l, cmd)
+    one(runtime(mut l, "task_flow", [g, cmd_v, args_ptr, out_ptr, site], 1, false))
+}
+
+// Convert wire tag (0=Ok, 1=Foreign, 2=Started, 3=Zero) into Result[OkWords, Wire] words.
+fn flow_wire_result(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    res_ty: u32,
+    tag: ir.ValueId,
+    ok_words: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    let total = words(m, c, res_ty)
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let is_ok = compare(mut l, ir.Eq, types.U64, tag, zero)
+    let ok_b = block(mut l, 0)
+    let err_b = block(mut l, 0)
+    let join = join_block(mut l, total)
+    branch(mut l, is_ok, ok_b, err_b)
+
+    l.cur = Some(ok_b)
+    let mut ok_out: List[ir.ValueId] = [zero]
+    for w in ok_words {
+        ir.push(mut ok_out, w)
+    }
+    while list.len(ok_out) < total {
+        ir.push(mut ok_out, zero)
+    }
+    jump(mut l, join, ok_out)
+
+    l.cur = Some(err_b)
+    // Wire tag: Foreign=0, Started=1, Zero=2 -> runtime tag - 1.
+    let wire_tag = wrap(mut l, ir.Sub, tag, one_v)
+    let mut err_out: List[ir.ValueId] = [one_v, wire_tag]
+    while list.len(err_out) < total {
+        ir.push(mut err_out, zero)
+    }
+    jump(mut l, join, err_out)
+
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
+fn flow_stage_adapter(mut l: Lower, f: u32) -> ir.ValueId {
+    let ir.Direct(adapter) = helper(mut l, FLOW_STAGE, f) else {
+        fail("missing flow stage adapter")
+    }
+    one(call(mut l, ir.TaskEntry(adapter), ir.empty_list(), 1, false))
+}
+
+fn flow_stage_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    f: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let sig = view c.signatures[int.widen(f)]
+    let x_ty = sig.params[0]
+    let a_ty = sig.params[2]
+    let res_ty = sig.result
+    let x_words = words(m, c, x_ty)
+    let a_words = words(m, c, a_ty)
+    let res_words = words(m, c, res_ty)
+
+    let mut l = fresh(c, types.U64, replace(mut p, blank()))
+    // Params from TaskEntry C bridge: (code, state_ptr, key, in_ptr, out_ptr, present_ptr).
+    let entry = block(mut l, 6)
+    l.cur = Some(entry)
+    let ps = params_of(l, entry)
+
+    let x_in_place = x_words >= LARGE_ARGUMENT
+    let x_vals: List[ir.ValueId] = if x_in_place {
+        ir.empty_list()
+    } else {
+        read_words(mut l, ps[1], 0, x_words)
+    }
+    let a_in_place = a_words >= LARGE_ARGUMENT
+    let a_vals: List[ir.ValueId] = if a_in_place {
+        ir.empty_list()
+    } else {
+        read_words(mut l, ps[3], 0, a_words)
+    }
+    let base = unseen_base(mut l, f, res_words)?
+    let mut passed: List[ir.Arg] = ir.empty_list()
+    let x_place = Place(local: 0, at: Some(ps[1]), offset: 0, byte: false)
+    let key_place = Place(local: 0, at: None, offset: 0, byte: false)
+    let a_place = Place(local: 0, at: Some(ps[3]), offset: 0, byte: false)
+    marshal(
+        mut l,
+        [take x_vals, [ps[2]], take a_vals],
+        [x_place, key_place, a_place],
+        [x_in_place, false, a_in_place],
+        base,
+        mut passed,
+    )?
+    let res = direct_result(mut l, f, res_words, base, take passed)
+    // Store updated state X back into state_ptr.
+    if x_words > 0 {
+        let mut x_next: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. x_words {
+            ir.push(mut x_next, res[i])
+        }
+        store_words(mut l, ps[1], 0, x_next)
+    }
+    // Option[B] begins at res[x_words]: word 0 is tag (0=None, 1=Some), followed by B words.
+    let opt_tag = res[x_words]
+    let present_addr = byte_at(mut l, ps[5])
+    emit(mut l, ir.Store(address: present_addr, value: opt_tag))
+    let b_words = res_words - x_words - 1
+    if b_words > 0 {
+        let mut b_vals: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. b_words {
+            ir.push(mut b_vals, res[x_words + 1 + i])
+        }
+        store_words(mut l, ps[4], 0, b_vals)
+    }
+    let zero = constant(mut l, 0)
+    ret(m, c, mut l, [zero])
+    assemble(take l, mut p)
+}
+
+fn task_flow(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    ty: u32,
+    name: String,
+) -> Result[Values, String] {
+    let zero = constant(mut l, 0)
+    let out_ptr = scratch_words(mut l, 4)
+    if name == "new" {
+        let status = flow_call_rt(mut l, zero, 0, zero, out_ptr)
+        flow_check_status(mut l, status)
+        let graph = read_word(mut l, out_ptr, 1)
+        return Ok(Some([graph]))
+    }
+    if name == "finish" {
+        let f_expr = check.arg(m, args, 0).value
+        let mut pending: List[u64] = ir.empty_list()
+        let f_val = input_value(m, c, mut l, mut pending, f_expr, true, false)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        commit_arguments(m, c, mut l, pending)
+        let status = flow_call_rt(mut l, f_val[0], 8, zero, out_ptr)
+        flow_check_status(mut l, status)
+        let tag = read_word(mut l, out_ptr, 0)
+        let stage = read_word(mut l, out_ptr, 1)
+        let key = read_word(mut l, out_ptr, 2)
+        let halt = read_word(mut l, out_ptr, 3)
+        // Result[(), Failure]: word 0 = tag (0=Ok, 1=Error), words 1..3 = Failure(stage, key, halt).
+        let is_ok = compare(mut l, ir.Eq, types.U64, tag, zero)
+        let ok_b = block(mut l, 0)
+        let err_b = block(mut l, 0)
+        let join = join_block(mut l, 4)
+        branch(mut l, is_ok, ok_b, err_b)
+        l.cur = Some(ok_b)
+        jump(mut l, join, [zero, zero, zero, zero])
+        l.cur = Some(err_b)
+        let one_v = constant(mut l, 1)
+        jump(mut l, join, [one_v, stage, key, halt])
+        l.cur = Some(join)
+        return Ok(Some(params_of(l, join)))
+    }
+    // All remaining ops take `mut f: Flow` as argument 0.
+    let f_val = sub(m, c, mut l, check.arg(m, args, 0).value)?
+    if l.cur == None {
+        return Ok(None)
+    }
+    let g = f_val[0]
+    if name == "sink" {
+        let status = flow_call_rt(mut l, g, 1, zero, out_ptr)
+        flow_check_status(mut l, status)
+        let tag = read_word(mut l, out_ptr, 0)
+        flow_check_wire_capacity(mut l, tag, out_ptr)
+        let id = read_word(mut l, out_ptr, 1)
+        return Ok(Some(flow_wire_result(m, c, mut l, ty, tag, [id, id])))
+    }
+    if name == "port" {
+        let to_val = sub(m, c, mut l, check.arg(m, args, 1).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let cap_val = sub(m, c, mut l, check.arg(m, args, 2).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let item_ty = c.target[int.widen(e.index)]
+        let item_width = words(m, c, item_ty) * 8
+        let item_size = flow_logical_size(m, c, item_ty)
+        let a_ptr = scratch_words(mut l, 4)
+        let sz_v = constant(mut l, item_size)
+        let w_v = constant(mut l, item_width)
+        store_words(mut l, a_ptr, 0, [to_val[0], cap_val[0], sz_v, w_v])
+        let status = flow_call_rt(mut l, g, 3, a_ptr, out_ptr)
+        flow_check_status(mut l, status)
+        let tag = read_word(mut l, out_ptr, 0)
+        flow_check_wire_capacity(mut l, tag, out_ptr)
+        let id = read_word(mut l, out_ptr, 1)
+        return Ok(Some(flow_wire_result(m, c, mut l, ty, tag, [id])))
+    }
+    if name == "stage" {
+        let to_val = sub(m, c, mut l, check.arg(m, args, 1).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let cap_val = sub(m, c, mut l, check.arg(m, args, 2).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let m_val = sub(m, c, mut l, check.arg(m, args, 3).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let k_val = sub(m, c, mut l, check.arg(m, args, 4).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let x_expr = check.arg(m, args, 5).value
+        let x_val = sub(m, c, mut l, x_expr)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let target_fn = c.target[int.widen(e.index)]
+        let sig = view c.signatures[int.widen(target_fn)]
+        let x_ty = sig.params[0]
+        let res_parts = types.items(c.tys, sig.result)
+        let types.OptionOf(b_ty) = c.tys[int.widen(res_parts[1])] else {
+            return Error("unexpected flow.stage output type")
+        }
+        let x_words = words(m, c, x_ty)
+        let x_len = x_words * 8
+        let x_size = flow_logical_size(m, c, x_ty)
+        let b_width = words(m, c, b_ty) * 8
+        let b_size = flow_logical_size(m, c, b_ty)
+        let state_ptr = if x_words > 0 {
+            let sp = scratch_words(mut l, x_words)
+            store_words(mut l, sp, 0, x_val)
+            sp
+        } else {
+            out_ptr
+        }
+        let adapter = flow_stage_adapter(mut l, target_fn)
+        let a_ptr = scratch_words(mut l, 11)
+        let x_len_v = constant(mut l, x_len)
+        let x_size_v = constant(mut l, x_size)
+        let b_width_v = constant(mut l, b_width)
+        let b_size_v = constant(mut l, b_size)
+        let one_v = constant(mut l, 1)
+        store_words(
+            mut l,
+            a_ptr,
+            0,
+            [
+                to_val[0],
+                cap_val[0],
+                m_val[0],
+                k_val[0],
+                state_ptr,
+                x_len_v,
+                x_size_v,
+                b_width_v,
+                b_size_v,
+                one_v,
+                adapter,
+            ],
+        )
+        let status = flow_call_rt(mut l, g, 2, a_ptr, out_ptr)
+        flow_check_status(mut l, status)
+        let tag = read_word(mut l, out_ptr, 0)
+        flow_check_wire_capacity(mut l, tag, out_ptr)
+        let id = read_word(mut l, out_ptr, 1)
+        return Ok(Some(flow_wire_result(m, c, mut l, ty, tag, [id])))
+    }
+    if name == "push" {
+        let p_val = sub(m, c, mut l, check.arg(m, args, 1).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let k_val = sub(m, c, mut l, check.arg(m, args, 2).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let x_expr = check.arg(m, args, 3).value
+        let x_val = sub(m, c, mut l, x_expr)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let x_ty = c.types[int.widen(x_expr.index)]
+        let x_words = words(m, c, x_ty)
+        let x_ptr = if x_words > 0 {
+            let xp = scratch_words(mut l, x_words)
+            store_words(mut l, xp, 0, x_val)
+            xp
+        } else {
+            out_ptr
+        }
+        let a_ptr = scratch_words(mut l, 4)
+        let x_bytes_v = constant(mut l, x_words * 8)
+        store_words(mut l, a_ptr, 0, [p_val[0], k_val[0], x_ptr, x_bytes_v])
+        let status = flow_call_rt(mut l, g, 4, a_ptr, out_ptr)
+        flow_check_status(mut l, status)
+        let tag = read_word(mut l, out_ptr, 0)
+        // Push[T] = Ok(0) | Ended(T)(1) | Order(T)(2) | Closed(T)(3) | Stalled(T)(4).
+        let mut out: List[ir.ValueId] = [tag]
+        for w in x_val {
+            ir.push(mut out, w)
+        }
+        let total = words(m, c, ty)
+        while list.len(out) < total {
+            ir.push(mut out, zero)
+        }
+        return Ok(Some(take out))
+    }
+    if name == "advance" {
+        let p_val = sub(m, c, mut l, check.arg(m, args, 1).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let k_val = sub(m, c, mut l, check.arg(m, args, 2).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let a_ptr = scratch_words(mut l, 2)
+        store_words(mut l, a_ptr, 0, [p_val[0], k_val[0]])
+        let status = flow_call_rt(mut l, g, 5, a_ptr, out_ptr)
+        flow_check_status(mut l, status)
+        return Ok(Some(ir.empty_list()))
+    }
+    if name == "end" {
+        let p_val = sub(m, c, mut l, check.arg(m, args, 1).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let a_ptr = scratch_words(mut l, 1)
+        store_words(mut l, a_ptr, 0, [p_val[0]])
+        let status = flow_call_rt(mut l, g, 6, a_ptr, out_ptr)
+        flow_check_status(mut l, status)
+        return Ok(Some(ir.empty_list()))
+    }
+    if name == "next" {
+        let s_val = sub(m, c, mut l, check.arg(m, args, 1).value)?
+        if l.cur == None {
+            return Ok(None)
+        }
+        let item_ty = c.target[int.widen(e.index)]
+        let item_words = words(m, c, item_ty)
+        let dst_ptr = if item_words > 0 {
+            scratch_words(mut l, item_words)
+        } else {
+            out_ptr
+        }
+        let a_ptr = scratch_words(mut l, 2)
+        store_words(mut l, a_ptr, 0, [s_val[0], dst_ptr])
+        let status = flow_call_rt(mut l, g, 7, a_ptr, out_ptr)
+        flow_check_status(mut l, status)
+        let tag = read_word(mut l, out_ptr, 0)
+        let w1 = read_word(mut l, out_ptr, 1)
+        let w2 = read_word(mut l, out_ptr, 2)
+        let total = words(m, c, ty)
+        // Pull[T]:
+        //   tag 0 = Item(key: w1, from: w2, x: *dst)
+        //   tag 1 = Dropped(from: w2, at: w1)
+        //   tag 2 = End
+        //   tag 3 = Stalled
+        let one_v = constant(mut l, 1)
+        let is_drop = compare(mut l, ir.Eq, types.U64, tag, one_v)
+        let drop_b = block(mut l, 0)
+        let other_b = block(mut l, 0)
+        let join = join_block(mut l, total)
+        branch(mut l, is_drop, drop_b, other_b)
+
+        l.cur = Some(drop_b)
+        let mut drop_out: List[ir.ValueId] = [tag, w2, w1]
+        while list.len(drop_out) < total {
+            ir.push(mut drop_out, zero)
+        }
+        jump(mut l, join, drop_out)
+
+        l.cur = Some(other_b)
+        let mut item_out: List[ir.ValueId] = [tag, w1, w2]
+        if item_words > 0 {
+            for w in read_words(mut l, dst_ptr, 0, item_words) {
+                ir.push(mut item_out, w)
+            }
+        }
+        while list.len(item_out) < total {
+            ir.push(mut item_out, zero)
+        }
+        jump(mut l, join, item_out)
+
+        l.cur = Some(join)
+        return Ok(Some(params_of(l, join)))
+    }
+    Error("unknown flow operation")
+}

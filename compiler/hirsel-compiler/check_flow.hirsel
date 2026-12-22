@@ -1,0 +1,583 @@
+// CONC-14: Flows (`flow.new`, `sink`, `stage`, `port`, `push`, `advance`, `end`, `next`, `finish`).
+
+fn prelude_record_instance(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    n: u32,
+    name: String,
+    t: u32,
+) -> Result[u32, Refusal] {
+    let template = prelude_type(m, mut c, name)?
+    let types.RecordOf(r) = c.tys[int.widen(template)] else {
+        return Error(refuse(m, n, "LANG-7", "missing prelude type"))
+    }
+    let Some(i) = instance_of(m, mut c, GENERIC_RECORD, r, [t], n)? else {
+        return Ok(types.NEVER)
+    }
+    Ok(intern(mut c, types.RecordOf(i)))
+}
+
+fn flow_handle_item(m: source.syntax.Module, c: Ctx, ty: u32, name: String) -> Option[u32] {
+    if int.widen(ty) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let types.RecordOf(r) = c.tys[int.widen(ty)] else {
+        return None
+    }
+    for x in view c.generic.instances.rows {
+        if x.index == r && x.kind == GENERIC_RECORD {
+            let row = view m.records[int.widen(x.template)]
+            if (
+                m.units[int.widen(row.unit)].name == PRELUDE_UNIT
+                    || staged_prelude(m) == Some(row.unit)
+            )
+                && spelled(m, row.name, name) {
+                let args = args_of(c, x)
+                if list.len(args) == 1 {
+                    return Some(args[0])
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_flow_item(m: source.syntax.Module, mut c: Ctx, t: u32, at: u32) -> Result[(), Refusal] {
+    if t == types.NEVER || t == types.NO_TYPE {
+        return Ok(())
+    }
+    let mut seen: List[u32] = ir.empty_list()
+    if !has_bound(m, mut c, t, "plain", mut seen) {
+        return Error(refuse(m, at, "CONC-14", "flow item and state types must be plain + codec"))
+    }
+    let mut seen2: List[u32] = ir.empty_list()
+    if !has_bound(m, mut c, t, "codec", mut seen2) {
+        return Error(refuse(m, at, "CONC-14", "flow item and state types must be plain + codec"))
+    }
+    Ok(())
+}
+
+fn flow_mut_arg(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    args: source.syntax.Range,
+    index: u64,
+) -> Result[(), Refusal] {
+    let a = arg(m, args, index)
+    if a.mode != source.syntax.MUT {
+        return Error(refuse(m, token_of(m, a.value), "OWN-7", "expected `mut` Flow argument"))
+    }
+    let _ = expr(m, mut c, a.value, types.FLOW)?
+    Ok(())
+}
+
+fn flow_type_holds_handle(m: source.syntax.Module, c: Ctx, t: u32, depth: u64) -> bool {
+    if depth > 64 || t == types.NO_TYPE || t == types.NEVER {
+        return false
+    }
+    if types.is_grant(t)
+        || types.is_owned_handle(t)
+        || types.is_media_handle(t)
+        || types.is_held(t)
+        || t == types.HOST_FILE
+        || t == types.CLOCK_HAND
+        || t == types.CORES
+        || t == types.FLOW {
+        return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    match c.tys[int.widen(t)] {
+        types.SenderOf(_)
+            | types.ReceiverOf(_)
+            | types.ClientOf(_)
+            | types.InboxOf(_)
+            | types.TaskOf(_)
+            | types.LatestOf(_)
+            | types.PublisherOf(_)
+            | types.ReaderOf(_)
+            | types.SecretOf(_)
+            | types.ServedOf(_)
+            | types.CallOf(_)
+            | types.CodeOf(_) => true,
+        types.RecordOf(r) => {
+            let def = m.records[int.widen(r)]
+            if def.is_resource {
+                return true
+            }
+            for i in low(def.fields) .. high(def.fields) {
+                if flow_type_holds_handle(m, c, c.field_ty[i], depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        types.SumOf(s) => {
+            let vs = m.sums[int.widen(s)].variants
+            for v in low(vs) .. high(vs) {
+                let fs = m.variants[v].fields
+                for i in low(fs) .. high(fs) {
+                    if flow_type_holds_handle(m, c, c.field_ty[i], depth + 1) {
+                        return true
+                    }
+                }
+            }
+            false
+        },
+        types.TupleOf(head: h, rest: r) => {
+            flow_type_holds_handle(m, c, h, depth + 1) || flow_type_holds_handle(m, c, r, depth + 1)
+        },
+        types.OptionOf(e)
+            | types.ListOf(e)
+            | types.DequeOf(e)
+            | types.ColumnsOf(e)
+            | types.CellOf(e)
+            | types.BoxOf(e)
+            | types.ArcOf(e)
+            | types.RcOf(e)
+            | types.SharedOf(e)
+            | types.InlineOf(element: e, ..) => flow_type_holds_handle(m, c, e, depth + 1),
+        types.ResultOf(ok: o, err: e) => {
+            flow_type_holds_handle(m, c, o, depth + 1) || flow_type_holds_handle(m, c, e, depth + 1)
+        },
+        types.MapOf(k: k, v: v) => {
+            flow_type_holds_handle(m, c, k, depth + 1) || flow_type_holds_handle(m, c, v, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+fn flow_stage_target(m: source.syntax.Module, c: Ctx, body: source.syntax.ExprId) -> Option[u32] {
+    let at: u64 = int.widen(body.index)
+    if (c.kind[at] == FUNCTION || c.kind[at] == FUNCTION_VALUE) && c.target[at] != NONE {
+        return Some(c.target[at])
+    }
+    if let source.syntax.Call(callee: f, args: r, ..) = source.syntax.expr(m, body) {
+        if r.len == 1 {
+            if let source.syntax.Field(base: b, name: k) = source.syntax.expr(m, f) {
+                if let Some(q) = namespace(m, c, b) {
+                    if spelled(m, q.1, "code") && spelled(m, k, "describe") {
+                        let inner = arg(m, r, 0).value
+                        let iat: u64 = int.widen(inner.index)
+                        if (c.kind[iat] == FUNCTION || c.kind[iat] == FUNCTION_VALUE)
+                            && c.target[iat] != NONE {
+                            return Some(c.target[iat])
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn check_flow_transform(
+    m: source.syntax.Module,
+    c: Ctx,
+    root_fn: u32,
+    at: u32,
+) -> Result[(), Refusal] {
+    let mut work: List[u32] = [root_fn]
+    let mut seen: List[u32] = [root_fn]
+    let mut wi = 0u64
+    while wi < list.len(work) {
+        let f = work[wi]
+        wi += 1
+        let fi: u64 = int.widen(f)
+        let body_expr = if fi < list.len(m.functions) {
+            if m.functions[fi].waits {
+                return Error(refuse(m, at, "CONC-14", "flow stage body may not wait"))
+            }
+            m.functions[fi].body
+        } else {
+            let idx = fi - list.len(m.functions)
+            if idx < list.len(c.lifted) {
+                if types.callable_waits(c.tys, c.lifted[idx].ty) {
+                    return Error(refuse(m, at, "CONC-14", "flow stage body may not wait"))
+                }
+                c.lifted[idx].body
+            } else {
+                continue
+            }
+        }
+        let mut stack: List[source.syntax.ExprId] = [body_expr]
+        while let Some(e) = list.pop(mut stack) {
+            let idx: u64 = int.widen(e.index)
+            if idx < list.len(c.types) && flow_type_holds_handle(m, c, c.types[idx], 0) {
+                return Error(refuse(
+                    m,
+                    at,
+                    "CONC-14",
+                    "flow stage body may not hold a resource or capability",
+                ))
+            }
+            if idx < list.len(c.kind) {
+                if c.kind[idx] == CALL_VALUE {
+                    if let source.syntax.Call(callee: cal, ..) = source.syntax.expr(m, e) {
+                        if let source.syntax.Closure(..) = source.syntax.expr(m, cal) {
+                            // Local closure written directly inside the reach is allowed.
+                        } else {
+                            return Error(refuse(
+                                m,
+                                at,
+                                "CONC-14",
+                                "flow stage body may not call through a callable value",
+                            ))
+                        }
+                    }
+                } else if (c.kind[idx] == FUNCTION || c.kind[idx] == FUNCTION_VALUE)
+                    && c.target[idx] != NONE {
+                    let next_f = c.target[idx]
+                    if !list.contains(seen, next_f) {
+                        ir.push(mut seen, next_f)
+                        ir.push(mut work, next_f)
+                    }
+                }
+            }
+            if let source.syntax.Closure(..) = source.syntax.expr(m, e) {
+                if idx < list.len(c.target) && c.target[idx] != NONE {
+                    let next_f = c.target[idx]
+                    if !list.contains(seen, next_f) {
+                        ir.push(mut seen, next_f)
+                        ir.push(mut work, next_f)
+                    }
+                }
+                continue
+            }
+            push_expr_children(m, e, mut stack)
+        }
+    }
+    Ok(())
+}
+
+fn push_expr_children(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut stack: List[source.syntax.ExprId],
+) {
+    match source.syntax.expr(m, e) {
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            for i in low(stmts) .. high(stmts) {
+                match m.stmts[i] {
+                    source.syntax.Let(value: v, ..) => ir.push(mut stack, v),
+                    source.syntax.Assign(target: t, value: v, ..) => {
+                        ir.push(mut stack, t)
+                        ir.push(mut stack, v)
+                    },
+                    source.syntax.Eval(v) => ir.push(mut stack, v),
+                }
+            }
+            if let Some(t) = tail {
+                ir.push(mut stack, t)
+            }
+        },
+        source.syntax.Call(callee: f, args: r, ..) => {
+            ir.push(mut stack, f)
+            for i in 0u64 .. int.widen(r.len) {
+                ir.push(mut stack, arg(m, r, i).value)
+            }
+        },
+        source.syntax.Binary(left: a, right: b, ..) => {
+            ir.push(mut stack, a)
+            ir.push(mut stack, b)
+        },
+        source.syntax.Unary(operand: v, ..)
+            | source.syntax.Field(base: v, ..)
+            | source.syntax.Try(value: v, ..)
+            | source.syntax.Ascribe(value: v, ..)
+            | source.syntax.Moved(operand: v, ..) => ir.push(mut stack, v),
+        source.syntax.If(condition: cond, yes: y, no: n, ..) => {
+            ir.push(mut stack, cond)
+            ir.push(mut stack, y)
+            if let Some(x) = n {
+                ir.push(mut stack, x)
+            }
+        },
+        source.syntax.While(condition: cond, body: b, ..) => {
+            ir.push(mut stack, cond)
+            ir.push(mut stack, b)
+        },
+        source.syntax.Loop(body: b, ..) => ir.push(mut stack, b),
+        source.syntax.For(iter: it, body: b, ..) => {
+            ir.push(mut stack, it)
+            ir.push(mut stack, b)
+        },
+        source.syntax.Match(subject: s, arms: arms, ..) => {
+            ir.push(mut stack, s)
+            for i in low(arms) .. high(arms) {
+                if let Some(g) = m.arms[i].guard {
+                    ir.push(mut stack, g)
+                }
+                ir.push(mut stack, m.arms[i].body)
+            }
+        },
+        source.syntax.Tuple(items: items, ..) | source.syntax.Elements(items: items, ..) => {
+            for i in 0u64 .. int.widen(items.len) {
+                ir.push(mut stack, arg(m, items, i).value)
+            }
+        },
+        source.syntax.Return(value: Some(v), ..) | source.syntax.Break(value: Some(v), ..) => {
+            ir.push(mut stack, v)
+        },
+        source.syntax.Index(base: a, index: b, ..) => {
+            ir.push(mut stack, a)
+            ir.push(mut stack, b)
+        },
+        _ => {},
+    }
+}
+
+fn flow_must_wait(m: source.syntax.Module, c: Ctx, at: u32) -> Result[(), Refusal] {
+    if !c.waits {
+        return Error(refuse(m, at, "LANG-8", "waiting flow operation requires a `waits` function"))
+    }
+    Ok(())
+}
+
+fn flow_call(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    n: u32,
+    args: source.syntax.Range,
+    want: u32,
+    ok_hint: u32,
+    explicit: Option[(source.syntax.Range, u32)],
+) -> Result[u32, Refusal] {
+    let at: u64 = int.widen(e.index)
+    if spelled(m, n, "new") {
+        arity(m, n, args, 0)?
+        c.kind[at] = HANDLE_CALL
+        return Ok(types.FLOW)
+    }
+    if spelled(m, n, "sink") {
+        arity(m, n, args, 1)?
+        c.kind[at] = HANDLE_CALL
+        flow_mut_arg(m, mut c, args, 0)?
+        let mut item = types.NO_TYPE
+        if let Some((r, tat)) = explicit {
+            if r.len != 1 {
+                return Error(refuse(m, tat, "LANG-12", "expected one type argument"))
+            }
+            item = type_argument(m, mut c, c.unit, m.type_args[low(r)])?
+        }
+        let wire_ty = prelude_type(m, mut c, "Wire")?
+        let ok_ty = result_payload(c, want, ok_hint, wire_ty)
+        if item == types.NO_TYPE && int.widen(ok_ty) >= types.FIRST_COMPOSITE {
+            let parts = types.items(c.tys, ok_ty)
+            if list.len(parts) == 2 {
+                if let Some(t) = flow_handle_item(m, c, parts[0], "Sink") {
+                    item = t
+                } else if let Some(t) = flow_handle_item(m, c, parts[1], "Into") {
+                    item = t
+                }
+            }
+        }
+        if item == types.NO_TYPE {
+            return Error(refuse(m, n, "LANG-11", "cannot infer flow.sink item type"))
+        }
+        check_flow_item(m, mut c, item, n)?
+        let sink_ty = prelude_record_instance(m, mut c, n, "Sink", item)?
+        let into_ty = prelude_record_instance(m, mut c, n, "Into", item)?
+        let pair_ty = pair_of(mut c, sink_ty, into_ty)
+        return Ok(intern(mut c, types.ResultOf(ok: pair_ty, err: wire_ty)))
+    }
+    if spelled(m, n, "port") {
+        arity(m, n, args, 3)?
+        c.kind[at] = HANDLE_CALL
+        flow_mut_arg(m, mut c, args, 0)?
+        let to_ty = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some(item) = flow_handle_item(m, c, to_ty, "Into") else {
+            return Error(refuse(
+                m,
+                token_of(m, arg(m, args, 1).value),
+                "LANG-11",
+                "expected Into[T]",
+            ))
+        }
+        check_flow_item(m, mut c, item, token_of(m, arg(m, args, 1).value))?
+        let cap_ty = plain_arg(m, mut c, args, 2, types.U32)?
+        expect(m, c, arg(m, args, 2).value, cap_ty, types.U32)?
+        let port_ty = prelude_record_instance(m, mut c, n, "Port", item)?
+        let wire_ty = prelude_type(m, mut c, "Wire")?
+        c.target[at] = item
+        return Ok(intern(mut c, types.ResultOf(ok: port_ty, err: wire_ty)))
+    }
+    if spelled(m, n, "stage") {
+        arity(m, n, args, 7)?
+        c.kind[at] = HANDLE_CALL
+        flow_mut_arg(m, mut c, args, 0)?
+        let to_ty = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some(b_ty) = flow_handle_item(m, c, to_ty, "Into") else {
+            return Error(refuse(
+                m,
+                token_of(m, arg(m, args, 1).value),
+                "LANG-11",
+                "expected Into[B]",
+            ))
+        }
+        check_flow_item(m, mut c, b_ty, token_of(m, arg(m, args, 1).value))?
+        let cap_ty = plain_arg(m, mut c, args, 2, types.U32)?
+        expect(m, c, arg(m, args, 2).value, cap_ty, types.U32)?
+        let m_arg = arg(m, args, 3)
+        if m_arg.mode != source.syntax.BYTE_COUNT {
+            return Error(refuse(
+                m,
+                token_of(m, m_arg.value),
+                "LANG-13",
+                "expected `bytes` budget argument",
+            ))
+        }
+        let _ = expr(m, mut c, m_arg.value, types.U64)?
+        let k_arg = arg(m, args, 4)
+        if k_arg.mode != source.syntax.STEP_COUNT {
+            return Error(refuse(
+                m,
+                token_of(m, k_arg.value),
+                "LANG-13",
+                "expected `steps` budget argument",
+            ))
+        }
+        let _ = expr(m, mut c, k_arg.value, types.U64)?
+        let x_expr = arg(m, args, 5).value
+        let x_ty = plain_arg(m, mut c, args, 5, types.NO_TYPE)?
+        let body_expr = arg(m, args, 6).value
+        let body_ty = plain_arg(m, mut c, args, 6, types.NO_TYPE)?
+        let body_at = token_of(m, body_expr)
+        let (is_static, call_ty) = if int.widen(body_ty) >= types.FIRST_COMPOSITE {
+            match c.tys[int.widen(body_ty)] {
+                types.StaticFnOf(inner) => (true, inner),
+                types.CallableOf(..) => (false, body_ty),
+                _ => return Error(refuse(m, body_at, "CONC-14", "expected stage body function")),
+            }
+        } else {
+            return Error(refuse(m, body_at, "CONC-14", "expected stage body function"))
+        }
+        let types.CallableOf(params: ps, ..) = c.tys[int.widen(call_ty)] else {
+            return Error(refuse(m, body_at, "CONC-14", "expected stage body function"))
+        }
+        let p_items = types.items(c.tys, ps)
+        if list.len(p_items) != 3 {
+            return Error(refuse(m, body_at, "CONC-14", "stage body must take (take X, u64, A)"))
+        }
+        let a_ty = p_items[2]
+        let state_ty = if x_ty == types.I64 && p_items[0] == types.U64 {
+            types.U64
+        } else {
+            p_items[0]
+        }
+        let _ = expr(m, mut c, x_expr, state_ty)?
+        let opt_b = intern(mut c, types.OptionOf(b_ty))
+        let res_pair = pair_of(mut c, state_ty, opt_b)
+        let want_params = tuple_of(mut c, [state_ty, types.U64, a_ty])
+        let want_call = intern(
+            mut c,
+            types.CallableOf(
+                scope: source.syntax.PLAIN,
+                params: want_params,
+                muts: 0,
+                takes: 1,
+                result: res_pair,
+                waits: false,
+                noalloc: false,
+            ),
+        )
+        let want_body = if is_static {
+            intern(mut c, types.StaticFnOf(want_call))
+        } else {
+            want_call
+        }
+        expect(m, c, body_expr, body_ty, want_body)?
+        check_flow_item(m, mut c, state_ty, token_of(m, x_expr))?
+        check_flow_item(m, mut c, a_ty, body_at)?
+        let Some(target_fn) = flow_stage_target(m, c, body_expr) else {
+            return Error(refuse(m, body_at, "CONC-14", "stage body must be a static function"))
+        }
+        check_flow_transform(m, c, target_fn, body_at)?
+        c.target[at] = target_fn
+        let into_a = prelude_record_instance(m, mut c, n, "Into", a_ty)?
+        let wire_ty = prelude_type(m, mut c, "Wire")?
+        return Ok(intern(mut c, types.ResultOf(ok: into_a, err: wire_ty)))
+    }
+    if spelled(m, n, "push") {
+        arity(m, n, args, 4)?
+        c.kind[at] = HANDLE_CALL
+        flow_must_wait(m, c, n)?
+        flow_mut_arg(m, mut c, args, 0)?
+        let p_ty = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some(item) = flow_handle_item(m, c, p_ty, "Port") else {
+            return Error(refuse(
+                m,
+                token_of(m, arg(m, args, 1).value),
+                "LANG-11",
+                "expected Port[T]",
+            ))
+        }
+        let k_ty = plain_arg(m, mut c, args, 2, types.U64)?
+        expect(m, c, arg(m, args, 2).value, k_ty, types.U64)?
+        let x_ty = plain_arg(m, mut c, args, 3, item)?
+        expect(m, c, arg(m, args, 3).value, x_ty, item)?
+        return prelude_instance(m, mut c, n, "Push", item)
+    }
+    if spelled(m, n, "advance") {
+        arity(m, n, args, 3)?
+        c.kind[at] = HANDLE_CALL
+        flow_mut_arg(m, mut c, args, 0)?
+        let p_ty = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some(_) = flow_handle_item(m, c, p_ty, "Port") else {
+            return Error(refuse(
+                m,
+                token_of(m, arg(m, args, 1).value),
+                "LANG-11",
+                "expected Port[T]",
+            ))
+        }
+        let k_ty = plain_arg(m, mut c, args, 2, types.U64)?
+        expect(m, c, arg(m, args, 2).value, k_ty, types.U64)?
+        return Ok(types.UNIT)
+    }
+    if spelled(m, n, "end") {
+        arity(m, n, args, 2)?
+        c.kind[at] = HANDLE_CALL
+        flow_mut_arg(m, mut c, args, 0)?
+        let p_ty = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some(_) = flow_handle_item(m, c, p_ty, "Port") else {
+            return Error(refuse(
+                m,
+                token_of(m, arg(m, args, 1).value),
+                "LANG-11",
+                "expected Port[T]",
+            ))
+        }
+        return Ok(types.UNIT)
+    }
+    if spelled(m, n, "next") {
+        arity(m, n, args, 2)?
+        c.kind[at] = HANDLE_CALL
+        flow_must_wait(m, c, n)?
+        flow_mut_arg(m, mut c, args, 0)?
+        let s_ty = plain_arg(m, mut c, args, 1, types.NO_TYPE)?
+        let Some(item) = flow_handle_item(m, c, s_ty, "Sink") else {
+            return Error(refuse(
+                m,
+                token_of(m, arg(m, args, 1).value),
+                "LANG-11",
+                "expected Sink[T]",
+            ))
+        }
+        c.target[at] = item
+        return prelude_instance(m, mut c, n, "Pull", item)
+    }
+    if spelled(m, n, "finish") {
+        arity(m, n, args, 1)?
+        c.kind[at] = HANDLE_TAKE
+        c.target[at] = 0
+        flow_must_wait(m, c, n)?
+        let f_ty = handle_input(m, mut c, args, 0, types.FLOW)?
+        expect(m, c, arg(m, args, 0).value, f_ty, types.FLOW)?
+        let fail_ty = prelude_type(m, mut c, "Failure")?
+        return Ok(intern(mut c, types.ResultOf(ok: types.UNIT, err: fail_ty)))
+    }
+    Error(refuse(m, n, "CONC-14", "unknown flow operation"))
+}
