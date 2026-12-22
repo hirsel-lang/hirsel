@@ -1206,8 +1206,19 @@ pub type TypedWriteError = DepthLimit | Binary(codec.DecodeError) | LengthOverfl
 
 type WritePass: key = CheckAndWrite | WriteMeasured
 
+scoped type Output = Octet(u8) | Run(View[Bytes])
+
+fn output_octets(part: Output, send: scoped fn(u8)) {
+    match part {
+        Octet(x) => send(x),
+        Run(run) => for x in run {
+            send(x)
+        },
+    }
+}
+
 scoped type TypedWriter {
-    byte: scoped fn(u8),
+    emit: scoped fn(Output),
     pass: WritePass
 }
 
@@ -1246,8 +1257,8 @@ fn stream_typed[T](
     pass: WritePass,
 ) -> Result[u64, TypedWriteError] {
     let w = TypedWriter(
-        byte: scoped fn(x: u8) {
-            send(x)
+        emit: scoped fn(part: Output) {
+            output_octets(part, send)
         },
         pass,
     )
@@ -1287,13 +1298,18 @@ pub fn push_typed[T](
     let mut raw = string.into_bytes(replace(mut out, string.new()))
     // The reservation covers length, so no push admits anything. The measured
     // pass already checked the value, so streaming it cannot fail part-way.
-    let _ = stream_typed(
-        format,
+    let _ = write_profile(
+        format.plan,
         scratch,
-        scoped fn(byte: u8) {
-            list.push(mut raw, byte)
-        },
-        WriteMeasured,
+        TypedWriter(
+            emit: scoped fn(part: Output) {
+                match part {
+                    Octet(x) => list.push(mut raw, x),
+                    Run(run) => list.append(mut raw, run),
+                }
+            },
+            pass: WriteMeasured,
+        ),
     )
     out = match string.from_utf8(take raw) {
         Ok(take text) => take text,
@@ -1350,17 +1366,20 @@ pkg fn output_count(mut length: u64, add: u64) -> Result[(), TypedWriteError] no
 
 fn output_byte(w: TypedWriter, mut length: u64, b: u8) -> Result[(), TypedWriteError] {
     output_count(mut length, 1)?
-    (w.byte)(b)
+    (w.emit)(Octet(b))
+    Ok(())
+}
+
+fn output_run(w: TypedWriter, mut length: u64, b: Bytes) -> Result[(), TypedWriteError] {
+    if list.len(b) != 0 {
+        output_count(mut length, list.len(b))?
+        (w.emit)(Run(view b))
+    }
     Ok(())
 }
 
 fn output_literal(w: TypedWriter, mut length: u64, s: String) -> Result[(), TypedWriteError] {
-    let b = string.as_bytes(s)
-    output_count(mut length, list.len(b))?
-    for x in b {
-        (w.byte)(x)
-    }
-    Ok(())
+    output_run(w, mut length, string.as_bytes(s))
 }
 
 const FRAME_ARRAY: u64 = 0
@@ -1803,25 +1822,14 @@ fn write_key(w: TypedWriter, mut length: u64, key: String) -> Result[(), TypedWr
 
 fn write_quoted(w: TypedWriter, mut length: u64, b: Bytes) -> Result[(), TypedWriteError] {
     output_byte(w, mut length, b'"')?
-    for x in b {
-        write_string_byte(w, mut length, x)?
+    let mut i = 0u64
+    while i < list.len(b) {
+        let from = i
+        let (stop, escape) = json_scan.quoted_run(json_scan.HEX_ESCAPES, b, mut i)
+        output_run(w, mut length, list.slice(b, from, stop))?
+        output_literal(w, mut length, escape)?
     }
     output_byte(w, mut length, b'"')
-}
-
-fn write_string_byte(w: TypedWriter, mut length: u64, b: u8) -> Result[(), TypedWriteError] {
-    let width = json.glyphs.quoted_byte_size(b)
-    if width == 6 {
-        let (hi, lo) = hex.encode_byte(b, true)
-        output_literal(w, mut length, "\\u00")?
-        output_byte(w, mut length, hi)?
-        output_byte(w, mut length, lo)
-    } else {
-        if width == 2 {
-            output_byte(w, mut length, b'\\')?
-        }
-        output_byte(w, mut length, b)
-    }
 }
 
 fn write_base64(w: TypedWriter, mut length: u64, b: Bytes) -> Result[(), TypedWriteError] {
@@ -1962,19 +1970,19 @@ fn stream_piece(
             let mut n = 0u64
             let mut measured = 0u64
             let writer = TypedWriter(
-                byte: scoped fn(x: u8) {
-                    glyphs[n] = x
-                    n += 1
+                emit: scoped fn(part: Output) {
+                    output_octets(
+                        part,
+                        scoped fn(x: u8) {
+                            glyphs[n] = x
+                            n += 1
+                        },
+                    )
                 },
                 pass: WriteMeasured,
             )
             render_piece(plan, binary, mut pos, piece, writer, mut measured)?
-            for i in 0 .. n {
-                if !stream_byte(glyphs[i], mut chunk, flush) {
-                    return Ok(false)
-                }
-            }
-            Ok(true)
+            Ok(stream_run(bytebuf.view_inline(glyphs, 0, n), mut chunk, flush))
         },
     }
 }
@@ -1990,6 +1998,24 @@ fn stream_byte(byte: u8, mut chunk: Bytes, flush: scoped fn(Bytes) -> bool waits
     true
 }
 
+// Flushes exactly where a stream_byte per byte would.
+fn stream_run(run: Bytes, mut chunk: Bytes, flush: scoped fn(Bytes) -> bool waits) -> bool waits {
+    let mut i = 0u64
+    while i < list.len(run) {
+        if list.len(chunk) == list.capacity(chunk) {
+            if !flush(chunk) {
+                return false
+            }
+            list.clear(mut chunk)
+        }
+        let room = list.capacity(chunk) - list.len(chunk)
+        let next = i + order.min(room, list.len(run) - i)
+        list.append(mut chunk, list.slice(run, i, next))
+        i = next
+    }
+    true
+}
+
 fn stream_quoted(
     text: Bytes,
     mut chunk: Bytes,
@@ -1998,24 +2024,13 @@ fn stream_quoted(
     if !stream_byte(b'"', mut chunk, flush) {
         return false
     }
-    for byte in text {
-        if byte < 32u8 {
-            let (a, b) = hex.encode_byte(byte, true)
-            if !stream_byte(b'\\', mut chunk, flush)
-                || !stream_byte(b'u', mut chunk, flush)
-                || !stream_byte(b'0', mut chunk, flush)
-                || !stream_byte(b'0', mut chunk, flush)
-                || !stream_byte(a, mut chunk, flush)
-                || !stream_byte(b, mut chunk, flush) {
-                return false
-            }
-        } else {
-            if (byte == b'"' || byte == b'\\') && !stream_byte(b'\\', mut chunk, flush) {
-                return false
-            }
-            if !stream_byte(byte, mut chunk, flush) {
-                return false
-            }
+    let mut i = 0u64
+    while i < list.len(text) {
+        let from = i
+        let (stop, escape) = json_scan.quoted_run(json_scan.HEX_ESCAPES, text, mut i)
+        if !stream_run(list.slice(text, from, stop), mut chunk, flush)
+            || !stream_run(string.as_bytes(escape), mut chunk, flush) {
+            return false
         }
     }
     stream_byte(b'"', mut chunk, flush)
@@ -2058,9 +2073,5 @@ fn write_atom(
         return write_quoted(w, mut length, list.slice(binary, lo, hi))
     }
     let g = json.glyphs.scalar(profile, op, binary, mut pos)?
-    output_count(mut length, g.len)?
-    for i in 0 .. g.len {
-        (w.byte)(g.data[i])
-    }
-    Ok(())
+    output_run(w, mut length, bytebuf.view_inline(g.data, 0, g.len))
 }
