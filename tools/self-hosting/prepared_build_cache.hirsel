@@ -1016,17 +1016,6 @@ fn build_launcher_builder(
             list.push(mut units, (clone(u.0), clone(u.1)))
         }
     }
-    list.push(
-        mut units,
-        (
-            "native",
-            read_regular_bounded(
-                d,
-                "tools/self-hosting/prepared_link.hirsel",
-                SOURCE_FILE_LIMIT_BYTES,
-            )?,
-        ),
-    )
     let builder_src = read_regular_bounded(
         d,
         "tools/self-hosting/prepared_builder.hirsel",
@@ -1431,6 +1420,15 @@ pub fn open_depot(
             return Ok(None)
         }
     }
+    connect_depot(launcher, take chosen, depot_domain(launcher))
+}
+
+/// Opens the remote cache of `chosen` for the catalogs of `domain`.
+pub fn connect_depot(
+    launcher: prepared_run.Launcher,
+    take chosen: depot_cache.Settings,
+    domain: String,
+) -> Result[Option[Depot], String] waits {
     let signer = depot_signer(chosen)?
     if list.is_empty(chosen.trusted) && option.is_none(signer) {
         return Ok(None)
@@ -1449,7 +1447,7 @@ pub fn open_depot(
     Ok(Some(Depot(
         launcher: clone(launcher),
         network,
-        remote: depot_cache.Remote(settings: take chosen, domain: depot_domain(launcher), keep),
+        remote: depot_cache.Remote(settings: take chosen, domain: clone(domain), keep),
         signer: take signer,
         read_token: take read_token,
         write_token: take write_token,
@@ -1806,4 +1804,161 @@ fn lock_depot(depot: Depot, path: String) -> Result[HostFile, String] waits {
     }
     let _ = host.close(take f)
     Error("\(path)/.lock: cannot take it")
+}
+
+/// The most of a kit archive that one record holds.
+const KIT_PART_BYTES: u64 = 16777216
+
+const KIT_ARCHIVE_BYTES: u64 = 805306368
+
+// Runs `work` for every part below `count`, side by side where this process can.
+fn kit_parts(count: u64, work: scoped fn(u64) -> Bytes) -> List[Bytes] {
+    let workers = native.par_width(count, None)
+    let mut done: List[Bytes] = list.with_capacity(count)
+    let mut at = 0u64
+    while at < count {
+        let width = std.order.min(workers, count - at)
+        if let Some(take some) = native.par_map(
+            width,
+            scoped fn(w: u64) -> Bytes {
+                work(at + w)
+            },
+        ) {
+            for part in some {
+                list.push(mut done, clone(part))
+            }
+            at += width
+        } else {
+            list.push(mut done, work(at))
+            at += 1
+        }
+    }
+    take done
+}
+
+// `kit-fetch` writes the archive a trusted builder published for a kit key, exiting 3 when the
+// remote cache holds none. `kit-publish` uploads one. A kit's key names everything it is staged
+// from but the compiler of its seed. SEED prefers that compiler's kit and accepts another's.
+fn serve_kit_archive(
+    d: Dir,
+    launcher: prepared_run.Launcher,
+    words: List[String],
+) -> Result[render.Output, String] waits {
+    let publishing = words[1] == "kit-publish"
+    let usage = "usage: hirsel self-host \(words[1]) KEY SEED ARCHIVE"
+    if list.len(words) != 5 {
+        return Ok(sh_err(2, usage))
+    }
+    let (Some(key), Some(seed)) = (hex_decode_32(words[2]), hex_decode_32(words[3])) else {
+        return Ok(sh_err(2, usage))
+    }
+    let absent = scoped fn(why: String) -> render.Output {
+        sh_err(3, "no kit \(words[2]): \(why)")
+    }
+    let configured = match user_config(launcher)? {
+        Some(data) => depot_cache.configured(data, [])?,
+        None => None,
+    }
+    let Some(take settings) = configured else {
+        return Ok(absent("this user has no remote cache"))
+    }
+    if prepared_run.offline(launcher) {
+        return Ok(absent("HIRSEL_OFFLINE is set"))
+    }
+    let domain = "kit:\(prepared_run.host_triple()):\(words[2])"
+    let Some(depot) = connect_depot(launcher, take settings, domain)? else {
+        return Ok(absent("the remote cache is closed to this user"))
+    }
+    let program = depot_cache.Program(base: take key, name: clone(b"kit"), source: take seed)
+    let mut notes = ""
+    let mut traffic = build_report.Traffic(requests: 0, received: Some(0), sent: Some(0))
+    if publishing {
+        if option.is_none(depot.signer) {
+            return Ok(sh_err(3, "this user has no signing key for the remote cache"))
+        }
+        let archive = read_regular_bounded(d, words[4], KIT_ARCHIVE_BYTES)?
+        let total = list.len(archive)
+        let level = option.unwrap(std.zstd.checked_level(1u8))
+        let pages = kit_parts(
+            (total + KIT_PART_BYTES - 1) / KIT_PART_BYTES,
+            scoped fn(i: u64) -> Bytes {
+                let start = i * KIT_PART_BYTES
+                let raw = list.slice(archive, start, std.order.min(total, start + KIT_PART_BYTES))
+                let mut record: Bytes = []
+                list.put_word_le(mut record, i)
+                list.put_word_le(mut record, total)
+                std.zstd.encode(mut record, raw, level)
+                let mut page = sha256_vec(record)
+                list.put_word_le(mut page, list.len(record))
+                list.append(mut page, record)
+                take page
+            },
+        )
+        depot_publish(
+            depot,
+            program,
+            pages,
+            scoped fn(_: Bytes) -> bool {
+                false
+            },
+            mut notes,
+            mut traffic,
+        )
+        return Ok(render.Output(
+            status: if string.is_empty(notes) {
+                0
+            } else {
+                1
+            },
+            out: "",
+            err: take notes,
+        ))
+    }
+    let (page, reason) = depot_receive(
+        depot,
+        program,
+        scoped fn(_: Bytes) -> bool {
+            false
+        },
+        mut notes,
+        mut traffic,
+    )
+    let mut records: List[(u64, u64)] = []
+    let mut total = 0u64
+    let mut at = 0u64
+    while at + 56 <= list.len(page) {
+        let size: u64 = list.word_le(page, at + 32)
+        if list.word_le(page, at + 40) != list.len(records) {
+            break
+        }
+        total = list.word_le(page, at + 48)
+        list.push(mut records, (at + 56, at + 40 + size))
+        at += 40 + size
+    }
+    let count = list.len(records)
+    if count == 0
+        || total > KIT_ARCHIVE_BYTES
+        || count != (total + KIT_PART_BYTES - 1) / KIT_PART_BYTES {
+        return Ok(absent("\(reason) \(notes)"))
+    }
+    let parts = kit_parts(
+        count,
+        scoped fn(i: u64) -> Bytes {
+            let mut raw: Bytes = []
+            let data = list.slice(page, records[i].0, records[i].1)
+            if let Error(_) = std.zstd.decode(mut raw, data, KIT_PART_BYTES, KIT_PART_BYTES) {
+                raw = []
+            }
+            take raw
+        },
+    )
+    let mut archive: Bytes = list.with_capacity(total)
+    for part in parts {
+        list.append(mut archive, part)
+    }
+    if list.len(archive) != total {
+        return Ok(absent("its parts are damaged"))
+    }
+    write_staged_rel(d, words[4], archive, MODE_STAGE_DATA)?
+    Ok(render.Output(status: 0, out: "", err: take notes))
 }

@@ -867,6 +867,87 @@ fn write_if_changed(d: Dir, rel: String, data: Bytes) -> Result[(), String] wait
     atomic_write_rel(d, rel, data)
 }
 
+fn launcher_identity(triple: String, driver_digest: Bytes) -> String {
+    if triple == "x86_64-unknown-linux-gnu" {
+        ""
+    } else {
+        hex_encode(driver_digest)
+    }
+}
+
+// This command carries the compiler that `boot` fixes, so it links the launcher itself.
+fn own_launcher(
+    owner: List[(String, Bytes)],
+    take raw: Bytes,
+    triple: String,
+    driver_digest: Bytes,
+) -> Result[Bytes, String] {
+    let mut names: List[String] = list.with_capacity(list.len(owner))
+    let mut ends: List[u64] = list.with_capacity(list.len(owner))
+    let mut end = 0u64
+    for unit in owner {
+        list.push(mut names, clone(unit.0))
+        end += list.len(unit.1)
+        list.push(mut ends, end)
+    }
+    let object = native.launcher_program(
+        names,
+        take raw,
+        take ends,
+        triple,
+        launcher_identity(triple, driver_digest),
+    )
+        ?=> |why| "launcher: \(why)"
+    Ok(take object)
+}
+
+// The compiler moved, so a builder compiled by its fixed point links the launcher.
+fn sealed_launcher(
+    d: Dir,
+    cache: BuildCache,
+    boot: DriverBoot,
+    compiler_units: List[(String, Bytes)],
+    owner: List[(String, Bytes)],
+    take raw: Bytes,
+    triple: String,
+) -> Result[Bytes, String] waits {
+    let meta = emit_owner_metadata(owner, sha256_vec(raw))
+    let (
+        builder,
+        _,
+        _,
+    ) = build_launcher_builder(
+        d,
+        cache,
+        boot.image,
+        boot.digest,
+        boot.shell,
+        boot.descriptor,
+        compiler_units,
+        meta,
+    )?
+    let mut argv: List[String] = ["launcher-builder"]
+    let identity = launcher_identity(triple, boot.digest)
+    if !string.is_empty(identity) {
+        list.push(mut argv, clone(triple))
+        list.push(mut argv, take identity)
+    }
+    let (
+        status,
+        timed_out,
+        take obj,
+        take err_bytes,
+    ) = prepared_run.run_sealed_piped(d, builder, argv, raw, STAGE_TIMEOUT_MS)
+        ?=> |_| "launcher-builder sealed execution failed"
+    if timed_out {
+        return Error("launcher-builder timed out")
+    }
+    if status != 0u8 || !list.is_empty(err_bytes) {
+        return Error("launcher-builder failed (rc \(status)): \(string.lossy_utf8(err_bytes))")
+    }
+    Ok(take obj)
+}
+
 fn driver_fixpoint(boot: DriverBoot) -> String {
     if boot.hit {
         "reused"
@@ -1128,6 +1209,15 @@ pub fn serve_stage(
         Ok(take c) => take c,
         Error(msg) => return sh_err(1, msg),
     }
+    // A stale library pin refuses the stage before anything is compiled.
+    let libraries = if cross || option.is_some(distribution) {
+        []
+    } else {
+        match pkg_archive.stage_libraries(d, out_rel) {
+            Ok(take names) => take names,
+            Error(msg) => return sh_err(1, msg),
+        }
+    }
     let boot = match bootstrap_driver(d, t, launcher, cache, clone(compiler_rel), fresh) {
         Ok(take b) => take b,
         Error(msg) => return sh_err(1, msg),
@@ -1315,32 +1405,12 @@ pub fn serve_stage(
         list.append(mut raw, u.1)
     }
     let raw_sha = sha256_vec(raw)
-    let meta = emit_owner_metadata(owner, clone(raw_sha))
-
-    let (
-        take builder_exe,
-        take builder_digest,
-        builder_hit,
-    ) = match build_launcher_builder(
-        d,
-        cache,
-        boot.image,
-        boot.digest,
-        boot.shell,
-        boot.descriptor,
-        snap1.units,
-        meta,
-    ) {
-        Ok(take res) => take res,
-        Error(msg) => return sh_err(1, msg),
-    }
-
     let triple = option.unwrap_or(take object_target, "x86_64-unknown-linux-gnu")
     let Some(
         (l_scope, l_key),
     ) = cache_auth.derive_component_key(
         boot.digest,
-        builder_digest,
+        boot.digest,
         boot.descriptor,
         launcher_shell,
         triple,
@@ -1361,29 +1431,15 @@ pub fn serve_stage(
             (take cached, true)
         },
         Ok(None) => {
-            let mut argv: List[String] = ["launcher-builder"]
-            if cross {
-                list.push(mut argv, clone(triple))
-                list.push(mut argv, hex_encode(boot.digest))
+            let own = !fresh && prepared_run.compiler_digest(launcher) == boot.digest
+            let linked = if own {
+                own_launcher(owner, take raw, triple, boot.digest)
+            } else {
+                sealed_launcher(d, cache, boot, snap1.units, owner, take raw, triple)
             }
-            let (
-                status,
-                timed_out,
-                take obj,
-                take err_bytes,
-            ) = match prepared_run.run_sealed_piped(d, builder_exe, argv, raw, STAGE_TIMEOUT_MS) {
-                Ok(take res) => take res,
-                Error(_) => return sh_err(1, "launcher-builder sealed execution failed"),
-            }
-            if timed_out {
-                return sh_err(1, "launcher-builder timed out")
-            }
-            if status != 0u8 || !list.is_empty(err_bytes) {
-                let msg = match string.from_utf8(take err_bytes) {
-                    Ok(take s) => take s,
-                    Error(_) => "non-utf8 stderr",
-                }
-                return sh_err(1, "launcher-builder failed (rc \(status)): \(msg)")
+            let obj = match linked {
+                Ok(take obj) => take obj,
+                Error(msg) => return sh_err(1, msg),
             }
             let bound = if cross {
                 take obj
@@ -1439,10 +1495,6 @@ pub fn serve_stage(
             err: "",
         )
     }
-    let libraries = match pkg_archive.stage_libraries(d, out_rel) {
-        Ok(take names) => take names,
-        Error(msg) => return sh_err(1, msg),
-    }
     let workers = match stage_compiler_workers(
         d,
         cache,
@@ -1496,15 +1548,6 @@ pub fn serve_stage(
     push_digest(mut rec, "diag_data_sha256", sha256_vec(staged.diag_data))
     push_digest(mut rec, "digest", launcher_digest)
     push_digest(mut rec, "driver_digest", boot.digest)
-    string.push(mut rec, ",\"hit\":")
-    string.push(
-        mut rec,
-        if launcher_hit {
-            "true"
-        } else {
-            "false"
-        },
-    )
     push_digest(mut rec, "key", l_key)
     push_digest(mut rec, "launcher_shell_digest", launcher_shell_digest)
     push_digest(mut rec, "lock_witness_sha256", sha256_vec(staged.lock_witness_data))
@@ -1544,15 +1587,6 @@ pub fn serve_stage(
     std.json.push_quoted(mut out, hex_encode(boot.digest))
     string.push(mut out, ",\"driver_fixpoint\":")
     std.json.push_quoted(mut out, driver_fixpoint(boot))
-    string.push(mut out, ",\"builder_hit\":")
-    string.push(
-        mut out,
-        if builder_hit {
-            "true"
-        } else {
-            "false"
-        },
-    )
     string.push(mut out, ",\"launcher_hit\":")
     string.push(
         mut out,

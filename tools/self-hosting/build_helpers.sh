@@ -135,7 +135,7 @@ serving_program() {
     esac
     (cd "$serving" && ./flags "$name" "${peers[@]}" >"$argv")
     mapfile -d '' -t words <"$argv"
-    "$xkit/hirsel" build "${words[@]}" --frozen --target "${triples[$target]}" \
+    "$xkit/hirsel" build "${words[@]}" --locked --target "${triples[$target]}" \
         --runtime "${shells[$target]}" --package-store core/vendor -o "$serving/$target/$name"
 }
 build_host_run() {

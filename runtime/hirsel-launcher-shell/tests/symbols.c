@@ -3,7 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
-// The order comes from the compiler's prepared_link declarations.
+// The order comes from the compiler's native_launcher declarations.
 int main(int argc, char **argv) {
     assert(argc == 2);
     FILE *map = fopen(argv[1], "r");

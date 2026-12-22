@@ -1575,7 +1575,7 @@ fn native_shell(
     compiler_rel: String,
     snap: CompilerSnapshot,
     fresh: bool,
-) -> Result[(Bytes, Bytes), String] waits {
+) -> Result[(Bytes, Bytes, Option[(Bytes, Bytes, List[String])]), String] waits {
     let role = "hirsel-runtime-build"
     let inputs_hex = st_inputs_fingerprint(d, compiler_rel, role, "", "")?
     let Some(
@@ -1597,14 +1597,25 @@ fn native_shell(
     if !fresh {
         if let Some((shell, _)) = cached {
             let descriptor = program_shell_descriptor(shell)?
-            return Ok((clone(shell), take descriptor))
+            return Ok((clone(shell), take descriptor, None))
         }
     }
-    let (
-        take image,
-        _,
-        _,
-    ) = compile_c1_in_process(seed_shell, hex_encode(seed_descriptor), snap.units)?
+    let mut held: Option[Bytes] = None
+    if !fresh {
+        let (scope, key) = fixed_point_key(compiler_pin, seed_shell, seed_descriptor, snap)?
+        if let Some((take image, _)) = cache_lookup(cache, scope, key)? {
+            held = Some(take image)
+        }
+    }
+    let mut c1: Option[(Bytes, Bytes, List[String])] = None
+    let image = if let Some(take image) = take held {
+        take image
+    } else {
+        let made = compile_c1_in_process(seed_shell, hex_encode(seed_descriptor), snap.units)?
+        let image = clone(made.0)
+        c1 = Some(take made)
+        take image
+    }
     let (_, take std_entries) = capture_std_library(d)?
     let (
         builder,
@@ -1652,7 +1663,34 @@ fn native_shell(
         }
     }
     let _ = cache_store(cache, scope, key, shell)?
-    Ok((take shell, take descriptor))
+    if fresh || shell != seed_shell {
+        c1 = None
+    }
+    Ok((take shell, take descriptor, take c1))
+}
+
+fn fixed_point_key(
+    compiler_pin: Bytes,
+    shell: Bytes,
+    descriptor: Bytes,
+    snap: CompilerSnapshot,
+) -> Result[(Bytes, Bytes), String] {
+    let Some(
+        take pair,
+    ) = cache_auth.derive_component_key(
+        compiler_pin,
+        compiler_pin,
+        descriptor,
+        shell,
+        "x86_64-unknown-linux-gnu",
+        "hirsel-compiler-fixed-point",
+        list.new(),
+        snap.units,
+        [("compiler-manifest", clone(snap.manifest_digest))],
+    ) else {
+        return Error("failed to derive component cache key")
+    }
+    Ok(take pair)
 }
 
 fn program_shell_descriptor(shell: Bytes) -> Result[Bytes, String] {
@@ -1681,6 +1719,7 @@ fn bootstrap_driver(
     let (
         take shell,
         take descriptor,
+        take held,
     ) = native_shell(
         d,
         cache,
@@ -1692,21 +1731,7 @@ fn bootstrap_driver(
         fresh,
     )?
     let descriptor_hex = hex_encode(descriptor)
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
-        compiler_pin,
-        compiler_pin,
-        descriptor,
-        shell,
-        "x86_64-unknown-linux-gnu",
-        "hirsel-compiler-fixed-point",
-        list.new(),
-        snap1.units,
-        [("compiler-manifest", clone(snap1.manifest_digest))],
-    ) else {
-        return Error("failed to derive component cache key")
-    }
+    let (scope, key) = fixed_point_key(compiler_pin, shell, descriptor, snap1)?
 
     let mut prior: Option[Bytes] = None
     if let Some((take image, take pack_rel)) = cache_lookup(cache, scope, key)? {
@@ -1738,11 +1763,10 @@ fn bootstrap_driver(
     }
 
     let t_c1 = prepared_run.now_ns()
-    let (
-        take c1,
-        take payload,
-        take unit_args,
-    ) = compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?
+    let (take c1, take payload, take unit_args) = match take held {
+        Some(take made) => take made,
+        None => compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?,
+    }
     let c1_ns = prepared_run.now_ns() - t_c1
 
     let t_c2 = prepared_run.now_ns()
@@ -1793,6 +1817,10 @@ fn bootstrap_driver(
     let pack_rel = cache_store(cache, scope, key, c3)?
     let c1_digest = cache_auth.inline32_to_bytes(std.sha256.hash(c1))
     let c3_digest = cache_auth.inline32_to_bytes(std.sha256.hash(c3))
+    // C2 == C3 also proves that C3 compiles these units to itself, the entry a command
+    // built by C3 looks up.
+    let (own_scope, own_key) = fixed_point_key(c3_digest, shell, descriptor, snap1)?
+    let _ = cache_store(cache, own_scope, own_key, c3)?
     Ok(DriverBoot(
         image: take c3,
         digest: take c3_digest,

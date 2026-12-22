@@ -54,7 +54,7 @@ argument lists. `OUT` holds the target shells under `host/`.
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
 | `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
 
-The slots use the Direct ABI from `tools/self-hosting/prepared_link.hirsel`.
+The slots use the Direct ABI from `compiler/hirsel-compiler/native_launcher.hirsel`.
 Each function returns two machine words for the scalar value and fault.
 Aggregate results use an explicit output address first. Mutable operands
 precede ordinary operands. The boot call runs once before the Direct entry.

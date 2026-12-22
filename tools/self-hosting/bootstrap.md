@@ -24,7 +24,8 @@ again and requires the same bytes.
 C1 is built in process from the `--compiler` sources with the new shell. C2 is
 built by C1, and C3 by C2, each in a sealed sandbox. C2 and C3 must be
 byte-identical. The fixed point is stored in the build cache under the compiler
-sources, the seed and the shell. `--out` writes the driver image.
+sources, the seed and the shell, and again under the fixed point itself, so a CLI
+built from these sources reuses it. `--out` writes the driver image.
 
 The receipt on stdout is one JSON object. Its `fixpoint` says what this run
 established:
@@ -43,6 +44,36 @@ mismatch fails the run.
 `hirsel self-host stage` also accepts `--fresh`. Its receipt, like those of
 `stage-toolchain` and `stage-config-export`, reports `driver_fixpoint` as
 `reused` or `compared`.
+
+A stage run by the compiler it stages links the launcher in its own process. With
+`--fresh`, and when the compiler moved, a sealed builder made by the new fixed point
+links it instead. Both must produce the same bytes.
+
+## Kit of a commit
+
+```sh
+tools/compiler-cycle kit OUT [--remote-client PATH]
+```
+
+This puts the checkout's complete kit at `OUT` and prints its path. It first asks
+the remote cache of `config.hdata` for the kit published under this commit's kit key. On a miss it stages the kit and, for a user with a signing key,
+publishes it. A checkout that edits a kit source has no key and only stages. `OUT`
+holds the commit in `revision` and the compiler in `record.json` as `driver_digest`.
+
+The key is the SHA-256 over the `git ls-tree` entries of `KIT_TREES` in
+`tools/compiler_cycle/cache.py`, the remote client's digest and
+`HIRSEL_EDGE_UDP_PEERS`. Its signed catalog has the domain `kit:<triple>:<key>`. The
+record also names the seed's compiler: a fetch prefers the kit staged by the same
+seed and otherwise takes another seed's.
+
+The stage reuses, from the user's caches:
+
+- the fixed point, the launcher and each tool, by the compiler and their sources
+- the launcher, Tasks, Exec and profiler shells, from a kit that records the same sources
+- the Place client and host images, by the compiler, those shells and their sources
+
+`tools/compiler-bootstrap --fresh` and `hirsel self-host stage --fresh` use none of
+these results and stay the evidence for a cold build.
 
 ## Git library
 
