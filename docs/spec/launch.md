@@ -5348,8 +5348,11 @@ and [`host.compiler`](../operator-settings.md#host-compiler-workers) fields set 
 omitted fields take the defaults. The option counts only among the leading launcher options,
 once, and the program does not receive it. A program without a `Compiler` grant, a relative
 path, a second assignment, an unreadable file or a limit outside its range refuses before
-the program starts. Every other launch takes the defaults. A test's `Compiler` reads only the
-installed indexes and starts no worker.
+the program starts. Every other launch takes the defaults.
+
+A test's `Compiler` starts the same supervisor, with the default limits, when the test can make
+a call that needs one. `compiler.prepared_index` reads the installed indexes in the test image
+and needs no supervisor. `--set` refuses `host.registry.check` fields for a test.
 
 **The `places` service.** The launcher gives each execution that needs the service its own
 stream, at descriptor 8 of a Process child or with the packed execution's start to its pack
