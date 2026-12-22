@@ -1408,3 +1408,112 @@ fn place_data_remote_route_producer_end_to_end(
     let _ = task.join(take reader_dir_task)
     Ok(())
 }
+
+fn pd_place_session(
+    mut root: PlaceDataTestHost,
+    mut peer: PlaceDataTestHost,
+    clock: Clock,
+    key: Bytes,
+) -> quic.StreamId waits {
+    let tenure = pd_tenure(3, 0x11)
+    let auth = pd_auth(1, 0, clone(b"route"))
+    result.unwrap(host_links.place_data_register_target(mut root.hub, clone(key), clone(tenure)))
+    result.unwrap(host_links.place_data_authorize_route(mut root.hub, key, 1, clone(auth)))
+    let stream = result
+        .unwrap(host_links.place_data_open_session(
+        mut peer.hub,
+        0,
+        host_links.PlaceDataOpen(
+            place_key: clone(key),
+            target_node: 0,
+            target_incarnation: 5,
+            tenure,
+            auth,
+            credential: list.new(),
+        ),
+    ))
+    let began = host.mono_ns(clock)
+    loop {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in peer.pd {
+            if let PlaceDataSessionAdmitted(stream: s, ..) = ev {
+                if s == stream {
+                    return stream
+                }
+            }
+        }
+        check_time(clock, began, "Place-data session did not admit")
+    }
+}
+
+/// Queues frames, then ever smaller ones, until the link takes no more; the bytes it took.
+fn pd_fill(mut peer: PlaceDataTestHost, stream: quic.StreamId) -> u64 {
+    let mut size = 3000u64
+    let mut took = 0u64
+    while size > 0 {
+        let mut chunk: Bytes = list.with_capacity(size)
+        list.fill(mut chunk, size, 0x5a)
+        match host_links.place_data_send_frame(mut peer.hub, 0, stream, take chunk) {
+            Ok(()) => {
+                took += size
+            },
+            Error(Transport(Limit)) => {
+                size /= 2
+            },
+            Error(_) => fail("bulk data failed for another reason than its budget"),
+        }
+    }
+    took
+}
+
+/// One Place's bulk data shares the connection with every other Place and with control.
+@test
+fn place_data_bulk_leaves_room_for_other_places_and_control(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let (take s0, a0) = bind_host(network, std.net.LOCALHOST_V4)
+    let (take s1, a1) = bind_host(network, V4(127, 0, 0, 2))
+    let k0 = cluster_key(random)
+    let k1 = cluster_key(random)
+    let mut roster = fleet_kernel.roster.empty()
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(0, 5, k0, a0)))
+    result.unwrap(fleet_kernel.roster.apply(mut roster, pd_member(1, 6, k1, a1)))
+    let mut cfg = host_links.place_data_transport_defaults()
+    cfg.send_bytes = Some(32768u64)
+    cfg.frame_bytes = Some(4096u32)
+    cfg.round_bytes = Some(65536u64)
+    let mut root = pd_host(clock, random, 0, 5, take k0, take s0, clone(roster), cfg)
+    let mut peer = pd_host(clock, random, 1, 6, take k1, take s1, take roster, cfg)
+    pd_await_ready(mut root, mut peer, clock)
+    let calls = pd_place_session(mut root, mut peer, clock, b"calls")
+    let bulk = pd_place_session(mut root, mut peer, clock, b"bulk")
+    let first = pd_fill(mut peer, bulk)
+    if let Error(_) = host_links.place_data_send_frame(mut peer.hub, 0, calls, clone(b"call")) {
+        return Error("a call was refused behind another Place's queued bulk")
+    }
+    for _ in 0u32 .. 8 {
+        pd_tick(mut peer, clock)
+        let _ = pd_fill(mut peer, bulk)
+    }
+    if let Error(_) = host_links.place_data_send_frame(mut peer.hub, 0, calls, clone(b"call")) {
+        return Error("a call was refused behind bulk the peer has not acknowledged")
+    }
+    let late = pd_place_session(mut root, mut peer, clock, b"late")
+    let _ = pd_fill(mut peer, bulk)
+    let _ = pd_fill(mut peer, late)
+    if let Error(_) = host_links.place_data_send_control(mut peer.hub, 0, ControlPing(1u64)) {
+        return Error("control was refused behind bulk the peer has not acknowledged")
+    }
+    for s in [bulk, late] {
+        result.unwrap(host_links.place_data_reset_session(mut peer.hub, 0, s, 9u64))
+    }
+    let again = pd_place_session(mut root, mut peer, clock, b"again")
+    let second = pd_fill(mut peer, again)
+    if second < first {
+        return Error("\(second) bytes fit after a reset, \(first) before it")
+    }
+    Ok(())
+}

@@ -207,7 +207,6 @@ type PlaceDataLink {
     /// Session streams on which this host has sent its last message. What the peer still
     /// sends is read and dropped until it ends its half.
     ended: std.set.Set[quic.StreamId],
-    data_in_flight: u64,
     pending: bool,
     control_pending: bool,
 }
@@ -275,6 +274,30 @@ fn place_data_valid_auth(auth: PlaceDataRouteAuth) -> bool noalloc {
 
 fn place_data_data_send_budget(policy: PlaceDataTransportPolicy) -> u64 noalloc {
     policy.send_bytes - policy.control_reserve_bytes
+}
+
+/// Whether a data frame may join what the link holds until the peer acknowledges it.
+/// Control keeps its reserve. A Place that would hold more than its share of the rest
+/// leaves room for one frame of another Place, even one with no session yet.
+fn place_data_has_room(
+    h: HostLinks,
+    link: PlaceDataLink,
+    place_key: Bytes,
+    frame_len: u64,
+) -> bool {
+    let policy = h.place_data.policy
+    let mut held = 0u64
+    for (s, sess) in link.sessions {
+        if sess.place_key == place_key {
+            held += quic.stream_held(h.ep, link.handle, s)
+        }
+    }
+    let share = place_data_data_send_budget(policy) / order.max(map.len(link.place_counts), 2)
+    let mut kept = policy.control_reserve_bytes
+    if held > 0 && held + frame_len > share {
+        kept += int.widen(policy.frame_bytes)
+    }
+    quic.send_room(h.ep, link.handle) >= frame_len + kept
 }
 
 pub fn place_data_events(mut h: HostLinks, mut out: List[PlaceDataEvent]) {
@@ -721,7 +744,7 @@ pub fn place_data_open_session(
         return Error(PlaceData(PlaceDataFrameLimit))
     }
     let frame_len = list.len(encoded)
-    if link.data_in_flight + frame_len > place_data_data_send_budget(h.place_data.policy) {
+    if !place_data_has_room(h, link, key_copy, frame_len) {
         map.insert(mut h.place_data.links, node, take link)
         return Error(Transport(Limit))
     }
@@ -751,7 +774,6 @@ pub fn place_data_open_session(
             h.place_data.next_session_id += 1
             inc_place_count(mut link.place_counts, key_copy)
             map.insert(mut link.stream_kinds, s, PlaceSessionStream)
-            link.data_in_flight += frame_len
             link.pending = true
             map.insert(mut h.place_data.links, node, take link)
             Ok(s)
@@ -786,8 +808,8 @@ pub fn place_data_send_frame(
         map.insert(mut h.place_data.links, node, take link)
         return Error(NotConnected)
     }
-    let admitted = match map.get(link.sessions, s) {
-        Some(sess) => sess.admitted,
+    let (admitted, place_key): (bool, Bytes) = match map.get(link.sessions, s) {
+        Some(sess) => (sess.admitted, clone(sess.place_key)),
         None => {
             map.insert(mut h.place_data.links, node, take link)
             return Error(PlaceData(PlaceDataUnknownSession))
@@ -810,14 +832,13 @@ pub fn place_data_send_frame(
         return Error(PlaceData(PlaceDataFrameLimit))
     }
     let frame_len = list.len(encoded)
-    if link.data_in_flight + frame_len > place_data_data_send_budget(h.place_data.policy) {
+    if !place_data_has_room(h, link, place_key, frame_len) {
         map.insert(mut h.place_data.links, node, take link)
         return Error(Transport(Limit))
     }
     let data = quic.payload_whole(shared.new(take encoded))
     match quic.write_shared(mut h.ep, link.handle, s, take data, false) {
         Ok(true) => {
-            link.data_in_flight += frame_len
             link.pending = true
             map.insert(mut h.place_data.links, node, take link)
             Ok(())
@@ -954,7 +975,6 @@ fn place_data_maintain(mut h: HostLinks, now: u64) {
                     rx_buffers: map.new(),
                     pending_reads: map.new(),
                     ended: std.set.new(),
-                    data_in_flight: 0,
                     pending: false,
                     control_pending: false,
                 ),
@@ -1036,7 +1056,6 @@ fn accept_place_data(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
             rx_buffers: map.new(),
             pending_reads: map.new(),
             ended: std.set.new(),
-            data_in_flight: 0,
             pending: control_pending,
             control_pending,
         ),
@@ -1073,13 +1092,16 @@ fn place_data_refill_reads(mut h: HostLinks) {
     }
 }
 
-fn place_data_due_release(h: HostLinks) -> Option[u64] noalloc {
+/// The next link owed a turn. The congestion window can end a turn with data still queued,
+/// and lost data waits for the gate too, so a link stays due until the peer has everything.
+fn place_data_due_release(h: HostLinks) -> Option[u64] {
     let mut ctrl_next: Option[u64] = None
     let mut ctrl_wrap: Option[u64] = None
     let mut next: Option[u64] = None
     let mut wrap: Option[u64] = None
     for (node, link) in h.place_data.links {
-        if !link.ready || (!link.pending && !link.control_pending) {
+        if !link.ready
+            || (!link.pending && !link.control_pending && !quic.unacknowledged(h.ep, link.handle)) {
             continue
         }
         if link.control_pending {
@@ -1159,10 +1181,6 @@ fn place_data_release_turn(
         let mut live = take held
         let mut exhausted_burst = false
         if let Some(grant) = unspent {
-            if grant <= burst {
-                let committed = burst - grant
-                live.data_in_flight = int.saturating_sub(live.data_in_flight, committed)
-            }
             exhausted_burst = grant == 0
         }
         if sent_udp == 0 {
