@@ -130,6 +130,7 @@ fn read_head(
     inbox: Sender[ConnectionSignal],
     slot: u64,
     signal: Option[DrainSignal],
+    mut active: bool,
 ) -> HeadResult waits {
     let mut deadline = clock.deadline_after_ms(start, cfg.first_head_ms)
     if !first {
@@ -147,17 +148,8 @@ fn read_head(
         }
         deadline = clock.deadline_after_ms(host.mono_ns(c), cfg.head_ms)
     }
-    let mut active = false
     let mut cur = http1.cursor()
     loop {
-        if !active && list.len(b) != 0 {
-            if let Some(_) = signal {
-                if !commit_phase(inbox, slot, true) {
-                    return PeerClosed
-                }
-            }
-            active = true
-        }
         let until = clamp_deadline(signal, deadline)
         if host.mono_ns(c) >= until {
             return Rejected(408)
@@ -166,6 +158,10 @@ fn read_head(
             HeadComplete => return Ready,
             HeadRefused(status) => return Rejected(status),
             HeadNeeds => {},
+        }
+        // A whole head commits with its route claim, a partial one before the next wait.
+        if list.len(b) != 0 && !commit_active(inbox, slot, mut active) {
+            return PeerClosed
         }
         match receive_head(mut r, mut b, c, until, cfg) {
             Ok(0) => return if list.len(b) == 0 {
@@ -321,6 +317,9 @@ fn body_refusal(b: WireBody, chunk_credit: u64) -> http_diagnostics.HandlerBudge
 
 fn reject(mut b: WireBody, status: u16) -> Step waits {
     if b.committed || b.output_failed {
+        return CloseConnection(PeerLost)
+    }
+    if !commit_active(b.read_control.inbox, b.read_control.slot, mut b.active) {
         return CloseConnection(PeerLost)
     }
     match http_writer.reply_error_until(
@@ -1306,6 +1305,9 @@ fn handle[S: send, E: send, P: shareable + send](
             Ok(take reply) => take reply,
             Error(c) => return (BudgetRefused(TargetBytes(c)), take b),
         }
+        if !commit_active(b.read_control.inbox, b.read_control.slot, mut b.active) {
+            return (CloseConnection(PeerLost), take b)
+        }
         let no_finish: Option[fn(S)] = None
         return (
             handle_reply(
@@ -1327,11 +1329,25 @@ fn handle[S: send, E: send, P: shareable + send](
     }
     b.decoder.chunk_work = entry.admission.chunk_work
     let index = entry.index
-    if option.is_some(plan) || option.is_some(entry.admission.requests_max) {
-        if !claim_route(b.read_control, arc.share(entry.name), entry.admission.requests_max) {
-            return (reject(mut b, 503), take b)
+    let counted = option.is_some(plan) || option.is_some(entry.admission.requests_max)
+    if counted || !b.active {
+        let route = if counted {
+            Some(arc.share(entry.name))
+        } else {
+            None
         }
-        b.route_claimed = true
+        let max = entry.admission.requests_max
+        match claim(b.read_control.inbox, b.read_control.slot, take route, max) {
+            Granted => {
+                b.active = true
+                b.route_claimed = counted
+            },
+            RouteFull => {
+                b.active = true
+                return (reject(mut b, 503), take b)
+            },
+            Stopping => return (CloseConnection(PeerLost), take b),
+        }
     }
     let (requests, commands): (Sender[Demand], Receiver[Demand]) = channel.new(1)
     let (answers, replies): (Sender[Pull], Receiver[Pull]) = channel.new(1)

@@ -2,8 +2,9 @@ type ConnectionSignal: send =
     ReadSlot(u64, ReadPermit, Sender[ReadSignal])
     | FirstResponse(u64)
     | Source(u64, Ip, Sender[bool])
-    | ClaimRoute(u64, Arc[router.RouteName], Option[u64], Sender[bool])
-    | ReleaseRoute(u64)
+    | Claim(u64, Option[Arc[router.RouteName]], Option[u64], Sender[ClaimReply])
+    // The slot, the connection's turn in it, and whether it now waits for another head.
+    | Finished(u64, u64, bool)
     | Closing(u64, u64)
     | EndNotice
     | Refused(u64)
@@ -12,10 +13,13 @@ type ConnectionSignal: send =
     | PromoteUpgrade(UpgradeRequest)
     | PromoteStream(StreamRequest)
     | Established(u64, u64)
-    | Phase(u64, bool, Sender[bool])
     | StreamReady(u64, u64, stream.StopHandle)
     | Stop(Arc[Option[u64]])
     | StopExpired
+
+// `RouteFull` leaves the connection active, so its 503 is written. `Stopping` answers a
+// connection that was idle when the server stopped: it closes without a reply.
+type ClaimReply: key + send = Granted | RouteFull | Stopping
 
 type ChildSlot: send = HttpChild(u64) | PromotedChild(u64) | ReadDone(u64)
 
@@ -183,32 +187,28 @@ type ConnectionStart[S: send, P: shareable + send]: send {
     request_done: Option[fn(S, RequestEnd) waits]
 }
 
-fn commit_phase(inbox: Sender[ConnectionSignal], slot: u64, active: bool) -> bool waits {
-    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
-    if let Error(_) = channel.send(inbox, Phase(slot, active, take tx)) {
-        return false
+// Commits the connection active and, with a route, counts the request against it.
+fn claim(
+    inbox: Sender[ConnectionSignal],
+    slot: u64,
+    take route: Option[Arc[router.RouteName]],
+    max: Option[u64],
+) -> ClaimReply waits {
+    let (tx, rx): (Sender[ClaimReply], Receiver[ClaimReply]) = channel.new(1)
+    if let Error(_) = channel.send(inbox, Claim(slot, take route, max, take tx)) {
+        return Stopping
     }
     match channel.receive(rx) {
-        Ok(allowed) => allowed,
-        Error(_) => false,
+        Ok(reply) => reply,
+        Error(_) => Stopping,
     }
 }
 
-fn claim_route(
-    control: ReadControl,
-    take route: Arc[router.RouteName],
-    max: Option[u64],
-) -> bool waits {
-    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
-    if let Error(
-        _,
-    ) = channel.send(control.inbox, ClaimRoute(control.slot, take route, max, take tx)) {
-        return false
+fn commit_active(inbox: Sender[ConnectionSignal], slot: u64, mut active: bool) -> bool waits {
+    if !active {
+        active = claim(inbox, slot, None, None) == Granted
     }
-    match channel.receive(rx) {
-        Ok(allowed) => allowed,
-        Error(_) => false,
-    }
+    active
 }
 
 fn change_source(inbox: Sender[ConnectionSignal], slot: u64, ip: Ip) -> bool waits {
@@ -353,7 +353,11 @@ fn reply_head_error(
     inbox: Sender[ConnectionSignal],
     slot: u64,
     first: bool,
+    mut active: bool,
 ) waits {
+    if !commit_active(inbox, slot, mut active) {
+        return
+    }
     if write_succeeded(http_writer.reply_error_until(
         mut writer,
         status,
@@ -428,6 +432,8 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         // Only the parsed field prefix is visible to request consumers.
         // A fresh cursor supplies the other request offsets before Ready.
         head.count = 0
+        // Without a stop channel nothing orders against the phase, so none is reported.
+        let mut active = option.is_none(signal)
         match read_head(
             mut reader,
             mut input,
@@ -439,10 +445,23 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             inbox,
             slot,
             signal,
+            mut active,
         ) {
             PeerClosed => break,
             Rejected(status) => {
-                reply_head_error(mut writer, status, c, cfg.write_ms, signal, inbox, slot, first)
+                // An idle or empty connection that times out has no head to commit.
+                active = active || list.len(input) == 0
+                reply_head_error(
+                    mut writer,
+                    status,
+                    c,
+                    cfg.write_ms,
+                    signal,
+                    inbox,
+                    slot,
+                    first,
+                    mut active,
+                )
                 break
             },
             Ready => {},
@@ -470,6 +489,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         if let Some(expected) = exchange_target {
             if part(input, head.target) != expected.target
                 || part(input, head.method) != expected.method {
+                if !commit_active(inbox, slot, mut active) {
+                    break
+                }
                 let _ = http_writer.reply_error_until(
                     mut writer,
                     400u16,
@@ -498,6 +520,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         inbox,
                         slot,
                         first,
+                        mut active,
                     )
                     if let Some(mut active) = trace {
                         active.facts.status = status
@@ -508,8 +531,21 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
             let next_source = Some(net.unmap_v4(attributed))
             if next_source != current_source {
+                if !commit_active(inbox, slot, mut active) {
+                    break
+                }
                 if !change_source(inbox, slot, attributed) {
-                    reply_head_error(mut writer, 503, c, cfg.write_ms, signal, inbox, slot, first)
+                    reply_head_error(
+                        mut writer,
+                        503,
+                        c,
+                        cfg.write_ms,
+                        signal,
+                        inbox,
+                        slot,
+                        first,
+                        mut active,
+                    )
                     if let Some(mut active) = trace {
                         active.facts.status = 503
                     }
@@ -523,7 +559,17 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let (policy, fields) = match http_connection_fields.request_policy(input, parsed) {
             Ok(p) => p,
             Error(status) => {
-                reply_head_error(mut writer, status, c, cfg.write_ms, signal, inbox, slot, first)
+                reply_head_error(
+                    mut writer,
+                    status,
+                    c,
+                    cfg.write_ms,
+                    signal,
+                    inbox,
+                    slot,
+                    first,
+                    mut active,
+                )
                 if let Some(mut active) = trace {
                     active.facts.status = status
                 }
@@ -551,7 +597,17 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         let frame = match wire {
             Ok(f) => f,
             Error(e) => {
-                reply_head_error(mut writer, e.status, c, cfg.write_ms, signal, inbox, slot, first)
+                reply_head_error(
+                    mut writer,
+                    e.status,
+                    c,
+                    cfg.write_ms,
+                    signal,
+                    inbox,
+                    slot,
+                    first,
+                    mut active,
+                )
                 if let Some(mut active) = trace {
                     active.facts.status = e.status
                 }
@@ -600,6 +656,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 fault: None,
                 committed: false,
                 handed: false,
+                active,
                 route_claimed: false,
                 abandoned_upload: false,
                 output_failed: false,
@@ -811,18 +868,23 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         if !reuse && !handed {
             break
         }
-        if route_claimed {
-            let _ = channel.send(inbox, ReleaseRoute(slot))
-        }
         if let Some(reusable_exchange) = exchange_target {
+            if route_claimed {
+                let _ = channel.send(inbox, Finished(slot, turn, false))
+            }
             // Both the response and the drained request have reached their HTTP boundary.
             if !handed {
                 let _ = exchange_decided(reusable_exchange.notice, Reuse)
             }
             return completed_replies
         }
-        if let Some(_) = signal {
-            if !commit_phase(inbox, slot, false) {
+        // Still active when it sees the stop here, the connection closes in order. When the
+        // stop comes later, `Finished` reaches a stopping supervisor, which cancels it.
+        if stop_deadline(signal) != None {
+            break
+        }
+        if route_claimed || option.is_some(signal) {
+            if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
                 break
             }
         }
@@ -1966,16 +2028,6 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     }
                 }
             },
-            Phase(slot, active, take reply) => {
-                let eligible = !stopping && option.is_some(group.connections[slot])
-                if let Some(_) = deliver_grant(take reply, eligible, true, false) {
-                    if let Some(take held) = replace(mut group.connections[slot], None) {
-                        let mut current_job = take held
-                        current_job.active = active
-                        group.connections[slot] = Some(take current_job)
-                    }
-                }
-            },
             Stop(take deadline) => {
                 if let Some(s) = signal {
                     latest.publish(s.deadline, take deadline)
@@ -2069,33 +2121,51 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     None => {},
                 }
             },
-            ClaimRoute(slot, take route, max, take reply) => {
-                let available = match max {
-                    Some(n) => route_requests(group, route) < n,
-                    None => true
+            Claim(slot, take route, max, take reply) => {
+                let available = match (view route, max) {
+                    (Some(name), Some(n)) => route_requests(group, name) < n,
+                    _ => true,
                 }
-                let eligible = if !stopping && available {
-                    if let Some(current) = group.connections[slot] {
-                        !current.retiring && !current.promoted && option.is_none(current.route)
-                    } else {
-                        false
+                let mut eligible = false
+                let mut granted: ClaimReply = RouteFull
+                let mut denied: ClaimReply = Stopping
+                if let Some(current) = group.connections[slot] {
+                    if current.active {
+                        denied = RouteFull
                     }
-                } else {
-                    false
+                    eligible = !stopping && !current.retiring && !current.promoted
+                    if available && (option.is_none(route) || option.is_none(current.route)) {
+                        granted = Granted
+                    }
                 }
-                if let Some(_) = deliver_grant(take reply, eligible, true, false) {
+                if let Some(_) = deliver_grant(take reply, eligible, granted, denied) {
                     if let Some(take held) = replace(mut group.connections[slot], None) {
                         let mut current = take held
-                        current.route = Some(take route)
+                        current.active = true
+                        if granted == Granted && option.is_some(route) {
+                            current.route = take route
+                        }
                         group.connections[slot] = Some(take current)
                     }
                 }
             },
-            ReleaseRoute(
+            Finished(
                 slot,
+                ended,
+                idle,
             ) => if let Some(take held) = replace(mut group.connections[slot], None) {
                 let mut current = take held
-                current.route = None
+                // Nobody waits for this message, so the connection may be gone and its slot
+                // may hold its retirement hook or a later connection.
+                if !current.retiring && current.turn == ended {
+                    current.route = None
+                    if idle {
+                        current.active = false
+                        if stopping {
+                            task.cancel(mut current.child)
+                        }
+                    }
+                }
                 group.connections[slot] = Some(take current)
             },
             PromoteUpgrade(take request) => {

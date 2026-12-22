@@ -213,6 +213,17 @@ fn a_route_limit_applies_to_the_matched_route(n: Net, c: Clock, tasks: Tasks) ->
             chunk_work: std.http.DEFAULT_CHUNK_WORK,
         ),
     ))
+    result.unwrap(std.router.add(mut builder, "GET", "/one", std.router.raw(reply)))
+    assert(std.router.set_admission(
+        mut builder,
+        "GET",
+        "/one",
+        std.router.RouteAdmission(
+            requests_max: Some(1),
+            upgrades_max: None,
+            chunk_work: std.http.DEFAULT_CHUNK_WORK,
+        ),
+    ))
     assert(
         !std.router.set_admission(
             mut builder,
@@ -225,14 +236,28 @@ fn a_route_limit_applies_to_the_matched_route(n: Net, c: Clock, tasks: Tasks) ->
             ),
         ),
     )
+    let mut config = admission_config()
+    config.ip_sockets_max = 2
     let (
         take server,
         addr,
-    ) = listen(n, c, tasks, admission_config(), result.unwrap(std.router.build(take builder)), None)
+    ) = listen(n, c, tasks, take config, result.unwrap(std.router.build(take builder)), None)
     let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
     let (take rd, take wr) = net.split(result.unwrap(host.connect(n, addr, until)))
     let mut r = take rd
     let mut w = take wr
+    // A finished request frees its place while its connection stays open, for the same
+    // connection and for another one.
+    for _ in 0u64 .. 2 {
+        send_request(mut w, b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n", until)
+        assert(status(mut r, until) == 204)
+    }
+    settle(c)
+    let (take other_rd, take other_wr) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut other_r = take other_rd
+    let mut other_w = take other_wr
+    send_request(mut other_w, b"GET /one HTTP/1.1\r\nHost: a\r\n\r\n", until)
+    assert(status(mut other_r, until) == 204)
     send_request(mut w, b"GET /open HTTP/1.1\r\nHost: a\r\n\r\n", until)
     assert(status(mut r, until) == 204)
     send_request(mut w, b"GET /full HTTP/1.1\r\nHost: a\r\n\r\n", until)
@@ -1050,6 +1075,157 @@ fn planned_retirement_waits_and_survives_cancel_law(tasks: Tasks, seed_grant: En
         tasks,
         support.seed(seed_grant, 1),
         planned_retirement_waits_and_survives_cancel,
+    ))
+}
+
+// The end of an exchange is reported without waiting for an answer. Here the client has left
+// before the report is sent, so the connection ends at once and its retirement hook can own
+// the slot by the time the supervisor reads the report. The hook still runs to its end when
+// the server stops.
+fn a_late_finish_spares_the_retirement_hook(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let root = latest.new(test_plan(201, true))
+    let (
+        take server,
+        addr,
+        take _observed,
+        take _joined,
+        take connections,
+        take halt,
+    ) = launch_plans(n, c, tasks, latest.handle(root), true)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 2000))
+    let (take from, take to) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take from
+    let mut output = take to
+    let PlanProbe(
+        heard: take heard,
+        park: take park,
+    ) = result.unwrap(channel.receive_until(connections, until))
+    let (end_request, request_gate): (Sender[()], Receiver[()]) = channel.new(1)
+    result.unwrap(channel.send(park, take request_gate))
+    send_request(mut output, b"GET /note HTTP/1.1\r\nHost: a\r\n\r\n", until)
+    assert(status(mut input, until) == 201)
+    assert(result.unwrap(channel.receive_until(heard, until)) == 201)
+    assert(result.unwrap(channel.receive_until(heard, until)) == 0)
+    let (end_hook, hook_gate): (Sender[()], Receiver[()]) = channel.new(1)
+    result.unwrap(channel.send(park, take hook_gate))
+    let _ = take output
+    let _ = take input
+    settle(c)
+    result.unwrap(channel.send(end_request, ()))
+    assert(result.unwrap(channel.receive_until(heard, until)) == 800)
+    settle(c)
+    result.unwrap(channel.send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 1000)))
+    settle(c)
+    result.unwrap(channel.send(end_hook, ()))
+    assert(result.unwrap(channel.receive_until(heard, until)) == 900)
+    result.unwrap(task.join(take server))
+    true
+}
+
+@test
+fn a_late_finish_spares_the_retirement_hook_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        a_late_finish_spares_the_retirement_hook,
+    ))
+}
+
+type StopOrder: key = StopThenEnd | EndThenStop | StopSettledThenEnd
+
+// Whichever of the stop and the end of an exchange reaches the supervisor first, a kept
+// connection closes then, not at the stop deadline.
+fn a_stop_around_the_end_of_an_exchange_closes(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for order in [StopThenEnd, EndThenStop, StopSettledThenEnd] {
+        let root = latest.new(test_plan(201, true))
+        let (
+            take server,
+            addr,
+            take _observed,
+            take _joined,
+            take connections,
+            take halt,
+        ) = launch_plans(n, c, tasks, latest.handle(root), true)
+        let began = host.mono_ns(c)
+        let until = At(c, std.clock.deadline_after_ms(began, 1000))
+        let (take from, take to) = net.split(result.unwrap(host.connect(n, addr, until)))
+        let mut input = take from
+        let mut output = take to
+        let PlanProbe(
+            heard: take heard,
+            park: take park,
+        ) = result.unwrap(channel.receive_until(connections, until))
+        let (end_request, gate): (Sender[()], Receiver[()]) = channel.new(1)
+        result.unwrap(channel.send(park, take gate))
+        send_request(mut output, b"GET /note HTTP/1.1\r\nHost: a\r\n\r\n", until)
+        assert(status(mut input, until) == 201)
+        assert(result.unwrap(channel.receive_until(heard, until)) == 201)
+        assert(result.unwrap(channel.receive_until(heard, until)) == 0)
+        let deadline = std.clock.deadline_after_ms(began, 5000)
+        if order == EndThenStop {
+            result.unwrap(channel.send(end_request, ()))
+            result.unwrap(channel.send(halt, deadline))
+        } else {
+            result.unwrap(channel.send(halt, deadline))
+            if order == StopSettledThenEnd {
+                settle(c)
+            }
+            result.unwrap(channel.send(end_request, ()))
+        }
+        assert(ended(mut input, until))
+        let _ = take output
+        let _ = take input
+        result.unwrap(task.join(take server))
+        assert(host.mono_ns(c) < std.clock.deadline_after_ms(began, 1000))
+        assert(result.unwrap(channel.receive_until(heard, until)) == 800)
+        assert(result.unwrap(channel.receive_until(heard, until)) == 900)
+    }
+    true
+}
+
+@test
+fn a_stop_around_the_end_of_an_exchange_closes_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        a_stop_around_the_end_of_an_exchange_closes,
+    ))
+}
+
+// The first bytes of a head commit its connection, so a stop before the rest arrives still
+// gets an answer. The stopped server claims no route, so the answer is a 503.
+fn a_head_in_pieces_is_answered_across_a_stop(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let root = latest.new(test_plan(201, true))
+    let (
+        take server,
+        addr,
+        take _observed,
+        take _joined,
+        take _connections,
+        take halt,
+    ) = launch_plans(n, c, tasks, latest.handle(root), false)
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 1000))
+    let (take from, take to) = net.split(result.unwrap(host.connect(n, addr, until)))
+    let mut input = take from
+    let mut output = take to
+    send_request(mut output, b"GET /plan HTTP/1.1\r\nHo", until)
+    settle(c)
+    result.unwrap(channel.send(halt, std.clock.deadline_after_ms(host.mono_ns(c), 500)))
+    settle(c)
+    send_request(mut output, b"st: a\r\n\r\n", until)
+    assert(status(mut input, until) == 503)
+    let _ = take output
+    let _ = take input
+    result.unwrap(task.join(take server))
+    true
+}
+
+@test
+fn a_head_in_pieces_is_answered_across_a_stop_law(tasks: Tasks, seed_grant: Env) waits {
+    assert(support.simulated(
+        tasks,
+        support.seed(seed_grant, 1),
+        a_head_in_pieces_is_answered_across_a_stop,
     ))
 }
 
