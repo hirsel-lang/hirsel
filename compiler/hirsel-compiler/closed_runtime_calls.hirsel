@@ -1,0 +1,329 @@
+// Members the runtime itself serves: telemetry, launch arguments, shared
+// secrets and checksums. A telemetry record is copied out field by field,
+// because its bytes are packed in declaration order and a layout's are not.
+const RECORD_ROW: u32 = 0xefffffff
+
+const RECORD_BYTES: u64 = 240
+
+// Each formal is a word `w`, a u32 `s`, or a lent `r` or writable `m` pointer.
+fn runtime_form(op: u8) -> Option[(String, String)] {
+    match op {
+        20 | 66 => Some(("w", "w")),
+        21 => Some(("ww", "r")),
+        37 | 76 | 82 => Some(("mrw", "")),
+        67 | 151 => Some(("srw", "s")),
+        131 => Some(("srw", "")),
+        132 => Some(("w", "")),
+        133 => Some(("wsrw", "")),
+        134 => Some(("sw", "")),
+        _ => None,
+    }
+}
+
+fn runtime_member_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    op: u8,
+    rows: List[u32],
+) -> Result[Bytes, String] {
+    let Some((params, results)) = runtime_form(op) else {
+        return Error("unsupported CoreIR runtime signature")
+    }
+    let mut data: Bytes = [ir.narrow(string.byte_len(params))]
+    let mut row = 0u64
+    for k in string.as_bytes(params) {
+        if k == b'w' || k == b's' {
+            ir.put_bytes3(
+                mut data,
+                0u8,
+                0,
+                if k == b'w' {
+                    9
+                } else {
+                    8
+                },
+            )
+            continue
+        }
+        let loan: u8 = if k == b'r' {
+            1
+        } else {
+            0
+        }
+        ptr_runtime_param(c, ids, mut p, mut data, rows[row], loan)?
+        row += 1
+    }
+    ir.push(mut data, ir.narrow(string.byte_len(results)))
+    for k in string.as_bytes(results) {
+        if k == b'r' {
+            ir.push(mut data, 1u8)
+            index_v14(mut data, pointee_ref(c, ids, mut p, rows[row])?)
+        } else {
+            ir.put_bytes3(
+                mut data,
+                0u8,
+                0,
+                if k == b'w' {
+                    9
+                } else {
+                    8
+                },
+            )
+        }
+    }
+    ir.put_bytes3(mut data, 0u8, 0, 0)
+    Ok(take data)
+}
+
+type RuntimeMember: plain + key =
+    TelemetryCall(u32)
+    | CounterCells(u32)
+    | ArgumentCount
+    | ArgumentAt
+    | SharedSecret
+    | Checksum(u8)
+
+fn runtime_member(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    f: source.syntax.ExprId,
+) -> Option[RuntimeMember] {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    if kind == check.TELEMETRY && c.target[i] < 5 {
+        return Some(TelemetryCall(c.target[i]))
+    }
+    if kind == check.TELEMETRY_DIMS {
+        return Some(CounterCells(c.target[i]))
+    }
+    if kind == check.ARGS_LEN {
+        return Some(ArgumentCount)
+    }
+    if kind == check.ARGS_GET {
+        return Some(ArgumentAt)
+    }
+    let (q, n) = check.intrinsic_member(m, f)?
+    match (check.token_text(m, q), check.token_text(m, n)) {
+        ("secret", "share") => Some(SharedSecret),
+        ("crc32c", "update") => Some(Checksum(67)),
+        ("crc32", "update_bytes") => Some(Checksum(151)),
+        _ => None,
+    }
+}
+
+fn runtime_member_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    member: RuntimeMember,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let mut v: List[u32] = ir.empty_list()
+    for k in check.low(args) .. check.high(args) {
+        ir.push(mut v, operand(m, c, ids, mut w, m.args[k].value)?)
+        if w.terminated {
+            return Ok(check.NONE)
+        }
+    }
+    let first = check.low(args)
+    let out = match member {
+        TelemetryCall(op) => telemetry_member(m, c, ids, mut w, args, v, op)?,
+        CounterCells(count) => literal(mut w, types.U64, int.widen(count))?,
+        ArgumentCount => {
+            let n = register(mut w, types.U64)?
+            ptr_runtime_call(mut w, 20, 0, 0, 0, v, n)
+            n
+        },
+        ArgumentAt => argument_view(c, ids, mut w, v, ty, output)?,
+        SharedSecret => {
+            let held = operand_field(c, ids, mut w, m.args[first].value, v[0], types.U64)?
+            let shared = register(mut w, types.U64)?
+            ptr_runtime_call(mut w, 66, 0, 0, 0, [held], shared)
+            let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+            let at = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+            write(mut w, at, shared)
+            address_of(mut w, dst, row)
+        },
+        Checksum(op) => {
+            let n = header_word(mut w, v[1], 1)?
+            work_steps(mut w, ids, n, 12, 1)?
+            let data = map_data_pointer(mut w, v[1], ids.storage, false)
+            let sum = register(mut w, types.U32)?
+            ptr_runtime_call(mut w, op, ids.storage, 0, 0, [v[0], data, n], sum)
+            sum
+        },
+    }
+    release_text(mut w, mark)
+    Ok(out)
+}
+
+// The only field of the operand at address `v`: a handle's word or an identifier.
+fn operand_field(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    v: u32,
+    t: u32,
+) -> Result[u32, Issue] {
+    let ty = c.types[int.widen(x.index)]
+    if option.is_none(declared(c, ids, ty)) {
+        return Error(Layout(ty))
+    }
+    let at = field_place(c, ids, mut w, v, 0, 0, t)?
+    read(mut w, at, t)
+}
+
+fn argument_view(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: List[u32],
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let found = pointer(mut w, ids.text)
+    ptr_runtime_call(mut w, 21, ids.text, 0, 0, v, found)
+    let absent = pointer(mut w, ids.text)
+    op(mut w, 0)
+    id(mut w, absent)
+    operand_bits(mut w, 0u64)
+    let present = binary(mut w, source.syntax.NE, types.U64, found, absent)?
+    let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+    let some = block(mut w)
+    let none = block(mut w)
+    let done = block(mut w)
+    split(mut w, present, some, none)
+    start(mut w, none, 0)
+    set_case(mut w, dst, 0)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, some, 0)
+    set_case(mut w, dst, 1)
+    let to = field_place(c, ids, mut w, dst, 1, 0, types.STRING)?
+    let from = declared_place(mut w, 1, found, ids.text)
+    transfer(mut w, to, from)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, row))
+}
+
+fn telemetry_member(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    v: List[u32],
+    code: u32,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    if code == 2 {
+        let t = c.types[int.widen(m.args[k].value.index)]
+        let types.SumOf(_) = c.tys[int.widen(t)] else {
+            return literal(mut w, types.U64, 0)
+        }
+        let arm = selector(mut w, v[0])?
+        return widen_unsigned(mut w, arm, types.U32, types.U64)
+    }
+    let word = if code == 0 || code == 1 {
+        types.U32
+    } else {
+        types.U64
+    }
+    let mut row: List[u32] = [operand_field(c, ids, mut w, m.args[k + 1].value, v[1], word)?]
+    if code == 1 {
+        ir.push(mut row, v[2])
+        ptr_runtime_call(mut w, 134, 0, 0, 0, row, check.NONE)
+        return Ok(check.NONE)
+    }
+    if code == 3 {
+        ptr_runtime_call(mut w, 132, 0, 0, 0, row, check.NONE)
+        return Ok(check.NONE)
+    }
+    if code == 4 {
+        ir.push(mut row, operand_field(c, ids, mut w, m.args[k + 2].value, v[2], types.U32)?)
+    }
+    let last = list.len(v) - 1
+    let x = m.args[k + last].value
+    let t = c.types[int.widen(x.index)]
+    let home = declared_slot(mut w, RECORD_ROW, RECORD_BYTES)
+    let data = address_of(mut w, home, RECORD_ROW)
+    let mut size = 0u64
+    if option.is_some(declared(c, ids, t)) {
+        record_octets(m, c, ids, mut w, v[last], t, data, mut size)?
+    } else if !empty_type(t) {
+        record_scalar(m, c, mut w, v[last], t, data, mut size)?
+    }
+    ir.push(mut row, data)
+    ir.push(mut row, literal(mut w, types.U64, size)?)
+    let request: u8 = if code == 0 {
+        131
+    } else {
+        133
+    }
+    ptr_runtime_call(mut w, request, RECORD_ROW, 0, 0, row, check.NONE)
+    Ok(check.NONE)
+}
+
+fn record_octets(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    t: u32,
+    data: u32,
+    mut size: u64,
+) -> Result[(), Issue] {
+    if types.is_product(c.tys, t) {
+        let parts = layout_fields(m, c, t, 0)
+        for k in 0u32 .. ir.narrow(list.len(parts)) {
+            let part = parts[int.widen(k)]
+            if !empty_type(part) {
+                let field = field_place(c, ids, mut w, at, 0, k, part)?
+                record_octets(m, c, ids, mut w, field, part, data, mut size)?
+            }
+        }
+        return Ok(())
+    }
+    if let Some((item, count)) = types.inline_parts(c.tys, t) {
+        for k in 0u64 .. count {
+            let index = literal(mut w, types.U64, k)?
+            let element = element_at(c, ids, mut w, at, index, item)?
+            record_octets(m, c, ids, mut w, element, item, data, mut size)?
+        }
+        return Ok(())
+    }
+    if option.is_some(declared(c, ids, t)) {
+        return Error(Layout(t))
+    }
+    let v = read(mut w, at, t)?
+    record_scalar(m, c, mut w, v, t, data, mut size)
+}
+
+fn record_scalar(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut w: Writer,
+    v: u32,
+    t: u32,
+    data: u32,
+    mut size: u64,
+) -> Result[(), Issue] {
+    let Some(width) = types.logical_size(m, c.tys, c.field_ty, t) else {
+        return Error(Layout(t))
+    }
+    let offset = literal(mut w, types.U64, size)?
+    let to = raw_byte(mut w, data, offset, t)?
+    write(mut w, to, v)
+    size += width
+    Ok(())
+}
