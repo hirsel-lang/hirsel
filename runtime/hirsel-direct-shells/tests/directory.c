@@ -181,6 +181,23 @@ static void sealed_streams(Word ctx) {
     }
 }
 
+// provider-operations.md: another port's reply consumes a Call as a dropped
+// one and answers Withdrawn, whether or not the Call's own port is sealed.
+static void foreign_reply(Word ctx) {
+    Outcome own = hirsel_core_served_cell(ctx, 8, 64, 0), other = hirsel_core_served_cell(ctx, 9, 64, 0);
+    Word stream = ok(own), port = other.written;
+    ok(other);
+    for (int sealed = 0; sealed <= 1; sealed++) {
+        Word value = 0, task = spawn(ctx, stream, closed_writer);
+        Word call = request(ctx, own.written, 0, 1, 0, 0);
+        if (sealed) hirsel_core_hostfile_drop(ctx, own.written);
+        assert(ok(hirsel_core_port_reply(ctx, port, call, 0, 0, 0, 0, 0, 0, 0, 0)) == 1);
+        Join j = hirsel_core_join(ctx, task, &value, 1);
+        assert(!j.status && !j.kind && value == 1);
+    }
+    hirsel_core_hostfile_drop(ctx, port);
+}
+
 static uint8_t stat_waiter(Word ctx, Word *result, Word *input) {
     (void)result;
     Buffer name = {"save", 4, 0};
@@ -758,6 +775,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     views(ctx);
     rejected_views(ctx);
     sealed_streams(ctx);
+    foreign_reply(ctx);
     hirsel_core_hostfile_drop(ctx, dir);
     for (fault = 0; fault <= 6; fault++) rejected(ctx, &target);
     preempted_client(ctx, &target);
