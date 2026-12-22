@@ -90,8 +90,8 @@ fn sd_cstr_end(b: Bytes, from: u64) -> u64 {
 
 // The test shell with its program headers moved within the first page and a
 // PT_NOTE holding an ABI tag note, the shape of a C shell.
-fn sd_noted_shell() -> Bytes {
-    let mut b = st_make_shell(member.X86_64Linux, 65536, true)
+fn sd_noted_shell(target: member.Target) -> Bytes {
+    let mut b = st_make_shell(target, 65536, true)
     let phoff = sd_word(b, 32, 8)
     let phnum = sd_word(b, 56, 2)
     let table = 2048u64
@@ -142,8 +142,10 @@ fn sd_section(image: Bytes, want: String) -> Option[(u64, u64, u64)] {
     None
 }
 
-fn sd_compile() -> Result[(Bytes, Bytes, u64, u64, standalone.ImageDebug), ()] {
-    let (take image, take shell, take d) = sd_image(SD_SOURCE)?
+fn sd_compile(
+    target: member.Target,
+) -> Result[(Bytes, Bytes, u64, u64, standalone.ImageDebug), ()] {
+    let (take image, take shell, take d) = sd_image(target, SD_SOURCE)?
     let mut twice: Option[(u64, u64)] = None
     for f in d.functions {
         if f.name == "/guest/twice" {
@@ -158,9 +160,12 @@ fn sd_compile() -> Result[(Bytes, Bytes, u64, u64, standalone.ImageDebug), ()] {
     Ok((take image, take shell, start, len, take d))
 }
 
-fn sd_image(text: String) -> Result[(Bytes, Bytes, standalone.ImageDebug), ()] {
-    let shell = sd_noted_shell()
-    let Ok(read) = standalone.read_shell(member.X86_64Linux, shell) else {
+fn sd_image(
+    target: member.Target,
+    text: String,
+) -> Result[(Bytes, Bytes, standalone.ImageDebug), ()] {
+    let shell = sd_noted_shell(target)
+    let Ok(read) = standalone.read_shell(target, shell) else {
         return Error(())
     }
     let pin = st_pin_for(read, None, 67108864)
@@ -185,7 +190,12 @@ fn sd_image(text: String) -> Result[(Bytes, Bytes, standalone.ImageDebug), ()] {
     let Some(link) = native.checked_link(s) else {
         return Error(())
     }
-    let d = standalone.debug_info(m, c, s, link, list.len(native.entry_prefix()))
+    let prefix = if target == member.X86_64Linux {
+        list.len(native.entry_prefix())
+    } else {
+        0u64
+    }
+    let d = standalone.debug_info(m, c, s, link, prefix)
     Ok((take image, take shell, take d))
 }
 
@@ -193,7 +203,7 @@ fn sd_image(text: String) -> Result[(Bytes, Bytes, standalone.ImageDebug), ()] {
 // shell's notes, and the ID is the digest of the image with the ID zeroed.
 @test
 fn direct_build_id_is_the_image_digest_in_a_kept_note_segment() -> Result[(), ()] {
-    let (image, shell, _, _, _) = sd_compile()?
+    let (image, shell, _, _, _) = sd_compile(member.X86_64Linux)?
     let phoff = sd_word(image, 32, 8)
     let mut note: Option[(u64, u64)] = None
     let mut ro: List[(u64, u64)] = []
@@ -372,7 +382,7 @@ fn sd_line_names(src: String, line: u64, name: String) -> bool {
 // and the text there opens the function's frame.
 @test
 fn direct_line_program_maps_function_start_to_declaration() -> Result[(), ()] {
-    let (image, _, start, len, d) = sd_compile()?
+    let (image, _, start, len, d) = sd_compile(member.X86_64Linux)?
     let mut path = string.new()
     for f in d.functions {
         if f.name == "/guest/twice" {
@@ -413,7 +423,7 @@ fn direct_line_program_maps_function_start_to_declaration() -> Result[(), ()] {
 type SdRule: key {
     reg: u64,
     off: i64,
-    rbp_saved: bool
+    saved: bool
 }
 
 // Run CIE initial instructions then the FDE program up to `pc - begin`.
@@ -421,7 +431,10 @@ fn sd_cfa_run(
     b: Bytes,
     from: u64,
     end: u64,
+    code_align: u64,
     data_align: i64,
+    frame: u64,
+    link: u64,
     start: SdRule,
     target: u64,
 ) -> SdRule {
@@ -441,16 +454,16 @@ fn sd_cfa_run(
             let (n, a) = sd_uleb(b, at)
             at = a
             let factored: i64 = int.narrow(n)
-            if low == 6 {
+            if low == frame {
                 assert(factored * data_align == -16)
-                r.rbp_saved = true
+                r.saved = true
             } else {
                 // The return address sits just below the CFA.
-                assert(low == 16 && factored * data_align == -8)
+                assert(low == link && factored * data_align == -8)
             }
         } else if high == 3 {
-            assert(low == 6)
-            r.rbp_saved = false
+            assert(low == frame || low == link)
+            r.saved = false
         } else if op == 2 || op == 3 || op == 4 {
             let n = if op == 2 {
                 1u64
@@ -485,23 +498,48 @@ fn sd_cfa_run(
         } else if op != 0 {
             fail("unexpected call frame instruction")
         }
-        if loc + delta > target {
+        if loc + delta * code_align > target {
             return r
         }
-        loc += delta
+        loc += delta * code_align
     }
     r
 }
 
 // The frame description of a compiled function finds the caller's frame at
-// every instruction: before and after the prologue, and after `leave`.
+// every instruction: before and after the prologue, and after the frame is popped.
 @test
 fn direct_frame_description_tracks_the_standard_frame() -> Result[(), ()] {
-    let (image, _, start, len, _) = sd_compile()?
+    // The registers of the stack, frame and return address, with their CFA at entry.
+    sd_frame_law(member.X86_64Linux, 1, 7, 6, 16, 8, [1, 4], 1, [0xC9u8, 0xC3])?
+    sd_frame_law(
+        member.Aarch64Linux,
+        4,
+        31,
+        29,
+        30,
+        0,
+        [4, 8],
+        4,
+        sd_arm_exit(),
+    )
+}
+
+fn sd_frame_law(
+    target: member.Target,
+    unit: u64,
+    stack: u64,
+    frame: u64,
+    link: u64,
+    entry: i64,
+    prologue: List[u64],
+    popped: u64,
+    exit: Bytes,
+) -> Result[(), ()] {
+    let (image, _, start, len, _) = sd_compile(target)?
     let Some((text, off, _)) = sd_section(image, ".text.hirsel") else {
         return Error(())
     }
-    assert(list.slice(image, off + start + len - 2, off + start + len) == [0xC9u8, 0xC3])
     let Some((_, frames, size)) = sd_section(image, ".eh_frame.hirsel") else {
         return Error(())
     }
@@ -525,7 +563,7 @@ fn direct_frame_description_tracks_the_standard_frame() -> Result[(), ()] {
             let (code_align, a1) = sd_uleb(image, body + 8)
             let (data_align, a2) = sd_sleb(image, a1)
             let (aug, a3) = sd_uleb(image, a2 + 1)
-            assert(code_align == 1 && aug == 1 && image[a3] == 0x1B)
+            assert(code_align == unit && aug == 1 && image[a3] == 0x1B)
             cie = Some((a3 + 1, next, data_align))
         } else {
             let rel = sd_signed(sd_word(image, body + 4, 4), 32)
@@ -546,21 +584,146 @@ fn direct_frame_description_tracks_the_standard_frame() -> Result[(), ()] {
     let Some((fi, fe)) = fde else {
         return Error(())
     }
-    let none = SdRule(reg: 99, off: 0, rbp_saved: false)
-    let initial = sd_cfa_run(image, ci, ce, data_align, none, 0xFFFFFFFF)
-    let leave = len - 2
+    sd_rules(
+        image, off + start, len, (ci, ce, data_align), (fi, fe), unit, stack, frame, link, entry,
+        prologue, popped, exit,
+    )
+    Ok(())
+}
+
+fn sd_rules(
+    image: Bytes,
+    code: u64,
+    len: u64,
+    cie: (u64, u64, i64),
+    fde: (u64, u64),
+    unit: u64,
+    stack: u64,
+    frame: u64,
+    link: u64,
+    entry: i64,
+    prologue: List[u64],
+    popped: u64,
+    exit: Bytes,
+) {
+    let (ci, ce, data_align) = cie
+    let (fi, fe) = fde
+    let mut leave = 0u64
+    while list.slice(image, code + leave, code + leave + list.len(exit)) != exit {
+        leave += unit
+        assert(leave + list.len(exit) <= len)
+    }
+    let none = SdRule(reg: 99, off: 0, saved: false)
+    let initial = sd_cfa_run(image, ci, ce, unit, data_align, frame, link, none, 0xFFFFFFFF)
     let expect: List[
         (u64, SdRule),
     ] = [
-        (0, SdRule(reg: 7, off: 8, rbp_saved: false)),
-        (1, SdRule(reg: 7, off: 16, rbp_saved: true)),
-        (4, SdRule(reg: 6, off: 16, rbp_saved: true)),
-        (leave, SdRule(reg: 6, off: 16, rbp_saved: true)),
-        (leave + 1, SdRule(reg: 7, off: 8, rbp_saved: false)),
+        (0, SdRule(reg: stack, off: entry, saved: false)),
+        (prologue[0], SdRule(reg: stack, off: 16, saved: true)),
+        (prologue[1], SdRule(reg: frame, off: 16, saved: true)),
+        (leave, SdRule(reg: frame, off: 16, saved: true)),
+        (leave + popped, SdRule(reg: stack, off: entry, saved: false)),
     ]
     for (pc, rule) in expect {
-        assert(sd_cfa_run(image, fi, fe, data_align, initial, pc) == rule)
+        assert(sd_cfa_run(image, fi, fe, unit, data_align, frame, link, initial, pc) == rule)
     }
+}
+
+
+fn sd_arm_exit() -> Bytes {
+    b"\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
+}
+
+// The macOS object describes the same frames, each found through the relocated
+// difference between the program's first symbol and the section.
+@test
+fn darwin_object_describes_its_frames() -> Result[(), ()] {
+    let (m, c) = st_check_source(
+        "fn twice(x: i64) -> i64 { return x + x }\npub fn main() -> Result[(), Exit] {\n    let _ = twice(3)\n    Ok(())\n}\n",
+    )?
+    let tbd = darwin_tbd("")
+    let pin = standalone.Pin(
+        target: member.Aarch64Darwin,
+        shell_digest: Some(standalone.sha256_bytes(tbd)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 16777216,
+    )
+    let mut s = native.session()
+    let Ok(take image) = standalone.compile_standalone(mut s, m, c, [], tbd, pin) else {
+        return Error(())
+    }
+    let mut text = 0u64
+    let mut unwind = 0u64
+    let mut symtab = 0u64
+    let mut at = 32u64
+    for _ in 0u64 .. sd_word(image, 16, 4) {
+        let kind = sd_word(image, at, 4)
+        if kind == 0x19 {
+            for i in 0u64 .. sd_word(image, at + 64, 4) {
+                let h = at + 72 + 80 * i
+                let name = list.slice(image, h, sd_cstr_end(image, h))
+                if name == b"__text" {
+                    text = h
+                } else if name == b"__eh_frame" {
+                    unwind = h
+                }
+            }
+        } else if kind == 2 {
+            symtab = at
+        }
+        at += sd_word(image, at + 4, 4)
+    }
+    assert(text != 0 && unwind != 0 && symtab != 0)
+    let base = sd_word(image, unwind + 48, 4)
+    let home = sd_word(image, unwind + 32, 8)
+    let size = sd_word(image, unwind + 40, 8)
+    let relocs = sd_word(image, unwind + 56, 4)
+    let count = sd_word(image, unwind + 60, 4)
+    let symbols = sd_word(image, symtab + 8, 4)
+    let mut cie = (0u64, 0u64, 0i64)
+    let mut found = 0u64
+    let mut at = 0u64
+    while at < size {
+        let here = base + at
+        let next = here + 4 + sd_word(image, here, 4)
+        if sd_word(image, here + 4, 4) == 0 {
+            assert(list.slice(image, here + 8, here + 12) == b"\x01zR\x00")
+            let (code_align, a1) = sd_uleb(image, here + 12)
+            let (data_align, a2) = sd_sleb(image, a1)
+            assert(code_align == 4 && image[a2] == 30 && image[a2 + 1] == 1 && image[a2 + 2] == 0x10)
+            cie = (a2 + 3, next, data_align)
+        } else {
+            // The pair subtracts the first symbol's address from the second's.
+            let mut pc = sd_word(image, here + 8, 8)
+            let mut pairs = 0u64
+            for i in 0u64 .. count / 2 {
+                let r = relocs + 16 * i
+                if sd_word(image, r, 4) == at + 8 {
+                    let less = sd_word(image, r + 4, 4)
+                    let more = sd_word(image, r + 12, 4)
+                    assert(sd_word(image, r + 8, 4) == at + 8 && less >> 24 == 0x1e && more >> 24 == 0x0e)
+                    pc = int.wrapping_add(pc, sd_word(image, symbols + 16 * (more & 0xffffff) + 8, 8))
+                    pc = int.wrapping_sub(pc, sd_word(image, symbols + 16 * (less & 0xffffff) + 8, 8))
+                    pairs += 1
+                }
+            }
+            assert(pairs == 1)
+            pc = int.wrapping_add(pc, home + at + 8)
+            let len = sd_word(image, here + 16, 8)
+            assert(pc + len <= sd_word(image, text + 40, 8))
+            let code = sd_word(image, text + 48, 4) + pc
+            if list.slice(image, code, code + 8) == b"\xfd\x7b\xbf\xa9\xfd\x03\x00\x91" {
+                let fde = (here + 25, next)
+                sd_rules(image, code, len, cie, fde, 4, 31, 29, 30, 0, [4, 8], 4, sd_arm_exit())
+                found += 1
+            }
+        }
+        at = next - base
+    }
+    // The program's own two functions at least.
+    assert(found >= 2)
     Ok(())
 }
 
@@ -668,7 +831,7 @@ fn cold_link_and_repair_preserve_section_gaps_zeroes_and_padding() {
 
 @test
 fn remote_partition_links_the_same_release_elf_with_debug_and_unwind() -> Result[(), ()] {
-    let shell = sd_noted_shell()
+    let shell = sd_noted_shell(member.X86_64Linux)
     let Ok(read) = standalone.read_shell(member.X86_64Linux, shell) else {
         return Error(())
     }
@@ -732,7 +895,7 @@ fn remote_partition_refuses_missing_and_unrequested_members_before_link() -> Res
 
 @test
 fn standalone_shares_equal_specializations_and_splits_their_callers_on_edit() -> Result[(), ()] {
-    let raw = sd_noted_shell()
+    let raw = sd_noted_shell(member.X86_64Linux)
     let shell = standalone.read_shell(member.X86_64Linux, raw) ?=> |_| ()
     let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 4194304)
     let mut warm = native.session()
@@ -930,7 +1093,7 @@ fn sd_name(image: Bytes, e: SdEntry) -> Result[String, ()] {
 // A file index of zero is invalid in DWARF 4 even if the associated line is zero too.
 @test
 fn generated_subprograms_omit_declarations_and_keep_their_address_ranges() -> Result[(), ()] {
-    let (image, _, _, _, d) = sd_compile()?
+    let (image, _, _, _, d) = sd_compile(member.X86_64Linux)?
     let Some((text, _, _)) = sd_section(image, ".text.hirsel") else {
         return Error(())
     }
@@ -978,7 +1141,7 @@ fn embedded_calls_keep_their_own_lines_and_name_the_call() -> Result[(), ()] {
         #|    Ok(())
         #|}
         #|
-    let (image, _, _) = sd_image(src)?
+    let (image, _, _) = sd_image(member.X86_64Linux, src)?
     let entries = sd_entries(image)?
     let mut inside: List[(u64, u64)] = []
     let mut whole = (0u64, 0u64)

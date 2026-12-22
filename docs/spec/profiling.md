@@ -10,6 +10,13 @@ accepts neither engine.
 
 ## Native unwind information
 
+Direct describes the frame of every compiled function that keeps the standard frame:
+`.eh_frame` records in x86-64 and AArch64 ELF executables, and `__TEXT,__eh_frame`
+records in the arm64 macOS object it hands to the linker. Each record holds from the
+first instruction to the last, including the prologue and every return. The process entry
+marks its return address undefined, so an unwinder stops there. A routine with any other
+frame shape has no record.
+
 LLVM emits asynchronous `.eh_frame` unwind information for defined Hirsel
 functions on x86-64 and AArch64. Hirsel failures still use the call ABI.
 Linker garbage collection discards the unwind records of discarded code.

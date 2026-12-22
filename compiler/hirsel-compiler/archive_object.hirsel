@@ -14,6 +14,13 @@ pub type Fixup: key {
 }
 pub type Fault: key = Target | Limit | Symbol | Relocation
 
+/// The call frame instructions of the code at `at`, after rules that put the CFA at sp.
+pub type Frame {
+    at: u64,
+    size: u64,
+    program: Bytes,
+}
+
 fn words(mut out: Bytes, values: List[u32]) {
     for v in values { ir.put_word_le(mut out, v) }
 }
@@ -67,6 +74,35 @@ pub fn object_darwin(
     target: String, code: Bytes, pool: Bytes, zerofill: u64,
     names: List[Name], refs: List[Fixup], text_align: u32,
 ) -> Result[Bytes, Fault] {
+    object_framed(target, code, pool, zerofill, names, refs, text_align, [])
+}
+
+// One CIE and a wide PC-relative FDE for each frame, padded to eight bytes. The PC field
+// holds the offset from the first symbol to be reduced by the section's own address.
+fn frame_section(frames: List[Frame], mut fields: List[u32]) -> Bytes {
+    let mut out: Bytes = ir.empty_list()
+    if list.is_empty(frames) { return take out }
+    ir.extend(mut out, b"\x14\x00\x00\x00\x00\x00\x00\x00\x01zR\x00\x04\x78\x1e\x01\x10\x0c\x1f\x00\x00\x00\x00\x00")
+    for f in frames {
+        let at = list.len(out)
+        let len = (25 + list.len(f.program) + 7) / 8 * 8
+        words(mut out, [ir.narrow(len - 4), ir.narrow(at + 4)])
+        ir.push(mut fields, ir.narrow(at + 8))
+        ir.put_word_le(mut out, int.wrapping_sub(f.at, at + 8))
+        ir.put_word_le(mut out, f.size)
+        ir.push(mut out, 0)
+        ir.extend(mut out, f.program)
+        ir.fill(mut out, at + len - list.len(out), 0)
+    }
+    take out
+}
+
+/// `object_darwin` with an `__eh_frame` section. Frames are relative to the first name,
+/// which must be text at zero.
+pub fn object_framed(
+    target: String, code: Bytes, pool: Bytes, zerofill: u64,
+    names: List[Name], refs: List[Fixup], text_align: u32, frames: List[Frame],
+) -> Result[Bytes, Fault] {
     let platform: u32 = match target {
         "aarch64-apple-darwin" => 1,
         "aarch64-apple-ios" => 2,
@@ -81,18 +117,28 @@ pub fn object_darwin(
     if n % 4 != 0 || list.len(refs) > n / 4 { return Error(Relocation) }
     let has_pool = !list.is_empty(pool)
     let has_bss = zerofill > 0
+    let framed = !list.is_empty(frames)
+    if framed && (count == 0 || names[0].location != Text(0)) { return Error(Symbol) }
+    for f in frames { if f.size == 0 || f.at > n || f.size > n - f.at { return Error(Limit) } }
     let sections = 1u32 + (if has_pool { 1u32 } else { 0u32 }) + (if has_bss { 1u32 } else { 0u32 })
+        + (if framed { 1u32 } else { 0u32 })
     let bss_sect: u32 = if has_pool { 3u32 } else { 2u32 }
     let commands = FIXED + int.widen::[u32, u64](sections) * 80
     let header = (commands + 15) / 16 * 16
     let data = if has_pool { (n + 7) / 8 * 8 } else { n }
-    let size = data + list.len(pool)
+    let frame_at = (data + list.len(pool) + 7) / 8 * 8
+    let mut fields: List[u32] = ir.empty_list()
+    let unwind = frame_section(frames, mut fields)
+    let size = if framed { frame_at + list.len(unwind) } else { data + list.len(pool) }
     let bss_addr = if has_bss { (size + 16383) / 16384 * 16384 } else { size }
     let vmsize = if has_bss { bss_addr + zerofill } else { size }
     let rel = header + (size + 7) / 8 * 8
-    let mut defined = 0u32
+    let local = if framed { 1u32 } else { 0u32 }
+    let frame_symbol = "ltmp_frames"
+    let mut defined = local
     let mut seen: Map[String, bool] = map.new()
     let mut strsize = 1u64
+    if framed { strsize += string.byte_len(frame_symbol) + 1 }
     for name in names {
         if string.is_empty(name.name) || option.is_some(ir.map_get(seen, name.name)) {
             return Error(Symbol)
@@ -110,7 +156,7 @@ pub fn object_darwin(
         defined += 1
     }
     let mut indexes: List[u32] = ir.empty_list()
-    let mut next = 0u32
+    let mut next = local
     let mut external = defined
     for name in names {
         if name.location == Import {
@@ -131,8 +177,14 @@ pub fn object_darwin(
         let at: u32 = ir.narrow(r.at)
         words(mut relocations, [at, bits | indexes[r.symbol]])
     }
+    let frame_reloc = rel + list.len(relocations)
+    for i in 0u64 .. list.len(fields) {
+        // A subtractor of the section start, then the address of the first name.
+        let at = fields[list.len(fields) - 1 - i]
+        words(mut relocations, [at, 0x1e000000, at, 0x0e000000 | local])
+    }
     let sym = rel + list.len(relocations)
-    let strings = sym + 16 * count
+    let strings = sym + 16 * (count + int.widen::[u32, u64](local))
     if strings + strsize > 0xffffffff { return Error(Limit) }
     let mut out: Bytes = list.with_capacity(strings + strsize)
     words(mut out, [0xfeedfacf, 0x0100000c, 0, 1, 4, ir.narrow(commands - 32), 0x2000, 0])
@@ -143,19 +195,35 @@ pub fn object_darwin(
     ir.put_word_le(mut out, size)
     words(mut out, [7, 7, sections, 0])
     let reloc_offset: u32 = if list.len(refs) == 0 { 0 } else { ir.narrow(rel) }
-    apple_section(mut out, "__TEXT", "__text", 0, n, ir.narrow(header), text_align, reloc_offset, ir.narrow(list.len(relocations) / 8), 0x80000400)
+    apple_section(mut out, "__TEXT", "__text", 0, n, ir.narrow(header), text_align, reloc_offset, ir.narrow(list.len(refs)), 0x80000400)
     if has_pool { apple_section(mut out, "__TEXT", "__const", data, list.len(pool), ir.narrow(header + data), 3, 0, 0, 0) }
     if has_bss { apple_section(mut out, "__DATA", "__bss", bss_addr, zerofill, 0, 14, 0, 0, 1) }
+    if framed {
+        apple_section(
+            mut out, "__TEXT", "__eh_frame", frame_at, list.len(unwind), ir.narrow(header + frame_at), 3,
+            ir.narrow(frame_reloc), ir.narrow(2 * list.len(fields)), 0x6800000b,
+        )
+    }
     words(mut out, [50, 24, platform, 0x1a0000, 0x1a0000, 0])
     words(mut out, [2, 24, ir.narrow(sym), external, ir.narrow(strings), ir.narrow(strsize)])
-    words(mut out, [11, 80, 0, 0, 0, defined, defined, external - defined])
+    words(mut out, [11, 80, 0, local, local, defined - local, defined, external - defined])
     ir.fill(mut out, 48 + header - commands, 0)
     ir.extend(mut out, code)
     ir.fill(mut out, data - n, 0)
     ir.extend(mut out, pool)
+    if framed {
+        ir.fill(mut out, header + frame_at - list.len(out), 0)
+        ir.extend(mut out, unwind)
+    }
     ir.fill(mut out, rel - list.len(out), 0)
     ir.extend(mut out, relocations)
     let mut table = b"\x00"
+    if framed {
+        words(mut out, [1, (sections << 8) | 0x0e])
+        ir.put_word_le(mut out, frame_at)
+        ir.extend(mut table, string.as_bytes(frame_symbol))
+        ir.push(mut table, 0)
+    }
     for imported in [false, true] {
         for name in names {
             if (name.location == Import) != imported { continue }

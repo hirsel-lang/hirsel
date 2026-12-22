@@ -231,7 +231,58 @@ fn x86_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
     Some(take prog)
 }
 
-fn frame_fdes(link: layout.Link, prefix_len: u64) -> List[UnwindFde] {
+const ARM_PUSH_PAIR: u32 = 0xA9BF7BFD
+const ARM_SET_FRAME: u32 = 0x910003FD
+const ARM_POP_PAIR: u32 = 0xA8C17BFD
+const ARM_RETURN: u32 = 0xD65F03C0
+
+// The same for a body that opens with `stp x29, x30, [sp, #-16]!; mov x29, sp` and leaves
+// only through `ldp x29, x30, [sp], #16; ret`. Distances count instructions.
+fn arm_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
+    let n = list.len(code)
+    let ins = view e.insns
+    if e.entry != 0
+        || n < 8
+        || list.len(ins) < 2
+        || ins[0] != 0
+        || ins[1] != 4
+        || u32_le(code, 0) != ARM_PUSH_PAIR
+        || u32_le(code, 4) != ARM_SET_FRAME {
+        return None
+    }
+    // CFA sp+16 with x29 at CFA-16 and x30 at CFA-8 after the push, then CFA x29+16.
+    let mut prog: Bytes = [0x41u8, 0x0E, 0x10, 0x9D, 0x02, 0x9E, 0x01, 0x41, 0x0D, 0x1D]
+    let mut loc = 8u64
+    for i in 0u64 .. list.len(ins) {
+        let at = ins[i]
+        if at % 4 != 0 || at + 4 > n || (i > 0 && at <= ins[i - 1]) {
+            return None
+        }
+        let word = u32_le(code, at)
+        if word == ARM_POP_PAIR {
+            if at < loc
+                || i + 1 >= list.len(ins)
+                || ins[i + 1] != at + 4
+                || at + 8 > n
+                || u32_le(code, at + 4) != ARM_RETURN {
+                return None
+            }
+            advance_loc(mut prog, (at + 4 - loc) / 4)
+            ir.put_bytes(mut prog, b"\x0a\x0c\x1f\x00\xdd\xde")
+            loc = at + 4
+            if at + 8 < n {
+                ir.put_byte(mut prog, 0x41u8)
+                ir.put_byte(mut prog, 0x0Bu8)
+                loc = at + 8
+            }
+        } else if word == ARM_RETURN && (i == 0 || u32_le(code, ins[i - 1]) != ARM_POP_PAIR) {
+            return None
+        }
+    }
+    Some(take prog)
+}
+
+fn frame_fdes(link: layout.Link, prefix_len: u64, arm: bool) -> List[UnwindFde] {
     let mut out: List[UnwindFde] = ir.empty_list()
     for k in 0u64 .. list.len(link.members) {
         if link.cells[k] == 0 {
@@ -253,13 +304,22 @@ fn frame_fdes(link: layout.Link, prefix_len: u64) -> List[UnwindFde] {
         }
         let code = ir.slice_list(mem.bytes, sec.start, sec.start + sec.len)
         // The direct process entry exits through exit_group and has no
-        // caller frame. Mark RIP undefined (DW_CFA_undefined, register 16).
+        // caller frame. Mark its return address undefined (DW_CFA_undefined).
         // Task adapters with returning callbacks need their own frame rules.
         let program: Option[
             Bytes,
         ] = if mem.header.origin == member.Runtime(native.START)
             && list.is_empty(mem.exec.returns) {
-            Some([0x07u8, 0x10])
+            Some([
+                0x07u8,
+                if arm {
+                    0x1E
+                } else {
+                    0x10
+                },
+            ])
+        } else if arm {
+            arm_frame_program(code, mem.exec)
         } else {
             x86_frame_program(code, mem.exec)
         }
