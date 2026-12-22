@@ -129,10 +129,10 @@ names in other visible modules. A method call with no member of its name, such a
 `s.len()`, offers each such member of the receiver's module that takes the
 receiver and fits the call (`string.byte_len(s)`). A qualifying member of the
 module the user named ranks before a module-head correction. A qualifier edit can insert a package prefix such as
-`std.`. Each name fix has a `signature` string with the written interface of
-the suggested declaration. Without a close candidate, a module with up to five
-visible public members in the relevant namespace can return `available_members`.
-Each entry has a `name` and `signature`. The terminal output prints the signatures
+`std.`. A name fix whose declaration has source has a `signature` string with its
+written interface; a core declaration has none. Without a close candidate, a module
+written in Hirsel with up to five visible public members in the relevant namespace
+can return `available_members`. Each entry has a `name` and `signature`. The terminal output prints the signatures
 next to edits and lists available members on their own lines. The library
 selection lists extensions with `extends_core: true` in
 `hirsel inspect --std --interface --json`.
