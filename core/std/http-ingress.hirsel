@@ -953,6 +953,12 @@ type HttpListener: send = Tcp(Listener) | LocalSocket(UnixListener)
 
 const ACCEPT_EXHAUSTED_BACKOFF_MS: u64 = 50
 
+// How long a socket that meets a cap waits for a connection to end. The end of a connection
+// its peer closed reaches the supervisor only after that connection's task has read it, which
+// can be after the peer's next connection is accepted. The wait delays every refusal, so it is
+// also at most a fifth of `refuse_ms`.
+const SLOT_WAIT_MS: u64 = 20
+
 fn accept_peer(mut listener: HttpListener) -> Result[(Socket, TransportPeer), NetError] waits {
     match listener {
         Tcp(mut l) => {
@@ -1045,15 +1051,26 @@ type HttpSlot {
     active: bool,
     // Its reply is done and only `net.finish`, bounded by `linger_ms`, remains.
     closing: bool,
+    // A waiting socket is behind this closing slot.
+    claimed: bool,
     turn: u64,
     ip: Option[Ip],
     route: Option[Arc[router.RouteName]]
 }
 
-// A socket held until the closing connection of its slot ends.
+// `Unclaimed` waits for any slot until `until`, `Behind` for one closing slot, however long
+// that takes. `Due` is admitted or refused next.
+type SlotWait: key = Unclaimed | Behind(u64) | Due
+
+// A socket that met a cap, held until a connection ends that would relieve it.
 type WaitingSocket: send {
     socket: Socket,
-    peer: TransportPeer
+    peer: TransportPeer,
+    source: Option[Ip],
+    source_met: bool,
+    first_met: bool,
+    until: u64,
+    wait: SlotWait
 }
 
 type PromotedSlot {
@@ -1251,42 +1268,88 @@ fn has_sockets(group: ServerTasks) -> bool noalloc {
 
 fn discard_socket(take socket: Socket) noalloc {}
 
-// A closing slot no socket waits for, whose end relieves the source and first-phase caps
-// named as met. Every closing slot counts against the other caps.
-fn closing_slot(
-    slots: List[Option[HttpSlot]],
-    waiting: List[Option[WaitingSocket]],
-    source_met: bool,
-    source: Option[Ip],
-    first_met: bool,
-) -> Option[u64] noalloc {
+// Every ending slot counts against the caps that are neither per source nor first-phase.
+fn relieves(ip: Option[Ip], first: bool, held: WaitingSocket) -> bool noalloc {
+    (!held.source_met || ip == held.source) && (!held.first_met || first)
+}
+
+// Puts a new waiting socket behind a closing slot whose end would relieve it.
+fn claim_closing(mut slots: List[Option[HttpSlot]], mut held: WaitingSocket) noalloc {
     for i in 0 .. list.len(slots) {
-        if let Some(held) = slots[i] {
-            if held.closing
-                && option.is_none(waiting[i])
-                && (!source_met || held.ip == source)
-                && (!first_met || held.first) {
-                return Some(i)
+        if let Some(mut slot) = slots[i] {
+            if slot.closing && !slot.claimed && relieves(slot.ip, slot.first, held) {
+                slot.claimed = true
+                held.wait = Behind(i)
+                return
             }
+        }
+    }
+}
+
+fn claim_waiting(
+    mut waiting: List[WaitingSocket],
+    slot: u64,
+    ip: Option[Ip],
+    first: bool,
+) -> bool noalloc {
+    for i in 0 .. list.len(waiting) {
+        if waiting[i].wait == Unclaimed && relieves(ip, first, waiting[i]) {
+            waiting[i].wait = Behind(slot)
+            return true
+        }
+    }
+    false
+}
+
+fn slot_ended(
+    mut waiting: List[WaitingSocket],
+    slot: Option[u64],
+    ip: Option[Ip],
+    first: bool,
+) noalloc {
+    if let Some(ended) = slot {
+        for i in 0 .. list.len(waiting) {
+            if waiting[i].wait == Behind(ended) {
+                waiting[i].wait = Due
+                return
+            }
+        }
+    }
+    for i in 0 .. list.len(waiting) {
+        if waiting[i].wait == Unclaimed && relieves(ip, first, waiting[i]) {
+            waiting[i].wait = Due
+            return
+        }
+    }
+}
+
+fn due_socket(mut waiting: List[WaitingSocket], now: u64) -> Option[WaitingSocket] noalloc {
+    for i in 0 .. list.len(waiting) {
+        if waiting[i].wait == Due || (waiting[i].wait == Unclaimed && waiting[i].until <= now) {
+            return Some(list.remove(mut waiting, i))
         }
     }
     None
 }
 
-fn ready_socket(
-    slots: List[Option[HttpSlot]],
-    mut waiting: List[Option[WaitingSocket]],
-) -> Option[WaitingSocket] noalloc {
-    for i in 0 .. list.len(waiting) {
-        let ended = match slots[i] {
-            Some(held) => !held.closing,
-            None => true
-        }
-        if ended && option.is_some(waiting[i]) {
-            return replace(mut waiting[i], None)
+fn next_wait_end(waiting: List[WaitingSocket]) -> u64 noalloc {
+    let mut end = 18446744073709551615u64
+    for held in waiting {
+        if held.wait == Unclaimed {
+            end = order.min(end, held.until)
         }
     }
-    None
+    end
+}
+
+fn waiting_from(waiting: List[WaitingSocket], source: Option[Ip]) -> u64 noalloc {
+    let mut count = 0u64
+    for held in waiting {
+        if held.source == source {
+            count += 1
+        }
+    }
+    count
 }
 
 // Proof that a positive grant reply was accepted by the requester's channel.
@@ -1357,6 +1420,7 @@ fn drain_done[Q: send, R: send, K: send](
     has_context: bool,
     mut retiring: List[Option[R]],
     mut follow: List[Option[R]],
+    mut waiting: List[WaitingSocket],
     mut in_first_phase: u64,
     mut generation: u64,
     hooks: StreamHooks[Q, R, K],
@@ -1381,6 +1445,7 @@ fn drain_done[Q: send, R: send, K: send](
                         None
                     }
                     let _ = task.join(take child)
+                    slot_ended(mut waiting, Some(i), ip, first)
                     if first {
                         in_first_phase -= 1
                     }
@@ -1407,6 +1472,7 @@ fn drain_done[Q: send, R: send, K: send](
                             reading: false,
                             active: true,
                             closing: false,
+                            claimed: false,
                             turn,
                             ip,
                             route: None,
@@ -1420,6 +1486,7 @@ fn drain_done[Q: send, R: send, K: send](
                     let PromotedSlot(
                         child: take child,
                         first,
+                        ip,
                         route: take route,
                         managed: managed_stream,
                         retiring: was_retiring,
@@ -1431,6 +1498,7 @@ fn drain_done[Q: send, R: send, K: send](
                         None
                     }
                     let _ = task.join(take child)
+                    slot_ended(mut waiting, None, ip, first)
                     if managed_stream {
                         (hooks.retired)()
                     }
@@ -1587,11 +1655,10 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
         1u64,
     )
     let (done_tx, done_rx): (Sender[ChildSlot], Receiver[ChildSlot]) = channel.new(done_cap)
-    let mut waiting: List[Option[WaitingSocket]] = list.with_capacity(http_slots)
-    let mut waiters: u64 = 0
+    let mut waiting: List[WaitingSocket] = list.with_capacity(http_slots)
+    let slot_wait_ms = order.max(1u64, order.min(SLOT_WAIT_MS, settings.refuse_ms / 5))
     for _ in 0 .. http_slots {
         let _ = list.push(mut slots, None)
-        list.push(mut waiting, None)
     }
     for _ in 0 .. promoted_slots {
         let _ = list.push(mut promoted, None)
@@ -1659,10 +1726,19 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
     let mut pending: Option[ConnectionSignal] = None
     loop {
         if option.is_none(pending) {
-            let Ok(take received) = channel.receive(rx) else {
-                break
+            let next = if list.len(waiting) == 0 {
+                match channel.receive(rx) {
+                    Ok(take received) => Some(take received),
+                    Error(_) => break,
+                }
+            } else {
+                match channel.receive_until(rx, At(c, next_wait_end(waiting))) {
+                    Ok(take received) => Some(take received),
+                    Error(Empty) => None,
+                    Error(Closed) => break,
+                }
             }
-            pending = Some(take received)
+            pending = take next
             drain_done(
                 mut group,
                 tasks,
@@ -1672,6 +1748,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 has_context,
                 mut retiring,
                 mut follow,
+                mut waiting,
                 mut in_first_phase,
                 mut generation,
                 hooks,
@@ -1679,17 +1756,17 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 retire,
             )?
         }
-        // A socket whose slot has ended is admitted before the pending event.
-        let ready = if waiters != 0 {
-            ready_socket(group.connections, mut waiting)
+        // A socket whose wait is over is admitted or refused before the pending event.
+        let due = if list.len(waiting) != 0 {
+            due_socket(mut waiting, host.mono_ns(c))
         } else {
             None
         }
-        let waited = option.is_some(ready)
-        let event = match take ready {
+        let mut waited: Option[u64] = None
+        let event = match take due {
             Some(take held) => {
-                waiters -= 1
-                let WaitingSocket(socket: take socket, peer) = take held
+                let WaitingSocket(socket: take socket, peer, until, ..) = take held
+                waited = Some(until)
                 Accepted(take socket, peer, host.mono_ns(c), None)
             },
             None => match replace(mut pending, None) {
@@ -1734,20 +1811,26 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     || admitted >= settings.sockets_max
                     || from_source >= source_max
                     || in_first_phase >= settings.conns_max {
-                    let closing = if waited || option.is_some(exchange_target) {
-                        None
-                    } else {
-                        closing_slot(
-                            group.connections,
-                            waiting,
-                            from_source >= source_max,
-                            charged,
-                            in_first_phase >= settings.conns_max,
-                        )
+                    let now = host.mono_ns(c)
+                    let until = match waited {
+                        Some(end) => end,
+                        None => clock.deadline_after_ms(now, slot_wait_ms),
                     }
-                    if let Some(i) = closing {
-                        waiting[i] = Some(WaitingSocket(socket: take socket, peer))
-                        waiters += 1
+                    if option.is_none(exchange_target)
+                        && now < until
+                        && list.len(waiting) < http_slots
+                        && waiting_from(waiting, charged) < source_max {
+                        let mut held = WaitingSocket(
+                            socket: take socket,
+                            peer,
+                            source: charged,
+                            source_met: from_source >= source_max,
+                            first_met: in_first_phase >= settings.conns_max,
+                            until,
+                            wait: Unclaimed,
+                        )
+                        claim_closing(mut group.connections, mut held)
+                        list.push(mut waiting, take held)
                     } else {
                         refuse(mut group.refusals, take socket, at)
                     }
@@ -1833,6 +1916,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                                 reading: false,
                                 active: false,
                                 closing: false,
+                                claimed: false,
                                 turn,
                                 ip: charged,
                                 route: None,
@@ -1897,10 +1981,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     latest.publish(s.deadline, take deadline)
                     stopping = true
                     close_admission(mut group)
-                    for i in 0 .. http_slots {
-                        waiting[i] = None
-                    }
-                    waiters = 0
+                    list.clear(mut waiting)
                 }
             },
             StopExpired => {
@@ -2099,7 +2180,10 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             ) => if let Some(take held) = replace(mut group.connections[slot], None) {
                 let mut ending = take held
                 // The slot may have been freed and reused while this was queued.
-                ending.closing = !ending.retiring && ending.turn == ended
+                if !ending.retiring && ending.turn == ended {
+                    ending.closing = true
+                    ending.claimed = claim_waiting(mut waiting, slot, ending.ip, ending.first)
+                }
                 group.connections[slot] = Some(take ending)
             },
             EndNotice => {},
@@ -2119,6 +2203,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
             has_context,
             mut retiring,
             mut follow,
+            mut waiting,
             mut in_first_phase,
             mut generation,
             hooks,

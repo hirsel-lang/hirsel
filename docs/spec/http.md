@@ -59,6 +59,7 @@ bounds or policies.
 | `conns_max` | 1024 | 512 | First-phase sockets (runner `pending_max`) |
 | `ip_sockets_max` | 32 | 512 | Live sockets per source |
 | `refuse_max`, `refuse_ms` | 16, 1000 | = | Refusal slots and time from accept |
+| Slot wait | `refuse_ms / 5`, from 1 to 20 ms | = | Time a socket that meets a cap waits for a connection to end or start closing |
 | `inbox_cap` | 64 | = | Supervisor inbox capacity |
 | `http1.HEAD_MAX`, head field capacity | 32 KiB, 64 | = | Shared head ceilings |
 | `head_max`, `fields_max` | shared head ceilings | = | Per-connection head and trailer limits, lowerable |
@@ -173,12 +174,14 @@ backlog holds later connections. The accept queue order applies among accepted s
 refuses a socket if admission would exceed any socket, HTTP, first-phase or per-source cap,
 or if spawning its connection returns `Capacity`.
 
-A connection whose last reply is sent keeps its slot until its peer closes or `linger_ms`
-passes. A client that sees the server's close and reconnects can therefore arrive before its
-old slot ends. A socket that meets a cap waits for a closing slot whose end would relieve it,
-instead of being refused. One socket waits per closing slot. When that connection task ends,
-the socket is admitted or refused and does not wait again. A slot running a retirement hook
-is not closing. Exchange arrivals do not wait.
+A connection keeps its slot until its task ends. That is after its peer closes or `linger_ms`
+passes when the server closes first, and after the server has read the end when the peer does.
+A client that closes and reconnects can therefore arrive before its old slot ends. A socket
+that meets a cap waits up to the slot wait for a connection to end that would relieve it. When
+one starts closing, the first waiting socket it would relieve waits for that connection's end
+instead, however long that takes. A socket whose wait is over is admitted, or refused if it
+still meets a cap. At most `min(http_max, sockets_max)` sockets wait, and from one source at
+most its per-source cap. Others that meet a cap are refused at once, as are Exchange arrivals.
 
 IP listeners and Front exchanges supply `IpPeer(ip)`. Outside a trusted pending
 pool, the server charges this IP immediately. `UnixIngress` takes one owned
@@ -211,7 +214,7 @@ final HEADERS, including when that stream has no DATA credit. A local dial repor
 | Population | Admission | Release |
 |---|---|---|
 | Accepted but awaiting the supervisor | At most `inbox_cap` plus one held per listener | Supervisor takes socket |
-| Waiting for a closing slot | At accept, one per closing HTTP connection | The closing connection's task ends, or `Stop` |
+| Waiting for a slot | At accept, when a cap is met | A connection it waits for ends, its slot wait passes, or `Stop` |
 | Admitted socket | At accept admission | Last connection, stream or protocol task ends |
 | HTTP connection | At accept admission | Connection task ends, including overlap at promotion |
 | First-phase socket | At accept admission | End of first response, stream handover or upgraded protocol's `Established` (Hello accepted for WebSocket) |
