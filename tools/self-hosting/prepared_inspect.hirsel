@@ -50,6 +50,7 @@ fn flag_value(
 }
 
 type References {
+    known: Map[String, bool],
     names: List[String],
     public_items: List[String],
     tests: List[String],
@@ -62,6 +63,9 @@ fn collect_edges(info: Inspection, reverse: bool, mut graph: References) {
     let c = view info.checked
     for i in 0u64 .. list.len(m.functions) {
         let f = view m.functions[i]
+        if i < info.declared {
+            let _ = map.insert(mut graph.known, check.def_path(m, i), true)
+        }
         if m.units[int.widen(f.unit)].package != info.package || check.signature_only(f) {
             continue
         }
@@ -103,12 +107,12 @@ fn inspect_references(
     let mut pending: List[String] = []
     let mut seen: Map[String, bool] = map.new()
     if let Some(q) = query {
-        let target = if list.contains(graph.names, q) {
+        let target = if map.contains(graph.known, q) {
             clone(q)
         } else {
             "\(package)/\(q)"
         }
-        if !list.contains(graph.names, target) {
+        if !map.contains(graph.known, target) {
             return Error("unknown definition \(q)")
         }
         if let Some(rows) = map.get(graph.edges, target) {
@@ -143,47 +147,239 @@ fn inspect_references(
     Ok(take names)
 }
 
+// What `inspect` prints: a package's interface, or the definitions a reference query finds.
+type Question {
+    dependents: Option[String],
+    unused: bool,
+    transitive: bool,
+    library: bool,
+    selection: interface_view.Selection,
+}
+
+fn question(commands: List[table.Command], request: parse.Request) -> Result[Question, String] {
+    let asked = Question(
+        dependents: flag_value(commands, request, "--dependents"),
+        unused: parse.has_option(commands, request, "--unused"),
+        transitive: parse.has_option(commands, request, "--transitive"),
+        library: parse.has_option(commands, request, "--library"),
+        selection: interface_view.selection(commands, request)?,
+    )
+    let references = asked.unused || option.is_some(asked.dependents)
+    if (asked.unused && option.is_some(asked.dependents))
+        || (asked.library && !asked.unused)
+        || (asked.transitive && option.is_none(asked.dependents))
+        || (references && parse.has_option(commands, request, "--interface")) {
+        return Error("conflicting inspect modes")
+    }
+    for flag in ["--module", "--filter"] {
+        if references && parse.has_option(commands, request, flag) {
+            return Error("inspect \(flag) requires --interface")
+        }
+    }
+    if parse.has_option(commands, request, "--driver") {
+        return Error("inspect --driver is not supported")
+    }
+    if parse.has_option(commands, request, "--member") {
+        return Error("inspect --member selects a member of an App")
+    }
+    let path = option.unwrap_or(clone(request.positional), ".")
+    if string.ends_with(path, ".hpkg") {
+        if references {
+            return Error("inspect searches references in a package directory, not in \(path)")
+        }
+        for flag in ["--frozen", "--locked"] {
+            if parse.has_option(commands, request, flag) {
+                return Error("\(flag) needs a workspace lock; \(path) has none")
+            }
+        }
+    }
+    Ok(take asked)
+}
+
 fn inspect_package(
     d: Dir,
     t: Dir,
     e: driver_call.Backend,
     commands: List[table.Command],
     request: parse.Request,
-) -> Result[render.Output, String] waits {
+) -> render.Output waits {
+    let json = parse.has_option(commands, request, "--json")
+    let asked = match question(commands, request) {
+        Ok(take q) => take q,
+        Error(
+            why,
+        ) => return compiler_flags_core.invalid_output(
+            "inspect",
+            "read",
+            json,
+            Some("request"),
+            why,
+        ),
+    }
     let path = option.unwrap_or(clone(request.positional), ".")
     let packages = compiler_flags_core.package_source(commands, request)
-    let query = flag_value(commands, request, "--dependents")
-    let unused = parse.has_option(commands, request, "--unused")
-    let transit = parse.has_option(commands, request, "--transitive")
-    let library = parse.has_option(commands, request, "--library")
-    let json = parse.has_option(commands, request, "--json")
-    if (unused && option.is_some(query))
-        || (library && !unused)
-        || (transit && option.is_none(query))
-        || (
-            (unused || option.is_some(query)) && parse.has_option(commands, request, "--interface")
-        ) {
-        return Error("conflicting inspect modes")
-    }
-    for flag in ["--module", "--filter", "--driver", "--member"] {
-        if parse.has_option(commands, request, flag) {
-            return Error("unsupported package inspect option \(flag)")
+    let answer = if asked.unused || option.is_some(asked.dependents) {
+        reference_answer(d, t, e, path, packages, asked, json)
+    } else {
+        match operand_interface(d, t, e, path, packages) {
+            Ok(result) => interface_view.show(result, asked.selection, json),
+            Error(why) => Error(clone(why)),
         }
     }
-    if !unused && option.is_none(query) {
-        let (raw, dir, std_raw) = compiler_flags_cli.capture_sources(d, t, e, path, packages)?
-        let info = inspect_input(check.member_check_input(raw, dir, std_raw)?)?
-        let result = check.library_interface(info.module, info.package)
-            ?=> |r| driver_call.format_refusal(info.module, r)
-        return Ok(compiler_flags_core.render_interface(take result, json))
+    match take answer {
+        Ok(take output) => take output,
+        Error(why) => {
+            let output = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+            if json {
+                json_plan_error("inspect", "read", None, take output)
+            } else {
+                take output
+            }
+        },
     }
+}
+
+// An archive and a dependency hold verified content, so their interface is read from that
+// content alone. A directory wins over a dependency of the same name.
+fn operand_interface(
+    d: Dir,
+    t: Dir,
+    e: driver_call.Backend,
+    path: String,
+    packages: compiler_flags_core.PackageSource,
+) -> Result[String, String] waits {
+    if string.ends_with(path, ".hpkg") {
+        let raw = compiler_flags_cli.read_any_file(d, path, pkg_archive_core.ARCHIVE_LIMIT)?
+        let archive = pkg_archive_core.verify_installed_archive(
+            raw,
+            pkg_archive_core.ARCHIVE_LIMIT,
+            pkg_archive_core.PACKAGE_LIMIT,
+        )
+            ?=> |why| "archive \(path): \(why)"
+        for (root, content) in archive.entries {
+            if pkg_archive_core.digest_eq(root, archive.head) {
+                return content_interface(content)
+            }
+        }
+        return Error("archive \(path): archive has no head entry")
+    }
+    let alias = if string.contains(path, "/") || is_root(path) || holds_manifest(d, path) {
+        None
+    } else {
+        Some(clone(path))
+    }
+    let from = if option.is_some(alias) {
+        "."
+    } else {
+        clone(path)
+    }
+    if option.is_some(alias) && !holds_manifest(d, ".") {
+        return Error("cannot open package directory \(path)")
+    }
+    let (raw, dir, std_raw) = compiler_flags_cli.capture_sources(d, t, e, from, packages)?
+    let input = check.member_check_input(raw, dir, std_raw)?
+    let mut package = input.selected
+    if let Some(name) = alias {
+        let owner = view input.packages[int.widen(input.selected)]
+        let mut bound: Option[u32] = None
+        for binding in owner.aliases {
+            if binding.alias == name {
+                bound = Some(binding.package)
+            }
+        }
+        let Some(found) = bound else {
+            return Error("no package directory \(name), and \(owner.id) has no dependency \(name)")
+        }
+        package = found
+        if found == check.STD_PACKAGE {
+            return compiler_flags_cli.installed_standard()
+        }
+        if let Some(content) = captured_content(raw, input.packages[int.widen(found)].id)? {
+            return content_interface(content)
+        }
+    }
+    let info = inspect_input(input)?
+    Ok(
+        check.library_interface(info.module, package)
+            ?=> |r| driver_call.format_refusal(info.module, r),
+    )
+}
+
+fn holds_manifest(d: Dir, path: String) -> bool waits {
+    let Ok(dir) = open_operand(d, path) else {
+        return false
+    }
+    result.is_ok(host.stat(dir, "hirsel.hdata"))
+}
+
+fn captured_content(
+    raw: Bytes,
+    id: String,
+) -> Result[Option[pkg_archive_core.DecodedContent], String] {
+    let mut at = 0u64
+    while at < list.len(raw) {
+        let Some((name, data, next)) = captured_file(raw, at) else {
+            return Error("malformed capture")
+        }
+        at = next
+        let Some(pin) = string.strip_prefix(name, "@store/") else {
+            continue
+        }
+        let Some(root) = pkg_archive.parse_root_hex("sha256:\(pin)") else {
+            return Error("malformed capture")
+        }
+        let content = pkg_archive_core.decode_entry(data, root, true)?
+        if content.id == id {
+            return Ok(Some(take content))
+        }
+    }
+    Ok(None)
+}
+
+fn content_interface(content: pkg_archive_core.DecodedContent) -> Result[String, String] {
+    let mut raw: Bytes = []
+    let mut names: List[String] = []
+    let mut owners: List[source.syntax.Owner] = []
+    let mut ends: List[u64] = []
+    let mut signatures: List[bool] = []
+    let mut packages = check.toolchain()
+    let package: u32 = int.narrow(list.len(packages))
+    list.push(mut packages, source.syntax.Package(id: clone(content.id), root: "", aliases: []))
+    for file in pkg_archive.content_sources(content.raw)? {
+        list.append(mut raw, file.body)
+        list.push(mut names, "\(content.id)/\(file.path)")
+        list.push(mut owners, source.syntax.Owner(package, module: clone(file.module)))
+        list.push(mut ends, list.len(raw))
+        list.push(mut signatures, false)
+    }
+    compiler_flags_cli.units_interface(
+        take raw,
+        names,
+        owners,
+        ends,
+        take packages,
+        signatures,
+        package,
+    )
+}
+
+fn reference_answer(
+    d: Dir,
+    t: Dir,
+    e: driver_call.Backend,
+    path: String,
+    packages: compiler_flags_core.PackageSource,
+    asked: Question,
+    json: bool,
+) -> Result[render.Output, String] waits {
+    let unused = asked.unused
     let dir = open_operand(d, path) ?=> |_| "cannot open \(path)"
     let (
         ws,
         selected,
         _,
     ) = option.unwrap_or(
-        find_enclosing_workspace(d, dir, path) ?=> |o| clone(o.err),
+        find_enclosing_workspace(d, dir, path) ?=> |o| render.bare_reason(o.err),
         (dir, ".", ""),
     )
     let mut diagnostic: Option[diagnostic.Diagnostic] = None
@@ -195,7 +391,14 @@ fn inspect_package(
             roots = take dirs
         }
     }
-    let mut graph = References(names: [], public_items: [], tests: [], edges: map.new(), main: None)
+    let mut graph = References(
+        known: map.new(),
+        names: [],
+        public_items: [],
+        tests: [],
+        edges: map.new(),
+        main: None,
+    )
     let mut package = ""
     for root in roots {
         let mut files: List[String] = []
@@ -208,8 +411,8 @@ fn inspect_package(
             mut diagnostic,
             mut files,
         )
-            ?=> |o| clone(o.err)
-        let std_raw = standard(t, planned.standard) ?=> |o| clone(o.err)
+            ?=> |o| render.bare_reason(o.err)
+        let std_raw = standard(t, planned.standard) ?=> |o| render.bare_reason(o.err)
         let mut info = inspect_input(check.member_test_list_input(planned.capture, root, std_raw)?)?
         if unused {
             info.entry = program_path(check.refusal_parent(planned.capture, root, std_raw)?)
@@ -219,7 +422,13 @@ fn inspect_package(
         }
         collect_edges(info, !unused, mut graph)
     }
-    let names = inspect_references(graph, package, query, transit, library)?
+    let names = inspect_references(
+        graph,
+        package,
+        asked.dependents,
+        asked.transitive,
+        asked.library,
+    )?
     let mut out = ""
     if json {
         let mut values: List[String] = []
@@ -227,7 +436,7 @@ fn inspect_package(
             list.push(mut values, compiler_flags_core.quote_json(name))
         }
         string.join(mut out, values, ",")
-        return Ok(compiler_flags_core.render_interface("[\(out)]", true))
+        return Ok(interface_view.envelope("[\(out)]"))
     }
     for name in names {
         string.push(mut out, "\(name)\n")

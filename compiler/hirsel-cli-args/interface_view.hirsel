@@ -1,0 +1,293 @@
+// What `hirsel inspect` prints of a checked interface, and the part `--module` and
+// `--filter` select.
+pub type Selection {
+    module: Option[String],
+    filter: Option[String]
+}
+
+pub type LibraryInspection {
+    standard: bool,
+    // The library root to read, or the installed libraries.
+    libraries: Option[String],
+    selection: Selection,
+    json: bool
+}
+
+fn once(slot: Option[String], flag: String, value: Option[String]) -> Result[String, String] {
+    if option.is_some(slot) {
+        return Error("inspect takes one \(flag)")
+    }
+    let Some(text) = value else {
+        return Error("expected a value for \(flag)")
+    }
+    Ok(clone(text))
+}
+
+pub fn selection(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[Selection, String] {
+    let mut chosen = Selection(module: None, filter: None)
+    for opt in request.options {
+        let names = view commands[request.command].options[opt.option].names
+        if list.contains(names, "--module") {
+            let name = once(chosen.module, "--module", opt.value)?
+            if list.is_empty(segments(name)) {
+                return Error("inspect --module requires a non-empty module name")
+            }
+            chosen.module = Some(take name)
+        } else if list.contains(names, "--filter") {
+            chosen.filter = Some(once(chosen.filter, "--filter", opt.value)?)
+        }
+    }
+    Ok(take chosen)
+}
+
+pub fn library_inspection(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[LibraryInspection, String] {
+    let standard = parse.has_option(commands, request, "--std")
+    if standard == parse.has_option(commands, request, "--core") {
+        return Error("inspect takes one library selector: --core or --std")
+    }
+    if request.positional != None || !list.is_empty(request.arguments) {
+        return Error("inspect selects library sources through --libraries")
+    }
+    let mut libraries: Option[String] = None
+    for opt in request.options {
+        let flag = view commands[request.command].options[opt.option].names[0]
+        if flag == "--libraries" {
+            let Some(path) = opt.value else {
+                return Error("expected a library directory")
+            }
+            if string.is_empty(path) || list.contains(string.as_bytes(path), 0u8) {
+                return Error("invalid library directory")
+            }
+            libraries = Some(clone(path))
+        } else if !list.contains(
+            ["--core", "--std", "--interface", "--module", "--filter", "--json"],
+            flag,
+        ) {
+            return Error("unsupported library inspection option \(flag)")
+        }
+    }
+    Ok(LibraryInspection(
+        standard: standard,
+        libraries: take libraries,
+        selection: selection(commands, request)?,
+        json: parse.has_option(commands, request, "--json"),
+    ))
+}
+
+// `a.b`, `a/b` and `/a//b/` name one module.
+fn segments(requested: String) -> List[String] {
+    let mut parts: List[String] = []
+    let mut normalized = ""
+    string.push_replaced(mut normalized, requested, ".", "/")
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(normalized, at, "/") {
+        if !string.is_empty(part) {
+            list.push(mut parts, clone(part))
+        }
+        at = next
+    }
+    take parts
+}
+
+fn prefixes(path: List[String], wanted: List[String], start: u64) -> bool {
+    let n = list.len(wanted) - start
+    n <= list.len(path) && list.slice(path, 0, n) == list.slice(wanted, start, list.len(wanted))
+}
+
+// A module is named by its path, with or without the package's name before it.
+fn selects(path: List[String], wanted: List[String], package: String) -> bool {
+    prefixes(path, wanted, 0)
+        || (list.len(wanted) > 1 && wanted[0] == package && prefixes(path, wanted, 1))
+}
+
+fn mentions(value: String, needle: String) -> bool {
+    let mut folded = clone(value)
+    string.make_ascii_lower(mut folded)
+    string.contains(folded, needle)
+}
+
+fn doc_lines(mut out: String, marker: String, doc: String) {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(doc, at) {
+        string.push(mut out, marker)
+        if !string.is_empty(line) {
+            string.push(mut out, " \(line)")
+        }
+        string.push(mut out, "\n")
+        at = next
+    }
+}
+
+fn string_field(doc: std.json.Json, name: String) -> Option[String] {
+    let value = std.json.as_text(std.json.field(doc, name)?)?
+    Some(clone(value))
+}
+
+fn item_matches(item: std.json.Json, needle: String) -> bool {
+    for key in ["definition", "name", "signature", "doc"] {
+        if let Some(value) = string_field(item, key) {
+            if mentions(value, needle) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Append `node` to `out`, its member `key` replaced by the array `inner`.
+fn push_replacing(mut out: String, node: std.json.Json, key: String, inner: String) -> Option[()] {
+    let Obj(members) = node else {
+        return None
+    }
+    string.push(mut out, "{")
+    let mut first = true
+    for m in members {
+        if !first {
+            string.push(mut out, ",")
+        }
+        first = false
+        let name = text.as_string(m.key)
+        std.json.push_quoted(mut out, name)
+        string.push(mut out, ":")
+        if name == key {
+            string.push(mut out, "[\(inner)]")
+        } else {
+            std.json.push_json(mut out, m.value)
+        }
+    }
+    string.push(mut out, "}")
+    Some(())
+}
+
+type View {
+    text: String,
+    json: String
+}
+
+// A module whose own documentation matches stays, without the items that do not.
+fn module_view(m: std.json.Json, title: String, filter: Option[String]) -> Option[Option[View]] {
+    let doc = string_field(m, "doc")
+    let mut kept = match (view filter, view doc) {
+        (None, _) => true,
+        (Some(needle), Some(comment)) => mentions(comment, needle),
+        _ => false,
+    }
+    let mut shown = ""
+    if let Some(comment) = doc {
+        string.push(mut shown, "\(title)\n")
+        doc_lines(mut shown, "  //!", comment)
+    }
+    let mut encoded = ""
+    let Some(Arr(items)) = std.json.field(m, "items") else {
+        return None
+    }
+    for item in items {
+        if let Some(needle) = filter {
+            if !item_matches(item, needle) {
+                continue
+            }
+        }
+        kept = true
+        let definition = string_field(item, "definition")?
+        let signature = string_field(item, "signature")?
+        string.push(mut shown, "\(definition)\t\(signature)\n")
+        if let Some(comment) = string_field(item, "doc") {
+            doc_lines(mut shown, "  ///", comment)
+        }
+        if !string.is_empty(encoded) {
+            string.push(mut encoded, ",")
+        }
+        std.json.push_json(mut encoded, item)
+    }
+    if !kept {
+        return Some(None)
+    }
+    let mut json = ""
+    push_replacing(mut json, m, "items", encoded)?
+    Some(Some(View(text: take shown, json: take json)))
+}
+
+// None when `doc` is not an interface.
+fn interface(doc: std.json.Json, chosen: Selection) -> Option[Result[View, String]] {
+    let pkg = std.json.field(doc, "package")?
+    let name = string_field(pkg, "name")?
+    let id = "\(name)@\(string_field(pkg, "version")?)"
+    let Some(Arr(modules)) = std.json.field(doc, "modules") else {
+        return None
+    }
+    let mut needle = clone(chosen.filter)
+    if let Some(mut wanted) = needle {
+        string.make_ascii_lower(mut wanted)
+    }
+    let mut known = option.is_none(chosen.module)
+    let mut shown = ""
+    let mut encoded = ""
+    for m in modules {
+        let Some(Arr(parts)) = std.json.field(m, "path") else {
+            return None
+        }
+        let mut path: List[String] = []
+        let mut title = clone(id)
+        for part in parts {
+            let segment = std.json.as_text(part)?
+            string.push(mut title, "/\(segment)")
+            list.push(mut path, clone(segment))
+        }
+        if let Some(wanted) = view chosen.module {
+            if !selects(path, segments(wanted), name) {
+                continue
+            }
+            known = true
+        }
+        if let Some(part) = module_view(m, title, needle)? {
+            string.push(mut shown, part.text)
+            if !string.is_empty(encoded) {
+                string.push(mut encoded, ",")
+            }
+            string.push(mut encoded, part.json)
+        }
+    }
+    if !known {
+        return Some(Error(
+            "unknown module `\(option.unwrap_or(clone(chosen.module), ""))` in \(id)",
+        ))
+    }
+    let mut json = ""
+    push_replacing(mut json, doc, "modules", encoded)?
+    Some(Ok(View(text: take shown, json: take json)))
+}
+
+pub fn envelope(result: String) -> render.Output {
+    render.Output(
+        status: 0,
+        out: "{\"v\":2,\"command\":\"inspect\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+/// Prints the part of `interface_json` that `chosen` selects.
+pub fn show(
+    interface_json: String,
+    chosen: Selection,
+    json: bool,
+) -> Result[render.Output, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, interface_json) else {
+            return Error("invalid library interface")
+        }
+        let Some(take found) = interface(doc, chosen) else {
+            return Error("invalid library interface")
+        }
+        let View(text: take shown, json: take encoded) = take found?
+        if json {
+            return Ok(envelope(encoded))
+        }
+        return Ok(render.Output(status: 0, out: take shown, err: ""))
+    }
+}

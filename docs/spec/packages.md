@@ -1641,8 +1641,8 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel pack [DIR] --output FILE` | makes the checked offline archive of the member at DIR (section 6) |
 | `hirsel prepare-closure ARCHIVE --output FILE --max-bytes N --max-packages N` | verifies and copies the archive for guest compilation (section 7) |
 | `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` | see [registry publication](registry.md#5-client-selection-and-transport) |
-| `hirsel inspect DIR\|ARCHIVE.hpkg\|DEPENDENCY` | prints the selected package's public interface by default |
-| `hirsel inspect DIR --driver [--json]` | prints the driver a program selects: its entry, exports and phases, each client reference with the declaration it resolved to, the producer, the protocol provider and the grants; a refused check prints what resolved as a partial result beside its diagnostics, and a package that selects no driver is refused |
+| `hirsel inspect DIR\|ARCHIVE.hpkg\|DEPENDENCY` | prints the selected package's public interface by default; `--module` and `--filter` select from it |
+| `hirsel inspect DIR --driver [--json]` | refused with exit 2: this toolchain does not print the driver a program selects |
 | `hirsel new DIR\|SCOPED_NAME` | writes the [new package](cli.md#creating-packages) manifest, sources, tests and first lock |
 | `hirsel add SOURCE... [--test]` | binds dependencies in a manifest and updates the selected lock |
 | `hirsel update [ALIAS\|ID[@VERSION]]` | re-reads sources and selects one root per identity (below) |
@@ -1650,8 +1650,13 @@ packages between a Git revision and the working tree (section 12).
 | `hirsel audit [DIR] [--release]` | prints each bound package's binding, tested root and card (section 11) |
 | `hirsel audit [DIR] --since REV [--release]` | prints the per-export diff of the workspace's own packages since a Git revision (below) |
 
-Inspect a dependency by its alias from the package that declares it.
-An archive supplies its head package and verified dependency closure.
+Inspect a dependency by its alias from the package that declares it: run the command in that
+package's directory and name the alias. A directory of that name that holds a manifest is
+inspected instead. The interface of a published or toolchain dependency is read from its pinned,
+verified content, and a member's from its sources.
+An archive supplies its head package and verified dependency closure. It is verified before
+anything is printed, and it takes no lock, so `--locked` and `--frozen` refuse one. `--unused`
+and `--dependents` search the definitions of a package directory, and refuse an archive.
 An explicit local archive path may have a toolchain package as its head.
 
 `--locked`, `--offline`, `--frozen` and `--package-store DIR` apply to `check`, `build`, `run`,

@@ -1184,7 +1184,9 @@ name one package or one output.
 
 `--libraries ROOT` names a library root: `ROOT/core`, `ROOT/std` and, under
 `ROOT/programs`, toolchain package sources. `build --source-core` checks core and std
-from those sources, from `./core` when `--libraries` is absent. Every command that
+from those sources, from `./core` when `--libraries` is absent. `inspect --std` prints the
+standard library this toolchain holds, or `ROOT/std` with `--libraries`; `inspect --core` reads
+`./core` when `--libraries` is absent. Every command that
 resolves a package (`check`, `build`, `run`, `test`, `inspect`, `lock`, `update`, `remove`,
 `pack`, `vendor`, `publish` and the others that take `--libraries`) binds toolchain packages by one rule:
 
