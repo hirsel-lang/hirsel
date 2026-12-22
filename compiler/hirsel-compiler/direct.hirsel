@@ -4,8 +4,8 @@
 //
 // Names live across a capture site keep a stable frame word. Unused names reserve
 // no frame space. Eligible temporaries take registers before spill placement, and
-// nonoverlapping spills reuse aligned 8-byte homes via exact coloring up to `COLOR_LIMIT`
-// and conservative CFG live intervals above it.
+// nonoverlapping spills reuse aligned 8-byte homes via exact coloring up to `COLOR_LIMIT`.
+// Above it registers go by exact live segments and frame words by whole live intervals.
 
 pub const OVERFLOW: u32 = 1
 
@@ -483,144 +483,6 @@ fn live_clashes(b: ir.Body, live: liveness.Live, coalesce: bool) -> Clash {
     m
 }
 
-fn capped(x: u64, most: u64) -> u64 {
-    if x < most {
-        x
-    } else {
-        most
-    }
-}
-
-// Whether name `x`, live for as long as given, is used less for each place it is live in
-// than `y`.
-fn serves_less(value: List[u64], x: (u64, u64), y: (u64, u64)) -> bool {
-    let often = 1u64 << 40
-    let long = 1u64 << 22
-    capped(value[x.0], often) * capped(y.1 + 1, long)
-        < capped(value[y.0], often) * capped(x.1 + 1, long)
-}
-
-fn allocate_sparse(
-    take spans: Spans,
-    live: liveness.Live,
-    f: frame.Frame,
-    regs: List[u8],
-    starts: List[u64],
-    status: u64,
-    hints: List[u64],
-    limits: Limits,
-) -> Homes {
-    let names = live.names
-    let spill_base = status + 8
-    let Spans(
-        lo: take lo,
-        hi: take hi,
-        adjacent: take adjacent,
-        clobbers: take clobbers,
-    ) = take spans
-    let dummy = if list.len(regs) > 0 {
-        machine.Reg(regs[0])
-    } else {
-        machine.Reg(0)
-    }
-    let mut locs: List[machine.Loc] = ir.empty_list()
-    ir.fill(mut locs, names, dummy)
-    let mut items: List[u64] = ir.empty_list()
-    for x in 0u64 .. names {
-        if f.homes[x] != frame.NO_HOME {
-            locs[x] = machine.Slot(f.homes[x])
-        } else if is_remade(limits, x)
-            || lo[x] != NO_SPILL && adjacent[x] == lo[x] && hi[x] == lo[x] + 1 {
-            locs[x] = machine.Reg(machine.R10)
-        } else if lo[x] != NO_SPILL {
-            ir.push(mut items, x)
-        }
-    }
-    sort_intervals(mut items, lo, hi)
-    let mut reg_free: List[u64] = ir.empty_list()
-    ir.fill(mut reg_free, list.len(regs), 0)
-    let mut holder: List[u64] = ir.empty_list()
-    ir.fill(mut holder, list.len(regs), names)
-    for x in items {
-        let start = lo[x]
-        locs[x] = machine.Slot(NO_SPILL)
-        if list.len(regs) == 0 || crosses(clobbers, start, hi[x]) {
-            continue
-        }
-        let mut chosen: Option[u64] = None
-        let want = preferred(hints, x, locs, limits)
-        for r in 0u64 .. list.len(regs) {
-            if reg_free[r] < start && available(limits, x, regs[r]) {
-                if chosen == None || want == Some(regs[r]) {
-                    chosen = Some(r)
-                }
-                if want == None || want == Some(regs[r]) {
-                    break
-                }
-            }
-        }
-        if chosen == None && !list.is_empty(limits.value) {
-            // The name a register serves least for how long it holds one gives way.
-            let mut least = x
-            for r in 0u64 .. list.len(regs) {
-                let y = holder[r]
-                if y < names
-                    && available(limits, x, regs[r])
-                    && serves_less(
-                        limits.value,
-                        (y, hi[y] - lo[y]),
-                        (least, hi[least] - lo[least]),
-                    ) {
-                    least = y
-                    chosen = Some(r)
-                }
-            }
-            if chosen != None {
-                locs[least] = machine.Slot(NO_SPILL)
-            }
-        }
-        if let Some(r) = chosen {
-            locs[x] = machine.Reg(regs[r])
-            reg_free[r] = hi[x]
-            holder[r] = x
-        }
-    }
-    let mut active_heap: List[LiveSlot] = ir.empty_list()
-    let mut free_heap: List[u64] = ir.empty_list()
-    let mut spill_count = 0u64
-    for x in items {
-        if locs[x] != machine.Slot(NO_SPILL) || in_range(limits.wides, x) {
-            continue
-        }
-        while list.len(active_heap) > 0 && active_heap[0].end < lo[x] {
-            let freed = pop_active(mut active_heap)
-            push_free(mut free_heap, freed.slot)
-        }
-        let slot = if list.len(free_heap) > 0 {
-            pop_free(mut free_heap)
-        } else {
-            spill_count += 1
-            spill_count - 1
-        }
-        push_active(mut active_heap, LiveSlot(end: hi[x], slot: slot))
-        locs[x] = machine.Slot(spill_base + slot * 8)
-    }
-    let slot_base = spill_base + spill_count * 8
-    let nslots = list.len(starts) - 1
-    let mut slots: List[u64] = list.with_capacity(nslots)
-    for s in 0u64 .. nslots {
-        ir.push(mut slots, slot_base + (starts[s + 1] - 1) * 8)
-    }
-    Homes(
-        locs: take locs,
-        slots: take slots,
-        status: status,
-        frame: align16(slot_base + starts[nslots] * 8),
-        saves: ir.empty_list(),
-        floats: ir.empty_list(),
-    )
-}
-
 fn allocate_dense(
     b: ir.Body,
     live: liveness.Live,
@@ -667,7 +529,7 @@ fn allocate_dense(
     }
     list.sort_ordered(mut order)
     for key in order {
-        let x = key & 2047
+        let x = key & (MAX_NAMES - 1)
         let stamp = x + 1
         let try_reg = !clash.spill[x] && list.len(regs) > 0
         let mut taken: Inline[u64, 4] = [0; 4]
@@ -792,7 +654,7 @@ pkg fn allocation(
     let status = f.size
     let hints = edge_preferences(b, names, coalesce)
     let mut homes = if names > COLOR_LIMIT {
-        allocate_sparse(take spans, live, f, pool, take starts, status, hints, limits)
+        allocate_sparse(b, take spans, live, f, pool, take starts, status, hints, limits)
     } else {
         allocate_dense(b, live, f, pool, take starts, status, hints, limits)
     }

@@ -1,0 +1,332 @@
+// Register assignment for bodies too large for an interference matrix. Each register keeps
+// one bit per position of the body, so a name takes any register whose holders are all dead
+// wherever the name is live.
+
+// The stretches of positions where each name is live: those of name `x`, which is `index[x]`
+// among the live names, are `lo[i]..=hi[i]` for `i` in `stretches`, in order. Positions are
+// those of `live_spans`.
+type Segments {
+    index: List[u64],
+    first: List[u64],
+    lo: List[u64],
+    hi: List[u64],
+    depth: List[u64],
+    end: u64
+}
+
+// The stretches of the block being read. A name has an entry from where it is first live, so
+// a body with few live names among many stays small.
+type Open {
+    index: List[u64],
+    stamp: List[u64],
+    lo: List[u64],
+    hi: List[u64],
+    names: List[u64]
+}
+
+fn reach(mut o: Open, x: u64, block: u64, from: u64, to: u64) {
+    if o.index[x] == NO_SPILL {
+        o.index[x] = list.len(o.stamp)
+        ir.push(mut o.stamp, 0)
+        ir.push(mut o.lo, 0)
+        ir.push(mut o.hi, 0)
+    }
+    let n = o.index[x]
+    if o.stamp[n] != block + 1 {
+        o.stamp[n] = block + 1
+        o.lo[n] = from
+        o.hi[n] = to
+        ir.push(mut o.names, n)
+    } else if to > o.hi[n] {
+        o.hi[n] = to
+    }
+}
+
+// Where the stretches of name `x` are in `lo` and `hi`.
+fn stretches(s: Segments, x: u64) -> (u64, u64) {
+    let n = s.index[x]
+    if n == NO_SPILL {
+        (0, 0)
+    } else {
+        (s.first[n], s.first[n + 1])
+    }
+}
+
+// Every name live into block `s`, except its parameters, lives in block `t` up to `to`.
+fn reach_entry(mut o: Open, b: ir.Body, live: liveness.Live, s: u64, t: u64, from: u64, to: u64) {
+    let params = b.blocks[s].params
+    for w in 0u64 .. live.words {
+        let mut bits = live.entry[s * live.words + w]
+        while bits != 0 {
+            let x = w * 64 + int.widen(int.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+            if x >= live.names {
+                continue
+            }
+            let mut own = false
+            for p in 0u64 .. int.widen(params.len) {
+                own = own || ir.value_name(ir.param(b, s, p)) == x
+            }
+            if !own {
+                reach(mut o, x, t, from, to)
+            }
+        }
+    }
+}
+
+fn live_segments(b: ir.Body, live: liveness.Live) -> Segments {
+    let deep = loop_depths(b)
+    let mut o = Open(
+        index: ir.empty_list(),
+        stamp: ir.empty_list(),
+        lo: ir.empty_list(),
+        hi: ir.empty_list(),
+        names: ir.empty_list(),
+    )
+    ir.fill(mut o.index, live.names, NO_SPILL)
+    let mut depth: List[u64] = ir.empty_list()
+    let mut last: List[u64] = ir.empty_list()
+    let mut owner: List[u64] = ir.empty_list()
+    let mut lo: List[u64] = ir.empty_list()
+    let mut hi: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut fails: List[(u64, u64)] = ir.empty_list()
+    let mut succ: List[u64] = ir.empty_list()
+    let mut pos = 1u64
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        let start = pos
+        pos += 1
+        ir.clear(mut o.names)
+        reach_entry(mut o, b, live, t, t, start, start)
+        for p in 0u64 .. int.widen(blk.params.len) {
+            reach(mut o, ir.value_name(ir.param(b, t, p)), t, start, start)
+        }
+        ir.clear(mut fails)
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses {
+                reach(mut o, x, t, start, pos)
+            }
+            for x in defs {
+                reach(mut o, x, t, pos + 1, pos + 1)
+            }
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                let to: u64 = int.widen(f.id)
+                let n = list.len(fails)
+                if n > 0 && fails[n - 1].0 == to {
+                    fails[n - 1] = (to, pos + 1)
+                } else {
+                    ir.push(mut fails, (to, pos + 1))
+                }
+            }
+            pos += 2
+        }
+        for (s, at) in fails {
+            reach_entry(mut o, b, live, s, t, start, at)
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            reach(mut o, x, t, start, pos)
+        }
+        ir.clear(mut succ)
+        ir.successors(b, t, mut succ)
+        for s in succ {
+            reach_entry(mut o, b, live, s, t, start, pos + 1)
+        }
+        pos += 2
+        while list.len(last) < list.len(o.stamp) {
+            ir.push(mut depth, 0)
+            ir.push(mut last, NO_SPILL)
+        }
+        for x in o.names {
+            if depth[x] < deep[t] {
+                depth[x] = deep[t]
+            }
+            // A stretch that goes on from the block before joins it.
+            if last[x] != NO_SPILL && hi[last[x]] + 1 == o.lo[x] {
+                hi[last[x]] = o.hi[x]
+            } else {
+                last[x] = list.len(lo)
+                ir.push(mut owner, x)
+                ir.push(mut lo, o.lo[x])
+                ir.push(mut hi, o.hi[x])
+            }
+        }
+    }
+    let mut count: List[u64] = ir.empty_list()
+    ir.fill(mut count, list.len(last) + 1, 0)
+    for x in owner {
+        count[x + 1] += 1
+    }
+    for x in 0u64 .. list.len(last) {
+        count[x + 1] += count[x]
+        last[x] = count[x]
+    }
+    let Open(index: take index, ..) = take o
+    let mut out = Segments(
+        index: take index,
+        first: take count,
+        lo: ir.empty_list(),
+        hi: ir.empty_list(),
+        depth: take depth,
+        end: pos,
+    )
+    ir.fill(mut out.lo, list.len(lo), 0)
+    ir.fill(mut out.hi, list.len(lo), 0)
+    for i in 0u64 .. list.len(lo) {
+        let at = last[owner[i]]
+        last[owner[i]] = at + 1
+        out.lo[at] = lo[i]
+        out.hi[at] = hi[i]
+    }
+    out
+}
+
+// The bits of word `w` that positions `lo..=hi` take.
+fn span_bits(w: u64, lo: u64, hi: u64) -> u64 {
+    let mut bits = ~0u64
+    if w == lo / 64 {
+        bits = bits << ir.narrow(lo % 64)
+    }
+    if w == hi / 64 {
+        bits = bits & (~0u64 >> ir.narrow(63 - hi % 64))
+    }
+    bits
+}
+
+// Whether any holder of the register at `base` in `busy` is live where name `x` is.
+fn is_busy(busy: List[u64], base: u64, s: Segments, x: u64) -> bool {
+    let (first, end) = stretches(s, x)
+    for i in first .. end {
+        for w in s.lo[i] / 64 .. s.hi[i] / 64 + 1 {
+            if busy[base + w] & span_bits(w, s.lo[i], s.hi[i]) != 0 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn allocate_sparse(
+    b: ir.Body,
+    take spans: Spans,
+    live: liveness.Live,
+    f: frame.Frame,
+    regs: List[u8],
+    starts: List[u64],
+    status: u64,
+    hints: List[u64],
+    limits: Limits,
+) -> Homes {
+    let names = live.names
+    let spill_base = status + 8
+    let Spans(
+        lo: take lo,
+        hi: take hi,
+        adjacent: take adjacent,
+        clobbers: take clobbers,
+    ) = take spans
+    let dummy = if list.len(regs) > 0 {
+        machine.Reg(regs[0])
+    } else {
+        machine.Reg(0)
+    }
+    let segments = live_segments(b, live)
+    let mut locs: List[machine.Loc] = ir.empty_list()
+    ir.fill(mut locs, names, dummy)
+    let mut order: List[u64] = ir.empty_list()
+    for x in 0u64 .. names {
+        if f.homes[x] != frame.NO_HOME && gain(limits.worth, x) == 0 {
+            locs[x] = machine.Slot(f.homes[x])
+        } else if is_remade(limits, x)
+            || lo[x] != NO_SPILL && adjacent[x] == lo[x] && hi[x] == lo[x] + 1 {
+            locs[x] = machine.Reg(machine.R10)
+        } else if lo[x] != NO_SPILL {
+            locs[x] = machine.Slot(NO_SPILL)
+            let n = segments.index[x]
+            let depth = if n == NO_SPILL {
+                0
+            } else {
+                segments.depth[n]
+            }
+            ir.push(mut order, rank(limits, depth, x))
+        }
+    }
+    list.sort_ordered(mut order)
+    let words = segments.end / 64 + 1
+    let mut busy: List[u64] = ir.empty_list()
+    ir.fill(mut busy, words * list.len(regs), 0)
+    let mut items: List[u64] = ir.empty_list()
+    for key in order {
+        let x = key & (MAX_NAMES - 1)
+        let mut lost = false
+        let (first, end) = stretches(segments, x)
+        for i in first .. end {
+            lost = lost || crosses(clobbers, segments.lo[i], segments.hi[i])
+        }
+        let mut chosen: Option[u64] = None
+        if !lost {
+            let want = preferred(hints, x, locs, limits)
+            for r in 0u64 .. list.len(regs) {
+                if (chosen == None || want == Some(regs[r]))
+                    && available(limits, x, regs[r])
+                    && !is_busy(busy, r * words, segments, x) {
+                    chosen = Some(r)
+                    if want == None || want == Some(regs[r]) {
+                        break
+                    }
+                }
+            }
+        }
+        if let Some(r) = chosen {
+            locs[x] = machine.Reg(regs[r])
+            for i in first .. end {
+                for w in segments.lo[i] / 64 .. segments.hi[i] / 64 + 1 {
+                    let at = r * words + w
+                    busy[at] = busy[at] | span_bits(w, segments.lo[i], segments.hi[i])
+                }
+            }
+        } else if f.homes[x] != frame.NO_HOME {
+            locs[x] = machine.Slot(f.homes[x])
+        } else if !in_range(limits.wides, x) {
+            ir.push(mut items, x)
+        }
+    }
+    sort_intervals(mut items, lo, hi)
+    let mut active_heap: List[LiveSlot] = ir.empty_list()
+    let mut free_heap: List[u64] = ir.empty_list()
+    let mut spill_count = 0u64
+    for x in items {
+        while list.len(active_heap) > 0 && active_heap[0].end < lo[x] {
+            let freed = pop_active(mut active_heap)
+            push_free(mut free_heap, freed.slot)
+        }
+        let slot = if list.len(free_heap) > 0 {
+            pop_free(mut free_heap)
+        } else {
+            spill_count += 1
+            spill_count - 1
+        }
+        push_active(mut active_heap, LiveSlot(end: hi[x], slot: slot))
+        locs[x] = machine.Slot(spill_base + slot * 8)
+    }
+    let slot_base = spill_base + spill_count * 8
+    let nslots = list.len(starts) - 1
+    let mut slots: List[u64] = list.with_capacity(nslots)
+    for s in 0u64 .. nslots {
+        ir.push(mut slots, slot_base + (starts[s + 1] - 1) * 8)
+    }
+    Homes(
+        locs: take locs,
+        slots: take slots,
+        status: status,
+        frame: align16(slot_base + starts[nslots] * 8),
+        saves: ir.empty_list(),
+        floats: ir.empty_list(),
+    )
+}
