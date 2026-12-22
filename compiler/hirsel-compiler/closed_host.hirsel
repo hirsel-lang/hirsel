@@ -1,0 +1,368 @@
+// Provider operations cross the host boundary as one row of words and
+// buffers. Every outcome is a value, a one-based status, a provider code
+// and a second value.
+const HOST_REQUEST: u8 = 9
+
+// Four bits per parameter: one past the lane tag, or a borrowed buffer.
+const HOST_WORD: u64 = 10
+
+const HOST_BUFFER: u64 = 11
+
+// Provided refuses with the room the Place asked for. The next three let
+// the runtime state both sides of a refusal.
+type HostResult: plain + key =
+    Provided(sized: bool)
+    | Granted
+    | Filled
+    | Replied
+    | Present
+    | Single
+    | Nothing
+
+type HostInput: plain = Word(u32) | Handle(u32) | Buffer(u32) | Fields(u32)
+
+type HostOutcome: plain {
+    value: u32,
+    status: u32,
+    extra: u32,
+}
+
+fn host_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u8, HostResult)] {
+    let (q, n) = check.intrinsic_member(m, f)?
+    let name = check.token_text(m, n)
+    if check.spelled(m, q, "provide") {
+        return match name {
+            "clock" => Some((48, Provided(sized: false))),
+            "random" => Some((49, Provided(sized: false))),
+            "process" => Some((50, Granted)),
+            "stdout_port" => Some((55, Provided(sized: true))),
+            "stderr_port" => Some((56, Provided(sized: true))),
+            "stdout" => Some((55, Provided(sized: true))),
+            "stderr" => Some((56, Provided(sized: true))),
+            "next" => Some((57, Present)),
+            "word" => Some((58, Single)),
+            "payload" => Some((59, Nothing)),
+            "reply" => Some((60, Replied)),
+            "dir" => Some((61, Provided(sized: true))),
+            "fill" => Some((62, Filled)),
+            "net" => Some((68, Provided(sized: true))),
+            "secret" => Some((69, Single)),
+            "exec" => Some((76, Provided(sized: true))),
+            "payload_prefix" => Some((125, Single)),
+            "random_tape" => Some((138, Granted)),
+            _ => None,
+        }
+    }
+    if check.spelled(m, q, "clock") {
+        return match name {
+            "advance_to" => Some((51, Nothing)),
+            "set_wall" => Some((52, Nothing)),
+            "idle" => Some((53, Present)),
+            "advance_to_with_boot" => Some((189, Nothing)),
+            "idle_armed" => Some((244, Present)),
+            _ => None,
+        }
+    }
+    if check.spelled(m, q, "process") && name == "trigger" {
+        return Some((54, Nothing))
+    }
+    None
+}
+
+// A stream that is no terminal states zero. A terminal sets bit 32 above
+// its columns and rows.
+fn terminal_word(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    row: u32,
+    size: u32,
+) -> Result[u32, Issue] {
+    let word = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, word, zero)
+    let sized = block(mut w)
+    let done = block(mut w)
+    tag_test(mut w, v, row, 1, sized, done)?
+    start(mut w, sized, 0)
+    let from = declared_place(mut w, 1, v, row)
+    let base = field_place(c, ids, mut w, from, 1, 0, size)?
+    let mut total = literal(mut w, types.U64, 1u64 << 32)?
+    for (k, unit) in [(0u32, 1u64), (1u32, 65536u64)] {
+        let at = field_place(c, ids, mut w, base, 0, k, types.U16)?
+        let narrow = read(mut w, at, types.U16)?
+        let count = widen_unsigned(mut w, narrow, types.U16, types.U64)?
+        let scale = literal(mut w, types.U64, unit)?
+        let (part, _) = arithmetic(mut w, 2, count, scale, false)?
+        let (sum, _) = arithmetic(mut w, 0, total, part, false)?
+        total = sum
+    }
+    write(mut w, word, total)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    read(mut w, word, types.U64)
+}
+
+fn host_input(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    arg: source.syntax.Arg,
+) -> Result[HostInput, Issue] {
+    let x = arg.value
+    let site: u64 = int.widen(x.index)
+    let t = c.types[site]
+    let Some(layout) = declared(c, ids, t) else {
+        return Ok(Word(expression(m, c, ids, mut w, x)?))
+    }
+    if option.is_some(normal_handle(c, t)) {
+        let at = if arg.mode == source.syntax.MUT {
+            mutable_place(m, c, ids, mut w, x)?
+        } else if arg.mode == source.syntax.TAKE {
+            operand(m, c, ids, mut w, x)?
+        } else {
+            borrowed_holder(m, c, ids, mut w, x)?
+        }
+        return Ok(Handle(at))
+    }
+    let held = held_payload(c, t)
+    if held != types.NO_TYPE && octets(c, held) {
+        return Ok(Buffer(holder_payload(m, c, ids, mut w, x)?))
+    }
+    if let types.OptionOf(size) = c.tys[int.widen(t)] {
+        let v = expression(m, c, ids, mut w, x)?
+        return Ok(Word(terminal_word(c, ids, mut w, v, layout.row, size)?))
+    }
+    if !octets(c, t) {
+        return Ok(Fields(operand(m, c, ids, mut w, x)?))
+    }
+    if arg.mode == source.syntax.MUT {
+        let at = mutable_place(m, c, ids, mut w, x)?
+        return Ok(Buffer(address_of(mut w, at, layout.row)))
+    }
+    let v = expression(m, c, ids, mut w, x)?
+    let taken = arg.mode == source.syntax.TAKE
+    if taken && c.kind[site] == check.LOCAL {
+        clear_move_flag(mut w, c.target[site])
+    }
+    let fresh = if c.kind[site] == check.FUNCTION {
+        !lends_result(m, ids, c.target[site])
+    } else {
+        c.kind[site] == check.LIST_NEW || option.is_some(ir.map_get(ids.strings, x.index))
+    }
+    if taken || fresh {
+        bind_row(mut w.owned_rows, v, layout.row)
+        ir.push(mut w.owned_text, v)
+    }
+    Ok(Buffer(v))
+}
+
+fn host_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    input: HostInput,
+    ty: u32,
+    mut row: List[(u64, u32)],
+) -> Result[(), Issue] {
+    match input {
+        Word(v) => ir.push(mut row, (HOST_WORD, v)),
+        Buffer(v) => ir.push(mut row, (HOST_BUFFER, v)),
+        Handle(at) => {
+            let field = field_place(c, ids, mut w, at, 0, 0, types.U64)?
+            ir.push(mut row, (HOST_WORD, read(mut w, field, types.U64)?))
+        },
+        Fields(at) => {
+            let fields = layout_fields(m, c, ty, 0)
+            for k in 0u32 .. ir.narrow(list.len(fields)) {
+                if fields[int.widen(k)] != types.U64 {
+                    return Error(Layout(ty))
+                }
+                let field = field_place(c, ids, mut w, at, 0, k, types.U64)?
+                ir.push(mut row, (HOST_WORD, read(mut w, field, types.U64)?))
+            }
+        },
+    }
+    Ok(())
+}
+
+fn host_request(mut w: Writer, host: u8, row: List[(u64, u32)]) -> Result[HostOutcome, Issue] {
+    let mut shape = 0u64
+    for k in 0u64 .. list.len(row) {
+        shape = shape | row[k].0 << int.truncate(4 * k)
+    }
+    op(mut w, 17)
+    byte(mut w, HOST_REQUEST)
+    byte(mut w, host)
+    operand_bits(mut w, shape)
+    id(mut w, ir.narrow(list.len(row)))
+    for (_, v) in row {
+        byte(mut w, 0)
+        id(mut w, v)
+    }
+    id(mut w, 4)
+    let first = w.registers
+    for word in [types.U64, types.U8, types.U32, types.U64] {
+        let v = register(mut w, word)?
+        id(mut w, v)
+    }
+    failure_edge(mut w)
+    Ok(HostOutcome(value: first, status: first + 1, extra: first + 3))
+}
+
+fn require_capacity(
+    mut w: Writer,
+    admitted: u32,
+    requested: u32,
+    available: u32,
+) -> Result[(), Issue] {
+    let ok = block(mut w)
+    let refused = block(mut w)
+    split(mut w, admitted, ok, refused)
+    start(mut w, refused, 0)
+    end(mut w, 69)
+    byte(mut w, 4)
+    id(mut w, requested)
+    id(mut w, available)
+    failure_edge(mut w)
+    start(mut w, ok, 0)
+    Ok(())
+}
+
+fn host_operation_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    host: u8,
+    shape: HostResult,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let mut inputs: List[HostInput] = ir.empty_list()
+    for k in check.low(args) .. check.high(args) {
+        ir.push(mut inputs, host_input(m, c, ids, mut w, m.args[k])?)
+    }
+    step(mut w)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    for k in 0u64 .. list.len(inputs) {
+        let arg = m.args[check.low(args) + k]
+        let site: u64 = int.widen(arg.value.index)
+        host_words(m, c, ids, mut w, inputs[k], c.types[site], mut row)?
+        // The host owns a taken handle from the moment it is asked.
+        if arg.mode == source.syntax.TAKE && c.kind[site] == check.LOCAL {
+            if let Handle(_) = inputs[k] {
+                clear_move_flag(mut w, c.target[site])
+            }
+        }
+    }
+    let zero = literal(mut w, types.U64, 0)?
+    let requested = match shape {
+        Provided(sized: true) => {
+            let header = literal(mut w, types.U64, 32)?
+            let (total, over) = arithmetic(mut w, 0, row[0].1, header, true)?
+            saturated_price(mut w, total, over)?
+        },
+        _ => literal(mut w, types.U64, 32)?,
+    }
+    let out = host_request(mut w, host, row)?
+    release_text(mut w, mark)
+    let none = literal(mut w, types.U8, 0)?
+    match shape {
+        Provided(..) => {
+            let admitted = binary(mut w, source.syntax.NE, types.U64, out.value, zero)?
+            require_capacity(mut w, admitted, requested, out.extra)?
+        },
+        Granted | Filled | Replied => {
+            let admitted = binary(mut w, source.syntax.EQ, types.U8, out.status, none)?
+            require_capacity(mut w, admitted, out.value, out.extra)?
+        },
+        Present | Single | Nothing => (),
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Ok(
+            if ty == types.UNIT {
+                check.NONE
+            } else {
+                out.value
+            },
+        )
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    match shape {
+        Provided(..) | Granted | Single => {
+            let words = if option.is_some(normal_handle(c, ty)) {
+                1u32
+            } else {
+                2u32
+            }
+            for (k, v) in [(0u32, out.value), (1u32, out.extra)] {
+                if k < words {
+                    let at = field_place(c, ids, mut w, dst, 0, k, types.U64)?
+                    write(mut w, at, v)
+                }
+            }
+        },
+        _ => {
+            let test = if shape == Present {
+                out.extra
+            } else {
+                out.value
+            }
+            let some = binary(mut w, source.syntax.NE, types.U64, test, zero)?
+            let yes = block(mut w)
+            let no = block(mut w)
+            let done = block(mut w)
+            split(mut w, some, yes, no)
+            start(mut w, yes, 0)
+            set_case(mut w, dst, 1)
+            if shape == Present {
+                let at = field_place(c, ids, mut w, dst, 1, 0, types.U64)?
+                write(mut w, at, out.value)
+            }
+            end(mut w, 64)
+            edge(mut w, done)
+            start(mut w, no, 0)
+            set_case(mut w, dst, 0)
+            end(mut w, 64)
+            edge(mut w, done)
+            start(mut w, done, 0)
+        },
+    }
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn host_signature(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    shape: u64,
+) -> Result[Bytes, String] {
+    let mut row: Bytes = [0]
+    let mut rest = shape
+    while rest != 0 {
+        let word: u8 = int.truncate(rest & 15)
+        if int.widen(word) == HOST_BUFFER {
+            ir.push(mut row, 3u8)
+            index_v14(mut row, pointee_ref(c, ids, mut p, 0)?)
+            let _ = normal_shape(c, ids, mut p, 0, false)?
+            ir.push(mut row, 1u8)
+        } else {
+            ir.put_bytes3(mut row, 0u8, 0, word - 1)
+        }
+        row[0] += 1
+        rest = rest >> 4
+    }
+    ir.put_bytes(mut row, b"\x04\x00\x00\x09\x00\x00\x06\x00\x00\x08\x00\x00\x09\x00\x00\x00")
+    Ok(take row)
+}
