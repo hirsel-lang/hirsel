@@ -1727,7 +1727,14 @@ fn rev_list(
 }
 
 fn new_diagnostics() -> Diagnostics {
-    Diagnostics(warning: None, plain: None, progress: "", quiet: false, detail: None)
+    Diagnostics(
+        warning: None,
+        plain: None,
+        progress: "",
+        quiet: false,
+        strategy_failed: false,
+        detail: None,
+    )
 }
 
 type Diagnostics {
@@ -1735,6 +1742,7 @@ type Diagnostics {
     warning: Option[String],
     progress: String,
     quiet: bool,
+    strategy_failed: bool,
     detail: Option[String],
 }
 
@@ -2230,46 +2238,75 @@ fn integrate_local(
 ) -> Result[Bytes, String] waits {
     let pull = words[0] == "pull"
     let n = list.len(words)
-    if pull && n != 5 && n != 6 || !pull && n != 4 {
-        return Error("expected a quiet fast-forward merge or pull")
-    }
-    let options = list.slice(
-        words,
-        1,
-        n -
-            (
-                if pull {
-                    2
-                } else {
-                    1
-                }
-            ),
-    )
-    if !(list.contains(options, "-q") || list.contains(options, "--quiet"))
-        || !list.contains(options, "--ff-only")
-        || pull && n == 6 && !list.contains(options, "--no-tags")
-        || string.starts_with(words[n - 1], "-") {
-        return Error("expected a quiet fast-forward merge or pull")
-    }
     let who = commit_signature(get, "COMMITTER")?
+    if !pull && n == 2 && (words[1] == "--continue" || words[1] == "--abort") {
+        let author = if words[1] == "--continue" {
+            Some(commit_signature(get, "AUTHOR")?)
+        } else {
+            None
+        }
+        return integration_output(git.repository.finish_merge(d, who, author)?, mut diagnostics)
+    }
+    let count = if pull {
+        2u64
+    } else {
+        1u64
+    }
+    if n <= count {
+        return Error("missing Git merge arguments")
+    }
+    let mut quiet = false
+    let mut no_tags = false
+    let mut fast = false
+    let mut merge = false
+    let mut no_edit = false
+    for option in list.slice(words, 1, n - count) {
+        match option {
+            "-q" | "--quiet" if !quiet => {
+                quiet = true
+            },
+            "--ff-only" if !fast => {
+                fast = true
+            },
+            "--no-tags" if pull && !no_tags => {
+                no_tags = true
+            },
+            "--no-rebase" if pull && !merge => {
+                merge = true
+            },
+            "--no-edit" if !no_edit => {
+                no_edit = true
+            },
+            _ => return Error("unsupported integration argument '\(option)'"),
+        }
+    }
+    if !quiet || !fast && (!no_edit || pull && !merge) || string.starts_with(words[n - 1], "-") {
+        return Error("expected a quiet merge with --ff-only or --no-edit")
+    }
+    let author = if fast {
+        None
+    } else {
+        Some(commit_signature(get, "AUTHOR")?)
+    }
     let outcome = if pull {
         let remote = view words[n - 2]
         let path = option.unwrap_or(git.repository.remote_url(repo, remote)?, clone(remote))
         let mut peer = peer_at(grant, cwd, path)?
         let mut action = string.new()
         string.join(mut action, words, " ")
-        git.repository.pull_fast_forward(
+        git.repository.pull_local(
             mut peer,
             d,
             remote,
             path,
             words[n - 1],
-            n == 6,
+            no_tags,
             who,
             action,
+            author,
         )
     } else {
-        git.repository.merge_fast_forward(d, words[n - 1], who)
+        git.repository.merge_local(d, words[n - 1], who, author)
     }
     if let Error(why) = outcome {
         if why == "Not possible to fast-forward, aborting." {
@@ -2278,9 +2315,71 @@ fn integrate_local(
                 "hint: Diverging branches can't be fast-forwarded, you need to either:\nhint:\nhint: \tgit merge --no-ff\nhint:\nhint: or:\nhint:\nhint: \tgit rebase\nhint:\nhint: Disable this message with \"git config set advice.diverging false\"",
             )
         }
+        if let Some(detail) = string.strip_prefix(why, "merge checkout: ") {
+            diagnostics.strategy_failed = true
+            diagnostics.plain = Some("Merge with strategy ort failed.")
+            return checkout_error(mut diagnostics, detail, true)
+        }
         return checkout_error(mut diagnostics, why, true)
     }
-    Ok([])
+    integration_output(take outcome?, mut diagnostics)
+}
+
+fn integration_output(
+    outcome: git.repository.IntegrationResult,
+    mut diagnostics: Diagnostics,
+) -> Result[Bytes, String] {
+    match outcome {
+        Updated => Ok([]),
+        Resumed(text) => Ok(clone(string.as_bytes(text))),
+        Merged(merged, label) => {
+            let mut out = string.new()
+            for path in merged.automatic {
+                let Some(name) = string.view_utf8(git.object.path_bytes(path)) else {
+                    return Error("invalid conflict path")
+                }
+                string.push(mut out, "Auto-merging \(name)\n")
+            }
+            if list.is_empty(merged.conflicts) {
+                return Ok(string.into_bytes(take out))
+            }
+            let mut at = 0u64
+            while at < list.len(merged.conflicts) {
+                let row = view merged.conflicts[at]
+                let Some(name) = string.view_utf8(git.object.path_bytes(row.path)) else {
+                    return Error("invalid conflict path")
+                }
+                let first = at
+                while at < list.len(merged.conflicts) && merged.conflicts[at].path == row.path {
+                    at += 1
+                }
+                if row.stage == 1 && at - first == 2 {
+                    let (deleted, changed) = if merged.conflicts[first + 1].stage == 2 {
+                        (clone(label), "HEAD")
+                    } else {
+                        ("HEAD", clone(label))
+                    }
+                    string.push(
+                        mut out, "CONFLICT (modify/delete): \(name) deleted in \(deleted) and modified in \(changed).  Version \(changed) of \(name) left in tree.\n",
+                    )
+                } else {
+                    let kind = if row.stage == 1 {
+                        "content"
+                    } else {
+                        "add/add"
+                    }
+                    string.push(mut out, "CONFLICT (\(kind)): Merge conflict in \(name)\n")
+                }
+            }
+            string.push(
+                mut out,
+                "Automatic merge failed; fix conflicts and then commit the result.\n",
+            )
+            diagnostics.progress = take out
+            diagnostics.quiet = true
+            Error("merge conflicts")
+        },
+    }
 }
 
 fn checkout_error(
@@ -2534,6 +2633,7 @@ fn command(
                         warning: None,
                         progress: "",
                         quiet: true,
+                        strategy_failed: false,
                         detail: Some("unexpected non-hex object ID: \(line)"),
                     )
                     return Error("invalid commit ID")
@@ -2547,6 +2647,7 @@ fn command(
                     warning: None,
                     progress: "",
                     quiet: true,
+                    strategy_failed: false,
                     detail: Some(clone(why)),
                 )
                 return Error(clone(why))
@@ -2738,6 +2839,9 @@ pub fn main(
             }
             if let Some(message) = diagnostics.plain {
                 let _ = stderr.write_line(err, message)
+            }
+            if diagnostics.strategy_failed {
+                return Error(Exit(status: 2))
             }
             if diagnostics.quiet {
                 return Error(Exit(status: 1))

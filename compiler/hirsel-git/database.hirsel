@@ -370,7 +370,7 @@ fn stage_file(
     let mut previous: Option[tree.Mode] = None
     for row in index.entries(draft) {
         if row.path == path {
-            if row.stage != 0 || row.assume_valid || row.skip_worktree || row.mode == Submodule {
+            if row.assume_valid || row.skip_worktree || row.mode == Submodule {
                 return Error("unsupported Git index entry")
             }
             previous = Some(row.mode)
@@ -811,6 +811,7 @@ fn write_rows(
 pub type MergeTree {
     root: object.Id,
     conflicts: List[index.Entry],
+    automatic: List[object.Path],
 }
 
 fn merge_files(
@@ -859,6 +860,16 @@ pub fn merge_tree(
     let _ = no_attributes(repo.common, "info/attributes")?
     let ours = revision(mut repo, left)?
     let theirs = revision(mut repo, right)?
+    merge_revisions(mut repo, ours, theirs, left, right)
+}
+
+fn merge_revisions(
+    mut repo: Repository,
+    ours: Revision,
+    theirs: Revision,
+    left: String,
+    right: String,
+) -> Result[MergeTree, String] waits {
     let bases = merge_bases(mut repo, [object.hex(ours.id), object.hex(theirs.id)])?
     if list.is_empty(bases) {
         return Error("refusing to merge unrelated histories")
@@ -920,6 +931,7 @@ fn merge_roots(
     let rows = index.merged_rows(repo.format, sides, true, None, OBJECT_LIMIT)?
     let mut result: List[index.Entry] = []
     let mut conflicts: List[index.Entry] = []
+    let mut automatic: List[object.Path] = []
     let mut i = 0u64
     while i < list.len(rows) {
         let first = i
@@ -932,6 +944,9 @@ fn merge_roots(
             i += 1
         }
         let group = list.slice(rows, first, i)
+        if list.len(group) == 3 || group[0].stage == 2 {
+            list.push(mut automatic, clone(group[0].path))
+        }
         let (take entry, conflict) = merge_entry(mut repo, group, left, right)?
         list.push(mut result, take entry)
         if conflict {
@@ -941,7 +956,7 @@ fn merge_roots(
         }
     }
     let root = write_rows(mut repo, take result, None, false)?
-    Ok(MergeTree(root: take root, conflicts: take conflicts))
+    Ok(MergeTree(root: take root, conflicts: take conflicts, automatic: take automatic))
 }
 
 fn merge_entry(
@@ -1221,6 +1236,16 @@ fn checkout_plan(
             return Error("unsupported Git index entry")
         }
     }
+    checkout_files(mut repo, worktree, base, target, current)
+}
+
+fn checkout_files(
+    mut repo: Repository,
+    worktree: Dir,
+    base: object.Id,
+    target: object.Id,
+    current: List[index.Entry],
+) -> Result[Checkout, String] waits {
     let obj = read(mut repo, target)?
     let files = tree_files(mut repo, Some(take obj))?
     let raw = index.from_tree(repo.format, index_data(repo)?, files, OBJECT_LIMIT)?
@@ -1335,5 +1360,69 @@ fn apply_checkout(
     let file = option.unwrap(replace(mut index, None))
     finish_index(repo, take file, Ok(Some(take raw)))?
     std.dir.remove_all(repo.head, backup) ?=> |_| "cannot remove checkout backup"
+    Ok(())
+}
+
+fn restore_plan(
+    mut repo: Repository,
+    worktree: Dir,
+    marked: object.Id,
+    original: object.Id,
+) -> Result[Checkout, String] waits {
+    let tree = read(mut repo, marked)?
+    let files = tree_files(mut repo, Some(take tree))?
+    let raw = index.from_tree(repo.format, None, files, OBJECT_LIMIT)?
+    let markers = index.decode(repo.format, raw, OBJECT_LIMIT)?
+    let entries = staged(repo)?
+    let mut unresolved: Map[object.Path, ()] = map.new()
+    let mut current: List[index.Entry] = []
+    for row in entries {
+        if row.intent_to_add || row.skip_worktree || row.assume_valid || row.mode != File {
+            return Error("unsupported abort index entry")
+        }
+        if row.stage != 0 {
+            map.insert(mut unresolved, clone(row.path), ())
+        }
+    }
+    let mut pos = 0u64
+    for row in entries {
+        if row.stage == 0 {
+            list.push(mut current, clone(row))
+            continue
+        }
+        if map.remove(mut unresolved, row.path) == None {
+            continue
+        }
+        while pos < list.len(markers)
+            && list.compare_bytes(object.path_bytes(markers[pos].path), object.path_bytes(row.path))
+                == Less {
+            pos += 1
+        }
+        if pos == list.len(markers) || markers[pos].path != row.path {
+            return Error("missing conflict marker blob")
+        }
+        list.push(mut current, clone(markers[pos]))
+    }
+    let root = write_rows(mut repo, clone(current), None, false)?
+    let allowed = tree_changes(mut repo, marked, original, [])?
+    let mut touched: Map[object.Path, ()] = map.new()
+    for change in allowed {
+        map.insert(mut touched, clone(change.path), ())
+    }
+    for change in tree_changes(mut repo, marked, root, [])? {
+        if !map.contains(touched, change.path) {
+            return Error("cannot discard unrelated staged changes")
+        }
+    }
+    checkout_files(mut repo, worktree, root, original, current)
+}
+
+fn check_regular_tree(mut repo: Repository, id: object.Id) -> Result[(), String] waits {
+    let files = merge_files(mut repo, id)?
+    for (path, entry) in files {
+        if entry.mode != File || !string.is_utf8(object.path_bytes(path)) {
+            return Error("expected regular files and UTF-8 worktree paths")
+        }
+    }
     Ok(())
 }

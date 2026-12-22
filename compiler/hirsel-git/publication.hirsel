@@ -636,6 +636,10 @@ fn lock_commit(mut repo: Repository, input: CommitInput) -> Result[CommitOutcome
 }
 
 fn worktree_branch(mut repo: Repository) -> Result[String, String] waits {
+    branch_for_operation(mut repo, false)
+}
+
+fn branch_for_operation(mut repo: Repository, merging: bool) -> Result[String, String] waits {
     for path in [
         "commondir",
         "worktrees",
@@ -649,6 +653,9 @@ fn worktree_branch(mut repo: Repository) -> Result[String, String] waits {
         "hooks/reference-transaction",
         "hooks/post-index-change",
     ] {
+        if merging && path == "MERGE_HEAD" {
+            continue
+        }
         let Error(NotFound) = host.stat(repo.common, path) else {
             return Error("cannot update branch with \(path)")
         }
@@ -933,13 +940,22 @@ fn record_movement(mut repo: Repository, name: String, line: String) -> Result[(
     append_log(dir, take file, line)
 }
 
-type IntegrationKind: key = MergeTip | PullTip | RebaseTip
+type IntegrationKind: key = MergeTip | PullTip | RebaseTip | ContinueMerge | AbortMerge
+
+pub type IntegrationResult = Updated | Merged(MergeTree, String) | Resumed(String)
+
+type MergeInput {
+    author: String,
+    label: String,
+    message: String,
+}
 
 type Integration {
     tip: object.Id,
     who: String,
     action: String,
     kind: IntegrationKind,
+    merge: Option[MergeInput],
 }
 
 fn move_current(
@@ -947,7 +963,7 @@ fn move_current(
     worktree: Dir,
     mut index: Option[HostFile],
     request: Integration,
-) -> Result[(), String] waits {
+) -> Result[IntegrationResult, String] waits {
     let head_lock = host.open(repo.head, "HEAD.lock", CreateNew) ?=> |_| "cannot lock ref 'HEAD'"
     let outcome = move_branch(mut repo, worktree, mut index, request)
     let closed = host.close(take head_lock)
@@ -961,15 +977,20 @@ fn move_branch(
     worktree: Dir,
     mut index: Option[HostFile],
     request: Integration,
-) -> Result[(), String] waits {
-    let name = worktree_branch(mut repo)?
+) -> Result[IntegrationResult, String] waits {
+    let resuming = request.kind == ContinueMerge || request.kind == AbortMerge
+    let name = branch_for_operation(mut repo, resuming)?
     let parent = write_parent(repo.common, name, mut repo.write_dirs)?
     let leaf = std.path.name(name)
     let path = "\(leaf).lock"
     let mut lock = host.open(parent, path, CreateNew) ?=> |_| "cannot lock ref '\(name)'"
-    let staged = stage_move(mut repo, worktree, mut index, name, request, mut lock)
+    let mut result: IntegrationResult = Updated
+    let staged = stage_move(mut repo, worktree, mut index, name, request, mut lock, mut result)
     let _ = finish_ref(parent, leaf, path, take lock, take staged, false)?
-    Ok(())
+    if resuming {
+        clear_merge(repo)?
+    }
+    Ok(take result)
 }
 
 fn stage_move(
@@ -979,30 +1000,44 @@ fn stage_move(
     name: String,
     request: Integration,
     mut lock: HostFile,
+    mut result: IntegrationResult,
 ) -> Result[Publication, String] waits {
     let Some(from) = direct(repo, name)? else {
         return Error("expected a committed branch")
     }
-    let Integration(tip: tip, who: who, action: action, kind: kind) = request
+    let Integration(tip: tip, who: who, action: action, kind: kind, ..) = request
     let before = object.hex(from)
     let after = object.hex(tip)
     let base = pinned(mut repo, from)?
     let mut next = pinned(mut repo, tip)?
+    if kind == ContinueMerge || kind == AbortMerge {
+        return resume_merge(
+            mut repo,
+            worktree,
+            mut index,
+            name,
+            request,
+            base,
+            mut lock,
+            mut result,
+        )
+    }
     let rebase = kind == RebaseTip
     if rebase {
         check_rebase(mut repo, worktree)?
     }
     let unchanged = from == tip || is_ancestor(mut repo, after, before)?
-    if !rebase && !unchanged && !is_ancestor(mut repo, before, after)? {
+    let diverged = !rebase && !unchanged && !is_ancestor(mut repo, before, after)?
+    if diverged && !option.is_some(request.merge) {
         if kind == MergeTip {
             write_pseudoref(repo, "ORIG_HEAD", before)?
         }
         return Error("Not possible to fast-forward, aborting.")
     }
-    if !rebase {
-        write_pseudoref(repo, "ORIG_HEAD", before)?
-    }
     if unchanged {
+        if !rebase {
+            write_pseudoref(repo, "ORIG_HEAD", before)?
+        }
         return Ok(Already)
     }
     for path in ["logs/HEAD", "logs/\(name)"] {
@@ -1010,6 +1045,24 @@ fn stage_move(
             Ok(Stat(kind: File, ..)) | Error(NotFound) => (),
             _ => return Error("cannot write Git \(path)"),
         }
+    }
+    check_regular_tree(mut repo, base.tree)?
+    check_regular_tree(mut repo, next.tree)?
+    if !rebase {
+        write_pseudoref(repo, "ORIG_HEAD", before)?
+    }
+    if diverged {
+        return merge_diverged(
+            mut repo,
+            worktree,
+            mut index,
+            name,
+            request,
+            base,
+            next,
+            mut lock,
+            mut result,
+        )
     }
     let mut head_log = string.new()
     let branch_log = if rebase {
@@ -1050,20 +1103,32 @@ fn check_integration(mut repo: Repository, action: String) -> Result[(), String]
     Ok(())
 }
 
-pub fn merge_fast_forward(
+pub fn merge_local(
     worktree: Dir,
     target: String,
     committer: Signature,
-) -> Result[(), String] waits {
-    integrate_revision(worktree, target, committer, MergeTip)
+    author: Option[Signature],
+) -> Result[IntegrationResult, String] waits {
+    let mut input: Option[MergeInput] = None
+    if let Some(person) = author {
+        if !config_name(target) {
+            return Error("expected a local merge branch")
+        }
+        input = Some(MergeInput(
+            author: signature_line(person)?,
+            label: clone(target),
+            message: "Merge branch '\(target)'",
+        ))
+    }
+    integrate_revision(worktree, target, committer, MergeTip, input)
 }
 
 pub fn rebase_linear(
     worktree: Dir,
     target: String,
     committer: Signature,
-) -> Result[(), String] waits {
-    integrate_revision(worktree, target, committer, RebaseTip)
+) -> Result[IntegrationResult, String] waits {
+    integrate_revision(worktree, target, committer, RebaseTip, None)
 }
 
 fn integrate_revision(
@@ -1071,7 +1136,8 @@ fn integrate_revision(
     target: String,
     committer: Signature,
     kind: IntegrationKind,
-) -> Result[(), String] waits {
+    merge: Option[MergeInput],
+) -> Result[IntegrationResult, String] waits {
     let who = signature_line(committer)?
     let action = if kind == RebaseTip {
         clone(target)
@@ -1080,14 +1146,27 @@ fn integrate_revision(
     }
     with_worktree(
         worktree,
-        scoped fn(mut repo: Repository, mut index: Option[HostFile]) -> Result[(), String] waits {
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[HostFile],
+        ) -> Result[IntegrationResult, String] waits {
             check_integration(mut repo, action)?
             let tip = revision(mut repo, target)?
+            if option.is_some(merge)
+                && direct(repo, "refs/heads/\(target)")? != Some(clone(tip.id)) {
+                return Error("expected an unambiguous local branch")
+            }
             move_current(
                 mut repo,
                 worktree,
                 mut index,
-                Integration(tip: clone(tip.id), who: clone(who), action: clone(action), kind),
+                Integration(
+                    tip: clone(tip.id),
+                    who: clone(who),
+                    action: clone(action),
+                    kind,
+                    merge: clone(merge),
+                ),
             )
         },
     )
@@ -1208,4 +1287,212 @@ fn replay_linear(
         previous = take pick
     }
     Ok(take next)
+}
+
+fn check_merge_hooks(repo: Repository) -> Result[(), String] waits {
+    for path in [
+        "hooks/pre-commit",
+        "hooks/prepare-commit-msg",
+        "hooks/commit-msg",
+        "hooks/post-commit",
+        "hooks/post-merge",
+        "hooks/pre-merge-commit",
+        "MERGE_AUTOSTASH",
+    ] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot merge with \(path)")
+        }
+    }
+    Ok(())
+}
+
+fn conflict_message(message: String, conflicts: List[index.Entry]) -> Result[String, String] {
+    let mut out = "\(message)\n\n# Conflicts:\n"
+    for i in 0u64 .. list.len(conflicts) {
+        if i > 0 && conflicts[i].path == conflicts[i - 1].path {
+            continue
+        }
+        let Some(path) = string.view_utf8(object.path_bytes(conflicts[i].path)) else {
+            return Error("expected UTF-8 conflict path")
+        }
+        if string.contains(path, "\n") || string.contains(path, "\r") {
+            return Error("unsupported conflict path")
+        }
+        string.push(mut out, "#\t\(path)\n")
+    }
+    Ok(take out)
+}
+
+fn clear_merge(repo: Repository) -> Result[(), String] waits {
+    for path in ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"] {
+        match host.remove(repo.head, path) {
+            Ok(()) | Error(NotFound) => (),
+            _ => return Error("cannot remove Git \(path)"),
+        }
+    }
+    host.sync_dir(repo.head) ?=> |_| "cannot sync merge state"
+    Ok(())
+}
+
+fn merge_diverged(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index_file: Option[HostFile],
+    name: String,
+    request: Integration,
+    base: Revision,
+    other: Revision,
+    mut lock: HostFile,
+    mut result: IntegrationResult,
+) -> Result[Publication, String] waits {
+    let Some(input) = view request.merge else {
+        return Error("missing merge input")
+    }
+    check_merge_hooks(repo)?
+    let _ = no_attributes(repo.common, "info/attributes")?
+    for path in ["MERGE_MSG", "MERGE_MODE", "AUTO_MERGE", "AUTO_MERGE.lock"] {
+        let Error(NotFound) = host.stat(repo.head, path) else {
+            return Error("cannot merge with \(path)")
+        }
+    }
+    let merged = merge_revisions(mut repo, base, other, "HEAD", input.label)?
+    let mut plan = checkout_plan(mut repo, worktree, base.tree, merged.root)
+        ?=> |why| {
+            if string.contains(why, "would be overwritten by checkout: ") {
+                "merge checkout: \(why)"
+            } else {
+                clone(why)
+            }
+        }
+    let before = object.hex(base.id)
+    if !list.is_empty(merged.conflicts) {
+        plan.index = index.with_conflicts(repo.format, plan.index, merged.conflicts, OBJECT_LIMIT)?
+        let msg = conflict_message(input.message, merged.conflicts)?
+        std.file.replace(repo.head, "MERGE_MODE", []) ?=> |_| "cannot write MERGE_MODE"
+        std.file.replace(repo.head, "MERGE_MSG", string.as_bytes(msg))
+            ?=> |_| "cannot write MERGE_MSG"
+        write_pseudoref(repo, "AUTO_MERGE", object.hex(merged.root))?
+        write_pseudoref(repo, "MERGE_HEAD", object.hex(other.id))?
+        apply_checkout(repo, worktree, mut index_file, take plan)?
+        result = Merged(take merged, clone(input.label))
+        return Ok(Already)
+    }
+    let id = commit_object(
+        mut repo,
+        merged.root,
+        [clone(base.id), clone(other.id)],
+        input.author,
+        request.who, "\(input.message)\n",
+    )?
+    write_ref_lock(mut lock, id)?
+    apply_checkout(repo, worktree, mut index_file, take plan)?
+    let line = "\(before) \(object.hex(id)) \(request.who)\t\(request.action): Merge made by the 'ort' strategy.\n"
+    record_movement(mut repo, name, line)?
+    record_movement(mut repo, "HEAD", line)?
+    result = Merged(take merged, clone(input.label))
+    Ok(Applied)
+}
+
+fn state_id(repo: Repository, file: String) -> Result[object.Id, String] waits {
+    let Some(raw) = text(repo.head, file)? else {
+        return Error("missing Git \(file)")
+    }
+    let Some(take id) = object.parse(repo.format, raw) else {
+        return Error("invalid Git \(file)")
+    }
+    Ok(take id)
+}
+
+pub fn finish_merge(
+    worktree: Dir,
+    committer: Signature,
+    author: Option[Signature],
+) -> Result[IntegrationResult, String] waits {
+    let who = signature_line(committer)?
+    let mut input: Option[MergeInput] = None
+    if let Some(person) = author {
+        input = Some(MergeInput(author: signature_line(person)?, label: "", message: ""))
+    }
+    let kind: IntegrationKind = if option.is_some(input) {
+        ContinueMerge
+    } else {
+        AbortMerge
+    }
+    with_worktree(
+        worktree,
+        scoped fn(
+            mut repo: Repository,
+            mut index: Option[HostFile],
+        ) -> Result[IntegrationResult, String] waits {
+            let tip = state_id(repo, "MERGE_HEAD")?
+            move_current(
+                mut repo,
+                worktree,
+                mut index,
+                Integration(tip: take tip, who: clone(who), action: "", kind, merge: clone(input)),
+            )
+        },
+    )
+}
+
+fn resume_merge(
+    mut repo: Repository,
+    worktree: Dir,
+    mut index: Option[HostFile],
+    name: String,
+    request: Integration,
+    base: Revision,
+    mut lock: HostFile,
+    mut result: IntegrationResult,
+) -> Result[Publication, String] waits {
+    check_merge_hooks(repo)?
+    if state_id(repo, "ORIG_HEAD")? != base.id || state_id(repo, "MERGE_HEAD")? != request.tip {
+        return Error("branch moved during merge")
+    }
+    let before = object.hex(base.id)
+    if request.kind == AbortMerge {
+        let marked = state_id(repo, "AUTO_MERGE")?
+        let plan = restore_plan(mut repo, worktree, marked, base.tree)?
+        apply_checkout(repo, worktree, mut index, take plan)?
+        let line = "\(before) \(before) \(request.who)\treset: moving to HEAD\n"
+        record_movement(mut repo, "HEAD", line)?
+        return Ok(Already)
+    }
+    let Some(input) = view request.merge else {
+        return Error("missing merge author")
+    }
+    let Some(raw) = text(repo.head, "MERGE_MSG")? else {
+        return Error("missing Git MERGE_MSG")
+    }
+    let mut message = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if !string.starts_with(line, "#") {
+            string.push(mut message, "\(line)\n")
+        }
+    }
+    let body = string.trim_ascii(message)
+    if string.is_empty(body) || string.contains(body, "\0") {
+        return Error("invalid Git merge message")
+    }
+    let tree = write_tree(mut repo, None, false)?
+    check_regular_tree(mut repo, tree)?
+    let id = commit_object(
+        mut repo,
+        tree,
+        [clone(base.id), clone(request.tip)],
+        input.author,
+        request.who, "\(body)\n",
+    )?
+    write_ref_lock(mut lock, id)?
+    let mut line = "\(before) \(object.hex(id)) \(request.who)\tcommit (merge):"
+    log_subject(mut line, body)
+    let short = abbreviate(mut repo, id)?
+    let branch = option.unwrap(string.strip_prefix(name, "refs/heads/"))
+    let (subject, _) = option.unwrap(string.next_line(body, 0))
+    result = Resumed("[\(branch) \(short)] \(subject)\n")
+    record_movement(mut repo, name, line)?
+    record_movement(mut repo, "HEAD", line)?
+    Ok(Applied)
 }

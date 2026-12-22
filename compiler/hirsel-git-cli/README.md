@@ -29,7 +29,7 @@ Use `clone -q --bare URL DESTINATION` to copy full history for direct branches a
 
 Use `push -q URL SRC:DST` for one branch or tag. The client sends an expected old ID and a complete pack, requests a ref status and rejects force and non-fast-forward changes. After an uncertain response it reads the advertised ref again and reports success only if the intended ID is visible. It never resends the update automatically.
 
-## Compatibility matrix v46
+## Compatibility matrix v47
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
@@ -68,6 +68,7 @@ The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are su
 | `symbolic-ref` writes | `HEAD refs/NAME` | Points HEAD at a full ref, including an unborn branch. Requires a bare repository with the same restrictions as `update-ref`. |
 | `commit-graph` | `verify`, `write --reachable` or `write --stdin-commits`, optional trailing `--no-progress` | Verifies the graph against commit objects. Writes a single file with topological levels and octopus edges. Refuses writes over split chains or in shallow repositories. |
 | `merge`, `pull` | `merge -q --ff-only REV` or `pull -q --ff-only [--no-tags] DIRECTORY-OR-REMOTE BRANCH` | Updates the checked-out branch, index, regular files and reflogs. Requires a direct branch with a clean index and the same checkout restrictions as switch. Pull verifies full local history and writes FETCH_HEAD and configured tracking refs even if integration fails. Sources with tags require `--no-tags`. Use `-C` from a directory containing both peers. |
+| `merge`, `pull` with divergence | `merge -q --no-edit BRANCH`, `pull -q --no-rebase --no-edit [--no-tags] DIRECTORY-OR-REMOTE BRANCH`, `merge --continue`, `merge --abort` | Merges one branch with explicit identities, using the merge-tree and checkout restrictions. Writes conflict markers, index stages, MERGE_HEAD, MERGE_MSG and AUTO_MERGE. Resolve with `add` before continuing. An overwrite refusal leaves dirty bytes out of the object database. Abort requires unchanged marker files or staged resolutions and refuses unrelated staged changes. |
 | `rebase` | `-q UPSTREAM` | Replays a linear branch with one merge base and plain UTF-8 commits onto the selected revision. Requires a clean tracked worktree and index. Uses the same whole-file merge and checkout restrictions. Refuses conflicts before moving the branch or changing worktree files. Does not enter a sequencer or support interactive edits, patch-ID filtering, or merge commits. |
 | `merge-tree` | `[--write-tree] [--no-messages] A B` | Writes only objects and prints a tree ID. Conflicts add stage rows and exit 1. Supports clean whole-file decisions, independent mode and content edits, regular-file modify/delete, recursive merge bases and LF text hunks. Refuses possible renames, attributes, file/directory conflicts, binary or CRLF content conflicts and comparisons over 16,777,216 line pairs after trimming common ends. |
 | `merge-base` | `[--all\|-a] A B [C ...]` or `--is-ancestor A B` | Finds the best bases between A and a hypothetical merge of the other tips. Prints one base by default. Returns 1 for no base or a negative ancestry test and 128 on error. |
