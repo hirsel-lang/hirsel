@@ -1,0 +1,267 @@
+// The entry annex describes the error type of a program from its declarations. The
+// PROG-3 line is rendered from this description, so it names fields and cases. Every
+// count is a 32-bit little-endian number.
+type ErrorNames {
+    defs: List[Bytes],
+    named: List[(u32, u64)],
+}
+
+// The deepest value a reader follows inside one field.
+const ERROR_LEVELS: u64 = 128
+
+fn error_count(mut out: Bytes, n: u64) {
+    ir.put_word_le(mut out, ir.narrow::[u64, u32](n))
+}
+
+fn error_text(mut out: Bytes, text: String) {
+    error_count(mut out, string.byte_len(text))
+    ir.put_bytes(mut out, string.as_bytes(text))
+}
+
+fn error_opaque(mut out: Bytes, text: String) {
+    ir.put_byte(mut out, 0u8)
+    error_text(mut out, text)
+}
+
+fn error_named(mut out: Bytes, at: u64) {
+    ir.put_byte(mut out, 7u8)
+    error_count(mut out, at)
+}
+
+fn error_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut names: ErrorNames,
+    mut out: Bytes,
+    fields: source.syntax.Range,
+) {
+    error_count(mut out, check.high(fields) - check.low(fields))
+    for i in check.low(fields) .. check.high(fields) {
+        let name = m.fields[i].name
+        error_text(
+            mut out,
+            if name == source.syntax.NO_TOKEN {
+                ""
+            } else {
+                check.token_text(m, name)
+            },
+        )
+        error_value(m, c, mut names, mut out, c.field_ty[i], 0)
+    }
+}
+
+fn error_case(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut names: ErrorNames,
+    mut out: Bytes,
+    name: String,
+    payload: Option[u32],
+) {
+    error_text(mut out, name)
+    ir.put_byte(mut out, 0u8)
+    if let Some(t) = payload {
+        error_count(mut out, 1)
+        error_text(mut out, "")
+        error_value(m, c, mut names, mut out, t, 0)
+    } else {
+        error_count(mut out, 0)
+    }
+}
+
+// The definition of `t`, or None when its values have no public structure.
+fn error_def(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut names: ErrorNames,
+    t: u32,
+) -> Option[Bytes] {
+    let mut out: Bytes = ir.empty_list()
+    if t == types.EXIT || t == types.CAPACITY {
+        ir.put_byte(mut out, 0u8)
+        if t == types.EXIT {
+            error_text(mut out, "Exit")
+            error_count(mut out, 1)
+            error_text(mut out, "status")
+            error_value(m, c, mut names, mut out, types.U8, 0)
+        } else {
+            error_text(mut out, "Capacity")
+            error_count(mut out, 2)
+            for label in ["requested", "available"] {
+                error_text(mut out, label)
+                error_value(m, c, mut names, mut out, types.U64, 0)
+            }
+        }
+        return Some(take out)
+    }
+    if t == types.FLOAT_ERROR {
+        ir.put_byte(mut out, 1u8)
+        error_count(mut out, 2)
+        error_case(m, c, mut names, mut out, "NaN", None)
+        error_case(m, c, mut names, mut out, "OutOfRange", None)
+        return Some(take out)
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return None
+    }
+    match c.tys[int.widen(t)] {
+        types.OptionOf(inner) => {
+            ir.put_byte(mut out, 1u8)
+            error_count(mut out, 2)
+            error_case(m, c, mut names, mut out, "None", None)
+            error_case(m, c, mut names, mut out, "Some", Some(inner))
+        },
+        types.ResultOf(ok: ok, err: err) => {
+            ir.put_byte(mut out, 1u8)
+            error_count(mut out, 2)
+            error_case(m, c, mut names, mut out, "Ok", Some(ok))
+            error_case(m, c, mut names, mut out, "Error", Some(err))
+        },
+        types.RecordOf(r) => {
+            let def = view m.records[int.widen(r)]
+            if def.sealed
+                || def.is_resource
+                || def.is_scoped
+                || def.compact != source.syntax.NO_TOKEN {
+                return None
+            }
+            ir.put_byte(mut out, 0u8)
+            error_text(mut out, check.token_text(m, def.name))
+            error_fields(m, c, mut names, mut out, def.fields)
+        },
+        types.SumOf(x) => {
+            let def = view m.sums[int.widen(x)]
+            if def.sealed || def.is_scoped || def.compact != source.syntax.NO_TOKEN {
+                return None
+            }
+            ir.put_byte(mut out, 1u8)
+            error_count(mut out, check.high(def.variants) - check.low(def.variants))
+            for v in check.low(def.variants) .. check.high(def.variants) {
+                let fields = m.variants[v].fields
+                let labelled = check.low(fields) != check.high(fields)
+                    && m.fields[check.low(fields)].name != source.syntax.NO_TOKEN
+                error_text(mut out, check.token_text(m, m.variants[v].name))
+                ir.put_byte(
+                    mut out,
+                    if labelled {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+                error_fields(m, c, mut names, mut out, fields)
+            }
+        },
+        _ => return None,
+    }
+    Some(take out)
+}
+
+fn error_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut names: ErrorNames,
+    mut out: Bytes,
+    t: u32,
+    level: u64,
+) {
+    if level == ERROR_LEVELS {
+        error_opaque(mut out, "<value>")
+        return
+    }
+    if let Some(kind) = lower.scalar_kind(t) {
+        ir.put_bytes2(mut out, 1u8, kind)
+        return
+    }
+    if t == types.UNIT || t == types.NEVER {
+        ir.put_byte(mut out, 6u8)
+        error_count(mut out, 0)
+        return
+    }
+    if t == types.STRING {
+        ir.put_byte(mut out, 2u8)
+        return
+    }
+    if t == types.CRED {
+        error_opaque(mut out, "[secret]")
+        return
+    }
+    if int.widen(t) >= types.FIRST_COMPOSITE {
+        match c.tys[int.widen(t)] {
+            types.ViewParamOf(inner) => {
+                error_value(m, c, mut names, mut out, inner, level)
+                return
+            },
+            types.SecretOf(_) => {
+                error_opaque(mut out, "[secret]")
+                return
+            },
+            types.CallableOf(..) | types.StaticFnOf(_) => {
+                error_opaque(mut out, "<fn>")
+                return
+            },
+            types.ListOf(inner) => {
+                ir.put_byte(mut out, 3u8)
+                error_value(m, c, mut names, mut out, inner, level + 1)
+                return
+            },
+            types.InlineOf(element: inner, count: n) => {
+                ir.put_byte(mut out, 4u8)
+                ir.put_word_le(mut out, n)
+                error_value(m, c, mut names, mut out, inner, level + 1)
+                return
+            },
+            types.BoxOf(inner) => {
+                ir.put_byte(mut out, 5u8)
+                error_value(m, c, mut names, mut out, inner, level + 1)
+                return
+            },
+            types.TupleOf(..) => {
+                let items = types.items(c.tys, t)
+                ir.put_byte(mut out, 6u8)
+                error_count(mut out, list.len(items))
+                for item in items {
+                    error_value(m, c, mut names, mut out, item, level + 1)
+                }
+                return
+            },
+            _ => {},
+        }
+    }
+    for (known, at) in names.named {
+        if known == t {
+            error_named(mut out, at)
+            return
+        }
+    }
+    // Number a definition before its fields, which may name it again.
+    let at = list.len(names.defs)
+    ir.push(mut names.defs, ir.empty_list())
+    ir.push(mut names.named, (t, at))
+    if let Some(take row) = error_def(m, c, mut names, t) {
+        names.defs[at] = take row
+        error_named(mut out, at)
+        return
+    }
+    let _ = list.pop(mut names.defs)
+    let _ = list.pop(mut names.named)
+    error_opaque(mut out, ir.cat3("<", types.type_text(m, c.tys, t), ">"))
+}
+
+/// The description of an entry's error. None when the entry has no error or returns `Exit`.
+fn entry_error(m: source.syntax.Module, c: check.Checked, result: u32) -> Option[Bytes] {
+    let (_, t) = lower.result_parts(c, result)?
+    if t == types.EXIT {
+        return None
+    }
+    let mut names = ErrorNames(defs: ir.empty_list(), named: ir.empty_list())
+    let mut root: Bytes = ir.empty_list()
+    error_value(m, c, mut names, mut root, t, 0)
+    let mut out: Bytes = ir.empty_list()
+    error_count(mut out, list.len(names.defs))
+    for row in names.defs {
+        ir.put_bytes(mut out, row)
+    }
+    ir.put_bytes(mut out, root)
+    Some(take out)
+}
