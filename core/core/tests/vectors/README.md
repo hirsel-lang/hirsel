@@ -22,6 +22,7 @@ licence, and file SHA-256. These vectors check functional correctness and wire i
 | `p256/ecdh_secp256r1_ecpoint_test.json` | 355 | `648f16d077caf2400d02331ca51f44744c72c799830c8d0595d0b18b6dd9f886` |
 | `p256/ecdsa_secp256r1_sha256_p1363_test.json` | 262 | `c60de693930e386c3a5472d08081623ef8504decc54b38ac01ec6b2a2575c986` |
 | `p256/ecdsa_secp256r1_sha256_test.json` | 484 | `182db4f3e230f6f9fa9f800d2a614dede30284b8e8438bbfe1171905402e9332` |
+| `p384/ecdh_secp384r1_ecpoint_test.json` | 790 | `ffa7835fe1de359dff762c8f1272b98acebd5578e2f855d969051ff956c6dca3` |
 | `p384/ecdsa_secp384r1_sha384_p1363_test.json` | 280 | `e27344bf6daae75fa19663620883809f91c79fc4b4420eff9eae8036b34476be` |
 | `p384/ecdsa_secp384r1_sha384_test.json` | 504 | `8a5b3ae1760975143414811f13588c24d951d9d8c904195087ba327591dfe9cc` |
 | `x25519/x25519_test.json` | 518 | `35c3f5231cf25cc640b524d403461deee9e49441d5d915a3a25b2c8ff5adbe7d` |
@@ -58,7 +59,7 @@ All NIST CAVP archives are U.S. government works in the public domain.
   - `p384/SigVer-P384-SHA384.rsp` (`[P-384,SHA-384]` section, 15 cases): `dd5f6a0c1628aba6eecb6a40bc870b1d4daea03a44d87f5c6621def6c69fa495`
 - **ECC CDH Primitive (SP 800-56A):** `https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/components/ecccdhtestvectors.zip`
   - Archive SHA-256: `5fff092551f2d72e89a3d9362711878708f9a14b502f0dfae819649105b0ea39`
-  - `p256/KAS_ECC_CDH_PrimitiveTest.txt` (verbatim; 25 `[P-256]` cases executed): `456068d3f8aad8ac62a03d19ed3173f00ad51f42b51aeab4753c20f30c01cf23`
+  - `p256/KAS_ECC_CDH_PrimitiveTest.txt` (verbatim; 25 `[P-256]` and 25 `[P-384]` cases executed): `456068d3f8aad8ac62a03d19ed3173f00ad51f42b51aeab4753c20f30c01cf23`
 - **RSA SigGen PKCS#1 v1.5 (FIPS 186-3):** `https://csrc.nist.gov/CSRC/media/Projects/Cryptographic-Algorithm-Validation-Program/documents/dss/186-3rsatestvectors.zip`
   - Archive SHA-256: `8405aeb3572a4f98ed4b1a3ccb3f2f49e725462dd28ec4759d6a15d88855d19c`
   - Source file `SigGen15_186-3.txt` SHA-256: `19c49b8fc7102cc12476e215854cd228f1f8c0d316f0ea2df6c183f167e9724a`

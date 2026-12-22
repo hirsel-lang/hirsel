@@ -8,10 +8,10 @@
 #include <unistd.h>
 
 // OpenSSL sends a share for its first group only. The server supports no
-// P-384 exchange, so those offers need a HelloRetryRequest.
+// P-521 exchange, so those offers need a HelloRetryRequest.
 static const struct { const char *offer; int chosen; } groups[] = {
-    {"X25519", NID_X25519}, {"P-256", NID_X9_62_prime256v1},
-    {"P-384:X25519:P-256", NID_X25519}, {"P-384:P-256", NID_X9_62_prime256v1}
+    {"X25519", NID_X25519}, {"P-256", NID_X9_62_prime256v1}, {"P-384", NID_secp384r1},
+    {"P-521:X25519:P-256", NID_X25519}, {"P-521:P-384:P-256", NID_X9_62_prime256v1}, {"P-521:P-384", NID_secp384r1}
 }, *group;
 _Static_assert(sizeof groups / sizeof *groups == TICKET_GROUPS, "both peers run every group");
 static int scenario, received;

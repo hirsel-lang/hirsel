@@ -1,7 +1,7 @@
 static const char *const public_suites[] = {
     "TLS_AES_256_GCM_SHA384", "TLS_AES_128_GCM_SHA256", "TLS_CHACHA20_POLY1305_SHA256"
 };
-enum { TICKET_GROUPS = 4, PUBLIC_SUITES = sizeof public_suites / sizeof *public_suites };
+enum { TICKET_GROUPS = 6, PUBLIC_SUITES = sizeof public_suites / sizeof *public_suites };
 
 enum TicketCase {
     EMPTY, FUTURE, FIRST, ROTATE, NEW_KEY, READ_ONLY, EXPIRED, CHANGED_TIME, OTHER_SNI,

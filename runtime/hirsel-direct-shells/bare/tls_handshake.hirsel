@@ -126,7 +126,7 @@ fn tls_schedule(stream: u64, ikm: u64, master: u64, psk: u64) -> bool noalloc {
             if s.group == 0x11ec {
                 64
             } else {
-                32
+                group_scalar(tls_group_index(s.group))
             },
             tmp + 96,
         )
@@ -177,6 +177,20 @@ fn tls_group(profile: u64) -> u64 noalloc {
         0x202
     } else {
         29
+    }
+}
+
+// The Group tag of a TLS NamedGroup, or 3 for one that is not a Group.
+@private_kernel
+fn tls_group_index(group: u64) -> u64 noalloc {
+    if group == 29 {
+        0
+    } else if group == 23 {
+        1
+    } else if group == 24 {
+        2
+    } else {
+        3
     }
 }
 
@@ -304,25 +318,13 @@ fn tls_select_alpn(stream: u64, offers: u64, alpn: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn tls_p256_share(io: u64, scalar: u64, public: u64) -> bool noalloc {
-    let a = rt.borrow(TlsIo, io)
-    let candidate = rt.stack_alloc(32, 8)
-    let ok = p256_draw(a.ctx, 4, candidate, scalar, a.site)
-    rt.wipe(candidate, 32)
-    if ok {
-        p256_public(scalar, public)
-    }
-    ok
-}
-
-@private_kernel
 fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let n = if s.group == 29 {
-        32
-    } else if s.group == 23 {
-        65
+    let group = tls_group_index(s.group)
+    let public = group != 3
+    let n = if public {
+        group_public(group)
     } else if s.group == 0x11ec {
         1216
     } else {
@@ -348,10 +350,9 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
         let p = s.transcript + s.used + 4
         rt.store16(p, 0x0303)
         rt.copy(p + 2, random, 32)
-        ok = s.group == 23 || draw(seed, 96)
+        ok = public || draw(seed, 96)
         rt.store8(p + 34, 0)
         let mut q = p + 35
-        let public = s.group == 29 || s.group == 23
         let legacy = s.legacy != 0
         big_endian(
             q,
@@ -424,9 +425,9 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
                 }
             )
         if public {
-            tls_extension(q, 10, 6)
-            big_endian(q + 4, 6, 0x0004001d0017)
-            q = q + 10
+            tls_extension(q, 10, 8)
+            big_endian(q + 4, 8, 0x0006001d00170018)
+            q = q + 12
         } else {
             tls_extension(q, 10, 4)
             big_endian(q + 4, 2, 2)
@@ -437,11 +438,8 @@ fn tls_client_hello(io: u64, offers: u64, state: u64, random: u64, cookie_in: u6
         big_endian(q + 4, 2, n + 4)
         tls_extension(q + 6, s.group, n)
         if ok {
-            if s.group == 29 {
-                rt.copy(state, seed, 32)
-                hirsel_core_x25519_public(state, q + 10)
-            } else if s.group == 23 {
-                ok = tls_p256_share(io, state, q + 10)
+            if public {
+                ok = group_key(a.ctx, 4, group, state, q + 10, a.site)
             } else if s.group == 0x11ec {
                 hirsel_core_hybrid_offer(seed, q + 10, state)
             } else {
@@ -497,9 +495,10 @@ fn tls_read_reply(io: u64, table: u64) -> bool noalloc {
                 && number(version, 2) == 2
                 && number(version + 2, 2) == 0x0304
                 && rt.load64(table + 408) != 0
-            let public = s.group == 29 || s.group == 23
-            let offered = suite == 0x1302 || (public && (suite == 0x1301 || suite == 0x1303))
-            ok = ok && offered && (s.group != 23 || suite == 0x1301 + s.suite)
+            let group = tls_group_index(s.group)
+            let offered = suite == 0x1302 || (group != 3 && (suite == 0x1301 || suite == 0x1303))
+            let retried = group == 1 || group == 2
+            ok = ok && offered && (!retried || suite == 0x1301 + s.suite)
             if ok {
                 s.suite = suite - 0x1301
             }
@@ -538,7 +537,8 @@ fn tls_retry(io: u64, table: u64, offers: u64, state: u64, random: u64) -> bool 
     let s = rt.borrow_mut(TlsStream, a.stream)
     let share = rt.load64(table + 408)
     let mut cookie = rt.load64(table + 352)
-    let mut ok = s.group == 29 && number(share, 2) == 2 && number(share + 2, 2) == 23
+    let group = number(share + 2, 2)
+    let mut ok = s.group == 29 && number(share, 2) == 2 && (group == 23 || group == 24)
     let mut size = 52
     if cookie != 0 {
         let len = number(cookie, 2)
@@ -551,7 +551,7 @@ fn tls_retry(io: u64, table: u64, offers: u64, state: u64, random: u64) -> bool 
         if cookie != 0 {
             cookie = s.message + (cookie - reply)
         }
-        s.group = 23
+        s.group = group
         ok = tls_client_hello(io, offers, state, random, cookie)
     }
     ok
@@ -585,10 +585,9 @@ fn tls_client_exchange(io: u64, offers: u64, state: u64, master: u64) -> bool no
         if ok {
             let n = len - 4
             let peer = share + 6
-            ok = if s.group == 29 {
-                n == 32 && hirsel_core_x25519(state, peer, ikm) != 0
-            } else if s.group == 23 {
-                n == 65 && p256_agree(state, peer, ikm)
+            let group = tls_group_index(s.group)
+            ok = if group != 3 {
+                n == group_public(group) && group_agree(group, state, peer, ikm)
             } else if s.group == 0x11ec {
                 hirsel_core_hybrid_finish(state, peer, n, ikm) == 1
             } else {

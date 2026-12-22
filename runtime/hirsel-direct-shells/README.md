@@ -833,15 +833,13 @@ The live implementation speaks TLS 1.3. A public client that presents no
 certificate also accepts TLS 1.2 from a server without TLS 1.3: ECDHE with
 AES-GCM or ChaCha20-Poly1305, extended master secret required, full
 handshakes only, no renegotiation, and the RFC 8446 downgrade sentinel
-refused. Because the client offers only X25519 and P-256, a TLS 1.2 server
-that applies RFC 8422 to its certificate refuses to use a P-384 key.
-Bridge profiles, presenting clients and every server stay on TLS 1.3.
+refused. Bridge profiles, presenting clients and every server stay on TLS 1.3.
 
-Public clients advertise X25519
-and P-256, send an X25519 share first and accept one HelloRetryRequest
-for P-256. The retry keeps the original client random, echoes any cookie
+Public clients advertise X25519, P-256
+and P-384, send an X25519 share first and accept one HelloRetryRequest
+for P-256 or P-384. The retry keeps the original client random, echoes any cookie
 and binds the final ServerHello to the selected suite and group. Public
-servers prefer X25519 and accept an offered uncompressed P-256 share.
+servers prefer X25519, then P-256, then P-384 among the offered shares.
 A client that offers a supported group without a share gets one
 HelloRetryRequest for it. Its second ClientHello must repeat the first
 one's version, suites, groups, signature schemes, name and protocols.

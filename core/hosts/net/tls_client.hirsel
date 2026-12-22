@@ -103,9 +103,10 @@ fn tls_record_message(mut t: std.tls_handshake.Transcript, msg: std.tls_record.H
     std.tls_handshake.transcript_record(mut t, msg.body)
 }
 
-type TlsOffer = Classical(TlsShares) | Owned(secret.ClientOffer)
+type TlsOffer = Classical(TlsShares) | Retried(secret.KeyShare) | Owned(secret.ClientOffer)
 
-// A share for every group the hello names, so no server needs a retry.
+// The hello also names P-384, but a server must ask for that share: few need it, and it would
+// make every hello pay for a third key.
 type TlsShares {
     x25519: secret.KeyShare,
     p256: secret.KeyShare,
@@ -122,7 +123,11 @@ fn tls_share(take shares: TlsShares, group: u16) -> Option[secret.KeyShare] {
 
 fn tls_profile_groups(profile: tls.TlsProfile) -> List[u16] {
     match profile {
-        PublicWeb1 => [std.tls_record.GROUP_X25519, std.tls_record.GROUP_P256],
+        PublicWeb1 => [
+            std.tls_record.GROUP_X25519,
+            std.tls_record.GROUP_P256,
+            std.tls_record.GROUP_P384,
+        ],
         BridgeHybrid1 => [std.tls_record.GROUP_X25519_MLKEM768],
         BridgeMlKem1024 => [std.tls_record.GROUP_MLKEM1024],
     }
@@ -184,14 +189,59 @@ fn tls_offer(
         supports_tls13: true,
         supports_tls12: public_web,
     )
+    tls_send_hello(wire, mut t, hello)?
+    Ok((take key, take hello))
+}
+
+fn tls_send_hello(
+    wire: TlsWire,
+    mut t: std.tls_handshake.Transcript,
+    hello: std.tls_handshake.ClientHello,
+) -> Result[(), NetError] waits {
     let mut body: Bytes = list.new()
     std.tls_handshake.encode_client_hello(hello, mut body) ?=> |_| Tls(Protocol(0))
     std.tls_handshake.transcript_record(mut t, body)
     let mut frame: Bytes = list.new()
     std.tls_record.encode_plaintext_record(std.tls_record.HANDSHAKE, body, mut frame)
         ?=> |_| Tls(Protocol(0))
-    tls_flush(wire, frame)?
-    Ok((take key, take hello))
+    tls_flush(wire, frame)
+}
+
+// RFC 8446 §4.1.4. Only P-384 was offered without a share, so no other group can be asked for.
+// The result is the new share and the suite that the server must keep.
+fn tls_retry(
+    wire: TlsWire,
+    mut t: std.tls_handshake.Transcript,
+    mut hello: std.tls_handshake.ClientHello,
+    msg: std.tls_record.HandshakeMessage,
+    retry: std.tls_handshake.ServerHello,
+    rng: Random,
+) -> Result[secret.KeyShare, NetError] waits {
+    if !list.is_empty(retry.legacy_session_id_echo)
+        || retry.retry_group != Some(std.tls_record.GROUP_P384)
+        || option.is_none(tls13_profile(retry.suite)) {
+        return Error(Tls(Protocol(0)))
+    }
+    let mut request: Bytes = list.with_capacity(4 + list.len(msg.body))
+    std.tls_handshake.encode_handshake_header(msg.msg_type, list.len(msg.body), mut request)
+    list.append(mut request, msg.body)
+    std.tls_handshake.transcript_retry(mut t, retry.suite, request)
+    let mut point: Bytes = list.with_capacity(97)
+    let share = secret.key_share(rng, P384, mut point) ?=> |_| Tls(Key)
+    let group = std.tls_record.GROUP_P384
+    hello.key_shares = [std.tls_handshake.KeyShareEntry(group, exchange: take point)]
+    hello.cookie = clone(retry.cookie)
+    tls_send_hello(wire, mut t, hello)?
+    Ok(take share)
+}
+
+fn tls13_profile(suite: u16) -> Option[schedule.Profile13] noalloc {
+    match suite {
+        0x1301 => Some(Tls13(Aes128GcmSha256)),
+        0x1302 => Some(Tls13(Aes256GcmSha384)),
+        0x1303 => Some(Tls13(ChaCha20Poly1305Sha256)),
+        _ => None,
+    }
 }
 
 fn tls_server_hello(
@@ -242,11 +292,8 @@ fn tls13_keys(
     }
     std.tls_record.check_completion(selected, 0x0304, Some(peer.group), hello.suite, false, false)
         ?=> |_| Tls(Protocol(0))
-    let profile: schedule.Profile13 = match hello.suite {
-        0x1301 => Tls13(Aes128GcmSha256),
-        0x1302 => Tls13(Aes256GcmSha384),
-        0x1303 => Tls13(ChaCha20Poly1305Sha256),
-        _ => return Error(Tls(Protocol(0))),
+    let Some(profile) = tls13_profile(hello.suite) else {
+        return Error(Tls(Protocol(0)))
     }
     tls_record_message(mut t, msg)
     let hash = std.tls_handshake.transcript_hash(t, hello.suite)
@@ -255,12 +302,15 @@ fn tls13_keys(
             let Some(take share) = tls_share(take shares, peer.group) else {
                 return Error(Tls(Protocol(0)))
             }
-            let Ok(
-                take keys,
-            ) = schedule.tls13(profile, Client, take share, peer.exchange, hash) else {
+            schedule.tls13(profile, Client, take share, peer.exchange, hash)
+                ?=> |_| Tls(Protocol(0))
+        },
+        Retried(take share) => {
+            if peer.group != std.tls_record.GROUP_P384 {
                 return Error(Tls(Protocol(0)))
             }
-            take keys
+            schedule.tls13(profile, Client, take share, peer.exchange, hash)
+                ?=> |_| Tls(Protocol(0))
         },
         Owned(take offer) => {
             let ikm = secret.finish_client(take offer, peer.exchange) ?=> |_| Tls(Protocol(0))
@@ -399,11 +449,14 @@ fn tls_negotiate(
         return Error(Denied)
     }
     let mut transcript = std.tls_handshake.transcript()
-    let (take key, hello) = tls_offer(wire, mut transcript, target, rng, profile)?
+    let (take offered, take first) = tls_offer(wire, mut transcript, target, rng, profile)?
+    let mut key = take offered
+    let mut hello = take first
     // No protected sequence is consumed until the suite is known.
     let mut state = std.tls_record.record_state(0x1301, true, false) ?=> |_| Tls(Protocol(0))
     let mut pending = std.tls_record.handshake_buffer()
-    let msg = tls_server_hello(wire, mut state, mut pending)?
+    let mut msg = tls_server_hello(wire, mut state, mut pending)?
+    let mut retried: Option[u16] = None
     if let Classical(_) = view key {
         let legacy = std.tls_handshake.decode_server_hello12(msg.body) ?=> |_| Tls(Protocol(0))
         if let Some(reply) = legacy {
@@ -420,13 +473,26 @@ fn tls_negotiate(
                 hello,
                 reply,
                 take shares,
+                rng,
             )
+        }
+        let retry = std.tls_handshake.decode_server_hello(msg.body) ?=> |_| Tls(Protocol(0))
+        if retry.is_retry {
+            if std.tls_record.handshake_pending(pending) {
+                return Error(Tls(Protocol(0)))
+            }
+            key = Retried(tls_retry(wire, mut transcript, mut hello, msg, retry, rng)?)
+            retried = Some(retry.suite)
+            msg = tls_server_hello(wire, mut state, mut pending)?
         }
     }
     if std.tls_record.handshake_pending(pending) {
         return Error(Tls(Protocol(0)))
     }
     let (take schedule_keys, suite) = tls13_keys(mut transcript, msg, profile, take key)?
+    if option.unwrap_or(retried, suite) != suite {
+        return Error(Tls(Protocol(0)))
+    }
     let mut keys = take schedule_keys
     let rx = schedule.opener(keys, Handshake) ?=> |_| Tls(Key)
     let TlsPeerProof(

@@ -170,7 +170,7 @@ static void feed_hello(SSL *s, int fd, int strip) {
     SSL_set0_rbio(s, in);
 }
 
-// Changes the server's choice to CBC, CCM or P-384, which the client never offers.
+// Changes the server's choice to CBC, CCM or P-521, which the client never offers.
 static void unoffered(SSL *s, int fd, int legacy, int suite) {
     feed_hello(s, fd, 0);
     BIO *out = BIO_new(BIO_s_mem());
@@ -187,7 +187,7 @@ static void unoffered(SSL *s, int fd, int legacy, int suite) {
         static const unsigned char share[] = {0, 51, 0, 36, 0, 29, 0, 32}, exchange[] = {3, 0, 29, 32};
         unsigned char *at = legacy ? memmem(flight, n, exchange, 4) : memmem(flight, n, share, 8);
         assert(at);
-        at[legacy ? 2 : 5] = 24;
+        at[legacy ? 2 : 5] = 25;
     }
     assert(write(fd, flight, n) == n);
 }
@@ -230,7 +230,8 @@ int main(int argc, char **argv) {
         unoffered(s, fd, legacy, !strcmp(mode, "suite"));
         return 0;
     }
-    int p256 = !strcmp(argv[2], "P-256"), retry = p256 && !legacy;
+    int group = !strcmp(argv[2], "P-256") ? NID_X9_62_prime256v1 : !strcmp(argv[2], "P-384") ? NID_secp384r1 : NID_X25519;
+    int retry = group != NID_X25519 && !legacy;
     if (retry && !strcmp(argv[1], "TLS_AES_256_GCM_SHA384")) {
         assert(SSL_stateless(s) == 0);
         assert(SSL_stateless(s) == 1);
@@ -242,7 +243,7 @@ int main(int argc, char **argv) {
     }
     assert(accepted == 1);
     assert(hellos == 1 + retry);
-    assert(SSL_get_negotiated_group(s) == (p256 ? NID_X9_62_prime256v1 : NID_X25519));
+    assert(SSL_get_negotiated_group(s) == group);
     assert(!strcmp(SSL_get_cipher_name(s), argv[1]));
     assert(SSL_get_verify_result(s) == X509_V_OK && !SSL_get0_peer_certificate(s) == !!legacy);
     assert(!strcmp(SSL_get_servername(s,TLSEXT_NAMETYPE_host_name),"alpha.test"));

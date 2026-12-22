@@ -9,7 +9,7 @@
 | Password authentication | SCRAM exchange, channel binding and grammar [RFC 5802 §§3, 5–7](https://www.rfc-editor.org/rfc/rfc5802#section-3), SHA-256 [RFC 7677 §3](https://www.rfc-editor.org/rfc/rfc7677#section-3) and SASLprep [RFC 4013 §2](https://www.rfc-editor.org/rfc/rfc4013#section-2). TLS-6 specifies the accepted PostgreSQL profile. |
 | Secret MAC, derivation and encryption | HMAC (RFC 2104 §2), JWS HMAC (RFC 7518 §3.2), HKDF (RFC 5869 §2), Argon2id (RFC 9106 §3), ChaCha20-Poly1305 (RFC 8439 §2.8) and AES-GCM (NIST SP 800-38D §§5–8, 2007 edition). |
 | Keys, signatures and certificates | PKCS#8 (RFC 5958 §2), Ed25519 (RFC 8032 §5.1 and RFC 8410 §§3, 7), ECPrivateKey (RFC 5915 §3), deterministic ECDSA (RFC 6979 §3), JWS ECDSA (RFC 7518 §3.4), RSA (RFC 8017 §8 and Appendix A.1.1) and ML-DSA-65 (FIPS 204 Algorithms 2, 3 and 6 to 8, with the seed-form private key of RFC 9881 §6). X.509 uses RFC 5280 §4.1 and RFC 3279 §2.2.3. WebRTC fingerprints use RFC 8122 §5. |
-| Key agreement | X25519 (RFC 7748 §§5, 6.1) and SEC 1, edition 2.0, §§2.3.3, 3.3.1 (uncompressed P-256 point and shared coordinate). |
+| Key agreement | X25519 (RFC 7748 §§5, 6.1) and SEC 1, edition 2.0, §§2.3.3, 3.3.1 (uncompressed P-256 or P-384 point and shared coordinate). |
 | Credential request encodings | The form byte encode set in [WHATWG URL §§1.3, 5.2](https://url.spec.whatwg.org/review-drafts/2026-08/#application-x-www-form-urlencoded-percent-encode-set) for secret insertions. STS uses RFC 3986 §§2.1, 2.3 for field values and the STS API version pinned in TLS-7. |
 | Packet keys | TLS-8 pins the schedules for TLS, DTLS, QUIC v1, SRTP and SFrame, including the multipath draft and SRTP erratum. |
 
@@ -31,7 +31,7 @@ These are the defaults for the profile. TLS-7 gives the endpoint override syntax
 | Credential reply and web identity token size limit | 64 KiB |
 | IMDS address and port | `169.254.169.254:80` |
 | STS endpoint and trust | `sts.amazonaws.com:443`, system roots |
-| Host P-256 generation candidate limit | 100 |
+| Host P-256 and P-384 generation candidate limit | 100 |
 | Initial credential key ID and token buffer sizes | 128 and 4,096 bytes |
 | SFrame import base-key length limit | 64 bytes |
 | SFrame KID block bit limit | 16 |
@@ -82,6 +82,13 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
   or ChaCha20-Poly1305. It requires the extended master secret (RFC 7627 §5.2). It refuses
   a TLS 1.2 ServerHello whose random ends in a downgrade sentinel (RFC 8446 §4.1.3), and
   every renegotiation.
+- **Groups.** The client offers X25519, P-256 and P-384, and sends no P-384 share in its first
+  ClientHello. A server that takes only P-384 asks for one with a HelloRetryRequest (RFC 8446
+  §4.1.4), which costs a round trip. The client answers one such request. It fails with
+  `Tls(Protocol(0))` when the request names a group that the client did not offer or had
+  already sent a share for, when a second one follows, or when the ServerHello then changes
+  the suite. Under TLS 1.2 the server names the group in its ServerKeyExchange, with no
+  retry.
 - **Trust.** `System` uses the host's root store. On Linux and macOS the OS provider
   loads it once per run, at the first `System` handshake. `Roots(b)` trusts exactly the
   certificates in the PEM bundle `b`, and the host store is not used. On iOS `System` is
@@ -910,8 +917,9 @@ result is again `Invalid` or `Tls(Key)` and nothing is released. The blinding an
 salt are not drawn from the program's `Random`. Time and memory addresses depend on the DER
 lengths of the key's integers, `n` and `e`, and on no other part of the key.
 
-These RSA private-key operations have not been externally audited. Until they are, Hirsel
-makes no production or 1.0 security claim for them.
+These RSA private-key operations, and P-384 key generation and agreement
+([TLS-8](#tls-8-packet-ciphers-and-key-agreement)), have not been externally audited. Until
+they are, Hirsel makes no production or 1.0 security claim for them.
 
 Wrapping and unwrapping pass the replay point
 ([CAP-8](capabilities.md#cap-8-the-replay-point)). Signing follows TLS-8's rule
@@ -1785,7 +1793,7 @@ pub opaque resource type Schedule
 pub opaque resource type Sealer
 pub opaque resource type Opener
 pub opaque resource type HeaderMask
-pub type Group = X25519 | P256
+pub type Group = X25519 | P256 | P384
 pub type Side = Client | Server
 pub type Suite13 = Aes128GcmSha256 | Aes256GcmSha384 | ChaCha20Poly1305Sha256
 pub type Suite12 = Aes128GcmSha256 | Aes256GcmSha384 | ChaCha20Poly1305Sha256
@@ -1866,20 +1874,22 @@ its charges stay with the limits that admitted them.
 
 **Key agreement.** `secret.key_share(r, g, mut public)` generates an ephemeral private key
 for `g` and appends its public key to the spare of `public`. For X25519 that is 32 bytes
-([RFC 7748 §6.1](https://www.rfc-editor.org/rfc/rfc7748#section-6.1)). For P-256 it is the
-65-byte uncompressed SEC 1 point. The private key stays in run-owned memory. A share is used
-by exactly one of `tls13`, `dtls12` and `secret.agree`, which consumes it. No operation
+([RFC 7748 §6.1](https://www.rfc-editor.org/rfc/rfc7748#section-6.1)). For P-256 and
+P-384 it is the uncompressed SEC 1 point, 65 or 97 bytes. The private key stays in run-owned
+memory. A share is used by exactly one of `tls13`, `dtls12` and `secret.agree`, which consumes it. No operation
 returns the agreed value as bytes: `agree` (below) holds it as a `Secret[Bytes]`. The results, in
 this order:
 
 - `Capacity(c)` before issue when `public`'s spare is shorter than the public key, with its
   length as `requested`.
-- `Capacity(c)` before issue when the current limit refuses the share's 64 bytes.
+- `Capacity(c)` before issue when the current limit refuses the share's 64 bytes, or 80 for
+  P-384.
 - The share.
 
-Agreement uses RFC 7748 §6.1 for X25519 and the 32-byte product X coordinate of
-SEC 1 v2 §3.3.1 for P-256. A bad peer key delivers `Invalid` and consumes the share.
-X25519 requires a 32-byte peer key and a nonzero result. P-256 requires an
+Agreement uses RFC 7748 §6.1 for X25519 and the product X coordinate of SEC 1 v2 §3.3.1 for
+P-256 (32 bytes) and P-384 (48 bytes). A bad peer key delivers `Invalid` and consumes the
+share.
+X25519 requires a 32-byte peer key and a nonzero result. P-256 and P-384 require an
 uncompressed point on the curve other than infinity. The caller chooses the peer
 key. Authentication requires the library's signature and Finished checks.
 
@@ -1903,19 +1913,20 @@ can complete decapsulation. The peers authenticate the exchange with Finished.
 [RFC 10024 §4](https://www.rfc-editor.org/rfc/rfc10024#section-4)
 
 **Agreed secrets.** `secret.agree(take k, peer, uses)` agrees the share `k` with `peer`, as a
-schedule constructor does, and designates the 32-byte agreed value as a `Secret[Bytes]` under
+schedule constructor does, and designates the agreed value, 48 bytes for P-384 and 32 for
+the other groups, as a `Secret[Bytes]` under
 `uses`. It is for protocols that key their own records from an ECDH value, such as Web Push
 ([RFC 8291](https://www.rfc-editor.org/rfc/rfc8291)), which derives its content key with
-`derive_hkdf_sha256` and seals with `aead_seal`. Both groups agree, by the rules above.
+`derive_hkdf_sha256` and seals with `aead_seal`. Every group agrees, by the rules above.
 `uses` holds what a derived secret may ([TLS-5](#tls-5-secrets), the derivation child set:
 `mac`, `kdf`, `digest`, `aead` and `open` uses, and no `tls_send`), parsed as every issuing
 call parses it. The share is consumed whatever the result: a refusal before issue drops it
-and refunds its 64. The results, in this order:
+and refunds its charge. The results, in this order:
 
 - `Invalid` before issue when `uses` does not parse or holds a use outside that set.
 - The work steps of the share's group (charge and steps, below), before issue.
-- `Capacity(c)` before issue when the current limit refuses the Secret's 64 bytes and the
-  registry entry's 48, with their sum, 112, as `requested`.
+- `Capacity(c)` before issue when the current limit refuses the Secret's 64 bytes, or 80 for P-384,
+  and the registry entry's 48, with their sum, 112 or 128, as `requested`.
 - `Invalid` as a delivery for a bad peer key.
 - `Denied` as a delivery when the agreements registry (below) holds the agreed value for
   either side.
@@ -1977,6 +1988,7 @@ program. A host draw comes from `host.random`'s source, and a virtual stream nev
 | --- | --- | --- |
 | `key_share(X25519)` | fresh host private key | one 32-byte draw interpreted under RFC 7748 §5 |
 | `key_share(P256)`, `sign_key(P256)` | fresh host private key | successive 32-byte big-endian candidates until `1 <= k < n` (group order), without a retry limit |
+| `key_share(P384)` | fresh host private key | the P-256 rule with 48-byte candidates and the P-384 order |
 | `sign_key(Ed25519)`, `sign_key(MlDsa65)` | 32 fresh host bytes, the RFC 8032 secret key or `ξ` | one 32-byte draw, used as the secret key or `ξ` as it is |
 | `sign(Ed25519)`, `sign(Rs256)` | no draw | no draw |
 | `sign(P256)` | fresh host randomness | no draw, deterministic ECDSA ([RFC 6979 §3](https://www.rfc-editor.org/rfc/rfc6979#section-3)) with the same fixed-width signature |
@@ -1984,7 +1996,7 @@ program. A host draw comes from `host.random`'s source, and a virtual stream nev
 
 **Host random failure.** A host random operation fills the requested positive
 capacity or ends the run. Terminal failures include a source read error,
-including after a partial read, exhausting the host P-256 generation candidate
+including after a partial read, exhausting the host generation candidate
 limit, a randomness failure initializing the nonce key after validating a
 P-256 document, and a randomness failure signing with that key.
 A terminal provider failure stops the run with a diagnostic naming the operation
@@ -2027,7 +2039,7 @@ a stage the operation does not take (the kind table, below); `Spent` for a retir
 `Issued` for a repeated issue; `Capacity(c)` for a refused admission. The imports check
 their designation first and keep their own order (imports, below). Once these checks pass,
 `tls13` and `dtls12` **consume the share**: every later result is a delivery, the share is
-gone, and its 64 bytes are refunded. The peer key is checked next. A peer key that is not
+gone, and its charge is refunded. The peer key is checked next. A peer key that is not
 valid, whatever its length, is `Invalid` as a delivery (key agreement, above); a peer key's
 length is never a refusal before issue. Then the agreement registry (sender ownership,
 below) can give `Issued` as a delivery. Each delivered refusal refunds the schedule's and
@@ -2504,7 +2516,7 @@ construction refunds everything it admitted before it returns.
 
 | item | admits | refunded |
 | --- | --- | --- |
-| `KeyShare` | 64 | at drop, or when a constructor consumes the share after schedule admission. A pre-issue refusal returns the charged share |
+| `KeyShare` | `round_up_8(len + 32)`, `len` being the private key's length: 64, or 80 for P-384 | at drop, or when a constructor consumes the share after schedule admission. A pre-issue refusal returns the charged share |
 | `Schedule` (each constructor and `srtp`) | 512 | at drop |
 | `AgreementKey` | 128 | at drop |
 | agreement registry entry (`tls13`, `dtls12`, `agree`, `agree_with`) | 48, together with the schedule or the agreed Secret | when the entry retires, possibly after schedule drop. A refused construction refunds it at once |
@@ -2512,7 +2524,7 @@ construction refunds everything it admitted before it returns.
 | a ledger entry (each issued sealer) | 16 | when its ledger retires |
 | `Sealer`, `Opener` | 1024 | at drop |
 | `HeaderMask` | 512 | at drop |
-| an agreed Secret (`agree`) | 64, `round_up_8(32 + 32)` | when its last designation is released (TLS-5). A refused agreement refunds it at once |
+| an agreed Secret (`agree`) | `round_up_8(len + 32)`, `len` being the agreed value's length: 64, or 80 for P-384 | when its last designation is released (TLS-5). A refused agreement refunds it at once |
 | a `sign_key` or `sign_key_from_seed` document | `round_up_8(len + 32)`, `len` being the document's length: 48 for Ed25519, 138 for P-256, 54 for ML-DSA-65 | when its last designation is released (TLS-5) |
 | the AAD scratch | `len(buf span) + len(extra)` | at the call's return |
 
@@ -2608,7 +2620,7 @@ including through `open_into`. Credential-bearing recordings are opt-in and
 owner-readable. [Credential recordings](../recording.md#credentials).
 
 **Timing.** Payload cryptography, PRFs, tag and Finished comparisons, and
-X25519 and P-256 scalar multiplication run in constant time with respect to
+X25519, P-256 and P-384 scalar multiplication run in constant time with respect to
 secret values. So do RSA private-key operations, except for the DER lengths of the
 key's integers (TLS-5). All supported CPU paths produce the same bytes.
 
@@ -2667,9 +2679,12 @@ SCTP uses [`crc32c.update`](../../core/std/api/crc32c.md).
   Appendix A's `as_private`, `key_share(P256)` gives its `as_public`. `agree` with its
   `ua_public`, then `derive_hkdf_sha256` of the Secret to the IKM and of the IKM to the CEK,
   seals its plaintext under its `NONCE` to its ciphertext. *Oracle:* RFC 8291 Appendix A.
-- **`wycheproof_p256_ecdh`.** It catches a P-256 peer key accepted off the curve. `agree`
-  gives `Invalid` for every invalid peer point in the Wycheproof P-256 ECDH corpus.
-  *Oracle:* Wycheproof.
+- **`wycheproof_p256_ecdh`, `wycheproof_p384_ecdh`.** They catch a peer key accepted off the
+  curve and a wrong agreed value. `agree` gives `Invalid` for every invalid peer point in the
+  curve's Wycheproof ECDH corpus and the listed value for every valid one. *Oracle:*
+  Wycheproof.
+- **`cavp_p256_ecdh`, `cavp_p384_ecdh`.** They catch a wrong public key or agreed value.
+  *Oracle:* the 25 NIST ECC CDH cases of each curve.
 
 **Laws.**
 
@@ -2770,8 +2785,9 @@ name the program chooses whether to decline or to serve a default certificate.
   served.
 - **Key.** `key` is a `Secret[Bytes]` whose policy holds `tls_serve` (TLS-5). Its bytes are a
   PKCS#8 private key of one of TLS-5's signing kinds other than ML-DSA-65. An RSA key follows
-  TLS-5's rules for RSA private keys. **RSA private-key operations have not been externally
-  audited and carry no production or 1.0 security claim until they are.** The server offers
+  TLS-5's rules for RSA private keys. **RSA private-key operations, and P-384 key generation
+  and agreement, have not been externally audited and carry no production or 1.0 security
+  claim until they are.** The server offers
   no ML-DSA signature scheme, so an ML-DSA-65 key gives `Tls(Key)`. Its public half must be
   the leaf's subject public key. Under RFC 8446 §4.2.3 the supported signatures are `ed25519`,
   `ecdsa_secp256r1_sha256` and RSA-PSS-RSAE with SHA-512, SHA-384 or SHA-256,

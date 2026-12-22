@@ -443,6 +443,8 @@ static void legacy_peer(Word ctx, char **args, int presenting, Word error, Word 
     assert(waitpid(pid, &status, 0) == pid && status == 0);
 }
 
+static const struct { char *name; Word id; } public_groups[] = {{"X25519", 29}, {"P-256", 23}, {"P-384", 24}};
+
 static void check_legacy(Word ctx) {
     static const struct { char *name; Word suite, limit; } suites[] = {
         {"ECDHE-ECDSA-AES128-GCM-SHA256", 0xc02b, 262067}, {"ECDHE-RSA-AES128-GCM-SHA256", 0xc02f, 262067},
@@ -456,12 +458,12 @@ static void check_legacy(Word ctx) {
     };
     char *args[] = {"./tls_request", 0, 0, 0, 0, "alpha", "SHA256", "", "none", NULL};
     assert(!setenv("SSL_CERT_FILE", "signature-ca.pem", 1));
-    for (int i = 0; i < 12; i++) {
+    for (int i = 0; i < 18; i++) {
         int row = i % 6;
         args[1] = suites[row].name;
-        args[2] = i < 6 ? "X25519" : "P-256";
+        args[2] = public_groups[i / 6].name;
         memcpy(args + 3, leaves[(row / 2 + i / 6) % 3][row & 1], 2 * sizeof *args);
-        legacy_peer(ctx, args, 0, 0, suites[row].suite, i < 6 ? 29 : 23, suites[row].limit);
+        legacy_peer(ctx, args, 0, 0, suites[row].suite, public_groups[i / 6].id, suites[row].limit);
     }
     args[2] = "X25519";
     for (int rsa = 0; rsa < 2; rsa++) {
@@ -511,7 +513,9 @@ static void check_signatures(Word ctx) {
         memcpy(args + 5, issuers[i], sizeof *issuers);
         ca_hash = issuers[i][1];
         args[8] = "none";
-        openssl_peer(ctx, SIGNED, 29, args);
+        args[2] = i == 7 ? "P-384" : "X25519";
+        openssl_peer(ctx, SIGNED, i == 7 ? 24 : 29, args);
+        args[2] = "X25519";
         args[8] = "chain";
         bad_peer = TLS(1024);
         openssl_peer(ctx, BAD_PEER, 29, args);
@@ -569,10 +573,9 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         assert(!j.status && !j.kind && !j.causes && done);
         if (scenario == BAD_SIGNATURE) leaf[cert.len-1] ^= 1;
     }
-    for (int i = 0; i < PUBLIC_SUITES * 2; i++) {
-        int p256 = i >= PUBLIC_SUITES;
-        char *args[] = {"./tls_request", (char *)public_suites[i % PUBLIC_SUITES], p256 ? "P-256" : "X25519", NULL};
-        openssl_peer(ctx, PRESENT, p256 ? 23 : 29, args);
+    for (int i = 0; i < PUBLIC_SUITES * 3; i++) {
+        char *args[] = {"./tls_request", (char *)public_suites[i % PUBLIC_SUITES], public_groups[i / PUBLIC_SUITES].name, NULL};
+        openssl_peer(ctx, PRESENT, public_groups[i / PUBLIC_SUITES].id, args);
     }
     check_signatures(ctx);
     check_legacy(ctx);
