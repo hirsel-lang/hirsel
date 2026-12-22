@@ -80,6 +80,9 @@ per-path host TCP defaults: the native host keeps only mandatory security and ad
 invariants (`IPV6_V6ONLY = 1` on IPv6 sockets, `SO_REUSEADDR = 1` on listeners, and
 `SO_NOSIGPIPE = 1` on Darwin). Every caller-visible TCP option—including `nodelay` and
 `notsent_lowat`—is governed solely by `TcpOptions` and `host.tcp_set_option`.
+`std.websocket.connect_with` takes the same `TcpOptions` for a `ws` or `wss` client and
+applies them through `host.connect_with`, before TLS or the opening sends a byte.
+`std.websocket.connect` passes `net.tcp_defaults()`.
 
 `host.accept` and `host.accept_unix` return `Exhausted` when the host has no descriptor,
 memory, or `host.tcp.kernel_bytes` allowance for the next connection (`EMFILE`, `ENFILE`,

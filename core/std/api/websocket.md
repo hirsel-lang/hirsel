@@ -149,6 +149,7 @@ pub opaque type Session: send
 pub fn open(take input: ReadHalf, take output: WriteHalf, take opening: Offer, clock: Clock, deadline: u64) -> Result[Opened, Error] waits
 pub fn open_sealed(take input: ReadHalf, take output: WriteHalf, take opening: Offer, take token: Secret[Bytes], clock: Clock, deadline: u64) -> Result[Opened, Error] waits
 pub fn connect(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, deadline: u64) -> Result[(Session, Option[String]), Error] waits
+pub fn connect_with(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, opts: TcpOptions, deadline: u64) -> Result[(Session, Option[String]), Error] waits
 pub fn post(mut session: Session, kind: Kind, payload: Bytes, random: Random) -> Result[(), Error]
 pub fn flush(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error] waits
 pub fn send(mut session: Session, kind: Kind, payload: Bytes, clock: Clock, random: Random, deadline: u64) -> Result[(), Error] waits
@@ -182,6 +183,12 @@ A name with no address is `NoAddress`.
 One `deadline` covers lookup, TCP, TLS and the opening.
 `connect` returns the session and the server's selected protocol.
 
+`connect_with` is `connect` with `opts` on the TCP socket, in the sense of `host.connect_with`.
+They apply before TLS or the opening sends a byte, and `connect` passes `net.tcp_defaults()`.
+`notsent_lowat` bounds the data the kernel holds unsent, which keeps queued frames short on a slow or lossy path.
+An option the grant, host or a tape recording refuses is `Network` with the cause that [NET-1a](../../../docs/spec/net.md#net-1a-socket-option-allowance-timestamp-and-info-contract) names.
+`wss` refuses `stamps`.
+
 `Config.max_payload` bounds each frame and each reassembled message.
 It must be a power of two of at least 128, so every control frame fits.
 Otherwise `connect` gives `InvalidFrame(1009)`.
@@ -213,15 +220,15 @@ A protocol error sends Close with its status, releases the stream and is `Protoc
 EOF without Close is `UnexpectedEof`.
 After the stream is released, calls are `Closed`.
 
-- **Authority.** `connect` needs a `Net` with a `Connect` rule for the destination, a `Resolve` rule for a name, and a `Tls` rule for `wss`.
-  `connect`, `send` and `receive` read `Clock` and draw from `Random`.
+- **Authority.** `connect` and `connect_with` need a `Net` with a `Connect` rule for the destination, a `Resolve` rule for a name, and a `Tls` rule for `wss`.
+  `connect`, `connect_with`, `send` and `receive` read `Clock` and draw from `Random`.
   `post` draws from `Random` and `flush` reads `Clock`.
   `open` reaches only the halves it is given and `Clock`.
 
 ## Client laws
 
 Opening cases sit in `core/std/tests/websocket_upgrade.hirsel`.
-The session case sits in `core/std/tests/websocket_client.hirsel`.
+The session and socket option cases sit in `core/std/tests/websocket_client.hirsel`.
 The `post` and `flush` cases sit in `core/std/tests/websocket_post.hirsel`.
 
 | Law | Bug it catches | Oracle |
@@ -236,4 +243,5 @@ The `post` and `flush` cases sit in `core/std/tests/websocket_post.hirsel`.
 | **WC6** failed flush | a session used again after its frame was cut | After a reset every call is `Closed` and the script sees no write. |
 | **WC7** stalled peer, plain and TLS | a frame lost or repeated between partial writes, or true returned while TLS holds ciphertext | A peer that stops reading, then resumes, reads every posted frame whole, and nothing is left when `flush` is true. |
 | **WC8** cancelled flush, plain and TLS | a frame following a cut one after cancellation, or a cancelled flush reported as done | The peer reads whole frames, one cut frame, then the end of the stream. |
+| **WC9** socket options, ws and wss | `opts` dropped, or set only after the connection opened | The accepting peer's kernel reports the receive window the client advertised: at most 16384 bytes with `recv_bytes: 8192`, more with `connect`. |
 | **websocket_over_tls** wss | `open` over TLS halves losing the upgrade or the echo | `tls.connect` then `wsock.client`, which runs `open`, against `tls.accept`; the client reads back its own bytes. |
