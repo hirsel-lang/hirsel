@@ -143,13 +143,29 @@ fn sd_section(image: Bytes, want: String) -> Option[(u64, u64, u64)] {
 }
 
 fn sd_compile() -> Result[(Bytes, Bytes, u64, u64, standalone.ImageDebug), ()] {
+    let (take image, take shell, take d) = sd_image(SD_SOURCE)?
+    let mut twice: Option[(u64, u64)] = None
+    for f in d.functions {
+        if f.name == "/guest/twice" {
+            assert(twice == None)
+            twice = Some((f.start, f.len))
+            assert(f.file != 0 && string.ends_with(d.files[f.file - 1], "guest.hirsel"))
+        }
+    }
+    let Some((start, len)) = twice else {
+        return Error(())
+    }
+    Ok((take image, take shell, start, len, take d))
+}
+
+fn sd_image(text: String) -> Result[(Bytes, Bytes, standalone.ImageDebug), ()] {
     let shell = sd_noted_shell()
     let Ok(read) = standalone.read_shell(member.X86_64Linux, shell) else {
         return Error(())
     }
     let pin = st_pin_for(read, None, 67108864)
     // The empty std unit brings the std package, and with it std.codec, into the read.
-    let raw: Bytes = clone(string.as_bytes(SD_SOURCE))
+    let raw: Bytes = clone(string.as_bytes(text))
     let end = list.len(raw)
     let Ok(
         take read_m,
@@ -170,18 +186,7 @@ fn sd_compile() -> Result[(Bytes, Bytes, u64, u64, standalone.ImageDebug), ()] {
         return Error(())
     }
     let d = standalone.debug_info(m, c, s, link, list.len(native.entry_prefix()))
-    let mut twice: Option[(u64, u64)] = None
-    for f in d.functions {
-        if f.name == "/guest/twice" {
-            assert(twice == None)
-            twice = Some((f.start, f.len))
-            assert(f.file != 0 && string.ends_with(d.files[f.file - 1], "guest.hirsel"))
-        }
-    }
-    let Some((start, len)) = twice else {
-        return Error(())
-    }
-    Ok((take image, take shell, start, len, take d))
+    Ok((take image, take shell, take d))
 }
 
 // The image names its build ID in a read-only note segment that keeps the
@@ -833,80 +838,178 @@ fn standalone_keeps_distinct_addresses_for_equal_named_declarations() -> Result[
     Ok(())
 }
 
-// Inspect the abbreviation table as well as the actual DIEs. A file index
-// of zero is invalid in DWARF 4 even if the associated line is zero too.
+// A debugging entry: its tag and depth, and the attributes it carries by number.
+type SdEntry {
+    at: u64,
+    tag: u64,
+    depth: u64,
+    values: Map[u64, u64],
+}
+
+fn sd_value(e: SdEntry, attribute: u64) -> u64 {
+    match map.get(e.values, attribute) {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+fn sd_entries(image: Bytes) -> Result[List[SdEntry], ()] {
+    let Some((_, abbrev, _)) = sd_section(image, ".debug_abbrev") else {
+        return Error(())
+    }
+    let Some((_, info, length)) = sd_section(image, ".debug_info") else {
+        return Error(())
+    }
+    let mut tags: Map[u64, (u64, bool, List[(u64, u64)])] = map.new()
+    let mut at = abbrev
+    loop {
+        let (id, tag_at) = sd_uleb(image, at)
+        if id == 0 {
+            break
+        }
+        let (tag, flags) = sd_uleb(image, tag_at)
+        at = flags + 1
+        let mut forms: List[(u64, u64)] = []
+        loop {
+            let (attribute, form_at) = sd_uleb(image, at)
+            let (form, next) = sd_uleb(image, form_at)
+            at = next
+            if attribute == 0 {
+                break
+            }
+            list.push(mut forms, (attribute, form))
+        }
+        map.insert(mut tags, id, (tag, image[flags] == 1, take forms))
+    }
+    let mut out: List[SdEntry] = []
+    let mut depth = 0u64
+    at = info + 11
+    while at < info + length {
+        let start = at - info
+        let (id, first) = sd_uleb(image, at)
+        at = first
+        if id == 0 {
+            assert(depth > 0)
+            depth -= 1
+            continue
+        }
+        let Some((tag, children, forms)) = map.get(tags, id) else {
+            return Error(())
+        }
+        let mut values: Map[u64, u64] = map.new()
+        for (attribute, form) in forms {
+            let (value, next) = match form {
+                0x01 | 0x07 => (sd_word(image, at, 8), at + 8),
+                0x06 | 0x0E | 0x13 | 0x17 => (sd_word(image, at, 4), at + 4),
+                0x08 => (at, sd_cstr_end(image, at) + 1),
+                0x0B => (sd_word(image, at, 1), at + 1),
+                0x0F => sd_uleb(image, at),
+                _ => return Error(()),
+            }
+            at = next
+            map.insert(mut values, attribute, value)
+        }
+        list.push(mut out, SdEntry(at: start, tag: tag, depth: depth, values: take values))
+        if children {
+            depth += 1
+        }
+    }
+    assert(depth == 0)
+    Ok(take out)
+}
+
+fn sd_name(image: Bytes, e: SdEntry) -> Result[String, ()] {
+    let Some((_, strings, _)) = sd_section(image, ".debug_str") else {
+        return Error(())
+    }
+    let at = strings + sd_value(e, 0x03)
+    let name = string.from_utf8(clone(list.slice(image, at, sd_cstr_end(image, at)))) ?=> |_| ()
+    Ok(take name)
+}
+
+// A file index of zero is invalid in DWARF 4 even if the associated line is zero too.
 @test
 fn generated_subprograms_omit_declarations_and_keep_their_address_ranges() -> Result[(), ()] {
     let (image, _, _, _, d) = sd_compile()?
     let Some((text, _, _)) = sd_section(image, ".text.hirsel") else {
         return Error(())
     }
-    let Some((_, abbrev, size)) = sd_section(image, ".debug_abbrev") else {
-        return Error(())
-    }
-    let Some((_, info, length)) = sd_section(image, ".debug_info") else {
-        return Error(())
-    }
-    let Some((_, strings, _)) = sd_section(image, ".debug_str") else {
-        return Error(())
-    }
-    let mut at = abbrev
-    for code in 1u64 .. 4 {
-        let (id, tag_at) = sd_uleb(image, at)
-        let (tag, flags) = sd_uleb(image, tag_at)
-        assert(id == code)
-        if code != 1 {
-            assert(tag == 0x2E && image[flags] == 0)
-        }
-        at = flags + 1
-        let mut attributes: List[(u64, u64)] = []
-        loop {
-            let (attr, form_at) = sd_uleb(image, at)
-            let (form, next) = sd_uleb(image, form_at)
-            at = next
-            if attr == 0 {
-                assert(form == 0)
-                break
-            }
-            list.push(mut attributes, (attr, form))
-        }
-        if code != 1 {
-            let mut expected: List[(u64, u64)] = [(0x03, 0x0E), (0x11, 0x01), (0x12, 0x06)]
-            if code == 2 {
-                list.push(mut expected, (0x3A, 0x0F))
-                list.push(mut expected, (0x3B, 0x0F))
-            }
-            assert(attributes == expected)
-        }
-    }
-    assert(at + 1 == abbrev + size && image[at] == 0)
-    assert(sd_word(image, info + 4, 2) == 4 && image[info + 11] == 1)
-    at = info + 12
-    for _ in 0u64 .. 3 {
-        at = sd_cstr_end(image, at) + 1
-    }
-    at += 20
+    let mut placed = 0u64
     let mut generated = false
     let mut declared = false
-    for f in d.functions {
-        let (code, name_at) = sd_uleb(image, at)
-        let name = strings + sd_word(image, name_at, 4)
-        assert(list.slice(image, name, sd_cstr_end(image, name)) == string.as_bytes(f.name))
-        assert(sd_word(image, name_at + 4, 8) == text + f.start)
-        assert(sd_word(image, name_at + 12, 4) == f.len)
-        at = name_at + 16
+    for e in sd_entries(image)? {
+        if e.tag != 0x2E || !map.contains(e.values, 0x11u64) {
+            continue
+        }
+        let f = view d.functions[placed]
+        placed += 1
+        assert(sd_name(image, e)? == f.name && e.depth == 1)
+        assert(sd_value(e, 0x11) == text + f.start && sd_value(e, 0x12) == f.len)
+        assert(map.contains(e.values, 0x3Au64) == (f.file != 0))
+        assert(map.contains(e.values, 0x3Bu64) == (f.file != 0))
         if f.file == 0 {
-            assert(code == 3)
             generated = true
         } else {
-            assert(code == 2)
-            let (file, line_at) = sd_uleb(image, at)
-            let (line, next) = sd_uleb(image, line_at)
-            assert(file == f.file && file <= list.len(d.files) && line == f.line && line > 0)
-            at = next
+            assert(sd_value(e, 0x3A) == f.file && f.file <= list.len(d.files))
+            assert(sd_value(e, 0x3B) == f.line && f.line > 0)
             declared = true
         }
     }
-    assert(generated && declared && at + 1 == info + length && image[at] == 0)
+    assert(generated && declared && placed == list.len(d.functions))
+    Ok(())
+}
+
+// The machine code of a call replaced by its callee's body maps to the callee's
+// lines, inside an entry that names the callee and the line of the call.
+@test
+fn embedded_calls_keep_their_own_lines_and_name_the_call() -> Result[(), ()] {
+    let src =
+        #|fn divide(a: u64, b: u64) -> u64 {
+        #|    a / b
+        #|}
+        #|
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let mut total = 7u64
+        #|    for i in 1u64 .. 9 {
+        #|        total = total + 100
+        #|        total = divide(total, i)
+        #|    }
+        #|    assert(total > 0)
+        #|    Ok(())
+        #|}
+        #|
+    let (image, _, _) = sd_image(src)?
+    let entries = sd_entries(image)?
+    let mut inside: List[(u64, u64)] = []
+    let mut whole = (0u64, 0u64)
+    for e in entries {
+        let low = sd_value(e, 0x11)
+        if e.tag == 0x2E && low != 0 && sd_name(image, e)? == "/guest/main" {
+            whole = (low, low + sd_value(e, 0x12))
+        }
+        if e.tag != 0x1D {
+            continue
+        }
+        for body in entries {
+            if body.at == sd_value(e, 0x31) && sd_name(image, body)? == "/guest/divide" {
+                assert(sd_value(body, 0x3B) == 1 && sd_value(e, 0x59) == 9)
+                assert(whole.0 <= low && low + sd_value(e, 0x12) <= whole.1)
+                list.push(mut inside, (low, low + sd_value(e, 0x12)))
+            }
+        }
+    }
+    let mut quotient = false
+    let mut sum = false
+    for pc in whole.0 .. whole.1 {
+        let (_, line) = sd_line_at(image, pc)?
+        let mut embedded = false
+        for (low, high) in inside {
+            embedded = embedded || low <= pc && pc < high
+        }
+        assert(embedded == (line < 5))
+        quotient = quotient || line == 2
+        sum = sum || line == 8
+    }
+    assert(quotient && sum)
     Ok(())
 }
