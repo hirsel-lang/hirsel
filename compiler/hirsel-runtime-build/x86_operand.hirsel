@@ -1,0 +1,1296 @@
+// A scalar that needs no code before its use.
+type Operand: plain + key = Fixed(u64) | Slot(u64)
+
+// The largest displacement folded into an address.
+const REACH: u64 = 0x7fffffff
+
+// Work, in operators, that a call to a private leaf may expand to.
+const LEAF_COST: u64 = 16
+
+fn sign_extends(v: u64) -> bool {
+    v < 0x80000000 || v >= 0xffffffff80000000
+}
+
+fn short_extends(v: u64) -> bool {
+    v < 0x80 || v >= 0xffffffffffffff80
+}
+
+fn low8(v: u64) -> u8 {
+    int.narrow(v & 255)
+}
+
+fn low32(v: u64) -> u32 {
+    int.narrow(v & 0xffffffff)
+}
+
+fn rex(mut code: Bytes, wide: bool, reg: u8, base: u8, always: bool) {
+    let mut b = 0x40u8
+    if wide {
+        b += 8
+    }
+    if reg >= 8 {
+        b += 4
+    }
+    if base >= 8 {
+        b += 1
+    }
+    if b != 0x40 || always {
+        list.push(mut code, b)
+    }
+}
+
+// The address [rbp - 8 - slot * 8].
+fn slot_field(mut code: Bytes, reg: u8, slot: u64) {
+    let back = 8 + slot * 8
+    if back <= 128 {
+        list.push(mut code, 0x45 + (reg % 8) * 8)
+        list.push(mut code, low8(256 - back))
+    } else {
+        list.push(mut code, 0x85 + (reg % 8) * 8)
+        list.put_word_le(mut code, -int.narrow::[u64, i32](back))
+    }
+}
+
+fn slot_op(mut code: Bytes, op: Bytes, reg: u8, slot: u64) {
+    rex(mut code, true, reg, 0, true)
+    list.append(mut code, op)
+    slot_field(mut code, reg, slot)
+}
+
+fn set_register(mut code: Bytes, reg: u8, v: u64) {
+    if v == 0 {
+        rex(mut code, false, reg, reg, false)
+        list.push(mut code, 0x31)
+        list.push(mut code, 0xc0 + (reg % 8) * 9)
+    } else if v <= 0xffffffff {
+        rex(mut code, false, 0, reg, false)
+        list.push(mut code, 0xb8 + reg % 8)
+        list.put_word_le(mut code, low32(v))
+    } else if sign_extends(v) {
+        rex(mut code, true, 0, reg, true)
+        list.push(mut code, 0xc7)
+        list.push(mut code, 0xc0 + reg % 8)
+        list.put_word_le(mut code, low32(v))
+    } else {
+        rex(mut code, true, 0, reg, true)
+        list.push(mut code, 0xb8 + reg % 8)
+        list.put_word_le(mut code, v)
+    }
+}
+
+fn fetch(mut code: Bytes, from: Operand, reg: u8) {
+    match from {
+        Fixed(v) => set_register(mut code, reg, v),
+        Slot(slot) => restore(mut code, slot, reg),
+    }
+}
+
+// mov reg, rax
+fn from_rax(mut code: Bytes, reg: u8) {
+    if reg != 0 {
+        rex(mut code, true, 0, reg, true)
+        list.push(mut code, 0x89)
+        list.push(mut code, 0xc0 + reg % 8)
+    }
+}
+
+// The address [base + off]. `base` is never rsp, rbp or their extensions.
+fn based(mut code: Bytes, reg: u8, base: u8, off: u64) {
+    let field = (reg % 8) * 8 + base % 8
+    if off == 0 {
+        list.push(mut code, field)
+    } else if off < 128 {
+        list.push(mut code, 0x40 + field)
+        list.push(mut code, low8(off))
+    } else {
+        list.push(mut code, 0x80 + field)
+        list.put_word_le(mut code, low32(off))
+    }
+}
+
+// mov rax, [rax + off], zero extended.
+fn load_at(mut code: Bytes, width: u64, off: u64) {
+    match width {
+        8 => list.append(mut code, b"\x0f\xb6"),
+        16 => list.append(mut code, b"\x0f\xb7"),
+        32 => list.append(mut code, b"\x8b"),
+        _ => list.append(mut code, b"\x48\x8b"),
+    }
+    based(mut code, 0, 0, off)
+}
+
+fn store_op(mut code: Bytes, width: u64, op: u8, reg: u8, base: u8) {
+    if width == 16 {
+        list.push(mut code, 0x66)
+    }
+    rex(mut code, width == 64, reg, base, width == 8)
+    list.push(
+        mut code,
+        if width == 8 {
+            op
+        } else {
+            op + 1
+        },
+    )
+}
+
+// [base + off] = reg. Opcode 0x86 exchanges, which is also a full barrier.
+fn store_at(mut code: Bytes, width: u64, op: u8, reg: u8, base: u8, off: u64) {
+    store_op(mut code, width, op, reg, base)
+    based(mut code, reg, base, off)
+}
+
+// [rax + off] = from
+fn store_operand(mut code: Bytes, width: u64, op: u8, from: Operand, off: u64) {
+    if let Fixed(v) = from && op == 0x88 && (width < 64 || sign_extends(v)) {
+        store_op(mut code, width, 0xc6, 0, 0)
+        based(mut code, 0, 0, off)
+        put_immediate(mut code, width, v)
+    } else {
+        fetch(mut code, from, 6)
+        store_at(mut code, width, op, 6, 0, off)
+    }
+}
+
+fn put_immediate(mut code: Bytes, width: u64, v: u64) {
+    match width {
+        8 => list.push(mut code, low8(v)),
+        16 => list.put_word_le(mut code, int.narrow::[u64, u16](v & 0xffff)),
+        _ => list.put_word_le(mut code, low32(v)),
+    }
+}
+
+// rax += off
+fn advance(mut code: Bytes, off: u64) {
+    if off != 0 {
+        combine(mut code, source.syntax.ADD, Fixed(off))
+    }
+}
+
+// rax = rax op right, for the operators with a common encoding and for a comparison.
+fn combine(mut code: Bytes, op: u8, right: Operand) {
+    let (digit, opcode) = if op == source.syntax.ADD {
+        (0u8, 0x03u8)
+    } else if op == source.syntax.BIT_OR {
+        (1u8, 0x0bu8)
+    } else if op == source.syntax.BIT_AND {
+        (4u8, 0x23u8)
+    } else if op == source.syntax.SUB {
+        (5u8, 0x2bu8)
+    } else if op == source.syntax.BIT_XOR {
+        (6u8, 0x33u8)
+    } else {
+        (7u8, 0x3bu8)
+    }
+    match right {
+        Fixed(v) => {
+            if digit == 7 && v == 0 {
+                list.append(mut code, b"\x48\x85\xc0")
+            } else if short_extends(v) {
+                list.append(mut code, b"\x48\x83")
+                list.push(mut code, 0xc0 + digit * 8)
+                list.push(mut code, low8(v))
+            } else if sign_extends(v) {
+                list.append(mut code, b"\x48\x81")
+                list.push(mut code, 0xc0 + digit * 8)
+                list.put_word_le(mut code, low32(v))
+            } else {
+                set_register(mut code, 1, v)
+                list.push(mut code, 0x48)
+                list.push(mut code, opcode)
+                list.push(mut code, 0xc1)
+            }
+        },
+        Slot(slot) => slot_op(mut code, [opcode], 0, slot),
+    }
+}
+
+fn scale(mut code: Bytes, v: u64) {
+    if v != 0 && (v & (v - 1)) == 0 {
+        let mut bits = 0u64
+        while (v >> bits) != 1 {
+            bits += 1
+        }
+        if bits != 0 {
+            list.append(mut code, b"\x48\xc1\xe0")
+            list.push(mut code, low8(bits))
+        }
+    } else if sign_extends(v) {
+        list.append(mut code, b"\x48\x69\xc0")
+        list.put_word_le(mut code, low32(v))
+    } else {
+        set_register(mut code, 1, v)
+        list.append(mut code, b"\x48\x0f\xaf\xc1")
+    }
+}
+
+fn local_operand(frame: Frame, name: String) -> Option[(Operand, Kind, bool)] {
+    for item in frame.locals {
+        if item.name == name {
+            if let Data(_) = item.kind {
+                return None
+            }
+            if let Some(v) = item.fixed {
+                return Some((Fixed(v), item.kind, true))
+            }
+            return Some((Slot(item.slot), item.kind, !item.mutable))
+        }
+    }
+    None
+}
+
+fn literal_word(m: source.syntax.Module, n: u32, negative: bool) -> Option[(u64, Kind)] {
+    let token = source.syntax.token(m, n)
+    if token.kind == source.lex.FLOAT {
+        return None
+    }
+    if token.kind == source.lex.BOOL {
+        if negative {
+            return None
+        }
+        return Some((
+            if spelling(m, n) == "true" {
+                1u64
+            } else {
+                0u64
+            },
+            Truth,
+        ))
+    }
+    let suffix = source.number.suffix_type(m.source, token.span)
+    let ty = if suffix != 0 {
+        suffix
+    } else if negative {
+        source.number.I64
+    } else {
+        source.number.U64
+    }
+    let Ok(v) = source.number.integer(m.source, token, ty, negative) else {
+        return None
+    }
+    Some((
+        if negative {
+            int.wrapping_sub(0u64, v.magnitude)
+        } else {
+            v.magnitude
+        },
+        numeric(ty),
+    ))
+}
+
+// The operand `e` stands for, its kind and whether no later code can change it.
+fn operand(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    frame: Frame,
+    mut image: Image,
+) -> Option[(Operand, Kind, bool)] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Literal(token: n) => {
+            let (v, k) = literal_word(m, n, false)?
+            Some((Fixed(v), k, true))
+        },
+        source.syntax.Unary(op: op, operand: value, ..) if op == source.syntax.NEG => {
+            let source.syntax.Literal(token: n) = source.syntax.expr(m, value) else {
+                return None
+            }
+            let (v, k) = literal_word(m, n, true)?
+            Some((Fixed(v), k, true))
+        },
+        source.syntax.SizeOf(ty: ty, ..) => {
+            let Ok(k) = resolve(m, ty, mut image.types) else {
+                return None
+            }
+            Some((Fixed(size_of_kind(image.types, k)), Word, true))
+        },
+        source.syntax.Name(token: n) => local_operand(frame, spelling(m, n)),
+        _ => None,
+    }
+}
+
+// Evaluates one side into rax and leaves the other in the returned operand, or the
+// right one in rcx. Only an operator that commutes may find its left side there.
+fn operands(
+    m: source.syntax.Module,
+    op: u8,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[(Kind, Option[Operand]), String] {
+    if let Some((right, k, _)) = operand(m, r, frame, mut image) {
+        if expression(m, l, mut frame, mut image)? != k {
+            return Error("operand type mismatch")
+        }
+        return Ok((k, Some(right)))
+    }
+    if let Some((left, k, true)) = operand(m, l, frame, mut image) {
+        if expression(m, r, mut frame, mut image)? != k {
+            return Error("operand type mismatch")
+        }
+        if commutes(op) && !floating(k) {
+            return Ok((k, Some(left)))
+        }
+        from_rax(mut image.code, 1)
+        fetch(mut image.code, left, 0)
+        return Ok((k, None))
+    }
+    let slot = reserve(mut frame, 1)?
+    let k = expression(m, l, mut frame, mut image)?
+    save(mut image.code, slot)
+    if expression(m, r, mut frame, mut image)? != k {
+        return Error("operand type mismatch")
+    }
+    frame.slots = slot
+    if commutes(op) && !floating(k) {
+        return Ok((k, Some(Slot(slot))))
+    }
+    from_rax(mut image.code, 1)
+    restore(mut image.code, slot, 0)
+    Ok((k, None))
+}
+
+fn commutes(op: u8) -> bool {
+    op == source.syntax.ADD
+        || op == source.syntax.MUL
+        || op == source.syntax.BIT_AND
+        || op == source.syntax.BIT_OR
+        || op == source.syntax.BIT_XOR
+        || op == source.syntax.EQ
+        || op == source.syntax.NE
+}
+
+fn comparison(op: u8) -> bool {
+    op >= source.syntax.EQ && op <= source.syntax.GE
+}
+
+// The low four bits of the condition code for a comparison of `k`.
+fn condition_code(op: u8, k: Kind) -> Result[u8, String] {
+    if !integer(k) && !(k == Truth && (op == source.syntax.EQ || op == source.syntax.NE)) {
+        return Error("invalid runtime operands")
+    }
+    let codes: Bytes = if signed(k) {
+        [4, 5, 12, 14, 15, 13]
+    } else {
+        [4, 5, 2, 6, 7, 3]
+    }
+    Ok(codes[int.widen::[u8, u64](op - source.syntax.EQ)])
+}
+
+fn compare(mut code: Bytes, right: Option[Operand]) {
+    match right {
+        Some(r) => combine(mut code, source.syntax.EQ, r),
+        None => list.append(mut code, b"\x48\x39\xc8"),
+    }
+}
+
+fn arithmetic(
+    m: source.syntax.Module,
+    op: u8,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let (k, right) = operands(m, op, l, r, mut frame, mut image)?
+    let Some(with) = right else {
+        return binary(mut image.code, op, k)
+    }
+    if comparison(op) && !floating(k) {
+        let cc = condition_code(op, k)?
+        combine(mut image.code, op, with)
+        list.push(mut image.code, 0x0f)
+        list.push(mut image.code, 0x90 + cc)
+        list.append(mut image.code, b"\xc0\x0f\xb6\xc0")
+        return Ok(Truth)
+    }
+    if integer(k) {
+        let mut done = true
+        if op == source.syntax.ADD
+            || op == source.syntax.SUB
+            || op == source.syntax.BIT_AND
+            || op == source.syntax.BIT_OR
+            || op == source.syntax.BIT_XOR {
+            combine(mut image.code, op, with)
+        } else if op == source.syntax.MUL {
+            match with {
+                Fixed(v) => scale(mut image.code, v),
+                Slot(slot) => slot_op(mut image.code, b"\x0f\xaf", 0, slot),
+            }
+        } else if let Fixed(v) = with && (op == source.syntax.SHL || op == source.syntax.SHR) {
+            list.append(mut image.code, b"\x48\xc1")
+            list.push(
+                mut image.code,
+                if op == source.syntax.SHL {
+                    0xe0u8
+                } else if signed(k) {
+                    0xf8u8
+                } else {
+                    0xe8u8
+                },
+            )
+            list.push(mut image.code, low8(v & 63))
+        } else {
+            done = false
+        }
+        if done {
+            normalize(mut image.code, k)
+            return Ok(k)
+        }
+    }
+    fetch(mut image.code, with, 1)
+    binary(mut image.code, op, k)
+}
+
+// Jumps to a hole pushed on `out` when `e` is `want`, and falls through otherwise.
+fn jump_on(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    want: bool,
+    mut out: List[u64],
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[(), String] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Unary(op: op, operand: value, ..) if op == source.syntax.NOT => {
+            return jump_on(m, value, !want, mut out, mut frame, mut image)
+        },
+        source.syntax.Block(stmts: stmts, tail: Some(t), ..) if stmts.len == 0 => {
+            return jump_on(m, t, want, mut out, mut frame, mut image)
+        },
+        source.syntax.Binary(op: op, left: l, right: r, ..) => {
+            if op == source.syntax.AND || op == source.syntax.OR {
+                if want == (op == source.syntax.OR) {
+                    jump_on(m, l, want, mut out, mut frame, mut image)?
+                    return jump_on(m, r, want, mut out, mut frame, mut image)
+                }
+                let mut past: List[u64] = []
+                jump_on(m, l, !want, mut past, mut frame, mut image)?
+                jump_on(m, r, want, mut out, mut frame, mut image)?
+                for at in past {
+                    patch_forward(mut image.code, at)
+                }
+                return Ok(())
+            }
+            if comparison(op) {
+                let (k, right) = operands(m, op, l, r, mut frame, mut image)?
+                if !floating(k) {
+                    let cc = condition_code(op, k)?
+                    compare(mut image.code, right)
+                    list.push(mut image.code, 0x0f)
+                    list.push(
+                        mut image.code,
+                        0x80
+                            + (
+                                if want {
+                                    cc
+                                } else {
+                                    cc ^ 1
+                                }
+                            ),
+                    )
+                    list.push(mut out, hole(mut image.code))
+                    return Ok(())
+                }
+                if let Some(with) = right {
+                    fetch(mut image.code, with, 1)
+                }
+                let _ = fp_binary(mut image.code, op, k)?
+                list.push(mut out, boolean_jump(false, mut image.code, !want))
+                return Ok(())
+            }
+        },
+        source.syntax.Call(callee: callee, args: a, ..) => {
+            if let Some(f) = leaf(m, callee, frame, image) {
+                if option.unwrap(map.get(image.signatures, spelling(m, m.functions[f].name))).result
+                    == Truth {
+                    let base = frame.slots
+                    let mut outer = enter_leaf(m, f, a, mut frame, mut image)?
+                    jump_on(m, m.functions[f].body, want, mut out, mut frame, mut image)?
+                    frame.locals = take outer
+                    frame.slots = base
+                    return Ok(())
+                }
+            }
+        },
+        _ => (),
+    }
+    if expression(m, e, mut frame, mut image)? != Truth {
+        return Error("expected bool")
+    }
+    list.push(mut out, boolean_jump(false, mut image.code, !want))
+    Ok(())
+}
+
+// The private leaf a call names, unless a binding hides it.
+fn leaf(
+    m: source.syntax.Module,
+    callee: source.syntax.ExprId,
+    frame: Frame,
+    image: Image,
+) -> Option[u64] {
+    let source.syntax.Name(token: n) = source.syntax.expr(m, callee) else {
+        return None
+    }
+    let name = spelling(m, n)
+    if result.is_ok(lookup(frame, name, false)) {
+        return None
+    }
+    let (row, _) = named_pair(image.leaves, name)?
+    Some(row)
+}
+
+fn named_pair(values: Map[String, (u64, u64)], name: String) -> Option[(u64, u64)] {
+    if let Some(pair) = map.get(values, name) {
+        let (a, b) = pair
+        return Some((a, b))
+    }
+    None
+}
+
+// Binds a leaf's parameters in place of the caller's bindings, which are returned.
+fn enter_leaf(
+    m: source.syntax.Module,
+    row: u64,
+    a: source.syntax.Range,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[List[Local], String] {
+    let f = m.functions[row]
+    let name = spelling(m, f.name)
+    let sig = clone(option.unwrap(map.get(image.signatures, name)))
+    let count = list.len(sig.params)
+    if count != int.widen(a.len) {
+        return Error("wrong argument count for \(name)")
+    }
+    let mut inner: List[Local] = []
+    for i in 0u64 .. count {
+        let arg = m.args[int.widen::[u32, u64](a.start) + i]
+        if arg.label != source.syntax.NO_TOKEN || arg.mode != source.syntax.PLAIN {
+            return Error("expected plain positional arguments")
+        }
+        let param = spelling(m, m.params[int.widen::[u32, u64](f.params.start) + i].name)
+        let local = settle(m, arg.value, param, false, mut frame, mut image)?
+        if local.kind != sig.params[i] {
+            return Error("argument \(i) type mismatch for \(name)")
+        }
+        list.push(mut inner, take local)
+    }
+    let outer = clone(frame.locals)
+    frame.locals = take inner
+    Ok(outer)
+}
+
+// A binding of `e`. An immutable one shares the operand `e` already is.
+fn settle(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    name: String,
+    mutable: bool,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Local, String] {
+    if let Some((from, k, true)) = operand(m, e, frame, mut image) && !mutable {
+        return Ok(
+            match from {
+                Fixed(
+                    v,
+                ) => Local(name: clone(name), slot: 0, fixed: Some(v), mutable: false, kind: k),
+                Slot(
+                    slot,
+                ) => Local(name: clone(name), slot: slot, fixed: None, mutable: false, kind: k),
+            },
+        )
+    }
+    let slot = reserve(mut frame, 1)?
+    let k = expression(m, e, mut frame, mut image)?
+    if k == Void {
+        return Error("invalid runtime binding")
+    }
+    if !owned(m, e, image) {
+        snapshot(mut frame, mut image, k)?
+    }
+    save(mut image.code, slot)
+    Ok(Local(name: clone(name), slot: slot, fixed: None, mutable: mutable, kind: k))
+}
+
+// Whether an aggregate result is a buffer that only this expression writes.
+fn owned(m: source.syntax.Module, e: source.syntax.ExprId, image: Image) -> bool {
+    match source.syntax.expr(m, e) {
+        source.syntax.Block(tail: Some(t), ..) => owned(m, t, image),
+        source.syntax.If(yes: yes, no: Some(no), ..) => owned(m, yes, image) && owned(m, no, image),
+        source.syntax.Call(callee: callee, ..) => {
+            let source.syntax.Name(token: n) = source.syntax.expr(m, callee) else {
+                return false
+            }
+            match named_pair(image.leaves, spelling(m, n)) {
+                Some((row, _)) => owned(m, m.functions[row].body, image),
+                None => true,
+            }
+        },
+        _ => false,
+    }
+}
+
+// Whether `e` reads only bindings, so it means the same after a store elsewhere.
+fn pure(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        source.syntax.Literal(..) | source.syntax.SizeOf(..) | source.syntax.Name(..) => true,
+        source.syntax.Unary(operand: v, ..) => pure(m, v),
+        source.syntax.Binary(left: l, right: r, ..) => pure(m, l) && pure(m, r),
+        source.syntax.Block(stmts: s, tail: Some(t), ..) => s.len == 0 && pure(m, t),
+        source.syntax.If(
+            condition: c,
+            yes: yes,
+            no: Some(no),
+            ..,
+        ) => pure(m, c) && pure(m, yes) && pure(m, no),
+        _ => false,
+    }
+}
+
+// Evaluates an address into rax and returns its kind and the constant still to add.
+fn address(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[(Kind, u64), String] {
+    if let source.syntax.Binary(
+        op: op,
+        left: l,
+        right: r,
+        ..,
+    ) = source.syntax.expr(m, e) && op == source.syntax.ADD {
+        if let Some((Fixed(v), Word, _)) = operand(m, r, frame, mut image) && v <= REACH {
+            let (k, off) = address(m, l, mut frame, mut image)?
+            if k != Word {
+                return Error("operand type mismatch")
+            }
+            if off + v <= REACH {
+                return Ok((k, off + v))
+            }
+            advance(mut image.code, off)
+            return Ok((k, v))
+        }
+    }
+    let k = expression(m, e, mut frame, mut image)?
+    if !integer(k) && k != Truth {
+        return Error("expected integer intrinsic argument")
+    }
+    Ok((k, 0))
+}
+
+// The binding and constant an address is made of, when no later code can change either.
+fn fixed_address(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    frame: Frame,
+    mut image: Image,
+) -> Option[(u64, u64)] {
+    if let Some((Slot(slot), Word, true)) = operand(m, e, frame, mut image) {
+        return Some((slot, 0))
+    }
+    let source.syntax.Binary(op: op, left: l, right: r, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    if op != source.syntax.ADD {
+        return None
+    }
+    let (Fixed(v), Word, _) = operand(m, r, frame, mut image)? else {
+        return None
+    }
+    let (slot, off) = fixed_address(m, l, frame, mut image)?
+    if v > REACH || off + v > REACH {
+        return None
+    }
+    Some((slot, off + v))
+}
+
+fn access_width(name: String, stem: String) -> Option[u64] {
+    if !string.starts_with(name, stem) {
+        return None
+    }
+    match string.slice(name, string.byte_len(stem), string.byte_len(name)) {
+        "8" => Some(8),
+        "16" => Some(16),
+        "32" => Some(32),
+        "64" => Some(64),
+        _ => None,
+    }
+}
+
+fn known_order(order: String) -> bool {
+    order == "Relaxed"
+        || order == "Acquire"
+        || order == "Release"
+        || order == "AcqRel"
+        || order == "SeqCst"
+}
+
+// A plain or ordered load or store. None leaves the call to the general path.
+fn memory_access(
+    m: source.syntax.Module,
+    name: String,
+    start: u64,
+    count: u64,
+    order: String,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Option[Kind], String] {
+    let atomic = ordered(name)
+    if atomic && !known_order(order) {
+        return Ok(None)
+    }
+    let read = if atomic {
+        access_width(name, "atomic_load")
+    } else {
+        access_width(name, "load")
+    }
+    if let Some(width) = read {
+        if count != 1 || order == "Release" || order == "AcqRel" {
+            return Ok(None)
+        }
+        let (_, off) = address(m, m.args[start].value, mut frame, mut image)?
+        load_at(mut image.code, width, off)
+        return Ok(Some(Word))
+    }
+    let write = if atomic {
+        access_width(name, "atomic_store")
+    } else {
+        access_width(name, "store")
+    }
+    let Some(width) = write else {
+        return Ok(None)
+    }
+    if count != 2 || order == "Acquire" || order == "AcqRel" {
+        return Ok(None)
+    }
+    let op = if order == "SeqCst" {
+        0x86u8
+    } else {
+        0x88u8
+    }
+    let to = m.args[start].value
+    let value = m.args[start + 1].value
+    if let Some((from, k, _)) = operand(m, value, frame, mut image) {
+        if !integer(k) && k != Truth {
+            return Error("expected integer intrinsic argument")
+        }
+        let (_, off) = address(m, to, mut frame, mut image)?
+        store_operand(mut image.code, width, op, from, off)
+        return Ok(Some(Void))
+    }
+    let base = frame.slots
+    let (slot, off) = if let Some(known) = fixed_address(m, to, frame, mut image) {
+        known
+    } else {
+        let spill = reserve(mut frame, 1)?
+        let (_, off) = address(m, to, mut frame, mut image)?
+        save(mut image.code, spill)
+        (spill, off)
+    }
+    let k = expression(m, value, mut frame, mut image)?
+    if !integer(k) && k != Truth {
+        return Error("expected integer intrinsic argument")
+    }
+    restore(mut image.code, slot, 1)
+    store_at(mut image.code, width, op, 0, 1, off)
+    frame.slots = base
+    Ok(Some(Void))
+}
+
+type Arguments {
+    from: List[Operand],
+    kinds: List[Kind],
+    /// The argument left in rax.
+    held: Option[u64],
+}
+
+// Evaluates arguments in order. Those that need no code are read when they are placed.
+fn arguments(
+    m: source.syntax.Module,
+    start: u64,
+    count: u64,
+    holds: bool,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Arguments, String] {
+    let mut last = count
+    for i in 0u64 .. count {
+        if option.is_none(operand(m, m.args[start + i].value, frame, mut image)) {
+            last = i
+        }
+    }
+    let mut out = Arguments(from: [], kinds: [], held: None)
+    let base = reserve(mut frame, count)?
+    for i in 0u64 .. count {
+        let e = m.args[start + i].value
+        if let Some((from, k, stable)) = operand(m, e, frame, mut image) {
+            if stable || last == count || i > last {
+                list.push(mut out.from, from)
+                list.push(mut out.kinds, k)
+                continue
+            }
+        }
+        let k = expression(m, e, mut frame, mut image)?
+        if !owned(m, e, image) {
+            snapshot(mut frame, mut image, k)?
+        }
+        let mut keep = i == last && holds
+        if let Data(_) = k {
+            keep = false
+        }
+        if keep {
+            out.held = Some(i)
+        } else {
+            save(mut image.code, base + i)
+        }
+        list.push(mut out.from, Slot(base + i))
+        list.push(mut out.kinds, k)
+    }
+    Ok(take out)
+}
+
+// Frame storage for one value. The result locates it as `buffer` does.
+fn room(mut frame: Frame, size: u64) -> Result[u64, String] {
+    if size == 0 || size > 65536 {
+        return Error("invalid stack allocation")
+    }
+    frame.storage += rounded(size, 16)
+    if frame.storage > 65536 {
+        return Error("runtime frame exceeds 64 KiB")
+    }
+    Ok(frame.storage)
+}
+
+// A runtime primitive whose arguments are words.
+fn primitive(
+    m: source.syntax.Module,
+    name: String,
+    start: u64,
+    count: u64,
+    order: String,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    if let Some(k) = memory_access(m, name, start, count, order, mut frame, mut image)? {
+        return Ok(k)
+    }
+    let bottom = frame.slots
+    let clears = (name == "zero" || name == "wipe" || name == "zero_volatile") && count == 2
+    let mut extent: Option[u64] = None
+    let mut passed = count
+    if clears || name == "copy" && count == 3 {
+        if let Ok(size) = static_size(m, m.args[start + count - 1].value, mut image.types) {
+            extent = Some(size)
+            passed -= 1
+        }
+    }
+    let args = arguments(m, start, passed, true, mut frame, mut image)?
+    for k in args.kinds {
+        if !integer(k) && k != Truth {
+            return Error("expected integer intrinsic argument")
+        }
+    }
+    let system = name == "syscall"
+    if let Some(i) = args.held {
+        from_rax(
+            mut image.code,
+            if system {
+                syscall_reg(i)
+            } else {
+                argument_reg(i)
+            },
+        )
+    }
+    for i in 0u64 .. passed {
+        if args.held != Some(i) {
+            fetch(
+                mut image.code,
+                args.from[i],
+                if system {
+                    syscall_reg(i)
+                } else {
+                    argument_reg(i)
+                },
+            )
+        }
+    }
+    frame.slots = bottom
+    if system {
+        for i in count .. 7u64 {
+            set_register(mut image.code, syscall_reg(i), 0)
+        }
+    }
+    if let Some(size) = extent {
+        if clears {
+            list.append(mut image.code, b"\x31\xc0")
+            fill_fixed(mut image.code, size)
+        } else {
+            copy_fixed(mut image.code, size)
+        }
+        return Ok(Void)
+    }
+    intrinsic(mut image.code, name, count, order)
+}
+
+// Leaves an aggregate result at the address held in `dest`, and nothing useful in rax.
+fn deliver(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    dest: u64,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Block(stmts: stmts, tail: Some(t), ..) => {
+            let locals = list.len(frame.locals)
+            let base = frame.slots
+            let start: u64 = int.widen(stmts.start)
+            for i in start .. start + int.widen(stmts.len) {
+                statement(m, m.stmts[i], mut frame, mut image)?
+            }
+            let kind = deliver(m, t, dest, mut frame, mut image)?
+            list.truncate(mut frame.locals, locals)
+            frame.slots = base
+            Ok(kind)
+        },
+        source.syntax.If(condition: cond, yes: yes, no: Some(no), ..) => {
+            let mut skip: List[u64] = []
+            jump_on(m, cond, false, mut skip, mut frame, mut image)?
+            let kind = deliver(m, yes, dest, mut frame, mut image)?
+            let end = jump(false, mut image.code)
+            for at in skip {
+                patch_forward(mut image.code, at)
+            }
+            if deliver(m, no, dest, mut frame, mut image)? != kind {
+                return Error("runtime branches differ")
+            }
+            patch_forward(mut image.code, end)
+            Ok(kind)
+        },
+        source.syntax.Match(
+            subject: subject,
+            arms: arms,
+            ..,
+        ) => match_value(m, subject, arms, Some(dest), mut frame, mut image),
+        source.syntax.Call(
+            callee: callee,
+            args: a,
+            ..,
+        ) => call(m, callee, a, Some(dest), mut frame, mut image),
+        _ => {
+            let kind = expression(m, e, mut frame, mut image)?
+            deposit(mut image, kind, dest)
+            Ok(kind)
+        },
+    }
+}
+
+// Copies the aggregate at rax to the address held in `dest`.
+fn deposit(mut image: Image, kind: Kind, dest: u64) {
+    if let Data(_) = kind {
+        from_rax(mut image.code, 6)
+        restore(mut image.code, dest, 7)
+        copy_fixed(mut image.code, size_of_kind(image.types, kind))
+    }
+}
+
+// Where a constructor writes: a buffer of this frame, or an address held in a slot.
+type Home: plain + key = Buffer(u64) | At(u64)
+
+fn home_field(mut code: Bytes, mut frame: Frame, reg: u8, home: Home, off: u64) {
+    match home {
+        Buffer(storage) => {
+            list.push(mut code, 0x85 + (reg % 8) * 8)
+            list.push(mut frame.patches, (hole(mut code), storage - off))
+        },
+        At(_) => based(mut code, reg, 1, off),
+    }
+}
+
+fn home_address(mut code: Bytes, mut frame: Frame, home: Home, off: u64, reg: u8) {
+    if let At(slot) = home {
+        restore(mut code, slot, 1)
+    }
+    list.append(mut code, b"\x48\x8d")
+    home_field(mut code, mut frame, reg, home, off)
+}
+
+// Stores a constant, or rax. `at_hand` says that rcx already holds the address.
+fn home_store(
+    mut code: Bytes,
+    mut frame: Frame,
+    home: Home,
+    off: u64,
+    size: u64,
+    value: Option[u64],
+    at_hand: bool,
+) {
+    if let Some(v) = value {
+        if size == 8 && !sign_extends(v) {
+            set_register(mut code, 0, v)
+            return home_store(mut code, mut frame, home, off, size, None, at_hand)
+        }
+    }
+    if let At(slot) = home && !at_hand {
+        restore(mut code, slot, 1)
+    }
+    store_op(
+        mut code,
+        size * 8,
+        if option.is_some(value) {
+            0xc6u8
+        } else {
+            0x88u8
+        },
+        0,
+        0,
+    )
+    home_field(mut code, mut frame, 0, home, off)
+    if let Some(v) = value {
+        put_immediate(mut code, size * 8, v)
+    }
+}
+
+type Part {
+    field: Member,
+    value: source.syntax.ExprId,
+}
+
+// Builds a record or variant. Constants and padding share one store per word, so each
+// word a reader loads was written whole wherever its fields allow.
+fn assemble(
+    m: source.syntax.Module,
+    id: u64,
+    tag: Option[u64],
+    parts: List[Part],
+    dest: Option[u64],
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    let size = image.types.layouts[id].size
+    let mut direct = option.is_some(dest)
+    for p in parts {
+        if !pure(m, p.value) {
+            direct = false
+        }
+        if let Data(_) = p.field.kind {
+            direct = false
+        }
+    }
+    let bottom = frame.slots
+    let mut home = Buffer(0)
+    if let Some(slot) = dest && direct {
+        home = At(slot)
+    } else {
+        home = Buffer(room(mut frame, size)?)
+    }
+    let words = (size + 7) / 8
+    let small = size <= INLINE_BYTES
+    let mut known: List[u64] = []
+    let mut written: List[u64] = []
+    let mut fixed: List[bool] = []
+    list.fill(mut known, words, 0)
+    list.fill(mut written, words, 0)
+    list.fill(mut fixed, words, false)
+    if let Some(t) = tag {
+        if small {
+            known[0] = t
+            written[0] = 15
+            fixed[0] = true
+        }
+    }
+    let mut folded: List[bool] = []
+    for p in parts {
+        let n = size_of_kind(image.types, p.field.kind)
+        let at = p.field.offset
+        let mut fold = false
+        if small {
+            for b in at .. at + n {
+                written[b / 8] = written[b / 8] | (1u64 << (b % 8))
+            }
+            if let Some((Fixed(v), k, _)) = operand(m, p.value, frame, mut image) {
+                if k != p.field.kind {
+                    return Error("constructor field type mismatch")
+                }
+                if at % 8 + n <= 8 {
+                    let bits = if n == 8 {
+                        v
+                    } else {
+                        v & ((1u64 << (n * 8)) - 1)
+                    }
+                    known[at / 8] = known[at / 8] | (bits << (at % 8 * 8))
+                    fixed[at / 8] = true
+                    fold = true
+                }
+            }
+        }
+        list.push(mut folded, fold)
+    }
+    let mut at_hand = false
+    if small {
+        for w in 0u64 .. words {
+            let mut left = size - w * 8
+            if left > 8 {
+                left = 8
+            }
+            if !fixed[w] && written[w] == (1u64 << left) - 1 {
+                continue
+            }
+            let mut at = 0u64
+            for n in [8u64, 4, 2, 1] {
+                if left - at >= n {
+                    let v = known[w] >> (at * 8)
+                    home_store(mut image.code, mut frame, home, w * 8 + at, n, Some(v), at_hand)
+                    at_hand = true
+                    at += n
+                }
+            }
+        }
+    } else {
+        home_address(mut image.code, mut frame, home, 0, 7)
+        list.append(mut image.code, b"\x31\xc0")
+        fill_fixed(mut image.code, size)
+        if let Some(t) = tag {
+            home_store(mut image.code, mut frame, home, 0, 4, Some(t), false)
+        }
+    }
+    for i in 0u64 .. list.len(parts) {
+        if folded[i] {
+            continue
+        }
+        let p = view parts[i]
+        at_hand = at_hand && option.is_some(operand(m, p.value, frame, mut image))
+        if expression(m, p.value, mut frame, mut image)? != p.field.kind {
+            return Error("constructor field type mismatch")
+        }
+        let n = size_of_kind(image.types, p.field.kind)
+        if let Data(_) = p.field.kind {
+            from_rax(mut image.code, 6)
+            home_address(mut image.code, mut frame, home, p.field.offset, 7)
+            copy_fixed(mut image.code, n)
+        } else {
+            home_store(mut image.code, mut frame, home, p.field.offset, n, None, at_hand)
+            at_hand = true
+        }
+    }
+    frame.slots = bottom
+    if direct {
+        return Ok(Data(id))
+    }
+    home_address(mut image.code, mut frame, home, 0, 0)
+    if let Some(slot) = dest {
+        deposit(mut image, Data(id), slot)
+    }
+    Ok(Data(id))
+}
+
+fn leaf_primitive(name: String) -> bool {
+    for stem in ["load", "store", "atomic_load", "atomic_store"] {
+        if option.is_some(access_width(name, stem)) {
+            return true
+        }
+    }
+    option.is_some(scalar(name))
+        || name == "ptr"
+        || name == "len"
+        || name == "borrow"
+        || name == "borrow_mut"
+        || name == "size_of"
+        || name == "offset_of"
+        || name == "align_of"
+        || name == "global"
+        || name == "reverse64"
+        || name == "ror32"
+        || name == "ror64"
+        || name == "sys_errno"
+}
+
+// The operators in a body made only of leaf work, or None.
+fn leaf_cost(m: source.syntax.Module, e: source.syntax.ExprId, image: Image) -> Option[u64] {
+    match source.syntax.expr(m, e) {
+        source.syntax.Literal(..) | source.syntax.SizeOf(..) | source.syntax.Name(..) => Some(0),
+        source.syntax.Unary(operand: v, ..) => Some(1 + leaf_cost(m, v, image)?),
+        source.syntax.Field(base: b, ..) => Some(1 + leaf_cost(m, b, image)?),
+        source.syntax.Binary(
+            left: l,
+            right: r,
+            ..,
+        ) => Some(1 + leaf_cost(m, l, image)? + leaf_cost(m, r, image)?),
+        source.syntax.If(condition: c, yes: yes, no: no, ..) => {
+            let mut n = 1 + leaf_cost(m, c, image)? + leaf_cost(m, yes, image)?
+            if let Some(alt) = no {
+                n += leaf_cost(m, alt, image)?
+            }
+            Some(n)
+        },
+        source.syntax.Block(stmts: stmts, tail: tail, ..) => {
+            let mut n = 0u64
+            let start: u64 = int.widen(stmts.start)
+            for i in start .. start + int.widen(stmts.len) {
+                n += match m.stmts[i] {
+                    source.syntax.Let(value: v, ..) => leaf_cost(m, v, image)?,
+                    source.syntax.Assign(
+                        target: t,
+                        value: v,
+                        ..,
+                    ) => 1 + leaf_cost(m, t, image)? + leaf_cost(m, v, image)?,
+                    source.syntax.Eval(v) => leaf_cost(m, v, image)?,
+                }
+            }
+            if let Some(t) = tail {
+                n += leaf_cost(m, t, image)?
+            }
+            Some(n)
+        },
+        source.syntax.Call(callee: callee, args: a, ..) => {
+            let mut n = 1u64
+            match source.syntax.expr(m, callee) {
+                source.syntax.Name(token: t) => {
+                    let name = spelling(m, t)
+                    if let Some((_, cost)) = named_pair(image.leaves, name) {
+                        n = cost
+                    } else if option.is_none(map.get(image.types.named, name))
+                        && option.is_none(map.get(image.types.cases, name)) {
+                        return None
+                    }
+                },
+                source.syntax.Field(base: b, name: t) => {
+                    let source.syntax.Name(token: s) = source.syntax.expr(m, b) else {
+                        return None
+                    }
+                    if spelling(m, s) != "rt" || !leaf_primitive(spelling(m, t)) {
+                        return None
+                    }
+                },
+                _ => return None,
+            }
+            let start: u64 = int.widen(a.start)
+            for i in start .. start + int.widen(a.len) {
+                n += leaf_cost(m, m.args[i].value, image)?
+            }
+            Some(n)
+        },
+        _ => None,
+    }
+}
+
+// Private functions small enough to expand at each call. A leaf calls only leaves
+// found before it, so expansion ends.
+fn find_leaves(m: source.syntax.Module, rows: List[(u64, u64)], mut image: Image) {
+    for _ in 0u64 .. 3u64 {
+        for (i, row) in rows {
+            let name = image.defs[i].name
+            if image.defs[i].public
+                || image.defs[i].weak
+                || option.is_some(map.get(image.leaves, name)) {
+                continue
+            }
+            if let Some(cost) = leaf_cost(m, m.functions[row].body, image) && cost <= LEAF_COST {
+                map.insert(mut image.leaves, clone(name), (row, cost))
+            }
+        }
+    }
+}

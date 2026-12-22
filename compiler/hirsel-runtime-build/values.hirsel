@@ -94,8 +94,14 @@ fn snapshot(mut frame: Frame, mut image: Image, k: Kind) -> Result[(), String] {
     Ok(())
 }
 
-fn read_value(mut image: Image, k: Kind) {
+fn read_value(mut image: Image, k: Kind, off: u64) {
+    if image.arm {
+        emit_pointer_offset(true, mut image.code, off)
+    }
     if let Data(_) = k {
+        if !image.arm {
+            advance(mut image.code, off)
+        }
         return
     }
     if image.arm {
@@ -103,17 +109,18 @@ fn read_value(mut image: Image, k: Kind) {
         arm_normalize(mut image.code, k)
         return
     }
-    list.append(mut image.code, b"\x48\x89\xc7")
-    load(mut image.code, int.narrow(size_of_kind(image.types, k) * 8))
-    normalize(mut image.code, k)
+    load_at(mut image.code, size_of_kind(image.types, k) * 8, off)
+    if signed(k) {
+        normalize(mut image.code, k)
+    }
 }
 
 fn write_value(mut image: Image, k: Kind, slot: u64, offset: u64) {
-    instruction(image.arm, mut image.code, b"\x48\x89\xc6", 0xaa0903eb)
-    emit_restore(image.arm, mut image.code, slot, 0)
-    emit_pointer_offset(image.arm, mut image.code, offset)
     let size = size_of_kind(image.types, k)
     if image.arm {
+        arm_op(mut image.code, 0xaa0903eb)
+        emit_restore(true, mut image.code, slot, 0)
+        emit_pointer_offset(true, mut image.code, offset)
         if let Data(_) = k {
             arm_copy_value(mut image.code, size, false)
         } else {
@@ -121,11 +128,17 @@ fn write_value(mut image: Image, k: Kind, slot: u64, offset: u64) {
         }
         return
     }
-    list.append(mut image.code, b"\x48\x89\xc7")
     if let Data(_) = k {
+        from_rax(mut image.code, 6)
+        restore(mut image.code, slot, 7)
+        if offset != 0 {
+            list.append(mut image.code, b"\x48\x8d")
+            based(mut image.code, 7, 7, offset)
+        }
         copy_fixed(mut image.code, size)
     } else {
-        memory_op(mut image.code, int.narrow(size * 8), false, false, 0x88, 0x37)
+        restore(mut image.code, slot, 1)
+        store_at(mut image.code, size * 8, 0x88, 0, 1, offset)
     }
 }
 
@@ -138,13 +151,15 @@ fn member(types: Types, id: u64, name: String) -> Result[Member, String] {
     Error("unknown field \(name)")
 }
 
+// Leaves an address in the accumulator and returns the constant still to add, always
+// zero on arm64.
 fn place(
     m: source.syntax.Module,
     e: source.syntax.ExprId,
     write: bool,
     mut frame: Frame,
     mut image: Image,
-) -> Result[Kind, String] {
+) -> Result[(Kind, u64), String] {
     match source.syntax.expr(m, e) {
         source.syntax.Name(token: n) => {
             let name = spelling(m, n)
@@ -157,18 +172,21 @@ fn place(
                 let _ = lookup(frame, name, true)?
             }
             emit_restore(image.arm, mut image.code, slot, 0)
-            Ok(k)
+            Ok((k, 0))
         },
         source.syntax.Field(base: b, name: n) => {
-            let base = place(m, b, write, mut frame, mut image)?
+            let (base, start) = place(m, b, write, mut frame, mut image)?
+            let mut off = start
             let id = match base {
                 Pointer(i, mutable) => {
                     if write && !mutable {
                         return Error("read-only pointer")
                     }
                     match source.syntax.expr(m, b) {
-                        source.syntax.Field(..)
-                            | source.syntax.Index(..) => read_value(mut image, base),
+                        source.syntax.Field(..) | source.syntax.Index(..) => {
+                            read_value(mut image, base, off)
+                            off = 0
+                        },
                         _ => (),
                     }
                     i
@@ -177,19 +195,38 @@ fn place(
                 _ => return Error("field requires a record"),
             }
             let f = member(image.types, id, spelling(m, n))?
-            emit_pointer_offset(image.arm, mut image.code, f.offset)
-            Ok(f.kind)
+            if image.arm {
+                emit_pointer_offset(true, mut image.code, f.offset)
+                return Ok((f.kind, 0))
+            }
+            Ok((f.kind, off + f.offset))
         },
         source.syntax.Index(base: b, index: idx, ..) => {
-            let Data(id) = place(m, b, write, mut frame, mut image)? else {
+            let (Data(id), off) = place(m, b, write, mut frame, mut image)? else {
                 return Error("expected fixed array or span")
             }
-            let slot = reserve(mut frame, 1)?
-            emit_save(image.arm, mut image.code, slot)
-            if expression(m, idx, mut frame, mut image)? != Word {
-                return Error("expected word index")
+            if !image.arm {
+                advance(mut image.code, off)
             }
-            emit_restore(image.arm, mut image.code, slot, 1)
+            let slot = reserve(mut frame, 1)?
+            let known = if image.arm {
+                None
+            } else {
+                operand(m, idx, frame, mut image)
+            }
+            if let Some((from, k, _)) = known {
+                if k != Word {
+                    return Error("expected word index")
+                }
+                from_rax(mut image.code, 1)
+                fetch(mut image.code, from, 0)
+            } else {
+                emit_save(image.arm, mut image.code, slot)
+                if expression(m, idx, mut frame, mut image)? != Word {
+                    return Error("expected word index")
+                }
+                emit_restore(image.arm, mut image.code, slot, 1)
+            }
             frame.slots = slot
             if id < 2 {
                 if write && id == 0 {
@@ -200,7 +237,7 @@ fn place(
                 } else {
                     list.append(mut image.code, b"\x48\x3b\x41\x08\x72\x02\x0f\x0b\x48\x03\x01")
                 }
-                return Ok(Integer(source.number.U8))
+                return Ok((Integer(source.number.U8), 0))
             }
             let layout = view image.types.layouts[id]
             if layout.count == 0 {
@@ -209,22 +246,18 @@ fn place(
             if image.arm {
                 arm_index(mut image.code, layout.count, size_of_kind(image.types, layout.element))
             } else {
-                list.push(mut image.code, 0xba)
-                list.put_word_le(mut image.code, int.narrow::[u64, u32](layout.count))
-                list.append(mut image.code, b"\x48\x39\xd0\x72\x02\x0f\x0b\xba")
-                list.put_word_le(
-                    mut image.code,
-                    int.narrow::[u64, u32](size_of_kind(image.types, layout.element)),
-                )
-                list.append(mut image.code, b"\x48\x0f\xaf\xc2\x48\x01\xc8")
+                combine(mut image.code, source.syntax.EQ, Fixed(layout.count))
+                list.append(mut image.code, b"\x72\x02\x0f\x0b")
+                scale(mut image.code, size_of_kind(image.types, layout.element))
+                list.append(mut image.code, b"\x48\x01\xc8")
             }
-            Ok(layout.element)
+            Ok((layout.element, 0))
         },
         _ => {
             if write {
                 return Error("invalid assignment target")
             }
-            expression(m, e, mut frame, mut image)
+            Ok((expression(m, e, mut frame, mut image)?, 0))
         },
     }
 }
@@ -235,6 +268,7 @@ fn construct(
     tag: Option[u64],
     args: source.syntax.Range,
     positional: bool,
+    dest: Option[u64],
     mut frame: Frame,
     mut image: Image,
 ) -> Result[Kind, String] {
@@ -258,19 +292,19 @@ fn construct(
         return Error("invalid constructor arity")
     }
     let slot = reserve(mut frame, 1)?
-    buffer(image.arm, mut frame, mut image.code, size, 16)?
-    emit_save(image.arm, mut image.code, slot)
     if image.arm {
+        buffer(true, mut frame, mut image.code, size, 16)?
+        emit_save(true, mut image.code, slot)
         arm_zero_value(mut image.code, size)
-    } else {
-        list.append(mut image.code, b"\x48\x89\xc7\x31\xc0")
-        fill_fixed(mut image.code, size)
     }
+    let mut parts: List[Part] = []
     let mut offset = 0u64
     if let Some(t) = tag {
         offset = image.types.layouts[id].align
-        emit_immediate(image.arm, mut image.code, t)
-        write_value(mut image, Integer(source.number.U32), slot, 0)
+        if image.arm {
+            emit_immediate(true, mut image.code, t)
+            write_value(mut image, Integer(source.number.U32), slot, 0)
+        }
     }
     for i in 0u64 .. count {
         let a = m.args[int.widen::[u32, u64](args.start) + i]
@@ -279,7 +313,7 @@ fn construct(
         } else {
             spelling(m, a.label)
         }
-        let field = if union {
+        let mut field = if union {
             member(image.types, id, label)?
         } else {
             clone(fields[i])
@@ -289,12 +323,21 @@ fn construct(
             || (positional && label != "") {
             return Error("expected declared field order and labels")
         }
+        field.offset += offset
+        if !image.arm {
+            list.push(mut parts, Part(field: take field, value: a.value))
+            continue
+        }
         if expression(m, a.value, mut frame, mut image)? != field.kind {
             return Error("constructor field type mismatch")
         }
-        write_value(mut image, field.kind, slot, offset + field.offset)
+        write_value(mut image, field.kind, slot, field.offset)
     }
-    emit_restore(image.arm, mut image.code, slot, 0)
+    if !image.arm {
+        frame.slots = slot
+        return assemble(m, id, tag, parts, dest, mut frame, mut image)
+    }
+    emit_restore(true, mut image.code, slot, 0)
     frame.slots = slot
     Ok(Data(id))
 }
@@ -303,6 +346,7 @@ fn match_value(
     m: source.syntax.Module,
     subject: source.syntax.ExprId,
     arms: source.syntax.Range,
+    dest: Option[u64],
     mut frame: Frame,
     mut image: Image,
 ) -> Result[Kind, String] {
@@ -347,14 +391,15 @@ fn match_value(
         if list.len(payload) != int.widen(fields.len) {
             return Error("wrong pattern arity")
         }
-        emit_restore(image.arm, mut image.code, slot, 0)
         let skip = if image.arm {
+            emit_restore(true, mut image.code, slot, 0)
             arm_op(mut image.code, 0xb940012a)
             arm_constant(mut image.code, 9, tag)
             arm_op(mut image.code, 0xeb09015f)
             arm_op(mut image.code, 0x54000040)
             hole(mut image.code)
         } else {
+            // rax still holds the subject at each failed comparison.
             list.append(mut image.code, b"\x81\x38")
             list.put_word_le(mut image.code, int.narrow::[u64, u32](tag))
             list.append(mut image.code, b"\x0f\x85")
@@ -377,18 +422,18 @@ fn match_value(
                     let k = payload[j].kind
                     let dest = bind(mut frame, spelling(m, n), false, k)?
                     emit_restore(image.arm, mut image.code, slot, 0)
-                    emit_pointer_offset(
-                        image.arm,
-                        mut image.code,
-                        image.types.layouts[id].align + payload[j].offset,
-                    )
-                    read_value(mut image, k)
+                    let off = image.types.layouts[id].align + payload[j].offset
+                    read_value(mut image, k, off)
                     emit_save(image.arm, mut image.code, dest)
                 },
                 _ => return Error("expected payload binding"),
             }
         }
-        let k = expression(m, arm.body, mut frame, mut image)?
+        let k = if let Some(to) = dest {
+            deliver(m, arm.body, to, mut frame, mut image)?
+        } else {
+            expression(m, arm.body, mut frame, mut image)?
+        }
         if i != 0 && result != k {
             return Error("match results differ")
         }

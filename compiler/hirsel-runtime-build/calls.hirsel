@@ -19,6 +19,7 @@ fn call(
     m: source.syntax.Module,
     callee: source.syntax.ExprId,
     a: source.syntax.Range,
+    dest: Option[u64],
     mut frame: Frame,
     mut image: Image,
 ) -> Result[Kind, String] {
@@ -40,10 +41,10 @@ fn call(
     }
     if space == "" {
         if let Some(id) = named_value(image.types.named, name) {
-            return construct(m, id, None, a, false, mut frame, mut image)
+            return construct(m, id, None, a, false, dest, mut frame, mut image)
         }
         if let Some((id, tag)) = named_value(image.types.cases, name) {
-            return construct(m, id, Some(tag), a, false, mut frame, mut image)
+            return construct(m, id, Some(tag), a, false, dest, mut frame, mut image)
         }
     }
     for i in start .. start + count {
@@ -52,9 +53,27 @@ fn call(
         }
     }
     if space == "rt" {
-        return runtime_call(m, name, a, mut frame, mut image)
+        let k = runtime_call(m, name, a, mut frame, mut image)?
+        if let Some(slot) = dest {
+            deposit(mut image, k, slot)
+        }
+        return Ok(k)
     }
     let bottom = frame.slots
+    if let Some(row) = leaf(m, callee, frame, image) {
+        let mut outer = enter_leaf(m, row, a, mut frame, mut image)?
+        let k = if let Some(slot) = dest {
+            deliver(m, m.functions[row].body, slot, mut frame, mut image)?
+        } else {
+            expression(m, m.functions[row].body, mut frame, mut image)?
+        }
+        if k != option.unwrap(map.get(image.signatures, name)).result {
+            return Error("runtime result type mismatch")
+        }
+        frame.locals = take outer
+        frame.slots = bottom
+        return Ok(k)
+    }
     let mut target: Option[u64] = None
     if space == "c" || space == "c_void" {
         if !symbol(name) || option.is_some(map.get(image.globals, name)) {
@@ -90,18 +109,37 @@ fn call(
             return Error("unknown function \(name)")
         }
     }
+    let mut callback = 0u64
     let sig = if option.is_some(target) {
         clone(option.unwrap(map.get(image.signatures, name)))
     } else {
         let Callback(id) = expression(m, callee, mut frame, mut image)? else {
             return Error("expected a function pointer")
         }
-        let slot = reserve(mut frame, 1)?
-        emit_save(image.arm, mut image.code, slot)
+        callback = reserve(mut frame, 1)?
+        emit_save(image.arm, mut image.code, callback)
         clone(image.types.callbacks[id])
     }
     if count != list.len(sig.params) {
         return Error("wrong argument count for \(name)")
+    }
+    if !image.arm {
+        let plan = classify(image.types, sig)?
+        let mut plain = plan.stack == 0 && plan.xmm == 0
+        for k in sig.params {
+            if let Data(_) = k {
+                plain = false
+            }
+        }
+        let args = arguments(m, start, count, plain, mut frame, mut image)?
+        for i in 0u64 .. count {
+            if args.kinds[i] != sig.params[i] {
+                return Error("argument \(i) type mismatch for \(name)")
+            }
+        }
+        let result = send_call(mut image, mut frame, sig, plan, args, callback, target, dest)?
+        frame.slots = bottom
+        return Ok(result)
     }
     let base = reserve(mut frame, count)?
     for i in 0u64 .. count {
@@ -110,13 +148,9 @@ fn call(
             return Error("argument \(i) type mismatch for \(name)")
         }
         snapshot(mut frame, mut image, k)?
-        emit_save(image.arm, mut image.code, base + i)
+        emit_save(true, mut image.code, base + i)
     }
-    let result = if image.arm {
-        arm_call(mut image, mut frame, sig, base, target)?
-    } else {
-        send_call(mut image, mut frame, sig, base, target)?
-    }
+    let result = arm_call(mut image, mut frame, sig, base, target)?
     frame.slots = bottom
     Ok(result)
 }
@@ -212,6 +246,7 @@ fn runtime_call(
             None,
             a,
             true,
+            None,
             mut frame,
             mut image,
         )
@@ -255,10 +290,15 @@ fn runtime_call(
             return Error("expected span or aggregate")
         }
         if id < 2 {
-            if name == "len" {
-                emit_pointer_offset(image.arm, mut image.code, 8)
-            }
-            read_value(mut image, Word)
+            read_value(
+                mut image,
+                Word,
+                if name == "len" {
+                    8u64
+                } else {
+                    0u64
+                },
+            )
         } else if name == "len" {
             let n = image.types.layouts[id].count
             if n == 0 {
@@ -393,6 +433,9 @@ fn runtime_call(
     if count > 7 || (name != "syscall" && count > 6) {
         return Error("too many intrinsic arguments")
     }
+    if !image.arm {
+        return primitive(m, name, start, count, ordering, mut frame, mut image)
+    }
     let base = reserve(mut frame, count)?
     for i in 0u64 .. count {
         if i == 0 && name == "syscall" && image.target == LinuxArm {
@@ -412,44 +455,8 @@ fn runtime_call(
         if !integer(k) && k != Truth {
             return Error("expected integer intrinsic argument")
         }
-        emit_save(image.arm, mut image.code, base + i)
+        emit_save(true, mut image.code, base + i)
     }
     frame.slots = base
-    if image.arm {
-        return arm_intrinsic(mut image.code, name, count, ordering, base, image.target == LinuxArm)
-    }
-    for i in 0u64 .. count {
-        restore(
-            mut image.code,
-            base + i,
-            if name == "syscall" {
-                syscall_reg(i)
-            } else {
-                argument_reg(i)
-            },
-        )
-    }
-    if name == "syscall" {
-        for i in count .. 7u64 {
-            let reg = syscall_reg(i)
-            if reg >= 8 {
-                list.push(mut image.code, 0x41)
-            }
-            list.push(mut image.code, 0xb8 + reg % 8)
-            list.put_word_le(mut image.code, 0u32)
-        }
-    }
-    let clears = (name == "zero" || name == "wipe" || name == "zero_volatile") && count == 2
-    if clears || name == "copy" && count == 3 {
-        if let Ok(size) = static_size(m, m.args[start + count - 1].value, mut image.types) {
-            if clears {
-                list.append(mut image.code, b"\x31\xc0")
-                fill_fixed(mut image.code, size)
-            } else {
-                copy_fixed(mut image.code, size)
-            }
-            return Ok(Void)
-        }
-    }
-    intrinsic(mut image.code, name, count, ordering)
+    arm_intrinsic(mut image.code, name, count, ordering, base, image.target == LinuxArm)
 }

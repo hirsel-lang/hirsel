@@ -66,19 +66,6 @@ fn classify(types: Types, sig: Signature) -> Result[Convention, String] {
     Ok(take plan)
 }
 
-fn immediate(mut code: Bytes, value: u64) {
-    list.append(mut code, b"\x48\xb8")
-    list.put_word_le(mut code, value)
-}
-
-fn pointer_offset(mut code: Bytes, offset: u64) {
-    if offset != 0 {
-        list.append(mut code, b"\x48\xb9")
-        list.put_word_le(mut code, offset)
-        list.append(mut code, b"\x48\x01\xc8")
-    }
-}
-
 // Buffers outlive block temporaries and argument slots. Patch their base
 // once the peak spill area is known. Each allocation site has one buffer.
 fn buffer(
@@ -173,6 +160,13 @@ fn receive(
 ) -> Result[(), String] {
     let mut end = slot
     if let Data(_) = kind {
+        if loc.stack {
+            // The caller pushed a copy that belongs to this function.
+            list.append(mut code, b"\x48\x8d\x85")
+            list.put_word_le(mut code, int.narrow::[u64, u32](16 + 8 * loc.start))
+            save(mut code, slot)
+            return Ok(())
+        }
         let base = reserve(mut frame, loc.words)?
         end = base + loc.words - 1
         list.append(mut code, b"\x48\x8d\x85")
@@ -184,6 +178,9 @@ fn receive(
             incoming(mut code, loc.start + i + 6)
         } else if loc.xmm {
             xmm_move(mut code, loc.start + i, false)
+        } else if size_of_register(kind) {
+            slot_op(mut code, b"\x89", argument_reg(loc.start + i), end - i)
+            continue
         } else {
             incoming(mut code, loc.start + i)
         }
@@ -193,6 +190,14 @@ fn receive(
     Ok(())
 }
 
+fn size_of_register(kind: Kind) -> bool {
+    match kind {
+        Integer(n) => source.number.bits(n) == 64,
+        Truth | Single => false,
+        _ => true,
+    }
+}
+
 fn finish(mut code: Bytes, types: Types, plan: Convention, kind: Kind) {
     if floating(kind) {
         xmm_move(mut code, 0, true)
@@ -200,9 +205,6 @@ fn finish(mut code: Bytes, types: Types, plan: Convention, kind: Kind) {
     if let Data(id) = kind {
         let size = types.layouts[id].size
         if plan.hidden {
-            list.append(mut code, b"\x48\x89\xc6")
-            restore(mut code, 0, 7)
-            copy_fixed(mut code, size)
             restore(mut code, 0, 0)
         } else if types.layouts[id].float_width != 0 {
             xmm_record(mut code, 0, (size + 7) / 8, true)
@@ -224,26 +226,32 @@ fn send_call(
     mut image: Image,
     mut frame: Frame,
     sig: Signature,
-    base: u64,
+    plan: Convention,
+    args: Arguments,
+    callback: u64,
     target: Option[u64],
+    dest: Option[u64],
 ) -> Result[Kind, String] {
-    let plan = classify(image.types, sig)?
-    let output = reserve(mut frame, 1)?
-    if let Data(id) = sig.result {
-        buffer(false, mut frame, mut image.code, image.types.layouts[id].size, 16)?
-        save(mut image.code, output)
-        if plan.hidden {
-            list.append(mut image.code, b"\x48\x89\xc7")
-        }
+    let mut home = Buffer(0)
+    if let Some(slot) = dest && plan.hidden {
+        home = At(slot)
+    } else if let Data(id) = sig.result {
+        home = Buffer(room(mut frame, image.types.layouts[id].size)?)
     }
     if plan.stack % 2 != 0 {
         list.append(mut image.code, b"\x48\x83\xec\x08")
     }
+    if let Some(i) = args.held {
+        from_rax(mut image.code, argument_reg(plan.args[i].start))
+    }
     for j in 0u64 .. list.len(plan.args) {
         let i = list.len(plan.args) - 1 - j
         let loc = plan.args[i]
+        if args.held == Some(i) {
+            continue
+        }
         if loc.stack {
-            restore(mut image.code, base + i, 0)
+            fetch(mut image.code, args.from[i], 0)
             if let Data(_) = sig.params[i] {
                 for n in 0u64 .. loc.words {
                     list.append(mut image.code, b"\xff\xb0")
@@ -256,39 +264,40 @@ fn send_call(
                 list.push(mut image.code, 0x50)
             }
         } else if loc.xmm {
-            restore(mut image.code, base + i, 0)
+            fetch(mut image.code, args.from[i], 0)
             if let Data(_) = sig.params[i] {
                 xmm_record(mut image.code, loc.start, loc.words, true)
             } else {
                 xmm_move(mut image.code, loc.start, true)
             }
         } else if let Data(_) = sig.params[i] {
-            restore(mut image.code, base + i, 0)
+            fetch(mut image.code, args.from[i], 0)
             for n in 0u64 .. loc.words {
                 let reg = argument_reg(loc.start + n)
-                list.push(
-                    mut image.code,
-                    if reg >= 8 {
-                        0x4cu8
-                    } else {
-                        0x48u8
-                    },
-                )
+                rex(mut image.code, true, reg, 0, true)
                 list.push(mut image.code, 0x8b)
-                list.push(mut image.code, 0x40 + (reg % 8) * 8)
-                list.push(mut image.code, int.narrow::[u64, u8](n * 8))
+                based(mut image.code, reg, 0, n * 8)
             }
         } else {
-            restore(mut image.code, base + i, argument_reg(loc.start))
+            fetch(mut image.code, args.from[i], argument_reg(loc.start))
         }
     }
-    list.push(mut image.code, 0xb8)
-    list.put_word_le(mut image.code, int.narrow::[u64, u32](plan.xmm))
+    if plan.hidden {
+        match home {
+            At(slot) => restore(mut image.code, slot, 7),
+            Buffer(_) => home_address(mut image.code, mut frame, home, 0, 7),
+        }
+    }
     if let Some(index) = target {
+        if index >= list.len(image.defs) {
+            // A variadic C function reads the vector register count.
+            set_register(mut image.code, 0, plan.xmm)
+        }
         list.push(mut image.code, 0xe8)
         relocation(mut image, index, 4)
     } else {
-        restore(mut image.code, base - 1, 11)
+        set_register(mut image.code, 0, plan.xmm)
+        restore(mut image.code, callback, 11)
         list.append(mut image.code, b"\x41\xff\xd3")
     }
     if plan.stack != 0 {
@@ -296,21 +305,27 @@ fn send_call(
         list.put_word_le(mut image.code, int.narrow::[u64, u32](rounded(plan.stack, 2) * 8))
     }
     if let Data(id) = sig.result {
-        restore(mut image.code, output, 1)
-        let layout = view image.types.layouts[id]
-        if !plan.hidden && layout.float_width != 0 {
-            xmm_record(mut image.code, 0, (layout.size + 7) / 8, false)
-        } else if !plan.hidden {
-            list.append(mut image.code, b"\x48\x89\x01")
-            if image.types.layouts[id].size > 8 {
-                list.append(mut image.code, b"\x48\x89\x51\x08")
+        // A hidden result's address comes back in rax.
+        if !plan.hidden {
+            home_address(mut image.code, mut frame, home, 0, 1)
+            let layout = view image.types.layouts[id]
+            if layout.float_width != 0 {
+                xmm_record(mut image.code, 0, (layout.size + 7) / 8, false)
+            } else {
+                list.append(mut image.code, b"\x48\x89\x01")
+                if layout.size > 8 {
+                    list.append(mut image.code, b"\x48\x89\x51\x08")
+                }
             }
+            list.append(mut image.code, b"\x48\x89\xc8")
         }
-        list.append(mut image.code, b"\x48\x89\xc8")
     } else if floating(sig.result) {
         xmm_move(mut image.code, 0, false)
     }
     normalize(mut image.code, sig.result)
+    if let Some(slot) = dest && !plan.hidden {
+        deposit(mut image, sig.result, slot)
+    }
     Ok(sig.result)
 }
 
