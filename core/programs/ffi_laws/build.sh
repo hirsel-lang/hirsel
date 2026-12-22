@@ -18,6 +18,11 @@ build() {
 build -c laws.c -o "$stage/laws.o"
 ar rcsD "$stage/libffi_laws.a" "$stage/laws.o"
 cp "$stage/libffi_laws.a" libffi_laws.a
+"$compiler" inspect base --foreign-header hirsel.ai/ffi_base@1/native "$@" > "$stage/native.h"
+"$llvm/bin/clang" --target=x86_64-unknown-linux-gnu -std=c11 -O2 -fPIC -fno-ident \
+    -I "$stage" -c base/base_libraries.c -o "$stage/base_libraries.o"
+"$llvm/bin/llvm-ar" rcs "$stage/libffi_base.a" "$stage/base_libraries.o"
+cp "$stage/libffi_base.a" base/libffi_base.a
 for lane in gate own initial; do
     case $lane in
     gate) source=gate header=gate prefix=hfg_ initial=0 ;;

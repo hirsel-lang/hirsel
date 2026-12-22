@@ -1274,9 +1274,11 @@ Cross-build with `build`. Local `run` requires the host target.
 On a Linux host `test --target` accepts the other Linux target when the toolchain
 has its shell. The kernel executes each test program through its `binfmt_misc`
 handler, such as QEMU's, which needs the `O` flag (open the binary for the
-interpreter). Without a handler the command fails and names it. `--link-only`
-links the tests and needs none. `--entry`, `--coverage` and tests that take
-`Exec` require the host target.
+interpreter). Without a handler the command fails and names it. `--entry`,
+`--coverage` and tests that take `Exec` require the host target.
+
+`test --link-only` links the tests and starts none, so on any host it accepts
+every target whose shell the toolchain has and needs no handler.
 
 | Target | Linker |
 |---|---|

@@ -316,7 +316,8 @@ the toolchain and part of its identity. The rule is the same on every target.
   export the same weak definition, a row may import it through either library.
 - Each target has a **base list**, its C library, which every archive may import from and
   no row declares: libSystem on Darwin, and on the Linux targets the glibc libraries that
-  every image links. The Darwin base list holds the blocks runtime, the dispatch queues,
+  every image with foreign code links: `libc`, `libm`, `libpthread` and the loader. The
+  Darwin base list holds the blocks runtime, the dispatch queues,
   `os_unfair_lock` and the Mach time entries along with the C library, because libSystem
   is the library that exports them.
 
