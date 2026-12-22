@@ -1808,8 +1808,32 @@ fn short_bound_tables(
     Ok((take alpha, take gap, take omega))
 }
 
-// Every byte bound below what a read needs is `Full`, never a raised Capacity, and the
-// first bound that fits returns the whole answer.
+// `read` under each byte bound from zero: `Full` below what it needs, never a raised
+// Capacity, then the answer of the first bound that fits.
+fn first_fitting[T](
+    what: String,
+    read: scoped[view] fn() -> Result[T, Error] waits,
+) -> Result[T, Error] waits {
+    let mut room = 0u64
+    loop forever {
+        let got = bound bytes room {
+            read()
+        }
+        match take got {
+            Ok(Error(Full(Allocation(_)))) => (),
+            Ok(Ok(take answer)) => {
+                if room == 0 {
+                    fail("\(what) must need some bytes")
+                }
+                return Ok(take answer)
+            },
+            Ok(Error(take problem)) => return Error(take problem),
+            Error(_) => fail("\(what) raised Capacity under \(room) bytes"),
+        }
+        room += 8
+    }
+}
+
 @test
 fn app_raw_reads_refuse_every_short_bound(c: Clock) -> Result[(), Error] waits {
     let mut db = test_db(c, 1073741824)
@@ -1818,70 +1842,55 @@ fn app_raw_reads_refuse_every_short_bound(c: Clock) -> Result[(), Error] waits {
     rename_fixture_table(mut db, "rows", "hirsel.fixture")?
     let before = snapshot(db)
     rename_fixture_table(mut db, "hirsel.fixture", "rows")?
-    let _ = bind_declaration(mut db, Migrate, ev_release)?
+    let created = bind_declaration(mut db, Migrate, ev_release)?
     rename_fixture_table(mut db, "rows", "hirsel.fixture")?
+    let replaced = snapshot(db)
     let (alpha, gap, omega) = bind_declaration(mut db, Migrate, short_bound_tables)?
     rename_fixture_table(mut db, "gap", "hirsel.gap")?
     if !typed_put(mut db, alpha, 1, 10) || !typed_put(mut db, omega, 2, 20) {
         fail("the visible writes must commit")
     }
     let after = snapshot(db)
+    let whole = reader(db)?
     let app = app_reader(reader(db)?)
     let lo: Bytes = list.new()
     let hi = catalog.prefix(omega.id + 1u32)?
-    let mut refused = 0u64
-    let mut room = 0u64
-    loop forever {
-        let got = bound bytes room {
+    let rows = first_fitting(
+        "span_changes",
+        scoped fn() -> Result[List[Change], Error] waits {
             span_changes(app, after, lo, hi)
-        }
-        match take got {
-            Ok(Error(Full(Allocation(_)))) => {
-                refused += 1
-            },
-            Ok(Ok(rows)) => {
-                if list.len(rows) != 2
-                    || !in_reserved(rows[0].tree_key, [alpha.id])
-                    || !in_reserved(rows[1].tree_key, [omega.id]) {
-                    fail("the span must hold exactly the two visible rows")
-                }
-                break
-            },
-            _ => fail("a short span_changes must return Full")
-        }
-        room += 8
+        },
+    )?
+    if list.len(rows) != 2
+        || !in_reserved(rows[0].tree_key, [alpha.id])
+        || !in_reserved(rows[1].tree_key, [omega.id]) {
+        fail("the span must hold exactly the two visible rows")
     }
-    if refused == 0 {
-        fail("span_changes must need some bytes")
-    }
-    refused = 0
-    room = 0
     let limits = Limits(rows: 32u64, byte_limit: 65536u64, postings: 4096u64)
     let base = Some(clone(before))
-    loop forever {
-        let got = bound bytes room {
+    let page = first_fitting(
+        "changes_page",
+        scoped fn() -> Result[ChangePage, Error] waits {
             changes_page(app, base, after, lo, hi, limits)
-        }
-        match take got {
-            Ok(Error(Full(Allocation(_)))) => {
-                refused += 1
-            },
-            Ok(Ok(page)) => {
-                // The page ends at the reserved range and resumes past it.
-                if list.len(page.changes) != 1
-                    || !in_reserved(page.changes[0].tree_key, [alpha.id])
-                    || list.len(page.incarnations) != 0
-                    || page.next != Some(catalog.prefix(gap.id + 1u32)?) {
-                    fail("the page must hold the first visible write and resume past the gap")
-                }
-                break
-            },
-            _ => fail("a short changes_page must return Full")
-        }
-        room += 8
+        },
+    )?
+    // The page ends at the reserved range and resumes past it.
+    if list.len(page.changes) != 1
+        || !in_reserved(page.changes[0].tree_key, [alpha.id])
+        || list.len(page.incarnations) != 0
+        || page.next != Some(catalog.prefix(gap.id + 1u32)?) {
+        fail("the page must hold the first visible write and resume past the gap")
     }
-    if refused == 0 {
-        fail("changes_page must need some bytes")
+    let events = first_fitting(
+        "changed_incarnations",
+        scoped fn() -> Result[List[Incarnation], Error] waits {
+            changed_incarnations(whole, before, replaced)
+        },
+    )?
+    if list.len(events) != 1
+        || events[0].before != Some(retired.id)
+        || events[0].after != Some(created.id) {
+        fail("the replaced table must be the one changed incarnation")
     }
     close(take db)
 }

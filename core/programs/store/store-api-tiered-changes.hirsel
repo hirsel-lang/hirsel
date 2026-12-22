@@ -86,8 +86,14 @@ fn tiered_changes(
     // checkpoint before either the Memory walk or the deferred row merge.
     if option.is_some(a.roots.collections.checkpoint)
         || option.is_some(b.roots.collections.checkpoint) {
-        let mut left = clone(a)
-        let mut right = clone(b)
+        let (
+            mut left,
+            mut right,
+        ) = disk_allocation(
+            scoped fn() -> Result[(Snapshot, Snapshot), Error] {
+                Ok((clone(a), clone(b)))
+            },
+        )?
         left.roots.collections = hydrate_reader_tree(r, a)?
         right.roots.collections = hydrate_reader_tree(r, b)?
         return resolved_changes(r, left, right, take lo, hi, limits, resets)
@@ -150,6 +156,7 @@ fn resolved_changes(
         for take edge in take changed_bounds {
             list.push(mut out.bounds, take edge)
         }
+        (types.capacity(list.try_reserve(mut out.incarnations, list.len(incarnations))))?
         for take marker in take incarnations {
             list.push(mut out.incarnations, take marker)
         }
@@ -158,7 +165,7 @@ fn resolved_changes(
         let Some(take diff) = take deferred else {
             break
         }
-        let next_collection = catalog.prefix(diff.id + 1)?
+        let next_collection = diff_prefix(diff.id + 1)?
         if !tiered_row_changes(r, a, b, mut out, take diff)? {
             break
         }
@@ -172,6 +179,14 @@ fn resolved_changes(
     Ok(take out)
 }
 
+fn diff_prefix(id: u32) -> Result[Bytes, Error] {
+    disk_allocation(
+        scoped fn() -> Result[Bytes, Error] {
+            catalog.prefix(id)
+        },
+    )
+}
+
 // Merges one collection's rows from both sides into `out`, over the spans
 // `tiered_diff_spans` leaves: a key only the base holds is a deletion, and a
 // key the target holds with no equal base row is a put. False when the page
@@ -183,15 +198,19 @@ fn tiered_row_changes(
     mut out: ChangeOutput,
     take diff: pager.TieredRowDiff,
 ) -> Result[bool, Error] waits {
-    let collection = catalog.prefix(diff.id)?
-    let low = match diff.start {
-        Some(suffix) => catalog.logical_key(diff.id, suffix)?,
-        None => clone(collection)
-    }
-    let high = match diff.stop {
-        Some(suffix) => catalog.logical_key(diff.id, suffix)?,
-        None => catalog.prefix(diff.id + 1)?
-    }
+    let (low, high) = disk_allocation(
+        scoped fn() -> Result[(Bytes, Bytes), Error] {
+            let from = match diff.start {
+                Some(suffix) => catalog.logical_key(diff.id, suffix)?,
+                None => catalog.prefix(diff.id)?
+            }
+            let until = match diff.stop {
+                Some(suffix) => catalog.logical_key(diff.id, suffix)?,
+                None => catalog.prefix(diff.id + 1)?
+            }
+            Ok((take from, take until))
+        },
+    )?
     let spans = tiered_diff_spans(ReaderPages(view r), a, b, diff, low, high)?
     for span in spans {
         if !tiered_span_changes(r, a, b, mut out, diff, span.0, span.1)? {
@@ -213,14 +232,14 @@ fn tiered_span_changes(
     let mut left = pager.TieredDiffSide(
         rows: list.new(),
         at: 0,
-        from: clone(low),
+        from: read.diff_key(low)?,
         done: !diff.before,
         visited: 0,
     )
     let mut right = pager.TieredDiffSide(
         rows: list.new(),
         at: 0,
-        from: clone(low),
+        from: read.diff_key(low)?,
         done: !diff.after,
         visited: 0,
     )
@@ -244,17 +263,19 @@ fn tiered_span_changes(
             (Some(x), Some(y)) => list.compare_bytes(x, y),
         }
         if comparison == Less {
-            let key = clone(left.rows[left.at].0)
+            let key = read.diff_key(left.rows[left.at].0)?
             if !admit_change(mut out, key, list.len(key))? {
                 return Ok(false)
             }
+            types.capacity(list.try_reserve(mut out.rows, 1))?
             list.push(mut out.rows, Change(tree_key: take key, value: None))
         } else if comparison == Greater || left.rows[left.at].1 != right.rows[right.at].1 {
-            let key = clone(right.rows[right.at].0)
+            let key = read.diff_key(right.rows[right.at].0)?
             let value = arc.share(right.rows[right.at].1)
             if !admit_change(mut out, key, int.saturating_add(list.len(key), list.len(value)))? {
                 return Ok(false)
             }
+            types.capacity(list.try_reserve(mut out.rows, 1))?
             list.push(mut out.rows, Change(tree_key: take key, value: Some(take value)))
         }
         if comparison != Greater {
@@ -284,17 +305,28 @@ fn tiered_diff_spans(
     low: Bytes,
     high: Bytes,
 ) -> Result[List[(Bytes, Bytes)], Error] waits {
-    let mut spans: List[(Bytes, Bytes)] = list.new()
-    let key = catalog.prefix(diff.id)?
+    let key = diff_prefix(diff.id)?
     let both = diff.before && diff.after && tiered_diff_paged(a, key) && tiered_diff_paged(b, key)
     if !both {
-        list.push(mut spans, (clone(low), clone(high)))
-        return Ok(take spans)
+        return disk_allocation(
+            scoped fn() -> Result[List[(Bytes, Bytes)], Error] {
+                Ok([(clone(low), clone(high))])
+            },
+        )
     }
-    let mut left = pager.tiered_diff_root(a.roots.collections, key)
-    let mut right = pager.tiered_diff_root(b.roots.collections, key)
+    let (
+        mut left,
+        mut right,
+    ) = disk_allocation(
+        scoped fn() -> Result[(List[pager.TieredDiffEdge], List[pager.TieredDiffEdge]), Error] {
+            Ok((
+                pager.tiered_diff_root(a.roots.collections, key),
+                pager.tiered_diff_root(b.roots.collections, key),
+            ))
+        },
+    )?
     loop limit pager.PAGE_LEVELS + 1 {
-        pager.tiered_diff_drop_shared(mut left, mut right)
+        pager.tiered_diff_drop_shared(mut left, mut right)?
         let top = pager.tiered_diff_top(left, right)
         if top == 0 {
             break
@@ -304,30 +336,37 @@ fn tiered_diff_spans(
         let deeper_right = tiered_diff_deepen(via, b, take right, top)?
         right = take deeper_right
     }
-    for edge in left {
-        pager.tiered_diff_add_span(mut spans, diff.id, edge, low, high)?
-    }
-    for edge in right {
-        pager.tiered_diff_add_span(mut spans, diff.id, edge, low, high)?
-    }
-    read.tiered_diff_overlay_spans(mut spans, a.roots.collections, diff.id, low, high)?
-    read.tiered_diff_overlay_spans(mut spans, b.roots.collections, diff.id, low, high)?
-    let (
-        _,
-        before_descriptor,
-    ) = option.unwrap(page_layout.collection_slot(a.roots.collections.root, key))
-    let (
-        _,
-        after_descriptor,
-    ) = option.unwrap(page_layout.collection_slot(b.roots.collections.root, key))
-    if pages.collection_descriptor(before_descriptor).kind == LogCollection
-        && pages.collection_descriptor(after_descriptor).kind == LogCollection {
-        let old = pager.descriptor_bounds(before_descriptor)
-        let new = pager.descriptor_bounds(after_descriptor)
-        pager.tiered_diff_window_span(mut spans, diff.id, old.first, new.first, low, high)?
-        pager.tiered_diff_window_span(mut spans, diff.id, old.next, new.next, low, high)?
-    }
-    Ok(pager.tiered_diff_merge(take spans))
+    let before_edges = take left
+    let after_edges = take right
+    disk_allocation(
+        scoped fn() -> Result[List[(Bytes, Bytes)], Error] {
+            let mut spans: List[(Bytes, Bytes)] = list.new()
+            for edge in before_edges {
+                pager.tiered_diff_add_span(mut spans, diff.id, edge, low, high)?
+            }
+            for edge in after_edges {
+                pager.tiered_diff_add_span(mut spans, diff.id, edge, low, high)?
+            }
+            read.tiered_diff_overlay_spans(mut spans, a.roots.collections, diff.id, low, high)?
+            read.tiered_diff_overlay_spans(mut spans, b.roots.collections, diff.id, low, high)?
+            let (
+                _,
+                before_descriptor,
+            ) = option.unwrap(page_layout.collection_slot(a.roots.collections.root, key))
+            let (
+                _,
+                after_descriptor,
+            ) = option.unwrap(page_layout.collection_slot(b.roots.collections.root, key))
+            if pages.collection_descriptor(before_descriptor).kind == LogCollection
+                && pages.collection_descriptor(after_descriptor).kind == LogCollection {
+                let old = pager.descriptor_bounds(before_descriptor)
+                let new = pager.descriptor_bounds(after_descriptor)
+                pager.tiered_diff_window_span(mut spans, diff.id, old.first, new.first, low, high)?
+                pager.tiered_diff_window_span(mut spans, diff.id, old.next, new.next, low, high)?
+            }
+            Ok(pager.tiered_diff_merge(take spans))
+        },
+    )
 }
 
 fn tiered_diff_paged(s: Snapshot, key: Bytes) -> bool {
@@ -354,12 +393,15 @@ fn tiered_diff_deepen(
     let mut pending: List[pager.TieredDiffEdge] = list.new()
     for take edge in take edges {
         if edge.level != top {
+            types.capacity(list.try_reserve(mut kept, 1))?
             list.push(mut kept, take edge)
             continue
         }
+        types.capacity(list.try_reserve(mut pending, 1))?
         list.push(mut pending, take edge)
         if list.len(pending) == pager.TIERED_DIFF_EXPAND {
             let children = tiered_diff_expand(via, s, take pending)?
+            types.capacity(list.try_reserve(mut kept, list.len(children)))?
             for take child in take children {
                 list.push(mut kept, take child)
             }
@@ -368,6 +410,7 @@ fn tiered_diff_deepen(
     }
     if list.len(pending) != 0 {
         let children = tiered_diff_expand(via, s, take pending)?
+        types.capacity(list.try_reserve(mut kept, list.len(children)))?
         for take child in take children {
             list.push(mut kept, take child)
         }
@@ -423,7 +466,11 @@ fn tiered_diff_fill(
     side.done = list.len(batch) < limit
     side.visited = side.visited + list.len(batch)
     if let Some(final_row) = list.last(batch) {
-        side.from = pager.scan_page_after(final_row.0)?
+        side.from = disk_allocation(
+            scoped fn() -> Result[Bytes, Error] {
+                pager.scan_page_after(final_row.0)
+            },
+        )?
     }
     side.rows = take batch
     side.at = 0
@@ -534,7 +581,7 @@ fn snapshot_collection_rows(
     limit: u64,
 ) -> Result[List[(Bytes, Arc[Bytes])], Error] waits {
     let tree = view s.roots.collections
-    let key = catalog.prefix(id)?
+    let key = diff_prefix(id)?
     let Some((_, descriptor)) = page_layout.collection_slot(tree.root, key) else {
         return Ok(list.new())
     }
