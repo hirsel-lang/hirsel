@@ -368,8 +368,9 @@ Only the Exec archive includes the loader and `__hirsel_atom_exec_binding`,
 an eight-byte pointer to `_hirsel_core_os_exec_ops`. The pointer and table
 link into `__DATA_CONST,__const` outside the 225 slot exports.
 
-The cross-link checks the complete slot export list and libSystem-only
-imports for each library and scoped HKDF executable. The Exec link uses
+The cross-link checks the complete slot export list of each library and
+libSystem-only imports for each library and scoped HKDF executable. LLD
+links the libraries and `rt-build` links the executables. The Exec link uses
 the Sim program object and explicitly requires the binding. Execution
 requires macOS.
 
