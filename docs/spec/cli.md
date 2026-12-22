@@ -653,7 +653,7 @@ A new group requires a decision on its proposed name, listener, store and policy
 The first release shows its grants against empty authority. A hold returns 75.
 An explicit plan returns 0 at the hold with effect `none`.
 
-An App release binds a Hub's `Places` parameters to template members through `app.class`. The template's Program supplies the child's grants.
+An App release binds a Place's `Places` parameters to configurations through `app.create`. The configuration's Program supplies the created Place's grants.
 The deploy preview includes these grants, the child bound, memory allowance and removal disposition.
 See [App hosted releases](app.md#app-8-hosted-release-and-durable-identity) and [Place classes](launch.md#place-classes).
 

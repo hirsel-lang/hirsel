@@ -8,11 +8,10 @@ function within that package. Creating a reference has no effect. Pass
 declarations to `new` to register entries, hosted Places, local providers and
 release jobs. `host_program` hosts a standalone program on the App's group: it
 keeps its package's program grants and `program_*` facts and owns no Place
-classes, publications, Place assets or private Env. `group` flattens nested declarations without assigning new names.
+creation capabilities, publications, Place assets or private Env. `group` flattens nested declarations without assigning new names.
 `grants` and `program_grants` narrow a Place's or program's grant ceiling
-without widening its declared grants, and `root_limit`, `program_root_limit`,
-and `template_root_limit` set a positive per-member or per-template root
-allowance.
+without widening its declared grants, and `root_limit` and
+`program_root_limit` set a positive per-member root allowance.
 
 `assets` binds a read-only Dir parameter and `bundle` names an existing
 Exec profile. A site input uses `optional` or `require` and needs a matching
@@ -21,36 +20,30 @@ Exec profile. A site input uses `optional` or `require` and needs a matching
 input with `argument`, `program_argument`, `program_input` or `private_env`. An address supplies
 no authority. Only explicit readiness predicates block startup.
 
-A class is private by default. `wire_class` adds a `WireOnly` ceiling to
-the selected template and class policy. The manager must own the matching
-wildcard HTTP site for the class origin. Each allowed browser Origin is an
-exact canonical HTTPS Origin. The operator can keep the class private or
-approve a subset of those Origins and disable wake. Approval cannot change
-the surface, path or issuer. A child-managed surface also requires a trusted
-manager and pinned code. A declaration alone never opens an ingress.
+A Place that is only created at run time is a configuration: a Place reference
+that no declaration registers as a member. `create(holder, configuration, limit)`
+gives a hosted Place the capability to create Places from it. The holder needs a
+`places.Places` parameter named by the configuration's key. `manage` adds the
+named operations on the created Places and `publish` adds a bounded number of
+code versions. None of the three implies another. All holders of a configuration
+share its namespace and must state one limit.
 
-Use `browser_class` with `BrowserAssets` for an immutable directory. Its
-surface names a read-only root in the template ceiling. For example,
-`surface: "site"` requires `ReadOnlyDir("site")`. Another directory grant
-under that root, such as `Dir("site/cache")`, prevents approval. The path
-is a canonical site prefix ending in `/`, and admission requires `ByHub`.
-The two surface kinds cannot substitute for one another. A private site
-requires explicit exposure, a dedicated hostname and trusted HTTPS before
-browser access is available.
+A configuration requires `memory`. `rooms` lists the rooms a birth may select and
+both are allowed without it. `network` and `asset_bytes` add resources. Publish a
+wildcard [HTTP site](http.md) owned by the configuration to give each birth its own
+browser origin, in either room. `surface` then lets exact HTTPS origins reach one
+Wire surface or one immutable asset directory. A declaration alone never opens
+an ingress.
 
-A class names its manager, template, code policy, limits, room and fork
-policy. Any pinned use requires a template recipe. A template used only
-through `published` may provide a manifest with explicit grants and no
-executable. A ceiling alone cannot authorize a child. Use
-`publication(manager, param, child)` to bind a Published class to a captured
-Place with an exposed Runner interface. Declare the child with `local` as
-a source input. It cannot be a hosted root. The manager needs a matching
-`places.Places` parameter. A publication binds the
-child source tree, requested grants, immutable assets and its checked offers.
-A child with a registered Runner operation may omit `app_permissions` or
-return an empty list. Both forms expose zero operations through consent.
-A pinned template cannot also supply this binding. Use `template_sdk_from`
-to name the separate source package.
+Without a publisher the code is pinned and a release needs its recipe. With one,
+a manifest with explicit grants is enough. A grant ceiling alone cannot authorize
+a created Place. Use `publication(configuration, source)` to take the first
+published version from a captured Place with an exposed Runner interface. Declare
+the source with `local`. It cannot be hosted. A publication binds the source tree,
+requested grants, immutable assets and its checked offers. A source with a
+registered Runner operation may omit `app_permissions` or return an empty list.
+Both forms expose zero operations through consent. Use `sdk_from` to generate an
+SDK from a separate source package.
 
 `project` checks the complete value and returns decisions referring to
 the flattened declarations. Composition and projection are pure. They

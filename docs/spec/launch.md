@@ -1427,8 +1427,8 @@ socket has a frame or closes, when the active release changes, and when the prox
 down. It forwards ready frames in both directions. Each public listener admits up to 64 concurrent
 connections. It closes excess sockets and admits new connections as workers finish. An
 [`app.hirsel`](app.md#app-1-one-value-in-ordinary-hirsel) composition can declare TS/ESM and
-Swift SDK outputs (`app.sdk`, `app.template_sdk`, `app.template_sdk_from`) for each serving
-Place or class template.
+Swift SDK outputs (`app.sdk`, `app.sdk_from`) for each serving Place or created Place
+configuration.
 
 | Form | Does |
 |---|---|
@@ -3337,14 +3337,12 @@ flat. The child has no class declaration or manager grant of its own.
 
 #### The class line
 
-An [`app.class`](app.md#app-1-one-value-in-ordinary-hirsel) declaration in `app.hirsel`
+An [`app.create`](app.md#created-places) declaration in `app.hirsel`
 ([APP-8](app.md#app-8-hosted-release-and-durable-identity)) binds each `Places` parameter of a
-Hub manager Place. Its `code` chooses the source of the child's recipe.
-`app.pinned(template)` (`Code::Pinned(template)`) names an attested recipe through an
-`app.template` member. `app.published(template, publications)` (`Code::Published(template, templates)`)
-names an `app.template` member's package roots and sets the maximum number of templates the Hub
-can hold.
-Both forms take the valued grant ceiling from that member's `Program.grants`. Omitting
+Hub to one configuration. Without a publisher the configuration's code is `Pinned` to an
+attested recipe. `app.publish(hub, configuration, limit)` makes it `Published`: the configuration
+names package roots and the limit is the most templates the Hub can hold.
+Both forms take the valued grant ceiling from the configuration's `Program.grants`. Omitting
 those grants gives an empty ceiling. The child's own Store directory and seed are
 identity-bound inputs. Both code sources admit the same kinds of grants, subject to the
 approved values and verified executor requirements.
@@ -3365,9 +3363,8 @@ DNS-01. A wildcard `FrontName` defaults to DNS-01. Front name matching is ASCII
 case-insensitive.
 
 A Published class serving untrusted web content uses a per-birth origin even
-when its code generates every page. A Published class with an origin runs each
-birth in its own process. An omitted room selects `Process` and an explicit
-`Pool` or `ScopedPool` is refused. Changing the hosted origin requires the
+when its code generates every page. Births with their own origin can run in
+either room. Changing the hosted origin requires the
 class to have no live births and no outstanding retirements at review and
 approval. A class can use immutable data files without declaring an origin.
 
@@ -5227,7 +5224,7 @@ executable these services:
 |---|---|---|
 | resolver | descriptor 4 and `HIRSEL_RESOLVER_INSTANCE` (32 hexadecimal digits) | a `Net` parameter whose grant has a `Resolve` rule; a `Cred` parameter whose STS endpoint is a DNS name |
 | compiler worker | `HIRSEL_LAUNCH_COMPILER` (an absolute path) | a `Compiler` parameter |
-| places | `HIRSEL_PLACES` (the decimal number of an inherited descriptor, a connected Unix stream to the platform host) | `Places`, `places.Seed` or `places.Ref[A, R]` |
+| places | `HIRSEL_PLACES` (`FD:GENERATION`: the decimal number of an inherited descriptor, a connected Unix stream to the platform host, and the nonzero namespace generation its grants are bound to; `FD` alone serves links only) | `Places`, `places.Seed` or `places.Ref[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |
 | staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation the start names) | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hdata](hdata.md#deployment-declarations)) |
 

@@ -22,8 +22,8 @@ pub fn compose() -> app.App {
     let notes = app.place("notes", ".")
     let web = http.site("notes.example.com", notes)
     app.new("notes", [
-        app.host(notes),
-        app.limits(notes, 3221225472),
+        app.host(notes, app.Process),
+        app.memory(notes, 3221225472),
         app.place_assets(notes, "web", "web/dist"),
         http.publish(web),
     ])

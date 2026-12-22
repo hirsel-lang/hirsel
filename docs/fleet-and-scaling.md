@@ -20,7 +20,7 @@ When one table outgrows RAM, switch that collection to `Tiered` residency on `Di
 
 Instead of provisioning databases by hand, a Hub Place creates and manages child Places programmatically through a `Places` capability bound to a **Place Class** ([Launch specification](/docs/spec/launch/), `core/core/places.hirsel`).
 
-An operator approves the class once in the Hub's deploy decision: its template recipe, its child grants, and its `app.ClassPolicy` (`children`, `memory`, `retire`, `room`, `fork`, `origin`, `asset_bytes`, `net_allowances`, and `delegation`). The Hub then creates or removes children through ordinary calls:
+An operator approves the class once in the Hub's deploy decision: its recipe or publication limit, its child grants, and the limits the App declares for the configuration (`app.create`, `app.manage`, `app.publish`, `app.rooms`, `app.memory`, `app.asset_bytes`, `app.network` and a wildcard site). The Hub then creates or removes children through ordinary calls:
 
 - `places.ensure(p, key, seed, room, intent)` registers a child Place in one catalog commit and returns `Created` or `Exists`. The child's identity is an HMAC of `key` under a per-class secret; children open no public socket of their own. Classes with an `origin` are reached at `https://<PlaceKey>.<suffix>/hirsel` (plain HTTP birth routes return empty `403`), while origin-free classes are reached through the Front at `/place/<PlaceKey>/hirsel*`.
 - `places.ensure_only(p)` attenuates a `Places` capability so a helper can ensure children without removing them.

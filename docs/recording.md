@@ -1722,8 +1722,6 @@ prefix through the launch arguments to find and verify the pin.
   `PLACE_LINK_SEND` answers one status byte and its arguments are the frame's digest;
   `PLACE_LINK_RECV` answers `00` followed by the full frame. A failed delivery carries no
   payload. Answers longer than one chunk continue in `DATA` frames.
-- `PLACE_HOSTED` answers Unavailable in a recording run and sends nothing, so a tape
-  never holds one.
 - Recording and replay of call-slot and `Seed` grants are unavailable until their
   providers record through the tape; until then a recording run that requires one stops
   before `main`.
