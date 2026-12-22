@@ -81,9 +81,10 @@ fn loader_stat(fd: u64, out: u64, kind: u64) -> bool noalloc {
 
 // Duplicate the checked file above the child's reserved descriptors before
 // cloning. The child uses only syscalls and executes that same open file.
+// A `report` descriptor above 5 receives the errno of a failed exec.
 // Returns the pidfd plus one, or a negated errno.
 @private_kernel
-fn loader_launch(file: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) -> u64 noalloc {
+fn loader_clone(file: u64, channel: u64, cwd: u64, nofile: u64, report: u64) -> u64 noalloc {
     let args = rt.stack_alloc(128, 8)
     let argv = rt.stack_alloc(24, 8)
     rt.store64(argv, rt.global(loader_name))
@@ -125,8 +126,33 @@ fn loader_launch(file: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) -
             if ok
                 && rt.syscall(292, channel, 3, 0) == 3
                 && rt.syscall(292, image, 4, 0x80000) == 4
-                && rt.syscall(436, 5, 0xffffffff, 0) == 0 {
-                let executed = rt.syscall(322, 4, argv + 16, argv, argv + 16, 0x1000)
+                && (report > 0x7fffffff || rt.syscall(292, report, 5, 0x80000) == 5)
+                && rt.syscall(
+                    436,
+                    if report > 0x7fffffff {
+                        5
+                    } else {
+                        6
+                    },
+                    0xffffffff,
+                    0,
+                )
+                    == 0 {
+                let mut executed = rt.syscall(322, 4, argv + 16, argv, argv + 16, 0x1000)
+                if report <= 0x7fffffff {
+                    // A sibling thread's child can hold a staged file open for
+                    // writing until its own exec.
+                    let mut tries = 0
+                    while executed == 0 - 26 && tries < 100 {
+                        rt.store64(args, 0)
+                        rt.store64(args + 8, 1000000)
+                        let slept = rt.syscall(35, args, 0)
+                        executed = rt.syscall(322, 4, argv + 16, argv, argv + 16, 0x1000)
+                        tries = tries + 1
+                    }
+                    rt.store64(args, 0 - executed)
+                    let told = rt.syscall(1, 5, args, 8)
+                }
             }
             let stopped = rt.syscall(231, 127)
         } else if rt.sys_errno(pid) == 0 {
@@ -143,4 +169,118 @@ fn loader_launch(file: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) -
 @private_kernel
 fn loader_retire(token: u64) noalloc {
     loader_close(token - 1)
+}
+
+@private_kernel
+fn loader_launch(file: u64, channel: u64, cwd: u64, scratch: u64, nofile: u64) -> u64 noalloc {
+    loader_clone(file, channel, cwd, nofile, 0 - 1)
+}
+
+// Wait until the child has executed `file`. A failed exec returns its errno.
+@private_kernel
+fn loader_execute(file: u64, channel: u64, cwd: u64, nofile: u64) -> u64 noalloc {
+    let pair = rt.stack_alloc(8, 8)
+    let word = rt.stack_alloc(8, 8)
+    let mut token = rt.syscall(293, pair, 0x80000)
+    if rt.sys_errno(token) == 0 {
+        let input = rt.load32(pair)
+        let report = rt.syscall(72, rt.load32(pair + 4), 1030, 8)
+        loader_close(rt.load32(pair + 4))
+        token = report
+        if rt.sys_errno(report) == 0 {
+            token = loader_clone(file, channel, cwd, nofile, report)
+            loader_close(report)
+            if rt.sys_errno(token) == 0 {
+                let mut n = c.hirsel_core_host_read(input, word, 8)
+                while n == 0 - 4 {
+                    n = c.hirsel_core_host_read(input, word, 8)
+                }
+                if n == 8 {
+                    loader_reap(token)
+                    token = 0 - rt.load64(word)
+                }
+            }
+        }
+        loader_close(input)
+    }
+    token
+}
+
+@private_kernel
+fn loader_memory(data: u64, n: u64) -> u64 noalloc {
+    let fd = rt.syscall(319, rt.global(loader_name), 3)
+    let mut code = rt.sys_errno(fd)
+    if code == 0 {
+        code = loader_write(fd, data, n)
+        if code == 0 {
+            code = rt.sys_errno(loader_chmod(fd))
+        }
+        if code == 0 {
+            // F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW and F_SEAL_WRITE
+            code = rt.sys_errno(rt.syscall(72, fd, 1033, 15))
+        }
+        if code != 0 {
+            loader_close(fd)
+        }
+    }
+    if code == 0 {
+        fd
+    } else {
+        0 - code
+    }
+}
+
+// A container may forbid memory files or executing them. Only that refusal
+// writes the helper to disk.
+@private_kernel
+fn loader_embedded(
+    data: u64,
+    n: u64,
+    channel: u64,
+    cwd: u64,
+    scratch: u64,
+    staged: u64,
+    nofile: u64,
+) -> u64 noalloc {
+    let memory = loader_memory(data, n)
+    let mut token = memory
+    if rt.sys_errno(memory) == 0 {
+        token = loader_execute(memory, channel, cwd, nofile)
+        loader_close(memory)
+    }
+    let code = rt.sys_errno(token)
+    if code == 38 || code == 13 || code == 1 {
+        let file = loader_stage(staged, data, n)
+        token = file
+        if rt.sys_errno(file) == 0 {
+            token = loader_execute(file, channel, cwd, nofile)
+            loader_close(file)
+        }
+    }
+    token
+}
+
+@private_kernel
+fn loader_random(out: u64) -> u64 noalloc {
+    rt.syscall(318, out, 8, 0)
+}
+
+@private_kernel
+fn loader_create(path: u64) -> u64 noalloc {
+    let nofollow = if rt.linux_arm64() == 1 {
+        0x8000
+    } else {
+        0x20000
+    }
+    rt.syscall(257, 0 - 100, path, 0x800c2 | nofollow, 320)
+}
+
+@private_kernel
+fn loader_chmod(fd: u64) -> u64 noalloc {
+    rt.syscall(91, fd, 320)
+}
+
+@private_kernel
+fn loader_unlink(path: u64) noalloc {
+    let removed = rt.syscall(263, 0 - 100, path, 0)
 }

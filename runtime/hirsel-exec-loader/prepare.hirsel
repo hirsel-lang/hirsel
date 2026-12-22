@@ -41,21 +41,28 @@ fn loader_executable_file(fd: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn loader_session(plan: u64, path: u64, buf: u64) -> u64 noalloc {
+fn loader_session(plan: u64, helper: u64, embedded: u64, buf: u64) -> u64 noalloc {
     let spec = rt.borrow_mut(LoaderPlan, plan)
-    let fd = loader_open(path, false, true)
     let sockets = rt.stack_alloc(8, 8)
-    let mut code = loader_executable_file(fd)
+    let mut fd = 0 - 1
+    let mut code = 0
+    if embedded == 0 {
+        fd = loader_open(helper, false, true)
+        code = loader_executable_file(fd)
+    }
     if code == 0 {
         code = rt.sys_errno(c.hirsel_core_host_pair(sockets))
     }
     if code == 0 {
         let local = rt.load32(sockets)
         let remote = rt.load32(sockets + 4)
-        let token = if local > 2 {
-            loader_launch(fd, remote, spec.cwd, buf, spec.nofile)
-        } else {
+        let token = if local <= 2 {
             0 - 9
+        } else if embedded != 0 {
+            let staged = buf + loader_staged()
+            loader_embedded(helper, embedded, remote, spec.cwd, buf, staged, spec.nofile)
+        } else {
+            loader_launch(fd, remote, spec.cwd, buf, spec.nofile)
         }
         code = rt.sys_errno(token)
         loader_close(remote)
@@ -71,7 +78,14 @@ fn loader_session(plan: u64, path: u64, buf: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn loader_start(plan: u64, selection: u64, fields: u64, helper: u64, path: u64) -> u64 noalloc {
+fn loader_start(
+    plan: u64,
+    selection: u64,
+    fields: u64,
+    helper: u64,
+    embedded: u64,
+    path: u64,
+) -> u64 noalloc {
     let spec = rt.borrow_mut(LoaderPlan, plan)
     let s = rt.borrow_mut(LoaderProfile, selection)
     let mut code = loader_denied()
@@ -87,7 +101,7 @@ fn loader_start(plan: u64, selection: u64, fields: u64, helper: u64, path: u64) 
     if code == 0 {
         spec.cwd = loader_cwd(selection, rt.load64(fields + 32), path)
         code = if spec.cwd > 2 && spec.cwd <= 0x7fffffff {
-            loader_session(plan, helper, s.scratch)
+            loader_session(plan, helper, embedded, s.scratch)
         } else {
             loader_denied()
         }
@@ -109,8 +123,8 @@ fn loader_parent(path: u64, n: u64) -> u64 noalloc {
 }
 
 // request is FILE NAME[,NAME]. The base view contains the host or install
-// marker, source pin and helper path, then the exact policy_encoding bytes
-// emitted by the compiler, including the optional install suffix.
+// marker, source pin and helper path or bytes, then the exact policy_encoding
+// bytes emitted by the compiler, including the optional install suffix.
 @private_kernel
 fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> u64 noalloc {
     let req = rt.load64(binding)
@@ -124,7 +138,7 @@ fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> u64 noa
     s.root = scratch + 16384
     s.image_path = scratch + 20480
     let path = scratch + 24576
-    let helper = scratch + 28672
+    let mut helper = scratch + 28672
     let mut split = size
     while split != 0 && rt.load8(req + split - 1) != 32 {
         split = split - 1
@@ -132,9 +146,18 @@ fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> u64 noa
     let mut code = loader_denied()
     let mut ok = split > 1 && split < size && len >= 58 && loader_clean(req, size)
     if ok {
-        let installed = rt.load64(base) == 0x6c6c6174736e6900 && rt.load8(base + 8) == 58
-        let header = if installed {
+        // "\0install:", "\0install-embed:" and "\0embed:"
+        let relative = rt.load64(base) == 0x6c6c6174736e6900
+        let tail = rt.load64(base + 8) & 0xffffffffffffff
+        let carried = relative && tail == 0x3a6465626d652d
+        let installed = carried || (relative && (tail & 255) == 58)
+        let embedded = carried || (rt.load64(base) & 0xffffffffffffff) == 0x3a6465626d6500
+        let header = if carried {
+            15
+        } else if installed {
             9
+        } else if embedded {
+            7
         } else {
             1
         }
@@ -143,13 +166,18 @@ fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> u64 noa
         let hp = source + 36
         let data = hp + hn
         let limit = base + len
-        ok = (installed || rt.load8(base) == 46) && hn > 0 && hn < 4096 && data + 25 <= limit
+        ok = (installed || embedded || rt.load8(base) == 46)
+            && hn > 0
+            && (embedded || hn < 4096)
+            && data + 25 <= limit
         let mut dir = 0
-        if ok && (installed || rt.load8(hp) != 47) {
+        if ok && (installed || (!embedded && rt.load8(hp) != 47)) {
             dir = loader_parent(s.root, loader_executable(s.root))
             ok = dir != 0 && rt.load8(s.root) == 47
         }
-        if ok {
+        if embedded {
+            helper = hp
+        } else if ok {
             ok = if rt.load8(hp) == 47 {
                 loader_copy(helper, 0, hp, hn)
             } else {
@@ -189,7 +217,18 @@ fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> u64 noa
                 }
                 if code == 0 {
                     code = if loader_good(r) && rt.load64(r) == limit {
-                        loader_start(plan, selection, fields, helper, path)
+                        loader_start(
+                            plan,
+                            selection,
+                            fields,
+                            helper,
+                            if embedded {
+                                hn
+                            } else {
+                                0
+                            },
+                            path,
+                        )
                     } else {
                         loader_denied()
                     }
@@ -202,13 +241,23 @@ fn loader_binding(binding: u64, fields: u64, plan: u64, scratch: u64) -> u64 noa
 
 @private_kernel
 fn loader_pages() -> u64 noalloc {
-    8421376
+    8437760
+}
+
+// Scratch offset of the staged helper's path, empty when there is no file.
+@private_kernel
+fn loader_staged() -> u64 noalloc {
+    32768
 }
 
 @private_kernel
 fn loader_clean_plan(plan: u64) noalloc {
     let p = rt.borrow_mut(LoaderPlan, plan)
     loader_close(p.cwd)
+    let staged = p.body + 8388608 + loader_staged()
+    if rt.load8(staged) != 0 {
+        loader_unlink(staged)
+    }
     if p.length != 0 {
         rt.wipe(p.body, p.length)
     }
@@ -246,20 +295,25 @@ pub fn hirsel_core_loader_prepare(binding: u64, fields: u64, mask: u64, plan: u6
     code
 }
 
-// After the handshake, release the body and cwd. Only the private wait
-// token survives. Its second and final call follows closure of the stream.
+@private_kernel
+fn loader_reap(token: u64) noalloc {
+    let info = rt.stack_alloc(128, 8)
+    let mut rc = c.hirsel_core_host_reap(token - 1, info, 0)
+    while rc == 0 - 4 {
+        rc = c.hirsel_core_host_reap(token - 1, info, 0)
+    }
+    loader_retire(token)
+}
+
+// After the handshake, release the body, cwd and staged helper. Only the
+// private wait token survives. Its second and final call follows closure of the stream.
 @private_kernel
 pub fn hirsel_core_loader_finish(plan: u64) noalloc {
     let p = rt.borrow_mut(LoaderPlan, plan)
     if p.body != 0 {
         loader_clean_plan(plan)
     } else if p.token != 0 {
-        let info = rt.stack_alloc(128, 8)
-        let mut rc = c.hirsel_core_host_reap(p.token - 1, info, 0)
-        while rc == 0 - 4 {
-            rc = c.hirsel_core_host_reap(p.token - 1, info, 0)
-        }
-        loader_retire(p.token)
+        loader_reap(p.token)
         p.token = 0
     }
 }

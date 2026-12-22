@@ -1583,12 +1583,21 @@ contains two pointer/length pairs (request and base) and 32 raw SHA-256
 bytes for the canonical policy. The request is `FILE NAME[,NAME]`.
 The base concatenates these fields without padding or terminators.
 
-1. A single `.` for a host policy or a NUL byte followed by `install:`
-   for a policy relative to the running executable's directory.
+1. The form. An installed policy is relative to the running executable's directory.
+
+   | Header | Policy | Field 3 |
+   | --- | --- | --- |
+   | `.` | host | helper path |
+   | `\0install:` | installed | helper path |
+   | `\0embed:` | host | helper image |
+   | `\0install-embed:` | installed | helper image |
+
+   `\0` is one NUL byte.
 2. The 32-byte SHA-256 of the policy source.
-3. A little-endian u32 byte length and helper path bytes. Relative paths
-   start at the executable's directory.
-   The kit installs `runtime/<triple>/<sha256>/hirsel-exec-helper`.
+3. A little-endian u32 byte length, then the helper path or the bytes of the
+   helper executable. Relative paths start at the executable's directory.
+   The kit installs `runtime/<triple>/<sha256>/hirsel-exec-helper`. An empty
+   or truncated image is `Denied`.
 4. The [canonical policy](../../compiler/hirsel-compiler/native_process.hirsel)
    starting with `hirsel.exec-policy.v3`, including the target and file
    table for an installed policy.
@@ -1612,6 +1621,15 @@ The base concatenates these fields without padding or terminators.
   release the body and cwd. Only the wait token survives. After closing
   the private stream, the runtime calls `finish` with that token and five zero
   words to reap the helper. Each Proc owns its own session.
+
+Each spawn starts its own helper from an embedded image. Linux writes the image
+to a sealed memory file and executes that descriptor. If the system refuses to
+create or execute it with ENOSYS, EACCES or EPERM, the loader writes a 0500 file
+with a random name in `$TMPDIR`, or `/tmp` unless that is an absolute path.
+Darwin always writes the file, and clones a helper named by path into a private
+directory in `/tmp`. macOS kills a process whose image is unlinked before it has
+loaded, so `finish` removes the file or clone after the handshake. A failed
+`prepare` removes it at once. A run killed between the two leaves it.
 
 The [dispatch probe](tests/exec.c) uses the real loader, helper and a
 worker. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.

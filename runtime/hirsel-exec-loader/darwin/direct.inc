@@ -1,5 +1,6 @@
 extern fn openat(dir: i32, name: u64, flags: i32, mode: u32) -> i32 noalloc
 extern fn unlinkat(dir: i32, name: u64, flags: i32) -> i32 noalloc
+extern fn arc4random_buf(data: u64, n: u64) noalloc
 extern fn hirsel_core_host_fstat(fd: u64, out: u64) -> u64 noalloc
 extern fn hirsel_core_host_getpid() -> u64 noalloc
 extern fn hirsel_core_host_proc_pidpath(pid: u64, buf: u64, size: u64) -> u64 noalloc

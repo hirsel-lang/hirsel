@@ -1,5 +1,7 @@
 extern fn hirsel_core_sha256_blocks(state: u64, data: u64, blocks: u64) noalloc
 extern fn hirsel_core_host_read(fd: u64, data: u64, n: u64) -> u64 noalloc
+extern fn hirsel_core_host_write(fd: u64, data: u64, n: u64) -> u64 noalloc
+extern fn getenv(key: u64) -> u64 noalloc
 extern fn hirsel_core_host_close(fd: u64) -> u64 noalloc
 extern fn hirsel_core_host_pair(out: u64) -> u64 noalloc
 extern fn hirsel_core_host_reap(child: u64, info: u64, flags: u64) -> u64 noalloc

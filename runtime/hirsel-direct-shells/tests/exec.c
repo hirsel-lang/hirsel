@@ -5,16 +5,21 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
+#include <sys/syscall.h>
 #include "../../tests/openat2.h"
 
 typedef uintptr_t Word;
@@ -235,7 +240,7 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
 extern const Word hirsel_core_os_exec_ops[3];
 static pid_t descendant;
 static Word binding[8];
-static unsigned char encoded_binding[16384];
+static unsigned char encoded_binding[1 << 22];
 
 static void load_binding(const char *file, const char *request) {
     FILE *f = fopen(file,"rb");
@@ -433,6 +438,108 @@ static uint8_t installed(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static void exits(Word ctx) {
+    Process p = launch(ctx,14,"exit",0);
+    Word proc = ok(p.outcome);
+    assert(ok(hirsel_core_exec_wait(ctx,proc,0,0,0,0)) == 37);
+    hirsel_core_media_drop(ctx,proc);
+    no_children();
+}
+
+static Word embed_header;
+static uint8_t embedded(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    unsigned char *size = encoded_binding + 32 + embed_header + 32;
+    Word full = binding[3];
+    uint32_t n, wrong;
+    memcpy(&n,size,sizeof n);
+    // Lengths that are empty, short, long, or beyond the blob.
+    uint32_t lengths[] = {0,n-1,n+1,(uint32_t)full,UINT32_MAX};
+    for (unsigned i = 0; i < sizeof lengths/sizeof *lengths; ++i) {
+        wrong = lengths[i];
+        memcpy(size,&wrong,sizeof wrong);
+        assert(launch(ctx,14,"exit",0).outcome.error == 1);
+    }
+    memcpy(size,&n,sizeof n);
+    // Cuts in the header, length, helper and policy.
+    Word cuts[] = {embed_header,embed_header+34,embed_header+36,embed_header+36+n/2,embed_header+36+n,full-1};
+    for (unsigned i = 0; i < sizeof cuts/sizeof *cuts; ++i) {
+        binding[3] = cuts[i];
+        assert(launch(ctx,14,"exit",0).outcome.error == 1);
+    }
+    binding[3] = full;
+    no_children();
+    // No usable TMPDIR: the helper must run from memory.
+    assert(!setenv("TMPDIR","/nonexistent",1));
+    exits(ctx);
+    exits(ctx);
+    unsigned char *magic = size + 4;
+    *magic ^= 1;
+    refused(launch(ctx,14,"exit",0),ENOEXEC);
+    *magic ^= 1;
+    no_children();
+    return 0;
+}
+
+#ifdef __x86_64__
+static unsigned entries(const char *path) {
+    DIR *d = opendir(path);
+    assert(d);
+    unsigned n = 0;
+    for (struct dirent *e; (e = readdir(d));) n += e->d_name[0] != '.';
+    closedir(d);
+    return n;
+}
+
+static uint8_t staged(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(!setenv("TMPDIR","/nonexistent",1));
+    refused(launch(ctx,14,"exit",0),ENOENT);
+    char dir[] = "/tmp/hirsel-exec-test.XXXXXX";
+    assert(mkdtemp(dir) && !setenv("TMPDIR",dir,1));
+    exits(ctx);
+    assert(!entries(dir));
+    unsigned char *magic = encoded_binding + 32 + embed_header + 36;
+    *magic ^= 1;
+    refused(launch(ctx,14,"exit",0),ENOEXEC);
+    *magic ^= 1;
+    assert(!entries(dir) && !rmdir(dir));
+    no_children();
+    return 0;
+}
+
+static uint8_t unexecuted(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    char dir[] = "/tmp/hirsel-exec-test.XXXXXX";
+    assert(mkdtemp(dir) && !setenv("TMPDIR",dir,1));
+    refused(launch(ctx,14,"exit",0),EACCES);
+    assert(!entries(dir) && !rmdir(dir));
+    no_children();
+    return 0;
+}
+
+// Irreversible, so each refusal runs in its own child.
+static void refuse_call(Word *input, unsigned call, unsigned code, Entry entry) {
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        struct sock_filter rules[] = {
+            BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+            BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,call,0,1),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|code),
+            BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+        };
+        struct sock_fprog program = {sizeof rules/sizeof *rules,rules};
+        assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+        assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
+        assert(!hirsel_core_os_run(input,0,entry));
+        _exit(0);
+    }
+    int status;
+    assert(waitpid(child,&status,0) == child && !status);
+}
+#endif
+
 static unsigned fd_count(void) {
     DIR *d = opendir("/proc/self/fd");
     assert(d);
@@ -477,6 +584,26 @@ int main(void) {
     assert(!chdir("files"));
     assert(!hirsel_core_os_run(input,0,installed));
     no_children();
+    assert(!chdir(".."));
+    assert(!rename("exec-helper","exec-helper.real"));
+    struct { char *file, *request, *header; } forms[] = {
+        {"exec-embed.binding","exec.hdata worker","embed:"},
+        {"installed-embed.binding","installed.hdata worker","install-embed:"},
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        load_binding(forms[i].file,forms[i].request);
+        embed_header = strlen(forms[i].header) + 1;
+        assert(!encoded_binding[32] && !memcmp(encoded_binding+33,forms[i].header,embed_header-1));
+        assert(!hirsel_core_os_run(input,0,embedded));
+        no_children();
+#ifdef __x86_64__
+        refuse_call(input,SYS_memfd_create,ENOSYS,staged);
+        refuse_call(input,SYS_memfd_create,EACCES,staged);
+        refuse_call(input,SYS_memfd_create,EPERM,staged);
+        refuse_call(input,SYS_execveat,EACCES,unexecuted);
+#endif
+    }
+    assert(!rename("exec-helper.real","exec-helper"));
     assert(n == fd_count());
-    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation and custody passed");
+    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation, custody and embedded helpers passed");
 }
