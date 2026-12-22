@@ -1570,7 +1570,7 @@ starting the session.
 
 While dev is running, `hirsel login STATE --local` with that directory selects the
 Catalog and replaces the `local` context. Before creating the child, set
-[retention](fleet.md#class-history-retention) with `hirsel fleet class-history`.
+[retention](fleet.md#place-history-retention) with `hirsel fleet class-history`.
 Use `hirsel host quota set MEMBER --context local` with `--groups`, `--live` and
 all five fork allowances (`--fork-workers`, `--fork-capture-bytes`, `--fork-reseal-bytes`,
 `--fork-job-capture-bytes` and `--fork-job-reseal-bytes`). This replaces the entire
@@ -3821,7 +3821,7 @@ ordinary group of its executor.
    Fleet designates an eraser for P and the exact claim. The eraser installs the
    terminal Bucket head. Its first authorized sweep leaves only that head, and the
    janitor re-sweeps the prefix forever. The Hub and its other children keep serving.
-   See [FLT-10](fleet.md#removing-a-bucket-seated-class-child).
+   See [FLT-10](fleet.md#retiring-a-registered-place).
 4. The host drops the child name generation once its group and Fleet assignment have
    ended. The Hub deletes its withdrawal on Catalog acknowledgement. Restarts and
    repeated removals while the key is vacant retry outstanding withdrawal for that birth.

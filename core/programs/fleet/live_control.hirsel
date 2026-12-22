@@ -1,7 +1,3 @@
-pub type ScopeSubject: codec + key + send =
-    GroupScope(String, u64)
-    | ClassScope(String, u64, String, u64)
-
 pub type PlaceRow: codec + key + send {
     kernel: fleet_kernel.move_kernel.State,
     head_store: Option[store.StoreId],
@@ -118,8 +114,7 @@ type RetainedDue {
 type Scheduler {
     sweep: Sweep,
     drain: DrainPass,
-    retained_due: RetainedDue,
-    class_removal: u64
+    retained_due: RetainedDue
 }
 
 type HeadJob: send {
@@ -719,7 +714,6 @@ pub fn control_open(
             sweep: Sweep(cursor: 0, next_at: 0, out: 0),
             drain: DrainPass(active: false, cursor: 0, again: false),
             retained_due: RetainedDue(cursor: None),
-            class_removal: 0,
         ),
         source: None,
         witness: map.new(),
@@ -1399,6 +1393,11 @@ pub type OperatorAsk: codec + send =
     | MintInvite(Option[u64], Option[String])
     | Registered(u64, platform.operator.RegistrationKey)
     | RemovePlace(u64)
+    | ApprovePlaces(PlacesApproval)
+    | LimitPlaces(PlacesLimits)
+    | NamespacePlaces(u64, Option[Bytes], u64)
+    | IdentityPlace(PlaceIdentity)
+    | RetireIdentity(PlaceIdentity)
     | ConfirmBucketRevoked(u64)
     | RemovalStream(u64, u64, Option[platform.operator.StreamEntry])
     | DecideHorizonPolicy(Bytes, Option[u32], u64)
@@ -1435,6 +1434,11 @@ pub type OperatorAnswer: codec + send =
     | RegistryUnavailable
     | RemovalRecorded(u64, RemovalPhase, bool)
     | HistoryUnavailable
+    | PlacesApproved(u64, u64)
+    | PlacesLimited(PlaceNamespace)
+    | PlacesNotRecorded
+    | NamespaceListed(PlacesResult)
+    | IdentityRecorded(PlaceEntry)
     | BucketRevocationRecorded(u64, u64)
     | MustRevokeNode(u64)
     | PendingStream(Option[platform.operator.StreamEntry])
@@ -1509,8 +1513,72 @@ pub fn operator(
             if !host_links.can_configure(hub) {
                 return NotController
             }
-            match begin_removal(mut c, mut d, mut db, place) {
+            match begin_removal(mut c, mut d, mut db, place, true) {
                 Ok(take answer) => take answer,
+                Error(e) => DeployRefused(e),
+            }
+        },
+        ApprovePlaces(approval) => {
+            if !host_links.can_configure(hub) {
+                return NotController
+            }
+            match approve_places(mut db, c.tables, d.signer.random, approval) {
+                Ok(Some(generation)) => {
+                    let tenure = host_links.local_incarnation(hub)
+                    match namespace_fence(c, db, generation, tenure) {
+                        Ok(Some(fence)) => PlacesApproved(generation, fence),
+                        Ok(None) => PlacesNotRecorded,
+                        Error(e) => DeployRefused(e),
+                    }
+                },
+                Ok(None) => PlacesNotRecorded,
+                Error(e) => DeployRefused(e),
+            }
+        },
+        LimitPlaces(limits) => {
+            if !host_links.can_configure(hub) {
+                return NotController
+            }
+            match limit_places(mut db, c.tables, limits) {
+                Ok(Some(take space)) => PlacesLimited(take space),
+                Ok(None) => PlacesNotRecorded,
+                Error(e) => DeployRefused(e),
+            }
+        },
+        NamespacePlaces(generation, after, limit) => {
+            if !host_links.can_configure(hub) {
+                return NotController
+            }
+            if limit == 0 {
+                return DeployRefused(InvalidRequest)
+            }
+            match list_places(c, db, generation, clone(after), limit) {
+                Ok(take page) => NamespaceListed(take page),
+                Error(e) => DeployRefused(e),
+            }
+        },
+        IdentityPlace(at) => {
+            if !host_links.can_configure(hub) {
+                return NotController
+            }
+            match inspect_place(c, db, at) {
+                Ok(Some(take entry)) => IdentityRecorded(take entry),
+                Ok(None) => PlacesNotRecorded,
+                Error(e) => DeployRefused(e),
+            }
+        },
+        RetireIdentity(at) => {
+            if !host_links.can_configure(hub) {
+                return NotController
+            }
+            match retire_place(mut c, mut d, mut db, at) {
+                Ok(Some(_)) => match inspect_place(c, db, at) {
+                    Ok(Some(take entry)) => IdentityRecorded(take entry),
+                    Ok(None) => PlacesNotRecorded,
+                    Error(e) => DeployRefused(e),
+                },
+                Ok(None) => HistoryUnavailable,
+                Error(UnknownPlace) => PlacesNotRecorded,
                 Error(e) => DeployRefused(e),
             }
         },
@@ -1634,7 +1702,6 @@ pub fn control_pump_at(
 ) -> Result[(), MoveError] waits {
     let probes = observe_disruption(mut c, mut db, hub, true)?
     host_links.send_probes(mut hub, probes)
-    class_removal_step(mut c, mut d, mut db)?
     let now = host.mono_ns(clock)
     let mut next_draining: Map[u64, bool] = map.new()
     let mut entered_drain = false

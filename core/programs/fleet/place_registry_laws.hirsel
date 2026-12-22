@@ -1,0 +1,367 @@
+fn law_approve(mut cl: MoveCluster, holder: u64, limit: u64, tenant_limit: u64) -> u64 waits {
+    let approval = live.PlacesApproval(
+        request: [1u8; 16],
+        configuration: [2u8; 32],
+        tenant: b"tenant",
+        tenant_limit,
+        sponsor: "sponsor",
+        steward: "steward",
+        process: true,
+        packed: true,
+        limit,
+        operation_limit: 16,
+        holder,
+    )
+    let PlacesApproved(
+        generation,
+        5u64,
+    ) = operator_ask(mut cl, ApprovePlaces(clone(approval))) else {
+        fail("the namespace was not approved")
+    }
+    let PlacesApproved(again, 5u64) = operator_ask(mut cl, ApprovePlaces(clone(approval))) else {
+        fail("the repeated approval was refused")
+    }
+    assert(again == generation)
+    let mut changed = take approval
+    changed.limit += 1
+    let PlacesNotRecorded = operator_ask(mut cl, ApprovePlaces(take changed)) else {
+        fail("a changed approval reused its request")
+    }
+    generation
+}
+
+fn law_caller(mut cl: MoveCluster, id: u8, place: u64) waits {
+    let Deployed(
+        1u64,
+        6u64,
+    ) = operator_ask(
+        mut cl,
+        PlaceCommand(placement(id, place, Some(1), "caller-\(place)", false)),
+    ) else {
+        fail("fixture: the calling Place was not seated on host 1")
+    }
+}
+
+fn law_request(
+    generation: u64,
+    place: u64,
+    grant: u64,
+    fence: u64,
+    operation: u8,
+    action: live.PlacesAction,
+) -> live.PlacesAsk {
+    live.PlacesAsk(
+        fleet: result.unwrap(std.hex.decode_string(FLEET_PUBLIC)),
+        node: 1,
+        incarnation: 6,
+        place,
+        namespace_generation: generation,
+        grant,
+        fence,
+        operation: [operation; 16],
+        action: clone(action),
+    )
+}
+
+fn law_send_places(
+    mut cl: MoveCluster,
+    random: Random,
+    key: Secret[Bytes],
+    ask: live.PlacesAsk,
+) waits {
+    let mut sig: Bytes = list.with_capacity(64)
+    let _ = result.unwrap(secret.sign(key, Ed25519, random, live.places_ask_message(ask), mut sig))
+    live.send_stream(mut cl.b.hub, 0, PlacesAskFrame(clone(ask), take sig))
+}
+
+fn law_places(
+    mut cl: MoveCluster,
+    clock: Clock,
+    random: Random,
+    key: Secret[Bytes],
+    ask: live.PlacesAsk,
+) -> live.PlacesResult waits {
+    list.clear(mut cl.wires1)
+    law_send_places(mut cl, random, key, ask)
+    let start = host.mono_ns(clock)
+    loop {
+        move_step(mut cl, clock, random)
+        for wire in cl.wires1 {
+            if let PlacesAnswerFrame(echo, answer, signature) = wire {
+                if echo == ask
+                    && ed25519.verify(
+                        result.unwrap(std.hex.decode_string(FLEET_PUBLIC)),
+                        live.places_answer_message(ask, answer),
+                        signature,
+                    ) {
+                    return clone(answer)
+                }
+            }
+        }
+        check_time(clock, start, "no signed Places answer for this exact request")
+    }
+}
+
+/// Live charges on the namespace, its tenant and its root grant.
+fn law_charges(cl: MoveCluster, generation: u64) -> (u64, u64, u64) waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    let snap = store.snapshot(cl.db)
+    let t = view cl.control.tables.identities
+    let space = option.unwrap(result.unwrap(store.get(reader, snap, t.namespaces, generation)))
+    let tenant = option.unwrap(result.unwrap(store.get(reader, snap, t.tenants, space.tenant)))
+    let root = option.unwrap(result.unwrap(store.get(reader, snap, t.grants, (generation, 1u64))))
+    (space.held, tenant.held, root.held)
+}
+
+fn law_ensure(key: String, seed: u8) -> live.PlacesAction {
+    EnsurePlace(clone(string.as_bytes(key)), PackedRoom, [seed; 32])
+}
+
+fn want_for_birth(
+    key: Secret[Bytes],
+    random: Random,
+    generation: u64,
+    birth: Inline[u8, 41],
+) -> platform.operator.PlaceWant {
+    let group = live.birth_text(birth)
+    let fleet = result.unwrap(std.hex.decode_string(FLEET_PUBLIC))
+    let request = platform.operator.place_request(fleet, 1, group, generation, 0)
+    let mut want = signed_want(
+        key,
+        random,
+        KID_A_BIRTH, "\(request:x)",
+        platform.operator.place_number(request),
+    )
+    want.group = clone(group)
+    want.group_incarnation = generation
+    want
+        .scope = live
+        .place_identity_scope(live.PlaceIdentity(namespace_generation: generation, birth))
+    want
+        .signature = result
+        .unwrap(cut_law_sign(key, random, platform.operator.place_want_message(want)))
+    want
+}
+
+@test
+fn fleet_ensures_one_birth_across_a_lost_reply(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let key = want_key(mut cl, random)
+    law_caller(mut cl, 21, 21)
+    law_caller(mut cl, 22, 22)
+    let generation = law_approve(mut cl, 21, 3, 9)
+    let first = law_request(generation, 21, 1, 5, 1, law_ensure("a", 1))
+
+    let mut other_public: Bytes = list.with_capacity(32)
+    let stranger = law_attestation(random, mut other_public)
+    law_send_places(mut cl, random, stranger, first)
+    idle_until(mut cl, clock, random, TEN_RESENDS_NS)
+    assert(law_charges(cl, generation) == (0u64, 7u64, 0u64))
+    for wrong in [
+        law_request(generation, 22, 1, 5, 1, law_ensure("a", 1)),
+        law_request(1, 21, 1, 5, 1, law_ensure("a", 1)),
+        law_request(generation, 21, 2, 5, 1, law_ensure("a", 1)),
+    ] {
+        assert(law_places(mut cl, clock, random, key, wrong) == PlacesRefused(PlacesDenied))
+    }
+    for old in [4u64, 6] {
+        let wrong = law_request(generation, 21, 1, old, 1, law_ensure("a", 1))
+        assert(law_places(mut cl, clock, random, key, wrong) == PlacesRefused(PlacesStale(5)))
+    }
+    assert(law_charges(cl, generation) == (0u64, 7u64, 0u64))
+
+    law_send_places(mut cl, random, key, first)
+    let start = host.mono_ns(clock)
+    while law_charges(cl, generation).0 == 0 {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the ensure was not recorded")
+    }
+    reopen_controller(mut cl, random)
+    let PlaceEnsured(birth) = law_places(mut cl, clock, random, key, first) else {
+        fail("the retried ensure did not answer its birth")
+    }
+    let again = law_request(generation, 21, 1, 5, 2, law_ensure("a", 1))
+    assert(law_places(mut cl, clock, random, key, again) == PlaceEnsured(birth))
+    let conflicting = law_request(generation, 21, 1, 5, 3, law_ensure("a", 2))
+    assert(law_places(mut cl, clock, random, key, conflicting) == PlacesRefused(PlacesConflict))
+    let reused = law_request(generation, 21, 1, 5, 1, law_ensure("b", 1))
+    assert(law_places(mut cl, clock, random, key, reused) == PlacesRefused(PlacesOperationReused))
+    assert(law_charges(cl, generation) == (1u64, 8u64, 1u64))
+
+    let second = law_request(generation, 21, 1, 5, 4, law_ensure("b", 1))
+    let PlaceEnsured(sibling) = law_places(mut cl, clock, random, key, second) else {
+        fail("the tenant's last slot was refused")
+    }
+    assert(sibling != birth)
+    let third = law_request(generation, 21, 1, 5, 5, law_ensure("c", 1))
+    assert(law_places(mut cl, clock, random, key, third) == PlacesRefused(PlacesTenantFull))
+    assert(law_charges(cl, generation) == (2u64, 9u64, 2u64))
+
+    // The next controller tenure answers the operation again, under its own fence only.
+    let late = live.decide_places(mut cl.control, mut cl.deliveries, mut cl.db, first, 6)
+    assert(result.unwrap(late) == PlacesRefused(PlacesStale(6)))
+    let renewed = law_request(generation, 21, 1, 6, 1, law_ensure("a", 1))
+    let replayed = live.decide_places(mut cl.control, mut cl.deliveries, mut cl.db, renewed, 6)
+    assert(result.unwrap(replayed) == PlaceEnsured(birth))
+    assert(law_charges(cl, generation) == (2u64, 9u64, 2u64))
+
+    let mut after: Option[Bytes] = None
+    let mut listed: List[Inline[u8, 41]] = list.new()
+    loop {
+        let page = law_request(generation, 21, 1, 5, 6, ListPlaces(clone(after), 1))
+        let PlacesPage(_, entries, next) = law_places(mut cl, clock, random, key, page) else {
+            fail("the namespace did not list")
+        }
+        for entry in entries {
+            list.push(mut listed, entry.birth)
+        }
+        if next == None {
+            break
+        }
+        after = clone(next)
+    }
+    assert(listed == [birth, sibling])
+    move_done(take cl)
+}
+
+@test
+fn fleet_retires_a_birth_once(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let key = want_key(mut cl, random)
+    law_caller(mut cl, 21, 21)
+    let generation = law_approve(mut cl, 21, 1, 9)
+    let first = law_request(generation, 21, 1, 5, 1, law_ensure("a", 1))
+    let PlaceEnsured(birth) = law_places(mut cl, clock, random, key, first) else {
+        fail("the birth was not ensured")
+    }
+    let want = want_for_birth(key, random, generation, birth)
+    send_want(mut cl, want)
+    await_grants(mut cl, clock, random, want.place, 1)
+
+    let removal = law_request(
+        generation,
+        21,
+        1,
+        5,
+        2,
+        RetirePlace(clone(string.as_bytes("a")), birth),
+    )
+    law_send_places(mut cl, random, key, removal)
+    let start = host.mono_ns(clock)
+    while law_charges(cl, generation).0 != 0 {
+        move_step(mut cl, clock, random)
+        check_time(clock, start, "the retirement was not recorded")
+    }
+    reopen_controller(mut cl, random)
+    let PlaceEnded(
+        ended,
+        EraseOwed(place, _),
+    ) = law_places(mut cl, clock, random, key, removal) else {
+        fail("the retried removal did not report its owed erasure")
+    }
+    assert(ended == birth && place == want.place && removing(cl, want.place))
+    assert(law_charges(cl, generation) == (0u64, 7u64, 0u64))
+    assert(law_places(mut cl, clock, random, key, first) == PlaceGone(birth))
+
+    let fresh = law_request(generation, 21, 1, 5, 3, law_ensure("a", 1))
+    let PlaceEnsured(reborn) = law_places(mut cl, clock, random, key, fresh) else {
+        fail("a new intent for a retired key was refused")
+    }
+    assert(reborn != birth && law_charges(cl, generation) == (1u64, 8u64, 1u64))
+    assert(
+        law_places(mut cl, clock, random, key, removal) == PlaceEnded(birth, EraseOwed(place, 2)),
+    )
+    assert(law_charges(cl, generation) == (1u64, 8u64, 1u64))
+
+    let never = law_request(
+        generation,
+        21,
+        1,
+        5,
+        4,
+        RetirePlace(clone(string.as_bytes("a")), reborn),
+    )
+    assert(law_places(mut cl, clock, random, key, never) == PlaceEnded(reborn, EraseNothing))
+    let late = want_for_birth(key, random, generation, reborn)
+    list.clear(mut cl.wires1)
+    send_want(mut cl, late)
+    assert(await_refusal(mut cl, clock, random, "\(late.request:x)", 0) == Taken)
+    assert(issued_rows(cl, late.place) == (false, false))
+    move_done(take cl)
+}
+
+@test
+fn fleet_places_outlive_the_grant_that_paid_for_them(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let key = want_key(mut cl, random)
+    law_caller(mut cl, 21, 21)
+    law_caller(mut cl, 22, 22)
+    let generation = law_approve(mut cl, 21, 8, 16)
+    let to_child = law_request(generation, 21, 1, 5, 1, DelegatePlaces(22, 1 | 2 | 128, 2))
+    assert(law_places(mut cl, clock, random, key, to_child) == PlacesDelegated(2, 5))
+    let to_sibling = law_request(generation, 21, 1, 5, 2, DelegatePlaces(22, 1, 1))
+    assert(law_places(mut cl, clock, random, key, to_sibling) == PlacesDelegated(3, 5))
+    let widened = law_request(generation, 22, 2, 5, 3, DelegatePlaces(22, 4, 1))
+    assert(law_places(mut cl, clock, random, key, widened) == PlacesRefused(PlacesDenied))
+    let to_grandchild = law_request(generation, 22, 2, 5, 4, DelegatePlaces(22, 1, 2))
+    assert(law_places(mut cl, clock, random, key, to_grandchild) == PlacesDelegated(4, 5))
+
+    let made = law_request(generation, 22, 4, 5, 5, law_ensure("a", 1))
+    let PlaceEnsured(birth) = law_places(mut cl, clock, random, key, made) else {
+        fail("the grandchild grant could not ensure")
+    }
+    let withdrawn = law_request(generation, 21, 1, 5, 6, WithdrawPlaces(2))
+    assert(law_places(mut cl, clock, random, key, withdrawn) == PlacesWithdrawn(2, 6))
+    assert(law_places(mut cl, clock, random, key, withdrawn) == PlacesRefused(PlacesStale(6)))
+    let again = law_request(generation, 21, 1, 6, 6, WithdrawPlaces(2))
+    assert(law_places(mut cl, clock, random, key, again) == PlacesWithdrawn(2, 6))
+    let after = law_request(generation, 22, 4, 6, 7, law_ensure("b", 1))
+    assert(law_places(mut cl, clock, random, key, after) == PlacesRefused(PlacesDenied))
+    let beside = law_request(generation, 22, 3, 6, 8, law_ensure("b", 1))
+    let PlaceEnsured(_) = law_places(mut cl, clock, random, key, beside) else {
+        fail("withdrawing one grant ended its sibling")
+    }
+
+    let RemovalRecorded(..) = operator_ask(mut cl, RemovePlace(22)) else {
+        fail("the creating Place was not removed")
+    }
+    assert(law_places(mut cl, clock, random, key, made) == PlacesRefused(PlacesDenied))
+    let named = law_request(
+        generation,
+        21,
+        1,
+        6,
+        9,
+        InspectPlace(clone(string.as_bytes("a")), Some(birth)),
+    )
+    let PlaceInspected(entry) = law_places(mut cl, clock, random, key, named) else {
+        fail("the birth went with its creator")
+    }
+    assert(entry.retired == None && law_charges(cl, generation) == (2u64, 9u64, 2u64))
+    let removal = law_request(
+        generation,
+        21,
+        1,
+        6,
+        10,
+        RetirePlace(clone(string.as_bytes("a")), birth),
+    )
+    assert(law_places(mut cl, clock, random, key, removal) == PlaceEnded(birth, EraseNothing))
+    assert(law_charges(cl, generation) == (1u64, 8u64, 1u64))
+    move_done(take cl)
+}

@@ -119,7 +119,7 @@ padded base64. Except for the nonempty namespace, each byte string is 32 bytes.
    continuity.
 
 `hirsel fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]`
-sets [class history retention](fleet.md#class-history-retention) through the local
+sets [class history retention](fleet.md#place-history-retention) through the local
 controller. Both positive incarnations are required and checked against the pinned
 Catalog snapshot. Supply positive `u32` days and a decimal `u64` request ID. Exit 0
 returns the verified signed prefix under `result.prefix`. An equal-days no-op keeps

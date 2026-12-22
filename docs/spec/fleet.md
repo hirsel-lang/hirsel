@@ -723,7 +723,7 @@ can request local founder placement, which also verifies its Catalog attestation
   - *Compatibility and seat checks.* `RequireSamePackHost` is impossible when either endpoint
     runs as a `Process` seat or when the two endpoints have distinct resolved
     `runner.ResolvedRoom` values (`PoolId`). Fleet refuses impossible edges at initial
-    placement (`AffinityIncompatible`), class-child `PlaceWant` (`AffinityRefused`), and move,
+    placement (`AffinityIncompatible`), registered Place's `PlaceWant` (`AffinityRefused`), and move,
     before writing any Place row or permit. A hard edge naming an unknown, self, or removed
     anchor is likewise refused `AffinityIncompatible`.
   - *Hard-edge placement and move veto.* Fleet persists `affinity` on the Place row and keeps
@@ -1216,7 +1216,7 @@ post-send stall.
   object the restore cannot read is `Corrupt`. A retired Place's tombstone pair and its
   receipt's name, digest and length come from its `Retained` removal row and nowhere else;
   the same command prints them from the row, with no bucket request and no LIST; (6) a
-  class fork's worker (a point reader or a Bucket founder) holds no bucket credential,
+  fork's worker (a point reader or a Bucket founder) holds no bucket credential,
   `Net`, resolver, checkpoint key or `BASE_SIG` material. It reaches the bucket only over
   [fork links](#the-seats-journal-slot) to the host's journal helper, and only the journal
   helper signs fork requests. With `B` the enrolled prefix:
@@ -1644,19 +1644,96 @@ host, which drifts, and an unsigned source for the one value that decides which 
 claim lands on); reading the unsigned Place number from the datagram (the relay is
 untrusted).
 
-### A class child asks for its Place
+### Place identity and the registry
 
-A host's catalog asks the controller for the Place of a class child it is about to seat.
+The controller Store `fleet@1` is the one authority for Place identity. A **birth** is
+`c` followed by 40 characters of `a-z2-7`, drawn at random when a key is first ensured. A
+Place is `(namespace_generation, birth)`. The namespace generation is a random nonzero
+`u64` drawn when an administrator approves the namespace. Neither value is ever reused,
+and nothing in either names a process, a host or an application.
+
+| Table | Row |
+| --- | --- |
+| `fleet.place_namespaces[generation]` | configuration digest, tenant, sponsor, steward, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
+| `fleet.place_tenants[tenant]` | limit and held, over every namespace the tenant funds |
+| `fleet.place_grants[(generation, grant)]` | holder Place, rights, limit, held, parent grant, ended |
+| `fleet.place_records[(generation, birth)]` | key, seed digest, room, paying grant, creating operation, `Live` or `Retired`, seated Place number |
+| `fleet.place_keys[(generation, key)]` | the key's live birth |
+| `fleet.place_receipts[(generation, operation)]` | request digest and the birth or grant it assigned |
+| `fleet.place_approvals[request]` | the approval and the generation it made |
+
+- **Ensure.** `EnsurePlace(key, room, seed_digest)` runs in one transaction: it checks the
+  caller's grant and every ancestor grant, the namespace's room and open state, and the
+  key. An absent key gets a fresh birth and charges one Place to the namespace, the tenant
+  and each grant in the lineage. A live key with the same room and seed digest answers its
+  birth and charges nothing. A different room or seed digest is `PlacesConflict` and
+  writes nothing. Creation starts nothing and needs no host. A fork's child is ensured the
+  same way first, so unseated Places and pending forks count against every limit.
+- **Operations.** Each ensure or delegation carries a 16-byte operation ID. Its receipt
+  commits with its effect, so a retry after a lost reply or a restart gets the first
+  answer. A retry of an ensure whose birth has since retired answers `PlaceGone(birth)`. Only a new
+  operation ID makes a new birth, and that birth inherits no grant, route, seat or
+  receipt. The same ID with another request is `PlacesOperationReused`. Receipts last as
+  long as the namespace and are bounded by its operation limit.
+- **Lineage.** The charge, sponsor and steward belong to the namespace and its grants.
+  A Place outlives the Place, process or grant that created it. Ending a grant stops it
+  and its descendants from acting and removes no Place. Closing a namespace refuses new
+  births and leaves live ones as they are.
+- **Fence.** A namespace has one fence: the controller incarnation plus the namespace's
+  withdrawal count. Each controller start commits a higher incarnation before it serves,
+  so every new tenure and every withdrawal raises the fence, and it never falls within a
+  generation. A request names the fence its caller last learned. Any other value answers
+  `PlacesStale(fence)` to the holder of a grant that still stands and has the right, who
+  retries with that value and the same operation ID. Any other caller gets `PlacesDenied`.
+- **Requests.** A host sends `PlacesAskFrame(PlacesAsk, signature)` with the caller's
+  Place number, grant and fence. The catalog key signs
+  `"hirsel fleet Places request v1\0"` and the encoded ask. The controller drops one whose
+  node, incarnation, Fleet key or signature does not match the link, and denies one whose
+  caller is not seated on that host. `PlacesAnswerFrame(ask, result, signature)` is signed
+  with the Fleet key over `"hirsel fleet Places answer v1\0"` and the encoded pair.
+- **Rights.** Ensure needs right 1, list and inspect 2, retire 4, delegate 128 and
+  withdraw 256. A delegated grant holds a subset of its parent's rights and at most its
+  parent's limit.
+- **Listing.** `ListPlaces(after, limit)` returns live Places in key order from one
+  snapshot, at most 256, with the namespace revision and the key to continue after. A key
+  live throughout a listing appears exactly once. A changed revision says the namespace
+  changed between pages. `InspectPlace` answers a live key or a named birth, retired ones
+  included. Neither wakes a Place.
+- **Identity on the wire.** A seat, order, reservation and history revision names its
+  Place by the 74-byte scope `"hirsel.place.identity.v1" ‖ 0 ‖ le64(namespace_generation)
+  ‖ birth`. A seat's group is the birth and its group incarnation is the namespace
+  generation, so the Place number binds both. The controller checks the scope against the
+  registry's live record in the transaction that issues the seat. A copied or restored
+  Place Store carries none of these rows and cannot make a retired birth live.
+
+An administrator uses the controller's local socket:
+
+```text
+places-approve REQUEST_HEX CONFIGURATION_HEX TENANT_HEX TENANT_LIMIT SPONSOR STEWARD process|packed|both LIMIT OPERATION_LIMIT HOLDER_PLACE
+places-limit NAMESPACE TENANT_LIMIT LIMIT OPERATION_LIMIT open|closed
+places-list NAMESPACE LIMIT [AFTER_KEY_HEX]
+place-inspect NAMESPACE BIRTH
+place-retire NAMESPACE BIRTH
+```
+
+`places-approve` creates the namespace with grant 1, held by `HOLDER_PLACE`, and answers
+the same generation when the same request repeats.
+
+### A Place asks for its number
+
+A host's catalog asks the controller for the number of a registered Place it is about to seat.
 The want is `PlaceWant { request, place, group, group_incarnation, hub, node,
-incarnation, stream, signature }`, signed by the host's enrolled catalog key, and travels
-as `PlaceAsk` on the host's stream link. The controller's own node hands its wants over
-the local catalog exchange (`PlaceNeedAsk`), as many as `fleet.place.batch` per turn.
+incarnation, stream, scope, room, signature }`, with the birth as `group`, the namespace
+generation as `group_incarnation`, an empty `hub` and the Place's identity `scope`. It is
+signed by the host's enrolled catalog key and travels as `PlaceAsk` on the host's stream
+link. The controller's own node hands its wants over the local catalog exchange
+(`PlaceNeedAsk`), as many as `fleet.place.batch` per turn.
 
-For a class fork the enrolled Catalog sends `ReserveForkWant` on its authenticated link.
-Its v1 signed body binds the Fleet, node and incarnation, group and incarnation,
-class scope, stream, candidate and derived request and Place number, attempt, generation,
-pinned plan digest, expected child StoreId and release binding. Fleet checks both
-host caps and the node's placement capacity. Before replying with a signed `Reserved`,
+For a fork the enrolled Catalog sends `ReserveForkWant` on its authenticated link.
+Its v1 signed body binds the Fleet, node and incarnation, the child's birth and namespace generation,
+identity scope, stream, candidate and derived request and Place number, attempt, generation,
+pinned plan digest, expected child StoreId and release binding. Fleet checks the child's
+live registry record, both host caps and the node's placement capacity. Before replying with a signed `Reserved`,
 Fleet persists the exclusive hold and charges one host request and one reserved node slot.
 The hold issues no stream grant or genesis Order. A matching retry can recover it at
 capacity. After reopening, the Catalog signs the reservation for its new authenticated
@@ -1706,12 +1783,13 @@ pin time, the retained charge lasts through stream clearance and verified `Remov
   carry the attempt; the controller searches attempts `0..PLACE_ATTEMPT_SPAN` (1,024).
 - **Dropped, with no answer and no write.** A want whose `node` or `incarnation` is not
   the link's; a request not 16 bytes, a `place` of 0 or other than `place_number(request)`;
-  a request no attempt makes for the node, group and group incarnation; a group or hub
-  name empty or over the group-name bound; a stream root that is not its own
+  a request no attempt makes for the node, group and group incarnation; a `scope` that is not the
+  identity of its group and group incarnation; a nonempty `hub`; a stream root that is not its own
   `stream_root_dir`; a signature that does not verify under the node's catalog key.
 - **The decision reads rows only**, in this order: a `removals` row for `place` is
   `Taken`; a Place row whose `fleet.host_requested[place]` is this node and request is a
-  repeat; any other Place row is `Taken`; a node that is not a `Serving` member at the
+  repeat; any other Place row is `Taken`; a birth that is unknown, retired, recorded for
+  another room, or seated at another number that has no `removals` row is `Taken`; a node that is not a `Serving` member at the
   want's incarnation is `NotServing`; a Fleet bucket that keeps no versions is
   `Unprotected`; a node whose `fleet.host_request_counts` has reached
   `fleet.place.host_max`, or whose `fleet.host_retained_counts` has reached
@@ -1719,7 +1797,8 @@ pin time, the retained charge lasts through stream clearance and verified `Remov
   signature }`, signed by the Fleet key, and records nothing, so a want refused `Full`
   is issued once the cap allows it. A repeat sends the grant and the Order again while
   the delivery is unanswered, and nothing once the host has answered.
-- **Issued, in one transaction.** The Place row and the delivery of its Order to the
+- **Issued, in one transaction.** The registry record's Place number, checked again as
+  live; the Place row and the delivery of its Order to the
   node at the want's incarnation, at generation 1 (or one above an Order a freed
   operator Place left at that number); `host_requested[place] = (node, request)`;
   `host_request_counts[node] + 1`, read in the transaction; and the Place's stream
@@ -1816,10 +1895,10 @@ coordinates with prefix `<prefix>place/<P>/`, the rights to use it, and the grou
 - **Who has one.** An enrolled host gives a seat to every group whose
   `platform.assignments` row names a Place.
   On an enrolled bucket host, registration records the group and its image without opening
-  its Store, and the first accepted Fleet order starts its first serving launch. A class
-  child's first order is the answer to its own request (see "A class child asks for its
-  Place"). Accepting it is the seat transaction: it seats the child and starts nothing. The
-  first serving launch is then the child's ordinary wake as a seated group, a genesis at
+  its Store, and the first accepted Fleet order starts its first serving launch. A
+  registered Place's first order is the answer to its own request (see "A Place asks for
+  its number"). Accepting it is the seat transaction: it seats the Place and starts nothing. The
+  first serving launch is then the Place's ordinary wake as a seated group, a genesis at
   activation 0 on the empty prefix.
 - **What the launch carries.** The catalog host composes the Bucket value and sends it
   on `Launch.seat` for every Store-opening launch of a seated group (serving, every
@@ -1878,12 +1957,9 @@ credentials and endpoint access, clock and randomness. The helper owns the
 The stream root must be disjoint from the Place prefixes (STORE-SPEC §12.11.1).
 `Standalone` seats use the ordinary Bucket journal and receive no slot.
 
-A Place class exists on a Fleet bucket host only while the host runs its stream: every class
-child is a streamed seat, and its Place request names the host's stream. The host refuses to
-approve a class line, and refuses to enroll with a bucket while it holds a class, when
-`host.journal` is not `Streamed`, with `Denied("a Place class on a Fleet host needs the host
-stream: set host.journal to Streamed")`. A deploy decision that carries a class line fails
-with that refusal. A root may still be seated `Standalone`.
+A Fleet bucket host seats registered Places only while it runs its stream: each is a
+streamed seat, and its Place request names the host's stream. A root may still be seated
+`Standalone`.
 
 The operator supplies `host.journal.op_ms` (a positive operation deadline in
 milliseconds) and `host.journal.lanes` (the object client's requested lane count
@@ -2034,7 +2110,7 @@ lookup even when a genesis CLAIM batch outlives the first child's PlaceOpened.
 | The catalog ended during adoption, or after the row commit but before the helper received the attempt. | Reconcile existing children and terminate or drain the prior helper operation. Re-read the row. A committed pair already has its attempt. An uncommitted adoption is still eligible under the old claim. |
 | A settle wrote objects, published its head, or released the in-memory pin before a checkpoint. | Only a verified head excluding the batch permits release. If the head still names the batch, retry on the reserved slot. Otherwise a poll or election rebuild clears the pin without another claim. Store resumes index publication, register advancement and retirement in their usual order. |
 
-**Fork links.** A class fork's point reader and Bucket founder reach the bucket through
+**Fork links.** A fork's point reader and Bucket founder reach the bucket through
 the same helper, on `journal_fork_links` (STORE-SPEC §12.11.12). The sequence is:
 1. The Catalog dispatches `ReadForkPoint`, `FoundBucketFork` or `FoundCutFork`.
 2. The launcher answers `ForkLinkOffered(transfer, attempt, generation, place, closure)`.
@@ -2087,32 +2163,33 @@ CAS and before settle. Recover the catalog pair without an ordinary admission.
 Let the helper carry out the ask. Observe the pin clear, a new ordinary admission
 succeed, and the restarted group serve the acknowledged value after own-claim recovery.
 
-### A class child asks for its Place
+### A Place's first wake
 
-On an enrolled bucket host a class child gets its Place by asking the controller when it
-first wakes. No operator places it.
+On an enrolled bucket host a registered Place gets its number by asking the controller when
+it first wakes. No operator places it.
 
 | State | Catalog holds |
 |---|---|
-| **Unseated** | group row and child row, no Store, no assignment row, no request row |
+| **Unseated** | group row, no Store, no assignment row, no request row |
 | **Asking** | the above and a `place_requests` row |
 | **Seated, unborn** | an assignment row for Place P; the request row is gone |
 | **Seated** | the assignment row and the Store pair from the first open |
 
-`places.ensure` creates an Unseated child: its group row has an empty Store location and no
+An ensured Place starts Unseated: its group row has an empty Store location and no
 directory is made. Only a wake cause leaves Unseated, and no state leads back to it.
-Removal ends a child in any state.
+Removal ends a Place in any state.
 
-**The request and the number.** The request for a child's attempt `a` is
+**The request and the number.** The request for a Place's attempt `a` is
 `SHA-256("hirsel.place.request.v1" ‖ fleet_key[32] ‖ le64(node) ‖ le32(len(group)) ‖ group
 ‖ le64(group_incarnation) ‖ le32(a))[0..16]`, and its Place number is
 `le64(SHA-256("hirsel.place.number.v1" ‖ request)[0..8])`. `fleet_key` is the Fleet key
-pinned at enrollment and `group` is the child's PlaceKey. Both functions are
+pinned at enrollment and `group` is the birth and `group_incarnation` the
+namespace generation. Both functions are
 `operator.place_request` and `operator.place_number`. An attempt whose number is 0 is
 skipped. The attempt rises only when its number is spent: when the controller answers
 `Taken`, or when this host finally refuses the order for it. At 1,024 attempts the request
-is spent for good. Every later wake of that group incarnation is then refused
-`Denied("class child NAME has used every Place request; remove it and create it again")`.
+is spent for good. Every later wake of that birth is then refused
+`Denied` and says to remove the Place and ensure its key again.
 
 **What the Catalog stores.** `platform.place_requests` maps a group to
 `{ group_incarnation, attempt, request, place, state }`, where `state` is `Asking(seq)`,
@@ -2123,18 +2200,18 @@ cell `platform.fleet_due_next`, mapped to `WantPlace(group)`, `Register(group)` 
 `Register` entry lasts until the controller acknowledges the row. A `WantStream` entry is
 appended when a serving start or journal offer finds no stream grant for the Place's
 current stream entry, and deleted when a matching grant is recorded. `platform.assignment_places` maps a Place number to
-its group, the inverse of `platform.assignments`. A request row exists only while the child
-has asked and is not seated. The transaction that seats or removes the child deletes it and
+its group, the inverse of `platform.assignments`. A request row exists only while the Place
+has asked and is not seated. The transaction that seats or removes the Place deletes it and
 its due entry.
 
-**The wake.** A wake cause of an Unseated class child runs the usual checks (retiring,
-cut, a live control, run or install, the class's state and a failing start), and then, in
+**The wake.** A wake cause of an Unseated Place runs the usual checks (retiring,
+cut, a live control, run or install and a failing start), and then, in
 place of a launch, one Catalog transaction. That transaction first refuses what accepting
 the order would refuse: no bucket credential in the policy is `NoCredentials`, and a
 standalone Bucket row is `Denied`. With no row, or a row for an earlier group incarnation,
 it writes attempt 0 as `Asking` with a new due entry. A `Refused` or `Declined` row becomes
 `Asking` with a new due entry. An `Asking` row is left as it is. The wake sends no launch
-and leaves the child's wake row Clean. The Front is answered `Waking` while the child's
+and leaves the Place's wake row Clean. The Front is answered `Waking` while the Place's
 request is `Asking`.
 
 **The link.** The link helper asks the host for its due rows on the Fleet link listener.
@@ -2147,47 +2224,48 @@ re-sends an unanswered want. `PlaceRefusedAsk(refusal)` hands the host the contr
 signed refusal. `RegistrationDueAsk(after)` and `RegistrationDoneAsk(seq)` drain the
 `Register` entries.
 
-**The order.** An order for a class child that has no assignment row is accepted only when
-the child's request row is `Asking` for the group's incarnation and names the order's
+**The order.** An order for a registered Place that has no assignment row is accepted only when
+the Place's request row is `Asking` for the group's incarnation and names the order's
 Place, and the order carries no claim. Any other is refused `Denied("no Placement was
-requested for this Place")`, which also refuses an operator Placement of a class child. A
-matched order runs the seat transaction. It writes the class seat binding, the Place's
+requested for this Place")`, which also refuses an operator Placement of a registered Place. A
+matched order runs the seat transaction. It writes the Place's
 genesis authority, the assignment row and `assignment_places`, deletes the request row and
 its due entry, appends `Register(group)`, and starts nothing. After the commit the host
-clears the child's failing start and wakes it as due, so its first serving launch follows
+clears the Place's failing start and wakes it as due, so its first serving launch follows
 as for any seated group. An order re-delivered after the seat is answered as any repeat at
 the recorded generation and changes nothing.
 
 **A refusal.** A refusal is counted only if it verifies under the Fleet key and its
-request is the child's `Asking` request. `Taken` spends the number: the next attempt is
+request is the Place's `Asking` request. `Taken` spends the number: the next attempt is
 taken, or the row is `Spent`. `Full`, `NotServing` and `Unprotected` keep the request.
 Either way the due entry is deleted and the refusal counts as a failed start of the
-child, with the reason `Fleet refused a Place for NAME: WHY`, under the host's start
+Place, with the reason `Fleet refused a Place for NAME: WHY`, under the host's start
 backoff. When the backoff passes the host asks again in place of a retried launch.
 
 **This host refuses its own order.** When accepting an order fails with a final refusal
-(every class but `Busy` and `Store`, `operator.order_refusal_final`), and the child's
-request is `Asking` for the order's Place and the child has no assignment row, one
+(every class but `Busy` and `Store`, `operator.order_refusal_final`), and the Place's
+request is `Asking` for the order's Place and the Place has no assignment row, one
 transaction raises the Place's genesis floor above the order's generation and spends the
 number, recording the row as `Declined`. That transaction runs before the refusal is
 answered. A later delivery of that order is `Stale`. The refusal counts as a failed start
 (`this host refused the Order for NAME: ERROR`), and the retry asks for the next number.
 
-**Removal.** Removing an Unseated or Asking child deletes its request row and due entry
-with the child. A late order for it is refused `Retiring` or `Unknown`, which is final.
-Removing a seated child appends `Register(group)`, so its withdrawal and retirement
+**Removal.** Retiring an Unseated or Asking Place deletes its request row and due entry
+with its group. A late order for it is refused `Retiring` or `Unknown`, which is final.
+Retiring a seated Place appends `Register(group)`, so its withdrawal and retirement
 signature reach the controller at once.
 
-**A child that holds a Directory Store.** Fleet refuses enrollment of a Catalog with an opened user Store. If an enrolled
-Catalog holds a class child with a Directory Store and neither an assignment nor a restored seat, the host refuses it
-at its wake with `Denied("class child NAME holds a Directory Store on a Fleet host. Remove
-this birth with places.remove, then ensure the same application key to create a fresh seat")`. Nothing reads such a Store into a seat.
+**A Place that holds a Directory Store.** Fleet refuses enrollment of a Catalog with an
+opened user Store. If an enrolled Catalog holds a registered Place with a Directory Store
+and neither an assignment nor a restored seat, the host refuses it at its wake with
+`Denied` and says to remove the Place and ensure its key again. Nothing reads such a Store
+into a seat.
 
 **Cold Places, triple-quiescence eviction and the shared scheduler.** A cold Place in the
 Catalog is its durable rows and nothing else: no volatile map entry, no timer and no queue
 entry. A hot Place holds a volatile entry (`h.vol`); reading a cold group yields the
 default built from its durable rows, and `NodeAsk` reports the hot count (`hot`). At the
-end of each turn, a hot group is evicted when triple quiescence holds: no child starting,
+end of each turn, a hot group is evicted when triple quiescence holds: no Place starting,
 running or stopping and no queued wake or live deploy/backup/capture; no Placement request,
 due registration, queued stream need or in-flight erase; and a `Clean` wake row with no
 pending `Permit`, recovery or failing backoff. Background work not driven by an event
@@ -2217,8 +2295,9 @@ The removal consumes P permanently.
   (see "Clearing historical streams and sweeping"), and otherwise goes on to `Removed`.
   `--wait=erased` waits for the erase and returns `Removed`; its timeout result names E
   beside the outstanding work. A repeat, and the removal status, answer
-  `Retained { until_ms }` while the row is retained. A class child removed through the
-  Hub's Places grant completes its owed request at the pin. The genesis assignment transaction
+  `Retained { until_ms }` while the row is retained. Removing a
+  registered Place's number retires its birth in the transaction that records `Removing`
+  (see "Retiring a registered Place"). The genesis assignment transaction
   retains each recipient, its incarnation and highest issued generation through
   refusals, redeploys and head binding. Only complete histories, recorded since
   catalog creation, can establish that a number never had a seat, assignment or
@@ -2269,7 +2348,7 @@ The removal consumes P permanently.
 The controller prefers the holder, then any connected Serving catalog enrolled
 for the pinned Bucket with a bound catalog attestation key, seat rights and
 the installed erase helper. Selection is by P and removal claim. It requires
-no local group row, class secret or serving slot. The controller persists the
+no local group row or serving slot. The controller persists the
 designation in `fleet@1` before dispatch. Its domain-separated signed order
 binds the Fleet, Bucket and exact prefix, P, removal generation, designation
 sequence, step, claim (Store binding, expected predecessor and Permit attempt),
@@ -2279,8 +2358,7 @@ The catalog verifies the signed order and its own enrollment and incarnation
 before recording a per-Place job. The order authorizes only that job. It
 cannot retire a group by name, even if a group with that name exists locally.
 The owning catalog retires the matching ordinary group incarnation with local
-disposal `Keep` and advances its generation floor. Class retirement uses the
-transaction below. A host-local disposal of a seat can discard its cache and
+disposal `Keep` and advances its generation floor. A host-local disposal of a seat can discard its cache and
 local rows. Only Fleet authorizes removal of its Bucket Store.
 
 The catalog sends `EraseSeat` with that job's identity, seat and claim to the
@@ -2343,8 +2421,8 @@ days, and for each earlier revision, the lesser of the next revision's C and R p
 days, a day being 86,400,000 ms. E is the greater, computed once at the pin; with no
 receipt, or no revision and no record, E is R. One transaction moves the removal row to
 `Retained { pair, receipt_digest, receipt_len, retired_at_ms, end_ms }`, writes the due
-entry `removal_due[(E, P)]`, moves the host counts (see "A class child asks for its
-Place") and answers waiting removes. A retained Place is cold: the controller keeps no
+entry `removal_due[(E, P)]`, moves the host counts (see "A Place asks for its
+number") and answers waiting removes. A retained Place is cold: the controller keeps no
 memory for it beyond its scheduler's `RetainedDue` cursor, the cold-head sweep skips it,
 and nothing under `place/<P>/` is requested before E. Each `RetainedDue` step reads due
 entries at or below Fleet time in key order, and for each signs `HorizonTime { retired:
@@ -2439,38 +2517,35 @@ the ceiling stretches a round of the settled entries past `tombstone_sweep_perio
 the controller reports the stretched round as owed beside the period. It does not cap
 or refuse. The permanent cost is one head per removed Bucket Place.
 
-#### Removing a Bucket-seated class child
+#### Retiring a registered Place
 
-At or before seating a child, the owning catalog authenticates the binding of P
-to the catalog, Hub, class parameter, child PlaceKey and group incarnation, and
-to the approved disposition and class revision. Fleet indexes this binding by
-P. A group registration alone cannot authorize deletion. A disposition change
-becomes effective for a seated P only when serialized with removal acceptance
-against that revision. Class end uses the same check. A stale approval cannot
-authorize Delete.
+A caller with the remove right sends `RetirePlace(key, birth)`. An administrator uses
+`place-retire`, or `fleet remove` with the Place's number. All three end the birth in one
+controller transaction, which marks the record `Retired`, frees the key, returns the
+charge once along the lineage that paid it and, when the Place is seated, records
+`Removing` for its number. The answer waits for that commit to be durable. A caller that
+cannot reach the controller gets no confirmation and retries. A repeat reports the same
+retirement. Naming the exact birth means a delayed retry cannot end a later one.
 
-A Hub's `places.remove` for a `Delete` child, the corresponding class retirement
-batch, and an operator's removal by P use the same local transaction. It checks
-the exact binding and approval or a matching prior retirement, marks the child
-retiring, withdraws its route and class index, releases the tenant and class
-charges once, maintains the draining count and records the owed Fleet removal
-with its binding. A racing first seat either records P for this retirement or
-is refused. The request survives loss of the group row. The catalog signs it
-in a distinct domain and retries until Fleet records `Removing`. The Hub's
-`Ok` acknowledges the local commit even while the controller is offline.
+Retirement is global from that commit. It does not wait for the owning host, for any
+other Place, or for deletion. The controller refuses every later want, reservation, order
+and fork source for the birth. No Place is removed because another was.
 
-For an operator request Fleet uses the authenticated binding and directs the
-owner through that same class retirement. An evicted owner loses its routes.
-Fleet retains retirement intent for that catalog and any returning owner must
-reconcile the retirement and generation floor before readvertising or waking
-a child. An eligible eraser on another node can finish from the approved binding
-even when the evicted owner is unavailable. For a serving owner, settlement
-requires its authenticated retirement commit for that child. Both entry points
-use one removal generation for P. The class's name generation survives, the Hub
-and siblings can keep serving, and a direct group retirement remains denied.
-Within the same class, `ensure` of the removed application key creates a new
-PlaceKey. Fleet assigns it a fresh P and prefix. The former P stays terminal. `Keep` follows the class's
-approved disposition as in [Place classes](launch.md#place-classes).
+Erasure is separate and `PlaceErasure` reports it:
+
+| Value | Meaning |
+| --- | --- |
+| `EraseNothing` | the birth was never seated |
+| `EraseOwed(place, generation)` | the removal is recorded; the tombstone or the sweep is outstanding |
+| `EraseKept(place, generation, until_ms)` | the tombstone is pinned and history is kept until then |
+| `EraseDone(place, generation, evidence)` | the sweep is verified. `evidence` is the eraser's node, incarnation, claim and signed receipt, or absent when no host ever founded the number |
+
+Any eligible eraser can supply that evidence, so a lost host does not block it. The
+retirement stands and the charge stays returned however long erasure takes. The host's own
+request and retained counts still fall only at the pin and at `Removed`.
+
+A refused order or an aborted fork removes only the number. The birth stays live and
+charged, and its next want seats it at a fresh number.
 
 ### The link endpoint is a helper the host starts
 
@@ -2499,13 +2574,11 @@ The catalog host starts the link endpoint through the launcher, as it starts `ce
   `NodeAsk` once a second, every 100 ms. The host verifies every order.
 - **Registration.** The helper sends the catalog's due rows first: each due want
   (`PlaceNeedAsk`), then each due registration row (`RegistrationDueAsk`), sent back to back as
-  the controller acknowledges them. Then it pages through the catalog with `RegistrationAsk`,
-  classes before groups, so a child's class is known before the child. A class child with no
-  assignment row is absent: it has no seat to report. A group
-  advertises its name, incarnation and optional parent class. A class advertises its
-  Hub, parameter, fixed template digest (when present), approved grants digest and child
-  limit. The class secret, seed and application key stay in the catalog. Inventory reads
-  leave cold children asleep. The controller records each announcement under the
+  the controller acknowledges them. Then it pages through the catalog with `RegistrationAsk`.
+  A registered Place with no assignment row is absent: it has no seat to report. A group
+  advertises its name and incarnation, which for a registered Place are its birth and
+  namespace generation. Its seed and key stay out of the row. Inventory reads leave cold
+  Places asleep. The controller records each announcement under the
   authenticated node and incarnation. The helper sends a row in chunks that fit the
   datagram limit. The controller acknowledges offsets for that row's digest and
   publishes the row after verifying its complete contents. A withdrawal retains its version so a delayed
@@ -2536,9 +2609,9 @@ Fleet time is one monotonic clock for the whole Fleet, dating `HORIZON` records 
 
 ### A release changes the horizon policy
 
-Every Fleet Bucket Place has an immutable **scope** fixed on its Place row at Placement and carried unchanged across moves: `Group(group, incarnation)` for a root group's own Place, or `Class(hub group, hub incarnation, class, class incarnation)` for a class child. A root group with `pitr_days` may declare Place classes because each class has its own scope and a restore reads one Place. A Directory group never has a horizon and refuses `pitr_days`; a standalone Directory Store, opened by an operator or tool outside the Fleet, is likewise outside the horizon protocol.
+Every Fleet Bucket Place has an immutable **scope** fixed on its Place row at Placement and carried unchanged across moves: `Group(group, incarnation)` for a root group's own Place, or the [identity](#place-identity-and-the-registry) `(namespace_generation, birth)` for a registered Place. Each registered Place has its own scope and history, so a restore reads one Place and a retired birth's history cannot be continued by another. A Directory group never has a horizon and refuses `pitr_days`; a standalone Directory Store, opened by an operator or tool outside the Fleet, is likewise outside the horizon protocol.
 
-A class fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, child group and birth, allocation attempt, class scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, signed class seat, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, its incarnation and the observed head epoch. An open move or unsettled holder makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker reads it only over a `Read` fork link (FLT-10 "Fork links"). A fork naming a cut first asks Fleet to open its scoped pin. A live pin supplies the
+A fork resolves a live source through its creating Catalog. The Catalog signs the Fleet key, link node and incarnation, source birth and namespace generation, allocation attempt, identity scope, expected StoreId, restore attempt and job generation. The controller derives the Place number from the original allocation and checks its requesting node, live registry record, current registration, removal state, immutable scope and observed StoreId in one snapshot. A matching live source returns the settled holder node, its incarnation and the observed head epoch. An open move or unsettled holder makes the lookup retryable. Every authenticated reply binds the full query in a separate Fleet signing domain. This reply locates the holder for the settle barrier. The worker reads it only over a `Read` fork link (FLT-10 "Fork links"). A fork naming a cut first asks Fleet to open its scoped pin. A live pin supplies the
 staged generation even after the parent retires. If the pin has lapsed or is absent,
 an eligible live parent supplies the ordinary fork point. With no eligible parent,
 a lapsed pin returns `CutExpired` (0x15) and an absent pin returns `SourceMissing`
@@ -2563,53 +2636,27 @@ packs. Replaying a committed finish returns the recorded order after first claim
 - **The decision (obligation 1).** The deploy transaction that records a release compares the subject's `pitr_days` with the scope's newest revision. Equal days decide nothing; different days, or a first `pitr_days`, decide revision `newest + 1` (dropping `pitr_days` decides `days = 0`). Replay of the same `request` returns the prefix it returned first byte-equal, whatever was decided after it, so revisions for a scope are consecutive from 1. `committed_at_ms` `C` is `max(now, reserved_ms)`; if the controller's synchronized clock is unavailable, the decision is refused `TimeUnavailable`. The controller signs `HorizonPolicy { request, fleet, scope, revision, days, committed_at_ms }` under the Fleet assignment key in the same turn and answers `TimeUnavailable` for that scope on `HorizonTimes` until `now >= C` (obligation 2).
 - **Delivery without a gated cutover.** There is no cutover wait or install receipt: the release proceeds and each Place installs missing revisions at its next cut. The Catalog asks the controller to decide a root release against its signed Place scope. It stores the returned list before starting a candidate or accepting the first order for a registration with a policy. The controller includes the scope's current list when it sends an assignment or move to another host. A host stores the scope's whole Fleet-signed revision list (`platform.horizon_policies[scope]`) after verifying each signature under the pinned Fleet assignment key, and every Store-opening launch (`Serve.horizon`, `ClassInstall.horizon`) carries the full list `1..=n` in order so a cold Place waking across multiple changes installs each revision without a gap.
 
-### Class history retention
+### Place history retention
 
 ```text
-hirsel fleet class-history --group NAME@INC --class PARAM@INC --days DAYS --request-id U64 [--context NAME|/FILE] [--json]
+place-history FLEETKEY NAMESPACE BIRTH DAYS REQUEST
 ```
 
-The operator supplies both positive decimal `u64` incarnations, a positive decimal
-`u32` day count and a decimal `u64` request ID (zero is valid). Use a fresh ID for
-each change within the exact class scope. Select a local operator context on the
-controller host with the creating Catalog. The command checks the context's
-Catalog identity and compares the enrolled Fleet assignment key with the local
-controller's `identity/assign.pub`. It checks both pins against the active group
-and class rows in one read-only snapshot of that same Catalog. A missing row,
-retiring group, ending class, mismatched pin or unreadable snapshot stops the
-command before submission. Neither a status rollout parameter nor a class
-registration proves class incarnation. The snapshot check does not lock the
-Catalog across submission. A later replacement has a different scope.
+An administrator sets one registered Place's history on the controller's local socket.
+`FLEETKEY` is the 64-digit hex Fleet assignment key, `NAMESPACE` the decimal namespace
+generation, `DAYS` a positive decimal `u32` and `REQUEST` a decimal `u64` (zero is valid).
+Use a fresh request for each change to a birth. The controller refuses an unknown
+birth, and a scope that is neither a group nor a registered Place, with
+`PolicyInvalidScope`.
 
-The Fleet operator client submits `DecideHorizonPolicy` on the local controller
-socket with `HorizonClassScope(NAME, group incarnation, PARAM, class incarnation)`,
-`Some(DAYS)` and the request ID. It requires a nonempty prefix with consecutive
-revisions from 1. It verifies every signature against the pinned Fleet key and
-exact encoded scope, rejects repeated signed requests and adjacent equal day
-counts, and requires the last revision to match DAYS. A submitted ID appearing
-earlier in the prefix is inconsistent with replay.
-
-With `--json`, the finite submit envelope reports `HorizonPolicyDecided`, effect
-`committed`, exit 0. The receipt under `result` includes `group`, `group_incarnation`,
-`class`, `class_incarnation`, `incarnation_source` (`pinned_catalog_snapshot`),
-`fleet_key`, `scope`, `days`, `request_id`, `revision`, `revision_request`, `no_op`
-and `prefix`. Each prefix entry carries `revision`, `request`, `days`,
-`committed_at_ms` and `signature`. Keys, scopes and signatures are hex, day
-counts are numbers and all `u64` values are decimal strings.
-`operation.request_id` and `result.request_id` identify the submission. On an
-equal-days no-op the controller records the request against the existing
-prefix. Its last signed `revision_request` differs from the submitted ID and
-`no_op` is true. The signature covers the revision. The association of a no-op
-request with that revision comes from the authenticated controller exchange.
-
-Replay returns the original prefix even after later decisions. The receipt
-proves neither the latest policy nor installation on any Place. Invalid inputs
-or context exit 2. Stale snapshot pins, a controller refusal or an invalid
-reply exit 1. A disconnect or indeterminate storage outcome exits 75. After a
-possibly effective submission without a verified receipt, `outcome.effect` is
-`possible` and `next` gives the exact retry argv. Keep the same context, Fleet,
-pins, request ID and days. A different day count on replay cannot revise the
-recorded result.
+The command submits `DecideHorizonPolicy` with the identity scope, `Some(DAYS)` and the
+request. It requires a nonempty prefix with consecutive revisions from 1, verifies every
+signature against `FLEETKEY` and the exact scope, rejects repeated signed requests and
+adjacent equal day counts, and requires the last revision to match `DAYS`. A submitted
+request that appears earlier in the prefix is inconsistent with replay. Equal days record
+the request against the existing prefix and sign nothing. Replay returns the original
+prefix even after later decisions. The answer proves neither the latest policy nor its
+installation on a host.
 
 ### What this adds below userspace
 
@@ -2661,7 +2708,7 @@ Three points reach below Fleet, and each slice that depends on one names it.
    Depends on slices 3 and 4.
 6. **Removal.** The Place table keyed by number, `Removing` and `Removed` in the kernel
    and its abstract specification (K8), the remove command, `remove_message`,
-   `RemoveAsk`, class retirement, `EraseSeat`, `SeatStoreDeleted`, the terminal head
+   `RemoveAsk`, `EraseSeat`, `SeatStoreDeleted`, the terminal head
    claim step in `store`, and `store_erase`. Law `fleet_remove_erases_only_under_claim`:
    removal of a Place held on another host deposes that holder before the first erase and
    leaves only the verified tombstone after a sweep. A replacement finishes after a crash at any
@@ -2717,14 +2764,14 @@ Three points reach below Fleet, and each slice that depends on one names it.
    `local-bucket-place-fork` and `local-bucket-place-fork-recorded`. Depends on slices 3,
    4 and 6 and point 4.
 
-#### Class child removal laws
+#### Registered Place removal laws
 
 | Law | Schedule | Required observations |
 | --- | --- | --- |
-| `fleet_removes_bucket_seated_class_child` | On a Serving host, seat two children of the Hub's approved `Delete` class at P1 and P2. At the object service park a copy of P2's genesis head PUT before it evaluates `If-None-Match: *`. Let another copy found P2. Remove P2 through the Hub's Places grant and, in a separate run, through `fleet remove --wait --json`. Keep serving the Hub and P1 during removal. Release the parked request after Finish. | An independent paged LIST of P2 after the sweep contains exactly `head`. GET validates the tombstone for P2's Store and removal claim. The parked PUT gets 412, a serving open returns `PlaceRemoved`, and the head bytes and tag stay identical. Fleet reports `Removed`. P2 has no route or class entry, its Front returns 404, and same-key ensure returns `Gone` after restart. The catalog retains the Hub and P1 and releases P2's charge once. Successful routed requests to both Hub and sibling during and after removal establish continued service. P1 retains its objects and acknowledged data across P2's sweep. |
-| `fleet_removal_of_evicted_hub_child_names_an_eraser` | Seat P2 as above and evict its owner. Give another connected Serving catalog the Bucket enrollment, attestation key and installed eraser, with no child registration, class secret or local group. Remove P2 using its authenticated binding. Delay the first eraser during Finish and redeliver the job to a new incarnation. In a separate run give the recovery catalog an unrelated same-name group. | Before any external credential confirmation, the signed order names the eligible eraser, its incarnation, P2 and the exact claim. Both helpers can retry deletes. The provider records one winning tombstone. An earlier incarnation's reply leaves the new job pending. Only the matching launcher completion, verified receipt and independent terminal GET settle it. A complete LIST after the sweep names exactly that tombstone. The unrelated group's rows and Store survive. |
+| `fleet_removes_registered_bucket_place` | On a Serving host, seat two registered Places at P1 and P2. At the object service park a copy of P2's genesis head PUT before it evaluates `If-None-Match: *`. Let another copy found P2. Retire P2's birth through a Places grant and, in a separate run, through `fleet remove --wait --json`. Keep serving P1 and the granting Place during removal. Release the parked request after Finish. | An independent paged LIST of P2 after the sweep contains exactly `head`. GET validates the tombstone for P2's Store and removal claim. The parked PUT gets 412, a serving open returns `PlaceRemoved`, and the head bytes and tag stay identical. Fleet reports `Removed`. P2's Front returns 404, and after a restart the original ensure operation answers `PlaceGone`. The charge is returned once, before the sweep. Successful routed requests to P1 and the granting Place during and after removal establish continued service. P1 retains its objects and acknowledged data across P2's sweep. |
+| `fleet_removal_of_evicted_owner_names_an_eraser` | Seat P2 as above and evict its owner. Give another connected Serving catalog the Bucket enrollment, attestation key and installed eraser, with no local group. Retire P2's birth. Delay the first eraser during Finish and redeliver the job to a new incarnation. In a separate run give the recovery catalog an unrelated same-name group. | The retirement answers `EraseOwed` before any eraser runs. Before any external credential confirmation, the signed order names the eligible eraser, its incarnation, P2 and the exact claim. Both helpers can retry deletes. The provider records one winning tombstone. An earlier incarnation's reply leaves the new job pending. Only the matching launcher completion, verified receipt and independent terminal GET settle it, and `EraseDone` then carries that eraser's receipt. A complete LIST after the sweep names exactly that tombstone. The unrelated group's rows and Store survive. |
 
-For the first law, run it twice: with no policy, and with the class under a
+For the first law, run it twice: with no policy, and with P2 under a
 one-day policy. With no policy, release an admitted immutable PUT after
 `Removed`, read back the same terminal bytes and tag, restart the janitor and
 observe it delete the orphan; a subsequent clean pass still schedules another
@@ -2734,4 +2781,4 @@ retained is still readable, and no `FinishErase` is designated; at that time the
 removal finishes as above.
 Compare the sibling's object keys and tags across the sweep before issuing a
 new sibling write. Read back an acknowledged sibling value through its route
-and exercise the Hub through its serving endpoint.
+and exercise the granting Place through its serving endpoint.

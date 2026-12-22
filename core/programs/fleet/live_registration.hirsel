@@ -235,45 +235,46 @@ fn accept_registration(
     incarnation: u64,
     row: platform.operator.RegistrationRow,
 ) -> Result[(), String] waits {
-    if let (GroupRegistration(child), Some(seat)) = (view row.at, view row.class_seat) {
-        if seat.binding.child == child {
-            let active = record_class_seat(mut db, c.tables, d, node, incarnation, seat)
-                ?=> |why| "class seat registration failed: \(why)"
-            if active && incarnation > seat.binding.incarnation {
-                if let Some(RegisteredGroup(group_incarnation, Some(parent))) = view row.facts {
-                    if group_incarnation == seat.binding.group_incarnation
-                        && parent.hub == seat.binding.hub
-                        && parent.param == seat.binding.param {
-                        renew_class_order(mut c, mut d, mut db, seat.binding, incarnation)
-                            ?=> |_| "class order renewal failed"
-                    }
-                }
-            }
-        }
-    }
     register_host(mut db, c.tables, node, incarnation, row)
         ?=> |why| "host registration failed: \(why)"
+    if let (
+        GroupRegistration(group),
+        Some(RegisteredGroup(generation, _)),
+    ) = (view row.at, view row.facts) {
+        if let Some(birth) = birth_from(string.as_bytes(group)) {
+            let at = PlaceIdentity(namespace_generation: generation, birth)
+            renew_place_order(mut c, mut d, mut db, at, node, incarnation)
+                ?=> |_| "Place order renewal failed"
+        }
+    }
     Ok(())
 }
 
-fn renew_class_order(
+fn renew_place_order(
     mut c: Control,
     mut d: Deliveries,
     mut db: store.Db,
-    binding: platform.operator.ClassSeatBinding,
+    at: PlaceIdentity,
+    node: u64,
     incarnation: u64,
 ) -> Result[(), MoveError] waits {
-    let reader = store.reader(db) ?=> |_| Storage
-    let snap = store.snapshot(db)
-    let Some(row) = store.get(reader, snap, d.tables.orders, binding.place) ?=> |_| Storage else {
+    let Some(record) = place_record(db, c.tables, at)? else {
         return Ok(())
     }
-    if row.order.group != binding.child
-        || row.order.node != binding.catalog
+    let (PlaceLive, Some(place)) = (record.state, record.place) else {
+        return Ok(())
+    }
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    let Some(row) = store.get(reader, snap, d.tables.orders, place) ?=> |_| Storage else {
+        return Ok(())
+    }
+    if row.order.scope != place_identity_scope(at)
+        || row.order.node != node
         || row.order.incarnation >= incarnation
         || row.outcome != Some(Taken)
-        || !(host_requested_place(c, db, binding.place)?)
-        || !(load_place(mut c, mut d, db, binding.place)?) {
+        || !(host_requested_place(c, db, place)?)
+        || !(load_place(mut c, mut d, db, place)?) {
         return Ok(())
     }
     let _ = resign_order(mut d, mut c, mut db, row, incarnation)?
@@ -304,209 +305,6 @@ fn founder_registration(
             d.registration_cursor = Some(clone(row.at))
         } else {
             d.registration_cursor = None
-        }
-    }
-    Ok(())
-}
-
-type SeatAuthority: send = SeatOrder(Order) | SeatForkOrder(platform.operator.ForkFinish)
-
-fn record_class_seat(
-    mut db: store.Db,
-    tables: ControlTables,
-    d: Deliveries,
-    node: u64,
-    incarnation: u64,
-    seat: platform.operator.SignedClassSeat,
-) -> Result[bool, String] waits {
-    let binding = view seat.binding
-    if binding.place == 0
-        || binding.catalog != node
-        || binding.incarnation > incarnation
-        || binding.group_incarnation == 0
-        || binding.revision == 0 {
-        return Ok(false)
-    }
-    let snap = store.snapshot(db)
-    let reader = store.reader(db) ?=> |e| placement_store_kind(e)
-    let Some(
-        public,
-    ) = store.get(reader, snap, d.tables.catalog_keys, node) ?=> |e| placement_store_kind(e) else {
-        return Ok(false)
-    }
-    if !ed25519.verify(public, platform.operator.class_seat_message(binding), seat.signature) {
-        return Ok(false)
-    }
-    let held = store.get(reader, snap, d.tables.orders, binding.place)
-        ?=> |e| placement_store_kind(e)
-    let forked = store.get(reader, snap, tables.fork_orders, binding.place)
-        ?=> |e| placement_store_kind(e)
-    let authority: SeatAuthority = match (take held, take forked) {
-        (Some(h), _) => {
-            let original = Order(
-                group: clone(binding.child),
-                place: binding.place,
-                node,
-                incarnation: binding.incarnation,
-                generation: binding.generation,
-                scope: clone(h.order.scope),
-            )
-            if !ed25519.verify(
-                d.signer.public,
-                order_message(original),
-                seat.assignment_signature,
-            ) {
-                return Ok(false)
-            }
-            SeatOrder(take original)
-        },
-        (None, Some((body, _))) => {
-            let q = view body.reservation
-            if q.node != node
-                || q.place != binding.place
-                || q.incarnation != binding.incarnation
-                || q.generation != binding.generation
-                || q.group != binding.child
-                || q.group_incarnation != binding.group_incarnation
-                || !ed25519.verify(
-                    d.signer.public,
-                    platform.operator.restored_fork_order_message(body),
-                    seat.assignment_signature,
-                ) {
-                return Ok(false)
-            }
-            SeatForkOrder(clone(body))
-        },
-        (None, None) => return Ok(false),
-    }
-    let requested = match view seat.retirement {
-        Some(
-            sig,
-        ) => binding.delete
-            && ed25519.verify(public, platform.operator.class_removal_message(binding), sig),
-        None => false,
-    }
-    let ran = store.run(
-        mut db,
-        None,
-        (
-            store.copy_env(tables),
-            store.copy_env(d.tables.orders),
-            store.copy_env(seat),
-            store.copy_env(authority),
-            requested,
-        ),
-        fn(mut tx, e) -> Result[bool, store.Error] {
-            let next = view e.2.binding
-            let p = next.place
-            let removal = store.fetch(tx, e.0.removals, p)?
-            let removing = option.is_some(removal)
-            let owed = option.is_some(store.fetch(tx, e.0.class_removal_requests, p)?)
-            if let Some(known) = store.fetch(tx, e.0.class_seats, p)? {
-                let prior = view known.binding
-                if prior.catalog != next.catalog
-                    || prior.incarnation != next.incarnation
-                    || prior.generation != next.generation
-                    || prior.hub != next.hub
-                    || prior.param != next.param
-                    || prior.child != next.child
-                    || prior.group_incarnation != next.group_incarnation
-                    || prior.revision > next.revision {
-                    return Ok(false)
-                }
-                if prior.revision == next.revision {
-                    if prior != next {
-                        return Ok(false)
-                    }
-                } else {
-                    if removing || owed {
-                        return Ok(false)
-                    }
-                    store.put(mut tx, e.0.class_seats, p, clone(e.2))?
-                }
-            } else {
-                let current = match view e.3 {
-                    SeatOrder(o) => match store.fetch(tx, e.1, p)? {
-                        Some(delivered) => delivered.order == o,
-                        None => false,
-                    },
-                    SeatForkOrder(b) => match store.fetch(tx, e.0.fork_orders, p)? {
-                        Some((body, _)) => body == b,
-                        None => false,
-                    },
-                }
-                if removing || !current {
-                    return Ok(false)
-                }
-                store.put(mut tx, e.0.class_seats, p, clone(e.2))?
-            }
-            if e.4 {
-                if let Some(record) = view removal {
-                    if option.is_some(record.retained) || record.phase == Removed {
-                        ack_class_removal(mut tx, e.0, p)?
-                        return Ok(false)
-                    }
-                }
-                if !owed {
-                    store.put(mut tx, e.0.class_removal_requests, p, clone(e.2))?
-                }
-            }
-            Ok(!removing && !owed && !e.4)
-        },
-    )
-        ?=> |e| placement_store_kind(e)
-    finish_registration(mut db, take ran)
-}
-
-fn class_removal_step(
-    mut c: Control,
-    mut d: Deliveries,
-    mut db: store.Db,
-) -> Result[(), MoveError] waits {
-    let reader = store.reader(db) ?=> |_| Storage
-    let snap = store.snapshot(db)
-    let mut pending = store.scan(
-        reader,
-        snap,
-        c.tables.class_removal_requests,
-        Excluded(c.scheduler.class_removal),
-        Unbounded,
-    )
-        ?=> |_| Storage
-    let mut batch: List[u64] = list.new()
-    let mut cursor = 0u64
-    for _ in 0 .. SWEEP_SCAN {
-        let Some((place, request)) = store.next(reader, mut pending) ?=> |_| Storage else {
-            cursor = 0
-            break
-        }
-        cursor = place
-        if let Some(_) = store.get(reader, snap, c.tables.removals, place) ?=> |_| Storage {
-            continue
-        }
-        if let Some(seat) = store.get(reader, snap, c.tables.class_seats, place) ?=> |_| Storage {
-            if seat.binding == request.binding {
-                list.push(mut batch, place)
-            }
-        }
-    }
-    for place in batch {
-        let _ = begin_removal(mut c, mut d, mut db, place)?
-    }
-    c.scheduler.class_removal = cursor
-    Ok(())
-}
-
-fn ack_class_removal(
-    mut tx: store.Tx,
-    tables: ControlTables,
-    place: u64,
-) -> Result[(), store.Error] {
-    if let Some(request) = store.fetch(tx, tables.class_removal_requests, place)? {
-        if let Some(seat) = store.fetch(tx, tables.class_seats, place)? {
-            if seat.binding == request.binding {
-                let _ = store.delete(mut tx, tables.class_removal_requests, place)?
-            }
         }
     }
     Ok(())
