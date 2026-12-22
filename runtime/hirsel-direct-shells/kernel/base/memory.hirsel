@@ -30,11 +30,11 @@ fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 // at 16 KiB (slab class, 16 MiB max), at most 4 mappings at each large
 // class (256 KiB to 2 MiB plus one page so exact power-of-two payloads fit
 // without doubling size or aliasing on 2 MiB cache-set boundaries), plus
-// 128 guarded stacks with their deeper pages discarded. Contained stacks and
-// linear memories follow, at most 16 each. Every live unit pins
-// a slab of its own, so that class is a list through the first word of each
+// 1024 guarded stacks with their deeper pages discarded. Contained stacks and
+// linear memories follow, at most 16 each. Every live unit pins a slab and a
+// stack of its own, so those two classes are lists through a word of each
 // mapping, headed by the first slot.
-struct PageBin { mutex: u64, count: u64, scrub: u64, slots: Inline[u64,128] }
+struct PageBin { mutex: u64, count: u64, scrub: u64, slots: Inline[u64,16] }
 
 @private_kernel
 fn page_bin(root: u64, index: u64) -> u64 noalloc {
@@ -43,7 +43,13 @@ fn page_bin(root: u64, index: u64) -> u64 noalloc {
 
 @private_kernel
 fn page_bin_limit(index: u64) -> u64 noalloc {
-    if index == 2 { 1024 } else if index == 10 { 128 } else if index <= 5 || index > 10 { 16 } else { 4 }
+    if index == 2 || index == 10 { 1024 } else if index <= 5 || index > 10 { 16 } else { 4 }
+}
+
+// A stack links through its top word. Its bottom page is the guard.
+@private_kernel
+fn mapping_link(root: u64, index: u64, p: u64) -> u64 noalloc {
+    if index == 10 { p + guard_size() + rt.load64(root + 368) - 8 } else { p }
 }
 
 @private_kernel
@@ -68,9 +74,11 @@ fn take_mapping(root: u64, index: u64) -> u64 noalloc {
     if count != 0 {
         rt.store64(bin + 8, count - 1)
         let slots = bin + rt.offset_of(PageBin, slots)
-        if index == 2 {
+        if index == 2 || index == 10 {
             p = rt.load64(slots)
-            rt.store64(slots, rt.load64(p))
+            let link = mapping_link(root, index, p)
+            rt.store64(slots, rt.load64(link))
+            rt.store64(link, 0)
         } else {
             p = rt.load64(slots + (count - 1) * 8)
         }
@@ -87,8 +95,8 @@ fn keep_mapping(root: u64, index: u64, p: u64) -> bool noalloc {
     let count = rt.load64(bin + 8)
     if count < limit {
         let slots = bin + rt.offset_of(PageBin, slots)
-        if index == 2 {
-            rt.store64(p, rt.load64(slots))
+        if index == 2 || index == 10 {
+            rt.store64(mapping_link(root, index, p), rt.load64(slots))
             rt.store64(slots, p)
         } else {
             rt.store64(slots + count * 8, p)
@@ -178,10 +186,19 @@ fn slab_head(ctx: u64, stride: u64) -> u64 noalloc {
 
 // The first 64 bytes hold pins, owner balance, local list, cursor,
 // observation, owner, foreign list and stride. The next 128 hold one
-// observed size per 256-byte interval. Starts are at least 256 apart.
+// observed size per 256-byte interval. Starts are at least 256 apart. Slots
+// are cleared as they are handed out, so a reused slab clears only its header
+// here and touches each page so that warm tasks never fault.
 @private_kernel
 fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
-    let s = acquire_pages(rt.load64(ctx + 344), 16384)
+    let cached = take_mapping(rt.load64(ctx + 344), 2)
+    let s = if cached == 0 { pages(16384) } else {
+        rt.zero(cached, 192)
+        rt.store64(cached + 4096, 0)
+        rt.store64(cached + 8192, 0)
+        rt.store64(cached + 12288, 0)
+        cached
+    }
     // Reserve the owner's pin and enough for any class (at most 63 slots).
     rt.store64(s, 64)
     rt.store64(s + 8, 64)
@@ -277,7 +294,6 @@ fn slab_block(ctx: u64, n: u64, obs: u64) -> u64 noalloc {
     }
     if slot != 0 {
         rt.store64(s + 16, rt.load64(slot))
-        rt.zero(slot + 32, n)
     } else {
         let mut offset = rt.load64(s + 24)
         if offset + stride > 16384 {
@@ -288,6 +304,7 @@ fn slab_block(ctx: u64, n: u64, obs: u64) -> u64 noalloc {
         slot = s + offset
         rt.store64(s + 24, offset + stride)
     }
+    rt.zero(slot + 32, n)
     rt.store64(s + 8, rt.load64(s + 8) - 1)
     if obs != 0 {
         rt.store16(s + 64 + (((slot - s) >> 8) << 1), n)
