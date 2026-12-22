@@ -63,7 +63,7 @@ Because capabilities are plain parameters, swapping host `Dir`, `Net`, `Clock`, 
 Running `hirsel test --all --sim` links the test-only `sim-world` runtime (production builds link none of it and pay zero overhead) and runs the entire test — including every Unit spawned via `task.spawn_unit` — cooperatively on **one simulated worker (`w = 1`)** owned by `SimCoordinator`:
 
 - **Crossing-point scheduling:** `SimCoordinator` intercepts every cross-Unit boundary (`spawn_unit`, `join`/`try_join`/`cancel`/`end`, `conn` send/receive/drop, `Shared` last-release refunds, `Posted` publish/read/release, world-provider ops, and deterministic `StepSlice` preemption) and holds cross-Unit arrivals in per-lane FIFO queues (`InFlightArrivals`), systematically exploring arrival visibility lag while preserving per-connection FIFO ([CONC-15](spec/tasks.md#conc-15-units), [CONC-17](spec/tasks.md#conc-17-connections)).
-- **World-level simulated providers:** Under `--sim`, entry `Clock`, `Net` (TCP and UDP), `Dir`, `Random`, and `Telemetry` capabilities automatically bind to world-level host providers (`WorldSimClock`, `WorldSimNet`, `WorldSimUdp`, `WorldSimFs`, `SimRandom`, `SimTelemetry`). Whole plain simulated TCP sockets, listeners, and UDP sockets cross Units cleanly with zero `UnitSocket` stops and zero host filesystem or socket syscalls.
+- **Entry parameters:** Under `--sim`, an entry `Clock` reads virtual time and an entry `Telemetry` is stamped with it. A test may also take `Tasks`, `Env`, `Stdout`, `Stderr` and a `places.Seed`, which holds the key and body its `TestRun` declares. Entry `Dir`, `Net`, `Random` and every other grant are refused, because the host would answer them. Build those inside the test with `provide.dir`, `provide.net` and a seeded `Random`.
 - **Whole-world virtual time & seeded clock skew:** Virtual time (`T_world`) advances only at whole-world quiescence across all Units, timers, and in-flight network/UDP/FS events, with Fisher–Yates seeded tie-breaking for simultaneous events. Multi-Unit runs also inject monotonic crossing-point jitter and rare preemption stalls (`SkewMode`), preserving causal monotonicity across shared clocks while exposing non-quiescent deadline races.
 
 ```sh
@@ -76,7 +76,7 @@ Key `--sim` flags:
 
 | Flag | Purpose |
 | --- | --- |
-| `--sim` | Run under single-worker `SimCoordinator` with `WorldSim*` entry providers and `HIRSEL_TEST_SIM_SEED` |
+| `--sim` | Run under single-worker `SimCoordinator` with a virtual entry `Clock` and `HIRSEL_TEST_SIM_SEED` |
 | `--seed S`, `--seeds N`, `--seed-base K` | Select an exact root seed or sweep `N` seeds starting at `K` (default `0`) |
 | `--sim-strategy pct\|pct2\|pct3\|pct4\|uniform\|adversarial` | Override the seed's swarm-selected cross-Unit scheduling strategy (`PCT-d`, uniform, or adversarial arrival delay) |
 | `--sim-skew off\|bounded\|adversarial` | Override the crossing-point clock skew mode |
@@ -92,7 +92,7 @@ Key `--sim` flags:
 Three fail-closed guards keep `--sim` runs honest and reproducible:
 
 1. **`SimForeign`:** Any `@test` whose checked reach includes native `Foreign` code (`FFI-8`) is refused under `--sim`. Wasmtime-contained `Foreign` modules (`FFI-10` to `FFI-16`) preserve determinism and remain admitted.
-2. **`SimHostGrant`** refuses real dependencies such as a host Clock, Net, Dir, Random or Exec by default. With `--allow-host-grants`, the report names the host parameters in `host_grants` and marks the observed result `host-nondeterministic`. A failed assertion stays a failure. The seed can vary the schedule but cannot reproduce a host response. Mixed runs bypass deterministic pass caching, automatic reduction and token generation. They cannot use `--sim-fail-on-starvation`.
+2. **`SimHostGrant`** refuses real dependencies such as a host Net, Dir, Random or Exec by default. With `--allow-host-grants`, the report names the host parameters in `host_grants` and marks the observed result `host-nondeterministic`. A failed assertion stays a failure. The seed can vary the schedule but cannot reproduce a host response. Mixed runs bypass deterministic pass caching, automatic reduction and token generation. They cannot use `--sim-fail-on-starvation`.
 3. **`SimDeadlock`** requires live parked Units and no simulated events or possible outside wake. A host socket or another outstanding external operation can still wake the run. In that case the runtime returns `SimOutsideWait` (exit 102) and the runner reports `incomplete` with no token.
 
 ### Stdlib simulation control plane (`std.sim`)
