@@ -953,10 +953,11 @@ can request local founder placement, which also verifies its Catalog attestation
   prefix and the pinned control Store ID. The control Store in that bucket holds the roster,
   the control table, the delivery table and the controller incarnation. `DIR/identity` holds
   the link identity `key.der` (PKCS#8 P-256) and `cert.der`, and the Fleet's assignment key
-  `assign.der` (PKCS#8 Ed25519) with its 32-byte public key `assign.pub`. On first start,
-  the launcher generates the controller identity and assignment key when absent (an existing
-  incomplete identity refuses startup); a standby controller restores or copies the founder's
-  identity files.
+  `assign.der` (PKCS#8 Ed25519) with its 32-byte public key `assign.pub`. On the
+  founding start, before the control Store ID is pinned, the controller generates the link
+  identity and assignment key when none of these files exists. Any later start refuses a
+  missing or incomplete identity: restore it from a backup. A standby controller restores or
+  copies the founder's identity files.
   Only the controller holds the assignment key, and it refuses to start unless the pair
   signs and verifies. The assignment key is not rotated, and a design that rotates it must
   keep each key that a live HORIZON record or an undesignated removal pins able to sign for
