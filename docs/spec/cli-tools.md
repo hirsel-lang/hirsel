@@ -1037,7 +1037,7 @@ Every registry command follows these rules:
 | 2 | Usage error | `invalid_input` |
 | 3 | The registry refused the request | `registry_role`, `registry_quota`, `registry_check_failed` |
 | 4 | An explicit flag is required | `needs_yes` |
-| 5 | Transient; read `error.retry.after_seconds` | `registry_busy`, `registry_rate_limited`, `registry_forge_unavailable` |
+| 5 | Transient; read `error.retry.after_seconds` | `registry_busy`, `unavailable`, `registry_rate_limited`, `registry_forge_unavailable` |
 | 6 | A checkpoint, proof, signature or witness quorum did not verify | `registry_trust` |
 | 7 | Waiting on an outside proof | `registry_pending_proof` |
 
