@@ -512,8 +512,9 @@ dropped without an ACK, so the sender can retransmit.
 including rounding. `write_shared` admits a whole slice with `Ok(true)` or returns
 `Ok(false)` when its charge would exceed the budget. A short `write` or an `Ok(false)`
 requests one `Writable` for that stream, emitted when ACKs or peer credit leave room.
-Waiting streams take turns at returned room, the one served the fewest bytes first, so a
-write may return less than the whole remaining budget. QUIC-9 owns the charges.
+Waiting streams take turns at returned room, a full packet's worth each, the one served the
+fewest bytes first. A stream that asks again while it waits keeps its position. A write may
+therefore return less than the whole remaining budget. QUIC-9 owns the charges.
 
 `reset(e, c, s, code, reliable)` sends RESET_STREAM for zero reliable size. For a
 positive size it sends RESET_STREAM_AT (type `0x24`) only if the peer advertised

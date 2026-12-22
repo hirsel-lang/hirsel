@@ -15,12 +15,12 @@ three executable controls and rejected relay import. Use a new private
 ```bash
 set -eu
 export HIRSEL_MAX_JOBS=2 HIRSEL_OFFLINE=1
-pin=1c508d781d67d1076caf572a0aebf9bdee94db65
-git -C "$IROH" archive "$pin" -- libs/paths libs/nat_traversal libs/path_driver \
-  libs/relay_wire libs/packet_relay tests/network_lab vendor | tar -xf - -C "$WORK"
+pin=9ad9c2b84887948b3200f0a522537f37b4170a00
+git -C "$IROH" archive "$pin" -- iroh libs/paths libs/nat_traversal libs/path_driver \
+  libs/relay_wire libs/relay libs/blake3 libs/relay_transport libs/packet_relay tests/network_lab vendor | tar -xf - -C "$WORK"
 cp -R tools/tests/fixtures/fleet-transport "$WORK/tests/"
 cd "$WORK"
-echo 'pkg_v1.Workspace(members:["tests/fleet-transport","tests/network_lab","libs/path_driver","libs/nat_traversal","libs/paths","libs/packet_relay","libs/packet_relay/service","libs/relay_wire"])' > hirsel.hdata
+echo 'pkg_v1.Workspace(members:["tests/fleet-transport","tests/network_lab","libs/path_driver","libs/nat_traversal","libs/paths","libs/packet_relay","libs/packet_relay/service","libs/relay_wire","libs/relay","libs/blake3","libs/relay_transport","iroh"])' > hirsel.hdata
 "$HIRSEL" lock . --offline --package-store vendor
 "$HIRSEL" test tests/fleet-transport --all --frozen --package-store vendor \
   --grant Random -j 2 --test-timeout 300 --rerun
