@@ -981,7 +981,7 @@ and a `fix` action when a single safe fix applies.
 package's schema against a [catalog snapshot](cli-tools.md#store-commands) of a Store, as
 `hirsel store rehearse --snapshot` does: the release built from the working
 tree runs the planner `Migrate` runs on the snapshot and writes no store. The
-package must be a Place. `--against` refuses `--metrics`, `--profile-front`,
+package must be a Place. `--against` refuses `--metrics`,
 `--inputs` and `--image`.
 
 - **`REV`**: a Store written by the package at the Git revision REV of the

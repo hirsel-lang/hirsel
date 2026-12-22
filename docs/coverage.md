@@ -223,7 +223,7 @@ target can differ.
 
 **Scope.** Only items of packages given as source in the request have sites: the workspace
 members, plus `core` and `std` when they are given as source (`--source-core`,
-`--source-std`, `--libraries`). Published dependencies and the installed std product have
+`--libraries`). Published dependencies and the installed std product have
 no sites. To cover `std.sim`, run std's own tests with std given as source.
 
 **The denominator.** The total is the sites of every in-scope body that the selected tests

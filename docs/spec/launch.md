@@ -1440,7 +1440,7 @@ configuration.
 `SERVER` is a package or workspace directory (defaulting to the current directory) or an
 explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
 The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`, `--backend`,
-`--libraries`, `--runtime`, `--source-core` and `--source-std`, and passes arguments after `--`
+`--libraries`, `--runtime` and `--source-core`, and passes arguments after `--`
 to the place. [`--set host.compiler.retired_code_bytes=BYTES`](../launch-settings.md#host-compiler-retired-code-bytes)
 sets the pack host's retirement budget. When the selection includes a hosted Place
 (`app.host`), dev refuses `--grant` and `--dir` before starting the session. The Place declares
@@ -1862,8 +1862,8 @@ Rules:
     rule 6's signal sequence to stop and reap its Place, then removes `dev.sock`.
     The supervisor joins every worker before exiting 0.
 
-**Inputs fixed for a session.** The trees named by `--libraries`, `--runtime`, `--source-core`
-and `--source-std`, and the build options, are not watched. Changing them needs a dev restart.
+**Inputs fixed for a session.** The trees named by `--libraries`, `--runtime`
+and `--source-core`, and the build options, are not watched. Changing them needs a dev restart.
 A replaced compiler executable is in the receipt, so it does trigger a cycle.
 
 **Clients across a swap.** Every open connection belongs to the child that accepted it and
