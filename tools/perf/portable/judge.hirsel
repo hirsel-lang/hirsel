@@ -3,13 +3,15 @@
 
 pub const RESULT_SCHEMA: String = "hirsel.perf.result/2"
 
-/// One finished launch of one engine: what the runner measured around it, and what it printed.
+/// One finished launch of one engine: what the runner measured around it, the SHA-256 of the
+/// row's artifact, and what it printed.
 pub type Sample {
     around: List[(workload.Source, f64)],
+    artifact: Option[String],
     stdout: String
 }
 
-/// A sample's metrics in row order and the fields its peers must repeat.
+/// A sample's metrics in row order and what its peers must repeat.
 pub type Reading {
     values: List[f64],
     same: List[String]
@@ -153,8 +155,68 @@ pub fn answer(stdout: String) -> String {
     found
 }
 
+/// The node a JSON Pointer names. A `key=value` step into a list takes the first element whose
+/// `key` is the text `value`.
+fn at_path(x: std.json.Json, path: String) -> Option[View[std.json.Json]] in x {
+    if string.is_empty(path) {
+        return Some(view x)
+    }
+    if !string.starts_with(path, "/") {
+        return None
+    }
+    let length = string.byte_len(path)
+    let end = option.unwrap_or(string.find(path, 1, "/"), length)
+    let rest = string.slice(path, end, length)
+    let token = string.slice(path, 1, end)
+    if let Some(n) = std.json.array_len(x) {
+        if let Some((key, value)) = std.string.split_once(token, "=") {
+            for i in 0u64 .. n {
+                if let Some(e) = std.json.array_get(x, i) {
+                    if let Some(v) = std.json.field(e, key) {
+                        if std.json.as_text(v) == Some(value) {
+                            return at_path(e, rest)
+                        }
+                    }
+                }
+            }
+            return None
+        }
+    }
+    match std.json.pointer(x, string.slice(path, 0, end)) {
+        Some(v) => at_path(v, rest),
+        None => None,
+    }
+}
+
+/// Text that differs whenever two JSON values do.
+fn spelled(x: std.json.Json, mut out: String) {
+    if let Some(s) = workload.scalar(x) {
+        string.push(mut out, "\(string.byte_len(s)):\(s)")
+        return
+    }
+    if let Obj(ms) = x {
+        string.push(mut out, "{")
+        let index = std.json.index(ms)
+        for i in 0u64 .. seq.len(ms) {
+            if let Some((k, v)) = std.json.shown(index, i) {
+                string.push(mut out, "\(string.byte_len(k)):\(k)")
+                spelled(v, mut out)
+            }
+        }
+        string.push(mut out, "}")
+        return
+    }
+    string.push(mut out, "[")
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(x), 0u64) {
+        if let Some(v) = std.json.array_get(x, i) {
+            spelled(v, mut out)
+        }
+    }
+    string.push(mut out, "]")
+}
+
 fn output[in r](doc: std.json.Json in r, path: String) -> Result[f64, String] {
-    let Some(x) = std.json.pointer(doc, path) else {
+    let Some(x) = at_path(doc, path) else {
         return Error("the output has no \(path)")
     }
     match std.json.as_f64(x) {
@@ -165,7 +227,7 @@ fn output[in r](doc: std.json.Json in r, path: String) -> Result[f64, String] {
 
 /// Nearest rank over the numbers at `path`.
 fn percentile[in r](doc: std.json.Json in r, path: String, rank: u64) -> Result[f64, String] {
-    let Some(x) = std.json.pointer(doc, path) else {
+    let Some(x) = at_path(doc, path) else {
         return Error("the output has no \(path)")
     }
     let n = option.unwrap_or(std.json.array_len(x), 0u64)
@@ -213,7 +275,7 @@ pub fn median(values: List[f64]) -> f64 {
     }
 }
 
-fn wants_output(row: workload.Row) -> bool {
+fn wants_output(row: workload.Row, arm: workload.Arm) -> bool {
     for m in row.metrics {
         let reads = match m.source {
             Field(_) => true,
@@ -224,10 +286,18 @@ fn wants_output(row: workload.Row) -> bool {
             return true
         }
     }
-    !list.is_empty(row.checks.expect)
-        || !list.is_empty(row.checks.at_most)
-        || !list.is_empty(row.checks.equal)
-        || !list.is_empty(row.checks.same)
+    let reads = fn(c: workload.Checks) -> bool {
+        !list.is_empty(c.expect)
+            || !list.is_empty(c.at_most)
+            || !list.is_empty(c.equal)
+            || !list.is_empty(c.same)
+    }
+    if let Some(own) = arm.checks {
+        if reads(own) {
+            return true
+        }
+    }
+    reads(row.checks)
 }
 
 fn around(s: Sample, wanted: workload.Source) -> Option[f64] {
@@ -239,9 +309,9 @@ fn around(s: Sample, wanted: workload.Source) -> Option[f64] {
     None
 }
 
-fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Result[Reading, String] {
-    for (path, want) in row.checks.expect {
-        let got = match std.json.pointer(doc, path) {
+fn check_in[in r](checks: workload.Checks, doc: std.json.Json in r) -> Result[(), String] {
+    for (path, want) in checks.expect {
+        let got = match at_path(doc, path) {
             Some(x) => option.unwrap_or(workload.scalar(x), "a list or object"),
             None => return Error("the output has no \(path)"),
         }
@@ -249,8 +319,8 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
             return Error("\(path) is \(got), expected \(want)")
         }
     }
-    for (path, budget) in row.checks.at_most {
-        let got: Option[u64] = match std.json.pointer(doc, path) {
+    for (path, budget) in checks.at_most {
+        let got: Option[u64] = match at_path(doc, path) {
             Some(x) => std.json.as_u64(x),
             None => None,
         }
@@ -260,9 +330,9 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
             None => return Error("the output has no count at \(path)"),
         }
     }
-    for (a, b) in row.checks.equal {
-        let x = std.json.pointer(doc, a)
-        let y = std.json.pointer(doc, b)
+    for (a, b) in checks.equal {
+        let x = at_path(doc, a)
+        let y = at_path(doc, b)
         let left = match x {
             Some(v) => workload.scalar(v),
             None => None,
@@ -277,15 +347,34 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
             )
         }
     }
+    Ok(())
+}
+
+fn read_in[in r](
+    row: workload.Row,
+    arm: workload.Arm,
+    s: Sample,
+    doc: std.json.Json in r,
+) -> Result[Reading, String] {
+    check_in(row.checks, doc)?
+    if let Some(own) = arm.checks {
+        check_in(own, doc)?
+    }
     let mut same: List[String] = list.new()
     for path in row.checks.same {
-        match std.json.pointer(doc, path) {
-            Some(x) => match workload.scalar(x) {
-                Some(v) => list.push(mut same, take v),
-                None => return Error("the output's \(path) is not a single value"),
-            },
-            None => return Error("the output has no \(path)"),
+        if path == workload.ARTIFACT {
+            let Some(digest) = s.artifact else {
+                return Error(string.from("no artifact was recorded"))
+            }
+            list.push(mut same, clone(digest))
+            continue
         }
+        let Some(x) = at_path(doc, path) else {
+            return Error("the output has no \(path)")
+        }
+        let mut text = string.new()
+        spelled(x, mut text)
+        list.push(mut same, take text)
     }
     let mut values: List[f64] = list.new()
     for m in row.metrics {
@@ -316,21 +405,28 @@ fn read_in[in r](row: workload.Row, s: Sample, doc: std.json.Json in r) -> Resul
 }
 
 /// The sample's metrics, or why it cannot count.
-pub fn read(row: workload.Row, s: Sample) -> Result[Reading, String] {
-    if let Some(want) = row.checks.stdout_sha256 {
+pub fn read(row: workload.Row, arm: workload.Arm, s: Sample) -> Result[Reading, String] {
+    let own: Option[String] = match arm.checks {
+        Some(c) => clone(c.stdout_sha256),
+        None => None,
+    }
+    for pinned in [clone(row.checks.stdout_sha256), own] {
+        let Some(want) = pinned else {
+            continue
+        }
         let got = std.sha256.hex(string.as_bytes(s.stdout))
         if got != want {
             return Error("stdout has SHA-256 \(got), expected \(want)")
         }
     }
-    let line = if wants_output(row) {
+    let line = if wants_output(row, arm) {
         answer(s.stdout)
     } else {
         string.from("null")
     }
     region r {
         match std.json.parse(r, line) {
-            Ok(doc) => read_in(row, s, doc),
+            Ok(doc) => read_in(row, arm, s, doc),
             Error(_) => Error("the last line of output is not JSON"),
         }
     }

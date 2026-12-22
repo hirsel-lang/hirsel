@@ -193,8 +193,10 @@ workloads packed in it, so share it only with people who may see them.
   word after its `ready` line becomes `{port}`.
 - Engines take turns within each sample. Ratios in the report compare the first
   engine with the others.
-- An engine's `before` commands run before each of its samples, in the sample's
-  working directory and outside the measurement.
+- An engine's `before` is a list of commands. They run in order before each of its
+  samples, in the sample's working directory and outside the measurement.
+- An engine's command must end with the status `exit`, 0 unless given. A compiler
+  that should refuse a broken program is measured this way.
 - `from` names where a metric comes from:
 
   | `from` | Value |
@@ -207,7 +209,8 @@ workloads packed in it, so share it only with people who may see them.
   | `output` | A number in the JSON object on the last line of stdout, at the JSON pointer `path` |
 
   `percentile` takes that rank of an output array, and `per` divides by another
-  output field.
+  output field. In a path, the step `name=lower` takes the element of a list whose
+  `name` is `lower`.
 - `limit_pct` makes a larger loss against the baseline a regression, or
   inconclusive where `instructions:u` disagrees.
 - `zero` admits a metric whose value may be zero.
@@ -221,7 +224,11 @@ workloads packed in it, so share it only with people who may see them.
 - `checks` needs at least one entry. `expect` fixes output fields, `at_most`
   bounds them, `equal` compares two of them, `same` must agree across engines and samples,
   `stdout_sha256` fixes stdout, and `verify` must exit 0 given the file
-  `{output}`.
+  `{output}`. A path in `same` may name a whole list or object, and the entry
+  `artifact` stands for the bytes of the row's `artifact` file.
+- An engine can have `checks` of its own beside the row's, without `same`. A row that
+  measures an incremental build next to a clean one gives only the first a budget,
+  and `same` holds both to one image and one set of diagnostics.
 - A failed check, a missing field or a metric that is not above its floor fails the
   engine's row, and none of its samples are reported.
 - `{bundle}`, `{workload}`, `{toolchain}`, `{setup}`, `{work}` and `{sample}` name
