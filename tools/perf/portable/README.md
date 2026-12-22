@@ -23,7 +23,7 @@ the archive's name and what the added workloads need on the other machine.
 
 ```sh
 tar -xzf hirsel-perf-SHA10.tar.gz
-bash hirsel-perf/run [--rows WORKLOAD[/ROW]]... [--workload DIR]... [--baseline RESULT.json]
+bash hirsel-perf/run [--prepare | --measure] [--rows WORKLOAD[/ROW]]... [--workload DIR]... [--baseline RESULT.json]
 ```
 
 Without `--rows`, every row runs. The machine must be x86-64 Linux with
@@ -44,6 +44,23 @@ Each finished run writes `hirsel-perf/results/UNIX_TIME/result.json` and
 with its newest ok result on the same processor model under the same
 `workload.json`, or with the file given to `--baseline`. Other values are not
 compared. Results stay when the archive is unpacked again over the directory.
+
+### On a machine with a timing lock
+
+If measurements on the machine share a lock, split the run so that nothing is
+built, installed or tried while others wait for it:
+
+```sh
+flock -s LOCK bash hirsel-perf/run --prepare --rows store
+flock -x LOCK bash hirsel-perf/run --measure --rows store
+```
+
+`--prepare` builds the runner, checks each workload's needs, runs its `setup` and
+takes one checked sample of every engine. It writes no result and exits 0 only
+when every selected row passed. `--measure` runs no `setup`. It refuses a row
+without a passing `--prepare`, or one whose `workload.json` has changed since, and
+uses the setup up. Take the lock on the machine that measures, not on the one that
+starts the run.
 
 ## Keep the results
 

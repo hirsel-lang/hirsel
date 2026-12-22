@@ -73,7 +73,12 @@ type Env {
     vars: List[(String, Bytes)]
 }
 
+/// What one launch does: everything, only the part that must not hold a machine's timing lock,
+/// or only the timed part.
+type Phase: key = Whole | Prepare | Measure
+
 type Options {
+    phase: Phase,
     bundle: String,
     external: List[String],
     rows: List[String],
@@ -99,6 +104,7 @@ fn options(argv: List[String]) -> Result[Options, String] {
     let mut external: List[String] = list.new()
     let mut rows: List[String] = list.new()
     let mut baseline: Option[String] = None
+    let mut phase: Phase = Whole
     let mut i = 3u64
     while i < list.len(argv) {
         if i + 1 >= list.len(argv) {
@@ -111,12 +117,24 @@ fn options(argv: List[String]) -> Result[Options, String] {
             list.push(mut rows, take v)
         } else if argv[i] == "--baseline" {
             baseline = Some(v)
+        } else if argv[i] == "--phase" {
+            phase = match v {
+                "prepare" => Prepare,
+                "measure" => Measure,
+                _ => return Error("unknown phase \(v)"),
+            }
         } else {
             return Error("unknown option \(argv[i])")
         }
         i += 2
     }
-    Ok(Options(bundle: clone(argv[0]), external: external, rows: rows, baseline: baseline))
+    Ok(Options(
+        phase: phase,
+        bundle: clone(argv[0]),
+        external: external,
+        rows: rows,
+        baseline: baseline,
+    ))
 }
 
 /// An absolute path as one below the root grant.
@@ -533,6 +551,95 @@ fn prepare(
     Ok(())
 }
 
+/// The file in a prepared workload's setup that names what its dry run covered.
+const PREPARED: String = ".prepared"
+
+/// The rows of the workload a run measures.
+fn selected(o: Options, f: Found) -> List[workload.Row] {
+    let mut out: List[workload.Row] = list.new()
+    for r in f.w.rows {
+        if chosen(o, "\(f.w.id)/\(r.id)") {
+            list.push(mut out, clone(r))
+        }
+    }
+    out
+}
+
+fn variables(o: Options, f: Found, work: String) -> List[(String, String)] {
+    [
+        ("bundle", clone(o.bundle)),
+        ("workload", clone(f.at)),
+        ("toolchain", "\(o.bundle)/toolchain"),
+        ("setup", clone(work)),
+    ]
+}
+
+/// Clears what earlier runs left, then sets up every selected workload and takes one checked
+/// sample of each engine. Keeps the setup and records the rows that passed. True when all did.
+fn dry_run(env: Env, o: Options, found: List[Found], runs: String) -> Result[bool, String] waits {
+    let mut all = true
+    for f in found {
+        let rows = selected(o, f)
+        if list.is_empty(rows) {
+            continue
+        }
+        let work = "\(runs)/\(f.w.id)"
+        let vars = variables(o, f, work)
+        note(env, "\(f.w.id): preparing")
+        directory(env, work)?
+        let mut at_setup = clone(vars)
+        list.push(mut at_setup, ("work", clone(work)))
+        if let Error((status, why)) = prepare(env, f, work, at_setup) {
+            note(env, "\(f.w.id): \(judge.status_text(status)): \(why)")
+            all = false
+            continue
+        }
+        let mut passed: List[String] = list.new()
+        for r in rows {
+            let mut once = clone(r)
+            once.warmup = 0u64
+            once.samples = 1u64
+            let taken = measure(env, once, work, vars)
+            let mut ok = true
+            for i in 0u64 .. list.len(taken) {
+                if let Error(why) = taken[i] {
+                    note(env, "\(f.w.id)/\(r.id) \(r.arms[i].engine): FAILED: \(why)")
+                    ok = false
+                }
+            }
+            if ok {
+                note(env, "\(f.w.id)/\(r.id): dry run ok")
+                list.push(mut passed, clone(r.id))
+            } else {
+                all = false
+            }
+        }
+        save(env, work, PREPARED, workload.prepared_text(f.w.digest, passed))?
+    }
+    Ok(all)
+}
+
+/// Why a selected row has no setup and passing dry run to measure from.
+fn unprepared(env: Env, o: Options, found: List[Found], runs: String) -> Option[String] waits {
+    for f in found {
+        let mut ids: List[String] = list.new()
+        for r in selected(o, f) {
+            list.push(mut ids, clone(r.id))
+        }
+        if list.is_empty(ids) {
+            continue
+        }
+        let raw = match read(env, "\(runs)/\(f.w.id)/\(PREPARED)", workload.FILE_BYTES_MAX) {
+            Ok(s) => s,
+            Error(_) => return Some("\(f.w.id) is not prepared"),
+        }
+        if let Error(why) = workload.covers(raw, f.w.digest, ids) {
+            return Some("\(f.w.id): \(why)")
+        }
+    }
+    None
+}
+
 fn now_s(env: Env) -> u64 {
     core.host.wall_ms(env.c) / 1000u64
 }
@@ -565,7 +672,8 @@ fn note(env: Env, text: String) waits {
     let _ = stderr.write(env.err, "\(text)\n")
 }
 
-fn run(env: Env, o: Options) -> Result[judge.Report, String] waits {
+/// The finished run, or None after a dry run that passed.
+fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
     let b = bundle(env, o.bundle)?
     let found = find(env, o)?
     let mut any = false
@@ -579,40 +687,42 @@ fn run(env: Env, o: Options) -> Result[judge.Report, String] waits {
     if !any {
         return Error("no row matches \(line(o.rows))")
     }
+    let runs = "\(o.bundle)/work/runs"
+    if o.phase == Measure {
+        if let Some(why) = unprepared(env, o, found, runs) {
+            return Error("\(why); run the same selection with --prepare first")
+        }
+    } else {
+        match std.dir.remove_all(env.root, below(runs)) {
+            Ok(()) => (),
+            Error(NotFound) => (),
+            Error(e) => return Error("cannot clear \(runs): \(host.durable.io_text(e))"),
+        }
+    }
+    if o.phase == Prepare {
+        return if dry_run(env, o, found, runs)? {
+            Ok(None)
+        } else {
+            Error("a selected row is not ready to measure")
+        }
+    }
     let host_is = machine(env)?
     let (base, base_name) = past(env, o, host_is.cpu)?
     let started = now_s(env)
-    let runs = "\(o.bundle)/work/runs"
-    match std.dir.remove_all(env.root, below(runs)) {
-        Ok(()) => (),
-        Error(NotFound) => (),
-        Error(e) => return Error("cannot clear \(runs): \(host.durable.io_text(e))"),
-    }
     let mut outcomes: List[judge.Outcome] = list.new()
     for f in found {
         let work = "\(runs)/\(f.w.id)"
-        let vars: List[
-            (String, String),
-        ] = [
-            ("bundle", clone(o.bundle)),
-            ("workload", clone(f.at)),
-            ("toolchain", "\(o.bundle)/toolchain"),
-            ("setup", clone(work)),
-        ]
-        let mut wanted = false
-        for r in f.w.rows {
-            if chosen(o, "\(f.w.id)/\(r.id)") {
-                wanted = true
-            }
-        }
-        let ready: Result[(), (judge.Status, String)] = if wanted {
+        let vars = variables(o, f, work)
+        let ready: Result[(), (judge.Status, String)] = if list.is_empty(selected(o, f)) {
+            Error((NotRun, ""))
+        } else if o.phase == Measure {
+            Ok(())
+        } else {
             note(env, "\(f.w.id): preparing")
             directory(env, work)?
             let mut at_setup = clone(vars)
             list.push(mut at_setup, ("work", clone(work)))
             prepare(env, f, work, at_setup)
-        } else {
-            Error((NotRun, ""))
         }
         for r in f.w.rows {
             let id = "\(f.w.id)/\(r.id)"
@@ -678,7 +788,7 @@ fn run(env: Env, o: Options) -> Result[judge.Report, String] waits {
         }
         cleared(env, work)
     }
-    Ok(judge.Report(
+    Ok(Some(judge.Report(
         bundle: clone(b.commit),
         toolchain: clone(b.toolchain),
         machine: host_is,
@@ -686,7 +796,7 @@ fn run(env: Env, o: Options) -> Result[judge.Report, String] waits {
         started_at: started,
         finished_at: now_s(env),
         outcomes: outcomes,
-    ))
+    )))
 }
 
 /// Writes the finished run whole: an interrupted one leaves no result.
@@ -735,7 +845,8 @@ pub fn main(
         },
     }
     let r = match run(env, o) {
-        Ok(r) => r,
+        Ok(Some(r)) => r,
+        Ok(None) => return Ok(()),
         Error(why) => {
             note(env, "run: \(why)")
             return Error(Exit(status: FAILED))
