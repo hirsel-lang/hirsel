@@ -1,0 +1,423 @@
+// Runner side of `--property-corpus` and `--rebind-dir`. The child writes its saved
+// failure as the last panic line; core/std/prop.hirsel `corpus_report` is the writer.
+
+const SAVED_INPUT_LIMIT: u64 = 98304
+
+pub const SAVED_FILE_LIMIT: u64 = SAVED_INPUT_LIMIT + 4096
+
+const SAVED_VERSION: u64 = 2
+
+pub type SavedFailure {
+    test: String,
+    launch_seed: Option[u64],
+    input: String,
+    site: Option[String],
+}
+
+// `Outdated` is another version's entry for this test, which nothing can replay.
+pub type SavedEntry = Current(SavedFailure) | Outdated
+
+// What a corpus launch reported: the saved input no longer applies, or a falsified case
+// with the word of its raise site when the law raised.
+pub type CorpusReport = Stale | Falsified(String, Option[u64])
+
+fn natural(word: String) -> bool {
+    let n: Result[u64, ParseError] = int.parse(word)
+    result.is_ok(n)
+}
+
+fn base64_word(word: String) -> bool {
+    for b in string.as_bytes(word) {
+        if !(
+            b >= b'a' && b <= b'z'
+                || b >= b'A' && b <= b'Z'
+                || b >= b'0' && b <= b'9'
+                || b == b'+'
+                || b == b'/'
+                || b == b'='
+        ) {
+            return false
+        }
+    }
+    !string.is_empty(word)
+}
+
+pub fn valid_saved_input(input: String, raised: bool) -> bool {
+    if string.byte_len(input) > SAVED_INPUT_LIMIT {
+        return false
+    }
+    let mut at = 0u64
+    for i in 0u64 .. 13 {
+        let Some((word, next)) = string.next_split(input, at, " ") else {
+            return false
+        }
+        at = next
+        let good = if i < 10 {
+            natural(word) || i == 2 && word == "-"
+        } else if i < 12 {
+            base64_word(word)
+        } else if raised {
+            match string.strip_prefix(word, "raised-") {
+                Some(kind) => natural(kind),
+                None => false,
+            }
+        } else if let Some(label) = string.strip_prefix(word, "returned-") {
+            natural(label)
+        } else {
+            word == "returned" || word == "steps" || word == "bytes"
+        }
+        if !good {
+            return false
+        }
+    }
+    option.is_none(string.next_split(input, at, " "))
+}
+
+pub fn saved_entry(entry: SavedFailure) -> Result[String, String] {
+    if !valid_saved_input(entry.input, option.is_some(entry.site)) {
+        return Error("invalid or oversized failure report")
+    }
+    let seed = match entry.launch_seed {
+        Some(n) => "\(n)",
+        None => "null",
+    }
+    let site = match view entry.site {
+        Some(s) => std.json.quote(s),
+        None => "null",
+    }
+    let text = "{\"version\":\(SAVED_VERSION),\"test\":\(std.json.quote(entry.test)),\"launch_seed\":\(seed),\"input\":\(std.json.quote(entry.input)),\"site\":\(site)}"
+    if string.byte_len(text) > SAVED_FILE_LIMIT {
+        return Error("entry exceeds the size limit")
+    }
+    Ok(take text)
+}
+
+pub fn read_saved_entry(data: Bytes, test: String) -> Result[SavedEntry, String] {
+    let bad = "invalid entry"
+    let Some(text) = string.view_utf8(data) else {
+        return Error(bad)
+    }
+    region r {
+        let doc = std.json.parse(r, clone(text)) ?=> |_| bad
+        let version = std.json.u64_field(doc, "version") ?=> |_| bad
+        if std.json.text_field(doc, "test") ?=> |_| bad != test {
+            return Error(bad)
+        }
+        if version != SAVED_VERSION {
+            return Ok(Outdated)
+        }
+        let input = std.json.text_field(doc, "input") ?=> |_| bad
+        let launch_seed = match std.json.field(doc, "launch_seed") {
+            None => return Error(bad),
+            Some(Null) => None,
+            Some(n) => match std.json.as_u64(n) {
+                Some(seed) => Some(seed),
+                None => return Error(bad),
+            },
+        }
+        let site = match std.json.field(doc, "site") {
+            None => return Error(bad),
+            Some(Null) => None,
+            Some(s) => match std.json.as_text(s) {
+                Some(place) => Some(string.from(place)),
+                None => return Error(bad),
+            },
+        }
+        let entry = SavedFailure(test: clone(test), launch_seed, input: take input, site: take site)
+        // Re-encoding also refuses unknown and repeated fields.
+        if saved_entry(entry) != Ok(clone(text)) {
+            return Error(bad)
+        }
+        Ok(Current(take entry))
+    }
+}
+
+pub fn corpus_report(row: evaluator.test_report.TestResult) -> Option[CorpusReport] {
+    let Exited(101) = row.status else {
+        return None
+    }
+    if row.timed_out {
+        return None
+    }
+    let text = string.view_utf8(row.stderr)?
+    // The child escapes newlines within a message, so the report is one line.
+    let mark = "Fail(\"prop-corpus-v2 "
+    let at = std.string.rfind(text, "\n\(mark)")
+    let from = match at {
+        Some(i) => i + 1,
+        None if string.starts_with(text, mark) => 0u64,
+        None => return None,
+    }
+    let start = from + string.byte_len(mark)
+    let rest = string.slice(text, start, string.byte_len(text))
+    if string.starts_with(rest, "stale\") at ") {
+        return Some(Stale)
+    }
+    let (input, _) = string.split_once(rest, " | prop: falsified: ")?
+    let Some((head, word)) = string.split_once(input, " @") else {
+        return Some(Falsified(clone(input), None))
+    }
+    let site: Result[u64, ParseError] = int.parse(word)
+    match site {
+        Ok(n) => Some(Falsified(clone(head), Some(n))),
+        Error(_) => None,
+    }
+}
+
+// `PARAM=ABS_PATH`, split at the first `=`.
+pub type Rebind {
+    parameter: String,
+    root: String,
+}
+
+pub fn rebind(value: String) -> Result[Rebind, String] {
+    let Some((name, root)) = string.split_once(value, "=") else {
+        return Error("--rebind-dir requires PARAM=ABS_PATH")
+    }
+    let mut first = true
+    for b in string.as_bytes(name) {
+        let letter = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b == b'_'
+        if !letter && (first || !(b >= b'0' && b <= b'9')) {
+            return Error("--rebind-dir: invalid parameter \(std.json.quote(name))")
+        }
+        first = false
+    }
+    if first {
+        return Error("--rebind-dir requires PARAM=ABS_PATH")
+    }
+    if !string.starts_with(root, "/") || string.contains(root, "\0") {
+        return Error("--rebind-dir \(name): expected an absolute directory path")
+    }
+    Ok(Rebind(parameter: clone(name), root: clone(root)))
+}
+
+pub type RebindReceipt: key {
+    definition: String,
+    parameter: String,
+    old_root: String,
+    new_root: String,
+    read_only: bool,
+}
+
+// What `--rebind-dir` resolved for its one test, and the grants the run still lacks.
+pub type Rebound {
+    receipts: List[RebindReceipt],
+    missing: List[String],
+}
+
+pub fn rebound_plan(found: Rebound) -> (String, String) {
+    if list.is_empty(found.missing) {
+        return ("execute", "live rebound directory")
+    }
+    let mut kinds = ""
+    string.join(mut kinds, found.missing, ", ")
+    ("refuse", "not granted: \(kinds)")
+}
+
+fn rights(r: RebindReceipt) -> String {
+    if r.read_only {
+        "read_only"
+    } else {
+        "read_write"
+    }
+}
+
+pub fn receipts_json(rows: List[RebindReceipt]) -> String {
+    let mut out = "["
+    for i in 0u64 .. list.len(rows) {
+        let r = view rows[i]
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(
+            mut out, "{\"definition\":\(std.json.quote(r.definition)),\"new_root\":\(std.json.quote(r.new_root)),\"old_root\":\(std.json.quote(r.old_root)),\"parameter\":\(std.json.quote(r.parameter)),\"rights\":\"\(rights(r))\"}",
+        )
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+pub fn receipts_text(rows: List[RebindReceipt]) -> String {
+    let mut out = ""
+    for r in rows {
+        string.push(
+            mut out, "rebind-dir: \(r.definition) \(r.parameter): \(std.json.quote(r.old_root)) -> \(std.json.quote(r.new_root)) (\(rights(r)), live)\n",
+        )
+    }
+    take out
+}
+
+// The inverse of how a cause line quotes a message.
+fn unquoted(text: String) -> String {
+    let mut out = ""
+    let b = string.as_bytes(text)
+    let mut from = 0u64
+    let mut at = 0u64
+    while at + 1 < list.len(b) {
+        if b[at] != b'\\' {
+            at += 1
+            continue
+        }
+        let plain = match b[at + 1] {
+            b'n' => "\n",
+            b'r' => "\r",
+            b't' => "\t",
+            b'0' => "\0",
+            b'"' => "\"",
+            b'\\' => "\\",
+            _ => "",
+        }
+        if !string.is_empty(plain) {
+            string.push(mut out, string.slice(text, from, at))
+            string.push(mut out, plain)
+            from = at + 2
+        }
+        at += 2
+    }
+    string.push(mut out, string.slice(text, from, list.len(b)))
+    take out
+}
+
+// `Fail("TEXT") at SITE[: DETAIL]` or `KIND[(VALUES)] at SITE[: DETAIL]`, with where the
+// cause starts: output with no final newline may precede it. A cause named inside a
+// text or detail starts after the cause that holds it.
+fn cause_line(line: String) -> Option[(u64, evaluator.test_report.Cause)] {
+    let mut found: Option[(u64, evaluator.test_report.Cause)] = None
+    for word in [
+        "Fail(\"",
+        "Overflow",
+        "Bounds",
+        "Division",
+        "Unwrap",
+        "Cancelled",
+        "Capacity",
+        "OutOfTime",
+        "Stack",
+    ] {
+        let Some((before, rest)) = string.split_once(line, word) else {
+            continue
+        }
+        let from = string.byte_len(before)
+        if let Some((first, _)) = view found && first < from {
+            continue
+        }
+        let quoted = word == "Fail(\""
+        let end = if quoted {
+            closing_quote(rest)
+        } else if let Some((values, _)) = string.split_once(rest, " at ") {
+            string.byte_len(values)
+        } else {
+            string.byte_len(rest)
+        }
+        let values = string.slice(rest, 0, end)
+        let Some(
+            place,
+        ) = string.strip_prefix(
+            string.slice(rest, end, string.byte_len(rest)),
+            if quoted {
+                "\") at "
+            } else {
+                " at "
+            },
+        ) else {
+            continue
+        }
+        if !quoted && !string.is_empty(values) && !string.starts_with(values, "(") {
+            continue
+        }
+        let mut site = clone(place)
+        let mut detail: Option[String] = None
+        if let Some((at, why)) = string.split_once(place, ": ") {
+            site = clone(at)
+            detail = Some(clone(why))
+        } else if quoted {
+            detail = Some(unquoted(values))
+        } else if !string.is_empty(values) {
+            detail = Some(clone(string.slice(values, 1, string.byte_len(values) - 1)))
+        }
+        let kind = if quoted {
+            "Fail"
+        } else {
+            clone(word)
+        }
+        found = Some((
+            from,
+            evaluator.test_report.Cause(kind: take kind, site: take site, detail: take detail),
+        ))
+    }
+    take found
+}
+
+// Where the text ends at its first unescaped quote, or its length when it has none.
+fn closing_quote(text: String) -> u64 {
+    let b = string.as_bytes(text)
+    let mut at = 0u64
+    while at < list.len(b) && b[at] != b'"' {
+        at += if b[at] == b'\\' {
+            2
+        } else {
+            1
+        }
+    }
+    if at < list.len(b) {
+        at
+    } else {
+        list.len(b)
+    }
+}
+
+// What an ended test's own last lines say about its failure.
+pub fn exit_cause(mut row: evaluator.test_report.TestResult) {
+    let Exited(status) = row.status else {
+        row.cause = Some("signal")
+        return
+    }
+    if status == 0 {
+        return
+    }
+    let text = string.lossy_utf8_range(row.stderr, 0, list.len(row.stderr))
+    let mut lines: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        list.push(mut lines, clone(line))
+        at = next
+    }
+    if status == 1 {
+        row.cause = Some("error")
+        if let Some(last) = list.last(lines) {
+            if let Some((_, why)) = string.split_once(last, "error: ") {
+                // A unit error has nothing to add.
+                if why != "()" {
+                    row.detail = Some(clone(why))
+                }
+            }
+        }
+        return
+    }
+    row.cause = Some("exit")
+    row.detail = Some("status \(status)")
+    if status != 101 {
+        return
+    }
+    // The chain is the final run of cause lines, primary first.
+    let mut chain: List[evaluator.test_report.Cause] = []
+    let mut n = list.len(lines)
+    while n > 0 {
+        n -= 1
+        let Some((from, cause)) = cause_line(lines[n]) else {
+            break
+        }
+        list.push(mut chain, clone(cause))
+        if from != 0 {
+            break
+        }
+    }
+    list.reverse(mut chain)
+    if list.is_empty(chain) {
+        return
+    }
+    row.cause = Some(clone(chain[0].kind))
+    row.site = Some(clone(chain[0].site))
+    row.detail = clone(chain[0].detail)
+    row.causes = clone(list.slice(chain, 1, list.len(chain)))
+}

@@ -24,6 +24,8 @@ fn checked_case(path: String, take failures: List[String]) -> evaluator.test_rep
         refusal: Some(take failures),
         sim: None,
         corpus: None,
+        causes: [],
+        sweep: None,
         coverage: None,
     )
 }
@@ -181,6 +183,8 @@ fn finish_active(
         detail: take detail,
         sim: None,
         corpus: None,
+        causes: [],
+        sweep: None,
         coverage: None,
     )
     if !failed {
@@ -206,7 +210,7 @@ fn test_argv(
     p: Prepared,
     names: List[String],
     index: u64,
-    seed: Option[u64],
+    lines: List[String],
 ) -> Result[List[Bytes], ExecError] {
     let mut argv = clone(p.argv)
     // An image of several tests runs the one it is named, even in a round of fewer.
@@ -217,10 +221,17 @@ fn test_argv(
     if list.len(names) > 1 || built > 1 {
         list.push(mut argv, argument(names[index])?)
     }
-    if let Some(n) = seed {
-        list.push(mut argv, argument("HIRSEL_TEST_SIM_SEED=\(n)")?)
+    for line in lines {
+        list.push(mut argv, argument(line)?)
     }
     Ok(take argv)
+}
+
+fn seed_lines(seed: Option[u64]) -> List[String] {
+    match seed {
+        Some(n) => ["HIRSEL_TEST_SIM_SEED=\(n)"],
+        None => [],
+    }
 }
 
 fn refused_row(name: String, why: String) -> evaluator.test_report.TestResult {
@@ -254,7 +265,7 @@ fn launch_once(
     mut progress: Progress,
     id: u64,
 ) -> Result[evaluator.test_report.TestResult, ExecError] waits {
-    let argv = test_control_args(test_argv(p, names, index, seed)?, controls)?
+    let argv = test_control_args(test_argv(p, names, index, seed_lines(seed))?, controls)?
     let (
         take proc,
         take slot,
@@ -262,102 +273,6 @@ fn launch_once(
     let mut child = take proc
     let status = exec.wait(mut child, Never)?
     finish_active(take slot, status, sample_time(), None, mut progress, id, false)
-}
-
-// Every ordinal gets its own cwd. The launcher pins a private report
-// directory relative to that cwd before starting the child.
-fn sweep_run(
-    p: Prepared,
-    kind: test_controls.Sweep,
-    names: List[String],
-    index: u64,
-    seed: Option[u64],
-    ordinal: u64,
-    mut progress: Progress,
-    id: u64,
-) -> Result[
-    (evaluator.test_report.TestResult, Result[test_controls.Report, String]),
-    ExecError,
-] waits {
-    let root = test_root(p.workspace)?
-    let cwd = "\(root)/\(ordinal)"
-    if result.is_err(std.dir.create_dir(p.workspace, cwd))
-        || result.is_err(std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control")) {
-        let _ = std.dir.remove_all(p.workspace, root)
-        return Error(Other(5))
-    }
-    let controls = test_controls.sweep_env(kind, TEST_REPORT, ordinal)
-    let launched = launch_once(p, cwd, names, index, seed, controls, mut progress, id)
-    let mut data: Bytes = list.new()
-    let report = match std.file.read(p.workspace, mut data, "\(cwd)/\(TEST_REPORT)") {
-        Ok(()) => test_controls.decode_report(kind, take data),
-        Error(_) => Error("the test child published no --fail-each report"),
-    }
-    std.dir.remove_all(p.workspace, root) ?=> |_| Other(5)
-    Ok((launched?, report))
-}
-
-fn swept(
-    take row: evaluator.test_report.TestResult,
-    why: String,
-) -> evaluator.test_report.TestResult {
-    let mut out = take row
-    if evaluator.test_report.succeeded(out) {
-        out.status = Exited(1u8)
-    }
-    out.cause = Some("fail_each")
-    out.detail = Some(clone(why))
-    take out
-}
-
-// Record the baseline at ordinal 0, then refuse each recorded event once and
-// stop at the lowest failing ordinal.
-fn sweep_test(
-    p: Prepared,
-    kind: test_controls.Sweep,
-    names: List[String],
-    index: u64,
-    seed: Option[u64],
-    mut progress: Progress,
-    id: u64,
-) -> Result[evaluator.test_report.TestResult, ExecError] waits {
-    let (take row, take recorded) = sweep_run(p, kind, names, index, seed, 0, mut progress, id)?
-    if !evaluator.test_report.succeeded(row) {
-        return Ok(take row)
-    }
-    let baseline = match take recorded {
-        Ok(take report) => take report,
-        Error(take why) => return Ok(swept(take row, why)),
-    }
-    let count = match test_controls.sweep_ordinals(baseline) {
-        Ok(n) => n,
-        Error(take why) => return Ok(swept(take row, why)),
-    }
-    let mut quiet = Progress(stopped: false, pid: 0, next: 1, failed: false)
-    for ordinal in 1u64 .. count + 1 {
-        let (
-            take run,
-            take report,
-        ) = sweep_run(p, kind, names, index, seed, ordinal, mut quiet, id)?
-        let passed = evaluator.test_report.succeeded(run)
-        let verdict = match take report {
-            Ok(
-                take refused,
-            ) => test_controls.step_text(
-                kind,
-                ordinal,
-                test_controls.sweep_step(baseline, ordinal, refused),
-                passed,
-            ),
-            Error(
-                take why,
-            ) => Some("--fail-each \(test_controls.sweep_name(kind)) #\(ordinal): \(why)"),
-        }
-        if let Some(take why) = take verdict {
-            return Ok(swept(take run, why))
-        }
-    }
-    Ok(take row)
 }
 
 // Sweeps launch one child at a time and bypass the pass cache.
@@ -387,6 +302,7 @@ fn sweep_suite(
         }
         let mut row = sweep_test(p, kind, names, index, seed, mut progress, first + index)?
         observed(mut row, opts, mut progress)
+        located(p, mut row)
         list.push(mut rows, take row)
     }
     Ok(Some(take rows))
@@ -469,7 +385,7 @@ fn observed(
             row.detail = Some("the test's output was clipped, so its law observations are partial")
         }
     }
-    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
+    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) && !retired(opts, row) {
         progress.stopped = true
     }
 }
@@ -485,6 +401,8 @@ fn dispatch_suite(
     timeout_secs: Option[u64],
     watching: bool,
     cancel: scoped fn() -> bool waits,
+    // Each test's own Env lines, or empty when every test gets the round's seed.
+    env: List[List[String]],
 ) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
     let total = list.len(names)
     let mut rows: List[evaluator.test_report.TestResult] = list.new()
@@ -560,7 +478,11 @@ fn dispatch_suite(
             }
             let cwd = "\(root)/\(idx)"
             std.dir.create_dir(p.workspace, cwd) ?=> |_| Other(5)
-            let base = test_argv(p, names, idx, seed)?
+            let base = if list.is_empty(env) {
+                test_argv(p, names, idx, seed_lines(seed))?
+            } else {
+                test_argv(p, names, idx, env[idx])?
+            }
             let mut controls: List[String] = []
             if let Some(kind) = view opts.controls.reactor {
                 if seed != None {
@@ -990,6 +912,7 @@ fn seeded_twin(
     seeded.runs = evaluator.remote_test_client_plan.Seeded(first: 0, count: 1)
     let mut twin = clone(request)
     twin.invocation = Tests(clone(names), clone(fx_names), take seeded)
+    let mut sites: Option[Sites] = None
     let mut twin_argv: List[Bytes] = [argument(request.member) ?=> prepare_exec]
     let (
         _,
@@ -997,7 +920,16 @@ fn seeded_twin(
         _,
         _,
         take rights,
-    ) = emit_run(launcher, launcher.toolchain, twin, fixtures, false, mut progress, mut twin_argv)?
+    ) = emit_run(
+        launcher,
+        launcher.toolchain,
+        twin,
+        fixtures,
+        false,
+        mut progress,
+        mut twin_argv,
+        mut sites,
+    )?
     if twin_argv != argv || !list.is_empty(rights) || list.is_empty(emitted) {
         return Ok(None)
     }
@@ -1216,6 +1148,19 @@ fn run_suite_inner(
         }
         let dispatched = if let Some(kind) = view opts.controls.sweep {
             sweep_suite(p, opts, kind, mut progress, seed, names, watching, cancel)?
+        } else if let Some(path) = view opts.controls.corpus {
+            corpus_suite(
+                p,
+                opts,
+                path,
+                mut progress,
+                seed,
+                names,
+                jobs,
+                timeout_secs,
+                watching,
+                cancel,
+            )?
         } else if list.is_empty(names) {
             Some([])
         } else {
@@ -1233,6 +1178,7 @@ fn run_suite_inner(
                 timeout_secs,
                 watching,
                 cancel,
+                [],
             )
             std.dir.remove_all(p.workspace, root) ?=> |_| Other(5)
             result?

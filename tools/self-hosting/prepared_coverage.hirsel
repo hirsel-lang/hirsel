@@ -112,6 +112,11 @@ fn simulation_grants(c: check.Checked, row: u32) -> bool {
     true
 }
 
+// An image whose tests read their seed or saved case as Env.
+fn seeded_run(opts: driver.TestOptions) -> bool {
+    opts.runs != evaluator.remote_test_client_plan.Once || option.is_some(opts.controls.corpus)
+}
+
 fn seed_entry(mut c: check.Checked) -> Result[(), PrepareError] {
     // ReplaceNonDir retains declared directories even when no selected test takes one.
     let mut held = simulation_grants(c, option.unwrap(c.entry))
@@ -122,6 +127,71 @@ fn seed_entry(mut c: check.Checked) -> Result[(), PrepareError] {
         return Error(CheckFailed("simulation of live test grants is unsupported"))
     }
     c.seeded_test = true
+    Ok(())
+}
+
+// A corpus image also takes its saved case as Env, which leaves its test's other grants live.
+fn seed_image(mut c: check.Checked, opts: driver.TestOptions) -> Result[(), PrepareError] {
+    if opts.runs == evaluator.remote_test_client_plan.Once && option.is_some(opts.controls.corpus) {
+        c.seeded_test = true
+        return Ok(())
+    }
+    seed_entry(mut c)
+}
+
+// Apply the command's root limit. When the manifest grants its tests nothing, `--grant`
+// and `--dir` are their whole configuration, so the checker reads them in its place.
+fn configure(mut input: check.MemberInput, opts: driver.TestOptions) -> Result[(), PrepareError] {
+    if opts.inputs.root_limit != None {
+        input.root_limit = opts.inputs.root_limit
+    }
+    if input.streams != 0
+        || !list.is_empty(input.dirs)
+        || !list.is_empty(input.runs)
+        || option.is_some(input.launch_error) {
+        if !list.is_empty(opts.dirs) {
+            return Error(CheckFailed(
+                "--dir requires a package whose hirsel.hdata grants its tests nothing",
+            ))
+        }
+        return Ok(())
+    }
+    for spec in opts.grants {
+        if list.contains(
+            ["Stdin", "Stdout", "Stderr", "Tasks", "Clock", "Random", "Telemetry"],
+            spec,
+        ) {
+            input.streams = input.streams | check.grant_kind_bit(spec)
+        }
+        if let Some(rule) = string.strip_prefix(spec, "Net=") {
+            if option.is_none(native.grant(spec)) {
+                return Error(CheckFailed("invalid Net grant \(rule)"))
+            }
+            if !string.is_empty(input.net) {
+                string.push(mut input.net, ";")
+            }
+            string.push(mut input.net, rule)
+            input.streams = input.streams | check.grant_kind_bit(spec)
+        }
+    }
+    for path in opts.dirs {
+        input.streams = input.streams | 16
+        list.push(
+            mut input.dirs,
+            check.DirGrant(
+                // "." alone names the test's private directory, not the invoking one.
+                path: if path == "." {
+                    "./"
+                } else {
+                    clone(path)
+                },
+                read_only: false,
+                installed: false,
+                view: false,
+                scoped: false,
+            ),
+        )
+    }
     Ok(())
 }
 
@@ -138,9 +208,7 @@ fn covered_image(
     if opts.native.engine != "direct" || opts.native.triple != standalone.shell_triple(shell) {
         return Error(Compile("incompatible coverage launch plan"))
     }
-    if opts.inputs.root_limit != None {
-        input.root_limit = opts.inputs.root_limit
-    }
+    configure(mut input, opts)?
     if list.is_empty(run.names) || (run.cases && !list.is_empty(input.cases.refusals)) {
         return Error(CheckFailed("coverage requires executable tests"))
     }
@@ -154,10 +222,10 @@ fn covered_image(
     check.bind_worker_threads(mut c, input)
     c.worker_count = opts.native.workers
     c.observe_laws = opts.inputs.laws
-    if opts.runs != evaluator.remote_test_client_plan.Once {
-        seed_entry(mut c)?
+    if seeded_run(opts) {
+        seed_image(mut c, opts)?
     }
-    let grants = test_grants(launcher, m, mut c, input, run.names[0], opts.grants)?
+    let grants = test_grants(launcher, m, mut c, input, run.names[0], opts)?
     if lower.host_exec(c) || !list.is_empty(input.foreign) {
         return Error(CheckFailed("coverage requires tests without Exec or foreign code"))
     }
@@ -179,6 +247,11 @@ fn covered_image(
         entry_origin: None,
         output_limit: standalone.OUTPUT_LIMIT,
     )
+    let sites = if option.is_some(opts.controls.corpus) {
+        Some(raise_sites(m, c))
+    } else {
+        None
+    }
     let mut session = native.one_shot()
     let made = standalone.compile_standalone(mut session, m, c, grants, active, pin)
         ?=> |fault| Compile(standalone.fault_text(fault))
@@ -205,6 +278,7 @@ fn covered_image(
         image: take digest,
         twin: (0u64, 0u64),
         flight: [],
+        sites: take sites,
     ) {
         Ok(take p) => Ok(take p),
         Error(_) => Error(Failed(Other(12))),
@@ -504,7 +578,8 @@ fn collected(
         let again = sim_again(p, "\(root)/\(idx)-replay", opts, plan, names, idx, seed, limit)?
         test_controls.verify_replay(mut row, again)
     }
-    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
+    located(p, mut row)
+    if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) && !retired(opts, row) {
         progress.stopped = true
     }
     Ok(())
@@ -585,7 +660,7 @@ fn sim_again(
     std.dir.create_dir(p.workspace, cwd) ?=> |_| Other(5)
     std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
     let controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
-    let argv = test_control_args(test_argv(p, names, idx, seed)?, controls)?
+    let argv = test_control_args(test_argv(p, names, idx, seed_lines(seed))?, controls)?
     let (
         take proc,
         take slot,
@@ -770,4 +845,781 @@ fn reduce_failures(
         }
     }
     Ok(())
+}
+
+// Source sites of raised failures. A child names one as the word of a body's task base
+// plus one more than the site's offset in that body.
+pub type Sites {
+    source: source.syntax.Module,
+    bodies: List[Option[u32]],
+}
+
+fn raise_sites(m: source.syntax.Module, c: check.Checked) -> Sites {
+    let mut bodies: List[Option[u32]] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        list.push(
+            mut bodies,
+            if check.signature_only(f) {
+                None
+            } else {
+                Some(source.syntax.expr_span(m, f.body).start)
+            },
+        )
+    }
+    for f in c.lifted {
+        list.push(mut bodies, Some(source.syntax.expr_span(m, f.body).start))
+    }
+    while list.len(bodies) < list.len(c.signatures) {
+        list.push(mut bodies, None)
+    }
+    for r in m.records {
+        list.push(
+            mut bodies,
+            match view r.finalizer {
+                Some(f) => Some(source.syntax.expr_span(m, f.body).start),
+                None => None,
+            },
+        )
+    }
+    Sites(source: clone(m), bodies: take bodies)
+}
+
+fn raise_site(sites: Sites, word: u64) -> Option[String] {
+    if word <= lower.task_base(0) {
+        return None
+    }
+    let index = ((word - 1) >> 32) - 1
+    if index >= list.len(sites.bodies) {
+        return None
+    }
+    let start = sites.bodies[index]?
+    let at = int.widen::[u32, u64](start) + word - lower.task_base(index) - 1
+    if at >= list.len(sites.source.source) {
+        return None
+    }
+    let mut lines: List[List[u32]] = []
+    Some(check.source_site(sites.source, mut lines, int.narrow(at)))
+}
+
+// The runtime prints a bare site word for a launch it gives no source table.
+fn located(p: Prepared, mut row: evaluator.test_report.TestResult) {
+    let Some(sites) = view p.sites else {
+        return
+    }
+    if let Some(
+        take at,
+    ) = named_site(sites, option.unwrap_or(clone(row.site), ""), mut row.stderr) {
+        row.site = Some(take at)
+    }
+    for i in 0u64 .. list.len(row.causes) {
+        let word = clone(row.causes[i].site)
+        if let Some(take at) = named_site(sites, word, mut row.stderr) {
+            row.causes[i].site = take at
+        }
+    }
+}
+
+fn named_site(sites: Sites, word: String, mut stderr: Bytes) -> Option[String] {
+    let Ok(n) = int.parse::[u64](word) else {
+        return None
+    }
+    let at = raise_site(sites, n)?
+    if let Ok(text) = string.from_utf8(clone(stderr)) {
+        if let Some((before, after)) = string.split_once(text, " at \(word)\n") {
+            stderr = string.into_bytes("\(before) at \(at)\n\(after)")
+        }
+    }
+    Some(take at)
+}
+
+// The corpus directory opened and locked for one suite, so two runs never replace each
+// other's entries.
+pub opaque resource type SavedCases {
+    dir: Dir,
+    lock: HostFile,
+}
+
+// The corpus as a workspace path, created when absent so that its identity is settled
+// before any directory grant is compared with it.
+fn corpus_path(workspace: Dir, path: String) -> Result[String, String] waits {
+    let why = "property corpus: invalid directory \(path)"
+    let relative = self_host.workspace_relative(workspace, path) ?=> |_| clone(why)
+    let Some(name) = compiler_flags_core.normalize_rel(relative) else {
+        return Error(take why)
+    }
+    if name == "." {
+        return Error(take why)
+    }
+    match std.dir.create_dir(workspace, name) {
+        Ok(()) | Error(Exists) => Ok(clone(name)),
+        Error(_) => Error("property corpus: cannot create \(path)"),
+    }
+}
+
+// The identities of a directory and every directory above it. Comparing these finds an
+// overlap through links as well.
+fn lineage(path: String) -> Result[List[(u64, u64)], IoError] waits {
+    let mut ids: List[(u64, u64)] = []
+    let mut at = clone(path)
+    loop {
+        let (_, dev, ino) = readonly_dir(at)?
+        if list.contains(ids, (dev, ino)) {
+            return Ok(take ids)
+        }
+        list.push(mut ids, (dev, ino))
+        at = "\(at)/.."
+    }
+}
+
+fn open_corpus(workspace: Dir, path: String) -> Result[SavedCases, String] waits {
+    let name = corpus_path(workspace, path)?
+    let missing = "property corpus: cannot open \(path)"
+    // This opener refuses a link anywhere in the path.
+    let (take seen, dev, ino) = open_fixture(string.as_bytes(name)) ?=> |_| clone(missing)
+    let _ = host.close(take seen)
+    let dir = host.open_dir(workspace, name) ?=> |_| clone(missing)
+    let same = match dir_identity(dir, ".") {
+        Ok((d, i)) => d == dev && i == ino,
+        Error(_) => false,
+    }
+    if !same || result.is_err(prefix(dir)) {
+        return Error("property corpus: directory must be accessible only to its owner")
+    }
+    // The lock lives in the user's cache, so the corpus holds nothing but entries.
+    let cache = cache_root_dir() ?=> |_| "property corpus: cannot open the user cache root"
+    let place = "native-build-cache/flights"
+    self_host.ensure_dir_all(cache, place)?
+    let mut lock = host.open(cache, "\(place)/corpus-\(ino & 255).lock", ReadWrite)
+        ?=> |_| clone(missing)
+    let mut waited = 0i64
+    loop {
+        match host.try_lock(mut lock) {
+            Ok(true) => break,
+            Ok(false) if waited < 600000i64 => {},
+            _ => {
+                let _ = host.close(take lock)
+                return Error("property corpus: another run holds \(path)")
+            },
+        }
+        pause_ms(32i64)
+        waited += 32
+    }
+    match SavedCases(dir, lock: take lock) {
+        Ok(take held) => Ok(take held),
+        Error(_) => Error(take missing),
+    }
+}
+
+fn saved_name(test: String) -> String {
+    "\(std.sha256.hex(string.as_bytes(test))).json"
+}
+
+fn saved_case(dir: Dir, test: String) -> Result[Option[test_controls.SavedEntry], String] waits {
+    let name = saved_name(test)
+    let private = "property corpus: entry must be a private regular file"
+    let stat = match std.dir.stat(dir, name) {
+        Ok(s) => s,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error(take private),
+    }
+    match stat.kind {
+        File => {},
+        _ => return Error(take private),
+    }
+    let mut out: Bytes = list.with_capacity(4096)
+    let mode = release_file(mut out, dir, string.as_bytes(name), 2, b"", stat.inode)
+    if mode == 0 || (mode - 1) & 63 != 0 {
+        return Error(take private)
+    }
+    if stat.size > test_controls.SAVED_FILE_LIMIT {
+        return Error("property corpus: entry exceeds the size limit")
+    }
+    let mut data: Bytes = []
+    std.file.read(dir, mut data, name) ?=> |_| "property corpus: cannot read an entry"
+    let entry = test_controls.read_saved_entry(data, test) ?=> |why| "property corpus: \(why)"
+    Ok(Some(take entry))
+}
+
+fn save_case(
+    p: Prepared,
+    dir: Dir,
+    test: String,
+    launch_seed: Option[u64],
+    input: String,
+    site: Option[String],
+) -> Result[(), String] waits {
+    let entry = test_controls.SavedFailure(
+        test: clone(test),
+        launch_seed,
+        input: clone(input),
+        site: clone(site),
+    )
+    let text = test_controls.saved_entry(entry) ?=> |why| "property corpus: \(why)"
+    match std.file.replace(dir, saved_name(test), string.as_bytes(text)) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("property corpus: cannot save an entry"),
+    }
+}
+
+fn failure_site(p: Prepared, word: Option[u64]) -> Result[Option[String], String] {
+    let Some(n) = word else {
+        return Ok(None)
+    }
+    if let Some(sites) = view p.sites {
+        if let Some(take at) = raise_site(sites, n) {
+            return Ok(Some(take at))
+        }
+    }
+    Error("property corpus: invalid or oversized failure report")
+}
+
+// A saved case that no longer applies ends its child with a failure which says nothing
+// about the test.
+fn retired(opts: driver.TestOptions, row: evaluator.test_report.TestResult) -> bool {
+    if option.is_none(opts.controls.corpus) {
+        return false
+    }
+    match test_controls.corpus_report(row) {
+        Some(Stale) => true,
+        _ => false,
+    }
+}
+
+fn corpus_lines(seed: Option[u64], input: String) -> List[String] {
+    let mut lines: List[String] = []
+    if let Some(n) = seed {
+        list.push(mut lines, "HIRSEL_TEST_SIM_SEED=\(n)")
+    }
+    list.push(mut lines, "HIRSEL_TEST_PROPERTY_CORPUS=\(input)")
+    take lines
+}
+
+fn refuse_case(mut row: evaluator.test_report.TestResult, why: String) {
+    if evaluator.test_report.succeeded(row) {
+        row.status = Exited(1u8)
+    }
+    row.cause = Some("refused")
+    row.detail = Some(clone(why))
+}
+
+fn found_failure(
+    p: Prepared,
+    dir: Dir,
+    seed: Option[u64],
+    stale: bool,
+    mut row: evaluator.test_report.TestResult,
+) waits {
+    let Some(Falsified(input, word)) = test_controls.corpus_report(row) else {
+        if stale && row.cause != Some("not_run") {
+            row.corpus = Some("stale")
+        }
+        return
+    }
+    let saved = match failure_site(p, word) {
+        Ok(site) => save_case(p, dir, row.name, seed, input, site),
+        Error(take why) => Error(take why),
+    }
+    match saved {
+        Ok(()) => {
+            row.corpus = Some(
+                if stale {
+                    "stale-and-saved"
+                } else {
+                    "saved"
+                },
+            )
+        },
+        Error(why) => refuse_case(mut row, why),
+    }
+}
+
+// The verdict of a replayed case. True when it no longer applies and its search must run.
+fn replayed_failure(
+    p: Prepared,
+    dir: Dir,
+    entry: test_controls.SavedFailure,
+    mut row: evaluator.test_report.TestResult,
+) -> bool waits {
+    match test_controls.corpus_report(row) {
+        Some(Stale) => return true,
+        Some(Falsified(input, word)) => {
+            let site = match failure_site(p, word) {
+                Ok(take site) => take site,
+                Error(why) => {
+                    refuse_case(mut row, why)
+                    return false
+                },
+            }
+            if input == entry.input && site == entry.site {
+                row.corpus = Some("confirmed")
+                return false
+            }
+            match save_case(p, dir, row.name, entry.launch_seed, input, site) {
+                Ok(()) => {
+                    row.corpus = Some("changed-failure")
+                },
+                Error(why) => refuse_case(mut row, why),
+            }
+        },
+        None if row.cause == Some("not_run") => {},
+        None if evaluator.test_report.succeeded(
+            row,
+        ) => refuse_case(mut row, "test did not verify its saved property corpus entry"),
+        None => {
+            row.corpus = Some("unverified")
+        },
+    }
+    false
+}
+
+// Replay each test's saved case in a fresh process, then search in another for every test
+// without one that still applies.
+fn corpus_suite(
+    p: Prepared,
+    opts: driver.TestOptions,
+    path: String,
+    mut progress: Progress,
+    seed: Option[u64],
+    names: List[String],
+    jobs: Option[u64],
+    timeout_secs: Option[u64],
+    watching: bool,
+    cancel: scoped fn() -> bool waits,
+) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
+    if list.is_empty(names) {
+        return Ok(Some([]))
+    }
+    let mut rows: List[evaluator.test_report.TestResult] = []
+    let cases = match open_corpus(p.workspace, path) {
+        Ok(take held) => take held,
+        Error(why) => {
+            for name in names {
+                list.push(mut rows, refused_row(name, why))
+            }
+            return Ok(Some(take rows))
+        },
+    }
+    let mut saved: List[Option[test_controls.SavedFailure]] = []
+    let mut outdated: List[bool] = []
+    let mut refused: List[Option[String]] = []
+    let mut first: List[String] = []
+    let mut lines: List[List[String]] = []
+    for name in names {
+        let mut entry: Option[test_controls.SavedFailure] = None
+        let mut old = false
+        let mut why: Option[String] = None
+        match saved_case(cases.dir, name) {
+            Ok(None) => {},
+            Ok(Some(Outdated)) => {
+                old = true
+            },
+            Ok(Some(Current(take found))) => {
+                entry = Some(take found)
+            },
+            Error(take text) => {
+                why = Some(take text)
+            },
+        }
+        if option.is_none(why) {
+            list.push(mut first, clone(name))
+            list.push(
+                mut lines,
+                match view entry {
+                    Some(found) => corpus_lines(found.launch_seed, found.input),
+                    None => corpus_lines(seed, "search"),
+                },
+            )
+        }
+        list.push(mut saved, take entry)
+        list.push(mut outdated, old)
+        list.push(mut refused, take why)
+    }
+    let launch = scoped fn(
+        some: List[String],
+        env: List[List[String]],
+        mut progress: Progress,
+    ) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
+        let root = test_root(p.workspace)?
+        let ran = dispatch_suite(
+            p,
+            root,
+            opts,
+            mut progress,
+            seed,
+            some,
+            jobs,
+            timeout_secs,
+            watching,
+            cancel,
+            env,
+        )
+        std.dir.remove_all(p.workspace, root) ?=> |_| Other(5)
+        ran
+    }
+    let Some(ran) = launch(first, lines, mut progress)? else {
+        return Ok(None)
+    }
+    let mut again: List[String] = []
+    let mut env: List[List[String]] = []
+    let mut at = 0u64
+    for i in 0u64 .. list.len(names) {
+        if let Some(why) = view refused[i] {
+            list.push(mut rows, refused_row(names[i], why))
+            continue
+        }
+        let mut row = clone(ran[at])
+        at += 1
+        let mut stale = outdated[i] && row.cause != Some("not_run")
+        if let Some(entry) = view saved[i] {
+            stale = replayed_failure(p, cases.dir, entry, mut row)
+        }
+        if stale {
+            if let Error(_) = std.file.remove(cases.dir, saved_name(names[i])) {
+                refuse_case(mut row, "property corpus: cannot retire an entry")
+                outdated[i] = false
+                list.push(mut rows, take row)
+                continue
+            }
+        }
+        if option.is_none(saved[i]) {
+            found_failure(p, cases.dir, seed, stale, mut row)
+        } else if stale {
+            list.push(mut again, clone(names[i]))
+            list.push(mut env, corpus_lines(seed, "search"))
+        }
+        outdated[i] = stale && option.is_some(saved[i])
+        list.push(mut rows, take row)
+    }
+    if !list.is_empty(again) {
+        let Some(searched) = launch(again, env, mut progress)? else {
+            return Ok(None)
+        }
+        let mut next = 0u64
+        for i in 0u64 .. list.len(rows) {
+            if outdated[i] {
+                let mut row = clone(searched[next])
+                next += 1
+                row.elapsed_ns += rows[i].elapsed_ns
+                found_failure(p, cases.dir, seed, true, mut row)
+                if row.cause == Some("not_run") {
+                    row.corpus = Some("stale")
+                }
+                rows[i] = take row
+            }
+        }
+    }
+    Ok(Some(take rows))
+}
+
+// Give the test's named directory parameters their live roots. Directories bind to a
+// test's parameters in declaration order.
+fn rebind_dirs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    name: String,
+    rebinds: List[test_controls.Rebind],
+    mut dirs: List[check.DirGrant],
+) -> Result[List[test_controls.RebindReceipt], String] {
+    let mut receipts: List[test_controls.RebindReceipt] = []
+    let row: u64 = int.widen(option.unwrap(c.entry))
+    let first = check.low(m.functions[row].params)
+    let params = view c.signatures[row].params
+    let mut known: List[String] = []
+    let mut slot = 0u64
+    for i in 0u64 .. list.len(params) {
+        let parameter = check.token_text(m, m.params[first + i].name)
+        list.push(mut known, clone(parameter))
+        let mut wanted: Option[String] = None
+        for r in rebinds {
+            if r.parameter == parameter {
+                wanted = Some(clone(r.root))
+            }
+        }
+        let quoted = std.json.quote(parameter)
+        if params[i] != types.DIR {
+            if option.is_some(wanted) {
+                return Error("--rebind-dir: parameter \(quoted) of \(name) is not a Dir")
+            }
+            continue
+        }
+        let at = slot
+        slot += 1
+        let Some(root) = take wanted else {
+            continue
+        }
+        if at >= list.len(dirs) {
+            return Error(
+                "--rebind-dir: \(name) parameter \(quoted) has no bound physical manifest directory",
+            )
+        }
+        if dirs[at].scoped {
+            return Error(
+                "--rebind-dir: \(name) parameter \(quoted) has a scoped or simulated directory slot",
+            )
+        }
+        list.push(
+            mut receipts,
+            test_controls.RebindReceipt(
+                definition: clone(name),
+                parameter: clone(parameter),
+                old_root: if dirs[at].installed {
+                    "InstalledDir=\(dirs[at].path)"
+                } else {
+                    clone(dirs[at].path)
+                },
+                new_root: clone(root),
+                read_only: dirs[at].read_only,
+            ),
+        )
+        dirs[at].path = take root
+        dirs[at].installed = false
+    }
+    for r in rebinds {
+        if !list.contains(known, r.parameter) {
+            return Error(
+                "--rebind-dir: unknown parameter \(std.json.quote(r.parameter)) of \(name)",
+            )
+        }
+    }
+    Ok(take receipts)
+}
+
+// The directories a launch binds, with paths as a child of the private working directory
+// opens them.
+fn bound_dirs(
+    launcher: Launcher,
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+    name: String,
+    opts: driver.TestOptions,
+    count: u64,
+) -> Result[List[check.DirGrant], String] waits {
+    let mut dirs = check.test_dirs(input, name)
+    let _ = rebind_dirs(m, c, name, opts.controls.rebinds, mut dirs)?
+    if list.len(dirs) < count {
+        return Error(
+            "expected \(count) test directories, but the manifest grants \(list.len(dirs))",
+        )
+    }
+    list.truncate(mut dirs, count)
+    for i in 0u64 .. count {
+        if dirs[i].installed || dirs[i].scoped {
+            return Error("a local test takes only Dir and ReadOnlyDir grants")
+        }
+        // Only writable Dir(".") names the private working directory.
+        if !dirs[i].read_only && dirs[i].path == "." {
+            continue
+        }
+        if let Some(path) = view opts.controls.corpus {
+            let unknown = "property corpus: cannot compare a directory grant with the corpus"
+            let corpus = lineage(corpus_path(launcher.workspace, path)?) ?=> |_| clone(unknown)
+            let grant = match lineage(dirs[i].path) {
+                Ok(take ids) => take ids,
+                Error(NotFound) => [],
+                Error(_) => return Error(take unknown),
+            }
+            if !list.is_empty(grant)
+                && (list.contains(grant, corpus[0]) || list.contains(corpus, grant[0])) {
+                return Error("property corpus: directory grant overlaps the corpus")
+            }
+        }
+        dirs[i].path = test_input_path(dirs[i].path)
+    }
+    Ok(take dirs)
+}
+
+// The grants a test's parameters need beyond its directories that this run was not given.
+fn ungranted(
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+    name: String,
+    allowed: List[String],
+) -> List[String] {
+    let mut missing: List[String] = []
+    for ty in view c.signatures[int.widen(option.unwrap(c.entry))].params {
+        let (kind, given) = if ty == types.STDIN {
+            ("Stdin", "Stdin")
+        } else if ty == types.STDOUT {
+            ("Stdout", "Stdout")
+        } else if ty == types.STDERR {
+            ("Stderr", "Stderr")
+        } else if ty == types.TASKS {
+            ("Tasks", "Tasks")
+        } else if ty == types.CLOCK {
+            ("Clock", "Clock")
+        } else if ty == types.RANDOM {
+            ("Random", "Random")
+        } else if ty == types.COMPILER {
+            ("Compiler", "Compiler")
+        } else if ty == types.TELEMETRY {
+            ("Telemetry", "Telemetry")
+        } else if ty == types.NET {
+            ("Net", "Net=\(check.test_network(input, name))")
+        } else if ty == types.EXEC {
+            let policy = option.unwrap_or(clone(c.bindings.exec), "")
+            let names = match string.split_once(policy, " ") {
+                Some((_, names)) => clone(names),
+                None => "",
+            }
+            ("Exec[\(names)]", "Exec=\(policy)")
+        } else if let Some(iface) = check.foreign_designation(m, c, ty) {
+            ("Foreign[\(iface)]", "Foreign=\(iface)")
+        } else {
+            continue
+        }
+        if !list.contains(allowed, kind) && !list.contains(allowed, given) {
+            list.push(mut missing, clone(kind))
+        }
+    }
+    take missing
+}
+
+// What `--rebind-dir` replaces for one selected test, resolved before any launch.
+pub fn rebound(
+    launcher: Launcher,
+    run: driver.FrozenTests,
+    opts: driver.TestOptions,
+) -> Result[test_controls.Rebound, driver.TestFault] waits {
+    let name = view run.names[0]
+    let (
+        input,
+        _,
+        shell,
+    ) = source_input(launcher.toolchain, run.capture, run.member, true) ?=> problem
+    let mut m = read_target(input, shell) ?=> problem
+    let entry = check.prepare_selected_tests(input, mut m, [clone(name)], [])
+        ?=> |why| driver.TestProblem(1, clone(why.1))
+    let c = check.check_entry(mut m, Some(take entry))
+        ?=> |r| driver.TestProblem(1, driver_call.format_refusal(m, r))
+    let mut dirs = check.test_dirs(input, name)
+    let receipts = rebind_dirs(m, c, name, opts.controls.rebinds, mut dirs)
+        ?=> |why| driver.TestProblem(2, clone(why))
+    for r in opts.controls.rebinds {
+        if let Error(_) = readonly_dir(r.root) {
+            let root = std.json.quote(r.root)
+            return Error(driver.TestProblem(
+                2, "--rebind-dir \(r.parameter): \(root) is not a directory",
+            ))
+        }
+    }
+    Ok(test_controls.Rebound(
+        receipts: take receipts,
+        missing: ungranted(m, c, input, name, opts.grants),
+    ))
+}
+
+// Every ordinal gets its own cwd. The launcher pins a private report
+// directory relative to that cwd before starting the child.
+fn sweep_run(
+    p: Prepared,
+    kind: test_controls.Sweep,
+    names: List[String],
+    index: u64,
+    seed: Option[u64],
+    ordinal: u64,
+    mut progress: Progress,
+    id: u64,
+) -> Result[
+    (evaluator.test_report.TestResult, Result[test_controls.Report, String]),
+    ExecError,
+] waits {
+    let root = test_root(p.workspace)?
+    let cwd = "\(root)/\(ordinal)"
+    if result.is_err(std.dir.create_dir(p.workspace, cwd))
+        || result.is_err(std.dir.create_dir(p.workspace, "\(cwd)/.hirsel-test-control")) {
+        let _ = std.dir.remove_all(p.workspace, root)
+        return Error(Other(5))
+    }
+    let controls = test_controls.sweep_env(kind, TEST_REPORT, ordinal)
+    let launched = launch_once(p, cwd, names, index, seed, controls, mut progress, id)
+    let mut data: Bytes = list.new()
+    let report = match std.file.read(p.workspace, mut data, "\(cwd)/\(TEST_REPORT)") {
+        Ok(()) => test_controls.decode_report(kind, take data),
+        Error(_) => Error("the test child published no --fail-each report"),
+    }
+    std.dir.remove_all(p.workspace, root) ?=> |_| Other(5)
+    Ok((launched?, report))
+}
+
+// A refused run that failed keeps its own failure beside the ordinal.
+fn swept(
+    take row: evaluator.test_report.TestResult,
+    kind: test_controls.Sweep,
+    ordinal: u64,
+    why: String,
+) -> evaluator.test_report.TestResult {
+    let mut out = take row
+    if evaluator.test_report.succeeded(out) || out.cause == None {
+        out.status = Exited(1u8)
+        out.cause = Some("fail_each")
+        out.detail = Some(clone(why))
+    }
+    if ordinal != 0 {
+        out.sweep = Some((test_controls.sweep_name(kind), ordinal))
+    }
+    take out
+}
+
+// Record the baseline at ordinal 0, then refuse each recorded event once and
+// stop at the lowest failing ordinal.
+fn sweep_test(
+    p: Prepared,
+    kind: test_controls.Sweep,
+    names: List[String],
+    index: u64,
+    seed: Option[u64],
+    mut progress: Progress,
+    id: u64,
+) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+    let (take row, take recorded) = sweep_run(p, kind, names, index, seed, 0, mut progress, id)?
+    if !evaluator.test_report.succeeded(row) {
+        return Ok(take row)
+    }
+    let baseline = match take recorded {
+        Ok(take report) => take report,
+        Error(take why) => return Ok(swept(take row, kind, 0, why)),
+    }
+    let count = match test_controls.sweep_ordinals(baseline) {
+        Ok(n) => n,
+        Error(take why) => return Ok(swept(take row, kind, 0, why)),
+    }
+    let mut quiet = Progress(stopped: false, pid: 0, next: 1, failed: false)
+    for ordinal in 1u64 .. count + 1 {
+        let (
+            take run,
+            take report,
+        ) = sweep_run(p, kind, names, index, seed, ordinal, mut quiet, id)?
+        let passed = evaluator.test_report.succeeded(run)
+        let verdict = match take report {
+            Ok(
+                take refused,
+            ) => test_controls.step_text(
+                kind,
+                ordinal,
+                test_controls.sweep_step(baseline, ordinal, refused),
+                passed,
+            ),
+            Error(
+                take why,
+            ) => Some("--fail-each \(test_controls.sweep_name(kind)) #\(ordinal): \(why)"),
+        }
+        if let Some(take why) = take verdict {
+            return Ok(swept(take run, kind, ordinal, why))
+        }
+    }
+    Ok(take row)
+}
+
+fn argument(text: String) -> Result[Bytes, ExecError] {
+    for b in string.as_bytes(text) {
+        if b == 0 {
+            return Error(Denied)
+        }
+    }
+    let mut buffer = clone(string.as_bytes(text))
+    list.push(mut buffer, 0)
+    Ok(take buffer)
 }

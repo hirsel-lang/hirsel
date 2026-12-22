@@ -35,6 +35,8 @@ pub type TestOptions {
     inputs: compiler_flags_core.TestInputs,
     run_coverage: bool,
     try_sends: Option[(String, u64)],
+    // `--dir` roots, in parameter order, for a test whose package grants no directory.
+    dirs: List[String],
     grants: List[String],
     member: Option[String],
     scope: evaluator.remote_test_client_plan.Scope,
@@ -68,6 +70,9 @@ pub type FrozenTests {
     directory: String,
     cases: bool,
     groups: Map[String, u64],
+    rebound: Option[test_controls.Rebound],
+    // The recorded failures `--failed` replays, with their seeds.
+    recorded: List[(String, Option[u64])],
 }
 
 pub type TestSpec {
@@ -457,6 +462,87 @@ fn parse_positive_u64(text: String) -> Option[u64] {
     Some(n)
 }
 
+// `--property-corpus` replays one saved case per test before one search, and
+// `--rebind-dir` names one test's parameters, so neither takes a run that repeats,
+// stops short of running, or leaves this machine.
+fn saved_and_rebound(
+    commands: List[table.Command],
+    request: parse.Request,
+    corpus: Option[String],
+    rebinds: List[test_controls.Rebind],
+) -> Result[(), String] {
+    if let Some(path) = view corpus {
+        if string.is_empty(path) || string.contains(path, "\0") {
+            return Error("--property-corpus requires a directory")
+        }
+        for flag in [
+            "--seeds",
+            "--seed-base",
+            "--sim-replay",
+            "--failed",
+            "--fail-each",
+            "--require-reactor-reuse",
+            "--remote",
+            "--link-only",
+            "--fixture",
+            "--doc",
+            "--sim",
+            "--try-sends",
+        ] {
+            if parse.has_option(commands, request, flag) {
+                return Error(
+                    "--property-corpus requires ordinary tests or a single simulation seed, not \(flag)",
+                )
+            }
+        }
+    }
+    if list.is_empty(rebinds) {
+        return Ok(())
+    }
+    for flag in [
+        "--remote",
+        "--replay",
+        "--link-only",
+        "--workspace",
+        "--member",
+        "--list",
+        "--watch",
+        "--affected",
+        "--failed",
+        "--sim",
+        "--seed",
+        "--seeds",
+        "--seed-base",
+        "--doc",
+        "--property-corpus",
+        "--coverage",
+    ] {
+        if parse.has_option(commands, request, flag) {
+            return Error("--rebind-dir cannot be used with \(flag)")
+        }
+    }
+    let mut exact = 0u64
+    for given in request.options {
+        let flag = view commands[request.command].options[given.option].names[0]
+        if flag == "--exact" {
+            exact += 1
+        } else if flag == "--fixture" {
+            for r in rebinds {
+                if string.starts_with(option.unwrap_or(clone(given.value), ""), "\(r.parameter)=") {
+                    return Error(
+                        "--rebind-dir: parameter \(json_quoted(r.parameter)) conflicts with --fixture",
+                    )
+                }
+            }
+            return Error("--rebind-dir cannot be used with --fixture")
+        }
+    }
+    if exact != 1 || parse.has_option(commands, request, "--filter") {
+        return Error("--rebind-dir on test requires one --exact definition")
+    }
+    Ok(())
+}
+
 // Fault sweeps and sim schedule controls reach the test image only through
 // its process environment. Error is an invalid request (exit 2).
 pub fn test_controls(
@@ -480,6 +566,8 @@ pub fn test_controls(
     )
     let mut minimize = false
     let mut plain = false
+    let mut corpus: Option[String] = None
+    let mut rebinds: List[test_controls.Rebind] = []
     for option in request.options {
         let flag = view commands[request.command].options[option.option].names[0]
         let value = match view option.value {
@@ -506,6 +594,16 @@ pub fn test_controls(
             plan.starvation = true
         } else if flag == "--allow-build-drift" {
             drift = true
+        } else if flag == "--property-corpus" {
+            corpus = Some(value)
+        } else if flag == "--rebind-dir" {
+            let next = test_controls.rebind(value)?
+            for held in rebinds {
+                if held.parameter == next.parameter {
+                    return Error("--rebind-dir: duplicate parameter \(json_quoted(next.parameter))")
+                }
+            }
+            list.push(mut rebinds, take next)
         } else if flag == "--sim" {
             sim = true
         } else if flag == "--seed" {
@@ -514,6 +612,7 @@ pub fn test_controls(
             seeded = true
         }
     }
+    saved_and_rebound(commands, request, corpus, rebinds)?
     let replaying = if let Some(_) = view plan.replay {
         true
     } else {
@@ -579,6 +678,8 @@ pub fn test_controls(
             drift: false,
             json: false,
             covered: false,
+            corpus: take corpus,
+            rebinds: take rebinds,
         ))
     }
     let _ = test_controls.sim_env(plan, seed)?
@@ -589,6 +690,8 @@ pub fn test_controls(
         drift: drift,
         json: false,
         covered: false,
+        corpus: take corpus,
+        rebinds: take rebinds,
     ))
 }
 
@@ -648,6 +751,7 @@ fn listing(
         inputs: take inputs,
         run_coverage: true,
         try_sends: None,
+        dirs: [],
         grants: [],
         member: None,
         scope: take scope,
@@ -673,6 +777,8 @@ fn listing(
             drift: false,
             json: false,
             covered: false,
+            corpus: None,
+            rebinds: [],
         ),
     )
     let mut seed: Option[u64] = None
@@ -814,7 +920,28 @@ fn listing(
             list.push(mut repro, clone(option.value)?)
             continue
         }
-        if flag == "--fail-each" || flag == "--require-reactor-reuse" {
+        if flag == "--dir" {
+            let Some(path) = view option.value else {
+                return None
+            }
+            if string.is_empty(path)
+                || string.starts_with(path, "xdg-") && string.contains(path, ":") {
+                invalid = Some("hirsel test --dir takes a directory path, not \(json_quoted(path))")
+            }
+            if parse.has_option(commands, request, "--remote") {
+                invalid = Some("--dir runs only locally, without --remote")
+            }
+            list.push(mut options.dirs, clone(path))
+            list.push(mut repro, "--dir")
+            list.push(mut repro, clone(path))
+            continue
+        }
+        if flag == "--fail-each"
+            || flag == "--require-reactor-reuse"
+            || flag == "--property-corpus"
+            || flag == "--rebind-dir" {
+            list.push(mut repro, clone(flag))
+            list.push(mut repro, clone(option.value)?)
             continue
         }
         if flag == "--seed" || flag == "--seed-base" || flag == "--seeds" {
@@ -993,6 +1120,14 @@ fn listing(
                     )
                     options.runs = runs
                 }
+            }
+            // A saved case or a live directory can change without the build changing.
+            if option.is_some(plan.corpus)
+                || !list.is_empty(plan.rebinds)
+                || !list.is_empty(options.dirs) {
+                options.rerun = true
+                options.write = false
+                options.cache = None
             }
             options.controls = take plan
         },
@@ -1182,13 +1317,43 @@ pub fn member_label(row: evaluator.remote_test_client_plan.MemberSelection) -> S
     }
 }
 
-fn listed_tests(
+// The instances one selection runs: each name in every round, or, for `--failed`, each
+// recorded failure under its own seed.
+fn listed_instances(
     names: List[String],
     runs: evaluator.remote_test_client_plan.Runs,
+    recorded: Option[List[(String, Option[u64])]],
+) -> List[(String, Option[u64])] {
+    let mut out: List[(String, Option[u64])] = []
+    if let Some(failures) = view recorded {
+        for (name, seed) in failures {
+            if list.contains(names, name) {
+                list.push(mut out, (clone(name), seed))
+            }
+        }
+        return out
+    }
+    for round in 0u64 .. evaluator.remote_test_client_plan.rounds(runs) {
+        for name in names {
+            list.push(
+                mut out,
+                (clone(name), evaluator.remote_test_client_plan.round_seed(runs, round)),
+            )
+        }
+    }
+    out
+}
+
+fn listed_tests(
+    rows: List[(String, Option[u64])],
     linked: bool,
     json: bool,
+    rebound: Option[test_controls.Rebound],
 ) -> String {
-    let extra = if linked {
+    let extra = if let Some(found) = view rebound {
+        let (action, why) = test_controls.rebound_plan(found)
+        ",\"action\":\"\(action)\",\"reason\":\(json_quoted(why)),\"key\":null"
+    } else if linked {
         ",\"linked\":true"
     } else {
         ""
@@ -1198,27 +1363,21 @@ fn listed_tests(
     } else {
         ""
     }
-    if !list.is_empty(names) {
-        for round in 0u64 .. evaluator.remote_test_client_plan.rounds(runs) {
-            let seed = evaluator.remote_test_client_plan.round_seed(runs, round)
-            let label = match seed {
-                Some(n) => "\(n)",
-                None => "null"
+    for i in 0u64 .. list.len(rows) {
+        let (name, seed) = view rows[i]
+        let label = match seed {
+            Some(n) => "\(n)",
+            None => "null"
+        }
+        if json {
+            if i > 0 {
+                string.push(mut out, ",")
             }
-            for i in 0u64 .. list.len(names) {
-                if json {
-                    if i > 0 || round > 0 {
-                        string.push(mut out, ",")
-                    }
-                    string.push(
-                        mut out, "{\"definition\":\(json_quoted(names[i])),\"seed\":\(label)\(extra)}",
-                    )
-                } else if seed == None {
-                    string.push(mut out, "\(names[i])\n")
-                } else {
-                    string.push(mut out, "\(names[i]) (seed \(label))\n")
-                }
-            }
+            string.push(mut out, "{\"definition\":\(json_quoted(name)),\"seed\":\(label)\(extra)}")
+        } else if label == "null" {
+            string.push(mut out, "\(name)\n")
+        } else {
+            string.push(mut out, "\(name) (seed \(label))\n")
         }
     }
     if json {
@@ -1227,11 +1386,32 @@ fn listed_tests(
     take out
 }
 
+// The `rebindings` member of a test result, with its trailing comma.
+pub fn rebound_member(rebound: Option[test_controls.Rebound]) -> String {
+    match view rebound {
+        Some(found) => "\"rebindings\":\(test_controls.receipts_json(found.receipts)),",
+        None => "",
+    }
+}
+
+pub fn rebound_text(rebound: Option[test_controls.Rebound]) -> String {
+    match view rebound {
+        Some(found) => test_controls.receipts_text(found.receipts),
+        None => "",
+    }
+}
+
 pub fn describe_selection(
     delta: evaluator.remote_test_client_plan.Comparison,
     opts: TestOptions,
     json: bool,
+    rebound: Option[test_controls.Rebound],
+    recorded: Option[List[(String, Option[u64])]],
 ) -> render.Output {
+    let denied = match view rebound {
+        Some(found) => !list.is_empty(found.missing),
+        None => false,
+    }
     let scope = if opts.scope == evaluator.remote_test_client_plan.All {
         "all"
     } else {
@@ -1275,7 +1455,7 @@ pub fn describe_selection(
             "execute"
         }
         string.push(
-            mut out, "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"none\"},\"result\":{\"mode\":\"\(mode)\",\"scope\":\"\(scope)\",\"base\":\(base),\"head\":\"\(delta.head)\",\"complete\":\(complete),\"requested\":\(selection_strings(delta.requested)),\"uncovered\":\(selection_strings(delta.uncovered)),\"rounds\":\(rounds),\"tests\":\(listed_tests(delta.selected, opts.runs, opts.link_only, true))",
+            mut out, "{\"v\":2,\"command\":\"test\",\"contract\":\"\(contract)\",\"exit\":\(if denied { "1" } else { "0" }),\"exit_class\":\"\(if denied { "negative" } else { "ok" })\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"none\"},\"result\":{\(rebound_member(rebound))\"mode\":\"\(mode)\",\"scope\":\"\(scope)\",\"base\":\(base),\"head\":\"\(delta.head)\",\"complete\":\(complete),\"requested\":\(selection_strings(delta.requested)),\"uncovered\":\(selection_strings(delta.uncovered)),\"rounds\":\(rounds),\"tests\":\(listed_tests(listed_instances(delta.selected, opts.runs, recorded), opts.link_only, true, rebound))",
         )
         if opts.workspace {
             string.push(mut out, ",\"members\":[")
@@ -1285,7 +1465,7 @@ pub fn describe_selection(
                     string.push(mut out, ",")
                 }
                 string.push(
-                    mut out, "{\"member\":\(json_quoted(row.directory)),\"tests\":\(listed_tests(row.selected, opts.runs, opts.link_only, true))",
+                    mut out, "{\"member\":\(json_quoted(row.directory)),\"tests\":\(listed_tests(listed_instances(row.selected, opts.runs, recorded), opts.link_only, true, None))",
                 )
                 if list.is_empty(row.selected) {
                     string.push(
@@ -1314,7 +1494,12 @@ pub fn describe_selection(
         }
         string.push(mut out, "]},\"diagnostics\":[],\"error\":null,\"next\":[]}\n")
     } else if opts.listed {
-        out = listed_tests(delta.selected, opts.runs, false, false)
+        out = listed_tests(
+            listed_instances(delta.selected, opts.runs, recorded),
+            false,
+            false,
+            None,
+        )
         if !delta.complete {
             string.push(mut out, "impact incomplete\n")
         }
@@ -1336,11 +1521,27 @@ pub fn describe_selection(
         for id in delta.uncovered {
             string.push(mut out, "uncovered \(id)\n")
         }
+        if let Some(found) = view rebound {
+            let (action, why) = test_controls.rebound_plan(found)
+            string.push(mut out, "\(action) \(delta.selected[0]): \(why)\n")
+        }
     }
     if !json && list.is_empty(delta.selected) && scope == "affected" {
         string.push(mut out, "zero affected tests\n")
     }
-    render.Output(status: 0, out: take out, err: "")
+    render.Output(
+        status: if denied {
+            1u8
+        } else {
+            0u8
+        },
+        out: take out,
+        err: if json {
+            ""
+        } else {
+            rebound_text(rebound)
+        },
+    )
 }
 
 fn has_next_entry(

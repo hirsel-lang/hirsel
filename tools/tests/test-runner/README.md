@@ -16,7 +16,7 @@ printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel
 "$h" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   evidence race shell repro reduction starvation laws \
-  coverage_seeds coverage_laws coverage_runs coverage_targets
+  coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice.
@@ -36,13 +36,8 @@ Nightly runs these:
 | `coverage_laws` | `--laws` and `--coverage` each report the same rows alone and together, and coverage keeps the test's own output. |
 | `coverage_runs` | `--coverage-runs` keeps one row per run and changes no total. |
 | `coverage_targets` | `--coverage-targets` narrows the uncovered list to the given lines. |
-
-The installed command does not serve these yet. Move a check into the nightly step when it passes.
-
-| check | waits for |
-|---|---|
-| `corpus` | `--property-corpus` |
-| `rebind` | `--rebind-dir` |
+| `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |
+| `rebind` | `--rebind-dir` moves one directory grant for one exact test, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
 
 `starvation` cuts a run at its start to leave two ready Units unrun. That run already fails. A run
 that exits 0 cannot starve: a parent waits for every child it drops or cancels

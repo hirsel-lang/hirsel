@@ -41,6 +41,9 @@ A direct `assert(cond, msg)` evaluates `cond` once. When false, it evaluates the
 `String` expression `msg` and raises `Fail(msg)` at the call. The single-argument
 form uses the message `"assert"`.
 
+In a program with tasks, unwrapping a task's `JoinError` keeps the task's causes: the run
+reports `Unwrap` first and then the causes that ended the task.
+
 The run captures the failed unwrap operand's bounded display before running cleanup.
 For a failed comparison assertion it captures the display of both compared operands.
 The display is outside the cause, so `isolate` delivers the cause alone.

@@ -170,12 +170,12 @@ pub fn previous_failures(
     launcher: Launcher,
     opts: driver.TestOptions,
     names: List[String],
-) -> Result[List[String], driver.TestFault] waits {
-    let mut selected: List[String] = []
+) -> Result[List[(String, Option[u64])], driver.TestFault] waits {
+    let mut selected: List[(String, Option[u64])] = []
     if let Some(store) = test_store(launcher, opts, false) ?=> problem {
-        for (name, _) in recorded_failures(store) ?=> problem {
-            if list.contains(names, name) && !list.contains(selected, name) {
-                list.push(mut selected, clone(name))
+        for (name, seed) in recorded_failures(store) ?=> problem {
+            if list.contains(names, name) {
+                list.push(mut selected, (clone(name), seed))
             }
         }
     }
@@ -561,9 +561,7 @@ pub fn discover_tests(
             Refused => driver.LauncherRefused(clone(member)),
             other => problem(take other),
         }
-    if opts.inputs.root_limit != None {
-        input.root_limit = opts.inputs.root_limit
-    }
+    configure(mut input, opts) ?=> problem
     let subject = input.selected
     if opts.doc {
         doc_input(mut input, capture, member) ?=> problem
@@ -803,14 +801,28 @@ fn sealed_rights(
     Ok(take rights)
 }
 
+// A key file is an input of the test, so its relative path starts at the invoking directory.
+fn secret_input(mut checked: check.Checked, name: String) {
+    for i in 0u64 .. list.len(checked.bindings.secrets) {
+        let (param, binding) = clone(checked.bindings.secrets[i])
+        if param != name {
+            continue
+        }
+        if let Some(rest) = string.strip_prefix(binding, "file:") {
+            checked.bindings.secrets[i] = (take param, "file:\(test_input_path(rest))")
+        }
+    }
+}
+
 fn test_grants(
     launcher: Launcher,
     m: source.syntax.Module,
     mut checked: check.Checked,
     input: check.MemberInput,
     name: String,
-    allowed: List[String],
+    opts: driver.TestOptions,
 ) -> Result[List[native.Grant], PrepareError] waits {
+    let allowed = view opts.grants
     let rules = check.test_network(input, name)
     let mut grants: List[native.Grant] = []
     // Use selected signatures, since a sibling may declare a directory
@@ -820,11 +832,13 @@ fn test_grants(
         list.push(mut rows, row)
     }
     let mut exec: Option[native.Grant] = None
-    let mut need_dir = false
+    let mut need_dirs = 0u64
     for row in rows {
+        let mut taken = 0u64
         for ty in checked.signatures[int.widen(row)].params {
             if ty == types.DIR {
-                need_dir = true
+                taken += 1
+                need_dirs = order.max(need_dirs, taken)
             }
             if let Some(iface) = check.foreign_designation(m, checked, ty) {
                 if !list.contains(allowed, "Foreign=\(iface)") {
@@ -864,6 +878,7 @@ fn test_grants(
             if !list.contains(allowed, spec) {
                 return Error(CheckFailed("missing matching Secret grant"))
             }
+            secret_input(mut checked, check.token_text(m, token))
             continue
         }
         if ty == types.PLACES {
@@ -924,18 +939,16 @@ fn test_grants(
         list.push(mut grants, take g)
     }
     let mut dirs: List[check.DirGrant] = []
-    if need_dir && checked.test_fixture == None {
-        if !list.contains(allowed, "Fs") && !list.contains(allowed, "Dir") {
+    if need_dirs != 0 && checked.test_fixture == None {
+        // Naming one test's live directories approves its directories.
+        if !list.contains(allowed, "Fs")
+            && !list.contains(allowed, "Dir")
+            && list.is_empty(opts.controls.rebinds)
+            && list.is_empty(opts.dirs) {
             return Error(CheckFailed("missing --grant Fs"))
         }
-        dirs = check.test_dirs(input, name)
-        if list.len(dirs) != 1 || dirs[0].installed {
-            return Error(CheckFailed("expected one local test directory"))
-        }
-        // Only writable Dir(".") names the private working directory.
-        if dirs[0].read_only || dirs[0].path != "." {
-            dirs[0].path = test_input_path(dirs[0].path)
-        }
+        dirs = bound_dirs(launcher, m, checked, input, name, opts, need_dirs)
+            ?=> |why| CheckFailed(clone(why))
     }
     if option.is_some(exec) {
         return Ok(
@@ -946,8 +959,7 @@ fn test_grants(
     if lower.scoped_root(checked) {
         return Ok(native.test_network_grants(m, checked, rules, dirs) ?=> |why| Compile(clone(why)))
     }
-    if !list.is_empty(dirs) {
-        let dir = view dirs[0]
+    for dir in dirs {
         list.push(
             mut grants,
             native.Grant(
@@ -1179,6 +1191,7 @@ fn emit_run(
     explicit: bool,
     mut progress: Progress,
     mut argv: List[Bytes],
+    mut sites: Option[Sites],
 ) -> Result[(u32, Bytes, Option[CasePlan], bool, Bytes), PrepareError] waits {
     if request.native.engine != "direct"
         || request.native.triple != standalone.shell_triple(embedded_shell()) {
@@ -1193,11 +1206,11 @@ fn emit_run(
         take standard,
         take shell,
     ) = source_input(tools, request.capture, request.member, tests)?
-    if let Tests(_, _, opts) = view request.invocation && opts.inputs.root_limit != None {
-        input.root_limit = opts.inputs.root_limit
-    }
-    if let Tests(_, _, opts) = view request.invocation && opts.doc {
-        doc_input(mut input, request.capture, request.member)?
+    if let Tests(_, _, opts) = view request.invocation {
+        configure(mut input, opts)?
+        if opts.doc {
+            doc_input(mut input, request.capture, request.member)?
+        }
     }
     if let Tests(names, _, _) = view request.invocation && list.is_empty(names) {
         let cases = prepare_cases(request, input, standard, shell, [])?
@@ -1208,12 +1221,14 @@ fn emit_run(
     }
     let mut m = read_target(input, shell)?
     let mut seeded = false
+    let mut probed = false
     let mut entry = match view request.invocation {
         Member(_) => check.member_entry(input, m, false) ?=> |_| Refused,
         Tests(names, fx_names, opts) => {
             let e = check.member_test_suite_with_fixtures(input, m, names, fx_names)
                 ?=> |why| CheckFailed(clone(why.1))
-            seeded = opts.runs != evaluator.remote_test_client_plan.Once
+            seeded = seeded_run(opts)
+            probed = option.is_some(opts.controls.sweep) || option.is_some(opts.controls.reactor)
             if opts.failed {
                 if let Some(store) = test_store(launcher, opts, false)? {
                     seeded = test_controls.failed_images(recorded_failures(store)?, names).0
@@ -1305,10 +1320,14 @@ fn emit_run(
         native.bind_dir_views(mut checked, gs)
     }
     checked.worker_count = request.native.workers
-    if seeded {
-        seed_entry(mut checked)?
-    }
     if let Tests(names, _, opts) = view request.invocation {
+        if seeded {
+            seed_image(mut checked, opts)?
+        }
+        checked.probed_test = probed
+        if seeded || probed || option.is_some(opts.controls.corpus) {
+            sites = Some(raise_sites(m, checked))
+        }
         checked.observe_laws = opts.inputs.laws
         if let Some((path, count)) = view opts.try_sends {
             if list.len(names) != 1 {
@@ -1362,7 +1381,11 @@ fn emit_run(
     let mut grants: List[native.Grant] = list.new()
     let mut rights: Bytes = []
     if let Tests(names, _, opts) = view request.invocation {
-        grants = test_grants(launcher, m, mut checked, input, names[0], opts.grants)?
+        grants = test_grants(launcher, m, mut checked, input, names[0], opts)?
+        // The runtime runs its readiness probe only for a launch that holds Net.
+        if option.is_some(opts.controls.reactor) && !lower.entry_takes(checked, types.NET) {
+            return Error(CheckFailed("--require-reactor-reuse needs tests that take Net"))
+        }
         rights = sealed_rights(m, checked, input, opts.directory, opts.location, names[0])?
         if !list.is_empty(rights) && !list.is_empty(fixtures) {
             return Error(CheckFailed("a sealed Cred test cannot also take a fixture directory"))
@@ -1920,13 +1943,14 @@ pub fn run_program(
         invocation: Member(take args),
     )
     let mut state = progress(0)
+    let mut sites: Option[Sites] = None
     let (
         _,
         take emitted,
         _,
         _,
         _,
-    ) = emit_run(launcher, launcher.toolchain, request, [], true, mut state, mut argv)?
+    ) = emit_run(launcher, launcher.toolchain, request, [], true, mut state, mut argv, mut sites)?
     let (take image, device, inode) = seal_run(emitted) ?=> prepare_exec
     approve_image(stdio, hex_lower(standalone.sha256_bytes(emitted)))?
     let mut child = issue_run(image, device, inode, launcher.workspace, argv) ?=> prepare_exec

@@ -227,14 +227,7 @@ pub fn host_entry_with_shift(
         l.cur = Some(ok_bb)
         ret(m, c, mut l, [zero, zero])
         l.cur = Some(err_bb)
-        let buf = one(runtime0(mut l, "list_new", 1, true))
-        push_bytes_lit(mut l, buf, b"error: ")
-        let err_words = slice(result, 1, words(m, c, err_ty))
-        format_error_value(m, c, mut l, buf, err_ty, err_words, 0)
-        push_bytes_lit(mut l, buf, b"\n")
-        let fd = constant(mut l, 2)
-        let _ = runtime2(mut l, "write_bytes", buf, fd, 2, false)
-        let _ = runtime1(mut l, "free_list", buf, 0, false)
+        report_error(m, c, mut l, err_ty, slice(result, 1, words(m, c, err_ty)))
         ret(m, c, mut l, [one_v, one_v])
     }
     let mut p = blank()
@@ -349,7 +342,17 @@ pub fn test_entry(
             last
         }
         let count = constant(mut l, int.widen(expected))
-        let valid = compare(mut l, ir.Eq, types.U64, argc, count)
+        // A seeded image takes one or two lines of its test's Env snapshot.
+        let extra = wrap(mut l, ir.Sub, argc, count)
+        let two = constant(
+            mut l,
+            if c.seeded_test {
+                2
+            } else {
+                1
+            },
+        )
+        let valid = compare(mut l, ir.Lt, types.U64, extra, two)
         let choose = block(mut l, 0)
         let invalid = block(mut l, 0)
         branch(mut l, valid, choose, invalid)
@@ -359,21 +362,21 @@ pub fn test_entry(
         } else {
             stack
         }
-        let seed = if c.seeded_test {
-            Some(read_word(
-                mut l,
-                argv,
-                if dynamic {
-                    last
-                } else {
-                    last + 1
-                },
-            ))
+        let lines = if c.seeded_test {
+            let at = if dynamic {
+                last
+            } else {
+                last + 1
+            }
+            // argv ends in a null word, so the second line's slot is always readable.
+            let head = read_word(mut l, argv, at)
+            let next = read_word(mut l, argv, at + 1)
+            Some((head, next, extra))
         } else {
             None
         }
         if !suite {
-            call_test(m, c, mut l, entry, handles, seed)?
+            call_test(m, c, mut l, entry, handles, lines)?
         } else {
             let ptr = read_word(
                 mut l,
@@ -392,7 +395,7 @@ pub fn test_entry(
                 let next = block(mut l, 0)
                 branch(mut l, equal, run, next)
                 l.cur = Some(run)
-                call_test(m, c, mut l, row, handles, seed)?
+                call_test(m, c, mut l, row, handles, lines)?
                 l.cur = Some(next)
             }
             jump0(mut l, invalid)
@@ -416,7 +419,7 @@ fn call_test(
     mut l: Lower,
     entry: u32,
     handles: List[(u32, ir.ValueId)],
-    seed: Option[ir.ValueId],
+    lines: Option[(ir.ValueId, ir.ValueId, ir.ValueId)],
 ) -> Result[(), String] {
     let sig = view c.signatures[int.widen(entry)]
     if c.observe_laws {
@@ -425,6 +428,7 @@ fn call_test(
     let mut values: List[List[ir.ValueId]] = ir.empty_list()
     let mut muts: List[bool] = ir.empty_list()
     let mut has_dir = false
+    let mut dirs = 0u64
     let mut pool = 0u64
     for i in 0u64 .. list.len(sig.params) {
         if types.is_stream(sig.params[i]) {
@@ -475,10 +479,19 @@ fn call_test(
         }
         if sig.params[i] != types.ENV && (sig.params[i] != types.DIR || c.test_fixture == None) {
             let mut handle: Option[ir.ValueId] = None
+            let mut same = 0u64
             for (ty, value) in handles {
-                if ty == check.launch_grant(c, sig.params[i]) {
+                if ty != check.launch_grant(c, sig.params[i]) {
+                    continue
+                }
+                // Directories bind to a test's parameters in declaration order.
+                if ty != types.DIR || same == dirs {
                     handle = Some(value)
                 }
+                same += 1
+            }
+            if sig.params[i] == types.DIR {
+                dirs += 1
             }
             let Some(value) = handle else {
                 return Error("unsupported test entry capability")
@@ -489,16 +502,25 @@ fn call_test(
         }
         if sig.params[i] == types.ENV {
             // An ordinary run gets an empty snapshot, never the process Env.
-            let slot = scratch_words(mut l, 1)
-            let len = if let Some(ptr) = seed {
-                let line = c_string(mut l, ptr)
+            let slot = scratch_words(mut l, 2)
+            let len = if let Some((head, next, extra)) = lines {
+                let line = c_string(mut l, head)
                 store_word(mut l, slot, 0, line)
-                constant(mut l, 1)
+                let more = block(mut l, 0)
+                let done = block(mut l, 0)
+                branch(mut l, extra, more, done)
+                l.cur = Some(more)
+                let line = c_string(mut l, next)
+                store_word(mut l, slot, 1, line)
+                jump0(mut l, done)
+                l.cur = Some(done)
+                let one_v = constant(mut l, 1)
+                wrap(mut l, ir.Add, extra, one_v)
             } else {
                 constant(mut l, 0)
             }
             let raw = local_slice(mut l, slot, len)
-            let key = literal_list(mut l, b"HIRSEL_TEST_SIM_SEED")
+            let key = literal_list(mut l, b"HIRSEL_TEST_SIM_SEED,HIRSEL_TEST_PROPERTY_CORPUS")
             let snapshot = runtime2(mut l, "env_snapshot", raw, key, 2, true)
             let _ = runtime1(mut l, "free_list", key, 0, false)
             let valid = block(mut l, 0)
@@ -550,14 +572,20 @@ fn call_test(
     let zero = constant(mut l, 0)
     if sig.result == types.UNIT {
         ret(m, c, mut l, [zero, zero])
-    } else if let types.ResultOf(ok: ok, err: _) = c.tys[int.widen(sig.result)] {
+    } else if let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(sig.result)] {
         if ok != types.UNIT {
             return Error("a test returns `()` or `Result[(), E]`")
         }
         let failed = compare(mut l, ir.Ne, types.U64, result[0], zero)
+        let good = block(mut l, 0)
+        let bad = block(mut l, 0)
+        branch(mut l, failed, bad, good)
+        l.cur = Some(good)
+        ret(m, c, mut l, [zero, zero])
+        l.cur = Some(bad)
+        report_error(m, c, mut l, err, slice(result, 1, words(m, c, err)))
         let one_v = constant(mut l, 1)
-        let tag = select(mut l, failed, one_v, zero)
-        ret(m, c, mut l, [tag, tag])
+        ret(m, c, mut l, [one_v, one_v])
     } else {
         return Error("a test returns `()` or `Result[(), E]`")
     }

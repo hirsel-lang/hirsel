@@ -1313,8 +1313,9 @@ local plan and is not saved for `--since`.
 Rebinding requires local execution (or a local test explanation); it is not a
 workspace, remote, replay or export option. The launcher opens the new root for
 each execution. Rebound runs do not reuse a request record or executable image,
-and rebound tests neither reuse nor publish a cached pass. The replacement
-path is not embedded in the executable or sent to a shared cache.
+and rebound tests neither reuse nor publish a cached pass. Each
+invocation links a private executable for the new root. Neither it nor the replacement
+path is stored in a cache or sent to one.
 
 ### Remote cache
 

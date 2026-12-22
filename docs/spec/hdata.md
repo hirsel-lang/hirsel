@@ -586,8 +586,8 @@ define the two subsets used by test overrides.
 
 Program grant paths that are relative resolve where the executable starts.
 In local tests, a relative `Dir` resolves inside the test's isolated working
-directory. A relative `ReadOnlyDir` or `Exec` policy file resolves from the
-directory where `hirsel test` was invoked. When `Program.grants` is present, the CLI refuses
+directory. A relative `ReadOnlyDir`, `Secret` `File` or `Exec` policy file resolves
+from the directory where `hirsel test` was invoked. When `Program.grants` is present, the CLI refuses
 competing `--dir` and `--grant` arguments. Foreign and Exec approvals still
 follow the CLI merge rules. See [entry grants](capabilities.md#cap-4-entry-grants)
 and [test authority](programs.md#prog-4-tests) for capability rules.

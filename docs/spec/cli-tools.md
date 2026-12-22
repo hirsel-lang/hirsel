@@ -672,7 +672,8 @@ reactor report. The test passes only if it passes and its report is exactly
 with `reused > 0`, `0 < previous_generation < generation` and
 `0 < delivered <= submitted`. A missing or malformed report fails a passing
 test. A failing test keeps its own failure. A passing run reports the seven
-counters as `reactor.*` witness counts. The option runs only locally on Linux.
+counters as `reactor.*` witness counts. The option runs only locally on Linux,
+and only for tests that take `Net`; a selection without one is refused.
 It cannot be combined with `--fail-each` or simulation, keeps the test
 timeout and bypasses the ordinary test pass cache.
 
