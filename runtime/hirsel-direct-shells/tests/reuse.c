@@ -310,6 +310,52 @@ static uint8_t leak_to_parent(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+enum { Payload = 256 };
+
+static bool drop_payload(Context *ctx, void *value, uint64_t *cursor, HirselCoreWorklist *work) {
+    (void)ctx;
+    (void)cursor;
+    (void)work;
+    hirsel_core_free((void *)*(Word *)value, Payload);
+    return true;
+}
+
+static Word remaining(Context *ctx) {
+    HirselCoreAllocation over = hirsel_core_frame_admit(ctx, UINT64_MAX, false);
+    assert(!over.pointer);
+    return over.capacity.available;
+}
+
+static uint8_t completed_reservations(Context *ctx, const HirselCoreProcessConfig *cfg,
+                                      HirselCoreMainResult *out) {
+    assert(cfg && out);
+    enum { Children = 12, Reservation = 4 << 20, Record = 288 + 8 };
+    HirselCoreTask *tasks[Children];
+    HirselCoreTaskLayout layout = {{8, 8, 8, NULL}, {8, 8, 8, drop_payload}};
+    Word initial = remaining(ctx), n = Payload;
+    assert(initial == (32UL << 20) - 288);
+    for (Word i = 0; i < Children; ++i) {
+        Word before = initial - i * (Record + Payload);
+        HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, Reservation, &n, leak_to_parent, layout, 0);
+        assert(s.task && !s.status && remaining(ctx) == before - Record - Reservation);
+        tasks[i] = s.task;
+        assert(hirsel_core_direct_yield(ctx));
+        assert(remaining(ctx) == before - Record - Payload);
+    }
+    for (Word i = 0; i < Children; ++i) {
+        Word after = initial - (Children - i - 1) * (Record + Payload);
+        if (i % 2) {
+            assert(!hirsel_core_task_drop(ctx, tasks[i]));
+        } else {
+            unsigned char *p = (void *)join(ctx, tasks[i]);
+            assert(remaining(ctx) == after - Payload && p[Payload - 1] == 0x77);
+            hirsel_core_free(p, Payload);
+        }
+        assert(remaining(ctx) == after);
+    }
+    return 0;
+}
+
 // A user-mode emulator faults in its own pages while it translates new code.
 // Reuse that touches a fresh guest page would fault in every window instead.
 static unsigned fault_windows = 1;
@@ -431,4 +477,6 @@ int main(int argc, char **argv) {
     HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2,
                                 .parameters = &clock, .parameters_len = 1};
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
+    HirselCoreOsConfig parent = {.root_limit = 32UL << 20};
+    assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, completed_reservations));
 }
