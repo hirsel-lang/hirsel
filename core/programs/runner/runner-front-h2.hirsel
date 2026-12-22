@@ -28,6 +28,8 @@ const H2_SETTINGS_TIMEOUT_NS: u64 = 10000000000u64
 
 const H2_STOP_PING_MAX_NS: u64 = 1000000000u64
 
+const H2_HEADER_TABLE: u64 = 4096u64
+
 const H2_NEVER_NS: u64 = 0xffffffffffffffffu64
 
 const H2_RETRY_BACKOFF_NS: u64 = 1000000u64
@@ -53,14 +55,19 @@ pub fn h2_front_defaults(max_concurrent_streams: u64) -> H2FrontConfig noalloc {
 
 pub fn h2_front_limits(cfg: H2FrontConfig) -> h2.Limits {
     let mut t = h2.tuning()
-    t.header_table_size = 128u64
-    t.encoder_table_max = 128u64
+    t.header_table_size = H2_HEADER_TABLE
+    t.encoder_table_max = H2_HEADER_TABLE
     t.initial_window_size = cfg.initial_window_size
     t.connection_window = cfg.connection_window
     t.max_header_list_size = cfg.max_header_list_size
     t.header_block_max = cfg.header_block_max
     t.local_streams_max = 0u64
     h2.Limits(tuning: t, max_concurrent_streams: cfg.max_concurrent_streams)
+}
+
+/// What one connection may hold in HPACK tables beyond its idle reservation.
+pub fn h2_header_tables_bytes() -> u64 {
+    2u64 * h2.hpack.table_charge(H2_HEADER_TABLE)
 }
 
 pub fn h2_idle_engine_bytes(cfg: H2FrontConfig) -> u64 {
@@ -290,6 +297,10 @@ type H2FrontConn {
     idle_at: u64,
     retry_at: u64,
     acked: bool,
+    // This connection holds one of the pool's roomy places.
+    roomy: bool,
+    // Headers moved since the last tick.
+    headers_moved: bool,
     req_flush_pending: bool,
     head_deadline: u64,
     stop_phase: H2StopPhase,
@@ -304,6 +315,8 @@ type H2FrontPool {
     conns: Map[u64, Box[H2FrontConn]],
     ready: Deque[u64],
     next_deadline: u64,
+    roomy: u64,
+    roomy_max: u64,
 }
 
 const H2_STOP_PING_BYTES: Inline[
@@ -329,7 +342,36 @@ fn h2_front_pool_new(sockets_max: u64) -> Result[H2FrontPool, NetError] {
         conns: map.new(),
         ready: deque.new(),
         next_deadline: H2_NEVER_NS,
+        roomy: 0u64,
+        roomy_max: front_opening_window(sockets_max),
     ))
+}
+
+// Full HPACK tables are funded for roomy_max connections. The rest run on quiet tables.
+fn h2_claim_tables(mut h2p: H2FrontPool, mut conn: H2FrontConn) {
+    if !conn.roomy {
+        if h2p.roomy >= h2p.roomy_max {
+            h2.engine.set_quiet(mut conn.c, true, mut conn.out)
+            return
+        }
+        h2p.roomy += 1u64
+        conn.roomy = true
+    }
+    h2.engine.set_quiet(mut conn.c, false, mut conn.out)
+}
+
+// A place is free again only once the peer has acknowledged the smaller table, because the
+// decoder keeps the larger one until then.
+fn h2_quiet_tables(mut h2p: H2FrontPool, mut conn: H2FrontConn) {
+    let moved = replace(mut conn.headers_moved, false)
+    if moved || !conn.roomy || conn.stop_phase != NotStopping {
+        return
+    }
+    h2.engine.set_quiet(mut conn.c, true, mut conn.out)
+    if !h2.engine.settings_unacked(conn.c) {
+        conn.roomy = false
+        h2p.roomy -= 1u64
+    }
 }
 
 fn h2_enqueue_ready(mut h2p: H2FrontPool, id: u64) {
@@ -1080,20 +1122,20 @@ fn h2_on_engine_event(
     let clock = group.clock
     let tasks = group.tasks
     match ev {
-        Head(
-            stream,
-            end_stream,
-        ) => h2_open_stream(
-            mut conn,
-            mut pool,
-            mut scratch,
-            group_events,
-            routing,
-            clock,
-            tasks,
-            stream,
-            end_stream,
-        ),
+        Head(stream, end_stream) => {
+            conn.headers_moved = true
+            h2_open_stream(
+                mut conn,
+                mut pool,
+                mut scratch,
+                group_events,
+                routing,
+                clock,
+                tasks,
+                stream,
+                end_stream,
+            )
+        },
         Data(stream, lo, hi, end_stream) => {
             let Some(take held) = map.remove(mut conn.streams, stream) else {
                 if hi > lo {
@@ -1201,6 +1243,7 @@ fn h2_on_engine_event(
         },
         SettingsAcked => {
             conn.acked = true
+            conn.settings_at = H2_NEVER_NS
         },
         PeerReset(stream, ..) => h2_on_wire_reset(mut conn, mut pool, group_events, stream),
         StreamError(stream, ..) => h2_on_wire_reset(mut conn, mut pool, group_events, stream),
@@ -1288,6 +1331,7 @@ fn h2_consume_place_response(
             let Ok(fields) = h2_response_fields(raw, head, reply, use_alt) else {
                 return false
             }
+            conn.headers_moved = true
             match h2.engine.send_headers(
                 mut conn.c,
                 mut pool,
@@ -1684,6 +1728,9 @@ fn h2_close_conn_in(mut h2p: H2FrontPool, mut group: FrontGroup, id: u64) {
         }
     }
     h2.engine.discard_streams(mut conn.c, mut h2p.pool)
+    if conn.roomy {
+        h2p.roomy -= 1u64
+    }
 }
 
 fn h2_flush_conn_in(
@@ -1929,6 +1976,9 @@ fn h2_shared_read(
         return
     }
     let ok = h2_feed_chunk(mut conn, mut h2p.pool, mut h2p.scratch, mut group, out, chunk)
+    if conn.headers_moved && conn.stop_phase == NotStopping {
+        h2_claim_tables(mut h2p, mut conn)
+    }
     if conn.req_flush_pending {
         h2_arm_retry(mut conn, mut h2p, now)
     }
@@ -2333,6 +2383,10 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
         }
         if now >= conn.tick_at {
             h2.engine.tick(mut conn.c)
+            h2_quiet_tables(mut h2p, mut conn)
+            if conn.settings_at == H2_NEVER_NS && h2.engine.settings_unacked(conn.c) {
+                conn.settings_at = int.saturating_add(now, H2_SETTINGS_TIMEOUT_NS)
+            }
             conn.tick_at = int.saturating_add(now, H2_TICK_NS)
         }
         if now >= conn.settings_at {

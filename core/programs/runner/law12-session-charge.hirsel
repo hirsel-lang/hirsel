@@ -217,16 +217,14 @@ fn law12_measure_wire_transport(
 }
 
 fn law12_h2_block_auth(path: Bytes, authority: Bytes, auth: Bytes, accept: Bytes) -> Bytes {
-    // Acknowledge the server's 128-byte HPACK dynamic table size limit (RFC 7541 §4.2).
-    let mut b: Bytes = list.new()
-    list.push(mut b, 0x20u8)
-    list.append(mut b, h2_law_block(path, authority))
-    list.push(mut b, 0x00u8)
+    // Literals with incremental indexing (RFC 7541 §6.2.1), so both peers hold table entries.
+    let mut b = h2_law_block(path, authority)
+    list.push(mut b, 0x40u8)
     list.push(mut b, 13u8)
     list.append(mut b, b"authorization")
     list.push(mut b, int.narrow(list.len(auth)))
     list.append(mut b, auth)
-    list.push(mut b, 0x00u8)
+    list.push(mut b, 0x40u8)
     list.push(mut b, 6u8)
     list.append(mut b, b"accept")
     list.push(mut b, int.narrow(list.len(accept)))
@@ -234,14 +232,63 @@ fn law12_h2_block_auth(path: Bytes, authority: Bytes, auth: Bytes, accept: Bytes
     take b
 }
 
+// The next frame, with every server SETTINGS acknowledged as a client must (RFC 9113
+// §6.5.3). table follows the header table size the server last asked for.
+fn law12_h2_frame(
+    mut r: ReadHalf,
+    mut w: WriteHalf,
+    mut table: u32,
+    until: Until,
+) -> Result[H2WireFrame, NetError] waits {
+    let f = h2_law_read_frame(mut r, until)?
+    if f.kind == 0x4u8 && (f.flags & 0x1u8) == 0u8 {
+        for i in 0 .. list.len(f.payload) / 6u64 {
+            let at = i * 6u64
+            if f.payload[at] == 0u8 && f.payload[at + 1u64] == 1u8 {
+                table = h2_law_get_u32(f.payload, at + 2u64)
+            }
+        }
+        if !h2_law_send(mut w, h2_law_raw_frame(0x4u8, 0x1u8, 0u32, b"")) {
+            return Error(Reset)
+        }
+    }
+    Ok(take f)
+}
+
+// Waits for the quiet header table, then for a PING the server answers after our
+// acknowledgement of it.
+fn law12_h2_quiet(
+    mut r: ReadHalf,
+    mut w: WriteHalf,
+    mut table: u32,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
+    while table != 128u32 {
+        let _ = law12_h2_frame(mut r, mut w, mut table, until)
+            ?=> |_| "h2 server never asked for a quiet header table"
+    }
+    if !h2_law_send(mut w, h2_law_raw_frame(0x6u8, 0u8, 0u32, b"law12png")) {
+        return Error("h2 PING send failed")
+    }
+    loop {
+        let f = law12_h2_frame(mut r, mut w, mut table, until) ?=> |_| "h2 PING went unanswered"
+        if f.kind == 0x6u8 && f.payload == b"law12png" {
+            return Ok(())
+        }
+    }
+}
+
 fn law12_h2_read_until_stream_data(
     mut r: ReadHalf,
+    mut w: WriteHalf,
+    mut table: u32,
     stream: u32,
     until: Until,
 ) -> Result[Bytes, String] waits {
     let mut seen = string.new()
     loop {
-        let Ok(f) = h2_law_read_frame(mut r, until) else {
+        let Ok(f) = law12_h2_frame(mut r, mut w, mut table, until) else {
             return Error("h2 connection closed before stream data (seen=\(seen))")
         }
         string.push(mut seen, " [k=")
@@ -286,11 +333,13 @@ fn law12_h2_read_settings_ack(mut r: ReadHalf, until: Until) -> Result[(), Strin
 
 fn law12_h2_read_until_stream_end(
     mut r: ReadHalf,
+    mut w: WriteHalf,
+    mut table: u32,
     stream: u32,
     until: Until,
 ) -> Result[(), String] waits {
     loop {
-        let Ok(f) = h2_law_read_frame(mut r, until) else {
+        let Ok(f) = law12_h2_frame(mut r, mut w, mut table, until) else {
             return Error("h2 connection closed before sibling stream ended")
         }
         if (f.kind == 0x0u8 || f.kind == 0x1u8) && f.stream == stream && (f.flags & 0x1u8) != 0u8 {
@@ -363,14 +412,18 @@ fn law12_measure_h2_transport(
     }
     law12_h2_read_settings_ack(mut warm_cli_r, warm_until)?
     let mut warm_req: Bytes = list.new()
-    let mut warm_blk: Bytes = list.new()
-    list.push(mut warm_blk, 0x20u8)
-    list.append(mut warm_blk, h2_law_block(b"/", b"a"))
-    h2_law_headers(mut warm_req, 1u32, true, warm_blk)
+    h2_law_headers(mut warm_req, 1u32, true, h2_law_block(b"/", b"a"))
     if !h2_law_send(mut warm_cli_w, warm_req) {
         return Error("h2 warmup stream send failed")
     }
-    law12_h2_read_until_stream_end(mut warm_cli_r, 1u32, warm_until)?
+    let mut warm_table = 4096u32
+    law12_h2_read_until_stream_end(
+        mut warm_cli_r,
+        mut warm_cli_w,
+        mut warm_table,
+        1u32,
+        warm_until,
+    )?
     drop(take warm_cli_w)
     drop(take warm_cli_r)
     let vacant_front = idle_front_sample(probe, clock, 0u64, 0u64, 0u64, 0u64, 0u64)
@@ -412,7 +465,9 @@ fn law12_measure_h2_transport(
     if !h2_law_send(mut cli_w, open_sse) {
         return Error("h2 stream 1 HEADERS send failed")
     }
-    let _ = law12_h2_read_until_stream_data(mut cli_r, 1u32, until)?
+    let mut table = 4096u32
+    let _ = law12_h2_read_until_stream_data(mut cli_r, mut cli_w, mut table, 1u32, until)?
+    law12_h2_quiet(mut cli_r, mut cli_w, mut table, clock)?
     let before_front = idle_front_sample(probe, clock, 1u64, 0u64, 0u64, 1u64, 1u64)
     let before_place = result
         .unwrap(place_charge_sample(
@@ -427,14 +482,22 @@ fn law12_measure_h2_transport(
         .unwrap(stdout.write(
         out, "Law12 h2 single_joined_stream before_traffic: front=\(before_front_b) place_pub=\(before_pub_b) place_serve=\(before_serve_b) total=\(before_total) B (h2_conns=\(before_front.h2_conns) h2_streams=\(before_front.h2_streams) conns=\(before_front.connections))\n",
     ))
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
     for i in 0 .. 4u64 {
         let sid: u32 = int.narrow(i * 2u64 + 3u64)
         let mut req: Bytes = list.new()
-        h2_law_headers(mut req, sid, true, h2_law_block(b"/", b"a"))
+        // The first block after the 128-byte limit opens with a size update (RFC 7541 §4.2).
+        let mut block: Bytes = if i == 0u64 {
+            clone(b"\x3f\x61")
+        } else {
+            list.new()
+        }
+        list.append(mut block, h2_law_block(b"/", b"a"))
+        h2_law_headers(mut req, sid, true, block)
         if !h2_law_send(mut cli_w, req) {
             return Error("h2 sibling request send failed")
         }
-        law12_h2_read_until_stream_end(mut cli_r, sid, until)?
+        law12_h2_read_until_stream_end(mut cli_r, mut cli_w, mut table, sid, until)?
     }
     let stream_id = http_law_stream(host.wall_ms(clock), 1u32)
     let wrote = http_law_post(
@@ -451,7 +514,8 @@ fn law12_measure_h2_transport(
     if wrote.status != 201u16 {
         return Error("h2 live mutation post failed")
     }
-    let _ = law12_h2_read_until_stream_data(mut cli_r, 1u32, until)?
+    let _ = law12_h2_read_until_stream_data(mut cli_r, mut cli_w, mut table, 1u32, until)?
+    law12_h2_quiet(mut cli_r, mut cli_w, mut table, clock)?
     let after_front = idle_front_sample(probe, clock, 1u64, 0u64, 0u64, 1u64, 1u64)
     let after_place = result
         .unwrap(place_charge_sample(
