@@ -1,29 +1,3 @@
-fn host_symbols(darwin: bool) -> String {
-    let prefix = if darwin {
-        "_"
-    } else {
-        ""
-    }
-    let mut text = ""
-    for op in [
-        "os_run_with_sources",
-        "os_run_without_digest",
-        "os_run_with_units",
-        "os_run_foreign_with_sources",
-        "os_directory_ops",
-        "host_op",
-        "host_io",
-        "hostfile_drop",
-        "host_stat",
-        "host_rename",
-        "host_rename_dir",
-        "env_get",
-    ] {
-        string.push(mut text, "\(prefix)hirsel_core_\(op) \(prefix)hpr_core_\(op)\n")
-    }
-    take text
-}
-
 // Always start with an empty archive. Reusing an old file would retain
 // removed members and could pin a provider from a different build.
 fn archive(b: Build, name: String, objects: List[String]) -> Result[(), String] waits {
@@ -68,26 +42,27 @@ fn darwin_names() -> String {
     take names
 }
 
-fn ordinary(b: Build) -> Result[(), String] waits {
-    let out = clone(b.out)
-    write(b.root, "\(out)/host.names", host_symbols(b.darwin))?
-    let _ = run(b, "objcopy", ["--redefine-syms=\(out)/host.names", "\(out)/core.o"])?
+fn members(b: Build) -> List[String] {
     if b.darwin {
-        write(b.root, "\(out)/system.names", darwin_names())?
-        compile(b, "imports", ["native/imports_darwin.hirsel"])?
-        return archive(
-            b,
-            "ordinary.a",
-            ["core", "system", "imports", "pools", "kernel", "entry.c.pic"],
-        )
+        ["core", "system", "imports", "pools", "kernel", "decode"]
+    } else {
+        ["core", "system", "pools", "registry", "kernel", "decode"]
     }
-    registry(b)?
-    archive(b, "ordinary.a", ["core", "system", "pools", "registry", "kernel", "entry.c.pic"])
+}
+
+fn ordinary(b: Build) -> Result[(), String] waits {
+    if b.darwin {
+        write(b.root, "\(b.out)/system.names", darwin_names())?
+        compile(b, "imports", ["native/imports_darwin.hirsel"])?
+    } else {
+        registry(b)?
+    }
+    archive(b, "ordinary.a", members(b))
 }
 
 // Package admission compares this section with the declarations in native.hirsel.
-fn describe(b: Build, name: String) -> Result[(), String] waits {
-    let text = ".build/\(name).abi"
+fn describe(b: Build, name: String, abi: String) -> Result[(), String] waits {
+    let text = ".build/\(abi).abi"
     let mut words: List[String] = if b.darwin {
         ["--add-section=__TEXT,__hirsel_abi=\(text)"]
     } else {
@@ -105,8 +80,28 @@ fn foreign(b: Build, name: String, parts: List[String]) -> Result[(), String] wa
         list.push(mut inputs, "native/\(part).hirsel")
     }
     compile(b, name, inputs)?
-    rename(b, name, false, !b.darwin)?
-    describe(b, name)
+    rename(b, name, false, !b.darwin)
+}
+
+// The host runs on the standard shell, whose own runtime this archive must
+// not meet: one member carries the packed runtime and exports only its calls.
+fn runtime_member(b: Build) -> Result[(), String] waits {
+    let mut words: List[String] = ["--runtime-link", "--target=\(b.target)", "--emit=obj"]
+    for part in members(b) {
+        list.push(mut words, "\(b.out)/\(part).o")
+    }
+    for part in ["pack", "supervise", "hirsel_data_decode_component"] {
+        list.push(mut words, "\(b.out)/\(part).o")
+    }
+    let object = run(b, "rt-build", words)?
+    let merged = "\(b.out)/merged.o"
+    std.file.write(b.root, merged, object) ?=> |_| "cannot write \(merged)"
+    let _ = run(
+        b,
+        "objcopy",
+        ["--wildcard", "--keep-global-symbol=hpr_*", take merged, "\(b.out)/runtime.o"],
+    )?
+    describe(b, "runtime", "supervise")
 }
 
 fn foreign_archives(b: Build) -> Result[(), String] waits {
@@ -120,9 +115,15 @@ fn foreign_archives(b: Build) -> Result[(), String] waits {
         list.push(mut supervise, "supervise_linux")
         list.push(mut supervise, "cgroup")
     }
+    describe(b, "ops", "ops")?
     foreign(b, "supervise", supervise)?
     archive(b, "pack-\(triple(b.target)).a", ["ops"])?
-    archive(b, "runtime-\(triple(b.target)).a", ["supervise", "pack"])
+    if b.darwin {
+        describe(b, "supervise", "supervise")?
+        return archive(b, "runtime-\(triple(b.target)).a", ["supervise", "pack"])
+    }
+    runtime_member(b)?
+    archive(b, "runtime-\(triple(b.target)).a", ["runtime"])
 }
 
 fn pinned(text: String, name: String, digest: String) -> Result[String, String] {
@@ -158,7 +159,7 @@ fn pin_archive(
         let _ = run(
             b,
             "objcopy",
-            ["--redefine-syms=\(b.out)/system.names", "\(path)\(pkg)/\(name)"],
+            ["--redefine-syms=\(b.out)/system.names", "\(path)/\(pkg)/\(name)"],
         )?
     }
     let digest = std.sha256.hex_of(artifact(dest, name)?.sha256)
@@ -171,39 +172,12 @@ fn link_host(b: Build, workspace: Dir, path: String) -> Result[(), String] waits
     let target = triple(b.target)
     pin_archive(b, workspace, path, "pack-runtime", "runtime-\(target).a")?
     pin_archive(b, workspace, path, "pack-ops", "pack-\(target).a")?
-    if !b.darwin {
-        let library = string.lossy_utf8(run(b, "cc", ["-print-file-name=libgcc_eh.a"])?)
-        tool.verdict.expect(string.starts_with(library, "/"), "cannot locate static libgcc")?
-        let dir = "\(b.out)/static"
-        std.dir.create_dir_all(b.root, dir) ?=> |_| "cannot create \(dir)"
-        let _ = run(b, "ln", ["-sfn", clone(string.trim(library)), "\(dir)/libgcc_s.a"])?
+    // Foreign archives link into x86-64 Linux programs only.
+    if b.target != "linux-x86_64" {
+        return Ok(())
     }
-    // Clang reads the adjacent config even when the host CLI changes directory.
-    let config = if b.darwin {
-        "--target=arm64-apple-macos11 -fuse-ld=/usr/bin/ld64.lld-21 -nostdlib -Wl,-dead_strip_dylibs -F<CFGDIR> -L<CFGDIR> $-lSystem\n"
-    } else {
-        "--target=\(target) -L<CFGDIR>/static -static -no-pie\n"
-    }
-    write(b.root, "\(b.out)/clang.cfg", config)?
-    let output = if b.darwin {
-        "pack-host"
-    } else {
-        "pack-host-static"
-    }
-    let out = "\(b.base)/\(b.out)"
-    let _ = run(
-        b,
-        "host-cli",
-        [
-            "build", "\(path)host",
-            "--frozen",
-            "--target",
-            take target,
-            "--runtime", "\(out)/ordinary.a",
-            "--cc", "\(out)/clang",
-            "-o", "\(out)/\(output)",
-        ],
-    )?
+    let _ = capture(b, command("host-cli", path, ["build", "host", "--frozen", "-o", "pack-host"]))?
+    let _ = run(b, "install", ["-m", "500", "\(path)/pack-host", "\(b.out)/pack-host"])?
     Ok(())
 }
 
@@ -241,7 +215,7 @@ fn package_host(b: Build) -> Result[(), String] waits {
         }
     }
     foreign_archives(b)?
-    link_host(b, workspace, "\(path)/")
+    link_host(b, workspace, path)
 }
 
 fn worker(b: Build, path: String) -> Result[(), String] waits {
