@@ -242,6 +242,7 @@ It prints one JSON object, or refuses the trace with the reason and exits 1.
 | `ramp_us` | From a late stream's opening until it is read, over one round trip, at half its equal share of the link |
 | `recovered_us` | From an action that slows or ends a stream until the streams still read at full rate reach nine tenths of `undisturbed_bytes_per_s`, before the next action. `null` if they did not |
 | `undisturbed_bytes_per_s` | The rate over the second half of the first phase |
+| `unsent` | What was left of a stream's byte count when the last phase ended. `null` without one |
 | `unread` | Bytes sent that the application never read |
 | `p50_us` to `worst_us` | Time from when a call was due to its checked reply. A call that did not finish ranks slower than every one that did, so a percentile that falls on one is `null`, as is one with no slower call to bound it |
 | `cpu_us_per_mib` | CPU time of both peers for each MiB consumed |
