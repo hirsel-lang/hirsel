@@ -1426,3 +1426,437 @@ fn check_regular_tree(mut repo: Repository, id: object.Id) -> Result[(), String]
     }
     Ok(())
 }
+
+fn checkout_initial(
+    mut dst: Repository,
+    staging: Dir,
+    root: object.Id,
+) -> Result[(), String] waits {
+    let tree = read(mut dst, root)?
+    stage_tree(mut dst, Some(take tree), false)?
+    for row in staged(dst)? {
+        let Some(name) = string.view_utf8(object.path_bytes(row.path)) else {
+            return Error("expected UTF-8 checkout paths")
+        }
+        if row.mode != File || std.path.name(name) == ".gitattributes" {
+            return Error("unsupported clone checkout entry")
+        }
+        let obj = read(mut dst, row.id)?
+        if obj.kind != Blob {
+            return Error("invalid clone blob")
+        }
+        create_checkout_file(staging, name, obj.body)?
+    }
+    Ok(())
+}
+
+pub type Worktree {
+    path: String,
+    tip: object.Id,
+    branch: Option[String],
+    locked: Option[String],
+    missing: bool,
+}
+
+fn worktree_name(name: String) -> bool {
+    std.path.is_name(name)
+        && !std.string.eq_ignore_ascii_case(name, ".git")
+        && !string.contains(name, "\n")
+        && !string.contains(name, "\r")
+        && string.trim_ascii(name) == name
+}
+
+fn linked_head(repo: Repository, dir: Dir) -> Result[(object.Id, Option[String]), String] waits {
+    let Some(value) = text(dir, "HEAD")? else {
+        return Error("missing Git HEAD")
+    }
+    if let Some(name) = string.strip_prefix(value, "ref: ") {
+        if !string.starts_with(name, "refs/heads/") || !valid_ref(name) {
+            return Error("invalid worktree branch")
+        }
+        let Some(take id) = direct(repo, name)? else {
+            return Error("unborn worktree branch")
+        }
+        return Ok((take id, Some(clone(name))))
+    }
+    let Some(take id) = object.parse(repo.format, value) else {
+        return Error("invalid worktree HEAD")
+    }
+    Ok((take id, None))
+}
+
+fn worktree_root(repo: Repository, root: String, main: String) -> Result[(), String] waits {
+    if !repo.worktree_ref_writes
+        || !worktree_name(main)
+        || !string.starts_with(root, "/")
+        || string.ends_with(root, "/")
+        || string.contains(root, "\n")
+        || string.contains(root, "\r") {
+        return Error("expected an absolute grant root and a main worktree immediately below it")
+    }
+    let mut normalized = string.new()
+    std.host_path.normalize(mut normalized, root)
+    if normalized != root {
+        return Error("expected a normalized grant root")
+    }
+    let Error(NotFound) = host.stat(repo.head, "commondir") else {
+        return Error("run worktree operations from the primary worktree")
+    }
+    Ok(())
+}
+
+pub fn worktrees(
+    repo: Repository,
+    grant: Dir,
+    root: String,
+    main: String,
+) -> Result[List[Worktree], String] waits {
+    worktree_root(repo, root, main)?
+    let (take tip, take branch) = linked_head(repo, repo.common)?
+    let mut rows: List[
+        Worktree,
+    ] = [
+        Worktree(
+            path: "\(root)/\(main)",
+            tip: take tip,
+            branch: take branch,
+            locked: None,
+            missing: false,
+        ),
+    ]
+    let mut entries: List[std.dir.Entry] = []
+    match std.dir.list(repo.common, mut entries, Some("worktrees")) {
+        Ok(()) => (),
+        Error(Io(NotFound)) => return Ok(take rows),
+        Error(_) => return Error("cannot list Git worktrees"),
+    }
+    list.sort_stable(
+        mut entries,
+        fn(a: std.dir.Entry, b: std.dir.Entry) -> Order {
+            list.compare_bytes(string.as_bytes(a.name), string.as_bytes(b.name))
+        },
+    )
+    for entry in entries {
+        let name = view entry.name
+        if !worktree_name(name) || name == main {
+            return Error("invalid linked worktree name")
+        }
+        let dir = host.open_dir(repo.common, "worktrees/\(name)")
+            ?=> |_| "cannot open linked worktree"
+        let path = "\(root)/\(name)"
+        if text(dir, "gitdir")? != Some("\(path)/.git")
+            || text(dir, "commondir")? != Some("../..") {
+            return Error("worktree outside grant or unsupported backlink")
+        }
+        let (take id, take branch) = linked_head(repo, dir)?
+        let locked = text(dir, "locked")?
+        let missing = match host.stat(grant, name) {
+            Error(NotFound) => true,
+            Ok(Stat(kind: Directory, ..)) => {
+                let ptr = text(grant, "\(name)/.git")?
+                if ptr != Some("gitdir: ../\(main)/.git/worktrees/\(name)")
+                    && ptr != Some("gitdir: \(root)/\(main)/.git/worktrees/\(name)") {
+                    return Error("mismatched worktree pointer")
+                }
+                false
+            },
+            _ => return Error("cannot inspect linked worktree"),
+        }
+        list.push(
+            mut rows,
+            Worktree(
+                path: take path,
+                tip: take id,
+                branch: take branch,
+                locked: take locked,
+                missing,
+            ),
+        )
+    }
+    Ok(take rows)
+}
+
+fn populate_linked(
+    mut repo: Repository,
+    admin: Dir,
+    staging: Dir,
+    main: String,
+    name: String,
+    root: String,
+    head: String,
+    revision: Revision,
+    who: String,
+) -> Result[(), String] waits {
+    let id = object.hex(revision.id)
+    let mut zero = string.new()
+    string.push_repeat(mut zero, "0", repo.width * 2)
+    let logs = std.dir.create_dir_all(admin, "logs") ?=> |_| "cannot create worktree logs"
+    std.file.replace(
+        logs,
+        "HEAD",
+        string.as_bytes("\(zero) \(id) \(who)\n\(id) \(id) \(who)\treset: moving to HEAD\n"),
+    )
+        ?=> |_| "cannot write worktree reflog"
+    for (
+        path,
+        body,
+    ) in [
+        ("commondir", "../..\n"),
+        ("gitdir", "\(root)/\(name)/.git\n"),
+        ("HEAD", "\(head)\n"),
+        ("ORIG_HEAD", "\(id)\n"),
+    ] {
+        std.file.replace(admin, path, string.as_bytes(body)) ?=> |_| "cannot write worktree \(path)"
+    }
+    let mut linked = open(admin, repo.common)?
+    checkout_initial(mut linked, staging, revision.tree)?
+    std.file.replace(
+        staging,
+        ".git",
+        string.as_bytes("gitdir: ../\(main)/.git/worktrees/\(name)\n"),
+    )
+        ?=> |_| "cannot write worktree pointer"
+    host.sync_dir(staging) ?=> |_| "cannot sync linked worktree"
+    Ok(())
+}
+
+pub fn add_worktree(
+    mut repo: Repository,
+    grant: Dir,
+    root: String,
+    main: String,
+    name: String,
+    target: String,
+    detach: bool,
+    committer: Signature,
+) -> Result[(), String] waits {
+    worktree_root(repo, root, main)?
+    if !worktree_name(name) || name == main || string.starts_with(target, "-") {
+        return Error("invalid linked worktree")
+    }
+    let Error(NotFound) = host.stat(grant, name) else {
+        return Error("worktree destination exists")
+    }
+    for path in [
+        "hooks/post-checkout",
+        "hooks/post-index-change",
+        "hooks/reference-transaction",
+        "HEAD.lock",
+        "packed-refs.lock",
+    ] {
+        let Error(NotFound) = host.stat(repo.common, path) else {
+            return Error("cannot add worktree with \(path)")
+        }
+    }
+    let _ = no_attributes(repo.common, "info/attributes")?
+    let who = signature_line(committer)?
+    let tip = revision(mut repo, target)?
+    check_regular_tree(mut repo, tip.tree)?
+    let lock = host.open(repo.common, "packed-refs.lock", CreateNew)
+        ?=> |_| "cannot lock packed refs"
+    let staged = register_worktree(mut repo, grant, root, main, name, target, detach, who, tip)
+    let closed = host.close(take lock)
+    host.remove(repo.common, "packed-refs.lock") ?=> |_| "cannot release packed refs lock"
+    closed ?=> |_| "cannot close packed refs lock"
+    take staged
+}
+
+fn register_worktree(
+    mut repo: Repository,
+    grant: Dir,
+    root: String,
+    main: String,
+    name: String,
+    target: String,
+    detach: bool,
+    who: String,
+    tip: Revision,
+) -> Result[(), String] waits {
+    let head = if detach {
+        object.hex(tip.id)
+    } else {
+        let branch = "refs/heads/\(target)"
+        if !valid_ref(branch) || direct(repo, branch)? != Some(clone(tip.id)) {
+            return Error("expected a local worktree branch")
+        }
+        for row in worktrees(repo, grant, root, main)? {
+            if row.branch == Some(clone(branch)) {
+                return Error("branch already checked out")
+            }
+        }
+        "ref: \(branch)"
+    }
+    ensure_child(repo.common, "worktrees")?
+    let registry = durable_child(repo.common, "worktrees")?
+    let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let staging = std.dir.create_temp(grant, mut tmp) ?=> |_| "cannot stage worktree"
+    if let Error(_) = host.mkdir(registry, name) {
+        let _ = std.dir.remove_all(grant, tmp)
+        return Error("worktree already registered")
+    }
+    let admin = durable_child(registry, name)?
+    std.file.replace(admin, "locked", b"initializing\n") ?=> |_| "cannot lock linked worktree"
+    let staged = populate_linked(mut repo, admin, staging, main, name, root, head, tip, who)
+    let staged = match staged {
+        Ok(()) => verify_linked(repo, admin, tip.id),
+        Error(why) => Error(clone(why)),
+    }
+    match staged {
+        Ok(()) => {
+            host.rename_dir(grant, tmp, name) ?=> |_| "cannot publish worktree"
+        },
+        Error(why) => {
+            std.dir.remove_all(grant, tmp) ?=> |_| "cannot remove incomplete checkout"
+            std.dir.remove_all(registry, name) ?=> |_| "cannot remove incomplete registration"
+            return Error(clone(why))
+        },
+    }
+    host.sync_dir(grant) ?=> |_| "cannot sync published worktree"
+    host.remove(admin, "locked") ?=> |_| "cannot unlock linked worktree"
+    host.sync_dir(admin) ?=> |_| "cannot sync worktree state"
+    Ok(())
+}
+
+fn verify_linked(repo: Repository, admin: Dir, tip: object.Id) -> Result[(), String] waits {
+    let (id, branch) = linked_head(repo, admin)?
+    if id != tip {
+        return Error("worktree branch moved")
+    }
+    if let Some(name) = branch {
+        let Error(NotFound) = host.stat(repo.common, "\(name).lock") else {
+            return Error("worktree branch locked")
+        }
+    }
+    Ok(())
+}
+
+fn clean_linked(
+    mut linked: Repository,
+    dir: Dir,
+    tip: object.Id,
+    pointer: String,
+) -> Result[(), String] waits {
+    verify_linked(linked, linked.head, tip)?
+    if text(dir, ".git")? != Some(clone(pointer)) {
+        return Error("worktree pointer changed")
+    }
+    let base = pinned(mut linked, tip)?
+    check_regular_tree(mut linked, base.tree)?
+    let rows = staged(linked)?
+    let changes = staged_changes(mut linked, Some(clone(base.tree)), rows, [])?
+    if !list.is_empty(changes) {
+        return Error("worktree contains staged changes")
+    }
+    let mut known: Map[String, ()] = map.new()
+    for row in rows {
+        if row.stage != 0
+            || row.intent_to_add
+            || row.assume_valid
+            || row.skip_worktree
+            || row.mode != File {
+            return Error("unsupported worktree index entry")
+        }
+        let Some(name) = string.view_utf8(object.path_bytes(row.path)) else {
+            return Error("invalid worktree path")
+        }
+        let Some((File, data)) = worktree_file(linked, dir, name, Some(File), None)? else {
+            return Error("missing or changed worktree file")
+        }
+        if object.identify(linked.format, Blob, data) != row.id {
+            return Error("worktree contains modified files")
+        }
+        map.insert(mut known, clone(name), ())
+    }
+    let mut scan = std.dir.walk(dir, None)
+    while let Some(file) = std.dir.next(mut scan) ?=> |_| "cannot inspect worktree" {
+        if let Directory = file.kind {
+            continue
+        }
+        if file.name != ".git" && !map.contains(known, file.name) {
+            return Error("worktree contains untracked files")
+        }
+    }
+    Ok(())
+}
+
+fn discardable_admin(dir: Dir) -> Result[(), String] waits {
+    let mut scan = std.dir.walk(dir, None)
+    while let Some(entry) = std.dir.next(mut scan) ?=> |_| "cannot inspect worktree state" {
+        match entry.kind {
+            Directory if entry.name == "logs" || entry.name == "refs" => (),
+            File if list.contains(
+                ["HEAD", "logs/HEAD", "gitdir", "commondir", "ORIG_HEAD", "index"],
+                entry.name,
+            ) => (),
+            _ => return Error("worktree locked or contains private state"),
+        }
+    }
+    Ok(())
+}
+
+pub fn drop_worktrees(
+    repo: Repository,
+    grant: Dir,
+    root: String,
+    main: String,
+    remove: Option[String],
+    dry: bool,
+) -> Result[(), String] waits {
+    let rows = worktrees(repo, grant, root, main)?
+    let mut matched = false
+    for i in 1u64 .. list.len(rows) {
+        let row = view rows[i]
+        let name = std.path.name(row.path)
+        if let Some(target) = view remove {
+            if name != target {
+                continue
+            }
+            if row.missing || row.locked != None {
+                return Error("missing or locked worktree")
+            }
+        } else if !row.missing || row.locked != None {
+            continue
+        }
+        matched = true
+        let registry = host.open_dir(repo.common, "worktrees") ?=> |_| "cannot open Git worktrees"
+        let admin = host.open_dir(registry, name) ?=> |_| "cannot open worktree state"
+        discardable_admin(admin)?
+        if dry {
+            continue
+        }
+        if !row.missing {
+            let mut linked = open(admin, repo.common)?
+            let dir = host.open_dir(grant, name) ?=> |_| "cannot open worktree"
+            let Some(pointer) = text(dir, ".git")? else {
+                return Error("missing worktree pointer")
+            }
+            if pointer != "gitdir: ../\(main)/.git/worktrees/\(name)"
+                && pointer != "gitdir: \(root)/\(main)/.git/worktrees/\(name)" {
+                return Error("worktree pointer changed")
+            }
+            clean_linked(mut linked, dir, row.tip, pointer)?
+            let mut tmp = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+            let saved = std.dir.create_temp(grant, mut tmp) ?=> |_| "cannot reserve worktree backup"
+            host.rename_dir(grant, name, "\(tmp)/old") ?=> |_| "cannot detach linked worktree"
+            let old = host.open_dir(saved, "old") ?=> |_| "cannot inspect detached worktree"
+            if let Error(why) = clean_linked(mut linked, old, row.tip, pointer) {
+                host.rename_dir(grant, "\(tmp)/old", name)
+                    ?=> |_| "worktree changed, saved in \(tmp)"
+                let _ = std.dir.remove_all(grant, tmp)
+                return Error(clone(why))
+            }
+            std.dir.remove_all(grant, tmp) ?=> |_| "cannot remove linked worktree backup"
+            host.sync_dir(grant) ?=> |_| "cannot sync worktree removal"
+        }
+        let Error(NotFound) = host.stat(grant, name) else {
+            return Error("worktree still exists")
+        }
+        discardable_admin(admin)?
+        std.dir.remove_all(registry, name) ?=> |_| "cannot remove worktree state"
+        host.sync_dir(registry) ?=> |_| "cannot sync worktree registry"
+    }
+    if !matched && option.is_some(remove) {
+        return Error("unknown linked worktree")
+    }
+    Ok(())
+}
