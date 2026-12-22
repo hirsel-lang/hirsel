@@ -20,7 +20,20 @@ const HUB_LOCAL_QUEUE: u64 = 16u64
 
 const HUB_FORWARD_BYTES: u64 = 32768u64
 
-type HubUpOut: send = UpAsk(Bytes, Sender[bool]) | UpCall(Bytes, u64, u64, Clock) | UpCancel(Bytes)
+type HubUpOut: send =
+    UpAsk(Bytes, Sender[bool])
+    | UpCall(Bytes, u64, u64, Clock, Sender[()])
+    | UpCancel(Bytes)
+
+// `claim` holds one item. The first to fill it decides the call: the upstream writer before it
+// writes, or the local writer when it settles a call that will then never be written.
+type HubOpenCall: send {
+    id: u64,
+    end: u64,
+    link: bool,
+    claim: Sender[()],
+    claimed: Receiver[()],
+}
 
 type DelegateScope: send {
     ticket: HubTicket,
@@ -36,7 +49,7 @@ type HubUpstream: send {
 
 type HubLocalOut: send =
     LocalReply(Bytes)
-    | CallOpened(u64, u64, bool)
+    | CallOpened(HubOpenCall)
     | CallClosed(u64, u8)
     | CallAnswered(Bytes)
     | UpstreamLost
@@ -238,7 +251,7 @@ fn hub_upstream_reader(take job: (ReadHalf, Sender[Bytes], Sender[HubLocalOut]))
 }
 
 // The launcher stream's one writer. A call is written with the budget left before its
-// cutoff, or answered `Deadline` without being written; a cancel is written only for a call
+// cutoff, or left unwritten to settle at that cutoff; a cancel is written only for a call
 // already written, since the relay closes the stream on a cancel of an id it never saw.
 fn hub_upstream_writer(take job: (WriteHalf, Receiver[HubUpOut], Sender[HubLocalOut])) -> () waits {
     let (take output, take outbox, take local) = take job
@@ -254,16 +267,14 @@ fn hub_upstream_writer(take job: (WriteHalf, Receiver[HubUpOut], Sender[HubLocal
                     return
                 }
             },
-            UpCall(take frame, id, cutoff, clock) => {
+            UpCall(take frame, id, cutoff, clock, take claim) => {
                 let now = host.mono_ns(clock)
                 let left = if now >= cutoff {
                     0u64
                 } else {
                     (cutoff - now) / 1000000u64
                 }
-                if left == 0u64 {
-                    // try_send-drop-ok: the call is past its cutoff and settles `InDoubt`.
-                    let _ = channel.try_send(local, CallClosed(id, CALL_DEADLINE))
+                if left == 0u64 || result.is_err(channel.try_send(claim, ())) {
                     continue
                 }
                 let mut call = take frame
@@ -294,12 +305,12 @@ fn hub_upstream_writer(take job: (WriteHalf, Receiver[HubUpOut], Sender[HubLocal
 fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () waits {
     let (take output, take inbox, clock) = take job
     let mut to = take output
-    let mut open: List[(u64, u64, bool)] = list.new()
+    let mut open: List[HubOpenCall] = list.new()
     loop {
         let mut earliest: Option[u64] = None
-        for (_, end, _) in open {
-            if option.is_none(earliest) || Some(end) < earliest {
-                earliest = Some(end)
+        for call in open {
+            if option.is_none(earliest) || Some(call.end) < earliest {
+                earliest = Some(call.end)
             }
         }
         let until = match earliest {
@@ -319,8 +330,8 @@ fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () w
         }
         let sent = match take item {
             LocalReply(take body) => hub_write_u64_frame(mut to, body),
-            CallOpened(id, end, link) => {
-                list.push(mut open, (id, end, link))
+            CallOpened(take call) => {
+                list.push(mut open, take call)
                 true
             },
             CallClosed(id, status) => match hub_take_call(mut open, id) {
@@ -348,35 +359,32 @@ fn hub_local_writer(take job: (WriteHalf, Receiver[HubLocalOut], Clock)) -> () w
     }
 }
 
-fn hub_take_call(mut open: List[(u64, u64, bool)], id: u64) -> Option[(u64, bool)] {
-    let mut kept: List[(u64, u64, bool)] = list.with_capacity(list.len(open))
-    let mut found: Option[(u64, bool)] = None
-    for (call, end, link) in open {
-        if call == id && option.is_none(found) {
-            found = Some((end, link))
-        } else {
-            list.push(mut kept, (call, end, link))
+fn hub_take_call(mut open: List[HubOpenCall], id: u64) -> Option[(u64, bool)] {
+    for i in 0u64 .. list.len(open) {
+        if open[i].id == id {
+            let call = std.list.swap_remove(mut open, i)
+            return Some((call.end, call.link))
         }
     }
-    open = take kept
-    found
+    None
 }
 
-fn hub_settle_calls(mut to: WriteHalf, mut open: List[(u64, u64, bool)], now: u64) -> bool waits {
-    let mut kept: List[(u64, u64, bool)] = list.with_capacity(list.len(open))
+fn hub_settle_calls(mut to: WriteHalf, mut open: List[HubOpenCall], now: u64) -> bool waits {
+    let mut kept: List[HubOpenCall] = list.with_capacity(list.len(open))
     let mut late: List[(u64, u8)] = list.new()
-    for (call, end, link) in open {
-        if end <= now {
-            let status = if !link {
+    for take call in replace(mut open, list.new()) {
+        if call.end <= now {
+            let unwritten = result.is_ok(channel.try_send(call.claim, ()))
+            let status = if !call.link && !unwritten {
                 CALL_IN_DOUBT
             } else if now == int.U64_MAX {
                 CALL_UNAVAILABLE
             } else {
                 CALL_DEADLINE
             }
-            list.push(mut late, (call, status))
+            list.push(mut late, (call.id, status))
         } else {
-            list.push(mut kept, (call, end, link))
+            list.push(mut kept, take call)
         }
     }
     open = take kept
@@ -409,10 +417,20 @@ fn hub_local_reader(
             },
             HubForward(id) => {
                 let cutoff = hub_call_cutoff(frame, first)
-                if let Error(_) = channel.send(local, CallOpened(id, cutoff, frame[0u64] == LINK)) {
+                let (claim, claimed): (Sender[()], Receiver[()]) = channel.new(1u64)
+                let opened = HubOpenCall(
+                    id,
+                    end: cutoff,
+                    link: frame[0u64] == LINK,
+                    claim: channel.sender(claim),
+                    claimed: take claimed,
+                )
+                if let Error(_) = channel.send(local, CallOpened(take opened)) {
                     return
                 }
-                if let Error(_) = channel.send(up, UpCall(take frame, id, cutoff, clock)) {
+                if let Error(
+                    _,
+                ) = channel.send(up, UpCall(take frame, id, cutoff, clock, take claim)) {
                     if let Error(_) = channel.send(local, CallClosed(id, CALL_UNAVAILABLE)) {
                         return
                     }
