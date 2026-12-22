@@ -113,6 +113,15 @@ are zero, `status=0`, and the buffer stays unchanged. The low byte of
 `error` is 1 for Aborted, 2 for TimedOut or 3 for Other with errno in the
 upper 32 bits.
 
+On Linux `hirsel_core_os_run` reserves SIGHUP when the only program argument is
+`--serve`, the Stdin parameter is named `reload_wake`, Process and Net are
+granted, and a Net rule is `UnixListen control reload.sock`. It blocks SIGHUP
+before any thread starts and op 32 reads a signalfd instead of fd 0. Each read
+with 128 bytes of spare capacity appends one `signalfd_siginfo` record. Signals
+sent while one is pending coalesce into the first. SIGHUP stays blocked after
+main returns, so a pending reload cannot change the exit status. Every other
+launch keeps ordinary SIGHUP delivery.
+
 Op 182 returns an opaque handle only after restoring the terminal. The
 low byte of `error` is 1 NotTerminal, 2 Busy, 3 Empty, 4 TooLong, 5 Eof,
 6 TimedOut, 7 Aborted, 8 Other or 9 Policy. The high 32 bits carry errno

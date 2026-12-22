@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/ioctl.h>
+#include <sys/signalfd.h>
 #include <unistd.h>
 
 typedef uintptr_t Word;
@@ -211,7 +212,98 @@ static uint8_t prompt_cases(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static int hup_pending(void) {
+    sigset_t set;
+    assert(!sigpending(&set));
+    return sigismember(&set, SIGHUP);
+}
+
+static void queue_hup(int marker) {
+    assert(!sigqueue(getpid(), SIGHUP, (union sigval){.sival_int = marker}));
+}
+
+static void *late_hup(void *arg) {
+    (void)arg;
+    usleep(20000);
+    queue_hup(2);
+    return NULL;
+}
+
+static void reload_record(Word ctx, uint32_t marker) {
+    struct signalfd_siginfo record;
+    Word bytes[] = {(Word)&record, 0, sizeof record};
+    Outcome r = hirsel_core_host_io(ctx, 32, 7, (Word)bytes, 0, 0);
+    assert(!r.status && !r.error && r.value == 128 && bytes[1] == 128);
+    assert(record.ssi_signo == SIGHUP && record.ssi_int == (int32_t)marker);
+    assert(!hup_pending());
+}
+
+static uint8_t reloading(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    queue_hup(1);
+    for (int i = 0; i < 8; i++) assert(!kill(getpid(), SIGHUP));
+    assert(hup_pending());
+    reload_record(ctx, 1);
+    pthread_t sender;
+    assert(!pthread_create(&sender, NULL, late_hup, NULL));
+    reload_record(ctx, 2);
+    assert(!pthread_join(sender, NULL));
+    assert(!kill(getpid(), SIGHUP) && !kill(getpid(), SIGTERM));
+    Outcome r = hirsel_core_host_io(ctx, 28, 9, 0, 0, 0);
+    assert(!r.status && !r.error && hup_pending());
+    return 0;
+}
+
+static uint8_t ordinary_hup(Word ctx, Word cfg, Word out) {
+    (void)ctx;
+    (void)cfg;
+    (void)out;
+    assert(!kill(getpid(), SIGHUP));
+    return 0;
+}
+
+static int reload_launch(const char *name, const char *listener, uint8_t direction, Word argc,
+    const char *command, Entry entry) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        sigset_t signals;
+        assert(!sigemptyset(&signals) && !sigaddset(&signals, SIGHUP) && !sigaddset(&signals, SIGTERM));
+        assert(signal(SIGHUP, SIG_DFL) != SIG_ERR && signal(SIGTERM, SIG_DFL) != SIG_ERR);
+        assert(!sigprocmask(SIG_UNBLOCK, &signals, NULL));
+        int null = open("/dev/null", O_RDONLY);
+        assert(null >= 0 && dup2(null, 0) == 0);
+        Word argv[][2] = {{(Word)command, strlen(command)}, {(Word)"more", 4}};
+        Word params[][2] = {{8, 0}, {6, 0}, {1, 0}};
+        Word names[][2] = {{(Word)"life", 4}, {(Word)name, strlen(name)}, {(Word)"net", 3}};
+        Word rule[11] = {4 | (Word)direction << 8, 7, [4] = (Word)listener, [5] = strlen(listener)};
+        Word input[40] = {1048576, (Word)argv, argc, [5] = 1UL << 8 | 1UL << 6 | 1UL << 1,
+            [7] = (Word)params, [8] = 3, [9] = (Word)rule, [10] = 1};
+        _exit(hirsel_core_os_run(input, (Word)names, entry));
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid);
+    return status;
+}
+
+static void reloads(void) {
+    const char *socket = "controlreload.sock";
+    assert(reload_launch("reload_wake", socket, 1, 1, "--serve", reloading) == 0);
+#define ORDINARY(...) do { \
+        int status = reload_launch(__VA_ARGS__, ordinary_hup); \
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGHUP); \
+    } while (0)
+    ORDINARY("reload_wake", socket, 1, 1, "--check-config");
+    ORDINARY("reload_wake", socket, 1, 2, "--serve");
+    ORDINARY("user_input", socket, 1, 1, "--serve");
+    ORDINARY("reload_wake", "controlreload.sick", 1, 1, "--serve");
+    ORDINARY("reload_wake", socket, 0, 1, "--serve");
+#undef ORDINARY
+}
+
 int main(void) {
+    reloads();
     master = posix_openpt(O_RDWR | O_NOCTTY);
     assert(master >= 0 && !grantpt(master) && !unlockpt(master));
     slave = open(ptsname(master), O_RDWR | O_NOCTTY);
