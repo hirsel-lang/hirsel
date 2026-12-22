@@ -63,12 +63,13 @@ for target in "${targets[@]}"; do
             test "$(wc -c <"$arm/descriptor")" = 65
         fi
     else
+        bash tools/self-hosting/bootstrap_zero_rust.sh --cross "$work" "$sdk"
         # Cross staging also built host-only LSP and development executables.
         install -m400 "$work/$target/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,*.capture,*.sha256} "$t/"
         bash tools/self-hosting/link-prepared-arm64.sh "$target" "$work/$target" \
             "$work/rt-build" "$work" "$sdk"
         install -m500 "$work/$target/hirsel" "$dest/hirsel"
-        "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
+        LIBSYSTEM_TBD=$sdk "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
         install -m400 "$work/shells/$target" "$t/launcher-shell"
     fi
     if [[ $target == darwin-arm64 ]]; then
