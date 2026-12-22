@@ -1,0 +1,264 @@
+// Values only float operations read live in the float bank: xmm2..15 on x86-64 and v16..31
+// on AArch64. Every call may destroy the whole bank, so no value is there across one. A NaN
+// keeps its payload while only float operations read it; the others give it the canonical
+// bits when it leaves the bank.
+
+type Bank {
+    // The names the allocator colours from the bank alone.
+    held: List[bool],
+    // The constants a free register of the bank may hold from entry.
+    lifted: List[u64],
+    first: u8
+}
+
+fn no_bank() -> Bank {
+    Bank(held: ir.empty_list(), lifted: ir.empty_list(), first: 255)
+}
+
+fn in_bank(bank: Bank, r: u8) -> bool {
+    r >= bank.first
+}
+
+fn bank_registers(regs: List[u8], bank: Bank) -> List[u8] {
+    let mut out: List[u8] = ir.empty_list()
+    for r in regs {
+        ir.push(mut out, r)
+    }
+    if list.is_empty(bank.held) {
+        return out
+    }
+    let n: u8 = if bank.first == 32 {
+        16
+    } else {
+        14
+    }
+    for i in 0u8 .. n {
+        ir.push(mut out, bank.first + i)
+    }
+    take out
+}
+
+fn bank_math(op: machine.FloatOp) -> bool {
+    op == machine.FAdd
+        || op == machine.FSub
+        || op == machine.FMul
+        || op == machine.FDiv
+        || op == machine.FSqrt
+}
+
+// Operations the target can leave in the bank without fixing a NaN first.
+pkg fn bank_result(op: machine.FloatOp) -> bool {
+    bank_math(op) || op == machine.FWiden || op == machine.FNarrow
+}
+
+fn bank_compare(op: machine.FloatOp) -> bool {
+    op == machine.FEq || op == machine.FLt || op == machine.FLe
+}
+
+fn from_integer(op: machine.FloatOp) -> bool {
+    op == machine.FFromI64 || op == machine.FFromU64
+}
+
+// The vector kernels take xmm registers of their own, and the rest leave xmm2 and v16 up.
+fn bank_clobber(b: ir.Body, k: u64, arm: bool) -> bool {
+    match b.insts[k] {
+        ir.Drop(..) => true,
+        ir.Tick(..) => b.task_base != 0,
+        ir.Call(
+            ..,
+        ) => machine.inline_float(b, k) == None
+            && (
+                machine.inline_swizzle(b, k)
+                    || machine.inline_vec(b, k)
+                    || !machine.inline_call_for(b, k, arm)
+            ),
+        _ => false,
+    }
+}
+
+// Whether a constant's register keeps it for the whole body.
+pkg fn bank_kept(b: ir.Body, arm: bool) -> bool {
+    for k in 0u64 .. list.len(b.insts) {
+        if bank_clobber(b, k, arm) {
+            return false
+        }
+    }
+    true
+}
+
+fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Bank {
+    let mut math = false
+    for k in 0u64 .. list.len(b.insts) {
+        if let Some((op, _)) = machine.inline_float(b, k) && bank_math(op) {
+            math = true
+            break
+        }
+    }
+    if !math {
+        return no_bank()
+    }
+    let n = live.names
+    let mut read: List[bool] = ir.empty_list()
+    let mut word: List[bool] = ir.empty_list()
+    let mut constant: List[bool] = ir.empty_list()
+    ir.fill(mut read, n, false)
+    ir.fill(mut word, n, false)
+    ir.fill(mut constant, n, false)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut kept = true
+    for k in 0u64 .. list.len(b.insts) {
+        ir.clear(mut uses)
+        ir.clear(mut defs)
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+        if let Some((op, _)) = machine.inline_float(b, k) {
+            for x in uses {
+                if from_integer(op) {
+                    word[x] = true
+                } else {
+                    read[x] = true
+                }
+            }
+            if bank_compare(op) {
+                word[defs[0]] = true
+            }
+            continue
+        }
+        for x in uses {
+            word[x] = true
+        }
+        match b.insts[k] {
+            ir.Const(..) => {
+                constant[defs[0]] = true
+            }
+            ir.Read(..) => {}
+            _ => for x in defs {
+                word[x] = true
+            },
+        }
+        if bank_clobber(b, k, arm) {
+            kept = false
+            if let Some(row) = liveness.row_of(live, k) {
+                for w in 0u64 .. live.words {
+                    let mut bits = live.rows[row + w]
+                    while bits != 0 {
+                        word[w * 64 + int.widen(int.trailing_zeros(bits))] = true
+                        bits = bits & (bits - 1)
+                    }
+                }
+            }
+        }
+    }
+    ir.clear(mut uses)
+    for t in 0u64 .. list.len(b.blocks) {
+        match b.blocks[t].term {
+            ir.Jump(..) => {}
+            ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
+                word[ir.value_name(v)] = true
+            }
+            _ => ir.terminator_uses(b, t, mut uses),
+        }
+    }
+    for x in uses {
+        word[x] = true
+    }
+    // Passing a value to a parameter float operations read is such a read.
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in b.edges {
+            let t: u64 = int.widen(e.target.id)
+            for j in 0u64 .. int.widen(e.args.len) {
+                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+                if !read[from] && read[ir.value_name(ir.param(b, t, j))] {
+                    read[from] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    for x in 0u64 .. n {
+        if !read[x] || f.homes[x] != frame.NO_HOME {
+            word[x] = true
+        }
+    }
+    // A parameter outside the bank shows every value its edges pass.
+    changed = true
+    while changed {
+        changed = false
+        for e in b.edges {
+            let t: u64 = int.widen(e.target.id)
+            for j in 0u64 .. int.widen(e.args.len) {
+                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+                let to = ir.value_name(ir.param(b, t, j))
+                if !word[from] && (word[to] || kept && constant[from]) {
+                    word[from] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    let mut lifted: List[u64] = ir.empty_list()
+    let mut held: List[bool] = ir.empty_list()
+    for x in 0u64 .. n {
+        if !word[x] && kept && constant[x] {
+            ir.push(mut lifted, x)
+        }
+        ir.push(mut held, !word[x] && !(kept && constant[x]))
+    }
+    Bank(
+        held: take held,
+        lifted: take lifted,
+        first: if arm {
+            32
+        } else {
+            18
+        },
+    )
+}
+
+// A constant only float operations read takes a register of the bank no other value uses,
+// set once on entry, while one is free, innermost loops first.
+fn lift(b: ir.Body, bank: Bank, mut h: Homes) {
+    if list.is_empty(bank.lifted) {
+        return
+    }
+    let depths = loop_depths(b)
+    let mut deep: List[u64] = ir.empty_list()
+    ir.fill(mut deep, list.len(h.locs), 0)
+    for t in 0u64 .. list.len(b.blocks) {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Const(result: r, ..) = b.insts[k] {
+                deep[ir.value_name(r)] = depths[t]
+            }
+        }
+    }
+    let low = bank.first
+    let high: u8 = if low == 32 {
+        48
+    } else {
+        32
+    }
+    let mut used: Inline[bool, 48] = [false; 48]
+    for loc in h.locs {
+        if let machine.Reg(r) = loc && r >= low {
+            used[int.widen(r)] = true
+        }
+    }
+    let mut next = high
+    for d in 0u64 .. 64 {
+        for i in bank.lifted {
+            if deep[i] != 63 - d {
+                continue
+            }
+            while next > low && used[int.widen(next - 1)] {
+                next -= 1
+            }
+            if next == low {
+                return
+            }
+            next -= 1
+            h.locs[i] = machine.Reg(next)
+        }
+    }
+}

@@ -54,7 +54,8 @@ type Limits {
     opaque: bool,
     worth: Worth,
     // The constants selection makes at each use.
-    remade: List[bool]
+    remade: List[bool],
+    bank: Bank
 }
 
 // Native selection can hold eleven simultaneous words before spilling.
@@ -70,6 +71,7 @@ fn register_limits(b: ir.Body, mut f: frame.Frame, internal: bool) -> Limits {
         opaque: false,
         worth: Worth(runtime: ir.empty_list(), across: ir.empty_list()),
         remade: ir.empty_list(),
+        bank: no_bank(),
     )
     if !internal {
         return take m
@@ -181,6 +183,9 @@ fn is_direct(callee: ir.Callee) -> bool {
 }
 
 fn available(m: Limits, x: u64, r: u8) -> bool {
+    if !list.is_empty(m.bank.held) && m.bank.held[x] != in_bank(m.bank, r) {
+        return false
+    }
     if !list.is_empty(m.across) && m.across[x] && !machine.preserved(r) {
         return !list.is_empty(m.worth.across)
             && m.worth.across[x] != 0
@@ -548,196 +553,10 @@ pkg fn native_selection_with(
     }
     let (take alloc, take live) = allocation(b, regs, registers, X86Native)?
     let mut h = take alloc
-    if registers {
-        float_homes(b, mut h, false)
-    }
     let saved = native_saves(b, h)
     h.frame = align16(h.frame + list.len(saved) * 8)
     let p = plan(b, h, false, 0, saved, true)?
     Ok((take p, take h, take live))
-}
-
-// Keep the interference colouring, moving eligible intervals to a disjoint
-// bank. A call may destroy the entire bank. Only arithmetic and comparisons
-// can consume a result before its NaN payload has been canonicalized.
-pkg fn float_homes(b: ir.Body, mut h: Homes, arm: bool) {
-    if list.is_empty(b.calls) || list.is_empty(b.edges) {
-        return
-    }
-    let mut arithmetic = false
-    for k in 0u64 .. list.len(b.insts) {
-        match b.insts[k] {
-            ir.Drop(..) => return,
-            ir.Call(..) => {
-                let Some((op, wide)) = machine.inline_float(b, k) else {
-                    return
-                }
-                if wide && fp_math(op) {
-                    arithmetic = true
-                }
-            }
-            _ => {}
-        }
-    }
-    if !arithmetic {
-        return
-    }
-    let n = list.len(h.locs)
-    let mut fp: List[bool] = ir.empty_list()
-    let mut word: List[bool] = ir.empty_list()
-    let mut constant: List[bool] = ir.empty_list()
-    ir.fill(mut fp, n, false)
-    ir.fill(mut word, n, false)
-    ir.fill(mut constant, n, false)
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    for k in 0u64 .. list.len(b.insts) {
-        if let ir.Const(result: r, ..) = b.insts[k] {
-            constant[ir.value_name(r)] = true
-            continue
-        }
-        ir.clear(mut uses)
-        ir.clear(mut defs)
-        ir.operands(b, b.insts[k], mut uses, mut defs)
-        if let Some((op, true)) = machine.inline_float(b, k) {
-            if fp_math(op) || op == machine.FEq || op == machine.FLt || op == machine.FLe {
-                for x in uses {
-                    fp[x] = true
-                }
-                if fp_math(op) {
-                    fp[defs[0]] = true
-                } else {
-                    word[defs[0]] = true
-                }
-                continue
-            }
-        }
-        for x in uses {
-            word[x] = true
-        }
-        for x in defs {
-            word[x] = true
-        }
-    }
-    for t in 0u64 .. list.len(b.blocks) {
-        if t == 0 {
-            for j in 0u64 .. int.widen(b.blocks[t].params.len) {
-                word[ir.value_name(ir.param(b, t, j))] = true
-            }
-        }
-        match b.blocks[t].term {
-            ir.Jump(..) => {}
-            ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
-                word[ir.value_name(v)] = true
-            }
-            _ => {
-                ir.clear(mut uses)
-                ir.terminator_uses(b, t, mut uses)
-                for x in uses {
-                    word[x] = true
-                }
-            }
-        }
-    }
-    for i in 0u64 .. n {
-        if let machine.Slot(_) = h.locs[i] && !constant[i] {
-            word[i] = true
-        }
-    }
-    // A word consumer of a block parameter observes every incoming value.
-    // Keep slot transfers on the ordinary parallel-move path as well.
-    let mut changed = true
-    while changed {
-        changed = false
-        for e in b.edges {
-            let t: u64 = int.widen(e.target.id)
-            for j in 0u64 .. int.widen(e.args.len) {
-                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                let to = ir.value_name(ir.param(b, t, j))
-                if constant[from] && !word[from] {
-                    word[from] = true
-                    changed = true
-                }
-                if let machine.Slot(_) = h.locs[from] && !word[to] {
-                    word[to] = true
-                    changed = true
-                }
-                if !word[from] && (word[to] || !fp[to]) {
-                    word[from] = true
-                    changed = true
-                }
-            }
-        }
-    }
-    let mut lifted: List[u64] = ir.empty_list()
-    for i in 0u64 .. n {
-        if !fp[i] || word[i] {
-            continue
-        }
-        if constant[i] {
-            ir.push(mut lifted, i)
-            continue
-        }
-        let machine.Reg(r) = h.locs[i] else {
-            continue
-        }
-        // XMM0/1 and v0..7 are scratch. v8..15 are callee-saved.
-        let id = if arm {
-            32u8 + (r - 12)
-        } else if r < 4 {
-            18u8 + r
-        } else {
-            16u8 + r
-        }
-        h.locs[i] = machine.Reg(id)
-    }
-    lift(b, mut h, lifted, arm)
-}
-
-// A constant read only by double arithmetic and comparisons takes a float register
-// no other value uses, set once on entry, while one is free, innermost loops first.
-fn lift(b: ir.Body, mut h: Homes, lifted: List[u64], arm: bool) {
-    let depths = loop_depths(b)
-    let mut deep: List[u64] = ir.empty_list()
-    ir.fill(mut deep, list.len(h.locs), 0)
-    for t in 0u64 .. list.len(b.blocks) {
-        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Const(result: r, ..) = b.insts[k] {
-                deep[ir.value_name(r)] = depths[t]
-            }
-        }
-    }
-    let (low, high): (u8, u8) = if arm {
-        (32, 48)
-    } else {
-        (18, 32)
-    }
-    let mut used: Inline[bool, 48] = [false; 48]
-    for loc in h.locs {
-        if let machine.Reg(r) = loc && r >= low {
-            used[int.widen(r)] = true
-        }
-    }
-    let mut next = high
-    for d in 0u64 .. 64 {
-        for i in lifted {
-            if deep[i] != 63 - d {
-                continue
-            }
-            while next > low && used[int.widen(next - 1)] {
-                next -= 1
-            }
-            if next == low {
-                return
-            }
-            next -= 1
-            h.locs[i] = machine.Reg(next)
-        }
-    }
-}
-
-fn fp_math(op: machine.FloatOp) -> bool {
-    op == machine.FAdd || op == machine.FSub || op == machine.FMul || op == machine.FDiv
 }
 
 // A final commutative operation can overwrite the preceding call's result
@@ -861,7 +680,10 @@ fn float_ops(
         return
     }
     let r = ir.value_name(b.pool[int.widen(row.results.start)])
-    let dst = data_reg(h.locs[r])
+    let dst = match h.locs[r] {
+        machine.Reg(x) if bank_result(op) => x,
+        at => data_reg(at),
+    }
     ir.push(mut ops, machine.Float(op: op, wide: wide, dst: dst, left: left, right: right))
     define_reg(mut ops, h, r, dst)
 }

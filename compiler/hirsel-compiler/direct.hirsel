@@ -735,14 +735,18 @@ pkg fn allocation(
     if !is_arm {
         remake_constants(b, f, mut live, mut limits)
     }
+    if !list.is_empty(regs) && (internal || is_arm) {
+        limits.bank = float_bank(b, f, live, is_arm)
+    }
+    let pool = bank_registers(regs, limits.bank)
     let starts = slot_starts(b)
     let spans = allocation_spans(b, live, limits, internal, is_arm, mut f)
     let status = f.size
     let hints = edge_preferences(b, names, coalesce)
     let mut homes = if names > COLOR_LIMIT {
-        allocate_sparse(take spans, live, f, regs, take starts, status, hints, limits)
+        allocate_sparse(take spans, live, f, pool, take starts, status, hints, limits)
     } else {
-        allocate_dense(b, live, f, regs, take starts, status, hints, limits)
+        allocate_dense(b, live, f, pool, take starts, status, hints, limits)
     }
     if internal {
         if b.task_base != 0 {
@@ -763,6 +767,7 @@ pkg fn allocation(
             return Error(Liveness)
         }
     }
+    lift(b, limits.bank, mut homes)
     Ok((take homes, take live))
 }
 
@@ -838,16 +843,17 @@ fn parallel_moves(
 }
 
 pub fn transfer(mut ops: List[machine.Op], dst: machine.Loc, src: machine.Loc) {
-    match (dst, src) {
-        (machine.Slot(_), machine.Slot(_)) => {
-            ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: src))
-            ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(machine.R10)))
-        }
-        _ => {
-            if dst != src {
-                ir.push(mut ops, machine.Move(dst: dst, src: src))
-            }
-        }
+    // Only the general registers reach a frame slot.
+    let through = match (dst, src) {
+        (machine.Slot(_), machine.Slot(_)) => true,
+        (machine.Slot(_), machine.Reg(r)) | (machine.Reg(r), machine.Slot(_)) => r >= 16,
+        _ => false,
+    }
+    if through {
+        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.R10), src: src))
+        ir.push(mut ops, machine.Move(dst: dst, src: machine.Reg(machine.R10)))
+    } else if dst != src {
+        ir.push(mut ops, machine.Move(dst: dst, src: src))
     }
 }
 
@@ -949,7 +955,9 @@ type Builder {
     step_out: u32,
     // The comparisons whose block's branch tests their flags.
     fused: List[bool],
-    consts: List[Option[u64]]
+    consts: List[Option[u64]],
+    // Whether the float bank keeps its constants from entry.
+    kept: bool
 }
 
 pkg fn body_consts(b: ir.Body) -> List[Option[u64]] {
@@ -1006,10 +1014,17 @@ fn load_expect(mut ops: List[machine.Op], reg: u8, at: machine.Loc, name: u64) {
     ir.push(mut ops, machine.Expect(loc: machine.Reg(reg), name: name))
 }
 
+fn general(at: machine.Loc) -> bool {
+    match at {
+        machine.Reg(r) => r < 16,
+        machine.Slot(_) => true,
+    }
+}
+
 fn data_reg(at: machine.Loc) -> u8 {
     match at {
-        machine.Reg(r) => r,
-        machine.Slot(_) => machine.RAX,
+        machine.Reg(r) if r < 16 => r,
+        _ => machine.RAX,
     }
 }
 
@@ -1139,10 +1154,13 @@ fn inst_ops(
     match b.insts[k] {
         ir.Const(result: r, bits: bits) => {
             let name = ir.value_name(r)
-            let dst = data_reg(h.locs[name])
-            if dst < 16 {
-                ir.push(mut ops, machine.Imm(dst: dst, bits: bits))
+            let at = h.locs[name]
+            if bl.kept && !general(at) {
+                ir.push(mut ops, machine.Define(loc: at, name: name))
+                return Ok(())
             }
+            let dst = data_reg(at)
+            ir.push(mut ops, machine.Imm(dst: dst, bits: bits))
             define_reg(mut ops, h, name, dst)
         }
         ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
@@ -2035,6 +2053,7 @@ fn plan(
         step_out: step_out,
         fused: fused_compares(b),
         consts: body_consts(b),
+        kept: bank_kept(b, false),
     )
     let mut blocks: List[machine.MBlock] = list.with_capacity(next + 1)
     let mut params: List[ir.Range] = list.with_capacity(n)
@@ -2072,8 +2091,11 @@ fn plan(
         ir.push(mut src, machine.Reg(machine.arg_reg(p)))
     }
     parallel(mut ops, take dst, take src)
-    // A float register holding a constant is set once, here.
+    // A float register holding a constant for the whole body is set once, here.
     for k in 0u64 .. list.len(b.insts) {
+        if !bl.kept {
+            break
+        }
         let ir.Const(result: r, bits: bits) = b.insts[k] else {
             continue
         }

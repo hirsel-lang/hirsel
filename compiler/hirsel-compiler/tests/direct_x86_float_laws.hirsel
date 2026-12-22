@@ -515,46 +515,62 @@ fn direct_x86_plan_check_refuses_float_operands_out_of_order() -> Result[(), ()]
 }
 
 @test
-fn x86_double_homes_keep_aliases_and_canonicalize_word_results() {
+fn x86_float_homes_keep_aliases_and_canonicalize_word_results() {
     let mut regs: List[u64] = []
     list.fill(mut regs, 32, 0)
-    for op in [
-        machine.FAdd,
-        machine.FSub,
-        machine.FMul,
-        machine.FDiv,
-        machine.FEq,
-        machine.FLt,
-        machine.FLe,
-    ] {
-        for l in [3u8, 19u8, 30u8] {
-            for r in [9u8, 19u8, 31u8] {
-                for d in [3u8, 9u8, 19u8, 30u8, 31u8] {
-                    if d >= 16 && (op == machine.FEq || op == machine.FLt || op == machine.FLe) {
-                        continue
-                    }
-                    let (code, _) = x86_64.float_code(op, true, d, l, r)
-                    let _ = decoded(code)
-                    for bits in [
-                        float.to_bits64(6.0),
-                        0x8000000000000000u64,
-                        0xFFF8000000000123u64,
-                    ] {
-                        regs[int.widen(l)] = bits
-                        if r != l {
-                            regs[int.widen(r)] = float.to_bits64(2.0)
+    for wide in [false, true] {
+        let (six, two, negative, payload) = if wide {
+            (
+                float.to_bits64(6.0),
+                float.to_bits64(2.0),
+                0x8000000000000000u64,
+                0xFFF8000000000123u64,
+            )
+        } else {
+            (0x40C00000u64, 0x40000000u64, 0x80000000u64, 0xFFC00123u64)
+        }
+        for op in [
+            machine.FAdd,
+            machine.FSub,
+            machine.FMul,
+            machine.FDiv,
+            machine.FSqrt,
+            machine.FWiden,
+            machine.FNarrow,
+            machine.FEq,
+            machine.FLt,
+            machine.FLe,
+        ] {
+            if op == machine.FWiden && wide || op == machine.FNarrow && !wide {
+                continue
+            }
+            let out = op == machine.FWiden || wide && op != machine.FNarrow
+            for l in [3u8, 19u8, 30u8] {
+                for r in [9u8, 19u8, 31u8] {
+                    for d in [3u8, 9u8, 19u8, 30u8, 31u8] {
+                        if d >= 16
+                            && (op == machine.FEq || op == machine.FLt || op == machine.FLe) {
+                            continue
                         }
-                        let want = xf_want(op, true, bits, regs[int.widen(r)])
-                        let ran = xf_run(code, regs)
-                        if d < 16 {
-                            assert(ran.regs[int.widen(d)] == want)
-                        } else {
-                            let got = ran.xmm[int.widen(d - 16)]
-                            assert(got == want || fp_nan(true, got) && fp_nan(true, want))
-                        }
-                        for k in 18u64 .. 32 {
-                            if k != int.widen(d) {
-                                assert(ran.xmm[k - 16] == regs[k])
+                        let (code, _) = x86_64.float_code(op, wide, d, l, r)
+                        let _ = decoded(code)
+                        for bits in [six, negative, payload] {
+                            regs[int.widen(l)] = bits
+                            if r != l {
+                                regs[int.widen(r)] = two
+                            }
+                            let want = xf_want(op, wide, bits, regs[int.widen(r)])
+                            let ran = xf_run(code, regs)
+                            if d < 16 {
+                                assert(ran.regs[int.widen(d)] == want)
+                            } else {
+                                let got = xf_low(out, ran.xmm[int.widen(d - 16)])
+                                assert(got == want || fp_nan(out, got) && fp_nan(out, want))
+                            }
+                            for k in 18u64 .. 32 {
+                                if k != int.widen(d) {
+                                    assert(ran.xmm[k - 16] == regs[k])
+                                }
                             }
                         }
                     }
@@ -735,4 +751,131 @@ fn double_homes_preserve_observable_bits_and_call_boundaries() {
             assert(r < 32)
         }
     }
+}
+
+fn bank_glide(x: f32, k: f32, n: u64) -> f32 {
+    let mut y = x
+    let mut s: f32 = 0.0
+    for _ in 0u64 .. n {
+        y = (1.0 - k) * y + k * (y * y)
+        let t = y - x
+        s = s + t * t
+        if float.lt(8.0, s) {
+            s = 8.0
+        }
+    }
+    s
+}
+
+fn bank_across(x: f32, k: f32, n: u64) -> f32 {
+    let a = x * k + x
+    let mut s: f32 = 0.0
+    for i in 0u64 .. n {
+        let j: f32 = float.from_int(bank_stir(i))
+        s = (s * k + a) * k + j * a
+    }
+    s * s
+}
+
+fn bank_mixed(x: f32, k: f32, n: u64) -> f32 {
+    let mut w: f64 = float.widen(x)
+    let mut last = x
+    for _ in 0u64 .. n {
+        w = float.sqrt(w * w + float.widen(k))
+        last = float.narrow(w) * k
+    }
+    last
+}
+
+fn bank_stir(i: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(i, 3), 1)
+}
+
+@test
+fn single_float_homes_compute_what_the_host_computes_around_calls() {
+    let bodies = rv_simplified(cost_bodies(
+        #|fn glide(x: f32, k: f32, n: u64) -> f32 {
+        #|    let mut y = x
+        #|    let mut s: f32 = 0.0
+        #|    for _ in 0u64 .. n {
+        #|        y = (1.0 - k) * y + k * (y * y)
+        #|        let t = y - x
+        #|        s = s + t * t
+        #|        if float.lt(8.0, s) {
+        #|            s = 8.0
+        #|        }
+        #|    }
+        #|    s
+        #|}
+        #|fn across(x: f32, k: f32, n: u64) -> f32 {
+        #|    let a = x * k + x
+        #|    let mut s: f32 = 0.0
+        #|    for i in 0u64 .. n {
+        #|        let j: f32 = float.from_int(stir(i))
+        #|        s = (s * k + a) * k + j * a
+        #|    }
+        #|    s * s
+        #|}
+        #|fn mixed(x: f32, k: f32, n: u64) -> f32 {
+        #|    let mut w: f64 = float.widen(x)
+        #|    let mut last = x
+        #|    for _ in 0u64 .. n {
+        #|        w = float.sqrt(w * w + float.widen(k))
+        #|        last = float.narrow(w) * k
+        #|    }
+        #|    last
+        #|}
+        #|fn stir(i: u64) -> u64 { int.wrapping_add(int.wrapping_mul(i, 3), 1) }
+        #|
+        ,
+    ))
+    let stir = result.unwrap(direct_aarch64.encode(arm_plan_of(bodies[3]), 3, 0))
+    let inputs: List[
+        (u64, u64),
+    ] = [
+        (0x3F800000, 0x3E800000),
+        (0xC0400000, 0x3F400000),
+        (0x40A00000, 0xBF000000),
+        (0x7F7FFFFF, 0x3F800000),
+        (0x7FC00000, 0x3E800000),
+        (0x3F800000, 0x7F800000),
+    ]
+    for i in 0u64 .. 3 {
+        let b = view bodies[i]
+        let arm = arm_plan_of(b)
+        assert(direct_check.arm_plan(b, arm) == Ok(()))
+        assert(banked(arm.homes, 32))
+        let (plan, _) = native_test_plan(b)
+        assert(banked(plan.homes, 18))
+        let link = clean([result.unwrap(direct_aarch64.encode(arm, ir.narrow(i), 0)), clone(stir)])
+        let plans = x86_selections(b)
+        for (x, k) in inputs {
+            for n in [0u64, 1u64, 7u64] {
+                let (fx, fk) = (host_single(x), host_single(k))
+                let want = fp_bits32(
+                    if i == 0 {
+                        bank_glide(fx, fk, n)
+                    } else if i == 1 {
+                        bank_across(fx, fk, n)
+                    } else {
+                        bank_mixed(fx, fk, n)
+                    },
+                )
+                let ran = returned(execute(link.image, link.starts[0], [x, k, n], 2000))
+                assert(ran[0] == want && ran[1] == 0)
+                for p in plans {
+                    assert(x86_run(p, [x, k, n]) == (want, 0))
+                }
+            }
+        }
+    }
+}
+
+fn banked(homes: List[machine.Loc], first: u8) -> bool {
+    for loc in homes {
+        if let machine.Reg(r) = loc && r >= first {
+            return true
+        }
+    }
+    false
 }

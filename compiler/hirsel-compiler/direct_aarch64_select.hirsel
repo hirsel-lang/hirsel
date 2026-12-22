@@ -24,12 +24,7 @@ fn arm_allocation(
     b: ir.Body,
     convention: direct.Convention,
 ) -> Result[(direct.Homes, liveness.Live), direct.SelectError] {
-    let (
-        take mut h,
-        take live,
-    ) = direct.allocation(b, pool(), convention == direct.ArmNative, convention)?
-    direct.float_homes(b, mut h, true)
-    Ok((take h, take live))
+    direct.allocation(b, pool(), convention == direct.ArmNative, convention)
 }
 
 type Sel {
@@ -39,7 +34,9 @@ type Sel {
     edge_mb: List[u64],
     fail_mb: List[u64],
     exit: u64,
-    fused: List[bool]
+    fused: List[bool],
+    // Whether the float bank keeps its constants from entry.
+    kept: bool
 }
 
 fn constants(b: ir.Body) -> List[Option[u64]] {
@@ -170,13 +167,14 @@ fn operand(mut ops: List[Op], s: Sel, scratch: u8, name: u64) -> u8 {
 
 fn destination(s: Sel, name: u64) -> u8 {
     match home(s, name) {
-        machine.Reg(r) => r,
-        machine.Slot(_) => T0,
+        machine.Reg(r) if r < 32 => r,
+        _ => T0,
     }
 }
 
 fn store_to(mut ops: List[Op], s: Sel, name: u64, reg: u8) {
     match home(s, name) {
+        machine.Reg(r) if r >= 32 => emit(mut ops, to_bank(r - 16, reg)),
         machine.Reg(r) => if r != reg {
             emit(mut ops, aarch64.mov(r, reg))
         },
@@ -282,40 +280,81 @@ fn spill_pair(mut ops: List[Op], insns: List[aarch64.Insn], at: u64) -> Option[u
     Some(end)
 }
 
-// The FP destinations can read general registers but the reverse is
-// excluded by allocation. Schedule them before changing any word home.
-fn fp_transfers(mut ops: List[Op], take dst: List[machine.Loc], take src: List[machine.Loc]) {
+fn to_bank(rd: u8, rn: u8) -> aarch64.Insn {
+    aarch64.FInt(op: aarch64.FmovFromGen, width: aarch64.X64, prec: aarch64.F64, rd: rd, rn: rn)
+}
+
+fn bank_copy(rd: u8, rn: u8) -> aarch64.Insn {
+    aarch64.FUnary(op: aarch64.Fmov, prec: aarch64.F64, rd: rd, rn: rn)
+}
+
+// Transfers in which a float register is a source or a destination. The mover breaks a cycle
+// through r11, which is v7 when every destination is a float register, and reaches a frame
+// slot through r10.
+fn bank_transfers(
+    mut ops: List[Op],
+    frame: u64,
+    take dst: List[machine.Loc],
+    take src: List[machine.Loc],
+    floats: bool,
+) {
     let mut moves: List[machine.Op] = ir.empty_list()
     direct.parallel(mut moves, take dst, take src)
     for m in moves {
-        let machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) = m else {
-            fail("invalid float edge")
-        }
-        // The parallel mover reserves r11 to break cycles. Use v7 here.
-        let rd = if d == machine.R11 {
-            7u8
-        } else {
-            d - 16
-        }
-        if r >= 32 || r == machine.R11 {
-            let rn = if r == machine.R11 {
-                7u8
-            } else {
-                r - 16
+        match m {
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) => {
+                let into = d >= 32 || floats && d == machine.R11
+                let from = r >= 32 || floats && r == machine.R11
+                let rd = if !into {
+                    d
+                } else if d == machine.R11 {
+                    7
+                } else {
+                    d - 16
+                }
+                let rn = if !from {
+                    r
+                } else if r == machine.R11 {
+                    7
+                } else {
+                    r - 16
+                }
+                emit(
+                    mut ops,
+                    if into && from {
+                        bank_copy(rd, rn)
+                    } else if into {
+                        to_bank(rd, rn)
+                    } else if from {
+                        aarch64.FInt(
+                            op: aarch64.FmovToGen,
+                            width: aarch64.X64,
+                            prec: aarch64.F64,
+                            rd: rd,
+                            rn: rn,
+                        )
+                    } else {
+                        aarch64.mov(rd, rn)
+                    },
+                )
             }
-            emit(mut ops, aarch64.FUnary(op: aarch64.Fmov, prec: aarch64.F64, rd: rd, rn: rn))
-        } else {
-            emit(
-                mut ops,
-                aarch64.FInt(
-                    op: aarch64.FmovFromGen,
-                    width: aarch64.X64,
-                    prec: aarch64.F64,
-                    rd: rd,
-                    rn: r,
-                ),
-            )
+            machine.Move(
+                dst: machine.Reg(d),
+                src: machine.Slot(off),
+            ) => access(mut ops, aarch64.Load, d, sp_offset(frame, off)),
+            machine.Move(
+                dst: machine.Slot(off),
+                src: machine.Reg(r),
+            ) => access(mut ops, aarch64.Store, r, sp_offset(frame, off)),
+            _ => fail("invalid float edge"),
         }
+    }
+}
+
+fn floating(at: machine.Loc) -> bool {
+    match at {
+        machine.Reg(r) => r >= 32,
+        machine.Slot(_) => false,
     }
 }
 
@@ -330,7 +369,13 @@ fn transfers(
     let mut fd: List[machine.Loc] = ir.empty_list()
     let mut fs: List[machine.Loc] = ir.empty_list()
     for i in 0u64 .. list.len(dst) {
-        if let machine.Reg(r) = dst[i] && r >= 32 {
+        if floating(src[i]) && !floating(dst[i]) {
+            bank_transfers(mut ops, frame, clone(dst), clone(src), false)
+            return Ok(())
+        }
+    }
+    for i in 0u64 .. list.len(dst) {
+        if floating(dst[i]) {
             ir.push(mut fd, dst[i])
             ir.push(mut fs, src[i])
             continue
@@ -339,7 +384,8 @@ fn transfers(
         ir.push(mut f, loc(frame, src[i]))
     }
     if !list.is_empty(fd) {
-        fp_transfers(mut ops, take fd, take fs)
+        // They read word homes the other transfers may change.
+        bank_transfers(mut ops, frame, take fd, take fs, true)
     }
     let insns = aarch64.transfers(d, f) ?=> Moves
     let mut i = 0u64
@@ -802,12 +848,16 @@ fn float_call(
     }
     let mut inputs: Inline[u8, 3] = [0, 1, 2]
     for i in 0u64 .. list.len(args) {
+        let ft: u8 = ir.narrow(i)
         if let machine.Reg(reg) = home(s, args[i]) && reg >= 32 {
-            inputs[i] = reg - 16
+            if in_place(f.kind) {
+                inputs[i] = reg - 16
+            } else {
+                emit(mut ops, bank_copy(ft, reg - 16))
+            }
             ir.push(mut ops, Expect(loc: machine.Reg(reg), name: args[i]))
             continue
         }
-        let ft: u8 = ir.narrow(i)
         float_operand(mut ops, mut pool, s, args[i], p, ft, temps[i])
     }
     let compared = match f.kind {
@@ -826,35 +876,43 @@ fn float_call(
         return Ok(())
     }
     let mut out = p
+    let rd = match home(s, r) {
+        machine.Reg(reg) if reg >= 32 && in_place(f.kind) => reg - 16,
+        _ => 0u8,
+    }
     match f.kind {
         Arith(op) => {
-            let rd = match home(s, r) {
-                machine.Reg(reg) if reg >= 32 => reg - 16,
-                _ => 0u8,
-            }
             emit(mut ops, aarch64.FArith(op: op, prec: p, rd: rd, rn: inputs[0], rm: inputs[1]))
-            if rd != 0 {
-                ir.push(mut ops, Define(loc: home(s, r), name: r))
-                return Ok(())
-            }
         }
         Minimum => extremum(mut ops, p, false),
         Maximum => extremum(mut ops, p, true),
         MulAdd => emit(mut ops, aarch64.FMadd(prec: p, rd: 0, rn: 0, rm: 1, ra: 2)),
-        Unary(op) => emit(mut ops, aarch64.FUnary(op: op, prec: p, rd: 0, rn: 0)),
+        Unary(op) => emit(mut ops, aarch64.FUnary(op: op, prec: p, rd: rd, rn: inputs[0])),
         Widen => {
             out = aarch64.F64
-            emit(mut ops, aarch64.FConvert(to: out, rd: 0, rn: 0))
+            emit(mut ops, aarch64.FConvert(to: out, rd: rd, rn: inputs[0]))
         }
         Narrow => {
             out = aarch64.F32
-            emit(mut ops, aarch64.FConvert(to: out, rd: 0, rn: 0))
+            emit(mut ops, aarch64.FConvert(to: out, rd: rd, rn: inputs[0]))
         }
         _ => {}
+    }
+    if rd != 0 {
+        ir.push(mut ops, Define(loc: home(s, r), name: r))
+        return Ok(())
     }
     canonical(mut ops, out)
     float_result(mut ops, s, r, out)
     Ok(())
+}
+
+// The operations that read and write any float register.
+fn in_place(kind: FloatKind) -> bool {
+    match kind {
+        Arith(_) | Unary(_) | Equal | Less | LessEqual | Widen | Narrow => true,
+        _ => false,
+    }
 }
 
 // The lesser or the greater of t0 and t1 into t0.
@@ -914,9 +972,9 @@ fn inst_ops(
         ir.Const(result: r, bits: bits) => {
             let name = ir.value_name(r)
             match home(s, name) {
-                machine.Reg(h) if h >= 32 => {}
-                machine.Reg(h) => value(mut ops, mut pool, h, bits)?,
-                machine.Slot(_) => {
+                machine.Reg(h) if h >= 32 && s.kept => {}
+                machine.Reg(h) if h < 32 => value(mut ops, mut pool, h, bits)?,
+                _ => {
                     value(mut ops, mut pool, T0, bits)?
                     store_to(mut ops, s, name, T0)
                 }
@@ -1701,6 +1759,7 @@ fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Nativ
         fail_mb: take fail_mb,
         exit: next,
         fused: direct.fused_compares(b),
+        kept: direct.bank_kept(b, true),
     )
     let frame = s.homes.frame
     let mut blocks: List[Block] = ir.empty_list()
