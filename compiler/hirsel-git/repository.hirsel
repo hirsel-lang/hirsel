@@ -35,13 +35,28 @@ fn text(d: Dir, path: String) -> Result[Option[String], String] waits {
     }
 }
 
+const HEX_DIGIT: Inline[u8, 256] = hex_digit_table()
+
+fn hex_digit_table() -> Inline[u8, 256] noalloc {
+    let mut digits: Inline[u8, 256] = [255; 256]
+    for i in 0u64 .. 256 {
+        let byte = int.narrow::[u64, u8](i)
+        digits[byte] = std.hex.digit(byte)
+    }
+    digits
+}
+
 fn oid(width: u64, value: String) -> bool {
-    if string.byte_len(value) != width * 2 {
+    oid_bytes(width, string.as_bytes(value))
+}
+
+fn oid_bytes(width: u64, raw: Bytes) -> bool noalloc {
+    if list.len(raw) != width * 2 {
         return false
     }
     let mut digits = 0u8
-    for byte in string.as_bytes(value) {
-        digits |= std.hex.digit(byte)
+    for byte in raw {
+        digits |= HEX_DIGIT[byte]
     }
     digits <= 15
 }
@@ -65,13 +80,18 @@ fn ref_forbidden() -> Inline[u8, 256] noalloc {
 }
 
 pub fn valid_ref(name: String) -> bool {
-    if !string.starts_with(name, "refs/") {
+    valid_ref_bytes(string.as_bytes(name))
+}
+
+fn valid_ref_bytes(raw: Bytes) -> bool {
+    if !list.starts_with(raw, b"refs/") {
         return false
     }
-    let raw = string.as_bytes(name)
+    let mut high = 0u8
     let mut previous = b'/'
     for i in 5u64 .. list.len(raw) {
         let b = raw[i]
+        high |= b
         if REF_FORBIDDEN[b] != 0 {
             return false
         }
@@ -83,7 +103,10 @@ pub fn valid_ref(name: String) -> bool {
         }
         previous = b
     }
-    previous != b'/' && previous != b'.' && !string.ends_with(name, ".lock")
+    previous != b'/'
+        && previous != b'.'
+        && !list.ends_with(raw, b".lock")
+        && (high < 128 || string.is_utf8(raw))
 }
 
 fn private_ref(name: String) -> bool {
@@ -95,18 +118,18 @@ fn private_ref(name: String) -> bool {
 
 type PackedRefs {
     version: Option[(u64, u64, i64)],
-    raw: String,
+    raw: Bytes,
     entries: List[(u64, u64)],
 }
 
 fn packed_name(rows: PackedRefs, i: u64) -> View[String] in rows {
     let (a, b) = rows.entries[i]
-    string.slice(rows.raw, a, b)
+    option.unwrap(string.view_utf8(list.slice(rows.raw, a, b)))
 }
 
 fn packed_hex(rows: PackedRefs, width: u64, i: u64) -> View[String] in rows {
     let end = rows.entries[i].0 - 1
-    string.slice(rows.raw, end - 2 * width, end)
+    option.unwrap(string.view_utf8(list.slice(rows.raw, end - 2 * width, end)))
 }
 
 fn packed_start(rows: PackedRefs, name: String) -> u64 {
@@ -114,7 +137,8 @@ fn packed_start(rows: PackedRefs, name: String) -> u64 {
     let mut hi = list.len(rows.entries)
     while lo < hi {
         let mid = lo + (hi - lo) / 2
-        if order.compare(packed_name(rows, mid), name) == Less {
+        let (a, b) = rows.entries[mid]
+        if list.compare_bytes(list.slice(rows.raw, a, b), string.as_bytes(name)) == Less {
             lo = mid + 1
         } else {
             hi = mid
@@ -145,59 +169,73 @@ fn cached_refs(mut repo: Repository) -> Option[PackedRefs] waits {
 fn packed_refs(repo: Repository) -> Result[PackedRefs, String] waits {
     let version = packed_version(repo.common)?
     let Some((_, size, _)) = version else {
-        return Ok(PackedRefs(version: None, raw: "", entries: []))
+        return Ok(PackedRefs(version: None, raw: [], entries: []))
     }
-    let mut packed = string.new()
-    std.file.read_string_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT)
+    let mut packed: Bytes = []
+    std.file.read_bounded(repo.common, mut packed, "packed-refs", OBJECT_LIMIT)
         ?=> |_| "cannot read Git packed references"
-    if string.byte_len(packed) != size || packed_version(repo.common)? != version {
+    if list.len(packed) != size || packed_version(repo.common)? != version {
         return Error("Git packed references changed while reading")
     }
-    let mut entries: List[
-        (u64, u64),
-    ] = list.with_capacity(string.byte_len(packed) / (repo.width * 2 + 8))
+    let digits = repo.width * 2
+    let mut entries: List[(u64, u64)] = list.with_capacity(size / (digits + 8))
     let mut at = 0u64
     let mut peelable = false
     let mut sorted = true
-    while let Some((line, next)) = string.next_line(packed, at) {
+    while at < size {
         let start = at
-        at = next
-        if string.starts_with(line, "#") {
+        let mut end = option.unwrap_or(std.list.find_byte(packed, start, size, b'\n'), size)
+        at = end
+        if end < size {
+            at += 1
+            if end > start && packed[end - 1] == b'\r' {
+                end -= 1
+            }
+        }
+        if packed[start] == b'#' {
+            if !string.is_utf8(list.slice(packed, start, end)) {
+                return Error("cannot read Git packed references")
+            }
             peelable = false
             continue
         }
-        if let Some(peeled) = string.strip_prefix(line, "^") {
-            if !peelable || !oid(repo.width, peeled) {
+        if packed[start] == b'^' {
+            if !peelable || !oid_bytes(repo.width, list.slice(packed, start + 1, end)) {
                 return Error("invalid peeled Git reference")
             }
             peelable = false
             continue
         }
-        let Some((id, key)) = string.split_once(line, " ") else {
+        if end <= start + digits || packed[start + digits] != b' ' {
             return Error("invalid packed Git reference")
         }
-        if !oid(repo.width, id) || !valid_ref(key) {
-            return Error("invalid packed Git reference \(key)")
+        let offset = start + digits + 1
+        let key = list.slice(packed, offset, end)
+        if !oid_bytes(repo.width, list.slice(packed, start, offset - 1)) || !valid_ref_bytes(key) {
+            let Some(name) = string.view_utf8(key) else {
+                return Error("cannot read Git packed references")
+            }
+            return Error("invalid packed Git reference \(name)")
         }
         if sorted && !list.is_empty(entries) {
             let (a, b) = entries[list.len(entries) - 1]
-            sorted = order.compare(string.slice(packed, a, b), key) == Less
+            sorted = list.compare_bytes(list.slice(packed, a, b), key) == Less
         }
-        list.push(mut entries, (start + repo.width * 2 + 1, start + string.byte_len(line)))
+        list.push(mut entries, (offset, end))
         peelable = true
     }
     if !sorted {
         list.sort_stable(
             mut entries,
             scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
-                order.compare(string.slice(packed, a.0, a.1), string.slice(packed, b.0, b.1))
+                list.compare_bytes(list.slice(packed, a.0, a.1), list.slice(packed, b.0, b.1))
             },
         )
         for i in 1u64 .. list.len(entries) {
             let (a, b) = entries[i - 1]
             let (c, d) = entries[i]
-            let key = string.slice(packed, c, d)
-            if string.slice(packed, a, b) == key {
+            if list.slice(packed, a, b) == list.slice(packed, c, d) {
+                let key = option.unwrap(string.view_utf8(list.slice(packed, c, d)))
                 return Error("invalid packed Git reference \(key)")
             }
         }
