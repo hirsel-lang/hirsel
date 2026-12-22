@@ -1,6 +1,6 @@
 # Git process measurements
 
-Build `compiler/hirsel-git-cli` and `tools/perf/git` with `hirsel build PACKAGE --release -o OUTPUT` into separate executables. The second program prepares inputs and verifies outputs outside the timed interval. Its `reach` operation is timed separately for the two internal helper workloads. The catalog rows under `suites/git` are manual comparisons. Keep a separate series per host, CPU, kit, reader version and physical input. The metadata reader verifies complete objects. This work does not measure a retained library handle or a header-only read.
+Build `compiler/hirsel-git-cli` and `tools/perf/git` with `hirsel build PACKAGE --release -o OUTPUT` into separate executables. The second program prepares inputs and verifies outputs outside the timed interval. Its `reach` operation is timed separately for the two internal helper workloads. The catalog rows under `suites/git` are manual comparisons. Keep a separate series per host, CPU, kit, reader version and physical input. Metadata reads stop at object headers and delta sizes in both clients. This work does not measure a retained library handle.
 
 ## Enumeration
 

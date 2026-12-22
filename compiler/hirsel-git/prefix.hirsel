@@ -1,0 +1,418 @@
+// Decodes the first bytes of a zlib stream and stops. Nothing after them is checked.
+pub type Fault: key + send = Truncated | Corrupt | Long
+
+type Bits {
+    data: u64,
+    count: u64,
+    at: u64,
+}
+
+fn refill(mut b: Bits, input: Bytes) noalloc {
+    if b.at + 8 <= list.len(input) {
+        let word: u64 = list.word_le(input, b.at)
+        b.data |= word << b.count
+        b.at += (63 - b.count) / 8
+        b.count |= 56
+        return
+    }
+    while b.count < 56 && b.at < list.len(input) {
+        let byte: u64 = int.widen(input[b.at])
+        b.data |= byte << b.count
+        b.at += 1
+        b.count += 8
+    }
+}
+
+fn bits(mut b: Bits, input: Bytes, n: u64) -> Result[u64, Fault] noalloc {
+    if b.count < n {
+        refill(mut b, input)
+        if b.count < n {
+            return Error(Truncated)
+        }
+    }
+    let value = b.data & ((1u64 << n) - 1)
+    b.data = b.data >> n
+    b.count -= n
+    Ok(value)
+}
+
+// Room for every code length and one block read past the last.
+const LENGTHS: u64 = 352
+
+const ORDER: Inline[u8, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// How many codes have each length, literals first and distances from DISTANCE.
+const DISTANCE: u64 = 16
+
+const FIXED: Inline[
+    u64,
+    32,
+] = [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    24,
+    152,
+    112,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    32,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+]
+
+// Refuses counts that name too many codes, or too few unless a lone one-bit code is allowed.
+fn complete(counts: Inline[u64, 32], start: u64, lone: bool) -> Result[(), Fault] noalloc {
+    let mut left = 1u64
+    let mut total = 0u64
+    for length in 1u64 .. 16 {
+        let here = counts[start + length]
+        left *= 2
+        if here > left {
+            return Error(Corrupt)
+        }
+        left -= here
+        total += here
+    }
+    if total > 0 && left > 0 && !(lone && total == 1 && counts[start + 1] == 1) {
+        return Error(Corrupt)
+    }
+    Ok(())
+}
+
+// Reads one canonical code and returns its length and its rank among codes of that length.
+fn code(
+    mut b: Bits,
+    input: Bytes,
+    counts: Inline[u64, 32],
+    start: u64,
+) -> Result[(u64, u64), Fault] noalloc {
+    if b.count < 15 {
+        refill(mut b, input)
+    }
+    let mut value = 0u64
+    let mut first = 0u64
+    for length in 1u64 .. 16 {
+        if length > b.count {
+            return Error(Truncated)
+        }
+        value = value * 2 + ((b.data >> (length - 1)) & 1)
+        let past = first + counts[start + length]
+        if value < past {
+            b.data = b.data >> length
+            b.count -= length
+            return Ok((length, value - first))
+        }
+        first = past * 2
+    }
+    Error(Corrupt)
+}
+
+// The symbol of the given rank among the code lengths that equal length.
+fn ranked(lengths: Bytes, start: u64, length: u64, rank: u64) -> u64 noalloc {
+    let wanted: Simd[u8, 32] = simd.splat(int.narrow::[u64, u8](length))
+    let mut left = rank
+    let mut i = 0u64
+    while start + i + 32 <= LENGTHS {
+        let block: Simd[u8, 32] = list.lanes(lengths, start + i)
+        let mut found = simd.bitmask(simd.eq(block, wanted))
+        let here: u64 = int.widen(int.count_ones(found))
+        if left < here {
+            while left > 0 {
+                found = found & (found - 1)
+                left -= 1
+            }
+            return i + int.widen::[u32, u64](int.trailing_zeros(found))
+        }
+        left -= here
+        i += 32
+    }
+    LENGTHS
+}
+
+type Codes {
+    lengths: Inline[u8, 352],
+    literals: u64,
+    counts: Inline[u64, 32],
+}
+
+fn dynamic(mut b: Bits, input: Bytes, mut codes: Codes) -> Result[(), Fault] noalloc {
+    let literals = bits(mut b, input, 5)? + 257
+    let distances = bits(mut b, input, 5)? + 1
+    let used = bits(mut b, input, 4)? + 4
+    if literals > 286 || distances > 30 {
+        return Error(Corrupt)
+    }
+    codes.lengths = [0; 352]
+    codes.literals = literals
+    codes.counts = [0; 32]
+    let mut short: Inline[u64, 19] = [0; 19]
+    let mut counts: Inline[u64, 32] = [0; 32]
+    refill(mut b, input)
+    for i in 0u64 .. used {
+        if b.count < 3 {
+            refill(mut b, input)
+            if b.count < 3 {
+                return Error(Truncated)
+            }
+        }
+        let length = b.data & 7
+        b.data = b.data >> 3
+        b.count -= 3
+        short[ORDER[i]] = length
+        counts[length] += 1
+    }
+    complete(counts, 0, false)?
+    let mut next: Inline[u64, 8] = [0; 8]
+    counts[0] = 0
+    for length in 1u64 .. 8 {
+        next[length] = (next[length - 1] + counts[length - 1]) * 2
+    }
+    let mut table: Inline[u8, 128] = [0; 128]
+    for symbol in 0u64 .. 19 {
+        let length = short[symbol]
+        if length > 0 {
+            let mut at = int.reverse_bits(next[length]) >> (64 - length)
+            next[length] += 1
+            let entry: u8 = int.narrow(symbol * 8 + length)
+            let step = 1u64 << length
+            while at < 128 {
+                table[at] = entry
+                at += step
+            }
+        }
+    }
+    let total = literals + distances
+    let mut at = 0u64
+    let mut set = 0u64
+    while at < total {
+        // A code and its repeat count take at most 14 bits.
+        if b.count < 14 {
+            refill(mut b, input)
+        }
+        let entry: u64 = int.widen(table[b.data & 127])
+        let symbol = entry >> 3
+        let mut used = entry & 7
+        if entry == 0 || used > b.count {
+            return Error(
+                if b.count < 7 {
+                    Truncated
+                } else {
+                    Corrupt
+                },
+            )
+        }
+        if symbol < 16 {
+            b.data = b.data >> used
+            b.count -= used
+            codes.lengths[at] = int.narrow(symbol)
+            codes.counts[set + symbol] += 1
+            at += 1
+            if at == literals {
+                set = DISTANCE
+            }
+            continue
+        }
+        let extra = b.data >> used
+        let (width, repeat) = if symbol == 16 {
+            (2u64, 3 + (extra & 3))
+        } else if symbol == 17 {
+            (3u64, 3 + (extra & 7))
+        } else {
+            (7u64, 11 + (extra & 127))
+        }
+        used += width
+        if used > b.count {
+            return Error(Truncated)
+        }
+        b.data = b.data >> used
+        b.count -= used
+        if at + repeat > total || symbol == 16 && at == 0 {
+            return Error(Corrupt)
+        }
+        if symbol == 16 && codes.lengths[at - 1] != 0 {
+            let value = codes.lengths[at - 1]
+            for i in at .. at + repeat {
+                codes.lengths[i] = value
+                let from = if i < literals {
+                    0
+                } else {
+                    DISTANCE
+                }
+                codes.counts[from + int.widen::[u8, u64](value)] += 1
+            }
+        }
+        at += repeat
+        if at >= literals {
+            set = DISTANCE
+        }
+    }
+    if codes.lengths[256] == 0 {
+        return Error(Corrupt)
+    }
+    complete(codes.counts, 0, true)?
+    complete(codes.counts, DISTANCE, true)
+}
+
+fn fixed_symbol(length: u64, rank: u64) -> u64 noalloc {
+    match length {
+        7 => 256 + rank,
+        8 if rank < 144 => rank,
+        8 => 136 + rank,
+        _ => 144 + rank,
+    }
+}
+
+// Counts the bytes below the limit and reports when the last wanted one is written.
+fn emit(mut out: Bytes, byte: u8, most: u64, below: u8, mut stops: u64) -> Result[bool, Fault] {
+    if list.len(out) == most {
+        return Error(Long)
+    }
+    list.push(mut out, byte)
+    if byte < below {
+        stops -= 1
+    }
+    Ok(stops == 0)
+}
+
+fn block(
+    mut b: Bits,
+    input: Bytes,
+    codes: Codes,
+    fixed: bool,
+    mut out: Bytes,
+    most: u64,
+    below: u8,
+    mut stops: u64,
+) -> Result[bool, Fault] {
+    loop {
+        let (length, rank) = code(mut b, input, codes.counts, 0)?
+        let symbol = if fixed {
+            fixed_symbol(length, rank)
+        } else {
+            ranked(inline.as_list(codes.lengths), 0, length, rank)
+        }
+        if symbol < 256 {
+            if emit(mut out, int.narrow(symbol), most, below, mut stops)? {
+                return Ok(true)
+            }
+            continue
+        }
+        if symbol == 256 {
+            return Ok(false)
+        }
+        if symbol > 285 {
+            return Error(Corrupt)
+        }
+        let step = symbol - 257
+        let count = if step < 8 {
+            step + 3
+        } else if step == 28 {
+            258
+        } else {
+            let extra = step / 4 - 1
+            ((4 + step % 4) << extra) + 3 + bits(mut b, input, extra)?
+        }
+        let (far, nth) = code(mut b, input, codes.counts, DISTANCE)?
+        let place = if fixed {
+            nth
+        } else {
+            ranked(inline.as_list(codes.lengths), codes.literals, far, nth)
+        }
+        if place > 29 {
+            return Error(Corrupt)
+        }
+        let distance = if place < 4 {
+            place + 1
+        } else {
+            let extra = (place - 2) / 2
+            ((2 + place % 2) << extra) + 1 + bits(mut b, input, extra)?
+        }
+        if distance > list.len(out) {
+            return Error(Corrupt)
+        }
+        for _ in 0u64 .. count {
+            let byte = out[list.len(out) - distance]
+            if emit(mut out, byte, most, below, mut stops)? {
+                return Ok(true)
+            }
+        }
+    }
+}
+
+/// Appends the start of the zlib stream at start, through the stops-th byte under below.
+/// Refuses a stream that ends first or needs more than most bytes in out.
+pub fn inflate(
+    mut out: Bytes,
+    input: Bytes,
+    start: u64,
+    most: u64,
+    below: u8,
+    stops: u64,
+) -> Result[(), Fault] {
+    let mut b = Bits(data: 0, count: 0, at: start)
+    let method = bits(mut b, input, 8)?
+    let flags = bits(mut b, input, 8)?
+    if method % 16 != 8 || method > 127 || (method * 256 + flags) % 31 != 0 || flags & 32 != 0 {
+        return Error(Corrupt)
+    }
+    let mut left = stops
+    let mut codes = Codes(lengths: [0; 352], literals: 0, counts: [0; 32])
+    loop {
+        let last = bits(mut b, input, 1)? == 1
+        let done = match bits(mut b, input, 2)? {
+            0 => {
+                let _ = bits(mut b, input, b.count % 8)?
+                let size = bits(mut b, input, 16)?
+                if size ^ bits(mut b, input, 16)? != 65535 {
+                    return Error(Corrupt)
+                }
+                let mut ended = false
+                for _ in 0u64 .. size {
+                    let byte: u8 = int.narrow(bits(mut b, input, 8)?)
+                    if emit(mut out, byte, most, below, mut left)? {
+                        ended = true
+                        break
+                    }
+                }
+                ended
+            },
+            1 => {
+                codes.counts = FIXED
+                block(mut b, input, codes, true, mut out, most, below, mut left)?
+            },
+            2 => {
+                dynamic(mut b, input, mut codes)?
+                block(mut b, input, codes, false, mut out, most, below, mut left)?
+            },
+            _ => return Error(Corrupt),
+        }
+        if done {
+            return Ok(())
+        }
+        if last {
+            return Error(Truncated)
+        }
+    }
+}
