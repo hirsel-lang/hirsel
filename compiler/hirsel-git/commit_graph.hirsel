@@ -18,6 +18,7 @@ type Graph {
     layers: List[Layer],
     width: u64,
     levels: List[u64],
+    corrected: List[u64],
     offsets: List[u64],
     edges: List[u64],
 }
@@ -44,10 +45,14 @@ fn position(graph: Graph, key: Bytes) -> Option[u64] {
 }
 
 fn graph_id(graph: Graph, pos: u64) -> String {
-    for layer in graph.layers {
+    layer_id(graph.layers, graph.width, pos)
+}
+
+fn layer_id(layers: List[Layer], width: u64, pos: u64) -> String {
+    for layer in layers {
         if pos < layer.base + layer.count {
-            let start = layer.ids + (pos - layer.base) * graph.width
-            return std.hex.encode_slice(layer.raw, start, start + graph.width)
+            let start = layer.ids + (pos - layer.base) * width
+            return std.hex.encode_slice(layer.raw, start, start + width)
         }
     }
     fail("invalid graph position")
@@ -131,6 +136,21 @@ fn add_layer(
         || count + base >= NO_PARENT {
         return Error("invalid Git commit-graph size")
     }
+    let (
+        dates,
+        dates_end,
+    ) = option.unwrap_or(option.copied(map.get(chunks, 0x47444132)), (0u64, 0u64))
+    let (
+        overflow,
+        overflow_end,
+    ) = option.unwrap_or(option.copied(map.get(chunks, 0x47444f32)), (0u64, 0u64))
+    if dates != 0 && dates_end - dates != count * 4 || (overflow_end - overflow) % 8 != 0 {
+        return Error("invalid Git generation data size")
+    }
+    let use_dates = dates != 0 && list.len(graph.corrected) == base
+    if use_dates {
+        list.reserve(mut graph.corrected, count)
+    }
     list.reserve(mut graph.levels, count)
     list.reserve(mut graph.edges, count)
     list.reserve(mut graph.offsets, count)
@@ -177,6 +197,23 @@ fn add_layer(
             }
             list.push(mut graph.offsets, list.len(graph.edges))
             list.push(mut graph.levels, be32(raw, at + 8) >> 2)
+            if use_dates {
+                let stamp = list.word_be::[u64](raw, at + 8) & 0x3ffffffff
+                let value = be32(raw, dates + i * 4)
+                let delta = if value < EXTRA {
+                    value
+                } else {
+                    let p = overflow + 8 * (value - EXTRA)
+                    if p + 8 > overflow_end {
+                        return Error("invalid Git generation overflow")
+                    }
+                    list.word_be::[u64](raw, p)
+                }
+                if delta > 0xffffffffffffffffu64 - stamp {
+                    return Error("Git corrected commit date overflow")
+                }
+                list.push(mut graph.corrected, stamp + delta)
+            }
             i += 1
         }
     }
@@ -191,6 +228,9 @@ fn add_layer(
                 return Error("invalid Git commit-graph parent")
             }
             level = order.max(level, graph.levels[p] + 1)
+            if use_dates && graph.corrected[p] >= graph.corrected[pos] {
+                return Error("invalid Git corrected commit date")
+            }
         }
         if graph.levels[pos] != level {
             return Error("invalid Git commit-graph generation")
@@ -201,7 +241,14 @@ fn add_layer(
 }
 
 fn read_graph(repo: Repository) -> Result[Graph, String] waits {
-    let mut graph = Graph(layers: [], width: repo.width, levels: [], offsets: [0u64], edges: [])
+    let mut graph = Graph(
+        layers: [],
+        width: repo.width,
+        levels: [],
+        corrected: [],
+        offsets: [0u64],
+        edges: [],
+    )
     let mut raw: Bytes = []
     match std.file.read_bounded(repo.common, mut raw, GRAPH_PATH, OBJECT_LIMIT) {
         Ok(()) => {
@@ -593,6 +640,8 @@ pub fn write_commit_graph(mut repo: Repository, tips: List[object.Id]) -> Result
 }
 
 type History {
+    rank: List[u64],
+    layers: List[Layer],
     offsets: List[u64],
     edges: List[u64],
     base: u64,
@@ -613,6 +662,15 @@ fn intern_commit(
     pos
 }
 
+fn history_index(repo: Repository, roots: Map[String, ()]) -> Option[Graph] waits {
+    if map.len(roots) == 0 {
+        if let Ok(take graph) = read_graph(repo) {
+            return Some(take graph)
+        }
+    }
+    None
+}
+
 fn comparison_history(
     mut repo: Repository,
     revision: String,
@@ -630,12 +688,7 @@ fn comparison_history(
     }
     let (take base_id, _) = commit(mut repo, base_name)?
     let roots = shallow_roots(repo)?
-    let mut indexed: Option[Graph] = None
-    if map.len(roots) == 0 {
-        if let Ok(take graph) = read_graph(repo) {
-            indexed = Some(take graph)
-        }
-    }
+    let indexed = history_index(repo, roots)
     let mut names: List[String] = []
     let mut positions: Map[String, u64] = map.new()
     let base = intern_commit(mut names, mut positions, take base_id)
@@ -658,6 +711,19 @@ fn comparison_history(
             list.push(mut tips, None)
         }
     }
+    history_for(mut repo, roots, mut names, mut positions, base, take tips, take indexed)
+}
+
+fn history_for(
+    mut repo: Repository,
+    roots: Map[String, ()],
+    mut names: List[String],
+    mut positions: Map[String, u64],
+    base: u64,
+    take inputs: List[Option[u64]],
+    take indexed: Option[Graph],
+) -> Result[History, String] waits {
+    let mut tips = take inputs
     if let Some(take graph) = take indexed {
         let mut mapped: List[u64] = []
         for name in names {
@@ -673,8 +739,22 @@ fn comparison_history(
                     tips[i] = Some(mapped[pos])
                 }
             }
-            let Graph(offsets: take offsets, edges: take edges, ..) = take graph
+            let Graph(
+                offsets: take offsets,
+                edges: take edges,
+                layers: take layers,
+                levels: take levels,
+                corrected: take corrected,
+                ..,
+            ) = take graph
+            let rank = if list.len(corrected) == list.len(levels) {
+                take corrected
+            } else {
+                take levels
+            }
             return Ok(History(
+                rank: take rank,
+                layers: take layers,
                 offsets: take offsets,
                 edges: take edges,
                 base: mapped[base],
@@ -706,7 +786,15 @@ fn object_history(
         list.push(mut offsets, list.len(edges))
         i += 1
     }
-    Ok(History(offsets: take offsets, edges: take edges, base, tips: take tips))
+    let rank = object_ranks(offsets, edges)?
+    Ok(History(
+        rank: take rank,
+        layers: [],
+        offsets: take offsets,
+        edges: take edges,
+        base,
+        tips: take tips,
+    ))
 }
 
 // Each word holds one binary place across all tips. A carry advances only
@@ -730,11 +818,11 @@ fn tip_count(places: Inline[u64, 64], tip: u64, bits: u64) -> u64 noalloc {
     value
 }
 
-fn children_first(history: History, mut marks: List[u64]) -> Result[List[u64], String] {
-    let n = list.len(marks)
+fn object_ranks(offsets: List[u64], edges: List[u64]) -> Result[List[u64], String] {
+    let n = list.len(offsets) - 1
+    let mut marks = list.filled(n, 0u64)
     // A parent receives every child's reachability before its own turn.
-    // The child counts are zero again when the ordering is complete.
-    for parent in history.edges {
+    for parent in edges {
         marks[parent] += 1
     }
     let mut walk: List[u64] = list.with_capacity(n)
@@ -748,15 +836,101 @@ fn children_first(history: History, mut marks: List[u64]) -> Result[List[u64], S
             return Error("cyclic Git commit history")
         }
         let pos = walk[i]
-        for at in history.offsets[pos] .. history.offsets[pos + 1] {
-            let parent = history.edges[at]
+        marks[pos] = n - i
+        for at in offsets[pos] .. offsets[pos + 1] {
+            let parent = edges[at]
             marks[parent] -= 1
             if marks[parent] == 0 {
                 list.push(mut walk, parent)
             }
         }
     }
-    Ok(take walk)
+    Ok(take marks)
+}
+
+type Visit: ordered {
+    priority: u64,
+    pos: u64
+}
+
+type Reach {
+    ahead: Inline[u64, 64],
+    behind: Inline[u64, 64],
+    bases: List[u64],
+}
+
+fn paint(history: History, start: u64, width: u64, bases: bool) -> Reach {
+    let mut out = Reach(ahead: [0; 64], behind: [0; 64], bases: [])
+    let base = 1u64 << 63
+    let mask = if bases {
+        1u64
+    } else {
+        (1u64 << width) - 1
+    }
+    let mut marks = list.filled(list.len(history.rank), 0u64)
+    let mut todo: Heap[Visit] = heap.new()
+    let mut live = 1u64
+    marks[history.base] = base
+    heap.push(
+        mut todo,
+        Visit(priority: 0xffffffffffffffffu64 - history.rank[history.base], pos: history.base),
+    )
+    for i in 0u64 .. width {
+        if let Some(pos) = history.tips[start + i] {
+            if marks[pos] == 0 {
+                heap.push(mut todo, Visit(priority: 0xffffffffffffffffu64 - history.rank[pos], pos))
+                live += 1
+            }
+            marks[pos] |= if bases {
+                1u64
+            } else {
+                1u64 << i
+            }
+        }
+    }
+    // Strictly decreasing ranks put every child before its parents. Once all
+    // pending paths descend from a common base, no older commit can contribute.
+    let stale = if bases {
+        base | 3
+    } else {
+        base | mask
+    }
+    if marks[history.base] == stale {
+        live -= 1
+    }
+    while live > 0 {
+        let pos = option.unwrap(heap.pop(mut todo)).pos
+        let mut reached = marks[pos]
+        if reached != stale {
+            live -= 1
+            if bases {
+                if reached == (base | 1) {
+                    list.push(mut out.bases, pos)
+                    reached = stale
+                }
+            } else if reached & base == 0 {
+                count_reachable(mut out.ahead, reached)
+            } else {
+                count_reachable(mut out.behind, mask ^ (reached & mask))
+            }
+        }
+        for at in history.offsets[pos] .. history.offsets[pos + 1] {
+            let parent = history.edges[at]
+            let before = marks[parent]
+            if before == 0 {
+                heap.push(
+                    mut todo,
+                    Visit(priority: 0xffffffffffffffffu64 - history.rank[parent], pos: parent),
+                )
+                live += 1
+            }
+            marks[parent] |= reached
+            if before != stale && marks[parent] == stale {
+                live -= 1
+            }
+        }
+    }
+    take out
 }
 
 pub fn merge_bases(
@@ -775,26 +949,26 @@ pub fn merge_bases(
         list.push(mut tips, Some(pos))
     }
     let roots = shallow_roots(repo)?
-    let history = object_history(mut repo, roots, mut names, mut positions, 0, take tips)?
-    let mut marks = list.filled(list.len(names), 0u64)
-    let walk = children_first(history, mut marks)?
-    marks[0] = 1
-    for i in 1u64 .. list.len(history.tips) {
-        marks[option.unwrap(history.tips[i])] |= 2
-    }
+    let indexed = history_index(repo, roots)
+    let history = history_for(
+        mut repo,
+        roots,
+        mut names,
+        mut positions,
+        0,
+        take tips,
+        take indexed,
+    )?
+    let result = paint(history, 1, list.len(history.tips) - 1, true)
     let mut best: List[(u64, object.Id)] = []
-    for pos in walk {
-        let mut flags = marks[pos]
-        if flags == 3 {
-            let obj = load(mut repo, names[pos])?
-            let stamp = commit_date(obj)?
-            list.push(mut best, (stamp, option.unwrap(object.parse(repo.format, names[pos]))))
-            // A common ancestor of a better base cannot itself be a best base.
-            flags |= 4
+    for pos in result.bases {
+        let name = if list.is_empty(history.layers) {
+            clone(names[pos])
+        } else {
+            layer_id(history.layers, repo.width, pos)
         }
-        for at in history.offsets[pos] .. history.offsets[pos + 1] {
-            marks[history.edges[at]] |= flags
-        }
+        let stamp = commit_date(load(mut repo, name)?)?
+        list.push(mut best, (stamp, option.unwrap(object.parse(repo.format, name))))
     }
     list.sort_stable(
         mut best,
@@ -820,44 +994,18 @@ pub fn ahead_behind(
     if list.is_empty(history.tips) {
         return Ok(take out)
     }
-    let mut marks = list.filled(n, 0u64)
-    let walk = children_first(history, mut marks)?
     let bits: u64 = int.widen(64u32 - int.leading_zeros(n))
-    let base = 1u64 << 63
     let mut start = 0u64
     while start < list.len(history.tips) {
         let width = order.min(63u64, list.len(history.tips) - start)
-        let mask = (1u64 << width) - 1
-        marks[history.base] = base
-        for tip in 0u64 .. width {
-            if let Some(pos) = history.tips[start + tip] {
-                marks[pos] |= 1u64 << tip
-            }
-        }
-        let mut ahead: Inline[u64, 64] = [0; 64]
-        let mut behind: Inline[u64, 64] = [0; 64]
-        for pos in walk {
-            let reached = marks[pos]
-            if reached == 0 {
-                continue
-            }
-            marks[pos] = 0
-            if reached & base == 0 {
-                count_reachable(mut ahead, reached)
-            } else {
-                count_reachable(mut behind, mask ^ (reached & mask))
-            }
-            for at in history.offsets[pos] .. history.offsets[pos + 1] {
-                marks[history.edges[at]] |= reached
-            }
-        }
+        let totals = paint(history, start, width, false)
         for tip in 0u64 .. width {
             if history.tips[start + tip] == None {
                 list.push(mut out, None)
             } else {
                 list.push(
                     mut out,
-                    Some((tip_count(ahead, tip, bits), tip_count(behind, tip, bits))),
+                    Some((tip_count(totals.ahead, tip, bits), tip_count(totals.behind, tip, bits))),
                 )
             }
         }
