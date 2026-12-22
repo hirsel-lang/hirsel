@@ -706,30 +706,164 @@ pub type LineDiff {
     changes: List[LineChange],
 }
 
-pub fn compare_lines(a: Bytes, b: Bytes) -> Result[LineDiff, String] {
-    let left = line_offsets(a)?
-    let right = line_offsets(b)?
-    let edits = text_edits(a, left, b)?
-    let mut old = 0u64
-    let mut new_at = 0u64
-    let mut changes: List[LineChange] = []
+// Patience anchors partition large patches. All gaps share one comparison budget.
+fn unique_anchors(
+    a: Bytes,
+    x: List[u64],
+    b: Bytes,
+    y: List[u64],
+    first: u64,
+    m: u64,
+    n: u64,
+) -> Result[List[(u64, u64)], String] {
+    if m - first > OBJECT_LIMIT / 256 || x[m] - x[first] > OBJECT_LIMIT / 2 {
+        return Error("text diff exceeds anchor budget")
+    }
+    let mut positions: Map[Bytes, u64] = map.new()
+    for i in first .. m {
+        let line = list.slice(a, x[i], x[i + 1])
+        let pos = if map.contains(positions, line) {
+            m
+        } else {
+            i
+        }
+        map.insert(mut positions, clone(line), pos)
+    }
+    let mut matches = list.filled(m - first, n)
+    for j in first .. n {
+        if let Some(i) = map.get(positions, list.slice(b, y[j], y[j + 1])) && i != m {
+            matches[i - first] = if matches[i - first] == n {
+                j
+            } else {
+                n + 1
+            }
+        }
+    }
+    let mut tails: List[u64] = []
+    let mut lines: List[u64] = []
+    let mut prior = list.filled(m - first, m)
+    for i in first .. m {
+        let j = matches[i - first]
+        if j >= n {
+            continue
+        }
+        let Error(at) = std.list.binary_search(tails, j) else {
+            return Error("duplicate line match")
+        }
+        if at > 0 {
+            prior[i - first] = lines[at - 1]
+        }
+        if at == list.len(tails) {
+            list.push(mut tails, j)
+            list.push(mut lines, i)
+        } else {
+            tails[at] = j
+            lines[at] = i
+        }
+    }
+    let mut anchors: List[(u64, u64)] = []
+    if let Some(last) = list.pop(mut lines) {
+        let mut i = last
+        while i != m {
+            list.push(mut anchors, (i, matches[i - first]))
+            i = prior[i - first]
+        }
+    }
+    std.list.reverse(mut anchors)
+    Ok(take anchors)
+}
+
+fn line_gap(
+    a: Bytes,
+    x: List[u64],
+    b: Bytes,
+    y: List[u64],
+    left: u64,
+    right: u64,
+    end_left: u64,
+    end_right: u64,
+    mut remaining: u64,
+    mut changes: List[LineChange],
+) -> Result[(), String] {
+    let mut old = left
+    let mut fresh = right
+    let mut m = end_left
+    let mut n = end_right
+    while old < m && fresh < n && equal_line(a, x, old, b, y, fresh) {
+        old += 1
+        fresh += 1
+    }
+    while old < m && fresh < n && equal_line(a, x, m - 1, b, y, n - 1) {
+        m -= 1
+        n -= 1
+    }
+    if old == m || fresh == n {
+        if old != m || fresh != n {
+            list.push(
+                mut changes,
+                LineChange(before: old, after: fresh, removed: m - old, added: n - fresh),
+            )
+        }
+        return Ok(())
+    }
+    let cells = (m - old + 1) * (n - fresh + 1)
+    if cells > remaining {
+        return Error("text diff exceeds comparison budget")
+    }
+    remaining -= cells
+    let left_data = list.slice(a, x[old], x[m])
+    let right_data = list.slice(b, y[fresh], y[n])
+    let offsets = line_offsets(left_data)?
+    let edits = text_edits(left_data, offsets, right_data)?
+    let base = old
     for edit in edits {
-        new_at += edit.start - old
-        let from = new_at
-        let end = right[from] + list.len(edit.replacement)
-        while right[new_at] < end {
-            new_at += 1
+        fresh += base + edit.start - old
+        let from = fresh
+        let end = y[from] + list.len(edit.replacement)
+        while y[fresh] < end {
+            fresh += 1
         }
         list.push(
             mut changes,
             LineChange(
-                before: edit.start,
+                before: base + edit.start,
                 after: from,
                 removed: edit.end - edit.start,
-                added: new_at - from,
+                added: fresh - from,
             ),
         )
-        old = edit.end
+        old = base + edit.end
     }
+    Ok(())
+}
+
+pub fn compare_lines(a: Bytes, b: Bytes) -> Result[LineDiff, String] {
+    let left = line_offsets(a)?
+    let right = line_offsets(b)?
+    let mut m = list.len(left) - 1
+    let mut n = list.len(right) - 1
+    let mut first = 0u64
+    while first < m && first < n && equal_line(a, left, first, b, right, first) {
+        first += 1
+    }
+    while first < m && first < n && equal_line(a, left, m - 1, b, right, n - 1) {
+        m -= 1
+        n -= 1
+    }
+    let mut remaining = OBJECT_LIMIT / 8
+    let mut changes: List[LineChange] = []
+    let mut old = first
+    let mut fresh = first
+    if (m - first + 1) * (n - first + 1) > remaining {
+        let anchors = unique_anchors(a, left, b, right, first, m, n)?
+        for (i, j) in anchors {
+            if old != i || fresh != j {
+                line_gap(a, left, b, right, old, fresh, i, j, mut remaining, mut changes)?
+            }
+            old = i + 1
+            fresh = j + 1
+        }
+    }
+    line_gap(a, left, b, right, old, fresh, m, n, mut remaining, mut changes)?
     Ok(LineDiff(left: take left, right: take right, changes: take changes))
 }
