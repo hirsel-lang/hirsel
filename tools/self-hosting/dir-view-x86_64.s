@@ -14,7 +14,7 @@
 .equ DV_RESOLVE_STRICT, 0x0e     # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS
 
 # fstat mode verification
-.equ DV_MODE_MASK, 0xffff        # S_IFMT | 07777
+.equ DV_MODE_MASK, 0xffd2        # S_IFMT | 07777, less the group and other bits a umask clears
 .equ DV_MODE_REG_0700, 0x81c0    # S_IFREG | 0700
 
 .section .bss.dir_view,"aw",@nobits
@@ -23,12 +23,6 @@ dv_next_id:
     .zero 8
 dv_table:
     .zero DV_TABLE_BYTES
-.ifdef DIR_VIEW_TEST_HOOK
-.globl dir_view_test_fchmod
-.hidden dir_view_test_fchmod
-dir_view_test_fchmod:
-    .zero 8
-.endif
 
 .section .text.dir_view,"ax",@progbits
 
@@ -310,10 +304,11 @@ dir_view_create_executable:
     sub rcx, 1
     jnz .Ldv_ce_copy
     mov BYTE PTR [rsi], 0
-    # openat2(parent_fd, name, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600, strict)
+    # openat2(parent_fd, name, O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0755, strict);
+    # the umask applies
     lea rdx, [rsp + 1168]        # open_how
     mov QWORD PTR [rdx], DV_O_CREATE_EXEC
-    mov QWORD PTR [rdx + 8], 0600
+    mov QWORD PTR [rdx + 8], 0755
     mov QWORD PTR [rdx + 16], DV_RESOLVE_STRICT
     mov edi, ebx
     mov rsi, rsp
@@ -323,24 +318,7 @@ dir_view_create_executable:
     test rax, rax
     js .Ldv_ce_ret               # failed before creation: written stays 0
     mov r12d, eax                # new_fd
-    # fchmod(new_fd, 0700)
-.ifdef DIR_VIEW_TEST_HOOK
-    mov rax, [rip + dir_view_test_fchmod]
-    test rax, rax
-    jz .Ldv_ce_real_fchmod
-    mov edi, r12d
-    call rax
-    jmp .Ldv_ce_after_fchmod
-.Ldv_ce_real_fchmod:
-.endif
-    mov edi, r12d
-    mov esi, 0700
-    mov eax, 91                  # fchmod
-    syscall
-.Ldv_ce_after_fchmod:
-    test rax, rax
-    js .Ldv_ce_created_fail
-    # fstat(new_fd, &st) and verify (st_mode & 0xffff) == (S_IFREG | 0700)
+    # fstat(new_fd, &st) and verify a regular file of mode 0755 less the umask
     mov edi, r12d
     lea rsi, [rsp + 1024]        # struct stat (144 bytes)
     mov eax, 5                   # fstat
@@ -419,7 +397,7 @@ dv_component:
     ret
 
 # dir_view_replace_executable(dir: rdi, from_ptr: rsi, from_len: rdx, to_ptr: rcx, to_len: r8) -> rax
-# Renames `from` over `to` in one directory. `from` must be a regular 0700 file,
+# Renames `from` over `to` in one directory. `from` must be a regular file of mode 0755 less the umask,
 # the only kind dir_view_create_executable leaves behind; symlinks are not followed.
 .globl dir_view_replace_executable
 .hidden dir_view_replace_executable
@@ -454,7 +432,7 @@ dir_view_replace_executable:
     lea rdx, [rsp + 1024]
     call dv_component
     jc .Ldv_rx_denied
-    # newfstatat(fd, from, &st, AT_SYMLINK_NOFOLLOW) and require S_IFREG | 0700
+    # newfstatat(fd, from, &st, AT_SYMLINK_NOFOLLOW) and require the same mode
     mov edi, ebx
     mov rsi, rsp
     lea rdx, [rsp + 2048]
