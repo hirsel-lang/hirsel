@@ -402,12 +402,19 @@ pkg fn worker_lower_program(p: lower.Program, shared: bool) -> lower.Program {
     )
 }
 
-fn intern_wave_helper(mut p: lower.Program, kind: u8, ty: u32) -> u64 {
-    for i in 0u64 .. list.len(p.helpers) {
-        let (hk, ht) = p.helpers[i]
+fn helper_slot(helpers: List[(u8, u32)], kind: u8, ty: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(helpers) {
+        let (hk, ht) = helpers[i]
         if hk == kind && ht == ty {
-            return i
+            return Some(i)
         }
+    }
+    None
+}
+
+fn intern_wave_helper(mut p: lower.Program, kind: u8, ty: u32) -> u64 {
+    if let Some(i) = helper_slot(p.helpers, kind, ty) {
+        return i
     }
     let k = list.len(p.helpers)
     ir.push(mut p.helpers, (kind, ty))
@@ -1034,19 +1041,98 @@ fn cold_body(
 type ColdRows {
     index: Map[u32, u64],
     rows: List[Option[ColdMember]],
+    helpers: List[(u8, u32)],
     consumed: u64,
     spans: Spans,
 }
 
 fn empty_cold_rows() -> ColdRows {
-    ColdRows(index: map.new(), rows: [], consumed: 0, spans: no_spans())
+    ColdRows(index: map.new(), rows: [], helpers: [], consumed: 0, spans: no_spans())
 }
 
-fn take_cold(mut ready: ColdRows, id: u32) -> Option[ColdMember] {
-    let slot = ir.map_get(ready.index, id)?
-    let item = replace(mut ready.rows[slot], None)?
+fn renumber(f: u32, n: u64, from: List[(u8, u32)], to: List[(u8, u32)]) -> Option[u32] {
+    let id: u64 = int.widen(f)
+    if id < n {
+        return Some(f)
+    }
+    if id - n >= list.len(from) {
+        return None
+    }
+    let (kind, ty) = from[id - n]
+    let slot = helper_slot(to, kind, ty)?
+    Some(ir.narrow(n + slot))
+}
+
+fn renumbered(
+    ids: List[u32],
+    n: u64,
+    from: List[(u8, u32)],
+    to: List[(u8, u32)],
+) -> Option[List[u32]] {
+    let mut out: List[u32] = list.with_capacity(list.len(ids))
+    for f in ids {
+        ir.push(mut out, renumber(f, n, from, to)?)
+    }
+    Some(take out)
+}
+
+// A batch skips replayable bodies, so its helper numbers can differ from the
+// ordered walk. Translate them by helper, or let the walk lower the body again.
+fn take_cold(
+    mut ready: ColdRows,
+    id: u32,
+    n: u64,
+    mut p: lower.Program,
+    target: member.Target,
+) -> Option[ColdMember] {
+    let own = renumber(id, n, p.helpers, ready.helpers)?
+    let slot = ir.map_get(ready.index, own)?
+    let mut row = replace(mut ready.rows[slot], None)?
     ready.consumed += 1
-    Some(take item)
+    let start = list.len(p.helpers)
+    for pair in row.additions {
+        let _ = intern_wave_helper(mut p, pair.0, pair.1)
+    }
+    let placed = place_cold(mut row, own, id, n, ready.helpers, p.helpers, target)
+    if option.is_none(placed) {
+        ir.truncate(mut p.helpers, start)
+        return None
+    }
+    Some(take row)
+}
+
+fn place_cold(
+    mut row: ColdMember,
+    own: u32,
+    id: u32,
+    n: u64,
+    from: List[(u8, u32)],
+    to: List[(u8, u32)],
+    target: member.Target,
+) -> Option[()] {
+    let edges = renumbered(row.edges, n, from, to)?
+    let callees = renumbered(row.callees, n, from, to)?
+    if own != id || callees != row.callees {
+        let mut ok = true
+        let moved = match view row.item {
+            Some(item) => {
+                let mut buf: Bytes = ir.empty_list()
+                if !encode_canonical_member(mut buf, item, own, row.callees) {
+                    return None
+                }
+                let end = list.len(buf)
+                Some(decode_canonical_member(buf, 0, end, id, callees, target, mut ok))
+            }
+            None => None,
+        }
+        if !ok {
+            return None
+        }
+        row.item = take moved
+    }
+    row.edges = take edges
+    row.callees = take callees
+    Some(())
 }
 
 fn run_cold(workers: u64, work: scoped fn(u64) -> Bytes) -> Option[List[Bytes]] {
@@ -1371,6 +1457,7 @@ fn cold_members(
             }
         }
     }
+    ready.helpers = ir.dup(p.helpers)
     if list.is_empty(deferred) {
         return take ready
     }
@@ -1454,7 +1541,7 @@ fn lower_slots(
             }
         }
         let start = list.len(p.helpers)
-        let mut prepared = take_cold(mut ready, id)
+        let mut prepared = take_cold(mut ready, id, n, mut p, batch.target)
         let key = if let Some(row) = view prepared {
             row.key
         } else {
@@ -1514,7 +1601,7 @@ fn lower_slots(
                     if ready.consumed == list.len(ready.rows) {
                         cold = None
                     } else {
-                        prepared = take_cold(mut ready, id)
+                        prepared = take_cold(mut ready, id, n, mut p, batch.target)
                     }
                 }
             }
@@ -1526,8 +1613,8 @@ fn lower_slots(
                 callees: take callees,
                 edges: take edges,
                 has_sites: sites,
-                additions: take additions,
                 key: ckey,
+                ..,
             ),
         ) = take prepared {
             let resolved = match take opt_item {
@@ -1535,9 +1622,6 @@ fn lower_slots(
                 None => stored_member(mut batch, id, digest, callees),
             }
             if let Some(take item) = take resolved {
-                for pair in additions {
-                    let _ = intern_wave_helper(mut p, pair.0, pair.1)
-                }
                 while list.len(seen) < n + list.len(p.helpers) {
                     ir.push(mut seen, false)
                 }
