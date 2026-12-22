@@ -101,7 +101,15 @@ static void live_stacks(Context *ctx) {
     for (Word i = 0; i < Live; ++i) assert(join(ctx, tasks[i]) == i + 1);
 }
 
+static Word deep_call(Word *args) {
+    volatile unsigned char frame[1 << 20];
+    for (size_t i = 0; i < sizeof frame; i += 4096) frame[i] = (unsigned char)args[0];
+    return args[0] + frame[0];
+}
+
 static uint8_t request(Context *ctx, void *result, void *input) {
+    Word descriptor[6] = {(Word)deep_call}, args[] = {21}, answer = 0;
+    assert(!hirsel_core_foreign_call(ctx, descriptor, args, &answer, 0) && answer == 42);
     // Keep more payers live than fit in the root's 16-entry page bin.
     for (Word i = 0; i < 48; ++i) {
         assert(hirsel_core_limit_enter(ctx, 48 - i).pointer);
@@ -565,9 +573,9 @@ int main(int argc, char **argv) {
     assert(!getrlimit(RLIMIT_DATA, &data));
     if (data.rlim_cur > (2UL << 30)) data.rlim_cur = 2UL << 30;
     assert(!setrlimit(RLIMIT_DATA, &data));
-    HirselCoreEntryRequirement clock = {.kind = 2};
-    HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2,
-                                .parameters = &clock, .parameters_len = 1};
+    HirselCoreEntryRequirement grants[] = {{.kind = 2}, {.kind = 12}};
+    HirselCoreOsConfig input = {.root_limit = 1UL << 20, .grant_mask = 1UL << 2 | 1UL << 12,
+                                .parameters = grants, .parameters_len = 2};
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     HirselCoreOsConfig parent = {.root_limit = 32UL << 20};
     assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, completed_reservations));
