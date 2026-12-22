@@ -69,6 +69,10 @@ native SHA-256 blocks. [Use checks](bare/policy.hirsel) gate MAC, verify,
 KDF, digest and wrap. [Wrapping](bare/wrap.hirsel) seals opaque payloads
 using a fresh 32-byte salt, HKDF-SHA512 and ChaCha20-Poly1305.
 
+[Hosted serving starts](bare/serving.hirsel) admit one entry with its lifecycle,
+scratch and Front rights, encoded fields and activated registration. Each
+is handed out once, only to a caller that presents the entry.
+
 The Compiler grant binds an installed operations address and two SHA-256
 worker image pins. The publication check requires matching Compiler and
 Stdin handles, the installed grant address, compiler and checker identities

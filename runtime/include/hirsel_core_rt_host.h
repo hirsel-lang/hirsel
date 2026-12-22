@@ -171,6 +171,18 @@ void hirsel_core_launch_target(const HirselCoreContext *, HirselCoreBuffer *outp
 uint64_t hirsel_core_front_session(HirselCoreContext *, uint64_t entry);
 uint64_t hirsel_core_lifecycle_session(HirselCoreContext *, uint64_t entry);
 uint64_t hirsel_core_startup_scratch(HirselCoreContext *, uint64_t entry);
+/* Native startup admits one hosted start on the root, before its entry runs. The rights are
+   the lifecycle stream, scratch Dir and Front stream handles. The fields stay borrowed. */
+bool hirsel_core_serving_admit(HirselCoreContext *, uint64_t entry, const uint64_t rights[3],
+                               const uint8_t *fields, uint64_t len, uint64_t allowance);
+/* The generated entry. The factory byte is 1 when an admitted start should call its factory. */
+uint8_t hirsel_core_place_enter(HirselCoreContext *, uint8_t *factory, uintptr_t activate,
+                                uint64_t size, uint64_t align, uint64_t fact, uint64_t release);
+uint8_t hirsel_core_place_leave(HirselCoreContext *);
+uint64_t hirsel_core_serving_entry(const HirselCoreContext *, uint64_t role);
+void hirsel_core_serving_fields(const HirselCoreContext *, HirselCoreBuffer *, uint64_t entry);
+uint8_t hirsel_core_installed_bindings(HirselCoreContext *, void *, uint64_t entry, uintptr_t transfer,
+                                       uint64_t, uint64_t, uint64_t, uint64_t);
 /* PACK-17. Runner pins the registered table and captures until all calls
    have joined. The fact operand names a PC-relative PROG-9 descriptor. */
 uint8_t hirsel_core_adopt_bindings(HirselCoreContext *, uint64_t *out, uintptr_t table, uintptr_t fact);

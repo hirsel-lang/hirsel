@@ -55,7 +55,7 @@ the gate red even if standalone guest execution succeeds.
   32 output bytes contain both lengths and frame checksums. The last 32
   are the runtime trace digest. This tests WAL durability and replay,
   without opening a complete Store or recording a private operation.
-* The audit compares the 599 unique runtime exports and 10 disjoint PQ
+* The audit compares the 616 unique runtime exports and 10 disjoint PQ
   exports across architectures. It checks all 36 addresses in each
   `HIRSEL_LSH_ABI03` table against the order in `prepared_link.hirsel`,
   both in the shells and in the bound CLIs. The stripped x86-64 CLI

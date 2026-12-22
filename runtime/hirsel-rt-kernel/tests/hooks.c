@@ -37,6 +37,10 @@ extern W hirsel_core_peak_charge(void);
 extern const char *hirsel_core_memory_report(W*);
 extern void hirsel_core_memory_checkpoint(const char*,W);
 extern void hirsel_core_limit_exit(W);
+extern W hirsel_core_context_new(W);
+extern void hirsel_core_context_free(W), hirsel_core_task_bind(W);
+extern bool hirsel_core_serving_admit(W,W,const W *,const void *,W,W);
+extern W hirsel_core_front_session(W,W), hirsel_core_lifecycle_session(W,W), hirsel_core_startup_scratch(W,W);
 typedef struct { W pointer, requested, available; } Allocation;
 extern Allocation hirsel_core_limit_enter(W,W);
 
@@ -175,10 +179,26 @@ static B run(W ctx,W cfg,B *out) {
     out[1] = 23;
     return 0;
 }
+static void serving(void) {
+    W ctx = hirsel_core_context_new(65536), rights[] = {11,0,33};
+    hirsel_core_task_bind(ctx);
+    assert(!hirsel_core_serving_admit(ctx,90,rights,"abc",3,0));
+    rights[1] = 22;
+    assert(hirsel_core_serving_admit(ctx,90,rights,"abc",3,0));
+    assert(!hirsel_core_serving_admit(ctx,91,rights,"abc",3,0));
+    assert(!hirsel_core_lifecycle_session(ctx,91) && !hirsel_core_startup_scratch(ctx,91));
+    assert(!hirsel_core_front_session(ctx,91));
+    assert(hirsel_core_lifecycle_session(ctx,90)==11 && !hirsel_core_lifecycle_session(ctx,90));
+    assert(hirsel_core_startup_scratch(ctx,90)==22 && !hirsel_core_startup_scratch(ctx,90));
+    assert(hirsel_core_front_session(ctx,90)==33 && !hirsel_core_front_session(ctx,90));
+    hirsel_core_context_free(ctx);
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     if (!strcmp(argv[1],"slots")) slots();
     else if (!strcmp(argv[1],"observers")) observe();
+    else if (!strcmp(argv[1],"serving")) serving();
     else {
         W input[64] = {4096}, len;
         hirsel_core_law_timing_init();
