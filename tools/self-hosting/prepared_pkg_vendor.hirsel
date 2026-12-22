@@ -66,26 +66,52 @@ fn loaded_workspace(ws: pkg_resolve.DepWorkspace) -> Result[LoadedWorkspace, Str
     ))
 }
 
+/// The directory that may write `what` at `given`, and its path beneath that directory.
+fn write_place(d: Dir, given: String, what: String) -> Result[(Dir, String), String] waits {
+    let Some((base, path)) = prepared_run.writable_place(d, given)? else {
+        return Error("\(what) must be under the working directory or the user cache root")
+    }
+    let Some(below) = norm_dir_rel(path) else {
+        return Error("path must stay under its writable directory")
+    }
+    Ok((base, take below))
+}
+
 /// The directory that may write the package store at `given`, and the store's path beneath it.
 fn store_place(d: Dir, given: String) -> Result[(Dir, String), String] waits {
     let text = match string.strip_suffix(given, "/") {
         Some(rest) if !string.is_empty(rest) => clone(rest),
         _ => clone(given),
     }
-    let (base, path) = if string.starts_with(text, "/") {
-        let Some(place) = prepared_run.writable_place(d, text)? else {
-            return Error(
-                "a new package store must be under the working directory or the user cache root",
-            )
+    write_place(d, text, "a new package store")
+}
+
+/// The directory that holds the file `given`, and its name there. A file outside `d` is only read.
+fn read_place(d: Dir, given: String) -> Result[(Dir, String), IoError] waits {
+    if let Some(take rel) = norm_file_rel(given) {
+        return Ok((d, take rel))
+    }
+    let Some((parent, take leaf)) = compiler_flags_core.split_parent_leaf(given) else {
+        return Error(NotFound)
+    }
+    let (dir, _, _) = driver_call.open_readonly_dir(parent)?
+    Ok((dir, take leaf))
+}
+
+/// The published content `root` names: the toolchain's own copy, else the package store's.
+fn locked_content(
+    store: Option[Dir],
+    vendored: Option[Dir],
+    root: Inline[u8, 32],
+) -> Result[Option[DecodedContent], String] waits {
+    for place in [vendored, store] {
+        if let Some(dir) = place {
+            if let Some(take content) = pkg_archive_core.store_read(dir, root)? {
+                return Ok(Some(take content))
+            }
         }
-        place
-    } else {
-        (d, take text)
     }
-    let Some(below) = norm_dir_rel(path) else {
-        return Error("path must stay under its writable directory")
-    }
-    Ok((base, take below))
+    Ok(None)
 }
 
 fn admit_archive_into_pool(
@@ -130,6 +156,7 @@ fn resolve_published_pool(
     ws: LoadedWorkspace,
     rows: List[source.lock.LockRow],
     store: Option[Dir],
+    vendored: Option[Dir],
     libraries_rel: Option[String],
 ) -> Result[(List[(Inline[u8, 32], DecodedContent)], Map[String, u64]), String] waits {
     let mut pool_list: List[(Inline[u8, 32], DecodedContent)] = list.new()
@@ -161,7 +188,7 @@ fn resolve_published_pool(
             )?
         }
     }
-    // Resolve every locked Published root from the pool or --package-store.
+    // Resolve every locked Published root from the pool, the toolchain or --package-store.
     for row in rows {
         if !source.lock.published(row) {
             continue
@@ -171,7 +198,13 @@ fn resolve_published_pool(
         }
         if let Published(loc) = view row.kind {
             if let Git(..) = view loc {
-                pkg_git.require_record(store, loc, root)?
+                let recorded = match vendored {
+                    Some(dir) => pkg_git.record(dir, loc)? == Some(root),
+                    None => false,
+                }
+                if !recorded {
+                    pkg_git.require_record(store, loc, root)?
+                }
             }
         }
         let rhex = hex_of(root)
@@ -182,12 +215,7 @@ fn resolve_published_pool(
             }
             continue
         }
-        let loaded = if let Some(dir) = store {
-            pkg_archive_core.store_read(dir, root)?
-        } else {
-            None
-        }
-        let Some(take content) = take loaded else {
+        let Some(take content) = locked_content(store, vendored, root)? else {
             return Error(
                 "\(row.id) \(root_display(root)) is not in the package store and its binding names no source",
             )
@@ -307,13 +335,6 @@ pub fn serve_vendor_import(
             err: "hirsel: vendor import requires hirsel.lock; vendor info reports the cache skip\n",
         )
     }
-    let Some(archive_rel) = norm_file_rel(archive_given) else {
-        return render.Output(
-            status: 2,
-            out: "",
-            err: "hirsel: vendor import \(archive_given): path must be relative to the current working directory (Dir=.)\n",
-        )
-    }
     let (store_base, store_path) = match store_place(d, store_given) {
         Ok(take place) => take place,
         Error(
@@ -331,8 +352,15 @@ pub fn serve_vendor_import(
             err: "hirsel: --package-store \(store_given): needs a directory name\n",
         )
     }
-    let arc_stat = match host.stat(d, archive_rel) {
-        Ok(st) => st,
+    let found = match read_place(d, archive_given) {
+        Ok(place) => match host.stat(place.0, place.1) {
+            Ok(st) => Ok((place, st)),
+            Error(e) => Error(e),
+        },
+        Error(e) => Error(e),
+    }
+    let ((archive_dir, archive_rel), arc_stat) = match take found {
+        Ok(take at) => take at,
         Error(
             NotFound,
         ) => return render.Output(
@@ -364,7 +392,7 @@ pub fn serve_vendor_import(
         )
     }
     let mut arc_raw: Bytes = list.new()
-    if let Error(_) = std.file.read_bounded(d, mut arc_raw, archive_rel, ARCHIVE_LIMIT) {
+    if let Error(_) = std.file.read_bounded(archive_dir, mut arc_raw, archive_rel, ARCHIVE_LIMIT) {
         return render.Output(
             status: 2,
             out: "",
@@ -505,6 +533,7 @@ fn verify_frozen_lock_matches(
 
 pub fn serve_vendor_export(
     d: Dir,
+    tools: Result[Dir, String],
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
@@ -571,10 +600,14 @@ pub fn serve_vendor_export(
         },
         None => None,
     }
+    let vendored = match tools {
+        Ok(dir) => result.ok(std.dir.narrow(dir, "vendor")),
+        Error(_) => None,
+    }
     let (
         take pool_list,
         take pool_idx,
-    ) = match resolve_published_pool(site.root, ws, rows, store, libraries_rel) {
+    ) = match resolve_published_pool(site.root, ws, rows, store, vendored, libraries_rel) {
         Ok(take res) => take res,
         Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
@@ -643,18 +676,28 @@ pub fn serve_vendor_export(
     let Some(arc_given) = archive_opt else {
         return supplied.refusal("vendor requires exactly one of --output STORE and --archive FILE")
     }
-    let Some((arc_parent, arc_leaf)) = split_rel_file(arc_given) else {
+    let (arc_base, arc_path) = match write_place(d, arc_given, "an archive") {
+        Ok(take place) => take place,
+        Error(
+            take why,
+        ) => return render.Output(
+            status: 1,
+            out: "",
+            err: "hirsel: --archive \(arc_given): \(why)\n",
+        ),
+    }
+    let Some((arc_parent, arc_leaf)) = split_rel_file(arc_path) else {
         return render.Output(
             status: 1,
             out: "",
-            err: "hirsel: --archive \(arc_given): path must be relative to the current working directory (Dir=.)\n",
+            err: "hirsel: --archive \(arc_given): needs a file name\n",
         )
     }
     let archive_bytes = match encode_lock_archive(lock_bytes, take locked_entries) {
         Ok(take data) => take data,
         Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
-    if let Error(take why) = atomic_write_rel(d, arc_parent, arc_leaf, take archive_bytes) {
+    if let Error(take why) = atomic_write_rel(arc_base, arc_parent, arc_leaf, take archive_bytes) {
         return render.Output(status: 1, out: "", err: "hirsel: --archive \(arc_given): \(why)\n")
     }
     render.Output(status: 0, out: vendor_exported_json(ws, lock_bytes), err: "")

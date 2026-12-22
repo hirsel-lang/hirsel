@@ -694,8 +694,10 @@ that source and refused there if the commit packs to another root. A root with a
 other declared source, or none, needs no record.
 
 **Vendoring a locked workspace.** `hirsel vendor [DIR] (--output STORE | --archive FILE) [--package-store CACHE]`
-uses frozen resolution for the whole workspace. All effective published roots must be present
-and undamaged in the input package store, and the derived lock must match `hirsel.lock`.
+uses frozen resolution for the whole workspace. Every effective published root must be one the
+running toolchain vendors (section 5) or be present and undamaged in the input package store, and
+the derived lock must match `hirsel.lock`. The exported set is complete either way: a root the
+toolchain vendors is copied like any other.
 The command requires no locator to be available, even when the store holds the last copy of a
 pin. It copies the verified `C` of each effective published root under its ordinary store name,
 and the commit record of each `git` source the lock names.
@@ -711,7 +713,8 @@ cache. This reproduces the locked build offline. Current registry status require
 verified replay specified in [registry §5](registry.md#5-client-selection-and-transport).
 
 **The closure archive.** `--archive FILE` takes the place of `--output STORE`; exactly one is
-given. The same frozen resolution writes one [CAC-1](launch.md#content-addressed-publications) bundle to `FILE`,
+given. `FILE` may be relative or absolute, and must lie where the command can write, as `STORE`
+does for `vendor import` below. The same frozen resolution writes one [CAC-1](launch.md#content-addressed-publications) bundle to `FILE`,
 atomically: the root is the package lock (kind 11, the SHA-256 of the exact `hirsel.lock`
 bytes), and the entries are one library frame for each effective published root, followed by
 the lock. It holds no registry history, no user cache entry and no other store content. The
@@ -742,8 +745,9 @@ the store beside `STORE`, with the commit record of each `git` source the lock n
 rename it into place. `STORE` must be absent or an empty
 directory; import never merges into or replaces a store that holds anything. Any refusal
 leaves `STORE` as it was.
-`STORE` may be relative or absolute. It must lie under the working directory or the user cache
-directory, the two places the command can write.
+`FILE` may be any readable path. `STORE` may be relative or absolute, and may begin with `../`. It
+must lie under the working directory or the user cache root, the two places the command can write,
+and its spelling must pass through one of them.
 
 | Exit | Meaning |
 |---|---|

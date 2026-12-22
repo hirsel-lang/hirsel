@@ -1335,7 +1335,9 @@ True fails with `build.recording=true requires a recording-capable target shell`
 See [capture and replay refusals](../recording.md#recording-builds).
 
 Use `--code-store DIR` to reuse authenticated native members. The checker
-still discovers the definitions for the current request.
+still discovers the definitions for the current request. `DIR` may be absolute or
+begin with `../`, for `--emit recipe` too, when it passes through the working directory
+or the user cache root.
 The user cache root is an absolute `HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel` if
 `$XDG_CACHE_HOME` is absolute, else `$HOME/.cache/hirsel` if `$HOME` supplies
 an absolute path. A build that needs the user cache refuses if none is
