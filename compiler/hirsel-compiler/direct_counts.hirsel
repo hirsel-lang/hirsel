@@ -1,0 +1,260 @@
+// A shift by a variable count takes it in cl. The names that are live across such a shift
+// lose rcx there, so each one that holds it costs two moves through r11.
+
+// The count and the result of instruction `k`, where it shifts by a variable count.
+fn counted(b: ir.Body, consts: List[Option[u64]], k: u64) -> Option[(u64, u64)] {
+    match b.insts[k] {
+        ir.Binary(
+            op: op,
+            result: r,
+            right: x,
+            ..,
+        ) if (op == ir.Shl || op == ir.Shr)
+            && const_shift(b, consts, k) == None => Some((ir.value_name(x), ir.value_name(r))),
+        _ => None,
+    }
+}
+
+fn first_counted(b: ir.Body, consts: List[Option[u64]], t: u64) -> Option[u64] {
+    let range = b.blocks[t].insts
+    for k in int.widen(range.start) .. ir.end(range) {
+        if counted(b, consts, k) != None {
+            return Some(k)
+        }
+    }
+    None
+}
+
+fn drop_name(mut set: List[u64], x: u64) {
+    set[x / 64] = set[x / 64] & ~(1u64 << ir.narrow(x % 64))
+}
+
+// Add the names live into block `s`, except its parameters.
+fn add_entry(b: ir.Body, live: liveness.Live, s: u64, mut set: List[u64]) {
+    let params = b.blocks[s].params
+    for w in 0u64 .. live.words {
+        let mut bits = live.entry[s * live.words + w]
+        for p in 0u64 .. int.widen(params.len) {
+            let x = ir.value_name(ir.param(b, s, p))
+            if x / 64 == w {
+                bits = bits & ~(1u64 << ir.narrow(x % 64))
+            }
+        }
+        set[w] = set[w] | bits
+    }
+}
+
+// The names read after the instructions of block `t`.
+fn live_out(b: ir.Body, live: liveness.Live, t: u64, mut scratch: List[u64], mut set: List[u64]) {
+    list.fill_slice(mut set, 0, live.words, 0)
+    ir.clear(mut scratch)
+    ir.successors(b, t, mut scratch)
+    for s in scratch {
+        add_entry(b, live, s, mut set)
+    }
+    ir.clear(mut scratch)
+    ir.terminator_uses(b, t, mut scratch)
+    for x in scratch {
+        add_name(mut set, x)
+    }
+}
+
+// Take `set` from the names read after instruction `k` to those read from it on.
+fn live_before(
+    b: ir.Body,
+    live: liveness.Live,
+    k: u64,
+    mut uses: List[u64],
+    mut defs: List[u64],
+    mut set: List[u64],
+) {
+    ir.clear(mut uses)
+    ir.clear(mut defs)
+    ir.operands(b, b.insts[k], mut uses, mut defs)
+    for x in defs {
+        drop_name(mut set, x)
+    }
+    for x in uses {
+        add_name(mut set, x)
+    }
+    if let Some(f) = ir.fail_of(b, b.insts[k]) {
+        add_entry(b, live, int.widen(f.id), mut set)
+    }
+}
+
+// What the shifts by a variable count ask of each name: how often one takes it as its
+// count, and how often it lives across one it does not count. Both stay empty in a body
+// without such shifts.
+fn count_shifts(
+    b: ir.Body,
+    live: liveness.Live,
+    consts: List[Option[u64]],
+    weight: List[u64],
+    mut m: Limits,
+) {
+    let mut set: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let Some(first) = first_counted(b, consts, t) else {
+            continue
+        }
+        if list.is_empty(set) {
+            ir.fill(mut set, live.words, 0)
+            ir.fill(mut m.counts, live.names, 0)
+            ir.fill(mut m.crosses, live.names, 0)
+        }
+        live_out(b, live, t, mut uses, mut set)
+        let mut k = ir.end(b.blocks[t].insts)
+        while k > first {
+            k -= 1
+            if let Some((count, result)) = counted(b, consts, k) {
+                m.counts[count] += weight[t]
+                drop_name(mut set, count)
+                drop_name(mut set, result)
+                for w in 0u64 .. live.words {
+                    let mut bits = set[w]
+                    while bits != 0 {
+                        m.crosses[w * 64 + int.widen(int.trailing_zeros(bits))] += weight[t]
+                        bits = bits & (bits - 1)
+                    }
+                }
+            }
+            live_before(b, live, k, mut uses, mut defs, mut set)
+        }
+    }
+}
+
+// The shifts by a variable count that must leave rcx as they find it, given where names
+// live. A failing count branches before rcx changes, so its failure edge keeps nothing.
+fn kept_counts(b: ir.Body, live: liveness.Live, locs: List[machine.Loc]) -> List[bool] {
+    let mut keeps: List[bool] = ir.empty_list()
+    let mut holders: List[u64] = ir.empty_list()
+    for x in 0u64 .. list.len(locs) {
+        if locs[x] == machine.Reg(machine.RCX) {
+            if list.is_empty(holders) {
+                ir.fill(mut holders, live.words, 0)
+            }
+            add_name(mut holders, x)
+        }
+    }
+    if list.is_empty(holders) {
+        return take keeps
+    }
+    let consts = body_consts(b)
+    let mut set: List[u64] = ir.empty_list()
+    ir.fill(mut set, live.words, 0)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let Some(first) = first_counted(b, consts, t) else {
+            continue
+        }
+        live_out(b, live, t, mut uses, mut set)
+        let mut k = ir.end(b.blocks[t].insts)
+        while k > first {
+            k -= 1
+            if let Some((count, result)) = counted(b, consts, k) {
+                drop_name(mut set, count)
+                drop_name(mut set, result)
+                let mut held = false
+                for w in 0u64 .. live.words {
+                    held = held || set[w] & holders[w] != 0
+                }
+                if held {
+                    if list.is_empty(keeps) {
+                        ir.fill(mut keeps, list.len(b.insts), false)
+                    }
+                    keeps[k] = true
+                }
+            }
+            live_before(b, live, k, mut uses, mut defs, mut set)
+        }
+    }
+    take keeps
+}
+
+// Whether `x` should leave `r` to others: it is rcx, and `x` lives across a shift that
+// takes its count there.
+fn shuns(m: Limits, x: u64, r: u8) -> bool {
+    r == machine.RCX && !list.is_empty(m.crosses) && m.crosses[x] != 0
+}
+
+// How often a shift could take its count from rcx if `x` were there: as its count, or as
+// the count's next value, where `near` is the name an edge copies `x` to or from.
+fn shift_counts(m: Limits, x: u64, near: u64) -> u64 {
+    if list.is_empty(m.counts) || m.crosses[x] != 0 {
+        0
+    } else if m.counts[x] == 0 && near < list.len(m.counts) {
+        m.counts[near]
+    } else {
+        m.counts[x]
+    }
+}
+
+// Whether `x` moves from its first choice `had` to `r`. A preserved register costs a save
+// and a restore, no less than one shift outside loops does.
+fn yields(m: Limits, x: u64, had: u8, r: u8) -> bool {
+    shuns(m, x, had) && (!machine.preserved(r) || m.crosses[x] > ONCE)
+}
+
+// Whether the moves around the shifts `x` lives across outweigh a frame word for it.
+fn outweighed(m: Limits, x: u64) -> bool {
+    !list.is_empty(m.crosses) && m.crosses[x] != 0 && m.crosses[x] >= worth_of(m, x)
+}
+
+// Shifts the word in `dst` by the value `count`: a count that is negative or at least the
+// width fails with `Overflow`. A narrow `<<` then drops the bits above the width, leaving the
+// value in its canonical word form. The count passes through cl, whose register keeps its
+// value where another name still reads it.
+fn shift(
+    b: ir.Body,
+    mut ops: List[machine.Op],
+    h: Homes,
+    bl: Builder,
+    k: u64,
+    stub: u64,
+    op: machine.ShiftOp,
+    dst: u8,
+) {
+    let ir.Binary(ty: ty, right: right, fail: f, ..) = b.insts[k] else {
+        return
+    }
+    let count = ir.value_name(right)
+    let width = width_of(ty)
+    let scratch = if f == None {
+        machine.RCX
+    } else {
+        machine.R10
+    }
+    let keeps = !list.is_empty(h.keeps) && h.keeps[k]
+    let saved = machine.Move(dst: machine.Reg(machine.R11), src: machine.Reg(machine.RCX))
+    if keeps && f == None {
+        ir.push(mut ops, saved)
+    }
+    remake(mut ops, h, bl, count)
+    let n = operand(mut ops, h, count, scratch)
+    if f != None {
+        ir.push(mut ops, machine.Imm(dst: machine.R11, bits: width))
+        ir.push(mut ops, machine.Cmp(left: n, right: machine.R11))
+        ir.push(mut ops, machine.Branch(cond: machine.AboveEq, to: stub))
+        if keeps {
+            ir.push(mut ops, saved)
+        }
+    }
+    transfer(mut ops, machine.Reg(machine.RCX), machine.Reg(n))
+    ir.push(mut ops, machine.Shift(op: op, dst: dst))
+    if keeps {
+        ir.push(mut ops, machine.Move(dst: machine.Reg(machine.RCX), src: machine.Reg(machine.R11)))
+    }
+    if width < 64 && op == machine.ShiftLeft {
+        let pad: u8 = ir.narrow(64 - width)
+        let back = if signed(ty) {
+            machine.ShiftArith
+        } else {
+            machine.ShiftRight
+        }
+        ir.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: dst, count: pad))
+        ir.push(mut ops, machine.ShiftImm(op: back, dst: dst, count: pad))
+    }
+}
