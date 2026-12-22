@@ -1,16 +1,18 @@
-// `bracket DIR --host HOST` runs DIR/plan.json's comparison in one exclusive window on HOST
-// and scores it; without --host it scores the transcript DIR already holds. DIR/bundle has
+// `bracket DIR --host HOST` runs DIR/plan.json's comparison in one window on HOST and
+// scores it; without --host it scores the transcript DIR already holds. DIR/bundle has
 // `arms/ARM/...` and `inputs/...`. Beside each executable stands what built it: `EXE.json`,
 // the build's --json response, or a compiler kit's `record.json`.
 
 const BRACKET_RAW: String = "raw.tsv"
 
+/// What built each arm's executables, and the first one that nothing accounts for.
 fn bracket_built(
     env: Env,
     dir: String,
     plan: runners.bracket.Plan,
-) -> Result[List[runners.bracket.Built], Fail] waits {
+) -> Result[(List[runners.bracket.Built], Option[String]), Fail] waits {
     let mut out: List[runners.bracket.Built] = list.new()
+    let mut missing: Option[String] = None
     for a in 0u64 .. list.len(plan.arms) {
         let mut seen: List[String] = list.new()
         for c in plan.cases {
@@ -25,24 +27,30 @@ fn bracket_built(
                     let (home, _) = option.unwrap(std.string.rsplit_once(exe, "/"))
                     match read_text(env.data, "\(home)/record.json", 1048576u64)? {
                         Some(record) => runners.bracket.kit_of(a, c.exe, record),
-                        None => return Error(Invalid(
-                            "\(exe) has neither its build response \(exe).json nor a kit record",
-                        )),
+                        None => {
+                            if missing == None {
+                                missing = Some(
+                                    "\(exe) has neither its build response \(exe).json nor a kit record",
+                                )
+                            }
+                            continue
+                        },
                     }
                 },
             }
             list.push(mut out, built ?=> |why| Invalid("\(exe): \(why)"))
         }
     }
-    Ok(out)
+    Ok((out, missing))
 }
 
+/// Runs the window and keeps its transcript. The answer is what left it without one.
 fn bracket_window(
     env: Env,
     dir: String,
     plan: runners.bracket.Plan,
     host_name: String,
-) -> Result[(), Fail] waits {
+) -> Result[Option[runners.bracket.Refusal], Fail] waits {
     if string.starts_with(host_name, "-") {
         return Error(Invalid("\(host_name) is not a host"))
     }
@@ -67,10 +75,6 @@ fn bracket_window(
         "ServerAliveCountMax=8",
         "--",
         clone(host_name),
-        "~/.local/bin/box-lock",
-        "-x",
-        "-w", "\(plan.wait_s)",
-        "--",
         "bash",
         "-s",
         "--",
@@ -95,52 +99,93 @@ fn bracket_window(
         Ok(take f) => take f,
         Error(e) => return Error(Unavailable("\(archive): \(host.durable.io_text(e))")),
     }
-    let limit_s = 2u64 * plan.wait_s + plan.budget_s + 900u64
-    let reply = control.transport.stream(
+    let limit_s = plan.budget_s + 900u64
+    let deadline = core.host.mono_ns(env.c) + limit_s * 1000000000u64
+    let answer = control.transport.stream(
         env.e,
         env.c,
         spec,
         string.into_bytes(string.from(runners.bracket.WINDOW)),
         mut body,
         runners.bracket.RAW_BYTES_MAX,
-        core.host.mono_ns(env.c) + limit_s * 1000000000u64,
+        deadline,
     )
-        ?=> |why| Producer("\(host_name): \(why); check that its executor is active")
     absent(std.file.remove(env.data, archive), archive)?
+    let reply = match answer {
+        Ok(r) => r,
+        Error(why) => return Ok(Some(
+            if core.host.mono_ns(env.c) >= deadline {
+                TimedOut("\(host_name) did not finish within \(limit_s) s")
+            } else {
+                Missing("\(host_name): \(why)")
+            },
+        )),
+    }
     if reply.truncated {
-        return Error(Producer("\(host_name) returned more than the transcript cap"))
+        return Ok(Some(Missing("\(host_name) returned more than the transcript cap")))
     }
     let text = string.lossy_utf8(reply.stdout)
     if !std.string.starts_with(text, "host\t") && !std.string.starts_with(text, "refused\t") {
-        let why = match string.next_line(text, 0u64) {
-            Some((line, _)) => string.from(line),
-            None => "no answer, or its lock was not free within \(plan.wait_s) s",
-        }
-        return Error(Unavailable("nothing was compared: \(host_name): \(why)"))
+        return Ok(Some(
+            match string.next_line(text, 0u64) {
+                Some((line, _)) => Refused("\(host_name): \(line)"),
+                None => Refused("\(host_name) gave no answer"),
+            },
+        ))
     }
-    put_bytes(subdir(env.data, dir)?, BRACKET_RAW, reply.stdout)
+    put_bytes(subdir(env.data, dir)?, BRACKET_RAW, reply.stdout)?
+    Ok(None)
 }
 
-fn bracket_fail(r: runners.bracket.Refusal) -> Fail {
-    match r {
-        Busy(why) => Unavailable("nothing was compared: \(why)"),
-        Unrestored(why) => Producer(clone(why)),
-        Broken(why) => Invalid("the comparison is void: \(why)"),
+fn bracket_scored(
+    env: Env,
+    dir: String,
+    plan: runners.bracket.Plan,
+    built: List[runners.bracket.Built],
+) -> Result[Result[String, runners.bracket.Refusal], Fail] waits {
+    let raw = need_text(env.data, "\(dir)/\(BRACKET_RAW)", runners.bracket.RAW_BYTES_MAX)?
+    let w = match runners.bracket.window_of(plan, raw) {
+        Ok(take w) => w,
+        Error(r) => return Ok(Error(r)),
+    }
+    match runners.bracket.score(plan, w, built) {
+        Ok(take scored) => Ok(Ok(runners.bracket.render(plan, w, built, dir, scored))),
+        Error(r) => Ok(Error(r)),
     }
 }
 
 pub fn bracket(env: Env, dir: String, host_name: Option[String]) -> Result[Report, Fail] waits {
     let plan = runners.bracket.plan_of(need_text(env.data, "\(dir)/plan.json", 1048576u64)?)
         ?=> |why| Invalid("\(dir)/plan.json: \(why)")
-    let built = bracket_built(env, dir, plan)?
+    let (built, missing) = bracket_built(env, dir, plan)?
     runners.bracket.matched(plan, built) ?=> |why| Invalid(why)
-    if let Some(h) = host_name {
-        bracket_window(env, dir, plan, h)?
+    let mut stopped: Option[runners.bracket.Refusal] = match missing {
+        Some(why) => Some(Missing(clone(why))),
+        None => None,
     }
-    let raw = need_text(env.data, "\(dir)/\(BRACKET_RAW)", runners.bracket.RAW_BYTES_MAX)?
-    let w = runners.bracket.window_of(plan, raw) ?=> |r| bracket_fail(r)
-    let scored = runners.bracket.score(plan, w, built) ?=> |r| bracket_fail(r)
-    let out = runners.bracket.render(plan, w, scored)
-    put(subdir(env.data, dir)?, "report.txt", out)?
-    Ok(said(out))
+    if let (None, Some(h)) = (clone(stopped), host_name) {
+        stopped = bracket_window(env, dir, plan, h)?
+    }
+    let scored = match stopped {
+        Some(r) => Error(clone(r)),
+        None => bracket_scored(env, dir, plan, built)?,
+    }
+    let home = subdir(env.data, dir)?
+    match scored {
+        Ok(out) => {
+            put(home, "report.txt", out)?
+            Ok(said(out))
+        },
+        Error(r) => {
+            put(home, "report.txt", runners.bracket.unscored(plan, built, dir, r))?
+            Error(
+                match r {
+                    Refused(why) => Unavailable("inconclusive, the host refused the run: \(why)"),
+                    TimedOut(why) => Unavailable("inconclusive, timed out: \(why)"),
+                    Missing(why) => Unavailable("inconclusive, data missing: \(why)"),
+                    Broken(why) => Invalid("the comparison is void: \(why)"),
+                },
+            )
+        },
+    }
 }

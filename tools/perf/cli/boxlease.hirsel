@@ -1,49 +1,26 @@
-// hirsel-perf-lease: the measurement box's timing lease, installed by the operator as
+// hirsel-perf-lease: the measurement service on a box, installed by the operator as
 // /usr/local/sbin/hirsel-perf-lease and started only by the system unit
 // hirsel-perf-lease.service (see deploy/box-lease). The Exec helper refuses root, so the unit
 // runs it as the unprivileged hirsel-perf-lease user, which a polkit rule lets start and stop
-// the executor unit and nothing else. The unstarted SSH entry spools a request and holds a
+// the measure units and nothing else. The unstarted SSH entry spools a request and holds a
 // liveness lock on it; the path unit starts the service, which serves one request per run.
 //
-// `serve` waits its turn for the exclusive box lock on the stable inode (a turn that does not
-// come is a clean deferral that touches no executor), then drives control.lease.step with what
-// the box shows: the executor's activity, its job cgroups and load1. The unit's RuntimeMaxSec is the
-// watchdog and its ExecStopPost runs `restore`, so systemd restores the executor when the
-// window ends, when the client's entry process ends, when the watchdog fires and when this process
-// dies. `restore` acts only after a drain was requested, restarts the units in reverse order,
-// verifies each is active and quarantines the box when one is not. The lock file is opened
-// read-only: this service never creates, renames or unlinks it.
+// Rows run beside whatever else the box is doing: the service takes no host lock, waits for no
+// idle load and leaves the box's executor alone. Counts of the measured process do not depend
+// on its neighbours; a wall-clock comparison interleaves its arms.
 //
-// A box either times rows or tries them. A build host (its class ends in `-build`) runs a kit's
-// rows once, untimed, under a shared lock, records that beside the kit and never takes the
-// exclusive lock; a timing host only runs windows. The controller asks a build host first.
-//
-// Both locks keep one queue: every locker passes `box.turnstile` first and an exclusive one
-// keeps it, so shared lockers cannot starve a waiting window.
+// A build host (its class ends in `-build`) runs a kit's rows once, untimed, and records that
+// beside the kit. The controller asks a build host first, so a row that cannot run fails there.
 //
 // A `measure` request names a lease, the box, the kit digest and commit, and one kit family's
-// rows. Before it takes the lock the service admits the request against the box identity file and copies the
+// rows. The service admits the request against the box identity file and copies the
 // kit the entry uploaded into its own kits/DIGEST, verified against the pinned manifest and made
-// read-only. In the window each row runs as hirsel-perf-measure@ instances: system units that
+// read-only. Each row then runs as hirsel-perf-measure@ instances: system units that
 // give perf CAP_PERFMON from outside the Exec helper, pinned to the measure CPU. An AWFY row also
 // runs an input its harness must refuse, so a harness that verifies anything measures nothing.
 // Each row's folder goes back in one hashed `ok:` frame.
 
-pub const BOX_LOCK: String = "box.lock"
-
-/// The executor slice below the cgroup root: every job cgroup lives under it.
-pub const JOB_SLICE: String = "kiln.slice/kiln-executor.slice"
-
-/// The unit whose RuntimeMaxSec arms the watchdog and whose ExecStopPost restores.
-pub const UNIT: String = "hirsel-perf-lease.service"
-
 pub const SPOOL: String = "spool"
-
-/// Written before the first drain request and removed only after a verified restore.
-pub const DRAINED: String = "drained"
-
-/// Present after a failed restore; blocks every later window until an operator removes it.
-pub const QUARANTINE: String = "quarantine"
 
 /// The state directory's absolute path, as the units and the build's `--dir` name it.
 pub const STATE_ROOT: String = "/var/lib/hirsel-perf-lease"
@@ -56,28 +33,13 @@ pub const KITS: String = "kits"
 
 pub const RUNS: String = "runs"
 
-/// The box lock and the turnstile before it, by paths inside the state directory, for the
-/// units that hold them.
-pub const SHARED_LOCK: String = "/var/lib/hirsel-perf-lease/box.lock"
-
-pub const TURNSTILE: String = "/var/lib/hirsel-perf-lease/box.turnstile"
-
-/// The measure unit instance that holds the shared lock during a dry run.
-pub const DRY_LOCK: String = "dry-run-lock"
-
-/// The measure unit instance that holds the turnstile from the wait for a window to its restore.
-pub const TURN: String = "window-turn"
-
-/// How long a window waits for its turn at the box lock: the longest window another run holds.
-const TURN_WAIT_S: u64 = 1200u64
-
 /// The kit upload area the entry writes below the spool: kits/DIGEST.NAME@OFFSET chunks.
 pub const UPLOADS: String = "kits"
 
 /// The largest kit chunk the entry takes in one frame.
 pub const CHUNK_BYTES: u64 = 8388608u64
 
-/// The longest reply or window record: one transport frame.
+/// The longest reply: one transport frame.
 const REPLY_BYTES_MAX: u64 = 16777216u64
 
 /// The bytes a gated bench reads before its timed passes; the gate is a plain file.
@@ -93,17 +55,6 @@ pub fn measure_unit(instance: String) -> String {
 
 /// The reply's last line: a reader that sees it has the whole reply.
 pub const END: String = "\nend\n"
-
-/// How long `restore` waits for an external exclusive locker before restarting anyway.
-const LOCK_WAIT_S: u64 = 20u64
-
-/// How long `restore` waits for each restarted unit to report active.
-const ACTIVE_WAIT_S: u64 = 60u64
-
-/// The executor units a window drains, in drain order; restore runs in reverse.
-pub fn executor_units() -> List[String] {
-    ["kiln-executor.service"]
-}
 
 /// A lease id names spool files: 1 to 96 ASCII letters, digits and dashes, not led by a dash.
 pub fn lease_id_ok(id: String) -> bool {
@@ -131,99 +82,10 @@ fn field(text: String, key: String) -> Option[String] {
     None
 }
 
-/// load1 from /proc/loadavg in thousandths.
-pub fn load_milli(loadavg: String) -> Result[u64, String] {
-    let t = string.trim(loadavg)
-    let first = match string.split_once(t, " ") {
-        Some((a, _)) => string.from(a),
-        None => string.from(t),
-    }
-    let Some((whole, frac)) = string.split_once(first, ".") else {
-        return Error("loadavg \(first) has no decimal point")
-    }
-    let digits = string.byte_len(frac)
-    if digits == 0u64 || digits > 3u64 {
-        return Error("loadavg \(first) is not a decimal")
-    }
-    let (Ok(w), Ok(f)) = (int.parse_uint(whole, 10), int.parse_uint(frac, 10)) else {
-        return Error("loadavg \(first) is not a decimal")
-    }
-    let mut scale = 1u64
-    for _ in digits .. 3u64 {
-        scale = scale * 10u64
-    }
-    Ok(w * 1000u64 + f * scale)
-}
-
-/// The live job cgroups under the executor slice, from its cgroup.events and cgroup.stat. Dying
-/// descendants are freed memory accounting, not jobs; a populated slice with no live child
-/// still holds processes and counts as one.
-pub fn job_cgroups(events: String, stat: String) -> Result[u64, String] {
-    let Some(populated) = field(events, "populated") else {
-        return Error(string.from("cgroup.events has no populated line"))
-    }
-    let Some(n) = field(stat, "nr_descendants") else {
-        return Error(string.from("cgroup.stat has no nr_descendants line"))
-    }
-    let Ok(live) = int.parse_uint(n, 10) else {
-        return Error("nr_descendants \(n) is not a count")
-    }
-    match populated {
-        "0" => Ok(live),
-        "1" => Ok(order.max(live, 1u64)),
-        _ => Error("populated \(populated) is neither 0 nor 1"),
-    }
-}
-
-/// What the lease sees of the first executor unit: `systemctl is-active` text, the unit's
-/// ActiveEnterTimestampMonotonic (its registration: a restart changes it), live job cgroups
-/// and load1. An active unit is connected; a stopped one is drained.
-pub fn observed(
-    unit: String,
-    boot: String,
-    active: String,
-    since: u64,
-    jobs: u64,
-    load: u64,
-) -> control.lease.Observed {
-    control.lease.Observed(
-        worker: clone(unit),
-        boot: clone(boot),
-        pid: 0u64,
-        started: since,
-        connected: active == "active",
-        paused: false,
-        draining: active == "inactive" || active == "failed",
-        actions: jobs,
-        load_milli: load,
-    )
-}
-
-/// The final answer from the window's record and the restore: ok only when the window
-/// measured, every unit came back active and the lock was released.
-pub fn verdict(id: String, window: Option[String], restored: Result[String, String]) -> String {
-    let Some(w) = window else {
-        return match restored {
-            Ok(r) => "failed: lease \(id) ended before its window was recorded\n\(r)",
-            Error(why) => "quarantined: lease \(id) ended unrecorded and \(why)",
-        }
-    }
-    match restored {
-        Ok(r) => if string.starts_with(w, "ok") {
-            "\(w)\n\(r)"
-        } else {
-            "failed: \(w)\n\(r)"
-        },
-        Error(why) => "quarantined: \(why)\n\(w)",
-    }
-}
-
 // ---- the box ------------------------------------------------------------------------------
 
 type Box {
-    locks: Dir,
     state: Dir,
-    cgroups: Dir,
     proc: Dir,
     tasks: Tasks,
     e: Exec,
@@ -265,11 +127,6 @@ fn ctl(b: Box, args: List[String], secs: u64) -> Result[(u8, String), String] wa
     }
 }
 
-fn is_active(b: Box, unit: String) -> Result[String, String] waits {
-    let (_, text) = ctl(b, ["is-active", clone(unit)], 10u64)?
-    Ok(text)
-}
-
 fn text(d: Dir, p: String) -> Result[String, String] waits {
     let mut s = string.new()
     match std.file.read_string_bounded(d, mut s, p, 65536u64) {
@@ -288,29 +145,6 @@ fn long_text(d: Dir, p: String) -> Result[String, String] waits {
 
 fn exists(d: Dir, p: String) -> bool waits {
     result.is_ok(std.dir.stat(d, p))
-}
-
-fn observe(b: Box) -> Result[control.lease.Observed, String] waits {
-    let unit = clone(executor_units()[0u64])
-    let active = is_active(b, unit)?
-    let (
-        _,
-        raw,
-    ) = ctl(b, ["show", "-p", "ActiveEnterTimestampMonotonic", "--value", clone(unit)], 10u64)?
-    let Ok(since) = int.parse_uint(raw, 10) else {
-        return Error("ActiveEnterTimestampMonotonic \(raw) is not a count")
-    }
-    let jobs = if exists(b.cgroups, JOB_SLICE) {
-        job_cgroups(
-            text(b.cgroups, "\(JOB_SLICE)/cgroup.events")?,
-            text(b.cgroups, "\(JOB_SLICE)/cgroup.stat")?,
-        )?
-    } else {
-        0u64
-    }
-    let load = load_milli(text(b.proc, "loadavg")?)?
-    let boot = text(b.proc, "sys/kernel/random/boot_id")?
-    Ok(observed(unit, string.from(string.trim(boot)), active, since, jobs, load))
 }
 
 fn spool(id: String, ext: String) -> String {
@@ -594,7 +428,7 @@ fn outputs(d: Dir) -> Result[(), String] waits {
 fn run_unit(b: Box, d: Dir, unit: String, deadline: u64) -> Result[Option[String], String] waits {
     let now = seconds(b)
     if deadline <= now {
-        return Error("the window's acquisition time ran out before \(unit)")
+        return Error("the request's time ran out before \(unit)")
     }
     let (code, out) = ctl(b, ["start", clone(unit)], order.min(deadline - now, ROW_RUN_S))?
     if code == 0u8 {
@@ -823,9 +657,6 @@ const DATA_CALLS: String =
 /// How long a load server may take to print its port, and to exit once its client has left.
 const SERVER_WAIT_S: u64 = 60u64
 
-/// How long the unit that shares the box lock may take to say it holds it.
-const SHARE_WAIT_S: u64 = 60u64
-
 /// The rest of a report line that starts with `word`, once the file holds the whole line.
 fn reported(b: Box, dir: String, word: String, deadline: u64) -> Result[String, String] waits {
     let end = order.min(deadline, seconds(b) + SERVER_WAIT_S)
@@ -949,7 +780,7 @@ fn run_load(
     ])
 }
 
-/// One row's run in the window: its unit runs perf over the kit image on the measure CPU with
+/// One row's run: its unit runs perf over the kit image on the measure CPU with
 /// CAP_PERFMON, and its folder is the evidence `nightly --evidence` takes for that row.
 fn run_row(
     b: Box,
@@ -1032,78 +863,7 @@ fn dry_run_covers(b: Box, kit: String, r: control.measure.Request) -> bool waits
     }
 }
 
-/// Starts the unit that holds a lock for this service and returns its run directory.
-fn hold(
-    b: Box,
-    instance: String,
-    image: String,
-    argv: List[String],
-) -> Result[String, String] waits {
-    let at = prepare_step(b, clone(instance), image, UNCOUNTED, argv)?
-    let unit = measure_unit(instance)
-    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
-    if code != 0u8 {
-        return Error("systemctl start \(unit) exited \(code): \(out)")
-    }
-    Ok(at)
-}
-
-/// Waits in line for the exclusive box lock: a unit takes the turnstile and keeps it, then the
-/// lock is free once its last holder leaves. None when the turn does not come in time or the
-/// client leaves; `restore` ends the unit.
-fn take_turn(b: Box, id: String) -> Result[Option[std.file.Lock], String] waits {
-    let at = hold(
-        b,
-        TURN,
-        "/usr/bin/flock",
-        ["-x", TURNSTILE, "/bin/sh", "-c", "echo turn; exec sleep 2400"],
-    )?
-    let end = seconds(b) + TURN_WAIT_S
-    let mut ours = false
-    while seconds(b) < end && alive(b, id) {
-        ours = ours || string.contains(text(b.state, "\(at)/report")?, "turn\n")
-        if ours {
-            match std.file.try_lock(lock_file(b)?) {
-                Ok(take l) => return Ok(Some(take l)),
-                Error(Held(_)) => (),
-                Error(_) => return Error("cannot lock \(BOX_LOCK)"),
-            }
-        }
-        nap(b)
-    }
-    Ok(None)
-}
-
-/// Runs every requested row once, beside the executor, while a unit shares the box lock with
-/// it, so no exclusive window is disturbed. Returns the reply.
-fn dry_run(
-    b: Box,
-    id: String,
-    kit: String,
-    r: control.measure.Request,
-    hybrid: bool,
-) -> Result[String, String] waits {
-    clear_runs(b)?
-    let share = "exec 8<\(TURNSTILE) 9<\(SHARED_LOCK); flock -s 8 && flock -s 9 && exec 8<&- && echo shared && exec sleep 1100"
-    let at = hold(b, DRY_LOCK, "/bin/sh", ["-c", share])?
-    let ran = match reported(b, at, "shared", seconds(b) + SHARE_WAIT_S) {
-        Error(_) => None,
-        Ok(_) => Some(run_rows(b, id, clone(kit), clone(r), hybrid, control.lease.ACQUISITION_S)),
-    }
-    let _ = ctl(b, ["stop", measure_unit(DRY_LOCK)], 60u64)?
-    match ran {
-        None => Ok("deferred: \(control.lease.LOCK_HELD); the executor was not touched"),
-        Some(Error(why)) => Ok("failed: dry run: \(why); the executor was not touched"),
-        Some(Ok(_)) => {
-            let record = portable.workload.prepared_text(r.kit, r.rows)
-            std.file.write(b.state, dry_record(kit), string.into_bytes(take record))
-                ?=> |e| io("record the dry run", e)
-            Ok("deferred: \(control.lease.DRY_RUN); the executor was not touched")
-        },
-    }
-}
-
-/// Runs every requested row in order until one fails, the client leaves or the acquisition
+/// Runs every requested row in order until one fails, the client leaves or the request's
 /// time runs out; the folders only when every row ran.
 fn run_rows(
     b: Box,
@@ -1111,9 +871,8 @@ fn run_rows(
     kit: String,
     r: control.measure.Request,
     hybrid: bool,
-    left: u64,
 ) -> Result[List[control.measure.RowFiles], String] waits {
-    let deadline = seconds(b) + left
+    let deadline = seconds(b) + control.measure.ROWS_S
     let mut out: List[control.measure.RowFiles] = list.new()
     let mut n = 0u64
     for row in r.rows {
@@ -1126,9 +885,8 @@ fn run_rows(
     Ok(take out)
 }
 
-/// What a request asks: a probe window, a measure window for an admitted request whose kit is
-/// staged, or on a build host the untimed run of such a request. Kit staging happens before
-/// the lock, so a bad kit never touches the executor.
+/// What a request asks: whether the service answers, the rows of an admitted request whose kit
+/// is staged, or on a build host the untimed run of such a request.
 type Ask =
     Probe
     | Rows(control.measure.Request, String, bool)
@@ -1146,13 +904,10 @@ fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
     )
     let builds = control.measure.builds(me.class)
     if kind == "probe" {
-        if builds {
-            return Error("\(me.host) is a build host and runs no timed window")
-        }
         return Ok(Probe)
     }
     if kind != "measure" {
-        return Error(string.from("the lease service runs probe and measure windows only"))
+        return Error(string.from("the lease service takes probe and measure requests only"))
     }
     let r = control.measure.parse_request(body)?
     if r.lease != id {
@@ -1173,13 +928,31 @@ fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
     Ok(Rows(r, kit, hybrid))
 }
 
-fn lock_file(b: Box) -> Result[HostFile, String] waits {
-    let f = std.file.open(b.locks, BOX_LOCK, Read)
-        ?=> |e| "open \(BOX_LOCK): \(host.durable.io_text(e))"
-    Ok(take f)
+/// Runs an admitted request and returns the reply.
+fn run(b: Box, id: String, wanted: Ask) -> Result[String, String] waits {
+    match wanted {
+        Probe => Ok("ok: lease \(id) answered"),
+        Try(r, kit, hybrid) => {
+            if !dry_run_covers(b, kit, r) {
+                clear_runs(b)?
+                let _ = run_rows(b, id, clone(kit), clone(r), hybrid)?
+                let record = portable.workload.prepared_text(r.kit, r.rows)
+                std.file.write(b.state, dry_record(kit), string.into_bytes(take record))
+                    ?=> |e| io("record the dry run", e)
+            }
+            Ok("deferred: \(control.measure.DRY_RUN)")
+        },
+        Rows(r, kit, hybrid) => {
+            clear_runs(b)?
+            let at = seconds(b)
+            let ev = run_rows(b, clone(id), clone(kit), clone(r), hybrid)?
+            let frame = control.measure.frame(id, ev)
+            Ok("\(frame)\nmeasured \(list.len(ev)) rows in \(seconds(b) - at) s")
+        },
+    }
 }
 
-/// Runs the requested window, if any, and returns the line to log.
+/// Serves the first spooled request, if any, and returns the line to log.
 fn serve(b: Box) -> Result[String, String] waits {
     let Some(id) = next_request(b)? else {
         return Ok(string.from("no request is spooled"))
@@ -1188,11 +961,6 @@ fn serve(b: Box) -> Result[String, String] waits {
     std.file.remove(b.state, spool(id, "request")) ?=> |e| "claim \(id): \(host.durable.io_text(e))"
     if !lease_id_ok(id) {
         return Ok("dropped a request with a malformed lease id")
-    }
-    if exists(b.state, QUARANTINE) {
-        let why = text(b.state, QUARANTINE)?
-        answer(b, id, "blocked: quarantined: \(string.trim(why))")?
-        return Ok("refused \(id): quarantined")
     }
     if !alive(b, id) {
         return Ok("dropped \(id): its client is gone")
@@ -1204,246 +972,16 @@ fn serve(b: Box) -> Result[String, String] waits {
             return Ok("refused \(id): \(why)")
         },
     }
-    if let Try(r, kit, hybrid) = wanted {
-        let reply = if dry_run_covers(b, kit, r) {
-            "deferred: \(control.lease.DRY_RUN); the executor was not touched"
-        } else {
-            match dry_run(b, id, clone(kit), clone(r), hybrid) {
-                Ok(x) => x,
-                Error(why) => "failed: dry run: \(why); the executor was not touched",
-            }
-        }
-        answer(b, id, clone(reply))?
-        return Ok("\(id): \(reply)")
-    }
-    clear_runs(b)?
-    let Some(take held) = take_turn(b, id)? else {
-        answer(b, id, "deferred: \(control.lease.LOCK_HELD); the executor was not touched")?
-        return Ok("deferred \(id): box lock held")
-    }
-    let units = executor_units()
-    // The last window may still be restarting the executor it drained.
-    for _ in 0u64 .. ACTIVE_WAIT_S {
-        if is_active(b, units[0u64])? == "active" {
-            break
-        }
-        nap(b)
-    }
-    let mut l = control.lease.begin(clone(id), string.from("box"), clone(units))
-    let mut a = control.lease.step(mut l, LockHeld, seconds(b))
-    let mut facts: List[String] = list.new()
-    let mut evidence: Option[String] = None
-    loop {
-        let ev: control.lease.Event = match a {
-            ProbeOwner => match observe(b) {
-                Ok(x) => Probe(x),
-                Error(why) => Interrupted(why),
-            },
-            ArmWatchdog(_) => {
-                let cg = text(b.proc, "self/cgroup")?
-                if string.contains(cg, "/\(UNIT)") {
-                    WatchdogArmed
-                } else {
-                    Interrupted("not running under \(UNIT), whose RuntimeMaxSec is the watchdog")
-                }
-            },
-            RequestDrain(u) => {
-                std.file.write(b.state, DRAINED, string.into_bytes(clone(id)))
-                    ?=> |e| "record the drain: \(host.durable.io_text(e))"
-                match ctl(b, ["stop", "--no-block", clone(u)], 30u64) {
-                    Ok((0u8, _)) => DrainSet(clone(u)),
-                    Ok((n, out)) => DrainRefused(clone(u), "systemctl stop exited \(n): \(out)"),
-                    Error(why) => DrainRefused(clone(u), why),
-                }
-            },
-            Wait(s) => {
-                let mut gone = false
-                for _ in 0u64 .. order.max(s, 1u64) {
-                    nap(b)
-                    if !alive(b, id) {
-                        gone = true
-                        break
-                    }
-                }
-                if gone {
-                    Interrupted(string.from("client disconnected"))
-                } else {
-                    match observe(b) {
-                        Ok(x) => Poll(x),
-                        Error(why) => Interrupted(why),
-                    }
-                }
-            },
-            Measure(left) => match observe(b) {
-                Ok(x) => {
-                    let st = match l.started {
-                        Some(t) => seconds(b) - t,
-                        None => 0u64,
-                    }
-                    list.push(mut facts, "drained \(x.worker) in \(st) s")
-                    list.push(mut facts, "job_cgroups \(x.actions)")
-                    list.push(mut facts, "load_milli \(x.load_milli)")
-                    list.push(mut facts, "acquisition_left_s \(left)")
-                    let idle = x.actions == 0u64 && x.draining && alive(b, id)
-                    match wanted {
-                        Probe => MeasureDone(idle),
-                        Try(_, _, _) => MeasureDone(false),
-                        Rows(r, kit, hybrid) => if !idle {
-                            MeasureDone(false)
-                        } else {
-                            let at = seconds(b)
-                            match run_rows(b, id, kit, r, hybrid, left) {
-                                Ok(ev) => {
-                                    list.push(
-                                        mut facts, "measured \(list.len(ev)) rows in \(seconds(b) - at) s",
-                                    )
-                                    evidence = Some(control.measure.frame(clone(id), ev))
-                                    MeasureDone(true)
-                                },
-                                Error(why) => {
-                                    list.push(mut facts, "measurement failed: \(why)")
-                                    MeasureDone(false)
-                                },
-                            }
-                        },
-                    }
-                },
-                Error(why) => Interrupted(why),
-            },
-            TakeLock => break,
-            Restore(_) => break,
-            Alert(_) => break,
-            Stop => break,
-        }
-        a = control.lease.step(mut l, ev, seconds(b))
-    }
-    let outcome = match l.outcome {
-        Some(o) => clone(o),
-        None => control.lease.phase_text(l.phase),
-    }
-    if l.started == None {
-        // No drain was requested: nothing to restore, so this is the whole answer.
-        answer(b, id, "\(control.lease.phase_text(l.phase)); the executor was not touched")?
-        return Ok("\(id): \(control.lease.phase_text(l.phase))")
-    }
-    let mut record = if outcome != "ok" {
-        "lease \(id) \(outcome)"
-    } else if let Some(frame) = evidence {
-        clone(frame)
-    } else {
-        "ok: lease \(id) window measured"
-    }
-    for x in facts {
-        string.push(mut record, "\n")
-        string.push(mut record, x)
-    }
-    std.file.write(b.state, "\(id).window", string.into_bytes(clone(record)))
-        ?=> |e| "record the window: \(host.durable.io_text(e))"
-    let _ = take held
-    Ok("\(id): \(outcome); restore follows in ExecStopPost")
-}
-
-fn wait_lock(b: Box) -> Option[std.file.Lock] waits {
-    for _ in 0u64 .. LOCK_WAIT_S {
-        if let Ok(f) = lock_file(b) {
-            if let Ok(take l) = std.file.try_lock(take f) {
-                return Some(take l)
-            }
-        }
-        nap(b)
-    }
-    None
-}
-
-fn restart(b: Box) -> Result[String, String] waits {
-    let mut lines: List[String] = list.new()
-    let units = executor_units()
-    let n = list.len(units)
-    for i in 0u64 .. n {
-        let u = clone(units[n - 1u64 - i])
-        let (code, out) = ctl(b, ["start", "--no-block", clone(u)], 30u64)?
-        if code != 0u8 {
-            return Error("systemctl start \(u) exited \(code): \(out)")
-        }
-        let mut state = string.new()
-        for _ in 0u64 .. ACTIVE_WAIT_S {
-            state = is_active(b, u)?
-            if state == "active" {
-                break
-            }
-            nap(b)
-        }
-        if state != "active" {
-            return Error("\(u) is \(state) after \(ACTIVE_WAIT_S) s")
-        }
-        list.push(mut lines, "restored \(u) active")
-    }
-    let mut out = string.new()
-    std.string.join(mut out, lines, "\n")
-    Ok(out)
-}
-
-/// ExecStopPost: restores what a drain stopped, answers the client, then ends the units that
-/// hold a lock for the service, so the next run in line never meets a drained executor.
-fn restore(b: Box) -> Result[String, String] waits {
-    let done = restore_units(b)
-    for x in [TURN, DRY_LOCK] {
-        if exists(b.state, "\(RUNS)/\(x)") {
-            let _ = ctl(b, ["stop", measure_unit(x)], 60u64)?
-            gone(std.dir.remove_all(b.state, "\(RUNS)/\(x)"), "remove \(x)")?
-        }
-    }
-    done
-}
-
-fn restore_units(b: Box) -> Result[String, String] waits {
-    if !exists(b.state, DRAINED) {
-        return Ok(string.from("nothing to restore"))
-    }
-    let id = string.from(string.trim(text(b.state, DRAINED)?))
-    let (waited, guard) = match wait_lock(b) {
-        Some(take l) => (false, Some(take l)),
-        None => (true, None),
-    }
-    let restored = match restart(b) {
-        Ok(r) => {
-            std.file.remove(b.state, DRAINED)
-                ?=> |e| "clear the drain record: \(host.durable.io_text(e))"
-            let _ = take guard
-            let mut f = lock_file(b)?
-            let inode = match std.file.stat(mut f) {
-                Ok(s) => s.inode,
-                Error(_) => 0u64,
-            }
-            let free = result.is_ok(std.file.try_lock(take f))
-            if waited {
-                Ok("\(r)\nlock held by an external locker during the restore; inode \(inode)")
-            } else if free {
-                Ok("\(r)\nlock released; inode \(inode)")
-            } else {
-                Ok("\(r)\nlock taken by the next locker on release; inode \(inode)")
-            }
+    match run(b, clone(id), wanted) {
+        Ok(reply) => {
+            answer(b, id, reply)?
+            Ok("answered \(id)")
         },
         Error(why) => {
-            std.file.write(b.state, QUARANTINE, string.into_bytes("restore failed: \(why)"))
-                ?=> |e| "write the quarantine: \(host.durable.io_text(e))"
-            Error("restore failed: \(why)")
+            answer(b, id, "failed: \(why)")?
+            Ok("\(id) failed: \(why)")
         },
     }
-    let window = match long_text(b.state, "\(id).window") {
-        Ok(w) => Some(w),
-        Error(_) => None,
-    }
-    let failed = !result.is_ok(restored)
-    let reply = verdict(id, window, clone(restored))
-    if lease_id_ok(id) {
-        let _ = answer(b, id, reply)
-    }
-    let _ = std.file.remove(b.state, "\(id).window")
-    if failed {
-        return Error(reply)
-    }
-    Ok(reply)
 }
 
 const USAGE: u8 = 64u8
@@ -1456,9 +994,7 @@ pub fn main(
     argv: Args,
     out: Stdout,
     err: Stderr,
-    locks: Dir,
     state: Dir,
-    cgroups: Dir,
     proc: Dir,
     tasks: Tasks,
     e: Exec,
@@ -1468,13 +1004,11 @@ pub fn main(
         (1u64, Some(r)) => clone(r),
         _ => string.new(),
     }
-    let b = Box(locks: locks, state: state, cgroups: cgroups, proc: proc, tasks: tasks, e: e, c: c)
+    let b = Box(state: state, proc: proc, tasks: tasks, e: e, c: c)
     let done = match role {
         "serve" => serve(b),
-        "restore" => restore(b),
         _ => {
-            stderr.write(err, "usage: hirsel-perf-lease (serve|restore)\n")
-                ?=> |_| Exit(status: WRITE)
+            stderr.write(err, "usage: hirsel-perf-lease serve\n") ?=> |_| Exit(status: WRITE)
             return Error(Exit(status: USAGE))
         },
     }

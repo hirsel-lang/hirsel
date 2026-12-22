@@ -48,8 +48,7 @@ on enrollment, recovery, co-located placement or installer qualification.
 # Comparing variants with a parent
 
 `hirsel-perf bracket DIR --host HOST` compares one to three variants with their
-common parent on one benchmark host, in one exclusive window of at most 20
-minutes. `DIR` is below the ledger's data directory and holds:
+common parent on one benchmark host, in one window of at most 20 minutes. `DIR` is below the ledger's data directory and holds:
 
 ```text
 plan.json
@@ -62,7 +61,7 @@ A compiler kit goes in whole, for example as `arms/ARM/kit`. Its `record.json`
 stands in for the build response.
 
 ```json
-{"id": "dispatch-1", "cpus": "2", "rounds": 8, "wait_s": 3600, "budget_s": 1200,
+{"id": "dispatch-1", "cpus": "2", "rounds": 8, "budget_s": 1200, "owner": "runtime",
  "arms": [
   {"name": "parent", "commit": "FULL_SHA", "landed": 1797938222},
   {"name": "variant", "commit": "FULL_SHA"}],
@@ -78,22 +77,31 @@ that has not landed. `want` comes from an independent answer, not from an arm.
 command writes, whose output is checked instead. Set `library_change` when the
 arms are meant to differ in source as well as compiler.
 
-The host needs `~/.local/bin/box-lock`, `perf` and the Kiln executor, and must be
-one that `box-lock -x` admits. The window waits up to `wait_s` for the lock,
-stops the executor, waits for a load below 1 and runs each case as `P V1 P V2 P`
-with the variants rotated every round. It restores the executor and removes its
-files on every exit, and a timer on the host restores the executor if the window
-itself is lost. A block during which another compiler process appears is discarded
-and run again once that process has ended; the report counts these and names the
-first. A block that no longer fits the budget does not start.
+`owner` is optional and names who follows an inconclusive result up.
 
-`report.txt` gives each variant's change with a confidence interval, corrected for
-the number of variants. A change is `inconclusive` when it is within the
-parent's own spread or its drift across the window, or when there are too few
-rounds: one variant needs six, two need seven, three need eight. Include a byte
-copy of the parent as a variant to check the host.
+The host needs `perf` and passwordless `sudo`. The window takes no lock and stops no
+service, so other work may share the host. It runs each case as `P V1 P V2 P` with the
+variants rotated every round, which lets the parent runs show what the host did to
+the numbers. It removes its files on every exit. A block that no longer fits the
+budget does not start.
 
-Nothing is scored when an arm lacks its build record, was built with other
-settings, is not the file its record names, or gives a wrong answer. Exit 75 means
-the host was busy and nothing was compared. `raw.tsv` keeps every run. Without
-`--host` the command scores that file again. Use a new `DIR` for each window.
+`report.txt` gives the plan, executables, commands and evidence, then each variant's
+change with a confidence interval corrected for the number of variants. `faster` and
+`slower` are changes larger than the parent's own spread and drift. Everything else is
+`inconclusive`, which is not a loss, a pass or a sign that the variant changes nothing.
+The report says why and what to retry:
+
+| Outcome | Exit | Reason |
+| --- | --- | --- |
+| interval includes zero | 0 | the paired runs disagree on the direction |
+| parent drifted | 0 | the parent moved as much across the window |
+| parent differs from itself | 0 | the parent moved as much within a block |
+| too few rounds | 0 | one variant needs six, two need seven, three need eight |
+| same executable | 0 | the variant is a byte copy, which checks the host |
+| timed out | 75 | a run passed `limit_s`, or the window its own limit |
+| data missing | 75 | no build record or kit, or a lost run, count or end record |
+| host refused | 75 | the host lacks a tool or gave no answer |
+
+A comparison is void, with exit 65, when an arm is not the file its build recorded or a
+run fails or gives a wrong answer. `raw.tsv` keeps every run. Without `--host` the
+command scores that file again. Use a new `DIR` for each window.

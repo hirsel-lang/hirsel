@@ -306,193 +306,6 @@ fn frames_refuse_another_role_a_padded_body_and_a_changed_digest() -> Result[(),
     Ok(())
 }
 
-fn seen(worker: String, draining: bool, actions: u64) -> lease.Observed {
-    lease.Observed(
-        worker: clone(worker),
-        boot: "b1",
-        pid: 7u64,
-        started: 100u64,
-        connected: true,
-        paused: false,
-        draining: draining,
-        actions: actions,
-        load_milli: 200u64,
-    )
-}
-
-fn said(got: String, want: String) -> Result[(), String] {
-    if got == want {
-        Ok(())
-    } else {
-        Error("got `\(got)`, want `\(want)`")
-    }
-}
-
-const KILN: String = "kiln-executor.service"
-
-const HIRSEL: String = "hirsel-executor.service"
-
-/// A lease on a box where both executors run side by side.
-fn both(id: String) -> lease.Lease {
-    let units: List[String] = [KILN, HIRSEL]
-    lease.begin(id, "measure-1", units)
-}
-
-fn action_text(a: lease.Action) -> String {
-    match a {
-        TakeLock => string.from("take-lock"),
-        ProbeOwner => string.from("probe"),
-        ArmWatchdog(s) => "arm \(s)",
-        RequestDrain(u) => "drain \(u)",
-        Wait(s) => "wait \(s)",
-        Measure(s) => "measure \(s)",
-        Restore(us) => {
-            let mut names = string.new()
-            std.string.join(mut names, us, " ")
-            "restore \(names)"
-        },
-        Alert(why) => "alert \(why)",
-        Stop => string.from("stop"),
-    }
-}
-
-fn restores(a: lease.Action) -> Result[(), String] {
-    said(action_text(a), "restore \(HIRSEL) \(KILN)")
-}
-
-/// Locks, probes and arms, then asks for the first unit's drain.
-fn armed(mut l: lease.Lease) -> Result[(), String] {
-    said(action_text(lease.step(mut l, lease.LockHeld, 0u64)), "probe")?
-    said(action_text(lease.step(mut l, lease.Probe(seen("w1", false, 0u64)), 1u64)), "arm 1100")?
-    said(action_text(lease.step(mut l, lease.WatchdogArmed, 2u64)), "drain \(KILN)")
-}
-
-fn drained(mut l: lease.Lease) -> Result[(), String] {
-    armed(mut l)?
-    said(action_text(lease.step(mut l, lease.DrainSet(KILN), 3u64)), "drain \(HIRSEL)")?
-    said(action_text(lease.step(mut l, lease.DrainSet(HIRSEL), 4u64)), "wait 30")
-}
-
-fn released(mut l: lease.Lease, now: u64) -> Result[String, String] {
-    said(action_text(lease.step(mut l, lease.RestoreDone(seen("w1", false, 0u64)), now)), "stop")?
-    Ok(lease.phase_text(l.phase))
-}
-
-@test
-fn every_failure_after_the_drain_restores_only_the_owned_registration() -> Result[(), String] {
-    // A replaced registration ends the window with a restore, never a measurement.
-    let mut l = both("l1")
-    drained(mut l)?
-    restores(lease.step(mut l, lease.Poll(seen("w2", true, 0u64)), 40u64))?
-    // A drain that never goes idle restores at the drain deadline.
-    let mut d = both("l2")
-    drained(mut d)?
-    match lease.step(mut d, lease.Poll(seen("w1", true, 3u64)), 1u64 + lease.DRAIN_S) {
-        Wait(_) => (),
-        _ => return Error("a busy drain gave up before its deadline"),
-    }
-    restores(lease.step(mut d, lease.Poll(seen("w1", true, 3u64)), 2u64 + lease.DRAIN_S))?
-    // An interrupted measurement restores; acquisition is bounded by the ceiling.
-    let mut m = both("l3")
-    drained(mut m)?
-    // Drained at 2 s and idle at 33 s leaves 1,030 - 31 s of acquisition.
-    match lease.step(mut m, lease.Poll(seen("w1", true, 0u64)), 33u64) {
-        Measure(left) => assert(left == 999u64),
-        _ => return Error("an idle drained executor was not measured"),
-    }
-    restores(lease.step(mut m, lease.Interrupted("SIGHUP"), 40u64))?
-    // The owned registration still draining after restore quarantines the host.
-    let a = lease.step(mut m, lease.RestoreDone(seen("w1", true, 0u64)), 50u64)
-    match m.phase {
-        Quarantined(_) => (),
-        _ => return Error("a failed restore did not quarantine"),
-    }
-    match a {
-        Alert(_) => (),
-        _ => return Error("a quarantine raised no alert"),
-    }
-    assert(!lease.admits([clone(m.phase)]))
-    Ok(())
-}
-
-@test
-fn a_side_by_side_window_drains_in_order_and_restores_in_reverse() -> Result[(), String] {
-    // The whole window: both units drain in order, the measurement runs, both come back.
-    let mut l = both("l1")
-    drained(mut l)?
-    said(action_text(lease.step(mut l, lease.Poll(seen("w1", true, 0u64)), 33u64)), "measure 999")?
-    restores(lease.step(mut l, lease.MeasureDone(true), 500u64))?
-    said(released(mut l, 520u64)?, "released")?
-    // The second unit refuses its drain or times out: the first is still restored, and so is
-    // the second, whose request may have half-applied.
-    let mut p = both("l2")
-    armed(mut p)?
-    said(action_text(lease.step(mut p, lease.DrainSet(KILN), 3u64)), "drain \(HIRSEL)")?
-    restores(lease.step(mut p, lease.DrainRefused(HIRSEL, "timed out"), 63u64))?
-    said(released(mut p, 70u64)?, "failed: drain of \(HIRSEL) failed: timed out")?
-    // Interrupted while the second drain is outstanding: both restore.
-    let mut i = both("l3")
-    armed(mut i)?
-    let _ = lease.step(mut i, lease.DrainSet(KILN), 3u64)
-    restores(lease.step(mut i, lease.Interrupted("SIGTERM"), 5u64))?
-    // The first drain fails: only it was requested, so only it restores.
-    let mut f = both("l4")
-    armed(mut f)?
-    said(
-        action_text(lease.step(
-            mut f,
-            lease.DrainRefused(KILN, "unit not found"),
-            3u64,
-        )), "restore \(KILN)",
-    )?
-    // An acknowledgement for a unit not yet requested is a fault that restores what was.
-    let mut s = both("l5")
-    armed(mut s)?
-    said(action_text(lease.step(mut s, lease.DrainSet(HIRSEL), 3u64)), "restore \(KILN)")?
-    said(released(mut s, 9u64)?, "failed: unexpected drain acknowledgement for \(HIRSEL)")?
-    // So is a repeated acknowledgement, and an idle poll before every unit drained.
-    let mut r = both("l6")
-    drained(mut r)?
-    restores(lease.step(mut r, lease.DrainSet(HIRSEL), 5u64))?
-    let mut q = both("l7")
-    armed(mut q)?
-    let _ = lease.step(mut q, lease.DrainSet(KILN), 3u64)
-    restores(lease.step(mut q, lease.Poll(seen("w1", true, 0u64)), 33u64))?
-    said(released(mut q, 40u64)?, "failed: polled before every unit drained")?
-    // A lease with no unit never starts a drain and has nothing to restore.
-    let mut n = lease.begin("l8", "measure-1", list.new())
-    let _ = lease.step(mut n, lease.LockHeld, 0u64)
-    let _ = lease.step(mut n, lease.Probe(seen("w1", false, 0u64)), 1u64)
-    said(action_text(lease.step(mut n, lease.WatchdogArmed, 2u64)), "stop")?
-    said(lease.phase_text(n.phase), "failed: no executor unit to drain")?
-    assert(n.started == None)
-    Ok(())
-}
-
-@test
-fn a_busy_executor_or_denied_pmu_blocks_instead_of_measuring() -> Result[(), String] {
-    let mut l = both("l1")
-    let _ = lease.step(mut l, lease.LockHeld, 0u64)
-    match lease.step(mut l, lease.Probe(seen("w1", true, 0u64)), 1u64) {
-        Stop => (),
-        _ => return Error("a draining executor was leased"),
-    }
-    match l.phase {
-        Blocked(_) => (),
-        _ => return Error("a draining executor did not block"),
-    }
-    assert(l.started == None)
-    if let None = lease.preflight(4u64, list.new()) {
-        return Error("perf_event_paranoid=4 was admitted")
-    }
-    let missing: List[String] = ["perf"]
-    if let None = lease.preflight(2u64, missing) {
-        return Error("a missing tool was admitted")
-    }
-    assert(lease.preflight(2u64, list.new()) == None)
-    Ok(())
-}
-
 @test
 fn admission_errors_are_exact_ceilings() -> Result[(), String] {
     assert(qualify.error_ppm(1000000u64, 1000001u64) == Some(1u64))
@@ -770,7 +583,7 @@ fn failed_or_empty_nights_never_advance_base() -> Result[(), String] {
     }
     apply(
         mut s,
-        [nightly.close(h, card(2u64, 2u64, list.new(), list.new()), Some("lease quarantined"))],
+        [nightly.close(h, card(2u64, 2u64, list.new(), list.new()), Some("a row failed"))],
     )?
     assert(nightly.base(s) == Some("c1"))
     // A judged night advances BASE even when it regressed, and its record names the series.
@@ -866,113 +679,31 @@ fn an_unacknowledged_generation_is_replayed_and_alerts_wait_for_acknowledgement(
     Ok(())
 }
 
-fn deployed(remote: String, authorized: bool) -> Result[plan.Deployment, String] {
-    let src = "{\"schema\":\"hirsel.perf.deployment\",\"version\":1,\"hosts\":[{\"id\":\"m1\",\"class\":\"i9\",\"enabled\":true,\"provides\":[],\"cpus\":[],\"remote\":\(remote),\"authorized\":\(authorized)}]}"
-    match plan.deployment(src) {
-        Ok(d) => Ok(d),
-        Error(e) => Error(plan.error_text(e)),
-    }
-}
-
-fn drain(kind: String, rest: String) -> String {
-    "{\"destination\":\"perf@m1\",\"known_hosts\":\"/k\",\"entry\":\"/e\",\"lock\":\"/var/lock/hirsel-perf-box.lock\",\"drain\":\"\(kind)\"\(rest)}"
-}
-
-fn refusal(remote: String, authorized: bool) -> String {
-    match deployed(remote, authorized) {
-        Ok(_) => string.from("accepted"),
-        Error(why) => why,
-    }
-}
-
-fn units_text(d: plan.Deployment) -> String {
-    let Some(r) = clone(d.hosts[0u64].remote) else {
-        return string.from("no remote")
-    }
-    let mut names = string.new()
-    std.string.join(mut names, plan.drain_units(r.drain), " ")
-    match r.drain {
-        NativeLink(w, _) => "nativelink \(w): \(names)",
-        Measuring(_) => "measuring: \(names)",
-        NoDrain => "none: \(names)",
-    }
-}
-
 @test
-fn side_by_side_executor_units_parse_in_order_and_malformed_lists_are_refused() -> Result[
-    (),
-    String,
-] {
-    let pair = ",\"units\":[\"kiln-executor.service\",\"hirsel-executor.service\"]"
-    said(
-        units_text(deployed(drain("nativelink", ",\"worker\":\"m1\"\(pair)"), false)?),
-        "nativelink m1: kiln-executor.service hirsel-executor.service",
-    )?
-    said(
-        units_text(deployed(drain("measuring", pair), true)?),
-        "measuring: kiln-executor.service hirsel-executor.service",
-    )?
-    said(units_text(deployed(drain("none", ""), false)?), "none: ")?
-    let at = "deployment: $.hosts[0].remote"
-    said(
-        refusal(drain("measuring", pair), false),
-        "deployment: $.hosts[0]: a measuring.md drain needs an explicit operator authorization",
-    )?
-    said(
-        refusal(
-            drain("measuring", ",\"units\":[\"kiln-executor.service\",\"kiln-executor.service\"]"),
-            true,
-        ), "\(at).units repeats kiln-executor.service",
-    )?
-    said(refusal(drain("measuring", ",\"units\":[]"), true), "\(at).units names no executor unit")?
-    let bad = "\(at).units may not hold an empty name or one starting with '-'"
-    said(refusal(drain("measuring", ",\"units\":[\"kiln-executor.service\",\"\"]"), true), bad)?
-    said(refusal(drain("measuring", ",\"units\":[\"--now\"]"), true), bad)?
-    said(refusal(drain("measuring", ""), true), "\(at).units is missing")?
-    said(refusal(drain("nativelink", pair), false), "\(at).worker is missing")?
-    // The single-unit field is gone, and fields of another drain kind are refused.
-    said(
-        refusal(
-            drain("measuring", ",\"unit\":\"kiln-executor.service\""),
-            true,
-        ), "\(at).unit is not a recognized field",
-    )?
-    said(
-        refusal(
-            drain("measuring", ",\"worker\":\"m1\"\(pair)"),
-            true,
-        ), "\(at).worker does not apply to a measuring drain",
-    )?
-    said(refusal(drain("none", pair), false), "\(at).units does not apply to a none drain")?
-    said(
-        refusal(
-            drain("none", ",\"worker\":\"m1\""),
+fn deployments_refuse_unknown_fields_and_unsafe_remotes() -> Result[(), String] {
+    let good = "{\"destination\":\"perf@m1\",\"known_hosts\":\"/k\",\"entry\":\"/e\"}"
+    let cases: List[
+        (String, String, bool),
+    ] = [
+        ("null", "", true),
+        (clone(good), "", true),
+        (good, ",\"fallback\":\"bb03\"", false),
+        (
+            "{\"destination\":\"perf@m1\",\"known_hosts\":\"/k\",\"entry\":\"/e\",\"gate\":\"/g\"}",
+            "",
             false,
-        ), "\(at).worker does not apply to a none drain",
-    )?
-    Ok(())
-}
-
-@test
-fn deployments_refuse_unknown_fields_and_unauthorized_measuring_drains() -> Result[(), String] {
-    let head = "{\"schema\":\"hirsel.perf.deployment\",\"version\":1,\"hosts\":["
-    let ok =
-        "{\"id\":\"bb04\",\"class\":\"i9\",\"enabled\":true,\"provides\":[\"pmu\"],\"cpus\":[],\"remote\":null,\"authorized\":false}"
-    match plan.deployment("\(head)\(ok)]}") {
-        Ok(d) => assert(d.hosts[0u64].decl.id == "bb04"),
-        Error(e) => return Error(plan.error_text(e)),
-    }
-    let extra =
-        "{\"id\":\"bb04\",\"class\":\"i9\",\"enabled\":true,\"provides\":[],\"cpus\":[],\"remote\":null,\"authorized\":false,\"fallback\":\"bb03\"}"
-    match plan.deployment("\(head)\(extra)]}") {
-        Ok(_) => return Error("an unknown host field was accepted"),
-        Error(_) => (),
-    }
-    let measuring =
-        "{\"id\":\"bb03\",\"class\":\"store-r1\",\"enabled\":true,\"provides\":[],\"cpus\":[],\"remote\":{\"destination\":\"bb03\",\"known_hosts\":\"/k\",\"entry\":\"/e\",\"lock\":\"/l\",\"drain\":\"measuring\",\"units\":[\"kiln-executor.service\"]},\"authorized\":false}"
-    match plan.deployment("\(head)\(measuring)]}") {
-        Ok(_) => return Error("an unauthorized measuring drain was accepted"),
-        Error(_) => (),
+        ),
+        // Either would reach ssh as an option or another command.
+        ("{\"destination\":\"-oX\",\"known_hosts\":\"/k\",\"entry\":\"/e\"}", "", false),
+        ("{\"destination\":\"m1;true\",\"known_hosts\":\"/k\",\"entry\":\"/e\"}", "", false),
+        ("{\"destination\":\"m1\",\"known_hosts\":\"/k\",\"entry\":\"e\"}", "", false),
+    ]
+    for (remote, more, want) in cases {
+        let host = "{\"id\":\"m1\",\"class\":\"i9\",\"enabled\":true,\"provides\":[],\"cpus\":[],\"remote\":\(remote)\(more)}"
+        let doc = "{\"schema\":\"hirsel.perf.deployment\",\"version\":1,\"hosts\":[\(host)]}"
+        if result.is_ok(plan.deployment(doc)) != want {
+            return Error("\(host) was judged wrongly")
+        }
     }
     Ok(())
 }
@@ -1076,30 +807,16 @@ fn a_box_admits_only_its_own_class_rows_and_pinned_kit() -> Result[(), String] {
 }
 
 @test
-fn only_a_released_window_answers_with_evidence_for_exactly_the_asked_rows() -> Result[(), String] {
+fn a_reply_carries_evidence_for_exactly_the_asked_rows() -> Result[(), String] {
     let r = ask(["store/a", "store/b"])
     let ev: List[measure.RowFiles] = [proof("store/a"), proof("store/b")]
-    let units: List[String] = [KILN]
-    let idle = seen("w1", true, 0u64)
-    let clean: List[
-        (lease.Event, u64),
-    ] = [
-        (lease.LockHeld, 0u64),
-        (lease.Probe(seen("w1", false, 0u64)), 1u64),
-        (lease.WatchdogArmed, 2u64),
-        (lease.DrainSet(KILN), 3u64),
-        (lease.Poll(clone(idle)), 33u64),
-        (lease.MeasureDone(true), 500u64),
-        (lease.RestoreDone(seen("w1", false, 0u64)), 510u64),
-    ]
-    let (l, _) = measure.window("l1", "measure-1", clone(units), clean)
-    let reply = measure.reply_text(clone(r), clone(l), clone(ev))
-    let restored = "\ndrained w1 in 30 s\nrestored kiln-executor.service active"
-    match measure.parse_reply(clone(r), "\(reply)\(restored)") {
-        Ok((got, tail)) => if got != ev || tail != restored {
-            return Error(string.from("a released window lost its evidence"))
+    let reply = measure.frame("l1", clone(ev))
+    let trailer = "\nmeasured 2 rows in 90 s"
+    match measure.parse_reply(clone(r), "\(reply)\(trailer)") {
+        Ok((got, tail)) => if got != ev || tail != trailer {
+            return Error(string.from("a whole reply lost its evidence"))
         },
-        Error(why) => return Error("a released window was refused: \(why)"),
+        Error(why) => return Error("a whole reply was refused: \(why)"),
     }
     // A body cut short, altered under its digest, or with a forged length is refused.
     let n = string.byte_len(reply)
@@ -1125,75 +842,17 @@ fn only_a_released_window_answers_with_evidence_for_exactly_the_asked_rows() -> 
         [proof("store/a"), unsafe],
     ]
     for wrong in wrongs {
-        if let Ok(
-            _,
-        ) = measure.parse_reply(clone(r), measure.reply_text(clone(r), clone(l), wrong)) {
+        if let Ok(_) = measure.parse_reply(clone(r), measure.frame("l1", wrong)) {
             return Error(string.from("an inexact evidence set was answered ok"))
         }
     }
     let mut elsewhere = clone(r)
     elsewhere.lease = "l2"
-    if let Ok(
-        _,
-    ) = measure.parse_reply(elsewhere, measure.reply_text(clone(r), clone(l), clone(ev))) {
+    if let Ok(_) = measure.parse_reply(elsewhere, measure.frame("l1", clone(ev))) {
         return Error(string.from("another lease's evidence was taken"))
     }
-    let busy: List[(lease.Event, u64)] = [(lease.LockBusy, 0u64)]
-    let drift: List[
-        (lease.Event, u64),
-    ] = [
-        (lease.LockHeld, 0u64),
-        (lease.Probe(seen("w1", false, 0u64)), 1u64),
-        (lease.WatchdogArmed, 2u64),
-        (lease.DrainSet(KILN), 3u64),
-        (lease.Poll(seen("w2", true, 0u64)), 33u64),
-        (lease.RestoreDone(seen("w2", false, 0u64)), 40u64),
-    ]
-    let refused: List[
-        (lease.Event, u64),
-    ] = [
-        (lease.LockHeld, 0u64),
-        (lease.Probe(seen("w1", false, 0u64)), 1u64),
-        (lease.WatchdogArmed, 2u64),
-        (lease.DrainRefused(KILN, "timed out"), 62u64),
-        (lease.RestoreDone(seen("w1", false, 0u64)), 63u64),
-    ]
-    let expired: List[
-        (lease.Event, u64),
-    ] = [
-        (lease.LockHeld, 0u64),
-        (lease.Probe(seen("w1", false, 0u64)), 1u64),
-        (lease.WatchdogArmed, 2u64),
-        (lease.DrainSet(KILN), 3u64),
-        (lease.Poll(clone(idle)), 2u64 + lease.ACQUISITION_S),
-        (lease.RestoreDone(seen("w1", false, 0u64)), 3u64 + lease.ACQUISITION_S),
-    ]
-    let stuck: List[
-        (lease.Event, u64),
-    ] = [
-        (lease.LockHeld, 0u64),
-        (lease.Probe(seen("w1", false, 0u64)), 1u64),
-        (lease.WatchdogArmed, 2u64),
-        (lease.DrainSet(KILN), 3u64),
-        (lease.Poll(clone(idle)), 33u64),
-        (lease.MeasureDone(true), 500u64),
-        (lease.RestoreFailed("unit busy"), 510u64),
-    ]
-    let cases: List[
-        (List[(lease.Event, u64)], String),
-    ] = [
-        (busy, "deferred: another run holds the box lock"),
-        (drift, "failed: executor registration changed during the drain"),
-        (refused, "failed: drain of \(KILN) failed: timed out"),
-        (expired, "failed: lease expired before measurement"),
-        (stuck, "quarantined: restore failed: unit busy"),
-    ]
-    for (events, want) in cases {
-        let (l, _) = measure.window("l1", "measure-1", clone(units), events)
-        said(lease.phase_text(clone(l.phase)), want)?
-        if let Ok(_) = measure.parse_reply(clone(r), measure.reply_text(clone(r), l, clone(ev))) {
-            return Error("a \(want) window answered with evidence")
-        }
+    if let Ok(_) = measure.parse_reply(clone(r), "deferred: \(measure.DRY_RUN)") {
+        return Error(string.from("a box that timed nothing answered with evidence"))
     }
     Ok(())
 }
@@ -1285,8 +944,6 @@ fn ssh_args_disables_control_master_multiplexing() {
         destination: "ops@box-1",
         entry: "/opt/hirsel/bin/hirsel-perf-entry",
         known_hosts: "/tmp/known_hosts",
-        lock: "/tmp/box.lock",
-        drain: NoDrain,
         kits: None,
     )
     let argv = transport.ssh_args(r, "probe")
