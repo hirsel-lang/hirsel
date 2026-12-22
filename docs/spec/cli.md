@@ -1354,7 +1354,7 @@ path is stored in a cache or sent to one.
 
 ### Remote cache
 
-A build or test request can also read a remote cache, configured in
+A request can also use a remote cache, configured in
 `$XDG_CONFIG_HOME/hirsel/config.hdata` (default `~/.config/hirsel`):
 
 ```hdata
@@ -1377,6 +1377,17 @@ lookup receives (a record and its blobs, or a whole std side) and each catalog
 and pack index. All three are positive and `work_bytes` is at least
 `blob_bytes`. The same limits apply to reads and uploads. A size refusal does
 not mark the endpoint down.
+
+In the self-hosted toolchain only `hirsel build` uses the remote cache, for the checked and
+compiled members of its program, and only `cache info` reports it. `run`, `test` and `check`
+neither read nor write it, and no command there shares std sides, package images or test passes
+yet. A build sends its requests one after another, and it uploads before it exits.
+
+`signing_key` is the absolute path of an unencrypted PKCS#8 Ed25519 key in DER form.
+Verified catalogs and pack indexes are kept in `packs/depots` of the user's build
+cache. A configuration error ends the build with exit 1 before it compiles. A cache that
+cannot be reached only costs a local build, which says so on standard error. An answer that
+fails a check is a miss.
 
 An unknown field in the `Remote` record is an error. The remote is a depot of
 `.hpack` packs in their signed form, in namespaces: `m/`, the main one, and

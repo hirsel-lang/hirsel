@@ -1,0 +1,692 @@
+//! What a build reads from and writes to a remote cache, over any transport: signed catalogs,
+//! the packs they list, and the records in those packs.
+
+/// The condition a request makes of the file at its path. A tag is an entity tag, quoted.
+pub type When: key = Always | Absent | Same(String) | Changed(String)
+
+/// A read of a path, whole or a byte range, or with `body` a write.
+pub type Ask {
+    path: String,
+    range: Option[(u64, u64)],
+    when: When,
+    body: Option[Bytes],
+    limit: u64,
+}
+
+/// An HTTP answer. A transport failure and a 5xx status are errors of the request instead.
+pub type Answer {
+    status: u16,
+    tag: Option[String],
+    body: Bytes,
+}
+
+type State: key = Unknown | Missing | Tagged(String)
+
+type Catalog {
+    packs: List[depot_pack.Listed],
+    state: State,
+}
+
+type Shelved {
+    path: String,
+    index: depot_pack.Index,
+}
+
+/// One native member of a program: its content fingerprint and its encoding.
+pub type Member {
+    fingerprint: Bytes,
+    data: Bytes,
+}
+
+/// What names a program's records: the digest of every pinned input its members depend on, the
+/// program, and the source it was built from.
+pub type Program {
+    base: Bytes,
+    name: Bytes,
+    source: Bytes,
+}
+
+pub type Remote {
+    settings: Settings,
+    /// `host:<triple>:<compiler>`.
+    domain: String,
+    keep: Dir,
+}
+
+pub opaque type Builder {
+    public: Bytes,
+    signer: pkg_registry.Signer,
+}
+
+/// Entries of one pack closer than this are read by one range.
+const GAP: u64 = 16384
+
+const ATTEMPTS: u64 = 8
+
+const VERSION: u32 = 1
+
+const DIGEST: u64 = 32
+
+/// The key of `signing_key`: an unencrypted PKCS#8 Ed25519 key.
+pub fn builder(der: Bytes, path: String) -> Result[Builder, String] {
+    let Some(take signer) = pkg_registry.raw_ed25519(der, path) else {
+        return Error("\(path): not a PKCS#8 Ed25519 key")
+    }
+    Ok(Builder(public: pkg_registry.signer_public(signer), signer: take signer))
+}
+
+pub fn builder_key(b: Builder) -> Bytes {
+    clone(b.public)
+}
+
+/// The id a depot and `cache info` name a key by.
+pub fn key_id(public: Bytes) -> String {
+    std.hex.encode(depot_pack.framed([clone(b"hirsel.builder-key.v1"), clone(public)]))
+}
+
+fn scope(domain: String, space: String) -> String {
+    let mut version: Bytes = []
+    list.put_word_le(mut version, VERSION)
+    std
+        .hex
+        .encode(depot_pack
+        .framed([
+        clone(b"hirsel.depot-scope.v2"),
+        take version,
+        clone(string.as_bytes(domain)),
+        clone(string.as_bytes(space)),
+    ]))
+}
+
+fn catalog_path(r: Remote, space: String, key: Bytes) -> String {
+    "/\(space)c/\(key_id(key))/\(scope(r.domain,space))"
+}
+
+fn pack_path(space: String, digest: Bytes) -> String {
+    "/\(space)p/\(std.hex.encode(digest))"
+}
+
+// One directory for each builder and namespace of a depot. It holds the last verified catalog
+// and the index of each pack that catalog lists.
+fn kept_dir(r: Remote, space: String, key: Bytes) -> String {
+    let name = depot_pack
+        .framed([clone(string.as_bytes(r.settings.url)), clone(string.as_bytes(space)), clone(key)])
+    std.hex.encode(list.slice(name, 0, 16))
+}
+
+fn read_kept(r: Remote, name: String, limit: u64) -> Option[Bytes] waits {
+    let mut data: Bytes = []
+    if result.is_err(std.file.read_bounded(r.keep, mut data, name, limit)) {
+        return None
+    }
+    Some(take data)
+}
+
+fn write_kept(r: Remote, dir: String, name: String, data: Bytes) waits {
+    if let Ok(opened) = std.dir.create_dir_all(r.keep, dir) {
+        let _ = std.file.replace(opened, name, data)
+    }
+}
+
+fn keep_catalog(r: Remote, dir: String, path: String, tag: String, data: Bytes) waits {
+    let mut out: Bytes = []
+    for part in [clone(path), clone(tag)] {
+        list.put_word_le(mut out, string.byte_len(part))
+        list.append(mut out, string.as_bytes(part))
+    }
+    list.append(mut out, data)
+    write_kept(r, dir, "catalog.hpack", out)
+}
+
+fn kept_part(data: Bytes, mut at: u64) -> Option[Bytes] {
+    let total = list.len(data)
+    if total - at < 8 {
+        return None
+    }
+    let size: u64 = list.word_le(data, at)
+    at += 8
+    if size > total - at {
+        return None
+    }
+    let part = clone(list.slice(data, at, at + size))
+    at += size
+    Some(take part)
+}
+
+fn kept_catalog(
+    r: Remote,
+    dir: String,
+    path: String,
+    key: Bytes,
+) -> Option[(String, List[depot_pack.Listed])] waits {
+    let data = read_kept(
+        r, "\(dir)/catalog.hpack",
+        int.saturating_add(r.settings.limits.work_bytes, 4096),
+    )?
+    let mut at = 0u64
+    if kept_part(data, mut at)? != string.as_bytes(path) {
+        return None
+    }
+    let tag = result.ok(string.from_utf8(kept_part(data, mut at)?))?
+    let packs = depot_pack.open_catalog(list.slice(data, at, list.len(data)), key)?
+    Some((take tag, take packs))
+}
+
+// The builder's current catalog. A failed or unverifiable answer leaves the kept copy to read
+// and nothing to write over.
+fn refresh(
+    r: Remote,
+    space: String,
+    key: Bytes,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[Catalog, String] waits {
+    let path = catalog_path(r, space, key)
+    let dir = kept_dir(r, space, key)
+    let kept = kept_catalog(r, dir, path, key)
+    let when = match view kept {
+        Some((tag, _)) => Changed(clone(tag)),
+        None => Always,
+    }
+    let answer = ask(Ask(
+        path: clone(path),
+        range: None,
+        when: take when,
+        body: None,
+        limit: r.settings.limits.work_bytes,
+    ))?
+    if answer.status == 404 {
+        let _ = std.dir.remove_all(r.keep, dir)
+        return Ok(Catalog(packs: [], state: Missing))
+    }
+    if answer.status == 200 {
+        if let Some(take packs) = depot_pack.open_catalog(answer.body, key) {
+            let Some(tag) = view answer.tag else {
+                return Ok(Catalog(packs: take packs, state: Unknown))
+            }
+            keep_catalog(r, dir, path, tag, answer.body)
+            return Ok(Catalog(packs: take packs, state: Tagged(clone(tag))))
+        }
+    }
+    match take kept {
+        Some(
+            (take tag, take packs),
+        ) => Ok(Catalog(
+            packs: take packs,
+            state: if answer.status == 304 {
+                Tagged(take tag)
+            } else {
+                Unknown
+            },
+        )),
+        None => Ok(Catalog(packs: [], state: Unknown)),
+    }
+}
+
+// `cache gc` collects what ends in `.hpack`.
+fn kept_index(listed: depot_pack.Listed) -> String {
+    "\(std.hex.encode(listed.digest)).hpack"
+}
+
+fn load_index(
+    r: Remote,
+    space: String,
+    key: Bytes,
+    listed: depot_pack.Listed,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[Option[depot_pack.Index], String] waits {
+    let size = listed.size - listed.index
+    if size > r.settings.limits.work_bytes {
+        return Ok(None)
+    }
+    let dir = kept_dir(r, space, key)
+    let name = kept_index(listed)
+    if let Some(data) = read_kept(r, "\(dir)/\(name)", size) {
+        if let Some(take index) = depot_pack.open_index(data, listed.size, key) {
+            return Ok(Some(take index))
+        }
+    }
+    let answer = ask(Ask(
+        path: pack_path(space, listed.digest),
+        range: Some((listed.index, listed.size)),
+        when: Always,
+        body: None,
+        limit: size,
+    ))?
+    if answer.status != 206 || list.len(answer.body) != size {
+        return Ok(None)
+    }
+    let Some(take index) = depot_pack.open_index(answer.body, listed.size, key) else {
+        return Ok(None)
+    }
+    if index.listing {
+        return Ok(None)
+    }
+    write_kept(r, dir, name, answer.body)
+    Ok(Some(take index))
+}
+
+fn forget_unlisted(r: Remote, dir: String, packs: List[depot_pack.Listed]) waits {
+    let mut names: Map[String, bool] = map.new()
+    for pack in packs {
+        map.insert(mut names, kept_index(pack), true)
+    }
+    let Ok(opened) = host.open_dir(r.keep, dir) else {
+        return
+    }
+    let mut found: List[std.dir.Entry] = []
+    if result.is_err(std.dir.list(opened, mut found, None)) {
+        return
+    }
+    for entry in found {
+        if entry.name != "catalog.hpack" && !map.contains(names, entry.name) {
+            let _ = std.file.remove(r.keep, "\(dir)/\(entry.name)")
+        }
+    }
+}
+
+fn shelve(
+    r: Remote,
+    space: String,
+    key: Bytes,
+    mut shelf: List[Shelved],
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[Catalog, String] waits {
+    let catalog = refresh(r, space, key, ask)?
+    for pack in catalog.packs {
+        if let Some(take index) = load_index(r, space, key, pack, ask)? {
+            list.push(mut shelf, Shelved(path: pack_path(space, pack.digest), index: take index))
+        }
+    }
+    forget_unlisted(r, kept_dir(r, space, key), catalog.packs)
+    Ok(take catalog)
+}
+
+fn find(index: depot_pack.Index, name: Bytes) -> Option[u64] {
+    result.ok(std.list.binary_search_by(
+        index.entries,
+        scoped fn(row: depot_pack.Placed) -> Order {
+            list.compare_bytes(row.name, name)
+        },
+    ))
+}
+
+// The records at the given rows of one pack, each checked against its signed digest. A refused
+// or damaged range only leaves its records out.
+fn read_rows(
+    pack: Shelved,
+    take rows: List[(u64, u64)],
+    limits: Limits,
+    mut budget: u64,
+    mut found: List[Option[Bytes]],
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[(), String] waits {
+    let mut wanted: List[(u64, u64)] = []
+    for (row, slot) in rows {
+        let size = pack.index.entries[row].size
+        if size <= limits.record_bytes && size <= budget {
+            budget -= size
+            list.push(mut wanted, (row, slot))
+        }
+    }
+    std.list.sort(
+        mut wanted,
+        scoped fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    let mut first = 0u64
+    while first < list.len(wanted) {
+        let start = pack.index.entries[wanted[first].0].at
+        let mut end = start + pack.index.entries[wanted[first].0].size
+        let mut next = first + 1
+        while next < list.len(wanted) {
+            let row = view pack.index.entries[wanted[next].0]
+            if row.at - end > GAP || row.at + row.size - start > limits.work_bytes {
+                break
+            }
+            end = row.at + row.size
+            next += 1
+        }
+        let answer = ask(Ask(
+            path: clone(pack.path),
+            range: Some((start, end)),
+            when: Always,
+            body: None,
+            limit: end - start,
+        ))?
+        if answer.status == 206 && list.len(answer.body) == end - start {
+            for i in first .. next {
+                let row = view pack.index.entries[wanted[i].0]
+                let data = list.slice(answer.body, row.at - start, row.at - start + row.size)
+                if depot_pack.digest(data) == row.hash {
+                    found[wanted[i].1] = Some(clone(data))
+                }
+            }
+        }
+        first = next
+    }
+    Ok(())
+}
+
+// Every program record starts with its program. The rest of its name is a digest prefix of the
+// source and a sequence number.
+fn program_name(p: Program) -> Bytes {
+    let name = depot_pack.framed([clone(b"hirsel.depot-program.v1"), clone(p.base), clone(p.name)])
+    let mut out = clone(list.slice(name, 0, 16))
+    list.append(mut out, list.slice(p.source, 0, 8))
+    take out
+}
+
+fn member_name(p: Program, fingerprint: Bytes) -> Bytes {
+    depot_pack.framed([clone(b"hirsel.depot-member.v1"), clone(p.base), clone(fingerprint)])
+}
+
+// The record of the same source, else of the latest one.
+fn newest(shelf: List[Shelved], p: Program) -> Option[(u64, u64)] {
+    let name = program_name(p)
+    let mut best: Option[(u64, u64)] = None
+    let mut rank = (false, 0u64)
+    for i in 0u64 .. list.len(shelf) {
+        let rows = view shelf[i].index.entries
+        for j in 0u64 .. list.len(rows) {
+            if list.slice(rows[j].name, 0, 16) != list.slice(name, 0, 16) {
+                continue
+            }
+            let same = list.slice(rows[j].name, 16, 24) == list.slice(name, 16, 24)
+            let at: u64 = list.word_be(rows[j].name, 24)
+            if best == None || same && !rank.0 || same == rank.0 && at > rank.1 {
+                best = Some((i, j))
+                rank = (same, at)
+            }
+        }
+    }
+    best
+}
+
+/// The members of `program` a trusted builder published, without those `have` accepts.
+pub fn receive(
+    r: Remote,
+    program: Program,
+    have: scoped fn(Bytes) -> bool,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[List[Member], String] waits {
+    let mut shelf: List[Shelved] = []
+    let mut spaces: List[String] = [clone(r.settings.space)]
+    if r.settings.space != "m/" {
+        list.push(mut spaces, "m/")
+    }
+    for space in spaces {
+        for key in r.settings.trusted {
+            let _ = shelve(r, space, key, mut shelf, ask)?
+        }
+    }
+    let mut members: List[Member] = []
+    let Some((pack, row)) = newest(shelf, program) else {
+        return Ok(take members)
+    }
+    let mut budget = r.settings.limits.work_bytes
+    let mut listed: List[Option[Bytes]] = [None]
+    read_rows(shelf[pack], [(row, 0)], r.settings.limits, mut budget, mut listed, ask)?
+    let Some(rows) = view listed[0] else {
+        return Ok(take members)
+    }
+    if list.len(rows) % DIGEST != 0 {
+        return Ok(take members)
+    }
+    let mut wanted: List[Bytes] = []
+    let mut found: List[Option[Bytes]] = []
+    let mut places: List[List[(u64, u64)]] = []
+    for _ in shelf {
+        list.push(mut places, [])
+    }
+    let mut seen: Map[Bytes, bool] = map.new()
+    for i in 0u64 .. list.len(rows) / DIGEST {
+        let fingerprint = list.slice(rows, i * DIGEST, i * DIGEST + DIGEST)
+        if have(fingerprint) || map.contains(seen, fingerprint) {
+            continue
+        }
+        map.insert(mut seen, clone(fingerprint), true)
+        let name = member_name(program, fingerprint)
+        for j in 0u64 .. list.len(shelf) {
+            if let Some(at) = find(shelf[j].index, name) {
+                list.push(mut places[j], (at, list.len(wanted)))
+                list.push(mut wanted, clone(fingerprint))
+                list.push(mut found, None)
+                break
+            }
+        }
+    }
+    for j in 0u64 .. list.len(shelf) {
+        read_rows(shelf[j], clone(places[j]), r.settings.limits, mut budget, mut found, ask)?
+    }
+    for i in 0u64 .. list.len(wanted) {
+        if let Some(data) = view found[i] {
+            list.push(mut members, Member(fingerprint: clone(wanted[i]), data: clone(data)))
+        }
+    }
+    Ok(take members)
+}
+
+fn refused(what: String, status: u16) -> String {
+    if status == 401 || status == 403 {
+        return "the remote cache refused this credential's write (HTTP \(status))"
+    }
+    if status == 413 {
+        return "the remote cache refused a \(what) of this size (HTTP 413)"
+    }
+    "the remote cache refused a \(what) (HTTP \(status))"
+}
+
+// Splits what the builder's own packs lack into packs of at most `blob_bytes` of entries.
+fn missing(
+    r: Remote,
+    shelf: List[Shelved],
+    program: Program,
+    fingerprints: List[Bytes],
+    members: List[Member],
+    now_ms: u64,
+) -> List[List[depot_pack.Entry]] {
+    let mut entries: List[depot_pack.Entry] = []
+    for part in members {
+        let name = member_name(program, part.fingerprint)
+        if list.len(part.data) <= r.settings.limits.record_bytes
+            && !std.list.any(
+                shelf,
+                scoped fn(pack: Shelved) -> bool {
+                    option.is_some(find(pack.index, name))
+                },
+            ) {
+            list.push(mut entries, depot_pack.Entry(name: take name, payload: clone(part.data)))
+        }
+    }
+    let mut name = program_name(program)
+    let recorded = match newest(shelf, program) {
+        Some((i, j)) => list.slice(shelf[i].index.entries[j].name, 0, 24) == name,
+        None => false,
+    }
+    let mut rows: Bytes = []
+    for fingerprint in fingerprints {
+        list.append(mut rows, fingerprint)
+    }
+    if !recorded && list.len(rows) <= r.settings.limits.record_bytes {
+        list.put_word_be(mut name, now_ms)
+        list.push(mut entries, depot_pack.Entry(name: take name, payload: take rows))
+    }
+    let mut packs: List[List[depot_pack.Entry]] = []
+    let mut held = 0u64
+    while let Some(take entry) = list.pop(mut entries) {
+        let size = list.len(entry.payload)
+        let last = list.len(packs)
+        if last == 0 || held + size > r.settings.limits.blob_bytes {
+            if size > r.settings.limits.blob_bytes {
+                continue
+            }
+            list.push(mut packs, [take entry])
+            held = size
+        } else {
+            list.push(mut packs[last - 1], take entry)
+            held += size
+        }
+    }
+    take packs
+}
+
+/// Writes the members this builder's own catalog lacks as new packs, then the catalog that
+/// lists them, again whenever another writer moved it first. An error says why it stopped.
+pub fn publish(
+    r: Remote,
+    b: Builder,
+    program: Program,
+    fingerprints: List[Bytes],
+    members: List[Member],
+    now_ms: u64,
+    late: scoped fn() -> bool,
+    ask: scoped fn(Ask) -> Result[Answer, String] waits,
+) -> Result[(), String] waits {
+    let space = view r.settings.space
+    let sign = scoped fn(message: Bytes) -> Bytes {
+        pkg_registry.prove(b.signer, message)
+    }
+    let path = catalog_path(r, space, b.public)
+    let mut shelf: List[Shelved] = []
+    let mut current = shelve(r, space, b.public, mut shelf, ask)?
+    let packs = missing(r, shelf, program, fingerprints, members, now_ms)
+    if list.is_empty(packs) {
+        return Ok(())
+    }
+    let mut added: List[depot_pack.Listed] = []
+    for entries in packs {
+        if current.state == Unknown {
+            break
+        }
+        if late() {
+            return Error("host.remote.drain_s ran out before the upload finished")
+        }
+        let data = depot_pack.seal_pack(clone(entries), b.public, sign)
+        let digest = depot_pack.digest(data)
+        let answer = ask(Ask(
+            path: pack_path(space, digest),
+            range: None,
+            when: Absent,
+            body: Some(clone(data)),
+            limit: 65536,
+        ))?
+        if answer.status != 412 && (answer.status < 200 || answer.status > 299) {
+            return Error(refused("pack", answer.status))
+        }
+        list.push(
+            mut added,
+            depot_pack.Listed(
+                digest: take digest,
+                size: list.len(data),
+                index: option.unwrap(depot_pack.index_start(data)),
+            ),
+        )
+    }
+    for _ in 0u64 .. ATTEMPTS {
+        let when = match view current.state {
+            Missing => Absent,
+            Tagged(tag) => Same(clone(tag)),
+            Unknown => return Error("the remote cache did not return this builder's own catalog"),
+        }
+        if late() {
+            return Error("host.remote.drain_s ran out before the upload finished")
+        }
+        let mut listed = clone(current.packs)
+        for pack in added {
+            if !std.list.any(
+                listed,
+                scoped fn(other: depot_pack.Listed) -> bool {
+                    other.digest == pack.digest
+                },
+            ) {
+                list.push(mut listed, clone(pack))
+            }
+        }
+        let data = depot_pack.seal_catalog(listed, b.public, sign)
+        if list.len(data) > r.settings.limits.work_bytes {
+            return Error("this builder's catalog is larger than host.remote.work_bytes")
+        }
+        let answer = ask(Ask(
+            path: clone(path),
+            range: None,
+            when: take when,
+            body: Some(clone(data)),
+            limit: 65536,
+        ))?
+        if answer.status >= 200 && answer.status <= 299 {
+            return Ok(())
+        }
+        if answer.status != 412 {
+            return Error(refused("catalog", answer.status))
+        }
+        current = refresh(r, space, b.public, ask)?
+    }
+    Error("other writers kept moving this builder's catalog")
+}
+
+/// Answers from a depot kept as a directory. `write` replaces one file atomically, and its
+/// caller holds the directory's lock across the whole call.
+pub fn directory_answer(
+    at: Option[Dir],
+    want: Ask,
+    write: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Result[Answer, String] waits {
+    let Some(rel) = string.strip_prefix(want.path, "/") else {
+        return Error("invalid depot path")
+    }
+    if let (Some(d), Some((start, end))) = (view at, want.range) {
+        let Ok(take opened) = host.open(d, rel, Read) else {
+            return Ok(Answer(status: 404, tag: None, body: []))
+        }
+        let mut f = take opened
+        let mut data: Bytes = list.with_capacity(end - start)
+        let read = host.read_at(mut f, start, mut data)
+        let _ = host.close(take f)
+        if result.is_err(read) || list.len(data) != end - start {
+            return Ok(Answer(status: 416, tag: None, body: []))
+        }
+        return Ok(Answer(status: 206, tag: None, body: take data))
+    }
+    let mut held: Option[Bytes] = None
+    if let Some(d) = view at {
+        let mut data: Bytes = []
+        let limit = if option.is_some(want.body) {
+            18446744073709551615
+        } else {
+            want.limit
+        }
+        match std.file.read_bounded(d, mut data, rel, limit) {
+            Ok(()) => {
+                held = Some(take data)
+            },
+            Error(ReadError(Io(NotFound))) => {},
+            Error(_) => return Ok(Answer(status: 413, tag: None, body: [])),
+        }
+    }
+    let tag = match view held {
+        Some(data) => Some("\"\(std.sha256.hex(data))\""),
+        None => None,
+    }
+    let Some(body) = view want.body else {
+        let Some(take data) = take held else {
+            return Ok(Answer(status: 404, tag: None, body: []))
+        }
+        if let (Changed(known), Some(current)) = (view want.when, view tag) {
+            if known == current {
+                return Ok(Answer(status: 304, tag: Some(clone(current)), body: []))
+            }
+        }
+        return Ok(Answer(status: 200, tag: take tag, body: take data))
+    }
+    let holds = match view want.when {
+        Absent => option.is_none(tag),
+        Same(known) => tag == Some(clone(known)),
+        _ => false,
+    }
+    if !holds {
+        return Ok(Answer(status: 412, tag: None, body: []))
+    }
+    write(clone(rel), body)?
+    Ok(Answer(status: 201, tag: Some("\"\(std.sha256.hex(body))\""), body: []))
+}

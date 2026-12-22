@@ -79,3 +79,378 @@ fn exercise_cache(d: Dir, child: String) -> Result[(), String] waits {
     let _ = take lock
     Ok(())
 }
+
+/// The depot's own reader accepts what the command line writes, and the command line reads
+/// back the entries it wrote.
+@test
+fn command_line_packs_open_with_the_depot_reader() -> Result[(), ()] {
+    let mut seed: Bytes = []
+    list.fill(mut seed, 32, 7)
+    let public = cli.ed25519_core.ed25519_public_key(seed)
+    let sign = scoped fn(message: Bytes) -> Bytes {
+        cli.ed25519_core.ed25519_sign(seed, public, message)
+    }
+    for count in [0u64, 1u64, 7u64, 8u64, 300u64] {
+        let mut entries: List[cli.depot_pack.Entry] = []
+        for i in 0u64 .. count {
+            let mut payload: Bytes = []
+            list.fill(mut payload, i % 19, int.truncate(i))
+            list.push(
+                mut entries,
+                cli.depot_pack.Entry(
+                    name: cli.depot_pack.digest(string.as_bytes("\(i)")),
+                    payload: take payload,
+                ),
+            )
+        }
+        let mut data = cli.depot_pack.seal_pack(clone(entries), public, sign)
+        let total = list.len(data)
+        let Some(seen) = packs.verify(data, public, false) else {
+            fail("the depot refused a pack of \(count) entries")
+        }
+        assert(cli.depot_pack.index_start(data) == Some(seen.index))
+        for entry in entries {
+            assert(packs.record(data, public, entry.name) == Some(clone(entry.payload)))
+        }
+        let index = clone(list.slice(data, seen.index, total))
+        let Some(opened) = cli.depot_pack.open_index(index, total, public) else {
+            fail("the command line refused its own pack of \(count) entries")
+        }
+        assert(list.len(opened.entries) == count)
+        for row in opened.entries {
+            assert(cli.depot_pack.digest(list.slice(data, row.at, row.at + row.size)) == row.hash)
+        }
+        let listed = cli.depot_pack.Listed(
+            digest: cli.depot_pack.digest(data),
+            size: total,
+            index: seen.index,
+        )
+        let catalog = cli.depot_pack.seal_catalog([clone(listed)], public, sign)
+        let Some(known) = packs.verify(catalog, public, true) else {
+            fail("the depot refused a catalog")
+        }
+        assert(known.listings[0].digest == std.hex.encode(listed.digest))
+        assert(known.listings[0].size == total && known.listings[0].index == seen.index)
+        let Some(packed) = cli.depot_pack.open_catalog(catalog, public) else {
+            fail("the command line refused its own catalog")
+        }
+        assert(list.len(packed) == 1 && packed[0].digest == listed.digest)
+        assert(packed[0].size == total && packed[0].index == seen.index)
+        for at in seen.index .. total {
+            if at % 13 != 0 && at + 200 < total {
+                continue
+            }
+            data[at] = data[at] ^ 1
+            let changed = clone(list.slice(data, seen.index, total))
+            if option.is_some(cli.depot_pack.open_index(changed, total, public)) {
+                fail("accepted a change at \(at)")
+            }
+            data[at] = data[at] ^ 1
+        }
+    }
+    Ok(())
+}
+
+type Depot: key = Served | Directory
+
+fn seeded(byte: u8) -> cli.depot_cache.Builder {
+    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    list.fill(mut der, 32, byte)
+    result.unwrap(cli.depot_cache.builder(der, "key"))
+}
+
+fn trusting(keep: Dir, keys: List[Bytes]) -> cli.depot_cache.Remote {
+    let mut listed = ""
+    for key in keys {
+        listed = "\(listed)\"\(std.hex.encode(key))\","
+    }
+    let text = "user_v1.Config(routes: [], cache: Some(Remote(url: \"file:///depot\", trusted: [\(listed)], settings: Some(RemoteSettings(record_bytes: Some(4096), blob_bytes: Some(8192), work_bytes: Some(65536))))))\n"
+    let Some(
+        take settings,
+    ) = result.unwrap(cli.depot_cache.configured(string.as_bytes(text), [])) else {
+        fail("no remote")
+    }
+    cli.depot_cache.Remote(settings: take settings, domain: "host:test:0", keep)
+}
+
+// Answers one request as the depot does, signed for by `key` alone.
+fn answer(
+    kind: Depot,
+    d: Dir,
+    key: Bytes,
+    ask: cli.depot_cache.Ask,
+) -> Result[cli.depot_cache.Answer, String] waits {
+    if kind == Directory {
+        return cli.depot_cache.directory_answer(
+            Some(d),
+            ask,
+            scoped fn(name: String, data: Bytes) -> Result[(), String] waits {
+                let into = std.dir.create_dir_all(d, option.unwrap(std.path.parent(name)))
+                    ?=> |_| "cannot make a directory"
+                std.file.replace(into, std.path.name(name), data) ?=> |_| "cannot write"
+                Ok(())
+            },
+        )
+    }
+    let mut fields: Map[String, String] = map.new()
+    match view ask.when {
+        Always => {},
+        Absent => map.insert(mut fields, "if-none-match", "*"),
+        Same(tag) => map.insert(mut fields, "if-match", clone(tag)),
+        Changed(tag) => map.insert(mut fields, "if-none-match", clone(tag)),
+    }
+    if let Some((start, end)) = ask.range {
+        map.insert(mut fields, "range", "bytes=\(start)-\(end-1)")
+    }
+    let request = wire.Request(
+        method: if option.is_some(ask.body) {
+            "PUT"
+        } else {
+            "GET"
+        },
+        path: clone(ask.path),
+        fields: take fields,
+        body: option.unwrap_or(clone(ask.body), []),
+    )
+    match store.handle(d, key, 65536, request) {
+        Ok(reply) => {
+            let mut tag: Option[String] = None
+            for (name, value) in reply.headers {
+                if name == "ETag" {
+                    tag = Some(clone(value))
+                }
+            }
+            Ok(cli.depot_cache.Answer(status: reply.status, tag: take tag, body: clone(reply.body)))
+        },
+        Error(status) => Ok(cli.depot_cache.Answer(status, tag: None, body: [])),
+    }
+}
+
+fn member(byte: u8, size: u64) -> cli.depot_cache.Member {
+    let mut data: Bytes = []
+    list.fill(mut data, size, byte)
+    cli.depot_cache.Member(fingerprint: std_digest(data), data: take data)
+}
+
+fn std_digest(data: Bytes) -> Bytes {
+    result.unwrap(std.hex.decode_string(std.sha256.hex(data)))
+}
+
+fn compiled(name: Bytes, source: Bytes) -> cli.depot_cache.Program {
+    cli.depot_cache.Program(base: clone(b"pins"), name: clone(name), source: std_digest(source))
+}
+
+fn upload(
+    kind: Depot,
+    d: Dir,
+    remote: cli.depot_cache.Remote,
+    builder: cli.depot_cache.Builder,
+    program: cli.depot_cache.Program,
+    members: List[cli.depot_cache.Member],
+    before: scoped fn(cli.depot_cache.Ask) -> u16 waits,
+) -> Result[(), String] waits {
+    let mut all: List[Bytes] = []
+    for part in members {
+        list.push(mut all, clone(part.fingerprint))
+    }
+    let key = cli.depot_cache.builder_key(builder)
+    cli.depot_cache.publish(
+        remote,
+        builder,
+        program,
+        all,
+        members,
+        7,
+        scoped fn() -> bool {
+            false
+        },
+        scoped fn(ask: cli.depot_cache.Ask) -> Result[cli.depot_cache.Answer, String] waits {
+            let status = before(ask)
+            if status != 0 {
+                return Ok(cli.depot_cache.Answer(status, tag: None, body: []))
+            }
+            answer(kind, d, key, ask)
+        },
+    )
+}
+
+fn download(
+    kind: Depot,
+    d: Dir,
+    remote: cli.depot_cache.Remote,
+    key: Bytes,
+    program: cli.depot_cache.Program,
+    held: List[Bytes],
+    mut asked: u64,
+) -> List[cli.depot_cache.Member] waits {
+    let mut count = 0u64
+    let found = cli.depot_cache.receive(
+        remote,
+        program,
+        scoped fn(fingerprint: Bytes) -> bool {
+            std.list.contains(held, fingerprint)
+        },
+        scoped fn(ask: cli.depot_cache.Ask) -> Result[cli.depot_cache.Answer, String] waits {
+            count += 1
+            answer(kind, d, key, ask)
+        },
+    )
+    asked = count
+    result.unwrap(take found)
+}
+
+fn same_members(got: List[cli.depot_cache.Member], want: List[cli.depot_cache.Member]) -> bool {
+    if list.len(got) != list.len(want) {
+        return false
+    }
+    for part in want {
+        if !std.list.any(
+            got,
+            scoped fn(other: cli.depot_cache.Member) -> bool {
+                other.fingerprint == part.fingerprint && other.data == part.data
+            },
+        ) {
+            return false
+        }
+    }
+    true
+}
+
+/// A reader gets exactly the members a builder it trusts published, over the depot's own
+/// server and over a directory, whatever another writer or the storage does.
+@test
+fn command_line_members_cross_a_depot(root: Dir) -> Result[(), String] waits {
+    for kind in [Served, Directory] {
+        let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+        let d = result.unwrap(std.dir.create_temp(root, mut name))
+        cross_depot(kind, d)?
+        result.unwrap(std.dir.remove_all(root, name))
+    }
+    Ok(())
+}
+
+fn cross_depot(kind: Depot, top: Dir) -> Result[(), String] waits {
+    let room = scoped fn(name: String) -> Dir waits {
+        result.unwrap(std.dir.create_dir_all(top, name))
+    }
+    let depot = room("depot")
+    let builder = seeded(7)
+    let key = cli.depot_cache.builder_key(builder)
+    let writer = trusting(room("writer"), [])
+    let reader = trusting(room("reader"), [clone(key)])
+    let app = compiled(b"app", b"one")
+    let small = member(1, 40)
+    let large = member(2, 4096)
+    let oversized = member(3, 4097)
+    let idle = scoped fn(_: cli.depot_cache.Ask) -> u16 waits {
+        0u16
+    }
+    let mut asked = 0u64
+
+    // Nothing is listed until every pack is stored, and a refused write lists nothing.
+    for status in [403u16, 413u16] {
+        let refused = upload(
+            kind,
+            depot,
+            writer,
+            builder,
+            app,
+            [clone(small)],
+            scoped fn(ask: cli.depot_cache.Ask) -> u16 waits {
+                if option.is_some(ask.body) {
+                    status
+                } else {
+                    0u16
+                }
+            },
+        )
+        assert(result.is_err(refused))
+        assert(list.is_empty(download(kind, depot, reader, key, app, [], mut asked)))
+    }
+
+    // Another process with the same key moves the catalog between this one's read and write.
+    let other = compiled(b"other", b"two")
+    let rival = trusting(room("rival"), [])
+    let mut moved = false
+    upload(
+        kind,
+        depot,
+        writer,
+        builder,
+        app,
+        [clone(small), clone(large), clone(oversized)],
+        scoped fn(ask: cli.depot_cache.Ask) -> u16 waits {
+            if !moved && option.is_some(ask.body) && string.starts_with(ask.path, "/m/c/") {
+                moved = true
+                result.unwrap(upload(kind, depot, rival, builder, other, [member(4, 9)], idle))
+            }
+            0u16
+        },
+    )?
+    assert(moved)
+    assert(same_members(
+        download(kind, depot, reader, key, app, [], mut asked),
+        [clone(small), clone(large)],
+    ))
+    assert(same_members(download(kind, depot, reader, key, other, [], mut asked), [member(4, 9)]))
+    assert(same_members(
+        download(kind, depot, reader, key, app, [clone(large.fingerprint)], mut asked),
+        [clone(small)],
+    ))
+
+    // A new source gets the latest record of its program; another program gets nothing, for the
+    // one request that finds the catalog unchanged.
+    assert(same_members(
+        download(kind, depot, reader, key, compiled(b"app", b"three"), [], mut asked),
+        [clone(small), clone(large)],
+    ))
+    assert(list
+        .is_empty(download(kind, depot, reader, key, compiled(b"new", b"one"), [], mut asked)))
+    assert(asked == 1)
+
+    // Publishing the same build again writes nothing.
+    upload(
+        kind,
+        depot,
+        writer,
+        builder,
+        app,
+        [clone(small), clone(large)],
+        scoped fn(ask: cli.depot_cache.Ask) -> u16 waits {
+            assert(option.is_none(ask.body))
+            0u16
+        },
+    )?
+
+    // Only a listed key's records count.
+    let stranger = cli.depot_cache.builder_key(seeded(8))
+    let wary = trusting(room("wary"), [clone(stranger)])
+    assert(list.is_empty(download(kind, depot, wary, stranger, app, [], mut asked)))
+    let closed = trusting(room("closed"), [])
+    assert(list.is_empty(download(kind, depot, closed, key, app, [], mut asked)))
+    assert(asked == 0)
+
+    // Damage to a stored payload loses that record alone.
+    let files = if kind == Served {
+        depot
+    } else {
+        result.unwrap(host.open_dir(depot, "m/p"))
+    }
+    let mut stored: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(files, mut stored, None))
+    let mut damaged = false
+    for file in stored {
+        let mut data: Bytes = []
+        if result.is_err(std.file.read_bounded(files, mut data, file.name, 65536)) {
+            continue
+        }
+        if let Some(at) = std.list.find_slice(data, large.data) {
+            data[at + 5] ^= 1
+            result.unwrap(std.file.replace(files, file.name, data))
+            damaged = true
+        }
+    }
+    assert(damaged)
+    assert(same_members(download(kind, depot, reader, key, app, [], mut asked), [clone(small)]))
+    Ok(())
+}

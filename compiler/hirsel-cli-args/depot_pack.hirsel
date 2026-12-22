@@ -1,0 +1,328 @@
+//! The signed `.hpack` files of a remote cache: a pack of entries, or a catalog listing packs.
+//! Head, payloads padded to 8 bytes, then the index: 64-byte rows sorted by name, a radix table
+//! over the names, the one origin, each payload's SHA-256, one signature, and a 72-byte tail.
+
+pub const RECORD: u8 = 1
+
+const LISTING: u8 = 6
+
+const HEAD: u64 = 24
+
+const ROW: u64 = 64
+
+const TAIL: u64 = 72
+
+const AUTH: u64 = 120
+
+pub type Entry {
+    name: Bytes,
+    payload: Bytes,
+}
+
+pub type Placed {
+    name: Bytes,
+    at: u64,
+    size: u64,
+    hash: Bytes,
+}
+
+/// A verified index: where each entry lies in the file, and what it hashes to.
+pub type Index {
+    entries: List[Placed],
+    listing: bool,
+}
+
+/// A pack a catalog names: its SHA-256, its length and where its index starts.
+pub type Listed {
+    digest: Bytes,
+    size: u64,
+    index: u64,
+}
+
+fn head() -> Bytes {
+    clone(b"HIRSELPK\x02\x00\x00\x00\x00\x00\x00\x00\x05\x00\x00\x00\x00\x00\x00\x00")
+}
+
+fn padded(n: u64) -> u64 {
+    (n + 7) / 8 * 8
+}
+
+fn radix_bits(rows: u64) -> u64 {
+    let mut bits = 0u64
+    while bits < 16 && (8u64 << bits) <= rows {
+        bits += 1
+    }
+    bits
+}
+
+fn index_size(rows: u64) -> u64 {
+    rows * (ROW + 32) + (4u64 << radix_bits(rows)) + 32 + AUTH + TAIL
+}
+
+fn slot(name: Bytes, bits: u64) -> u64 {
+    let first: u64 = int.widen(list.word_be::[u16](name, 0))
+    first >> (16 - bits)
+}
+
+fn root_of(index: Bytes, auth: u64, tail: u64) -> Bytes {
+    let start = head()
+    let mut sha = std.sha256.start()
+    std.sha256.add(mut sha, start, 0, HEAD)
+    std.sha256.add(mut sha, index, 0, auth)
+    std.sha256.add(mut sha, index, tail, tail + 24)
+    let root = std.sha256.finish(sha)
+    clone(bytebuf.view_inline(root, 0, 32))
+}
+
+fn sum_of(index: Bytes, end: u64) -> u64 {
+    let start = head()
+    let mut sum = std.check.start()
+    std.check.add(mut sum, start, 0, HEAD)
+    std.check.add(mut sum, index, 0, end)
+    std.check.finish(sum)
+}
+
+fn signed(root: Bytes) -> Bytes {
+    let mut message = clone(b"hirsel.pack.v2\x00")
+    list.append(mut message, root)
+    take message
+}
+
+/// SHA-256 over length-framed parts.
+pub fn framed(parts: List[Bytes]) -> Bytes {
+    let mut data: Bytes = []
+    for part in parts {
+        list.put_word_le(mut data, list.len(part))
+        list.append(mut data, part)
+    }
+    digest(data)
+}
+
+pub fn digest(data: Bytes) -> Bytes {
+    let hash = std.sha256.hash(data)
+    clone(bytebuf.view_inline(hash, 0, 32))
+}
+
+/// The bytes one entry adds to a pack.
+pub fn cost(size: u64) -> u64 {
+    padded(size) + ROW + 32 + 8
+}
+
+fn seal(
+    take entries: List[Entry],
+    kind: u8,
+    public: Bytes,
+    sign: scoped fn(Bytes) -> Bytes,
+) -> Bytes {
+    let mut rows = take entries
+    list.sort_stable(
+        mut rows,
+        scoped fn(a: Entry, b: Entry) -> Order {
+            list.compare_bytes(a.name, b.name)
+        },
+    )
+    let count = list.len(rows)
+    let mut data = head()
+    let mut index: Bytes = []
+    list.fill(mut index, index_size(count), 0)
+    let bits = radix_bits(count)
+    let table = count * ROW
+    let hashes = table + (4u64 << bits) + 32
+    let auth = hashes + count * 32
+    let tail = auth + AUTH
+    let mut bucket = 0u64
+    for i in 0u64 .. count {
+        let entry = view rows[i]
+        let size = list.len(entry.payload)
+        let row = i * ROW
+        index[row] = kind
+        list.copy_from_slice(mut index, row + 8, entry.name)
+        list.set_word_le(mut index, row + 40, list.len(data))
+        list.set_word_le(mut index, row + 48, (int.truncate(size) : u32))
+        list.set_word_le(mut index, row + 52, (int.truncate(size) : u32))
+        list.set_word_le(mut index, row + 56, std.check.xxh3(entry.payload, 0, size))
+        list.copy_from_slice(mut index, hashes + i * 32, digest(entry.payload))
+        while bucket < slot(entry.name, bits) {
+            list.set_word_le(mut index, table + bucket * 4, (int.truncate(i) : u32))
+            bucket += 1
+        }
+        list.append(mut data, entry.payload)
+        let end = padded(list.len(data))
+        list.fill(mut data, end - list.len(data), 0)
+    }
+    while bucket < 1u64 << bits {
+        list.set_word_le(mut index, table + bucket * 4, (int.truncate(count) : u32))
+        bucket += 1
+    }
+    list.set_word_le(mut index, tail, list.len(data))
+    list.set_word_le(mut index, tail + 8, (int.truncate(count) : u32))
+    index[tail + 12] = 1
+    list.set_word_le(mut index, tail + 16, (int.truncate(bits) : u32))
+    let root = root_of(index, auth, tail)
+    list.copy_from_slice(mut index, tail + 24, root)
+    index[auth] = 1
+    index[auth + 8] = 2
+    list.copy_from_slice(mut index, auth + 16, public)
+    index[auth + 48] = 64
+    list.copy_from_slice(mut index, auth + 56, sign(signed(root)))
+    list.set_word_le(mut index, tail + 56, sum_of(index, tail + 56))
+    list.copy_from_slice(mut index, tail + 64, b"HPACKEND")
+    list.append(mut data, index)
+    take data
+}
+
+/// One signed pack of uniquely named entries.
+pub fn seal_pack(
+    take entries: List[Entry],
+    public: Bytes,
+    sign: scoped fn(Bytes) -> Bytes,
+) -> Bytes {
+    seal(take entries, RECORD, public, sign)
+}
+
+/// One signed catalog.
+pub fn seal_catalog(packs: List[Listed], public: Bytes, sign: scoped fn(Bytes) -> Bytes) -> Bytes {
+    let mut entries: List[Entry] = []
+    for pack in packs {
+        let mut payload: Bytes = []
+        list.put_word_le(mut payload, pack.size)
+        list.put_word_le(mut payload, pack.index)
+        list.push(mut entries, Entry(name: clone(pack.digest), payload: take payload))
+    }
+    seal(take entries, LISTING, public, sign)
+}
+
+/// Where a file's index starts, from its last 72 bytes.
+pub fn index_start(tail: Bytes) -> Option[u64] {
+    if list.len(tail) < TAIL
+        || list.slice(tail, list.len(tail) - 8, list.len(tail)) != b"HPACKEND" {
+        return None
+    }
+    Some(list.word_le(tail, list.len(tail) - TAIL))
+}
+
+/// Opens the index that is the end of a `total`-byte file, if `signer` alone signed it.
+pub fn open_index(index: Bytes, total: u64, signer: Bytes) -> Option[Index] {
+    let size = list.len(index)
+    if size > total
+        || size < index_size(0)
+        || list.len(signer) != 32
+        || ed25519.weak_point(signer) {
+        return None
+    }
+    let base = total - size
+    let tail = size - TAIL
+    let count: u64 = int.widen(list.word_le::[u32](index, tail + 8))
+    if base < HEAD
+        || base % 8 != 0
+        || count > size / ROW
+        || size != index_size(count)
+        || index_start(index) != Some(base)
+        || list.word_le::[u32](index, tail + 12) != 1
+        || list.word_le::[u32](index, tail + 20) != 0
+        || list.word_le::[u64](index, tail + 56) != sum_of(index, tail + 56) {
+        return None
+    }
+    let bits = radix_bits(count)
+    if (int.widen(list.word_le::[u32](index, tail + 16)) : u64) != bits {
+        return None
+    }
+    let table = count * ROW
+    let hashes = table + (4u64 << bits) + 32
+    let auth = tail - AUTH
+    let root = root_of(index, auth, tail)
+    if list.slice(index, tail + 24, tail + 56) != root
+        || list.word_le::[u64](index, auth) != 1
+        || list.word_le::[u64](index, auth + 8) != 2
+        || list.slice(index, auth + 16, auth + 48) != signer
+        || list.word_le::[u64](index, auth + 48) != 64
+        || !ed25519.verify(signer, signed(root), list.slice(index, auth + 56, auth + 120)) {
+        return None
+    }
+    for b in list.slice(index, hashes - 32, hashes) {
+        if b != 0 {
+            return None
+        }
+    }
+    let mut entries: List[Placed] = list.with_capacity(count)
+    let mut end = HEAD
+    let mut bucket = 0u64
+    let listing = count != 0 && index[0] == LISTING
+    let wanted = if listing {
+        LISTING
+    } else {
+        RECORD
+    }
+    for i in 0u64 .. count {
+        let row = i * ROW
+        let name = list.slice(index, row + 8, row + 40)
+        let length: u64 = int.widen(list.word_le::[u32](index, row + 48))
+        let kind = index[row]
+        if kind != wanted
+            || index[row + 1] != 0
+            || list.word_le::[u16](index, row + 2) != 0
+            || list.word_le::[u32](index, row + 4) != 0
+            || list.word_le::[u64](index, row + 40) != end
+            || list.word_le::[u32](index, row + 52) != list.word_le::[u32](index, row + 48)
+            || listing && length != 16
+            || i != 0 && list.compare_bytes(entries[i - 1].name, name) != Less {
+            return None
+        }
+        while bucket < slot(name, bits) {
+            if (int.widen(list.word_le::[u32](index, table + bucket * 4)) : u64) != i {
+                return None
+            }
+            bucket += 1
+        }
+        list.push(
+            mut entries,
+            Placed(
+                name: clone(name),
+                at: end,
+                size: length,
+                hash: clone(list.slice(index, hashes + i * 32, hashes + i * 32 + 32)),
+            ),
+        )
+        end += padded(length)
+        if end > base {
+            return None
+        }
+    }
+    while bucket < 1u64 << bits {
+        if (int.widen(list.word_le::[u32](index, table + bucket * 4)) : u64) != count {
+            return None
+        }
+        bucket += 1
+    }
+    if end != base {
+        return None
+    }
+    Some(Index(entries: take entries, listing))
+}
+
+/// The packs a whole catalog lists, if `signer` alone signed it.
+pub fn open_catalog(data: Bytes, signer: Bytes) -> Option[List[Listed]] {
+    let total = list.len(data)
+    let base = index_start(data)?
+    if base > total || list.slice(data, 0, order.min(HEAD, total)) != head() {
+        return None
+    }
+    let index = open_index(list.slice(data, base, total), total, signer)?
+    if !index.listing && !list.is_empty(index.entries) {
+        return None
+    }
+    let mut packs: List[Listed] = []
+    for row in index.entries {
+        let payload = list.slice(data, row.at, row.at + 16)
+        if digest(payload) != row.hash {
+            return None
+        }
+        let size: u64 = list.word_le(payload, 0)
+        let start: u64 = list.word_le(payload, 8)
+        if start < HEAD || start % 8 != 0 || start >= size || size - start < index_size(0) {
+            return None
+        }
+        list.push(mut packs, Listed(digest: clone(row.name), size, index: start))
+    }
+    Some(take packs)
+}

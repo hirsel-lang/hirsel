@@ -23,70 +23,14 @@ pub fn plain(launcher: Launcher) -> Launcher {
     naming(launcher, site_paths.plain(launcher.sites))
 }
 
-// With a clock, each read or write has IDLE_NS to finish instead of the shared deadline.
+// With a clock, each read or write also has its own number of nanoseconds to finish.
 type Channel {
     fd: u64,
     deadline: u64,
-    idle: Option[Clock]
+    idle: Option[(Clock, u64)]
 }
 
 const IDLE_NS: u64 = 60000000000
-
-type Traffic {
-    key: Bytes,
-    iv: Bytes,
-    seq: u64,
-    aes: bool
-}
-
-fn hash32(b: Bytes) -> Bytes {
-    let v = std.sha256.hash(b)
-    clone(bytebuf.view_inline(v, 0, 32))
-}
-
-fn mac32(key: Bytes, b: Bytes) -> Bytes {
-    let v = std.hmac.sha256(key, b)
-    clone(bytebuf.view_inline(v, 0, 32))
-}
-
-// RFC 8446 section 7.1. All requested lengths fit in one SHA-256 block.
-fn expand(secret_key: Bytes, label: Bytes, context: Bytes, n: u8) -> Bytes {
-    let mut info: Bytes = [0, n, int.narrow(6 + list.len(label))]
-    list.append(mut info, b"tls13 ")
-    list.append(mut info, label)
-    list.push(mut info, int.narrow(list.len(context)))
-    list.append(mut info, context)
-    list.push(mut info, 1)
-    let block = mac32(secret_key, info)
-    clone(list.slice(block, 0, int.widen(n)))
-}
-
-fn traffic(key: Bytes, aes: bool) -> Traffic {
-    Traffic(
-        key: expand(
-            key,
-            b"key",
-            b"",
-            if aes {
-                16u8
-            } else {
-                32u8
-            },
-        ),
-        iv: expand(key, b"iv", b"", 12),
-        seq: 0,
-        aes,
-    )
-}
-
-fn nonce(mut state: Traffic) -> Bytes {
-    let mut result = clone(state.iv)
-    for i in 0u64 .. 8 {
-        result[11 - i] ^= int.truncate(state.seq >> (i * 8))
-    }
-    state.seq += 1
-    take result
-}
 
 fn wire(
     ch: Channel,
@@ -96,15 +40,19 @@ fn wire(
     failure: String,
 ) -> Result[(), String] waits {
     let deadline = match ch.idle {
-        Some(clock) => host.mono_ns(clock) + IDLE_NS,
+        Some((clock, ns)) => order.min(int.saturating_add(host.mono_ns(clock), ns), ch.deadline),
         None => ch.deadline,
     }
     if registry_io(mut out, op, ch.fd, data, deadline) == 1 {
         return Ok(())
     }
-    if let Some(clock) = ch.idle {
-        if host.mono_ns(clock) >= deadline {
-            return Error("the server sent nothing for 60 s")
+    if let Some((clock, ns)) = ch.idle {
+        let now = host.mono_ns(clock)
+        if now >= ch.deadline {
+            return Error("the time for this request ran out")
+        }
+        if now >= deadline {
+            return Error("the server sent nothing for \(ns / 1000000000) s")
         }
     }
     Error(clone(failure))
@@ -112,36 +60,35 @@ fn wire(
 
 fn send_wire(ch: Channel, data: Bytes) -> Result[(), String] waits {
     let mut empty: Bytes = []
-    wire(ch, mut empty, 1, data, "TLS write failed")
+    wire(ch, mut empty, 1, data, "the server closed the connection")
 }
 
 fn read_wire(ch: Channel, n: u64) -> Result[Bytes, String] waits {
     let mut result: Bytes = list.with_capacity(n)
-    wire(ch, mut result, 2, b"", "incomplete TLS record")?
+    wire(ch, mut result, 2, b"", "the server closed the connection early")?
     if list.len(result) != n {
-        return Error("incomplete TLS record")
+        return Error("the server closed the connection early")
     }
     Ok(take result)
 }
 
-fn send_record(ch: Channel, mut state: Traffic, kind: u8, data: Bytes) -> Result[(), String] waits {
-    let mut plain: Bytes = list.with_capacity(list.len(data) + 1)
-    list.append(mut plain, data)
-    list.push(mut plain, kind)
-    let mut frame: Bytes = []
-    std.tls_record.encode_outer_header(list.len(plain) + 16, mut frame) ?=> |_| "invalid TLS length"
-    let iv = nonce(mut state)
-    let sealed = if state.aes {
-        std.tls_aead.aes_gcm_seal(state.key, iv, frame, plain)
-    } else {
-        std.tls_aead.chacha20_poly1305_seal(state.key, iv, frame, plain)
+fn send_record(
+    ch: Channel,
+    mut state: tls_client.Traffic,
+    kind: u8,
+    data: Bytes,
+) -> Result[(), String] waits {
+    if list.is_empty(state.key) {
+        return send_wire(ch, data)
     }
-    let ciphertext = sealed ?=> |_| "cannot seal TLS record"
-    list.append(mut frame, ciphertext)
-    send_wire(ch, frame)
+    send_wire(ch, tls_client.seal(mut state, kind, data)?)
 }
 
-fn read_record(ch: Channel, mut state: Traffic, ccs: bool) -> Result[(u8, Bytes), String] waits {
+fn read_record(
+    ch: Channel,
+    mut state: tls_client.Traffic,
+    ccs: bool,
+) -> Result[(u8, Bytes), String] waits {
     loop {
         let header = read_wire(ch, 5)?
         let n: u64 = int.widen(list.word_be::[u16](header, 3))
@@ -158,21 +105,13 @@ fn read_record(ch: Channel, mut state: Traffic, ccs: bool) -> Result[(u8, Bytes)
         if header[0] != 23 || list.is_empty(state.key) {
             return Error("unexpected TLS record")
         }
-        let iv = nonce(mut state)
-        let opened = if state.aes {
-            std.tls_aead.aes_gcm_open(state.key, iv, header, wire)
-        } else {
-            std.tls_aead.chacha20_poly1305_open(state.key, iv, header, wire)
-        }
-        let plain = opened ?=> |_| "TLS record authentication failed"
-        let inner = std.tls_record.unpad_inner(plain) ?=> |_| "bad inner plaintext"
-        return Ok((inner.content_type, clone(list.slice(plain, 0, inner.length))))
+        return tls_client.open(mut state, header, wire)
     }
 }
 
 fn message(
     ch: Channel,
-    mut state: Traffic,
+    mut state: tls_client.Traffic,
     mut pending: std.tls_record.HandshakeBuffer,
     mut transcript: std.tls_handshake.Transcript,
     expected: u8,
@@ -220,7 +159,7 @@ fn negotiate(
     mut pending: std.tls_record.HandshakeBuffer,
     mut transcript: std.tls_handshake.Transcript,
 ) -> Result[std.tls_handshake.ServerHello, String] waits {
-    let mut clear = Traffic(key: [], iv: [], seq: 0, aes: false)
+    let mut clear = tls_client.plaintext()
     let mut retry: Option[u16] = None
     loop {
         send_hello(ch, hello, mut transcript)?
@@ -279,7 +218,7 @@ fn handshake(
     random: Random,
     name: String,
     roots: std.x509_key.AnchorSet,
-) -> Result[(Traffic, Traffic), String] waits {
+) -> Result[(tls_client.Traffic, tls_client.Traffic), String] waits {
     let mut scalar: Bytes = list.with_capacity(32)
     let mut draw: Bytes = list.with_capacity(32)
     host.random(random, mut scalar)
@@ -296,32 +235,7 @@ fn handshake(
     if offered != 1 {
         return Error("cannot generate hybrid key share")
     }
-    let mut hello = std.tls_handshake.ClientHello(
-        random: take draw,
-        legacy_session_id: b"",
-        suites: [0x1303, 0x1301],
-        server_name: if name == "127.0.0.1" {
-            None
-        } else {
-            Some(clone(string.as_bytes(name)))
-        },
-        groups: [std.tls_record.GROUP_X25519_MLKEM768, std.tls_record.GROUP_X25519],
-        signature_algorithms: [0x0807, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806],
-        alpn: [b"http/1.1"],
-        key_shares: [
-            std.tls_handshake.KeyShareEntry(
-                group: std.tls_record.GROUP_X25519_MLKEM768,
-                exchange: take hybrid,
-            ),
-            std.tls_handshake.KeyShareEntry(
-                group: std.tls_record.GROUP_X25519,
-                exchange: take point,
-            ),
-        ],
-        cookie: None,
-        supports_tls13: true,
-        supports_tls12: false,
-    )
+    let mut hello = tls_client.hello(take draw, name, take hybrid, take point)
     let mut transcript = std.tls_handshake.transcript()
     let mut pending = std.tls_record.handshake_buffer()
     let negotiated = negotiate(ch, mut hello, mut pending, mut transcript)
@@ -334,14 +248,17 @@ fn handshake(
     let mut dh = result?
     let sh = negotiated?
     let zero: Bytes = list.filled(32, 0u8)
-    let empty = hash32(b"")
-    let hs = mac32(expand(mac32(zero, zero), b"derived", empty, 32), dh)
+    let empty = tls_client.digest(b"")
+    let hs = tls_client.mac(
+        tls_client.expand(tls_client.mac(zero, zero), b"derived", empty, 32),
+        dh,
+    )
     secret_x25519.zero_bytes(mut dh)
     let h = std.tls_handshake.transcript_hash(transcript, sh.suite)
-    let server_key = expand(hs, b"s hs traffic", h, 32)
-    let client_key = expand(hs, b"c hs traffic", h, 32)
+    let server_key = tls_client.expand(hs, b"s hs traffic", h, 32)
+    let client_key = tls_client.expand(hs, b"c hs traffic", h, 32)
     let aes = sh.suite == 0x1301
-    let mut rx = traffic(server_key, aes)
+    let mut rx = tls_client.traffic(server_key, aes)
     let ee = message(ch, mut rx, mut pending, mut transcript, 8)?
     let extensions = std.tls_handshake.decode_encrypted_extensions(ee)
         ?=> |_| "invalid TLS extensions"
@@ -361,8 +278,8 @@ fn handshake(
     if !std.tls_handshake.verify_certificate_verify(cert.chain[0], cv, before, true) {
         return Error("invalid TLS signature")
     }
-    let expected = mac32(
-        expand(server_key, b"finished", b"", 32),
+    let expected = tls_client.mac(
+        tls_client.expand(server_key, b"finished", b"", 32),
         std.tls_handshake.transcript_hash(transcript, sh.suite),
     )
     let check = message(ch, mut rx, mut pending, mut transcript, 20)?
@@ -372,16 +289,16 @@ fn handshake(
     let digest = std.tls_handshake.transcript_hash(transcript, sh.suite)
     let mut finish: Bytes = []
     std.tls_handshake.encode_finished(
-        mac32(expand(client_key, b"finished", b"", 32), digest),
+        tls_client.mac(tls_client.expand(client_key, b"finished", b"", 32), digest),
         mut finish,
     )
         ?=> |_| "bad Finished"
-    let mut tx = traffic(client_key, aes)
+    let mut tx = tls_client.traffic(client_key, aes)
     send_record(ch, mut tx, 22, finish)?
-    let master = mac32(expand(hs, b"derived", empty, 32), zero)
+    let master = tls_client.mac(tls_client.expand(hs, b"derived", empty, 32), zero)
     Ok((
-        traffic(expand(master, b"c ap traffic", digest, 32), aes),
-        traffic(expand(master, b"s ap traffic", digest, 32), aes),
+        tls_client.traffic(tls_client.expand(master, b"c ap traffic", digest, 32), aes),
+        tls_client.traffic(tls_client.expand(master, b"s ap traffic", digest, 32), aes),
     ))
 }
 
@@ -390,38 +307,34 @@ type Reply {
     payload: Bytes
 }
 
-// The one `hirsel-release-head` value of a reply, or none.
-fn release_head(b: Bytes, head: std.http1.Head) -> Option[String] {
-    let mut found: Option[String] = None
-    for i in 0u64 .. head.count {
-        let f = head.fields[i]
-        if std.http1.equal_ascii(list.slice(b, f.name.start, f.name.end), b"hirsel-release-head") {
-            if option.is_some(found) {
-                return None
-            }
-            found = Some(clone(string.view_utf8(list.slice(b, f.value.start, f.value.end))?))
-        }
-    }
-    take found
-}
-
 // Reads one response through `part`, which gets the head with every byte read so far, then
-// each piece of the body. It returns false when it wants no more.
+// each piece of the body. It returns false when it wants no more. The result says whether the
+// connection can carry another request.
 fn response(
     ch: Channel,
-    mut rx: Traffic,
+    mut rx: tls_client.Traffic,
     limit: u64,
     bodiless: bool,
     part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
-) -> Result[(), String] waits {
+) -> Result[bool, String] waits {
     let mut buffer: Bytes = []
     let mut head = std.http1.head()
     let mut cursor = std.http1.response_cursor()
     let mut pending = std.tls_record.handshake_buffer()
     let mut decoder = std.http.decoder(Empty, head, limit, std.http1.HEAD_MAX)
     let mut headers = true
+    let mut keep = false
     loop {
-        let (kind, data) = read_record(ch, mut rx, false)?
+        let (kind, data) = if list.is_empty(rx.key) {
+            // Never read past this response: a line without records has no other boundary.
+            let window = match std.http.body_payload(decoder) {
+                Some(left) if !headers => order.clamp(left, 1, 65536),
+                _ => 1u64,
+            }
+            (23u8, read_wire(ch, window)?)
+        } else {
+            read_record(ch, mut rx, false)?
+        }
         if kind == 22 {
             std.tls_record.handshake_push(mut pending, data) ?=> |_| "invalid TLS control"
             while let Some(
@@ -445,7 +358,7 @@ fn response(
                 _ => return Error("invalid HTTP response"),
             }
             if !part(head, true, buffer)? {
-                return Ok(())
+                return Ok(false)
             }
             let frame = std.http.response_framing(buffer, view head, bodiless, limit)
                 ?=> |_| "invalid HTTP framing or response too large"
@@ -454,6 +367,7 @@ fn response(
             }
             decoder = std.http.decoder(frame, head, limit, std.http1.HEAD_MAX)
             headers = false
+            keep = http_answer.persists(buffer, head)
             at = head.end
         }
         loop {
@@ -461,7 +375,7 @@ fn response(
             match progress {
                 Data(span) => {
                     if !part(head, false, list.slice(buffer, at + span.start, at + span.end))? {
-                        return Ok(())
+                        return Ok(false)
                     }
                     at += decoder.used
                 },
@@ -469,7 +383,7 @@ fn response(
                     if at + decoder.used != list.len(buffer) {
                         return Error("excess HTTP data")
                     }
-                    return Ok(())
+                    return Ok(keep)
                 },
                 More => break,
                 Failed(e) => {
@@ -484,7 +398,54 @@ fn response(
     }
 }
 
-// One request on its own connection. `fields` are its header lines after Host.
+/// An open connection that carries one request at a time. Without keys it is plain HTTP.
+pub opaque type Line {
+    ch: Channel,
+    tx: tls_client.Traffic,
+    rx: tls_client.Traffic,
+}
+
+fn secured(
+    ch: Channel,
+    network: Network,
+    roots: std.x509_key.AnchorSet,
+    dest: Destination,
+) -> Result[Line, String] waits {
+    let (
+        take tx,
+        take rx,
+    ) = handshake(ch, network.clock, network.random, dest.host_name, roots)
+        ?=> |why| "TLS verification failed for \(dest.authority): \(why)"
+    Ok(Line(ch, tx: take tx, rx: take rx))
+}
+
+/// One request and its answer. `fields` are its header lines after User-Agent. The result says
+/// whether the line can carry another request.
+pub fn converse(
+    mut line: Line,
+    method: String,
+    authority: String,
+    target: String,
+    fields: Bytes,
+    body: Bytes,
+    limit: u64,
+    part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
+) -> Result[bool, String] waits {
+    let head = "\(method) \(target) HTTP/1.1\r\nHost: \(authority)\r\nUser-Agent: https-client\r\n"
+    let mut wire = clone(string.as_bytes(head))
+    list.append(mut wire, fields)
+    list.append(mut wire, b"\r\n")
+    send_record(line.ch, mut line.tx, 23, wire)?
+    let mut at = 0u64
+    while at < list.len(body) {
+        let end = order.min(at + 16384, list.len(body))
+        send_record(line.ch, mut line.tx, 23, list.slice(body, at, end))?
+        at = end
+    }
+    response(line.ch, mut line.rx, limit, method == "HEAD", part)
+}
+
+// One request on its own connection.
 fn http_exchange(
     ch: Channel,
     clock: Clock,
@@ -497,25 +458,62 @@ fn http_exchange(
     limit: u64,
     part: scoped fn(std.http1.Head, bool, Bytes) -> Result[bool, String],
 ) -> Result[(), String] waits {
-    let (
-        take send,
-        take recv,
-    ) = handshake(ch, clock, random, dest.host_name, roots)
-        ?=> |why| "TLS verification failed for \(dest.authority): \(why)"
-    let mut tx = take send
-    let mut rx = take recv
-    let head = "\(method) \(dest.target) HTTP/1.1\r\nHost: \(dest.authority)\r\nUser-Agent: https-client\r\nConnection: close\r\n"
-    let mut wire = clone(string.as_bytes(head))
-    list.append(mut wire, fields)
-    list.append(mut wire, b"\r\n")
-    send_record(ch, mut tx, 23, wire)?
-    let mut at = 0u64
-    while at < list.len(body) {
-        let end = order.min(at + 16384, list.len(body))
-        send_record(ch, mut tx, 23, list.slice(body, at, end))?
-        at = end
+    let network = Network(clock: clone(clock), random: clone(random))
+    let mut line = secured(ch, network, roots, dest)?
+    let mut lines = b"Connection: close\r\n"
+    list.append(mut lines, fields)
+    let _ = converse(mut line, method, dest.authority, dest.target, lines, body, limit, part)?
+    Ok(())
+}
+
+/// Connects within `connect_ns`, and with `secure` verifies the server's certificate. Every
+/// later read or write has `idle_ns` to finish, and all of them end at `until`.
+pub fn open_line(
+    network: Network,
+    secure: bool,
+    host_name: String,
+    port: u64,
+    connect_ns: u64,
+    idle_ns: u64,
+    until: u64,
+) -> Result[Line, String] waits {
+    let deadline = order.min(int.saturating_add(host.mono_ns(network.clock), connect_ns), until)
+    let dest = Destination(
+        host_name: clone(host_name),
+        authority: "\(host_name):\(port)",
+        target: "/",
+        port: 65536 + port,
+    )
+    let fd = dial(dest, deadline)?
+    let ch = Channel(fd, deadline, idle: None)
+    let opened = if secure {
+        match trust_roots(deadline) {
+            Ok(take roots) => secured(ch, network, roots, dest),
+            Error(take why) => Error(take why),
+        }
+    } else {
+        Ok(Line(ch, tx: tls_client.plaintext(), rx: tls_client.plaintext()))
     }
-    response(ch, mut rx, limit, method == "HEAD", part)
+    match take opened {
+        Ok(take ready) => {
+            let mut line = take ready
+            line.ch = Channel(fd, deadline: until, idle: Some((clone(network.clock), idle_ns)))
+            Ok(take line)
+        },
+        Error(take why) => {
+            hang_up(fd)
+            Error(take why)
+        },
+    }
+}
+
+pub fn close_line(take line: Line) waits {
+    hang_up(line.ch.fd)
+}
+
+fn hang_up(fd: u64) waits {
+    let mut empty: Bytes = []
+    let _ = registry_io(mut empty, 3, fd, b"", 0)
 }
 
 fn trust_roots(deadline: u64) -> Result[std.x509_key.AnchorSet, String] waits {
@@ -562,7 +560,7 @@ pub fn git_exchange(
         )
     }
     let done = http_exchange(
-        Channel(fd, deadline, idle: Some(clone(network.clock))),
+        Channel(fd, deadline: 18446744073709551615, idle: Some((clone(network.clock), IDLE_NS))),
         network.clock,
         network.random,
         trust,
@@ -573,8 +571,7 @@ pub fn git_exchange(
         0xffffffffffff,
         part,
     )
-    let mut empty: Bytes = []
-    let _ = registry_io(mut empty, 3, fd, b"", deadline)
+    hang_up(fd)
     done
 }
 
@@ -724,15 +721,14 @@ fn https_reply(
                         return Ok(true)
                     }
                     location = response_location(data, head, method)?
-                    served = release_head(data, head)
+                    served = http_answer.field(data, head, b"hirsel-release-head")
                     return Ok(option.is_none(location))
                 }
                 list.append(mut payload, data)
                 Ok(true)
             },
         )
-        let mut empty: Bytes = []
-        let _ = registry_io(mut empty, 3, fd, b"", deadline)
+        hang_up(fd)
         if refused {
             let why = if result.is_ok(done) {
                 string.from_utf8(take payload) ?=> |_| "HTTP \(status)"

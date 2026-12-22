@@ -22,6 +22,8 @@ pub type Counts {
     debug: Option[(String, Bytes)],
     // Advice an accepted check reports as warnings.
     advice: List[diagnostic.Diagnostic],
+    // Lines for the error stream of a build that succeeded without its remote cache.
+    notes: String,
 }
 
 pub type PackageOutcome =
@@ -529,10 +531,32 @@ type WatchRevision = RejectedRevision | CheckedRevision(check.SourceReads, check
 
 type WatchRows = Map[(String, CheckPart), WatchRevision]
 
+/// What a build may ask beyond its own store: whole release executables of the worker pool's
+/// depot, and native members of the user's remote cache.
+pub type Remotes {
+    release: Option[prepared_run.ReleaseLookup],
+    depot: Option[self_host.Depot],
+}
+
+pub fn remotes(
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[Remotes, String] waits {
+    Ok(Remotes(
+        release: prepared_run.release_lookup(launcher, commands, request),
+        depot: if commands[request.command].name == "build" {
+            self_host.open_depot(launcher, commands, request)?
+        } else {
+            None
+        },
+    ))
+}
+
 pub type WatchCheckCache =
     NoStore
-    | DefaultStore(self_host.BuildCache, Option[prepared_run.ReleaseLookup])
-    | PublicationStore(self_host.BuildCache, Option[prepared_run.ReleaseLookup])
+    | DefaultStore(self_host.BuildCache, Remotes)
+    | PublicationStore(self_host.BuildCache, Remotes)
     | Watching(WatchRows, WatchRows)
 
 pub fn watch_check_cache() -> WatchCheckCache {
@@ -768,6 +792,83 @@ fn member_store(
     }
 }
 
+// Every input besides the source that a build's native members depend on.
+fn build_pins(plan: compiler_flags_core.NativePlan, shell: ShellInput) -> Bytes {
+    let mut pins = compiler_pin()
+    list.append(mut pins, launcher_shell_pin())
+    list.append(mut pins, standard_pin())
+    list.append(mut pins, shell.descriptor)
+    list.append(mut pins, standalone.sha256_bytes(shell.bytes))
+    list.append(mut pins, string.as_bytes(compiler_flags_core.native_identity(plan)))
+    take pins
+}
+
+// The remote cache that serves this compile, and what its program is called there. Foreign
+// code, tests and an explicit code store stay on this machine.
+fn remote_program(
+    cache: WatchCheckCache,
+    plan: compiler_flags_core.NativePlan,
+    shell: ShellInput,
+    input: check.MemberInput,
+    capture: Bytes,
+) -> Option[(self_host.Depot, depot_cache.Program)] {
+    let found = match view cache {
+        DefaultStore(_, linked) | PublicationStore(_, linked) => clone(linked.depot),
+        Watching(..) | NoStore => None,
+    }
+    let Some(depot) = view found else {
+        return None
+    }
+    if !list.is_empty(input.foreign) {
+        return None
+    }
+    let mut pins = build_pins(plan, shell)
+    list.push(
+        mut pins,
+        if plan.release {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    let mut name = clone(string.as_bytes(input.packages[int.widen(input.selected)].id))
+    for part in input.module {
+        list.push(mut name, 0u8)
+        list.append(mut name, string.as_bytes(part))
+    }
+    list.push(mut name, 0u8)
+    list.append(mut name, string.as_bytes(input.function))
+    Some((
+        clone(depot),
+        depot_cache.Program(
+            base: standalone.sha256_bytes(pins),
+            name: take name,
+            source: standalone.sha256_bytes(capture),
+        ),
+    ))
+}
+
+// Results that may rest on received members, kept apart by the keys that signed them.
+fn received_identity(identity: Bytes, keys: List[Bytes]) -> Bytes {
+    if list.is_empty(keys) {
+        return clone(identity)
+    }
+    let mut text = clone(b"hirsel.build.received.v1")
+    list.append(mut text, identity)
+    for key in keys {
+        list.append(mut text, key)
+    }
+    standalone.sha256_bytes(text)
+}
+
+fn digest_bytes(digest: Inline[u32, 8]) -> Bytes {
+    let mut out: Bytes = []
+    for word in digest {
+        list.put_word_le(mut out, word)
+    }
+    take out
+}
+
 fn revision_key(
     plan: compiler_flags_core.NativePlan,
     store: self_host.BuildCache,
@@ -804,12 +905,7 @@ fn revision_key(
         },
     )
     let mut key = clone(scope)
-    list.append(mut key, compiler_pin())
-    list.append(mut key, launcher_shell_pin())
-    list.append(mut key, standard_pin())
-    list.append(mut key, shell.descriptor)
-    list.append(mut key, standalone.sha256_bytes(shell.bytes))
-    list.append(mut key, string.as_bytes(compiler_flags_core.native_identity(plan)))
+    list.append(mut key, build_pins(plan, shell))
     list.put_word_le(mut key, dev)
     list.put_word_le(mut key, ino)
     let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
@@ -899,6 +995,22 @@ fn compile_input(
     } else {
         None
     }
+    let mut remote: Option[(self_host.Depot, depot_cache.Program)] = None
+    let revision = match take revision {
+        Some((take scope, take identity)) => {
+            if !tests && !required {
+                if let (Some(plan), Some(image)) = (view native_plan, view shell) {
+                    remote = remote_program(cache, plan, image, input, capture)
+                }
+            }
+            let own = match view remote {
+                Some((depot, _)) => received_identity(identity, self_host.depot_trust(depot)),
+                None => take identity,
+            }
+            Some((take scope, take own))
+        },
+        None => None,
+    }
     if required && revision == None {
         return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
     }
@@ -980,10 +1092,10 @@ fn compile_input(
                     && n_place == None
                     && charge_report == None {
                     let found = match view cache {
-                        DefaultStore(_, Some(probe))
+                        DefaultStore(_, Remotes(release: Some(probe), ..))
                             | PublicationStore(
                                 _,
-                                Some(probe),
+                                Remotes(release: Some(probe), ..),
                             ) => prepared_run.lookup_artifact(
                             probe,
                             store,
@@ -1430,7 +1542,7 @@ fn compile_input(
         report: Emit,
     )
     at = native.clock_ns()
-    let previous = if revision != None {
+    let mut previous = if revision != None {
         if let Some(store) = view storage {
             prepared_run.prior_members(store, history, chosen_rev)
         } else {
@@ -1440,6 +1552,25 @@ fn compile_input(
         native.empty_members()
     }
     drop(take history)
+    let mut held: Map[Bytes, bool] = map.new()
+    if let Some((depot, program)) = view remote {
+        let page = self_host.depot_receive(
+            depot,
+            program,
+            scoped fn(fingerprint: Bytes) -> bool {
+                let mut digest: Inline[u32, 8] = [0u32; 8]
+                for i in 0u64 .. 8 {
+                    digest[i] = list.word_le(fingerprint, i * 4)
+                }
+                map.contains(previous.index, digest)
+            },
+            mut counts.notes,
+        )
+        let _ = native.merge_member_page(mut previous, take page)
+        for (digest, _) in previous.index {
+            map.insert(mut held, digest_bytes(digest), true)
+        }
+    }
     let mut code = if revision != None {
         let encoder = code.describe(encode_body_key)
         let decoder = code.describe(decode_body_key)
@@ -1513,6 +1644,17 @@ fn compile_input(
                 }
                 if let Some(store) = view storage {
                     let members = prepared_run.member_pages(code)
+                    if let Some((depot, program)) = view remote {
+                        self_host.depot_publish(
+                            depot,
+                            program,
+                            members,
+                            scoped fn(fingerprint: Bytes) -> bool {
+                                map.contains(held, fingerprint)
+                            },
+                            mut counts.notes,
+                        )
+                    }
                     let facts = if release {
                         prepared_run.ReleaseRevision(
                             take checkpoint,

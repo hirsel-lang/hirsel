@@ -46,7 +46,7 @@ const move = (path, status = 302, data = '') =>
 const invalid = /invalid chunked response/
 const large = /chunked response too large/
 const framing = /invalid HTTP framing/
-const truncated = /truncated HTTP response|incomplete TLS record/
+const truncated = /truncated HTTP response|the server closed the connection early/
 const cases = [
     ['TE plus CL', te + 'Content-Length: 0\r\n\r\n0\r\n\r\n', framing],
     ['duplicate TE', te + 'Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n', framing],

@@ -1,0 +1,129 @@
+//! The TLS 1.3 key schedule, record protection and first message of an outgoing connection.
+//! It holds no socket: a caller moves the records.
+
+/// One direction's record keys. No key means records are still plaintext.
+pub type Traffic {
+    key: Bytes,
+    iv: Bytes,
+    seq: u64,
+    aes: bool,
+}
+
+pub fn plaintext() -> Traffic {
+    Traffic(key: [], iv: [], seq: 0, aes: false)
+}
+
+pub fn digest(b: Bytes) -> Bytes {
+    let v = std.sha256.hash(b)
+    clone(bytebuf.view_inline(v, 0, 32))
+}
+
+pub fn mac(key: Bytes, b: Bytes) -> Bytes {
+    let v = std.hmac.sha256(key, b)
+    clone(bytebuf.view_inline(v, 0, 32))
+}
+
+/// RFC 8446 section 7.1. All requested lengths fit in one SHA-256 block.
+pub fn expand(secret_key: Bytes, label: Bytes, context: Bytes, n: u8) -> Bytes {
+    let mut info: Bytes = [0, n, int.narrow(6 + list.len(label))]
+    list.append(mut info, b"tls13 ")
+    list.append(mut info, label)
+    list.push(mut info, int.narrow(list.len(context)))
+    list.append(mut info, context)
+    list.push(mut info, 1)
+    let block = mac(secret_key, info)
+    clone(list.slice(block, 0, int.widen(n)))
+}
+
+pub fn traffic(key: Bytes, aes: bool) -> Traffic {
+    Traffic(
+        key: expand(
+            key,
+            b"key",
+            b"",
+            if aes {
+                16u8
+            } else {
+                32u8
+            },
+        ),
+        iv: expand(key, b"iv", b"", 12),
+        seq: 0,
+        aes,
+    )
+}
+
+fn nonce(mut state: Traffic) -> Bytes {
+    let mut result = clone(state.iv)
+    for i in 0u64 .. 8 {
+        result[11 - i] ^= int.truncate(state.seq >> (i * 8))
+    }
+    state.seq += 1
+    take result
+}
+
+/// One protected record of `kind` that holds `data`.
+pub fn seal(mut state: Traffic, kind: u8, data: Bytes) -> Result[Bytes, String] {
+    let mut plain: Bytes = list.with_capacity(list.len(data) + 1)
+    list.append(mut plain, data)
+    list.push(mut plain, kind)
+    let mut frame: Bytes = []
+    std.tls_record.encode_outer_header(list.len(plain) + 16, mut frame) ?=> |_| "invalid TLS length"
+    let iv = nonce(mut state)
+    let sealed = if state.aes {
+        std.tls_aead.aes_gcm_seal(state.key, iv, frame, plain)
+    } else {
+        std.tls_aead.chacha20_poly1305_seal(state.key, iv, frame, plain)
+    }
+    let ciphertext = sealed ?=> |_| "cannot seal TLS record"
+    list.append(mut frame, ciphertext)
+    Ok(take frame)
+}
+
+/// The content type and data of the protected record `header` and `wire` make.
+pub fn open(mut state: Traffic, header: Bytes, wire: Bytes) -> Result[(u8, Bytes), String] {
+    let iv = nonce(mut state)
+    let opened = if state.aes {
+        std.tls_aead.aes_gcm_open(state.key, iv, header, wire)
+    } else {
+        std.tls_aead.chacha20_poly1305_open(state.key, iv, header, wire)
+    }
+    let plain = opened ?=> |_| "TLS record authentication failed"
+    let inner = std.tls_record.unpad_inner(plain) ?=> |_| "bad inner plaintext"
+    Ok((inner.content_type, clone(list.slice(plain, 0, inner.length))))
+}
+
+/// A first message for HTTP/1.1 with both key shares. An address sends no server name.
+pub fn hello(
+    take random: Bytes,
+    name: String,
+    take hybrid: Bytes,
+    take point: Bytes,
+) -> std.tls_handshake.ClientHello {
+    std.tls_handshake.ClientHello(
+        random: take random,
+        legacy_session_id: b"",
+        suites: [0x1303, 0x1301],
+        server_name: if name == "127.0.0.1" {
+            None
+        } else {
+            Some(clone(string.as_bytes(name)))
+        },
+        groups: [std.tls_record.GROUP_X25519_MLKEM768, std.tls_record.GROUP_X25519],
+        signature_algorithms: [0x0807, 0x0403, 0x0503, 0x0804, 0x0805, 0x0806],
+        alpn: [b"http/1.1"],
+        key_shares: [
+            std.tls_handshake.KeyShareEntry(
+                group: std.tls_record.GROUP_X25519_MLKEM768,
+                exchange: take hybrid,
+            ),
+            std.tls_handshake.KeyShareEntry(
+                group: std.tls_record.GROUP_X25519,
+                exchange: take point,
+            ),
+        ],
+        cookie: None,
+        supports_tls13: true,
+        supports_tls12: false,
+    )
+}

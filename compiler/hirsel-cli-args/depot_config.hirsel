@@ -1,0 +1,448 @@
+//! The remote cache a user configures: `cache` in `hirsel/config.hdata`.
+
+pub type Limits: plain + key {
+    down_s: u64,
+    connect_s: u64,
+    read_s: u64,
+    record_bytes: u64,
+    blob_bytes: u64,
+    work_bytes: u64,
+    requests: u64,
+    drain_s: u64,
+}
+
+/// Where a bearer token comes from.
+pub type Credential: key = FromEnvironment(String) | FromFile(String)
+
+/// A directory, or the server a request connects to: `port` 0 is the scheme's own.
+pub type Endpoint: key =
+    Directory(String)
+    | Server(secure: bool, name: String, authority: String, port: u64, base: String)
+
+pub type Settings: key {
+    url: String,
+    endpoint: Endpoint,
+    /// The namespace this user writes, `m/` or `e/<namespace>/`.
+    space: String,
+    trusted: List[Bytes],
+    checkers: List[Bytes],
+    testers: List[Bytes],
+    signing_key: Option[String],
+    read_auth: Option[Credential],
+    write_auth: Option[Credential],
+    limits: Limits,
+}
+
+/// Each setting with its default (0 is none) and its largest value.
+const LIMIT_NAMES: Inline[
+    (String, u64, u64),
+    8,
+] = [
+    ("down_s", 15, 18446744073),
+    ("connect_s", 5, 18446744073),
+    ("read_s", 30, 18446744073),
+    ("record_bytes", 0, 9223372036854775807),
+    ("blob_bytes", 0, 18446744073709551615),
+    ("work_bytes", 0, 18446744073709551615),
+    ("requests", 16, 256),
+    ("drain_s", 30, 18446744073),
+]
+
+const FIELDS: Inline[
+    String,
+    10,
+] = [
+    "url",
+    "namespace",
+    "trusted",
+    "trusted_checkers",
+    "trusted_testers",
+    "signing_key",
+    "verdict_epochs",
+    "read_auth",
+    "write_auth",
+    "settings",
+]
+
+type Doc = source.hdata.Document
+
+type Node = source.hdata.NodeId
+
+fn value_of(doc: Doc, node: Node, name: String) -> Result[Option[Node], String] {
+    let found = source.hdata.field(doc, node, name) ?=> |_| "duplicate \(name)"
+    let Some(value) = found else {
+        return Ok(None)
+    }
+    if dep_edit_core.dep_cfg_is(doc, value, source.hdata.NAME, "None") {
+        return Ok(None)
+    }
+    Ok(Some(option.unwrap_or(dep_edit_core.dep_cfg_some(doc, value), value)))
+}
+
+fn text_of(doc: Doc, node: Node, name: String) -> Result[Option[String], String] {
+    let Some(value) = value_of(doc, node, name)? else {
+        return Ok(None)
+    }
+    let Some(take text) = dep_edit_core.dep_cfg_text(doc, value) else {
+        return Error("expected a string for \(name)")
+    }
+    Ok(Some(take text))
+}
+
+fn number_of(doc: Doc, value: Node, name: String) -> Result[u64, String] {
+    let n = source.hdata.node(doc, value)
+    if n.kind == source.hdata.LITERAL {
+        let token = source.hdata.token(doc, n.token)
+        if token.kind == source.lex.INTEGER {
+            if let Ok(found) = source.number.integer(doc.source, token, source.number.U64, false) {
+                return Ok(found.magnitude)
+            }
+        }
+    }
+    Error("expected an integer for \(name)")
+}
+
+fn only(doc: Doc, node: Node, names: List[String], kind: String) -> Result[(), String] {
+    for i in 0u32 .. source.hdata.node(doc, node).count {
+        let arg = source.hdata.node(doc, source.hdata.child(doc, node, i))
+        if arg.kind != source.hdata.LABELLED {
+            return Error("name each field of \(kind)")
+        }
+        let label = source.hdata.token(doc, arg.token).span
+        if !std.list.any(
+            names,
+            scoped fn(name: String) -> bool {
+                source.lex.spelled(doc.source, label, name)
+            },
+        ) {
+            let start: u64 = int.widen(label.start)
+            let raw = list.slice(doc.source, start, int.widen(source.lex.end(label)))
+            let name = std.result.unwrap_or(string.from_utf8(clone(raw)), "")
+            return Error("unknown field \(name) in \(kind)")
+        }
+    }
+    Ok(())
+}
+
+fn rows_of(doc: Doc, node: Node, name: String) -> Result[List[Node], String] {
+    let mut rows: List[Node] = []
+    let Some(value) = value_of(doc, node, name)? else {
+        return Ok(take rows)
+    }
+    let n = source.hdata.node(doc, value)
+    if n.kind != source.hdata.LIST {
+        return Error("expected a list for \(name)")
+    }
+    for i in 0u32 .. n.count {
+        list.push(mut rows, source.hdata.child(doc, value, i))
+    }
+    Ok(take rows)
+}
+
+fn public_key(doc: Doc, node: Node, mut seen: List[Bytes]) -> Result[Bytes, String] {
+    let Some(text) = dep_edit_core.dep_cfg_text(doc, node) else {
+        return Error("expected a string for a trusted key")
+    }
+    let mut key: Bytes = []
+    if string.byte_len(text) != 64 || !std.hex.decode(mut key, string.as_bytes(text)) {
+        return Error("trusted key `\(text)` is not 64 hex digits")
+    }
+    if std.list.contains(seen, key) {
+        return Error(
+            "key `\(text)` is listed twice; a signing key has only one role in trusted, trusted_checkers and trusted_testers",
+        )
+    }
+    list.push(mut seen, clone(key))
+    Ok(take key)
+}
+
+fn credential(doc: Doc, node: Node, name: String) -> Result[Option[Credential], String] {
+    let Some(value) = value_of(doc, node, name)? else {
+        return Ok(None)
+    }
+    if dep_edit_core.dep_cfg_is(doc, value, source.hdata.CALL, "Bearer")
+        && source.hdata.node(doc, value).count == 1 {
+        let binding = source.hdata.child(doc, value, 0)
+        if source.hdata.node(doc, binding).kind == source.hdata.CALL
+            && source.hdata.node(doc, binding).count == 1 {
+            if let Some(
+                take text,
+            ) = dep_edit_core.dep_cfg_text(
+                doc,
+                source.hdata.child(doc, binding, 0),
+            ) && !string.is_empty(text) {
+                if dep_edit_core.dep_cfg_is(doc, binding, source.hdata.CALL, "Environment") {
+                    return Ok(Some(FromEnvironment(take text)))
+                }
+                if dep_edit_core.dep_cfg_is(doc, binding, source.hdata.CALL, "File")
+                    && string.starts_with(text, "/") {
+                    return Ok(Some(FromFile(take text)))
+                }
+            }
+        }
+    }
+    Error("expected Bearer(Environment(\"VARIABLE\")) or Bearer(File(\"/PATH\")) for \(name)")
+}
+
+fn name_segment(text: String) -> bool {
+    if string.is_empty(text) || text == "." || text == ".." {
+        return false
+    }
+    for b in string.as_bytes(text) {
+        if !int.is_ascii_alnum(b) && b != b'.' && b != b'_' && b != b'-' {
+            return false
+        }
+    }
+    true
+}
+
+fn space_of(name: String) -> Result[String, String] {
+    let mut at = 0u64
+    while let Some((segment, next)) = string.next_split(name, at, "/") {
+        if !name_segment(segment) {
+            return Error(
+                "cache namespace `\(name)` is not segments of letters, digits, `.`, `_` and `-` separated by `/`",
+            )
+        }
+        at = next
+    }
+    Ok("e/\(name)/")
+}
+
+fn loopback(name: String) -> bool {
+    name == "127.0.0.1" || name == "localhost"
+}
+
+fn endpoint_of(url: String) -> Result[Endpoint, String] {
+    if let Some(path) = string.strip_prefix(url, "file://") {
+        if !string.starts_with(path, "/") || string.contains(path, "%") {
+            return Error("cache url `\(url)`: write file:// and an absolute path")
+        }
+        return Ok(Directory(clone(path)))
+    }
+    let secure = string.starts_with(url, "https://")
+    if !secure && !string.starts_with(url, "http://") {
+        return Error("cache url `\(url)` is not an https://, http:// or file:// URL")
+    }
+    let uri = std.uri.parse(url) ?=> |_| "cache url `\(url)` is invalid"
+    let Some(Name(span)) = uri.host else {
+        return Error("cache url `\(url)` names no host")
+    }
+    if uri.userinfo != None || uri.query != None || uri.fragment != None {
+        return Error("cache url `\(url)` has more than a host, a port and a path")
+    }
+    let port = match uri.port {
+        None => 0u64,
+        Some(_) => match std.uri.port_number(url, uri) {
+            Some(n) if n != 0 => int.widen(n),
+            _ => return Error("cache url `\(url)` has an invalid port"),
+        },
+    }
+    Ok(Server(
+        secure,
+        name: clone(string.slice(url, span.start, span.end)),
+        authority: clone(string.slice(url, span.start, uri.path.start)),
+        port,
+        base: clone(string.slice(url, uri.path.start, uri.path.end)),
+    ))
+}
+
+fn limits_of(doc: Doc, node: Node, given: List[(String, u64)]) -> Result[Limits, String] {
+    let file = value_of(doc, node, "settings")?
+    if let Some(at) = file {
+        let mut names: List[String] = []
+        for (name, _, _) in LIMIT_NAMES {
+            list.push(mut names, clone(name))
+        }
+        only(doc, at, names, "RemoteSettings")?
+    }
+    let mut chosen: List[u64] = []
+    for (name, default, most) in LIMIT_NAMES {
+        let mut value: Option[u64] = None
+        if let Some(at) = file {
+            if let Some(found) = value_of(doc, at, name)? {
+                value = Some(number_of(doc, found, name)?)
+            }
+        }
+        for (key, number) in given {
+            if key == name {
+                if value != None && value != Some(number) {
+                    return Error("host.remote.\(name) is set here and by --set")
+                }
+                value = Some(number)
+            }
+        }
+        let number = option.unwrap_or(value, default)
+        if value == None && default == 0 {
+            return Error("host.remote.\(name) is required for a configured remote")
+        }
+        if number == 0 || number > most {
+            return Error("host.remote.\(name) must be in 1..\(most)")
+        }
+        list.push(mut chosen, number)
+    }
+    if chosen[5] < chosen[4] {
+        return Error("host.remote.work_bytes must cover host.remote.blob_bytes")
+    }
+    Ok(Limits(
+        down_s: chosen[0],
+        connect_s: chosen[1],
+        read_s: chosen[2],
+        record_bytes: chosen[3],
+        blob_bytes: chosen[4],
+        work_bytes: chosen[5],
+        requests: chosen[6],
+        drain_s: chosen[7],
+    ))
+}
+
+fn epochs(doc: Doc, node: Node) -> Result[(), String] {
+    let mut seen: List[String] = []
+    for row in rows_of(doc, node, "verdict_epochs")? {
+        only(doc, row, ["domain", "epoch"], "VerdictEpoch")?
+        let Some(domain) = text_of(doc, row, "domain")? else {
+            return Error("missing domain in VerdictEpoch")
+        }
+        if domain != "host" && !string.starts_with(domain, "tool:") {
+            return Error("verdict epoch domain `\(domain)` is neither `host` nor tool:<name>-v<N>")
+        }
+        if std.list.contains(seen, domain) {
+            return Error("verdict epoch domain `\(domain)` is listed twice")
+        }
+        let Some(value) = value_of(doc, row, "epoch")? else {
+            return Error("missing epoch in VerdictEpoch")
+        }
+        let _ = number_of(doc, value, "epoch")?
+        list.push(mut seen, clone(domain))
+    }
+    Ok(())
+}
+
+fn remote(doc: Doc, given: List[(String, u64)]) -> Result[Option[Settings], String] {
+    if !dep_edit_core.document_root(doc, "user_v1", "Config") {
+        return Error("expected user_v1.Config")
+    }
+    let Some(node) = value_of(doc, source.hdata.root(), "cache")? else {
+        return Ok(None)
+    }
+    if !dep_edit_core.dep_cfg_is(doc, node, source.hdata.CALL, "Remote") {
+        return Error("expected Some(Remote(...)) for cache")
+    }
+    let mut names: List[String] = []
+    for name in FIELDS {
+        list.push(mut names, clone(name))
+    }
+    only(doc, node, names, "Remote")?
+    let Some(given_url) = text_of(doc, node, "url")? else {
+        return Error("missing url in Remote")
+    }
+    let mut url = clone(given_url)
+    while let Some(shorter) = string.strip_suffix(url, "/") {
+        url = clone(shorter)
+    }
+    let endpoint = endpoint_of(url)?
+    let space = match text_of(doc, node, "namespace")? {
+        Some(name) => space_of(name)?,
+        None => "m/",
+    }
+    let mut seen: List[Bytes] = []
+    let mut trusted: List[Bytes] = []
+    for row in rows_of(doc, node, "trusted")? {
+        list.push(mut trusted, public_key(doc, row, mut seen)?)
+    }
+    let mut checkers: List[Bytes] = []
+    for row in rows_of(doc, node, "trusted_checkers")? {
+        list.push(mut checkers, public_key(doc, row, mut seen)?)
+    }
+    let mut testers: List[Bytes] = []
+    for row in rows_of(doc, node, "trusted_testers")? {
+        only(doc, row, ["key", "tier"], "Tester")?
+        let (
+            Some(key),
+            Some(tier),
+        ) = (value_of(doc, row, "key")?, value_of(doc, row, "tier")?) else {
+            return Error("expected Tester(key: ..., tier: ...) in trusted_testers")
+        }
+        let name = option.unwrap_or(dep_edit_core.dep_cfg_name(doc, tier), "")
+        if name != "Ephemeral" && name != "Sentinel" && name != "Release" {
+            return Error("a tester's tier is Ephemeral, Sentinel or Release")
+        }
+        list.push(mut testers, public_key(doc, key, mut seen)?)
+    }
+    epochs(doc, node)?
+    let read_auth = credential(doc, node, "read_auth")?
+    let write_auth = credential(doc, node, "write_auth")?
+    if let Server(secure: false, name: host_name, ..) = view endpoint {
+        if (option.is_some(read_auth) || option.is_some(write_auth)) && !loopback(host_name) {
+            return Error("read_auth and write_auth need an https:// url, or http:// on loopback")
+        }
+    }
+    let signing_key = text_of(doc, node, "signing_key")?
+    if let Some(path) = view signing_key {
+        if !string.starts_with(path, "/") {
+            return Error("signing_key `\(path)` is not an absolute path")
+        }
+    }
+    Ok(Some(Settings(
+        url: take url,
+        endpoint: take endpoint,
+        space: take space,
+        trusted: take trusted,
+        checkers: take checkers,
+        testers: take testers,
+        signing_key: take signing_key,
+        read_auth: take read_auth,
+        write_auth: take write_auth,
+        limits: limits_of(doc, node, given)?,
+    )))
+}
+
+/// The remote cache one `config.hdata` names, if any. `given` holds the `host.remote.*`
+/// values of the command line.
+pub fn configured(data: Bytes, given: List[(String, u64)]) -> Result[Option[Settings], String] {
+    let doc = source.hdata.read(clone(data), source.hdata.limits())
+        ?=> |_| "config.hdata: invalid document"
+    let settings = remote(doc, given) ?=> |why| "config.hdata: \(why)"
+    Ok(take settings)
+}
+
+/// The `host.remote.*` values among a request's `--set` options.
+pub fn given(
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[List[(String, u64)], String] {
+    let mut out: List[(String, u64)] = []
+    for opt in request.options {
+        if commands[request.command].options[opt.option].names[0] != "--set" {
+            continue
+        }
+        let Some(text) = view opt.value else {
+            continue
+        }
+        if let Some(pair) = string.strip_prefix(text, "host.remote.") {
+            let Some((name, value)) = string.split_once(pair, "=") else {
+                return Error("expected host.remote.NAME=NUMBER")
+            }
+            let mut known = false
+            for (key, _, _) in LIMIT_NAMES {
+                known = known || key == name
+            }
+            if !known {
+                return Error("unknown setting host.remote.\(name)")
+            }
+            if std.list.any(
+                out,
+                scoped fn(row: (String, u64)) -> bool {
+                    row.0 == name
+                },
+            ) {
+                return Error("duplicate host.remote.\(name)")
+            }
+            let Ok(number) = int.parse::[u64](value) else {
+                return Error("host.remote.\(name) requires an integer")
+            }
+            list.push(mut out, (clone(name), number))
+        }
+    }
+    Ok(take out)
+}

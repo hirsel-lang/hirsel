@@ -1216,3 +1216,470 @@ pub fn darwin_fault_runtime(tools: Dir) -> Result[bool, String] waits {
     }
     Ok(false)
 }
+
+/// The remote cache a build reads and writes, as its user configured it.
+pub opaque type Depot {
+    launcher: prepared_run.Launcher,
+    network: prepared_run.Network,
+    remote: depot_cache.Remote,
+    signer: Option[depot_cache.Builder],
+    read_token: Option[String],
+    write_token: Option[String],
+}
+
+// What the requests of one compile share.
+type DepotSession {
+    line: Option[prepared_run.Line],
+    until: u64,
+    failure: Option[String],
+}
+
+const KEPT_DEPOTS: String = "packs/depots"
+
+/// The user's `hirsel/config.hdata`, if there is one.
+pub fn user_config(launcher: prepared_run.Launcher) -> Result[Option[Bytes], String] waits {
+    let base = match prepared_run.environment(launcher, "XDG_CONFIG_HOME") {
+        Some(path) if string.starts_with(path, "/") => clone(path),
+        _ => match prepared_run.environment(launcher, "HOME") {
+            Some(home) => "\(home)/.config",
+            None => return Ok(None),
+        },
+    }
+    let dir = match prepared_run.readonly_dir("\(base)/hirsel") {
+        Ok((found, _, _)) => found,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("\(base)/hirsel: cannot open it"),
+    }
+    match host.stat(dir, "config.hdata") {
+        Error(NotFound) => Ok(None),
+        _ => match read_regular_bounded(dir, "config.hdata", 1048576) {
+            Ok(take data) => Ok(Some(take data)),
+            Error(why) => Error("\(base)/hirsel/config.hdata: \(why)"),
+        },
+    }
+}
+
+fn read_absolute(path: String, limit: u64) -> Result[Bytes, String] waits {
+    let Some((parent, name)) = string.rsplit_once(path, "/") else {
+        return Error("\(path): use an absolute path")
+    }
+    let Ok((dir, _, _)) = prepared_run.readonly_dir(
+        if string.is_empty(parent) {
+            "/"
+        } else {
+            parent
+        },
+    ) else {
+        return Error("\(path): cannot read it")
+    }
+    let data = read_regular_bounded(dir, name, limit) ?=> |_| "\(path): cannot read it"
+    Ok(take data)
+}
+
+fn depot_token(
+    launcher: prepared_run.Launcher,
+    from: Option[depot_cache.Credential],
+) -> Result[Option[String], String] waits {
+    let (take text, take place) = match view from {
+        None => return Ok(None),
+        Some(FromEnvironment(name)) => {
+            let Some(take value) = prepared_run.environment(launcher, name) else {
+                return Error("the environment variable \(name) of a depot token is not set")
+            }
+            (take value, "the environment variable \(name)")
+        },
+        Some(FromFile(path)) => {
+            let data = read_absolute(path, 8192)?
+            (std.result.unwrap_or(string.from_utf8(clone(data)), ""), clone(path))
+        },
+    }
+    match depot_cache.bearer(text) {
+        Some(take token) => Ok(Some(take token)),
+        None => Error("\(place) holds no valid Bearer token"),
+    }
+}
+
+/// Opens the remote cache of `config.hdata`. None when there is none, when it could neither be
+/// read nor written, or when an offline request would need its server.
+pub fn open_depot(
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> Result[Option[Depot], String] waits {
+    let given = depot_cache.given(commands, request)?
+    let settings = match user_config(launcher)? {
+        Some(data) => depot_cache.configured(data, given)?,
+        None => None,
+    }
+    let Some(take chosen) = take settings else {
+        if !list.is_empty(given) {
+            return Error("host.remote settings need a remote cache in config.hdata")
+        }
+        return Ok(None)
+    }
+    if let Server(..) = view chosen.endpoint {
+        if prepared_run.offline(launcher)
+            || parse.has_option(commands, request, "--offline")
+            || parse.has_option(commands, request, "--frozen") {
+            return Ok(None)
+        }
+    }
+    let signer = match view chosen.signing_key {
+        Some(path) => Some(depot_cache.builder(read_absolute(path, 4096)?, path)?),
+        None => None,
+    }
+    // A tester's key signs passes, never build records.
+    let signer = match take signer {
+        Some(
+            take own,
+        ) if !std.list.contains(chosen.testers, depot_cache.builder_key(own)) => Some(take own),
+        _ => None,
+    }
+    if list.is_empty(chosen.trusted) && option.is_none(signer) {
+        return Ok(None)
+    }
+    let Some(network) = prepared_run.network(launcher) else {
+        return Ok(None)
+    }
+    let read_token = depot_token(launcher, chosen.read_auth)?
+    let write_token = depot_token(launcher, chosen.write_auth)?
+    let Ok(root) = prepared_run.cache_root_dir() else {
+        return Error("cannot open the user cache root")
+    }
+    let store = cache_open(root, launcher, "native-build-cache", None, true)?
+    let keep = std.dir.create_dir_all(root, "\(store.cache_rel)/\(KEPT_DEPOTS)")
+        ?=> |_| "cannot create \(KEPT_DEPOTS) in the user build cache"
+    let compiler = std.hex.encode(prepared_run.compiler_digest(launcher))
+    Ok(Some(Depot(
+        launcher: clone(launcher),
+        network,
+        remote: depot_cache.Remote(
+            settings: take chosen,
+            domain: "host:\(prepared_run.host_triple()):\(compiler)",
+            keep,
+        ),
+        signer: take signer,
+        read_token: take read_token,
+        write_token: take write_token,
+    )))
+}
+
+/// The keys whose records a build may link, in one order.
+pub fn depot_trust(depot: Depot) -> List[Bytes] {
+    let mut keys = clone(depot.remote.settings.trusted)
+    std.list.sort(
+        mut keys,
+        scoped fn(a: Bytes, b: Bytes) -> Order {
+            list.compare_bytes(a, b)
+        },
+    )
+    take keys
+}
+
+fn pause_file(depot: Depot) -> String {
+    let url = string.as_bytes(depot.remote.settings.url)
+    "paused-\(string.slice(std.sha256.hex(url), 0, 32))"
+}
+
+// Whether an earlier request's failure still pauses this remote.
+fn depot_paused(depot: Depot) -> bool waits {
+    let mut data: Bytes = []
+    if result.is_err(std.file.read_bounded(depot.remote.keep, mut data, pause_file(depot), 64)) {
+        return false
+    }
+    let Some(text) = string.view_utf8(data) else {
+        return false
+    }
+    let Ok(since) = int.parse::[u64](text) else {
+        return false
+    }
+    let now = host.wall_ms(depot.network.clock)
+    now >= since && now - since < depot.remote.settings.limits.down_s * 1000
+}
+
+fn depot_session(depot: Depot, seconds: Option[u64]) -> DepotSession {
+    let until = match seconds {
+        Some(n) => int.saturating_add(host.mono_ns(depot.network.clock), n * 1000000000),
+        None => 18446744073709551615u64,
+    }
+    DepotSession(line: None, until, failure: None)
+}
+
+fn depot_answer(
+    depot: Depot,
+    mut session: DepotSession,
+    want: depot_cache.Ask,
+) -> Result[depot_cache.Answer, String] waits {
+    let settings = view depot.remote.settings
+    let at = match view settings.endpoint {
+        Directory(path) => {
+            let opened = match prepared_run.readonly_dir(path) {
+                Ok((dir, _, _)) => Some(dir),
+                Error(NotFound) => None,
+                Error(_) => return Error("\(path): cannot open it"),
+            }
+            return depot_cache.directory_answer(
+                opened,
+                want,
+                scoped fn(name: String, data: Bytes) -> Result[(), String] waits {
+                    prepared_run.private_file(
+                        depot.launcher, "\(path)/\(name)",
+                        data,
+                        prepared_run.ReplaceFile,
+                    )
+                },
+            )
+        },
+        Server(
+            secure,
+            name,
+            authority,
+            port,
+            base,
+        ) => (
+            secure,
+            clone(name),
+            clone(authority),
+            if port != 0 {
+                port
+            } else if secure {
+                443u64
+            } else {
+                80u64
+            }, "\(base)\(want.path)",
+        ),
+    }
+    let (method, token) = if option.is_some(want.body) {
+        ("PUT", view depot.write_token)
+    } else {
+        ("GET", view depot.read_token)
+    }
+    let fields = depot_cache.request_fields(want, token)
+    let body = option.unwrap_or(clone(want.body), [])
+    loop {
+        let reused = option.is_some(session.line)
+        let mut line = match replace(mut session.line, None) {
+            Some(take open) => take open,
+            None => prepared_run.open_line(
+                depot.network,
+                at.0,
+                at.1,
+                at.3,
+                settings.limits.connect_s * 1000000000,
+                settings.limits.read_s * 1000000000,
+                session.until,
+            )?,
+        }
+        let mut got = depot_cache.reading()
+        let sent = prepared_run.converse(
+            mut line,
+            method,
+            at.2,
+            at.4,
+            fields,
+            body,
+            9223372036854775807,
+            scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] {
+                Ok(depot_cache.read_part(mut got, want, head, opening, data))
+            },
+        )
+        match take sent {
+            Ok(true) => {
+                session.line = Some(take line)
+            },
+            Ok(false) => prepared_run.close_line(take line),
+            Error(take why) => {
+                prepared_run.close_line(take line)
+                // The server may close an idle connection as this request is sent on it.
+                if reused && got.status == 0 {
+                    continue
+                }
+                return Error(take why)
+            },
+        }
+        return depot_cache.answered(got)
+    }
+}
+
+// One request. A failure of the server ends the session and pauses the remote.
+fn depot_ask(
+    depot: Depot,
+    mut session: DepotSession,
+    want: depot_cache.Ask,
+) -> Result[depot_cache.Answer, String] waits {
+    let answer = depot_answer(depot, mut session, want)
+    match view answer {
+        Ok(Answer(status, ..)) => {
+            if option.is_none(want.body)
+                && option.is_none(session.failure)
+                && (status == 401 || status == 403 || status == 407) {
+                session.failure = Some("it refused this read with HTTP \(status)")
+            }
+        },
+        Error(why) => {
+            session.failure = Some(clone(why))
+            let now = host.wall_ms(depot.network.clock)
+            let _ = std.file.replace(
+                depot.remote.keep,
+                pause_file(depot),
+                string.as_bytes("\(now)"),
+            )
+        },
+    }
+    take answer
+}
+
+fn end_depot(mut session: DepotSession) waits {
+    if let Some(take line) = replace(mut session.line, None) {
+        prepared_run.close_line(take line)
+    }
+}
+
+/// The members a trusted builder published for `program`, without those `have` accepts, as a
+/// page `native.merge_member_page` reads. A failed read is a line in `notes`, never an error.
+pub fn depot_receive(
+    depot: Depot,
+    program: depot_cache.Program,
+    have: scoped fn(Bytes) -> bool,
+    mut notes: String,
+) -> Bytes waits {
+    let mut page: Bytes = []
+    if list.is_empty(depot.remote.settings.trusted) {
+        return take page
+    }
+    if depot_paused(depot) {
+        string.push(
+            mut notes,
+            "hirsel: remote cache paused after a failed request; continuing locally\n",
+        )
+        return take page
+    }
+    let mut session = depot_session(depot, None)
+    let found = depot_cache.receive(
+        depot.remote,
+        program,
+        have,
+        scoped fn(want: depot_cache.Ask) -> Result[depot_cache.Answer, String] waits {
+            depot_ask(depot, mut session, want)
+        },
+    )
+    end_depot(mut session)
+    if let Some(why) = view session.failure {
+        string.push(mut notes, "hirsel: remote cache unavailable (\(why)); continuing locally\n")
+    }
+    if let Ok(members) = view found {
+        for part in members {
+            list.append(mut page, part.fingerprint)
+            list.put_word_le(mut page, list.len(part.data))
+            list.append(mut page, part.data)
+        }
+    }
+    take page
+}
+
+/// Publishes the members this build made, for a user with a signing key. `held` accepts those
+/// it had before. A failed write is a line in `notes`, never an error.
+pub fn depot_publish(
+    depot: Depot,
+    program: depot_cache.Program,
+    pages: List[Bytes],
+    held: scoped fn(Bytes) -> bool,
+    mut notes: String,
+) waits {
+    let Some(signer) = view depot.signer else {
+        return
+    }
+    if depot_paused(depot) {
+        return
+    }
+    let mut all: List[Bytes] = []
+    let mut made: List[depot_cache.Member] = []
+    for page in pages {
+        let mut at = 0u64
+        while at + 40 <= list.len(page) {
+            let fingerprint = clone(list.slice(page, at, at + 32))
+            let size: u64 = list.word_le(page, at + 32)
+            at += 40
+            if list.is_empty(depot.remote.settings.trusted) || !held(fingerprint) {
+                list.push(
+                    mut made,
+                    depot_cache.Member(
+                        fingerprint: clone(fingerprint),
+                        data: clone(list.slice(page, at, at + size)),
+                    ),
+                )
+            }
+            list.push(mut all, take fingerprint)
+            at += size
+        }
+    }
+    let mut session = depot_session(depot, Some(depot.remote.settings.limits.drain_s))
+    let until = session.until
+    let mut lock: Option[HostFile] = None
+    if let Directory(path) = view depot.remote.settings.endpoint {
+        match lock_depot(depot, path) {
+            Ok(take held_lock) => {
+                lock = Some(take held_lock)
+            },
+            Error(why) => {
+                string.push(mut notes, "hirsel: nothing was uploaded: \(why)\n")
+                return
+            },
+        }
+    }
+    let sent = depot_cache.publish(
+        depot.remote,
+        signer,
+        program,
+        all,
+        made,
+        host.wall_ms(depot.network.clock),
+        scoped fn() -> bool {
+            host.mono_ns(depot.network.clock) >= until
+        },
+        scoped fn(want: depot_cache.Ask) -> Result[depot_cache.Answer, String] waits {
+            depot_ask(depot, mut session, want)
+        },
+    )
+    end_depot(mut session)
+    if let Some(take file) = take lock {
+        release_lock(take file)
+    }
+    if let Error(why) = sent {
+        string.push(mut notes, "hirsel: the remote cache upload stopped: \(why)\n")
+    }
+}
+
+fn lock_depot(depot: Depot, path: String) -> Result[HostFile, String] waits {
+    let held = match prepared_run.readonly_dir(path) {
+        Ok((dir, _, _)) => result.is_ok(host.stat(dir, ".lock")),
+        Error(_) => false,
+    }
+    if !held {
+        // Another writer may create it first.
+        let _ = prepared_run.private_file(
+            depot.launcher, "\(path)/.lock",
+            b"",
+            prepared_run.CreateFile,
+        )
+    }
+    let Ok((dir, _, _)) = prepared_run.readonly_dir(path) else {
+        return Error("\(path): cannot open it")
+    }
+    let Ok(take file) = host.open(dir, ".lock", Read) else {
+        return Error("\(path)/.lock: cannot open it")
+    }
+    let mut f = take file
+    let mut waited = 0u64
+    while waited < depot.remote.settings.limits.drain_s * 1000 {
+        match host.try_lock(mut f) {
+            Ok(true) => return Ok(take f),
+            Ok(false) => {},
+            Error(_) => break,
+        }
+        prepared_run.pause_ms(20)
+        waited += 20
+    }
+    let _ = host.close(take f)
+    Error("\(path)/.lock: cannot take it")
+}

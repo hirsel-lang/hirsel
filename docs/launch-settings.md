@@ -448,7 +448,7 @@ The build host binds this when opening a remote cache. Bounds the entries one lo
 
 Accepts a `u64` in requests from 1 through 256. Defaults to 16 requests.
 
-The build host binds this when opening a remote cache. Bounds the requests in flight to it at once, reads and uploads together.
+The build host binds this when opening a remote cache. Bounds the requests in flight to it at once, reads and uploads together. `hirsel build` sends one at a time.
 
 <a id="host-remote-drain-s"></a>
 
@@ -456,7 +456,7 @@ The build host binds this when opening a remote cache. Bounds the requests in fl
 
 Accepts a `u64` in seconds from 1 through 18446744073. Defaults to 30 seconds.
 
-The build host binds this when opening a remote cache. Bounds how long a request that exits waits for its uploads; the uploads left are dropped. `hirsel serve` answers without waiting and uploads in the background.
+The build host binds this when opening a remote cache. Bounds how long a request that exits waits for its uploads; the uploads left are dropped.
 
 <a id="host-dev-rescan"></a>
 
