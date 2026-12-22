@@ -16,8 +16,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), the Store, AWFY or runtime family and the uploaded kit's manifest digest
-  and commit. Before taking the lock the service copies the upload into
+  or `pmu portable`), a kit family (Store, AWFY, runtime or systems) and the uploaded kit's manifest digest and commit. Before taking the lock the service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused without touching the executor.
@@ -46,6 +45,9 @@ handles one request per run:
   GNU time for its own peak RSS (`time`). `awfy/size/original-14` runs all 14
   workloads and, once each verifies, `/usr/bin/strip` (`verified`,
   `stripped_bytes`). Every row returns the harness's sha256 as `image`.
+- A Wire or Place load row runs a server (CPUs 4 and 6) and its client (CPUs 12
+  and 14) as two such units: once under GNU time for latency and CPU, then for one
+  second under `strace -c`, which only counts socket calls.
 - The window ends when it is measured, when the entry process ends, on the
   1,100 s `RuntimeMaxSec` watchdog, or on a crash. In every case
   `ExecStopPost` restarts the drained units in reverse order and checks that

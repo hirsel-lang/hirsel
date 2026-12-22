@@ -14,8 +14,8 @@
 // verifies each is active and quarantines the box when one is not. The lock file is opened
 // read-only: this service never creates, renames or unlinks it.
 //
-// A `measure` request names a lease, the box, the kit digest and commit, and Store or AWFY rows. Before
-// it takes the lock the service admits the request against the box identity file and copies the
+// A `measure` request names a lease, the box, the kit digest and commit, and one kit family's
+// rows. Before it takes the lock the service admits the request against the box identity file and copies the
 // kit the entry uploaded into its own kits/DIGEST, verified against the pinned manifest and made
 // read-only. In the window each row runs as hirsel-perf-measure@ instances: system units that
 // give perf CAP_PERFMON from outside the Exec helper, pinned to the measure CPU. An AWFY row also
@@ -583,8 +583,26 @@ fn run_unit(b: Box, d: Dir, unit: String, deadline: u64) -> Result[Option[String
     Ok(Some("systemctl start \(unit) exited \(code): \(out) \(why)"))
 }
 
-/// One step of an AWFY or runtime row: `image` with `argv` under perf, as its own unit instance in a
-/// fresh folder, whose path comes back with why the step did not exit 0.
+/// A fresh run folder for one unit instance: empty outputs and the environment file that runs
+/// `image` with `argv` under perf. Returns the folder's path.
+fn prepare_step(
+    b: Box,
+    instance: String,
+    image: String,
+    events: String,
+    argv: List[String],
+) -> Result[String, String] waits {
+    let dir = "\(RUNS)/\(instance)"
+    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
+    let d = std.dir.create_dir_all(b.state, dir) ?=> |e| io("create \(dir)", e)
+    outputs(d)?
+    std.file.write(d, "env", string.into_bytes(env_file(image, events, argv)?))
+        ?=> |e| io("write the run env", e)
+    Ok(dir)
+}
+
+/// One step of a row: its prepared unit instance, run to its end. The folder's path comes back
+/// with why the step did not exit 0.
 fn kit_step(
     b: Box,
     instance: String,
@@ -593,12 +611,8 @@ fn kit_step(
     argv: List[String],
     deadline: u64,
 ) -> Result[(String, Option[String]), String] waits {
-    let dir = "\(RUNS)/\(instance)"
-    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
-    let d = std.dir.create_dir_all(b.state, dir) ?=> |e| io("create \(dir)", e)
-    outputs(d)?
-    std.file.write(d, "env", string.into_bytes(env_file(image, events, argv)?))
-        ?=> |e| io("write the run env", e)
+    let dir = prepare_step(b, clone(instance), image, events, argv)?
+    let d = std.dir.narrow(b.state, dir) ?=> |_| "cannot open \(dir)"
     let failed = run_unit(b, d, measure_unit(instance), deadline)?
     Ok((dir, failed))
 }
@@ -755,6 +769,148 @@ fn run_runtime(
     Ok([("report", string.from(report)), ("counts", text(b.state, "\(dir)/counts")?)])
 }
 
+/// A load row's server and client run on separate physical cores.
+const SERVER_CPUS: String = "4,6"
+
+const CLIENT_CPUS: String = "12,14"
+
+/// The event of a step whose counts no metric reads: a tool event opens no counter in the
+/// measured process.
+const UNCOUNTED: String = "duration_time"
+
+/// GNU time's record of a load row's side, as host.resources.parse_time reads it.
+const USAGE_FORMAT: String = "%M %U %S %e"
+
+/// The socket and stream calls a counting run counts.
+const DATA_CALLS: String =
+    "trace=read,write,readv,writev,recvfrom,sendto,recvmsg,sendmsg,recvmmsg,sendmmsg"
+
+/// How long a load server may take to print its port, and to exit once its client has left.
+const SERVER_WAIT_S: u64 = 60u64
+
+/// The rest of a report line that starts with `word`, once the file holds the whole line.
+fn reported(b: Box, dir: String, word: String, deadline: u64) -> Result[String, String] waits {
+    let end = order.min(deadline, seconds(b) + SERVER_WAIT_S)
+    while seconds(b) < end {
+        let t = text(b.state, "\(dir)/report")?
+        if let Some((_, rest)) = string.split_once(t, word) {
+            if let Some((line, _)) = string.split_once(rest, "\n") {
+                return Ok(string.from(string.trim(line)))
+            }
+        }
+        nap(b)
+    }
+    Error("the load server never printed \(string.trim(word))")
+}
+
+/// One client run against a fresh server, each side under `tool` in its own unit on its own
+/// cores: the client's JSON, then the server's and the client's `usage` files.
+fn load_pair(
+    b: Box,
+    kit: String,
+    instance: String,
+    tool: List[String],
+    l: suites.network.LoadRow,
+    duration_s: u64,
+    deadline: u64,
+) -> Result[(String, String, String), String] waits {
+    let mut serve: List[String] = ["-c", SERVER_CPUS]
+    let mut drive: List[String] = ["-c", CLIENT_CPUS]
+    for a in tool {
+        list.push(mut serve, clone(a))
+        list.push(mut drive, clone(a))
+    }
+    list.push(mut serve, "\(STATE_ROOT)/\(kit)/\(registry.PLACE_SERVE)")
+    let server = "\(instance)-server"
+    let unit = measure_unit(server)
+    let at = prepare_step(b, clone(server), "/usr/bin/taskset", UNCOUNTED, serve)?
+    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
+    if code != 0u8 {
+        return Error("systemctl start \(unit) exited \(code): \(out)")
+    }
+    let ran = match reported(b, clone(at), "listening ", deadline) {
+        Ok(port) => {
+            for a in [
+                "\(STATE_ROOT)/\(kit)/\(registry.PLACE_LOAD)",
+                clone(l.mode),
+                port, "\(l.rps)", "\(duration_s)", "\(suites.network.WARMUP_S)",
+            ] {
+                list.push(mut drive, clone(a))
+            }
+            kit_step(b, "\(instance)-client", "/usr/bin/taskset", UNCOUNTED, drive, deadline)
+        },
+        Error(why) => Error(why),
+    }
+    // The server leaves by itself once its client has; the unit's GNU time then writes last.
+    let left = match ran {
+        Ok((_, None)) => reported(b, clone(at), "PEAK_KB ", deadline),
+        Ok((_, Some(why))) => Error(clone(why)),
+        Error(why) => Error(clone(why)),
+    }
+    if let Error(why) = left {
+        let _ = ctl(b, ["stop", unit], 60u64)?
+        let said = text(b.state, "\(at)/stderr")?
+        return Error("\(why) \(string.trim(said))")
+    }
+    let (client, _) = ran?
+    let Some(
+        (json, _),
+    ) = string.split_once(long_text(b.state, "\(client)/report")?, "PEAK_KB ") else {
+        return Error(string.from("the load client reported no peak RSS"))
+    }
+    Ok((string.from(json), text(b.state, "\(at)/usage")?, text(b.state, "\(client)/usage")?))
+}
+
+/// One load row's evidence: the timed pair, then a separate counting pair at the same rate
+/// under strace, whose window is one second because only its counts are read.
+fn run_load(
+    b: Box,
+    kit: String,
+    instance: String,
+    row: String,
+    deadline: u64,
+) -> Result[List[(String, String)], String] waits {
+    let Some(l) = suites.network.load_row(row) else {
+        return Error("\(row) is not a load row")
+    }
+    let timed: List[String] = ["/usr/bin/time", "-f", USAGE_FORMAT, "-o", "usage"]
+    let counted: List[
+        String,
+    ] = ["/usr/bin/strace", "-c", "-f", "--seccomp-bpf", "-e", DATA_CALLS, "-o", "usage"]
+    let (
+        client,
+        server_time,
+        client_time,
+    ) = load_pair(
+        b,
+        clone(kit), "\(instance)-timed",
+        timed,
+        clone(l),
+        suites.network.DURATION_S,
+        deadline,
+    )?
+    let (
+        traced,
+        server_strace,
+        client_strace,
+    ) = load_pair(
+        b,
+        kit, "\(instance)-counted",
+        counted,
+        l,
+        suites.network.WARMUP_S + 1u64,
+        deadline,
+    )?
+    Ok([
+        ("client.json", client),
+        ("server.time", server_time),
+        ("client.time", client_time),
+        ("traced.json", traced),
+        ("server.strace", server_strace),
+        ("client.strace", client_strace),
+    ])
+}
+
 /// One row's run in the window: its unit runs perf over the kit image on the measure CPU with
 /// CAP_PERFMON, and its folder is the evidence `nightly --evidence` takes for that row.
 fn run_row(
@@ -773,6 +929,10 @@ fn run_row(
     }
     if string.starts_with(row, "runtime/") {
         let files = run_runtime(b, kit, instance, row, hybrid, deadline) ?=> |why| "\(row): \(why)"
+        return Ok(control.measure.RowFiles(row: clone(row), files: files))
+    }
+    if string.starts_with(row, "systems/") {
+        let files = run_load(b, kit, instance, row, deadline) ?=> |why| "\(row): \(why)"
         return Ok(control.measure.RowFiles(row: clone(row), files: files))
     }
     let plan = commands.box_run(row)?
