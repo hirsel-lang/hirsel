@@ -83,20 +83,25 @@ fn decode_index(db: Dir, path: String, take raw: Bytes, width: u64) -> Result[In
             if int.widen::[u8, u64](index.raw[name]) != fan {
                 return Error("invalid Git pack fanout")
             }
-            if at > 0 {
-                let prior = index_offset(index, width, at - 1)
-                if order.compare(
-                    list.slice(index.raw, prior, prior + width),
-                    list.slice(index.raw, name, name + width),
-                )
-                    != Less {
-                    return Error("unsorted Git pack index")
-                }
+            if at > 0 && !ascending(index.raw, index_offset(index, width, at - 1), name, width) {
+                return Error("unsorted Git pack index")
             }
             at += 1
         }
     }
     Ok(take index)
+}
+
+fn ascending(raw: Bytes, prior: u64, next: u64, width: u64) -> bool noalloc {
+    let a = list.word_be::[u64](raw, prior)
+    let b = list.word_be::[u64](raw, next)
+    a < b
+        || a == b
+            && list.compare_bytes(
+                list.slice(raw, prior, prior + width),
+                list.slice(raw, next, next + width),
+            )
+                == Less
 }
 
 fn index_offset(idx: Index, width: u64, i: u64) -> u64 {
@@ -114,22 +119,20 @@ fn ensure_indexes(mut repo: Repository) -> Result[(), String] waits {
             indexes(db, base, repo.width, mut found)?
         }
         repo.indexes = Some(take found)
+        repo.scans += 1
     }
     Ok(())
 }
 
-fn locate(repo: Repository, id: object.Id) -> Result[(Dir, String, u64), LoadFault] {
+fn locate(repo: Repository, id: object.Id) -> Result[(u64, u64), LoadFault] {
     let raw = object.raw_id(id)
     if let Some(available) = view repo.indexes {
-        for index in available {
+        for pack in 0u64 .. list.len(available) {
+            let index = view available[pack]
             let i = prefix_start(index, repo.width, raw)
             let at = index_offset(index, repo.width, i)
             if i < index.count && list.slice(index.raw, at, at + repo.width) == raw {
-                return Ok((
-                    index.db,
-                    clone(index.path),
-                    pack_position(index, repo.width, i) ?=> |why| Invalid(clone(why)),
-                ))
+                return Ok((pack, pack_position(index, repo.width, i) ?=> |why| Invalid(clone(why))))
             }
         }
     }
@@ -182,7 +185,7 @@ fn pack_position(idx: Index, width: u64, i: u64) -> Result[u64, String] {
     Ok(list.word_be(idx.raw, at))
 }
 
-type Base = Full(object.Kind) | Back(u64) | ById(String)
+type Base = Full(object.Kind) | Back(u64) | ById(object.Id)
 
 fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), String] {
     if list.is_empty(b) {
@@ -223,95 +226,160 @@ fn pack_header(b: Bytes, pos: u64, width: u64) -> Result[(Base, u64, u64), Strin
                 return Error("truncated Git base id")
             }
             at += width
-            ById(std.hex.encode_slice(b, at - width, at))
+            let format: object.Format = if width == 20 {
+                Sha1
+            } else {
+                Sha256
+            }
+            ById(option.unwrap(object.from_bytes(format, list.slice(b, at - width, at))))
         }
         _ => return Error("unsupported Git record type"),
     }
     Ok((take base, size, at))
 }
 
-type PackWindow {
+type PackPage {
     input: Bytes,
-    end: u64,
     start: u64,
+    last: bool,
+}
+
+type PackReader {
+    file: HostFile,
+    scan: u64,
+    pack: u64,
+    // The most recently used page is last.
+    pages: List[PackPage],
+    limit: u64,
+    size: u64,
+    record: (u64, u64),
     bases: Map[u64, (Object, u64)],
     room: u64,
 }
 
-fn pack_window(mut buffer: Bytes, batch: bool) -> PackWindow {
-    list.clear(mut buffer)
-    list.reserve(
-        mut buffer,
-        if batch {
-            262144u64
-        } else {
-            65536u64
-        },
-    )
-    PackWindow(
-        input: replace(mut buffer, []),
-        end: 0,
-        start: 0,
+const PACK_PAGE: u64 = 262144
+
+const RECORD_SPARE: u64 = 278
+
+fn open_pack(repo: Repository, pack: u64, pages: u64) -> Result[PackReader, LoadFault] waits {
+    let Some(available) = view repo.indexes else {
+        return Error(PackGone)
+    }
+    let source = view available[pack]
+    let file = match host.open(source.db, clone(source.path), Read) {
+        Ok(take handle) => take handle,
+        Error(NotFound) => return Error(PackGone),
+        Error(_) => return Error(Invalid("cannot open Git pack")),
+    }
+    Ok(PackReader(
+        file: take file,
+        scan: repo.scans,
+        pack,
+        pages: [],
+        limit: pages,
+        size: PACK_PAGE,
+        record: (0, 0),
         bases: map.new(),
-        room: if batch {
-            8388608
-        } else {
-            0
-        },
-    )
+        room: 8388608,
+    ))
+}
+
+fn covers(page: PackPage, pos: u64) -> bool noalloc {
+    // Leave room for the variable-length size and the longest base object ID.
+    let need = if page.last {
+        1u64
+    } else {
+        48
+    }
+    pos >= page.start && pos - page.start + need <= list.len(page.input)
+}
+
+fn fill_page(mut file: HostFile, mut page: PackPage, start: u64) -> Result[(), String] waits {
+    page.start = start
+    list.clear(mut page.input)
+    let n = host.read_at(mut file, start, mut page.input) ?=> |_| "cannot read Git pack"
+    page.last = n < list.capacity(page.input)
+    Ok(())
+}
+
+// Leaves the page that holds pos last, so the least recently used page is first.
+fn page_at(mut reader: PackReader, pos: u64) -> Result[u64, String] waits {
+    let mut i = list.len(reader.pages)
+    while i > 0 {
+        i -= 1
+        if covers(reader.pages[i], pos) {
+            let last = list.len(reader.pages) - 1
+            if i < last {
+                let page = std.list.remove(mut reader.pages, i)
+                list.push(mut reader.pages, take page)
+            }
+            return Ok(last)
+        }
+    }
+    let page = if list.len(reader.pages) < reader.limit {
+        PackPage(input: list.with_capacity(reader.size), start: 0, last: false)
+    } else {
+        std.list.remove(mut reader.pages, 0)
+    }
+    list.push(mut reader.pages, take page)
+    let last = list.len(reader.pages) - 1
+    if reader.limit > 1 {
+        fill_page(mut reader.file, mut reader.pages[last], pos - pos % (reader.size / 2))?
+        if covers(reader.pages[last], pos) {
+            return Ok(last)
+        }
+    }
+    fill_page(mut reader.file, mut reader.pages[last], pos)?
+    Ok(last)
 }
 
 fn read_record(
-    mut file: HostFile,
+    mut reader: PackReader,
     pos: u64,
     width: u64,
     mut decoder: std.flate.Decoder,
-    mut window: PackWindow,
 ) -> Result[(Base, Bytes), String] waits {
     if pos < 12 || pos > 0x7fffffffffffffffu64 {
         return Error("invalid Git pack offset")
     }
-    if list.is_empty(window.input) && window.room > 0 {
-        window.start = pos - pos % 131072
-        let _ = host.read_at(mut file, window.start, mut window.input)
-            ?=> |_| "cannot read Git pack"
-    }
-    // Leave room for the variable-length size and the longest base object ID.
-    if pos < window.start || pos - window.start + 48 > list.len(window.input) {
-        window.start = pos
-        list.clear(mut window.input)
-        let _ = host.read_at(mut file, pos, mut window.input) ?=> |_| "cannot read Git pack"
-    }
-    let at = pos - window.start
+    let page = page_at(mut reader, pos)?
+    let mut at = pos - reader.pages[page].start
+    let mut have = list.len(reader.pages[page].input)
     let (
         base,
         size,
         start,
-    ) = pack_header(list.slice(window.input, at, list.len(window.input)), pos, width)?
+    ) = pack_header(list.slice(reader.pages[page].input, at, have), pos, width)?
+    let most = start + size + 64
+    if !reader.pages[page].last && at + most > have && most <= reader.size {
+        fill_page(mut reader.file, mut reader.pages[page], pos)?
+        at = 0
+        have = list.len(reader.pages[page].input)
+    }
     let mut from = at + start
-    let mut out: Bytes = list.with_capacity(size + 1)
+    let mut whole = true
+    // The decoder copies in wide steps only while the output has this much spare room.
+    let mut out: Bytes = list.with_capacity(size + RECORD_SPARE)
     loop {
-        let step = std.flate.decode_step(
-            mut decoder,
-            mut out,
-            window.input,
-            from,
-            list.len(window.input),
-        )
+        let step = std.flate.decode_step(mut decoder, mut out, reader.pages[page].input, from, have)
             ?=> |_| "invalid Git pack stream"
         match step.stop {
             Done => {
-                window.end = from + step.consumed
+                reader.record = if whole {
+                    (at, from + step.consumed)
+                } else {
+                    (0, 0)
+                }
                 break
             },
             NeedOutput => return Error("excess Git pack data"),
             NeedInput => {
-                window.start += from + step.consumed
+                whole = false
+                let next = reader.pages[page].start + from + step.consumed
                 from = 0
-                list.clear(mut window.input)
-                let n = host.read_at(mut file, window.start, mut window.input)
-                    ?=> |_| "cannot read Git pack"
-                if n == 0 {
+                fill_page(mut reader.file, mut reader.pages[page], next)?
+                have = list.len(reader.pages[page].input)
+                if have == 0 {
                     return Error("truncated Git pack stream")
                 }
             }
@@ -323,39 +391,9 @@ fn read_record(
     Ok((take base, take out))
 }
 
-fn packed_object(
-    mut repo: Repository,
-    db: Dir,
-    path: String,
-    pos: u64,
-    depth: u64,
-) -> Result[(Object, u64), LoadFault] waits {
-    let mut file = open_pack(db, path)?
-    let mut window = pack_window(mut repo.pack_input, false)
-    let result = unpack(mut repo, mut file, mut window, pos, depth)
-    repo.pack_input = replace(mut window.input, [])
-    host.close(take file) ?=> |_| Invalid("cannot close Git pack")
-    let (take obj, height) = take result?
-    let size = if height == 0 && window.start == pos {
-        window.end
-    } else {
-        0u64
-    }
-    Ok((take obj, size))
-}
-
-fn open_pack(db: Dir, path: String) -> Result[HostFile, LoadFault] waits {
-    match host.open(db, clone(path), Read) {
-        Ok(take handle) => Ok(take handle),
-        Error(NotFound) => Error(PackGone),
-        Error(_) => Error(Invalid("cannot open Git pack")),
-    }
-}
-
 fn unpack(
     mut repo: Repository,
-    mut file: HostFile,
-    mut window: PackWindow,
+    mut reader: PackReader,
     pos: u64,
     depth: u64,
 ) -> Result[(Object, u64), LoadFault] waits {
@@ -363,25 +401,25 @@ fn unpack(
         return Error(Invalid("Git delta chain too deep"))
     }
     let mut decoder = stream(mut repo.decoder)
-    let read = read_record(mut file, pos, repo.width, mut decoder, mut window)
+    let read = read_record(mut reader, pos, repo.width, mut decoder)
     let (base, take data) = take read ?=> |why| Invalid(clone(why))
     std.flate.next_member(mut decoder)
     repo.decoder = Some(take decoder)
     match base {
         Full(kind) => Ok((Object(kind: clone(kind), body: take data), 0)),
         Back(offset) => {
-            if let Some((source, height)) = map.get(window.bases, offset) {
+            if let Some((source, height)) = map.get(reader.bases, offset) {
                 if depth + height + 1 > 128 {
                     return Error(Invalid("Git delta chain too deep"))
                 }
                 return Ok((apply_delta(source, data)?, height + 1))
             }
-            let (take source, height) = unpack(mut repo, mut file, mut window, offset, depth + 1)?
+            let (take source, height) = unpack(mut repo, mut reader, offset, depth + 1)?
             let result = apply_delta(source, data)?
             let cost = list.len(source.body) + 128
-            if height < 128 && cost <= window.room {
-                window.room -= cost
-                map.insert(mut window.bases, offset, (take source, height))
+            if height < 128 && cost <= reader.room {
+                reader.room -= cost
+                map.insert(mut reader.bases, offset, (take source, height))
             }
             Ok((take result, height + 1))
         },
@@ -391,6 +429,63 @@ fn unpack(
             Ok((apply_delta(source, data)?, 129))
         },
     }
+}
+
+fn load_packed(
+    mut repo: Repository,
+    key: object.Id,
+    depth: u64,
+) -> Result[Object, LoadFault] waits {
+    ensure_indexes(mut repo) ?=> |why| Invalid(clone(why))
+    let (pack, pos) = locate(repo, key)?
+    let mut reader = open_pack(repo, pack, 1)?
+    reader.size = 65536
+    reader.room = 0
+    let mut input = replace(mut repo.pack_input, [])
+    list.reserve(mut input, reader.size)
+    list.push(mut reader.pages, PackPage(input: take input, start: 0, last: false))
+    let (take obj, _) = unpack(mut repo, mut reader, pos, depth)?
+    let checked = verified(key, take obj) ?=> |why| Invalid(clone(why))
+    if let Some(PackPage(input: take used, ..)) = list.pop(mut reader.pages) {
+        repo.pack_input = take used
+        list.clear(mut repo.pack_input)
+    }
+    Ok(take checked)
+}
+
+// Returns the reader that holds the verified compressed record, when it can be copied.
+fn held_record(
+    mut repo: Repository,
+    mut held: List[PackReader],
+    id: object.Id,
+) -> Result[(Object, Option[u64]), LoadFault] waits {
+    ensure_indexes(mut repo) ?=> |why| Invalid(clone(why))
+    let (pack, pos) = locate(repo, id)?
+    let mut slot = 0u64
+    while slot < list.len(held) && (held[slot].pack != pack || held[slot].scan != repo.scans) {
+        slot += 1
+    }
+    if slot == list.len(held) {
+        let opened = open_pack(repo, pack, 8)?
+        if slot == 16 {
+            let _ = std.list.remove(mut held, 0)
+            slot = 15
+        }
+        list.push(mut held, take opened)
+    }
+    let (take obj, height) = unpack(mut repo, mut held[slot], pos, 0)?
+    let checked = verified(id, take obj) ?=> |why| Invalid(clone(why))
+    let copied = height == 0
+        && held[slot].record.1 > 0
+        && held[slot].record.1 - held[slot].record.0 <= list.len(checked.body) + 64
+    Ok((
+        take checked,
+        if copied {
+            Some(slot)
+        } else {
+            None
+        },
+    ))
 }
 
 fn apply_delta(source: Object, data: Bytes) -> Result[Object, LoadFault] {
@@ -408,7 +503,7 @@ fn apply_delta(source: Object, data: Bytes) -> Result[Object, LoadFault] {
     Ok(Object(kind: clone(source.kind), body: take body))
 }
 
-fn append_packed(mut raw: Bytes, obj: Object, mut small: std.flate.Encoder) {
+fn append_packed(mut raw: Bytes, obj: Object, mut small: std.flate.Encoder) -> u64 {
     let code: u8 = match obj.kind {
         Commit => 1,
         Tree => 2,
@@ -424,11 +519,12 @@ fn append_packed(mut raw: Bytes, obj: Object, mut small: std.flate.Encoder) {
         size = size >> 7
     }
     list.push(mut raw, byte)
+    let start = list.len(raw)
     let level = option.unwrap(std.flate.checked_level(6))
     let n = list.len(obj.body)
     if n > 1024 {
         std.flate.encode(mut raw, Zlib, obj.body, level)
-        return
+        return start
     }
     std.flate.reset(mut small, Zlib, level)
     list.reserve(mut raw, n + 32)
@@ -440,9 +536,27 @@ fn append_packed(mut raw: Bytes, obj: Object, mut small: std.flate.Encoder) {
     loop {
         list.reserve(mut raw, 1)
         if let Done = std.flate.finish_step(mut small, mut raw).stop {
-            return
+            return start
         }
     }
+}
+
+fn check_packed(
+    mut cached: Option[std.flate.Decoder],
+    raw: Bytes,
+    start: u64,
+    body: Bytes,
+) -> Result[(), String] {
+    let mut decoder = stream(mut cached)
+    let mut out: Bytes = list.with_capacity(list.len(body) + RECORD_SPARE)
+    let step = std.flate.decode_step(mut decoder, mut out, raw, start, list.len(raw))
+        ?=> |_| "invalid Git pack stream"
+    if step.stop != Done || start + step.consumed != list.len(raw) || out != body {
+        return Error("wrong Git pack record")
+    }
+    std.flate.next_member(mut decoder)
+    cached = Some(take decoder)
+    Ok(())
 }
 
 type PackRequest {
@@ -527,6 +641,7 @@ fn build_pack(
     let mut raw: Bytes = b"PACK\0\0\0\x02\0\0\0\0"
     let mut small = std.flate.compact_encoder(Zlib, option.unwrap(std.flate.checked_level(6)))
     let mut remaining = OBJECT_LIMIT
+    let mut held: List[PackReader] = []
     while let Some(request) = list.pop(mut pending) {
         if let Some(kind) = map.get(seen, request.id) {
             if let Some(expected) = request.expected && kind != expected {
@@ -537,10 +652,9 @@ fn build_pack(
         if object.format(request.id) != repo.format {
             return Error("wrong Git object format")
         }
-        let hex = object.hex(request.id)
-        let (obj, record) = match stored_record(mut repo, hex, 0) {
+        let (obj, record) = match held_record(mut repo, mut held, request.id) {
             Ok(take stored) => take stored,
-            Error(take fault) => (recover_load(mut repo, hex, Error(take fault))?, 0u64),
+            Error(_) => (read(mut repo, request.id)?, None),
         }
         if let Some(expected) = request.expected && obj.kind != expected {
             return Error("wrong Git object type")
@@ -554,11 +668,13 @@ fn build_pack(
             pack_links(repo.format, obj, mut pending)?
         }
         let offset = list.len(raw)
-        // Only a complete, verified non-delta record survives in the input buffer.
-        if record > 0 && record <= list.len(obj.body) + 64 {
-            list.append(mut raw, list.slice(repo.pack_input, 0, record))
+        if let Some(slot) = record {
+            let source = view held[slot]
+            let page = view source.pages[list.len(source.pages) - 1]
+            list.append(mut raw, list.slice(page.input, source.record.0, source.record.1))
         } else {
-            append_packed(mut raw, obj, mut small)
+            let start = append_packed(mut raw, obj, mut small)
+            check_packed(mut repo.decoder, raw, start, obj.body)?
         }
         if indexed {
             let crc = std.crc32.update(0, raw, offset, list.len(raw))
@@ -621,6 +737,7 @@ fn install_pack(
     mut dst: Repository,
     raw: Bytes,
     mut rows: List[PackRow],
+    tips: List[object.Id],
 ) -> Result[(), String] waits {
     let index = pack_index(dst.format, raw, mut rows)?
     let name = std.hex.encode_slice(raw, list.len(raw) - dst.width, list.len(raw))
@@ -646,9 +763,10 @@ fn install_pack(
             Error(_) => return Error("cannot read Git pack file"),
         }
     }
+    // Every record was inflated and identified while the pack was built.
     dst.indexes = None
-    for row in rows {
-        let _ = read(mut dst, row.id)?
+    for tip in tips {
+        let _ = read(mut dst, tip)?
     }
     Ok(())
 }
@@ -732,7 +850,7 @@ fn transfer(
         }
         expected = At(clone(id))
     }
-    install_pack(mut destination, pack, mut rows)?
+    install_pack(mut destination, pack, mut rows, [clone(tip)])?
     update_ref(mut destination, to, expected, Some(clone(tip)))?
     Ok(take tip)
 }
@@ -789,7 +907,7 @@ fn populate_clone(
     if !list.is_empty(tips) {
         let mut rows: List[PackRow] = []
         let pack = build_pack(mut source, tips, true, true, mut rows)?
-        install_pack(mut dst, pack, mut rows)?
+        install_pack(mut dst, pack, mut rows, tips)?
         for entry in refs.entries {
             if !transfer_ref(entry.name) {
                 continue
@@ -1047,7 +1165,7 @@ pub fn pull_local(
                 check_regular_tree(mut repo, current.tree)?
             }
             let mut entries = clone(rows)
-            install_pack(mut repo, pack, mut entries)?
+            install_pack(mut repo, pack, mut entries, [clone(tip)])?
             if let Some(name) = tracking {
                 track_pull(mut repo, name, tip, who, action)?
             }
