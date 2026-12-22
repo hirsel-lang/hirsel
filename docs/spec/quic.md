@@ -23,7 +23,7 @@ and other protocol parameters and local bounds selected by the profile.
 | --- | --- |
 | Credit update threshold | Half the receive window |
 | Packet threshold, time threshold, timer granularity and initial RTT | RFC 9002 §6 and Appendix A.2 defaults (3 packets, 9/8, 1 ms and 333 ms) |
-| Pacer burst | 10 packets. Up to 64 packets and 1 ms of the pacing rate for data held past a late timer, until the path's first congestion event |
+| Pacer burst | 10 packets. Under NewReno and CUBIC, on a path whose minimum RTT is below 1 ms, up to 64 packets and 1 ms of the pacing rate for data held past a late timer, until the path's first congestion event |
 | AES-GCM key update threshold | 2^22 seals per key |
 | CRYPTO receive limit | 16 KiB per encryption level |
 | Previous receive key lifetime | Three PTOs (RFC 9001 §6.5) |
@@ -526,11 +526,12 @@ RFC 9002 §§5–7 and Appendices A–B govern RTT, packet- and time-threshold l
 backoff and persistent congestion. Recovery uses the peer's `max_ack_delay`.
 `FlowPolicy.congestion_controller` selects NewReno, CUBIC with HyStart++, or BBRv2.
 Pacing spreads a window over a smoothed RTT, subject to the pacer burst. `poll`
-reports `Wake` at the next paced send time. When the caller polls after that time with
-the held data still unsent, the pacer keeps the credit the rate earned since, within the
-larger burst in Settings, so a late timer does not lower the rate. A new or idle sender,
-and a path that has met congestion, sends at most 10 packets at once (RFC 9002 §7.7).
-The congestion window bounds every burst.
+reports `Wake` at the next paced send time. A path whose minimum RTT is below 1 ms is
+shorter than one timer granularity. When the caller polls after the paced time there with
+the held data still unsent, NewReno and CUBIC keep the credit the rate earned since, within
+the larger burst in Settings, so a late timer does not lower the rate. Every other sender
+sends at most 10 packets at once (RFC 9002 §7.7): a new or idle one, one on a longer path
+or a path that has met congestion, and BBRv2. The congestion window bounds every burst.
 
 Initial and Handshake acknowledge immediately. Application
 [`ack_every`](https://github.com/hirsel-lang/quic/blob/a5748c22884d8d3458ca756599f0e289aff046d4/connection.hirsel#L25) (default 1) sets how many

@@ -79,7 +79,7 @@ copies the client entry into the fixture and locks the workspace offline.
 
 ```bash
 set -euo pipefail
-pin=06d0047d6ec5f6b2b1eebc8f6a500351fc80a673
+pin=012d0808b0cf00b491010f269d49b086fe348b61
 mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
 git -C "$IROH" archive "$pin" -- iroh libs/paths libs/nat_traversal libs/path_driver vendor |
   tar -x -C ".hirsel-ci-inputs/iroh@$pin"
