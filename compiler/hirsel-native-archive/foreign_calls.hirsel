@@ -4,8 +4,9 @@
 // in the first eight bytes, a loan's pointer and length, a handle's
 // owner ordinal followed by the pointer the kernel writes beside it, or a
 // Dir, which the kernel replaces with a descriptor and its flags.
+// A word's width is its C type's, in bytes.
 pub type NativeArg: key =
-    Word(float: u8)
+    Word(float: u8, width: u8)
     | Loan
     | Directory(descriptor: bool)
     | Handle(kind: String, release: bool)
@@ -104,8 +105,8 @@ fn thunk_code(f: NativeFunction) -> (Bytes, u64) {
     for i in 0u64 .. list.len(f.args) {
         let row = i * 16
         match view f.args[i] {
-            Word(float: 0) => word_argument(mut code, mut stacked, mut integers, row),
-            Word(float: wide) => {
+            Word(float: 0, ..) => word_argument(mut code, mut stacked, mut integers, row),
+            Word(float: wide, ..) => {
                 if floats == 8 {
                     list.push(mut stacked, row)
                 } else {
@@ -152,28 +153,42 @@ fn arm_load(mut code: Bytes, base: u32, register: u64, offset: u64) {
     list.put_word_le(mut code, base | (slot << 10) | (9 << 5) | int.narrow::[u64, u32](register))
 }
 
-fn arm_word(mut code: Bytes, mut stacked: List[u64], mut integers: u64, offset: u64) {
+type StackWord: plain {
+    row: u64,
+    width: u64,
+}
+
+fn arm_word(
+    mut code: Bytes,
+    mut stacked: List[StackWord],
+    mut integers: u64,
+    offset: u64,
+    width: u64,
+) {
     if integers == 8 {
-        return list.push(mut stacked, offset)
+        return list.push(mut stacked, StackWord(row: offset, width: width))
     }
     arm_load(mut code, 0xf9400000, integers, offset)
     integers += 1
 }
 
 // stp x29, x30, [sp, -16]!; mov x29, sp; mov x9, x0; the loads; bl; the result's normal
-// form; mov sp, x29; ldp x29, x30, [sp], 16; ret. Each stack argument takes one word.
-fn arm_thunk_code(f: NativeFunction) -> (Bytes, u64) {
+// form; mov sp, x29; ldp x29, x30, [sp], 16; ret. Each stack argument takes one word, or
+// on Apple targets its own width at its own alignment.
+fn arm_thunk_code(f: NativeFunction, apple: bool) -> (Bytes, u64) {
     let mut code: Bytes = b"\xfd\x7b\xbf\xa9\xfd\x03\x00\x91\xe9\x03\x00\xaa"
     let mut integers = 0u64
     let mut floats = 0u64
-    let mut stacked: List[u64] = list.new()
+    let mut stacked: List[StackWord] = list.new()
     for i in 0u64 .. list.len(f.args) {
         let row = i * 16
         match view f.args[i] {
-            Word(float: 0) => arm_word(mut code, mut stacked, mut integers, row),
-            Word(float: wide) => {
+            Word(float: 0, width: width) => {
+                arm_word(mut code, mut stacked, mut integers, row, int.widen(width))
+            }
+            Word(float: wide, width: width) => {
                 if floats == 8 {
-                    list.push(mut stacked, row)
+                    list.push(mut stacked, StackWord(row: row, width: int.widen(width)))
                 } else {
                     arm_load(
                         mut code,
@@ -188,23 +203,49 @@ fn arm_thunk_code(f: NativeFunction) -> (Bytes, u64) {
                     floats += 1
                 }
             }
-            Loan | Directory(..) => {
-                arm_word(mut code, mut stacked, mut integers, row)
-                arm_word(mut code, mut stacked, mut integers, row + 8)
+            Loan => {
+                arm_word(mut code, mut stacked, mut integers, row, 8)
+                arm_word(mut code, mut stacked, mut integers, row + 8, 8)
             }
-            Handle(..) => arm_word(mut code, mut stacked, mut integers, row + 8),
+            Directory(..) => {
+                arm_word(mut code, mut stacked, mut integers, row, 4)
+                arm_word(mut code, mut stacked, mut integers, row + 8, 4)
+            }
+            Handle(..) => arm_word(mut code, mut stacked, mut integers, row + 8, 8),
         }
     }
-    let n = list.len(stacked)
-    if n != 0 {
-        // sub sp, sp, size
-        let size: u32 = int.narrow((n + n % 2) * 8)
-        list.put_word_le(mut code, 0xd10003ff | (size << 10))
+    let mut places: List[u64] = list.with_capacity(list.len(stacked))
+    let mut size = 0u64
+    for w in stacked {
+        let width = if apple {
+            w.width
+        } else {
+            8
+        }
+        size = (size + width - 1) / width * width
+        list.push(mut places, size)
+        size += width
     }
-    for i in 0u64 .. n {
-        // ldr x10, [x9, row]; str x10, [sp, 8i]
-        arm_load(mut code, 0xf9400000, 10, stacked[i])
-        list.put_word_le(mut code, 0xf90003ea | (int.narrow::[u64, u32](i) << 10))
+    if size != 0 {
+        // sub sp, sp, size
+        size = (size + 15) / 16 * 16
+        list.put_word_le(mut code, 0xd10003ff | (int.narrow::[u64, u32](size) << 10))
+    }
+    for i in 0u64 .. list.len(stacked) {
+        // ldr x10, [x9, row]; str x10 or w10, strh w10 or strb w10, [sp, place]
+        arm_load(mut code, 0xf9400000, 10, stacked[i].row)
+        let width = if apple {
+            stacked[i].width
+        } else {
+            8
+        }
+        let store: u32 = match width {
+            1 => 0x390003ea,
+            2 => 0x790003ea,
+            4 => 0xb90003ea,
+            _ => 0xf90003ea,
+        }
+        list.put_word_le(mut code, store | (int.narrow::[u64, u32](places[i] / width) << 10))
     }
     let call = list.len(code)
     list.put_word_le(mut code, 0x94000000u32)
@@ -262,18 +303,22 @@ pub fn foreign_calls(
     let mut thunks: List[u64] = list.new()
     for f in functions {
         let name = object_text(f.symbol)
-        let Some(target) = map.get(p.symbols, f.symbol) else {
-            return Error(Refusal("\(context) does not define \(name)"))
+        let mut at = 0u64
+        if p.machine != AppleArm {
+            let Some(target) = map.get(p.symbols, f.symbol) else {
+                return Error(Refusal("\(context) does not define \(name)"))
+            }
+            let InText(found) = target else {
+                return Error(Refusal("\(context): \(name) is not code"))
+            }
+            at = found
         }
-        let InText(at) = target else {
-            return Error(Refusal("\(context): \(name) is not code"))
-        }
-        let (code, call) = if p.arm {
+        let (code, call) = if p.machine != X86_64 {
             // The largest frame an immediate holds and the largest row a load reaches.
             if list.len(f.args) > 255 {
                 return Error(Refusal("\(context): \(name) has more than 255 parameters"))
             }
-            arm_thunk_code(f)
+            arm_thunk_code(f, p.machine == AppleArm)
         } else {
             thunk_code(f)
         }
@@ -283,10 +328,10 @@ pub fn foreign_calls(
         row(mut d, list.len(p.fixups), 40)?
         list.push(
             mut p.fixups,
-            if p.arm {
-                Field(site: start + call, target: InText(at), addend: 0)
-            } else {
-                Pc32(site: start + call, target: InText(at), addend: -4)
+            match p.machine {
+                X86_64 => Pc32(site: start + call, target: InText(at), addend: -4),
+                AArch64 => Field(site: start + call, target: InText(at), addend: 0),
+                AppleArm => Branch(site: start + call, function: list.len(thunks)),
             },
         )
         list.push(mut thunks, start)

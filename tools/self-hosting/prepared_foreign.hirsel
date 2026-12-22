@@ -44,13 +44,16 @@ fn native_arg(c: check.Checked, t: u32, mode: u8) -> native_archive.archive.Nati
         return native_archive.archive.Loan
     }
     if t == types.F32 {
-        return native_archive.archive.Word(float: 1)
+        return native_archive.archive.Word(float: 1, width: 4)
     }
     if t == types.F64 {
-        return native_archive.archive.Word(float: 2)
+        return native_archive.archive.Word(float: 2, width: 8)
     }
-    if types.is_integer(t) || t == types.BOOL {
-        return native_archive.archive.Word(float: 0)
+    if t == types.BOOL {
+        return native_archive.archive.Word(float: 0, width: 1)
+    }
+    if types.is_integer(t) {
+        return native_archive.archive.Word(float: 0, width: int.narrow(types.width(t) / 8))
     }
     if t == types.DIR {
         return native_archive.archive.Directory(descriptor: lower.descriptor_dirs(c))
@@ -85,6 +88,7 @@ fn native_result(c: check.Checked, t: u32) -> native_archive.archive.NativeResul
 // contained module is compiled from its pinned Wasm instead.
 pub fn foreign_image(
     workspace: Dir,
+    tools: Dir,
     m: source.syntax.Module,
     c: check.Checked,
     input: check.MemberInput,
@@ -97,7 +101,12 @@ pub fn foreign_image(
     let mut raws: List[(Bytes, String)] = []
     let mut functions: List[native_archive.archive.NativeFunction] = []
     let mut libraries: List[(u64, String)] = []
+    let mut admitted: List[native_archive.archive.NativeArchive] = []
+    let mut rows: List[native_archive.archive.ImportRow] = []
+    let mut branches: List[(u64, String, u64)] = []
+    let mut owners: List[u64] = []
     let mut context = ""
+    let apple = target == "aarch64-apple-darwin"
     let guest_units = check.contained_units(input)
     for (u, code) in input.foreign {
         let unit = view m.units[u]
@@ -131,8 +140,14 @@ pub fn foreign_image(
             data: packed,
             ..,
         ) = view symbols.archives[row]
-        for soname in check.linked_sonames(symbols.archives[row])? {
-            list.push(mut libraries, (u, clone(soname)))
+        if apple {
+            for name in symbols.archives[row].system {
+                list.push(mut libraries, (u, clone(name)))
+            }
+        } else {
+            for soname in check.linked_sonames(symbols.archives[row])? {
+                list.push(mut libraries, (u, clone(soname)))
+            }
         }
         let Some(pin) = pin_of(digest) else {
             return Error("FFI-3: invalid archive pin \(digest)")
@@ -144,7 +159,7 @@ pub fn foreign_image(
             std.file.read(workspace, mut raw, clone(file))
                 ?=> |_| "FFI-3: cannot read foreign archive \(file)"
         }
-        context = native_archive.archive.admitted_row(
+        let archive = native_archive.archive.admitted_row(
             raw,
             file,
             module_name,
@@ -155,7 +170,28 @@ pub fn foreign_image(
             mut l,
         )
             ?=> |e| archive_failure(e)
-        list.push(mut raws, (take raw, clone(context)))
+        context = native_archive.archive.archive_context(pin, module_name, target)
+        let mut again = false
+        for prior in admitted {
+            again = again || prior.pin == pin
+        }
+        // One archive that serves two modules is placed once.
+        if !again {
+            list.push(mut raws, (take raw, clone(context)))
+        }
+        list.push(
+            mut rows,
+            native_archive.archive.ImportRow(
+                context: "archive \(file) of \(module_name) for \(target)",
+                archive: list.len(admitted),
+                system: clone(symbols.archives[row].system),
+            ),
+        )
+        list.push(mut admitted, take archive)
+    }
+    let _ = native_archive.archive.link_archives(admitted, apple, mut l) ?=> |e| archive_failure(e)
+    if apple {
+        check_apple_imports(tools, admitted, rows)?
     }
     for i in 0u64 .. list.len(m.functions) {
         let f = view m.functions[i]
@@ -171,6 +207,7 @@ pub fn foreign_image(
             list.push(mut args, native_arg(c, sig.params[k], sig.modes[k]))
         }
         let symbol = "\(prefix)\(check.token_text(m, f.name))"
+        list.push(mut owners, int.widen(f.unit))
         list.push(
             mut functions,
             native_archive.archive.NativeFunction(
@@ -182,8 +219,19 @@ pub fn foreign_image(
             ),
         )
     }
-    let arm = target == "aarch64-unknown-linux-gnu"
-    let mut p = native_archive.archive.place_elf(raws, arm, mut l) ?=> |e| archive_failure(e)
+    let mut members: List[(String, Bytes)] = []
+    let mut p = if apple {
+        for (raw, label) in raws {
+            for take member in native_archive.archive.archive_objects(raw, label, mut l)
+                ?=> |e| archive_failure(e) {
+                list.push(mut members, take member)
+            }
+        }
+        native_archive.archive.apple_placement()
+    } else {
+        let arm = target == "aarch64-unknown-linux-gnu"
+        native_archive.archive.place_elf(raws, arm, mut l) ?=> |e| archive_failure(e)
+    }
     let native_calls = native_archive.archive.foreign_calls(mut p, functions, context, mut l)
         ?=> |e| archive_failure(e)
     let mut fixups: List[standalone.ForeignFixup] = []
@@ -213,6 +261,11 @@ pub fn foreign_image(
                     standalone.ForeignField(site: site, target: spot(t), addend: a),
                 )
             }
+            native_archive.archive.Branch(site: site, function: i) => {
+                let symbol = string.from_utf8(clone(functions[i].symbol))
+                    ?=> |_| "foreign function symbol is not UTF-8"
+                list.push(mut branches, (site, take symbol, owners[i]))
+            }
         }
     }
     let mut image = standalone.ForeignImage(
@@ -226,6 +279,8 @@ pub fn foreign_image(
         imports: clone(p.imports),
         calls: [],
         libraries: take libraries,
+        branches: take branches,
+        members: take members,
     )
     let mut guests: Map[u32, List[u64]] = map.new()
     for (u, code) in input.foreign {
@@ -398,5 +453,129 @@ fn contained_limits() -> admission.publication.Limits {
         members: 1,
         edges: 16777216,
         nesting: 1024,
+    )
+}
+
+// The compiler emits a Mach-O object, or an archive of a foreign program's objects, and links
+// it in process from these inputs. The plan pins them with the linker's version, so a
+// change to either names a different build.
+fn darwin_input(tools: Dir, leaf: String) -> Result[Bytes, String] waits {
+    self_host.read_regular_bounded(tools, "targets/aarch64-apple-darwin/\(leaf)", 16777216)
+}
+
+const DARWIN_LISTS: String = "system/lists.sha256"
+
+pub fn darwin_pins(tools: Dir) -> Result[List[(String, String)], String] waits {
+    let mut pins: List[(String, String)] = [("linker", mach.input.LINK_VERSION)]
+    for leaf in [
+        "libhirsel_direct_sim_v1.a",
+        "libhirsel_direct_exec_v1.a",
+        "libSystem.tbd",
+        DARWIN_LISTS,
+    ] {
+        list.push(mut pins, (clone(leaf), std.sha256.hex(darwin_input(tools, leaf)?)))
+    }
+    let shell = darwin_input(tools, "exec-shell")?
+    list.push(mut pins, ("exec-shell", std.sha256.hex(standalone.darwin_exec_shell(take shell)?)))
+    Ok(take pins)
+}
+
+fn pinned_input(
+    tools: Dir,
+    leaf: String,
+    pins: List[(String, String)],
+) -> Result[Bytes, String] waits {
+    let data = darwin_input(tools, leaf)?
+    if !list.contains(pins, (clone(leaf), std.sha256.hex(data))) {
+        return Error("\(leaf) changed after native resolution")
+    }
+    Ok(take data)
+}
+
+// FFI-3: the list of system library `name`, whose digest `lists` holds on its own line.
+fn darwin_list(tools: Dir, lists: Bytes, name: String) -> Result[String, String] waits {
+    let index = string.from_utf8(clone(lists)) ?=> |_| "invalid system library lists"
+    let file = "\(name).symbols"
+    let mut from = 0u64
+    while let Some((line, next)) = string.next_split(index, from, "\n") {
+        from = next
+        let Some((digest, listed)) = string.split_once(line, "  ") else {
+            continue
+        }
+        if listed != file {
+            continue
+        }
+        let raw = darwin_input(tools, "system/\(file)")?
+        if std.sha256.hex(raw) != digest {
+            return Error("the list of system library \(name) does not match its digest")
+        }
+        return Ok(
+            string.from_utf8(take raw) ?=> |_| "the list of system library \(name) is not UTF-8",
+        )
+    }
+    Error("FFI-3: \(name) is not a system library of aarch64-apple-darwin")
+}
+
+fn check_apple_imports(
+    tools: Dir,
+    archives: List[native_archive.archive.NativeArchive],
+    rows: List[native_archive.archive.ImportRow],
+) -> Result[(), String] waits {
+    if list.is_empty(rows) {
+        return Ok(())
+    }
+    let index = darwin_input(tools, DARWIN_LISTS)?
+    let mut libraries: List[(String, String)] = []
+    let mut names: List[String] = []
+    for row in rows {
+        for name in row.system {
+            if !list.contains(names, name) {
+                list.push(mut libraries, (clone(name), darwin_list(tools, index, name)?))
+                list.push(mut names, clone(name))
+            }
+        }
+    }
+    let lists = native_archive.archive.apple_lists(
+        darwin_list(tools, index, "libSystem")?,
+        libraries,
+    )?
+    native_archive.archive.check_imports(archives, rows, map.new(), lists, true)
+        ?=> |e| archive_failure(e)
+    Ok(())
+}
+
+pub fn link_darwin_build(
+    tools: Dir,
+    take object: Bytes,
+    pins: List[(String, String)],
+) -> Result[Bytes, String] waits {
+    if !list.contains(pins, ("linker", mach.input.LINK_VERSION)) {
+        return Error("Darwin linker changed after native resolution")
+    }
+    let mach.input.ProgramInputs(
+        objects: take objects,
+        archive: take foreign,
+        system: take system,
+    ) = mach.input.program_inputs(take object)?
+    let mut archives: List[Bytes] = [pinned_input(tools, "libhirsel_direct_sim_v1.a", pins)?]
+    let mut libraries: List[
+        mach.input.Stub,
+    ] = [mach.input.stub(pinned_input(tools, "libSystem.tbd", pins)?)?]
+    if let Some(take raw) = take foreign {
+        list.push(mut archives, take raw)
+        let index = pinned_input(tools, DARWIN_LISTS, pins)?
+        for name in system {
+            list.push(mut libraries, mach.input.list_stub(darwin_list(tools, index, name)?)?)
+        }
+    }
+    Ok(
+        mach.input.link(
+            objects,
+            archives,
+            take libraries,
+            mach.input.Executable("_main", []),
+            "program",
+        )
+            ?=> |why| "Darwin link failed: \(why)",
     )
 }

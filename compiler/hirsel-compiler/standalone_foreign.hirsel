@@ -25,8 +25,13 @@ pub type ForeignImage {
     fixups: List[ForeignFixup],
     imports: List[(Bytes, u64)],
     calls: List[u64],
-    // The soname of each system library a foreign unit's selected row declares.
-    libraries: List[(u64, String)]
+    // Each system library a foreign unit's selected row declares: its soname, or its name in
+    // the toolchain's registry on Apple targets.
+    libraries: List[(u64, String)],
+    // On Apple targets the linker places the archives. Each branch is a text site that calls
+    // an archive function of a foreign unit, and `members` holds the archives' objects.
+    branches: List[(u64, String, u64)],
+    members: List[(String, Bytes)]
 }
 
 // The program's thread block and the archives' block in it, at `start` from the thread
@@ -58,11 +63,14 @@ fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ThreadBlock], 
             return Error(CompileFailed(reason: "the shell's thread storage is not aligned"))
         }
     }
-    let Some(own) = page_ceil(base + p.memory_size, if arm {
-        img.thread_align
-    } else {
-        p.align
-    }) else {
+    let Some(own) = page_ceil(
+        base + p.memory_size,
+        if arm {
+            img.thread_align
+        } else {
+            p.align
+        },
+    ) else {
         return Error(GeometryOverflow)
     }
     if img.thread_align > p.align {
@@ -156,13 +164,8 @@ fn library_table(
 // row declares them, so an image with foreign code always does.
 const BASE_LIBRARIES: Inline[String, 2] = ["libm.so.6", "libpthread.so.0"]
 
-// The base libraries and the system libraries of the foreign units whose functions `link`
-// holds, and whether those units are all the image declares.
-fn linked_libraries(
-    m: source.syntax.Module,
-    img: ForeignImage,
-    link: layout.Link,
-) -> (List[String], bool) {
+// The foreign units whose functions `link` holds.
+fn reached_units(m: source.syntax.Module, link: layout.Link) -> List[u64] {
     let mut units: List[u64] = ir.empty_list()
     for item in view link.members {
         let member.Function(id) = item.header.origin else {
@@ -176,6 +179,17 @@ fn linked_libraries(
             ir.push(mut units, int.widen(f.unit))
         }
     }
+    take units
+}
+
+// The base libraries and the system libraries of the foreign units whose functions `link`
+// holds, and whether those units are all the image declares.
+fn linked_libraries(
+    m: source.syntax.Module,
+    img: ForeignImage,
+    link: layout.Link,
+) -> (List[String], bool) {
+    let units = reached_units(m, link)
     let mut needed: List[String] = ir.empty_list()
     for soname in BASE_LIBRARIES {
         ir.push(mut needed, ir.dup(soname))
@@ -189,6 +203,143 @@ fn linked_libraries(
         }
     }
     (take needed, whole)
+}
+
+fn apple_member(mut out: Bytes, name: String, data: Bytes) {
+    let size = ir.int_text(string.byte_len(name) + list.len(data))
+    let tag = ir.cat2("#1/", ir.int_text(string.byte_len(name)))
+    ir.put_bytes(mut out, string.as_bytes(tag))
+    ir.fill(mut out, 16 - string.byte_len(tag), 32u8)
+    ir.put_bytes(mut out, b"0           0     0     644     ")
+    ir.put_bytes(mut out, string.as_bytes(size))
+    ir.fill(mut out, 10 - string.byte_len(size), 32u8)
+    ir.put_bytes(mut out, b"\x60\n")
+    ir.put_bytes(mut out, string.as_bytes(name))
+    ir.put_bytes(mut out, data)
+    if list.len(out) % 2 != 0 {
+        ir.push(mut out, 10u8)
+    }
+}
+
+// The Mach-O object with the thunks and descriptors of `img`, and a stub that turns a
+// call's descriptor offset into its address before the shell's foreign call. A unit that
+// `units` leaves out keeps no reference to its archive, so the linker never loads it.
+fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fault] {
+    let mut code = ir.dup(img.text)
+    let mut names: List[
+        archive_object.Name,
+    ] = [
+        archive_object.Name(name: "slot_hirsel_core_foreign_call", location: archive_object.Import),
+    ]
+    let mut refs: List[archive_object.Fixup] = ir.empty_list()
+    for (site, function, unit) in img.branches {
+        if !list.contains(units, unit) {
+            // brk 1
+            set_u32_le(mut code, site, 0xd4200020)
+            continue
+        }
+        let mut name = 1u64
+        while name < list.len(names) && names[name].name != function {
+            name += 1
+        }
+        if name == list.len(names) {
+            ir.push(
+                mut names,
+                archive_object.Name(name: ir.dup(function), location: archive_object.Import),
+            )
+        }
+        ir.push(mut refs, archive_object.Fixup(at: site, kind: archive_object.Call26, symbol: name))
+    }
+    pad_zero(mut code, 16)
+    let stub = list.len(code)
+    // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]; b foreign_call
+    put_words(mut code, [0x90000010, 0x91000210, 0xf8616a01, 0x14000000])
+    let table_name = list.len(names)
+    let stub_refs: List[
+        (u64, archive_object.Branch, u64),
+    ] = [
+        (0, archive_object.Page21, table_name),
+        (4, archive_object.PageOff12, table_name),
+        (12, archive_object.Jump26, 0),
+    ]
+    for (at, kind, to) in stub_refs {
+        ir.push(mut refs, archive_object.Fixup(at: stub + at, kind: kind, symbol: to))
+    }
+    let mut data = ir.dup(img.data)
+    pad_zero(mut data, 8)
+    let mut pointers: List[archive_object.Pointer] = ir.empty_list()
+    for x in img.fixups {
+        let ForeignAbs64(site: site, target: target) = x else {
+            return Error(CompileFailed(reason: "unexpected reference in an Apple foreign image"))
+        }
+        let (text, to) = match target {
+            AtText(t) => (true, t),
+            AtData(t) => (false, t),
+        }
+        ir.push(mut pointers, archive_object.Pointer(at: site, text: text, to: to))
+    }
+    let table = list.len(data)
+    for call in img.calls {
+        ir.push(mut pointers, archive_object.Pointer(at: list.len(data), text: false, to: call))
+        ir.fill(mut data, 8, 0u8)
+    }
+    list.sort_stable(
+        mut pointers,
+        fn(a: archive_object.Pointer, b: archive_object.Pointer) -> Order {
+            order.compare(a.at, b.at)
+        },
+    )
+    ir.push(
+        mut names,
+        archive_object.Name(name: "hirsel_foreign_table", location: archive_object.Constant(table)),
+    )
+    ir.push(
+        mut names,
+        archive_object.Name(name: "hirsel_foreign_call", location: archive_object.Hidden(stub)),
+    )
+    match archive_object.object_linked(
+        "aarch64-apple-darwin",
+        code,
+        data,
+        0,
+        names,
+        refs,
+        4,
+        ir.empty_list(),
+        pointers,
+    ) {
+        Ok(take object) => Ok(take object),
+        Error(_) => Error(CompileFailed(reason: "foreign object emission failed")),
+    }
+}
+
+// FFI-3: the inputs of the link of an Apple program with foreign code, in one archive: the
+// program, its foreign calls, the names of the system libraries its reached units declare,
+// one to a line, and then every object of its archives.
+fn apple_foreign_inputs(
+    m: source.syntax.Module,
+    img: ForeignImage,
+    link: layout.Link,
+    program: Bytes,
+) -> Result[Bytes, Fault] {
+    let units = reached_units(m, link)
+    let mut system = ""
+    let mut listed: List[String] = ir.empty_list()
+    for (unit, name) in img.libraries {
+        if list.contains(units, unit) && !list.contains(listed, name) {
+            string.push(mut system, name)
+            string.push(mut system, "\n")
+            ir.push(mut listed, ir.dup(name))
+        }
+    }
+    let mut out: Bytes = ir.dup(b"!<arch>\n")
+    apple_member(mut out, "program.o", program)
+    apple_member(mut out, "foreign.o", apple_foreign_object(img, units)?)
+    apple_member(mut out, "system", string.as_bytes(system))
+    for (name, object) in img.members {
+        apple_member(mut out, name, object)
+    }
+    Ok(take out)
 }
 
 // The text prefix of an image with foreign archive code: a jump to the entry
@@ -565,10 +716,7 @@ fn foreign_payload(
                     AtText(t) => AtText(f.text + t),
                     AtData(t) => AtData(pd + t),
                 }
-                ir.push(
-                    mut fixups,
-                    Aarch64Field(site: f.text + site, target: placed, addend: a),
-                )
+                ir.push(mut fixups, Aarch64Field(site: f.text + site, target: placed, addend: a))
             }
         }
     }

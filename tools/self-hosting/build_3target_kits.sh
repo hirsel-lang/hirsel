@@ -87,6 +87,11 @@ for target in "${targets[@]}"; do
         install -m400 "$sim/libhirsel_direct_"{sim,exec}_v1.a "$mac/"
         install -m400 "$inputs/downloads/$tbd" "$mac/libSystem.tbd"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
+        # Security serves only the runtime, so no archive may declare it.
+        mkdir -p "$mac/system"
+        install -m400 tools/native-toolchain/darwin/*.symbols "$mac/system/"
+        rm -f "$mac/system/Security.symbols"
+        (cd "$mac/system" && sha256sum -- *.symbols >lists.sha256)
     fi
     tar --null -T "$inputs/core.list" -cf - | tar --strip-components=1 -xf - -C "$t"
     find "$t" -type d -exec chmod 700 {} +

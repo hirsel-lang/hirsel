@@ -275,6 +275,9 @@ The target's platform number and floor come from [EMB-2](embed.md#emb-2-apple-ta
 A section-boundary symbol (`section$start$SEG$SECT`, `segment$start$SEG`) is the linker's
 way of letting code iterate a section, as `__start_` is on ELF. A member that imports one is
 refused by the import check, because no admitted input defines it.
+A selector stub (`objc_msgSend$SELECTOR`) is likewise one that only a linker makes, and is
+refused the same way. The pinned clang emits none: each call loads its selector and calls
+`objc_msgSend` itself.
 
 **Imports** (every target). Before the linker runs, every symbol a member leaves undefined
 (an ELF global or weak symbol in `SHN_UNDEF`; a Mach-O external `N_UNDF` symbol with no
