@@ -19,7 +19,8 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
   and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
   versioned workload (`fetch-many/v1`, `membership/v1`, `long-key/v1`, `checkpoint-cache/v1`,
   `tier/v1`, `loaded-latency/v1`, `reopen/v1`); the rest are that workload's cell, as
-  `suites.sr.read_argv` spells it. Every fixture is seeded, and every timed pass checks its
+  `suites.sr.read_argv` spells it. It keeps the default worker count, where `disk` pins one, so
+  the separate-unit rows and the Log Unit get their own threads. Every fixture is seeded, and every timed pass checks its
   digest, read order and work counts against an oracle computed before `READY`. Tiered pager
   rows emit confirmed `PAGER` counters, lazy-checkpoint rows emit `CACHE` counters, and
   loaded-latency rows emit `WAIT` (queue vs service), `ATTRIB` (send, post-send queue, and
