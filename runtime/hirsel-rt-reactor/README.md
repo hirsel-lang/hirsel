@@ -58,8 +58,9 @@ fd even on a reported close error. Serialize all access except `wake`.
 * `socket(domain,kind)` creates a nonblocking CLOEXEC socket. Bind and listen
   with the host operations. `submit(r,token,action,fd,data,len,aux)` queues
   one of the actions below. The selector merges epoll interests for the same
-  fd and uses one-shot POLL_ADD per ring waiter. The ready list drains before
-  another blocking wait. A canceled connect may already have reached the peer.
+  fd and uses one-shot POLL_ADD per ring waiter. A ring write watch whose peer
+  has only half-closed is held as multishot until there is room. The ready list
+  drains before another blocking wait. A canceled connect may already have reached the peer.
 * `deadline(r,token,ns)` uses absolute monotonic nanoseconds, with zero due
   immediately. Use `now(r)` to sample that clock. A 64-spoke wheel stores
   exact sorted deadlines and programs one timerfd for the earliest expiry.
