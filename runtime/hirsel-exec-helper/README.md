@@ -45,7 +45,8 @@ Images must be regular executables. Reject parent traversal, final symlinks,
 group or world write bits and owner write bits on non-root-owned images.
 Root-owned 0755 system tools remain usable. Relative images open beneath
 the transferred cwd. Linux executes the opened descriptor with execveat
-and CLOEXEC. Darwin spawns a private read-only clone.
+and CLOEXEC. Darwin spawns a private read-only clone in /tmp
+and removes it when the spawn fails or after it reaps the child.
 
 Frames use a little-endian u32 body size followed by a byte tag and fields.
 Integers below are little-endian. A string has a u32 byte count. Each vector
