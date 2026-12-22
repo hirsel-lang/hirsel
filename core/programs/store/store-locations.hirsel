@@ -290,67 +290,29 @@ fn add_manifest_sources(
     Ok(())
 }
 
-// Do not copy a search path per dead frame when a whole run has gone.
-// The keys are distinct and present. Equal counts exclude any live key
-// between the endpoints, even when the stamps have gaps.
-fn drop_keys[K: ordered + shareable + send, V: shareable + send](
-    mut table_index: DiskIndex[K, V],
-    stamps: List[u64],
-    key: scoped[view] fn(u64) -> K,
-) {
-    let n = list.len(stamps)
-    if n >= 8 {
-        let first = key(stamps[0u64])
-        let last = key(stamps[n - 1])
-        if std.omap.count(table_index.values, Included(clone(first)), Included(clone(last))) == n {
-            table_index
-                .values = std.omap.graft(
-                mut table_index.ids,
-                table_index.values,
-                first,
-                last,
-                std.omap.new(),
-            )
-            table_index.values = std.omap.remove(mut table_index.ids, table_index.values, last)
-            return
-        }
-        drop_keys(mut table_index, list.slice(stamps, 0, n / 2), key)
-        drop_keys(mut table_index, list.slice(stamps, n / 2, n), key)
-        return
-    }
-    for stamp in stamps {
-        table_index.values = std.omap.remove(mut table_index.ids, table_index.values, key(stamp))
-    }
-}
-
+// Frames that lost their last incoming edge. Their rows stay in the indexes
+// until every edge of the change has settled, so one ordered sweep copies each
+// index node once.
 type DeadFrames {
-    pack: u64,
-    wire: u64,
-    stamps: List[u64]
+    stamps: List[u64],
+    members: List[(u64, u64)],
+    wire: Map[u64, u64]
 }
 
-fn flush_dead_frames(mut known: PageLocations, mut dead: DeadFrames) -> Result[(), store.Error] {
-    if list.len(dead.stamps) == 0 {
-        return Ok(())
-    }
+fn no_dead_frames() -> DeadFrames {
+    DeadFrames(stamps: list.new(), members: list.new(), wire: map.new())
+}
+
+fn drop_dead_frames(mut known: PageLocations, mut dead: DeadFrames) -> Result[(), store.Error] {
     list.sort_ordered(mut dead.stamps)
-    drop_keys(
-        mut known.frames,
-        dead.stamps,
-        fn(stamp: u64) -> u64 {
-            stamp
-        },
-    )
-    let pack = dead.pack
-    if pack != 0 {
-        drop_keys(
-            mut known.members,
-            dead.stamps,
-            scoped fn(stamp: u64) -> (u64, u64) {
-                (pack, stamp)
-            },
-        )
-        let wire = dead.wire
+    list.sort_ordered(mut dead.members)
+    known
+        .frames
+        .values = std.omap.remove_sorted(mut known.frames.ids, known.frames.values, dead.stamps)
+    known
+        .members
+        .values = std.omap.remove_sorted(mut known.members.ids, known.members.values, dead.members)
+    for (pack, gone) in dead.wire {
         let _ = types
             .capacity(disk_index_update(
             mut known.packs,
@@ -358,13 +320,11 @@ fn flush_dead_frames(mut known: PageLocations, mut dead: DeadFrames) -> Result[(
             pack_edge_charge,
             fn(mut inventory: pages.PagePack) {
                 if inventory.class != 4 {
-                    inventory.live -= wire
+                    inventory.live -= gone
                 }
             },
         ))?
     }
-    dead.wire = 0
-    list.clear(mut dead.stamps)
     Ok(())
 }
 
@@ -375,9 +335,9 @@ pkg fn remove_page_source(
     stamp: u64,
     source: IncomingEdge,
 ) -> Result[(), store.Error] {
-    let mut batch = DeadFrames(pack: 0, wire: 0, stamps: list.new())
-    unlink_source(mut known, stamp, source, mut batch)?
-    flush_dead_frames(mut known, mut batch)
+    let mut dead = no_dead_frames()
+    unlink_source(mut known, stamp, source, mut dead)?
+    drop_dead_frames(mut known, mut dead)
 }
 
 fn unlink_source(
@@ -420,14 +380,13 @@ fn unlink_source(
     }
     known.images -= image
     known.frames.payload -= edges
-    // One page of stamps fits the cut step even at the smallest limits.
-    if batch.pack != place.pack || list.len(batch.stamps) == 512 {
-        flush_dead_frames(mut known, mut batch)?
-        batch.pack = place.pack
-    }
-    let wire: u64 = int.widen(place.wire)
-    batch.wire += wire
     list.push(mut batch.stamps, stamp)
+    if place.pack != 0 {
+        list.push(mut batch.members, (place.pack, stamp))
+        let wire: u64 = int.widen(place.wire)
+        let gone = map.get_or(batch.wire, place.pack, 0)
+        map.insert(mut batch.wire, place.pack, gone + wire)
+    }
     for child in children {
         unlink_source(mut known, child, PageSource(stamp), mut batch)?
     }
@@ -561,11 +520,13 @@ fn candidate_page_locations(
             record_fresh_tree(mut candidate, held.root, 0, held.source)?
         }
     }
+    let mut dead = no_dead_frames()
     for (source, stamp) in before {
         if stamp != map.get_or(stamps, source, 0) {
-            remove_page_source(mut candidate, stamp, source)?
+            unlink_source(mut candidate, stamp, source, mut dead)?
         }
     }
+    drop_dead_frames(mut candidate, mut dead)?
     Ok(take candidate)
 }
 
