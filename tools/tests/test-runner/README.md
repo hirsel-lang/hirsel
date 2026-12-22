@@ -31,7 +31,7 @@ Nightly runs these:
 | `repro` | The printed command of a plain `--sim` run repeats its verdict and record. |
 | `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. One too long for a token keeps its failure and the other runs. |
 | `starvation` | `--sim-fail-on-starvation` keeps the verdict of a run that ran everything, also when it drops or cancels its children. |
-| `laws` | `--laws` reports the bounds of a property that changes its configuration. |
+| `laws` | `--laws` reports the entry point and bounds of a property that changes its configuration, including one that takes `Tasks` and a corpus. |
 | `coverage_seeds` | `--coverage` folds a seeded sweep and counts passed and failed runs at each site. |
 | `coverage_laws` | `--laws` and `--coverage` each report the same rows alone and together, and coverage keeps the test's own output. |
 | `coverage_runs` | `--coverage-runs` keeps one row per run and changes no total. |
