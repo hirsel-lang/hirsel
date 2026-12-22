@@ -673,8 +673,14 @@ pub fn drive(mut e: Endpoint, clock: Clock, mut sock: UdpSocket, mut events: Lis
 records to one NET-16 `udp_send` after waiting for the first future `send_at`. It
 reports the committed prefix under QUIC-1 before taking the next deadline. It then
 receives one batch until that deadline or `until`, whichever comes first. Queued output
-therefore leaves before a receive wait. It passes a truncated `UdpPacket` to `drop_truncated`,
-which counts it as `Truncated`. A too-small socket slot is observable through that counter. NET-16 exposes
+therefore leaves before a receive wait. A datagram the socket refuses for its size or
+destination (`Oversize`, `Denied`, `Unreachable` or Linux's `EPERM`) is committed as sent
+and lost, and `drive` goes on: a refused probe is a lost probe (RFC 9000 §14.4). When the
+refusal may be for another datagram of the batch, `drive` offers the first one alone. Any
+other send error is returned with nothing committed.
+
+`drive` passes a truncated `UdpPacket` to `drop_truncated`, which counts it as `Truncated`.
+A too-small socket slot is observable through that counter. NET-16 exposes
 no slot-size query to the driver.
 
 Packets that fill to the limit are padded to that limit. Consecutive equal-length
