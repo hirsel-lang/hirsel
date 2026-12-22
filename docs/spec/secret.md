@@ -57,14 +57,20 @@ are statically bound. The token `mut` requires exclusive access at the call.
 The caller supplies the verified entry, up to four ordered designation words,
 the declared randomness source if any, two ordinary byte views, the requested
 length and uses where applicable, the internal private source where applicable,
-the public destination where applicable and the call site. The native entry
-is `hirsel_core_protected_invoke`. Eval uses the same checked
-`ProtectedInvoke` operation. The 160-byte little-endian component header holds
-form, input count, witness size, scratch size, result size, steps, per-block
-steps, block size, recording class, component length, entry offset and a zero
-word followed by the 32-byte contract and implementation identities. Eval
-zeros the mapping words and verifies its actual interpreted CoreIR separately.
-A native call must reach the verified entry in the final executable mapping.
+the public destination where applicable and the call site. Native code calls
+the host operation that `hirsel_core_protected_io` marks. Eval uses the same
+checked `ProtectedInvoke` operation and verifies its actual interpreted CoreIR
+separately.
+
+A native image carries one read-only table of qualified descriptors in its
+sealed launch data. A descriptor is 184 bytes. It holds its version, the
+recording class, the input and output counts, the witness, scratch, public and
+stage sizes, the steps, the contract and implementation identities, the kernel
+entry and the rows of its inputs and outputs. Each input row names the role,
+capability, issuer class, length and record layout. Each output row names the
+length, layout and rights of one child and the inputs whose origin it keeps.
+A call must name a descriptor in that table. A row for a kernel that the image
+does not contain has version 0 and denies access. So does an image without a table.
 
 For Eval and native admission the shared `InputGrant` supplies policy,
 source length and the actual `Payload`. A `Payload` is `Bytes` or

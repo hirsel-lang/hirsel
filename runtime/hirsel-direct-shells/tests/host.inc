@@ -6,7 +6,6 @@ extern fn hirsel_core_host_send_secret(ctx: u64, key: u64, wire: u64, secrets: u
 extern fn hirsel_core_clock_advance_to(ctx: u64, hand: u64, mono: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_provide_random(ctx: u64, seed: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_cancel(ctx: u64, task: u64) noalloc
-extern fn hirsel_core_protected_invoke(ctx: u64, entry: u64, keys: u64, count: u64, random: u64, a: u64, b: u64, len: u64, uses: u64, src: u64, out: u64, site: u64) -> Reply noalloc
 extern fn __hirsel_settings_install(table: u64) noalloc
 extern fn hirsel_data_decode_block(state: u64, block: u64) -> u8 noalloc
 extern fn hirsel_core_data_decode(ctx: u64, witness: u64, input: u64, bytes_in: u64, depth: u64, nodes: u64, collection: u64, decoded: u64, comparison: u64, diagnostics: u64, validation_steps: u64, validation_bytes: u64, out: u64, site: u64) -> u8 noalloc

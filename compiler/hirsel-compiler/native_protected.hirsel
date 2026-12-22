@@ -1,0 +1,473 @@
+// The SECRET-2 qualified table and the C entries its descriptors name.
+
+// The launch mask bit that says the record carries a protected table.
+const PROTECTED_PRESENT: u64 = 0x0800000000000000
+
+const ANY_LENGTH: u64 = 18446744073709551615
+
+const RIGHT_PREFIX: String = "exact:"
+
+fn protected_routines(
+    mut members: List[member.Member],
+    m: source.syntax.Module,
+    c: check.Checked,
+    target: member.Target,
+) -> Result[(), String] {
+    if target == member.Aarch64Darwin || !check.scoped_root(c) {
+        return Ok(())
+    }
+    let rows = lower.protected_rows(m, c)?
+    let linked = list.len(members)
+    for i in 0u64 .. list.len(rows) {
+        let Some(row) = view rows[i] else {
+            continue
+        }
+        let kernel = member.Function(row.kernel)
+        for j in 0u64 .. linked {
+            if members[j].header.origin == kernel {
+                let id = direct.PROTECTED_FIRST + ir.narrow(i)
+                let inputs = list.len(parts(row.inputs, b' ')) / 4
+                ir.push(
+                    mut members,
+                    if target == member.Aarch64Linux {
+                        arm_member(id, arm_protected_entry(inputs), Some(kernel), 0)?
+                    } else {
+                        routine(id, x86_protected_entry(inputs), Some(kernel))?
+                    },
+                )
+                break
+            }
+        }
+    }
+    Ok(())
+}
+
+// `u8 entry(const View *views)` in the C convention. The views are the inputs, witness, a, b,
+// scratch and stage. A compiled kernel takes the address of a word that holds each `mut`
+// header, scratch then stage, then the other headers in order. Its sixth unit is the address
+// of the remaining ones when there are more than six.
+fn x86_protected_entry(inputs: u64) -> Bytes {
+    let spilled = if inputs > 1 {
+        inputs
+    } else {
+        0u64
+    }
+    let size: u8 = ir.narrow((32 + 8 * spilled + 15) / 16 * 16)
+    let mut code = ir.dup(
+        b"\x53\x41\x56\x41\x57\x48\x83\xec\x00\x4c\x89\x24\x24\x4c\x89\x6c\x24\x08",
+    )
+    code[8] = size
+    let mut stores: List[(u64, u64)] = [(inputs + 3, 16u64), (inputs + 4, 24u64)]
+    for k in 0u64 .. spilled {
+        ir.push(mut stores, (3 + k, 32 + 8 * k))
+    }
+    for (index, at) in stores {
+        ir.put_bytes(mut code, b"\x48\x8d\x87")
+        ir.put_word_le(mut code, ir.narrow::[u64, u32](24 * index))
+        ir.put_bytes(mut code, b"\x48\x89\x44\x24")
+        ir.put_byte(mut code, ir.narrow(at))
+    }
+    let loads = [b"\x48\x8d\x97", b"\x48\x8d\x8f", b"\x4c\x8d\x87", b"\x4c\x8d\x8f"]
+    let direct_loads = if spilled == 0 {
+        4u64
+    } else {
+        3u64
+    }
+    for k in 0u64 .. direct_loads {
+        ir.put_bytes(mut code, loads[k])
+        ir.put_word_le(mut code, ir.narrow::[u64, u32](24 * k))
+    }
+    if spilled != 0 {
+        ir.put_bytes(mut code, b"\x4c\x8d\x4c\x24\x20")
+    }
+    ir.put_bytes(
+        mut code,
+        b"\x48\x8d\x74\x24\x18\x48\x8d\x7c\x24\x10\xe8\x00\x00\x00\x00\x31\xc0\x48\x85\xd2\x0f\x95\xc0\x4c\x8b\x24\x24\x4c\x8b\x6c\x24\x08\x48\x83\xc4",
+    )
+    ir.put_byte(mut code, size)
+    ir.put_bytes(mut code, b"\x41\x5f\x41\x5e\x5b\xc3")
+    take code
+}
+
+// `add x[to], x[from], #by`, where 31 names sp.
+fn arm_add(to: u32, from: u32, by: u32) -> u32 {
+    0x91000000 | (by << 10) | (from << 5) | to
+}
+
+fn arm_protected_entry(inputs: u64) -> Bytes {
+    let spilled = if inputs > 1 {
+        inputs
+    } else {
+        0u64
+    }
+    let size: u32 = ir.narrow((16 + 8 * spilled + 15) / 16 * 16)
+    let mut code = ir.dup(
+        b"\xfd\x7b\xba\xa9\xf3\x53\x01\xa9\xf5\x5b\x02\xa9\xf7\x63\x03\xa9\xf9\x6b\x04\xa9\xfb\x73\x05\xa9",
+    )
+    ir.put_word_le(mut code, 0xD10003FFu32 | (size << 10))
+    ir.put_word_le(mut code, arm_add(9, 0, ir.narrow(24 * (inputs + 3))))
+    ir.put_word_le(mut code, arm_add(10, 0, ir.narrow(24 * (inputs + 4))))
+    // stp x9, x10, [sp]
+    ir.put_word_le(mut code, 0xA9002BE9u32)
+    for k in 0u64 .. spilled {
+        ir.put_word_le(mut code, arm_add(9, 0, ir.narrow(24 * (3 + k))))
+        // str x9, [sp, #16 + 8 * k]
+        ir.put_word_le(mut code, 0xF90003E9u32 | (ir.narrow::[u64, u32](2 + k) << 10))
+    }
+    let direct_loads: u32 = if spilled == 0 {
+        4
+    } else {
+        3
+    }
+    for k in 0u32 .. direct_loads {
+        ir.put_word_le(mut code, arm_add(2 + k, 0, 24 * k))
+    }
+    if spilled != 0 {
+        ir.put_word_le(mut code, arm_add(5, 31, 16))
+    }
+    ir.put_word_le(mut code, arm_add(1, 31, 8))
+    ir.put_word_le(mut code, arm_add(0, 31, 0))
+    // bl kernel; cmp x1, #0; cset w0, ne
+    ir.put_word_le(mut code, 0x94000000u32)
+    ir.put_word_le(mut code, 0xF100003Fu32)
+    ir.put_word_le(mut code, 0x1A9F07E0u32)
+    ir.put_word_le(mut code, arm_add(31, 31, size))
+    ir.put_bytes(
+        mut code,
+        b"\xfb\x73\x45\xa9\xf9\x6b\x44\xa9\xf7\x63\x43\xa9\xf5\x5b\x42\xa9\xf3\x53\x41\xa9\xfd\x7b\xc6\xa8\xc0\x03\x5f\xd6",
+    )
+    take code
+}
+
+pub fn protected_contract(row: lower.ProtectedRow) -> Result[Bytes, String] {
+    let form = match row.form {
+        "seal" => 0u64,
+        "reveal2" => 2,
+        "combine" => 5,
+        _ => return Error("a protected form without native code"),
+    }
+    let count = list.len(parts(row.inputs, b' ')) / 4
+    let mut raw = ir.dup(b"hirsel.protected-contract.v2\x00")
+    ir.put_bytes(
+        mut raw,
+        string.as_bytes(
+            "\(row.meaning) \(form) \(row.witness) \(row.result) \(row.record) \(row.disclosure) \(row.output) \(count) \(row.inputs)",
+        ),
+    )
+    Ok(standalone.sha256_bytes(raw))
+}
+
+fn hex_id(text: String) -> Result[Bytes, String] {
+    let raw = string.as_bytes(text)
+    let mut out: Bytes = list.new()
+    if list.len(raw) != 64 {
+        return Error("invalid protected identity")
+    }
+    for i in 0u64 .. 32 {
+        let mut byte = 0u8
+        for b in [raw[2 * i], raw[2 * i + 1]] {
+            byte = byte << 4
+                | if b >= b'0' && b <= b'9' {
+                    b - b'0'
+                } else if b >= b'a' && b <= b'f' {
+                    b - b'a' + 10
+                } else {
+                    return Error("invalid protected identity")
+                }
+        }
+        ir.push(mut out, byte)
+    }
+    Ok(out)
+}
+
+fn hex_of(raw: Bytes) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.new()
+    for b in raw {
+        ir.push(mut out, digits[int.widen(b >> 4)])
+        ir.push(mut out, digits[int.widen(b & 15)])
+    }
+    match ir.from_utf8(take out) {
+        Ok(text) => take text,
+        Error(_) => "",
+    }
+}
+
+// The record layout that an input's class names, or 32 zero bytes for Bytes.
+fn input_layout(class: String) -> Result[Bytes, String] {
+    if ir.starts_with(class, "child-only@") {
+        return hex_id(parts(ir.slice_text(class, 11, string.byte_len(class)), b'.')[0])
+    }
+    let mut none: Bytes = list.new()
+    ir.fill(mut none, 32, 0u8)
+    Ok(none)
+}
+
+fn protected_length(text: String) -> Result[u64, String] {
+    match int.parse::[u64](text) {
+        Ok(n) => Ok(n),
+        Error(_) => Error("invalid protected length"),
+    }
+}
+
+fn put_text(mut pool: Bytes, text: String) -> (u64, u64) {
+    let at = check.STATIC + list.len(pool)
+    ir.put_bytes(mut pool, string.as_bytes(text))
+    (at, string.byte_len(text))
+}
+
+fn align_pool(mut pool: Bytes) {
+    while list.len(pool) % 8 != 0 {
+        ir.put_byte(mut pool, 0u8)
+    }
+}
+
+fn put_inputs(mut pool: Bytes, tokens: List[String]) -> Result[u64, String] {
+    let mut rows: Bytes = list.new()
+    for i in 0u64 .. list.len(tokens) / 4 {
+        let class = view tokens[4 * i + 2]
+        let (role, len) = put_text(mut pool, ir.cat3(tokens[4 * i], ":", tokens[4 * i + 1]))
+        ir.put_bytes(mut rows, input_layout(class)?)
+        let size = protected_length(tokens[4 * i + 3])?
+        ir.put_word_le(
+            mut rows,
+            if size == 0 {
+                ANY_LENGTH
+            } else {
+                size
+            },
+        )
+        ir.put_word_le(mut rows, role)
+        ir.put_word_le(mut rows, ir.narrow::[u64, u32](len))
+        let issuer = if class == "existing" {
+            0u32
+        } else if class == "operator-provisioned" {
+            1
+        } else if ir.starts_with(class, "child-only") {
+            2
+        } else {
+            return Error("invalid protected input class")
+        }
+        ir.put_word_le(mut rows, issuer)
+        ir.put_word_le(mut rows, 0u64)
+    }
+    align_pool(mut pool)
+    let at = check.STATIC + list.len(pool)
+    ir.put_bytes(mut pool, rows)
+    Ok(at)
+}
+
+// The one child of a sealing row. Every right it carries names a contract of this table, and
+// that contract's input fixes the child's layout.
+fn put_output(
+    mut pool: Bytes,
+    row: lower.ProtectedRow,
+    layouts: List[(String, Bytes)],
+    inputs: u64,
+) -> Result[(u64, u64), String] {
+    let mut layout: Option[Bytes] = None
+    let mut length = if row.result == 0 {
+        ANY_LENGTH
+    } else {
+        row.result
+    }
+    let mut rights = ""
+    if row.output == "inherit_narrowed" {
+        layout = Some(input_layout("existing")?)
+    } else {
+        for right in parts(row.output, b',') {
+            if !ir.starts_with(right, RIGHT_PREFIX) {
+                return Error("invalid protected child right")
+            }
+            let fields = parts(
+                ir.slice_text(right, string.byte_len(RIGHT_PREFIX), string.byte_len(right)),
+                b':',
+            )
+            if list.len(fields) != 4 {
+                return Error("invalid protected child right")
+            }
+            let bounds = parts(fields[3], b'.')
+            if list.len(bounds) != 3 || bounds[0] != bounds[2] {
+                return Error("a protected child without one length")
+            }
+            length = protected_length(bounds[0])?
+            let text = ir.cat2(ir.cat3(fields[0], ":", fields[1]), ir.cat2(":", fields[2]))
+            rights = if rights == "" {
+                text
+            } else {
+                ir.cat3(rights, " ", text)
+            }
+            let mut found = false
+            for (id, wanted) in layouts {
+                if id != fields[0] {
+                    continue
+                }
+                if let Some(held) = view layout && held != wanted {
+                    return Error("a protected child with two layouts")
+                }
+                layout = Some(ir.dup(wanted))
+                found = true
+            }
+            if !found {
+                return Error("a protected child right without its contract row")
+            }
+        }
+    }
+    let Some(id) = layout else {
+        return Error("a protected child without a layout")
+    }
+    let (text, len) = put_text(mut pool, rights)
+    align_pool(mut pool)
+    let at = check.STATIC + list.len(pool)
+    ir.put_bytes(mut pool, id)
+    ir.put_word_le(mut pool, 0u64)
+    ir.put_word_le(mut pool, length)
+    ir.put_word_le(
+        mut pool,
+        if len == 0 {
+            0u64
+        } else {
+            text
+        },
+    )
+    ir.put_word_le(mut pool, len)
+    ir.put_word_le(mut pool, (1u64 << ir.narrow(inputs)) - 1)
+    Ok((at, length))
+}
+
+// Every row starts with version 0 and no entry, which denies. Only the image writer that
+// places the entries qualifies them.
+fn protected_table(
+    mut pool: Bytes,
+    m: source.syntax.Module,
+    c: check.Checked,
+    target: member.Target,
+    room: u64,
+) -> Result[(), String] {
+    let rows = lower.protected_rows(m, c)?
+    let mut present = false
+    let mut layouts: List[(String, Bytes)] = list.new()
+    for item in rows {
+        if let Some(row) = view item {
+            present = true
+            let tokens = parts(row.inputs, b' ')
+            if list.len(tokens) % 4 != 0 || list.is_empty(tokens) {
+                return Error("invalid protected inputs")
+            }
+            ir.push(mut layouts, (hex_of(protected_contract(row)?), input_layout(tokens[2])?))
+        }
+    }
+    if !present {
+        return Ok(())
+    }
+    let mut descriptors: Bytes = list.new()
+    for i in 0u64 .. list.len(rows) {
+        let Some(row) = view rows[i] else {
+            ir.fill(mut descriptors, (i + 1) * lower.PROTECTED_DESCRIPTOR, 0u8)
+            continue
+        }
+        let tokens = parts(row.inputs, b' ')
+        let count = list.len(tokens) / 4
+        let inputs = put_inputs(mut pool, tokens)?
+        let public = lower.protected_disclosure(row)?
+        let (output, length) = if row.output == "-" {
+            (0u64, 0u64)
+        } else {
+            put_output(mut pool, row, layouts, count)?
+        }
+        let children = if output == 0 {
+            0u64
+        } else {
+            1u64
+        }
+        let stage = public
+            + if length == ANY_LENGTH {
+                0
+            } else {
+                length
+            }
+        if row.result != stage {
+            return Error("a protected result with another stage")
+        }
+        ir.put_word_le(mut descriptors, 0u32)
+        ir.put_word_le(mut descriptors, ir.narrow::[u64, u32](row.record))
+        ir.put_word_le(mut descriptors, ir.narrow::[u64, u32](count))
+        ir.put_word_le(mut descriptors, ir.narrow::[u64, u32](children))
+        ir.put_word_le(mut descriptors, 0xFFFFFFFFu32)
+        ir.put_word_le(mut descriptors, 0u32)
+        for word in [row.witness, row.scratch, public, stage, row.steps, row.per, row.block] {
+            ir.put_word_le(mut descriptors, word)
+        }
+        ir.put_bytes(mut descriptors, protected_contract(row)?)
+        ir.put_bytes(mut descriptors, protected_implementation(m, row, target))
+        for word in [0u64, inputs, output, 0u64, 0u64] {
+            ir.put_word_le(mut descriptors, word)
+        }
+    }
+    align_pool(mut pool)
+    let first = check.STATIC + list.len(pool)
+    ir.put_bytes(mut pool, descriptors)
+    ir.set_word_le(mut pool, lower.PROTECTED_TABLE, check.STATIC + list.len(pool))
+    ir.put_word_le(mut pool, list.len(rows))
+    ir.put_word_le(mut pool, first)
+    ir.set_word_le(mut pool, 40, ir.word_le::[u64](pool, 40) | PROTECTED_PRESENT)
+    if list.len(pool) > room {
+        return Error("the protected table exceeds the static pool")
+    }
+    Ok(())
+}
+
+// The kernel's name, the target and the text of every kernel module it can call.
+fn protected_implementation(
+    m: source.syntax.Module,
+    row: lower.ProtectedRow,
+    target: member.Target,
+) -> Bytes {
+    let f = view m.functions[int.widen(row.kernel)]
+    let mut raw = ir.dup(b"hirsel.protected-kernel.v1\x00")
+    ir.put_byte(
+        mut raw,
+        if target == member.Aarch64Linux {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    let name = check.token_text(m, f.name)
+    ir.put_word_le(mut raw, string.byte_len(name))
+    ir.put_bytes(mut raw, string.as_bytes(name))
+    for i in 0u64 .. list.len(m.units) {
+        let u = view m.units[i]
+        if ir.narrow::[u64, u32](i) == f.unit || check.bound_kernels(m, i) && u.module == ["ct"] {
+            ir.put_word_le(mut raw, u.len)
+            ir.put_bytes(mut raw, ir.slice_list(m.source, u.start, u.start + u.len))
+        }
+    }
+    standalone.sha256_bytes(raw)
+}
+
+/// Qualifies the rows whose C entry `link` places. Returns each entry word as an offset in the
+/// launch pool with the entry's offset in the image.
+pub fn qualify_protected(mut data: Bytes, pool: u64, link: layout.Link) -> List[(u64, u64)] {
+    let mut sites: List[(u64, u64)] = list.new()
+    if list.len(data) < pool + lower.PROTECTED_TABLE + 8
+        || ir.word_le::[u64](data, pool + 40) & PROTECTED_PRESENT == 0 {
+        return take sites
+    }
+    let table = ir.word_le::[u64](data, pool + lower.PROTECTED_TABLE) - check.STATIC
+    let count = ir.word_le::[u64](data, pool + table)
+    let first = ir.word_le::[u64](data, pool + table + 8) - check.STATIC
+    for i in 0u64 .. list.len(link.members) {
+        let member.Runtime(id) = link.members[i].header.origin else {
+            continue
+        }
+        if id < direct.PROTECTED_FIRST
+            || int.widen::[u32, u64](id - direct.PROTECTED_FIRST) >= count {
+            continue
+        }
+        let row = first + int.widen(id - direct.PROTECTED_FIRST) * lower.PROTECTED_DESCRIPTOR
+        ir.set_word_le(mut data, pool + row, 1u32)
+        ir.push(mut sites, (row + 144, link.starts[i]))
+    }
+    take sites
+}

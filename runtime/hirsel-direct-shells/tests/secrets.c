@@ -3,7 +3,7 @@
 // secrets.supp says why it may. Natively each call's dead frames and each freed block are
 // searched for bytes of a secret, and the frames are compared between runs that differ only
 // in their secrets, which finds values computed from one.
-#include "tls_api.h"
+#include "protected.h"
 #include "rsa.h"
 #include <stdlib.h>
 #include <valgrind/memcheck.h>
@@ -27,7 +27,9 @@ extern Outcome hirsel_core_secret_hmac_sha512(Word, Word, Buffer *, void *, Word
 extern Outcome hirsel_core_secret_derive_hkdf_sha256(Word, Word, Buffer *, Buffer *, Word, Buffer *, Word);
 extern Outcome hirsel_core_secret_aead_seal(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_aead_open(Word, Word, Word, uint8_t, Buffer *, Word, Word, Buffer *, Buffer *, Buffer *, Word);
+extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern void hirsel_core_media_drop(Word, Word);
+extern Word __real_hirsel_core_host_clock_gettime(Word, Word *);
 extern Word __real_hirsel_core_aes_mode(void);
 extern Word __real_hirsel_core_field_mode(void);
 extern Allocation __real_hirsel_core_alloc(Word, Word, Word, Word, Word, uint8_t, uint8_t);
@@ -41,7 +43,7 @@ enum { FIRST, REPEAT, CHANGED, RUNS };
 
 typedef struct { Word used, words[SLOTS]; } Set;
 static Set secrets, published;
-static Word dead[RUNS][CALLS][DEPTH], calls, frees, seed;
+static Word dead[RUNS][CALLS][DEPTH], calls, frees, seed, config;
 static const char *names[CALLS], *operation;
 static struct { Word ptr, size; } blocks[BLOCKS];
 static int portable, run;
@@ -145,6 +147,14 @@ Word __wrap_hirsel_core_host_getrandom(uint8_t *p, Word n, Word flags) {
     (void)flags;
     draw(p, n);
     return n;
+}
+
+// The compared runs see one wall time.
+Word __wrap_hirsel_core_host_clock_gettime(Word which, Word *ts) {
+    if (which) return __real_hirsel_core_host_clock_gettime(which, ts);
+    ts[0] = 1800000000;
+    ts[1] = 0;
+    return 0;
 }
 
 Word __wrap_hirsel_core_aes_mode(void) { return portable ? 0 : __real_hirsel_core_aes_mode(); }
@@ -495,16 +505,56 @@ static void mac(Word ctx) {
     }
 }
 
+// Mix the key with the witness through scratch into one child and 32 public bytes.
+static uint8_t blend(const View *v) {
+    for (Word i = 0; i < 32; i++) {
+        v[4].data[i] = v[0].data[i] ^ v[1].data[i];
+        v[5].data[i] = v[4].data[i] + v[0].data[31 - i];
+        v[5].data[i + 32] = v[4].data[i] + v[1].data[31 - i];
+    }
+    return v[2].len != 0;
+}
+
+static const Input blended[] = {{.len = 32, .role = "key:mac", .role_len = 7}};
+static const Output child[] = {{.len = 32, .rights = SOURCE ":half:open", .rights_len = 74, .parents = 1}};
+static Row rows[] = {
+    {.version = 1, .inputs = 1, .outputs = 1, .updated = NONE, .witness = 32, .scratch = 32, .disclosed = 32,
+     .stage = 64, .steps = 1, .entry = blend, .input = blended, .output = child},
+    {.version = 1}, {.version = 1}
+};
+static const Table table = {3, rows};
+
+static void protected(Word ctx) {
+    static uint8_t raw[32];
+    struct { Word id; uint8_t mixed[32]; } out;
+    draw(raw, 32);
+    Word key = seal(ctx, raw, 32, "mac");
+    Operands o = {.random = 4};
+    Word call[] = {(Word)&rows[0], (Word)&key, (Word)&o, (Word)&out};
+    ok(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)));
+    publish(out.mixed, 32);
+    hirsel_core_secret_drop(ctx, out.id);
+    o.a = "fail";
+    o.a_len = 4;
+    assert(CALL(hirsel_core_host_io(ctx, 254, 0, call, 0, 0)).status == 1);
+    hirsel_core_secret_drop(ctx, key);
+    static uint8_t header[104];
+    Buffer expected = {header, 0, 104};
+    Word begin[] = {0, 0, (Word)&expected, 0, 0, 0}, issuer = hirsel_core_entry_grant(config, 14, 0);
+    hirsel_core_secret_drop(ctx, ok(CALL(hirsel_core_host_io(ctx, 254, issuer, begin, 1, 0))));
+}
+
 static const struct { const char *name; void (*run)(Word); } operations[] = {
     {"rsa", rsa}, {"ed25519", ed25519}, {"p256", p256}, {"mldsa65", mldsa65}, {"x25519", x25519},
     {"ecdh p256", ecdh256}, {"ecdh p384", ecdh384}, {"mlkem768", mlkem768}, {"mlkem1024", mlkem1024},
-    {"aead", aead}, {"mac", mac}
+    {"aead", aead}, {"mac", mac}, {"protected", protected}
 };
 
 static size_t chosen;
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
-    (void)cfg; (void)out;
+    (void)out;
+    config = cfg;
     operations[chosen].run(ctx);
     return 0;
 }
@@ -536,15 +586,21 @@ static void control(void) {
 }
 
 int main(void) {
+    hex(rows[0].contract, SOURCE);
+    hex(rows[1].contract, ACCESS);
+    hex(rows[2].contract, REFRESH);
     int runs = RUNNING_ON_VALGRIND ? 1 : RUNS;
     if (runs == RUNS) control();
     for (portable = 0; portable < 2; portable++) for (chosen = 0; chosen < sizeof operations / sizeof *operations; chosen++)
         for (run = 0; run < runs; run++) {
-            Word random[] = {3, 0}, input[40] = {4194304, [5] = 8, [7] = (Word)random, [8] = 1};
+            Word params[][2] = {{3, 0}, {14, 0}}, names[] = {(Word)"random", 6, (Word)"issuer", 6};
+            Word source[] = {(Word)"issuer", 6, (Word)"synthetic-v1", 12, 0, 0};
+            Word input[40] = {4194304, [5] = 8 | (Word)1 << 59, [7] = (Word)params, [8] = 2,
+                              [25] = (Word)source, [26] = 1, [31] = (Word)&table};
             operation = operations[chosen].name;
             VALGRIND_PRINTF("%s, AES mode %lu, field mode %lu\n", operation, __wrap_hirsel_core_aes_mode(), __wrap_hirsel_core_field_mode());
             start();
-            assert(!hirsel_core_os_run(input, 0, exercise));
+            assert(!hirsel_core_os_run(input, (Word)names, exercise));
             if (runs == RUNS) residues += inspect();
         }
     assert(frees && !residues);

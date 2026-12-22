@@ -1635,11 +1635,14 @@ and every redactor charge comes from the class. The sources are:
 - `sts:<role-arn> [at:<name>:<port>] [roots:<pem-path>] file:<token-path>` uses
   `AssumeRoleWithWebIdentity`. `at:` and `roots:` override the STS endpoint and
   trust. The token path comes last and may contain spaces.
+- `synthetic-v1` starts a deterministic issuer for `cred.acquire`, `cred.renew` and
+  `cred.use_access`. It is for tests, contacts nothing and takes no policy, since its
+  contracts fix the rights of each secret. A test package grants it with `policy: ""`.
 
 Each endpoint has one spelling: a canonical address or lowercase name, a port from 1 through
 65535 without leading zeros, and no `at:` or `imds:` part that repeats the default. A grant
-without a policy, or with one a `Cred` cannot hold, is misspelt: the command reports the grant
-syntax and exits 2 before it reads the program. The compiler does not interpret any other
+of any other source without a policy, or with one a `Cred` cannot hold, is misspelt: the
+command reports the grant syntax and exits 2 before it reads the program. The compiler does not interpret any other
 source text. The provider parses it at startup, and any other source, `static` included,
 exits 103 before the program runs. The provider contacts IMDS and STS only on fetch.
 The token file is read by the provider at each fetch, since the identity provider rotates

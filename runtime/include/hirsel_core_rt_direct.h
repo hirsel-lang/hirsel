@@ -27,8 +27,6 @@ bool hirsel_core_direct_yield(HirselCoreContext *);
 void *hirsel_core_foreign_resolve(HirselCoreContext *, const void *library, const void *name, const void *version);
 uint8_t hirsel_core_foreign_call(HirselCoreContext *, const void *call, void *args, void *out, uint64_t site);
 void hirsel_core_foreign_cleanup(HirselCoreContext *, void *value, const void *paths, uint64_t words);
-HirselCoreHostOutcome hirsel_core_protected_invoke(HirselCoreContext *, const void *, const void *, uint64_t, uint64_t,
-    const void *, const void *, uint64_t, void *, void *, void *, uint64_t);
 /* Typed decode: the limits in order, then the output slot. Returns the status. */
 uint8_t hirsel_core_data_decode(HirselCoreContext *, const void *witness, const void *bytes,
     uint64_t input, uint64_t depth, uint64_t nodes, uint64_t collection, uint64_t decoded,

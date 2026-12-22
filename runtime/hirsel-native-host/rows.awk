@@ -15,7 +15,7 @@ NR == FNR { exports[$1] = 1; next }
     slots[n++] = slot
 }
 END {
-    if (n != 535 || decodes != 1) exit 1
+    if (n != 534 || decodes != 1) exit 1
     print "const decode_row: u64 = " decode
     print "const addresses: Inline[u64," n "] = ["
     for (i = 0; i < n; ++i) print "    " slots[i] ","
