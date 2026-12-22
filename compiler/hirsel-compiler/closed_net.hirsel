@@ -1,6 +1,6 @@
 // Socket operations. An address crosses as its family, two words and a
 // port, and a deadline as a flag, its clock and its limit.
-type NetResult: plain + key = Opened | Halves | Rejoined
+type NetResult: plain + key = Opened | Accepted | Halves | Rejoined
 
 const HOST_SHORT: u64 = 8
 
@@ -10,10 +10,13 @@ fn net_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u1
     let (q, n) = check.intrinsic_member(m, f)?
     match (check.token_text(m, q), check.token_text(m, n)) {
         ("host", "connect") => Some((19, Opened)),
+        ("host", "accept") => Some((21, Accepted)),
         ("host", "recv_bounded") => Some((22, Opened)),
         ("host", "send_pair") => Some((23, Opened)),
         ("host", "resolve") => Some((40, Opened)),
         ("host", "connect_unix") => Some((106, Opened)),
+        ("host", "accept_unix") => Some((108, Opened)),
+        ("host", "accept_unix_raw") => Some((108, Opened)),
         ("host", "recv_ready") => Some((117, Opened)),
         ("net", "split") => Some((25, Halves)),
         ("net", "join") => Some((64, Rejoined)),
@@ -121,6 +124,75 @@ fn endpoint_words(
     Ok(())
 }
 
+// The inverse of `packed_parts`. The last part is the lowest.
+fn unpacked_parts(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ip: u32,
+    arm: u32,
+    from: u32,
+    word: u32,
+) -> Result[(), Issue] {
+    let (part, bits) = if arm == 0 {
+        (types.U8, 8u64)
+    } else {
+        (types.U16, 16u64)
+    }
+    let mask = literal(mut w, types.U64, (1u64 << bits) - 1)?
+    for k in 0u32 .. 4 {
+        let by = literal(mut w, types.U64, bits * int.widen(3 - k))?
+        let turned = combine(mut w, 14, types.U64, word, by)?
+        let low = combine(mut w, 7, types.U64, turned, mask)?
+        let (narrow, _) = try_narrow(mut w, low, part)?
+        let at = field_place(c, ids, mut w, ip, arm, from + k, part)?
+        write(mut w, at, narrow)
+    }
+    Ok(())
+}
+
+// An accepted socket and the address of its peer.
+fn accepted_socket(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    ok: u32,
+    out: HostOutcome,
+) -> Result[(), Issue] {
+    let pair = layout_fields(m, c, ok, 0)
+    if list.len(pair) != 2 || !endpoint_type(m, c, pair[1]) {
+        return Error(Layout(ok))
+    }
+    let base = field_place(c, ids, mut w, dst, 0, 0, ok)?
+    let socket = field_place(c, ids, mut w, base, 0, 0, types.U64)?
+    write(mut w, socket, out.value)
+    let peer = field_place(c, ids, mut w, base, 0, 1, pair[1])?
+    let ip = field_place(c, ids, mut w, peer, 0, 0, layout_fields(m, c, pair[1], 0)[0])?
+    // RESULT_ADDRESS answers the family, both words and the port last.
+    let (family, hi, lo, port) = (out.extra + 1, out.extra + 2, out.extra + 3, out.extra + 4)
+    let short = block(mut w)
+    let wide = block(mut w)
+    let done = block(mut w)
+    let v4 = literal(mut w, types.U8, 0)?
+    let test = binary(mut w, source.syntax.EQ, types.U8, family, v4)?
+    split(mut w, test, short, wide)
+    start(mut w, short, 0)
+    set_case(mut w, ip, 0)
+    unpacked_parts(c, ids, mut w, ip, 0, 0, lo)?
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, wide, 0)
+    set_case(mut w, ip, 1)
+    unpacked_parts(c, ids, mut w, ip, 1, 0, hi)?
+    unpacked_parts(c, ids, mut w, ip, 1, 4, lo)?
+    jump_to(mut w, done)
+    let number = field_place(c, ids, mut w, peer, 0, 1, types.U16)?
+    write(mut w, number, port)
+    Ok(())
+}
+
 // A TLS failure keeps its case in the low octet of the code and its
 // certificate, alert or setting in the next.
 fn tls_failure(
@@ -225,7 +297,12 @@ fn net_call(
     let mark = list.len(w.owned_text)
     let mut row: List[(u64, u32)] = ir.empty_list()
     host_arguments(m, c, ids, mut w, args, mut row)?
-    let out = host_request(mut w, host, row)?
+    let family = if shape == Accepted {
+        RESULT_ADDRESS
+    } else {
+        RESULT_WORDS
+    }
+    let out = host_row(mut w, host, row, family)?
     release_text(mut w, mark)
     let (dst, layout_row) = result_slot(c, ids, mut w, ty, output)?
     let halves = [(0u32, out.value), (1u32, out.extra)]
@@ -261,7 +338,11 @@ fn net_call(
     edge(mut w, done)
     start(mut w, good, 0)
     set_case(mut w, dst, 0)
-    answer_word(c, ids, mut w, dst, 0, ok, out.value)?
+    if shape == Accepted {
+        accepted_socket(m, c, ids, mut w, dst, ok, out)?
+    } else {
+        answer_word(c, ids, mut w, dst, 0, ok, out.value)?
+    }
     end(mut w, 64)
     edge(mut w, done)
     start(mut w, done, 0)
