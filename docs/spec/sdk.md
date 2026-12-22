@@ -1102,6 +1102,31 @@ expanded `keys` list (up to 64, optionally passing `Some(client.resume_at(c))`
 under a bound Caller) or a separate session sharing `credential.source`. See
 RUNNER-SPEC §3 "Wanted entry keys (`Hello` slot map)".
 
+A package that depends on yours cannot also be your dependency, so
+`client.granted_entry(code.describe(f))` cannot name its functions. Declare such an
+entry with the `client.remote_*_entry` builder of its kind (`compute`, `granted`,
+`transact`, `unrecovered` or `participating`):
+
+```text
+let manager = client.remote_module("local/manager", 1u32, "main")?
+let entry: client.Callee[Ask, Reply] = client.remote_granted_entry(
+    manager, "answer", Named(clone(manager), "Grants"), Waits)?
+```
+
+The builder derives the argument and result types from the `Callee` type and writes
+the identity that PROG-9 gives the target. `Named` is a type the other package
+declares and `Known(client.type_text::[T]())` is one yours can name. A malformed
+package, module or name returns `RemoteEntryError`. Whether the target exists with
+that header is known only to a package that sees both, so compare the two
+`client.entry_key` values in a test there. The builders cover plain entry functions,
+not instances of generic functions, `_via` definitions or functions marked `noalloc`.
+
+`client.remote_callee`, `remote_view_entry`, `remote_event_entry` and
+`remote_entry_key` take the identity bytes that generated bindings copy from a place
+manifest. They fail at construction unless `client.is_entry_identity` accepts the
+bytes, so a name without its parameters and result never reaches a call. Check bytes
+from outside the program with `is_entry_identity` first.
+
 A binding that cannot decide answers Close 1013 before Welcome or HTTP 503 at
 bind (RUNNER-SPEC §15.6, J2). It is not a credential failure (J5). The client
 reconnects with jittered backoff and asks the source for the next Hello. The

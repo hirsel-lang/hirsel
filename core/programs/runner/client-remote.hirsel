@@ -92,12 +92,411 @@ pub fn suffix_slot_get[K: shareable + send, V: shareable + send](
     }
 }
 
+pub type RemoteEntryError: shareable + send =
+    BadPackage(String)
+    | BadModule(String)
+    | BadName(String)
+    | NoSchema
+
+/// A module of a package this one cannot depend on.
+pub opaque type RemoteModule: shareable + send {
+    path: Bytes
+}
+
+/// The identity text of a type this package can name.
+pub opaque type TypeText: shareable + send {
+    text: Bytes
+}
+
+/// A type in a remote entry's header: one its own package declares, or one this package
+/// can name.
+pub type RemoteType: shareable + send = Named(RemoteModule, String) | Known(TypeText)
+
+/// Whether the remote function's header is marked `waits`.
+pub type RemoteWaits: shareable + send = Waits | Returns
+
+fn is_component(text: Bytes) -> bool {
+    if list.is_empty(text) || (text[0u64] >= b'0' && text[0u64] <= b'9') {
+        return false
+    }
+    for b in text {
+        if !(std.int.is_ascii_alnum(b) || b == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+fn is_package(name: String) -> bool {
+    let text = string.as_bytes(name)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(text) {
+        let b = text[i]
+        if b == b'/' {
+            if i == start {
+                return false
+            }
+            start = i + 1u64
+        } else if !(
+            (b >= b'a' && b <= b'z')
+                || (b >= b'0' && b <= b'9')
+                || b == b'_'
+                || b == b'-'
+                || b == b'.'
+        ) {
+            return false
+        }
+    }
+    is_component(list.slice(text, start, list.len(text)))
+}
+
+fn is_module(path: String) -> bool {
+    let text = string.as_bytes(path)
+    let mut start = 0u64
+    for i in 0u64 .. list.len(text) {
+        if text[i] == b'/' {
+            if !is_component(list.slice(text, start, i)) {
+                return false
+            }
+            start = i + 1u64
+        }
+    }
+    is_component(list.slice(text, start, list.len(text)))
+}
+
+/// Names `package` as its manifest does, unescaped, and `module` with `/` between components.
+/// Ex: `client.remote_module("local/app", 1u32, "main")?`
+pub fn remote_module(
+    package: String,
+    major: u32,
+    module: String,
+) -> Result[RemoteModule, RemoteEntryError] {
+    if !is_package(package) {
+        return Error(BadPackage(clone(package)))
+    }
+    if !is_module(module) {
+        return Error(BadModule(clone(module)))
+    }
+    let mut path: Bytes = list.new()
+    let digits = b"0123456789ABCDEF"
+    for b in string.as_bytes(package) {
+        if std.int.is_ascii_alnum(b) || b == b'_' {
+            list.push(mut path, b)
+        } else {
+            list.push(mut path, b'%')
+            list.push(mut path, digits[int.widen(b >> 4u8)])
+            list.push(mut path, digits[int.widen(b & 15u8)])
+        }
+    }
+    list.append(mut path, string.as_bytes("@\(major)/\(module)/"))
+    Ok(RemoteModule(path: take path))
+}
+
+fn type_witness[T](_value: T) {}
+
+pub fn type_text[T]() -> TypeText {
+    let witness: StaticFn[fn(T) -> ()] = code.describe(type_witness)
+    let identity = code.identity(witness)
+    let mut start = 0u64
+    while identity[start] != b'[' {
+        start += 1u64
+    }
+    let end = list.len(identity) - list.len(b"]($0)->()")
+    TypeText(text: clone(list.slice(identity, start + 1u64, end)))
+}
+
+fn put_type(mut out: Bytes, t: RemoteType) -> Result[(), RemoteEntryError] {
+    match t {
+        Known(known) => list.append(mut out, known.text),
+        Named(module, name) => {
+            if !is_component(string.as_bytes(name)) {
+                return Error(BadName(clone(name)))
+            }
+            list.append(mut out, module.path)
+            list.append(mut out, string.as_bytes(name))
+        },
+    }
+    Ok(())
+}
+
+fn header_start(module: RemoteModule, name: String) -> Result[Bytes, RemoteEntryError] {
+    if !is_component(string.as_bytes(name)) {
+        return Error(BadName(clone(name)))
+    }
+    let mut out: Bytes = b"\x03"
+    list.append(mut out, module.path)
+    list.append(mut out, string.as_bytes(name))
+    list.push(mut out, b'(')
+    Ok(take out)
+}
+
+fn header_end(mut out: Bytes, argument: TypeText, waits_mark: RemoteWaits, answer: TypeText) {
+    list.append(mut out, b"take")
+    if argument.text[0u64] != b'(' {
+        list.push(mut out, b' ')
+    }
+    list.append(mut out, argument.text)
+    list.push(mut out, b')')
+    if let Waits = waits_mark {
+        list.append(mut out, b"waits")
+    }
+    list.append(mut out, b"->")
+    list.append(mut out, answer.text)
+}
+
+fn declared_callee[A: codec, R: codec](
+    identity: Bytes,
+    kind: runner.Kind,
+    recovery: Option[runner.Recovery],
+) -> Result[Callee[A, R], RemoteEntryError] {
+    let args: std.codec.Codec[A] = std.codec.of()
+    let reply: std.codec.Codec[R] = std.codec.of()
+    let args_fp = std.codec.schema_fingerprint(args) ?=> |_| NoSchema
+    let result_fp = std.codec.schema_fingerprint(reply) ?=> |_| NoSchema
+    Ok(remote_callee(identity, args_fp, result_fp, kind, recovery))
+}
+
+/// `compute_entry` for a function this package cannot name. The key equals the one the
+/// target's own package computes for `fn name(take A) -> Result[R, Capacity]`.
+pub fn remote_compute_entry[A: codec, R: codec](
+    module: RemoteModule,
+    name: String,
+) -> Result[Callee[A, R], RemoteEntryError] {
+    let mut out = header_start(module, name)?
+    header_end(mut out, type_text::[A](), Returns, type_text::[Result[R, Capacity]]())
+    declared_callee(out, Compute, None)
+}
+
+/// `granted_entry` for a function this package cannot name. `grants` is the type of its first
+/// parameter.
+pub fn remote_granted_entry[A: codec, R: codec](
+    module: RemoteModule,
+    name: String,
+    grants: RemoteType,
+    waits_mark: RemoteWaits,
+) -> Result[Callee[A, R], RemoteEntryError] {
+    let mut out = header_start(module, name)?
+    put_type(mut out, grants)?
+    list.push(mut out, b',')
+    list.append(mut out, type_text::[runner.Caller]().text)
+    list.push(mut out, b',')
+    header_end(mut out, type_text::[A](), waits_mark, type_text::[Result[R, Capacity]]())
+    declared_callee(out, Granted, None)
+}
+
+fn transaction_witness(_tx: store.Tx) {}
+
+// A scoped type is no type argument, so its text comes from a header that names it.
+fn transaction_text() -> Bytes {
+    let witness = code.describe(transaction_witness)
+    let identity = code.identity(witness)
+    let mut start = 0u64
+    while identity[start] != b'(' {
+        start += 1u64
+    }
+    clone(list.slice(identity, start + 1u64, list.len(identity) - list.len(b")->()")))
+}
+
+fn transact_start(
+    module: RemoteModule,
+    name: String,
+    handles: RemoteType,
+) -> Result[Bytes, RemoteEntryError] {
+    let mut out = header_start(module, name)?
+    list.append(mut out, b"mut ")
+    list.append(mut out, transaction_text())
+    list.push(mut out, b',')
+    put_type(mut out, handles)?
+    list.push(mut out, b',')
+    list.append(mut out, type_text::[runner.Caller]().text)
+    list.push(mut out, b',')
+    Ok(take out)
+}
+
+/// `transact_entry` for a function this package cannot name. `handles` is the type of its
+/// second parameter.
+pub fn remote_transact_entry[A: codec, R: codec, E: codec](
+    module: RemoteModule,
+    name: String,
+    handles: RemoteType,
+) -> Result[Callee[A, Result[R, E]], RemoteEntryError] {
+    let mut out = transact_start(module, name, handles)?
+    header_end(mut out, type_text::[A](), Returns, type_text::[Result[R, E]]())
+    declared_callee(out, Transact, Some(Recovered))
+}
+
+/// `unrecovered_entry` for a function this package cannot name.
+pub fn remote_unrecovered_entry[A: codec, R: codec, E: codec](
+    module: RemoteModule,
+    name: String,
+    handles: RemoteType,
+) -> Result[Callee[A, Result[R, E]], RemoteEntryError] {
+    let mut out = transact_start(module, name, handles)?
+    header_end(mut out, type_text::[A](), Returns, type_text::[Result[R, E]]())
+    declared_callee(out, Transact, Some(Unrecovered))
+}
+
+/// `participating_entry` for a function this package cannot name. `shared` is the type of the
+/// parameter before the argument.
+pub fn remote_participating_entry[A: codec, R: codec, E: codec](
+    module: RemoteModule,
+    name: String,
+    handles: RemoteType,
+    shared: RemoteType,
+) -> Result[Callee[A, Result[R, E]], RemoteEntryError] {
+    let mut out = transact_start(module, name, handles)?
+    list.append(mut out, b"u64,")
+    put_type(mut out, shared)?
+    list.push(mut out, b',')
+    header_end(mut out, type_text::[A](), Returns, type_text::[Result[R, E]]())
+    declared_callee(out, Transact, Some(Participating))
+}
+
+fn is_escaped(text: Bytes) -> bool {
+    let mut i = 0u64
+    while i < list.len(text) {
+        let b = text[i]
+        if b == b'%' {
+            if i + 2u64 >= list.len(text) {
+                return false
+            }
+            for at in [i + 1u64, i + 2u64] {
+                let h = text[at]
+                if !((h >= b'0' && h <= b'9') || (h >= b'A' && h <= b'F')) {
+                    return false
+                }
+            }
+            i += 3u64
+        } else if std.int.is_ascii_alnum(b) || b == b'_' {
+            i += 1u64
+        } else {
+            return false
+        }
+    }
+    !list.is_empty(text)
+}
+
+// The end of the bracketed group that opens at `at`, or None when it never closes. The `>` of
+// an arrow closes nothing.
+fn group_end(text: Bytes, at: u64) -> Option[u64] {
+    let mut open: Bytes = list.new()
+    for i in at .. list.len(text) {
+        match text[i] {
+            b'(' => list.push(mut open, b')'),
+            b'[' => list.push(mut open, b']'),
+            b'{' => list.push(mut open, b'}'),
+            b')' | b']' | b'}' => {
+                if list.pop(mut open) != Some(text[i]) {
+                    return None
+                }
+                if list.is_empty(open) {
+                    return Some(i + 1u64)
+                }
+            },
+            _ => (),
+        }
+    }
+    None
+}
+
+/// Whether `identity` is a whole PROG-9 function identity: version, package, module, name,
+/// parameters and result. A name alone is not. It cannot tell a wrong type from a right one;
+/// the `remote_*_entry` builders derive the types instead.
+pub fn is_entry_identity(identity: Bytes) -> bool {
+    let n = list.len(identity)
+    if n == 0u64 || identity[0u64] != 3u8 {
+        return false
+    }
+    for i in 1u64 .. n {
+        if identity[i] < b' ' || identity[i] > b'~' {
+            return false
+        }
+    }
+    let mut at = 1u64
+    while at < n && identity[at] != b'@' {
+        at += 1u64
+    }
+    if !is_escaped(list.slice(identity, 1u64, at)) {
+        return false
+    }
+    at += 1u64
+    let major = at
+    while at < n && identity[at] >= b'0' && identity[at] <= b'9' {
+        at += 1u64
+    }
+    if at == major || at >= n || identity[at] != b'/' {
+        return false
+    }
+    if identity[major] == b'0' && at != major + 1u64 {
+        return false
+    }
+    let mut parts = 0u64
+    while at < n && identity[at] == b'/' {
+        let start = at + 1u64
+        at = start
+        while at < n && identity[at] != b'/' && identity[at] != b'[' && identity[at] != b'(' {
+            at += 1u64
+        }
+        if !is_escaped(list.slice(identity, start, at)) {
+            return false
+        }
+        parts += 1u64
+    }
+    if parts < 2u64 {
+        return false
+    }
+    for open in [b'[', b'{'] {
+        if at < n && identity[at] == open {
+            let Some(end) = group_end(identity, at) else {
+                return false
+            }
+            at = end
+        }
+    }
+    if at >= n || identity[at] != b'(' {
+        return false
+    }
+    let Some(end) = group_end(identity, at) else {
+        return false
+    }
+    at = end
+    let mut arrow = 0u64
+    for mark in [b"->", b"waits->", b"noalloc->", b"waits noalloc->"] {
+        if list.starts_with(list.slice(identity, at, n), mark) {
+            arrow = list.len(mark)
+        }
+    }
+    if arrow == 0u64 || at + arrow == n {
+        return false
+    }
+    at += arrow
+    while at < n {
+        let b = identity[at]
+        if b == b'(' || b == b'[' || b == b'{' {
+            let Some(end) = group_end(identity, at) else {
+                return false
+            }
+            at = end
+        } else if b == b')' || b == b']' || b == b'}' {
+            return false
+        } else {
+            at += 1u64
+        }
+    }
+    true
+}
+
+/// The key of an entry whose whole identity a place manifest gives. Like every function here
+/// that takes identity bytes, it fails when `is_entry_identity` refuses them.
 pub fn remote_entry_key(
     identity: Bytes,
     args_fp: u64,
     result_fp: u64,
     recovery: Option[runner.Recovery],
 ) -> Bytes {
+    if !is_entry_identity(identity) {
+        fail("client: a remote entry needs its whole identity, not a name")
+    }
     runner.entry_key(view identity, args_fp, result_fp, recovery)
 }
 
@@ -108,7 +507,7 @@ pub fn remote_callee[A: codec, R: codec](
     kind: runner.Kind,
     recovery: Option[runner.Recovery],
 ) -> Callee[A, R] {
-    let key = runner.entry_key(view identity, args_fp, result_fp, recovery)
+    let key = remote_entry_key(identity, args_fp, result_fp, recovery)
     Callee(
         key: take key,
         kind,
@@ -124,7 +523,7 @@ pub fn remote_view_entry[A: codec, R: codec](
     result_fp: u64,
     take row_checks: List[runner.RowCheck],
 ) -> ViewEntry[A, R] {
-    let key = runner.entry_key(view identity, args_fp, result_fp, None)
+    let key = remote_entry_key(identity, args_fp, result_fp, None)
     ViewEntry(
         callee: Callee(
             key: take key,
@@ -143,7 +542,7 @@ pub fn remote_event_entry[K: codec, R: codec, P: codec](
     result_fp: u64,
     take row_checks: List[runner.RowCheck],
 ) -> EventEntry[K, R, P] {
-    let key = runner.entry_key(view identity, args_fp, result_fp, None)
+    let key = remote_entry_key(identity, args_fp, result_fp, None)
     EventEntry(
         callee: Callee(
             key: take key,
