@@ -726,6 +726,8 @@ the store beside `STORE`, with the commit record of each `git` source the lock n
 rename it into place. `STORE` must be absent or an empty
 directory; import never merges into or replaces a store that holds anything. Any refusal
 leaves `STORE` as it was.
+`STORE` may be relative or absolute. It must lie under the working directory or the user cache
+directory, the two places the command can write.
 
 | Exit | Meaning |
 |---|---|
@@ -1663,6 +1665,7 @@ The [add command](cli.md#adding-a-dependency) accepts archive URLs, Git sources,
 local `.hpkg` files, store roots, bare toolchain identities, listed member
 directories and scoped registry names (optionally qualified by major or exact
 version). A store root must be present. A toolchain identity must be supplied.
+`core@1` is refused because every package already has it.
 These two forms and listed members fetch nothing. An archive inside the workspace
 is bound by its path from the manifest (`archive`), its read confined to the workspace. An
 archive outside the workspace is verified, its entries put in the package store, and its

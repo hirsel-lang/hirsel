@@ -57,21 +57,26 @@ fn loaded_workspace(ws: pkg_resolve.DepWorkspace) -> Result[LoadedWorkspace, Str
     ))
 }
 
-fn load_store_entry(
-    d: Dir,
-    store_rel: String,
-    root: Inline[u8, 32],
-) -> Result[Option[DecodedContent], String] waits {
-    let hex = hex_of(root)
-    let shard = clone(string.slice(hex, 0, 2))
-    let rest = clone(string.slice(hex, 2, 64))
-    let entry_rel = join_rel(join_rel(store_rel, shard), rest)
-    let raw_opt = read_optional_regular(d, entry_rel, CONTENT_LIMIT)?
-    let Some(take raw) = take raw_opt else {
-        return Ok(None)
+/// The directory that may write the package store at `given`, and the store's path beneath it.
+fn store_place(d: Dir, given: String) -> Result[(Dir, String), String] waits {
+    let text = match string.strip_suffix(given, "/") {
+        Some(rest) if !string.is_empty(rest) => clone(rest),
+        _ => clone(given),
     }
-    let decoded = decode_content(take raw, root)?
-    Ok(Some(take decoded))
+    let (base, path) = if string.starts_with(text, "/") {
+        let Some(place) = prepared_run.writable_place(d, text)? else {
+            return Error(
+                "a new package store must be under the working directory or the user cache root",
+            )
+        }
+        place
+    } else {
+        (d, take text)
+    }
+    let Some(below) = norm_dir_rel(path) else {
+        return Error("path must stay under its writable directory")
+    }
+    Ok((base, take below))
 }
 
 fn admit_archive_into_pool(
@@ -115,7 +120,7 @@ fn resolve_published_pool(
     d: Dir,
     ws: LoadedWorkspace,
     rows: List[source.lock.LockRow],
-    store_rel: Option[String],
+    store: Option[Dir],
     libraries_rel: Option[String],
 ) -> Result[(List[(Inline[u8, 32], DecodedContent)], Map[String, u64]), String] waits {
     let mut pool_list: List[(Inline[u8, 32], DecodedContent)] = list.new()
@@ -157,11 +162,6 @@ fn resolve_published_pool(
         }
         if let Published(loc) = view row.kind {
             if let Git(..) = view loc {
-                let store = if let Some(path) = view store_rel {
-                    Some(open_or_create_parent(d, path, false)?)
-                } else {
-                    None
-                }
                 pkg_git.require_record(store, loc, root)?
             }
         }
@@ -173,15 +173,14 @@ fn resolve_published_pool(
             }
             continue
         }
-        let Some(sdir) = store_rel else {
-            return Error(
-                "\(row.id) \(root_display(root)) is not in any local archive; pass --package-store DIR (relative to cwd under Dir=.)",
-            )
+        let loaded = if let Some(dir) = store {
+            pkg_archive_core.store_read(dir, root)?
+        } else {
+            None
         }
-        let loaded = load_store_entry(d, sdir, root)?
         let Some(take content) = take loaded else {
             return Error(
-                "\(row.id) \(root_display(root)) is not in package store \(sdir) and cannot be fetched offline",
+                "\(row.id) \(root_display(root)) is not in any local archive or package store; pass --package-store DIR",
             )
         }
         if content.id != row.id {
@@ -274,11 +273,11 @@ pub fn serve_vendor_import(
     }
     let ws_opt = match load_workspace_at(d, dir_given) {
         Ok(take w) => take w,
-        Error(take msg) => return render.Output(status: 1, out: "", err: "hirsel: \(msg)\n"),
+        Error(take msg) => return render.Output(status: 2, out: "", err: "hirsel: \(msg)\n"),
     }
     let Some(take ws) = take ws_opt else {
         return render.Output(
-            status: 1,
+            status: 2,
             out: "",
             err: "hirsel: \(dir_given) has no workspace manifest\n",
         )
@@ -286,27 +285,37 @@ pub fn serve_vendor_import(
     let lock_rel = join_rel(ws.root_rel, "hirsel.lock")
     let lock_opt = match read_optional_regular(d, lock_rel, source.hdata.limits().bytes) {
         Ok(take r) => take r,
-        Error(take msg) => return render.Output(status: 1, out: "", err: "hirsel: \(msg)\n"),
+        Error(take msg) => return render.Output(status: 2, out: "", err: "hirsel: \(msg)\n"),
     }
     let Some(take lock_bytes) = take lock_opt else {
         return render.Output(
-            status: 1,
+            status: 2,
             out: "",
             err: "hirsel: vendor import requires hirsel.lock; vendor info reports the cache skip\n",
         )
     }
     let Some(archive_rel) = norm_file_rel(archive_given) else {
         return render.Output(
-            status: 1,
+            status: 2,
             out: "",
             err: "hirsel: vendor import \(archive_given): path must be relative to the current working directory (Dir=.)\n",
         )
     }
-    let Some((store_parent, store_leaf)) = split_rel_file(store_given) else {
-        return render.Output(
-            status: 1,
+    let (store_base, store_path) = match store_place(d, store_given) {
+        Ok(take place) => take place,
+        Error(
+            take why,
+        ) => return render.Output(
+            status: 2,
             out: "",
-            err: "hirsel: --package-store \(store_given): path must be relative to the current working directory (Dir=.)\n",
+            err: "hirsel: --package-store \(store_given): \(why)\n",
+        ),
+    }
+    let Some((store_parent, store_leaf)) = split_rel_file(store_path) else {
+        return render.Output(
+            status: 2,
+            out: "",
+            err: "hirsel: --package-store \(store_given): needs a directory name\n",
         )
     }
     let arc_stat = match host.stat(d, archive_rel) {
@@ -321,7 +330,7 @@ pub fn serve_vendor_import(
         Error(
             e,
         ) => return render.Output(
-            status: 1,
+            status: 2,
             out: "",
             err: "hirsel: vendor import \(archive_given): \(io_err_msg(e))\n",
         ),
@@ -344,7 +353,7 @@ pub fn serve_vendor_import(
     let mut arc_raw: Bytes = list.new()
     if let Error(_) = std.file.read_bounded(d, mut arc_raw, archive_rel, ARCHIVE_LIMIT) {
         return render.Output(
-            status: 1,
+            status: 2,
             out: "",
             err: "hirsel: vendor import \(archive_given): cannot read archive\n",
         )
@@ -370,7 +379,7 @@ pub fn serve_vendor_import(
     }
     let rows = match source.lock.read(lock_bytes) {
         Ok(take r) => take r,
-        Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+        Error(take why) => return render.Output(status: 2, out: "", err: "hirsel: \(why)\n"),
     }
     let mut git_records: List[(String, Inline[u8, 32])] = list.new()
     for row in rows {
@@ -388,7 +397,7 @@ pub fn serve_vendor_import(
     if let Error(
         take why,
     ) = materialize_store_dir(
-        d,
+        store_base,
         store_parent,
         store_leaf,
         true,
@@ -396,7 +405,7 @@ pub fn serve_vendor_import(
         take git_records,
     ) {
         return render.Output(
-            status: 1,
+            status: 2,
             out: "",
             err: "hirsel: --package-store \(store_given): \(why)\n",
         )
@@ -526,16 +535,9 @@ pub fn serve_vendor_export(
         Ok(take r) => take r,
         Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
-    let store_rel: Option[String] = match store_opt {
-        Some(s) => match norm_dir_rel(s) {
-            Some(take r) => Some(take r),
-            None => return render.Output(
-                status: 1,
-                out: "",
-                err: "hirsel: --package-store \(s): path must be relative to the current working directory (Dir=.)\n",
-            ),
-        },
-        None => None,
+    let store = match pack_open_store_readonly(store_opt) {
+        Ok(found) => found,
+        Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
     let libraries_rel: Option[String] = match libraries_opt {
         Some(l) => match norm_dir_rel(l) {
@@ -551,7 +553,7 @@ pub fn serve_vendor_export(
     let (
         take pool_list,
         take pool_idx,
-    ) = match resolve_published_pool(d, ws, rows, store_rel, libraries_rel) {
+    ) = match resolve_published_pool(d, ws, rows, store, libraries_rel) {
         Ok(take res) => take res,
         Error(take why) => return render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
