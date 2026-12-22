@@ -701,23 +701,21 @@ fn pair(
 
 /// A direct map's block: its rows of `stride` after the header, each its key
 /// slot, its value at `value_at` and its hash word at `hash`, then its
-/// buckets at `buckets`.
+/// buckets of `width` bytes at `buckets`.
 type Packed {
     block: u32,
     stride: u64,
     value_at: u64,
     hash: u64,
     buckets: u64,
+    width: u64,
     mask: u64,
     key: u32,
     value: u32,
 }
 
-const TABLE_HEADER: u64 = 40
-
-/// Open the block of a direct map of `n` pairs behind the slot at `at`: its
-/// header of data address, count, capacity, index size and removed count,
-/// then rows and buckets for `row` to fill.
+/// Open the native map block (`source.plan.MAP_HEADER`) of `n` pairs behind
+/// the slot at `at`, with rows and buckets for `row` to fill.
 fn table(
     mut out: Built,
     admit: scoped fn(u64) -> bool,
@@ -742,8 +740,15 @@ fn table(
     let Some(rows) = int.checked_mul(n, stride) else {
         return Error(())
     }
-    let buckets = TABLE_HEADER + rows
-    let Some(physical) = int.checked_add(buckets, index * 16) else {
+    let width: u64 = if index <= source.plan.MAP_COMPACT_INDEX {
+        4
+    } else {
+        8
+    }
+    let Some(buckets) = int.checked_add(source.plan.MAP_HEADER, rows) else {
+        return Error(())
+    }
+    let Some(physical) = int.checked_add(buckets, 2 * index * width) else {
         return Error(())
     }
     let Some(charge) = meter.seq(n, k.logical + v.logical + 16) else {
@@ -753,21 +758,32 @@ fn table(
         return Error(())
     }
     let b = last(out)
-    out.blocks[int.widen::[u32, u64](b)].base = TABLE_HEADER
+    out.blocks[int.widen::[u32, u64](b)].base = source.plan.MAP_HEADER
     let head = Place(block: b, offset: 0)
     word(mut out, offset(head, 8), 8, n)
     word(mut out, offset(head, 16), 8, n)
     word(mut out, offset(head, 24), 8, index)
+    word(mut out, offset(head, 40), 8, n)
     Ok(Packed(
         block: b,
         stride: stride,
         value_at: k.size,
         hash: k.size + v.size,
         buckets: buckets,
+        width: width,
         mask: 2 * index - 1,
         key: key,
         value: value,
     ))
+}
+
+/// Whether the `width` bytes of block `b` at `at` are zero.
+fn vacant(out: Built, b: u64, at: u64, width: u64) -> bool {
+    if width == 4 {
+        list.word_le::[u32](out.blocks[b].bytes, at) == 0
+    } else {
+        list.word_le::[u64](out.blocks[b].bytes, at) == 0
+    }
 }
 
 /// Pair `i` of a direct map: its bucket, linearly probed from its hash, its
@@ -785,14 +801,15 @@ fn row(
 ) -> Result[Target, ()] {
     let pair_id = source.hdata.child(doc, id, int.narrow(i))
     let name = decoded(doc, source.hdata.child(doc, pair_id, 0))
-    let h = hash(key, name)
+    let h = hash(key, name) | source.plan.MAP_LIVE_ROW
     let b: u64 = int.widen(x.block)
     let mut slot = h & x.mask
-    while list.word_le::[u64](out.blocks[b].bytes, x.buckets + slot * 8) != 0 {
+    while !vacant(out, b, x.buckets + slot * x.width, x.width) {
         slot = (slot + 1) & x.mask
     }
-    word(mut out, Place(block: x.block, offset: x.buckets + slot * 8), 8, i + 1)
-    let entry = Place(block: x.block, offset: TABLE_HEADER + i * x.stride)
+    let bucket = Place(block: x.block, offset: x.buckets + slot * x.width)
+    word(mut out, bucket, x.width, (h ^ (h & x.mask)) | (i + 1))
+    let entry = Place(block: x.block, offset: source.plan.MAP_HEADER + i * x.stride)
     word(mut out, offset(entry, x.hash), 8, h)
     if !text_at(mut out, admit, p, entry, x.key, name) {
         return Error(())
