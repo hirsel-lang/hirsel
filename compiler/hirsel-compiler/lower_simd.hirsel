@@ -70,26 +70,6 @@ fn unpack_lanes(
     out
 }
 
-fn invert_vector(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
-    let mask = constant(mut l, 18446744073709551615)
-    let mut out: List[ir.ValueId] = ir.empty_list()
-    for x in xs {
-        let word = wrap(mut l, ir.BitXor, x, mask)
-        ir.push(mut out, word)
-    }
-    out
-}
-
-fn lane_repeat(lane_bits: u64) -> u64 {
-    if lane_bits == 8 {
-        0x0101010101010101u64
-    } else if lane_bits == 16 {
-        0x0001000100010001u64
-    } else {
-        0x0000000100000001u64
-    }
-}
-
 fn vector_binary(
     mut l: Lower,
     shape: types.VectorLayout,
@@ -97,70 +77,15 @@ fn vector_binary(
     xs: List[ir.ValueId],
     ys: List[ir.ValueId],
 ) -> List[ir.ValueId] {
-    if whole_lanes(shape) {
-        if let Some(take whole) = vector_operator(mut l, shape, op, xs, ys) {
-            return take whole
-        }
+    if let Some(take whole) = vector_operator(mut l, shape, op, xs, ys) {
+        return take whole
     }
+    l.unwind = true
     let mut out: List[ir.ValueId] = ir.empty_list()
-    if op == source.syntax.SHL || op == source.syntax.SHR {
-        let is_shl = op == source.syntax.SHL
-        let lane_bits = types.width(shape.lane)
-        let shift_op = if is_shl {
-            ir.Shl
-        } else {
-            ir.Shr
-        }
-        if shape.alignment < 8 && (is_shl || !types.is_signed(shape.lane)) {
-            let repeat = lane_repeat(lane_bits)
-            let lane_mask = (1u64 << lane_bits) - 1
-            if let Some(k) = const_bits(l, ys[0]) && k < lane_bits {
-                if k == 0 {
-                    return ir.dup(xs)
-                }
-                l.unwind = true
-                let keep = if is_shl {
-                    lane_mask - ((1u64 << k) - 1)
-                } else {
-                    (1u64 << (lane_bits - k)) - 1
-                }
-                let word_mask = constant(mut l, keep * repeat)
-                for x in xs {
-                    let s = constant(mut l, k)
-                    let shifted = binary_op(mut l, shift_op, types.U64, x, s)
-                    ir.push(mut out, wrap(mut l, ir.BitAnd, shifted, word_mask))
-                }
-                return out
-            }
-            l.unwind = true
-            let full = constant(mut l, lane_mask)
-            let checked = arithmetic(mut l, op, shape.lane, full, ys[0])
-            let keep = if types.is_signed(shape.lane) {
-                wrap(mut l, ir.BitAnd, checked, full)
-            } else {
-                checked
-            }
-            let rep = constant(mut l, repeat)
-            let word_mask = wrap(mut l, ir.Mul, keep, rep)
-            for x in xs {
-                let shifted = binary_op(mut l, shift_op, types.U64, x, ys[0])
-                ir.push(mut out, wrap(mut l, ir.BitAnd, shifted, word_mask))
-            }
-            return out
-        }
-        l.unwind = true
-        let items = unpack_lanes(mut l, shape, xs)
-        for x in items {
-            let item = arithmetic(mut l, op, shape.lane, x, ys[0])
-            ir.push(mut out, item)
-        }
-        return pack_lanes(mut l, shape, out)
+    for x in unpack_lanes(mut l, shape, xs) {
+        ir.push(mut out, arithmetic(mut l, op, shape.lane, x, ys[0]))
     }
-    for i in 0u64 .. list.len(xs) {
-        let word = wrap(mut l, binary_inst(op), xs[i], ys[i])
-        ir.push(mut out, word)
-    }
-    out
+    pack_lanes(mut l, shape, out)
 }
 
 fn compound(mut l: Lower, c: check.Checked, p: Place, t: u32, op: u8, rhs: List[ir.ValueId]) {
@@ -345,31 +270,6 @@ fn lane_access(
     Ok(Some(ir.empty_list()))
 }
 
-// Integer lanes of one and two bytes compute on packed words.
-fn packed_operation(op: String, lane: u32) -> Option[String] {
-    if types.is_float(lane) || types.width(lane) > 16 {
-        return None
-    }
-    let size = types.width(lane) / 8
-    match op {
-        "eq" => by_width(size, "pcmpeqb8", "pcmpeqw8"),
-        "wrapping_add" => by_width(size, "paddb8", "paddw8"),
-        "wrapping_sub" => by_width(size, "psubb8", "psubw8"),
-        "saturating_sub" if !types.is_signed(lane) => by_width(size, "psubusb8", "psubusw8"),
-        "lt" if lane == types.U8 => Some("pltub8"),
-        "madd_i16" => Some("pmaddwd8"),
-        _ => None,
-    }
-}
-
-fn by_width(size: u64, take b: String, take w: String) -> Option[String] {
-    if size == 1 {
-        Some(take b)
-    } else {
-        Some(take w)
-    }
-}
-
 // Every output byte names its input byte, so each half of the result gathers the bytes
 // it takes from each half of the inputs.
 fn shuffle_words(
@@ -403,8 +303,7 @@ fn shuffle_words(
             ir.push(mut out, words[from[at + 8] / 8])
             continue
         }
-        let mut lo: Option[ir.ValueId] = None
-        let mut hi: Option[ir.ValueId] = None
+        let mut found: List[ir.ValueId] = ir.empty_list()
         for chunk in 0u64 .. list.len(words) / 2 {
             let mut picks: Inline[u64, 2] = [18446744073709551615; 2]
             let mut any = false
@@ -418,28 +317,18 @@ fn shuffle_words(
             if !any {
                 continue
             }
-            let left = constant(mut l, picks[0])
-            let right = constant(mut l, picks[1])
-            let pair = runtime(
-                mut l,
-                "swizzle16",
-                [words[2 * chunk], words[2 * chunk + 1], left, right],
-                2,
-                false,
-            )
-            lo = Some(joined(mut l, lo, pair[0]))
-            hi = Some(joined(mut l, hi, pair[1]))
+            let index: List[ir.ValueId] = [constant(mut l, picks[0]), constant(mut l, picks[1])]
+            let part = vector2(mut l, "pick_i8", slice(words, 2 * chunk, 2), index)
+            found = if list.is_empty(found) {
+                part
+            } else {
+                vector2(mut l, "or", found, part)
+            }
         }
-        if let Some(x) = lo {
-            ir.push(mut out, x)
-        } else {
-            ir.push(mut out, constant(mut l, 0))
+        if list.is_empty(found) {
+            zeros(mut l, 2, mut found)
         }
-        if let Some(x) = hi {
-            ir.push(mut out, x)
-        } else {
-            ir.push(mut out, constant(mut l, 0))
-        }
+        ir.extend(mut out, found)
     }
     out
 }
@@ -451,7 +340,7 @@ fn byte_lookup(mut l: Lower, operands: List[List[ir.ValueId]]) -> List[ir.ValueI
     let index = view operands[1]
     let mut lanes: List[u64] = ir.empty_list()
     for word in index {
-        if let Some(k) = const_bits(l, word) {
+        if let Some(k) = const_value(l, word) {
             for i in 0u64 .. 8 {
                 let at = (k >> (8 * i)) & 255
                 ir.push(
@@ -471,63 +360,82 @@ fn byte_lookup(mut l: Lower, operands: List[List[ir.ValueId]]) -> List[ir.ValueI
     }
     let mut out: List[ir.ValueId] = ir.empty_list()
     for half in 0u64 .. list.len(index) / 2 {
-        let mut lo = index[2 * half]
-        let mut hi = index[2 * half + 1]
-        let mut pair = runtime(mut l, "swizzle16", [table[0], table[1], lo, hi], 2, false)
-        for chunk in 1u64 .. list.len(table) / 2 {
-            let step = constant(mut l, 0x1010101010101010u64)
-            lo = one(runtime2(mut l, "psubb8", lo, step, 1, false))
-            hi = one(runtime2(mut l, "psubb8", hi, step, 1, false))
-            let next = runtime(
-                mut l,
-                "swizzle16",
-                [table[2 * chunk], table[2 * chunk + 1], lo, hi],
-                2,
-                false,
-            )
-            pair = [
-                wrap(mut l, ir.BitOr, pair[0], next[0]),
-                wrap(mut l, ir.BitOr, pair[1], next[1]),
-            ]
+        let whole: List[ir.ValueId] = [index[2 * half], index[2 * half + 1]]
+        let may = byte_bits(l, whole[0]) | byte_bits(l, whole[1])
+        let mut found: List[ir.ValueId] = ir.empty_list()
+        for chunk in 0u64 .. list.len(table) / 2 {
+            // An index below this part of the table wraps past 127.
+            let name = if may < 16 * (chunk + 1) {
+                "pick_i8"
+            } else {
+                "look_i8"
+            }
+            let mut at = ir.dup(whole)
+            if chunk != 0 {
+                let base = constant(mut l, 16 * chunk * lane_repeat(8))
+                at = vector2(mut l, "sub_i8", whole, [base, base])
+            }
+            let part = vector2(mut l, name, slice(table, 2 * chunk, 2), at)
+            found = if chunk == 0 {
+                part
+            } else {
+                vector2(mut l, "or", found, part)
+            }
         }
-        ir.push(mut out, pair[0])
-        ir.push(mut out, pair[1])
+        ir.extend(mut out, found)
     }
     out
 }
 
-fn joined(mut l: Lower, old: Option[ir.ValueId], x: ir.ValueId) -> ir.ValueId {
-    match old {
-        Some(o) => wrap(mut l, ir.BitOr, o, x),
-        None => x,
+// The bits that any byte of `x` can have, all of them unless a constant masks it.
+fn byte_bits(l: Lower, x: ir.ValueId) -> u64 {
+    let word = if let Some(k) = const_value(l, x) {
+        k
+    } else {
+        masked_bits(l, x)
     }
+    let mut all = 0u64
+    for i in 0u64 .. 8 {
+        all = all | ((word >> (8 * i)) & 255)
+    }
+    all
 }
 
-fn byte_bitmask(mut l: Lower, packet: List[ir.ValueId]) -> ir.ValueId {
-    if list.len(packet) == 2 {
-        return one(runtime2(mut l, "pmovmskb16", packet[0], packet[1], 1, false))
+fn masked_bits(l: Lower, x: ir.ValueId) -> u64 {
+    let any = 18446744073709551615u64
+    let Some(cur) = l.cur else {
+        return any
     }
-    if list.len(packet) == 4 {
-        let lo = one(runtime2(mut l, "pmovmskb16", packet[0], packet[1], 1, false))
-        let hi = one(runtime2(mut l, "pmovmskb16", packet[2], packet[3], 1, false))
-        let up = constant(mut l, 16)
-        let part = binary_op(mut l, ir.Shl, types.U64, hi, up)
-        return wrap(mut l, ir.BitOr, lo, part)
+    let insts = view l.drafts[int.widen(cur)].insts
+    let mut i = list.len(insts)
+    while i > 0 {
+        i -= 1
+        let ir.Call(call: id) = insts[i] else {
+            continue
+        }
+        let row = l.calls[int.widen(id.id)]
+        for j in 0u64 .. int.widen(row.results.len) {
+            if l.pool[int.widen(row.results.start) + j] != x {
+                continue
+            }
+            let ir.Runtime(r) = row.callee else {
+                return any
+            }
+            if ir.slice_text(l.spelling, int.widen(r.start), ir.end(r)) != "v128_and" {
+                return any
+            }
+            let mut bits = any
+            for side in 0u64 .. 2 {
+                if let ir.ByValue(v) = l.args[int.widen(row.args.start) + 2 * side + j] {
+                    if let Some(k) = const_value(l, v) {
+                        bits = bits & k
+                    }
+                }
+            }
+            return bits
+        }
     }
-    let high = constant(mut l, 0x8080808080808080u64)
-    // The eight multiplier bits place bit 7 of byte i at bit 56+i.
-    let gather = constant(mut l, 0x0002040810204081u64)
-    let down = constant(mut l, 56)
-    let mut mask = constant(mut l, 0)
-    for i in 0u64 .. list.len(packet) {
-        let flags = wrap(mut l, ir.BitAnd, packet[i], high)
-        let product = wrap(mut l, ir.Mul, flags, gather)
-        let bits = binary_op(mut l, ir.Shr, types.U64, product, down)
-        let up = constant(mut l, 8 * i)
-        let part = binary_op(mut l, ir.Shl, types.U64, bits, up)
-        mask = wrap(mut l, ir.BitOr, mask, part)
-    }
-    mask
+    any
 }
 
 fn packet_call(
@@ -629,22 +537,19 @@ fn packet_call(
             }
         }
     }
-    let (size, word_op) = match types.simd_parts(c.tys, input) {
-        Some(
-            (lane, count),
-        ) => (types.vector_layout(lane, count).alignment, packed_operation(op, lane)),
-        None => (8u64, None),
+    let size = match types.simd_parts(c.tys, input) {
+        Some((lane, count)) => types.vector_layout(lane, count).alignment,
+        None => 8u64,
     }
     let input_lane = match types.simd_parts(c.tys, input) {
         Some((lane, _)) => lane,
         None => types.U8,
     }
     let whole = vector_covers(op, input_lane)
-        || size >= 4 && (op == "bitmask" || op == "dot")
+        || op == "bitmask" && size != 2
+        || op == "dot" && size >= 4
         || op == "from_bits"
-    let packed = option.is_some(word_op)
-        || whole
-        || (op == "bitmask" || op == "swizzle") && size == 1
+    let packed = whole || op == "swizzle"
     let mut operands: List[List[ir.ValueId]] = ir.empty_list()
     for i in first .. check.high(args) {
         let x = m.args[i].value
@@ -674,16 +579,11 @@ fn packet_call(
         return single_result(xs[c.bits[int.widen(m.args[first + 1].value.index)]])
     }
     if op == "any" {
-        if size >= 4 && list.len(xs) == 4 {
-            let half = vector_call(mut l, "or", ir.dup(xs), 2)
-            let bits = wrap(mut l, ir.BitOr, half[0], half[1])
-            let zero = constant(mut l, 0)
-            return single_result(compare(mut l, ir.Ne, types.U64, bits, zero))
+        let mut half = slice(xs, 0, 2)
+        for i in 1u64 .. list.len(xs) / 2 {
+            half = vector2(mut l, "or", half, slice(xs, 2 * i, 2))
         }
-        let mut bits = xs[0]
-        for i in 1u64 .. list.len(xs) {
-            bits = wrap(mut l, ir.BitOr, bits, xs[i])
-        }
+        let bits = wrap(mut l, ir.BitOr, half[0], half[1])
         let zero = constant(mut l, 0)
         return single_result(compare(mut l, ir.Ne, types.U64, bits, zero))
     }
@@ -702,20 +602,8 @@ fn packet_call(
         }
         return Ok(Some(vector_operation(mut l, op, lane, shape, operands)))
     }
-    if packed {
-        if op == "bitmask" {
-            return single_result(byte_bitmask(mut l, xs))
-        }
-        if op == "swizzle" {
-            return Ok(Some(byte_lookup(mut l, operands)))
-        }
-        if let Some(name) = word_op {
-            let mut words: List[ir.ValueId] = ir.empty_list()
-            for i in 0u64 .. list.len(xs) {
-                ir.push(mut words, one(runtime2(mut l, name, xs[i], operands[1][i], 1, false)))
-            }
-            return Ok(Some(take words))
-        }
+    if op == "swizzle" {
+        return Ok(Some(byte_lookup(mut l, operands)))
     }
     if op == "bitmask" {
         let Some((lane, _)) = types.simd_parts(c.tys, input) else {
@@ -769,19 +657,7 @@ fn packet_call(
     }
     let mut out: List[ir.ValueId] = ir.empty_list()
     if op == "splat" {
-        if whole_lanes(shape) {
-            return Ok(Some(vector_splat(mut l, shape, xs[0])))
-        }
-        if shape.alignment < 8 {
-            let bits = 8 * shape.alignment
-            let mask = constant(mut l, (1u64 << bits) - 1)
-            let item = wrap(mut l, ir.BitAnd, xs[0], mask)
-            let repeat = constant(mut l, lane_repeat(bits))
-            let word = wrap(mut l, ir.Mul, item, repeat)
-            ir.fill(mut out, shape.size / 8, word)
-            return Ok(Some(take out))
-        }
-        ir.fill(mut out, count, xs[0])
+        return Ok(Some(vector_splat(mut l, shape, xs[0])))
     } else if op == "from_int" {
         let items = match types.simd_parts(c.tys, input) {
             Some(parts) => Some(parts),

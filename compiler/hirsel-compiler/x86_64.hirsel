@@ -368,8 +368,6 @@ fn sets_flags(o: machine.Op) -> bool {
             | machine.ShiftImm(count: 1 ..= 63, ..)
             | machine.Float(..)
             | machine.FloatFlags(..)
-            | machine.Swizzle16(..)
-            | machine.Vec(..)
             | machine.Charge
             | machine.StepOut(..)
             | machine.TaskGuard(..)
@@ -435,7 +433,6 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.Shift(dst: d, ..)
                     | machine.ShiftImm(dst: d, ..)
                     | machine.Float(dst: d, ..)
-                    | machine.Simd(dst: d, ..)
                     | machine.Pack(dst: d, ..)
                     | machine.Select(dst: d, ..)
                     | machine.SetBit(dst: d, ..)
@@ -497,6 +494,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Load(..) | machine.Store(..) | machine.MovePack(..) => 8,
         machine.LoadPack(..) | machine.StorePack(..) => 9,
         machine.Pack(op: machine.PackMulI32, ..) => 52,
+        machine.Pack(op: machine.PackLookI8, ..) | machine.Pack(op: machine.PackPickI8, ..) => 240,
         machine.Pack(..) => 40,
         machine.CmpImm(imm: n, ..) | machine.ArithImm(imm: n, ..) => if short_imm(n) {
             4
@@ -543,10 +541,6 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.Prefetch(..) => 6,
         machine.Float(..) => 40,
         machine.FloatFlags(..) => 20,
-        machine.Simd(..) => 32,
-        machine.Swizzle16(..) => 256,
-        machine.Vec(step: machine.VecPair(code: c, ..), ..) if c == machine.VEC_LOOKUP => 200,
-        machine.Vec(..) => 15,
         machine.Shift(..) | machine.Cmp(..) | machine.Test(..) => 3,
         machine.ShiftImm(..) => 4,
         machine.Branch(..) => 6,
@@ -885,33 +879,7 @@ pkg fn flags_code(wide: bool, l: u8, r: u8) -> Bytes {
     clone(a.bytes)
 }
 
-fn simd_insns(mut a: Asm, op: machine.SimdOp, d: u8, l: u8, r: u8) -> Result[(), EncodeFault] {
-    xmm_move(mut a, 0x6E, true, 0, l)?
-    xmm_move(mut a, 0x6E, true, 1, r)?
-    if let Some(code) = machine.simd_code(op) {
-        vec_pair(mut a, code, 0, 1)?
-        return xmm_move(mut a, 0x7E, true, 0, d)
-    }
-    match op {
-        // xmm1 = max(x, y) == x, which is y <= x; xmm0 = its complement.
-        machine.PltuB8 => {
-            insn(mut a, b"\x66\x0f\xde\xc8")?
-            insn(mut a, b"\x66\x0f\x74\xc8")?
-            insn(mut a, b"\x66\x0f\x76\xc0")?
-            vec_pair(mut a, machine.VEC_XOR, 0, 1)?
-            xmm_move(mut a, 0x7E, true, 0, d)
-        }
-        _ => {
-            insn(mut a, b"\x66\x0f\x6c\xc1")?
-            xmm_move(mut a, 0xD7, false, d, 0)
-        }
-    }
-}
-
-fn vec_pair(mut a: Asm, code: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
-    if code != machine.VEC_LOOKUP {
-        return xmm_move(mut a, code, false, x, y)
-    }
+fn pshufb(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0x66)?
     if x >= 8 || y >= 8 {
@@ -923,72 +891,37 @@ fn vec_pair(mut a: Asm, code: u8, x: u8, y: u8) -> Result[(), EncodeFault] {
     byte(mut a, modrm(3, x, y))
 }
 
-fn vec_insns(
-    mut a: Asm,
-    at: At,
-    step: machine.VecStep,
-    loc: machine.Loc,
-) -> Result[(), EncodeFault] {
-    match (step, loc) {
-        (machine.VecLoad(x: x, offset: o, ..), machine.Reg(r)) => {
-            xmm_field_op(mut a, 0x6F, x, r, o)
-        }
-        (machine.VecSave(x: x, offset: o, ..), machine.Reg(r)) => {
-            xmm_field_op(mut a, 0x7F, x, r, o)
-        }
-        (machine.VecWord(x: x, ..), machine.Reg(r)) => xmm_move(mut a, 0x6E, true, x, r),
-        (machine.VecWord(x: x, ..), machine.Slot(off)) => xmm_frame_op(mut a, at, 0x7E, x, off),
-        (machine.VecBits(x: x, bits: bits), _) => {
-            mov_imm(mut a, true, machine.R10, bits)?
-            xmm_move(mut a, 0x6E, true, x, machine.R10)
-        }
-        (machine.VecPair(code: code, x: x, y: y), _) => if code == machine.VEC_LOOKUP {
-            vec_lookup(mut a, x, y)
-        } else {
-            vec_pair(mut a, code, x, y)
-        },
-        (machine.VecShift(left: left, x: x, count: n), _) => {
-            let ext: u8 = if left {
-                6
-            } else {
-                2
-            }
-            xmm_move(mut a, 0x73, false, ext, x)?
-            byte(mut a, n)
-        }
-        (machine.VecTake(x: x, ..), machine.Reg(r)) => xmm_move(mut a, 0x7E, true, x, r),
-        (machine.VecTake(x: x, ..), machine.Slot(off)) => xmm_frame_op(mut a, at, 0xD6, x, off),
-        (machine.VecMask(x: x, ..), machine.Reg(r)) => xmm_move(mut a, 0xD7, false, r, x),
-        _ => Error(Shape(block: at.block, op: at.op)),
-    }
-}
-
 // `pshufb` where the processor has it, which native_cpu's cached answer of 3 tells, and a
 // loop over the bytes where it doesn't. Only `x` and the flags change. The first lookup
-// also asks the processor.
+// also asks the processor. A closed image has nowhere to keep that answer and always loops.
 fn vec_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
-    insn(mut a, b"\x83\x3c\x25\x00\xfc\x3f\x00\x03")?
-    let slow = skip(mut a, 0x75)?
-    vec_pair(mut a, machine.VEC_LOOKUP, x, y)?
-    start(mut a)
-    byte(mut a, 0xE9)?
-    let done = list.len(a.bytes)
-    le32(mut a, 0)?
-    land(mut a, slow)
+    let mut done = 0u64
+    if !a.closed {
+        insn(mut a, b"\x83\x3c\x25\x00\xfc\x3f\x00\x03")?
+        let slow = skip(mut a, 0x75)?
+        pshufb(mut a, x, y)?
+        start(mut a)
+        byte(mut a, 0xE9)?
+        done = list.len(a.bytes)
+        le32(mut a, 0)?
+        land(mut a, slow)
+    }
     insn(mut a, b"\x48\x83\xec\x50")?
     insn(mut a, b"\x48\x89\x44\x24\x30")?
     insn(mut a, b"\x48\x89\x4c\x24\x38")?
     insn(mut a, b"\x48\x89\x54\x24\x40")?
     insn(mut a, b"\x48\x89\x5c\x24\x48")?
-    insn(mut a, b"\x83\x3c\x25\x00\xfc\x3f\x00\x00")?
-    let known = skip(mut a, 0x75)?
-    insn(mut a, b"\xb8\x01\x00\x00\x00")?
-    insn(mut a, b"\x0f\xa2")?
-    insn(mut a, b"\xc1\xe9\x09")?
-    insn(mut a, b"\x83\xe1\x01")?
-    insn(mut a, b"\x8d\x44\x09\x01")?
-    insn(mut a, b"\x89\x04\x25\x00\xfc\x3f\x00")?
-    land(mut a, known)
+    if !a.closed {
+        insn(mut a, b"\x83\x3c\x25\x00\xfc\x3f\x00\x00")?
+        let known = skip(mut a, 0x75)?
+        insn(mut a, b"\xb8\x01\x00\x00\x00")?
+        insn(mut a, b"\x0f\xa2")?
+        insn(mut a, b"\xc1\xe9\x09")?
+        insn(mut a, b"\x83\xe1\x01")?
+        insn(mut a, b"\x8d\x44\x09\x01")?
+        insn(mut a, b"\x89\x04\x25\x00\xfc\x3f\x00")?
+        land(mut a, known)
+    }
     xmm_field_op(mut a, 0x7F, x, machine.RSP, 0)?
     xmm_field_op(mut a, 0x7F, y, machine.RSP, 16)?
     insn(mut a, b"\x31\xc9")?
@@ -1012,116 +945,11 @@ fn vec_lookup(mut a: Asm, x: u8, y: u8) -> Result[(), EncodeFault] {
     insn(mut a, b"\x48\x8b\x54\x24\x40")?
     insn(mut a, b"\x48\x8b\x5c\x24\x48")?
     insn(mut a, b"\x48\x83\xc4\x50")?
-    let size: u32 = ir.narrow(list.len(a.bytes) - done - 4)
-    ir.set_word_le(mut a.bytes, done, size)
+    if !a.closed {
+        let size: u32 = ir.narrow(list.len(a.bytes) - done - 4)
+        ir.set_word_le(mut a.bytes, done, size)
+    }
     Ok(())
-}
-
-fn load_xmm_loc(mut a: Asm, at: At, xmm: u8, loc: machine.Loc) -> Result[(), EncodeFault] {
-    match loc {
-        machine.Reg(r) => xmm_move(mut a, 0x6E, true, xmm, r),
-        machine.Slot(off) => {
-            frame_op(mut a, at, 0x8B, machine.RAX, off)?
-            xmm_move(mut a, 0x6E, true, xmm, machine.RAX)
-        }
-    }
-}
-
-fn store_xmm_loc(mut a: Asm, at: At, xmm: u8, loc: machine.Loc) -> Result[(), EncodeFault] {
-    match loc {
-        machine.Reg(r) => xmm_move(mut a, 0x7E, true, xmm, r),
-        machine.Slot(off) => {
-            xmm_move(mut a, 0x7E, true, xmm, machine.RAX)?
-            frame_op(mut a, at, 0x89, machine.RAX, off)
-        }
-    }
-}
-
-fn swizzle16_insns(
-    mut a: Asm,
-    at: At,
-    out0: machine.Loc,
-    out1: machine.Loc,
-    t0: machine.Loc,
-    t1: machine.Loc,
-    i0: machine.Loc,
-    i1: machine.Loc,
-) -> Result[(), EncodeFault] {
-    load_xmm_loc(mut a, at, 0, t0)?
-    load_xmm_loc(mut a, at, 2, t1)?
-    insn(mut a, b"\x66\x0f\x6c\xc2")?
-    load_xmm_loc(mut a, at, 1, i0)?
-    load_xmm_loc(mut a, at, 2, i1)?
-    insn(mut a, b"\x66\x0f\x6c\xca")?
-    let mut to_done = 0u64
-    if !a.closed {
-        // Probe SSSE3 once into STATE + 3072 as 1 | (ssse3 << 1); 3 takes pshufb directly.
-        insn(mut a, b"\x41\xba\x00\xfc\x3f\x00")?
-        insn(mut a, b"\x41\x8b\x02")?
-        insn(mut a, b"\x83\xf8\x03")?
-        let to_slow = skip(mut a, 0x75)?
-        let fast = list.len(a.bytes)
-        mov_imm(mut a, true, machine.R10, 0x7070707070707070u64)?
-        xmm_move(mut a, 0x6E, true, 2, machine.R10)?
-        insn(mut a, b"\x66\x0f\x6c\xd2")?
-        insn(mut a, b"\x66\x0f\xdc\xca")?
-        insn(mut a, b"\x66\x0f\x38\x00\xc1")?
-        start(mut a)
-        byte(mut a, 0xE9)?
-        to_done = list.len(a.bytes)
-        le32(mut a, 0)?
-        land(mut a, to_slow)
-        insn(mut a, b"\x85\xc0")?
-        let to_fallback = skip(mut a, 0x75)?
-        insn(mut a, b"\x53")?
-        insn(mut a, b"\x49\x89\xca")?
-        insn(mut a, b"\x49\x89\xd3")?
-        insn(mut a, b"\xb8\x01\x00\x00\x00")?
-        insn(mut a, b"\x0f\xa2")?
-        insn(mut a, b"\xc1\xe9\x09")?
-        insn(mut a, b"\x83\xe1\x01")?
-        insn(mut a, b"\x8d\x44\x09\x01")?
-        insn(mut a, b"\x4c\x89\xda")?
-        insn(mut a, b"\x4c\x89\xd1")?
-        insn(mut a, b"\x5b")?
-        insn(mut a, b"\x41\xba\x00\xfc\x3f\x00")?
-        insn(mut a, b"\x41\x89\x02")?
-        insn(mut a, b"\x83\xf8\x03")?
-        start(mut a)
-        byte(mut a, 0x74)?
-        let back_fast: i64 = ir.narrow(fast) - ir.narrow(list.len(a.bytes) + 1)
-        let bf: i8 = ir.narrow(back_fast)
-        byte(mut a, int.truncate(bf))?
-        land(mut a, to_fallback)
-    }
-    insn(mut a, b"\x48\x83\xec\x30")?
-    insn(mut a, b"\xf3\x0f\x7f\x04\x24")?
-    insn(mut a, b"\xf3\x0f\x7f\x4c\x24\x10")?
-    insn(mut a, b"\x45\x31\xd2")?
-    let loop_at = list.len(a.bytes)
-    insn(mut a, b"\x42\x0f\xb6\x44\x14\x10")?
-    insn(mut a, b"\x45\x31\xdb")?
-    insn(mut a, b"\x83\xf8\x10")?
-    let to_store = skip(mut a, 0x73)?
-    insn(mut a, b"\x44\x0f\xb6\x1c\x04")?
-    land(mut a, to_store)
-    insn(mut a, b"\x46\x88\x5c\x14\x20")?
-    insn(mut a, b"\x41\x83\xc2\x01")?
-    insn(mut a, b"\x41\x83\xfa\x10")?
-    start(mut a)
-    byte(mut a, 0x72)?
-    let back_loop: i64 = ir.narrow(loop_at) - ir.narrow(list.len(a.bytes) + 1)
-    let bl: i8 = ir.narrow(back_loop)
-    byte(mut a, int.truncate(bl))?
-    insn(mut a, b"\xf3\x0f\x6f\x44\x24\x20")?
-    insn(mut a, b"\x48\x83\xc4\x30")?
-    if !a.closed {
-        let delta: u32 = ir.narrow(list.len(a.bytes) - to_done - 4)
-        ir.set_word_le(mut a.bytes, to_done, delta)
-    }
-    store_xmm_loc(mut a, at, 0, out0)?
-    insn(mut a, b"\x66\x0f\x6d\xc0")?
-    store_xmm_loc(mut a, at, 0, out1)
 }
 
 fn sub_rsp(mut a: Asm, amount: u32) -> Result[(), EncodeFault] {
@@ -1499,16 +1327,6 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             right: r,
         ) => float_insns(mut a, fo, w, d, l, r)?,
         machine.FloatFlags(wide: w, left: l, right: r, ..) => float_flags(mut a, w, l, r)?,
-        machine.Simd(op: so, dst: d, left: l, right: r) => simd_insns(mut a, so, d, l, r)?,
-        machine.Swizzle16(
-            out0: out0,
-            out1: out1,
-            t0: t0,
-            t1: t1,
-            i0: i0,
-            i1: i1,
-        ) => swizzle16_insns(mut a, at, out0, out1, t0, t1, i0, i1)?,
-        machine.Vec(step: step, at: loc) => vec_insns(mut a, at, step, loc)?,
         machine.Field(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Cmp(left: l, right: r) => reg_op(mut a, 0x39, r, l)?,
         machine.CmpImm(left: l, imm: n) => adjust(mut a, l, 7, n)?,

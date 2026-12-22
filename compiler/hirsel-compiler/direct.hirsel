@@ -570,9 +570,7 @@ pkg fn allocation(
         return Error(TooManyNames)
     }
     let is_arm = convention == ArmOrdinary || convention == ArmNative
-    let Ok(
-        (take exact, take captured),
-    ) = frame.for_selection_mode(b, names <= COLOR_LIMIT, is_arm) else {
+    let Ok((take exact, take captured)) = frame.for_selection(b, names <= COLOR_LIMIT) else {
         return Error(Liveness)
     }
     let mut live = take exact
@@ -587,7 +585,7 @@ pkg fn allocation(
     }
     let pool = bank_registers(regs, limits.bank)
     let starts = slot_starts(b)
-    let spans = allocation_spans(b, live, limits, internal, is_arm, mut f)
+    let spans = allocation_spans(b, live, limits, internal, mut f)
     let status = f.size
     let hints = edge_preferences(b, names, coalesce)
     let mut homes = if names > COLOR_LIMIT {
@@ -614,7 +612,7 @@ pkg fn allocation(
         homes.loads = register_loads(b, live, limits.ways.flow, homes.saves, mut puts)
         homes.puts = take puts
     }
-    place_wides(b, live, is_arm, mut homes)
+    place_wides(b, live, mut homes)
     if internal {
         if !survives(b, live, homes) {
             return Error(Liveness)
@@ -940,92 +938,6 @@ fn remake(mut ops: List[machine.Op], h: Homes, bl: Builder, name: u64) {
 fn define_reg(mut ops: List[machine.Op], h: Homes, name: u64, r: u8) {
     transfer(mut ops, h.locs[name], machine.Reg(r))
     ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
-}
-
-fn simd_ops(b: ir.Body, h: Homes, row: ir.CallRow, op: machine.SimdOp, mut ops: List[machine.Op]) {
-    let ir.ByValue(a) = b.args[int.widen(row.args.start)] else {
-        return
-    }
-    let ir.ByValue(c) = b.args[int.widen(row.args.start) + 1] else {
-        return
-    }
-    let left = operand(mut ops, h, ir.value_name(a), machine.RAX)
-    let right = operand(mut ops, h, ir.value_name(c), machine.R10)
-    let name = ir.value_name(b.pool[int.widen(row.results.start)])
-    let dst = data_reg(h.locs[name])
-    ir.push(mut ops, machine.Simd(op: op, dst: dst, left: left, right: right))
-    define_reg(mut ops, h, name, dst)
-}
-
-fn swizzle_ops(b: ir.Body, h: Homes, row: ir.CallRow, mut ops: List[machine.Op]) {
-    let mut locs: List[machine.Loc] = ir.empty_list()
-    for j in 0u64 .. 4 {
-        let ir.ByValue(v) = b.args[int.widen(row.args.start) + j] else {
-            return
-        }
-        let name = ir.value_name(v)
-        let loc = h.locs[name]
-        ir.push(mut ops, machine.Expect(loc: loc, name: name))
-        ir.push(mut locs, loc)
-    }
-    let r0 = ir.value_name(b.pool[int.widen(row.results.start)])
-    let r1 = ir.value_name(b.pool[int.widen(row.results.start) + 1])
-    let out0 = h.locs[r0]
-    let out1 = h.locs[r1]
-    ir.push(
-        mut ops,
-        machine.Swizzle16(
-            out0: out0,
-            out1: out1,
-            t0: locs[0],
-            t1: locs[1],
-            i0: locs[2],
-            i1: locs[3],
-        ),
-    )
-    ir.push(mut ops, machine.Define(loc: out0, name: r0))
-    ir.push(mut ops, machine.Define(loc: out1, name: r1))
-}
-
-// A kernel reads every argument from its home before any result is written.
-fn vec_ops(b: ir.Body, h: Homes, row: ir.CallRow, k: u64, mut ops: List[machine.Op]) {
-    let mut args: List[u64] = ir.empty_list()
-    for i in int.widen(row.args.start) .. ir.end(row.args) {
-        if let ir.ByValue(v) = b.args[i] {
-            let name = ir.value_name(v)
-            ir.push(mut args, name)
-            ir.push(mut ops, machine.Expect(loc: h.locs[name], name: name))
-        }
-    }
-    let first: u64 = int.widen(row.results.start)
-    for step in machine.vec_steps(b, k) {
-        match step {
-            machine.VecLoad(arg: a, ..) | machine.VecSave(arg: a, ..) => {
-                let home = h.locs[args[int.widen(a)]]
-                let at = match home {
-                    machine.Reg(_) => home,
-                    machine.Slot(_) => machine.Reg(machine.R10),
-                }
-                transfer(mut ops, at, home)
-                ir.push(mut ops, machine.Vec(step: step, at: at))
-            }
-            machine.VecWord(arg: a, ..) => {
-                ir.push(mut ops, machine.Vec(step: step, at: h.locs[args[int.widen(a)]]))
-            }
-            machine.VecTake(out: o, ..) => {
-                let name = ir.value_name(b.pool[first + int.widen(o)])
-                ir.push(mut ops, machine.Vec(step: step, at: h.locs[name]))
-                ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
-            }
-            machine.VecMask(out: o, ..) => {
-                let name = ir.value_name(b.pool[first + int.widen(o)])
-                let dst = data_reg(h.locs[name])
-                ir.push(mut ops, machine.Vec(step: step, at: machine.Reg(dst)))
-                define_reg(mut ops, h, name, dst)
-            }
-            _ => ir.push(mut ops, machine.Vec(step: step, at: machine.Reg(machine.R10))),
-        }
-    }
 }
 
 fn memory_operand(mut ops: List[machine.Op], h: Homes, name: u64) {
@@ -1358,15 +1270,6 @@ fn inst_ops(
             }
             if let Some(op) = machine.inline_pack(b, k) {
                 return Ok(pack_ops(b, h, bl, k, op, mut ops))
-            }
-            if let Some(op) = machine.inline_simd(b, k) {
-                return Ok(simd_ops(b, h, row, op, mut ops))
-            }
-            if machine.inline_swizzle(b, k) {
-                return Ok(swizzle_ops(b, h, row, mut ops))
-            }
-            if machine.inline_vec(b, k) {
-                return Ok(vec_ops(b, h, row, k, mut ops))
             }
             if let Some(op) = machine.inline_bit_count(b, k) {
                 let ir.ByValue(a) = b.args[int.widen(row.args.start)] else {

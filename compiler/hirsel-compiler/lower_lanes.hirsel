@@ -1,9 +1,5 @@
-// Vector operations on lanes of four and eight bytes, sixteen bytes at a time. Each writes
-// a `v128_` runtime call on the two words of every half it computes.
-
-fn whole_lanes(shape: types.VectorLayout) -> bool {
-    shape.alignment >= 4
-}
+// Vector operations, sixteen bytes at a time. Each writes a `v128_` runtime call on the two
+// words of every half it computes.
 
 fn lane_op(name: String, shape: types.VectorLayout, float: bool) -> String {
     let kind = if float {
@@ -58,16 +54,19 @@ fn vector_shift(
     out
 }
 
+// A word that times a lane's bits repeats them in each lane of `bits` bits.
+fn lane_repeat(bits: u64) -> u64 {
+    match bits {
+        8 => 0x0101010101010101,
+        16 => 0x0001000100010001,
+        32 => 0x0000000100000001,
+        _ => 1,
+    }
+}
+
 // Every lane holding the same bits.
 fn vector_each(mut l: Lower, shape: types.VectorLayout, bits: u64) -> List[ir.ValueId] {
-    let word = constant(
-        mut l,
-        if shape.alignment == 4 {
-            bits | (bits << 32)
-        } else {
-            bits
-        },
-    )
+    let word = constant(mut l, bits * lane_repeat(8 * shape.alignment))
     let mut out: List[ir.ValueId] = ir.empty_list()
     ir.fill(mut out, shape.size / 8, word)
     out
@@ -79,13 +78,22 @@ fn vector_splat(mut l: Lower, shape: types.VectorLayout, x: ir.ValueId) -> List[
         ir.fill(mut out, shape.count, x)
         return out
     }
-    if let Some(bits) = const_value(l, x) {
-        return vector_each(mut l, shape, bits & 0xFFFFFFFF)
+    let bits = 8 * shape.alignment
+    let lane = (1u64 << bits) - 1
+    if let Some(k) = const_value(l, x) {
+        return vector_each(mut l, shape, k & lane)
     }
-    let pair = vector_call(mut l, "splat_i32", [x], 2)
-    for _ in 0u64 .. shape.size / 16 {
-        ir.extend(mut out, pair)
+    if shape.alignment == 4 {
+        let pair = vector_call(mut l, "splat_i32", [x], 2)
+        for _ in 0u64 .. shape.size / 16 {
+            ir.extend(mut out, pair)
+        }
+        return out
     }
+    let mask = constant(mut l, lane)
+    let item = wrap(mut l, ir.BitAnd, x, mask)
+    let repeat = constant(mut l, lane_repeat(bits))
+    ir.fill(mut out, shape.size / 8, wrap(mut l, ir.Mul, item, repeat))
     out
 }
 
@@ -110,12 +118,12 @@ fn vector_covers(op: String, lane: u32) -> bool {
             _ => false,
         }
     }
-    if size < 4 {
-        return false
-    }
     match op {
         "wrapping_add" | "wrapping_sub" | "eq" | "ne" | "from_bits" | "select" => true,
-        "wrapping_mul" | "lt" | "le" | "gt" | "ge" => size == 4,
+        "lt" | "le" | "gt" | "ge" => size < 8,
+        "wrapping_mul" => size == 2 || size == 4,
+        "saturating_sub" => size < 4 && !types.is_signed(lane),
+        "madd_i16" | "mulhi_i16" => true,
         _ => false,
     }
 }
@@ -155,18 +163,23 @@ fn vector_operation(
         }
         "wrapping_add" => vector2(mut l, lane_op("add", shape, false), xs, args[1]),
         "wrapping_sub" => vector2(mut l, lane_op("sub", shape, false), xs, args[1]),
-        "wrapping_mul" => vector2(mut l, "mul_i32", xs, args[1]),
+        "wrapping_mul" => vector2(mut l, lane_op("mul", shape, false), xs, args[1]),
+        "saturating_sub" => vector2(mut l, lane_op("usubs", shape, false), xs, args[1]),
+        "madd_i16" | "mulhi_i16" => vector2(mut l, op, xs, args[1]),
         "eq" => vector2(mut l, lane_op("eq", shape, float), xs, args[1]),
         "ne" => {
             let same = vector2(mut l, lane_op("eq", shape, float), xs, args[1])
             vector_not(mut l, same)
         }
         "select" => {
-            let mask = if shape.alignment == 4 {
-                let count = constant(mut l, 31)
-                vector_shift(mut l, "sar_i32", xs, count)
-            } else {
+            let mask = if shape.alignment == 8 {
                 vector1(mut l, "sign_i64", xs)
+            } else if shape.alignment == 1 {
+                let zero = vector_each(mut l, shape, 0)
+                vector2(mut l, "gt_i8", zero, xs)
+            } else {
+                let count = constant(mut l, 8 * shape.alignment - 1)
+                vector_shift(mut l, lane_op("sar", shape, false), xs, count)
             }
             let yes = vector2(mut l, "and", mask, args[1])
             let no = vector2(mut l, "andnot", mask, args[2])
@@ -205,9 +218,9 @@ fn vector_order(
         right = vector2(mut l, "xor", right, sign)
     }
     if op == "lt" || op == "gt" {
-        return vector2(mut l, "gt_i32", right, left)
+        return vector2(mut l, lane_op("gt", shape, false), right, left)
     }
-    let past = vector2(mut l, "gt_i32", left, right)
+    let past = vector2(mut l, lane_op("gt", shape, false), left, right)
     vector_not(mut l, past)
 }
 
@@ -242,19 +255,27 @@ fn vector_operator(
     }
     let left = op == source.syntax.SHL
     let signed = !left && types.is_signed(shape.lane)
-    if signed && shape.alignment == 8 {
+    if signed && (shape.alignment == 1 || shape.alignment == 8) {
         return None
     }
     let count = ys[0]
     let bits = 8 * shape.alignment
-    match const_value(l, count) {
+    let known = match const_value(l, count) {
         Some(0) => return Some(ir.dup(xs)),
-        Some(k) if k < bits => {}
-        _ => {
-            l.unwind = true
-            let zero = constant(mut l, 0)
-            let _ = arithmetic(mut l, op, shape.lane, zero, count)
-        }
+        Some(k) if k < bits => true,
+        _ => false,
+    }
+    let mut lane = constant(
+        mut l,
+        if shape.alignment == 1 {
+            0xFF
+        } else {
+            0
+        },
+    )
+    if !known || shape.alignment == 1 {
+        l.unwind = !known || l.unwind
+        lane = arithmetic(mut l, op, shape.lane, lane, count)
     }
     let name = if left {
         "shl"
@@ -263,7 +284,13 @@ fn vector_operator(
     } else {
         "shr"
     }
-    Some(vector_shift(mut l, lane_op(name, shape, false), xs, count))
+    if shape.alignment != 1 {
+        return Some(vector_shift(mut l, lane_op(name, shape, false), xs, count))
+    }
+    // No operation shifts lanes of a byte: shift pairs and drop the bits that crossed over.
+    let within = vector_splat(mut l, shape, lane)
+    let moved = vector_shift(mut l, ir.cat2(name, "_i16"), xs, count)
+    Some(vector2(mut l, "and", moved, within))
 }
 
 // The packed lanes of a list that keeps each in a word of its own.

@@ -89,102 +89,6 @@ pub type FloatOp: key =
     | FWiden
     | FNarrow
 
-// Every operation but the last works on eight packed bytes per operand.
-pub type SimdOp: key =
-    PcmpeqB8
-    | PcmpeqW8
-    | PcmpeqD8
-    | PltuB8
-    | PaddB8
-    | PaddW8
-    | PaddD8
-    | PsubB8
-    | PsubW8
-    | PsubD8
-    | PsubusB8
-    | PsubusW8
-    | PmaddWd8
-    | PmovmskB16
-
-pub fn simd_names() -> List[(String, SimdOp)] {
-    [
-        ("pcmpeqb8", PcmpeqB8),
-        ("pcmpeqw8", PcmpeqW8),
-        ("pcmpeqd8", PcmpeqD8),
-        ("pltub8", PltuB8),
-        ("paddb8", PaddB8),
-        ("paddw8", PaddW8),
-        ("paddd8", PaddD8),
-        ("psubb8", PsubB8),
-        ("psubw8", PsubW8),
-        ("psubd8", PsubD8),
-        ("psubusb8", PsubusB8),
-        ("psubusw8", PsubusW8),
-        ("pmaddwd8", PmaddWd8),
-        ("pmovmskb16", PmovmskB16),
-    ]
-}
-
-// The SSE2 opcode, after 66 0F, of an operation one instruction performs.
-pub fn simd_code(op: SimdOp) -> Option[u8] {
-    match op {
-        PcmpeqB8 => Some(VEC_EQ),
-        PcmpeqW8 => Some(0x75),
-        PcmpeqD8 => Some(VEC_EQ_WIDE),
-        PaddB8 => Some(0xFC),
-        PaddW8 => Some(0xFD),
-        PaddD8 => Some(0xFE),
-        PsubB8 => Some(0xF8),
-        PsubW8 => Some(0xF9),
-        PsubD8 => Some(0xFA),
-        PsubusB8 => Some(0xD8),
-        PsubusW8 => Some(0xD9),
-        PmaddWd8 => Some(0xF5),
-        PltuB8 | PmovmskB16 => None,
-    }
-}
-
-// The opcodes a vector kernel names itself. A lookup is `pshufb`, 66 0F 38 00.
-pub const VEC_LOOKUP: u8 = 0x00
-
-pub const VEC_LOW: u8 = 0x6C
-
-pub const VEC_HIGH: u8 = 0x6D
-
-pub const VEC_COPY: u8 = 0x6F
-
-pub const VEC_EQ: u8 = 0x74
-
-pub const VEC_EQ_WIDE: u8 = 0x76
-
-pub const VEC_MIN: u8 = 0xDA
-
-pub const VEC_AND: u8 = 0xDB
-
-pub const VEC_ADD_SATURATING: u8 = 0xDC
-
-pub const VEC_MAX: u8 = 0xDE
-
-pub const VEC_OR: u8 = 0xEB
-
-pub const VEC_XOR: u8 = 0xEF
-
-// One step of a vector kernel over the registers xmm0 to xmm15. `arg` and `out` count the
-// kernel's arguments and results; a load or save goes through an argument's address.
-pub type VecStep: plain + key =
-    VecLoad(x: u8, arg: u32, offset: u32)
-    | VecSave(x: u8, arg: u32, offset: u32)
-    // The low half becomes a word and the high half zero.
-    | VecWord(x: u8, arg: u32)
-    | VecBits(x: u8, bits: u64)
-    // `x = x op y`.
-    | VecPair(code: u8, x: u8, y: u8)
-    // Shift both halves of `x`, by a constant below 64.
-    | VecShift(left: bool, x: u8, count: u8)
-    // Result `out` is the low half, or the sign bit of each byte.
-    | VecTake(x: u8, out: u32)
-    | VecMask(x: u8, out: u32)
-
 // The address `base + (index << shift) + offset`, where a register may be `NO_REG`.
 pub type Sum: plain + key {
     base: u8,
@@ -229,14 +133,9 @@ pub type Op =
     // The flags from comparison `op` of `left` and `right`, writing no register: Above
     // or AboveEq holds when it does.
     | FloatFlags(op: FloatOp, wide: bool, left: u8, right: u8)
-    | Simd(op: SimdOp, dst: u8, left: u8, right: u8)
-    | Swizzle16(out0: Loc, out1: Loc, t0: Loc, t1: Loc, i0: Loc, i1: Loc)
-    // One step of the instruction's kernel, with the place of its argument or result. A
-    // constant passes through r10, and an address or a mask is in a register.
-    | Vec(step: VecStep, at: Loc)
     // `dst` = the operation on sixteen-byte vectors or words in registers. `count` is a
-    // shift's constant count, when it has one. It may change xmm0 and xmm1, and
-    // `PackMulI32` changes xmm15 too.
+    // shift's constant count, when it has one. It may change xmm0, xmm1 and the flags, and
+    // one that `pack_third` names changes xmm15 too.
     | Pack(op: PackOp, count: Option[u64], dst: u8, left: u8, right: u8)
     // Copy a vector between registers, or to or from the two frame words ending at `off`.
     | MovePack(dst: Loc, src: Loc)
@@ -473,143 +372,6 @@ pub fn float_operands(op: FloatOp) -> u64 {
     }
 }
 
-pub fn inline_simd(b: ir.Body, k: u64) -> Option[SimdOp] {
-    let ir.Call(call: c) = b.insts[k] else {
-        return None
-    }
-    let row = b.calls[int.widen(c.id)]
-    let ir.Runtime(r) = row.callee else {
-        return None
-    }
-    if row.fail != None
-        || row.results.len != 1
-        || row.args.len != 2
-        || r.len < 6
-        || string.as_bytes(b.spelling)[int.widen(r.start)] != b'p' {
-        return None
-    }
-    let mut found: Option[SimdOp] = None
-    for (name, op) in simd_names() {
-        if ir.spelled(b, r, name) {
-            found = Some(op)
-            break
-        }
-    }
-    let op = found?
-    for i in int.widen(row.args.start) .. ir.end(row.args) {
-        let ir.ByValue(_) = b.args[i] else {
-            return None
-        }
-    }
-    Some(op)
-}
-
-pub fn inline_swizzle(b: ir.Body, k: u64) -> bool {
-    let ir.Call(call: c) = b.insts[k] else {
-        return false
-    }
-    let row = b.calls[int.widen(c.id)]
-    let ir.Runtime(r) = row.callee else {
-        return false
-    }
-    if row.fail != None
-        || row.results.len != 2
-        || row.args.len != 4
-        || !ir.spelled(b, r, "swizzle16") {
-        return false
-    }
-    for i in int.widen(row.args.start) .. ir.end(row.args) {
-        let ir.ByValue(_) = b.args[i] else {
-            return false
-        }
-    }
-    true
-}
-
-const VEC_PREFIX: String = "vec"
-
-// A vector kernel is a runtime operation whose spelling holds its steps, four numbers each.
-pub fn vec_spelling(steps: List[VecStep]) -> String {
-    let mut out: String = clone(VEC_PREFIX)
-    for step in steps {
-        let row: (u64, u64, u64, u64) = match step {
-            VecLoad(x: x, arg: a, offset: o) => (0u64, int.widen(x), int.widen(a), int.widen(o)),
-            VecSave(x: x, arg: a, offset: o) => (1u64, int.widen(x), int.widen(a), int.widen(o)),
-            VecWord(x: x, arg: a) => (2u64, int.widen(x), int.widen(a), 0u64),
-            VecBits(x: x, bits: bits) => (3u64, int.widen(x), 0u64, bits),
-            VecPair(code: c, x: x, y: y) => (4u64, int.widen(x), int.widen(y), int.widen(c)),
-            VecShift(left: true, x: x, count: n) => (5u64, int.widen(x), 0u64, int.widen(n)),
-            VecShift(left: false, x: x, count: n) => (6u64, int.widen(x), 0u64, int.widen(n)),
-            VecTake(x: x, out: o) => (7u64, int.widen(x), int.widen(o), 0u64),
-            VecMask(x: x, out: o) => (8u64, int.widen(x), int.widen(o), 0u64),
-        }
-        let (kind, a, b, c) = row
-        for n in [kind, a, b, c] {
-            ir.put_text2(mut out, " ", ir.int_text(n))
-        }
-    }
-    out
-}
-
-pub fn inline_vec(b: ir.Body, k: u64) -> bool {
-    let ir.Call(call: c) = b.insts[k] else {
-        return false
-    }
-    let ir.Runtime(r) = b.calls[int.widen(c.id)].callee else {
-        return false
-    }
-    let have = string.as_bytes(b.spelling)
-    let at: u64 = int.widen(r.start)
-    r.len > 3
-        && have[at] == b'v'
-        && have[at + 1] == b'e'
-        && have[at + 2] == b'c'
-        && have[at + 3] == b' '
-}
-
-pub fn vec_steps(b: ir.Body, k: u64) -> List[VecStep] {
-    let mut out: List[VecStep] = ir.empty_list()
-    if !inline_vec(b, k) {
-        return out
-    }
-    let ir.Call(call: c) = b.insts[k] else {
-        return out
-    }
-    let ir.Runtime(r) = b.calls[int.widen(c.id)].callee else {
-        return out
-    }
-    let have = string.as_bytes(b.spelling)
-    let mut words: List[u64] = ir.empty_list()
-    for i in int.widen(r.start) + 3 .. ir.end(r) {
-        if have[i] == b' ' {
-            ir.push(mut words, 0)
-        } else {
-            let last = list.len(words) - 1
-            words[last] = words[last] * 10 + int.widen(have[i] - b'0')
-        }
-    }
-    for i in 0u64 .. list.len(words) / 4 {
-        let x: u8 = ir.narrow(words[i * 4 + 1])
-        let n: u32 = ir.narrow(words[i * 4 + 2])
-        let last = words[i * 4 + 3]
-        ir.push(
-            mut out,
-            match words[i * 4] {
-                0 => VecLoad(x: x, arg: n, offset: ir.narrow(last)),
-                1 => VecSave(x: x, arg: n, offset: ir.narrow(last)),
-                2 => VecWord(x: x, arg: n),
-                3 => VecBits(x: x, bits: last),
-                4 => VecPair(code: ir.narrow(last), x: x, y: ir.narrow(words[i * 4 + 2])),
-                5 => VecShift(left: true, x: x, count: ir.narrow(last)),
-                6 => VecShift(left: false, x: x, count: ir.narrow(last)),
-                7 => VecTake(x: x, out: n),
-                _ => VecMask(x: x, out: n),
-            },
-        )
-    }
-    out
-}
-
 // Unsigned 64-bit leading/trailing zero count lowered to hardware bit scan / clz.
 pub fn inline_bit_count(b: ir.Body, k: u64) -> Option[BitOp] {
     let ir.Call(call: c) = b.insts[k] else {
@@ -707,14 +469,8 @@ pub fn inline_task_guard(b: ir.Body, k: u64) -> Option[bool] {
 }
 
 pub fn inline_call(b: ir.Body, k: u64) -> bool {
-    inline_call_for(b, k, false)
-}
-
-pub fn inline_call_for(b: ir.Body, k: u64, arm: bool) -> bool {
     inline_float(b, k) != None
-        || inline_simd(b, k) != None
         || inline_pack(b, k) != None
-        || (!arm && (inline_swizzle(b, k) || inline_vec(b, k)))
         || inline_mul_wide(b, k)
         || inline_div_wide(b, k)
         || inline_bit_count(b, k) != None
