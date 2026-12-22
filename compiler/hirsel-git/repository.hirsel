@@ -9,6 +9,8 @@ pub opaque type Repository {
     databases: List[(Dir, String)],
     indexes: Option[List[Index]],
     packed: Option[PackedRefs],
+    config: String,
+    remote: RemoteConfig,
     basic_config: bool,
     bare_ref_writes: bool,
     worktree_ref_writes: bool,
@@ -1257,12 +1259,20 @@ pub fn read_tree(mut repo: Repository, name: String) -> Result[Object, String] w
 }
 
 pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
-    let mut config = option.unwrap_or(text(common, "config")?, "")
+    let original = option.unwrap_or(text(common, "config")?, "")
+    let mut config = clone(original)
     string.make_ascii_lower(mut config)
     let mut width = 20u64
     let mut at = 0u64
     let mut extensions = false
-    let mut origin = false
+    let mut section: Option[String] = None
+    let mut branch = false
+    let mut remote = RemoteConfig(
+        urls: map.new(),
+        mappings: map.new(),
+        remotes: map.new(),
+        merges: map.new(),
+    )
     let mut core_section = false
     let mut bare = false
     let mut simple = true
@@ -1271,6 +1281,7 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
     let mut worktree = false
     let mut trust_filemode = true
     while let Some((line, next)) = string.next_line(config, at) {
+        let raw_row = string.trim_ascii(string.slice(original, at, at + string.byte_len(line)))
         at = next
         let row = string.trim_ascii(line)
         if string.is_empty(row) || string.starts_with(row, "#") || string.starts_with(row, ";") {
@@ -1279,16 +1290,20 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         if string.starts_with(row, "[") {
             extensions = row == "[extensions]"
             core_section = row == "[core]"
-            origin = bare && row == "[remote \"origin\"]"
-            simple = simple && (extensions || core_section || origin)
-        } else if origin {
-            let Some((key, value)) = string.split_once(row, "=") else {
-                simple = false
-                continue
+            branch = string.starts_with(raw_row, "[branch \"")
+            section = if branch {
+                section_name(raw_row, "[branch \"")
+            } else {
+                section_name(raw_row, "[remote \"")
             }
-            simple = simple
-                && string.trim_ascii(key) == "url"
-                && safe_origin(string.trim_ascii(value))
+            if let Some(name) = view section {
+                simple = simple && config_name(name) && (branch || !string.contains(name, "/"))
+            } else {
+                simple = simple && (extensions || core_section)
+            }
+        } else if let Some(name) = view section {
+            let accepted = remote_key(mut remote, name, branch, raw_row)
+            simple = simple && accepted
         } else if core_section {
             let Some((key, value)) = string.split_once(row, "=") else {
                 simple = false
@@ -1358,6 +1373,8 @@ pub fn open(head: Dir, common: Dir) -> Result[Repository, String] waits {
         databases: [(common, "objects/")],
         indexes: None,
         packed: None,
+        config: take original,
+        remote: take remote,
         basic_config: simple,
         bare_ref_writes: bare && simple && no_reflogs,
         worktree_ref_writes: simple && worktree && log_branches,
@@ -1870,4 +1887,161 @@ fn related_refs(
         }
     }
     Ok(take out)
+}
+
+type RemoteConfig {
+    urls: Map[String, String],
+    mappings: Map[String, ()],
+    remotes: Map[String, String],
+    merges: Map[String, String],
+}
+
+fn section_name(row: String, prefix: String) -> Option[String] {
+    let Some(tail) = string.strip_prefix(row, prefix) else {
+        return None
+    }
+    let Some(name) = string.strip_suffix(tail, "\"]") else {
+        return None
+    }
+    Some(clone(name))
+}
+
+fn config_name(name: String) -> bool {
+    valid_ref("refs/heads/\(name)")
+        && !string.starts_with(name, "-")
+        && !string.contains(name, "\"")
+        && !string.contains(name, "#")
+        && !string.contains(name, ";")
+}
+
+fn remote_key(mut config: RemoteConfig, name: String, branch: bool, row: String) -> bool {
+    let Some((raw, contents)) = string.split_once(row, "=") else {
+        return false
+    }
+    let key = string.trim_ascii(raw)
+    let value = string.trim_ascii(contents)
+    if branch {
+        if key == "remote" && config_name(value) && !map.contains(config.remotes, name) {
+            map.insert(mut config.remotes, clone(name), clone(value))
+            return true
+        }
+        if key == "merge"
+            && string.starts_with(value, "refs/heads/")
+            && valid_ref(value)
+            && !map.contains(config.merges, name) {
+            map.insert(mut config.merges, clone(name), clone(value))
+            return true
+        }
+    } else {
+        if key == "url" && safe_origin(value) && !map.contains(config.urls, name) {
+            map.insert(mut config.urls, clone(name), clone(value))
+            return true
+        }
+        if key == "fetch"
+            && value == "+refs/heads/*:refs/remotes/\(name)/*"
+            && !map.contains(config.mappings, name) {
+            map.insert(mut config.mappings, clone(name), ())
+            return true
+        }
+    }
+    false
+}
+
+pub fn remote_names(repo: Repository) -> Result[List[String], String] {
+    if !repo.basic_config {
+        return Error("unsupported Git remote configuration")
+    }
+    let mut names: List[String] = []
+    for (name, _) in repo.remote.urls {
+        list.push(mut names, clone(name))
+    }
+    list.sort_stable(
+        mut names,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    Ok(take names)
+}
+
+pub fn remote_url(repo: Repository, name: String) -> Result[Option[String], String] {
+    if !repo.basic_config {
+        return Error("unsupported Git remote configuration")
+    }
+    if let Some(value) = map.get(repo.remote.urls, name) {
+        return Ok(Some(clone(value)))
+    }
+    Ok(None)
+}
+
+pub fn tracking_ref(repo: Repository, name: String, branch: String) -> Result[String, String] {
+    if !map.contains(repo.remote.urls, name)
+        || !map.contains(repo.remote.mappings, name)
+        || !config_name(branch) {
+        return Error("missing Git remote tracking refspec")
+    }
+    Ok("refs/remotes/\(name)/\(branch)")
+}
+
+pub fn upstream(repo: Repository, branch: String) -> Result[String, String] {
+    let Some(name) = map.get(repo.remote.remotes, branch) else {
+        return Error("missing upstream remote")
+    }
+    let Some(merge) = map.get(repo.remote.merges, branch) else {
+        return Error("missing upstream branch")
+    }
+    tracking_ref(repo, name, option.unwrap(string.strip_prefix(merge, "refs/heads/")))
+}
+
+fn append_config(repo: Repository, section: String) -> Result[(), String] waits {
+    if !repo.basic_config || string.byte_len(repo.config) + string.byte_len(section) + 2 > 1048576 {
+        return Error("unsupported Git configuration")
+    }
+    let mut lock = host.open(repo.common, "config.lock", CreateNew) ?=> |_| "cannot lock Git config"
+    let staged: Result[Publication, String] = match text(repo.common, "config") {
+        Ok(
+            Some(raw),
+        ) if raw == repo.config => match write_ref_line(mut lock, "\(raw)\n\(section)") {
+            Ok(()) => Ok(Applied),
+            Error(why) => Error(clone(why)),
+        },
+        _ => Error("Git config changed before publication"),
+    }
+    let _ = finish_ref(repo.common, "config", "config.lock", take lock, take staged, false)?
+    Ok(())
+}
+
+pub fn add_remote(repo: Repository, name: String, url: String) -> Result[(), String] waits {
+    if !config_name(name) || string.contains(name, "/") || !safe_origin(url) {
+        return Error("invalid Git remote name or URL")
+    }
+    if map.contains(repo.remote.urls, name) || map.contains(repo.remote.mappings, name) {
+        return Error("remote already exists")
+    }
+    append_config(
+        repo, "[remote \"\(name)\"]\n\turl = \(url)\n\tfetch = +refs/heads/*:refs/remotes/\(name)/*",
+    )
+}
+
+pub fn set_upstream(
+    repo: Repository,
+    branch: String,
+    name: String,
+    remote_branch: String,
+) -> Result[(), String] waits {
+    let tracked = tracking_ref(repo, name, remote_branch)?
+    if !config_name(branch)
+        || direct(repo, "refs/heads/\(branch)")? == None
+        || direct(repo, tracked)? == None {
+        return Error("missing local or upstream branch")
+    }
+    if map.contains(repo.remote.remotes, branch) || map.contains(repo.remote.merges, branch) {
+        if upstream(repo, branch)? == tracked {
+            return Ok(())
+        }
+        return Error("branch already has an upstream")
+    }
+    append_config(
+        repo, "[branch \"\(branch)\"]\n\tremote = \(name)\n\tmerge = refs/heads/\(remote_branch)",
+    )
 }
