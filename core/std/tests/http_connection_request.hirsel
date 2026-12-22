@@ -531,14 +531,15 @@ fn disk_file_handler(
     req: std.http.Request,
     _scratch: Region,
     mut _out: std.http.Responder,
-    indexed: (Dir, u64, i64),
+    indexed: (Dir, u64, i64, u64),
 ) -> Result[std.http.Outcome, std.http.HandlerError] {
-    let (root, size, modified_ns) = indexed
+    let (root, size, modified_ns, inode) = indexed
     let mut span = std.http_writer.FileSpan(
         root,
         path: string.from("film.mp4"),
         size,
         modified_ns,
+        inode,
         offset: 0u64,
         length: size,
     )
@@ -633,7 +634,7 @@ fn receive_short_range(n: Net, c: Clock, address: Addr) -> bool waits {
 
 fn serve_disk_fixture(d: Dir, n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let stat = result.unwrap(std.dir.stat(d, "film.mp4"))
-    let mut routes: std.router.Builder[(Dir, u64, i64)] = std.router.builder()
+    let mut routes: std.router.Builder[(Dir, u64, i64, u64)] = std.router.builder()
     result.unwrap(std.router.add(mut routes, "GET", "/film.mp4", std.router.raw(disk_file_handler)))
     let (
         _server,
@@ -645,7 +646,7 @@ fn serve_disk_fixture(d: Dir, n: Net, c: Clock, tasks: Tasks) -> bool waits {
         discard_diagnostics(),
         request_config(),
         take routes,
-        (host.read_only(d), stat.size, stat.modified_ns),
+        (host.read_only(d), stat.size, stat.modified_ns, stat.inode),
     )
     receive_short_range(n, c, address)
         && receive_file(n, c, address, false)
@@ -670,6 +671,110 @@ fn http_disk_file_budget(d: Dir, tasks: Tasks) -> bool waits {
             serve_disk_fixture(d, n, c, t)
         },
     )
+}
+
+// Replaces the file after the reply names its version, the way a release tool renames a
+// new file into place while a request is in flight.
+fn replaced_file_handler(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    state: (Dir, u64),
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (root, length) = state
+    let old = result.unwrap(std.dir.stat(root, "film.mp4"))
+    let span = std.http_writer.FileSpan(
+        root,
+        path: string.from("film.mp4"),
+        size: old.size,
+        modified_ns: old.modified_ns,
+        inode: old.inode,
+        offset: 0u64,
+        length,
+    )
+    let reply = std.http.response_file(200, take span)?
+    result.unwrap(host.rename(root, "next.mp4", "film.mp4"))
+    Ok(Reply(take reply))
+}
+
+// Two files of one size written inside one timestamp tick have equal times.
+fn paired_files(root: Dir, name: String, size: u64) -> Dir waits {
+    let mut old: Bytes = list.new()
+    list.fill(mut old, size, b'a')
+    let mut new: Bytes = list.new()
+    list.fill(mut new, size, b'b')
+    for at in 0u64 .. 200 {
+        let path = "\(name)-\(at)"
+        result.unwrap(std.dir.create_dir(root, path))
+        let pair = result.unwrap(std.dir.narrow(root, path))
+        result.unwrap(std.file.write(pair, "film.mp4", old))
+        result.unwrap(std.file.write(pair, "next.mp4", new))
+        let first = result.unwrap(std.dir.stat(pair, "film.mp4"))
+        let second = result.unwrap(std.dir.stat(pair, "next.mp4"))
+        if first.modified_ns == second.modified_ns {
+            return pair
+        }
+    }
+    fail("no two files shared a modification time")
+}
+
+fn file_status(n: Net, c: Clock, address: Addr) -> u16 waits {
+    let req = std.http_client.Request(
+        method: "GET",
+        target: "/film.mp4",
+        headers: [std.http_client.Header(name: "Connection", value: Public(b"close"))],
+        body: Fixed(0),
+    )
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 1000)
+    let mut client = result
+        .unwrap(std.http_client.dial(n, address, "example.test", c, req, deadline))
+    result.unwrap(std.http_client.finish_request(mut client, 65536))
+    let status = std.http_client.status(std.http_client.head(client))
+    std.http_client.close(take client)
+    status
+}
+
+// The replacement has the size and time of the file the reply named, so only its inode
+// differs. A short span leaves with the head and a long one block by block; neither may
+// carry a byte of the replacement under the old head.
+fn http_replaced_file_refused(root: Dir, tasks: Tasks) waits {
+    let mut sent = string.new()
+    for (name, length) in [("whole", 30u64), ("blocks", 40000u64)] {
+        let pair = paired_files(root, name, 40000)
+        let refused = coalesced_wire(
+            tasks,
+            scoped fn(n: Net, c: Clock, group: Tasks) -> bool waits {
+                let mut routes: std.router.Builder[(Dir, u64)] = std.router.builder()
+                result
+                    .unwrap(std.router.add(
+                    mut routes,
+                    "GET",
+                    "/film.mp4",
+                    std.router.raw(replaced_file_handler),
+                ))
+                let (
+                    _server,
+                    address,
+                ) = listen_requests(
+                    n,
+                    c,
+                    group,
+                    discard_diagnostics(),
+                    request_config(),
+                    take routes,
+                    (pair, length),
+                )
+                file_status(n, c, address) == 500
+            },
+        )
+        if !refused {
+            string.push(mut sent, " ")
+            string.push(mut sent, name)
+        }
+    }
+    if string.byte_len(sent) != 0 {
+        fail("a replaced file was sent:\(sent)")
+    }
 }
 
 fn file_reply(

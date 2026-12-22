@@ -633,7 +633,7 @@ Preserve library bytes and relative paths when preparing HTML assets.
 A precompressed `.gz` sibling supplies the gzip
 representation for a compressible file. The connection streams the selected span under the
 read-only directory grant with bounded memory. A response's `Content-Length`, ETag and body
-describe one version of the file, named by its size and modification time. A file whose version
+describe one version of the file, named by its size, modification time and inode. A file whose version
 changed since indexing is hashed again for the request and served under its original name. Its
 fingerprinted name then receives 404. A version change after the head is chosen gives 500 before
 the head is sent. Select a representation with `Accept-Encoding`, send `Vary: Accept-Encoding`
