@@ -1675,7 +1675,9 @@ These two forms and listed members fetch nothing. An archive inside the workspac
 is bound by its path from the manifest (`archive`), its read confined to the workspace. An
 archive outside the workspace is verified, its entries put in the package store, and its
 head bound to the store (`locator: Store`), so `--package-store` must hold it for later
-commands. See [HDATA bindings](hdata.md#dependency-bindings)
+commands. `lock`, `fetch`, `add`, `update` and `remove` put the entries of every bound
+archive they read in the package store, because `--offline` and `--frozen` open no
+archive. See [HDATA bindings](hdata.md#dependency-bindings)
 and [Git sources](#git-sources).
 
 To distribute an archive with the workspace, keep the archive inside the
