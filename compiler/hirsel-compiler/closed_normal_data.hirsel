@@ -3,6 +3,7 @@
 type DataItem: plain =
     ArrayField(u8, u64)
     | ArrayRow(u32, u64)
+    | ArrayFunction(u8, u32, u64)
     | ScalarField(u8)
     | VectorField(u8)
     | FunctionField(u8, u32)
@@ -40,6 +41,18 @@ type DataShape {
     sendable: bool,
 }
 
+// A descriptor field, as in a codec key, names its code signature like the
+// descriptor table row does.
+fn code_field(c: check.Checked, ids: Indices, t: u32) -> Option[(u8, u32)] {
+    if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
+        return Some((28u8, ir.dup(row_for(ids.signatures, ft)?)))
+    }
+    if types.callable_scope(c.tys, t) != Some(source.syntax.PLAIN) {
+        return None
+    }
+    Some((8u8, ir.dup(row_for(ids.signatures, t)?)))
+}
+
 fn checked_edge(c: check.Checked, ids: Indices, ty: u32) -> Option[DataEdge] {
     let mut t = ty
     let mut lists = 0u64
@@ -57,12 +70,9 @@ fn checked_edge(c: check.Checked, ids: Indices, ty: u32) -> Option[DataEdge] {
         InlineField(inline_layout(c, ids, t)?.row)
     } else if let Some((payload, edge)) = normal_node(c, t) {
         NodeField(edge, node_payload_row(c, ids, payload))
-    } else if let types.StaticFnOf(ft) = c.tys[int.widen(t)] {
-        // A descriptor field, as in a codec key, names its code signature
-        // like the descriptor table row does.
-        FunctionField(28, row_for(ids.signatures, ft)?)
-    } else if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) {
-        FunctionField(8, row_for(ids.signatures, t)?)
+    } else if plain_code(c, t) {
+        let (kind, number) = code_field(c, ids, t)?
+        FunctionField(kind, number)
     } else if owned_callable(c, t) {
         FunctionField(9, row_for(ids.signatures, t)?)
     } else if let types.FrozenBuffer = c.tys[int.widen(t)] {
@@ -74,6 +84,10 @@ fn checked_edge(c: check.Checked, ids: Indices, ty: u32) -> Option[DataEdge] {
         ScalarField(6)
     } else if let Some((element, n)) = types.inline_parts(c.tys, t) {
         match tag(element) {
+            Error(_) if plain_code(c, element) => {
+                let (kind, number) = code_field(c, ids, element)?
+                ArrayFunction(kind, number, n)
+            },
             Ok(k) => ArrayField(k, n),
             Error(_) => ArrayRow(inline_layout(c, ids, element)?.row, n),
         }
@@ -435,6 +449,12 @@ fn data_edge(
             shape_word(mut out, number_row(mut rows, child), wide)
             ir.put_word_le(mut out, n)
         },
+        ArrayFunction(kind, number, n) => {
+            shape_word(mut out, 7, wide)
+            let item = DataEdge(lists: 0, item: FunctionField(kind, number))
+            data_edge(mut out, item, mut rows, signatures, wide)?
+            ir.put_word_le(mut out, n)
+        },
         FrozenField => shape_word(mut out, 20, wide),
         FunctionField(kind, number) => {
             let Some(index) = ir.map_get(signatures, Callback(number)) else {
@@ -582,7 +602,7 @@ fn wide_edge(
 ) -> Result[(), String] {
     if let InlineField(child) | ArrayRow(child, _) | NodeField(_, child) = edge.item {
         let _ = number_row(mut rows, child)
-    } else if let FunctionField(_, number) = edge.item {
+    } else if let FunctionField(_, number) | ArrayFunction(_, number, _) = edge.item {
         if option.is_none(ir.map_get(sigs.ids, Callback(number))) {
             let mut wire: Bytes = ir.empty_list()
             let sig = code_signature(ids, number)
@@ -655,7 +675,7 @@ fn edge_layout(c: check.Checked, ids: Indices, mut p: Plan, edge: DataEdge) -> R
             let _ = number_row(mut p.shapes, child)
             data_layout(c, ids, mut p, child)?
         }
-    } else if let FunctionField(_, number) = edge.item {
+    } else if let FunctionField(_, number) | ArrayFunction(_, number, _) = edge.item {
         let sig = code_signature(ids, number)
         let _ = normal_intern(c, ids, sig, mut p, Callback(number), ENV)?
     }
@@ -813,4 +833,36 @@ fn result_views(
         )
     }
     Ok(())
+}
+
+// An allocation and the pointee it returns name the same element edges.
+fn storage_wire(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result[Bytes, String] {
+    if let Some(data) = map.get(p.storage_wires, row) {
+        return Ok(ir.dup(data))
+    }
+    let Some(found) = ir.map_get(ids.storage_types, row) else {
+        return Error(normal_site_problem("storage_wire", row))
+    }
+    let t = ir.dup(found)
+    let edges: List[u32] = match c.tys[int.widen(t)] {
+        types.MapOf(k: k, v: v) => [k, v],
+        _ => [t],
+    }
+    let mut fields: List[DataEdge] = ir.empty_list()
+    for ty in edges {
+        let Some(edge) = checked_edge(c, ids, ty) else {
+            return Error(normal_problem(Layout(ty)))
+        }
+        edge_layout(c, ids, mut p, edge)?
+        ir.push(mut fields, edge)
+    }
+    let field = if list.len(fields) == 2 {
+        MapField(fields[0], fields[1])
+    } else {
+        Edge(fields[0])
+    }
+    let mut data: Bytes = ir.empty_list()
+    data_field(mut data, field, mut p.shapes, p.signatures, false)?
+    ir.map_insert(mut p.storage_wires, row, ir.dup(data))
+    Ok(take data)
 }
