@@ -1,4 +1,4 @@
-// Pure core logic for `hirsel search` and `hirsel info`, shared between
+// Core logic for `hirsel search` and `hirsel info`, shared between
 // `tools/self-hosting/prepared_pkg_discovery.hirsel` and native `@test` laws in
 // `compiler/hirsel-cli-args/cache_discovery_registry_laws.hirsel`.
 
@@ -101,7 +101,7 @@ pub fn disc_valid_origin_host(host: String) -> bool {
 }
 
 pub fn disc_parse_registry_origin(raw_opt: Option[String]) -> Result[String, String] {
-    let err = "expected an HTTPS registry origin or a loopback HTTP origin with a port"
+    let err = "expected an HTTPS registry origin"
     let Some(raw) = raw_opt else {
         return Ok(DEFAULT_DISCOVERY_ORIGIN)
     }
@@ -150,40 +150,6 @@ pub fn disc_parse_registry_origin(raw_opt: Option[String]) -> Result[String, Str
         }
         return Ok("https://\(host)")
     }
-    if n > 7 && string.slice(raw, 0, 7) == "http://" {
-        let mut auth_end = n
-        if b[n - 1] == b'/' {
-            auth_end = n - 1
-        }
-        for i in 7u64 .. auth_end {
-            if b[i] == b'/' {
-                return Error(err)
-            }
-        }
-        let auth = pkg_archive_core.ascii_lower(clone(string.slice(raw, 7, auth_end)))
-        let ab = string.as_bytes(auth)
-        let an = list.len(ab)
-        let mut colon = an
-        let mut i = an
-        while i > 0 {
-            i -= 1
-            if ab[i] == b':' {
-                colon = i
-                break
-            }
-        }
-        if colon == an || colon == 0 {
-            return Error(err)
-        }
-        let host = string.slice(auth, 0, colon)
-        if host != "127.0.0.1" && host != "localhost" && host != "[::1]" {
-            return Error(err)
-        }
-        let Some(port) = disc_parse_port(clone(string.slice(auth, colon + 1, an))) else {
-            return Error(err)
-        }
-        return Ok("http://\(host):\(port)")
-    }
     Error(err)
 }
 
@@ -192,9 +158,6 @@ pub fn disc_origin_authority(origin: String) -> String {
     let n = list.len(b)
     if n > 8 && string.slice(origin, 0, 8) == "https://" {
         return clone(string.slice(origin, 8, n))
-    }
-    if n > 7 && string.slice(origin, 0, 7) == "http://" {
-        return clone(string.slice(origin, 7, n))
     }
     clone(origin)
 }
@@ -377,12 +340,13 @@ pub fn disc_parse_registry_target(target: String) -> Option[(String, Option[Stri
     Some((take identity, None))
 }
 
-pub fn serve_search_pure(
+pub fn serve_search(
     commands: List[table.Command],
     request: parse.Request,
     has_lock: bool,
     dep_rows: List[LockedDepRow],
-) -> render.Output {
+    ask: scoped fn(String, String) -> Result[RemoteReply, String] waits,
+) -> render.Output waits {
     let cmd = view commands[request.command]
     let json = parse.has_option(commands, request, "--json")
 
@@ -406,7 +370,8 @@ pub fn serve_search_pure(
     let mut local_only = false
     let mut registry_only = false
     let mut pure_only = false
-    let mut has_kind_filter = false
+    let mut kind_filter: Option[String] = None
+    let mut allow_filter: Option[List[String]] = None
     let mut scope_filter: Option[String] = None
     let mut limit = 10u64
     let mut origin_raw: Option[String] = None
@@ -467,7 +432,7 @@ pub fn serve_search_pure(
                     "null",
                 )
             }
-            has_kind_filter = true
+            kind_filter = Some(take k)
         } else if opt_has_name(names, "--allow") {
             let Some(raw_kinds) = clone(opt.value) else {
                 return disc_error(
@@ -482,6 +447,7 @@ pub fn serve_search_pure(
             }
             let kb = string.as_bytes(raw_kinds)
             let kn = list.len(kb)
+            let mut kinds: List[String] = []
             let mut start = 0u64
             for i in 0u64 .. kn + 1 {
                 if i == kn || kb[i] == b',' {
@@ -496,9 +462,11 @@ pub fn serve_search_pure(
                             "null",
                         )
                     }
+                    list.push(mut kinds, take part)
                     start = i + 1
                 }
             }
+            allow_filter = Some(take kinds)
         } else if opt_has_name(names, "--scope") {
             scope_filter = clone(opt.value)
         } else if opt_has_name(names, "--limit") {
@@ -575,7 +543,8 @@ pub fn serve_search_pure(
     if !registry_only && mode == "packages" {
         let q_lower = pkg_archive_core.ascii_lower(clone(query_text))
         let mods = diag.decode_modules(diag_data.modules_text())
-        if !has_kind_filter {
+        let checked_only = pure_only || option.is_some(kind_filter) || option.is_some(allow_filter)
+        if !checked_only {
             for m in disc_unique_modules(clone(mods.std_modules)) {
                 if list.len(local_hits) >= limit {
                     break
@@ -636,7 +605,7 @@ pub fn serve_search_pure(
             }
         }
         locked_deps_present = has_lock && !list.is_empty(dep_rows)
-        if !pure_only && !has_kind_filter {
+        if !checked_only {
             for row in dep_rows {
                 if list.len(local_hits) >= limit {
                     break
@@ -678,45 +647,81 @@ pub fn serve_search_pure(
     }
     string.push(mut local_json, "]")
 
+    let mut found: List[RemoteHit] = list.new()
+    let mut head: Option[String] = None
+    let mut failure: Option[RemoteFailure] = None
+    if !local_only {
+        let mut known: List[String] = list.new()
+        for hit in local_hits {
+            list.push(mut known, clone(hit.package))
+        }
+        let filters = RemoteFilters(
+            pure_only: pure_only,
+            kind: take kind_filter,
+            allow: take allow_filter,
+            scope: clone(scope_filter),
+        )
+        match search_remote(origin, mode, query_text, limit, filters, known, ask) {
+            Ok((take hits, take at)) => {
+                found = take hits
+                head = take at
+            },
+            Error(take why) => {
+                failure = Some(take why)
+            },
+        }
+    }
     let reg_status = if local_only {
         "skipped"
-    } else {
+    } else if option.is_some(failure) {
         "unavailable"
+    } else {
+        "ok"
     }
     let locked_bool = if locked_deps_present {
         "true"
     } else {
         "false"
     }
-    let result_json = "{\"query\":\(watch_cli.json_quoted(clone(query_text))),\"mode\":\"\(mode)\",\"sources\":{\"local\":{\"release\":\"0.0.0-dev\",\"locked_deps\":\(locked_bool)},\"registry\":{\"origin\":\(watch_cli.json_quoted(clone(origin))),\"release_head\":null,\"status\":\"\(reg_status)\"}},\"local\":\(local_json),\"registry\":[]}"
-
-    let net_msg = "registry discovery unavailable: standalone hirsel is not granted Net access for \(origin)"
-    if registry_only {
-        return disc_error(
-            "search",
-            json,
-            Class(Blocked()),
-            "network",
-            Some("registry"),
-            net_msg,
-            result_json,
-        )
+    let mut remote_json = "["
+    for hit in found {
+        if remote_json != "[" {
+            string.push(mut remote_json, ",")
+        }
+        string.push(mut remote_json, hit.json)
     }
-
-    let mut next_json = "[]"
-    if !list.is_empty(local_hits) {
-        next_json = "[{\"argv\":[\"hirsel\",\"info\",\(watch_cli.json_quoted(clone(local_hits[0].use_hint)))]}]"
+    string.push(mut remote_json, "]")
+    let head_json = match head {
+        Some(at) => watch_cli.json_quoted(clone(at)),
+        None => "null",
     }
+    let result_json = "{\"query\":\(watch_cli.json_quoted(clone(query_text))),\"mode\":\"\(mode)\",\"sources\":{\"local\":{\"release\":\"0.0.0-dev\",\"locked_deps\":\(locked_bool)},\"registry\":{\"origin\":\(watch_cli.json_quoted(clone(origin))),\"release_head\":\(head_json),\"status\":\"\(reg_status)\"}},\"local\":\(local_json),\"registry\":\(remote_json)}"
 
     let mut diags_json = "["
     let mut err_text = string.new()
-    if !local_only {
+    if let Some(why) = failure {
+        if registry_only || why.code != "network" {
+            return disc_error(
+                "search",
+                json,
+                clone(why.exit),
+                clone(why.code),
+                Some("registry"),
+                clone(why.message),
+                result_json,
+            )
+        }
         string.push(
-            mut diags_json, "{\"severity\":\"warning\",\"kind\":\"transport\",\"code\":\"network\",\"message\":\(watch_cli.json_quoted(clone(net_msg)))}",
+            mut diags_json, "{\"severity\":\"warning\",\"kind\":\"transport\",\"code\":\"network\",\"message\":\(watch_cli.json_quoted(clone(why.message)))}",
         )
-        string.push(mut err_text, "warning: \(net_msg)\n")
+        string.push(mut err_text, "warning: \(why.message)\n")
     }
     string.push(mut diags_json, "]")
+    let next_json = if list.is_empty(local_hits) {
+        remote_next(found)
+    } else {
+        "[{\"argv\":[\"hirsel\",\"info\",\(watch_cli.json_quoted(clone(local_hits[0].use_hint)))]}]"
+    }
 
     if json {
         return render.Output(
@@ -726,15 +731,33 @@ pub fn serve_search_pure(
         )
     }
 
-    let mut human = string.new()
+    let mut human = "LOCAL (core / std / locked):\n"
     if list.is_empty(local_hits) {
-        string.push(mut human, "no local hits for \(query_text)\n")
-    } else {
-        for hit in local_hits {
-            string.push(mut human, "\(hit.package)  \(hit.use_hint)  [\(hit.origin)]\n")
+        string.push(mut human, "  (none)\n")
+    }
+    for hit in local_hits {
+        string.push(mut human, "  \(hit.package)  \(hit.use_hint)  [\(hit.origin)]\n")
+    }
+    string.push(mut human, "\nREGISTRY (\(disc_origin_authority(origin))")
+    if let Some(at) = head {
+        let size = match string.split_once(at, " ") {
+            Some((n, _)) => one_line(n),
+            None => one_line(at),
+        }
+        string.push(mut human, " @ head \(size)")
+    } else if reg_status != "ok" {
+        string.push(mut human, " \(reg_status)")
+    }
+    string.push(mut human, "):\n")
+    if list.is_empty(found) {
+        string.push(mut human, "  (none)\n")
+    }
+    for hit in found {
+        for line in hit.lines {
+            string.push(mut human, line)
+            string.push_char(mut human, '\n')
         }
     }
-    let _ = disc_origin_authority(origin)
     render.Output(status: 0, out: take human, err: take err_text)
 }
 
@@ -772,12 +795,13 @@ pub fn info_builtin_source_path(
     None
 }
 
-pub fn serve_info_pure(
+pub fn serve_info(
     commands: List[table.Command],
     request: parse.Request,
     dep_rows: List[LockedDepRow],
     builtin_source_text: Option[String],
-) -> render.Output {
+    ask: scoped fn(String, String) -> Result[RemoteReply, String] waits,
+) -> render.Output waits {
     let cmd = view commands[request.command]
     let json = parse.has_option(commands, request, "--json")
 
@@ -912,7 +936,7 @@ pub fn serve_info_pure(
         }
     }
     if has_at {
-        let Some((identity, _)) = disc_parse_registry_target(clone(target)) else {
+        let Some((identity, version)) = disc_parse_registry_target(clone(target)) else {
             return disc_error(
                 "info",
                 json,
@@ -923,16 +947,36 @@ pub fn serve_info_pure(
                 "null",
             )
         }
-        return disc_error(
-            "info",
-            json,
-            Class(Blocked()),
-            "network",
-            Some(
-                "registry",
-            ), "registry discovery unavailable: standalone hirsel is not granted Net access to fetch \(identity) from \(origin)",
-            "null",
+        let shown = Card(
+            interface: interface_flag,
+            authority: authority_flag,
+            deps: deps_flag,
+            module_name: take module_opt,
+            source: take source_opt,
         )
+        match info_remote(origin, identity, version, shown, ask) {
+            Ok((card, human)) => {
+                if !json {
+                    return render.Output(status: 0, out: clone(human), err: "")
+                }
+                return render.Output(
+                    status: 0,
+                    out: "{\"v\":2,\"command\":\"info\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Observed\",\"effect\":\"none\"},\"result\":\(card),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+                    err: "",
+                )
+            },
+            Error(
+                why,
+            ) => return disc_error(
+                "info",
+                json,
+                clone(why.exit),
+                clone(why.code),
+                Some("registry"),
+                clone(why.message),
+                "null",
+            ),
+        }
     }
 
     let tn = list.len(tb)

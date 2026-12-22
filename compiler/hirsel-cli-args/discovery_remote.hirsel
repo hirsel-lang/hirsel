@@ -1,0 +1,498 @@
+/// One directory reply: its JSON text and the release head it was served from.
+pub type RemoteReply {
+    body: String,
+    head: Option[String],
+}
+
+type RemoteFailure {
+    exit: render.Exit,
+    code: String,
+    message: String,
+}
+
+/// One registry hit, checked and reduced to what the output needs.
+type RemoteHit {
+    identity: String,
+    site: String,
+    json: String,
+    lines: List[String],
+    add: Option[List[String]],
+}
+
+fn unavailable(why: String) -> RemoteFailure {
+    RemoteFailure(
+        exit: Class(Blocked()),
+        code: "network",
+        message: "registry discovery unavailable: \(why)",
+    )
+}
+
+fn invalid_reply() -> RemoteFailure {
+    unavailable("the registry's reply is not in the expected form")
+}
+
+/// Classifies a failed request. The transport reports a refusal as `HTTP STATUS BODY`.
+fn remote_failure(why: String) -> RemoteFailure {
+    let Some(rest) = string.strip_prefix(why, "HTTP ") else {
+        return unavailable(why)
+    }
+    let mut status = clone(rest)
+    let mut said = ""
+    if let Some((code, body)) = string.split_once(rest, " ") {
+        status = clone(code)
+        said = clone(body)
+    }
+    if status == "404" {
+        return RemoteFailure(
+            exit: Class(Negative()),
+            code: "missing_file",
+            message: "registry target was not found",
+        )
+    }
+    if status != "400" && status != "422" {
+        return unavailable("registry returned HTTP \(status)")
+    }
+    let mut message = "registry rejected the request (HTTP \(status))"
+    region r {
+        if let Ok(reply) = std.json.parse(r, said) {
+            if let Some(text) = std.json.as_text(reply) {
+                message = one_line(text)
+            }
+        }
+    }
+    RemoteFailure(exit: Class(Invalid()), code: "invalid_input", message: take message)
+}
+
+/// `text` on one line, with control characters escaped for a terminal.
+fn one_line(text: String) -> String {
+    let mut out = ""
+    let mut gap = false
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        at = next
+        if char.is_whitespace(c) {
+            gap = !string.is_empty(out)
+            continue
+        }
+        if gap {
+            string.push_char(mut out, ' ')
+            gap = false
+        }
+        let code = char.to_u32(c)
+        if code < 32 || (code >= 127 && code < 160) {
+            string.push(mut out, control_escape(code))
+        } else {
+            string.push_char(mut out, c)
+        }
+    }
+    take out
+}
+
+fn control_escape(code: u32) -> String {
+    let digits = "0123456789abcdef"
+    let high: u64 = int.widen(code / 16)
+    let low: u64 = int.widen(code % 16)
+    "\\u{\(string.slice(digits, high, high + 1))\(string.slice(digits, low, low + 1))}"
+}
+
+fn joined(parts: List[String], sep: String) -> String {
+    let mut out = ""
+    std.string.join(mut out, parts, sep)
+    take out
+}
+
+fn short_signature(text: String) -> String {
+    let line = match string.strip_prefix(text, "pub ") {
+        Some(rest) => one_line(rest),
+        None => one_line(text),
+    }
+    let mut at: u64 = 0
+    let mut n: u64 = 0
+    while let Some((_, next)) = string.next_scalar(line, at) {
+        if n == 160 {
+            return "\(string.slice(line, 0, at))..."
+        }
+        at = next
+        n += 1
+    }
+    take line
+}
+
+fn texts_of(x: std.json.Json, name: String) -> Option[List[String]] {
+    let mut out: List[String] = []
+    let rows = std.json.field(x, name)?
+    for i in 0 .. std.json.array_len(rows)? {
+        list.push(mut out, clone(std.json.as_text(std.json.array_get(rows, i)?)?))
+    }
+    Some(take out)
+}
+
+/// An authority card's verdict and the kinds it names.
+fn authority_of(card: std.json.Json) -> Option[(String, List[String])] {
+    let authority = std.json.field(card, "authority")?
+    let verdict = std.json.field(authority, "verdict")?
+    if let Some(word) = std.json.as_text(verdict) {
+        return Some((clone(word), option.unwrap_or(texts_of(authority, "kinds"), [])))
+    }
+    Some(("kinds", texts_of(authority, "verdict")?))
+}
+
+fn authority_label(verdict: String, kinds: List[String]) -> String {
+    if list.is_empty(kinds) || verdict == "conditional" || verdict == "pure" {
+        return one_line(verdict)
+    }
+    one_line(joined(kinds, "+"))
+}
+
+fn word(x: std.json.Json, name: String) -> Option[String] {
+    result.ok(std.json.text_field(x, name))
+}
+
+fn count(x: std.json.Json, name: String) -> Option[u64] {
+    result.ok(std.json.u64_field(x, name))
+}
+
+fn package_hit(x: std.json.Json) -> Option[RemoteHit] {
+    let identity = word(x, "identity")?
+    let version = word(x, "version")?
+    let _ = word(x, "root")?
+    let status = word(x, "status")?
+    let description = word(x, "description")?
+    let install = word(x, "install")?
+    let official = result.ok(std.json.bool_field(x, "official"))?
+    let (verdict, kinds) = authority_of(x)?
+    let mut exports = ""
+    for name in texts_of(x, "top_exports")? {
+        if !string.is_empty(exports) {
+            string.push(mut exports, ", ")
+        }
+        string.push(mut exports, short_signature(name))
+    }
+    let origin = if official {
+        "official"
+    } else {
+        "community"
+    }
+    let mut add: Option[List[String]] = None
+    if status == "active" && verdict != "unknown" {
+        let mut line: List[String] = ["hirsel", "add", clone(identity)]
+        let mut known = verdict != "kinds" || !list.is_empty(kinds)
+        for kind in kinds {
+            known = known && disc_is_grant_kind(clone(kind))
+        }
+        if verdict == "kinds" {
+            list.push(mut line, "--allow")
+            list.push(mut line, joined(kinds, ","))
+        }
+        if known {
+            add = Some(take line)
+        }
+    }
+    let label = authority_label(verdict, kinds)
+    Some(RemoteHit(
+        site: "",
+        json: "",
+        lines: [
+            "  \(one_line(identity))  \(one_line(version))  [\(origin), \(label)]  \(one_line(description))", "    exports (\(count(x, "exports_count")?)): \(exports)", "    install: \(one_line(install))",
+        ],
+        identity: take identity,
+        add: take add,
+    ))
+}
+
+fn symbol_hit(x: std.json.Json) -> Option[RemoteHit] {
+    let (verdict, kinds) = authority_of(x)?
+    let definition = word(x, "definition")?
+    let signature = short_signature(word(x, "signature")?)
+    Some(RemoteHit(
+        identity: word(x, "identity")?,
+        json: "",
+        lines: [
+            "  \(one_line(definition))  [\(authority_label(verdict, kinds))]  \(signature)", "    API: \(one_line(word(x, "api_url")?))",
+        ],
+        site: take definition,
+        add: None,
+    ))
+}
+
+fn code_hit(x: std.json.Json) -> Option[RemoteHit] {
+    let identity = word(x, "identity")?
+    let path = word(x, "path")?
+    let line = count(x, "line")?
+    let place = "\(path):\(line):\(count(x, "column")?)"
+    let mut lines: List[String] = ["  \(one_line(identity))  \(one_line(place))"]
+    let context = std.json.field(x, "context")?
+    for i in 0 .. std.json.array_len(context)? {
+        let row = std.json.array_get(context, i)?
+        if count(row, "line")? == line {
+            list.push(mut lines, "    \(one_line(word(row, "text")?))")
+        }
+    }
+    Some(RemoteHit(
+        identity: take identity,
+        site: "\(word(x, "root")?)/\(place)",
+        json: "",
+        lines: take lines,
+        add: None,
+    ))
+}
+
+fn hits_of(body: String, mode: String) -> Option[List[RemoteHit]] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return None
+        }
+        if mode == "packages" {
+            return hit_rows(doc, mode)
+        }
+        hit_rows(std.json.field(doc, "hits")?, mode)
+    }
+}
+
+fn hit_rows(rows: std.json.Json, mode: String) -> Option[List[RemoteHit]] {
+    let mut out: List[RemoteHit] = []
+    for i in 0 .. std.json.array_len(rows)? {
+        let row = std.json.array_get(rows, i)?
+        let mut hit = if mode == "packages" {
+            package_hit(row)?
+        } else if mode == "symbols" {
+            symbol_hit(row)?
+        } else {
+            code_hit(row)?
+        }
+        std.json.push_json(mut hit.json, row)
+        list.push(mut out, take hit)
+    }
+    Some(take out)
+}
+
+type RemoteFilters {
+    pure_only: bool,
+    kind: Option[String],
+    allow: Option[List[String]],
+    scope: Option[String],
+}
+
+/// Asks the package directory once. Hits repeat neither each other nor a package in `local`.
+fn search_remote(
+    origin: String,
+    mode: String,
+    query: String,
+    limit: u64,
+    filters: RemoteFilters,
+    local: List[String],
+    ask: scoped fn(String, String) -> Result[RemoteReply, String] waits,
+) -> Result[(List[RemoteHit], Option[String]), RemoteFailure] waits {
+    let mut filter: List[(String, schema.Value)] = []
+    if let Some(kinds) = filters.allow {
+        list.push(mut filter, ("authority_within", schema.texts(kinds)))
+    }
+    if let Some(kind) = filters.kind {
+        list.push(mut filter, ("authority", schema.text(kind)))
+    }
+    if filters.pure_only {
+        list.push(mut filter, ("pure_only", schema.flag(true)))
+    }
+    if let Some(scope) = filters.scope {
+        list.push(mut filter, ("scope", schema.text(scope)))
+    }
+    let mut members: List[
+        (String, schema.Value),
+    ] = [("query", schema.text(query)), ("limit", schema.number(limit))]
+    if !list.is_empty(filter) {
+        list.push(mut members, ("filter", schema.object(filter)))
+    }
+    let mut arguments = ""
+    schema.write(mut arguments, schema.object(members))
+    let tool = if mode == "packages" {
+        "search"
+    } else if mode == "symbols" {
+        "symbol_search"
+    } else {
+        "code_search"
+    }
+    let reply = ask("\(origin)/v1/discovery/\(tool)", arguments) ?=> |e| remote_failure(e)
+    let Some(found) = hits_of(reply.body, mode) else {
+        return Error(invalid_reply())
+    }
+    let mut seen: List[String] = []
+    for name in local {
+        list.push(mut seen, "\(name)\n")
+    }
+    let mut out: List[RemoteHit] = []
+    for hit in found {
+        let key = "\(hit.identity)\n\(hit.site)"
+        if list.len(out) < limit && !list.contains(seen, key) {
+            list.push(mut seen, take key)
+            list.push(mut out, clone(hit))
+        }
+    }
+    Ok((take out, clone(reply.head)))
+}
+
+/// The commands that follow from the first registry hit.
+fn remote_next(hits: List[RemoteHit]) -> String {
+    if list.is_empty(hits) || option.is_none(disc_parse_registry_target(hits[0].identity)) {
+        return "[]"
+    }
+    let mut out = "[{\"argv\":[\"hirsel\",\"info\",\(watch_cli.json_quoted(clone(hits[0].identity)))]}"
+    if let Some(line) = view hits[0].add {
+        let mut argv = ""
+        schema.write(mut argv, schema.texts(line))
+        string.push(mut out, ",{\"argv\":\(argv)}")
+    }
+    string.push_char(mut out, ']')
+    take out
+}
+
+/// What `hirsel info` was asked to show.
+type Card {
+    interface: bool,
+    authority: bool,
+    deps: bool,
+    module_name: Option[String],
+    source: Option[String],
+}
+
+fn info_remote(
+    origin: String,
+    identity: String,
+    version: Option[String],
+    shown: Card,
+    ask: scoped fn(String, String) -> Result[RemoteReply, String] waits,
+) -> Result[(String, String), RemoteFailure] waits {
+    let mut members: List[(String, schema.Value)] = [("identity", schema.text(identity))]
+    if let Some(exact) = version {
+        list.push(mut members, ("version", schema.text(exact)))
+    }
+    let tool = if let Some(path) = shown.source {
+        list.push(mut members, ("path", schema.text(path)))
+        "source"
+    } else {
+        if shown.interface {
+            list.push(mut members, ("include_interface", schema.flag(true)))
+        }
+        if let Some(name) = shown.module_name {
+            list.push(mut members, ("module", schema.text(name)))
+        }
+        "info"
+    }
+    let mut arguments = ""
+    schema.write(mut arguments, schema.object(members))
+    let reply = ask("\(origin)/v1/discovery/\(tool)", arguments) ?=> |e| remote_failure(e)
+    let mut card = ""
+    let mut human: Option[String] = None
+    region r {
+        if let Ok(doc) = std.json.parse(r, reply.body) {
+            human = match shown.source {
+                Some(path) if word(doc, "path") == Some(clone(path)) => source_text(doc),
+                Some(_) => None,
+                None => card_text(doc, identity, version, shown),
+            }
+            std.json.push_json(mut card, doc)
+        }
+    }
+    match human {
+        Some(text) => Ok((take card, clone(text))),
+        None => Error(invalid_reply()),
+    }
+}
+
+/// Source text with every control character but newline and tab escaped.
+fn source_text(doc: std.json.Json) -> Option[String] {
+    let text = word(doc, "source")?
+    let mut out = ""
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        at = next
+        let code = char.to_u32(c)
+        if c != '\n' && c != '\t' && (code < 32 || (code >= 127 && code < 160)) {
+            string.push(mut out, control_escape(code))
+        } else {
+            string.push_char(mut out, c)
+        }
+    }
+    if !string.ends_with(out, "\n") {
+        string.push_char(mut out, '\n')
+    }
+    Some(take out)
+}
+
+fn names_line(card: std.json.Json, name: String) -> String {
+    let mut out = ""
+    for item in option.unwrap_or(texts_of(card, name), []) {
+        if !string.is_empty(out) {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, one_line(item))
+    }
+    take out
+}
+
+/// The terminal form of a card, or none if it is not the card asked for.
+fn card_text(
+    card: std.json.Json,
+    identity: String,
+    wanted: Option[String],
+    shown: Card,
+) -> Option[String] {
+    let version = word(card, "version")?
+    let (verdict, kinds) = authority_of(card)?
+    if word(card, "identity")? != identity {
+        return None
+    }
+    if let Some(exact) = wanted {
+        if exact != version {
+            return None
+        }
+    }
+    let mut out = "\(identity)  \(one_line(version))\n"
+    if let Some(text) = word(card, "description") {
+        string.push(mut out, "  \(one_line(text))\n")
+    }
+    if shown.authority || (!shown.deps && !shown.interface) {
+        string.push(mut out, "  authority: \(authority_label(verdict, kinds))\n")
+    }
+    if let Some(text) = word(card, "install") {
+        string.push(mut out, "  install: \(one_line(text))\n")
+    }
+    if shown.deps {
+        if let Some(n) = count(card, "deps_count") {
+            let names = names_line(card, "dependencies")
+            string.push(
+                mut out,
+                if string.is_empty(names) {
+                    "  dependencies: \(n)\n"
+                } else {
+                    "  dependencies (\(n)): \(names)\n"
+                },
+            )
+        }
+        if let Some(n) = count(card, "dependents_count") {
+            string.push(mut out, "  dependents: \(n)\n")
+        }
+    }
+    if shown.interface || option.is_some(shown.module_name) || (!shown.authority && !shown.deps) {
+        let modules = names_line(card, "modules")
+        if !string.is_empty(modules) {
+            string.push(mut out, "  modules: \(modules)\n")
+        }
+        if let Some(exports) = std.json.field(card, "checked_interface") {
+            if let Some(n) = std.json.array_len(exports) {
+                string.push(mut out, "  exports (\(n)):\n")
+                for i in 0 .. n {
+                    if !shown.interface && i == 6 {
+                        break
+                    }
+                    if let Some(signature) = word(std.json.array_get(exports, i)?, "signature") {
+                        string.push(mut out, "    \(short_signature(signature))\n")
+                    }
+                }
+            }
+        }
+        if result.ok(std.json.bool_field(card, "interface_truncated")) == Some(true) {
+            string.push(mut out, "  interface truncated by the registry\n")
+        }
+    }
+    Some(take out)
+}

@@ -201,6 +201,26 @@ done
 pkg audit
 cp hirsel.lock pinned
 cp hirsel.hdata upgraded
+directory=(--registry-origin "https://127.0.0.1:${ports[one.test]}" --roots roots.pem --json)
+card() {
+    jq -nc --arg version "$1" '{root:"sha256:aa",identity:"one.test/lib@2",version:$version,status:"active",
+        official:false,description:"third",license:null,authority:{verdict:"kinds",kinds:["Net"]},
+        modules:["lib"],exports_count:1,top_exports:["pub fn version()"],install:"hirsel add one.test/lib@2"}'
+}
+echo "[$(card 2.0.0)]" >"$tmp/one.test/search.json"
+card 2.0.0 >"$tmp/one.test/info.json"
+if [[ -z ${HIRSEL_TEST_GROUP:-} ]]; then
+    "${runner[@]}" "$cli" search version --registry "${directory[@]}" | jq -e '
+        .exit == 0 and .result.sources.registry.release_head == "7 root"
+        and .result.registry[0].identity == "one.test/lib@2" and .next[1].argv[-1] == "Net"'
+    "${runner[@]}" "$cli" info one.test/lib@2/2.0.0 "${directory[@]}" | jq -e '.exit == 0'
+    # A card for another release is not an answer.
+    if "${runner[@]}" "$cli" info one.test/lib@2/2.0.1 "${directory[@]}" >refused; then exit 1; fi
+    jq -e '.exit == 75 and .error.code == "network"' refused
+    rm "$tmp/one.test/info.json"
+    if "${runner[@]}" "$cli" info one.test/lib@2/2.0.0 "${directory[@]}" >refused; then exit 1; fi
+    jq -e '.exit == 1 and .error.code == "missing_file"' refused
+fi
 retire=(registry retire one.test/lib@2.0.0 --reason deprecated -m "use another")
 refuse 3 registry_role "${retire[@]}" --key stranger.pem
 touch "$tmp/one.test/lose"

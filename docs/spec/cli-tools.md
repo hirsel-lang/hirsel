@@ -1085,7 +1085,7 @@ missing file, 65 for an archive it refuses and 2 for other errors, and a refusal
 
 ## Finding libraries
 
-`hirsel search QUERY [--local|--offline|--registry] [--symbol|--code] [--pure] [--authority KIND] [--allow KIND,...] [--scope PREFIX] [--limit N] [--registry-origin URL] [--json]`
+`hirsel search QUERY [--local|--offline|--registry] [--symbol|--code] [--pure] [--authority KIND] [--allow KIND,...] [--scope PREFIX] [--limit N] [--registry-origin URL] [--roots PEM_FILE] [--json]`
 searches the signed toolchain catalog and cached direct dependencies in `hirsel.lock`, then
 makes one request to the package directory at `https://pkg.hirsel.ai`. The output puts local
 modules first and includes public exports, authority, and the command to install a registry
@@ -1099,13 +1099,17 @@ package. A locally matched identity takes precedence over a duplicate registry p
   named reached kind. `--allow KIND,...` sets a ceiling on reached kinds.
   `--scope PREFIX` restricts the package scope. The registry applies filters before
   limiting the results.
+- `--registry-origin URL` names another package directory by its `https://` origin, and
+  `--roots PEM_FILE` trusts a CA bundle for a directory on `127.0.0.1` only. Both also
+  apply to `hirsel info`.
+- A directory that refuses the query exits 2 with its reason, even when local results exist.
 - The JSON v2 read envelope reports `result.query`, `result.mode`, `result.sources`,
   `result.local`, and `result.registry`. `sources.registry.status` is `ok`, `skipped`,
   or `unavailable`. If the directory is unreachable, the default search preserves local
   results, adds a warning to `diagnostics`, and exits 0. Registry-only searches exit 75.
   Locked declarations without compiler-verified authority are marked `unknown`.
 
-`hirsel info TARGET [--interface] [--module MODULE] [--authority] [--deps] [--source PATH] [--registry-origin URL] [--json]`
+`hirsel info TARGET [--interface] [--module MODULE] [--authority] [--deps] [--source PATH] [--registry-origin URL] [--roots PEM_FILE] [--json]`
 reads a card for `core`, `std`, a qualified module such as `std.json`, a shipped toolchain
 package, a locked dependency alias, or a registry identity such as `hirsel.ai/postgres@1`.
 Append `/VERSION` (for example `/1.0.2`) to select an exact registry release.
