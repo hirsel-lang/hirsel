@@ -1,0 +1,788 @@
+type Json = doc.json.Value
+
+const DISPLAY: String = "pub fn display(i: u64) -> u64 { i + 1u64 + bonus() }\n"
+
+const LOCAL: String = "pub fn display(i: u64) -> u64 { i + 2u64 + bonus() }\n"
+
+fn more_words(mut out: List[String], words: List[String]) {
+    for word in words {
+        list.push(mut out, clone(word))
+    }
+}
+
+fn joined(words: List[String]) -> String {
+    let mut out = ""
+    std.string.join(mut out, words, " ")
+    take out
+}
+
+/// Replaces the one occurrence of `old`.
+fn swap(s: String, old: String, new: String) -> String {
+    match string.split_once(s, old) {
+        Some((before, after)) => "\(before)\(new)\(after)",
+        None => clone(s),
+    }
+}
+
+fn absent(h: Host, path: String) -> Result[(), String] waits {
+    match std.dir.stat(h.root, path) {
+        Error(NotFound) => Ok(()),
+        _ => Error("\(path) exists"),
+    }
+}
+
+/// Every name and file byte below a directory, so an unchanged tree compares equal.
+fn snapshot(h: Host, path: String) -> Result[Bytes, String] waits {
+    let mut out: Bytes = []
+    let mut w = std.dir.walk(h.root, Some(clone(path)))
+    loop {
+        let entry = match std.dir.next(mut w) {
+            Ok(Some(take e)) => take e,
+            Ok(None) => break,
+            Error(e) => return Error("cannot list \(e.path)"),
+        }
+        list.append(mut out, string.as_bytes(entry.name))
+        list.push(mut out, 0u8)
+        if let File = entry.kind {
+            let data = image(h, entry.name)?
+            list.append(mut out, string.as_bytes("\(list.len(data)):"))
+            list.append(mut out, data)
+        }
+    }
+    Ok(take out)
+}
+
+fn copy_tree(h: Host, from: String, to: String) -> Result[(), String] waits {
+    let _ = std.dir.create_dir_all(h.root, to) ?=> |_| "cannot create \(to)"
+    let mut w = std.dir.walk(h.root, Some(clone(from)))
+    loop {
+        let entry = match std.dir.next(mut w) {
+            Ok(Some(take e)) => take e,
+            Ok(None) => return Ok(()),
+            Error(e) => return Error("cannot list \(e.path)"),
+        }
+        let Some(rest) = std.string.strip_prefix(entry.name, "\(from)/") else {
+            continue
+        }
+        let target = "\(to)/\(rest)"
+        if let File = entry.kind {
+            std.file.write(h.root, target, image(h, entry.name)?) ?=> |_| "cannot write \(target)"
+        } else {
+            let _ = std.dir.create_dir_all(h.root, target) ?=> |_| "cannot create \(target)"
+        }
+    }
+}
+
+fn release(
+    h: Host,
+    path: String,
+    version: String,
+    display: String,
+    bonus: u64,
+) -> Result[(), String] waits {
+    put(
+        h, "\(path)/hirsel.hdata", "pkg_v1.Package(\n    name: \"example.test/render\",\n    version: \"\(version)\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"render.hirsel\", \"render\"), (\"bonus.hirsel\", \"render\")],\n    dependencies: [],\n)\n",
+    )?
+    put(h, "\(path)/render.hirsel", display)?
+    put(h, "\(path)/bonus.hirsel", "fn bonus() -> u64 { \(bonus)u64 }\n")
+}
+
+fn consumer(h: Host, path: String, tests: List[String]) -> Result[(), String] waits {
+    put(
+        h, "\(path)/hirsel.hdata",
+        "pkg_v1.Package(\n    name: \"local/consumer\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"main.hirsel\", \"main\")],\n    dependencies: [],\n    tests: Some(Tests(sources: [(\"laws.hirsel\", \"main\")], root_limit: None, grants: [], runs: [])),\n)\n",
+    )?
+    put(h, "\(path)/main.hirsel", "pub fn main() -> Result[(), Exit] { Ok(()) }\n")?
+    let mut laws = ""
+    for i in 0u64 .. list.len(tests) {
+        let predicate = view tests[i]
+        laws = "\(laws)@test\nfn required_\(i)() -> Result[(), ()] { assert(\(predicate)); Ok(()) }\n"
+    }
+    put(h, "\(path)/laws.hirsel", laws)
+}
+
+fn reply(h: Host, path: String, words: List[String], code: u64) -> Result[Json, String] waits {
+    let mut all: List[String] = ["update"]
+    more_words(mut all, words)
+    more_words(mut all, ["--offline", "--json"])
+    let shown = "\(path): hirsel \(joined(all))"
+    let answer = run(h, "hirsel", path, all)?
+    if answer.code != code {
+        return Error("\(shown) exited \(answer.code): \(answer.err)\(answer.out)")
+    }
+    let envelope = doc.json.parse(answer.out) ?=> |e| "\(shown): \(e)"
+    if doc.json.int_at(envelope, "v") != Some(2)
+        || doc.json.int_at(envelope, "exit") != Some(code) {
+        return Error("\(shown): wrong envelope \(answer.out)")
+    }
+    Ok(take envelope)
+}
+
+fn update(h: Host, path: String, words: List[String], state: String) -> Result[Json, String] waits {
+    let Some(take result) = doc.json.get(reply(h, path, words, 0)?, "result") else {
+        return Error("update printed no result")
+    }
+    tool.verdict.equal("schema", at(result, "schema"), "source-review-v1")?
+    if at(result, "state") != state {
+        return Error(
+            "\(path): hirsel update \(joined(words)): expected \(state)\n\(doc.json.compact(result))",
+        )
+    }
+    Ok(take result)
+}
+
+/// The refusal must name its cause and leave the whole working area as it was.
+fn refused(h: Host, path: String, words: List[String], why: String) -> Result[(), String] waits {
+    let before = snapshot(h, "updates")?
+    let envelope = reply(h, path, words, 2)?
+    let message = match doc.json.get(envelope, "error") {
+        Some(e) => at(e, "message"),
+        None => "",
+    }
+    if !string.contains(message, why) {
+        return Error("\(joined(words)): expected \(why) in \(message)")
+    }
+    tool.verdict.expect(
+        snapshot(h, "updates")? == before, "\(joined(words)) refused but changed a file",
+    )
+}
+
+fn at(j: Json, key: String) -> String {
+    option.unwrap_or(doc.json.str_at(j, key), "")
+}
+
+fn rows(j: Json, key: String) -> List[Json] {
+    option.unwrap_or(doc.json.items(j, key), [])
+}
+
+fn strings(j: Json, key: String) -> List[String] {
+    let mut out: List[String] = []
+    for row in rows(j, key) {
+        if let Str(s) = row {
+            list.push(mut out, clone(s))
+        }
+    }
+    take out
+}
+
+fn column(j: Json, key: String, field: String) -> List[String] {
+    let mut out: List[String] = []
+    for row in rows(j, key) {
+        list.push(mut out, at(row, field))
+    }
+    take out
+}
+
+fn passes(j: Json) -> List[bool] {
+    let mut out: List[bool] = []
+    for row in rows(j, "trials") {
+        list.push(mut out, doc.json.is_true(row, "passed"))
+    }
+    take out
+}
+
+fn root_of(j: Json, key: String) -> String {
+    match doc.json.get(j, key) {
+        Some(row) => at(row, "root"),
+        None => "",
+    }
+}
+
+fn editable(h: Host, before: String, checks: String, owner: String) -> Result[(), String] waits {
+    let _ = update(
+        h,
+        "updates",
+        ["--customize", clone(before), "--checks", clone(checks), "-o", clone(owner)],
+        "editable",
+    )?
+    Ok(())
+}
+
+/// Runs a trial from an owner directory and checks that the saved review prints it again.
+fn trial(
+    h: Host,
+    owner: String,
+    incoming: String,
+    review: String,
+    more: List[String],
+    state: String,
+) -> Result[Json, String] waits {
+    let mut words: List[String] = ["--incoming", "../\(incoming)", "--try", "-o", "../\(review)"]
+    more_words(mut words, more)
+    let report = update(h, "updates/\(owner)", words, state)?
+    let again = update(h, "updates", ["--review", clone(review)], state)?
+    tool.verdict.equal("saved review", doc.json.compact(again), doc.json.compact(report))?
+    Ok(take report)
+}
+
+fn acceptance(incoming: String, review: String, report: Json) -> List[String] {
+    [
+        "--incoming", "../\(incoming)",
+        "--draft", "../\(review)/source",
+        "--accept",
+        at(report, "digest"),
+    ]
+}
+
+fn into(take words: List[String], more: List[String]) -> List[String] {
+    let mut out = take words
+    more_words(mut out, more)
+    take out
+}
+
+fn consumer_tests(h: Host, owner: String, more: List[String]) -> Result[(), String] waits {
+    let out = tool.command.success(
+        "consumer tests",
+        run(h, "hirsel", "updates/\(owner)", into(["test", "--all", "consumer", "--json"], more))?,
+    )?
+    let Some(take result) = doc.json.get(doc.json.parse(out)?, "result") else {
+        return Error("missing consumer test report")
+    }
+    let tests = rows(result, "tests")
+    tool.verdict.expect(
+        doc.json.is_true(result, "passed") && list.len(tests) > 0,
+        "the consumer's tests did not run",
+    )
+}
+
+/// Customizing never depends on or writes the caller's directory, whatever package is there.
+fn starts(h: Host) -> Result[(), String] waits {
+    release(h, "updates/before", "1.0.0", DISPLAY, 0)?
+    consumer(h, "updates/checks", ["subject.display(2u64) == 4u64"])?
+    let _ = std.dir.create_dir_all(h.root, "updates/outside") ?=> |_| "cannot create outside"
+    for name in ["unlocked", "locked"] {
+        put(h, "updates/\(name)/hirsel.hdata", ABSENCE_PACKAGE)?
+        put(h, "updates/\(name)/main.hirsel", ABSENCE_MAIN)?
+        put(h, "updates/\(name)/laws.hirsel", ABSENCE_LAW)?
+    }
+    success(h, "hirsel", ["lock", "updates/locked", "--offline"])?
+    for name in ["outside", "unlocked", "locked"] {
+        let from = "updates/\(name)"
+        let held = snapshot(h, from)?
+        let malformed: List[
+            (List[String], String),
+        ] = [
+            (["--customize", "../before", "-o", "../bad"], "--checks"),
+            (["--checks", "../checks", "-o", "../bad"], "Choose"),
+            (["--customize", "../before", "--checks", "../checks"], "--output"),
+            (["--try", "-o", "../bad"], "supplier"),
+            (["--incoming", "../before", "--accept", "0"], ""),
+            (["--budget", "1,2"], ""),
+            (["--approve-removals"], "Choose"),
+            (["--plan", "--git-ref", "refs/heads/main"], ""),
+        ]
+        for (words, why) in malformed {
+            refused(h, from, words, why) ?=> |e| "\(name): \(e)"
+        }
+        let _ = update(
+            h,
+            from,
+            ["--customize", "../before", "--checks", "../checks", "-o", "../from-\(name)"],
+            "editable",
+        )?
+        tool.verdict.expect(snapshot(h, from)? == held, "customizing changed \(from)")?
+        let made = "updates/from-\(name)"
+        tool.verdict.equal("editable source", text(h, "\(made)/source/render.hirsel")?, DISPLAY)?
+        tool.verdict.equal("recorded base", text(h, "\(made)/base/render.hirsel")?, DISPLAY)?
+        tool.verdict.expect(
+            string.contains(text(h, "\(made)/consumer/hirsel.hdata")?, "subject"),
+            "the consumer copy does not bind subject",
+        )?
+        consumer_tests_fail(h, "from-\(name)")?
+    }
+    // An ordinary update still belongs to the caller's package.
+    let _ = reply(h, "updates/unlocked", [], 0)?
+    let _ = read(h, "updates/unlocked/hirsel.lock")?
+    refused(h, "updates/from-outside", [], "Choose --customize DIR")
+}
+
+/// The stock release answers 3, so the owner's requirement fails until they edit it.
+fn consumer_tests_fail(h: Host, owner: String) -> Result[(), String] waits {
+    let answer = run(
+        h,
+        "hirsel", "updates/\(owner)",
+        ["test", "--all", "consumer", "--offline", "--json"],
+    )?
+    tool.verdict.expect(
+        answer.code == 1
+            && string.contains(
+                answer.out,
+                "required_0",
+            ), "expected the unedited release to fail its check: \(answer.err)\(answer.out)",
+    )
+}
+
+/// The two edits merge cleanly and are wrong together. The incoming release alone is right,
+/// so the last edit retires while the requirement stays and rejects a later regression.
+fn retire(h: Host) -> Result[(), String] waits {
+    release(h, "updates/after", "1.1.0", DISPLAY, 1)?
+    release(h, "updates/regression", "1.2.0", DISPLAY, 0)?
+    release(h, "updates/unrelated", "1.3.0", DISPLAY, 1)?
+    editable(h, "before", "checks", "mine")?
+    put(h, "updates/mine/source/render.hirsel", LOCAL)?
+    consumer_tests(h, "mine", ["--offline"])?
+    let held = snapshot(h, "updates/mine")?
+    let plan = update(h, "updates/mine", ["--incoming", "../after", "--plan"], "plan")?
+    tool.verdict.expect(!doc.json.is_true(plan, "checks_ran"), "planning ran checks")?
+    let report = trial(h, "mine", "after", "review", [], "checked")?
+    tool.verdict.expect(
+        passes(report)
+            == [
+                true,
+                false,
+                true,
+                false,
+            ], "expected stock, previous, local and carry to pass, fail, pass, fail: \(doc.json.compact(report))",
+    )?
+    tool.verdict.expect(
+        strings(rows(report, "trials")[0], "roles")[0] == "incoming",
+        "the incoming release was not tried first",
+    )?
+    tool.verdict.expect(
+        strings(report, "removals") == ["render.hirsel"],
+        "the retired edit is not listed",
+    )?
+    tool.verdict.equal("candidate", at(report, "candidate"), root_of(report, "incoming"))?
+    let accept = acceptance("after", "review", report)
+    refused(h, "updates/mine", into(clone(accept), ["-o", "../accepted"]), "approve")?
+    let _ = update(
+        h,
+        "updates/mine",
+        into(clone(accept), ["--approve-removals", "-o", "../accepted"]),
+        "accepted",
+    )?
+    tool.verdict.expect(snapshot(h, "updates/mine")? == held, "accepting changed the owner")?
+    tool.verdict.expect(
+        string.contains(text(h, "updates/accepted/consumer/hirsel.hdata")?, "Published("),
+        "the accepted consumer does not bind the stock archive",
+    )?
+    success(h, "hirsel", ["pack", "updates/after", "-o", "updates/independent.hpkg", "--offline"])?
+    let stock = image(h, "updates/independent.hpkg")?
+    tool.verdict.diff("stock archive", image(h, "updates/accepted/stock.hpkg")?, stock)?
+    consumer_tests(h, "accepted", ["--frozen", "--package-store", "packages"])?
+    let bad = trial(h, "accepted", "regression", "bad", [], "unchecked")?
+    tool.verdict.expect(
+        list.is_empty(rows(bad, "local_changes")),
+        "a stock workspace reports local changes",
+    )?
+    refused(
+        h,
+        "updates/accepted",
+        into(acceptance("regression", "bad", bad), ["-o", "../blocked"]),
+        "unchecked",
+    )?
+    let good = trial(h, "accepted", "unrelated", "good", [], "checked")?
+    tool.verdict.equal("later candidate", at(good, "candidate"), root_of(good, "incoming"))?
+    let _ = update(
+        h,
+        "updates/accepted",
+        into(acceptance("unrelated", "good", good), ["-o", "../later"]),
+        "accepted",
+    )?
+    consumer_tests(h, "later", ["--frozen", "--package-store", "packages"])
+}
+
+/// A plan reads broken sources without compiling them and names every local difference.
+fn inventory(h: Host) -> Result[(), String] waits {
+    editable(h, "before", "checks", "broken")?
+    put(h, "updates/broken/source/old.hirsel", DISPLAY)?
+    put(h, "updates/broken/source/render.hirsel", "this source cannot compile\n")?
+    put(h, "updates/broken/source/logo.svg", "blue")?
+    success(
+        h,
+        "node",
+        [
+            "--input-type=module",
+            "--eval",
+            "import {chmodSync} from 'node:fs'; chmodSync('updates/broken/source/bonus.hirsel', 0o755)",
+        ],
+    )?
+    put(h, "updates/broken/consumer/laws.hirsel", "not a valid test\n")?
+    let held = snapshot(h, "updates")?
+    let plan = update(h, "updates/broken", ["--incoming", "../after", "--plan"], "plan")?
+    tool.verdict.expect(snapshot(h, "updates")? == held, "planning wrote a file")?
+    tool.verdict.expect(
+        column(plan, "local_changes", "path")
+            == [
+                "bonus.hirsel",
+                "logo.svg",
+                "old.hirsel",
+                "render.hirsel",
+            ], "incomplete inventory: \(doc.json.compact(plan))",
+    )?
+    let kind = option.unwrap_or(
+        doc.json.str_at(
+            doc.json.project(doc.json.compact(plan), ["graphs", "incoming", "binding"])?,
+            "kind",
+        ),
+        "",
+    )
+    tool.verdict.equal("incoming binding", kind, "published")?
+    put(h, "updates/broken/base/unknown", "changed")?
+    refused(h, "updates/broken", ["--plan"], "incomplete")
+}
+
+fn answers(report: Json, policy: String, proposed: String) -> Result[(), String] {
+    let row = rows(report, "observations")
+    tool.verdict.expect(
+        list.len(row) == 1
+            && at(row[0], "policy") == policy
+            && at(row[0], "proposed")
+                == proposed, "expected \(policy) \(proposed): \(doc.json.compact(report))",
+    )
+}
+
+/// Each side's lone change is proposed. Two different passing answers are the owner's choice.
+fn choose(h: Host) -> Result[(), String] waits {
+    let added = scoped fn(n: u64) -> String {
+        "pub fn display(i: u64) -> u64 { i + \(n)u64 + bonus() }\n"
+    }
+    let source = "updates/chooser/source/render.hirsel"
+    consumer(h, "updates/open", ["subject.display(2u64) > 0u64"])?
+    put(h, "updates/open/cases.json", "[\"subject.display(2u64)\"]")?
+    editable(h, "before", "open", "chooser")?
+    put(h, source, added(2))?
+    release(
+        h,
+        "updates/spelled",
+        "1.1.0",
+        "pub fn display(i: u64) -> u64 { i + (1u64) + bonus() }\n",
+        0,
+    )?
+    answers(trial(h, "chooser", "spelled", "kept", [], "checked")?, "preserve_local", "4")?
+    release(h, "updates/three", "1.1.0", added(3), 0)?
+    put(h, source, DISPLAY)?
+    answers(trial(h, "chooser", "three", "taken", [], "checked")?, "take_supplier", "5")?
+    put(h, source, added(2))?
+    let choice = trial(h, "chooser", "three", "choice", [], "checked")?
+    let Some(take example) = doc.json.get(choice, "example") else {
+        return Error("a real conflict shows no example")
+    }
+    let seen = [
+        at(example, "input"),
+        at(example, "policy"),
+        at(example, "previous"),
+        at(example, "local"),
+        at(example, "incoming"),
+    ]
+    tool.verdict.expect(
+        seen
+            == [
+                "subject.display(2u64)",
+                "choose",
+                "3",
+                "4",
+                "5",
+            ], "wrong choice: \(doc.json.compact(example))",
+    )?
+    let human = tool.command.success(
+        "review",
+        run(h, "hirsel", "updates", ["update", "--review", "choice"])?,
+    )?
+    for needed in [
+        "subject.display(2u64)",
+        "Which answer",
+        at(choice, "digest"),
+        at(choice, "candidate"),
+    ] {
+        tool.verdict.expect(string.contains(human, needed), "the review omits \(needed): \(human)")?
+    }
+    // Keeping an answer means writing the test. The earlier review then no longer applies.
+    consumer(
+        h,
+        "updates/chooser/consumer-next",
+        ["subject.display(2u64) > 0u64", "subject.display(2u64) == 4u64"],
+    )?
+    put(
+        h,
+        "updates/chooser/consumer/laws.hirsel",
+        text(h, "updates/chooser/consumer-next/laws.hirsel")?,
+    )?
+    std.dir.remove_all(h.root, "updates/chooser/consumer-next") ?=> |_| "cannot clear laws"
+    refused(
+        h,
+        "updates/chooser",
+        into(acceptance("three", "choice", choice), ["-o", "../stale"]),
+        "stale",
+    )?
+    let saved = trial(h, "chooser", "three", "saved", [], "checked")?
+    tool.verdict.expect(!passes(saved)[0], "the supplier's answer passed the owner's new test")?
+    put(h, "updates/chooser/consumer/cases.json", "[\"subject.unknown(2u64)\"]")?
+    let unknown = trial(h, "chooser", "three", "unknown", [], "unchecked")?
+    tool.verdict.expect(
+        !list.is_empty(rows(rows(unknown, "trials")[0], "unavailable_observations")),
+        "a failed observation is not reported",
+    )
+}
+
+/// Files that no check covers travel with the update, and a release never carries the
+/// distributor's private consumer to the next one.
+fn distribute(h: Host) -> Result[(), String] waits {
+    editable(h, "before", "checks", "dealer")?
+    put(h, "updates/dealer/source/render.hirsel", LOCAL)?
+    put(h, "updates/dealer/source/logo.bin", "keep branding")?
+    put(h, "updates/dealer/consumer/private.txt", "private distributor fixture")?
+    let report = trial(h, "dealer", "after", "dealer-review", [], "checked")?
+    let mut carried: List[String] = []
+    for row in rows(report, "changes") {
+        if at(row, "disposition") == "carried" {
+            list.push(mut carried, at(row, "path"))
+        }
+    }
+    tool.verdict.expect(carried == ["logo.bin"], "wrong carried files")?
+    let _ = update(
+        h,
+        "updates/dealer",
+        into(
+            acceptance("after", "dealer-review", report),
+            ["--approve-removals", "-o", "../dealer-next"],
+        ),
+        "accepted",
+    )?
+    tool.verdict.equal(
+        "carried asset",
+        text(h, "updates/dealer-next/source/logo.bin")?,
+        "keep branding",
+    )?
+    for (from, to) in [("dealer", "sold1"), ("dealer-next", "sold2")] {
+        copy_tree(h, "updates/\(from)/source", "updates/\(to)")?
+        let manifest = text(h, "updates/\(to)/hirsel.hdata")?
+        put(
+            h, "updates/\(to)/hirsel.hdata",
+            swap(manifest, "example.test/render", "dealer.test/render"),
+        )?
+        absent(h, "updates/\(to)/private.txt")?
+    }
+    editable(h, "sold1", "checks", "customer")?
+    put(h, "updates/customer/source/logo.bin", "customer branding")?
+    put(h, "updates/customer/consumer/private.txt", "customer only")?
+    let next = trial(h, "customer", "sold2", "customer-review", [], "checked")?
+    let _ = update(
+        h,
+        "updates/customer",
+        into(acceptance("sold2", "customer-review", next), ["-o", "../customer-next"]),
+        "accepted",
+    )?
+    for (
+        file,
+        expected,
+    ) in [("source/logo.bin", "customer branding"), ("consumer/private.txt", "customer only")] {
+        tool.verdict.equal(file, text(h, "updates/customer-next/\(file)")?, expected)?
+    }
+    Ok(())
+}
+
+/// Another person or agent edits the draft. Only the tree that the checks ran on is accepted.
+fn handoff(h: Host) -> Result[(), String] waits {
+    editable(h, "before", "checks", "team")?
+    let partial = trial(h, "team", "after", "partial", ["--budget", "1,4,120,1048576"], "checked")?
+    tool.verdict.expect(
+        doc.json.is_true(partial, "search_unfinished"),
+        "a spent budget is not reported",
+    )?
+    put(h, "updates/partial/source/extra", "agent change")?
+    let edited = into(acceptance("after", "partial", partial), ["-o", "../no"])
+    refused(h, "updates/team", edited, "stale")?
+    let drafted = trial(
+        h,
+        "team",
+        "after",
+        "drafted",
+        ["--draft", "../partial/source", "--repair"],
+        "checked",
+    )?
+    let accept = acceptance("after", "drafted", drafted)
+    put(h, "updates/busy/keep", "owner")?
+    refused(h, "updates/team", into(clone(accept), ["-o", "../busy"]), "exists")?
+    put(h, "updates/after/moved.txt", "concurrent edit")?
+    refused(h, "updates/team", into(clone(accept), ["-o", "../no"]), "stale")?
+    std.file.remove(h.root, "updates/after/moved.txt") ?=> |_| "cannot restore the release"
+    let _ = update(h, "updates/team", into(clone(accept), ["-o", "../retried"]), "accepted")?
+    tool.verdict.equal("agent file", text(h, "updates/retried/source/extra")?, "agent change")?
+    let discard: List[String] = ["--review", "drafted", "--discard", at(drafted, "digest")]
+    put(h, "updates/drafted/owner.txt", "keep")?
+    refused(h, "updates", discard, "")?
+    std.file.remove(h.root, "updates/drafted/owner.txt") ?=> |_| "cannot restore the review"
+    let proposal = text(h, "updates/drafted/proposal.json")?
+    put(h, "updates/drafted/proposal.json", "\(proposal) ")?
+    refused(h, "updates/team", into(clone(accept), ["-o", "../no"]), "stale")?
+    put(h, "updates/drafted/proposal.json", proposal)?
+    let _ = update(h, "updates", discard, "discarded")?
+    absent(h, "updates/drafted")
+}
+
+/// Two edits that are each redundant alone cannot both go, and an update never accepts
+/// a wrong supplier, extra authority, unchecked input or changed generated file.
+fn refusals(h: Host) -> Result[(), String] waits {
+    release(h, "updates/same", "1.1.0", DISPLAY, 0)?
+    consumer(h, "updates/least", ["subject.display(0u64) >= 2u64"])?
+    editable(h, "before", "least", "pair")?
+    release(h, "updates/pair/source", "1.0.0", LOCAL, 1)?
+    release(h, "updates/one", "1.1.0", LOCAL, 0)?
+    release(h, "updates/other", "1.1.0", DISPLAY, 1)?
+    for (draft, removed) in [("one", "bonus.hirsel"), ("other", "render.hirsel")] {
+        let single = trial(
+            h,
+            "pair",
+            "same", "without-\(draft)",
+            ["--draft", "../\(draft)"],
+            "checked",
+        )?
+        tool.verdict.expect(strings(single, "removals") == [clone(removed)], "wrong removals")?
+    }
+    let both = trial(h, "pair", "same", "both", ["--draft", "../same"], "unchecked")?
+    refused(
+        h,
+        "updates/pair",
+        into(acceptance("same", "both", both), ["--approve-removals", "-o", "../neither"]),
+        "unchecked",
+    )?
+    let plan: List[String] = ["--incoming", "../same", "--plan"]
+    let manifest = text(h, "updates/pair/consumer/hirsel.hdata")?
+    put(h, "updates/pair/consumer/hirsel.hdata", swap(manifest, "grants: []", "grants: [Clock]"))?
+    refused(h, "updates/pair", plan, "grants")?
+    put(h, "updates/pair/consumer/hirsel.hdata", manifest)?
+    put(h, "updates/pair/packages/notes", "owner bytes")?
+    refused(h, "updates/pair", plan, "Generated")?
+    std.dir.remove_all(h.root, "updates/pair/packages") ?=> |_| "cannot clear packages"
+    refused(h, "updates/pair", ["--incoming", "../missing", "--plan"], "missing")?
+    copy_tree(h, "updates/same", "updates/renamed")?
+    put(
+        h,
+        "updates/renamed/hirsel.hdata",
+        swap(text(h, "updates/same/hirsel.hdata")?, "example.test/", "other.test/"),
+    )?
+    refused(h, "updates/pair", ["--incoming", "../renamed", "--plan"], "identity")?
+    success(
+        h,
+        "node",
+        [
+            "--input-type=module",
+            "--eval",
+            "import {symlinkSync} from 'node:fs'; symlinkSync('bonus.hirsel', 'updates/renamed/link')",
+        ],
+    )?
+    refused(h, "updates/pair", ["--incoming", "../renamed", "--plan"], "link")?
+    put(h, "updates/pair/consumer/laws.hirsel", "")?
+    let empty = trial(h, "pair", "same", "empty", [], "unchecked")?
+    refused(
+        h,
+        "updates/pair",
+        into(acceptance("same", "empty", empty), ["--approve-removals", "-o", "../neither"]),
+        "unchecked",
+    )?
+    let spent = trial(h, "pair", "same", "spent", ["--budget", "1,0,0,1048576"], "unchecked")?
+    tool.verdict.expect(
+        doc.json.is_true(spent, "search_unfinished") && !doc.json.is_true(spent, "checks_ran"),
+        "an empty budget claims to have run checks",
+    )
+}
+
+fn git(h: Host, script: String) -> Result[String, String] waits {
+    tool.command.success(
+        "git",
+        run(
+            h,
+            "node",
+            "",
+            [
+                "--input-type=module",
+                "--eval", "import {execFileSync} from 'node:child_process'; const git=(...a)=>execFileSync('git',['-C','updates/tracked',...a],{encoding:'utf8',env:{PATH:'/usr/bin:/bin',GIT_CONFIG_GLOBAL:'/dev/null',GIT_CONFIG_SYSTEM:'/dev/null'}}); \(script)",
+            ],
+        )?,
+    )
+}
+
+const GIT_STATE: String =
+    "process.stdout.write(git('rev-parse','HEAD')+git('ls-files','-s')+git('status','--porcelain'))"
+
+/// A Git acceptance is one private commit on HEAD. Dirty and untracked work, the index and
+/// the branch stay as they were, and a ref that moved since the trial refuses.
+fn tracked(h: Host) -> Result[(), String] waits {
+    editable(h, "before", "checks", "tracked")?
+    put(h, "updates/tracked/source/render.hirsel", LOCAL)?
+    let _ = git(
+        h,
+        "git('init','-q','-b','main'); git('add','-A'); git('-c','user.name=Owner','-c','user.email=owner@example.test','commit','-q','-m','Start')",
+    )?
+    put(h, "updates/tracked/source/notes.txt", "untracked work")?
+    put(h, "updates/tracked/source/render.hirsel", "// dirty\n\(LOCAL)")?
+    let state = git(h, GIT_STATE)?
+    let words: List[String] = ["--git-ref", "refs/hirsel/next"]
+    refused(
+        h,
+        "updates/tracked",
+        ["--incoming", "../after", "--try", "-o", "../no", "--git-ref", "refs/heads/main"],
+        "refs/hirsel/",
+    )?
+    let report = trial(h, "tracked", "after", "git-review", words, "checked")?
+    let accept = into(
+        into(acceptance("after", "git-review", report), ["--approve-removals"]),
+        words,
+    )
+    refused(h, "updates/tracked", accept, "names no author")?
+    let _ = git(
+        h,
+        "git('config','user.name','Owner'); git('config','user.email','owner@example.test'); git('update-ref','refs/hirsel/next','HEAD')",
+    )?
+    refused(h, "updates/tracked", accept, "stale")?
+    let _ = git(h, "git('update-ref','-d','refs/hirsel/next')")?
+    let accepted = update(h, "updates/tracked", accept, "accepted")?
+    tool.verdict.equal("index, branch and open files", git(h, GIT_STATE)?, state)?
+    let shown = git(
+        h,
+        "process.stdout.write(git('rev-parse','refs/hirsel/next').trim()+' '+(git('rev-parse','refs/hirsel/next^')===git('rev-parse','HEAD'))+' '+git('log','-1','--format=%an <%ae>','refs/hirsel/next').trim()+' '+git('show','refs/hirsel/next:source/notes.txt')); git('fsck','--strict')",
+    )?
+    tool.verdict.equal(
+        "proposal commit",
+        shown, "\(at(accepted, "commit")) true Owner <owner@example.test> untracked work",
+    )?
+    refused(h, "updates/tracked", accept, "stale")
+}
+
+/// An app that no archive can hold stays editable source after its update.
+fn local_app(h: Host) -> Result[(), String] waits {
+    for (path, version, bonus) in [("app1", "1.0.0", 0u64), ("app2", "1.1.0", 1u64)] {
+        put(
+            h, "updates/\(path)/hirsel.hdata", "pkg_v1.Package(\n    name: \"local/render\",\n    version: \"\(version)\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [(\"render.hirsel\", \"main\")],\n    dependencies: [],\n)\n",
+        )?
+        put(
+            h, "updates/\(path)/render.hirsel", "pub fn display(i: u64) -> u64 { i + 1u64 + \(bonus)u64 }\n\npub fn main() -> Result[(), Exit] { Ok(()) }\n",
+        )?
+    }
+    consumer(h, "updates/app-checks", ["subject.main.display(2u64) >= 3u64"])?
+    editable(h, "app1", "app-checks", "app")?
+    put(h, "updates/app/source/theme.css", "blue")?
+    let report = trial(h, "app", "app2", "app-review", [], "checked")?
+    let _ = update(
+        h,
+        "updates/app",
+        into(acceptance("app2", "app-review", report), ["-o", "../app-next"]),
+        "accepted",
+    )?
+    consumer_tests(h, "app-next", ["--offline"])?
+    tool.verdict.equal("app asset", text(h, "updates/app-next/source/theme.css")?, "blue")?
+    success(
+        h,
+        "hirsel",
+        ["build", "updates/app-next/source", "--offline", "-o", "updates/app-program"],
+    )
+}
+
+fn passed(h: Host, name: String, take outcome: Result[(), String]) -> Result[(), String] waits {
+    outcome ?=> |e| "\(name): \(e)"
+    stdout.write(h.out, "PASS source update: \(name)\n") ?=> |_| "cannot write update result"
+    Ok(())
+}
+
+fn updates(h: Host) -> Result[(), String] waits {
+    passed(h, "customizing from any directory", starts(h))?
+    passed(h, "retired edit keeps its requirement", retire(h))?
+    passed(h, "plan without execution", inventory(h))?
+    passed(h, "choice between answers", choose(h))?
+    passed(h, "distributor chain", distribute(h))?
+    passed(h, "draft handoff and retry", handoff(h))?
+    passed(h, "unsafe updates", refusals(h))?
+    passed(h, "private Git proposal", tracked(h))?
+    passed(h, "local app", local_app(h))
+}

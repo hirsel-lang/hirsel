@@ -1,0 +1,162 @@
+// Records an accepted tree as one commit under a private proposal reference.
+
+pub const PREFIX: String = "refs/hirsel/"
+
+const MESSAGE: String = "Update the supplier release and preserve consumer checks\n"
+
+/// Reads the commit and the reference that an acceptance must still find.
+pub fn expected(
+    root: Dir,
+    path: String,
+    reference: Option[String],
+    open_dir: scoped fn(String) -> Result[(Dir, u64, u64), String] waits,
+) -> Result[source_review_core.Json, String] waits {
+    match host.stat(root, ".git") {
+        Ok(_) => (),
+        Error(NotFound) => {
+            if option.is_some(reference) {
+                return Error("--git-ref needs a repository at the owner root.")
+            }
+            return Ok(Null)
+        },
+        Error(_) => return Error("Cannot inspect the owner's Git directory."),
+    }
+    let mut repo = git.repository.local(path, open_dir)?
+    let head = git.repository.revision(mut repo, "HEAD")?
+    let mut out: source_review_core.Json = Obj([("head", Str(git.object.hex(head.id)))])
+    if let Some(name) = view reference {
+        if !string.starts_with(name, PREFIX) {
+            return Error("Use a private proposal ref under refs/hirsel/.")
+        }
+        if !git.repository.valid_ref(name) {
+            return Error("\(std.json.quote(name)) is not a valid Git reference.")
+        }
+        source_review_core.set(mut out, "reference", Str(clone(name)))
+        source_review_core.set(
+            mut out,
+            "expected",
+            match git.repository.direct(repo, name)? {
+                Some(id) => Str(git.object.hex(id)),
+                None => Null,
+            },
+        )
+    }
+    Ok(take out)
+}
+
+fn write_tree(
+    mut repo: git.repository.Repository,
+    tree: source_review_core.Tree,
+) -> Result[git.object.Id, String] waits {
+    let mut entries: List[git.tree.Entry] = []
+    let mut last = ""
+    for path in source_review_core.paths(tree) {
+        if let Some((dir, _)) = string.split_once(path, "/") {
+            if dir != last {
+                last = clone(dir)
+                let id = write_tree(mut repo, source_review_core.sub(tree, dir))?
+                list.push(
+                    mut entries,
+                    git.tree.Entry(mode: Directory, name: clone(string.as_bytes(dir)), id: take id),
+                )
+            }
+            continue
+        }
+        let (data, executable) = source_review_core.file(tree, path)?
+        let id = git.repository.write_cached(mut repo, Blob, data)?
+        list.push(
+            mut entries,
+            git.tree.Entry(
+                mode: if executable {
+                    Executable
+                } else {
+                    File
+                },
+                name: clone(string.as_bytes(path)),
+                id: take id,
+            ),
+        )
+    }
+    git.repository.write_entries(mut repo, entries)
+}
+
+/// Writes the tree below the common Git directory and moves only the named reference. The
+/// index, the checkout and every other reference stay as they are.
+pub fn commit(
+    common: Dir,
+    tree: source_review_core.Tree,
+    reference: String,
+    old: Option[String],
+    parent: String,
+    person: git.repository.Signature,
+) -> Result[String, String] waits {
+    if !string.starts_with(reference, PREFIX) {
+        return Error("Use a private proposal ref under refs/hirsel/.")
+    }
+    let mut repo = git.repository.open(common, common)?
+    let format = git.repository.format(repo)
+    let Some(take head) = git.object.parse(format, parent) else {
+        return Error("Invalid parent commit.")
+    }
+    let before = match old {
+        None => None,
+        Some(hex) => {
+            let Some(take id) = git.object.parse(format, hex) else {
+                return Error("Invalid expected commit.")
+            }
+            Some(take id)
+        },
+    }
+    let root = write_tree(mut repo, tree)?
+    let id = git.repository.propose(repo, root, head, person, MESSAGE)?
+    match git.repository.publish(repo, reference, before, id)? {
+        Applied | Already => Ok(git.object.hex(id)),
+        Busy => Error("Another Git process holds \(reference). Try again."),
+        Stale(_) => Error(source_review_core.STALE),
+    }
+}
+
+/// Finds the last name and email in the user section of a Git configuration.
+pub fn identity(config: String) -> (Option[String], Option[String]) {
+    let mut name: Option[String] = None
+    let mut email: Option[String] = None
+    let mut user = false
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(config, at) {
+        at = next
+        let row = string.trim_ascii(line)
+        if string.starts_with(row, "[") {
+            let mut section = clone(row)
+            string.make_ascii_lower(mut section)
+            user = section == "[user]"
+            continue
+        }
+        if !user {
+            continue
+        }
+        let Some((key, value)) = string.split_once(row, "=") else {
+            continue
+        }
+        let mut word = clone(string.trim_ascii(key))
+        string.make_ascii_lower(mut word)
+        let raw = string.trim_ascii(value)
+        let quoted = string.byte_len(raw) > 1
+            && string.starts_with(raw, "\"")
+            && string.ends_with(raw, "\"")
+        let text = if quoted {
+            string.slice(raw, 1, string.byte_len(raw) - 1)
+        } else {
+            raw
+        }
+        match word {
+            "name" => {
+                name = Some(clone(text))
+            },
+            "email" => {
+                email = Some(clone(text))
+            },
+            _ => (),
+        }
+    }
+    (take name, take email)
+}

@@ -1174,78 +1174,140 @@ Update refuses `--locked` and `--frozen`, takes `--offline`, and its exit status
 
 ### Reviewing an editable release
 
-To keep a customization through an update, start with a complete release
-directory and your own single-package Hirsel consumer. Its ordinary tests
-call the supplier through the reserved `subject` alias. For example, a test
-can assert `subject.display(2u64) == 4u64`. Keep your fixtures here too.
+`hirsel update` can carry your own edits to a package through its later releases, and can
+retire an edit once a release no longer needs it. You keep the requirement as a test in a
+small consumer package. The command works on ordinary directories, whether the package is an
+app or a library.
+
+This walkthrough starts with a release named `release-1` whose `display` adds one. You need it
+to add two.
+
+```sh
+mkdir -p release-1 my-tests
+cat > release-1/hirsel.hdata <<'EOF'
+pkg_v1.Package(
+    name: "example.test/render",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("render.hirsel", "render"), ("bonus.hirsel", "render")],
+    dependencies: [],
+)
+EOF
+echo 'pub fn display(i: u64) -> u64 { i + 1u64 + bonus() }' > release-1/render.hirsel
+echo 'fn bonus() -> u64 { 0u64 }' > release-1/bonus.hirsel
+cat > my-tests/hirsel.hdata <<'EOF'
+pkg_v1.Package(
+    name: "local/consumer",
+    version: "1.0.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [("main.hirsel", "main")],
+    dependencies: [],
+    tests: Some(Tests(sources: [("laws.hirsel", "main")], root_limit: None, grants: [], runs: [])),
+)
+EOF
+echo 'pub fn main() -> Result[(), Exit] { Ok(()) }' > my-tests/main.hirsel
+cat > my-tests/laws.hirsel <<'EOF'
+@test
+fn adds_two() -> Result[(), ()] { assert(subject.display(2u64) == 4u64); Ok(()) }
+EOF
+```
+
+The consumer reaches the release through the reserved `subject` alias. Leave that alias out of
+its manifest, or bind it by path to the release with no authority. `--customize` rebinds it to
+`source/`. Keep the consumer's fixtures beside its tests.
 
 ```sh
 hirsel update --customize release-1 --checks my-tests -o mine
 cd mine
-# Edit source/ with your usual editor.
+sed -i 's/1u64/2u64/' source/render.hirsel
 hirsel test --all consumer --offline
-hirsel update --incoming ../release-2 --plan
-hirsel update --incoming ../release-2 --try -o ../review --json
-hirsel update --review ../review
-hirsel update --incoming ../release-2 --draft ../review/source --accept DIGEST -o ../next
 ```
 
-Supply the exact digest printed by the review. Add `--approve-removals` only
-after inspecting every listed removal and replacement. All outputs require a
-new directory outside the inputs. A failed operation leaves the old workspace
-usable. Retry with an absent destination. If a previous acceptance succeeded,
-inspect its output before requesting another one.
+The next release makes `bonus` return one. Your edit and that change touch different files and
+merge cleanly, but together they add three.
+
+```sh
+cp -R ../release-1 ../release-2
+sed -i 's/1.0.0/1.1.0/' ../release-2/hirsel.hdata
+sed -i 's/0u64/1u64/' ../release-2/bonus.hirsel
+hirsel update --incoming ../release-2 --plan
+hirsel update --incoming ../release-2 --try -o ../review
+hirsel update --review ../review
+```
+
+The trial tries the unedited release first. It passes, so the review proposes to retire your
+edit and lists `render.hirsel` as a removal. Read the diff, then accept the exact digest on
+the review's first line. `--approve-removals` approves every removal listed there. An edit that
+merges cleanly with the release's change to the same file is not a removal.
+
+```sh
+hirsel update --incoming ../release-2 --draft ../review/source --accept DIGEST \
+    --approve-removals -o ../next
+cd ../next
+hirsel test --all consumer --frozen --package-store packages
+```
+
+No local edit is left in `next`, but your test is. A trial of a third release that loses the
+behavior reports `unchecked` and cannot be accepted. A release that keeps it passes without
+restoring the edit.
+
+Accepting changes source only. It publishes nothing, grants nothing and leaves running apps
+alone. Build, publish or [update an installed app](app.md#portable-app-archives) separately.
+
+Every output is a new directory outside the inputs. A failed command writes nothing and leaves
+the old workspace usable, so retry it as it was. If an acceptance may have succeeded, inspect
+its output before you repeat it.
 
 | Action | What happens |
 |---|---|
-| `--customize DIR --checks DIR -o OWNER` | Copies the release, recoverable base and private consumer. Use the actual earlier release to establish a missing base, then copy your current edits into `source/`. |
-| `--plan [--incoming DIR]` | Shows the local inventory, retained checks, missing material and selected supplier. With a release, resolves the graphs in temporary directories. Runs no guest, tests, repair or agent. |
-| `--incoming DIR --try -o REVIEW` | Authorizes isolated workspace checks, uncached consumer tests on the evaluator and any fixed observations. Writes only the review directory. |
-| `--review REVIEW` | Reads the private `proposal.json` and verifies the draft identity. |
-| `--try --draft DIR` | Uses the same incoming and output options to check an ordinary edited source directory. A person or a different agent can supply it. `--repair` also tries safe `hirsel fix` rounds in a copy. Manifest or grant repairs require separate review. |
-| `--accept DIGEST --draft REVIEW/source --incoming DIR` | Revalidates the inputs and reruns the final checks. Promotes only that reviewed tree. No agent runs. |
-| `--review REVIEW --discard DIGEST` | Removes the unchanged proposal. A modified draft requires separate handling. |
+| `--customize DIR --checks DIR -o OWNER` | Copies the release to `source/` and `base/` and your tests to `consumer/`. If you already edited a copy, name the original release here, then copy your edits into `source/`. |
+| `--plan [--incoming DIR]` | Lists your changes, the retained checks and anything missing. With a release, also lists its changes and resolves both graphs. Runs no package code and writes nothing. |
+| `--incoming DIR --try -o REVIEW` | Checks and tests the candidates in private copies. Writes only the review directory. |
+| `--review REVIEW` | Prints the saved proposal after checking that its source is unchanged. |
+| `--try --draft DIR` | Adds a source directory that you, a colleague or an agent edited to the trial. `--repair` also applies safe `hirsel fix` edits to a copy. A repair that would change a manifest or grant is refused. |
+| `--accept DIGEST --draft REVIEW/source --incoming DIR` | Checks that every input is unchanged, reruns the final checks and writes that reviewed tree. |
+| `--review REVIEW --discard DIGEST` | Removes a proposal nobody has changed. |
 
-For a Git repository rooted at the owner directory, use
-`--git-ref refs/hirsel/next` on both trial and acceptance, omitting `-o` on
-acceptance. This creates a separate commit and compares the recorded HEAD and
-proposal ref before advancing the ref. It leaves the index and open files
-alone. Git records executable bits and applies the checkout's permissions.
-Use directory output for other file permission changes. Keep the owner
-repository private. Distribute only the intended
-package, never the whole owner directory.
+An owner directory at the root of a Git repository can use `--git-ref refs/hirsel/next` for
+the trial and the acceptance, with no `-o` on the acceptance. Accepting then writes one commit
+on the current `HEAD` and moves only that ref, and only if both still name the commits the
+trial recorded. The index, the branch and open files stay as they are. The commit includes
+uncommitted and untracked files under the owner directory. Its author is `user.name` and
+`user.email` from the repository's own Git config. Your global Git config is not read. Keep
+the owner repository private, and give others only the package in `source/`.
 
-Optional `consumer/cases.json` is a JSON array of concrete pure expressions,
-for example `["subject.display(2u64)"]`. The preview evaluates each twice,
-shows the shortest open example by expression byte length and reports the
-observed answers. Inspect the remaining cases too. A display observation
-does not check storage or synchronization. To retain one result, add just
-that assertion to an ordinary test in `consumer/` and run a fresh trial.
-The previous digest no longer applies.
+Only the executable bit of a file's permissions is kept.
 
-This local workflow accepts `--offline` and never requests a remote release.
-Supply a complete source directory with a manifest and all listed inputs.
-Unresolved pins, symbolic links, special files, foreign modules and additional
-authority are refused. For an accepted archive binding, use
-`hirsel test --all consumer --frozen --package-store packages` in the output.
-See [editable releases](packages.md#editable-releases-and-retained-checks).
+Optional `consumer/cases.json` lists pure expressions, for example
+`["subject.display(2u64)"]`. A trial evaluates each one twice on every version. When only one
+side changed an answer, the review proposes the changed answer. When both changed it
+differently, the review shows the shortest expression and asks which answer you want. To keep
+one, write it as a test in `consumer/` and run a new trial. The earlier digest no longer
+applies. A failed or unstable expression leaves the proposal `unchecked`. An expression shows
+values only. It does not exercise storage or synchronization.
 
-`--budget N,WORK,SECONDS,BYTES` defaults to `16,128,300,67108864`. It bounds
-distinct trials, compiler invocations, elapsed trial time and bytes per
-captured tree or command output. An unfinished search can have a checked
-draft. A failed or empty test run cannot establish acceptance.
+This workflow never fetches a release, so `--offline` changes nothing. Supply a complete source
+directory with a manifest and every file it lists. Symbolic links, special files, foreign
+modules, unresolved pins, test grants and extra authority are refused. When the accepted
+release is bound as a stock archive, `packages/` holds what `--package-store packages` reads.
+[Editable releases](packages.md#editable-releases-and-retained-checks) defines the rules.
 
-With `--json`, read the v2 envelope's `result`. Source proposals use
-`schema: "source-review-v1"`. Exit 0 means the command produced its result.
-Inspect `state` (`editable`, `plan`, `checked`, `unchecked`, `accepted` or
-`discarded`), `checks_ran` and `search_unfinished`. A refusal exits 2.
-`supplier`, `local`, `incoming`, `consumer`, `compiler`, `workspace` and `git`
-identify inputs. `local_changes`, `supplier_changes`, `changes`,
-`proposed_diff`, `unresolved` and `removals` describe the review.
-`trials` contains roles, actual graphs, checks and observations or a reason
-a run was unavailable. `proposed_trial` selects a checked row by zero-based
-index. `candidate`, `location`, `example`, `next` and the digest of
-`proposal.json` let another client resume locally.
+`--budget N,WORK,SECONDS,BYTES` defaults to `16,128,300,67108864`. It bounds the distinct
+candidates, the checks, test runs and expressions they run, the elapsed seconds, and the bytes
+in one tree or output. An unfinished search can still have a checked draft. An empty or failed
+test run never allows acceptance.
+
+With `--json`, read the v2 envelope's `result`, whose `schema` is `source-review-v1`. Exit 0
+means that the command produced its result, so read `state` too: `editable`, `plan`, `checked`,
+`unchecked`, `accepted` or `discarded`. A refusal exits 2. `checks_ran` and `search_unfinished`
+qualify a trial. `supplier`, `local`, `incoming`, `consumer`, `compiler`, `workspace` and `git`
+identify the inputs. `local_changes`, `supplier_changes`, `changes`, `proposed_diff`,
+`unresolved` and `removals` describe the review. Each row of `trials` has its roles, graph,
+checks and observations, or the reason it did not run. `proposed_trial` is the zero-based row
+that `candidate` came from. `location`, `digest`, `example` and `next` let another person or
+agent continue from the saved review.
 
 ## Auditing dependencies
 

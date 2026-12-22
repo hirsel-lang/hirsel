@@ -1951,15 +1951,15 @@ refuse; under `--offline` update fetches nothing. Update uses the same operator 
 ### Editable releases and retained checks
 
 A consumer can take a complete local release of a single package as editable
-source. [Source review](cli.md#reviewing-an-editable-release) is opt-in. The
+source. [Source review](cli-tools.md#reviewing-an-editable-release) is opt-in. The
 ordinary resolver, authority ceilings, publication rules, archive encoding and
 command above still apply to ordinary workspaces.
 
 The owner keeps three independent inputs in a private directory.
 
 * `source/` contains the working app or library. Its local changes are all
-  differences from `base/`, including untracked files, modes, deletions,
-  configuration, generated inputs and assets. A rename can appear as a removal
+  differences from `base/`, including untracked files, executable bits,
+  deletions, configuration, generated inputs and assets. A rename can appear as a removal
   and an addition. A passing test implies no file coverage.
 * `base/` holds the exact previous supplier bytes. The local
   `.hirsel-origin.json` records their tree digest, selected directory, identity,
@@ -1976,7 +1976,8 @@ The owner keeps three independent inputs in a private directory.
 For each selected complete release, resolve it independently of the active
 member. A return to a scoped stock package eligible for the current encoding
 binds its checked content through an ordinary exact `Published` archive and
-removes the editable member from the active graph. A local app or source
+removes the editable member from the active graph. The consumer and its tests
+stay in the new workspace, so later releases still have to pass them. A local app or source
 release below the archive encoding minimum stays a source member. Never
 raise the declared minimum to manufacture an archive. Recompute the production
 and test graphs, check the workspace and execute the owner's tests on each
@@ -2004,6 +2005,11 @@ the source, lock, bindings, immediate supplier and retained checks together
 in a new directory or a private Git proposal commit. A plain resolver update
 cannot bypass review, even when the working source equals its supplier. No
 acceptance publishes a package, grants authority or activates a service.
+
+An ordinary `hirsel update` inside such a workspace is refused, because it
+would change bindings without running the retained checks. Any customization
+flag selects this workflow, and a malformed request is refused before the
+command reads or writes the caller's package.
 
 ### Removing dependencies
 

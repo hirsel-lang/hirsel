@@ -1,0 +1,296 @@
+// Moves reviewed trees between memory and directories that the caller opened.
+
+/// Says whether the file at a path is executable. It gets the file's directory, its name there
+/// and its path in the tree.
+pub type Mode = scoped fn(Dir, String, String) -> Result[bool, IoError] waits
+
+/// Writes and syncs one executable. It gets the directory of the tree, the path within the tree
+/// and the data.
+pub type Program = scoped fn(Dir, String, Bytes) -> Result[(), String] waits
+
+fn spend_bytes(mut left: u64, n: u64) -> Result[(), String] {
+    if n > left {
+        return Error("Input storage budget exhausted.")
+    }
+    left -= n
+    Ok(())
+}
+
+fn split(path: String) -> (String, String) {
+    match string.rfind(path, "/") {
+        Some(
+            at,
+        ) => (
+            clone(string.slice(path, 0, at)),
+            clone(string.slice(path, at + 1, string.byte_len(path))),
+        ),
+        None => ("", clone(path)),
+    }
+}
+
+/// Splits a destination into the directory that must exist and the new name within it.
+pub fn target(path: String) -> Result[(String, String), String] {
+    let mut end = string.byte_len(path)
+    while end > 1 && string.as_bytes(path)[end - 1] == b'/' {
+        end -= 1
+    }
+    let clean = clone(string.slice(path, 0, end))
+    let (parent, leaf) = split(clean)
+    if string.is_empty(leaf) || leaf == "." || leaf == ".." {
+        return Error("\(std.json.quote(path)) does not name a directory.")
+    }
+    let base = if !string.is_empty(parent) {
+        parent
+    } else if string.starts_with(clean, "/") {
+        "/"
+    } else {
+        "."
+    }
+    Ok((base, leaf))
+}
+
+/// Reads every ordinary file below d. Only the Git directory of the root itself is skipped:
+/// a nested repository, a link or a special file has no place in complete source.
+pub fn read(d: Dir, limit: u64, mode: Mode) -> Result[source_review_core.Tree, String] waits {
+    let mut left = limit
+    let mut tree = source_review_core.empty()
+    let mut w = std.dir.walk(d, None)
+    loop {
+        let entry = match std.dir.next(mut w) {
+            Ok(Some(take e)) => take e,
+            Ok(None) => return Ok(take tree),
+            Error(take e) => return Error(
+                match e.error {
+                    NotUtf8 => "File names must be UTF-8.",
+                    _ => "Cannot open \(std.json.quote(e.path)). Supply complete source.",
+                },
+            ),
+        }
+        let path = view entry.name
+        if path == ".git" {
+            match entry.kind {
+                Directory => std.dir.skip(mut w),
+                _ => (),
+            }
+            continue
+        }
+        let (parent, leaf) = split(path)
+        let mut lower = clone(leaf)
+        string.make_ascii_lower(mut lower)
+        if lower == ".git" || string.starts_with(leaf, ".hirsel-package-") {
+            return Error(
+                "Remove nested Git metadata or finish the pending package operation at \(std.json.quote(path)).",
+            )
+        }
+        spend_bytes(mut left, 128 + string.byte_len(path))?
+        match entry.kind {
+            Directory => {
+                let mut depth = 0u64
+                for b in string.as_bytes(path) {
+                    if b == b'/' {
+                        depth += 1
+                    }
+                }
+                if depth >= 64 {
+                    return Error("The input directory is too deep.")
+                }
+            },
+            File => {
+                let why = "Cannot read \(std.json.quote(path)). Supply complete source."
+                let mut data: Bytes = []
+                match std.file.read_bounded(d, mut data, path, left) {
+                    Ok(()) => (),
+                    Error(ReadError(Io(_))) => return Error(why),
+                    Error(_) => return Error("Input storage budget exhausted."),
+                }
+                spend_bytes(mut left, list.len(data))?
+                let dir = if string.is_empty(parent) {
+                    d
+                } else {
+                    host.open_dir(d, parent) ?=> |_| clone(why)
+                }
+                let executable = mode(dir, leaf, path) ?=> |_| clone(why)
+                source_review_core.add(mut tree, path, take data, executable)
+            },
+            _ => return Error("Expected an ordinary file or directory at \(std.json.quote(path))."),
+        }
+    }
+}
+
+fn create(d: Dir, name: String, data: Bytes) -> Result[(), ()] waits {
+    let mut file = host.open(d, name, CreateNew) ?=> |_| ()
+    host.write(mut file, data) ?=> |_| ()
+    host.sync(mut file) ?=> |_| ()
+    host.close(take file) ?=> |_| ()
+    Ok(())
+}
+
+/// Writes a tree that nothing will execute, so its files need no executable bit.
+pub fn write_plain(d: Dir, tree: source_review_core.Tree) -> Result[(), String] waits {
+    write(
+        d,
+        tree,
+        scoped fn(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+            create(d, path, data) ?=> |_| "Cannot write \(std.json.quote(path))."
+            Ok(())
+        },
+    )
+}
+
+/// Reads back a tree that write_plain wrote, taking executable bits from the original.
+pub fn read_plain(
+    d: Dir,
+    limit: u64,
+    original: source_review_core.Tree,
+) -> Result[source_review_core.Tree, String] waits {
+    read(
+        d,
+        limit,
+        scoped fn(_d: Dir, _name: String, path: String) -> Result[bool, IoError] waits {
+            match source_review_core.file(original, path) {
+                Ok((_, executable)) => Ok(executable),
+                Error(_) => Ok(false),
+            }
+        },
+    )
+}
+
+/// Writes a tree below d and syncs every file and directory that it creates.
+pub fn write(d: Dir, tree: source_review_core.Tree, program: Program) -> Result[(), String] waits {
+    let mut dirs: Map[String, Dir] = map.new()
+    for path in source_review_core.paths(tree) {
+        let why = "Cannot write \(std.json.quote(path))."
+        let (parent, leaf) = split(path)
+        let mut dir = d
+        if !string.is_empty(parent) {
+            let mut at = 0u64
+            loop {
+                let end = option.unwrap_or(string.find(parent, at, "/"), string.byte_len(parent))
+                let prefix = clone(string.slice(parent, 0, end))
+                if !map.contains(dirs, prefix) {
+                    let made = std.dir.create_dir_all(d, prefix) ?=> |_| clone(why)
+                    map.insert(mut dirs, clone(prefix), made)
+                }
+                if end == string.byte_len(parent) {
+                    break
+                }
+                at = end + 1
+            }
+            if let Some(found) = map.get(dirs, parent) {
+                dir = found
+            }
+        }
+        let (data, executable) = source_review_core.file(tree, path)?
+        if executable {
+            program(d, path, data)?
+        } else {
+            create(dir, leaf, data) ?=> |_| clone(why)
+        }
+    }
+    for (path, dir) in dirs {
+        host.sync_dir(dir) ?=> |_| "Cannot sync \(std.json.quote(path))."
+    }
+    host.sync_dir(d) ?=> |_| "Cannot sync the new directory."
+    Ok(())
+}
+
+fn temporary(parent: Dir) -> Result[(Dir, String), String] waits {
+    let prefix = ".hirsel-review-"
+    let mut name = string.with_capacity(string.byte_len(prefix) + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, prefix)
+    let dir = std.dir.create_temp(parent, mut name)
+        ?=> |_| "Cannot create a directory beside the output."
+    Ok((dir, take name))
+}
+
+/// Removes a directory that this process created. A directory that stays is named in the reason.
+fn abandon(parent: Dir, name: String, why: String) -> String waits {
+    match std.dir.remove_all(parent, name) {
+        Ok(()) => clone(why),
+        Error(_) => "\(why) Remove \(std.json.quote(name)) too.",
+    }
+}
+
+/// Installs a complete tree under a name that nothing occupies, or leaves nothing behind. The
+/// program function gets the path of each executable from the parent directory.
+pub fn install(
+    parent: Dir,
+    leaf: String,
+    tree: source_review_core.Tree,
+    program: scoped fn(String, Bytes) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let (stage, name) = temporary(parent)?
+    let wrote = write(
+        stage,
+        tree,
+        scoped fn(_d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+            program("\(name)/\(path)", data)
+        },
+    )
+    if let Error(take why) = wrote {
+        return Error(abandon(parent, name, why))
+    }
+    if let Error(e) = host.rename_dir(parent, name, leaf) {
+        let why = match e {
+            Exists => "\(std.json.quote(leaf)) exists. Choose a new directory with --output DIR.",
+            _ => "Cannot create \(std.json.quote(leaf)).",
+        }
+        return Error(abandon(parent, name, why))
+    }
+    host.sync_dir(parent) ?=> |_| "The output was created, but its directory did not sync."
+    Ok(())
+}
+
+fn discardable(d: Dir, digest: String, limit: u64, mode: Mode) -> bool waits {
+    if let Ok(_) = host.stat(d, ".git") {
+        return false
+    }
+    let Ok(take tree) = read(d, limit, mode) else {
+        return false
+    }
+    for path in source_review_core.paths(tree) {
+        if path != source_review_core.PROPOSAL && !string.starts_with(path, "source/") {
+            return false
+        }
+    }
+    match source_review_core.read_review(tree) {
+        Ok(
+            review,
+        ) => source_review_core.str(source_review_core.get(review, "digest"))
+            == Some(clone(digest)),
+        Error(_) => false,
+    }
+}
+
+/// Removes exactly the review that the digest names. The review leaves its name before the last
+/// comparison, so an edit that raced with the removal is found and put back.
+pub fn discard(
+    parent: Dir,
+    leaf: String,
+    digest: String,
+    limit: u64,
+    mode: Mode,
+) -> Result[(), String] waits {
+    let why = "The proposal changed. Leave it intact for review."
+    let here = host.open_dir(parent, leaf) ?=> |_| clone(why)
+    if !discardable(here, digest, limit, mode) {
+        return Error(why)
+    }
+    let (_, name) = temporary(parent)?
+    let away = "\(name)/review"
+    if let Error(_) = host.rename_dir(parent, leaf, away) {
+        return Error(abandon(parent, name, "Cannot move \(std.json.quote(leaf))."))
+    }
+    let held = match host.open_dir(parent, away) {
+        Ok(d) => discardable(d, digest, limit, mode),
+        Error(_) => false,
+    }
+    if !held {
+        host.rename_dir(parent, away, leaf)
+            ?=> |_| "The proposal changed. It is now at \(std.json.quote(away))."
+        return Error(abandon(parent, name, why))
+    }
+    std.dir.remove_all(parent, name) ?=> |_| "Cannot remove \(std.json.quote(name))."
+    host.sync_dir(parent) ?=> |_| "The proposal was removed, but its directory did not sync."
+    Ok(())
+}

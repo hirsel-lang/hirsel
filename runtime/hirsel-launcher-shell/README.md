@@ -78,6 +78,13 @@ the current workspace with empty stdin and separately captured stdout
 and stderr. Both slots check the installed executable and the matching
 `lsp/std@1/src` directory before launch.
 
+## Review writer
+
+Slot 16 (`issue_piped`) mode 13 starts the running CLI again with the given
+directory as cwd, piped stdin of at most 64 MiB, and captured stdout and stderr.
+Pass the CLI's own file, argv `hirsel source-review-write WORDS...` and the
+identity words `[0, 0, 0, 13]`. The slot refuses any other image or word.
+
 ## Linux resolver
 
 When a sealed Direct image grants a Net parameter a Resolve rule or names a

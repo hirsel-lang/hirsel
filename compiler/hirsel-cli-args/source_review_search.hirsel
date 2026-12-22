@@ -1,0 +1,448 @@
+// Chooses a draft from checked trials and decides whether one may be accepted. The caller
+// supplies the trials, so the same search serves any place that can run them.
+
+/// What a review may spend. Candidates, commands, seconds and bytes, in that order.
+pub type Budget {
+    limits: List[u64],
+    used: u64,
+    exhausted: bool,
+}
+
+pub fn budget(o: Options) -> Budget {
+    Budget(limits: clone(o.limits), used: 0, exhausted: false)
+}
+
+pub fn storage(b: Budget) -> u64 {
+    b.limits[3]
+}
+
+/// Charges one command, or marks the budget as exhausted.
+pub fn spend(mut b: Budget) -> bool {
+    if b.exhausted || b.used >= b.limits[1] {
+        b.exhausted = true
+        return false
+    }
+    b.used += 1
+    true
+}
+
+pub type Inputs {
+    state: Tree,
+    base: Tree,
+    local: Tree,
+    incoming: Tree,
+    cases: List[String],
+    git: Json,
+}
+
+/// The recorded release still runs from its archive until the owner edits it.
+pub fn local_stock(i: Inputs) -> bool {
+    has(i.state, STOCK) && equal(i.local, i.base)
+}
+
+type Search {
+    trials: List[Json],
+    seen: List[(String, bool)],
+    choices: List[(Tree, u64)],
+}
+
+fn attempt(
+    mut s: Search,
+    mut b: Budget,
+    role: String,
+    tree: Tree,
+    stock: bool,
+    trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
+    expired: scoped fn(mut Budget) -> bool waits,
+) -> Option[u64] waits {
+    let id = root(tree)
+    for n in 0u64 .. list.len(s.seen) {
+        if s.seen[n].0 == id && s.seen[n].1 == stock {
+            let mut roles = items(get(s.trials[n], "roles"))
+            list.push(mut roles, Str(clone(role)))
+            set(mut s.trials[n], "roles", Arr(take roles))
+            return Some(n)
+        }
+    }
+    if list.len(s.seen) >= b.limits[0] || expired(mut b) {
+        b.exhausted = true
+        return None
+    }
+    let mut row = trial(tree, stock, mut b)
+    set(mut row, "roles", strings([clone(role)]))
+    set(mut row, "source", Str(clone(id)))
+    list.push(mut s.trials, take row)
+    list.push(mut s.seen, (take id, stock))
+    Some(list.len(s.trials) - 1)
+}
+
+fn chosen_at(s: Search, index: u64) -> bool {
+    list.any(
+        s.choices,
+        scoped fn(c: (Tree, u64)) -> bool {
+            c.1 == index
+        },
+    )
+}
+
+fn offer(
+    mut s: Search,
+    mut b: Budget,
+    i: Inputs,
+    role: String,
+    tree: Tree,
+    trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
+    expired: scoped fn(mut Budget) -> bool waits,
+) -> Option[u64] waits {
+    let index = attempt(mut s, mut b, role, tree, equal(tree, i.incoming), trial, expired)?
+    match eligible(i.base, i.local, i.incoming, tree) {
+        Error(take why) => set(mut s.trials[index], "ineligible", Str(take why)),
+        Ok(_) => if is_true(get(s.trials[index], "passed")) && !chosen_at(s, index) {
+            list.push(mut s.choices, (clone(tree), index))
+        },
+    }
+    Some(index)
+}
+
+fn observed(s: Search, trial: Option[u64], n: u64) -> Json {
+    let Some(index) = trial else {
+        return Null
+    }
+    let rows = items(get(s.trials[index], "observations"))
+    if n < list.len(rows) {
+        clone(rows[n])
+    } else {
+        Null
+    }
+}
+
+/// Decides one fixed expression from its answers before the edit, after it and upstream.
+pub fn classify(previous: Json, local: Json, incoming: Json) -> String {
+    if is_null(previous) || is_null(local) || is_null(incoming) {
+        "unknown"
+    } else if same(local, incoming) {
+        "agree"
+    } else if same(previous, incoming) {
+        "preserve_local"
+    } else if same(previous, local) {
+        "take_supplier"
+    } else {
+        "choose"
+    }
+}
+
+/// The report, its exact bytes and the source that they describe.
+pub type Proposal {
+    report: Json,
+    tree: Tree,
+}
+
+fn satisfies(s: Search, index: u64, desired: List[(u64, Json)]) -> bool {
+    list.all(
+        desired,
+        scoped fn(want: (u64, Json)) -> bool {
+            same(observed(s, Some(index), want.0), want.1)
+        },
+    )
+}
+
+/// Prefers a draft that keeps every settled answer. An open answer keeps the carried edits on
+/// display, because only the owner can settle it. Otherwise the fewest lost edits win.
+fn select(
+    s: Search,
+    i: Inputs,
+    desired: List[(u64, Json)],
+    open: bool,
+    carried: Option[u64],
+) -> Option[u64] {
+    let consistent = list.any(
+        s.choices,
+        scoped fn(c: (Tree, u64)) -> bool {
+            satisfies(s, c.1, desired)
+        },
+    )
+    let mut best: Option[(u64, u64)] = None
+    for n in 0u64 .. list.len(s.choices) {
+        let index = s.choices[n].1
+        if consistent && !satisfies(s, index, desired) {
+            continue
+        }
+        let cost = if open {
+            if carried == Some(index) {
+                0u64
+            } else {
+                1u64
+            }
+        } else {
+            list.len(accounting(i.base, i.local, i.incoming, s.choices[n].0).1)
+        }
+        let better = match best {
+            None => true,
+            Some((_, least)) => cost < least,
+        }
+        if better {
+            best = Some((n, cost))
+        }
+    }
+    match best {
+        Some((n, _)) => Some(n),
+        None => None,
+    }
+}
+
+/// Tries the unedited release first, then the local edits carried onto it, then the carried
+/// source without one edited file at a time.
+pub fn propose(
+    i: Inputs,
+    o: Options,
+    take report: Json,
+    given: Option[Tree],
+    mut b: Budget,
+    trial: scoped fn(Tree, bool, mut Budget) -> Json waits,
+    expired: scoped fn(mut Budget) -> bool waits,
+    repair: scoped fn(Tree, mut Budget) -> Result[Tree, String] waits,
+) -> Result[Proposal, String] waits {
+    let mut out = take report
+    let mut s = Search(trials: [], seen: [], choices: [])
+    let stock = offer(mut s, mut b, i, "incoming", i.incoming, trial, expired)
+    let previous = attempt(mut s, mut b, "previous", i.base, true, trial, expired)
+    let local = attempt(mut s, mut b, "local", i.local, local_stock(i), trial, expired)
+    let (take whole, take unresolved) = carry(i.base, i.local, i.incoming)
+    let carried = offer(mut s, mut b, i, "carry", whole, trial, expired)
+    let fixed = option.is_some(given) || o.repair
+    let mut draft = match given {
+        Some(tree) => clone(tree),
+        None => clone(whole),
+    }
+    let mut selected: Option[u64] = None
+    if fixed {
+        if o.repair && !expired(mut b) {
+            match repair(draft, mut b) {
+                Ok(take tree) => {
+                    draft = take tree
+                },
+                Error(take why) => if b.exhausted {
+                    set(mut out, "repair", Str(take why))
+                } else {
+                    return Error(take why)
+                },
+            }
+        }
+        selected = offer(mut s, mut b, i, "draft", draft, trial, expired)
+    } else {
+        let settled = match carried {
+            Some(n) => chosen_at(s, n),
+            None => false,
+        }
+        if !settled {
+            for source_files in [true, false] {
+                for path in changed(whole, i.incoming) {
+                    if string.ends_with(path, ".hirsel") != source_files || expired(mut b) {
+                        continue
+                    }
+                    let mut without = clone(whole)
+                    adopt(mut without, i.incoming, path)
+                    let _ = offer(mut s, mut b, i, "without \(path)", without, trial, expired)
+                }
+            }
+        }
+    }
+    let mut examples: List[Json] = []
+    let mut desired: List[(u64, Json)] = []
+    let mut open = false
+    let mut example = Null
+    for n in 0u64 .. list.len(i.cases) {
+        let before = observed(s, previous, n)
+        let ours = observed(s, local, n)
+        let theirs = observed(s, stock, n)
+        let policy = classify(before, ours, theirs)
+        if policy == "preserve_local" {
+            list.push(mut desired, (n, clone(ours)))
+        } else if policy == "take_supplier" {
+            list.push(mut desired, (n, clone(theirs)))
+        }
+        let mut answers: List[String] = []
+        for c in s.choices {
+            let answer = text(observed(s, Some(c.1), n))
+            if !list.contains(answers, answer) {
+                list.push(mut answers, take answer)
+            }
+        }
+        let unsettled = policy == "unknown" || policy == "choose" && list.len(answers) > 1
+        open = open || unsettled
+        list.push(
+            mut examples,
+            Obj([
+                ("input", Str(clone(i.cases[n]))),
+                ("previous", take before),
+                ("local", take ours),
+                ("incoming", take theirs),
+                ("carry", observed(s, carried, n)),
+                ("policy", Str(take policy)),
+                ("open", Bool(unsettled)),
+            ]),
+        )
+    }
+    let mut pick: Option[u64] = None
+    if fixed {
+        for n in 0u64 .. list.len(s.choices) {
+            if selected == Some(s.choices[n].1) {
+                pick = Some(n)
+            }
+        }
+    } else {
+        pick = select(s, i, desired, open, carried)
+    }
+    let checked = option.is_some(pick)
+    if let Some(n) = pick {
+        let index = s.choices[n].1
+        draft = clone(s.choices[n].0)
+        set(mut out, "proposed_trial", number(index))
+        for k in 0u64 .. list.len(examples) {
+            set(mut examples[k], "proposed", observed(s, Some(index), k))
+        }
+    } else if b.exhausted {
+        let mut rows: List[Json] = []
+        for c in s.choices {
+            list.push(mut rows, number(c.1))
+        }
+        set(mut out, "checked_alternatives", Arr(take rows))
+    }
+    for row in examples {
+        if is_null(example) && is_true(get(row, "open")) {
+            example = clone(row)
+        }
+    }
+    let mut ran = false
+    for row in s.trials {
+        ran = ran || !is_null(get(row, "tests"))
+    }
+    let (take rows, take removals) = accounting(i.base, i.local, i.incoming, draft)
+    set(mut out, "example", take example)
+    set(mut out, "observations", Arr(take examples))
+    set(mut out, "unresolved", strings(unresolved))
+    set(mut out, "trials", Arr(clone(s.trials)))
+    set(mut out, "checks_ran", Bool(ran))
+    set(mut out, "search_unfinished", Bool(expired(mut b)))
+    set(mut out, "commands", number(b.used))
+    set(mut out, "changes", Arr(take rows))
+    set(mut out, "removals", strings(removals))
+    set(mut out, "proposed_diff", diff(i.local, draft))
+    set(mut out, "candidate", Str(root(draft)))
+    set(
+        mut out,
+        "state",
+        Str(
+            if checked {
+                "checked"
+            } else {
+                "unchecked"
+            },
+        ),
+    )
+    set(
+        mut out,
+        "next",
+        Str(
+            if checked {
+                "Review the complete diff. Accept its digest or edit source and recheck."
+            } else {
+                "Repair source and recheck. Acceptance is blocked."
+            },
+        ),
+    )
+    if let Some(dir) = o.output {
+        set(mut out, "location", Str("\(dir)/source"))
+    }
+    let body = "\(text(out))\n"
+    let mut tree = empty()
+    replace_dir(mut tree, "source", draft)
+    put(mut tree, PROPOSAL, clone(string.as_bytes(body)))
+    set(mut out, "digest", Str(digest(string.as_bytes(body))))
+    Ok(Proposal(report: take out, tree: take tree))
+}
+
+/// Reads a published review and refuses one whose source no longer matches its report.
+pub fn read_review(tree: Tree) -> Result[Json, String] {
+    let raw = data_of(tree, PROPOSAL)?
+    let why = "The proposal is stale. Recheck the edited source with --try --draft DIR."
+    let body = string.from_utf8(clone(raw)) ?=> |_| why
+    let mut report = parse(body) ?=> |_| why
+    if !same(get(report, "schema"), Str(SCHEMA))
+        || !same(get(report, "candidate"), Str(root(sub(tree, "source")))) {
+        return Error(why)
+    }
+    set(mut report, "digest", Str(digest(raw)))
+    Ok(take report)
+}
+
+/// Checks everything about an acceptance that does not need another run.
+pub fn approve(
+    i: Inputs,
+    o: Options,
+    report: Json,
+    review: Json,
+    draft: Tree,
+) -> Result[(), String] {
+    let mut fresh = str(get(review, "digest")) == o.accept
+        && same(get(review, "state"), Str("checked"))
+    for key in ["workspace", "git", "compiler", "consumer", "supplier", "cases", "policy"] {
+        fresh = fresh && same(get(review, key), get(report, key))
+    }
+    // The path is where the release was read. Its root is what was reviewed.
+    for key in ["root", "id", "version", "manifest", "missing", "supplier_tests"] {
+        fresh = fresh
+            && same(at(review, ["incoming", clone(key)]), at(report, ["incoming", clone(key)]))
+    }
+    if !fresh {
+        return Error("The proposal is stale or unchecked. Try the update again.")
+    }
+    let (_, take removals) = accounting(i.base, i.local, i.incoming, draft)
+    if !list.is_empty(removals) && !o.retire {
+        return Error(
+            "Review and approve removals with --approve-removals: \(text(strings(removals))).",
+        )
+    }
+    eligible(i.base, i.local, i.incoming, draft)
+}
+
+/// Compares the repeated run with the reviewed one.
+pub fn confirm(review: Json, draft: Tree, again: Json) -> Result[(), String] {
+    let why = "The checked result is stale, unstable or failed. Review a new trial."
+    let picked = text(get(review, "proposed_trial"))
+    let rows = items(get(review, "trials"))
+    for n in 0u64 .. list.len(rows) {
+        if "\(n)" == picked {
+            let old = view rows[n]
+            let mut held = is_true(get(old, "passed"))
+                && is_true(get(again, "passed"))
+                && same(get(old, "source"), Str(root(draft)))
+            for key in ["output", "observations", "graph"] {
+                held = held && same(get(old, key), get(again, key))
+            }
+            if held {
+                return Ok(())
+            }
+        }
+    }
+    Error(why)
+}
+
+/// Whether every test ran now and passed. A cached or skipped row proves nothing here.
+pub fn verified(run: Json) -> bool {
+    let result = at(run, ["result", "result"])
+    let rows = items(get(result, "tests"))
+    let mut held = is_true(get(run, "success")) && !list.is_empty(rows)
+    for row in rows {
+        held = held
+            && is_true(get(row, "passed"))
+            && same(get(row, "source"), Str("executed"))
+            && !is_true(get(row, "not_run"))
+    }
+    let summary = get(result, "summary")
+    held = held && same(get(summary, "passed"), number(list.len(rows)))
+    for key in ["failed", "cached", "timed_out", "not_run"] {
+        held = held && same(get(summary, key), number(0))
+    }
+    held
+}

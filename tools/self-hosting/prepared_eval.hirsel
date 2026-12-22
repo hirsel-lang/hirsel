@@ -410,3 +410,1250 @@ pub fn serve(
         },
     }
 }
+
+// `hirsel update` on a customized supplier release.
+
+type Json = source_review_core.Json
+
+type Tree = source_review_core.Tree
+
+const ARCHIVE_LIMIT: u64 = 67108864
+
+const WRITE_TIMEOUT_MS: i64 = 120000
+
+type Launch = scoped fn(
+    prepared_run.Launcher,
+    take driver.Handoff,
+    take List[prepared_run.HeldFixture],
+    String,
+    scoped fn() -> bool waits,
+) -> Option[render.Output] waits
+
+type Env {
+    toolchain: Dir,
+    commands: List[table.Command],
+    target: String,
+    compiler: String,
+    image: String,
+    seconds: u64,
+    started: u64,
+}
+
+fn open(path: String) -> Result[(Dir, u64, u64), String] waits {
+    let opened = driver_call.open_readonly_dir(path)
+        ?=> |_| "Cannot open \(std.json.quote(path)). Supply complete source."
+    Ok(take opened)
+}
+
+fn open_plain(path: String) -> Result[Dir, String] waits {
+    let (dir, _, _) = open(path)?
+    Ok(dir)
+}
+
+fn file_mode(d: Dir, name: String, _path: String) -> Result[bool, IoError] waits {
+    let mut file = generation_platform.open(host.read_only(d), name)?
+    let facts = generation_platform.file(mut file)
+    let closed = host.close(take file)
+    let mode = (facts?).mode
+    closed?
+    Ok((mode & 0o111) != 0)
+}
+
+/// Serves the writer process of a review. Its directory is the parent of the destination.
+pub fn write_review(d: Dir, input: Stdin, words: List[String]) -> render.Output waits {
+    let mut views: Map[String, Dir] = map.new()
+    source_review_write.serve(
+        d,
+        input,
+        words,
+        file_mode,
+        scoped fn(path: String, data: Bytes) -> Result[(), String] waits {
+            let why = "Cannot write \(std.json.quote(path))."
+            let at = option.unwrap_or(string.rfind(path, "/"), 0)
+            let parent = clone(string.slice(path, 0, at))
+            if !map.contains(views, parent) {
+                let root = prepared_run.output_view() ?=> |_| clone(why)
+                let made = dir_view.descend(root, clone(string.as_bytes(parent))) ?=> |_| clone(why)
+                map.insert(mut views, clone(parent), made)
+            }
+            let Some(dir) = map.get(views, parent) else {
+                return Error(why)
+            }
+            let leaf = clone(list.slice(string.as_bytes(path), at + 1, string.byte_len(path)))
+            let name = host.component(take leaf) ?=> |_| clone(why)
+            let mut file = dir_view.create_executable(dir, name) ?=> |_| clone(why)
+            host.write(mut file, data) ?=> |_| clone(why)
+            host.sync(mut file) ?=> |_| clone(why)
+            host.close(take file) ?=> |_| clone(why)
+            Ok(())
+        },
+    )
+}
+
+fn read_tree(path: String, limit: u64) -> Result[Tree, String] waits {
+    source_review_files.read(open_plain(path)?, limit, file_mode)
+}
+
+/// Finds the nearest directory, from the current one upward, that records a supplier.
+fn owner() -> Option[String] waits {
+    let mut path = "."
+    let mut last: Option[(u64, u64)] = None
+    loop {
+        let Ok((dir, dev, ino)) = driver_call.open_readonly_dir(path) else {
+            return None
+        }
+        if last == Some((dev, ino)) {
+            return None
+        }
+        if let Ok(_) = host.stat(dir, source_review_core.ORIGIN) {
+            return Some(path)
+        }
+        last = Some((dev, ino))
+        path = if path == "." {
+            ".."
+        } else {
+            "\(path)/.."
+        }
+    }
+}
+
+fn given(commands: List[table.Command], request: parse.Request) -> List[(String, Option[String])] {
+    let mut out: List[(String, Option[String])] = []
+    let known = view commands[request.command].options
+    for opt in request.options {
+        list.push(mut out, (clone(known[opt.option].names[0]), clone(opt.value)))
+    }
+    take out
+}
+
+/// Whether this update names or stands in a customized release. An ordinary update must not run
+/// in either case, because it would change bindings without the retained checks.
+pub fn review_requested(commands: List[table.Command], request: parse.Request) -> bool waits {
+    let words = given(commands, request)
+    source_review_core.requested(words, false) || option.is_some(owner())
+}
+
+fn package(tree: Tree) -> Result[pkg_resolve.DepMember, String] {
+    let raw = source_review_core.data_of(tree, source_review_core.MANIFEST)?
+    let (take member, _) = dep_edit_cli.review_member(raw)?
+    Ok(take member)
+}
+
+fn inventory(p: pkg_resolve.DepMember) -> List[String] {
+    let mut out: List[String] = []
+    for (path, _) in p.sources {
+        list.push(mut out, clone(path))
+    }
+    for (path, _) in p.test_sources {
+        list.push(mut out, clone(path))
+    }
+    for path in p.assets {
+        list.push(mut out, clone(path))
+    }
+    take out
+}
+
+fn release(tree: Tree, path: String) -> Result[Json, String] {
+    let p = package(tree)?
+    let mut missing: List[String] = []
+    for path in inventory(p) {
+        if !source_review_core.has(tree, path) {
+            list.push(mut missing, clone(path))
+        }
+    }
+    let mut tests: List[String] = []
+    for (path, _) in p.test_sources {
+        list.push(mut tests, clone(path))
+    }
+    let raw = source_review_core.data_of(tree, source_review_core.MANIFEST)?
+    let manifest = string.from_utf8(take raw) ?=> |_| "The manifest must be UTF-8."
+    Ok(Obj([
+        ("path", Str(clone(path))),
+        ("root", Str(source_review_core.root(tree))),
+        ("id", Str(clone(p.id))),
+        ("version", Str(clone(p.version_str))),
+        ("manifest", Str(take manifest)),
+        ("missing", source_review_core.strings(missing)),
+        ("supplier_tests", source_review_core.strings(tests)),
+    ]))
+}
+
+fn bind(consumer: Tree, literal: String) -> Result[Tree, String] {
+    let mut out = clone(consumer)
+    let raw = source_review_core.data_of(consumer, source_review_core.MANIFEST)?
+    let edited = dep_edit_core.hdata_edit_set_binding(raw, 0u8, "subject", literal)?
+    source_review_core.put(mut out, source_review_core.MANIFEST, take edited)
+    Ok(take out)
+}
+
+fn root_manifest(mut state: Tree, members: String) {
+    let text = "pkg_v1.Workspace(members: [\(members)])\n"
+    source_review_core.put(mut state, source_review_core.MANIFEST, clone(string.as_bytes(text)))
+}
+
+/// Refuses a pair of packages whose trial would need more than the packages themselves.
+fn admit(supplier: Tree, consumer: Tree) -> Result[pkg_resolve.DepMember, String] {
+    if source_review_core.has(supplier, source_review_core.ORIGIN)
+        || source_review_core.has(consumer, source_review_core.ORIGIN) {
+        return Error("Select only the supplier package and a separate consumer.")
+    }
+    let subject = package(supplier)?
+    let checks = package(consumer)?
+    for path in inventory(subject) {
+        let _ = source_review_core.data_of(supplier, path)?
+    }
+    if subject.id == checks.id {
+        return Error("Use a distinct consumer and pure packages without foreign modules.")
+    }
+    for (tree, p) in [(clone(supplier), clone(subject)), (clone(consumer), clone(checks))] {
+        let raw = source_review_core.data_of(tree, source_review_core.MANIFEST)?
+        let foreign = match source.hdata.field(p.doc, p.node, "foreign") {
+            Ok(Some(id)) => source.hdata.node(p.doc, id).count > 0,
+            _ => false,
+        }
+        if foreign || !list.is_empty(p.guests) {
+            return Error("Use a distinct consumer and pure packages without foreign modules.")
+        }
+        let (_, changes) = dep_edit_cli.review_member(raw)?
+        let grants = dep_edit_core.fix_parse_manifest_grants(raw)?
+        if changes || !list.is_empty(grants.test_grants) {
+            return Error("Source review requires tests without additional grants.")
+        }
+    }
+    let mut bound = false
+    for dep in checks.test_deps {
+        if dep.alias == "subject" {
+            return Error("The consumer must keep its subject dependency.")
+        }
+    }
+    for dep in checks.deps {
+        if dep.alias == "subject" {
+            if dep.kind == 0
+                || "\(dep.package_name)@\(dep.major)" != subject.id
+                || dep.authority_mask != 0 {
+                return Error(
+                    "The consumer must bind subject with its recorded identity and empty authority.",
+                )
+            }
+            bound = true
+        }
+    }
+    if !bound {
+        return Error("The consumer must keep its subject dependency.")
+    }
+    for rows in [clone(checks.deps), clone(checks.test_deps)] {
+        for dep in rows {
+            if dep.alias != "subject" && !pinned(dep) {
+                return Error("Use a pinned observer dependency with empty authority.")
+            }
+        }
+    }
+    for rows in [clone(subject.deps), clone(subject.test_deps)] {
+        for dep in rows {
+            if !pinned(dep) {
+                return Error(
+                    "The supplier requests additional authority or another workspace member.",
+                )
+            }
+        }
+    }
+    Ok(take subject)
+}
+
+fn pinned(dep: pkg_resolve.DepEntry) -> bool {
+    dep.kind == 0 || dep.kind == 2 && dep.authority_mask == 0
+}
+
+/// A private directory that holds one trial. Its name is unknown to other users.
+type Scratch {
+    cache: Dir,
+    name: String,
+    root: Dir,
+    path: String,
+}
+
+fn scratch() -> Result[Scratch, String] waits {
+    let why = "Cannot create a private trial directory."
+    let cache = prepared_run.cache_root_dir() ?=> |_| clone(why)
+    let prefix = ".source-review-"
+    let mut name = string.with_capacity(string.byte_len(prefix) + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, prefix)
+    let root = std.dir.create_temp(cache, mut name) ?=> |_| clone(why)
+    match prepared_run.absolute_dir(cache, name) {
+        Ok(take path) => Ok(Scratch(cache: cache, name: take name, root: root, path: take path)),
+        Error(_) => {
+            std.dir.remove_all(cache, name)
+                ?=> |_| "\(why) Remove \(std.json.quote(name)) from the cache."
+            Error(why)
+        },
+    }
+}
+
+fn drop_scratch(s: Scratch) -> Result[(), String] waits {
+    std.dir.remove_all(s.cache, s.name)
+        ?=> |_| "Cannot remove the trial directory \(std.json.quote(s.path))."
+    Ok(())
+}
+
+fn subdir(s: Scratch, name: String) -> Result[Dir, String] waits {
+    let why = "Cannot create a private trial directory."
+    host.mkdir(s.root, name) ?=> |_| clone(why)
+    Ok(host.open_dir(s.root, name) ?=> |_| clone(why))
+}
+
+fn invoke(commands: List[table.Command], words: List[String]) -> Result[parse.Request, String] {
+    match parse.parse(commands, clone(words)) {
+        Invoke(request) => Ok(clone(request)),
+        _ => Error("Cannot plan the source review command."),
+    }
+}
+
+/// Encodes a complete release exactly as `hirsel pack` does. The trial checks the package.
+fn pack(env: Env, s: Scratch, source: Tree) -> Result[(Bytes, String), String] waits {
+    source_review_files.write_plain(subdir(s, "release")?, source)?
+    let request = invoke(env.commands, ["pack", "release", "--offline", "--output", "stock.hpkg"])?
+    let answer = pkg_archive.serve_pack(
+        s.root,
+        env.commands,
+        request,
+        scoped fn(
+            base: Dir,
+            dir: String,
+            store: Option[String],
+        ) -> Result[(String, Bytes), String] waits {
+            dep_edit_cli.compute_lock_for_dir(base, dir, store)
+        },
+        scoped fn(_base: Dir, _dir: String, _store: Option[String]) -> Result[(), String] waits {
+            Ok(())
+        },
+    )
+    if answer.status != 0 {
+        return Error(clone(string.trim(answer.err)))
+    }
+    let mut raw: Bytes = []
+    std.file.read_bounded(s.root, mut raw, source_review_core.STOCK, ARCHIVE_LIMIT)
+        ?=> |_| "Cannot read the supplier archive."
+    let archive = pkg_archive.verify_package_archive(raw, ARCHIVE_LIMIT, ARCHIVE_LIMIT)?
+    let pin = pkg_archive.format_root_hex(archive.head)
+    Ok((take raw, take pin))
+}
+
+/// Builds the workspace that a trial checks. An unedited release binds as its own archive, so the
+/// consumer runs what a registry user would run. An edited one binds as a member.
+fn prepare(
+    env: Env,
+    s: Scratch,
+    at: String,
+    limit: u64,
+    state: Tree,
+    supplier: Tree,
+    stock: bool,
+) -> Result[(Tree, Json), String] waits {
+    let consumer = source_review_core.sub(state, "consumer")
+    let subject = admit(supplier, consumer)?
+    let mut next = clone(state)
+    let kept = source_review_core.sub(state, "packages")
+    source_review_core.drop_dir(mut next, "packages")
+    for path in [source_review_core.STOCK, source_review_core.LOCK, source_review_core.TEST_LOCK] {
+        source_review_core.drop_file(mut next, path)
+    }
+    source_review_core.replace_dir(mut next, "source", supplier)
+    let scoped_name = string.contains(subject.name, "/")
+        && !string.starts_with(subject.name, "local/")
+    let packable = match source.hdata.check_minimum_hirsel(subject.minimum, false) {
+        Ok(_) => scoped_name,
+        Error(_) => false,
+    }
+    let mut binding: Json = Obj([("kind", Str("member")), ("id", Str(clone(subject.id)))])
+    let literal = if stock && packable {
+        let (take raw, take pin) = pack(env, s, supplier)?
+        source_review_core.put(mut next, source_review_core.STOCK, take raw)
+        root_manifest(mut next, "\"consumer\"")
+        binding = Obj([
+            ("kind", Str("published")),
+            ("id", Str(clone(subject.id))),
+            ("root", Str(clone(pin))),
+        ])
+        dep_edit_core.published_literal(
+            subject.name,
+            subject.major,
+            pin,
+            Archive("../stock.hpkg"),
+            [],
+        )
+    } else {
+        root_manifest(mut next, "\"consumer\", \"source\"")
+        dep_edit_core.format_path_dep_literal(subject.name, subject.major, "../source", [])
+    }
+    source_review_core.replace_dir(mut next, "consumer", bind(consumer, literal)?)
+    let work = subdir(s, at)?
+    source_review_files.write_plain(work, next)?
+    let prior = if source_review_core.equal(kept, source_review_core.empty()) {
+        None
+    } else {
+        let dir = subdir(s, "\(at)-prior")?
+        source_review_files.write_plain(dir, kept)?
+        Some(dir)
+    }
+    let (take production, take tests) = dep_edit_cli.review_locks(work, prior)?
+    let graph: Json = Obj([
+        ("binding", take binding),
+        ("production", Str(string.lossy_utf8(production))),
+        ("tests", Str(string.lossy_utf8(tests))),
+        ("subject_authority", Arr([])),
+    ])
+    Ok((source_review_files.read_plain(work, limit, next)?, take graph))
+}
+
+fn planned(
+    env: Env,
+    limit: u64,
+    state: Tree,
+    source: Tree,
+    stock: bool,
+) -> Result[(Tree, Json), String] waits {
+    let s = scratch()?
+    let answer = prepare(env, s, "work", limit, state, source, stock)
+    let dropped = drop_scratch(s)
+    let value = answer?
+    dropped?
+    Ok(value)
+}
+
+fn expired(env: Env, mut b: source_review_core.Budget) -> bool waits {
+    if (prepared_run.now_ns() - env.started) / 1000000000 >= b.limits[2] {
+        b.exhausted = true
+    }
+    b.exhausted
+}
+
+/// Runs one ordinary command inside the trial directory and nowhere else.
+fn command(
+    env: Env,
+    work: Dir,
+    words: List[String],
+    launch: Launch,
+    cancel: scoped fn() -> bool waits,
+) -> Result[Option[render.Output], String] waits {
+    let mut request = invoke(env.commands, words)?
+    let launcher = prepared_run.launcher(work, env.toolchain)
+    if words[0] == "test" {
+        request
+            .native = Some(
+            driver_call.resolve_build(work, env.toolchain, env.commands, request, env.target)?,
+        )
+    }
+    if let Some(
+        take shown,
+    ) = compiler_flags_cli.serve(
+        work,
+        env.toolchain,
+        launcher,
+        env.commands,
+        request,
+        env.target,
+        scoped fn(_path: String, _image: Bytes) -> Result[(), String] waits {
+            Error("A trial does not save programs.")
+        },
+    ) {
+        return Ok(Some(take shown))
+    }
+    let mut fixtures: List[prepared_run.HeldFixture] = []
+    match driver.serve(work, env.toolchain, launcher, env.commands, request, mut fixtures) {
+        Shown(take output) => Ok(Some(take output)),
+        Emitted(_) => Error("A trial does not save programs."),
+        Handed(take handoff) => Ok(launch(launcher, take handoff, take fixtures, words[1], cancel)),
+    }
+}
+
+/// Charges one command and shapes its answer. A command that outlives the budget has no answer.
+fn run(
+    env: Env,
+    work: Dir,
+    words: List[String],
+    launch: Launch,
+    mut b: source_review_core.Budget,
+) -> Result[Json, String] waits {
+    if expired(env, mut b) || !source_review_core.spend(mut b) {
+        return Error("Trial budget exhausted.")
+    }
+    let limit = b.limits[2]
+    let started = env.started
+    let answer = command(
+        env,
+        work,
+        words,
+        launch,
+        scoped fn() -> bool waits {
+            (prepared_run.now_ns() - started) / 1000000000 >= limit
+        },
+    )?
+    let Some(take output) = take answer else {
+        b.exhausted = true
+        return Error("Trial time or output budget exhausted.")
+    }
+    let size = string.byte_len(output.out) + string.byte_len(output.err)
+    if expired(env, mut b) || size > source_review_core.storage(b) {
+        b.exhausted = true
+        return Error("Trial time or output budget exhausted.")
+    }
+    let result = match source_review_core.parse(output.out) {
+        Ok(take parsed) => take parsed,
+        Error(_) => Obj([("output", Str(clone(output.out)))]),
+    }
+    Ok(Obj([
+        ("success", Bool(output.status == 0)),
+        ("result", take result),
+        ("diagnostic", Str(clone(output.err))),
+    ]))
+}
+
+fn answer(
+    env: Env,
+    capture: Bytes,
+    standard: Bytes,
+    input: String,
+) -> Result[String, String] waits {
+    let outcome = driver_call.eval_pure(
+        input,
+        false,
+        Some((clone(capture), "consumer")),
+        standard,
+        eval_options_cli.DEFAULT_STEP_LIMIT,
+        eval_options_cli.DEFAULT_BYTE_LIMIT,
+    )
+    match outcome {
+        driver_call.EvalOk(
+            encoded: take encoded,
+            ..,
+        ) => match evaluator.hook_ops.expression_value(encoded) {
+            Some((take text, _)) => Ok(take text),
+            None => Error("malformed value"),
+        },
+        driver_call.EvalDiagnostics(diagnostics: take rows, ..) => {
+            let mut why = ""
+            for row in rows {
+                string.push(mut why, "\(row.message)\n")
+            }
+            Error(take why)
+        },
+        driver_call.EvalAdmitError(message: take why, ..) => Error(take why),
+        driver_call.EvalFailed(causes: take causes, ..) => {
+            let mut why = ""
+            std.string.join(mut why, causes, "\n")
+            Error(take why)
+        },
+        driver_call.EvalCapped(cap: take cap, ..) => Error("The expression reached \(cap)."),
+    }
+}
+
+fn observe(
+    env: Env,
+    work: Dir,
+    store: Option[String],
+    cases: List[String],
+    mut b: source_review_core.Budget,
+) -> Result[(List[Json], List[Json]), String] waits {
+    let mut rows: List[Json] = []
+    let mut unavailable: List[Json] = []
+    if list.is_empty(cases) {
+        return Ok((take rows, take unavailable))
+    }
+    let mut why: Option[diagnostic.Diagnostic] = None
+    let mut files: List[String] = []
+    let driver.Planned(
+        capture: take capture,
+        ..,
+    ) = driver.capture_member(
+        work,
+        prepared_run.launcher(work, env.toolchain),
+        "consumer",
+        driver_call.Production,
+        compiler_flags_core.stored(store),
+        mut why,
+        mut files,
+    )
+        ?=> |o| clone(string.trim(o.err))
+    let mut standard: Bytes = []
+    std.file.read(env.toolchain, mut standard, "std@1.capture")
+        ?=> |_| "The toolchain has no std@1.capture."
+    for input in cases {
+        let mut pair: List[String] = []
+        for _ in 0u64 .. 2 {
+            if expired(env, mut b) || !source_review_core.spend(mut b) {
+                return Error("Trial budget exhausted.")
+            }
+            match answer(env, capture, standard, input) {
+                Ok(take text) => list.push(mut pair, take text),
+                Error(
+                    take why,
+                ) => list.push(
+                    mut unavailable,
+                    Obj([("input", Str(clone(input))), ("reason", Str(take why))]),
+                ),
+            }
+        }
+        if list.len(pair) == 2 && pair[0] == pair[1] {
+            list.push(mut rows, Str(clone(pair[0])))
+            continue
+        }
+        if list.len(pair) == 2 {
+            list.push(
+                mut unavailable,
+                Obj([("input", Str(clone(input))), ("unstable", source_review_core.strings(pair))]),
+            )
+        }
+        list.push(mut rows, Null)
+    }
+    Ok((take rows, take unavailable))
+}
+
+fn packages(s: Scratch, at: String, work: Dir) -> Option[String] waits {
+    match host.stat(work, "packages") {
+        Ok(_) => Some("\(s.path)/\(at)/packages"),
+        Error(_) => None,
+    }
+}
+
+fn with_store(mut words: List[String], store: Option[String]) {
+    if let Some(path) = store {
+        list.push(mut words, "--package-store")
+        list.push(mut words, clone(path))
+    }
+}
+
+fn trial_in(
+    env: Env,
+    s: Scratch,
+    state: Tree,
+    source: Tree,
+    stock: bool,
+    cases: List[String],
+    launch: Launch,
+    mut b: source_review_core.Budget,
+) -> Result[(Tree, Json), String] waits {
+    let limit = source_review_core.storage(b)
+    let (take output, take graph) = prepare(env, s, "work", limit, state, source, stock)?
+    let work = host.open_dir(s.root, "work") ?=> |_| "Cannot open the trial directory."
+    let store = packages(s, "work", work)
+    let mut check_words: List[String] = ["check", ".", "--frozen"]
+    with_store(mut check_words, store)
+    let check = run(env, work, check_words, launch, mut b)?
+    let mut tests: Json = Null
+    let mut rows: List[Json] = []
+    let mut unavailable: List[Json] = []
+    if source_review_core.is_true(source_review_core.get(check, "success")) {
+        let mut words: List[
+            String,
+        ] = ["test", "consumer", "--frozen", "--all", "--rerun", "--no-cache-write", "--json"]
+        with_store(mut words, store)
+        tests = run(env, work, words, launch, mut b)?
+        let (take seen, take missed) = if stock && !list.is_empty(cases) {
+            // The evaluator reads no archives, so it reads the tree that this archive was packed from.
+            let _ = prepare(env, s, "observed", limit, state, source, false)?
+            let same = host.open_dir(s.root, "observed") ?=> |_| "Cannot open the trial directory."
+            observe(env, same, packages(s, "observed", same), cases, mut b)?
+        } else {
+            observe(env, work, store, cases, mut b)?
+        }
+        rows = take seen
+        unavailable = take missed
+    } else {
+        for _ in cases {
+            list.push(mut rows, Null)
+        }
+    }
+    if !source_review_core.equal(source_review_files.read_plain(work, limit, output)?, output) {
+        return Error("The checked tree changed during execution.")
+    }
+    let mut passed = source_review_core.verified(tests)
+    for row in rows {
+        passed = passed && !source_review_core.is_null(row)
+    }
+    let row: Json = Obj([
+        ("graph", take graph),
+        ("passed", Bool(passed)),
+        ("check", take check),
+        ("tests", take tests),
+        ("observations", Arr(take rows)),
+        ("unavailable_observations", Arr(take unavailable)),
+        ("output", Str(source_review_core.root(output))),
+    ])
+    Ok((take output, take row))
+}
+
+fn trial(
+    env: Env,
+    state: Tree,
+    source: Tree,
+    stock: bool,
+    cases: List[String],
+    launch: Launch,
+    mut b: source_review_core.Budget,
+) -> Result[(Tree, Json), String] waits {
+    let s = scratch()?
+    let answer = trial_in(env, s, state, source, stock, cases, launch, mut b)
+    let dropped = drop_scratch(s)
+    let value = answer?
+    dropped?
+    Ok(value)
+}
+
+fn repair_in(
+    env: Env,
+    s: Scratch,
+    state: Tree,
+    draft: Tree,
+    mut b: source_review_core.Budget,
+) -> Result[Tree, String] waits {
+    let limit = source_review_core.storage(b)
+    let (take before, _) = prepare(env, s, "work", limit, state, draft, false)?
+    let work = host.open_dir(s.root, "work") ?=> |_| "Cannot open the trial directory."
+    if expired(env, mut b) || !source_review_core.spend(mut b) {
+        return Error("Trial budget exhausted.")
+    }
+    let mut words: List[String] = ["fix", "source", "--offline", "--json"]
+    with_store(mut words, packages(s, "work", work))
+    let request = invoke(env.commands, words)?
+    let answer = dep_edit_cli.serve_fix(work, env.toolchain, env.commands, request)
+    let after = source_review_files.read_plain(work, limit, before)?
+    for path in source_review_core.changed(before, after) {
+        let lock = path == source_review_core.LOCK || path == source_review_core.TEST_LOCK
+        if !lock && !(string.starts_with(path, "source/") && string.ends_with(path, ".hirsel")) {
+            return Error("Checked repair would change a manifest, grant or observer.")
+        }
+    }
+    if answer.status != 0 {
+        return Error("Checked repair refused: \(string.trim(answer.out))\(string.trim(answer.err))")
+    }
+    Ok(source_review_core.sub(after, "source"))
+}
+
+/// Refuses a destination inside any directory that the review read.
+fn outside(parent: String, inputs: List[String]) -> Result[(), String] waits {
+    let mut ids: List[(u64, u64)] = []
+    for path in inputs {
+        let (_, dev, ino) = open(path)?
+        list.push(mut ids, (dev, ino))
+    }
+    let mut path = clone(parent)
+    let mut last: Option[(u64, u64)] = None
+    loop {
+        let (
+            _,
+            dev,
+            ino,
+        ) = driver_call.open_readonly_dir(path)
+            ?=> |_| "Cannot open \(std.json.quote(parent)). Create the parent directory first."
+        if last == Some((dev, ino)) {
+            return Ok(())
+        }
+        if list.contains(ids, (dev, ino)) {
+            return Error("Choose an output outside the inputs.")
+        }
+        last = Some((dev, ino))
+        path = "\(path)/.."
+    }
+}
+
+/// Runs this image again inside dir. The process that reads untrusted source keeps no write access
+/// outside its own directory.
+fn write(env: Env, dir: Dir, words: List[String], data: Bytes) -> Result[String, String] waits {
+    let (take base, take leaf) = source_review_files.target(env.image)?
+    let image = generation_platform.open(open_plain(base)?, leaf)
+        ?=> |_| "Cannot read the installed CLI."
+    let mut arguments: List[String] = ["hirsel", source_review_write.WORD]
+    for word in words {
+        list.push(mut arguments, clone(word))
+    }
+    let ran = prepared_run.run_writer(dir, image, arguments, data, WRITE_TIMEOUT_MS, 65536)
+    let _ = host.close(take image)
+    match take ran {
+        Ok((0, false, take out, _)) => Ok(string.lossy_utf8(out)),
+        Ok((_, true, _, _)) => Error("Writing the reviewed tree took too long."),
+        Ok((_, _, _, take err)) => Error(string.lossy_utf8(err)),
+        Error(_) => Error("Cannot start the writer for the reviewed tree."),
+    }
+}
+
+fn frame(tree: Tree) -> Result[Bytes, String] {
+    let data = source_review_core.encode(tree)
+    if list.len(data) > source_review_write.LARGEST {
+        return Error("The reviewed tree is too large to publish.")
+    }
+    Ok(take data)
+}
+
+fn publish(env: Env, output: Option[String], tree: Tree) -> Result[(), String] waits {
+    let Some(path) = output else {
+        return Error("Choose a new directory with --output DIR.")
+    }
+    let (take parent, take leaf) = source_review_files.target(path)?
+    let _ = write(env, open_plain(parent)?, ["publish", take leaf], frame(tree)?)?
+    Ok(())
+}
+
+/// Refuses a bad destination before the trials spend their budget.
+fn destination(output: Option[String], inputs: List[String]) -> Result[(), String] waits {
+    let Some(path) = output else {
+        return Ok(())
+    }
+    let (take parent, take leaf) = source_review_files.target(path)?
+    outside(parent, inputs)?
+    match host.stat(open_plain(parent)?, leaf) {
+        Error(NotFound) => Ok(()),
+        _ => Error("\(std.json.quote(path)) exists. Choose a new directory with --output DIR."),
+    }
+}
+
+/// Records the supplier that later updates compare against.
+fn record(mut output: Tree, base: Tree, take origin: Json, graph: Json) {
+    let mut row = take origin
+    source_review_core.set(mut row, "generated", source_review_core.generated(output))
+    source_review_core.set(mut row, "binding", source_review_core.get(graph, "binding"))
+    source_review_core.replace_dir(mut output, "base", base)
+    let text = "\(source_review_core.text(row))\n"
+    source_review_core.put(mut output, source_review_core.ORIGIN, clone(string.as_bytes(text)))
+}
+
+fn customize(
+    env: Env,
+    o: source_review_core.Options,
+    path: String,
+    checks: String,
+) -> Result[Json, String] waits {
+    let limit = o.limits[3]
+    destination(o.output, [clone(path), clone(checks)])?
+    let source = read_tree(path, limit)?
+    let consumer = read_tree(checks, limit)?
+    let origin = release(source, path)?
+    for dep in package(consumer)?.deps {
+        if dep.alias == "subject"
+            && !(
+                dep.kind == 1
+                    && Some("\(dep.package_name)@\(dep.major)")
+                        == source_review_core.str(source_review_core.get(origin, "id"))
+                    && dep.authority_mask == 0
+            ) {
+            return Error("Reserve the alias subject for this supplier with empty authority.")
+        }
+    }
+    let subject = package(source)?
+    let mut state = source_review_core.empty()
+    source_review_core.replace_dir(
+        mut state,
+        "consumer",
+        bind(
+            consumer,
+            dep_edit_core.format_path_dep_literal(subject.name, subject.major, "../source", []),
+        )?,
+    )
+    let (take made, take graph) = planned(env, limit, state, source, false)?
+    let mut output = take made
+    record(mut output, source, clone(origin), graph)
+    if !source_review_core.equal(read_tree(path, limit)?, source)
+        || !source_review_core.equal(read_tree(checks, limit)?, consumer) {
+        return Error("The release or consumer changed during capture.")
+    }
+    publish(env, o.output, output)?
+    Ok(Obj([
+        ("schema", Str(source_review_core.SCHEMA)),
+        ("graph", take graph),
+        ("state", Str("editable")),
+        ("supplier", take origin),
+        ("consumer", Str(source_review_core.root(consumer))),
+        ("output", Str(option.unwrap_or(clone(o.output), ""))),
+        ("checks_ran", Bool(false)),
+    ]))
+}
+
+fn review(env: Env, o: source_review_core.Options, path: String) -> Result[Json, String] waits {
+    let tree = read_tree(path, o.limits[3])?
+    let report = source_review_core.read_review(tree)?
+    let Some(digest) = view o.discard else {
+        return Ok(take report)
+    }
+    if source_review_core.str(source_review_core.get(report, "digest")) != Some(clone(digest)) {
+        return Error("The proposal changed. Leave it intact for review.")
+    }
+    let (take parent, take leaf) = source_review_files.target(path)?
+    let _ = write(
+        env,
+        open_plain(parent)?,
+        ["discard", take leaf, clone(digest), "\(o.limits[3])"],
+        [],
+    )?
+    Ok(Obj([
+        ("schema", Str(source_review_core.SCHEMA)),
+        ("state", Str("discarded")),
+        ("digest", Str(clone(digest))),
+    ]))
+}
+
+fn expected(root: String, reference: Option[String]) -> Result[Json, String] waits {
+    source_review_git.expected(
+        open_plain(root)?,
+        root,
+        reference,
+        scoped fn(path: String) -> Result[(Dir, u64, u64), String] waits {
+            open(path)
+        },
+    )
+}
+
+/// The exact inputs that a proposal or an acceptance must still find when it is written.
+type Held {
+    root: String,
+    incoming: String,
+    inputs: source_review_core.Inputs,
+}
+
+fn fresh(held: Held, limit: u64) -> Result[(), String] waits {
+    let i = view held.inputs
+    let reference = source_review_core.str(source_review_core.get(i.git, "reference"))
+    if !source_review_core.equal(read_tree(held.root, limit)?, i.state)
+        || !source_review_core.equal(read_tree(held.incoming, limit)?, i.incoming)
+        || !source_review_core.same(expected(held.root, reference)?, i.git) {
+        return Error(source_review_core.STALE)
+    }
+    Ok(())
+}
+
+fn propose(
+    env: Env,
+    o: source_review_core.Options,
+    held: Held,
+    take report: Json,
+    launch: Launch,
+) -> Result[Json, String] waits {
+    let limit = o.limits[3]
+    let i = view held.inputs
+    let mut read: List[String] = [clone(held.root), clone(held.incoming)]
+    let draft = match view o.draft {
+        Some(path) => {
+            list.push(mut read, clone(path))
+            Some(read_tree(path, limit)?)
+        },
+        None => None,
+    }
+    destination(o.output, read)?
+    let mut left = source_review_core.budget(o)
+    let done = source_review_core.propose(
+        i,
+        o,
+        take report,
+        draft,
+        mut left,
+        scoped fn(tree: Tree, stock: bool, mut b: source_review_core.Budget) -> Json waits {
+            match trial(env, i.state, tree, stock, i.cases, launch, mut b) {
+                Ok((_, take row)) => take row,
+                Error(take why) => Obj([("passed", Bool(false)), ("unavailable", Str(take why))]),
+            }
+        },
+        scoped fn(mut b: source_review_core.Budget) -> bool waits {
+            expired(env, mut b)
+        },
+        scoped fn(tree: Tree, mut b: source_review_core.Budget) -> Result[Tree, String] waits {
+            let s = scratch()?
+            let answer = repair_in(env, s, i.state, tree, mut b)
+            let dropped = drop_scratch(s)
+            let value = answer?
+            dropped?
+            Ok(value)
+        },
+    )?
+    fresh(held, limit)?
+    publish(env, o.output, done.tree)?
+    Ok(clone(done.report))
+}
+
+fn commit(env: Env, held: Held, tree: Tree) -> Result[String, String] waits {
+    let state = view held.inputs.git
+    let (
+        take common,
+        take config,
+    ) = git.repository.shared(
+        held.root,
+        scoped fn(path: String) -> Result[Dir, String] waits {
+            open_plain(path)
+        },
+    )?
+    let (Some(take name), Some(take email)) = source_review_git.identity(config) else {
+        return Error(
+            "The repository names no author. Set one with git config user.name NAME and git config user.email EMAIL.",
+        )
+    }
+    let field = scoped fn(key: String) -> Option[String] {
+        source_review_core.str(source_review_core.get(state, key))
+    }
+    let (Some(take reference), Some(take head)) = (field("reference"), field("head")) else {
+        return Error("Missing expected Git state.")
+    }
+    write(
+        env,
+        common,
+        [
+            "commit",
+            take reference,
+            option.unwrap_or(field("expected"), "-"),
+            take head,
+            take name,
+            take email, "\(env.seconds)",
+        ],
+        frame(tree)?,
+    )
+}
+
+fn accept(
+    env: Env,
+    o: source_review_core.Options,
+    held: Held,
+    report: Json,
+    launch: Launch,
+) -> Result[Json, String] waits {
+    let limit = o.limits[3]
+    let i = view held.inputs
+    let Some(path) = view o.draft else {
+        return Error("Supply --draft REVIEW/source.")
+    }
+    let (take dir, take leaf) = source_review_files.target(path)?
+    if leaf != "source" {
+        return Error("Expected REVIEW/source.")
+    }
+    destination(o.output, [clone(held.root), clone(held.incoming), clone(dir)])?
+    let tree = read_tree(dir, limit)?
+    let review = source_review_core.read_review(tree)?
+    let draft = source_review_core.sub(tree, "source")
+    source_review_core.approve(i, o, report, review, draft)?
+    let mut b = source_review_core.budget(o)
+    let (
+        take made,
+        take row,
+    ) = trial(
+        env,
+        i.state,
+        draft,
+        source_review_core.equal(draft, i.incoming),
+        i.cases,
+        launch,
+        mut b,
+    )?
+    source_review_core.confirm(review, draft, row)?
+    let mut output = take made
+    let supplier = source_review_core.get(report, "incoming")
+    record(mut output, i.incoming, clone(supplier), source_review_core.get(row, "graph"))
+    fresh(held, limit)?
+    if !source_review_core.equal(read_tree(dir, limit)?, tree) {
+        return Error("The reviewed source changed before acceptance.")
+    }
+    let mut result: Json = Obj([
+        ("schema", Str(source_review_core.SCHEMA)),
+        ("state", Str("accepted")),
+        ("supplier", take supplier),
+        ("candidate", Str(source_review_core.root(draft))),
+        ("digest", source_review_core.get(review, "digest")),
+        ("checks_ran", Bool(true)),
+        ("trial", take row),
+        ("workspace", Str(source_review_core.root(output))),
+        ("git", clone(i.git)),
+    ])
+    if option.is_some(o.git) {
+        let id = commit(env, held, output)?
+        source_review_core.set(mut result, "commit", Str(take id))
+    } else {
+        publish(env, o.output, output)?
+        source_review_core.set(mut result, "output", Str(option.unwrap_or(clone(o.output), "")))
+    }
+    Ok(take result)
+}
+
+fn bound(consumer: Tree, base: Tree, origin: Json) -> Result[bool, String] {
+    let subject = package(base)?
+    let kind = source_review_core.at(origin, ["binding", "kind"])
+    let pin = source_review_core.str(source_review_core.at(origin, ["binding", "root"]))
+    for dep in package(consumer)?.deps {
+        if dep.alias != "subject" {
+            continue
+        }
+        if "\(dep.package_name)@\(dep.major)" != subject.id || dep.authority_mask != 0 {
+            return Ok(false)
+        }
+        if dep.kind == 1 {
+            return Ok(dep.path == "../source" && source_review_core.same(kind, Str("member")))
+        }
+        let archive = match dep.locator {
+            Archive(path) => path == "../stock.hpkg",
+            _ => false,
+        }
+        let Some(root) = dep.root else {
+            return Ok(false)
+        }
+        return Ok(archive && pin == Some(pkg_archive.format_root_hex(root)))
+    }
+    Ok(false)
+}
+
+fn execute(env: Env, o: source_review_core.Options, launch: Launch) -> Result[Json, String] waits {
+    let limit = o.limits[3]
+    if let Some(path) = view o.review {
+        return review(env, o, path)
+    }
+    if let Some(path) = view o.customize {
+        let Some(checks) = view o.checks else {
+            return Error("Supply --checks DIR.")
+        }
+        return customize(env, o, path, checks)
+    }
+    let Some(take root) = owner() else {
+        return Error(
+            "Supplier comparison incomplete. No recorded supplier. Select the exact base with --customize DIR --checks DIR and copy your edits into source/.",
+        )
+    }
+    let state = read_tree(root, limit)?
+    let base = source_review_core.sub(state, "base")
+    let recorded = source_review_core.data_of(state, source_review_core.ORIGIN)?
+    let origin = source_review_core.parse(string.lossy_utf8(recorded))
+        ?=> |_| "Restore the recorded supplier file \(source_review_core.ORIGIN)."
+    if !source_review_core.same(
+        source_review_core.get(origin, "root"),
+        Str(source_review_core.root(base)),
+    ) {
+        return Error(
+            "Supplier comparison incomplete. Restore the exact recorded base before retiring edits.",
+        )
+    }
+    if !source_review_core.same(
+        source_review_core.get(origin, "generated"),
+        source_review_core.generated(state),
+    ) {
+        return Error(
+            "Generated bindings, lock or package files changed. Restore the reviewed files before updating.",
+        )
+    }
+    let local = source_review_core.sub(state, "source")
+    let consumer = source_review_core.sub(state, "consumer")
+    if !bound(consumer, base, origin)? {
+        return Error(
+            "The consumer's subject binding changed. Review the supplier and authority separately.",
+        )
+    }
+    let git = expected(root, o.git)?
+    let raw = match source_review_core.data_of(consumer, "cases.json") {
+        Ok(take data) => Some(take data),
+        Error(_) => None,
+    }
+    let cases = source_review_core.cases(take raw)?
+    let mut budget: List[Json] = []
+    for n in o.limits {
+        list.push(mut budget, source_review_core.number(n))
+    }
+    let mut report: Json = Obj([
+        ("schema", Str(source_review_core.SCHEMA)),
+        ("cases", source_review_core.strings(cases)),
+        ("git", clone(git)),
+        ("policy", Str("preserve_local")),
+        ("budget", Arr(take budget)),
+        ("state", Str("plan")),
+        ("checks_ran", Bool(false)),
+        ("compiler", Str(clone(env.compiler))),
+        ("workspace", Str(source_review_core.root(state))),
+        ("supplier", take origin),
+        ("local", Str(source_review_core.root(local))),
+        ("local_changes", source_review_core.diff(base, local)),
+        ("consumer", release(consumer, "consumer")?),
+        ("next", Str("Choose --incoming DIR --try --output DIR.")),
+    ])
+    if option.is_some(o.git) {
+        source_review_core.set(
+            mut report,
+            "revision_files",
+            source_review_core.strings(source_review_core.paths(state)),
+        )
+    }
+    let Some(path) = view o.incoming else {
+        if !o.plan {
+            return Error("Trials require a complete incoming release.")
+        }
+        source_review_core.set(
+            mut report,
+            "missing",
+            source_review_core.strings(["complete incoming release"]),
+        )
+        return Ok(take report)
+    }
+    let incoming = read_tree(path, limit)?
+    source_review_core.set(mut report, "incoming", release(incoming, path)?)
+    source_review_core.set(mut report, "supplier_changes", source_review_core.diff(base, incoming))
+    if package(incoming)?.id != package(base)?.id {
+        return Error(
+            "The incoming identity or major changed. Select a new supplier explicitly with --customize.",
+        )
+    }
+    let held = Held(
+        root: take root,
+        incoming: clone(path),
+        inputs: source_review_core.Inputs(
+            state: take state,
+            base: take base,
+            local: take local,
+            incoming: take incoming,
+            cases: take cases,
+            git: take git,
+        ),
+    )
+    if o.trial {
+        return propose(env, o, held, take report, launch)
+    }
+    if option.is_some(o.accept) {
+        return accept(env, o, held, report, launch)
+    }
+    let i = view held.inputs
+    let (_, take ours) = planned(env, limit, i.state, i.local, source_review_core.local_stock(i))?
+    let (_, take theirs) = planned(env, limit, i.state, i.incoming, true)?
+    source_review_core.set(
+        mut report,
+        "graphs",
+        Obj([("local", take ours), ("incoming", take theirs)]),
+    )
+    Ok(take report)
+}
+
+pub fn serve_review(
+    t: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    target: String,
+    compiler: Bytes,
+    image: Bytes,
+    seconds: u64,
+    launch: Launch,
+) -> render.Output waits {
+    let words = given(commands, request)
+    let options = match source_review_core.options(words, request.positional) {
+        Ok(take o) => take o,
+        Error(
+            take why,
+        ) => return source_review_core.refuse(
+            why,
+            "submit",
+            parse.has_option(commands, request, "--json"),
+        ),
+    }
+    let Ok(take path) = string.from_utf8(clone(image)) else {
+        return source_review_core.refuse(
+            "The installed CLI path must be UTF-8.",
+            "submit",
+            options.json,
+        )
+    }
+    let env = Env(
+        toolchain: t,
+        commands: clone(commands),
+        target: clone(target),
+        compiler: std.hex.encode(compiler),
+        image: take path,
+        seconds: seconds,
+        started: prepared_run.now_ns(),
+    )
+    source_review_core.envelope(options, execute(env, options, launch))
+}
