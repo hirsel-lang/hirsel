@@ -21,14 +21,17 @@ type PrFlow {
 
 pkg fn promote(b: ir.Body) -> Option[ir.Body] {
     let mut defs: List[u64] = ir.empty_list()
-    let uses = pr_count(b, mut defs)
+    let mut uses = pr_count(b, mut defs)
     if !pr_single(b, take defs) {
         return None
     }
     let mut w = ir.dup(b)
     let mut flow = pr_flow(b)
     let threaded = match view flow {
-        Some(f) => pr_thread(mut w, f, uses),
+        Some(f) => {
+            pr_hand_on(mut w, f, mut uses)
+            pr_thread(mut w, f, uses)
+        }
         None => false,
     }
     // Only threading changes successors. Both slot passes rewrite values
@@ -185,6 +188,171 @@ fn pr_param_index(b: ir.Body, t: u64, v: ir.ValueId) -> u64 {
         }
     }
     PR_NONE
+}
+
+// The test of an empty block that some edge decides by a constant.
+fn pr_test_of(b: ir.Body, t: u64) -> Option[(ir.ValueId, ir.EdgeId, ir.EdgeId)] {
+    if b.blocks[t].insts.len != 0 {
+        return None
+    }
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    if pr_param_index(b, t, c) == PR_NONE || y == n {
+        return None
+    }
+    Some((c, y, n))
+}
+
+// Where only the blocks under one successor of a test read a parameter of its block, that
+// successor takes the parameter from the edge, so that threading can go past the test.
+fn pr_hand_on(mut w: ir.Body, f: PrFlow, mut uses: List[u64]) {
+    let mut consts: List[bool] = ir.empty_list()
+    ir.fill(mut consts, list.len(uses), false)
+    for inst in w.insts {
+        if let ir.Const(result: r, ..) = inst {
+            consts[ir.value_name(r)] = true
+        }
+    }
+    let mut decided: List[u64] = ir.empty_list()
+    let mut taken: List[bool] = ir.empty_list()
+    ir.fill(mut taken, list.len(w.blocks), false)
+    for e in 0u64 .. list.len(w.edges) {
+        let edge = w.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        if f.src[e] == PR_NONE || edge.args.len != w.blocks[t].params.len {
+            continue
+        }
+        if let Some((c, _, _)) = pr_test_of(w, t) {
+            let v = w.pool[int.widen(edge.args.start) + pr_param_index(w, t, c)]
+            if consts[ir.value_name(v)] && !taken[t] {
+                taken[t] = true
+                ir.push(mut decided, t)
+            }
+        }
+    }
+    if list.is_empty(decided) {
+        return
+    }
+    // The blocks that read each parameter of a decided test, past the test itself.
+    let mut row: List[u64] = ir.empty_list()
+    ir.fill(mut row, list.len(uses), PR_NONE)
+    let mut readers: List[List[u64]] = ir.empty_list()
+    for t in decided {
+        for i in int.widen(w.blocks[t].params.start) .. ir.end(w.blocks[t].params) {
+            let p = ir.value_name(w.pool[i])
+            if row[p] == PR_NONE {
+                row[p] = list.len(readers)
+                ir.push(mut readers, ir.empty_list())
+            }
+        }
+    }
+    let mut seen: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(w.blocks) {
+        ir.clear(mut seen)
+        ir.clear(mut defs)
+        for k in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            ir.operands(w, w.insts[k], mut seen, mut defs)
+        }
+        ir.terminator_uses(w, t, mut seen)
+        // An address reads the values it is made of wherever it is used.
+        let mut k = 0u64
+        while k < list.len(seen) {
+            let v = seen[k]
+            if v >= int.widen(w.values) {
+                let a = ir.AddressId(id: ir.narrow(v - int.widen(w.values)))
+                ir.address_operands(w, a, mut seen)
+            } else if row[v] != PR_NONE {
+                ir.push(mut readers[row[v]], t)
+            }
+            k += 1
+        }
+    }
+    let idom = pr_idoms(f, list.len(w.blocks))
+    for t in decided {
+        let Some((c, y, n)) = pr_test_of(w, t) else {
+            continue
+        }
+        let sides = [y, n]
+        let params = w.blocks[t].params
+        for i in int.widen(params.start) .. ir.end(params) {
+            let p = w.pool[i]
+            let at = row[ir.value_name(p)]
+            if at == PR_NONE {
+                continue
+            }
+            let mut to = PR_NONE
+            let mut one = true
+            for u in readers[at] {
+                if u == t {
+                    continue
+                }
+                let mut side = PR_NONE
+                for k in 0u64 .. 2 {
+                    let s: u64 = int.widen(w.edges[int.widen(sides[k].id)].target.id)
+                    if f.reach[u]
+                        && list.len(f.preds[s]) == 1
+                        && !f.exc[s]
+                        && pr_dominates(idom, s, u) {
+                        side = k
+                    }
+                }
+                one = one && side != PR_NONE && (to == PR_NONE || to == side)
+                to = side
+            }
+            if to == PR_NONE || !one {
+                continue
+            }
+            let own = ir.ValueId(id: w.values)
+            w.values += 1
+            w.pool[i] = own
+            for side in sides {
+                let e: u64 = int.widen(side.id)
+                let old = w.edges[e].args
+                w.edges[e].args = pr_append(mut w, old, None)
+                for k in int.widen(w.edges[e].args.start) .. ir.end(w.edges[e].args) {
+                    if w.pool[k] == p {
+                        w.pool[k] = own
+                    }
+                }
+            }
+            if c == p {
+                w.blocks[t].term = ir.Branch(condition: own, yes: y, no: n)
+            }
+            let e: u64 = int.widen(sides[to].id)
+            let s: u64 = int.widen(w.edges[e].target.id)
+            let old = w.edges[e].args
+            w.edges[e].args = pr_append(mut w, old, Some(own))
+            let old = w.blocks[s].params
+            w.blocks[s].params = pr_append(mut w, old, Some(p))
+            readers[at] = pr_without(readers[at], t)
+        }
+    }
+    uses = pr_uses(w)
+}
+
+fn pr_without(xs: List[u64], gone: u64) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    for x in xs {
+        if x != gone {
+            ir.push(mut out, x)
+        }
+    }
+    out
+}
+
+// A copy of the pool's range `r` with `more` after it.
+fn pr_append(mut w: ir.Body, r: ir.Range, more: Option[ir.ValueId]) -> ir.Range {
+    let start = list.len(w.pool)
+    for i in int.widen(r.start) .. ir.end(r) {
+        let v = w.pool[i]
+        ir.push(mut w.pool, v)
+    }
+    if let Some(v) = more {
+        ir.push(mut w.pool, v)
+    }
+    ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(w.pool) - start))
 }
 
 fn pr_thread(mut w: ir.Body, f: PrFlow, uses: List[u64]) -> bool {

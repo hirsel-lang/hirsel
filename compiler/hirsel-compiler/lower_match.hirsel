@@ -241,11 +241,18 @@ fn match_expr(
         && !borrows_temp(m, c.tys, st)
         && !arms_take_bind(m, c, arms)
         && arms_lend_wide_imm(m, c, l, arms) {
-        if let Some(root) = borrow_root(m, c, x)
-            && !l.program.captured[root]
-            && !(check.spelled(m, tok, "let")
-                && kind == check.LOCAL
-                && binding(l, root).held != NO_MARK)
+        if let Some(
+            root,
+        ) = borrow_root(
+            m,
+            c,
+            x,
+        ) && !l.program.captured[root]
+            && !(
+                check.spelled(m, tok, "let")
+                    && kind == check.LOCAL
+                    && binding(l, root).held != NO_MARK
+            )
             && can_borrow_place(m, c, l, x, root) {
             let mut ok = true
             for i in 0u64 .. int.widen(arms.len) {
@@ -689,13 +696,122 @@ fn test_lent(
             }
         }
         let part = slice(v, at, words(m, c, ps[index]))
-        test_place(m, c, mut l, m.pat_fields[f].pattern, part, fail, false, part_own, at, None, false)?
+        test_place(
+            m,
+            c,
+            mut l,
+            m.pat_fields[f].pattern,
+            part,
+            fail,
+            false,
+            part_own,
+            at,
+            None,
+            false,
+        )?
     }
     Ok(())
 }
 
 // The two arms overlap in storage. Read a short error on its own edge
 // so its words do not keep the success payload live across cleanup.
+// `v?`: the payload of `v`, or the function's or embedded body's end with its failure.
+fn tried(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    v: source.syntax.ExprId,
+    level: u8,
+) -> Result[Values, String] {
+    let at: u64 = int.widen(e.index)
+    let vt = type_at(c, v)
+    let lent_ok = view_ok_call(m, c, v)
+    let mode = if lent_ok {
+        PASS
+    } else {
+        passing(level)
+    }
+    let Some(r) = value_at(m, c, mut l, v, mode)? else {
+        return Ok(None)
+    }
+    let owned = l.owned
+    match types.option_of(c.tys, vt) {
+        Some(inner) => {
+            let failed = block(mut l, 0)
+            let fine = block(mut l, 0)
+            coverage_edge(c, mut l, e, 0, r[0])
+            branch(mut l, r[0], fine, failed)
+            l.cur = Some(failed)
+            propagate_variant(m, c, mut l, 0, ir.empty_list())
+            l.cur = Some(fine)
+            l.owned = owned && c.kind[at] != check.UNWRAP_VIEW
+            return propagated_payload(m, c, mut l, r, inner)
+        }
+        None => {}
+    }
+    let Some((ok, err)) = result_parts(c, vt) else {
+        return refuse(m, e, "`?` of a non-Result")
+    }
+    let n = words(m, c, err)
+    // An embedded body's result reaches here through a join. The error's words go on as
+    // arguments, so that an edge whose tag is known can pass the test.
+    let joined = n < LARGE_ARGUMENT
+        && result_slot(l, r) == None
+        && is_join_param(l, r[0])
+        && !needs_drop(m, c, mut l, err)
+    let failed = block(
+        mut l,
+        if joined {
+            n
+        } else {
+            0
+        },
+    )
+    let fine = block(mut l, 0)
+    coverage_edge(c, mut l, e, 0, r[0])
+    if joined {
+        let raised = slice(r, 1, n)
+        let yes = edge(mut l, failed, raised)
+        let no = edge(mut l, fine, ir.empty_list())
+        close(mut l, ir.Branch(condition: r[0], yes: yes, no: no))
+    } else {
+        branch(mut l, r[0], failed, fine)
+    }
+    l.cur = Some(failed)
+    let payload = if joined {
+        params_of(l, failed)
+    } else {
+        failed_payload(mut l, r, n)
+    }
+    let kept = if lent_ok || owned || !needs_drop(m, c, mut l, err) {
+        payload
+    } else {
+        copy_out(m, c, mut l, v, err, payload)?
+    }
+    raise_error(m, c, mut l, kept)
+    l.cur = Some(fine)
+    l.owned = owned
+    propagated_payload(m, c, mut l, r, ok)
+}
+
+// Whether `v` enters the current block, still empty, as a parameter.
+fn is_join_param(l: Lower, v: ir.ValueId) -> bool {
+    let Some(b) = l.cur else {
+        return false
+    }
+    let draft = view l.drafts[int.widen(b)]
+    if list.len(draft.insts) != 0 {
+        return false
+    }
+    for i in int.widen(draft.params.start) .. ir.end(draft.params) {
+        if l.pool[i] == v {
+            return true
+        }
+    }
+    false
+}
+
 fn failed_payload(mut l: Lower, r: List[ir.ValueId], n: u64) -> List[ir.ValueId] {
     if n > 0 && n < LARGE_ARGUMENT {
         if let Some(base) = result_slot(l, r) {
@@ -1074,12 +1190,7 @@ fn test(
     test_place(m, c, mut l, p, v, fail, decided, own, offset, None, false)
 }
 
-fn lazy_word0(
-    mut l: Lower,
-    v: List[ir.ValueId],
-    offset: u64,
-    origin: Option[Place],
-) -> ir.ValueId {
+fn lazy_word0(mut l: Lower, v: List[ir.ValueId], offset: u64, origin: Option[Place]) -> ir.ValueId {
     if !list.is_empty(v) {
         return v[0]
     }
@@ -1328,8 +1439,10 @@ fn test_place(
                 let local: u64 = int.widen(held[i])
                 if option.is_some(origin)
                     && words(m, c, c.local_ty[local]) > 0
-                    && (pattern_lends_local(m, c, p, local)
-                        || imm_lend && pattern_lends_wide_imm_local(m, c, l, p, local)) {
+                    && (
+                        pattern_lends_local(m, c, p, local)
+                            || imm_lend && pattern_lends_wide_imm_local(m, c, l, p, local)
+                    ) {
                     ir.push(mut lent, local)
                 } else if binding(l, local).slot == check.NONE {
                     let s = slots_for(mut l, words(m, c, c.local_ty[local]))
