@@ -29,6 +29,7 @@ extern Outcome hirsel_core_host_udp_send(Word, Word, Buffer *, Buffer *, uint8_t
 extern Outcome hirsel_core_host_udp_recv(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_host_udp_try_recv(Word, Word, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_host_connect_unix(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_accept_unix(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_t, Word, Word, Word);
@@ -319,9 +320,93 @@ static void unix_control(Word ctx) {
     hirsel_core_causes_drop(j.causes);
 }
 
+static uint8_t listener_server(Word ctx, Word *result, Word *input) {
+    Word port = *input;
+    Word call = request(ctx, port, 10, 5, 13, 16);
+    payload(ctx, call, 0, "state");
+    payload(ctx, call, 1, "operator.sock");
+    payload(ctx, call, 2, "");
+    reply(ctx, port, call, 1, 12, 0); // Failed(Exhausted)
+    call = request(ctx, port, 10, 5, 13, 16);
+    reply(ctx, port, call, 13, 81, 0); // UnixListening(81)
+    call = request(ctx, port, 11, 81, 0, 0);
+    reply(ctx, port, call, 1, 12, 0);
+    call = request(ctx, port, 11, 81, 0, 0);
+    reply(ctx, port, call, 12, 82, 0);
+    call = request(ctx, port, 8, 81, 0, 0);
+    reply(ctx, port, call, 0, 0, 0);
+    call = request(ctx, port, 4, 82, 2, 2);
+    Buffer hi = {"hi", 2, 2};
+    assert(ok(hirsel_core_port_fill(ctx, port, call, &hi, 0)) == 2);
+    reply(ctx, port, call, 3, 2, 0);
+    call = request(ctx, port, 8, 82, 0, 0);
+    reply(ctx, port, call, 0, 0, 0);
+    *result = 1;
+    return 0;
+}
+
+static uint8_t wrong_listener(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Word call = request(ctx, *input, 10, 5, 13, 16);
+    Outcome r = hirsel_core_port_reply(ctx, *input, call, 12, 81, 0, 0, 0, 0, 0, 0);
+    assert(r.status == 1);
+    return r.status;
+}
+
+static Outcome listen_unix(Word ctx, Word net, Buffer *root, Buffer *path, Word backlog) {
+    Word words[] = {(Word)root, (Word)path, backlog};
+    return hirsel_core_host_io(ctx, 107, net, words, 0, 0);
+}
+
+static void unix_listener(Word ctx) {
+    Word net = ok(hirsel_core_provide_net(ctx, 128, 0));
+    Value word = {8, 8, 8, 0};
+    Spawn task = hirsel_core_spawn(ctx, 0, 65536, &net, listener_server, (Layout){word, word}, 0);
+    assert(!task.status && task.task);
+    Buffer root = {"state", 5, 0}, path = {"operator.sock", 13, 0}, bad = {"../out", 6, 0};
+    Word rows[2][15] = {{3, 1, (Word)&root, (Word)&path}, {3, 0, (Word)&root, (Word)&path}};
+    Buffer bind = {rows[0], 1, 1}, dial = {rows[1], 1, 1};
+    Word child = ok(hirsel_core_host_io(ctx, 24, net, &bind, 0, 0));
+    Word client = ok(hirsel_core_host_io(ctx, 24, net, &dial, 0, 0));
+    // The server takes no request for any of these refusals.
+    assert(listen_unix(ctx, client, &root, &path, 16).error == 1);
+    assert(listen_unix(ctx, child, &path, &path, 16).error == 1);
+    assert(listen_unix(ctx, net, &root, &bad, 16).error == 1);
+    assert(listen_unix(ctx, net, &root, &path, 0).error == 1);
+    Outcome r = listen_unix(ctx, child, &root, &path, 16);
+    assert(!r.status && r.error == 12 && !r.value);
+    Word listener = ok(listen_unix(ctx, child, &root, &path, 16));
+    assert(listener && listener != 81);
+    r = hirsel_core_host_accept_unix(ctx, listener, 0, 0, 0, 0);
+    assert(!r.status && r.error == 12 && !r.value);
+    Word peer = ok(hirsel_core_host_accept_unix(ctx, listener, 0, 0, 0, 0));
+    assert(peer && peer != listener && peer != 82);
+    hirsel_core_socket_drop(ctx, listener);
+    assert(hirsel_core_host_accept_unix(ctx, listener, 0, 0, 0, 0).error == 1);
+    Word reader = ok(hirsel_core_net_split(ctx, peer, 0));
+    char bytes[2];
+    Buffer data = {bytes, 0, 2};
+    assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &data, 2, 0, 0, 0, 0)) == 2);
+    assert(data.len == 2 && !memcmp(bytes, "hi", 2));
+    assert(ok(hirsel_core_net_join(ctx, reader, reader + 1, 0)) == peer);
+    hirsel_core_socket_drop(ctx, peer);
+    Word result = 0;
+    Join j = hirsel_core_join(ctx, task.task, &result, 0);
+    assert(!j.status && !j.kind && result == 1);
+
+    task = hirsel_core_spawn(ctx, 0, 65536, &net, wrong_listener, (Layout){word, word}, 0);
+    assert(!task.status && task.task);
+    r = listen_unix(ctx, net, &root, &path, 16);
+    assert(!r.status && r.error == 5 && !r.value);
+    j = hirsel_core_join(ctx, task.task, &result, 0);
+    assert(!j.status && j.kind == 1 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+}
+
 static uint8_t run(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
+    unix_listener(ctx);
     exercise(ctx, server);
     exercise(ctx, invalid);
     unix_control(ctx);
@@ -430,5 +515,6 @@ int main(void) {
     assert(!hirsel_core_os_run(live, 0, recorded));
     puts("Direct UDP rejects unauthorized DSCP batches before issue and preserves ECN");
     puts("Served ConnectUnix alarm, grants, deadline, stream I/O, release and reply validation passed");
+    puts("Served ListenUnix and AcceptUnix grants, refusal, exhaustion, stream and release passed");
     puts("Direct served UDP bind, open, grants, packet staging, invalid replies and release passed");
 }
