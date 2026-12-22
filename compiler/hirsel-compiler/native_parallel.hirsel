@@ -53,7 +53,7 @@ fn parallel_hook_name(m: source.syntax.Module, c: check.Checked, i: u64) -> Opti
     if sig.result != types.U64 {
         return None
     }
-    if (np == 0 && (name == "parallel_cpus" || name == "mono_ns"))
+    if (np == 0 && (name == "parallel_cpus" || name == "clock_hook"))
         || (np == 2 && name == "parallel_init")
         || (np == 3 && name == "parallel_dispatch" && parallel_worker_invoke_id(m) != None) {
         return Some(take name)
@@ -61,11 +61,34 @@ fn parallel_hook_name(m: source.syntax.Module, c: check.Checked, i: u64) -> Opti
     None
 }
 
+// Runtime routines may clobber rbx, which a function symbol must keep, so the hook
+// saves it around a call to the clock routine.
+fn clock_hook_member(id: u32) -> Result[member.Member, String] {
+    let mut k = 0u32
+    for host in direct.host_names() {
+        if host == "mono_ns" {
+            break
+        }
+        k += 1
+    }
+    let mut slot = routine(
+        id,
+        ir.copy_bytes(b"\x53\xe8\x00\x00\x00\x00\x5b\xc3"),
+        Some(member.Runtime(direct.HOST_FIRST + k)),
+    )?
+    slot.header.origin = member.Function(id)
+    slot.defs[0].symbol = member.Function(id)
+    Ok(take slot)
+}
+
 fn parallel_hook_member(
     m: source.syntax.Module,
     id: u32,
     name: String,
 ) -> Result[member.Member, String] {
+    if name == "clock_hook" {
+        return clock_hook_member(id)
+    }
     let members = linux_members()
     let mut j = 0u64
     while j < list.len(members) && members[j].0 != name {
@@ -180,6 +203,29 @@ fn compile_body_job(
     }
 }
 
+// Each worker reply ends with the time its jobs took.
+const SPANS_BYTES: u64 = 24
+
+fn put_spans(mut buf: Bytes, spans: Spans) {
+    for ns in [spans.lower, spans.compile, spans.facts] {
+        ir.put_word_le(mut buf, ns)
+    }
+}
+
+// The end of the reply's rows.
+fn take_spans(buf: Bytes, mut spans: Spans) -> Option[u64] {
+    if list.len(buf) < SPANS_BYTES {
+        return None
+    }
+    let end = list.len(buf) - SPANS_BYTES
+    let mut pos = end
+    let mut ok = true
+    spans.lower += rd64(buf, mut pos, mut ok)
+    spans.compile += rd64(buf, mut pos, mut ok)
+    spans.facts += rd64(buf, mut pos, mut ok)
+    Some(end)
+}
+
 fn compile_batch_parallel(
     m: source.syntax.Module,
     c: check.Checked,
@@ -187,7 +233,7 @@ fn compile_batch_parallel(
     target: member.Target,
     launcher: bool,
     lower_err: Option[String],
-
+    mut spans: Spans,
 ) -> Result[(), String] {
     let mut body_count = 0u64
     for slot in slots {
@@ -206,6 +252,8 @@ fn compile_batch_parallel(
         scoped fn(w: u64) -> Bytes {
             let mut buf: Bytes = list.with_capacity(262144)
             ir.put_byte(mut buf, 0u8)
+            let mut timed = no_spans()
+            let mut at = clock_ns()
             for q in 0u64 .. count {
                 if owner[q] != w {
                     continue
@@ -225,6 +273,8 @@ fn compile_batch_parallel(
                     }
                 }
             }
+            lap(mut at, mut timed.compile)
+            put_spans(mut buf, timed)
             take buf
         },
     ) else {
@@ -264,6 +314,9 @@ fn compile_batch_parallel(
     }
     if let Some(why) = view lower_err {
         return Error(ir.dup(why))
+    }
+    for buf in bufs {
+        let _ = take_spans(buf, mut spans)
     }
     let mut ok = true
     for q in 0u64 .. count {
@@ -416,6 +469,8 @@ fn compile_wave_fused(
             let mut wp = worker_lower_program(p, true)
             let mut buf: Bytes = list.with_capacity(131072)
             ir.put_byte(mut buf, 0u8)
+            let mut timed = no_spans()
+            let mut at = clock_ns()
             let mut blk = w
             let mut stop = false
             while !stop {
@@ -446,6 +501,7 @@ fn compile_wave_fused(
                     } else {
                         lower.native_helper(m, c, i - n, mut wp)
                     }
+                    lap(mut at, mut timed.lower)
                     let body = match take lowered {
                         Ok(take b) => b,
                         Error(why) => {
@@ -468,6 +524,7 @@ fn compile_wave_fused(
                                 wr32(mut buf, int.widen(ty))
                             }
                             encode_member(mut buf, item)
+                            lap(mut at, mut timed.compile)
                         }
                         Error(why) => {
                             buf = [1u8]
@@ -481,6 +538,7 @@ fn compile_wave_fused(
                     }
                 }
             }
+            put_spans(mut buf, timed)
             take buf
         },
     ) else {
@@ -520,6 +578,9 @@ fn compile_wave_fused(
     }
     if err_q < njobs {
         return Error(take err_msg)
+    }
+    for buf in bufs {
+        let _ = take_spans(buf, mut batch.spans)
     }
     let mut pq = 0u64
     let mut ok = true
@@ -636,6 +697,7 @@ fn compile_waves(
                 next = wave_end
                 continue
             }
+            let mut at = clock_ns()
             let id = pending[next]
             let i: u64 = int.widen(id)
             next += 1
@@ -670,8 +732,10 @@ fn compile_waves(
                     enqueue(mut seen, mut pending, f)?
                 }
                 ir.push(mut members, take hit)
+                lap(mut at, mut batch.spans.discover)
                 continue
             }
+            lap(mut at, mut batch.spans.discover)
             let body = if i < n {
                 match lower.function(m, c, i, mut p) {
                     Ok(take b) => b,
@@ -688,6 +752,7 @@ fn compile_waves(
             } else {
                 lower.native_helper(m, c, i - n, mut p)?
             }
+            lap(mut at, mut batch.spans.lower)
             while list.len(seen) < n + list.len(p.helpers) {
                 ir.push(mut seen, false)
             }
@@ -696,12 +761,15 @@ fn compile_waves(
                 ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
                 ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
             }
-            let item = match cached_member(mut batch, id, body) {
+            let cached = cached_member(mut batch, id, body)
+            lap(mut at, mut batch.spans.facts)
+            let item = match take cached {
                 Some(take hit) => hit,
                 // Serial encoding grows each buffer geometrically. Keep only the
                 // used rows across the walk, as the worker wire already does.
                 None => ir.dup(compile_body_job(m, c, body, id, target, launcher)?),
             }
+            lap(mut at, mut batch.spans.compile)
             let mut edges: List[u32] = []
             for r in item.refs {
                 if let member.Function(f) = r.target {
@@ -724,6 +792,7 @@ fn compile_waves(
                 take edges,
                 mut marks,
             )
+            lap(mut at, mut batch.spans.facts)
             ir.push(mut members, take item)
         }
         batch.marks.lowered = clock_ns()
@@ -749,7 +818,8 @@ fn compile_waves(
     )?
     batch.marks.lowered = clock_ns()
     let mut ordered = take slots
-    compile_batch_parallel(m, c, mut ordered, target, launcher, lower_err)?
+    compile_batch_parallel(m, c, mut ordered, target, launcher, lower_err, mut batch.spans)?
+    let mut at = clock_ns()
     for take slot in take ordered {
         let item = match take slot {
             ReadyMember(take ready) => take ready,
@@ -760,6 +830,7 @@ fn compile_waves(
     if let Some(take why) = take lower_err {
         return Error(take why)
     }
+    lap(mut at, mut batch.spans.compile)
     batch.marks.encoded = clock_ns()
     Ok(())
 }
@@ -839,6 +910,7 @@ fn cold_body(
     prior_index: Map[Digest, MemberRef],
     mut marks: check.TypeMarks,
     mut buf: Bytes,
+    mut spans: Spans,
     discover: bool,
     saved: Option[View[DeferredBody]],
     remaps: List[List[u32]],
@@ -847,6 +919,7 @@ fn cold_body(
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
     let start = list.len(wp.helpers)
+    let mut at = clock_ns()
     let body = if let Some(row) = saved && !list.is_empty(row.data) {
         let ByEncoding(_, decode) = fingerprint else {
             return
@@ -872,6 +945,7 @@ fn cold_body(
         }
         take value
     }
+    lap(mut at, mut spans.lower)
     let edges = body_edges(body)
     let weight = list.len(body.insts) + 1
     if list.len(wp.helpers) != start || discover && weight > 384 {
@@ -897,6 +971,7 @@ fn cold_body(
             ir.put_word_le(mut buf, 0u64)
         }
         ir.truncate(mut wp.helpers, start)
+        lap(mut at, mut spans.facts)
         return
     }
     let Some(
@@ -905,6 +980,7 @@ fn cold_body(
         return
     }
     let hit = map.contains(prior_index, digest)
+    lap(mut at, mut spans.facts)
     let compiled = if hit {
         None
     } else {
@@ -913,9 +989,17 @@ fn cold_body(
         }
         Some(take item)
     }
+    lap(mut at, mut spans.compile)
     wr32(mut buf, i)
     ir.put_word_le(mut buf, 0u64)
-    ir.put_byte(mut buf, if hit { 1u8 } else { 0u8 })
+    ir.put_byte(
+        mut buf,
+        if hit {
+            1u8
+        } else {
+            0u8
+        },
+    )
     if let Some(key) = release_key(m, c, i, wp, prefix, mut marks) {
         ir.put_byte(mut buf, 1u8)
         append_digest(mut buf, key)
@@ -923,7 +1007,14 @@ fn cold_body(
         ir.put_byte(mut buf, 0u8)
     }
     append_digest(mut buf, digest)
-    ir.put_byte(mut buf, if list.is_empty(body.sites) { 0u8 } else { 1u8 })
+    ir.put_byte(
+        mut buf,
+        if list.is_empty(body.sites) {
+            0u8
+        } else {
+            1u8
+        },
+    )
     wr32(mut buf, list.len(edges))
     for f in edges {
         wr32(mut buf, int.widen(f))
@@ -935,6 +1026,7 @@ fn cold_body(
     if let Some(take item) = take compiled {
         encode_member(mut buf, item)
     }
+    lap(mut at, mut spans.facts)
 }
 
 // Removing each member from an ordered map shifts the tail and rebuilds
@@ -943,10 +1035,11 @@ type ColdRows {
     index: Map[u32, u64],
     rows: List[Option[ColdMember]],
     consumed: u64,
+    spans: Spans,
 }
 
 fn empty_cold_rows() -> ColdRows {
-    ColdRows(index: map.new(), rows: [], consumed: 0)
+    ColdRows(index: map.new(), rows: [], consumed: 0, spans: no_spans())
 }
 
 fn take_cold(mut ready: ColdRows, id: u32) -> Option[ColdMember] {
@@ -1001,6 +1094,7 @@ fn cold_workers(
             let mut wp = worker_lower_program(p, workers > 1)
             let mut buf: Bytes = list.with_capacity(65536)
             let mut marks = check.type_marks(c)
+            let mut timed = no_spans()
             for q in 0u64 .. count {
                 if owner[q] != w {
                     continue
@@ -1020,6 +1114,7 @@ fn cold_workers(
                     prior_index,
                     mut marks,
                     mut buf,
+                    mut timed,
                     discover,
                     if discover {
                         None
@@ -1030,6 +1125,7 @@ fn cold_workers(
                     q,
                 )
             }
+            put_spans(mut buf, timed)
             take buf
         },
     )
@@ -1070,9 +1166,12 @@ fn cold_dispatch(
         return false
     }
     for buf in view bufs {
+        let Some(end) = take_spans(buf, mut ready.spans) else {
+            return false
+        }
         let mut pos = 0u64
         let mut ok = true
-        while pos < list.len(buf) {
+        while pos < end {
             let id: u32 = ir.narrow(rd32(buf, mut pos, mut ok))
             let weight = rd64(buf, mut pos, mut ok)
             if !ok {
@@ -1330,6 +1429,7 @@ fn lower_slots(
     let mut ready = empty_cold_rows()
     let mut next = 0u64
     while next < list.len(pending) {
+        let mut at = clock_ns()
         let id = pending[next]
         let i: u64 = int.widen(id)
         next += 1
@@ -1371,10 +1471,13 @@ fn lower_slots(
                     enqueue(mut seen, mut pending, f)?
                 }
                 ir.push(mut slots, ReadyMember(take hit))
+                lap(mut at, mut batch.spans.discover)
                 continue
             }
-            if let Some(fp) = cold
-                && ready.consumed == list.len(ready.rows)
+            lap(mut at, mut batch.spans.discover)
+            if let Some(
+                fp,
+            ) = cold && ready.consumed == list.len(ready.rows)
                 && !discovery_matches_env(s, id, prefix)
                 && list.len(pending) - (next - 1) >= PAR_WAVE_MIN_JOBS {
                 let mut unproven: List[u32] = ir.empty_list()
@@ -1404,6 +1507,10 @@ fn lower_slots(
                         p_index,
                     )
                     ir.truncate(mut p.helpers, p_start)
+                    batch.spans.lower += ready.spans.lower
+                    batch.spans.compile += ready.spans.compile
+                    batch.spans.facts += ready.spans.facts
+                    at = clock_ns()
                     if ready.consumed == list.len(ready.rows) {
                         cold = None
                     } else {
@@ -1456,6 +1563,7 @@ fn lower_slots(
                     take edges,
                     mut marks,
                 )
+                lap(mut at, mut batch.spans.facts)
                 ir.push(mut slots, ReadyMember(take item))
                 continue
             }
@@ -1483,6 +1591,7 @@ fn lower_slots(
                 }
             }
         }
+        lap(mut at, mut batch.spans.lower)
         while list.len(seen) < n + list.len(p.helpers) {
             ir.push(mut seen, false)
         }
@@ -1512,6 +1621,7 @@ fn lower_slots(
             take edges,
             mut marks,
         )
+        lap(mut at, mut batch.spans.facts)
         if let Some(take item) = take cached {
             ir.push(mut slots, ReadyMember(take item))
         } else {
@@ -1552,6 +1662,7 @@ pub fn release_request(
         next: inputs(true),
         shared: ir.empty_list(),
         marks: unmarked(),
+        spans: no_spans(),
     )
     let mut marks = check.type_marks(c)
     let mut p = lower.plan_bodies(

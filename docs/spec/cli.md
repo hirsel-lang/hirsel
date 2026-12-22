@@ -1251,11 +1251,24 @@ objects they require. A missing or invalid record is a miss.
 monotonic nanoseconds and in this order: `parse`, `check`, `lower`, `codegen` (Direct
 selection and encoding together, which parallel workers interleave) and `link`. A phase
 the build could not measure is left out: the build's clock is unbound, or a resident
-build interleaved lowering with codegen. `hirsel build --report-frames` reports each
+build interleaved lowering with codegen.
+
+The same flag reports the work inside those phases, in monotonic nanoseconds: `probe`
+(planning known call results, or replaying the saved plan), `discover` (reading the saved
+revision and matching its proofs), `lower`, `compile` (Direct selection and encoding),
+`layout` (runtime members, reference checks and placement) and `facts` (fingerprints,
+proofs and the saved revision, which only a later build uses). Work is summed over
+parallel workers, so it can exceed the elapsed time, and coordination between workers is
+not attributed. A build that restored its executable, or that did not measure `codegen`,
+reports no work. A build that compiles both the whole program and its reusable component
+counts the second compile as `facts`.
+
+`hirsel build --report-frames` reports each
 linked x86-64 function's static frame, the bytes its prologue reserves below the saved
-frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns` and
-`frame BYTES FUNCTION` lines after the build. With `--json`, `result.phases` is an array of
-`{"name", "ns"}` and `result.frames` an array of `{"function", "frame_bytes"}`. Neither
+frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns`,
+`work NAME NS ns` and `frame BYTES FUNCTION` lines after the build. With `--json`,
+`result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
+array of `{"function", "frame_bytes"}`. Neither
 report changes the executable: a build with them writes the same bytes as one without.
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
