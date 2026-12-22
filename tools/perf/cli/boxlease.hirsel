@@ -14,6 +14,10 @@
 // verifies each is active and quarantines the box when one is not. The lock file is opened
 // read-only: this service never creates, renames or unlinks it.
 //
+// Rows are never tried for the first time under the exclusive lock. The first request for a kit's
+// rows runs them untimed under a shared lock, records that beside the kit and defers; only a
+// request the record covers takes the exclusive lock.
+//
 // A `measure` request names a lease, the box, the kit digest and commit, and one kit family's
 // rows. Before it takes the lock the service admits the request against the box identity file and copies the
 // kit the entry uploaded into its own kits/DIGEST, verified against the pinned manifest and made
@@ -48,6 +52,12 @@ pub const IDENTITY: String = "box"
 pub const KITS: String = "kits"
 
 pub const RUNS: String = "runs"
+
+/// The box lock by a path inside the state directory, for the unit that shares it.
+pub const SHARED_LOCK: String = "/var/lib/hirsel-perf-lease/box.lock"
+
+/// The measure unit instance that holds the shared lock during a dry run.
+pub const DRY_LOCK: String = "dry-run-lock"
 
 /// The kit upload area the entry writes below the spool: kits/DIGEST.NAME@OFFSET chunks.
 pub const UPLOADS: String = "kits"
@@ -475,7 +485,9 @@ fn staged_kit(
     let mut entries: List[std.dir.Entry] = list.new()
     std.dir.list(b.state, mut entries, Some(string.from(KITS))) ?=> |_| string.from("list kits")
     for x in entries {
-        if x.name != "\(r.kit).part" {
+        if string.ends_with(x.name, ".dry") {
+            gone(std.file.remove(b.state, "\(KITS)/\(x.name)"), "remove an old dry run")?
+        } else if x.name != "\(r.kit).part" {
             gone(std.dir.remove_all(b.state, "\(KITS)/\(x.name)"), "remove an old kit")?
         }
     }
@@ -799,6 +811,9 @@ const DATA_CALLS: String =
 /// How long a load server may take to print its port, and to exit once its client has left.
 const SERVER_WAIT_S: u64 = 60u64
 
+/// How long the unit that shares the box lock may take to say it holds it.
+const SHARE_WAIT_S: u64 = 5u64
+
 /// The rest of a report line that starts with `word`, once the file holds the whole line.
 fn reported(b: Box, dir: String, word: String, deadline: u64) -> Result[String, String] waits {
     let end = order.min(deadline, seconds(b) + SERVER_WAIT_S)
@@ -983,6 +998,64 @@ fn run_row(
     Ok(control.measure.RowFiles(row: clone(row), files: files))
 }
 
+/// Removes the run directories an ended service left: one service runs at a time.
+fn clear_runs(b: Box) -> Result[(), String] waits {
+    let mut old: List[std.dir.Entry] = list.new()
+    std.dir.list(b.state, mut old, Some(string.from(RUNS))) ?=> |_| string.from("list runs")
+    for x in old {
+        gone(std.dir.remove_all(b.state, "\(RUNS)/\(x.name)"), "remove an old run")?
+    }
+    Ok(())
+}
+
+/// The record of the rows of a staged kit that passed a dry run. It goes when the kit does.
+fn dry_record(kit: String) -> String {
+    "\(kit).dry"
+}
+
+fn dry_run_covers(b: Box, kit: String, r: control.measure.Request) -> bool waits {
+    match text(b.state, dry_record(kit)) {
+        Ok(t) => result.is_ok(portable.workload.covers(t, r.kit, r.rows)),
+        Error(_) => false,
+    }
+}
+
+/// Runs every requested row once, beside the executor, while a unit shares the box lock with
+/// it, so no exclusive window is disturbed. Returns the reply.
+fn dry_run(
+    b: Box,
+    id: String,
+    kit: String,
+    r: control.measure.Request,
+    hybrid: bool,
+) -> Result[String, String] waits {
+    clear_runs(b)?
+    let unit = measure_unit(DRY_LOCK)
+    let hold: List[
+        String,
+    ] = ["-s", "-n", SHARED_LOCK, "/bin/sh", "-c", "echo shared; exec sleep 1100"]
+    let at = prepare_step(b, DRY_LOCK, "/usr/bin/flock", UNCOUNTED, hold)?
+    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
+    if code != 0u8 {
+        return Error("systemctl start \(unit) exited \(code): \(out)")
+    }
+    let ran = match reported(b, at, "shared", seconds(b) + SHARE_WAIT_S) {
+        Error(_) => None,
+        Ok(_) => Some(run_rows(b, id, clone(kit), clone(r), hybrid, control.lease.ACQUISITION_S)),
+    }
+    let _ = ctl(b, ["stop", unit], 60u64)?
+    match ran {
+        None => Ok("deferred: \(control.lease.LOCK_HELD); the executor was not touched"),
+        Some(Error(why)) => Ok("failed: dry run: \(why); the executor was not touched"),
+        Some(Ok(_)) => {
+            let record = portable.workload.prepared_text(r.kit, r.rows)
+            std.file.write(b.state, dry_record(kit), string.into_bytes(take record))
+                ?=> |e| io("record the dry run", e)
+            Ok("deferred: \(control.lease.DRY_RUN); the executor was not touched")
+        },
+    }
+}
+
 /// Runs every requested row in order until one fails, the client leaves or the acquisition
 /// time runs out; the folders only when every row ran.
 fn run_rows(
@@ -993,12 +1066,6 @@ fn run_rows(
     hybrid: bool,
     left: u64,
 ) -> Result[List[control.measure.RowFiles], String] waits {
-    // The lock is held, so every run directory here is a failed window's leftover.
-    let mut old: List[std.dir.Entry] = list.new()
-    std.dir.list(b.state, mut old, Some(string.from(RUNS))) ?=> |_| string.from("list runs")
-    for x in old {
-        gone(std.dir.remove_all(b.state, "\(RUNS)/\(x.name)"), "remove an old run")?
-    }
     let deadline = seconds(b) + left
     let mut out: List[control.measure.RowFiles] = list.new()
     let mut n = 0u64
@@ -1078,6 +1145,17 @@ fn serve(b: Box) -> Result[String, String] waits {
             answer(b, id, "refused: \(why)")?
             return Ok("refused \(id): \(why)")
         },
+    }
+    if let Rows(r, kit, hybrid) = wanted {
+        if !dry_run_covers(b, kit, r) {
+            let reply = match dry_run(b, id, clone(kit), clone(r), hybrid) {
+                Ok(x) => x,
+                Error(why) => "failed: dry run: \(why); the executor was not touched",
+            }
+            answer(b, id, clone(reply))?
+            return Ok("\(id): \(reply)")
+        }
+        clear_runs(b)?
     }
     let f = lock_file(b)?
     let held = match std.file.try_lock(take f) {
@@ -1244,6 +1322,10 @@ fn restart(b: Box) -> Result[String, String] waits {
 
 /// ExecStopPost: restores what a drain stopped, then answers the client.
 fn restore(b: Box) -> Result[String, String] waits {
+    // A service that died in a dry run leaves the unit that shares the lock.
+    if exists(b.state, "\(RUNS)/\(DRY_LOCK)") {
+        let _ = ctl(b, ["stop", measure_unit(DRY_LOCK)], 60u64)?
+    }
     if !exists(b.state, DRAINED) {
         return Ok(string.from("nothing to restore"))
     }

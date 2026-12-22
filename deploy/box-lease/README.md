@@ -21,7 +21,12 @@ handles one request per run:
   read-only executables and removes older kits. A bad request or kit is
   refused without touching the executor.
 
-- It takes the host's `box.lock` exclusively without waiting. If the lock
+- The first request for a kit's rows never takes the exclusive lock. The service runs
+  every requested row once, untimed, while the unit `hirsel-perf-measure@dry-run-lock` shares
+  `box.lock` with the executor's jobs. It records the rows that passed in
+  `kits/DIGEST.dry` and defers, and the controller asks again at once. A row that fails
+  here costs no exclusive window.
+- It then takes the host's `box.lock` exclusively without waiting. If the lock
   is held, it defers and leaves the executor alone. It opens the inode
   read-only and never creates, renames or unlinks it.
 - It requires `kiln-executor.service` to be active. It records the drain in
@@ -102,6 +107,7 @@ sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease
 sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/spool /var/lib/hirsel-perf-lease/spool/kits
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease/kits /var/lib/hirsel-perf-lease/runs
 printf 'host <deployed host id>\nclass i9\npmu hybrid\n' | sudo install -o root -g root -m 0644 /dev/stdin /var/lib/hirsel-perf-lease/box
+sudo ln -sfn <the host's lock directory>/box.lock /var/lib/hirsel-perf-lease/box.lock
 sudo install -d -o root -g root -m 0755 /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>
 sudo install -o root -g root -m 0755 hirsel-exec-helper /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>/
 sudo install -o root -g root -m 0644 exec.policy /etc/hirsel-perf-lease/exec.policy
