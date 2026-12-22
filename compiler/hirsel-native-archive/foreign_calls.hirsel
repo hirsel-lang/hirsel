@@ -1,4 +1,4 @@
-// The x86-64 thunks and descriptors through which a native program calls
+// The thunks and descriptors through which a native program calls
 // placed archive functions. The kernel calls a thunk with the address of
 // the argument rows, 16 bytes per argument after the erased grant: a word
 // in the first eight bytes, a loan's pointer and length, a handle's
@@ -145,6 +145,87 @@ fn thunk_code(f: NativeFunction) -> (Bytes, u64) {
     (take code, call)
 }
 
+fn arm_load(mut code: Bytes, base: u32, register: u64, offset: u64) {
+    // ldr x or d or s, [x9, offset], for an offset that its scale divides
+    let scale = base >> 30
+    let slot: u32 = int.narrow(offset >> int.widen::[u32, u64](scale))
+    list.put_word_le(mut code, base | (slot << 10) | (9 << 5) | int.narrow::[u64, u32](register))
+}
+
+fn arm_word(mut code: Bytes, mut stacked: List[u64], mut integers: u64, offset: u64) {
+    if integers == 8 {
+        return list.push(mut stacked, offset)
+    }
+    arm_load(mut code, 0xf9400000, integers, offset)
+    integers += 1
+}
+
+// stp x29, x30, [sp, -16]!; mov x29, sp; mov x9, x0; the loads; bl; the result's normal
+// form; mov sp, x29; ldp x29, x30, [sp], 16; ret. Each stack argument takes one word.
+fn arm_thunk_code(f: NativeFunction) -> (Bytes, u64) {
+    let mut code: Bytes = b"\xfd\x7b\xbf\xa9\xfd\x03\x00\x91\xe9\x03\x00\xaa"
+    let mut integers = 0u64
+    let mut floats = 0u64
+    let mut stacked: List[u64] = list.new()
+    for i in 0u64 .. list.len(f.args) {
+        let row = i * 16
+        match view f.args[i] {
+            Word(float: 0) => arm_word(mut code, mut stacked, mut integers, row),
+            Word(float: wide) => {
+                if floats == 8 {
+                    list.push(mut stacked, row)
+                } else {
+                    arm_load(
+                        mut code,
+                        if wide == 2 {
+                            0xfd400000
+                        } else {
+                            0xbd400000
+                        },
+                        floats,
+                        row,
+                    )
+                    floats += 1
+                }
+            }
+            Loan | Directory(..) => {
+                arm_word(mut code, mut stacked, mut integers, row)
+                arm_word(mut code, mut stacked, mut integers, row + 8)
+            }
+            Handle(..) => arm_word(mut code, mut stacked, mut integers, row + 8),
+        }
+    }
+    let n = list.len(stacked)
+    if n != 0 {
+        // sub sp, sp, size
+        let size: u32 = int.narrow((n + n % 2) * 8)
+        list.put_word_le(mut code, 0xd10003ff | (size << 10))
+    }
+    for i in 0u64 .. n {
+        // ldr x10, [x9, row]; str x10, [sp, 8i]
+        arm_load(mut code, 0xf9400000, 10, stacked[i])
+        list.put_word_le(mut code, 0xf90003ea | (int.narrow::[u64, u32](i) << 10))
+    }
+    let call = list.len(code)
+    list.put_word_le(mut code, 0x94000000u32)
+    let normal: Option[u32] = match view f.result {
+        Integer(width: 1, signed: false) => Some(0x53001c00),
+        Integer(width: 1, signed: true) => Some(0x93401c00),
+        Integer(width: 2, signed: false) => Some(0x53003c00),
+        Integer(width: 2, signed: true) => Some(0x93403c00),
+        Integer(width: 4, signed: false) => Some(0x2a0003e0),
+        Integer(width: 4, signed: true) => Some(0x93407c00),
+        Float(wide: true) => Some(0x9e660000),
+        Float(wide: false) => Some(0x1e260000),
+        _ => None,
+    }
+    if let Some(word) = normal {
+        list.put_word_le(mut code, word)
+    }
+    list.append(mut code, b"\xbf\x03\x00\x91\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6")
+    (take code, call)
+}
+
 fn data_word(
     mut p: Placement,
     at: u64,
@@ -187,12 +268,27 @@ pub fn foreign_calls(
         let InText(at) = target else {
             return Error(Refusal("\(context): \(name) is not code"))
         }
-        let (code, call) = thunk_code(f)
+        let (code, call) = if p.arm {
+            // The largest frame an immediate holds and the largest row a load reaches.
+            if list.len(f.args) > 255 {
+                return Error(Refusal("\(context): \(name) has more than 255 parameters"))
+            }
+            arm_thunk_code(f)
+        } else {
+            thunk_code(f)
+        }
         charge(mut d, list.len(code))?
         let start = grow(mut p.text, mut p.text_align, 16)
         list.append(mut p.text, code)
         row(mut d, list.len(p.fixups), 40)?
-        list.push(mut p.fixups, Pc32(site: start + call, target: InText(at), addend: -4))
+        list.push(
+            mut p.fixups,
+            if p.arm {
+                Field(site: start + call, target: InText(at), addend: 0)
+            } else {
+                Pc32(site: start + call, target: InText(at), addend: -4)
+            },
+        )
         list.push(mut thunks, start)
     }
     let mut kinds: Map[String, u64] = map.new()

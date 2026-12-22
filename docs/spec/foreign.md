@@ -239,11 +239,13 @@ function's resolver, would run archive code when the image loads or exits, with 
 grant; a symbol outside the prefix could stand in for `malloc` or a runtime entry. The set of
 features is closed: a section type, note or relocation this table does not admit is refused,
 not ignored. Zero-filled thread-local storage is admitted when every reference to it uses the
-local-exec model (`R_X86_64_TPOFF32` from an executable section): each thread of the program,
+local-exec model from an executable section (`R_X86_64_TPOFF32`, or on AArch64
+`R_AARCH64_TLSLE_ADD_TPREL_HI12` with an `ADD` or load/store `LO12` partner): each thread of the program,
 helpers and pinned threads included, starts with its own zeroed cells at their declared
 alignment. Initialized thread-local storage and the other thread-local models are refused on
-x86-64, because no loader or `__tls_get_addr` runs for an archive; compile such a member with
-`-ftls-model=local-exec`. An archive adds no link input of its own choosing: the only inputs the driver
+Linux, because no loader or `__tls_get_addr` runs for an archive; compile such a member with
+`-ftls-model=local-exec`. The compiler's own helper libraries are no link input either, so an
+AArch64 member that uses C atomics needs GCC's `-mno-outline-atomics`. An archive adds no link input of its own choosing: the only inputs the driver
 adds for it are the stubs of the system libraries its row declares (below), and the driver
 passes the linker no other library, search path or option for it. A member that needs
 another library never pulls one in: the import check below refuses it before the linker

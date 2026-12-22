@@ -7,6 +7,8 @@ pub type ForeignFixup: key =
     | ForeignDataPc32(site: u64, target: ForeignSpot, addend: i64)
     | ForeignAbs64(site: u64, target: ForeignSpot)
     | ForeignThread(site: u64, offset: u64)
+    // An AArch64 instruction whose form says which part of the address it takes.
+    | ForeignField(site: u64, target: ForeignSpot, addend: i64)
 
 // Placed foreign archive code and data. Text sites are relative to `text` and
 // data sites to `data`. A thread site holds an offset in the zero-filled
@@ -27,9 +29,17 @@ pub type ForeignImage {
     libraries: List[(u64, String)]
 }
 
-// The shell's thread block with the archives' block below it. A block ends at the thread
-// pointer, so the offsets the shell was linked with stay.
-fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ProgramHeader], Fault] {
+// The program's thread block and the archives' block in it, at `start` from the thread
+// pointer, modulo 2^64.
+type ThreadBlock {
+    header: ProgramHeader,
+    start: u64
+}
+
+// The shell's thread block with the archives' block beside it, on the side that keeps the
+// offsets the shell was linked with. An x86-64 block ends at the thread pointer. An AArch64
+// block starts past the 16 bytes at the thread pointer, where its alignment allows.
+fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ThreadBlock], Fault] {
     if img.thread_size == 0 {
         return Ok(None)
     }
@@ -37,7 +47,22 @@ fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ProgramHeader]
     if p.file_size != 0 {
         return Error(CompileFailed(reason: "the shell has initialized thread storage"))
     }
-    let Some(own) = page_ceil(p.memory_size, p.align) else {
+    let arm = shell.target == member.Aarch64Linux
+    let mut base = 0u64
+    if arm {
+        let Some(aligned) = page_ceil(16, p.align) else {
+            return Error(GeometryOverflow)
+        }
+        base = aligned
+        if p.align > 1 && p.address % p.align != 0 {
+            return Error(CompileFailed(reason: "the shell's thread storage is not aligned"))
+        }
+    }
+    let Some(own) = page_ceil(base + p.memory_size, if arm {
+        img.thread_align
+    } else {
+        p.align
+    }) else {
         return Error(GeometryOverflow)
     }
     if img.thread_align > p.align {
@@ -46,11 +71,20 @@ fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ProgramHeader]
     let Some(used) = int.checked_add(own, img.thread_size) else {
         return Error(GeometryOverflow)
     }
-    let Some(size) = page_ceil(used, p.align) else {
+    let size = if arm {
+        used - base
+    } else {
+        let Some(whole) = page_ceil(used, p.align) else {
+            return Error(GeometryOverflow)
+        }
+        whole
+    }
+    // The block has no file bytes. The loader reads only the address's alignment, which on
+    // AArch64 keeps the start at `base`.
+    let Some(address) = int.checked_sub(p.address, base) else {
         return Error(GeometryOverflow)
     }
-    // The block has no file bytes. The loader reads only the address's alignment.
-    let past = p.address % p.align
+    let past = address % p.align
     if size > 0x7fffffff || past > p.offset {
         return Error(GeometryOverflow)
     }
@@ -58,7 +92,14 @@ fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ProgramHeader]
     p.address -= past
     p.physical = p.address
     p.offset -= past
-    Ok(Some(p))
+    Ok(Some(ThreadBlock(
+        header: p,
+        start: if arm {
+            own
+        } else {
+            int.wrapping_neg(size)
+        },
+    )))
 }
 
 type LibraryTable {
@@ -188,7 +229,7 @@ fn rel_forward(mut code: Bytes, site: u64, target: u64) {
 // unreached unit's library is not linked: only that unit's code reads the zero word.
 // A contained entry has its low bit set. Its call goes to the kernel's contained_call_v4
 // with no state or instance, and a stop returns success with `out[1]` set.
-fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader]) -> ForeignPrefix {
+fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ThreadBlock]) -> ForeignPrefix {
     let mut code: Bytes = [0xE9u8, 0, 0, 0, 0]
     pad_zero(
         mut code,
@@ -203,8 +244,8 @@ fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader])
     if let Some(block) = thread {
         for x in img.fixups {
             if let ForeignThread(site: site, offset: offset) = x {
-                let below = int.wrapping_sub(offset, block.memory_size)
-                set_u32_le(mut code, text + site, int.truncate(below))
+                let at = int.wrapping_add(block.start, offset)
+                set_u32_le(mut code, text + site, int.truncate(at))
             }
         }
     }
@@ -288,65 +329,145 @@ fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader])
     )
 }
 
-// The same prefix for AArch64, whose program entry is in the program's own text. Only
-// contained code is placed there. It keeps the page offsets of the text after it.
-fn arm_foreign_prefix(img: ForeignImage) -> Result[ForeignPrefix, Fault] {
-    if has_calls(img, 0) || !list.is_empty(img.imports) || img.thread_size != 0 {
-        return Error(CompileFailed(
-            reason: "a native foreign archive is not supported on aarch64-unknown-linux-gnu yet",
-        ))
-    }
-    let mut code: Bytes = ir.dup(img.text)
-    pad_zero(mut code, 16)
-    let stub = list.len(code)
-    let words: List[u32] = [
-        // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]; sub x1, x1, 1
-        0xd4200040,
-        0x91000210,
-        0xf8616a01,
-        0xd1000421,
-        // mov x6, x4; mov x5, x3; mov x4, x2; mov x2, 0; mov x3, 0
-        0xaa0403e6,
-        0xaa0303e5,
-        0xaa0203e4,
-        0xd2800002,
-        0xd2800003,
-        // stp x3, x30, [sp, -32]!; str x5, [sp, 16]
-        0xa9be7be3,
-        0xf9000be5,
-        // adrp x16, contained_call; ldr x16, [x16, contained_call]; blr x16
-        0xd4200020,
-        0xf9400210,
-        0xd63f0200,
-        // ldr x5, [sp, 16]; ldp x3, x30, [sp], 32
-        0xf9400be5,
-        0xa8c27be3,
-        // ubfx x9, x0, 1, 7; str x9, [x5, 8]; and w0, w0, 1; ret
-        0xd3411c09,
-        0xf90004a9,
-        0x12000000,
-        0xd65f03c0,
-    ]
+fn put_words(mut code: Bytes, words: List[u32]) {
     for word in words {
         ir.put_byte(mut code, int.truncate(word))
         ir.put_byte(mut code, int.truncate(word >> 8))
         ir.put_byte(mut code, int.truncate(word >> 16))
         ir.put_byte(mut code, int.truncate(word >> 24))
     }
+}
+
+// The same prefix for AArch64, whose program entry is in the program's own text. Each site
+// is an adrp, with its low 12 bits in the next instruction. The prefix keeps the page
+// offsets of the text after it.
+fn arm_foreign_prefix(
+    img: ForeignImage,
+    whole: bool,
+    thread: Option[ThreadBlock],
+) -> Result[ForeignPrefix, Fault] {
+    let mut code: Bytes = ir.dup(img.text)
+    if let Some(block) = thread {
+        for x in img.fixups {
+            if let ForeignThread(site: site, offset: offset) = x {
+                let at = block.start + offset
+                if at >= 0x1000000 {
+                    return Error(GeometryOverflow)
+                }
+                let word = u32_le(code, site)
+                // add xd, xn, hi12, lsl 12
+                let patched = if word & 0xFFC00000 == 0x91400000 {
+                    (word & 0xFFC003FF) | (int.truncate::[u64, u32](at >> 12) << 10)
+                } else {
+                    let Ok(low) = aarch64.patch(aarch64.Low12, word, 0, at) else {
+                        return Error(GeometryOverflow)
+                    }
+                    low
+                }
+                set_u32_le(mut code, site, patched)
+            }
+        }
+    }
+    pad_zero(mut code, 16)
+    let stub = list.len(code)
+    let mut flags: List[u64] = ir.empty_list()
+    let mut names: List[u64] = ir.empty_list()
+    let mut resolves: List[u64] = ir.empty_list()
+    let mut slots: List[u64] = ir.empty_list()
+    if !list.is_empty(img.imports) {
+        // adrp x16, flag; add x16, x16, flag; ldarb w17, [x16]; cbnz w17, go
+        ir.push(mut flags, stub)
+        put_words(mut code, [0x90000010, 0x91000210, 0x08dffe11, 0x35000011])
+        let resolved = list.len(code) - 4
+        // stp x29, x30, [sp, -64]!; stp x0, x1, [sp, 16]; stp x2, x3, [sp, 32]; str x4, [sp, 48]
+        put_words(mut code, [0xa9bc7bfd, 0xa90107e0, 0xa9020fe2, 0xf9001be4])
+        for _ in img.imports {
+            // ldr x0, [sp, 16]; mov w1, 0; mov w3, 0; adrp x2, name; add x2, x2, name
+            put_words(mut code, [0xf9400be0, 0x52800001, 0x52800003, 0x90000002, 0x91000042])
+            ir.push(mut names, list.len(code) - 8)
+            // adrp x16, resolve; ldr x16, [x16, resolve]; blr x16
+            put_words(mut code, [0x90000010, 0xf9400210, 0xd63f0200])
+            ir.push(mut resolves, list.len(code) - 12)
+            if whole {
+                // cbnz x0, 8; brk 1
+                put_words(mut code, [0xb5000040, 0xd4200020])
+            }
+            // adrp x16, slot; str x0, [x16, slot]
+            put_words(mut code, [0x90000010, 0xf9000200])
+            ir.push(mut slots, list.len(code) - 8)
+        }
+        // adrp x16, flag; add x16, x16, flag; mov w17, 1; stlrb w17, [x16]
+        put_words(mut code, [0x90000010, 0x91000210, 0x52800031, 0x089ffe11])
+        ir.push(mut flags, list.len(code) - 16)
+        // ldr x4, [sp, 48]; ldp x2, x3, [sp, 32]; ldp x0, x1, [sp, 16]; ldp x29, x30, [sp], 64
+        put_words(mut code, [0xf9401be4, 0xa9420fe2, 0xa94107e0, 0xa8c47bfd])
+        let Ok(skip) = aarch64.patch(aarch64.Branch19, 0x35000011, resolved, list.len(code)) else {
+            return Error(GeometryOverflow)
+        }
+        set_u32_le(mut code, resolved, skip)
+    }
+    // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]
+    let table = list.len(code)
+    put_words(mut code, [0x90000010, 0x91000210, 0xf8616a01])
+    let mut contained: Option[u64] = None
+    if has_calls(img, 1) {
+        contained = Some(list.len(code) + 36)
+        let words: List[u32] = [
+            // tbz w1, 0, native; sub x1, x1, 1
+            0x36000241,
+            0xd1000421,
+            // mov x6, x4; mov x5, x3; mov x4, x2; mov x2, 0; mov x3, 0
+            0xaa0403e6,
+            0xaa0303e5,
+            0xaa0203e4,
+            0xd2800002,
+            0xd2800003,
+            // stp x3, x30, [sp, -32]!; str x5, [sp, 16]
+            0xa9be7be3,
+            0xf9000be5,
+            // adrp x16, contained_call; ldr x16, [x16, contained_call]; blr x16
+            0x90000010,
+            0xf9400210,
+            0xd63f0200,
+            // ldr x5, [sp, 16]; ldp x3, x30, [sp], 32
+            0xf9400be5,
+            0xa8c27be3,
+            // ubfx x9, x0, 1, 7; str x9, [x5, 8]; and w0, w0, 1; ret; native:
+            0xd3411c09,
+            0xf90004a9,
+            0x12000000,
+            0xd65f03c0,
+        ]
+        put_words(mut code, words)
+    }
+    // adrp x16, foreign_call; ldr x16, [x16, foreign_call]; br x16
+    let call = list.len(code)
+    put_words(mut code, [0x90000010, 0xf9400210, 0xd61f0200])
     pad_zero(mut code, 4096)
     Ok(ForeignPrefix(
         entry: list.len(code),
         code: take code,
         text: 0,
         stub: stub,
-        flags: ir.empty_list(),
-        names: ir.empty_list(),
-        resolves: ir.empty_list(),
-        slots: ir.empty_list(),
-        table: stub,
-        call: 0,
-        contained: Some(stub + 44),
+        flags: take flags,
+        names: take names,
+        resolves: take resolves,
+        slots: take slots,
+        table: table,
+        call: call,
+        contained: contained,
     ))
+}
+
+// Bind the reference at `site` to the data offset `off`: an adrp and the instruction after
+// it, or a rel32 with `tail` instruction bytes after its field.
+fn stub_data(mut fixups: List[CodeFixup], arm: bool, site: u64, off: u64, tail: i64) {
+    if arm {
+        ir.push(mut fixups, Aarch64Field(site: site, target: AtData(off), addend: 0))
+        ir.push(mut fixups, Aarch64Field(site: site + 4, target: AtData(off), addend: 0))
+    } else {
+        ir.push(mut fixups, Pc32Data(site: site, data_offset: off, addend: -4 - tail))
+    }
 }
 
 // Append the placed archive data, the descriptor table the stub indexes, the
@@ -399,34 +520,20 @@ fn foreign_payload(
     let flag = base + list.len(payload)
     ir.push(mut payload, 0u8)
     for site in f.flags {
-        ir.push(mut fixups, Pc32Data(site: site, data_offset: flag, addend: -5))
+        stub_data(mut fixups, arm, site, flag, 1)
     }
     for k in 0u64 .. list.len(img.imports) {
         let (sym, slot) = view img.imports[k]
-        ir.push(
-            mut fixups,
-            Pc32Data(site: f.names[k], data_offset: base + list.len(payload), addend: -4),
-        )
+        stub_data(mut fixups, arm, f.names[k], base + list.len(payload), 0)
         ir.put_bytes(mut payload, sym)
         ir.push(mut payload, 0u8)
-        ir.push(mut fixups, Pc32Data(site: f.resolves[k], data_offset: resolve_row, addend: -4))
-        ir.push(mut fixups, Pc32Data(site: f.slots[k], data_offset: pd + slot, addend: -4))
+        stub_data(mut fixups, arm, f.resolves[k], resolve_row, 0)
+        stub_data(mut fixups, arm, f.slots[k], pd + slot, 0)
     }
-    if arm {
-        ir.push(mut fixups, Aarch64ShellAddress(site: f.table, data_offset: table, load: false))
-    } else {
-        ir.push(mut fixups, Pc32Data(site: f.table, data_offset: table, addend: -4))
-        ir.push(mut fixups, Pc32Data(site: f.call, data_offset: call_row, addend: -4))
-    }
+    stub_data(mut fixups, arm, f.table, table, 0)
+    stub_data(mut fixups, arm, f.call, call_row, 0)
     if let Some(site) = f.contained {
-        ir.push(
-            mut fixups,
-            if arm {
-                Aarch64ShellAddress(site: site, data_offset: contained_row, load: true)
-            } else {
-                Pc32Data(site: site, data_offset: contained_row, addend: -4)
-            },
-        )
+        stub_data(mut fixups, arm, site, contained_row, 0)
     }
     for x in img.fixups {
         match x {
@@ -453,6 +560,16 @@ fn foreign_payload(
                 ir.push(mut relocs, RelData(site: pd + site, target_offset: pd + t))
             }
             ForeignThread(site: _, offset: _) => {}
+            ForeignField(site: site, target: target, addend: a) => {
+                let placed = match target {
+                    AtText(t) => AtText(f.text + t),
+                    AtData(t) => AtData(pd + t),
+                }
+                ir.push(
+                    mut fixups,
+                    Aarch64Field(site: f.text + site, target: placed, addend: a),
+                )
+            }
         }
     }
 }
