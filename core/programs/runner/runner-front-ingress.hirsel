@@ -479,6 +479,7 @@ type FrontGroup {
     shared: Option[SharedReceive],
     piece: Bytes,
     scratch_left: u64,
+    unit_left: u64,
     spans: List[(u64, u64)],
     batch: Bytes,
     deadlines: List[FrontDeadline],
@@ -828,6 +829,10 @@ fn stop_front_client_notify(
             if row.scratch {
                 group.scratch_left += row.maximum
             }
+            group.unit_left += row.unit_held
+            if map.contains(group.staged_sessions, s) {
+                front_drop_staged(mut group, s, false)
+            }
             front_drop_slots(mut group, mut row)
             let FrontRow(state, told, cause: take learned, ..) = box.unbox(take row)
             if told {
@@ -851,16 +856,19 @@ fn stop_front_client_notify(
 }
 
 fn front_send(mut group: FrontGroup, out: Sender[FrontIn], take item: FrontIn) -> bool {
-    if prof.enabled() {
-        if let Sent(session) = item {
-            let _ = map.update(
-                mut group.rows,
-                session,
-                scoped fn(mut row: Box[FrontRow]) {
+    if let Sent(session) = item {
+        let mut freed = 0u64
+        let _ = map.update(
+            mut group.rows,
+            session,
+            scoped fn(mut row: Box[FrontRow]) {
+                freed = replace(mut row.unit_held, 0u64)
+                if prof.enabled() {
                     front_reply_finish(mut row, session, prof.REASON_COMMIT)
-                },
-            )
-        }
+                }
+            },
+        )
+        group.unit_left += freed
     }
     front_flush(mut group, out) && send_front_input(mut group, out, take item)
 }
@@ -1039,6 +1047,59 @@ fn front_write_frames(
     at == list.len(data)
 }
 
+// What the link reader is funded to hold in units that clients have not taken: the largest
+// unit, and a small one for every client at once.
+fn front_unit_room(connections: u64, frame: u64) -> u64 noalloc {
+    frame + connections * 512u64
+}
+
+// A unit stays charged to the link reader until its client's socket takes it. When the room
+// for them runs out, the client holding the most is cut, so slow clients never end the reader.
+// Error says the unit is not to be written, and whether the group can go on.
+fn front_hold_unit(
+    mut group: FrontGroup,
+    session: u64,
+    data: Bytes,
+    out: Sender[FrontIn],
+) -> Result[(), bool] waits {
+    if session == 0u64 || session > group.last_session || list.len(data) == 0u64 {
+        return Error(false)
+    }
+    let size = option.unwrap(charge.seq(bytes[u8], list.len(data)))
+    loop {
+        if !map.contains(group.rows, session) {
+            return Error(true)
+        }
+        if size <= group.unit_left {
+            break
+        }
+        let mut most = 0u64
+        let mut holder = session
+        for (id, row) in group.rows {
+            if row.unit_held > most {
+                most = row.unit_held
+                holder = id
+            }
+        }
+        let connection = match map.get(group.rows, holder) {
+            Some(row) => row.connection,
+            None => return Error(false),
+        }
+        if !finish_front_client(mut group, connection, out) {
+            return Error(false)
+        }
+    }
+    group.unit_left -= size
+    let _ = map.update(
+        mut group.rows,
+        session,
+        scoped fn(mut row: Box[FrontRow]) {
+            row.unit_held += size
+        },
+    )
+    Ok(())
+}
+
 fn front_write_unit(
     mut group: FrontGroup,
     session: u64,
@@ -1161,10 +1222,10 @@ fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontI
         Credit(session, grant) => front_grant(mut group, session, grant, out),
         Frames(take spans, take data) => front_write_frames(mut group, spans, data, out),
         Unit(session, release, take data) => {
+            if let Error(healthy) = front_hold_unit(mut group, session, data, out) {
+                return healthy
+            }
             if map.contains(group.staged_sessions, session) {
-                if session == 0u64 || session > group.last_session || list.len(data) == 0u64 {
-                    return false
-                }
                 deque.push_back(mut group.staged, StagedUnit(session, 0u64, release, take data))
                 front_stage_note(mut group, session)
                 true
@@ -1434,7 +1495,11 @@ fn run_front_group(
     let FrontMailbox(events: take to, inbox: take inbox) = take command_queue
     let reading = task.spawn(
         tasks,
-        bytes (limits.reader_bytes + 2u64 * limits.frame),
+        bytes (
+            limits.reader_bytes
+                + 2u64 * limits.frame
+                + front_unit_room(cfg.sockets_max, limits.frame)
+        ),
         HostStreamReader(input: take source, maximum: limits.frame, events: channel.sender(to)),
         read_place_stream,
     )
