@@ -64,6 +64,35 @@ static void *swap(void *arg) {
     return NULL;
 }
 
+// A directory of mode 0111 can be searched but not listed.
+static void search_only(void *ctx, word rw, word ro) {
+    hirsel_buffer shut=BUFFER("shut"), file=BUFFER("file"), below=BUFFER("shut/sub/new"), sub=BUFFER("sub");
+    hirsel_buffer moved=BUFFER("shut/sub/moved"), up=BUFFER(".."), door=BUFFER("door"), dot=BUFFER(".");
+    word refused = ((word)EACCES << 32) | 2;
+    assert(!mkdir("scope/shut",0700) && !mkdir("scope/shut/sub",0700) && !symlink("../../outside","scope/shut/door"));
+    int fd = open("scope/shut/file",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd >= 0 && !close(fd));
+    assert(!hirsel_core_host_op(ctx,17,hirsel_core_host_op(ctx,43,rw,&shut,0,0).value,NULL,0,0).error);
+    assert(!chmod("scope/shut",0111));
+    for (int i=0;i<2;i++) {
+        word view = i ? ro : rw, child = hirsel_core_host_op(ctx,43,view,&shut,0,0).value;
+        assert(child && hirsel_core_host_stat(ctx,46,child,&file,0,0).inode);
+        assert(!hirsel_core_host_op(ctx,43,child,&sub,0,0).error);
+        assert(hirsel_core_host_op(ctx,43,child,&up,0,0).error && hirsel_core_host_op(ctx,43,child,&door,0,0).error);
+        // Root may list any directory.
+        if (geteuid()) {
+            assert(hirsel_core_host_op(ctx,44,view,&shut,0,0).error == refused);
+            assert(hirsel_core_host_op(ctx,44,child,NULL,0,0).error == refused);
+            assert(hirsel_core_host_op(ctx,17,child,NULL,0,0).error == refused);
+            assert(hirsel_core_host_dir_entry(ctx,86,child,&dot,NULL,0).error == refused);
+        }
+    }
+    assert(!hirsel_core_host_op(ctx,6,rw,&below,0,0).error);
+    assert(!hirsel_core_host_rename_dir(ctx,rw,&below,&moved,0).error);
+    assert(!hirsel_core_host_op(ctx,9,rw,&moved,0,0).error);
+    assert(!chmod("scope/shut",0700) && !hirsel_core_host_op(ctx,9,rw,&shut,0,0).error);
+}
+
 static void remove_trees(void *ctx, word dir) {
     int fd = lowest_fd();
     struct stat st;
@@ -256,6 +285,7 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_host_stat(ctx,46,g[2],&exe,0,0).inode);
     assert(hirsel_core_host_stat(ctx,46,g[2],&renamed,0,0).outcome.error);
     remove_trees(ctx,g[2]);
+    search_only(ctx,g[2],g[8]);
 
     }
     hirsel_buffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};

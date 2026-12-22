@@ -1077,6 +1077,44 @@ static Word entry_mode(const char *path) {
     return lstat(path, &st) ? 0 : st.st_mode & (S_IFMT | 0777);
 }
 
+// full/leaf holds ref and link. Mode 0111 lets it be searched but not listed.
+static void search_only(Word ctx, Word dir, Word ro) {
+    char bytes[16];
+    Buffer leaf = {"full/leaf", 9, 0}, ref = {"ref", 3, 0}, up = {"up", 2, 0}, dot = {".", 1, 0};
+    Buffer sub = {"full/leaf/sub", 13, 0}, moved = {"full/leaf/sub/dir", 17, 0}, below = {"sub", 3, 0};
+    Buffer kept = {"full/leaf/sub/ref", 17, 0}, taken = {"full/ref", 8, 0}, buf = {bytes, 0, sizeof bytes};
+    Word views[] = {dir, ro};
+    ok(hirsel_core_host_op(ctx, 6, dir, &sub, 0, 0));
+    assert(!chmod("full/leaf", 0111));
+    unsigned fds = count_open_fds();
+    for (unsigned v = 0; v < 2; ++v) {
+        Word child = ok(hirsel_core_host_op(ctx, 43, views[v], &leaf, 0, 0));
+        assert(ok(hirsel_core_host_stat(ctx, 46, child, &ref, 0, 0).outcome) == 4);
+        Word file = ok(hirsel_core_host_op(ctx, 0, child, &ref, 0, 0));
+        buf.len = 0;
+        assert(ok(hirsel_core_host_op(ctx, 1, file, &buf, 0, 0)) == 4 && !memcmp(bytes, "main", 4));
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+        ok(hirsel_core_host_op(ctx, 43, child, &below, 0, 0));
+        denied(hirsel_core_host_op(ctx, 0, child, &up, 0, 0));
+        denied(hirsel_core_host_op(ctx, 43, child, &up, 0, 0));
+        denied(hirsel_core_host_op(ctx, 43, child, &(Buffer){"..", 2, 0}, 0, 0));
+        // Root may list any directory.
+        if (geteuid()) {
+            denied(hirsel_core_host_op(ctx, 44, views[v], &leaf, 0, 0));
+            denied(hirsel_core_host_op(ctx, 44, child, NULL, 0, 0));
+            denied(hirsel_core_host_dir_entry(ctx, 86, child, &dot, NULL, 0));
+        }
+    }
+    // Each view keeps its two child directories open.
+    assert(count_open_fds() == fds + 4);
+    ok(hirsel_core_host_op(ctx, 6, dir, &moved, 0, 0));
+    ok(hirsel_core_host_op(ctx, 9, dir, &moved, 0, 0));
+    assert(!link("full/leaf/ref", "full/leaf/sub/ref"));
+    ok(hirsel_core_host_dir_entry(ctx, 14, dir, &kept, &taken, 0));
+    ok(hirsel_core_host_op(ctx, 8, dir, &taken, 0, 0));
+    assert(!chmod("full/leaf", 0700) && !rmdir("full/leaf/sub"));
+}
+
 static void nested_names(Word ctx, Word dir, Word ro) {
     char bytes[16];
     Buffer nested = {"full/leaf/ref", 13, 0}, text = {"main", 4, 0}, buf = {bytes, 0, sizeof bytes};
@@ -1119,6 +1157,7 @@ static void nested_names(Word ctx, Word dir, Word ro) {
         }
     }
     assert(!chmod("full/leaf", 0700));
+    search_only(ctx, dir, ro);
     for (uint8_t mode = 1; mode <= 6; ++mode) {
         denied(hirsel_core_host_op(ctx, 0, ro, &nested, mode, 0));
         denied(hirsel_core_host_op(ctx, 0, ro, &fresh, mode, 0));
@@ -1131,7 +1170,8 @@ static void nested_names(Word ctx, Word dir, Word ro) {
     denied(hirsel_core_host_dir_entry(ctx, 84, dir, &fresh, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 85, dir, &fresh, &text, 0));
     denied(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
-    assert(!entry_mode("full/leaf/new") && count_open_fds() == fds);
+    // The directories search_only opened stay open until the launch ends.
+    assert(!entry_mode("full/leaf/new") && count_open_fds() == fds + 4);
     assert(!unlink("full/leaf/ref") && !unlink("full/leaf/link") && !unlink("full/leaf/up"));
     assert(!rmdir("full/leaf") && !unlink("full/up"));
 }
