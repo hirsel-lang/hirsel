@@ -1,0 +1,1511 @@
+// Loops that read a list's own words or test its bounds again on every turn.
+//
+// `lead_reads` reads the words of a list before a loop that never changes them. It adds no
+// block, and reads only what the way into the loop already reached into.
+//
+// `split_loops` tests once, before a loop that counts up, that its whole range is inside
+// the lists it indexes, and then runs a copy without those tests. The loop itself stays: it
+// runs when a test refuses the range, and it takes over where the copy's count ends, so
+// every failure and every result still comes from the loop as written.
+
+// The instructions of a loop worth copying, and the turns that repay the tests before it.
+const LOOP_INSTS: u64 = 40
+
+const LOOP_TURNS: u64 = 8
+
+// How far a count or an index may lie from the value it is computed from.
+const LOOP_REACH: u64 = 65536
+
+const LOOP_DEPTH: u64 = 6
+
+// A loop entered at `head`, by jumps from outside. `blocks` are in the order of the flow.
+type Turning {
+    head: u64,
+    blocks: List[u64],
+    inside: List[bool],
+    // The edges into `head`, from outside and from the loop.
+    into: List[u64],
+    back: List[u64]
+}
+
+// What a loop computes, `within` marking the names it defines.
+type Turned {
+    def: List[u64],
+    within: List[bool],
+    stores: List[HeldWord]
+}
+
+// `from + scale * count + offset`, with `from` a value the loop leaves alone or PR_NONE.
+type Line: plain {
+    from: u64,
+    scale: u64,
+    offset: u64
+}
+
+// That `line`, where the count is greatest, is at most `limit`.
+type Bound: plain {
+    line: Line,
+    limit: u64
+}
+
+// A loop that runs while `count + lead <= limit`, `count` being parameter `at` of its head.
+type Counted: plain {
+    at: u64,
+    count: u64,
+    step: u64,
+    lead: u64,
+    limit: u64,
+    // The edge that stays in the loop.
+    stay: u64,
+    // Whether the count after the last turn could wrap.
+    wraps: bool
+}
+
+// The loops of a body whose memory stays as they find it but for plain stores.
+fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool) -> List[Turning] {
+    let n = list.len(b.blocks)
+    let idom = pr_idoms(f, n)
+    let mut out: List[Turning] = ir.empty_list()
+    for head in f.order {
+        if head == 0 || f.exc[head] {
+            continue
+        }
+        let mut pending: List[u64] = ir.empty_list()
+        for p in f.preds[head] {
+            if pr_dominates(idom, head, p) {
+                ir.push(mut pending, p)
+            }
+        }
+        if list.is_empty(pending) {
+            continue
+        }
+        let mut inside: List[bool] = ir.empty_list()
+        ir.fill(mut inside, n, false)
+        inside[head] = true
+        while let Some(t) = ir.pop(mut pending) {
+            if inside[t] {
+                continue
+            }
+            inside[t] = true
+            for p in f.preds[t] {
+                ir.push(mut pending, p)
+            }
+        }
+        let mut blocks: List[u64] = ir.empty_list()
+        let mut fits = true
+        for t in f.order {
+            if !inside[t] {
+                continue
+            }
+            ir.push(mut blocks, t)
+            fits = fits && !f.exc[t] && still_block(b, s, t)
+            if innermost && t != head {
+                for p in f.preds[t] {
+                    fits = fits && !pr_dominates(idom, t, p)
+                }
+            }
+        }
+        if !fits {
+            continue
+        }
+        let mut into: List[u64] = ir.empty_list()
+        let mut back: List[u64] = ir.empty_list()
+        for e in 0u64 .. list.len(b.edges) {
+            if f.src[e] == PR_NONE || int.widen(b.edges[e].target.id) != head {
+                continue
+            }
+            if inside[f.src[e]] {
+                ir.push(mut back, e)
+            } else {
+                ir.push(mut into, e)
+            }
+        }
+        ir.push(
+            mut out,
+            Turning(
+                head: head,
+                blocks: take blocks,
+                inside: take inside,
+                into: take into,
+                back: take back,
+            ),
+        )
+    }
+    out
+}
+
+fn still_block(b: ir.Body, s: Sums, t: u64) -> bool {
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        if !still_inst(b, s, b.insts[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether an instruction changes no memory, or only what its address names.
+fn still_inst(b: ir.Body, s: Sums, inst: ir.Inst) -> bool {
+    match inst {
+        ir.Call(call: c) => s.quiet[int.widen(c.id)],
+        ir.Drop(..) | ir.Tick(..) => false,
+        ir.Store(address: a, ..) => option.is_some(held_at(b, s, a)),
+        _ => true,
+    }
+}
+
+// Fills in the root and offset of every sum. The flow order reaches a definition first.
+fn follow_sums(b: ir.Body, f: PrFlow, mut s: Sums) {
+    for t in f.order {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Const(result: r, bits: bits) => {
+                    s.root[ir.value_name(r)] = PR_NONE
+                    s.offset[ir.value_name(r)] = bits
+                }
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) => {
+                    if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
+                        s.root[ir.value_name(r)] = root
+                        s.offset[ir.value_name(r)] = offset
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn turned(b: ir.Body, s: Sums, q: Turning) -> Turned {
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, ir.names(b), PR_NONE)
+    let mut within: List[bool] = ir.empty_list()
+    ir.fill(mut within, ir.names(b), false)
+    let mut stores: List[HeldWord] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].params.start) .. ir.end(b.blocks[t].params) {
+            within[ir.value_name(b.pool[i])] = true
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+            for d in defs {
+                within[d] = true
+                def[d] = i
+            }
+            if let ir.Store(address: a, ..) = b.insts[i] {
+                if let Some(at) = held_at(b, s, a) {
+                    ir.push(mut stores, at)
+                }
+            }
+        }
+    }
+    Turned(def: take def, within: take within, stores: take stores)
+}
+
+// The word of a list, or that holds a list, a read takes from an object, when no store of
+// the loop reaches it.
+fn lasting(b: ir.Body, s: Sums, u: Turned, r: ir.ValueId, a: ir.AddressId) -> Option[HeldWord] {
+    let mut at = held_at(b, s, a)?
+    at.value = ir.value_name(r)
+    let listed = at.root < list.len(s.list) && (s.list[at.root] || s.list[at.value])
+    if !listed || at.packed || at.index != PR_NONE || at.offset % 8 != 0 || at.offset > LOOP_REACH {
+        return None
+    }
+    for x in u.stores {
+        if may_overlap(s, at, x) {
+            return None
+        }
+    }
+    Some(at)
+}
+
+// The memory held at the end of block `t`, and the objects reached into and not dropped
+// since, along the one way into it.
+fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> List[u64] {
+    let mut way: List[u64] = [t]
+    while list.len(way) < HELD_WORDS {
+        let at = way[list.len(way) - 1]
+        if at == 0 || f.exc[at] || list.len(f.preds[at]) != 1 {
+            break
+        }
+        ir.push(mut way, f.preds[at][0])
+    }
+    let mut out: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut way) {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[i]
+            disturb(b, s, inst, mut held)
+            if !still_inst(b, s, inst) {
+                ir.clear(mut out)
+            }
+            match inst {
+                ir.Read(result: r, address: a) => if let Some(at) = held_at(b, s, a) {
+                    ir.push(mut out, at.root)
+                    hold(mut held, at, ir.value_name(r))
+                },
+                ir.Store(address: a, value: v) => if let Some(at) = held_at(b, s, a) {
+                    ir.push(mut out, at.root)
+                    if at.width == 8 {
+                        hold(mut held, at, ir.value_name(v))
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+fn listed_in(xs: List[u64], x: u64) -> bool {
+    for y in xs {
+        if x == y {
+            return true
+        }
+    }
+    false
+}
+
+fn word_held(held: List[HeldWord], at: HeldWord) -> u64 {
+    let mut found = PR_NONE
+    for x in held {
+        if same_word(x, at) {
+            found = x.value
+        }
+    }
+    found
+}
+
+fn fresh_value(mut w: ir.Body) -> ir.ValueId {
+    let v = ir.ValueId(id: w.values)
+    w.values += 1
+    v
+}
+
+fn value_of(v: u64) -> ir.ValueId {
+    ir.ValueId(id: ir.narrow(v))
+}
+
+// A read of the word `offset` bytes past `from`: its address, its place and the read.
+fn fresh_read(mut w: ir.Body, from: u64, offset: u64, mut out: List[ir.Inst]) -> u64 {
+    let start = list.len(w.steps)
+    ir.push(mut w.steps, ir.Field(ir.narrow(offset / 8)))
+    let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(
+            base: ir.ValueBase(value_of(from)),
+            steps: ir.Range(start: ir.narrow(start), len: 1),
+        ),
+    )
+    let r = fresh_value(mut w)
+    ir.push(mut out, ir.Place(address: a, fail: None))
+    ir.push(mut out, ir.Read(result: r, address: a))
+    ir.value_name(r)
+}
+
+// `reuse_words` with the words of a list read before the loops that keep them.
+pkg fn reuse_led(b: ir.Body) -> Option[ir.Body] {
+    let Some(take led) = lead_reads(b) else {
+        return reuse_words(b)
+    }
+    let reused = reuse_words(led)
+    if reused == None {
+        return Some(take led)
+    }
+    reused
+}
+
+// `split_loops`, and the copies without what their tests made needless.
+pkg fn tested_loops(b: ir.Body) -> Option[ir.Body] {
+    let split = split_loops(b)?
+    let reused = reuse_words(split)
+    if reused == None {
+        return Some(split)
+    }
+    reused
+}
+
+fn lead_reads(b: ir.Body) -> Option[ir.Body] {
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let f = pr_flow(b)?
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let mut w = ir.dup(b)
+    let mut more: List[List[ir.Inst]] = list.with_capacity(list.len(b.blocks))
+    for _ in b.blocks {
+        ir.push(mut more, ir.empty_list())
+    }
+    let mut any = false
+    for q in turning_loops(b, f, s, false) {
+        if list.len(q.into) != 1 {
+            continue
+        }
+        let p = f.src[q.into[0]]
+        let ir.Jump(_) = b.blocks[p].term else {
+            continue
+        }
+        let u = turned(b, s, q)
+        let mut held: List[HeldWord] = ir.empty_list()
+        let known = reached(b, f, s, p, mut held)
+        let mut led: List[(u64, u64)] = ir.empty_list()
+        for t in q.blocks {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                let ir.Read(result: r, address: a) = b.insts[i] else {
+                    continue
+                }
+                let Some(take at) = lasting(b, s, u, r, a) else {
+                    continue
+                }
+                let mut word = at
+                if u.within[at.root] {
+                    word.root = PR_NONE
+                    for (old, new) in led {
+                        if old == at.root {
+                            word.root = new
+                        }
+                    }
+                    if word.root == PR_NONE {
+                        continue
+                    }
+                }
+                let mut value = word_held(held, word)
+                if value == PR_NONE {
+                    if !listed_in(known, word.root) {
+                        continue
+                    }
+                    value = fresh_read(mut w, word.root, word.offset, mut more[p])
+                    word.value = value
+                    ir.push(mut held, word)
+                    any = true
+                }
+                ir.push(mut led, (at.value, value))
+            }
+        }
+    }
+    if !any {
+        return None
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.push(mut insts, b.insts[i])
+            ir.push(mut origins, b.origins[i])
+        }
+        for inst in more[t] {
+            ir.push(mut insts, inst)
+            ir.push(mut origins, ir.origin(0, false, 0))
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    Some(w)
+}
+
+fn split_loops(b: ir.Body) -> Option[ir.Body] {
+    if b.task_base != 0 || b.packed != 0 {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let f = pr_flow(b)?
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let mut w = ir.dup(b)
+    let mut any = false
+    for q in turning_loops(b, f, s, true) {
+        let mut size = 0u64
+        for t in q.blocks {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                if let ir.Place(..) = b.insts[i] {
+                    continue
+                }
+                size += 1
+            }
+        }
+        if size > LOOP_INSTS {
+            continue
+        }
+        let u = turned(b, s, q)
+        let Some(c) = counted(b, s, q, u) else {
+            continue
+        }
+        if !leaves_alone(b, f, q, u) {
+            continue
+        }
+        if split_loop(b, f, s, q, u, c, mut w) {
+            any = true
+        }
+    }
+    if any {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+// The count a loop's head tests, when every way back adds one power of two or any other
+// constant to it.
+fn counted(b: ir.Body, s: Sums, q: Turning, u: Turned) -> Option[Counted] {
+    let block = b.blocks[q.head]
+    for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+        if let ir.Store(..) = b.insts[i] {
+            return None
+        }
+    }
+    let ir.Branch(condition: v, yes: y, no: n) = block.term else {
+        return None
+    }
+    let mut stay: u64 = int.widen(y.id)
+    let mut leave: u64 = int.widen(n.id)
+    let turned_round = !q.inside[int.widen(b.edges[stay].target.id)]
+    if turned_round {
+        stay = int.widen(n.id)
+        leave = int.widen(y.id)
+    }
+    if !q.inside[int.widen(b.edges[stay].target.id)]
+        || q.inside[int.widen(b.edges[leave].target.id)] {
+        return None
+    }
+    if u.def[ir.value_name(v)] == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ty, left: l, right: r, ..) = b.insts[u.def[ir.value_name(v)]] else {
+        return None
+    }
+    if rw_signed(ty) && op != ir.Ne && op != ir.Eq {
+        return None
+    }
+    let (small, large, strict) = ordered(op, ir.value_name(l), ir.value_name(r), turned_round)?
+    let count = s.root[small]
+    let mut lead = s.offset[small]
+    if count == PR_NONE || lead > LOOP_REACH {
+        return None
+    }
+    if strict {
+        lead += 1
+    }
+    let ps = block.params
+    let mut at = PR_NONE
+    for i in 0u64 .. int.widen(ps.len) {
+        if ir.value_name(b.pool[int.widen(ps.start) + i]) == count {
+            at = i
+        }
+    }
+    if at == PR_NONE {
+        return None
+    }
+    let mut step = 0u64
+    for e in q.back {
+        let next = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + at])
+        if s.root[next] != count || step != 0 && s.offset[next] != step {
+            return None
+        }
+        step = s.offset[next]
+    }
+    if step == 0 || step > LOOP_REACH {
+        return None
+    }
+    Some(Counted(
+        at: at,
+        count: count,
+        step: step,
+        lead: lead,
+        limit: large,
+        stay: stay,
+        wraps: step > 1 || !strict,
+    ))
+}
+
+// A comparison that holds, or one that fails, as a smaller and a larger side, and whether
+// they differ.
+fn ordered(op: ir.CompareOp, l: u64, r: u64, fails: bool) -> Option[(u64, u64, bool)] {
+    match (op, fails) {
+        (ir.Lt, false) | (ir.Ge, true) => Some((l, r, true)),
+        (ir.Le, false) | (ir.Gt, true) => Some((l, r, false)),
+        (ir.Gt, false) | (ir.Le, true) => Some((r, l, true)),
+        (ir.Ge, false) | (ir.Lt, true) => Some((r, l, false)),
+        _ => None,
+    }
+}
+
+// Whether a copy of the loop can leave it anywhere but at the head: nothing outside reads
+// what the loop computes unless it comes from the head.
+fn leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> bool {
+    let n = list.len(b.blocks)
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, n, false)
+    let mut pending: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        for x in f.succs[t] {
+            if !q.inside[x] && t != q.head {
+                ir.push(mut pending, x)
+            }
+        }
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut pending) {
+        if q.inside[t] || seen[t] {
+            continue
+        }
+        seen[t] = true
+        ir.clear(mut uses)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            if u.within[x] {
+                return false
+            }
+        }
+        for x in f.succs[t] {
+            ir.push(mut pending, x)
+        }
+    }
+    true
+}
+
+// The tests before a loop, written block by block. `moved` holds what the loop computes
+// alike on every turn, as computed here.
+type Front {
+    insts: List[ir.Inst],
+    moved: List[u64],
+    known: List[u64],
+    held: List[HeldWord],
+    // Bounds the loop tests before anything else, but not tested here yet.
+    due: List[Bound],
+    tested: List[Bound],
+    // The parameters of the block being written, and those the loop starts with.
+    opening: ir.Range,
+    params: List[ir.ValueId],
+    // The greatest count.
+    last: u64,
+    origin: ir.Origin
+}
+
+fn split_loop(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    mut w: ir.Body,
+) -> bool {
+    let from = body_sizes(w)
+    if try_split(b, f, s, q, u, c, mut w) {
+        return true
+    }
+    w.values = ir.narrow(from[0])
+    ir.truncate(mut w.addresses, from[1])
+    ir.truncate(mut w.steps, from[2])
+    ir.truncate(mut w.blocks, from[3])
+    ir.truncate(mut w.raises, from[3])
+    ir.truncate(mut w.insts, from[4])
+    ir.truncate(mut w.origins, from[4])
+    ir.truncate(mut w.edges, from[5])
+    ir.truncate(mut w.pool, from[6])
+    false
+}
+
+fn body_sizes(w: ir.Body) -> Inline[u64, 7] {
+    [
+        int.widen(w.values),
+        list.len(w.addresses),
+        list.len(w.steps),
+        list.len(w.blocks),
+        list.len(w.insts),
+        list.len(w.edges),
+        list.len(w.pool),
+    ]
+}
+
+fn try_split(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    mut w: ir.Body,
+) -> bool {
+    let mut settled: List[Option[bool]] = ir.empty_list()
+    ir.fill(mut settled, list.len(b.insts), None)
+    let head = b.blocks[q.head]
+    let mut g = Front(
+        insts: ir.empty_list(),
+        moved: ir.empty_list(),
+        known: ir.empty_list(),
+        held: ir.empty_list(),
+        due: ir.empty_list(),
+        tested: ir.empty_list(),
+        opening: ir.Range(start: 0, len: 0),
+        params: ir.empty_list(),
+        last: PR_NONE,
+        origin: if head.insts.len == 0 {
+            ir.origin(0, false, 0)
+        } else {
+            b.origins[int.widen(head.insts.start)]
+        },
+    )
+    ir.fill(mut g.moved, int.widen(b.values), PR_NONE)
+    if list.len(q.into) == 1 {
+        let known = reached(b, f, s, f.src[q.into[0]], mut g.held)
+        g.known = take known
+    }
+    for _ in 0u64 .. int.widen(head.params.len) {
+        let v = fresh_value(mut w)
+        ir.push(mut g.params, v)
+    }
+    g.opening = pk_pool(mut w, g.params)
+    let entry = list.len(w.blocks)
+    // What the first turn runs for certain, in order.
+    let mut t = q.head
+    let mut walked: List[bool] = ir.empty_list()
+    ir.fill(mut walked, list.len(b.blocks), false)
+    while !walked[t] {
+        walked[t] = true
+        let mut certain = true
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            certain = certain && lead(b, s, q, u, c, t, i, true, mut settled, mut g, mut w)
+        }
+        if t == q.head {
+            if !certain || !start_count(b, s, q, u, c, mut g, mut w) {
+                return false
+            }
+            t = int.widen(b.edges[c.stay].target.id)
+            continue
+        }
+        if !certain {
+            break
+        }
+        let Some(e) = sure_edge(b, u, settled, t) else {
+            break
+        }
+        t = int.widen(b.edges[e].target.id)
+        if !q.inside[t] {
+            return false
+        }
+    }
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if settled[i] == None && t != q.head {
+                let _ = lead(b, s, q, u, c, t, i, false, mut settled, mut g, mut w)
+            }
+        }
+    }
+    let mut pays = false
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Compare(..) = b.insts[i] {
+                pays = pays || settled[i] != None
+            }
+        }
+    }
+    if !pays {
+        return false
+    }
+    // The count passes its limit without wrapping, or the copy would go round again.
+    if c.wraps {
+        owe(mut g, Line(from: PR_NONE, scale: 1, offset: c.step + c.lead), PR_NONE)
+    }
+    test_due(b, s, q, u, mut g, mut w)
+    let params = clone(g.params)
+    let into = fresh_edge(mut w, list.len(w.blocks) + 1, params)
+    close_block(mut w, mut g, ir.Jump(into))
+    copy_loop(b, q, u, g, settled, mut w)
+    for e in q.into {
+        w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
+    }
+    true
+}
+
+// The one edge the first turn leaves block `t` by.
+fn sure_edge(b: ir.Body, u: Turned, settled: List[Option[bool]], t: u64) -> Option[u64] {
+    match b.blocks[t].term {
+        ir.Jump(e) => Some(int.widen(e.id)),
+        ir.Branch(condition: v, yes: y, no: n) => {
+            let d = u.def[ir.value_name(v)]
+            if d == PR_NONE {
+                return None
+            }
+            if settled[d]? {
+                Some(int.widen(y.id))
+            } else {
+                Some(int.widen(n.id))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn fresh_edge(mut w: ir.Body, to: u64, args: List[ir.ValueId]) -> ir.EdgeId {
+    let range = pk_pool(mut w, args)
+    ir.push(mut w.edges, ir.Edge(target: ir.BlockId(id: ir.narrow(to)), args: range))
+    ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1))
+}
+
+fn close_block(mut w: ir.Body, mut g: Front, term: ir.Terminator) {
+    let start = list.len(w.insts)
+    for inst in g.insts {
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, g.origin)
+    }
+    ir.clear(mut g.insts)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: g.opening, insts: pk_range(start, list.len(w.insts)), term: term),
+    )
+    ir.push(mut w.raises, 0)
+    g.opening = ir.Range(start: 0, len: 0)
+}
+
+fn front_constant(mut w: ir.Body, mut g: Front, bits: u64) -> u64 {
+    let r = fresh_value(mut w)
+    ir.push(mut g.insts, ir.Const(result: r, bits: bits))
+    ir.value_name(r)
+}
+
+fn front_word(mut w: ir.Body, mut g: Front, op: ir.BinaryOp, l: u64, x: u64) -> u64 {
+    let r = fresh_value(mut w)
+    let ty = if op == ir.Shr || op == ir.Shl {
+        ir.U64
+    } else {
+        ir.I64
+    }
+    ir.push(
+        mut g.insts,
+        ir.Binary(op: op, ty: ty, result: r, left: value_of(l), right: value_of(x), fail: None),
+    )
+    ir.value_name(r)
+}
+
+fn front_less(mut w: ir.Body, mut g: Front, l: u64, x: u64, mut all: u64) {
+    let r = fresh_value(mut w)
+    ir.push(
+        mut g.insts,
+        ir.Compare(op: ir.Le, ty: ir.U64, result: r, left: value_of(l), right: value_of(x)),
+    )
+    all = if all == PR_NONE {
+        ir.value_name(r)
+    } else {
+        front_word(mut w, mut g, ir.BitAnd, all, ir.value_name(r))
+    }
+}
+
+// Goes on where `all` holds, and to the loop itself where it doesn't.
+fn front_test(mut w: ir.Body, mut g: Front, q: Turning, all: u64) {
+    if all == PR_NONE {
+        return
+    }
+    let yes = fresh_edge(mut w, list.len(w.blocks) + 1, ir.empty_list())
+    let params = clone(g.params)
+    let no = fresh_edge(mut w, q.head, params)
+    close_block(mut w, mut g, ir.Branch(condition: value_of(all), yes: yes, no: no))
+}
+
+// Whether the loop computes `v` alike on every turn from what is known before it.
+fn steady(b: ir.Body, s: Sums, u: Turned, g: Front, v: u64, depth: u64) -> bool {
+    if v >= list.len(g.moved) || !u.within[v] || g.moved[v] != PR_NONE || s.root[v] == PR_NONE {
+        return true
+    }
+    if depth == 0 || u.def[v] == PR_NONE {
+        return false
+    }
+    match b.insts[u.def[v]] {
+        ir.Binary(op: op, left: l, right: x, fail: None, ..) if op != ir.Div && op != ir.Rem => {
+            steady(b, s, u, g, ir.value_name(l), depth - 1)
+                && steady(b, s, u, g, ir.value_name(x), depth - 1)
+        }
+        _ => false,
+    }
+}
+
+// Computes steady `v` before the loop.
+fn carry(b: ir.Body, s: Sums, u: Turned, mut g: Front, mut w: ir.Body, v: u64) -> u64 {
+    if v >= list.len(g.moved) || !u.within[v] {
+        return v
+    }
+    if g.moved[v] != PR_NONE {
+        return g.moved[v]
+    }
+    if s.root[v] == PR_NONE {
+        return front_constant(mut w, mut g, s.offset[v])
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: x, ..) = b.insts[u.def[v]] else {
+        return v
+    }
+    let left = carry(b, s, u, mut g, mut w, ir.value_name(l))
+    let right = carry(b, s, u, mut g, mut w, ir.value_name(x))
+    let r = fresh_value(mut w)
+    ir.push(
+        mut g.insts,
+        ir.Binary(
+            op: op,
+            ty: ty,
+            result: r,
+            left: value_of(left),
+            right: value_of(right),
+            fail: None,
+        ),
+    )
+    g.moved[v] = ir.value_name(r)
+    ir.value_name(r)
+}
+
+// The name `v` has before the loop, when it already has one.
+fn front_name(u: Turned, g: Front, v: u64) -> u64 {
+    if v < list.len(g.moved) && u.within[v] && g.moved[v] != PR_NONE {
+        g.moved[v]
+    } else {
+        v
+    }
+}
+
+// An index as a line over the count. Every part is at least 0, so where the whole is at most
+// some word no part of it wraps.
+fn line_of(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    v: u64,
+    depth: u64,
+) -> Option[Line] {
+    let root = s.root[v]
+    let offset = s.offset[v]
+    if offset > LOOP_REACH {
+        return None
+    }
+    if root == PR_NONE {
+        return Some(Line(from: PR_NONE, scale: 0, offset: offset))
+    }
+    if root == c.count {
+        return Some(Line(from: PR_NONE, scale: 1, offset: offset))
+    }
+    if steady(b, s, u, g, root, LOOP_DEPTH) {
+        return Some(Line(from: front_name(u, g, root), scale: 0, offset: offset))
+    }
+    if depth == 0 || u.def[root] == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: x, fail: fail, ..) = b.insts[u.def[root]] else {
+        return None
+    }
+    if ty != ir.U64 && (ty != ir.I64 || fail != None) {
+        return None
+    }
+    let p = line_of(b, s, u, c, g, ir.value_name(l), depth - 1)?
+    let r = line_of(b, s, u, c, g, ir.value_name(x), depth - 1)?
+    let mut line = p
+    match op {
+        ir.Add if p.from == PR_NONE || r.from == PR_NONE => {
+            if p.from == PR_NONE {
+                line.from = r.from
+            }
+            line.scale = p.scale + r.scale
+            line.offset = p.offset + r.offset
+        }
+        ir.Mul if p.from == PR_NONE && r.from == PR_NONE && (p.scale == 0 || r.scale == 0) => {
+            line.scale = p.scale * r.offset + r.scale * p.offset
+            line.offset = p.offset * r.offset
+        }
+        ir.Shl if p.from == PR_NONE && r.from == PR_NONE && r.scale == 0 && r.offset < 16 => {
+            line.scale = p.scale << r.offset
+            line.offset = p.offset << r.offset
+        }
+        _ => return None,
+    }
+    line.offset += offset
+    if line.scale == 0 || line.scale > LOOP_REACH || line.offset > LOOP_REACH {
+        return None
+    }
+    Some(line)
+}
+
+// The bound that makes comparison or subtraction `i` come out one way, and which.
+fn bound_of(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    i: u64,
+) -> Option[(Line, u64, bool)] {
+    if let ir.Binary(op: ir.Sub, ty: ir.U64, left: l, right: x, fail: Some(_), ..) = b.insts[i] {
+        return bound_by(b, s, u, c, g, ir.value_name(x), ir.value_name(l), 0, true)
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[i] else {
+        return None
+    }
+    for fails in [false, true] {
+        let Some(
+            (small, large, strict),
+        ) = ordered(op, ir.value_name(l), ir.value_name(r), fails) else {
+            continue
+        }
+        let more = if strict {
+            1u64
+        } else {
+            0
+        }
+        if let Some(found) = bound_by(b, s, u, c, g, small, large, more, !fails) {
+            return Some(found)
+        }
+        // What a list has left past an index, against a constant.
+        if s.root[small] != PR_NONE || u.def[large] == PR_NONE || s.offset[small] > LOOP_REACH {
+            continue
+        }
+        let ir.Binary(
+            op: ir.Sub,
+            left: from,
+            right: x,
+            fail: None,
+            ty: ty,
+            ..,
+        ) = b.insts[u.def[large]] else {
+            continue
+        }
+        if ty == ir.I64 || ty == ir.U64 {
+            let left = s.offset[small] + more
+            return bound_by(b, s, u, c, g, ir.value_name(x), ir.value_name(from), left, !fails)
+        }
+    }
+    None
+}
+
+fn bound_by(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    small: u64,
+    large: u64,
+    more: u64,
+    holds: bool,
+) -> Option[(Line, u64, bool)] {
+    if !steady(b, s, u, g, large, LOOP_DEPTH) {
+        return None
+    }
+    let mut line = line_of(b, s, u, c, g, small, LOOP_DEPTH)?
+    if line.scale == 0 && line.from == PR_NONE {
+        return None
+    }
+    line.offset += more
+    Some((line, front_name(u, g, large), holds))
+}
+
+fn same_line(x: Line, y: Line) -> bool {
+    x.from == y.from && x.scale == y.scale
+}
+
+// Whether a bound in `all` implies that `line` is at most `limit`, PR_NONE being any word.
+fn implied(all: List[Bound], line: Line, limit: u64) -> bool {
+    for x in all {
+        if same_line(x.line, line)
+            && x.line.offset >= line.offset
+            && (limit == PR_NONE || x.limit == limit) {
+            return true
+        }
+    }
+    false
+}
+
+// Tests `line` against `limit` with the next tests.
+fn owe(mut g: Front, line: Line, limit: u64) {
+    if implied(g.tested, line, limit) || implied(g.due, line, limit) {
+        return
+    }
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(g.due) {
+        let x = g.due[i]
+        let covered = same_line(x.line, line)
+            && x.line.offset <= line.offset
+            && (x.limit == PR_NONE || x.limit == limit)
+        if !covered {
+            g.due[kept] = x
+            kept += 1
+        }
+    }
+    ir.truncate(mut g.due, kept)
+    ir.push(mut g.due, Bound(line: line, limit: limit))
+}
+
+// Tests every bound still owed, at the greatest count and without wrapping.
+fn test_due(b: ir.Body, s: Sums, q: Turning, u: Turned, mut g: Front, mut w: ir.Body) {
+    let due = replace(mut g.due, ir.empty_list())
+    let mut all = PR_NONE
+    for x in due {
+        let line = x.line
+        let mut room = 0u64
+        if x.limit == PR_NONE {
+            room = front_constant(mut w, mut g, int.wrapping_sub(0, 1 + line.offset))
+        } else {
+            room = carry(b, s, u, mut g, mut w, x.limit)
+            if line.offset > 0 {
+                let offset = front_constant(mut w, mut g, line.offset)
+                front_less(mut w, mut g, offset, room, mut all)
+                room = front_word(mut w, mut g, ir.Sub, room, offset)
+            }
+        }
+        if line.from != PR_NONE {
+            let from = carry(b, s, u, mut g, mut w, line.from)
+            front_less(mut w, mut g, from, room, mut all)
+            room = front_word(mut w, mut g, ir.Sub, room, from)
+        }
+        if line.scale == 1 {
+            let last = g.last
+            front_less(mut w, mut g, last, room, mut all)
+        } else if line.scale > 1 {
+            let scale = front_constant(mut w, mut g, line.scale)
+            let most = front_constant(mut w, mut g, int.wrapping_sub(0, 1) / line.scale)
+            let last = g.last
+            front_less(mut w, mut g, last, most, mut all)
+            let reach = front_word(mut w, mut g, ir.Mul, last, scale)
+            front_less(mut w, mut g, reach, room, mut all)
+        }
+        ir.push(mut g.tested, x)
+    }
+    front_test(mut w, mut g, q, all)
+}
+
+// Takes instruction `i` of block `t` before the loop as far as it can go. Returns whether what
+// follows it still runs for certain once the bounds owed hold.
+fn lead(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    t: u64,
+    i: u64,
+    certain: bool,
+    mut settled: List[Option[bool]],
+    mut g: Front,
+    mut w: ir.Body,
+) -> bool {
+    match b.insts[i] {
+        ir.Read(result: r, address: a) => {
+            let Some(at) = lasting(b, s, u, r, a) else {
+                return true
+            }
+            let v = ir.value_name(r)
+            if g.moved[v] != PR_NONE || !steady(b, s, u, g, at.root, LOOP_DEPTH) {
+                return true
+            }
+            let mut word = at
+            word.root = front_name(u, g, at.root)
+            let mut value = word_held(g.held, word)
+            if value == PR_NONE {
+                if !listed_in(g.known, word.root) {
+                    if !certain {
+                        return true
+                    }
+                    test_due(b, s, q, u, mut g, mut w)
+                }
+                word.root = carry(b, s, u, mut g, mut w, at.root)
+                value = fresh_read(mut w, word.root, word.offset, mut g.insts)
+                word.value = value
+                ir.push(mut g.held, word)
+                ir.push(mut g.known, word.root)
+            }
+            g.moved[v] = value
+            true
+        }
+        ir.Compare(..) => {
+            if t == q.head {
+                return true
+            }
+            if let Some((line, limit, holds)) = bound_of(b, s, u, c, g, i) {
+                owe(mut g, line, limit)
+                settled[i] = Some(holds)
+            }
+            true
+        }
+        ir.Binary(op: op, ty: ty, result: r, fail: Some(_), ..) => {
+            if t == q.head {
+                return first_sum(b, s, q, c, r, ty, mut g, mut w)
+            }
+            if op == ir.Sub {
+                let Some((line, limit, _)) = bound_of(b, s, u, c, g, i) else {
+                    return false
+                }
+                owe(mut g, line, limit)
+                settled[i] = Some(true)
+                return true
+            }
+            if ty != ir.U64 || op != ir.Add && op != ir.Mul {
+                return false
+            }
+            let Some(line) = line_of(b, s, u, c, g, ir.value_name(r), LOOP_DEPTH) else {
+                return false
+            }
+            owe(mut g, line, PR_NONE)
+            settled[i] = Some(true)
+            true
+        }
+        ir.Store(..) => true,
+        _ => ir.fail_of(b, b.insts[i]) == None,
+    }
+}
+
+// The head's own checked sum of the count and a constant, on the first turn.
+fn first_sum(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    c: Counted,
+    r: ir.ValueId,
+    ty: ir.Int,
+    mut g: Front,
+    mut w: ir.Body,
+) -> bool {
+    let v = ir.value_name(r)
+    if ty != ir.U64 || s.root[v] != c.count || s.offset[v] > LOOP_REACH {
+        return false
+    }
+    let most = front_constant(mut w, mut g, int.wrapping_sub(0, 1 + s.offset[v]))
+    let mut all = PR_NONE
+    let count = ir.value_name(g.params[c.at])
+    front_less(mut w, mut g, count, most, mut all)
+    front_test(mut w, mut g, q, all)
+    true
+}
+
+// Tests that the loop runs a few turns, and finds the greatest count it takes one with.
+fn start_count(
+    b: ir.Body,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    c: Counted,
+    mut g: Front,
+    mut w: ir.Body,
+) -> bool {
+    if !steady(b, s, u, g, c.limit, LOOP_DEPTH) {
+        return false
+    }
+    let more = c.step * (LOOP_TURNS - 1)
+    if s.root[c.limit] == PR_NONE && s.offset[c.limit] < c.lead + more {
+        return false
+    }
+    let count = ir.value_name(g.params[c.at])
+    let limit = carry(b, s, u, mut g, mut w, c.limit)
+    let least = front_constant(mut w, mut g, c.lead + more)
+    let mut all = PR_NONE
+    front_less(mut w, mut g, least, limit, mut all)
+    let top = front_word(mut w, mut g, ir.Sub, limit, least)
+    front_less(mut w, mut g, count, top, mut all)
+    front_test(mut w, mut g, q, all)
+    let lead = front_constant(mut w, mut g, c.lead)
+    let mut last = front_word(mut w, mut g, ir.Sub, limit, lead)
+    if c.step > 1 && c.step & (c.step - 1) == 0 {
+        let span = front_word(mut w, mut g, ir.Sub, last, count)
+        let mask = front_constant(mut w, mut g, c.step - 1)
+        let short = front_word(mut w, mut g, ir.BitAnd, span, mask)
+        last = front_word(mut w, mut g, ir.Sub, last, short)
+    }
+    g.last = last
+    true
+}
+
+// Where the names of a loop went in its copy.
+type Copied {
+    value: List[u64],
+    address: List[u64],
+    block: List[u64]
+}
+
+fn copied(k: Copied, v: ir.ValueId) -> ir.ValueId {
+    value_of(k.value[ir.value_name(v)])
+}
+
+fn copied_edge(b: ir.Body, k: Copied, e: ir.EdgeId, mut w: ir.Body) -> ir.EdgeId {
+    let edge = b.edges[int.widen(e.id)]
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+        ir.push(mut args, copied(k, b.pool[i]))
+    }
+    fresh_edge(mut w, k.block[int.widen(edge.target.id)], args)
+}
+
+fn copied_address(b: ir.Body, mut k: Copied, a: ir.AddressId, mut w: ir.Body) {
+    let row = b.addresses[int.widen(a.id)]
+    let start = list.len(w.steps)
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        ir.push(
+            mut w.steps,
+            match b.steps[i] {
+                ir.Index(v) => ir.Index(copied(k, v)),
+                ir.Element(v) => ir.Element(copied(k, v)),
+                ir.Byte(v) => ir.Byte(copied(k, v)),
+                step => step,
+            },
+        )
+    }
+    let base = match row.base {
+        ir.ValueBase(v) => ir.ValueBase(copied(k, v)),
+        ir.BaseAddress(x) => {
+            ir.BaseAddress(ir.AddressId(id: ir.narrow(k.address[int.widen(x.id)])))
+        }
+        other => other,
+    }
+    k.address[int.widen(a.id)] = list.len(w.addresses)
+    ir.push(mut w.addresses, ir.AddressRow(base: base, steps: pk_range(start, list.len(w.steps))))
+}
+
+// Copies a loop with what `settled` decides decided and what `g` moved before it gone. Its
+// head hands the count on to the loop itself where the loop would leave.
+fn copy_loop(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    g: Front,
+    settled: List[Option[bool]],
+    mut w: ir.Body,
+) {
+    let mut k = Copied(value: ir.empty_list(), address: ir.empty_list(), block: ir.empty_list())
+    pr_grow(mut k.value, int.widen(b.values))
+    pr_grow(mut k.address, list.len(b.addresses))
+    pr_grow(mut k.block, list.len(b.blocks))
+    for i in 0u64 .. list.len(q.blocks) {
+        k.block[q.blocks[i]] = list.len(w.blocks) + i
+    }
+    let gone = unneeded(b, q, g, settled)
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].params.start) .. ir.end(b.blocks[t].params) {
+            let v = fresh_value(mut w)
+            k.value[ir.value_name(b.pool[i])] = ir.value_name(v)
+        }
+    }
+    for v in 0u64 .. list.len(g.moved) {
+        if g.moved[v] != PR_NONE {
+            k.value[v] = g.moved[v]
+        } else if u.within[v] && k.value[v] == v {
+            k.value[v] = ir.value_name(fresh_value(mut w))
+        }
+    }
+    for t in q.blocks {
+        let block = b.blocks[t]
+        let start = list.len(w.insts)
+        for i in int.widen(block.insts.start) .. ir.end(block.insts) {
+            if gone[i] {
+                continue
+            }
+            let inst = copied_inst(b, mut k, b.insts[i], settled[i], mut w)
+            ir.push(mut w.insts, inst)
+            ir.push(mut w.origins, b.origins[i])
+        }
+        let end = list.len(w.insts)
+        let mut params: List[ir.ValueId] = ir.empty_list()
+        for i in int.widen(block.params.start) .. ir.end(block.params) {
+            ir.push(mut params, copied(k, b.pool[i]))
+        }
+        let ps = pk_pool(mut w, params)
+        let term = match block.term {
+            ir.Jump(e) => ir.Jump(copied_edge(b, k, e, mut w)),
+            ir.Branch(condition: v, yes: y, no: n) => {
+                let mut yes = y
+                let mut no = n
+                for side in [true, false] {
+                    let e = if side {
+                        y
+                    } else {
+                        n
+                    }
+                    let next = if t == q.head
+                        && !q.inside[int.widen(b.edges[int.widen(e.id)].target.id)] {
+                        fresh_edge(mut w, q.head, params)
+                    } else {
+                        copied_edge(b, k, e, mut w)
+                    }
+                    if side {
+                        yes = next
+                    } else {
+                        no = next
+                    }
+                }
+                ir.Branch(condition: copied(k, v), yes: yes, no: no)
+            }
+            ir.Switch(value: v, arms: arms, otherwise: o) => {
+                let from = list.len(w.arms)
+                let mut rows: List[ir.Arm] = ir.empty_list()
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    let edge = copied_edge(b, k, b.arms[i].edge, mut w)
+                    ir.push(mut rows, ir.Arm(key: b.arms[i].key, edge: edge))
+                }
+                for row in rows {
+                    ir.push(mut w.arms, row)
+                }
+                let other = copied_edge(b, k, o, mut w)
+                ir.Switch(
+                    value: copied(k, v),
+                    arms: pk_range(from, list.len(w.arms)),
+                    otherwise: other,
+                )
+            }
+            other => other,
+        }
+        ir.push(mut w.blocks, ir.Block(params: ps, insts: pk_range(start, end), term: term))
+        ir.push(mut w.raises, b.raises[t])
+    }
+}
+
+fn copied_inst(
+    b: ir.Body,
+    mut k: Copied,
+    inst: ir.Inst,
+    settled: Option[bool],
+    mut w: ir.Body,
+) -> ir.Inst {
+    match inst {
+        ir.Const(result: r, bits: bits) => ir.Const(result: copied(k, r), bits: bits),
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: fail) => {
+            let next = ir.Binary(
+                op: op,
+                ty: ty,
+                result: copied(k, r),
+                left: copied(k, l),
+                right: copied(k, x),
+                fail: fail,
+            )
+            if settled == None {
+                next
+            } else {
+                unchecked(next)
+            }
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => match settled {
+            Some(holds) => ir.Const(
+                result: copied(k, r),
+                bits: if holds {
+                    1
+                } else {
+                    0
+                },
+            ),
+            None => ir.Compare(
+                op: op,
+                ty: ty,
+                result: copied(k, r),
+                left: copied(k, l),
+                right: copied(k, x),
+            ),
+        },
+        ir.Place(address: a, fail: fail) => {
+            copied_address(b, mut k, a, mut w)
+            ir.Place(address: placed(k, a), fail: fail)
+        }
+        ir.Read(result: r, address: a) => ir.Read(result: copied(k, r), address: placed(k, a)),
+        ir.Locate(result: r, address: a) => ir.Locate(result: copied(k, r), address: placed(k, a)),
+        ir.Store(address: a, value: v) => ir.Store(address: placed(k, a), value: copied(k, v)),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let from = list.len(w.args)
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                ir.push(
+                    mut w.args,
+                    match b.args[i] {
+                        ir.ByValue(v) => ir.ByValue(copied(k, v)),
+                        ir.ByAddress(a) => ir.ByAddress(placed(k, a)),
+                    },
+                )
+            }
+            let mut results: List[ir.ValueId] = ir.empty_list()
+            for i in int.widen(row.results.start) .. ir.end(row.results) {
+                ir.push(mut results, copied(k, b.pool[i]))
+            }
+            let range = pk_pool(mut w, results)
+            ir.push(
+                mut w.calls,
+                ir.CallRow(
+                    callee: row.callee,
+                    args: pk_range(from, list.len(w.args)),
+                    results: range,
+                    fail: row.fail,
+                ),
+            )
+            ir.Call(call: ir.CallId(id: ir.narrow(list.len(w.calls) - 1)))
+        }
+        other => other,
+    }
+}
+
+fn placed(k: Copied, a: ir.AddressId) -> ir.AddressId {
+    ir.AddressId(id: ir.narrow(k.address[int.widen(a.id)]))
+}
+
+// The instructions a copy leaves out: those moved before it, and those that computed only
+// what they or settled comparisons read.
+fn unneeded(b: ir.Body, q: Turning, g: Front, settled: List[Option[bool]]) -> List[bool] {
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut count: List[u64] = ir.empty_list()
+    ir.fill(mut count, ir.names(b), 0)
+    for t in q.blocks {
+        ir.terminator_uses(b, t, mut uses)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Read(result: r, ..) | ir.Binary(result: r, ..) => {
+                    gone[i] = g.moved[ir.value_name(r)] != PR_NONE
+                }
+                _ => {}
+            }
+            let decided = match b.insts[i] {
+                ir.Compare(..) => settled[i] != None,
+                _ => false,
+            }
+            if !gone[i] && !decided {
+                ir.operands(b, b.insts[i], mut uses, mut defs)
+            }
+        }
+    }
+    for x in uses {
+        count[x] += 1
+    }
+    let mut left = list.len(q.blocks)
+    while left > 0 {
+        left -= 1
+        let r = b.blocks[q.blocks[left]].insts
+        let mut i = ir.end(r)
+        while i > int.widen(r.start) {
+            i -= 1
+            let pure = match b.insts[i] {
+                ir.Const(..) | ir.Read(..) | ir.Locate(..) | ir.Place(fail: None, ..) => true,
+                ir.Compare(..) => settled[i] == None,
+                ir.Binary(fail: fail, ..) => fail == None || settled[i] != None,
+                _ => false,
+            }
+            if gone[i] || !pure {
+                continue
+            }
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[i], mut uses, mut defs)
+            if count[defs[0]] != 0 {
+                continue
+            }
+            gone[i] = true
+            for x in uses {
+                count[x] -= 1
+            }
+        }
+    }
+    gone
+}

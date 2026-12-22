@@ -9,6 +9,9 @@ const HELD_WORDS: u64 = 32
 
 const HELD_BLOCKS: u64 = 512
 
+// Where a list keeps its elements, their count and its capacity.
+const LIST_BYTES: u64 = 24
+
 // `width` bytes of memory, `offset` past `root` and any `index`, and a value they match.
 // A root past the names is a frame slot.
 type HeldWord: plain {
@@ -17,6 +20,8 @@ type HeldWord: plain {
     offset: u64,
     width: u64,
     signed: bool,
+    // Reached through a lane or a byte, which only packed numbers are.
+    packed: bool,
     value: u64
 }
 
@@ -28,6 +33,12 @@ type Sums {
     private: List[bool],
     // The calls that touch no memory.
     quiet: List[bool],
+    // The addresses inside the elements of a list.
+    element: List[bool],
+    // The lists whose elements the body reaches.
+    list: List[bool],
+    // The parameters of the body.
+    given: List[bool],
     names: u64
 }
 
@@ -63,13 +74,122 @@ fn plain_sums(b: ir.Body) -> Sums {
     for row in b.calls {
         ir.push(mut quiet, quiet_call(b, row, names))
     }
-    Sums(
+    let mut s = Sums(
         root: take root,
         offset: take offset,
         private: take private,
         quiet: take quiet,
+        element: ir.empty_list(),
+        list: ir.empty_list(),
+        given: ir.empty_list(),
         names: ir.names(b),
     )
+    list_words(b, mut s)
+    s
+}
+
+// Finds the lists of a body by how it reaches their elements: a word read from the start of
+// an object, moved by a computed distance or used for a lane or a byte, is where a list keeps
+// its elements. No other object starts with an address that is ever moved.
+fn list_words(b: ir.Body, mut s: Sums) {
+    let n: u64 = int.widen(b.values)
+    ir.fill(mut s.element, n, false)
+    ir.fill(mut s.list, n, false)
+    ir.fill(mut s.given, n, false)
+    for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
+        s.given[ir.value_name(b.pool[i])] = true
+    }
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, n, PR_NONE)
+    for i in 0u64 .. list.len(b.insts) {
+        match b.insts[i] {
+            ir.Const(result: r, ..) | ir.Binary(result: r, ..) | ir.Read(result: r, ..) => {
+                def[ir.value_name(r)] = i
+            }
+            _ => {}
+        }
+    }
+    for row in b.addresses {
+        let ir.ValueBase(base) = row.base else {
+            continue
+        }
+        let mut moved = row.steps.len == 1 && packed_step(b.steps[int.widen(row.steps.start)])
+        let mut v = ir.value_name(base)
+        while let Some((left, by)) = moved_from(b, def, v) {
+            moved = moved || !is_constant(b, def, by)
+            v = left
+        }
+        if !moved || def[v] == PR_NONE {
+            continue
+        }
+        let ir.Read(address: a, ..) = b.insts[def[v]] else {
+            continue
+        }
+        if let Some(owner) = first_word_of(b, a) {
+            s.element[v] = true
+            s.list[owner] = true
+        }
+    }
+    for v in 0u64 .. n {
+        let mut at = v
+        while let Some((left, _)) = moved_from(b, def, at) {
+            at = left
+        }
+        s.element[v] = s.element[at]
+        // An address inside the elements is no list, whatever is stored there.
+        s.list[v] = s.list[v] && at == v && !s.element[v]
+    }
+}
+
+fn packed_step(step: ir.Step) -> bool {
+    match step {
+        ir.Byte(_) | ir.Lane(..) => true,
+        _ => false,
+    }
+}
+
+// The address a wrapping word addition moves, and the distance.
+fn moved_from(b: ir.Body, def: List[u64], v: u64) -> Option[(u64, u64)] {
+    if def[v] == PR_NONE {
+        return None
+    }
+    match b.insts[def[v]] {
+        ir.Binary(
+            op: op,
+            ty: ty,
+            left: l,
+            right: x,
+            fail: None,
+            ..,
+        ) if op == ir.Add && ty == ir.I64 => {
+            Some((ir.value_name(l), ir.value_name(x)))
+        }
+        _ => None,
+    }
+}
+
+fn is_constant(b: ir.Body, def: List[u64], v: u64) -> bool {
+    if def[v] == PR_NONE {
+        return false
+    }
+    match b.insts[def[v]] {
+        ir.Const(..) => true,
+        _ => false,
+    }
+}
+
+fn first_word_of(b: ir.Body, a: ir.AddressId) -> Option[u64] {
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return None
+    }
+    if row.steps.len == 0 {
+        return Some(ir.value_name(v))
+    }
+    if row.steps.len != 1 || b.steps[int.widen(row.steps.start)] != ir.Field(0) {
+        return None
+    }
+    Some(ir.value_name(v))
 }
 
 // The runtime operations besides the pure ones that work on words alone.
@@ -117,6 +237,7 @@ fn held_at(b: ir.Body, s: Sums, a: ir.AddressId) -> Option[HeldWord] {
         offset: 0,
         width: 8,
         signed: false,
+        packed: false,
         value: PR_NONE,
     )
     match row.base {
@@ -145,11 +266,13 @@ fn held_at(b: ir.Body, s: Sums, a: ir.AddressId) -> Option[HeldWord] {
             out.offset = int.wrapping_add(out.offset, int.widen(o))
             out.width = int.widen(width)
             out.signed = signed && width < 8
+            out.packed = true
         }
         ir.Byte(x) => {
             out.index = s.root[ir.value_name(x)]
             out.offset = int.wrapping_add(out.offset, s.offset[ir.value_name(x)])
             out.width = 1
+            out.packed = true
         }
         _ => return None,
     }
@@ -174,7 +297,23 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
     if x.root >= s.names && y.root >= s.names && whole_slot(x) && whole_slot(y) {
         return false
     }
-    !private_slot(s, x) && !private_slot(s, y)
+    !private_slot(s, x) && !private_slot(s, y) && !apart(s, x, y) && !apart(s, y, x)
+}
+
+// Whether `x` lies in the elements of a list, and `y` where no elements do: a list's own
+// words, a word that holds a list where `x` is a packed number, or one the caller lent,
+// whose elements the body can't also reach.
+fn apart(s: Sums, x: HeldWord, y: HeldWord) -> bool {
+    if x.root >= list.len(s.element) || !s.element[x.root] || y.root >= list.len(s.list) {
+        return false
+    }
+    if y.packed || y.width != 8 {
+        return false
+    }
+    if s.list[y.root] {
+        return y.offset < LIST_BYTES
+    }
+    y.value < list.len(s.list) && s.list[y.value] && (x.packed || s.given[y.root])
 }
 
 fn whole_slot(x: HeldWord) -> bool {
