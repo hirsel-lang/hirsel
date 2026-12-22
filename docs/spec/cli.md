@@ -716,6 +716,11 @@ behind the generated bindings to `FILE` from the same build; see
 [Generated client bindings](sdk.md).
 `vendor --archive FILE` writes one file in place of the directory.
 
+`hirsel build -o PATH` creates the missing parent directories of `PATH` and replaces the
+file there in one step. A relative `PATH` stays under the working directory: one that
+leaves it through `..` is refused with `hirsel: cannot write PATH`. An absolute `PATH`
+may name any directory you can write.
+
 ## Output kinds
 
 The standalone compiler uses Direct for development and release. Direct always applies its
