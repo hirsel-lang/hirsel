@@ -78,6 +78,11 @@ Wall time is read from the monotonic clock. Counted commands run without address
 randomization and, on a processor with two kinds of core, on its performance
 cores. A counter that did not run for the whole command fails the row.
 
+For compile workloads, a restored executable has no definition or reachability count.
+The compiler can also report a null instruction count for an unmeasured phase. A row
+that requests one of those unavailable counts reports `UNMET`. A reported zero remains
+a measurement. A missing field or malformed count fails the row.
+
 ### Prepare and measure apart
 
 ```sh
