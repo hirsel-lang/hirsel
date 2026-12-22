@@ -1,0 +1,299 @@
+type Host: send {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    tel: Telemetry,
+}
+
+type Live {
+    job: Task[Result[runner.Ended, runner.StartError]],
+    stop: Sender[()],
+    dialer: Option[std.wsock.Dialer],
+    status: Latest[runner.Status],
+    socket: std.wsock.Config,
+}
+
+type Config = runner.PlaceConfig[(), Rows, (), ()]
+
+fn operate(
+    take args: (Config, Receiver[()], Latest[runner.Status], Sender[Receiver[runner.Phase]]),
+) -> Result[runner.Ended, runner.StartError] waits {
+    let (take cfg, take stop, status, take watching) = take args
+    runner.operate(take cfg, take stop, status, Some(take watching))
+}
+
+fn start(
+    h: Host,
+    dir: Dir,
+    reopen: bool,
+    local: bool,
+    room: u64,
+) -> Result[Live, runner.StartError] waits {
+    let (take listen, take dialing): (runner.Listen, Option[Inbox[std.wsock.Dialer]]) = if local {
+        let (take listener, take inbox) = result.unwrap(runner.local_listen())
+        (take listener, Some(take inbox))
+    } else {
+        (Network(std.net.localhost(0)), None)
+    }
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(1048576)
+    sizes.checkpoint_bytes = Some(4194304)
+    sizes.pack_bytes = Some(512)
+    sizes.group_bytes = Some(1048576)
+    sizes.group_commits = Some(2u32)
+    let mut session = runner.wire_defaults(65536, std.http_origin.native_origin())
+    session.n_pool = 4194304
+    let socket = clone(session.socket)
+    let config: Config = runner.PlaceConfig(
+        backing: runner.disk_backing(dir),
+        sizes: take sizes,
+        selection: if reopen {
+            Reopen
+        } else {
+            Current(0u64)
+        },
+        place: code.describe(register),
+        n_place: room,
+        schema: code.describe(schema),
+        session: take session,
+        max_sessions: 2,
+        proxies: [],
+        publisher_bytes: Some(1048576),
+        listen: take listen,
+        net: h.net,
+        tasks: h.tasks,
+        clock: h.clock,
+        random: h.random,
+        telemetry: h.tel,
+        stop: runner.Stop(lag_ms: 0, grace_ms: 5000),
+        wire: None,
+        grants: None,
+        triggers: None,
+        idle: None,
+        http: None,
+        members: None,
+    )
+    let need = runner.operate_task_bytes(config)? + 67108864u64
+    let status = result.unwrap(runner.status_root())
+    let (stop, ending): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        watch,
+        events,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
+    let job = task.spawn(
+        h.tasks,
+        bytes need,
+        (take config, take ending, latest.handle(status), take watch),
+        operate,
+    )
+    if let Ok(take phases) = channel.receive(events) {
+        while let Ok(phase) = channel.receive(phases) {
+            if let Ready = phase {
+                let dialer = match take dialing {
+                    Some(take inbox) => Some(result.unwrap(conn.receive(inbox))),
+                    None => None,
+                }
+                return Ok(Live(take job, take stop, take dialer, take status, take socket))
+            }
+        }
+    }
+    let Ok(Error(take why)) = task.join(take job) else {
+        fail("Place exited before Ready")
+    }
+    Error(take why)
+}
+
+fn open(h: Host, dir: Dir, reopen: bool, local: bool) -> Live waits {
+    match start(h, dir, reopen, local, 262144) {
+        Ok(take f) => take f,
+        Error(why) => fail(runner.start_text(why)),
+    }
+}
+
+fn dial(h: Host, f: Live) -> runner.wire_client.Conn waits {
+    let keys = result.unwrap(runner.fixture.entry_keys(code.describe(register)))
+    let budget = runner.client.worker_cost(SocketWorkers)
+    match f.dialer {
+        Some(
+            d,
+        ) => result
+            .unwrap(runner.wire_client.connect_dial(
+            h.tasks,
+            budget,
+            std.wsock.copy_dialer(d),
+            h.clock,
+            h.random,
+            keys,
+            None,
+            f.socket,
+        )),
+        None => {
+            let Some(addr) = latest.read(f.status).addr else {
+                fail("missing listener address")
+            }
+            result
+                .unwrap(runner.wire_client.connect_for(
+                h.tasks,
+                budget,
+                h.net,
+                addr,
+                h.clock,
+                h.random,
+                keys,
+                None,
+                f.socket,
+                5000,
+                0xffffffffffffffffu64,
+            ))
+        },
+    }
+}
+
+fn submit(c: runner.wire_client.Conn, pos: u64, take request: Request) waits {
+    let codec: std.codec.Codec[Request] = std.codec.of()
+    let mut arg: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut arg, request))
+    runner.wire_client.send_call(c, c.stream, pos, 0, 5000, take arg)
+}
+
+fn observed(
+    c: runner.wire_client.Conn,
+    pos: u64,
+    take request: Request,
+) -> (Option[Bytes], Bytes) waits {
+    submit(c, pos, take request)
+    loop {
+        let frame = result.unwrap(runner.wire_client.next(c))
+        if let Batch(_, _, _, _, done, _, _, _, _) = frame {
+            for reply in done {
+                assert(reply.p == pos)
+                let Returned(data) = reply.outcome else {
+                    fail("missing transaction result")
+                }
+                let codec: std.codec.Codec[Result[Option[Bytes], ()]] = std.codec.of()
+                let result = result.unwrap(result.unwrap(std.codec.decode(codec, data)))
+                return (take result, clone(data))
+            }
+        }
+    }
+}
+
+fn call(
+    c: runner.wire_client.Conn,
+    pos: u64,
+    take request: Request,
+    want: Option[Bytes],
+) -> Bytes waits {
+    let (got, take raw) = observed(c, pos, take request)
+    assert(got == want)
+    take raw
+}
+
+fn finish(take f: Live, cancel: bool) waits {
+    let Live(job: take job, stop: take stop, dialer: take dialer, status: take status, ..) = take f
+    if cancel {
+        let Error(Cancelled(_)) = task.cancel_join(take job) else {
+            fail("expected cancellation")
+        }
+    } else {
+        result.unwrap(channel.send(stop, ()))
+        match task.join(take job) {
+            Ok(Ok(Stopped(None))) => (),
+            Ok(Ok(Forced(n))) => fail("forced stop with \(n) abandoned"),
+            Ok(Error(why)) => fail(runner.start_text(why)),
+            _ => fail("expected clean stop"),
+        }
+    }
+    drop(take dialer)
+    drop(take stop)
+    drop(take status)
+}
+
+fn interrupt(h: Host, dir: Dir) waits {
+    let f = open(h, dir, true, true)
+    let id = latest.read(f.status).store_id
+    let c = dial(h, f)
+    let _ = call(c, 0, Put(10, b"acknowledged"), None)
+    submit(c, 1, Put(11, b"pending"))
+    finish(take f, true)
+    let _ = runner.wire_client.close(take c)
+    let again = open(h, dir, true, true)
+    assert(latest.read(again.status).store_id == id)
+    let resumed = dial(h, again)
+    let _ = call(resumed, 0, Get(10), Some(b"acknowledged"))
+    let (maybe, _) = observed(resumed, 1, Get(11))
+    assert(maybe == None || maybe == Some(b"pending"))
+    let _ = runner.wire_client.close(take resumed)
+    finish(take again, false)
+}
+
+fn exercise(h: Host, dir: Dir, local: bool) -> List[Bytes] waits {
+    let f = open(h, dir, false, local)
+    let id = latest.read(f.status).store_id
+    let c = dial(h, f)
+    let put = call(c, 0, Put(100, b"alpha"), None)
+    let get = call(c, 1, Get(100), Some(b"alpha"))
+    let missing = call(c, 2, Get(999), None)
+    let _ = call(c, 3, Put(2, b"beta"), None)
+    let _ = runner.wire_client.close(take c)
+    finish(take f, false)
+    let again = open(h, dir, true, local)
+    assert(latest.read(again.status).store_id == id)
+    let resumed = dial(h, again)
+    assert(call(resumed, 0, Get(100), Some(b"alpha")) == get)
+    let _ = call(resumed, 1, Get(2), Some(b"beta"))
+    assert(call(resumed, 2, Get(999), None) == missing)
+    let _ = runner.wire_client.close(take resumed)
+    finish(take again, false)
+    [take put, take get, take missing]
+}
+
+fn corrupt(dir: Dir) waits {
+    let mut walker = std.dir.walk(dir, None)
+    let mut changed = false
+    while let Some(entry) = result.unwrap(std.dir.next(mut walker)) {
+        if let File = entry.kind {
+            let n = result.unwrap(std.dir.stat(dir, entry.name)).size
+            if n > 0 {
+                result.unwrap(std.file.write(dir, entry.name, list.filled(n, 255u8)))
+                changed = true
+            }
+        }
+    }
+    assert(changed)
+}
+
+@test
+fn frame_outcomes_survive_reopen(
+    parent: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    net: Net,
+    tel: Telemetry,
+) waits {
+    let h = Host(tasks, clock, random, net, tel)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut name))
+    let local = result.unwrap(std.dir.create_dir_all(root, "local"))
+    let remote = result.unwrap(std.dir.create_dir_all(root, "tcp"))
+    let a = exercise(h, local, true)
+    let b = exercise(h, remote, false)
+    assert(a == b)
+    interrupt(h, local)
+    match start(h, local, true, true, 1) {
+        Error(Full(cap)) => assert(cap.requested > cap.available),
+        Error(Open(Place(GrantFull(cap)))) => assert(cap.requested > cap.available),
+        Error(Open(Place(Full(cap)))) => assert(cap.requested > cap.available),
+        Error(why) => fail(runner.start_text(why)),
+        _ => fail("underfunded registration must refuse startup"),
+    }
+    corrupt(local)
+    match start(h, local, true, true, 262144) {
+        Error(Open(Store(Corrupt(_)))) => (),
+        Error(why) => fail(runner.start_text(why)),
+        _ => fail("corrupt store must refuse startup"),
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+}
