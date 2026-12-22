@@ -62,6 +62,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [direct-symbols](direct_symbols.hirsel) | Audit the [measured Linux Direct image](#measured-linux-direct-image) with GNU readelf. |
 | [archives](inventory.hirsel) | Link static hooks, check slots, observers and worker timing, run `symbols` and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). |
 | [programs](programs.hirsel) | Link bare and native object probes, then build and run each program in development and release builds. Check exit status, diagnostics and output. |
+| [direct-crypto](direct.hirsel) | Check P-256, Ed25519 and ML-DSA-65 signing, key agreement and HMAC against published vectors. Pass `x86_64`. |
 | [rsa-fuzz, rsa-fault](direct_rsa.hirsel) | [Compare the RSA signer with OpenSSL 3.5.5](../hirsel-direct-shells/README.md#rsa-signer-checks) and inject faults into it. |
 | [recipes](programs.hirsel) | Build programs through `--emit recipe` and `build --recipe`, then check their exit status. [moves](../hirsel-rt-kernel/tests/programs/moves.hirsel) reuses freed buffers, so a value freed twice fails it. [cleanup](../hirsel-rt-kernel/tests/programs/cleanup.hirsel) checks that a failed finalizer leaves no owner behind. |
 | [host](../hirsel-rt-host/ABI.md) | Linux file, network, process and cgroup operations. Only ENOSYS and EPERM skip the io_uring probe. |

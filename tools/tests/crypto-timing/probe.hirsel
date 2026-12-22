@@ -1,0 +1,857 @@
+// Times the shipped crypto kernels on two interleaved classes of input. Compile this after
+// the Direct `capabilities` unit, whose private functions it calls, and link it with the
+// other Direct objects. main.hirsel names every cell and tests its samples.
+//
+// Usage: FIRST LAST PERCENT < concatenated PKCS#8 RSA keys
+//
+// It runs the two control operations, then those from FIRST to LAST, with the given share of
+// each sample count.
+//
+// Output is little-endian: for each cell a tag, the cell, its sample count, zero, then
+// 32-bit samples of nanoseconds with the class in the top bit. A record for cell 2^64 - 1
+// counts the cells and ends the stream.
+const timing_tag: Inline[u64, 1] = [0x31676e696d6974]
+
+const timing_nonce: Inline[u64, 2] = [0x0706050403020100, 0x0b0a0908]
+
+const p384_last: Inline[
+    u64,
+    6,
+] = [
+    0xecec196accc52972,
+    0x581a0db248b0a77a,
+    0xc7634d81f4372ddf,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+    0xffffffffffffffff,
+]
+
+// Keys on the input, grouped by modulus size. A document takes 2560 bytes and a length.
+type TimingKeys {
+    docs: u64,
+    count: u64,
+    pool: u64,
+    labels: u64,
+    base: u64,
+    entry: u64,
+    out: u64,
+    samples: u64,
+    pair: u64
+}
+
+@private_kernel
+fn timing_require(ok: bool, code: i32) noalloc {
+    if !ok {
+        c_void._exit(code)
+    }
+}
+
+@private_kernel
+fn timing_random(out: u64, n: u64) noalloc {
+    timing_require(draw(out, n), 3i32)
+}
+
+// The dialect has no division.
+@private_kernel
+fn timing_divide(n: u64, by: u64) -> u64 noalloc {
+    let mut q = 0
+    let mut r = 0
+    let mut i = 64
+    while i > 0 {
+        i = i - 1
+        r = (r << 1) | ((n >> i) & 1)
+        if r >= by {
+            r = r - by
+            q = q | (1 << i)
+        }
+    }
+    q
+}
+
+@private_kernel
+fn timing_rest(n: u64, by: u64) -> u64 noalloc {
+    n - by * timing_divide(n, by)
+}
+
+@private_kernel
+fn timing_pages(n: u64) -> u64 noalloc {
+    let p = rt.syscall(9, 0, n, 3, 0x8022, 0xffffffffffffffff, 0)
+    timing_require(rt.sys_errno(p) == 0, 4i32)
+    p
+}
+
+@private_kernel
+fn timing_write(data: u64, n: u64) noalloc {
+    let mut at = 0
+    while at < n {
+        let count = c.hirsel_core_host_write(1, data + at, n - at)
+        timing_require(count != 0 && count <= n - at, 5i32)
+        at = at + count
+    }
+}
+
+@private_kernel
+fn timing_now(ts: u64) -> u64 noalloc {
+    let read = c.hirsel_core_host_clock_gettime(4, ts)
+    rt.load64(ts) * 1000000000 + rt.load64(ts + 8)
+}
+
+@private_kernel
+fn timing_fill(out: u64, n: u64, byte: u64) noalloc {
+    let mut i = 0
+    while i < n {
+        rt.store8(out + i, byte)
+        i = i + 1
+    }
+}
+
+// Bytes of the secret, which starts an entry.
+@private_kernel
+fn timing_secret(op: u64) -> u64 noalloc {
+    if op == 1 {
+        32
+    } else if op >= 2 && op <= 4 {
+        16
+    } else if op == 17 {
+        64
+    } else if op == 21 || op == 22 {
+        48
+    } else {
+        32
+    }
+}
+
+// Offset of the public input.
+@private_kernel
+fn timing_input(op: u64) -> u64 noalloc {
+    if op == 17 {
+        96
+    } else if op == 23 {
+        2400
+    } else if op >= 24 {
+        1824
+    } else {
+        64
+    }
+}
+
+@private_kernel
+fn timing_input_size(op: u64) -> u64 noalloc {
+    if op < 2 {
+        0
+    } else if op <= 12 {
+        256
+    } else if op == 13 {
+        256
+    } else if op == 22 || op == 19 {
+        97
+    } else if op == 23 {
+        1088
+    } else if op >= 27 && op < 33 {
+        512
+    } else {
+        32
+    }
+}
+
+// The whole entry, a multiple of 64 bytes.
+@private_kernel
+fn timing_size(op: u64) -> u64 noalloc {
+    if op >= 33 {
+        2624
+    } else {
+        (timing_input(op) + timing_input_size(op) + 16 + 63) & 0xffffffffffffffc0
+    }
+}
+
+@private_kernel
+fn timing_samples(op: u64) -> u64 noalloc {
+    if op == 1 {
+        200000
+    } else if op == 0 || op == 13 {
+        2000000
+    } else if op <= 12 {
+        let portable = op == 2 || op == 5 || op == 8
+        if portable {
+            1000000
+        } else {
+            4000000
+        }
+    } else if op == 19 || op == 14 || op == 21 {
+        500000
+    } else if op <= 20 {
+        1000000
+    } else if op == 22 {
+        200000
+    } else if op >= 33 {
+        600000
+    } else {
+        let bits = timing_rest(op, 3)
+        if op == 23 || bits == 0 {
+            200000
+        } else if bits == 1 {
+            100000
+        } else {
+            40000
+        }
+    }
+}
+
+// The kinds of cell an operation has, one bit each: 0 is a fixed or random secret, 1 a light
+// or heavy one, 2 an edge case or random and 3 a fixed or random public input.
+@private_kernel
+fn timing_kinds(op: u64) -> u64 noalloc {
+    if op == 0 {
+        1
+    } else if op == 1 {
+        3
+    } else if op >= 8 && op <= 10 || op == 12 {
+        13
+    } else if op <= 13 {
+        15
+    } else if op == 15 || op == 16 {
+        3
+    } else if op == 17 {
+        11
+    } else if op == 18 || op == 21 {
+        7
+    } else if op <= 23 {
+        15
+    } else if op < 27 {
+        9
+    } else if op < 30 {
+        4
+    } else if op < 33 {
+        7
+    } else {
+        1
+    }
+}
+
+@private_kernel
+fn timing_scalar(op: u64, k: u64) noalloc {
+    let mut ok = false
+    while !ok {
+        if op < 21 {
+            timing_random(k, 32)
+            ok = p256_scalar(k)
+        } else {
+            timing_random(k, 48)
+            ok = p384_scalar(k)
+        }
+    }
+}
+
+@private_kernel
+fn timing_peer(op: u64, e: u64) noalloc {
+    let k = rt.stack_alloc(48, 8)
+    timing_scalar(op, k)
+    if op == 19 {
+        p256_public(k, e + 64)
+    } else {
+        p384_public(k, e + 64)
+    }
+}
+
+// 768 coefficients of 11 random bits.
+@private_kernel
+fn timing_lattice(out: u64) noalloc {
+    timing_random(out, 1152)
+    let mut i = 1
+    while i < 1152 {
+        rt.store8(out + i, rt.load8(out + i) & 0x77)
+        i = i + 3
+    }
+    i = 2
+    while i < 1152 {
+        rt.store8(out + i, rt.load8(out + i) & 0x7f)
+        i = i + 3
+    }
+}
+
+@private_kernel
+fn timing_encapsulate(e: u64) noalloc {
+    let m = rt.stack_alloc(64, 8)
+    timing_random(m, 32)
+    timing_require(c.hirsel_core_mlkem768_encaps(e + 1152, m, e + 2400, m + 32) == 1, 6i32)
+}
+
+@private_kernel
+fn timing_bits(op: u64) -> u64 noalloc {
+    2048 + 1024 * (timing_rest(op, 3))
+}
+
+@private_kernel
+fn timing_shape(a: u64, b: u64) -> bool noalloc {
+    let x = rt.stack_alloc(144, 8)
+    let y = rt.stack_alloc(144, 8)
+    let mut same = rt.load64(a + 2560) == rt.load64(b + 2560)
+        && rsa_document(a, rt.load64(a + 2560), x)
+        && rsa_document(b, rt.load64(b + 2560), y)
+    let mut i = 0
+    while same && i < 144 {
+        same = rt.load64(x + i) - a == rt.load64(y + i) - b
+        i = i + 8
+    }
+    same
+}
+
+// Whether key `i` has the operation's modulus size and, for loading, the DER lengths of `like`.
+@private_kernel
+fn timing_usable(t: u64, op: u64, i: u64, like: u64) -> bool noalloc {
+    let doc = rt.borrow(TimingKeys, t).docs + 2568 * i
+    let spans = rt.stack_alloc(144, 8)
+    rsa_document(doc, rt.load64(doc + 2560), spans)
+        && 8 * (rt.load64(spans + 8) - rt.load64(spans)) == timing_bits(op)
+        && (op < 33 || timing_shape(doc, rt.borrow(TimingKeys, t).docs + 2568 * like))
+}
+
+// A key the operation can use. For loading it is the one whose DER lengths most others share,
+// since loading may depend on those lengths. Six usable keys are the least it accepts.
+@private_kernel
+fn timing_model(t: u64, op: u64) -> u64 noalloc {
+    let n = rt.borrow(TimingKeys, t).count
+    let mut best = 0
+    let mut most = 0
+    let mut i = 0
+    while i < n {
+        let mut count = 0
+        let mut j = 0
+        while j < n {
+            if timing_usable(t, op, j, i) {
+                count = count + 1
+            }
+            j = j + 1
+        }
+        if count > most {
+            most = count
+            best = i
+        }
+        i = i + 1
+    }
+    timing_require(most >= 6, 7i32)
+    best
+}
+
+@private_kernel
+fn timing_key(t: u64, op: u64, e: u64, model: u64) noalloc {
+    let n = rt.borrow(TimingKeys, t).count
+    let mut found = false
+    while !found {
+        let pick = rt.stack_alloc(8, 8)
+        timing_random(pick, 8)
+        let i = timing_rest(rt.load64(pick), n)
+        found = timing_usable(t, op, i, model)
+        let doc = rt.borrow(TimingKeys, t).docs + 2568 * i
+        if found && op >= 33 {
+            rt.copy(e, doc, 2568)
+        } else if found {
+            timing_require(rsa_load(doc, rt.load64(doc + 2560), e), 8i32)
+        }
+    }
+}
+
+// A value below the modulus.
+@private_kernel
+fn timing_residue(e: u64) noalloc {
+    let size = rt.borrow(RsaKey, e).size
+    rt.zero(e + 1824, 512)
+    timing_random(e + 1824, size)
+    rt.store8(e + 1823 + size, rt.load8(e + 1823 + size) & 127)
+}
+
+@private_kernel
+fn timing_base(t: u64, op: u64, e: u64, model: u64) noalloc {
+    rt.zero(e, timing_size(op))
+    if op >= 24 {
+        timing_key(t, op, e, model)
+        if op < 27 {
+            timing_random(e + 1824, 32)
+        } else if op < 33 {
+            timing_residue(e)
+        }
+    } else if op == 23 {
+        let work = rt.stack_alloc(1248, 8)
+        timing_random(work, 64)
+        c_void.hirsel_core_mlkem768_keygen(work, work + 64, e)
+        timing_encapsulate(e)
+    } else {
+        timing_random(e, timing_secret(op))
+        if op >= 18 {
+            timing_scalar(op, e)
+        }
+        if op == 19 || op == 22 {
+            timing_peer(op, e)
+        } else {
+            timing_random(e + timing_input(op), timing_input_size(op))
+        }
+    }
+}
+
+@private_kernel
+fn timing_pick(n: u64) -> u64 noalloc {
+    let p = rt.stack_alloc(8, 8)
+    timing_random(p, 8)
+    timing_rest(rt.load64(p), n)
+}
+
+// Values at the ends and the middle of a scalar range.
+@private_kernel
+fn timing_edge_scalar(op: u64, e: u64) noalloc {
+    let n = if op < 21 {
+        32
+    } else {
+        48
+    }
+    let pick = timing_pick(4)
+    if pick < 2 {
+        rt.zero(e, n)
+        rt.store64(e, pick + 1)
+    } else {
+        if n == 32 {
+            rt.copy(e, rt.global(p256_order), 32)
+            rt.store64(e, rt.load64(e) - 1)
+        } else {
+            rt.copy(e, rt.global(p384_last), 48)
+        }
+        if pick == 3 {
+            rt.store64(e, rt.load64(e) - 1)
+        }
+    }
+}
+
+@private_kernel
+fn timing_edge(op: u64, class: u64, e: u64) noalloc {
+    let input = e + timing_input(op)
+    if op >= 8 && op <= 10 || op == 12 {
+        // The first or the last byte of the tag is wrong.
+        let at = input + 256 + 15 * class
+        rt.store8(at, rt.load8(at) ^ 1)
+    } else if op <= 13 {
+        timing_fill(input, 256, 255 * class)
+    } else if op == 14 {
+        if class == 1 {
+            timing_random(input, 32)
+        } else {
+            // 2^255 - 1 to 2^255 - 4 and 2 to 5 are not reduced or have one limb.
+            let pick = timing_pick(8)
+            timing_fill(input, 32, 255 * (pick & 1))
+            let low = if (pick & 1) == 1 {
+                255 - (pick >> 1)
+            } else {
+                2 + (pick >> 1)
+            }
+            rt.store8(input, low)
+            rt.store8(input + 31, rt.load8(input + 31) & 127)
+        }
+    } else if op <= 22 {
+        if class == 1 {
+            timing_scalar(op, e)
+        } else {
+            timing_edge_scalar(op, e)
+        }
+    } else if op == 23 {
+        timing_encapsulate(e)
+        if class == 1 {
+            let at = input + timing_pick(1088)
+            rt.store8(at, rt.load8(at) ^ 1)
+        }
+    } else if op < 30 {
+        if class == 1 {
+            timing_residue(e)
+        } else {
+            // 0, 1, n - 1, p and q.
+            let pick = timing_pick(5)
+            rt.zero(input, 512)
+            if pick == 1 {
+                rt.store64(input, 1)
+            } else if pick == 2 {
+                rt.copy(input, e + 32, 512)
+                rt.store64(input, rt.load64(input) - 1)
+            } else if pick > 2 {
+                rt.copy(input, e + 544 + 256 * (pick - 3), 256)
+            }
+        }
+    } else {
+        // An odd modulus with every bit set, or three.
+        let half = rt.borrow(RsaKey, e).half
+        timing_fill(e + 544, half, 255 * (1 - class))
+        if class == 1 {
+            rt.store8(e + 544, 1)
+            rt.store8(e + 543 + half, 192)
+        }
+    }
+}
+
+@private_kernel
+fn timing_extreme(op: u64, class: u64, e: u64) noalloc {
+    if op == 23 {
+        let mut i = 0
+        while i < 1152 {
+            rt.store8(e + i, 255 * class)
+            rt.store8(e + i + 1, 0x77 * class)
+            rt.store8(e + i + 2, 0x7f * class)
+            i = i + 3
+        }
+    } else if op >= 30 {
+        timing_fill(e + 1056, rt.borrow(RsaKey, e).half, 255 * class)
+    } else {
+        let n = timing_secret(op)
+        timing_fill(e, n, 255 * class)
+        if op >= 18 && class == 0 {
+            rt.store64(e, 1)
+        } else if op >= 18 {
+            rt.store8(e + n - 1, 127)
+        }
+    }
+}
+
+// Give a copy of the base entry the property of its class.
+@private_kernel
+fn timing_vary(t: u64, op: u64, kind: u64, class: u64, e: u64, model: u64) noalloc {
+    if kind == 1 {
+        timing_extreme(op, class, e)
+    } else if kind == 0 && (class == 1 || op == 0) {
+        if op == 23 {
+            timing_lattice(e)
+        } else if op >= 30 && op < 33 {
+            timing_random(e + 1056, rt.borrow(RsaKey, e).half)
+        } else if op >= 24 {
+            timing_key(t, op, e, model)
+        } else if op >= 18 {
+            timing_scalar(op, e)
+        } else {
+            timing_random(e, timing_secret(op))
+        }
+    } else if kind == 3 && class == 1 {
+        if op == 23 {
+            timing_encapsulate(e)
+        } else if op == 19 || op == 22 {
+            timing_peer(op, e)
+        } else {
+            timing_random(e + timing_input(op), timing_input_size(op))
+        }
+    }
+    if op == 17 {
+        rt.store8(e, rt.load8(e) & 248)
+        rt.store8(e + 31, (rt.load8(e + 31) & 63) | 64)
+    } else if op >= 8 && op <= 10 || op == 12 {
+        let suite = if op == 12 {
+            2
+        } else {
+            1
+        }
+        let sealed = rt.stack_alloc(272, 8)
+        let ok = crypt_body(
+            true,
+            suite,
+            e,
+            rt.global(timing_nonce),
+            rt.global(timing_nonce),
+            12,
+            0,
+            0,
+            e + 64,
+            256,
+            sealed,
+        )
+        timing_require(ok, 9i32)
+        rt.copy(e + 64, sealed, 272)
+    }
+    if kind == 2 {
+        timing_edge(op, class, e)
+    }
+}
+
+// The positive controls: a comparison that stops at the first difference and an
+// exponentiation that multiplies only for set bits.
+@private_kernel
+fn timing_leak(e: u64, kind: u64, base: u64) -> u64 noalloc {
+    if kind == 0 {
+        let mut i = 0
+        while i < 32 && rt.load8(e + i) == rt.load8(base + i) {
+            i = i + 1
+        }
+        1 | i
+    } else {
+        let mut x = 3
+        let mut bits = rt.load64(e)
+        let mut i = 0
+        while i < 64 {
+            x = x * x
+            if (bits & 1) == 1 {
+                x = x * 5
+            }
+            bits = bits >> 1
+            i = i + 1
+        }
+        1 | x
+    }
+}
+
+@private_kernel
+fn timing_aead(op: u64, e: u64, out: u64) -> bool noalloc {
+    let nonce = rt.global(timing_nonce)
+    if op >= 11 {
+        crypt_body(op == 11, 2, e, nonce, nonce, 12, 0, 0, e + 64, 256, out)
+    } else {
+        let mode = timing_rest(op - 2, 3)
+        let suite = if op < 5 {
+            0
+        } else {
+            1
+        }
+        let enc = op < 8
+        let keys = rt.stack_alloc(976, 8)
+        gcm_prepare(suite, e, keys, mode)
+        let ok = if mode == 2 {
+            wide_record(enc, keys, nonce, nonce, 12, 0, 0, e + 64, 256, out)
+        } else {
+            authenticated_cipher(
+                enc,
+                mode,
+                suite,
+                e,
+                keys,
+                nonce,
+                nonce,
+                12,
+                0,
+                0,
+                e + 64,
+                256,
+                out,
+            )
+        }
+        if !ok {
+            rt.wipe(out, 256)
+        }
+        rt.wipe(keys, 976)
+        ok
+    }
+}
+
+@private_kernel
+fn timing_run(op: u64, kind: u64, e: u64, out: u64, base: u64) -> bool noalloc {
+    if op == 0 || op == 13 {
+        hmac(32, e, 32, e + 64, 256, out)
+    } else if op == 1 {
+        timing_leak(e, kind, base) != 0
+    } else if op <= 12 {
+        timing_aead(op, e, out)
+    } else if op == 14 {
+        hirsel_core_x25519(e, e + 64, out) != 0
+    } else if op == 15 {
+        hirsel_core_x25519_public(e, out)
+        true
+    } else if op == 16 {
+        ed_expand(e, out)
+    } else if op == 17 {
+        ed_sign(e, e + 96, 32, out)
+    } else if op == 18 {
+        p256_public(e, out)
+        true
+    } else if op == 19 {
+        p256_agree(e, e + 64, out)
+    } else if op == 20 {
+        p256_sign(e, e + 64, 32, out, false)
+        true
+    } else if op == 21 {
+        p384_public(e, out)
+        true
+    } else if op == 22 {
+        p384_agree(e, e + 64, out)
+    } else if op == 23 {
+        c.hirsel_core_mlkem768_decaps(e, e + 2400, out) == 1
+    } else if op < 27 {
+        rsa_sign(e, 0, e + 1824, 32, out)
+    } else if op < 30 {
+        rsa_private(e, e + 1824, out)
+    } else if op < 33 {
+        let arena = rt.stack_alloc(6784, 32)
+        let field = rt.stack_alloc(bytes[RsaField], 8)
+        rsa_half(field, arena, e, e + 544, e + 1056, e + 1824)
+        true
+    } else {
+        rsa_load(e, rt.load64(e + 2560), out)
+    }
+}
+
+@private_kernel
+fn timing_cell(t: u64, op: u64, kind: u64, count: u64) noalloc {
+    let s = rt.borrow(TimingKeys, t)
+    let head = rt.stack_alloc(32, 8)
+    rt.store64(head, rt.load64(rt.global(timing_tag)))
+    rt.store64(head + 8, 8 * op + kind)
+    rt.store64(head + 16, count)
+    rt.store64(head + 24, 0)
+    timing_write(head, 32)
+    let size = timing_size(op)
+    let slots = if op >= 24 {
+        32
+    } else {
+        256
+    }
+    let model = if op >= 24 && count != 0 {
+        timing_model(t, op)
+    } else {
+        0
+    }
+    if count != 0 {
+        timing_base(t, op, s.base, model)
+    }
+    let expected = !(kind == 2 && (op >= 8 && op <= 10 || op == 12))
+    let ts = rt.stack_alloc(16, 8)
+    let mut at = 0
+    while at < count {
+        // Every sample has its own coin toss and data. Timing a slot twice would tie samples
+        // together, and t would then pass the limit for equal classes.
+        timing_random(s.labels, slots)
+        let mut i = 0
+        while i < slots {
+            // Prepare both classes and select by mask. Work done for one class only would
+            // leave its samples a different cache.
+            rt.copy(s.pair, s.base, size)
+            rt.copy(s.pair + 8192, s.base, size)
+            timing_vary(t, op, kind, 0, s.pair, model)
+            timing_vary(t, op, kind, 1, s.pair + 8192, model)
+            let mask = 0 - (rt.load8(s.labels + i) & 1)
+            let mut word = 0
+            while word < size {
+                let a = rt.load64(s.pair + word)
+                let b = rt.load64(s.pair + 8192 + word)
+                rt.store64(s.pool + size * i + word, a ^ ((a ^ b) & mask))
+                word = word + 8
+            }
+            i = i + 1
+        }
+        let n = if count - at < slots {
+            count - at
+        } else {
+            slots
+        }
+        i = 0
+        while i < n {
+            rt.copy(s.entry, s.pool + size * i, size)
+            let start = timing_now(ts)
+            let ok = timing_run(op, kind, s.entry, s.out, s.base)
+            let took = timing_now(ts) - start
+            timing_require(ok == expected, 10i32)
+            let ns = if took > 0x7fffffff {
+                0x7fffffff
+            } else {
+                took
+            }
+            rt.store32(s.samples + 4 * i, ns | ((rt.load8(s.labels + i) & 1) << 31))
+            i = i + 1
+        }
+        timing_write(s.samples, 4 * n)
+        at = at + n
+    }
+}
+
+@private_kernel
+fn timing_number(p: u64) -> u64 noalloc {
+    let mut n = 0
+    let mut i = 0
+    while rt.load8(p + i) != 0 {
+        let digit = rt.load8(p + i) - 48
+        timing_require(digit < 10 && i < 9, 2i32)
+        n = 10 * n + digit
+        i = i + 1
+    }
+    timing_require(i != 0, 2i32)
+    n
+}
+
+@private_kernel
+fn timing_read_all(out: u64, room: u64) -> u64 noalloc {
+    let mut n = 0
+    let mut open = true
+    while open {
+        let got = c.hirsel_core_host_read(0, out + n, room - n)
+        timing_require(rt.sys_errno(got) == 0 && n + got < room, 11i32)
+        n = n + got
+        open = got != 0
+    }
+    n
+}
+
+@private_kernel
+fn timing_keys(t: u64) noalloc {
+    let room = 4194304
+    let raw = timing_pages(room)
+    let n = timing_read_all(raw, room)
+    let s = rt.borrow_mut(TimingKeys, t)
+    s.docs = timing_pages(2568 * 2048)
+    let mut at = 0
+    while at < n {
+        timing_require(n - at > 4 && rt.load16(raw + at) == 0x8230 && s.count < 2048, 12i32)
+        let size = 4 + rt.load8(raw + at + 2) * 256 + rt.load8(raw + at + 3)
+        timing_require(size <= 2560 && size <= n - at, 12i32)
+        let doc = s.docs + 2568 * s.count
+        rt.copy(doc, raw + at, size)
+        rt.store64(doc + 2560, size)
+        s.count = s.count + 1
+        at = at + size
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_timing(argc: i32, argv: u64) -> i32 noalloc {
+    timing_require(argc == 4i32, 2i32)
+    let first = timing_number(rt.load64(argv + 8))
+    let last = timing_number(rt.load64(argv + 16))
+    let percent = timing_number(rt.load64(argv + 24))
+    timing_require(2 <= first && first <= last && last <= 35 && percent != 0, 2i32)
+    let t = rt.stack_alloc(bytes[TimingKeys], 8)
+    rt.zero(t, bytes[TimingKeys])
+    if last >= 24 {
+        timing_keys(t)
+        timing_require(rt.borrow(TimingKeys, t).count != 0, 13i32)
+    }
+    let pool = timing_pages(2097152)
+    let s = rt.borrow_mut(TimingKeys, t)
+    s.pool = pool
+    s.labels = pool + 1048576
+    s.base = pool + 1052672
+    s.entry = pool + 1060864
+    s.out = pool + 1069056
+    s.samples = pool + 1077248
+    s.pair = pool + 1097728
+    let mut cells = 0
+    let mut op = 0
+    while op <= last {
+        let hardware = op >= 2 && op <= 10
+        let present = !hardware || timing_rest(op - 2, 3) <= c.hirsel_core_aes_mode()
+        let mut kind = 0
+        while kind < 4 {
+            if ((timing_kinds(op) >> kind) & 1) == 1 {
+                timing_cell(
+                    t,
+                    op,
+                    kind,
+                    if present {
+                        timing_divide(timing_samples(op) * percent, 100)
+                    } else {
+                        0
+                    },
+                )
+                cells = cells + 1
+            }
+            kind = kind + 1
+        }
+        op = if op == 1 {
+            first
+        } else {
+            op + 1
+        }
+    }
+    let end = rt.stack_alloc(32, 8)
+    rt.store64(end, rt.load64(rt.global(timing_tag)))
+    rt.store64(end + 8, 0xffffffffffffffff)
+    rt.store64(end + 16, cells)
+    rt.store64(end + 24, 0)
+    timing_write(end, 32)
+    0i32
+}
