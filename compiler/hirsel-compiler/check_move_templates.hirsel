@@ -8,6 +8,161 @@ fn template_cleanup(
     cleanup_bound(m, mut c, name, t)
 }
 
+// A dropped value needs the bound whether or not its binding writes a type.
+fn template_dropped(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    at: u32,
+    value: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    if !f.noalloc {
+        return Ok(())
+    }
+    let Call(..) = source.syntax.expr(m, value) else {
+        return Ok(())
+    }
+    let Some(t) = template_value(m, mut c, f, locals, value) else {
+        return Ok(())
+    }
+    cleanup_bound(m, mut c, at, t)
+}
+
+// The type a written type stands for once each projection's arguments replace the
+// parameters of the declaration it was read from.
+fn template_resolved(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    take t: TemplateType,
+) -> Option[u32] {
+    if mentions_view(m, t.ty) || t.ty.anchor != source.syntax.NO_TOKEN {
+        return None
+    }
+    let mut path = ir.dup(t.path)
+    let Some(p) = ir.pop(mut path) else {
+        let empty = source.syntax.Range(start: 0, len: 0)
+        return resolved_type(resolve_template_type(m, mut c, t.unit, f.generics, t.ty, empty))
+    }
+    let mut args: List[u32] = ir.empty_list()
+    for i in low(p.actuals) .. high(p.actuals) {
+        let actual = TemplateType(unit: p.unit, ty: m.type_args[i], path: ir.dup(path))
+        ir.push(mut args, template_resolved(m, mut c, f, take actual)?)
+    }
+    resolved_type(substituted(m, mut c, p.formals, args, t.unit, t.ty, false))
+}
+
+fn resolved_type(r: Result[u32, Refusal]) -> Option[u32] {
+    match r {
+        Ok(t) => Some(t),
+        Error(_) => None
+    }
+}
+
+// The function a call names, unless a binding of the template shadows it.
+fn template_callee(
+    m: source.syntax.Module,
+    c: Ctx,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    target: source.syntax.ExprId,
+) -> Option[u32] {
+    match source.syntax.expr(m, target) {
+        Name(token: n) => {
+            if template_binding(m, f, locals, n) {
+                return None
+            }
+            match function_in(m, f.unit, n) {
+                Some(i) => Some(i),
+                None => function_in(m, prelude_function(m, n)?, n),
+            }
+        }
+        Field(base: b, name: n) => {
+            let q = namespace(m, c, b)?
+            if template_binding(m, f, locals, q.0) {
+                return None
+            }
+            let extended = if q.0 == q.1 && core_module(m, q.0) {
+                match extension_unit(m, f.unit, q.0, n, A_FUNCTION) {
+                    Ok(u) => u,
+                    Error(_) => return None
+                }
+            } else {
+                None
+            }
+            let u = match extended {
+                Some(u) => u,
+                None => unit_named(m, f.unit, q)?,
+            }
+            function_in(m, u, n)
+        }
+        _ => None,
+    }
+}
+
+// The owned type of a template operand, or None where only an instance can tell.
+fn template_value(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    e: source.syntax.ExprId,
+) -> Option[u32] {
+    if let Some(take t) = template_type(m, f, locals, e) {
+        return template_resolved(m, mut c, f, take t)
+    }
+    let (target, args) = match source.syntax.expr(m, e) {
+        Call(callee: t, args: r, ..) => (t, r),
+        Moved(operand: x, ..) => return template_value(m, mut c, f, locals, x),
+        _ => return None,
+    }
+    if let Some(take t) = template_type(m, f, locals, target) {
+        let callable = template_resolved(m, mut c, f, take t)?
+        let (_, got) = types.callable_parts(c.tys, callable)?
+        return Some(got)
+    }
+    let (callee, written) = match source.syntax.expr(m, target) {
+        Explicit(callee: x, types: ts, ..) => (x, ts),
+        _ => (target, source.syntax.Range(start: 0, len: 0)),
+    }
+    let Some(i) = template_callee(m, c, f, locals, callee) else {
+        if let Name(token: n) = source.syntax.expr(m, callee) {
+            if spelled(m, n, "replace") && args.len == 2 && !template_binding(m, f, locals, n) {
+                return template_value(m, mut c, f, locals, arg(m, args, 0).value)
+            }
+        }
+        return None
+    }
+    let def = m.functions[int.widen(i)]
+    let res = def.result?
+    if mentions_view(m, res) || res.anchor != source.syntax.NO_TOKEN {
+        return None
+    }
+    let mut bound: List[u32] = ir.empty_list()
+    ir.fill(mut bound, int.widen(def.generics.len), NONE)
+    if written.len == def.generics.len {
+        for k in 0u64 .. int.widen(written.len) {
+            bound[
+                k
+            ] = template_resolved(m, mut c, f, written_type(f.unit, m.type_args[low(written) + k]))?
+        }
+    } else if args.len == def.params.len {
+        for k in 0u64 .. int.widen(args.len) {
+            let Some(got) = template_value(m, mut c, f, locals, arg(m, args, k).value) else {
+                continue
+            }
+            unify(m, c, def.generics, mut bound, m.params[low(def.params) + k].ty, got)
+        }
+    }
+    for t in bound {
+        if t == NONE {
+            return None
+        }
+    }
+    resolved_type(substituted(m, mut c, def.generics, bound, def.unit, res, false))
+}
+
 pub fn owning_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
     types.owns(m, c.tys, c.field_ty, t, 0)
 }
