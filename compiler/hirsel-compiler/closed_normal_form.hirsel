@@ -875,16 +875,30 @@ fn normal_groups(
     }
     // Layout measurement can reach a callable type, such as a field of a
     // descriptor's parameter, that no prescan source names. Its signature
-    // must precede every layout row, so seed it and measure again. It can
-    // also reach a resource the walk only drops, whose finalizer the walk
-    // then adds before measuring again.
+    // must precede every layout row, so seed all it found and measure
+    // again. It can also reach a resource the walk only drops, whose
+    // finalizer the walk then adds before measuring again. Every pass
+    // adds a new seed or finalizer.
     let mut drops: List[u32] = ir.empty_list()
     let mut graph = walk_normal(m, c, paths, entry, program, drops)?
     let mut seeds: List[u32] = ir.empty_list()
     let mut measured = indices(m, c, graph, paths, NormalizedBody, seeds)
-    while let Error(Layout(t)) = measured {
-        if int.widen(t) >= list.len(c.tys) || list.len(seeds) + list.len(drops) >= 64 {
-            break
+    loop {
+        let before = list.len(seeds)
+        if let Ok(found) = measured {
+            for t in found.unsigned {
+                if !seeded(seeds, t) {
+                    ir.push(mut seeds, t)
+                }
+            }
+        }
+        if list.len(seeds) > before {
+            measured = indices(m, c, graph, paths, NormalizedBody, seeds)
+            continue
+        }
+        let t = match measured {
+            Error(Layout(t)) if int.widen(t) < list.len(c.tys) => t,
+            _ => break,
         }
         if let Some(r) = dropped_resource(m, c, graph, drops, t) {
             ir.push(mut drops, r)
@@ -901,8 +915,11 @@ fn normal_groups(
     let mut ids = match measured {
         Ok(take ids) => take ids,
         Error(Layout(t)) if int.widen(t) < list.len(c.tys) => {
-            let name = types.type_text(m, c.tys, t)
-            return Error(ir.cat4("unsupported CoreIR layout ", ir.int_text(t), " for ", name))
+            let mut why = normal_layout_problem(m, c, t)
+            if let Some(path) = layout_path(m, c, paths, graph, t) {
+                ir.put_text2(mut why, ", reached in ", path)
+            }
+            return Error(take why)
         },
         Error(e) => return Error(normal_issue(m, c, e)),
     }
@@ -989,6 +1006,94 @@ fn dropped_resource(
         }
     }
     Some(r)
+}
+
+// The first walked body whose signature or expressions hold `t`, and its callers.
+fn layout_path(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    graph: pack_export.GuestGraph,
+    t: u32,
+) -> Option[String] {
+    let mut holds: Map[u32, bool] = map.new()
+    ir.map_insert(mut holds, t, true)
+    for k in 0u64 .. list.len(graph.members) {
+        let i: u64 = int.widen(graph.members[k])
+        let sig = view c.signatures[i]
+        let mut found = type_holds(m, c, mut holds, sig.result, 0)
+        for p in sig.params {
+            found = found || type_holds(m, c, mut holds, p, 0)
+        }
+        for j in graph.starts[k] .. int.widen::[u32, u64](m.functions[i].body.index) + 1 {
+            found = found || type_holds(m, c, mut holds, c.types[j], 0)
+        }
+        if found {
+            return pack_export.member_path(m, c, paths, graph, graph.members[k])
+        }
+    }
+    None
+}
+
+fn type_holds(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut holds: Map[u32, bool],
+    t: u32,
+    depth: u64,
+) -> bool {
+    if let Some(known) = ir.map_get(holds, t) {
+        return known
+    }
+    if depth > 64 || int.widen(t) < types.FIRST_COMPOSITE || int.widen(t) >= list.len(c.tys) {
+        return false
+    }
+    // A recursive type holds `t` only through another field.
+    ir.map_insert(mut holds, t, false)
+    let mut parts: List[u32] = ir.empty_list()
+    if let Some((params, result)) = types.callable_parts(c.tys, t) {
+        ir.extend(mut parts, params)
+        ir.push(mut parts, result)
+    } else if let Some((item, _)) = normal_node(c, t) {
+        ir.push(mut parts, item)
+    } else if let Some((item, _)) = types.inline_parts(c.tys, t) {
+        ir.push(mut parts, item)
+    } else {
+        match c.tys[int.widen(t)] {
+            types.StaticFnOf(x) | types.ListOf(x) | types.OptionViewOf(payload: x, ..) => {
+                ir.push(mut parts, x)
+            },
+            types.MapOf(k: k, v: v) => {
+                ir.push(mut parts, k)
+                ir.push(mut parts, v)
+            },
+            types.RecordOf(_)
+                | types.SumOf(_)
+                | types.TupleOf(..)
+                | types.OptionOf(_)
+                | types.ResultOf(..) => {
+                let tags = types.tags(m, c.tys, t)
+                for arm in 0u32
+                    .. if tags == 0 {
+                        1u32
+                    } else {
+                        tags
+                    } {
+                    for f in layout_fields(m, c, t, arm) {
+                        ir.push(mut parts, f)
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    for p in parts {
+        if type_holds(m, c, mut holds, p, depth + 1) {
+            ir.map_insert(mut holds, t, true)
+            return true
+        }
+    }
+    false
 }
 
 fn seeded(seeds: List[u32], t: u32) -> bool {
