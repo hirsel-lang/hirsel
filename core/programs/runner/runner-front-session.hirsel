@@ -149,7 +149,8 @@ type FrontCause: codec + send =
 // whose connection ended before the Place's Close for that session: its Unit is not
 // written and no Sent comes. Hint is the holder's `Advanced` for a reader registered
 // under its key (RUNNER-SPEC §16.5). GuardProbe and GuardReply carry one
-// outstanding release check per writer outside the session's Call credit.
+// outstanding release check per writer outside the session's Call credit. Open carries the
+// request's first bytes, up to FRONT_EARLY_BYTES, ahead of any credit.
 type FrontIn: codec + send =
     Open(
         session: u64,
@@ -161,6 +162,7 @@ type FrontIn: codec + send =
         trace: Option[std.telemetry.Context],
         caller: Option[PlaceCaller],
         credential: Bytes,
+        early: Bytes,
     )
     | Chunk(List[(u64, u64)], Bytes)
     | Messages(List[(u64, u64)], Bytes)
@@ -224,6 +226,8 @@ type FrontOut: codec + send =
     // The Place's handler declared the next final reply head on this session
     // secret-free (HTTP-19). Only this frame grants it; no header does.
     | DeclaredSecretFree(u64)
+
+const FRONT_EARLY_BYTES: u64 = 4096u64
 
 fn front_address(p: FrontPeer) -> Option[Addr] noalloc {
     match p {
@@ -331,7 +335,7 @@ fn deliver_front_frame(mut input: WriteHalf, data: Bytes) -> bool waits {
 }
 
 pub type FrontAdmission: send =
-    HttpOpen(std.http.Exchange)
+    HttpOpen(std.http.Exchange, Bytes)
     | LocalOpen(FrontLocalExchange)
     | Parked(u64, u64, u64)
     | Cut(u64)
@@ -443,6 +447,7 @@ fn receive_front(take job: FrontReceiver) waits {
                 accepted_ns: at,
                 caller: take caller,
                 credential: take offered,
+                early: take early,
                 ..,
             ) => {
                 // The service never saw this leg, so the Front closes it and keeps the rest.
@@ -473,28 +478,25 @@ fn receive_front(take job: FrontReceiver) waits {
                             stream: take stream,
                             accepted_ns: at,
                         )
-                        match incoming {
-                            Router(to) => if let Error(_) = channel.send(to, take exchange) {
+                        let wire = match incoming {
+                            Router(_) => false,
+                            Shared(count, _, _) => owns_front_route(count, route_key),
+                            _ => true,
+                        }
+                        if wire {
+                            queued_bytes += list.len(early)
+                            if !admit_front(incoming, HttpOpen(take exchange, take early)) {
                                 return
-                            },
-                            Place(
-                                to,
-                            ) => if let Error(_) = channel.send(to, HttpOpen(take exchange)) {
+                            }
+                        } else {
+                            let sent = match incoming {
+                                Router(to) => result.is_ok(channel.send(to, take exchange)),
+                                Shared(_, to, _) => result.is_ok(channel.send(to, take exchange)),
+                                _ => false,
+                            }
+                            if !sent {
                                 return
-                            },
-                            ReaderPlace(
-                                to,
-                                _,
-                            ) => if let Error(_) = channel.send(to, HttpOpen(take exchange)) {
-                                return
-                            },
-                            Shared(wire_routes, app, to) => {
-                                if owns_front_route(wire_routes, route_key) {
-                                    let _ = channel.send(to, HttpOpen(take exchange))
-                                } else if let Error(_) = channel.send(app, take exchange) {
-                                    return
-                                }
-                            },
+                            }
                         }
                     },
                     None => {
@@ -890,13 +892,14 @@ type FrontExchange {
 
 fn new_front_exchange(
     take peer: FrontPeer,
+    take early: Bytes,
     opening: bool,
     write_leg_opening: bool,
 ) -> FrontExchange {
     FrontExchange(
         opening,
         peer: take peer,
-        queued: list.new(),
+        queued: take early,
         credit: 0u64,
         reading: None,
         writing: None,
@@ -1386,7 +1389,7 @@ fn serve_front(take job: FrontService) waits {
     let mut attached = false
     let mut requests: Map[u64, Call[NetOp]] = map.new()
     let mut last_request = 0u64
-    let mut opening: Option[(u64, FrontPeer, bool)] = None
+    let mut opening: Option[(u64, FrontPeer, bool, Bytes)] = None
     while let Some(take request) = provide.next(mut port) {
         match provide.net_op(request) {
             Connect(addr: addr, ..) if addr == std.net.localhost(2u16) => {
@@ -1408,7 +1411,7 @@ fn serve_front(take job: FrontService) waits {
                 attached = true
             },
             Connect(addr: addr, ..) => {
-                let Some((id, take peer, direct)) = replace(mut opening, None) else {
+                let Some((id, take peer, direct, take early)) = replace(mut opening, None) else {
                     return
                 }
                 if id <= sessions.last || control_addr != addr {
@@ -1421,7 +1424,11 @@ fn serve_front(take job: FrontService) waits {
                         return
                     }
                 } else if front_net_reply(mut port, take request, Socket(id, addr)) {
-                    map.insert(mut sessions.rows, id, new_front_exchange(take peer, direct, false))
+                    map.insert(
+                        mut sessions.rows,
+                        id,
+                        new_front_exchange(take peer, take early, direct, false),
+                    )
                 } else if !front_close(output, id) {
                     return
                 }
@@ -1456,7 +1463,7 @@ fn serve_front(take job: FrontService) waits {
                                 map.insert(
                                     mut sessions.rows,
                                     id,
-                                    new_front_exchange(Local, false, true),
+                                    new_front_exchange(Local, list.new(), false, true),
                                 )
                             } else if !front_close(output, id) {
                                 return
@@ -1465,8 +1472,9 @@ fn serve_front(take job: FrontService) waits {
                             let _ = front_net_reply(mut port, take dial, Failed(Refused))
                         }
                     },
-                    Open(session: id, peer: remote, route_key: key, ..) => {
+                    Open(session: id, peer: remote, route_key: key, early: take early, ..) => {
                         if option.is_some(opening)
+                            || list.len(early) > FRONT_EARLY_BYTES
                             || id <= sessions.last
                             || id == FRONT_CONTROL_HANDLE {
                             return
@@ -1479,7 +1487,13 @@ fn serve_front(take job: FrontService) waits {
                                     None => true,
                                 }
                             )
-                        opening = Some((id, remote, direct))
+                        // Wire takes a direct exchange's early bytes with its HttpOpen.
+                        let held: Bytes = if direct {
+                            list.new()
+                        } else {
+                            take early
+                        }
+                        opening = Some((id, remote, direct, take held))
                     },
                     take msg => if !front_incoming(mut sessions, take msg, output, mut port) {
                         return
