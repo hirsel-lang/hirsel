@@ -8,23 +8,6 @@ fn skip_zeros(value: Bytes) -> u64 noalloc {
     i
 }
 
-// The high and low words of t + a * b + c, which never exceeds 2^128 - 1.
-fn mac(t: u64, a: u64, b: u64, c: u64) -> (u64, u64) noalloc {
-    let (high, low) = int.mul_wide(a, b)
-    let s = int.wrapping_add(low, t)
-    let h = if s < low {
-        int.wrapping_add(high, 1)
-    } else {
-        high
-    }
-    let r = int.wrapping_add(s, c)
-    if r < s {
-        (int.wrapping_add(h, 1), r)
-    } else {
-        (h, r)
-    }
-}
-
 // -m0^-1 mod 2^64 for odd m0. Each Newton step doubles the correct low bits from three.
 fn inverse_word(m0: u64) -> u64 noalloc {
     let mut x = m0
@@ -34,171 +17,43 @@ fn inverse_word(m0: u64) -> u64 noalloc {
     int.wrapping_neg(x)
 }
 
-// x - m in place over n limbs, when the n limbs of x and the carry word `top` are at least m.
-fn reduce(mut x: Inline[u64, 128], top: u64, m: Inline[u64, 128], n: u64) noalloc {
-    if top == 0 {
-        let mut j = n
-        while j > 0 {
-            j -= 1
-            if x[j] != m[j] {
-                if x[j] < m[j] {
-                    return
-                }
-                break
-            }
-        }
+// Writes big-endian `value` to `arena` from word `at`, lowest word first.
+fn load(mut arena: Inline[u64, 772], at: u64, value: Bytes) noalloc {
+    let mut left = list.len(value)
+    let mut j = at
+    while left >= 8 {
+        left -= 8
+        arena[j] = list.word_be(value, left)
+        j += 1
     }
-    let mut borrow = 0u64
+    let mut top = 0u64
+    for i in 0u64 .. left {
+        top = top << 8 | int.widen(value[i])
+    }
+    if left != 0 {
+        arena[j] = top
+    }
+}
+
+// Rotates the n words at `at` left by `count` bits, through the n words at `spare`.
+fn rotate(mut arena: Inline[u64, 772], at: u64, spare: u64, n: u64, count: u64) noalloc {
+    inline.copy_within(mut arena, at, spare, n)
+    let bits = count % 64
+    let mut from = n - count / 64
     for i in 0u64 .. n {
-        let y = int.wrapping_add(m[i], borrow)
-        let carry = y < borrow
-        let next = x[i] < y || carry
-        x[i] = int.wrapping_sub(x[i], y)
-        borrow = if next {
-            1u64
+        let below = arena[spare + from - 1]
+        if from == n {
+            from = 0
+        }
+        let word = arena[spare + from]
+        arena[at + i] = if bits == 0 {
+            word
         } else {
-            0u64
+            word << bits | below >> (64 - bits)
         }
+        from += 1
     }
 }
-
-// 2x mod m in place, for x < m.
-fn double(mut x: Inline[u64, 128], m: Inline[u64, 128], n: u64) noalloc {
-    let mut carry = 0u64
-    for i in 0u64 .. n {
-        let w = x[i]
-        x[i] = (w << 1) | carry
-        carry = w >> 63
-    }
-    reduce(mut x, carry, m, n)
-}
-
-// t[at + j] += x * a[j] for j in from .. n, carried along; returns the carry out of
-// t[at + n - 1]. Two limbs per step.
-fn add_row(
-    mut t: Inline[u64, 256],
-    at: u64,
-    x: u64,
-    a: Inline[u64, 128],
-    from: u64,
-    n: u64,
-) -> u64 noalloc {
-    // Bounding the indices here lets the optimizer drop their checks in the loop.
-    if n > 128 || at > 128 {
-        return 0
-    }
-    let mut c = 0u64
-    let mut j = from
-    while j + 1 < n {
-        let (h0, l0) = mac(t[at + j], x, a[j], c)
-        t[at + j] = l0
-        let (h1, l1) = mac(t[at + j + 1], x, a[j + 1], h0)
-        t[at + j + 1] = l1
-        c = h1
-        j += 2
-    }
-    if j < n {
-        let (h, l) = mac(t[at + j], x, a[j], c)
-        t[at + j] = l
-        c = h
-    }
-    c
-}
-
-// out = t / 2^(64n) mod m for t < m * 2^(64n), by Montgomery reduction one limb at a time
-// (Koc, Acar and Kaliski, SOS).
-fn redc(
-    mut out: Inline[u64, 128],
-    mut t: Inline[u64, 256],
-    m: Inline[u64, 128],
-    n: u64,
-    inv: u64,
-) noalloc {
-    if n > 128 {
-        return
-    }
-    let mut extra = 0u64
-    for i in 0u64 .. n {
-        let c = add_row(mut t, i, int.wrapping_mul(t[i], inv), m, 0, n)
-        let (h, l) = mac(t[i + n], 1, c, extra)
-        t[i + n] = l
-        extra = h
-    }
-    for i in 0u64 .. n {
-        out[i] = t[n + i]
-    }
-    reduce(mut out, extra, m, n)
-}
-
-// Montgomery product a * b / 2^(64n) mod m, for a, b < m.
-fn product(
-    mut out: Inline[u64, 128],
-    a: Inline[u64, 128],
-    b: Inline[u64, 128],
-    m: Inline[u64, 128],
-    n: u64,
-    inv: u64,
-) noalloc {
-    if n > 128 {
-        return
-    }
-    let mut t: Inline[u64, 256] = ZERO_DOUBLE
-    for i in 0u64 .. n {
-        let c = add_row(mut t, i, b[i], a, 0, n)
-        t[i + n] = c
-    }
-    redc(mut out, mut t, m, n, inv)
-}
-
-// Montgomery square a * a / 2^(64n) mod m: the doubled cross products plus the diagonal.
-fn square(
-    mut out: Inline[u64, 128],
-    a: Inline[u64, 128],
-    m: Inline[u64, 128],
-    n: u64,
-    inv: u64,
-) noalloc {
-    if n > 128 {
-        return
-    }
-    let mut t: Inline[u64, 256] = ZERO_DOUBLE
-    for i in 0u64 .. n {
-        let c = add_row(mut t, i, a[i], a, i + 1, n)
-        t[i + n] = c
-    }
-    let mut carry = 0u64
-    for i in 0u64 .. (2 * n) {
-        let w = t[i]
-        t[i] = (w << 1) | carry
-        carry = w >> 63
-    }
-    let mut c = 0u64
-    for i in 0u64 .. n {
-        let (h, l) = int.mul_wide(a[i], a[i])
-        let (h1, l1) = mac(t[2 * i], 1, l, c)
-        t[2 * i] = l1
-        let (h2, l2) = mac(t[2 * i + 1], 1, h, h1)
-        t[2 * i + 1] = l2
-        c = h2
-    }
-    redc(mut out, mut t, m, n, inv)
-}
-
-// The limbs of the big-endian `k` bytes of `value` from `at`.
-fn limbs(value: Bytes, at: u64, k: u64) -> Inline[u64, 128] noalloc {
-    let mut out: Inline[u64, 128] = ZERO_LIMBS
-    for j in 0u64 .. k {
-        let byte: u64 = int.widen(value[at + k - 1 - j])
-        out[j / 8] |= byte << ((j % 8) * 8)
-    }
-    out
-}
-
-const OID: Inline[u8, 19] = [48, 49, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 1, 5, 0, 4, 32]
-
-const OID384: Inline[u8, 19] = [48, 65, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 2, 5, 0, 4, 48]
-
-const OID512: Inline[u8, 19] = [48, 81, 48, 13, 6, 9, 96, 134, 72, 1, 101, 3, 4, 2, 3, 5, 0, 4, 64]
 
 fn message_hash(msg: Bytes, hlen: u64, mut row: Inline[u64, 6]) -> Inline[u8, 64] noalloc {
     if hlen == 32 {
@@ -220,50 +75,72 @@ fn pair_hash(a: Bytes, b: Bytes, hlen: u64) -> Inline[u8, 64] noalloc {
     }
 }
 
-fn pkcs1(em: Bytes, msg: Bytes, hlen: u64, mut row: Inline[u64, 6]) -> bool noalloc {
-    let k = list.len(em)
-    let sep = k - (20 + hlen)
-    if em[0] != 0 || em[1] != 1 || em[sep] != 0 {
+// The encoded message, k bytes as the little-endian words from `at`, is 0, 1, 255s, 0, the
+// DER header of the hash and the hash. The whole of it is compared, by words.
+fn pkcs1(
+    arena: Inline[u64, 772],
+    at: u64,
+    k: u64,
+    msg: Bytes,
+    hlen: u64,
+    mut row: Inline[u64, 6],
+) -> bool noalloc {
+    let (low, high) = if hlen == 32 {
+        (0x0304020105000420u64, 0xffffffff00303130u64)
+    } else if hlen == 48 {
+        (0x0304020205000430, 0xffffffff00304130)
+    } else {
+        (0x0304020305000440, 0xffffffff00305130)
+    }
+    let header = hlen / 8
+    let one = (k - 2) / 8
+    if arena[at + header] != low
+        || arena[at + header + 1] != 0x0d06096086480165
+        || arena[at + header + 2] != high
+        || arena[at + one] != (2u64 << ((k - 2) % 8 * 8)) - 1
+        || octet(arena, at, k - 1) != 0 {
         return int.work_reject(mut row)
     }
-    for i in 2u64 .. sep {
-        if em[i] != 255 {
-            return int.work_reject(mut row)
-        }
-    }
-    let oid = if hlen == 32 {
-        OID
-    } else if hlen == 48 {
-        OID384
-    } else {
-        OID512
-    }
-    for i in 0u64 .. 19 {
-        if em[sep + 1 + i] != oid[i] {
+    for i in (header + 3) .. one {
+        if arena[at + i] != 0xffffffffffffffff {
             return int.work_reject(mut row)
         }
     }
     let digest = message_hash(msg, hlen, mut row)
-    for i in 0u64 .. hlen {
-        if em[k - hlen + i] != digest[i] {
+    for i in 0u64 .. header {
+        if arena[at + i] != inline.word_be(digest, hlen - 8 - 8 * i) {
             return false
         }
     }
     true
 }
 
-fn pss(em: Bytes, bits: u64, msg: Bytes, hlen: u64, mut row: Inline[u64, 6]) -> bool noalloc {
+// Byte i, from the lowest, of the little-endian words from `at`.
+fn octet(arena: Inline[u64, 772], at: u64, i: u64) -> u8 noalloc {
+    int.truncate(arena[at + i / 8] >> (i % 8 * 8))
+}
+
+fn pss(
+    arena: Inline[u64, 772],
+    at: u64,
+    bits: u64,
+    msg: Bytes,
+    hlen: u64,
+    mut row: Inline[u64, 6],
+) -> bool noalloc {
     let n = (bits + 7) / 8
-    let at = list.len(em) - n
-    if at != 0 && em[0] != 0 {
+    if bits % 8 == 0 && octet(arena, at, n) != 0 {
         return int.work_reject(mut row)
     }
     let allowed: u8 = 255u8 >> int.narrow(8 * n - bits)
-    if em[at] & ~allowed != 0 || em[at + n - 1] != 188 {
+    if octet(arena, at, n - 1) & ~allowed != 0 || octet(arena, at, 0) != 188 {
         return int.work_reject(mut row)
     }
     let db_len = n - hlen - 1
-    let hash = list.slice(em, at + db_len, at + n - 1)
+    let mut hash: Inline[u8, 64] = ZERO_HASH
+    for i in 0u64 .. hlen {
+        hash[i] = octet(arena, at, hlen - i)
+    }
     let mut input: Inline[u8, 136] = PSS_INPUT
     let mhash = message_hash(msg, hlen, mut row)
     for i in 0u64 .. hlen {
@@ -273,13 +150,17 @@ fn pss(em: Bytes, bits: u64, msg: Bytes, hlen: u64, mut row: Inline[u64, 6]) -> 
         let mut counter: Inline[u8, 4] = ZERO_COUNTER
         let word: u32 = int.narrow(block)
         inline.set_word_be(mut counter, 0, word)
-        let mask = pair_hash(hash, bytebuf.view_inline(counter, 0, 4), hlen)
+        let mask = pair_hash(
+            bytebuf.view_inline(hash, 0, hlen),
+            bytebuf.view_inline(counter, 0, 4),
+            hlen,
+        )
         for j in 0u64 .. hlen {
             let i = block * hlen + j
             if i >= db_len {
                 break
             }
-            let mut value = em[at + i] ^ mask[j]
+            let mut value = octet(arena, at, n - 1 - i) ^ mask[j]
             if i == 0 {
                 value &= allowed
             }
@@ -303,6 +184,11 @@ fn pss(em: Bytes, bits: u64, msg: Bytes, hlen: u64, mut row: Inline[u64, 6]) -> 
         }
     }
     true
+}
+
+// One `field_run` instruction over word offsets, for an opcode with its repeat count.
+fn step(op: u64, to: u64, a: u64, b: u64) -> u64 noalloc {
+    op | to << 19 | a << 35 | b << 51
 }
 
 pkg fn verify(
@@ -343,64 +229,77 @@ pkg fn verify(
     if !less || skip_zeros(sig) == k {
         return int.work_reject(mut row)
     }
-    let words = (k + 7) / 8
-    let m = limbs(n, begin, k)
-    let base = limbs(sig, 0, k)
-    let inv = inverse_word(m[0])
-    // R = 2^(64 words). Start from the top bit of m, which is below m, and double to R mod m,
-    // then 64 more times to the Montgomery form of 2^64. Raising that to `words` by its bits
-    // gives the Montgomery form of R, which is R^2 mod m.
+    // The modulus, two rows of scratch, the signature, its Montgomery form, the running
+    // power, and the reciprocal word.
+    let words = (k + 31) / 32 * 4
+    let base = 3 * words
+    let encoded = 4 * words
+    let acc = 5 * words
+    let reciprocal = 6 * words
+    let mut arena: Inline[u64, 772] = ZERO_ARENA
+    load(mut arena, 0, list.slice(n, begin, list.len(n)))
+    load(mut arena, base, sig)
+    let inv = inverse_word(arena[0])
+    // The Montgomery form is a remainder by the modulus, which FIELD_RAISE wants with its
+    // top bit set: scale both, and the remainder comes out scaled alike.
     let bits = 8 * k - int.widen(int.leading_zeros(n[begin]))
-    let mut rr: Inline[u64, 128] = ZERO_LIMBS
-    rr[(bits - 1) / 64] = 1u64 << ((bits - 1) % 64)
-    for i in 0u64 .. (64 * words - bits + 65) {
-        double(mut rr, m, words)
+    let scale = 64 * words - bits
+    if scale != 0 {
+        rotate(mut arena, 0, words, words, scale)
+        rotate(mut arena, base, words, words, scale)
     }
-    let mut step = 1u64 << int.narrow(63 - int.leading_zeros(words))
-    let mut scratch: Inline[u64, 128] = ZERO_LIMBS
-    while step > 1 {
-        step >>= 1
-        square(mut scratch, rr, m, words, inv)
-        rr = scratch
-        if words & step != 0 {
-            for i in 0u64 .. 64 {
-                double(mut rr, m, words)
-            }
-        }
+    let top = arena[words - 1]
+    arena[reciprocal] = match int.div_wide(~top, int.wrapping_neg(1), top) {
+        Some((quotient, _)) => quotient,
+        None => return int.work_reject(mut row),
     }
-    let mut encoded: Inline[u64, 128] = ZERO_LIMBS
-    product(mut encoded, base, rr, m, words, inv)
-    // The exponent is odd, so its last bit multiplies by the plain base and leaves
-    // Montgomery form.
-    let mut acc = encoded
+    let mut raise: Inline[u64, 1] = [step(8 | 1 << 8, encoded, base, reciprocal)]
+    field_run(mut arena, mut raise, 1 | (1 << 32), words, inv)
+    if scale != 0 {
+        rotate(mut arena, 0, words, words, bits)
+        rotate(mut arena, base, words, words, bits)
+        rotate(mut arena, encoded, words, words, bits)
+    }
+    // Left to right over the exponent. It is odd, so its last bit multiplies by the plain
+    // signature and leaves Montgomery form.
+    let mut program: Inline[u64, 64] = ZERO_PROGRAM
+    let mut count = 0u64
+    let mut squares = 0u64
+    let mut from = encoded
     let mut bit = 1u64 << int.narrow(63 - int.leading_zeros(exponent))
     while bit > 1 {
         bit >>= 1
-        square(mut scratch, acc, m, words, inv)
-        if bit == 1 {
-            product(mut acc, scratch, base, m, words, inv)
-        } else if exponent & bit != 0 {
-            product(mut acc, scratch, encoded, m, words, inv)
-        } else {
-            acc = scratch
+        squares += 1
+        if exponent & bit != 0 {
+            program[count] = step(5 | squares << 8, acc, from, from)
+            program[count + 1] = step(
+                5 | 1 << 8,
+                acc,
+                acc,
+                if bit == 1 {
+                    base
+                } else {
+                    encoded
+                },
+            )
+            count += 2
+            squares = 0
+            from = acc
         }
     }
-    let mut out: Inline[u8, 1024] = ZERO_OPERAND
-    for i in 0u64 .. k {
-        out[k - 1 - i] = int.truncate(acc[i / 8] >> ((i % 8) * 8))
-    }
+    field_run(mut arena, mut program, count | (1 << 32), words, inv)
     if use_pss {
-        pss(bytebuf.view_inline(out, 0, k), bits - 1, msg, hlen, mut row)
+        pss(arena, acc, bits - 1, msg, hlen, mut row)
     } else {
-        pkcs1(bytebuf.view_inline(out, 0, k), msg, hlen, mut row)
+        pkcs1(arena, acc, k, msg, hlen, mut row)
     }
 }
 
-const ZERO_LIMBS: Inline[u64, 128] = [0; 128]
+const ZERO_ARENA: Inline[u64, 772] = [0; 772]
 
-const ZERO_DOUBLE: Inline[u64, 256] = [0; 256]
+const ZERO_PROGRAM: Inline[u64, 64] = [0; 64]
 
-const ZERO_OPERAND: Inline[u8, 1024] = [0; 1024]
+const ZERO_HASH: Inline[u8, 64] = [0; 64]
 
 const PSS_INPUT: Inline[u8, 136] = [0; 136]
 
