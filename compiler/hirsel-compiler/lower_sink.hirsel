@@ -1,0 +1,218 @@
+// Moves packed work down to the block that uses it. A bounds check between a load, its
+// computation and its store ends a block, and a vector kernel stays inside one.
+
+type Sinking {
+    flow: PrFlow,
+    sums: Sums,
+    idom: List[u64],
+    // The place of each block in the walk, PR_NONE for one never reached.
+    at: List[u64],
+    // The deepest block every use so far of a name lies under.
+    uses: List[u64]
+}
+
+fn sink_packed(b: ir.Body, calls: List[VecCall]) -> Option[ir.Body] {
+    let flow = pr_flow(b)?
+    let n = list.len(b.blocks)
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, n, PR_NONE)
+    for i in 0u64 .. list.len(flow.order) {
+        at[flow.order[i]] = i
+    }
+    let mut uses: List[u64] = ir.empty_list()
+    ir.fill(mut uses, ir.names(b), PR_NONE)
+    let idom = pr_idoms(flow, n)
+    let mut s = Sinking(
+        flow: take flow,
+        sums: plain_sums(b),
+        idom: take idom,
+        at: take at,
+        uses: take uses,
+    )
+    let mut to: List[u64] = ir.empty_list()
+    ir.fill(mut to, list.len(b.insts), PR_NONE)
+    let mut used: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. n {
+        ir.clear(mut used)
+        ir.terminator_uses(b, t, mut used)
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if !sinks(b, s, calls, k) {
+                ir.operands(b, b.insts[k], mut used, mut defs)
+            }
+        }
+        sink_used(mut s, used, t)
+    }
+    let mut any = false
+    let mut left = list.len(s.flow.order)
+    while left > 0 {
+        left -= 1
+        let t = s.flow.order[left]
+        let r = b.blocks[t].insts
+        let mut k = ir.end(r)
+        while k > int.widen(r.start) {
+            k -= 1
+            if !sinks(b, s, calls, k) {
+                continue
+            }
+            ir.clear(mut used)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut used, mut defs)
+            let mut goal = PR_NONE
+            for d in defs {
+                if s.uses[d] != PR_NONE {
+                    goal = sink_meet(s, goal, s.uses[d])
+                }
+            }
+            let stop = if goal == PR_NONE || goal == t {
+                t
+            } else {
+                sink_stop(b, s, t, k, goal)
+            }
+            if stop != t {
+                to[k] = stop
+                any = true
+            }
+            sink_used(mut s, used, stop)
+        }
+    }
+    if !any {
+        return None
+    }
+    Some(sink_apply(b, s, to))
+}
+
+fn sinks(b: ir.Body, s: Sinking, calls: List[VecCall], k: u64) -> bool {
+    match b.insts[k] {
+        ir.Read(address: a, ..) => match held_at(b, s.sums, a) {
+            Some(held) => held.width == 8,
+            None => false,
+        },
+        ir.Binary(op: op, fail: None, ..) => match op {
+            ir.BitAnd | ir.BitOr | ir.BitXor | ir.Shl | ir.Shr => true,
+            _ => false,
+        },
+        ir.Call(call: c) => calls[int.widen(c.id)] != NotPacked,
+        _ => false,
+    }
+}
+
+fn sink_used(mut s: Sinking, names: List[u64], t: u64) {
+    // A block never reached keeps whatever it names where it is.
+    let from = if s.at[t] == PR_NONE {
+        0
+    } else {
+        t
+    }
+    for u in names {
+        s.uses[u] = sink_meet(s, s.uses[u], from)
+    }
+}
+
+fn sink_meet(s: Sinking, x: u64, y: u64) -> u64 {
+    if x == PR_NONE {
+        return y
+    }
+    let mut a = x
+    let mut c = y
+    while a != c {
+        while s.at[a] > s.at[c] {
+            a = s.idom[a]
+        }
+        while s.at[c] > s.at[a] {
+            c = s.idom[c]
+        }
+    }
+    a
+}
+
+// The last block on the way from `t` to `goal` that instruction `k` can wait for. Each is
+// entered from the one before alone, so none runs more often.
+fn sink_stop(b: ir.Body, s: Sinking, t: u64, k: u64, goal: u64) -> u64 {
+    let mut way: List[u64] = ir.empty_list()
+    let mut x = goal
+    while x != t {
+        if x == 0 || list.len(way) > VEC_NODES {
+            return t
+        }
+        ir.push(mut way, x)
+        x = s.idom[x]
+    }
+    let mut read: Option[ir.AddressId] = None
+    if let ir.Read(address: a, ..) = b.insts[k] {
+        read = Some(a)
+    }
+    let mut stop = t
+    let mut behind = t
+    let mut start = k + 1
+    while let Some(next) = ir.pop(mut way) {
+        let row = b.blocks[next].insts
+        if list.len(s.flow.preds[next]) != 1 || s.flow.preds[next][0] != behind {
+            break
+        }
+        if let Some(a) = read && sink_changes(b, s, a, start, ir.end(b.blocks[behind].insts)) {
+            break
+        }
+        if row.len == 0 || !ir.opens_handler(b, int.widen(row.start)) {
+            stop = next
+        }
+        behind = next
+        start = int.widen(row.start)
+    }
+    stop
+}
+
+// Whether instructions `from .. end` may change what `a` reads.
+fn sink_changes(b: ir.Body, s: Sinking, a: ir.AddressId, from: u64, end: u64) -> bool {
+    for j in from .. end {
+        let changes = match b.insts[j] {
+            ir.Drop(..) | ir.Tick(..) => true,
+            ir.Call(call: c) => !s.sums.quiet[int.widen(c.id)],
+            ir.Store(address: y, ..) => match (held_at(b, s.sums, a), held_at(b, s.sums, y)) {
+                (Some(p), Some(q)) => may_overlap(s.sums, p, q),
+                _ => true,
+            },
+            _ => false,
+        }
+        if changes {
+            return true
+        }
+    }
+    false
+}
+
+fn sink_apply(b: ir.Body, s: Sinking, to: List[u64]) -> ir.Body {
+    let mut w = ir.dup(b)
+    let mut taken: List[List[u64]] = list.with_capacity(list.len(b.blocks))
+    for _ in 0u64 .. list.len(b.blocks) {
+        ir.push(mut taken, ir.empty_list())
+    }
+    // What a moved instruction reads was computed no later in the walk.
+    for t in s.flow.order {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if to[k] != PR_NONE {
+                ir.push(mut taken[to[k]], k)
+            }
+        }
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        for k in taken[t] {
+            ir.push(mut insts, b.insts[k])
+            ir.push(mut origins, b.origins[k])
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if to[k] == PR_NONE {
+                ir.push(mut insts, b.insts[k])
+                ir.push(mut origins, b.origins[k])
+            }
+        }
+        w.blocks[t]
+            .insts = ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(insts) - start))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    w
+}
