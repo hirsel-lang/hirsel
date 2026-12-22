@@ -1,18 +1,21 @@
-const INLINE_NODES: u64 = 64
+const INLINE_NODES: u64 = 96
 
 const INLINE_WORDS: u64 = 16
 
 type InlineBudget {
     left: u64,
     fails: bool,
+    /// The function whose own body is judged, its calls to others taken as they stand.
+    own: Option[u64],
 }
 
 // Whether a call to `id` is lowered as the callee's body, and if so whether that body can
-// fail. Every call in the body must qualify within the same budget, so none is recursive.
-// The caller's key binds each callee this accepts.
+// fail. A callee in it that cannot be embedded anywhere stays a call. Every other one must
+// fit within the same budget, so none is recursive. The caller's key binds each callee
+// this accepts.
 pkg fn inlined(m: source.syntax.Module, c: Checked, id: u64) -> Option[bool] {
-    let mut budget = InlineBudget(left: INLINE_NODES, fails: false)
-    if inline_function(m, c, id, mut budget) {
+    let mut budget = InlineBudget(left: INLINE_NODES, fails: false, own: None)
+    if inline_own(m, c, id) && inline_function(m, c, id, mut budget) {
         Some(budget.fails)
     } else {
         None
@@ -29,21 +32,10 @@ pkg fn native_unit(m: source.syntax.Module, u: u32) -> bool {
 }
 
 fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: InlineBudget) -> bool {
-    if id >= list.len(m.functions) || id >= list.len(c.local_base) {
+    if !inline_ordinary(m, c, id) {
         return false
     }
     let f = view m.functions[id]
-    if signature_only(f)
-        || f.waits
-        || f.test
-        || f.secret_fn
-        || f.private_kernel
-        || f.codec_value
-        || f.generics.len != 0
-        || f.visibility != source.syntax.PUBLIC && native_unit(m, f.unit)
-        || m.units[int.widen(f.unit)].package <= STD_PACKAGE {
-        return false
-    }
     let sig = view c.signatures[id]
     let mut words = INLINE_WORDS
     for k in 0u64 .. list.len(sig.params) {
@@ -60,6 +52,53 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
     let mut result = INLINE_WORDS
     (sig.result == types.UNIT || inline_value(m, c, sig.result, mut result))
         && inline_expr(m, c, f.body, mut budget)
+}
+
+// Whether `id` can be embedded as far as its own body tells. Ending in `return` holds a
+// function apart from its callers.
+fn inline_own(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    if id < list.len(m.functions)
+        && !signature_only(m.functions[id])
+        && ends_in_return(m, m.functions[id].body) {
+        return false
+    }
+    let mut budget = InlineBudget(left: INLINE_NODES, fails: false, own: Some(id))
+    inline_function(m, c, id, mut budget)
+}
+
+fn ends_in_return(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Return(..) => true,
+        Block(stmts: stmts, tail: tail, ..) => {
+            if let Some(x) = tail {
+                return ends_in_return(m, x)
+            }
+            if stmts.len == 0 {
+                return false
+            }
+            match m.stmts[high(stmts) - 1] {
+                Eval(x) => ends_in_return(m, x),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn inline_ordinary(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    if id >= list.len(m.functions) || id >= list.len(c.local_base) {
+        return false
+    }
+    let f = view m.functions[id]
+    !signature_only(f)
+        && !f.waits
+        && !f.test
+        && !f.secret_fn
+        && !f.private_kernel
+        && !f.codec_value
+        && f.generics.len == 0
+        && (f.visibility == source.syntax.PUBLIC || !native_unit(m, f.unit))
+        && m.units[int.widen(f.unit)].package > STD_PACKAGE
 }
 
 fn is_list(c: Checked, t: u32) -> bool {
@@ -99,7 +138,7 @@ fn inline_viewed(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) ->
     inline_value(m, c, t, mut words)
 }
 
-// Scalars and small records of scalars, which are words and own nothing.
+// Scalars and small records and tuples of scalars, which are words and own nothing.
 fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
     if types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR {
         if words == 0 {
@@ -110,6 +149,14 @@ fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> 
     }
     if int.widen(t) < types.FIRST_COMPOSITE {
         return false
+    }
+    if let types.TupleOf(..) = c.tys[int.widen(t)] {
+        for item in types.items(c.tys, t) {
+            if !inline_value(m, c, item, mut words) {
+                return false
+            }
+        }
+        return true
     }
     let types.RecordOf(r) = c.tys[int.widen(t)] else {
         return false
@@ -134,7 +181,7 @@ fn inline_expr(
 ) -> bool {
     let at: u64 = int.widen(e.index)
     let ty = c.types[at]
-    if budget.left == 0 || ty == types.NEVER {
+    if budget.left == 0 {
         return false
     }
     budget.left -= 1
@@ -184,17 +231,34 @@ fn inline_expr(
                 None => true,
             }
         }
-        Call(args: args, ..) => inline_call(m, c, at, args, mut budget),
+        Tuple(items: items, ..) => {
+            let mut words = INLINE_WORDS
+            if !inline_value(m, c, ty, mut words) {
+                return false
+            }
+            for i in low(items) .. high(items) {
+                if m.args[i].mode != source.syntax.PLAIN
+                    || !inline_expr(m, c, m.args[i].value, mut budget) {
+                    return false
+                }
+            }
+            true
+        }
+        While(condition: x, body: b, limit: None, ..) => {
+            inline_expr(m, c, x, mut budget) && inline_expr(m, c, b, mut budget)
+        }
+        Return(value: Some(x), ..) => inline_expr(m, c, x, mut budget),
+        Return(value: None, ..) => true,
+        Call(args: args, ..) => ty != types.NEVER && inline_call(m, c, at, args, mut budget),
         _ => false,
     }
 }
 
 fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBudget) -> bool {
     match m.stmts[s] {
-        Let(name: n, mutable: mutable, value: x, ..) => {
+        Let(name: n, value: x, ..) => {
             let mut words = INLINE_WORDS
-            !mutable
-                && !spelled(m, n, "_")
+            !spelled(m, n, "_")
                 && inline_value(m, c, c.local_ty[int.widen(c.binds[s])], mut words)
                 && inline_expr(m, c, x, mut budget)
         }
@@ -260,7 +324,18 @@ fn inline_call(
             return false
         }
     }
-    kind != FUNCTION || inline_function(m, c, int.widen(c.target[at]), mut budget)
+    if kind != FUNCTION {
+        return true
+    }
+    let id: u64 = int.widen(c.target[at])
+    if let Some(own) = budget.own {
+        return id != own
+    }
+    if inline_own(m, c, id) {
+        return inline_function(m, c, id, mut budget)
+    }
+    budget.fails = true
+    inline_ordinary(m, c, id)
 }
 
 // The callees whose bodies this expression can embed, each once.
