@@ -1009,6 +1009,7 @@
 2:  ldp x29, x30, [sp], #16
     finish
 
+// A failure returns its negative errno, which the entry wrapper reports.
 .section .text.dir_grant,"ax"
     keep 23
     stp x29, x30, [sp, #-16]!
@@ -1035,12 +1036,12 @@
     // Parse inherited descriptor number after "/proc/self/fd/".
     sub x23, x21, #14
     cmp x23, #9
-    b.hi .Ldg_refuse
+    b.hi .Ldg_invalid
     ldrb w9, [x20, #14]
     cmp x23, #1
     b.eq .Ldg_parse
     cmp w9, #48                     // forbid leading zero on multi-digit fd
-    b.eq .Ldg_refuse
+    b.eq .Ldg_invalid
 .Ldg_parse:
     mov w22, #0
     mov x10, #0
@@ -1049,7 +1050,7 @@
     ldrb w9, [x20, x12]
     sub w9, w9, #48
     cmp w9, #9
-    b.hi .Ldg_refuse
+    b.hi .Ldg_invalid
     madd w22, w22, w11, w9
     add x10, x10, #1
     cmp x10, x23
@@ -1059,12 +1060,12 @@
     mov w0, w22
     mov x1, sp
     bl fstat
-    cbnz w0, .Ldg_refuse
     ldrh w9, [sp, #4]
     add sp, sp, #144
+    cbnz w0, .Ldg_refuse
     and w9, w9, #0xf000
     cmp w9, #0x4000                 // S_IFDIR
-    b.ne .Ldg_refuse
+    b.ne .Ldg_other
     sub sp, sp, #16
     str xzr, [sp]
     mov w0, w22
@@ -1089,10 +1090,20 @@
     orr x0, x0, x19
     ldp x29, x30, [sp], #16
     finish
+.Ldg_invalid:
+    mov x0, #-22
+    b .Ldg_done
+.Ldg_other:
+    mov x0, #-20
+    b .Ldg_done
 .Ldg_refuse:
-    mov w0, #103
-    bl _exit
-    brk #0
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    neg x0, x0
+.Ldg_done:
+    ldp x29, x30, [sp], #16
+    finish
 
 .section .text.dir_open,"ax"
     keep 23
@@ -2887,3 +2898,156 @@
 
 .section .text.scoped_exec_start,"ax"
     scoped_entry 1
+
+.macro create_error
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    neg x0, x0
+.endm
+
+// openat(w0, x1) for a directory descriptor: O_SEARCH | O_CLOEXEC and \extra.
+.macro create_open extra=0
+    sub sp, sp, #16
+    str xzr, [sp]
+    movz w2, #0x4110, lsl #16
+    .if \extra
+    orr w2, w2, #\extra
+    .endif
+    bl openat
+    add sp, sp, #16
+    tbnz w0, #31, .Lopen_error\@
+    mov w0, w0
+    b .Lopen_done\@
+.Lopen_error\@:
+    create_error
+.Lopen_done\@:
+.endm
+
+// dir_create(path) creates the missing end of a writable grant and opens it. The nearest
+// existing ancestor opens as named. Below it each component is made with mode 0700 and opened
+// relative to its parent, so none may be a symlink or "..". A failure returns its errno.
+.section .text.dir_create,"ax"
+    keep 25
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    sub sp, sp, #4096
+    sub sp, sp, #16
+    ldp x9, x10, [x0]
+    cmp x10, #4096
+    b.hs .Lcreate_long
+    mov x19, sp
+    add x20, x19, x10                 // end of the path
+    mov x11, x19
+.Lcreate_copy:
+    cbz x10, .Lcreate_copied
+    ldrb w12, [x9], #1
+    strb w12, [x11], #1
+    sub x10, x10, #1
+    b .Lcreate_copy
+.Lcreate_copied:
+    strb wzr, [x20]
+    mov x21, x20                      // start of the missing part
+.Lcreate_back:
+    cmp x21, x19
+    b.eq .Lcreate_here
+    ldrb w9, [x21, #-1]
+    cmp w9, #47
+    b.ne .Lcreate_name
+    sub x21, x21, #1
+    b .Lcreate_back
+.Lcreate_name:
+    cmp x21, x19
+    b.eq .Lcreate_here
+    ldrb w9, [x21, #-1]
+    cmp w9, #47
+    b.eq .Lcreate_ancestor
+    sub x21, x21, #1
+    b .Lcreate_name
+.Lcreate_ancestor:
+    ldrb w23, [x21]
+    strb wzr, [x21]
+    mov w0, #-2                       // AT_FDCWD
+    mov x1, x19
+    create_open
+    strb w23, [x21]
+    cmn x0, #2
+    b.eq .Lcreate_back
+    b .Lcreate_opened
+.Lcreate_here:
+    mov w9, #46
+    str x9, [sp, #4096]
+    mov w0, #-2
+    add x1, sp, #4096
+    create_open
+.Lcreate_opened:
+    tbnz x0, #63, .Lcreate_done
+    mov x22, x0
+.Lcreate_walk:
+    cmp x21, x20
+    b.eq .Lcreate_last
+    ldrb w9, [x21]
+    cmp w9, #47
+    b.ne .Lcreate_component
+    add x21, x21, #1
+    b .Lcreate_walk
+.Lcreate_component:
+    mov x24, x21
+.Lcreate_scan:
+    cmp x24, x20
+    b.eq .Lcreate_scanned
+    ldrb w9, [x24]
+    cmp w9, #47
+    b.eq .Lcreate_scanned
+    add x24, x24, #1
+    b .Lcreate_scan
+.Lcreate_scanned:
+    ldrb w23, [x24]                   // the separator to restore
+    strb wzr, [x24]
+    ldrb w9, [x21]
+    cmp w9, #46
+    b.ne .Lcreate_make
+    ldrb w9, [x21, #1]
+    cbz w9, .Lcreate_next
+    cmp w9, #46
+    b.ne .Lcreate_make
+    ldrb w9, [x21, #2]
+    cbnz w9, .Lcreate_make
+    mov x25, #-22
+    b .Lcreate_close
+.Lcreate_make:
+    mov w0, w22
+    mov x1, x21
+    mov w2, #448
+    bl mkdirat
+    cbz w0, .Lcreate_enter
+    create_error
+    mov x25, x0
+    cmn x0, #17
+    b.ne .Lcreate_close
+.Lcreate_enter:
+    mov w0, w22
+    mov x1, x21
+    create_open 0x100                 // O_NOFOLLOW
+    mov x25, x0
+.Lcreate_close:
+    mov w0, w22
+    bl close
+    tbnz x25, #63, .Lcreate_failed
+    mov x22, x25
+.Lcreate_next:
+    strb w23, [x24]
+    mov x21, x24
+    b .Lcreate_walk
+.Lcreate_last:
+    mov x0, x22
+    b .Lcreate_done
+.Lcreate_failed:
+    mov x0, x25
+    b .Lcreate_done
+.Lcreate_long:
+    mov x0, #-36
+.Lcreate_done:
+    mov sp, x29
+    ldp x29, x30, [sp], #16
+    finish

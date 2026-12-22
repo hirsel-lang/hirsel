@@ -105,6 +105,7 @@ pub fn host_entry_with_shift(
     let mut slot = 0u64
     let mut next = 0u64
     let mut ordinal = 0u32
+    let mut missing: List[(u64, ir.ValueId)] = ir.empty_list()
     for i in 0u64 .. list.len(sig.params) {
         let ty = sig.params[i]
         if c.fault_runtime {
@@ -182,7 +183,14 @@ pub fn host_entry_with_shift(
                     0
                 },
             )
-            one(runtime2(mut l, "dir_grant", text, rights, 1, true))
+            // The launcher rebinds a slot only to a directory that exists.
+            let creates = ty == types.DIR && !grants[next].2 && grants[next].0 != native.LAUNCH_DIR
+            if creates {
+                ir.push(mut missing, (list.len(values), text))
+            }
+            let fd = one(runtime2(mut l, "dir_grant", text, rights, 1, true))
+            checked_dir(m, c, mut l, text, fd, creates)
+            fd
         } else if ty == types.EXEC {
             option.unwrap(bound_exec)
         } else if ty == types.CLOCK || ty == types.RANDOM || ty == types.COMPILER {
@@ -199,6 +207,10 @@ pub fn host_entry_with_shift(
     }
     if next != list.len(grants) {
         return Error("unused entry grant")
+    }
+    for (at, text) in missing {
+        let fd = created_dir(m, c, mut l, text, values[at][0])
+        values[at] = [fd]
     }
     let mut indirect: List[bool] = ir.empty_list()
     ir.fill(mut indirect, list.len(values), false)
@@ -224,6 +236,101 @@ pub fn host_entry_with_shift(
     }
     let mut p = blank()
     assemble(take l, mut p)
+}
+
+// Refuses the start when a directory grant did not open. With `creates` a missing directory
+// passes, for `created_dir` to make once every other grant is checked.
+fn checked_dir(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    text: ir.ValueId,
+    fd: ir.ValueId,
+    creates: bool,
+) {
+    let zero = constant(mut l, 0)
+    let mut failed = compare(mut l, ir.Lt, types.I64, fd, zero)
+    if creates {
+        let absent = constant(mut l, 0xfffffffffffffffe)
+        let other = compare(mut l, ir.Ne, types.U64, fd, absent)
+        failed = wrap(mut l, ir.BitAnd, failed, other)
+    }
+    let refused = block(mut l, 0)
+    let next = block(mut l, 0)
+    branch(mut l, failed, refused, next)
+    l.cur = Some(refused)
+    refuse_dir(m, c, mut l, text, fd)
+    l.cur = Some(next)
+}
+
+fn created_dir(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    text: ir.ValueId,
+    fd: ir.ValueId,
+) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let missing = compare(mut l, ir.Lt, types.I64, fd, zero)
+    let create = block(mut l, 0)
+    let join = block(mut l, 1)
+    let opened = block(mut l, 0)
+    branch(mut l, missing, create, opened)
+    l.cur = Some(opened)
+    jump1(mut l, join, fd)
+    l.cur = Some(create)
+    let made = one(runtime1(mut l, "dir_create", text, 1, false))
+    checked_dir(m, c, mut l, text, made, false)
+    jump1(mut l, join, made)
+    l.cur = Some(join)
+    params_of(l, join)[0]
+}
+
+// Writes the line the task shells' `refuse_directory` writes, then stops with status 103.
+fn refuse_dir(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    text: ir.ValueId,
+    result: ir.ValueId,
+) {
+    let buf = one(runtime0(mut l, "list_new", 1, true))
+    push_bytes_lit(mut l, buf, b"not started: directory grant `")
+    let n = read_word(mut l, text, 1)
+    let dst = reserve(mut l, buf, packed_list(1), n)
+    let src = read_word(mut l, text, 0)
+    let _ = runtime3(mut l, "move_bytes", dst, src, n, 0, false)
+    let zero = constant(mut l, 0)
+    let errno = wrap(mut l, ir.Sub, zero, result)
+    let write = block(mut l, 0)
+    let reasons: List[
+        (List[u64], Bytes),
+    ] = [
+        ([2], b"`: directory does not exist\n"),
+        ([1, 13], b"`: permission denied\n"),
+        ([20, 40], b"`: not a directory\n"),
+    ]
+    for (codes, reason) in reasons {
+        let mut matched = zero
+        for code in codes {
+            let number = constant(mut l, code)
+            let equal = compare(mut l, ir.Eq, types.U64, errno, number)
+            matched = wrap(mut l, ir.BitOr, matched, equal)
+        }
+        let named = block(mut l, 0)
+        let next = block(mut l, 0)
+        branch(mut l, matched, named, next)
+        l.cur = Some(named)
+        push_bytes_lit(mut l, buf, reason)
+        jump(mut l, write, [])
+        l.cur = Some(next)
+    }
+    push_bytes_lit(mut l, buf, b"`: cannot be opened\n")
+    jump(mut l, write, [])
+    l.cur = Some(write)
+    let fd = constant(mut l, 2)
+    let _ = runtime2(mut l, "write_bytes", buf, fd, 2, false)
+    refuse_exec(m, c, mut l)
 }
 
 // Store files hold private state, so this precedes every grant. A scoped launch does the same
@@ -283,6 +390,7 @@ pub fn test_entry(
         }
     }
     let test_stack = params_of(l, first)[0]
+    let mut missing: List[(u64, ir.ValueId)] = ir.empty_list()
     let lent = roots_lent(c)
     let mut root = 0u32
     for g in grants {
@@ -315,7 +423,12 @@ pub fn test_entry(
                     0
                 },
             )
-            one(runtime2(mut l, "dir_grant", text, rights, 1, true))
+            let fd = one(runtime2(mut l, "dir_grant", text, rights, 1, true))
+            checked_dir(m, c, mut l, text, fd, !g.2)
+            if !g.2 {
+                ir.push(mut missing, (list.len(handles), text))
+            }
+            fd
         } else if g.0 == types.COMPILER {
             let none = constant(mut l, 0)
             test_compiler(mut l, g.1, none)
@@ -325,6 +438,10 @@ pub fn test_entry(
             constant(mut l, g.1)
         }
         ir.push(mut handles, (g.0, value))
+    }
+    for (at, text) in missing {
+        let fd = created_dir(m, c, mut l, text, handles[at].1)
+        handles[at] = (types.DIR, fd)
     }
     let suite = !list.is_empty(c.test_dispatch)
     if !suite && !c.seeded_test {
@@ -826,6 +943,15 @@ fn host_call(
     if op == check.COMPONENT {
         return Ok(Some(component(m, c, mut l, type_at(c, check.arg(m, args, 0).value), vs[0])))
     }
+    if waiting_file_op(op) {
+        // A moved file still belongs to the caller if the check fails.
+        let mut pending: List[u64] = ir.empty_list()
+        if op == check.CLOSE {
+            hold_argument(m, c, mut l, vs, types.HOST_FILE, mut pending)
+        }
+        task_cancel_point(mut l)
+        commit_arguments(m, c, mut l, pending)
+    }
     // Without a run registry every Dir word is a descriptor, never a designation.
     if !l.program.served_dir && dir_view_op(op) {
         return Ok(Some(descriptor_view(mut l, op, vs)))
@@ -837,6 +963,19 @@ fn host_call(
         }
     }
     local_host_call(m, c, mut l, args, op, ty, take vs)
+}
+
+// The operations on a Dir, HostFile or HostEntries that core declares `waits`.
+fn waiting_file_op(op: u32) -> bool {
+    (op <= check.CLOSE && op != check.READ_ONLY)
+        || (op >= check.RENAME_DIR && op <= check.DIR_RESTRICT && op != check.COMPONENT)
+        || op == check.LIVE_METADATA
+        || op == check.DIR_WINDOWS_BACKED
+        || op == check.CREATE_PRIVATE
+        || op == check.CREATE_READONLY
+        || op == check.ZERO_EXTENSION
+        || op == check.ZERO_AT
+        || op == check.SYNC_DIR_AT
 }
 
 fn local_host_call(
@@ -1270,6 +1409,9 @@ fn capability_call(
     let (values, _) = call_args(m, c, mut l, args, kind, target)?
     if l.cur == None {
         return Ok(None)
+    }
+    if kind == check.WRITE_BYTES {
+        task_cancel_point(mut l)
     }
     let out = if kind == check.ENV_CALL {
         env_call(mut l, values, target)

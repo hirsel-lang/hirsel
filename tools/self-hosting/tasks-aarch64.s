@@ -177,6 +177,17 @@
 .section .text.task_check_cancel
     CHECK
 
+// The check a waiting operation makes before anything else. Without a visible request it
+// makes no call, so an observed run counts only explicit checks.
+.section .text.task_poll_cancel
+    ldrb w9, [x28, #176]
+    cbz w9, .Lunrequested
+    ldr x9, [x28, #184]
+    cbnz x9, .Lunrequested
+    CHECK
+.Lunrequested:
+    RETURN
+
 // Context.task points to the scheduler's Task, whose input starts with
 // the spawn grant. The root has no Task and reads Config.root_limit.
 .section .text.task_root_limit

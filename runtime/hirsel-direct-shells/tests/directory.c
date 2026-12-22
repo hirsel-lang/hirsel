@@ -1198,6 +1198,38 @@ static void refuses_changes(Word ctx, Word dir) {
     ok(hirsel_core_host_op(ctx, 3, entries, NULL, 0, 0));
 }
 
+typedef struct { uint8_t op, mode; Word handle; Buffer *operand; } Request;
+
+static uint8_t requested(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Request *q = (Request *)*input;
+    Outcome r = q->op == 46 ? hirsel_core_host_stat(ctx, 46, q->handle, q->operand, 0, 0).outcome
+                            : hirsel_core_host_op(ctx, q->op, q->handle, q->operand, q->mode, 0);
+    assert(r.status == 1);
+    return r.status;
+}
+
+// CONC-7: a cancelled task's next operation ends it before the operation has any effect.
+static void cancelled_files(Word ctx, Word dir) {
+    char bytes[8];
+    Buffer kept = {"kept", 4, 0}, never = {"never", 5, 0}, bad = {"bad", 3, 0}, room = {bytes, 0, 8};
+    Word file = ok(hirsel_core_host_op(ctx, 0, dir, &kept, 1, 0));
+    Word source = ok(hirsel_core_host_op(ctx, 0, dir, &kept, 0, 0));
+    Request rows[] = {{0, 1, dir, &never}, {1, 0, source, &room}, {2, 0, file, &bad},
+                      {6, 0, dir, &never}, {8, 0, dir, &kept}, {46, 0, dir, &kept}};
+    for (unsigned i = 0; i < sizeof rows / sizeof *rows; ++i) {
+        Word value = 0, task = spawn(ctx, (Word)&rows[i], requested);
+        hirsel_core_cancel(ctx, task);
+        Join j = hirsel_core_join(ctx, task, &value, 1);
+        assert(!j.status && j.kind == 2 && j.causes);
+        hirsel_core_causes_drop(j.causes);
+    }
+    struct stat st;
+    assert(access("never", F_OK) && !stat("kept", &st) && !st.st_size);
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    ok(hirsel_core_host_op(ctx, 3, source, NULL, 0, 0));
+}
+
 static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     (void)out;
     Word dir = hirsel_core_entry_grant(cfg, 0, 0), plain = hirsel_core_entry_grant(cfg, 0, 1);
@@ -1331,6 +1363,7 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     hirsel_core_hostfile_drop(ctx, many);
     assert(hirsel_core_host_op(ctx, 45, many, &buf, 0, 0).error == 4);
     denied(hirsel_core_host_op(ctx, 44, dir, &(Buffer){"door", 4, 0}, 0, 0));
+    cancelled_files(ctx, dir);
     // The restricted views and the two child directories stay open.
     assert(count_open_fds() == fds + 4);
     return 0;

@@ -5,7 +5,8 @@
     ret
 .endm
 
-# Directory handles retain the read-only bit above the descriptor.
+# Directory handles retain the read-only bit above the descriptor. A failure returns its
+# negative errno, which the entry wrapper reports.
 .section .text.dir_grant,"ax"
     push rbp
     mov rbp, rsp
@@ -25,11 +26,8 @@
     test rax, rax
     js .Lgrant_error
     or rax, r8
-    finish
 .Lgrant_error:
-    mov edi, 103
-    mov eax, 231
-    syscall
+    finish
 
 # A relative path below the frame at rsp: no NUL, and no empty, "." or ".." component.
 .macro beneath_path denied, long
@@ -4976,3 +4974,157 @@
     mov edi, 103
     mov eax, 231
     syscall
+
+# dir_create(path) creates the missing end of a writable grant and opens it. The nearest
+# existing ancestor opens as named. Below it each component is made with mode 0700 and opened
+# relative to its parent, so none may be a symlink or "..". A failure returns its errno.
+.section .text.dir_create,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4128
+    mov rsi, [rdi]
+    add rdi, 8
+    mov rcx, [rdi]
+    cmp rcx, 4096
+    jae .Lcreate_long
+    mov rdx, rsp
+.Lcreate_copy:
+    test rcx, rcx
+    jz .Lcreate_copied
+    movzx eax, BYTE PTR [rsi]
+    mov [rdx], al
+    add rsi, 1
+    add rdx, 1
+    sub rcx, 1
+    jmp .Lcreate_copy
+.Lcreate_copied:
+    xor eax, eax
+    mov [rdx], al
+    mov r9, rdx                       # end of the path
+    mov rbx, rdx                      # start of the missing part
+.Lcreate_back:
+    cmp rbx, rsp
+    je .Lcreate_here
+    mov r8, rbx
+    sub r8, 1
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 47
+    jne .Lcreate_name
+    mov rbx, r8
+    jmp .Lcreate_back
+.Lcreate_name:
+    cmp rbx, rsp
+    je .Lcreate_here
+    mov r8, rbx
+    sub r8, 1
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 47
+    je .Lcreate_ancestor
+    mov rbx, r8
+    jmp .Lcreate_name
+.Lcreate_ancestor:
+    movzx r8d, BYTE PTR [rbx]
+    xor eax, eax
+    mov [rbx], al
+    mov rdi, -100
+    mov rsi, rsp
+    mov edx, 0x290000                 # O_PATH | O_DIRECTORY | O_CLOEXEC
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+    mov [rbx], r8b
+    cmp rax, -2
+    je .Lcreate_back
+    jmp .Lcreate_opened
+.Lcreate_here:
+    mov eax, 46
+    mov [rbp-16], rax
+    mov rdi, -100
+    lea rsi, [rbp-16]
+    mov edx, 0x290000
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+.Lcreate_opened:
+    test rax, rax
+    js .Lcreate_done
+    mov [rbp-8], rax
+.Lcreate_walk:
+    cmp rbx, r9
+    je .Lcreate_last
+    movzx eax, BYTE PTR [rbx]
+    cmp eax, 47
+    jne .Lcreate_component
+    add rbx, 1
+    jmp .Lcreate_walk
+.Lcreate_component:
+    mov r8, rbx
+.Lcreate_scan:
+    cmp r8, r9
+    je .Lcreate_scanned
+    movzx eax, BYTE PTR [r8]
+    cmp eax, 47
+    je .Lcreate_scanned
+    add r8, 1
+    jmp .Lcreate_scan
+.Lcreate_scanned:
+    movzx eax, BYTE PTR [r8]
+    mov [rbp-16], rax                 # the separator to restore
+    xor eax, eax
+    mov [r8], al
+    movzx eax, BYTE PTR [rbx]
+    cmp eax, 46
+    jne .Lcreate_make
+    mov rdx, rbx
+    add rdx, 1
+    movzx eax, BYTE PTR [rdx]
+    test eax, eax
+    jz .Lcreate_next
+    cmp eax, 46
+    jne .Lcreate_make
+    add rdx, 1
+    movzx eax, BYTE PTR [rdx]
+    test eax, eax
+    jnz .Lcreate_make
+    mov r10, -22
+    jmp .Lcreate_close
+.Lcreate_make:
+    mov rdi, [rbp-8]
+    mov rsi, rbx
+    mov edx, 448
+    mov eax, 258
+    syscall
+    mov r10, rax
+    test rax, rax
+    jz .Lcreate_enter
+    cmp rax, -17
+    jne .Lcreate_close
+.Lcreate_enter:
+    mov rdi, [rbp-8]
+    mov rsi, rbx
+    mov edx, 0x2b0000                 # the same, with O_NOFOLLOW
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+    mov r10, rax
+.Lcreate_close:
+    mov rdi, [rbp-8]
+    mov eax, 3
+    syscall
+    mov [rbp-8], r10
+    mov rax, r10
+    test rax, rax
+    js .Lcreate_done
+.Lcreate_next:
+    mov rax, [rbp-16]
+    mov [r8], al
+    mov rbx, r8
+    jmp .Lcreate_walk
+.Lcreate_last:
+    mov rax, [rbp-8]
+    jmp .Lcreate_done
+.Lcreate_long:
+    mov rax, -36
+.Lcreate_done:
+    leave
+    finish

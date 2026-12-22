@@ -194,6 +194,20 @@
 .section .text.task_check_cancel
     STATUS_CALL
 
+// The check a waiting operation makes before anything else. Without a visible request it
+// makes no call, so an observed run counts only explicit checks.
+.section .text.task_poll_cancel
+    movzx eax, BYTE PTR [r14+176]
+    test eax, eax
+    je .Lunrequested
+    mov rax, [r14+184]
+    test rax, rax
+    jne .Lunrequested
+    STATUS_CALL
+.Lunrequested:
+    xor edx, edx
+    ret
+
 // Context.task points to the scheduler's Task, whose input starts with
 // the spawn grant. The root has no Task and reads Config.root_limit.
 .section .text.task_root_limit

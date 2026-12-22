@@ -170,6 +170,7 @@
     ldr x9, .Lconfig
     tbz x9, #0, .Lexit
     cbz x0, .Lexit
+    tbnz x0, #1, .Lrefused          // lower.refuse_exec
     and x0, x2, #255
     tbnz x9, #61, .Lexit            // native.exit_config
     sub x10, x0, #101               // 0 and 101 to 103 exit 1
@@ -1165,10 +1166,7 @@
     svc #0
     tbnz x0, #63, 1f
     orr x0, x0, x9
-    finish
-1:  mov x0, #103
-    mov x8, #94
-    svc #0
+1:  finish
 
 .section .text.dir_open,"ax"
     mov x9, x2
@@ -3764,3 +3762,138 @@
 .Lzero_denied:
     mov x0, #-13
     finish
+
+// openat(x0, x1) for a directory descriptor: O_PATH | O_DIRECTORY | O_CLOEXEC and \extra.
+.macro create_open extra=0
+    mov x2, #0x280000
+    mov x9, #0x4000 + \extra
+    orr x2, x2, x9
+    mov x3, #0
+    mov x8, #56
+    svc #0
+.endm
+
+// dir_create(path) creates the missing end of a writable grant and opens it. The nearest
+// existing ancestor opens as named. Below it each component is made with mode 0700 and opened
+// relative to its parent, so none may be a symlink or "..". A failure returns its errno.
+.section .text.dir_create,"ax"
+    keep 25
+    enter_frame 4096
+    sub sp, sp, #16
+    ldp x9, x10, [x0]
+    cmp x10, #4096
+    b.hs .Lcreate_long
+    mov x19, sp
+    add x20, x19, x10                 // end of the path
+    mov x11, x19
+.Lcreate_copy:
+    cbz x10, .Lcreate_copied
+    ldrb w12, [x9], #1
+    strb w12, [x11], #1
+    sub x10, x10, #1
+    b .Lcreate_copy
+.Lcreate_copied:
+    strb wzr, [x20]
+    mov x21, x20                      // start of the missing part
+.Lcreate_back:
+    cmp x21, x19
+    b.eq .Lcreate_here
+    ldrb w9, [x21, #-1]
+    cmp w9, #47
+    b.ne .Lcreate_name
+    sub x21, x21, #1
+    b .Lcreate_back
+.Lcreate_name:
+    cmp x21, x19
+    b.eq .Lcreate_here
+    ldrb w9, [x21, #-1]
+    cmp w9, #47
+    b.eq .Lcreate_ancestor
+    sub x21, x21, #1
+    b .Lcreate_name
+.Lcreate_ancestor:
+    ldrb w23, [x21]
+    strb wzr, [x21]
+    mov x0, #-100
+    mov x1, x19
+    create_open
+    strb w23, [x21]
+    cmn x0, #2
+    b.eq .Lcreate_back
+    b .Lcreate_opened
+.Lcreate_here:
+    mov w9, #46
+    str x9, [sp, #4096]
+    mov x0, #-100
+    add x1, sp, #4096
+    create_open
+.Lcreate_opened:
+    tbnz x0, #63, .Lcreate_done
+    mov x22, x0
+.Lcreate_walk:
+    cmp x21, x20
+    b.eq .Lcreate_last
+    ldrb w9, [x21]
+    cmp w9, #47
+    b.ne .Lcreate_component
+    add x21, x21, #1
+    b .Lcreate_walk
+.Lcreate_component:
+    mov x24, x21
+.Lcreate_scan:
+    cmp x24, x20
+    b.eq .Lcreate_scanned
+    ldrb w9, [x24]
+    cmp w9, #47
+    b.eq .Lcreate_scanned
+    add x24, x24, #1
+    b .Lcreate_scan
+.Lcreate_scanned:
+    ldrb w23, [x24]                   // the separator to restore
+    strb wzr, [x24]
+    ldrb w9, [x21]
+    cmp w9, #46
+    b.ne .Lcreate_make
+    ldrb w9, [x21, #1]
+    cbz w9, .Lcreate_next
+    cmp w9, #46
+    b.ne .Lcreate_make
+    ldrb w9, [x21, #2]
+    cbnz w9, .Lcreate_make
+    mov x25, #-22
+    b .Lcreate_close
+.Lcreate_make:
+    mov x0, x22
+    mov x1, x21
+    mov x2, #448
+    mov x8, #34
+    svc #0
+    mov x25, x0
+    cbz x0, .Lcreate_enter
+    cmn x0, #17
+    b.ne .Lcreate_close
+.Lcreate_enter:
+    mov x0, x22
+    mov x1, x21
+    create_open 0x8000                // O_NOFOLLOW
+    mov x25, x0
+.Lcreate_close:
+    mov x0, x22
+    mov x8, #57
+    svc #0
+    tbnz x25, #63, .Lcreate_failed
+    mov x22, x25
+.Lcreate_next:
+    strb w23, [x24]
+    mov x21, x24
+    b .Lcreate_walk
+.Lcreate_last:
+    mov x0, x22
+    b .Lcreate_done
+.Lcreate_failed:
+    mov x0, x25
+    b .Lcreate_done
+.Lcreate_long:
+    mov x0, #-36
+.Lcreate_done:
+    leave_frame
