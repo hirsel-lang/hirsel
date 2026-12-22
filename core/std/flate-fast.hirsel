@@ -12,19 +12,12 @@ const DIST_MASK: u64 = 255
 
 const DIST_FAST_OFF: u64 = 1024
 
-// The matches and literals a burst reads before it copies them.
-type Batch: send {
-    matches: Inline[u64, 64],
-    literals: Inline[u8, 1024]
-}
-
 type Fast: send {
-    entries: Inline[u64, 1536],
-    batch: Batch
+    entries: Inline[u64, 1536]
 }
 
 fn empty_fast() -> Fast noalloc {
-    Fast(entries: [0; 1536], batch: Batch(matches: [0; 64], literals: [0; 1024]))
+    Fast(entries: [0; 1536])
 }
 
 // A fast entry spends the bits counted from bit 0. A literal is the byte above them, below
@@ -374,22 +367,14 @@ fn fixed_entries() -> Inline[u64, 1536] noalloc {
 
 const FIXED_ENTRIES: Inline[u64, 1536] = fixed_entries()
 
-// A batch takes no third literal in a row past this many, which leaves two for each match
-// and a whole vector after the last.
-const LITERALS: u64 = 873
-
-// The most one step of a batch writes: two literals, a match and a vector's slack.
+// The most one step writes: two literals, a match and a vector's slack.
 const MARGIN: u64 = 278
 
 type Reading {
     bits: u64,
     dst: u64,
-    literals: u64
-}
-
-type Copying {
-    used: u64,
-    dst: u64
+    length: u64,
+    distance: u64
 }
 
 // The base of a length or distance entry with the extra bits after its code.
@@ -412,87 +397,85 @@ fn resolve(entries: View[Inline[u64, 1536]], e: u64, w: u64) -> u64 noalloc {
     }
 }
 
-// Read up to `count` matches while whole words hold their bits and the output has room, and stop before any
-// that is neither a literal nor a match. Returns the matches read. Each holds its distance from
-// bit 0, the literals read before it from bit 16 and its length from bit 32.
-fn read_symbols(
+// Decode symbols while whole words hold their bits and the output has room, and stop before any
+// that is neither a literal nor a match. A match that is close, reaches before `origin` or
+// reaches too far is read but not copied: `st` has its length and distance, and the result is
+// where its bits start.
+fn decode_symbols(
     input: Bytes,
     entries: View[Inline[u64, 1536]],
     stop: u64,
-    room: u64,
-    count: u64,
+    last: u64,
+    origin: u64,
+    reach: u64,
+    mut out: Bytes,
     mut st: Reading,
-    mut matches: Inline[u64, 64],
-    mut literals: Inline[u8, 1024],
 ) -> u64 noalloc {
     let mut p = st.bits
-    // Literals read, and those with the bytes of the matches.
-    let mut k: u64 = 0
-    let mut size: u64 = 0
-    let mut n: u64 = 0
-    while n < count {
+    let mut pos = st.dst
+    let mut mark: u64 = 0
+    while pos <= last {
         let at = p >> 3
-        if at > stop || int.wrapping_add(size, k) > room {
+        if at > stop {
             break
         }
         let word: u64 = list.word_le(input, at)
         let mut w = word >> (p & 7)
         let mut e = entries[w & LIT_MASK]
         if e < AN_OTHER {
-            literals[k & 1023] = int.truncate(e >> 8)
-            k = int.wrapping_add(k, 1)
+            // Literals gather in a word, stored with one check.
+            let mut n: u64 = 1
+            let mut run = e >> 8
             p = int.wrapping_add(p, e & 63)
             w = w >> (e & 63)
             e = entries[w & LIT_MASK]
             if e < AN_OTHER {
-                literals[k & 1023] = int.truncate(e >> 8)
-                k = int.wrapping_add(k, 1)
+                n = 2
+                run = run | (e & 0xff00)
                 p = int.wrapping_add(p, e & 63)
                 w = w >> (e & 63)
                 e = entries[w & LIT_MASK]
                 if e < AN_OTHER {
-                    literals[k & 1023] = int.truncate(e >> 8)
-                    k = int.wrapping_add(k, 1)
+                    n = 3
+                    run = run | ((e & 0xff00) << 8)
                     p = int.wrapping_add(p, e & 63)
                     w = w >> (e & 63)
                     e = entries[w & LIT_MASK]
                     if e < AN_OTHER {
-                        literals[k & 1023] = int.truncate(e >> 8)
-                        k = int.wrapping_add(k, 1)
+                        n = 4
+                        run = run | ((e & 0xff00) << 16)
                         p = int.wrapping_add(p, e & 63)
                         w = w >> (e & 63)
                         e = entries[w & LIT_MASK]
                         if e < AN_OTHER {
-                            literals[k & 1023] = int.truncate(e >> 8)
-                            k = int.wrapping_add(k, 1)
+                            n = 5
+                            run = run | ((e & 0xff00) << 24)
                             p = int.wrapping_add(p, e & 63)
                             w = w >> (e & 63)
                             e = entries[w & LIT_MASK]
                             if e < AN_OTHER {
-                                literals[k & 1023] = int.truncate(e >> 8)
-                                k = int.wrapping_add(k, 1)
+                                n = 6
+                                run = run | ((e & 0xff00) << 32)
                                 p = int.wrapping_add(p, e & 63)
                             }
                         }
                     }
-                    if k > LITERALS {
-                        break
-                    }
+                    list.set_word_le(mut out, pos, run)
+                    pos = int.wrapping_add(pos, n)
                     continue
                 }
             }
+            list.set_word_le(mut out, pos, run)
+            pos = int.wrapping_add(pos, n)
         }
-        let mark = p
+        let start = p
         let mut length: u64 = 0
         if e < A_BASE {
             e = resolve(entries, e, w)
             if e < AN_OTHER {
-                literals[k & 1023] = int.truncate(e >> 8)
-                k = int.wrapping_add(k, 1)
+                out[pos] = int.truncate(e >> 8)
+                pos = int.wrapping_add(pos, 1)
                 p = int.wrapping_add(p, e & 63)
-                if k > LITERALS {
-                    break
-                }
                 continue
             }
             if e < A_BASE {
@@ -501,7 +484,7 @@ fn read_symbols(
             length = extended(e, w)
             p = int.wrapping_add(p, e & 63)
             if p >> 3 > stop {
-                p = mark
+                p = start
                 break
             }
             let word2: u64 = list.word_le(input, p >> 3)
@@ -515,92 +498,41 @@ fn read_symbols(
         let mut d = entries[int.wrapping_add(DIST_FAST_OFF, w & DIST_MASK)]
         if d < A_BASE {
             if d & A_SUBTABLE == 0 || p >> 3 > stop {
-                p = mark
+                p = start
                 break
             }
             let word3: u64 = list.word_le(input, p >> 3)
             w = word3 >> (p & 7)
             d = subentry(entries, d, w >> DIST_ROOT)
             if d < A_BASE {
-                p = mark
+                p = start
                 break
             }
         }
-        matches[n & 63] = extended(d, w) | (k << 16) | (length << 32)
+        let distance = extended(d, w)
         p = int.wrapping_add(p, d & 63)
-        size = int.wrapping_add(size, length)
-        n = int.wrapping_add(n, 1)
-    }
-    st.bits = p
-    st.dst = int.wrapping_add(st.dst, int.wrapping_add(size, k))
-    st.literals = k
-    n
-}
-
-// Copy matches from `first`, each after its literals, until one is close, reaches before
-// `origin` or reaches too far. Returns its index.
-fn copy_matches(
-    mut out: Bytes,
-    matches: View[Inline[u64, 64]],
-    literals: View[Inline[u8, 1024]],
-    origin: u64,
-    reach: u64,
-    first: u64,
-    count: u64,
-    mut st: Copying,
-) -> u64 noalloc {
-    let mut i = first
-    let mut used = st.used
-    let mut dst = st.dst
-    while i < count {
-        let m = matches[i & 63]
-        let upto = (m >> 16) & 0x7ff
-        let run = int.wrapping_sub(upto, used)
-        let match_at = int.wrapping_add(dst, run)
-        let distance = m & 0xffff
-        if int.wrapping_sub(distance, 16) > reach || distance > int.wrapping_sub(match_at, origin) {
+        if int.wrapping_sub(distance, 16) > reach || distance > int.wrapping_sub(pos, origin) {
+            st.length = length
+            st.distance = distance
+            mark = start
             break
         }
-        let v: Simd[u8, 16] = inline.lanes(literals, used)
-        list.set_lanes(mut out, dst, v)
-        if run > 16 {
-            copy_run_on(mut out, literals, used, dst, run)
-        }
-        used = upto
-        let src = int.wrapping_sub(match_at, distance)
-        let length = m >> 32
+        let src = int.wrapping_sub(pos, distance)
         let a: Simd[u8, 16] = list.lanes(out, src)
-        list.set_lanes(mut out, match_at, a)
+        list.set_lanes(mut out, pos, a)
         if length > 16 {
-            let mut at: u64 = 16
-            while at < length {
-                let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, at))
-                list.set_lanes(mut out, int.wrapping_add(match_at, at), b)
-                at = int.wrapping_add(at, 16)
+            let mut i: u64 = 16
+            while i < length {
+                let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
+                list.set_lanes(mut out, int.wrapping_add(pos, i), b)
+                i = int.wrapping_add(i, 16)
             }
         }
-        dst = int.wrapping_add(match_at, length)
-        i = int.wrapping_add(i, 1)
+        pos = int.wrapping_add(pos, length)
     }
-    st.used = used
-    st.dst = dst
-    i
-}
-
-// The rest of a run whose first 16 literals are there.
-fn copy_run_on(
-    mut out: Bytes,
-    literals: View[Inline[u8, 1024]],
-    used: u64,
-    dst: u64,
-    run: u64,
-) noalloc {
-    let mut at: u64 = 16
-    while at < run {
-        let v: Simd[u8, 16] = inline.lanes(literals, int.wrapping_add(used, at))
-        list.set_lanes(mut out, int.wrapping_add(dst, at), v)
-        at = int.wrapping_add(at, 16)
-    }
+    st.bits = p
+    st.dst = pos
+    mark
 }
 
 // Copy a match from less than 16 bytes back, writing up to 16 bytes past its end.
@@ -675,13 +607,11 @@ fn copy_from_window(
     }
 }
 
-// Decode whole batches of symbols: read up to 64 matches and the literals between them, then
-// copy them. Near either buffer's end, and at a symbol no batch takes, read one at a time from
-// the same tables, and leave anything but a literal or a valid match, or one that lacks input
-// or room, unread for advance_symbols as the sole oracle.
+// Decode symbols a word at a time. Near either buffer's end, and at a symbol that loop does not
+// take, read one at a time from the same tables, and leave anything but a literal or a valid
+// match, or one that lacks input or room, unread for advance_symbols as the sole oracle.
 fn burst_loop(
     entries: View[Inline[u64, 1536]],
-    mut batch: Batch,
     window: Bytes,
     input: Bytes,
     limit: u64,
@@ -701,89 +631,58 @@ fn burst_loop(
     let mut wide = end >= 8 && limit - base_out >= MARGIN
     while pos < limit {
         if wide && count <= at * 8 {
-            let mut st = Reading(bits: at * 8 - count, dst: pos, literals: 0)
-            while wide {
-                let from = st.bits
-                if filled - pos < 1024 && filled < limit {
-                    let add = order.min(limit - filled, order.max(pos - base_out, 4096))
+            let mut st = Reading(bits: at * 8 - count, dst: pos, length: 0, distance: 0)
+            while true {
+                if filled - st.dst < 1024 && filled < limit {
+                    let add = order.min(limit - filled, order.max(st.dst - base_out, 4096))
                     let _ = list.fill_within(mut out, add, 0u8)
                     filled += add
                 }
-                if filled - pos < MARGIN {
+                if filled - st.dst < MARGIN {
                     break
                 }
-                let n = read_symbols(
+                let last = filled - MARGIN
+                st.distance = 0
+                let mark = decode_symbols(
                     input,
                     entries,
                     end - 8,
-                    filled - MARGIN - pos,
-                    64,
+                    last,
+                    contig_start,
+                    max_distance - 16,
+                    mut out,
                     mut st,
-                    mut batch.matches,
-                    mut batch.literals,
                 )
-                if st.dst == pos {
+                let distance = st.distance
+                if distance == 0 {
+                    if st.dst > last && filled < limit {
+                        continue
+                    }
                     break
                 }
-                let mut c = Copying(used: 0, dst: pos)
-                let mut i: u64 = 0
-                while i < n {
-                    i = copy_matches(
-                        mut out,
-                        batch.matches,
-                        batch.literals,
-                        contig_start,
-                        max_distance - 16,
-                        i,
-                        n,
-                        mut c,
-                    )
-                    if i < n {
-                        let m = batch.matches[i]
-                        let run = ((m >> 16) & 0x7ff) - c.used
-                        let distance = m & 0xffff
-                        let length = m >> 32
-                        let size = base_size + (c.dst + run - base_out)
-                        if distance > size || distance > max_distance {
-                            // Read again, up to the match before.
-                            st = Reading(bits: from, dst: pos, literals: 0)
-                            let _ = read_symbols(
-                                input,
-                                entries,
-                                end - 8,
-                                filled - MARGIN - pos,
-                                i,
-                                mut st,
-                                mut batch.matches,
-                                mut batch.literals,
-                            )
-                            wide = false
-                            break
-                        }
-                        copy_run(mut out, batch.literals, c.used, c.dst, run)
-                        c.used += run
-                        c.dst += run
-                        let contig = c.dst - contig_start
-                        if distance <= contig {
-                            copy_close(mut out, c.dst, distance, length)
-                        } else {
-                            copy_from_window(
-                                mut out,
-                                window,
-                                c.dst,
-                                size,
-                                distance,
-                                length,
-                                distance - contig,
-                            )
-                        }
-                        c.dst += length
-                        i += 1
-                    }
+                let length = st.length
+                let size = base_size + (st.dst - base_out)
+                if distance > size || distance > max_distance {
+                    st.bits = mark
+                    break
                 }
-                copy_run(mut out, batch.literals, c.used, c.dst, st.literals - c.used)
-                pos = st.dst
+                let contig = st.dst - contig_start
+                if distance <= contig {
+                    copy_close(mut out, st.dst, distance, length)
+                } else {
+                    copy_from_window(
+                        mut out,
+                        window,
+                        st.dst,
+                        size,
+                        distance,
+                        length,
+                        distance - contig,
+                    )
+                }
+                st.dst += length
             }
+            pos = st.dst
             wide = false
             at = (st.bits + 7) >> 3
             count = at * 8 - st.bits
@@ -870,20 +769,6 @@ fn burst_loop(
     pos - base_out
 }
 
-fn copy_run(
-    mut out: Bytes,
-    literals: View[Inline[u8, 1024]],
-    used: u64,
-    dst: u64,
-    run: u64,
-) noalloc {
-    if run > 0 {
-        let v: Simd[u8, 16] = inline.lanes(literals, used)
-        list.set_lanes(mut out, dst, v)
-        copy_run_on(mut out, literals, used, dst, run)
-    }
-}
-
 fn burst_tables(
     mut fast: Fast,
     fixed: bool,
@@ -899,7 +784,6 @@ fn burst_tables(
     if fixed {
         burst_loop(
             FIXED_ENTRIES,
-            mut fast.batch,
             window,
             input,
             limit,
@@ -912,7 +796,6 @@ fn burst_tables(
     } else {
         burst_loop(
             fast.entries,
-            mut fast.batch,
             window,
             input,
             limit,
