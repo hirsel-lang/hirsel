@@ -451,21 +451,44 @@ fn test_close_follow(c: Clock) -> Result[(), ()] waits {
     }
 }
 
-// The read log (24), issued-id cell (8), info-observed cell (8) and isolate
-// cause cell (32) are live alongside the draft's Option[TxView] cell (152),
-// catalog cache cell (88) and path cache cell (128).
-const LAW_ISOLATE_ENTRY_BYTES: u64 = 24 + 8 + 8 + 32
+// The read log (24), TxTrack cell (issued id and info flag, 16) and isolate cause
+// cell (32) are live when a body's draft starts.
+const LAW_ISOLATE_ENTRY_BYTES: u64 = 24 + 16 + 32
 
-const LAW_EMPTY_DRAFT_BYTES: u64 = LAW_ISOLATE_ENTRY_BYTES + 152 + 88 + 128
+// Under exactly the entry bytes the draft is refused at its first allocation, the one
+// cell its caches share. That request is all an empty draft may add.
+fn law_empty_draft_bytes(refused: Capacity) -> u64 {
+    if refused.available != 0 {
+        fail("the isolate entry must use all of its bytes")
+    }
+    LAW_ISOLATE_ENTRY_BYTES + refused.requested
+}
 
 // L2: an aborted body needs no COMMIT allocation once its draft fits.
 pub fn law_abort_budget(c: Clock) -> bool {
     let mut db = test_db(c, 1073741824)
+    let unfit = result.unwrap(
+        bound bytes LAW_ISOLATE_ENTRY_BYTES {
+            execute(
+                mut db,
+                0,
+                1,
+                None,
+                fn(mut tx: Tx) -> Result[(), u64] {
+                    Error(0)
+                },
+            )
+        },
+    )
+    let Ok(Refused(Allocation(cap), ..)) = view unfit else {
+        return false
+    }
+    let draft_bytes = law_empty_draft_bytes(cap)
     let values: Inline[u64, 2] = [7, 19]
     for i in 0u64 .. 2 {
         let value = values[i]
         let outcome = result.unwrap(
-            bound bytes LAW_EMPTY_DRAFT_BYTES {
+            bound bytes draft_bytes {
                 execute(
                     mut db,
                     0,
@@ -645,6 +668,23 @@ pub fn law_look_faults(c: Clock) -> bool waits {
     let db = test_db(c, 1073741824)
     let s = snapshot(db)
     let read = result.unwrap(reader(db))
+    let unfit = result.unwrap(
+        bound bytes LAW_ISOLATE_ENTRY_BYTES {
+            look(
+                read,
+                s,
+                None,
+                (),
+                fn(tx, unused_env) -> u64 {
+                    7u64
+                },
+            )
+        },
+    )
+    let Ok(Refused(Allocation(entry_cap), _)) = view unfit else {
+        return false
+    }
+    let draft_bytes = law_empty_draft_bytes(entry_cap)
     for i in 0u64 .. 2 {
         let message = if i == 0 {
             "look body fault"
@@ -672,7 +712,7 @@ pub fn law_look_faults(c: Clock) -> bool waits {
             19u64
         }
         let observed = result.unwrap(result.unwrap(
-            bound bytes LAW_EMPTY_DRAFT_BYTES {
+            bound bytes draft_bytes {
                 look(
                     read,
                     s,
@@ -1752,6 +1792,96 @@ fn app_changes_hide_reserved_incarnations(c: Clock) -> Result[(), Error] waits {
         || list.len(changes(app, before, moved_at)?.incarnations) != 0u64
         || list.len(page.incarnations) != 0u64 {
         fail("reserved changes: the application reader saw the renamed reserved incarnation")
+    }
+    close(take db)
+}
+
+type ShortBoundTable = Table[u64, u64]
+
+// "gap" takes the id between the two tables an application Reader sees.
+fn short_bound_tables(
+    mut d: Declare,
+) -> Result[(ShortBoundTable, ShortBoundTable, ShortBoundTable), Error] {
+    let alpha: ShortBoundTable = ev_declared(mut d, "alpha")?
+    let gap: ShortBoundTable = ev_declared(mut d, "gap")?
+    let omega: ShortBoundTable = ev_declared(mut d, "omega")?
+    Ok((take alpha, take gap, take omega))
+}
+
+// Every byte bound below what a read needs is `Full`, never a raised Capacity, and the
+// first bound that fits returns the whole answer.
+@test
+fn app_raw_reads_refuse_every_short_bound(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let retired = bind_declaration(mut db, Migrate, ev_write_one)?
+    ev_put(mut db, retired, 1u64, EvOne(a: 2u64))?
+    rename_fixture_table(mut db, "rows", "hirsel.fixture")?
+    let before = snapshot(db)
+    rename_fixture_table(mut db, "hirsel.fixture", "rows")?
+    let _ = bind_declaration(mut db, Migrate, ev_release)?
+    rename_fixture_table(mut db, "rows", "hirsel.fixture")?
+    let (alpha, gap, omega) = bind_declaration(mut db, Migrate, short_bound_tables)?
+    rename_fixture_table(mut db, "gap", "hirsel.gap")?
+    if !typed_put(mut db, alpha, 1, 10) || !typed_put(mut db, omega, 2, 20) {
+        fail("the visible writes must commit")
+    }
+    let after = snapshot(db)
+    let app = app_reader(reader(db)?)
+    let lo: Bytes = list.new()
+    let hi = catalog.prefix(omega.id + 1u32)?
+    let mut refused = 0u64
+    let mut room = 0u64
+    loop forever {
+        let got = bound bytes room {
+            span_changes(app, after, lo, hi)
+        }
+        match take got {
+            Ok(Error(Full(Allocation(_)))) => {
+                refused += 1
+            },
+            Ok(Ok(rows)) => {
+                if list.len(rows) != 2
+                    || !in_reserved(rows[0].tree_key, [alpha.id])
+                    || !in_reserved(rows[1].tree_key, [omega.id]) {
+                    fail("the span must hold exactly the two visible rows")
+                }
+                break
+            },
+            _ => fail("a short span_changes must return Full")
+        }
+        room += 8
+    }
+    if refused == 0 {
+        fail("span_changes must need some bytes")
+    }
+    refused = 0
+    room = 0
+    let limits = Limits(rows: 32u64, byte_limit: 65536u64, postings: 4096u64)
+    let base = Some(clone(before))
+    loop forever {
+        let got = bound bytes room {
+            changes_page(app, base, after, lo, hi, limits)
+        }
+        match take got {
+            Ok(Error(Full(Allocation(_)))) => {
+                refused += 1
+            },
+            Ok(Ok(page)) => {
+                // The page ends at the reserved range and resumes past it.
+                if list.len(page.changes) != 1
+                    || !in_reserved(page.changes[0].tree_key, [alpha.id])
+                    || list.len(page.incarnations) != 0
+                    || page.next != Some(catalog.prefix(gap.id + 1u32)?) {
+                    fail("the page must hold the first visible write and resume past the gap")
+                }
+                break
+            },
+            _ => fail("a short changes_page must return Full")
+        }
+        room += 8
+    }
+    if refused == 0 {
+        fail("changes_page must need some bytes")
     }
     close(take db)
 }
