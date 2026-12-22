@@ -35,7 +35,8 @@ own work directory. `runner_journal` needs `perl`, which passes the launcher's c
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
 operator's own host key. On a machine with a TPM, `hirsel secret init` seals that key with
 `systemd-creds`, which can need privileges. Nightly skips `state`, `inventory`, `malformed`,
-`terminal_set`, `terminal_binary`, `app_state` and `app_manifest` there with a warning.
+`terminal_set`, `terminal_encrypt`, `terminal_binary`, `app_state` and `app_manifest` there with a
+warning.
 
 Exact step charges and more HTTP delivery cases are laws in `core/std/tests` (`work_steps`,
 `http_client`), not checks here.
@@ -51,6 +52,7 @@ Nightly runs these:
 | `inventory` | `hirsel secret status --json` lists each sealed name with its generation and no value. |
 | `malformed` | An empty, truncated or foreign value entry makes `hirsel secret status --json` refuse and leaves every stored byte unchanged. The restored entry reads again. |
 | `terminal_set` | `hirsel secret set` reads a value typed at a terminal without showing it, and seals it. |
+| `terminal_encrypt` | `hirsel secret encrypt` reads a hidden line, as `set` does. |
 | `terminal_binary` | `recovery-public`, `recover` and `set --encrypted` refuse a terminal instead of reading raw bytes from it. |
 | `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Another App, a copied workspace, a changed App directory and a Catalog moved from another App are refused and change nothing. |
 | `app_manifest` | `hirsel secret status --manifest` with `--state` reports an App's bound secret as missing until the state holds it. |
@@ -84,7 +86,6 @@ built from `680eae5712`. Move a check into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
-| `terminal_encrypt` | `hirsel secret encrypt` reading a hidden line, as `set` does. It leaves echo on. |
 | `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
 | `certs_host` | the installed certificate host building. The compiler cannot link a revision of its `advertise`: `unsupported CoreIR expression` in `dns_route53.read_set`. |
 
