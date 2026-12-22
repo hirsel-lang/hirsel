@@ -162,6 +162,7 @@ type FrontEvent: send =
     | ToPlace(FrontIn)
     | BindingClosed(u64, FrontCause)
     | PlaceOutput(FrontOut)
+    | PlaceDrained(Sender[()])
     | PlaceDisconnected
     | WithdrawListener(Sender[Listener])
     | ListenerReleased
@@ -996,30 +997,22 @@ fn forward_front_part(
     send_front_input(mut group, out, Chunk(take spans, take data))
 }
 
+// A client can hold its bytes long after the link reader moves on, so the group pays for them.
+fn front_client_bytes(data: Bytes, at: u64, count: u64) -> Option[Bytes] {
+    let mut part: Bytes = list.new()
+    if let Error(_) = list.try_reserve(mut part, count) {
+        return None
+    }
+    list.append(mut part, list.slice(data, at, at + count))
+    Some(take part)
+}
+
 fn front_write_frames(
     mut group: FrontGroup,
     spans: List[(u64, u64)],
-    take data: Bytes,
+    data: Bytes,
     out: Sender[FrontIn],
 ) -> bool waits {
-    if list.len(spans) == 1u64 {
-        let (session, count) = spans[0u64]
-        if session == 0u64
-            || session > group.last_session
-            || count == 0u64
-            || count != list.len(data) {
-            return false
-        }
-        if front_row_state(group, session) == Some(Dismissed) {
-            return true
-        }
-        if let Some(id) = front_connection_of(group, session) {
-            if !front_conn_write(mut group, id, WriteFrame(session, take data)) {
-                return finish_front_client(mut group, id, out)
-            }
-        }
-        return true
-    }
     let mut at = 0u64
     for (session, count) in spans {
         if session == 0u64
@@ -1030,11 +1023,14 @@ fn front_write_frames(
         }
         if front_row_state(group, session) != Some(Dismissed) {
             if let Some(id) = front_connection_of(group, session) {
-                let part: Bytes = clone(list.slice(data, at, at + count))
-                if !front_conn_write(mut group, id, WriteFrame(session, take part)) {
-                    if !finish_front_client(mut group, id, out) {
-                        return false
-                    }
+                let written = match front_client_bytes(data, at, count) {
+                    Some(
+                        take part,
+                    ) => front_conn_write(mut group, id, WriteFrame(session, take part)),
+                    None => false,
+                }
+                if !written && !finish_front_client(mut group, id, out) {
+                    return false
                 }
             }
         }
@@ -1163,7 +1159,7 @@ fn on_place_output(mut group: FrontGroup, take msg: FrontOut, out: Sender[FrontI
             take data,
         ) => front_gate_unit(mut group, generation, session, dep, release, take data, out),
         Credit(session, grant) => front_grant(mut group, session, grant, out),
-        Frames(take spans, take data) => front_write_frames(mut group, spans, take data, out),
+        Frames(take spans, take data) => front_write_frames(mut group, spans, data, out),
         Unit(session, release, take data) => {
             if map.contains(group.staged_sessions, session) {
                 if session == 0u64 || session > group.last_session || list.len(data) == 0u64 {
@@ -1366,7 +1362,20 @@ type HostStreamReader: send {
 fn read_place_stream(take job: HostStreamReader) waits {
     let HostStreamReader(input: take source, maximum, events: take events) = take job
     let mut input = take source
+    let mut queued_bytes = 0u64
     while let Some(take bytes_in) = next_front_frame(mut input, maximum) {
+        // Queued messages stay charged to this reader until the group takes them.
+        if queued_bytes > 0u64 && queued_bytes + list.len(bytes_in) > maximum {
+            let (ack, drained): (Sender[()], Receiver[()]) = channel.new(1u64)
+            if let Error(_) = channel.send(events, PlaceDrained(take ack)) {
+                return
+            }
+            if let Error(_) = channel.receive(drained) {
+                return
+            }
+            queued_bytes = 0u64
+        }
+        queued_bytes += list.len(bytes_in)
         let Some(take message) = decode_front_output(bytes_in) else {
             break
         }
@@ -1882,6 +1891,11 @@ fn run_front_group(
                 PlaceOutput(take message) => on_place_output(mut group, take message, out),
                 ListenerEnded => {
                     unlistened = true
+                    true
+                },
+                PlaceDrained(take ack) => {
+                    // try_send-drop-ok: the reader waits on this slot alone
+                    let _ = channel.try_send(ack, ())
                     true
                 },
                 PlaceDisconnected => {
