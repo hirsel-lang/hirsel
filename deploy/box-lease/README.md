@@ -21,14 +21,17 @@ handles one request per run:
   read-only executables and removes older kits. A bad request or kit is
   refused without touching the executor.
 
-- The first request for a kit's rows never takes the exclusive lock. The service runs
-  every requested row once, untimed, while the unit `hirsel-perf-measure@dry-run-lock` shares
-  `box.lock` with the executor's jobs. It records the rows that passed in
-  `kits/DIGEST.dry` and defers, and the controller asks again at once. A row that fails
-  here costs no exclusive window.
-- It then takes the host's `box.lock` exclusively without waiting. If the lock
-  is held, it defers and leaves the executor alone. It opens the inode
-  read-only and never creates, renames or unlinks it.
+- A box has one role, set by its class. On a build host (a class ending in `-build`,
+  such as `i9-build`) the service only tries rows: it runs every requested row once,
+  untimed, while the unit `hirsel-perf-measure@dry-run-lock` shares `box.lock` with other
+  work, records the rows that passed in `kits/DIGEST.dry` and defers. It never takes
+  the exclusive lock and refuses a probe. The controller sends every request to a
+  build host first, so a row that fails costs no exclusive window.
+- On a timing host the service waits up to 1,200 s for its turn at `box.lock`. The unit
+  `hirsel-perf-measure@window-turn` takes `box.turnstile` exclusively and keeps it until the
+  restore is done. Other lockers must pass the same turnstile first. If the turn does not
+  come, the service defers, leaves the executor alone, and the controller asks again.
+  It opens the lock read-only and never creates, renames or unlinks it.
 - It requires `kiln-executor.service` to be active. It records the drain in
   `/var/lib/hirsel-perf-lease/drained`, then stops the unit, which is
   NativeLink's own drain.
@@ -54,7 +57,7 @@ handles one request per run:
   and 14) as two such units: once under GNU time for latency and CPU, then for one
   second under `strace -c`, which only counts socket calls.
 - The window ends when it is measured, when the entry process ends, on the
-  1,100 s `RuntimeMaxSec` watchdog, or on a crash. In every case
+  2,300 s `RuntimeMaxSec` watchdog, or on a crash. In every case
   `ExecStopPost` restarts the drained units in reverse order and checks that
   they are active. It then confirms the lock is released and writes the reply.
 - If a restore fails, it writes `/var/lib/hirsel-perf-lease/quarantine`, and
@@ -106,8 +109,10 @@ sudo install -d -o root -g root -m 0755 /etc/hirsel-perf-lease
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease
 sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/spool /var/lib/hirsel-perf-lease/spool/kits
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease/kits /var/lib/hirsel-perf-lease/runs
+# On a build host, `class i9-build`.
 printf 'host <deployed host id>\nclass i9\npmu hybrid\n' | sudo install -o root -g root -m 0644 /dev/stdin /var/lib/hirsel-perf-lease/box
 sudo ln -sfn <the host's lock directory>/box.lock /var/lib/hirsel-perf-lease/box.lock
+sudo ln -sfn <the host's lock directory>/box.turnstile /var/lib/hirsel-perf-lease/box.turnstile
 sudo install -d -o root -g root -m 0755 /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>
 sudo install -o root -g root -m 0755 hirsel-exec-helper /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>/
 sudo install -o root -g root -m 0644 exec.policy /etc/hirsel-perf-lease/exec.policy

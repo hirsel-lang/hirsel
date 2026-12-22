@@ -5,18 +5,21 @@
 // the executor unit and nothing else. The unstarted SSH entry spools a request and holds a
 // liveness lock on it; the path unit starts the service, which serves one request per run.
 //
-// `serve` takes the exclusive box lock on the stable inode without waiting (a held lock is a
-// clean deferral that touches no executor), then drives control.lease.step with what the box
-// shows: the executor's activity, its job cgroups and load1. The unit's RuntimeMaxSec is the
+// `serve` waits its turn for the exclusive box lock on the stable inode (a turn that does not
+// come is a clean deferral that touches no executor), then drives control.lease.step with what
+// the box shows: the executor's activity, its job cgroups and load1. The unit's RuntimeMaxSec is the
 // watchdog and its ExecStopPost runs `restore`, so systemd restores the executor when the
 // window ends, when the client's entry process ends, when the watchdog fires and when this process
 // dies. `restore` acts only after a drain was requested, restarts the units in reverse order,
 // verifies each is active and quarantines the box when one is not. The lock file is opened
 // read-only: this service never creates, renames or unlinks it.
 //
-// Rows are never tried for the first time under the exclusive lock. The first request for a kit's
-// rows runs them untimed under a shared lock, records that beside the kit and defers; only a
-// request the record covers takes the exclusive lock.
+// A box either times rows or tries them. A build host (its class ends in `-build`) runs a kit's
+// rows once, untimed, under a shared lock, records that beside the kit and never takes the
+// exclusive lock; a timing host only runs windows. The controller asks a build host first.
+//
+// Both locks keep one queue: every locker passes `box.turnstile` first and an exclusive one
+// keeps it, so shared lockers cannot starve a waiting window.
 //
 // A `measure` request names a lease, the box, the kit digest and commit, and one kit family's
 // rows. Before it takes the lock the service admits the request against the box identity file and copies the
@@ -53,11 +56,20 @@ pub const KITS: String = "kits"
 
 pub const RUNS: String = "runs"
 
-/// The box lock by a path inside the state directory, for the unit that shares it.
+/// The box lock and the turnstile before it, by paths inside the state directory, for the
+/// units that hold them.
 pub const SHARED_LOCK: String = "/var/lib/hirsel-perf-lease/box.lock"
+
+pub const TURNSTILE: String = "/var/lib/hirsel-perf-lease/box.turnstile"
 
 /// The measure unit instance that holds the shared lock during a dry run.
 pub const DRY_LOCK: String = "dry-run-lock"
+
+/// The measure unit instance that holds the turnstile from the wait for a window to its restore.
+pub const TURN: String = "window-turn"
+
+/// How long a window waits for its turn at the box lock: the longest window another run holds.
+const TURN_WAIT_S: u64 = 1200u64
 
 /// The kit upload area the entry writes below the spool: kits/DIGEST.NAME@OFFSET chunks.
 pub const UPLOADS: String = "kits"
@@ -812,7 +824,7 @@ const DATA_CALLS: String =
 const SERVER_WAIT_S: u64 = 60u64
 
 /// How long the unit that shares the box lock may take to say it holds it.
-const SHARE_WAIT_S: u64 = 5u64
+const SHARE_WAIT_S: u64 = 60u64
 
 /// The rest of a report line that starts with `word`, once the file holds the whole line.
 fn reported(b: Box, dir: String, word: String, deadline: u64) -> Result[String, String] waits {
@@ -1020,6 +1032,48 @@ fn dry_run_covers(b: Box, kit: String, r: control.measure.Request) -> bool waits
     }
 }
 
+/// Starts the unit that holds a lock for this service and returns its run directory.
+fn hold(
+    b: Box,
+    instance: String,
+    image: String,
+    argv: List[String],
+) -> Result[String, String] waits {
+    let at = prepare_step(b, clone(instance), image, UNCOUNTED, argv)?
+    let unit = measure_unit(instance)
+    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
+    if code != 0u8 {
+        return Error("systemctl start \(unit) exited \(code): \(out)")
+    }
+    Ok(at)
+}
+
+/// Waits in line for the exclusive box lock: a unit takes the turnstile and keeps it, then the
+/// lock is free once its last holder leaves. None when the turn does not come in time or the
+/// client leaves; `restore` ends the unit.
+fn take_turn(b: Box, id: String) -> Result[Option[std.file.Lock], String] waits {
+    let at = hold(
+        b,
+        TURN,
+        "/usr/bin/flock",
+        ["-x", TURNSTILE, "/bin/sh", "-c", "echo turn; exec sleep 2400"],
+    )?
+    let end = seconds(b) + TURN_WAIT_S
+    let mut ours = false
+    while seconds(b) < end && alive(b, id) {
+        ours = ours || string.contains(text(b.state, "\(at)/report")?, "turn\n")
+        if ours {
+            match std.file.try_lock(lock_file(b)?) {
+                Ok(take l) => return Ok(Some(take l)),
+                Error(Held(_)) => (),
+                Error(_) => return Error("cannot lock \(BOX_LOCK)"),
+            }
+        }
+        nap(b)
+    }
+    Ok(None)
+}
+
 /// Runs every requested row once, beside the executor, while a unit shares the box lock with
 /// it, so no exclusive window is disturbed. Returns the reply.
 fn dry_run(
@@ -1030,20 +1084,13 @@ fn dry_run(
     hybrid: bool,
 ) -> Result[String, String] waits {
     clear_runs(b)?
-    let unit = measure_unit(DRY_LOCK)
-    let hold: List[
-        String,
-    ] = ["-s", "-n", SHARED_LOCK, "/bin/sh", "-c", "echo shared; exec sleep 1100"]
-    let at = prepare_step(b, DRY_LOCK, "/usr/bin/flock", UNCOUNTED, hold)?
-    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
-    if code != 0u8 {
-        return Error("systemctl start \(unit) exited \(code): \(out)")
-    }
+    let share = "exec 8<\(TURNSTILE) 9<\(SHARED_LOCK); flock -s 8 && flock -s 9 && exec 8<&- && echo shared && exec sleep 1100"
+    let at = hold(b, DRY_LOCK, "/bin/sh", ["-c", share])?
     let ran = match reported(b, at, "shared", seconds(b) + SHARE_WAIT_S) {
         Error(_) => None,
         Ok(_) => Some(run_rows(b, id, clone(kit), clone(r), hybrid, control.lease.ACQUISITION_S)),
     }
-    let _ = ctl(b, ["stop", unit], 60u64)?
+    let _ = ctl(b, ["stop", measure_unit(DRY_LOCK)], 60u64)?
     match ran {
         None => Ok("deferred: \(control.lease.LOCK_HELD); the executor was not touched"),
         Some(Error(why)) => Ok("failed: dry run: \(why); the executor was not touched"),
@@ -1079,16 +1126,29 @@ fn run_rows(
     Ok(take out)
 }
 
-/// What a request asks: a probe window, or a measure window for an admitted request whose kit
-/// is staged. Kit staging happens before the lock, so a bad kit never touches the executor.
-type Ask = Probe | Rows(control.measure.Request, String, bool)
+/// What a request asks: a probe window, a measure window for an admitted request whose kit is
+/// staged, or on a build host the untimed run of such a request. Kit staging happens before
+/// the lock, so a bad kit never touches the executor.
+type Ask =
+    Probe
+    | Rows(control.measure.Request, String, bool)
+    | Try(control.measure.Request, String, bool)
 
 fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
     let (kind, body) = match string.split_once(raw, "\n") {
         Some((k, rest)) => (string.from(string.trim(k)), string.from(rest)),
         None => (string.from(string.trim(raw)), string.new()),
     }
+    let who = text(b.state, IDENTITY)?
+    let me = control.measure.Box(
+        host: identity_field(who, "host")?,
+        class: identity_field(who, "class")?,
+    )
+    let builds = control.measure.builds(me.class)
     if kind == "probe" {
+        if builds {
+            return Error("\(me.host) is a build host and runs no timed window")
+        }
         return Ok(Probe)
     }
     if kind != "measure" {
@@ -1101,17 +1161,15 @@ fn ask(b: Box, id: String, raw: String) -> Result[Ask, String] waits {
     if !commands.measures(r.family) {
         return Error("this box runs no \(r.family) kit")
     }
-    let who = text(b.state, IDENTITY)?
-    let me = control.measure.Box(
-        host: identity_field(who, "host")?,
-        class: identity_field(who, "class")?,
-    )
     let hybrid = match identity_field(who, "pmu")? {
         "hybrid" => true,
         "portable" => false,
         other => return Error("the box identity's pmu \(other) is neither hybrid nor portable"),
     }
     let kit = staged_kit(b, clone(r), me)?
+    if builds {
+        return Ok(Try(r, kit, hybrid))
+    }
     Ok(Rows(r, kit, hybrid))
 }
 
@@ -1146,27 +1204,31 @@ fn serve(b: Box) -> Result[String, String] waits {
             return Ok("refused \(id): \(why)")
         },
     }
-    if let Rows(r, kit, hybrid) = wanted {
-        if !dry_run_covers(b, kit, r) {
-            let reply = match dry_run(b, id, clone(kit), clone(r), hybrid) {
+    if let Try(r, kit, hybrid) = wanted {
+        let reply = if dry_run_covers(b, kit, r) {
+            "deferred: \(control.lease.DRY_RUN); the executor was not touched"
+        } else {
+            match dry_run(b, id, clone(kit), clone(r), hybrid) {
                 Ok(x) => x,
                 Error(why) => "failed: dry run: \(why); the executor was not touched",
             }
-            answer(b, id, clone(reply))?
-            return Ok("\(id): \(reply)")
         }
-        clear_runs(b)?
+        answer(b, id, clone(reply))?
+        return Ok("\(id): \(reply)")
     }
-    let f = lock_file(b)?
-    let held = match std.file.try_lock(take f) {
-        Ok(take l) => take l,
-        Error(Held(_)) => {
-            answer(b, id, "deferred: \(control.lease.LOCK_HELD); the executor was not touched")?
-            return Ok("deferred \(id): box lock held")
-        },
-        Error(_) => return Error("cannot lock \(BOX_LOCK)"),
+    clear_runs(b)?
+    let Some(take held) = take_turn(b, id)? else {
+        answer(b, id, "deferred: \(control.lease.LOCK_HELD); the executor was not touched")?
+        return Ok("deferred \(id): box lock held")
     }
     let units = executor_units()
+    // The last window may still be restarting the executor it drained.
+    for _ in 0u64 .. ACTIVE_WAIT_S {
+        if is_active(b, units[0u64])? == "active" {
+            break
+        }
+        nap(b)
+    }
     let mut l = control.lease.begin(clone(id), string.from("box"), clone(units))
     let mut a = control.lease.step(mut l, LockHeld, seconds(b))
     let mut facts: List[String] = list.new()
@@ -1225,6 +1287,7 @@ fn serve(b: Box) -> Result[String, String] waits {
                     let idle = x.actions == 0u64 && x.draining && alive(b, id)
                     match wanted {
                         Probe => MeasureDone(idle),
+                        Try(_, _, _) => MeasureDone(false),
                         Rows(r, kit, hybrid) => if !idle {
                             MeasureDone(false)
                         } else {
@@ -1320,12 +1383,20 @@ fn restart(b: Box) -> Result[String, String] waits {
     Ok(out)
 }
 
-/// ExecStopPost: restores what a drain stopped, then answers the client.
+/// ExecStopPost: restores what a drain stopped, answers the client, then ends the units that
+/// hold a lock for the service, so the next run in line never meets a drained executor.
 fn restore(b: Box) -> Result[String, String] waits {
-    // A service that died in a dry run leaves the unit that shares the lock.
-    if exists(b.state, "\(RUNS)/\(DRY_LOCK)") {
-        let _ = ctl(b, ["stop", measure_unit(DRY_LOCK)], 60u64)?
+    let done = restore_units(b)
+    for x in [TURN, DRY_LOCK] {
+        if exists(b.state, "\(RUNS)/\(x)") {
+            let _ = ctl(b, ["stop", measure_unit(x)], 60u64)?
+            gone(std.dir.remove_all(b.state, "\(RUNS)/\(x)"), "remove \(x)")?
+        }
     }
+    done
+}
+
+fn restore_units(b: Box) -> Result[String, String] waits {
     if !exists(b.state, DRAINED) {
         return Ok(string.from("nothing to restore"))
     }
