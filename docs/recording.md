@@ -13,8 +13,8 @@ contract ([store](../core/std/api/store.md)).
 
 ## Recording builds
 
-The standalone compiler uses Direct for development and release. Both profiles
-set optimization to `none`. Neither `--release` nor selecting a target or
+The standalone compiler uses Direct for development and release. Direct always applies its
+optimizations. Neither `--release` nor selecting a target or
 runtime archive enables capture. Direct accepts `--set build.recording=false`
 on local source builds and runs. Omit the `recording` field of `Build` in
 the manifest. An explicit value fails package checking.

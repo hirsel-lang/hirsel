@@ -714,10 +714,10 @@ behind the generated bindings to `FILE` from the same build; see
 
 ## Output kinds
 
-The standalone compiler uses Direct for development and release. Both profiles
-set optimization to `none`. Use `--release` for a distinct cache identity.
-It enables no optimizer, profile-guided optimization or automatic vectorization.
-It does not change the linker or require an explicit root limit.
+The standalone compiler uses Direct for development and release. Direct always applies its
+optimizations, and there is no optimization level to choose. `--release` selects a
+separate cache identity. It does not change code generation or the linker, or
+require an explicit root limit.
 
 `hirsel build` emits an executable by default (`--emit exe`). To publish a
 recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with
@@ -1176,8 +1176,8 @@ name one package or one output.
 ### Library sources
 
 `--libraries ROOT` names a library root: `ROOT/core`, `ROOT/std` and, under
-`ROOT/programs`, toolchain package sources. `--source-core` and `--source-std` check core
-and std from those sources, from `./core` when `--libraries` is absent. Every command that
+`ROOT/programs`, toolchain package sources. `build --source-core` checks core and std
+from those sources, from `./core` when `--libraries` is absent. Every command that
 resolves a package (`check`, `build`, `run`, `test`, `inspect`, `lock`, `update`, `remove`,
 `pack`, `vendor`, `publish` and the others that take `--libraries`) binds toolchain packages by one rule:
 
@@ -1203,7 +1203,7 @@ paths and launch settings selected by the command line and user configuration.
 Settings determined by the package or the selected entry are resolved when the
 command runs. `--json` puts the same settings in the CLI envelope's `result`.
 The native preview reports `result.native_build` in JSON. Compare its
-profile, engine, target, ABI, optimization, runtime policy, linker and tools
+profile, engine, target, ABI, runtime policy, linker and tools
 with the build's `result.native.plan` ([native selection](programs.md#prog-10-code-addresses)).
 
 ## Native build options
@@ -1510,16 +1510,14 @@ store records `store_capacity_bytes` from the user configuration of the
 process that creates it (20 GiB unless set); `hirsel cache gc --capacity N`
 records `N` and then collects to it, and is the only way to resize a store.
 A store root whose `FORMAT` names an older store format is rebuilt empty by
-its next open, keeping a Buck2 bootstrap cache; `gc` and `clean` refuse one
-naming a newer format.
+its next open. `gc` and `clean` refuse one naming a newer format.
 `image_capacity_bytes` is a tighter bound on the images alone, applied
 first, and separately bounds the guest archives (10 GiB unless set).
 `--max-bytes` overrides all of them for this invocation. `gc` collects only
 a compiler store and refuses any other directory. In a store root whose
 `FORMAT` holds the current store format, `gc` removes dead names first (a
-symlink itself, never its target) and prints how many and their bytes. A
-Buck2 bootstrap cache placed in the root (`v1/`) is left alone and still
-counts against the capacity. Debug test reports also count against the
+symlink itself, never its target) and prints how many and their bytes.
+Debug test reports also count against the
 capacity but are not evicted; `gc` reports their protected bytes and any
 remaining excess.
 `hirsel cache gc --test-reports [--test-cache DIR]` releases finished or
@@ -1540,8 +1538,8 @@ empty and every entry in the root is one the store writes (`bytes`,
 `support`, `code-store`, `products`, `images`, `locks`, `disputes`,
 `tapes`, `test-reports`). A directory that holds anything else without the current `FORMAT`,
 or any non-empty `FORMAT` other than `hirsel store 1` and a newline, is
-therefore never removed. It refuses if a Buck2 bootstrap cache is inside
-the compiler store, or while another Hirsel process has the store open.
+therefore never removed. It refuses while another Hirsel process has the store
+open.
 It removes every fetched package and guest archive, and keeps each
 registry's verified state: the checkpoints the package store trusts.
 `cache export DIR [--max-bytes N] [--older-than D]` selects signed packs in
@@ -1707,8 +1705,7 @@ Set `HIRSEL_NO_RESIDENT=1` to compile in-process without contacting or
 starting a resident compiler, or `HIRSEL_NO_RESIDENT=0` to require the
 resident compiler (starting one if needed) even in detected automation or
 sandbox environments; any other value fails the request with status 2. When
-`HIRSEL_NO_RESIDENT` is unset, Buck2 actions (`BUCK_SCRATCH_PATH` or
-`HIRSEL_TEST_CWD`), CI environments (`CI`) and ephemeral sandboxes without a
+`HIRSEL_NO_RESIDENT` is unset, CI environments (`CI`) and ephemeral sandboxes without a
 private per-user runtime root do not auto-start a daemon.
 
 A `test` request is a session on its connection. The compiler checks and plans the

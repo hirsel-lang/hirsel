@@ -1,7 +1,7 @@
 # Building and running Hirsel programs
 
-The standalone compiler uses Direct for development and release. Both profiles
-set optimization to `none`. See the [language specification](spec/index.md)
+The standalone compiler uses Direct for development and release. Direct
+always applies its optimizations, so both profiles run the same code. See the [language specification](spec/index.md)
 for language and capability rules.
 
 ## The installation

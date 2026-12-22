@@ -3,8 +3,8 @@
 Use `hirsel prof` to sample a running Hirsel program and attribute samples to definitions.
 This chapter specifies the sampler, the profile file and the queries it supports.
 
-The standalone compiler uses Direct for development and release. Native
-optimization is `none`. The LLVM and Cranelift unwind, symbol and remark
+The standalone compiler uses Direct for development and release. Direct always
+applies its optimizations. The LLVM and Cranelift unwind, symbol and remark
 descriptions below apply to images produced by those engines. Direct
 accepts neither engine and refuses `--debug-lines`.
 

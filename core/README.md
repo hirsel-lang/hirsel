@@ -28,8 +28,8 @@ known-answer checks, not collision-resistant integrity checks. Small cases also 
 full values, paths or pretty output. Arithmetic is checked in both Rust profiles;
 only the matched map's private hash uses explicit wrapping arithmetic.
 
-The M1 comparison uses the frozen Rust workspace described in
-[twins/README.md](twins/README.md). Every workload has an idiomatic and a matched binary.
+The M1 comparison uses the frozen Rust workspace described by `twins/README.md`<!-- doc-ref: external -->
+in the separate hirsel-benchmarks repository. Every workload has an idiomatic and a matched binary.
 Shared `program.rs` supplies the same parsing, control flow and instrumentation;
 layout-specific files supply the storage implementation. `files` deliberately has
 identical twins, since three OS handles have no alternative payload layout. The

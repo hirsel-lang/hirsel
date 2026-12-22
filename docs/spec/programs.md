@@ -860,14 +860,14 @@ package by the toolchain, so `--locked`, `--offline` and `--frozen` decide only 
 proceeds.
 
 **Native build selection.** The standalone compiler uses Direct for development
-and release. The release profile has a distinct cache identity and applies the
-same optimization policy (none). An explicit unsupported engine, optimization
-goal, target or linker is a request error before cache reuse or execution.
+and release. The release profile has a separate cache identity and does not
+change code generation. Direct always applies its optimizations. An explicit
+unsupported engine, optimization goal, target or linker is a request error before cache reuse or execution.
 The linker is selected independently of the code generator.
 
 For a source build, the JSON settings field `native_build` and the build result's
 `native.plan` describe the request and its resolved profile, engine, target, ABI,
-optimization policy, runtime policy, linker and tool digests. The build also
+runtime policy, linker and tool digests. The build also
 names the producing engine in `native.backend`. The CLI accepts 1 through 1024
 workers for both ordinary Direct Tasks builds and a private Sim runtime.
 The launch width does not change compiled member keys. The effective key

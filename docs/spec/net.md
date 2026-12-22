@@ -1770,9 +1770,7 @@ Linux datapath.
 UDP and other Net sockets use the same provider. A group's intake
 uses the poller of its home slot (NET-16).
 Set `HIRSEL_NETWORK_SETTINGS` to the path of a typed `host_v1.Network` document
-to supply the reactor's open-time settings. The native artifact takes its send-window
-widths from the `[host.net]` Buck configuration or, in a Cargo build, from
-`HIRSEL_NET_SEND_MESSAGES` and `HIRSEL_NET_IOVECS` at compilation.
+to supply the reactor's open-time settings.
 
 **One datapath.** Both backends move UDP datagrams with the same system calls on the owning
 poller's thread: `recvmmsg` into a pool and `sendmmsg` from the caller's `data`. A backend only

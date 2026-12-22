@@ -8,7 +8,7 @@ Hirsel is a vertically integrated programming system: one compiled, GC-free lang
 
 [Install](#install) · [Why Hirsel](docs/WHY.md) · [Status](docs/STATUS.md) · [Primer](docs/PRIMER.md) · [Cookbook](docs/COOKBOOK.md) · [Docs](docs/index.md) · [Spec](docs/spec/index.md)
 
-- Rust-class runtime speed, fast compiles and low memory use. Direct serves both native profiles with optimization set to `none`. Compute kits can also target Wasm32. Values are freed at a known point with no garbage collector or lifetime annotations. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
+- Direct compiles to native code for development and release and always applies its optimizations. Compute kits can also target Wasm32. Values are freed at a known point with no garbage collector or lifetime annotations. Checked Hirsel has no undefined behavior and no data races, provided native foreign code honors its contract. [Benchmarks](#benchmarks) · [Foreign code](docs/spec/foreign.md)
 - Capabilities enter through parameters and grants. Byte and step budgets bound execution. Run `hirsel audit` to see which authority your dependencies can reach. [Capabilities](docs/spec/capabilities.md) · [Budgets](docs/spec/budgets.md) · [Audit](docs/spec/cli.md#auditing-dependencies)
 - A Place pairs an actor with an embedded B+tree database. Store keeps typed tables with secondary indexes, including spatial keys the application defines, and supports S3-backed archival and point-in-time restore. Search and Vector add BM25 and vector indexes. Runner serves live query diffs, Rooms and scheduled jobs. [Store](core/programs/store/STORE-SPEC.md) · [Search](https://github.com/hirsel-lang/search) · [Vector](https://github.com/hirsel-lang/vector) · [Runner](core/programs/runner/RUNNER-SPEC.md)
 - Test under deterministic simulation. Lean 4 proves properties of the CoreIR ownership model. TLA+ models check Store, Runner and Fleet protocol invariants. [Replay](docs/recording.md) · [Proofs and models](proofs/)
@@ -41,7 +41,7 @@ pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] waits {
 }
 ```
 
-`hirsel build --release` produces a native Direct executable. Both development and release use the same code generation policy. This program can reach only the standard output and directory granted in `hirsel.hdata`.
+`hirsel build --release` produces a native Direct executable. `--release` selects a separate cache identity and does not change code generation. This program can reach only the standard output and directory granted in `hirsel.hdata`.
 
 For repeatable tests, use [deterministic simulation](docs/testing-and-simulation.md). Offline [tape replay](docs/recording.md#recording-builds) requires a recording-capable runtime and is unavailable with Direct.
 
@@ -218,12 +218,10 @@ The test saves a note and waits until it is on disk, cuts power to a simulated d
 
 ### The Verification Loop
 
-1. `hirsel check`: 0.14 s for the CLI example, 0.60 s for the Place. Types, ownership and capabilities, checked before anything runs.
-2. `hirsel audit`: 0.25 s for the Decimal example. The authority each locked non-toolchain dependency can reach.
-3. `hirsel test`: 0.26 s for the CLI example, 4.7 s for the Place. Deterministic simulation: a seeded power cut, and a clock that moves only when the test moves it. The Place test itself runs in 0.06 s; the rest builds its test binary.
-4. `hirsel build`: 0.34 s for the CLI example. `hirsel build --release` produces a binary for the selected target. To host a Place, install a compatible host with `sudo hirsel up` and follow [Deploy a Place](docs/DEPLOY.md) for its operator context and plan.
-
-> Wall time, median of 7 runs with a source edit before each, hirsel 0.4.4-pre on an AMD Ryzen 9 5950X (16 cores, Linux 7.0, load average about 7, warm shared Hirsel cache), 2026-12-04.
+1. `hirsel check`: types, ownership and capabilities, checked before anything runs.
+2. `hirsel audit`: the authority each locked non-toolchain dependency can reach.
+3. `hirsel test --all`: deterministic simulation, with a seeded power cut and a clock that moves only when the test moves it.
+4. `hirsel build`: a native executable for the selected target. To host a Place, install a compatible host with `sudo hirsel up` and follow [Deploy a Place](docs/DEPLOY.md) for its operator context and plan.
 
 ## Install
 
@@ -301,9 +299,7 @@ Start with `hirsel help`. If it lists `hirsel explain index`, run it for the [ta
 
 ## Benchmarks
 
-The benchmark suites live in the separate hirsel-benchmarks repository. Across 30 matched Structures cases on Zen 5 at revision `0716aa78`, the median Hirsel/Rust ratio was 0.95× for retired user instructions and 0.94× for operation time. The instruction counts cover the gated operation loops at 100,000 inputs. The timings cover the operation loops at full workload size.
-
-AWFY compares compute workloads, compile and check times, and peak memory with Rust and Goose. HTTP B1 measures serial keep-alive, and the HTTP service suite measures throughput and latency under concurrent load.
+The benchmark suites live in the separate hirsel-benchmarks repository. In a matched Direct and Go 1.27.4 run on 21 December 2026, 256 independent seeds of 64,000 rounds each took Direct 41.1 ms serially and 9.5 ms on eight workers. Go took 25.7 ms and 4.7 ms. These are medians of three pairs on the efficiency cores of an i9-13900, without exclusive use of the machine.
 
 ## License
 
