@@ -1,12 +1,11 @@
 # proofs/gate/check
 
-The TLC and Lean proof checker, in Hirsel. The Store, Runner, Fleet, Git and Places model checks, the Fleet Veil proofs and the CoreIR and checked-IR Lean proofs all run here:
+The TLC and Lean proof checker, in Hirsel. The Store, Runner, Fleet and Places model checks, the Fleet Veil proofs and the CoreIR and checked-IR Lean proofs all run here:
 
 ```text
 store  [--module M] [--workers N] [--deep] [--save-traces] [--trace F | --trace-from-tests R] [--trace-only] [--list]
 runner [--module M] [--workers N] [--trace F | --trace-from-tests R] [--trace-only] [--list]
 fleet  [--module M] [--workers N] [--trace-from-tests R] [--trace-only] [--list]
-git    [--module M] [--workers N] [--list]
 places [--module M] [--workers N] [--list]
 lean   core-ir | checked-ir | evidence
 lean   produce --base SHA --candidate SHA
@@ -393,7 +392,7 @@ for arm in baseline_reprove bounded_auto_repair explicit_suggestion_replay; do
     fi
   done
 done
-hirsel build tools/perf/cli --frozen --entry local/perf_cli@1/proof_repair/main \
+hirsel build tools/perf/cli --package-store core/vendor --frozen --entry local/perf_cli@1/proof_repair/main \
   --grant "ReadOnlyDir=$run" --grant Stdout --grant Stderr -o "$run/report"
 "$run/report" "$rev"
 ```

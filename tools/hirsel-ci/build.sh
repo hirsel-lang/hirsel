@@ -24,7 +24,7 @@ toolchain() {
     HIRSEL=$(realpath "$HIRSEL")
     if [[ -z ${RT_BUILD:-} ]]; then
         mkdir -p target/hirsel-ci/builder
-        (cd compiler && "$HIRSEL" build hirsel-runtime-build --frozen -o rt-build)
+        (cd compiler && "$HIRSEL" build hirsel-runtime-build --frozen --package-store ../core/vendor -o rt-build)
         mv -f compiler/rt-build target/hirsel-ci/builder/rt-build
         RT_BUILD=$PWD/target/hirsel-ci/builder/rt-build
     fi
@@ -44,10 +44,8 @@ workspace() {
     cp -R tools/hirsel-ci "$work/ci"
     cp -R compiler/hirsel-source "$work/source"
     sed -i 's|Toolchain(package: "source"|Path(package: "hirsel.ai/source", path: "../source"|' "$work/ci/hirsel.hdata"
-    cp -R compiler/hirsel-git "$work/git"
-    sed -i 's|Toolchain(package: "git_core", major: 1, authority: \[\])|Path(package: "hirsel.ai/git", major: 1, path: "../git", authority: [Dir])|' "$work/ci/hirsel.hdata"
-    echo 'pkg_v1.Workspace(members: ["ci", "source", "git"])' >"$work/hirsel.hdata"
-    "${HIRSEL:?pass the native CLI}" lock "$work" --offline
+    echo 'pkg_v1.Workspace(members: ["ci", "source"])' >"$work/hirsel.hdata"
+    "${HIRSEL:?pass the native CLI}" lock "$work" --offline --package-store core/vendor
 }
 
 # The runtime archive inputs for TARGET, as repository paths, in `inputs`.
@@ -149,14 +147,21 @@ build() {
         "$HIRSEL" build hirsel-compiler --frozen -o emit
     )
     (
+        store=$PWD/core/vendor
         cd "$stage/work"
         perl -e '
             use strict;
             my $std = shift;
+            my $store = shift;
             sub contents { open my $f, "<", $_[0] or die "$_[0]: $!"; local $/; return scalar <$f> }
             print pack("Q<", -s $std), contents($std);
+            my $lock = contents("hirsel.lock");
+            while ($lock =~ /root: "sha256:([a-f0-9]{2})([a-f0-9]{62})"/g) {
+                my ($shard, $key) = ($1, $2);
+                print pack("V/a*V/a*", "\@store/$shard$key", contents("$store/$shard/$key"));
+            }
             for my $p (sort @ARGV) { next if $p =~ m{(?:^ci/laws|_laws?)\.hirsel$}; print pack("V/a*V/a*", $p, contents($p)) }
-        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" hirsel.hdata hirsel.lock {ci,source,git}/{hirsel.hdata,*.hirsel} >../package
+        ' "$(dirname "$HIRSEL")/toolchain/std@1.capture" "$store" hirsel.hdata hirsel.lock {ci,source}/{hirsel.hdata,*.hirsel} >../package
     )
     # Exec opens each profile image without following links, so name real paths.
     local images=() image

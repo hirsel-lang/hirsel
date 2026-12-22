@@ -16,7 +16,7 @@ endif
 all:
 	mkdir -p "$(OUT)"
 ifeq ($(RT_BUILD),$(OUT)/rt-build)
-	"$(HIRSEL)" build compiler/hirsel-runtime-build --frozen -o "$(OUT)/rt-build"
+	"$(HIRSEL)" build compiler/hirsel-runtime-build --frozen --package-store core/vendor -o "$(OUT)/rt-build"
 	chmod 500 "$(OUT)/rt-build"
 endif
 	cat runtime/tests/native/host.hirsel runtime/tests/native/posix.inc runtime/tests/native/posix.hirsel runtime/tests/native/$(OS).hirsel >"$(OUT)/host.hirsel"

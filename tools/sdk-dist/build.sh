@@ -23,8 +23,8 @@ if [[ ${1:-} == --candidate ]]; then
     mkdir "$bootstrap/source"
     project "$bootstrap/source" candidate
     cd "$bootstrap/source"
-    "$HIRSEL" lock . --offline
-    "$HIRSEL" build candidate --frozen -o hirsel-candidate
+    "$HIRSEL" lock . --offline --package-store "$repo/core/vendor"
+    "$HIRSEL" build candidate --frozen --package-store "$repo/core/vendor" -o hirsel-candidate
     mv hirsel-candidate "$out"
     exit
 fi
@@ -107,7 +107,7 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
         cp -RL "$3/apple" "$3/digest.wasm" "$3/runtime.a" "$bootstrap"
     else
         cp -R tools/tests/native_compute/fixtures/digest "$bootstrap"
-        "$HIRSEL" build compiler/hirsel-runtime-build --frozen -o "${bootstrap#"$repo"/}/rt-build"
+        "$HIRSEL" build compiler/hirsel-runtime-build --frozen --package-store core/vendor -o "${bootstrap#"$repo"/}/rt-build"
         "$bootstrap/rt-build" --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin >"$bootstrap/runtime.a"
         cd "$bootstrap"
         entry=local/native_digest@1/digest/fold
@@ -157,8 +157,8 @@ read -r triple target tools <<<"$host"
         "${tools}ar" rcsD pack-ops/host.a host.o
     fi
     "$stage" "bind-$arch"
-    "$HIRSEL" lock . --offline
-    "$HIRSEL" inspect pack-ops --foreign-header local/pack_ops@0/native >native.h
+    "$HIRSEL" lock . --offline --package-store "$repo/core/vendor"
+    "$HIRSEL" inspect pack-ops --package-store "$repo/core/vendor" --foreign-header local/pack_ops@0/native >native.h
     "$stage" abi
     if [[ $arch == darwin-arm64 ]]; then
         "$RT_BUILD" --runtime-archive --target="$target" --abi=abi launcher.o >pack-ops/product.a
@@ -168,11 +168,11 @@ read -r triple target tools <<<"$host"
     fi
     mv pack-ops/product.a pack-ops/host.a
     "$stage" "bind-$arch"
-    "$HIRSEL" lock . --offline
+    "$HIRSEL" lock . --offline --package-store "$repo/core/vendor"
 )
-args=(--frozen --target "$triple" --no-debug-bundle)
+args=(--frozen --package-store "$repo/core/vendor" --target "$triple" --no-debug-bundle)
 if [[ $arch == x86_64 ]]; then
-    (cd "$work/source" && "$HIRSEL" build candidate --frozen -o hirsel-candidate)
+    (cd "$work/source" && "$HIRSEL" build candidate --frozen --package-store "$repo/core/vendor" -o hirsel-candidate)
     mv "$work/source/hirsel-candidate" "$work/"
 fi
 cd "$work/source"
@@ -182,6 +182,6 @@ chmod a-w hirsel-release
 mv hirsel-sdk-dist hirsel-release "$work/"
 # The resumable client needs the host runtime's network grants.
 if [[ $arch == x86_64 ]]; then
-    "$HIRSEL" build install --frozen --no-debug-bundle -o hirsel-install-mirror
+    "$HIRSEL" build install --frozen --package-store "$repo/core/vendor" --no-debug-bundle -o hirsel-install-mirror
     mv hirsel-install-mirror "$work/"
 fi

@@ -813,7 +813,9 @@ identifies a repository, a commit and its package directory.
    tree's git directory, or a bare repository), honouring `commondir` and
    `objects/info/alternates`, from loose objects and version 2 pack indexes. Every object
    read is checked against its id by GIT-9's hashing, and the work tree's files are never
-   read. A local repository has no `reference`; its binding names the commit alone.
+   read. A failed local blob read reports the object id, the local reader's 128 MiB limit
+   and the reader's diagnostic. A local repository has no `reference`; its binding names
+   the commit alone.
 2. `rev` is the commit's full object id in lower-case hex: 40 digits names a SHA-1
    repository and 64 a SHA-256 one. It is never shortened.
 3. `dir` is the package's directory in the commit's tree, under the path component rules of
@@ -930,7 +932,8 @@ inherited as section 4 says:
    use one, explicitly pin its package, root and repository snapshot in the
    consuming workspace's dependencies or selections.
 
-A nested fetch is verified against the root that binds it and held in memory. Nothing a git
+A nested fetch is verified against the root that binds it. Its pack is held in the temporary file
+of GIT-9 and the rest in memory. Nothing a git
 source acquires is written to the store until the outermost bundle passes section 7; a
 refusal anywhere, the outer root included, keeps nothing. The package count limit
 applies to the entire bundle. The nested fetch count and received byte limits
@@ -1004,7 +1007,10 @@ commit. Translate `not our ref` to `the server would not send commit <rev>`.
 A different source of the same content preserves its root. A server may share Git
 objects across forks, so serving a commit provides no proof of repository ancestry.
 
-**GIT-9. Checking the pack.** Before reading the snapshot, the tool checks:
+**GIT-9. Checking the pack.** The tool stores the pack in one temporary file while it arrives,
+in the user's cache directory, or in the working directory of a user who has none. The file has
+no name once it is open, so nothing else can read a pack that is not yet checked, and it is gone
+when the command ends for any reason. Before reading the snapshot, the tool checks:
 
 1. the pack's header, version 2 or 3, and its trailing checksum;
 2. every object ID against the Git hash of its type, size and bytes.

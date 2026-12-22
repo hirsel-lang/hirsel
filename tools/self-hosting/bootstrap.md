@@ -37,6 +37,27 @@ mismatch fails the run.
 `stage-toolchain` and `stage-config-export`, reports `driver_fixpoint` as
 `reused` or `compared`.
 
+## Git library
+
+The CLI binds `hirsel.ai/git@1` from [hirsel-lang/git](https://github.com/hirsel-lang/git).
+To refresh all bindings and locks from a local checkout, run this from the source root
+with `HIRSEL` set to the absolute path of a current kit. Choose the revision to vendor.
+
+```sh
+make -f tools/self-hosting/git.mk GIT_REPO=../git REV=f5d9f9d
+```
+
+The command packs the selected library, installs its verified content under its
+package root in `core/vendor` and relocks the four workspaces offline. Commit the
+store entry, manifests and locks together. Use `--package-store core/vendor --frozen`
+for builds and tests from the checkout root.
+
+Bootstrap reads only the checked-in store. The pinned seed needs source files,
+so its private reader verifies the compiler lock and expands the entry into a
+temporary directory. The reader stages the full checkout directly from the
+published binding, checking the content root, identity, Dir ceiling and sole
+dependency on std. Neither step needs the library repository or network access.
+
 ## Prepared HTTPS launcher
 
 Use a prepared seed that understands the 36-slot launcher ABI and a native

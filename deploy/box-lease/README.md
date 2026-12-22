@@ -88,13 +88,13 @@ locks=<the host's lock directory>
 k=/usr/local/lib/hirsel-perf-lease/kit
 sudo install -d -o "$USER" -m 0755 "$k" && cp -a ~/.cache/hirsel/self-host/. "$k/"
 cp deploy/box-lease/exec.policy exec.policy
-"$k/hirsel" build tools/perf/cli --frozen --release --entry local/perf_cli@1/boxlease/main \
+"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/boxlease/main \
   --grant "ReadOnlyDir=$locks" --dir /var/lib/hirsel-perf-lease \
   --grant ReadOnlyDir=/sys/fs/cgroup --grant ReadOnlyDir=/proc \
   --grant Stdout --grant Stderr --grant Tasks --grant Clock \
   --grant "Exec=exec.policy systemctl,chmod" -o target/hirsel-perf-lease
 rm exec.policy
-"$k/hirsel" build tools/perf/cli --frozen --release --entry local/perf_cli@1/entry/main \
+"$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/entry/main \
   --grant Stdin --grant Stdout --grant Stderr \
   --dir /var/lib/hirsel-perf-lease/spool --grant Clock -o target/hirsel-perf-entry
 ```

@@ -594,32 +594,20 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
 
 
 def _stage_from_seed(dest: Path, *, root: Path, seed: Path) -> None:
-    if (root / "compiler/hirsel-git").is_dir() and not (seed.parent / "core-packages/git_core-1.hpkg").is_file():
-        # The pre-Git seeds cannot load the launcher's new package. Build the
-        # reader from HEAD, which is available even in a depth-one checkout.
-        _stage_with_reader(dest, root=root, seed=seed, revision="HEAD")
-        return
-    try:
-        stage_hirsel(dest, root=root, seed=seed)
-    except Refused:
-        # A seed holds the dependency pins of its own revision, so it refuses a checkout whose
-        # pins moved. Its revision built with this checkout's pin table takes the new ones.
-        recorded = seed.parent / "revision"
-        if not recorded.is_file():
-            raise
-        revision = recorded.read_text().strip()
-        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True)
-        if head.returncode or head.stdout.strip() == revision:
-            raise
-        _stage_with_reader(dest, root=root, seed=seed, revision=revision)
-
-
-def _stage_with_reader(dest: Path, *, root: Path, seed: Path, revision: str) -> None:
+    project = (seed.parent / "core-packages/git_core-1.hpkg").is_file()
+    if not project:
+        try:
+            stage_hirsel(dest, root=root, seed=seed)
+            return
+        except Refused:
+            # A seed can read the store but still carry earlier toolchain pins.
+            if not (seed.parent / "revision").is_file():
+                raise
     (root / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root / "target", prefix="reader-") as work:
         reader = Path(work) / "kit"
         proc = subprocess.run(["bash", "tools/self-hosting/bootstrap_zero_rust.sh", "--reader",
-                               str(seed.resolve()), revision, str(reader.resolve())],
+                               str(seed.resolve()), str(reader.resolve()), *(["--project"] if project else [])],
                               cwd=root, capture_output=True, text=True)
         if proc.returncode:
             raise Refused(f"bootstrap reader failed ({proc.returncode}): {proc.stderr.strip()}")

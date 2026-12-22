@@ -25,7 +25,7 @@ directories for the Exec policy.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
-workspace with the checkout's `compiler/hirsel-source` and `compiler/hirsel-git`. It builds a native
+workspace with the checkout's `compiler/hirsel-source` and the locked `hirsel.ai/git` entry in `core/vendor`. It builds a native
 emitter from a temporary copy of the compiler sources and links the checked
 program to the ordinary runtime. The native entry uses one private operation
 to launch each approved program via the runtime Exec helper, drain both
@@ -67,7 +67,7 @@ Run the CI laws in a fresh relative workspace from the checkout root.
 export HIRSEL="$kit/hirsel"
 mkdir -p target
 tools/hirsel-ci/build.sh workspace target/ci-laws
-"$HIRSEL" test target/ci-laws/ci --all --grant Fs --frozen --rerun --no-cache-write -j 2 --test-timeout 300
+"$HIRSEL" test target/ci-laws/ci --package-store core/vendor --all --grant Fs --frozen --rerun --no-cache-write -j 2 --test-timeout 300
 ```
 
 * Native commands and gates skip the retired trees that `verify-clean`

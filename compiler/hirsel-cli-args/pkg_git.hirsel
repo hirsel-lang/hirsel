@@ -1,5 +1,5 @@
 // A commit's objects, from a repository on this machine or from the pack a server sent.
-type Objects = Local(git.repository.Repository) | Fetched(Arc[git.wire.Pack])
+type Objects = Local(git.repository.Repository) | Fetched(git.wire.Pack)
 
 pub type Snapshot {
     objects: Objects,
@@ -20,7 +20,7 @@ pub fn snapshot(
     let Some(path) = string.strip_prefix(url, "file://") else {
         return Error("expected a local repository")
     }
-    let mut repo = git.repository.local(path, open_dir)?
+    let mut repo = git.repository.local(path, Verified, open_dir)?
     let Some(take id) = git.object.parse(git.repository.format(repo), rev) else {
         return Error("wrong Git object format")
     }
@@ -36,8 +36,8 @@ fn entry_at(
 ) -> Result[Option[git.tree.Entry], String] waits {
     match objects {
         Local(mut repo) => git.repository.lookup(mut repo, parent, key),
-        Fetched(pack) => {
-            for entry in git.wire.tree_entries(pack, git.object.raw_id(parent))? {
+        Fetched(mut pack) => {
+            for entry in git.wire.tree_entries(mut pack, git.object.raw_id(parent))? {
                 if entry.name == git.object.path_bytes(key) {
                     return Ok(Some(clone(entry)))
                 }
@@ -50,14 +50,15 @@ fn entry_at(
 fn blob(mut objects: Objects, id: git.object.Id) -> Result[Bytes, String] waits {
     match objects {
         Local(mut repo) => {
-            let obj = git.repository.read(mut repo, id)?
+            let obj = git.repository.read(mut repo, id)
+                ?=> |why| "cannot read local Git blob \(git.object.hex(id)) (128 MiB limit): \(why)"
             if obj.kind != Blob {
                 return Error("Git object \(git.object.hex(id)) is not a blob")
             }
             let git.repository.Object(body: take raw, ..) = take obj
             Ok(take raw)
         },
-        Fetched(pack) => git.wire.object(pack, git.object.raw_id(id), Blob),
+        Fetched(mut pack) => git.wire.object(mut pack, git.object.raw_id(id), Blob),
     }
 }
 
@@ -120,7 +121,7 @@ pub fn answered(mut a: Answer, raw: Bytes, head: std.http1.Head) -> Result[bool,
 }
 
 /// Takes the next body bytes. True means the answer is complete.
-pub fn received(mut a: Answer, chunk: Bytes) -> Result[bool, String] {
+pub fn received(mut a: Answer, chunk: Bytes) -> Result[bool, String] waits {
     let done = git.wire.consume(mut a.parser, mut a.budget, chunk)
     if result.is_err(done) {
         a.damaged = git.wire.damaged(a.parser)
@@ -173,7 +174,7 @@ fn discover(
         let mut a = Answer(
             discovery: true,
             moved: None,
-            parser: git.wire.response(git.wire.Discover, false),
+            parser: git.wire.response(git.wire.Discover, false, None),
             budget: clone(budget),
             damaged: false,
         )
@@ -214,13 +215,14 @@ fn ask(
     origin: Origin,
     request: git.wire.Request,
     take body: Bytes,
+    take store: Option[HostFile],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[git.wire.Reply, Failure] waits {
     let mut a = Answer(
         discovery: false,
         moved: None,
-        parser: git.wire.response(request, false),
+        parser: git.wire.response(request, false, take store),
         budget: clone(budget),
         damaged: false,
     )
@@ -256,6 +258,7 @@ fn listed(
         origin,
         git.wire.ListRefs(origin.caps.format),
         git.wire.listing(origin.caps, prefixes),
+        None,
         mut budget,
         exchange,
     )
@@ -332,15 +335,25 @@ fn converse(
     named: Option[String],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
+    place: scoped fn() -> Result[HostFile, String] waits,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[Snapshot, Failure] waits {
     let origin = reached(url, mut known, mut budget, exchange) ?=> Conversation
     let format = origin.caps.format
     let wants = git.wire.fetch(origin.caps, rev) ?=> Conversation
-    let reply = ask(origin, git.wire.Upload(format, clone(rev)), take wants, mut budget, exchange)?
-    let Received(take pack) = take reply else {
+    let file = place() ?=> Conversation
+    let reply = ask(
+        origin,
+        git.wire.Upload(format, clone(rev)),
+        take wants,
+        Some(take file),
+        mut budget,
+        exchange,
+    )?
+    let Received(take received) = take reply else {
         return Error(Conversation("the server sent a malformed fetch response"))
     }
+    let mut pack = take received
     if let (Some(name), Ok(id)) = (named, std.hex.decode_string(rev)) {
         if let Some((kind, _)) = git.wire.metadata(pack, id) {
             if kind != Commit {
@@ -350,21 +363,23 @@ fn converse(
             }
         }
     }
-    let raw = git.wire.root(pack, rev) ?=> Damage
+    let raw = git.wire.root(mut pack, rev) ?=> Damage
     let Some(take tree) = git.object.from_bytes(format, raw) else {
         return Error(Damage("commit \(rev) has no tree"))
     }
-    Ok(Snapshot(objects: Fetched(arc.new(take pack)), tree: take tree))
+    Ok(Snapshot(objects: Fetched(take pack), tree: take tree))
 }
 
 /// Fetches a source's pinned commit over Git's smart HTTPS protocol. `id` names the package
 /// that binds it, when one does, and `named` the branch or tag the commit was looked up by.
+/// `place` opens an empty file for the pack. Discovery and listings need no file.
 pub fn fetch(
     loc: source.lock.LockSource,
     id: Option[String],
     named: Option[String],
     mut known: Option[Origin],
     mut budget: git.wire.Budget,
+    place: scoped fn() -> Result[HostFile, String] waits,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[Snapshot, String] waits {
     let Git(url: url, rev: rev, ..) = view loc else {
@@ -376,7 +391,7 @@ pub fn fetch(
         None => ""
     }
     Ok(
-        converse(url, rev, named, mut known, mut budget, exchange)
+        converse(url, rev, named, mut known, mut budget, place, exchange)
             ?=> |why| match why {
                 Conversation(cause) => "\(who)fetching \(shown) failed: \(cause)",
                 Damage(cause) => "\(who)\(shown) sent a bad pack: \(cause)",

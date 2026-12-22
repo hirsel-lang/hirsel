@@ -6,40 +6,31 @@ umask 077
 root=$(cd "$(dirname "$0")/../.." && pwd -P)
 if [[ ${1:-} == --reader ]]; then
     seed=$(realpath "${2:?pass the pinned seed executable}")
-    rev=${3:?pass its source revision}
-    out=${4:?pass a fresh reader directory}
+    out=${3:?pass a fresh reader directory}
     [[ $out == /* ]] || out=$PWD/$out
     [[ ! -e $out ]] || { echo "reader destination already exists" >&2; exit 1; }
     scratch=$(mktemp -d)
     trap 'rm -rf -- "$scratch"' EXIT
-    # The seed binds its own launcher ABI. Compile that revision's staging logic
-    # once, then use the reader on the unmodified checkout.
     cd "$root"
-    if ! commit=$(git rev-parse --quiet --verify --end-of-options "$rev^{commit}"); then
-        # A shallow checkout lacks the seed's commit. A complete one keeps its full history.
-        depth=()
-        [[ $(git rev-parse --is-shallow-repository) != true ]] || depth=(--depth 1)
-        git fetch --quiet --no-tags "${depth[@]}" origin "$rev" &&
-            commit=$(git rev-parse --quiet --verify --end-of-options "$rev^{commit}") ||
-            { echo "the seed's commit $rev is not in this checkout and could not be fetched from origin" >&2; exit 69; }
+    "$seed" lock compiler --frozen --package-store core/vendor
+    cp -R compiler core runtime tools docs config proofs "$scratch/"
+    if [[ ${4:-} == --project ]]; then
+        mkdir "$scratch/compiler/hirsel-git" "$scratch/project"
+        cp compiler/hirsel-read-source/{archive,content}.hirsel tools/self-hosting/seed_store.hirsel "$scratch/project/"
+        cat >"$scratch/project/hirsel.hdata" <<'HDATA'
+pkg_v1.Package(
+    name: "local/seed_store", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    sources: [("seed_store.hirsel", "main"), ("content.hirsel", "content"), ("archive.hirsel", "package_archive")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), ("source", Toolchain(package: "source", major: 1, authority: []))],
+    program: Some(Program(module: Some("main"))),
+)
+HDATA
+        (cd "$scratch" && "$seed" lock project --offline &&
+            "$seed" run project --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
     fi
-    git archive "$commit" | tar -xf - -C "$scratch"
-    # The seed stages its own revision, whose pins it holds. The reader takes
-    # this checkout's pins with it.
-    cp tools/self-hosting/prepared_dep_edit_hdata.hirsel "$scratch/tools/self-hosting/"
-    if [[ -d $scratch/compiler/hirsel-git && ! -f ${seed%/*}/core-packages/git_core-1.hpkg ]]; then
-        # A depth-one checkout can only supply HEAD. Project the Git sources
-        # into the private launcher's module list, which older seeds do read.
-        cli=$scratch/compiler/hirsel-cli-args
-        cp -R "$scratch/compiler/hirsel-git" "$cli/git"
-        (cd "$scratch" && "$seed" config export compiler/hirsel-git/hirsel.hdata --json) |
-            jq -er '.result.value.sources[] | "        (\(("git/" + .[0]) | @json), \(("git." + .[1]) | @json)),"' >"$scratch/git.sources"
-        (cd "$scratch" && sed '/^    sources: \[$/r git.sources' compiler/hirsel-cli-args/hirsel.hdata) >"$cli/hirsel.hdata.new"
-        mv "$cli/hirsel.hdata.new" "$cli/hirsel.hdata"
-        inventory=$scratch/core/programs/toolchain-packages.hdata
-        sed '/^        "git_core",$/d' "$inventory" >"$inventory.new"
-        mv "$inventory.new" "$inventory"
-    fi
+    # Only the reader is used here. It stages the full inventory from the
+    # checkout with its current pins, which the seed does not know.
+    echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
     (cd "$scratch" && "$seed" self-host stage --no-refresh-units --out target/reader)
     mv "$scratch/target/reader" "$out"
     exit
