@@ -1,0 +1,261 @@
+// Buffers handed over whole and text written from bytes.
+type BufferOp: plain + key = Frozen | FromTail | Encoded
+
+const BASE64_SYMBOLS: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+fn buffer_operation(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    f: source.syntax.ExprId,
+) -> Option[BufferOp] {
+    let kind = c.kind[int.widen(x.index)]
+    if kind == check.FREEZE_BYTES {
+        return Some(Frozen)
+    }
+    if kind == check.APPEND_BASE64 {
+        return Some(Encoded)
+    }
+    let (q, n) = check.intrinsic_member(m, f)?
+    if check.spelled(m, q, "bytebuf") && check.spelled(m, n, "from_tail") {
+        return Some(FromTail)
+    }
+    if check.spelled(m, q, "string") && check.spelled(m, n, "push_base64") {
+        return Some(Encoded)
+    }
+    None
+}
+
+fn buffer_rows(mut ids: Indices, j: u64, op: BufferOp) {
+    if op == Frozen {
+        return
+    }
+    if ids.storage == check.NONE {
+        storage_layout(mut ids)
+    }
+    if op == Encoded {
+        ids.work = 0
+        let raw = raw_static(mut ids, clone(string.as_bytes(BASE64_SYMBOLS)))
+        ir.map_insert(mut ids.literals, (ir.narrow(j), 0u64), raw)
+    }
+}
+
+fn buffer_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+    member: BufferOp,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let first = m.args[k].value
+    let mark = list.len(w.owned_text)
+    if member == Frozen {
+        let ty = c.types[int.widen(x.index)]
+        let raw = expression(m, c, ids, mut w, first)?
+        if w.terminated {
+            return Ok(check.NONE)
+        }
+        step(mut w)
+        let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+        let from = declared_place(mut w, 1, raw, row)
+        transfer(mut w, dst, from)
+        return Ok(address_of(mut w, dst, row))
+    }
+    let target = expression(m, c, ids, mut w, first)?
+    let second = m.args[k + 1].value
+    if member == FromTail {
+        // The spare backing is a hint. The buffer is with_capacity's.
+        let count = expression(m, c, ids, mut w, second)?
+        step(mut w)
+        let item = octet_item()
+        return with_sequence_capacity(mut w, ids, count, output, 0, item, 8)
+    }
+    let into_text = c.types[int.widen(first.index)] == types.STRING
+    let other = lent_operand(m, c, ids, mut w, second, 0)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    step(mut w)
+    let Some(number) = ir.map_get(ids.literals, (x.index, 0u64)) else {
+        return Error(Expression(x.index))
+    }
+    let table = ir.dup(number)
+    if into_text {
+        append_base64_text(mut w, ids, other, target, ids.text, table)?
+    } else {
+        append_base64_text(mut w, ids, target, other, 0, table)?
+    }
+    release_text(mut w, mark)
+    Ok(check.NONE)
+}
+
+fn times(mut w: Writer, a: u32, n: u64) -> Result[u32, Issue] {
+    let by = literal(mut w, types.U64, n)?
+    let (value, _) = arithmetic(mut w, 2, a, by, false)?
+    Ok(value)
+}
+
+// Room for the whole encoding is taken first, so a refusal leaves the
+// target as it was.
+fn append_base64_text(
+    mut w: Writer,
+    ids: Indices,
+    input: u32,
+    out: u32,
+    row: u32,
+    table: u32,
+) -> Result[(), Issue] {
+    let source_at = declared_place(mut w, 1, input, 0)
+    let n = header_word(mut w, source_at, 1)?
+    work_steps(mut w, ids, n, 3, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let present = binary(mut w, source.syntax.NE, types.U64, n, zero)?
+    let some = block(mut w)
+    let done = block(mut w)
+    split(mut w, present, some, done)
+    start(mut w, some, 0)
+    let three = literal(mut w, types.U64, 3)?
+    let rounded = plus(mut w, n, 2)?
+    let groups = binary(mut w, source.syntax.DIV, types.U64, rounded, three)?
+    let size = times(mut w, groups, 4)?
+    copy_steps(mut w, ids, size)?
+    let item = octet_item()
+    reserve_sequence(mut w, ids, out, size, row, item)?
+    let from = declared_place(mut w, 1, input, 0)
+    let to = declared_place(mut w, 1, out, row)
+    let old = header_word(mut w, to, 1)?
+    let symbols = pointer(mut w, ids.raw_text[int.widen(table)])
+    op(mut w, 1)
+    id(mut w, symbols)
+    id(mut w, table)
+    let read_at = slot(mut w, types.U64)?
+    write(mut w, read_at, zero)
+    let write_at = slot(mut w, types.U64)?
+    write(mut w, write_at, old)
+    let head = block(mut w)
+    let whole = block(mut w)
+    let rest = block(mut w)
+    let short = block(mut w)
+    let two_bytes = block(mut w)
+    let one_byte = block(mut w)
+    let filled = block(mut w)
+    jump_to(mut w, head)
+    let at = read(mut w, read_at, types.U64)?
+    let left = less(mut w, n, at)?
+    let full = binary(mut w, source.syntax.GE, types.U64, left, three)?
+    split(mut w, full, whole, rest)
+    start(mut w, whole, 0)
+    let word = base64_group(mut w, from, at, 3)?
+    base64_quad(mut w, symbols, to, write_at, word, 4)?
+    let next = plus(mut w, at, 3)?
+    write(mut w, read_at, next)
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, rest, 0)
+    let partial = binary(mut w, source.syntax.NE, types.U64, left, zero)?
+    split(mut w, partial, short, filled)
+    start(mut w, short, 0)
+    let two = literal(mut w, types.U64, 2)?
+    let pair = binary(mut w, source.syntax.EQ, types.U64, left, two)?
+    split(mut w, pair, two_bytes, one_byte)
+    for (from_block, count) in [(two_bytes, 2u64), (one_byte, 1u64)] {
+        start(mut w, from_block, 0)
+        let tail = base64_group(mut w, from, at, count)?
+        base64_quad(mut w, symbols, to, write_at, tail, count + 1)?
+        end(mut w, 64)
+        edge(mut w, filled)
+    }
+    start(mut w, filled, 0)
+    let last = sum_of(mut w, old, size)?
+    grow_to(mut w, to, last)?
+    jump_to(mut w, done)
+    Ok(())
+}
+
+// `count` bytes from `at`, high byte first in 24 bits.
+fn base64_group(mut w: Writer, from: u32, at: u32, count: u64) -> Result[u32, Issue] {
+    let mut word = literal(mut w, types.U64, 0)?
+    for i in 0u64 .. 3 {
+        word = times(mut w, word, 256)?
+        if i < count {
+            let pos = plus(mut w, at, i)?
+            let octet = document_le(mut w, from, pos, 1)?
+            word = sum_of(mut w, word, octet)?
+        }
+    }
+    Ok(word)
+}
+
+fn base64_quad(
+    mut w: Writer,
+    symbols: u32,
+    to: u32,
+    write_at: u32,
+    word: u32,
+    count: u64,
+) -> Result[(), Issue] {
+    let at = read(mut w, write_at, types.U64)?
+    let low = literal(mut w, types.U64, 63)?
+    for i in 0u64 .. 4 {
+        let pos = plus(mut w, at, i)?
+        let symbol = if i < count {
+            let by = literal(mut w, types.U64, 18 - 6 * i)?
+            let turned = combine(mut w, 14, types.U64, word, by)?
+            let index = combine(mut w, 7, types.U64, turned, low)?
+            let found = raw_byte(mut w, symbols, index, types.U8)?
+            read(mut w, found, types.U8)?
+        } else {
+            literal(mut w, types.U8, int.widen(b'='))?
+        }
+        let spot = word_at(mut w, to, pos, types.U8)?
+        write(mut w, spot, symbol)
+    }
+    let next = plus(mut w, at, 4)?
+    write(mut w, write_at, next)
+    Ok(())
+}
+
+// Append the first lanes of a byte vector.
+fn put_lanes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let k = check.low(args)
+    let packet = m.args[k + 1].value
+    let ty = c.types[int.widen(packet.index)]
+    let Some(vt) = vector_tag(c, ty) else {
+        return Error(Layout(ty))
+    }
+    let ptr = expression(m, c, ids, mut w, m.args[k].value)?
+    let value = expression(m, c, ids, mut w, packet)?
+    let count = expression(m, c, ids, mut w, m.args[k + 2].value)?
+    step(mut w)
+    let width = literal(mut w, types.U64, vector_bytes(vt))?
+    let fits = binary(mut w, source.syntax.LE, types.U64, count, width)?
+    require_in_bounds(mut w, fits)
+    let zero = literal(mut w, types.U64, 0)?
+    let present = binary(mut w, source.syntax.NE, types.U64, count, zero)?
+    let some = block(mut w)
+    let done = block(mut w)
+    split(mut w, present, some, done)
+    start(mut w, some, 0)
+    reserve_bytes(mut w, ids, ptr, count)?
+    let base = declared_place(mut w, 1, ptr, 0)
+    let old = header_word(mut w, base, 1)?
+    let to = word_at(mut w, base, old, types.U8)?
+    op(mut w, PUT_LANES)
+    id(mut w, to)
+    id(mut w, value)
+    id(mut w, count)
+    let next = sum_of(mut w, old, count)?
+    grow_to(mut w, base, next)?
+    jump_to(mut w, done)
+    Ok(check.NONE)
+}
