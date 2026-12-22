@@ -87,6 +87,11 @@ for target in "${targets[@]}"; do
     fi
     if [[ $target == linux-x86_64 ]]; then
         bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$helper_downloads" "$work/helpers"
+        # `dev`, `host` and `store` start only the serving helpers their CLI pins, and the helpers are
+        # built with that CLI's compiler. Stage it again with their digests.
+        python3 -B tools/compiler-cycle pin-serving-helpers "$work" \
+            "$work/helpers/$target/libexec/hirsel" "$work/pinned"
+        install -m500 "$work/pinned/hirsel" "$dest/hirsel"
     fi
     helper=$(cd "$work" && ./manifest helper-path "$target")
     install -D -m500 "$work/helpers/$target/hirsel-exec-helper" "$out/$helper"

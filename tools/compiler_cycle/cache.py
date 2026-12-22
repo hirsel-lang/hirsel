@@ -111,7 +111,8 @@ def _runtime_driver(root: Path, cli: Path, work: Path) -> list[str]:
 
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
-                 place_client: bytes | None = None, prof_shell: bytes | None = None) -> None:
+                 place_client: bytes | None = None, prof_shell: bytes | None = None,
+                 serving_helpers: Path | None = None) -> None:
     out_rel = str(target.resolve().relative_to(root.resolve()))
     cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
     with ExitStack() as staging:
@@ -132,6 +133,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--place-client", local(place_client)])
         if prof_shell is not None:
             cmd.extend(["--prof-shell", local(prof_shell)])
+        if serving_helpers is not None:
+            cmd.extend(["--serving-helpers", str(serving_helpers.resolve().relative_to(root.resolve()))])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
@@ -420,6 +423,24 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
         launcher, tasks, exec_runtime, prof = shells
         stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
                      prof_shell=prof, place_client=build_place_client(cli, root)[0], seed=cli)
+
+
+def pin_serving_helpers(kit: Path, helpers: Path, out: Path, *, root: Path = ROOT) -> Path:
+    """Restage the Linux x86-64 `kit` with its own CLI and shells into `out`, whose CLI pins the serving `helpers`.
+
+    The helpers are built with the kit's compiler, so they can only be pinned by a second stage."""
+    toolchain = kit / "toolchain"
+    exec_runtime = _staged_exec_runtime(kit)
+    prof = _profiler_shell(_read_regular_nofollow(toolchain / "libexec/hirsel/prof", max_bytes=64 << 20))
+    if exec_runtime is None or prof is None:
+        raise Refused(f"{kit} lacks its Exec or profiler shell")
+    stage_hirsel(out, root=root, seed=kit / "hirsel",
+                 tasks_shell=_read_regular_nofollow(toolchain / "tasks-shell", max_bytes=64 << 20),
+                 launcher_shell=_read_regular_nofollow(toolchain / "launcher-shell", max_bytes=64 << 20),
+                 exec_runtime=exec_runtime, prof_shell=prof,
+                 place_client=_read_regular_nofollow(toolchain / "libexec/hirsel/place-client", max_bytes=256 << 20),
+                 serving_helpers=helpers)
+    return out / "hirsel"
 
 
 def stage_config_export() -> Path:
