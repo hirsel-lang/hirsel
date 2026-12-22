@@ -1413,3 +1413,297 @@ fn head_overlapping_journal_failure(
     pipeline_trial(tasks, time, random, sink, 2u64, false)
     Ok(())
 }
+
+type EmptyCommitRace = ClientWrite | ProjectorCommit | StoreSubmission
+
+fn empty_commit_call(
+    mut tx: store.Tx,
+    h: W3cHandles,
+    _author: Caller,
+    take value: u32,
+) -> Result[Option[u32], u32] {
+    if value != 0u32 {
+        store.put(mut tx, h.data, 0u64, value) ?=> |_| 1u32
+    }
+    Ok(store.fetch(tx, h.data, 0u64) ?=> |_| 2u32)
+}
+
+fn empty_commit_schema(
+    mut d: store.Declare,
+) -> Result[(store.Table[u64, u32], store.Table[u64, u64]), store.Error] {
+    let data_def = store.declare_table_with(mut d, "data", std.codec.key_u64(), std.codec.of_u32())?
+    let data = store.finish(mut d, take data_def)?
+    let projection = store.projection(mut d, "copy")?
+    let rows_def = store.declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let rows = store.finish(mut d, take rows_def)?
+    let image_key: std.codec.Key[(u32, u64)] = std.codec.key_of()
+    let image_value: std.codec.Codec[Option[u64]] = std.codec.of()
+    let images_def = store.declare_table_with(mut d, "images", image_key, image_value)?
+    let images = store.finish(mut d, take images_def)?
+    let folds: store.Fold[
+        store.Table[(u32, u64), Option[u64]],
+        u64,
+        u64,
+        store.Error,
+    ] = store.Fold(
+        env: clone(images),
+        apply: code.describe(upkeep_law_apply),
+        merge: code.describe(upkeep_law_merge),
+        drop: code.describe(upkeep_law_drop),
+    )
+    store.projector(
+        mut d,
+        projection,
+        rows,
+        Local,
+        folds,
+        store.Cadence(tail: 1u64, ratio: 0u64, generations: 18446744073709551615u64),
+        1048576u64,
+    )?
+    Ok((take data, take rows))
+}
+
+fn empty_commit_send(
+    mut rig: W3cRig,
+    mut state: HeadLoop,
+    clock: Clock,
+    id: u64,
+    value: u32,
+) -> HeadWait waits {
+    let mut arg: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of_u32(), mut arg, value))
+    let request = LocalRequest(
+        dispatch_ns: 0,
+        id,
+        request: prof.word(NO_REQUEST),
+        clock,
+        deadline: 18446744073709551615u64,
+        origin: Wire(None),
+        caller: law_caller(1u64),
+        key: client.entry_key(client.unrecovered_entry(code.describe(empty_commit_call))),
+        ordinal: None,
+        arg: take arg,
+        lease: latest.new(arc.new(HeadLife(active: true))),
+        identity: latest.new(arc.new(OwnerNumber(number: 1u64))),
+        seed: None,
+        activation: None,
+    )
+    let to = Some(copy_port(wire_me(rig.owner)))
+    let batch = RunRequests(Requests(to: take to, items: [LocalRequested(take request)]))
+    result.unwrap(pipeline_input(mut rig, mut state, take batch))
+}
+
+// The released calls, in order, each with the value its body read.
+fn empty_commit_answers(rig: W3cRig) -> List[(u64, u32)] {
+    let codec: std.codec.Codec[Result[Option[u32], u32]] = std.codec.of()
+    let mut out: List[(u64, u32)] = list.new()
+    while let Ok(Command(take message)) = channel.try_receive(plain_messages(rig.releases)) {
+        if let Released(Release(owed: take owed, ..)) = take message {
+            for row in owed.outcomes {
+                let LocalDelivery(id, Immediate(Returned(raw)), _) = row else {
+                    fail("an unrecovered call did not return")
+                }
+                let Ok(Ok(seen)) = std.codec.decode(codec, raw) else {
+                    fail("an unrecovered call returned an error")
+                }
+                list.push(mut out, (id, option.unwrap_or(seen, 0u32)))
+            }
+        }
+    }
+    take out
+}
+
+fn empty_commit_trial(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+    race: EmptyCommitRace,
+) waits {
+    let mut name = string.with_capacity(64u64)
+    let dir = result.unwrap(std.dir.create_temp(d, mut name))
+    let options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let (
+        take data,
+        take rows,
+    ) = result.unwrap(store.bind_declaration(mut db, Migrate, empty_commit_schema))
+    let mut rig = w3c_rig_with_data(take db, take data, tasks, clock, random, sink)
+    let (to_pub, releases): (PublisherPost, PublisherInbox) = publisher_channel(64u64, RowsOnly)
+    rig.head.out = take to_pub
+    rig.releases = take releases
+    result
+        .unwrap(transact_unrecovered(
+        mut rig.head.r,
+        code.describe(empty_commit_call),
+        65536u64,
+        DEFAULT_STEPS,
+    ))
+    rig.head.wakes = true
+    assert(store.manage_journal_groups(mut rig.head.db))
+    let mut state = head_loop(0u64)
+    state.clocked = true
+    let Ok(AwaitInput) = pipeline_input(mut rig, mut state, ParkWake) else {
+        fail("the opened head did not settle")
+    }
+    if let ProjectorCommit = race {
+        let filled = result
+            .unwrap(store.run(
+            mut rig.head.db,
+            None,
+            rows,
+            fn(mut tx: store.Tx, into: store.Table[u64, u64]) -> Result[(), store.Error] {
+                store.put(mut tx, into, 0u64, 1u64)
+            },
+        ))
+        let Committed(done) = filled else {
+            fail("projector source did not commit")
+        }
+        result.unwrap(store.durable(mut rig.head.db, done.ticket))
+        // The projector commits right after its source's cut is swept.
+        loop {
+            let limits = tend_limits(rig.head)
+            let debt = result.unwrap(store.tend(mut rig.head.db, limits))
+            if let Removed(_) = debt.did {
+                break
+            }
+            if store.idle(debt) {
+                fail("the projector settled without a commit")
+            }
+        }
+    }
+    let store.FixtureSyncLatch(
+        submitted: take first_submitted,
+        release: take first_sync,
+        forwarder: take first_forwarder,
+    ) = store.fixture_hold_group(mut rig.head.db, tasks)
+    let before = gt_version(rig)
+    let mut seen = 0u32
+    match race {
+        ClientWrite => {
+            seen = 7u32
+            let AwaitHeld = empty_commit_send(mut rig, mut state, clock, 0u64, seen) else {
+                fail("a write did not wait for its sync")
+            }
+        },
+        ProjectorCommit => {
+            assert(result.unwrap(tend_quantum(mut rig.head)))
+        },
+        StoreSubmission => {
+            let data = clone(rig.head.h.data)
+            let ran = result
+                .unwrap(store.run(
+                mut rig.head.db,
+                None,
+                data,
+                fn(mut tx: store.Tx, into: store.Table[u64, u32]) -> Result[(), store.Error] {
+                    store.put(mut tx, into, 0u64, 5u32)
+                },
+            ))
+            let Committed(_) = ran else {
+                fail("Store-side write did not commit")
+            }
+            seen = 5u32
+            assert(result.unwrap(store.submit_journal_group(mut rig.head.db, true)))
+            // The sync notice arrives before the acknowledgement, with no call held.
+            let Ok(AwaitInput) = pipeline_input(mut rig, mut state, SyncWake) else {
+                fail("an early sync notice held the idle head")
+            }
+        },
+    }
+    if gt_version(rig) <= before {
+        fail("the racing commit wrote nothing")
+    }
+    let _ = empty_commit_answers(rig)
+    if let StoreSubmission = race {
+        assert(result.unwrap(channel.receive(first_submitted)) != 0u32)
+        result.unwrap(channel.send(first_sync, ()))
+        let AwaitInput = empty_commit_send(mut rig, mut state, clock, 1u64, 0u32) else {
+            fail("a read waits for a sync notice the head already took")
+        }
+        let got = empty_commit_answers(rig)
+        if got != [(1u64, seen)] {
+            fail("answers \(list.len(got))")
+        }
+        w3c_close(take rig)
+        result.unwrap(task.join(take first_forwarder))
+        return
+    }
+    for id in 1u64 .. 8u64 {
+        let AwaitHeld = empty_commit_send(mut rig, mut state, clock, id, 0u32) else {
+            fail("a read of an unsynced commit did not wait")
+        }
+    }
+    assert(result.unwrap(channel.receive(first_submitted)) != 0u32)
+    assert(list.len(empty_commit_answers(rig)) == 0u64)
+    let first = state.submitted
+    let store.FixtureSyncLatch(
+        submitted: take second_submitted,
+        release: take second_sync,
+        forwarder: take second_forwarder,
+    ) = store.fixture_hold_group(mut rig.head.db, tasks)
+    let AwaitHeld = empty_commit_send(mut rig, mut state, clock, 8u64, 9u32) else {
+        fail("the later write did not wait for its sync")
+    }
+    if state.submitted == first {
+        fail("empty commits used the second journal submission")
+    }
+    assert(result.unwrap(channel.receive(second_submitted)) == 1u32)
+    let oldest = option.unwrap(held_ticket(rig.head.held[0u64]))
+    result.unwrap(channel.send(first_sync, ()))
+    result.unwrap(store.durable(mut rig.head.db, oldest))
+    result.unwrap(release_held(mut rig.head, false))
+    let mut want: List[(u64, u32)] = list.new()
+    if let ClientWrite = race {
+        list.push(mut want, (0u64, seen))
+    }
+    for id in 1u64 .. 8u64 {
+        list.push(mut want, (id, seen))
+    }
+    assert(empty_commit_answers(rig) == want)
+    result.unwrap(channel.send(second_sync, ()))
+    let Ok(AwaitInput) = pipeline_input(mut rig, mut state, SyncWake) else {
+        fail("the second sync left a call held")
+    }
+    assert(empty_commit_answers(rig) == [(8u64, 9u32)])
+    w3c_close(take rig)
+    result.unwrap(task.join(take second_forwarder))
+    result.unwrap(task.join(take first_forwarder))
+}
+
+@test
+fn empty_commit_races_client_sync(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    empty_commit_trial(d, tasks, clock, random, sink, ClientWrite)
+    Ok(())
+}
+
+@test
+fn empty_commit_races_projector_sync(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    empty_commit_trial(d, tasks, clock, random, sink, ProjectorCommit)
+    Ok(())
+}
+
+@test
+fn empty_commit_after_early_sync_notice(
+    d: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), ()] waits {
+    empty_commit_trial(d, tasks, clock, random, sink, StoreSubmission)
+    Ok(())
+}
