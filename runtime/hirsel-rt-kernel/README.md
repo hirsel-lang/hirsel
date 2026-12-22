@@ -13,7 +13,7 @@ Build the [native test driver](../hirsel-native-tests/README.md) and
 The [archive tests](../hirsel-native-tests/inventory.hirsel) check the inventory,
 slots, observation callbacks, cross-thread readiness, charge reports and worker
 timing. The [program tests](../hirsel-native-tests/programs.hirsel) exercise
-bare probes, a Direct object and ordinary programs on both LLVM and Cranelift.
+bare probes, a native object and ordinary programs in development and release builds.
 
 ```sh
 "$d/launch" "$d/driver" "$d" archives "$H"

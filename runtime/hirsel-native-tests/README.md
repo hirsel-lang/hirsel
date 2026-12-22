@@ -49,7 +49,7 @@ cp -R core/hosts/prof_image "$d/prof_image"
 ## Run
 
 Choose a mode from the table. Use the installed development CLI for
-`programs` to exercise both LLVM and Cranelift, and for `recipes`.
+`programs` and `recipes`.
 
 ```sh
 "$d/launch" "$d/driver" "$d" archives "$H"
@@ -61,7 +61,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [symbols](inventory.hirsel) | Check the [kernel ABI](../hirsel-rt-kernel/symbols.tsv) against live declarations and Linux x86-64 exports. Read the [import registry](../../compiler/hirsel-packed-place/rows.hirsel) and check compiler task adapters against the [Direct slots](../hirsel-direct-shells/shell-abi.txt). Write `$d/symbols.tsv` and reject duplicates and missing required symbols. |
 | [direct-symbols](direct_symbols.hirsel) | Audit the [measured Linux Direct image](#measured-linux-direct-image) with GNU readelf. |
 | [archives](inventory.hirsel) | Link static hooks, check slots, observers and worker timing, run `symbols` and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). |
-| [programs](programs.hirsel) | Link bare and Direct probes, then build 25 programs each on LLVM and Cranelift with the ordinary runtime. Check exit status, diagnostics, output and linked symbols. |
+| [programs](programs.hirsel) | Link bare and native object probes, then build and run each program in development and release builds. Check exit status, diagnostics and output. |
 | [recipes](programs.hirsel) | Build programs through `--emit recipe` and `build --recipe`, then check their exit status. [moves](../hirsel-rt-kernel/tests/programs/moves.hirsel) reuses freed buffers, so a value freed twice fails it. [cleanup](../hirsel-rt-kernel/tests/programs/cleanup.hirsel) checks that a failed finalizer leaves no owner behind. |
 | [host](../hirsel-rt-host/ABI.md) | Linux file, network, process and cgroup operations. Only ENOSYS and EPERM skip the io_uring probe. |
 | [reactor](../hirsel-rt-reactor/README.md) | Static epoll and io_uring consumers. Both backends must work. |
@@ -70,7 +70,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [frames](archive.hirsel) | Build and run the packed module fixture and write its binary output to `$d/frames`. |
 | [native-archive](../README.md) | Run both Linux slab and pool clients, then cross-link the Darwin clients. Pass `"$LIBSYSTEM_TBD"`. |
 | [crash-build](crash.hirsel) | Build the foreign package and provider, keeping the staged directory printed on stderr. |
-| [crash](../hirsel-crash-model/README.md) | Link both C callers, check snapshot recovery and run all 15 laws with a CLI supporting Foreign test grants and Cranelift. |
+| [crash](../hirsel-crash-model/README.md) | Link both C callers, check snapshot recovery and run all 15 laws with a CLI supporting Foreign test grants. |
 | [faults](../private-faults/README.md) | Use the Linux x86-64 private archives under `$d/private-faults` to check W2 and disk receipts, holds, cuts and launch refusals. |
 | [fault-pipes](../private-faults/README.md) | Pass the absolute build store path and optionally QEMU AArch64 after the CLI. Exercises Exec launches of native W2 and native or ARM64 disk fixtures. |
 | [exec-inspect](exec.hirsel) | Pass a desktop target, helper image and the absolute `rt-build` path to check its executable format, imports, symbols and linkage. |
