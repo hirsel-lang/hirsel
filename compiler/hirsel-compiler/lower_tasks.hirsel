@@ -1064,7 +1064,8 @@ fn channel_receive_call(
 }
 
 // A connection stores Direct's words plus inline headers for the kernel's
-// Cross rows. A guard skips every owner belonging to an inactive sum arm.
+// Cross rows. A guard covers the rows of one sum arm. Guards that share a slot
+// are the owning arms of one sum, and its tag count is in `logical`.
 type ConnRow {
     slot: u64,
     offset: u64,
@@ -1167,9 +1168,9 @@ fn connection_rows(
                 ConnRow(
                     slot: at,
                     offset: at,
-                    kind: 16 | (8 << 8),
+                    kind: 16,
                     physical: int.widen(k),
-                    logical: 1,
+                    logical: int.widen(tags),
                 ),
             )
             next += 1
@@ -1192,22 +1193,111 @@ fn connection_rows(
     true
 }
 
+// One rule for where the kernel continues after a row. `slot` counts 32-bit
+// halves of the descriptor. A target still inside an arm is not known yet.
+type RowEdge {
+    slot: u64,
+    from: u64,
+    to: Option[u64]
+}
+
+fn row_edge(mut edges: List[RowEdge], slot: u64, from: u64, to: Option[u64]) {
+    ir.push(mut edges, RowEdge(slot: slot, from: from, to: to))
+}
+
+// The guards from `start` that share its slot, as (tag, first row, end row).
+fn sum_arms(rows: List[ConnRow], start: u64, end: u64) -> List[(u64, u64, u64)] {
+    let mut arms: List[(u64, u64, u64)] = ir.empty_list()
+    let mut i = start
+    while i < end && (rows[i].kind & 16) != 0 && rows[i].slot == rows[start].slot {
+        let next = i + 1 + (rows[i].kind >> 16)
+        ir.push(mut arms, (rows[i].physical, i + 1, next))
+        i = next
+    }
+    take arms
+}
+
+// A kernel row is four words: offset, kind, physical and logical. The high
+// half of the kind is the bytes to skip after the row. A sum is one row of
+// kind 8. Its skips are 32-bit, one per tag, from the third word into as many
+// further rows as they need, so a walk visits only the live arm.
+fn kernel_rows(
+    rows: List[ConnRow],
+    start: u64,
+    end: u64,
+    mut out: List[u64],
+    mut edges: List[RowEdge],
+) {
+    let mut i = start
+    while i < end {
+        let row = rows[i]
+        let at = list.len(out)
+        let from = at / 4 + 1
+        if (row.kind & 16) == 0 {
+            for word in [row.offset * 8, row.kind, row.physical, row.logical] {
+                ir.push(mut out, word)
+            }
+            row_edge(mut edges, at * 2 + 3, from, Some(from))
+            i += 1
+        } else {
+            ir.push(mut out, row.offset * 8)
+            ir.push(mut out, 8)
+            for _ in 0u64 .. 2 + (int.saturating_sub(row.logical, 4) + 7) / 8 * 4 {
+                ir.push(mut out, 0)
+            }
+            let first = list.len(edges)
+            let mut tag = 0u64
+            for (live, body, next) in sum_arms(rows, i, end) {
+                for idle in tag .. live {
+                    row_edge(mut edges, at * 2 + 4 + idle, from, None)
+                }
+                tag = live + 1
+                let inside = list.len(edges)
+                row_edge(mut edges, at * 2 + 4 + live, from, Some(list.len(out) / 4))
+                kernel_rows(rows, body, next, mut out, mut edges)
+                // Leaving this arm also leaves the sum.
+                let left = Some(list.len(out) / 4)
+                for j in inside .. list.len(edges) {
+                    if edges[j].to == left {
+                        edges[j].to = None
+                    }
+                }
+                i = next
+            }
+            for idle in tag .. row.logical {
+                row_edge(mut edges, at * 2 + 4 + idle, from, None)
+            }
+            for j in first .. list.len(edges) {
+                if edges[j].to == None {
+                    edges[j].to = Some(list.len(out) / 4)
+                }
+            }
+        }
+    }
+}
+
 fn connection_descriptor(mut l: Lower, plan: ConnLayout) -> ir.ValueId {
-    let count = list.len(plan.rows)
-    let desc = scratch_words(mut l, 3 + 4 * count)
+    let mut out: List[u64] = ir.empty_list()
+    let mut edges: List[RowEdge] = ir.empty_list()
+    kernel_rows(plan.rows, 0, list.len(plan.rows), mut out, mut edges)
+    for edge in edges {
+        if let Some(to) = edge.to {
+            out[
+                edge.slot / 2
+            ] = out[edge.slot / 2] | (((to - edge.from) * 32) << (32 * (edge.slot % 2)))
+        }
+    }
+    let desc = scratch_words(mut l, 3 + list.len(out))
     let size = constant(mut l, plan.size * 8)
     let delta = constant(mut l, 24)
     let rows = wrap(mut l, ir.Add, desc, delta)
-    let n = constant(mut l, count)
-    store_words(mut l, desc, 0, [size, rows, n])
-    for i in 0u64 .. count {
-        let row = plan.rows[i]
-        let off = constant(mut l, row.offset * 8)
-        let kind = constant(mut l, row.kind)
-        let stride = constant(mut l, row.physical)
-        let logical = constant(mut l, row.logical)
-        store_words(mut l, rows, 4 * i, [off, kind, stride, logical])
+    let n = constant(mut l, list.len(out) / 4)
+    let mut words: List[ir.ValueId] = [size, rows, n]
+    for word in out {
+        let v = constant(mut l, word)
+        ir.push(mut words, v)
     }
+    store_words(mut l, desc, 0, words)
     desc
 }
 
@@ -1227,17 +1317,28 @@ fn connection_headers(
         let row = rows[i]
         i += 1
         if (row.kind & 16) != 0 {
-            let key = constant(mut l, row.physical)
-            let live = compare(mut l, ir.Eq, types.U64, data[row.slot], key)
-            let yes = block(mut l, 0)
+            let live = sum_arms(rows, i - 1, end)
+            let mut entries: List[u32] = ir.empty_list()
+            for _ in live {
+                ir.push(mut entries, block(mut l, 0))
+            }
             let done = block(mut l, 0)
-            branch(mut l, live, yes, done)
-            l.cur = Some(yes)
-            let next = i + (row.kind >> 16)
-            connection_headers(mut l, rows, i, next, buf, data, step)
-            jump0(mut l, done)
+            let first: u32 = ir.narrow(list.len(l.arms))
+            for q in 0u64 .. list.len(live) {
+                let into = edge(mut l, entries[q], ir.empty_list())
+                ir.push(mut l.arms, ir.Arm(key: live[q].0, edge: into))
+            }
+            let idle = edge(mut l, done, ir.empty_list())
+            let arms = ir.Range(start: first, len: ir.narrow(list.len(live)))
+            close(mut l, ir.Switch(value: data[row.slot], arms: arms, otherwise: idle))
+            for q in 0u64 .. list.len(live) {
+                let (_, body, next) = live[q]
+                l.cur = Some(entries[q])
+                connection_headers(mut l, rows, body, next, buf, data, step)
+                jump0(mut l, done)
+                i = next
+            }
             l.cur = Some(done)
-            i = next
         } else if row.kind == 0 {
             let zero = constant(mut l, 0)
             let slot: u32 = ir.narrow(row.slot)

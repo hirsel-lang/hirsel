@@ -161,23 +161,6 @@ static void crossing_bounds(Word ctx) {
     // Both the product and the final header addition can overflow.
     assert(!hirsel_core_conn_new(ctx, 4, 0, seq, 1UL << 62, 0).sender);
     assert(!hirsel_core_conn_new(ctx, 3, 0, seq, UINT64_MAX / 3, 0).sender);
-    for (Word n = 1; n <= 8; ++n) {
-        Word mask = UINT64_MAX >> (64 - 8 * n);
-        for (Word invert = 0; invert <= 1; ++invert) {
-            // A guard at the very end of the value covers the range [mask, 0].
-            Word kind = 16 | (invert << 5) | (n << 8) | (1 << 16);
-            Word rows[] = {16 - n, kind, mask, 2, 0, 64, 8, 0};
-            Channel c = hirsel_core_conn_new(ctx, 1, 0, (Word[]){16, (Word)rows, 2}, 16, 0);
-            for (Word tag = 0; tag <= 1; ++tag) {
-                Word item[] = {42, UINT64_MAX};
-                memcpy((uint8_t *)item + 16 - n, &tag, n);
-                post(ctx, c, item);
-                receive(ctx, c, item);
-                assert(item[0] == (tag == invert ? 0 : 42));
-            }
-            close_pair(ctx, c);
-        }
-    }
 }
 
 static void compact(Word ctx) {
@@ -246,12 +229,11 @@ static uint8_t exclusions(Word ctx, Word config, Word out) {
 
     // One live arm holds a padded list and fixed text. Its inactive arm
     // overlaps neither and carries an invalid pointer that must stay inert.
-    Word rows[] = {0, 16 | (8 << 8) | (2 << 16), 1, 1, 8, 0, 8, 3, 32, 0, 1, 1,
-                   0, 16 | (8 << 8) | (1 << 16), 0, 1, 56, 0, 1, 1};
+    Word rows[] = {0, 8, 64, 0, 8, 0, 8, 3, 32, 32UL << 32, 1, 1, 56, 0, 1, 1};
     Word p = allocate(ctx, 4104, 1544);
     memset((void *)p, 41, 4104);
     Word item[] = {1, p, 513, 513, (Word)"hi", 2, 0, 1, N, N};
-    c = hirsel_core_conn_new(ctx, 1, 1552, (Word[]){sizeof item, (Word)rows, 5}, 80, 0);
+    c = hirsel_core_conn_new(ctx, 1, 1552, (Word[]){sizeof item, (Word)rows, 4}, 80, 0);
     post(ctx, c, item);
     refuse(ctx, c, 1552);
     receive(ctx, c, item);
