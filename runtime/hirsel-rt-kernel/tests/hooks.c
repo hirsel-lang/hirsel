@@ -194,11 +194,30 @@ static void serving(void) {
     hirsel_core_context_free(ctx);
 }
 
+static B exit_code;
+static B leave(W ctx,W cfg,B *out) {
+    (void)ctx, (void)cfg;
+    out[0] = 2;
+    out[1] = exit_code;
+    return 0;
+}
+
+// PROG-3: an Exit keeps 1 to 100 and 104 to 255. 0 and the run's own 101 to 103 exit 1.
+static void statuses(void) {
+    static const B laws[][2] = {{0,1},{1,1},{100,100},{101,1},{102,1},{103,1},{104,104},{128,128},{255,255}};
+    for (W i = 0; i < sizeof laws/sizeof *laws; i++) {
+        W input[64] = {4096};
+        exit_code = laws[i][0];
+        assert(hirsel_core_os_run_with_sources(input,0,0,leave)==laws[i][1]);
+    }
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     if (!strcmp(argv[1],"slots")) slots();
     else if (!strcmp(argv[1],"observers")) observe();
     else if (!strcmp(argv[1],"serving")) serving();
+    else if (!strcmp(argv[1],"statuses")) statuses();
     else {
         W input[64] = {4096}, len;
         hirsel_core_law_timing_init();
