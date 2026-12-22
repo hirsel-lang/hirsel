@@ -776,49 +776,112 @@
 
 .section .text.utf8_valid,"ax"
     ldp x1, x2, [x0]
-1:  cbz x2, 8f
-    ldrb w3, [x1], #1
-    sub x2, x2, #1
-    tbz w3, #7, 1b
-    cmp w3, #0xc2
-    b.lo 9f
-    cmp w3, #0xf4
-    b.hi 9f
-    mov w4, #1
-    cmp w3, #0xe0
-    cinc w4, w4, hs
-    cmp w3, #0xf0
-    cinc w4, w4, hs
-    subs x2, x2, x4
-    b.lo 9f
-    // Exclude overlong encodings, surrogates and values above U+10FFFF.
-    mov w5, #0x80
-    mov w6, #0xbf
-    cmp w3, #0xe0
-    b.ne 2f
-    mov w5, #0xa0
-2:  cmp w3, #0xed
+    add x0, x1, x2
+1:  cmp x2, #8
+    b.lo 7f
+    ldr x3, [x1]
+    ands x3, x3, #0x8080808080808080
+    b.ne 6f
+    add x1, x1, #8
+    subs x2, x2, #40
+    b.lo 3f
+2:  ldp x3, x4, [x1]
+    ldp x5, x6, [x1, #16]
+    orr x3, x3, x4
+    orr x5, x5, x6
+    orr x3, x3, x5
+    tst x3, #0x8080808080808080
     b.ne 3f
-    mov w6, #0x9f
-3:  cmp w3, #0xf0
-    b.ne 4f
-    mov w5, #0x90
-4:  cmp w3, #0xf4
-    b.ne 5f
-    mov w6, #0x8f
-5:  ldrb w7, [x1], #1
-    cmp w7, w5
-    b.lo 9f
-    cmp w7, w6
-    b.hi 9f
-    mov w5, #0x80
-    mov w6, #0xbf
-    subs w4, w4, #1
-    b.ne 5b
+    add x1, x1, #32
+    subs x2, x2, #32
+    b.hs 2b
+3:  adds x2, x2, #24
+    b.mi 5f
+4:  ldr x3, [x1]
+    ands x3, x3, #0x8080808080808080
+    b.ne 6f
+    add x1, x1, #8
+    subs x2, x2, #8
+    b.hs 4b
+    // The last eight bytes, less those already seen.
+5:  ldr x3, [x1, x2]
+    neg x2, x2, lsl #3
+    and x3, x3, #0x8080808080808080
+    lsr x3, x3, x2
+    cbz x3, 10f
+6:  rbit x3, x3
+    clz x3, x3
+    add x1, x1, x3, lsr #3
+    sub x2, x0, x1
+    b 8f
+7:  cbz x2, 10f
+    tbz x2, #2, 71f
+    ldr w3, [x1]
+    tst w3, #0x80808080
+    b.ne 71f
+    add x1, x1, #4
+    subs x2, x2, #4
+    b.eq 10f
+71: ldrb w3, [x1]
+    tbnz w3, #7, 8f
+    add x1, x1, #1
+    subs x2, x2, #1
+    b.ne 71b
+    b 10f
+    // A byte of 0x80 or more, with x2 bytes left.
+8:  ldrb w3, [x1], #1
+    sub w4, w3, #0xc2
+    cmp w4, #0x1e
+    b.hs 81f
+    subs x2, x2, #2
+    b.hs 84f
+    b 11f
+81: sub w4, w3, #0xe0
+    cmp w4, #0x10
+    b.hs 82f
+    subs x2, x2, #3
+    b.lo 11f
+    ldrb w5, [x1], #1
+    lsr w6, w5, #6
+    cmp w6, #2
+    b.ne 11f
+    // Exclude overlong encodings and surrogates.
+    bfi w5, w4, #6, #4
+    lsr w5, w5, #5
+    cbz w5, 11f
+    cmp w5, #0x1b
+    b.ne 84f
+    b 11f
+82: subs w4, w3, #0xf0
+    b.lo 11f
+    cmp w4, #5
+    b.hs 11f
+    subs x2, x2, #4
+    b.lo 11f
+    ldrb w5, [x1], #1
+    lsr w6, w5, #6
+    cmp w6, #2
+    b.ne 11f
+    // Exclude overlong encodings and values above U+10FFFF.
+    bfi w5, w4, #6, #3
+    sub w5, w5, #0x10
+    cmp w5, #0x100
+    b.hs 11f
+    ldrb w5, [x1], #1
+    lsr w6, w5, #6
+    cmp w6, #2
+    b.ne 11f
+84: ldrb w5, [x1], #1
+    lsr w6, w5, #6
+    cmp w6, #2
+    b.ne 11f
+    cbz x2, 10f
+    ldrb w3, [x1]
+    tbnz w3, #7, 8b
     b 1b
-8:  mov x0, #1
+10: mov x0, #1
     finish
-9:  mov x0, #0
+11: mov x0, #0
     finish
 
 .section .text.hex_bytes,"ax"
