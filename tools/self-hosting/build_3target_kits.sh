@@ -87,6 +87,7 @@ for target in "${targets[@]}"; do
         install -m400 "$sim/exec.shell" "$mac/exec-shell"
         install -m400 "$sim/exec.descriptor" "$mac/exec-descriptor"
         install -m400 "$sim/libhirsel_direct_"{sim,exec}_v1.a "$mac/"
+        install -m400 "$work/helpers/$target/hirsel-exec-helper" "$mac/"
         install -m400 "$inputs/downloads/$tbd" "$mac/libSystem.tbd"
         install -m400 "$work/$target/program.tbd" "$mac/program.tbd"
         # Security serves only the runtime, so no archive may declare it.

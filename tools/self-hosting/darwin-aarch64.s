@@ -2647,11 +2647,14 @@
 
 // The grant pool is followed by offsets of its pointer fields. Rebase
 // only those fields against this image's region before sealing it.
-.section .text.scoped_start,"ax"
+// An Exec start also requires the approval as argv[1]. It then sets mask bit
+// 13 and stores the loader's operation table. The refusal text's address and
+// length precede the binding, and `--hirsel-exec=` precedes its request.
+.macro scoped_entry exec
     brk #2
     add x16, x16, #0
-    tbnz w0, #31, .Lscope_bad
-    cbz x1, .Lscope_bad
+    tbnz w0, #31, .Lscope_bad\@
+    cbz x1, .Lscope_bad\@
     mov w0, w0
     mov x19, x16
     load_static x22
@@ -2669,7 +2672,7 @@
     add x19, x19, #7
     and x19, x19, #-8
     b 1b
-2:  ldr x10, .Lscope_size
+2:  ldr x10, .Lscope_size\@
     mov x11, x22
 3:  ldr x9, [x19], #8
     str x9, [x11], #8
@@ -2686,48 +2689,77 @@
     b 4b
 5:  str x19, [x22, #144] // OsConfig.sources
     ldr x9, [x22, #16]
-    cbz x9, .Largs_done
+    cbz x9, .Largs_done\@
     add x9, x22, #0x300, lsl #12
     ldp x10, x11, [x9]
-    cbz x10, .Largs_empty
+    cbz x10, .Largs_empty\@
     sub x10, x10, #1
-.Largs_empty:
+.Largs_empty\@:
     str x10, [x22, #16]
-.Largs_next:
-    cbz x10, .Largs_ready
+.Largs_next\@:
+    cbz x10, .Largs_ready\@
     ldr x12, [x11, x10, lsl #3]
     mov x13, #0
-.Largs_length:
+.Largs_length\@:
     ldrb w14, [x12, x13]
-    cbz w14, .Largs_push
+    cbz w14, .Largs_push\@
     add x13, x13, #1
-    b .Largs_length
-.Largs_push:
+    b .Largs_length\@
+.Largs_push\@:
     stp x12, x13, [sp, #-16]!
     sub x10, x10, #1
-    b .Largs_next
-.Largs_ready:
+    b .Largs_next\@
+.Largs_ready\@:
     mov x9, sp
     str x9, [x22, #8]
-.Largs_done:
+.Largs_done\@:
+.if \exec
+    add x9, x22, #0x300, lsl #12
+    ldp x10, x11, [x9]
+    ldr x12, [x22, #176]
+    cmp x10, #2
+    b.lo .Lexec_refused\@
+    ldr x10, [x11, #8]
+    ldr x11, [x12]
+    sub x11, x11, #14
+1:  ldrb w13, [x10], #1
+    ldrb w14, [x11], #1
+    cmp w13, w14
+    b.ne .Lexec_refused\@
+    cbnz w13, 1b
+    adrp x9, __hirsel_atom_exec_binding
+    add x9, x9, :lo12:__hirsel_atom_exec_binding
+    ldr x9, [x9]
+    str x9, [x22, #192]
+    ldr x9, [x22, #40]
+    orr x9, x9, #0x2000
+    str x9, [x22, #40]
+.endif
     mov x0, x22
     mov x1, #0x300000
     mov w2, #1
     bl mprotect
-    cbnz w0, .Lscope_bad
+    cbnz w0, .Lscope_bad\@
     mov x0, x22
     add x1, x22, #320
-    adr x2, .Lscope_root
+    adr x2, .Lscope_root\@
     brk #1
     ldr x16, [x16]
     blr x16
     and w0, w0, #255
     bl _exit
-.Lscope_bad:
+.if \exec
+    b .Lscope_bad\@
+.Lexec_refused\@:
+    ldp x1, x2, [x12, #-16]
+    mov w0, #2
+    bl write
+.endif
+.Lscope_bad\@:
     mov w0, #103
     bl _exit
     brk #0
-.Lscope_root:
+.Lscope_root\@:
     stp x29, x30, [sp, #-96]!
     stp x19, x20, [sp, #16]
     stp x21, x22, [sp, #32]
@@ -2736,7 +2768,7 @@
     stp x27, x28, [sp, #80]
     mov x28, x0
     load_state x0
-    ldr x9, .Lscope_tasks
+    ldr x9, .Lscope_tasks\@
     cbz x9, 6f
     ldr x9, [x1, #24]
     ldr x1, [x9]
@@ -2750,29 +2782,29 @@
     strb w2, [x9, #1]
 7:
     mov w0, wzr
-    cbz x1, .Ldone_scope
+    cbz x1, .Ldone_scope\@
     lsr x2, x1, #8
     and w9, w1, #255
     cmp w9, #255
-    b.eq .Lfailed_scope
+    b.eq .Lfailed_scope\@
     mov w1, #0
     cmp w9, #1
-    b.eq .Lraise_scope
+    b.eq .Lraise_scope\@
     mov w1, #2
     cmp w9, #8
-    b.eq .Lraise_scope
+    b.eq .Lraise_scope\@
     mov w1, #1
     cmp w9, #3
-    b.eq .Lraise_scope
+    b.eq .Lraise_scope\@
     mov w1, #3
-.Lraise_scope:
+.Lraise_scope\@:
     mov x0, x28
     brk #1
     ldr x16, [x16]
     blr x16
-.Lfailed_scope:
+.Lfailed_scope\@:
     mov w0, #1
-.Ldone_scope:
+.Ldone_scope\@:
     ldp x27, x28, [sp, #80]
     ldp x25, x26, [sp, #64]
     ldp x23, x24, [sp, #48]
@@ -2780,7 +2812,14 @@
     ldp x19, x20, [sp, #16]
     ldp x29, x30, [sp], #96
     ret
-.Lscope_size:
+.Lscope_size\@:
     .quad 0
-.Lscope_tasks:
+.Lscope_tasks\@:
     .quad 0
+.endm
+
+.section .text.scoped_start,"ax"
+    scoped_entry 0
+
+.section .text.scoped_exec_start,"ax"
+    scoped_entry 1

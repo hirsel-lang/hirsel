@@ -375,8 +375,14 @@ both import stubs and these files under
 | Sim | `tasks-shell` | `descriptor` | `libhirsel_direct_sim_v1.a` |
 | Exec | `exec-shell` | `exec-descriptor` | `libhirsel_direct_exec_v1.a` |
 
+`Exec` beside `Tasks` or a scoped grant embeds `hirsel-exec-helper`, the last
+argument of the stage. Without it the kit refuses only those programs.
+`rt_libs` is the directory that holds the desktop runtime archives.
+
 ```sh
-"$runner/host" "$runner/driver" stage-darwin runtime "$rt_build" "$kit" "$out/mac" "$zig_tbd"
+"$runner/host" "$runner/driver" exec-helper runtime "$rt_build" "$rt_libs" "$out" "$zig_tbd"
+"$runner/host" "$runner/driver" stage-darwin runtime "$rt_build" "$kit" "$out/mac" "$zig_tbd" \
+    "$out/darwin-arm64/hirsel-exec-helper"
 "$d/launch" "$d/driver" "$out" cross-build "$cli" "$arm/tasks-shell" "$PWD/$out/mac/network.shell"
 "$cli" build my-package --target aarch64-unknown-linux-gnu -o linux
 "$cli" build my-package --target aarch64-apple-darwin -o mac
