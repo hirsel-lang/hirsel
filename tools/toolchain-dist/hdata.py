@@ -213,20 +213,40 @@ def driver(host, package, scratch, tools, arguments, **options):
     for name, tool in tools.items():
         path = Path(tool).resolve(strict=True)
         images[name] = str(path)
-    plan = verify('program-profiles' if package == 'programs' else 'fixture-profiles',
-                  work=str(work), images=images, **options)
+    plan = verify('fixture-profiles', work=str(work), images=images, **options)
     (scratch / 'exec.hdata').write_text(plan['policy'])
     grant = plan['grant']
-    repo = ['--grant', f'ReadOnlyDir={ROOT}'] if package == 'programs' else []
     shutil.copytree(DIST / package, scratch / package)
     subprocess.run([host, 'build', package, '--frozen', '--grant', 'Stdout', '--grant', 'Stderr',
-                    '--grant', 'Tasks', *repo, '--dir', work, '--grant', 'Exec=' + grant,
+                    '--grant', 'Tasks', '--dir', work, '--grant', 'Exec=' + grant,
                     '-o', 'driver'], cwd=scratch, check=True)
     return subprocess.call([scratch / 'driver', '--hirsel-exec=' + grant, *arguments], cwd=scratch)
 
 
+def program_driver(host, scratch, work, arguments):
+    """Build and run the programs driver, which starts hirsel and node as host commands (EXEC-10)."""
+    shutil.copytree(DIST / 'programs', scratch / 'programs')
+    manifest = scratch / 'programs/hirsel.hdata'
+    # The checked-in package declares no grants, because its serving entry is built with others.
+    entry = 'Program(module: Some("main")'
+    grants = f'[HostExec, Tasks, ReadOnlyDir({json.dumps(str(ROOT))}), Dir({json.dumps(str(work))}), Stdout, Stderr]'
+    text = manifest.read_text()
+    if text.count(entry) != 1:
+        raise ValueError(f'expected one {entry} in the programs manifest')
+    manifest.write_text(text.replace(entry, f'{entry}, grants: Some({grants})'))
+    subprocess.run([host, 'build', 'programs', '--frozen', '--grant', 'Exec=host', '-o', 'driver'],
+                   cwd=scratch, check=True)
+    # Its children inherit exactly this environment and start under this directory.
+    return subprocess.call([scratch / 'driver', *arguments], cwd=work,
+                           env=dict(PATH='', HOME=str(work), TMPDIR=str(work), HIRSEL_JOBS='1'))
+
+
 def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None):
     """Run the product program checks or builds. `target` cross-builds the Linux helpers."""
+    if mode in ('parity', 'packet_sdk', 'exports', 'all') and not node:
+        raise ValueError('SDK checks require --node')
+    if mode in ('exports', 'all') and not tsc:
+        raise ValueError('export checks require --tsc')
     with tempfile.TemporaryDirectory(prefix='programs-', dir=work) as raw:
         scratch = Path(raw).resolve()
         run = scratch / 'work'
@@ -240,15 +260,12 @@ def programs(image, work, mode, *, output=None, node=None, tsc=None, target=None
                 # The build worker compiles the command line, whose tables are generated.
                 subprocess.run([image.resolve(), 'self-host', 'gen-units', '--write'], cwd=ROOT,
                                stdout=subprocess.DEVNULL, check=True)
-        tools = {'hirsel': image}
-        if node:
-            tools['node'] = node
+        tools = [image.resolve(strict=True), node.resolve(strict=True) if node else '']
         script = str(tsc.resolve()) if tsc else ''
         # Up to HIRSEL_JOBS product helper builds run at once.
         jobs = os.environ.get('HIRSEL_JOBS') or '4'
         arguments = [mode, ROOT, jobs, *([target] if target else [])] if mode in ('darwin', 'linux') else [mode, script] if script else [mode]
-        status = driver(image.resolve() if output else compiler(), 'programs', scratch, tools,
-                        arguments, mode=mode, tsc=script)
+        status = program_driver(tools[0] if output else compiler(), scratch, run, [*tools, *arguments])
         if status:
             raise subprocess.CalledProcessError(status, arguments)
         if output is None:

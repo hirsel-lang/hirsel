@@ -1,6 +1,8 @@
 type Suite {
     tasks: Tasks,
-    cli: Exec,
+    host: HostExec,
+    hirsel: String,
+    node: String,
     repo: Dir,
     work: Dir,
     out: Stdout,
@@ -58,21 +60,97 @@ fn create(d: Dir, path: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn invoke(s: Suite, tool: String, words: List[String], code: u8) -> Result[String, String] waits {
+// A child gets exactly the environment hdata.py starts this program with, and
+// runs in `cwd` under the work directory it starts this program in.
+fn child(words: List[String], cwd: String, stdin: HostStdio, stderr: HostStdio) -> HostCommand {
     let mut argv: List[Bytes] = []
     for arg in words {
         list.push(mut argv, clone(string.as_bytes(arg)))
     }
-    let launch = Launch(
-        program: clone(tool),
+    HostCommand(
         args: take argv,
-        env: [],
-        dir: "work",
-        path: clone(s.cwd),
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: clone(cwd),
+        stdin: stdin,
+        stdout: Pipe,
+        stderr: stderr,
+        foreground: false,
     )
-    let res = std.exec.output(s.tasks, s.cli, launch, bytes 16777216, bytes 4194304, Never)
-        ?=> |_| "cannot run \(tool) \(words[0])"
+}
+
+fn start(host: HostExec, image: String, command: HostCommand) -> Result[Spawned, String] waits {
+    let started = exec.host_path(host, image, command)
+        ?=> |e| match e {
+            Denied => "denied",
+            TimedOut => "timed out",
+            Aborted => "aborted",
+            Other(c) => "other \(c)"
+        }
+    Ok(take started)
+}
+
+type Reading: send {
+    pipe: ReadHalf,
+    keep: u64
+}
+
+// Reads to the end of the pipe, so the child never blocks, and keeps a prefix.
+fn capture(take work: Reading) -> Result[std.exec.Capture, String] waits {
+    let Reading(pipe: take half, keep) = take work
+    let mut pipe = take half
+    let mut data: Bytes = list.with_capacity(keep)
+    let mut rest: Bytes = list.with_capacity(4096)
+    let mut truncated = false
+    loop {
+        let room = keep - list.len(data)
+        let n = if room > 0 {
+            host.recv_bounded(mut pipe, mut data, room, Never)
+        } else {
+            list.clear(mut rest)
+            host.recv_bounded(mut pipe, mut rest, 4096, Never)
+        }
+        if (n ?=> |_| "cannot read output") == 0 {
+            return Ok(std.exec.Capture(data: take data, truncated: truncated))
+        }
+        truncated = truncated || room == 0
+    }
+}
+
+// std.exec.output for a host command whose two outputs are pipes.
+fn output(
+    tasks: Tasks,
+    host: HostExec,
+    image: String,
+    command: HostCommand,
+    stdout_max: u64,
+    stderr_max: u64,
+) -> Result[std.exec.Output, String] waits {
+    let Spawned(take proc, _, Some(take out), Some(take err)) = start(host, image, command)? else {
+        return Error("missing output pipes")
+    }
+    let mut process = take proc
+    let errors = task.spawn(
+        tasks,
+        bytes stderr_max + 8192,
+        Reading(pipe: take err, keep: stderr_max),
+        capture,
+    )
+    let stdout = capture(Reading(pipe: take out, keep: stdout_max))?
+    let stderr = task.join(take errors) ?=> |_| "the error reader stopped"
+    let termination = exec.wait(mut process, Never) ?=> |_| "cannot wait"
+    Ok(std.exec.Output(termination: termination, stdout: take stdout, stderr: (take stderr)?))
+}
+
+fn invoke(s: Suite, tool: String, words: List[String], code: u8) -> Result[String, String] waits {
+    let image = match tool {
+        "node" => view s.node,
+        _ => view s.hirsel,
+    }
+    let command = child(words, s.cwd, Null, Pipe)
+    let res = output(s.tasks, s.host, image, command, 16777216, 4194304)
+        ?=> |why| "cannot run \(tool) \(words[0]): \(why)"
     checked_output(res, tool, words[0], code)
 }
 
@@ -143,11 +221,11 @@ fn check(s: Suite, mode: String, a: Args) -> Result[(), String] waits {
         "pack" => pack_all(s),
         "places" => helpers(s, "places_harness", false, "", 1, None),
         "darwin" | "linux" => {
-            let Some(root) = args.get(a, 1) else {
+            let Some(root) = args.get(a, 3) else {
                 return Error("expected repository path")
             }
             // Optional: how many helper builds run at once, one by default.
-            let width: u64 = match args.get(a, 2) {
+            let width: u64 = match args.get(a, 4) {
                 None => 1,
                 Some(n) => int.parse(n) ?=> |_| "invalid helper job count \(n)",
             }
@@ -155,7 +233,7 @@ fn check(s: Suite, mode: String, a: Args) -> Result[(), String] waits {
                 return Error("helper job count must be positive")
             }
             // Optional: a foreign target. The build worker runs as it is bound, so it needs this host.
-            let target: Option[String] = match args.get(a, 3) {
+            let target: Option[String] = match args.get(a, 5) {
                 Some(triple) => Some(clone(triple)),
                 None => None,
             }
@@ -179,7 +257,7 @@ fn check(s: Suite, mode: String, a: Args) -> Result[(), String] waits {
         "residue" => residue(s),
         "bundle" => bundle(s),
         "exports" | "all" => {
-            let Some(tsc) = args.get(a, 1) else {
+            let Some(tsc) = args.get(a, 3) else {
                 return Error("expected path to tsc.js")
             }
             packet_sdk(s)?
@@ -198,19 +276,33 @@ fn check(s: Suite, mode: String, a: Args) -> Result[(), String] waits {
     }
 }
 
+// Arguments: the hirsel image, the node image or an empty word, the mode and its operands.
 pub fn main(
     a: Args,
     tasks: Tasks,
-    cli: Exec,
+    host: HostExec,
     repo: Dir,
     work: Dir,
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
-    let Some(mode) = args.get(a, 0) else {
+    let (
+        Some(hirsel),
+        Some(node),
+        Some(mode),
+    ) = (args.get(a, 0), args.get(a, 1), args.get(a, 2)) else {
         return Error(Exit(status: 2))
     }
-    let s = Suite(tasks: tasks, cli: cli, repo: repo, work: work, out: out, cwd: "")
+    let s = Suite(
+        tasks: tasks,
+        host: host,
+        hirsel: clone(hirsel),
+        node: clone(node),
+        repo: repo,
+        work: work,
+        out: out,
+        cwd: "",
+    )
     if let Error(why) = check(s, mode, a) {
         let _ = stderr.write_line(err, why)
         return Error(Exit(
