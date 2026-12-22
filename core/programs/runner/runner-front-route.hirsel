@@ -1269,6 +1269,11 @@ fn retire_front_leg(mut group: FrontGroup, id: u64) -> bool {
         }
         let _ = send_write_order(rel.writes, LegDone)
     }
+    forget_front_leg(mut group, id)
+    true
+}
+
+fn forget_front_leg(mut group: FrontGroup, id: u64) {
     if let Some(take held) = map.remove(mut group.connections, id) {
         let FrontConnection(session, relay: take relay, ..) = take held
         if let Some(s) = session {
@@ -1281,7 +1286,101 @@ fn retire_front_leg(mut group: FrontGroup, id: u64) -> bool {
             }
         }
     }
+}
+
+// The Place is finished with this session, so its leg ends here and the client's side
+// keeps the reply. Only an HTTP/2 or HTTP/3 leg opens in a way that lets a Place do this.
+fn front_finish_leg(
+    mut group: FrontGroup,
+    session: u64,
+    data: Bytes,
+    out: Sender[FrontIn],
+) -> bool waits {
+    if session == 0u64
+        || session > group.last_session
+        || list.len(data) == 0u64
+        || map.contains(group.rows, session) {
+        return false
+    }
+    if let Some(take work) = map.remove(mut group.draining_work, session) {
+        mux_peer_send_work_done(mut group, take work)
+    }
+    let Some(id) = front_connection_of(group, session) else {
+        return true
+    }
+    let sent = {
+        let Some(client) = map.get(group.connections, id) else {
+            return false
+        }
+        let Some(rel) = view client.relay else {
+            return false
+        }
+        match rel.writes {
+            H2Write(..) => {},
+            H3Write(..) => {},
+            _ => return false,
+        }
+        match front_client_bytes(data, 0u64, list.len(data)) {
+            Some(take reply) => result.is_ok(send_write_order(rel.writes, WriteFinal(take reply))),
+            None => false,
+        }
+    }
+    if !sent {
+        return finish_front_client(mut group, id, out)
+    }
+    forget_front_leg(mut group, id)
     true
+}
+
+// Whole replies this group still holds outlive the Place that sent them. Each one's own
+// write deadline bounds this.
+fn drain_h2_replies(mut group: FrontGroup, inbox: Receiver[FrontEvent]) waits {
+    if h2_conn_count(group) == 0u64 {
+        return
+    }
+    let mut queued = true
+    let limit = std.clock.deadline_after_ms(host.mono_ns(group.clock), group.cfg.write_ms)
+    while host.mono_ns(group.clock) < limit {
+        let next = order.min(front_transport_deadline(mut group), limit)
+        if !queued && !h2_owes_reply(group) {
+            break
+        }
+        let arrived = if queued {
+            match channel.try_receive(inbox) {
+                Ok(take ev) => Some(take ev),
+                Error(_) => {
+                    queued = false
+                    None
+                },
+            }
+        } else {
+            match channel.receive_until(inbox, At(group.clock, next)) {
+                Ok(take ev) => Some(take ev),
+                Error(Empty) => None,
+                Error(_) => break,
+            }
+        }
+        if let Some(take ev) = take arrived {
+            on_placeless_event(mut group, take ev)
+        }
+    }
+}
+
+// An event for a group whose Place is gone.
+fn on_placeless_event(mut group: FrontGroup, take ev: FrontEvent) waits {
+    match take ev {
+        H1LegDone(id, _) => {
+            let _ = stop_front_client(mut group, id)
+        },
+        RelayOpen(take leg) => {
+            let _ = send_write_order(leg.writes, LegStopped)
+        },
+        MuxLegOpen(
+            MuxRouteLeg(peer: take peer, ..),
+        ) => mux_peer_send_refused(mut group, take peer, MuxLegRefused),
+        MuxLegAbort(_, take peer) => mux_peer_send_work_done(mut group, take peer),
+        take other => on_front_transport(mut group, take other),
+    }
 }
 
 fn drain_routed_clients(mut group: FrontGroup, inbox: Receiver[FrontEvent]) waits {
@@ -1313,17 +1412,7 @@ fn drain_routed_clients(mut group: FrontGroup, inbox: Receiver[FrontEvent]) wait
             At(group.clock, next)
         }
         match channel.receive_until(inbox, until) {
-            Ok(H1LegDone(id, _)) => {
-                let _ = stop_front_client(mut group, id)
-            },
-            Ok(RelayOpen(take leg)) => {
-                let _ = send_write_order(leg.writes, LegStopped)
-            },
-            Ok(
-                MuxLegOpen(MuxRouteLeg(peer: take peer, ..)),
-            ) => mux_peer_send_refused(mut group, take peer, MuxLegRefused),
-            Ok(MuxLegAbort(_, take peer)) => mux_peer_send_work_done(mut group, take peer),
-            Ok(take ev) => on_front_transport(mut group, take ev),
+            Ok(take ev) => on_placeless_event(mut group, take ev),
             Error(Empty) => (),
             Error(_) => break,
         }

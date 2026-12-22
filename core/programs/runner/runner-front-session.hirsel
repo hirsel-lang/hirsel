@@ -226,8 +226,15 @@ type FrontOut: codec + send =
     // The Place's handler declared the next final reply head on this session
     // secret-free (HTTP-19). Only this frame grants it; no header does.
     | DeclaredSecretFree(u64)
+    // One complete reply on an HTTP/2 or HTTP/3 session, which it ends as Reusable
+    // does. No Written answers it: the Front holds the reply until its client takes it.
+    | Final(u64, Bytes)
 
 const FRONT_EARLY_BYTES: u64 = 4096u64
+
+// The largest reply sent as Final. An HTTP/3 stream buffers this much of a reply before it
+// withholds Written, so both reply forms leave a slow client holding the same bytes.
+const FRONT_WHOLE_BYTES: u64 = 16384u64
 
 fn front_address(p: FrontPeer) -> Option[Addr] noalloc {
     match p {
@@ -259,18 +266,29 @@ fn decode_front_output(data: Bytes) -> Option[FrontOut] {
     }
 }
 
+// A message as its queue and its link carry it: a length prefix, then its encoding.
+fn front_output_frame(value: FrontOut) -> Option[Bytes] {
+    let codec: std.codec.Codec[FrontOut] = std.codec.of()
+    let Ok(size) = std.codec.encoded_len(codec, value) else {
+        return None
+    }
+    if size > 4294967295u64 {
+        return None
+    }
+    let mut frame: Bytes = list.with_capacity(4u64 + size)
+    std.codec.put_u32(mut frame, int.narrow(size))
+    match std.codec.encode(codec, mut frame, value) {
+        Ok(()) => Some(take frame),
+        Error(_) => None,
+    }
+}
+
 fn acknowledge_front_decision(
     id: u64,
     output: Sender[Bytes],
     decision: std.http.ExchangeDecision,
 ) -> bool waits {
-    let Some(take frame) = encode_front_output(front_decision(id, decision)) else {
-        return false
-    }
-    match channel.send(output, take frame) {
-        Ok(()) => true,
-        Error(_) => false,
-    }
+    queue_front_output(output, front_decision(id, decision))
 }
 
 fn front_decision(id: u64, decision: std.http.ExchangeDecision) -> FrontOut noalloc {
@@ -281,10 +299,50 @@ fn front_decision(id: u64, decision: std.http.ExchangeDecision) -> FrontOut noal
     }
 }
 
-fn queue_front_output(output: Sender[FrontOut], take value: FrontOut) -> bool waits {
-    match channel.send(output, take value) {
+fn queue_front_output(output: Sender[Bytes], take value: FrontOut) -> bool waits {
+    let Some(take frame) = front_output_frame(value) else {
+        return false
+    }
+    let _ = take value
+    match channel.send(output, take frame) {
         Ok(()) => true,
         Error(_) => false,
+    }
+}
+
+// The std.http owner of a whole reply: Final carries its head and body as one value.
+fn queue_front_final(id: u64, output: Sender[Bytes], head: Bytes, body: Bytes) -> bool waits {
+    let codec: std.codec.Codec[FrontOut] = std.codec.of()
+    let length = list.len(head) + list.len(body)
+    let empty: FrontOut = Final(id, list.new())
+    let Ok(prefix) = std.codec.encoded_len(codec, empty) else {
+        return false
+    }
+    let mut frame: Bytes = list.new()
+    if let Error(_) = list.try_reserve(mut frame, 4u64 + prefix + length) {
+        return false
+    }
+    std.codec.put_u32(mut frame, int.narrow(prefix + length))
+    if let Error(_) = std.codec.encode(codec, mut frame, empty) {
+        return false
+    }
+    // The value ends with its byte count, which is still the empty one.
+    list.truncate(mut frame, list.len(frame) - 4u64)
+    std.codec.put_u32(mut frame, int.narrow(length))
+    list.append(mut frame, head)
+    list.append(mut frame, body)
+    match channel.send(output, take frame) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+// Queues a datagram: an Advanced hint, whose reader observes the head on its poll
+// deadline anyway, or a ReaderHold, which every release sends again in full.
+fn offer_front_output(output: Sender[Bytes], value: FrontOut) {
+    if let Some(take frame) = front_output_frame(value) {
+        // try_send-drop-ok: a dropped datagram is covered as above
+        let _ = channel.try_send(output, take frame)
     }
 }
 
@@ -346,7 +404,7 @@ pub opaque type FrontFence: send {
     row_bytes: u64,
     network: Net,
     generation: u64,
-    responses: Sender[FrontOut],
+    responses: Sender[Bytes],
     frame_limit: u64,
 }
 
@@ -400,9 +458,10 @@ type FrontReceiver: send {
     input: FrontInput,
     network: Net,
     incoming: FrontRecipient,
-    responses: Sender[FrontOut],
-    decisions: Sender[Bytes],
+    responses: Sender[Bytes],
     maximum: u64,
+    // The largest reply a session may send as Final.
+    whole: u64,
 }
 
 fn receive_front(take job: FrontReceiver) waits {
@@ -412,8 +471,8 @@ fn receive_front(take job: FrontReceiver) waits {
         network,
         incoming: take incoming,
         responses: take responses,
-        decisions: take decisions,
         maximum,
+        whole,
     ) = take job
     let mut input = take source
     let Ok(take service_sink) = front_service_input(network) else {
@@ -462,8 +521,15 @@ fn receive_front(take job: FrontReceiver) waits {
                 }
                 let notice = std.http.ExchangeNotice(
                     session: id,
-                    responses: channel.sender(decisions),
+                    responses: channel.sender(responses),
                     acknowledge: acknowledge_front_decision,
+                    // Only an HTTP/2 or HTTP/3 leg opens with bytes, and only one takes Final.
+                    whole_max: if list.is_empty(early) {
+                        0u64
+                    } else {
+                        whole
+                    },
+                    reply: queue_front_final,
                 )
                 match front_address(remote) {
                     Some(peer) => {
@@ -616,7 +682,7 @@ fn receive_front(take job: FrontReceiver) waits {
 }
 
 // A frame the service refused ends only the legs it names.
-fn close_front_legs(responses: Sender[FrontOut], ids: List[u64]) -> bool waits {
+fn close_front_legs(responses: Sender[Bytes], ids: List[u64]) -> bool waits {
     for id in ids {
         if !queue_front_output(responses, Close(id, 0u16)) {
             return false
@@ -628,8 +694,10 @@ fn close_front_legs(responses: Sender[FrontOut], ids: List[u64]) -> bool waits {
 type FrontWriter: send {
     output: FrontOutput,
     routes: Receiver[List[(String, String)]],
-    responses: Receiver[FrontOut],
+    responses: Receiver[Bytes],
     maximum: u64,
+    // Reports that the routes went out, after which an empty frame ends the writer.
+    begun: Sender[()],
 }
 
 const FRONT_MAIL_BATCH_MAX: u64 = 32u64
@@ -642,6 +710,7 @@ fn write_front(take job: FrontWriter) waits {
         routes: take routes,
         responses: take responses,
         maximum,
+        begun: take begun,
     ) = take job
     let mut output = take sink
     let Ok(take published) = channel.receive(routes) else {
@@ -653,73 +722,69 @@ fn write_front(take job: FrontWriter) waits {
     if !write_front_frame(mut output, route_frame, maximum) {
         return
     }
-    let codec: std.codec.Codec[FrontOut] = std.codec.of()
-    let max_body = order.min(maximum, 4294967295u64)
+    // try_send-drop-ok: this one report has the slot to itself
+    let _ = channel.try_send(begun, ())
+    let packet_max = int.saturating_add(order.min(maximum, 4294967295u64), 4u64)
     match output {
         BatchedMailOut(to) => {
-            let packet_cap = int.saturating_add(max_body, 4u64)
-            let coalesce_cap = order.min(packet_cap, FRONT_MAIL_COALESCE_CAP)
-            let mut carry: Option[(FrontOut, u64)] = None
-            let mut batch: List[(FrontOut, u64)] = list.new()
-            loop {
-                let (take first, n) = match replace(mut carry, None) {
+            let coalesce_cap = order.min(packet_max, FRONT_MAIL_COALESCE_CAP)
+            let mut carry: Option[Bytes] = None
+            let mut batch: List[Bytes] = list.new()
+            let mut ended = false
+            while !ended {
+                let first = match replace(mut carry, None) {
                     Some(take held) => take held,
                     None => {
-                        let Ok(take message) = channel.receive(responses) else {
+                        let Ok(take frame) = channel.receive(responses) else {
                             return
                         }
-                        let Ok(size) = std.codec.encoded_len(codec, message) else {
+                        if list.is_empty(frame) || list.len(frame) > packet_max {
                             return
                         }
-                        if size > max_body {
-                            return
-                        }
-                        (take message, size)
+                        take frame
                     },
                 }
-                let mut total = 4u64 + n
-                list.push(mut batch, (take first, n))
-                while list.len(batch) < FRONT_MAIL_BATCH_MAX {
+                let mut total = list.len(first)
+                let mut held = 1u64
+                while held < FRONT_MAIL_BATCH_MAX {
                     let Ok(take next) = channel.try_receive(responses) else {
                         break
                     }
-                    let Ok(m) = std.codec.encoded_len(codec, next) else {
-                        return
-                    }
-                    if m > max_body {
-                        return
-                    }
-                    if total + 4u64 + m > coalesce_cap {
-                        carry = Some((take next, m))
+                    let n = list.len(next)
+                    if n == 0u64 {
+                        ended = true
                         break
                     }
-                    total += 4u64 + m
-                    list.push(mut batch, (take next, m))
-                }
-                let mut packet: Bytes = list.with_capacity(total)
-                for (message, size) in batch {
-                    std.codec.put_u32(mut packet, int.narrow(size))
-                    if let Error(_) = std.codec.encode(codec, mut packet, message) {
+                    if n > packet_max {
                         return
                     }
+                    if total + n > coalesce_cap {
+                        carry = Some(take next)
+                        break
+                    }
+                    total += n
+                    held += 1u64
+                    list.push(mut batch, take next)
                 }
-                list.clear(mut batch)
+                let packet = if list.is_empty(batch) {
+                    take first
+                } else {
+                    let mut joined: Bytes = list.with_capacity(total)
+                    list.append(mut joined, first)
+                    for frame in batch {
+                        list.append(mut joined, frame)
+                    }
+                    list.clear(mut batch)
+                    take joined
+                }
                 if let Error(_) = conn.send(to, take packet) {
                     return
                 }
             }
         },
         Mail(to) => {
-            while let Ok(take message) = channel.receive(responses) {
-                let Ok(size) = std.codec.encoded_len(codec, message) else {
-                    return
-                }
-                if size > max_body {
-                    return
-                }
-                let mut frame: Bytes = list.with_capacity(4u64 + size)
-                std.codec.put_u32(mut frame, int.narrow(size))
-                if let Error(_) = std.codec.encode(codec, mut frame, message) {
+            while let Ok(take frame) = channel.receive(responses) {
+                if list.is_empty(frame) || list.len(frame) > packet_max {
                     return
                 }
                 if let Error(_) = conn.send(to, take frame) {
@@ -728,11 +793,10 @@ fn write_front(take job: FrontWriter) waits {
             }
         },
         Stream(mut writer) => {
-            while let Ok(take message) = channel.receive(responses) {
-                let Some(take frame) = encode_front_output(take message) else {
-                    return
-                }
-                if !send_frame(mut writer, frame, maximum, Never) {
+            while let Ok(take frame) = channel.receive(responses) {
+                if list.is_empty(frame)
+                    || list.len(frame) > packet_max
+                    || !deliver_front_frame(mut writer, frame) {
                     return
                 }
             }
@@ -885,7 +949,6 @@ type FrontExchange {
     write_closed: bool,
     disconnected: bool,
     write_leg_opening: bool,
-    first_written: bool,
     // What the unacknowledged write holds of the sessions' wide allowance.
     wide: u64,
 }
@@ -907,7 +970,6 @@ fn new_front_exchange(
         write_closed: false,
         disconnected: false,
         write_leg_opening,
-        first_written: false,
         wide: 0u64,
     )
 }
@@ -966,7 +1028,7 @@ fn front_disconnected(mut port: Served[NetOp], mut row: FrontExchange) {
 fn front_read(
     id: u64,
     maximum: u64,
-    output: Sender[FrontOut],
+    output: Sender[Bytes],
     mut port: Served[NetOp],
     mut row: FrontExchange,
     take request: Call[NetOp],
@@ -1015,47 +1077,6 @@ fn front_read(
     true
 }
 
-type FrontDecisionsRelay: send {
-    incoming: Receiver[Bytes],
-    responses: Sender[FrontOut],
-    flushed: Sender[()],
-}
-
-fn relay_front_decisions(take job: FrontDecisionsRelay) waits {
-    let FrontDecisionsRelay(
-        incoming: take incoming,
-        responses: take responses,
-        flushed: take flushed,
-    ) = take job
-    while let Ok(take raw) = channel.receive(incoming) {
-        if list.is_empty(raw) {
-            if let Error(_) = channel.send(flushed, ()) {
-                return
-            }
-            continue
-        }
-        let Some(take message) = decode_front_output(raw) else {
-            return
-        }
-        if !queue_front_output(responses, take message) {
-            return
-        }
-    }
-}
-
-fn flush_front_decisions(decisions: Option[(Sender[Bytes], Receiver[()])]) -> bool waits {
-    let Some((to, ack)) = decisions else {
-        return true
-    }
-    if let Error(_) = channel.send(to, list.new()) {
-        return false
-    }
-    match channel.receive(ack) {
-        Ok(()) => true,
-        Error(_) => false,
-    }
-}
-
 fn front_write(
     id: u64,
     prefix: u64,
@@ -1063,8 +1084,7 @@ fn front_write(
     maximum: u64,
     widest: u64,
     mut wide: u64,
-    output: Sender[FrontOut],
-    decisions: Option[(Sender[Bytes], Receiver[()])],
+    output: Sender[Bytes],
     mut port: Served[NetOp],
     mut row: FrontExchange,
     take request: Call[NetOp],
@@ -1107,12 +1127,6 @@ fn front_write(
     if count == 0u64 {
         return false
     }
-    if !row.first_written {
-        row.first_written = true
-        if !flush_front_decisions(decisions) {
-            return false
-        }
-    }
     let mut spans: List[(u64, u64)] = list.with_capacity(1u64)
     list.push(mut spans, (id, count))
     if !queue_front_output(output, Frames(take spans, take data)) {
@@ -1122,7 +1136,7 @@ fn front_write(
     true
 }
 
-fn front_close(output: Sender[FrontOut], id: u64) -> bool waits {
+fn front_close(output: Sender[Bytes], id: u64) -> bool waits {
     queue_front_output(output, Close(id, 0u16))
 }
 
@@ -1142,7 +1156,7 @@ fn front_chunks(
     mut sessions: FrontSessions,
     spans: List[(u64, u64)],
     data: Bytes,
-    output: Sender[FrontOut],
+    output: Sender[Bytes],
     mut port: Served[NetOp],
 ) -> bool waits {
     let mut at = 0u64
@@ -1188,7 +1202,7 @@ fn front_chunks(
 fn front_incoming(
     mut sessions: FrontSessions,
     take frame: FrontIn,
-    output: Sender[FrontOut],
+    output: Sender[Bytes],
     mut port: Served[NetOp],
 ) -> bool waits {
     match take frame {
@@ -1248,8 +1262,7 @@ fn front_incoming(
 fn front_socket(
     mut sessions: FrontSessions,
     id: u64,
-    output: Sender[FrontOut],
-    decisions: Option[(Sender[Bytes], Receiver[()])],
+    output: Sender[Bytes],
     mut port: Served[NetOp],
     take request: Call[NetOp],
 ) -> bool waits {
@@ -1291,9 +1304,6 @@ fn front_socket(
             }
             if row.read_closed && row.write_closed {
                 sessions.wide += row.wide
-                if !flush_front_decisions(decisions) {
-                    return false
-                }
                 return queue_front_output(output, ReleaseExchange(id))
             }
             // The Front reads a client only to its request's end, so no later byte can
@@ -1302,9 +1312,6 @@ fn front_socket(
             if row.write_closed && !row.disconnected {
                 front_disconnected(mut port, mut row)
                 sessions.wide += row.wide
-                if !flush_front_decisions(decisions) {
-                    return false
-                }
                 return queue_front_output(output, ReleaseExchange(id))
             }
         },
@@ -1334,7 +1341,6 @@ fn front_socket(
                 sessions.widest,
                 mut sessions.wide,
                 output,
-                decisions,
                 mut port,
                 mut row,
                 take request,
@@ -1356,8 +1362,7 @@ type FrontService: send {
     wire: Option[Sender[FrontAdmission]],
     wire_routes: Option[u64],
     port: Served[NetOp],
-    output: Sender[FrontOut],
-    decisions: Option[(Sender[Bytes], Receiver[()])],
+    output: Sender[Bytes],
     maximum: u64,
     wide: u64,
     frame: u64,
@@ -1368,7 +1373,6 @@ fn serve_front(take job: FrontService) waits {
     let FrontService(
         port: take served,
         output: take output,
-        decisions: take decisions,
         maximum,
         wide,
         frame: link_frame,
@@ -1517,7 +1521,7 @@ fn serve_front(take job: FrontService) waits {
                         continue
                     },
                 }
-                if !front_socket(mut sessions, id, output, decisions, mut port, take request) {
+                if !front_socket(mut sessions, id, output, mut port, take request) {
                     return
                 }
             },
@@ -1537,7 +1541,8 @@ pub opaque type FrontTasks {
     reading: Task[()],
     writing: Task[()],
     service: Task[()],
-    decisions: Task[()],
+    begun: Receiver[()],
+    responses: Sender[Bytes],
 }
 
 fn start_front_sessions(
@@ -1669,12 +1674,7 @@ fn start_front_transport(
     let (
         responses,
         outgoing,
-    ): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(front_opening_window(limit))
-    let (
-        decisions_to,
-        decisions_from,
     ): (Sender[Bytes], Receiver[Bytes]) = channel.new(front_opening_window(limit))
-    let (flushed_to, flushed_from): (Sender[()], Receiver[()]) = channel.new(1u64)
     let (
         routes,
         published,
@@ -1687,17 +1687,8 @@ fn start_front_transport(
         Shared(n, ..) => Some(n),
         _ => None,
     }
-    let decision_relay_bytes = order.min(output_bytes / 8u64, 65536u64)
-    let decision_relay = task.spawn(
-        tasks,
-        bytes decision_relay_bytes,
-        FrontDecisionsRelay(
-            incoming: take decisions_from,
-            responses: channel.sender(responses),
-            flushed: take flushed_to,
-        ),
-        relay_front_decisions,
-    )
+    let (begun, writing_begun): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let ending = channel.sender(responses)
     let service = task.spawn(
         tasks,
         bytes service_bytes,
@@ -1706,7 +1697,6 @@ fn start_front_transport(
             wire_routes,
             port: take port,
             output: channel.sender(responses),
-            decisions: Some((channel.sender(decisions_to), take flushed_from)),
             maximum: row_bytes,
             wide: wide_bytes,
             frame: frame_limit,
@@ -1716,12 +1706,13 @@ fn start_front_transport(
     )
     let writing = task.spawn(
         tasks,
-        bytes (output_bytes - decision_relay_bytes + 2u64 * frame_limit),
+        bytes (output_bytes + 2u64 * frame_limit),
         FrontWriter(
             output: take output,
             routes: take published,
             responses: take outgoing,
             maximum: frame_limit,
+            begun: take begun,
         ),
         write_front,
     )
@@ -1734,8 +1725,8 @@ fn start_front_transport(
             network,
             incoming: take recipient,
             responses: channel.sender(responses),
-            decisions: take decisions_to,
             maximum: frame_limit,
+            whole: order.min(row_bytes, FRONT_WHOLE_BYTES),
         ),
         receive_front,
     )
@@ -1746,22 +1737,30 @@ fn start_front_transport(
             reading: take reading,
             writing: take writing,
             service: take service,
-            decisions: take decision_relay,
+            begun: take writing_begun,
+            responses: take ending,
         ),
     ))
 }
 
+// A reply handed over whole has only its place in the writer's queue, so the writer ends
+// after that queue. The Front reads this link until it closes, whatever its clients do.
 pub fn finish_front_sessions(take handles: FrontTasks) waits {
     let FrontTasks(
         reading: take reading,
         writing: take writing,
         service: take service,
-        decisions: take decisions,
+        begun: take begun,
+        responses: take responses,
     ) = take handles
+    if let Ok(()) = channel.try_receive(begun) {
+        let _ = channel.send(responses, list.new())
+        let _ = task.join(take writing)
+    } else {
+        let _ = task.cancel_join(take writing)
+    }
     let _ = task.cancel_join(take reading)
     let _ = task.cancel_join(take service)
-    let _ = task.cancel_join(take decisions)
-    let _ = task.cancel_join(take writing)
 }
 
 pub fn abort_front_session(
