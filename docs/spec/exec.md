@@ -1060,6 +1060,17 @@ empty for a grant without one. Environment rules, directory roots, network rules
 rules are the scopes of the `Env`, `Dir`, `Net` and `Resolve` grants. Grants ascend by the
 bytes of the name and then of the scope, and none repeats.
 
+Some scopes differ from the text of the grant:
+
+- `Exec`, `InstalledExec` and `LaunchExec` name their profiles. The first two add a space,
+  `sha256:` and the hex identity of the policy, and leave out the policy file's path.
+- `Secret:NAME` and `Cred:NAME` keep the scheme of the source and the allowed uses, and leave
+  out the source's location.
+- The `Resolve` rules of a `Net` grant are the patterns of a `Resolve` row, joined by `;`.
+- `DirView` is the rights, joined by `,`, then a space and the path.
+
+`InstalledExec` and `LaunchExec` count as `Exec` grants for the process mode.
+
 **Rules only.** The record and the startup configuration hold no value of a builder's
 environment, no builder working directory or resolved path, no secret and no handle. A grant
 that would need one is refused at build.

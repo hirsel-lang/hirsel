@@ -1,0 +1,590 @@
+pub const POLICY_NOTE: String = ".note.hirsel.policy"
+
+pub const POLICY_SECTION: String = "__hirsel_policy"
+
+const POLICY_MAGIC: String = "HRSLPOL\0"
+
+const POLICY_VERSION: u32 = 1
+
+const POLICY_LIMIT: u64 = 1048576
+
+const NOTE_OWNER: String = "Hirsel\0\0"
+
+/// A grant given as a build option.
+pub const FROM_BUILD: u32 = 1
+
+/// A grant the application root declares.
+pub const FROM_ROOT: u32 = 2
+
+pub type ProcessMode: key = NoCommands | FixedProfiles | HostCommands
+
+/// One grant in its canonical text, split at `=`.
+pub type PolicyGrant: key {
+    origin: u32,
+    name: String,
+    scope: String
+}
+
+/// The grants an executable was built with (EXEC-11). It holds rules, never resolved resources.
+pub type BinaryPolicy: key {
+    target: member.Target,
+    mode: ProcessMode,
+    entry: String,
+    grants: List[PolicyGrant]
+}
+
+/// The name of a target in a policy record.
+pub fn policy_target(t: member.Target) -> String {
+    match t {
+        member.X86_64Linux => "linux-x86_64",
+        member.Aarch64Linux => "linux-arm64",
+        member.Aarch64Darwin => "darwin-arm64",
+    }
+}
+
+fn mode_code(mode: ProcessMode) -> u32 {
+    match mode {
+        NoCommands => 0,
+        FixedProfiles => 1,
+        HostCommands => 2,
+    }
+}
+
+// None when `Exec=host` stands beside a fixed profile.
+fn grants_mode(grants: List[PolicyGrant]) -> Option[ProcessMode] {
+    let mut fixed = false
+    let mut host = false
+    for g in grants {
+        if g.name == "Exec" && g.scope == "host" {
+            host = true
+        } else if g.name == "Exec" || g.name == "InstalledExec" || g.name == "LaunchExec" {
+            fixed = true
+        }
+    }
+    if host && fixed {
+        return None
+    }
+    Some(
+        if host {
+            HostCommands
+        } else if fixed {
+            FixedProfiles
+        } else {
+            NoCommands
+        },
+    )
+}
+
+fn grant_order(a: PolicyGrant, b: PolicyGrant) -> Order {
+    match order.compare(a.name, b.name) {
+        Equal => order.compare(a.scope, b.scope),
+        other => other,
+    }
+}
+
+fn policy_string(mut out: Bytes, s: String) -> Result[(), String] {
+    if ir.contains_text(s, "\0") {
+        return Error("NUL in embedded policy")
+    }
+    let Some(n): Option[u32] = int.try_narrow(string.byte_len(s)) else {
+        return Error("embedded policy is too large")
+    }
+    ir.put_word_le(mut out, n)
+    ir.put_bytes(mut out, string.as_bytes(s))
+    Ok(())
+}
+
+pub fn encode_policy(p: BinaryPolicy) -> Result[Bytes, String] {
+    if Some(p.mode) != grants_mode(p.grants) {
+        return Error("process mode does not match the grants")
+    }
+    let Some(count): Option[u32] = int.try_narrow(list.len(p.grants)) else {
+        return Error("embedded policy is too large")
+    }
+    let mut out = ir.dup(string.as_bytes(POLICY_MAGIC))
+    ir.put_word_le(mut out, POLICY_VERSION)
+    ir.put_word_le(mut out, 0u32)
+    policy_string(mut out, policy_target(p.target))?
+    policy_string(mut out, p.entry)?
+    ir.put_word_le(mut out, mode_code(p.mode))
+    ir.put_word_le(mut out, count)
+    for g in p.grants {
+        ir.put_word_le(mut out, g.origin)
+        policy_string(mut out, g.name)?
+        policy_string(mut out, g.scope)?
+    }
+    let total = list.len(out) + 32
+    if total > POLICY_LIMIT {
+        return Error("embedded policy is too large")
+    }
+    let size: u32 = ir.narrow(total)
+    ir.set_word_le(mut out, 12, size)
+    let digest = sha256_bytes(out)
+    ir.put_bytes(mut out, digest)
+    Ok(take out)
+}
+
+type PolicyReader {
+    data: Bytes,
+    at: u64,
+    end: u64
+}
+
+fn take_word(mut r: PolicyReader) -> Result[u32, String] {
+    if r.end - r.at < 4 {
+        return Error("truncated embedded policy")
+    }
+    let word = u32_le(r.data, r.at)
+    r.at += 4
+    Ok(word)
+}
+
+fn take_string(mut r: PolicyReader) -> Result[String, String] {
+    let n: u64 = int.widen(take_word(mut r)?)
+    if n > r.end - r.at {
+        return Error("truncated embedded policy")
+    }
+    let raw = clone(list.slice(r.data, r.at, r.at + n))
+    r.at += n
+    if list.contains(raw, 0u8) {
+        return Error("NUL in embedded policy")
+    }
+    match string.from_utf8(take raw) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error("invalid UTF-8 in embedded policy"),
+    }
+}
+
+pub fn decode_policy(data: Bytes) -> Result[BinaryPolicy, String] {
+    let total = list.len(data)
+    if total < 64
+        || total > POLICY_LIMIT
+        || !bytes_eq_at(data, 0, string.as_bytes(POLICY_MAGIC), 0, 8) {
+        return Error("malformed embedded policy")
+    }
+    let version = u32_le(data, 8)
+    if version != POLICY_VERSION {
+        return Error("unsupported embedded policy version \(version)")
+    }
+    let size: u64 = int.widen(u32_le(data, 12))
+    if size != total {
+        return Error("embedded policy length does not match its section")
+    }
+    let digest = sha256_bytes(clone(list.slice(data, 0, total - 32)))
+    if !bytes_eq_at(data, total - 32, digest, 0, 32) {
+        return Error("embedded policy does not match its digest")
+    }
+    let mut r = PolicyReader(data: ir.dup(data), at: 16, end: total - 32)
+    let named = take_string(mut r)?
+    let mut target: Option[member.Target] = None
+    for t in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
+        if policy_target(t) == named {
+            target = Some(t)
+        }
+    }
+    let Some(target) = target else {
+        return Error("unknown target in embedded policy")
+    }
+    let entry = take_string(mut r)?
+    let mode: ProcessMode = match take_word(mut r)? {
+        0 => NoCommands,
+        1 => FixedProfiles,
+        2 => HostCommands,
+        _ => return Error("unknown process mode in embedded policy"),
+    }
+    let count = take_word(mut r)?
+    let mut grants: List[PolicyGrant] = ir.empty_list()
+    for i in 0u32 .. count {
+        let origin = take_word(mut r)?
+        if origin != FROM_BUILD && origin != FROM_ROOT {
+            return Error("unknown grant origin in embedded policy")
+        }
+        let name = take_string(mut r)?
+        let scope = take_string(mut r)?
+        let g = PolicyGrant(origin: origin, name: take name, scope: take scope)
+        if i != 0 && grant_order(grants[list.len(grants) - 1], g) != Less {
+            return Error("misordered or repeated grant in embedded policy")
+        }
+        ir.push(mut grants, take g)
+    }
+    if r.at != r.end {
+        return Error("trailing bytes in embedded policy")
+    }
+    if Some(mode) != grants_mode(grants) {
+        return Error("process mode does not match the grants")
+    }
+    Ok(BinaryPolicy(target: target, mode: mode, entry: take entry, grants: take grants))
+}
+
+pub fn policy_note(record: Bytes) -> NoteSection {
+    let mut out: Bytes = ir.empty_list()
+    let size: u32 = ir.narrow(list.len(record))
+    ir.put_word_le(mut out, 7u32)
+    ir.put_word_le(mut out, size)
+    ir.put_word_le(mut out, 1u32)
+    ir.put_bytes(mut out, string.as_bytes(NOTE_OWNER))
+    ir.put_bytes(mut out, record)
+    pad_zero(mut out, 4)
+    NoteSection(name: ir.dup(POLICY_NOTE), bytes: take out)
+}
+
+fn note_record(note: Bytes) -> Result[Bytes, String] {
+    let total = list.len(note)
+    if total < 20
+        || u32_le(note, 0) != 7
+        || u32_le(note, 8) != 1
+        || !bytes_eq_at(note, 12, string.as_bytes(NOTE_OWNER), 0, 8) {
+        return Error("malformed embedded policy note")
+    }
+    let size: u64 = int.widen(u32_le(note, 4))
+    if size > total - 20 || total - 20 - size > 3 {
+        return Error("malformed embedded policy note")
+    }
+    for i in 20 + size .. total {
+        if note[i] != 0 {
+            return Error("malformed embedded policy note")
+        }
+    }
+    Ok(clone(list.slice(note, 20, 20 + size)))
+}
+
+fn fixed_name(image: Bytes, at: u64, name: String) -> bool {
+    let n = string.byte_len(name)
+    for i in 0u64 .. 16 {
+        let want = if i < n {
+            string.as_bytes(name)[i]
+        } else {
+            0u8
+        }
+        if image[at + i] != want {
+            return false
+        }
+    }
+    true
+}
+
+fn elf_policy(image: Bytes) -> Result[(member.Target, Option[Bytes]), String] {
+    let total = list.len(image)
+    if total < 64 || image[4] != 2 || image[5] != 1 {
+        return Error("expected a 64-bit little-endian executable")
+    }
+    let target = match u16_le(image, 18) {
+        62 => member.X86_64Linux,
+        183 => member.Aarch64Linux,
+        _ => return Error("unsupported executable machine"),
+    }
+    let table = u64_le(image, 40)
+    let count: u64 = int.widen(u16_le(image, 60))
+    if count == 0 {
+        return Ok((target, None))
+    }
+    let names: u64 = int.widen(u16_le(image, 62))
+    if u16_le(image, 58) != 64 || names >= count || table > total || count * 64 > total - table {
+        return Error("malformed executable sections")
+    }
+    let text = u64_le(image, table + names * 64 + 24)
+    let text_len = u64_le(image, table + names * 64 + 32)
+    if text > total || text_len > total - text {
+        return Error("malformed executable sections")
+    }
+    let want = string.as_bytes(POLICY_NOTE)
+    let mut found: Option[Bytes] = None
+    for i in 0u64 .. count {
+        let at = table + i * 64
+        let name: u64 = int.widen(u32_le(image, at))
+        if name >= text_len || text_len - name <= list.len(want) {
+            continue
+        }
+        if !bytes_eq_at(image, text + name, want, 0, list.len(want))
+            || image[text + name + list.len(want)] != 0 {
+            continue
+        }
+        if option.is_some(view found) {
+            return Error("more than one embedded policy")
+        }
+        let start = u64_le(image, at + 24)
+        let size = u64_le(image, at + 32)
+        if u32_le(image, at + 4) != 7
+            || start > total
+            || size > total - start
+            || size > POLICY_LIMIT + 23 {
+            return Error("malformed embedded policy section")
+        }
+        found = Some(note_record(clone(list.slice(image, start, start + size)))?)
+    }
+    Ok((target, take found))
+}
+
+fn macho_policy(image: Bytes) -> Result[(member.Target, Option[Bytes]), String] {
+    let total = list.len(image)
+    if total < 32 || u32_le(image, 4) != 0x100000c {
+        return Error("unsupported executable machine")
+    }
+    let commands: u64 = int.widen(u32_le(image, 16))
+    let size: u64 = int.widen(u32_le(image, 20))
+    if size > total - 32 {
+        return Error("malformed executable load commands")
+    }
+    let end = 32 + size
+    let mut at = 32u64
+    let mut found: Option[Bytes] = None
+    for _ in 0u64 .. commands {
+        if end - at < 8 {
+            return Error("malformed executable load commands")
+        }
+        let len: u64 = int.widen(u32_le(image, at + 4))
+        if len < 8 || len > end - at {
+            return Error("malformed executable load commands")
+        }
+        if u32_le(image, at) == 0x19 {
+            if len < 72 {
+                return Error("malformed executable load commands")
+            }
+            let sections: u64 = int.widen(u32_le(image, at + 64))
+            if sections * 80 > len - 72 {
+                return Error("malformed executable load commands")
+            }
+            for i in 0u64 .. sections {
+                let s = at + 72 + i * 80
+                if !fixed_name(image, s, POLICY_SECTION) || !fixed_name(image, s + 16, "__TEXT") {
+                    continue
+                }
+                if option.is_some(view found) {
+                    return Error("more than one embedded policy")
+                }
+                let extent = u64_le(image, s + 40)
+                let start: u64 = int.widen(u32_le(image, s + 48))
+                if start > total || extent > total - start || extent > POLICY_LIMIT {
+                    return Error("malformed embedded policy section")
+                }
+                found = Some(clone(list.slice(image, start, start + extent)))
+            }
+        }
+        at += len
+    }
+    Ok((member.Aarch64Darwin, take found))
+}
+
+/// Read the policy embedded in an executable from its bytes alone. This says what the file
+/// declares. It does not establish who built the file.
+pub fn read_policy(image: Bytes) -> Result[BinaryPolicy, String] {
+    let total = list.len(image)
+    if total < 4 {
+        return Error("expected an ELF or Mach-O executable")
+    }
+    let (target, record) = if bytes_eq_at(image, 0, b"\x7fELF", 0, 4) {
+        elf_policy(image)?
+    } else if u32_le(image, 0) == 0xfeedfacf {
+        macho_policy(image)?
+    } else {
+        return Error("expected an ELF or Mach-O executable")
+    }
+    let Some(data) = view record else {
+        return Error("the executable has no embedded policy")
+    }
+    let policy = decode_policy(data)?
+    if policy.target != target {
+        return Error("embedded policy names another target")
+    }
+    Ok(take policy)
+}
+
+fn hex_name(digest: Bytes) -> String {
+    let digits = "0123456789abcdef"
+    let mut out = ir.empty_text()
+    for x in digest {
+        let hi: u64 = int.widen(x >> 4)
+        let lo: u64 = int.widen(x & 15)
+        ir.put_text(mut out, ir.slice_text(digits, hi, hi + 1))
+        ir.put_text(mut out, ir.slice_text(digits, lo, lo + 1))
+    }
+    take out
+}
+
+fn grant_row(origin: u32, name: String, scope: String) -> PolicyGrant {
+    PolicyGrant(origin: origin, name: ir.dup(name), scope: ir.dup(scope))
+}
+
+// A binding's source can name a private place, so only its scheme is kept.
+fn binding_row(origin: u32, g: native.Grant) -> PolicyGrant {
+    let mut name = if g.kind == types.CRED {
+        "Cred"
+    } else {
+        "Secret"
+    }
+    let mut scope: List[String] = ir.empty_list()
+    for (label, fact) in native.grant_facts(g) {
+        if let native.Text(value) = fact {
+            if label == "parameter" {
+                name = "\(name):\(value)"
+            } else if label != "kind" {
+                ir.push(mut scope, ir.dup(value))
+            }
+        }
+    }
+    let mut text = ""
+    string.join(mut text, scope, " ")
+    grant_row(origin, name, text)
+}
+
+fn directory_row(origin: u32, g: native.Grant) -> PolicyGrant {
+    if g.kind == native.LAUNCH_DIR {
+        return grant_row(
+            origin,
+            if g.read_only {
+                "LaunchReadOnlyDir"
+            } else {
+                "LaunchDir"
+            },
+            g.value,
+        )
+    }
+    let mut name = if g.installed {
+        "InstalledDir"
+    } else if g.read_only {
+        "ReadOnlyDir"
+    } else {
+        "Dir"
+    }
+    let mut path = ir.dup(g.value)
+    for (label, fact) in native.grant_facts(g) {
+        match fact {
+            native.Text(value) => {
+                if label == "path" {
+                    path = ir.dup(value)
+                }
+            },
+            native.Names(rights) => {
+                let mut held = ""
+                string.join(mut held, rights, ",")
+                name = "DirView"
+                path = "\(held) \(path)"
+            },
+            _ => {},
+        }
+    }
+    grant_row(origin, name, path)
+}
+
+// `Net` rules and the name patterns they resolve are separate rows.
+fn net_rows(mut rows: List[PolicyGrant], origin: u32, g: native.Grant) {
+    let mut rules: List[String] = ir.empty_list()
+    let mut names: List[String] = ir.empty_list()
+    for (_, fact) in native.grant_facts(g) {
+        if let native.Names(parts) = fact {
+            for rule in parts {
+                if let Some(pattern) = string.strip_prefix(rule, "Resolve ") {
+                    ir.push(mut names, ir.dup(pattern))
+                } else if !string.is_empty(rule) {
+                    ir.push(mut rules, ir.dup(rule))
+                }
+            }
+        }
+    }
+    for (name, scopes) in [("Net", take rules), ("Resolve", take names)] {
+        if !list.is_empty(scopes) {
+            let mut text = ""
+            string.join(mut text, scopes, ";")
+            ir.push(mut rows, grant_row(origin, name, text))
+        }
+    }
+}
+
+// The identity pins the profiles, so the record needs no path to their file.
+fn exec_row(origin: u32, g: native.Grant) -> PolicyGrant {
+    let mut name = "Exec"
+    let mut scope = ""
+    let mut pin = ""
+    for (label, fact) in native.grant_facts(g) {
+        match fact {
+            native.Text(kind) if label == "kind" => {
+                name = ir.dup(kind)
+            },
+            native.Names(profiles) => {
+                string.join(mut scope, profiles, ",")
+            },
+            native.Sha256(digest) => {
+                pin = ir.cat2(" sha256:", hex_name(digest))
+            },
+            _ => {},
+        }
+    }
+    grant_row(origin, name, ir.cat2(scope, pin))
+}
+
+/// The record for the program's entry. `grants` are in entry parameter order, without its
+/// streams, arguments and foreign interfaces.
+pub fn program_policy(
+    m: source.syntax.Module,
+    c: check.Checked,
+    grants: List[native.Grant],
+    target: member.Target,
+    origin: u32,
+) -> Result[BinaryPolicy, String] {
+    let Some(row) = c.entry else {
+        return Error("missing program entry")
+    }
+    let f = view m.functions[int.widen(row)]
+    let mut rows: List[PolicyGrant] = ir.empty_list()
+    let mut next = 0u64
+    for ty in view c.signatures[int.widen(row)].params {
+        if types.is_stream(ty) || ty == types.ARGS || check.foreign_entry(m, c, ty) {
+            ir.push(mut rows, grant_row(origin, types.type_text(m, c.tys, ty), ""))
+            continue
+        }
+        if next >= list.len(grants) {
+            return Error("entry capability requires a matching grant")
+        }
+        let g = view grants[next]
+        next += 1
+        if g.kind == types.NET {
+            net_rows(mut rows, origin, g)
+            continue
+        }
+        ir.push(
+            mut rows,
+            if g.kind == types.EXEC {
+                exec_row(origin, g)
+            } else if g.kind == native.LAUNCH_EXEC {
+                grant_row(origin, "LaunchExec", g.value)
+            } else if g.kind == types.CRED || g.kind == types.SECRET_BYTES_GRANT {
+                binding_row(origin, g)
+            } else if native.parameter_kind(g.kind) == types.DIR {
+                directory_row(origin, g)
+            } else if g.kind == types.UNIX_CLIENT || g.kind == types.ENV || g.kind == types.CORES {
+                grant_row(origin, types.type_text(m, c.tys, ty), g.value)
+            } else {
+                grant_row(origin, types.type_text(m, c.tys, ty), "")
+            },
+        )
+    }
+    if next != list.len(grants) {
+        return Error("unused entry grant")
+    }
+    list.sort(mut rows, grant_order)
+    // Two parameters can hold the same grant.
+    let mut unique: List[PolicyGrant] = ir.empty_list()
+    for g in rows {
+        if list.is_empty(unique) || grant_order(unique[list.len(unique) - 1], g) == Less {
+            ir.push(mut unique, ir.dup(g))
+        }
+    }
+    let entry = check.definition_path(m, f.unit, check.token_text(m, f.name))
+    let Some(mode) = grants_mode(unique) else {
+        return Error("one executable holds Exec=host or fixed profiles, not both")
+    }
+    Ok(BinaryPolicy(target: target, mode: mode, entry: take entry, grants: take unique))
+}
+
+fn program_record(
+    m: source.syntax.Module,
+    c: check.Checked,
+    grants: List[native.Grant],
+    target: member.Target,
+) -> Result[Option[Bytes], Fault] {
+    let Some(origin) = c.grant_origins else {
+        return Ok(None)
+    }
+    let policy = program_policy(m, c, grants, target, origin) ?=> |why| CompileFailed(reason: why)
+    Ok(Some(encode_policy(policy) ?=> |why| CompileFailed(reason: why)))
+}

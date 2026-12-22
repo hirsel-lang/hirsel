@@ -1,0 +1,239 @@
+fn bp_text(mut out: Bytes, s: String) {
+    let n: u32 = ir.narrow(string.byte_len(s))
+    list.put_word_le(mut out, n)
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn bp_seal(take body: Bytes) -> Bytes {
+    let mut out = take body
+    let n: u32 = ir.narrow(list.len(out) + 32)
+    list.set_word_le(mut out, 12, n)
+    let digest = standalone.sha256_bytes(out)
+    list.append(mut out, digest)
+    take out
+}
+
+// The EXEC-11 layout, spelled without the encoder.
+fn bp_record(target: String, mode: u32, grants: List[(u32, String, String)]) -> Bytes {
+    let mut out = clone(b"HRSLPOL\0")
+    list.put_word_le(mut out, 1u32)
+    list.put_word_le(mut out, 0u32)
+    bp_text(mut out, target)
+    bp_text(mut out, "app@1/main/main")
+    list.put_word_le(mut out, mode)
+    let count: u32 = ir.narrow(list.len(grants))
+    list.put_word_le(mut out, count)
+    for (origin, name, scope) in grants {
+        list.put_word_le(mut out, origin)
+        bp_text(mut out, name)
+        bp_text(mut out, scope)
+    }
+    bp_seal(take out)
+}
+
+fn bp_why(data: Bytes) -> String {
+    match standalone.decode_policy(data) {
+        Ok(_) => "accepted",
+        Error(take why) => take why,
+    }
+}
+
+@test
+fn binary_policy_reads_the_published_layout_and_refuses_inconsistent_records() -> Result[(), ()] {
+    let good = bp_record("linux-x86_64", 2, [(2, "Env", "TERM"), (1, "Exec", "host")])
+    let expected = standalone.BinaryPolicy(
+        target: member.X86_64Linux,
+        mode: standalone.HostCommands,
+        entry: "app@1/main/main",
+        grants: [
+            standalone.PolicyGrant(origin: 2, name: "Env", scope: "TERM"),
+            standalone.PolicyGrant(origin: 1, name: "Exec", scope: "host"),
+        ],
+    )
+    assert(standalone.decode_policy(good) == Ok(clone(expected)))
+    assert(standalone.encode_policy(expected) == Ok(clone(good)))
+    // The whole record, computed outside this compiler.
+    assert(
+        std.hex.encode(good)
+            == "4852534c504f4c0001000000820000000c0000006c696e75782d7838365f36340f00000061707040312f6d61696e2f6d61696e02000000020000000200000003000000456e76040000005445524d01000000040000004578656304000000686f7374186af36660a06dfff0f8bd8b83e96fb207de77efd3fcc19f10460fd6c0dd4e7d",
+    )
+    let mismatch = "process mode does not match the grants"
+    let order = "misordered or repeated grant in embedded policy"
+    let origin = "unknown grant origin in embedded policy"
+    let rows: List[
+        (String, u32, List[(u32, String, String)], String),
+    ] = [
+        ("linux-riscv64", 0, [], "unknown target in embedded policy"),
+        ("linux-arm64", 3, [], "unknown process mode in embedded policy"),
+        ("linux-arm64", 0, [(1, "Exec", "host")], clone(mismatch)),
+        ("linux-arm64", 1, [(1, "Exec", "host")], clone(mismatch)),
+        ("linux-arm64", 2, [(1, "Exec", "a sha256:0")], clone(mismatch)),
+        ("linux-arm64", 2, [(1, "Exec", "a sha256:0"), (1, "Exec", "host")], clone(mismatch)),
+        (
+            "linux-arm64",
+            2,
+            [(1, "Exec", "host"), (2, "InstalledExec", "a sha256:0")],
+            clone(mismatch),
+        ),
+        ("linux-arm64", 0, [(2, "InstalledExec", "a sha256:0")], clone(mismatch)),
+        ("linux-arm64", 1, [(1, "Env", "A")], clone(mismatch)),
+        ("linux-arm64", 0, [(0, "Env", "A")], clone(origin)),
+        ("linux-arm64", 0, [(3, "Env", "A")], clone(origin)),
+        ("linux-arm64", 0, [(1, "Env", "A"), (1, "Dir", "b")], clone(order)),
+        ("linux-arm64", 0, [(1, "Dir", "b"), (1, "Dir", "a")], clone(order)),
+        ("linux-arm64", 0, [(1, "Dir", "a"), (2, "Dir", "a")], clone(order)),
+        ("linux-arm64", 0, [(1, "Dir", "a\0b")], "NUL in embedded policy"),
+    ]
+    for (target, mode, grants, why) in rows {
+        assert(bp_why(bp_record(target, mode, grants)) == why)
+    }
+    let mut trailing = clone(list.slice(good, 0, list.len(good) - 32))
+    list.push(mut trailing, 0u8)
+    assert(bp_why(bp_seal(take trailing)) == "trailing bytes in embedded policy")
+    for i in 0u64 .. list.len(good) {
+        let mut changed = clone(good)
+        changed[i] = changed[i] ^ 1
+        assert(bp_why(changed) != "accepted")
+        assert(bp_why(clone(list.slice(good, 0, i))) != "accepted")
+    }
+    // A count past the end stops at the end, whatever it claims.
+    let mut huge = clone(list.slice(good, 0, list.len(good) - 32))
+    let count_at = 16 + 4 + 12 + 4 + string.byte_len("app@1/main/main") + 4
+    list.set_word_le(mut huge, count_at, 0xffffffffu32)
+    assert(bp_why(bp_seal(take huge)) == "truncated embedded policy")
+    Ok(())
+}
+
+// A Mach-O image with one __TEXT segment that has a policy section for each record.
+fn bp_macho(records: List[Bytes]) -> Bytes {
+    let count = list.len(records)
+    let size = 72 + 80 * count
+    let mut out: Bytes = []
+    let commands: u32 = ir.narrow(size)
+    for word in [
+        0xfeedfacfu32,
+        0x100000cu32,
+        0u32,
+        2u32,
+        1u32,
+        commands,
+        0u32,
+        0u32,
+        0x19u32,
+        commands,
+    ] {
+        list.put_word_le(mut out, word)
+    }
+    list.fill(mut out, 56, 0u8)
+    let n: u32 = ir.narrow(count)
+    list.put_word_le(mut out, n)
+    list.put_word_le(mut out, 0u32)
+    let mut at = 32 + size
+    for record in records {
+        for name in ["__hirsel_policy", "__TEXT"] {
+            list.append(mut out, string.as_bytes(name))
+            list.fill(mut out, 16 - string.byte_len(name), 0u8)
+        }
+        list.put_word_le(mut out, 0u64)
+        list.put_word_le(mut out, list.len(record))
+        let offset: u32 = ir.narrow(at)
+        list.put_word_le(mut out, offset)
+        list.fill(mut out, 28, 0u8)
+        at += list.len(record)
+    }
+    for record in records {
+        list.append(mut out, record)
+    }
+    take out
+}
+
+fn bp_read_why(image: Bytes) -> String {
+    match standalone.read_policy(image) {
+        Ok(_) => "accepted",
+        Error(take why) => take why,
+    }
+}
+
+@test
+fn binary_policy_is_read_from_one_matching_section() -> Result[(), ()] {
+    let mac = bp_record("darwin-arm64", 2, [(1, "Exec", "host")])
+    let linux = bp_record("linux-x86_64", 2, [(1, "Exec", "host")])
+    let image = bp_macho([clone(mac)])
+    let found = standalone.read_policy(image) ?=> |why| fail(why)
+    assert(found.target == member.Aarch64Darwin && found.mode == standalone.HostCommands)
+    assert(bp_read_why(bp_macho([])) == "the executable has no embedded policy")
+    assert(bp_read_why(bp_macho([clone(mac), clone(mac)])) == "more than one embedded policy")
+    assert(bp_read_why(bp_macho([linux])) == "embedded policy names another target")
+    assert(bp_read_why(b"#!/bin/sh\nexit 0\n") == "expected an ELF or Mach-O executable")
+    for i in 0u64 .. list.len(image) {
+        assert(bp_read_why(clone(list.slice(image, 0, i))) != "accepted")
+    }
+    Ok(())
+}
+
+@test
+fn binary_policy_records_rules_without_build_host_locations() -> Result[(), ()] {
+    let src =
+        "pub fn main(out: Stdout, key: Secret[Bytes], env: Env, n: Net, d: Dir) -> Result[(), Exit] { Ok(()) }\n"
+    let (m, c) = st_check_source(src)?
+    let mut grants: List[native.Grant] = []
+    for spec in [
+        "Secret:key=sealed:private-location sign(ed25519)",
+        "Env=PAGER,EDITOR",
+        "Net=Resolve *;Tls * 443-443 System",
+        "ReadOnlyDir=xdg-config:app",
+    ] {
+        let Some(take g) = native.grant(spec) else {
+            fail(clone(spec))
+        }
+        list.push(mut grants, take g)
+    }
+    let policy = standalone.program_policy(m, c, grants, member.Aarch64Linux, 1) ?=> |why| fail(why)
+    assert(policy.mode == standalone.NoCommands)
+    let mut rows: List[(String, String)] = []
+    for g in policy.grants {
+        assert(g.origin == 1)
+        list.push(mut rows, (clone(g.name), clone(g.scope)))
+    }
+    assert(
+        rows
+            == [
+                ("Env", "PAGER,EDITOR"),
+                ("Net", "Tls * 443-443 System"),
+                ("ReadOnlyDir", "xdg-config:app"),
+                ("Resolve", "*"),
+                ("Secret:key", "sealed sign(ed25519)"),
+                ("Stdout", ""),
+            ],
+    )
+    Ok(())
+}
+
+@test
+fn built_images_carry_the_policy_of_their_own_entry_and_target() -> Result[(), ()] {
+    let (m, mut c) = st_check_source("fn main() -> i64 { 42 }\n")?
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let raw = st_make_shell(target, 65536, true)
+        let Ok(shell) = standalone.read_shell(target, raw) else {
+            return Error(())
+        }
+        let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 4194304)
+        let cases: List[Option[u32]] = [None, Some(1u32), Some(2u32)]
+        for origins in cases {
+            c.grant_origins = origins
+            let mut session = native.session()
+            let image = match standalone.compile_standalone(mut session, m, c, [], raw, pin) {
+                Ok(take data) => take data,
+                Error(e) => fail(standalone.fault_text(e)),
+            }
+            if origins == None {
+                assert(bp_read_why(image) == "the executable has no embedded policy")
+                continue
+            }
+            let policy = standalone.read_policy(image) ?=> |why| fail(why)
+            assert(policy.target == target && list.is_empty(policy.grants))
+            assert(policy.entry == "main")
+        }
+    }
+    Ok(())
+}

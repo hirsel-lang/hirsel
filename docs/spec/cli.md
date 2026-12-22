@@ -1121,13 +1121,43 @@ these differences:
 
 | Field | Value |
 | --- | --- |
-| `native` | On a successful native source build, includes `backend`, `plan`, `identity`, the runtime digest `runtime_sha256` and `compiled` and `reused` counts. Null when the package was refused or the build stopped. |
+| `native` | On a successful native source build, includes `backend`, `plan`, `identity`, the runtime digest `runtime_sha256`, `compiled` and `reused` counts and the executable's [`policy`](#embedded-policy), or null when the output has none. Null when the package was refused or the build stopped. |
 | `reachable` | The walk from the entry: `bodies`, `declarations`, and the first stop of each refused definition as `first_stops`, counted by construct in `census`. The walk decides what is built, never what is accepted. |
 
 Use `--emit-evidence --json` on a local x86-64 Linux package executable for
 build evidence. Omit `--emit`, `--recipe`, `--remote`, workspace selectors,
 `--product`, `--image`, `--show-settings` and `--manifest`.
 A build writes no [debug bundle](../debug-bundle.md); `hirsel debug bundle` does.
+
+### Embedded policy
+
+Every program that `hirsel build` links carries the
+[policy record](exec.md#exec-11-a-standalone-executable-carries-its-policy-record)
+of its grants: rules only, with no environment value, working directory, secret
+or open resource of the build. A `Dir` path the publisher wrote is a rule, so it
+is included. An `Exec` policy file's path and a secret's location are not.
+
+`hirsel build` prints the policy on standard output when the program takes
+anything besides `Stdin`, `Stdout`, `Stderr` and `Args`, and `--json` always
+includes it. `hirsel inspect --binary FILE [--json]` reads it back from the
+file. It takes no other option. It runs nothing from the file and opens
+nothing the policy names, so it works for any supported target on any host.
+
+With `--json`, `inspect --binary` puts in `result` the same object that the
+build puts in `native.policy`:
+
+| Field | Value |
+| --- | --- |
+| `target` | `linux-x86_64`, `linux-arm64` or `darwin-arm64`. |
+| `entry` | The definition path of the entry. |
+| `process_mode` | `none`, `fixed_profiles` or `host_commands`. |
+| `child_authority` | What the mode lets a child do: `none`, `named_profiles`, or `os_user` for the whole authority of the user who runs the program. |
+| `grants` | One row for each grant, with its `origin`, `name` and `scope`, in the record's order. `origin` is `root` for a grant the application's manifest declares and `build` for one a `--grant` gives. |
+
+A file with no policy, more than one, or a policy that is malformed or
+contradicts itself is refused with exit 1. The policy is what the file says about
+itself. It does not prove who built the file, or that the code obeys it.
+
 `--no-debug-bundle` is accepted only for source executable builds.
 
 `hirsel build --recipe HASH --json` builds from a published recipe without
