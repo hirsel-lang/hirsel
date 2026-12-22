@@ -1912,12 +1912,30 @@ fn read_bench_tier(
 // identical queues and separate-unit placements (`unit-*`, `unit-control-*` via `spawn_unit`)
 // at identical offered work (fixed dependent chain and key schedule). The `unit-*` Store seals
 // its own journal groups, as Runner does, so a commit never waits for the Log Unit.
+// A `disjoint-write` writer sends its next commit when the last one returns, so a Store that
+// starves it offers the probe less competing work. `paced-write-<US>` offers one commit every
+// US microseconds from a fixed timeline instead: a writer that falls behind catches up, and
+// `PACE` counts the commits offered, done and missed. A commit misses its deadline when it is
+// not done before the next one is offered, and `overrun_max_ns` is the latest one's lateness.
 
 const READ_BENCH_LOADED_ROWS: u64 = 65536
 
 const READ_BENCH_LOADED_KEYS: u64 = 8192
 
 const READ_BENCH_LOADED_SEED: u64 = 0x9E3779B97F4A7C15u64
+
+type ReadBenchTraffic: cross {
+    workers: u64,
+    writes: bool,
+    pace_ns: u64
+}
+
+type ReadBenchBgDone: cross {
+    ops: u64,
+    offered: u64,
+    missed: u64,
+    overrun_ns: u64
+}
 
 type ReadBenchLoadedReq: send =
     LoadedProbe(u64, List[u64], u64, Sender[(List[Option[u64]], u64, u64, u64)])
@@ -2042,10 +2060,11 @@ fn read_bench_loaded_service(
     bg: Table[u64, u64],
     c: Clock,
     take inbox: Receiver[ReadBenchLoadedReq],
-) waits {
+) -> u64 waits {
+    let mut reads = 0u64
     loop forever {
         let Ok(take req) = channel.receive(inbox) else {
-            return ()
+            return reads
         }
         match take req {
             LoadedProbe(req_id, take keys, submit_ns, take reply) => {
@@ -2058,7 +2077,10 @@ fn read_bench_loaded_service(
                     }
                 }
                 let snap = snapshot(db)
-                let (take rows, _) = read_bench_look(rd, snap, probe, keys, "serial")
+                let (take rows, events) = read_bench_look(rd, snap, probe, keys, "serial")
+                if req_id != 0u64 {
+                    reads += list.len(events)
+                }
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
                 if prof.enabled() {
@@ -2162,13 +2184,14 @@ fn read_bench_loaded_cross_service(
     bg: Table[u64, u64],
     c: Clock,
     take inbox: Inbox[ReadBenchLoadedCrossReq],
-) waits {
+) -> u64 waits {
+    let mut reads = 0u64
     assert(manage_journal_groups(mut db))
     let mut seen_mask = 0u64
     let mut pending_ready: Option[(u64, core.Client[()])] = None
     loop forever {
         let Ok(take req) = conn.receive(inbox) else {
-            return ()
+            return reads
         }
         match take req {
             CrossLoadedWaitReady(need_mask, take reply) => {
@@ -2180,7 +2203,7 @@ fn read_bench_loaded_cross_service(
             },
             CrossLoadedStop => {
                 read_bench_stop_workers(inbox)
-                return ()
+                return reads
             },
             CrossLoadedProbe(req_id, take keys, submit_ns, take reply) => {
                 let start = host.mono_ns(c)
@@ -2192,7 +2215,10 @@ fn read_bench_loaded_cross_service(
                     }
                 }
                 let snap = snapshot(db)
-                let (take rows, _) = read_bench_look(rd, snap, probe, keys, "serial")
+                let (take rows, events) = read_bench_look(rd, snap, probe, keys, "serial")
+                if req_id != 0u64 {
+                    reads += list.len(events)
+                }
                 let end = host.mono_ns(c)
                 let s_ns = int.saturating_sub(end, start)
                 if prof.enabled() {
@@ -2462,40 +2488,75 @@ type ReadBenchBgWorker: send {
     req: Sender[ReadBenchLoadedReq],
     stop: Receiver[()],
     started: Sender[()],
+    c: Clock,
     seed: u64,
     n: u64,
-    writes: bool
+    load: ReadBenchTraffic
 }
 
-fn read_bench_bg_worker(take w: ReadBenchBgWorker) -> u64 waits {
+// Counts a finished request. A paced one is due back before the next is offered.
+fn read_bench_bg_note(mut done: ReadBenchBgDone, c: Clock, start: u64, pace_ns: u64) {
+    done.ops += 1
+    if pace_ns != 0 {
+        let over = int.saturating_sub(host.mono_ns(c), start + done.ops * pace_ns)
+        if over != 0 {
+            done.missed += 1
+            done.overrun_ns = order.max(done.overrun_ns, over)
+        }
+    }
+}
+
+// Adds what a stopped worker still owed: requests offered, and those past due, but not done.
+fn read_bench_bg_end(
+    take done: ReadBenchBgDone,
+    c: Clock,
+    start: u64,
+    pace_ns: u64,
+) -> ReadBenchBgDone {
+    let mut out = take done
+    out.offered = out.ops
+    if pace_ns != 0 {
+        let due = int.saturating_sub(host.mono_ns(c), start) / pace_ns
+        out.offered = order.max(out.ops, due + 1)
+        out.missed += int.saturating_sub(due, out.ops)
+    }
+    out
+}
+
+fn read_bench_bg_worker(take w: ReadBenchBgWorker) -> ReadBenchBgDone waits {
     let ReadBenchBgWorker(
         req: take req,
         stop: take stop,
         started: take started,
+        c: c,
         seed: seed,
         n: n,
-        writes: writes,
+        load: load,
     ) = take w
-    let mut ops = 0u64
+    let mut done = ReadBenchBgDone(ops: 0, offered: 0, missed: 0, overrun_ns: 0)
     let mut state = seed
+    let start = host.mono_ns(c)
     let mut notified = false
     loop forever {
+        if load.pace_ns != 0 {
+            host.sleep_until(c, start + done.ops * load.pace_ns)
+        }
         match channel.try_receive(stop) {
-            Ok(_) => return ops,
-            Error(Closed) => return ops,
+            Ok(_) => return read_bench_bg_end(take done, c, start, load.pace_ns),
+            Error(Closed) => return read_bench_bg_end(take done, c, start, load.pace_ns),
             Error(Empty) => (),
         }
-        if writes {
+        if load.writes {
             let k = splitmix64(state) % n
             state += 1
             let (take rtx, take rrx): (Sender[u64], Receiver[u64]) = channel.new(1)
             let Ok(
                 (),
             ) = channel.send(req, LoadedBgWrite(k, read_bench_value(k) + 1, take rtx)) else {
-                return ops
+                return read_bench_bg_end(take done, c, start, load.pace_ns)
             }
             let Ok(_) = channel.receive(rrx) else {
-                return ops
+                return read_bench_bg_end(take done, c, start, load.pace_ns)
             }
         } else {
             let mut keys: List[u64] = list.with_capacity(64)
@@ -2505,13 +2566,13 @@ fn read_bench_bg_worker(take w: ReadBenchBgWorker) -> u64 waits {
             state += 64
             let (take rtx, take rrx): (Sender[u64], Receiver[u64]) = channel.new(1)
             let Ok(()) = channel.send(req, LoadedBgRead(take keys, take rtx)) else {
-                return ops
+                return read_bench_bg_end(take done, c, start, load.pace_ns)
             }
             let Ok(_) = channel.receive(rrx) else {
-                return ops
+                return read_bench_bg_end(take done, c, start, load.pace_ns)
             }
         }
-        ops += 1
+        read_bench_bg_note(mut done, c, start, load.pace_ns)
         if !notified {
             notified = true
             let _ = channel.try_send(started, ())
@@ -2522,24 +2583,30 @@ fn read_bench_bg_worker(take w: ReadBenchBgWorker) -> u64 waits {
 type ReadBenchCrossBgWorker: cross {
     req: core.Client[ReadBenchLoadedCrossReq],
     worker_bit: u64,
+    c: Clock,
     seed: u64,
     n: u64,
-    writes: bool
+    load: ReadBenchTraffic
 }
 
-fn read_bench_cross_bg_worker(take w: ReadBenchCrossBgWorker) -> u64 waits {
+fn read_bench_cross_bg_worker(take w: ReadBenchCrossBgWorker) -> ReadBenchBgDone waits {
     let ReadBenchCrossBgWorker(
         req: take req,
         worker_bit: worker_bit,
+        c: c,
         seed: seed,
         n: n,
-        writes: writes,
+        load: load,
     ) = take w
     let (take rtx, take rrx): (core.Client[u64], Inbox[u64]) = result.unwrap(conn.new(1, bytes 64))
-    let mut ops = 0u64
+    let mut done = ReadBenchBgDone(ops: 0, offered: 0, missed: 0, overrun_ns: 0)
     let mut state = seed
+    let start = host.mono_ns(c)
     loop forever {
-        if writes {
+        if load.pace_ns != 0 {
+            host.sleep_until(c, start + done.ops * load.pace_ns)
+        }
+        if load.writes {
             let k = splitmix64(state) % n
             state += 1
             let Ok(
@@ -2548,7 +2615,7 @@ fn read_bench_cross_bg_worker(take w: ReadBenchCrossBgWorker) -> u64 waits {
                 req,
                 CrossLoadedBgWrite(worker_bit, k, read_bench_value(k) + 1, conn.client(rtx)),
             ) else {
-                return ops
+                return read_bench_bg_end(take done, c, start, load.pace_ns)
             }
         } else {
             let mut keys: List[u64] = list.with_capacity(64)
@@ -2559,16 +2626,16 @@ fn read_bench_cross_bg_worker(take w: ReadBenchCrossBgWorker) -> u64 waits {
             let Ok(
                 (),
             ) = conn.send(req, CrossLoadedBgRead(worker_bit, take keys, conn.client(rtx))) else {
-                return ops
+                return read_bench_bg_end(take done, c, start, load.pace_ns)
             }
         }
         let Ok(count) = conn.receive(rrx) else {
-            return ops
+            return read_bench_bg_end(take done, c, start, load.pace_ns)
         }
         if count == READ_BENCH_BG_STOP {
-            return ops
+            return read_bench_bg_end(take done, c, start, load.pace_ns)
         }
-        ops += 1
+        read_bench_bg_note(mut done, c, start, load.pace_ns)
     }
 }
 
@@ -2802,7 +2869,7 @@ fn read_bench_loaded_cross_run(
     (digest, take totals, take queues, take services, take sends, take post_sends, take replies)
 }
 
-fn read_bench_loaded_parse(mode: String) -> (bool, bool, String) {
+fn read_bench_loaded_parse(mode: String) -> (bool, bool, ReadBenchTraffic) {
     let (separate_unit, after_unit) = if string.starts_with(mode, "unit-") {
         let raw = string.as_bytes(mode)
         (true, result.unwrap(string.from_utf8(clone(list.slice(raw, 5, list.len(raw))))))
@@ -2815,21 +2882,125 @@ fn read_bench_loaded_parse(mode: String) -> (bool, bool, String) {
     } else {
         (false, take after_unit)
     }
-    if traffic != "alone" && traffic != "disjoint-read" && traffic != "disjoint-write" {
+    let load = if traffic == "alone" {
+        ReadBenchTraffic(workers: 0, writes: false, pace_ns: 0)
+    } else if traffic == "disjoint-read" {
+        ReadBenchTraffic(workers: 2, writes: false, pace_ns: 0)
+    } else if traffic == "disjoint-write" {
+        ReadBenchTraffic(workers: 1, writes: true, pace_ns: 0)
+    } else if string.starts_with(traffic, "paced-write-") {
+        let raw = string.as_bytes(traffic)
+        let us = result.unwrap(string.from_utf8(clone(list.slice(raw, 12, list.len(raw)))))
+        let pace_us: u64 = result.unwrap(int.parse(us))
+        if pace_us == 0 || pace_us > 1000000 {
+            fail("read bench: the pace is 1 to 1000000 microseconds")
+        }
+        ReadBenchTraffic(workers: 1, writes: true, pace_ns: pace_us * 1000u64)
+    } else {
         fail("read bench: unknown loaded-latency mode \(mode)")
     }
-    (separate_unit, control, take traffic)
+    (separate_unit, control, load)
+}
+
+fn read_bench_bg_seed(load: ReadBenchTraffic, worker: u64) -> u64 {
+    if load.writes {
+        2000003u64
+    } else {
+        1000003u64 + worker * 999983u64
+    }
+}
+
+type ReadBenchBgLocal {
+    stops: List[Sender[()]],
+    ready_rxs: List[Receiver[()]],
+    workers: List[Task[ReadBenchBgDone]]
+}
+
+fn read_bench_bg_spawn(
+    tasks: Tasks,
+    c: Clock,
+    req: Sender[ReadBenchLoadedReq],
+    n: u64,
+    load: ReadBenchTraffic,
+) -> ReadBenchBgLocal {
+    let mut stops: List[Sender[()]] = list.new()
+    let mut ready_rxs: List[Receiver[()]] = list.new()
+    let mut workers: List[Task[ReadBenchBgDone]] = list.new()
+    for w in 0u64 .. load.workers {
+        let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
+        let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
+        let h = task.spawn(
+            tasks,
+            bytes 4194304,
+            ReadBenchBgWorker(
+                req: channel.sender(req),
+                stop: take srx,
+                started: take rtx,
+                c: c,
+                seed: read_bench_bg_seed(load, w),
+                n: n,
+                load: load,
+            ),
+            read_bench_bg_worker,
+        )
+        list.push(mut stops, take stx)
+        list.push(mut ready_rxs, take rrx)
+        list.push(mut workers, take h)
+    }
+    ReadBenchBgLocal(stops: take stops, ready_rxs: take ready_rxs, workers: take workers)
+}
+
+fn read_bench_bg_spawn_cross(
+    tasks: Tasks,
+    c: Clock,
+    req: core.Client[ReadBenchLoadedCrossReq],
+    n: u64,
+    load: ReadBenchTraffic,
+) -> List[Task[ReadBenchBgDone]] {
+    let mut workers: List[Task[ReadBenchBgDone]] = list.new()
+    for w in 0u64 .. load.workers {
+        let h = result
+            .unwrap(task.spawn_unit(
+            tasks,
+            bytes 8388608,
+            ReadBenchCrossBgWorker(
+                req: conn.client(req),
+                worker_bit: w + 1u64,
+                c: c,
+                seed: read_bench_bg_seed(load, w),
+                n: n,
+                load: load,
+            ),
+            read_bench_cross_bg_worker,
+        ))
+        list.push(mut workers, take h)
+    }
+    workers
+}
+
+fn read_bench_bg_join(take workers: List[Task[ReadBenchBgDone]]) -> ReadBenchBgDone waits {
+    let mut total = ReadBenchBgDone(ops: 0, offered: 0, missed: 0, overrun_ns: 0)
+    while !list.is_empty(workers) forever {
+        let h = option.unwrap(list.pop(mut workers))
+        let done = result.unwrap(task.join(take h))
+        total.ops += done.ops
+        total.offered += done.offered
+        total.missed += done.missed
+        total.overrun_ns = order.max(total.overrun_ns, done.overrun_ns)
+    }
+    total
 }
 
 fn read_bench_loaded_emit(
     out: Stdout,
-    traffic: String,
+    load: ReadBenchTraffic,
     separate_unit: bool,
     control: bool,
     n: u64,
     ops: u64,
     expected: u64,
-    traffic_ops: u64,
+    done: ReadBenchBgDone,
+    reads: u64,
     take res: ReadBenchProbeResult,
 ) waits {
     let ReadBenchProbeResult(
@@ -2850,7 +3021,7 @@ fn read_bench_loaded_emit(
     if digest2 != expected {
         fail("read bench: loaded-latency latency pass digest \(digest2) != oracle \(expected)")
     }
-    if traffic != "alone" && traffic_ops == 0 {
+    if load.workers != 0 && done.ops == 0 {
         fail("read bench: disjoint traffic executed 0 ops")
     }
     let (qp50, _, qp99) = read_bench_percentiles(take queues)
@@ -2871,7 +3042,13 @@ fn read_bench_loaded_emit(
     read_bench_line(
         out, "WORK ops \(ops) keys \(READ_BENCH_LOADED_KEYS) hits \(READ_BENCH_LOADED_KEYS) rows \(n)",
     )
-    read_bench_line(out, "TRAFFIC ops \(traffic_ops)")
+    read_bench_line(out, "TRAFFIC ops \(done.ops)")
+    if load.pace_ns != 0 {
+        read_bench_line(
+            out, "PACE us \(load.pace_ns / 1000u64) offered \(done.offered) done \(done.ops) missed \(done.missed) overrun_max_ns \(done.overrun_ns)",
+        )
+        read_bench_line(out, "READS \(reads)")
+    }
     read_bench_line(
         out, "WAIT queue_p50 \(qp50) queue_p99 \(qp99) service_p50 \(sp50) service_p99 \(sp99)",
     )
@@ -2890,7 +3067,7 @@ fn read_bench_loaded_latency(
     mode: String,
     batch: u64,
 ) -> Result[(), Exit] waits {
-    let (separate_unit, control, traffic) = read_bench_loaded_parse(mode)
+    let (separate_unit, control, load) = read_bench_loaded_parse(mode)
     if batch == 0 || READ_BENCH_LOADED_KEYS % batch != 0 {
         fail("read bench: invalid loaded-latency batch \(batch)")
     }
@@ -2909,55 +3086,8 @@ fn read_bench_loaded_latency(
                 core.Client[ReadBenchLoadedCrossReq],
                 Inbox[ReadBenchLoadedCrossReq],
             ) = result.unwrap(conn.new(16, bytes 262144))
-            let mut ready_mask = 0u64
-            let mut workers: List[Task[u64]] = list.new()
-            if traffic == "disjoint-read" {
-                let h0 = result
-                    .unwrap(task.spawn_unit(
-                    tasks,
-                    bytes 8388608,
-                    ReadBenchCrossBgWorker(
-                        req: conn.client(req_tx),
-                        worker_bit: 1u64,
-                        seed: 1000003u64,
-                        n: n,
-                        writes: false,
-                    ),
-                    read_bench_cross_bg_worker,
-                ))
-                let h1 = result
-                    .unwrap(task.spawn_unit(
-                    tasks,
-                    bytes 8388608,
-                    ReadBenchCrossBgWorker(
-                        req: conn.client(req_tx),
-                        worker_bit: 2u64,
-                        seed: 1000003u64 + 999983u64,
-                        n: n,
-                        writes: false,
-                    ),
-                    read_bench_cross_bg_worker,
-                ))
-                ready_mask = 3u64
-                list.push(mut workers, take h0)
-                list.push(mut workers, take h1)
-            } else if traffic == "disjoint-write" {
-                let h = result
-                    .unwrap(task.spawn_unit(
-                    tasks,
-                    bytes 8388608,
-                    ReadBenchCrossBgWorker(
-                        req: conn.client(req_tx),
-                        worker_bit: 1u64,
-                        seed: 2000003u64,
-                        n: n,
-                        writes: true,
-                    ),
-                    read_bench_cross_bg_worker,
-                ))
-                ready_mask = 1u64
-                list.push(mut workers, take h)
-            }
+            let workers = read_bench_bg_spawn_cross(tasks, c, req_tx, n, load)
+            let ready_mask = (1u64 << load.workers) - 1u64
             let client = result
                 .unwrap(task.spawn_unit(
                 tasks,
@@ -2973,73 +3103,21 @@ fn read_bench_loaded_latency(
                 read_bench_cross_probe_client,
             ))
             read_bench_loaded_cross_control_service(n, c, take req_rx)
+            let reads = 0u64
             let res = result.unwrap(task.join(take client))
-            let mut traffic_ops = 0u64
-            while !list.is_empty(workers) forever {
-                let h = option.unwrap(list.pop(mut workers))
-                traffic_ops += result.unwrap(task.join(take h))
-            }
-            read_bench_loaded_emit(
-                out,
-                traffic,
-                true,
-                true,
-                n,
-                ops,
-                expected,
-                traffic_ops,
-                take res,
-            )
+            let done = read_bench_bg_join(take workers)
+            read_bench_loaded_emit(out, load, true, true, n, ops, expected, done, reads, take res)
             return read_bench_gate(mut gate)
         }
         let (
             take req_tx,
             take req_rx,
         ): (Sender[ReadBenchLoadedReq], Receiver[ReadBenchLoadedReq]) = channel.new(16)
-        let mut stops: List[Sender[()]] = list.new()
-        let mut workers: List[Task[u64]] = list.new()
-        let mut ready_rxs: List[Receiver[()]] = list.new()
-        if traffic == "disjoint-read" {
-            for w in 0u64 .. 2 {
-                let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
-                let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
-                let h = task.spawn(
-                    tasks,
-                    bytes 4194304,
-                    ReadBenchBgWorker(
-                        req: channel.sender(req_tx),
-                        stop: take srx,
-                        started: take rtx,
-                        seed: 1000003u64 + w * 999983u64,
-                        n: n,
-                        writes: false,
-                    ),
-                    read_bench_bg_worker,
-                )
-                list.push(mut stops, take stx)
-                list.push(mut workers, take h)
-                list.push(mut ready_rxs, take rrx)
-            }
-        } else if traffic == "disjoint-write" {
-            let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
-            let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
-            let h = task.spawn(
-                tasks,
-                bytes 4194304,
-                ReadBenchBgWorker(
-                    req: channel.sender(req_tx),
-                    stop: take srx,
-                    started: take rtx,
-                    seed: 2000003u64,
-                    n: n,
-                    writes: true,
-                ),
-                read_bench_bg_worker,
-            )
-            list.push(mut stops, take stx)
-            list.push(mut workers, take h)
-            list.push(mut ready_rxs, take rrx)
-        }
+        let ReadBenchBgLocal(
+            stops: take stops,
+            ready_rxs: take ready_rxs,
+            workers: take workers,
+        ) = read_bench_bg_spawn(tasks, c, req_tx, n, load)
         let client = task.spawn(
             tasks,
             bytes 16777216,
@@ -3055,13 +3133,10 @@ fn read_bench_loaded_latency(
             read_bench_probe_client,
         )
         read_bench_loaded_control_service(n, c, take req_rx)
+        let reads = 0u64
         let res = result.unwrap(task.join(take client))
-        let mut traffic_ops = 0u64
-        while !list.is_empty(workers) forever {
-            let h = option.unwrap(list.pop(mut workers))
-            traffic_ops += result.unwrap(task.join(take h))
-        }
-        read_bench_loaded_emit(out, traffic, false, true, n, ops, expected, traffic_ops, take res)
+        let done = read_bench_bg_join(take workers)
+        read_bench_loaded_emit(out, load, false, true, n, ops, expected, done, reads, take res)
         return read_bench_gate(mut gate)
     }
     let mut label = string.with_capacity(64)
@@ -3098,55 +3173,8 @@ fn read_bench_loaded_latency(
             core.Client[ReadBenchLoadedCrossReq],
             Inbox[ReadBenchLoadedCrossReq],
         ) = result.unwrap(conn.new(16, bytes 262144))
-        let mut ready_mask = 0u64
-        let mut workers: List[Task[u64]] = list.new()
-        if traffic == "disjoint-read" {
-            let h0 = result
-                .unwrap(task.spawn_unit(
-                tasks,
-                bytes 8388608,
-                ReadBenchCrossBgWorker(
-                    req: conn.client(req_tx),
-                    worker_bit: 1u64,
-                    seed: 1000003u64,
-                    n: n,
-                    writes: false,
-                ),
-                read_bench_cross_bg_worker,
-            ))
-            let h1 = result
-                .unwrap(task.spawn_unit(
-                tasks,
-                bytes 8388608,
-                ReadBenchCrossBgWorker(
-                    req: conn.client(req_tx),
-                    worker_bit: 2u64,
-                    seed: 1000003u64 + 999983u64,
-                    n: n,
-                    writes: false,
-                ),
-                read_bench_cross_bg_worker,
-            ))
-            ready_mask = 3u64
-            list.push(mut workers, take h0)
-            list.push(mut workers, take h1)
-        } else if traffic == "disjoint-write" {
-            let h = result
-                .unwrap(task.spawn_unit(
-                tasks,
-                bytes 8388608,
-                ReadBenchCrossBgWorker(
-                    req: conn.client(req_tx),
-                    worker_bit: 1u64,
-                    seed: 2000003u64,
-                    n: n,
-                    writes: true,
-                ),
-                read_bench_cross_bg_worker,
-            ))
-            ready_mask = 1u64
-            list.push(mut workers, take h)
-        }
+        let workers = read_bench_bg_spawn_cross(tasks, c, req_tx, n, load)
+        let ready_mask = (1u64 << load.workers) - 1u64
         let client = result
             .unwrap(task.spawn_unit(
             tasks,
@@ -3161,63 +3189,20 @@ fn read_bench_loaded_latency(
             ),
             read_bench_cross_probe_client,
         ))
-        read_bench_loaded_cross_service(mut db, rd, probe, bg, c, take req_rx)
+        let reads = read_bench_loaded_cross_service(mut db, rd, probe, bg, c, take req_rx)
         let res = result.unwrap(task.join(take client))
-        let mut traffic_ops = 0u64
-        while !list.is_empty(workers) forever {
-            let h = option.unwrap(list.pop(mut workers))
-            traffic_ops += result.unwrap(task.join(take h))
-        }
-        read_bench_loaded_emit(out, traffic, true, false, n, ops, expected, traffic_ops, take res)
+        let done = read_bench_bg_join(take workers)
+        read_bench_loaded_emit(out, load, true, false, n, ops, expected, done, reads, take res)
     } else {
         let (
             take req_tx,
             take req_rx,
         ): (Sender[ReadBenchLoadedReq], Receiver[ReadBenchLoadedReq]) = channel.new(16)
-        let mut stops: List[Sender[()]] = list.new()
-        let mut workers: List[Task[u64]] = list.new()
-        let mut ready_rxs: List[Receiver[()]] = list.new()
-        if traffic == "disjoint-read" {
-            for w in 0u64 .. 2 {
-                let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
-                let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
-                let h = task.spawn(
-                    tasks,
-                    bytes 4194304,
-                    ReadBenchBgWorker(
-                        req: channel.sender(req_tx),
-                        stop: take srx,
-                        started: take rtx,
-                        seed: 1000003u64 + w * 999983u64,
-                        n: n,
-                        writes: false,
-                    ),
-                    read_bench_bg_worker,
-                )
-                list.push(mut stops, take stx)
-                list.push(mut workers, take h)
-                list.push(mut ready_rxs, take rrx)
-            }
-        } else if traffic == "disjoint-write" {
-            let (take stx, take srx): (Sender[()], Receiver[()]) = channel.new(1)
-            let (take rtx, take rrx): (Sender[()], Receiver[()]) = channel.new(1)
-            let h = task.spawn(
-                tasks,
-                bytes 4194304,
-                ReadBenchBgWorker(
-                    req: channel.sender(req_tx),
-                    stop: take srx,
-                    started: take rtx,
-                    seed: 2000003u64,
-                    n: n,
-                    writes: true,
-                ),
-                read_bench_bg_worker,
-            )
-            list.push(mut stops, take stx)
-            list.push(mut workers, take h)
-            list.push(mut ready_rxs, take rrx)
-        }
+        let ReadBenchBgLocal(
+            stops: take stops,
+            ready_rxs: take ready_rxs,
+            workers: take workers,
+        ) = read_bench_bg_spawn(tasks, c, req_tx, n, load)
         let client = task.spawn(
             tasks,
             bytes 16777216,
@@ -3232,14 +3217,10 @@ fn read_bench_loaded_latency(
             ),
             read_bench_probe_client,
         )
-        read_bench_loaded_service(mut db, rd, probe, bg, c, take req_rx)
+        let reads = read_bench_loaded_service(mut db, rd, probe, bg, c, take req_rx)
         let res = result.unwrap(task.join(take client))
-        let mut traffic_ops = 0u64
-        while !list.is_empty(workers) forever {
-            let h = option.unwrap(list.pop(mut workers))
-            traffic_ops += result.unwrap(task.join(take h))
-        }
-        read_bench_loaded_emit(out, traffic, false, false, n, ops, expected, traffic_ops, take res)
+        let done = read_bench_bg_join(take workers)
+        read_bench_loaded_emit(out, load, false, false, n, ops, expected, done, reads, take res)
     }
     drop(take rd)
     result.unwrap(close(take db))
