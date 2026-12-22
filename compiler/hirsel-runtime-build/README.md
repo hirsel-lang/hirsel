@@ -197,7 +197,7 @@ rt-build --runtime-link --target=linux-arm64 --emit=shell > empty-shell
 rt-build --runtime-link --target=linux-arm64 --emit=shell sim.names sim.abi runtime.o > sim.shell
 ```
 
-`--emit=shell` writes a position-independent Direct target shell with its
+`--emit=shell` writes a position-independent target shell with its
 own `_start`. Without inputs it is the empty shell. `sim.names` lists the
 exported slots in ascending order, one per line, and `sim.abi` holds the
 Tasks ABI text. A final `loader.o` makes an Exec shell. An unfilled shell

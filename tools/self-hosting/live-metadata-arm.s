@@ -1,4 +1,4 @@
-// Private Direct member for the authenticated untaped shell only.
+// Private native member for the authenticated untaped shell only.
 // x0 = read-only handle, x1 = four result words, x2 = borrowed Bytes
 // header (directory) or null (file). On failure publish nothing.
 // Darwin references are fixed Call26 sites for the checked Mach-O writer.

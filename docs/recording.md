@@ -1,7 +1,7 @@
 # Recording and replay
 
 A tape preserves observations from one execution for debugging and testing.
-Capture and replay need a recording-capable runtime. The standalone Direct
+Capture and replay need a recording-capable runtime. The standalone
 compiler has no tape entry, but `hirsel tape verify`, `inspect`, `prune` and
 `export` work on tape files without one. Recording is outside the program
 ([CAP-9](spec/capabilities.md#cap-9-recording-is-outside-the-program)).
@@ -14,24 +14,24 @@ contract ([store](../core/std/api/store.md)).
 
 ## Recording builds
 
-The standalone compiler uses Direct for development and release. Direct always applies its
+The compiler always applies its
 optimizations. Neither `--release` nor selecting a target or
-runtime archive enables capture. Direct accepts `--set build.recording=false`
+runtime archive enables capture. The compiler accepts `--set build.recording=false`
 on local source builds and runs. Omit the `recording` field of `Build` in
 the manifest. An explicit value fails package checking.
 
-| Direct request | Exit | Diagnostic |
+| Request | Exit | Diagnostic |
 |---|---|---|
-| `build` or `run` with `--set build.recording=true` | 2 | `build.recording=true requires a recording-capable Direct target shell` |
+| `build` or `run` with `--set build.recording=true` | 2 | `build.recording=true requires a recording-capable target shell` |
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
-| `run --record PATH` | 75 | `run --record requires a recording runtime entry unavailable in Direct` |
+| `run --record PATH` | 75 | `run --record requires a recording runtime entry, which is unavailable` |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
-| `test --all --replay` | 2 | `--replay requires a Direct target shell with recording and sealed replay` |
+| `test --all --replay` | 2 | `--replay requires a target shell with recording and sealed replay` |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
-| `test --all --debug` | 2 | `test failure tapes require a recording-capable Direct target shell` |
-| `tape capture GROUP --for DURATION` | 75 | `Direct has no recording runtime entry for capture` |
-| `tape replay FILE` | 75 | `Direct has no recording runtime entry for replay` |
+| `test --all --debug` | 2 | `test failure tapes require a recording-capable target shell` |
+| `tape capture GROUP --for DURATION` | 75 | `there is no recording runtime entry for capture` |
+| `tape replay FILE` | 75 | `there is no recording runtime entry for replay` |
 
 Use `hirsel test --all --laws` for [law observation](laws.md#observation)
 without a tape. Simulation replay takes a simulation token. It cannot consume

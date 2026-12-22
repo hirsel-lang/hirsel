@@ -1,13 +1,13 @@
-# Linux LP64 Direct adapters. No linked objects: `hirsel self-host linux-runtime` encodes
+# Linux LP64 native adapters. No linked objects: `hirsel self-host linux-runtime` encodes
 # these as ordinary members. Each IMPORT must be bound by the verified placer.
 .intel_syntax noprefix
 .macro IMPORT
     call [rip+0]
 .endm
 
-# Direct reserves r14 across every call. It holds the Context of this fiber.
-# Save every SysV callee-save register that Direct may write. Five saves
-# keep the stack aligned for Direct and for the runtime calls below.
+# The compiler reserves r14 across every call. It holds the Context of this fiber.
+# Save every SysV callee-save register that the compiler may write. Five saves
+# keep the stack aligned for the compiler and for the runtime calls below.
 .macro ENTER_TASK
     push rbx
     push r14
@@ -77,7 +77,7 @@
     ret
 
 .section .text.task_spawn
-    # Direct (grant, bytes, input, body, &layout, site). SysV sret,
+    # Native (grant, bytes, input, body, &layout, site). SysV sret,
     # Context, grant, bytes, input, body; Layout and site by value on stack.
     sub rsp, 104
     mov [rsp+64], r9
@@ -104,7 +104,7 @@
     ret
 
 .section .text.task_join
-    # Direct (handle, result, site). SysV sret, ctx, handle, result, site.
+    # Native (handle, result, site). SysV sret, ctx, handle, result, site.
     sub rsp, 24
     mov r8, rdx
     mov rcx, rsi
@@ -508,7 +508,7 @@
     CONN_STATUS
 
 .section .text.task_channel_new
-    # Direct (cap, &Value, site, out_ptr). SysV sret, ctx, cap, site; Value on stack.
+    # Native (cap, &Value, site, out_ptr). SysV sret, ctx, cap, site; Value on stack.
     sub rsp, 72
     mov [rsp+64], rcx
     mov rcx, rdx
@@ -637,7 +637,7 @@
     ret
 
 .section .text.task_map_alloc
-    # Direct (physical, charge) -> ptr + 16; stores charge at [ptr].
+    # Native (physical, charge) -> ptr + 16; stores charge at [ptr].
     sub rsp, 72
     mov [rsp+48], rdi
     mov [rsp+56], rsi
@@ -729,7 +729,7 @@
     ret
 
 .section .text.task_list_reserve
-    # Direct (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, alignment=r9) -> element_ptr in rax.
+    # Native (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, alignment=r9) -> element_ptr in rax.
     sub rsp, 120
     mov [rsp+48], rdi
     mov [rsp+56], rsi
@@ -867,7 +867,7 @@
     ret
 
 .section .text.task_sha256
-    # Direct (l=rdi) -> digest_ptr in rax (allocated as 16+32 with charge=0 header).
+    # Native (l=rdi) -> digest_ptr in rax (allocated as 16+32 with charge=0 header).
     # Calls sha256_blocks via direct call ref, imports: alloc, free_value, alloc, raise_capacity.
     sub rsp, 152
     mov rax, [rdi]
@@ -989,7 +989,7 @@
     ret
 
 .section .text.task_list_try_reserve
-    # Direct (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, out_cap=r9) -> 0 ok, 1 refused.
+    # Native (l=rdi, stride=rsi, count=rdx, logical=rcx, minimum=r8, out_cap=r9) -> 0 ok, 1 refused.
     # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
     sub rsp, 120
     mov [rsp+48], rdi
@@ -1115,7 +1115,7 @@
     ret
 
 .section .text.task_map_try_alloc
-    # Direct (physical=rdi, charge=rsi, overflow=rdx, out_cap=rcx) -> ptr+16 or 0.
+    # Native (physical=rdi, charge=rsi, overflow=rdx, out_cap=rcx) -> ptr+16 or 0.
     # Never raises or touches context.primary; writes (requested, available) to out_cap on refusal.
     sub rsp, 72
     mov [rsp+48], rdi

@@ -1,4 +1,4 @@
-# Each section is one Direct member. Internal branches use rel32. No external relocations.
+# Each section is one native member. Internal branches use rel32. No external relocations.
 .intel_syntax noprefix
 .macro finish
     xor edx, edx
@@ -3065,7 +3065,7 @@
     leave
     finish
 
-# The Direct status is a site pointer shifted left eight bits and a cause
+# The native status is a site pointer shifted left eight bits and a cause
 # code. Only the entry continuation consumes it, after unwinding has ended.
 .section .text.uncaught,"ax"
     mov r8, rdx

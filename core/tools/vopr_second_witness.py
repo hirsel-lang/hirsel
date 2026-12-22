@@ -1,4 +1,4 @@
-"""Record and replay a Runner witness with Direct."""
+"""Record and replay a Runner witness with the compiler."""
 
 import argparse
 import json
@@ -37,7 +37,7 @@ def replay(compiler, package, inputs, tape, work, *, diagnose=False):
     flags = ["--diagnose"] if diagnose else []
     completed = subprocess.run([
         compiler, "tape", "replay", package, *inputs,
-        "--tape", tape, "--backend", "direct",
+        "--tape", tape,
         *flags,
     ], cwd=work, capture_output=True, text=True)
     verdicts = [line for line in completed.stderr.splitlines() if line.startswith("replay: ")]
@@ -59,7 +59,7 @@ def check(compiler, runtime, work):
     tape = work / "call.tape"
     inputs = [*flags, "--runtime", runtime, "--set", "build.root_limit=1073741824"]
     recorded = subprocess.run([
-        compiler, "run", package, *inputs, "--backend", "direct", "--record", tape,
+        compiler, "run", package, *inputs, "--record", tape,
         "--grant", "Clock", "--grant", "Random", "--grant", "Stdout",
     ], cwd=work, stdout=subprocess.PIPE, check=True)
     if recorded.stdout != (42).to_bytes(8, "little"):
@@ -81,7 +81,7 @@ def runner_events(compiler, runtime, work):
     candidate = work / package / "runner-event-publication-law.hirsel"
     inputs = [*flags, "--runtime", runtime, "--set", "build.root_limit=1073741824"]
     original = candidate.read_text()
-    command = [compiler, "run", package, *inputs, "--backend", "direct", "--grant", "Stdout",
+    command = [compiler, "run", package, *inputs, "--grant", "Stdout",
                "--grant", "Stderr", "--grant", "Tasks"]
     tape = work / "events.tape"
     repeat_tape = work / "repeat.tape"

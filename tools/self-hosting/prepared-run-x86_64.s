@@ -1,4 +1,4 @@
-# Private entry only. Reuse the Direct child setup, pidfd, wait and group cleanup.
+# Private entry only. Reuse the native child setup, pidfd, wait and group cleanup.
 .set PREPARED_RUN, 1
 .include "linux-x86_64.s"
 
@@ -651,7 +651,7 @@ prepared_open_installed_file:
 # Verify an installed directory beneath base Dir without symlinks, resolve its live
 # canonical absolute path via /proc/self/fd/<fd>, re-verify that path with RESOLVE_NO_SYMLINKS,
 # write the path into `out` and (dev, ino) into `ids`, and return byte length.
-# Direct passes `mut` params first after sret:
+# The compiler passes `mut` params first after sret:
 # rdi = sret, rsi = &mut out Bytes, rdx = &mut ids List[u64], rcx = base Dir, r8 = path Bytes.
 .globl prepared_installed_dir_path
 .hidden prepared_installed_dir_path
@@ -1104,7 +1104,7 @@ prepared_parallelism:
 .size prepared_parallelism, .-prepared_parallelism
 
 # Poll up to 256 active Proc pidfds (packed in the high 32 bits of each Proc word).
-# Direct ABI: rdi = sret Result[u64, ExecError], rsi = &List[Proc], rdx = timeout_ms (i64).
+# Native ABI: rdi = sret Result[u64, ExecError], rsi = &List[Proc], rdx = timeout_ms (i64).
 # Returns Ok(index) for the first ready slot, Ok(n) on timeout/timed-EINTR, or Error(Other(errno)).
 # When List[Proc] is empty and timeout_ms >= 0, installs stop-signal handlers (SIGHUP/SIGINT/SIGQUIT/SIGTERM)
 # once, sleeps via poll(NULL, 0, timeout_ms), and returns Error(Other(4)) (EINTR) if a stop signal fired.

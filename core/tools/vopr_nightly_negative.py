@@ -56,7 +56,7 @@ def store_laws_passed(report, wanted):
 
 def store_control(args, name):
     law = STORE_CONTROLS[name]
-    result = run([args.compiler, "test", "--frozen", "--all", "--backend", "direct", "--rerun", "-j", "2",
+    result = run([args.compiler, "test", "--frozen", "--all", "--rerun", "-j", "2",
                   "--libraries", ROOT / "core", "--store", args.work / "store-objects", "--json",
                   *(word for grant in ("Clock", "Random", "Tasks", "Telemetry", "Env", "Net", "Fs")
                     for word in ("--grant", grant)),

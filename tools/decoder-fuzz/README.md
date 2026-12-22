@@ -13,7 +13,7 @@ prefix="$PWD/prefix"
 ```
 
 Use `stun-binding-vectors` for the STUN member. The suite catalog names the supported
-members and laws. A passing run requires one fresh execution with the Direct backend.
+members and laws. A passing run requires one fresh execution as native code.
 The compiler uses its normal build cache and skips the test result cache.
 
 In the compiler checkout, use `hirsel run tools/ci/decoder_fixtures --dir . --dir . --grant Args --grant Stdout --grant Stderr -- check json`.

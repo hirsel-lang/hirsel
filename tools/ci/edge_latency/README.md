@@ -1,7 +1,7 @@
 # Edge latency
 
 The [Linux workflow](../../../.github/workflows/linux-ci.yml) builds the
-168-module fixture, the Direct release Edge server and the loopback prep
+168-module fixture, the native release Edge server and the loopback prep
 entry point. Prep checks all fingerprinted preloads and uses curl with
 TLS 1.3 and a pin derived from the generated leaf. It checks decompressed
 HTML and JavaScript against the originals in both Alt-Svc modes.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run library corpus cases on the evaluator and Direct package CLI."""
+"""Run library corpus cases on the evaluator and native package CLI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -122,7 +122,7 @@ def build(compiler, manifest_file, entry, engine, scratch):
         target = ['--inputs', str(manifest_file), '--entry', f'{PROBE}@1/main/main']
     else:
         target = [PROBE, '--entry', f'local/{PROBE}@1/main/main']
-    command = [str(compiler), 'build', *target, '--backend', 'direct',
+    command = [str(compiler), 'build', *target,
                '--grant', 'Stdout', '--json', '-o', binary.name]
     for grant in grants:
         command.extend(['--grant', grant])

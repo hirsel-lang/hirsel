@@ -293,7 +293,7 @@ class ProducerSession:
 
     def lay_out_package(self, member: str, capture: bytes, std: bytes, kit: tuple[bytes, str], dest: Path, *,
                         flags: tuple[str, ...] = ()) -> dict:
-        """Build workspace `member` from its Direct `capture` (and std@1 `std`) on `kit`'s shell."""
+        """Build workspace `member` from its native `capture` (and std@1 `std`) on `kit`'s shell."""
         shell, descriptor = kit
         args = ["--package", member, sha256_bytes(capture),
                 *(("--std", str(len(std)), sha256_bytes(std)) if std else ()),

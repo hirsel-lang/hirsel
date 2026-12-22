@@ -130,7 +130,7 @@ ask whether coverage is on. The runtime removes `HIRSEL_COVERAGE` from the envir
 before user code runs, as it does `HIRSEL_LAWS`. A child process the test starts does not
 inherit it.
 
-Coverage and law observation are independent of tape capture. Direct
+Coverage and law observation are independent of tape capture. `hirsel test`
 refuses `--replay` even with coverage enabled.
 
 ## Sites
@@ -273,13 +273,13 @@ build. A profile counts how many runs reached each site.
 | `hirsel coverage diff BASE NEW [--json]` | lists the sites reached in one profile and not the other | C4 |
 | `hirsel coverage diff PROFILE --test DEFINITION [--json]` | lists the sites only the other tests reached, and only DEFINITION reached | C7 |
 
-**`--coverage`** composes with `--release`, `--backend`, `--target`, `--sim`, `--seed`,
+**`--coverage`** composes with `--release`, `--target`, `--sim`, `--seed`,
 `--seeds`, `--filter`, `--exact`, `--laws`, `--property-corpus`, `--rerun`,
 `--test-timeout` and `-j`. A narrowed run is allowed, because coverage is not a verdict.
 The profile records what was selected. `--coverage-out`, `--coverage-base`, `--coverage-targets` and `--coverage-runs`
 each imply `--coverage`.
 
-**The installed command** runs Direct images. A covered image sends each reached site to the
+**The installed command** runs native images. A covered image sends each reached site to the
 runner on the test's captured output, framed apart from the program's own writes, which the
 row reports unchanged. The runner reads up to 64 MiB of it. A longer run is unobserved: its
 verdict stands and its row has `"coverage": null`. No site map or raw file is written, so

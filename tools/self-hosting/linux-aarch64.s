@@ -1,4 +1,4 @@
-// Direct arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
+// Native arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
 // The immutable header range ends below 4 MiB. Keep writable state on
 // the next 64 KiB boundary even on kernels with smaller pages.
 .arch armv8-a+crypto
@@ -211,7 +211,7 @@
     // Complement of remaining root memory credit (0 keeps the default 64 MiB).
     .quad 0
 
-// Wire PC is relative to the Direct text entry, tagged in bit 63.
+// Wire PC is relative to the native text entry, tagged in bit 63.
 // The allocation class describes aligned payload traffic, not RSS.
 .macro observe retire
     mov x15, #STATE
@@ -1067,7 +1067,7 @@
     mov x0, #-95
     finish
 
-// A SHA-1 state word occupies eight bytes in the Direct inline ABI.
+// A SHA-1 state word occupies eight bytes in the native inline ABI.
 .section .text.sha1_compress,"ax"
     cbz x2, .Lsha1_done
     sub sp, sp, #320
@@ -1169,7 +1169,7 @@
     mov x0, #0
     finish
 
-// A state word occupies eight bytes in the Direct inline ABI.
+// A state word occupies eight bytes in the native inline ABI.
 .section .text.sha256_blocks,"ax"
     sub sp, sp, #256
 .Lblock:

@@ -196,7 +196,7 @@ on the rollback command.
 
 ## Tape commands
 
-Direct cannot capture or replay a tape. `verify`, `inspect`, `prune` and `export` read an
+Hirsel cannot capture or replay a tape. `verify`, `inspect`, `prune` and `export` read an
 existing tape offline and run no program. Every tape is
 [credential-bearing](../recording.md#credentials), pruned and exported copies included.
 `TAPE` and `FILE` are paths below the working directory. An absolute path, or one that leaves
@@ -204,11 +204,11 @@ the directory with `..`, is refused with exit 2 before any file is written.
 
 | Command | Result |
 |---|---|
-| `hirsel tape capture GROUP --for DURATION [--context NAME] [--json]` | Direct exits 75 with `Direct has no recording runtime entry for capture` and contacts no host. On a recording-capable runtime it requests one recorded serving start on the pinned host. `GROUP` may include an incarnation. The duration is positive and begins at Ready. On success the CLI saves the complete sealed tape to a new owner-only file and reports its path, including in JSON. A refusal or interrupted transfer publishes no file. See [Targeted capture](launch.md#targeted-capture). |
+| `hirsel tape capture GROUP --for DURATION [--context NAME] [--json]` | Exits 75 with `there is no recording runtime entry for capture` and contacts no host. On a recording-capable runtime it requests one recorded serving start on the pinned host. `GROUP` may include an incarnation. The duration is positive and begins at Ready. On success the CLI saves the complete sealed tape to a new owner-only file and reports its path, including in JSON. A refusal or interrupted transfer publishes no file. See [Targeted capture](launch.md#targeted-capture). |
 | `hirsel tape export TAPE --key-file FILE --out FILE [--json]` | Creates a [sealed tape](../recording.md#credentials) under the 32-byte key in `--key-file`. |
 | `hirsel tape inspect TAPE --include-credentials --out FILE [--key-file FILE]` | Writes credential-bearing frame details to a private file. |
 | `hirsel tape prune TAPE --out FILE [--drop-unit UNIT]... [--keep-last-epochs N] [--key-file FILE] [--json]` | Prunes finished child streams into 40-byte `PRUNED` tombstones with transitive `BLOB_STREAM` garbage collection on raw or sealed (`.htseal`) recordings, publishing an unsealed copy atomically without clobbering `FILE` ([bounded epoch-unit recordings](../recording.md#bounded-epoch-unit-recordings)). Refuses to drop `root`, opaque units, or unfinished/truncated streams (exit `2`). |
-| `hirsel tape replay FILE [--candidate DIR\|IMAGE] [--entry NAME] [--json]` | Direct exits 75 with `Direct has no recording runtime entry for replay`. See the [desk replay contract](../recording.md#desk-replay) for recording-capable runtimes. |
+| `hirsel tape replay FILE [--candidate DIR\|IMAGE] [--entry NAME] [--json]` | Exits 75 with `there is no recording runtime entry for replay`. See the [desk replay contract](../recording.md#desk-replay) for recording-capable runtimes. |
 | `hirsel tape verify TAPE [--key-file FILE] [--json]` | Verifies block, `BLOB_STREAM` SHA-256, and cross-unit history consistency (`C1`–`C7`) offline on raw or sealed (`.htseal`) recordings without executing guest code or printing payload bytes ([offline verification](../recording.md#offline-verification)). Exits `0` when Consistent, `1` when Violated (intact evidence of a contradiction) or Incomplete (truncated, unreadable, opaque or pruned history leaves checks unproven) with minimal redacted witnesses and gaps, and `2` on refusal (missing file or unsupported format). |
 
 ## Debug commands
@@ -229,7 +229,7 @@ tape needs `--key-file`. `MOMENT` is `UNIT@N+K` or `TAPE-ID:UNIT@N+K`
 | `hirsel debug diff TAPE (--candidate DIR|BUNDLE | TAPE-B) [--json]`<!-- doc-ref: planned --> | Replays the tape on a candidate revision beside the recorded one, or aligns two tapes frame by frame. Prints the first moment either run enters changed code and the diverging frame of each. The kind and position agree with `hirsel tape replay --candidate`. `--candidate IMAGE` is refused and names that command. |
 | `hirsel debug note TAPE MOMENT TEXT`<!-- doc-ref: planned --> | Appends the moment and one line of text to the tape's notes file. |
 | `hirsel debug anchors TAPE [--unit NAME] [--out DIR]`<!-- doc-ref: planned --> | Replays the unit on a capture build and writes its [anchors](../recording.md#native-fast-forward) to `DIR`. |
-| `hirsel test --all --debug` | Direct refuses failure tapes ([test debugging](#test-debugging)). |
+| `hirsel test --all --debug` | Refuses failure tapes ([test debugging](#test-debugging)). |
 
 `QUESTION` is one of:
 
@@ -553,14 +553,11 @@ approves: the command exits 1 with `missing --grant KIND`, naming the first one.
 
 ### Test engines
 
-Native tests use Direct, which generates the same code in both profiles.
-`--backend direct` makes the default explicit. An unsupported engine such as
-`--backend eval` exits 2 with `--backend eval is unavailable with Direct`.
-Combining Direct and another engine fails with `test: select direct separately from other engines`.
-`--release` selects a separate cache identity.
+Native tests run the same code in both profiles. `--release` selects a separate
+cache identity.
 
-Use `--laws` to observe settled law outcomes without a tape. Direct refuses
-`--replay` with `--replay requires a Direct target shell with recording and sealed replay`.
+Use `--laws` to observe settled law outcomes without a tape. `hirsel test` refuses
+`--replay` with `--replay requires a target shell with recording and sealed replay`.
 See [recording builds](../recording.md#recording-builds) for the other refusals.
 
 ### Test failures
@@ -568,7 +565,7 @@ See [recording builds](../recording.md#recording-builds) for the other refusals.
 Every unsuccessful run carries the same two facts on both outputs:
 
 - **Repro line.** One POSIX shell command, `hirsel test --all DIR --exact DEFINITION [--seed S]
-  [--backend direct] SETTINGS…`, that run from the same directory selects only that test
+  SETTINGS…`, that run from the same directory selects only that test
   at that seed and reproduces its run. DIR is the package operand as typed (`.` when omitted).
   SETTINGS are every option of the original command as typed, in order, except selection
   (`--filter`, `--exact`, `--entry`, `--failed`, `--list`), rounds (`--sim`, `--seed`,
@@ -744,8 +741,8 @@ to read the JSON envelope on stdout as usual.
 
 ### Test debugging
 
-Direct rejects `--debug` and `--debug-report-bytes` with
-`test failure tapes require a recording-capable Direct target shell`.
+`hirsel test` rejects `--debug` and `--debug-report-bytes` with
+`test failure tapes require a recording-capable target shell`.
 Use the [repro line](#test-failures) to repeat a failure.
 
 On a recording-capable runtime, `hirsel test --all --debug` records each
@@ -927,7 +924,7 @@ The dispatch and workflow refs must both name main, the repository ID and workfl
 must match the subject, and `sha` must equal the full lowercase source commit.
 An incomplete or conflicting selection, including a key signer, exits 2.
 
-The context is untrusted. Direct checks that the provider path names a regular file
+The context is untrusted. The compiler checks that the provider path names a regular file
 and checks the package locally. It cannot verify the deployment and registry authority
 needed to construct the intent. Even with `--dry-run`, it exits 3 with
 `registry_authority`, effect `none`, `result.planned_members` and `result.oidc`
@@ -1402,12 +1399,12 @@ hirsel prof export <FILE.hprof> --format pprof|folded --out <PATH>
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`), and forwards arguments after
 `--` to the program. Grants come from the package manifest. The native profiler
-refuses `--grant`, `--tasks`, `--backend` and `--record` as unknown options,
+refuses `--grant`, `--tasks` and `--record` as unknown options,
 and refuses other `--set` keys such as
 `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns` (exit 2 with
 `unsupported profiling setting KEY=VALUE`). Task capture, rolling capture
 (including `prof snapshot`) and profiling a replay require a kit with a
-task-profiling or recording-capable runtime rather than Direct's `prof run`; see
+task-profiling or recording-capable runtime rather than the native `prof run`; see
 [rolling capture](profiling.md#rolling-capture) and
 [producer events](profiling.md#producer-events-and-retained-incidents).
 For [the offline timeline](profiling.md#offline-timeline), `prof timeline`

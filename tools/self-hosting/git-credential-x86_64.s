@@ -2,7 +2,7 @@
 
 # Project the first six words of a 144-byte Linux stat scratch area to
 # the checker_stat ABI. Only the private object host calls the external
-# checker. Direct members must be self-contained and independently decodable.
+# checker. Native members must be self-contained and independently decodable.
 .macro metadata_stat
 .ifdef EMPTY_SHELL
     mov eax, 5                      # fstat
@@ -40,7 +40,7 @@ live_metadata:
     # shell. Its third operand is the buffer. No operand selects a run.
     mov rcx, rdx
 .endif
-    # rdi borrows a read-only Direct handle. rsi receives four Direct
+    # rdi borrows a read-only Direct handle. rsi receives four native
     # words (owned_by_caller, mode, device, inode) only on success.
     # rcx is null for a regular file or an empty mut Bytes for a directory.
     mov rax, rdi

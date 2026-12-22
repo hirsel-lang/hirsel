@@ -1,7 +1,7 @@
 # Building and running Hirsel programs
 
-The standalone compiler uses Direct for development and release. Direct
-always applies its optimizations, so both profiles run the same code. See the [language specification](spec/index.md)
+The compiler always applies its optimizations, so development and release
+builds run the same code. See the [language specification](spec/index.md)
 for language and capability rules.
 
 ## The installation
@@ -24,7 +24,7 @@ Gatekeeper policy on files acquired through a browser.
 
 A native installation pairs the compiler with its toolchain packages and
 target shells. Keep the installation together when moving it. Linux builds
-use the Direct linker. Apple Silicon builds use `direct-darwin`, which the
+use the `direct` linker. Apple Silicon builds use `direct-darwin`, which the
 compiler runs in process. A custom
 C driver cannot replace the selected linker.
 
@@ -200,8 +200,7 @@ unchanged. You can omit the root limit in either profile. To set a budget
 on a source build, pass `--set build.root_limit=BYTES` or specify it in the
 manifest. A limit below the entry charge fails with `build root limit below entry charge`.
 
-The only native backend is `--backend direct`. See the
-[output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
+See the [output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
 
 ```sh
 hirsel build app --release --set build.root_limit=1048576 -o hello
@@ -288,7 +287,7 @@ target.
 
 ## Record and replay
 
-Direct accepts `--set build.recording=false` on local source builds and runs.
+The compiler accepts `--set build.recording=false` on local source builds and runs.
 It cannot capture or replay tapes. Neither `--release` nor a runtime path
 enables recording. See the [recording refusals](recording.md#recording-builds)
 for exit codes and diagnostics. Use `hirsel test --all app --laws` to
@@ -312,7 +311,7 @@ unwind can stop at the first generated Hirsel frame.
 
 On Linux, startup saves the main executable's load bias and up to 64 bytes
 of GNU build ID. If the ID is absent or larger, the panic log contains
-only the bias and raw PCs. This includes Direct images without an ID.
+only the bias and raw PCs. This includes images without an ID.
 `prof symbolize` refuses these logs and any executable with a missing or
 mismatched ID.
 
@@ -348,7 +347,7 @@ the lines below it repeat the test's stdout and give a `repro:` command that rer
 that test alone at its seed with the same settings. `--failed` reruns what failed last
 time and `--list` prints the selection without running it
 ([selection and scheduling](spec/cli-tools.md#test-selection-and-scheduling)).
-Direct refuses `--debug` because failure tapes require a recording runtime.
+`hirsel test` refuses `--debug` because failure tapes require a recording runtime.
 Each row says `cached` or `executed`. See [test rounds and explanation](spec/cli.md#test-rounds-and-explanation)
 for pass lookup, forced execution and seed options. Use `-j N` to run tests in parallel.
 

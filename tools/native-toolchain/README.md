@@ -17,18 +17,18 @@ https://github.com/hirsel-lang/hirsel/releases/tag/toolchain-llvm-23.1.5.
 ## LLVM dependencies by consumer
 
 Linux rows cover x86-64 and AArch64 unless specified. Ordinary Linux kits
-contain the Direct compiler, prepared shells and their descriptors. They
+contain the compiler, prepared shells and their descriptors. They
 ship without LLVM tools, shared libraries, link recipes, link kits or a
 Compute runtime. Darwin hosts install their own signed tools and text stubs.
 The bootstrap, cross-link and foreign archive builders use separate inputs.
 
 | Consumer and target | LLVM tools and shared libraries | Inputs and outputs |
 |---|---|---|
-| Direct compilation and execution, Linux | No LLVM process or library | The compiler fills the target shell using its descriptor. The executable runs with the target system ABI. |
-| Direct shell producer, Linux | No LLVM process or library | `rt-build` combines runtime objects and links the empty, Network, Sim and Exec shells. The compiler emits descriptors. |
-| Direct shell producer, Darwin arm64 | `llvm-ar`, `llvm-nm`, `llvm-objdump` and `ld64.lld` | Builds archives with slot veneers, checks exports, relocations and imports against libSystem stubs. |
+| Native compilation and execution, Linux | No LLVM process or library | The compiler fills the target shell using its descriptor. The executable runs with the target system ABI. |
+| Target shell producer, Linux | No LLVM process or library | `rt-build` combines runtime objects and links the empty, Network, Sim and Exec shells. The compiler emits descriptors. |
+| Target shell producer, Darwin arm64 | `llvm-ar`, `llvm-nm`, `llvm-objdump` and `ld64.lld` | Builds archives with slot veneers, checks exports, relocations and imports against libSystem stubs. |
 | Launcher producer, Linux and Darwin arm64 | Linux uses GNU tools. Darwin uses Clang and `ld64.lld`. | Links the entry object, launcher, platform and runtime into the launcher shell. |
-| Linux to Darwin arm64 Direct link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |
+| Linux to Darwin arm64 link | Verified static `ld.lld -flavor darwin -adhoc_codesign` | Links the program object, Sim archive and libSystem stub. The program import stub controls allowed imports. |
 | macOS arm64 host | `ld.lld`, `llvm-ar` and `llvm-objcopy` load `@rpath/libLLVM.23.1.dylib`. System `codesign` checks signatures. | The host kit retains the signed tools and dylib, runtime archives and text stubs. |
 | Specialist Linux links including foreign archives | Static LLD | Consumes the registered runtime and kit operands, archive objects and declared system stubs. |
 | Darwin foreign archive producer, Linux and macOS | Private pinned Clang, `llvm-ar`, `llvm-objcopy` and LLD with the host's tool libraries | `darwin/prepare-inputs.py` stages headers and tools separately. `foreign-archive.sh` links, limits exports and archives the object. |

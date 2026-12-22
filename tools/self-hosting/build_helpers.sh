@@ -75,7 +75,7 @@ if ((!${#only[@]})); then
     spawn prof env HIRSEL="$kit/hirsel" "${runtime[@]}" --prof runtime "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
 fi
 
-# The Store receiver is a Direct Tasks program. Build every target with a
+# The Store receiver is a native Tasks program. Build every target with a
 # private kit copy that stages the matching Sim shell under toolchain/targets.
 receiver=runtime/hirsel-store-retain
 xkit=$scratch/kit

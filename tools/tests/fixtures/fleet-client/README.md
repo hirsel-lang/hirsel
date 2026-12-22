@@ -23,7 +23,7 @@ EOF
   --grant "ReadOnlyDir=$(dirname "$KIT")" --dir "$BUILD" --grant Stdout --grant Stderr \
   -o target/fleet-build
 target/fleet-build "--hirsel-exec=target/fleet-exec.hdata hirsel" client "$PWD/core/vendor"
-"$KIT/hirsel" test --all "$BUILD/workspace/client" --backend direct --package-store core/vendor \
+"$KIT/hirsel" test --all "$BUILD/workspace/client" --package-store core/vendor \
   --exact local/fleet_client@1/main/work_log
 ```
 
@@ -88,7 +88,7 @@ mv place_sdk .hirsel-ci-inputs/place_sdk
 hirsel_ci stage --package tools/tests/fixtures/fleet-client/native
 WS=.hirsel-ci-work/native
 hirsel build "$WS/native" --offline --frozen --package-store "$PWD/.hirsel-ci-inputs/iroh@$pin/vendor" \
-  --backend direct --entry local/fleet_native@1/native/main \
+  --entry local/fleet_native@1/native/main \
   --grant Clock --grant Random --grant Tasks --grant Stdin --grant Stdout \
   --grant 'Net=UdpBind 10.77.0.3/32 7340-7340;UdpBind 10.77.0.1/32 7339-7339;UdpBind 10.77.0.2/32 7339-7339;UdpSend 10.77.0.1/32 7339-7339;UdpSend 10.77.0.2/32 7339-7339;UdpSend 10.77.0.3/32 7340-7340' \
   -o "$WS/wire-probe"

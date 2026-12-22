@@ -172,7 +172,7 @@ private def checkNarrow : Bool :=
 theorem narrow_in_range_and_overflow : checkNarrow = true := by
   decide
 
-/-- The shape Direct emits for `f(a, b, c, d, e, x, y, z) = y`: five register
+/-- The shape the compiler emits for `f(a, b, c, d, e, x, y, z) = y`: five register
 parameters, the frame pointer as sixth entry parameter (value 5), and a placed
 read of frame field 1. -/
 private def frameBody (field : Nat) (base : AddressBase) : Body :=

@@ -63,7 +63,7 @@ existing directory with a mismatched receipt or kit digest causes a refusal.
 Each bundle ships `hirsel-exec-helper` for the desktop targets of its runtime
 archives. The same native build supplies the Store receiver and the bounded
 Wasm precompiler for each host. The three-target kit builder packages these
-helpers directly. The receiver is a Direct build with each target's Sim shell.
+helpers directly. The receiver is a native build with each target's Sim shell.
 The macOS host links against `libSystem.tbd`.
 
 For an embedded launch, read `exec_helper` from `hirsel env --json --target TARGET`
@@ -81,7 +81,7 @@ bundles re-sign and verify the stamped compiler before sealing.
 The host compiler (`HIRSEL_BIN` or `hirsel` on PATH) builds the `images` package
 for release stamping and Mach-O checks. It locates the compiler record in
 loaded bytes, excludes the embedded platform host, and uses the load segments
-for Direct executables without ELF section headers. Run its tests with
+for native executables without ELF section headers. Run its tests with
 `hirsel test tools/toolchain-dist/images --all --frozen` from the checkout.
 
 To include the signed offline documentation sidecar (`share/hirsel/docs/manifest.v1`,
@@ -317,7 +317,7 @@ library names against the declared floor. It then mounts the bundle read-only in
 Linux root with just the loader and runtime libraries. From that root it runs
 `hirsel new demo && cd demo && hirsel test --all && hirsel run && hirsel build`, then
 executes `./program` and checks the package. It also opens a host operator socket from an
-empty state directory in that network-isolated root. Linux builds use the prepared Direct shell.
+empty state directory in that network-isolated root. Linux builds use the prepared target shell.
 
 ## The macOS bundle
 

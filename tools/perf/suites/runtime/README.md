@@ -1,4 +1,4 @@
-# Direct runtime calibration
+# Native runtime calibration
 
 These Linux rows are opt-in (`ReceiptOnly`). Use the registered
 `hirsel-perf kit` recipes `runtime`, `runtime-burst`, `runtime-lazy`
@@ -71,7 +71,7 @@ Use `runtime-burst` on four distinct physical cores. Alternate arm order
 in fresh result directories. Each of 256 rounds occupies the four pool
 workers with non-yielding publishers, then queues 32 identical-cost jobs
 before a common release. The root participates as one publisher. Each
-barrier checks cancellation and has a two-second deadline. Direct puts
+barrier checks cancellation and has a two-second deadline. The runtime puts
 new units on the spawning worker's queue. In
 `runtime/hirsel-direct-shells/kernel/base/units.hirsel`, `donor` picks the
 first ready bit with `first_set` and an idle worker calls `next_unit`

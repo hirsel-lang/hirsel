@@ -36,8 +36,8 @@ directory. `Deque[T]`, `Heap[T]`, `list.swap` and `list.sort_stable` belong to c
 A plain `fn` or `const` is private to its module. A `pkg` declaration is visible only
 within its package. Contract tests live under
 `core/core/tests` and `core/std/tests`: small functions with hand-derived
-`// expect: run f() = R` oracles. `python3 core/tools/std_native.py --backend both`
-runs them through the package product on the two native engines; `--filter` selects
+`// expect: run f() = R` oracles. `python3 core/tools/std_native.py`
+runs them through the package product; `--filter` selects
 named cases, and `--backend evaluator` runs host-free cases on the test evaluator.
 
 **Naming std from another package.** There are no imports. A module that extends core

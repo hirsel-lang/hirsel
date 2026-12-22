@@ -5,10 +5,10 @@ Build the monitor and seeded leak control from the repository root. Set `BIN` an
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 mkdir -p "$BIN" "$RUN_PARENT"
-"$HIRSEL" test tools/store-soak --frozen --all --backend direct --grant Fs -j 2
-"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+"$HIRSEL" test tools/store-soak --frozen --all --grant Fs -j 2
+"$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/soak --grant Stdout --grant Stderr --dir . -o "$BIN/soak"
-"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+"$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/seed --grant Clock --dir . \
   --grant ReadOnlyDir=/proc/self --grant Stderr -o "$BIN/soak-positive"
 (cd "$RUN_PARENT" && "$BIN/soak-positive")
@@ -26,7 +26,7 @@ work=$(mktemp -d target/soak-place.XXXXXXXX)
 "$HIRSEL" run tools/store-chaos/stage --frozen -- soak "$work" >"$work/args"
 mapfile -t args <"$work/args"
 "$HIRSEL" lock "$work/src" --offline --package-store core/vendor
-"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor --backend direct \
+"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor \
   "${args[@]}" -o "$work/soak-place"
 mv "$work/soak-place" "$BIN/soak-place"
 ```
@@ -36,11 +36,11 @@ Mount a private 128 MiB tmpfs for Place B and leave Place A and the evidence on 
 ```sh
 mkdir -p "$PRESSURE"
 sudo mount -t tmpfs -o size=128m,mode=0700,uid="$(id -u)",gid="$(id -g)",nosuid,nodev,noexec soak-pressure "$PRESSURE"
-"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+"$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/policy --dir target --grant Stderr -o target/soak-policy
 target/soak-policy "$RUN_PARENT" "$PRESSURE" "$BUNDLE"
 grant=$(cat target/soak.grant)
-"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+"$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/supervise --dir "$RUN_PARENT" --dir "$PRESSURE" \
   --grant ReadOnlyDir=/proc --grant ReadOnlyDir=/proc/self --dir /sys/fs/cgroup \
   --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant "Exec=$grant" -o target/supervise
@@ -68,7 +68,7 @@ exec_v1.Policy(profiles: [
         env: [("SSH_AUTH_SOCK", Caller)], dirs: [("receipts", "$RUN_PARENT")])),
 ])
 EOF
-"$HIRSEL" build tools/store-soak --frozen --backend direct --no-debug-bundle \
+"$HIRSEL" build tools/store-soak --frozen --no-debug-bundle \
   --entry local/store_soak@1/main/sync_receipts --grant Clock --grant Stderr \
   --grant Env=SSH_AUTH_SOCK --dir "$RUN_PARENT" --grant "Exec=target/soak-rsync.hdata rsync" -o target/soak-sync
 target/soak-sync "--hirsel-exec=target/soak-rsync.hdata rsync" USER@HOST:/absolute/run/receipts control/receipts

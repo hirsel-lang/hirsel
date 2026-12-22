@@ -83,7 +83,7 @@ def package_units(package: Path | str) -> list[tuple[Path, str]]:
 
 @dataclass(frozen=True)
 class GuestProducer:
-    """One frozen input for the Direct worker and its private Path reference."""
+    """One frozen input for the native worker and its private Path reference."""
 
     manifest: str
     sources: tuple[tuple[Path, str, bytes], ...]
@@ -117,7 +117,7 @@ class GuestProducer:
             for path, unit in package_units(directory)
         )
         if staged != self.sources:
-            raise Refused("reference guest producer differs from Direct input")
+            raise Refused("reference guest producer differs from native input")
 
 
 def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:

@@ -1,24 +1,21 @@
 # M1 native milestone
 
-Run every manifest entry and its corpus cases on both native engines:
+Run every manifest entry and its corpus cases as native code:
 
 ```sh
 python3 core/tools/m1.py --compiler /path/to/hirsel-core --runtime /path/to/libhirsel_core_rt.a --report /tmp/m1.json
 ```
 
-`--backend cranelift|llvm|both` selects engines; LLVM uses release optimization.
 `--only bfs json` selects workloads for iteration. `--store` retains checked,
 object and executable products between invocations. Without it the runner owns
-and removes a private store. Buck targets `//:core-m1-cranelift` and
-`//:core-m1-llvm` each cover the complete manifest for one engine. These are
-explicit integration gates and fail until every row passes.
+and removes a private store.
 
 The runner supplies every source in the entry package and its package dependency
 closure. Each manifest entry records the entry declaration's capability parameters
 under `parameters`. The runner uses them to supply grants, with `Dir` bound to
 the case's working directory and `Args` supplied by the launcher.
 The driver builds the entry
-once per engine, then runs every applicable case from its workload's
+once, then runs every applicable case from its workload's
 `core/corpus/m1/<workload>/cases.json`. Each case gets a fresh working directory
 with a copy of its input, the relative input path and variant as arguments, and
 any `env` entries over the host environment. Optional `inputs` entries copy

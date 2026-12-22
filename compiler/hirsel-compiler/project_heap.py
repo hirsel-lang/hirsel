@@ -1,4 +1,4 @@
-"""Encode the Linux Direct allocation routines."""
+"""Encode the Linux native allocation routines."""
 
 from pathlib import Path
 import re

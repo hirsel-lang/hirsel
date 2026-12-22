@@ -1,6 +1,6 @@
 # Core and standard library contracts
 
-`hirsel.hdata` is the Direct gate for this directory. Its sources hold the
+`hirsel.hdata` is the native gate for this directory. Its sources hold the
 `@test` laws, and each `run_suites` file supplies its hand-derived oracles as
 run directives, one generated case per line:
 

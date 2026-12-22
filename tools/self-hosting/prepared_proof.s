@@ -1,6 +1,6 @@
 # Included only with the private publication entry and the DirView probe.
 # The writable scratch parent is the single grant. Descents carry no rights
-# and are read-only. Direct uses fd words for its ordinary scratch operations.
+# and are read-only. The compiler uses fd words for its ordinary scratch operations.
 .section .text.proof_view,"ax",@progbits
 .Lproof_root:
     test rsi, rsi
@@ -30,7 +30,7 @@
 
 # Recover only descriptors retained by this run's scratch generation.
 # Never interpret a user-supplied descriptor or the Exec work fd as a view.
-# In: rsi = Direct word. Out: rdi = read-only designation, rax = read fd word.
+# In: rsi = native word. Out: rdi = read-only designation, rax = read fd word.
 .Lproof_resolve:
     mov r8, [rip + dv_next_id]
 .Lproof_find:

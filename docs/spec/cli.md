@@ -736,8 +736,8 @@ may name any directory you can write.
 
 ## Output kinds
 
-The standalone compiler uses Direct for development and release. Direct always applies its
-optimizations, and there is no optimization level to choose. `--release` selects a
+The compiler always applies its
+optimizations in development and release builds, and there is no optimization level to choose. `--release` selects a
 separate cache identity. It does not change code generation or the linker, or
 require an explicit root limit.
 
@@ -1113,7 +1113,7 @@ these differences:
 
 | Field | Value |
 | --- | --- |
-| `native` | On a successful Direct source build, includes `backend`, `plan`, `identity`, the runtime digest `runtime_sha256` and `compiled` and `reused` counts. Null when the package was refused or the build stopped. |
+| `native` | On a successful native source build, includes `backend`, `plan`, `identity`, the runtime digest `runtime_sha256` and `compiled` and `reused` counts. Null when the package was refused or the build stopped. |
 | `reachable` | The walk from the entry: `bodies`, `declarations`, and the first stop of each refused definition as `first_stops`, counted by construct in `census`. The walk decides what is built, never what is accepted. |
 
 Use `--emit-evidence --json` on a local x86-64 Linux package executable for
@@ -1148,7 +1148,7 @@ members supply are made once, and their check, instance walk, code generation
 and link run on the `HIRSEL_JOBS` threads at once.
 
 `hirsel test --all --exact TEST --expect-try-sends DEFINITION=N` runs one local
-Linux Direct test without reading or writing cached verdicts. Both paths are
+Linux native test without reading or writing cached verdicts. Both paths are
 fully qualified. The test must pass and make exactly `N` explicit
 `channel.try_send` calls on channels created in `DEFINITION`. The count includes
 unsuccessful attempts and excludes blocking sends. `N` must be positive.
@@ -1267,9 +1267,8 @@ with the build's `result.native.plan` ([native selection](programs.md#prog-10-co
 
 ## Native build options
 
-Use `--backend direct` or omit the backend. A different engine
-exits 2 with `--backend VALUE is unavailable with Direct`. There is no option
-to choose a C compiler, sysroot, emulator or embedded line table.
+There is no option
+to choose a code generator, C compiler, sysroot, emulator or embedded line table.
 Cross-build with `build`. Local `run` requires the host target.
 
 On a Linux host `test --target` accepts the other Linux target when the toolchain
@@ -1288,10 +1287,10 @@ links the tests and needs none. `--entry`, `--coverage` and tests that take
 `--runtime` selects a compatible shell for an executable build, recipe
 assembly or `test --entry`. It cannot add recording support.
 `--set build.recording=false` is valid for local source builds and runs.
-True fails with `build.recording=true requires a recording-capable Direct target shell`.
+True fails with `build.recording=true requires a recording-capable target shell`.
 See [capture and replay refusals](../recording.md#recording-builds).
 
-Use `--code-store DIR` to reuse authenticated Direct members. The checker
+Use `--code-store DIR` to reuse authenticated native members. The checker
 still discovers the definitions for the current request.
 The user cache root is an absolute `HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel` if
 `$XDG_CACHE_HOME` is absolute, else `$HOME/.cache/hirsel` if `$HOME` supplies
@@ -1313,15 +1312,15 @@ objects they require. A missing or invalid record is a miss.
 
 ### Build reports
 
-`hirsel build --report-phases` reports how long a Direct build spent in each phase, in
-monotonic nanoseconds and in this order: `parse`, `check`, `lower`, `codegen` (Direct
+`hirsel build --report-phases` reports how long a native build spent in each phase, in
+monotonic nanoseconds and in this order: `parse`, `check`, `lower`, `codegen` (native
 selection and encoding together, which parallel workers interleave) and `link`. A phase
 the build could not measure is left out: the build's clock is unbound, or the
 build interleaved lowering with codegen.
 
 The same flag reports the work inside those phases, in monotonic nanoseconds: `probe`
 (planning known call results, or replaying the saved plan), `discover` (reading the saved
-revision and matching its proofs), `lower`, `compile` (Direct selection and encoding),
+revision and matching its proofs), `lower`, `compile` (native selection and encoding),
 `layout` (runtime members, reference checks and placement) and `facts` (fingerprints,
 proofs and the saved revision, which only a later build uses). Work is summed over
 parallel workers, so it can exceed the elapsed time, and coordination between workers is
@@ -1652,7 +1651,7 @@ sorted builder IDs (trusted keys plus the signer), sorted trusted checker IDs, c
 host triple, installed receipt's archive SHA-256 (null for a local compiler),
 sorted target set, build-settings fingerprint, and SHA-256 of the exact
 workspace lock bytes. The default target is the host. Pass repeatable
-`--target TRIPLE`, `--backend direct`, `--release` and build `--set KEY=VALUE`
+`--target TRIPLE`, `--release` and build `--set KEY=VALUE`
 choices to describe the job. Settings cover the backend, release mode,
 root limit, native instance limit, stack reservation, Place allowance and recording, including
 the workspace members' declared launch settings. An ordinary source edit
@@ -1912,7 +1911,7 @@ sessions. A failed compile leaves the last activated edit serving.
 |---|---|
 | `hirsel dev [DIR\|FILE] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--store DIR] [--fresh] [--link] [--no-reload] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--platform-host PATH] [--driver-provider PATH] [--driver-approval DIGEST] [--json] [-- ARGS...]` | Runs a standalone Place or the selected members of `app.hirsel` (or an explicit `.hirsel` App file). Repeat `--member` to select App keys (several services and at most one foreground entry). JSON edit receipts name the App member and its attempted, active and superseded identities. Supply `--recipe TEMPLATE_KEY=HASH` for each selected pinned template, using the code store where `hirsel build --emit recipe` wrote it. Use `--prepare` to compile the selected Hubs and prepare all their approved pins, or `--prepare-class HUB_KEY/CLASS_PARAMETER` to prepare just one approved pin. Both exit without starting any App member. JSON success emits a `class-prepared` event for each pin with `member`, `class` and the exact `recipe` root. The final outcome is `ClassesPrepared` for the App or `ClassPrepared` for one class. A selected Hub's class lines start only within the developer's approval ([APP-6](app.md#app-6-local-execution-and-tools)). A line outside it is announced before anything starts, as a `class-approval` event with `--json` (its `digest` and each pending `member`, `class` and widened `field`) or as `class-approval` lines on stderr, and is approved at the terminal's verdict prompt or by `--approve-classes` with that digest; any other answer refuses with `APP-APPROVAL`. Each class child's start and end is a `child` event with `--json` (`phase` `started` with the directory its Store is kept in, or `ended` with its status; `key` is its PlaceKey, the label of its `<PlaceKey>.localhost` origin) or a `class child` line on stderr. `--fresh` discards the approval. |
 | `hirsel inspect [DIR\|FILE] [--member NAME] --json` | Inspects the checked App plan (`Ship`, `Connect`, `Own`, `Release`), delivered files, inclusion reasons, bindings, effective rights, and unresolved checks without launching any program or running project setup ([APP-3](app.md#app-3-one-checker-four-independent-decisions)). |
-| `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Direct recording refusals](../recording.md#recording-builds) |
+| `hirsel dev [DIR] --record` | Refuses the request before starting a session. The diagnostic reads “hirsel dev does not support --record”. [Recording refusals](../recording.md#recording-builds) |
 | `hirsel dev token [DIR] [--subject ID] [--lifetime SECONDS]` | Prints a signed local Place starter token. |
 | `hirsel dev link hold in\|out\|both [DIR] [--json]` | Holds relayed bytes travelling toward the client, toward the Place, or both. |
 | `hirsel dev link open [DIR] [--json]` | Releases every held byte in order. |

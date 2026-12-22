@@ -1,9 +1,9 @@
-# Direct simulation gates
+# Native simulation gates
 
 ## Fleet handoff
 
 From the repository root, run the fixed handoff and check that exactly one
-Direct body executed and passed with seed 9272. Use Bash with pipefail so a
+native body executed and passed with seed 9272. Use Bash with pipefail so a
 failed test command also fails the gate.
 
 ```bash
@@ -11,7 +11,7 @@ set -o pipefail
 hirsel test core/programs/fleet --all \
   --exact hirsel.ai/fleet@1/laws/move_during_pending_deploy_survives_ambiguous_claim \
   --seed 9272 --frozen --package-store core/vendor --grant Fs --grant Clock \
-  --grant Telemetry --grant Tasks --grant Stdout --backend direct --rerun \
+  --grant Telemetry --grant Tasks --grant Stdout --rerun \
   --no-cache-write --test-timeout 300 --json |
   hirsel run tools/tests/direct --frozen --
 ```

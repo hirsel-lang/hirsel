@@ -6,7 +6,7 @@
     blr x16
 .endm
 
-// Direct may use every AAPCS64 nonvolatile integer register except x28
+// The compiler may use every AAPCS64 nonvolatile integer register except x28
 // (the running fiber's Context) and x29 (the frame pointer).
 .macro ENTER_TASK
     stp x29, x30, [sp, #-96]!
@@ -873,7 +873,7 @@
     .word 0x5be0cd19
 
 .section .text.task_list_try_reserve
-    # Direct (l=x0, stride=x1, count=x2, logical=x3, minimum=x4, out_cap=x5) -> 0 ok, 1 refused.
+    # Native (l=x0, stride=x1, count=x2, logical=x3, minimum=x4, out_cap=x5) -> 0 ok, 1 refused.
     stp x30, x19, [sp, #-112]!
     stp x20, x21, [sp, #16]
     stp x22, x23, [sp, #32]
@@ -971,7 +971,7 @@
     b .Ltltr_ret
 
 .section .text.task_map_try_alloc
-    # Direct (physical=x0, charge=x1, overflow=x2, out_cap=x3) -> ptr+16 or 0.
+    # Native (physical=x0, charge=x1, overflow=x2, out_cap=x3) -> ptr+16 or 0.
     stp x30, x19, [sp, #-80]!
     stp x20, x21, [sp, #16]
     mov x19, x0

@@ -1,4 +1,4 @@
-"""Direct capture framing and the frozen toolchain inventory."""
+"""Native capture framing and the frozen toolchain inventory."""
 
 import hashlib
 from pathlib import Path
@@ -23,7 +23,7 @@ STD_KIT_CORE = ('verify_hash', 'verify_field', 'verify_ecdsa', 'p256', 'p384',
 
 
 def std_kit(root):
-    """std@1 as the Direct driver takes it: the std package in manifest order,
+    """std@1 as the driver takes it: the std package in manifest order,
     the core verifiers its bound driver checks and the std.data decoder."""
     std = root / "core/std"
     manifest = (std / "hirsel.hdata").read_bytes()

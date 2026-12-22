@@ -5,9 +5,9 @@ The native `store-chaos` executable records the two-key workload and checks its 
 ```sh
 HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 mkdir -p target
-"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --backend direct --no-debug-bundle -o target/store-chaos
-"$HIRSEL" test tools/store-chaos --frozen --backend direct --all --grant Fs --grant Stdout -j 2
-"$HIRSEL" test tools/store-chaos/stage --frozen --backend direct --all --grant Fs --grant Stdin --grant Stdout -j 2
+"$HIRSEL" build tools/store-chaos --frozen --grant Stdin --grant Stdout --grant Stderr --grant Clock --dir . --no-debug-bundle -o target/store-chaos
+"$HIRSEL" test tools/store-chaos --frozen --all --grant Fs --grant Stdout -j 2
+"$HIRSEL" test tools/store-chaos/stage --frozen --all --grant Fs --grant Stdin --grant Stdout -j 2
 ```
 
 Keep the host controller separate from cross-compiled guest artifacts. The APFS builder puts a target-native copy beside the fixture. Transfer both executables together.
@@ -92,7 +92,7 @@ work=$(mktemp -d target/store-fixture.XXXXXXXX)
 "$HIRSEL" run tools/store-chaos/stage --frozen -- "$mode" "$work" >"$work/args"
 mapfile -t args <"$work/args"
 "$HIRSEL" lock "$work/src" --offline --package-store core/vendor
-"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor --backend direct \
+"$HIRSEL" build "$work/src/store" --frozen --package-store core/vendor \
   --no-debug-bundle "${args[@]}" -o "$work/fixture"
 ```
 
@@ -108,7 +108,7 @@ mkdir -p target "$evidence"
 work=$(mktemp -d target/apfs-work.XXXXXX)
 base=$(cd "$work" && pwd -P)
 install -m 700 FIXTURE "$work/fixture"
-flags=(--frozen --backend direct --no-debug-bundle)
+flags=(--frozen --no-debug-bundle)
 "$HIRSEL" build tools/store-chaos --entry local/store_chaos@1/main/apfs_policy "${flags[@]}" --dir "$work" --grant Stderr -o target/apfs-policy
 target/apfs-policy "$base"
 sign="$work/sign.hdata system"

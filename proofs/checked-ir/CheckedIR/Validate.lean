@@ -11,7 +11,7 @@ def inRange (r : Range) (limit : Nat) : Bool :=
 def sliceStr (s : String) (r : Range) : String :=
   String.ofList (sliceList s.toList r)
 
-/-- Direct passes at most six scalar entry parameters. A function with more keeps the
+/-- The compiler passes at most six scalar entry parameters. A function with more keeps the
 first five in registers and receives the rest as fields of a read-only frame whose
 address is its sixth entry parameter. -/
 def registerParams : Nat := 6

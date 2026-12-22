@@ -448,7 +448,7 @@ def _prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording
     reports = scratch if results is None else results / 'prepared' / kind_dir
     reports.mkdir(parents=True, exist_ok=True)
     prefix = '' if not attempt else f'retry-{attempt}-'
-    base = [str(compiler), 'test', '--all', '--release', '--backend', 'direct', '-j', str(jobs), '--seed', '0',
+    base = [str(compiler), 'test', '--all', '--release', '-j', str(jobs), '--seed', '0',
             '--test-timeout', str(SEED_TIMEOUT_SECONDS), '--json']
     if kind != 'runner-adapters':
         base.extend(['--store', str(objects)])

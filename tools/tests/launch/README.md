@@ -25,7 +25,7 @@ for mode in issued registry admission depot; do
   esac
   mapfile -t selection < "$scratch/$mode.args"
   test "${#selection[@]}" -gt 0
-  "$HIRSEL" test "$dir" --all --frozen --backend direct --rerun --no-cache-write \
+  "$HIRSEL" test "$dir" --all --frozen --rerun --no-cache-write \
     -j 2 --test-timeout 30 "${flags[@]}" "${selection[@]}"
 done
 ```

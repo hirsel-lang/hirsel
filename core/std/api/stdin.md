@@ -32,7 +32,7 @@ terminal can deliver more after Ctrl-D, as in Go's `os.Stdin.Read` and Rust's
 read one stream: each byte the host supplies is delivered by exactly one read. Bytes
 reach one task's successive reads in stream order.
 
-**Checking for input.** On Direct Linux x86-64 and AArch64, `try_read` checks readiness
+**Checking for input.** On Linux x86-64 and AArch64, `try_read` checks readiness
 with a zero timeout and leaves the inherited descriptor flags unchanged. `Ok(None)`
 means no input is ready. Otherwise it makes one `read` into the spare capacity and
 returns `Ok(Some(n))`. With room in the buffer, `Some(0)` means EOF. A pipe whose

@@ -153,7 +153,7 @@ def parallel_smoke(compiler, scratch, env):
 
     def link(project):
         app, unique = project
-        report = request(compiler, app, env, 'test', '--all', '--frozen', '--backend', 'llvm', '--link-only')
+        report = request(compiler, app, env, 'test', '--all', '--frozen', '--link-only')
         return check_kit('kit-link', report=report, expected=[STARTER, unique])
 
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -178,8 +178,8 @@ def figments_smoke(compiler, repo, sha, scratch, env, cache, cap):
     # Keep package products in the shared cache while forcing fresh native objects.
     cold_store = scratch / 'cold-store'
     stats = scratch / 'cold-rss.json'
-    mcp = request(compiler, app, env, 'test', '--all', 'packages/mcp', '--frozen', '--backend',
-                  'llvm', '--link-only', '--store', cold_store, '--core-product', cache / 'products',
+    mcp = request(compiler, app, env, 'test', '--all', 'packages/mcp', '--frozen',
+                  '--link-only', '--store', cold_store, '--core-product', cache / 'products',
                   cap=cap, stats=stats)
     return check_kit('kit-cold', report=mcp, control=control, usage=stats.read_text())
 

@@ -1,6 +1,6 @@
 # law_board
 
-Runs each tested `core/programs` member through `hirsel test --all --backend direct --rerun` and publishes the
+Runs each tested `core/programs` member through `hirsel test --all --rerun` and publishes the
 red labels and the count of members that completed a body. A red `law:<definition>` records the test
 outcome. The separate `law:<definition>:evidence` label records missing evidence and cannot
 be waived by the tier's known-red list. A passing test keeps its PROG-4 outcome even when
@@ -13,7 +13,7 @@ supply that evidence. Expected counterexamples and per-seed probes have differen
 Update the declarations alongside any change to a required model or coverage label.
 
 The board compares complete native discovery with the package minimums in `inventory.hirsel`.
-Every listed definition must execute exactly once on Direct. Missing packages, shorter lists,
+Every listed definition must execute exactly once in a native test. Missing packages, shorter lists,
 duplicates, ignored tests and cached bodies fail the gate. The tiers runner cannot waive
 `law:<package>:inventory`, lost evidence or an empty part.
 

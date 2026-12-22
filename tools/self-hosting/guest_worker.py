@@ -159,7 +159,7 @@ def stage_reference(root, compiler=PACKAGE, *, target, hirsel):
         checked = module in GUEST_MODULES
         if checked:
             found.add(module)
-        # The complete std tree exceeds Direct's static text segment. Keep
+        # The complete std tree exceeds the compiler's static text segment. Keep
         # exact, independently bounded source bodies, including unused units.
         encoder = zlib.compressobj(9, zlib.DEFLATED, -15)
         encoded = base64.b64encode(encoder.compress(data) + encoder.flush()).decode("ascii")

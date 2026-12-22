@@ -8,7 +8,7 @@
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
 
-# The Direct observer writes (time, address, payload, class, caller) atomically.
+# The native observer writes (time, address, payload, class, caller) atomically.
 # Class 256 retires the address before it can be reused.
 .equ OBSERVE, STATE+2304
 .macro observe ptr, size, class, caller

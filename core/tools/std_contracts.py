@@ -105,7 +105,7 @@ def direct_grants(case):
             or case.env_fixture or case.reviewed_id or case.requires_compiler_worker
             or case.evaluator_only or case.name in REFUSAL_CONTRACTS
             or case.call.startswith(('ts_codec_', 'ts_hirsel_'))):
-        raise ValueError(f'{case.name}: Direct cannot run this contract fixture')
+        raise ValueError(f'{case.name}: native tests cannot run this contract fixture')
     if simulated_network_case(case):
         return ('Tasks',)
     parameters, _ = host_parameter(case)
@@ -116,7 +116,7 @@ def direct_grants(case):
             for rule in case.net_grants.split(';'):
                 match = re.fullmatch(r'(Connect|Listen) (127\.[\d.]+/\d+) (\d+)-(\d+)', rule)
                 if not match:
-                    raise ValueError(f'{case.name}: unsupported Direct Net grant {rule!r}')
+                    raise ValueError(f'{case.name}: unsupported Net grant {rule!r}')
                 op, cidr, low, high = match.groups()
                 grants.append(f'Net({op}(cidr: "{cidr}", first_port: {low}, last_port: {high}))')
         elif kind == 'Dir':
@@ -124,7 +124,7 @@ def direct_grants(case):
         elif kind in ('Tasks', 'Stdout', 'Stderr', 'Clock', 'Random'):
             grants.append(kind)
         else:
-            raise ValueError(f'{case.name}: unsupported Direct capability {kind}')
+            raise ValueError(f'{case.name}: unsupported capability {kind}')
     return tuple(grants)
 
 
@@ -149,7 +149,7 @@ def direct_suites(root, compiler, work, contracts, wrappers):
                 name = case.call.partition('(')[0] + '_law'
                 entry = f'local/contracts@1/{file.stem}/{name}'
                 if entry in entries:
-                    raise ValueError(f'duplicate Direct contract {entry}')
+                    raise ValueError(f'duplicate contract {entry}')
                 entries[entry] = case
                 definitions[name] = case
             (package / file.name).write_text(sources[file] + wrappers(definitions))
@@ -171,7 +171,7 @@ def direct_tests(compiler, package, entries, timeout, progress, profile):
     locked = progress.run([str(compiler), 'lock'], cwd=package, capture_output=True)
     if locked.returncode:
         raise ValueError(f'hirsel lock failed: {locked.stderr!r} {locked.stdout!r}')
-    command = [str(compiler), 'test', '.', '--all', '--backend', 'direct', '--frozen', '--rerun',
+    command = [str(compiler), 'test', '.', '--all', '--frozen', '--rerun',
                '--test-timeout', str(timeout), '--json']
     if profile == 'release':
         command.append('--release')
@@ -184,13 +184,13 @@ def direct_tests(compiler, package, entries, timeout, progress, profile):
     if not isinstance(tests, list) or not all(
             isinstance(t, dict) and isinstance(t.get('definition'), str) and isinstance(t.get('passed'), bool)
             for t in tests):
-        raise ValueError((envelope.get('error') or {}).get('message') or 'invalid Direct test report')
+        raise ValueError((envelope.get('error') or {}).get('message') or 'invalid test report')
     indexed = {t.get('definition'): t for t in tests}
     if len(indexed) != len(tests) or indexed.keys() != entries.keys():
-        raise ValueError(f'Direct selection mismatch: expected {list(entries)}, received {list(indexed)}')
+        raise ValueError(f'selection mismatch: expected {list(entries)}, received {list(indexed)}')
     passed = all(t.get('passed') is True for t in tests)
     if report.get('passed') is not passed or result.returncode != int(not passed):
-        raise ValueError('Direct aggregate disagrees with reported test outcomes')
+        raise ValueError('test totals disagree with reported test outcomes')
     return indexed
 
 
@@ -578,7 +578,7 @@ def authority_contract(compiler, runtime, libraries, scratch, run, cc, engine, p
             f'path: "../dep", authority: [{ceiling}]))]'))
 
     policy('Some([Compiler])', 'Compiler')
-    launch = [str(compiler), 'run', *common, '--runtime', str(runtime), '--backend', engine, *cross]
+    launch = [str(compiler), 'run', *common, '--runtime', str(runtime), *cross]
     if profile == 'release':
         launch.append('--release')
     if cc:

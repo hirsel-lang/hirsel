@@ -1,4 +1,4 @@
-# Direct shells
+# Target shells
 
 On both Linux architectures, Network and Sim use the same bare Hirsel runtime. The
 [startup table](shell-abi.txt) selects 170 or 227 entries.
@@ -87,7 +87,7 @@ the link itself. A read-only view opens files only for reading.
 
 ## Scheduler operations
 
-The Direct launcher binds one kind 23 parameter for `Cores=N` with mask bit 23
+The native launcher binds one kind 23 parameter for `Cores=N` with mask bit 23
 and a 64-bit `N + 1` at input byte 304. Zero encodes an absent grant, one
 grants zero cores. The run owns the root handle. Only splits have a caller
 drop. Both launch paths reject inconsistent grants before entry.
@@ -243,7 +243,7 @@ exit statuses.
 The [Store launch test](../hirsel-native-tests/direct_images.hirsel) compiles
 Runner releases and checks which files they can change. For a release with
 only writable `Dir(".")` and standard streams, the launcher sets the working
-directory from the open Store handle. Direct requires the absolute Store
+directory from the open Store handle. The runtime requires the absolute Store
 argument to equal the physical working directory and never opens that argument.
 The directory must belong to the effective user and exclude group and other
 access. Explicit repair allows group and other read and search access, but
@@ -265,7 +265,7 @@ Run the HTTP/1 laws with a CLI built with the Sim shell under test.
 Twenty laws use simulated I/O. The TCP FIN and duplex cases use live loopback.
 
 ```sh
-"$cli" test core/std/tests --all --filter local/stdtests@1/ --backend direct \
+"$cli" test core/std/tests --all --filter local/stdtests@1/ \
     --grant Tasks --grant Clock --grant Net --rerun -j 2 --test-timeout 300
 ```
 
@@ -300,8 +300,8 @@ both import stubs and these files under
 ```sh
 "$runner/host" "$runner/driver" stage-darwin runtime "$rt_build" "$kit" "$out/mac" "$zig_tbd"
 "$d/launch" "$d/driver" "$out" cross-build "$cli" "$arm/tasks-shell" "$PWD/$out/mac/network.shell"
-"$cli" build my-package --target aarch64-unknown-linux-gnu --backend direct -o linux
-"$cli" build my-package --target aarch64-apple-darwin --backend direct -o mac
+"$cli" build my-package --target aarch64-unknown-linux-gnu -o linux
+"$cli" build my-package --target aarch64-apple-darwin -o mac
 ```
 
 `--runtime FILE` selects a regular shell file. An installed target descriptor
@@ -312,7 +312,7 @@ uses the installed link inputs. Host execution and recipe pins are unchanged.
 
 ## Logical charge reports
 
-Direct records retention, region slack and checkpoints when the launch
+The runtime records retention, region slack and checkpoints when the launch
 requests a report or sets `HIRSEL_LOGICAL_CHARGE_MARK`. Native callers
 using `OsConfig` request a report by setting bit 63 of the grant mask and
 putting a NUL-terminated path pointer at byte offset 312 in the extended
@@ -369,7 +369,7 @@ linux_arm=target/direct-aarch64
 ## Darwin ARM64
 
 On a Darwin ARM64 host, put LLVM tools on PATH and bootstrap from the
-checkout root. The default Direct target uses the macOS SDK from xcrun
+checkout root. The default native target uses the macOS SDK from xcrun
 and ld64.lld. Set LD64_LLD to override the linker.
 
 ```sh
@@ -400,7 +400,7 @@ links the libraries and `rt-build` links the executables. The Exec link uses
 the Sim program object and explicitly requires the binding. Execution
 requires macOS.
 
-## Telemetry on Direct
+## Telemetry
 
 The global function `hirsel_core_telemetry_io` marks support for
 `hirsel_core_host_io(ctx, 235, 0, operand, mode, site)`. Every operand
@@ -423,14 +423,14 @@ the observer. All other outcome fields are zero except the values shown
 above. Without an observer, operations return zero except for the clock
 query (cell 1 in region `UINT64_MAX`).
 
-## Direct host I/O operations
+## Host I/O operations
 
 Call `hirsel_core_host_io(ctx, op, handle, operand, mode, site)`. Ops 220 and 241
 take a Net handle. Op 224 mode 4 and ops 232, 234, 236 mode 0 and 239 require handle zero.
 Other op 224 modes ignore the handle. Op 237 takes a moved X25519 KeyShare.
 Op 233 takes a stream id or zero for live output and requires a zero
 operand. Op 240 takes a direct buffer pointer in modes 0 and 1 and a
-scalar mask in mode 2. Other operands are arrays of u64 words. A star denotes a borrowed Direct buffer descriptor
+scalar mask in mode 2. Other operands are arrays of u64 words. A star denotes a borrowed native buffer descriptor
 (data, length, capacity). Lists of strings or bytes contain descriptor
 pointers. TLS keys are borrowed Secret designations.
 
@@ -529,12 +529,12 @@ The error word follows the ordinary Net encoding. Invalid mode, malformed
 address block or denied authority returns 1. Invalid option scalars return
 `Other(22)` (`0x1600000008`). Stamps, unsupported socket options and
 Darwin quick ACK, user timeout or busy polling return
-`Other(net.OPTION_UNSUPPORTED)` (`0x4000000200000008`). Linux Direct has
+`Other(net.OPTION_UNSUPPORTED)` (`0x4000000200000008`). Linux has
 the default zero busy-poll allowance. Exceeding it or receiving less than
 the requested kernel buffer returns `Exhausted` (13). A failed option
 closes the newly opened descriptor, leaving an existing listener usable.
 
-### Direct TCP and datagrams
+### TCP and datagrams
 
 The ELF markers `hirsel_core_net_tcp_io` (246) and
 `hirsel_core_net_datagram_io` (247) use `hirsel_core_host_io` at zero-based
@@ -740,9 +740,9 @@ operand and error 2 on capacity. The other modes return a call status.
 Rights are 1 Call, 2 Wake and 4 Delegate. A call with start 0 needs Call and
 one with start 1 needs both Call and Wake. Credits bound the unanswered
 calls of a Ref and its descendants. The launcher confirms rights, credits
-and at most 300,000 ms of validity, which Direct counts from the time it
+and at most 300,000 ms of validity, which the runtime counts from the time it
 asked. While that holds, a call sends one frame and makes no other request.
-Direct asks again after expiry and after Gone or Denied, but never repeats
+The runtime asks again after expiry and after Gone or Denied, but never repeats
 the call that was answered. A confirmation that names a different birth
 closes the Ref for good. An older fence never replaces a newer one.
 
@@ -788,7 +788,7 @@ every frame.
 
 Mode 2 takes a Places handle, a borrowed request View and an empty reply
 Buffer. A request is a u8 opcode, the u64 namespace generation bound to the
-handle and the fields below. Any other generation returns tag 4 unsent. A field is a u64 length and its bytes. Direct appends the
+handle and the fields below. Any other generation returns tag 4 unsent. A field is a u64 length and its bytes. The runtime appends the
 trailer: u64 parameter index, u64 prefix count, each prefix as a field, then
 nine zero bytes.
 
@@ -931,7 +931,7 @@ handshake with certificate checks. A resumed session reports the leaf digest
 and channel binding of the handshake that verified the certificate.
 
 `host.tls.ticket_cache` bounds the tickets of a run in bytes. It defaults to
-16 MiB, 0 disables resumption and 67108864 is the most. Direct reads it at the
+16 MiB, 0 disables resumption and 67108864 is the most. The runtime reads it at the
 first live client connect and refuses a malformed or excessive value before
 sending. A ticket that does not fit after expired ones are dropped is discarded
 and counted. With `HIRSEL_XSTATS` set, the end of a run that opened the cache
@@ -1007,7 +1007,7 @@ verified, printed as DNS text or an address. An ordinary server stream and a
 plain socket give the empty name. The view lives as long as the write half.
 Any other handle returns Denied.
 
-## SharedReceive on Direct
+## SharedReceive
 
 Call `hirsel_core_host_io(ctx, 221, handle, operand, mode, site)`. Mode 0
 takes a borrowed `Sender[u64]` channel as the handle. All other modes take
@@ -1057,13 +1057,13 @@ An absent RX stamp is two zero words. The standard Net error word uses 6
 for TimedOut, 14 for NoSpace, 5 for Reset and `8 | (code << 32)` for Other.
 Drain reads and writable wakes through TimedOut before parking for a note.
 
-Direct uses nonblocking live TCP and Unix sockets and asynchronous served
+The runtime uses nonblocking live TCP and Unix sockets and asynchronous served
 Net calls. Mode 19 returns Other(EINVAL) on plain and provided streams.
 SharedReceive refuses live TLS halves before lending the underlying descriptor.
-Linux timestamps require socket options set before lending. Direct uses
+Linux timestamps require socket options set before lending. The runtime uses
 the defaults of 256 queued completions and 64 drained per socket per turn.
 
-## HSE1 on Direct
+## HSE1
 
 Call `hirsel_core_host_io(ctx, 222, handle, operand, mode, site)`. The
 standalone symbol `hirsel_core_hse1_io(ctx, handle, operand, mode, site)`
@@ -1141,7 +1141,7 @@ Success writes 64 bytes. A shell without support raises Bounds.
 
 ## Credential fetch (TLS-7)
 
-Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The policy
+The runtime accepts one named `Cred:parameter=sealed:NAME kdf` grant. The policy
 may also hold one `redact(<max>)`, before or after its other use. The
 kind-14 entry parameter must match the name in the OsConfig row at byte
 200 (count at 208). Before opening other grants the host consumes
@@ -1302,7 +1302,7 @@ Seal and unwrap charge `round_up_8(patterns + len + 32)`. `patterns` counts 32
 for each `tls_send` and `mtls_client_id` pattern, plus the bytes of its name.
 Every narrow makes a new designation with a new handle and charges
 `round_up_8(patterns + 32)`. It keeps the charge of the sealed bytes held until
-the last designation of them drops. Direct copies the bytes for a narrow, so
+the last designation of them drops. The runtime copies the bytes for a narrow, so
 one over 4096 bytes that the program sealed also charges its copy. A granted
 secret never does, because the charge would show its length.
 
@@ -1451,7 +1451,7 @@ supervisor to kill the group and reap its leader.
 ### Host Exec binding
 
 The optional kind 13 grant (mask bit 13, handle 14) requires one
-`OsConfig.exec_bindings` entry and a trusted `exec_ops` table. Direct
+`OsConfig.exec_bindings` entry and a trusted `exec_ops` table. The runtime
 refuses startup when this grant lacks its loader. The table is three
 machine words, version `0x31434558454c5248`, `prepare` and `finish`.
 The [private declarations](bare/imports.inc) describe the layouts. The
@@ -1480,17 +1480,17 @@ The base concatenates these fields without padding or terminators.
   verify the grant, argument form, environment, image file and cwd beneath
   the chosen root. Nonzero refuses the call and leaves ownership with the
   loader. All ones is `Denied`: the policy or the caller's data refuses it.
-  Any other value is the errno that Direct returns as `Other(errno)`. Zero transfers a fresh connected Unix stream to Direct.
+  Any other value is the errno that the runtime returns as `Other(errno)`. Zero transfers a fresh connected Unix stream to the runtime.
 * The five plan words are the stream fd, borrowed cwd fd, body pointer,
   byte length and loader token. Both descriptors must be above 2. The
   body is the [helper](../hirsel-exec-helper/README.md) spawn tail starting
-  with the length-prefixed 88-byte pin, then image, argv and envp. Direct
+  with the length-prefixed 88-byte pin, then image, argv and envp. The runtime
   checks READY and supplies the request id and stream fields. Only byte
   zero carries rights, one cwd on send and one fd per set mask bit in
   ascending order on success.
-* Direct calls `finish(plan)` after the handshake, including failure, to
+* The runtime calls `finish(plan)` after the handshake, including failure, to
   release the body and cwd. Only the wait token survives. After closing
-  the private stream, Direct calls `finish` with that token and four zero
+  the private stream, the runtime calls `finish` with that token and four zero
   words to reap the helper. Each Proc owns its own session.
 
 The [dispatch probe](tests/exec.c) uses the real loader, helper and a
@@ -1526,7 +1526,7 @@ bound to that generation. The launch row does not carry it, because the row
 is part of the image, and `--hirsel-generation` is unrelated: it numbers the
 serving child. A bare `<fd>` binds none. Such a handle still opens links, but
 makes no Ref and sends no management request. A malformed value refuses
-startup with status 103. Direct removes the variable before guest code runs.
+startup with status 103. The runtime removes the variable before guest code runs.
 An ordinal with its high bit set is refused at startup. Narrowing performs
 no stream I/O. All three modes reuse the
 existing host I/O slot.
@@ -1534,7 +1534,7 @@ existing host I/O slot.
 ### Compiler calls
 
 A kind 15 launch parameter needs the launcher's connected Unix stream in
-`HIRSEL_COMPILER`, a decimal descriptor above 2. Direct takes the variable and
+`HIRSEL_COMPILER`, a decimal descriptor above 2. The runtime takes the variable and
 the descriptor before guest code runs. A missing, malformed or unused stream
 refuses startup with status 103 and the lines of
 [Launcher services](../../docs/spec/launch.md#launcher-services). The grant is

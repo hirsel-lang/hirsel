@@ -7,7 +7,7 @@ Ordinary Hirsel builds, tests, and self-hosting checks have no Lean dependency.
 
 ## Layout
 
-- `CheckedIR/Model.lean` — typed representation of `hirsel.evidence.v2` (members, dependencies, final placement) and post-forwarding Direct IR bodies.
+- `CheckedIR/Model.lean` — typed representation of `hirsel.evidence.v2` (members, dependencies, final placement) and post-forwarding native IR bodies.
 - `CheckedIR/Json.lean` — total, fuel-bounded JSON parser.
 - `CheckedIR/Decode.lean` — strict decoder refusing unknown ops, types, and terminators.
 - `CheckedIR/Validate.lean` — table, range, edge-arity, signature, and strict-DAG acyclicity validator.

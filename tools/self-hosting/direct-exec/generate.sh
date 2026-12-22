@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Emit the Direct runtime members and their unbound call sites.
+# Emit the native runtime members and their unbound call sites.
 set -euo pipefail
 export LC_ALL=C
 linux=$(realpath "$1")

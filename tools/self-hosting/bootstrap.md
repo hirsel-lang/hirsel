@@ -65,7 +65,7 @@ for os in linux darwin; do
 done
 ```
 
-Write the Linux ARM64 Direct empty shell to `target/linux-shell` with
+Write the Linux ARM64 empty target shell to `target/linux-shell` with
 `"$RT_BUILD" --runtime-link --target=linux-arm64 --emit=shell` and supply the Darwin
 program stub as `target/darwin-shell`. Set `ARCHIVES` to the [runtime archive
 directory](../../runtime/README.md) and `LIBSYSTEM_TBD` to the LLVM-compatible

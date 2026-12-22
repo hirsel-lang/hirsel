@@ -180,7 +180,7 @@ as its own `proofs-tla` cell when its verification inputs change since the
 tested base; Linux full runs every cell nightly.
 
 ```sh
-hirsel test --all --libraries core --backend cranelift core/programs/fleet_kernel
+hirsel test --all --libraries core core/programs/fleet_kernel
 python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --probe-fleet
 python3 tools/lean/check.py --hirsel "$(command -v hirsel)" --check-fleet
 proofs_check fleet                        # every check

@@ -26,7 +26,7 @@ also needs Clang for its Darwin launcher.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline
-workspace with the checkout's `compiler/hirsel-source` and `compiler/hirsel-git`. It builds a Direct
+workspace with the checkout's `compiler/hirsel-source` and `compiler/hirsel-git`. It builds a native
 emitter from a temporary copy of the compiler sources and links the checked
 program to the ordinary runtime. The native entry uses one private operation
 to launch each approved program via the runtime Exec helper, drain both

@@ -852,7 +852,7 @@ emits an explicit partial verdict (`replay: sealed: n of m units; opaque: k`) ra
 reporting an unqualified `Sealed`.
 
 These capture and replay outcomes apply on recording-capable runtimes.
-Direct refuses such requests [before tape execution](../recording.md#recording-builds).
+Hirsel refuses such requests [before tape execution](../recording.md#recording-builds).
 
 | command | outcome |
 |---|---|
@@ -951,7 +951,7 @@ foreign: Some([
   select the instance lifetime (FFI-13). These declarations, together with the
   import bindings, belong to canonical package content and the recipe.
 
-The current Direct compiler reads rows with `symbols`, `file`, `sha256` and
+The current compiler reads rows with `symbols`, `file`, `sha256` and
 `instances: Some(Task)`. Checking or packing the package, or a package that depends
 on it, refuses every other field at the row before any header is checked:
 `foreign.M: Contained field F is not supported yet`, or

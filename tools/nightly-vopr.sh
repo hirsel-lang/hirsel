@@ -157,7 +157,7 @@ shard() {
   export HIRSEL_CONFIG_EXPORTER="$built/config-export/hirsel-config-export"
   local crash_runtime="$built/w2-shell"
   if (( shard == 0 && ${#law_filter[@]} == 0 )) && [[ ! -s $crash_runtime ]]; then
-    echo "full VOPR needs HIRSEL_STORE_CRASH_RUNTIME at build time (private Direct W2 shell)" >&2
+    echo "full VOPR needs HIRSEL_STORE_CRASH_RUNTIME at build time (private W2 shell)" >&2
     exit 1
   fi
 
@@ -221,7 +221,7 @@ shard() {
       status=$?
     fi
     step "$phase" -- "$compiler" test core/programs/store --all --package-store core/vendor \
-      --backend direct --filter /test_ace_exhaustive_ --rerun --json \
+      --filter /test_ace_exhaustive_ --rerun --json \
       >"$run/ace.json" || status=$?
     step "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$runtime" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?

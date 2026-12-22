@@ -21,8 +21,8 @@ copied byte for byte.
 | **H3** `finish` keeps the state | `finish` mutating the state it was given | After `finish` on the first 100 bytes, adding the remaining 200 and finishing equals the one-shot digest of all 300, for both hashes. |
 | **H4** steps grow by the work-step formula only | a charge per block, no charge for bulk bytes, or `add` compressing block by block in user code | On the reference evaluator, let `k` be the least bound under which `bound steps k { let mut s = take st; sha512.add(mut s, b, 0, list.len(b)); s }` succeeds for a 256-byte `b`, with `st` from `start()` and `b` bound outside the scope. For a 1 MiB `b` (8192 blocks, 32768 work steps where the 256-byte `b` takes 8) the same scope fails under `k + 32759` with `OutOfTime` and succeeds under `k + 32760`. The invariant is MEM-30's: `add` makes one `blocks` call over all its whole blocks, whose work steps are `ceil(bytes / 32)` by the SHA-512 row of the work table, and has no loop over blocks. |
 
-The laws are cases in [sha512.hirsel](../../core/std/tests/sha512.hirsel), run by the shared walker with
-`--backend all`.
+The laws are cases in [sha512.hirsel](../../core/std/tests/sha512.hirsel), run by
+`python3 core/tools/std_native.py --backend all`.
 
 ## Signature verification
 
@@ -162,8 +162,8 @@ with key `0x04 || Qx || Qy` and signature `R || S`.
 The laws are cases in the core contract harness, in `core/core/tests/ed25519.hirsel`,
 `core/core/tests/p256.hirsel`, `core/core/tests/p384.hirsel` and `core/core/tests/rsa.hirsel`.
 SV6, SV11, SV14 and SV15 walk whole Wycheproof files, which are checked in under
-`core/core/tests/vectors/` byte for byte from their sources. They take no capability, so the shared walker's `--backend all`
-runs each on the evaluator, Cranelift dev and LLVM release ([README](../../core/std/tests/README.md)).
+`core/core/tests/vectors/` byte for byte from their sources. They take no capability, so
+`python3 core/tools/std_native.py --backend all` runs each on the evaluator and as native code ([README](../../core/std/tests/README.md)).
 
 ## ML-DSA-65
 
@@ -266,8 +266,8 @@ the Rust tests of the backend module in `hirsel-core-net`. ML1 walks the whole W
 once, and ML2 to ML5 name cases of that walk: a red there names the law its case belongs to,
 and they add no case of their own beyond ML5's two empty carriers. ML8 is there too, with
 the ACVP keyGen tgId 2 walk, and the refusal of a policy that mixes `seed(mldsa65)` with
-`mac`. The core cases take no capability, so the shared walker's
-`--backend all` runs each on the evaluator, Cranelift dev and LLVM release
+`mac`. The core cases take no capability, so
+`python3 core/tools/std_native.py --backend all` runs each on the evaluator and as native code
 ([README](../../core/std/tests/README.md)).
 
 ## Argon2id
@@ -380,8 +380,8 @@ locals bound outside.
 | **AR5** memory admission | working memory taken from nowhere, kept after return, or admitted before the steps | Under a limit with `262,143` bytes free, AR4's call gives `Capacity(c)` with `c.requested = 262,144`; with `262,144` free it succeeds, and afterwards the limit has `262,144` free again. |
 | **AR6** PHC strictness | a lenient parser that accepts a downgraded variant or version | Starting from AR2's first string, `argon2.verify` gives `Malformed` for `$argon2i$` in its place, `v=16`, `v=` removed, `t=2,m=65536` swapped, `m=065536`, a trailing `=` on the salt, and `,keyid=AAAA` after the parameters. |
 
-The laws are cases in `core/core/tests/argon2.hirsel` and `core/std/tests/argon2.hirsel`
-with `--backend all`. AR2's larger cases take a quarter of a GiB and a fraction of a second
+The laws are cases in `core/core/tests/argon2.hirsel` and `core/std/tests/argon2.hirsel`,
+run by `python3 core/tools/std_native.py --backend all`. AR2's larger cases take a quarter of a GiB and a fraction of a second
 each on native engines; on the evaluator only the `m = 256` cases run.
 
 ## HSE1 sealed objects

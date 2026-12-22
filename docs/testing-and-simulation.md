@@ -157,10 +157,10 @@ The runner runs the exact encoded candidate twice on the same executable before 
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 
-Direct refuses local tape capture and replay. Use `--sim-replay` for a
+Hirsel refuses local tape capture and replay. Use `--sim-replay` for a
 simulation token and `--laws` to observe law outcomes. Neither option
 records host I/O. See [Recording and replay](recording.md#recording-builds)
-for the exact Direct refusals and the contract for recording-capable runtimes.
+for the exact refusals and the contract for recording-capable runtimes.
 
 On those runtimes, a root that reaches native foreign code cannot be
 recorded. Spawned helpers that reach native code are opaque during

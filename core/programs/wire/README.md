@@ -9,7 +9,7 @@ byte-level peer. Run them with a toolchain matching the checkout.
 hirsel test core/programs/wire -j 2 --all --filter loopback_ \
   --package-store core/vendor --frozen --grant Tasks --grant Clock --grant Net --grant Random
 hirsel test tools/tests/wire-finish --all --filter wire_finish_ --frozen -j 2 \
-  --backend direct --grant Tasks --grant Clock --grant Net --test-timeout 10
+  --grant Tasks --grant Clock --grant Net --test-timeout 10
 hirsel test tools/ci/wire_autobahn --all --frozen -j 2
 hirsel build core/programs/wire --entry hirsel.ai/wire@1/echo/main \
   --package-store core/vendor --frozen --release --set build.root_limit=268435456 \
@@ -29,7 +29,7 @@ channel and joins its reader and close timer before accepting the next session.
 It releases pending admission at protocol upgrade because it has no runner Hello.
 
 The [Linux CI Autobahn step](../../../.github/workflows/linux-ci.yml)
-builds the Direct release echo and runs the pinned independent Autobahn
+builds the native release echo and runs the pinned independent Autobahn
 fuzzingclient in Docker, sections 1-7 and 9.
 The client offers the `hirsel.17` subprotocol the wsock server requires. Every
 case's behavior and close verdicts must be OK or INFORMATIONAL, and every case

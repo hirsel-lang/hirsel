@@ -60,7 +60,7 @@ missing object. An empty target, a NUL or a length above the platform limit
 never follows the target. No right authorizes starting a program.
 
 These operations require live execution. Recording and replay refuse them.
-Standalone Direct objects without a directory view grant lack a view registry and refuse emission. Darwin
+Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin
 refuses regular capture until it can guarantee the same pinned object.
 
 ## Narrowing

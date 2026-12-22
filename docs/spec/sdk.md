@@ -713,7 +713,7 @@ type shared by every executable. The schema that `std.codec.schema(of[runner.Fra
 is generated from the Runner and std sources by `core/programs/frame_schema`
 and checked in as `core/programs/runner/frame-schema.bin`. The native law
 `runner_frame_schema_matches_the_sdk_protocol` compares the bytes. To regenerate
-the file, build with `hirsel build core/programs/frame_schema --frozen --package-store core/vendor --backend direct -o target/frame-schema`
+the file, build with `hirsel build core/programs/frame_schema --frozen --package-store core/vendor -o target/frame-schema`
 and run `target/frame-schema > core/programs/runner/frame-schema.bin`.
 The SDK generator reads that file, and
 Describe contains only per-program data. A Frame change requires a subprotocol
@@ -1885,14 +1885,14 @@ host-owned instance. Status 8 reports an engine fault.
 Use `hirsel build DIR --product compute --emit staticlib --target TRIPLE -o OUT`.
 Select public functions with repeatable `--entry` options or the package's
 `compute_exports`. The [compute profile](hdata.md#compute) sets the arena limits.
-The Direct producer supports stateless scalar expressions with immutable `u64`
+The native producer supports stateless scalar expressions with immutable `u64`
 parameters and a `u64` result on Linux x86-64 and AArch64 GNU targets. It refuses
 unsupported expressions, stateful exports and other targets. Directional
 [packet grants](#browser-packet-grants) are browser-only.
 
 The compiler resolves `target.os` and `target.arch` for the requested native triple.
 Wasm32 and native builds share checked selection, sorted entry IDs and the 32-bit
-`form-wasm32-v1` arena layout. Direct lowers and checks the native operations and
+`form-wasm32-v1` arena layout. The compiler lowers and checks the native operations and
 emits a relocatable object. The archive contains no Wasm module or execution engine.
 Target-specific branches can change function revisions even when entry IDs agree.
 
@@ -1952,7 +1952,7 @@ Neither `close` nor `destroy` runs guest finalizers.
 
 ### Stack requirement
 
-The stateless operations have no guest recursion or nested Direct calls. The header's
+The stateless operations have no guest recursion or nested native calls. The header's
 `HC_STACK_BYTES` includes the largest emitted frame, saved frame pointer, return address
 and a 64 KiB allowance for caller and external helper work. Supply at least this much
 free stack per call and any excess the host allocator or C library requires.

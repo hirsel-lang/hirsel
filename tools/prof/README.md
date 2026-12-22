@@ -78,8 +78,8 @@ On Linux, `run` uses the package directory for source snippets. Pass
 relative Hirsel paths from debug information and checks available digests.
 It only embeds lines referenced by captured frames.
 
-Use `--mem --set host.prof.mem_rate=1` for every Direct allocation. Build
-the workload with this tree's Direct compiler and the target empty shell.
+Use `--mem --set host.prof.mem_rate=1` for every allocation. Build
+the workload with this tree's compiler and the empty target shell.
 The observer records aligned payload allocations, releases, allocation sites and timestamps
 on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
@@ -111,7 +111,7 @@ second. In-flight windows have `rolling_window=1` and
 HIRSOBS5 exit cut and requires complete runtime coverage.
 
 Linux `self-check` measures live process clocks and max RSS without perf.
-Darwin `exec APP --mem --out FILE` records Direct allocations only. Use
+Darwin `exec APP --mem --out FILE` records native allocations only. Use
 a relative executable path and the same memory rate setting as on Linux.
 Darwin `self-check --out FILE` samples the calling thread. Darwin
 `attach PID --duration SECONDS --out FILE` requires Mach task access and
@@ -154,7 +154,7 @@ An explicit `--debug PATH` takes precedence and is independent of
 source remarks in HPROF section 10. A missing automatic candidate leaves
 the image's own symbols available. A mismatched candidate fails capture.
 
-## Opt-in Direct Linux observations
+## Opt-in Linux observations
 
 Build a separate diagnostic task shell. In the ordinary assembly all
 `// @observe` lines remain comments and the profile sources are absent.
@@ -171,8 +171,8 @@ target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD"
 ```
 
 Use `aarch64` in place of `x86_64` for the ARM64 Linux shell. The fourth
-test argument activates the live Direct controls on x86-64. The first
-three exercise source validation and the automatic Direct remark sidecar
+test argument activates the live native controls on x86-64. The first
+three exercise source validation and the automatic remark sidecar
 independently of runtime observations.
 
 With the diagnostic kit, `hirsel prof run PACKAGE --no-cpu --out run.hprof`

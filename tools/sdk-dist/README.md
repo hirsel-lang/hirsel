@@ -3,7 +3,7 @@
 Build on Linux x86-64 with the self-hosted Hirsel compiler and GNU binutils.
 The [staging program](../distribution/stage/main.hirsel) reads package manifests,
 copies their declared program and test sources, and embeds the signed fixture corpus
-in the test module. The SDK and release binaries use Direct target shells and
+in the test module. The SDK and release binaries use target shells and
 a descriptor-based host built from Hirsel sources. Staging checks the host
 exports against the generated foreign header. Set `RT_BUILD` to an absolute path
 to reuse an existing [bare runtime compiler](../../compiler/hirsel-runtime-build/README.md).

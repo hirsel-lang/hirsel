@@ -54,10 +54,10 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `libexec/hirsel/store_retain` | the permitted Store publication receiver and statically linked Hirsel Store entry | Hirsel |
 | `libexec/hirsel/prof` | the native Hirsel sampling supervisor and HPROF reader | Hirsel |
 | `libexec/hirsel/prof-image` | the Hirsel profile reader `hirsel prof export` runs, linked with the shipped runtime archive | Hirsel |
-| `libexec/hirsel/dev-control` | the Hirsel Direct dev control client | Hirsel |
-| `libexec/hirsel/hirsel-lsp` | the Hirsel Direct language server `hirsel lsp` runs | Hirsel |
-| `libexec/hirsel/place-starter` | the Hirsel Direct confined starter generator `hirsel new --place` runs | Hirsel |
-| `libexec/hirsel/secret-tool` | the Hirsel Direct confined secret cryptography helper `hirsel secret` runs | Hirsel |
+| `libexec/hirsel/dev-control` | the Hirsel dev control client | Hirsel |
+| `libexec/hirsel/hirsel-lsp` | the Hirsel language server `hirsel lsp` runs | Hirsel |
+| `libexec/hirsel/place-starter` | the Hirsel confined starter generator `hirsel new --place` runs | Hirsel |
+| `libexec/hirsel/secret-tool` | the Hirsel confined secret cryptography helper `hirsel secret` runs | Hirsel |
 | `libexec/hirsel/hirsel-native` | the standalone native Hirsel CLI and compiler | Hirsel |
 | `libexec/hirsel/toolchain/*` | the pinned companion shell, standard library, schemas and confined helpers for standalone native hirsel | Hirsel |
 | `libexec/hirsel/std@1/*` | the pinned Hirsel standard library capture and read-only sources for installed helpers | Hirsel |
@@ -294,19 +294,19 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
    "path": "libexec/hirsel/prof-image"
   },
   {
-   "contents": "the Hirsel Direct dev control client",
+   "contents": "the Hirsel dev control client",
    "path": "libexec/hirsel/dev-control"
   },
   {
-   "contents": "the Hirsel Direct language server `hirsel lsp` runs",
+   "contents": "the Hirsel language server `hirsel lsp` runs",
    "path": "libexec/hirsel/hirsel-lsp"
   },
   {
-   "contents": "the Hirsel Direct confined starter generator `hirsel new --place` runs",
+   "contents": "the Hirsel confined starter generator `hirsel new --place` runs",
    "path": "libexec/hirsel/place-starter"
   },
   {
-   "contents": "the Hirsel Direct confined secret cryptography helper `hirsel secret` runs",
+   "contents": "the Hirsel confined secret cryptography helper `hirsel secret` runs",
    "path": "libexec/hirsel/secret-tool"
   },
   {

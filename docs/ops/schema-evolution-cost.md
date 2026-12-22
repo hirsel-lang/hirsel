@@ -4,7 +4,7 @@ What an evolution that rewrites a table costs before and at its cut. An `evolve`
 
 ## Measured
 
-Taken on 2026-12-01 on an AMD EPYC 7401P host (48 threads, NVMe) with the build executor drained and load1 below 1. The table is `u64 -> u64` with one `Many` index on the value, in a Directory store. The probe's compiler was that day's release CLI from the Rust tree, now kept read-only at `archive/rust-reference`, and the probe was built with `hirsel build --release --backend llvm`. Each cell ran once.
+Taken on 2026-12-01 on an AMD EPYC 7401P host (48 threads, NVMe) with the build executor drained and load1 below 1. The table is `u64 -> u64` with one `Many` index on the value, in a Directory store. The probe's compiler was that day's release CLI from the Rust tree, now kept read-only at `archive/rust-reference`, and the probe was built with `hirsel build --release --backend llvm` <!-- doc-ref: historical -->. Each cell ran once.
 
 Hosted prepared path, 1M rows (seconds):
 

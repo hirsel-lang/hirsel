@@ -1458,7 +1458,7 @@ configuration.
 
 `SERVER` is a package or workspace directory (defaulting to the current directory) or an
 explicit `.hirsel` App file ([APP-2](app.md#app-2-discovery-and-selection)).
-The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`, `--backend`,
+The loop also accepts `--set build.root_limit=BYTES` and the build options `--grant`, `--dir`,
 `--libraries`, `--runtime` and `--source-core`, and passes arguments after `--`
 to the place. [`--set host.compiler.retired_code_bytes=BYTES`](../launch-settings.md#host-compiler-retired-code-bytes)
 sets the pack host's retirement budget. When the selection includes a hosted Place
@@ -5327,7 +5327,7 @@ This service runs on Linux.
 `hirsel launcher run IMAGE -- --hirsel-compiler-settings=FILE` bounds the grant. `FILE` is the
 absolute path of a `registry.Settings` document. Its [`host.registry.check`](../operator-settings.md#host-registry-check-cpu-seconds)
 and [`host.compiler`](../operator-settings.md#host-compiler-workers) fields set the limits, and
-omitted fields take the defaults. The option counts only among the leading `--hirsel-` words,
+omitted fields take the defaults. The option counts only among the leading launcher options,
 once, and the program does not receive it. A program without a `Compiler` grant, a relative
 path, a second assignment, an unreadable file or a limit outside its range refuses before
 the program starts. Every other launch takes the defaults. A test's `Compiler` reads only the

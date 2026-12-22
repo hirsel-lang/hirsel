@@ -1,5 +1,5 @@
-// Direct AArch64 macOS 26 runtime members using checked libSystem imports only.
-// Direct arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
+// AArch64 macOS 26 runtime members using checked libSystem imports only.
+// Native arguments x0..x5, results x0 and x2, status x1. x28 is the budget.
 // Never emit raw svc instructions or touch x18 (Darwin platform register).
 // Static headers and grants live in the image-relative 16 KiB-aligned __DATA,__bss
 // zerofill region __hirsel_region[0..0x300000) (sealed PROT_READ before entry), and
@@ -251,7 +251,7 @@
     // Complement of remaining root memory credit (0 keeps the default 64 MiB).
     .quad 0
 
-// Wire PC is relative to the Direct text entry, tagged in bit 63.
+// Wire PC is relative to the native text entry, tagged in bit 63.
 // The allocation class describes aligned payload traffic, not RSS.
 .macro observe retire
     load_state x15

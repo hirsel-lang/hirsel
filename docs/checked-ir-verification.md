@@ -49,7 +49,7 @@ succeed:
 - Enabling `--evidence-def`<!-- doc-ref: external --> leaves the returned ELF executable byte-identical.
 - Any build, placement, verification, or selector failure returns a non-zero
   status with **no** `evidence` field.
-- Exported definitions carry the exact post-forwarding Direct `ir.Body` tables
+- Exported definitions carry the exact post-forwarding `ir.Body` tables
   consumed by x86-64 code generation, plus:
   - `signature`: parameter names, types, widths, signedness, word counts,
     `by_address`, `known_constants`, `waits`, `noalloc`, `entry_params`.
@@ -212,7 +212,7 @@ Every suggestion is treated as untrusted:
 
 ### Scope Limits
 
-- Executable properties cover the acyclic, callee-free unsigned scalar Direct IR
+- Executable properties cover the acyclic, callee-free unsigned scalar native IR
   fragment (`bool`, `u8`, `u16`, `u32`, `u64`, up to 16 extra frame arguments).
 - Stage 3 exact decision is capped at finite domains of at most 512 points.
 - Arbitrary higher-degree nonlinear identities beyond bounded multiplication
@@ -273,7 +273,7 @@ Every suggestion is treated as untrusted:
 ## Trusted Base
 
 What the proof checks:
-- Exact post-forwarding Direct IR decoded from `hirsel.evidence.v2` bound to the
+- Exact post-forwarding native IR decoded from `hirsel.evidence.v2` bound to the
   verified `C2 == C3` standalone image, shell, and sources digests.
 - Acyclicity, table/edge well-formedness, termination, and all-`u64` functional
   correctness under `CheckedIR.Eval`.
@@ -281,9 +281,9 @@ What the proof checks:
 
 What remains in the trusted computing base:
 - The Hirsel compiler faithfully emits the same post-forwarding `ir.Body` that
-  Direct lowers to machine code (cross-checked by `member.code_sha256` and
+  the compiler lowers to machine code (cross-checked by `member.code_sha256` and
   compiled boundary execution tests).
-- Direct x86-64 code generation implements `CheckedIR.Eval` unsigned scalar
+- x86-64 code generation implements `CheckedIR.Eval` unsigned scalar
   semantics.
 - `load_checked_evidence` reads the JSON file produced by the resident compiler
   and runs `CheckedIR.Decode.decodeEvidence` during elaboration.
@@ -292,7 +292,7 @@ What remains in the trusted computing base:
 ## Workspace Packages
 
 `verify_cli.py` builds a member of a workspace other than the compiler (for
-example `core/programs/store`) with the verified producer from its Direct
+example `core/programs/store`) with the verified producer from its native
 capture: the driver's two `capture-paths --production` rounds (manifests, then
 sources), `hirsel.lock` when the first round lists no paths, `@store/<root>`
 keys from `core/vendor/<2>/<62>` (the compiler binds each by identity), std@1 when the

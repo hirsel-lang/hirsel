@@ -3,14 +3,13 @@
 Use `hirsel prof` to sample a running Hirsel program and attribute samples to definitions.
 This chapter specifies the sampler, the profile file and the queries it supports.
 
-The standalone compiler uses Direct for development and release. Direct always
-applies its optimizations. The LLVM and Cranelift unwind, symbol and remark
-descriptions below apply to images produced by those engines. Direct
-accepts neither engine.
+The compiler always applies its optimizations. The LLVM and Cranelift unwind, symbol and remark
+descriptions below apply to images produced by those retired
+engines.
 
 ## Native unwind information
 
-Direct describes the frame of every compiled function that keeps the standard frame:
+The compiler describes the frame of every compiled function that keeps the standard frame:
 `.eh_frame` records in x86-64 and AArch64 ELF executables, and `__TEXT,__eh_frame`
 records in the arm64 macOS object it hands to the linker. Each record holds from the
 first instruction to the last, including the prologue and every return. The process entry
@@ -162,7 +161,7 @@ than CLI flags. The executable receives only the arguments after `--`.
 The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`,
-`--tasks`, `--backend` and `--record` as unknown options, and refuses other `--set` keys
+`--tasks` and `--record` as unknown options, and refuses other `--set` keys
 such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
@@ -308,7 +307,7 @@ that follows the thread across CPUs.
 
 ### Rolling capture
 
-Rolling capture requires a task-profiling runtime. Direct's `hirsel prof run`
+Rolling capture requires a task-profiling runtime. The native `hirsel prof run`
 cannot start a rolling capture and refuses `--tasks` and
 `--set host.prof.recorder_bytes=...`. On a kit that supports task profiling,
 the recorder keeps recent task and join history so an operator can save it
@@ -553,7 +552,7 @@ Charges, slack and budgets depend on one replay worker owning region tails
 and observing the order of payer credits. Live workers can change both
 concurrently, and forcing them to run serially would change scheduling.
 
-`prof run --mem` profiles a live process with sampling only; Direct's `prof run`
+`prof run --mem` profiles a live process with sampling only; the native `prof run`
 accepts only bare `--mem` (refusing `--mem=exact` with
 `unknown capture option --mem=exact`), while a capture job requesting exact
 memory without replay refuses and names replay. Each worker has its own sampler with the same
@@ -730,7 +729,7 @@ The linked image's debug product binds the remarks to the current source
 coordinates and carries them into the profile even when the line gets no
 CPU samples.
 
-A Direct `hirsel build --report-frames` on Linux also writes the image's
+A native `hirsel build --report-frames` on Linux also writes the image's
 detached debug file at `.build-id/XX/REST.debug` in the output directory. The
 executable is byte-identical to one built without the flag. The file's
 `.debug_hirsel_remarks` rows sit at each definition's declaration.
@@ -738,7 +737,7 @@ executable is byte-identical to one built without the flag. The file's
 `missed`, with a reason when it was missed. `direct_cost` rows count, per
 definition, `alloc`, `rc` and `copy` runtime calls, `cleanup` drops and frees,
 `spill`, `reload` and `register_copy` instructions, and `compare_chain` for each
-switch of at least 8 arms, which Direct lowers to sequential compares. Every row's
+switch of at least 8 arms, which the compiler lowers to sequential compares. Every row's
 details carry `"evidence": "static"`: these count emitted sites, not executions.
 CPU samples from `prof run` or `prof attach --debug` show how hot those sites are, and
 `prof replay --mem=exact` counts allocations exactly on a recording-capable kit. The profiler takes the
@@ -775,7 +774,7 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 ## Task, host-stack and I/O observations
 
-Direct's `hirsel prof run` refuses `--tasks` and does not capture task
+The native `hirsel prof run` refuses `--tasks` and does not capture task
 observations. On a kit with a task-profiling runtime, task profiling records
 task lifetimes, state and dispatch intervals, measured wakes,
 host-stack intervals and provider I/O operations. A task row has a
@@ -1117,7 +1116,7 @@ Keep this representation out of persistent data and external interfaces.
 
 ## Tape replay
 
-Direct cannot replay tapes. On a recording-capable kit,
+Hirsel cannot replay tapes. On a recording-capable kit,
 `hirsel prof replay --tape TAPE` executes the tape serially with the combined
 profiling and recording runtime. `--tasks` captures runtime task observations.
 For an executable built with `--inputs MANIFEST --entry DEFINITION`, pass the

@@ -91,7 +91,7 @@ the failure status when `main` fails. A refused module exits 65 with `line:colum
 <reason>` on standard error.
 
 The internal `native-object` mode emits one Linux x86-64 ELF entry object for
-registered Direct layout. It takes grants before any `name:bytes` source units.
+registered native layout. It takes grants before any `name:bytes` source units.
 For example, `native-object --dir work --grant 'Env=BUILD_*,LANG' --grant
 ReadOnlyDir=input` matches `main(work: Dir, e: Env, input: Dir)`. Each grant
 matches the next parameter in declaration order, skipping streams and `Args`.
@@ -100,7 +100,7 @@ are embedded in the read-only literal pool. Relative roots resolve at process
 startup. No host variables or file contents are captured at compilation.
 
 The entry wrapper receives the original argument block. Each stream uses zero
-words. Each remaining parameter uses one word in Direct argument order.
+words. Each remaining parameter uses one word in native argument order.
 A directory word holds a descriptor and its read-only bit. A file word holds
 a descriptor and read/write bits, so zero denotes a moved value. Directory
 descriptors and immutable environment snapshots live until process exit.
@@ -111,7 +111,7 @@ A `ReadOnlyDirView` or `DirView` grant sends every directory parameter through t
 registry. The launch block then holds one slot per directory, and each parameter row
 names its slot by position.
 
-Standalone Direct objects without that grant have no run-local directory registry. They
+Standalone native objects without that grant have no run-local directory registry. They
 refuse emission of `host.restrict`, `host.open_regular`,
 `host.classify_executable`, `host.read_link`, `host.create_executable` and
 `host.create_link`. The checker still verifies the argument, result and waiting

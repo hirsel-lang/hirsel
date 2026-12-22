@@ -210,10 +210,10 @@ def wait_load(limit_s=WAIT_LOAD_S):
         time.sleep(10)
 
 
-def native_build(compiler, runtime, inputs, entry, backend, store, output, *, limit, release=False,
+def native_build(compiler, runtime, inputs, entry, store, output, *, limit, release=False,
                  grants=(), directory=None, cc=None, cwd=None, progress=None):
     command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs), '--entry', entry,
-               '--backend', backend, '--runtime', str(runtime), '--store', str(store),
+               '--runtime', str(runtime), '--store', str(store),
                '--json', '--set', f'build.root_limit={limit}', '-o', str(output)]
     if release:
         command.append('--release')

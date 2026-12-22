@@ -73,7 +73,7 @@ signs the 47-byte pack message and checks refusals. The Depot record
 verifier continues to require Ed25519. The tests establish functional
 conformance on those vectors. Side-channel review and certification are separate.
 
-See [private Direct fault shells](private-faults/README.md) for the Store crash and disk fault fixtures.
+See [private fault shells](private-faults/README.md) for the Store crash and disk fault fixtures.
 
 ## Runtime build and test driver
 
@@ -234,7 +234,7 @@ steps on the saved perf stack using prof-image, from `crc_reflected` through
 
 [hirsel_rt.h](include/hirsel_rt.h) declares the consumer surface, including
 the TLS pump callback ABI.
-The [Direct TLS test](tests/driver/tls.hirsel) runs both Hirsel peers.
+The [TLS test](tests/driver/tls.hirsel) runs both Hirsel peers.
 The [pump](hirsel-rt-tls/reactor.hirsel) owns one outstanding token per
 stream. It drains pending output, submits sends and receives, retains input
 suffixes and rejects EOF without a TLS close. Keep the stream, socket, spans
@@ -282,7 +282,7 @@ reconstructs the final cell and digest from the HTB file.
 [grants.c](tests/grants.c) exercises the live launch ABI. To run the static
 checks and tape reader without the cgroup, TLS and profiler suite, use
 the following command. Use `static` in place of `parity` for static checks alone.
-The optional second argument is the Direct fixture described below.
+The optional second argument is the native fixture described below.
 
 ```sh
 "$runner/host" "$runner/driver" parity "$out"
@@ -305,7 +305,7 @@ The profiler's `tests/laws.hirsel` is a static test entry exercised by
 the [native test driver](hirsel-native-tests/README.md) in `profile` mode,
 outside the checked law count.
 
-## Direct linker cutover
+## Native linker cutover
 
 The archive exports `hirsel_core_os_run`, `hirsel_core_host_io`,
 `hirsel_core_secret_wrap` and the aggregate-return capability entry
@@ -314,7 +314,7 @@ The host primitives use `hirsel_core_host_sys_listen`,
 `hirsel_core_host_sys_connect` and `hirsel_core_host_clock_gettime`.
 The [header](include/hirsel_rt.h) supplies the result and callback layouts.
 
-Pass the Linux x86-64 Direct fixture as the optional fourth argument of
+Pass the Linux x86-64 native fixture as the optional fourth argument of
 [unified](tests/driver/unified.hirsel). The 16-import object expects a Secret
 named `kek` from `file:demo.key` with the `wrap` policy. The driver runs it
 with a private synthetic source and requires exit 0. It also checks exit

@@ -56,7 +56,7 @@ at the minimum subnormal. The unsuffixed operations use binary64. Their
 
 ### Full-range reduction
 
-Direct trig uses the same quadrant and two-part remainder at both widths.
+Native trig uses the same quadrant and two-part remainder at both widths.
 Binary32 inputs widen exactly. Small inputs go straight to the kernel.
 Near the first four quadrants the reducer subtracts split multiples of π/2.
 The libm medium reducer takes a second or third split when cancellation

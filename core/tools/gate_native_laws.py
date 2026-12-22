@@ -124,12 +124,12 @@ def direct_results(root, compiler, work, contracts, timeout, profile, wrappers):
                 yield original[client], entry, results[entry], None
 
 
-def ffi_laws(args, root, backend):
+def ffi_laws(args, root):
     grant = 'Foreign=hirsel.ai/ffi_laws@1/laws/Laws'
     with tempfile.TemporaryDirectory(prefix='hirsel-ffi-laws-') as store:
         fixture = Path(store) / 'core/programs/ffi_laws'
         shutil.copytree(root / 'core/programs/ffi_laws', fixture)
-        native = ['--backend', backend, '--grant', grant]
+        native = ['--grant', grant]
         compiler = str(args.compiler.resolve())
         command = [compiler, 'test', '.', '--all', *native, '--grant', 'Tasks',
                    '--test-timeout', '20', '--test-cache', 'test-cache', '--json']
@@ -179,7 +179,6 @@ def main():
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--record-runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_RECORD_ARCHIVE'))
     parser.add_argument('--cc', type=Path)
-    parser.add_argument('--backend', action='append', choices=['direct'])
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--filter', action='append', default=[])
     parser.add_argument('--shard', type=parse_shard, default=(1, 1),
@@ -187,7 +186,7 @@ def main():
     parser.add_argument('--test-threads', type=int, choices=[1], default=1)
     args = parser.parse_args()
     os.environ['HIRSEL_BIN'] = str(args.compiler.resolve())
-    engines = args.backend or ['direct']
+    engines = ['direct']
 
     class Laws(unittest.TestCase):
         def test_every_native_runnable_law(self):
@@ -204,7 +203,7 @@ def main():
             if include_ffi:
                 for engine in engines:
                     with self.subTest(engine=engine, suite='ffi_laws'):
-                        ffi += ffi_laws(args, root, engine)
+                        ffi += ffi_laws(args, root)
             findings = [f"{row['engine']} {row['file']}:{row['line']} {row['test']}: {row['cause']}"
                         for row in rows if row['applicable'] and not row['passed']]
             print(f"native laws: {ffi + sum(row['applicable'] and row['passed'] for row in rows)} passed, "

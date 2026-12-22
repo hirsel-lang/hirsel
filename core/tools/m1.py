@@ -308,7 +308,7 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                 path = entry['package']
                 entry_path = f"local/{path['name']}@{path['version']}/{entry['module']}/{entry['function']}"
                 command = [str(compiler), 'build', path['name'], '--entry', entry_path,
-                           '--backend', engine, *grants, '--json', '-o', binary.name]
+                           *grants, '--json', '-o', binary.name]
                 command.extend(['--set', 'build.root_limit=67108864'])
                 if release:
                     command.append('--release')
@@ -483,7 +483,7 @@ def darwin_links(compiler, runtime, engines, root, store, packages, cc=None, deb
         for engine in engines:
             command = [str(compiler), 'test', '--all', str(directory), '--link-only', '--json',
                        '--libraries', str(root / 'core'), '--target', DARWIN_TARGET,
-                       '--backend', engine, '--runtime', str(runtime),
+                       '--runtime', str(runtime),
                        '--store', str(store / package / engine), *grants]
             if cc:
                 command.extend(['--cc', str(cc)])
@@ -531,7 +531,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
     parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
-    parser.add_argument('--backend', choices=['direct'], default='direct')
     parser.add_argument('--manifest', type=Path, default=ROOT / 'core/programs/m1/manifest.json')
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--store', type=Path)
@@ -563,7 +562,7 @@ def main():
         case_timeouts[name] = float(seconds)
         if case_timeouts[name] <= 0:
             parser.error('--timeout-case needs a positive duration')
-    engines = [args.backend]
+    engines = ['direct']
     with tempfile.TemporaryDirectory(prefix='hirsel-m1-store-') as store:
         store = args.store.resolve() if args.store else Path(store)
         cc = args.cc.resolve() if args.cc else None

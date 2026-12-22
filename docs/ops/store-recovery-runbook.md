@@ -4,7 +4,7 @@ Quiesce new writes through the serving owner before changing production routing.
 
 If the release panicked, preserve its raw panic log, executable and detached debug data with the recovery evidence. Run [`hirsel prof symbolize PANIC-LOG IMAGE`](../building.md#symbolize-a-runtime-panic) offline against that exact executable.
 
-Direct cannot capture a tape: `hirsel tape capture` exits 75. If a tape already exists, keep it with its assembly pin and check it offline with `hirsel tape verify TAPE`. Treat it as [credential-bearing](../recording.md#credentials).
+Hirsel cannot capture a tape: `hirsel tape capture` exits 75. If a tape already exists, keep it with its assembly pin and check it offline with `hirsel tape verify TAPE`. Treat it as [credential-bearing](../recording.md#credentials).
 
 | Case | Evidence and action |
 | --- | --- |
