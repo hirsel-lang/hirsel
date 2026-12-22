@@ -1,0 +1,1951 @@
+// The count/symbol walk reads only the bits it needs,
+// so a push caller can discard all consumed bytes between calls.
+pub type Format: key = Raw | Zlib | Gzip
+
+pub type FlateError: key =
+    Truncated
+    | Corrupt(u64)
+    | Header
+    | Checksum
+    | TooLarge
+    | TrailingData(u64)
+
+pub type Error = Data(FlateError)
+
+pub type Step {
+    consumed: u64,
+    produced: u64,
+    stop: Stop
+}
+
+type Phase: send =
+    Start
+    | GzipHeader(u64, u8)
+    | ExtraLength(u8)
+    | ExtraHigh(u8, u64)
+    | Extra(u8, u64)
+    | Text(u8, u8)
+    | HeaderCheck
+    | Block
+    | StoredHeader
+    | Stored(u64)
+    | DynamicHeader
+    | CodeLengths(u64, u64, u64, u64)
+    | Lengths(u64, u64, u64)
+    | Fixed
+    | Dynamic
+    | Trailer
+    | GzipSize
+    | End
+
+/// Why a step returned: the decoder needs more input, needs output room
+/// (the sink's spare capacity is the step's window), or reached the stream's end.
+pub type Stop: key = NeedInput | NeedOutput | Done
+
+// A unit reads tentatively at `used`. On input exhaustion the loaded
+// bytes remain in the reservoir and the next call retries the unit.
+type Bits: send {
+    data: u64,
+    count: u64,
+    used: u64,
+    at: u64,
+    offset: u64
+}
+
+pub opaque type Decoder: send {
+    format: Format,
+    phase: Phase,
+    fault: Option[FlateError],
+    bits: Bits,
+    window: Bytes,
+    tables: List[u16],
+    fast: List[u32],
+    size: u64,
+    max_distance: u64,
+    out_origin: u64,
+    one_shot: bool,
+    last: bool,
+    pending: u64,
+    distance: u64,
+    header_crc: u32,
+    crc: u32,
+    adler_a: u32,
+    adler_b: u32
+}
+
+const WINDOW: u64 = 32768
+
+const ORDER: Inline[u64, 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+// The shared length prefix is followed by canonical count/symbol tables for
+// the code-length, literal/length and distance alphabets. Slot zero of each
+// count table is the maximum code length. Counts occupy slots 1 through 15.
+const CODE_TABLE: u64 = 320
+
+const LITERAL_TABLE: u64 = 355
+
+const DISTANCE_TABLE: u64 = 659
+
+const TABLE_SIZE: u64 = 707
+
+fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
+    let mut window: Bytes = if one_shot {
+        list.new()
+    } else {
+        let mut w: Bytes = list.with_capacity(WINDOW)
+        list.fill(mut w, WINDOW, 0)
+        take w
+    }
+    let mut tables: List[u16] = list.with_capacity(TABLE_SIZE)
+    list.fill(mut tables, TABLE_SIZE, 0)
+    let mut fast: List[u32] = list.with_capacity(FAST_SIZE)
+    list.fill(mut fast, FAST_SIZE, 0)
+    Decoder(
+        format: format,
+        phase: Start(),
+        fault: None(),
+        bits: Bits(data: 0, count: 0, used: 0, at: 0, offset: 0),
+        window: take window,
+        tables: take tables,
+        fast: take fast,
+        size: 0,
+        max_distance: WINDOW,
+        out_origin: out_origin,
+        one_shot: one_shot,
+        last: false,
+        pending: 0,
+        distance: 0,
+        header_crc: 0,
+        crc: 0,
+        adler_a: 1,
+        adler_b: 0,
+    )
+}
+
+/// Start a raw, zlib or gzip decoder with an admitted window and tables.
+pub fn decoder(format: Format) -> Decoder {
+    decoder_with(format, false, 0)
+}
+
+fn read_bits(mut b: Bits, input: Bytes, n: u64) -> Result[u64, FlateError] noalloc {
+    while b.count < b.used + n {
+        if b.at == list.len(input) {
+            return Error(Truncated())
+        }
+        let byte: u64 = int.widen(input[b.at])
+        b.data = b.data | (byte << b.count)
+        b.count += 8
+        b.at += 1
+    }
+    let value = (b.data >> b.used) & ((1u64 << n) - 1)
+    b.used += n
+    Ok(value)
+}
+
+fn commit(mut b: Bits) noalloc {
+    b.data = b.data >> b.used
+    b.count -= b.used
+    b.used = 0
+}
+
+fn position(b: Bits) -> u64 noalloc {
+    b.offset + b.at - (b.count - b.used) / 8
+}
+
+fn unit_offset(b: Bits) -> u64 noalloc {
+    b.offset + b.at - (b.count + 7) / 8
+}
+
+// Index the static tables through the borrowed expression. Binding the
+// view to a local can materialize a charged owner inside a zero-byte step.
+const REV8: FrozenBytes =
+    b"\x00\x80\x40\xc0\x20\xa0\x60\xe0\x10\x90\x50\xd0\x30\xb0\x70\xf0\x08\x88\x48\xc8\x28\xa8\x68\xe8\x18\x98\x58\xd8\x38\xb8\x78\xf8\x04\x84\x44\xc4\x24\xa4\x64\xe4\x14\x94\x54\xd4\x34\xb4\x74\xf4\x0c\x8c\x4c\xcc\x2c\xac\x6c\xec\x1c\x9c\x5c\xdc\x3c\xbc\x7c\xfc\x02\x82\x42\xc2\x22\xa2\x62\xe2\x12\x92\x52\xd2\x32\xb2\x72\xf2\x0a\x8a\x4a\xca\x2a\xaa\x6a\xea\x1a\x9a\x5a\xda\x3a\xba\x7a\xfa\x06\x86\x46\xc6\x26\xa6\x66\xe6\x16\x96\x56\xd6\x36\xb6\x76\xf6\x0e\x8e\x4e\xce\x2e\xae\x6e\xee\x1e\x9e\x5e\xde\x3e\xbe\x7e\xfe\x01\x81\x41\xc1\x21\xa1\x61\xe1\x11\x91\x51\xd1\x31\xb1\x71\xf1\x09\x89\x49\xc9\x29\xa9\x69\xe9\x19\x99\x59\xd9\x39\xb9\x79\xf9\x05\x85\x45\xc5\x25\xa5\x65\xe5\x15\x95\x55\xd5\x35\xb5\x75\xf5\x0d\x8d\x4d\xcd\x2d\xad\x6d\xed\x1d\x9d\x5d\xdd\x3d\xbd\x7d\xfd\x03\x83\x43\xc3\x23\xa3\x63\xe3\x13\x93\x53\xd3\x33\xb3\x73\xf3\x0b\x8b\x4b\xcb\x2b\xab\x6b\xeb\x1b\x9b\x5b\xdb\x3b\xbb\x7b\xfb\x07\x87\x47\xc7\x27\xa7\x67\xe7\x17\x97\x57\xd7\x37\xb7\x77\xf7\x0f\x8f\x4f\xcf\x2f\xaf\x6f\xef\x1f\x9f\x5f\xdf\x3f\xbf\x7f\xff"
+
+fn reversed8(byte: u64) -> u64 noalloc {
+    int.widen(bytebuf.as_bytes(REV8)[byte & 255])
+}
+
+fn fixed_symbol(mut b: Bits, input: Bytes) -> Result[u64, FlateError] noalloc {
+    let first = reversed8(read_bits(mut b, input, 7)? << 1)
+    if first < 24 {
+        return Ok(first + 256)
+    }
+    let code = first * 2 + read_bits(mut b, input, 1)?
+    if code < 192 {
+        Ok(code - 48)
+    } else if code < 200 {
+        Ok(code + 88)
+    } else {
+        Ok(code * 2 + read_bits(mut b, input, 1)? - 256)
+    }
+}
+
+fn build_codes(mut tables: List[u16], root: u64, start: u64, n: u64) -> bool noalloc {
+    let mut count: Inline[u16, 16] = [0; 16]
+    let mut max: u64 = 0
+    for i in 0 .. n {
+        let length: u64 = int.widen(tables[start + i])
+        if length > 0 {
+            count[length] += 1
+            if length > max {
+                max = length
+            }
+        }
+    }
+    let mut left: u16 = 1
+    let mut offsets: Inline[u64, 16] = [0; 16]
+    let mut total: u64 = 0
+    for length in 1u64 .. 16 {
+        left *= 2
+        if count[length] > left {
+            return false
+        }
+        left -= count[length]
+        offsets[length] = total
+        total += int.widen(count[length])
+        tables[root + length] = count[length]
+    }
+    if max > 0 && left > 0 && !(max == 1 && count[1] == 1) {
+        return false
+    }
+    tables[root] = int.narrow(max)
+    for i in 0 .. n {
+        let length: u64 = int.widen(tables[start + i])
+        if length > 0 {
+            tables[root + 16 + offsets[length]] = int.narrow(i)
+            offsets[length] += 1
+        }
+    }
+    true
+}
+
+fn read_symbol(
+    mut b: Bits,
+    input: Bytes,
+    tables: List[u16],
+    root: u64,
+) -> Result[u64, FlateError] noalloc {
+    let max: u64 = int.widen(tables[root])
+    let mut code: u64 = 0
+    let mut first: u64 = 0
+    let mut index = root + 16
+    for length in 1 .. (max + 1) {
+        code = code * 2 + read_bits(mut b, input, 1)?
+        let count: u64 = int.widen(tables[root + length])
+        let next = first + count
+        if code < next {
+            return Ok(int.widen(tables[index + code - first]))
+        }
+        index += count
+        first = next * 2
+    }
+    Error(Corrupt(unit_offset(b)))
+}
+
+fn next_gzip_field(flags: u8, after: u8) -> Phase noalloc {
+    if after < 4 && flags & 4 != 0 {
+        ExtraLength(flags)
+    } else if after < 8 && flags & 8 != 0 {
+        Text(flags, 8)
+    } else if after < 16 && flags & 16 != 0 {
+        Text(flags, 16)
+    } else if flags & 2 != 0 {
+        HeaderCheck()
+    } else {
+        Block()
+    }
+}
+
+fn after_block(last: bool) -> Phase noalloc {
+    if last {
+        Trailer()
+    } else {
+        Block()
+    }
+}
+
+fn emit(mut d: Decoder, mut out: Bytes, byte: u8) {
+    let _ = list.push(mut out, byte)
+    if !d.one_shot {
+        d.window[d.size & (WINDOW - 1)] = byte
+    }
+    d.size += 1
+}
+
+fn match_byte(d: Decoder, out: Bytes) -> u8 noalloc {
+    if d.one_shot {
+        out[list.len(out) - d.distance]
+    } else {
+        d.window[(d.size - d.distance) & (WINDOW - 1)]
+    }
+}
+
+fn advance_symbols(
+    mut d: Decoder,
+    input: Bytes,
+    limit: u64,
+    mut out: Bytes,
+    fixed: bool,
+) -> Result[Option[Stop], FlateError] {
+    while d.pending > 0 {
+        if list.len(out) == limit {
+            return Ok(Some(NeedOutput()))
+        }
+        let byte = match_byte(d, out)
+        emit(mut d, mut out, byte)
+        d.pending -= 1
+    }
+    let symbol = if fixed {
+        fixed_symbol(mut d.bits, input)?
+    } else {
+        read_symbol(mut d.bits, input, d.tables, LITERAL_TABLE)?
+    }
+    if symbol < 256 {
+        if list.len(out) == limit {
+            d.bits.used = 0
+            return Ok(Some(NeedOutput()))
+        }
+        emit(mut d, mut out, int.narrow(symbol))
+    } else if symbol == 256 {
+        if d.last {
+            d.bits.used += (d.bits.count - d.bits.used) % 8
+        }
+        d.phase = after_block(d.last)
+    } else {
+        if symbol > 285 {
+            return Error(Corrupt(unit_offset(d.bits)))
+        }
+        let (base, extra) = length_base(symbol)
+        let length = if extra == 0 {
+            base
+        } else {
+            base + read_bits(mut d.bits, input, extra)?
+        }
+        let code = if fixed {
+            reversed8(read_bits(mut d.bits, input, 5)? << 3)
+        } else {
+            read_symbol(mut d.bits, input, d.tables, DISTANCE_TABLE)?
+        }
+        if code >= 30 {
+            return Error(Corrupt(unit_offset(d.bits)))
+        }
+        let distance = if code < 4 {
+            code + 1
+        } else {
+            let more = (code - 2) / 2
+            (((2 + (code & 1)) << more) + 1) + read_bits(mut d.bits, input, more)?
+        }
+        if distance > d.size || distance > d.max_distance {
+            return Error(Corrupt(unit_offset(d.bits)))
+        }
+        d.pending = length
+        d.distance = distance
+    }
+    commit(mut d.bits)
+    Ok(None())
+}
+
+fn advance(
+    mut d: Decoder,
+    input: Bytes,
+    limit: u64,
+    mut out: Bytes,
+) -> Result[Option[Stop], FlateError] {
+    let phase = d.phase
+    match phase {
+        Start() => {
+            match d.format {
+                Raw() => {
+                    d.phase = Block()
+                },
+                Zlib() => {
+                    let method = read_bits(mut d.bits, input, 8)?
+                    let flags = read_bits(mut d.bits, input, 8)?
+                    if method & 15 != 8
+                        || method >> 4 > 7
+                        || (method * 256 + flags) % 31 != 0
+                        || flags & 32 != 0 {
+                        return Error(Header())
+                    }
+                    d.max_distance = 256u64 << (method >> 4)
+                    d.phase = Block()
+                    commit(mut d.bits)
+                },
+                Gzip() => {
+                    if d.bits.count == 0 && d.bits.used == 0 && d.bits.at + 10 <= list.len(input) {
+                        let p = d.bits.at
+                        let flags = input[p + 3]
+                        if input[p] != 31
+                            || input[p + 1] != 139
+                            || input[p + 2] != 8
+                            || flags & 224 != 0 {
+                            return Error(Header())
+                        }
+                        if flags & 2 != 0 {
+                            d.header_crc = crc32.update(d.header_crc, input, p, p + 10)
+                        }
+                        d.bits.at = p + 10
+                        d.phase = next_gzip_field(flags, 0)
+                    } else {
+                        d.phase = GzipHeader(0, 0)
+                    }
+                },
+            }
+        },
+        GzipHeader(at, flags) => {
+            let first = d.bits.at
+            let byte: u8 = int.narrow(read_bits(mut d.bits, input, 8)?)
+            if (at == 0 && byte != 31)
+                || (at == 1 && byte != 139)
+                || (at == 2 && byte != 8)
+                || (at == 3 && byte & 224 != 0) {
+                return Error(Header())
+            }
+            d.header_crc = crc32.update(d.header_crc, input, first, d.bits.at)
+            commit(mut d.bits)
+            let next_flags = if at == 3 {
+                byte
+            } else {
+                flags
+            }
+            d.phase = if at == 9 {
+                next_gzip_field(next_flags, 0)
+            } else {
+                GzipHeader(at + 1, next_flags)
+            }
+        },
+        ExtraLength(flags) => {
+            // Checksum each header byte as it enters the reservoir, including
+            // the first length byte when a later call supplies the second.
+            let at = d.bits.at
+            let length = read_bits(mut d.bits, input, 8)?
+            d.header_crc = crc32.update(d.header_crc, input, at, d.bits.at)
+            commit(mut d.bits)
+            d.phase = ExtraHigh(flags, length)
+        },
+        ExtraHigh(flags, low) => {
+            let at = d.bits.at
+            let high = read_bits(mut d.bits, input, 8)?
+            d.header_crc = crc32.update(d.header_crc, input, at, d.bits.at)
+            commit(mut d.bits)
+            d.phase = Extra(flags, low + high * 256)
+        },
+        Extra(flags, left) => {
+            let at = d.bits.at
+            let have = list.len(input) - at
+            let n = if left < have {
+                left
+            } else {
+                have
+            }
+            d.bits.at += n
+            d.header_crc = crc32.update(d.header_crc, input, at, d.bits.at)
+            if n != left {
+                d.phase = Extra(flags, left - n)
+                return Ok(Some(NeedInput()))
+            }
+            d.phase = next_gzip_field(flags, 4)
+        },
+        Text(flags, field) => {
+            let at = d.bits.at
+            let mut found = false
+            while d.bits.at < list.len(input) && !found {
+                found = input[d.bits.at] == 0
+                d.bits.at += 1
+            }
+            d.header_crc = crc32.update(d.header_crc, input, at, d.bits.at)
+            if !found {
+                return Ok(Some(NeedInput()))
+            }
+            d.phase = next_gzip_field(flags, field)
+        },
+        HeaderCheck() => {
+            let stored = read_bits(mut d.bits, input, 16)?
+            let expected: u64 = int.widen(d.header_crc & 65535)
+            if stored != expected {
+                return Error(Header())
+            }
+            commit(mut d.bits)
+            d.phase = Block()
+        },
+        DynamicHeader() => {
+            let header = read_bits(mut d.bits, input, 14)?
+            let nlit = (header & 31) + 257
+            let ndist = ((header >> 5) & 31) + 1
+            // RFC 1951 3.2.7 allows 257..286 literal/length and 1..30 distance codes
+            // (zlib inflate.c refuses nlen > 286 || ndist > 30).
+            if nlit > 286 || ndist > 30 {
+                return Error(Corrupt(unit_offset(d.bits)))
+            }
+            for i in 0u64 .. 19 {
+                d.tables[i] = 0
+            }
+            d.phase = CodeLengths(nlit, ndist, (header >> 10) + 4, 0)
+            commit(mut d.bits)
+        },
+        CodeLengths(nlit, ndist, nclen, at) => {
+            let mut cur = at
+            while cur < nclen {
+                match read_bits(mut d.bits, input, 3) {
+                    Ok(v) => {
+                        d.tables[ORDER[cur]] = int.narrow(v)
+                        cur += 1
+                        if cur == nclen {
+                            if !build_codes(mut d.tables, CODE_TABLE, 0, 19) {
+                                return Error(Corrupt(unit_offset(d.bits)))
+                            }
+                            build_code_fast(mut d.fast, d.tables, CODE_TABLE)
+                            d.phase = Lengths(nlit, ndist, 0)
+                            commit(mut d.bits)
+                        } else {
+                            commit(mut d.bits)
+                        }
+                    },
+                    Error(err) => {
+                        d.phase = CodeLengths(nlit, ndist, nclen, cur)
+                        return Error(err)
+                    },
+                }
+            }
+        },
+        Lengths(nlit, ndist, at) => {
+            let total = nlit + ndist
+            let mut cur = at
+            let in_end = list.len(input)
+            if d.bits.used == 0 && d.bits.count <= 7 && d.bits.at + 8 <= in_end {
+                let mut b_at = d.bits.at
+                let mut b_data = d.bits.data
+                let mut b_count = d.bits.count
+                while cur < total {
+                    if b_count < 16 {
+                        if b_at + 8 > in_end {
+                            break
+                        }
+                        let word: u64 = list.word_le(input, b_at)
+                        b_data = b_data | (word << b_count)
+                        b_at += (63 - b_count) >> 3
+                        b_count = b_count | 56
+                    }
+                    let entry: u64 = int.widen(d.fast[b_data & 127])
+                    if entry == 0 {
+                        break
+                    }
+                    let code_len = entry & 15
+                    let sym = entry >> 4
+                    if sym < 16 {
+                        d.tables[cur] = int.narrow(sym)
+                        cur += 1
+                        b_data = b_data >> code_len
+                        b_count -= code_len
+                    } else if sym == 16 {
+                        if cur == 0 {
+                            break
+                        }
+                        let rep = ((b_data >> code_len) & 3) + 3
+                        if cur + rep > total {
+                            break
+                        }
+                        let prev = d.tables[cur - 1]
+                        list.fill_slice(mut d.tables, cur, rep, prev)
+                        cur += rep
+                        b_data = b_data >> (code_len + 2)
+                        b_count -= code_len + 2
+                    } else if sym == 17 {
+                        let rep = ((b_data >> code_len) & 7) + 3
+                        if cur + rep > total {
+                            break
+                        }
+                        list.fill_slice(mut d.tables, cur, rep, 0u16)
+                        cur += rep
+                        b_data = b_data >> (code_len + 3)
+                        b_count -= code_len + 3
+                    } else {
+                        let rep = ((b_data >> code_len) & 127) + 11
+                        if cur + rep > total {
+                            break
+                        }
+                        list.fill_slice(mut d.tables, cur, rep, 0u16)
+                        cur += rep
+                        b_data = b_data >> (code_len + 7)
+                        b_count -= code_len + 7
+                    }
+                }
+                let back = b_count / 8
+                b_count -= back * 8
+                d.bits.at = b_at - back
+                d.bits.count = b_count
+                d.bits.data = b_data & ((1u64 << b_count) - 1)
+                if cur == total {
+                    if d.tables[256] == 0
+                        || !build_codes(mut d.tables, LITERAL_TABLE, 0, nlit)
+                        || !build_codes(mut d.tables, DISTANCE_TABLE, nlit, ndist) {
+                        return Error(Corrupt(unit_offset(d.bits)))
+                    }
+                    build_fast_table(
+                        mut d.fast,
+                        d.tables,
+                        LITERAL_TABLE,
+                        LIT_FAST_OFF,
+                        LIT_ROOT,
+                        true,
+                    )
+                    build_fast_table(
+                        mut d.fast,
+                        d.tables,
+                        DISTANCE_TABLE,
+                        DIST_FAST_OFF,
+                        DIST_ROOT,
+                        false,
+                    )
+                    d.phase = Dynamic()
+                    return Ok(None())
+                }
+                d.phase = Lengths(nlit, ndist, cur)
+            }
+            let symbol = read_symbol(mut d.bits, input, d.tables, CODE_TABLE)?
+            let (count, value) = if symbol < 16 {
+                let length: u16 = int.narrow(symbol)
+                (1u64, length)
+            } else if symbol == 16 {
+                if cur == 0 {
+                    return Error(Corrupt(unit_offset(d.bits)))
+                }
+                (read_bits(mut d.bits, input, 2)? + 3, d.tables[cur - 1])
+            } else if symbol == 17 {
+                (read_bits(mut d.bits, input, 3)? + 3, 0u16)
+            } else {
+                (read_bits(mut d.bits, input, 7)? + 11, 0u16)
+            }
+            let end = cur + count
+            if end > total {
+                return Error(Corrupt(unit_offset(d.bits)))
+            }
+            for i in cur .. end {
+                d.tables[i] = value
+            }
+            if end == total {
+                if d.tables[256] == 0
+                    || !build_codes(mut d.tables, LITERAL_TABLE, 0, nlit)
+                    || !build_codes(mut d.tables, DISTANCE_TABLE, nlit, ndist) {
+                    return Error(Corrupt(unit_offset(d.bits)))
+                }
+                build_fast_table(mut d.fast, d.tables, LITERAL_TABLE, LIT_FAST_OFF, LIT_ROOT, true)
+                build_fast_table(
+                    mut d.fast,
+                    d.tables,
+                    DISTANCE_TABLE,
+                    DIST_FAST_OFF,
+                    DIST_ROOT,
+                    false,
+                )
+                d.phase = Dynamic()
+            } else {
+                d.phase = Lengths(nlit, ndist, end)
+            }
+            commit(mut d.bits)
+        },
+        Block() => {
+            let header = read_bits(mut d.bits, input, 3)?
+            d.last = header & 1 != 0
+            let kind = header >> 1
+            if kind == 0 {
+                d.bits.used += (d.bits.count - d.bits.used) % 8
+                d.phase = StoredHeader()
+            } else if kind == 1 {
+                build_fixed_fast(mut d.fast)
+                d.phase = Fixed()
+            } else if kind == 2 {
+                d.phase = DynamicHeader()
+            } else {
+                return Error(Corrupt(unit_offset(d.bits)))
+            }
+            commit(mut d.bits)
+        },
+        StoredHeader() => {
+            let length = read_bits(mut d.bits, input, 16)?
+            let check = read_bits(mut d.bits, input, 16)?
+            if length ^ check != 65535 {
+                return Error(Corrupt(unit_offset(d.bits)))
+            }
+            commit(mut d.bits)
+            d.phase = Stored(length)
+        },
+        Stored(left) => {
+            let avail_in = list.len(input) - d.bits.at
+            let avail_out = limit - list.len(out)
+            let n = order.min(left, order.min(avail_in, avail_out))
+            if n > 0 {
+                let start_out = list.len(out)
+                let _ = list.append(mut out, list.slice(input, d.bits.at, d.bits.at + n))
+                if !d.one_shot {
+                    sync_window(mut d.window, d.size, out, start_out, n)
+                }
+                d.bits.at += n
+                d.size += n
+            }
+            let remaining = left - n
+            if remaining == 0 {
+                d.phase = after_block(d.last)
+            } else {
+                d.phase = Stored(remaining)
+                if list.len(out) == limit {
+                    return Ok(Some(NeedOutput()))
+                } else {
+                    return Ok(Some(NeedInput()))
+                }
+            }
+        },
+        Fixed() => return advance_symbols(mut d, input, limit, mut out, true),
+        Dynamic() => return advance_symbols(mut d, input, limit, mut out, false),
+        Trailer() => {
+            match d.format {
+                Raw() => (),
+                Zlib() => {
+                    let wire = read_bits(mut d.bits, input, 32)?
+                    let expected = (d.adler_a & 255) << 24
+                        | (d.adler_a >> 8) << 16
+                        | (d.adler_b & 255) << 8
+                        | (d.adler_b >> 8)
+                    let expected64: u64 = int.widen(expected)
+                    if wire != expected64 {
+                        return Error(Checksum())
+                    }
+                },
+                Gzip() => {
+                    let wire = read_bits(mut d.bits, input, 32)?
+                    let crc: u64 = int.widen(d.crc)
+                    // Commit the CRC separately so the reservoir never
+                    // needs to shift a word by its full width.
+                    if wire != crc {
+                        return Error(Checksum())
+                    }
+                    d.phase = GzipSize()
+                    commit(mut d.bits)
+                    return Ok(None())
+                },
+            }
+            commit(mut d.bits)
+            d.phase = End()
+            return Ok(Some(Done()))
+        },
+        GzipSize() => {
+            let size = read_bits(mut d.bits, input, 32)?
+            if size != d.size & 0xffffffff {
+                return Error(Checksum())
+            }
+            commit(mut d.bits)
+            d.phase = End()
+            return Ok(Some(Done()))
+        },
+        End() => return Ok(Some(Done())),
+    }
+    Ok(None())
+}
+
+fn checksum(mut d: Decoder, out: Bytes, lo: u64) noalloc {
+    let hi = list.len(out)
+    match d.format {
+        Raw() => (),
+        Zlib() => adler(mut d.adler_a, mut d.adler_b, out, lo, hi),
+        Gzip() => {
+            d.crc = crc32.update(d.crc, out, lo, hi)
+        },
+    }
+}
+
+fn run(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) -> Result[Stop, FlateError] {
+    let mut checked = list.len(out)
+    // A burst pays for its entry and exit only over a few symbols, so a
+    // short slice keeps to the careful path and pays one test per unit.
+    let roomy = list.len(input) >= 32
+    while true {
+        if let Trailer() = d.phase {
+            checksum(mut d, out, checked)
+            checked = list.len(out)
+        }
+        if roomy {
+            bulk(mut d, input, limit, mut out)
+        }
+        match advance(mut d, input, limit, mut out) {
+            Ok(None()) => (),
+            Ok(Some(stop)) => {
+                checksum(mut d, out, checked)
+                return Ok(stop)
+            },
+            Error(Truncated()) => {
+                d.bits.used = 0
+                checksum(mut d, out, checked)
+                return Ok(NeedInput())
+            },
+            Error(error) => {
+                d.fault = Some(error)
+                d.window = list.new()
+                d.tables = list.new()
+                d.fast = list.new()
+                return Error(error)
+            },
+        }
+    }
+    Ok(NeedInput())
+}
+
+/// Append decoded bytes into the spare capacity of out. Reports the end of
+/// one stream, leaving any following bytes unconsumed. Alloc: none.
+pub fn decode_step(
+    mut d: Decoder,
+    mut out: Bytes,
+    input: Bytes,
+    lo: u64,
+    hi: u64,
+) -> Result[Step, FlateError] {
+    decode_step_bounded(mut d, mut out, input, lo, hi, 0xffffffffffffffff)
+}
+
+/// Append at most max bytes. TooLarge means the stream needs another output
+/// byte at that bound, even if the caller's physical capacity is also full.
+pub fn decode_step_bounded(
+    mut d: Decoder,
+    mut out: Bytes,
+    input: Bytes,
+    lo: u64,
+    hi: u64,
+    max: u64,
+) -> Result[Step, FlateError] {
+    if let Some(error) = d.fault {
+        return Error(error)
+    }
+    let slice = list.slice(input, lo, hi)
+    let start = list.len(out)
+    let spare = list.capacity(out) - start
+    let limit = start + order.min(spare, max)
+    let stop = run(mut d, slice, limit, mut out)?
+    let consumed = d.bits.at
+    d.bits.offset += consumed
+    d.bits.at = 0
+    if let NeedOutput() = stop {
+        if max <= spare {
+            return Error(TooLarge())
+        }
+    }
+    Ok(Step(consumed: consumed, produced: list.len(out) - start, stop: stop))
+}
+
+/// Start another member after decode_step reaches a stream boundary.
+pub fn next_member(mut d: Decoder) noalloc {
+    if let End() = d.phase {
+        d.phase = Start()
+        d.bits = Bits(data: 0, count: 0, used: 0, at: 0, offset: 0)
+        d.size = 0
+        d.max_distance = WINDOW
+        d.last = false
+        d.header_crc = 0
+        d.crc = 0
+        d.adler_a = 1
+        d.adler_b = 0
+    }
+}
+
+/// Decode one stream and append it to out, with a checked bound of max_output appended
+/// bytes. A following byte is TrailingData at its input offset. Any Error leaves out at
+/// its entry length. Work and allocation are linear.
+pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error] {
+    let entry = list.len(out)
+    let mut d = decoder_with(format, true, entry)
+    while true {
+        let room = list.capacity(out) - entry
+        let limit = entry + order.min(room, max_output)
+        let failure = match run(mut d, data, limit, mut out) {
+            Ok(Done()) => {
+                let end = position(d.bits)
+                if end == list.len(data) {
+                    return Ok(())
+                }
+                TrailingData(end)
+            },
+            Ok(NeedInput()) => Truncated(),
+            Ok(NeedOutput()) => {
+                if room < max_output {
+                    list.reserve(mut out, 1)
+                    continue
+                }
+                TooLarge()
+            },
+            Error(error) => error,
+        }
+        list.truncate(mut out, entry)
+        return Error(Data(failure))
+    }
+    list.truncate(mut out, entry)
+    Error(Data(Truncated()))
+}
+
+// The bounded hash chain follows Go compress/flate/deflate.go and the sliding
+// window zlib deflate.c (fill_window), and the block choice follows zlib
+// trees.c (_tr_flush_block): each block is scanned into tokens once, then
+// written as stored bytes, fixed codes or dynamic codes, whichever is
+// smallest. Code lengths come from Moffat and Katajainen's in-place
+// minimum-redundancy algorithm, limited as miniz does
+// (tdefl_huffman_enforce_max_code_size).
+
+// A scanned position has the longest match and the next hash in view.
+const LOOKAHEAD: u64 = 262
+
+// Chain hops, the match length that ends a search, and the longest match
+// whose inner positions are still entered into the chains, by level.
+const SEARCH: Inline[u64, 10] = [0, 4, 8, 16, 32, 64, 128, 256, 1024, 4096]
+
+const NICE: Inline[u64, 10] = [0, 8, 16, 32, 32, 64, 128, 128, 258, 258]
+
+const ENTERED: Inline[u64, 10] = [0, 4, 8, 16, 258, 258, 258, 258, 258, 258]
+
+// One table holds the three alphabets: literals and lengths, distances, and
+// the code lengths of a dynamic header.
+const DISTANCES: u64 = 288
+
+const HEADER_CODES: u64 = 318
+
+const SYMBOLS: u64 = 337
+
+// Packed (extra_bits << 5) | length_code for length - 3 in 0..255.
+const ENC_LEN_PACK: FrozenBytes =
+    b"\x00\x01\x02\x03\x04\x05\x06\x07\x28\x28\x29\x29\x2a\x2a\x2b\x2b\x4c\x4c\x4c\x4c\x4d\x4d\x4d\x4d\x4e\x4e\x4e\x4e\x4f\x4f\x4f\x4f\x70\x70\x70\x70\x70\x70\x70\x70\x71\x71\x71\x71\x71\x71\x71\x71\x72\x72\x72\x72\x72\x72\x72\x72\x73\x73\x73\x73\x73\x73\x73\x73\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x94\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x95\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x96\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\x97\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb8\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xb9\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xba\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\xbb\x1c"
+
+// Distance symbol lookup for near = distance - 1 (<256 via LO, >=256 via HI[near >> 7]).
+const ENC_DIST_LO: FrozenBytes =
+    b"\x00\x01\x02\x03\x04\x04\x05\x05\x06\x06\x06\x06\x07\x07\x07\x07\x08\x08\x08\x08\x08\x08\x08\x08\x09\x09\x09\x09\x09\x09\x09\x09\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0b\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0c\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0d\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0e\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f\x0f"
+
+const ENC_DIST_HI: FrozenBytes =
+    b"\x00\x00\x10\x11\x12\x12\x13\x13\x14\x14\x14\x14\x15\x15\x15\x15\x16\x16\x16\x16\x16\x16\x16\x16\x17\x17\x17\x17\x17\x17\x17\x17\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x18\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x19\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1a\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1b\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1c\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d\x1d"
+
+const ENC_DIST_EXTRA: FrozenBytes =
+    b"\x00\x00\x00\x00\x01\x01\x02\x02\x03\x03\x04\x04\x05\x05\x06\x06\x07\x07\x08\x08\x09\x09\x0a\x0a\x0b\x0b\x0c\x0c\x0d\x0d"
+
+const FIXED_LIT_CODES: FrozenBytes =
+    b"\x0c\x00\x8c\x00\x4c\x00\xcc\x00\x2c\x00\xac\x00\x6c\x00\xec\x00\x1c\x00\x9c\x00\x5c\x00\xdc\x00\x3c\x00\xbc\x00\x7c\x00\xfc\x00\x02\x00\x82\x00\x42\x00\xc2\x00\x22\x00\xa2\x00\x62\x00\xe2\x00\x12\x00\x92\x00\x52\x00\xd2\x00\x32\x00\xb2\x00\x72\x00\xf2\x00\x0a\x00\x8a\x00\x4a\x00\xca\x00\x2a\x00\xaa\x00\x6a\x00\xea\x00\x1a\x00\x9a\x00\x5a\x00\xda\x00\x3a\x00\xba\x00\x7a\x00\xfa\x00\x06\x00\x86\x00\x46\x00\xc6\x00\x26\x00\xa6\x00\x66\x00\xe6\x00\x16\x00\x96\x00\x56\x00\xd6\x00\x36\x00\xb6\x00\x76\x00\xf6\x00\x0e\x00\x8e\x00\x4e\x00\xce\x00\x2e\x00\xae\x00\x6e\x00\xee\x00\x1e\x00\x9e\x00\x5e\x00\xde\x00\x3e\x00\xbe\x00\x7e\x00\xfe\x00\x01\x00\x81\x00\x41\x00\xc1\x00\x21\x00\xa1\x00\x61\x00\xe1\x00\x11\x00\x91\x00\x51\x00\xd1\x00\x31\x00\xb1\x00\x71\x00\xf1\x00\x09\x00\x89\x00\x49\x00\xc9\x00\x29\x00\xa9\x00\x69\x00\xe9\x00\x19\x00\x99\x00\x59\x00\xd9\x00\x39\x00\xb9\x00\x79\x00\xf9\x00\x05\x00\x85\x00\x45\x00\xc5\x00\x25\x00\xa5\x00\x65\x00\xe5\x00\x15\x00\x95\x00\x55\x00\xd5\x00\x35\x00\xb5\x00\x75\x00\xf5\x00\x0d\x00\x8d\x00\x4d\x00\xcd\x00\x2d\x00\xad\x00\x6d\x00\xed\x00\x1d\x00\x9d\x00\x5d\x00\xdd\x00\x3d\x00\xbd\x00\x7d\x00\xfd\x00\x13\x00\x13\x01\x93\x00\x93\x01\x53\x00\x53\x01\xd3\x00\xd3\x01\x33\x00\x33\x01\xb3\x00\xb3\x01\x73\x00\x73\x01\xf3\x00\xf3\x01\x0b\x00\x0b\x01\x8b\x00\x8b\x01\x4b\x00\x4b\x01\xcb\x00\xcb\x01\x2b\x00\x2b\x01\xab\x00\xab\x01\x6b\x00\x6b\x01\xeb\x00\xeb\x01\x1b\x00\x1b\x01\x9b\x00\x9b\x01\x5b\x00\x5b\x01\xdb\x00\xdb\x01\x3b\x00\x3b\x01\xbb\x00\xbb\x01\x7b\x00\x7b\x01\xfb\x00\xfb\x01\x07\x00\x07\x01\x87\x00\x87\x01\x47\x00\x47\x01\xc7\x00\xc7\x01\x27\x00\x27\x01\xa7\x00\xa7\x01\x67\x00\x67\x01\xe7\x00\xe7\x01\x17\x00\x17\x01\x97\x00\x97\x01\x57\x00\x57\x01\xd7\x00\xd7\x01\x37\x00\x37\x01\xb7\x00\xb7\x01\x77\x00\x77\x01\xf7\x00\xf7\x01\x0f\x00\x0f\x01\x8f\x00\x8f\x01\x4f\x00\x4f\x01\xcf\x00\xcf\x01\x2f\x00\x2f\x01\xaf\x00\xaf\x01\x6f\x00\x6f\x01\xef\x00\xef\x01\x1f\x00\x1f\x01\x9f\x00\x9f\x01\x5f\x00\x5f\x01\xdf\x00\xdf\x01\x3f\x00\x3f\x01\xbf\x00\xbf\x01\x7f\x00\x7f\x01\xff\x00\xff\x01\x00\x00\x40\x00\x20\x00\x60\x00\x10\x00\x50\x00\x30\x00\x70\x00\x08\x00\x48\x00\x28\x00\x68\x00\x18\x00\x58\x00\x38\x00\x78\x00\x04\x00\x44\x00\x24\x00\x64\x00\x14\x00\x54\x00\x34\x00\x74\x00\x03\x00\x83\x00\x43\x00\xc3\x00\x23\x00\xa3\x00\x63\x00\xe3\x00"
+
+const FIXED_DIST_CODES: FrozenBytes =
+    b"\x00\x00\x10\x00\x08\x00\x18\x00\x04\x00\x14\x00\x0c\x00\x1c\x00\x02\x00\x12\x00\x0a\x00\x1a\x00\x06\x00\x16\x00\x0e\x00\x1e\x00\x01\x00\x11\x00\x09\x00\x19\x00\x05\x00\x15\x00\x0d\x00\x1d\x00\x03\x00\x13\x00\x0b\x00\x1b\x00\x07\x00\x17\x00"
+
+/// A validated encoder level.
+pub opaque type Level: key {
+    value: u8
+}
+
+/// Checks an encoder level (0 through 9) without allocating or touching an encoder.
+pub fn checked_level(value: u8) -> Option[Level] noalloc {
+    if value <= 9 {
+        Some(Level(value: value))
+    } else {
+        None
+    }
+}
+
+// What the writer owes the sink before the encoder takes more input.
+type Emit =
+    Idle
+    | Framing(u64)
+    | StoredBytes
+    | CodeLengths(u64)
+    | Runs(u64)
+    | Symbols
+    | Trailer(u64)
+    | Finished
+
+pub opaque type Encoder {
+    format: Format,
+    level: u8,
+    // The longest match distance plus one, a power of two; the bytes taken per
+    // slide; the hash shift; and the token buffer's size.
+    history: u64,
+    chunk: u64,
+    shift: u64,
+    token_room: u64,
+    // window[0, fill) is input; base is the stream offset of window[0].
+    window: Bytes,
+    fill: u64,
+    pos: u64,
+    block_start: u64,
+    base: u64,
+    // A head is the newest window position of its hash plus one. A link, at a
+    // stream offset modulo history, is the distance to the chain's previous
+    // position. Reset clears the heads, which are the only way into the links.
+    heads: List[u16],
+    links: List[u16],
+    // Groups of a flag byte and up to eight tokens: a literal byte, or a length
+    // minus three and a little-endian distance minus one when its flag bit is set.
+    tokens: Bytes,
+    token_len: u64,
+    flag_at: u64,
+    flag_bit: u64,
+    counts: List[u16],
+    lengths: Bytes,
+    // A code's bits in write order; its width is in lengths.
+    codes: List[u16],
+    sorted: List[u32],
+    work: List[u32],
+    runs: List[u16],
+    extra_bits: u64,
+    header_codes: u64,
+    emit: Emit,
+    read: u64,
+    read_flags: u64,
+    read_left: u64,
+    span_at: u64,
+    span_end: u64,
+    last: bool,
+    finishing: bool,
+    word: u64,
+    bits: u64,
+    crc: u32,
+    adler_a: u32,
+    adler_b: u32,
+    size: u32,
+    misses: u64,
+    skip_left: u64,
+    matches: u64
+}
+
+/// Start a deterministic DEFLATE stream at level 0 through 9 with a 32 KiB
+/// history. Allocates the window and, for levels above zero, the hash chains,
+/// token buffer and code tables.
+pub fn encoder(format: Format, level: Level) -> Encoder {
+    make_encoder(format, level, 32768u64, 16384u64, 15u64, 16384u64)
+}
+
+/// Start a DEFLATE stream with a 4 KiB history and smaller match tables.
+/// Use where the normal encoder does not fit the byte grant.
+pub fn compact_encoder(format: Format, level: Level) -> Encoder {
+    make_encoder(format, level, 4096u64, 1024u64, 11u64, 2048u64)
+}
+
+fn make_encoder(
+    format: Format,
+    level: Level,
+    history: u64,
+    chunk: u64,
+    hash_bits: u64,
+    token_room: u64,
+) -> Encoder {
+    let mut window: Bytes = list.with_capacity(chunk)
+    list.fill(mut window, chunk, 0)
+    let mut e = Encoder(
+        format: format,
+        level: level.value,
+        history: history,
+        chunk: chunk,
+        shift: 32 - hash_bits,
+        token_room: token_room,
+        window: take window,
+        fill: 0,
+        pos: 0,
+        block_start: 0,
+        base: 0,
+        heads: list.new(),
+        links: list.new(),
+        tokens: list.new(),
+        token_len: 0,
+        flag_at: 0,
+        flag_bit: 8,
+        counts: list.new(),
+        lengths: list.new(),
+        codes: list.new(),
+        sorted: list.new(),
+        work: list.new(),
+        runs: list.new(),
+        extra_bits: 0,
+        header_codes: 0,
+        emit: Idle,
+        read: 0,
+        read_flags: 0,
+        read_left: 0,
+        span_at: 0,
+        span_end: 0,
+        last: false,
+        finishing: false,
+        word: 0,
+        bits: 0,
+        crc: 0,
+        adler_a: 1,
+        adler_b: 0,
+        size: 0,
+        misses: 0,
+        skip_left: 0,
+        matches: 0,
+    )
+    reset(mut e, format, level)
+    take e
+}
+
+fn admit_matching(mut e: Encoder) {
+    let n = e.history + e.chunk
+    let mut window: Bytes = list.with_capacity(n)
+    list.fill(mut window, n, 0)
+    e.window = take window
+    let slots = 1u64 << (32 - e.shift)
+    e.heads = list.with_capacity(slots)
+    list.fill(mut e.heads, slots, 0)
+    e.links = list.with_capacity(e.history)
+    list.fill(mut e.links, e.history, 0)
+    e.tokens = list.with_capacity(e.token_room)
+    list.fill(mut e.tokens, e.token_room, 0)
+    e.counts = list.with_capacity(SYMBOLS)
+    list.fill(mut e.counts, SYMBOLS, 0)
+    e.lengths = list.with_capacity(SYMBOLS)
+    list.fill(mut e.lengths, SYMBOLS, 0)
+    e.codes = list.with_capacity(SYMBOLS)
+    list.fill(mut e.codes, SYMBOLS, 0)
+    e.sorted = list.with_capacity(DISTANCES)
+    e.work = list.with_capacity(DISTANCES)
+    e.runs = list.with_capacity(HEADER_CODES)
+}
+
+/// Start another stream on e, dropping any unfinished one. The stream's bytes
+/// are those of a new encoder with the same format and level, and no match
+/// reaches the dropped stream's bytes.
+/// Alloc: none, unless e was made at level 0 and level is above it.
+pub fn reset(mut e: Encoder, format: Format, requested: Level) {
+    let level = requested.value
+    if level != 0 {
+        if list.len(e.heads) == 0 {
+            admit_matching(mut e)
+        }
+        list.fill_slice(mut e.heads, 0, list.len(e.heads), 0)
+        list.fill_slice(mut e.counts, 0, SYMBOLS, 0)
+    }
+    e.format = format
+    e.level = level
+    e.fill = 0
+    e.pos = 0
+    e.block_start = 0
+    e.base = 0
+    e.token_len = 0
+    e.flag_bit = 8
+    e.extra_bits = 0
+    e.read = 0
+    e.read_left = 0
+    e.last = false
+    e.finishing = false
+    e.word = 0
+    e.bits = 0
+    e.crc = 0
+    e.adler_a = 1
+    e.adler_b = 0
+    e.size = 0
+    e.misses = 0
+    e.skip_left = 0
+    e.matches = 0
+    e.emit = match format {
+        Raw() => Idle,
+        _ => Framing(0),
+    }
+}
+
+fn capacity(e: Encoder) -> u64 noalloc {
+    if e.level == 0 {
+        e.chunk
+    } else {
+        e.history + e.chunk
+    }
+}
+
+// Appends the low n bits of value. The caller keeps the word within 64 bits.
+fn write_bits(mut e: Encoder, value: u64, n: u64) noalloc {
+    e.word |= value << e.bits
+    e.bits += n
+}
+
+fn write_code(mut e: Encoder, symbol: u64) noalloc {
+    let code: u64 = int.widen(e.codes[symbol])
+    let width: u64 = int.widen(e.lengths[symbol])
+    write_bits(mut e, code, width)
+}
+
+// Moves whole bytes of the word into the spare capacity of out.
+fn flush(mut e: Encoder, mut out: Bytes) {
+    let mut room = list.capacity(out) - list.len(out)
+    while e.bits >= 32 && room >= 4 {
+        let low: u32 = int.truncate(e.word)
+        list.put_word_le(mut out, low)
+        e.word >>= 32
+        e.bits -= 32
+        room -= 4
+    }
+    while e.bits >= 8 && room > 0 {
+        let byte: u8 = int.truncate(e.word)
+        list.push(mut out, byte)
+        e.word >>= 8
+        e.bits -= 8
+        room -= 1
+    }
+}
+
+fn swap32(v: u64) -> u64 noalloc {
+    ((v & 255) << 24) | (((v >> 8) & 255) << 16) | (((v >> 16) & 255) << 8) | ((v >> 24) & 255)
+}
+
+fn smaller(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+// Turns window bytes from pos into tokens while each has its full lookahead,
+// or up to fill when the stream is finishing. Returns true when a full token
+// buffer ended the block, which the writer must send before scanning resumes.
+fn scan(mut e: Encoder) -> bool {
+    let end = e.fill
+    if e.level == 0 {
+        e.pos = end
+        return false
+    }
+    let stop: u64 = if e.finishing {
+        end
+    } else if end >= LOOKAHEAD {
+        end - LOOKAHEAD + 1
+    } else {
+        0
+    }
+    if e.pos >= stop {
+        return false
+    }
+    let full = scan_loop(
+        e.window,
+        mut e.heads,
+        mut e.links,
+        mut e.tokens,
+        mut e.counts,
+        end,
+        stop,
+        e.history,
+        e.base,
+        e.shift,
+        e.token_room,
+        SEARCH[e.level],
+        NICE[e.level],
+        ENTERED[e.level],
+        mut e.pos,
+        mut e.token_len,
+        mut e.flag_at,
+        mut e.flag_bit,
+        mut e.extra_bits,
+        mut e.misses,
+        mut e.skip_left,
+        mut e.matches,
+    )
+    if full {
+        end_block(mut e, false)
+        return true
+    }
+    false
+}
+
+// Drops the window bytes before the last history bytes so input can enter.
+// Refuses while the open block still needs a dropped byte.
+fn slide(mut e: Encoder) -> bool noalloc {
+    let keep: u64 = if e.level == 0 {
+        0
+    } else {
+        e.history
+    }
+    let drop = e.fill - keep
+    if e.block_start < drop {
+        return false
+    }
+    list.copy_within(mut e.window, drop, 0, keep)
+    e.fill = keep
+    e.pos -= drop
+    e.block_start -= drop
+    e.base += drop
+    if e.level != 0 {
+        let n = list.len(e.heads)
+        let gone: u16 = int.narrow(drop)
+        let gone_v: Simd[u16, 16] = simd.splat(gone)
+        let mut i: u64 = 0
+        while i + 16 <= n {
+            let h: Simd[u16, 16] = list.lanes(e.heads, i)
+            list.set_lanes(mut e.heads, i, simd.saturating_sub(h, gone_v))
+            i += 16
+        }
+    }
+    true
+}
+
+// Replaces two or more ascending weights with their depths in a Huffman tree.
+fn depths(mut a: List[u32]) noalloc {
+    let n = list.len(a)
+    a[0] = a[0] + a[1]
+    let mut root: u64 = 0
+    let mut leaf: u64 = 2
+    let mut next: u64 = 1
+    while next + 1 < n {
+        if leaf >= n || a[root] < a[leaf] {
+            a[next] = a[root]
+            a[root] = int.narrow(next)
+            root += 1
+        } else {
+            a[next] = a[leaf]
+            leaf += 1
+        }
+        if leaf >= n || (root < next && a[root] < a[leaf]) {
+            a[next] = a[next] + a[root]
+            a[root] = int.narrow(next)
+            root += 1
+        } else {
+            a[next] = a[next] + a[leaf]
+            leaf += 1
+        }
+        next += 1
+    }
+    a[n - 2] = 0
+    let mut below = n - 2
+    while below > 0 {
+        below -= 1
+        let parent: u64 = int.widen(a[below])
+        a[below] = a[parent] + 1
+    }
+    let mut available: u64 = 1
+    let mut used: u64 = 0
+    let mut depth: u32 = 0
+    // Both cursors are one above the index they stand for.
+    let mut inner = n - 1
+    let mut slot = n
+    while available > 0 {
+        while inner > 0 && a[inner - 1] == depth {
+            used += 1
+            inner -= 1
+        }
+        while available > used {
+            slot -= 1
+            a[slot] = depth
+            available -= 1
+        }
+        available = 2 * used
+        depth += 1
+        used = 0
+    }
+}
+
+// Sets the code lengths of the n symbols from lo from their counts, none
+// above limit bits. Fewer than two used symbols get two one-bit codes, as
+// zlib writes, so every reader accepts the table.
+fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
+    list.clear(mut e.sorted)
+    let mut max_count: u64 = 0
+    for i in 0 .. n {
+        e.lengths[lo + i] = 0
+        let count: u64 = int.widen(e.counts[lo + i])
+        if count != 0 {
+            if count > max_count {
+                max_count = count
+            }
+            let packed: u32 = int.narrow((count << 9) | i)
+            list.push(mut e.sorted, packed)
+        }
+    }
+    let used = list.len(e.sorted)
+    if used < 2 {
+        let only: u64 = if used == 1 {
+            int.widen(e.sorted[0] & 511)
+        } else {
+            0
+        }
+        let other: u64 = if only == 0 {
+            1
+        } else {
+            0
+        }
+        e.lengths[lo + only] = 1
+        e.lengths[lo + other] = 1
+        return
+    }
+    // Entries enter e.sorted in ascending symbol order, so a stable counting
+    // or 2-pass 8-bit radix sort on the 16-bit count matches sorting (count << 9) | sym.
+    list.clear(mut e.work)
+    let _ = list.fill_within(mut e.work, used, 0u32)
+    if max_count < 256 {
+        let mut buckets: Inline[u16, 256] = [0; 256]
+        for i in 0 .. used {
+            let b: u64 = int.widen(e.sorted[i] >> 9)
+            buckets[b] += 1
+        }
+        let mut sum: u16 = 0
+        for b in 0u64 .. (max_count + 1) {
+            let c = buckets[b]
+            buckets[b] = sum
+            sum += c
+        }
+        for i in 0 .. used {
+            let v = e.sorted[i]
+            let b: u64 = int.widen(v >> 9)
+            let dst: u64 = int.widen(buckets[b])
+            e.work[dst] = v
+            buckets[b] = int.narrow(dst + 1)
+        }
+        for i in 0 .. used {
+            let v = e.work[i]
+            e.sorted[i] = v
+            e.work[i] = v >> 9
+        }
+    } else {
+        let mut buckets: Inline[u16, 256] = [0; 256]
+        for i in 0 .. used {
+            let b: u64 = int.widen((e.sorted[i] >> 9) & 255)
+            buckets[b] += 1
+        }
+        let mut sum: u16 = 0
+        for b in 0u64 .. 256 {
+            let c = buckets[b]
+            buckets[b] = sum
+            sum += c
+        }
+        for i in 0 .. used {
+            let v = e.sorted[i]
+            let b: u64 = int.widen((v >> 9) & 255)
+            let dst: u64 = int.widen(buckets[b])
+            e.work[dst] = v
+            buckets[b] = int.narrow(dst + 1)
+        }
+        let mut buckets_hi: Inline[u16, 256] = [0; 256]
+        for i in 0 .. used {
+            let b: u64 = int.widen((e.work[i] >> 17) & 255)
+            buckets_hi[b] += 1
+        }
+        sum = 0
+        for b in 0u64 .. 256 {
+            let c = buckets_hi[b]
+            buckets_hi[b] = sum
+            sum += c
+        }
+        for i in 0 .. used {
+            let v = e.work[i]
+            let b: u64 = int.widen((v >> 17) & 255)
+            let dst: u64 = int.widen(buckets_hi[b])
+            e.sorted[dst] = v
+            buckets_hi[b] = int.narrow(dst + 1)
+        }
+        for i in 0 .. used {
+            e.work[i] = e.sorted[i] >> 9
+        }
+    }
+    depths(mut e.work)
+    let mut tally: Inline[u64, 16] = [0; 16]
+    for i in 0 .. used {
+        let depth: u64 = int.widen(e.work[i])
+        tally[smaller(depth, limit)] += 1
+    }
+    let mut total: u64 = 0
+    let mut width: u64 = 1
+    while width <= limit {
+        total += tally[width] << (limit - width)
+        width += 1
+    }
+    while total != (1u64 << limit) {
+        tally[limit] -= 1
+        let mut shorter = limit - 1
+        while shorter > 0 {
+            if tally[shorter] != 0 {
+                tally[shorter] -= 1
+                tally[shorter + 1] += 2
+                break
+            }
+            shorter -= 1
+        }
+        total -= 1
+    }
+    let mut rank = used
+    width = 1
+    while width <= limit {
+        for _ in 0u64 .. tally[width] {
+            rank -= 1
+            let symbol: u64 = int.widen(e.sorted[rank] & 511)
+            let bits: u8 = int.narrow(width)
+            e.lengths[lo + symbol] = bits
+        }
+        width += 1
+    }
+}
+
+// Sets the canonical codes of the n symbols from lo from their lengths.
+fn assign_codes(mut e: Encoder, lo: u64, n: u64) noalloc {
+    let mut tally: Inline[u64, 16] = [0; 16]
+    for i in 0 .. n {
+        let width: u64 = int.widen(e.lengths[lo + i])
+        if width != 0 {
+            tally[width] += 1
+        }
+    }
+    let mut next_code: Inline[u64, 16] = [0; 16]
+    let mut code: u64 = 0
+    for bits in 1u64 .. 16 {
+        code = (code + tally[bits - 1]) << 1
+        next_code[bits] = code
+    }
+    for i in 0 .. n {
+        let width: u64 = int.widen(e.lengths[lo + i])
+        if width == 0 {
+            e.codes[lo + i] = 0
+        } else {
+            let value = next_code[width]
+            next_code[width] = value + 1
+            e.codes[lo + i] = int.narrow(reverse_bits(value, width))
+        }
+    }
+}
+
+// Run-length codes the literal and distance code lengths of a dynamic header
+// (RFC 1951 section 3.2.7) and counts the header symbols.
+fn header_runs(mut e: Encoder, literals: u64, distances: u64) {
+    list.clear(mut e.runs)
+    let total = literals + distances
+    let mut at: u64 = 0
+    while at < total {
+        let width = if at < literals {
+            e.lengths[at]
+        } else {
+            e.lengths[DISTANCES + at - literals]
+        }
+        let mut same: u64 = 1
+        while at + same < total {
+            let idx = at + same
+            let cur = if idx < literals {
+                e.lengths[idx]
+            } else {
+                e.lengths[DISTANCES + idx - literals]
+            }
+            if cur != width {
+                break
+            }
+            same += 1
+        }
+        at += same
+        let plain: u64 = int.widen(width)
+        if width == 0 {
+            while same >= 11 {
+                let n = smaller(same, 138)
+                e.counts[HEADER_CODES + 18] += 1
+                let packed: u16 = int.narrow(((n - 11) << 8) | 18)
+                list.push(mut e.runs, packed)
+                same -= n
+            }
+            if same >= 3 {
+                e.counts[HEADER_CODES + 17] += 1
+                let packed: u16 = int.narrow(((same - 3) << 8) | 17)
+                list.push(mut e.runs, packed)
+                same = 0
+            }
+        } else {
+            e.counts[HEADER_CODES + plain] += 1
+            let p0: u16 = int.narrow(plain)
+            list.push(mut e.runs, p0)
+            same -= 1
+            while same >= 3 {
+                let n = smaller(same, 6)
+                e.counts[HEADER_CODES + 16] += 1
+                let packed: u16 = int.narrow(((n - 3) << 8) | 16)
+                list.push(mut e.runs, packed)
+                same -= n
+            }
+        }
+        while same > 0 {
+            e.counts[HEADER_CODES + plain] += 1
+            let p: u16 = int.narrow(plain)
+            list.push(mut e.runs, p)
+            same -= 1
+        }
+    }
+}
+
+fn run_extra(symbol: u64) -> u64 noalloc {
+    if symbol == 16 {
+        2
+    } else if symbol == 17 {
+        3
+    } else if symbol == 18 {
+        7
+    } else {
+        0
+    }
+}
+
+// Closes the open block at pos and queues it as stored bytes, fixed codes or
+// dynamic codes, whichever is smallest. The writer is idle, so its word holds
+// fewer than 16 bits and takes the block header directly.
+fn end_block(mut e: Encoder, last: bool) {
+    e.last = last
+    e.span_at = e.block_start
+    e.span_end = e.pos
+    e.block_start = e.pos
+    let last_bit: u64 = if last {
+        1
+    } else {
+        0
+    }
+    let span = e.span_end - e.span_at
+    if e.level == 0 {
+        write_stored_head(mut e, last_bit, span)
+        return
+    }
+    let matches = e.matches
+    e.matches = 0
+    if matches == 0 && span >= 1024 {
+        let mut distinct: u64 = 0
+        let mut max_c: u64 = 0
+        let mut high_lits: u64 = 0
+        for s in 0u64 .. 256 {
+            let c: u64 = int.widen(e.counts[s])
+            if c != 0 {
+                distinct += 1
+                if c > max_c {
+                    max_c = c
+                }
+                if s >= 144 {
+                    high_lits += c
+                }
+            }
+        }
+        if distinct >= 240 && max_c * 32 <= span && high_lits >= 35 {
+            list.fill_slice(mut e.counts, 0, 256, 0)
+            e.extra_bits = 0
+            write_stored_head(mut e, last_bit, span)
+            return
+        }
+    }
+    e.counts[256] += 1
+    build_lengths(mut e, 0, 286, 15)
+    build_lengths(mut e, DISTANCES, 30, 15)
+    let mut literals: u64 = 286
+    while literals > 257 && e.lengths[literals - 1] == 0 {
+        literals -= 1
+    }
+    let mut distances: u64 = 30
+    while distances > 1 && e.lengths[DISTANCES + distances - 1] == 0 {
+        distances -= 1
+    }
+    header_runs(mut e, literals, distances)
+    build_lengths(mut e, HEADER_CODES, 19, 7)
+    let mut header_codes: u64 = 19
+    while header_codes > 4 && e.lengths[HEADER_CODES + ORDER[header_codes - 1]] == 0 {
+        header_codes -= 1
+    }
+    let mut dynamic = 17 + 3 * header_codes + e.extra_bits
+    let mut fixed = 3 + e.extra_bits
+    for symbol in 0u64 .. 19 {
+        let count: u64 = int.widen(e.counts[HEADER_CODES + symbol])
+        if count != 0 {
+            let width: u64 = int.widen(e.lengths[HEADER_CODES + symbol])
+            dynamic += count * (width + run_extra(symbol))
+        }
+    }
+    for symbol in 0u64 .. literals {
+        let count: u64 = int.widen(e.counts[symbol])
+        if count != 0 {
+            let width: u64 = int.widen(e.lengths[symbol])
+            dynamic += count * width
+            let fw: u64 = if symbol < 144 {
+                8
+            } else if symbol < 256 {
+                9
+            } else if symbol < 280 {
+                7
+            } else {
+                8
+            }
+            fixed += count * fw
+        }
+    }
+    for d in 0u64 .. distances {
+        let count: u64 = int.widen(e.counts[DISTANCES + d])
+        if count != 0 {
+            let width: u64 = int.widen(e.lengths[DISTANCES + d])
+            dynamic += count * width
+            fixed += count * 5
+        }
+    }
+    let stored = 3 + (13 - (e.bits & 7)) % 8 + 32 + span * 8
+    list.fill_slice(mut e.counts, 0, SYMBOLS, 0)
+    e.extra_bits = 0
+    if stored <= fixed && stored <= dynamic {
+        write_stored_head(mut e, last_bit, span)
+    } else if fixed <= dynamic {
+        list.fill_slice(mut e.lengths, 0, 144, 8)
+        list.fill_slice(mut e.lengths, 144, 112, 9)
+        list.fill_slice(mut e.lengths, 256, 24, 7)
+        list.fill_slice(mut e.lengths, 280, 8, 8)
+        list.fill_slice(mut e.lengths, DISTANCES, 30, 5)
+        for i in 0u64 .. 288 {
+            e.codes[i] = list.word_le(bytebuf.as_bytes(FIXED_LIT_CODES), i * 2)
+        }
+        for i in 0u64 .. 30 {
+            e.codes[DISTANCES + i] = list.word_le(bytebuf.as_bytes(FIXED_DIST_CODES), i * 2)
+        }
+        write_bits(mut e, last_bit | 2, 3)
+        e.emit = Symbols
+    } else {
+        assign_codes(mut e, 0, literals)
+        assign_codes(mut e, DISTANCES, distances)
+        assign_codes(mut e, HEADER_CODES, 19)
+        write_bits(
+            mut e,
+            last_bit
+                | 4
+                | ((literals - 257) << 3)
+                | ((distances - 1) << 8)
+                | ((header_codes - 4) << 13),
+            17,
+        )
+        e.header_codes = header_codes
+        e.emit = CodeLengths(0)
+    }
+}
+
+fn write_stored_head(mut e: Encoder, last_bit: u64, span: u64) {
+    write_bits(mut e, last_bit, 3)
+    e.bits = (e.bits + 7) / 8 * 8
+    write_bits(mut e, span | ((span ^ 0xffff) << 16), 32)
+    e.emit = StoredBytes
+}
+
+// The block is written: drop its tokens and queue the trailer after the last.
+fn close_block(mut e: Encoder) noalloc {
+    e.token_len = 0
+    e.flag_bit = 8
+    e.read = 0
+    e.read_left = 0
+    e.emit = if e.last {
+        Trailer(0)
+    } else {
+        Idle
+    }
+}
+
+// Writes what the encoder owes into the spare capacity of out. Returns true
+// once nothing but fewer than 16 bits of an unfinished byte remain.
+fn write(mut e: Encoder, mut out: Bytes) -> bool {
+    while true {
+        flush(mut e, mut out)
+        if e.bits >= 16 {
+            return false
+        }
+        let emit = e.emit
+        match emit {
+            Idle => return true,
+            Finished => return e.bits == 0,
+            Framing(item) => {
+                match e.format {
+                    Zlib() => {
+                        let hint: u64 = if e.level < 2 {
+                            0
+                        } else if e.level < 6 {
+                            64
+                        } else if e.level == 6 {
+                            128
+                        } else {
+                            192
+                        }
+                        let word = 0x7800u64 + hint
+                        let check = word + (31 - word % 31) % 31
+                        write_bits(mut e, (check >> 8) | ((check & 255) << 8), 16)
+                        e.emit = Idle
+                    },
+                    _ => {
+                        if item == 0 {
+                            write_bits(mut e, 0x00088b1f, 32)
+                            e.emit = Framing(1)
+                        } else if item == 1 {
+                            write_bits(mut e, 0, 32)
+                            e.emit = Framing(2)
+                        } else {
+                            let xfl: u64 = if e.level == 9 {
+                                2
+                            } else if e.level == 1 {
+                                4
+                            } else {
+                                0
+                            }
+                            write_bits(mut e, 0xff00 | xfl, 16)
+                            e.emit = Idle
+                        }
+                    },
+                }
+            },
+            StoredBytes => {
+                if e.bits != 0 {
+                    return false
+                }
+                let room = list.capacity(out) - list.len(out)
+                let n = smaller(room, e.span_end - e.span_at)
+                list.append(mut out, list.slice(e.window, e.span_at, e.span_at + n))
+                e.span_at += n
+                if e.span_at < e.span_end {
+                    return false
+                }
+                close_block(mut e)
+            },
+            CodeLengths(at) => {
+                let mut i = at
+                while i < e.header_codes && e.bits < 48 {
+                    let width: u64 = int.widen(e.lengths[HEADER_CODES + ORDER[i]])
+                    write_bits(mut e, width, 3)
+                    i += 1
+                }
+                e.emit = if i == e.header_codes {
+                    Runs(0)
+                } else {
+                    CodeLengths(i)
+                }
+            },
+            Runs(at) => {
+                let n = list.len(e.runs)
+                let mut i = at
+                while i < n && e.bits < 48 {
+                    let packed: u64 = int.widen(e.runs[i])
+                    let symbol = packed & 255
+                    write_code(mut e, HEADER_CODES + symbol)
+                    write_bits(mut e, packed >> 8, run_extra(symbol))
+                    i += 1
+                }
+                e.emit = if i == n {
+                    Symbols
+                } else {
+                    Runs(i)
+                }
+            },
+            Symbols => {
+                if !write_symbols(
+                    e.tokens,
+                    e.codes,
+                    e.lengths,
+                    e.token_len,
+                    mut e.read,
+                    mut e.read_flags,
+                    mut e.read_left,
+                    mut e.word,
+                    mut e.bits,
+                    mut out,
+                ) {
+                    return false
+                }
+                close_block(mut e)
+            },
+            Trailer(item) => {
+                e.bits = (e.bits + 7) / 8 * 8
+                let crc: u64 = int.widen(e.crc)
+                match e.format {
+                    Raw() => {
+                        e.emit = Finished
+                    },
+                    Zlib() => {
+                        let a: u64 = int.widen(e.adler_a)
+                        let b: u64 = int.widen(e.adler_b)
+                        write_bits(mut e, swap32((b << 16) | a), 32)
+                        e.emit = Finished
+                    },
+                    Gzip() => {
+                        if item == 0 {
+                            write_bits(mut e, crc, 32)
+                            e.emit = Trailer(1)
+                        } else {
+                            let size: u64 = int.widen(e.size)
+                            write_bits(mut e, size, 32)
+                            e.emit = Finished
+                        }
+                    },
+                }
+            },
+        }
+    }
+    true
+}
+
+// Copies input into the window and folds it into the stream's checksum and size.
+fn take_input(mut e: Encoder, input: Bytes, lo: u64, hi: u64) {
+    list.copy_from_slice(mut e.window, e.fill, list.slice(input, lo, hi))
+    e.fill += hi - lo
+    match e.format {
+        Raw() => (),
+        Zlib() => adler(mut e.adler_a, mut e.adler_b, input, lo, hi),
+        Gzip() => {
+            e.crc = crc32.update(e.crc, input, lo, hi)
+        },
+    }
+    e.size = int.wrapping_add(e.size, int.truncate(hi - lo))
+}
+
+/// Consume bytes into the encoder and append as much pending output as fits
+/// in out. Alloc: none. Call finish_step after submitting all input.
+pub fn encode_step(mut e: Encoder, mut out: Bytes, input: Bytes, lo: u64, hi: u64) -> Step {
+    let start = list.len(out)
+    let mut at = lo
+    if e.finishing {
+        let done = write(mut e, mut out)
+        return Step(
+            consumed: 0,
+            produced: list.len(out) - start,
+            stop: if done {
+                Done()
+            } else {
+                NeedOutput()
+            },
+        )
+    }
+    let room = capacity(e)
+    while true {
+        if !write(mut e, mut out) {
+            return Step(consumed: at - lo, produced: list.len(out) - start, stop: NeedOutput())
+        }
+        if scan(mut e) {
+            continue
+        }
+        if at == hi {
+            break
+        }
+        if e.fill == room && !slide(mut e) {
+            end_block(mut e, false)
+            continue
+        }
+        let n = smaller(room - e.fill, hi - at)
+        take_input(mut e, input, at, at + n)
+        at += n
+    }
+    Step(consumed: at - lo, produced: list.len(out) - start, stop: NeedInput())
+}
+
+/// Flush the final block and framing trailer. Call until the step is Done.
+/// Alloc: none.
+pub fn finish_step(mut e: Encoder, mut out: Bytes) -> Step {
+    let start = list.len(out)
+    while true {
+        if !write(mut e, mut out) {
+            return Step(consumed: 0, produced: list.len(out) - start, stop: NeedOutput())
+        }
+        if let Finished() = e.emit {
+            break
+        }
+        e.finishing = true
+        if !scan(mut e) {
+            end_block(mut e, true)
+        }
+    }
+    Step(consumed: 0, produced: list.len(out) - start, stop: Done())
+}
+
+/// Encode exactly one stream at level 0 through 9 and append it to out.
+pub fn encode(mut out: Bytes, format: Format, data: Bytes, level: Level) {
+    let mut e = encoder(format, level)
+    let n = list.len(data)
+    let mut at: u64 = 0
+    while at < n {
+        list.reserve(mut out, 1)
+        let step = encode_step(mut e, mut out, data, at, n)
+        at += step.consumed
+    }
+    while true {
+        list.reserve(mut out, 1)
+        let step = finish_step(mut e, mut out)
+        if let Done() = step.stop {
+            return
+        }
+    }
+}

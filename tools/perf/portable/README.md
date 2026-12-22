@@ -101,6 +101,14 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `dispatch` | Switches and indirect calls |
 | `vector` | Vectorized kernels |
 | `memory` | Allocation, reuse and pointer chasing |
+| `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
+
+`pinned` builds the same source with each bundle's compiler. Its `frozen-SHA`
+engines are the standard library's DEFLATE and Zstd as they were at that commit,
+and `std` is the bundle's own. Compare one frozen engine across bundles for the
+compiler's effect, and two engines within a bundle for the source's. The
+`-damaged`, `-changed`, `-short` and `vector-l2` rows do the same work and must
+give another answer.
 
 [`mixed/`](mixed/README.md) defines traffic for transports that share one
 connection among many streams, and judges what a driver records.

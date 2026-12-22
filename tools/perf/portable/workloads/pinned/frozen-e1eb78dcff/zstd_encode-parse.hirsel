@@ -1,0 +1,1776 @@
+// Look ahead two positions from each improving match. The short head
+// preserves four-byte matches without walking a chain of common prefixes.
+fn scan_lazy2(
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    window: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: List[u32],
+    mut chains: List[u32],
+    mut block_lits: Bytes,
+    mut seqs: List[u64],
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    let half = 1u64 << (hlog - 1)
+    let short_shift: u32 = int.narrow(33 - hlog)
+    let long_shift = 65 - hlog
+    let mask = (1u64 << clog) - 1
+    let mut reps = initial_reps
+    let mut at = start
+    let mut anchor = at
+    let mut insert = at
+    let mut count = 0u64
+    let mut literals = 0u64
+    while at + 8 <= end {
+        let first = at
+        let mut j = at
+        let mut score = 0u64
+        let mut length = 0u64
+        let mut distance = 0u64
+        while j + 8 <= end && j <= at + 2 {
+            let mut short = 0u64
+            let mut cand = 0u64
+            let mut prefix = 0u64
+            // The chosen match covers the two lookahead positions. Insert
+            // each intervening prefix once, including the current position.
+            while insert <= j {
+                prefix = list.word_le(src, insert)
+                let word: u32 = int.truncate(prefix)
+                let h: u64 = int.widen(int.wrapping_mul(word, 2654435761u32) >> short_shift)
+                let key = int.wrapping_mul(prefix & 0xffffffffff, 11400714819323198485u64)
+                let bucket = half + (key >> long_shift)
+                let pos = base + insert
+                let stored: u32 = int.narrow(pos + 1)
+                short = int.widen(heads[h])
+                let previous = heads[bucket]
+                cand = int.widen(previous)
+                chains[pos & mask] = previous
+                heads[h] = stored
+                heads[bucket] = stored
+                insert += 1
+            }
+            let rel = base + j
+            let cap = zstd.smaller(j + ring, window)
+            let oldest = rel + 1 - cap
+            let mut best = 2u64
+            let avail = end - j
+            for k in 0u64 .. 20 {
+                let dist = if k < 3 {
+                    let d = if j > anchor {
+                        reps[k]
+                    } else if k == 2 {
+                        reps[0] - 1
+                    } else {
+                        reps[k + 1]
+                    }
+                    if d == 0 || d > cap {
+                        continue
+                    }
+                    d
+                } else if k == 3 {
+                    if short == cand || short < oldest {
+                        continue
+                    }
+                    rel + 1 - short
+                } else {
+                    if cand < oldest {
+                        break
+                    }
+                    let d = rel + 1 - cand
+                    cand = if d > mask {
+                        0u64
+                    } else {
+                        int.widen(chains[(cand - 1) & mask])
+                    }
+                    d
+                }
+                let idx = history_at(j, dist, ring)
+                if best >= 8 && src[idx + best] != src[j + best] {
+                    continue
+                }
+                let word: u64 = list.word_le(src, idx)
+                let diff = word ^ prefix
+                let n: u64 = if diff != 0 {
+                    int.widen(int.trailing_zeros(diff)) >> 3
+                } else {
+                    8 + shared(src, idx + 8, j + 8, avail - 8)
+                }
+                if n <= best {
+                    continue
+                }
+                best = n
+                let cost = (j - first) * 2
+                    + if k < 3 {
+                        0u64
+                    } else {
+                        zstd.log2(dist + 3) + 2
+                    }
+                if n * 4 > score + cost {
+                    score = n * 4 - cost
+                    length = n
+                    at = j
+                    distance = dist
+                }
+                if best >= 128 || best == avail {
+                    break
+                }
+            }
+            if length == 0 || length >= 128 {
+                break
+            }
+            j += 1
+        }
+        if length == 0 {
+            // Thin out long literal runs, retaining the last eight prefixes
+            // before a probe so short local repetitions remain visible.
+            at += 1 + ((at - anchor) >> 6)
+            if at - anchor > 128 && insert + 8 < at {
+                insert = at - 8
+            }
+            continue
+        }
+        let stop = at + length
+        while at > anchor
+            && at + ring > distance
+            && src[at - 1] == src[history_at(at - 1, distance, ring)] {
+            at -= 1
+        }
+        let run = at - anchor
+        let offset = encode_offset_value(run, distance, mut reps)
+        if run > 0 {
+            copy_lits_at(mut block_lits, mut literals, src, anchor, at)
+        }
+        seqs[count] = run | ((stop - at) << 18) | (offset << 36)
+        count += 1
+        anchor = stop
+        at = stop
+        if insert + 128 < at {
+            insert = at - 128
+        }
+    }
+    if count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut literals, src, anchor, end)
+    }
+    (reps, literals, count)
+}
+
+type PathStep {
+    cost: u64,
+    prev: u64,
+    literals: u64,
+    repeats: Inline[u64, 3]
+}
+
+// Before entropy coding, block_tmp holds two paths per prefix. Even slots
+// end in a match, odd slots in a literal. The next offset code depends on
+// this distinction. Each value fits a u32 within one search horizon.
+const UNREACHED: u64 = 0xffffffff
+
+const PRICE_HORIZON: u64 = 1024
+
+fn path_cost(path: Bytes, i: u64) -> u64 noalloc {
+    let v: u32 = list.word_le(path, i * 20)
+    int.widen(v)
+}
+
+fn unreachable_step(mut path: Bytes, i: u64) noalloc {
+    list.set_word_le(mut path, i * 20, 0xffffffffu32)
+}
+
+fn read_step(path: Bytes, i: u64) -> PathStep noalloc {
+    let at = i * 20
+    let a: u64 = list.word_le(path, at)
+    let b: u64 = list.word_le(path, at + 8)
+    let c: u32 = list.word_le(path, at + 16)
+    PathStep(
+        cost: a & 0xffffffff,
+        prev: a >> 50,
+        literals: (a >> 32) & 0x3ffff,
+        repeats: [b & 0xffffffff, b >> 32, int.widen(c)],
+    )
+}
+
+fn write_step(mut path: Bytes, i: u64, step: PathStep) noalloc {
+    let at = i * 20
+    list.set_word_le(mut path, at, step.cost | (step.literals << 32) | (step.prev << 50))
+    list.set_word_le(mut path, at + 8, step.repeats[0] | (step.repeats[1] << 32))
+    let last: u32 = int.narrow(step.repeats[2])
+    list.set_word_le(mut path, at + 16, last)
+}
+
+// A block and its seeding pass contribute at most 2 * 4 * BLOCK_LIMIT
+// to one literal count. Keep the weight beside the count until it changes.
+type SymbolPrice {
+    count: u32,
+    bits: u32
+}
+
+fn observe(mut symbol: SymbolPrice) noalloc {
+    symbol.count += 1
+    symbol.bits = int.narrow(weight(int.widen(symbol.count)))
+}
+
+type Prices {
+    bytes_seen: u64,
+    sequences: u64,
+    literal: Inline[SymbolPrice, 256],
+    ll: Inline[SymbolPrice, 64],
+    ml: Inline[SymbolPrice, 64],
+    of: Inline[SymbolPrice, 64],
+    ll_total: u64,
+    of_total: u64,
+    match_base: u64
+}
+
+// Fractional bits, with integer arithmetic for identical parses on all targets.
+fn weight(count: u64) -> u64 noalloc {
+    let n = zstd.log2(count)
+    (n << 8) + ((count << 8) >> n) - 256
+}
+
+fn run_price(ll: u64, p: View[Prices]) -> u64 noalloc {
+    let c = ll_code(ll)
+    p.ll_total + (zstd.LL_BITS[c] << 8) - int.widen(p.ll[c].bits)
+}
+
+fn repeat_price(path: Bytes, p: View[Prices], from: u64, dist: u64) -> PathStep noalloc {
+    let mut price = UNREACHED
+    let mut parent = 0u64
+    let mut next: Inline[u64, 3] = [0; 3]
+    for side in 0u64 .. 2 {
+        let index = from * 2 + side
+        let here = read_step(path, index)
+        if here.cost >= price {
+            continue
+        }
+        let mut r = here.repeats
+        let off = encode_offset_value(here.literals, dist, mut r)
+        let oc = zstd.log2(off)
+        let cost = here.cost + (oc << 8) + p.of_total - int.widen(p.of[oc].bits)
+        if cost < price {
+            price = cost
+            parent = index
+            next = r
+        }
+    }
+    PathStep(cost: price, prev: parent, literals: 0, repeats: next)
+}
+
+fn short_head(word: u32, shift: u32) -> u64 noalloc {
+    int.widen(int.wrapping_mul(word & 0xffffffu32, 2654435761u32) >> shift)
+}
+
+// Two chain entries per node. Inserting a suffix splits the old tree
+// around it. Each comparison also supplies a candidate to the parser.
+fn insert_suffix(
+    src: Bytes,
+    mut heads: List[u32],
+    mut chains: List[u32],
+    pos: u64,
+    rel: u64,
+    end: u64,
+    ring: u64,
+    limit: u64,
+    shift: u32,
+    mask: u64,
+    depth: u64,
+    mut path: Bytes,
+    p: View[Prices],
+    from: u64,
+    mut reach: u64,
+    horizon: u64,
+    insert: bool,
+) -> (u64, u64, bool) noalloc {
+    // An insertion inside a long match needs only the tree's ordering prefix.
+    let avail = if horizon == 0 {
+        zstd.smaller(end - pos, 512)
+    } else {
+        end - pos
+    }
+    let prefix: u64 = if avail >= 8 {
+        list.word_le(src, pos)
+    } else {
+        let short: u32 = list.word_le(src, pos)
+        int.widen(short)
+    }
+    let w: u32 = int.truncate(prefix)
+    // Three-byte matches need only the most recent prefix. The second
+    // half of the heads roots trees ordered by four or more bytes.
+    let short = short_head(w, shift)
+    let h = (1u64 << (32 - int.widen(shift)))
+        + int.widen(int.wrapping_mul(w, 2654435761u32) >> shift)
+    let prev: u64 = int.widen(heads[short])
+    heads[short] = int.narrow(rel + 1)
+    let mut cand: u64 = int.widen(heads[h])
+    if insert {
+        heads[h] = int.narrow(rel + 1)
+    }
+    let mut left = (rel & mask) * 2
+    let mut right = left + 1
+    let mut best = 2u64
+    let mut tail_len = 0u64
+    let mut tail_dist = 0u64
+    let mut offsets: Inline[u64, 7] = [0; 7]
+    let mut reps = 0u64
+    let mut regular = from * 2
+    let mut cheapest = UNREACHED
+    let mut regular_reps: Inline[u64, 3] = [0; 3]
+    if horizon > 0 {
+        for side in 0u64 .. 2 {
+            let here = read_step(path, from * 2 + side)
+            if here.cost == UNREACHED {
+                continue
+            }
+            if here.cost < cheapest {
+                cheapest = here.cost
+                regular = from * 2 + side
+                regular_reps = here.repeats
+            }
+            let first = if here.literals == 0 {
+                here.repeats[0] - 1
+            } else {
+                here.repeats[0]
+            }
+            for d in [first, here.repeats[1], here.repeats[2]] {
+                if d > 0 && d <= limit && d != offsets[0] && d != offsets[1] && d != offsets[2] {
+                    offsets[reps] = d
+                    reps += 1
+                }
+            }
+        }
+    }
+    // Relative positions are stored plus one. Anything before this
+    // threshold is outside the window or belongs to an earlier frame.
+    let oldest = rel + 1 - limit
+    // Once a short match crosses the horizon, price competing paths to
+    // that same endpoint. A later repeat can avoid a new offset entirely.
+    let remaining = if reach > PRICE_HORIZON {
+        reach - from
+    } else {
+        avail
+    }
+    let first_tree = if horizon != 0 && prev != cand && prev >= oldest && prev <= rel {
+        offsets[reps] = rel + 1 - prev
+        reps + 1
+    } else {
+        reps
+    }
+    let mut m_lo = 0u64
+    let mut m_hi = 0u64
+    for j in 0u64 .. depth + first_tree {
+        let dist = if j < first_tree {
+            offsets[j]
+        } else {
+            if cand < oldest || cand > rel {
+                break
+            }
+            rel + 1 - cand
+        }
+        let idx = history_at(pos, dist, ring)
+        let skip = if j < first_tree {
+            0u64
+        } else {
+            zstd.smaller(m_lo, m_hi)
+        }
+        let mut smaller = false
+        let mut ordered = false
+        let common: u64 = if skip >= 8 {
+            let rem = avail - skip
+            if rem >= 8 {
+                let x: u64 = list.word_le(src, idx + skip)
+                let y: u64 = list.word_le(src, pos + skip)
+                let diff = x ^ y
+                if diff != 0 {
+                    smaller = int.swap_bytes(x) < int.swap_bytes(y)
+                    ordered = true
+                    skip + (int.widen(int.trailing_zeros(diff)) >> 3)
+                } else {
+                    skip + 8 + shared(src, idx + skip + 8, pos + skip + 8, rem - 8)
+                }
+            } else {
+                skip + shared(src, idx + skip, pos + skip, rem)
+            }
+        } else if avail >= 8 {
+            let word: u64 = list.word_le(src, idx)
+            let diff = word ^ prefix
+            if diff != 0 {
+                // The first differing byte orders the suffixes.
+                smaller = int.swap_bytes(word) < int.swap_bytes(prefix)
+                ordered = true
+                int.widen(int.trailing_zeros(diff)) >> 3
+            } else {
+                if avail >= 16 {
+                    let x: u64 = list.word_le(src, idx + 8)
+                    let y: u64 = list.word_le(src, pos + 8)
+                    let diff2 = x ^ y
+                    if diff2 == 0 {
+                        16 + shared(src, idx + 16, pos + 16, avail - 16)
+                    } else {
+                        smaller = int.swap_bytes(x) < int.swap_bytes(y)
+                        ordered = true
+                        8 + (int.widen(int.trailing_zeros(diff2)) >> 3)
+                    }
+                } else {
+                    8 + shared(src, idx + 8, pos + 8, avail - 8)
+                }
+            }
+        } else {
+            shared(src, idx, pos, avail)
+        }
+        let n = if common >= 256 {
+            common
+        } else {
+            zstd.smaller(common, remaining)
+        }
+        if horizon > 0 && n >= 3 && (n > best || (j < reps && tail_len == 0)) {
+            if from + n > horizon || n >= 256 {
+                tail_len = n
+                tail_dist = dist
+            } else {
+                let low = if j < reps {
+                    3u64
+                } else {
+                    best + 1
+                }
+                if from + low > reach + 1 {
+                    unreachable_step(mut path, (reach + 1) * 2)
+                }
+                let mut parent = regular
+                let mut price = UNREACHED
+                let mut next: Inline[u64, 3] = [0; 3]
+                if j >= reps {
+                    // The tree only offers lengths beyond all repeat matches. Both
+                    // paths therefore pay the same new-offset price for this distance.
+                    let oc = zstd.log2(dist + 3)
+                    price = cheapest + (oc << 8) + p.of_total - int.widen(p.of[oc].bits)
+                    next = [dist, regular_reps[0], regular_reps[1]]
+                } else {
+                    let choice = repeat_price(path, p, from, dist)
+                    price = choice.cost
+                    parent = choice.prev
+                    next = choice.repeats
+                }
+                let base = price + p.match_base
+                for length in low .. n + 1 {
+                    // Match lengths 3..34 are direct symbols with no extra bits.
+                    let cost = if length < 35 {
+                        base - int.widen(p.ml[length - 3].bits)
+                    } else {
+                        let mc = ml_code(length)
+                        base + (zstd.ML_BITS[mc] << 8) - int.widen(p.ml[mc].bits)
+                    }
+                    let to = (from + length) * 2
+                    if from + length > reach || cost < path_cost(path, to) {
+                        write_step(
+                            mut path,
+                            to,
+                            PathStep(cost: cost, prev: parent, literals: 0, repeats: next),
+                        )
+                    }
+                }
+                if from + n > reach {
+                    reach = from + n
+                }
+            }
+            if n > best {
+                best = n
+            }
+        }
+        if j < first_tree {
+            continue
+        }
+        if dist > mask {
+            break
+        }
+        let slot = ((cand - 1) & mask) * 2
+        if common == avail || common >= 512 {
+            if insert {
+                chains[left] = chains[slot]
+                chains[right] = chains[slot + 1]
+            }
+            return (tail_len, tail_dist, common >= 512)
+        }
+        if !ordered {
+            smaller = src[idx + common] < src[pos + common]
+        }
+        if smaller {
+            if insert {
+                chains[left] = int.narrow(cand)
+            }
+            left = slot + 1
+            cand = int.widen(chains[left])
+            m_lo = common
+        } else {
+            if insert {
+                chains[right] = int.narrow(cand)
+            }
+            right = slot
+            cand = int.widen(chains[right])
+            m_hi = common
+        }
+    }
+    if insert {
+        chains[left] = 0
+        chains[right] = 0
+    }
+    (tail_len, tail_dist, true)
+}
+
+// At high search depths, seed the first block with its own statistics.
+// Only the heads must be reset. Each insertion overwrites both child links.
+fn scan_priced(
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    depth: u64,
+    window: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: List[u32],
+    mut chains: List[u32],
+    mut path: Bytes,
+    mut block_lits: Bytes,
+    mut seqs: List[u64],
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    let mut prices = Prices(
+        bytes_seen: 256,
+        sequences: 0,
+        literal: [SymbolPrice(count: 1, bits: 0); 256],
+        ll: [SymbolPrice(count: 1, bits: 0); 64],
+        ml: [SymbolPrice(count: 1, bits: 0); 64],
+        of: [SymbolPrice(count: 1, bits: 0); 64],
+        ll_total: weight(36),
+        of_total: weight(32),
+        match_base: weight(36) + weight(53),
+    )
+    if depth >= 1024 && start == 0 && ring == 0 && end >= 1024 {
+        let _ = price_block(
+            mut prices,
+            src,
+            start,
+            end,
+            base,
+            ring,
+            hlog,
+            clog,
+            depth,
+            window,
+            initial_reps,
+            mut heads,
+            mut chains,
+            mut path,
+            mut block_lits,
+            mut seqs,
+        )
+        list.fill_slice(mut heads, 0, 1u64 << hlog, 0)
+    }
+    price_block(
+        mut prices,
+        src,
+        start,
+        end,
+        base,
+        ring,
+        hlog,
+        clog,
+        depth,
+        window,
+        initial_reps,
+        mut heads,
+        mut chains,
+        mut path,
+        mut block_lits,
+        mut seqs,
+    )
+}
+
+// A stride can match the long fields but miss shorter ones in the gaps.
+// Score only runs of at least three. Lane boundaries may underestimate
+// coverage, so verify the chosen distance before emitting any match.
+fn aligned_bytes(src: Bytes, at: u64, idx: u64) -> u64 noalloc {
+    let mut total = 0u64
+    for i in 0u64 .. 4 {
+        let a: Simd[u8, 32] = list.lanes(src, at + i * 32)
+        let b: Simd[u8, 32] = list.lanes(src, idx + i * 32)
+        let mask = simd.bitmask(simd.eq(a, b))
+        let starts = mask & (mask >> 1) & (mask >> 2)
+        total += int.widen(int.count_ones(starts | (starts << 1) | (starts << 2)))
+    }
+    total
+}
+
+fn repeat_stride(
+    src: Bytes,
+    at: u64,
+    ring: u64,
+    cap: u64,
+    seqs: List[u64],
+    count: u64,
+    reps: Inline[u64, 3],
+) -> u64 noalloc {
+    let mut hits = 0u64
+    let mut gaps = 0u64
+    for i in count - 8 .. count {
+        let seq = seqs[i]
+        if seq >> 36 <= 3 {
+            hits += 1
+        }
+        if (seq & 0x3ffff) >= 4 || ((seq >> 18) & 0x3ffff) <= 4 {
+            gaps += 1
+        }
+    }
+    if hits < 6 || gaps < 2 {
+        return 0
+    }
+    let mut stride = 0u64
+    let mut score = 80u64
+    // Overlapping samples can reward a local run over independent repeats.
+    for d in reps {
+        if d >= 128 && d <= cap {
+            let n = aligned_bytes(src, at, history_at(at, d, ring))
+            if n > score {
+                score = n
+                stride = d
+            }
+        }
+    }
+    stride
+}
+
+fn repeat_span(
+    src: Bytes,
+    at: u64,
+    end: u64,
+    ring: u64,
+    cap: u64,
+    stride: u64,
+    recent: u64,
+    mut path: Bytes,
+) -> u64 noalloc {
+    let mut dist = recent
+    let mut score = aligned_bytes(src, at, history_at(at, recent, ring))
+    for step in [stride, recent] {
+        let mut d = 2 * step
+        while d <= cap && d <= step * 32 && score + 3 < 128 {
+            if d != recent {
+                let value = aligned_bytes(src, at, history_at(at, d, ring))
+                if value > score + 3 {
+                    score = value
+                    dist = d
+                }
+            }
+            d += step
+        }
+        if stride == recent {
+            break
+        }
+    }
+    if dist == stride || score < 96 {
+        return 0
+    }
+    let next = at + 128
+    let cover = aligned_bytes(src, next, history_at(next, dist, ring))
+    if cover < 96
+        || (
+            recent == stride
+                && cover <= aligned_bytes(src, next, history_at(next, stride, ring)) + 3
+        ) {
+        return 0
+    }
+    // A failed probe must leave both indexes untouched. Only path scratch
+    // is disposable until we see sustained short and long matches together.
+    let mut pos = at
+    let mut short = 0u64
+    let mut long = 0u64
+    while pos < at + 256 {
+        let idx = history_at(pos, dist, ring)
+        let n = shared(src, idx, pos, zstd.smaller(end - pos, 256))
+        if n == 256 {
+            return 0
+        }
+        if n >= 8 {
+            long += 1
+        } else if n >= 3 {
+            short += 1
+        }
+        let edge = if n < 3 {
+            1u64
+        } else {
+            n | (dist << 32)
+        }
+        list.set_word_le(mut path, (pos - at) * 40, edge)
+        pos += edge & 0xffffffff
+    }
+    if short < 6 || long < 4 {
+        return 0
+    }
+    pos - at
+}
+
+fn price_block(
+    mut prices: Prices,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    depth: u64,
+    window: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: List[u32],
+    mut chains: List[u32],
+    mut path: Bytes,
+    mut block_lits: Bytes,
+    mut seqs: List[u64],
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    let mut reps = initial_reps
+    let mut literals = 0u64
+    let mut count = 0u64
+    // Bound lookahead by this block, independent of the context's capacity.
+    let horizon = (end - start + 128) / 40 - 1
+    let shift: u32 = int.narrow(33 - hlog)
+    let mask = (1u64 << (clog - 1)) - 1
+    // A full block may be followed by another whose bytes decide order past end.
+    let tree_limit = if end - start < zstd.smaller(window, zstd.BLOCK_LIMIT) {
+        end
+    } else {
+        end - 512
+    }
+    let mut anchor = start
+    let mut at = start
+    let mut stride = 0u64
+    let mut probe = if depth >= 1024 {
+        start
+    } else {
+        end
+    }
+    while at + 4 <= end {
+        let mut stop = 0u64
+        if at >= probe && count >= 8 && at + 256 <= end && horizon >= 256 {
+            let cap = zstd.smaller(at + ring, window)
+            let mut recent = reps[0]
+            if stride == 0 && seqs[count - 1] >> 36 <= 3 {
+                probe = at + 128
+                stride = repeat_stride(src, at, ring, cap, seqs, count, reps)
+                recent = stride
+            }
+            if stride > 0 {
+                stop = repeat_span(src, at, end, ring, cap, stride, recent, mut path)
+                if stop == 0 {
+                    stride = 0
+                    probe = at + 128
+                } else {
+                    let mut k = at
+                    while k < at + stop && k + 4 <= end {
+                        let word: u32 = list.word_le(src, k)
+                        heads[short_head(word, shift)] = int.narrow(base + k + 1)
+                        k += 8
+                    }
+                }
+            }
+        }
+        if stop == 0 {
+            let total = weight(prices.bytes_seen)
+            let ll = at - anchor
+            write_step(
+                mut path,
+                0,
+                PathStep(cost: run_price(ll, view prices), prev: 0, literals: ll, repeats: reps),
+            )
+            unreachable_step(mut path, 1)
+            let mut reach = 0u64
+            let mut i = 0u64
+            let mut tail_len = 0u64
+            let mut tail_dist = 0u64
+            while true {
+                let pos = at + i
+                let byte: u64 = int.widen(src[pos])
+                let price = total - zstd.smaller(total - 256, int.widen(prices.literal[byte].bits))
+                let to = (i + 1) * 2
+                let mut best = UNREACHED
+                let mut winner = i * 2
+                for side in 0u64 .. 2 {
+                    let index = i * 2 + side
+                    // Extending either path adds the same byte price. Only the
+                    // winner needs its repeat offsets copied.
+                    let head: u64 = list.word_le(path, index * 20)
+                    let prior = head & 0xffffffff
+                    if prior == UNREACHED {
+                        continue
+                    }
+                    let run = (head >> 32) & 0x3ffff
+                    let cost = if run < 15 {
+                        prior + int.widen(prices.ll[run].bits) - int.widen(prices.ll[run + 1].bits)
+                    } else {
+                        prior - run_price(run, view prices) + run_price(run + 1, view prices)
+                    }
+                    if cost < best {
+                        best = cost
+                        winner = index
+                    }
+                }
+                let chosen = read_step(path, winner)
+                write_step(
+                    mut path,
+                    to + 1,
+                    PathStep(
+                        cost: best + price,
+                        prev: winner,
+                        literals: chosen.literals + 1,
+                        repeats: chosen.repeats,
+                    ),
+                )
+                if i + 1 > reach {
+                    unreachable_step(mut path, to)
+                    reach = i + 1
+                }
+                if pos + 4 <= end {
+                    let safe = pos <= tree_limit
+                    let (
+                        length,
+                        dist,
+                        orderable,
+                    ) = insert_suffix(
+                        src,
+                        mut heads,
+                        mut chains,
+                        pos,
+                        base + pos,
+                        end,
+                        ring,
+                        zstd.smaller(pos + ring, window),
+                        shift,
+                        mask,
+                        depth,
+                        mut path,
+                        view prices,
+                        i,
+                        mut reach,
+                        horizon,
+                        safe,
+                    )
+                    if !safe && orderable {
+                        let _ = insert_suffix(
+                            src,
+                            mut heads,
+                            mut chains,
+                            pos,
+                            base + pos,
+                            end,
+                            ring,
+                            zstd.smaller(pos + ring, window),
+                            shift,
+                            mask,
+                            depth,
+                            mut path,
+                            view prices,
+                            0,
+                            mut reach,
+                            0,
+                            true,
+                        )
+                    }
+                    tail_len = length
+                    tail_dist = dist
+                }
+                if tail_len > 0 {
+                    reach = i
+                    break
+                }
+                i += 1
+                if i == reach {
+                    break
+                }
+            }
+            // Reverse predecessor edges in place before emitting in input order.
+            let mut j = reach * 2
+            if path_cost(path, j + 1) < path_cost(path, j) {
+                j += 1
+            }
+            let mut next_len = tail_len
+            let mut next_dist = tail_dist
+            stop = reach + tail_len
+            if tail_len == 0 && reach > PRICE_HORIZON && j == reach * 2 {
+                // The common endpoint is for comparing prices only. Keep the
+                // winning match intact and index only its unvisited suffix.
+                let last = read_step(path, j)
+                let pos = at + reach
+                next_dist = last.repeats[0]
+                stop += shared(src, history_at(pos, next_dist, ring), pos, end - pos)
+                j = last.prev
+                next_len = stop - j / 2
+            }
+            while true {
+                let step = read_step(path, j)
+                let prev = step.prev
+                let distance = step.repeats[0]
+                list.set_word_le(mut path, (j / 2) * 40, next_len | (next_dist << 32))
+                if j == 0 {
+                    break
+                }
+                next_len = j / 2 - prev / 2
+                next_dist = distance
+                j = prev
+            }
+            if stop > reach {
+                let insert_end = zstd.smaller(at + stop, end - 3)
+                // Sample skipped interiors in the direct table. A later
+                // match can extend back to the start of the unencoded run.
+                let mut k = if tail_len == 0 {
+                    at + reach
+                } else {
+                    at + stop - zstd.smaller(tail_len - 1, 128)
+                }
+                let mut sample = at + reach + 128
+                while sample < k {
+                    let word: u32 = list.word_le(src, sample)
+                    heads[short_head(word, shift)] = int.narrow(base + sample + 1)
+                    sample += 128
+                }
+                while k < insert_end {
+                    let safe = k <= tree_limit
+                    let (
+                        _,
+                        _,
+                        orderable,
+                    ) = insert_suffix(
+                        src,
+                        mut heads,
+                        mut chains,
+                        k,
+                        base + k,
+                        end,
+                        ring,
+                        zstd.smaller(k + ring, window),
+                        shift,
+                        mask,
+                        depth,
+                        mut path,
+                        view prices,
+                        0,
+                        mut reach,
+                        0,
+                        safe,
+                    )
+                    if !safe && orderable {
+                        let _ = insert_suffix(
+                            src,
+                            mut heads,
+                            mut chains,
+                            k,
+                            base + k,
+                            end,
+                            ring,
+                            zstd.smaller(k + ring, window),
+                            shift,
+                            mask,
+                            depth,
+                            mut path,
+                            view prices,
+                            0,
+                            mut reach,
+                            0,
+                            true,
+                        )
+                    }
+                    k += 1
+                }
+            }
+        }
+        let mut j = 0u64
+        while j < stop {
+            let edge: u64 = list.word_le(path, j * 40)
+            let length = edge & 0xffffffff
+            let pos = at + j
+            if length == 1 {
+                let byte: u64 = int.widen(src[pos])
+                prices.literal[byte].count += 4
+                prices.literal[byte]
+                    .bits = int.narrow(weight(int.widen(prices.literal[byte].count)))
+                prices.bytes_seen += 4
+            } else {
+                let dist = edge >> 32
+                let mut begin = pos
+                if length >= 256 {
+                    while begin > anchor
+                        && begin + ring > dist
+                        && src[begin - 1] == src[history_at(begin - 1, dist, ring)] {
+                        begin -= 1
+                    }
+                }
+                let run = begin - anchor
+                let matched = pos + length - begin
+                let offset = encode_offset_value(run, dist, mut reps)
+                observe(mut prices.ll[ll_code(run)])
+                observe(mut prices.of[zstd.log2(offset)])
+                observe(mut prices.ml[ml_code(matched)])
+                prices.sequences += 1
+                if run > 0 {
+                    copy_lits_at(mut block_lits, mut literals, src, anchor, begin)
+                }
+                seqs[count] = run | (matched << 18) | (offset << 36)
+                count += 1
+                anchor = pos + length
+            }
+            j += length
+        }
+        if anchor > at {
+            prices.ll_total = weight(prices.sequences + 36)
+            prices.of_total = weight(prices.sequences + 32)
+            prices.match_base = run_price(0, view prices) + weight(prices.sequences + 53)
+        }
+        at += stop
+    }
+    if count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut literals, src, anchor, end)
+    }
+    (reps, literals, count)
+}
+
+type CodeCounts {
+    ll: Inline[u32, 64],
+    of: Inline[u32, 64],
+    ml: Inline[u32, 64],
+    literals: u64
+}
+
+fn empty_codes() -> CodeCounts noalloc {
+    CodeCounts(ll: [0; 64], of: [0; 64], ml: [0; 64], literals: 0)
+}
+
+fn count_codes(
+    seqs: List[u64],
+    lo: u64,
+    hi: u64,
+    mut codes: Bytes,
+    start: u64,
+    mut counts: CodeCounts,
+) noalloc {
+    let ll_tbl = LL_CODE_TBL
+    let ml_tbl = ML_CODE_TBL
+    let mut literals = 0u64
+    let mut at = start + lo * 3
+    for i in lo .. hi {
+        let packed = seqs[i]
+        let ll = packed & 0x3ffff
+        let lc: u64 = if ll < 16 {
+            ll
+        } else if ll < 64 {
+            int.widen(ll_tbl[ll])
+        } else {
+            let lz: u64 = int.widen(int.leading_zeros(ll))
+            19 + (63 - lz)
+        }
+        let olz: u64 = int.widen(int.leading_zeros(packed >> 36))
+        let oc = 63 - olz
+        let m = ((packed >> 18) & 0x3ffff) - 3
+        let mc: u64 = if m < 32 {
+            m
+        } else if m < 128 {
+            int.widen(ml_tbl[m])
+        } else if m < 256 {
+            43
+        } else {
+            let mlz: u64 = int.widen(int.leading_zeros(m))
+            36 + (63 - mlz)
+        }
+        counts.ll[lc] += 1
+        counts.of[oc] += 1
+        counts.ml[mc] += 1
+        if i + 1 < hi {
+            let packed_code: u32 = int.truncate(lc | (oc << 8) | (mc << 16))
+            list.set_word_le(mut codes, at, packed_code)
+        } else {
+            codes[at] = int.truncate(lc)
+            codes[at + 1] = int.truncate(oc)
+            codes[at + 2] = int.truncate(mc)
+        }
+        at += 3
+        literals += ll
+    }
+    counts.literals += literals
+}
+
+// Approximate n log2(n) in 1/1024 bits. Correct the linear interpolation
+// between powers of two so moving a frequent symbol doesn't skew the cut.
+fn code_weight(n: u64) -> u64 noalloc {
+    if n == 0 {
+        return 0
+    }
+    let k = zstd.log2(n)
+    let x = ((n << 10) >> k) - 1024
+    n * ((k << 10) + x + x * (1024 - x) / 3072)
+}
+
+fn code_bits(counts: View[CodeCounts], n: u64) -> u64 noalloc {
+    let mut sum = 0u64
+    for s in 0u64 .. 36 {
+        sum += code_weight(int.widen(counts.ll[s]))
+    }
+    for s in 0u64 .. 32 {
+        sum += code_weight(int.widen(counts.of[s]))
+    }
+    for s in 0u64 .. 53 {
+        sum += code_weight(int.widen(counts.ml[s]))
+    }
+    3 * code_weight(n) - sum
+}
+
+fn subtract_codes(mut a: CodeCounts, b: View[CodeCounts]) noalloc {
+    for s in 0u64 .. 64 {
+        a.ll[s] -= b.ll[s]
+        a.of[s] -= b.of[s]
+        a.ml[s] -= b.ml[s]
+    }
+    a.literals -= b.literals
+}
+
+fn likely_treeless(lits: Bytes, cut: u64, end: u64) -> bool noalloc {
+    // Avoid projecting a smaller sample's Huffman prices onto a larger suffix.
+    if cut < end - cut {
+        return false
+    }
+    let mut seen: Inline[bool, 256] = [false; 256]
+    for i in 0u64 .. cut {
+        seen[int.widen(lits[i])] = true
+    }
+    for i in cut .. end {
+        if !seen[int.widen(lits[i])] {
+            return false
+        }
+    }
+    true
+}
+
+fn partition_codes(
+    seqs: List[u64],
+    n: u64,
+    mut codes: Bytes,
+    start: u64,
+    mut counts: CodeCounts,
+    mut prefix: CodeCounts,
+) -> u64 noalloc {
+    let mut prefixes: Inline[CodeCounts, 7] = [empty_codes(); 7]
+    for i in 0u64 .. 7 {
+        count_codes(seqs, i * n / 8, (i + 1) * n / 8, mut codes, start, mut counts)
+        prefixes[i] = counts
+    }
+    count_codes(seqs, 7 * n / 8, n, mut codes, start, mut counts)
+    // Reserve 64 bytes for the block header and three sequence tables.
+    // Only a marginal split needs to check whether the second partition
+    // can reuse the first Huffman alphabet, saving another description.
+    let whole = code_bits(view counts, n)
+    let mut best = whole
+    let mut cut = 0u64
+    for i in 0u64 .. 7 {
+        let k = (i + 1) * n / 8
+        let mut right = counts
+        subtract_codes(mut right, view prefixes[i])
+        let cost = code_bits(view prefixes[i], k) + code_bits(view right, n - k) + 64 * 8 * 1024
+        if cost < best {
+            best = cost
+            cut = i + 1
+        }
+    }
+    if cut > 0 {
+        let chosen = prefixes[cut - 1]
+        if best + 64 * 8 * 1024 >= whole && !likely_treeless(codes, chosen.literals, start) {
+            return 0
+        }
+        prefix = chosen
+        subtract_codes(mut counts, view prefix)
+    }
+    cut * n / 8
+}
+
+// Specialized linear-buffer (ring == 0) doubleFast match finder for levels 2 and 3.
+// Eliminates ring-wrap branches, history_at calls, hash-table bounds checks, and
+// non-inlined literal copies on the hot path.
+fn scan_block_double_fast_linear(
+    src: Bytes,
+    block_start: u64,
+    end: u64,
+    min_rel: u64,
+    hlog: u64,
+    clog: u64,
+    win: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: List[u32],
+    mut chains: List[u32],
+    mut block_lits: Bytes,
+    mut seqs: List[u64],
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    let mut r0 = initial_reps[0]
+    let mut r1 = initial_reps[1]
+    let mut r2 = initial_reps[2]
+    let mut lits_len: u64 = 0
+    let mut seq_count: u64 = 0
+    let h_shift_short: u64 = 32 - hlog
+    let h_shift_long: u64 = 64 - clog
+    let h_mask = list.len(heads) - 1
+    let c_mask = list.len(chains) - 1
+    assert(list.len(heads) > 0 && (list.len(heads) & h_mask) == 0)
+    assert(list.len(chains) > 0 && (list.len(chains) & c_mask) == 0)
+    let block_lits_len = list.len(block_lits)
+    let min_cand = min_rel + 1
+    let mut at = block_start
+    let mut anchor = block_start
+    let limit = if end >= 12 {
+        end - 12
+    } else {
+        0u64
+    }
+    while at < limit {
+        let cur = min_cand + at
+        let w8: u64 = list.word_le(src, at)
+        let h_long = (int.wrapping_mul(w8, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_mask
+        let h_short = ((((w8 & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short) & h_mask
+        let c_long32 = chains[h_long]
+        let c_short32 = heads[h_short]
+        let stored: u32 = int.truncate(cur)
+        chains[h_long] = stored
+        heads[h_short] = stored
+        let mut m_len: u64 = 0
+        let mut m_dist: u64 = 0
+        // 1. Check repeat offset r0 at at + 1 (r0 <= win is invariant since win >= 1024).
+        if r0 <= at + 1 {
+            let r_idx = at + 1 - r0
+            let rw8: u64 = list.word_le(src, r_idx)
+            let rdiff = rw8 ^ (w8 >> 8)
+            if (rdiff & 0xffffffff) == 0 {
+                at += 1
+                let rdiff7 = rdiff & 0x00ffffffffffffff
+                m_len = if rdiff7 != 0 {
+                    int.widen(int.trailing_zeros(rdiff7)) >> 3
+                } else {
+                    7 + shared(src, r_idx + 7, at + 7, end - (at + 7))
+                }
+                m_dist = r0
+            }
+        }
+        // 2. Check 8-byte long hash candidate.
+        if m_len == 0 && c_long32 != 0 {
+            let c_long: u64 = int.widen(c_long32)
+            if cur > c_long {
+                let dist = cur - c_long
+                let max_dist = if at < win {
+                    at
+                } else {
+                    win
+                }
+                if dist <= max_dist {
+                    let c_idx = at - dist
+                    let cw8: u64 = list.word_le(src, c_idx)
+                    if cw8 == w8 {
+                        m_len = 8 + shared(src, c_idx + 8, at + 8, end - (at + 8))
+                        while at > anchor && at > dist && src[at - 1] == src[at - 1 - dist] {
+                            at -= 1
+                            m_len += 1
+                        }
+                        m_dist = dist
+                    }
+                }
+            }
+        }
+        // 3. Check 4-byte short hash candidate with 1-step long-match lookahead at at + 1.
+        if m_len == 0 && c_short32 != 0 {
+            let c_short: u64 = int.widen(c_short32)
+            if cur > c_short {
+                let dist = cur - c_short
+                let max_dist = if at < win {
+                    at
+                } else {
+                    win
+                }
+                if dist <= max_dist {
+                    let c_idx = at - dist
+                    let cw8: u64 = list.word_le(src, c_idx)
+                    let diff = cw8 ^ w8
+                    if (diff & 0xffffffff) == 0 {
+                        let w8_1: u64 = list.word_le(src, at + 1)
+                        let h_long_1 = (
+                            int.wrapping_mul(w8_1, 0xCF1BBCDCB7A56463u64) >> h_shift_long
+                        )
+                            & c_mask
+                        let c_long_1_32 = chains[h_long_1]
+                        chains[h_long_1] = int.truncate(cur + 1)
+                        let mut took_next = false
+                        if c_long_1_32 != 0 {
+                            let c1_long: u64 = int.widen(c_long_1_32)
+                            let cur1 = cur + 1
+                            if cur1 > c1_long {
+                                let dist1 = cur1 - c1_long
+                                let max_dist1 = if at + 1 < win {
+                                    at + 1
+                                } else {
+                                    win
+                                }
+                                if dist1 <= max_dist1 {
+                                    let c1_idx = at + 1 - dist1
+                                    let cw8_1: u64 = list.word_le(src, c1_idx)
+                                    if cw8_1 == w8_1 {
+                                        at += 1
+                                        m_len = 8 + shared(src, c1_idx + 8, at + 8, end - (at + 8))
+                                        while at > anchor
+                                            && at > dist1
+                                            && src[at - 1] == src[at - 1 - dist1] {
+                                            at -= 1
+                                            m_len += 1
+                                        }
+                                        m_dist = dist1
+                                        took_next = true
+                                    }
+                                }
+                            }
+                        }
+                        if !took_next {
+                            m_len = if diff != 0 {
+                                int.widen(int.trailing_zeros(diff)) >> 3
+                            } else {
+                                8 + shared(src, c_idx + 8, at + 8, end - (at + 8))
+                            }
+                            while at > anchor && at > dist && src[at - 1] == src[at - 1 - dist] {
+                                at -= 1
+                                m_len += 1
+                            }
+                            m_dist = dist
+                        }
+                    }
+                }
+            }
+        }
+        if m_len == 0 {
+            at += 1 + ((at - anchor) >> 7)
+            continue
+        }
+        let ll = at - anchor
+        if ll > 0 {
+            if ll <= 16 && anchor + 16 <= end && lits_len + 16 <= block_lits_len {
+                let lv: Simd[u8, 16] = list.lanes(src, anchor)
+                list.set_lanes(mut block_lits, lits_len, lv)
+                lits_len += ll
+            } else {
+                copy_lits_at(mut block_lits, mut lits_len, src, anchor, at)
+            }
+        }
+        let off_val: u64 = if ll > 0 {
+            if m_dist == r0 {
+                1
+            } else if m_dist == r1 {
+                r1 = r0
+                r0 = m_dist
+                2
+            } else if m_dist == r2 {
+                r2 = r1
+                r1 = r0
+                r0 = m_dist
+                3
+            } else {
+                r2 = r1
+                r1 = r0
+                r0 = m_dist
+                m_dist + 3
+            }
+        } else if m_dist == r1 {
+            r1 = r0
+            r0 = m_dist
+            1
+        } else if m_dist == r2 {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            2
+        } else if r0 > 1 && m_dist == r0 - 1 {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            3
+        } else {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            m_dist + 3
+        }
+        seqs[seq_count] = ll | (m_len << 18) | (off_val << 36)
+        seq_count += 1
+        let match_start = at
+        at += m_len
+        anchor = at
+        if match_start + 2 < limit {
+            let p_in = match_start + 2
+            let w8_in: u64 = list.word_le(src, p_in)
+            let st_in: u32 = int.truncate(min_cand + p_in)
+            chains[
+                (int.wrapping_mul(w8_in, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_mask
+            ] = st_in
+            heads[
+                ((((w8_in & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short) & h_mask
+            ] = st_in
+        }
+        if at >= block_start + 2 && at < limit {
+            let p_end = at - 2
+            let w8_e: u64 = list.word_le(src, p_end)
+            let st_e: u32 = int.truncate(min_cand + p_end)
+            chains[(int.wrapping_mul(w8_e, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_mask] = st_e
+            heads[
+                ((((w8_e & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short) & h_mask
+            ] = st_e
+        }
+        // Check immediate zero-literal repeat matches via r1.
+        while at < limit {
+            if r1 > at {
+                break
+            }
+            let r1_idx = at - r1
+            let rw8: u64 = list.word_le(src, r1_idx)
+            let w8_r: u64 = list.word_le(src, at)
+            let rdiff = rw8 ^ w8_r
+            if (rdiff & 0xffffffff) != 0 {
+                break
+            }
+            let rm_len: u64 = if rdiff != 0 {
+                int.widen(int.trailing_zeros(rdiff)) >> 3
+            } else {
+                8 + shared(src, r1_idx + 8, at + 8, end - (at + 8))
+            }
+            let rm_dist = r1
+            r1 = r0
+            r0 = rm_dist
+            seqs[seq_count] = (rm_len << 18) | (1u64 << 36)
+            seq_count += 1
+            let st_r: u32 = int.truncate(min_cand + at)
+            chains[(int.wrapping_mul(w8_r, 0xCF1BBCDCB7A56463u64) >> h_shift_long) & c_mask] = st_r
+            heads[
+                ((((w8_r & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short) & h_mask
+            ] = st_r
+            at += rm_len
+            anchor = at
+        }
+    }
+    if seq_count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut lits_len, src, anchor, end)
+    }
+    ([r0, r1, r2], lits_len, seq_count)
+}
+
+// libzstd-style dual hash table (doubleFast) match finder for levels 2 and 3:
+// `heads` indexes 4-byte short matches, `chains` indexes 8-byte long matches,
+// with 1-step long-match lookahead, backward match extension, and zero-literal
+// repeat chaining. Zero hash-chain walks.
+fn scan_block_double_fast(
+    src: Bytes,
+    block_start: u64,
+    end: u64,
+    min_rel: u64,
+    ring: u64,
+    hlog: u64,
+    clog: u64,
+    win: u64,
+    initial_reps: Inline[u64, 3],
+    mut heads: List[u32],
+    mut chains: List[u32],
+    mut block_lits: Bytes,
+    mut seqs: List[u64],
+) -> (Inline[u64, 3], u64, u64) noalloc {
+    if ring == 0 {
+        return scan_block_double_fast_linear(
+            src,
+            block_start,
+            end,
+            min_rel,
+            hlog,
+            clog,
+            win,
+            initial_reps,
+            mut heads,
+            mut chains,
+            mut block_lits,
+            mut seqs,
+        )
+    }
+    let mut r0 = initial_reps[0]
+    let mut r1 = initial_reps[1]
+    let mut r2 = initial_reps[2]
+    let mut lits_len: u64 = 0
+    let mut seq_count: u64 = 0
+    let h_shift_short: u64 = 32 - hlog
+    let h_shift_long: u64 = 64 - clog
+    let no_ring = ring == 0
+    let mut at = block_start
+    let mut anchor = block_start
+    let limit = if end >= 12 {
+        end - 12
+    } else {
+        0u64
+    }
+    while at < limit {
+        let rel = min_rel + at
+        let w8: u64 = list.word_le(src, at)
+        let h_long = int.wrapping_mul(w8, 0xCF1BBCDCB7A56463u64) >> h_shift_long
+        let h_short = (((w8 & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short
+        let c_long32 = chains[h_long]
+        let c_short32 = heads[h_short]
+        let stored: u32 = int.truncate(rel + 1)
+        chains[h_long] = stored
+        heads[h_short] = stored
+        let mut m_len: u64 = 0
+        let mut m_dist: u64 = 0
+        // 1. Check repeat offset r0 at at + 1.
+        if r0 <= at + 1 + ring && r0 <= win {
+            let r_idx = if no_ring {
+                at + 1 - r0
+            } else if r0 <= at + 1 {
+                at + 1 - r0
+            } else {
+                at + 1 + ring - r0
+            }
+            let rw8: u64 = list.word_le(src, r_idx)
+            let rdiff = rw8 ^ (w8 >> 8)
+            if (rdiff & 0xffffffff) == 0 {
+                at += 1
+                let rdiff7 = rdiff & 0x00ffffffffffffff
+                m_len = if rdiff7 != 0 {
+                    int.widen(int.trailing_zeros(rdiff7)) >> 3
+                } else {
+                    7 + shared(src, r_idx + 7, at + 7, end - (at + 7))
+                }
+                m_dist = r0
+            }
+        }
+        // 2. Check 8-byte long hash candidate.
+        if m_len == 0 && c_long32 != 0 {
+            let c_long: u64 = int.widen(c_long32)
+            let c_rel = c_long - 1
+            if c_rel + ring >= min_rel && rel > c_rel {
+                let dist = rel - c_rel
+                if dist <= win {
+                    let c_idx = if no_ring {
+                        at - dist
+                    } else if dist <= at {
+                        at - dist
+                    } else {
+                        at + ring - dist
+                    }
+                    let cw8: u64 = list.word_le(src, c_idx)
+                    if cw8 == w8 {
+                        m_len = 8 + shared(src, c_idx + 8, at + 8, end - (at + 8))
+                        if no_ring {
+                            while at > anchor && at > dist && src[at - 1] == src[at - 1 - dist] {
+                                at -= 1
+                                m_len += 1
+                            }
+                        } else {
+                            while at > anchor
+                                && at + ring > dist
+                                && src[at - 1] == src[history_at(at - 1, dist, ring)] {
+                                at -= 1
+                                m_len += 1
+                            }
+                        }
+                        m_dist = dist
+                    }
+                }
+            }
+        }
+        // 3. Check 4-byte short hash candidate with 1-step long-match lookahead at at + 1.
+        if m_len == 0 && c_short32 != 0 {
+            let c_short: u64 = int.widen(c_short32)
+            let c_rel = c_short - 1
+            if c_rel + ring >= min_rel && rel > c_rel {
+                let dist = rel - c_rel
+                if dist <= win {
+                    let c_idx = if no_ring {
+                        at - dist
+                    } else if dist <= at {
+                        at - dist
+                    } else {
+                        at + ring - dist
+                    }
+                    let cw8: u64 = list.word_le(src, c_idx)
+                    let diff = cw8 ^ w8
+                    if (diff & 0xffffffff) == 0 {
+                        let w8_1: u64 = list.word_le(src, at + 1)
+                        let h_long_1 = int.wrapping_mul(w8_1, 0xCF1BBCDCB7A56463u64) >> h_shift_long
+                        let c_long_1_32 = chains[h_long_1]
+                        chains[h_long_1] = int.truncate(rel + 2)
+                        let mut took_next = false
+                        if c_long_1_32 != 0 {
+                            let c1_long: u64 = int.widen(c_long_1_32)
+                            let c1_rel = c1_long - 1
+                            if c1_rel + ring >= min_rel && rel + 1 > c1_rel {
+                                let dist1 = rel + 1 - c1_rel
+                                if dist1 <= win {
+                                    let c1_idx = if no_ring {
+                                        at + 1 - dist1
+                                    } else if dist1 <= at + 1 {
+                                        at + 1 - dist1
+                                    } else {
+                                        at + 1 + ring - dist1
+                                    }
+                                    let cw8_1: u64 = list.word_le(src, c1_idx)
+                                    if cw8_1 == w8_1 {
+                                        at += 1
+                                        m_len = 8 + shared(src, c1_idx + 8, at + 8, end - (at + 8))
+                                        if no_ring {
+                                            while at > anchor
+                                                && at > dist1
+                                                && src[at - 1] == src[at - 1 - dist1] {
+                                                at -= 1
+                                                m_len += 1
+                                            }
+                                        } else {
+                                            while at > anchor
+                                                && at + ring > dist1
+                                                && src[at - 1]
+                                                    == src[history_at(at - 1, dist1, ring)] {
+                                                at -= 1
+                                                m_len += 1
+                                            }
+                                        }
+                                        m_dist = dist1
+                                        took_next = true
+                                    }
+                                }
+                            }
+                        }
+                        if !took_next {
+                            m_len = if diff != 0 {
+                                int.widen(int.trailing_zeros(diff)) >> 3
+                            } else {
+                                8 + shared(src, c_idx + 8, at + 8, end - (at + 8))
+                            }
+                            if no_ring {
+                                while at > anchor
+                                    && at > dist
+                                    && src[at - 1] == src[at - 1 - dist] {
+                                    at -= 1
+                                    m_len += 1
+                                }
+                            } else {
+                                while at > anchor
+                                    && at + ring > dist
+                                    && src[at - 1] == src[history_at(at - 1, dist, ring)] {
+                                    at -= 1
+                                    m_len += 1
+                                }
+                            }
+                            m_dist = dist
+                        }
+                    }
+                }
+            }
+        }
+        if m_len == 0 {
+            at += 1 + ((at - anchor) >> 7)
+            continue
+        }
+        let ll = at - anchor
+        if ll > 0 {
+            copy_lits_at(mut block_lits, mut lits_len, src, anchor, at)
+        }
+        let off_val: u64 = if ll > 0 {
+            if m_dist == r0 {
+                1
+            } else if m_dist == r1 {
+                r1 = r0
+                r0 = m_dist
+                2
+            } else if m_dist == r2 {
+                r2 = r1
+                r1 = r0
+                r0 = m_dist
+                3
+            } else {
+                r2 = r1
+                r1 = r0
+                r0 = m_dist
+                m_dist + 3
+            }
+        } else if m_dist == r1 {
+            r1 = r0
+            r0 = m_dist
+            1
+        } else if m_dist == r2 {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            2
+        } else if r0 > 1 && m_dist == r0 - 1 {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            3
+        } else {
+            r2 = r1
+            r1 = r0
+            r0 = m_dist
+            m_dist + 3
+        }
+        seqs[seq_count] = ll | (m_len << 18) | (off_val << 36)
+        seq_count += 1
+        let match_start = at
+        at += m_len
+        anchor = at
+        if match_start + 2 < limit {
+            let p_in = match_start + 2
+            let w8_in: u64 = list.word_le(src, p_in)
+            let st_in: u32 = int.truncate(min_rel + p_in + 1)
+            chains[int.wrapping_mul(w8_in, 0xCF1BBCDCB7A56463u64) >> h_shift_long] = st_in
+            heads[(((w8_in & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short] = st_in
+        }
+        if at >= block_start + 2 && at < limit {
+            let p_end = at - 2
+            let w8_e: u64 = list.word_le(src, p_end)
+            let st_e: u32 = int.truncate(min_rel + p_end + 1)
+            chains[int.wrapping_mul(w8_e, 0xCF1BBCDCB7A56463u64) >> h_shift_long] = st_e
+            heads[(((w8_e & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short] = st_e
+        }
+        // Check immediate zero-literal repeat matches via r1.
+        while at < limit {
+            if r1 > at + ring || r1 > win {
+                break
+            }
+            let r1_idx = if no_ring {
+                at - r1
+            } else if r1 <= at {
+                at - r1
+            } else {
+                at + ring - r1
+            }
+            let rw8: u64 = list.word_le(src, r1_idx)
+            let w8_r: u64 = list.word_le(src, at)
+            let rdiff = rw8 ^ w8_r
+            if (rdiff & 0xffffffff) != 0 {
+                break
+            }
+            let rm_len: u64 = if rdiff != 0 {
+                int.widen(int.trailing_zeros(rdiff)) >> 3
+            } else {
+                8 + shared(src, r1_idx + 8, at + 8, end - (at + 8))
+            }
+            let rm_dist = r1
+            r1 = r0
+            r0 = rm_dist
+            seqs[seq_count] = (rm_len << 18) | (1u64 << 36)
+            seq_count += 1
+            let st_r: u32 = int.truncate(min_rel + at + 1)
+            chains[int.wrapping_mul(w8_r, 0xCF1BBCDCB7A56463u64) >> h_shift_long] = st_r
+            heads[(((w8_r & 0xffffffff) * 2654435761u64) & 0xffffffff) >> h_shift_short] = st_r
+            at += rm_len
+            anchor = at
+        }
+    }
+    if seq_count > 0 && anchor < end {
+        copy_lits_at(mut block_lits, mut lits_len, src, anchor, end)
+    }
+    ([r0, r1, r2], lits_len, seq_count)
+}

@@ -1,0 +1,1897 @@
+// Block payloads are buffered before reverse-bit decoding.
+pub type ZstdError: key =
+    Truncated
+    | BadMagic
+    | ReservedBit
+    | Corrupt
+    | BlockOversize
+    | Checksum
+    | ContentSize
+    | WindowTooLarge(u64)
+    | TooLarge
+    | TrailingData(u64)
+
+pub type Error = Data(ZstdError)
+
+pkg const BLOCK_LIMIT: u64 = 131072
+
+type Fse: send {
+    log: u64,
+    present: bool,
+    entries: Inline[u64, 512]
+}
+
+type Huffman: send {
+    log: u64,
+    // The high byte is the symbol, the low byte its code length.
+    entries: Inline[u16, 2048]
+}
+
+type Tables: send {
+    literals: Fse,
+    offsets: Fse,
+    matches: Fse,
+    huffman: Huffman,
+    repeats: Inline[u64, 3]
+}
+
+type DictionaryState: send {
+    id: u64,
+    content: Bytes,
+    tables: Tables
+}
+
+pub opaque type Dictionary {
+    state: DictionaryState
+}
+
+pkg type Weights {
+    values: Inline[u64, 256],
+    len: u64
+}
+
+pkg fn empty_weights() -> Weights noalloc {
+    Weights(values: [0; 256], len: 0)
+}
+
+fn weight_push(mut weights: Weights, n: u64) noalloc {
+    weights.values[weights.len] = n
+    weights.len += 1
+}
+
+fn empty_fse() -> Fse noalloc {
+    Fse(log: 0, present: false, entries: [0; 512])
+}
+
+fn empty_tables() -> Tables noalloc {
+    Tables(
+        literals: empty_fse(),
+        offsets: empty_fse(),
+        matches: empty_fse(),
+        huffman: Huffman(log: 0, entries: [0; 2048]),
+        repeats: [1, 4, 8],
+    )
+}
+
+type Cursor {
+    pos: u64,
+}
+
+type Bits {
+    pos: u64,
+    loaded: u64,
+    buffer: u64,
+    valid: u64,
+}
+
+type Reverse {
+    left: u64,
+    pos: u64,
+    buffer: u64,
+    valid: u64,
+}
+
+// Every caller passes a positive value.
+pkg fn log2(value: u64) -> u64 noalloc {
+    int.widen(63u32 - int.leading_zeros(value))
+}
+
+fn word(data: Bytes, mut c: Cursor, n: u64) -> Result[u64, ZstdError] noalloc {
+    if n > list.len(data) - c.pos {
+        return Error(Truncated())
+    }
+    let mut value: u64 = 0
+    let mut i: u64 = 0
+    while i < n {
+        let byte: u64 = int.widen(data[c.pos + i])
+        value = value | (byte << (8 * i))
+        i += 1
+    }
+    c.pos += n
+    Ok(value)
+}
+
+fn section(data: Bytes, mut c: Cursor, n: u64) -> Result[u64, ZstdError] noalloc {
+    if n > list.len(data) - c.pos {
+        return Error(Truncated())
+    }
+    let start = c.pos
+    c.pos += n
+    Ok(start)
+}
+
+// Forward normalized-count headers use a low-aligned 64-bit reservoir.
+fn forward(data: Bytes, mut b: Bits, n: u64) -> Result[u64, ZstdError] noalloc {
+    if n > list.len(data) * 8 - b.pos {
+        return Error(Truncated())
+    }
+    if b.valid < n {
+        while b.valid <= 56 && b.loaded < list.len(data) {
+            let byte: u64 = int.widen(data[b.loaded])
+            b.buffer = b.buffer | (byte << b.valid)
+            b.loaded += 1
+            b.valid += 8
+        }
+    }
+    let value = b.buffer & ((1u64 << n) - 1)
+    b.buffer = b.buffer >> n
+    b.valid -= n
+    b.pos += n
+    Ok(value)
+}
+
+fn reverse(data: Bytes) -> Result[Reverse, ZstdError] noalloc {
+    let len = list.len(data)
+    if len == 0 {
+        return Error(Corrupt())
+    }
+    let last: u64 = int.widen(data[len - 1])
+    if last == 0 {
+        return Error(Corrupt())
+    }
+    let valid = log2(last)
+    let buffer = if valid == 0 {
+        0u64
+    } else {
+        (last & ((1u64 << valid) - 1)) << (64 - valid)
+    }
+    Ok(Reverse(left: (len - 1) * 8 + valid, pos: len - 1, buffer: buffer, valid: valid))
+}
+
+// A high-aligned 64-bit reservoir. Each input byte is loaded only once;
+// the section end and stop bit are checked before any refill, including tails.
+// Away from the stream start one little-endian word load supplies every whole
+// byte that fits, the same bytes and order as the byte-at-a-time tail.
+fn refill(data: Bytes, mut b: Reverse) -> () noalloc {
+    if b.pos >= 8 {
+        let whole = (64 - b.valid) >> 3
+        if whole > 0 {
+            let w: u64 = list.word_le(data, b.pos - 8)
+            b.buffer = b.buffer | ((w >> (64 - 8 * whole)) << (64 - b.valid - 8 * whole))
+            b.pos -= whole
+            b.valid += 8 * whole
+        }
+        return
+    }
+    while b.valid <= 56 && b.pos > 0 {
+        b.pos -= 1
+        let byte: u64 = int.widen(data[b.pos])
+        b.buffer = b.buffer | (byte << (56 - b.valid))
+        b.valid += 8
+    }
+}
+
+fn backward(data: Bytes, mut b: Reverse, n: u64) -> Result[u64, ZstdError] noalloc {
+    if n == 0 {
+        return Ok(0)
+    }
+    if b.valid < n {
+        if n > b.left {
+            return Error(Corrupt())
+        }
+        refill(data, mut b)
+    }
+    let value = b.buffer >> (64 - n)
+    b.buffer = b.buffer << n
+    b.valid -= n
+    b.left -= n
+    Ok(value)
+}
+
+// Convert a branchless DStream position (ptr >= 8, 0 <= bc <= 63, unread bits = ptr * 8 - bc)
+// back to a Reverse reader for the stream's final bytes.
+fn dstream_to_reverse(data: Bytes, ptr: u64, bc: u64) -> Reverse noalloc {
+    let step = bc >> 3
+    let p = ptr - step
+    let rem = bc & 7
+    if rem == 0 {
+        Reverse(left: p * 8, pos: p, buffer: 0, valid: 0)
+    } else {
+        let byte: u64 = int.widen(data[p - 1])
+        Reverse(left: p * 8 - rem, pos: p - 1, buffer: byte << (56 + rem), valid: 8 - rem)
+    }
+}
+
+// Packed Fse entry layout (64 bits):
+//   0..17  (18b): base length (LL_BASE / ML_BASE) or offset code / weight
+//  18..22  ( 5b): extra bit width (LL_BITS / ML_BITS, 0..16)
+//  23..26  ( 4b): FSE transition bit width (0..9)
+//  27..35  ( 9b): FSE transition bit mask ((1 << fse_bits) - 1)
+//  36..51  (16b): extra bit mask ((1 << extra_bits) - 1)
+//  55..63  ( 9b): FSE aligned state base (0..511)
+fn fse_value(which: u64, sym: u64) -> u64 noalloc {
+    if which == 0 {
+        let bits = LL_BITS[sym]
+        let mask = (1u64 << bits) - 1
+        LL_BASE[sym] | (bits << 18) | (mask << 36)
+    } else if which == 2 {
+        let bits = ML_BITS[sym]
+        let mask = (1u64 << bits) - 1
+        ML_BASE[sym] | (bits << 18) | (mask << 36)
+    } else {
+        sym
+    }
+}
+
+// Normalized counts plus one (0 = -1, 1 = absent). A single positive count
+// filling the table is valid. Finish checking before replacing a live table.
+fn build_fse_kind(
+    values: View[Weights],
+    accuracy: u64,
+    which: u64,
+    mut table: Fse,
+) -> Result[(), ZstdError] noalloc {
+    let size = 1u64 << accuracy
+    let mask_pos = size - 1
+    let mut symbols: Inline[u8, 512] = [0; 512]
+    let mut high = size
+    let mut next: Inline[u16, 256] = [0; 256]
+    let mut sym_vals: Inline[u64, 256] = [0; 256]
+    let mut symbol: u64 = 0
+    let mut total: u64 = 0
+    while symbol < values.len {
+        let v = values.values[symbol]
+        if v == 0 {
+            if high == 0 {
+                return Error(Corrupt())
+            }
+            high -= 1
+            symbols[high] = int.truncate(symbol)
+            next[symbol] = 1
+            sym_vals[symbol] = fse_value(which, symbol)
+            total += 1
+        } else if v > 1 {
+            if v - 1 > size {
+                return Error(Corrupt())
+            }
+            next[symbol] = int.truncate(v - 1)
+            sym_vals[symbol] = fse_value(which, symbol)
+            total += v - 1
+        }
+        symbol += 1
+    }
+    if total != size {
+        return Error(Corrupt())
+    }
+    let step = (size >> 1) + (size >> 3) + 3
+    let mut position: u64 = 0
+    symbol = 0
+    while symbol < values.len {
+        let v = values.values[symbol]
+        if v > 1 {
+            let sym_u8: u8 = int.truncate(symbol)
+            let mut i: u64 = 0
+            let cnt = v - 1
+            while i < cnt {
+                symbols[position] = sym_u8
+                position = (position + step) & mask_pos
+                while position >= high {
+                    position = (position + step) & mask_pos
+                }
+                i += 1
+            }
+        }
+        symbol += 1
+    }
+    if position != 0 {
+        return Error(Corrupt())
+    }
+    let mut i: u64 = 0
+    while i < size {
+        let sym: u64 = int.widen(symbols[i])
+        let state: u64 = int.widen(next[sym])
+        next[sym] += 1
+        let bits = accuracy - (63 - int.widen(int.leading_zeros(state)))
+        let fse_mask = (1u64 << bits) - 1
+        let value = sym_vals[sym]
+        let base = (state << bits) - size
+        table.entries[i] = value | (bits << 23) | (fse_mask << 27) | (base << 55)
+        i += 1
+    }
+    table.log = accuracy
+    table.present = true
+    Ok(())
+}
+
+// Zig Table.decode: variable-width probabilities, zero runs, then byte align.
+fn read_fse(
+    data: Bytes,
+    mut c: Cursor,
+    max_symbols: u64,
+    max_log: u64,
+    which: u64,
+    mut table: Fse,
+) -> Result[(), ZstdError] noalloc {
+    let chunk = list.slice(data, c.pos, list.len(data))
+    let mut b = Bits(pos: 0, loaded: 0, buffer: 0, valid: 0)
+    let accuracy = forward(chunk, mut b, 4)? + 5
+    if accuracy > max_log {
+        return Error(Corrupt())
+    }
+    let size = 1u64 << accuracy
+    let mut total: u64 = 0
+    let mut values = empty_weights()
+    while total < size {
+        if values.len >= max_symbols {
+            return Error(Corrupt())
+        }
+        let remaining = size - total + 1
+        let width = log2(remaining) + 1
+        let small = forward(chunk, mut b, width - 1)?
+        let cutoff = (1u64 << width) - 1 - remaining
+        let mut value = small
+        if small >= cutoff {
+            value += forward(chunk, mut b, 1)? << (width - 1)
+            if value >= 1u64 << (width - 1) {
+                value -= cutoff
+            }
+        }
+        let probability = if value == 0 {
+            1u64
+        } else {
+            value - 1
+        }
+        if probability > size - total {
+            return Error(Corrupt())
+        }
+        total += probability
+        weight_push(mut values, value)
+        if value == 1 {
+            while true {
+                let count = forward(chunk, mut b, 2)?
+                if count > max_symbols - values.len {
+                    return Error(Corrupt())
+                }
+                let mut i: u64 = 0
+                while i < count {
+                    weight_push(mut values, 1)
+                    i += 1
+                }
+                if count < 3 {
+                    break
+                }
+            }
+        }
+    }
+    c.pos += (b.pos + 7) / 8
+    build_fse_kind(view values, accuracy, which, mut table)
+}
+
+// Zig HuffmanTree.assignWeights: two interleaved FSE states. A state update
+// that crosses the bitstream end emits the other state's final symbol too.
+fn fse_weights(data: Bytes) -> Result[Weights, ZstdError] noalloc {
+    let mut c = Cursor(pos: 0)
+    let mut decoding_table = empty_fse()
+    read_fse(data, mut c, 256, 6, 3, mut decoding_table)?
+    let stream = list.slice(data, c.pos, list.len(data))
+    let mut b = reverse(stream)?
+    let mut state = backward(stream, mut b, decoding_table.log)?
+    let mut other = backward(stream, mut b, decoding_table.log)?
+    let mut weights = empty_weights()
+    while weights.len < 255 {
+        let entry = decoding_table.entries[state]
+        if entry & 255 > 11 {
+            return Error(Corrupt())
+        }
+        weight_push(mut weights, entry & 255)
+        let bits = (entry >> 23) & 15
+        if bits > b.left {
+            let last = decoding_table.entries[other] & 255
+            if last > 11 || weights.len >= 255 {
+                return Error(Corrupt())
+            }
+            weight_push(mut weights, last)
+            return Ok(weights)
+        }
+        let next = (entry >> 55) | backward(stream, mut b, bits)?
+        state = other
+        other = next
+    }
+    Error(Corrupt())
+}
+
+// Zig HuffmanTree.build, with the RFC's exact power-of-two remainder check.
+// Weight ordering puts the longest codes first; each fills 2^(weight-1)
+// contiguous lookup entries. Table entries carry the consumed code length.
+// The tree is built in place after every check, so a refusal leaves it unchanged.
+fn build_huffman(initial_weights: Weights, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
+    let mut weights = initial_weights
+    let mut total: u64 = 0
+    let mut i: u64 = 0
+    while i < weights.len {
+        let w = weights.values[i]
+        if w > 11 {
+            return Error(Corrupt())
+        }
+        if w > 0 {
+            total += 1u64 << (w - 1)
+        }
+        i += 1
+    }
+    if total == 0 || total >= 2048 {
+        return Error(Corrupt())
+    }
+    let accuracy = log2(total) + 1
+    let remainder = (1u64 << accuracy) - total
+    if remainder & (remainder - 1) != 0 {
+        return Error(Corrupt())
+    }
+    weight_push(mut weights, log2(remainder) + 1)
+    let mut count: Inline[u64, 12] = [0; 12]
+    i = 0
+    while i < weights.len {
+        count[weights.values[i]] += 1
+        i += 1
+    }
+    if count[1] < 2 || count[1] % 2 != 0 {
+        return Error(Corrupt())
+    }
+    // Symbols of one weight are contiguous in ascending order, lighter weights
+    // first, so each weight's first entry is the span of all lighter ones.
+    let mut next: Inline[u64, 12] = [0; 12]
+    let mut weight: u64 = 1
+    let mut at: u64 = 0
+    while weight <= accuracy {
+        next[weight] = at
+        at += count[weight] << (weight - 1)
+        weight += 1
+    }
+    i = 0
+    while i < weights.len {
+        let w = weights.values[i]
+        if w > 0 {
+            let n = 1u64 << (w - 1)
+            let first = next[w]
+            let entry: u16 = int.narrow((i << 8) | (accuracy + 1 - w))
+            let mut j: u64 = 0
+            while j < n {
+                tree.entries[first + j] = entry
+                j += 1
+            }
+            next[w] = first + n
+        }
+        i += 1
+    }
+    tree.log = accuracy
+    Ok(())
+}
+
+fn read_huffman(data: Bytes, mut c: Cursor, mut tree: Huffman) -> Result[(), ZstdError] noalloc {
+    let header = word(data, mut c, 1)?
+    if header < 128 {
+        let start_compressed = section(data, mut c, header)?
+        let compressed = list.slice(data, start_compressed, c.pos)
+        let weights = fse_weights(compressed)?
+        return build_huffman(weights, mut tree)
+    }
+    let n = header - 127
+    let start_bytes = section(data, mut c, (n + 1) / 2)?
+    let chunk = list.slice(data, start_bytes, c.pos)
+    let mut weights = empty_weights()
+    let mut i: u64 = 0
+    while i < n {
+        let byte: u64 = int.widen(chunk[i / 2])
+        let w = if i % 2 == 0 {
+            byte >> 4
+        } else {
+            byte & 15
+        }
+        weight_push(mut weights, w)
+        i += 1
+    }
+    build_huffman(weights, mut tree)
+}
+
+fn huffman_symbol(
+    data: Bytes,
+    tree: View[Huffman],
+    mut b: Reverse,
+) -> Result[u8, ZstdError] noalloc {
+    if b.valid < tree.log {
+        refill(data, mut b)
+    }
+    let entry: u64 = int.widen(tree.entries[b.buffer >> (64 - tree.log)])
+    let bits = entry & 15
+    if bits == 0 || bits > b.left {
+        return Error(Corrupt())
+    }
+    b.left -= bits
+    b.valid -= bits
+    b.buffer = b.buffer << bits
+    Ok(int.truncate(entry >> 8))
+}
+
+// Decode out[lo..hi] in place; the caller sized out.
+fn huffman_stream(
+    data: Bytes,
+    tree: View[Huffman],
+    lo: u64,
+    hi: u64,
+    mut out: Bytes,
+) -> Result[(), ZstdError] noalloc {
+    let len = list.len(data)
+    if len == 0 {
+        return Error(Corrupt())
+    }
+    let last_byte: u64 = int.widen(data[len - 1])
+    if last_byte == 0 {
+        return Error(Corrupt())
+    }
+    let log = tree.log
+    if log == 0 || log > 11 {
+        return Error(Corrupt())
+    }
+    let shift = 64 - log
+    let mut i = lo
+    let mut b = if len >= 16 && hi >= lo + 4 {
+        let mut p = len
+        let mut bc = 8 - (log2(last_byte) & 7)
+        while i + 4 <= hi && p >= 16 {
+            p -= bc >> 3
+            bc &= 7
+            let mut c: u64 = list.word_le(data, p - 8) << bc
+            let e0: u64 = int.widen(tree.entries[(c >> shift) & 2047])
+            let n0 = e0 & 15
+            c = c << n0
+            bc += n0
+            let e1: u64 = int.widen(tree.entries[(c >> shift) & 2047])
+            let n1 = e1 & 15
+            c = c << n1
+            bc += n1
+            let e2: u64 = int.widen(tree.entries[(c >> shift) & 2047])
+            let n2 = e2 & 15
+            c = c << n2
+            bc += n2
+            let e3: u64 = int.widen(tree.entries[(c >> shift) & 2047])
+            bc += e3 & 15
+            let w: u32 = int.truncate(
+                (e0 >> 8) | (e1 & 0xff00) | ((e2 & 0xff00) << 8) | ((e3 & 0xff00) << 16),
+            )
+            list.set_word_le(mut out, i, w)
+            i += 4
+        }
+        dstream_to_reverse(data, p, bc)
+    } else {
+        reverse(data)?
+    }
+    while i < hi {
+        out[i] = huffman_symbol(data, tree, mut b)?
+        i += 1
+    }
+    if b.left != 0 {
+        return Error(Corrupt())
+    }
+    Ok(())
+}
+
+// The four streams decode interleaved; every failure is Corrupt, so the
+// order in which streams fail is unobservable.
+fn huffman_four(
+    s1: Bytes,
+    s2: Bytes,
+    s3: Bytes,
+    s4: Bytes,
+    tree: View[Huffman],
+    quarter: u64,
+    size: u64,
+    mut out: Bytes,
+) -> Result[(), ZstdError] noalloc {
+    let n1 = list.len(s1)
+    let n2 = list.len(s2)
+    let n3 = list.len(s3)
+    let n4 = list.len(s4)
+    if n1 == 0 || n2 == 0 || n3 == 0 || n4 == 0 {
+        return Error(Corrupt())
+    }
+    let lb1: u64 = int.widen(s1[n1 - 1])
+    let lb2: u64 = int.widen(s2[n2 - 1])
+    let lb3: u64 = int.widen(s3[n3 - 1])
+    let lb4: u64 = int.widen(s4[n4 - 1])
+    if lb1 == 0 || lb2 == 0 || lb3 == 0 || lb4 == 0 {
+        return Error(Corrupt())
+    }
+    let log = tree.log
+    if log == 0 || log > 11 {
+        return Error(Corrupt())
+    }
+    let shift = 64 - log
+    let last = size - 3 * quarter
+    let q2 = 2 * quarter
+    let q3 = 3 * quarter
+    let mut k: u64 = 0
+    let (b10, b20, b30, b40) = if n1 >= 16 && n2 >= 16 && n3 >= 16 && n4 >= 16 && last >= 4 {
+        let mut p1 = n1
+        let mut p2 = n2
+        let mut p3 = n3
+        let mut p4 = n4
+        let mut bc1 = 8 - (log2(lb1) & 7)
+        let mut bc2 = 8 - (log2(lb2) & 7)
+        let mut bc3 = 8 - (log2(lb3) & 7)
+        let mut bc4 = 8 - (log2(lb4) & 7)
+        while k + 4 <= last && p1 >= 16 && p2 >= 16 && p3 >= 16 && p4 >= 16 {
+            p1 -= bc1 >> 3
+            bc1 &= 7
+            let mut c1: u64 = list.word_le(s1, p1 - 8) << bc1
+            p2 -= bc2 >> 3
+            bc2 &= 7
+            let mut c2: u64 = list.word_le(s2, p2 - 8) << bc2
+            p3 -= bc3 >> 3
+            bc3 &= 7
+            let mut c3: u64 = list.word_le(s3, p3 - 8) << bc3
+            p4 -= bc4 >> 3
+            bc4 &= 7
+            let mut c4: u64 = list.word_le(s4, p4 - 8) << bc4
+            // Left-aligned 64-bit shift keeps only the runtime `log` bits; `& 2047` exposes the table bound.
+            let a0: u64 = int.widen(tree.entries[(c1 >> shift) & 2047])
+            let d0: u64 = int.widen(tree.entries[(c2 >> shift) & 2047])
+            let g0: u64 = int.widen(tree.entries[(c3 >> shift) & 2047])
+            let h0: u64 = int.widen(tree.entries[(c4 >> shift) & 2047])
+            let an0 = a0 & 15
+            c1 = c1 << an0
+            bc1 += an0
+            let dn0 = d0 & 15
+            c2 = c2 << dn0
+            bc2 += dn0
+            let gn0 = g0 & 15
+            c3 = c3 << gn0
+            bc3 += gn0
+            let hn0 = h0 & 15
+            c4 = c4 << hn0
+            bc4 += hn0
+            let mut w1 = a0 >> 8
+            let mut w2 = d0 >> 8
+            let mut w3 = g0 >> 8
+            let mut w4 = h0 >> 8
+            let a1: u64 = int.widen(tree.entries[(c1 >> shift) & 2047])
+            let d1: u64 = int.widen(tree.entries[(c2 >> shift) & 2047])
+            let g1: u64 = int.widen(tree.entries[(c3 >> shift) & 2047])
+            let h1: u64 = int.widen(tree.entries[(c4 >> shift) & 2047])
+            let an1 = a1 & 15
+            c1 = c1 << an1
+            bc1 += an1
+            let dn1 = d1 & 15
+            c2 = c2 << dn1
+            bc2 += dn1
+            let gn1 = g1 & 15
+            c3 = c3 << gn1
+            bc3 += gn1
+            let hn1 = h1 & 15
+            c4 = c4 << hn1
+            bc4 += hn1
+            w1 = w1 | (a1 & 0xff00)
+            w2 = w2 | (d1 & 0xff00)
+            w3 = w3 | (g1 & 0xff00)
+            w4 = w4 | (h1 & 0xff00)
+            let a2: u64 = int.widen(tree.entries[(c1 >> shift) & 2047])
+            let d2: u64 = int.widen(tree.entries[(c2 >> shift) & 2047])
+            let g2: u64 = int.widen(tree.entries[(c3 >> shift) & 2047])
+            let h2: u64 = int.widen(tree.entries[(c4 >> shift) & 2047])
+            let an2 = a2 & 15
+            c1 = c1 << an2
+            bc1 += an2
+            let dn2 = d2 & 15
+            c2 = c2 << dn2
+            bc2 += dn2
+            let gn2 = g2 & 15
+            c3 = c3 << gn2
+            bc3 += gn2
+            let hn2 = h2 & 15
+            c4 = c4 << hn2
+            bc4 += hn2
+            w1 = w1 | ((a2 & 0xff00) << 8)
+            w2 = w2 | ((d2 & 0xff00) << 8)
+            w3 = w3 | ((g2 & 0xff00) << 8)
+            w4 = w4 | ((h2 & 0xff00) << 8)
+            let a3: u64 = int.widen(tree.entries[(c1 >> shift) & 2047])
+            let d3: u64 = int.widen(tree.entries[(c2 >> shift) & 2047])
+            let g3: u64 = int.widen(tree.entries[(c3 >> shift) & 2047])
+            let h3: u64 = int.widen(tree.entries[(c4 >> shift) & 2047])
+            bc1 += a3 & 15
+            bc2 += d3 & 15
+            bc3 += g3 & 15
+            bc4 += h3 & 15
+            let out1: u32 = int.truncate(w1 | ((a3 & 0xff00) << 16))
+            let out2: u32 = int.truncate(w2 | ((d3 & 0xff00) << 16))
+            let out3: u32 = int.truncate(w3 | ((g3 & 0xff00) << 16))
+            let out4: u32 = int.truncate(w4 | ((h3 & 0xff00) << 16))
+            list.set_word_le(mut out, k, out1)
+            list.set_word_le(mut out, quarter + k, out2)
+            list.set_word_le(mut out, q2 + k, out3)
+            list.set_word_le(mut out, q3 + k, out4)
+            k += 4
+        }
+        (
+            dstream_to_reverse(s1, p1, bc1),
+            dstream_to_reverse(s2, p2, bc2),
+            dstream_to_reverse(s3, p3, bc3),
+            dstream_to_reverse(s4, p4, bc4),
+        )
+    } else {
+        (reverse(s1)?, reverse(s2)?, reverse(s3)?, reverse(s4)?)
+    }
+    let mut b1 = b10
+    let mut b2 = b20
+    let mut b3 = b30
+    let mut b4 = b40
+    while k < last {
+        out[k] = huffman_symbol(s1, tree, mut b1)?
+        out[quarter + k] = huffman_symbol(s2, tree, mut b2)?
+        out[q2 + k] = huffman_symbol(s3, tree, mut b3)?
+        out[q3 + k] = huffman_symbol(s4, tree, mut b4)?
+        k += 1
+    }
+    for j in last .. quarter {
+        out[j] = huffman_symbol(s1, tree, mut b1)?
+        out[quarter + j] = huffman_symbol(s2, tree, mut b2)?
+        out[q2 + j] = huffman_symbol(s3, tree, mut b3)?
+    }
+    if b1.left != 0 || b2.left != 0 || b3.left != 0 || b4.left != 0 {
+        return Error(Corrupt())
+    }
+    Ok(())
+}
+
+// Parse literals section header and decode into `out` when RLE or Huffman.
+// For raw literals (kind == 0), returns (true, start, end) naming data[start..end]
+// directly with zero copy; otherwise returns (false, 0, size) naming out[0..size].
+fn read_literals_inner(
+    data: Bytes,
+    mut c: Cursor,
+    mut tables: Tables,
+    block_limit: u64,
+    output_room: u64,
+    mut out: Bytes,
+    check_cap: bool,
+) -> Result[(bool, u64, u64), ZstdError] noalloc {
+    let first = word(data, mut c, 1)?
+    let kind = first & 3
+    let format = first >> 2 & 3
+    let mut size: u64 = 0
+    let mut compressed: u64 = 0
+    if kind < 2 {
+        if format == 0 || format == 2 {
+            size = first >> 3
+        } else if format == 1 {
+            size = first >> 4 | word(data, mut c, 1)? << 4
+        } else {
+            size = first >> 4 | word(data, mut c, 2)? << 4
+        }
+    } else {
+        let mut header = first | word(data, mut c, 2)? << 8
+        if format < 2 {
+            size = header >> 4 & 1023
+            compressed = header >> 14
+        } else if format == 2 {
+            header = header | word(data, mut c, 1)? << 24
+            size = header >> 4 & 16383
+            compressed = header >> 18
+        } else {
+            header = header | word(data, mut c, 2)? << 24
+            size = header >> 4 & 262143
+            compressed = header >> 22
+        }
+    }
+    if size > block_limit {
+        return Error(BlockOversize())
+    }
+    if size > output_room {
+        return Error(TooLarge())
+    }
+    // A one-shot decode sizes the literals buffer to the declared content, so
+    // more literals than that overrun the frame.
+    if check_cap && size > list.capacity(out) {
+        return Error(ContentSize())
+    }
+    if kind == 0 {
+        let start_bytes = section(data, mut c, size)?
+        return Ok((true, start_bytes, c.pos))
+    }
+    list.clear(mut out)
+    if kind == 1 {
+        let byte: u8 = int.narrow(word(data, mut c, 1)?)
+        assert(list.fill_within(mut out, size, byte))
+    } else {
+        let start_bytes = section(data, mut c, compressed)?
+        let chunk = list.slice(data, start_bytes, c.pos)
+        let mut at = Cursor(pos: 0)
+        if kind == 2 {
+            read_huffman(chunk, mut at, mut tables.huffman)?
+        } else if tables.huffman.log == 0 {
+            return Error(Corrupt())
+        }
+        assert(list.fill_within(mut out, size, 0))
+        if format == 0 {
+            let stream = list.slice(chunk, at.pos, list.len(chunk))
+            huffman_stream(stream, view tables.huffman, 0, size, mut out)?
+        } else {
+            if size < 6 {
+                return Error(Corrupt())
+            }
+            let n1 = word(chunk, mut at, 2)?
+            let n2 = word(chunk, mut at, 2)?
+            let n3 = word(chunk, mut at, 2)?
+            let quarter = (size + 3) / 4
+            let start_s1 = section(chunk, mut at, n1)?
+            let s1 = list.slice(chunk, start_s1, at.pos)
+            let start_s2 = section(chunk, mut at, n2)?
+            let s2 = list.slice(chunk, start_s2, at.pos)
+            let start_s3 = section(chunk, mut at, n3)?
+            let s3 = list.slice(chunk, start_s3, at.pos)
+            let s4 = list.slice(chunk, at.pos, list.len(chunk))
+            huffman_four(s1, s2, s3, s4, view tables.huffman, quarter, size, mut out)?
+        }
+    }
+    Ok((false, 0u64, size))
+}
+
+fn sequence_table(
+    data: Bytes,
+    mut c: Cursor,
+    mode: u64,
+    which: u64,
+    mut decoding_table: Fse,
+) -> Result[(), ZstdError] noalloc {
+    let max_symbol = if which == 0 {
+        35u64
+    } else if which == 1 {
+        31u64
+    } else {
+        52u64
+    }
+    if mode == 0 {
+        decoding_table = if which == 0 {
+            PREDEF_LITERALS
+        } else if which == 1 {
+            PREDEF_OFFSETS
+        } else {
+            PREDEF_MATCHES
+        }
+    } else if mode == 1 {
+        let symbol = word(data, mut c, 1)?
+        if symbol > max_symbol {
+            return Error(Corrupt())
+        }
+        let value = fse_value(which, symbol)
+        decoding_table.log = 0
+        decoding_table.present = true
+        decoding_table.entries[0] = value
+    } else if mode == 2 {
+        read_fse(
+            data,
+            mut c,
+            max_symbol + 1,
+            if which == 1 {
+                8u64
+            } else {
+                9u64
+            },
+            which,
+            mut decoding_table,
+        )?
+    } else if !decoding_table.present {
+        return Error(Corrupt())
+    }
+    Ok(())
+}
+
+fn data_error(error: ZstdError) -> Error noalloc {
+    Data(error)
+}
+
+fn parse_dictionary(data: Bytes, mut c: Cursor, mut t: Tables) -> Result[u64, ZstdError] noalloc {
+    let id = word(data, mut c, 4)?
+    if id == 0 {
+        return Error(Corrupt())
+    }
+    read_huffman(data, mut c, mut t.huffman)?
+    read_fse(data, mut c, 32, 8, 1, mut t.offsets)?
+    read_fse(data, mut c, 53, 9, 2, mut t.matches)?
+    read_fse(data, mut c, 36, 9, 0, mut t.literals)?
+    let r1 = word(data, mut c, 4)?
+    let r2 = word(data, mut c, 4)?
+    let r3 = word(data, mut c, 4)?
+    let size = list.len(data) - c.pos
+    if r1 == 0 || r2 == 0 || r3 == 0 || r1 > size || r2 > size || r3 > size {
+        return Error(Corrupt())
+    }
+    t.repeats = [r1, r2, r3]
+    Ok(id)
+}
+
+/// Validate and own a formatted dictionary or a raw-content prefix.
+pub fn dictionary(data: Bytes) -> Result[Dictionary, Error] {
+    let mut c = Cursor(pos: 0)
+    let mut tables = empty_tables()
+    let mut id: u64 = 0
+    let magic: u32 = if list.len(data) >= 4 {
+        list.word_le(data, 0)
+    } else {
+        0
+    }
+    if magic == 0xec30a437u32 {
+        c.pos = 4
+        id = match parse_dictionary(data, mut c, mut tables) {
+            Ok(value) => value,
+            Error(error) => return Error(data_error(error)),
+        }
+    }
+    let mut content: Bytes = list.with_capacity(list.len(data) - c.pos)
+    list.append(mut content, list.slice(data, c.pos, list.len(data)))
+    Ok(Dictionary(state: DictionaryState(id: id, content: take content, tables: tables)))
+}
+
+// XXH64, a fast non-cryptographic hash
+// for checksums, deduplication and hash tables. It is not collision resistant
+// against an adversary. Multiplications wrap at 64 bits.
+pkg type Xxh64: send {
+    lanes: Inline[u64, 4],
+    total: u64,
+    mem: Inline[u8, 32],
+    used: u64,
+}
+
+const PRIME1: u64 = 11400714785074694791
+
+const PRIME2: u64 = 14029467366897019727
+
+const PRIME3: u64 = 1609587929392839161
+
+const PRIME4: u64 = 9650029242287828579
+
+const PRIME5: u64 = 2870177450012600261
+
+pkg fn xxh_start() -> Xxh64 noalloc {
+    Xxh64(
+        lanes: [int.wrapping_add(PRIME1, PRIME2), PRIME2, 0, int.wrapping_sub(0u64, PRIME1)],
+        total: 0,
+        mem: [0; 32],
+        used: 0,
+    )
+}
+
+fn mul(a: u64, b: u64) -> u64 noalloc {
+    int.wrapping_mul(a, b)
+}
+
+fn round(acc: u64, input: u64) -> u64 noalloc {
+    mul(int.rotate_left(int.wrapping_add(acc, mul(input, PRIME2)), 31), PRIME1)
+}
+
+fn merge_round(acc: u64, value: u64) -> u64 noalloc {
+    int.wrapping_add(mul(acc ^ round(0, value), PRIME1), PRIME4)
+}
+
+// The little-endian word of `count` chunk at `at`.
+fn partial_word(mem: Inline[u8, 32], at: u64, count: u64) -> u64 noalloc {
+    let mut value: u64 = 0
+    let mut j = count
+    while j > 0 {
+        j -= 1
+        let byte: u64 = int.widen(mem[at + j])
+        value = value << 8 | byte
+    }
+    value
+}
+
+// Update the four independent XXH64 lanes in place. Only stripes split
+// across input fragments have to pass through the partial-word buffer.
+fn stripe(mut lanes: Inline[u64, 4], a: u64, b: u64, c: u64, d: u64) noalloc {
+    lanes[0] = round(lanes[0], a)
+    lanes[1] = round(lanes[1], b)
+    lanes[2] = round(lanes[2], c)
+    lanes[3] = round(lanes[3], d)
+}
+
+fn buffered_stripe(mut state: Xxh64) -> () noalloc {
+    stripe(
+        mut state.lanes,
+        partial_word(state.mem, 0, 8),
+        partial_word(state.mem, 8, 8),
+        partial_word(state.mem, 16, 8),
+        partial_word(state.mem, 24, 8),
+    )
+}
+
+fn write_bytes_blocks(mut state: Xxh64, data: Bytes, start: u64, end: u64) -> u64 noalloc {
+    let mut v0 = state.lanes[0]
+    let mut v1 = state.lanes[1]
+    let mut v2 = state.lanes[2]
+    let mut v3 = state.lanes[3]
+    let mut at = start
+    while end - at >= 32 {
+        let a: u64 = list.word_le(data, at)
+        let b: u64 = list.word_le(data, at + 8)
+        let c: u64 = list.word_le(data, at + 16)
+        let d: u64 = list.word_le(data, at + 24)
+        let x0 = int.wrapping_add(v0, int.wrapping_mul(a, PRIME2))
+        v0 = int.wrapping_mul((x0 << 31) | (x0 >> 33), PRIME1)
+        let x1 = int.wrapping_add(v1, int.wrapping_mul(b, PRIME2))
+        v1 = int.wrapping_mul((x1 << 31) | (x1 >> 33), PRIME1)
+        let x2 = int.wrapping_add(v2, int.wrapping_mul(c, PRIME2))
+        v2 = int.wrapping_mul((x2 << 31) | (x2 >> 33), PRIME1)
+        let x3 = int.wrapping_add(v3, int.wrapping_mul(d, PRIME2))
+        v3 = int.wrapping_mul((x3 << 31) | (x3 >> 33), PRIME1)
+        at += 32
+    }
+    state.lanes = [v0, v1, v2, v3]
+    at
+}
+
+pkg fn xxh_add(mut state: Xxh64, data: Bytes) -> () noalloc {
+    let end = list.len(data)
+    let mut at: u64 = 0
+    state.total = int.wrapping_add(state.total, end - at)
+    if end - at < 32 - state.used {
+        while at < end {
+            state.mem[state.used] = data[at]
+            state.used += 1
+            at += 1
+        }
+        return
+    }
+    if state.used > 0 {
+        while state.used < 32 {
+            state.mem[state.used] = data[at]
+            state.used += 1
+            at += 1
+        }
+        buffered_stripe(mut state)
+        state.used = 0
+    }
+    at = write_bytes_blocks(mut state, data, at, end)
+    while at < end {
+        state.mem[state.used] = data[at]
+        state.used += 1
+        at += 1
+    }
+}
+
+pkg fn xxh_finish(state: Xxh64) -> u32 noalloc {
+    let mut h: u64 = 0
+    if state.total >= 32 {
+        let v1 = state.lanes[0]
+        let v2 = state.lanes[1]
+        let v3 = state.lanes[2]
+        let v4 = state.lanes[3]
+        h = int.wrapping_add(
+            int.wrapping_add(int.rotate_left(v1, 1), int.rotate_left(v2, 7)),
+            int.wrapping_add(int.rotate_left(v3, 12), int.rotate_left(v4, 18)),
+        )
+        h = merge_round(h, v1)
+        h = merge_round(h, v2)
+        h = merge_round(h, v3)
+        h = merge_round(h, v4)
+    } else {
+        h = int.wrapping_add(state.lanes[2], PRIME5)
+    }
+    h = int.wrapping_add(h, state.total)
+    let mut at: u64 = 0
+    while at + 8 <= state.used {
+        h = h ^ round(0, partial_word(state.mem, at, 8))
+        h = int.wrapping_add(mul(int.rotate_left(h, 27), PRIME1), PRIME4)
+        at += 8
+    }
+    if at + 4 <= state.used {
+        h = h ^ mul(partial_word(state.mem, at, 4), PRIME1)
+        h = int.wrapping_add(mul(int.rotate_left(h, 23), PRIME2), PRIME3)
+        at += 4
+    }
+    while at < state.used {
+        let byte: u64 = int.widen(state.mem[at])
+        h = h ^ mul(byte, PRIME5)
+        h = mul(int.rotate_left(h, 11), PRIME1)
+        at += 1
+    }
+    h = h ^ h >> 33
+    h = mul(h, PRIME2)
+    h = h ^ h >> 29
+    h = mul(h, PRIME3)
+    int.truncate(h ^ (h >> 32))
+}
+
+type Phase: send =
+    Magic
+    | SkipSize
+    | Skip(u64)
+    | Header
+    | BlockHeader
+    | Raw(u64)
+    | Payload(u64, u64, u64)
+    | Flush
+    | Check
+
+// What a run stops for: a flate stop, or a one-shot decode's request to size
+// its buffers for the frame whose header it has just validated.
+type Halt = Stopped(flate.Stop) | Reserve(u64, u64)
+
+type Frame: send {
+    window: u64,
+    size: u64,
+    declared: Option[u64],
+    checksum: bool,
+    hash: Xxh64,
+    last: bool
+}
+
+// pending stays filled to its capacity; its first `filled` bytes are the
+// current block's output, so copies write by index and may overrun by a word.
+type Scratch: send {
+    history: Bytes,
+    pending: Bytes,
+    filled: u64,
+    literals: Bytes,
+    tables: List[Tables]
+}
+
+type DecodeState: send {
+    reserve_on_header: bool,
+    max_window: u64,
+    // The output bound a reset may lower, and the one the buffers were sized for.
+    max_output: u64,
+    output_cap: u64,
+    // The longest frame decode_frame takes; the payload buffer holds no longer block.
+    max_input: u64,
+    total: u64,
+    phase: Phase,
+    fault: Option[ZstdError],
+    header: Bytes,
+    payload: Bytes,
+    flushed: u64,
+    frame: Frame,
+    scratch: Scratch
+}
+
+pub opaque type Decoder: send {
+    state: DecodeState,
+    dict: Option[DictionaryState]
+}
+
+pkg fn smaller(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn new_state(
+    max_window: u64,
+    max_output: u64,
+    max_input: u64,
+    reserve_on_header: bool,
+    take scratch: Scratch,
+    take payload: Bytes,
+) -> DecodeState {
+    let frame = Frame(
+        window: 0,
+        size: 0,
+        declared: None(),
+        checksum: false,
+        hash: xxh_start(),
+        last: false,
+    )
+    DecodeState(
+        reserve_on_header: reserve_on_header,
+        max_window: max_window,
+        max_output: max_output,
+        output_cap: max_output,
+        max_input: max_input,
+        total: 0,
+        phase: Magic(),
+        fault: None(),
+        header: list.with_capacity(HEADER_CAP),
+        payload: take payload,
+        flushed: 0,
+        frame: frame,
+        scratch: take scratch,
+    )
+}
+
+// Frame_Header_Descriptor, Window_Descriptor, a 4-byte Dictionary_ID and an
+// 8-byte Frame_Content_Size (RFC 8878 §3.1.1.1).
+const HEADER_CAP: u64 = 14
+
+// Buffer lengths of a streaming decoder: the history ring, the decoded block
+// (pending and literals each) and the compressed block.
+type Shape {
+    history: u64,
+    block: u64,
+    payload: u64
+}
+
+fn shape(max_window: u64, max_output: u64, max_input: u64) -> Shape noalloc {
+    let block_size = smaller(BLOCK_LIMIT, max_window)
+    let payload = smaller(block_size, max_input)
+    Shape(
+        history: smaller(max_window, max_output),
+        block: smaller(block_size, max_output),
+        payload: if payload == 0 {
+            1
+        } else {
+            payload
+        },
+    )
+}
+
+fn shape_bytes(s: Shape) -> Option[u64] noalloc {
+    let blocks = int.checked_add(
+        int.checked_add(charge.seq(bytes[u8], s.history)?, charge.seq(bytes[u8], s.block)?)?,
+        int.checked_add(charge.seq(bytes[u8], s.block)?, charge.seq(bytes[u8], s.payload)?)?,
+    )?
+    int.checked_add(
+        blocks,
+        int.checked_add(charge.seq(bytes[u8], HEADER_CAP)?, charge.seq(bytes[Tables], 1)?)?,
+    )
+}
+
+// A streaming decoder, charging exactly shape_bytes of its shape.
+fn stream_state(max_window: u64, max_output: u64, max_input: u64) -> DecodeState {
+    let s = shape(max_window, max_output, max_input)
+    let mut tables: List[Tables] = list.with_capacity(1)
+    list.push(mut tables, empty_tables())
+    let mut pending: Bytes = list.with_capacity(s.block)
+    let _ = list.fill_within(mut pending, s.block, 0)
+    let scratch = Scratch(
+        history: list.with_capacity(s.history),
+        pending: take pending,
+        filled: 0,
+        literals: list.with_capacity(s.block),
+        tables: take tables,
+    )
+    new_state(max_window, max_output, max_input, false, take scratch, list.with_capacity(s.payload))
+}
+
+/// Start a frame decoder. The history and fixed block buffers are admitted
+/// up front, and step calls use only their existing capacity.
+pub fn decoder(max_window: u64, max_output: u64, take dict: Option[Dictionary]) -> Decoder {
+    let saved = match take dict {
+        Some(Dictionary(state: take state)) => Some(take state),
+        None() => None(),
+    }
+    Decoder(state: stream_state(max_window, max_output, 0xffffffffffffffff), dict: take saved)
+}
+
+fn window_of(window_log: u8) -> u64 noalloc {
+    1u64 << zstd_encode.clamp_window_log(int.widen(window_log))
+}
+
+/// Bytes try_decoder(window_log, max_output, max_input) charges: the history ring and
+/// block buffers for frames whose window is at most 2^window_log (clamped to 10 through
+/// 30), whose content is at most max_output bytes and whose wire is at most max_input.
+pub fn decoder_bytes(window_log: u8, max_output: u64, max_input: u64) -> u64 noalloc {
+    let Some(n) = shape_bytes(shape(window_of(window_log), max_output, max_input)) else {
+        fail("zstd: decoder recipe overflows u64")
+    }
+    n
+}
+
+/// A reusable decoder charging exactly decoder_bytes(window_log, max_output, max_input).
+/// Fails: a refused allocation returns Capacity.
+pub fn try_decoder(window_log: u8, max_output: u64, max_input: u64) -> Result[Decoder, Capacity] {
+    let state = (
+        bound bytes decoder_bytes(window_log, max_output, max_input) {
+            stream_state(window_of(window_log), max_output, max_input)
+        }
+    )?
+    Ok(Decoder(state: take state, dict: None()))
+}
+
+fn restart(mut d: DecodeState) noalloc {
+    d.fault = None()
+    d.phase = Magic()
+    d.total = 0
+    d.flushed = 0
+    d.scratch.filled = 0
+    list.clear(mut d.header)
+    list.clear(mut d.payload)
+    list.clear(mut d.scratch.history)
+}
+
+/// Clear any fault and partial frame and bound the output of the frames that follow
+/// by max_output, at most the max_output the decoder was built for. Keeps the buffers
+/// and any dictionary. Alloc: none.
+pub fn reset_decoder(mut d: Decoder, max_output: u64) noalloc {
+    restart(mut d.state)
+    d.state.max_output = smaller(max_output, d.state.output_cap)
+}
+
+// Keep the previous block's history while expanding the new block. This
+// lets a match cross from a dictionary into the initial frame prefix even
+// if its distance exceeds the rolling window. Position q lives at slot
+// q % window; the ring is written in at most two runs.
+fn remember(f: Frame, mut s: Scratch) noalloc {
+    let n = s.filled
+    if n == 0 {
+        return
+    }
+    let skip = if n > f.window {
+        n - f.window
+    } else {
+        0u64
+    }
+    let mut from = skip
+    let mut slot = (f.size - n + skip) % f.window
+    while from < n {
+        let run = smaller(n - from, f.window - slot)
+        let source = list.slice(s.pending, from, from + run)
+        let have = list.len(s.history)
+        if slot + run <= have {
+            list.copy_from_slice(mut s.history, slot, source)
+        } else if slot == have {
+            put_all(mut s.history, source)
+        } else {
+            let head = have - slot
+            list.copy_from_slice(mut s.history, slot, list.slice(s.pending, from, from + head))
+            put_all(mut s.history, list.slice(s.pending, from + head, from + run))
+        }
+        from += run
+        slot = 0
+    }
+}
+
+fn check_room(f: Frame, produced: u64, count: u64, room: u64) -> Result[(), ZstdError] noalloc {
+    if count > smaller(f.window, BLOCK_LIMIT) - produced {
+        return Error(BlockOversize())
+    }
+    if count > room - produced {
+        return Error(TooLarge())
+    }
+    if let Some(size) = f.declared {
+        if count > size - f.size {
+            return Error(ContentSize())
+        }
+    }
+    Ok(())
+}
+
+fn compressed_block(
+    data: Bytes,
+    mut f: Frame,
+    mut s: Scratch,
+    dict: Bytes,
+    room: u64,
+) -> Result[(), ZstdError] noalloc {
+    let mut c = Cursor(pos: 0)
+    let (
+        raw_lits,
+        lit_lo,
+        lit_hi,
+    ) = read_literals_inner(
+        data,
+        mut c,
+        mut s.tables[0],
+        smaller(f.window, BLOCK_LIMIT),
+        room,
+        mut s.literals,
+        true,
+    )?
+    let lits = if raw_lits {
+        list.slice(data, lit_lo, lit_hi)
+    } else {
+        list.slice(s.literals, 0, list.len(s.literals))
+    }
+    let produced = decode_sequences_into(
+        data,
+        mut c,
+        mut s.tables[0],
+        lits,
+        mut s.pending,
+        0,
+        0,
+        true,
+        s.history,
+        dict,
+        mut f,
+        room,
+    )?
+    s.filled = produced
+    Ok(())
+}
+
+fn block(
+    mut d: DecodeState,
+    kind: u64,
+    size: u64,
+    dict: Option[View[DictionaryState]],
+) -> Result[(), ZstdError] noalloc {
+    let room = d.max_output - d.total
+    if kind == 2 {
+        match dict {
+            Some(
+                saved,
+            ) => compressed_block(d.payload, mut d.frame, mut d.scratch, saved.content, room)?,
+            None() => compressed_block(
+                d.payload,
+                mut d.frame,
+                mut d.scratch,
+                list.slice(d.payload, 0, 0),
+                room,
+            )?,
+        }
+    } else {
+        check_room(d.frame, 0, size, room)?
+        if size != 0 {
+            list.fill_slice(mut d.scratch.pending, 0, size, d.payload[0])
+        }
+        d.scratch.filled = size
+        d.frame.size += size
+    }
+    list.clear(mut d.payload)
+    finish_block(mut d)
+    Ok(())
+}
+
+fn finish_block(mut d: DecodeState) noalloc {
+    // Only a later block of this frame reads the history.
+    if !d.frame.last {
+        remember(d.frame, mut d.scratch)
+    }
+    let n = d.scratch.filled
+    d.total += n
+    if d.frame.checksum {
+        xxh_add(mut d.frame.hash, list.slice(d.scratch.pending, 0, n))
+    }
+    d.phase = Flush()
+}
+
+fn flush_pending(mut d: DecodeState, mut out: Bytes) noalloc {
+    let n = smaller(d.scratch.filled - d.flushed, list.capacity(out) - list.len(out))
+    put_all(mut out, list.slice(d.scratch.pending, d.flushed, d.flushed + n))
+    d.flushed += n
+}
+
+fn fill_buffer(mut into: Bytes, input: Bytes, mut at: u64, n: u64) -> bool noalloc {
+    let amount = smaller(n - list.len(into), list.len(input) - at)
+    put_all(mut into, list.slice(input, at, at + amount))
+    at += amount
+    list.len(into) == n
+}
+
+fn frame_header(
+    mut d: DecodeState,
+    dict: Option[View[DictionaryState]],
+) -> Result[Option[Halt], ZstdError] noalloc {
+    let mut c = Cursor(pos: 0)
+    let info = parse_header(d.header, mut c)?
+    let size = info.window
+    if size > d.max_window {
+        return Error(WindowTooLarge(size))
+    }
+    if let Some(content) = info.content_size {
+        if content > d.max_output - d.total {
+            return Error(TooLarge())
+        }
+    }
+    // RFC 8878 §3.1.1.1.3: an ID of 0 names no dictionary.
+    let id = match info.dictionary_id {
+        Some(n) => n,
+        None() => 0,
+    }
+    match dict {
+        Some(saved) => {
+            if id != 0 && saved.id != id {
+                return Error(Corrupt())
+            }
+            d.scratch.tables[0] = saved.tables
+        },
+        None() => {
+            if id != 0 {
+                return Error(Corrupt())
+            }
+            // Stale entries are unreachable: a table is read only once present
+            // or rebuilt, and treeless literals need a nonzero Huffman log.
+            d.scratch.tables[0].literals.present = false
+            d.scratch.tables[0].offsets.present = false
+            d.scratch.tables[0].matches.present = false
+            d.scratch.tables[0].huffman.log = 0
+            d.scratch.tables[0].repeats = [1, 4, 8]
+        },
+    }
+    list.clear(mut d.scratch.history)
+    d.frame.window = size
+    d.frame.size = 0
+    d.frame.declared = info.content_size
+    d.frame.checksum = info.checksum
+    d.frame.hash = xxh_start()
+    list.clear(mut d.header)
+    d.phase = BlockHeader()
+    if !d.reserve_on_header {
+        return Ok(None())
+    }
+    let output = match info.content_size {
+        Some(content) => content,
+        None() => d.max_output - d.total,
+    }
+    Ok(Some(Reserve(size, output)))
+}
+
+fn advance(
+    mut d: DecodeState,
+    input: Bytes,
+    mut at: u64,
+    whole: bool,
+    mut out: Bytes,
+    dict: Option[View[DictionaryState]],
+) -> Result[Option[Halt], ZstdError] noalloc {
+    let phase = d.phase
+    match phase {
+        Magic() => {
+            if !fill_buffer(mut d.header, input, mut at, 4) {
+                if !frame_prefix(d.header, 0) {
+                    return Error(BadMagic())
+                }
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            let magic: u32 = list.word_le(d.header, 0)
+            d.phase = if magic == 0xfd2fb528 {
+                Header()
+            } else if magic & 0xfffffff0 == 0x184d2a50 {
+                SkipSize()
+            } else {
+                return Error(BadMagic())
+            }
+            list.clear(mut d.header)
+        },
+        SkipSize() => {
+            if !fill_buffer(mut d.header, input, mut at, 4) {
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            let size: u32 = list.word_le(d.header, 0)
+            d.phase = Skip(int.widen(size))
+            list.clear(mut d.header)
+        },
+        Skip(left) => {
+            let n = smaller(left, list.len(input) - at)
+            at += n
+            if n != left {
+                d.phase = Skip(left - n)
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            d.phase = Magic()
+            return Ok(Some(Stopped(Done())))
+        },
+        Header() => {
+            if list.len(d.header) == 0 && !fill_buffer(mut d.header, input, mut at, 1) {
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            let descriptor: u64 = int.widen(d.header[0])
+            if descriptor & 8 != 0 {
+                return Error(ReservedBit())
+            }
+            let fixed: u64 = if descriptor & 32 == 0 {
+                2
+            } else {
+                1
+            }
+            if !fill_buffer(
+                mut d.header,
+                input,
+                mut at,
+                fixed + id_width(descriptor) + content_width(descriptor),
+            ) {
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            if let Some(halt) = frame_header(mut d, dict)? {
+                return Ok(Some(halt))
+            }
+        },
+        BlockHeader() => {
+            if !fill_buffer(mut d.header, input, mut at, 3) {
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            let mut c = Cursor(pos: 0)
+            let header = word(d.header, mut c, 3)?
+            let kind = (header >> 1) & 3
+            let size = header >> 3
+            if kind == 3 {
+                return Error(Corrupt())
+            }
+            if size > smaller(d.frame.window, BLOCK_LIMIT) {
+                return Error(BlockOversize())
+            }
+            let chunk: u64 = if kind == 1 {
+                1
+            } else {
+                size
+            }
+            // A decoder built for frames of at most max_input bytes holds no
+            // longer block.
+            if chunk > list.capacity(d.payload) {
+                return Error(TooLarge())
+            }
+            d.frame.last = header & 1 != 0
+            list.clear(mut d.header)
+            if kind == 0 {
+                if whole && size > list.len(input) - at {
+                    return Error(Truncated())
+                }
+                check_room(d.frame, 0, size, d.max_output - d.total)?
+                d.phase = Raw(size)
+            } else {
+                d.phase = Payload(kind, size, chunk)
+            }
+        },
+        Raw(size) => {
+            // Keep the entire block for history and checksum, but flush each prefix.
+            let start = d.scratch.filled
+            let available = smaller(size - start, list.len(input) - at)
+            let n = smaller(available, list.capacity(out) - list.len(out))
+            list.copy_from_slice(mut d.scratch.pending, start, list.slice(input, at, at + n))
+            at += n
+            d.scratch.filled += n
+            if d.scratch.filled != size {
+                flush_pending(mut d, mut out)
+                if at == list.len(input) {
+                    return Ok(Some(Stopped(NeedInput())))
+                }
+                return Ok(Some(Stopped(NeedOutput())))
+            }
+            d.frame.size += size
+            finish_block(mut d)
+        },
+        Payload(kind, size, chunk) => {
+            if !fill_buffer(mut d.payload, input, mut at, chunk) {
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            block(mut d, kind, size, dict)?
+        },
+        Flush() => {
+            flush_pending(mut d, mut out)
+            if d.flushed != d.scratch.filled {
+                return Ok(Some(Stopped(NeedOutput())))
+            }
+            d.scratch.filled = 0
+            d.flushed = 0
+            if !d.frame.last {
+                d.phase = BlockHeader()
+            } else {
+                if let Some(size) = d.frame.declared {
+                    if size != d.frame.size {
+                        return Error(ContentSize())
+                    }
+                }
+                if d.frame.checksum {
+                    d.phase = Check()
+                } else {
+                    d.phase = Magic()
+                    return Ok(Some(Stopped(Done())))
+                }
+            }
+        },
+        Check() => {
+            if !fill_buffer(mut d.header, input, mut at, 4) {
+                return Ok(Some(Stopped(NeedInput())))
+            }
+            let expected: u32 = list.word_le(d.header, 0)
+            if expected != xxh_finish(d.frame.hash) {
+                return Error(Checksum())
+            }
+            list.clear(mut d.header)
+            d.phase = Magic()
+            return Ok(Some(Stopped(Done())))
+        },
+    }
+    Ok(None())
+}
+
+fn run(
+    mut d: DecodeState,
+    input: Bytes,
+    mut at: u64,
+    whole: bool,
+    mut out: Bytes,
+    dict: Option[View[DictionaryState]],
+) -> Result[Halt, ZstdError] noalloc {
+    while true {
+        match advance(mut d, input, mut at, whole, mut out, dict) {
+            Ok(None()) => (),
+            Ok(Some(halt)) => return Ok(halt),
+            Error(error) => {
+                // The buffers stay admitted, so a restart reuses them.
+                d.fault = Some(error)
+                return Error(error)
+            },
+        }
+    }
+    Ok(Stopped(NeedInput()))
+}
+
+/// Append decoded chunk to out and stop after one frame. Supply the next
+/// frame at the returned boundary. Alloc: none.
+pub fn decode_step(
+    mut d: Decoder,
+    mut out: Bytes,
+    input: Bytes,
+    lo: u64,
+    hi: u64,
+) -> Result[flate.Step, ZstdError] noalloc {
+    if let Some(error) = d.state.fault {
+        return Error(error)
+    }
+    let chunk = list.slice(input, lo, hi)
+    let start = list.len(out)
+    let mut at: u64 = 0
+    let stepped = {
+        let dict: Option[View[DictionaryState]] = match d.dict {
+            Some(saved) => Some(view saved),
+            None() => None(),
+        }
+        run(mut d.state, chunk, mut at, false, mut out, dict)
+    }
+    let stop = match stepped? {
+        Stopped(stop) => stop,
+        Reserve(_, _) => fail("zstd: a streaming decoder never reserves on a header"),
+    }
+    Ok(flate.Step(consumed: at, produced: list.len(out) - start, stop: stop))
+}
+
+/// Decode data as exactly one Zstandard frame, appending its content to out's spare
+/// capacity. A skippable frame is BadMagic and bytes after the frame are
+/// TrailingData(offset). Data longer than the decoder's max_input, or content past
+/// max_output or out's spare capacity, is TooLarge. Starts from a clean state, so an
+/// earlier fault does not carry over, and any Error leaves out at its entry length.
+/// Alloc: none.
+pub fn decode_frame(mut d: Decoder, mut out: Bytes, data: Bytes) -> Result[(), Error] noalloc {
+    restart(mut d.state)
+    let entry = list.len(out)
+    match decode_frame_direct(mut d, mut out, data) {
+        Ok(()) => Ok(()),
+        Error(error) => {
+            d.state.fault = Some(error)
+            list.truncate(mut out, entry)
+            Error(data_error(error))
+        },
+    }
+}
+
+fn frame_prefix(data: Bytes, at: u64) -> bool noalloc {
+    let n = smaller(4, list.len(data) - at)
+    let mut standard = true
+    let mut skippable = true
+    for i in 0 .. n {
+        let byte: u32 = int.widen(data[at + i])
+        let shift: u32 = int.narrow(8 * i)
+        standard = standard && byte == (0xfd2fb528u32 >> shift) & 255
+        skippable = skippable
+            && (
+                if i == 0 {
+                    byte & 240 == 80
+                } else {
+                    byte == (0x184d2a50u32 >> shift) & 255
+                }
+            )
+    }
+    standard || skippable
+}
+
+fn decode_frames(
+    mut out: Bytes,
+    data: Bytes,
+    max_output: u64,
+    max_window: u64,
+    dict: Option[View[DictionaryState]],
+) -> Result[(), Error] {
+    let entry = list.len(out)
+    match decode_frames_direct(mut out, data, max_output, max_window, dict) {
+        Ok(()) => Ok(()),
+        Error(error) => {
+            list.truncate(mut out, entry)
+            Error(data_error(error))
+        },
+    }
+}
+
+/// Decode every frame and append the content to out, skipping skippable frames and
+/// bounding the appended output by max_output. Any Error leaves out at its entry length.
+pub fn decode(mut out: Bytes, data: Bytes, max_output: u64, max_window: u64) -> Result[(), Error] {
+    decode_frames(mut out, data, max_output, max_window, None())
+}
+
+/// As decode, with a reusable validated dictionary.
+pub fn decode_with(
+    d: Dictionary,
+    mut out: Bytes,
+    data: Bytes,
+    max_output: u64,
+    max_window: u64,
+) -> Result[(), Error] {
+    decode_frames(mut out, data, max_output, max_window, Some(view d.state))
+}
+
+pkg fn block_header(mut out: Bytes, n: u64, kind: u64, last: bool) noalloc {
+    let header = (n << 3)
+        | (kind << 1)
+        | (
+            if last {
+                1u64
+            } else {
+                0u64
+            }
+        )
+    let lo: u16 = int.truncate(header)
+    let hi: u8 = int.narrow(header >> 16)
+    put16(mut out, lo)
+    put_byte(mut out, hi)
+}
+
+// Writers into spare capacity sized up front: they never grow a buffer, and a
+// full buffer breaks that sizing, which fails the assert.
+pkg fn put_byte(mut out: Bytes, x: u8) noalloc {
+    assert(list.push_within(mut out, x))
+}
+
+pkg fn put16(mut out: Bytes, x: u16) noalloc {
+    let at = list.len(out)
+    assert(list.fill_within(mut out, 2, 0))
+    list.set_word_le(mut out, at, x)
+}
+
+pkg fn put32(mut out: Bytes, x: u32) noalloc {
+    let at = list.len(out)
+    assert(list.fill_within(mut out, 4, 0))
+    list.set_word_le(mut out, at, x)
+}
+
+pkg fn put64(mut out: Bytes, x: u64) noalloc {
+    let at = list.len(out)
+    assert(list.fill_within(mut out, 8, 0))
+    list.set_word_le(mut out, at, x)
+}
+
+// Core has no noalloc append within capacity, so put_all zero-fills
+// the tail before copying (about 4% of page decode).
+pkg fn put_all(mut out: Bytes, src: Bytes) noalloc {
+    let at = list.len(out)
+    assert(list.fill_within(mut out, list.len(src), 0))
+    list.copy_from_slice(mut out, at, src)
+}
+
+pkg fn same_byte(data: Bytes, at: u64, n: u64) -> bool noalloc {
+    if n <= 1 {
+        return true
+    }
+    let first = data[at]
+    if data[at + 1] != first {
+        return false
+    }
+    let end = at + n
+    let mut i = at + 2
+    if end - i >= 8 {
+        let b: u64 = int.widen(first)
+        let pat = b * 0x0101010101010101u64
+        while end - i >= 8 {
+            let w: u64 = list.word_le(data, i)
+            if w != pat {
+                return false
+            }
+            i += 8
+        }
+    }
+    while i < end {
+        if data[i] != first {
+            return false
+        }
+        i += 1
+    }
+    true
+}

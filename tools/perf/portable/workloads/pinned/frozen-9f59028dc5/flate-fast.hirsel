@@ -1,0 +1,1462 @@
+// Two-level fast lookup tables for burst decoding (exact worst-case sizes for
+// canonical 15-bit DEFLATE trees: 852 for 9-bit lit/len, 400 for 8-bit dist).
+const LIT_ROOT: u64 = 9
+
+const LIT_MASK: u64 = 511
+
+const LIT_FAST_OFF: u64 = 0
+
+const DIST_ROOT: u64 = 8
+
+const DIST_MASK: u64 = 255
+
+const DIST_FAST_OFF: u64 = 1024
+
+type Fast: send {
+    entries: Inline[u64, 1536],
+    // The batch a burst reads before it copies.
+    matches: Inline[u64, 64],
+    literals: Inline[u8, 1024]
+}
+
+fn empty_fast() -> Fast noalloc {
+    Fast(entries: [0; 1536], matches: [0; 64], literals: [0; 1024])
+}
+
+// A fast entry spends the bits counted from bit 0. A literal is the byte above them, below
+// AN_OTHER. A length or distance has its base from bit 32, and if extra bits follow it, its
+// code's bits from bit 8 and a mask of the extra bits from bit 48. Lengths whose extra bits fit
+// in the index are whole. Any other entry is below A_BASE: a subtable has the mask of its index
+// from bit 8 and its place from bit 18, and a length that is not whole its code's bits and
+// place in LEN_PACKED.
+const AN_OTHER: u64 = 1 << 16
+
+const A_SUBTABLE: u64 = 1 << 17
+
+const A_BASE: u64 = 1 << 30
+
+// Entries for lengths 257..285 and distances 0..29 with a code of no bits.
+const LEN_PACKED: Inline[
+    u64,
+    29,
+] = [
+    0x300000000,
+    0x400000000,
+    0x500000000,
+    0x600000000,
+    0x700000000,
+    0x800000000,
+    0x900000000,
+    0xa00000000,
+    0x1000b00000001,
+    0x1000d00000001,
+    0x1000f00000001,
+    0x1001100000001,
+    0x3001300000002,
+    0x3001700000002,
+    0x3001b00000002,
+    0x3001f00000002,
+    0x7002300000003,
+    0x7002b00000003,
+    0x7003300000003,
+    0x7003b00000003,
+    0xf004300000004,
+    0xf005300000004,
+    0xf006300000004,
+    0xf007300000004,
+    0x1f008300000005,
+    0x1f00a300000005,
+    0x1f00c300000005,
+    0x1f00e300000005,
+    0x10200000000,
+]
+
+const DIST_PACKED: Inline[
+    u64,
+    30,
+] = [
+    0x100000000,
+    0x200000000,
+    0x300000000,
+    0x400000000,
+    0x1000500000001,
+    0x1000700000001,
+    0x3000900000002,
+    0x3000d00000002,
+    0x7001100000003,
+    0x7001900000003,
+    0xf002100000004,
+    0xf003100000004,
+    0x1f004100000005,
+    0x1f006100000005,
+    0x3f008100000006,
+    0x3f00c100000006,
+    0x7f010100000007,
+    0x7f018100000007,
+    0xff020100000008,
+    0xff030100000008,
+    0x1ff040100000009,
+    0x1ff060100000009,
+    0x3ff08010000000a,
+    0x3ff0c010000000a,
+    0x7ff10010000000b,
+    0x7ff18010000000b,
+    0xfff20010000000c,
+    0xfff30010000000c,
+    0x1fff40010000000d,
+    0x1fff60010000000d,
+]
+
+const SWIZZLE_3: Inline[u8, 16] = [0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0]
+
+const SWIZZLE_5: Inline[u8, 16] = [0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0]
+
+const SWIZZLE_6: Inline[u8, 16] = [0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3]
+
+const SWIZZLE_7: Inline[u8, 16] = [0, 1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 0, 1]
+
+fn sync_window(
+    mut window: Bytes,
+    base_size: u64,
+    out: Bytes,
+    base_out: u64,
+    produced: u64,
+) noalloc {
+    if produced == 0 {
+        return
+    }
+    let keep = order.min(produced, WINDOW)
+    let mut from = base_out + produced - keep
+    let mut slot = (base_size + produced - keep) & (WINDOW - 1)
+    let mut rem = keep
+    while rem > 0 {
+        let run = order.min(rem, WINDOW - slot)
+        list.copy_from_slice(mut window, slot, list.slice(out, from, from + run))
+        from += run
+        slot = 0
+        rem -= run
+    }
+}
+
+fn length_base(code: u64) -> (u64, u64) noalloc {
+    let packed = LEN_PACKED[code - 257]
+    ((packed >> 32) & 0xffff, packed & 63)
+}
+
+fn reverse_bits(code: u64, len: u64) -> u64 noalloc {
+    if len <= 8 {
+        reversed8(code) >> (8 - len)
+    } else {
+        ((reversed8(code) << 8) | reversed8(code >> 8)) >> (16 - len)
+    }
+}
+
+fn fast_entry(sym: u64, code_bits: u64, is_lit: bool) -> u64 noalloc {
+    if is_lit {
+        if sym < 256 {
+            (sym << 8) | code_bits
+        } else if sym > 256 && sym <= 285 {
+            LEN_PACKED[sym - 257] + code_bits * 257
+        } else {
+            AN_OTHER
+        }
+    } else if sym < 30 {
+        DIST_PACKED[sym] + code_bits * 257
+    } else {
+        AN_OTHER
+    }
+}
+
+// Every entry for a length with extra bits, whose reversed code starts the index.
+fn place_length(mut fast: Fast, code: u64, code_bits: u64, sym: u64) noalloc {
+    let packed = LEN_PACKED[sym - 257]
+    let bits = code_bits + (packed & 63)
+    let whole = bits <= LIT_ROOT
+    let mask = packed >> 48
+    let base = (packed >> 32) & 0xffff
+    for more in 0 .. 1u64 << (LIT_ROOT - code_bits) {
+        fast.entries[code | (more << code_bits)] = if whole {
+            ((base + (more & mask)) << 32) | bits
+        } else {
+            AN_OTHER | ((sym - 257) << 18) | (code_bits << 8)
+        }
+    }
+}
+
+fn fill_entries(mut fast: Fast, at: u64, count: u64, entry: u64) noalloc {
+    for i in at .. at + count {
+        fast.entries[i] = entry
+    }
+}
+
+// Builds a 7-bit direct lookup table for the dynamic code-length alphabet
+// inside fast[0..128], which is unused until literal/distance tables are built.
+fn build_code_fast(mut fast: Fast, tables: List[u16], root: u64) noalloc {
+    let max: u64 = int.widen(tables[root])
+    if max == 0 {
+        fill_entries(mut fast, 0, 128, 0)
+        return
+    }
+    let c1: u64 = int.widen(tables[root + 1])
+    if max == 1 && c1 == 1 {
+        fill_entries(mut fast, 0, 128, 0)
+        let sym: u64 = int.widen(tables[root + 16])
+        let entry = (sym << 4) | 1
+        let mut idx: u64 = 0
+        while idx < 128 {
+            fast.entries[idx] = entry
+            idx += 2
+        }
+        return
+    }
+    let mut code: u64 = 0
+    let mut sym_idx = root + 16
+    for len in 1 .. (max + 1) {
+        let count: u64 = int.widen(tables[root + len])
+        let step = 1u64 << len
+        for _ in 0 .. count {
+            let sym: u64 = int.widen(tables[sym_idx])
+            sym_idx += 1
+            let entry = (sym << 4) | len
+            let mut idx = reversed8(code) >> (8 - len)
+            while idx < 128 {
+                fast.entries[idx] = entry
+                idx += step
+            }
+            code += 1
+        }
+        code = code << 1
+    }
+}
+
+fn build_fast_table(
+    mut fast: Fast,
+    tables: List[u16],
+    root: u64,
+    fast_off: u64,
+    root_bits: u64,
+    is_lit: bool,
+) noalloc {
+    let primary_size = 1u64 << root_bits
+    let max: u64 = int.widen(tables[root])
+    if max == 0 {
+        fill_entries(mut fast, fast_off, primary_size, AN_OTHER)
+        return
+    }
+    let c1: u64 = int.widen(tables[root + 1])
+    if max == 1 && c1 == 1 {
+        fill_entries(mut fast, fast_off, primary_size, AN_OTHER)
+        let sym: u64 = int.widen(tables[root + 16])
+        let entry = fast_entry(sym, 1, is_lit)
+        let mut idx: u64 = 0
+        while idx < primary_size {
+            fast.entries[fast_off + idx] = entry
+            idx += 2
+        }
+        return
+    }
+    let mut rem: Inline[u64, 16] = [0; 16]
+    for l in 1u64 .. 16 {
+        rem[l] = int.widen(tables[root + l])
+    }
+    let short_max = order.min(max, root_bits)
+    let mut code: u64 = 0
+    let mut sym_idx = root + 16
+    // Lengths with extra bits, each with its reversed code from bit 16 and its bits from bit 32.
+    let mut extended: Inline[u64, 20] = [0; 20]
+    let mut n_extended: u64 = 0
+    // Extending a reversed code by one bit repeats the shorter entries in the upper half.
+    let mut span = 0u64
+    for len in 1 .. (short_max + 1) {
+        let count = rem[len]
+        if span != 0 {
+            inline.copy_within(mut fast.entries, fast_off, fast_off + span, span)
+            span *= 2
+        } else if count > 0 {
+            span = 1u64 << len
+        }
+        for _ in 0 .. count {
+            let sym: u64 = int.widen(tables[sym_idx])
+            sym_idx += 1
+            let first = reverse_bits(code, len)
+            fast.entries[fast_off + first] = fast_entry(sym, len, is_lit)
+            if is_lit && sym >= 265 && sym <= 284 {
+                extended[n_extended] = sym | (first << 16) | (len << 32)
+                n_extended += 1
+            }
+            code += 1
+        }
+        code = code << 1
+    }
+    while span != 0 && span < primary_size {
+        inline.copy_within(mut fast.entries, fast_off, fast_off + span, span)
+        span *= 2
+    }
+    for i in 0 .. n_extended {
+        let x = extended[i]
+        place_length(mut fast, (x >> 16) & 0xffff, x >> 32, x & 0xffff)
+    }
+    if max <= root_bits {
+        return
+    }
+    let mut next_sub = fast_off + primary_size
+    let mut len = root_bits + 1
+    while len <= max && rem[len] == 0 {
+        len += 1
+        code = code << 1
+    }
+    while len <= max {
+        let prefix = code >> (len - root_bits)
+        let mut sub_bits = len - root_bits
+        let mut left: u64 = 1u64 << sub_bits
+        while root_bits + sub_bits < max {
+            let c = rem[root_bits + sub_bits]
+            if c >= left {
+                break
+            }
+            left = (left - c) << 1
+            sub_bits += 1
+        }
+        let sub_off = next_sub
+        let sub_size = 1u64 << sub_bits
+        next_sub += sub_size
+        fast.entries[
+            fast_off + reverse_bits(prefix, root_bits)
+        ] = AN_OTHER | A_SUBTABLE | ((sub_size - 1) << 8) | (sub_off << 18)
+        while len <= max && (code >> (len - root_bits)) == prefix {
+            let sub_len = len - root_bits
+            let sub_code = code & ((1u64 << sub_len) - 1)
+            let sym: u64 = int.widen(tables[sym_idx])
+            sym_idx += 1
+            let entry = fast_entry(sym, len, is_lit)
+            let step = 1u64 << sub_len
+            let mut idx = reverse_bits(sub_code, sub_len)
+            while idx < sub_size {
+                fast.entries[sub_off + idx] = entry
+                idx += step
+            }
+            code += 1
+            rem[len] -= 1
+            while len <= max && rem[len] == 0 {
+                len += 1
+                code = code << 1
+            }
+        }
+    }
+}
+
+fn fill_fixed_run(
+    mut fast: Fast,
+    fast_off: u64,
+    primary_size: u64,
+    first_sym: u64,
+    first_code: u64,
+    count: u64,
+    len: u64,
+    is_lit: bool,
+) noalloc {
+    let step = 1u64 << len
+    for i in 0 .. count {
+        if is_lit && first_sym + i >= 265 && first_sym + i <= 284 {
+            place_length(mut fast, reverse_bits(first_code + i, len), len, first_sym + i)
+            continue
+        }
+        let entry = fast_entry(first_sym + i, len, is_lit)
+        let mut idx = reverse_bits(first_code + i, len)
+        while idx < primary_size {
+            fast.entries[fast_off + idx] = entry
+            idx += step
+        }
+    }
+}
+
+fn build_fixed_fast(mut fast: Fast) noalloc {
+    let lit_size = 1u64 << LIT_ROOT
+    let dist_size = 1u64 << DIST_ROOT
+    fill_fixed_run(mut fast, LIT_FAST_OFF, lit_size, 256, 0, 24, 7, true)
+    fill_fixed_run(mut fast, LIT_FAST_OFF, lit_size, 0, 48, 144, 8, true)
+    fill_fixed_run(mut fast, LIT_FAST_OFF, lit_size, 280, 192, 8, 8, true)
+    fill_fixed_run(mut fast, LIT_FAST_OFF, lit_size, 144, 400, 112, 9, true)
+    fill_fixed_run(mut fast, DIST_FAST_OFF, dist_size, 0, 0, 32, 5, false)
+}
+
+// A batch takes no third literal in a row past this many, which leaves two for each match
+// and a whole vector after the last.
+const LITERALS: u64 = 876
+
+// The most one step of a batch writes: two literals, a match and a vector's slack.
+const MARGIN: u64 = 278
+
+type Reading {
+    bits: u64,
+    dst: u64,
+    literals: u64
+}
+
+type Copying {
+    used: u64,
+    dst: u64
+}
+
+// The base of a length or distance entry with the extra bits after its code.
+fn extended(e: u64, w: u64) -> u64 noalloc {
+    int.wrapping_add((e >> 32) & 0xffff, (w >> ((e >> 8) & 63)) & (e >> 48))
+}
+
+fn subentry(entries: View[Inline[u64, 1536]], e: u64, w: u64) -> u64 noalloc {
+    entries[(e >> 18) + (w & (e >> 8) & 127)]
+}
+
+// What an entry that is no literal and no whole length stands for, or AN_OTHER.
+fn resolve(entries: View[Inline[u64, 1536]], e: u64, w: u64) -> u64 noalloc {
+    if e & A_SUBTABLE != 0 {
+        subentry(entries, e, w >> LIT_ROOT)
+    } else if e == AN_OTHER {
+        e
+    } else {
+        LEN_PACKED[(e >> 18) & 31] + ((e >> 8) & 63) * 257
+    }
+}
+
+// Read up to `count` matches while whole words hold their bits and the output has room, and stop before any
+// that is neither a literal nor a match. Returns the matches read. Each holds its distance from
+// bit 0, the literals read before it from bit 16 and its length from bit 32.
+fn read_symbols(
+    input: Bytes,
+    entries: View[Inline[u64, 1536]],
+    stop: u64,
+    room: u64,
+    count: u64,
+    mut st: Reading,
+    mut matches: Inline[u64, 64],
+    mut literals: Inline[u8, 1024],
+) -> u64 noalloc {
+    let mut p = st.bits
+    // Literals read, and those with the bytes of the matches.
+    let mut k: u64 = 0
+    let mut size: u64 = 0
+    let mut n: u64 = 0
+    while n < count {
+        let at = p >> 3
+        if at > stop || int.wrapping_add(size, k) > room {
+            break
+        }
+        let word: u64 = list.word_le(input, at)
+        let mut w = word >> (p & 7)
+        let mut e = entries[w & LIT_MASK]
+        if e < AN_OTHER {
+            literals[k & 1023] = int.truncate(e >> 8)
+            k = int.wrapping_add(k, 1)
+            p = int.wrapping_add(p, e & 63)
+            w = w >> (e & 63)
+            e = entries[w & LIT_MASK]
+            if e < AN_OTHER {
+                literals[k & 1023] = int.truncate(e >> 8)
+                k = int.wrapping_add(k, 1)
+                p = int.wrapping_add(p, e & 63)
+                w = w >> (e & 63)
+                e = entries[w & LIT_MASK]
+                if e < AN_OTHER {
+                    literals[k & 1023] = int.truncate(e >> 8)
+                    k = int.wrapping_add(k, 1)
+                    p = int.wrapping_add(p, e & 63)
+                    if k > LITERALS {
+                        break
+                    }
+                    continue
+                }
+            }
+        }
+        let mark = p
+        let mut length: u64 = 0
+        if e < A_BASE {
+            e = resolve(entries, e, w)
+            if e < AN_OTHER {
+                literals[k & 1023] = int.truncate(e >> 8)
+                k = int.wrapping_add(k, 1)
+                p = int.wrapping_add(p, e & 63)
+                if k > LITERALS {
+                    break
+                }
+                continue
+            }
+            if e < A_BASE {
+                break
+            }
+            length = extended(e, w)
+            p = int.wrapping_add(p, e & 63)
+            if p >> 3 > stop {
+                p = mark
+                break
+            }
+            let word2: u64 = list.word_le(input, p >> 3)
+            w = word2 >> (p & 7)
+        } else {
+            length = e >> 32
+            p = int.wrapping_add(p, e & 63)
+            w = w >> (e & 63)
+        }
+        // Two literals, a short length and a short distance fit in one word.
+        let mut d = entries[int.wrapping_add(DIST_FAST_OFF, w & DIST_MASK)]
+        if d < A_BASE {
+            if d & A_SUBTABLE == 0 || p >> 3 > stop {
+                p = mark
+                break
+            }
+            let word3: u64 = list.word_le(input, p >> 3)
+            w = word3 >> (p & 7)
+            d = subentry(entries, d, w >> DIST_ROOT)
+            if d < A_BASE {
+                p = mark
+                break
+            }
+        }
+        matches[n & 63] = extended(d, w) | (k << 16) | (length << 32)
+        p = int.wrapping_add(p, d & 63)
+        size = int.wrapping_add(size, length)
+        n = int.wrapping_add(n, 1)
+    }
+    st.bits = p
+    st.dst = int.wrapping_add(st.dst, int.wrapping_add(size, k))
+    st.literals = k
+    n
+}
+
+// Copy matches from `first`, each after its literals, until one is close, reaches before
+// `origin` or reaches too far. Returns its index.
+fn copy_matches(
+    mut out: Bytes,
+    matches: View[Inline[u64, 64]],
+    literals: View[Inline[u8, 1024]],
+    origin: u64,
+    reach: u64,
+    first: u64,
+    count: u64,
+    mut st: Copying,
+) -> u64 noalloc {
+    let mut i = first
+    let mut used = st.used
+    let mut dst = st.dst
+    while i < count {
+        let m = matches[i & 63]
+        let upto = (m >> 16) & 0x7ff
+        let run = int.wrapping_sub(upto, used)
+        let match_at = int.wrapping_add(dst, run)
+        let distance = m & 0xffff
+        if int.wrapping_sub(distance, 16) > reach || distance > int.wrapping_sub(match_at, origin) {
+            break
+        }
+        let v: Simd[u8, 16] = inline.lanes(literals, used)
+        list.set_lanes(mut out, dst, v)
+        if run > 16 {
+            copy_run_on(mut out, literals, used, dst, run)
+        }
+        used = upto
+        let src = int.wrapping_sub(match_at, distance)
+        let length = m >> 32
+        let a: Simd[u8, 16] = list.lanes(out, src)
+        list.set_lanes(mut out, match_at, a)
+        if length > 16 {
+            let mut at: u64 = 16
+            while at < length {
+                let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, at))
+                list.set_lanes(mut out, int.wrapping_add(match_at, at), b)
+                at = int.wrapping_add(at, 16)
+            }
+        }
+        dst = int.wrapping_add(match_at, length)
+        i = int.wrapping_add(i, 1)
+    }
+    st.used = used
+    st.dst = dst
+    i
+}
+
+// The rest of a run whose first 16 literals are there.
+fn copy_run_on(
+    mut out: Bytes,
+    literals: View[Inline[u8, 1024]],
+    used: u64,
+    dst: u64,
+    run: u64,
+) noalloc {
+    let mut at: u64 = 16
+    while at < run {
+        let v: Simd[u8, 16] = inline.lanes(literals, int.wrapping_add(used, at))
+        list.set_lanes(mut out, int.wrapping_add(dst, at), v)
+        at = int.wrapping_add(at, 16)
+    }
+}
+
+// Copy a match from less than 16 bytes back, writing up to 16 bytes past its end.
+fn copy_close(mut out: Bytes, pos: u64, distance: u64, length: u64) noalloc {
+    let src = pos - distance
+    if distance == 1 {
+        let byte = out[src]
+        list.fill_slice(mut out, pos, length, byte)
+        return
+    }
+    if distance >= 8 {
+        let mut i: u64 = 0
+        while i < length {
+            let w: u64 = list.word_le(out, src + i)
+            list.set_word_le(mut out, pos + i, w)
+            i += 8
+        }
+        return
+    }
+    let raw: Simd[u8, 16] = list.lanes(out, src)
+    let (v, step): (Simd[u8, 16], u64) = if distance == 2 {
+        let p: u16 = list.word_le(out, src)
+        let v16: Simd[u16, 8] = simd.splat(p)
+        let v8: Simd[u8, 16] = simd.cast(v16)
+        (v8, 16u64)
+    } else if distance == 4 {
+        let p: u32 = list.word_le(out, src)
+        let v32: Simd[u32, 4] = simd.splat(p)
+        let v8: Simd[u8, 16] = simd.cast(v32)
+        (v8, 16u64)
+    } else if distance == 3 {
+        (simd.swizzle(raw, simd.from(SWIZZLE_3)), 15u64)
+    } else if distance == 5 {
+        (simd.swizzle(raw, simd.from(SWIZZLE_5)), 15u64)
+    } else if distance == 6 {
+        (simd.swizzle(raw, simd.from(SWIZZLE_6)), 12u64)
+    } else {
+        (simd.swizzle(raw, simd.from(SWIZZLE_7)), 14u64)
+    }
+    let mut i: u64 = 0
+    while i < length {
+        list.set_lanes(mut out, pos + i, v)
+        i += step
+    }
+}
+
+// Copy a match that starts `need` bytes before the output's own, in the window.
+fn copy_from_window(
+    mut out: Bytes,
+    window: Bytes,
+    pos: u64,
+    size: u64,
+    distance: u64,
+    length: u64,
+    need: u64,
+) noalloc {
+    let mut at = pos
+    let mut cur = size
+    let mut left = length
+    let mut behind = need
+    while left > 0 && behind > 0 {
+        let slot = (cur - distance) & (WINDOW - 1)
+        let run = order.min(order.min(left, behind), WINDOW - slot)
+        list.copy_from_slice(mut out, at, list.slice(window, slot, slot + run))
+        at += run
+        cur += run
+        left -= run
+        behind -= run
+    }
+    for i in at .. at + left {
+        out[i] = out[i - distance]
+    }
+}
+
+// Decode whole batches of symbols: read up to 64 matches and the literals between them, then
+// copy them. Near either buffer's end, and at a symbol no batch takes, read one at a time from
+// the same tables, and leave anything but a literal or a valid match, or one that lacks input
+// or room, unread for advance_symbols as the sole oracle.
+fn burst_loop(
+    mut fast: Fast,
+    window: Bytes,
+    input: Bytes,
+    limit: u64,
+    base_size: u64,
+    max_distance: u64,
+    contig_start: u64,
+    mut out: Bytes,
+    mut bits: Bits,
+) -> u64 {
+    let end = list.len(input)
+    let base_out = list.len(out)
+    let mut pos = base_out
+    let mut filled = base_out
+    let mut at = bits.at
+    let mut data = bits.data
+    let mut count = bits.count
+    let mut wide = end >= 8 && limit - base_out >= MARGIN
+    while pos < limit {
+        if wide && count <= at * 8 {
+            let mut st = Reading(bits: at * 8 - count, dst: pos, literals: 0)
+            while wide {
+                let from = st.bits
+                if filled - pos < 1024 && filled < limit {
+                    let add = order.min(limit - filled, order.max(pos - base_out, 4096))
+                    let _ = list.fill_within(mut out, add, 0u8)
+                    filled += add
+                }
+                if filled - pos < MARGIN {
+                    break
+                }
+                let n = read_symbols(
+                    input,
+                    fast.entries,
+                    end - 8,
+                    filled - MARGIN - pos,
+                    64,
+                    mut st,
+                    mut fast.matches,
+                    mut fast.literals,
+                )
+                if st.dst == pos {
+                    break
+                }
+                let mut c = Copying(used: 0, dst: pos)
+                let mut i: u64 = 0
+                while i < n {
+                    i = copy_matches(
+                        mut out,
+                        fast.matches,
+                        fast.literals,
+                        contig_start,
+                        max_distance - 16,
+                        i,
+                        n,
+                        mut c,
+                    )
+                    if i < n {
+                        let m = fast.matches[i]
+                        let run = ((m >> 16) & 0x7ff) - c.used
+                        let distance = m & 0xffff
+                        let length = m >> 32
+                        let size = base_size + (c.dst + run - base_out)
+                        if distance > size || distance > max_distance {
+                            // Read again, up to the match before.
+                            st = Reading(bits: from, dst: pos, literals: 0)
+                            let _ = read_symbols(
+                                input,
+                                fast.entries,
+                                end - 8,
+                                filled - MARGIN - pos,
+                                i,
+                                mut st,
+                                mut fast.matches,
+                                mut fast.literals,
+                            )
+                            wide = false
+                            break
+                        }
+                        copy_run(mut out, fast.literals, c.used, c.dst, run)
+                        c.used += run
+                        c.dst += run
+                        let contig = c.dst - contig_start
+                        if distance <= contig {
+                            copy_close(mut out, c.dst, distance, length)
+                        } else {
+                            copy_from_window(
+                                mut out,
+                                window,
+                                c.dst,
+                                size,
+                                distance,
+                                length,
+                                distance - contig,
+                            )
+                        }
+                        c.dst += length
+                        i += 1
+                    }
+                }
+                copy_run(mut out, fast.literals, c.used, c.dst, st.literals - c.used)
+                pos = st.dst
+            }
+            wide = false
+            at = (st.bits + 7) >> 3
+            count = at * 8 - st.bits
+            data = if count == 0 {
+                0
+            } else {
+                int.widen(input[at - 1]) >> (8 - count)
+            }
+        }
+        while count <= 56 && at < end {
+            let byte: u64 = int.widen(input[at])
+            data = data | (byte << count)
+            count += 8
+            at += 1
+        }
+        if count == 0 {
+            break
+        }
+        if pos + 258 > filled && filled < limit {
+            let add = order.min(limit - filled, 512u64)
+            let _ = list.fill_within(mut out, add, 0u8)
+            filled += add
+        }
+        let mut e = fast.entries[data & LIT_MASK]
+        if e >= AN_OTHER && e < A_BASE {
+            e = resolve(fast.entries, e, data)
+        }
+        let first = e & 63
+        if first > count {
+            break
+        }
+        if e < AN_OTHER {
+            out[pos] = int.truncate(e >> 8)
+            pos += 1
+            data = data >> first
+            count -= first
+            continue
+        }
+        if e < A_BASE {
+            break
+        }
+        let length = extended(e, data)
+        if pos + length > limit {
+            break
+        }
+        let rest = data >> first
+        let mut d = fast.entries[DIST_FAST_OFF + (rest & DIST_MASK)]
+        if d < A_BASE && d & A_SUBTABLE != 0 {
+            d = subentry(fast.entries, d, rest >> DIST_ROOT)
+        }
+        let total = first + (d & 63)
+        if d < A_BASE || total > count {
+            break
+        }
+        let distance = extended(d, rest)
+        let size = base_size + (pos - base_out)
+        if distance > size || distance > max_distance {
+            break
+        }
+        data = data >> total
+        count -= total
+        let contig = pos - contig_start
+        if distance <= contig {
+            let src = pos - distance
+            if distance >= length {
+                list.copy_within(mut out, src, pos, length)
+            } else {
+                for i in 0 .. length {
+                    out[pos + i] = out[src + i]
+                }
+            }
+        } else {
+            copy_from_window(mut out, window, pos, size, distance, length, distance - contig)
+        }
+        pos += length
+    }
+    list.truncate(mut out, pos)
+    // Entered with under eight bits, so each whole byte held was loaded here.
+    let back = count / 8
+    count -= back * 8
+    bits.at = at - back
+    bits.count = count
+    bits.data = data & ((1u64 << count) - 1)
+    pos - base_out
+}
+
+fn copy_run(
+    mut out: Bytes,
+    literals: View[Inline[u8, 1024]],
+    used: u64,
+    dst: u64,
+    run: u64,
+) noalloc {
+    if run > 0 {
+        let v: Simd[u8, 16] = inline.lanes(literals, used)
+        list.set_lanes(mut out, dst, v)
+        copy_run_on(mut out, literals, used, dst, run)
+    }
+}
+
+fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
+    let base_out = list.len(out)
+    let base_size = d.size
+    let contig_start = if d.one_shot {
+        d.out_origin
+    } else {
+        base_out
+    }
+    let produced = burst_loop(
+        mut d.fast[0],
+        d.window,
+        input,
+        limit,
+        base_size,
+        d.max_distance,
+        contig_start,
+        mut out,
+        mut d.bits,
+    )
+    if !d.one_shot {
+        sync_window(mut d.window, base_size, out, base_out, produced)
+    }
+    d.size = base_size + produced
+}
+
+// Run a burst when the decoder sits between symbols of a Huffman block with
+// output room available.
+fn bulk(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
+    if list.len(out) >= limit
+        || (d.bits.at >= list.len(input) && d.bits.count == 0)
+        || d.pending != 0
+        || d.bits.used != 0
+        || d.bits.count > 7 {
+        return
+    }
+    match d.phase {
+        Fixed() => burst(mut d, input, limit, mut out),
+        Dynamic() => burst(mut d, input, limit, mut out),
+        _ => (),
+    }
+}
+
+const ADLER_EVEN: Inline[i16, 8] = [16, 14, 12, 10, 8, 6, 4, 2]
+
+const ADLER_ODD: Inline[i16, 8] = [15, 13, 11, 9, 7, 5, 3, 1]
+
+const ADLER_BLOCK: u64 = 64
+
+fn adler(mut a: u32, mut b: u32, out: Bytes, lo: u64, hi: u64) noalloc {
+    let mut at = lo
+    let mut a64: u64 = int.widen(a)
+    let mut b64: u64 = int.widen(b)
+    let mask: Simd[u64, 2] = simd.splat(0x00ff00ff00ff00ff)
+    let ones: Simd[i16, 8] = simd.splat(1)
+    let step: Simd[i16, 8] = simd.splat(16)
+    let mut halves: Inline[u64, 2] = [0; 2]
+    while hi - at >= ADLER_BLOCK {
+        // Both sums stay well inside a word for this many bytes.
+        let stop = at + order.min(hi - at, 1u64 << 24)
+        while stop - at >= ADLER_BLOCK {
+            // Rows of 16 bytes add into 16-bit columns. A byte counts once for every row
+            // after its own through `prior`, and by its place in the row through the weights.
+            let raw0: Simd[u8, 16] = list.lanes(out, at)
+            let raw1: Simd[u8, 16] = list.lanes(out, at + 16)
+            let raw2: Simd[u8, 16] = list.lanes(out, at + 32)
+            let raw3: Simd[u8, 16] = list.lanes(out, at + 48)
+            let words0: Simd[u64, 2] = simd.cast(raw0)
+            let even0: Simd[u16, 8] = simd.cast(words0 & mask)
+            let odd0: Simd[u16, 8] = simd.cast((words0 >> 8) & mask)
+            let prior0: Simd[u16, 8] = simd.wrapping_add(even0, odd0)
+            let words1: Simd[u64, 2] = simd.cast(raw1)
+            let even1 = simd.wrapping_add(even0, simd.cast(words1 & mask))
+            let odd1 = simd.wrapping_add(odd0, simd.cast((words1 >> 8) & mask))
+            let prior1 = simd.wrapping_add(prior0, simd.wrapping_add(even1, odd1))
+            let words2: Simd[u64, 2] = simd.cast(raw2)
+            let even2 = simd.wrapping_add(even1, simd.cast(words2 & mask))
+            let odd2 = simd.wrapping_add(odd1, simd.cast((words2 >> 8) & mask))
+            let prior2 = simd.wrapping_add(prior1, simd.wrapping_add(even2, odd2))
+            let words3: Simd[u64, 2] = simd.cast(raw3)
+            let even3 = simd.wrapping_add(even2, simd.cast(words3 & mask))
+            let odd3 = simd.wrapping_add(odd2, simd.cast((words3 >> 8) & mask))
+            let last: Simd[u16, 8] = simd.wrapping_add(even3, odd3)
+            let sums: Simd[i16, 8] = simd.cast(last)
+            let evens: Simd[i16, 8] = simd.cast(even3)
+            let odds: Simd[i16, 8] = simd.cast(odd3)
+            let rows: Simd[i16, 8] = simd.cast(prior2)
+            let plain: Simd[u64, 2] = simd.cast(simd.madd_i16(sums, ones))
+            let count: Simd[i32, 4] = simd.cast(plain << 19)
+            let weighted = simd.wrapping_add(
+                simd.madd_i16(rows, step),
+                simd.wrapping_add(
+                    simd.madd_i16(evens, simd.from(ADLER_EVEN)),
+                    simd.madd_i16(odds, simd.from(ADLER_ODD)),
+                ),
+            )
+            // Over two lanes the weighted sum stays under 2^19 and the plain sum under 2^13, so
+            // adding the halves carries nowhere.
+            let both: Simd[u64, 2] = simd.cast(simd.wrapping_add(weighted, count))
+            inline.set_lanes(mut halves, 0, both)
+            let total = int.wrapping_add(halves[0], halves[1])
+            let after = int.wrapping_add(total & 0x7ffff, (total >> 32) & 0x7ffff)
+            b64 = int.wrapping_add(b64, int.wrapping_add(a64 << 6, after))
+            a64 = int.wrapping_add(a64, int.wrapping_add((total >> 19) & 0x1fff, total >> 51))
+            at += ADLER_BLOCK
+        }
+        a64 = a64 % 65521
+        b64 = b64 % 65521
+    }
+    for i in at .. hi {
+        a64 = int.wrapping_add(a64, int.widen(out[i]))
+        b64 = int.wrapping_add(b64, a64)
+    }
+    a = int.narrow(a64 % 65521)
+    b = int.narrow(b64 % 65521)
+}
+
+// Tight zero-spill hash-chain matcher for at (with at + 4 <= end and first > floor).
+// Uses 2-byte end rejection and hoisted 8-byte word comparison.
+fn find_match(
+    window: Bytes,
+    links: Bytes,
+    at: u64,
+    first: u64,
+    end: u64,
+    history: u64,
+    base: u64,
+    depth: u64,
+    nice: u64,
+) -> (u64, u64) noalloc {
+    let limit = smaller(end - at, 258)
+    let floor: u64 = if at >= history {
+        at - history + 1
+    } else {
+        0
+    }
+    let mask = history - 1
+    let mut candidate = first
+    let mut hops = depth
+    let mut best: u64 = 2
+    let mut distance: u64 = 0
+    let mut best_pair: u16 = list.word_le(window, at + 1)
+    if limit >= 8 {
+        let y0: u64 = list.word_le(window, at)
+        while hops > 0 {
+            let back = candidate - 1
+            let cand_pair: u16 = list.word_le(window, back + best - 1)
+            if cand_pair == best_pair {
+                let x0: u64 = list.word_le(window, back)
+                let diff0 = x0 ^ y0
+                if (diff0 & 0xffffffu64) == 0 {
+                    let mut n: u64 = if diff0 != 0 {
+                        let z0: u64 = int.widen(int.trailing_zeros(diff0))
+                        z0 / 8
+                    } else {
+                        let mut k: u64 = 8
+                        let mut stopped = false
+                        while k + 8 <= limit {
+                            let x: u64 = list.word_le(window, back + k)
+                            let y: u64 = list.word_le(window, at + k)
+                            let diff = x ^ y
+                            if diff != 0 {
+                                let z: u64 = int.widen(int.trailing_zeros(diff))
+                                k += z / 8
+                                stopped = true
+                                break
+                            }
+                            k += 8
+                        }
+                        if !stopped {
+                            while k < limit && window[back + k] == window[at + k] {
+                                k += 1
+                            }
+                        }
+                        k
+                    }
+                    if n > best {
+                        best = n
+                        distance = at - back
+                        if best >= nice || best == limit {
+                            break
+                        }
+                        best_pair = list.word_le(window, at + best - 1)
+                    }
+                }
+            }
+            let step: u64 = int
+                .widen(list.word_le::[u16](links, (int.wrapping_add(base, back) & mask) << 1))
+            if step == 0 || step >= candidate - floor {
+                break
+            }
+            candidate -= step
+            hops -= 1
+        }
+    } else {
+        let target3: u32 = list.word_le(window, at) & 0xffffffu32
+        while hops > 0 {
+            let back = candidate - 1
+            let cand_pair: u16 = list.word_le(window, back + best - 1)
+            if cand_pair == best_pair {
+                let cand3: u32 = list.word_le(window, back) & 0xffffffu32
+                if cand3 == target3 {
+                    let mut n: u64 = 3
+                    while n < limit && window[back + n] == window[at + n] {
+                        n += 1
+                    }
+                    if n > best {
+                        best = n
+                        distance = at - back
+                        if best >= nice || best == limit {
+                            break
+                        }
+                        best_pair = list.word_le(window, at + best - 1)
+                    }
+                }
+            }
+            let step: u64 = int
+                .widen(list.word_le::[u16](links, (int.wrapping_add(base, back) & mask) << 1))
+            if step == 0 || step >= candidate - floor {
+                break
+            }
+            candidate -= step
+            hops -= 1
+        }
+    }
+    (best, distance)
+}
+
+// Hot LZ77 scanner with disjoint list parameters so buffers stay in registers.
+// Uses adaptive skip-step after 1,088 consecutive misses (above 1 KiB period
+// and typical text miss streaks) while persisting skip_left for split determinism.
+fn scan_loop(
+    window: Bytes,
+    mut heads: Bytes,
+    mut links: Bytes,
+    mut tokens: Bytes,
+    mut counts: List[u16],
+    end: u64,
+    stop: u64,
+    history: u64,
+    base: u64,
+    shift: u64,
+    token_room: u64,
+    depth: u64,
+    nice: u64,
+    entered: u64,
+    mut at: u64,
+    mut token_len: u64,
+    mut flag_at: u64,
+    mut flag_bit: u64,
+    mut extra_bits: u64,
+    mut misses: u64,
+    mut skip_left: u64,
+    mut matches: u64,
+) -> bool noalloc {
+    let mask = history - 1
+    let mut flag_byte: u8 = if flag_bit < 8 {
+        tokens[flag_at]
+    } else {
+        0u8
+    }
+    let mut full = false
+    while at < stop {
+        if skip_left > 0 {
+            while skip_left > 0 && at < stop {
+                if token_room - token_len < 4 {
+                    full = true
+                    break
+                }
+                if flag_bit == 8
+                    && skip_left >= 8
+                    && at + 8 <= stop
+                    && token_len + 12 <= token_room {
+                    tokens[token_len] = 0
+                    let w: u64 = list.word_le(window, at)
+                    list.set_word_le(mut tokens, token_len + 1, w)
+                    counts[w & 255] += 1
+                    counts[(w >> 8) & 255] += 1
+                    counts[(w >> 16) & 255] += 1
+                    counts[(w >> 24) & 255] += 1
+                    counts[(w >> 32) & 255] += 1
+                    counts[(w >> 40) & 255] += 1
+                    counts[(w >> 48) & 255] += 1
+                    counts[(w >> 56) & 255] += 1
+                    token_len += 9
+                    at += 8
+                    skip_left -= 8
+                    misses += 8
+                    continue
+                }
+                if flag_bit == 8 {
+                    flag_at = token_len
+                    flag_byte = 0
+                    token_len += 1
+                    flag_bit = 0
+                }
+                let b = window[at]
+                tokens[token_len] = b
+                token_len += 1
+                flag_bit += 1
+                if flag_bit == 8 {
+                    tokens[flag_at] = flag_byte
+                }
+                let sym: u64 = int.widen(b)
+                counts[sym] += 1
+                at += 1
+                skip_left -= 1
+                misses += 1
+            }
+            if full || at >= stop {
+                break
+            }
+        }
+        if token_room - token_len < 4 {
+            full = true
+            break
+        }
+        if at + 4 <= end {
+            let quad: u32 = list.word_le(window, at)
+            let wide: u64 = int.widen(quad)
+            let key = (((wide & 0xffffff) * 2654435761) & 0xffffffff) >> shift
+            let first: u64 = int.widen(list.word_le::[u16](heads, key << 1))
+            let gap = at + 1 - first
+            let link: u64 = if first != 0 && gap < history {
+                gap
+            } else {
+                0
+            }
+            list.set_word_le::[u16](
+                mut links,
+                (int.wrapping_add(base, at) & mask) << 1,
+                int.narrow(link),
+            )
+            list.set_word_le::[u16](mut heads, key << 1, int.narrow(at + 1))
+            let floor: u64 = if at >= history {
+                at - history + 1
+            } else {
+                0
+            }
+            if first > floor {
+                let (
+                    best,
+                    distance,
+                ) = find_match(window, links, at, first, end, history, base, depth, nice)
+                // A far three-byte match costs more bits than its literals (zlib
+                // deflate.c TOO_FAR).
+                if best >= 4 || (best == 3 && distance <= 4096) {
+                    if flag_bit == 8 {
+                        flag_at = token_len
+                        flag_byte = 0
+                        token_len += 1
+                        flag_bit = 0
+                    }
+                    let mark: u8 = int.narrow(1u64 << flag_bit)
+                    flag_byte |= mark
+                    flag_bit += 1
+                    if flag_bit == 8 {
+                        tokens[flag_at] = flag_byte
+                    }
+                    let short = best - 3
+                    let near = distance - 1
+                    tokens[token_len] = int.narrow(short)
+                    tokens[token_len + 1] = int.truncate(near)
+                    tokens[token_len + 2] = int.narrow(near >> 8)
+                    token_len += 3
+                    let lp: u64 = int.widen(bytebuf.as_bytes(ENC_LEN_PACK)[short])
+                    let lc = lp & 31
+                    let le = lp >> 5
+                    let dc: u64 = int.widen(
+                        if near < 256 {
+                            bytebuf.as_bytes(ENC_DIST_LO)[near]
+                        } else {
+                            bytebuf.as_bytes(ENC_DIST_HI)[near >> 7]
+                        },
+                    )
+                    let de: u64 = int.widen(bytebuf.as_bytes(ENC_DIST_EXTRA)[dc])
+                    counts[257 + lc] += 1
+                    counts[DISTANCES + dc] += 1
+                    extra_bits += le + de
+                    matches += 1
+                    if best <= entered {
+                        let mut inner = at + 1
+                        let inner_end = smaller(at + best, end - 3)
+                        while inner < inner_end {
+                            let iq: u32 = list.word_le(window, inner)
+                            let iwide: u64 = int.widen(iq)
+                            let ikey = (((iwide & 0xffffff) * 2654435761) & 0xffffffff) >> shift
+                            let iprev: u64 = int.widen(list.word_le::[u16](heads, ikey << 1))
+                            let igap = inner + 1 - iprev
+                            let ilink: u64 = if iprev != 0 && igap < history {
+                                igap
+                            } else {
+                                0
+                            }
+                            list.set_word_le::[u16](
+                                mut links,
+                                (int.wrapping_add(base, inner) & mask) << 1,
+                                int.narrow(ilink),
+                            )
+                            list.set_word_le::[u16](mut heads, ikey << 1, int.narrow(inner + 1))
+                            inner += 1
+                        }
+                    }
+                    at += best
+                    misses = 0
+                    continue
+                }
+            }
+        }
+        if flag_bit == 8 {
+            flag_at = token_len
+            flag_byte = 0
+            token_len += 1
+            flag_bit = 0
+        }
+        let b = window[at]
+        tokens[token_len] = b
+        token_len += 1
+        flag_bit += 1
+        if flag_bit == 8 {
+            tokens[flag_at] = flag_byte
+        }
+        let sym: u64 = int.widen(b)
+        counts[sym] += 1
+        at += 1
+        misses += 1
+        if misses >= 1088 {
+            skip_left = smaller(1 + ((misses - 1088) >> 4), 15)
+        }
+    }
+    if flag_bit < 8 {
+        tokens[flag_at] = flag_byte
+    }
+    full
+}
+
+// Emits queued block tokens + EOB straight into out's spare capacity via
+// pre-filled set_word_le stores so the hot loop stays zero-alloc and
+// keeps out's buffer pointer in a register. Returns true when finished.
+fn write_symbols(
+    tokens: Bytes,
+    codes: List[u16],
+    lengths: Bytes,
+    token_len: u64,
+    mut read: u64,
+    mut read_flags: u64,
+    mut read_left: u64,
+    mut word: u64,
+    mut bits: u64,
+    mut out: Bytes,
+) -> bool {
+    let cap = list.capacity(out)
+    let mut pos = list.len(out)
+    let mut filled = pos
+    let init_add = smaller(cap - filled, smaller(token_len * 2 + 16, 4096u64))
+    if init_add > 0 {
+        let _ = list.fill_within(mut out, init_add, 0u8)
+        filled += init_add
+    }
+    while read < token_len {
+        if read_left == 0 {
+            read_flags = int.widen(tokens[read])
+            read += 1
+            read_left = 8
+        }
+        if read_flags & 1 == 0 {
+            if bits > 48 {
+                if pos + 4 > filled && filled < cap {
+                    let add = smaller(cap - filled, 4096u64)
+                    let _ = list.fill_within(mut out, add, 0u8)
+                    filled += add
+                }
+                if pos + 4 <= filled {
+                    let low: u32 = int.truncate(word)
+                    list.set_word_le(mut out, pos, low)
+                    pos += 4
+                    word >>= 32
+                    bits -= 32
+                } else {
+                    while bits >= 8 && pos < filled {
+                        out[pos] = int.truncate(word)
+                        pos += 1
+                        word >>= 8
+                        bits -= 8
+                    }
+                    if bits > 48 {
+                        list.truncate(mut out, pos)
+                        return false
+                    }
+                }
+            }
+            let literal: u64 = int.widen(tokens[read])
+            read += 1
+            let code: u64 = int.widen(codes[literal])
+            let width: u64 = int.widen(lengths[literal])
+            word |= code << bits
+            bits += width
+            read_flags >>= 1
+            read_left -= 1
+        } else {
+            if bits > 16 {
+                if pos + 8 > filled && filled < cap {
+                    let add = smaller(cap - filled, 4096u64)
+                    let _ = list.fill_within(mut out, add, 0u8)
+                    filled += add
+                }
+                while bits >= 32 && pos + 4 <= filled {
+                    let low: u32 = int.truncate(word)
+                    list.set_word_le(mut out, pos, low)
+                    pos += 4
+                    word >>= 32
+                    bits -= 32
+                }
+                if bits > 16 {
+                    while bits >= 8 && pos < filled {
+                        out[pos] = int.truncate(word)
+                        pos += 1
+                        word >>= 8
+                        bits -= 8
+                    }
+                    if bits > 16 {
+                        list.truncate(mut out, pos)
+                        return false
+                    }
+                }
+            }
+            let short: u64 = int.widen(tokens[read])
+            let low_d: u64 = int.widen(tokens[read + 1])
+            let high_d: u64 = int.widen(tokens[read + 2])
+            read += 3
+            let near = low_d | (high_d << 8)
+            let lp: u64 = int.widen(bytebuf.as_bytes(ENC_LEN_PACK)[short])
+            let lc = lp & 31
+            let le = lp >> 5
+            let lcode: u64 = int.widen(codes[257 + lc])
+            let lwidth: u64 = int.widen(lengths[257 + lc])
+            word |= (lcode | ((short & ((1u64 << le) - 1)) << lwidth)) << bits
+            bits += lwidth + le
+            let dc: u64 = int.widen(
+                if near < 256 {
+                    bytebuf.as_bytes(ENC_DIST_LO)[near]
+                } else {
+                    bytebuf.as_bytes(ENC_DIST_HI)[near >> 7]
+                },
+            )
+            let de: u64 = int.widen(bytebuf.as_bytes(ENC_DIST_EXTRA)[dc])
+            let dcode: u64 = int.widen(codes[DISTANCES + dc])
+            let dwidth: u64 = int.widen(lengths[DISTANCES + dc])
+            word |= (dcode | ((near & ((1u64 << de) - 1)) << dwidth)) << bits
+            bits += dwidth + de
+            read_flags >>= 1
+            read_left -= 1
+            if bits >= 32 && pos + 4 <= filled {
+                let low: u32 = int.truncate(word)
+                list.set_word_le(mut out, pos, low)
+                pos += 4
+                word >>= 32
+                bits -= 32
+            }
+        }
+    }
+    if bits > 48 {
+        if pos + 4 > filled && filled < cap {
+            let add = smaller(cap - filled, 4096u64)
+            let _ = list.fill_within(mut out, add, 0u8)
+            filled += add
+        }
+        if pos + 4 <= filled {
+            let low: u32 = int.truncate(word)
+            list.set_word_le(mut out, pos, low)
+            pos += 4
+            word >>= 32
+            bits -= 32
+        } else {
+            while bits >= 8 && pos < filled {
+                out[pos] = int.truncate(word)
+                pos += 1
+                word >>= 8
+                bits -= 8
+            }
+            if bits > 48 {
+                list.truncate(mut out, pos)
+                return false
+            }
+        }
+    }
+    let eob_code: u64 = int.widen(codes[256])
+    let eob_width: u64 = int.widen(lengths[256])
+    word |= eob_code << bits
+    bits += eob_width
+    list.truncate(mut out, pos)
+    true
+}

@@ -1,0 +1,222 @@
+// Runs REQUESTS calls between an HTTP/2 client and server engine in memory. Each posts 16,384
+// bytes and reads them back. "short" makes the last request declare one byte more than it
+// sends, which the server must refuse. Prints the calls completed and the last body's digest.
+
+const BODY: u64 = 16384
+
+const WRITE: u8 = 74u8
+
+type Side {
+    c: h2.engine.Connection,
+    pool: h2.engine.StreamPool,
+    scratch: h2.engine.Scratch,
+    out: Bytes,
+    body: Bytes,
+    sent: u64,
+    stream: u32,
+    done: bool,
+    refused: bool
+}
+
+fn side(role: h2.Role) -> Side {
+    let l = h2.limits()
+    let pool = result.unwrap(h2.engine.connection_pool(l))
+    let scratch = result.unwrap(h2.engine.scratch(clone(l)))
+    let mut c = result.unwrap(h2.engine.new(role, take l, pool))
+    let mut out: Bytes = list.new()
+    h2.engine.start(mut c, mut out)
+    Side(
+        c: take c,
+        pool: take pool,
+        scratch: take scratch,
+        out: take out,
+        body: list.new(),
+        sent: 0,
+        stream: 0,
+        done: false,
+        refused: false,
+    )
+}
+
+fn send(mut s: Side, body: Bytes) {
+    if s.stream == 0 || s.sent == list.len(body) || s.refused {
+        return
+    }
+    if let Ok(
+        n,
+    ) = h2.engine.send_data(
+        mut s.c,
+        mut s.pool,
+        s.stream,
+        body,
+        s.sent,
+        list.len(body),
+        true,
+        65536,
+        mut s.out,
+    ) {
+        s.sent += n
+    }
+}
+
+fn read(mut s: Side, input: Bytes) -> bool {
+    let mut at = 0u64
+    loop {
+        match h2.engine.receive(mut s.c, mut s.pool, input, mut at, mut s.scratch, mut s.out) {
+            Ok(NeedMore) => break,
+            Ok(Head(stream, ..)) => {
+                s.stream = stream
+                list.clear(mut s.body)
+            },
+            Ok(Data(stream, lo, hi, end_stream)) => {
+                list.append(mut s.body, list.slice(input, lo, hi))
+                h2.engine.consumed(mut s.c, mut s.pool, stream, hi - lo)
+                let _ = h2.engine.write_credit(mut s.c, mut s.pool, 65536, mut s.out)
+                if end_stream {
+                    s.done = true
+                }
+            },
+            Ok(StreamError(..)) | Ok(PeerReset(..)) => {
+                s.refused = true
+            },
+            Ok(_) => {},
+            Error(_) => return false,
+        }
+    }
+    h2.engine.drained(mut s.c)
+    true
+}
+
+fn call(
+    mut client: Side,
+    mut server: Side,
+    index: u64,
+    body: Bytes,
+    declared: u64,
+    mut wire: Bytes,
+) -> bool {
+    let mut f = result.unwrap(h2.hpack.fields(1024, 16))
+    h2.hpack.push(mut f, b":method", b"POST", false)
+    h2.hpack.push(mut f, b":scheme", b"https", false)
+    h2.hpack.push(mut f, b":authority", b"service.example", false)
+    h2.hpack.push(mut f, b":path", string.as_bytes("/items/\(index)/copy"), false)
+    h2.hpack.push(mut f, b"content-type", b"application/octet-stream", false)
+    h2.hpack.push(mut f, b"content-length", string.as_bytes("\(declared)"), false)
+    h2.hpack.push(mut f, b"user-agent", b"pinned-workload/1", false)
+    let Ok(
+        stream,
+    ) = h2.engine.open(
+        mut client.c,
+        mut client.pool,
+        f,
+        false,
+        mut client.scratch,
+        mut client.out,
+    ) else {
+        return false
+    }
+    client.stream = stream
+    client.sent = 0
+    client.done = false
+    server.stream = 0
+    server.sent = 0
+    server.done = false
+    let mut answered = false
+    let mut reply: Bytes = list.new()
+    for _ in 0u64 .. 64 {
+        send(mut client, body)
+        list.clear(mut wire)
+        list.append(mut wire, client.out)
+        list.clear(mut client.out)
+        if !read(mut server, wire) || server.refused {
+            return false
+        }
+        if server.done && !answered {
+            answered = true
+            list.append(mut reply, server.body)
+            h2.hpack.clear(mut f)
+            h2.hpack.push(mut f, b":status", b"200", false)
+            h2.hpack.push(mut f, b"content-type", b"application/octet-stream", false)
+            h2.hpack.push(mut f, b"content-length", string.as_bytes("\(list.len(reply))"), false)
+            if let Error(
+                _,
+            ) = h2.engine.send_headers(
+                mut server.c,
+                mut server.pool,
+                server.stream,
+                f,
+                false,
+                mut server.scratch,
+                mut server.out,
+            ) {
+                return false
+            }
+        }
+        if answered {
+            send(mut server, reply)
+        }
+        list.clear(mut wire)
+        list.append(mut wire, server.out)
+        list.clear(mut server.out)
+        if !read(mut client, wire) || client.refused {
+            return false
+        }
+        if client.done {
+            let _ = h2.engine.release_stream(mut server.c, mut server.pool, server.stream)
+            return client.body == body
+        }
+    }
+    false
+}
+
+fn run(argv: Args, c: Clock, out: Stdout) -> Option[()] waits {
+    let short = match args.get(argv, 0)? {
+        "whole" => false,
+        "short" => true,
+        _ => return None,
+    }
+    let parsed: Result[u64, ParseError] = int.parse(args.get(argv, 1)?)
+    let Ok(requests) = parsed else {
+        return None
+    }
+    if requests == 0 || requests > 1000000 {
+        return None
+    }
+    let mut body: Bytes = list.with_capacity(BODY)
+    for i in 0u64 .. BODY {
+        list.push(mut body, int.truncate((i * 31 + 7) % 251))
+    }
+    let mut client = side(Client)
+    let mut server = side(Server)
+    let mut wire: Bytes = list.new()
+    let mut accepted = 0u64
+    let start = host.mono_ns(c)
+    for i in 0u64 .. requests {
+        body[0] = int.truncate(i & 255)
+        let declared = if short && i + 1 == requests {
+            BODY + 1
+        } else {
+            BODY
+        }
+        if call(mut client, mut server, i, body, declared, mut wire) {
+            accepted += 1
+        }
+    }
+    let ns = host.mono_ns(c) - start
+    let digest = std.digest.sha256_hex(client.body)
+    if let Error(
+        _,
+    ) = stdout.write(
+        out, "{\"accepted\":\(accepted),\"bytes\":\(list.len(client.body)),\"kernel_ns\":\(ns),\"sha256\":\"\(digest)\"}\n",
+    ) {
+        return None
+    }
+    Some(())
+}
+
+pub fn main(argv: Args, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    match run(argv, c, out) {
+        Some(()) => Ok(()),
+        None => Error(Exit(status: WRITE)),
+    }
+}

@@ -1,0 +1,196 @@
+// Moves one file between two QUIC packet spaces in memory, PASSES times: STREAM frames out, ACK
+// frames back, one packet in 64 lost and its data sent again when recovery declares it lost.
+// There are no keys and no sockets. Prints the length and digest of the bytes delivered last.
+
+const PASSES_MAX: u64 = 100000
+
+const WRITE: u8 = 74u8
+
+const CHUNK: u64 = 1100
+
+const MS: u64 = 1000000
+
+fn load(argv: Args, d: Dir, at: u64, mut input: Bytes) -> Option[u64] waits {
+    let path = args.get(argv, at)?
+    let parsed: Result[u64, ParseError] = int.parse(args.get(argv, at + 1)?)
+    let Ok(passes) = parsed else {
+        return None
+    }
+    if passes == 0 || passes > PASSES_MAX || !result.is_ok(std.file.read(d, mut input, path)) {
+        return None
+    }
+    Some(passes)
+}
+
+// Runs of received packet numbers, largest first, as an ACK frame lists them.
+fn received(mut runs: List[quic.codec.AckRange], number: u64) {
+    if list.len(runs) > 0 && runs[0].largest + 1 == number {
+        runs[0].largest = number
+        return
+    }
+    std.list.insert(mut runs, 0, quic.codec.AckRange(smallest: number, largest: number))
+    if list.len(runs) > 32 {
+        list.truncate(mut runs, 32)
+    }
+}
+
+fn transfer(input: Bytes, mut got: Bytes) -> Result[u64, quic.codec.CodecError] {
+    let size = list.len(input)
+    let mut r = quic.recovery.new(Reno, 1200, true)
+    quic.recovery.set_max_ack_delay(mut r, 0, 25 * MS)
+    quic.recovery.confirm(mut r, 0)
+    let mut sent_at: List[u64] = list.new()
+    let mut again: List[u64] = list.new()
+    let mut runs: List[quic.codec.AckRange] = list.new()
+    let mut heard: List[quic.codec.AckRange] = list.new()
+    let mut acked: List[u64] = list.new()
+    let mut lost: List[u64] = list.new()
+    let mut packet: Bytes = list.with_capacity(1500)
+    let mut reply: Bytes = list.with_capacity(1500)
+    let mut next = 0u64
+    let mut now = 0u64
+    let mut delivered = 0u64
+    let mut packets = 0u64
+    while delivered < size {
+        now += MS
+        let mut burst = 0u64
+        while burst < 8 && (next < size || list.len(again) > 0) {
+            let at = match list.pop(mut again) {
+                Some(x) => x,
+                None => {
+                    let x = next
+                    next += CHUNK
+                    x
+                },
+            }
+            let n = if size - at < CHUNK {
+                size - at
+            } else {
+                CHUNK
+            }
+            let number = list.len(sent_at)
+            list.push(mut sent_at, at)
+            list.clear(mut packet)
+            quic.codec.write_frame(mut packet, MaxData(at + 1048576), input)?
+            quic.codec.write_frame(
+                mut packet,
+                Stream(
+                    stream: 4,
+                    offset: at,
+                    fin: at + n == size,
+                    explicit_len: true,
+                    data: quic.codec.Span(at: at, len: n),
+                ),
+                input,
+            )?
+            quic.recovery.on_sent(
+                mut r,
+                now,
+                quic.recovery.APPLICATION,
+                number,
+                list.len(packet),
+                true,
+                true,
+                false,
+                false,
+                None,
+            )
+            packets += 1
+            burst += 1
+            if number % 64 == 21 {
+                continue
+            }
+            let mut frames = quic.codec.frames(
+                packet,
+                quic.codec.Span(at: 0, len: list.len(packet)),
+                OneRtt,
+                0,
+            )?
+            while let Some(f) = quic.codec.next_frame(mut frames, mut heard, packet)? {
+                if let Stream(offset, data, ..) = f {
+                    for i in 0u64 .. data.len {
+                        got[offset + i] = packet[data.at + i]
+                    }
+                    delivered += data.len
+                }
+            }
+            received(mut runs, number)
+        }
+        now += 20 * MS
+        list.clear(mut reply)
+        quic.codec.write_ack_ranges(mut reply, 0, runs, None, 1200)?
+        let mut frames = quic.codec.frames(
+            reply,
+            quic.codec.Span(at: 0, len: list.len(reply)),
+            OneRtt,
+            0,
+        )?
+        list.clear(mut heard)
+        while let Some(f) = quic.codec.next_frame(mut frames, mut heard, reply)? {
+            if let Ack(a) = f {
+                list.clear(mut acked)
+                list.clear(mut lost)
+                quic.recovery.on_ack(
+                    mut r,
+                    mut acked,
+                    mut lost,
+                    now,
+                    quic.recovery.APPLICATION,
+                    heard,
+                    a.delay,
+                    None,
+                )
+                for number in lost {
+                    list.push(mut again, sent_at[number])
+                }
+            }
+        }
+        // The last packets of a transfer have nothing after them to reveal a loss.
+        if list.len(again) == 0 && next >= size && delivered < size {
+            list.clear(mut lost)
+            now += 1000 * MS
+            let _ = quic.recovery.on_timeout(mut r, mut lost, now)
+            for number in lost {
+                list.push(mut again, sent_at[number])
+            }
+            if list.len(lost) == 0 {
+                list.push(mut again, sent_at[list.len(sent_at) - 1])
+            }
+        }
+    }
+    Ok(packets)
+}
+
+fn run(argv: Args, d: Dir, c: Clock, out: Stdout) -> Option[()] waits {
+    let mut input: Bytes = list.new()
+    let passes = load(argv, d, 0, mut input)?
+    let mut answer: Bytes = list.new()
+    let mut accepted = 0u64
+    list.append(mut answer, input)
+    for i in 0u64 .. list.len(answer) {
+        answer[i] = 0u8
+    }
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. passes {
+        if let Ok(_) = transfer(input, mut answer) {
+            accepted += 1
+        }
+    }
+    let ns = host.mono_ns(c) - start
+    let digest = std.digest.sha256_hex(answer)
+    if let Error(
+        _,
+    ) = stdout.write(
+        out, "{\"accepted\":\(accepted),\"bytes\":\(list.len(answer)),\"kernel_ns\":\(ns),\"sha256\":\"\(digest)\"}\n",
+    ) {
+        return None
+    }
+    Some(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    match run(argv, d, c, out) {
+        Some(()) => Ok(()),
+        None => Error(Exit(status: WRITE)),
+    }
+}

@@ -1,0 +1,1095 @@
+fn id_width(descriptor: u64) -> u64 noalloc {
+    let flag = descriptor & 3
+    if flag == 3 {
+        4
+    } else {
+        flag
+    }
+}
+
+fn content_width(descriptor: u64) -> u64 noalloc {
+    let flag = descriptor >> 6
+    if flag == 0 && descriptor & 32 == 0 {
+        0
+    } else {
+        1u64 << flag
+    }
+}
+
+/// A Zstandard frame's header fields and its length on the wire. dictionary_id is
+/// Some whenever the header carries a Dictionary_ID field, even one of 0.
+pub type FrameInfo {
+    window: u64,
+    content_size: Option[u64],
+    single_segment: bool,
+    checksum: bool,
+    dictionary_id: Option[u64],
+    frame_len: u64
+}
+
+// Parse the frame header after the magic number (RFC 8878 §3.1.1.1); frame_len
+// is left 0 for the caller.
+fn parse_header(data: Bytes, mut c: Cursor) -> Result[FrameInfo, ZstdError] noalloc {
+    let descriptor = word(data, mut c, 1)?
+    if descriptor & 8 != 0 {
+        return Error(ReservedBit())
+    }
+    let single = descriptor & 32 != 0
+    let mut window: u64 = 0
+    if !single {
+        let wd = word(data, mut c, 1)?
+        let base = 1u64 << (10 + (wd >> 3))
+        window = base + (base / 8) * (wd & 7)
+    }
+    let id_bytes = id_width(descriptor)
+    let id = word(data, mut c, id_bytes)?
+    let width = content_width(descriptor)
+    let mut content = word(data, mut c, width)?
+    if width == 2 {
+        content += 256
+    }
+    if single {
+        window = content
+    }
+    Ok(FrameInfo(
+        window: window,
+        content_size: if width == 0 {
+            None()
+        } else {
+            Some(content)
+        },
+        single_segment: single,
+        checksum: descriptor & 4 != 0,
+        dictionary_id: if id_bytes == 0 {
+            None()
+        } else {
+            Some(id)
+        },
+        frame_len: 0,
+    ))
+}
+
+fn walk_frame(data: Bytes) -> Result[FrameInfo, ZstdError] noalloc {
+    let mut c = Cursor(pos: 0)
+    let magic = word(data, mut c, 4)?
+    if magic != 0xfd2fb528 {
+        return Error(BadMagic())
+    }
+    let mut info = parse_header(data, mut c)?
+    let mut last = false
+    while !last {
+        let header = word(data, mut c, 3)?
+        let kind = (header >> 1) & 3
+        let size = header >> 3
+        if kind == 3 {
+            return Error(Corrupt())
+        }
+        if size > smaller(info.window, BLOCK_LIMIT) {
+            return Error(BlockOversize())
+        }
+        let _ = section(
+            data,
+            mut c,
+            if kind == 1 {
+                1
+            } else {
+                size
+            },
+        )?
+        last = header & 1 != 0
+    }
+    if info.checksum {
+        let _ = section(data, mut c, 4)?
+    }
+    info.frame_len = c.pos
+    Ok(info)
+}
+
+/// Describe the Zstandard frame at the start of data without decoding it: the header
+/// fields, and its length found by walking the block headers, so bytes past frame_len
+/// are another frame or trailing data. A skippable frame is BadMagic. Alloc: none.
+pub fn frame_info(data: Bytes) -> Result[FrameInfo, Error] noalloc {
+    match walk_frame(data) {
+        Ok(info) => Ok(info),
+        Error(error) => Error(data_error(error)),
+    }
+}
+
+fn copy_lits_into(mut out: Bytes, dst: u64, lits: Bytes, used: u64, n: u64) noalloc {
+    if n == 0 {
+        return
+    }
+    let lit_len = list.len(lits)
+    let out_len = list.len(out)
+    if n <= 8 && int.wrapping_add(used, 8) <= lit_len && int.wrapping_add(dst, 8) <= out_len {
+        let w: u64 = list.word_le(lits, used)
+        list.set_word_le(mut out, dst, w)
+    } else if n <= 16
+        && int.wrapping_add(used, 16) <= lit_len
+        && int.wrapping_add(dst, 16) <= out_len {
+        let w0: u64 = list.word_le(lits, used)
+        list.set_word_le(mut out, dst, w0)
+        let w1: u64 = list.word_le(lits, int.wrapping_add(used, 8))
+        list.set_word_le(mut out, int.wrapping_add(dst, 8), w1)
+    } else if n <= 128
+        && int.wrapping_add(int.wrapping_add(used, n), 8) <= lit_len
+        && int.wrapping_add(int.wrapping_add(dst, n), 8) <= out_len {
+        let mut j: u64 = 0
+        while j < n {
+            let w: u64 = list.word_le(lits, int.wrapping_add(used, j))
+            list.set_word_le(mut out, int.wrapping_add(dst, j), w)
+            j = int.wrapping_add(j, 8)
+        }
+    } else {
+        list.copy_from_slice(mut out, dst, list.slice(lits, used, int.wrapping_add(used, n)))
+    }
+}
+
+fn copy_overlap_short(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u64) noalloc {
+    let mut pat: u64 = 0
+    let mut step: u64 = 8
+    if distance == 1 {
+        let b: u64 = int.widen(out[src])
+        pat = int.wrapping_mul(b, 0x0101010101010101u64)
+    } else if distance == 2 {
+        let h: u16 = list.word_le(out, src)
+        pat = int.wrapping_mul(int.widen(h), 0x0001000100010001u64)
+    } else if distance == 4 {
+        let w4: u32 = list.word_le(out, src)
+        let x: u64 = int.widen(w4)
+        pat = x | (x << 32)
+    } else if distance == 3 {
+        let w: u64 = list.word_le(out, src)
+        let p = w & 0xffffffu64
+        pat = p | (p << 24) | (p << 48)
+        step = 6
+    } else if distance == 5 {
+        let w: u64 = list.word_le(out, src)
+        let p = w & 0xffffffffffu64
+        pat = p | (p << 40)
+        step = 5
+    } else if distance == 6 {
+        let w: u64 = list.word_le(out, src)
+        let p = w & 0xffffffffffffu64
+        pat = p | (p << 48)
+        step = 6
+    } else {
+        let w: u64 = list.word_le(out, src)
+        let p = w & 0xffffffffffffffu64
+        pat = p | (p << 56)
+        step = 7
+    }
+    list.set_word_le(mut out, dst, pat)
+    if left > step {
+        let mut j = step
+        while j < left {
+            list.set_word_le(mut out, int.wrapping_add(dst, j), pat)
+            j = int.wrapping_add(j, step)
+        }
+    }
+}
+
+fn copy_match_in_out(mut out: Bytes, src: u64, dst: u64, distance: u64, left: u64) noalloc {
+    if dst + left + 8 <= list.len(out) {
+        if distance >= 8 {
+            if left <= 8 {
+                let w: u64 = list.word_le(out, src)
+                list.set_word_le(mut out, dst, w)
+                return
+            }
+            if left <= 16 {
+                let w0: u64 = list.word_le(out, src)
+                list.set_word_le(mut out, dst, w0)
+                let w1: u64 = list.word_le(out, int.wrapping_add(src, 8))
+                list.set_word_le(mut out, int.wrapping_add(dst, 8), w1)
+                return
+            }
+            if left > 128 && distance >= left {
+                list.copy_within(mut out, src, dst, left)
+                return
+            }
+            let mut i: u64 = 0
+            while i < left {
+                let w: u64 = list.word_le(out, int.wrapping_add(src, i))
+                list.set_word_le(mut out, int.wrapping_add(dst, i), w)
+                i = int.wrapping_add(i, 8)
+            }
+            return
+        }
+        copy_overlap_short(mut out, src, dst, distance, left)
+        return
+    }
+    if distance >= left {
+        list.copy_within(mut out, src, dst, left)
+    } else {
+        list.copy_within(mut out, src, dst, distance)
+        let mut done = distance
+        while done < left {
+            let k = smaller(done, left - done)
+            list.copy_within(mut out, src, dst + done, k)
+            done += k
+        }
+    }
+}
+
+fn emit_match_external(
+    mut out: Bytes,
+    start: u64,
+    out_base: u64,
+    contig_origin: u64,
+    has_history: bool,
+    history: Bytes,
+    dict: Bytes,
+    frame_size_before_block: u64,
+    window: u64,
+    distance: u64,
+    n: u64,
+) -> Result[(), ZstdError] noalloc {
+    let mut dst = start
+    let dictionary_size = list.len(dict)
+    let mut cur_size = frame_size_before_block + (dst - out_base)
+    if distance > cur_size {
+        if cur_size > window || distance - cur_size > dictionary_size {
+            return Error(Corrupt())
+        }
+    } else if distance > window {
+        return Error(Corrupt())
+    }
+    let mut left = n
+    while left > 0
+        && (distance > cur_size || (has_history && cur_size - distance < frame_size_before_block)) {
+        let run = if distance > cur_size {
+            let back = distance - cur_size
+            let run = smaller(left, back)
+            let from = dictionary_size - back
+            list.copy_from_slice(mut out, dst, list.slice(dict, from, from + run))
+            run
+        } else {
+            let at = cur_size - distance
+            let slot = if at < window {
+                at
+            } else {
+                at % window
+            }
+            let run = smaller(smaller(left, window - slot), frame_size_before_block - at)
+            list.copy_from_slice(mut out, dst, list.slice(history, slot, slot + run))
+            run
+        }
+        dst += run
+        cur_size += run
+        left -= run
+    }
+    if left > 0 {
+        let src = dst - distance
+        assert(dst >= contig_origin + distance)
+        copy_match_in_out(mut out, src, dst, distance, left)
+    }
+    Ok(())
+}
+
+// Where the sequence reader stands: its bit position in the block and the three table
+// entries.
+type Reading {
+    bits: u64,
+    l: u64,
+    o: u64,
+    m: u64
+}
+
+// Sequences read but not yet copied. An offset of 1, 2 or 3 names a repeat.
+type Batch {
+    // 17 bits each: the literal length from bit 6, the match length less 3 from bit 23.
+    lengths: Inline[u64, 64],
+    offsets: Inline[u64, 64]
+}
+
+type Room {
+    origin: u64,
+    window: u64,
+    lits: u64,
+    out: u64
+}
+
+type Copying {
+    used: u64,
+    dst: u64
+}
+
+// Read up to `count` sequences, and the states after each, while whole words hold their
+// bits. One that runs past the stream's start is the last, with its position below it.
+fn read_sequences(
+    data: Bytes,
+    literals: View[Inline[u64, 512]],
+    offsets: View[Inline[u64, 512]],
+    matches: View[Inline[u64, 512]],
+    floor: u64,
+    count: u64,
+    mut st: Reading,
+    mut batch: Batch,
+) -> u64 noalloc {
+    let mut at = st.bits >> 3
+    let mut rem = st.bits & 7
+    let mut l = st.l
+    let mut o = st.o
+    let mut m = st.m
+    let mut n: u64 = 0
+    while n < count {
+        let top = int.wrapping_add(at, rem >> 3)
+        if top < floor {
+            break
+        }
+        at = int.wrapping_sub(top, 7)
+        rem = 56 | (rem & 7)
+        let mut w: u64 = list.word_le(data, at)
+        rem = int.wrapping_sub(rem, o >> 6) & 63
+        let span = (o >> 12) & 0xffffffff
+        let offset = int.wrapping_add(span, (w >> rem) & int.wrapping_sub(span, 1))
+        batch.offsets[n & 63] = offset
+        let mut lens = l | m
+        if (lens >> 40) & 31 != 0 {
+            if rem < 32 {
+                at = int.wrapping_sub(int.wrapping_add(at, rem >> 3), 7)
+                rem = 56 | (rem & 7)
+                w = list.word_le(data, at)
+            }
+            rem = int.wrapping_sub(rem, m >> 40) & 63
+            let match_extra = (w >> rem) & int.wrapping_sub(1u64 << ((m >> 40) & 31), 1)
+            rem = int.wrapping_sub(rem, l >> 40) & 63
+            let literal_extra = (w >> rem) & int.wrapping_sub(1u64 << ((l >> 40) & 31), 1)
+            lens = int.wrapping_add(lens, (match_extra << 23) | (literal_extra << 6))
+        }
+        batch.lengths[n & 63] = lens
+        if rem < 26 {
+            at = int.wrapping_sub(int.wrapping_add(at, rem >> 3), 7)
+            rem = 56 | (rem & 7)
+            w = list.word_le(data, at)
+        }
+        rem = int.wrapping_sub(rem, l) & 63
+        l = literals[((w >> rem) | (l >> 46)) & (l >> 55)]
+        rem = int.wrapping_sub(rem, m) & 63
+        m = matches[((w >> rem) | (m >> 46)) & (m >> 55)]
+        rem = int.wrapping_sub(rem, o) & 63
+        o = offsets[((w >> rem) | (o >> 46)) & (o >> 55)]
+        n = int.wrapping_add(n, 1)
+    }
+    st.bits = int.wrapping_add(at << 3, rem)
+    st.l = l
+    st.o = o
+    st.m = m
+    n
+}
+
+// Copy sequences from `first` until one is close, or near a buffer's end. Returns its
+// index, with its offset replaced by its distance.
+fn copy_sequences(
+    lits: Bytes,
+    mut out: Bytes,
+    room: Room,
+    mut repeats: Inline[u64, 3],
+    mut batch: Batch,
+    first: u64,
+    count: u64,
+    mut st: Copying,
+) -> u64 noalloc {
+    let mut i = first
+    let mut used = st.used
+    let mut dst = st.dst
+    while i < count {
+        let lens = batch.lengths[i & 63]
+        let literal_length = (lens >> 6) & 0x1ffff
+        let offset = batch.offsets[i & 63]
+        let newest = repeats[0]
+        let mut distance = int.wrapping_sub(offset, 3)
+        if offset > 3 {
+            repeats[2] = repeats[1]
+            repeats[1] = newest
+            repeats[0] = distance
+        } else {
+            let mut which = offset
+            if literal_length != 0 {
+                which = int.wrapping_sub(offset, 1)
+            }
+            distance = newest
+            if which != 0 {
+                let second = repeats[1]
+                distance = second
+                if which != 1 {
+                    distance = int.wrapping_sub(newest, 1)
+                    if which == 2 {
+                        distance = repeats[2]
+                    }
+                    repeats[2] = second
+                }
+                repeats[1] = newest
+                repeats[0] = distance
+            }
+        }
+        let match_length = int.wrapping_add((lens >> 23) & 0x1ffff, 3)
+        let match_at = int.wrapping_add(dst, literal_length)
+        let next = int.wrapping_add(match_at, match_length)
+        if next <= room.out {
+            if int.wrapping_sub(distance, 16) <= room.window {
+                if distance <= int.wrapping_sub(match_at, room.origin) {
+                    if literal_length > 0 {
+                        let after = int.wrapping_add(used, literal_length)
+                        if after > room.lits {
+                            batch.offsets[i & 63] = distance
+                            break
+                        }
+                        let v: Simd[u8, 16] = list.lanes(lits, used)
+                        list.set_lanes(mut out, dst, v)
+                        if literal_length > 16 {
+                            copy_literals_on(mut out, dst, lits, used, literal_length)
+                        }
+                        used = after
+                    }
+                    dst = next
+                    let src = int.wrapping_sub(match_at, distance)
+                    let a: Simd[u8, 16] = list.lanes(out, src)
+                    list.set_lanes(mut out, match_at, a)
+                    if match_length > 16 {
+                        copy_match_on(mut out, src, match_at, match_length)
+                    }
+                    i = int.wrapping_add(i, 1)
+                    continue
+                }
+            }
+        }
+        batch.offsets[i & 63] = distance
+        break
+    }
+    st.used = used
+    st.dst = dst
+    i
+}
+
+// The rest of `n` bytes from 16 or more back, whose first 16 are there.
+fn copy_match_on(mut out: Bytes, src: u64, dst: u64, n: u64) noalloc {
+    let mut at: u64 = 16
+    while at < n {
+        let v: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, at))
+        list.set_lanes(mut out, int.wrapping_add(dst, at), v)
+        at = int.wrapping_add(at, 16)
+    }
+}
+
+fn copy_literals_on(mut out: Bytes, dst: u64, lits: Bytes, used: u64, n: u64) noalloc {
+    let mut at: u64 = 16
+    while at < n {
+        let v: Simd[u8, 16] = list.lanes(lits, int.wrapping_add(used, at))
+        list.set_lanes(mut out, int.wrapping_add(dst, at), v)
+        at = int.wrapping_add(at, 16)
+    }
+}
+
+fn decode_sequences_into(
+    data: Bytes,
+    mut c: Cursor,
+    mut tables: Tables,
+    lits: Bytes,
+    lit_len: u64,
+    mut out: Bytes,
+    out_base: u64,
+    contig_origin: u64,
+    has_history: bool,
+    history: Bytes,
+    dict: Bytes,
+    mut f: Frame,
+    room: u64,
+) -> Result[u64, ZstdError] noalloc {
+    let first = word(data, mut c, 1)?
+    let count = if first < 128 {
+        first
+    } else if first < 255 {
+        (first - 128) * 256 + word(data, mut c, 1)?
+    } else {
+        word(data, mut c, 2)? + 0x7f00
+    }
+    let out_len = list.len(out)
+    let mut at = Copying(used: 0, dst: out_base)
+    let start_frame_size = f.size
+    let window = f.window
+    let mut limit = smaller(smaller(window, BLOCK_LIMIT), room)
+    if let Some(size) = f.declared {
+        limit = smaller(limit, size - start_frame_size)
+    }
+    let end_dst = out_base + limit
+    if count > 0 {
+        let modes = word(data, mut c, 1)?
+        if modes & 3 != 0 {
+            return Error(ReservedBit())
+        }
+        sequence_table(data, mut c, modes >> 6, 0, mut tables.literals)?
+        sequence_table(data, mut c, (modes >> 4) & 3, 1, mut tables.offsets)?
+        sequence_table(data, mut c, (modes >> 2) & 3, 2, mut tables.matches)?
+        let start = c.pos
+        let stream = list.slice(data, start, list.len(data))
+        let mut b = reverse(stream)?
+        let ll = backward(stream, mut b, tables.literals.log)?
+        let off_state = backward(stream, mut b, tables.offsets.log)?
+        let ml = backward(stream, mut b, tables.matches.log)?
+        let mut st = Reading(
+            bits: start * 8 + b.left,
+            l: tables.literals.entries[ll & 511],
+            o: tables.offsets.entries[off_state & 511],
+            m: tables.matches.entries[ml & 511],
+        )
+        let limits = Room(
+            origin: contig_origin,
+            window: int.wrapping_sub(window, 16),
+            lits: if list.len(lits) < 16 {
+                0
+            } else {
+                smaller(lit_len, list.len(lits) - 16)
+            },
+            out: if out_len < 32 || window < 16 {
+                0
+            } else {
+                smaller(end_dst, out_len - 32)
+            },
+        )
+        // A sequence spends at most 89 bits, so from byte 19 no load starts below byte 0.
+        let floor = if start < 19 {
+            19
+        } else {
+            start
+        }
+        let mut batch = Batch(lengths: [0; 64], offsets: [0; 64])
+        let mut todo = count
+        while todo > 0 {
+            let mut n = read_sequences(
+                data,
+                tables.literals.entries,
+                tables.offsets.entries,
+                tables.matches.entries,
+                floor,
+                smaller(todo - 1, 64),
+                mut st,
+                mut batch,
+            )
+            if st.bits < start * 8 {
+                return Error(Corrupt())
+            }
+            if n < 64 {
+                b = reverse_at(stream, st.bits - start * 8)
+                sequence_bits(stream, mut b, tables, todo - n == 1, mut st, mut batch, n)?
+                st.bits = start * 8 + b.left
+                n += 1
+            }
+            todo -= n
+            let mut i: u64 = 0
+            while i < n {
+                i = copy_sequences(
+                    lits,
+                    mut out,
+                    limits,
+                    mut tables.repeats,
+                    mut batch,
+                    i,
+                    n,
+                    mut at,
+                )
+                if i < n {
+                    let literal_length = (batch.lengths[i] >> 6) & 0x1ffff
+                    let match_length = ((batch.lengths[i] >> 23) & 0x1ffff) + 3
+                    let distance = batch.offsets[i]
+                    i += 1
+                    if distance == 0 || literal_length > lit_len - at.used {
+                        return Error(Corrupt())
+                    }
+                    if at.dst + literal_length + match_length > end_dst {
+                        let produced = at.dst - out_base
+                        f.size = start_frame_size + produced
+                        check_room(f, produced, literal_length + match_length, room)?
+                    }
+                    copy_lits_into(mut out, at.dst, lits, at.used, literal_length)
+                    at.used += literal_length
+                    at.dst += literal_length
+                    if distance <= at.dst - contig_origin && distance <= window {
+                        copy_match_in_out(
+                            mut out,
+                            at.dst - distance,
+                            at.dst,
+                            distance,
+                            match_length,
+                        )
+                    } else {
+                        emit_match_external(
+                            mut out,
+                            at.dst,
+                            out_base,
+                            contig_origin,
+                            has_history,
+                            history,
+                            dict,
+                            start_frame_size,
+                            window,
+                            distance,
+                            match_length,
+                        )?
+                    }
+                    at.dst += match_length
+                }
+            }
+        }
+        if st.bits != start * 8 {
+            return Error(Corrupt())
+        }
+    } else if c.pos != list.len(data) {
+        return Error(Corrupt())
+    }
+    let tail = lit_len - at.used
+    if at.dst + tail > end_dst {
+        let produced = at.dst - out_base
+        f.size = start_frame_size + produced
+        check_room(f, produced, tail, room)?
+    }
+    copy_lits_into(mut out, at.dst, lits, at.used, tail)
+    at.dst += tail
+    let total_produced = at.dst - out_base
+    f.size = start_frame_size + total_produced
+    Ok(total_produced)
+}
+
+// The reader whose unread bits are the first `left` of `data`.
+fn reverse_at(data: Bytes, left: u64) -> Reverse noalloc {
+    let at = left >> 3
+    let part = left & 7
+    let buffer = if part == 0 {
+        0
+    } else {
+        let byte: u64 = int.widen(data[at])
+        byte << (64 - part)
+    }
+    Reverse(left: left, pos: at, buffer: buffer, valid: part)
+}
+
+fn sequence_bits(
+    stream: Bytes,
+    mut b: Reverse,
+    tables: View[Tables],
+    last: bool,
+    mut st: Reading,
+    mut batch: Batch,
+    n: u64,
+) -> Result[(), ZstdError] noalloc {
+    let l = st.l
+    let o = st.o
+    let m = st.m
+    let code = (o >> 6) & 31
+    batch.offsets[n] = (1u64 << code) + backward(stream, mut b, code)?
+    let match_extra = backward(stream, mut b, (m >> 40) & 31)?
+    let literal_extra = backward(stream, mut b, (l >> 40) & 31)?
+    batch.lengths[n] = int.wrapping_add(l | m, (match_extra << 23) | (literal_extra << 6))
+    if !last {
+        let ll = ((l >> 46) & 511) | backward(stream, mut b, l & 63)?
+        let ml = ((m >> 46) & 511) | backward(stream, mut b, m & 63)?
+        let off_state = ((o >> 46) & 511) | backward(stream, mut b, o & 63)?
+        st.l = tables.literals.entries[ll & 511]
+        st.o = tables.offsets.entries[off_state & 511]
+        st.m = tables.matches.entries[ml & 511]
+    }
+    Ok(())
+}
+
+// Parse and decode a compressed block's literals for one-shot decode, growing
+// `scratch_lits` only to the block's actual literal size (and zero-copy for raw).
+fn read_literals_one_shot(
+    data: Bytes,
+    mut c: Cursor,
+    mut tables: Tables,
+    block_limit: u64,
+    output_room: u64,
+    declared_left: Option[u64],
+    mut scratch_lits: Bytes,
+) -> Result[(bool, u64, u64), ZstdError] {
+    let saved_pos = c.pos
+    let first = word(data, mut c, 1)?
+    let kind = first & 3
+    let format = first >> 2 & 3
+    let size = if kind < 2 {
+        if format == 0 || format == 2 {
+            first >> 3
+        } else if format == 1 {
+            first >> 4 | word(data, mut c, 1)? << 4
+        } else {
+            first >> 4 | word(data, mut c, 2)? << 4
+        }
+    } else {
+        let mut header = first | word(data, mut c, 2)? << 8
+        if format < 2 {
+            header >> 4 & 1023
+        } else if format == 2 {
+            header = header | word(data, mut c, 1)? << 24
+            header >> 4 & 16383
+        } else {
+            header = header | word(data, mut c, 2)? << 24
+            header >> 4 & 262143
+        }
+    }
+    if size > block_limit {
+        return Error(BlockOversize())
+    }
+    if size > output_room {
+        return Error(TooLarge())
+    }
+    if let Some(left) = declared_left {
+        if size > left {
+            return Error(ContentSize())
+        }
+    }
+    if kind != 0 && list.capacity(scratch_lits) < size {
+        list.clear(mut scratch_lits)
+        list.reserve(mut scratch_lits, size)
+    }
+    c.pos = saved_pos
+    read_literals_inner(data, mut c, mut tables, block_limit, output_room, mut scratch_lits, false)
+}
+
+// One-shot direct-to-output multi-frame decoder: skips the history ring,
+// pending copy and payload copy by decoding straight into `out` and reading
+// prior blocks directly from `out[frame_origin ..]`.
+fn decode_frames_direct(
+    mut out: Bytes,
+    data: Bytes,
+    max_output: u64,
+    max_window: u64,
+    dict: Option[View[DictionaryState]],
+) -> Result[(), ZstdError] {
+    let data_len = list.len(data)
+    if data_len == 0 {
+        return Error(Truncated())
+    }
+    let mut c = Cursor(pos: 0)
+    let mut total: u64 = 0
+    let mut tables = empty_tables()
+    let mut scratch_lits: Bytes = list.new()
+    let empty_bytes = list.slice(data, 0, 0)
+    while true {
+        let magic = word(data, mut c, 4)?
+        if magic & 0xfffffff0 == 0x184d2a50 {
+            let skip_size = word(data, mut c, 4)?
+            let _ = section(data, mut c, skip_size)?
+        } else if magic == 0xfd2fb528 {
+            let info = parse_header(data, mut c)?
+            let window = info.window
+            if window > max_window {
+                return Error(WindowTooLarge(window))
+            }
+            if let Some(content) = info.content_size {
+                if content > max_output - total {
+                    return Error(TooLarge())
+                }
+            }
+            let id = match info.dictionary_id {
+                Some(n) => n,
+                None() => 0,
+            }
+            match dict {
+                Some(saved) => {
+                    if id != 0 && saved.id != id {
+                        return Error(Corrupt())
+                    }
+                    tables = saved.tables
+                },
+                None() => {
+                    if id != 0 {
+                        return Error(Corrupt())
+                    }
+                    tables.literals.present = false
+                    tables.offsets.present = false
+                    tables.matches.present = false
+                    tables.huffman.log = 0
+                    tables.repeats = [1, 4, 8]
+                },
+            }
+            let mut frame = Frame(
+                window: window,
+                size: 0,
+                declared: info.content_size,
+                checksum: info.checksum,
+                hash: xxh_start(),
+                last: false,
+            )
+            let frame_origin = list.len(out)
+            let dict_bytes = match dict {
+                Some(saved) => saved.content,
+                None() => empty_bytes,
+            }
+            let block_limit = smaller(window, BLOCK_LIMIT)
+            while !frame.last {
+                let header = word(data, mut c, 3)?
+                let kind = (header >> 1) & 3
+                let size = header >> 3
+                if kind == 3 {
+                    return Error(Corrupt())
+                }
+                if size > block_limit {
+                    return Error(BlockOversize())
+                }
+                frame.last = header & 1 != 0
+                let chunk: u64 = if kind == 1 {
+                    1
+                } else {
+                    size
+                }
+                let start = section(data, mut c, chunk)?
+                let payload = list.slice(data, start, c.pos)
+                let room = max_output - total
+                let out_base = list.len(out)
+                if kind == 2 {
+                    let mut bc = Cursor(pos: 0)
+                    let declared_left = match frame.declared {
+                        Some(decl) => Some(decl - frame.size),
+                        None() => None(),
+                    }
+                    let (
+                        raw_lits,
+                        lit_lo,
+                        lit_hi,
+                    ) = read_literals_one_shot(
+                        payload,
+                        mut bc,
+                        mut tables,
+                        block_limit,
+                        room,
+                        declared_left,
+                        mut scratch_lits,
+                    )?
+                    let mut block_max = smaller(block_limit, room)
+                    if let Some(left) = declared_left {
+                        block_max = smaller(block_max, left)
+                    }
+                    if list.capacity(out) - out_base < block_max {
+                        list.reserve(mut out, block_max)
+                    }
+                    assert(list.fill_within(mut out, block_max, 0))
+                    let lits = if raw_lits {
+                        list.slice(payload, lit_lo, list.len(payload))
+                    } else {
+                        list.slice(scratch_lits, 0, list.len(scratch_lits))
+                    }
+                    let produced = decode_sequences_into(
+                        payload,
+                        mut bc,
+                        mut tables,
+                        lits,
+                        lit_hi - lit_lo,
+                        mut out,
+                        out_base,
+                        frame_origin,
+                        false,
+                        empty_bytes,
+                        dict_bytes,
+                        mut frame,
+                        room,
+                    )?
+                    list.truncate(mut out, out_base + produced)
+                    total += produced
+                    if frame.checksum {
+                        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + produced))
+                    }
+                } else {
+                    check_room(frame, 0, size, room)?
+                    if kind == 0 {
+                        list.append(mut out, payload)
+                    } else if size != 0 {
+                        list.fill(mut out, size, payload[0])
+                    }
+                    frame.size += size
+                    total += size
+                    if frame.checksum {
+                        xxh_add(mut frame.hash, list.slice(out, out_base, out_base + size))
+                    }
+                }
+            }
+            if let Some(size) = frame.declared {
+                if size != frame.size {
+                    return Error(ContentSize())
+                }
+            }
+            if frame.checksum {
+                let expected: u32 = int.truncate(word(data, mut c, 4)?)
+                if expected != xxh_finish(frame.hash) {
+                    return Error(Checksum())
+                }
+            }
+        } else {
+            return Error(BadMagic())
+        }
+        if c.pos == data_len {
+            return Ok(())
+        }
+        if !frame_prefix(data, c.pos) {
+            return Error(TrailingData(c.pos))
+        }
+    }
+    Ok(())
+}
+
+// Reusable direct-to-output single-frame decoder (`noalloc`): decodes straight
+// from `data` into `out`'s spare capacity using the decoder's pre-admitted
+// `tables[0]` and `literals` scratch buffers, skipping payload/pending/history
+// copies and cross-block history lookups.
+fn decode_frame_direct(
+    mut d: Decoder,
+    mut out: Bytes,
+    data: Bytes,
+) -> Result[(), ZstdError] noalloc {
+    let n = list.len(data)
+    if n > d.state.max_input {
+        return Error(TooLarge())
+    }
+    let mut c = Cursor(pos: 0)
+    if word(data, mut c, 4)? != 0xfd2fb528 {
+        return Error(BadMagic())
+    }
+    let info = parse_header(data, mut c)?
+    let window = info.window
+    if window > d.state.max_window {
+        return Error(WindowTooLarge(window))
+    }
+    let frame_origin = list.len(out)
+    let output_bound = smaller(d.state.max_output, list.capacity(out) - frame_origin)
+    if let Some(content) = info.content_size {
+        if content > output_bound {
+            return Error(TooLarge())
+        }
+    }
+    let id = match info.dictionary_id {
+        Some(v) => v,
+        None() => 0,
+    }
+    let empty_bytes = list.slice(data, 0, 0)
+    let dict_bytes = match d.dict {
+        Some(saved) => {
+            if id != 0 && saved.id != id {
+                return Error(Corrupt())
+            }
+            d.state.scratch.tables[0] = saved.tables
+            saved.content
+        },
+        None() => {
+            if id != 0 {
+                return Error(Corrupt())
+            }
+            d.state.scratch.tables[0].literals.present = false
+            d.state.scratch.tables[0].offsets.present = false
+            d.state.scratch.tables[0].matches.present = false
+            d.state.scratch.tables[0].huffman.log = 0
+            d.state.scratch.tables[0].repeats = [1, 4, 8]
+            empty_bytes
+        },
+    }
+    let mut frame = Frame(
+        window: window,
+        size: 0,
+        declared: info.content_size,
+        checksum: info.checksum,
+        hash: xxh_start(),
+        last: false,
+    )
+    let block_limit = smaller(window, BLOCK_LIMIT)
+    let payload_cap = list.capacity(d.state.payload)
+    let mut total: u64 = 0
+    while !frame.last {
+        let header = word(data, mut c, 3)?
+        let kind = (header >> 1) & 3
+        let size = header >> 3
+        if kind == 3 {
+            return Error(Corrupt())
+        }
+        if size > block_limit {
+            return Error(BlockOversize())
+        }
+        let chunk: u64 = if kind == 1 {
+            1
+        } else {
+            size
+        }
+        if chunk > payload_cap {
+            return Error(TooLarge())
+        }
+        frame.last = header & 1 != 0
+        let start = section(data, mut c, chunk)?
+        let payload = list.slice(data, start, c.pos)
+        let room = output_bound - total
+        let out_base = list.len(out)
+        if kind == 2 {
+            let mut bc = Cursor(pos: 0)
+            let (
+                raw_lits,
+                lit_lo,
+                lit_hi,
+            ) = read_literals_inner(
+                payload,
+                mut bc,
+                mut d.state.scratch.tables[0],
+                block_limit,
+                room,
+                mut d.state.scratch.literals,
+                false,
+            )?
+            let mut block_max = smaller(block_limit, room)
+            if let Some(decl) = frame.declared {
+                block_max = smaller(block_max, decl - frame.size)
+            }
+            assert(list.fill_within(mut out, block_max, 0))
+            let lits = if raw_lits {
+                list.slice(payload, lit_lo, list.len(payload))
+            } else {
+                list.slice(d.state.scratch.literals, 0, list.len(d.state.scratch.literals))
+            }
+            let produced = decode_sequences_into(
+                payload,
+                mut bc,
+                mut d.state.scratch.tables[0],
+                lits,
+                lit_hi - lit_lo,
+                mut out,
+                out_base,
+                frame_origin,
+                false,
+                empty_bytes,
+                dict_bytes,
+                mut frame,
+                room,
+            )?
+            list.truncate(mut out, out_base + produced)
+            total += produced
+            if frame.checksum {
+                xxh_add(mut frame.hash, list.slice(out, out_base, out_base + produced))
+            }
+        } else {
+            check_room(frame, 0, size, room)?
+            if size != 0 {
+                if kind == 0 {
+                    assert(list.fill_within(mut out, size, 0))
+                    list.copy_from_slice(mut out, out_base, payload)
+                } else {
+                    assert(list.fill_within(mut out, size, payload[0]))
+                }
+            }
+            frame.size += size
+            total += size
+            if frame.checksum {
+                xxh_add(mut frame.hash, list.slice(out, out_base, out_base + size))
+            }
+        }
+    }
+    if let Some(size) = frame.declared {
+        if size != frame.size {
+            return Error(ContentSize())
+        }
+    }
+    if frame.checksum {
+        let expected: u32 = int.truncate(word(data, mut c, 4)?)
+        if expected != xxh_finish(frame.hash) {
+            return Error(Checksum())
+        }
+    }
+    if c.pos != n {
+        return Error(TrailingData(c.pos))
+    }
+    Ok(())
+}
