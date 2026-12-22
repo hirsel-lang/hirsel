@@ -23,13 +23,13 @@ For protected repositories, bind a private token file explicitly when building t
 hirsel build https_auth --release --grant Args --grant Stderr --dir . --grant Clock --grant Tasks --grant Env=HIRSEL_GIT_ORIGIN --grant 'Secret:token=file:/path/to/token tls_send(127.0.0.1)' --grant 'Net=Connect 127.0.0.1/32 443-443;Tls 127.0.0.1 443-443 System' -o hirsel-git-https-auth
 ```
 
-Use `fetch -q --no-tags --no-write-fetch-head URL SRC:DST` in a bare repository. The source and destination must be full branch or tag names. The client requests full history, verifies the received objects in a temporary repository and publishes under the same constraints as local fetch.
+Use `fetch -q --no-tags --no-write-fetch-head URL SRC:DST` in a bare repository. Use full branch or tag names. To update a remote-tracking ref, use a destination under `refs/remotes/`, for example `+refs/heads/main:refs/remotes/origin/main`. Only tracking refs accept the leading `+` for rewinds. The client requests full history, verifies the received objects in a temporary repository and publishes under the same constraints as local fetch.
 
 Use `clone -q --bare URL DESTINATION` to copy full history for direct branches and tags. The source must have a symbolic HEAD pointing to an advertised branch. The client records the URL as `origin` and publishes only after verifying the pack and refs.
 
 Use `push -q URL SRC:DST` for one branch or tag. The client sends an expected old ID and a complete pack, requests a ref status and rejects force and non-fast-forward changes. After an uncertain response it reads the advertised ref again and reports success only if the intended ID is visible. It never resends the update automatically.
 
-## Compatibility matrix v39
+## Compatibility matrix v40
 
 The comparison versions are Git 2.43.0 and 2.53.0. Both SHA-1 and SHA-256 are supported. Raw paths in tree objects are preserved byte for byte with `-z`.
 
