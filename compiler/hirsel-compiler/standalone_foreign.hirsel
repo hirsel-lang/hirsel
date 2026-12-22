@@ -6,9 +6,11 @@ pub type ForeignFixup: key =
     ForeignPc32(site: u64, target: ForeignSpot, addend: i64)
     | ForeignDataPc32(site: u64, target: ForeignSpot, addend: i64)
     | ForeignAbs64(site: u64, target: ForeignSpot)
+    | ForeignThread(site: u64, offset: u64)
 
 // Placed foreign archive code and data. Text sites are relative to `text` and
-// data sites to `data`. Each import is a system symbol and the data offset of
+// data sites to `data`. A thread site holds an offset in the zero-filled
+// block that each thread owns. Each import is a system symbol and the data offset of
 // a word that holds its address. `calls` holds each foreign function's call descriptor data
 // offset, in declaration order.
 pub type ForeignImage {
@@ -16,11 +18,47 @@ pub type ForeignImage {
     text_align: u64,
     data: Bytes,
     data_align: u64,
+    thread_size: u64,
+    thread_align: u64,
     fixups: List[ForeignFixup],
     imports: List[(Bytes, u64)],
     calls: List[u64],
     // The soname of each system library a foreign unit's selected row declares.
     libraries: List[(u64, String)]
+}
+
+// The shell's thread block with the archives' block below it. A block ends at the thread
+// pointer, so the offsets the shell was linked with stay.
+fn thread_block(shell: Shell, img: ForeignImage) -> Result[Option[ProgramHeader], Fault] {
+    if img.thread_size == 0 {
+        return Ok(None)
+    }
+    let mut p = find_unique_program(shell.programs, PT_TLS, "PT_TLS")?
+    if p.file_size != 0 {
+        return Error(CompileFailed(reason: "the shell has initialized thread storage"))
+    }
+    let Some(own) = page_ceil(p.memory_size, p.align) else {
+        return Error(GeometryOverflow)
+    }
+    if img.thread_align > p.align {
+        p.align = img.thread_align
+    }
+    let Some(used) = int.checked_add(own, img.thread_size) else {
+        return Error(GeometryOverflow)
+    }
+    let Some(size) = page_ceil(used, p.align) else {
+        return Error(GeometryOverflow)
+    }
+    // The block has no file bytes. The loader reads only the address's alignment.
+    let past = p.address % p.align
+    if size > 0x7fffffff || past > p.offset {
+        return Error(GeometryOverflow)
+    }
+    p.memory_size = size
+    p.address -= past
+    p.physical = p.address
+    p.offset -= past
+    Ok(Some(p))
 }
 
 type LibraryTable {
@@ -131,7 +169,7 @@ fn rel_forward(mut code: Bytes, site: u64, target: u64) {
 // fills each import word through the kernel's resolver, then every call loads its
 // descriptor and tail-calls the kernel's foreign_call. A missing symbol traps, unless an
 // unreached unit's library is not linked: only that unit's code reads the zero word.
-fn foreign_prefix(img: ForeignImage, whole: bool) -> ForeignPrefix {
+fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader]) -> ForeignPrefix {
     let mut code: Bytes = [0xE9u8, 0, 0, 0, 0]
     pad_zero(
         mut code,
@@ -143,6 +181,14 @@ fn foreign_prefix(img: ForeignImage, whole: bool) -> ForeignPrefix {
     )
     let text = list.len(code)
     ir.put_bytes(mut code, img.text)
+    if let Some(block) = thread {
+        for x in img.fixups {
+            if let ForeignThread(site: site, offset: offset) = x {
+                let below = int.wrapping_sub(offset, block.memory_size)
+                set_u32_le(mut code, text + site, int.truncate(below))
+            }
+        }
+    }
     pad_zero(mut code, 16)
     let stub = list.len(code)
     let mut flags: List[u64] = ir.empty_list()
@@ -288,6 +334,7 @@ fn foreign_payload(
             ForeignAbs64(site: site, target: AtData(t)) => {
                 ir.push(mut relocs, RelData(site: pd + site, target_offset: pd + t))
             }
+            ForeignThread(site: _, offset: _) => {}
         }
     }
 }

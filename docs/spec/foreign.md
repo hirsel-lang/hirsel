@@ -238,7 +238,12 @@ grant" rests on. An initializer, finalizer, constructor or destructor section, o
 function's resolver, would run archive code when the image loads or exits, with no call and no
 grant; a symbol outside the prefix could stand in for `malloc` or a runtime entry. The set of
 features is closed: a section type, note or relocation this table does not admit is refused,
-not ignored. An archive adds no link input of its own choosing: the only inputs the driver
+not ignored. Zero-filled thread-local storage is admitted when every reference to it uses the
+local-exec model (`R_X86_64_TPOFF32` from an executable section): each thread of the program,
+helpers and pinned threads included, starts with its own zeroed cells at their declared
+alignment. Initialized thread-local storage and the other thread-local models are refused on
+x86-64, because no loader or `__tls_get_addr` runs for an archive; compile such a member with
+`-ftls-model=local-exec`. An archive adds no link input of its own choosing: the only inputs the driver
 adds for it are the stubs of the system libraries its row declares (below), and the driver
 passes the linker no other library, search path or option for it. A member that needs
 another library never pulls one in: the import check below refuses it before the linker

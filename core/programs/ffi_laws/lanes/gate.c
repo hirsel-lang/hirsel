@@ -18,6 +18,10 @@ HIRSEL_ABI_TEXT
 
 static atomic_uint_fast64_t held;
 static int shared_pipe[2];
+#ifdef __linux__
+__attribute__((tls_model("local-exec")))
+#endif
+static _Thread_local _Alignas(64) uint64_t cell;
 
 static int make_pipe(int pair[2]) {
 #ifdef __linux__
@@ -65,6 +69,24 @@ int32_t hfg_shared_open(void) {
 
 uint64_t hfg_shared_ping(void) {
     return 35;
+}
+
+static uint64_t read_cell(void) {
+    if (((uintptr_t)&cell & 63) != 0) abort();
+    return cell;
+}
+
+int32_t hfg_cell_set(uint64_t value) {
+    cell = value;
+    return 0;
+}
+
+uint64_t hfg_cell(void) {
+    return read_cell();
+}
+
+uint64_t hfg_cell_w(void) {
+    return read_cell();
 }
 
 static int64_t own_directory(uint32_t before, int d_fd, uint32_t d_flags, uint64_t after) {

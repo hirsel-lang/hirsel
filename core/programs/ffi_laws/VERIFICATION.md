@@ -64,6 +64,7 @@ manifest's grants runs its cases and writes the stderr each oracle reads.
 | A fault on an archive-owned thread is the host's | A native helper starts a pthread that takes a hardware fault. The executable terminates by SIGSEGV and writes no Hirsel run-stop line. |
 | A pump that turns the run loop sees its own callback on the lane | C signals a CoreFoundation source, pumps the current loop, and returns the `pthread_main_np()` value observed by the source callback. Linux has no such loop, and C returns whether the call entered on the initial thread. The result is 1. |
 | An Initial test has the initial thread | A single `hirsel test` request executes the thread identity case and a second case, and the initial-thread and release assertions still hold. |
+| Each thread has its own thread-local cell (FFI-3) | A host-stack call stores a 64-bit pattern in a zero-filled `_Thread_local` cell aligned to 64 bytes. After the unit allocates and waits, a helper reads 0 from its own cell and the host stack still reads the pattern. C aborts if either cell is misaligned. |
 | The callee owns a `Dir` descriptor (FFI-5) | C receives the descriptor and flags between two scalars, on the host stack and on a helper. It checks a read-only, close-on-exec directory that can be synced, closes it, and returns the three values as decimal digits, with 1 for a writable `Dir` and 0 for a read-only one. A `Dir` from `provide.dir` fails with `foreign call needs a host Dir`. |
 
 The cost gate times 10,000 sequential empty Initial calls on a release build.

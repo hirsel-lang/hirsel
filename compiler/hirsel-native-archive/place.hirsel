@@ -2,20 +2,26 @@
 // two regions of a Direct image. Executable sections go to text and the
 // rest, zero-filled sections last within their member, go to data. A call
 // to a symbol no member defines goes through a jump stub and a GOT slot.
+// Zero-filled thread-local sections form one block of `thread_size` bytes.
 pub type Target: key = InText(u64) | InData(u64)
 
 // Pc32 sites lie in text. DataPc32 and Abs64 sites lie in data. The
 // signed PC-relative addend stays separate until both regions are placed.
+// A Thread site lies in text and takes the distance from the thread
+// pointer to `offset` in the thread block.
 pub type Fixup: key =
     Pc32(site: u64, target: Target, addend: i64)
     | DataPc32(site: u64, target: Target, addend: i64)
     | Abs64(site: u64, target: Target)
+    | Thread(site: u64, offset: u64)
 
 pub type Placement {
     text: Bytes,
     text_align: u64,
     data: Bytes,
     data_align: u64,
+    thread_size: u64,
+    thread_align: u64,
     symbols: Map[Bytes, Target],
     fixups: List[Fixup],
     // Each system symbol and the data offset of a word that holds its
@@ -24,14 +30,16 @@ pub type Placement {
     imports: List[(Bytes, u64)],
 }
 
-type ElfSymbol = Defined(Target) | Undefined(Bytes) | Unplaced(Bytes)
+type Spot = Region(Target) | Cell(u64)
+
+type ElfSymbol = Defined(Spot) | Undefined(Bytes) | Unplaced(Bytes)
 
 type Placed {
     context: String,
     member: String,
     raw: Bytes,
     sections: ElfSections,
-    bases: List[Option[Target]],
+    bases: List[Option[Spot]],
     symbols: List[ElfSymbol],
 }
 
@@ -41,8 +49,12 @@ type Slots {
     stubs: Map[Bytes, u64],
 }
 
+fn placement_refusal(context: String, member: String, why: String) -> ArchiveError {
+    Refusal("\(context): member \(member) has \(why), which the Direct layout cannot place")
+}
+
 fn place_refusal(at: Placed, why: String) -> ArchiveError {
-    Refusal("\(at.context): member \(at.member) has \(why), which the Direct layout cannot place")
+    placement_refusal(at.context, at.member, why)
 }
 
 fn grow(mut buf: Bytes, mut align: u64, want: u64) -> u64 {
@@ -52,8 +64,8 @@ fn grow(mut buf: Bytes, mut align: u64, want: u64) -> u64 {
     list.len(buf)
 }
 
-fn placed_sections(raw: Bytes, sections: ElfSections, mut out: Placement, mut d: Ledger) -> Result[List[Option[Target]], ArchiveError] {
-    let mut bases: List[Option[Target]] = list.with_capacity(sections.count)
+fn placed_sections(raw: Bytes, sections: ElfSections, context: String, member: String, mut out: Placement, mut d: Ledger) -> Result[List[Option[Spot]], ArchiveError] {
+    let mut bases: List[Option[Spot]] = list.with_capacity(sections.count)
     list.push(mut bases, None)
     for i in 1u64 .. sections.count {
         let at = sections.start+i*64
@@ -71,15 +83,24 @@ fn placed_sections(raw: Bytes, sections: ElfSections, mut out: Placement, mut d:
         let size: u64 = list.word_le(raw, at+32)
         let align: u64 = list.word_le(raw, at+48)
         charge(mut d, size)?
-        if (flags & 4) != 0 {
+        if (flags & 0x400) != 0 {
+            if kind != 8 && size != 0 {
+                return Error(placement_refusal(context, member, "initialized thread-local storage"))
+            }
+            let a = if align == 0 { 1u64 } else { align }
+            if a > out.thread_align { out.thread_align = a }
+            let base = (out.thread_size+a-1)/a*a
+            out.thread_size = base+size
+            list.push(mut bases, Some(Cell(base)))
+        } else if (flags & 4) != 0 {
             let base = grow(mut out.text, mut out.text_align, align)
             list.append(mut out.text, list.slice(raw, content.start, content.end))
-            list.push(mut bases, Some(InText(base)))
+            list.push(mut bases, Some(Region(InText(base))))
         } else {
             let base = grow(mut out.data, mut out.data_align, align)
             if kind == 8 { list.fill(mut out.data, size, 0) }
             else { list.append(mut out.data, list.slice(raw, content.start, content.end)) }
-            list.push(mut bases, Some(InData(base)))
+            list.push(mut bases, Some(Region(InData(base))))
         }
     }
     Ok(take bases)
@@ -92,7 +113,7 @@ fn moved(target: Target, by: u64) -> Target {
     }
 }
 
-fn placed_symbols(mut at: Placed, mut globals: Map[Bytes, Target], mut d: Ledger) -> Result[(), ArchiveError] {
+fn placed_symbols(mut at: Placed, mut globals: Map[Bytes, Spot], mut d: Ledger) -> Result[(), ArchiveError] {
     let raw = view at.raw
     for i in 1u64 .. at.sections.count {
         let header = at.sections.start+i*64
@@ -121,7 +142,10 @@ fn placed_symbols(mut at: Placed, mut globals: Map[Bytes, Target], mut d: Ledger
                 list.push(mut at.symbols, Unplaced(clone(name)))
                 continue
             }
-            let target = moved(base, value)
+            let target = match base {
+                Region(t) => Region(moved(t, value)),
+                Cell(t) => Cell(t+value),
+            }
             list.push(mut at.symbols, Defined(target))
             if (bind == 1 || bind == 2) && option.is_none(map.get(globals, name)) {
                 charge(mut d, list.len(name)+32)?
@@ -172,7 +196,7 @@ fn call_stub(mut out: Placement, mut slots: Slots, name: Bytes, mut d: Ledger) -
     Ok(stub)
 }
 
-fn relocated(at: Placed, globals: Map[Bytes, Target], symbol: u64) -> Result[Result[Target, Bytes], ArchiveError] {
+fn relocated(at: Placed, globals: Map[Bytes, Spot], symbol: u64) -> Result[Result[Spot, Bytes], ArchiveError] {
     if symbol == 0 || symbol >= list.len(at.symbols) { return Error(place_refusal(at, "a relocation without a symbol")) }
     match view at.symbols[symbol] {
         Defined(target) => Ok(Ok(target)),
@@ -184,7 +208,7 @@ fn relocated(at: Placed, globals: Map[Bytes, Target], symbol: u64) -> Result[Res
     }
 }
 
-fn placed_relocations(at: Placed, mut out: Placement, mut slots: Slots, globals: Map[Bytes, Target], mut d: Ledger) -> Result[(), ArchiveError] {
+fn placed_relocations(at: Placed, mut out: Placement, mut slots: Slots, globals: Map[Bytes, Spot], mut d: Ledger) -> Result[(), ArchiveError] {
     let raw = view at.raw
     for i in 1u64 .. at.sections.count {
         let header = at.sections.start+i*64
@@ -194,7 +218,7 @@ fn placed_relocations(at: Placed, mut out: Placement, mut slots: Slots, globals:
             return Error(place_refusal(at, "SHT_REL relocations"))
         }
         if kind != 4 || info >= at.sections.count { continue }
-        let Some(base) = at.bases[info] else { continue }
+        let Some(Region(base)) = at.bases[info] else { continue }
         let size: u64 = list.word_le(raw, at.sections.start+info*64+32)
         let Some(data) = elf_content(raw, header) else { return Error(place_refusal(at, "unreadable relocations")) }
         let mut pos = data.start
@@ -209,7 +233,20 @@ fn placed_relocations(at: Placed, mut out: Placement, mut slots: Slots, globals:
             let width = if ty == 1 { 8u64 } else { 4u64 }
             if offset > size || size-offset < width { return Error(place_refusal(at, "a relocation outside its section")) }
             let site = moved(base, offset)
-            let resolved = relocated(at, globals, word >> 32)?
+            let resolved = match relocated(at, globals, word >> 32)? {
+                Ok(Region(target)) => Ok(target),
+                Ok(Cell(cell)) => {
+                    let InText(s) = site else { return Error(place_refusal(at, "a thread-local reference in a data section")) }
+                    if ty != 23 {
+                        return Error(place_refusal(at, "thread-local relocation type \(ty); compile with -ftls-model=local-exec"))
+                    }
+                    let Some(offset) = offset_by_addend(cell, addend) else { return Error(place_refusal(at, "a thread-local address before its block")) }
+                    row(mut d, list.len(out.fixups), 40)?
+                    list.push(mut out.fixups, Thread(site: s, offset: offset))
+                    continue
+                }
+                Error(take name) => Error(take name),
+            }
             let fixup = match (ty, site) {
                 (2 | 4, _) => {
                     let target = match resolved {
@@ -273,10 +310,10 @@ fn offset_by_addend(at: u64, addend: i64) -> Option[u64] {
 // `archives` pairs each admitted archive with the context its refusals
 // name. Every member of every archive is placed, in archive order.
 pub fn place_elf(archives: List[(Bytes, String)], mut d: Ledger) -> Result[Placement, ArchiveError] {
-    let mut out = Placement(text: list.new(), text_align: 1, data: list.new(), data_align: 1, symbols: map.new(),
+    let mut out = Placement(text: list.new(), text_align: 1, data: list.new(), data_align: 1, thread_size: 0, thread_align: 1, symbols: map.new(),
         fixups: list.new(), imports: list.new())
     let mut members: List[Placed] = list.new()
-    let mut globals: Map[Bytes, Target] = map.new()
+    let mut globals: Map[Bytes, Spot] = map.new()
     for archive in archives {
         let (raw, context) = view archive
         let index = archive_index(raw, context, mut d)?
@@ -287,7 +324,7 @@ pub fn place_elf(archives: List[(Bytes, String)], mut d: Ledger) -> Result[Place
                 return Error(Refusal("\(context): member \(member) is not a relocatable object for x86_64-unknown-linux-gnu"))
             }
             charge(mut d, list.len(unit))?
-            let bases = placed_sections(unit, sections, mut out, mut d)?
+            let bases = placed_sections(unit, sections, context, member, mut out, mut d)?
             let mut at = Placed(context: string.from(context), member: take member, raw: clone(unit), sections: sections,
                 bases: take bases, symbols: list.new())
             placed_symbols(mut at, mut globals, mut d)?
@@ -298,6 +335,8 @@ pub fn place_elf(archives: List[(Bytes, String)], mut d: Ledger) -> Result[Place
     for at in members {
         placed_relocations(at, mut out, mut slots, globals, mut d)?
     }
-    out.symbols = take globals
+    for (name, spot) in globals {
+        if let Region(target) = spot { map.insert(mut out.symbols, clone(name), target) }
+    }
     Ok(take out)
 }
