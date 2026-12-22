@@ -135,6 +135,14 @@ create it. A grant whose XDG form has no base or whose path names a non-director
 also refuses startup. [Launch](launch.md#launcher-resolved-directories) specifies
 how the launcher resolves and creates directory grants.
 
+`ReadOnlyDirView(path)`, or `--grant ReadOnlyDirView=path`, grants a read-only path
+whose view holds `ReadLinkData` and `ClassifyExecutable`, so the program may call
+`host.read_link` and `host.classify_executable` through it. It never holds a create
+right. A program with such a grant opens all its directory grants through the
+launcher's registry, which creates no missing directory. The build refuses the grant
+beside `Exec` or `InstalledDir`, in a test, and on a launch transport that cannot carry
+the view.
+
 A typed `DirView` binds one path, its read-only state and its ordered rights to
 one directory parameter by position. The choices are `ReadLinkData`,
 `ClassifyExecutable`, `CreateExecutable` and `CreateLink`. An unknown or repeated

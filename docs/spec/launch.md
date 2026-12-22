@@ -164,7 +164,8 @@ never falls back to the approved directory.
 
 A manifest grants a writable directory with `Dir("path")` or `ScopedDir(kind, app)`
 and a read-only directory with `ReadOnlyDir("path")`. On the command line,
-`--dir path` and `--grant ReadOnlyDir=path` give the two path forms, and
+`--dir path` and `--grant ReadOnlyDir=path` give the two path forms,
+`--grant ReadOnlyDirView=path` gives a [read-only view](capabilities.md#cap-4-entry-grants), and
 `--dir xdg-config:<app>`, `xdg-cache:<app>`, `xdg-data:<app>` and
 `xdg-state:<app>` give the writable scoped forms. Scoped forms let a program
 use the invoker's XDG directories without taking `Env`. Read-only path grants
