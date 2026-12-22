@@ -1,0 +1,286 @@
+const SPARE: u64 = 1024
+
+const MAX_INPUT_BYTES: u64 = 200000000
+
+const USAGE: u8 = 2u8
+
+const FAILED: u8 = 1u8
+
+fn parse_format(name: String) -> Option[std.flate.Format] {
+    match name {
+        "raw" => Some(Raw),
+        "zlib" => Some(Zlib),
+        "gzip" => Some(Gzip),
+        _ => None,
+    }
+}
+
+fn adler32_update(state: u32, data: Bytes) -> u32 noalloc {
+    let mut s1 = state & 65535u32
+    let mut s2 = (state >> 16) & 65535u32
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let mut end = i + 5552u64
+        if end > n {
+            end = n
+        }
+        while i < end {
+            s1 += int.widen(data[i])
+            s2 += s1
+            i += 1
+        }
+        s1 %= 65521u32
+        s2 %= 65521u32
+    }
+    (s2 << 16) | s1
+}
+
+fn run_decode(
+    fmt: std.flate.Format,
+    data: Bytes,
+    rounds: u64,
+    out_path: Option[String],
+    d: Dir,
+    c: Clock,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let mut max_size = 0u64
+    let mut at = 0u64
+    let data_len = list.len(data)
+    while at < data_len {
+        if at + 8u64 > data_len {
+            return Error(Exit(status: FAILED))
+        }
+        let n: u64 = int.widen(list.word_le::[u32](data, at))
+        let size: u64 = int.widen(list.word_le::[u32](data, at + 4u64))
+        at += 8u64
+        if at + n > data_len {
+            return Error(Exit(status: FAILED))
+        }
+        if size > max_size {
+            max_size = size
+        }
+        at += n
+    }
+
+    let mut dec = std.flate.decoder(fmt)
+    let mut body: Bytes = list.with_capacity(max_size + SPARE)
+    let write_out = option.is_some(out_path)
+    let mut dump: Bytes = list.new()
+    let mut total_bytes = 0u64
+    let mut total_members = 0u64
+    let mut crc = 0u32
+    let mut adler = 1u32
+
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let last_round = r + 1u64 == rounds
+        let mut pos = 0u64
+        while pos < data_len {
+            let n: u64 = int.widen(list.word_le::[u32](data, pos))
+            let size: u64 = int.widen(list.word_le::[u32](data, pos + 4u64))
+            pos += 8u64
+            list.clear(mut body)
+            let Ok(step) = std.flate.decode_step(mut dec, mut body, data, pos, pos + n) else {
+                return Error(Exit(status: FAILED))
+            }
+            std.flate.next_member(mut dec)
+            if step.stop != Done || step.consumed != n || list.len(body) != size {
+                return Error(Exit(status: FAILED))
+            }
+            if last_round {
+                crc = std.crc32.update(crc, body, 0u64, size)
+                adler = adler32_update(adler, body)
+                if write_out {
+                    let len32: u32 = int.narrow(size)
+                    list.put_word_le(mut dump, len32)
+                    list.append(mut dump, body)
+                }
+            }
+            pos += n
+            total_bytes += size
+            total_members += 1u64
+        }
+    }
+    let ns = host.mono_ns(c) - start
+
+    if let Some(p) = out_path {
+        std.file.write(d, p, dump) ?=> |_| Exit(status: FAILED)
+    }
+
+    stdout.write(
+        out, "{\"bytes\":\(total_bytes),\"members\":\(total_members),\"kernel_ns\":\(ns),\"crc32\":\"\(crc:08x)\",\"adler32\":\"\(adler:08x)\"}\n",
+    )
+        ?=> |_| Exit(status: FAILED)
+    Ok(())
+}
+
+fn run_encode(
+    fmt: std.flate.Format,
+    data: Bytes,
+    rounds: u64,
+    level_u8: u8,
+    out_path: Option[String],
+    d: Dir,
+    c: Clock,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let Some(level) = std.flate.checked_level(level_u8) else {
+        return Error(Exit(status: USAGE))
+    }
+    let mut max_size = 0u64
+    let mut at = 0u64
+    let data_len = list.len(data)
+    let mut crc = 0u32
+    let mut adler = 1u32
+    while at < data_len {
+        if at + 4u64 > data_len {
+            return Error(Exit(status: FAILED))
+        }
+        let n: u64 = int.widen(list.word_le::[u32](data, at))
+        at += 4u64
+        if at + n > data_len {
+            return Error(Exit(status: FAILED))
+        }
+        let slice = list.slice(data, at, at + n)
+        crc = std.crc32.update(crc, data, at, at + n)
+        adler = adler32_update(adler, slice)
+        if n > max_size {
+            max_size = n
+        }
+        at += n
+    }
+
+    let mut enc = std.flate.encoder(fmt, level)
+    let mut body: Bytes = list.with_capacity(max_size + max_size / 50u64 + SPARE)
+    let write_out = option.is_some(out_path)
+    let mut dump: Bytes = list.new()
+    let mut total_in = 0u64
+    let mut total_comp = 0u64
+    let mut total_members = 0u64
+
+    let start = host.mono_ns(c)
+    for r in 0u64 .. rounds {
+        let record_out = write_out && r == 0u64
+        let mut pos = 0u64
+        while pos < data_len {
+            let n: u64 = int.widen(list.word_le::[u32](data, pos))
+            pos += 4u64
+            list.clear(mut body)
+            std.flate.reset(mut enc, fmt, level)
+            let step = std.flate.encode_step(mut enc, mut body, data, pos, pos + n)
+            let last = std.flate.finish_step(mut enc, mut body)
+            if step.consumed != n || last.stop != Done {
+                return Error(Exit(status: FAILED))
+            }
+            let comp_len = list.len(body)
+            if record_out {
+                let c32: u32 = int.narrow(comp_len)
+                let o32: u32 = int.narrow(n)
+                list.put_word_le(mut dump, c32)
+                list.put_word_le(mut dump, o32)
+                list.append(mut dump, body)
+            }
+            pos += n
+            total_in += n
+            total_comp += comp_len
+            total_members += 1u64
+        }
+    }
+    let ns = host.mono_ns(c) - start
+
+    if let Some(p) = out_path {
+        std.file.write(d, p, dump) ?=> |_| Exit(status: FAILED)
+    }
+
+    stdout.write(
+        out, "{\"bytes\":\(total_in),\"compressed_bytes\":\(total_comp),\"members\":\(total_members),\"kernel_ns\":\(ns),\"crc32\":\"\(crc:08x)\",\"adler32\":\"\(adler:08x)\"}\n",
+    )
+        ?=> |_| Exit(status: FAILED)
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error(Exit(status: USAGE))
+    }
+    if mode == "gen-git" {
+        return corpus.gen_git_fast_import(out)
+    }
+    if mode == "extract-pack" {
+        let Some(pack_path) = args.get(argv, 1) else {
+            return Error(Exit(status: USAGE))
+        }
+        let Some(vpack_path) = args.get(argv, 2) else {
+            return Error(Exit(status: USAGE))
+        }
+        return corpus.extract_pack(d, clone(pack_path), clone(vpack_path))
+    }
+    if mode == "gen-std" {
+        return corpus.gen_std_corpus(d)
+    }
+    if mode == "corrupt" {
+        let Some(in_path) = args.get(argv, 1) else {
+            return Error(Exit(status: USAGE))
+        }
+        let Some(out_path) = args.get(argv, 2) else {
+            return Error(Exit(status: USAGE))
+        }
+        let Some(back_str) = args.get(argv, 3) else {
+            return Error(Exit(status: USAGE))
+        }
+        let parsed: Result[u64, ParseError] = int.parse(back_str)
+        let Ok(back) = parsed else {
+            return Error(Exit(status: USAGE))
+        }
+        return corpus.corrupt_tail(d, clone(in_path), clone(out_path), back)
+    }
+    let Some(fmt_name) = args.get(argv, 1) else {
+        return Error(Exit(status: USAGE))
+    }
+    let Some(path) = args.get(argv, 2) else {
+        return Error(Exit(status: USAGE))
+    }
+    let Some(rounds_str) = args.get(argv, 3) else {
+        return Error(Exit(status: USAGE))
+    }
+    let Some(fmt) = parse_format(fmt_name) else {
+        return Error(Exit(status: USAGE))
+    }
+    let parsed_rounds: Result[u64, ParseError] = int.parse(rounds_str)
+    let Ok(rounds) = parsed_rounds else {
+        return Error(Exit(status: USAGE))
+    }
+    if rounds == 0u64 {
+        return Error(Exit(status: USAGE))
+    }
+    let mut data: Bytes = list.new()
+    std.file.read_bounded(d, mut data, path, MAX_INPUT_BYTES) ?=> |_| Exit(status: FAILED)
+
+    if mode == "decode" {
+        let out_path: Option[String] = match args.get(argv, 4) {
+            Some(p) => Some(clone(p)),
+            None => None,
+        }
+        run_decode(fmt, data, rounds, out_path, d, c, out)
+    } else if mode == "encode" {
+        let Some(level_str) = args.get(argv, 4) else {
+            return Error(Exit(status: USAGE))
+        }
+        let parsed_level: Result[u64, ParseError] = int.parse(level_str)
+        let Ok(level_u64) = parsed_level else {
+            return Error(Exit(status: USAGE))
+        }
+        if level_u64 > 9u64 {
+            return Error(Exit(status: USAGE))
+        }
+        let out_path: Option[String] = match args.get(argv, 5) {
+            Some(p) => Some(clone(p)),
+            None => None,
+        }
+        run_encode(fmt, data, rounds, int.narrow(level_u64), out_path, d, c, out)
+    } else {
+        Error(Exit(status: USAGE))
+    }
+}
