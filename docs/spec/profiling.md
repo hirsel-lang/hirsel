@@ -110,7 +110,7 @@ package root. The profiler includes a snippet only when the file's content
 digest matches the build. Unavailable or stale sources leave the logical
 site in the profile. Attach prints a single count of those sites.
 
-`core/hosts/prof_image/hprof_format.hirsel` defines the 13 typed sections and their
+`core/hosts/prof_image/hprof_format.hirsel` defines the 14 typed sections and their
 record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 `frame` (5), `callsite` (6), `cpu_sample` (7), `source_snippet` (8),
 `fn_cpu_summary` and `line_cpu_summary` (9), `codegen_remark` (10),
@@ -118,7 +118,8 @@ record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
 (11), `task`, `task_slice`, `causal_edge`, `host_stack_interval` and `io_op`
 (12), and `stage_interval`, `entity_link`, `unit_state_slice`, `unit_time`,
 `runtime_counter`, `runtime_gap`, `runtime_loss_footer`, `producer_event` and
-`incident` (13). `host_stack_interval` records when a task ran host code, so a
+`incident` (13), and the machine code of sampled functions (14).
+`host_stack_interval` records when a task ran host code, so a
 host-stack sample in `cpu_sample` names the task and source site that called it.
 `io_op` records each I/O operation, its callback time and its wait time.
 
@@ -678,7 +679,28 @@ remarks also group by pass details and compiled function instance. It
 aggregates backing allocation totals by source line and allocation kind.
 The join reports each CPU sample period once even when the line has several
 remarks or kinds of allocation. Lines with no CPU observations have an empty
-`cpu` array.
+`cpu` array. A selector that names no function, source line or captured code
+in the file is an error.
+
+`--code` adds a `code` object with the machine code of the named functions, as
+the sampled image holds it. A function is named when it holds code inlined from
+the target, and prints whole. Each instruction has its address, its text and the
+source position of its innermost inlined definition. Its `cpu` array has only
+the samples taken at that exact address. A sample whose address was not recorded
+is never spread over a function's instructions. Sampling skid can place
+a sample a few instructions after the slow one.
+
+A finalized capture stores the bytes and source lines of the executable's
+sampled functions, up to 1 MiB, with the most sampled functions first.
+`omitted_functions` counts those left out. Shared libraries, the kernel and
+rolling captures without the executable's bytes have none, and `unavailable`
+says so. Treat a profile as carefully as the executable it samples, since it
+holds part of that program's code. x86-64 and AArch64 are decoded. x86-64
+decoding stops at an encoding the reader does not know, so `decoded` can be less
+than `size`. AArch64 prints such a word as `.inst`.
+
+`--debug PATH` reads the source positions again from detached debug data. The
+file must carry the build ID the capture recorded. Any other file is refused.
 
 For historical LLVM release images, stored source remarks can show where `CounterRangePass` folds a
 proven overflow flag or a branch to a known Bounds cause, or when the cold

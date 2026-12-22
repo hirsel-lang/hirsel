@@ -1,0 +1,169 @@
+fn texts(listing: disasm.Listing) -> List[String] {
+    let mut out: List[String] = []
+    for insn in listing.insns {
+        list.push(mut out, clone(insn.text))
+    }
+    out
+}
+
+// Encodings from the Intel SDM volume 2 and the Arm A64 instruction set manual.
+@test
+fn decoders_read_manual_encodings_and_stop_or_mark_what_they_do_not_know() {
+    let x86: Bytes = [
+        0x48,
+        0xf7,
+        0xf1, // DIV r/m64: REX.W F7 /6
+        0x0f,
+        0xb6,
+        0x04,
+        0x0f, // MOVZX r32, r/m8: 0F B6 /r with a SIB byte
+        0x4c,
+        0x0f,
+        0xaf,
+        0xc7, // IMUL r64, r/m64: REX.W 0F AF /r, REX.R
+        0x48,
+        0x83,
+        0xe8,
+        0x01, // SUB r/m64, imm8: REX.W 83 /5 ib
+        0x74,
+        0xfb, // JE rel8
+        0x06, // PUSH ES does not exist in 64-bit mode
+        0x90,
+    ]
+    let intel = disasm.x86_64(x86, 0x1000)
+    assert(
+        texts(intel)
+            == [
+                "div rcx",
+                "movzx eax, byte ptr [rdi + rcx]",
+                "imul r8, rdi",
+                "sub rax, 0x1",
+                "je 0x100c",
+            ],
+    )
+    assert(intel.decoded == 17)
+
+    let arm: Bytes = [
+        0x00,
+        0x08,
+        0xc1,
+        0x9a, // UDIV x0, x0, x1
+        0x20,
+        0x04,
+        0x40,
+        0xf9, // LDR x0, [x1, #8]
+        0xc0,
+        0xff,
+        0xff,
+        0x54, // B.EQ -8
+        0xff,
+        0xff,
+        0xff,
+        0xff, // unallocated
+        0xc0,
+        0x03,
+        0x5f,
+        0xd6, // RET
+    ]
+    assert(
+        texts(disasm.aarch64(arm, 0x2000))
+            == ["udiv x0, x0, x1", "ldr x0, [x1, #0x8]", "b.eq 0x2000", ".inst 0xffffffff", "ret"],
+    )
+}
+
+fn code_line(offset: u32, function: String, line: u32) -> hprof_format.CodeLine {
+    hprof_format.CodeLine(
+        offset: offset,
+        function: Some(clone(function)),
+        file: Some("src/app.hirsel"),
+        line: Some(line),
+        col: Some(2),
+    )
+}
+
+@test
+fn code_samples_stay_at_their_exact_leaf_address() {
+    let mut b = prof_import.new_builder(100)
+    let tid = prof_import.intern_thread(mut b, 100, "main", 0)
+    let Ok(
+        mapping,
+    ) = prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0x1000, "/app", None, None, 0) else {
+        fail("mapping")
+    }
+    let outer = prof_import.intern_function(mut b, Some("app/outer"), "o", "app/outer", "hirsel")
+    let inner = prof_import.intern_function(mut b, Some("app/inner"), "i", "app/inner", "hirsel")
+    // The caller is suspended at offset 3 and the leaf runs the division at offset 0.
+    let caller = prof_import.intern_frame(
+        mut b,
+        Some(mapping),
+        Some(0x203),
+        Some(outer),
+        Some("src/app.hirsel"),
+        Some(7),
+        Some(2),
+        false,
+    )
+    let leaf = prof_import.intern_frame(
+        mut b,
+        Some(mapping),
+        Some(0x200),
+        Some(inner),
+        Some("src/app.hirsel"),
+        Some(3),
+        Some(2),
+        true,
+    )
+    let up = prof_import.intern_callsite(mut b, None, caller)
+    let site = prof_import.intern_callsite(mut b, Some(up), leaf)
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 5,
+            thread_id: tid,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: site,
+            raw_pc: 0x7000200,
+            event: "cycles",
+            period: 40,
+            stack_root: "host",
+            unwind_status: "complete",
+        ),
+    )
+    b
+        .hprof
+        .code = hprof_format.CodeSection(
+        arch: "x86_64",
+        bases: [hprof_format.CodeBase(mapping_id: mapping, address: 0x401000)],
+        rows: [
+            hprof_format.CodeRow(
+                function_id: outer,
+                address: 0x401200,
+                code: [0x48, 0xf7, 0xf1, 0xc3],
+                lines: [code_line(0, "app/inner", 3), code_line(3, "app/outer", 7)],
+            ),
+        ],
+        omitted: 2,
+    )
+    let Ok(p) = hprof_format.decode(hprof_format.encode(b.hprof)) else {
+        fail("the code section must survive the file")
+    }
+    for target in ["app/outer", "app/inner", "app.hirsel:3"] {
+        let Ok(v) = prof_query.query_code(p, target, 10) else {
+            fail("code of \(target)")
+        }
+        assert(v.omitted == 2 && list.len(v.functions.rows) == 1)
+        let f = view v.functions.rows[0]
+        assert(f.def_path == Some("app/outer") && list.len(f.instructions) == 2)
+        let div = view f.instructions[0]
+        assert(div.address == 0x401200 && div.source == Some("src/app.hirsel:3:2"))
+        assert(list.len(div.cpu) == 1 && div.cpu[0].self_total == 40)
+        assert(f.instructions[1].source == Some("src/app.hirsel:7:2"))
+        assert(list.is_empty(f.instructions[1].cpu))
+    }
+
+    let mut unordered = clone(p)
+    unordered.code.rows[0].lines[1].offset = 0
+    assert(result.is_err(hprof_format.decode(hprof_format.encode(unordered))))
+}

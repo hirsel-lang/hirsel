@@ -1012,6 +1012,7 @@ hirsel prof run . --pmu cycles,branch-misses --out run1.hprof
 hirsel prof run . --pmu cycles,branch-misses --out run2.hprof
 hirsel prof top run1.hprof --limit 10
 hirsel prof annotate run1.hprof local/app@1/main/work
+hirsel prof annotate run1.hprof local/app@1/main/work --code
 hirsel prof callers run1.hprof local/app@1/main/work
 hirsel prof diff run1.hprof run2.hprof
 ```
@@ -1019,6 +1020,8 @@ hirsel prof diff run1.hprof run2.hprof
 `top` names each row by its definition path, or by `file:line` for inlined code, and ranks by
 `self_total`, the sampled event periods. Read `verdict` and `warnings` first: `degraded` means
 samples were lost or stacks failed to unwind, so trust the ranking but not small differences.
+`annotate --code` shows the final machine instructions beside their source lines, each with the
+samples taken at its own address.
 `--out` refuses an existing file, so give each capture a fresh path.
 
 ## 8. Authorization with proofs

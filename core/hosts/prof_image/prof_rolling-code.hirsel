@@ -1,0 +1,113 @@
+// Code a capture keeps. Functions with the most samples of their own come first.
+const CODE_LIMIT: u64 = 1048576
+
+type CodeSite {
+    function_id: u64,
+    start: u64,
+    end: u64,
+    samples: u64,
+}
+
+// The code and source lines of the executable's sampled functions, read from the image the
+// samples ran.
+fn capture_code(mut p: hprof_format.Hprof, img: image.Image, raw: Bytes) -> Result[(), String] {
+    let arch = image.arch_name(img.arch)
+    if string.is_empty(arch) || img.slab {
+        return Ok(())
+    }
+    let mut bases: Map[u64, u64] = map.new()
+    for m in p.mappings {
+        if m.image_digest != Some(clone(img.digest)) {
+            continue
+        }
+        let mapping = image.Mapping(
+            start: m.start_addr,
+            end: m.end_addr,
+            offset: m.file_offset,
+            path: clone(m.path),
+        )
+        if let Some(address) = image.virtual_start(img, mapping) {
+            map.insert(mut bases, m.id, address)
+            list.push(mut p.code.bases, hprof_format.CodeBase(mapping_id: m.id, address: address))
+        }
+    }
+    let mut own: Map[(u64, u64), u64] = map.new()
+    for s in p.cpu_samples {
+        if let Some(place) = sample_place(p, s.callsite_id) {
+            let seen = match map.get(own, place) {
+                Some(n) => n,
+                None => 0,
+            }
+            map.insert(mut own, place, seen + 1)
+        }
+    }
+    let mut cache = image.new_frame_cache()
+    let mut at: Map[u64, u64] = map.new()
+    let mut sites: List[CodeSite] = []
+    for f in p.frames {
+        let (
+            Some(mapping),
+            Some(rel),
+            Some(id),
+            false,
+        ) = (f.mapping_id, f.rel_pc, f.function_id, f.inlined) else {
+            continue
+        }
+        let Some(base) = map.get(bases, mapping) else {
+            continue
+        }
+        let Some(address) = int.checked_add(base, rel) else {
+            continue
+        }
+        let Some((start, end)) = image.bounds_at(img, mut cache, address) else {
+            continue
+        }
+        let samples = match map.get(own, (mapping, rel)) {
+            Some(n) => n,
+            None => 0,
+        }
+        if let Some(i) = map.get(at, start) {
+            sites[i].samples += samples
+            continue
+        }
+        map.insert(mut at, start, list.len(sites))
+        list.push(mut sites, CodeSite(function_id: id, start: start, end: end, samples: samples))
+    }
+    std.list.sort_stable(
+        mut sites,
+        scoped fn(a: CodeSite, b: CodeSite) -> Order {
+            std.order.then(order.compare(b.samples, a.samples), order.compare(a.start, b.start))
+        },
+    )
+    p.code.arch = arch
+    let mut kept = 0u64
+    for site in sites {
+        let size = site.end - site.start
+        if size > CODE_LIMIT - kept {
+            p.code.omitted += 1
+            continue
+        }
+        let Some(code) = image.code_at(img, raw, site.start, site.end) else {
+            p.code.omitted += 1
+            continue
+        }
+        kept += size
+        list.push(
+            mut p.code.rows,
+            hprof_format.CodeRow(
+                function_id: site.function_id,
+                address: site.start,
+                code: code,
+                lines: image.code_lines(img, mut cache, site.start, site.end)?,
+            ),
+        )
+    }
+    Ok(())
+}
+
+// The mapping and offset a sample was taken at.
+fn sample_place(p: hprof_format.Hprof, callsite: u64) -> Option[(u64, u64)] {
+    let cs = hprof_format.find_callsite(p, callsite)?
+    let f = hprof_format.find_frame(p, cs.frame_id)?
+    Some((f.mapping_id?, f.rel_pc?))
+}

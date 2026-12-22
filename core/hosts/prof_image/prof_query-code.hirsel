@@ -1,0 +1,265 @@
+// What an annotate target names: the functions it matches, or one source line.
+type Selection {
+    file: String,
+    line: Option[u32],
+    functions: List[u64],
+}
+
+pub type CodeInstruction {
+    offset: u64,
+    address: u64,
+    length: u64,
+    text: String,
+    // The innermost inlined definition and position, as FILE:LINE:COLUMN.
+    function: Option[String],
+    source: Option[String],
+    cpu: List[AnnotateCpuGroup],
+}
+
+pub type CodeFunction {
+    def_path: Option[String],
+    instance: String,
+    address: u64,
+    size: u64,
+    // Bytes the instructions cover. Less than `size` where the decoder stopped.
+    decoded: u64,
+    instructions: List[CodeInstruction],
+}
+
+pub type CodeView {
+    arch: String,
+    omitted: u64,
+    functions: prof_export.Table[CodeFunction],
+}
+
+fn same_text(a: Option[String], b: String) -> bool {
+    match a {
+        Some(text) => text == b,
+        None => false,
+    }
+}
+
+fn code_line_hit(line: hprof_format.CodeLine, s: Selection) -> bool {
+    match s.line {
+        Some(n) => line.line == Some(n) && same_text(line.file, s.file),
+        None => same_text(line.function, s.file),
+    }
+}
+
+fn code_hit(row: hprof_format.CodeRow, s: Selection) -> bool {
+    if option.is_none(s.line) && match_fns_has(s.functions, row.function_id) {
+        return true
+    }
+    for line in row.lines {
+        if code_line_hit(line, s) {
+            return true
+        }
+    }
+    false
+}
+
+fn code_names(p: hprof_format.Hprof, s: Selection) -> bool {
+    for row in p.code.rows {
+        if code_hit(row, s) {
+            return true
+        }
+    }
+    false
+}
+
+// Samples by the exact instruction address the kernel reported for each.
+fn sampled_addresses(p: hprof_format.Hprof) -> Map[u64, List[AnnotateCpuGroup]] {
+    let mut bases: Map[u64, u64] = map.new()
+    for base in p.code.bases {
+        map.insert(mut bases, base.mapping_id, base.address)
+    }
+    let mut out: Map[u64, List[AnnotateCpuGroup]] = map.new()
+    for s in p.cpu_samples {
+        let Some(cs) = hprof_format.find_callsite(p, s.callsite_id) else {
+            continue
+        }
+        let Some(f) = hprof_format.find_frame(p, cs.frame_id) else {
+            continue
+        }
+        let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) else {
+            continue
+        }
+        let Some(base) = map.get(bases, mapping) else {
+            continue
+        }
+        let address = int.wrapping_add(base, rel)
+        let mut groups = match map.get(out, address) {
+            Some(have) => clone(have),
+            None => [],
+        }
+        let mut found = false
+        for i in 0u64 .. list.len(groups) {
+            if groups[i].event == s.event {
+                groups[i].self_total += s.period
+                groups[i].sample_count += 1
+                found = true
+            }
+        }
+        if !found {
+            list.push(
+                mut groups,
+                AnnotateCpuGroup(event: clone(s.event), self_total: s.period, sample_count: 1),
+            )
+        }
+        map.insert(mut out, address, take groups)
+    }
+    out
+}
+
+fn position(line: hprof_format.CodeLine) -> Option[String] {
+    let file = view line.file?
+    let at = line.line?
+    match line.col {
+        Some(col) => Some("\(file):\(at):\(col)"),
+        None => Some("\(file):\(at)"),
+    }
+}
+
+// The captured instructions of the functions `target` names. A function counts as named when
+// it holds code inlined from the target, and prints whole.
+pub fn query_code(p: hprof_format.Hprof, target: String, limit: u64) -> Result[CodeView, String] {
+    let s = select(p, target)?
+    let samples = sampled_addresses(p)
+    let mut rows: List[CodeFunction] = []
+    let mut total = 0u64
+    for row in p.code.rows {
+        if !code_hit(row, s) {
+            continue
+        }
+        total += 1
+        if total > limit {
+            continue
+        }
+        let listing = match p.code.arch {
+            "x86_64" => disasm.x86_64(row.code, row.address),
+            "aarch64" => disasm.aarch64(row.code, row.address),
+            _ => return Error("unknown architecture in .hprof code section"),
+        }
+        let mut shown: List[CodeInstruction] = []
+        let mut at = 0u64
+        for insn in listing.insns {
+            while at < list.len(row.lines) && int.widen(row.lines[at].offset) <= insn.offset {
+                at += 1
+            }
+            let mut function: Option[String] = None
+            let mut source: Option[String] = None
+            if at > 0 {
+                function = clone(row.lines[at - 1].function)
+                source = position(row.lines[at - 1])
+            }
+            let address = row.address + insn.offset
+            list.push(
+                mut shown,
+                CodeInstruction(
+                    offset: insn.offset,
+                    address: address,
+                    length: insn.length,
+                    text: clone(insn.text),
+                    function: take function,
+                    source: take source,
+                    cpu: match map.get(samples, address) {
+                        Some(groups) => clone(groups),
+                        None => [],
+                    },
+                ),
+            )
+        }
+        let (take def_path, take instance) = match hprof_format.find_function(p, row.function_id) {
+            Some(f) => (clone(f.def_path), clone(f.instance_label)),
+            None => (None, ""),
+        }
+        list.push(
+            mut rows,
+            CodeFunction(
+                def_path: take def_path,
+                instance: take instance,
+                address: row.address,
+                size: list.len(row.code),
+                decoded: listing.decoded,
+                instructions: take shown,
+            ),
+        )
+    }
+    Ok(CodeView(
+        arch: clone(p.code.arch),
+        omitted: p.code.omitted,
+        functions: prof_export.Table(rows: take rows, limit: limit, total: total),
+    ))
+}
+
+// Reads the source lines of the captured code again from its detached debug data.
+pub fn resolve_code(mut p: hprof_format.Hprof, debug: Bytes) -> Result[(), String] {
+    let id = option.unwrap_or(hprof_format.meta_get(p, "build_id"), "")
+    let img = image.debug_of_build(debug, p.code.arch, id)?
+    let mut cache = image.new_frame_cache()
+    for i in 0u64 .. list.len(p.code.rows) {
+        let lo = p.code.rows[i].address
+        let hi = lo + list.len(p.code.rows[i].code)
+        p.code.rows[i].lines = image.code_lines(img, mut cache, lo, hi)?
+    }
+    Ok(())
+}
+
+fn write_cpu(mut doc: std.json.Builder, groups: List[AnnotateCpuGroup]) {
+    std.json.builder_field_array(mut doc, "cpu")
+    for r in groups {
+        std.json.begin_object(mut doc)
+        std.json.builder_field_str(mut doc, "measurement_basis", "dynamic")
+        std.json.builder_field_str(mut doc, "event", r.event)
+        std.json.builder_key(mut doc, "self_total")
+        prof_export.write_count(mut doc, r.self_total)
+        std.json.builder_key(mut doc, "sample_count")
+        prof_export.write_count(mut doc, r.sample_count)
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+}
+
+fn write_code(mut doc: std.json.Builder, v: CodeView) {
+    std.json.builder_key(mut doc, "code")
+    std.json.begin_object(mut doc)
+    std.json.builder_field_str(mut doc, "measurement_basis", "static")
+    if string.is_empty(v.arch) {
+        std.json.builder_field_str(mut doc, "unavailable", "the capture holds no machine code")
+        std.json.end_object(mut doc)
+        return
+    }
+    std.json.builder_field_str(mut doc, "architecture", v.arch)
+    std.json.builder_key(mut doc, "omitted_functions")
+    prof_export.write_count(mut doc, v.omitted)
+    std.json.builder_field_array(mut doc, "functions")
+    for f in v.functions.rows {
+        std.json.begin_object(mut doc)
+        std.json.builder_field_opt_str(mut doc, "def_path", f.def_path)
+        std.json.builder_field_str(mut doc, "instance", f.instance)
+        std.json.builder_field_str(mut doc, "address", "0x\(f.address:x)")
+        std.json.builder_key(mut doc, "size")
+        prof_export.write_count(mut doc, f.size)
+        std.json.builder_key(mut doc, "decoded")
+        prof_export.write_count(mut doc, f.decoded)
+        std.json.builder_field_array(mut doc, "instructions")
+        for insn in f.instructions {
+            std.json.begin_object(mut doc)
+            std.json.builder_key(mut doc, "offset")
+            prof_export.write_count(mut doc, insn.offset)
+            std.json.builder_field_str(mut doc, "address", "0x\(insn.address:x)")
+            std.json.builder_key(mut doc, "length")
+            prof_export.write_count(mut doc, insn.length)
+            std.json.builder_field_str(mut doc, "text", insn.text)
+            std.json.builder_field_opt_str(mut doc, "function", insn.function)
+            std.json.builder_field_opt_str(mut doc, "source", insn.source)
+            write_cpu(mut doc, insn.cpu)
+            std.json.end_object(mut doc)
+        }
+        std.json.end_array(mut doc)
+        std.json.end_object(mut doc)
+    }
+    std.json.end_array(mut doc)
+    prof_export.write_table_cap(mut doc, v.functions)
+    std.json.end_object(mut doc)
+}
