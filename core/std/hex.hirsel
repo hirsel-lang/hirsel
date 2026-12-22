@@ -48,6 +48,7 @@ const LOW_FORBIDDEN: Inline[u8, 16] = [6, 4, 4, 4, 4, 4, 4, 6, 6, 6, 7, 7, 7, 7,
 // Offset added to the low nibble of a valid hex digit: +0 for '0'..'9', +9 for 'A'..'F'/'a'..'f'.
 const HEX_ADD: Inline[u8, 16] = [0, 0, 0, 0, 9, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
+// For 64 digits or more.
 fn is_valid_hex(b: Bytes) -> bool noalloc {
     let n = list.len(b)
     let high_mask: Simd[u8, 16] = simd.from(HIGH_MASK)
@@ -63,21 +64,64 @@ fn is_valid_hex(b: Bytes) -> bool noalloc {
             | (simd.swizzle(high_mask, v1 >> 4) & simd.swizzle(low_forb, v1 & mask))
         src += 64
     }
-    if simd.any(bad) {
-        return false
+    if src < n {
+        let v0: Simd[u8, 32] = list.lanes(b, n - 64)
+        let v1: Simd[u8, 32] = list.lanes(b, n - 32)
+        bad |= (simd.swizzle(high_mask, v0 >> 4) & simd.swizzle(low_forb, v0 & mask))
+            | (simd.swizzle(high_mask, v1 >> 4) & simd.swizzle(low_forb, v1 & mask))
     }
-    let mut tail_bad: u8 = 0
-    while src < n {
-        tail_bad |= DIGITS[b[src]]
-        src += 1
-    }
-    tail_bad <= 15
+    !simd.any(bad)
 }
 
-fn decode_blocks(b: Bytes, end: u64, mut out: Bytes, start: u64) noalloc {
+// Decodes up to 64 digits into `raw`, 16 at a time with the last block over the one
+// before it. False at any non-hex byte.
+fn decode_short(b: Bytes, mut raw: Inline[u8, 32]) -> bool noalloc {
+    let n = list.len(b)
+    if n < 16 {
+        let mut bad: u8 = 0
+        for i in 0 .. n / 2 {
+            let hi = DIGITS[b[2 * i]]
+            let lo = DIGITS[b[2 * i + 1]]
+            bad |= hi | lo
+            raw[i] = (hi << 4) | (lo & 15)
+        }
+        return bad <= 15
+    }
+    let high_mask: Simd[u8, 16] = simd.from(HIGH_MASK)
+    let low_forb: Simd[u8, 16] = simd.from(LOW_FORBIDDEN)
+    let hex_add: Simd[u8, 16] = simd.from(HEX_ADD)
+    let mask: Simd[u8, 16] = simd.splat(15)
+    let mut bad: Simd[u8, 16] = simd.splat(0)
+    let mut src: u64 = 0
+    loop {
+        let v: Simd[u8, 16] = list.lanes(b, src)
+        let high = v >> 4
+        let low = v & mask
+        bad |= simd.swizzle(high_mask, high) & simd.swizzle(low_forb, low)
+        let pairs: Simd[u64, 2] = simd.cast(simd.wrapping_add(low, simd.swizzle(hex_add, high)))
+        let mut words: Inline[u64, 2] = [0; 2]
+        inline.set_lanes(mut words, 0, pairs)
+        inline.set_word_le(mut raw, src / 2, packed_pairs(words[0]))
+        inline.set_word_le(mut raw, src / 2 + 4, packed_pairs(words[1]))
+        if src + 16 >= n {
+            break
+        }
+        src = order.min(src + 16, n - 16)
+    }
+    !simd.any(bad)
+}
+
+// The four bytes whose digits are the eight bytes of a word, each pair high digit first.
+fn packed_pairs(digits: u64) -> u32 noalloc {
+    let joined = ((digits << 4) | (digits >> 8)) & 0x00ff00ff00ff00ff
+    let halves = (joined | (joined >> 8)) & 0x0000ffff0000ffff
+    int.truncate(halves | (halves >> 16))
+}
+
+fn decode_blocks(b: Bytes, from: u64, end: u64, mut out: Bytes, start: u64) noalloc {
     let hex_add: Simd[u8, 16] = simd.from(HEX_ADD)
     let mask: Simd[u8, 32] = simd.splat(15)
-    let mut src: u64 = 0
+    let mut src = from
     let mut dst = start
     while src < end {
         let v0: Simd[u8, 32] = list.lanes(b, src)
@@ -144,21 +188,23 @@ pub fn decode(mut out: Bytes, b: Bytes) -> bool {
     if n == 0 {
         return true
     }
+    if n < 64 {
+        let mut raw: Inline[u8, 32] = [0; 32]
+        if !decode_short(b, mut raw) {
+            return false
+        }
+        list.append(mut out, list.slice(inline.as_list(raw), 0, n / 2))
+        return true
+    }
     if !is_valid_hex(b) {
         return false
     }
     let start = list.len(out)
     let end = (n / 64) * 64
     list.fill(mut out, n / 2, 0)
-    if end > 0 {
-        decode_blocks(b, end, mut out, start)
-    }
-    let mut src = end
-    let mut dst = start + end / 2
-    while src < n {
-        out[dst] = (DIGITS[b[src]] << 4) | DIGITS[b[src + 1]]
-        src += 2
-        dst += 1
+    decode_blocks(b, 0, end, mut out, start)
+    if end < n {
+        decode_blocks(b, n - 64, n, mut out, start + n / 2 - 32)
     }
     true
 }
@@ -231,13 +277,8 @@ pub fn decode_fixed32(text: String) -> Result[Inline[u8, 32], DecodeError] noall
         return Error(InvalidLength)
     }
     let mut out: Inline[u8, 32] = [0; 32]
-    for i in 0u64 .. 32 {
-        let hi = digit(b[2 * i])
-        let lo = digit(b[2 * i + 1])
-        if (hi | lo) == 255 {
-            return Error(InvalidDigit)
-        }
-        out[i] = (hi << 4) | lo
+    if !decode_short(b, mut out) {
+        return Error(InvalidDigit)
     }
     Ok(out)
 }
