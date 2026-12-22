@@ -71,3 +71,13 @@ manifest's grants runs its cases and writes the stderr each oracle reads.
 The cost gate times 10,000 sequential empty Initial calls on a release build.
 Only the call sits between the two monotonic clock reads. Drop the first 1,000
 samples and report nearest-rank p50 and p99. The p99 threshold is 41 µs.
+
+## Contained modules in native programs (FFI-12, FFI-13)
+
+The `contained` package binds a WebAssembly module with no imports, built from the
+`wasm_laws` fixture source. Its tests call the module from native code with a
+`Foreign[Box]` grant. Each test takes its expected values from the row of the same
+number in the [contained laws](../wasm_laws/VERIFICATION.md), and
+`simd_lanes_compare` takes them from the WebAssembly specification's lane
+comparisons. Run them with
+`hirsel test ffi_laws/contained --all --grant Tasks --grant Foreign=hirsel.ai/ffi_contained@1/laws/Box`.

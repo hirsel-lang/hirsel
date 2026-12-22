@@ -1,3 +1,258 @@
+fn pin_of(hex: String) -> Option[Inline[u8, 32]] {
+    let b = string.as_bytes(hex)
+    if list.len(b) != 64 {
+        return None
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 64 {
+        let c = b[i]
+        let v = if c >= b'0' && c <= b'9' {
+            c - b'0'
+        } else if c >= b'a' && c <= b'f' {
+            10u8 + (c - b'a')
+        } else {
+            return None
+        }
+        out[i / 2] = if i % 2 == 0 {
+            v << 4
+        } else {
+            out[i / 2] | v
+        }
+    }
+    Some(out)
+}
+
+fn spot(t: native_archive.archive.Target) -> standalone.ForeignSpot {
+    match t {
+        native_archive.archive.InText(o) => standalone.AtText(o),
+        native_archive.archive.InData(o) => standalone.AtData(o),
+    }
+}
+
+fn archive_failure(e: native_archive.archive.ArchiveError) -> String {
+    match e {
+        native_archive.archive.Refusal(why) => clone(why),
+        native_archive.archive.DecodeOver(_) => "FFI-3: foreign archives exceed the decode budget",
+        native_archive.archive.EdgesOver(_) => "FFI-3: foreign archives exceed the edge budget",
+    }
+}
+
+// How a foreign parameter or result of type `t` crosses: a list loans its storage, a
+// scalar is one word, a Dir is a descriptor and its flags, and a foreign.Ptr is a handle of the kind its type names.
+fn native_arg(c: check.Checked, t: u32, mode: u8) -> native_archive.archive.NativeArg {
+    if option.is_some(types.element(c.tys, t)) {
+        return native_archive.archive.Loan
+    }
+    if t == types.F32 {
+        return native_archive.archive.Word(float: 1)
+    }
+    if t == types.F64 {
+        return native_archive.archive.Word(float: 2)
+    }
+    if types.is_integer(t) || t == types.BOOL {
+        return native_archive.archive.Word(float: 0)
+    }
+    if t == types.DIR {
+        return native_archive.archive.Directory(descriptor: lower.descriptor_dirs(c))
+    }
+    native_archive.archive.Handle(kind: "\(t)", release: mode == source.syntax.TAKE)
+}
+
+fn native_result(c: check.Checked, t: u32) -> native_archive.archive.NativeResult {
+    if t == types.UNIT {
+        return native_archive.archive.NoResult
+    }
+    if t == types.F32 || t == types.F64 {
+        return native_archive.archive.Float(wide: t == types.F64)
+    }
+    if t == types.BOOL {
+        return native_archive.archive.Integer(width: 1, signed: false)
+    }
+    if types.is_integer(t) {
+        return native_archive.archive.Integer(
+            width: int.narrow(types.width(t) / 8),
+            signed: types.is_signed(t),
+        )
+    }
+    if let types.OptionOf(inner) = c.tys[int.widen(t)] {
+        return native_archive.archive.NewHandle(kind: "\(inner)")
+    }
+    native_archive.archive.NewHandle(kind: "\(t)")
+}
+
+// FFI-3: admit each foreign module's pinned archive for the shell's `target`, place
+// it, and add one thunk and call descriptor per foreign function, in declaration order. A
+// contained module is compiled from its pinned Wasm instead.
+pub fn foreign_image(
+    workspace: Dir,
+    m: source.syntax.Module,
+    c: check.Checked,
+    input: check.MemberInput,
+    target: String,
+) -> Result[Option[standalone.ForeignImage], String] waits {
+    if list.is_empty(input.foreign) {
+        return Ok(None)
+    }
+    let mut l = native_archive.archive.ledger(0, 268435456, 0, 16777216)
+    let mut raws: List[(Bytes, String)] = []
+    let mut functions: List[native_archive.archive.NativeFunction] = []
+    let mut libraries: List[(u64, String)] = []
+    let mut context = ""
+    let guest_units = check.contained_units(input)
+    for (u, code) in input.foreign {
+        let unit = view m.units[u]
+        let module_name = unit.name
+        let check.NativeCode(symbols) = view code else {
+            continue
+        }
+        let mut reached: List[native_archive.archive.Reached] = []
+        for f in m.functions {
+            if int.widen(f.unit) != u || !check.signature_only(f) {
+                continue
+            }
+            let name = check.token_text(m, f.name)
+            list.push(
+                mut reached,
+                native_archive.archive.Reached(
+                    symbol: "\(symbols.prefix)\(name)",
+                    site: clone(name),
+                ),
+            )
+        }
+        let mut targets: List[String] = []
+        for archive_row in symbols.archives {
+            list.push(mut targets, clone(archive_row.target))
+        }
+        let row = native_archive.archive.target_row(module_name, target, targets)
+            ?=> |e| archive_failure(e)
+        let check.ArchiveRow(
+            file: file,
+            sha256: digest,
+            data: packed,
+            ..,
+        ) = view symbols.archives[row]
+        for soname in check.linked_sonames(symbols.archives[row])? {
+            list.push(mut libraries, (u, clone(soname)))
+        }
+        let Some(pin) = pin_of(digest) else {
+            return Error("FFI-3: invalid archive pin \(digest)")
+        }
+        let mut raw: Bytes = []
+        if let Some(data) = view packed {
+            raw = clone(data)
+        } else {
+            std.file.read(workspace, mut raw, clone(file))
+                ?=> |_| "FFI-3: cannot read foreign archive \(file)"
+        }
+        context = native_archive.archive.admitted_row(
+            raw,
+            file,
+            module_name,
+            symbols.prefix,
+            reached,
+            target,
+            pin,
+            mut l,
+        )
+            ?=> |e| archive_failure(e)
+        list.push(mut raws, (take raw, clone(context)))
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if !check.signature_only(f)
+            || !check.foreign_unit(m, f.unit)
+            || list.contains(guest_units, f.unit) {
+            continue
+        }
+        let (prefix, lane) = check.native_site(c, input, f.unit)
+        let sig = view c.signatures[i]
+        let mut args: List[native_archive.archive.NativeArg] = []
+        for k in 1u64 .. list.len(sig.params) {
+            list.push(mut args, native_arg(c, sig.params[k], sig.modes[k]))
+        }
+        let symbol = "\(prefix)\(check.token_text(m, f.name))"
+        list.push(
+            mut functions,
+            native_archive.archive.NativeFunction(
+                symbol: clone(string.as_bytes(symbol)),
+                waits: f.waits,
+                lane: lane,
+                args: take args,
+                result: native_result(c, sig.result),
+            ),
+        )
+    }
+    let arm = target == "aarch64-unknown-linux-gnu"
+    let mut p = native_archive.archive.place_elf(raws, arm, mut l) ?=> |e| archive_failure(e)
+    let native_calls = native_archive.archive.foreign_calls(mut p, functions, context, mut l)
+        ?=> |e| archive_failure(e)
+    let mut fixups: List[standalone.ForeignFixup] = []
+    for x in p.fixups {
+        match x {
+            native_archive.archive.Pc32(site: site, target: t, addend: a) => {
+                list.push(
+                    mut fixups,
+                    standalone.ForeignPc32(site: site, target: spot(t), addend: a),
+                )
+            }
+            native_archive.archive.DataPc32(site: site, target: t, addend: a) => {
+                list.push(
+                    mut fixups,
+                    standalone.ForeignDataPc32(site: site, target: spot(t), addend: a),
+                )
+            }
+            native_archive.archive.Abs64(site: site, target: t) => {
+                list.push(mut fixups, standalone.ForeignAbs64(site: site, target: spot(t)))
+            }
+            native_archive.archive.Thread(site: site, offset: at) => {
+                list.push(mut fixups, standalone.ForeignThread(site: site, offset: at))
+            }
+            native_archive.archive.Field(site: site, target: t, addend: a) => {
+                list.push(
+                    mut fixups,
+                    standalone.ForeignField(site: site, target: spot(t), addend: a),
+                )
+            }
+        }
+    }
+    let mut image = standalone.ForeignImage(
+        text: clone(p.text),
+        text_align: p.text_align,
+        data: clone(p.data),
+        data_align: p.data_align,
+        thread_size: p.thread_size,
+        thread_align: p.thread_align,
+        fixups: take fixups,
+        imports: clone(p.imports),
+        calls: [],
+        libraries: take libraries,
+    )
+    let mut guests: Map[u32, List[u64]] = map.new()
+    for (u, code) in input.foreign {
+        if let check.ContainedCode(wasm) = view code {
+            let unit: u32 = int.narrow(u)
+            let raw = contained_module(workspace, wasm)?
+            map.insert(mut guests, unit, place_contained(m, c, unit, wasm, raw, target, mut image)?)
+        }
+    }
+    let mut placed: Map[u32, u64] = map.new()
+    let mut native_calls_placed = 0u64
+    for f in m.functions {
+        if !check.signature_only(f) || !check.foreign_unit(m, f.unit) {
+            continue
+        }
+        if let Some(rows) = map.get(guests, f.unit) {
+            let k = option.unwrap_or(option.copied(map.get(placed, f.unit)), 0u64)
+            list.push(mut image.calls, rows[k] | 1)
+            map.insert(mut placed, f.unit, k + 1)
+        } else {
+            list.push(mut image.calls, native_calls[native_calls_placed])
+            native_calls_placed += 1
+        }
+    }
+    Ok(Some(take image))
+}
+
 fn contained_module(workspace: Dir, wasm: check.ContainedModule) -> Result[Bytes, String] waits {
     let mut raw: Bytes = []
     std.file.read(workspace, mut raw, clone(wasm.file))

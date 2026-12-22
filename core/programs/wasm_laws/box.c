@@ -2,21 +2,29 @@
 // functions whose operators a law counts are in box_traps.s.
 #include "native.h"
 
+#ifndef NO_IMPORTS
 __attribute__((import_module("wasi_snapshot_preview1"), import_name("clock_time_get")))
 int32_t wasi_clock_time_get(int32_t id, uint64_t precision, uint64_t *time);
 __attribute__((import_module("wasi_snapshot_preview1"), import_name("proc_exit")))
 _Noreturn void wasi_proc_exit(int32_t code);
+#endif
 
 static uint64_t entries;
 static uint32_t area_mode;
 static _Alignas(8) uint8_t area[4096];
+#ifndef NO_IMPORTS
 static uint64_t now;
+#endif
 static struct { uint64_t value; uint32_t used; } cells[8];
 
 // Every export except loan_area counts its entry; box_traps.s calls this too.
 void bump(void) { entries++; }
 
+#ifdef NO_IMPORTS
+void guest_exit(int32_t code) { __builtin_trap(); }
+#else
 void guest_exit(int32_t code) { wasi_proc_exit(code); }
+#endif
 
 void *hwl_make(void) {
     bump();
@@ -129,10 +137,12 @@ uint64_t hwl_fill_spin(uint8_t *b_ptr, uint32_t b_len, uint64_t n) {
     return spun;
 }
 
+#ifndef NO_IMPORTS
 int32_t hwl_clock(void) {
     bump();
     return wasi_clock_time_get(0, 1, &now);
 }
+#endif
 
 uint64_t hwl_count(void) {
     bump();
