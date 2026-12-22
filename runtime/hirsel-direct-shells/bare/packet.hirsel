@@ -204,6 +204,133 @@ fn retire_paths(s: u64) noalloc {
     }
 }
 
+// The head of the send ledger for profiles whose domains share a space, or zero.
+@private_kernel
+fn sender_ledger(s: u64, space: u64) -> u64 noalloc {
+    if rt.load64(s) == 5 {
+        s + 208 + 8 * (space - 3)
+    } else if rt.load64(s) == 3 && space == 2 {
+        epoch(s, space) + 192
+    } else {
+        0
+    }
+}
+
+// Zero when the schedule can issue this child, else its ScheduleError code.
+@private_kernel
+fn child_refusal(
+    s: u64,
+    space: u64,
+    kind: u64,
+    local: bool,
+    domain: u64,
+    floor: u64,
+    next: bool,
+) -> u64 noalloc {
+    let profile = if s == 0 {
+        0
+    } else {
+        rt.load64(s)
+    }
+    let direction = if local {
+        1
+    } else {
+        2
+    }
+    let valid = if s == 0 || (rt.load64(s + 32) & direction) == 0 {
+        false
+    } else if profile == 5 {
+        kind != 13
+            && !next
+            && (space == 3 || space == 4)
+            && in_range(srtp_form(rt.load64(s + 8), space - 3), domain, floor)
+    } else {
+        active(s, space)
+            && (kind != 13 || (profile != 2 && profile != 4))
+            && (profile != 4 || (!next && floor < 0x1000000000000))
+            && (space == 2 || domain == 0)
+            && in_range(profile, domain, floor)
+    }
+    if !valid {
+        2
+    } else if profile != 5 && retired_handshake(s, space) {
+        4
+    } else if kind != 11 {
+        0
+    } else {
+        let ledger = sender_ledger(s, space)
+        let issued = if ledger != 0 {
+            path_issued(rt.load64(ledger), domain)
+        } else {
+            rt.load64(epoch(s, space) + 192) != 0
+        }
+        if issued {
+            3
+        } else {
+            0
+        }
+    }
+}
+
+@private_kernel
+fn child_size(s: u64, kind: u64) -> u64 noalloc {
+    if rt.load64(s) != 5 && rt.load64(s + 8) == 2 {
+        88
+    } else if kind == 13 {
+        88 + 240
+    } else {
+        88 + 976
+    }
+}
+
+// Bytes a sealer's ledger entry adds to its charge.
+@private_kernel
+fn child_entry(s: u64, space: u64, kind: u64) -> u64 noalloc {
+    if kind == 11 && sender_ledger(s, space) != 0 {
+        16
+    } else {
+        0
+    }
+}
+
+// Derives an admitted child's keys and marks a sealer's domain as issued. The
+// caller holds the configuration lock and publishes the record.
+@private_kernel
+fn fill_child(
+    ctx: u64,
+    s: u64,
+    p: u64,
+    space: u64,
+    kind: u64,
+    local: bool,
+    domain: u64,
+    floor: u64,
+    next: bool,
+) -> bool noalloc {
+    let ok = if rt.load64(s) == 5 {
+        srtp_child_keys(s, space - 3, local, p + 56)
+        true
+    } else if rt.load64(s) == 4 {
+        dtls12_packet_keys(s, local, p + 56)
+        true
+    } else {
+        packet_keys(s, space, local, kind == 13, next, p + 56)
+    }
+    let ledger = sender_ledger(s, space)
+    if kind == 11 && ledger != 0 {
+        if ok {
+            record_sender(ctx, p, ledger, domain, domain, floor)
+        } else {
+            c_void.hirsel_core_refund(rt.load64(p - 8), 16)
+        }
+    } else if kind == 11 && ok {
+        rt.store64(p + 120, domain)
+        rt.store64(p + 128, floor)
+        rt.store64(epoch(s, space) + 192, 1)
+    }
+    ok
+}
+
 @private_kernel
 fn packet_child(
     ctx: u64,
@@ -218,95 +345,77 @@ fn packet_child(
     let cfg = config_of(ctx)
     acquire(cfg)
     let s = lookup(cfg, id, 10)
+    let mut refused = result(0, child_refusal(s, space, kind, local, domain, floor, next), 0)
     let mut p = 0
     let mut ok = false
-    let mut issued = false
-    let mut refused = result(0, 2, 0)
-    let valid = active(s, space)
-        && (kind != 13 || (rt.load64(s) != 2 && rt.load64(s) != 4))
-        && (rt.load64(s) != 4 || (!next && floor < 0x1000000000000))
-        && (
-            rt.load64(s + 32)
-                & (
-                    if local {
-                        1
-                    } else {
-                        2
-                    }
-                )
-        )
-            != 0
-        && (space == 2 || domain == 0)
-        && in_range(rt.load64(s), domain, floor)
-    if s != 0 && rt.load64(s) == 5 && kind != 13 && !next {
-        refused = srtp_child(ctx, s, space, kind, local, domain, floor)
-        if refused.error == 0 {
-            p = refused.value
-            ok = true
-        }
-    }
-    let spent = valid && retired_handshake(s, space)
-    if valid && !spent {
-        let flag = epoch(s, space) + 192
-        let paths = kind == 11 && space == 2 && rt.load64(s) == 3
-        issued = if paths {
-            path_issued(rt.load64(flag), domain)
+    if refused.error == 0 {
+        let a = reserve_media(ctx, kind, child_size(s, kind), child_entry(s, space, kind))
+        p = a.ptr
+        if p == 0 {
+            refused = result(a.requested, 5, a.available)
         } else {
-            kind == 11 && rt.load64(flag) != 0
-        }
-        if !issued {
-            let size = if rt.load64(s + 8) == 2 {
-                88
-            } else if kind == 13 {
-                88 + 240
-            } else {
-                88 + 976
-            }
-            let a = reserve_media(
-                ctx,
-                kind,
-                size,
-                if paths {
-                    16
-                } else {
-                    0
-                },
-            )
-            p = a.ptr
-            if p == 0 {
-                refused = result(a.requested, 5, a.available)
-            }
-            if p != 0 && rt.load64(s) == 4 {
-                dtls12_packet_keys(s, local, p + 56)
-                ok = true
-            } else {
-                ok = p != 0 && packet_keys(s, space, local, kind == 13, next, p + 56)
-            }
-            if ok && kind == 11 {
-                rt.store64(p + 120, domain)
-                rt.store64(p + 128, floor)
-                if paths {
-                    let entry = c.hirsel_core_alloc_admitted(ctx, rt.load64(p - 8), 16, 8, 0u8)
-                    rt.store64(entry, rt.load64(flag))
-                    rt.store64(entry + 8, domain)
-                    rt.store64(flag, entry)
-                } else {
-                    rt.store64(flag, 1)
-                }
-            } else if paths && p != 0 {
-                c_void.hirsel_core_refund(rt.load64(p - 8), 16)
-            }
+            ok = fill_child(ctx, s, p, space, kind, local, domain, floor, next)
         }
     }
     release(cfg)
-    if spent {
-        result(0, 4, 0)
-    } else if issued {
-        result(0, 3, 0)
-    } else if p == 0 {
+    if p == 0 {
         refused
     } else {
         issue(cfg, p, ok)
+    }
+}
+
+// One admission pays for both sealers, so a refusal issues neither.
+@private_kernel
+pub fn hirsel_core_schedule_sealer_pair(
+    ctx: u64,
+    handle: u64,
+    first: u64,
+    second: u64,
+    domain: u64,
+    first_floor: u64,
+    second_floor: u64,
+    site: u64,
+) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    acquire(cfg)
+    let s = lookup(cfg, handle, 10)
+    let mut error = if first == second {
+        2
+    } else {
+        child_refusal(s, first, 11, true, domain, first_floor, false)
+    }
+    if error == 0 {
+        error = child_refusal(s, second, 11, true, domain, second_floor, false)
+    }
+    let mut refused = result(0, error, 0)
+    let mut a = 0
+    let mut b = 0
+    let mut ok = false
+    if error == 0 {
+        let size = child_size(s, 11)
+        let more = media_charge(11, size) + child_entry(s, second, 11)
+        let got = reserve_media(ctx, 11, size, child_entry(s, first, 11) + more)
+        a = got.ptr
+        if a == 0 {
+            refused = result(got.requested, 5, got.available)
+        } else {
+            b = c.hirsel_core_alloc_admitted(ctx, rt.load64(a - 8), 56 + size, 8, 0u8)
+            rt.zero(b, 56 + size)
+            rt.copy(b + 16, a + 16, 40)
+            ok = fill_child(ctx, s, a, first, 11, true, domain, first_floor, false)
+            ok = fill_child(ctx, s, b, second, 11, true, domain, second_floor, false) && ok
+        }
+    }
+    release(cfg)
+    if a == 0 {
+        refused
+    } else if !ok {
+        destroy(b)
+        issue(cfg, a, false)
+    } else {
+        let one = insert(cfg, a)
+        result(one, 0, insert(cfg, b))
     }
 }
 

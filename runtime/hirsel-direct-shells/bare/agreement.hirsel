@@ -1,14 +1,18 @@
-// The run lock protects the issue order. A share stays in this queue
-// through its verdict, even after its public handle has been detached.
-// Retiring the oldest share releases the reservations before the next one.
+// The run lock protects both issue orders. A ticket stays in them through its
+// verdict, even after its public handle has been detached. `all` holds every
+// ticket and the schedule reservations. `shares` holds the tickets that a
+// schedule can spend and the ordinary reservations, which only those can
+// contest. Retiring a list's oldest ticket releases the reservations before
+// the next one, so a list never starts with a reservation.
 type Agreements {
-    head: u64,
-    tail: u64,
+    all: u64,
+    shares: u64,
     buckets: u64,
     capacity: u64,
     count: u64
 }
 
+// The first row's `prev` is the last row.
 type Agreement {
     prev: u64,
     next: u64,
@@ -33,30 +37,58 @@ fn free_agreement(p: u64) noalloc {
 }
 
 @private_kernel
-fn append_agreement(cfg: u64, p: u64) noalloc {
-    let book = rt.borrow_mut(Agreements, cfg + 160)
+fn append_agreement(list: u64, p: u64) noalloc {
     let row = rt.borrow_mut(Agreement, p)
-    row.prev = book.tail
+    let head = rt.load64(list)
     row.next = 0
-    if book.tail == 0 {
-        book.head = p
+    if head == 0 {
+        row.prev = p
+        rt.store64(list, p)
     } else {
-        rt.store64(book.tail + rt.offset_of(Agreement, next), p)
+        let first = rt.borrow_mut(Agreement, head)
+        row.prev = first.prev
+        rt.store64(row.prev + rt.offset_of(Agreement, next), p)
+        first.prev = p
     }
-    book.tail = p
+}
+
+@private_kernel
+fn unlink_agreement(list: u64, p: u64) noalloc {
+    let row = rt.borrow(Agreement, p)
+    let head = rt.load64(list)
+    if row.next != 0 {
+        rt.store64(row.next + rt.offset_of(Agreement, prev), row.prev)
+    } else if p != head {
+        rt.store64(head + rt.offset_of(Agreement, prev), row.prev)
+    }
+    if p == head {
+        rt.store64(list, row.next)
+    } else {
+        rt.store64(row.prev + rt.offset_of(Agreement, next), row.next)
+    }
+}
+
+// No schedule can spend a reusable key.
+@private_kernel
+fn reusable_share(share: u64) -> bool noalloc {
+    rt.load64(share + 24) == 96
 }
 
 @private_kernel
 fn register_share(ctx: u64, share: u64) noalloc {
     let cfg = config_of(ctx)
-    let ticket = c.hirsel_core_alloc_admitted(ctx, 0, bytes[Agreement], 8, 0u8)
-    let row = rt.borrow_mut(Agreement, ticket)
-    row.role = 0
-    row.unit = rt.load64(ctx + 520)
+    // One row for each order.
+    let ticket = c.hirsel_core_alloc_admitted(ctx, 0, 2 * bytes[Agreement], 8, 0u8)
+    rt.zero(ticket, 2 * bytes[Agreement])
+    rt.store64(ticket + rt.offset_of(Agreement, unit), rt.load64(ctx + 520))
     // Affine shares use the record's reference-count word for their ticket.
     rt.store64(share + 32, ticket)
     acquire(cfg)
-    append_agreement(cfg, ticket)
+    let book = cfg + 160
+    append_agreement(book + rt.offset_of(Agreements, all), ticket)
+    if !reusable_share(share) {
+        append_agreement(book + rt.offset_of(Agreements, shares), ticket + bytes[Agreement])
+    }
     release(cfg)
 }
 
@@ -100,48 +132,54 @@ fn grow_agreements(ctx: u64, at: u64) noalloc {
 }
 
 @private_kernel
-fn retire_share(cfg: u64, share: u64) noalloc {
-    let book = rt.borrow_mut(Agreements, cfg + 160)
-    let ticket = rt.load64(share + 32)
-    let row = rt.borrow(Agreement, ticket)
-    if row.prev == 0 {
-        book.head = row.next
-    } else {
-        rt.store64(row.prev + rt.offset_of(Agreement, next), row.next)
-    }
-    if row.next == 0 {
-        book.tail = row.prev
-    } else {
-        rt.store64(row.next + rt.offset_of(Agreement, prev), row.prev)
-    }
-    c_void.hirsel_core_free(ticket, 0)
-    while book.head != 0 && rt.load64(book.head + rt.offset_of(Agreement, role)) != 0 {
-        let p = book.head
+fn release_reservations(at: u64, list: u64) noalloc {
+    let book = rt.borrow_mut(Agreements, at)
+    let mut p = rt.load64(list)
+    while p != 0 && rt.load64(p + rt.offset_of(Agreement, role)) != 0 {
         let entry = rt.borrow(Agreement, p)
-        book.head = entry.next
+        unlink_agreement(list, p)
         rt.store64(entry.link, entry.chain)
         if entry.chain != 0 {
             rt.store64(entry.chain + rt.offset_of(Agreement, link), entry.link)
         }
         book.count = book.count - 1
         free_agreement(p)
+        p = rt.load64(list)
     }
-    if book.head == 0 {
-        book.tail = 0
-        if book.buckets != 0 {
-            c_void.hirsel_core_free(book.buckets, 0)
-        }
+}
+
+@private_kernel
+fn retire_share(cfg: u64, share: u64) noalloc {
+    let at = cfg + 160
+    let book = rt.borrow_mut(Agreements, at)
+    let all = at + rt.offset_of(Agreements, all)
+    let shares = at + rt.offset_of(Agreements, shares)
+    let ticket = rt.load64(share + 32)
+    unlink_agreement(all, ticket)
+    if !reusable_share(share) {
+        unlink_agreement(shares, ticket + bytes[Agreement])
+    }
+    c_void.hirsel_core_free(ticket, 0)
+    release_reservations(at, all)
+    release_reservations(at, shares)
+    if book.count == 0 && book.buckets != 0 {
+        c_void.hirsel_core_free(book.buckets, 0)
         book.buckets = 0
         book.capacity = 0
-    } else {
-        rt.store64(book.head + rt.offset_of(Agreement, prev), 0)
     }
 }
 
 // Roles 1 and 2 reserve one schedule side each. Ordinary agreements
 // (role 3) exclude either schedule side but can coexist with each other.
 @private_kernel
-fn reserve_agreement(ctx: u64, entry: u64, shared: u64, n: u64, role: u64) -> bool noalloc {
+fn reserve_agreement(
+    ctx: u64,
+    share: u64,
+    entry: u64,
+    shared: u64,
+    n: u64,
+    role: u64,
+) -> bool noalloc {
     let cfg = config_of(ctx)
     let digest = entry + rt.offset_of(Agreement, fingerprint)
     let mut ok = hash_bytes(32, shared, n, digest)
@@ -157,8 +195,24 @@ fn reserve_agreement(ctx: u64, entry: u64, shared: u64, n: u64, role: u64) -> bo
             p = row.chain
         }
     }
-    if ok && book.head == book.tail {
-        // Only the issuing ticket is live. No other share can contest it.
+    let ticket = rt.load64(share + 32)
+    let list = cfg
+        + 160
+        + (
+            if role == 3 {
+                rt.offset_of(Agreements, shares)
+            } else {
+                rt.offset_of(Agreements, all)
+            }
+        )
+    let own = if role == 3 {
+        ticket + bytes[Agreement]
+    } else {
+        ticket
+    }
+    let first = rt.load64(list)
+    if ok && (first == 0 || (first == own && rt.load64(own + rt.offset_of(Agreement, next)) == 0)) {
+        // No other live ticket can contest it.
         free_agreement(entry)
     } else if ok {
         if book.count == book.capacity {
@@ -167,14 +221,14 @@ fn reserve_agreement(ctx: u64, entry: u64, shared: u64, n: u64, role: u64) -> bo
         rt.store64(entry + rt.offset_of(Agreement, role), role)
         index_agreement(book.buckets, book.capacity, entry)
         book.count = book.count + 1
-        append_agreement(cfg, entry)
+        append_agreement(list, entry)
     }
     release(cfg)
     ok
 }
 
 // Early send imports book their traffic secrets at cfg + 200 until run end. Rows sit
-// only in the buckets: no share can retire them. The head word holds the live redactors.
+// only in the buckets: no share can retire them. The first word holds the live redactors.
 // The caller holds the run lock and has admitted the row's 48 bytes.
 @private_kernel
 fn reserve_send_key(ctx: u64, secret: u64, n: u64) -> bool noalloc {
@@ -357,7 +411,7 @@ fn agree_key(ctx: u64, held: u64, peer: u64, uses: u64, site: u64) -> Outcome no
             let entry = agreement_entry(ctx)
             let shared = material(a.ptr)
             let valid = share_product(held, peer, shared)
-            if valid && reserve_agreement(ctx, entry, shared, group_scalar(group), 3) {
+            if valid && reserve_agreement(ctx, held, entry, shared, group_scalar(group), 3) {
                 result(insert(config_of(ctx), a.ptr), 0, 0)
             } else {
                 free_agreement(entry)

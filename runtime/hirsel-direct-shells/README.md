@@ -433,6 +433,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
 | 224 | 4 | accept_with_tickets | hello, chain*, key, alpn*, until, clock, deadline, 0, receipt-out, keys* | TLS socket | selection |
 | 224 | 5 | accept_verified | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out, net, roots*, identity, name*, peer-out[4] | TLS socket | selection |
+| 224 | 6 | verified_name | write half, out* | out* | name bytes |
 | 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
 | 233 | 8 / 9 | stdout / stderr terminal query | 0 | terminal word | 0 |
 | 234 | 0 | ML-KEM-768 KeyGen | seed* (64), ek_out* (1184), dk_out* (2400) | 1 on success | 0 |
@@ -959,9 +960,15 @@ key designation crosses the port.
 
 The capability symbols are `hirsel_core_tls_connect_live`,
 `hirsel_core_tls_connect_presenting`, `hirsel_core_tls_server`,
-`hirsel_core_tls_accept_with_tickets` (op 224 mode 4) and
-`hirsel_core_tls_accept_verified_v2` (op 224 mode 5).
+`hirsel_core_tls_accept_with_tickets` (op 224 mode 4),
+`hirsel_core_tls_accept_verified_v2` (op 224 mode 5) and
+`hirsel_core_tls_verified_name` (op 224 mode 6).
 All modes use the existing host_io slot.
+
+`verified_name` fills `out*` with a view of the peer name the handshake
+verified, printed as DNS text or an address. An ordinary server stream and a
+plain socket give the empty name. The view lives as long as the write half.
+Any other handle returns Denied.
 
 ## SharedReceive on Direct
 
@@ -1236,8 +1243,8 @@ does not show the value's length.
 Mode 5 takes the limits of mode 0 and a `len` from 16 to 8160. It charges the
 child and the workspace, and wipes the workspace.
 
-Modes 3 to 5 take one step, and mode 5 takes another for each block
-compression. They return error 1 for a refusal and 2 for Capacity, with
+Mode 5 takes one step for each block compression. The caller charges the call
+step of modes 3 to 5. They return error 1 for a refusal and 2 for Capacity, with
 requested bytes in `value` and available bytes in `written`.
 
 Mode 6 takes the groups of op 237's shares: X25519 (0), P-256 (1) and P-384
@@ -1245,8 +1252,8 @@ Mode 6 takes the groups of op 237's shares: X25519 (0), P-256 (1) and P-384
 number of times. No outcome of mode 7 consumes it. The one-shot agreement
 and TLS schedule operations refuse it. Mode 7 refuses a shared secret that a
 TLS schedule already used, and a later schedule refuses one that mode 7
-released. While the key lives, other live shares keep 48 charged bytes per
-agreement for that check. Errors are those of op 237. Free the key with
+released. An older one-shot share keeps 48 charged bytes per agreement for that
+check. The key itself keeps 48 for each schedule agreement made after it. Errors are those of op 237. Free the key with
 `hirsel_core_media_drop`.
 
 ## Secret charges
@@ -1351,6 +1358,7 @@ symbol and are not yet in the startup table.
 | `schedule_import_srtp` | profile, secret | schedule |
 | `schedule_import_sframe` | suite, secret | schedule |
 | `schedule_srtp` | DTLS 1.2 schedule, profile | SRTP schedule |
+| `schedule_sealer_pair` | schedule, first space, second space, domain, first floor, second floor | first sealer, second in `written` |
 | `schedule_sframe_sealer` | schedule, steps, KID, counter floor | sealer |
 | `schedule_sframe_opener` | schedule, steps ahead, KID | opener |
 | `schedule_sframe_ratchet` | schedule, steps | 0 |
@@ -1361,6 +1369,9 @@ The only SFrame suite is AES-128-GCM-SHA256 (0). Errors use the ScheduleError
 codes above. An import refused with Denied, Invalid suite, Spent or Capacity
 sets bit 32 of the error and leaves the secret with its caller. Wrong key
 length consumes the secret. Every alias of an imported secret is spent.
+
+`schedule_sealer_pair` takes two distinct spaces of any schedule. It admits
+both sealers together, and a refusal issues neither.
 
 ## Served Exec and Places prefixes
 

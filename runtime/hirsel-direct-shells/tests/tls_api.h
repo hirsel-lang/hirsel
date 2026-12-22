@@ -31,3 +31,13 @@ extern Outcome hirsel_core_port_reply(Word, Word, Word, Word, Word, Word, Word, 
 
 extern Outcome hirsel_core_secret_seal(Word, Buffer *, Buffer *, Word);
 extern void hirsel_core_secret_drop(Word, Word);
+
+// Reads verified_name on a write half, and checks that the read half has none.
+static inline void named(Word ctx, Word write, const char *name) {
+    Buffer b = {0};
+    Word args[] = {write, (Word)&b}, read[] = {write - 1, (Word)&b};
+    assert(hirsel_core_host_io(ctx, 224, 0, read, 6, 0).error == 1 && !b.data);
+    Outcome r = hirsel_core_host_io(ctx, 224, 0, args, 6, 0);
+    assert(!r.status && !r.error && r.value == (Word)&b && r.written == b.len);
+    assert(b.len == strlen(name) && !b.cap && !memcmp(b.data, name, b.len));
+}

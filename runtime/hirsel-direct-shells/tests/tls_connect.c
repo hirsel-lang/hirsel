@@ -268,6 +268,7 @@ static void check_verified(Word ctx, Word net, Word listener, Word clock, unsign
         assert(r.value == a.value && r.written == 1 && !memcmp(args + 13, peer, sizeof peer));
         assert(args[8] == (shape ? UINT64_C(0x0002130211ec0304) : 0));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+        named(ctx, halves.written, verified[i].staged);
         char *scope[] = {i == NAMED ? "tls_send(192.0.2.7)" : "tls_send(beta.test)", "tls_send(alpha.test)"};
         for (int j = 0; j < 2; j++) {
             Buffer password = text("pencil"), use = text(scope[j]);
@@ -328,6 +329,7 @@ static void served_listener(Word ctx, Word net, Word port, Word clock, unsigned 
                 assert(ok(r) == a.value && r.written == 2);
                 assert(args[8] == (i == PROFILED ? UINT64_C(0x0003130211ec0304) : 0));
                 Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+                named(ctx, halves.written, "");
                 assert(hirsel_core_net_join(ctx, ok(halves), halves.written, 0).error == 1);
                 hirsel_core_socket_drop(ctx, halves.value);
                 hirsel_core_socket_drop(ctx, halves.written);
@@ -402,8 +404,11 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
             assert(request[9] == (i == PLAIN ? 0 : receipt));
             assert(!memcmp(request + 10, peer, sizeof peer));
             Outcome halves = hirsel_core_net_split(ctx, socket, 0);
+            named(ctx, halves.written, i == PUBLIC ? "127.0.0.1" : i == HYBRID ? "2001:db8::1" : "alpha.test");
             hirsel_core_socket_drop(ctx, ok(halves));
             hirsel_core_socket_drop(ctx, halves.written);
+            Buffer gone;
+            assert(hirsel_core_host_io(ctx, 224, 0, (Word[]){halves.written, (Word)&gone}, 6, 0).error == 1);
         }
     }
     Word done = 0;

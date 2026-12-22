@@ -290,6 +290,7 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
     }
     assert(ok(r) == a.value && r.written == 1 && req[8] == receipt(profile(scenario), 3));
     Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+    named(ctx, halves.written, ""); // The SNI above proves nothing about the client.
     receive(ctx, ok(halves), "ping");
     receive(ctx, halves.value, "20:14:a b|a+b|YSBiXAo=\\\\\\n");
     receive(ctx, halves.value, "Basic dXNlcjphIGIK");
@@ -377,6 +378,7 @@ static void client(Word ctx, uint16_t port, Word group) {
     if (scenario >= PRESENT) assert(((req[9] >> 16) & 0xffff) == group);
     else assert(req[9] == receipt(profile(scenario), 2));
     Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+    named(ctx, halves.written, "alpha.test");
     send_text(ctx, halves.written, "ping");
     if (scenario < PRESENT) send_secret(ctx, halves.written);
     if (scenario == PLAIN) bound_scram(ctx, halves.written);
@@ -633,6 +635,7 @@ static uint8_t verify(Word ctx, Word *result, Word *arg) {
     } else {
         assert(r.value == a.value && r.written == 1 && req[8] == receipt(0x100, 2));
         Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+        named(ctx, halves.written, want->net == ADDRESS_ONLY ? "192.0.2.7" : "beta.test");
         receive(ctx, ok(halves), "ping");
         if (!strcmp(want->leaf, "client-multi")) {
             Buffer first = text("n,,n=user,r=" NONCE), none = {0};

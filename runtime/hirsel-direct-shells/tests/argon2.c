@@ -147,7 +147,7 @@ static void sealed(Word ctx, Bytes *password, Bytes *salt) {
     }
     r = hirsel_core_host_io(ctx, 236, other, args, 5, 42);
     assert(!r.status && r.error == 1 && !r.value);
-    assert(hirsel_core_step_enter(ctx, 0, 12289));
+    assert(hirsel_core_step_enter(ctx, 0, 12288));
     r = hirsel_core_host_io(ctx, 236, id, args, 5, 42);
     assert(!r.status && !r.error && r.value && hirsel_core_step_remaining(ctx) == 0);
     hirsel_core_step_leave(ctx);

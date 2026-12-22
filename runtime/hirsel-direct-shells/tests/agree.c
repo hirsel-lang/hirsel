@@ -199,8 +199,12 @@ static void reuse(Word ctx) {
     key = reusable(ctx, alice);
     Word client = ok(schedule(ctx, once, &b, 0));
     refused(again(ctx, key, &b, &mac), 1);
-    shared = ok(again(ctx, key, &a, &mac));
-    hirsel_core_secret_drop(ctx, shared);
+    // Only a share can start a schedule, and none is left. The schedule's own
+    // reservation stays behind the key without holding this agreement's bytes.
+    assert(hirsel_core_limit_enter(ctx, 112).ptr);
+    for (int i = 0; i < 2; i++) hirsel_core_secret_drop(ctx, ok(again(ctx, key, &a, &mac)));
+    hirsel_core_limit_exit(ctx);
+    refused(again(ctx, key, &b, &mac), 1);
     hirsel_core_media_drop(ctx, client);
     hirsel_core_media_drop(ctx, key);
 }
