@@ -226,8 +226,6 @@ fn lent_payload(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatI
     n < 2 || !check.spelled(m, n - 2, "take")
 }
 
-// Selection visits nested product fields even when their children only
-// bind names. Binding makes its own projections after proving the tag.
 fn pattern_fields(
     m: source.syntax.Module,
     c: check.Checked,
@@ -238,6 +236,26 @@ fn pattern_fields(
     site: u32,
     selecting: bool,
     split_owner: bool,
+) -> Result[(), Issue] {
+    let mut late: List[(u32, u32)] = ir.empty_list()
+    walk_fields(m, c, ids, mut w, p, value, site, selecting, split_owner, mut late)?
+    release_late(mut w, take late)
+    Ok(())
+}
+
+// Selection visits nested product fields even when their children only
+// bind names. Binding makes its own projections after proving the tag.
+fn walk_fields(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    value: u32,
+    site: u32,
+    selecting: bool,
+    split_owner: bool,
+    mut late: List[(u32, u32)],
 ) -> Result[(), Issue] {
     let index: u64 = int.widen(p.index)
     let kind = c.pat_kind[index]
@@ -270,15 +288,7 @@ fn pattern_fields(
                     if let Some(layout) = declared(c, ids, ty) {
                         let from = declared_place(mut w, 1, value, parent.row)
                         let dropped = field_place(c, ids, mut w, from, arm, c.pat_field[k], ty)?
-                        let ty_id = if w.compact {
-                            w.core.shapes[int.widen(layout.row)]
-                        } else {
-                            layout.row
-                        }
-                        op(mut w, 33)
-                        id(mut w, dropped)
-                        id(mut w, ty_id)
-                        drop_edge(mut w, None)
+                        drop_projected(mut w, dropped, layout, mut late)
                     }
                 }
             }
@@ -335,8 +345,7 @@ fn pattern_fields(
             && !empty_type(ty)
             && types.owns(m, c.tys, c.field_ty, ty, 0)
             && !scoped_record(m, c, ty)
-            && !owned_callable(c, ty)
-            && option.is_none(resource_layout(c, ids, ty)) {
+            && !owned_callable(c, ty) {
             let Some(layout) = declared(c, ids, ty) else {
                 return Error(Layout(ty))
             }
@@ -374,10 +383,10 @@ fn pattern_fields(
             v
         }
         if selecting {
-            pattern_fields(m, c, ids, mut w, part, held, site, true, false)?
+            walk_fields(m, c, ids, mut w, part, held, site, true, false, mut late)?
         } else if split_owner
             && (c.pat_kind[at] == patterns.P_RECORD || c.pat_kind[at] == patterns.P_TAG) {
-            pattern_fields(m, c, ids, mut w, part, held, site, false, true)?
+            walk_fields(m, c, ids, mut w, part, held, site, false, true, mut late)?
         } else {
             bind_parts(m, c, ids, mut w, part, held, site)?
         }
@@ -931,7 +940,8 @@ fn match_value(
                         j.result
                     }
                     let v = expression_to(m, c, ids, mut w, a.body, dest)?
-                    release_text(mut w, mark)
+                    let row = leaving_row(m, c, ids, w, a.body)
+                    release_leaving(mut w, mark, v, row)
                     leg(mut w, mut j, v)?
                     if !last {
                         start(mut w, try_next, 0)
@@ -978,7 +988,8 @@ fn match_value(
             j.result
         }
         let v = expression_to(m, c, ids, mut w, a.body, dest)?
-        release_text(mut w, mark)
+        let row = leaving_row(m, c, ids, w, a.body)
+        release_leaving(mut w, mark, v, row)
         leg(mut w, mut j, v)?
         if next != check.NONE {
             start(mut w, next, 0)
@@ -1025,6 +1036,8 @@ fn drop_mapper_fields(
     mut w: Writer,
     p: source.syntax.PatId,
     value: u32,
+    mut late: List[(u32, u32)],
+    mut kept: List[(u32, u32)],
 ) -> Result[(), Issue] {
     let at: u64 = int.widen(p.index)
     let t = c.pat_ty[at]
@@ -1055,16 +1068,19 @@ fn drop_mapper_fields(
                 child = Some(m.pat_fields[k].pattern)
             }
         }
-        if let Some(q) = child {
-            if c.pat_kind[int.widen(q.index)] == patterns.P_BIND {
-                continue
-            }
-        }
         let from = declared_place(mut w, 1, value, parent.row)
         if let Some(q) = child {
-            if c.pat_kind[int.widen(q.index)] != patterns.P_WILD {
+            let kind = c.pat_kind[int.widen(q.index)]
+            if kind == patterns.P_BIND {
+                if let Some(layout) = declared(c, ids, field) {
+                    let at = field_place(c, ids, mut w, from, arm, ir.narrow(i), field)?
+                    ir.push(mut kept, (address_of(mut w, at, layout.row), layout.row))
+                }
+                continue
+            }
+            if kind != patterns.P_WILD {
                 let part = get_field(c, ids, mut w, from, arm, ir.narrow(i), field)?
-                drop_mapper_fields(m, c, ids, mut w, q, part)?
+                drop_mapper_fields(m, c, ids, mut w, q, part, mut late, mut kept)?
                 continue
             }
         }
@@ -1072,17 +1088,7 @@ fn drop_mapper_fields(
             return Error(Layout(field))
         }
         let place = field_place(c, ids, mut w, from, arm, ir.narrow(i), field)?
-        op(mut w, 33)
-        id(mut w, place)
-        id(
-            mut w,
-            if w.compact {
-                w.core.shapes[int.widen(layout.row)]
-            } else {
-                layout.row
-            },
-        )
-        scoped_failure(mut w)
+        drop_projected(mut w, place, layout, mut late)
     }
     Ok(())
 }
@@ -1145,7 +1151,15 @@ fn mapped_error(
         if check.spelled(m, t, "|") {
             let arm = m.arms[check.low(arms)]
             bind_parts(m, c, ids, mut w, arm.pattern, part, mapper.index)?
-            drop_mapper_fields(m, c, ids, mut w, arm.pattern, part)?
+            let mark = list.len(w.owned_text)
+            let mut late: List[(u32, u32)] = ir.empty_list()
+            let mut kept: List[(u32, u32)] = ir.empty_list()
+            drop_mapper_fields(m, c, ids, mut w, arm.pattern, part, mut late, mut kept)?
+            for (value, row) in kept {
+                hold(mut w, value, row)
+            }
+            release_late(mut w, take late)
+            ir.truncate(mut w.owned_text, mark)
             return expression(m, c, ids, mut w, arm.body)
         }
     }
@@ -1201,7 +1215,7 @@ fn propagate(
     }
     if !w.terminated {
         let result = wrap_payload(c, ids, mut w, w.result, out_tag, dest, mapped)?
-        return_value(c, ids, mut w, result, x.index)?
+        return_value(m, c, ids, mut w, result, x.index)?
     }
     start(mut w, success, 0)
     let payload = declared_place(mut w, 1, ptr, src.row)
@@ -1932,8 +1946,8 @@ fn unwrap_or_call(
         let Some(row) = declared(c, ids, out_ty) else {
             return Error(Layout(out_ty))
         }
-        bind_row(mut w.owned_rows, fallback, row.row)
-        drop_temporary(mut w, fallback)
+        hold(mut w, fallback, row.row)
+        release_leaving(mut w, mark, ok_val, Some(row.row))
     }
     leg(mut w, mut j, ok_val)?
     start(mut w, else_b, 0)

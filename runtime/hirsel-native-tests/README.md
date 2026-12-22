@@ -62,7 +62,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [direct-symbols](direct_symbols.hirsel) | Audit the [measured Linux Direct image](#measured-linux-direct-image) with GNU readelf. |
 | [archives](inventory.hirsel) | Link static hooks, check slots, observers and worker timing, run `symbols` and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). |
 | [programs](programs.hirsel) | Link bare and Direct probes, then build 25 programs each on LLVM and Cranelift with the ordinary runtime. Check exit status, diagnostics, output and linked symbols. |
-| [recipes](programs.hirsel) | Build programs through `--emit recipe` and `build --recipe`, then check their exit status. [moves](../hirsel-rt-kernel/tests/programs/moves.hirsel) reuses freed buffers, so a value freed twice fails it. |
+| [recipes](programs.hirsel) | Build programs through `--emit recipe` and `build --recipe`, then check their exit status. [moves](../hirsel-rt-kernel/tests/programs/moves.hirsel) reuses freed buffers, so a value freed twice fails it. [cleanup](../hirsel-rt-kernel/tests/programs/cleanup.hirsel) checks that a failed finalizer leaves no owner behind. |
 | [host](../hirsel-rt-host/ABI.md) | Linux file, network, process and cgroup operations. Only ENOSYS and EPERM skip the io_uring probe. |
 | [reactor](../hirsel-rt-reactor/README.md) | Static epoll and io_uring consumers. Both backends must work. |
 | [contained](../hirsel-rt-contained/README.md) | Build and run the checked guest client and static supervisor with a delegated user systemd unit. |

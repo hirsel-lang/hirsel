@@ -6,6 +6,7 @@ type Writer {
     core: CompactBody,
     // The pointee row a plain function or StaticFn value is held through.
     code_rows: Map[u32, u32],
+    fallible: Map[u32, ()],
     values: Bytes,
     slots: Bytes,
     addresses: Bytes,
@@ -288,6 +289,7 @@ fn writer(base: u32) -> Writer {
         compact: false,
         core: empty_core(),
         code_rows: map.new(),
+        fallible: map.new(),
         values: ir.empty_list(),
         slots: ir.empty_list(),
         addresses: ir.empty_list(),
@@ -478,6 +480,7 @@ fn lower_body(
     let mut w = writer(base)
     w.normal = normal
     w.code_rows = ir.dup(ids.code_rows)
+    w.fallible = ir.dup(ids.fallible)
     if ids.compact {
         w.compact = true
         w.core.shapes = ir.dup(ids.shapes)
@@ -600,78 +603,10 @@ fn lower_body(
     let output = w.output
     let v = expression_to(m, c, ids, mut w, body, output)?
     if !w.terminated {
-        return_value(c, ids, mut w, v, body.index)?
+        return_value(m, c, ids, mut w, v, body.index)?
     }
     finish_cleanup(mut w)
     Ok(take w)
-}
-
-fn return_value(
-    c: check.Checked,
-    ids: Indices,
-    mut w: Writer,
-    v: u32,
-    site: u32,
-) -> Result[(), Issue] {
-    if let Some(layout) = declared(c, ids, w.result) {
-        let anchor = ir.map_get(ids.view_results, w.function)
-        let anchored = option.is_some(anchor)
-        let lends = match anchor {
-            Some(vr) => !vr.moves,
-            None => false,
-        }
-        if !anchored && octets(c, w.result) && v < w.borrowed {
-            return Error(Expression(site))
-        }
-        if v != check.NONE && !points_at(w, v, w.output) {
-            let from = declared_place(mut w, 1, v, layout.row)
-            let dst = w.output
-            if lends {
-                op(mut w, 24)
-                id(mut w, dst)
-                id(mut w, from)
-                byte(mut w, 0)
-                byte(mut w, 2)
-            } else {
-                transfer(mut w, dst, from)
-            }
-        }
-        returned(ids, mut w, check.NONE)?
-    } else {
-        returned(ids, mut w, v)?
-    }
-    Ok(())
-}
-
-fn returned(ids: Indices, mut w: Writer, value: u32) -> Result[(), Issue] {
-    // An early return exits every enclosing borrow and resource scope. Keep the
-    // writer's stacks intact for any sibling branch that continues after this edge.
-    exit_scopes(mut w, 0, 0)
-    let v = if let Some(word) = row_for(ids.tag_words, w.result) {
-        let at = w.result_slot
-        let addr = place(mut w, 2, at, None, word)?
-        read(mut w, addr, word)?
-    } else {
-        value
-    }
-    end(mut w, 67)
-    if w.compact {
-        let at = w.core.value_count
-        id(mut w, at)
-        if v != check.NONE {
-            compact_index(mut w.core.values, v)
-            w.core.value_count += 1
-        }
-    }
-    if v == check.NONE {
-        id(mut w, 0)
-    } else {
-        id(mut w, 1)
-        if !w.compact {
-            id(mut w, v)
-        }
-    }
-    Ok(())
 }
 
 fn callback_target(
@@ -831,7 +766,16 @@ fn apply_call(
         values,
         output,
     )?
-    release_text(mut w, mark)
+    let row = if types.owns(m, c.tys, c.field_ty, sig.result, 0)
+        && (kind != 0 || option.is_none(ir.map_get(ids.view_results, callee))) {
+        match declared(c, ids, sig.result) {
+            Some(layout) => Some(layout.row),
+            None => None,
+        }
+    } else {
+        None
+    }
+    release_leaving(mut w, mark, result, row)
     Ok(result)
 }
 
@@ -1601,7 +1545,8 @@ fn expression_to(
             let mark = list.len(w.owned_text)
             let result = match_value(m, c, ids, mut w, x, v, arms, token, output)?
             if w.normal && owned_temporary(m, c, ids, w, v) {
-                release_text(mut w, mark)
+                let row = leaving_row(m, c, ids, w, x)
+                release_leaving(mut w, mark, result, row)
             }
             Ok(result)
         },
@@ -1621,7 +1566,7 @@ fn expression_to(
                 check.NONE
             }
             if !w.terminated {
-                return_value(c, ids, mut w, r, x.index)?
+                return_value(m, c, ids, mut w, r, x.index)?
             }
             Ok(check.NONE)
         },
@@ -1672,16 +1617,21 @@ fn expression_to(
                     return Ok(check.NONE)
                 }
             }
+            let mut row: Option[u32] = None
             let v = if let Some(y) = tail {
-                if leaves_owner(m, c, w, y, mark) {
+                let value = if leaves_owner(m, c, w, y, mark) {
                     take_local(m, c, ids, mut w, y, output)?
                 } else {
                     expression_to(m, c, ids, mut w, y, output)?
                 }
+                if !w.output_live || !points_at(w, value, w.output) {
+                    row = leaving_row(m, c, ids, w, y)
+                }
+                value
             } else {
                 check.NONE
             }
-            release_text(mut w, mark)
+            release_leaving(mut w, mark, v, row)
             w.output_live = outer
             Ok(v)
         },

@@ -211,12 +211,22 @@ type Unwind {
     scopes: List[ActiveScope],
 }
 
-fn scoped_failure(mut w: Writer) {
-    if w.normal && !list.is_empty(w.scopes) {
-        failure_edge(mut w)
+fn fallible(w: Writer, row: u32) -> bool {
+    ir.map_contains(w.fallible, row)
+}
+
+// Where the drop of a value of `row` goes when its finalizer fails.
+fn drop_target(mut w: Writer, row: u32) -> u32 {
+    if w.normal && (fallible(w, row) || !list.is_empty(w.scopes)) {
+        cleanup_target(mut w)
     } else {
-        byte(mut w, 0)
+        check.NONE
     }
+}
+
+fn scoped_failure(mut w: Writer, row: u32) {
+    let target = drop_target(mut w, row)
+    fail_to(mut w, target)
 }
 
 // A returned Bytes local owns the caller's destination from its
@@ -251,12 +261,23 @@ fn cleanup_target(mut w: Writer) -> u32 {
 
 fn failure_edge(mut w: Writer) {
     let target = cleanup_target(mut w)
+    fail_to(mut w, target)
+}
+
+fn fail_to(mut w: Writer, target: u32) {
     if target == check.NONE {
         byte(mut w, 0)
         return
     }
     byte(mut w, 1)
     id(mut w, target)
+}
+
+fn owned_row(w: Writer, value: u32) -> u32 {
+    match row_for(w.owned_rows, value) {
+        Some(row) => ir.dup(row),
+        None => w.text_row,
+    }
 }
 
 fn finish_cleanup(mut w: Writer) {
@@ -278,31 +299,48 @@ fn finish_cleanup(mut w: Writer) {
         }
         let mut cur_val = list.len(values)
         let mut cur_scope = list.len(scopes)
-        while cur_scope > 0 {
-            let scope = scopes[cur_scope - 1]
-            while cur_val > scope.owned_mark {
-                cur_val -= 1
-                if steps > 0 {
-                    let next_fail = block(mut w)
-                    let mut rest_vals = ir.dup(values)
-                    ir.truncate(mut rest_vals, cur_val)
-                    let mut rest_scopes = ir.dup(scopes)
-                    ir.truncate(mut rest_scopes, cur_scope)
-                    ir.push(
-                        mut w.unwinds,
-                        Unwind(
-                            target: next_fail,
-                            values: take rest_vals,
-                            output: output,
-                            erased_drops: erased_drops,
-                            scopes: take rest_scopes,
-                        ),
-                    )
-                    drop_temporary_fail(mut w, values[cur_val], Some(next_fail))
-                } else {
-                    drop_temporary_fail(mut w, values[cur_val], None)
-                }
+        let mut split_off = false
+        while cur_scope > 0 || cur_val > 0 {
+            let floor = if cur_scope > 0 {
+                scopes[cur_scope - 1].owned_mark
+            } else {
+                0u64
             }
+            while cur_val > floor {
+                cur_val -= 1
+                let value = values[cur_val]
+                let left = cur_val > 0 || cur_scope > 0 || output || erased_drops != 0
+                if !left || steps == 0 && !fallible(w, owned_row(w, value)) {
+                    drop_to(mut w, value, check.NONE)
+                    continue
+                }
+                // A failed drop appends its cause and leaves the rest to the
+                // continuation that a finished drop takes.
+                let rest = block(mut w)
+                let mut rest_vals = ir.dup(values)
+                ir.truncate(mut rest_vals, cur_val)
+                let mut rest_scopes = ir.dup(scopes)
+                ir.truncate(mut rest_scopes, cur_scope)
+                ir.push(
+                    mut w.unwinds,
+                    Unwind(
+                        target: rest,
+                        values: take rest_vals,
+                        output: output,
+                        erased_drops: erased_drops,
+                        scopes: take rest_scopes,
+                    ),
+                )
+                drop_to(mut w, value, rest)
+                end(mut w, 64)
+                edge(mut w, rest)
+                split_off = true
+                break
+            }
+            if split_off || cur_scope == 0 {
+                break
+            }
+            let scope = scopes[cur_scope - 1]
             cur_scope -= 1
             if !scope.is_step {
                 leave_scope(mut w, scope)
@@ -330,9 +368,8 @@ fn finish_cleanup(mut w: Writer) {
                 steps -= 1
             }
         }
-        while cur_val > 0 {
-            cur_val -= 1
-            drop_temporary_fail(mut w, values[cur_val], None)
+        if split_off {
+            continue
         }
         // A drop of a formal can itself fail. Specializing to a plain
         // value erases the drop, but keeps its unwind continuation.
@@ -441,24 +478,14 @@ fn take_bytes(c: check.Checked, mut w: Writer, x: source.syntax.ExprId) -> Resul
     Ok(())
 }
 
-fn drop_edge(mut w: Writer, fail: Option[u32]) {
-    if let Some(target) = fail {
-        byte(mut w, 1)
-        id(mut w, target)
-    } else {
-        scoped_failure(mut w)
-    }
-}
-
 fn drop_temporary(mut w: Writer, value: u32) {
-    drop_temporary_fail(mut w, value, None)
+    let row = owned_row(w, value)
+    let target = drop_target(mut w, row)
+    drop_to(mut w, value, target)
 }
 
-fn drop_temporary_fail(mut w: Writer, value: u32, fail: Option[u32]) {
-    let row = match row_for(w.owned_rows, value) {
-        Some(id) => ir.dup(id),
-        None => w.text_row,
-    }
+fn drop_to(mut w: Writer, value: u32, fail: u32) {
+    let row = owned_row(w, value)
     let at = if let Some(home) = row_for(w.byte_locals, value) {
         ir.dup(home)
     } else {
@@ -482,7 +509,7 @@ fn drop_temporary_fail(mut w: Writer, value: u32, fail: Option[u32]) {
         op(mut w, 33)
         id(mut w, at)
         id(mut w, ty)
-        drop_edge(mut w, fail)
+        fail_to(mut w, fail)
         jump_to(mut w, done)
         return
     }
@@ -505,26 +532,242 @@ fn drop_temporary_fail(mut w: Writer, value: u32, fail: Option[u32]) {
         op(mut w, 33)
         id(mut w, at)
         id(mut w, ty)
-        drop_edge(mut w, fail)
+        fail_to(mut w, fail)
         jump_to(mut w, skip)
         return
     }
     op(mut w, 33)
     id(mut w, at)
     id(mut w, ty)
-    drop_edge(mut w, fail)
+    fail_to(mut w, fail)
 }
 
-fn exit_scopes(mut w: Writer, owned_mark: u64, scope_mark: u64) {
+fn releases_fallible(w: Writer, mark: u64) -> bool {
+    for at in mark .. list.len(w.owned_text) {
+        if fallible(w, owned_row(w, w.owned_text[at])) {
+            return true
+        }
+    }
+    false
+}
+
+// A result that must be dropped if an owner released after it fails.
+fn staged(mut w: Writer, value: u32, row: Option[u32]) -> Option[u32] {
+    hold(mut w, value, row?)
+    ir.pop(mut w.owned_text)
+}
+
+// FAIL-9 drops a pending result before the owners still left, so it lies
+// above them while the top owner is dropped.
+fn drop_owner(mut w: Writer, pending: Option[u32]) {
+    let Some(v) = ir.pop(mut w.owned_text) else {
+        return
+    }
+    if let Some(result) = pending {
+        ir.push(mut w.owned_text, result)
+    }
+    drop_temporary(mut w, v)
+    if pending != None {
+        let _ = ir.pop(mut w.owned_text)
+    }
+}
+
+// The row of a result that `x` leaves with its scope, if it owns one.
+fn leaving_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> Option[u32] {
+    let t = c.types[int.widen(x.index)]
+    if !w.normal
+        || w.terminated
+        || !types.owns(m, c.tys, c.field_ty, t, 0)
+        || scoped_record(m, c, t)
+        || !fresh_owner_expr(m, c, ids, w, x, true) {
+        return None
+    }
+    Some(declared(c, ids, t)?.row)
+}
+
+// Release the owners above `mark` while a result waits to leave.
+fn release_leaving(mut w: Writer, mark: u64, value: u32, row: Option[u32]) {
+    let pending = if !w.terminated && value != check.NONE && releases_fallible(w, mark) {
+        staged(mut w, value, row)
+    } else {
+        None
+    }
+    if !w.terminated {
+        while list.len(w.owned_text) > mark {
+            drop_owner(mut w, pending)
+        }
+    }
+    ir.truncate(mut w.owned_text, mark)
+}
+
+fn pointer_case(mut w: Writer, base: u32, arm: u32, token: u32) -> u32 {
+    let dst = w.paths
+    w.paths += 1
+    ir.put_byte(mut w.addresses, 2u8)
+    ir.put_word_le(mut w.addresses, base)
+    ir.put_word_le(mut w.addresses, 1u32)
+    ir.put_byte(mut w.addresses, 2u8)
+    ir.put_word_le(mut w.addresses, arm)
+    ir.put_word_le(mut w.addresses, 0u32)
+    ir.put_bytes2(mut w.addresses, 0u8, 1)
+    ir.put_word_le(mut w.addresses, token)
+    op(mut w, 11)
+    id(mut w, dst)
+    byte(mut w, 0)
+    dst
+}
+
+// Drop the field at `at` now, or move it out to `late` when its finalizer
+// can fail before its siblings have an owner.
+fn drop_projected(mut w: Writer, at: u32, layout: Fixed, mut late: List[(u32, u32)]) {
+    if fallible(w, layout.row) {
+        let from = address_of(mut w, at, layout.row)
+        ir.push(mut late, (snapshot(mut w, layout, from), layout.row))
+        return
+    }
+    op(mut w, 33)
+    id(mut w, at)
+    id(
+        mut w,
+        if w.compact {
+            w.core.shapes[int.widen(layout.row)]
+        } else {
+            layout.row
+        },
+    )
+    scoped_failure(mut w, layout.row)
+}
+
+fn release_late(mut w: Writer, take late: List[(u32, u32)]) {
+    let mark = list.len(w.owned_text)
+    while let Some((value, row)) = ir.pop(mut late) {
+        hold(mut w, value, row)
+    }
+    release_text(mut w, mark)
+}
+
+fn return_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    v: u32,
+    site: u32,
+) -> Result[(), Issue] {
+    if let Some(layout) = declared(c, ids, w.result) {
+        let anchor = ir.map_get(ids.view_results, w.function)
+        let anchored = option.is_some(anchor)
+        let lends = match anchor {
+            Some(vr) => !vr.moves,
+            None => false,
+        }
+        if !anchored && octets(c, w.result) && v < w.borrowed {
+            return Error(Expression(site))
+        }
+        if v != check.NONE && !points_at(w, v, w.output) {
+            let from = declared_place(mut w, 1, v, layout.row)
+            let dst = w.output
+            if lends {
+                op(mut w, 24)
+                id(mut w, dst)
+                id(mut w, from)
+                byte(mut w, 0)
+                byte(mut w, 2)
+            } else {
+                transfer(mut w, dst, from)
+            }
+        }
+        // `output_live` already unwinds a Bytes local built in place.
+        let row = if lends || w.output_live || !types.owns(m, c.tys, c.field_ty, w.result, 0) {
+            None
+        } else {
+            Some(layout.row)
+        }
+        returned(ids, mut w, check.NONE, row)?
+    } else {
+        returned(ids, mut w, v, None)?
+    }
+    Ok(())
+}
+
+fn returned(ids: Indices, mut w: Writer, value: u32, row: Option[u32]) -> Result[(), Issue] {
+    let pending = if row != None && releases_fallible(w, 0) {
+        let output = w.output
+        let result = address_of(mut w, output, option.unwrap_or(row, 0))
+        staged(mut w, result, row)
+    } else {
+        None
+    }
+    // An early return exits every enclosing borrow and resource scope. Keep the
+    // writer's stacks intact for any sibling branch that continues after this edge.
+    exit_scopes(mut w, 0, 0, pending)
+    let v = if let Some(word) = row_for(ids.tag_words, w.result) {
+        let at = w.result_slot
+        let addr = place(mut w, 2, at, None, word)?
+        read(mut w, addr, word)?
+    } else {
+        value
+    }
+    end(mut w, 67)
+    if w.compact {
+        let at = w.core.value_count
+        id(mut w, at)
+        if v != check.NONE {
+            compact_index(mut w.core.values, v)
+            w.core.value_count += 1
+        }
+    }
+    if v == check.NONE {
+        id(mut w, 0)
+    } else {
+        id(mut w, 1)
+        if !w.compact {
+            id(mut w, v)
+        }
+    }
+    Ok(())
+}
+
+// Move `src` in before the old value's finalizer can fail, so the owner of
+// `dst` stays whole for its own cleanup.
+fn replace_place(mut w: Writer, dst: u32, src: u32, layout: Fixed) {
+    let at = if fallible(w, layout.row) {
+        let old = declared_slot(mut w, layout.row, layout.size)
+        transfer(mut w, old, dst)
+        transfer(mut w, dst, src)
+        old
+    } else {
+        dst
+    }
+    op(mut w, 33)
+    id(mut w, at)
+    id(
+        mut w,
+        if w.compact {
+            w.core.shapes[int.widen(layout.row)]
+        } else {
+            layout.row
+        },
+    )
+    scoped_failure(mut w, layout.row)
+    if at == dst {
+        transfer(mut w, dst, src)
+    }
+}
+
+fn exit_scopes(mut w: Writer, owned_mark: u64, scope_mark: u64, pending: Option[u32]) {
     let saved_owned = ir.dup(w.owned_text)
     let saved_scopes = ir.dup(w.scopes)
     while list.len(w.scopes) > scope_mark {
         let scope = w.scopes[list.len(w.scopes) - 1]
         while list.len(w.owned_text) > scope.owned_mark {
-            let Some(v) = ir.pop(mut w.owned_text) else {
-                break
-            }
-            drop_temporary(mut w, v)
+            drop_owner(mut w, pending)
         }
         let _ = ir.pop(mut w.scopes)
         if !scope.is_step {
@@ -534,10 +777,7 @@ fn exit_scopes(mut w: Writer, owned_mark: u64, scope_mark: u64) {
         }
     }
     while list.len(w.owned_text) > owned_mark {
-        let Some(v) = ir.pop(mut w.owned_text) else {
-            break
-        }
-        drop_temporary(mut w, v)
+        drop_owner(mut w, pending)
     }
     w.owned_text = take saved_owned
     w.scopes = take saved_scopes
@@ -552,25 +792,8 @@ fn lend_text(m: source.syntax.Module, mut w: Writer, x: source.syntax.ExprId, va
     }
 }
 
-fn drop_live_text(mut w: Writer, mark: u64) {
-    let mut i = list.len(w.owned_text)
-    while i > mark {
-        i -= 1
-        let v = w.owned_text[i]
-        drop_temporary(mut w, v)
-    }
-}
-
 fn release_text(mut w: Writer, mark: u64) {
-    if !w.terminated {
-        while list.len(w.owned_text) > mark {
-            let Some(v) = ir.pop(mut w.owned_text) else {
-                break
-            }
-            drop_temporary(mut w, v)
-        }
-    }
-    ir.truncate(mut w.owned_text, mark)
+    release_leaving(mut w, mark, check.NONE, None)
 }
 
 fn local(w: Writer, key: u32) -> Result[u32, Issue] {
@@ -1083,38 +1306,27 @@ fn statement(
                         if let Some(found) = row_for(w.move_flags, c.target[i]) {
                             let flag = ir.dup(found)
                             let live = read(mut w, flag, types.BOOL)?
-                            let do_drop = block(mut w)
-                            let skip = block(mut w)
-                            split(mut w, live, do_drop, skip)
-                            start(mut w, do_drop, 0)
-                            let ty_id = if w.compact {
-                                w.core.shapes[int.widen(layout.row)]
-                            } else {
-                                layout.row
-                            }
-                            op(mut w, 33)
-                            id(mut w, dst)
-                            id(mut w, ty_id)
-                            drop_edge(mut w, None)
-                            jump_to(mut w, skip)
+                            let full = block(mut w)
+                            let vacant = block(mut w)
+                            let done = block(mut w)
+                            split(mut w, live, full, vacant)
+                            start(mut w, full, 0)
+                            replace_place(mut w, dst, src, layout)
+                            end(mut w, 64)
+                            edge(mut w, done)
+                            start(mut w, vacant, 0)
                             transfer(mut w, dst, src)
                             let set = literal(mut w, types.BOOL, 1)?
                             write(mut w, flag, set)
+                            jump_to(mut w, done)
                             return Ok(())
                         }
                     } else if w.normal
                         && c.kind[i] != check.VIEW_FIELD
                         && !scoped_record(m, c, ty)
                         && types.owns(m, c.tys, c.field_ty, ty, 0) {
-                        let ty_id = if w.compact {
-                            w.core.shapes[int.widen(layout.row)]
-                        } else {
-                            layout.row
-                        }
-                        op(mut w, 33)
-                        id(mut w, dst)
-                        id(mut w, ty_id)
-                        drop_edge(mut w, None)
+                        replace_place(mut w, dst, src, layout)
+                        return Ok(())
                     }
                     transfer(mut w, dst, src)
                     return Ok(())
