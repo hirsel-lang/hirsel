@@ -9,7 +9,9 @@ declarations for type checking.
 The native bindings default to `sdk/main/`. Use `--output DIR` to choose another
 directory. The generator writes the shared client and declarations in the sibling
 `client/` directory. For example, `web/dist/sdk/board` and `web/dist/sdk/chat`
-both use `web/dist/sdk/client`. If the existing client files differ from those
+both use `web/dist/sdk/client`. The generator never overwrites an existing SDK: if a file
+differs from what this program and toolchain generate, it names the file and stops. Remove
+the old directory or choose a fresh one. If the existing client files differ from those
 in the toolchain, generate the SDKs under a fresh parent. A minimal
 `package.json` marks the emitted JavaScript as ES modules for Node.
 Use `--browser-only` with native `sdk ts` or `sdk ts-protocol` for a plain ESM

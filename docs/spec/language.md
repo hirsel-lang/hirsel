@@ -45,6 +45,10 @@ inferred parameter types and after a parameter mode. LANG-2 reports the reserved
 word at its token when it appears in a parameter name position in
 [LANG-5](syntax.md#lang-5-grammar).
 
+A generic function's body resolves its names where it is declared, whether or not anything
+instantiates it. A name that depends on a type parameter, such as a field of a `T` value,
+is resolved at each instance.
+
 Qualified lookup uses PROG-2 visibility. A merged core module admits a package-visible
 extension only for readers in its defining package, before deciding ambiguity. A contextual
 variant must be visible to the reader even when the expected type selects it.
@@ -160,6 +164,11 @@ fn stutter(db: store.store.Db) -> u64 { 0 }               // refused: LANG-7, at
 ```hirsel
 fn width() -> u64 { 8 }
 fn f() -> u64 { width.bits }                              // refused: LANG-7, width is a function
+```
+```hirsel
+fn pick[T](take x: T) -> T {
+  no_such_name(take x)                                    // refused: LANG-7, nothing instantiates pick
+}
 ```
 ```hirsel
 fn f(x: u64) -> u64 { let x = x + 1; x }                  // f(4) is 5; the initializer reads the parameter

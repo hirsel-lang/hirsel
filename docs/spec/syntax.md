@@ -176,7 +176,10 @@ No semicolons are inserted. These rules use syntax only:
    statement, so no END is needed before them. Two statements on one line are always
    separated by `;`.
 6. A block's last expression is its value; a trailing `;` discards it. A final `let` or
-   assignment gives unit.
+   assignment gives unit. An expression statement that only computes a non-unit value (a
+   literal, name, operator, field, index, constructor or closure, with no call that could
+   have an effect) is refused; `let _ = e` discards it explicitly. A moved value is not
+   refused: `take x` as a statement drops `x`.
 7. In list braces a newline can replace a comma after a complete entry. A match arm's
    expression continues under rule 3; a field or variant entry is not an expression and
    does not. Since `-` never continues, a next arm `-1 => ...` is an arm, not a subtraction.
@@ -245,6 +248,12 @@ fn total(a: i64, b: i64) -> i64 {
 fn first(a: u64) -> u64 {
   return
     + a                                                   // refused: LANG-4, a bare return is complete at its newline
+}
+```
+```hirsel
+fn split(x: f32) -> f32 {
+  10.0f32                                                 // refused: LANG-4, the next line does not continue this one
+  -3.0f32 * x + 1.0f32
 }
 ```
 
