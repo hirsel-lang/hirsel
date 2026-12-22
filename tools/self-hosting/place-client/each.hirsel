@@ -1,0 +1,175 @@
+const RESTORE: String =
+    "restore the original file and resume on the same stream with the same caller; a new stream starts at the first line, so submit only work you have confirmed is still needed"
+
+// The encoded arguments of every line, checked before anything is sent.
+fn line_arguments(e: Entry, text: String) -> Result[List[Bytes], String] {
+    let mut calls: List[Bytes] = []
+    let mut at = 0u64
+    let size = string.byte_len(text)
+    while at < size {
+        let Some((line, next)) = string.next_split(text, at, "\n") else {
+            break
+        }
+        at = next
+        let number = list.len(calls) + 1
+        let words = line_flags(line) ?=> |why| "line \(number): \(why)"
+        list.push(mut calls, flags(e, words) ?=> |why| "line \(number): \(why)")
+    }
+    if list.is_empty(calls) {
+        return Error("the --each file has no lines")
+    }
+    Ok(take calls)
+}
+
+fn line_flags(line: String) -> Result[List[String], String] {
+    let mut words: List[String] = []
+    region r {
+        let Ok(Obj(fields)) = std.json.parse(r, clone(line)) else {
+            return Error("expected a JSON object of the entry's flags")
+        }
+        for i in 0u64 .. seq.len(fields) {
+            let Some(field) = indexed.get(fields, i) else {
+                break
+            }
+            list.push(mut words, "--\(text.as_string(field.key))")
+            list.push(
+                mut words,
+                match std.json.as_text(field.value) {
+                    Some(value) => clone(value),
+                    None => raw_json(field.value),
+                },
+            )
+        }
+    }
+    Ok(take words)
+}
+
+fn latest_position(h: Host, c: Conn, stream: store.StreamId) -> Result[Option[u64], String] waits {
+    runner.wire_client.send_frame(c, Latest(stream))
+    let until = Some(deadline(h))
+    loop {
+        let Some(take frame) = next_frame(h, c, until)? else {
+            return Error("Place disconnected before the stream's latest position")
+        }
+        if let LatestPosition(id, answer) = frame {
+            if id != stream {
+                return Error("Place answered for another stream")
+            }
+            return Ok(
+                match answer {
+                    Some((p, _)) => Some(p),
+                    None => None,
+                },
+            )
+        }
+    }
+}
+
+type Step = Applied | Spent | Mismatch | Lost | Unsettled
+
+fn step_of(e: Entry, outcome: runner.Outcome) -> Result[Step, String] {
+    Ok(
+        match outcome {
+            Returned(raw) => {
+                let result = view e.result
+                let failed = result.nodes[representation(result, result.root)?].op == 17
+                    && !std.list.starts_with(raw, b"\0\0\0\0")
+                if failed {
+                    Spent
+                } else {
+                    Applied
+                }
+            },
+            Failed(_) => Spent,
+            Refused(RequestMismatch) => Mismatch,
+            Refused(HistoryUnavailable) => Lost,
+            _ => Unsettled,
+        },
+    )
+}
+
+fn stopped(why: String) -> cli.render.Output {
+    cli.render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+}
+
+// Line i of the file is position i of the stream, so the stream's latest position is where an
+// unchanged file resumes.
+fn call_lines(
+    h: Host,
+    m: Manifest,
+    e: Entry,
+    text: String,
+    stream: String,
+    emit: scoped fn(String) -> bool waits,
+) -> Result[cli.render.Output, String] waits {
+    if e.recovery != Some("recovered") {
+        return Error("--each requires a recovered transaction")
+    }
+    let id = stream_id(stream)?
+    let calls = line_arguments(e, text)?
+    let c = connect(h, m, [want(e)?], None)?
+    let done = send_lines(h, c, e, calls, id, emit)
+    let _ = runner.wire_client.close(take c)
+    take done
+}
+
+fn send_lines(
+    h: Host,
+    c: Conn,
+    e: Entry,
+    calls: List[Bytes],
+    stream: store.StreamId,
+    emit: scoped fn(String) -> bool waits,
+) -> Result[cli.render.Output, String] waits {
+    let n = list.len(calls)
+    let resent = latest_position(h, c, stream)?
+    if let Some(q) = resent {
+        if q >= n {
+            return Error(
+                "the stream's latest position is \(q), past this file's \(n) lines; \(RESTORE)",
+            )
+        }
+    }
+    for i in option.unwrap_or(resent, 0) .. n {
+        let line = i + 1
+        let Some((outcome, version)) = settle(h, c, e, 0, stream, i, clone(calls[i]))? else {
+            let _ = emit("line \(line): \(LOCALLY_UNKNOWN)\n")
+            return Ok(stopped(resumes(line)))
+        }
+        let step = step_of(e, outcome)?
+        match step {
+            Mismatch => return Ok(stopped(
+                "line \(line) differs from the line that ran on this stream; \(RESTORE)",
+            )),
+            Lost => return Ok(stopped(
+                "line \(line): this stream's progress can no longer be recovered; check what committed before submitting more work",
+            )),
+            _ => (),
+        }
+        let (text, _) = fate(e, outcome, Some(version))?
+        let mut again = resent == Some(i)
+        if let Unsettled = step {
+            again = false
+        }
+        let label = if again {
+            "already ran: "
+        } else {
+            ""
+        }
+        if !emit("line \(line): \(label)\(text)\n") {
+            return Error("could not write the outcome of line \(line)")
+        }
+        match step {
+            Unsettled => return Ok(stopped(resumes(line))),
+            Spent if !again => return Ok(stopped(
+                "stopped at line \(line): positions 0 through \(i) are spent; rerunning this file resumes at line \(line + 1); to retry line \(line), submit only that line on a new stream",
+            )),
+            _ => (),
+        }
+    }
+    Ok(output("", 0))
+}
+
+fn resumes(line: u64) -> String {
+    "stopped at line \(line); rerunning this unchanged file on the same stream resumes from its latest position"
+}

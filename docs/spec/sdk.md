@@ -1337,7 +1337,7 @@ manifest over HTTPS.
 
 **One call per line (`--each`).** `--each FILE` with `--stream ID` calls a
 recovered transact entry once per line of FILE, a JSONL file. No flags follow
-ENTRY. Each line is a JSON object whose members are the entry's flags, decoded
+ENTRY. FILE is UTF-8 text of at most 1 MiB. Each line is a JSON object whose members are the entry's flags, decoded
 exactly as the flags of a single call: a string member is the flag's text as
 typed, and any other member is its JSON text, so `{"n": 7, "label": "x"}`
 gives flag `n` the text 7 and flag `label` the text x. Every line is checked
