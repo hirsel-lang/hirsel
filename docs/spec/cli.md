@@ -1447,6 +1447,9 @@ profiles. That grant approves the declared one and changes none of the others. W
 with a different one, `run` exits 1 and names the grant to pass. Any other `--grant`
 beside a manifest that declares grants is refused.
 
+`Exec=host` is a grant for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
+`run`, `test` and `deploy` refuse it, and `run` refuses a program that declares `HostExec`.
+
 With `hirsel run --json`, redirect guest stdout to file descriptor 3 and guest
 stderr to file descriptor 4: `hirsel run app --json 3>guest.out 4>guest.err`. Standard output
 carries one JSON document. `result.guest.exit` is the guest's exit code and

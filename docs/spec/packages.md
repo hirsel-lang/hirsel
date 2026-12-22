@@ -1541,7 +1541,7 @@ at run time.
 
 **Kinds.** The launch grant kinds, without parameters, are `Dir`, `Net`,
 `Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Args`, `Secret`,
-`Foreign`, `Exec`, `Cred`, `Compiler`, `Loader`, `Places`, `Seed` and `Telemetry`. `Places` and `Seed`
+`Foreign`, `Exec`, `HostExec`, `Cred`, `Compiler`, `Loader`, `Places`, `Seed` and `Telemetry`. `Places` and `Seed`
 are separate kinds: code that reads its own Place's seed reaches `Seed` and not `Places`, which
 creates and reaches class children. Loading an entry or creating a slot
 through a designated pool reaches `Loader` ([PACK-14](packing.md#pack-14-loading-and-calling-an-entry)). Checking through the explicit PACK-3
@@ -1557,7 +1557,8 @@ resolver made from one, `Net`; a clock reading or wait, `Clock`; filling bytes f
 `Random`; writing standard output or error, `Stdout` or `Stderr`; reading standard input,
 `Stdin`; reading or narrowing the environment, `Env`; a process stop or trigger, `Process`; a
 secret's sealing, keyed hash, derivation, signature or exchange, `Secret`; a credential fetch,
-`Cred`; and spawning, waiting on, signalling or narrowing a child process, `Exec`.
+`Cred`; spawning or narrowing through a launch profile, `Exec`; and starting a host command, `HostExec`.
+Waiting on or signalling a child process counts as the kind that started it.
 Optional `Until` deadlines on another operation do not add `Clock`; only explicit clock
 operations and `ProvideClock` count as `Clock`. A virtual
 provider's constructor (`Provide*`) counts as the kind it provides, though it only stands in

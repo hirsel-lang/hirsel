@@ -86,7 +86,9 @@ An `Exec` or `Foreign` parameter is granted only by the explicit approval on the
 command ([EXEC-1](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them),
 [FFI-4](foreign.md#ffi-4-the-foreign-capability)). A package, recipe or binding, an
 installation's install record, or the presence of a helper on the host adds no authority to
-it ([installed profiles](exec.md#installed-profiles)).
+it ([installed profiles](exec.md#installed-profiles)). A `HostExec` parameter is granted only by
+`Exec=host` on the build of a standalone executable whose root declares it
+([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 
 A `Handover` grant lets a dedicated process participate in its launcher's
 [live TCP handover](net.md#net-21-live-tcp-handover). It grants no address rules.

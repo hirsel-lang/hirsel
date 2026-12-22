@@ -926,6 +926,13 @@ executable is built, and the application root must declare it. A dependency can 
 `HostExec` parameter but cannot add the grant. An `Exec` declaration, an `Exec` grant or a
 missing profile never authorizes a host command, and `HostExec` never opens a profile.
 
+```sh
+hirsel build app -o tool --grant 'Exec=host'
+```
+
+The build refuses the option without the declaration, and the declaration without the option.
+The option approves that declaration and leaves the root's other grants in force.
+
 **Authority.** A host command has the whole authority of the OS user. It can use files, the
 network and services that the program's other grants exclude. EXEC-1's promises about
 descriptors, run memory and new privileges hold. Its promises about the image, the inputs
@@ -965,6 +972,32 @@ neither the working directory nor the environment. The answer holds for the whol
 opening a descriptor later does not change it.
 
 A run whose user and group IDs are all 0 launches host commands as root, as in a container.
+
+**Operations.** `core.exec` starts each command with one of three functions. Each returns the
+`Spawned` of [EXEC-3](#exec-3-spawn), whose pipes are the streams chosen as `Pipe`.
+
+```hirsel
+pub type HostStdio = Inherited | Pipe | Null
+
+pub type HostCommand {
+    args: List[Bytes],
+    inherit_env: bool,
+    set: List[(String, Bytes)],
+    remove: List[String],
+    cwd: String,
+    stdin: HostStdio,
+    stdout: HostStdio,
+    stderr: HostStdio,
+    foreground: bool
+}
+
+pub fn host_path(h: HostExec, program: String, c: HostCommand) -> Result[Spawned, ExecError] waits
+pub fn host_search(h: HostExec, program: String, c: HostCommand) -> Result[Spawned, ExecError] waits
+pub fn host_shell(h: HostExec, script: String, c: HostCommand) -> Result[Spawned, ExecError] waits
+```
+
+`args` leaves out `argv[0]`, and an empty `cwd` is the directory bound at startup. A failure the
+kernel reports is `Other(errno)`.
 
 **The launch mode is part of the call.** There are three:
 
