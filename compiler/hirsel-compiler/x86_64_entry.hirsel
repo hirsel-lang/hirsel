@@ -96,13 +96,15 @@ fn encode_native_mode(
             }
         }
     }
-    compact_edges(mut p)
+    if let Some(g) = guard {
+        compact_offsets(b, g, mut p)
+        p.blocks[1].ops = []
+        p.blocks[2].ops = []
+    }
+    tighten(mut p)
     let Some(g) = guard else {
         return encode_entry_mode(p, id, 0, false, true, closed)
     }
-    compact_offsets(b, g, mut p)
-    p.blocks[1].ops = []
-    p.blocks[2].ops = []
     let mut m = encode_entry_mode(p, id, 0, false, true, closed)?
     let mut code: Bytes = [rex(true, 0, g.arg), 0x81, modrm(3, 7, g.arg)]
     ir.put_word_le(mut code, g.limit)
@@ -415,28 +417,6 @@ fn immediate_shift(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
     Some((at, ext, ir.narrow(n + trim), ir.narrow(trim)))
 }
 
-// A literal compared once and immediately overwritten need not occupy
-// a register. Clear the result before the compare so its flags survive.
-fn immediate_compare(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
-    let machine.Imm(dst: tmp, bits: n) = ops[j] else {
-        return None
-    }
-    if n > 127 {
-        return None
-    }
-    let mut at = j + 1
-    let machine.Cmp(left: l, right: r) = ops[next_op(ops, mut at)?] else {
-        return None
-    }
-    let machine.Imm(dst: d, bits: 0) = ops[next_op(ops, mut at)?] else {
-        return None
-    }
-    if r != tmp || d != tmp || l == tmp {
-        return None
-    }
-    Some((at, l, d, ir.narrow(n)))
-}
-
 fn emit_immediate(mut a: Asm, ops: List[machine.Op], j: u64) -> Result[Option[u64], EncodeFault] {
     if let Some((end, ext, count, trim)) = immediate_shift(ops, j) {
         if count != 0 {
@@ -447,12 +427,6 @@ fn emit_immediate(mut a: Asm, ops: List[machine.Op], j: u64) -> Result[Option[u6
             reg_op(mut a, 0xC1, 5, machine.RAX)?
             byte(mut a, trim)?
         }
-        return Ok(Some(end))
-    }
-    if let Some((end, l, d, n)) = immediate_compare(ops, j) {
-        reg_op(mut a, 0x31, d, d)?
-        reg_op(mut a, 0x83, 7, l)?
-        byte(mut a, n)?
         return Ok(Some(end))
     }
     Ok(None)
@@ -523,7 +497,7 @@ fn compact_offsets(b: ir.Body, g: EarlyReturn, mut p: machine.Plan) {
         let bound = delta + int.widen::[u32, u64](max)
         if bound < upper {
             if dst == machine.RAX {
-                ir.push(mut out, machine.CmpKey(key: max))
+                ir.push(mut out, machine.CmpImm(left: dst, imm: ir.narrow(max)))
             } else {
                 // Keep the selected upper comparison in the result's home.
                 ir.push(mut out, ops[j + 4])
@@ -749,58 +723,6 @@ fn restore_start(ops: List[machine.Op], frame: u64) -> u64 {
         }
     }
     n
-}
-
-// An edge whose parallel copy vanished has no work of its own. Both
-// conditional and unconditional transfers can use the body label directly.
-fn compact_edges(mut p: machine.Plan) {
-    let first = 1 + list.len(p.body)
-    for i in 1u64 .. first {
-        let n = list.len(p.blocks[i].ops)
-        for j in 0u64 .. n {
-            let op = p.blocks[i].ops[j]
-            let target = match op {
-                machine.Branch(to: t, ..) | machine.Jump(to: t) => t,
-                _ => continue,
-            }
-            if target < first || list.len(p.blocks[target].ops) != 1 {
-                continue
-            }
-            let machine.Edge(..) = p.blocks[target].kind else {
-                continue
-            }
-            let machine.Jump(to: dest) = p.blocks[target].ops[0] else {
-                continue
-            }
-            p.blocks[i].ops[j] = match op {
-                machine.Branch(cond: c, ..) => machine.Branch(cond: c, to: dest),
-                _ => machine.Jump(to: dest),
-            }
-        }
-        if n < 2 {
-            continue
-        }
-        let machine.Branch(cond: c, to: yes) = p.blocks[i].ops[n - 2] else {
-            continue
-        }
-        let machine.Jump(to: no) = p.blocks[i].ops[n - 1] else {
-            continue
-        }
-        if yes == i + 1 && yes < first && c != machine.Overflow {
-            p.blocks[i].ops[n - 2] = machine.Branch(cond: opposite(c), to: no)
-            p.blocks[i].ops[n - 1] = machine.Jump(to: yes)
-        }
-    }
-    for i in first .. list.len(p.blocks) {
-        let machine.Edge(..) = p.blocks[i].kind else {
-            break
-        }
-        if list.len(p.blocks[i].ops) == 1 {
-            if let machine.Jump(..) = p.blocks[i].ops[0] {
-                p.blocks[i].ops = []
-            }
-        }
-    }
 }
 
 // One side of a word copy: a frame slot, or the word at `offset` from the
@@ -1150,7 +1072,7 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
         machine.Prefetch(addr: r) => (reg_bit(r), 0),
         machine.Wide(..) => (rax | rdx | r10, rax | rdx),
         machine.Shift(dst: d, ..) => (reg_bit(d) | reg_bit(machine.RCX), reg_bit(d)),
-        machine.ShiftImm(dst: d, ..) => (reg_bit(d), reg_bit(d)),
+        machine.ShiftImm(dst: d, ..) | machine.ArithImm(dst: d, ..) => (reg_bit(d), reg_bit(d)),
         machine.Float(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
         machine.FloatFlags(left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), 0),
         machine.Simd(dst: d, left: l, right: r, ..) => (reg_bit(l) | reg_bit(r), reg_bit(d)),
@@ -1166,7 +1088,7 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
             rax | r10 | r11 | loc_bit(o0) | loc_bit(o1),
         ),
         machine.Cmp(left: l, right: r) => (reg_bit(l) | reg_bit(r), 0),
-        machine.CmpKey(..) => (rax, 0),
+        machine.CmpImm(left: l, ..) => (reg_bit(l), 0),
         machine.Test(r) => (reg_bit(r), 0),
         machine.Select(dst: d, src: s, ..) => (reg_bit(d) | reg_bit(s), reg_bit(d)),
         machine.Load(dst: d) => (
@@ -1242,6 +1164,38 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
     }
 }
 
+fn entry_live(ins: List[u64], t: u64) -> u64 {
+    if t < list.len(ins) {
+        ins[t]
+    } else {
+        ALL_REGS
+    }
+}
+
+// The registers live before op `j`, given those live after it.
+fn live_before(
+    p: machine.Plan,
+    ins: List[u64],
+    ops: List[machine.Op],
+    j: u64,
+    live: u64,
+) -> u64 {
+    match ops[j] {
+        machine.Jump(to: t) => entry_live(ins, t),
+        machine.Branch(to: t, ..) => live | entry_live(ins, t),
+        machine.TaskGuard(to: t, ..) => {
+            let (used, defs) = reg_effect(p, ops, j)
+            ((live | entry_live(ins, t)) & ~defs) | used
+        }
+        machine.Ret => ALL_REGS,
+        machine.Trap => 0,
+        _ => {
+            let (used, defs) = reg_effect(p, ops, j)
+            (live & ~defs) | used
+        }
+    }
+}
+
 // The registers live before op `k` of block `i`, given each block's live-in set.
 fn live_at(p: machine.Plan, ins: List[u64], i: u64, k: u64) -> u64 {
     let ops = view p.blocks[i].ops
@@ -1249,44 +1203,7 @@ fn live_at(p: machine.Plan, ins: List[u64], i: u64, k: u64) -> u64 {
     let mut j = list.len(ops)
     while j > k {
         j -= 1
-        match ops[j] {
-            machine.Jump(to: t) => {
-                live = if t < list.len(ins) {
-                    ins[t]
-                } else {
-                    ALL_REGS
-                }
-            }
-            machine.Branch(to: t, ..) => {
-                live = live
-                    | (
-                        if t < list.len(ins) {
-                            ins[t]
-                        } else {
-                            ALL_REGS
-                        }
-                    )
-            }
-            machine.TaskGuard(to: t, ..) => {
-                let fail_live = if t < list.len(ins) {
-                    ins[t]
-                } else {
-                    ALL_REGS
-                }
-                let (used, defs) = reg_effect(p, ops, j)
-                live = ((live | fail_live) & ~defs) | used
-            }
-            machine.Ret => {
-                live = ALL_REGS
-            }
-            machine.Trap => {
-                live = 0
-            }
-            _ => {
-                let (used, defs) = reg_effect(p, ops, j)
-                live = (live & ~defs) | used
-            }
-        }
+        live = live_before(p, ins, ops, j, live)
     }
     live
 }
@@ -1474,7 +1391,10 @@ fn overwritten(p: machine.Plan, ops: List[machine.Op], end: u64, mask: u64) -> b
             machine.Move(..)
                 | machine.Imm(..)
                 | machine.Arith(..)
+                | machine.ArithImm(..)
                 | machine.Cmp(..)
+                | machine.CmpImm(..)
+                | machine.Test(..)
                 | machine.ShiftImm(..) => {}
             _ => return false,
         }
@@ -1744,7 +1664,7 @@ fn copy_loop(mut a: Asm, run: CopyRun, live: u64) -> Result[Option[bool], Encode
                 } else {
                     0
                 },
-                amount,
+                ir.narrow(amount),
             )?
         }
     }
@@ -1941,57 +1861,6 @@ fn load_at(ops: List[machine.Op], k: u64) -> Option[(u8, u64, Option[u8])] {
         }
         _ => None,
     }
-}
-
-fn dead_imm(p: machine.Plan, ops: List[machine.Op], j: u64, pops: u64) -> bool {
-    let machine.Imm(dst: d, ..) = ops[j] else {
-        return false
-    }
-    let bit = reg_bit(d)
-    let mut k = past(ops, j + 1)
-    let mut steps = 0u64
-    while k < list.len(ops) && k < pops && steps < 16 {
-        steps += 1
-        match ops[k] {
-            machine.Move(..)
-                | machine.Imm(..)
-                | machine.Arith(..)
-                | machine.Shift(..)
-                | machine.ShiftImm(..)
-                | machine.Lea(..)
-                | machine.Field(..)
-                | machine.Cmp(..)
-                | machine.CmpKey(..)
-                | machine.Test(..)
-                | machine.Load(..)
-                | machine.Store(..)
-                | machine.LoadNarrow(..)
-                | machine.StoreNarrow(..)
-                | machine.Float(..)
-                | machine.FloatFlags(..)
-                | machine.Select(..)
-                | machine.BitCount(..)
-                | machine.Wide(..) => {
-                let (reads, writes) = reg_effect(p, ops, k)
-                if reads & bit != 0 {
-                    return false
-                }
-                if writes & bit != 0 {
-                    return true
-                }
-            }
-            machine.Ret => return d == machine.RCX
-                || d == machine.RSI
-                || d == machine.RDI
-                || d == machine.R8
-                || d == machine.R9
-                || d == machine.R10
-                || d == machine.R11,
-            _ => return false,
-        }
-        k = past(ops, k + 1)
-    }
-    false
 }
 
 // The register and end of a load from op `j` that a later operation overwrites before

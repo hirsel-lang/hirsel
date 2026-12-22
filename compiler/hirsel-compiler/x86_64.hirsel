@@ -332,9 +332,10 @@ fn flags_dead(ops: List[machine.Op], after: u64) -> bool {
         match ops[k] {
             machine.Select(..) | machine.Branch(..) => return false,
             machine.Cmp(..)
-                | machine.CmpKey(..)
+                | machine.CmpImm(..)
                 | machine.Test(..)
                 | machine.Arith(..)
+                | machine.ArithImm(..)
                 | machine.BitCount(..)
                 | machine.Wide(..)
                 | machine.Shift(..)
@@ -379,7 +380,7 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.Field(..)
                     | machine.Lea(..)
                     | machine.Cmp(..)
-                    | machine.CmpKey(..)
+                    | machine.CmpImm(..)
                     | machine.Test(..)
                     | machine.Charge
                     | machine.Branch(..)
@@ -388,6 +389,7 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                 machine.Move(dst: machine.Reg(d), ..)
                     | machine.Imm(dst: d, ..)
                     | machine.Arith(dst: d, ..)
+                    | machine.ArithImm(dst: d, ..)
                     | machine.Shift(dst: d, ..)
                     | machine.ShiftImm(dst: d, ..)
                     | machine.Float(dst: d, ..)
@@ -441,7 +443,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         },
         machine.Field(..) => 0,
         machine.Load(..) | machine.Store(..) => 8,
-        machine.CmpKey(key: key) => if key <= 127 {
+        machine.CmpImm(imm: n, ..) | machine.ArithImm(imm: n, ..) => if short_imm(n) {
             4
         } else {
             7
@@ -1166,6 +1168,30 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             byte(mut a, 0xAF)?
             byte(mut a, modrm(3, d, s))?
         }
+        machine.ArithImm(op: machine.Mul, dst: d, imm: n) => {
+            start(mut a)
+            byte(mut a, rex(true, d, d))?
+            byte(
+                mut a,
+                if short_imm(n) {
+                    0x6B
+                } else {
+                    0x69
+                },
+            )?
+            byte(mut a, modrm(3, d, d))?
+            immediate(mut a, n)?
+        }
+        machine.ArithImm(op: ao, dst: d, imm: n) => {
+            let group = match ao {
+                machine.Or => 1u8,
+                machine.And => 4,
+                machine.Sub => 5,
+                machine.Xor => 6,
+                _ => 0,
+            }
+            adjust(mut a, d, group, n)?
+        }
         machine.Arith(op: machine.And, dst: d, src: s) => reg_op(mut a, 0x21, s, d)?,
         machine.Arith(op: machine.Or, dst: d, src: s) => reg_op(mut a, 0x09, s, d)?,
         machine.Arith(op: machine.Xor, dst: d, src: s) => reg_op(mut a, 0x31, s, d)?,
@@ -1280,27 +1306,7 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
         ) => swizzle16_insns(mut a, at, out0, out1, t0, t1, i0, i1)?,
         machine.Field(..) => return Error(Shape(block: at.block, op: at.op)),
         machine.Cmp(left: l, right: r) => reg_op(mut a, 0x39, r, l)?,
-        machine.CmpKey(key: key) => {
-            if key > 2147483647 {
-                return Error(Shape(block: at.block, op: at.op))
-            }
-            start(mut a)
-            byte(mut a, 0x48)?
-            byte(
-                mut a,
-                if key <= 127 {
-                    0x83
-                } else {
-                    0x81
-                },
-            )?
-            byte(mut a, 0xF8)?
-            if key <= 127 {
-                byte(mut a, ir.narrow(key))?
-            } else {
-                le32(mut a, key)?
-            }
-        }
+        machine.CmpImm(left: l, imm: n) => adjust(mut a, l, 7, n)?,
         machine.Select(cond: c, dst: d, src: s) => {
             start(mut a)
             byte(mut a, rex(true, d, s))?
@@ -1694,24 +1700,34 @@ fn indexed_op(mut a: Asm, opcode: u8, reg: u8, index: u8, d: i64) -> Result[(), 
     le32(mut a, bits)
 }
 
-// `add` (group 0) or `sub` (group 5) of `amount` to register `r`.
-fn adjust(mut a: Asm, r: u8, group: u8, amount: u32) -> Result[(), EncodeFault] {
+fn short_imm(n: i32) -> bool {
+    n >= -128 && n <= 127
+}
+
+fn immediate(mut a: Asm, n: i32) -> Result[(), EncodeFault] {
+    if short_imm(n) {
+        let b: i8 = ir.narrow(n)
+        byte(mut a, int.truncate(b))
+    } else {
+        le32(mut a, int.truncate(n))
+    }
+}
+
+// `add`, `or`, `and`, `sub`, `xor` or `cmp` (groups 0, 1, 4, 5, 6 and 7) of register `r`
+// and the sign-extended `n`.
+fn adjust(mut a: Asm, r: u8, group: u8, n: i32) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, rex(true, 0, r))?
     byte(
         mut a,
-        if amount <= 127 {
+        if short_imm(n) {
             0x83
         } else {
             0x81
         },
     )?
     byte(mut a, modrm(3, group, r))?
-    if amount <= 127 {
-        byte(mut a, ir.narrow(amount))
-    } else {
-        le32(mut a, amount)
-    }
+    immediate(mut a, n)
 }
 
 // The member of function `id` at body revision `revision`.
@@ -1802,6 +1818,22 @@ fn encode_entry_mode(
         }
         ir.push(mut prefix_max, running_max)
     }
+    // The first block from each on that has instructions.
+    let mut filled: List[u64] = ir.empty_list()
+    ir.fill(mut filled, list.len(p.blocks) + 1, list.len(p.blocks))
+    let mut back = list.len(p.blocks)
+    while back > 0 {
+        back -= 1
+        let mut size = 0u64
+        for o in view p.blocks[back].ops {
+            size += op_max_bytes(o)
+        }
+        filled[back] = if size == 0 {
+            filled[back + 1]
+        } else {
+            back
+        }
+    }
     let mut gathered = false
     let mut facts = SlotFacts(reads: map.new(), addressed: false)
     for i in 0u64 .. list.len(p.blocks) {
@@ -1871,11 +1903,6 @@ fn encode_entry_mode(
                     }
                     copied = None
                     resume = end
-                    zero = None
-                    continue
-                }
-                if native && dead_imm(p, blk.ops, j, pops) {
-                    copied = None
                     zero = None
                     continue
                 }
@@ -2220,7 +2247,7 @@ fn encode_entry_mode(
                     if to > i
                         && to < list.len(p.blocks)
                         && j + 1 == list.len(blk.ops)
-                        && prefix_max[to] == prefix_max[i + 1] {
+                        && to <= filled[i + 1] {
                         // A shared failure stub need not be physically adjacent.
                         if failure_key(p, p.blocks[to]) == None {
                             continue
