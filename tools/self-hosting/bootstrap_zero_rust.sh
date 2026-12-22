@@ -28,10 +28,19 @@ HDATA
         (cd "$scratch" && "$seed" lock project --offline &&
             "$seed" run project --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
     fi
+    shell=()
+    if [[ $(uname -sm) == "Linux x86_64" ]]; then
+        # The reader runs this checkout's CLI, which can call host operations that
+        # the seed's launcher lacks, so link the launcher from this checkout.
+        (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed" &&
+            HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 target/launcher)
+        launcher=target/launcher/linux-x86_64
+        shell=(--launcher-shell "$launcher" "$(sha256sum "$scratch/$launcher" | cut -d' ' -f1)")
+    fi
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
-    (cd "$scratch" && "$seed" self-host stage --no-refresh-units --out target/reader)
+    (cd "$scratch" && "$seed" self-host stage --no-refresh-units --out target/reader ${shell[@]+"${shell[@]}"})
     mv "$scratch/target/reader" "$out"
     exit
 fi
