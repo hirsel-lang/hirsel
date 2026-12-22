@@ -742,8 +742,9 @@ may name any directory you can write.
 
 The compiler always applies its
 optimizations in development and release builds, and there is no optimization level to choose. `--release` selects a
-separate cache identity. It does not change code generation or the linker, or
-require an explicit root limit.
+separate cache identity and omits the frame of a leaf that cannot fail, calls nothing and uses
+no stack ([PACK-9](packing.md#pack-9-frame-information-and-the-pc-table)). It changes no other
+code, does not change the linker and does not require an explicit root limit.
 
 `hirsel build` emits an executable by default (`--emit exe`). To publish a
 recipe, use `--emit recipe --code-store DIR` without `-o`. Assembly with

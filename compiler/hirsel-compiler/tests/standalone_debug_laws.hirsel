@@ -145,7 +145,7 @@ fn sd_section(image: Bytes, want: String) -> Option[(u64, u64, u64)] {
 fn sd_compile(
     target: member.Target,
 ) -> Result[(Bytes, Bytes, u64, u64, standalone.ImageDebug), ()] {
-    let (take image, take shell, take d) = sd_image(target, SD_SOURCE)?
+    let (take image, take shell, take d) = sd_image(target, SD_SOURCE, false)?
     let mut twice: Option[(u64, u64)] = None
     for f in d.functions {
         if f.name == "/guest/twice" {
@@ -163,6 +163,7 @@ fn sd_compile(
 fn sd_image(
     target: member.Target,
     text: String,
+    omit_frames: bool,
 ) -> Result[(Bytes, Bytes, standalone.ImageDebug), ()] {
     let shell = sd_noted_shell(target)
     let Ok(read) = standalone.read_shell(target, shell) else {
@@ -182,10 +183,12 @@ fn sd_image(
         return Error(())
     }
     let mut s = native.session()
+    s.omit_frames = omit_frames
     let Ok(take image) = standalone.compile_standalone(mut s, m, c, [], shell, pin) else {
         return Error(())
     }
     let mut again = native.session()
+    again.omit_frames = omit_frames
     assert(standalone.compile_standalone(mut again, m, c, [], shell, pin) == Ok(clone(image)))
     let Some(link) = native.checked_link(s) else {
         return Error(())
@@ -512,31 +515,17 @@ fn sd_cfa_run(
 fn direct_frame_description_tracks_the_standard_frame() -> Result[(), ()] {
     // The registers of the stack, frame and return address, with their CFA at entry.
     sd_frame_law(member.X86_64Linux, 1, 7, 6, 16, 8, [1, 4], 1, [0xC9u8, 0xC3])?
-    sd_frame_law(
-        member.Aarch64Linux,
-        4,
-        31,
-        29,
-        30,
-        0,
-        [4, 8],
-        4,
-        sd_arm_exit(),
-    )
+    sd_frame_law(member.Aarch64Linux, 4, 31, 29, 30, 0, [4, 8], 4, sd_arm_exit())
 }
 
-fn sd_frame_law(
-    target: member.Target,
+// The file offset of the function at `start .. start + len` of the text, with the bounds of its
+// common entry's rules, their data alignment, and the bounds of its own rules.
+fn sd_frame(
+    image: Bytes,
+    start: u64,
+    len: u64,
     unit: u64,
-    stack: u64,
-    frame: u64,
-    link: u64,
-    entry: i64,
-    prologue: List[u64],
-    popped: u64,
-    exit: Bytes,
-) -> Result[(), ()] {
-    let (image, _, start, len, _) = sd_compile(target)?
+) -> Result[(u64, (u64, u64, i64), (u64, u64)), ()] {
     let Some((text, off, _)) = sd_section(image, ".text.hirsel") else {
         return Error(())
     }
@@ -584,10 +573,23 @@ fn sd_frame_law(
     let Some((fi, fe)) = fde else {
         return Error(())
     }
-    sd_rules(
-        image, off + start, len, (ci, ce, data_align), (fi, fe), unit, stack, frame, link, entry,
-        prologue, popped, exit,
-    )
+    Ok((off + start, (ci, ce, data_align), (fi, fe)))
+}
+
+fn sd_frame_law(
+    target: member.Target,
+    unit: u64,
+    stack: u64,
+    frame: u64,
+    link: u64,
+    entry: i64,
+    prologue: List[u64],
+    popped: u64,
+    exit: Bytes,
+) -> Result[(), ()] {
+    let (image, _, start, len, _) = sd_compile(target)?
+    let (code, cie, fde) = sd_frame(image, start, len, unit)?
+    sd_rules(image, code, len, cie, fde, unit, stack, frame, link, entry, prologue, popped, exit)
     Ok(())
 }
 
@@ -629,7 +631,6 @@ fn sd_rules(
     }
 }
 
-
 fn sd_arm_exit() -> Bytes {
     b"\xfd\x7b\xc1\xa8\xc0\x03\x5f\xd6"
 }
@@ -638,7 +639,10 @@ fn sd_arm_exit() -> Bytes {
 // difference between the program's first symbol and the section.
 @test
 fn darwin_object_describes_its_frames() -> Result[(), ()] {
-    let (m, c) = st_check_source(
+    let (
+        m,
+        c,
+    ) = st_check_source(
         "fn twice(x: i64) -> i64 { return x + x }\npub fn main() -> Result[(), Exit] {\n    let _ = twice(3)\n    Ok(())\n}\n",
     )?
     let tbd = darwin_tbd("")
@@ -692,7 +696,9 @@ fn darwin_object_describes_its_frames() -> Result[(), ()] {
             assert(list.slice(image, here + 8, here + 12) == b"\x01zR\x00")
             let (code_align, a1) = sd_uleb(image, here + 12)
             let (data_align, a2) = sd_sleb(image, a1)
-            assert(code_align == 4 && image[a2] == 30 && image[a2 + 1] == 1 && image[a2 + 2] == 0x10)
+            assert(
+                code_align == 4 && image[a2] == 30 && image[a2 + 1] == 1 && image[a2 + 2] == 0x10,
+            )
             cie = (a2 + 3, next, data_align)
         } else {
             // The pair subtracts the first symbol's address from the second's.
@@ -703,9 +709,19 @@ fn darwin_object_describes_its_frames() -> Result[(), ()] {
                 if sd_word(image, r, 4) == at + 8 {
                     let less = sd_word(image, r + 4, 4)
                     let more = sd_word(image, r + 12, 4)
-                    assert(sd_word(image, r + 8, 4) == at + 8 && less >> 24 == 0x1e && more >> 24 == 0x0e)
-                    pc = int.wrapping_add(pc, sd_word(image, symbols + 16 * (more & 0xffffff) + 8, 8))
-                    pc = int.wrapping_sub(pc, sd_word(image, symbols + 16 * (less & 0xffffff) + 8, 8))
+                    assert(
+                        sd_word(image, r + 8, 4) == at + 8
+                            && less >> 24 == 0x1e
+                            && more >> 24 == 0x0e,
+                    )
+                    pc = int.wrapping_add(
+                        pc,
+                        sd_word(image, symbols + 16 * (more & 0xffffff) + 8, 8),
+                    )
+                    pc = int.wrapping_sub(
+                        pc,
+                        sd_word(image, symbols + 16 * (less & 0xffffff) + 8, 8),
+                    )
                     pairs += 1
                 }
             }
@@ -1141,7 +1157,7 @@ fn embedded_calls_keep_their_own_lines_and_name_the_call() -> Result[(), ()] {
         #|    Ok(())
         #|}
         #|
-    let (image, _, _) = sd_image(member.X86_64Linux, src)?
+    let (image, _, _) = sd_image(member.X86_64Linux, src, false)?
     let entries = sd_entries(image)?
     let mut inside: List[(u64, u64)] = []
     let mut whole = (0u64, 0u64)

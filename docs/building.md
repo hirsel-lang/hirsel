@@ -1,7 +1,7 @@
 # Building and running Hirsel programs
 
-The compiler always applies its optimizations, so development and release
-builds run the same code. See the [language specification](spec/index.md)
+The compiler always applies its optimizations. Release builds differ only in
+omitting the frames of the smallest leaf functions. See the [language specification](spec/index.md)
 for language and capability rules.
 
 ## The installation
@@ -195,8 +195,9 @@ version. [Workspace resolution](spec/packages.md#5-resolution)
 
 `hirsel build DIR -o OUT` builds a native executable from the definitions that
 `main` reaches. `hirsel run DIR [-- arguments...]` builds and runs it.
-Use `--release` for a separate cache identity. It leaves code generation
-unchanged. You can omit the root limit in either profile. To set a budget
+Use `--release` for a separate cache identity. It also omits the stack frame of a
+leaf function that cannot fail, calls nothing and uses no stack. Profilers and debuggers
+unwind through such a leaf with its call frame information. You can omit the root limit in either profile. To set a budget
 on a source build, pass `--set build.root_limit=BYTES` or specify it in the
 manifest. The command line wins when both are set. A limit below the entry charge fails with `build root limit below entry charge`.
 

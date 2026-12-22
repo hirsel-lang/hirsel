@@ -12,7 +12,9 @@ engines.
 The compiler describes the frame of every compiled function that keeps the standard frame:
 `.eh_frame` records in x86-64 and AArch64 ELF executables, and `__TEXT,__eh_frame`
 records in the arm64 macOS object it hands to the linker. Each record holds from the
-first instruction to the last, including the prologue and every return. The process entry
+first instruction to the last, including the prologue and every return. A `--release` leaf
+without a frame has a record too: its caller's frame is intact and its return address is in
+`[rsp]` or `lr` throughout. The process entry
 marks its return address undefined, so an unwinder stops there. A routine with any other
 frame shape has no record.
 

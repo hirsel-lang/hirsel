@@ -161,7 +161,7 @@ Every gap, empty slot and tail byte must be zero, and the last section ends the 
 
 | # | section | loaded | contents |
 |---:|---|---|---|
-| 0 | `text` | text band | machine code; frame pointers always kept |
+| 0 | `text` | text band | machine code; frame pointers kept except in `--release` frameless leaves (PACK-9) |
 | 1 | `data` | data band | import slots, literals, function and task descriptors, drop recipes, replay indexes, site pool words |
 | 2 | `imports` | bound | import records |
 | 3 | `text_fixups` | applied | fixup records whose site is in `text`, partitioned by text block |
@@ -928,7 +928,14 @@ classes. The concrete host binds row addresses when it loads the module.
 
 ## PACK-9: Frame information and the PC table
 
-1. **Frame pointers** are kept in all loaded code.
+1. **Frame pointers** are kept in all loaded code, with one exception. A `--release` build
+   gives no frame to a leaf proven to need none: it makes no call, has no check, trap or
+   other failure, cannot suspend or be cancelled, and has no spill or other stack slot. Such
+   a leaf leaves the caller's frame intact: it never writes the stack pointer or the frame
+   pointer (`rbp`, or `x29`), and its return address stays in `[rsp]` on x86-64 and in `lr`
+   (`x30`) on AArch64 from its first instruction to its return. An unwinder finds its caller
+   through CFI, where its FDE adds nothing to the CIE's initial rules. Every other function,
+   and every function of a build without `--release`, opens and closes the full frame.
 2. **CFI is not resident.** A module's `cfi` section holds DWARF call frame information
    whose code addresses are offsets into `text`, with one CIE per module and one FDE per
    span. It stays in the content store. The loader does not read it and registers nothing

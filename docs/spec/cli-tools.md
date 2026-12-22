@@ -554,8 +554,8 @@ approves: the command exits 1 with `missing --grant KIND`, naming the first one.
 
 ### Test engines
 
-Native tests run the same code in both profiles. `--release` selects a separate
-cache identity.
+Native tests run the same code in both profiles and keep every frame pointer. `--release`
+selects a separate cache identity.
 
 Use `--laws` to observe settled law outcomes without a tape. `hirsel test` refuses
 `--replay` with `--replay requires a target shell with recording and sealed replay`.
