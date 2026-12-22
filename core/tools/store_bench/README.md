@@ -5,8 +5,8 @@ Prepares the Store and std.omap bench binaries that `hirsel-perf` samples for th
 
 ```text
 store_bench memory --host DIR [--profile dev|release]... [--store-source FILE]
-store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE --cc LINKER]
-store_bench read   --host DIR [--profile dev|release]... [--runtime ARCHIVE --cc LINKER]
+store_bench disk   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
+store_bench read   --host DIR [--profile dev|release]... [--runtime ARCHIVE]
 store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--benchmarks DIR]
 ```
 
@@ -14,7 +14,7 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
   `store@1/bench/main`). `--store-source` freezes another `store.hirsel` in its place.
 - `disk` builds R4-R8, RB and BL15 with `disk_bench.hirsel` appended to the store module and the
   store's test sources as ordinary sources (entry `store@1/store/disk_bench_main`).
-  `--runtime` with `--cc` builds the allocation-counting `hirsel-<profile>-allocations`.
+  `--runtime` builds the allocation-counting `hirsel-<profile>-allocations`.
 - `read` builds the `store/read/` rows with `read_bench.hirsel` appended to the store module
   and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
   versioned workload (`fetch-many/v1`, `membership/v1`, `long-key/v1`, `checkpoint-cache/v1`,
