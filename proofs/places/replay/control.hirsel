@@ -1,0 +1,423 @@
+// The control record of one Place namespace as tables of a Store: the protocol of
+// ../Places.tla and ../Places/Model.lean, executed. Every act is one transaction.
+
+/// A row of one namespace generation. Rows of an earlier generation are never read again.
+pub type Id: codec + key + send {
+    gen: u64,
+    index: u64,
+}
+
+pub type Phase: codec + key + send = Pending | Live | Retired
+
+pub type Entry: codec + key + send {
+    key: u64,
+    seed: u64,
+    room: u64,
+    op: u64,
+    grant: u64,
+    phase: Phase,
+    erased: bool,
+}
+
+pub type Request: codec + key + send {
+    gen: u64,
+    op: u64,
+    grant: u64,
+    key: u64,
+    seed: u64,
+    room: u64,
+    fork: bool,
+}
+
+pub type Outcome: codec + key + send = Born(u64) | Clashed | Full
+
+pub type Receipt: codec + key + send {
+    request: Request,
+    outcome: Outcome,
+}
+
+pub type Standing: codec + key + send = On | Closing | Off
+
+/// A budget: one grant, or the tenant that every grant is charged to.
+pub type Account: codec + key + send {
+    /// The accounts a birth under this grant is charged to: itself, its issuers, the tenant.
+    chain: List[u64],
+    limit: u64,
+    used: u64,
+    standing: Standing,
+}
+
+type Head: codec + key + send {
+    gen: u64,
+    /// Raised by every tenure and every withdrawal. A launcher never honours an older one.
+    fence: u64,
+    births: u64,
+    accounts: u64,
+}
+
+pub type Act: key + send =
+    Ensure(Request)
+    | Settle(Id)
+    | Retire(Id)
+    | Erase(Id)
+    /// A grant issued under another: the operation, the issuer and the budget.
+    | Delegate(u64, u64, u64)
+    | Withdraw(u64)
+    | Conclude(u64)
+
+pub type Reply: key + send =
+    Created(Id)
+    | Waiting(Id)
+    | Granted(u64)
+    | Conflict
+    | Exhausted
+    | Denied
+    | Gone
+    | Misused
+    | Done
+
+pub type Tables {
+    head: store.Cell[Head],
+    entries: store.Table[Id, Entry],
+    accounts: store.Table[Id, Account],
+    bound: store.Table[Id, u64],
+    /// A delegation's operation and the grant it made.
+    delegated: store.Table[Id, u64],
+    receipts: store.Table[Id, Receipt],
+}
+
+pub type Record: key + send {
+    gen: u64,
+    entries: List[Entry],
+    accounts: List[Account],
+    receipts: List[Option[Outcome]],
+}
+
+pub fn declare(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let head = store.declare_cell(mut d, "places.head", std.codec.of::[Head]())?
+    let entries = store.declare_table_with(
+        mut d,
+        "places.entries",
+        std.codec.key_of::[Id](),
+        std.codec.of::[Entry](),
+    )?
+    let accounts = store.declare_table_with(
+        mut d,
+        "places.accounts",
+        std.codec.key_of::[Id](),
+        std.codec.of::[Account](),
+    )?
+    let bound = store.declare_table_with(
+        mut d,
+        "places.bound",
+        std.codec.key_of::[Id](),
+        std.codec.of::[u64](),
+    )?
+    let delegated = store.declare_table_with(
+        mut d,
+        "places.delegated",
+        std.codec.key_of::[Id](),
+        std.codec.of::[u64](),
+    )?
+    let receipts = store.declare_table_with(
+        mut d,
+        "places.receipts",
+        std.codec.key_of::[Id](),
+        std.codec.of::[Receipt](),
+    )?
+    Ok(Tables(
+        head: take head,
+        entries: store.finish(mut d, take entries)?,
+        accounts: store.finish(mut d, take accounts)?,
+        bound: store.finish(mut d, take bound)?,
+        delegated: store.finish(mut d, take delegated)?,
+        receipts: store.finish(mut d, take receipts)?,
+    ))
+}
+
+/// Starts a tenure of generation `gen`. A Store that holds an earlier generation, as a copied or
+/// restored one does, starts it empty with these budgets.
+pub fn adopt(
+    mut tx: store.Tx,
+    t: Tables,
+    gen: u64,
+    accounts: List[Account],
+) -> Result[(), store.Error] {
+    let mut fence = 1u64
+    if let Some(take found) = store.cell_fetch(tx, t.head)? {
+        let mut head = take found
+        head.fence += 1
+        if head.gen == gen {
+            return store.cell_set(mut tx, t.head, take head)
+        }
+        assert(head.gen < gen)
+        fence = head.fence
+    }
+    for i in 0 .. list.len(accounts) {
+        store.put(mut tx, t.accounts, Id(gen, index: i + 1), clone(accounts[i]))?
+    }
+    store.cell_set(mut tx, t.head, Head(gen, fence, births: 0, accounts: list.len(accounts)))
+}
+
+fn must[T](take x: Option[T], why: String) -> T {
+    match take x {
+        Some(take v) => take v,
+        None => fail(why),
+    }
+}
+
+fn head_of(tx: store.Tx, t: Tables) -> Result[Head, store.Error] {
+    Ok(must(store.cell_fetch(tx, t.head)?, "no namespace generation"))
+}
+
+fn account(tx: store.Tx, t: Tables, at: Id) -> Result[Account, store.Error] {
+    Ok(must(store.fetch(tx, t.accounts, at)?, "no such account"))
+}
+
+fn meaning(at: Id, phase: Phase) -> Reply {
+    match phase {
+        Pending => Waiting(at),
+        Live => Created(at),
+        Retired => Gone,
+    }
+}
+
+fn recorded(tx: store.Tx, t: Tables, r: Request, seen: Receipt) -> Result[Reply, store.Error] {
+    if seen.request != r {
+        return Ok(Misused)
+    }
+    match seen.outcome {
+        Clashed => Ok(Conflict),
+        Full => Ok(Exhausted),
+        Born(index) => {
+            let at = Id(gen: r.gen, index)
+            let entry = must(store.fetch(tx, t.entries, at)?, "a receipt names no birth")
+            Ok(meaning(at, entry.phase))
+        },
+    }
+}
+
+fn settle_receipt(
+    mut tx: store.Tx,
+    t: Tables,
+    r: Request,
+    outcome: Outcome,
+) -> Result[(), store.Error] {
+    store.put(
+        mut tx,
+        t.receipts,
+        Id(gen: r.gen, index: r.op),
+        Receipt(request: clone(r), outcome: clone(outcome)),
+    )
+}
+
+fn ensure(mut tx: store.Tx, t: Tables, r: Request) -> Result[Reply, store.Error] {
+    let mut head = head_of(tx, t)?
+    if r.gen != head.gen {
+        return Ok(Gone)
+    }
+    if let Some(seen) = store.fetch(tx, t.receipts, Id(gen: r.gen, index: r.op))? {
+        return recorded(tx, t, r, seen)
+    }
+    let grant = account(tx, t, Id(gen: r.gen, index: r.grant))?
+    if grant.standing != On {
+        return Ok(Denied)
+    }
+    if let Some(index) = store.fetch(tx, t.bound, Id(gen: r.gen, index: r.key))? {
+        let at = Id(gen: r.gen, index)
+        let entry = must(store.fetch(tx, t.entries, at)?, "a key names no birth")
+        if entry.seed != r.seed || entry.room != r.room {
+            settle_receipt(mut tx, t, r, Clashed)?
+            return Ok(Conflict)
+        }
+        settle_receipt(mut tx, t, r, Born(index))?
+        return Ok(meaning(at, entry.phase))
+    }
+    for a in grant.chain {
+        let budget = account(tx, t, Id(gen: r.gen, index: a))?
+        if budget.used >= budget.limit {
+            settle_receipt(mut tx, t, r, Full)?
+            return Ok(Exhausted)
+        }
+    }
+    charge(mut tx, t, r.gen, grant.chain, true)?
+    head.births += 1
+    let at = Id(gen: r.gen, index: head.births)
+    let phase = if r.fork {
+        Pending
+    } else {
+        Live
+    }
+    store.put(
+        mut tx,
+        t.entries,
+        at,
+        Entry(
+            key: r.key,
+            seed: r.seed,
+            room: r.room,
+            op: r.op,
+            grant: r.grant,
+            phase: clone(phase),
+            erased: false,
+        ),
+    )?
+    store.put(mut tx, t.bound, Id(gen: r.gen, index: r.key), at.index)?
+    settle_receipt(mut tx, t, r, Born(at.index))?
+    store.cell_set(mut tx, t.head, take head)?
+    Ok(meaning(at, phase))
+}
+
+fn charge(
+    mut tx: store.Tx,
+    t: Tables,
+    gen: u64,
+    chain: List[u64],
+    debit: bool,
+) -> Result[(), store.Error] {
+    for a in chain {
+        let at = Id(gen, index: a)
+        let mut budget = account(tx, t, at)?
+        if debit {
+            budget.used += 1
+        } else {
+            budget.used -= 1
+        }
+        store.put(mut tx, t.accounts, at, take budget)?
+    }
+    Ok(())
+}
+
+fn delegate(
+    mut tx: store.Tx,
+    t: Tables,
+    op: u64,
+    issuer: u64,
+    limit: u64,
+) -> Result[Reply, store.Error] {
+    let mut head = head_of(tx, t)?
+    let request = Id(gen: head.gen, index: op)
+    if let Some(grant) = store.fetch(tx, t.delegated, request)? {
+        return Ok(Granted(grant))
+    }
+    let from = account(tx, t, Id(gen: head.gen, index: issuer))?
+    if from.standing != On || limit > from.limit {
+        return Ok(Denied)
+    }
+    head.accounts += 1
+    let grant = head.accounts
+    let mut chain: List[u64] = [grant]
+    list.append(mut chain, from.chain)
+    store.put(
+        mut tx,
+        t.accounts,
+        Id(gen: head.gen, index: grant),
+        Account(chain, limit, used: 0, standing: On),
+    )?
+    store.put(mut tx, t.delegated, request, grant)?
+    store.cell_set(mut tx, t.head, take head)?
+    Ok(Granted(grant))
+}
+
+/// Moves the grant and everything delegated from it on, and nothing beside them.
+fn withdraw(
+    mut tx: store.Tx,
+    t: Tables,
+    grant: u64,
+    from: Standing,
+    to: Standing,
+) -> Result[Reply, store.Error] {
+    let head = head_of(tx, t)?
+    for i in 1 ..= head.accounts {
+        let at = Id(gen: head.gen, index: i)
+        let mut row = account(tx, t, at)?
+        if list.contains(row.chain, grant) && row.standing == from {
+            row.standing = clone(to)
+            store.put(mut tx, t.accounts, at, take row)?
+        }
+    }
+    Ok(Done)
+}
+
+pub fn apply(mut tx: store.Tx, t: Tables, act: Act) -> Result[Reply, store.Error] {
+    let at = match act {
+        Ensure(r) => return ensure(mut tx, t, r),
+        Delegate(op, issuer, limit) => return delegate(mut tx, t, op, issuer, limit),
+        Withdraw(g) => {
+            let mut head = head_of(tx, t)?
+            head.fence += 1
+            store.cell_set(mut tx, t.head, take head)?
+            return withdraw(mut tx, t, g, On, Closing)
+        },
+        Conclude(g) => return withdraw(mut tx, t, g, Closing, Off),
+        Settle(at) => at,
+        Retire(at) => at,
+        Erase(at) => at,
+    }
+    if at.gen != head_of(tx, t)?.gen {
+        return Ok(Gone)
+    }
+    let Some(found) = store.fetch(tx, t.entries, at)? else {
+        return Ok(Gone)
+    }
+    let mut entry = found
+    match act {
+        Settle(_) => {
+            if entry.phase == Pending {
+                entry.phase = Live
+                store.put(mut tx, t.entries, at, clone(entry))?
+            }
+            Ok(meaning(at, entry.phase))
+        },
+        Retire(_) => {
+            if entry.phase != Retired {
+                let grant = account(tx, t, Id(gen: at.gen, index: entry.grant))?
+                charge(mut tx, t, at.gen, grant.chain, false)?
+                store.delete(mut tx, t.bound, Id(gen: at.gen, index: entry.key))?
+                entry.phase = Retired
+                store.put(mut tx, t.entries, at, take entry)?
+            }
+            Ok(Done)
+        },
+        _ => {
+            if entry.phase != Retired {
+                return Ok(Denied)
+            }
+            if !entry.erased {
+                entry.erased = true
+                store.put(mut tx, t.entries, at, take entry)?
+            }
+            Ok(Done)
+        },
+    }
+}
+
+pub fn fence(tx: store.Tx, t: Tables) -> Result[u64, store.Error] {
+    Ok(head_of(tx, t)?.fence)
+}
+
+/// Everything the current generation records but its fence, which a new tenure raises.
+pub fn record(tx: store.Tx, t: Tables, ops: u64) -> Result[Record, store.Error] {
+    let head = head_of(tx, t)?
+    let mut entries: List[Entry] = list.new()
+    for i in 1 ..= head.births {
+        let entry = store.fetch(tx, t.entries, Id(gen: head.gen, index: i))?
+        list.push(mut entries, must(take entry, "a birth is missing"))
+    }
+    let mut accounts: List[Account] = list.new()
+    for i in 1 ..= head.accounts {
+        list.push(mut accounts, account(tx, t, Id(gen: head.gen, index: i))?)
+    }
+    let mut receipts: List[Option[Outcome]] = list.new()
+    for op in 1 ..= ops {
+        let seen = store.fetch(tx, t.receipts, Id(gen: head.gen, index: op))?
+        list.push(
+            mut receipts,
+            match seen {
+                Some(receipt) => Some(clone(receipt.outcome)),
+                None => None,
+            },
+        )
+    }
+    Ok(Record(gen: head.gen, entries, accounts, receipts))
+}

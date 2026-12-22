@@ -1,0 +1,335 @@
+// One controller tenure over a simulated disk that can stop at a chosen durable boundary.
+
+const OPS: u64 = 8
+
+fn expect(ok: bool, why: String) {
+    if !ok {
+        fail(why)
+    }
+}
+
+type Mount: send {
+    image: std.sim.fs.Fs,
+    port: Served[DirOp],
+    clock: Clock,
+    gates: Receiver[std.sim.fs.ServeGate],
+    tap: Sender[std.sim.world.Receipt],
+}
+
+fn serve(take mount: Mount) -> std.sim.fs.Fs waits {
+    let Mount(
+        image: take image,
+        port: take port,
+        clock,
+        gates: take gates,
+        tap: take tap,
+    ) = take mount
+    let mut disk = take image
+    let mut plan = std.sim.world.plan(0)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(
+        mut disk,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take counts,
+    )
+    take disk
+}
+
+type Tenure {
+    db: store.Db,
+    tables: Tables,
+    dir: Dir,
+    disk: Task[std.sim.fs.Fs],
+    gates: Sender[std.sim.fs.ServeGate],
+    receipts: Receiver[std.sim.world.Receipt],
+}
+
+fn seat(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+) -> (Dir, Task[std.sim.fs.Fs], Sender[std.sim.fs.ServeGate], Receiver[std.sim.world.Receipt]) {
+    let (dir, port) = provide.dir(bytes 262144)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(2)
+    let (
+        tap,
+        receipts,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
+    let disk = task.spawn(
+        tasks,
+        bytes 8388608,
+        Mount(take image, take port, clock, take gates, take tap),
+        serve,
+    )
+    (dir, take disk, take arm, take receipts)
+}
+
+/// Opens the control Store and moves it to generation `gen`.
+fn open(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    create: bool,
+    gen: u64,
+    accounts: List[Account],
+) -> Tenure waits {
+    let (dir, take disk, take gates, take receipts) = seat(tasks, clock, take image)
+    let mut settings = store.default_settings()
+    settings.create = Some(create)
+    let opening = store.writer_opening(Directory, 67108864, settings)
+    let mut db = result.unwrap(store.open(tasks, dir, clock, provide.random(11), opening))
+    let mut schema = result.unwrap(store.declare(
+        db,
+        if create {
+            Migrate
+        } else {
+            Open
+        },
+    ))
+    let tables = result.unwrap(declare(mut schema))
+    let ticket = result.unwrap(store.seal(mut db, take schema))
+    result.unwrap(store.durable(mut db, ticket))
+    let adopted = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(tables), gen, clone(accounts)),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            adopt(mut tx, input.0, input.1, input.2)
+        },
+    ))
+    let Committed(done) = adopted else {
+        fail("the generation was not adopted")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+    Tenure(take db, take tables, dir, take disk, take gates, take receipts)
+}
+
+/// Applies the act and reads the record it leaves. It is not durable, and may not be answered,
+/// until its ticket is. `None` once the disk has stopped.
+fn act(mut c: Tenure, a: Act) -> Option[(Reply, Record, store.Ticket)] waits {
+    let ran = store.run(
+        mut c.db,
+        None,
+        (store.copy_env(c.tables), clone(a)),
+        fn(mut tx, input) -> Result[(Reply, Record), store.Error] {
+            let reply = apply(mut tx, input.0, input.1)?
+            Ok((reply, record(tx, input.0, OPS)?))
+        },
+    )
+    let Ok(Committed(take done)) = take ran else {
+        return None
+    }
+    let store.Done(value: (take reply, take left), ticket, ..) = take done
+    Some((take reply, take left, ticket))
+}
+
+fn look[T: send](c: Tenure, read: fn(store.Tx, Tables) -> Result[T, store.Error]) -> T waits {
+    let seen = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(c.db)),
+        store.snapshot(c.db),
+        None,
+        (store.copy_env(c.tables), read),
+        fn(tx, input) -> T {
+            let read = input.1
+            result.unwrap(read(tx, input.0))
+        },
+    ))
+    let Seen(take found) = take seen else {
+        fail("the control record is unreadable")
+    }
+    let store.Seen(value: take value, ..) = take found
+    take value
+}
+
+fn held(c: Tenure) -> Record waits {
+    look(
+        c,
+        fn(tx, t) -> Result[Record, store.Error] {
+            record(tx, t, OPS)
+        },
+    )
+}
+
+fn fence_of(c: Tenure) -> u64 waits {
+    look(c, fence)
+}
+
+/// Ends the tenure and returns its disk as it stood, before any power cut.
+fn close(take c: Tenure) -> std.sim.fs.Fs waits {
+    let Tenure(db: take db, dir: take dir, disk: take disk, gates: take gates, ..) = take c
+    drop(take db)
+    drop(take dir)
+    drop(take gates)
+    result.unwrap(task.join(take disk))
+}
+
+/// The disk after a power cut that keeps (`true`) or drops every change no barrier covered.
+fn cut(take image: std.sim.fs.Fs, keep: bool) -> std.sim.fs.Fs {
+    let mut disk = take image
+    let words: List[u64] = if keep {
+        [0xffffffffffffffffu64, 0x8000000000000000]
+    } else {
+        [0u64]
+    }
+    let mut plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: None, streams: [take words]),
+        0,
+    )
+    std.sim.fs.crash(mut disk, mut plan)
+    take disk
+}
+
+/// Makes every file and name under `d` durable, as a copy must be before a Store opens it.
+fn settle_disk(d: Dir) waits {
+    let mut w = std.dir.walk(d, None)
+    while let Some(std.dir.Entry(name: take path, kind)) = result.unwrap(std.dir.next(mut w)) {
+        if let Directory = kind {
+            result.unwrap(host.sync_dir_at(d, path))
+        } else {
+            let mut f = result.unwrap(host.open(d, path, ReadWrite))
+            result.unwrap(host.sync(mut f))
+            result.unwrap(host.close(take f))
+        }
+    }
+    result.unwrap(host.sync_dir(d))
+}
+
+/// A durable copy of a closed Store's directory, and the original disk.
+fn copy_disk(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+) -> (std.sim.fs.Fs, std.sim.fs.Fs) waits {
+    let (from, source) = std.sim.fs.mount(tasks, clock, take image, 262144, bytes 8388608)
+    let (to, target) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 262144, bytes 8388608)
+    let mut scratch: Bytes = list.with_capacity(65536)
+    let limits = std.dir.CopyLimits(entries: 1024, bytes: 67108864)
+    let _ = result.unwrap(std.dir.copy_tree(from, to, limits, mut scratch))
+    settle_disk(to)
+    drop(take from)
+    drop(take to)
+    (result.unwrap(task.join(take source)), result.unwrap(task.join(take target)))
+}
+
+/// One namespace's controller across its tenures.
+type Control {
+    tenure: Tenure,
+    gen: u64,
+    accounts: List[Account],
+    /// What the Store held after the last durable act.
+    record: Record,
+}
+
+fn start(
+    tasks: Tasks,
+    clock: Clock,
+    take image: std.sim.fs.Fs,
+    create: bool,
+    gen: u64,
+    accounts: List[Account],
+) -> Control waits {
+    let tenure = open(tasks, clock, take image, create, gen, accounts)
+    let record = held(tenure)
+    Control(take tenure, gen, accounts: clone(accounts), take record)
+}
+
+fn end(take c: Control) -> std.sim.fs.Fs waits {
+    let Control(tenure: take tenure, ..) = take c
+    close(take tenure)
+}
+
+/// What became of a group of acts. Without a crash every act is durable and `replies` may be
+/// sent. After one, `kept` acts survived, nothing was answered and a new tenure is open.
+/// `reached` is whether the crash came before a write of the group.
+type Settled {
+    kept: u64,
+    images: List[Record],
+    replies: List[Reply],
+    crashed: bool,
+    reached: bool,
+}
+
+/// Commits the acts together. `stop` cuts the power before that write of the group, or once the
+/// group is durable and not yet answered when it makes fewer. `keep` decides whether changes no
+/// barrier covered survive.
+fn commit(
+    tasks: Tasks,
+    clock: Clock,
+    take c: Control,
+    acts: List[Act],
+    stop: Option[u64],
+    keep: bool,
+) -> (Control, Settled) waits {
+    let Control(
+        tenure: take open_tenure,
+        gen,
+        accounts: take accounts,
+        record: take before,
+    ) = take c
+    let mut tenure = take open_tenure
+    let (fire, fired): (Sender[bool], Receiver[bool]) = channel.new(1)
+    if let Some(after) = stop {
+        result
+            .unwrap(channel.send(
+            tenure.gates,
+            ArmStop(after, scope: WriteOrBarrier, fired: take fire),
+        ))
+    } else {
+        drop(take fire)
+    }
+    let mut images: List[Record] = [take before]
+    let mut replies: List[Reply] = list.new()
+    let mut last: Option[store.Ticket] = None
+    let mut alive = true
+    for a in acts {
+        match act(mut tenure, a) {
+            Some((take reply, take left, ticket)) => {
+                list.push(mut replies, take reply)
+                list.push(mut images, take left)
+                last = Some(ticket)
+            },
+            None => {
+                alive = false
+                break
+            },
+        }
+    }
+    if let Some(ticket) = last {
+        alive = result.is_ok(store.durable(mut tenure.db, ticket)) && alive
+    }
+    let n = list.len(images) - 1
+    let stopped = result.is_ok(channel.try_receive(fired))
+    if alive && option.is_none(stop) {
+        let record = clone(images[n])
+        return (
+            Control(take tenure, gen, take accounts, take record),
+            Settled(kept: n, take images, take replies, crashed: false, reached: false),
+        )
+    }
+    expect(alive || stopped, "the Store failed before the power did")
+    let next = start(tasks, clock, cut(close(take tenure), keep), false, gen, accounts)
+    let mut kept = n + 1
+    for i in 0 ..= n {
+        if images[i] == next.record {
+            kept = i
+            break
+        }
+    }
+    expect(kept <= n, "recovery found a state no act produced")
+    expect(!alive || images[kept] == images[n], "a durable act was lost")
+    (take next, Settled(kept, take images, take replies, crashed: true, reached: stopped))
+}
+
+fn budget(chain: List[u64], limit: u64) -> Account {
+    Account(chain: clone(chain), limit, used: 0, standing: On)
+}

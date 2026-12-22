@@ -1,0 +1,627 @@
+/// One namespace beyond its Store: the callers, the messages in flight and the one host.
+type World {
+    /// The operations, each asked in the generation it was issued in. 0 is not issued yet.
+    requests: List[Request],
+    fence: u64,
+    staged: List[u64],
+    answered: List[bool],
+    link: bool,
+    /// By birth of this generation.
+    host: List[String],
+    disk: List[String],
+    confirmed: List[bool],
+    /// Every birth of every generation: its text and its operation.
+    made: List[(String, u64)],
+    /// The births of this generation once seen retired.
+    gone: List[u64],
+    rows: List[String],
+}
+
+type Event {
+    op: String,
+    opcode: u64,
+    step: String,
+    operation: u64,
+    birth: u64,
+    grant: u64,
+    answer: String,
+}
+
+fn plain(op: String, opcode: u64, step: String) -> Event {
+    Event(op: clone(op), opcode, step: clone(step), operation: 0, birth: 0, grant: 0, answer: "")
+}
+
+fn on_birth(op: String, opcode: u64, step: String, birth: u64) -> Event {
+    let mut e = plain(op, opcode, step)
+    e.birth = birth
+    e
+}
+
+fn on_operation(w: World, step: String, op: u64, answer: String, birth: u64) -> Event {
+    let r = clone(w.requests[op - 1])
+    let mut e = if r.fork {
+        plain("fork", 8, step)
+    } else {
+        plain("ensure", 1, step)
+    }
+    e.operation = op
+    e.grant = r.grant
+    e.answer = clone(answer)
+    e.birth = birth
+    e
+}
+
+fn phase_text(p: Phase) -> String {
+    match p {
+        Pending => "pending",
+        Live => "live",
+        Retired => "retired",
+    }
+}
+
+fn state_text(w: World, r: Record) -> String {
+    let mut births_: List[String] = list.new()
+    for i in 0 .. list.len(r.entries) {
+        let e = clone(r.entries[i])
+        list.push(
+            mut births_,
+            row([
+                ("birth", quoted(birth_text(Id(gen: r.gen, index: i + 1)))),
+                ("operation", quoted(operation_text(e.op))),
+                ("phase", quoted(phase_text(e.phase))),
+                ("erased", "\(e.erased)"),
+                ("host", quoted(w.host[i])),
+                ("disk", quoted(w.disk[i])),
+                ("confirmed", "\(w.confirmed[i])"),
+            ]),
+        )
+    }
+    let mut receipts: List[String] = list.new()
+    for i in 0 .. list.len(r.receipts) {
+        let Some(settled) = clone(r.receipts[i]) else {
+            continue
+        }
+        let (outcome, birth) = match settled {
+            Clashed => ("conflict", ""),
+            Full => ("exhausted", ""),
+            Born(index) => ("birth", birth_text(Id(gen: r.gen, index))),
+        }
+        list.push(
+            mut receipts,
+            row([
+                ("operation", quoted(operation_text(i + 1))),
+                ("outcome", quoted(outcome)),
+                ("birth", quoted(birth)),
+            ]),
+        )
+    }
+    let mut withdrawn: List[u64] = list.new()
+    for i in 0 .. list.len(r.accounts) {
+        if r.accounts[i].standing != On {
+            list.push(mut withdrawn, i + 1)
+        }
+    }
+    let mut staged: List[String] = list.new()
+    for op in w.staged {
+        list.push(mut staged, quoted(operation_text(op)))
+    }
+    row([
+        ("generation", "\(r.gen)"),
+        ("fence", "\(w.fence)"),
+        ("births", array(births_)),
+        ("receipts", array(receipts)),
+        ("used", numbers(used(r))),
+        ("withdrawn", names(withdrawn)),
+        ("staged", array(staged)),
+        ("link", "\(w.link)"),
+    ])
+}
+
+/// Every row's laws, counted from the entries and the history rather than read from the kernel.
+fn lawful(mut w: World, r: Record) {
+    for a in 0 .. list.len(r.accounts) {
+        let mut charged = 0u64
+        for e in r.entries {
+            if e.phase != Retired && list.contains(r.accounts[e.grant - 1].chain, a + 1) {
+                charged += 1
+            }
+        }
+        expect(charged == r.accounts[a].used, "account \(a + 1) lost count of its births")
+        expect(charged <= r.accounts[a].limit, "account \(a + 1) is over its limit")
+    }
+    for i in 0 .. list.len(r.entries) {
+        let e = clone(r.entries[i])
+        let text = birth_text(Id(gen: r.gen, index: i + 1))
+        if e.phase == Retired {
+            if !list.contains(w.gone, i + 1) {
+                list.push(mut w.gone, i + 1)
+            }
+            expect(w.host[i] != "serving", "a retired birth is served")
+        } else {
+            expect(!list.contains(w.gone, i + 1), "a retired birth came back")
+            expect(!w.confirmed[i], "removal was confirmed before the retirement")
+            for j in 0 .. i {
+                expect(
+                    r.entries[j].phase == Retired || r.entries[j].key != e.key,
+                    "two births hold one key",
+                )
+            }
+        }
+        expect(!e.erased || w.disk[i] == "erased", "erasure recorded without evidence")
+        expect(w.requests[e.op - 1].gen == r.gen, "a request of another generation made a birth")
+        let mut known = false
+        for (birth, op) in w.made {
+            if birth == text {
+                expect(op == e.op, "a birth changed its operation")
+                known = true
+            } else {
+                expect(op != e.op, "operation \(op) made two births")
+            }
+        }
+        if !known {
+            list.push(mut w.made, (text, e.op))
+        }
+    }
+}
+
+fn emit(mut w: World, r: Record, e: Event) {
+    while list.len(w.host) < list.len(r.entries) {
+        list.push(mut w.host, "none")
+        list.push(mut w.disk, "none")
+        list.push(mut w.confirmed, false)
+    }
+    lawful(mut w, r)
+    let asked = if e.operation == 0 {
+        r.gen
+    } else {
+        w.requests[e.operation - 1].gen
+    }
+    let birth = if e.birth == 0 {
+        ""
+    } else {
+        birth_text(Id(gen: r.gen, index: e.birth))
+    }
+    let operation = if e.operation == 0 {
+        ""
+    } else {
+        operation_text(e.operation)
+    }
+    let grant = if e.grant == 0 {
+        ""
+    } else {
+        "\(e.grant)"
+    }
+    let event = row([
+        ("op", quoted(e.op)),
+        ("opcode", "\(e.opcode)"),
+        ("step", quoted(e.step)),
+        ("generation", "\(asked)"),
+        ("operation", quoted(operation)),
+        ("birth", quoted(birth)),
+        ("grant", quoted(grant)),
+        ("answer", quoted(e.answer)),
+    ])
+    let line = row([
+        ("index", "\(list.len(w.rows))"),
+        ("event", event),
+        ("state", state_text(w, r)),
+    ])
+    list.push(mut w.rows, take line)
+}
+
+/// The scenario, as the first row. The models take their constants from it.
+fn heading(w: World, accounts: List[Account], initial: u64) -> String {
+    let mut asks: List[String] = list.new()
+    for i in 0 .. list.len(w.requests) {
+        let r = clone(w.requests[i])
+        list.push(
+            mut asks,
+            row([
+                ("operation", quoted(operation_text(i + 1))),
+                ("grant", quoted("\(r.grant)")),
+                ("key", quoted("\(r.key)")),
+                ("seed", quoted("\(r.seed)")),
+                ("room", "\(r.room)"),
+                ("fork", "\(r.fork)"),
+                ("later", "\(i >= initial)"),
+            ]),
+        )
+    }
+    let mut budgets: List[String] = list.new()
+    for i in 0 .. list.len(accounts) {
+        let grant = if i + 1 < list.len(accounts) {
+            "\(i + 1)"
+        } else {
+            ""
+        }
+        list.push(
+            mut budgets,
+            row([
+                ("grant", quoted(grant)),
+                ("chain", numbers(accounts[i].chain)),
+                ("limit", "\(accounts[i].limit)"),
+            ]),
+        )
+    }
+    row([("fence", "\(w.fence)"), ("requests", array(asks)), ("accounts", array(budgets))])
+}
+
+/// Commits the acts as one group and records what the disk kept of them.
+fn perform(
+    tasks: Tasks,
+    clock: Clock,
+    take c: Control,
+    mut w: World,
+    acts: List[Act],
+    events: List[Event],
+    stop: Option[u64],
+    keep: bool,
+) -> (Control, Settled) waits {
+    let (take next, done) = commit(tasks, clock, take c, acts, stop, keep)
+    for i in 0 .. done.kept {
+        match acts[i] {
+            Ensure(r) => {
+                let mut rest: List[u64] = list.new()
+                for op in w.staged {
+                    if op != r.op {
+                        list.push(mut rest, op)
+                    }
+                }
+                w.staged = rest
+            },
+            Withdraw(_) => {
+                w.fence += 1
+            },
+            _ => (),
+        }
+        emit(mut w, done.images[i + 1], events[i])
+    }
+    if done.crashed {
+        w.fence += 1
+        w.staged = []
+        emit(mut w, next.record, plain("control", 0, "takeover"))
+    }
+    expect(fence_of(next.tenure) == w.fence, "the fence went astray")
+    (take next, take done)
+}
+
+fn answer_text(reply: Reply) -> (String, u64) {
+    match reply {
+        Created(at) => ("created", at.index),
+        Waiting(at) => ("pending", at.index),
+        Conflict => ("conflict", 0),
+        Exhausted => ("exhausted", 0),
+        Denied => ("denied", 0),
+        Gone => ("gone", 0),
+        _ => fail("an ensure was answered as something else"),
+    }
+}
+
+fn tell(mut w: World, r: Record, op: u64, reply: Reply) {
+    let (text, birth) = answer_text(reply)
+    w.answered[op - 1] = true
+    let e = on_operation(w, "answer", op, text, birth)
+    emit(mut w, r, e)
+}
+
+fn asks() -> List[Request] {
+    let bodies: List[
+        (u64, u64, u64, bool),
+    ] = [
+        (1, 1, 1, false),
+        (2, 1, 1, false),
+        (1, 1, 2, false),
+        (2, 2, 1, true),
+        (1, 3, 1, false),
+        (2, 1, 2, false),
+        (2, 1, 1, false),
+        (2, 2, 1, true),
+    ]
+    let mut out: List[Request] = list.new()
+    for i in 0 .. list.len(bodies) {
+        let (grant, key, seed, fork) = bodies[i]
+        let gen = if i < 6 {
+            1u64
+        } else {
+            0
+        }
+        list.push(mut out, Request(gen, op: i + 1, grant, key, seed, room: 1, fork))
+    }
+    out
+}
+
+/// Delivers an ensure: a first one waits for its transaction, and a repeat is answered from the
+/// Store.
+fn deliver(
+    tasks: Tasks,
+    clock: Clock,
+    take c: Control,
+    mut w: World,
+    op: u64,
+    lost: bool,
+) -> Control waits {
+    let r = clone(w.requests[op - 1])
+    if r.gen == 0 || list.contains(w.staged, op) {
+        return c
+    }
+    let fresh = r.gen == c.gen
+        && option.is_none(c.record.receipts[op - 1])
+        && c.record.accounts[r.grant - 1].standing == On
+    if fresh {
+        if list.len(w.staged) < 2 {
+            list.push(mut w.staged, op)
+            let e = on_operation(w, "take", op, "", 0)
+            emit(mut w, c.record, e)
+        }
+        return c
+    }
+    let before = clone(c.record)
+    let (take next, done) = commit(tasks, clock, take c, [Ensure(clone(r))], None, false)
+    expect(next.record == before, "a repeat changed the Store")
+    if !lost {
+        tell(mut w, before, op, done.replies[0])
+    }
+    take next
+}
+
+/// The births a removal may retire now, and those whose erasure may be recorded.
+fn due(c: Control, w: World, i: u64) -> Option[(Act, Event)] {
+    let e = clone(c.record.entries[i])
+    let at = Id(gen: c.gen, index: i + 1)
+    if e.phase != Retired
+        && ((w.link && w.host[i] == "stopped") || w.host[i] == "lost" || e.phase == Pending) {
+        return Some((Retire(at), on_birth("remove", 2, "commit", i + 1)))
+    }
+    if e.phase == Retired && !e.erased && w.link && w.disk[i] == "erased" {
+        return Some((Erase(at), on_birth("remove", 2, "erase", i + 1)))
+    }
+    None
+}
+
+/// One move of the host about birth `i`, if it has one.
+fn host_step(c: Control, mut w: World, i: u64, lose: bool) {
+    let e = clone(c.record.entries[i])
+    let retired = e.phase == Retired
+    let step = if w.host[i] == "none" && e.phase == Live && w.link {
+        w.host[i] = "serving"
+        w.disk[i] = "held"
+        "seat"
+    } else if lose && w.disk[i] == "held" && !list.contains(w.host, "lost") && w.host[i] != "none" {
+        w.host[i] = "lost"
+        w.disk[i] = "unknown"
+        "lost"
+    } else if w.host[i] == "serving" {
+        w.host[i] = "stopped"
+        "stop"
+    } else if w.link && retired && !w.confirmed[i] && w.host[i] != "none" {
+        w.confirmed[i] = true
+        "answer"
+    } else if w.host[i] == "stopped" && w.disk[i] == "held" && w.confirmed[i] {
+        w.disk[i] = "erased"
+        "wipe"
+    } else {
+        return
+    }
+    let e = if step == "seat" || step == "lost" {
+        on_birth("host", 0, step, i + 1)
+    } else {
+        on_birth("remove", 2, step, i + 1)
+    }
+    emit(mut w, c.record, e)
+}
+
+fn set_link(c: Control, mut w: World, up: bool) {
+    if w.link != up {
+        w.link = up
+        let step = if up {
+            "heal"
+        } else {
+            "cut"
+        }
+        emit(mut w, c.record, plain("host", 0, step))
+    }
+}
+
+/// Commits what is staged, in either order, and answers it unless the reply is lost.
+fn flush(
+    tasks: Tasks,
+    clock: Clock,
+    take c: Control,
+    mut w: World,
+    swap: bool,
+    stop: Option[u64],
+    keep: bool,
+    lost: bool,
+) -> Control waits {
+    let mut ops = clone(w.staged)
+    if swap && list.len(ops) == 2 {
+        ops = [ops[1], ops[0]]
+    }
+    let mut acts: List[Act] = list.new()
+    let mut events: List[Event] = list.new()
+    for op in ops {
+        list.push(mut acts, Ensure(clone(w.requests[op - 1])))
+        list.push(mut events, on_operation(w, "commit", op, "", 0))
+    }
+    let (take next, done) = perform(tasks, clock, take c, mut w, acts, events, stop, keep)
+    if !done.crashed && !lost {
+        for i in 0 .. list.len(ops) {
+            // The second commit may have settled nothing about the first, so both answers hold.
+            tell(mut w, next.record, ops[i], done.replies[i])
+        }
+    }
+    take next
+}
+
+fn quiet(w: World) -> bool {
+    !list.contains(w.host, "serving")
+}
+
+/// Runs one seed: messages are delivered late, twice, in any order or never, the power fails
+/// at a durable boundary, the host is cut off or lost, and the Store is replaced by a stale copy.
+fn world(tasks: Tasks, seed: u64) -> (String, World) waits {
+    let (clock, hand) = provide.clock(0, 0)
+    let mut plan = std.sim.world.plan(seed)
+    let budgets = tenant()
+    let mut c = start(tasks, clock, std.sim.fs.new(), true, 1, budgets)
+    let mut w = World(
+        requests: asks(),
+        fence: 1,
+        staged: [],
+        answered: [false, false, false, false, false, false, false, false],
+        link: true,
+        host: [],
+        disk: [],
+        confirmed: [],
+        made: [],
+        gone: [],
+        rows: [],
+    )
+    let head = heading(w, budgets, 6)
+    let mut backup: Option[std.sim.fs.Fs] = None
+    for _ in 0u64 .. 80 {
+        let pick = std.sim.world.pick(mut plan, 16)
+        let stop = if std.sim.world.pick(mut plan, 4) == 0 {
+            Some(std.sim.world.pick(mut plan, 3))
+        } else {
+            None
+        }
+        let keep = std.sim.world.pick(mut plan, 2) == 0
+        let lost = std.sim.world.pick(mut plan, 4) == 0
+        let n = list.len(c.record.entries)
+        if pick < 5 {
+            let op = std.sim.world.pick(mut plan, OPS) + 1
+            c = deliver(tasks, clock, take c, mut w, op, lost)
+        } else if pick < 8 {
+            if !list.is_empty(w.staged) {
+                c = flush(tasks, clock, take c, mut w, keep, stop, keep, lost)
+            }
+        } else if pick < 11 {
+            if n > 0 {
+                let i = std.sim.world.pick(mut plan, n)
+                host_step(c, mut w, i, lost && keep)
+            }
+        } else if pick < 13 {
+            if n > 0 {
+                let i = std.sim.world.pick(mut plan, n)
+                let work = if c.record.entries[i].phase == Pending && keep {
+                    Some((
+                        Settle(Id(gen: c.gen, index: i + 1)),
+                        on_birth("resolve_cut", 7, "commit", i + 1),
+                    ))
+                } else {
+                    due(c, w, i)
+                }
+                if let Some((take a, take e)) = take work {
+                    let (
+                        take next,
+                        _,
+                    ) = perform(tasks, clock, take c, mut w, [take a], [take e], stop, keep)
+                    c = take next
+                }
+            }
+        } else if pick == 13 {
+            let up = !w.link
+            set_link(c, mut w, up)
+        } else if pick == 14 {
+            if lost && c.record.accounts[0].standing == On {
+                let mut e = plain("withdraw", 25, "commit")
+                e.grant = 1
+                let (
+                    take next,
+                    _,
+                ) = perform(tasks, clock, take c, mut w, [Withdraw(1)], [take e], stop, keep)
+                c = take next
+            }
+        } else if c.gen == 1 {
+            if option.is_none(backup) {
+                let gen = c.gen
+                let (kept, spare) = copy_disk(tasks, clock, end(take c))
+                backup = Some(take spare)
+                c = start(tasks, clock, take kept, false, gen, budgets)
+                w.staged = []
+                w.fence += 1
+                emit(mut w, c.record, plain("control", 0, "takeover"))
+            } else if quiet(w) {
+                let old = option.unwrap(take backup)
+                backup = None
+                let _ = end(take c)
+                c = start(tasks, clock, take old, false, 2, budgets)
+                w.staged = []
+                w.host = []
+                w.disk = []
+                w.confirmed = []
+                w.gone = []
+                w.fence = fence_of(c.tenure)
+                for i in 6u64 .. 8 {
+                    w.requests[i].gen = 2
+                }
+                emit(mut w, c.record, plain("control", 0, "restore"))
+            }
+        }
+    }
+    set_link(c, mut w, true)
+    for _ in 0u64 .. 3 {
+        for op in 1 ..= OPS {
+            c = deliver(tasks, clock, take c, mut w, op, false)
+        }
+        if !list.is_empty(w.staged) {
+            c = flush(tasks, clock, take c, mut w, false, None, false, false)
+        }
+    }
+    for i in 0 .. list.len(c.record.entries) {
+        for _ in 0u64 .. 6 {
+            host_step(c, mut w, i, false)
+            if let Some((take a, take e)) = due(c, w, i) {
+                let (
+                    take next,
+                    _,
+                ) = perform(tasks, clock, take c, mut w, [take a], [take e], None, false)
+                c = take next
+            }
+        }
+        expect(c.record.entries[i].phase == Retired, "removal did not finish")
+        expect(
+            c.record.entries[i].erased || w.host[i] == "lost" || w.host[i] == "none",
+            "bytes were left behind",
+        )
+    }
+    expect(used(c.record) == [0u64, 0, 0], "a charge was orphaned")
+    for i in 0 .. list.len(w.requests) {
+        expect(w.answered[i] || w.requests[i].gen == 0, "operation \(i + 1) was never answered")
+    }
+    let _ = end(take c)
+    drop(take backup)
+    drop(take hand)
+    (head, take w)
+}
+
+fn explore(tasks: Tasks, lo: u64, hi: u64) waits {
+    for seed in lo .. hi {
+        let _ = world(tasks, seed)
+    }
+}
+
+@test
+fn faults_and_reordered_messages_keep_the_laws_a(tasks: Tasks) -> Result[(), ()] waits {
+    explore(tasks, 0, 12)
+    Ok(())
+}
+
+@test
+fn faults_and_reordered_messages_keep_the_laws_b(tasks: Tasks) -> Result[(), ()] waits {
+    explore(tasks, 12, 24)
+    Ok(())
+}
+
+@test
+fn the_registry_trace_is_this_run(tasks: Tasks, traces: Dir) -> Result[(), ()] waits {
+    let (head, w) = world(tasks, 23)
+    let mut rows: List[String] = [head]
+    for r in w.rows {
+        list.push(mut rows, clone(r))
+    }
+    matches(traces, "registry.ndjson", rows)
+    matches(traces, "registry-late.ndjson", planted(rows, "answer", "gone", "created"))
+    Ok(())
+}
