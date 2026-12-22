@@ -1,0 +1,407 @@
+// Integer, float and profiling members of the toolchain library that a recipe
+// carries as canonical scalar operations.
+fn scalar_member(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    if kind == check.WRAPPING {
+        let operator = c.target[i]
+        return operator == int.widen(source.syntax.SHL) || operator == int.widen(source.syntax.SHR)
+    }
+    if kind == check.FLOAT_CALL {
+        let code = c.target[i] / 256
+        return code == 1 || code >= 7 && code <= 11
+    }
+    kind == check.ROTATE
+        || kind == check.INT_ABS
+        || kind == check.PARSE_INT
+        || kind == check.ADD_CARRY
+        || kind == check.SUB_BORROW
+        || kind == check.FLOAT_FROM_INT
+        || !c.prof_markers && option.is_some(profile_member(m, x))
+}
+
+fn profile_member(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[u32] {
+    let source.syntax.Call(callee: f, ..) = source.syntax.expr(m, x) else {
+        return None
+    }
+    let Some((q, n)) = check.intrinsic_member(m, f) else {
+        return None
+    }
+    if check.token_text(m, q) == "prof" {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn scalar_library_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    args: source.syntax.Range,
+    output: u32,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let kind = c.kind[i]
+    let ty = c.types[i]
+    if kind == check.PARSE_INT {
+        return parse_integer(m, c, ids, mut w, args, ty, output)
+    }
+    let mut v: List[u32] = ir.empty_list()
+    for k in check.low(args) .. check.high(args) {
+        let item = word_of(m, c, ids, mut w, m.args[k].value)?
+        ir.push(mut v, item)
+    }
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    step(mut w)
+    if let Some(n) = profile_member(m, x) {
+        return unobserved_profile(c, ids, mut w, check.token_text(m, n), ty, output)
+    }
+    if kind == check.WRAPPING {
+        let count = wrapped_count(mut w, v[1], ty)?
+        return binary(mut w, ir.narrow(c.target[i]), ty, v[0], count)
+    }
+    if kind == check.ROTATE {
+        let mut count = v[1]
+        if c.target[i] == 1 {
+            // The width divides 2^32, so the negated count turns the other way.
+            let zero = literal(mut w, types.U32, 0)?
+            count = wrapping_word(mut w, 1, types.U32, zero, count)?
+        }
+        let turned = wrapped_count(mut w, count, ty)?
+        return combine(mut w, 14, ty, v[0], turned)
+    }
+    if kind == check.INT_ABS {
+        return integer_magnitude(mut w, ty, v[0])
+    }
+    if kind == check.FLOAT_FROM_INT {
+        return convert_format_word(mut w, v[0], ty, 4)
+    }
+    if kind == check.FLOAT_CALL {
+        return float_member(mut w, c.target[i] / 256, c.target[i] % 256, v)
+    }
+    carried_sum(c, ids, mut w, kind == check.SUB_BORROW, v, ty, output)
+}
+
+fn wrapping_word(mut w: Writer, kind: u8, ty: u32, a: u32, b: u32) -> Result[u32, Issue] {
+    let dst = register(mut w, ty)?
+    op(mut w, 8)
+    id(mut w, dst)
+    byte(mut w, 0)
+    byte(mut w, kind)
+    byte(mut w, 0)
+    id(mut w, a)
+    id(mut w, b)
+    Ok(dst)
+}
+
+// The low bits of a `u32` count that select a shift within `ty`.
+fn wrapped_count(mut w: Writer, count: u32, ty: u32) -> Result[u32, Issue] {
+    let top = literal(mut w, types.U32, types.width(ty) - 1)?
+    let low = combine(mut w, 7, types.U32, count, top)?
+    if ty == types.U32 {
+        return Ok(low)
+    }
+    let mode: u8 = if types.width(ty) == 64 {
+        0
+    } else {
+        1
+    }
+    convert_format_word(mut w, low, ty, mode)
+}
+
+// The least value has no magnitude in its own type, so negating it fails.
+fn integer_magnitude(mut w: Writer, ty: u32, x: u32) -> Result[u32, Issue] {
+    if !types.is_signed(ty) {
+        return Ok(x)
+    }
+    let out = slot(mut w, ty)?
+    write(mut w, out, x)
+    let flip = block(mut w)
+    let done = block(mut w)
+    let zero = literal(mut w, ty, 0)?
+    let negative = binary(mut w, source.syntax.LT, ty, x, zero)?
+    split(mut w, negative, flip, done)
+    start(mut w, flip, 0)
+    let turned = binary(mut w, source.syntax.SUB, ty, zero, x)?
+    write(mut w, out, turned)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    read(mut w, out, ty)
+}
+
+fn float_member(mut w: Writer, code: u32, ty: u32, v: List[u32]) -> Result[u32, Issue] {
+    if code == 1 {
+        let word = if ty == types.F32 {
+            types.U32
+        } else {
+            types.U64
+        }
+        let magnitude = literal(mut w, word, (1u64 << (check.float_width(ty) - 1)) - 1)?
+        let bits = convert_format_word(mut w, v[0], word, 5)?
+        let kept = combine(mut w, 7, word, bits, magnitude)?
+        return convert_format_word(mut w, kept, ty, 5)
+    }
+    let operator = match code {
+        7 => source.syntax.EQ,
+        8 => source.syntax.LT,
+        9 => source.syntax.LE,
+        10 => source.syntax.GT,
+        _ => source.syntax.GE,
+    }
+    binary(mut w, operator, ty, v[0], v[1])
+}
+
+fn result_slot(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    ty: u32,
+    output: u32,
+) -> Result[(u32, u32), Issue] {
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let at = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    Ok((at, layout.row))
+}
+
+fn flag_word(mut w: Writer, flag: u32) -> Result[u32, Issue] {
+    let out = slot(mut w, types.U64)?
+    let zero = literal(mut w, types.U64, 0)?
+    write(mut w, out, zero)
+    let set = block(mut w)
+    let done = block(mut w)
+    split(mut w, flag, set, done)
+    start(mut w, set, 0)
+    let one = literal(mut w, types.U64, 1)?
+    write(mut w, out, one)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    read(mut w, out, types.U64)
+}
+
+fn carried_sum(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    borrow: bool,
+    v: List[u32],
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let (kind, wrapped) = if borrow {
+        (1u8, source.syntax.GT)
+    } else {
+        (0u8, source.syntax.LT)
+    }
+    let (partial, _) = arithmetic(mut w, kind, v[0], v[1], false)?
+    let unit = flag_word(mut w, v[2])?
+    let (word, _) = arithmetic(mut w, kind, partial, unit, false)?
+    let first = binary(mut w, wrapped, types.U64, partial, v[0])?
+    let second = binary(mut w, wrapped, types.U64, word, partial)?
+    let carry = combine(mut w, 8, types.BOOL, first, second)?
+    let (dst, row) = result_slot(c, ids, mut w, ty, output)?
+    let low = field_place(c, ids, mut w, dst, 0, 0, types.U64)?
+    write(mut w, low, word)
+    let high = field_place(c, ids, mut w, dst, 0, 1, types.BOOL)?
+    write(mut w, high, carry)
+    Ok(address_of(mut w, dst, row))
+}
+
+// A recipe carries the unobserved build: markers cost nothing and a Word
+// holds nothing. The arguments still ran, in order.
+fn unobserved_profile(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    name: String,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    if name == "enabled" {
+        return literal(mut w, types.BOOL, 0)
+    }
+    if name == "value" {
+        return literal(mut w, types.U64, 0)
+    }
+    if name != "word" {
+        return Ok(check.NONE)
+    }
+    let (at, row) = result_slot(c, ids, mut w, ty, output)?
+    Ok(address_of(mut w, at, row))
+}
+
+// Invalid(byte offset) takes precedence over OutOfRange, even after overflow.
+fn parse_integer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    let types.ResultOf(ok: number, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
+    if w.terminated {
+        return Ok(check.NONE)
+    }
+    let (dst, layout) = result_slot(c, ids, mut w, ty, output)?
+    let base = declared_place(mut w, 1, row[0].1, ids.text)
+    let n = header_word(mut w, base, 1)?
+    let zero = literal(mut w, types.U64, 0)?
+    let one = literal(mut w, types.U64, 1)?
+    let radix = literal(mut w, types.U64, 10)?
+    let no = literal(mut w, types.BOOL, 0)?
+    let yes = literal(mut w, types.BOOL, 1)?
+    let at = slot(mut w, types.U64)?
+    let total = slot(mut w, types.U64)?
+    let past = slot(mut w, types.BOOL)?
+    let minus = slot(mut w, types.BOOL)?
+    write(mut w, at, zero)
+    write(mut w, total, zero)
+    write(mut w, past, no)
+    write(mut w, minus, no)
+    let empty = block(mut w)
+    let first = block(mut w)
+    let head = block(mut w)
+    let digit = block(mut w)
+    let over = block(mut w)
+    let under = block(mut w)
+    let next = block(mut w)
+    let finish = block(mut w)
+    let invalid = block(mut w)
+    let range = block(mut w)
+    let good = block(mut w)
+    let done = block(mut w)
+    let missing = binary(mut w, source.syntax.EQ, types.U64, n, zero)?
+    split(mut w, missing, empty, first)
+    start(mut w, first, 0)
+    let signed = types.is_signed(number)
+    let bits = types.width(number)
+    let mut limit = literal(
+        mut w,
+        types.U64,
+        if signed {
+            (1u64 << (bits - 1)) - 1
+        } else {
+            0xffffffffffffffffu64 >> (64 - bits)
+        },
+    )?
+    if signed {
+        let sign = word_at(mut w, base, zero, types.U8)?
+        let lead = read(mut w, sign, types.U8)?
+        let dash = literal(mut w, types.U8, int.widen(b'-'))?
+        let negative = binary(mut w, source.syntax.EQ, types.U8, lead, dash)?
+        let skip = block(mut w)
+        let counted = block(mut w)
+        split(mut w, negative, skip, counted)
+        start(mut w, skip, 0)
+        write(mut w, minus, yes)
+        let bare = binary(mut w, source.syntax.EQ, types.U64, n, one)?
+        let digits = block(mut w)
+        split(mut w, bare, invalid, digits)
+        start(mut w, digits, 0)
+        write(mut w, at, one)
+        end(mut w, 64)
+        edge(mut w, counted)
+        start(mut w, counted, 0)
+        // The least value has one more unit of magnitude than the greatest.
+        let from = read(mut w, at, types.U64)?
+        let (most, _) = arithmetic(mut w, 0, limit, from, false)?
+        limit = most
+    }
+    end(mut w, 64)
+    edge(mut w, head)
+    start(mut w, head, 0)
+    let i = read(mut w, at, types.U64)?
+    let place = word_at(mut w, base, i, types.U8)?
+    let octet = read(mut w, place, types.U8)?
+    let wide = widen_unsigned(mut w, octet, types.U8, types.U64)?
+    let ascii_zero = literal(mut w, types.U64, 48)?
+    let (d, _) = arithmetic(mut w, 1, wide, ascii_zero, false)?
+    let valid = binary(mut w, source.syntax.LT, types.U64, d, radix)?
+    split(mut w, valid, digit, invalid)
+    start(mut w, digit, 0)
+    let held = read(mut w, total, types.U64)?
+    let (left, _) = arithmetic(mut w, 1, limit, d, false)?
+    let most = binary(mut w, source.syntax.DIV, types.U64, left, radix)?
+    let large = binary(mut w, source.syntax.GT, types.U64, held, most)?
+    split(mut w, large, over, under)
+    start(mut w, over, 0)
+    write(mut w, past, yes)
+    write(mut w, total, zero)
+    end(mut w, 64)
+    edge(mut w, next)
+    start(mut w, under, 0)
+    let (scaled, _) = arithmetic(mut w, 2, held, radix, false)?
+    let (sum, _) = arithmetic(mut w, 0, scaled, d, false)?
+    write(mut w, total, sum)
+    end(mut w, 64)
+    edge(mut w, next)
+    start(mut w, next, 0)
+    step(mut w)
+    let (after, _) = arithmetic(mut w, 0, i, one, false)?
+    write(mut w, at, after)
+    let more = binary(mut w, source.syntax.LT, types.U64, after, n)?
+    split(mut w, more, head, finish)
+    start(mut w, finish, 0)
+    let big = read(mut w, past, types.BOOL)?
+    split(mut w, big, range, good)
+    for (arm, target) in [(0u32, empty), (1u32, invalid), (2u32, range)] {
+        start(mut w, target, 0)
+        set_case(mut w, dst, 1)
+        let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+        set_case(mut w, error, arm)
+        if arm == 1 {
+            let offset = field_place(c, ids, mut w, error, 1, 0, types.U64)?
+            let stop = read(mut w, at, types.U64)?
+            write(mut w, offset, stop)
+        }
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, good, 0)
+    if signed {
+        let turned = block(mut w)
+        let kept = block(mut w)
+        let negative = read(mut w, minus, types.BOOL)?
+        split(mut w, negative, turned, kept)
+        start(mut w, turned, 0)
+        let size = read(mut w, total, types.U64)?
+        let (below, _) = arithmetic(mut w, 1, zero, size, false)?
+        write(mut w, total, below)
+        end(mut w, 64)
+        edge(mut w, kept)
+        start(mut w, kept, 0)
+    }
+    let word = read(mut w, total, types.U64)?
+    let value = if number == types.U64 {
+        word
+    } else {
+        convert_format_word(mut w, word, number, 1)?
+    }
+    set_case(mut w, dst, 0)
+    let payload = field_place(c, ids, mut w, dst, 0, 0, number)?
+    write(mut w, payload, value)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    release_text(mut w, mark)
+    Ok(address_of(mut w, dst, layout))
+}
