@@ -1,0 +1,639 @@
+// A guest entry is a coroutine of its task. Generated code runs on the
+// contained stack and switches back here to return, trap, settle fuel or
+// call an import. Growth and bulk helpers run in place. They never schedule.
+struct GuestEntry { run: fn(u64, u64) }
+
+const guest_helpers: Inline[u64, 13] = [guest_trap, guest_checkpoint, guest_memory_grow, guest_table_grow, guest_memory_fill, guest_memory_copy, guest_memory_init, guest_data_drop, guest_table_fill, guest_table_copy, guest_table_init, guest_elem_drop, guest_import]
+
+@private_kernel
+fn park_guest(vm: u64, reason: u64, first: u64, second: u64) noalloc {
+    let inst = vm - bytes[Contained]
+    let i = rt.borrow_mut(Contained, inst)
+    i.reason = reason
+    i.first = first
+    i.second = second
+    rt.switch_stack(inst + rt.offset_of(Contained, guest_sp), i.driver_sp)
+}
+
+@private_kernel
+fn enter_guest() noalloc {
+    let task = rt.load64(rt.tls_get() + 536)
+    let inst = rt.load64(task + rt.offset_of(ContainedTask, active))
+    let entry = rt.borrow(GuestEntry, inst + rt.offset_of(Contained, entry))
+    entry.run(guest_context(inst), rt.load64(inst + rt.offset_of(Contained, words)))
+    park_guest(guest_context(inst), 0, 0, 0)
+    stop(102)
+}
+
+@private_kernel
+fn guest_checkpoint(vm: u64) noalloc {
+    park_guest(vm, 1, 0, 0)
+}
+
+@private_kernel
+fn guest_import(vm: u64, index: u64, words: u64) noalloc {
+    park_guest(vm, 2, index, words)
+}
+
+@private_kernel
+fn guest_trap(vm: u64, tag: u64) noalloc {
+    park_guest(vm, 3, tag, 0)
+    stop(102)
+}
+
+@private_kernel
+fn guest_memory_grow(vm: u64, delta: u64) -> u64 noalloc {
+    let inst = vm - bytes[Contained]
+    let g = rt.borrow_mut(GuestContext, vm)
+    let image = rt.borrow(GuestImage, rt.load64(inst + rt.offset_of(Contained, image)))
+    let old = g.size >> 16
+    if delta > image.memory_max - old {
+        0xffffffff
+    } else if delta == 0 {
+        old
+    } else {
+        let r = hold_charge(rt.load64(inst + rt.offset_of(Contained, owner)), inst, delta << 16)
+        if r.ptr == 0 {
+            0xffffffff
+        } else {
+            if !open_pages(g.memory + g.size, delta << 16) {
+                stop(102)
+            }
+            g.size = (old + delta) << 16
+            old
+        }
+    }
+}
+
+@private_kernel
+fn fill_words(p: u64, value: u64, n: u64) noalloc {
+    let mut k = 0
+    while k < n {
+        rt.store64(p + 8 * k, value)
+        k = k + 1
+    }
+}
+
+@private_kernel
+fn guest_table_grow(vm: u64, table: u64, value: u64, delta: u64) -> u64 noalloc {
+    let inst = vm - bytes[Contained]
+    let image = rt.borrow(GuestImage, rt.load64(inst + rt.offset_of(Contained, image)))
+    let row = guest_tables(inst) + 16 * table
+    let old = rt.load64(row + 8)
+    if delta > rt.load64(image.tables + 16 * table + 8) - old {
+        0xffffffff
+    } else if delta == 0 {
+        old
+    } else {
+        let ctx = rt.load64(inst + rt.offset_of(Contained, owner))
+        let r = hold_charge(ctx, inst, 8 * delta)
+        if r.ptr == 0 {
+            0xffffffff
+        } else {
+            let slots = block(ctx, 0, 8 * (old + delta), 8, 0)
+            if old != 0 {
+                rt.copy(slots, rt.load64(row), 8 * old)
+                discard(rt.load64(row))
+            }
+            fill_words(slots + 8 * old, value, delta)
+            rt.store64(row, slots)
+            rt.store64(row + 8, old + delta)
+            old
+        }
+    }
+}
+
+// An index past the length reads as zero even while the check that refuses
+// it is still speculative.
+@private_kernel
+fn masked_index(index: u64, length: u64) -> u64 noalloc {
+    index & (0 - ((index - length) >> 63))
+}
+
+@private_kernel
+fn guest_range(vm: u64, at: u64, n: u64, length: u64, tag: u64) noalloc {
+    if at + n > length {
+        guest_trap(vm, tag)
+    }
+}
+
+@private_kernel
+fn guest_memory_fill(vm: u64, at: u64, value: u64, n: u64) noalloc {
+    guest_range(vm, at, n, rt.load64(vm + 8), 1)
+    let p = rt.load64(vm) + at
+    if (value & 255) == 0 {
+        rt.zero(p, n)
+    } else if n != 0 {
+        rt.store8(p, value)
+        let mut done = 1
+        while done < n {
+            let step = if done < n - done {
+                done
+            } else {
+                n - done
+            }
+            rt.copy(p + done, p, step)
+            done = done + step
+        }
+    }
+}
+
+// Overlapping ranges go through a buffer, from the end that is read first.
+@private_kernel
+fn move_overlapping(dst: u64, src: u64, n: u64) noalloc {
+    if dst + n <= src || src + n <= dst {
+        rt.copy(dst, src, n)
+    } else if dst != src {
+        let buffer = rt.stack_alloc(4096, 8)
+        let mut done = 0
+        while done < n {
+            let step = if n - done < 4096 {
+                n - done
+            } else {
+                4096
+            }
+            let at = if dst < src {
+                done
+            } else {
+                n - done - step
+            }
+            rt.copy(buffer, src + at, step)
+            rt.copy(dst + at, buffer, step)
+            done = done + step
+        }
+    }
+}
+
+@private_kernel
+fn guest_memory_copy(vm: u64, dst: u64, src: u64, n: u64) noalloc {
+    guest_range(vm, dst, n, rt.load64(vm + 8), 1)
+    guest_range(vm, src, n, rt.load64(vm + 8), 1)
+    move_overlapping(rt.load64(vm) + dst, rt.load64(vm) + src, n)
+}
+
+@private_kernel
+fn segment_flag(inst: u64, index: u64) -> u64 noalloc {
+    rt.load64(inst + rt.offset_of(Contained, dropped)) + index
+}
+
+@private_kernel
+fn data_flag(inst: u64, segment: u64) -> u64 noalloc {
+    let image = rt.borrow(GuestImage, rt.load64(inst + rt.offset_of(Contained, image)))
+    segment_flag(inst, image.element_count + segment)
+}
+
+@private_kernel
+fn guest_memory_init(vm: u64, segment: u64, dst: u64, src: u64, n: u64) noalloc {
+    let inst = vm - bytes[Contained]
+    let image = rt.borrow(GuestImage, rt.load64(inst + rt.offset_of(Contained, image)))
+    let row = image.segments + 24 * segment
+    let length = if rt.load8(data_flag(inst, segment)) != 0 {
+        0
+    } else {
+        rt.load64(row + 16)
+    }
+    guest_range(vm, src, n, length, 1)
+    guest_range(vm, dst, n, rt.load64(vm + 8), 1)
+    rt.copy(rt.load64(vm) + dst, rt.load64(row + 8) + src, n)
+}
+
+@private_kernel
+fn guest_data_drop(vm: u64, segment: u64) noalloc {
+    rt.store8(data_flag(vm - bytes[Contained], segment), 1)
+}
+
+@private_kernel
+fn guest_table_fill(vm: u64, table: u64, at: u64, value: u64, n: u64) noalloc {
+    let row = guest_tables(vm - bytes[Contained]) + 16 * table
+    guest_range(vm, at, n, rt.load64(row + 8), 2)
+    fill_words(rt.load64(row) + 8 * masked_index(at, rt.load64(row + 8)), value, n)
+}
+
+@private_kernel
+fn guest_table_copy(vm: u64, to: u64, from: u64, dst: u64, src: u64, n: u64) noalloc {
+    let tables = guest_tables(vm - bytes[Contained])
+    let target = tables + 16 * to
+    let source = tables + 16 * from
+    guest_range(vm, src, n, rt.load64(source + 8), 2)
+    guest_range(vm, dst, n, rt.load64(target + 8), 2)
+    if n != 0 {
+        move_overlapping(
+            rt.load64(target) + 8 * masked_index(dst, rt.load64(target + 8)),
+            rt.load64(source) + 8 * masked_index(src, rt.load64(source + 8)),
+            8 * n,
+        )
+    }
+}
+
+@private_kernel
+fn guest_table_init(vm: u64, table: u64, segment: u64, dst: u64, src: u64, n: u64) noalloc {
+    let inst = vm - bytes[Contained]
+    let image = rt.borrow(GuestImage, rt.load64(inst + rt.offset_of(Contained, image)))
+    let items = image.elements + 32 * segment
+    let row = guest_tables(inst) + 16 * table
+    let length = if rt.load8(segment_flag(inst, segment)) != 0 {
+        0
+    } else {
+        rt.load64(items + 24)
+    }
+    guest_range(vm, src, n, length, 2)
+    guest_range(vm, dst, n, rt.load64(row + 8), 2)
+    if n != 0 {
+        rt.copy(
+            rt.load64(row) + 8 * masked_index(dst, rt.load64(row + 8)),
+            rt.load64(items + 16) + 8 * masked_index(src, length),
+            8 * n,
+        )
+    }
+}
+
+@private_kernel
+fn guest_elem_drop(vm: u64, segment: u64) noalloc {
+    rt.store8(segment_flag(vm - bytes[Contained], segment), 1)
+}
+
+// FFI-13. A = 1 + min(16R + P, C - U), where P is the unspent part of the last
+// step. An unbounded entry keeps its balance.
+@private_kernel
+fn arm_fuel(ctx: u64, inst: u64) noalloc {
+    let i = rt.borrow_mut(Contained, inst)
+    if i.bounded != 0 {
+        let left = hirsel_core_step_remaining(ctx)
+        let room = 0xfffffffffffffffd - i.used
+        let credit = 16 * i.paid - i.used
+        i.armed = 1
+            + (
+                if left > 0xfffffffffffffff || 16 * left + credit < credit || 16 * left + credit > room {
+                    room
+                } else {
+                    16 * left + credit
+                }
+            )
+    }
+}
+
+@private_kernel
+fn begin_entry(ctx: u64, inst: u64) noalloc {
+    let i = rt.borrow_mut(Contained, inst)
+    i.bounded = if rt.load64(ctx + 224) != 0 {
+        1
+    } else {
+        0
+    }
+    i.used = 0
+    i.paid = 0
+    i.armed = 0xffffffffffffffff
+    arm_fuel(ctx, inst)
+}
+
+// The remaining steps go and one more is refused at the outer call.
+@private_kernel
+fn exhaust_entry(ctx: u64, inst: u64) -> u8 noalloc {
+    let i = rt.borrow(Contained, inst)
+    if i.bounded == 0 {
+        contained_fail(ctx, i.site, rt.global(text_fuel), 27)
+    } else {
+        let paid = pay_row(ctx, hirsel_core_step_remaining(ctx), i.site)
+        if paid == 0u8 {
+            exhausted(ctx, i.site)
+        } else {
+            paid
+        }
+    }
+}
+
+@private_kernel
+fn poll_entry(ctx: u64, inst: u64) -> u8 noalloc {
+    let i = rt.borrow(Contained, inst)
+    if i.shield != 0 {
+        0u8
+    } else {
+        hirsel_core_poll_cancel(ctx, i.site)
+    }
+}
+
+@private_kernel
+fn settle_fuel(ctx: u64, inst: u64, left: u64, surcharge: u64) -> u8 noalloc {
+    let i = rt.borrow_mut(Contained, inst)
+    i.used = i.used + (i.armed - left)
+    i.armed = left
+    let total = if i.used + surcharge < surcharge {
+        0xffffffffffffffff
+    } else {
+        i.used + surcharge
+    }
+    let mut due = (total >> 4) - i.paid
+    if (total & 15) != 0 {
+        due = due + 1
+    }
+    let room = hirsel_core_step_remaining(ctx)
+    if surcharge != 0 && due > room {
+        due = room
+    }
+    i.paid = i.paid + due
+    if hirsel_core_work_steps(ctx, 0, 0, due, i.site) != 0u8 {
+        1u8
+    } else {
+        poll_entry(ctx, inst)
+    }
+}
+
+// Only a trap of the engine itself pays the surcharge of one granule.
+@private_kernel
+fn stop_entry(ctx: u64, inst: u64, left: u64, tag: u64) -> u8 noalloc {
+    let i = rt.borrow_mut(Contained, inst)
+    if left == 0 && i.bounded != 0 {
+        exhaust_entry(ctx, inst)
+    } else if settle_fuel(ctx, inst, left, 16384) != 0u8 {
+        1u8
+    } else {
+        i.first = tag
+        2u8
+    }
+}
+
+// Zero for a return, 1 for a recorded cause and 2 for a guest stop, whose
+// packed word is left in `first`.
+@private_kernel
+fn run_guest(ctx: u64, inst: u64, entry: u64, words: u64) -> u8 noalloc {
+    let task = rt.load64(ctx + 536)
+    let i = rt.borrow_mut(Contained, inst)
+    let vm = guest_context(inst)
+    let top = guest_stack(ctx, task) + guest_stack_size()
+    let mut start = rt.borrow_mut(Start, top - resume_offset())
+    start.run = enter_guest
+    i.guest_sp = top - switch_size()
+    i.entry = entry
+    i.words = words
+    rt.store64(vm + rt.offset_of(GuestContext, stack), 1048576)
+    begin_entry(ctx, inst)
+    rt.store64(task + rt.offset_of(ContainedTask, active), inst)
+    let mut status = 0u8
+    let mut running = true
+    while running {
+        i.slice = if i.armed < 16384 {
+            i.armed
+        } else {
+            16384
+        }
+        rt.store64(vm + rt.offset_of(GuestContext, fuel), 0 - i.slice)
+        rt.switch_stack(inst + rt.offset_of(Contained, driver_sp), i.guest_sp)
+        let consumed = i.slice + rt.load64(vm + rt.offset_of(GuestContext, fuel))
+        let left = if consumed >= i.armed {
+            0
+        } else {
+            i.armed - consumed
+        }
+        running = i.reason == 1 || i.reason == 2
+        if i.reason == 3 {
+            status = stop_entry(ctx, inst, left, i.first)
+        } else if left == 0 && (i.bounded != 0 || running) {
+            status = exhaust_entry(ctx, inst)
+        } else {
+            status = settle_fuel(ctx, inst, left, 0)
+            if status == 0u8 && i.reason == 2 {
+                status = call_import(ctx, inst, i.first, i.second)
+            }
+        }
+        running = running && status == 0u8
+        if running {
+            arm_fuel(ctx, inst)
+        }
+    }
+    rt.store64(task + rt.offset_of(ContainedTask, active), 0)
+    status
+}
+
+@private_kernel
+fn canonical_lane(lane: u64, bits: u64) -> u64 noalloc {
+    if lane == 1 || lane == 2 {
+        bits & 0xffffffff
+    } else if lane == 5 {
+        if (bits & 0x7fffffff) > 0x7f800000 {
+            0x7fc00000
+        } else {
+            bits & 0xffffffff
+        }
+    } else if lane == 6 && (bits & 0x7fffffffffffffff) > 0x7ff0000000000000 {
+        0x7ff8000000000000
+    } else {
+        bits
+    }
+}
+
+struct ImportWrapper { invoke: fn(u64, u64, u64, u64, u64, u64) -> u8 }
+
+@private_kernel
+fn last_cause(ctx: u64) -> u64 noalloc {
+    let mut link = ctx + 200
+    while rt.load64(link) != 0 {
+        link = rt.load64(link) + 32
+    }
+    link
+}
+
+@private_kernel
+fn call_import(ctx: u64, inst: u64, index: u64, words: u64) -> u8 noalloc {
+    let i = rt.borrow_mut(Contained, inst)
+    let rows = rt.load64(i.module + 40)
+    let count = rt.load64(i.module + 48)
+    let row = rows + 64 * masked_index(index, count)
+    if hirsel_core_work_steps(ctx, 0, 0, 1, i.site) != 0u8 {
+        1u8
+    } else if index >= count {
+        contained_fail(ctx, i.site, rt.global(text_import), 27)
+    } else if rt.load8(row + 49) > 1 || (rt.load64(row + 48) >> 16) != 0 {
+        contained_fail(ctx, i.site, rt.global(text_row), 28)
+    } else {
+        let task = rt.borrow_mut(ContainedTask, rt.load64(ctx + 536))
+        let lanes = rt.load64(row + 32)
+        let lane_count = rt.load64(row + 40)
+        let mut k = 0
+        while k < lane_count {
+            rt.store64(words + 8 * k, canonical_lane(rt.load8(lanes + k), rt.load64(words + 8 * k)))
+            k = k + 1
+        }
+        let requesting = rt.load8(row + 49) != 0
+        let out = rt.stack_alloc(8, 8)
+        rt.store64(
+            out,
+            if requesting {
+                0xffffffffffffffff
+            } else {
+                0
+            },
+        )
+        let prior = last_cause(ctx)
+        task.token = contained_counter(rt.offset_of(KernelState, contained_tokens))
+        task.access = 1
+        let wrapper = rt.borrow(ImportWrapper, row + 56)
+        let status = wrapper.invoke(ctx, i.state, task.token, words, out, i.site)
+        let access = task.access
+        task.access = 0
+        let packed = rt.load64(out)
+        if last_cause(ctx) != prior || access == 3 || poll_entry(ctx, inst) != 0u8 {
+            1u8
+        } else if access == 2 {
+            i.first = 1
+            2u8
+        } else if status == 0u8 {
+            let result = rt.load8(row + 48)
+            if result != 0 {
+                rt.store64(words, canonical_lane(result, packed))
+            }
+            0u8
+        } else if status == 2u8 && requesting {
+            if (packed & 0xffffffff) == 9 || packed == 10 {
+                i.first = packed
+                2u8
+            } else {
+                contained_fail(ctx, i.site, rt.global(text_request), 32)
+            }
+        } else {
+            contained_fail(ctx, i.site, rt.global(text_failed), 34)
+        }
+    }
+}
+
+struct GuestBytes { data: u64, length: u64, capacity: u64 }
+
+// Zero refuses the access. Its cause or bounds stop belongs to the import.
+@private_kernel
+fn guest_access(ctx: u64, token: u64, at: u64, n: u64, site: u64) -> u64 noalloc {
+    let current = rt.tls_get()
+    let owner = if current == 0 || (current & 1) != 0 {
+        0
+    } else {
+        rt.load64(current + 536)
+    }
+    let mut p = 0
+    if owner != 0 {
+        let task = rt.borrow_mut(ContainedTask, owner)
+        if task.access < 2 {
+            if task.access == 0 || ctx != current || token != task.token {
+                let failed = contained_fail(current, site, rt.global(text_memory), 30)
+                if task.access != 0 {
+                    task.access = 3
+                }
+            } else {
+                let vm = guest_context(task.active)
+                if at > rt.load64(vm + 8) || n > rt.load64(vm + 8) - at {
+                    task.access = 2
+                } else if hirsel_core_work_steps(ctx, n, 14, 0, site) != 0u8 {
+                    task.access = 3
+                } else {
+                    p = vm
+                }
+            }
+        }
+    } else if current != 0 && (current & 1) == 0 {
+        let failed = contained_fail(current, site, rt.global(text_memory), 30)
+    }
+    p
+}
+
+@private_kernel
+pub fn hirsel_core_guest_size(ctx: u64, token: u64, out: u64, site: u64) -> u8 noalloc {
+    let vm = guest_access(ctx, token, 0, 0, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.store64(out, rt.load64(vm + 8))
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_guest_read(ctx: u64, token: u64, at: u32, n: u32, out: u64, site: u64) -> u8 noalloc {
+    let length = rt.u64(n)
+    let vm = guest_access(ctx, token, rt.u64(at), length, site)
+    let b = rt.borrow_mut(GuestBytes, out)
+    let mut status = 1u8
+    if vm != 0 {
+        let r = if length == 0 {
+            Allocation(ptr: 0, requested: 0, available: 0)
+        } else {
+            let charge = aligned(length, 8)
+            hirsel_core_alloc(ctx, 0, length, 8, charge, false, 0u8)
+        }
+        if r.ptr == 0 && length != 0 {
+            hirsel_core_raise_capacity(ctx, site, r.requested, r.available)
+            rt.store64(rt.load64(ctx + 536) + rt.offset_of(ContainedTask, access), 3)
+        } else {
+            rt.copy(r.ptr, rt.load64(vm) + rt.u64(at), length)
+            b.data = r.ptr
+            b.length = length
+            b.capacity = length
+            status = 0u8
+        }
+    }
+    status
+}
+
+@private_kernel
+pub fn hirsel_core_guest_read_into(ctx: u64, token: u64, at: u32, dst: u64, site: u64) -> u8 noalloc {
+    let b = rt.borrow(GuestBytes, dst)
+    let vm = guest_access(ctx, token, rt.u64(at), b.length, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.copy(b.data, rt.load64(vm) + rt.u64(at), b.length)
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_guest_write(ctx: u64, token: u64, at: u32, src: u64, site: u64) -> u8 noalloc {
+    let b = rt.borrow(GuestBytes, src)
+    let vm = guest_access(ctx, token, rt.u64(at), b.length, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.copy(rt.load64(vm) + rt.u64(at), b.data, b.length)
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_load_u32(ctx: u64, token: u64, at: u32, out: u64, site: u64) -> u8 noalloc {
+    let vm = guest_access(ctx, token, rt.u64(at), 4, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.store32(out, rt.load32(rt.load64(vm) + rt.u64(at)))
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_load_u64(ctx: u64, token: u64, at: u32, out: u64, site: u64) -> u8 noalloc {
+    let vm = guest_access(ctx, token, rt.u64(at), 8, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.store64(out, rt.load64(rt.load64(vm) + rt.u64(at)))
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_store_u32(ctx: u64, token: u64, at: u32, value: u32, site: u64) -> u8 noalloc {
+    let vm = guest_access(ctx, token, rt.u64(at), 4, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.store32(rt.load64(vm) + rt.u64(at), rt.u64(value))
+        0u8
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_store_u64(ctx: u64, token: u64, at: u32, value: u64, site: u64) -> u8 noalloc {
+    let vm = guest_access(ctx, token, rt.u64(at), 8, site)
+    if vm == 0 {
+        1u8
+    } else {
+        rt.store64(rt.load64(vm) + rt.u64(at), value)
+        0u8
+    }
+}

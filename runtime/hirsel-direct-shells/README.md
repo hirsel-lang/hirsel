@@ -1475,3 +1475,170 @@ startup with status 103. Direct removes the variable before guest code runs.
 An ordinal with its high bit set is refused at startup. Narrowing performs
 no stream I/O. All three modes reuse the
 existing host I/O slot.
+
+## Contained modules
+
+A WebAssembly module of FFI-12 to FFI-15 is compiled into the image ahead of
+time. The runtime instantiates it, meters it and stops it. The compiler emits
+the guest code, one constant image descriptor per module and the call,
+module and import rows of [FFI-15](../../docs/spec/foreign.md).
+
+Every field below is a 64-bit word unless stated. Fields without a listed
+meaning are zero.
+
+### Guest context
+
+Generated code addresses one `GuestContext`, `vm`. Exported functions, the
+start function and every helper take it as their first C argument. Generated
+code keeps it in R14 on x86-64 and X28 on AArch64. Both are callee-saved, so
+helpers preserve them. The entry point saves and restores them like any C
+function.
+
+| Byte | Field | Meaning |
+| --- | --- | --- |
+| 0 | memory | base of linear memory, constant for the instance |
+| 8 | size | bytes of linear memory, changed only by `memory_grow` |
+| 16 | fuel | signed. Negative while prepaid units remain |
+| 24 | stack | bytes of frame allowance left |
+| 32–63 | reserved | not touched by generated code |
+| 64–167 | helpers | the 13 pointers below |
+| 168–255 | spare | zero |
+| 256 + 8g | globals | one slot per global, 32-bit values in the low half |
+| 256 + 8G + 16t | tables | slots pointer, then length in elements |
+
+`G` is the number of globals. A table slot holds zero for null or the address
+of a constant function row, `{code, canonical type}`. An indirect call checks
+the index against the length, then the row for null, then the type id. Equal
+signatures in one module share an id. `table_grow` moves the slots, so reload the
+pointer and length after any call.
+
+Helpers use the C ABI. They may clobber all caller-saved registers. Pass
+indices and lengths zero-extended from 32 bits. Results are zero-extended
+from 32 bits.
+
+| Byte | Helper | Effect |
+| --- | --- | --- |
+| 64 | `trap(vm, tag)` | ends the entry with tag 0–8 and never returns |
+| 72 | `checkpoint(vm)` | settles fuel and rearms it |
+| 80 | `memory_grow(vm, delta)` | old size in pages or `0xffffffff` |
+| 88 | `table_grow(vm, table, value, delta)` | old length or `0xffffffff` |
+| 96 | `memory_fill(vm, dst, value, n)` | |
+| 104 | `memory_copy(vm, dst, src, n)` | |
+| 112 | `memory_init(vm, segment, dst, src, n)` | |
+| 120 | `data_drop(vm, segment)` | |
+| 128 | `table_fill(vm, table, dst, value, n)` | |
+| 136 | `table_copy(vm, dst_table, src_table, dst, src, n)` | |
+| 144 | `table_init(vm, table, segment, dst, src, n)` | |
+| 152 | `elem_drop(vm, segment)` | |
+| 160 | `import(vm, ordinal, words)` | calls the import row and replaces `words[0]` |
+
+The bulk helpers check their whole range before writing and trap with tag 1
+for memory or 2 for tables. They charge no fuel. `words` holds one word per
+parameter and has room for at least one.
+
+### Obligations of generated code
+
+An exported function, the start function and `_initialize` have the C
+signature `entry(vm, words)`. Parameters come from `words` and a result goes
+to `words[0]`. A loan occupies two parameters, its guest address and its
+element count. Only the low half of a 32-bit word is significant.
+
+* **Fuel.** Add an operation's units to `fuel` and call `checkpoint` when the
+  result is zero or positive. Prices and check points come from `wasm_meter`
+  in [code admission](../../compiler/hirsel-code-admission/wasm_meter.hirsel),
+  applied to the module's operations before optimization. Bulk operations and
+  growth add their dynamic units and check before calling the helper. The slot
+  must be current at every helper call, trap, return and instruction that
+  can fault.
+* **Stack.** The prologue subtracts the function's charge, `WasmBody.frame`,
+  from `stack` and traps with tag 8 if less remains. The epilogue adds it
+  back. The machine frame, including the return address and saved registers,
+  must fit in the charge. Each entry starts with 1,048,576 bytes on a stack
+  of 2 MiB. The remainder holds helper frames and signal frames.
+* **Memory.** The reservation is 4 GiB of addresses and 32 MiB of guard. An
+  access needs no check when its 32-bit address is zero-extended and its
+  static offset plus width is at most 32 MiB. The fault becomes tag 1 if its
+  instruction lies between the image's `text` and `text_end`. Otherwise
+  compare against `size` and mask the address by the comparison. The first
+  instance with a memory installs SIGSEGV and SIGBUS handlers, which pass every
+  other fault to the handlers installed before.
+* **Speculation.** Mask a table or `br_table` index after its bounds check, by
+  CMOV on x86-64 or CSEL and CSDB on AArch64, before the dependent load.
+* **Traps.** Compare for division, conversion and `unreachable` traps and call
+  `trap`. The runtime converts no arithmetic or illegal-instruction signals.
+
+### Image descriptor
+
+The module descriptor's artifact address points to 17 words. Its length is
+at least 136. Another version or a shorter length fails with
+`Fail("invalid contained descriptor")`.
+
+| Byte | Field |
+| --- | --- |
+| 0 | version, 1 |
+| 8, 16 | text start and end of this module's generated code |
+| 24, 32, 40 | whether there is a memory, then its minimum and maximum pages |
+| 48, 56 | initial globals, one word each, and count |
+| 64, 72 | tables, `{minimum, maximum}`, and count |
+| 80, 88 | element segments, `{table, offset, items, count}`, and count |
+| 96, 104 | data segments, `{offset, bytes, length}`, and count |
+| 112, 120 | exports, `{name, length, kind, entry}`, and count |
+| 128 | start function's entry, or 0 |
+
+A passive segment has all bits set in `table` or in a data segment's `offset`.
+A declared element segment is passive with no items. Maximums are at
+most 65,536 pages and `0xffffffff` elements. Exports have kind 0 and list
+only the functions named by the call descriptors, the loan area and
+`_initialize`. Instantiation applies active segments in order, then calls the
+start function and `_initialize`.
+
+### Call descriptors
+
+The 64-byte call descriptor holds the module (0), the export's name and length
+(8, 16), parameter rows (24), type bytes (32), the argument count (40), the
+kind descriptor of a new handle (48), the result byte (56) and the release
+byte (57). Parameter rows have 16 bytes. A handle's row starts with its
+kind descriptor. Type rows have two bytes, a type and a loan's element type.
+Arguments have 16 bytes. A loan uses both words, its address and element
+count. Every other argument uses the first.
+
+| Tag | Argument | Result |
+| --- | --- | --- |
+| 0 | | unit |
+| 1, 2, 3 | `u8`, `u16`, `u32` | 32-bit, 64-bit, `f32` |
+| 4, 5, 6 | `i8`, `i16`, `i32` | `f64`, new handle, refused |
+| 7, 8, 9 | 64-bit, `f32`, `f64` | |
+| 10, 11, 12 | view, exclusive loan, handle | |
+
+`out` receives one word on success, zero for unit. A kind descriptor holds 2
+in the byte at offset 8 and the release call descriptor's address at 16, or
+zero without a release. [FFI-15](../../docs/spec/foreign.md) gives the module
+descriptor, import rows and packed stop word.
+
+The archive exports `hirsel_core_contained_call_v4`,
+`hirsel_core_contained_instantiate_v4`, `hirsel_core_contained_own_v4`,
+`hirsel_core_contained_drop_v4` and `hirsel_core_instance_drop`. Import
+wrappers reach guest memory through `hirsel_core_guest_size`,
+`hirsel_core_guest_read`, `hirsel_core_guest_read_into`,
+`hirsel_core_guest_write` and the `hirsel_core_load_u32`, `load_u64`,
+`store_u32` and `store_u64` functions. The startup table has no slot for them
+yet, so a program launched through a prebuilt shell can't call contained code.
+
+### Accounting
+
+One step buys 16 units. A slice prepays at most 16,384 units. An entry
+settles its units rounded up to a step. It settles before an import, and
+the unused part of the last step carries over. An import costs one step.
+A trap adds 16,384 units or whatever is left. If the units
+used before the trap exceed the limit, exhaustion wins. A checkpoint also
+yields to other tasks and observes cancellation. A stop requested by an
+import adds no units. Copying loans costs a step per 16 KiB of each loan, and
+the same again on return from an exclusive one.
+
+Memory and table slots, at 8 bytes each, are charged to the limit in force
+and refunded when the instance ends. A refused charge makes growth return
+`0xffffffff`. A refused initial charge raises Capacity. The process exits
+with status 102 if the host can't supply pages that the limit has granted.
+
+The [probe](tests/contained.c) runs hand-written guest functions through this
+interface on x86-64 and AArch64.

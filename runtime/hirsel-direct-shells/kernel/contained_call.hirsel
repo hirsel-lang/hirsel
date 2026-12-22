@@ -1,0 +1,635 @@
+// The FFI-12 call protocol. `new_kind` is null unless the result is a handle.
+struct GuestCall {
+    module: u64, name: u64, name_length: u64,
+    parameters: u64, types: u64, count: u64, new_kind: u64, flags: u64
+}
+
+struct GuestModule {
+    artifact: u64, length: u64, area: u64, area_length: u64,
+    operations: u64, imports: u64, import_count: u64, mode: u64,
+    memory: u64, memory_length: u64, initialize: u64, initialize_length: u64
+}
+
+struct Loans { total: u64, steps: u64, last: u64, any: u64 }
+
+@private_kernel
+fn contained_counter(field: u64) -> u64 noalloc {
+    rt.atomic_fetch_add64(kernel_state() + field, 1, Relaxed) + 1
+}
+
+@private_kernel
+fn same_text(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut k = 0
+    while k < n && rt.load8(a + k) == rt.load8(b + k) {
+        k = k + 1
+    }
+    k == n
+}
+
+@private_kernel
+fn guest_export(image_address: u64, name: u64, n: u64) -> u64 noalloc {
+    let image = rt.borrow(GuestImage, image_address)
+    let mut row = image.exports
+    let end = row + 32 * image.export_count
+    while row < end && (rt.load64(row + 8) != n || !same_text(rt.load64(row), name, n)) {
+        row = row + 32
+    }
+    if row < end {
+        rt.load64(row + 24)
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn enter_contained(ctx: u64, module: u64, release: bool, site: u64) -> u8 noalloc {
+    let m = rt.borrow(GuestModule, module)
+    if rt.load64(contained_task(ctx) + rt.offset_of(ContainedTask, active)) != 0 {
+        contained_fail(ctx, site, rt.global(text_nested), 36)
+    } else if !release && hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        1u8
+    } else if m.length < bytes[GuestImage] || rt.load64(m.artifact) != 1 {
+        contained_fail(ctx, site, rt.global(text_image), 28)
+    } else {
+        0u8
+    }
+}
+
+// Instantiation is one metered entry. An active segment out of range traps
+// like the instruction it stands for.
+@private_kernel
+fn start_guest(vm: u64, words: u64) noalloc {
+    let inst = vm - bytes[Contained]
+    let image = rt.borrow(GuestImage, rt.load64(inst + rt.offset_of(Contained, image)))
+    let mut k = 0
+    while k < image.element_count {
+        let row = image.elements + 32 * k
+        if rt.load64(row) != 0xffffffffffffffff {
+            guest_table_init(vm, rt.load64(row), k, rt.load64(row + 8), 0, rt.load64(row + 24))
+            guest_elem_drop(vm, k)
+        }
+        k = k + 1
+    }
+    k = 0
+    while k < image.segment_count {
+        let row = image.segments + 24 * k
+        if rt.load64(row) != 0xffffffffffffffff {
+            guest_memory_init(vm, k, rt.load64(row), 0, rt.load64(row + 16))
+            guest_data_drop(vm, k)
+        }
+        k = k + 1
+    }
+    if image.start != 0 {
+        let entry = rt.borrow(GuestEntry, rt.ptr(image) + rt.offset_of(GuestImage, start))
+        entry.run(vm, words)
+    }
+}
+
+@private_kernel
+fn instantiate_guest(ctx: u64, inst: u64) -> u8 noalloc {
+    let words = rt.stack_alloc(8, 8)
+    let module = rt.borrow(GuestModule, rt.load64(inst + rt.offset_of(Contained, module)))
+    let status = run_guest(ctx, inst, rt.ptr(start_guest), words)
+    let initialize = guest_export(module.artifact, module.initialize, module.initialize_length)
+    if status == 0u8 && initialize != 0 {
+        run_guest(ctx, inst, initialize, words)
+    } else {
+        status
+    }
+}
+
+@private_kernel
+fn loan_width(element: u64) -> u64 noalloc {
+    if element == 1 || element == 4 {
+        0
+    } else if element == 2 || element == 5 {
+        1
+    } else if element == 7 || element == 9 {
+        3
+    } else {
+        2
+    }
+}
+
+@private_kernel
+fn measure_loans(types: u64, args: u64, count: u64, out: u64) -> bool noalloc {
+    let mut l = rt.borrow_mut(Loans, out)
+    l.total = 0
+    l.steps = 0
+    l.last = 0
+    l.any = 0
+    let mut fits = true
+    let mut k = 0
+    while k < count && fits {
+        let ty = rt.load8(types + 2 * k)
+        if ty == 10 || ty == 11 {
+            let width = loan_width(rt.load8(types + 2 * k + 1))
+            let n = rt.load64(args + 16 * k + 8)
+            fits = n <= (0xfffffff8 - l.total) >> width
+            if fits {
+                let size = n << width
+                l.any = 1
+                l.last = l.total
+                l.total = l.total + aligned(size, 8)
+                l.steps = l.steps + (((size + 16383) >> 14) << (ty - 10))
+            }
+        }
+        k = k + 1
+    }
+    fits
+}
+
+@private_kernel
+fn copy_loans_in(types: u64, args: u64, count: u64, area: u64) noalloc {
+    let mut at = area
+    let mut k = 0
+    while k < count {
+        let ty = rt.load8(types + 2 * k)
+        if ty == 10 || ty == 11 {
+            let size = rt.load64(args + 16 * k + 8) << loan_width(rt.load8(types + 2 * k + 1))
+            rt.copy(at, rt.load64(args + 16 * k), size)
+            at = at + aligned(size, 8)
+        }
+        k = k + 1
+    }
+}
+
+@private_kernel
+fn copy_loans_back(types: u64, args: u64, count: u64, area: u64) noalloc {
+    let mut at = area
+    let mut k = 0
+    while k < count {
+        let ty = rt.load8(types + 2 * k)
+        if ty == 10 || ty == 11 {
+            let element = rt.load8(types + 2 * k + 1)
+            let size = rt.load64(args + 16 * k + 8) << loan_width(element)
+            let dst = rt.load64(args + 16 * k)
+            if ty == 11 {
+                rt.copy(dst, at, size)
+                let mut j = 0
+                if element == 8 {
+                    while j < size {
+                        rt.store32(dst + j, canonical_lane(5, rt.load32(dst + j)))
+                        j = j + 4
+                    }
+                } else if element == 9 {
+                    while j < size {
+                        rt.store64(dst + j, canonical_lane(6, rt.load64(dst + j)))
+                        j = j + 8
+                    }
+                }
+            }
+            at = at + aligned(size, 8)
+        }
+        k = k + 1
+    }
+}
+
+@private_kernel
+fn pack_arguments(types: u64, args: u64, count: u64, area: u64, words: u64) noalloc {
+    let mut at = area
+    let mut out = words
+    let mut k = 0
+    while k < count {
+        let ty = rt.load8(types + 2 * k)
+        let word = rt.load64(args + 16 * k)
+        if ty == 10 || ty == 11 {
+            let n = rt.load64(args + 16 * k + 8)
+            rt.store64(out, at)
+            rt.store64(out + 8, n)
+            out = out + 8
+            at = at + aligned(n << loan_width(rt.load8(types + 2 * k + 1)), 8)
+        } else if ty == 12 {
+            rt.store64(out, rt.load64(args + 16 * k + 8) & 0xffffffff)
+        } else if ty == 4 {
+            rt.store64(out, (((word & 255) ^ 128) - 128) & 0xffffffff)
+        } else if ty == 5 {
+            rt.store64(out, (((word & 65535) ^ 32768) - 32768) & 0xffffffff)
+        } else if ty == 7 {
+            rt.store64(out, word)
+        } else if ty == 8 || ty == 9 {
+            rt.store64(out, canonical_lane(ty - 3, word))
+        } else {
+            rt.store64(out, word & 0xffffffff)
+        }
+        out = out + 8
+        k = k + 1
+    }
+}
+
+// Marks every handle argument in flight and resolves it, or changes nothing
+// and returns the reason. A release given an orphaned handle consumes it.
+@private_kernel
+fn prepare_handles(root: u64, call: u64, args: u64, id: u64) -> u64 noalloc {
+    let d = rt.borrow(GuestCall, call)
+    let releasing = ((d.flags >> 8) & 255) != 0
+    let mut error = 0
+    let mut i = 0
+    lock(root + 496)
+    while i < d.count && error == 0 {
+        let kind = rt.load64(d.parameters + 16 * i)
+        if kind != 0 {
+            let ordinal = rt.load64(args + 16 * i)
+            let link = owner_link(root, ordinal)
+            let row = rt.load64(link)
+            if row == 0 {
+                error = 2
+            } else if rt.load64(row + 48) == 0xffffffffffffffff {
+                error = 7
+                if releasing && i == 0 {
+                    rt.store64(link, rt.load64(row))
+                    discard(row)
+                }
+            } else {
+                let mut j = 0
+                while j < i {
+                    if rt.load64(d.parameters + 16 * j) != 0 && rt.load64(args + 16 * j) == ordinal {
+                        error = 3
+                    }
+                    j = j + 1
+                }
+                if rt.load64(row + 32) != 0 {
+                    error = 3
+                } else if error == 0 && rt.load64(row + 24) != kind {
+                    error = 4
+                } else if error == 0 && rt.load64(row + 40) != id {
+                    error = 8
+                }
+            }
+        }
+        i = i + 1
+    }
+    if error == 0 {
+        mark_handles(root, d.parameters, args, d.count, 1)
+    }
+    unlock(root + 496)
+    error
+}
+
+@private_kernel
+fn rollback_handles(root: u64, call: u64, args: u64) noalloc {
+    let d = rt.borrow(GuestCall, call)
+    lock(root + 496)
+    mark_handles(root, d.parameters, args, d.count, 0)
+    unlock(root + 496)
+}
+
+// Returns the ordinal or value to publish, or all ones when the instance
+// already holds the pointer.
+@private_kernel
+fn deliver_contained(ctx: u64, call: u64, args: u64, id: u64, bits: u64) -> u64 noalloc {
+    let d = rt.borrow(GuestCall, call)
+    let root = rt.load64(ctx + 344)
+    let row = if d.new_kind == 0 || bits == 0 {
+        0
+    } else {
+        block(ctx, 0, 56, 8, 0)
+    }
+    let mut value = bits
+    lock(root + 496)
+    if ((d.flags >> 8) & 255) != 0 {
+        let link = owner_link(root, rt.load64(args))
+        let old = rt.load64(link)
+        rt.store64(link, rt.load64(old))
+        discard(old)
+    } else {
+        mark_handles(root, d.parameters, args, d.count, 0)
+    }
+    if row != 0 {
+        value = deliver_owner(root, row, d.new_kind, bits, id)
+    }
+    unlock(root + 496)
+    if row != 0 && value == 0 {
+        discard(row)
+        0xffffffffffffffff
+    } else {
+        value
+    }
+}
+
+@private_kernel
+fn result_bits(kind: u64, bits: u64) -> u64 noalloc {
+    if kind == 0 {
+        0
+    } else if kind == 2 {
+        bits
+    } else if kind == 3 || kind == 4 {
+        canonical_lane(kind + 2, bits)
+    } else {
+        bits & 0xffffffff
+    }
+}
+
+// Status 0 returned, 1 recorded a cause and 2 stopped the guest. 3 leaves
+// the instance usable: the loan area was refused before the function ran.
+@private_kernel
+fn run_contained(ctx: u64, inst: u64, call: u64, args: u64, words: u64, entry: u64, loans: u64) -> u8 noalloc {
+    let d = rt.borrow(GuestCall, call)
+    let i = rt.borrow(Contained, inst)
+    let l = rt.borrow(Loans, loans)
+    let module = rt.borrow(GuestModule, i.module)
+    let vm = guest_context(inst)
+    let mut status = 0u8
+    let mut area = 0
+    if l.any != 0 {
+        rt.store64(words, l.total)
+        status = run_guest(ctx, inst, guest_export(i.image, module.area, module.area_length), words)
+        if status == 0u8 {
+            area = rt.load64(words) & 0xffffffff
+            if area == 0
+                || (area & 7) != 0
+                || area + l.total > rt.load64(vm + 8)
+                || area + l.last > 0xffffffff {
+                status = contained_fail(ctx, i.site, rt.global(text_area), 33)
+                if i.state == 0 {
+                    status = 3u8
+                }
+            } else {
+                copy_loans_in(d.types, args, d.count, rt.load64(vm) + area)
+            }
+        }
+    }
+    if status == 0u8 {
+        pack_arguments(d.types, args, d.count, area, words)
+        status = run_guest(ctx, inst, entry, words)
+        rt.store64(loans + rt.offset_of(Loans, last), rt.load64(vm) + area)
+    }
+    status
+}
+
+@private_kernel
+fn finish_contained(
+    ctx: u64,
+    inst: u64,
+    call: u64,
+    args: u64,
+    out: u64,
+    loans: u64,
+    bits: u64,
+) -> u8 noalloc {
+    let d = rt.borrow(GuestCall, call)
+    let i = rt.borrow(Contained, inst)
+    let site = i.site
+    let value = deliver_contained(ctx, call, args, i.id, result_bits(d.flags & 255, bits))
+    let held = d.new_kind != 0 && value == 0xffffffffffffffff
+    if !held {
+        if rt.load64(loans + rt.offset_of(Loans, any)) != 0 {
+            copy_loans_back(d.types, args, d.count, rt.load64(loans + rt.offset_of(Loans, last)))
+        }
+        rt.store64(out, value)
+    }
+    if i.mode == 1 {
+        end_instance(ctx, inst, false)
+    }
+    if held {
+        ffi_error(ctx, site, 5)
+    } else {
+        0u8
+    }
+}
+
+@private_kernel
+fn begin_contained(
+    ctx: u64,
+    call: u64,
+    state: u64,
+    current: u64,
+    args: u64,
+    out: u64,
+    site: u64,
+    entry: u64,
+    loans: u64,
+) -> u8 noalloc {
+    let d = rt.borrow(GuestCall, call)
+    let root = rt.load64(ctx + 344)
+    let id = if current == 0 {
+        contained_counter(rt.offset_of(KernelState, contained_ids))
+    } else {
+        rt.load64(current + rt.offset_of(Contained, id))
+    }
+    let reason = prepare_handles(root, call, args, id)
+    if reason != 0 {
+        ffi_error(ctx, site, reason)
+    } else if !measure_loans(d.types, args, d.count, loans) {
+        rollback_handles(root, call, args)
+        contained_fail(ctx, site, rt.global(text_loans), 36)
+    } else if hirsel_core_work_steps(ctx, 0, 0, rt.load64(loans + rt.offset_of(Loans, steps)), site) != 0u8 {
+        rollback_handles(root, call, args)
+        1u8
+    } else {
+        let inst = if current == 0 {
+            new_instance(ctx, d.module, id, site)
+        } else {
+            current
+        }
+        if inst == 0 {
+            rollback_handles(root, call, args)
+            1u8
+        } else {
+            let i = rt.borrow_mut(Contained, inst)
+            i.site = site
+            i.state = state
+            i.shield = (d.flags >> 8) & 255
+            let mut status = 0u8
+            if current == 0 {
+                status = instantiate_guest(ctx, inst)
+            }
+            if status == 0u8 {
+                let size = 16 * d.count + 8
+                let words = block(ctx, 0, size, 8, 0)
+                rt.zero(words, size)
+                status = run_contained(ctx, inst, call, args, words, entry, loans)
+                let bits = rt.load64(words)
+                discard(words)
+                if status == 0u8 {
+                    finish_contained(ctx, inst, call, args, out, loans, bits)
+                } else if status == 3u8 {
+                    rollback_handles(root, call, args)
+                    if i.mode == 1 {
+                        end_instance(ctx, inst, false)
+                    }
+                    1u8
+                } else {
+                    stop_contained(ctx, inst, out, status)
+                }
+            } else {
+                rollback_handles(root, call, args)
+                stop_contained(ctx, inst, out, status)
+            }
+        }
+    }
+}
+
+@private_kernel
+fn stop_contained(ctx: u64, inst: u64, out: u64, status: u8) -> u8 noalloc {
+    let packed = rt.load64(inst + rt.offset_of(Contained, first))
+    end_instance(ctx, inst, true)
+    if status == 2u8 {
+        rt.store64(out, packed)
+    }
+    status
+}
+
+@private_kernel
+fn call_contained(
+    ctx: u64,
+    call: u64,
+    state: u64,
+    id: u64,
+    generation: u64,
+    args: u64,
+    out: u64,
+    site: u64,
+) -> u8 noalloc {
+    let d = rt.borrow(GuestCall, call)
+    let m = rt.borrow(GuestModule, d.module)
+    let mode = m.mode & 255
+    let loans = rt.stack_alloc(bytes[Loans], 8)
+    let status = enter_contained(ctx, d.module, ((d.flags >> 8) & 255) != 0, site)
+    if status != 0u8 {
+        status
+    } else {
+        let inst = if mode == 0 {
+            task_instance(rt.load64(ctx + 536), d.module)
+        } else if mode == 2 {
+            find_instance(ctx, id, generation)
+        } else {
+            0
+        }
+        let entry = guest_export(m.artifact, d.name, d.name_length)
+        if entry == 0 || (d.flags & 255) > 5 || ((d.flags & 255) == 5) != (d.new_kind != 0) {
+            contained_fail(ctx, site, rt.global(text_image), 28)
+        } else if mode == 1 && d.new_kind != 0 {
+            contained_fail(ctx, site, rt.global(text_owned), 43)
+        } else if mode == 2 && (inst == 0 || rt.load64(inst + rt.offset_of(Contained, module)) != d.module) {
+            ffi_error(ctx, site, 7)
+        } else {
+            begin_contained(ctx, call, state, inst, args, out, site, entry, loans)
+        }
+    }
+}
+
+// Zero after success, one with a recorded cause and two with a packed
+// `GuestStop` in the first word of `out`.
+@private_kernel
+pub fn hirsel_core_contained_call_v4(
+    ctx: u64,
+    call: u64,
+    state: u64,
+    instance: u64,
+    args: u64,
+    out: u64,
+    site: u64,
+) -> u8 noalloc {
+    let mode = rt.load8(rt.load64(call) + 56)
+    if mode > 2 || (mode == 2) != (instance != 0) {
+        contained_fail(ctx, site, rt.global(text_mode), 32)
+    } else if instance == 0 {
+        call_contained(ctx, call, state, 0, 0, args, out, site)
+    } else {
+        call_contained(ctx, call, state, rt.load64(instance), rt.load64(instance + 8), args, out, site)
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_contained_instantiate_v4(ctx: u64, module: u64, out: u64, site: u64) -> u8 noalloc {
+    if rt.load8(module + 56) != 2 {
+        contained_fail(ctx, site, rt.global(text_mode), 32)
+    } else if enter_contained(ctx, module, false, site) != 0u8 {
+        1u8
+    } else {
+        let id = contained_counter(rt.offset_of(KernelState, contained_ids))
+        let inst = new_instance(ctx, module, id, site)
+        if inst == 0 {
+            1u8
+        } else {
+            rt.store64(inst + rt.offset_of(Contained, site), site)
+            let status = instantiate_guest(ctx, inst)
+            if status == 0u8 {
+                rt.store64(out, id)
+                rt.store64(out + 8, 1)
+                0u8
+            } else {
+                stop_contained(ctx, inst, out, status)
+            }
+        }
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_contained_drop_v4(ctx: u64, module: u64, instance: u64, site: u64) -> u8 noalloc {
+    let inst = find_instance(ctx, rt.load64(instance), rt.load64(instance + 8))
+    if rt.load64(contained_task(ctx) + rt.offset_of(ContainedTask, active)) != 0 {
+        contained_fail(ctx, site, rt.global(text_nested), 36)
+    } else if rt.load8(module + 56) != 2
+        || (inst != 0 && rt.load64(inst + rt.offset_of(Contained, module)) != module) {
+        contained_fail(ctx, site, rt.global(text_mode), 32)
+    } else {
+        if inst != 0 {
+            end_instance(ctx, inst, false)
+        }
+        0u8
+    }
+}
+
+// Moves a new instance's key into a resource. Zero closes the instance and
+// records the refusal.
+@private_kernel
+pub fn hirsel_core_contained_own_v4(ctx: u64, module: u64, key: u64, site: u64) -> u64 noalloc {
+    let r = hirsel_core_resource_alloc(ctx, 16, 8, 16, 0)
+    if r.ptr == 0 {
+        let dropped = hirsel_core_contained_drop_v4(ctx, module, key, site)
+        hirsel_core_raise_capacity(ctx, site, r.requested, r.available)
+    } else {
+        rt.store64(r.ptr, rt.load64(key))
+        rt.store64(r.ptr + 8, rt.load64(key + 8))
+    }
+    r.ptr
+}
+
+@private_kernel
+pub fn hirsel_core_instance_drop(ctx: u64, id: u64, generation: u64) noalloc {
+    let inst = find_instance(ctx, id, generation)
+    if inst != 0 {
+        if rt.load64(rt.load64(ctx + 536) + rt.offset_of(ContainedTask, active)) != 0 {
+            let nested = contained_fail(ctx, 0, rt.global(text_nested), 36)
+        } else {
+            end_instance(ctx, inst, false)
+        }
+    }
+}
+
+// A mechanical release keeps no result and no failure. A stop has just
+// orphaned the handle, and this is its last use.
+@private_kernel
+fn release_contained(ctx: u64, ordinal: u64) noalloc {
+    let root = rt.load64(ctx + 344)
+    lock(root + 496)
+    let row = rt.load64(owner_link(root, ordinal))
+    let kind = rt.load64(row + 24)
+    let id = rt.load64(row + 40)
+    let generation = rt.load64(row + 48)
+    unlock(root + 496)
+    let call = rt.load64(kind + 16)
+    if call != 0 && generation == 1 {
+        let args = rt.stack_alloc(16, 8)
+        let out = rt.stack_alloc(8, 8)
+        rt.store64(args, ordinal)
+        rt.store64(args + 8, 0)
+        let head = hirsel_core_causes_take(ctx)
+        let status = call_contained(ctx, call, 0, id, generation, args, out, 0)
+        hirsel_core_causes_drop(hirsel_core_causes_take(ctx))
+        rt.store64(ctx + 200, head)
+    }
+    lock(root + 496)
+    let link = owner_link(root, ordinal)
+    let left = rt.load64(link)
+    let orphan = left != 0 && (call == 0 || rt.load64(left + 48) == 0xffffffffffffffff)
+    if orphan {
+        rt.store64(link, rt.load64(left))
+    }
+    unlock(root + 496)
+    if orphan {
+        discard(left)
+    }
+}
