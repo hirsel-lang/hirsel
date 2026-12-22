@@ -630,9 +630,14 @@ at each of these points. QUIC sends no CONNECTION_CLOSE for that failure.
 - Application-key installation enables the reserved receive pool and initializes the
   tables for in-flight application data. If those tables cannot be funded, the handshake
   stops before `Connected` and the endpoint sends no 1-RTT packets.
-- At stream creation, the endpoint reserves a page index for a receive direction and
-  send-piece tables for a send direction. On refusal the peer sees no frame opening
-  a local stream and receives no ACK for a packet whose processing needed the new stream.
+- A stream opens with empty tables. Its receive page index is funded by the packet whose
+  data first needs it, and its send-piece table by the first write. Each grows on demand
+  within the stream's windows. On refusal the peer sees no frame opening a local stream
+  and receives no ACK for the packet whose processing needed the memory.
+- Sent-packet and in-flight tables start small and double as the congestion window opens.
+  A table grown past its starting size is returned once nothing is in flight.
+  Discarding a packet-number space frees its tables. The received-packet history is
+  funded in full at admission.
 
 Wire checks use the slice's length. Retained memory follows [MEM-24](budgets.md).
 Each holder pays the whole backing's capacity rounded up to eight bytes plus the shared
