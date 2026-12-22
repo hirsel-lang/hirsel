@@ -356,6 +356,11 @@ fn wide_place(
 // owner, and only a write to the box itself replaces its payload.
 const FAR_STEP: u32 = 4294967295
 
+// Marks a step to an element of a list or an inline array. A list has one owner, so writing
+// inside an element moves no other part of it, and fields that differ beyond the step are
+// apart whether or not the elements are the same.
+const ELEMENT_STEP: u32 = 4294967294
+
 // The fields a place names, outermost first.
 fn field_path(
     m: source.syntax.Module,
@@ -368,7 +373,16 @@ fn field_path(
         Name(..) if c.kind[at] == check.LOCAL => Some((int.widen(c.target[at]), ir.empty_list())),
         Index(base: b, ..) => {
             let (local, take mut path) = field_path(m, c, b)?
-            ir.push(mut path, FAR_STEP)
+            let t = type_at(c, b)
+            let direct = types.element(c.tys, t) != None || types.inline_parts(c.tys, t) != None
+            ir.push(
+                mut path,
+                if direct && column_of(m, c, b) == None {
+                    ELEMENT_STEP
+                } else {
+                    FAR_STEP
+                },
+            )
             Some((local, take path))
         }
         Field(base: b, ..) => {
@@ -406,7 +420,7 @@ fn fields_apart(
     let mut i = 0u64
     while i < list.len(xs) && i < list.len(ys) && xs[i] != FAR_STEP && ys[i] != FAR_STEP {
         if xs[i] != ys[i] {
-            return true
+            return xs[i] != ELEMENT_STEP && ys[i] != ELEMENT_STEP
         }
         i += 1
     }
@@ -721,7 +735,7 @@ fn args_leave_local(
     if steady_local(m, c, l, local) {
         return true
     }
-    if l.program.captured[local] {
+    if l.program.captured[local] && c.local_mut[local] {
         return false
     }
     for j in from .. int.widen(args.len) {
@@ -921,8 +935,66 @@ fn rename_home(
     true
 }
 
-// Bind statement `s`, a wide immutable copy of a place, to that place. Nothing in the rest
-// of its block, up to statement `high` and the tail `end`, may write or move the source.
+// The last statement after `s` that may read the storage `local` is bound to, or `high` when
+// the tail may. A later binding made from it may lie there too, unless it holds one plain word.
+fn last_read(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: u64,
+    high: u64,
+    end: Option[source.syntax.ExprId],
+    local: u64,
+) -> u64 {
+    let mut lent: List[u64] = [local]
+    let mut last = s
+    for i in s + 1 .. high {
+        let reads = match m.stmts[i] {
+            Let(value: x, ..) | Eval(x) => mentions_any(m, c, x, lent),
+            Assign(target: x, value: y, ..) => {
+                mentions_any(m, c, x, lent) || mentions_any(m, c, y, lent)
+            }
+        }
+        if !reads {
+            continue
+        }
+        last = i
+        if let Let(value: x, ..) = m.stmts[i] {
+            let bound: u64 = int.widen(c.binds[i])
+            let viewed = match source.syntax.expr(m, x) {
+                Moved(mode: md, ..) => md == source.syntax.VIEW,
+                _ => false,
+            }
+            if bound < list.len(c.local_ty) {
+                let t = c.local_ty[bound]
+                if viewed || words(m, c, t) != 1 || !types.plain(m, c.tys, c.field_ty, t) {
+                    ir.push(mut lent, bound)
+                }
+            }
+        }
+    }
+    match end {
+        Some(x) if mentions_any(m, c, x, lent) => high,
+        _ => last,
+    }
+}
+
+fn mentions_any(
+    m: source.syntax.Module,
+    c: check.Checked,
+    x: source.syntax.ExprId,
+    locals: List[u64],
+) -> bool {
+    for local in locals {
+        if expr_mentions_local(m, c, x, local) {
+            return true
+        }
+    }
+    false
+}
+
+// Bind statement `s`, a wide immutable copy of a place, to that place. Until the last read of
+// the binding, nothing in the rest of its block, up to statement `high` and the tail `end`,
+// may write or move that place.
 fn lend_binding(
     m: source.syntax.Module,
     c: check.Checked,
@@ -954,18 +1026,21 @@ fn lend_binding(
     if l.program.captured[root] && c.local_mut[root] || !can_borrow_place(m, c, l, v, root) {
         return Ok(false)
     }
-    for i in s + 1 .. high {
+    let last = last_read(m, c, s, high, end, local)
+    for i in s + 1 .. least(last + 1, high) {
         let changed = match m.stmts[i] {
-            Let(value: x, ..) | Eval(x) => expr_may_modify_local(m, c, x, root),
+            Let(value: x, ..) | Eval(x) => expr_may_change(m, c, x, root, Some(v)),
             Assign(target: x, value: y, ..) => {
-                expr_mentions_local(m, c, x, root) || expr_may_modify_local(m, c, y, root)
+                writes_place(m, c, x, root, Some(v))
+                    || expr_may_change(m, c, x, root, Some(v))
+                    || expr_may_change(m, c, y, root, Some(v))
             }
         }
         if changed {
             return Ok(false)
         }
     }
-    if let Some(x) = end && expr_may_modify_local(m, c, x, root) {
+    if let Some(x) = end && last == high && expr_may_change(m, c, x, root, Some(v)) {
         return Ok(false)
     }
     let mark = list.len(l.scope)
