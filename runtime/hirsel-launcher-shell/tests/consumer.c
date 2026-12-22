@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <assert.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -130,6 +131,18 @@ static void processes(W dir, Result fixture) {
     assert(r.tag == 1 && r.a == 3 && r.b == ENOEXEC);
     close(exe.a);
     assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
+    // binfmt_misc runs the other Linux target's images. No other machine seals.
+    unsigned short machines[] = {EM_X86_64,EM_AARCH64,EM_ARM};
+    Elf64_Ehdr head;
+    memcpy(&head,image.p,sizeof head);
+    head.e_type = ET_DYN;
+    for (int i=0;i<3;i++) {
+        head.e_machine = machines[i];
+        List other = {&head,64,64};
+        CALL(0, ARG(other));
+        assert(r.tag == (i == 2));
+        if (!r.tag) close(r.a);
+    }
     munmap(image.p,image.n);
     List name = TEXT("lsp/hirsel-lsp");
     CALL(7,dir,ARG(name),0500);

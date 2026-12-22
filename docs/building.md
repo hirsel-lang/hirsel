@@ -256,7 +256,9 @@ opened stops the program before `main` with guest status 103 and
 appears for a `ScopedDir` grant.
 
 `--target` defaults to the host. Cross-build with `hirsel build` and run the
-result on its target. Local `run` and `test` require the host target.
+result on its target. Local `run` requires the host target. `hirsel test --target`
+links the other Linux target's tests and
+[runs them through `binfmt_misc`](spec/cli.md#native-build-options).
 
 ## Call compute from a native host
 

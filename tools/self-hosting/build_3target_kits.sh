@@ -49,6 +49,14 @@ for target in "${targets[@]}"; do
             echo 'pkg_v1.Workspace(members: ["hirsel-source", "hirsel-unicode-text", "hirsel-guest-eval", "hirsel-registry-check", "hirsel-code-admission", "hirsel-read-source", "hirsel-native-archive", "hirsel-compiler"])' >hirsel.hdata
             "$work/hirsel" lock .
         )
+        if [[ -n $sdk ]]; then
+            "${runtime[@]}" direct runtime "$work/rt-build" "$work/arm" "$work/hirsel" aarch64
+            arm=$t/targets/aarch64-unknown-linux-gnu
+            mkdir -p "$arm"
+            install -m400 "$work/arm/sim.shell" "$arm/tasks-shell"
+            install -m400 "$work/arm/sim.shell.descriptor" "$arm/descriptor"
+            test "$(wc -c <"$arm/descriptor")" = 65
+        fi
     else
         # Cross staging also built host-only LSP and development executables.
         install -m400 "$work/$target/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,*.capture,*.sha256} "$t/"

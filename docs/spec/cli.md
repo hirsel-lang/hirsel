@@ -1224,7 +1224,14 @@ with the build's `result.native.plan` ([native selection](programs.md#prog-10-co
 Use `--backend direct` or omit the backend. A different engine
 exits 2 with `--backend VALUE is unavailable with Direct`. There is no option
 to choose a C compiler, sysroot, emulator or embedded line table.
-Local `run` and `test` require the host target. Cross-build with `build`.
+Cross-build with `build`. Local `run` requires the host target.
+
+On a Linux host `test --target` accepts the other Linux target when the toolchain
+has its shell. The kernel executes each test program through its `binfmt_misc`
+handler, such as QEMU's, which needs the `O` flag (open the binary for the
+interpreter). Without a handler the command fails and names it. `--link-only`
+links the tests and needs none. `--entry`, `--coverage` and tests that take
+`Exec` require the host target.
 
 | Target | Linker |
 |---|---|

@@ -265,6 +265,7 @@ Use a prepared host CLI with a current host Tasks shell. The Linux arm64
 builder runs the compiler's `shell-descriptor` command on the Sim shell.
 Its descriptor covers the ELF image, ABI and layout. Install the shell
 and descriptor from the same build into a private copy of the kit.
+The released Linux x86-64 kit already holds both.
 
 ```sh
 cli=$kit/hirsel
