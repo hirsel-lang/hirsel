@@ -233,6 +233,15 @@ A test with a report control may write only beneath its private directory. Landl
 refuses writes through any other directory grant. A launch without the prefix may
 write only in its report directory.
 
+## `hirsel run` sessions
+
+`hirsel run` prefixes its launch with one argument of one byte, which never enters guest
+argv. Bit 1 appends the caller's environment to the child's, without `HIRSEL_` and `LISTEN_`
+names other than `HIRSEL_NETWORK_SETTINGS`. Bit 2, valid only with bit 1, writes guest stdout
+and stderr to the caller's descriptors 3 and 4. Boot moves descriptor 3 aside before the
+toolchain takes its place. A closed or unwritable descriptor, or one that is the launcher's
+standard output, is refused before spawn.
+
 ## Private Linux reactor test controls
 
 The test launcher accepts the following pair together, separate from guest

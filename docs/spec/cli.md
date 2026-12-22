@@ -1309,9 +1309,18 @@ the CLI's exit before acquiring its grants.
 The CLI reaps the entry and returns its exit code, or 128 plus the signal number if a
 signal killed it. The plain command also reports a nonzero outcome on stderr.
 
+The entry sees the caller's environment through its `Env` grant, except the names
+[no `Env` grant covers](launch.md). A package or source that `hirsel run` refuses exits 1
+and starts nothing.
+
 With `hirsel run --json`, redirect guest stdout to file descriptor 3 and guest
-stderr to file descriptor 4. Standard output carries one JSON document with
-the guest exit code or signal.
+stderr to file descriptor 4: `hirsel run app --json 3>guest.out 4>guest.err`. Standard output
+carries one JSON document. `result.guest.exit` is the guest's exit code and
+`result.guest.signal` the signal that killed it; the other one is null. `outcome.kind` is
+`Exited` for exit 0. Any other end is `GuestFailed` with error code `guest_failed`,
+and the command returns the guest's status as the plain command does. A descriptor 3 or 4
+that is closed, not writable or the same file as standard output exits 2 with
+`invalid_input` before the guest starts.
 
 ### Rebinding a local directory
 
