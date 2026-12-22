@@ -28,9 +28,52 @@ pub fn phases() -> List[String] {
 }
 
 /// The work a build may count beside its phases: the definitions it checked, those it could not
-/// reuse from an earlier build, and the reachable bodies with those it compiled again.
+/// take from an earlier build, the reachable bodies, and the native units it compiled and reused.
 pub fn work() -> List[String] {
-    ["definitions", "rechecked", "reachable", "compiled"]
+    ["definitions", "rechecked", "reachable", "compiled", "reused"]
+}
+
+/// What perf counts over a build, before any host's own spelling.
+pub fn events() -> List[String] {
+    ["instructions:u", "cycles:u", "faults", "duration_time"]
+}
+
+/// What an edit row changes between its builds: a file below the compiler sources, the text in
+/// it, and what replaces that text.
+pub const EDITED: (
+    String,
+    String,
+    String,
+) = ("hirsel-compiler/check_scope.hirsel", "` was not found\"", "` cannot be found\"")
+
+/// A release build of the compiler in `run`, which holds `toolchain` and `compiler`.
+pub fn build(run: String, jobs: u64) -> List[String] {
+    [
+        "-C", "\(run)/compiler", "HOME=\(run)", "HIRSEL_CACHE_DIR=\(run)/cache",
+        "HIRSEL_NO_RESIDENT=1", "HIRSEL_MAX_JOBS=\(jobs)",
+        "taskset",
+        "-c",
+        cpus(jobs),
+        "setarch",
+        "-R", "\(run)/toolchain/hirsel",
+        "build",
+        "hirsel-compiler",
+        "--release",
+        "--frozen",
+        "--offline",
+        "--json",
+        "--report-phases",
+        "-o", "\(run)/image",
+    ]
+}
+
+/// The CPUs one job and four jobs get, each a core of its own.
+pub fn cpus(jobs: u64) -> String {
+    if jobs == 1u64 {
+        string.from("4")
+    } else {
+        string.from("4,6,8,10")
+    }
 }
 
 fn family() -> decl.Family {
@@ -46,16 +89,8 @@ fn family() -> decl.Family {
 }
 
 fn work_metrics() -> List[model.wire.MetricDecl] {
-    let mut ms: List[
-        model.wire.MetricDecl,
-    ] = [
-        decl.wall_ns("wall_ns"),
-        decl.peak_rss(),
-        decl.tally("checked"),
-        decl.tally("reused"),
-        decl.tally("relinked"),
-        decl.tally("charged"),
-    ]
+    let mut ms = decl.runtime()
+    list.push(mut ms, decl.tally("faults"))
     for p in phases() {
         list.push(mut ms, decl.optional(decl.wall_ns("phase_\(p)_ns")))
     }
@@ -65,41 +100,69 @@ fn work_metrics() -> List[model.wire.MetricDecl] {
     ms
 }
 
-pub fn rows() -> List[model.catalog.Row] {
-    let self_host = family()
-    let mut out: List[model.catalog.Row] = list.new()
-    for m in [Cold, Edit] {
-        let name = mode_name(m)
-        for jobs in [1u64, 4u64] {
-            list.push(
-                mut out,
-                decl.row(self_host, "compile/self-host/\(name)/j\(jobs)", work_metrics()),
-            )
+fn row_id(m: Mode, jobs: u64) -> String {
+    "compile/self-host/\(mode_name(m))/j\(jobs)"
+}
+
+/// Every row's mode and jobs.
+fn cells() -> List[(Mode, u64)] {
+    [(Cold, 1u64), (Cold, 4u64), (Edit, 1u64), (Edit, 4u64)]
+}
+
+/// The mode and jobs of a row, or None for a row this family does not declare.
+pub fn cell(row: String) -> Option[(Mode, u64)] {
+    for (m, jobs) in cells() {
+        if row_id(m, jobs) == row {
+            return Some((m, jobs))
         }
+    }
+    None
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let mut out: List[model.catalog.Row] = list.new()
+    for (m, jobs) in cells() {
+        list.push(mut out, decl.row(family(), row_id(m, jobs), work_metrics()))
     }
     out
 }
 
-/// What one build reports. `cold_parts` counts parts compiled from source in this build;
-/// `std_prelowered` says std came lowered from a cache rather than from this build.
+/// What one build reports.
 pub type Build: key {
     mode: Mode,
-    jobs: u64,
-    cold_parts: u64,
-    std_prelowered: bool,
-    checked: u64,
-    reused: u64,
-    relinked: u64,
-    charged: u64,
-    peak_rss_bytes: u64,
+    instructions: u64,
+    cycles: u64,
+    faults: u64,
     wall_ns: u64,
-    phases: List[(String, Option[u64])],
+    peak_rss_bytes: u64,
+    phases: List[(String, u64)],
     work: List[(String, u64)]
 }
 
+/// One build from its row's evidence: the compiler's response, perf's counts and GNU time's
+/// peak RSS.
+pub fn read(mode: Mode, response: String, counts: String, rss: String) -> Result[Build, String] {
+    let cs = host.counters.parse_either(counts, events())
+        ?=> |e| "counters: \(host.counters.count_error_text(e))"
+    let peak = host.resources.parse_rss(rss) ?=> |_| "rss holds no peak RSS"
+    if peak.note != Plain {
+        return Error(string.from("GNU time reported a failed build"))
+    }
+    Ok(Build(
+        mode: mode,
+        instructions: cs[0u64].value,
+        cycles: cs[1u64].value,
+        faults: cs[2u64].value,
+        wall_ns: cs[3u64].value,
+        peak_rss_bytes: peak.bytes,
+        phases: reported_phases(response)?,
+        work: reported_work(response),
+    ))
+}
+
 /// The phases a `hirsel build --json --report-phases` response measured, in its order, as
-/// `Build.phases`. A phase the build did not measure is absent, so `observe` reports it unknown.
-pub fn reported_phases(response: String) -> Result[List[(String, Option[u64])], String] {
+/// `Build.phases`. A phase the build did not measure is absent.
+pub fn reported_phases(response: String) -> Result[List[(String, u64)], String] {
     region r {
         let Ok(doc) = std.json.parse(r, response) else {
             return Error(string.from("a build response is not JSON"))
@@ -113,7 +176,7 @@ pub fn reported_phases(response: String) -> Result[List[(String, Option[u64])], 
         let Some(n) = std.json.array_len(items) else {
             return Error(string.from("build phases are not an array"))
         }
-        let mut out: List[(String, Option[u64])] = list.new()
+        let mut out: List[(String, u64)] = list.new()
         for i in 0u64 .. n {
             let Some(item) = std.json.array_get(items, i) else {
                 return Error(string.from("build phases are not an array"))
@@ -127,7 +190,7 @@ pub fn reported_phases(response: String) -> Result[List[(String, Option[u64])], 
             let (Some(name), Some(ns)) = (std.json.as_text(name_v), std.json.as_u64(ns_v)) else {
                 return Error(string.from("a build phase name is not text or its ns not a count"))
             }
-            list.push(mut out, (string.from(name), Some(ns)))
+            list.push(mut out, (string.from(name), ns))
         }
         Ok(take out)
     }
@@ -142,6 +205,7 @@ pub fn reported_work(response: String) -> List[(String, u64)] {
         ("rechecked", ["rechecked"]),
         ("reachable", ["reachable", "bodies"]),
         ("compiled", ["native", "compiled"]),
+        ("reused", ["native", "reused"]),
     ]
     let mut out: List[(String, u64)] = list.new()
     region r {
@@ -165,25 +229,34 @@ pub fn reported_work(response: String) -> List[(String, u64)] {
     out
 }
 
-/// The claim a build supports. A cold claim needs cold parts and std lowered in this build; an
-/// edit claim needs reuse and a recheck. Phases are only the declared ones, each at most once.
+/// The claim a build supports. A cold build compiled units and reused none; an edit rechecked
+/// and compiled some and reused others. Phases are only the declared ones, each at most once.
 pub fn verify(b: Build) -> Result[(), String] {
+    let (
+        Some(compiled),
+        Some(reused),
+        Some(rechecked),
+        Some(all),
+    ) = (
+        counted(b, "compiled"),
+        counted(b, "reused"),
+        counted(b, "rechecked"),
+        counted(b, "definitions"),
+    ) else {
+        return Error(string.from("the build did not count its work"))
+    }
+    if compiled == 0u64 {
+        return Error(string.from("the build compiled nothing"))
+    }
+    if rechecked == 0u64 || rechecked > all {
+        return Error("rechecked \(rechecked) of \(all) definitions")
+    }
     match b.mode {
-        Cold => {
-            if b.cold_parts == 0u64 {
-                return Error(string.from("cold claim with zero cold parts"))
-            }
-            if b.std_prelowered {
-                return Error(string.from("cold claim over a prelowered std"))
-            }
+        Cold => if reused > 0u64 {
+            return Error("cold claim over \(reused) reused units")
         },
-        Edit => {
-            if b.reused == 0u64 {
-                return Error(string.from("edit claim reused nothing"))
-            }
-            if b.checked == 0u64 {
-                return Error(string.from("edit claim checked nothing"))
-            }
+        Edit => if reused == 0u64 {
+            return Error(string.from("edit claim reused nothing"))
         },
     }
     if b.wall_ns == 0u64 || b.peak_rss_bytes == 0u64 {
@@ -195,11 +268,6 @@ pub fn verify(b: Build) -> Result[(), String] {
             return Error("phase \(name) is undeclared or repeated")
         }
         list.push(mut seen, clone(name))
-    }
-    if let (Some(n), Some(all)) = (counted(b, "rechecked"), counted(b, "definitions")) {
-        if n > all {
-            return Error("rechecked \(n) of \(all) definitions")
-        }
     }
     Ok(())
 }
@@ -213,49 +281,23 @@ fn counted(b: Build, name: String) -> Option[u64] {
     None
 }
 
-/// The work counts a verified build carries, as metrics.
-pub fn work_measured(b: Build) -> List[model.wire.Metric] {
-    let mut ms: List[model.wire.Metric] = list.new()
-    for name in work() {
-        if let Some(n) = counted(b, name) {
-            list.push(mut ms, decl.whole(name, n))
-        }
-    }
-    ms
-}
-
-/// A verified build as a Sample. Unavailable phases are evidence `compile.phase.<name>=unknown`.
-pub fn observe(
-    c: decl.Context,
-    r: model.catalog.Row,
-    b: Build,
-) -> Result[model.wire.Sample, String] {
+/// A verified build's metrics. A phase it did not report is left out, never zero.
+pub fn metrics(b: Build) -> Result[List[model.wire.Metric], String] {
     verify(b)?
     let mut ms: List[
         model.wire.Metric,
     ] = [
+        decl.whole("instructions", b.instructions),
+        decl.whole("cycles", b.cycles),
         decl.whole("wall_ns", b.wall_ns),
         decl.whole("peak_rss_bytes", b.peak_rss_bytes),
-        decl.whole("checked", b.checked),
-        decl.whole("reused", b.reused),
-        decl.whole("relinked", b.relinked),
-        decl.whole("charged", b.charged),
+        decl.whole("faults", b.faults),
     ]
-    let mut ev: List[model.wire.Evidence] = [decl.note("compile.jobs", "\(b.jobs)")]
-    for p in phases() {
-        let mut found: Option[u64] = None
-        for (name, v) in b.phases {
-            if name == p {
-                found = v
-            }
-        }
-        match found {
-            Some(ns) => list.push(mut ms, decl.whole("phase_\(p)_ns", ns)),
-            None => list.push(mut ev, decl.note("compile.phase.\(p)", "unknown")),
-        }
+    for (name, ns) in b.phases {
+        list.push(mut ms, decl.whole("phase_\(name)_ns", ns))
     }
-    for m in work_measured(b) {
-        list.push(mut ms, clone(m))
+    for (name, n) in b.work {
+        list.push(mut ms, decl.whole(name, n))
     }
-    decl.measured(c, r, 1u64, take ms, take ev)
+    Ok(ms)
 }

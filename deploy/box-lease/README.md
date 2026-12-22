@@ -15,7 +15,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), a kit family (Store, AWFY, runtime or systems) and the uploaded kit's manifest digest and commit. The service copies the upload into
+  or `pmu portable`), a kit family (Store, AWFY, runtime, compile or systems) and the uploaded kit's manifest digest and commit. The service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused before any row runs.
@@ -40,6 +40,11 @@ handles one request per run:
   GNU time for its own peak RSS (`time`). `awfy/size/original-14` runs all 14
   workloads and, once each verifies, `/usr/bin/strip` (`verified`,
   `stripped_bytes`). Every row returns the harness's sha256 as `image`.
+- A compile row runs several such units in one run folder: `tar` for the commit's
+  toolchain, `tar` for its compiler sources, then one release build of
+  `hirsel-compiler`, which alone is counted (`response.json`, `counts`, `rss`,
+  `cpuinfo`). One job runs on CPU 4 and four jobs on CPUs 4, 6, 8 and 10. An edit row
+  first builds once, uncounted, changes one message in the sources, and must reuse units.
 - A Wire or Place load row runs a server (CPUs 4 and 6) and its client (CPUs 12
   and 14) as two such units: once under GNU time for latency and CPU, then for one
   second under `strace -c`, which only counts socket calls.
