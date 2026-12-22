@@ -413,7 +413,10 @@ int main(int argc, char **argv, char **envp) {
     CALL(22,child,ARG(from));
     assert(r.tag == 1 && !r.a && r.b == 2);
     CALL(25,child,ARG(from),ARG(to));
-    assert(!ok() && !stat("lsp/published",&st) && st.st_mode == (S_IFREG|0700));
+    assert(!ok() && !stat("lsp/published",&st));
+    mode_t mask = umask(0);
+    umask(mask);
+    assert(st.st_mode == (S_IFREG|(0755 & ~mask)));
     CALL(5,ARG(sub));
     Result fixture = r;
     assert(ok() >= 3);
