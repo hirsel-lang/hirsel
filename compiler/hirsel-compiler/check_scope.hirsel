@@ -434,6 +434,8 @@ pkg fn viewed_write(m: source.syntax.Module, n: u32, x: source.syntax.ExprId, ta
     let mut r = refuse_rule(m, n, "OWN-10", take message)
     if let Some(take edit) = indexed_rewrite(m, x) {
         r.detail.rows[0].edits = [take edit]
+    } else if let Some(take edit) = narrow_scope_rewrite(m, x) {
+        r.detail.rows[0].edits = [take edit]
     }
     r
 }
@@ -620,6 +622,164 @@ fn indexed_rewrite(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[R
         return Some(Repair(kind: SuggestedEdit, start: start, end: source.lex.end(span), text: take text))
     }
     None
+}
+
+// Byte range of a block statement `[start, end]`, or None if `let` cannot be located.
+fn stmt_bounds(m: source.syntax.Module, st: source.syntax.Stmt) -> Option[(u64, u64)] {
+    match st {
+        Let(name: n, value: v, ..) => {
+            let mut k = n
+            let mut steps = 0u64
+            while k > 0 && steps < 4 && !spelled(m, k, "let") {
+                k -= 1
+                steps += 1
+            }
+            if !spelled(m, k, "let") { return None }
+            Some((int.widen(source.syntax.token(m, k).span.start), source.lex.end(source.syntax.expr_span(m, v))))
+        }
+        Eval(e) => {
+            let s = source.syntax.expr_span(m, e)
+            Some((int.widen(s.start), source.lex.end(s)))
+        }
+        Assign(target: t, value: v, ..) => {
+            let s = source.syntax.expr_span(m, t)
+            let e = source.syntax.expr_span(m, v)
+            Some((int.widen(s.start), source.lex.end(e)))
+        }
+    }
+}
+
+// Whether `e` is a direct view expression that cannot safely outlive a narrowed block.
+fn direct_view_expr(m: source.syntax.Module, e: source.syntax.ExprId, v: String) -> bool {
+    match source.syntax.expr(m, e) {
+        Name(token: t) => token_text(m, t) == v,
+        Moved(mode: md, ..) => md == source.syntax.VIEW,
+        _ => false,
+    }
+}
+
+// When a lexical `let v = ...` viewing `x` is dead at and after the write to `x`,
+// suggest narrowing `v` to a sub-block covering only its uses before the write.
+fn narrow_scope_rewrite(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[Repair] {
+    if !simple_place(m, x) { return None }
+    let target = expr_text(m, x)
+    let at = source.syntax.expr_span(m, x)
+    let at_start: u64 = int.widen(at.start)
+    let at_end = source.lex.end(at)
+    let mut best: Option[u64] = None
+    let mut best_len = 0u64
+    for k in 0u64 .. source.syntax.expr_count(m) {
+        let Block(..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(k))) else { continue }
+        let s = source.syntax.expr_span(m, source.syntax.ExprId(index: ir.narrow(k)))
+        let lo: u64 = int.widen(s.start)
+        let hi = source.lex.end(s)
+        if lo <= at_start && hi >= at_end {
+            let len = hi - lo
+            if best == None || len < best_len {
+                best = Some(k)
+                best_len = len
+            }
+        }
+    }
+    let Some(bk) = best else { return None }
+    let Block(stmts: r, tail: tail, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(bk))) else {
+        return None
+    }
+    let block_end = source.lex.end(source.syntax.expr_span(m, source.syntax.ExprId(index: ir.narrow(bk))))
+    let lo: u64 = int.widen(r.start)
+    let hi: u64 = lo + int.widen(r.len)
+    let mut w_idx = hi
+    let mut rest_start = block_end
+    for i in lo .. hi {
+        let Some((s, e)) = stmt_bounds(m, m.stmts[i]) else { continue }
+        if s <= at_start && e >= at_end {
+            w_idx = i
+            rest_start = s
+            break
+        }
+    }
+    if w_idx == hi {
+        let Some(t) = tail else { return None }
+        let ts = source.syntax.expr_span(m, t)
+        if int.widen(ts.start) > at_start || source.lex.end(ts) < at_end { return None }
+        rest_start = int.widen(ts.start)
+    }
+    if w_idx <= lo + 1 { return None }
+    let rest_text = source_text(m, rest_start, block_end)
+    let mut j = w_idx - 1
+    while j > lo {
+        j -= 1
+        let Let(name: vn, mutable: false, value: v_init, ..) = m.stmts[j] else { continue }
+        let v = token_text(m, vn)
+        if v == "_" || !names_word(expr_text(m, v_init), target) || names_word(rest_text, v) { continue }
+        let Some((v_start, v_end)) = stmt_bounds(m, m.stmts[j]) else { continue }
+        // Single `let u = <expr using v>` between `let v` and the write: fold `let v` into `u`'s initializer.
+        if w_idx == j + 2 {
+            if let Let(name: un, value: u_val, ..) = m.stmts[j + 1] {
+                let u = token_text(m, un)
+                if u == "_" || !names_word(expr_text(m, u_val), v) || names_word(expr_text(m, v_init), u)
+                    || direct_view_expr(m, u_val, v) { return None }
+                let Some((u_start, u_end)) = stmt_bounds(m, m.stmts[j + 1]) else { return None }
+                let val_start: u64 = int.widen(source.syntax.expr_span(m, u_val).start)
+                if val_start <= u_start { return None }
+                let text = ir.cat7(
+                    source_text(m, u_start, val_start),
+                    "{ ",
+                    source_text(m, v_start, v_end),
+                    "; ",
+                    source_text(m, val_start, u_end),
+                    " }",
+                    "",
+                )
+                return Some(Repair(kind: SuggestedEdit, start: v_start, end: u_end, text: take text))
+            }
+        }
+        // Only non-binding statements between `let v` and the write: wrap them in a block.
+        let mut all_non_let = true
+        for k in j + 1 .. w_idx {
+            if let Let(..) = m.stmts[k] { all_non_let = false; break }
+        }
+        if !all_non_let { return None }
+        let Some((mid_start, _)) = stmt_bounds(m, m.stmts[j + 1]) else { return None }
+        let Some((_, last_end)) = stmt_bounds(m, m.stmts[w_idx - 1]) else { return None }
+        if !names_word(source_text(m, mid_start, last_end), v) { return None }
+        let mut line = v_start
+        while line > 0 && m.source[line - 1] != b'\n' { line -= 1 }
+        let indent = source_text(m, line, v_start)
+        let body = source_text(m, v_start, last_end)
+        let mut out: Bytes = ir.empty_list()
+        if names_newline(body) {
+            ir.extend(mut out, string.as_bytes("{\n"))
+            ir.extend(mut out, string.as_bytes(indent))
+            ir.extend(mut out, string.as_bytes("    "))
+            let bs = string.as_bytes(body)
+            for b in bs {
+                ir.push(mut out, b)
+                if b == b'\n' {
+                    ir.extend(mut out, string.as_bytes("    "))
+                }
+            }
+            ir.extend(mut out, string.as_bytes("\n"))
+            ir.extend(mut out, string.as_bytes(indent))
+            ir.extend(mut out, string.as_bytes("}"))
+        } else {
+            ir.extend(mut out, string.as_bytes("{ "))
+            ir.extend(mut out, string.as_bytes(body))
+            ir.extend(mut out, string.as_bytes(" }"))
+        }
+        match ir.from_utf8(take out) {
+            Ok(take text) => return Some(Repair(kind: SuggestedEdit, start: v_start, end: last_end, text: take text)),
+            Error(_) => return None,
+        }
+    }
+    None
+}
+
+fn names_newline(text: String) -> bool {
+    for b in string.as_bytes(text) {
+        if b == b'\n' { return true }
+    }
+    false
 }
 
 pkg fn missing_waits(m: source.syntax.Module, t: u32) -> Refusal {

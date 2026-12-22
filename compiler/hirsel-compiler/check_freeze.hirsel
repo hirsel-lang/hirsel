@@ -89,12 +89,18 @@ pub fn freeze_subject(
     m: source.syntax.Module,
     mut c: Ctx,
     x: source.syntax.ExprId,
+    p: source.syntax.PatId,
 ) -> Result[(), Refusal] {
     let at: u64 = int.widen(x.index)
     if c.kind[at] == VIEW_BINDING {
         if let Tuple(items: r, ..) = source.syntax.expr(m, x) {
-            for i in low(r) .. high(r) {
-                let v = m.args[i].value
+            let parts = match source.syntax.pattern_of(m, p) {
+                TuplePattern(items: pr, ..) if pr.len == r.len => Some(pr),
+                _ => None,
+            }
+            for i in 0u64 .. int.widen(r.len) {
+                if let Some(pr) = parts && !binds_any(m, c, m.pat_fields[low(pr) + i].pattern) { continue }
+                let v = m.args[low(r) + i].value
                 if types.plain(m, c.tys, c.field_ty, c.types[int.widen(v.index)]) && !element_view(m, v) { continue }
                 let _ = freeze(m, mut c, v)
             }
@@ -103,7 +109,9 @@ pub fn freeze_subject(
         let _ = freeze(m, mut c, x)
     } else if types.reader_result(m, c.tys, c.types[at])
         || types.has_view_field(m, c.tys, c.types[at])
-        || document_views(m, c, c.types[at]) {
+        || document_views(m, c, c.types[at])
+        || keeps_view(c, c.types[at]) && binds_kept(m, c, p, false)
+        || lent_subject(m, c, x, p) {
         freeze_binding(m, mut c, x)?
     } else if writable_scoped(m, c, x) || view_call_anchor(m, c, x) {
         let _ = freeze(m, mut c, x)
@@ -190,20 +198,7 @@ fn freeze_tuple_sources(m: source.syntax.Module, mut c: Ctx, e: source.syntax.Ex
             for i in low(r) .. high(r) {
                 let mark = list.len(c.frozen)
                 freeze_tuple_sources(m, mut c, m.arms[i].body)?
-                // Replace a loan of an arm binding by a loan of its source.
-                // A branch returning unrelated views leaves the subject free.
-                let mut through = false
-                let mut keep = mark
-                for j in mark .. list.len(c.frozen) {
-                    if binds(m, c, m.arms[i].pattern, c.frozen[j].local) {
-                        through = true
-                    } else {
-                        c.frozen[keep] = c.frozen[j]
-                        keep += 1
-                    }
-                }
-                ir.truncate(mut c.frozen, keep)
-                if through && !freeze(m, mut c, x) { freeze_binding(m, mut c, x)? }
+                lift_arm_loans(m, mut c, x, m.arms[i].pattern, mark)?
             }
         }
         Tuple(items: r, ..) => for i in low(r) .. high(r) {
@@ -410,7 +405,12 @@ fn freeze_binding(
     match source.syntax.expr(m, e) {
         Block(stmts: r, tail: Some(x), ..) => {
             view_lets(m, mut c, r)
+            freeze_lifted(mut c, e)
             return freeze_binding(m, mut c, x)
+        }
+        Loop(body: b, ..) => {
+            freeze_lifted(mut c, b)
+            return Ok(())
         }
         Ascribe(value: x, ..) if reader || optional => return freeze_binding(m, mut c, x),
         Try(value: x, ..) | TryMap(value: x, ..) if reader || optional || view_result(m, c, x) => {
@@ -426,7 +426,9 @@ fn freeze_binding(
                 if reader && takes_reader_payload(m, c, x, a.pattern, a.body) {
                     freeze_binding(m, mut c, x)?
                 } else {
+                    let mark = list.len(c.frozen)
                     freeze_binding(m, mut c, a.body)?
+                    lift_arm_loans(m, mut c, x, a.pattern, mark)?
                 }
             }
             return Ok(())
@@ -772,17 +774,23 @@ fn named(
                 if int.widen(local) >= w.base {
                     let slot = int.widen(local) - w.base
                     let turns = list.len(w.heads)
+                    let before = list.len(w.held)
                     keep(
                         m,
                         c,
                         mut w,
                         Held(holder: k, local: slot, place: v, kept: kept, turns: turns),
                     )?
+                    if k == int.widen(NONE) { lent_only(m, c, mut w, before, v) }
                 }
             }
         },
-        Moved(operand: x, ..)
-            | Ascribe(value: x, ..)
+        Moved(mode: md, operand: x, ..) => {
+            let before = list.len(w.held)
+            named(m, c, mut w, k, x, kept)?
+            if md == source.syntax.TAKE { lent_only(m, c, mut w, before, x) }
+        }
+        Ascribe(value: x, ..)
             | Try(value: x, ..)
             | Block(tail: Some(x), ..) => {
             named(m, c, mut w, k, x, kept)?
@@ -796,12 +804,21 @@ fn named(
         },
         Call(args: r, ..) | Tuple(items: r, ..) => {
             if let Call(..) = source.syntax.expr(m, v) {
+                if c.kind[at] == REPLACE {
+                    let (old, before) = (arg(m, r, 0).value, list.len(w.held))
+                    named(m, c, mut w, k, old, kept)?
+                    lent_only(m, c, mut w, before, old)
+                    return Ok(())
+                }
                 if c.kind[at] != VARIANT && c.kind[at] != RECORD {
                     return Ok(())
                 }
             }
             for i in low(r) .. high(r) {
-                named(m, c, mut w, k, m.args[i].value, kept)?
+                let a = m.args[i]
+                let before = list.len(w.held)
+                named(m, c, mut w, k, a.value, kept)?
+                if a.mode != source.syntax.VIEW { lent_only(m, c, mut w, before, a.value) }
             }
         }
         _ => {}
@@ -1437,7 +1454,7 @@ fn fresh_subject(
         let writable = if let Some(local) = root {
             c.local_mut[int.widen(local)] && !c.local_view[int.widen(local)] && box_reaches(c, c.types[at], pt)
         } else { false }
-        if borrowed_pattern(m, c, mut w, p, writable, false)? { freeze_subject(m, mut c, x)? }
+        if borrowed_pattern(m, c, mut w, p, writable, false)? { freeze_subject(m, mut c, x, p)? }
         return Ok(None)
     }
     if root == None {
@@ -1835,7 +1852,7 @@ fn call_push_mut(
 fn call_push_view(
     m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: source.syntax.ExprId,
 ) {
-    let Some(place) = anchor(m, c, e) else { return }
+    let Some(place) = anchor(m, c, e) else { return hold_lifted(m, c, mut w, call, e) }
     let Some(local) = root_local(m, c, place) else { return }
     ir.push(mut w.call_holds, CallHold(call: call, local: local, place: place, use_as: Viewed))
 }

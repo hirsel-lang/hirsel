@@ -572,3 +572,276 @@ fn assignment_reserves_its_target_until_the_install() -> Result[(), ()] {
     }
     Ok(())
 }
+
+// OWN-10: a view keeps its owner unchanged for as long as anything still reads it, through an
+// option, a callee's anchored result, a reader, a callback or the value a block gives.
+@test
+fn views_hold_their_owner_through_every_carrier() -> Result[(), ()] {
+    let ops =
+        #|type Source = Text(String) | Count(u64)
+        #|fn peek(s: String) -> Option[View[String]] in s { Some(string.slice(s, 0, 1)) }
+        #|fn lend(mut s: String) -> Option[View[String]] in s { Some(string.slice(s, 0, 1)) }
+        #|fn try_lend(mut s: String) -> Result[View[String], u64] in s { Ok(string.slice(s, 0, 1)) }
+        #|fn grow(mut s: String) -> View[String] in s { string.push(mut s, "b"); string.slice(s, 0, 1) }
+        #|fn plus(x: u64) -> u64 { x + 1 }
+        #|fn size(o: Option[View[String]]) -> u64 { match o { Some(x) => string.byte_len(x), None => 0 } }
+        #|
+    for (owner, bad, good) in [
+        ("s", "if let Some(l) = peek(s) { s = string.new(); return string.byte_len(l) }; 0",
+            "let n = if let Some(l) = peek(s) { string.byte_len(l) } else { 0 }; s = string.new(); n"),
+        ("s", "if let Some(l) = lend(mut s) { s = string.new(); return string.byte_len(l) }; 0",
+            "let n = if let Some(l) = lend(mut s) { string.byte_len(l) } else { 0 }; s = string.new(); n"),
+        ("s", "while let Some(l) = lend(mut s) { s = string.new(); return string.byte_len(l) }; 0",
+            "while let Some(l) = lend(mut s) { return string.byte_len(l) }; s = string.new(); 0"),
+        ("s", "match try_lend(mut s) { Ok(l) => { s = string.new(); string.byte_len(l) }, Error(_) => 0 }",
+            "match try_lend(mut s) { Ok(l) => string.byte_len(l), Error(e) => { s = string.new(); e } }"),
+        ("s", "let Some(l) = lend(mut s) else { return 0 }; s = string.new(); string.byte_len(l)",
+            "let Some(l) = lend(mut s) else { return 0 }; let n = string.byte_len(l); n"),
+        ("src", "let v = match src { Text(mut p) => grow(mut p), Count(_) => return 0 }; src = Count(1); string.byte_len(v)",
+            "let n = match src { Text(mut p) => string.byte_len(grow(mut p)), Count(_) => return 0 }; src = Count(1); n"),
+        ("src", "let v = match src { Text(p) => peek(p), Count(_) => None }; src = Count(1); size(v)",
+            "let n = match src { Text(p) => size(peek(p)), Count(_) => 0 }; src = Count(1); n"),
+        ("o", "let mut o: own fn(u64) -> u64 = plus; let cb: scoped fn(u64) -> u64 = o; o = plus; cb(1)",
+            "let mut o: own fn(u64) -> u64 = plus; let n = { let cb: scoped fn(u64) -> u64 = o; cb(1) }; o = plus; n"),
+    ] {
+        if let Error(why) = rule_twins(
+            "OWN-10", "\(ops)fn f(mut s: String, mut src: Source) -> u64 { \(bad) }\n",
+            "\(ops)fn f(mut s: String, mut src: Source) -> u64 { \(good) }\n", "`\(owner)` is viewed",
+        ) { fail("\(bad): \(why)") }
+    }
+    Ok(())
+}
+
+// OWN-10: the slot a block or loop body ends hands its loans to whatever takes the value.
+@test
+fn block_and_break_values_keep_the_loans_of_ended_slots() -> Result[(), ()] {
+    let ops =
+        #|fn size(o: Option[View[String]]) -> u64 { match o { Some(x) => string.byte_len(x), None => 0 } }
+        #|
+    let held = "let mut o: Option[View[String]] = Some(view t)"
+    for value in [
+        "{ \(held); o }",
+        "{ let mut o: Option[View[String]] = None; o = Some(view t); o }",
+        "{ let o: Option[View[String]] = Some(view t); o }",
+        "{ let q = { \(held); o }; q }",
+        "{ \(held); replace(mut o, None) }",
+        "if k == 1 { \(held); o } else { None }",
+        "match k { 1 => { \(held); o }, _ => None }",
+        "loop { \(held); break o }",
+        "loop { break Some(view t) }",
+    ] {
+        if let Error(why) = rule_twins(
+            "OWN-10", "\(ops)fn f(k: u64, mut t: String) -> u64 { let r: Option[View[String]] = \(value); t = string.new(); size(r) }\n",
+            "\(ops)fn f(k: u64, mut t: String) -> u64 { let n = { let r: Option[View[String]] = \(value); size(r) }; t = string.new(); n }\n",
+            "`t` is viewed",
+        ) { fail("\(value): \(why)") }
+        if let Error(why) = rule_twins(
+            "OWN-10", "\(ops)fn f(k: u64, mut t: String) -> u64 { match \(value) { Some(x) => { t = string.new(); string.byte_len(x) }, None => 0 } }\n",
+            "\(ops)fn f(k: u64, mut t: String) -> u64 { match \(value) { Some(x) => string.byte_len(x), None => { t = string.new(); 0 } } }\n",
+            "`t` is viewed",
+        ) { fail("match \(value): \(why)") }
+    }
+    // Taking a tuple apart keeps the loans of the parts it names, and only those.
+    for value in ["(Some(view t), k)", "{ let mut o: Option[View[String]] = Some(view t); (o, k) }"] {
+        if let Error(why) = rule_twins(
+            "OWN-10", "\(ops)fn f(k: u64, mut t: String) -> u64 { let (r, n) = \(value); t = string.new(); size(r) + n }\n",
+            "\(ops)fn f(k: u64, mut t: String) -> u64 { let (_, n) = \(value); t = string.new(); n }\n", "`t` is viewed",
+        ) { fail("let \(value): \(why)") }
+        if let Error(why) = rule_twins(
+            "OWN-10", "\(ops)fn f(k: u64, mut t: String) -> u64 { match \(value) { (Some(x), _) => { t = string.new(); string.byte_len(x) }, _ => 0 } }\n",
+            "\(ops)fn f(k: u64, mut t: String) -> u64 { match \(value) { (Some(x), _) => string.byte_len(x), _ => { t = string.new(); 0 } } }\n", "`t` is viewed",
+        ) { fail("match \(value): \(why)") }
+    }
+    // The storage a value reads may not end with the block or loop body that gives the value.
+    for (owner, bad, good) in [
+        ("l", "let v = { let l: Inline[u64, 2] = [k, 2]; inline.as_list(l) }; v[0]", "let v = { let l: Inline[u64, 2] = [k, 2]; l[0] }; v"),
+        ("t", "let r = loop { let t = \"\\(k)\"; let o: Option[View[String]] = Some(view t); break o }; size(r)",
+            "let r = loop { let t = \"\\(k)\"; break Some(take t) }; match r { Some(x) => string.byte_len(x), None => 0 }"),
+        ("t", "let r = { let t = \"\\(k)\"; let mut o: Option[View[String]] = None; o = Some(view t); o }; size(r)",
+            "let r = { let t = \"\\(k)\"; let mut o: Option[View[String]] = None; o = Some(view t); size(o) }; r"),
+    ] {
+        if let Error(why) = rule_twins(
+            "OWN-10", "\(ops)fn f(k: u64) -> u64 { \(bad) }\n", "\(ops)fn f(k: u64) -> u64 { \(good) }\n", "`\(owner)` is viewed",
+        ) { fail("\(bad): \(why)") }
+    }
+    // A value copied or moved out of its place, or into an aggregate, lends nothing.
+    assert(checked(
+        #|type Row { at: (u32, u32), name: String }
+        #|type Target { from: Option[String], at: (u32, u32), n: u32 }
+        #|fn f(mut rows: List[Row]) -> u32 {
+        #|    let t = { let row = view rows[0]; Target(from: Some(clone(row.name)), at: row.at, n: row.at.0) }
+        #|    list.clear(mut rows)
+        #|    t.n + t.at.1
+        #|}
+        #|
+    ) == Ok(()))
+    assert(checked(
+        #|fn f(k: u64, mut xs: List[Option[String]], take s: String) -> u64 {
+        #|    let old = if k == 1 { None } else { replace(mut xs[0], None) }
+        #|    xs[0] = Some("a")
+        #|    let mut t = take s
+        #|    let moved = { let n = k + 1; let _ = n; take t }
+        #|    t = string.new()
+        #|    let n = match old { Some(x) => string.byte_len(x), None => 0 }
+        #|    n + string.byte_len(moved) + string.byte_len(t)
+        #|}
+        #|
+    ) == Ok(()))
+    assert(checked(
+        #|scoped type Change = Add(View[String], u64) | Same
+        #|scoped type Input { change: Change, n: u64 }
+        #|type Delta = Put(String, u64) | Keep
+        #|fn f(d: Delta) -> Input in d { let c: Change = match d { Put(s, n) => Add(view s, n), Keep => Same }; Input(change: c, n: 1) }
+        #|
+    ) == Ok(()))
+    Ok(())
+}
+
+// OWN-9: a view argument holds its place until the call has every argument.
+@test
+fn view_carrying_arguments_hold_their_places() -> Result[(), ()] {
+    let ops =
+        #|fn two(a: Option[View[String]], mut b: String) -> u64 { b = string.new(); match a { Some(x) => string.byte_len(x), None => 0 } }
+        #|
+    for value in [
+        "Some(view t)",
+        "{ let mut o: Option[View[String]] = Some(view t); o }",
+        "if k == 1 { Some(view t) } else { None }",
+        "loop { break Some(view t) }",
+    ] {
+        if let Error(why) = own9_twins(
+            "\(ops)fn f(k: u64, mut t: String, mut u: String) -> u64 { two(\(value), mut t) }\n",
+            "\(ops)fn f(k: u64, mut t: String, mut u: String) -> u64 { two(\(value), mut u) }\n",
+            "`t` is viewed by an argument of this call",
+        ) { fail("\(value): \(why)") }
+    }
+    Ok(())
+}
+
+// OWN-11: the caller's place keeps its anchor set, so a callee installs only what it reads already.
+@test
+fn mut_parameters_take_no_new_anchor() -> Result[(), ()] {
+    let ops =
+        #|fn peek(s: String) -> Option[View[String]] in s { Some(string.slice(s, 0, 1)) }
+        #|
+    for (bad, good) in [
+        ("out = Some(view t)", "out = None"),
+        ("out = peek(t)", "out = Some(\"abc\")"),
+        ("let v = view t; out = Some(v)", "let v = view t; let o: Option[View[String]] = Some(v); let _ = o == None"),
+        ("let _ = replace(mut out, Some(view t))", "let _ = replace(mut out, None)"),
+        ("if string.byte_len(t) > 1 { out = Some(string.slice(t, 0, 1)) }", "if string.byte_len(t) > 1 { out = None }"),
+    ] {
+        if let Error(why) = rule_twins(
+            "OWN-11", "\(ops)fn put(mut out: Option[View[String]], t: String) { \(bad) }\n",
+            "\(ops)fn put(mut out: Option[View[String]], t: String) { \(good) }\n", "`t` is not an anchor of `out`",
+        ) { fail("\(bad): \(why)") }
+    }
+    if let Error(why) = rule_twins(
+        "OWN-11", "fn put(mut out: (Option[View[String]], u64), t: String) { out.0 = Some(view t) }\n",
+        "fn put(mut out: (Option[View[String]], u64), t: String) { out.1 = string.byte_len(t) }\n", "`t` is not an anchor of `out`",
+    ) { fail(why) }
+    Ok(())
+}
+
+// OWN-19 and FAIL-8: what a collection may store.
+@test
+fn collections_refuse_scoped_elements_and_columns_refuse_finalizers() -> Result[(), ()] {
+    for (bad, good) in [
+        ("List[View[String]]", "List[String]"),
+        ("Option[List[View[String]]]", "Option[View[String]]"),
+        ("List[Option[View[String]]]", "List[Option[String]]"),
+        ("Deque[View[String]]", "Deque[String]"),
+        ("Columns[View[String]]", "Columns[String]"),
+        ("List[(View[String], u64)]", "(View[String], u64)"),
+    ] {
+        assert(twins("fn f(x: \(bad)) {}\n", "fn f(x: \(good)) {}\n", "a scoped value is not a collection element"))
+    }
+    let rows =
+        #|resource type Finalizing { id: u64 } drop(value) { let _ = value.id }
+        #|type Row { payload: Finalizing, tag: u64 }
+        #|type Plain { tag: u64, names: List[String] }
+        #|type Wrapped[U] { rows: Columns[U] }
+        #|
+    for (ty, bad, good) in [
+        ("Finalizing", "fn f(c: Columns[Finalizing]) {}", "fn f(c: List[Finalizing]) {}"),
+        ("Row", "fn f(c: Columns[Row]) {}", "fn f(c: Columns[Plain]) {}"),
+        ("Row", "fn f() { let c: Columns[Row] = columns.new() }", "fn f() { let c: Columns[Plain] = columns.new() }"),
+        ("Option[Row]", "fn f(c: Columns[Option[Row]]) {}", "fn f(c: Columns[Option[Plain]]) {}"),
+        ("List[Row]", "fn f(c: Columns[List[Row]]) {}", "fn f(c: Columns[List[Plain]]) {}"),
+        ("Finalizing", "fn f(c: Wrapped[Finalizing]) {}", "fn f(c: Wrapped[Plain]) {}"),
+    ] {
+        if let Error(why) = rule_twins(
+            "FAIL-8", "\(rows)\(bad)\n", "\(rows)\(good)\n",
+            "a `Columns` row cannot run cleanup, and `\(ty)` holds a value whose type declares a finalizer; use `List`",
+        ) { fail("\(bad): \(why)") }
+    }
+    Ok(())
+}
+
+// OWN-10: a lexical view that is dead at and after the conflicting write gets a
+// narrower-scope suggestion only when the rewrite is proven to preserve meaning.
+@test
+fn own10_lexical_view_suggests_narrower_scope_when_proven() -> Result[(), ()] {
+    let bind_bad =
+        #|fn f(mut s: String) -> u64 {
+        #|    let v = view s
+        #|    let n = string.byte_len(v)
+        #|    s = string.new()
+        #|    n
+        #|}
+        #|
+    let bind_good =
+        #|fn f(mut s: String) -> u64 {
+        #|    let n = { let v = view s; string.byte_len(v) }
+        #|    s = string.new()
+        #|    n
+        #|}
+        #|
+    checked_edit(bind_bad, bind_good, "OWN-10", check.SuggestedEdit)
+    let stmt_bad =
+        #|fn f(mut s: String, mut out: u64) {
+        #|    let v = view s
+        #|    out = string.byte_len(v)
+        #|    s = string.new()
+        #|}
+        #|
+    let stmt_good =
+        #|fn f(mut s: String, mut out: u64) {
+        #|    {
+        #|        let v = view s
+        #|        out = string.byte_len(v)
+        #|    }
+        #|    s = string.new()
+        #|}
+        #|
+    checked_edit(stmt_bad, stmt_good, "OWN-10", check.SuggestedEdit)
+    // Unsafe cases: view used after the write, unused view, or extra bindings in between.
+    assert(unrepaired(
+        #|fn f(mut s: String) -> u64 {
+        #|    let v = view s
+        #|    let n = string.byte_len(v)
+        #|    s = string.new()
+        #|    n + string.byte_len(v)
+        #|}
+        #|
+    ))
+    assert(unrepaired(
+        #|fn f(mut s: String) -> u64 {
+        #|    let v = view s
+        #|    s = string.new()
+        #|    0
+        #|}
+        #|
+    ))
+    assert(unrepaired(
+        #|fn f(mut s: String) -> u64 {
+        #|    let v = view s
+        #|    let a = string.byte_len(v)
+        #|    let b = a + 1
+        #|    s = string.new()
+        #|    a + b
+        #|}
+        #|
+    ))
+    Ok(())
+}

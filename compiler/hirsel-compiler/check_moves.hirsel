@@ -64,7 +64,8 @@ type Head {
     entry: List[u8],
     exit: List[u8],
     exits: bool,
-    moving: bool
+    moving: bool,
+    body: source.syntax.ExprId
 }
 
 /// Whether type name `n` over `args` is the prelude's `View[T]`, which a type its module
@@ -236,7 +237,9 @@ fn move_body(
             if view_input(m, def.params, i)? == Some(k) { w.anchored[i] = true }
         }
     }
-    let _ = returned(m, mut c, mut w, def.body)?
+    let walked = returned(m, mut c, mut w, def.body)
+    c.yields = ir.empty_list()
+    let _ = walked?
     if def.noalloc || c.inline_builders[f] {
         cleanup_slots(m, mut c, w)?
     }
@@ -410,11 +413,7 @@ fn walk(
             }
             if let Some(tail) = x {
                 through = through && walk(m, mut c, mut w, tail, moves_into(m, c, e, tail, moving))?
-                if through {
-                    if let Some(v) = escaping(m, c, w, tail, floor, None) {
-                        return Error(refuse_rule(m, closing(m, e), "OWN-10", ir.cat3("`", shown(m, v), "` is viewed")))
-                    }
-                }
+                if through { yielded(m, mut c, mut w, tail, floor, e)? }
             }
             ir.truncate(mut c.frozen, mark)
             released(m, c, mut w, floor, from, through, e)?
@@ -455,7 +454,11 @@ fn walk(
         }
         Break(value: v, ..) => {
             let top = list.len(w.heads) - 1
-            if let Some(x) = v { if !walk(m, mut c, mut w, x, w.heads[top].moving)? { return Ok(false) } }
+            if let Some(x) = v {
+                if !walk(m, mut c, mut w, x, w.heads[top].moving)? { return Ok(false) }
+                let (floor, body) = (w.heads[top].floor, w.heads[top].body)
+                yielded(m, mut c, mut w, x, floor, body)?
+            }
             merged(mut w.heads[top].exit, w.state, w.heads[top].exits)
             w.heads[top].exits = true
             false
@@ -519,13 +522,14 @@ fn walk(
                 let frozen = list.len(c.frozen)
                 let subject: Option[u32] = if c.kind[at] == SPLIT_BYTE || c.kind[at] == NEXT_LINE || is_view_option(c, c.types[at])
                     || scoped_reader(m, c, c.types[at]) && !taking_expr(m, c, x) || c.kind[at] == VIEW_BINDING
-                    || unwrapped_view(m, c, x) || view_call_subject(m, c, x, a.pattern) || view_tuple_branch(m, c, w, x) {
+                    || unwrapped_view(m, c, x) || view_call_subject(m, c, x, a.pattern) || lent_subject(m, c, x, a.pattern) || view_tuple_branch(m, c, w, x) {
                     if borrowed_pattern(m, c, mut w, a.pattern, writable_scoped(m, c, x), owned_payload(m, c, x, a.pattern) || fresh_result(m, c, x))? {
-                        freeze_subject(m, mut c, x)?
+                        freeze_subject(m, mut c, x, a.pattern)?
                         if view_tuple_branch(m, c, w, x) { freeze_tuple_sources(m, mut c, x)? }
                     }
                     None
                 } else {
+                    if keeps_view(c, c.types[at]) && binds_kept(m, c, a.pattern, false) { freeze_binding(m, mut c, x)? }
                     fresh_subject(m, mut c, mut w, x, a.pattern, t)?
                 }
                 bound_reads(m, c, mut w, a.pattern, frozen, x)?
@@ -636,7 +640,7 @@ fn repeated(
 ) -> Result[bool, Refusal] {
     let at_head = ir.dup(w.state)
     ir.push(mut w.heads, Head(
-        outer: w.next, floor: floor, held: list.len(w.held), entry: take entry, exit: ir.empty_list(), exits: false, moving: moving,
+        outer: w.next, floor: floor, held: list.len(w.held), entry: take entry, exit: ir.empty_list(), exits: false, moving: moving, body: b,
     ))
     if walk(m, mut c, mut w, b, false)? {
         repeats(m, w, closing(m, b))?
@@ -983,6 +987,7 @@ fn moving_call_args(
     }
     call_kept_views(m, c, w, mark, e)?
     ir.truncate(mut w.call_holds, mark)
+    if kind == REPLACE { install_view(m, mut c, mut w, arg(m, r, 0).value, arg(m, r, 1).value)? }
     // Argument evaluation may have consumed a captured local.
     if activates(m, c, w, r) {
         activate_callbacks(m, c, w, f, r, kind)?
@@ -1144,6 +1149,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             if !walked? { return Ok(false) }
             let mark = list.len(c.frozen)
             held_freeze(m, mut c, v, local)?
+            if local != NONE && types.scoped_callable(c.tys, c.local_ty[int.widen(local)]) { freeze_callback(m, mut c, v) }
             if local == NONE {
                 return Ok(true)
             }
@@ -1219,14 +1225,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             ir.truncate(mut w.call_holds, mark)
             if !alive { return Ok(false) }
             step_write(m, c, w, x)?
-            if op == source.syntax.SET && keeps_view(c, target) {
-                if let Some(holder) = root_local(m, c, x) {
-                    let mark = list.len(c.frozen)
-                    freeze_binding(m, mut c, v)?
-                    reads(m, c, mut w, int.widen(holder) - w.base, mark, v, true)?
-                    ir.truncate(mut c.frozen, mark)
-                }
-            }
+            if op == source.syntax.SET { install_view(m, mut c, mut w, x, v)? }
             if whole {
                 let k = int.widen(c.target[int.widen(x.index)]) - w.base
                 if !list.is_empty(w.anchored) && w.anchored[k] && is_view_option(c, target) && !anchored(m, c, w, v) {
@@ -1385,7 +1384,8 @@ fn arm_bindings(
             }
             let k = int.widen(c.pat_target[at]) - w.base
             w.names[k] = n
-            w.views[k] = !takes && (!types.plain(m, c.tys, c.field_ty, c.pat_ty[at]) || formal_arg(w, c.pat_ty[at]))
+            let inline_part = match c.tys[int.widen(c.pat_ty[at])] { types.InlineOf(..) => true, _ => false }
+            w.views[k] = !takes && (!types.plain(m, c.tys, c.field_ty, c.pat_ty[at]) || formal_arg(w, c.pat_ty[at]) || inline_part)
             w.owning[k] = takes && owning_type(m, c, c.pat_ty[at])
         },
         Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
