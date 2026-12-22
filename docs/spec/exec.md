@@ -985,7 +985,7 @@ A run whose user and group IDs are all 0 launches host commands as root, as in a
 `Spawned` of [EXEC-3](#exec-3-spawn), whose pipes are the streams chosen as `Pipe`.
 
 ```hirsel
-pub type HostStdio = Inherited | Pipe | Null
+pub type HostStdio = Inherited | Pipe | Null | Delivery(String)
 
 pub type HostCommand {
     args: List[Bytes],
@@ -1030,7 +1030,10 @@ adds no variable. A repeated name, a name both set and removed, an empty name, a
 from it. A change of directory inside the run has no effect.
 
 **Streams.** Standard input, output and error are each the caller's own stream, a pipe to the
-program, or discarded. The child holds no other descriptor of the run.
+program, or discarded. The child holds no other descriptor of the run. Standard input may
+instead be `Delivery(role)`, a pipe that also takes a secret under
+[SECRET-7](secret.md#secret-7-plaintext-delivery). A launch with a role that no rule of the
+build names, or with `Delivery` for an output, is refused.
 
 **Process state.** The child keeps the user's `umask`. It starts with default signal actions
 and an empty signal mask. On Linux it starts with no new privileges, so a set-user-ID program
@@ -1112,6 +1115,10 @@ Some scopes differ from the text of the grant:
 - The `Resolve` rules of a `Net` grant are the patterns of a `Resolve` row, joined by `;`.
 - `DirView` is the rights, joined by `,`, then a space and the path.
 
+A disclosure rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is a row with the name
+`Disclose`, origin 1 and the rule's text as its scope. Its origin is the build because only the
+build's approval makes the rule apply.
+
 `InstalledExec` and `LaunchExec` count as `Exec` grants for the process mode.
 
 **Rules only.** The record and the startup configuration hold no value of a builder's
@@ -1120,7 +1127,8 @@ that would need one is refused at build.
 
 **Reading.** A reader refuses a record with another magic or version, a size that disagrees
 with its container, bytes left over before the digest, a wrong digest, an unknown origin or
-mode, misordered or repeated grants, or more than one record. It also refuses a mode that
+mode, misordered or repeated grants, a `Disclose` row with origin 2 or a text that is not a
+rule, or more than one record. It also refuses a mode that
 disagrees with the grants: mode 2 needs the `Exec` grant with scope `host` and no other
 `Exec` grant, mode 1 needs `Exec` grants without that scope, and mode 0 needs none. A child's
 effective authority follows from the mode: none, the named profiles, or the whole OS user.

@@ -529,6 +529,10 @@ most once:
 | `mtls_client_id(<patterns>)` | `tls.connect_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
 | `store_restore` | `hse1.open` and `hse1.recipient` with the secret as the ML-KEM-1024 key of one recipient of a sealed object ([HSE1](core-crypto.md#hse1-sealed-objects)). This use is exclusive. |
 
+Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in plaintext. Only
+the reads of [SECRET-7](secret.md#secret-7-plaintext-delivery) make a secret with them. Every
+grant, `seal`, `unwrap` and derivation refuses them.
+
 A bare `*` is not a `tls_send` or `mtls_client_id` pattern: `hirsel run` refuses a grant
 that has it, and a `seal` or `unwrap` policy that has it is `Invalid`.
 

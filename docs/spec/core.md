@@ -128,6 +128,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `Foreign[I]` ([FFI-4](foreign.md#ffi-4-the-foreign-capability)) | plain | `shareable`, `send` | 8 | capability |
 | `Exec` ([EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing)) | plain | `shareable`, `send` | 8 | capability |
 | `HostExec` ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)) | plain | `shareable`, `send` | 8 | capability |
+| `ControllingTerminal` ([SECRET-7](secret.md#secret-7-plaintext-delivery)) | plain | `shareable`, `send` | 8 | capability |
 | `Cred` ([TLS-7](tls.md#tls-7-credential-grants)) | plain | `shareable`, `send` | 8 | capability |
 | `foreign.Ptr[K]` ([FFI-6](foreign.md#ffi-6-handles)) | plain | `send` | 8 | a handle-table ordinal of kind `K`; holds a raw handle (OWN-2) |
 | `Args` | plain | `shareable`, `send` | 8 | nothing |

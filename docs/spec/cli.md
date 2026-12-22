@@ -1159,6 +1159,7 @@ build puts in `native.policy`:
 | `filesystem_root` | Whether a `Dir`, `ReadOnlyDir` or `DirView` grant has an absolute path whose text resolves to `/`. |
 | `child_authority` | What the mode lets a child do: `none`, `named_profiles`, or `os_user` for the whole authority of the user who runs the program. |
 | `grants` | One row for each grant, with its `origin`, `name` and `scope`, in the record's order. `origin` is `root` for a grant the application's manifest declares and `build` for one a `--grant` gives. |
+| `disclosures` | One row for each [disclosure rule](secret.md#secret-7-plaintext-delivery): `origin`, `recipient` (`stdout_plain` or `host_stdin`), `role` (null for `stdout_plain`), `sources` (`terminal`, `stream`) and `warning`, which says who receives the plaintext. Empty for a program that discloses nothing. |
 
 A file with no policy, more than one, or a policy that is malformed or
 contradicts itself is refused with exit 1. The policy is what the file says about
@@ -1547,6 +1548,8 @@ beside a manifest that declares grants is refused.
 
 `Exec=host` is a grant for `hirsel build` alone ([EXEC-10](exec.md#exec-10-a-host-command-runs-a-program-the-user-chose)).
 `run`, `test` and `deploy` refuse it, and `run` refuses a program that declares `HostExec`.
+`Disclose=RULE` ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is likewise for `hirsel build`
+alone.
 
 With `hirsel run --json`, redirect guest stdout to file descriptor 3 and guest
 stderr to file descriptor 4: `hirsel run app --json 3>guest.out 4>guest.err`. Standard output

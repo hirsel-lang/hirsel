@@ -1,0 +1,212 @@
+// SECRET-7 lowering. Host op 254 modes 5 to 8 are the steps `core.secret_delivery` declares
+// without a body. Mode 9 is the body of a `secret fn` that calls `protected.capture`.
+
+const DELIVERY_UNIT: String = "secret_delivery"
+
+const TERMINAL_HANDLE: u64 = 29
+
+const STDOUT_HANDLE: u64 = 5
+
+const STDIN_HANDLE: u64 = 7
+
+// Slot 6 of `core.protected.CaptureError` counts from the runtime's tag 1, as each order here does.
+const CAPACITY_TAG: u64 = 4
+
+const POLICY_TAG: u64 = 9
+
+fn host_handle(c: check.Checked, mut l: Lower, value: List[ir.ValueId], fixed: u64) -> ir.ValueId {
+    let host = constant(mut l, fixed)
+    if !c.served.streams || list.len(value) != 1 {
+        return host
+    }
+    // Only the entry wrappers supply zero, for the process's own stream.
+    let zero = constant(mut l, 0)
+    let live = compare(mut l, ir.Eq, types.U64, value[0], zero)
+    let own = block(mut l, 0)
+    let served = block(mut l, 0)
+    let done = block(mut l, 1)
+    branch(mut l, live, own, served)
+    l.cur = Some(own)
+    jump(mut l, done, [host])
+    l.cur = Some(served)
+    jump(mut l, done, [value[0]])
+    l.cur = Some(done)
+    one(params_of(l, done))
+}
+
+fn delivery_step(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    index: u64,
+    args: List[List[ir.ValueId]],
+) -> Result[List[ir.ValueId], String] {
+    let name = check.token_text(m, m.functions[index].name)
+    match name {
+        "stdin_source" => return Ok([host_handle(c, mut l, args[0], STDIN_HANDLE)]),
+        "child_source" => return Ok([read_word(mut l, args[0][0], 0)]),
+        _ => {},
+    }
+    let (mode, handle) = match name {
+        "terminal_line" => (5u64, constant(mut l, TERMINAL_HANDLE)),
+        "terminal_secret" => (6, constant(mut l, TERMINAL_HANDLE)),
+        "stdout_send" => (7, host_handle(c, mut l, args[0], STDOUT_HANDLE)),
+        "child_send" => (8, read_word(mut l, args[0][0], 0)),
+        _ => return Error("an unknown delivery step"),
+    }
+    let zero = constant(mut l, 0)
+    let mut operand: List[ir.ValueId] = list.new()
+    if mode < 7 {
+        ir.push(mut operand, read_word(mut l, args[1][0], 0))
+        ir.push(mut operand, read_word(mut l, args[1][0], 1))
+        if mode == 5 {
+            ir.push(mut operand, read_word(mut l, args[2][0], 0))
+        } else {
+            ir.extend(mut operand, args[2])
+        }
+        ir.extend(mut operand, args[3])
+    } else {
+        for k in 1u64 .. 5 {
+            ir.extend(mut operand, args[k])
+        }
+        ir.push(mut operand, zero)
+        ir.push(mut operand, zero)
+    }
+    let result = words(m, c, c.signatures[index].result)
+    let (count, width) = if mode < 7 {
+        (6u64, 5u64)
+    } else {
+        (8, 4)
+    }
+    if list.len(operand) != count || result != width {
+        return Error("a delivery step with another layout")
+    }
+    l.program.source_base = task_base(task_source(m, c, index) + c.task_offset)
+    let out = protected_io(mut l, handle, operand, mode)
+    let tag = live_error(mut l, out)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let one_v = constant(mut l, 1)
+    let reason = wrap(mut l, ir.Sub, tag, one_v)
+    let value = read_word(mut l, out, 0)
+    let raw = read_word(mut l, out, 1)
+    let detail = live_bits(mut l, raw, 32, 0xffffffff)
+    if mode >= 7 {
+        let cause = select(mut l, failed, reason, zero)
+        let code = select(mut l, failed, detail, zero)
+        let spent = select(mut l, failed, value, zero)
+        return Ok([failed, cause, code, spent])
+    }
+    let policy_tag = constant(mut l, POLICY_TAG)
+    let refused = compare(mut l, ir.Eq, types.U64, tag, policy_tag)
+    let why = wrap(mut l, ir.Sub, detail, one_v)
+    let code = select(mut l, failed, detail, zero)
+    let first = select(mut l, refused, why, code)
+    let written = read_word(mut l, out, 2)
+    let requested = select(mut l, refused, value, zero)
+    let available = select(mut l, refused, written, zero)
+    let kept = if mode == 6 {
+        value
+    } else {
+        zero
+    }
+    let payload = select(mut l, failed, reason, kept)
+    Ok([failed, payload, first, requested, available])
+}
+
+// The operands are `source, framing, max, a, b, uses, until, mut out`. `out` receives the facts
+// on every success, and they are all zero at the end of the stream.
+fn capture_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    slot: u64,
+    public: u64,
+    args: source.syntax.Range,
+) -> Result[Option[List[ir.ValueId]], String] {
+    let mut values: List[List[ir.ValueId]] = list.new()
+    for i in 2u64 .. int.widen(args.len) {
+        let v = sub(m, c, mut l, check.arg(m, args, i).value)?
+        let wanted: u64 = if i == 8 {
+            3
+        } else {
+            1
+        }
+        if l.cur == None || list.len(v) != wanted {
+            return Error("a protected operand with another layout")
+        }
+        ir.push(mut values, take v)
+    }
+    if list.len(values) != 8 {
+        return Error("a protected call with other operands")
+    }
+    let zero = constant(mut l, 0)
+    let one_v = constant(mut l, 1)
+    let done = block(mut l, 4)
+    let dest = values[7][0]
+    let len = read_word(mut l, dest, 1)
+    let cap = read_word(mut l, dest, 2)
+    let room = wrap(mut l, ir.Sub, cap, len)
+    let wanted = constant(mut l, public)
+    let fits = compare(mut l, ir.Ge, types.U64, room, wanted)
+    let full = block(mut l, 0)
+    let go = block(mut l, 0)
+    branch(mut l, fits, go, full)
+    l.cur = Some(full)
+    let short = constant(mut l, CAPACITY_TAG - 1)
+    jump(mut l, done, [one_v, short, wanted, room])
+    l.cur = Some(go)
+    let stage_words = 1 + (public + 7) / 8
+    let stage = scratch_words(mut l, stage_words)
+    for i in 0u64 .. stage_words {
+        store_word(mut l, stage, ir.narrow(i), zero)
+    }
+    let mut views: List[ir.ValueId] = list.new()
+    for k in 3u64 .. 5 {
+        ir.push(mut views, read_word(mut l, values[k][0], 0))
+        ir.push(mut views, read_word(mut l, values[k][0], 1))
+    }
+    ir.push(mut views, zero)
+    ir.push(mut views, read_word(mut l, values[5][0], 0))
+    ir.push(mut views, read_word(mut l, values[5][0], 1))
+    ir.push(mut views, zero)
+    let descriptor = protected_descriptor(mut l, slot)
+    let keys = scratch_words(mut l, 1)
+    store_word(mut l, keys, 0, zero)
+    let operands = scratch_words(mut l, list.len(views))
+    store_words(mut l, operands, 0, views)
+    let mut operand: List[
+        ir.ValueId,
+    ] = [descriptor, keys, operands, stage, values[1][0], values[2][0]]
+    ir.extend(mut operand, values[6])
+    let out = protected_io(mut l, values[0][0], operand, 9)
+    let tag = live_error(mut l, out)
+    let value = read_word(mut l, out, 0)
+    let failed = compare(mut l, ir.Ne, types.U64, tag, zero)
+    let refused = block(mut l, 0)
+    let published = block(mut l, 0)
+    branch(mut l, failed, refused, published)
+    l.cur = Some(refused)
+    let kind = wrap(mut l, ir.Sub, tag, one_v)
+    let raw = read_word(mut l, out, 1)
+    let detail = live_bits(mut l, raw, 32, 0xffffffff)
+    let written = read_word(mut l, out, 2)
+    let capacity_tag = constant(mut l, CAPACITY_TAG)
+    let capacity = compare(mut l, ir.Eq, types.U64, tag, capacity_tag)
+    let first = select(mut l, capacity, value, detail)
+    let available = select(mut l, capacity, written, zero)
+    jump(mut l, done, [one_v, kind, first, available])
+    l.cur = Some(published)
+    // The end of the stream and a kernel that seals nothing both leave the child word zero.
+    let child = read_word(mut l, stage, 0)
+    let some = compare(mut l, ir.Ne, types.U64, child, zero)
+    let data = read_word(mut l, dest, 0)
+    let to = wrap(mut l, ir.Add, data, len)
+    let skip = constant(mut l, 8)
+    let from = wrap(mut l, ir.Add, stage, skip)
+    let _ = runtime(mut l, "move_bytes", [to, from, wanted], 0, false)
+    let end = wrap(mut l, ir.Add, len, wanted)
+    store_word(mut l, dest, 1, end)
+    jump(mut l, done, [zero, some, child, zero])
+    l.cur = Some(done)
+    Ok(Some(params_of(l, done)))
+}

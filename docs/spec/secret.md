@@ -118,6 +118,7 @@ forbidden.
 | 3, 4 | Draw into private storage or seal the restricted internal result. |
 | 5 | Seal the typed prefix and append exactly the reviewed public suffix. |
 | 6 | Replace the exclusively borrowed first payload and append exactly the reviewed public suffix. |
+| 7 | Read one frame of a stream, seal the counted child and append exactly the reviewed public suffix ([SECRET-7](#secret-7-plaintext-delivery)). |
 
 Forms 5 and 6 have zero witness, recording class zero, fixed total result size,
 non-null public destination, zero requested length and absent uses and private
@@ -181,3 +182,83 @@ discards all staging. Only the current registration holds the joint binding.
 A binding compares the exact backing and rights in the required role without
 reading the material or extending its lifetime. Disconnect or consumption
 retires the binding. Restoration must establish freshness independently.
+
+## Plaintext delivery
+
+### SECRET-7: Plaintext delivery
+
+A program may read a secret from the controlling terminal or from a protected stream, and
+write its bytes to its standard output or to the standard input of a host command. Each
+delivery passes three checks: the secret was read with that exact use, the application root
+declares the rule and the build approves it, and the caller holds the live destination.
+`Stdout`, `Exec=host`, `tls_send`, `seal`, holding the secret and depending on a package give
+none of them.
+
+**Uses.** `stdout_plain` permits `stdout.send_secret`. `host_stdin(<role>)` permits
+`exec.send_secret` to a child whose standard input is `Delivery(<role>)`. A role is 1 to 64
+bytes of `a` to `z`, `0` to `9`, `_` and `-`. A policy holds at most one `host_stdin`. Only
+the reads below make a secret with these uses. `secret.narrow` can keep or drop them. A launch
+grant, a `Vault`, `Env` or `Cred` source, `seal`, `unwrap` and every derivation refuse them,
+so no other secret can gain them.
+
+**Rules.** The application's program grants list each rule, and the build repeats its text:
+
+```text
+Disclose("host_stdin(helper) from terminal,stream")
+hirsel build app -o tool --grant 'Disclose=host_stdin(helper) from terminal,stream'
+```
+
+A rule is a use, ` from ` and its sources: `terminal`, `stream` or `terminal,stream`. One use
+has one rule. The build refuses a declared rule without the same grant, and a grant without
+the same declared rule. A rule needs the capabilities it uses: `Stdout` for `stdout_plain`,
+`HostExec` for `host_stdin`, `ControllingTerminal` for `terminal`, and `Stdin` or `HostExec`
+for `stream`. A read whose uses hold `stdout_plain` or `host_stdin` is refused unless a rule
+names that use and the read's source. A dependency cannot declare a rule for the application.
+`run`, `test`, `deploy` and recipes refuse a rule, and it needs a Linux target.
+
+**Reads.** `ControllingTerminal` is the terminal of the caller's session, whatever the
+standard streams are.
+
+```hirsel
+pub fn tty.read_line(t: ControllingTerminal, prompt: String, until: Until) -> Result[Bytes, tty.ReadError] waits
+pub fn tty.read_secret(t: ControllingTerminal, prompt: String, uses: String, until: Until) -> Result[Secret[Bytes], tty.ReadError] waits
+pub fn stdin.capture_line(i: Stdin, uses: String, until: Until) -> Result[Option[Secret[Bytes]], delivery.IntakeError] waits
+pub fn stdin.capture_fields(i: Stdin, secret_name: String, public_names: List[String], uses: String, until: Until) -> Result[Option[delivery.Fields], delivery.IntakeError] waits
+```
+
+`exec.capture_line` and `exec.capture_fields` are the same reads over a child's output pipe.
+The terminal reads take one line of at most 1,024 bytes, and `read_secret` turns echo off
+while it waits. A capture reads one frame into private storage and runs a
+[SECRET-2](#secret-2-protected-invocation) kernel on it. The program sees only what the
+reviewed contract discloses:
+
+- `capture_line` seals one line of at most 1,024 bytes without its line feed. It discloses
+  whether the line was accepted. An empty line is refused.
+- `capture_fields` reads `name=value` lines up to an empty line, at most 4,096 bytes in all.
+  It seals the value of `secret_name`, which must appear once and hold 1 to 1,024 bytes. It
+  discloses the values of at most four `public_names`, each at most 256 bytes, or that a name
+  is absent. Any other line stays private. A repeated name, a longer value or a NUL byte in a
+  value refuses the frame, and nothing from it is disclosed.
+
+**Delivery.** `stdout.send_secret` and `exec.send_secret` take a `delivery.Message`: public
+bytes and the secrets inserted at given marks. Every secret and every mark is checked before
+the first byte is written. A refusal writes nothing and has `spent` false. A failure after a
+write starts has `spent` true, and the recipient may hold part of the message.
+
+**What a rule cannot promise.** The recipient holds the plaintext and may keep it or send it
+anywhere. A role is the program's own name for a helper. It does not identify the file that
+runs, which the OS user's files and `PATH` select, and the helper has the whole authority of
+that user. The build prints each rule with this warning, and
+[`hirsel inspect --binary`](cli.md#embedded-policy) shows both without running the program.
+
+**Recording.** A run that records or replays refuses all of these operations before it touches
+the terminal, stream or child.
+
+Laws:
+
+- a secret without the exact use, or from a source the rule does not name, reaches no
+  recipient, and the refused call writes nothing;
+- a secret that a launch grant, `seal`, `unwrap` or a derivation made has neither use;
+- a child launched without the role, or with another one, receives nothing;
+- a build whose rules and approvals differ makes no executable;
+- two builds that differ only in a rule carry different policy records.
