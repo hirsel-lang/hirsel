@@ -45,6 +45,20 @@ with its newest ok result on the same processor model under the same
 `workload.json`, or with the file given to `--baseline`. Other values are not
 compared. Results stay when the archive is unpacked again over the directory.
 
+## Keep the results
+
+`hirsel-perf` records a result directory in its history, where the board, alerts
+and `report` read it:
+
+```sh
+hirsel-perf ... run portable --evidence results/UNIX_TIME --commit SHA --host HOST
+```
+
+`HOST` is a configured measuring machine and must match the recorded processor.
+The directory sits under the data directory. A row is recorded only when every
+engine ran, and a new `workload.json` starts a new series. Workloads outside the
+catalog, such as your own, stay in `results/`.
+
 ## Workloads
 
 | Name | Measures |
