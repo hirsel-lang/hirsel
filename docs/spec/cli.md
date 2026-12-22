@@ -1378,7 +1378,8 @@ replayed its saved component parses nothing.
 
 The same flag reports the work inside those phases, in monotonic nanoseconds: `probe`
 (planning known call results, or replaying the saved plan), `discover` (reading the saved
-revision and matching its proofs), `lower`, `compile` (native selection and encoding),
+revision and matching its proofs), `identity` (naming the launch by the code it reaches,
+which the `lower` phase includes), `lower`, `compile` (native selection and encoding),
 `layout` (runtime members, reference checks and placement) and `facts` (fingerprints,
 proofs and the saved revision, which only a later build uses). Work is summed over
 parallel workers, so it can exceed the elapsed time, and coordination between workers is
