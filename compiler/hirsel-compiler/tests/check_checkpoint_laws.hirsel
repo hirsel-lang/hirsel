@@ -187,10 +187,24 @@ fn lowering_revision(text: String, previous: Bytes) -> (Bytes, u64, u64) {
 }
 
 fn profile_revision(text: String, previous: Bytes, omit_frames: bool) -> (Bytes, u64, u64) {
+    let Ok(take fresh) = check.read(clone(string.as_bytes(text)), 1048576) else {
+        fail("fresh read")
+    }
+    module_revision(inc_read_units([("", clone(text))]), take fresh, previous, omit_frames)
+}
+
+// Build `edited` over the `previous` revision and `fresh`, the same program, from nothing.
+fn module_revision(
+    take edited: source.syntax.Module,
+    take fresh: source.syntax.Module,
+    previous: Bytes,
+    omit_frames: bool,
+) -> (Bytes, u64, u64) {
+    let mut m = take edited
+    let mut clean_m = take fresh
     let codec: std.codec.Codec[(check.Checkpoint, native.Members, native.Lowering)] = std.codec.of()
     let (take rows, take members, take facts) = release_rows(previous)
     let mut cp = take rows
-    let mut m = inc_read_units([("", clone(text))])
     let mut checked = 0u64
     let Ok(c) = check.check_checkpoint_counted(mut cp, mut m, None, mut checked) else {
         fail("check")
@@ -205,7 +219,7 @@ fn profile_revision(text: String, previous: Bytes, omit_frames: bool) -> (Bytes,
     if let Error(why) = native.standalone_link(mut code, m, c, []) {
         fail(why)
     }
-    let Ok((take clean_m, take clean_c)) = st_check_source(text) else {
+    let Ok(clean_c) = check.check(mut clean_m) else {
         fail("fresh check")
     }
     let mut clean = native.one_shot()
@@ -1521,5 +1535,118 @@ fn release_replay_follows_an_edit_in_another_package() {
             _ => fail("a saved proof changed the answer in round \(round)"),
         }
         round += 1
+    }
+}
+
+// Each revision has to match a clean build byte for byte. An edit lowers again only the
+// functions that name what it changed.
+@test
+fn direct_lowering_replays_past_generic_bodies_and_public_declarations() {
+    let base =
+        #|fn pick[T: plain](xs: List[T], k: u64) -> T { xs[k] }
+        #|fn small(xs: List[u32]) -> u32 { pick(xs, 1) }
+        #|fn large(xs: List[u64]) -> u64 { pick(xs, 0) }
+        #|fn total(xs: List[u64]) -> u64 { let mut t = 0u64; for x in xs { t += x }; t }
+        #|fn apart(n: u64) -> u64 { total([n, n + 1]) * 2 }
+        #|fn names(xs: List[String]) -> u64 { let ys = clone(xs); list.len(ys) }
+        #|pub fn open(n: u64) -> u64 { let mut t = n; for i in 0u64 .. n { t += i * t }; t }
+        #|fn through(n: u64) -> u64 { open(n) + open(n + 1) }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    assert(int.widen::[u32, u64](small([1, 2])) + large([3, 4]) == 5)
+        #|    assert(apart(1) == 6 && names(["a"]) == 1 && through(1) > 0)
+        #|    Ok(())
+        #|}
+        #|
+    let (a, _, _) = lowering_revision(base, [])
+    let (b, all, _) = lowering_revision(base, a)
+    // The two copies, their two callers and `main` can change with the generic body.
+    let (_, generic, _) = lowering_revision(swap(base, "{ xs[k] }", "{ let at = k; xs[at] }"), b)
+    if generic + 5 < all {
+        fail("\(generic) of \(all) replayed after a generic edit")
+    }
+    let unused = "pub fn unused(n: u64) -> u64 { n + 41 }\n"
+    let (_, added, _) = lowering_revision("\(base)\(unused)", b)
+    if added != all {
+        fail("\(added) of \(all) replayed after an unused public function")
+    }
+    // Above the others it also moves the lines that their checks report.
+    let (_, _, _) = lowering_revision("\(unused)\(base)", b)
+    let signature = swap(
+        swap(base, "open(n: u64)", "open(n: u64, k: u64)"),
+        "open(n) + open(n + 1)",
+        "open(n, 1) + open(n + 1, 2)",
+    )
+    // `open`, `through` and `main`.
+    let (_, wider, _) = lowering_revision(signature, b)
+    if wider + 3 < all {
+        fail("\(wider) of \(all) replayed after a public signature edit")
+    }
+    for (
+        old,
+        new,
+    ) in [
+        (
+            "pick[T: plain](xs: List[T], k: u64) -> T {",
+            "pick[T: plain](xs: List[T], k: u64) -> T noalloc {",
+        ),
+        ("{ xs[k] }", "{ let ys = clone(xs); ys[k] }"),
+        ("pub fn open", "fn open"),
+        ("t += i * t }; t }", "t += i + t }; t }"),
+        ("list.len(ys) }", "list.len(ys) + large([0]) }"),
+    ] {
+        let (_, _, _) = lowering_revision(swap(base, old, new), b)
+    }
+}
+
+@test
+fn direct_lowering_follows_an_edit_in_another_package() {
+    let lib =
+        #|pub type Size { n: u64, m: u64, k: u64 }
+        #|pub const LIMIT: u64 = 7
+        #|pub fn make(n: u64) -> Size { Size(n: n, m: n + 1, k: 18) }
+        #|pub fn keep[T: plain](x: T) -> T { x }
+        #|
+    let app =
+        #|fn first(n: u64) -> u64 { shape.keep(shape.make(n).m) }
+        #|fn second(n: u64) -> u64 { n * shape.LIMIT }
+        #|fn third(xs: List[u64]) -> u64 { let mut t = 0u64; for x in xs { t += x }; t }
+        #|pub fn main() -> Result[(), Exit] { assert(first(2) + second(1) + third([1]) > 0); Ok(()) }
+        #|
+    let packages: List[
+        source.syntax.Package,
+    ] = [scope_package("shape@1", "shape", []), scope_package("app@1", "app", [("shape", 2)])]
+    let names: List[String] = ["shape", "app"]
+    let mut saved: Bytes = []
+    let mut hits: List[u64] = []
+    for text in [
+        clone(lib),
+        clone(lib), "\(lib)pub fn unused() -> u64 { LIMIT }\n",
+        clone(lib),
+        swap(lib, "Size { Size(n: n,", "Size { let s = n * 3; Size(n: s,"),
+        swap(lib, "T { x }", "T { let y = x; y }"),
+        swap(lib, "k: 18", "k: 19"),
+        swap(lib, "= 7", "= 8"),
+        swap(lib, "n: u64, m: u64,", "m: u64, n: u64,"),
+    ] {
+        let units: List[
+            (u32, List[String], String),
+        ] = [(2, ["shape"], clone(text)), (3, ["app"], clone(app))]
+        let (
+            Ok(take m),
+            Ok(take fresh),
+        ) = (scope_read(packages, names, units), scope_read(packages, names, units)) else {
+            fail("read")
+        }
+        let (take next, replayed, _) = module_revision(take m, take fresh, saved, false)
+        saved = take next
+        list.push(mut hits, replayed)
+    }
+    // An unused function renumbers every function of the other package and changes none.
+    if hits[2] != hits[1] || hits[3] != hits[1] {
+        fail("\(hits[2]) and \(hits[3]) of \(hits[1]) replayed around an unused function")
+    }
+    // Only `make`, `first` and `main` can see the next edit.
+    if hits[4] + 3 < hits[1] {
+        fail("\(hits[4]) of \(hits[1]) replayed after a body edit in another package")
     }
 }
