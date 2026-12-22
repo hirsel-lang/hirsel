@@ -927,3 +927,95 @@ fn a_compile_with_one_worker_counts_each_phase_as_one_with_two_does(root: Dir, x
     }
     assert(cli.get_bytes(s, "out1") == cli.get_bytes(s, "out2"))
 }
+
+fn matches_a_clean_build(s: cli.Site, root: Dir, image: String) waits {
+    let clean = build_json(s, root, "fresh-\(image)", "--release -o clean-\(image)")
+    assert(tier(clean, "checks", "disk") == disk(0, 1, Some("absent")))
+    assert(cli.get_bytes(s, image) == cli.get_bytes(s, "clean-\(image)"))
+}
+
+@test
+fn a_release_edit_with_a_native_archive_replays_checks_and_lowering(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "native-release-edit")
+    let row =
+        "Native(symbols: \"fx_\", archives: [ArchiveFile(target: \"x86_64-unknown-linux-gnu\", file: \"libbox.a\", sha256: \"PIN\")])"
+    let base_main =
+        #|fn helper0(x: u64) -> u64 { x + 10 }
+        #|fn helper1(x: u64) -> u64 { x + 20 }
+        #|fn helper2(x: u64) -> u64 { x + 30 }
+        #|fn helper3(x: u64) -> u64 { x + 40 }
+        #|fn helper4(x: u64) -> u64 { x + 50 }
+        #|fn helper5(x: u64) -> u64 { x + 60 }
+        #|fn helper6(x: u64) -> u64 { x + 70 }
+        #|fn helper7(x: u64) -> u64 { x + 80 }
+        #|pub fn main(f: Foreign[box.Box]) -> Result[(), Exit] {
+        #|    let total = helper0(1) + helper1(1) + helper2(1) + helper3(1) + helper4(1) + helper5(1) + helper6(1) + helper7(1)
+        #|    assert(host.seven(f) == 7 && total == 368)
+        #|    Ok(())
+        #|}
+        #|
+    cli.put(s, "app/box.hirsel", "pub opaque type Box {}\n")
+    cli.put(s, "app/host.hirsel", "pub fn seven(f: Foreign[box.Box]) -> u64\n")
+    cli.put(s, "app/main.hirsel", base_main)
+    write_box(s, "libbox.a", seven_archive(), row)
+    let _ = cli.pass(s, "lock app")
+
+    let cold = build_json(s, root, "writer", "--release -o cold")
+    assert(tier(cold, "executable", "disk") == disk(0, 1, Some("absent")))
+    let cold_checked = option.unwrap(counter(cold, "rechecked"))
+    assert(cold_checked >= 9)
+    assert(box_status(s, "cold") == 0)
+
+    let warm = build_json(s, root, "writer", "--release -o warm")
+    assert(tier(warm, "executable", "disk") == disk(1, 0, None))
+    assert(cli.get_bytes(s, "warm") == cli.get_bytes(s, "cold"))
+
+    // Editing one ordinary body must hit the foreign-linking check checkpoint and replay
+    // unchanged members in `--release`.
+    let edited_main = cli.replace_all(
+        cli.replace_all(base_main, "x + 10", "x + 11"),
+        "total == 368",
+        "total == 369",
+    )
+    cli.put(s, "app/main.hirsel", edited_main)
+    let edit = build_json(s, root, "writer", "--release -o edit")
+    assert(tier(edit, "executable", "disk") == disk(0, 1, Some("absent")))
+    assert(tier(edit, "checks", "disk") == disk(1, 0, None))
+    let edit_checked = option.unwrap(counter(edit, "rechecked"))
+    assert(edit_checked > 0 && edit_checked < cold_checked)
+    assert(option.unwrap(counter(edit, "reused")) > 0)
+    assert(box_status(s, "edit") == 0)
+    matches_a_clean_build(s, root, "edit")
+
+    // Changing the foreign thread policy invalidates both the artifact and check keys:
+    // without `waits`, FFI-7 refuses the now-pinned interface rather than replaying.
+    let initial_row = cli.replace_all(
+        row,
+        "symbols: \"fx_\",",
+        "symbols: \"fx_\", thread: Some(Initial),",
+    )
+    write_box(s, "libbox.a", seven_archive(), initial_row)
+    let refused = as_user(s, root, "writer", "build app --release -o refused")
+    assert(refused.status != 0)
+    cli.contains("pinned thread policy refuses non-waits", "\(refused.out)\(refused.err)", "FFI-7")
+    cli.absent(s, "refused")
+
+    // With `waits`, both Initial and Own link and run, with distinct artifact keys.
+    cli.put(s, "app/host.hirsel", "pub fn seven(f: Foreign[box.Box]) -> u64 waits\n")
+    cli.put(
+        s,
+        "app/main.hirsel",
+        cli.replace_all(edited_main, "Result[(), Exit] {", "Result[(), Exit] waits {"),
+    )
+    let initial = build_json(s, root, "writer", "--release -o initial")
+    assert(tier(initial, "executable", "disk") == disk(0, 1, Some("absent")))
+    assert(box_status(s, "initial") == 0)
+    matches_a_clean_build(s, root, "initial")
+
+    let own_row = cli.replace_all(row, "symbols: \"fx_\",", "symbols: \"fx_\", thread: Some(Own),")
+    write_box(s, "libbox.a", seven_archive(), own_row)
+    let own = build_json(s, root, "writer", "--release -o own")
+    assert(tier(own, "executable", "disk") == disk(0, 1, Some("absent")))
+    assert(box_status(s, "own") == 0)
+    matches_a_clean_build(s, root, "own")
+}
