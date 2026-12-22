@@ -427,8 +427,8 @@ Use the existing pinned mode 3 `run_host_helper` path for
 joined-worker rights. The argv words after the program name are
 
 ```text
-STATE PORTS PLATFORM_MAIN WAITERS
-STATE dev-launcher PLATFORM_MAIN IDLE_MS PORT
+STATE PORTS PLATFORM_MAIN WAITERS SETTINGS
+STATE dev-launcher PLATFORM_MAIN SETTINGS PORT
 ```
 
 The first form is `hirsel host run`. It binds or adopts the public ports and
@@ -439,8 +439,11 @@ them ends the host.
 
 The second form is the development host. It serves cleartext HTTP on PORT of
 127.0.0.1 only and tracks its direct children by pidfd. STATE is an existing
-owned 0700 directory with an absolute path. `IDLE_MS` is a positive decimal
-integer.
+owned 0700 directory with an absolute path.
+
+SETTINGS is `NAME=NUMBER` rows separated by `;`, or empty. host-run passes it
+on unread. The Catalog refuses an unknown name, a repeat, or a value out of
+range, names the setting on stderr and exits 64.
 
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS=<platform_main SHA-256 hex><compiler
@@ -450,8 +453,8 @@ Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of
 
 ```text
-platform_main launcher UID STATE TARGET COMPILER_SHA256
-platform_main dev-launcher UID STATE TARGET COMPILER_SHA256 IDLE_MS
+platform_main launcher UID STATE TARGET COMPILER_SHA256 SETTINGS
+platform_main dev-launcher UID STATE TARGET COMPILER_SHA256 SETTINGS
 ```
 
 The existing platform_main product grants are
@@ -463,8 +466,8 @@ The existing platform_main product grants are
 ```
 
 The control session accepts only that child's
-PID and UID. The catalog uses the eight-Place metadata budget and platform
-defaults. It provides revision save, update, review, decisions, status and
+PID and UID. The catalog funds eight Places unless `host.metadata_bytes` says
+otherwise, and takes the platform defaults for every setting it is not given. It provides revision save, update, review, decisions, status and
 permission queries.
 
 host-run answers the control session with a second process of the same pinned
