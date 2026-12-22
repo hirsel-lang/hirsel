@@ -445,3 +445,327 @@ fn directory_eio_is_transient_by_default(tasks: Tasks) -> Result[(), ()] waits {
     drop(take hand)
     Ok(())
 }
+
+type SlowSync: send {
+    tasks: Tasks,
+    wake: Dir,
+    image: std.sim.fs.Fs,
+    mount: FaultMount
+}
+
+fn serve_slow_sync(take m: SlowSync) -> std.sim.fs.Fs waits {
+    let SlowSync(tasks, wake, image: take image, mount: take mount) = take m
+    let FaultMount(port: take port, clock, plan: take p, tap: take tap) = take mount
+    let mut plan = take p
+    let mut fs = take image
+    let none = std.sim.world.Latency(min: 0, mean: 0)
+    std.sim.world.set_latencies(
+        mut plan,
+        std.sim.world.Latencies(
+            read: none,
+            write: none,
+            flush: std.sim.world.Latency(min: 10, mean: 0),
+        ),
+    )
+    std.sim.fs.serve_scheduled(
+        mut fs,
+        mut plan,
+        clock,
+        take port,
+        std.sim.fs.Schedule(tasks, wake, holds: None, limit: 4),
+        Some(take tap),
+        None,
+        None,
+    )
+    take fs
+}
+
+fn overwrite_and_sync(take d: Dir) -> Result[(), IoError] waits {
+    let mut file = result.unwrap(host.open(d, "note", ReadWrite))
+    result.unwrap(host.write_at(mut file, 0, b"new"))
+    let synced = host.sync(mut file)
+    let _ = host.close(take file)
+    synced
+}
+
+// Overwrites durable "old" with "new" and syncs it for 10 ns, withdrawing
+// the caller meanwhile unless `delivered`. Returns the bytes a cut leaves.
+fn sync_then_cut(
+    tasks: Tasks,
+    fault: Option[std.sim.world.Fault],
+    word: u64,
+    delivered: bool,
+    cut: u64,
+    mut receipts: List[std.sim.world.Receipt],
+) -> Bytes waits {
+    let (time, take still) = provide.clock(1, 0)
+    let mut hand = take still
+    let (first, prepared) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 8192, bytes 1048576)
+    let mut file = result.unwrap(host.open(first, "note", ReadWrite))
+    result.unwrap(host.write(mut file, b"old"))
+    result.unwrap(host.sync(mut file))
+    result.unwrap(host.close(take file))
+    result.unwrap(host.sync_dir(first))
+    drop(take first)
+    let image = result.unwrap(task.join(take prepared))
+
+    let mut plan = cut_at(word)
+    if let Some(f) = fault {
+        // A writeback error strikes the write and the sync reports it.
+        let site = match f {
+            WritebackError => 1u64,
+            _ => 2,
+        }
+        std.sim.world.script(mut plan, site, f)
+    }
+    let (d, port) = provide.dir(bytes 65536)
+    let (
+        tap,
+        events,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(4)
+    let server = task.spawn(
+        tasks,
+        bytes 2097152,
+        SlowSync(
+            tasks,
+            wake: d,
+            image: take image,
+            mount: FaultMount(port: take port, clock: time, plan: take plan, tap: take tap),
+        ),
+        serve_slow_sync,
+    )
+    let mut caller = task.spawn(tasks, bytes 65536, d, overwrite_and_sync)
+    assert(clock.idle(mut hand) == Some(11))
+    if !delivered {
+        task.cancel(mut caller)
+        let _ = clock.idle(mut hand)
+    }
+    clock.advance_to(mut hand, 11)
+    match task.join(take caller) {
+        Ok(reply) => assert(delivered && result.is_ok(reply) == !option.is_some(fault)),
+        Error(_) => assert(!delivered),
+    }
+    let _ = clock.idle(mut hand)
+    drop(take d)
+    let image = result.unwrap(std.sim.fs.power_cut(take server, cut_at(cut)))
+    while let Ok(take r) = channel.try_receive(events) {
+        list.push(mut receipts, take r)
+    }
+    let (fresh, disk) = std.sim.fs.mount(tasks, time, take image, 8192, bytes 1048576)
+    let mut left: Bytes = []
+    result.unwrap(std.file.read(fresh, mut left, "note"))
+    let _ = result.unwrap(task.join(take disk))
+    take left
+}
+
+// Whether a sync took effect decides what survives, never whether its
+// caller heard the reply.
+@test
+fn sync_durability_ignores_reply_delivery(tasks: Tasks) -> Result[(), ()] waits {
+    let all = 0xffffffffffffffffu64
+    let cases: List[
+        (Option[std.sim.world.Fault], u64, bool),
+    ] = [
+        (None, 0, true),
+        (Some(SyncUnknown), all, true),
+        (Some(SyncUnknown), 0, false),
+        (Some(Eio), all, false),
+        (Some(WritebackError), all, false),
+    ]
+    for (fault, word, committed) in cases {
+        for delivered in [true, false] {
+            let mut got: List[std.sim.world.Receipt] = []
+            let left = sync_then_cut(tasks, fault, word, delivered, 0, mut got)
+            assert(
+                left
+                    == if committed {
+                        b"new"
+                    } else {
+                        b"old"
+                    },
+            )
+            let mut told = 0u64
+            for e in got {
+                assert(e.site == 2 && e.op == "sync")
+                told = told * 4
+                    + match e.outcome {
+                        Barrier(false) => 1,
+                        Barrier(true) => 2,
+                        Undelivered => 3,
+                        _ => fail("not a sync outcome"),
+                    }
+            }
+            let barrier = if committed {
+                2u64
+            } else {
+                1
+            }
+            let expected = if !option.is_some(fault) {
+                0u64
+            } else if delivered {
+                barrier
+            } else {
+                barrier * 4 + 3
+            }
+            assert(told == expected)
+            // A writeback error drops the written range from later syncs.
+            let stranded = match fault {
+                Some(WritebackError) => true,
+                _ => false,
+            }
+            if !stranded {
+                let mut again: List[std.sim.world.Receipt] = []
+                assert(sync_then_cut(tasks, fault, word, delivered, all, mut again) == b"new")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn serve_receipt_text(take input: (Served[DirOp], String)) waits {
+    let (take port, take text) = take input
+    let mut s = take port
+    let raw = string.into_bytes(take text)
+    let mut at = 0u64
+    while let Some(take call) = provide.next(mut s) {
+        let mut c = take call
+        let reply: DirReply = match provide.dir_op(c) {
+            Open(..) => {
+                let mut path: Bytes = list.with_capacity(64)
+                provide.payload(c, 1, mut path)
+                assert(path == b"//sim-world-fs/receipts")
+                at = 0
+                File(1)
+            },
+            Read(..) => {
+                let n = provide.fill(mut s, mut c, list.slice(raw, at, list.len(raw)))
+                at += n
+                Count(n)
+            },
+            Released(..) => continue,
+            _ => Done,
+        }
+        let _ = provide.reply(mut s, take c, provide.dir_reply(reply))
+    }
+}
+
+fn read_receipts(
+    tasks: Tasks,
+    take text: String,
+) -> Result[List[std.sim.world.Receipt], IoError] waits {
+    let (d, port) = provide.dir(bytes 65536)
+    let server = task.spawn(tasks, bytes 65536, (take port, take text), serve_receipt_text)
+    let mut out: List[std.sim.world.Receipt] = []
+    let read = std.sim.fs.receipts_dir(d, mut out)
+    drop(take d)
+    result.unwrap(task.join(take server))
+    read?
+    Ok(take out)
+}
+
+fn runs(extents: List[(u64, u64)]) -> String {
+    if list.len(extents) == 0 {
+        return string.from("-")
+    }
+    let mut out = string.new()
+    for (at, len) in extents {
+        if string.byte_len(out) != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(at):\(len)")
+    }
+    take out
+}
+
+// The control channel's line for a receipt: mount, site, hex op, node, hex
+// path, at, len, landed, fault, outcome, tear, sequence and crashes.
+fn receipt_line(r: std.sim.world.Receipt) -> String {
+    let fault = match r.fault {
+        None => 0,
+        Some(Eio) => 1,
+        Some(SyncUnknown) => 2,
+        Some(Corrupt) => 3,
+        Some(Misdirect) => 4,
+        Some(LostWrite) => 5,
+        Some(Rot) => 6,
+        Some(WritebackError) => 7,
+    }
+    let mut tear = string.from("-")
+    let outcome = match r.outcome {
+        Refused => 0,
+        Barrier(false) => 1,
+        Barrier(true) => 2,
+        Acknowledged => 3,
+        DamagedRead => 4,
+        Persisted => 5,
+        Torn(t) => {
+            let candidates = runs(t.candidates)
+            let kept = runs(t.kept)
+            tear = "\(candidates)|\(kept)"
+            6
+        },
+        Rotted => 7,
+        Undelivered => 8,
+    }
+    let op = std.hex.encode(string.as_bytes(r.op))
+    let path = std.hex.encode(string.as_bytes(r.path))
+    let mut line = "\(r.mount) \(r.site) \(op) \(r.node) \(path) \(r.at) \(r.len) \(r.landed) "
+    string.push(mut line, "\(fault) \(outcome) \(tear) \(r.sequence) \(r.crashes)\n")
+    take line
+}
+
+@test
+fn receipt_lines_name_every_fault_and_outcome(tasks: Tasks) -> Result[(), ()] waits {
+    let codes: List[
+        String,
+    ] = [
+        "1 0 -",
+        "2 1 -",
+        "2 2 -",
+        "3 3 -",
+        "4 4 -",
+        "5 5 -",
+        "0 6 0:512,1024:512|0:512",
+        "0 6 0:512|-",
+        "6 7 -",
+        "7 1 -",
+        "0 8 -",
+    ]
+    let mut text = string.new()
+    for code in codes {
+        string.push(mut text, "3 9 73796e63 4 2f6e6f7465 512 1024 8 \(code) 7 2\n")
+    }
+    let mut seen = string.new()
+    for r in result.unwrap(read_receipts(tasks, clone(text))) {
+        assert(r.op == "sync" && r.path == "/note")
+        string.push(mut seen, receipt_line(r))
+    }
+    assert(seen == text)
+    let unknown: List[String] = ["8 0 -", "0 9 -"]
+    for code in unknown {
+        let line = "3 9 73796e63 4 2f6e6f7465 512 1024 8 \(code) 7 2\n"
+        check_io_error(read_receipts(tasks, take line), 22)
+    }
+    Ok(())
+}
+
+// Receipts a mount emitted, not hand-written ones, cross the channel.
+@test
+fn emitted_sync_receipts_cross_the_control_channel(tasks: Tasks) -> Result[(), ()] waits {
+    let mut sent: List[std.sim.world.Receipt] = []
+    let _ = sync_then_cut(tasks, Some(WritebackError), 0, false, 0, mut sent)
+    let mut text = string.new()
+    for r in sent {
+        string.push(mut text, receipt_line(r))
+    }
+    let got = result.unwrap(read_receipts(tasks, take text))
+    assert(list.len(got) == 2)
+    let Some(WritebackError) = got[0].fault else {
+        fail("lost writeback error")
+    }
+    let (Barrier(false), Undelivered) = (view got[0].outcome, view got[1].outcome) else {
+        fail("lost sync outcome")
+    }
+    assert(got[0].path == "/note" && got[0].sequence == sent[0].sequence)
+    Ok(())
+}
