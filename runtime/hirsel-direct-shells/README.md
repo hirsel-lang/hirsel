@@ -1253,6 +1253,17 @@ and inode with the source's directory and all those above it. A root that
 matches, or an identity it cannot read, refuses with exit 103 before any source
 is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
 
+The entry wrapper opens an ordinary Dir itself, after startup has read the
+sources. When a program holds a `file:` source, each such Dir needs a kind 26
+parameter row after all others. Its second word points to a slot (pointer,
+length) holding `path`, `\0ro:path` or `\0in:path`, and its names row holds the
+Dir parameter. It has no mask bit and grants nothing. Startup opens the root
+only to compare it. A missing `path` or `\0ro:path` passes; any other failure
+refuses with exit 103. `\0in:path` starts at the running image's directory on
+Linux and always refuses on Darwin. The slots stay out of the directory table,
+which also decides which Store paths a command line may name. The wrapper opens
+the path again, so this does not detect a rename between the two opens.
+
 `srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
 uses as `traffic_import` does. A narrowed import key refers to the original
 bytes and their spent mark, so one import spends every designation of them.

@@ -901,6 +901,32 @@ static void file_grants(void) {
             }
         }
     }
+    // Rows for the directories that the entry wrapper opens later.
+    assert(!symlink("nowhere", "roots/dangling"));
+    struct { Word root[2]; unsigned status; } late[] = {
+        {SLOT("roots/app"), 103}, {SLOT("."), 103}, {SLOT("roots/alias"), 103}, {SLOT("\0ro:roots/app/keys"), 103},
+        {SLOT("../../../../../../../../../../../../../../../../../../../.."), 103}, {SLOT("\0in:roots/app"), 103},
+        {SLOT("\0in:."), 103}, {SLOT("\0in:roots/missing"), 103}, {SLOT("roots/other/plain.key"), 103},
+        {SLOT("\0view:ro::roots/other"), 103}, {SLOT("\0ro:"), 103}, {SLOT(""), 103}, {SLOT("roots\0/other"), 103},
+        {SLOT("roots/other"), 0}, {SLOT("\0ro:roots/app/keys/below"), 0}, {SLOT("\0in:roots/other"), 0},
+        {SLOT("roots/missing"), 0}, {SLOT("\0ro:roots/missing/below"), 0}, {SLOT("roots/dangling"), 0}
+    };
+    rows[1].source = sources[1];
+    for (size_t i = 0; i < sizeof late / sizeof *late; ++i) {
+        for (size_t two = 0; two < 2; ++two) {
+            Word safe[2] = SLOT("roots/other");
+            Word last[] = {11,0, 11,0, 26,(Word)(two ? safe : late[i].root), 26,(Word)late[i].root};
+            input[7] = (Word)last;
+            input[8] = 3 + two;
+            input[4] = 0;
+            entered = false;
+            assert(hirsel_core_os_run(input, (Word)names[1], enter) == late[i].status);
+            assert(entered == !late[i].status && was_read(watch) == entered);
+        }
+    }
+    input[4] = 2;
+    input[8] = 4;
+    assert(!unlink("roots/dangling"));
     // Only the second source is under the root.
     rows[0].source = (View)VIEW("file:roots/app/keys/secret.key");
     rows[1].source = (View)VIEW("file:roots/other/plain.key");
