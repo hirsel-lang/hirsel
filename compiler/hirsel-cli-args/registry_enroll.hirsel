@@ -1,0 +1,477 @@
+const RETRY_MS: u64 = 605000
+
+fn owned(
+    path: String,
+    limit: u64,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+) -> Result[Option[Bytes], pkg_registry.Refusal] waits {
+    let Some((data, private)) = read(path, limit) ?=> |why| pkg_registry.usage(why) else {
+        return Ok(None)
+    }
+    if !private {
+        return Error(pkg_registry.usage("\(path): expected a file with mode 0600"))
+    }
+    Ok(Some(clone(data)))
+}
+
+fn unsaved(why: String) -> pkg_registry.Refusal {
+    pkg_registry.refusal(Negative(), "internal", why)
+}
+
+fn resuming(scope: String, rows: List[String]) -> String {
+    let sure = if pkg_registry.owner_count(rows) == 1 {
+        " --yes"
+    } else {
+        ""
+    }
+    "hirsel registry enroll --resume \(scope)\(sure)"
+}
+
+fn differs(scope: String) -> pkg_registry.Refusal {
+    let mut why = pkg_registry.refusal(
+        Refused(),
+        "registry_enrollment_refused",
+        "the requested grants differ from the prepared enrollment; they cannot reuse its proof",
+    )
+    why.details = [("next", schema.text("hirsel registry enroll --resume \(scope)"))]
+    why
+}
+
+/// Where a scope's owner publishes the enrollment line.
+fn proof_steps(origin: String, scope: String, rows: List[String]) -> schema.Value {
+    if string.starts_with(scope, "k.hirsel.ai/") {
+        return schema.object([("channel", schema.text("self-certified"))])
+    }
+    let line = schema.text(pkg_registry.enrollment_line(origin, scope, rows))
+    let (host, tenant) = match string.split_once(scope, "/") {
+        Some((host, tenant)) => (clone(host), clone(tenant)),
+        None => (clone(scope), ""),
+    }
+    let forges: List[String] = ["github.com", "gitlab.com", "codeberg.org", "gitea.com"]
+    if !string.is_empty(tenant) && list.contains(forges, host) {
+        return schema.object([
+            ("channel", schema.text("forge-profile")),
+            ("line", take line),
+            ("url", schema.text("https://\(scope)")),
+            ("field", schema.text("the organization description or the user bio")),
+        ])
+    }
+    schema.object([
+        ("channel", schema.text("dns-or-https")),
+        ("line", take line),
+        (
+            "dns",
+            schema.object([("name", schema.text("_hirsel.\(host).")), ("type", schema.text("TXT"))]),
+        ),
+        (
+            "https",
+            schema.object([("url", schema.text("https://\(host)/.well-known/hirsel-enroll"))]),
+        ),
+    ])
+}
+
+/// Where the keys and the saved plan of one enrollment live.
+type Places {
+    owner: String,
+    recovery: String,
+    plan: String,
+}
+
+fn places(
+    env: scoped fn(String) -> Option[String] waits,
+    scope: String,
+) -> Result[Places, pkg_registry.Refusal] waits {
+    let file = pkg_registry.scope_file(scope)
+    let found = [
+        pkg_registry.data_path(env, "keys/\(file)"),
+        pkg_registry.data_path(env, "recovery/\(file).txt"),
+        pkg_registry.data_path(env, "enrollments-v2/\(file).json"),
+    ]
+    let (Some(owner), Some(recovery), Some(plan)) = (found[0], found[1], found[2]) else {
+        return Error(pkg_registry.usage(
+            "registry keys need an absolute XDG_DATA_HOME or HOME",
+        ))
+    }
+    Ok(Places(owner: clone(owner), recovery: clone(recovery), plan: clone(plan)))
+}
+
+fn first_grant_facts(
+    plan: pkg_registry.Prepared,
+    paths: Option[Places],
+    hidden: bool,
+) -> Result[schema.Value, pkg_registry.Refusal] {
+    let faulty = fn(why: String) -> pkg_registry.Refusal {
+        pkg_registry.untrusted(why)
+    }
+    let mut out: List[schema.Value] = []
+    for row in plan.rows {
+        let subject = Some(pkg_registry.row_subject(row) ?=> |why| faulty(why))
+        let mut facts = pkg_registry.grant_fields(row) ?=> |why| faulty(why)
+        let made = subject == plan.owner || subject == plan.recovery
+        if made && hidden {
+            let which = if subject == plan.owner {
+                "owner"
+            } else {
+                "recovery"
+            }
+            facts = [
+                ("role", schema.text("owner")),
+                ("kind", schema.text("ml-dsa-65")),
+                ("generate", schema.text(which)),
+            ]
+        } else if let Some(at) = paths {
+            if subject == plan.owner {
+                list.push(mut facts, ("store", schema.text(at.owner)))
+            } else if subject == plan.recovery {
+                list.push(mut facts, ("recovery", schema.text(at.recovery)))
+            }
+        }
+        list.push(mut out, schema.object(facts))
+    }
+    Ok(schema.array(take out))
+}
+
+/// Logs the first grants of one scope. New keys and the exact plan are saved before anything
+/// is sent, so `--resume` can finish an enrollment whose proof or reply was missing.
+fn enroll(
+    job: registry_admin_core.Job,
+    work: registry_admin_core.EnrollWork,
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+    save: scoped fn(String, Bytes, FileChange) -> Result[(), String] waits,
+    seed: scoped fn() -> Bytes waits,
+    pause: scoped fn(u64) waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let named = option.unwrap_or(work.scope, "k.hirsel.ai/new")
+    let trust = pkg_registry.route_for_scope(routes, named) ?=> |why| pkg_registry.usage(why)
+    let mut prior: Option[pkg_registry.Prepared] = None
+    if let Some(scope) = work.scope {
+        if let Some(data) = owned(places(env, scope)?.plan, 1048576, read)? {
+            prior = Some(pkg_registry.read_prepared(data, trust, scope)?)
+        }
+    }
+    if work.resume && option.is_none(prior) {
+        return Error(pkg_registry.usage(
+            "no prepared enrollment was found for that scope in the key home",
+        ))
+    }
+    let had_prior = option.is_some(prior)
+    let mut made: List[(pkg_registry.Signer, Bytes)] = []
+    let mut requested: List[String] = []
+    let mut owner: Option[String] = None
+    let mut recovery: Option[String] = None
+    if !work.resume {
+        for path in work.owners {
+            list.push(mut requested, pkg_registry.grant_row(Owner, read_subject(path, read)?))
+        }
+        for path in work.publishers {
+            let subject = read_subject(path, read)?
+            if string.starts_with(subject, "[\"oidc\",") {
+                return Error(pkg_registry.usage(
+                    "`--publisher` needs a public key; use `--ci WORKFLOW` for a CI publisher",
+                ))
+            }
+            list.push(mut requested, pkg_registry.grant_row(Publisher(None, false), subject))
+        }
+        if let Some(held) = prior {
+            if work.new_owner != option.is_some(held.owner)
+                || work.new_recovery != option.is_some(held.recovery) {
+                return Error(differs(held.scope))
+            }
+            owner = clone(held.owner)
+            recovery = clone(held.recovery)
+        } else {
+            for (asked, source) in [
+                (work.new_owner, "generated owner"),
+                (work.new_recovery, "generated recovery owner"),
+            ] {
+                if !asked {
+                    continue
+                }
+                let secret = seed()
+                let signer = pkg_registry.mldsa65_signer(secret, source) ?=> |why| unsaved(why)
+                let subject = Some(pkg_registry.subject_of(signer))
+                if source == "generated owner" {
+                    owner = take subject
+                } else {
+                    recovery = take subject
+                }
+                list.push(mut made, (take signer, take secret))
+            }
+        }
+        for subject in [clone(owner), clone(recovery)] {
+            if let Some(name) = subject {
+                list.push(mut requested, pkg_registry.grant_row(Owner, name))
+            }
+        }
+        requested = pkg_registry.first_grants(requested)?
+    }
+    let plan = match prior {
+        Some(held) => {
+            if !work.resume && held.rows != requested {
+                return Error(differs(held.scope))
+            }
+            clone(held)
+        },
+        None => pkg_registry.Prepared(
+            scope: match work.scope {
+                Some(scope) => clone(scope),
+                None => pkg_registry.certified_scope(requested),
+            },
+            rows: take requested,
+            owner: take owner,
+            recovery: take recovery,
+        ),
+    }
+    let scope = clone(plan.scope)
+    let hidden = job.dry_run && !list.is_empty(made)
+    let unnamed = hidden && option.is_none(work.scope)
+    let paths = places(env, scope)
+    let history = pkg_registry.fresh_history(trust, store, clock(), exchange)?
+    let intent = pkg_registry.enrollment(history, plan)
+    let digest = pkg_registry.intent_digest(intent)
+    let kept = match paths {
+        Ok(at) if !job.dry_run || had_prior => Some(clone(at)),
+        _ => None,
+    }
+    let grants = first_grant_facts(plan, kept, hidden)?
+    let steps = proof_steps(trust.origin, scope, plan.rows)
+    let title = if unnamed {
+        "a self-certified scope"
+    } else {
+        clone(scope)
+    }
+    let report = scoped fn(
+        proof: schema.Value,
+        more: List[(String, schema.Value)],
+        lines: List[String],
+    ) -> Done {
+        let mut facts: List[
+            (String, schema.Value),
+        ] = [
+            ("verb", schema.text("enroll")),
+            ("origin", schema.text(trust.origin)),
+            ("dry_run", schema.flag(job.dry_run)),
+            (
+                "scope",
+                schema.object([
+                    (
+                        "name",
+                        if unnamed {
+                            schema.null()
+                        } else {
+                            schema.text(scope)
+                        },
+                    ),
+                    ("generation", schema.text("1")),
+                    ("grants", clone(grants)),
+                    ("proof", clone(proof)),
+                ]),
+            ),
+            (
+                "intent_digest",
+                if hidden {
+                    schema.null()
+                } else {
+                    shown_digest(digest)
+                },
+            ),
+        ]
+        for (name, value) in more {
+            list.push(mut facts, (clone(name), clone(value)))
+        }
+        let mut shown: List[String] = ["enroll \(title) on \(trust.origin)"]
+        for line in lines {
+            list.push(mut shown, clone(line))
+        }
+        let mut out = done(schema.object(facts), shown)
+        warn_classical(mut out, plan.rows)
+        take out
+    }
+    let logged = scoped fn(
+        history: pkg_registry.History,
+        recovered: bool,
+    ) -> Result[Done, pkg_registry.Refusal] waits {
+        let bindings = pkg_registry.bindings_of(history, scope)
+        if list.is_empty(bindings)
+            || bindings[0].rows != plan.rows
+            || bindings[0].intent != digest {
+            return Error(pkg_registry.refusal(
+                Refused(),
+                "registry_stale_generation",
+                "the scope is already enrolled with a different genesis intent",
+            ))
+        }
+        let bind = view bindings[0]
+        let proof = pkg_registry.genesis_proof(
+            history,
+            bind,
+            scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                exchange(url, b"", limit)
+            },
+        )?
+        let mut role = pkg_registry.Owner
+        if !list.contains(plan.rows, pkg_registry.grant_row(Owner, bind.signer)) {
+            role = Publisher(None, false)
+        }
+        let (kind, print) = pkg_registry.fingerprint(bind.signer)
+            ?=> |why| pkg_registry.untrusted(why)
+        let mut more: List[
+            (String, schema.Value),
+        ] = [
+            ("leaf", schema.text("\(bind.leaf)")),
+            (
+                "signer",
+                pkg_registry.signer_facts(role, bind.signer)
+                    ?=> |why| pkg_registry.untrusted(why),
+            ),
+        ]
+        let mut lines: List[String] = []
+        if recovered {
+            list.push(mut more, ("recovered_receipt", schema.flag(true)))
+            list.push(mut lines, "verified existing scope bind \(bind.leaf)")
+        } else {
+            list.push(mut lines, "logged scope bind \(bind.leaf)")
+        }
+        list.push(mut lines, "signer \(kind) \(print)")
+        if let Some(at) = kept {
+            if option.is_some(plan.owner) {
+                list.push(mut lines, "owner key: \(at.owner)")
+            }
+            if option.is_some(plan.recovery) {
+                list.push(mut lines, "recovery code (move offline): \(at.recovery)")
+            }
+        }
+        let mut out = report(proof.facts, more, lines)
+        out.changed = !recovered
+        if proof.login {
+            list.push(mut out.warnings, login_key_proof())
+        }
+        warn_recovery(mut out, scope, env, read)
+        Ok(take out)
+    }
+    if option.is_some(pkg_registry.scope_grants(history, scope)) {
+        return logged(history, true)
+    }
+    let owners = pkg_registry.owner_count(plan.rows)
+    if !job.dry_run {
+        confirm_owners(job.yes, owners, false)?
+    }
+    let mut ring = pkg_registry.keyring(job.key, job.agent, [clone(scope)], env, read)?
+    for (signer, _) in made {
+        ring = pkg_registry.with_signer(ring, signer)
+    }
+    if had_prior && option.is_some(plan.recovery) {
+        let at = clone(paths)?
+        if let Some(code) = owned(at.recovery, 4096, read)? {
+            if let Some(signer) = pkg_registry.recovery_signer(code, at.recovery) {
+                ring = pkg_registry.with_signer(ring, signer)
+            }
+        }
+    }
+    let signer = pkg_registry.choose(history, intent, ring)?
+    if job.dry_run {
+        let mut planned: List[
+            (String, schema.Value),
+        ] = [
+            ("entry", schema.text("scope-bind")),
+            ("log", schema.text("release")),
+            ("needs_yes", schema.flag(owners == 1)),
+        ]
+        let mut proof = clone(steps)
+        if hidden {
+            let channel = if string.starts_with(scope, "k.hirsel.ai/") {
+                "self-certified"
+            } else {
+                "outside"
+            }
+            proof = schema.object([
+                ("channel", schema.text(channel)),
+                ("requires_prepared_keys", schema.flag(true)),
+            ])
+        } else {
+            list.push(mut planned, ("intent", schema.raw(pkg_registry.plan_intent(intent))))
+        }
+        let shown = schema.object(planned)
+        let line = json(shown)
+        return Ok(report(proof, [("plan", take shown)], [take line]))
+    }
+    if !had_prior {
+        let at = clone(paths)?
+        for (path, wanted) in [
+            (clone(at.plan), true),
+            (clone(at.owner), option.is_some(plan.owner)),
+            (clone(at.recovery), option.is_some(plan.recovery)),
+        ] {
+            if wanted {
+                if let Some(_) = read(path, 1048576) ?=> |why| pkg_registry.usage(why) {
+                    return Error(pkg_registry.usage(
+                        "\(path) already exists; enrollment will not replace it",
+                    ))
+                }
+            }
+        }
+        for (made_key, secret) in made {
+            if Some(pkg_registry.subject_of(made_key)) == plan.owner {
+                save(at.owner, mldsa65_key.pkcs8_pem(secret), Create) ?=> |why| unsaved(why)
+            } else {
+                let code = pkg_registry.recovery_code(secret)
+                save(at.recovery, string.as_bytes(code), Create) ?=> |why| unsaved(why)
+            }
+        }
+        let text = pkg_registry.prepared_text(trust, plan)
+        save(at.plan, string.as_bytes(text), Create) ?=> |why| unsaved(why)
+    }
+    let retry = scoped fn(why: pkg_registry.Refusal) -> pkg_registry.Refusal {
+        let mut out = clone(why)
+        list.push(mut out.details, ("scope", schema.text(scope)))
+        list.push(mut out.details, ("next", schema.text(resuming(scope, plan.rows))))
+        take out
+    }
+    let pending = scoped fn() -> pkg_registry.Refusal {
+        let mut out = pkg_registry.refusal(
+            Pending(),
+            "registry_pending_proof",
+            "publish the exact enrollment line using the proof instructions, then resume this enrollment; the registry remembers a missing line for 10 minutes",
+        )
+        out.details = [("proof", clone(steps)), ("grants", clone(grants))]
+        retry(out)
+    }
+    let certified = string.starts_with(scope, "k.hirsel.ai/")
+    let listed = string.contains(scope, "/")
+        && string.starts_with(pkg_registry.subject_of(signer), "[\"ed25519\",")
+    let mut left = option.unwrap_or(work.wait, 0)
+    // A line that digests keys made just now cannot be published yet, and asking the registry
+    // for it would make the registry remember that it is missing.
+    if !list.is_empty(made) && !certified && !listed {
+        if left == 0 {
+            return Error(pending())
+        }
+        let first = std.order.min(left, RETRY_MS)
+        pause(first)
+        left -= first
+    }
+    loop {
+        match pkg_registry.deliver(exchange, clock, history, intent, signer) {
+            Ok(sent) => return Ok(logged(sent.history, sent.recovered) ?=> |why| retry(why)),
+            Error(why) => {
+                if why.code == "registry_stale_generation" {
+                    return Error(clone(why))
+                }
+                if why.code != "registry_enrollment_refused" || certified {
+                    return Error(retry(why))
+                }
+                if left == 0 {
+                    return Error(pending())
+                }
+            },
+        }
+        let next = std.order.min(left, RETRY_MS)
+        pause(next)
+        left -= next
+    }
+}

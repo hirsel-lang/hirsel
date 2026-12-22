@@ -1,0 +1,180 @@
+/// Uses the recovery owner to grant a new owner key. The new key is saved beside the key store
+/// before anything is sent and moves into it once the log grants it.
+fn recover(
+    job: registry_admin_core.Job,
+    work: registry_admin_core.RecoverWork,
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+    save: scoped fn(String, Bytes, FileChange) -> Result[(), String] waits,
+    seed: scoped fn() -> Bytes waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let faulty = fn(why: String) -> pkg_registry.Refusal {
+        pkg_registry.untrusted(why)
+    }
+    let scope = view work.scope
+    let final = places(env, scope)?.owner
+    let file = pkg_registry.scope_file(scope)
+    let waiting = option.unwrap_or(pkg_registry.data_path(env, "keys/.\(file).recovering"), "")
+    if let Some(_) = read(final, 65536) ?=> |why| pkg_registry.usage(why) {
+        let mut why = pkg_registry.usage("the key store already holds a key for this scope")
+        why.details = [("store", schema.text(final))]
+        return Error(take why)
+    }
+    let unread = fn() -> pkg_registry.Refusal {
+        pkg_registry.usage("cannot read a valid checksummed recovery code from --code-file")
+    }
+    let Ok(Some((code, true))) = read(work.code, 4096) else {
+        return Error(unread())
+    }
+    let Some(signer) = pkg_registry.recovery_signer(code, work.code) else {
+        return Error(unread())
+    }
+    let subject = pkg_registry.subject_of(signer)
+    let trust = pkg_registry.route_for_scope(routes, scope) ?=> |why| pkg_registry.usage(why)
+    let history = pkg_registry.fresh_history(trust, store, clock(), exchange)?
+    let Some(held) = pkg_registry.scope_grants(history, scope) else {
+        return Error(unclaimed(scope))
+    }
+    let kept = owned(waiting, 4096, read)?
+    let mut fresh: Option[pkg_registry.Signer] = None
+    if let Some(data) = kept {
+        fresh = Some(pkg_registry.read_key(data, waiting) ?=> |why| pkg_registry.usage(why))
+    }
+    let install = scoped fn(data: Bytes) -> Result[(), pkg_registry.Refusal] waits {
+        let moved = scoped fn() -> Result[(), String] waits {
+            save(final, data, Create)?
+            save(waiting, b"", Remove)
+        }
+        moved() ?=> |why| {
+            let mut out = unsaved(why)
+            out.effect = Committed
+            out.details = [("pending", schema.text(waiting))]
+            out
+        }
+        Ok(())
+    }
+    if let (Some(key), Some(data)) = (clone(fresh), clone(kept)) {
+        let bindings = pkg_registry.bindings_of(history, scope)
+        let last = view bindings[list.len(bindings) - 1]
+        let mine = pkg_registry.grant_row(Owner, pkg_registry.subject_of(key))
+        let mut dropped = true
+        for print in work.revoke {
+            if !list.is_empty(pkg_registry.named_subjects(held.rows, print) ?=> |why| faulty(why)) {
+                dropped = false
+            }
+        }
+        // An earlier attempt can log the grant and lose the reply.
+        if last.generation > 1
+            && last.signer == subject
+            && list.contains(held.rows, mine)
+            && dropped {
+            if !job.dry_run {
+                install(data)?
+            }
+            let mut out = done(
+                schema.object([
+                    ("verb", schema.text("recover")),
+                    ("origin", schema.text(trust.origin)),
+                    ("scope", schema.text(scope)),
+                    ("generation", schema.text("\(held.generation)")),
+                    ("store", schema.text(final)),
+                    ("leaf", schema.text("\(last.leaf)")),
+                    ("dry_run", schema.flag(job.dry_run)),
+                    ("grants", pkg_registry.grants_facts(held.rows) ?=> |why| faulty(why)),
+                    ("signer", pkg_registry.signer_facts(Owner, subject) ?=> |why| faulty(why)),
+                    ("recovered_receipt", schema.flag(true)),
+                ]),
+                ["recovered \(scope) at generation \(held.generation)"],
+            )
+            warn_classical(mut out, held.rows)
+            warn_recovery(mut out, scope, env, read)
+            return Ok(take out)
+        }
+    }
+    let own = pkg_registry.grant_row(Owner, subject)
+    if !list.contains(held.rows, own) {
+        return Error(pkg_registry.refusal(
+            Refused(),
+            "registry_role",
+            "the recovery code does not hold an owner grant",
+        ))
+    }
+    let mut next = clone(held.rows)
+    for print in work.revoke {
+        let found = pkg_registry.named_subjects(next, print) ?=> |why| faulty(why)
+        if list.is_empty(found) {
+            return Error(pkg_registry.usage("--revoke must name a current grant by fingerprint"))
+        }
+        next = pkg_registry.without_grant(next, found[0]) ?=> |why| faulty(why)
+    }
+    let owners = pkg_registry.owner_count(next) + 1
+    let revokes = !list.contains(next, own)
+    if job.dry_run {
+        let mut grants: List[schema.Value] = []
+        for row in next {
+            list.push(mut grants, pkg_registry.grant_facts(row) ?=> |why| faulty(why))
+        }
+        list.push(
+            mut grants,
+            schema.object([
+                ("role", schema.text("owner")),
+                ("kind", schema.text("ml-dsa-65")),
+                ("generate", schema.text("owner")),
+            ]),
+        )
+        let planned = schema.object([
+            ("log", schema.text("release")),
+            ("needs_yes", schema.flag(owners == 1 || revokes)),
+        ])
+        let shown = json(planned)
+        return Ok(done(
+            schema.object([
+                ("verb", schema.text("recover")),
+                ("origin", schema.text(trust.origin)),
+                ("dry_run", schema.flag(true)),
+                ("scope", schema.text(scope)),
+                ("generation", schema.text("\(held.generation)")),
+                ("next_generation", schema.text("\(held.generation + 1)")),
+                ("signer", pkg_registry.signer_facts(Owner, subject) ?=> |why| faulty(why)),
+                ("grants", schema.array(take grants)),
+                ("intent_digest", schema.null()),
+                ("store", schema.text(final)),
+                ("plan", take planned),
+            ]),
+            ["recover \(scope) on \(trust.origin)", take shown],
+        ))
+    }
+    confirm_owners(job.yes, owners, revokes)?
+    let (key, data) = match (take fresh, take kept) {
+        (Some(take key), Some(take data)) => (take key, take data),
+        _ => {
+            let secret = seed()
+            let made = pkg_registry.mldsa65_signer(secret, final) ?=> |why| unsaved(why)
+            let pem = mldsa65_key.pkcs8_pem(secret)
+            save(waiting, pem, Create) ?=> |why| unsaved(why)
+            (take made, take pem)
+        },
+    }
+    let added = pkg_registry.grant_row(Owner, pkg_registry.subject_of(key))
+    next = pkg_registry.with_grant(next, added) ?=> |why| faulty(why)
+    let notes: List[(String, schema.Value)] = [("store", schema.text(final))]
+    let mut out = apply_grants(
+        job,
+        "recover",
+        scope,
+        history,
+        next,
+        signer,
+        notes,
+        exchange,
+        clock,
+    )?
+    install(data)?
+    list.push(mut out.lines, "new owner key \(final)")
+    warn_recovery(mut out, scope, env, read)
+    Ok(take out)
+}
