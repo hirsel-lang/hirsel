@@ -235,3 +235,134 @@ fn inline_copy_from_slice_checks_extent_and_copies_whole_values() {
     assert(result.is_err(checked(swap(example, "b: Inline[u8, 3]", "b: Inline[u8, 2]"))))
     assert(result.is_err(checked(swap(example, "mut a, 1", "a, 1"))))
 }
+
+fn direct_call_count(b: ir.Body) -> u64 {
+    let mut count = 0u64
+    for call in b.calls {
+        if let ir.Direct(_) = call.callee {
+            count += 1
+        }
+    }
+    count
+}
+
+@test
+fn view_inline_array_callee_inlines_and_leaves_caller_a_leaf() {
+    let source =
+        #|const PACKED: Inline[u64, 4] = [10, 20, 30, 40]
+        #|fn subentry(entries: View[Inline[u64, 1536]], e: u64, w: u64) -> u64 noalloc {
+        #|    entries[(e >> 2) + (w & 3)]
+        #|}
+        #|fn resolve(entries: View[Inline[u64, 1536]], e: u64, w: u64) -> u64 noalloc {
+        #|    if e & 1 != 0 {
+        #|        subentry(entries, e, w >> 1)
+        #|    } else {
+        #|        PACKED[(e >> 1) & 3] + (w & 7)
+        #|    }
+        #|}
+        #|fn scan(entries: View[Inline[u64, 1536]], n: u64) -> u64 noalloc {
+        #|    let mut acc = 0u64
+        #|    let mut i = 0u64
+        #|    while i < n {
+        #|        let v = entries[i & 15]
+        #|        acc = int.wrapping_add(acc, resolve(entries, v, i))
+        #|        acc = int.wrapping_add(acc, subentry(entries, v, i))
+        #|        i += 1
+        #|    }
+        #|    acc
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut t: Inline[u64, 1536] = [0; 1536]
+        #|    for i in 0u64 .. 32 {
+        #|        t[i] = i * 3 + 1
+        #|    }
+        #|    let a = scan(t, 8)
+        #|    let b = subentry([7u64; 1536], 8, 2)
+        #|    if a == 266 && b == 7 { 42 } else { 1 }
+        #|}
+        #|
+    let bodies = cost_bodies(source)
+    // scan is function 2; both resolve and subentry must inline so scan stays a leaf.
+    assert(direct_call_count(bodies[2]) == 0)
+    assert(direct_check.arm_plan(bodies[2], arm_plan_of(bodies[2])) == Ok(()))
+    assert(!list.is_empty(x86_selections(bodies[2])))
+    assert(rn_gave(source, 42, ""))
+}
+
+@test
+fn monomorphized_generic_inline_word_callee_inlines_within_budget() {
+    let source =
+        #|fn agreeing[W: plain](window: W, a: u64, b: u64, limit: u64) -> u64 noalloc {
+        #|    let mut n = 0u64
+        #|    while n < limit {
+        #|        let x: u64 = inline.word_le(window, int.wrapping_add(a, n))
+        #|        let y: u64 = inline.word_le(window, int.wrapping_add(b, n))
+        #|        let diff = x ^ y
+        #|        if diff != 0 {
+        #|            let zeros: u64 = int.widen(int.trailing_zeros(diff))
+        #|            return int.wrapping_add(n, zeros >> 3)
+        #|        }
+        #|        n = int.wrapping_add(n, 8)
+        #|    }
+        #|    n
+        #|}
+        #|fn spin[W: plain](window: W, n: u64) -> u64 noalloc {
+        #|    if n == 0 {
+        #|        0
+        #|    } else {
+        #|        let w: u32 = inline.word_le(window, n)
+        #|        int.wrapping_add(int.widen(w), spin(window, n - 1))
+        #|    }
+        #|}
+        #|fn run_match[W: plain](window: W, a: u64, b: u64, limit: u64) -> u64 noalloc {
+        #|    agreeing(window, a, b, limit)
+        #|}
+        #|fn run_spin[W: plain](window: W, n: u64) -> u64 noalloc {
+        #|    spin(window, n)
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut buf: Inline[u8, 64] = [0; 64]
+        #|    for i in 0u64 .. 32 {
+        #|        buf[i] = int.truncate((i & 15) + 1)
+        #|    }
+        #|    buf[20] = 99
+        #|    let n = run_match(buf, 0, 16, 16)
+        #|    let s = run_spin(buf, 3)
+        #|    if n == 4 && s > 0 { 42 } else { 1 }
+        #|}
+        #|
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(source))
+    let Ok(mut m) = check.read(take raw, 1048576) else {
+        fail("unread generic inline test")
+    }
+    let Ok(c) = check.check(mut m) else {
+        fail("unchecked generic inline test")
+    }
+    let mut shared = lower.program(m, c)
+    let mut found_match = false
+    let mut found_spin = false
+    let mut found_agreeing = false
+    for i in 5u64 .. list.len(m.functions) {
+        let name = check.token_text(m, m.functions[i].name)
+        let Ok(b) = lower.function(m, c, i, mut shared) else {
+            fail("unlowered \(name)")
+        }
+        assert(direct_check.arm_plan(b, arm_plan_of(b)) == Ok(()))
+        assert(!list.is_empty(x86_selections(b)))
+        if name == "agreeing" {
+            assert(check.inlined(m, c, i) == Some(true))
+            found_agreeing = true
+        } else if name == "spin" {
+            assert(check.inlined(m, c, i) == None)
+        } else if name == "run_match" {
+            assert(direct_call_count(b) == 0)
+            found_match = true
+        } else if name == "run_spin" {
+            assert(direct_call_count(b) == 1)
+            found_spin = true
+        }
+    }
+    assert(found_agreeing && found_match && found_spin)
+    assert(rn_gave(source, 42, ""))
+}
