@@ -2,6 +2,7 @@
 
 An editor-side client drives a kit's `hirsel lsp` through framed stdio. It covers:
 
+- the release `hirsel --version` prints, as the server's version;
 - UTF-16 and UTF-8 negotiation;
 - a non-BMP line and CRLF;
 - fragmented frames;
@@ -22,7 +23,7 @@ candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "/abs/kit/hirsel",
     argv0: "hirsel",
-    args: [[Lit("lsp")]],
+    args: [[Lit("lsp")], [Lit("--version")]],
     env: [("HOME", Fixed("/abs/home"))],
     dirs: [("work", "/abs/editor")],
 ))])

@@ -161,9 +161,10 @@ static void processes(W dir, Result fixture) {
     CALL(8,ARG(dst),ARG(values),dir,ARG(src));
     dest.n = ok();
     path[dest.n++] = 0;
-    List *lsp[] = {&name,&dest};
-    name = Z("lsp/hirsel-lsp");
-    List argv = {lsp,2,2};
+    List serve = Z("serve"), release = Z("1.2.3");
+    List *lsp[] = {&name,&dest,&serve,&release};
+    name = Z("hirsel-lsp");
+    List argv = {lsp,4,4};
     CALL(9,file,dir,dir,ARG(argv),ARG(meta));
     reap(0,"");
     close((int)file);
