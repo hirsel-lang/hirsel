@@ -66,7 +66,9 @@ type Limits {
     // How often the body opens its frame.
     entered: u64,
     across: List[bool],
-    region: List[u64],
+    no_rdx: List[bool],
+    no_r11: List[bool],
+    shift_r11: List[bool],
     cost: List[u64],
     // The uses and definitions of each name, each as often as its block runs.
     value: List[u64],
@@ -98,7 +100,9 @@ fn register_limits(
         convention: convention,
         entered: ONCE,
         across: ir.empty_list(),
-        region: ir.empty_list(),
+        no_rdx: ir.empty_list(),
+        no_r11: ir.empty_list(),
+        shift_r11: ir.empty_list(),
         cost: ir.empty_list(),
         value: ir.empty_list(),
         arg: ir.empty_list(),
@@ -123,7 +127,7 @@ fn register_limits(
     }
     let weight = block_weights(b)
     let names = list.len(f.homes)
-    count_uses(b, names, weight, mut m)
+    count_uses(b, names, weight, internal, mut m)
     if !list.is_empty(f.saved) && b.task_base == 0 {
         m.ways = ways(b, names, weight)
         m.worth = register_worth(b, live, f, m.ways, m.value, convention)
@@ -133,28 +137,62 @@ fn register_limits(
         arm_arguments(b, mut m)
         return take m
     }
-    ir.fill(mut m.region, names, 0)
+    ir.fill(mut m.no_rdx, names, false)
+    ir.fill(mut m.no_r11, names, false)
     ir.fill(mut m.arg, names, machine.ARGS)
-    let mut uses: List[u64] = ir.empty_list()
     let consts = body_consts(b)
     count_shifts(b, live, consts, weight, mut m)
-    let mut defs: List[u64] = ir.empty_list()
-    for t in 0u64 .. list.len(b.blocks) {
-        let blk = b.blocks[t]
-        for j in 0u64 .. int.widen(blk.params.len) {
-            if t == 0 {
-                m.arg[ir.value_name(ir.param(b, t, j))] = j
+    for j in 0u64 .. int.widen(b.blocks[0].params.len) {
+        let x = ir.value_name(ir.param(b, 0, j))
+        m.arg[x] = j
+        // Entry parallel moves and entry float-constant setup can use r11.
+        m.no_r11[x] = true
+    }
+    for edge in b.edges {
+        if edge.args.len < 2 {
+            continue
+        }
+        let target: u64 = int.widen(edge.target.id)
+        for i in 0u64 .. int.widen(edge.args.len) {
+            m.no_r11[ir.value_name(b.pool[int.widen(edge.args.start) + i])] = true
+            m.no_r11[ir.value_name(ir.param(b, target, i))] = true
+        }
+        for w in 0u64 .. live.words {
+            let mut bits = live.entry[target * live.words + w]
+            while bits != 0 {
+                let x = w * 64 + int.widen(int.trailing_zeros(bits))
+                if x < names {
+                    m.no_r11[x] = true
+                }
+                bits = bits & (bits - 1)
             }
         }
-        let mut start = int.widen::[u32, u64](blk.insts.start) + 1
+    }
+    let mut set: List[u64] = ir.empty_list()
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut span: List[u64] = ir.empty_list()
+    let mut hot: List[bool] = ir.empty_list()
+    ir.fill(mut span, names, 0)
+    ir.fill(mut hot, names, false)
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        let in_loop = weight[t] > ONCE
+        if in_loop {
+            for j in 0u64 .. int.widen(blk.params.len) {
+                hot[ir.value_name(ir.param(b, t, j))] = true
+            }
+        }
+        if let ir.Return(r) = blk.term && r.len == 2 {
+            // Two-word return loads the second result into r11 before reading the first.
+            m.no_r11[ir.value_name(b.pool[int.widen(r.start)])] = true
+        }
+        let start = int.widen::[u32, u64](blk.insts.start) + 1
+        let mut needs_scan = false
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
-            let fixed = match b.insts[k] {
-                ir.Call(
-                    ..,
-                ) if machine.inline_mul_wide(b, k) || machine.inline_div_wide(b, k) => true,
-                ir.Call(..) if machine.inline_call(b, k) => false,
-                ir.Call(..) if machine.inline_task_guard(b, k) != None => true,
-                ir.Call(call: c) => {
+            match b.insts[k] {
+                ir.Call(call: c) if !machine.inline_call(b, k)
+                    && machine.inline_task_guard(b, k) == None => {
                     let call = b.calls[int.widen(c.id)]
                     for j in 0u64 .. int.widen(call.args.len) {
                         let x = match b.args[int.widen(call.args.start) + j] {
@@ -168,49 +206,121 @@ fn register_limits(
                     if !is_direct(call.callee) {
                         m.opaque = true
                     }
-                    true
+                    needs_scan = true
                 }
                 ir.Drop(..) => {
                     m.opaque = true
-                    true
+                    needs_scan = true
                 }
-                ir.Binary(
-                    op: op,
-                    ty: ty,
-                    ..,
-                ) => op == ir.Div
-                    || op == ir.Rem
-                    || counted(b, consts, k) != None
-                    || (op == ir.Mul && ty == ir.U64),
-                _ => false,
+                _ => {
+                    if rdx_clobber(b, k) || r11_clobber(b, consts, k) || counted(b, consts, k) != None {
+                        needs_scan = true
+                    }
+                }
             }
             ir.clear(mut uses)
             ir.clear(mut defs)
             ir.operands(b, b.insts[k], mut uses, mut defs)
             for x in uses {
-                // Keep both counters free across long aggregate transfers.
-                // Two operations per word cover one register-sized batch.
-                let first = m.region[x]
-                if fixed || first < start || first == NO_SPILL || k + 1 - first > LOCAL_SPAN {
-                    m.region[x] = NO_SPILL
+                if in_loop {
+                    hot[x] = true
+                }
+                let first = span[x]
+                if first < start || first == NO_SPILL || k + 1 - first > LOCAL_SPAN {
+                    span[x] = NO_SPILL
                 }
             }
             for x in defs {
-                // A use encountered before the definition is in another block.
-                m.region[x] = if fixed || m.region[x] != 0 {
-                    NO_SPILL
-                } else {
-                    k + 1
+                if in_loop {
+                    hot[x] = true
                 }
-            }
-            if fixed {
-                start = k + 2
+                if span[x] == 0 {
+                    span[x] = k + 1
+                } else {
+                    span[x] = NO_SPILL
+                }
             }
         }
         ir.clear(mut uses)
         ir.terminator_uses(b, t, mut uses)
+        let term_at = ir.end(blk.insts) + 1
         for x in uses {
-            m.region[x] = NO_SPILL
+            if in_loop {
+                hot[x] = true
+            }
+            let first = span[x]
+            if first < start || first == NO_SPILL || term_at - first > LOCAL_SPAN {
+                span[x] = NO_SPILL
+            }
+        }
+        if !needs_scan {
+            continue
+        }
+        if list.is_empty(set) {
+            ir.fill(mut set, live.words, 0)
+        }
+        live_out(b, live, t, mut uses, mut set)
+        let mut k = ir.end(blk.insts)
+        while k > int.widen(blk.insts.start) {
+            k -= 1
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in defs {
+                drop_name(mut set, x)
+            }
+            if let Some(fail_blk) = ir.fail_of(b, b.insts[k]) {
+                add_entry(b, live, int.widen(fail_blk.id), mut set)
+            }
+            if rdx_clobber(b, k) {
+                mark_live_flag(set, names, mut m.no_rdx)
+                if machine.inline_div_wide(b, k) || machine.inline_task_guard(b, k) != None {
+                    for x in uses {
+                        m.no_rdx[x] = true
+                    }
+                }
+                if let ir.Call(call: c) = b.insts[k] && !machine.inline_call(b, k) {
+                    let row = b.calls[int.widen(c.id)]
+                    if row.results.len == 2 && is_import(row.callee) {
+                        m.no_rdx[ir.value_name(b.pool[int.widen(row.results.start)])] = true
+                    }
+                }
+            }
+            if r11_clobber(b, consts, k) {
+                mark_live_flag(set, names, mut m.no_r11)
+                if counted(b, consts, k) != None {
+                    for x in uses {
+                        m.no_r11[x] = true
+                    }
+                }
+                if let ir.Call(call: c) = b.insts[k] && !machine.inline_call(b, k) {
+                    for x in uses {
+                        m.no_r11[x] = true
+                    }
+                    let row = b.calls[int.widen(c.id)]
+                    if row.results.len == 2 && !is_import(row.callee) {
+                        m.no_r11[ir.value_name(b.pool[int.widen(row.results.start)])] = true
+                    }
+                }
+            } else if counted(b, consts, k) != None {
+                if list.is_empty(m.shift_r11) {
+                    ir.fill(mut m.shift_r11, names, false)
+                }
+                mark_live_flag(set, names, mut m.shift_r11)
+                for x in uses {
+                    m.shift_r11[x] = true
+                }
+            }
+            for x in uses {
+                add_name(mut set, x)
+            }
+        }
+    }
+    // Outside loops, keep rdx and r11 free for wide-copy counters across long spans.
+    for x in 0u64 .. names {
+        if !hot[x] && span[x] == NO_SPILL {
+            m.no_rdx[x] = true
+            m.no_r11[x] = true
         }
     }
     take m
@@ -236,6 +346,19 @@ fn across_drops(b: ir.Body, live: liveness.Live, mut m: Limits) {
                 }
                 bits = bits & (bits - 1)
             }
+        }
+    }
+}
+
+fn mark_live_flag(set: List[u64], names: u64, mut flag: List[bool]) {
+    for w in 0u64 .. list.len(set) {
+        let mut bits = set[w]
+        while bits != 0 {
+            let x = w * 64 + int.widen(int.trailing_zeros(bits))
+            if x < names {
+                flag[x] = true
+            }
+            bits = bits & (bits - 1)
         }
     }
 }
@@ -287,27 +410,94 @@ fn prefer_results(b: ir.Body, mut m: Limits, r: ir.Range) {
     }
 }
 
+fn rdx_clobber(b: ir.Body, k: u64) -> bool {
+    match b.insts[k] {
+        ir.Call(..) => !machine.inline_call(b, k)
+            || machine.inline_mul_wide(b, k)
+            || machine.inline_div_wide(b, k),
+        ir.Drop(..) => true,
+        ir.Binary(op: op, ty: ty, ..) => op == ir.Div
+            || op == ir.Rem
+            || (op == ir.Mul && ty == ir.U64),
+        _ => false,
+    }
+}
+
+fn r11_clobber(b: ir.Body, consts: List[Option[u64]], k: u64) -> bool {
+    match b.insts[k] {
+        ir.Call(..) => !machine.inline_call(b, k),
+        ir.Drop(..) => true,
+        ir.Binary(op: op, fail: f, ..) => op == ir.Div
+            || op == ir.Rem
+            || (f != None && counted(b, consts, k) != None),
+        _ => false,
+    }
+}
+
 // Count the uses and definitions of each name, and how often they run.
-fn count_uses(b: ir.Body, names: u64, weight: List[u64], mut m: Limits) {
+fn count_uses(b: ir.Body, names: u64, weight: List[u64], internal: bool, mut m: Limits) {
     ir.fill(mut m.cost, names, 0)
     ir.fill(mut m.value, names, 0)
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let blk = b.blocks[t]
+        let w = weight[t]
+        let folded_w = if w >= 4 {
+            w - w / 4
+        } else {
+            w
+        }
         ir.clear(mut uses)
         for j in 0u64 .. int.widen(blk.params.len) {
             ir.push(mut uses, ir.value_name(ir.param(b, t, j)))
         }
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if internal {
+                let fold_right = match b.insts[k] {
+                    ir.Binary(
+                        op: op,
+                        left: l,
+                        right: r,
+                        fail: None,
+                        ..,
+                    ) if l != r
+                        && (op == ir.Add
+                            || op == ir.Sub
+                            || op == ir.BitAnd
+                            || op == ir.BitOr
+                            || op == ir.BitXor) => Some(ir.value_name(r)),
+                    ir.Compare(left: l, right: r, ..) if l != r => Some(ir.value_name(r)),
+                    _ => None,
+                }
+                if let Some(rx) = fold_right {
+                    ir.clear(mut defs)
+                    let start = list.len(uses)
+                    ir.operands(b, b.insts[k], mut uses, mut defs)
+                    // A frame word in the right operand folds into the instruction on x86-64.
+                    let mut discounted = false
+                    for i in start .. list.len(uses) {
+                        if !discounted && uses[i] == rx {
+                            m.cost[rx] += 1
+                            m.value[rx] += folded_w
+                            uses[i] = NO_SPILL
+                            discounted = true
+                        }
+                    }
+                    ir.extend(mut uses, defs)
+                    continue
+                }
+            }
             ir.clear(mut defs)
             ir.operands(b, b.insts[k], mut uses, mut defs)
             ir.extend(mut uses, defs)
         }
         ir.terminator_uses(b, t, mut uses)
         for x in uses {
-            m.cost[x] += 1
-            m.value[x] += weight[t]
+            if x != NO_SPILL {
+                m.cost[x] += 1
+                m.value[x] += w
+            }
         }
     }
 }
@@ -335,8 +525,11 @@ fn available(m: Limits, x: u64, r: u8) -> bool {
             && m.worth.across[x] != 0
             && (arm || r != machine.RDX && r != machine.R11)
     }
-    if !list.is_empty(m.region) && (r == machine.RDX || r == machine.R11) {
-        return m.region[x] != 0 && m.region[x] != NO_SPILL
+    if r == machine.RDX && !list.is_empty(m.no_rdx) {
+        return !m.no_rdx[x]
+    }
+    if r == machine.R11 && !list.is_empty(m.no_r11) {
+        return !m.no_r11[x]
     }
     true
 }
@@ -516,7 +709,8 @@ fn price_saves(m: Limits, mut h: Homes) {
     }
     let mut cost: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
-        if let machine.Reg(r) = h.locs[x] && keeps(m.convention, r) {
+        if let machine.Reg(r) = h.locs[x]
+            && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
             cost[int.widen(r)] += m.value[x]
             if !list.is_empty(m.across) && m.across[x] {
                 cost[int.widen(r)] += m.entered
@@ -525,7 +719,8 @@ fn price_saves(m: Limits, mut h: Homes) {
     }
     let mut slot: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
-        if let machine.Reg(r) = h.locs[x] && keeps(m.convention, r) {
+        if let machine.Reg(r) = h.locs[x]
+            && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
             let i: u64 = int.widen(r)
             if cost[i] <= 2 * m.entered {
                 if slot[i] == 0 {
@@ -731,12 +926,28 @@ fn native_saves(b: ir.Body, h: Homes) -> List[u8] {
         }
     }
     let mut saved: List[u8] = ir.empty_list()
-    for r in [machine.RBX, machine.R12, machine.R13, machine.R15] {
-        if unknown || mask[int.widen(r)] {
+    for r in [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15] {
+        if mask[int.widen(r)] || (unknown && r != machine.R14) {
             ir.push(mut saved, r)
         }
     }
     take saved
+}
+
+// A native leaf with no step ticks or task guards never reads the budget in r14,
+// so it can save and restore r14 like the other preserved registers.
+fn leaf_without_ticks(b: ir.Body) -> bool {
+    if b.task_base != 0 {
+        return false
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Tick(..) | ir.Drop(..) => return false,
+            ir.Call(..) if !machine.inline_call(b, k) => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 // Only the closed native image makes this promise about function symbols.
@@ -751,7 +962,7 @@ pkg fn native_selection_with(
     b: ir.Body,
     registers: bool,
 ) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
-    let all: List[
+    let mut all: List[
         u8,
     ] = [
         machine.RDI,
@@ -766,6 +977,9 @@ pkg fn native_selection_with(
         machine.R13,
         machine.R15,
     ]
+    if leaf_without_ticks(b) {
+        ir.push(mut all, machine.R14)
+    }
     let regs = if registers {
         take all
     } else {
