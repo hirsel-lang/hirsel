@@ -332,17 +332,7 @@ fn pattern_fields(
             && c.pat_kind[at] == patterns.P_BIND
             && (task_type(c, ty) || (single_payload && types.owns(m, c.tys, c.field_ty, ty, 0))) {
             let local = c.pat_target[at]
-            let Bind(name: name, mutable: mutable) = source.syntax.pattern_of(m, part) else {
-                return Error(Expression(site))
-            }
-            // Both "take h" and "take mut h" transfer ownership. Mutability
-            // alone says nothing about whether a join consumes this arm.
-            let offset = if mutable {
-                2u32
-            } else {
-                1u32
-            }
-            if name >= offset && check.spelled(m, name - offset, "take") {
+            if pattern_takes_owner(m, c, ids, part) {
                 if let Some(flag) = row_for(w.move_guards, value) {
                     bind_row(mut w.move_flags, local, flag)
                 } else if task_type(c, ty) {
@@ -374,7 +364,7 @@ fn pattern_fields(
             && !scoped_record(m, c, ty)
             && !owned_callable(c, ty)
             && option.is_none(resource_layout(c, ids, ty))
-            && pattern_takes_owner(m, c, part) {
+            && pattern_takes_owner(m, c, ids, part) {
             if let Some(flag) = row_for(w.move_guards, v) {
                 let clear = literal(mut w, types.BOOL, 0)?
                 write(mut w, flag, clear)
@@ -599,7 +589,14 @@ fn pattern_has_bindings(m: source.syntax.Module, c: check.Checked, p: source.syn
     false
 }
 
-fn pattern_takes_owner(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+// Whether `p` binds a local that becomes the owner: one spelled `take`, or one a later
+// `take` moves out of.
+fn pattern_takes_owner(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    p: source.syntax.PatId,
+) -> bool {
     let at: u64 = int.widen(p.index)
     if c.pat_kind[at] == patterns.P_BIND {
         let Bind(name: name, mutable: mutable) = source.syntax.pattern_of(m, p) else {
@@ -611,6 +608,7 @@ fn pattern_takes_owner(m: source.syntax.Module, c: check.Checked, p: source.synt
             1u32
         }
         return name >= offset && check.spelled(m, name - offset, "take")
+            || ir.map_contains(ids.moved_locals, c.pat_target[at])
     }
     let fields = match source.syntax.pattern_of(m, p) {
         Ctor(fields: fs, ..) => fs,
@@ -619,7 +617,7 @@ fn pattern_takes_owner(m: source.syntax.Module, c: check.Checked, p: source.synt
         _ => return false,
     }
     for k in check.low(fields) .. check.high(fields) {
-        if pattern_takes_owner(m, c, m.pat_fields[k].pattern) {
+        if pattern_takes_owner(m, c, ids, m.pat_fields[k].pattern) {
             return true
         }
     }
@@ -721,6 +719,39 @@ fn test_pattern(
         let v = get_field(c, ids, mut w, from, arm, c.pat_field[k], ty)?
         test_pattern(m, c, ids, mut w, part, v, fail, site)?
     }
+    Ok(())
+}
+
+// Enter the arm of `p` when its guard holds. A failed guard gives what the
+// bindings took back to the subject, which a later arm or its scope end uses.
+fn arm_guard(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    p: source.syntax.PatId,
+    subject: u32,
+    guard: source.syntax.ExprId,
+    next: u32,
+) -> Result[(), Issue] {
+    let pred = expression(m, c, ids, mut w, guard)?
+    let pass = block(mut w)
+    let owner = match row_for(w.move_guards, subject) {
+        Some(flag) if pattern_takes_owner(m, c, ids, p) => Some(ir.dup(flag)),
+        _ => None,
+    }
+    if let Some(flag) = owner {
+        let refused = block(mut w)
+        split(mut w, pred, pass, refused)
+        start(mut w, refused, 0)
+        let set = literal(mut w, types.BOOL, 1)?
+        write(mut w, flag, set)
+        end(mut w, 64)
+        edge(mut w, next)
+    } else {
+        split(mut w, pred, pass, next)
+    }
+    start(mut w, pass, 0)
     Ok(())
 }
 
@@ -874,6 +905,8 @@ fn match_value(
         j.scalar = true
         j.result = pointer(mut w, layout.row)
     }
+    // An arm's bindings own what they took; no other arm ran to bind them.
+    let mark = list.len(w.owned_text)
     for k in first .. end_at {
         let a = m.arms[k]
         let at: u64 = int.widen(a.pattern.index)
@@ -939,10 +972,7 @@ fn match_value(
                     test_pattern(m, c, ids, mut w, alt, ptr, try_next, x.index)?
                     bind_parts(m, c, ids, mut w, alt, ptr, x.index)?
                     if let Some(guard) = a.guard {
-                        let pred = expression(m, c, ids, mut w, guard)?
-                        let pass = block(mut w)
-                        split(mut w, pred, pass, try_next)
-                        start(mut w, pass, 0)
+                        arm_guard(m, c, ids, mut w, alt, ptr, guard, try_next)?
                     }
                     let dest = if j.scalar {
                         check.NONE
@@ -950,6 +980,7 @@ fn match_value(
                         j.result
                     }
                     let v = expression_to(m, c, ids, mut w, a.body, dest)?
+                    release_text(mut w, mark)
                     leg(mut w, mut j, v)?
                     if !last {
                         start(mut w, try_next, 0)
@@ -985,10 +1016,7 @@ fn match_value(
             return Error(Expression(x.index))
         }
         if let Some(guard) = a.guard {
-            let pred = expression(m, c, ids, mut w, guard)?
-            let pass = block(mut w)
-            split(mut w, pred, pass, next)
-            start(mut w, pass, 0)
+            arm_guard(m, c, ids, mut w, a.pattern, ptr, guard, next)?
         }
         let dest = if j.scalar {
             check.NONE
@@ -996,6 +1024,7 @@ fn match_value(
             j.result
         }
         let v = expression_to(m, c, ids, mut w, a.body, dest)?
+        release_text(mut w, mark)
         leg(mut w, mut j, v)?
         if next != check.NONE {
             start(mut w, next, 0)

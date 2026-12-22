@@ -15,7 +15,15 @@ if [[ ${1:-} == --reader ]]; then
     # The seed binds its own launcher ABI. Compile that revision's staging logic
     # once, then use the reader on the unmodified checkout.
     cd "$root"
-    git archive "$(git rev-parse --verify --end-of-options "$rev^{commit}")" | tar -xf - -C "$scratch"
+    if ! commit=$(git rev-parse --quiet --verify --end-of-options "$rev^{commit}"); then
+        # A shallow checkout lacks the seed's commit. A complete one keeps its full history.
+        depth=()
+        [[ $(git rev-parse --is-shallow-repository) != true ]] || depth=(--depth 1)
+        git fetch --quiet --no-tags "${depth[@]}" origin "$rev" &&
+            commit=$(git rev-parse --quiet --verify --end-of-options "$rev^{commit}") ||
+            { echo "the seed's commit $rev is not in this checkout and could not be fetched from origin" >&2; exit 69; }
+    fi
+    git archive "$commit" | tar -xf - -C "$scratch"
     # The seed stages its own revision, whose pins it holds. The reader takes
     # this checkout's pins with it.
     cp tools/self-hosting/prepared_dep_edit_hdata.hirsel "$scratch/tools/self-hosting/"
