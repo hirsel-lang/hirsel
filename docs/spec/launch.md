@@ -1570,7 +1570,7 @@ starting the session.
 
 While dev is running, `hirsel login STATE --local` with that directory selects the
 Catalog and replaces the `local` context. Before creating the child, set
-[retention](fleet.md#place-history-retention) with `hirsel fleet class-history`.
+[retention](fleet.md#place-history-retention).
 Use `hirsel host quota set MEMBER --context local` with `--groups`, `--live` and
 all five fork allowances (`--fork-workers`, `--fork-capture-bytes`, `--fork-reseal-bytes`,
 `--fork-job-capture-bytes` and `--fork-job-reseal-bytes`). This replaces the entire
