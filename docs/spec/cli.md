@@ -902,6 +902,10 @@ fn phase_ns(timing: Option[Clock], prev: u64) -> u64 {
 
 An export that reaches `phase_ns` is refused for `host.mono_ns`.
 
+A reached instance that drops a `Served` or a `Call`, or a value whose type holds one, is refused
+with `served ports require the task runtime`. Code that names a [port](provider-operations.md) and
+is not reached is no reason for refusal, so an export may use `std.sim.world.plan`.
+
 A refusal names the export, the reason, and the functions from the export to the one whose
 retained code holds the refused instruction, each the function through which the next was first
 reached:
@@ -976,6 +980,11 @@ when the package is accepted, 1 when it has diagnostics, and 2 when the request
 is invalid or the compiler could not finish the check. See the
 [first-day test grant example](../FIRST-DAY.md#grant-a-capability-to-a-test) for
 suite grants and per-test overrides.
+
+When the manifest names `compute_exports`, `check` also refuses what a Wasm32 build of them refuses
+under the [boundary](#compute-export-roles) and [admission](#compute-admission) rules, for the same
+reason. An export refused only for `target.unsupported` does not refuse the package, because a
+native compute build may admit it. `check` does not judge what only `--entry` or `--state` names.
 
 At a workspace root, `hirsel check` checks every member in one session, including
 the root package if present. `hirsel check --workspace [DIR]` requires a workspace
@@ -1093,7 +1102,8 @@ builds the output its options select. It checks every definition in the
 package's sources and in the sources of the packages the request supplies,
 whether or not the entry reaches it, and a refusal of any of them refuses the
 build: the build accepts exactly the sources `check` accepts, apart from the
-package's tests, which only `check` and `test` read. `run`, `dev` and every
+package's tests, which only `check` and `test` read, and its [compute exports](#checking-packages),
+which a build for the host does not select. `run`, `dev` and every
 other command that builds follow the same rule. It exits as `check` does, and
 2 when the build stopped after an accepted check.
 

@@ -276,7 +276,7 @@ def main():
     places.add_argument('output', type=Path)
     compute = sub.add_parser('compute')
     compute.add_argument('compiler', type=Path)
-    compute.add_argument('case', choices=['witness', 'sizes', 'parity', 'packet_sdk', 'lean', 'residue', 'bundle', 'exports', 'all'])
+    compute.add_argument('case', choices=['witness', 'sizes', 'parity', 'packet_sdk', 'admission', 'lean', 'residue', 'bundle', 'exports', 'all'])
     compute.add_argument('--node', type=Path)
     compute.add_argument('--tsc', type=Path)
     notice = sub.add_parser('notices')
