@@ -92,7 +92,9 @@ type Indices {
     moves: Map[u32, bool],
     byte_uses: Map[u32, ByteUses],
     rows: List[RowOrigin],
-    functions: List[u32],
+    // The rows of the walked functions, by their number among all `function_count`.
+    functions: Map[u32, u32],
+    function_count: u32,
     callables: List[(u32, check.Signature)],
     lifted: Map[u32, u32],
     environments: Map[u32, CaptureLayout],
@@ -137,6 +139,10 @@ fn bind_row(mut rows: Map[u32, u32], key: u32, row: u32) {
 
 fn row_for(rows: Map[u32, u32], key: u32) -> Option[u32] noalloc {
     ir.map_get(rows, key)
+}
+
+fn function_row(ids: Indices, function: u32) -> u32 noalloc {
+    option.unwrap_or(ir.map_get(ids.functions, function), check.NONE)
 }
 
 // The number the next layout row takes.
@@ -511,6 +517,7 @@ fn unmeasured() -> Measured {
 fn indices(
     m: source.syntax.Module,
     c: check.Checked,
+    facts: ProgramFacts,
     graph: pack_export.GuestGraph,
     paths: List[String],
     emission: Emission,
@@ -573,7 +580,8 @@ fn indices(
         moves: map.new(),
         byte_uses: map.new(),
         rows: [Reserved, Reserved],
-        functions: ir.empty_list(),
+        functions: map.new(),
+        function_count: ir.narrow(list.len(m.functions)),
         callables: ir.empty_list(),
         lifted: map.new(),
         environments: map.new(),
@@ -596,7 +604,7 @@ fn indices(
         scopes: no_scopes(),
         primitives: map.new(),
     )
-    index_graph(m, c, graph, paths, seeds, mut ids, mut at)?
+    index_graph(m, c, facts, graph, paths, seeds, mut ids, mut at)?
     if ids.normal {
         for (t, layout) in ids.fixed {
             if lower.drop_can_fail(m, c, t) {
@@ -610,6 +618,7 @@ fn indices(
 fn index_graph(
     m: source.syntax.Module,
     c: check.Checked,
+    facts: ProgramFacts,
     graph: pack_export.GuestGraph,
     paths: List[String],
     seeds: List[u32],
@@ -617,9 +626,8 @@ fn index_graph(
     mut at: Measured,
 ) -> Result[(), Issue] {
     let n = ids.direct
-    ir.fill(mut ids.functions, list.len(m.functions), check.NONE)
     for k in 0u64 .. list.len(graph.members) {
-        ids.functions[int.widen(graph.members[k])] = ir.narrow(k)
+        ir.map_insert(mut ids.functions, graph.members[k], ir.narrow(k))
         ir.push(mut ids.units, m.functions[int.widen(graph.members[k])].unit)
     }
     for k in 0u64 .. list.len(graph.adapters) {
@@ -713,27 +721,15 @@ fn index_graph(
     // A field may only be read, with no adapter in this graph. Reserve
     // code rows before the first layout, following only used ABIs below.
     if ids.normal {
-        for field in c.field_ty {
-            if int.widen(field) >= list.len(c.tys) {
-                continue
-            }
-            let mut t = field
-            while let types.OptionOf(inner) = c.tys[int.widen(t)] {
-                t = inner
-            }
-            if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) || owned_callable(c, t) {
-                scope_signature(c, mut ids, t)?
-            }
+        for t in facts.field_callables {
+            scope_signature(c, mut ids, t)?
         }
     }
     if ids.normal {
         // A region travels as the address of its token.
-        for i in types.FIRST_COMPOSITE .. list.len(c.tys) {
-            if let types.RegionParam = c.tys[i] {
-                let t: u32 = ir.narrow(i)
-                bind_row(mut ids.descriptor_rows, t, REGION_TOKEN)
-                bind_row(mut ids.code_rows, t, REGION_TOKEN)
-            }
+        for t in facts.regions {
+            bind_row(mut ids.descriptor_rows, t, REGION_TOKEN)
+            bind_row(mut ids.code_rows, t, REGION_TOKEN)
         }
     }
     // The environment row, then one code row per callable signature.
@@ -763,19 +759,12 @@ fn index_graph(
     for id in graph.lifted {
         capture_layout(m, c, mut ids, id)?
     }
-    let mut templates: Map[u32, u32] = map.new()
-    for i in 0u64 .. list.len(m.functions) {
-        let f = view m.functions[i]
-        if f.generics.len != 0 {
-            bind_row(mut templates, f.name, ir.narrow::[u64, u32](i))
-        }
-    }
     for k in 0u64 .. list.len(graph.members) {
         let i: u64 = int.widen(graph.members[k])
         at = Measured(member: graph.members[k], expression: check.NONE)
-        if let Some(template) = row_for(templates, m.functions[i].name) {
+        if let Some(template) = row_for(facts.templates, m.functions[i].name) {
             let params = m.functions[int.widen(template)].generics
-            bind_row(mut ids.templates, ids.functions[i], template)
+            bind_row(mut ids.templates, ir.narrow(k), template)
             specialize_places(m, c, mut ids, i, params)?
             if ids.normal {
                 if let Some(args) = map.get(c.function_args, graph.members[k]) {
@@ -799,7 +788,7 @@ fn index_graph(
         let end: u64 = int.widen(m.functions[i].body.index)
         for j in graph.starts[k] .. end + 1 {
             at.expression = ir.narrow(j)
-            index_expression(m, c, mut ids, j, ids.functions[i])?
+            index_expression(m, c, mut ids, j, ir.narrow(k))?
             if ids.normal {
                 mark_moves(m, c, mut ids, j, sig.result)
             }
@@ -838,7 +827,7 @@ fn index_graph(
                 let _ = ir.map_remove(mut ids.byte_uses, key)
             }
             let parent = graph.literal_origins[k].0
-            if option.is_some(ir.map_get(ids.limit_functions, ids.functions[int.widen(parent)])) {
+            if option.is_some(ir.map_get(ids.limit_functions, function_row(ids, parent))) {
                 if let Some(number) = row_for(ids.signatures, c.lifted[int.widen(id)].ty) {
                     ir.map_insert(mut ids.limit_functions, number, true)
                 }
@@ -1439,7 +1428,7 @@ fn relay(
     values: List[u32],
 ) -> Result[(), Issue] {
     let sig = view c.signatures[int.widen(target)]
-    let direct = ids.functions[int.widen(target)]
+    let direct = function_row(ids, target)
     let result = emit_call(c, ids, mut w, 0, direct, direct, sig, values, check.NONE, check.NONE)?
     if let Some(layout) = declared(c, ids, sig.result) {
         let to = declared_place(mut w, 1, dest, layout.row)

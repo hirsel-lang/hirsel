@@ -1406,11 +1406,22 @@ executable from disk shows no remote row. `reason` says why a tier missed:
 | `changed` | It holds a record of this program, but not for these inputs. |
 | `stale` | The executable it holds was made with different inputs. |
 | `unreadable` | The record is there and its contents are damaged or gone. |
-| `uncacheable` | Builds with these options are never restored whole. |
+| `embeds an Exec helper` | The executable carries a helper for `Exec`, so it is never saved. |
 | `paused` | An earlier request failed, so this build did not ask. |
 | `unavailable` | A request to the remote failed. |
 | `unanswered` | The remote build service gave no executable. |
 | `untrusted` | No builder is trusted, so this build only uploads. |
+
+A build that may not be restored whole does not ask for its executable. Its row has null `hits`
+and `misses`, and `reason` names what rules it out: `writes evidence`, `reports frames`,
+`keeps profile markers`, `links outside the compiler`, `has no build request`,
+`binds an Exec policy`, `has grants the build refuses` or `has inputs too large for a key`. A program that
+links foreign libraries is restored like any other. Its key holds each library's pin, symbol
+prefix and system libraries, and the build reads every library to compare it with its pin before
+it asks. One that differs gives `a foreign library differs from its pin`, and the link then
+refuses it ([FFI-3](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking)). The other
+foreign reasons are `a foreign library cannot be read`, `no foreign library for the target` and
+`no source tree for its foreign libraries`.
 
 `hirsel build --report-frames` reports each
 linked function's static frame, the bytes its prologue reserves below the saved

@@ -510,21 +510,18 @@ fn instance_owner(ids: Indices, graph: pack_export.GuestGraph, n: u32) -> u32 {
     let direct = list.len(graph.members)
     let adapters = list.len(graph.adapters)
     let lifted = list.len(graph.lifted)
-    let target: u64 = if i < direct {
+    let target = if i < direct {
         return n
     } else if i < direct + adapters {
-        int.widen(graph.adapters[i - direct].0)
+        graph.adapters[i - direct].0
     } else if i < direct + adapters + lifted {
-        int.widen(graph.literal_origins[i - direct - adapters].0)
+        graph.literal_origins[i - direct - adapters].0
     } else if let Some(source) = place_source(ids, n) {
-        int.widen(source)
+        source
     } else {
         return n
     }
-    if target < list.len(ids.functions) && ids.functions[target] != check.NONE {
-        return ids.functions[target]
-    }
-    n
+    option.unwrap_or(ir.map_get(ids.functions, target), n)
 }
 
 // The wire identity is independent of the body-local shape numbers.
@@ -959,6 +956,82 @@ fn member_groups(
     Ok(take groups)
 }
 
+// What every walk and layout of one checked program reads from all of it. Checked code
+// has many entries, so a caller that visits several builds this once.
+pkg type ProgramFacts {
+    paths: List[String],
+    ends: List[bool],
+    // The generic declaration of each name.
+    templates: Map[u32, u32],
+    // Function types that a record field holds, in field order.
+    field_callables: List[u32],
+    regions: List[u32],
+    inlines: List[u32],
+    // Owner nodes, tasks and queue ends.
+    handles: List[u32],
+    // Plain function and descriptor types.
+    codes: List[u32],
+}
+
+pkg fn program_facts(m: source.syntax.Module, c: check.Checked) -> ProgramFacts {
+    let mut facts = ProgramFacts(
+        paths: ir.empty_list(),
+        ends: pack_export.item_ends(m),
+        templates: map.new(),
+        field_callables: ir.empty_list(),
+        regions: ir.empty_list(),
+        inlines: ir.empty_list(),
+        handles: ir.empty_list(),
+        codes: ir.empty_list(),
+    )
+    for unit in m.units {
+        ir.push(mut facts.paths, ir.dup(unit.name))
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.generics.len != 0 {
+            bind_row(mut facts.templates, f.name, ir.narrow::[u64, u32](i))
+        }
+    }
+    let mut held: Map[u32, bool] = map.new()
+    for field in c.field_ty {
+        if int.widen(field) >= list.len(c.tys) {
+            continue
+        }
+        let mut t = field
+        while let types.OptionOf(inner) = c.tys[int.widen(t)] {
+            t = inner
+        }
+        if !ir.map_contains(held, t)
+            && (
+                types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) || owned_callable(c, t)
+            ) {
+            ir.map_insert(mut held, t, true)
+            ir.push(mut facts.field_callables, t)
+        }
+    }
+    for i in 0u64 .. list.len(c.tys) {
+        let t: u32 = ir.narrow(i)
+        if i >= types.FIRST_COMPOSITE && c.tys[i] == types.RegionParam {
+            ir.push(mut facts.regions, t)
+        }
+        if option.is_some(types.inline_parts(c.tys, t)) {
+            ir.push(mut facts.inlines, t)
+        }
+        if option.is_some(normal_node(c, t)) || task_type(c, t) || queue_end(c, t) {
+            ir.push(mut facts.handles, t)
+        }
+        let is_descriptor = match c.tys[i] {
+            types.StaticFnOf(..) => true,
+            _ => false,
+        }
+        if is_descriptor || types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) {
+            ir.push(mut facts.codes, t)
+        }
+    }
+    take facts
+}
+
 /// Dependency-first components. Each slot names the checked function of
 /// the corresponding external declaration, in canonical first-use order.
 /// Closed code keeps the guest list, which refuses `unique.new`.
@@ -967,7 +1040,7 @@ pub fn normalized(
     c: check.Checked,
     entry: u32,
 ) -> Result[List[List[Normalized]], String] {
-    normal_groups(m, c, entry, false)
+    normal_groups(m, c, program_facts(m, c), entry, false)
 }
 
 /// A native Program draws identities from its own runtime.
@@ -976,19 +1049,26 @@ pub fn normalized_program(
     c: check.Checked,
     entry: u32,
 ) -> Result[List[List[Normalized]], String] {
-    normal_groups(m, c, entry, true)
+    normalized_entry(m, c, program_facts(m, c), entry)
+}
+
+pkg fn normalized_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    facts: ProgramFacts,
+    entry: u32,
+) -> Result[List[List[Normalized]], String] {
+    normal_groups(m, c, facts, entry, true)
 }
 
 fn normal_groups(
     m: source.syntax.Module,
     c: check.Checked,
+    facts: ProgramFacts,
     entry: u32,
     program: bool,
 ) -> Result[List[List[Normalized]], String] {
-    let mut paths: List[String] = ir.empty_list()
-    for unit in m.units {
-        ir.push(mut paths, ir.dup(unit.name))
-    }
+    let paths = view facts.paths
     // Layout measurement can reach a callable type, such as a field of a
     // descriptor's parameter, that no prescan source names. Its signature
     // must precede every layout row, so seed all it found and measure
@@ -996,10 +1076,10 @@ fn normal_groups(
     // finalizer the walk then adds before measuring again. Every pass
     // adds a new seed or finalizer.
     let mut drops: List[u32] = ir.empty_list()
-    let mut graph = walk_normal(m, c, paths, entry, program, drops)?
+    let mut graph = walk_normal(m, c, facts, entry, program, drops)?
     let mut seeds: List[u32] = ir.empty_list()
     let mut at = unmeasured()
-    let mut measured = indices(m, c, graph, paths, NormalizedBody, seeds, mut at)
+    let mut measured = indices(m, c, facts, graph, paths, NormalizedBody, seeds, mut at)
     loop {
         let before = list.len(seeds)
         if let Ok(found) = measured {
@@ -1010,7 +1090,7 @@ fn normal_groups(
             }
         }
         if list.len(seeds) > before {
-            measured = indices(m, c, graph, paths, NormalizedBody, seeds, mut at)
+            measured = indices(m, c, facts, graph, paths, NormalizedBody, seeds, mut at)
             continue
         }
         let t = match measured {
@@ -1019,7 +1099,7 @@ fn normal_groups(
         }
         if let Some(r) = dropped_resource(m, c, graph, drops, t) {
             ir.push(mut drops, r)
-            graph = walk_normal(m, c, paths, entry, program, drops)?
+            graph = walk_normal(m, c, facts, entry, program, drops)?
         } else if seeded(seeds, t)
             || types.callable_scope(c.tys, t) != Some(source.syntax.PLAIN)
                 && !environment_callable(c, t) {
@@ -1027,7 +1107,7 @@ fn normal_groups(
         } else {
             ir.push(mut seeds, t)
         }
-        measured = indices(m, c, graph, paths, NormalizedBody, seeds, mut at)
+        measured = indices(m, c, facts, graph, paths, NormalizedBody, seeds, mut at)
     }
     let mut ids = match measured {
         Ok(take ids) => take ids,
@@ -1050,7 +1130,7 @@ fn normal_groups(
     }
     ids.data = data_sources(m, c, ids)
     result_views(m, c, graph, mut ids)?
-    scalar_shapes(m, c, mut ids)?
+    scalar_shapes(m, c, facts, mut ids)?
     // A body names each closed type once, so an environment uses the row of a
     // tuple with the same members, from a source type or another closure.
     let mut tuples: Map[String, u32] = map.new()
@@ -1125,12 +1205,12 @@ fn normal_groups(
 fn walk_normal(
     m: source.syntax.Module,
     c: check.Checked,
-    paths: List[String],
+    facts: ProgramFacts,
     entry: u32,
     program: bool,
     drops: List[u32],
 ) -> Result[pack_export.GuestGraph, String] {
-    match pack_export.walk_guest(m, c, paths, entry, true, program, drops) {
+    match pack_export.walk_guest(m, c, facts.ends, facts.paths, entry, true, program, drops) {
         Ok(take g) => Ok(take g),
         Error(pack_export.MissingBody(i)) if int.widen(i) < list.len(m.functions) => {
             let name = check.normal_definition(m, i)?

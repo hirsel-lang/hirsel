@@ -252,7 +252,12 @@ fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_sy
     assert(option.unwrap(option.unwrap(tier(received, "members", "remote")).hits) > 0)
     assert(option.unwrap(option.unwrap(tier(restored, "members", "disk")).hits) > 0)
     assert(number(restored, "/result/native/compiled") == Some(0))
-    let uncached = Tier(hits: None, misses: None, requests: None, reason: Some("uncacheable"))
+    let uncached = Tier(
+        hits: None,
+        misses: None,
+        requests: None,
+        reason: Some("keeps profile markers"),
+    )
     assert(tier(restored, "executable", "disk") == Some(uncached))
     let symbols = debug_file(s, "frames")
     assert(string.contains(string.lossy_utf8(symbols), "\"direct_allocation\""))
@@ -694,4 +699,152 @@ fn a_ci_cache_key_follows_the_enclosing_lock_and_trust_but_not_the_source(
 
     cli.put(s, "ci/config/hirsel/config.hdata", "user_v1.Config(")
     assert(as_user(s, root, "ci", line).status == 1)
+}
+
+fn write_box(s: cli.Site, file: String, library: Bytes, row: String) waits {
+    cli.put_bytes(s, "app/\(file)", library)
+    let linked = cli.replace_all(row, "PIN", std.sha256.hex(library))
+    cli.put(
+        s,
+        "app/hirsel.hdata", "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\"), (\"box.hirsel\", \"box\"), (\"host.hirsel\", \"host\")], dependencies: [], foreign: Some([(\"host\", \(linked))]))\n",
+    )
+}
+
+fn box_status(s: cli.Site, image: String) -> u8 waits {
+    let words: List[
+        Bytes,
+    ] = [clone(string.as_bytes("-c")), clone(string.as_bytes("exec ./\(image)"))]
+    cli.finish(image, cli.start_words(s, "shell", take words)).status
+}
+
+// `library` answers 7 through `fx_seven`, whose constant is the byte at `constant`.
+fn an_executable_follows_its_library(
+    s: cli.Site,
+    root: Dir,
+    file: String,
+    library: Bytes,
+    constant: u64,
+    result: String,
+    row: String,
+) waits {
+    cli.put(s, "app/box.hirsel", "pub opaque type Box {}\n")
+    cli.put(s, "app/host.hirsel", "pub fn seven(f: Foreign[box.Box]) -> \(result)\n")
+    let answer = if result == "u64" {
+        "host.seven(f)"
+    } else {
+        "result.unwrap_or(host.seven(f), 0)"
+    }
+    cli.put(
+        s,
+        "app/main.hirsel", "pub fn main(f: Foreign[box.Box]) -> Result[(), Exit] {\n    assert(\(answer) == 7)\n    Ok(())\n}\n",
+    )
+    write_box(s, file, library, row)
+    let _ = cli.pass(s, "lock app")
+    let missed = disk(0, 1, Some("absent"))
+
+    let cold = build_json(s, root, "writer", "-o cold")
+    assert(tier(cold, "executable", "disk") == missed)
+    assert(box_status(s, "cold") == 0)
+    let warm = build_json(s, root, "writer", "-o warm")
+    assert(tier(warm, "executable", "disk") == disk(1, 0, None))
+    assert(number(warm, "/result/checked_definitions") == None)
+    assert(cli.get_bytes(s, "warm") == cli.get_bytes(s, "cold"))
+    let other = build_json(s, root, "other", "-o theirs")
+    assert(tier(other, "executable", "disk") == missed)
+    assert(cli.get_bytes(s, "theirs") == cli.get_bytes(s, "cold"))
+
+    // The manifest still pins the old bytes, so the finished executable is not theirs.
+    let mut eight = clone(library)
+    eight[constant] = 8
+    cli.put_bytes(s, "app/\(file)", eight)
+    let refused = as_user(s, root, "writer", "build app -o refused")
+    assert(refused.status != 0)
+    cli.contains("a library under an old pin", "\(refused.out)\(refused.err)", "pin")
+    cli.absent(s, "refused")
+
+    write_box(s, file, eight, row)
+    let changed = build_json(s, root, "writer", "-o changed")
+    assert(tier(changed, "executable", "disk") == missed)
+    assert(box_status(s, "changed") != 0)
+
+    // The same bytes under a row that admits none of their symbols.
+    write_box(s, file, library, cli.replace_all(row, "fx_", "zz_"))
+    let foreign = as_user(s, root, "writer", "build app -o foreign")
+    assert(foreign.status != 0)
+    cli.absent(s, "foreign")
+}
+
+@test
+fn an_executable_with_a_contained_module_is_reused_until_the_module_changes(
+    root: Dir,
+    x: Exec,
+) waits {
+    // One page of memory and `fx_seven: () -> i64`, which returns 7.
+    let wasm =
+        b"\x00asm\x01\x00\x00\x00\x01\x05\x01\x60\x00\x01\x7e\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x15\x02\x08fx_seven\x00\x00\x06memory\x02\x00\x0a\x06\x01\x04\x00\x42\x07\x0b"
+    an_executable_follows_its_library(
+        cli.site(root, x, "contained-reuse"),
+        root,
+        "box.wasm",
+        wasm,
+        list.len(wasm) - 2,
+        "Result[u64, foreign.GuestStop]",
+        "Contained(symbols: \"fx_\", file: \"box.wasm\", sha256: \"PIN\")",
+    )
+}
+
+// GNU as and ar of `fx_seven: movl $7, %eax; ret`, as runs of bytes and the zeros after each.
+fn seven_archive() -> Bytes {
+    let runs: List[
+        (Bytes, u64),
+    ] = [
+        (
+            b"!<arch>\n/               0           0     0     0       18        `\n\x00\x00\x00\x01\x00\x00\x00Vfx_seven\x00\x00fx.o/           0           0     0     644     568       `\n\x7fELF\x02\x01\x01",
+            9,
+        ),
+        (b"\x01\x00>\x00\x01", 19),
+        (b"\xb8", 11),
+        (b"@\x00\x00\x00\x00\x00@\x00\x06\x00\x05\x00\xb8\x07\x00\x00\x00\xc3", 26),
+        (b"\x01\x00\x00\x00\x12\x00\x01", 9),
+        (b"\x06", 8),
+        (b"fx_seven\x00\x00.symtab\x00.strtab\x00.shstrtab\x00.text\x00.note.GNU-stack", 70),
+        (b"\x1b\x00\x00\x00\x01\x00\x00\x00\x06", 15),
+        (b"@\x00\x00\x00\x00\x00\x00\x00\x06", 15),
+        (b"\x01", 15),
+        (b"!\x00\x00\x00\x01", 19),
+        (b"F", 23),
+        (b"\x01", 15),
+        (b"\x01\x00\x00\x00\x02", 19),
+        (
+            b"H\x00\x00\x00\x00\x00\x00\x000\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x18\x00\x00\x00\x00\x00\x00\x00\x09\x00\x00\x00\x03",
+            19,
+        ),
+        (b"x\x00\x00\x00\x00\x00\x00\x00\n", 15),
+        (b"\x01", 15),
+        (b"\x11\x00\x00\x00\x03", 19),
+        (b"\x82\x00\x00\x00\x00\x00\x00\x001", 15),
+        (b"\x01", 15),
+    ]
+    let mut archive: Bytes = []
+    for (run, zeros) in runs {
+        list.append(mut archive, run)
+        list.append(mut archive, std.list.filled(zeros, 0u8))
+    }
+    take archive
+}
+
+@test
+fn an_executable_with_a_native_archive_is_reused_until_the_archive_changes(
+    root: Dir,
+    x: Exec,
+) waits {
+    an_executable_follows_its_library(
+        cli.site(root, x, "native-reuse"),
+        root,
+        "libbox.a",
+        seven_archive(),
+        211,
+        "u64",
+        "Native(symbols: \"fx_\", archives: [ArchiveFile(target: \"x86_64-unknown-linux-gnu\", file: \"libbox.a\", sha256: \"PIN\")])",
+    )
 }

@@ -704,3 +704,153 @@ fn placed_launch(
     }
     Ok((take args, take hosts))
 }
+
+// A foreign module, its symbol prefix and the target row that the link takes: the file, its
+// pin, and the system and bundled libraries it names.
+type ForeignInput = (
+    (u64, String, String),
+    (String, String),
+    List[String],
+    List[(String, List[String])],
+)
+
+type EffectiveBuild = (
+    (String, Option[u64], List[String], String, u64),
+    (bool, String, Bytes),
+    (u32, u32, List[(u32, String, bool, bool)]),
+    (Option[u64], Option[u64], Option[u64], Option[String]),
+    (bool, bool),
+    List[ForeignInput],
+)
+
+// The pins stand for the bytes only because every file is read and compared here: a file
+// that changed under an old pin gets no key, and the link then refuses it.
+fn foreign_inputs(
+    captured: Option[Dir],
+    input: check.MemberInput,
+    target: String,
+) -> Result[List[ForeignInput], String] waits {
+    let mut rows: List[ForeignInput] = []
+    for (u, code) in input.foreign {
+        let Some(dir) = view captured else {
+            return Error("no source tree for its foreign libraries")
+        }
+        let (row, raw): (ForeignInput, Bytes) = match view code {
+            check.ContainedCode(
+                wasm,
+            ) => (
+                (
+                    (u, "contained", clone(wasm.prefix)),
+                    (clone(wasm.file), clone(wasm.sha256)),
+                    [],
+                    [],
+                ),
+                contained_module(dir, wasm) ?=> |_| "a foreign library cannot be read",
+            ),
+            check.NativeCode(symbols) => {
+                let mut found: Option[u64] = None
+                for i in 0u64 .. list.len(symbols.archives) {
+                    if symbols.archives[i].target == target {
+                        found = Some(i)
+                    }
+                }
+                let Some(i) = found else {
+                    return Error("no foreign library for the target")
+                }
+                let archive = view symbols.archives[i]
+                let mut raw: Bytes = []
+                if let Some(data) = view archive.data {
+                    raw = clone(data)
+                } else {
+                    std.file.read(dir, mut raw, clone(archive.file))
+                        ?=> |_| "a foreign library cannot be read"
+                }
+                (
+                    (
+                        (u, "native \(symbols.thread)", clone(symbols.prefix)),
+                        (clone(archive.file), clone(archive.sha256)),
+                        clone(archive.system),
+                        clone(archive.bundle),
+                    ),
+                    take raw,
+                )
+            },
+        }
+        if std.sha256.hex(raw) != row.1.1 {
+            return Error("a foreign library differs from its pin")
+        }
+        list.push(mut rows, take row)
+    }
+    Ok(take rows)
+}
+
+// The key of a finished executable, or why none may be reused. `native_identity` covers the
+// linker: its name, the engine that contains it, and the Darwin linker and runtime pins.
+pub fn artifact_key(
+    plan: compiler_flags_core.NativePlan,
+    root: String,
+    standard: Bytes,
+    captured: Option[Dir],
+    input: check.MemberInput,
+    grants: List[native.Grant],
+    instance_limit: Option[u64],
+    n_place: Option[u64],
+    charge_report: Option[String],
+    report_reach: bool,
+    census: bool,
+    private_runtime: bool,
+) -> Result[Bytes, String] waits {
+    if plan.emit_evidence {
+        return Error("writes evidence")
+    }
+    if census {
+        return Error("reports frames")
+    }
+    if plan.prof_markers {
+        return Error("keeps profile markers")
+    }
+    if plan.linker != "direct" {
+        return Error("links outside the compiler")
+    }
+    if string.is_empty(plan.build_request) {
+        return Error("has no build request")
+    }
+    if input.bindings.exec != None {
+        return Error("binds an Exec policy")
+    }
+    let mut bound: List[(u32, String, bool, bool)] = []
+    for grant in grants {
+        if option.is_some(view grant.policy) {
+            return Error("binds an Exec policy")
+        }
+        list.push(mut bound, (grant.kind, clone(grant.value), grant.read_only, grant.installed))
+    }
+    let mut streams = if list.is_empty(input.module) {
+        0u32
+    } else {
+        input.streams
+    }
+    let mut dirs: u32 = int.narrow(list.len(input.dirs))
+    if result.is_err(program_grants(mut streams, mut dirs, grants))
+        || result.is_err(worker_grant(streams, plan)) {
+        return Error("has grants the build refuses")
+    }
+    let request: EffectiveBuild = (
+        (
+            compiler_flags_core.native_identity(plan),
+            plan.workers,
+            clone(input.module),
+            clone(input.function),
+            plan.page,
+        ),
+        (plan.from_recipe, clone(root), standalone.sha256_bytes(standard)),
+        (streams, dirs, take bound),
+        (input.root_limit, instance_limit, n_place, clone(charge_report)),
+        (report_reach, private_runtime),
+        foreign_inputs(captured, input, plan.triple)?,
+    )
+    let codec: std.codec.Codec[EffectiveBuild] = std.codec.of()
+    let mut key: Bytes = []
+    std.codec.encode(codec, mut key, request) ?=> |_| "has inputs too large for a key"
+    Ok(standalone.sha256_bytes(key))
+}

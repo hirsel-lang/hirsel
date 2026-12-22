@@ -229,8 +229,9 @@ fn witness(m: source.syntax.Module, c: check.Checked, function: u32) -> Result[C
 pub type GuestIssue: key = Code(String) | MissingBody(u32) | MissingPath(u32)
 
 // Parsed items and generic copies both append their outer expression last. A staged
-// signature or toolchain constant has no expression and so no end.
-fn item_ends(m: source.syntax.Module) -> List[bool] {
+// signature or toolchain constant has no expression and so no end. The table is as long
+// as the program, so a caller that walks many entries builds it once.
+pkg fn item_ends(m: source.syntax.Module) -> List[bool] {
     let mut ends: List[bool] = ir.empty_list()
     ir.fill(mut ends, source.syntax.expr_count(m), false)
     for f in m.functions {
@@ -261,6 +262,19 @@ type GuestNode {
     // A resource record whose finalizer body this node walks.
     record: u32,
     parent: u64
+}
+
+// A body's expressions from `start` have their owners from `row`.
+type OwnedBody: plain {
+    start: u64,
+    row: u64,
+}
+
+fn owner_of(owner: List[u32], body: Option[OwnedBody], j: u64) -> u32 noalloc {
+    match body {
+        Some(b) => owner[b.row + j - b.start],
+        None => check.NONE,
+    }
 }
 
 fn closed_cause(
@@ -336,9 +350,9 @@ fn caller_chain(
     Ok(take message)
 }
 
-fn enqueue_body(mut queue: List[GuestNode], mut seen: List[bool], target: u32, parent: u64) {
-    if !seen[int.widen(target)] {
-        seen[int.widen(target)] = true
+fn enqueue_body(mut queue: List[GuestNode], mut seen: Map[u32, bool], target: u32, parent: u64) {
+    if !ir.map_contains(seen, target) {
+        ir.map_insert(mut seen, target, true)
         ir.push(
             mut queue,
             GuestNode(
@@ -490,7 +504,7 @@ pub fn guest_graph(
     paths: List[String],
     entry: u32,
 ) -> Result[GuestGraph, GuestIssue] {
-    walk_guest(m, c, paths, entry, false, false, ir.empty_list())
+    walk_guest(m, c, item_ends(m), paths, entry, false, false, ir.empty_list())
 }
 
 // Only the projected core declarations have native cell operations.
@@ -511,6 +525,7 @@ pkg fn cell_primitive(m: source.syntax.Module, target: u32) -> bool {
 pkg fn walk_guest(
     m: source.syntax.Module,
     c: check.Checked,
+    ends: List[bool],
     paths: List[String],
     entry: u32,
     normal: bool,
@@ -520,9 +535,7 @@ pkg fn walk_guest(
     if int.widen(entry) >= list.len(m.functions) {
         return Error(MissingBody(entry))
     }
-    let ends = item_ends(m)
-    let mut seen: List[bool] = ir.empty_list()
-    ir.fill(mut seen, list.len(m.functions), false)
+    let mut seen: Map[u32, bool] = map.new()
     let mut queue: List[GuestNode] = ir.empty_list()
     enqueue_body(mut queue, mut seen, entry, 0)
     let mut members: List[u32] = ir.empty_list()
@@ -533,10 +546,10 @@ pkg fn walk_guest(
     let mut origins: List[(u32, u32, u32)] = ir.empty_list()
     let mut descriptors: List[(u32, u32)] = ir.empty_list()
     let mut described: Map[(u32, u32), bool] = map.new()
+    // The literal that owns each expression, only for the bodies that hold one.
     let mut owner: List[u32] = ir.empty_list()
-    ir.fill(mut owner, source.syntax.expr_count(m), check.NONE)
-    let mut first: List[u64] = ir.empty_list()
-    ir.fill(mut first, list.len(c.lifted), 0u64)
+    let mut owned: Map[u32, OwnedBody] = map.new()
+    let mut first: Map[u32, u64] = map.new()
     let mut finalizers: List[(u32, u32, u64)] = ir.empty_list()
     let mut finalized: Map[u32, bool] = map.new()
     let mut initialized: Map[u32, bool] = map.new()
@@ -613,6 +626,13 @@ pkg fn walk_guest(
                 if c.kind[j] != check.CLOSURE {
                     continue
                 }
+                if !ir.map_contains(owned, caller) {
+                    ir.map_insert(mut owned, caller, OwnedBody(start: start, row: list.len(owner)))
+                    for _ in start .. end + 1 {
+                        ir.push(mut owner, check.NONE)
+                    }
+                }
+                let row = list.len(owner) - (end + 1 - start)
                 let id = c.target[j]
                 let literal = view c.lifted[int.widen(id)]
                 let mut k: u64 = int.widen(literal.body.index) + 1
@@ -622,11 +642,11 @@ pkg fn walk_guest(
                         break
                     }
                     k -= 1
-                    if owner[k] == check.NONE {
-                        owner[k] = id
+                    if owner[row + k - start] == check.NONE {
+                        owner[row + k - start] = id
                     }
                 }
-                first[int.widen(id)] = k
+                ir.map_insert(mut first, id, k)
             }
         } else {
             ir.push(mut literals, lifted)
@@ -634,13 +654,19 @@ pkg fn walk_guest(
                 mut origins,
                 (caller, queue[queue[parent].parent].lifted, queue[parent].ordinal),
             )
-            start = first[int.widen(lifted)]
+            start = option.unwrap_or(ir.map_get(first, lifted), 0)
             end = int.widen(c.lifted[int.widen(lifted)].body.index)
+        }
+        // No literal is part of a finalizer.
+        let body = if record == check.NONE {
+            ir.map_get(owned, caller)
+        } else {
+            None
         }
         // Constructing a resource reaches its finalizer, which runs when
         // the value is dropped rather than destructured.
         for j in start .. end + 1 {
-            if owner[j] != lifted || c.kind[j] != check.RECORD {
+            if c.kind[j] != check.RECORD || owner_of(owner, body, j) != lifted {
                 continue
             }
             let r = c.target[j]
@@ -666,7 +692,7 @@ pkg fn walk_guest(
         let mut ordinal = 0u32
         for kind in [check.CLOSURE, check.FUNCTION_VALUE, check.FUNCTION] {
             for j in start .. end + 1 {
-                if owner[j] != lifted {
+                if owner_of(owner, body, j) != lifted {
                     continue
                 }
                 if !program && c.kind[j] == check.UNIQUE_NEW {
@@ -690,7 +716,7 @@ pkg fn walk_guest(
                 }
                 if kind == check.FUNCTION {
                     if let Some(plan) = map.get(c.formats, ir.narrow::[u64, u32](j)) {
-                        format_references(mut queue, mut seen, parent, plan)?
+                        format_references(m, mut queue, mut seen, parent, plan)?
                     }
                 }
                 if kind == check.FUNCTION && c.kind[j] == check.CONSTANT && !c.constant[j] {
@@ -726,7 +752,7 @@ pkg fn walk_guest(
                     continue
                 }
                 let index: u64 = int.widen(target)
-                if index >= list.len(seen) {
+                if index >= list.len(m.functions) {
                     return Error(MissingBody(target))
                 }
                 if normal && kind == check.FUNCTION && cell_primitive(m, target) {
@@ -814,7 +840,7 @@ fn initializer_calls(
     c: check.Checked,
     ends: List[bool],
     mut queue: List[GuestNode],
-    mut seen: List[bool],
+    mut seen: Map[u32, bool],
     mut initialized: Map[u32, bool],
     mut initializers: List[(u64, u64)],
     parent: u64,
@@ -851,13 +877,14 @@ fn initializer_calls(
 // Field expressions are children of Format and already visited in source
 // order. Preparation and writing also reach the checked core helpers.
 fn format_references(
+    m: source.syntax.Module,
     mut queue: List[GuestNode],
-    mut seen: List[bool],
+    mut seen: Map[u32, bool],
     parent: u64,
     plan: check.FormatPlan,
 ) -> Result[(), GuestIssue] {
     for f in check.format_helpers(plan) {
-        if int.widen::[u32, u64](f) >= list.len(seen) {
+        if int.widen::[u32, u64](f) >= list.len(m.functions) {
             return Error(MissingBody(f))
         }
         enqueue_body(mut queue, mut seen, f, parent)

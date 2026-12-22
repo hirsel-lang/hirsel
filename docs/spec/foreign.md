@@ -944,7 +944,8 @@ preserves exact replay for every non-opaque unit by capturing all values crossin
 units at their boundaries while clearly labeling the opaque units in the tape and verdict.
 A test that reaches native foreign code in any unit is not fixed by its program and
 configuration alone, because the native code may observe anything, so a pass is never
-reused. Archive pins do not make native results deterministic.
+reused. Archive pins do not make native results deterministic. A build runs no native code, so
+`hirsel build` does reuse a finished executable whose libraries still match their pins.
 
 ### FFI-9: Foreign code in addresses and revisions
 
