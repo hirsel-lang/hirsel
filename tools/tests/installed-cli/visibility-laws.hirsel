@@ -1,0 +1,347 @@
+// The provider's module nest.pkg spans two files and is read by its sibling module scope.
+const TYPES: String =
+    #|type Cellar { n: u64 }
+    #|pkg type Count = u64
+    #|pkg const ONE: Count = 1u64
+    #|pkg type Open { n: Count }
+    #|pkg opaque type Secret { n: Count }
+    #|pkg resource type Ticket { n: u64 } drop(t) {}
+    #|pkg type Pick = Left(u64) | Right
+    #|fn pkg() -> Count { ONE }
+    #|
+
+const HELPERS: String =
+    #|pkg cold fn secret() -> Secret { Secret(n: Cellar(n: pkg()).n) }
+    #|pkg fn amount(s: Secret) -> Count { s.n }
+    #|pub fn sample() -> Cellar { Cellar(n: 1) }
+    #|
+
+const SIBLING: String =
+    #|pub fn answer() -> u64 {
+    #|    let point = nest.pkg.Open(n: nest.pkg.ONE)
+    #|    let choice: nest.pkg.Pick = Left(point.n)
+    #|    match choice { Left(n) => n + nest.pkg.amount(nest.pkg.secret()), Right => 0 }
+    #|}
+    #|pub fn sample_count() -> u64 { nest.pkg.sample().n }
+    #|pub fn observe(d: Dir, rx: Receiver[u64]) -> Result[(), IoError] waits { nest.pkg.observe(d, rx) }
+    #|
+
+const PROBE: String =
+    "pkg fn observe(d: Dir, rx: Receiver[u64]) -> Result[(), IoError] waits { let _ = channel.receive(rx); Ok(()) }\n"
+
+const HIDDEN: String = "pkg fn probe_pkg() -> u64 { 3 }\nfn probe_private() -> u64 { 3 }\n"
+
+const REFUSALS: String =
+    "refusals: Some([\"refusals/pkg-item.hirsel\", \"refusals/private-item.hirsel\", \"refusals/test-item.hirsel\"])"
+
+const READER: String = "pub fn accepted() -> u64 { first.answer() }\n"
+
+fn provider_manifest(program: String) -> String {
+    "pkg_v1.Package(name: \"fixture.test/scope\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"types.hirsel\", \"nest.pkg\"), (\"helpers.hirsel\", \"nest.pkg\"), (\"scope.hirsel\", \"scope\")], dependencies: [], tests: Some(Tests(sources: [(\"owner-test.hirsel\", \"nest.pkg\"), (\"sibling-test.hirsel\", \"scope\")], grants: [], runs: [], root_limit: Some(67108864), \(REFUSALS)))\(program))\n"
+}
+
+fn consumer_manifest(dependencies: String) -> String {
+    "pkg_v1.Package(name: \"fixture.test/scope\", version: \"2.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"reader.hirsel\", \"nest.pkg\")], dependencies: [\(dependencies)])\n"
+}
+
+fn sibling(alias: String, authority: String) -> String {
+    "(\"\(alias)\", Path(package: \"fixture.test/scope\", major: 1, path: \"../provider\", authority: [\(authority)]))"
+}
+
+fn helpers(probe: String) -> String {
+    "\(HELPERS)\(PROBE)\(probe)"
+}
+
+// Line 3 of a refusal case names one item of the provider from a dependent.
+fn refusal(rule: String, item: String, more: String) -> String {
+    "// expect: refuse \(rule) at 3:24\n// A dependent cannot name this item.\npub fn read() -> u64 { scope.nest.pkg.\(item)() }\n\(more)"
+}
+
+fn workspace(root: Dir, x: Exec, name: String) -> cli.Site waits {
+    let s = cli.site(root, x, name)
+    cli.put(s, "w/hirsel.hdata", "pkg_v1.Workspace(members: [\"provider\", \"consumer\"])\n")
+    cli.put(s, "w/provider/hirsel.hdata", provider_manifest(""))
+    cli.put(s, "w/provider/types.hirsel", TYPES)
+    cli.put(s, "w/provider/helpers.hirsel", helpers(HIDDEN))
+    cli.put(s, "w/provider/scope.hirsel", SIBLING)
+    cli.put(
+        s,
+        "w/provider/owner-test.hirsel",
+        "pub fn test_helper() -> u64 { secret().n }\n@test\nfn owner() -> Result[(), ()] { if test_helper() == 1 { Ok(()) } else { Error(()) } }\n",
+    )
+    cli.put(
+        s,
+        "w/provider/sibling-test.hirsel",
+        "@test\nfn sibling() -> Result[(), ()] { if answer() == 2 { Ok(()) } else { Error(()) } }\n",
+    )
+    cli.put(
+        s,
+        "w/provider/refusals/pkg-item.hirsel",
+        refusal(
+            "PROG-2",
+            "probe_pkg",
+            "// expect: message PROG-2 at 3:24 | private or opaque\n// expect: cause PROG-2 at 3:24 from provider/helpers.hirsel\n// expect: compared PROG-2 at 3:24 | package-visible definition | public definition across package boundary\n",
+        ),
+    )
+    cli.put(s, "w/provider/refusals/private-item.hirsel", refusal("PROG-2", "probe_private", ""))
+    cli.put(s, "w/provider/refusals/test-item.hirsel", refusal("LANG-7", "test_helper", ""))
+    cli.put(
+        s,
+        "w/consumer/hirsel.hdata",
+        consumer_manifest("\(sibling("first", "Dir")), \(sibling("second", "Dir"))"),
+    )
+    cli.put(
+        s,
+        "w/consumer/reader.hirsel",
+        "pub fn accepted() -> u64 { first.answer() + second.answer() }\n",
+    )
+    let _ = cli.pass(s, "lock w")
+    s
+}
+
+/// Runs the provider's tests and requires exactly the given failing row, or none.
+fn provider_tests(s: cli.Site, failing: String) -> String waits {
+    let ran = cli.run(s, "test --all w/provider --json --no-cache")
+    let want = [
+        "fixture.test/scope@1/nest/pkg/owner",
+        "fixture.test/scope@1/scope/sibling",
+        "refusals/pkg-item.hirsel",
+        "refusals/private-item.hirsel",
+        "refusals/test-item.hirsel",
+    ]
+    let mut failure = string.new()
+    region r {
+        let Ok(doc) = std.json.parse(r, ran.out) else {
+            fail("the provider's tests printed no JSON\n\(ran.out)\(ran.err)")
+        }
+        let rows = cli.count_at(doc, "/result/tests")
+        for name in want {
+            let mut found = false
+            let mut i = 0u64
+            while i < rows {
+                let row = "/result/tests/\(i)"
+                if cli.text_at(doc, "\(row)/definition") == Some(string.from(name)) {
+                    found = cli.bool_at(doc, "\(row)/passed") == Some(name != failing)
+                    if name == failing {
+                        failure = option.unwrap_or(
+                            cli.text_at(doc, "\(row)/failures/0"),
+                            string.new(),
+                        )
+                    }
+                }
+                i += 1
+            }
+            if !found {
+                fail("wrong or missing row \(name)\n\(ran.out)\(ran.err)")
+            }
+        }
+    }
+    let status = if string.is_empty(failing) {
+        0u8
+    } else {
+        1u8
+    }
+    if ran.status != status {
+        fail("the provider's tests exited \(ran.status)\n\(ran.err)")
+    }
+    take failure
+}
+
+@test
+fn refusal_files_run_beside_unit_tests_and_fail_when_visibility_changes(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "refusal-files")
+    let _ = provider_tests(s, "")
+    cli.put(
+        s,
+        "w/provider/helpers.hirsel",
+        helpers("pub fn probe_pkg() -> u64 { 3 }\nfn probe_private() -> u64 { 3 }\n"),
+    )
+    let _ = provider_tests(s, "refusals/pkg-item.hirsel")
+    cli.put(s, "w/provider/helpers.hirsel", helpers(HIDDEN))
+    // One diagnostic cannot satisfy the same expectation twice.
+    cli.put(
+        s,
+        "w/provider/refusals/pkg-item.hirsel",
+        refusal("PROG-2", "probe_pkg", "// expect: refuse PROG-2 at 3:24\n"),
+    )
+    let failure = provider_tests(s, "refusals/pkg-item.hirsel")
+    cli.contains(
+        "repeated expectation",
+        failure,
+        "expected [\"PROG-2 at 3:24\",\"PROG-2 at 3:24\"], got [\"PROG-2 at 3:24: ",
+    )
+}
+
+@test
+fn pkg_and_private_items_stop_at_the_package_edge(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "package-edge")
+    let _ = cli.pass(s, "check w/consumer")
+    for alias in ["first", "second"] {
+        cli.put(
+            s,
+            "w/consumer/reader.hirsel", "pub fn read() -> u64 { \(alias).nest.pkg.probe() }\n",
+        )
+        // The last change must not reuse the refusal recorded before it.
+        for (modifier, refused) in [("pub ", false), ("pkg ", true), ("", true), ("pub ", false)] {
+            cli.put(s, "w/provider/helpers.hirsel", helpers("\(modifier)fn probe() -> u64 { 3 }\n"))
+            if refused {
+                let _ = cli.fails(
+                    s,
+                    "check w/consumer",
+                    1,
+                    ["consumer/reader.hirsel:1:24-\(39 + string.byte_len(alias)): PROG-2 "],
+                )
+            } else {
+                let _ = cli.pass(s, "check w/consumer")
+            }
+        }
+    }
+}
+
+@test
+fn a_program_entry_must_be_a_pub_function(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "program-entry")
+    cli.put(
+        s,
+        "w/provider/hirsel.hdata",
+        provider_manifest(
+            ", program: Some(Program(module: Some(\"nest.pkg\"), function: Some(\"start\")))",
+        ),
+    )
+    let start = "fn start() -> Result[(), Exit] { Ok(()) }\n"
+    cli.put(s, "w/provider/helpers.hirsel", helpers("\(HIDDEN)pub \(start)"))
+    let _ = cli.pass(s, "check w/provider")
+    cli.put(s, "w/provider/helpers.hirsel", helpers("\(HIDDEN)pkg \(start)"))
+    let _ = cli.fails(s, "check w/provider", 1, ["expected a public nongeneric program entry"])
+}
+
+fn publish(s: cli.Site, helper: String) -> String waits {
+    cli.put(s, "w/provider/helpers.hirsel", helper)
+    let out = cli.pass(s, "pack w/provider --output installed/scope.hpkg")
+    let Some((_, root)) = std.string.rsplit_once(std.string.trim(out), " ") else {
+        fail("pack printed `\(out)`")
+    }
+    string.from(root)
+}
+
+fn install(s: cli.Site, root: String, authority: String) waits {
+    cli.put(
+        s,
+        "installed/hirsel.hdata",
+        consumer_manifest(
+            "(\"first\", Published(package: \"fixture.test/scope\", major: 1, root: \"\(root)\", locator: Archive(\"scope.hpkg\"), authority: [\(authority)]))",
+        ),
+    )
+}
+
+/// Requires the provider's audit card to list probe only when it is pub, to never list a pkg
+/// item, and to say whether scope.observe reaches Dir.
+fn card(s: cli.Site, dir: String, public: bool, reaches: bool) waits {
+    let out = cli.pass(s, "audit \(dir) --json")
+    region r {
+        let Ok(doc) = std.json.parse(r, out) else {
+            fail("audit printed no JSON\n\(out)")
+        }
+        let mut i = 0u64
+        while i < cli.count_at(doc, "/result/packages") {
+            let at = "/result/packages/\(i)"
+            if cli.text_at(doc, "\(at)/id") == Some("fixture.test/scope@1") {
+                let reached = "\(at)/card/reached"
+                let kinds = "\(reached)/scope~1observe/kinds"
+                let first = cli.text_at(doc, "\(kinds)/0")
+                let want = if reaches {
+                    Some("Dir")
+                } else {
+                    None
+                }
+                if !cli.has(doc, kinds)
+                    || first != want
+                    || cli.has(doc, "\(reached)/nest~1pkg~1probe") != public
+                    || cli.has(doc, "\(reached)/nest~1pkg~1observe")
+                    || cli.has(doc, "\(reached)/nest~1pkg~1secret") {
+                    fail("\(dir): wrong authority card\n\(out)")
+                }
+                return
+            }
+            i += 1
+        }
+    }
+    fail("\(dir): no card for the provider\n\(out)")
+}
+
+@test
+fn an_installed_archive_has_the_authority_card_of_its_source(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "archive-card")
+    cli.put(s, "w/consumer/reader.hirsel", READER)
+    cli.put(s, "installed/reader.hirsel", READER)
+    let mut previous = string.new()
+    for (
+        modifier,
+        body,
+        reaches,
+    ) in [
+        ("pub", "let _ = channel.receive(rx); Ok(())", false),
+        ("pkg", "let _ = channel.receive(rx); Ok(())", false),
+        ("pkg", "host.sync_dir(d)", true),
+    ] {
+        let root = publish(
+            s, "\(HELPERS)pkg fn observe(d: Dir, rx: Receiver[u64]) -> Result[(), IoError] waits { \(body) }\n\(modifier) fn probe() -> u64 { 3 }\n",
+        )
+        assert(root != previous)
+        previous = clone(root)
+        // Only the body that operates on Dir needs the grant.
+        for (authority, granted) in [("", false), ("Dir", true)] {
+            install(s, clone(root), authority)
+            cli.put(s, "w/consumer/hirsel.hdata", consumer_manifest(sibling("first", authority)))
+            for dir in ["w", "installed"] {
+                let _ = cli.pass(s, "lock \(dir)")
+            }
+            for dir in ["w/consumer", "installed"] {
+                if granted || !reaches {
+                    card(s, dir, modifier == "pub", reaches)
+                } else {
+                    let _ = cli.fails(
+                        s, "audit \(dir)",
+                        2,
+                        [
+                            "dependencies.first: fixture.test/scope@1 reaches Dir, which authority = [] does not grant",
+                        ],
+                    )
+                }
+            }
+        }
+    }
+}
+
+@test
+fn fmt_keeps_pkg_and_refuses_misplaced_modifiers(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "modifiers")
+    cli.put(
+        s,
+        "good.hirsel",
+        "@compact(u32)\npkg type Point {x:u64}\npkg cold fn pkg()->u64{pkg.member()}\n",
+    )
+    let ran = cli.run_as(s, "hirsel", "fmt good.hirsel")
+    if ran.status != 0 {
+        fail("fmt refused pkg\n\(ran.err)")
+    }
+    let formatted = cli.get(s, "good.hirsel")
+    cli.contains("formatted", formatted, "pkg cold fn pkg() -> u64")
+    cli.contains("formatted", formatted, "pkg.member()")
+    for bad in [
+        "pkg pub fn f() {}",
+        "pub pkg fn f() {}",
+        "pkg pkg type T = u64",
+        "pkg const _: bool = true",
+        "pkg clone(x: u64) -> u64 { x }",
+        "pkg opaque fn f() {}",
+        "pkg opaque const X: u64 = 1",
+        "pkg type T { pkg x: u64 }",
+        "pkg type V = pkg V(u64)",
+    ] {
+        cli.put(s, "bad.hirsel", "\(bad)\n")
+        if cli.run_as(s, "hirsel", "fmt bad.hirsel").status == 0 {
+            fail("fmt accepted `\(bad)`")
+        }
+    }
+}
