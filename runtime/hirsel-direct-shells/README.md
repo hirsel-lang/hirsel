@@ -867,6 +867,23 @@ leaf SHA-256 digest and key timestamp. A missed ticket, changed SNI or
 changed suite falls back to a full handshake. A bad binder on a matching
 ticket fails the handshake. The server never advertises or accepts early data.
 
+A live client that presents no certificate keeps the TLS 1.3 tickets it
+receives and offers the newest usable one on a later connect. A ticket is used
+once. It serves only a connect with the same verified name, trust source, exact
+root bundle, profile and ordered ALPN offer. The address and port do not matter.
+It expires with its lifetime, after seven days or with the first certificate
+of the verified chain to end. Every offer asks for ephemeral key agreement and
+none carries early data. A server that declines the ticket gets a full
+handshake with certificate checks. A resumed session reports the leaf digest
+and channel binding of the handshake that verified the certificate.
+
+`host.tls.ticket_cache` bounds the tickets of a run in bytes. It defaults to
+16 MiB, 0 disables resumption and 67108864 is the most. Direct reads it at the
+first live client connect and refuses a malformed or excessive value before
+sending. A ticket that does not fit after expired ones are dropped is discarded
+and counted. With `HIRSEL_XSTATS` set, the end of a run that opened the cache
+prints `tls_cache_refused=N` to standard error. Tickets never enter a recording.
+
 The live implementation speaks TLS 1.3. A public client that presents no
 certificate also accepts TLS 1.2 from a server without TLS 1.3: ECDHE with
 AES-GCM or ChaCha20-Poly1305, extended master secret required, full

@@ -2,6 +2,8 @@
 #include "tls_tickets.h"
 #include <arpa/inet.h>
 #include <assert.h>
+#include <stdio.h>
+#include <openssl/core_names.h>
 #include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -126,8 +128,104 @@ static void present(SSL_CTX *ctx, int port, int forged) {
     EC_KEY_free(other);
 }
 
+static const struct ClientCase *now;
+static int offers;
+
+static int ticket_key(SSL *s, unsigned char name[16], unsigned char *iv, EVP_CIPHER_CTX *c, EVP_MAC_CTX *mac, int seal) {
+    (void)s;
+    if (seal) {
+        memset(name, now->issue, 16);
+        memset(iv, 7, 16);
+    }
+    if (name[0] != now->issue && name[0] != now->older) return 0;
+    unsigned char key[32];
+    memset(key, name[0], sizeof key);
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(OSSL_MAC_PARAM_KEY, key, sizeof key),
+        OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, "SHA256", 0), OSSL_PARAM_END};
+    assert(EVP_MAC_CTX_set_params(mac, params) && EVP_CipherInit_ex(c, EVP_aes_256_cbc(), NULL, key, iv, seal));
+    // 2 also issues a fresh ticket after a resumption.
+    return seal ? 1 : 2;
+}
+
+static int hello(SSL *s, int *alert, void *arg) {
+    (void)alert; (void)arg;
+    const unsigned char *p;
+    size_t n;
+    offers += SSL_client_hello_get0_ext(s, TLSEXT_TYPE_psk, &p, &n);
+    return SSL_CLIENT_HELLO_SUCCESS;
+}
+
+static int any_client(int ok, X509_STORE_CTX *store) { (void)ok; (void)store; return 1; }
+
+static int protocol(SSL *s, const unsigned char **out, unsigned char *n, const unsigned char *in, unsigned len, void *arg) {
+    (void)s; (void)arg;
+    return SSL_select_next_proto((unsigned char **)out, n, (const unsigned char *)"\002h2", 3, in, len)
+        == OPENSSL_NPN_NEGOTIATED ? SSL_TLSEXT_ERR_OK : SSL_TLSEXT_ERR_ALERT_FATAL;
+}
+
+static void front(int listener, const char *suite, int cached) {
+    SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
+    assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
+    int beta = now->variant == OTHER_NAME;
+    assert(SSL_CTX_use_certificate_file(ctx, beta ? "server/beta.der" : "server/alpha.der", SSL_FILETYPE_ASN1) == 1);
+    assert(SSL_CTX_use_PrivateKey_file(ctx, beta ? "server/beta.p8" : "server/alpha.p8", SSL_FILETYPE_ASN1) == 1);
+    assert(SSL_CTX_set_ciphersuites(ctx, suite) && SSL_CTX_set1_groups_list(ctx, now->retry ? "P-256" : "X25519"));
+    assert(SSL_CTX_set_session_id_context(ctx, (const unsigned char *)"fronts", 6));
+    assert(SSL_CTX_set_tlsext_ticket_key_evp_cb(ctx, ticket_key));
+    SSL_CTX_set_client_hello_cb(ctx, hello, NULL);
+    SSL_CTX_set_alpn_select_cb(ctx, protocol, NULL);
+    if (now->variant == PRESENTING) SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, any_client);
+    int fd = accept(listener, NULL, NULL);
+    SSL *s = SSL_new(ctx);
+    assert(fd >= 0 && s && SSL_set_fd(s, fd));
+    offers = 0;
+    if (SSL_accept(s) != 1) { ERR_print_errors_fp(stderr); assert(0); }
+    if (offers != cached * now->offers || SSL_session_reused(s) != (cached && now->reused))
+        fprintf(stderr, "%s case %td: offers=%d reused=%d\n", suite, now - client_cases, offers, SSL_session_reused(s));
+    assert(offers == cached * now->offers && SSL_session_reused(s) == (cached && now->reused));
+    const char *want = beta ? "ping" : BOUND_FINAL;
+    char data[256];
+    size_t n = 0;
+    while (n < strlen(want)) {
+        int rc = SSL_read(s, data + n, sizeof data - n);
+        assert(rc > 0);
+        n += rc;
+    }
+    assert(n == strlen(want) && !memcmp(data, want, n) && SSL_write(s, "reply", 5) == 5);
+    assert(SSL_read(s, data, 1) <= 0);
+    SSL_free(s);
+    close(fd);
+    SSL_CTX_free(ctx);
+}
+
+static void fronts(int cached) {
+    int listeners[2];
+    uint16_t ports[2];
+    for (int i = 0; i < 2; i++) {
+        struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK)};
+        socklen_t len = sizeof addr;
+        listeners[i] = socket(AF_INET, SOCK_STREAM, 0);
+        assert(listeners[i] >= 0 && !bind(listeners[i], (void *)&addr, len) && !listen(listeners[i], 4));
+        assert(!getsockname(listeners[i], (void *)&addr, &len));
+        ports[i] = ntohs(addr.sin_port);
+    }
+    assert(write(STDOUT_FILENO, ports, sizeof ports) == sizeof ports);
+    for (int suite = 0; suite < (cached ? PUBLIC_SUITES : 1); suite++) {
+        for (int i = 0; i < (cached ? CLIENT_CASES : NO_CACHE_CASES); i++) {
+            now = &client_cases[i];
+            front(listeners[now->front], public_suites[now->other_hash ? !suite : suite], cached);
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
+    if (!strcmp(argv[1], "fronts")) {
+        alarm(120);
+        fronts(argc == 2);
+        return 0;
+    }
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
     assert(SSL_CTX_load_verify_locations(ctx, "server/ca.pem", NULL));

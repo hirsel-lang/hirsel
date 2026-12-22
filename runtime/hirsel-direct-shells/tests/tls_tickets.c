@@ -1,5 +1,7 @@
+#define _GNU_SOURCE
 #include "tls_api.h"
 #include "tls_tickets.h"
+#include <stdlib.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -12,6 +14,8 @@ extern Outcome hirsel_core_secret_ticket_key(Word, Word, Word);
 extern Word hirsel_core_secret_share(Word, Word);
 extern Word __real_hirsel_core_host_clock_gettime(Word, Word *);
 
+#define TLS(code) (9 | ((Word)(code) << 32))
+#define SETTINGS "tls-tickets.settings"
 static const Word issued = 1800000000000, hour = 3600000;
 static Word time_ms;
 
@@ -134,9 +138,141 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static Word seal(Word ctx, Buffer b, char *uses) {
+    Buffer policy = {uses, strlen(uses), 0};
+    return ok(hirsel_core_secret_seal(ctx, &b, &policy, 0));
+}
+
+static Outcome secure(Word ctx, Word socket, int variant, Word *digest) {
+    char pem[4096], der[4096], doc[4096];
+    Buffer roots = file("server/ca.pem", pem), leaf = file("server/alpha.der", der);
+    Buffer *certs[] = {&leaf}, chain = {certs,1,0};
+    Buffer name = {variant == OTHER_NAME ? "beta.test" : "alpha.test", variant == OTHER_NAME ? 9 : 10, 0};
+    Buffer h2 = {"h2",2,0}, http = {"http/1.1",8,0}, *offers[] = {&h2, &http}, *swapped[] = {&http, &h2};
+    Buffer alpn = {variant == OTHER_ALPN ? swapped : offers, 2, 0};
+    Word key = variant == PRESENTING ? seal(ctx, file("server/alpha.p8", doc), "mtls_client_id(alpha.test)") : 0;
+    Word req[] = {socket, (Word)&name, variant != OTHER_ROOTS, (Word)&roots, (Word)&alpn, 0,0,0,
+                  variant == OTHER_PROFILE ? 0 : 0x100, 0,0,0,0,0, (Word)&chain, key};
+    Outcome r = hirsel_core_host_io(ctx, 220, 2, req, variant == PRESENTING, 0);
+    if (key) hirsel_core_secret_drop(ctx, key);
+    *digest = req[10];
+    return r;
+}
+
+static void resume_case(Word ctx, uint16_t port, const struct ClientCase *t) {
+    // OpenSSL tickets live for 7200 seconds.
+    if (t->late) time_ms += 7200 * 1000;
+    Word digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
+    Outcome halves = hirsel_core_net_split(ctx, ok(secure(ctx, socket, t->variant, &digest)), 0);
+    Word read_half = ok(halves);
+    if (t->variant == OTHER_NAME) {
+        Buffer ping = {"ping",4,0};
+        assert(ok(hirsel_core_host_send_pair(ctx, halves.written, &ping, &(Buffer){0}, 0,0,0,0)) == 4);
+    } else {
+        assert(digest == UINT64_C(0x8b3111cfc81c633c));
+        Buffer a = {"p=tls-server-end-point,,n=,r=A",30,0}, b = {"r=AB,s=c2FsdA==,i=4096",22,0}, none = {0};
+        Word secret = seal(ctx, (Buffer){"pencil",6,0}, "tls_send(alpha.test)");
+        Word args[] = {halves.written, secret, (Word)&a, (Word)&b, (Word)&none, (Word)&none, 0,0,0};
+        Word pending = ok(hirsel_core_host_io(ctx, 238, 0, args, 0, 0));
+        assert(!ok(hirsel_core_host_io(ctx, 238, pending, NULL, 3, 0)));
+        hirsel_core_secret_drop(ctx, secret);
+    }
+    char data[5];
+    Buffer reply = {data,0,5};
+    while (reply.len < 5) assert(ok(hirsel_core_host_recv_bounded(ctx, read_half, &reply, 5-reply.len, 0,0,0,0)));
+    assert(!memcmp(data, "reply", 5));
+    hirsel_core_socket_drop(ctx, halves.written);
+    hirsel_core_socket_drop(ctx, read_half);
+}
+
+static int cached;
+
+static uint8_t resume(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    int pair[2], status;
+    uint16_t ports[2];
+    assert(!pipe(pair));
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        assert(dup2(pair[1], STDOUT_FILENO) == STDOUT_FILENO);
+        close(pair[0]);
+        close(pair[1]);
+        execl("./tls_ticket_peer", "./tls_ticket_peer", "fronts", cached ? NULL : "uncached", (char *)NULL);
+        _exit(127);
+    }
+    close(pair[1]);
+    assert(read(pair[0], ports, sizeof ports) == sizeof ports);
+    close(pair[0]);
+    time_ms = issued;
+    for (int suite = 0; suite < (cached ? PUBLIC_SUITES : 1); suite++) {
+        for (int i = 0; i < (cached ? CLIENT_CASES : NO_CACHE_CASES); i++)
+            resume_case(ctx, ports[client_cases[i].front], &client_cases[i]);
+    }
+    assert(waitpid(pid, &status, 0) == pid && status == 0);
+    return 0;
+}
+
+static Word refusal;
+
+static uint8_t refuse(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Address a = hirsel_core_host_listen(ctx, 2, 0,0,0x7f000001, 0, 4, 0);
+    assert(!a.status && !a.error);
+    Word digest, socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, a.port, 0,0,0,0));
+    time_ms = issued;
+    Outcome r = secure(ctx, socket, SAME, &digest);
+    assert(!r.status && r.error == refusal && !r.value && !digest);
+    hirsel_core_socket_drop(ctx, a.value);
+    return 0;
+}
+
+// Run with a settings document and return what the run reports of its cache.
+static void bounded(Word *input, const char *setting, Entry entry, const char *report) {
+    FILE *f = fopen(SETTINGS, "w");
+    assert(f && fprintf(f, "host_v1.Network(tls: Some(TlsSettings(ticket_cache: %s", setting) > 0 && !fclose(f));
+    char text[64] = {0};
+    FILE *log = tmpfile();
+    int saved = dup(STDERR_FILENO);
+    assert(log && saved >= 0 && dup2(fileno(log), STDERR_FILENO) == STDERR_FILENO);
+    uint8_t rc = hirsel_core_os_run(input, 0, entry);
+    assert(dup2(saved, STDERR_FILENO) == STDERR_FILENO && !close(saved));
+    rewind(log);
+    size_t n = fread(text, 1, sizeof text - 1, log);
+    fclose(log);
+    if (rc || n != strlen(report) || strcmp(text, report)) fprintf(stderr, "%s: %s\n", setting, text);
+    assert(!rc && n == strlen(report) && !strcmp(text, report));
+}
+
+static void client_tickets(Word *input) {
+    assert(!setenv("SSL_CERT_FILE", "server/ca.pem", 1));
+    cached = 1;
+    assert(!hirsel_core_os_run(input, 0, resume));
+    cached = 0;
+    assert(!setenv("HIRSEL_NETWORK_SETTINGS", SETTINGS, 1) && !setenv("HIRSEL_XSTATS", "1", 1));
+    bounded(input, "Some(0))))", resume, "tls_cache_refused=0\n");
+    // OpenSSL sends two tickets after each full handshake.
+    bounded(input, "Some(64))))", resume, "tls_cache_refused=4\n");
+    refusal = TLS(9 | 2<<8);
+    bounded(input, "Some(67_108_865))))", refuse, "");
+    refusal = TLS(9);
+    bounded(input, "Some(-1))))", refuse, "");
+    bounded(input, "Some(64)", refuse, "");
+    assert(!unlink(SETTINGS) && !unsetenv("HIRSEL_NETWORK_SETTINGS") && !unsetenv("HIRSEL_XSTATS"));
+}
+
 int main(void) {
-    Word grants[] = {1,0,3,0}, rule[11] = {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)};
-    Word input[40] = {4194304, [5]=10, [7]=(Word)grants, [8]=2, [9]=(Word)rule, [10]=1};
+    Word grants[] = {1,0,3,0}, rules[4][11] = {
+        {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
+        {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
+        {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,1},
+        {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,0}
+    };
+    unsigned char pin[] = {0x92,0x4e,0xd5,0x61,0x7f,0x2b,0x56,0x74,0x9a,0x7b,0x1f,0x21,0x74,0xd9,0x51,0x09,
+                           0xb7,0xd9,0xbd,0xde,0xa1,0x71,0x12,0x05,0x55,0x71,0xe7,0x14,0xf6,0xdc,0x7b,0x4e};
+    memcpy((char *)rules[2]+49, pin, sizeof pin);
+    Word input[40] = {4194304, [5]=10, [7]=(Word)grants, [8]=2, [9]=(Word)rules, [10]=4};
     assert(!hirsel_core_os_run(input, 0, exercise));
-    puts("Direct TLS tickets, rotation, PSK binders, scope, expiry and Hello consumption passed");
+    client_tickets(input);
+    puts("Direct TLS tickets, rotation, PSK binders, scope, expiry, client resumption and Hello consumption passed");
 }

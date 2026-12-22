@@ -203,10 +203,6 @@ static Buffer chain, roots, private_key;
 static int scenario;
 static const char *ca_hash;
 
-// RFC 5929 binding to SHA-256(server/alpha.der), password "pencil".
-#define BOUND_FINAL "c=cD10bHMtc2VydmVyLWVuZC1wb2ludCwsizERz8gcYzxR5CAADP5l+VZaXoSZazlL/BQOyhmbxlI=" \
-                    ",r=AB,p=7m3oXsHyiqKXoHGMqX8nw4IyB6LjJutvXw2ogPvwIZk="
-
 static void bound_scram(Word ctx, Word w) {
     Buffer a = text("p=tls-server-end-point,,n=,r=A"), b = text("r=AB,s=c2FsdA==,i=4096");
     Word lengths[] = {w, (Word)&a, (Word)&b};
