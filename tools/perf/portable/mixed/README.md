@@ -195,6 +195,7 @@ Bins after the last nonzero one may be left out.
 Each call is `[due, sent, done, outcome, client, server]`. `sent` and `done` are
 `null` if they never happened. The outcome is `ok`, `timeout`, `refused`,
 `missed`, `reset` or `mismatch`, and the last two are its connection's identity.
+The server's is `""` for a `timeout` that never reached it.
 `done` is when the last reply byte was checked.
 
 `buffers` holds `client` and `server`, each with `reserved` (receive credit
