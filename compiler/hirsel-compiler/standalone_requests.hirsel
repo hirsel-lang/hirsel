@@ -1,0 +1,341 @@
+/// What one caller asked of one generic function. `origin` is the item outside every
+/// generic whose request led to `requester`. `checks`, `pending` and `reused` partition
+/// `requests`: copies this caller asked for first, later requests from callers as close to
+/// ordinary code as the first, and requests from callers further away. `ranges` and
+/// `code_bytes` count each placed range once; `shared_bytes` is the part other rows report
+/// too, so only the totals of `GenericRequests` can be compared with the image.
+pub type RequestRow: key {
+    generic: String,
+    requester: String,
+    origin: String,
+    requests: u64,
+    checks: u64,
+    pending: u64,
+    reused: u64,
+    ranges: u64,
+    code_bytes: u64,
+    shared_bytes: u64
+}
+
+pub type GenericRequests: key {
+    requests: u64,
+    checks: u64,
+    pending: u64,
+    reused: u64,
+    ranges: u64,
+    code_bytes: u64,
+    rows: List[RequestRow]
+}
+
+pub fn no_requests() -> GenericRequests {
+    GenericRequests(
+        requests: 0,
+        checks: 0,
+        pending: 0,
+        reused: 0,
+        ranges: 0,
+        code_bytes: 0,
+        rows: ir.empty_list(),
+    )
+}
+
+// Callers in source order: functions, then constants, then records for their finalizers.
+// The last stands for code the compiler derives, which has no expression to name.
+type RequestGraph {
+    names: List[String],
+    starts: List[u64],
+    callees: List[u32],
+    first: List[Option[u64]],
+    depth: List[u64],
+    origin: List[u32]
+}
+
+fn is_copy(c: check.Checked, id: u32) -> bool {
+    if let Some(_) = map.get(c.function_args, id) {
+        true
+    } else {
+        false
+    }
+}
+
+// The name the frame census gives the item.
+fn request_name(m: source.syntax.Module, unit: u32, name: u32) -> String {
+    let u = view m.units[int.widen(unit)].name
+    let own = check.token_text(m, name)
+    if string.is_empty(u) {
+        own
+    } else {
+        ir.cat3(u, ".", own)
+    }
+}
+
+fn add_requester(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut g: RequestGraph,
+    take name: String,
+    body: Option[source.syntax.ExprId],
+) {
+    ir.push(mut g.names, take name)
+    ir.push(mut g.starts, list.len(g.callees))
+    let Some(root) = body else {
+        return
+    }
+    for e in check.body_expressions(m, root) {
+        let at: u64 = int.widen(e)
+        if c.kind[at] == check.FUNCTION || c.kind[at] == check.FUNCTION_VALUE {
+            if is_copy(c, c.target[at]) {
+                ir.push(mut g.callees, c.target[at])
+            }
+        }
+        if let Some(plan) = map.get(c.formats, e) {
+            for id in check.format_helpers(plan) {
+                if is_copy(c, id) {
+                    ir.push(mut g.callees, id)
+                }
+            }
+        }
+    }
+}
+
+// Visit callers nearest ordinary code first, each depth in source order.
+fn follow_requests(mut g: RequestGraph, mut queue: List[u64], mut next: u64) {
+    while next < list.len(queue) {
+        let from = queue[next]
+        next += 1
+        for e in g.starts[from] .. g.starts[from + 1] {
+            let to: u64 = int.widen(g.callees[e])
+            if g.first[to] == None {
+                g.first[to] = Some(e)
+                g.depth[to] = g.depth[from] + 1
+                g.origin[to] = g.origin[from]
+                ir.push(mut queue, to)
+            }
+        }
+    }
+}
+
+fn request_graph(m: source.syntax.Module, c: check.Checked) -> RequestGraph {
+    let mut g = RequestGraph(
+        names: ir.empty_list(),
+        starts: ir.empty_list(),
+        callees: ir.empty_list(),
+        first: ir.empty_list(),
+        depth: ir.empty_list(),
+        origin: ir.empty_list(),
+    )
+    for f in m.functions {
+        let checked = (f.generics.len == 0 || f.codec_value) && !check.signature_only(f)
+        add_requester(
+            m,
+            c,
+            mut g,
+            request_name(m, f.unit, f.name),
+            if checked {
+                Some(f.body)
+            } else {
+                None
+            },
+        )
+    }
+    for k in m.constants {
+        add_requester(m, c, mut g, request_name(m, k.unit, k.name), Some(k.value))
+    }
+    for r in m.records {
+        let body = if r.generics.len > 0 {
+            None
+        } else if let Some(f) = r.finalizer {
+            Some(f.body)
+        } else {
+            None
+        }
+        add_requester(m, c, mut g, request_name(m, r.unit, r.name), body)
+    }
+    let derived = list.len(g.names)
+    ir.push(mut g.names, "{derived}")
+    ir.push(mut g.starts, list.len(g.callees))
+    let mut queue: List[u64] = ir.empty_list()
+    for i in 0u64 .. derived + 1 {
+        ir.push(mut g.first, None)
+        ir.push(mut g.depth, 0)
+        ir.push(mut g.origin, ir.narrow(i))
+        if i < derived && !is_copy(c, ir.narrow(i)) {
+            ir.push(mut queue, i)
+        }
+    }
+    let mut next = 0u64
+    follow_requests(mut g, mut queue, mut next)
+    for i in 0u64 .. list.len(m.functions) {
+        if !is_copy(c, ir.narrow(i)) || g.first[i] != None {
+            continue
+        }
+        g.first[i] = Some(list.len(g.callees))
+        g.depth[i] = 1
+        g.origin[i] = ir.narrow(derived)
+        ir.push(mut g.callees, ir.narrow(i))
+        ir.push(mut queue, i)
+        follow_requests(mut g, mut queue, mut next)
+    }
+    ir.push(mut g.starts, list.len(g.callees))
+    take g
+}
+
+// Each generic copy's range in the linked text. Folded copies share one.
+fn copy_ranges(c: check.Checked, s: native.Session) -> Map[u32, (u64, u64)] {
+    let mut out: Map[u32, (u64, u64)] = map.new()
+    let Some(link) = native.checked_link(s) else {
+        return take out
+    }
+    for k in 0u64 .. list.len(link.members) {
+        let mem = view link.members[k]
+        for d in mem.defs {
+            if let member.Function(id) = d.symbol {
+                if d.role == member.Code && d.extent > 0 && is_copy(c, id) {
+                    let start = link.starts[k] + mem.sections[d.section].start + d.offset
+                    ir.map_insert(mut out, id, (start, d.extent))
+                }
+            }
+        }
+    }
+    take out
+}
+
+/// Who asked for each generic function the build checked. The counts come from the finished
+/// program in source order, so workers, caches and check rounds cannot change them.
+pub fn generic_requests(
+    m: source.syntax.Module,
+    c: check.Checked,
+    s: native.Session,
+) -> GenericRequests {
+    let g = request_graph(m, c)
+    let placed = copy_ranges(c, s)
+    let mut out = no_requests()
+    let mut index: Map[String, u64] = map.new()
+    let mut held: Map[(u64, u64, u64), bool] = map.new()
+    let mut holders: Map[(u64, u64), u64] = map.new()
+    let mut pairs: List[(u64, u64, u64)] = ir.empty_list()
+    for from in 0u64 .. list.len(g.names) {
+        for e in g.starts[from] .. g.starts[from + 1] {
+            let to: u64 = int.widen(g.callees[e])
+            let generic = view g.names[to]
+            let requester = view g.names[from]
+            let origin = view g.names[int.widen(g.origin[from])]
+            let key = "\(generic)\n\(requester)\n\(origin)"
+            let at = if let Some(k) = map.get(index, key) {
+                k
+            } else {
+                let k = list.len(out.rows)
+                ir.push(
+                    mut out.rows,
+                    RequestRow(
+                        generic: clone(generic),
+                        requester: clone(requester),
+                        origin: clone(origin),
+                        requests: 0,
+                        checks: 0,
+                        pending: 0,
+                        reused: 0,
+                        ranges: 0,
+                        code_bytes: 0,
+                        shared_bytes: 0,
+                    ),
+                )
+                map.insert(mut index, take key, k)
+                k
+            }
+            out.requests += 1
+            out.rows[at].requests += 1
+            if g.first[to] == Some(e) {
+                out.checks += 1
+                out.rows[at].checks += 1
+            } else if g.depth[from] < g.depth[to] {
+                out.pending += 1
+                out.rows[at].pending += 1
+            } else {
+                out.reused += 1
+                out.rows[at].reused += 1
+            }
+            if let Some((start, len)) = ir.map_get(placed, g.callees[e]) {
+                if ir.map_get(held, (at, start, len)) == None {
+                    ir.map_insert(mut held, (at, start, len), true)
+                    ir.push(mut pairs, (at, start, len))
+                    let others = option.unwrap_or(ir.map_get(holders, (start, len)), 0)
+                    ir.map_insert(mut holders, (start, len), others + 1)
+                    out.rows[at].ranges += 1
+                    out.rows[at].code_bytes += len
+                    if others == 0 {
+                        out.ranges += 1
+                        out.code_bytes += len
+                    }
+                }
+            }
+        }
+    }
+    for (at, start, len) in pairs {
+        if option.unwrap_or(ir.map_get(holders, (start, len)), 0) > 1 {
+            out.rows[at].shared_bytes += len
+        }
+    }
+    list.sort_stable(
+        mut out.rows,
+        fn(a: RequestRow, b: RequestRow) -> Order {
+            if a.requests != b.requests {
+                order.compare(b.requests, a.requests)
+            } else if a.generic != b.generic {
+                order.compare(a.generic, b.generic)
+            } else if a.requester != b.requester {
+                order.compare(a.requester, b.requester)
+            } else {
+                order.compare(a.origin, b.origin)
+            }
+        },
+    )
+    take out
+}
+
+fn request_fields(row: RequestRow) -> List[(String, u64)] {
+    [
+        ("requests", row.requests),
+        ("checks", row.checks),
+        ("pending", row.pending),
+        ("reused", row.reused),
+        ("ranges", row.ranges),
+        ("code_bytes", row.code_bytes),
+        ("shared_bytes", row.shared_bytes),
+    ]
+}
+
+/// The report as a JSON object. Definition paths need no escapes.
+pub fn requests_json(g: GenericRequests) -> String {
+    let mut out = "{\"requests\":\(g.requests),\"checks\":\(g.checks),\"pending\":\(g.pending),\"reused\":\(g.reused),\"ranges\":\(g.ranges),\"code_bytes\":\(g.code_bytes),\"rows\":["
+    for i in 0u64 .. list.len(g.rows) {
+        let row = view g.rows[i]
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(
+            mut out, "{\"generic\":\"\(row.generic)\",\"requester\":\"\(row.requester)\",\"origin\":\"\(row.origin)\"",
+        )
+        for (name, n) in request_fields(row) {
+            string.push(mut out, ",\"\(name)\":\(n)")
+        }
+        string.push(mut out, "}")
+    }
+    string.push(mut out, "]}")
+    take out
+}
+
+/// A `generics` line of totals, then one `generic` line for each row.
+pub fn requests_text(g: GenericRequests) -> String {
+    let mut out = "generics requests=\(g.requests) checks=\(g.checks) pending=\(g.pending) reused=\(g.reused) ranges=\(g.ranges) code_bytes=\(g.code_bytes)\n"
+    for row in g.rows {
+        string.push(
+            mut out, "generic \(row.generic) requester=\(row.requester) origin=\(row.origin)",
+        )
+        for (name, n) in request_fields(row) {
+            string.push(mut out, " \(name)=\(n)")
+        }
+        string.push(mut out, "\n")
+    }
+    take out
+}

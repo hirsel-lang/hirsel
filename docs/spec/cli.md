@@ -1427,6 +1427,32 @@ of its stack accesses: `traffic` on x86-64, and `stack_traffic` on Arm64 with th
 `spills`, `reloads`, `frame_stores` and `frame_loads`. Neither
 report changes the executable: a build with them writes the same bytes as one without.
 
+`--report-frames` also reports who asked for each generic function, as `result.generics`. A
+request is a call, a function value or a text field in a checked body that names one copy of a
+generic function. Its members count the whole program:
+
+| Member | Count |
+| --- | --- |
+| `requests` | Every request. It is `checks` + `pending` + `reused`. |
+| `checks` | Distinct copies, each checked once. The first request for a copy counts here. |
+| `pending` | Later requests from callers as few calls from ordinary code as the first caller, which ask before the copy is made. |
+| `reused` | Later requests from callers further away, which find the copy made. |
+| `ranges` | Distinct ranges of linked code that hold those copies. |
+| `code_bytes` | The bytes of those ranges. |
+
+`rows` groups the requests by `generic`, `requester` and `origin`, most requests first and then
+by name. `requester` is the function, constant or finalized record that asked. When that is
+itself a copy, `origin` is the ordinary item whose request first led to it. Otherwise both are the
+same. A copy only compiler-derived code asks for has the requester `{derived}`. Each row has the
+same members and `shared_bytes`, the part of its `code_bytes` that another row also reports.
+Copies with identical code share one range, and two callers can ask for one copy, so adding the
+rows' `ranges` or `code_bytes` counts shared code again. Use the totals. A copy that was
+inlined everywhere or is unreachable has no range.
+
+The counts come from the finished program in source order. The number of workers, the caches and
+the order bodies were checked do not change them. Plain output prints one `generics KEY=N ...`
+line of totals and a `generic NAME requester=NAME origin=NAME KEY=N ...` line for each row.
+
 `--report-phases` also reports what each optimization pass did, as `pass NAME KEY=N ...` lines
 and `result.passes`: the bodies it visited and `changed`, the instructions before and after,
 the `code_bytes` emitted, the bodies where it reached its `limited` budget, and its time. A

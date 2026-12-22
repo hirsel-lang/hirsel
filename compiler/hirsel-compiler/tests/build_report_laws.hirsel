@@ -945,7 +945,11 @@ fn frame_census_forwarding_follows_the_published_link_across_trace_changes() -> 
 
 // Release frame reports restore checked rows and encoded members, but lower
 // again for evidence. Cross the serialized revision boundary between sessions.
-fn br_release_frames(text: String, previous: Bytes) -> (Bytes, Bytes, List[(String, u64, String)]) {
+fn br_release(
+    text: String,
+    previous: Bytes,
+    edited: bool,
+) -> (Bytes, Bytes, List[(String, u64, String)], standalone.GenericRequests, source.syntax.Module) {
     let (take rows, take members, _) = release_rows(previous)
     let mut cp = take rows
     let mut m = read_single(text)
@@ -957,7 +961,7 @@ fn br_release_frames(text: String, previous: Bytes) -> (Bytes, Bytes, List[(Stri
     native.configure_reports(mut s, false, true)
     let image = br_forward_image(mut s, m, c)
     if !list.is_empty(previous) {
-        assert(s.inputs.reused > 0 && s.inputs.reused == list.len(s.inputs.rows))
+        assert(s.inputs.reused > 0 && edited == (s.inputs.reused < list.len(s.inputs.rows)))
     }
     let codec: std.codec.Codec[(check.Checkpoint, native.Members, native.Lowering)] = std.codec.of()
     let mut record: Bytes = []
@@ -969,6 +973,12 @@ fn br_release_frames(text: String, previous: Bytes) -> (Bytes, Bytes, List[(Stri
     let Ok(take frames) = standalone.frame_census(m, c, s, image, true) else {
         fail("release frames")
     }
+    let asked = standalone.generic_requests(m, c, s)
+    (take image, take record, take frames, take asked, take m)
+}
+
+fn br_release_frames(text: String, previous: Bytes) -> (Bytes, Bytes, List[(String, u64, String)]) {
+    let (take image, take record, take frames, _, m) = br_release(text, previous, false)
     br_forward_sites(frames, wf_fn_index(m, "wrap_local"), 13)
     (take image, take record, take frames)
 }
@@ -1414,4 +1424,173 @@ fn x86_native_guarded_loops_write_every_word_they_read() {
         }
     }
     assert(read != 0)
+}
+
+const BR_NARROW: String =
+    #|fn identity[T](take x: T) -> T { take x }
+    #|fn nested[T](take x: T) -> T { identity(take x) }
+    #|fn first(x: i64) -> i64 { nested(x) }
+    #|fn second(x: i64) -> i64 { nested(x) }
+    #|pub fn main() -> Result[(), Exit] {
+    #|    assert(nested(true) && first(20) + second(22) == 42)
+    #|    Ok(())
+    #|}
+
+const BR_WIDE: String =
+    #|fn identity[T](take x: T) -> T { take x }
+    #|fn nested[T](take x: T) -> T { identity(take x) }
+    #|fn first(x: i64) -> i64 { nested(x) }
+    #|fn second(x: i64) -> i64 { nested(x) }
+    #|fn direct(x: i64) -> i64 { identity(x) }
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let pair = nested((20i64, 22i64))
+    #|    assert(pair.0 + pair.1 == 42 && nested(true))
+    #|    assert(first(20) + second(22) == direct(42))
+    #|    Ok(())
+    #|}
+
+// Each row as `GENERIC REQUESTER ORIGIN REQUESTS CHECKS PENDING REUSED`.
+fn br_asked(g: standalone.GenericRequests) -> List[String] {
+    let mut out: List[String] = []
+    for row in g.rows {
+        list.push(
+            mut out, "\(row.generic) \(row.requester) \(row.origin) \(row.requests) \(row.checks) \(row.pending) \(row.reused)",
+        )
+    }
+    take out
+}
+
+// The copies of `identity` and `nested` in the frame census: how many rows, and the
+// ranges and bytes left once rows at one offset count once.
+fn br_placed(rows: List[(String, u64, String)]) -> (u64, u64, u64) {
+    let mut seen: Map[u64, u64] = map.new()
+    let mut count = 0u64
+    let mut size = 0u64
+    for row in rows {
+        if row.0 != "identity" && row.0 != "nested" {
+            continue
+        }
+        region r {
+            let Ok(doc) = std.json.parse(r, "{\"frame_bytes\":\(row.1)\(row.2)}") else {
+                fail("frame row")
+            }
+            let at = inc_json_u64(doc, "/traffic/file_offset")
+            let len = inc_json_u64(doc, "/traffic/code_bytes")
+            count += 1
+            if map.get(seen, at) == None {
+                map.insert(mut seen, at, len)
+                size += len
+            }
+        }
+    }
+    (count, map.len(seen), size)
+}
+
+@test
+fn generic_requests_name_each_caller_and_count_a_shared_range_once() {
+    let (_, _, frames, narrow, _) = br_release(BR_NARROW, [], false)
+    assert(
+        br_asked(narrow)
+            == [
+                "identity nested first 1 1 0 0",
+                "identity nested main 1 1 0 0",
+                "nested first first 1 1 0 0",
+                "nested main main 1 1 0 0",
+                "nested second second 1 0 1 0",
+            ],
+    )
+    assert((narrow.requests, narrow.checks, narrow.pending, narrow.reused) == (5, 4, 1, 0))
+    let (copies, ranges, size) = br_placed(frames)
+    assert(copies == 4 && ranges == 2)
+    assert((narrow.ranges, narrow.code_bytes) == (ranges, size))
+
+    let (_, _, frames, wide, _) = br_release(BR_WIDE, [], false)
+    assert(
+        br_asked(wide)
+            == [
+                "identity nested main 2 2 0 0",
+                "nested main main 2 2 0 0",
+                "identity direct direct 1 1 0 0",
+                "identity nested first 1 0 0 1",
+                "nested first first 1 1 0 0",
+                "nested second second 1 0 1 0",
+            ],
+    )
+    assert((wide.requests, wide.checks, wide.pending, wide.reused) == (8, 6, 1, 1))
+    let (copies, ranges, size) = br_placed(frames)
+    assert(copies == 6 && ranges == 4)
+    assert((wide.ranges, wide.code_bytes) == (ranges, size))
+    let mut rows = 0u64
+    let mut own = 0u64
+    for row in wide.rows {
+        rows += row.code_bytes
+        own += row.code_bytes - row.shared_bytes
+    }
+    // Adding rows counts shared code again. Leaving shared code out misses it.
+    assert(rows > wide.code_bytes && own < wide.code_bytes)
+}
+
+@test
+fn generic_requests_survive_replay_edits_and_caller_order() {
+    let (cold, saved, _, asked, _) = br_release(BR_WIDE, [], false)
+    let (warm, _, _, replayed, _) = br_release(BR_WIDE, saved, false)
+    assert(cold == warm && asked == replayed)
+    let edit = swap(
+        BR_WIDE,
+        "assert(first(20) + second(22) == direct(42))",
+        "assert(direct(7) == 7 && first(1) == second(1))",
+    )
+    let (fresh, _, _, want, _) = br_release(edit, [], false)
+    let (edited, _, _, got, _) = br_release(edit, saved, true)
+    assert(fresh == edited && got == want)
+    // Exchanging two callers moves the first request and no total.
+    let turned = swap(
+        swap(swap(BR_WIDE, "fn first(", "fn held("), "fn second(", "fn first("),
+        "fn held(",
+        "fn second(",
+    )
+    let (_, _, _, other, _) = br_release(turned, [], false)
+    assert(
+        (other.requests, other.checks, other.pending, other.reused, other.ranges, other.code_bytes)
+            == (
+                asked.requests,
+                asked.checks,
+                asked.pending,
+                asked.reused,
+                asked.ranges,
+                asked.code_bytes,
+            ),
+    )
+    assert(list.contains(br_asked(other), "nested second second 1 1 0 0"))
+    assert(list.contains(br_asked(other), "nested first first 1 0 1 0"))
+}
+
+@test
+fn generic_requests_name_constants_finalizers_and_text() -> Result[(), ()] {
+    let text =
+        #|fn identity[T](take x: T) -> T { take x }
+        #|const SEED: u64 = identity(20u64)
+        #|resource type Held { n: u64 } drop(h) { let _ = identity(h.n == 0) }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let Ok(held) = Held(n: SEED) else { return Ok(()) }
+        #|    let line = "\(held.n)"
+        #|    assert(!string.is_empty(line))
+        #|    Ok(())
+        #|}
+    let mut s = native.session()
+    let (_, m, c) = br_compile(mut s, text)?
+    let g = standalone.generic_requests(m, c, s)
+    let rows = br_asked(g)
+    assert(list.contains(rows, "guest.identity guest.SEED guest.SEED 1 1 0 0"))
+    assert(list.contains(rows, "guest.identity guest.Held guest.Held 1 1 0 0"))
+    let mut written = 0u64
+    for row in g.rows {
+        if row.requester == "guest.main" {
+            written += row.requests
+        }
+    }
+    assert(written == 1)
+    assert(g.checks == map.len(c.function_args))
+    assert(g.checks + g.pending + g.reused == g.requests)
+    Ok(())
 }
