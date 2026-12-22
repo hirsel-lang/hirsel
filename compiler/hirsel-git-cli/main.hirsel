@@ -562,12 +562,25 @@ fn literal_path(w: String) -> Result[git.object.Path, String] {
     Ok(take path)
 }
 
-fn pathspecs(words: List[String], start: u64) -> Result[List[git.object.Path], String] {
+fn pathspecs(
+    words: List[String],
+    start: u64,
+    prefix: String,
+) -> Result[List[git.object.Path], String] {
     let mut roots: List[git.object.Path] = []
+    let mut whole = false
     for i in start .. list.len(words) {
         let w = view words[i]
-        let path = literal_path(w)?
+        let relative = scoped_path(prefix, w)?
+        if relative == "." {
+            whole = true
+            continue
+        }
+        let path = literal_path(relative)?
         list.push(mut roots, take path)
+    }
+    if whole {
+        return Ok([])
     }
     Ok(take roots)
 }
@@ -607,7 +620,7 @@ fn status_code(status: Option[git.repository.Status]) -> u8 {
     }
 }
 
-fn status(worktree: Dir, words: List[String]) -> Result[Bytes, String] waits {
+fn status(worktree: Dir, words: List[String], prefix: String) -> Result[Bytes, String] waits {
     let mut nul = false
     let mut short = false
     let mut no_renames = false
@@ -616,7 +629,7 @@ fn status(worktree: Dir, words: List[String]) -> Result[Bytes, String] waits {
     for i in 1u64 .. list.len(words) {
         let w = view words[i]
         if w == "--" {
-            roots = pathspecs(words, i + 1)?;
+            roots = pathspecs(words, i + 1, prefix)?;
             break
         }
         match w {
@@ -647,13 +660,20 @@ fn status(worktree: Dir, words: List[String]) -> Result[Bytes, String] waits {
     let dir = host.open_dir(worktree, ".git") ?=> |_| "expected a local Git worktree"
     let mut repo = git.repository.open(dir, dir)?
     let rows = git.repository.worktree_status(mut repo, worktree, roots, untracked)?
+    let display = if nul
+        || list.contains(words, "--porcelain")
+        || list.contains(words, "--porcelain=v1") {
+        "."
+    } else {
+        clone(prefix)
+    }
     if !short && !nul {
         let merging = match host.stat(dir, "MERGE_HEAD") {
             Ok(Stat(kind: File, ..)) => true,
             Error(NotFound) => false,
             _ => return Error("cannot check Git merge state"),
         }
-        return long_status(mut repo, rows, untracked, merging, no_renames)
+        return long_status(mut repo, rows, untracked, merging, no_renames, display)
     }
     let mut out: Bytes = []
     let mut added = false
@@ -670,14 +690,14 @@ fn status(worktree: Dir, words: List[String]) -> Result[Bytes, String] waits {
             list.push(mut out, status_code(row.unstaged))
         }
         list.push(mut out, b' ')
-        emit_name(mut out, git.object.path_bytes(row.path), nul, true)
+        status_path(mut out, display, git.object.path_bytes(row.path), nul, true)
     }
     if !no_renames && added && deleted {
         return Error("expected --no-renames for possible staged renames")
     }
     for name in rows.untracked {
         list.append(mut out, b"?? ")
-        emit_name(mut out, string.as_bytes(name), nul, true)
+        status_path(mut out, display, string.as_bytes(name), nul, true)
     }
     Ok(take out)
 }
@@ -686,6 +706,7 @@ fn diff(
     mut repo: git.repository.Repository,
     d: Dir,
     words: List[String],
+    prefix: String,
 ) -> Result[Bytes, String] waits {
     let mut cached = false
     let mut no_renames = false
@@ -698,7 +719,7 @@ fn diff(
     for i in 1u64 .. list.len(words) {
         let w = view words[i]
         if w == "--" {
-            roots = pathspecs(words, i + 1)?
+            roots = pathspecs(words, i + 1, prefix)?
             break
         } else if w == "--cached" || w == "--staged" {
             cached = true
@@ -904,7 +925,7 @@ fn ls_files(repo: git.repository.Repository, words: List[String]) -> Result[Byte
     for i in 1u64 .. list.len(words) {
         let w = view words[i]
         if w == "--" {
-            roots = pathspecs(words, i + 1)?
+            roots = pathspecs(words, i + 1, ".")?
             break
         }
         if w == "--stage" {
@@ -952,6 +973,7 @@ fn ls_files(repo: git.repository.Repository, words: List[String]) -> Result[Byte
 fn add_file(
     d: Dir,
     words: List[String],
+    prefix: String,
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let mut at = 1u64
@@ -982,7 +1004,7 @@ fn add_file(
     let mut roots: List[git.object.Path] = []
     let mut everything = false
     for i in at .. list.len(words) {
-        let w = view words[i]
+        let w = scoped_path(prefix, words[i])?
         if w == "." || w == "./" {
             everything = true
             continue
@@ -1243,7 +1265,7 @@ fn commit_staged(
         },
         Unchanged => {
             if !quiet {
-                let report = status(d, ["status"])?
+                let report = status(d, ["status"], ".")?
                 diagnostics
                     .progress = string.from_utf8(take report) ?=> |_| "cannot show worktree status"
             }
@@ -2258,18 +2280,20 @@ fn execute(
     get: scoped fn(name: String) -> Result[String, String],
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
-    let mut cwd = "."
-    let mut d = grant
+    let mut cwd = initial_dir(get)?
     let mut at = 0u64
     while at + 2 < list.len(words) && words[at] == "-C" {
-        let dir = view words[at + 1]
-        if dir != "." && !string.is_empty(dir) {
-            d = host.open_dir(d, dir) ?=> |_| "cannot change to '\(dir)'"
-            let mut joined = string.new()
-            std.host_path.join(mut joined, cwd, dir)
-            cwd = take joined
-        }
+        cwd = change_dir(grant, cwd, words[at + 1])?
         at += 2
+    }
+    let search = at < list.len(words) && !list.contains(["init", "clone", "hash-object"], words[at])
+    let (d, take root, take prefix) = locate(grant, cwd, search)?
+    if prefix != "."
+        && (
+            list.contains(["update-index", "worktree", "ls-files"], words[at])
+                || list.contains(["commit", "commit-tree"], words[at]) && list.contains(words, "-F")
+        ) {
+        return Error("run this path-based Git command from the worktree root")
     }
     let mut defaults = git.repository.Identity(name: None, email: None)
     if at < list.len(words)
@@ -2289,13 +2313,14 @@ fn execute(
             ],
             words[at],
         ) {
-        let repo = open_at(grant, d, cwd)?
+        let repo = open_at(grant, d, root)?
         defaults = identity_defaults(grant, repo, get)?
     }
     command(
         grant,
         d,
-        cwd,
+        root,
+        prefix,
         list.slice(words, at, list.len(words)),
         input,
         streams,
@@ -2318,7 +2343,11 @@ fn peer_at(
         return Error("expected a local Git peer directory")
     }
     let mut relative = string.new()
-    std.host_path.join(mut relative, cwd, path)
+    if std.host_path.is_absolute(path) {
+        relative = within_root(path) ?=> |_| "Git peer outside the grant"
+    } else {
+        std.host_path.join(mut relative, cwd, path)
+    }
     if relative != "." && !std.path.is_valid(relative) {
         return Error("Git peer outside the grant")
     }
@@ -2819,7 +2848,11 @@ fn worktree_command(
     mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let n = list.len(words)
-    let root = get("HIRSEL_GIT_ROOT")?
+    let root = if string.is_empty(INSTALL_ROOT) {
+        get("HIRSEL_GIT_ROOT")?
+    } else {
+        clone(INSTALL_ROOT)
+    }
     if n == 2 && words[1] == "list" {
         return worktree_list(mut repo, grant, root, main)
     }
@@ -2905,6 +2938,7 @@ fn command(
     grant: Dir,
     d: Dir,
     cwd: String,
+    prefix: String,
     words: List[String],
     input: Bytes,
     streams: Option[(Stdin, Stdout)],
@@ -2922,10 +2956,10 @@ fn command(
         return init(d, words)
     }
     if words[0] == "status" {
-        return status(d, words)
+        return status(d, words, prefix)
     }
     if words[0] == "add" {
-        return add_file(d, words, mut diagnostics)
+        return add_file(d, words, prefix, mut diagnostics)
     }
     if words[0] == "switch" || words[0] == "checkout" {
         return switch_local(d, words, mut diagnostics, get)
@@ -3192,13 +3226,19 @@ fn command(
         return write_tree(mut repo, words)
     }
     if words[0] == "diff" {
-        return diff(mut repo, d, words)
+        return diff(mut repo, d, words, prefix)
     }
     if words[0] == "ls-files" {
         return ls_files(repo, words)
     }
     if words[0] == "cat-file" && list.contains(words, "--batch-all-objects") {
         return batch(mut repo, words)
+    }
+    if words[0] == "rev-parse" && n == 2 && words[1] == "--show-prefix" {
+        if prefix == "." {
+            return Ok(b"\n")
+        }
+        return Ok(string.into_bytes("\(prefix)/\n"))
     }
     if words[0] == "rev-parse" && n == 2 && words[1] == "--show-object-format" {
         return Ok(
