@@ -87,7 +87,7 @@ link() {
         local shell=runtime/hirsel-launcher-shell
         local host=("$shell/native" "$shell/${target%-*}" "$shell/archive.hirsel" runtime/kit/prepared_arm64/{host,${target%-*}}.hirsel)
         if [[ $target == linux-arm64 ]]; then
-            host+=("$shell/arm64.hirsel")
+            host+=("$shell/arm64.hirsel" tools/self-hosting/prepared_host{,_linux,_arm64,_linux_arm64}.hirsel)
             sed -n '/^.globl hirsel_sigreturn/,/^.macro slot/{/^.macro slot/!p;}' \
                 runtime/kit/prepared_entry_arm64_linux.s | aarch64-linux-gnu-as -o "$d/sys.o"
             objects+=("$d/sys.o")
