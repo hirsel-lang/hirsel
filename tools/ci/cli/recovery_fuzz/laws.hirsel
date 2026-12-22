@@ -124,3 +124,137 @@ fn expected_diagnostics_count_each_rule_per_site() -> Result[(), String] {
     }
     Ok(())
 }
+
+fn drive(take world: std.sim.world.World) waits {
+    let mut w = take world
+    std.sim.world.run(mut w)
+}
+
+type Stub {
+    host: Host,
+    server: Task[std.sim.exec.Report],
+    driver: Task[()],
+}
+
+// A compiler whose one `hirsel check` accepts the package with no diagnostic.
+fn clean_compiler(tasks: Tasks, root: Dir) -> Stub {
+    let (world, time) = std.sim.world.new(0, 0, 0)
+    let driver = task.spawn(tasks, bytes 0, take world, drive)
+    let (programs, port) = provide.exec(bytes 65536)
+    let program = std.sim.exec.Program(
+        name: "hirsel",
+        exit: Immediate(0),
+        stdout: b"{\"result\": {\"accepted\": true}, \"diagnostics\": []}",
+        stderr: list.new(),
+    )
+    let server = task.spawn(
+        tasks,
+        bytes 65536,
+        std.sim.exec.Server(program: take program, time: time, port: take port),
+        std.sim.exec.serve,
+    )
+    let (out, _) = provide.stdout(bytes 0, None)
+    let (err, _) = provide.stderr(bytes 0, None)
+    Stub(
+        host: Host(out: out, err: err, tasks: tasks, programs: programs, root: root),
+        server: take server,
+        driver: take driver,
+    )
+}
+
+fn stop(take stub: Stub) waits {
+    let Stub(server: take server, driver: take driver, ..) = take stub
+    let _ = result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+}
+
+fn told(j: doc.json.Value, key: String) -> doc.json.Value {
+    match doc.json.get(j, key) {
+        Some(v) => v,
+        None => Null,
+    }
+}
+
+fn text_at(j: doc.json.Value, key: String) -> String {
+    doc.json.compact(told(j, key))
+}
+
+/// A warm store that misses an export rename is caught, and the saved artifact holds the exact
+/// sources, the store's packs and every command in order.
+@test
+fn a_stale_warm_check_fails_and_saves_its_exact_history(
+    tasks: Tasks,
+    root: Dir,
+) -> Result[(), String] waits {
+    let c = generate(7)
+    let _ = std.dir.create_dir_all(root, "work/store/packs") ?=> |_| "cannot create the store"
+    std.file.write(root, "work/store/packs/one", b"pack") ?=> |_| "cannot write the pack"
+    let mut w = Worker(path: "work", uses: 1, epoch: 3, history: list.new())
+
+    let control = clean_compiler(tasks, root)
+    write_sources(control.host, w, render(c, list.new())) ?=> |f| clone(f.message)
+    let _ = check_only(control.host, mut w, "clean_control", false) ?=> |f| clone(f.message)
+    stop(take control)
+
+    let stale = clean_compiler(tasks, root)
+    let Error(f) = rename_restore(stale.host, mut w, c) else {
+        return Error("a warm check that missed the rename passed")
+    }
+    let Some(missed) = f.expected else {
+        return Error("the failure names no expected diagnostics: \(f.message)")
+    }
+    if f.kind != "export_rename_warm" || list.is_empty(missed) {
+        return Error("the stale check failed as \(f.kind): \(f.message)")
+    }
+
+    let marked = "// caf\u{e9} \u{1f41a}\n\(render(c, c.injected)[0])"
+    std.file.write(root, "work/probe.hirsel", string.as_bytes(marked)) ?=> |_| "cannot mark probe"
+    let o = Options(seed: 7, count: 1, failure_dir: "failures")
+    let dir = save(stale.host, w, o, 7, f)?
+    for name in files() {
+        let kept = read_text(stale.host, "\(dir)/\(name)")
+        if option.is_none(kept) || kept != read_text(stale.host, "work/\(name)") {
+            return Error("the artifact changed \(name)")
+        }
+    }
+    let Some(text) = read_text(stale.host, "failures/seed-7/history.json") else {
+        return Error("the artifact has no history")
+    }
+    stop(take stale)
+    let history = doc.json.parse(text)?
+    let failure = told(history, "failure")
+    let Some(expected_rows) = doc.json.items(failure, "expected") else {
+        return Error("the history has no expected diagnostics")
+    }
+    if doc.json.int_at(history, "seed") != Some(7)
+        || doc.json.int_at(history, "cache_epoch") != Some(3)
+        || doc.json.str_at(failure, "kind") != Some("export_rename_warm")
+        || list.len(expected_rows) != list.len(missed)
+        || text_at(failure, "observed") != "[]"
+        || doc.json.str_at(told(history, "final_sources"), "probe.hirsel") != Some(clone(marked)) {
+        return Error("the history lost its failure: \(text)")
+    }
+    let Some(commands) = doc.json.items(history, "commands") else {
+        return Error("the history has no commands")
+    }
+    let phases = ["clean_control", "export_rename_warm"]
+    if list.len(commands) != 2 {
+        return Error("the history holds \(list.len(commands)) commands")
+    }
+    for i in 0u64 .. 2 {
+        let Some(
+            support,
+        ) = doc.json.str_at(told(commands[i], "sources_before"), "support.hirsel") else {
+            return Error("command \(i) lost its sources")
+        }
+        let packs_before = text_at(commands[i], "packs_before")
+        if doc.json.str_at(commands[i], "phase") != Some(clone(phases[i]))
+            || string.contains(support, "pub fn number_renamed(") != (i == 1)
+            || packs_before == "null"
+            || packs_before == "[]"
+            || text_at(commands[i], "packs_after") != packs_before {
+            return Error("command \(i) was recorded wrongly: \(text)")
+        }
+    }
+    Ok(())
+}

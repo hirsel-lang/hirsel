@@ -365,3 +365,150 @@ fn backup_law_host_replay(mounted: store.ReadOnly) waits {
         fail("replay registered beyond the recorded allowance")
     }
 }
+
+fn backup_law_caller_query(
+    _tx: store.Tx,
+    _items: store.Table[u64, u64],
+    _caller: Caller,
+    take _key: u64,
+) -> Result[Answer[Option[u64]], Capacity] {
+    fail("a Caller-scoped query ran during offline replay")
+}
+
+fn backup_law_offline_register(
+    mut reg: Registry[(), store.Table[u64, u64]],
+) -> Result[(), RegisterError] {
+    query(mut reg, backup_law_query, slots(), 4194304, 100000)?
+    query_as(mut reg, backup_law_caller_query, slots(), 4194304, 100000)
+}
+
+fn backup_law_offline_entry() -> ReplayEntry[(), store.Table[u64, u64]] {
+    replay_entry(backup_law_offline_register, backup_law_schema, 4194304)
+}
+
+fn backup_law_files(dir: Dir) -> List[(String, Bytes)] waits {
+    let mut files: List[(String, Bytes)] = list.new()
+    let mut walker = std.dir.walk(dir, None)
+    while let Some(entry) = result.unwrap(std.dir.next(mut walker)) forever {
+        if let File = entry.kind {
+            let mut data: Bytes = list.new()
+            result.unwrap(std.file.read(dir, mut data, entry.name))
+            list.push(mut files, (clone(entry.name), take data))
+        }
+    }
+    take files
+}
+
+fn backup_law_offline(
+    tasks: Tasks,
+    source: Dir,
+    selector: String,
+    definition: String,
+    arguments: String,
+) -> (bool, Bytes, Bytes) waits {
+    let (out, take printed) = std.sim.io.start_capture(tasks, bytes 65536, 4096, None)
+    let (err, take reported) = std.sim.io.start_capture_stderr(tasks, bytes 65536, 4096, None)
+    let target = option.unwrap(store.parse_restore_selector(selector))
+    let ran = replay_backup(
+        backup_law_offline_entry,
+        source,
+        target,
+        definition,
+        arguments,
+        out,
+        err,
+    )
+    let answered = match ran {
+        Ok(()) => true,
+        Error(Exit(status: 1)) => false,
+        Error(_) => fail("offline replay exited with an undocumented status"),
+    }
+    (answered, result.unwrap(task.join(take printed)), result.unwrap(task.join(take reported)))
+}
+
+@test
+fn offline_replay_answers_at_the_selected_cut_and_refuses_without_output(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let mut live_name = string.with_capacity(64)
+    string.push(mut live_name, "offline-replay-live-")
+    let live = result.unwrap(host.mkdtemp(d, mut live_name))
+    let mut backup_name = string.with_capacity(64)
+    string.push(mut backup_name, "offline-replay-backup-")
+    let backup = result.unwrap(host.mkdtemp(d, mut backup_name))
+    let opts = store.writer_opening(Directory, 268435456, store.default_settings())
+    let mut db = store.open(tasks, live, c, r, opts)?
+    let mut schema = store.declare(db, Migrate)?
+    let items = backup_law_schema(mut schema)?
+    let sealed = store.seal(mut db, take schema)?
+    store.durable(mut db, sealed)?
+    let mut cuts: List[u64] = list.new()
+    for value in [10u64, 20u64] {
+        let ran = store.run(
+            mut db,
+            None,
+            (clone(items), value),
+            fn(mut tx, env: (store.Table[u64, u64], u64)) -> Result[(), store.Error] {
+                store.put(mut tx, env.0, 1u64, env.1)
+            },
+        )?
+        let Committed(done) = ran else {
+            fail("offline replay seed did not commit")
+        }
+        store.durable(mut db, done.ticket)?
+        list.push(mut cuts, store.version(store.snapshot(db)))
+    }
+    let nonce = b"offline-replay-1"
+    let lease = result.unwrap(store.begin_backup(mut db, backup, clone(nonce)))
+    let _ = result.unwrap(store.export_copy(take lease))
+    store.release_export(mut db, nonce)
+    store.close(take db)?
+
+    let known = result
+        .unwrap(string
+        .from_utf8(triggers.identity_path(code.identity(code.describe(backup_law_query)))))
+    let scoped_query = result
+        .unwrap(string
+        .from_utf8(triggers.identity_path(code.identity(code.describe(backup_law_caller_query)))))
+    let old = "version:0,\(cuts[0])"
+    let saved = backup_law_files(backup)
+    for (
+        selector,
+        want,
+    ) in [
+        (clone(old), b"\"10\"\n"),
+        ("version:0,\(cuts[1])", b"\"20\"\n"),
+        ("latest", b"\"20\"\n"),
+    ] {
+        if backup_law_offline(tasks, backup, selector, known, "\"1\"") != (true, clone(want), b"") {
+            fail("offline replay at \(selector) answered another version")
+        }
+    }
+    for (
+        selector,
+        definition,
+        arguments,
+        reason,
+    ) in [
+        ("version:0,9999", clone(known), "\"1\"", b"Future\n"),
+        (clone(old), clone(known), "1", b"ReplayArguments\n"),
+        (clone(old), "missing", "\"1\"", b"ReplayNoQuery\n"),
+        (clone(old), clone(scoped_query), "\"1\"", b"ReplayCallerRequired\n"),
+    ] {
+        if backup_law_offline(tasks, backup, selector, definition, arguments)
+            != (false, b"", clone(reason)) {
+            fail("offline replay did not refuse exactly \(string.lossy_utf8(reason))")
+        }
+    }
+    if backup_law_offline(tasks, live, old, known, "\"1\"")
+        != (false, b"", b"ReplayStampedBackup\n") {
+        fail("offline replay accepted a live Store")
+    }
+    if backup_law_files(backup) != saved {
+        fail("offline replay changed its backup")
+    }
+    Ok(())
+}
