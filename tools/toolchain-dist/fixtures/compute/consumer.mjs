@@ -71,6 +71,8 @@ assert.ok(short.every(byte => byte === 0xee));
 assert.deepEqual(into(binding.rawInto.modules.ledger.entries.echo, expected.value), expected);
 assert.deepEqual(binding.call.modules.ledger.entries.echo(value, limits), {tag: 'Returned', value});
 assert.deepEqual(binding.call.modules.ledger.entries.selected(limits), {tag: 'Returned', value: 37n});
+const link = 0xfffffff0n;
+assert.deepEqual(binding.call.modules.ledger.entries.released_link(link, limits), {tag: 'Returned', value: link});
 const packets = [Uint8Array.of(71, 31), new Uint8Array(), Uint8Array.of(9, 0, 62)];
 const batch = binding.call.modules.ledger.entries.batch(packets, limits);
 assert.deepEqual(batch, {tag: 'Returned', value: packets});
