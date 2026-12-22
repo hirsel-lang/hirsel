@@ -10,6 +10,7 @@ from __future__ import annotations
 import ctypes
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -34,6 +35,8 @@ import package_capture as framing  # noqa: E402
 
 CONTRACTS_REL = Path("proofs/checked-ir/contracts.json")
 DEFAULT_TIMEOUT_S = 180
+DURATION = re.compile(r"([1-9][0-9]*)(ms|s|m|h)")
+UNIT_SECONDS = {"ms": 0.001, "s": 1.0, "m": 60.0, "h": 3600.0}
 
 EXIT_PROVED = 0
 EXIT_FAILED = 1
@@ -53,8 +56,22 @@ RECHECK_CHECKER_REL = Path("libexec/hirsel/con-leche")
 def usage() -> str:
     return (
         "usage: python3 -B tools/self-hosting/verify_cli.py <package-dir> [--only <claim>] [--explain] "
-        "[--json] [--no-cache] [--timeout <seconds>] [--out <new-dir>]\n"
+        "[--json] [--no-cache] [--timeout <duration>|none] [--out <new-dir>]\n"
     )
+
+
+def parse_budget(text: object, what: str) -> float:
+    """Seconds in a duration such as `500ms` or `3m`; `none` is infinity."""
+    if text == "none":
+        return math.inf
+    match = DURATION.fullmatch(text) if isinstance(text, str) else None
+    if match is None:
+        raise Refused(f"{what} requires a positive duration such as `90s` or `5m`, or `none`")
+    return int(match[1]) * UNIT_SECONDS[match[2]]
+
+
+def process_timeout(seconds: float) -> float | None:
+    return None if math.isinf(seconds) else seconds
 
 
 def compute_unit_sources_sha256(units: list[tuple[str, bytes]]) -> str:
@@ -170,6 +187,8 @@ def load_package_manifest(pkg_dir: Path) -> dict:
     doc = json.loads(path.read_text(encoding="utf-8"))
     if doc.get("format") != "hirsel.verify.package.v1" or not isinstance(doc.get("claims"), list):
         raise Refused(f"invalid package verification manifest: {path}")
+    if "timeout" in doc:
+        parse_budget(doc["timeout"], f"`timeout` in {path}")
     return doc
 
 
@@ -581,8 +600,11 @@ def recheck_native(
     directory the caller owns, or to temporary storage."""
     base = consumer_cfg["base"]
     roots = [*base["roots"], consumer_cfg["theorem"]]
-    exported = subprocess.run([*lake, "env", "leanexport", consumer_cfg["contract_module"], "--", *roots],
-                              cwd=project, capture_output=True, timeout=timeout_s)
+    try:
+        exported = subprocess.run([*lake, "env", "leanexport", consumer_cfg["contract_module"], "--", *roots],
+                                  cwd=project, capture_output=True, timeout=process_timeout(timeout_s))
+    except subprocess.TimeoutExpired:
+        return {"result": "inconclusive", "reason": f"proof export timed out after {timeout_s:g}s"}
     if exported.returncode != 0:
         return {"result": "failed", "reason": f"cannot export {consumer_cfg['theorem']}: {exported.stderr.decode(errors='replace')[-500:]}"}
     prefix = exported.stdout[:base["bytes"]]
@@ -604,7 +626,7 @@ def recheck_native(
         cmd = [str(hirsel), "verify", "--recheck", proof.name, "--only", claim_name,
                "--image", f"{proof.name}/image", "--json"]
         try:
-            proc = subprocess.run(cmd, cwd=proof.parent, capture_output=True, text=True, timeout=timeout_s)
+            proc = subprocess.run(cmd, cwd=proof.parent, capture_output=True, text=True, timeout=process_timeout(timeout_s))
         except subprocess.TimeoutExpired:
             return {"result": "inconclusive", "reason": f"native recheck timed out after {timeout_s:g}s"}
     try:
@@ -664,7 +686,7 @@ def run_lean_consumer(
 
         cmd = [lake_bin, f"+{toolchain}", "--no-cache", "--wfail", "build", contract_module]
         try:
-            proc = subprocess.run(cmd, cwd=dst, capture_output=True, text=True, timeout=timeout_s)
+            proc = subprocess.run(cmd, cwd=dst, capture_output=True, text=True, timeout=process_timeout(timeout_s))
         except subprocess.TimeoutExpired:
             return {
                 "result": "inconclusive",
@@ -682,7 +704,7 @@ def run_lean_consumer(
         witness_cmd = [lake_bin, f"+{toolchain}", "--no-cache", "--wfail", "build", witness_module]
         witness = None
         try:
-            wproc = subprocess.run(witness_cmd, cwd=dst, capture_output=True, text=True, timeout=max(30.0, timeout_s))
+            wproc = subprocess.run(witness_cmd, cwd=dst, capture_output=True, text=True, timeout=process_timeout(max(30.0, timeout_s)))
             if wproc.returncode == 0:
                 witness = _parse_witness(wproc.stdout)
         except subprocess.TimeoutExpired:
@@ -740,7 +762,7 @@ def verify_package(
     *,
     only: str | None = None,
     no_cache: bool = False,
-    timeout_s: float = DEFAULT_TIMEOUT_S,
+    timeout_s: float | None = None,
     root: Path = ROOT,
     out: Path | None = None,
 ) -> dict:
@@ -748,6 +770,8 @@ def verify_package(
     atomically and only when native recheck proved it; any other outcome leaves no `out`."""
     contracts = load_contracts(root)
     pkg_doc = load_package_manifest(pkg_dir)
+    if timeout_s is None:
+        timeout_s = parse_budget(pkg_doc.get("timeout", f"{DEFAULT_TIMEOUT_S}s"), "`timeout`")
     claims = pkg_doc["claims"]
     if only is not None:
         claims = [c for c in claims if c.get("name") == only]
@@ -876,7 +900,7 @@ def parse_args(args: list[str], *, json_default: bool = False) -> dict:
     explain = False
     as_json = json_default
     no_cache = False
-    timeout_s = float(DEFAULT_TIMEOUT_S)
+    timeout_s: float | None = None
     out: str | None = None
     i = 0
     while i < len(args):
@@ -908,14 +932,9 @@ def parse_args(args: list[str], *, json_default: bool = False) -> dict:
             i += 1
             continue
         if arg == "--timeout":
-            if i + 1 >= len(args):
-                raise Refused("`--timeout` requires a positive number of seconds")
-            try:
-                timeout_s = float(args[i + 1])
-            except ValueError:
-                raise Refused(f"invalid `--timeout` value: {args[i + 1]!r}") from None
-            if timeout_s <= 0:
-                raise Refused("`--timeout` must be positive")
+            if i + 1 >= len(args) or timeout_s is not None:
+                raise Refused("`--timeout` requires one duration")
+            timeout_s = parse_budget(args[i + 1], "`--timeout`")
             i += 2
             continue
         if arg.startswith("-"):

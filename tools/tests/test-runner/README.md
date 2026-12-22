@@ -16,7 +16,7 @@ printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel
 "$h" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   evidence race shell repro reduction starvation laws \
-  coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind
+  coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind entry timeouts
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice.
@@ -38,9 +38,12 @@ Nightly runs these:
 | `coverage_targets` | `--coverage-targets` narrows the uncovered list to the given lines. |
 | `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |
 | `rebind` | `--rebind-dir` moves one directory grant for one exact test, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
+| `entry` | `--entry DEF -o FILE` builds one entry's binary from a package that lists refused sources, and refuses an entry that does not exist. |
+| `timeouts` | Command and compile limits stop with status 71 and name the limit. A running test spends no compile budget, a flag replaces the manifest's budget, a bad limit is refused, and a budget that runs out inside a large function names it. |
 
 `corpus` and `rebind` need a `hirsel` built from `eb103fb190` or later. An older one exits 70 with
-"test is not served by the Hirsel command line yet". At `30ff5ca339` the other eleven checks pass.
+"test is not served by the Hirsel command line yet". `entry` and `timeouts` need one whose
+`hirsel check --help` lists `--compile-timeout`. At `30ff5ca339` the other eleven checks pass.
 
 `starvation` cuts a run at its start to leave two ready Units unrun. That run already fails. A run
 that exits 0 cannot starve: a parent waits for every child it drops or cancels

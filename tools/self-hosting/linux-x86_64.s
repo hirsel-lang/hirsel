@@ -4119,6 +4119,24 @@
     xor eax, eax
     finish
 
+# work_hook(op, text) hands the operation, text and length to the launcher,
+# which reads a limit of 1 as a note rather than a dispatch.
+.section .text.work_hook,"ax"
+    mov ecx, 0x3ff000
+    mov r9, [rcx + 2336]
+    test r9, r9
+    jz .Lwork_done
+    push rbx
+    mov rcx, [rsi + 8]
+    mov rdx, [rsi]
+    mov rsi, rdi
+    mov edi, 1
+    call r9
+    pop rbx
+.Lwork_done:
+    xor eax, eax
+    finish
+
 .section .text.parallel_dispatch,"ax"
     mov ecx, 0x3ff000
     mov r8, [rcx + 2328]

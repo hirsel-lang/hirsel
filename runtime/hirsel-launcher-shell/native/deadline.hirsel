@@ -1,0 +1,301 @@
+// Command and compile deadlines. The table is mapped on the first request:
+//   0 command limit, 8 its text length, 16 compile budget, 24 its text length,
+//   32 compile start, 40 command start, 48 package length, 56 phase length,
+//   64 command text, 192 budget text, 320 package, 928 phase,
+//   1024 note slots of 512 bytes: owner, start, label length, pass length,
+//   label at +32 and pass at +448.
+// HIRSEL_DEADLINE1
+const deadline_request: Inline[u64, 2] = [0x445f4c4553524948, 0x31454e494c444145]
+
+// timeout: 
+const str_timeout: Inline[u64, 2] = [0x3a74756f656d6974, 0x20]
+
+//  exceeded 
+const str_exceeded: Inline[u64, 2] = [0x6564656563786520, 0x2064]
+
+//  after 
+const str_after: Inline[u64, 1] = [0x20726574666120]
+
+const deadline_table: u64 = 0
+
+@private_kernel
+fn forget_notes(t: u64) noalloc {
+    let mut p = t + 1024
+    while p < t + 33792 {
+        rt.atomic_store64(p + 8, 0, Release)
+        rt.atomic_store64(p, 0, Release)
+        p = p + 512
+    }
+}
+
+@private_kernel
+fn put_text(dst: u64, len: u64, src: u64, n: u64, limit: u64) noalloc {
+    let kept = if n > limit {
+        limit
+    } else {
+        n
+    }
+    rt.atomic_store64(len, 0, Release)
+    rt.copy(dst, src, kept)
+    rt.atomic_store64(len, kept, Release)
+}
+
+// Runtime code has no division. Counts stay far below 2^63.
+@private_kernel
+fn quotient(number: u64, by: u64) -> u64 noalloc {
+    let mut bit = 1
+    while (by * bit) <= (number >> 1) {
+        bit = bit << 1
+    }
+    let mut left = number
+    let mut out = 0
+    while bit != 0 {
+        if by * bit <= left {
+            left = left - by * bit
+            out = out | bit
+        }
+        bit = bit >> 1
+    }
+    out
+}
+
+@private_kernel
+fn earlier(a: u64, b: u64) -> u64 noalloc {
+    if a == 0 || (b != 0 && b < a) {
+        b
+    } else {
+        a
+    }
+}
+
+@private_kernel
+fn compile_limit(t: u64) -> u64 noalloc {
+    let began = rt.load64(t + 32)
+    let budget = rt.load64(t + 16)
+    if began == 0 || budget == 0 {
+        0
+    } else {
+        began + budget
+    }
+}
+
+@private_kernel
+fn arm_deadline(t: u64, now: u64) -> u64 noalloc {
+    let at = earlier(rt.load64(t), compile_limit(t))
+    arm_timer(
+        if at == 0 {
+            0
+        } else if at <= now {
+            1
+        } else {
+            at - now
+        },
+    )
+}
+
+// Request words after the 16-byte key: operation, value, then text. Operation
+// 1 limits the command, 2 sets the compile budget, 3 starts compiling a
+// package, 4 names the current phase and 5 ends the compile and names what
+// follows. A served request clears its operation word.
+@private_kernel
+fn deadline_packet(data: u64, size: u64) -> u64 noalloc {
+    if rt.load64(rt.global(deadline_table)) == 0 {
+        let fresh = map_args(33792)
+        if !failed(fresh) {
+            rt.store64(rt.global(deadline_table), fresh)
+        }
+    }
+    let t = rt.load64(rt.global(deadline_table))
+    let op = rt.load64(data + 16)
+    let value = rt.load64(data + 24)
+    let clock = hirsel_core_sample_time()
+    let now = clock.value
+    if t == 0 || clock.fault != 0 {
+        0 - 5
+    } else if op == 0 || op > 5 {
+        0 - 22
+    } else {
+        if op == 1 {
+            rt.store64(t + 40, now)
+            rt.store64(
+                t,
+                if value == 0 {
+                    0
+                } else {
+                    now + value
+                },
+            )
+            put_text(t + 64, t + 8, data + 32, size - 32, 128)
+        } else if op == 2 {
+            rt.store64(t + 16, value)
+            put_text(t + 192, t + 24, data + 32, size - 32, 128)
+        } else {
+            forget_notes(t)
+            if op == 5 {
+                rt.store64(t + 32, 0)
+            }
+            if op == 3 {
+                rt.store64(t + 32, now)
+                put_text(t + 320, t + 48, data + 32, size - 32, 608)
+            } else {
+                put_text(t + 928, t + 56, data + 32, size - 32, 64)
+            }
+        }
+        let rc = arm_deadline(t, now)
+        if rc == 0 {
+            rt.store64(data + 16, 0)
+            size
+        } else {
+            rc
+        }
+    }
+}
+
+@private_kernel
+fn note_slot(t: u64, owner: u64, claim: bool) -> u64 noalloc {
+    let end = t + 33792
+    let mut p = t + 1024
+    while p < end && rt.atomic_load64(p, Acquire) != owner {
+        p = p + 512
+    }
+    if p == end && claim {
+        p = t + 1024
+        while p < end && rt.atomic_cas64(p, 0, owner, AcqRel) != 0 {
+            p = p + 512
+        }
+    }
+    if p == end {
+        0
+    } else {
+        p
+    }
+}
+
+// Compiler threads name the function they are working on and its current pass.
+// Operation 0 clears the note, 1 starts a function, 2 names its pass and 3
+// names the phase of the whole compile and forgets every note.
+@private_kernel
+fn compiler_note(op: u64, text: u64, n: u64) noalloc {
+    let t = rt.load64(rt.global(deadline_table))
+    if t != 0 && op == 3 {
+        forget_notes(t)
+        put_text(t + 928, t + 56, text, n, 64)
+    }
+    let p = if t == 0 || op > 2 {
+        0
+    } else {
+        note_slot(t, c.pthread_self(), op == 1)
+    }
+    if p != 0 {
+        if op == 0 {
+            rt.atomic_store64(p + 8, 0, Release)
+            rt.atomic_store64(p + 24, 0, Release)
+            rt.atomic_store64(p, 0, Release)
+        } else if op == 1 {
+            rt.atomic_store64(p + 8, 0, Release)
+            rt.atomic_store64(p + 24, 0, Release)
+            put_text(p + 32, p + 16, text, n, 416)
+            let clock = hirsel_core_sample_time()
+            rt.atomic_store64(p + 8, clock.value, Release)
+        } else {
+            put_text(p + 448, p + 24, text, n, 64)
+        }
+    }
+}
+
+// The function that has been running longest is the one a budget ran out on.
+@private_kernel
+fn slowest_note(t: u64) -> u64 noalloc {
+    let mut best = 0
+    let mut since = 0
+    let mut p = t + 1024
+    while p < t + 33792 {
+        let start = rt.atomic_load64(p + 8, Acquire)
+        if start != 0 && rt.atomic_load64(p + 24, Acquire) != 0 && (best == 0 || start < since) {
+            best = p
+            since = start
+        }
+        p = p + 512
+    }
+    best
+}
+
+@private_kernel
+fn append_text(line: u64, at: u64, src: u64, n: u64) -> u64 noalloc {
+    rt.copy(line + at, src, n)
+    at + n
+}
+
+@private_kernel
+fn append_subject(line: u64, at: u64, src: u64, n: u64) -> u64 noalloc {
+    if n == 0 {
+        at
+    } else {
+        rt.store8(line + at, 40)
+        let end = append_text(line, at + 1, src, n)
+        rt.store8(line + end, 41)
+        end + 1
+    }
+}
+
+@private_kernel
+fn append_number(line: u64, at: u64, number: u64) -> u64 noalloc {
+    decimal(line + at, number)
+    let mut end = at
+    while rt.load8(line + end) != 0 {
+        end = end + 1
+    }
+    end
+}
+
+// Runs in the timer signal and never returns to the interrupted code.
+@private_kernel
+fn deadline_expired() noalloc {
+    let t = rt.load64(rt.global(deadline_table))
+    let clock = hirsel_core_sample_time()
+    let whole = rt.load64(t)
+    let compiling = compile_limit(t)
+    let command = compiling == 0 || (whole != 0 && whole <= compiling)
+    let line = rt.stack_alloc(1024, 8)
+    let mut n = append_text(line, 0, rt.global(str_timeout), 9)
+    let note = if rt.load64(t + 32) == 0 {
+        0
+    } else {
+        slowest_note(t)
+    }
+    if note == 0 {
+        n = append_text(line, n, t + 928, rt.load64(t + 56))
+        n = append_subject(line, n, t + 320, rt.load64(t + 48))
+    } else {
+        n = append_text(line, n, note + 448, rt.load64(note + 24))
+        n = append_subject(line, n, note + 32, rt.load64(note + 16))
+    }
+    n = append_text(line, n, rt.global(str_exceeded), 10)
+    if command {
+        n = append_text(line, n, t + 64, rt.load64(t + 8))
+    } else {
+        n = append_text(line, n, t + 192, rt.load64(t + 24))
+    }
+    n = append_text(line, n, rt.global(str_after), 7)
+    let began = if command {
+        rt.load64(t + 40)
+    } else {
+        rt.load64(t + 32)
+    }
+    let elapsed = clock.value - began
+    let seconds = quotient(elapsed, 1000000000)
+    if seconds == 0 {
+        n = append_number(line, n, quotient(elapsed, 1000000))
+        rt.store8(line + n, 109)
+        n = n + 1
+    } else {
+        n = append_number(line, n, seconds)
+        rt.store8(line + n, 46)
+        n = append_number(line, n + 1, quotient(elapsed - seconds * 1000000000, 100000000))
+    }
+    rt.store8(line + n, 115)
+    rt.store8(line + n + 1, 10)
+    let written = write_all(2, line, n + 2)
+    stop_children()
+    exit_now(71)
+}

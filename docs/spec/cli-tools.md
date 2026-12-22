@@ -485,6 +485,11 @@ tiers. By default it is `hirsel/store` under the user's cache directory.
 record, no dispute and no upload, as an untrusted runner should.
 `--rerun` executes the selected tests. `--test-timeout` bounds each test's
 execution, excluding build time, on both native engines and `eval`.
+[Time limits](cli.md#time-limits) bound the compile and the whole command.
+The only setting a local test takes with `--set` is
+[`tests.root_limit`](../launch-settings.md#tests-root-limit). The
+`host.registry.check.*` settings bound a program's `Compiler` grant. A test cannot
+hold that grant, so `hirsel test` refuses them.
 
 The terminal report ends with one summary of the test run rows. Each row counts
 once as passed, failed, timed out, incomplete, cached or not run. A stopped run counts as failed,

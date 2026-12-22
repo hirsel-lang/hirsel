@@ -1841,9 +1841,9 @@ for waiting and do not fall back silently to one-shot. Clients that disconnect
 while waiting are dropped from the queue. `hirsel serve --stop` is answered at
 once and stops the server once the running request ends.
 
-Neither a one-shot compile nor a resident compile imposes a default CPU-time
-kill, so long `test` and `build --release` runs complete identically under
-`HIRSEL_MEMORY_LIMIT` and `--test-timeout`. A client may set
+A one-shot compile is bounded by wall time, as [time limits](#time-limits)
+describes. Neither a one-shot nor a resident compile has a CPU-time limit by
+default. A client may set
 `HIRSEL_RESIDENT_CPU_SECONDS` to a positive whole number of seconds to bound
 one request's process CPU time, every thread's (any other value fails the
 request with status 2). Time a request spends waiting, on its client, a test
@@ -1863,6 +1863,39 @@ A resident compiler takes each request's transport permission from that request
 ([packages §8](packages.md#8-hirsellock)). While it serves an `--offline` or `--frozen` request it makes no
 connection and no name lookup on that request's behalf, even while it serves an ordinary
 request at the same time; there is no process-wide offline switch.
+
+## Time limits
+
+`hirsel check`, `build` and `test` take two wall-time limits. Each takes a
+positive whole number followed by `ms`, `s`, `m` or `h`, or `none` for no limit.
+
+| Limit | Bounds | Default |
+|---|---|---|
+| `--timeout DURATION` | The whole command, including the tests it runs. | `none` |
+| `--compile-timeout DURATION` | Parsing, checking, lowering, code generation and linking of one package. | The manifest's budget, else `5m`, or `15m` with `--release`. |
+
+A package sets its own compile budget for each command with
+[`Build.compile_timeout`](hdata.md#build-and-place). The flag replaces the manifest's
+budget, and the manifest's budget replaces the default. A workspace command starts a
+new compile budget for each member. Running tests spends none of it, since
+`--test-timeout` bounds each test.
+
+When a limit runs out, the command stops the processes it started and exits with
+status 71. It writes one line to standard error and no completed report or verdict. The
+line names the phase and package, or the pass and function when one is being
+compiled, then the limit and the elapsed time:
+
+```text
+timeout: parse(local/app) exceeded 20ms --compile-timeout after 20ms
+timeout: x86_64.encode(local/app@1/main/table) exceeded 60s compile budget from hirsel.hdata after 60.0s
+```
+
+If several functions are being compiled, the line names the one that has run longest.
+Only a compiler running on x86-64 Linux names functions. Elsewhere the line names the phase.
+
+A limit never changes an answer. A command that finishes within its limits gives the
+same result as one without them. An invalid duration, either flag with `--watch`, and
+`--compile-timeout` with `--remote` exit 2. An invalid budget in the manifest exits 1.
 
 ## Creating packages
 

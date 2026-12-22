@@ -23,8 +23,9 @@ Useful options:
   (`hirsel.verify.report.v1`).
 - `--no-cache`<!-- doc-ref: external --> — force a fresh one-shot `C1 -> C2 -> C3` fixed point before the
   resident standalone export (Lean verification is always uncached).
-- `--timeout <seconds>`<!-- doc-ref: external --> — bound proof-consumer runtime (timeout returns exit `3`
-  and `inconclusive`; prior successes are never reused).
+- `--timeout <duration>`<!-- doc-ref: external --> — bound proof-consumer runtime, as in `500ms`, `90s`, `10m`,
+  `2h` or `none`. It replaces the package's `timeout`, which defaults to `180s`. A
+  timeout returns exit `3` and `inconclusive`; prior successes are never reused.
 - `--out <new-dir>` — publish the selected claim's proof bundle (`evidence.json`,
   `proof.zst` and the build's executable as `image`). The bundle is written to a
   sibling staging directory and renamed into place without replacing anything,
@@ -73,7 +74,8 @@ succeed:
 - Package manifests (`<package-dir>/verify.json`, `hirsel.verify.package.v1`)
   declare claim names, stable claim IDs (e.g. `hirsel.claim.liveness.bitmap.v2`),
   subject selectors/signatures, required obligations, assumptions, and the
-  selected proof consumer.
+  selected proof consumer. An optional top-level `timeout` duration bounds each
+  run of the proof consumer.
 - Pinned contracts (`proofs/checked-ir/contracts.json`,
   `hirsel.verify.contracts.v2`) separately pin each claim ID's exact subjects,
   obligations, contract module and its SHA-256, theorem, and statement. Dropping

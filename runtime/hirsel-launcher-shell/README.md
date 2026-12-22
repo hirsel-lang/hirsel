@@ -345,6 +345,16 @@ runtime archive alongside the shell. Linux uses static system startup.
 two additional program headers. The [kit inspection](../../tools/ci/check/kit_inspect/abi.hirsel)
 checks the launcher table in the final CLI against the linked symbols.
 
+### Deadlines
+
+A request that starts with `HIRSEL_DEADLINE1` sets or reports on the command's wall-time
+limits. The 16-byte key is followed by an operation word, a value word and text.
+`native/deadline.hirsel` lists the operations. The launcher keeps the two limits, the
+current package and phase, and one note for each compiler thread naming its function and
+pass. One timer covers the nearer limit. When it fires, the launcher writes the
+`timeout:` line, stops the processes it started and exits 71, whatever the compiler
+threads are doing. Changing a note takes no system call.
+
 ## Local Fleet clients
 
 The prepared CLI verifies the installed helper digest, then uses slot 16
