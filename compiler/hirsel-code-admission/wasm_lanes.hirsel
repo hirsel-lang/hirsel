@@ -1,0 +1,335 @@
+// Lane arithmetic of the contained Wasm engine. A vector is its two
+// little-endian words, low word first.
+type WasmPair: plain {
+    lo: u64,
+    hi: u64,
+}
+
+fn wasm_at(v: WasmPair, size: u64, i: u64) -> u64 {
+    wasm_lane(v.lo, v.hi, size, i)
+}
+
+fn wasm_put(mut v: WasmPair, size: u64, i: u64, x: u64) {
+    wasm_place(mut v.lo, mut v.hi, size, i, x)
+}
+
+fn wasm_replace(v: WasmPair, size: u64, lane: u64, x: u64) -> WasmPair {
+    let mut r = WasmPair(lo: 0, hi: 0)
+    for i in 0u64 .. 16 / size {
+        wasm_put(
+            mut r,
+            size,
+            i,
+            if i == lane {
+                x
+            } else {
+                wasm_at(v, size, i)
+            },
+        )
+    }
+    r
+}
+
+// The lane size of an extract or replace operator.
+fn wasm_lane_size(sub: u64) -> u64 {
+    match sub {
+        21 | 22 | 23 => 1,
+        24 | 25 | 26 => 2,
+        27 | 28 | 31 | 32 => 4,
+        _ => 8,
+    }
+}
+
+fn wasm_extract(sub: u64, v: WasmPair, lane: u64) -> u64 {
+    let size = wasm_lane_size(sub)
+    let x = wasm_at(v, size, lane)
+    if sub == 21 || sub == 24 {
+        wasm_unsigned(wasm_signed(x, size * 8), 32)
+    } else {
+        x
+    }
+}
+
+fn wasm_clamp(x: i64, bits: u64, unsigned: bool) -> u64 {
+    let (low, high) = if unsigned {
+        (0i64, wasm_signed((1u64 << bits) - 1, 64))
+    } else {
+        let half = wasm_signed(1u64 << (bits - 1), 64)
+        (0 - half, half - 1)
+    }
+    let r = if x < low {
+        low
+    } else if x > high {
+        high
+    } else {
+        x
+    }
+    wasm_unsigned(r, bits)
+}
+
+// A lane as a 64-bit word, sign-extended or zero-extended.
+fn wasm_word(v: WasmPair, size: u64, i: u64, unsigned: bool) -> u64 {
+    let x = wasm_at(v, size, i)
+    if unsigned {
+        x
+    } else {
+        wasm_unsigned(wasm_signed(x, size * 8), 64)
+    }
+}
+
+// Integer operators repeat every 32 opcodes from 96, one row per lane size.
+// `size` is the lane size of the result.
+fn wasm_lanes_integer(row: u64, size: u64, a: WasmPair, b: WasmPair) -> WasmPair {
+    let bits = size * 8
+    let count = 16 / size
+    let mut r = WasmPair(lo: 0, hi: 0)
+    if row == 5 || row == 6 {
+        for i in 0u64 .. count {
+            let from = if i < count / 2 {
+                a
+            } else {
+                b
+            }
+            let x = wasm_signed(wasm_at(from, size * 2, i % (count / 2)), bits * 2)
+            wasm_put(mut r, size, i, wasm_clamp(x, bits, row == 6))
+        }
+        return r
+    }
+    if (row >= 7 && row <= 10) || row >= 28 {
+        let k = if row >= 28 {
+            row - 28
+        } else {
+            row - 7
+        }
+        let from = if (k & 1) == 1 {
+            count
+        } else {
+            0u64
+        }
+        for i in 0u64 .. count {
+            let x = wasm_word(a, size / 2, from + i, k >= 2)
+            let y = if row >= 28 {
+                wasm_word(b, size / 2, from + i, k >= 2)
+            } else {
+                1u64
+            }
+            wasm_put(mut r, size, i, int.wrapping_mul(x, y))
+        }
+        return r
+    }
+    if row == 26 {
+        for i in 0u64 .. count {
+            let mut sum = 0u64
+            for j in 2 * i .. 2 * i + 2 {
+                sum = int.wrapping_add(
+                    sum,
+                    int.wrapping_mul(wasm_word(a, 2, j, false), wasm_word(b, 2, j, false)),
+                )
+            }
+            wasm_put(mut r, size, i, sum)
+        }
+        return r
+    }
+    for i in 0u64 .. count {
+        let x = wasm_at(a, size, i)
+        let y = wasm_at(b, size, i)
+        let sx = wasm_signed(x, bits)
+        let sy = wasm_signed(y, bits)
+        let v = match row {
+            0 => if sx < 0 {
+                int.wrapping_sub(0u64, x)
+            } else {
+                x
+            },
+            1 => int.wrapping_sub(0u64, x),
+            2 => if size == 1 {
+                wasm_count(2, x, 32)
+            } else {
+                wasm_clamp((sx * sy + 16384) >> 15, bits, false)
+            },
+            14 => int.wrapping_add(x, y),
+            15 => wasm_clamp(sx + sy, bits, false),
+            16 => wasm_clamp(wasm_signed(x + y, 64), bits, true),
+            17 => int.wrapping_sub(x, y),
+            18 => wasm_clamp(sx - sy, bits, false),
+            19 => if x < y {
+                0u64
+            } else {
+                x - y
+            },
+            21 => int.wrapping_mul(x, y),
+            22 | 23 | 24 | 25 => if wasm_compare(row - 20, x, y, bits) {
+                x
+            } else {
+                y
+            },
+            _ => (x + y + 1) / 2,
+        }
+        wasm_put(mut r, size, i, v)
+    }
+    r
+}
+
+// `i` numbers the scalar operators of `wasm_f32` and `wasm_f64`; 14 and 15 are
+// pmin and pmax, which return an operand's bits.
+fn wasm_lanes_float(i: u64, size: u64, a: WasmPair, b: WasmPair) -> WasmPair {
+    let mut r = WasmPair(lo: 0, hi: 0)
+    for k in 0u64 .. 16 / size {
+        let x = wasm_at(a, size, k)
+        let y = wasm_at(b, size, k)
+        let v = if i == 14 || i == 15 {
+            let second = if i == 14 {
+                wasm_fcompare(2, y, x, size * 8)
+            } else {
+                wasm_fcompare(2, x, y, size * 8)
+            }
+            if second {
+                y
+            } else {
+                x
+            }
+        } else if size == 4 {
+            wasm_f32(i, x, y)
+        } else {
+            wasm_f64(i, x, y)
+        }
+        wasm_put(mut r, size, k, v)
+    }
+    r
+}
+
+fn wasm_lanes_convert(sub: u64, a: WasmPair) -> Result[WasmPair, WasmTrap] {
+    let mut r = WasmPair(lo: 0, hi: 0)
+    let (from, to) = match sub {
+        94 | 252 | 253 => (8u64, 4u64),
+        95 | 254 | 255 => (4u64, 8u64),
+        _ => (4u64, 4u64)
+    }
+    let count = if from == to {
+        4u64
+    } else {
+        2u64
+    }
+    for i in 0u64 .. count {
+        let x = wasm_at(a, from, i)
+        let v = match sub {
+            94 => wasm_convert(182, x)?,
+            95 => wasm_convert(187, x)?,
+            248 | 249 => wasm_truncate(sub - 248, x, true)?,
+            252 | 253 => wasm_truncate(sub - 250, x, true)?,
+            250 | 251 => wasm_from_int(sub - 250, x, false),
+            _ => wasm_from_int(sub - 254, x, true),
+        }
+        wasm_put(mut r, to, i, v)
+    }
+    Ok(r)
+}
+
+fn wasm_lanes_shift(sub: u64, a: WasmPair, n: u64) -> Result[WasmPair, WasmTrap] {
+    let size = 1u64 << ((sub - 96) / 32)
+    let kind = (sub - 96) % 32 - 1
+    let mut r = WasmPair(lo: 0, hi: 0)
+    for i in 0u64 .. 16 / size {
+        wasm_put(mut r, size, i, wasm_integer(kind, wasm_at(a, size, i), n, size * 8)?)
+    }
+    Ok(r)
+}
+
+fn wasm_lanes_pairwise(size: u64, a: WasmPair, unsigned: bool) -> WasmPair {
+    let mut r = WasmPair(lo: 0, hi: 0)
+    for i in 0u64 .. 16 / size {
+        let x = wasm_word(a, size / 2, 2 * i, unsigned)
+        let y = wasm_word(a, size / 2, 2 * i + 1, unsigned)
+        wasm_put(mut r, size, i, int.wrapping_add(x, y))
+    }
+    r
+}
+
+// The 64-bit comparisons, by row of `wasm_compare`.
+fn wasm_lanes_order(c: u64, a: WasmPair, b: WasmPair) -> WasmPair {
+    let mut r = WasmPair(lo: 0, hi: 0)
+    for i in 0u64 .. 2 {
+        if wasm_compare(c, wasm_at(a, 8, i), wasm_at(b, 8, i), 64) {
+            wasm_put(mut r, 8, i, 0xffffffffffffffff)
+        }
+    }
+    r
+}
+
+fn wasm_lanes_shuffle(a: WasmPair, b: WasmPair, lanes: WasmPair) -> WasmPair {
+    let mut r = WasmPair(lo: 0, hi: 0)
+    for i in 0u64 .. 16 {
+        let k = wasm_at(lanes, 1, i)
+        let x = if k < 16 {
+            wasm_at(a, 1, k)
+        } else {
+            wasm_at(b, 1, k - 16)
+        }
+        wasm_put(mut r, 1, i, x)
+    }
+    r
+}
+
+// The float operators as a lane size and a row of `wasm_lanes_float`.
+fn wasm_float_row(sub: u64) -> Option[(u64, u64)] {
+    match sub {
+        103 | 104 | 105 | 106 => Some((4, sub - 101)),
+        116 | 117 => Some((8, sub - 114)),
+        122 => Some((8, 4)),
+        148 => Some((8, 5)),
+        224 | 225 => Some((4, sub - 224)),
+        227 => Some((4, 6)),
+        228 | 229 | 230 | 231 | 232 | 233 => Some((4, sub - 221)),
+        234 | 235 => Some((4, sub - 220)),
+        236 | 237 => Some((8, sub - 236)),
+        239 => Some((8, 6)),
+        240 | 241 | 242 | 243 | 244 | 245 => Some((8, sub - 233)),
+        246 | 247 => Some((8, sub - 232)),
+        _ => None,
+    }
+}
+
+// Every operator from one, two or three vectors to a vector. An absent
+// operand is zero.
+fn wasm_lanes_apply(sub: u64, a: WasmPair, b: WasmPair, c: WasmPair) -> Result[WasmPair, WasmTrap] {
+    if sub >= 35 && sub <= 76 {
+        let (lo, hi) = wasm_lanes_compare(sub, a.lo, a.hi, b.lo, b.hi)
+        return Ok(WasmPair(lo: lo, hi: hi))
+    }
+    if let Some((size, row)) = wasm_float_row(sub) {
+        return Ok(wasm_lanes_float(row, size, a, b))
+    }
+    let all = 0xffffffffffffffffu64
+    let r = match sub {
+        14 => {
+            let mut r = WasmPair(lo: 0, hi: 0)
+            for i in 0u64 .. 16 {
+                let k = wasm_at(b, 1, i)
+                if k < 16 {
+                    wasm_put(mut r, 1, i, wasm_at(a, 1, k))
+                }
+            }
+            r
+        },
+        77 => WasmPair(lo: a.lo ^ all, hi: a.hi ^ all),
+        78 => WasmPair(lo: a.lo & b.lo, hi: a.hi & b.hi),
+        79 => WasmPair(lo: a.lo & (b.lo ^ all), hi: a.hi & (b.hi ^ all)),
+        80 => WasmPair(lo: a.lo | b.lo, hi: a.hi | b.hi),
+        81 => WasmPair(lo: a.lo ^ b.lo, hi: a.hi ^ b.hi),
+        82 => WasmPair(
+            lo: (a.lo & c.lo) | (b.lo & (c.lo ^ all)),
+            hi: (a.hi & c.hi) | (b.hi & (c.hi ^ all)),
+        ),
+        94 | 95 => wasm_lanes_convert(sub, a)?,
+        124 | 125 => wasm_lanes_pairwise(2, a, sub == 125),
+        126 | 127 => wasm_lanes_pairwise(4, a, sub == 127),
+        214 | 215 => wasm_lanes_order(sub - 214, a, b),
+        216 | 217 | 218 | 219 => wasm_lanes_order(2 * (sub - 215), a, b),
+        _ => if sub >= 248 {
+            wasm_lanes_convert(sub, a)?
+        } else {
+            wasm_lanes_integer((sub - 96) % 32, 1u64 << ((sub - 96) / 32), a, b)
+        },
+    }
+    Ok(r)
+}
