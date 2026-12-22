@@ -3,20 +3,68 @@
 // heights and local slots resolved. Fuel check sites follow the Cranelift
 // translation: a bulk operation checks unless its units are an SSA constant
 // whose cost is at most 128, so the decoder tracks which values are iconsts.
-type WasmOp: plain {
+//
+// `op` is the Wasm opcode, plus 256 for the 0xFC page and 512 for the 0xFD
+// page, or 1023 for the entry. Frame slots are eight bytes, a v128 takes two,
+// and locals come before operands. `slot` is where the operands start and the
+// result goes. For a branch or return it is the end of the values carried, and
+// for an else or end it is where the arm's values start. `ty` is the type
+// pushed, or the one a drop or set removes, or 64 for neither. An inner end
+// pushes its block's result. A call or return takes its types from the
+// signature. `ty` is zero when the operation cannot be reached, or for an end
+// when what follows it cannot. Its slot then means nothing.
+//
+// `a` and `b` hold resolved immediates:
+//   block, loop, return     none
+//   if, else                a: the operation reached when skipping an arm
+//   br, br_if               a: edge
+//   br_table                a: first edge, b: index of the default edge
+//   call, return_call       a: function
+//   call_indirect forms     a: type, b: table
+//   local forms             a: frame slot
+//   global and table forms  a: index
+//   memory accesses         a: offset, b: lane
+//   constants               a: low word, b: high word
+//   shuffle                 a and b: sixteen lane bytes, little-endian
+//   lane forms              a: lane
+//   memory.init, the drops  a: segment
+//   table.init              a: table, b: segment
+//   table.copy              a: source, b: destination
+//
+// `k` is a slot width for drop, select and locals, one for the final end, and
+// one for a bulk operation or grow that checks fuel.
+pub type WasmOp: plain {
     op: u16,
     k: u8,
+    ty: u8,
+    slot: u32,
     a: u64,
     b: u64,
 }
 
-type WasmBody {
+// Taking an edge moves the top `width` slots to `slot` and resumes at `to`.
+// An edge back to a loop resumes at the loop operation, which checks fuel.
+pub type WasmEdge: plain {
+    to: u64,
+    slot: u64,
+    width: u64,
+}
+
+// `types` and `offsets` cover parameters, then declared locals. `params`,
+// `results`, `zeros`, `locals` and `operands` count slots. `frame` is the
+// charge against the guest stack allowance.
+pub type WasmBody {
+    signature: u64,
+    types: Bytes,
+    offsets: List[u64],
     params: u64,
     results: u64,
     zeros: u64,
+    locals: u64,
+    operands: u64,
     frame: u64,
     code: List[WasmOp],
-    targets: List[u64],
+    edges: List[WasmEdge],
 }
 
 type WasmShape: plain {
@@ -36,11 +84,13 @@ type WasmShape: plain {
 
 type WasmDecode {
     code: List[WasmOp],
-    targets: List[u64],
+    edges: List[WasmEdge],
     owner: List[u64],
     tys: Bytes,
     ids: List[u64],
     slot: u64,
+    low: u64,
+    moved: u8,
     high: u64,
     shapes: List[WasmShape],
     locals: List[u64],
@@ -50,41 +100,71 @@ type WasmDecode {
     merge: List[u64],
 }
 
-fn wasm_width(ty: u8) -> u64 { if ty == 123 { 2 } else { 1 } }
+fn wasm_width(ty: u8) -> u64 {
+    if ty == 123 {
+        2
+    } else {
+        1
+    }
+}
 
 fn wasm_cost(op: u16) -> i64 {
-    if op == 0 || op == 1 || op == 2 || op == 3 || op == 5 || op == 11 || op == 15 || op == 26 || op == 1023 { 0 } else { 1 }
+    if op == 0
+        || op == 1
+        || op == 2
+        || op == 3
+        || op == 5
+        || op == 11
+        || op == 15
+        || op == 26
+        || op == 1023 {
+        0
+    } else {
+        1
+    }
 }
 
 fn wasm_find(s: WasmDecode, id: u64) -> u64 {
     let mut v = id
-    while s.kinds[v] == 2 && s.vals[v] != v { v = s.vals[v] }
+    while s.kinds[v] == 2 && s.vals[v] != v {
+        v = s.vals[v]
+    }
     v
 }
 
 fn wasm_value(mut s: WasmDecode, kind: u8, value: u64) -> u64 {
     list.push(mut s.kinds, kind)
     list.push(mut s.vals, value)
-    list.len(s.vals)-1
+    list.len(s.vals) - 1
 }
 
 fn wasm_emit(mut s: WasmDecode, op: u16, k: u8, a: u64, b: u64) {
-    list.push(mut s.code, WasmOp(op: op, k: k, a: a, b: b))
+    list.push(mut s.code, WasmOp(op: op, k: k, ty: 64, slot: 0, a: a, b: b))
 }
 
 fn wasm_push(mut s: WasmDecode, ty: u8, id: u64) {
     list.push(mut s.tys, ty)
     list.push(mut s.ids, id)
     s.slot += wasm_width(ty)
-    if s.slot > s.high { s.high = s.slot }
+    s.moved = ty
+    if s.slot > s.high {
+        s.high = s.slot
+    }
 }
 
 fn wasm_pop(mut s: WasmDecode) -> (u8, u64) {
-    let top = list.len(s.shapes)-1
-    if list.len(s.tys) <= s.shapes[top].base { return (0, 0) }
-    let Some(ty) = list.pop(mut s.tys) else { return (0, 0) }
+    let top = list.len(s.shapes) - 1
+    if list.len(s.tys) <= s.shapes[top].base {
+        return (0, 0)
+    }
+    let Some(ty) = list.pop(mut s.tys) else {
+        return (0, 0)
+    }
     let id = option.unwrap_or(list.pop(mut s.ids), 0)
     s.slot -= wasm_width(ty)
+    if s.slot < s.low {
+        s.low = s.slot
+    }
     (ty, id)
 }
 
@@ -92,13 +172,19 @@ fn wasm_pop(mut s: WasmDecode) -> (u8, u64) {
 // for constant units whose fuel is at most 128.
 fn wasm_checked(s: WasmDecode, cost: u64) -> u8 {
     let n = list.len(s.ids)
-    if n <= s.shapes[list.len(s.shapes)-1].base { return 1 }
-    let v = wasm_find(s, s.ids[n-1])
-    if s.kinds[v] != 1 || s.vals[v]*cost > 128 { 1 } else { 0 }
+    if n <= s.shapes[list.len(s.shapes) - 1].base {
+        return 1
+    }
+    let v = wasm_find(s, s.ids[n - 1])
+    if s.kinds[v] != 1 || s.vals[v] * cost > 128 {
+        1
+    } else {
+        0
+    }
 }
 
 fn wasm_dead(mut s: WasmDecode) {
-    let top = list.len(s.shapes)-1
+    let top = list.len(s.shapes) - 1
     s.shapes[top].dead = true
     list.truncate(mut s.tys, s.shapes[top].base)
     list.truncate(mut s.ids, s.shapes[top].base)
@@ -110,34 +196,58 @@ fn wasm_merge(mut s: WasmDecode, d: u64, header: bool) {
     let first = !s.shapes[d].merged
     s.shapes[d].merged = true
     for x in 0u64 .. n {
-        let v = if header { s.snap[d*n+x] } else { s.locals[x] }
-        if first { s.merge[d*n+x] = v }
-        else if wasm_find(s, s.merge[d*n+x]) != wasm_find(s, v) { s.merge[d*n+x] = 0 }
+        let v = if header {
+            s.snap[d * n + x]
+        } else {
+            s.locals[x]
+        }
+        if first {
+            s.merge[d * n + x] = v
+        } else if wasm_find(s, s.merge[d * n + x]) != wasm_find(s, v) {
+            s.merge[d * n + x] = 0
+        }
     }
 }
 
 fn wasm_branch(mut s: WasmDecode, label: u64, lslots: u64) -> Result[u64, AdmissionError] {
-    let top = list.len(s.shapes)-1
-    if label > top { return Error(wasm_invalid("unknown label")) }
-    let d = top-label
+    let top = list.len(s.shapes) - 1
+    if label > top {
+        return Error(wasm_invalid("unknown label"))
+    }
+    let d = top - label
     let t = s.shapes[d]
     let entry = list.len(s.owner)
     let loops = t.op == 3
-    list.push(mut s.targets, if loops { t.at } else { 0xffffffffffffffffu64 })
-    list.push(mut s.targets, lslots+t.height)
-    list.push(mut s.targets, if loops { 0u64 } else { t.arity })
+    list.push(
+        mut s.edges,
+        WasmEdge(
+            to: if loops {
+                t.at
+            } else {
+                0xffffffffffffffffu64
+            },
+            slot: lslots + t.height,
+            width: if loops {
+                0u64
+            } else {
+                t.arity
+            },
+        ),
+    )
     list.push(mut s.owner, d)
     if !s.shapes[top].dead {
         if loops {
             let n = list.len(s.locals)
             for x in 0u64 .. n {
                 let v = wasm_find(s, s.locals[x])
-                let c = s.snap[d*n+x]
-                if v != t.params+x && c != 0xffffffffffffffffu64 && v != wasm_find(s, c) {
-                    s.snap[d*n+x] = 0xffffffffffffffffu64
+                let c = s.snap[d * n + x]
+                if v != t.params + x && c != 0xffffffffffffffffu64 && v != wasm_find(s, c) {
+                    s.snap[d * n + x] = 0xffffffffffffffffu64
                 }
             }
-        } else { wasm_merge(mut s, d, false) }
+        } else {
+            wasm_merge(mut s, d, false)
+        }
     }
     Ok(entry)
 }
@@ -145,88 +255,161 @@ fn wasm_branch(mut s: WasmDecode, label: u64, lslots: u64) -> Result[u64, Admiss
 fn wasm_open(mut s: WasmDecode, op: u8, result: u8, mut d: Debit) -> Result[(), AdmissionError] {
     let depth = list.len(s.shapes)
     let n = list.len(s.locals)
-    let dead = s.shapes[depth-1].dead
-    if list.len(s.snap) < (depth+1)*n {
-        row(mut d, depth, 16*n)?
+    let dead = s.shapes[depth - 1].dead
+    if list.len(s.snap) < (depth + 1) * n {
+        row(mut d, depth, 16 * n)?
         list.fill(mut s.snap, n, 0)
         list.fill(mut s.merge, n, 0)
     }
     let mut params = 0u64
     if op == 3 {
         params = list.len(s.vals)
+        charge(mut d, n * 9)?
         for x in 0u64 .. n {
-            s.snap[depth*n+x] = s.locals[x]
-            let p = wasm_value(mut s, 2, params+x)
+            s.snap[depth * n + x] = s.locals[x]
+            let p = wasm_value(mut s, 2, params + x)
             s.locals[x] = p
         }
     } else if op == 4 {
-        for x in 0u64 .. n { s.snap[depth*n+x] = s.locals[x] }
+        for x in 0u64 .. n {
+            s.snap[depth * n + x] = s.locals[x]
+        }
     }
-    let arity = if result == 64 { 0u64 } else { wasm_width(result) }
-    list.push(mut s.shapes, WasmShape(op: op, at: list.len(s.code)-1, otherwise: 0, base: list.len(s.tys), height: s.slot,
-        arity: arity, result: result, dead: dead, reach: !dead, merged: false, first: list.len(s.owner), params: params))
+    let arity = if result == 64 {
+        0u64
+    } else {
+        wasm_width(result)
+    }
+    list.push(
+        mut s.shapes,
+        WasmShape(
+            op: op,
+            at: list.len(s.code) - 1,
+            otherwise: 0,
+            base: list.len(s.tys),
+            height: s.slot,
+            arity: arity,
+            result: result,
+            dead: dead,
+            reach: !dead,
+            merged: false,
+            first: list.len(s.owner),
+            params: params,
+        ),
+    )
     Ok(())
 }
 
 fn wasm_close(mut s: WasmDecode, here: u64) {
-    let d = list.len(s.shapes)-1
+    let d = list.len(s.shapes) - 1
     let shape = s.shapes[d]
     let n = list.len(s.locals)
     let mut dead = shape.dead
     if shape.op == 3 {
         for x in 0u64 .. n {
-            let c = s.snap[d*n+x]
+            let c = s.snap[d * n + x]
             if c != 0xffffffffffffffffu64 {
                 let v = wasm_find(s, c)
-                s.vals[shape.params+x] = v
+                s.vals[shape.params + x] = v
             }
         }
     } else {
-        if !shape.dead { wasm_merge(mut s, d, false) }
-        if shape.op == 4 && shape.reach { wasm_merge(mut s, d, true) }
+        if !shape.dead {
+            wasm_merge(mut s, d, false)
+        }
+        if shape.op == 4 && shape.reach {
+            wasm_merge(mut s, d, true)
+        }
         if s.shapes[d].merged {
-            for x in 0u64 .. n { s.locals[x] = s.merge[d*n+x] }
+            for x in 0u64 .. n {
+                s.locals[x] = s.merge[d * n + x]
+            }
         }
         dead = !s.shapes[d].merged
-        if shape.op == 4 { s.code[shape.at].a = here }
+        if shape.op == 4 {
+            s.code[shape.at].a = here
+        }
         if shape.op == 5 {
-            s.code[shape.at].a = shape.otherwise+1
+            s.code[shape.at].a = shape.otherwise + 1
             s.code[shape.otherwise].a = here
         }
     }
     let mut e = shape.first
     while e < list.len(s.owner) {
-        if s.owner[e] == d && s.targets[3*e] == 0xffffffffffffffffu64 { s.targets[3*e] = here }
+        if s.owner[e] == d && s.edges[e].to == 0xffffffffffffffffu64 {
+            s.edges[e].to = here
+        }
         e += 1
     }
     list.truncate(mut s.tys, shape.base)
     list.truncate(mut s.ids, shape.base)
     s.slot = shape.height
+    s.low = shape.height
     let _ = list.pop(mut s.shapes)
-    let top = list.len(s.shapes)-1
+    let top = list.len(s.shapes) - 1
     s.shapes[top].dead = dead
-    if shape.result != 64 { wasm_push(mut s, shape.result, 0) }
+    if shape.result != 64 {
+        wasm_push(mut s, shape.result, 0)
+    }
 }
 
 fn wasm_fixed(raw: Bytes, at: u64, ty: u8) -> Option[u64] {
     let mut i = at
-    let Ok(op) = byte(raw, mut i) else { return None }
-    if op != 192-ty { return None }
+    let Ok(op) = byte(raw, mut i) else {
+        return None
+    }
+    if op != 192 - ty {
+        return None
+    }
     let value = if ty == 127 {
-        let Ok(v) = wasm_int(raw, mut i, 32) else { return None }
+        let Ok(v) = wasm_int(raw, mut i, 32) else {
+            return None
+        }
         v & 0xffffffff
     } else if ty == 126 {
-        let Ok(v) = wasm_int(raw, mut i, 64) else { return None }
+        let Ok(v) = wasm_int(raw, mut i, 64) else {
+            return None
+        }
         v
-    } else { return None }
-    let Ok(end) = byte(raw, mut i) else { return None }
-    if end == 11 { Some(value) } else { None }
+    } else {
+        return None
+    }
+    let Ok(end) = byte(raw, mut i) else {
+        return None
+    }
+    if end == 11 {
+        Some(value)
+    } else {
+        None
+    }
 }
 
-fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut d: Debit) -> Result[WasmBody, AdmissionError] {
+fn wasm_body(
+    raw: Bytes,
+    m: WasmModule,
+    globals: List[WasmGlobal],
+    idx: u64,
+    mut d: Debit,
+) -> Result[WasmBody, AdmissionError] {
+    let held = d.decoded
     let sig = view m.types[m.functions[idx]]
-    let mut s = WasmDecode(code: list.new(), targets: list.new(), owner: list.new(), tys: list.new(), ids: list.new(),
-        slot: 0, high: 0, shapes: list.new(), locals: list.new(), kinds: b"\x00", vals: [0], snap: list.new(), merge: list.new())
+    let mut s = WasmDecode(
+        code: list.new(),
+        edges: list.new(),
+        owner: list.new(),
+        tys: list.new(),
+        ids: list.new(),
+        slot: 0,
+        low: 0,
+        moved: 64,
+        high: 0,
+        shapes: list.new(),
+        locals: list.new(),
+        kinds: b"\x00",
+        vals: [0],
+        snap: list.new(),
+        merge: list.new(),
+    )
     let mut ltys = clone(sig.params)
     let mut offsets: List[u64] = list.new()
     let mut lslots = 0u64
@@ -241,7 +424,7 @@ fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut 
     for _ in 0u64 .. groups {
         let count = wasm_uint(raw, mut at)?
         let ty = byte(raw, mut at)?
-        charge(mut d, count*24)?
+        charge(mut d, count * 24)?
         let zero = wasm_value(mut s, 1, 0)
         for _ in 0u64 .. count {
             list.push(mut ltys, ty)
@@ -257,60 +440,101 @@ fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut 
         result = ty
     }
     wasm_emit(mut s, 1023, 0, 0, 0)
+    s.code[0].slot = int.narrow(lslots)
     let n = list.len(s.locals)
     list.fill(mut s.snap, n, 0)
     list.fill(mut s.merge, n, 0)
-    list.push(mut s.shapes, WasmShape(op: 11, at: 0, otherwise: 0, base: 0, height: 0, arity: results, result: result,
-        dead: false, reach: true, merged: false, first: 0, params: 0))
+    list.push(
+        mut s.shapes,
+        WasmShape(
+            op: 11,
+            at: 0,
+            otherwise: 0,
+            base: 0,
+            height: 0,
+            arity: results,
+            result: result,
+            dead: false,
+            reach: true,
+            merged: false,
+            first: 0,
+            params: 0,
+        ),
+    )
     while !list.is_empty(s.shapes) {
-        if list.len(s.code) % 1024 == 0 { charge(mut d, 1024*24)? }
+        if list.len(s.code) % 1024 == 0 {
+            charge(mut d, 1024 * 24)?
+        }
         let pc = list.len(s.code)
+        let mut live = !s.shapes[list.len(s.shapes) - 1].dead
+        s.low = s.slot
+        s.moved = 64
         let op = byte(raw, mut at)?
         let wide: u16 = int.widen(op)
         if op == 0 || op == 1 || op == 15 {
             wasm_emit(mut s, wide, 0, 0, 0)
-            if op != 1 { wasm_dead(mut s) }
+            if op != 1 {
+                wasm_dead(mut s)
+            }
         } else if op >= 2 && op <= 4 {
-            if op == 4 { let _ = wasm_pop(mut s) }
+            if op == 4 {
+                let _ = wasm_pop(mut s)
+            }
             let ty = byte(raw, mut at)?
             wasm_emit(mut s, wide, 0, 0, 0)
             wasm_open(mut s, op, ty, mut d)?
         } else if op == 5 {
             wasm_emit(mut s, 5, 0, 0, 0)
-            let top = list.len(s.shapes)-1
-            if !s.shapes[top].dead { wasm_merge(mut s, top, false) }
-            for x in 0u64 .. n { s.locals[x] = s.snap[top*n+x] }
+            let top = list.len(s.shapes) - 1
+            if !s.shapes[top].dead {
+                wasm_merge(mut s, top, false)
+            }
+            for x in 0u64 .. n {
+                s.locals[x] = s.snap[top * n + x]
+            }
             s.shapes[top].op = 5
             s.shapes[top].otherwise = pc
             list.truncate(mut s.tys, s.shapes[top].base)
             list.truncate(mut s.ids, s.shapes[top].base)
             s.slot = s.shapes[top].height
+            s.low = s.slot
             s.shapes[top].dead = !s.shapes[top].reach
         } else if op == 11 {
             if list.len(s.shapes) == 1 {
                 wasm_emit(mut s, 11, 1, 0, 0)
                 for e in 0u64 .. list.len(s.owner) {
-                    if s.owner[e] == 0 { s.targets[3*e] = pc }
+                    if s.owner[e] == 0 {
+                        s.edges[e].to = pc
+                    }
                 }
+                live = live || s.shapes[0].merged
+                s.low = 0
                 let _ = list.pop(mut s.shapes)
             } else {
                 wasm_emit(mut s, 11, 0, 0, 0)
                 wasm_close(mut s, pc)
+                live = !s.shapes[list.len(s.shapes) - 1].dead
             }
         } else if op == 12 || op == 13 {
             let label = wasm_uint(raw, mut at)?
-            if op == 13 { let _ = wasm_pop(mut s) }
+            if op == 13 {
+                let _ = wasm_pop(mut s)
+            }
             let entry = wasm_branch(mut s, label, lslots)?
             wasm_emit(mut s, wide, 0, entry, 0)
-            if op == 12 { wasm_dead(mut s) }
+            if op == 12 {
+                wasm_dead(mut s)
+            }
         } else if op == 14 {
             let count = wasm_uint(raw, mut at)?
             let _ = wasm_pop(mut s)
-            charge(mut d, (count+1)*32)?
+            charge(mut d, (count + 1) * 32)?
             let mut first = 0u64
-            for i in 0u64 .. count+1 {
+            for i in 0u64 .. count + 1 {
                 let entry = wasm_branch(mut s, wasm_uint(raw, mut at)?, lslots)?
-                if i == 0 { first = entry }
+                if i == 0 {
+                    first = entry
+                }
             }
             wasm_emit(mut s, 14, 0, first, count)
             wasm_dead(mut s)
@@ -321,20 +545,37 @@ fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut 
                 table = wasm_uint(raw, mut at)?
                 let _ = wasm_pop(mut s)
             }
-            let signature = if op == 17 || op == 19 { index } else { m.functions[index] }
+            let signature = if op == 17 || op == 19 {
+                index
+            } else {
+                m.functions[index]
+            }
             let ty = view m.types[signature]
-            for _ in ty.params { let _ = wasm_pop(mut s) }
+            for _ in ty.params {
+                let _ = wasm_pop(mut s)
+            }
             wasm_emit(mut s, wide, 0, index, table)
-            if op >= 18 { wasm_dead(mut s) }
-            else { for r in ty.results { wasm_push(mut s, r, 0) } }
+            if op >= 18 {
+                wasm_dead(mut s)
+            } else {
+                for r in ty.results {
+                    wasm_push(mut s, r, 0)
+                }
+            }
+            s.moved = 64
         } else if op == 26 {
             let (ty, _) = wasm_pop(mut s)
+            s.moved = ty
             wasm_emit(mut s, 26, int.narrow(wasm_width(ty)), 0, 0)
         } else if op == 27 {
             let _ = wasm_pop(mut s)
             let (ty, _) = wasm_pop(mut s)
             let (other, _) = wasm_pop(mut s)
-            let kept = if ty == 0 { other } else { ty }
+            let kept = if ty == 0 {
+                other
+            } else {
+                ty
+            }
             wasm_emit(mut s, 27, int.narrow(wasm_width(kept)), 0, 0)
             wasm_push(mut s, kept, 0)
         } else if op == 28 {
@@ -347,46 +588,74 @@ fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut 
             wasm_push(mut s, ty, 0)
         } else if op >= 32 && op <= 34 {
             let x = wasm_uint(raw, mut at)?
-            if x >= n { return Error(wasm_invalid("unknown local")) }
+            if x >= n {
+                return Error(wasm_invalid("unknown local"))
+            }
             let ty = ltys[x]
             wasm_emit(mut s, wide, int.narrow(wasm_width(ty)), offsets[x], 0)
-            if op == 32 { wasm_push(mut s, ty, s.locals[x]) }
-            else {
+            if op == 32 {
+                wasm_push(mut s, ty, s.locals[x])
+            } else {
                 let (_, id) = wasm_pop(mut s)
                 s.locals[x] = id
-                if op == 34 { wasm_push(mut s, ty, id) }
+                s.moved = ty
+                if op == 34 {
+                    wasm_push(mut s, ty, id)
+                }
             }
         } else if op == 35 || op == 36 {
             let g = wasm_uint(raw, mut at)?
             wasm_emit(mut s, wide, 0, g, 0)
-            if op == 36 { let _ = wasm_pop(mut s) }
-            else {
-                let (ty, _) = m.globals[g]
-                let (constant, value) = fixed[g]
-                let id = if constant { wasm_value(mut s, 1, value) } else { 0u64 }
+            let ty = globals[g].ty
+            if op == 36 {
+                let _ = wasm_pop(mut s)
+                s.moved = ty
+            } else {
+                let id = if globals[g].literal {
+                    wasm_value(mut s, 1, globals[g].value)
+                } else {
+                    0u64
+                }
                 wasm_push(mut s, ty, id)
             }
         } else if op == 37 || op == 38 {
             let table = wasm_uint(raw, mut at)?
             wasm_emit(mut s, wide, 0, table, 0)
-            if op == 38 { let _ = wasm_pop(mut s) }
+            if op == 38 {
+                let _ = wasm_pop(mut s)
+            }
             let _ = wasm_pop(mut s)
-            if op == 37 { wasm_push(mut s, 112, 0) }
+            if op == 37 {
+                wasm_push(mut s, 112, 0)
+            }
         } else if op >= 40 && op <= 62 {
             let _ = wasm_uint(raw, mut at)?
             let offset = wasm_uint(raw, mut at)?
             wasm_emit(mut s, wide, 0, offset, 0)
-            if op >= 54 { let _ = wasm_pop(mut s) }
+            if op >= 54 {
+                let _ = wasm_pop(mut s)
+            }
             let _ = wasm_pop(mut s)
             if op < 54 {
-                let ty = match op { 40 | 44 | 45 | 46 | 47 => 127u8, 42 => 125u8, 43 => 124u8, _ => 126u8 }
+                let ty = match op {
+                    40 | 44 | 45 | 46 | 47 => 127u8,
+                    42 => 125u8,
+                    43 => 124u8,
+                    _ => 126u8
+                }
                 wasm_push(mut s, ty, 0)
             }
         } else if op == 63 || op == 64 {
             let _ = byte(raw, mut at)?
-            let check = if op == 64 { wasm_checked(s, 0) } else { 0u8 }
+            let check = if op == 64 {
+                wasm_checked(s, 0)
+            } else {
+                0u8
+            }
             wasm_emit(mut s, wide, check, 0, 0)
-            if op == 64 { let _ = wasm_pop(mut s) }
+            if op == 64 {
+                let _ = wasm_pop(mut s)
+            }
             wasm_push(mut s, 127, 0)
         } else if op >= 65 && op <= 68 {
             let value = match op {
@@ -403,13 +672,19 @@ fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut 
                 },
             }
             wasm_emit(mut s, wide, 0, value, 0)
-            let id = if op <= 66 { wasm_value(mut s, 1, value) } else { 0u64 }
-            wasm_push(mut s, 192-op, id)
+            let id = if op <= 66 {
+                wasm_value(mut s, 1, value)
+            } else {
+                0u64
+            }
+            wasm_push(mut s, 192 - op, id)
         } else if op >= 69 && op <= 196 {
             let (_, output, binary) = wasm_math(op)?
             wasm_emit(mut s, wide, 0, 0, 0)
             let _ = wasm_pop(mut s)
-            if binary { let _ = wasm_pop(mut s) }
+            if binary {
+                let _ = wasm_pop(mut s)
+            }
             wasm_push(mut s, output, 0)
         } else if op == 208 {
             let _ = byte(raw, mut at)?
@@ -423,74 +698,130 @@ fn wasm_body(raw: Bytes, m: WasmModule, fixed: List[(bool, u64)], idx: u64, mut 
             wasm_decode_bulk(raw, mut at, mut s)?
         } else if op == 253 {
             wasm_decode_simd(raw, mut at, mut s)?
-        } else { return Error(wasm_invalid("unsupported operator")) }
+        } else {
+            return Error(wasm_invalid("unsupported operator"))
+        }
+        s.code[pc].ty = if live {
+            s.moved
+        } else {
+            0u8
+        }
+        s.code[pc].slot = int.narrow(lslots + s.low)
     }
-    if at != list.len(raw) { return Error(wasm_invalid("operators remaining after end of function")) }
-    let frame = 64+8*lslots+16*s.high
-    let WasmDecode(code, targets, ..) = take s
-    Ok(WasmBody(params: params, results: results, zeros: lslots-params, frame: frame, code: take code, targets: take targets))
+    if at != list.len(raw) {
+        return Error(wasm_invalid("operators remaining after end of function"))
+    }
+    let frame = 64 + 8 * lslots + 16 * s.high
+    d.decoded = held
+    charge(mut d, 24 * list.len(s.code) + 24 * list.len(s.edges) + 9 * n + 96)?
+    let operands = s.high
+    let WasmDecode(code, edges, ..) = take s
+    Ok(WasmBody(
+        signature: m.functions[idx],
+        types: take ltys,
+        offsets: take offsets,
+        params: params,
+        results: results,
+        zeros: lslots - params,
+        locals: lslots,
+        operands: operands,
+        frame: frame,
+        code: take code,
+        edges: take edges,
+    ))
 }
 
 fn wasm_decode_bulk(raw: Bytes, mut at: u64, mut s: WasmDecode) -> Result[(), AdmissionError] {
     let sub = wasm_uint(raw, mut at)?
-    let op: u16 = 256+int.narrow(sub)
+    let op: u16 = 256 + int.narrow(sub)
     if sub <= 7 {
         wasm_emit(mut s, op, 0, 0, 0)
         let _ = wasm_pop(mut s)
-        wasm_push(mut s, if sub < 4 { 127u8 } else { 126u8 }, 0)
+        wasm_push(
+            mut s,
+            if sub < 4 {
+                127u8
+            } else {
+                126u8
+            },
+            0,
+        )
         return Ok(())
     }
     let mut a = 0u64
     let mut b = 0u64
-    if sub == 8 || sub == 9 || sub == 12 || sub == 13 { a = wasm_uint(raw, mut at)? }
-    if sub == 8 || sub == 11 { let _ = byte(raw, mut at)? }
+    if sub == 8 || sub == 9 || sub == 12 || sub == 13 {
+        a = wasm_uint(raw, mut at)?
+    }
+    if sub == 8 || sub == 11 {
+        let _ = byte(raw, mut at)?
+    }
     if sub == 10 {
         let _ = byte(raw, mut at)?
         let _ = byte(raw, mut at)?
     }
-    if sub == 12 || sub == 14 { b = wasm_uint(raw, mut at)? }
-    if sub == 14 || sub >= 15 { a = wasm_uint(raw, mut at)? }
+    if sub == 12 || sub == 14 {
+        b = wasm_uint(raw, mut at)?
+    }
+    if sub == 14 || sub >= 15 {
+        a = wasm_uint(raw, mut at)?
+    }
     if sub == 12 {
         let t = b
         b = a
         a = t
     }
-    let check = if sub == 9 || sub == 13 || sub == 16 { 0u8 } else { wasm_checked(s, 1) }
+    let check = if sub == 9 || sub == 13 || sub == 16 {
+        0u8
+    } else {
+        wasm_checked(s, 1)
+    }
     wasm_emit(mut s, op, check, a, b)
-    if sub == 9 || sub == 13 { return Ok(()) }
+    if sub == 9 || sub == 13 {
+        return Ok(())
+    }
     if sub == 16 {
         wasm_push(mut s, 127, 0)
         return Ok(())
     }
     let _ = wasm_pop(mut s)
     let _ = wasm_pop(mut s)
-    if sub == 15 { wasm_push(mut s, 127, 0) }
-    else { let _ = wasm_pop(mut s) }
+    if sub == 15 {
+        wasm_push(mut s, 127, 0)
+    } else {
+        let _ = wasm_pop(mut s)
+    }
     Ok(())
 }
 
 fn wasm_decode_simd(raw: Bytes, mut at: u64, mut s: WasmDecode) -> Result[(), AdmissionError] {
     let sub = wasm_uint(raw, mut at)?
-    let op: u16 = 512+int.narrow(sub)
-    if sub <= 11 {
+    let Some(row) = wasm_simd_row(sub) else {
+        return Error(wasm_invalid("unsupported SIMD operator"))
+    }
+    let mut a = 0u64
+    let mut b = 0u64
+    if row.access != 0 {
         let _ = wasm_uint(raw, mut at)?
-        let offset = wasm_uint(raw, mut at)?
-        wasm_emit(mut s, op, 0, offset, 0)
-        if sub == 11 { let _ = wasm_pop(mut s) }
-        let _ = wasm_pop(mut s)
-        if sub != 11 { wasm_push(mut s, 123, 0) }
-        return Ok(())
-    }
-    if sub == 12 {
+        a = wasm_uint(raw, mut at)?
+        if row.lanes != 0 {
+            b = wasm_simd_lane(raw, mut at, row.lanes)?
+        }
+    } else if row.lanes != 0 {
+        a = wasm_simd_lane(raw, mut at, row.lanes)?
+    } else if sub == 12 || sub == 13 {
         let start = span(raw, mut at, 16)?
-        wasm_emit(mut s, op, 0, list.word_le(raw, start), list.word_le(raw, start+8))
-        wasm_push(mut s, 123, 0)
-        return Ok(())
+        a = list.word_le(raw, start)
+        b = list.word_le(raw, start + 8)
     }
-    wasm_emit(mut s, op, 0, 0, 0)
-    let _ = wasm_pop(mut s)
-    if sub >= 35 && sub <= 76 { let _ = wasm_pop(mut s) }
-    let scalar = sub == 83 || sub == 99 || sub == 100 || sub == 131 || sub == 132 || sub == 163 || sub == 164 || sub == 195 || sub == 196
-    wasm_push(mut s, if scalar { 127u8 } else { 123u8 }, 0)
+    wasm_emit(mut s, 512 + int.narrow(sub), 0, a, b)
+    for ty in [row.third, row.second, row.first] {
+        if ty != 0 {
+            let _ = wasm_pop(mut s)
+        }
+    }
+    if row.result != 0 {
+        wasm_push(mut s, row.result, 0)
+    }
     Ok(())
 }

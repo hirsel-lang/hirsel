@@ -1,0 +1,223 @@
+// The decoded module that native lowering reads. It is built only from bytes
+// that passed validation, so every index, type and branch in it is in range.
+pub type WasmGlobal: plain {
+    ty: u8,
+    mutable: bool,
+    value: u64,
+    literal: bool,
+}
+
+// An item is a function index plus one, or zero for null. An active segment
+// has its table and offset. A declared segment is never copied.
+pub type WasmElements {
+    active: Option[(u64, u64)],
+    declared: bool,
+    items: List[u64],
+}
+
+// `from` and `to` bound the segment's bytes in the module.
+pub type WasmData {
+    active: Option[u64],
+    from: u64,
+    to: u64,
+}
+
+// Bodies start at the first defined function, after the imports.
+pub type WasmProgram {
+    module: WasmModule,
+    globals: List[WasmGlobal],
+    elements: List[WasmElements],
+    data: List[WasmData],
+    bodies: List[WasmBody],
+}
+
+// Fuel is counted on the original operations, before any optimization. An
+// operation first adds `cost`, plus its top operand when `units` is set. When
+// `check` is set and the counter has reached zero, it saves the counter and
+// stops at a checkpoint before any effect; resuming does not charge it again.
+// `save` publishes the counter. A trap reports the fuel of the last save.
+// A grow saves only when it asks the host to admit bytes.
+pub type WasmMeter: plain {
+    cost: u64,
+    units: bool,
+    check: bool,
+    save: bool,
+}
+
+pub const TRAPS_UNREACHABLE: u16 = 1
+
+pub const TRAPS_MEMORY: u16 = 2
+
+pub const TRAPS_TABLE: u16 = 4
+
+pub const TRAPS_NULL: u16 = 8
+
+pub const TRAPS_SIGNATURE: u16 = 16
+
+pub const TRAPS_OVERFLOW: u16 = 32
+
+pub const TRAPS_DIVISION: u16 = 64
+
+pub const TRAPS_CONVERSION: u16 = 128
+
+pub const TRAPS_STACK: u16 = 256
+
+pub const TRAPS_FUEL: u16 = 512
+
+fn wasm_grows(op: u16) -> bool {
+    op == 64 || op == 271
+}
+
+pub fn wasm_meter(o: WasmOp) -> WasmMeter {
+    let bulk = (o.op >= 264 && o.op <= 273) && o.op != 265 && o.op != 269 && o.op != 272
+    let calls = o.op >= 15 && o.op <= 19
+    WasmMeter(
+        cost: if wasm_cost(o.op) == 0 {
+            0
+        } else {
+            1
+        },
+        units: bulk,
+        check: o.op == 1023 || o.op == 3 || ((bulk || o.op == 64) && o.k == 1),
+        save: o.op == 0 || calls || (o.op == 11 && o.k == 1) || wasm_grows(o.op),
+    )
+}
+
+// Every stop an operation can raise. A call can also overflow the guest stack.
+pub fn wasm_traps(o: WasmOp) -> u16 {
+    let fuel = if wasm_meter(o).check {
+        TRAPS_FUEL
+    } else {
+        0u16
+    }
+    let own = match o.op {
+        0 => TRAPS_UNREACHABLE,
+        16 | 18 => TRAPS_STACK,
+        17 | 19 => TRAPS_TABLE | TRAPS_NULL | TRAPS_SIGNATURE | TRAPS_STACK,
+        37 | 38 | 268 | 270 | 273 => TRAPS_TABLE,
+        109 | 127 => TRAPS_DIVISION | TRAPS_OVERFLOW,
+        110 | 111 | 112 | 128 | 129 | 130 => TRAPS_DIVISION,
+        168 | 169 | 170 | 171 | 174 | 175 | 176 | 177 => TRAPS_CONVERSION | TRAPS_OVERFLOW,
+        264 | 266 | 267 => TRAPS_MEMORY,
+        _ => if (o.op >= 40 && o.op <= 62)
+            || (o.op >= 512 && o.op < 1023 && wasm_simd_access(int.widen(o.op - 512)) != 0) {
+            TRAPS_MEMORY
+        } else {
+            0u16
+        },
+    }
+    own | fuel
+}
+
+fn wasm_global(raw: Bytes, mut at: u64, mut d: Debit) -> Result[WasmGlobal, AdmissionError] {
+    let ty = byte(raw, mut at)?
+    let mutable = flag(raw, mut at)?
+    let start = at
+    let value = wasm_const(raw, mut at, ty, mut d)?
+    let literal = !mutable && option.is_some(wasm_fixed(raw, start, ty))
+    Ok(WasmGlobal(ty: ty, mutable: mutable, value: value, literal: literal))
+}
+
+fn wasm_elements(raw: Bytes, mut at: u64, mut d: Debit) -> Result[WasmElements, AdmissionError] {
+    let mode = wasm_uint(raw, mut at)?
+    let mut active: Option[(u64, u64)] = None
+    if (mode & 1) == 0 {
+        let table = if (mode & 2) != 0 {
+            wasm_uint(raw, mut at)?
+        } else {
+            0u64
+        }
+        active = Some((table, wasm_const(raw, mut at, 127, mut d)?))
+    }
+    let expressions = mode >= 4
+    if (mode & 3) != 0 {
+        let _ = byte(raw, mut at)?
+    }
+    let n = wasm_uint(raw, mut at)?
+    charge(mut d, 8 * n)?
+    let mut items: List[u64] = list.new()
+    for _ in 0u64 .. n {
+        let op = if expressions {
+            byte(raw, mut at)?
+        } else {
+            210u8
+        }
+        let item = if op == 210 {
+            wasm_uint(raw, mut at)? + 1
+        } else {
+            let _ = byte(raw, mut at)?
+            0u64
+        }
+        if expressions {
+            let _ = byte(raw, mut at)?
+        }
+        list.push(mut items, item)
+    }
+    Ok(WasmElements(active: active, declared: (mode & 3) == 3, items: take items))
+}
+
+fn wasm_data(raw: Bytes, base: u64, mut at: u64, mut d: Debit) -> Result[WasmData, AdmissionError] {
+    let mode = wasm_uint(raw, mut at)?
+    if mode == 2 {
+        let _ = wasm_uint(raw, mut at)?
+    }
+    let active = if mode == 1 {
+        None
+    } else {
+        Some(wasm_const(raw, mut at, 127, mut d)?)
+    }
+    let len = wasm_uint(raw, mut at)?
+    let start = span(raw, mut at, len)?
+    Ok(WasmData(active: active, from: base + start, to: base + at))
+}
+
+// Validates the module, then decodes it. The debit bounds both.
+pub fn wasm_program(raw: Bytes, mut d: Debit) -> Result[WasmProgram, AdmissionError] {
+    let m = wasm_module(raw, mut d)?
+    let mut globals: List[WasmGlobal] = list.new()
+    let mut elements: List[WasmElements] = list.new()
+    let mut data: List[WasmData] = list.new()
+    let mut bodies: List[WasmBody] = list.new()
+    for part in m.sections {
+        let (id, from, to) = part
+        if id != 6 && id != 9 && id != 10 && id != 11 {
+            continue
+        }
+        let section = list.slice(raw, from, to)
+        let mut at = 0u64
+        let n = wasm_uint(section, mut at)?
+        for i in 0u64 .. n {
+            if id == 6 {
+                row(mut d, i, 24)?
+                list.push(mut globals, wasm_global(section, mut at, mut d)?)
+            } else if id == 9 {
+                row(mut d, i, 56)?
+                list.push(mut elements, wasm_elements(section, mut at, mut d)?)
+            } else if id == 10 {
+                let len = wasm_uint(section, mut at)?
+                let begin = span(section, mut at, len)?
+                row(mut d, i, 160)?
+                list.push(
+                    mut bodies,
+                    wasm_body(
+                        list.slice(section, begin, at),
+                        m,
+                        globals,
+                        list.len(m.imports) + i,
+                        mut d,
+                    )?,
+                )
+            } else {
+                row(mut d, i, 32)?
+                list.push(mut data, wasm_data(section, from, mut at, mut d)?)
+            }
+        }
+    }
+    Ok(WasmProgram(
+        module: take m,
+        globals: take globals,
+        elements: take elements,
+        data: take data,
+        bodies: take bodies,
+    ))
+}
