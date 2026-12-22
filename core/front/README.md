@@ -26,7 +26,8 @@ checks, builds and runs every case with the pinned `hirsel`:
 
 `cases.txt` is the ledger of every case. A row is `PATH COUNT` and, for each expectation the
 compiler does not meet, a word saying how and the ordinals of the lines, starting at 1. Ordinal 0
-is a fault of the case that no line covers. `retired PATH COMMIT` names the commit that deleted a
+is a fault of the case that no line covers. The `on-TRIPLE:N` field records the target of expectation N,
+including native runs on Linux. `retired PATH COMMIT` names the commit that deleted a
 case. The run fails on any difference from the ledger: a deleted case or line, a line
 that produced no verdict, a new mismatch, or one the compiler now meets. A row may not
 hold `lost`, the word for a missing verdict. After a compiler fix, copy the changed rows from
