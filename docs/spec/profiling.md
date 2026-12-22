@@ -633,7 +633,8 @@ appears as `<file>:<line>` in hotspots.
 holds `event`, the sorted `rows` and `truncated`, which is true when `--limit`
 dropped matching functions. `prof callers`
 and `prof callees` follow sampled stacks up to the depth selected with
-`--depth`, which defaults to 5.
+`--depth`, which defaults to 5. A selector that names no function in the capture
+is an error. A function without samples has no rows.
 
 ### Diff
 
