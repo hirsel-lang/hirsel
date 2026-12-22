@@ -1,4 +1,4 @@
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
 #include <sys/stat.h>
@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <string.h>
+#include "../../tests/openat2.h"
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -923,6 +924,7 @@ static void launch_sync_dir_at(void) {
 }
 
 int main(void) {
+    assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
     launch_views();
     launch_sync_dir_at();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};

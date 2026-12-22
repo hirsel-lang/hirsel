@@ -318,6 +318,10 @@ static uint8_t leak_to_parent(Context *ctx, void *result, void *input) {
     return 0;
 }
 
+// A user-mode emulator faults in its own pages while it translates new code.
+// Reuse that touches a fresh guest page would fault in every window instead.
+static unsigned fault_windows = 1;
+
 static void concurrent_spawn_reuse(Context *ctx) {
     enum { Conc = 32, Rounds = 20 };
     HirselCoreTask *tasks[Conc];
@@ -333,18 +337,22 @@ static void concurrent_spawn_reuse(Context *ctx) {
         for (Word i = 0; i < Conc; ++i) assert(join(ctx, tasks[i]) == 2 * i);
     }
 
-    struct rusage ru0, ru1;
-    assert(!getrusage(RUSAGE_SELF, &ru0));
-    for (unsigned r = 0; r < Rounds; ++r) {
-        for (Word i = 0; i < Conc; ++i) {
-            HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, &i, concurrent_worker, layout, 0);
-            assert(s.task && !s.status);
-            tasks[i] = s.task;
+    long faults = 1;
+    for (unsigned w = 0; w < fault_windows && faults; ++w) {
+        struct rusage ru0, ru1;
+        assert(!getrusage(RUSAGE_SELF, &ru0));
+        for (unsigned r = 0; r < Rounds; ++r) {
+            for (Word i = 0; i < Conc; ++i) {
+                HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 4096, &i, concurrent_worker, layout, 0);
+                assert(s.task && !s.status);
+                tasks[i] = s.task;
+            }
+            for (Word i = 0; i < Conc; ++i) assert(join(ctx, tasks[i]) == 2 * i);
         }
-        for (Word i = 0; i < Conc; ++i) assert(join(ctx, tasks[i]) == 2 * i);
+        assert(!getrusage(RUSAGE_SELF, &ru1));
+        faults = ru1.ru_minflt - ru0.ru_minflt;
     }
-    assert(!getrusage(RUSAGE_SELF, &ru1));
-    assert(ru1.ru_minflt - ru0.ru_minflt == 0);
+    assert(faults == 0);
 
     // Verify a child's slab-backed initial payer safely outlives child context reuse.
     assert(hirsel_core_limit_enter(ctx, 4096).pointer);
@@ -421,7 +429,8 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     return 0;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "emulated")) fault_windows = 32;
     struct rlimit data;
     assert(!getrlimit(RLIMIT_DATA, &data));
     if (data.rlim_cur > (2UL << 30)) data.rlim_cur = 2UL << 30;
