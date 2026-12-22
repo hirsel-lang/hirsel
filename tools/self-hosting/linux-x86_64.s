@@ -1718,8 +1718,9 @@
     mov [rsi], r8
     finish
 
-# dir_mkdir(dir, path) makes a 0700 directory in a writable Dir. The parent prefix opens
-# beneath the Dir, and the leaf is created there without following anything.
+# dir_mkdir(dir, path) makes a directory in a writable Dir, with mode 0777 less the umask.
+# The parent prefix opens beneath the Dir, and the leaf is created there without following
+# anything.
 .section .text.dir_mkdir,"ax"
     push rbp
     mov rbp, rsp
@@ -1754,7 +1755,7 @@
     mov r9, rax
     mov edi, eax
     mov rsi, r8
-    mov edx, 448
+    mov edx, 511
     mov eax, 258
     syscall
     mov r8, rax
@@ -1766,7 +1767,7 @@
 .Lmkdir_leaf:
     mov edi, r9d
     mov rsi, rsp
-    mov edx, 448
+    mov edx, 511
     mov eax, 258
     syscall
     jmp .Lmkdir_done
@@ -4743,6 +4744,13 @@
     add rsp, 16
     mov edx, 5
     ret
+
+# Store files hold private state, so its programs start under umask 077.
+.section .text.private_umask,"ax"
+    mov edi, 63
+    mov eax, 95
+    syscall
+    finish
 
 .section .text.exec_policy,"ax"
     push rbp

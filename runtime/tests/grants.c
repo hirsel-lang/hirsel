@@ -185,8 +185,10 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_host_op(ctx,2,file,&write_buf,0,0).error);
     hirsel_buffer fresh = BUFFER("fresh");
     struct stat made;
+    mode_t mask = umask(0002);
     file = hirsel_core_host_op(ctx,0,g[2],&fresh,4,0).value;
-    assert(file && !stat("scope/fresh",&made) && !made.st_size && (made.st_mode & 0777) == 0600);
+    umask(mask);
+    assert(file && !stat("scope/fresh",&made) && !made.st_size && (made.st_mode & 0777) == 0664);
     // The file size limit splits one write into a short count and then EFBIG.
     struct rlimit all, small;
     assert(!getrlimit(RLIMIT_FSIZE,&all) && signal(SIGXFSZ,SIG_IGN) != SIG_ERR);

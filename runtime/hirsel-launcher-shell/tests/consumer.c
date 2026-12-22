@@ -432,7 +432,7 @@ int main(int argc, char **argv, char **envp) {
     assert(!ok() && !stat("lsp/published",&st));
     mode_t mask = umask(0);
     umask(mask);
-    assert(st.st_mode == (S_IFREG|(0755 & ~mask)));
+    assert(st.st_mode == (S_IFREG|(0777 & ~mask)));
     CALL(5,ARG(sub));
     Result fixture = r;
     assert(ok() >= 3);

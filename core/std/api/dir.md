@@ -46,13 +46,13 @@ one directory keep separate rights, even across a rename.
 | `dir.open_regular(d, name)` | None | A read-only file pinned without following a link or opening a special file for data. |
 | `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. Only a file from `open_regular` qualifies. |
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
-| `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0700 verified on its descriptor. |
+| `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
 
 Each name is one `Component`. Both creates are exclusive and give `Exists` for
 any occupied name. For `create_executable`, a `WriteError` with `written == 1`
-means setting or verifying the mode failed after creation. An empty file may
-remain. Other errors have `written == 0`.
+means the check failed after creation, for example because the umask clears the
+owner execute bit. An empty file may remain. Other errors have `written == 0`.
 
 A target may contain non-UTF-8 bytes, start with a slash, point upward or name a
 missing object. An empty target, a NUL or a length above the platform limit

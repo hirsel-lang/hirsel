@@ -1612,6 +1612,13 @@
     finish
 .endm
 
+.section .text.private_umask,"ax"
+    // umask(077)
+    mov x0, #63
+    mov x8, #166
+    svc #0
+    finish
+
 .section .text.boot_ns,"ax"
     // CLOCK_BOOTTIME in nanoseconds.
     sub sp, sp, #16
@@ -3094,8 +3101,9 @@
 .Lparent_closed\@:
 .endm
 
-// dir_mkdir(dir, path) makes a 0700 directory in a writable Dir. The parent prefix opens
-// beneath the Dir, and the leaf is created there without following anything.
+// dir_mkdir(dir, path) makes a directory in a writable Dir, with mode 0777 less the umask.
+// The parent prefix opens beneath the Dir, and the leaf is created there without following
+// anything.
 .section .text.dir_mkdir,"ax"
     enter_frame 4096
     sub sp, sp, #32
@@ -3107,7 +3115,7 @@
     parent_open x6, x10, x11, x12, 10, .Lmkdir_done
     mov x0, x12
     mov x1, x11
-    mov x2, #448
+    mov x2, #511
     mov x8, #34
     svc #0
     b .Lmkdir_done

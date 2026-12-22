@@ -59,7 +59,7 @@ reasons are `permission denied`, `not a directory` and `cannot be opened`.
 | --- | --- | --- | --- | --- |
 | 82 | 2 | HostFile | Both null | 1 if the open file has owner execute permission (0100), otherwise 0 |
 | 83 | 1 | Dir | Single component and mutable output buffer | Byte count appended from the link itself |
-| 84 | 4 | Dir | Single component and null data | HostFile open for writing on a new file with mode 0700 |
+| 84 | 4 | Dir | Single component and null data | HostFile open for writing on a new file with mode 0777 less the umask. If that leaves no owner execute bit (0100), the error has `written` 1 |
 | 85 | 8 | Dir | Single component and link target | 0 after creating the symlink |
 | 86 | none | Dir | Relative path (nested segments, `.`, or empty) and null data | 0 after opening beneath `Dir` without following symlinks, calling `fsync` / `F_FULLFSYNC`, and closing the temporary descriptor |
 
@@ -388,6 +388,18 @@ must match it. Without an installed descriptor, an unregistered Linux cross
 shell needs the compiler's hex digest in `FILE.descriptor`. Darwin
 checks the complete slot object against its built-in inventory and still
 uses the installed link inputs. Host execution and recipe pins are unchanged.
+
+## Creation modes
+
+A create uses mode 0666 for a file and 0777 for a directory or an executable,
+less the process umask. `mkstemp` always gives 0600. `mkdtemp` and the
+directories made for a launch grant always give 0700. The compiler sets bit 60
+of the `OsConfig` grant mask when a program links the Store. Startup then sets
+umask 077 before it creates anything, so everything that program and its
+children create is private to its owner.
+
+A program without a scoped launch follows the same rules. Its entry calls the
+`private_umask` routine in `tools/self-hosting/*.s` instead of reading bit 60.
 
 ## Logical charge reports
 

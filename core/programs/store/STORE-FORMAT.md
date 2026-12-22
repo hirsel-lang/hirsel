@@ -143,6 +143,9 @@ Three failures stay distinct: a validation error (`Corrupt`, `Dangling` or `Unsu
 | `p-<seq>` | 3 | HEADER, then NODE frames, children first | `.tmp`, sync, rename, sync_dir |
 | `j-<seq>.end` | 4 | HEADER, END | created with its segment; rewritten whole (open `Write` truncates) and synced by the journal task |
 
+A program that links the Store runs with umask 077, so only its owner can use the files
+and directories it creates.
+
 <a id="header-fields"></a>
 
 ### HEADER fields (§2.3)

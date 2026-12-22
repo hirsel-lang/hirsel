@@ -133,8 +133,7 @@ fresh suffix of 1 to `host.TEMP_NAME_SPARE_BYTES` ASCII letters and digits, as o
 O_EXCL`, never an existing file). It appends only the suffix to `name` and returns the file
 open for writing, as the `CreateNew` mode does. The prefix rules are `mkdtemp`'s: a prefix
 with which the name is not one valid component gives `Denied`, and on an error nothing is
-created or appended. The file is created with the permissions that `open` in `Write` mode
-gives a new file. It is not removed automatically. `file.create_temp` is the std name, as
+created or appended. A Unix host creates the file with mode 0600, whatever the umask. It is not removed automatically. `file.create_temp` is the std name, as
 `dir.create_temp` is for `mkdtemp`.
 
 **The sequence.** `replace` does, in order:
@@ -207,8 +206,8 @@ sync, and crash one image both ways.
 
 - Go has no std atomic write. `os.CreateTemp` (`/tmp/ref-go`, go 8eaf19e,
   `src/os/tempfile.go:35`) is the temp-file half. ADOPTED: the exclusive create with a fresh
-  random suffix, which is `mkstemp` here. NOT TAKEN: its 0600 mode, because a temp file
-  that becomes `name` would silently make a replaced file private.
+  random suffix, which is `mkstemp` here. ADOPTED too: its 0600 mode, so a file
+  that `replace` writes is private to its owner.
 - Rust `tempfile` (`/tmp/ref-tempfile`, tempfile 57a1a34, `src/file/mod.rs:767` `persist`)
   renames a temp file over a path but leaves both syncs to the caller. REPLACED: here both
   syncs are part of the one call, so the durable form is the default one.
@@ -219,7 +218,7 @@ sync, and crash one image both ways.
   sync's result (`gs_os_sync_dir(p)`), and here it is `Unsynced`. Goose returns one bool,
   and here the error separates not replaced from replaced with unknown durability. NOT
   TAKEN: Goose copies the old file's permission bits (`fchmod`). Hirsel has no permission
-  operations (dir.md, Metadata), so a replaced file gets a new file's permissions.
+  operations (dir.md, Metadata), so a replaced file has the temp file's mode, 0600.
 
 ### Open
 

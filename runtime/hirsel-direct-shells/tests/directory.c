@@ -285,7 +285,7 @@ static void local_positions(Word ctx, Word dir) {
     assert(access(path, F_OK) == -1);
     Word file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
     struct stat st;
-    assert(!stat(path, &st) && !st.st_size && (st.st_mode & 0777) == 0600);
+    assert(!stat(path, &st) && !st.st_size && (st.st_mode & 0777) == 0664);
     fd = open(path, O_RDWR);
     assert(fd >= 0 && pwrite(fd, "kept", 4, 0) == 4);
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
@@ -1168,6 +1168,7 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     Buffer sub = {"sub", 3, 0}, deep = {"sub/deep", 8, 0}, tool = {"tool", 4, 0}, link = {"link", 4, 0};
     Buffer away = {"../outside", 10, 0}, moved = {"sub/moved", 9, 0}, full = {"full", 4, 0};
     Buffer kept = {"kept", 4, 0}, through = {"door/x", 6, 0}, tmp = {name, 3, sizeof name};
+    Buffer fresh = {"fresh", 5, 0};
     Buffer buf = {bytes, 0, sizeof bytes};
     unsigned fds = count_open_fds();
 
@@ -1181,10 +1182,24 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     denied(hirsel_core_host_dir_restrict(ctx, programs, 12, 0));
     denied(hirsel_core_host_dir_entry(ctx, 84, dir, &deep, NULL, 0));
 
-    mode_t mask = umask(0277);
-    Word file = ok(hirsel_core_host_dir_entry(ctx, 84, programs, &tool, NULL, 0));
-    umask(mask);
-    assert(entry_mode("tool") == (S_IFREG | 0700));
+    static const struct { mode_t mask, file, program; } masks[] = {{0022, 0644, 0755}, {0002, 0664, 0775}};
+    Word file;
+    for (unsigned i = 0; i < 2; ++i) {
+        umask(masks[i].mask);
+        ok(hirsel_core_host_op(ctx, 3, ok(hirsel_core_host_op(ctx, 0, dir, &fresh, 4, 0)), NULL, 0, 0));
+        ok(hirsel_core_host_op(ctx, 6, dir, &sub, 0, 0));
+        ok(hirsel_core_host_op(ctx, 3, ok(hirsel_core_host_dir_entry(ctx, 84, dir, &tool, NULL, 0)), NULL, 0, 0));
+        assert(entry_mode("fresh") == (S_IFREG | masks[i].file));
+        assert(entry_mode("sub") == (S_IFDIR | masks[i].program));
+        assert(entry_mode("tool") == (S_IFREG | masks[i].program));
+        assert(!unlink("fresh") && !rmdir("sub") && !unlink("tool"));
+    }
+    umask(0100);
+    Outcome unusable = hirsel_core_host_dir_entry(ctx, 84, dir, &tool, NULL, 0);
+    assert(unusable.error == 2 && unusable.written == 1 && !unlink("tool"));
+    umask(0002);
+    file = ok(hirsel_core_host_dir_entry(ctx, 84, programs, &tool, NULL, 0));
+    assert(entry_mode("tool") == (S_IFREG | 0775));
     Buffer text = {"abc", 3, 0};
     Outcome wrote = hirsel_core_host_op(ctx, 2, file, &text, 0, 0);
     assert(!ok(wrote) && wrote.written == 3);
@@ -1204,16 +1219,17 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
 
     ok(hirsel_core_host_op(ctx, 6, plain, &sub, 0, 0));
     ok(hirsel_core_host_op(ctx, 6, dir, &deep, 0, 0));
-    assert(entry_mode("sub/deep") == (S_IFDIR | 0700));
+    assert(entry_mode("sub/deep") == (S_IFDIR | 0775));
     assert(hirsel_core_host_op(ctx, 6, dir, &sub, 0, 0).error == 3);
     denied(hirsel_core_host_op(ctx, 6, dir, &through, 0, 0));
     denied(hirsel_core_host_op(ctx, 6, dir, &away, 0, 0));
     assert(hirsel_core_host_dir_entry(ctx, 214, dir, &deep, &full, 0).error == 3);
     ok(hirsel_core_host_dir_entry(ctx, 214, dir, &deep, &moved, 0));
     ok(hirsel_core_host_dir_entry(ctx, 14, dir, &tool, &kept, 0));
-    assert(entry_mode("kept") == (S_IFREG | 0700) && !entry_mode("tool") && entry_mode("sub/moved"));
+    assert(entry_mode("kept") == (S_IFREG | 0775) && !entry_mode("tool") && entry_mode("sub/moved"));
     denied(hirsel_core_host_dir_entry(ctx, 14, dir, &kept, &through, 0));
 
+    umask(0);
     file = ok(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
     assert(tmp.len == 35 && entry_mode(name) == (S_IFREG | 0600));
     hirsel_core_hostfile_drop(ctx, file);
@@ -1222,6 +1238,7 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     tmp.len = 3;
     Word child = ok(hirsel_core_host_op(ctx, 7, dir, &tmp, 0, 0));
     assert(tmp.len == 35 && entry_mode(name) == (S_IFDIR | 0700));
+    umask(0002);
     file = ok(hirsel_core_host_dir_entry(ctx, 84, child, &tool, NULL, 0));
     hirsel_core_hostfile_drop(ctx, file);
     assert(hirsel_core_host_op(ctx, 8, dir, &tmp, 0, 0).error == (5 | ((Word)ENOTEMPTY << 32)));
@@ -1304,12 +1321,39 @@ static void launch_writable_views(void) {
     assert(!unlink("outside/safe") && !rmdir("outside") && !chdir("..") && !rmdir(tmp));
 }
 
+static uint8_t private_creates(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0);
+    Buffer row = {"row", 3, 0}, sub = {"sub", 3, 0}, tool = {"tool", 4, 0};
+    ok(hirsel_core_host_op(ctx, 3, ok(hirsel_core_host_op(ctx, 0, dir, &row, 4, 0)), NULL, 0, 0));
+    ok(hirsel_core_host_op(ctx, 6, dir, &sub, 0, 0));
+    ok(hirsel_core_host_op(ctx, 3, ok(hirsel_core_host_dir_entry(ctx, 84, dir, &tool, NULL, 0)), NULL, 0, 0));
+    assert(entry_mode("row") == (S_IFREG | 0600) && entry_mode("sub") == (S_IFDIR | 0700));
+    assert(entry_mode("tool") == (S_IFREG | 0700));
+    return 0;
+}
+
+// Mask bit 60 marks a program that links the Store.
+static void launch_private(void) {
+    char tmp[] = "private-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp));
+    static const char slot[] = "\0view:rw:create_executable:.";
+    Word params[] = {0, 0}, dirs[] = {(Word)slot, sizeof slot - 1};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = 1, [5] = 1UL << 60, [7] = (Word)params, [8] = 1};
+    umask(0);
+    assert(!hirsel_core_os_run(input, 0, private_creates));
+    assert(umask(0002) == 0077);
+    assert(!unlink("row") && !rmdir("sub") && !unlink("tool") && !chdir("..") && !rmdir(tmp));
+}
+
 int main(void) {
+    umask(0002);
     assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
     launch_views();
     launch_missing();
     launch_sync_dir_at();
     launch_writable_views();
+    launch_private();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));

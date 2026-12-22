@@ -755,7 +755,8 @@ Outcome: success.
   writing, creating the file when absent and emptying it otherwise; `Append` opens for
   writing at the end, creating it when absent; `CreateNew` creates a file for writing and
   returns `Exists` when one is present; `ReadWrite` opens for reading and writing, creating
-  the file when absent and never emptying it. `Durable` is `Write` with a
+  the file when absent and never emptying it. A Unix host gives a new file mode 0666
+  less the process umask. `Durable` is `Write` with a
   persistence guarantee for each successful write's byte range and the
   metadata needed to read it back. A crash may keep or lose earlier buffered
   writes to other ranges of the same file. Use `host.sync` to persist the whole
@@ -798,12 +799,13 @@ Outcome: success.
   nothing. `host.unlock` of an unlocked handle returns `Ok(())`; a failed unlock leaves the
   lock held. `host.close` consumes its file whatever it returns and always ends its lock;
   an error reports the host's close outcome. `host.mkdir` creates one directory, `Exists`
-  when present; `host.remove` removes one file or empty directory. `host.mkdtemp(d, mut
+  when present, with mode 0777 less the umask on a Unix host; `host.remove` removes one file or empty directory. `host.mkdtemp(d, mut
   name)` checks for at least `host.TEMP_NAME_SPARE_BYTES` (32 bytes) of spare capacity in
   `name` before issue. With less capacity it raises `Bounds` and changes nothing. The bytes already in `name`, possibly none,
   are a prefix: `mkdtemp` creates a new empty directory in `d` named the prefix followed by
   a fresh suffix of 1 to `host.TEMP_NAME_SPARE_BYTES` ASCII letters and digits, appends only the suffix, so `name` is
-  then exactly the new directory's name, and returns a `Dir` rooted at it. A prefix with
+  then exactly the new directory's name, and returns a `Dir` rooted at it. A Unix host gives
+  it mode 0700. A prefix with
   which that name is not a valid path of one component (it holds a `/` or a NUL) gives
   `Denied`. On an error it creates nothing and appends nothing. `host.remove_tree(d, name)` removes such a directory without
   following symbolic links; on an error it may have removed part of the tree, and nothing

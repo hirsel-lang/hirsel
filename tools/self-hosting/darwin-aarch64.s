@@ -1147,6 +1147,13 @@
     mov x1, #5
     ret
 
+.section .text.private_umask,"ax"
+    stp x29, x30, [sp, #-16]!
+    mov w0, #63                     // 077
+    bl umask
+    ldp x29, x30, [sp], #16
+    finish
+
 .section .text.wall_ms,"ax"
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #16
