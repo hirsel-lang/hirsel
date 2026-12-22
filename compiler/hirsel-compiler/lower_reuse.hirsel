@@ -32,18 +32,19 @@ type Sums {
 }
 
 pkg fn reuse_words(b: ir.Body) -> Option[ir.Body] {
+    let mut w = ir.dup(b)
+    let split = split_remainders(mut w)
     let mut defs: List[u64] = ir.empty_list()
-    let before = word_uses(b, mut defs)
-    if !pr_single(b, take defs) {
+    let before = word_uses(w, mut defs)
+    if !pr_single(w, take defs) {
         return None
     }
-    let f = pr_flow(b)?
-    let mut w = ir.dup(b)
+    let f = pr_flow(w)?
     let mut s = plain_sums(w)
     let reused = reuse_results(mut w, f, mut s)
     let covered = drop_covered(mut w, f, s)
     let dropped = drop_unused(mut w, f, before)
-    if reused || covered || dropped {
+    if split || reused || covered || dropped {
         Some(w)
     } else {
         None
@@ -229,6 +230,7 @@ fn disturb_block(b: ir.Body, s: Sums, t: u64, mut held: List[HeldWord]) {
 // What a walk in reverse postorder knows about the blocks behind it.
 type Walk {
     at: List[u64],
+    // Over the start and the end of each block, which its failures don't reach.
     idom: List[u64],
     // Memory held where each block ends.
     left: List[List[HeldWord]],
@@ -279,7 +281,7 @@ fn entering(b: ir.Body, f: PrFlow, s: Sums, mut k: Walk, t: u64) -> List[HeldWor
             continue
         }
         k.seen[p] = t
-        if left == 0 || !pr_dominates(k.idom, t, p) {
+        if left == 0 || !pr_dominates(k.idom, t * 2, p * 2) {
             ir.clear(mut held)
             break
         }
@@ -297,7 +299,7 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
     let names = pr_pure_names()
     let mut k = Walk(
         at: ir.empty_list(),
-        idom: pr_idoms(f, n),
+        idom: split_idoms(f, n),
         left: list.with_capacity(n),
         seen: ir.empty_list(),
     )
@@ -320,6 +322,7 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
     let mut calls: Map[(u64, u64, u64), (u64, u64, bool)] = map.new()
     // The blocks the first branch on a condition leads to.
     let mut branches: Map[u64, (u64, u64)] = map.new()
+    let mut facts = no_facts(w)
     let mut any = false
     for t in f.order {
         let mut held = entering(w, f, s, mut k, t)
@@ -330,6 +333,24 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
             }
             let mut found = PR_NONE
             let mut result = PR_NONE
+            learn(w, s, to, mut facts, i)
+            if never_fails(w, f, k.idom, s, to, facts, w.insts[i], t) {
+                w.insts[i] = unchecked(w.insts[i])
+                any = true
+            }
+            if let ir.Compare(result: r, ..) = w.insts[i] {
+                let holds = decided(w, f, k.idom, s, to, facts, w.insts[i], t)
+                if holds != None {
+                    let bits = if holds == Some(true) {
+                        1u64
+                    } else {
+                        0
+                    }
+                    w.insts[i] = ir.Const(result: r, bits: bits)
+                    learn(w, s, to, mut facts, i)
+                    any = true
+                }
+            }
             match w.insts[i] {
                 ir.Const(result: r, bits: bits) => {
                     s.root[ir.value_name(r)] = PR_NONE
@@ -368,10 +389,37 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
                                 number_of(s, constants, to, l),
                                 number_of(s, constants, to, x),
                             )
-                            if let Some(e) = ir.map_get(binary, key) && pr_reaches(k.idom, e, t) {
+                            if let Some(e) = ir.map_get(binary, key) && reaches(k.idom, e, t) {
                                 found = pr_first(e)
                             } else {
                                 ir.map_insert(mut binary, key, (result, t, clean))
+                            }
+                        }
+                    }
+                }
+                // A checked operation takes only what a checked one computed.
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: Some(_)) => {
+                    result = ir.value_name(r)
+                    let key = (
+                        op,
+                        ty,
+                        number_of(s, constants, to, l),
+                        number_of(s, constants, to, x),
+                    )
+                    if let Some(
+                        e,
+                    ) = ir.map_get(
+                        binary,
+                        key,
+                    ) && facts.exact[pr_first(e)] && reaches(k.idom, e, t) {
+                        found = pr_first(e)
+                    } else {
+                        ir.map_insert(mut binary, key, (result, t, false))
+                        if let Some((root, offset)) = sum_of(s, op, ty, l, x) {
+                            s.root[result] = root
+                            s.offset[result] = offset
+                            if ir.map_get(sums, (root, offset)) == None {
+                                ir.map_insert(mut sums, (root, offset), (result, t, false))
                             }
                         }
                     }
@@ -384,7 +432,7 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
                         number_of(s, constants, to, l),
                         number_of(s, constants, to, x),
                     )
-                    if let Some(e) = ir.map_get(compare, key) && pr_reaches(k.idom, e, t) {
+                    if let Some(e) = ir.map_get(compare, key) && reaches(k.idom, e, t) {
                         found = pr_first(e)
                     } else {
                         ir.map_insert(mut compare, key, (result, t, clean))
@@ -448,7 +496,7 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
                     }
                     let key = (which, operand[0], operand[1])
                     result = ir.value_name(w.pool[int.widen(row.results.start)])
-                    if let Some(e) = ir.map_get(calls, key) && pr_reaches(k.idom, e, t) {
+                    if let Some(e) = ir.map_get(calls, key) && reaches(k.idom, e, t) {
                         found = pr_first(e)
                     } else {
                         ir.map_insert(mut calls, key, (result, t, clean))
@@ -467,6 +515,17 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
         k.left[t] = take held
         if let ir.Branch(condition: c, yes: y, no: no) = w.blocks[t].term {
             let x = pr_resolve(to, ir.value_name(c))
+            if s.root[x] == PR_NONE {
+                w.blocks[t].term = ir.Jump(
+                    if s.offset[x] == 0 {
+                        no
+                    } else {
+                        y
+                    },
+                )
+                any = true
+                continue
+            }
             let taken: u64 = int.widen(w.edges[int.widen(y.id)].target.id)
             let other: u64 = int.widen(w.edges[int.widen(no.id)].target.id)
             if let Some((yes, not)) = ir.map_get(branches, x) {
@@ -488,9 +547,61 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
     any
 }
 
+// Dominators of the start `2 * t` and the end `2 * t + 1` of every block, a failure
+// leaving from the start.
+fn split_idoms(f: PrFlow, n: u64) -> List[u64] {
+    let mut order: List[u64] = list.with_capacity(list.len(f.order) * 2)
+    for t in f.order {
+        ir.push(mut order, t * 2)
+        ir.push(mut order, t * 2 + 1)
+    }
+    let mut preds: List[List[u64]] = list.with_capacity(n * 2)
+    for t in 0u64 .. n {
+        let mut from: List[u64] = list.with_capacity(list.len(f.preds[t]))
+        for p in f.preds[t] {
+            ir.push(
+                mut from,
+                if f.exc[t] {
+                    p * 2
+                } else {
+                    p * 2 + 1
+                },
+            )
+        }
+        ir.push(mut preds, take from)
+        ir.push(mut preds, [t * 2])
+    }
+    pr_idoms_of(order, preds, n * 2)
+}
+
+// An earlier result in the block, or one computed on every way to it. A result is clean
+// when nothing before it in its block can fail.
+fn reaches(idom: List[u64], seen: (u64, u64, bool), t: u64) -> bool {
+    let (_, block, clean) = seen
+    let node = if clean {
+        block * 2
+    } else {
+        block * 2 + 1
+    }
+    block == t || pr_dominates(idom, node, t * 2)
+}
+
 // Whether block `t` is only reached through the one edge into block `d`.
 fn only_way(f: PrFlow, idom: List[u64], d: u64, t: u64) -> bool {
-    list.len(f.preds[d]) == 1 && pr_dominates(idom, d, t)
+    list.len(f.preds[d]) == 1 && pr_dominates(idom, d * 2, t * 2)
+}
+
+// The same arithmetic with nothing to check, on whole words.
+fn unchecked(inst: ir.Inst) -> ir.Inst {
+    let ir.Binary(op: op, ty: ty, result: r, left: l, right: x, ..) = inst else {
+        return inst
+    }
+    let word = if op == ir.Shl || op == ir.Shr {
+        ty
+    } else {
+        ir.I64
+    }
+    ir.Binary(op: op, ty: word, result: r, left: l, right: x, fail: None)
 }
 
 // The name every value equal to `v` shares.
@@ -540,7 +651,7 @@ fn same_sum(
     if offset == 0 && root < list.len(s.root) {
         return root
     }
-    if let Some(e) = ir.map_get(sums, sum) && pr_reaches(idom, e, t) {
+    if let Some(e) = ir.map_get(sums, sum) && reaches(idom, e, t) {
         return pr_first(e)
     }
     ir.map_insert(mut sums, sum, (result, t, clean))
