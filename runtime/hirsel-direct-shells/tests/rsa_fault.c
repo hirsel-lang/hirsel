@@ -452,12 +452,15 @@ static __attribute__((noinline)) Signed sign(const Key *k, Word scheme) {
     memset(r.sig, 0x5a, sizeof r.sig);
     uint8_t *frame = __builtin_frame_address(0), *low = frame - STACK;
     r.ok = rsa_sign(key, scheme, message, sizeof message, r.sig);
+    // A stray store may have hit these.
+    r.touched = r.remains = r.given = false;
     for (int i = 0; i < 512; i++) r.touched = r.touched || r.sig[i] != 0x5a;
     if (!r.ok) {
         uint8_t big_end[512];
         Word n = k->bits / 8;
         reversed(big_end, now.held, n);
-        for (Word at = 0; at < n; at += 32) r.given = r.given || (big_end[at] != 0x5a && memmem(r.sig, sizeof r.sig, big_end + at, 32));
+        // Not zeros or paint, which a misplaced `out` reads and wipes.
+        for (Word at = 0; at < n; at += 32) r.given = r.given || (memcmp(big_end + at, big_end + at + 1, 31) && memmem(r.sig, sizeof r.sig, big_end + at, 32));
         for (Word at = 32; at + 32 <= n; at += n / 4) r.remains = r.remains || memmem(low, frame - low - sizeof r - 2048, now.held + at, 32)
                                                       || memmem(low, frame - low - sizeof r - 2048, big_end + at, 32);
     }

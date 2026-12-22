@@ -53,7 +53,7 @@ static const char *const loose[] = {"composite factor whose signature verifies",
 
 typedef struct {
     Word cases[CATEGORIES], accepted[CATEGORIES], refused[CATEGORIES], rule[CATEGORIES][RULES], loose[CATEGORIES][LOOSE];
-    Word order[2], portable, pss[3], ring_same, ring_only, ring_refused;
+    Word order[2], portable, pss[3], ring_same, ring_only, ring_refused, current;
 } Counts;
 
 enum { PLAIN, LOW, TWOS, FAKE };
@@ -736,7 +736,7 @@ static void header(Key *k, Shape *s) {
 static Word mutate(uint8_t *doc, Word n) {
     // Where the first values start: the two sequences, the versions, n and the lengths.
     static const uint8_t heads[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37};
-    for (int left = 1 + below(3); left > 0; left--) {
+    for (int left = 1 + below(3); left > 0 && n; left--) {
         Word at = below(3) ? below(n) : heads[below(sizeof heads)] % n;
         switch (below(9)) {
         case 0: case 1: case 2: doc[at] ^= 1 << below(8); break;
@@ -768,7 +768,7 @@ static void once(Word ctx, Word index, Counts *c) {
     Shape s = {.at = -1};
     uint8_t doc[DOC];
     int pick;
-    number_of = index;
+    number_of = c->current = index;
     state = seed * 0x100000001b3 ^ index;
     next();
     kind_of = schedule[index % sizeof schedule];
@@ -871,8 +871,9 @@ static void setup(void) {
 static void team(Word workers, void (*job)(Word)) {
     bool ok = true;
     int code;
+    pid_t pids[64], pid;
     for (Word i = 0; i < workers; i++) {
-        pid_t pid = fork();
+        pid = pids[i] = fork();
         assert(pid >= 0);
         if (!pid) {
             setup();
@@ -880,7 +881,11 @@ static void team(Word workers, void (*job)(Word)) {
             _exit(0);
         }
     }
-    while (wait(&code) > 0) ok = ok && code == 0;
+    while ((pid = wait(&code)) > 0) {
+        ok = ok && code == 0;
+        if (WIFSIGNALED(code)) for (Word i = 0; i < workers; i++) if (pids[i] == pid)
+            fprintf(stderr, "RSA fuzz failure: signal %d at seed=%lu case=%lu\n", WTERMSIG(code), seed, shared->counts[i].current);
+    }
     if (!ok) exit(1);
 }
 
