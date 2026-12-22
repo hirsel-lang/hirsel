@@ -3,8 +3,16 @@
 Run from the checkout root with a staged CLI and permission to sample a
 child process. The workload reads its PID from its own proc directory.
 The driver checks CPU samples from attach, a launch with 201 threads and an
-80,000-row function, all eleven readers against a spin capture, a self diff, the HTML view, pprof and folded exports, and
-allocation estimates with a sampling rate of one.
+80,000-row function, ten readers against a spin capture, a self diff, the HTML
+view, pprof and folded exports, and allocation estimates with a sampling rate of
+one. The threaded program also reports one event, so its capture carries the
+timeline check.
+
+Every reader must name the capture that `summary` names: the same image digest,
+build ID, start, sample count and producer. The attach and thread captures must
+carry the SHA-256 of the program that ran. A report fails the gate when it has no
+success status, lacks full symbols or the expected function, counts a lost sample,
+event or allocation record, or has no rows where the workload must leave some.
 
 ```bash
 set -eu

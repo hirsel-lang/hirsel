@@ -1,6 +1,115 @@
 const SPIN: String = "local/app@1/main/spin"
 
-fn samples(doc: std.json.Json) -> bool {
+const SPIN_MAIN: String = "local/app@1/main/main"
+
+const WORKLOAD: String = "local/prof_gate@1/main/workload"
+
+const THREAD_SPIN: String = "thread_spin"
+
+// What every reader of one capture must agree on. An attach capture has no
+// producer session.
+type Capture: key {
+    image: String,
+    build: String,
+    start_ns: u64,
+    samples: u64,
+    producer: Option[(String, u64)]
+}
+
+fn is_hex(text: String) -> bool {
+    for c in string.as_bytes(text) {
+        if !int.is_ascii_hex(c) {
+            return false
+        }
+    }
+    string.byte_len(text) > 0
+}
+
+fn no_loss(quality: std.json.Json, keys: List[String]) -> Result[(), String] {
+    for key in keys {
+        let lost = std.json.u64_field(quality, key) ?=> |_| "missing \(key)"
+        if lost != 0 {
+            return Error("\(key) is \(lost)")
+        }
+    }
+    Ok(())
+}
+
+fn capture_of(quality: std.json.Json) -> Result[Capture, String] {
+    if std.json.u64_field(quality, "hprof_version") != Ok(1) {
+        return Error("capture is not HPROF v1")
+    }
+    let image = std.json.text_field(quality, "image_digest") ?=> |_| "missing image digest"
+    let build = std.json.text_field(quality, "build_id") ?=> |_| "missing build ID"
+    if string.byte_len(image) != 64 || !is_hex(image) || !is_hex(build) {
+        return Error("malformed image digest or build ID")
+    }
+    if std.json.text_field(quality, "symbol_tier") != Ok("full_dwarf") {
+        return Error("missing full symbols")
+    }
+    let samples = std.json.u64_field(quality, "samples_total") ?=> |_| "missing sample count"
+    if samples == 0 {
+        return Error("empty capture")
+    }
+    no_loss(quality, ["samples_lost"])?
+    if std.json.u64_field(quality, "memory_enabled") != Ok(0) {
+        no_loss(quality, ["mem_records_lost", "mem_state_lost"])?
+    }
+    let mode = std.json.text_field(quality, "capture_mode") ?=> |_| "missing capture mode"
+    let producer = if mode == "attach" {
+        None
+    } else {
+        no_loss(quality, ["producer_rejected", "producer_late", "producer_evicted"])?
+        let session = std.json.text_field(quality, "producer_session")
+            ?=> |_| "missing producer session"
+        if string.byte_len(session) != 32 || !is_hex(session) {
+            return Error("malformed producer session")
+        }
+        let pid = std.json.u64_field(quality, "producer_pid") ?=> |_| "missing producer PID"
+        Some((take session, pid))
+    }
+    Ok(Capture(
+        image: take image,
+        build: take build,
+        start_ns: std.json.u64_field(quality, "start_ns") ?=> |_| "missing capture start",
+        samples: samples,
+        producer: take producer,
+    ))
+}
+
+fn report_of[in a](
+    doc: std.json.Json in a,
+    command: String,
+) -> Result[View[std.json.Json], String] in doc {
+    if std.json.text_field(doc, "exit_class") != Ok("ok") {
+        return Error("\(command) failed")
+    }
+    Ok(std.json.object_field(doc, "result") ?=> |_| "no report for \(command)")
+}
+
+fn identify(text: String) -> Result[Capture, String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "summary: invalid JSON"
+        let report = report_of(doc, "summary")?
+        capture_of(std.json.object_field(report, "quality") ?=> |_| "missing quality")
+    }
+}
+
+fn check_image(from: Capture, image: Bytes) -> Result[(), String] {
+    if std.sha256.hex(image) != from.image {
+        return Error("capture names another image")
+    }
+    Ok(())
+}
+
+fn text_is(doc: std.json.Json, key: String, want: String) -> bool {
+    match std.json.text_field(doc, key) {
+        Ok(found) => found == want,
+        Error(_) => false,
+    }
+}
+
+fn samples(doc: std.json.Json, function: String) -> bool {
     let Ok(hotspots) = std.json.object_field(doc, "hotspots") else {
         return false
     }
@@ -13,7 +122,9 @@ fn samples(doc: std.json.Json) -> bool {
         let Ok(count) = std.json.u64_field(row, "sample_count") else {
             return false
         }
-        total += count
+        if text_is(row, "function", function) {
+            total += count
+        }
     }
     total > 0
 }
@@ -61,18 +172,132 @@ fn folded(text: String) -> Option[u64] {
     Some(total)
 }
 
-// The 200 threads that threads.c starts, and its first.
-fn every_thread(doc: std.json.Json) -> bool {
+fn table_rows(doc: std.json.Json, name: String) -> Option[u64] {
     let Ok(tables) = std.json.array_field(doc, "tables") else {
-        return false
+        return None
     }
-    for i in 0u64 .. option.unwrap(std.json.array_len(tables)) {
-        let table = option.unwrap(std.json.array_get(tables, i))
-        if std.json.text_field(table, "name") == Ok("thread") {
-            return std.json.u64_field(table, "rows") == Ok(201)
+    for i in 0u64 .. std.json.array_len(tables)? {
+        let table = std.json.array_get(tables, i)?
+        if text_is(table, "name", name) {
+            return result.ok(std.json.u64_field(table, "rows"))
         }
     }
-    false
+    None
+}
+
+fn row_count(doc: std.json.Json, table: String) -> Option[u64] {
+    let Ok(found) = std.json.object_field(doc, table) else {
+        return None
+    }
+    let Ok(rows) = std.json.array_field(found, "rows") else {
+        return None
+    }
+    std.json.array_len(rows)
+}
+
+fn cpu_observations(doc: std.json.Json) -> Option[u64] {
+    let Ok(table) = std.json.object_field(doc, "resource_totals") else {
+        return None
+    }
+    let Ok(columns) = std.json.array_field(table, "columns") else {
+        return None
+    }
+    let Ok(rows) = std.json.array_field(table, "rows") else {
+        return None
+    }
+    let kind = column(columns, "resource")?
+    let observations = column(columns, "observations")?
+    for i in 0u64 .. std.json.array_len(rows)? {
+        let row = std.json.array_get(rows, i)?
+        if std.json.as_text(std.json.array_get(row, kind)?)? == "cpu" {
+            return std.json.as_u64(std.json.array_get(row, observations)?)
+        }
+    }
+    None
+}
+
+fn related(doc: std.json.Json, function: String) -> Option[u64] {
+    let Ok(columns) = std.json.array_field(doc, "columns") else {
+        return None
+    }
+    let Ok(rows) = std.json.array_field(doc, "rows") else {
+        return None
+    }
+    let name = column(columns, "def_path")?
+    let count = column(columns, "sample_count")?
+    for i in 0u64 .. std.json.array_len(rows)? {
+        let row = std.json.array_get(rows, i)?
+        if std.json.as_text(std.json.array_get(row, name)?)? == function {
+            return std.json.as_u64(std.json.array_get(row, count)?)
+        }
+    }
+    None
+}
+
+fn annotated(doc: std.json.Json) -> Option[u64] {
+    let Ok(rows) = std.json.array_field(doc, "rows") else {
+        return None
+    }
+    let mut total = 0u64
+    for i in 0u64 .. std.json.array_len(rows)? {
+        let Ok(cpu) = std.json.array_field(std.json.array_get(rows, i)?, "cpu") else {
+            return None
+        }
+        for j in 0u64 .. std.json.array_len(cpu)? {
+            let Ok(count) = std.json.u64_field(std.json.array_get(cpu, j)?, "sample_count") else {
+                return None
+            }
+            total += count
+        }
+    }
+    Some(total)
+}
+
+fn number(doc: std.json.Json, key: String) -> Option[u64] {
+    let Ok(text) = std.json.text_field(doc, key) else {
+        return None
+    }
+    let parsed: Result[u64, ParseError] = int.parse(text)
+    result.ok(parsed)
+}
+
+fn check_timeline(report: std.json.Json, from: Capture) -> Result[(), String] {
+    let Some((session, pid)) = from.producer else {
+        return Error("timeline capture has no producer session")
+    }
+    if !text_is(report, "session", session)
+        || number(report, "pid") != Some(pid)
+        || number(report, "start_ns") != Some(from.start_ns) {
+        return Error("timeline names another capture")
+    }
+    let coverage = std.json.object_field(report, "coverage") ?=> |_| "missing timeline coverage"
+    for key in ["samples_lost", "producer_rejected", "producer_late", "producer_evicted"] {
+        if number(coverage, key) != Some(0) {
+            return Error("timeline \(key) is missing or nonzero")
+        }
+    }
+    let events = std.json.array_field(report, "events") ?=> |_| "no timeline events"
+    let n = option.unwrap(std.json.array_len(events))
+    if n == 0 {
+        return Error("empty timeline events")
+    }
+    for i in 0u64 .. n {
+        let event = option.unwrap(std.json.array_get(events, i))
+        let Some(start) = number(event, "start_ns") else {
+            return Error("timeline event has no start")
+        }
+        let Some(end) = number(event, "end_ns") else {
+            return Error("timeline event never ended")
+        }
+        if start < from.start_ns || end <= start {
+            return Error("timeline event lies outside the capture")
+        }
+    }
+    let samples = std.json.array_field(report, "samples") ?=> |_| "no timeline samples"
+    if std.json.array_len(samples) == Some(0) {
+        return Error("empty timeline samples")
+    }
+    Ok(())
 }
 
 fn unchanged(doc: std.json.Json) -> bool {
@@ -131,33 +356,64 @@ fn exact_allocations(doc: std.json.Json) -> Option[u64] {
     Some(n)
 }
 
-fn check_report(command: String, text: String) -> Result[u64, String] {
+fn check_report(command: String, text: String, from: Capture) -> Result[u64, String] {
     region r {
         let doc = std.json.parse(r, text) ?=> |_| "\(command): invalid JSON"
-        if option.is_some(std.json.field(doc, "exit_class"))
-            && std.json.text_field(doc, "exit_class") != Ok("ok") {
-            return Error("\(command) failed")
-        }
-        let report = std.json.object_field(doc, "result") ?=> |_| "no report for \(command)"
+        let report = report_of(doc, command)?
         if command == "timeline" {
-            let _ = std.json.array_field(report, "events") ?=> |_| "no timeline events"
+            check_timeline(report, from)?
             return Ok(0)
+        }
+        let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+        if capture_of(quality)? != from {
+            return Error("\(command) names another capture")
         }
         let data = std.json.object_field(report, "result") ?=> |_| "no data for \(command)"
         match command {
-            "attach" => if !samples(data) {
+            "attach" => if !samples(data, WORKLOAD) {
                 return Error("no attached CPU samples")
             },
-            "threads" => if !every_thread(data) {
+            // The 200 threads that threads.c starts, and its first.
+            "threads" => if table_rows(data, "thread") != Some(201) {
                 return Error("missing threads")
             },
+            "thread-summary" => if !samples(data, THREAD_SPIN) {
+                return Error("no samples in the thread function")
+            },
             "summary" => {
-                let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
                 let pct = std.json.f64_field(quality, "profiler_cpu_pct")
                     ?=> |_| "missing CPU share"
                 if float.lt(pct, 0.0) || float.ge(pct, 25.0) {
                     return Error("profiler CPU outside [0,25)")
                 }
+            },
+            "schema" => if table_rows(data, "cpu_sample") != Some(from.samples) {
+                return Error("schema sample count differs")
+            },
+            "stages" => if cpu_observations(data) != Some(from.samples) {
+                return Error("stages sample count differs")
+            },
+            // Spin runs no task and no Unit.
+            "tail" => if std.json.u64_field(data, "completed") != Ok(0)
+                || row_count(data, "io_sites") != Some(0) {
+                return Error("tail reports work that spin never ran")
+            },
+            "units" => if row_count(data, "units") != Some(0) {
+                return Error("units reports work that spin never ran")
+            },
+            "losses" => for table in ["ledger", "gaps"] {
+                if row_count(data, table) != Some(0) {
+                    return Error("\(table) is missing or reports loss")
+                }
+            },
+            "annotate" => if option.unwrap_or(annotated(data), 0) == 0 {
+                return Error("no annotated samples")
+            },
+            "callers" => if option.unwrap_or(related(data, SPIN_MAIN), 0) == 0 {
+                return Error("missing caller of spin")
+            },
+            "callees" => if option.unwrap_or(related(data, SPIN), 0) == 0 {
+                return Error("missing callee spin")
             },
             "top" => {
                 let Some(leaf) = top(data) else {
@@ -165,17 +421,21 @@ fn check_report(command: String, text: String) -> Result[u64, String] {
                 }
                 return Ok(leaf)
             },
-            "diff" => if !unchanged(data) {
-                return Error("nonzero self diff")
-            },
-            "peak-mem" => {
-                let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
-                if std.json.u64_field(quality, "host.prof.mem_rate") != Ok(1)
-                    || exact_allocations(data) == None {
-                    return Error("rate-one estimates differ from observations")
+            "diff" => {
+                let head = std.json.object_field(data, "head_quality")
+                    ?=> |_| "missing head quality"
+                if capture_of(head)? != from {
+                    return Error("diff head names another capture")
+                }
+                if !unchanged(data) {
+                    return Error("nonzero self diff")
                 }
             },
-            _ => (),
+            "peak-mem" => if std.json.u64_field(quality, "host.prof.mem_rate") != Ok(1)
+                || exact_allocations(data) == None {
+                return Error("rate-one estimates differ from observations")
+            },
+            _ => return Error("no check for \(command)"),
         }
         Ok(0)
     }
