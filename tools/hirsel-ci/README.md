@@ -214,7 +214,7 @@ workflow's generated YAML, in registry order, and by no other workflow;
 |---|---|
 | lint | Graph resolution and Git whitespace checks against the base |
 | style | Native data formatting of tracked package manifests. Run `fmt` separately for source and signatures. |
-| attribution | Author and committer must match the base author. Reject coauthor and generated attribution markers. CI uses the PR head, with the trusted base SHA as its comparison point. |
+| attribution | Author and committer must match the base author. Reject coauthor and generated attribution markers. On GitHub's test merge of a pull request, the range ends at the PR head. |
 | file-size | Tracked files up to 512 KiB with named exceptions, 2,000 Hirsel lines or 1,000 other source lines, and the repository's existing explicit caps |
 | repo-hygiene | Tracked text files name no private home or workspace path, private repository, internal host or tailnet domain. A Python call or dict that sets `XDG_STATE_HOME` also sets `XDG_CACHE_HOME`, and a subscript assignment of it passes the caller's own through. |
 | manifest-pin | Canonical lowercase SHA-256 roots and package identity against tracked workspace and test locks. Reports pins needing offline resolution. |
@@ -230,7 +230,21 @@ workflow's generated YAML, in registry order, and by no other workflow;
 | doc-refs | Repository paths, line numbers, Markdown links and anchors, onboarding release pins and Hirsel CLI names in documentation resolve |
 | doc-registry | `docs/gated-documents.txt` names tracked files, known gates and byte caps, and every Markdown file with a Hirsel fence is registered or exempt |
 | agent-docs | Commands and options taught in Markdown exist in `hirsel help --json` from the policy's CLI. Fences carry a language tag, stale phrases stay out, and agent documents stay within their byte budgets. |
-| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `linux-ci` runs the documentation gates and this gate, and `darwin-antirot` runs `darwin-archive`. The other nine (`lint`, `style`, `attribution`, `file-size`, `repo-hygiene`, `manifest-pin`, `std-api-index`, `metadata`, `perf-smoke`) have no workflow home; run them by hand. |
+| workflow-gates | Each tracked workflow's `native-ci gate` lists name exactly the registry gates homed in that workflow, in registry order. `darwin-antirot` runs `darwin-archive` and `linux-ci` runs the rest, except the two below. |
+
+Two gates have no workflow home because the tree does not pass them:
+
+* `file-size`: compiler, Runner, Store, std and platform sources exceed the
+  line limit without a cap in
+  [file_length_ratchet.json](data/file_length_ratchet.json), and the HMAC and
+  KDA-HKDF vector files under `core/core/tests/vectors/` exceed 512 KiB. It can
+  move to `linux-ci` once those sources are split and the vectors are trimmed
+  or named in [sizes.hirsel](sizes.hirsel).
+* `repo-hygiene`: the timing lease in `deploy/box-lease/` and
+  `tools/perf/cli/boxlease.hirsel` names the perf hosts' absolute lock path, and
+  its README and tests name a perf host. It can move to `linux-ci` once the lease
+  takes the lock directory from the installed unit and those examples use
+  invented hosts.
 
 ## Runtime archive and bootstrap seed
 
