@@ -1142,6 +1142,83 @@
     mov x1, #5
     ret
 
+.section .text.wall_ms,"ax"
+    stp x29, x30, [sp, #-16]!
+    sub sp, sp, #16
+    mov w0, #0                      // CLOCK_REALTIME
+    mov x1, sp
+    bl clock_gettime
+    cbnz w0, .Lwall_error
+    ldp x0, x1, [sp]
+    movz x12, #0x4240
+    movk x12, #15, lsl #16
+    udiv x1, x1, x12
+    mov x12, #1000
+    madd x0, x0, x12, x1
+    add sp, sp, #16
+    ldp x29, x30, [sp], #16
+    finish
+.Lwall_error:
+    add sp, sp, #16
+    ldp x29, x30, [sp], #16
+    mov x0, #0
+    mov x1, #5
+    ret
+
+// env_raw(stack) maps a List[Bytes] over the environment strings, which Darwin places
+// after the argument pointers. env_release_raw unmaps it.
+.section .text.env_raw,"ax"
+    stp x29, x30, [sp, #-16]!
+    ldp x9, x10, [x0]
+    add x19, x10, x9, lsl #3
+    add x19, x19, #8
+    mov x20, #0
+1:  ldr x11, [x19, x20, lsl #3]
+    cbz x11, 2f
+    add x20, x20, #1
+    b 1b
+2:  lsl x1, x20, #5
+    add x1, x1, #24
+    mov x0, #0
+    mov w2, #3                      // PROT_READ | PROT_WRITE
+    mov w3, #0x1002                 // MAP_PRIVATE | MAP_ANON
+    mov w4, #-1
+    mov x5, #0
+    bl mmap
+    cmn x0, #1
+    b.eq 6f
+    add x11, x0, #24
+    stp x11, x20, [x0]
+    str x20, [x0, #16]
+    add x12, x11, x20, lsl #3
+3:  cbz x20, 5f
+    str x12, [x11], #8
+    ldr x13, [x19], #8
+    mov x14, x13
+4:  ldrb w15, [x14], #1
+    cbnz w15, 4b
+    sub x14, x14, x13
+    sub x14, x14, #1
+    stp x13, x14, [x12]
+    str x14, [x12, #16]
+    add x12, x12, #24
+    sub x20, x20, #1
+    b 3b
+5:  ldp x29, x30, [sp], #16
+    finish
+6:  ldp x29, x30, [sp], #16
+    mov x1, #7
+    ret
+
+.section .text.env_release_raw,"ax"
+    stp x29, x30, [sp, #-16]!
+    ldr x1, [x0, #8]
+    lsl x1, x1, #5
+    add x1, x1, #24
+    bl munmap
+    ldp x29, x30, [sp], #16
+    finish
+
 .section .text.wait_until,"ax"
     stp x29, x30, [sp, #-16]!
     sub sp, sp, #16
@@ -2028,12 +2105,12 @@
     b.lo .Lde_denied
     strb wzr, [sp, x6]
 .Lde_open:
-    // O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH = 0x21101100
+    // O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH = 0x21101000
     sub sp, sp, #16
     str xzr, [sp]
     mov w0, w19
     add x1, sp, #16
-    movz w2, #0x1100
+    movz w2, #0x1000
     movk w2, #0x2110, lsl #16
     bl openat
     add sp, sp, #16

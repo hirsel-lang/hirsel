@@ -3,6 +3,9 @@ extern fn closedir(stream: u64) -> i32 noalloc
 extern fn readdir_r(stream: u64, buf: u64, out: u64) -> i32 noalloc
 extern fn fstatat(fd: i32, name: u64, buf: u64, flags: i32) -> i32 noalloc
 extern fn renameat(from: i32, a: u64, to: i32, b: u64) -> i32 noalloc
+extern fn renameatx_np(from: i32, a: u64, to: i32, b: u64, flags: u32) -> i32 noalloc
+extern fn mkdirat(d: i32, path: u64, mode: u32) -> i32 noalloc
+extern fn getpid() -> i32 noalloc
 extern fn flock(fd: i32, op: i32) -> i32 noalloc
 extern fn pread(fd: i32, data: u64, n: u64, offset: i64) -> i64 noalloc
 extern fn mkdtemp(path: u64) -> u64 noalloc
@@ -248,7 +251,7 @@ fn open_parent(fd: u64, name: u64) -> u64 noalloc {
 
 @private_kernel
 fn open_directory(fd: u64, name: u64) -> u64 noalloc {
-    io_status(status(c.openat(rt.i32(fd), name, 0x21101100i32, 0u32)))
+    io_status(status(c.openat(rt.i32(fd), name, 0x21101000i32, 0u32)))
 }
 
 @private_kernel
@@ -321,4 +324,146 @@ pub fn hirsel_core_file_read_at(file: u64, at: u64, buf: u64) -> Reply noalloc {
         if !failed(rc) { rt.store64(buf + 8, n + rc) }
         scalar(rc)
     }
+}
+
+// The kind bits of a name whose links are not followed, or an error.
+@private_kernel
+fn name_kind(fd: u64, name: u64) -> u64 noalloc {
+    let s = rt.stack_alloc(144, 8)
+    let rc = io_status(status(c.fstatat(rt.i32(fd), name, s, 32i32)))
+    if rc == 0 { rt.load16(s + 4) & 0xf000 } else { rc }
+}
+
+@private_kernel
+fn path_beneath(root: u64, path: u64) -> bool noalloc {
+    let n = rt.load64(root + 8)
+    if rt.load64(path + 8) <= n { false } else {
+        let a = rt.load64(root)
+        let b = rt.load64(path)
+        let mut i = 0
+        while i < n && rt.load8(a + i) == rt.load8(b + i) { i = i + 1 }
+        i == n && rt.load8(b + n) == 47
+    }
+}
+
+@private_kernel
+fn move_directory(from: u64, a: u64, dir: u64, b: u64) -> u64 noalloc {
+    let to = path_parent(dir, b)
+    if failed(to) { to } else {
+        let kind = name_kind(to, rt.load64(b))
+        let mut rc = kind
+        if kind == 0 - 2 {
+            rc = io_status(status(c.renameatx_np(rt.i32(from), a, rt.i32(to), rt.load64(b), 4u32)))
+            if rc == 0 - 22 { rc = 0 - 13 }
+        } else if !failed(kind) { rc = if kind == 0xa000 { 0 - 13 } else { 0 - 17 } }
+        release_parent(dir, to)
+        rc
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_dir_rename(dir: u64, src: u64, dst: u64) -> Reply noalloc {
+    let a = rt.stack_alloc(4104, 8)
+    let b = rt.stack_alloc(4104, 8)
+    let mut rc = writable_path(dir, src, a)
+    if rc == 0 { rc = writable_path(dir, dst, b) }
+    if rc == 0 {
+        let from = path_parent(dir, a)
+        rc = from
+        if !failed(from) {
+            let kind = name_kind(from, rt.load64(a))
+            if failed(kind) { rc = kind } else if kind != 0x4000 || path_beneath(src, dst) {
+                rc = 0 - 13
+            } else { rc = move_directory(from, rt.load64(a), dir, b) }
+            release_parent(dir, from)
+        }
+    }
+    scalar(rc)
+}
+
+@private_kernel
+pub fn hirsel_core_dir_mkdir(dir: u64, path: u64) -> Reply noalloc {
+    let buf = rt.stack_alloc(4104, 8)
+    let fd = writable_parent(dir, path, buf)
+    if failed(fd) { scalar(fd) } else {
+        let rc = io_status(status(c.mkdirat(rt.i32(fd), rt.load64(buf), 448u32)))
+        release_parent(dir, fd)
+        scalar(rc)
+    }
+}
+
+@private_kernel
+fn hex(dst: u64, number: u64) -> u64 noalloc {
+    let mut n = 1
+    let mut rest = number >> 4
+    while rest != 0 {
+        n = n + 1
+        rest = rest >> 4
+    }
+    rest = number
+    let mut p = dst + n
+    while p != dst {
+        p = p - 1
+        let digit = rest & 15
+        rt.store8(p, if digit < 10 { 48 + digit } else { 87 + digit })
+        rest = rest >> 4
+    }
+    dst + n
+}
+
+// The prefix must stay one component, so a name opened beneath the Dir cannot leave it.
+@private_kernel
+fn temp_prefix(dir: u64, name: u64, buf: u64) -> u64 noalloc {
+    let n = rt.load64(name + 8)
+    if (dir & 0x100000000) != 0 { 0 - 13 } else if n >= 4064 { 0 - 36 } else {
+        rt.copy(buf, rt.load64(name), n)
+        let mut i = 0
+        while i < n && rt.load8(buf + i) != 0 && rt.load8(buf + i) != 47 { i = i + 1 }
+        if i == n { 0 } else { 0 - 13 }
+    }
+}
+
+@private_kernel
+fn create_temp(fd: u64, name: u64, file: bool) -> u64 noalloc {
+    if file { io_status(status(c.openat(rt.i32(fd), name, 0x21000a01i32, 384u32))) } else {
+        io_status(status(c.mkdirat(rt.i32(fd), name, 448u32)))
+    }
+}
+
+@private_kernel
+pub fn hirsel_core_dir_mktemp(dir: u64, name: u64, file: u64) -> Reply noalloc {
+    let buf = rt.stack_alloc(4104, 8)
+    let t = rt.stack_alloc(16, 8)
+    let fd = dir & 0xffffffff
+    let mut rc = temp_prefix(dir, name, buf)
+    if rc == 0 { rc = status(c.clock_gettime(6i32, t)) }
+    if rc == 0 {
+        let len = rt.load64(name + 8)
+        let suffix = buf + len
+        rt.store8(suffix, 104)
+        let separator = hex(suffix + 1, rt.u64(c.getpid()))
+        rt.store8(separator, 120)
+        let mut serial = rt.load64(t) * 1000000000 + rt.load64(t + 8)
+        let mut end = 0
+        let mut left = 128
+        rc = 0 - 17
+        while rc == 0 - 17 && left != 0 {
+            end = hex(separator + 1, serial)
+            rt.store8(end, 0)
+            rc = create_temp(fd, buf, file != 0)
+            serial = serial + 1
+            left = left - 1
+        }
+        if rc == 0 - 17 { rc = 0 - 11 } else if !failed(rc) {
+            if file != 0 { rc = rc | 0x200000000 } else {
+                rc = open_directory(fd, buf)
+                if failed(rc) { let removed = unlink_name(fd, buf, true) }
+            }
+        }
+        if !failed(rc) {
+            rt.copy(rt.load64(name) + len, suffix, end - suffix)
+            rt.store64(name + 8, len + (end - suffix))
+        }
+    }
+    scalar(rc)
 }
