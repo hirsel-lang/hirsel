@@ -49,7 +49,8 @@ type Limits {
     region: List[u64],
     cost: List[u64],
     arg: List[u64],
-    opaque: bool
+    opaque: bool,
+    worth: Worth
 }
 
 // Native selection can hold eleven simultaneous words before spilling.
@@ -62,11 +63,13 @@ fn register_limits(b: ir.Body, mut f: frame.Frame, internal: bool) -> Limits {
         cost: ir.empty_list(),
         arg: ir.empty_list(),
         opaque: false,
+        worth: Worth(runtime: ir.empty_list(), across: ir.empty_list()),
     )
     if !internal {
         return take m
     }
     m.across = frame.native_homes(b, mut f, true)
+    m.worth = register_worth(b, f)
     let names = list.len(f.homes)
     ir.fill(mut m.region, names, 0)
     ir.fill(mut m.cost, names, 0)
@@ -164,8 +167,11 @@ fn is_direct(callee: ir.Callee) -> bool {
 }
 
 fn available(m: Limits, x: u64, r: u8) -> bool {
-    if !list.is_empty(m.across) && m.across[x] {
-        return machine.preserved(r)
+    if !list.is_empty(m.across) && m.across[x] && !machine.preserved(r) {
+        return !list.is_empty(m.worth.across)
+            && m.worth.across[x] != 0
+            && r != machine.RDX
+            && r != machine.R11
     }
     if !list.is_empty(m.region) && (r == machine.RDX || r == machine.R11) {
         return m.region[x] != 0 && m.region[x] != NO_SPILL
@@ -295,10 +301,17 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
     let task_regs = frame.has_task_guard(b)
     let mut required: List[u64] = ir.empty_list()
     ir.fill(mut required, live.words, 0)
+    // The frame word of each name that calls take out of its register.
+    let mut words: List[u64] = ir.empty_list()
+    ir.fill(mut words, live.names, 0)
     let mut row = 0u64
+    let mut at = 0u64
     for k in 0u64 .. list.len(b.insts) {
         let mut direct = false
         let mut results = ir.Range(start: 0, len: 0)
+        while at < list.len(h.saves) && h.saves[at].inst < k {
+            at += 1
+        }
         match b.insts[k] {
             ir.Tick(..) => if b.task_base == 0 {
                 continue
@@ -331,16 +344,21 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
                     bits = bits & ~(1u64 << ir.narrow(x % 64))
                 }
             }
-            if direct {
-                while bits != 0 {
-                    let x = w * 64 + int.widen(int.trailing_zeros(bits))
-                    if let machine.Reg(r) = h.locs[x] && !machine.preserved(r) {
+            if !direct {
+                required[w] = required[w] | bits
+            }
+            while bits != 0 {
+                let x = w * 64 + int.widen(int.trailing_zeros(bits))
+                if let machine.Reg(r) = h.locs[x] && !(direct && machine.preserved(r)) {
+                    let Some(slot) = saved_at(h.saves, at, k, x) else {
                         return false
                     }
-                    bits = bits & (bits - 1)
+                    if words[x] != 0 && words[x] != slot {
+                        return false
+                    }
+                    words[x] = slot
                 }
-            } else {
-                required[w] = required[w] | bits
+                bits = bits & (bits - 1)
             }
         }
     }
@@ -349,9 +367,15 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
     let mut ordered = true
     for x in 0u64 .. live.names {
         if liveness.has(required, 0, x) {
-            ordered = ordered && h.locs[x] == machine.Slot(offset)
+            ordered = ordered
+                && match h.locs[x] {
+                    machine.Slot(off) => off == offset,
+                    machine.Reg(_) => words[x] == offset,
+                }
             ir.push(mut captured, x)
             offset += 8
+        } else if words[x] != 0 {
+            return false
         } else if let machine.Slot(
             off,
         ) = h.locs[x] && (off <= h.status || off >= h.frame || off % 8 != 0) {

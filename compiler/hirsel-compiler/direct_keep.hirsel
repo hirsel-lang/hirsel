@@ -1,0 +1,307 @@
+// A runtime routine preserves no register, so a value live across a call to one needs a
+// frame word there. It can still hold a register between those calls: its word is written
+// before each call that destroys the register and read back after it.
+
+// `name` lives in a register that call `inst` destroys, and in frame word `slot` meanwhile.
+pub type Save {
+    inst: u64,
+    name: u64,
+    slot: u64
+}
+
+const ONCE: u64 = 65536
+
+const TURNS: u64 = 8
+
+const OFTEN: u64 = 1u64 << 40
+
+// Whether every way on from each block ends in a failure.
+fn failing_blocks(b: ir.Body) -> List[bool] {
+    let n = list.len(b.blocks)
+    let mut cold: List[bool] = ir.empty_list()
+    ir.fill(mut cold, n, false)
+    let mut out: List[u64] = ir.empty_list()
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut t = n
+        while t > 0 {
+            t -= 1
+            if cold[t] {
+                continue
+            }
+            let mut fails = match b.blocks[t].term {
+                ir.Unreachable | ir.Propagate | ir.Raise(..) => true,
+                ir.Return(..) => false,
+                _ => {
+                    ir.clear(mut out)
+                    ir.successors(b, t, mut out)
+                    let mut every = true
+                    for s in out {
+                        every = every && cold[s]
+                    }
+                    every
+                }
+            }
+            if fails {
+                cold[t] = true
+                changed = true
+            }
+        }
+    }
+    cold
+}
+
+// How often each block runs, where a call of the function is `ONCE`: a loop turns `TURNS`
+// times, the other ways on from a block are alike, and a way that fails is never taken.
+fn block_weights(b: ir.Body) -> List[u64] {
+    let n = list.len(b.blocks)
+    let depth = loop_depths(b)
+    let cold = failing_blocks(b)
+    let mut weight: List[u64] = ir.empty_list()
+    ir.fill(mut weight, n, 0)
+    let mut head: List[bool] = ir.empty_list()
+    ir.fill(mut head, n, false)
+    let mut out: List[u64] = ir.empty_list()
+    for t in 0u64 .. n {
+        ir.clear(mut out)
+        ir.successors(b, t, mut out)
+        for s in out {
+            if s <= t {
+                head[s] = true
+            }
+        }
+    }
+    weight[0] = ONCE
+    for t in 0u64 .. n {
+        if head[t] && weight[t] < OFTEN {
+            weight[t] = weight[t] * TURNS
+        }
+        ir.clear(mut out)
+        ir.successors(b, t, mut out)
+        let mut ways = 0u64
+        for s in out {
+            if !cold[s] && depth[s] >= depth[t] {
+                ways += 1
+            }
+        }
+        for s in out {
+            if cold[s] || s <= t {
+                continue
+            }
+            let mut share = weight[t]
+            if depth[s] >= depth[t] {
+                share = share / ways
+            } else {
+                for _ in depth[s] .. depth[t] {
+                    share = share / TURNS
+                }
+            }
+            if weight[s] < OFTEN {
+                weight[s] += share
+            }
+        }
+    }
+    for t in 0u64 .. n {
+        if weight[t] == 0 {
+            weight[t] = 1
+        }
+    }
+    weight
+}
+
+// What a register saves each name live across a runtime call: a frame access at each use
+// and definition, less a store and a load at each such call. `across` also counts the
+// calls to functions, which destroy only some registers.
+type Worth {
+    runtime: List[u64],
+    across: List[u64]
+}
+
+fn register_worth(b: ir.Body, f: frame.Frame) -> Worth {
+    let mut worth = Worth(runtime: ir.empty_list(), across: ir.empty_list())
+    if b.task_base != 0 || list.is_empty(f.saved) || list.len(f.homes) > COLOR_LIMIT {
+        return worth
+    }
+    let names = list.len(f.homes)
+    let weight = block_weights(b)
+    let mut gain: List[u64] = ir.empty_list()
+    ir.fill(mut gain, names, 0)
+    let mut owner: List[u64] = ir.empty_list()
+    ir.fill(mut owner, list.len(b.insts), 0)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        for j in 0u64 .. int.widen(blk.params.len) {
+            gain[ir.value_name(ir.param(b, t, j))] += weight[t]
+        }
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            owner[k] = weight[t]
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in uses {
+                gain[x] += weight[t]
+            }
+            for x in defs {
+                gain[x] += weight[t]
+            }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for x in uses {
+            gain[x] += weight[t]
+        }
+    }
+    let mut runtime: List[u64] = ir.empty_list()
+    let mut every: List[u64] = ir.empty_list()
+    ir.fill(mut runtime, names, 0)
+    ir.fill(mut every, names, 0)
+    for i in 0u64 .. list.len(f.sites) {
+        let k = f.sites[i]
+        let ir.Call(call: id) = b.insts[k] else {
+            continue
+        }
+        let direct = is_direct(b.calls[int.widen(id.id)].callee)
+        for j in int.widen(f.at[i].start) .. ir.end(f.at[i]) {
+            let x = f.saved[j]
+            every[x] += 2 * owner[k]
+            if !direct {
+                runtime[x] += 2 * owner[k]
+            }
+        }
+    }
+    for x in 0u64 .. names {
+        let total = gain[x]
+        runtime[x] = if f.homes[x] == frame.NO_HOME {
+            0
+        } else {
+            int.saturating_sub(total, runtime[x])
+        }
+        every[x] = if f.homes[x] == frame.NO_HOME {
+            0
+        } else {
+            int.saturating_sub(total, every[x])
+        }
+    }
+    worth.runtime = take runtime
+    worth.across = take every
+    worth
+}
+
+// The names each call must keep in the frame, given where they live.
+fn register_saves(b: ir.Body, f: frame.Frame, locs: List[machine.Loc]) -> List[Save] {
+    let mut out: List[Save] = ir.empty_list()
+    for i in 0u64 .. list.len(f.sites) {
+        let k = f.sites[i]
+        let ir.Call(call: id) = b.insts[k] else {
+            continue
+        }
+        let direct = is_direct(b.calls[int.widen(id.id)].callee)
+        for j in int.widen(f.at[i].start) .. ir.end(f.at[i]) {
+            let x = f.saved[j]
+            if f.homes[x] == frame.NO_HOME {
+                continue
+            }
+            if let machine.Reg(r) = locs[x] && !(direct && machine.preserved(r)) {
+                ir.push(mut out, Save(inst: k, name: x, slot: f.homes[x]))
+            }
+        }
+    }
+    out
+}
+
+// Names used in deeper loops choose first. Values that also need a frame word follow the
+// others, the most useful first; ties keep name order.
+fn rank(w: Worth, depth: u64, x: u64) -> u64 {
+    let g = gain(w, x)
+    let late = if g == 0 {
+        0u64
+    } else {
+        int.widen(int.leading_zeros(g)) + 1
+    }
+    ((64 - depth) << 18) | (late << 11) | x
+}
+
+fn gain(w: Worth, x: u64) -> u64 {
+    if list.is_empty(w.runtime) {
+        0
+    } else {
+        w.runtime[x]
+    }
+}
+
+// The frame word of `x` around call `k`, among the saves from `from` on.
+fn saved_at(saves: List[Save], from: u64, k: u64, x: u64) -> Option[u64] {
+    let mut at = from
+    while at < list.len(saves) && (saves[at].inst < k || saves[at].inst == k && saves[at].name < x) {
+        at += 1
+    }
+    if at < list.len(saves) && saves[at].inst == k && saves[at].name == x {
+        Some(saves[at].slot)
+    } else {
+        None
+    }
+}
+
+// Wrap the call that `ops` selected from `from` on in its saves. A name has one definition,
+// so a word this block already wrote still holds it: `wrote` keeps the block of each
+// name's last save.
+fn keep_across_call(
+    h: Homes,
+    t: u64,
+    k: u64,
+    from: u64,
+    mut wrote: List[u64],
+    mut ops: List[machine.Op],
+) {
+    let saves = view h.saves
+    if list.is_empty(saves) {
+        return
+    }
+    let mut first = 0u64
+    let mut high = list.len(saves)
+    while first < high {
+        let mid = first + (high - first) / 2
+        if saves[mid].inst < k {
+            first = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    let mut at = first
+    while at < list.len(saves) && saves[at].inst == k {
+        at += 1
+    }
+    if at == first {
+        return
+    }
+    let mut tail: List[machine.Op] = list.with_capacity(list.len(ops) - from)
+    for j in from + 1 .. list.len(ops) {
+        ir.push(mut tail, ops[j])
+    }
+    ir.truncate(mut ops, from + 1)
+    if list.is_empty(wrote) {
+        ir.fill(mut wrote, list.len(h.locs), 0)
+    }
+    for i in first .. at {
+        let s = saves[i]
+        if wrote[s.name] != t + 1 {
+            wrote[s.name] = t + 1
+            ir.push(mut ops, machine.Move(dst: machine.Slot(s.slot), src: h.locs[s.name]))
+        }
+    }
+    for o in tail {
+        ir.push(mut ops, o)
+        match o {
+            machine.Call(_) | machine.Invoke | machine.TaskEntry(_) => {
+                for i in first .. at {
+                    let s = saves[i]
+                    ir.push(mut ops, machine.Move(dst: h.locs[s.name], src: machine.Slot(s.slot)))
+                }
+            }
+            _ => {}
+        }
+    }
+}
