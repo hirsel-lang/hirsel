@@ -4708,6 +4708,26 @@
     mov edx, 5
     ret
 
+.section .text.boot_ns,"ax"
+    sub rsp, 16
+    mov edi, 7
+    mov rsi, rsp
+    mov eax, 228
+    syscall
+    test rax, rax
+    js .Lboot_error
+    mov rax, [rsp]
+    mov ecx, 1000000000
+    imul rax, rcx
+    mov rcx, [rsp+8]
+    add rax, rcx
+    add rsp, 16
+    finish
+.Lboot_error:
+    add rsp, 16
+    mov edx, 5
+    ret
+
 .section .text.exec_policy,"ax"
     push rbp
     mov rbp, rsp

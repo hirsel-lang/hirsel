@@ -504,37 +504,111 @@
     ret
 
 .section .text.same_bytes,"ax"
+    // Pairs of words, the last pair overlapping, then what is under 16 bytes.
     ldp x3, x4, [x0]
     ldp x5, x6, [x1]
     cmp x4, x6
-    b.ne 3f
+    b.ne 5f
     mul x2, x4, x2
-    cbz x2, 2f
-1:  ldrb w6, [x3], #1
-    ldrb w7, [x5], #1
-    cmp w6, w7
-    b.ne 3f
-    subs x2, x2, #1
-    b.ne 1b
+    subs x2, x2, #16
+    b.lo 3f
+1:  ldp x6, x7, [x3], #16
+    ldp x8, x9, [x5], #16
+    cmp x6, x8
+    ccmp x7, x9, #0, eq
+    b.ne 5f
+    subs x2, x2, #16
+    b.hi 1b
+    add x3, x3, x2
+    add x5, x5, x2
+    ldp x6, x7, [x3]
+    ldp x8, x9, [x5]
+    cmp x6, x8
+    ccmp x7, x9, #0, eq
+    b.ne 5f
 2:  mov x0, #1
     finish
-3:  mov x0, #0
+3:  adds x2, x2, #16
+    b.eq 2b
+    tbz w2, #3, 4f
+    ldr x6, [x3], #8
+    ldr x7, [x5], #8
+    cmp x6, x7
+    b.ne 5f
+    ands x2, x2, #7
+    b.eq 2b
+4:  ldrb w6, [x3], #1
+    ldrb w7, [x5], #1
+    cmp w6, w7
+    b.ne 5f
+    subs x2, x2, #1
+    b.ne 4b
+    b 2b
+5:  mov x0, #0
     finish
 
 .section .text.move_bytes,"ax"
-    cbz x2, 3f
-    cmp x0, x1
-    b.hi 2f
-1:  ldrb w3, [x1], #1
-    strb w3, [x0], #1
-    subs x2, x2, #1
-    b.ne 1b
-    b 3f
-2:  subs x2, x2, #1
-    ldrb w3, [x1, x2]
-    strb w3, [x0, x2]
-    b.ne 2b
-3:  finish
+    // Up to 64 bytes are all loaded before the first store. A longer copy loads its first and
+    // last 32 bytes first, then moves 32 at a time, backwards when dst is inside src.
+    cmp x2, #16
+    b.lo 6f
+    add x3, x1, x2
+    add x4, x0, x2
+    cmp x2, #32
+    b.hi 1f
+    ldr q0, [x1]
+    ldr q1, [x3, #-16]
+    str q0, [x0]
+    str q1, [x4, #-16]
+    finish
+1:  ldp q0, q1, [x1]
+    ldp q2, q3, [x3, #-32]
+    cmp x2, #64
+    b.ls 3f
+    sub x5, x0, x1
+    cmp x5, x2
+    b.lo 4f
+    sub x2, x2, #64
+    add x6, x0, #32
+    add x1, x1, #32
+2:  ldp q4, q5, [x1], #32
+    stp q4, q5, [x6], #32
+    subs x2, x2, #32
+    b.hi 2b
+3:  stp q0, q1, [x0]
+    stp q2, q3, [x4, #-32]
+    finish
+4:  sub x2, x2, #64
+    sub x6, x4, #32
+    sub x3, x3, #32
+5:  ldp q4, q5, [x3, #-32]!
+    stp q4, q5, [x6, #-32]!
+    subs x2, x2, #32
+    b.hi 5b
+    b 3b
+6:  add x3, x1, x2
+    add x4, x0, x2
+    tbz w2, #3, 7f
+    ldr x5, [x1]
+    ldr x6, [x3, #-8]
+    str x5, [x0]
+    str x6, [x4, #-8]
+    finish
+7:  tbz w2, #2, 8f
+    ldr w5, [x1]
+    ldr w6, [x3, #-4]
+    str w5, [x0]
+    str w6, [x4, #-4]
+    finish
+8:  cbz x2, 9f
+    lsr x7, x2, #1
+    ldrb w5, [x1]
+    ldrb w6, [x1, x7]
+    ldrb w8, [x3, #-1]
+    strb w5, [x0]
+    strb w6, [x0, x7]
+    strb w8, [x4, #-1]
+9:  finish
 
 .section .text.utf8_valid,"ax"
     ldp x1, x2, [x0]
@@ -1270,6 +1344,46 @@
     add sp, sp, #\frame
     finish
 .endm
+
+.section .text.boot_ns,"ax"
+    // CLOCK_BOOTTIME in nanoseconds.
+    sub sp, sp, #16
+    mov x0, #7
+    mov x1, sp
+    mov x8, #113
+    svc #0
+    tbnz x0, #63, 1f
+    ldp x0, x1, [sp]
+    mov x12, #0xca00
+    movk x12, #0x3b9a, lsl #16
+    madd x0, x0, x12, x1
+    add sp, sp, #16
+    finish
+1:  add sp, sp, #16
+    mov x0, #0
+    mov x1, #5
+    ret
+
+.section .text.wall_ms,"ax"
+    // CLOCK_REALTIME in milliseconds.
+    sub sp, sp, #16
+    mov x0, #0
+    mov x1, sp
+    mov x8, #113
+    svc #0
+    tbnz x0, #63, 1f
+    ldp x0, x1, [sp]
+    mov x12, #0x4240
+    movk x12, #15, lsl #16
+    udiv x1, x1, x12
+    mov x12, #1000
+    madd x0, x0, x12, x1
+    add sp, sp, #16
+    finish
+1:  add sp, sp, #16
+    mov x0, #0
+    mov x1, #5
+    ret
 
 .section .text.mono_ns,"ax"
     sub sp, sp, #16
@@ -2696,3 +2810,214 @@
 .Lzero_denied:
     mov x0, #-13
     finish
+
+.section .text.sha1_compress,"ax"
+    // sha1_compress(state, blocks, n): five words of state, one to a doubleword.
+    cbz x2, 9f
+    sub sp, sp, #320
+1:  mov x3, sp
+    mov w4, #16
+2:  ldr w5, [x1], #4
+    rev w5, w5
+    str w5, [x3], #4
+    subs w4, w4, #1
+    b.ne 2b
+    mov w4, #64
+3:  ldur w5, [x3, #-12]
+    ldur w6, [x3, #-32]
+    eor w5, w5, w6
+    ldur w6, [x3, #-56]
+    eor w5, w5, w6
+    ldur w6, [x3, #-64]
+    eor w5, w5, w6
+    ror w5, w5, #31
+    str w5, [x3], #4
+    subs w4, w4, #1
+    b.ne 3b
+    ldr w5, [x0]
+    ldr w6, [x0, #8]
+    ldr w7, [x0, #16]
+    ldr w8, [x0, #24]
+    ldr w9, [x0, #32]
+    mov x3, sp
+    mov w4, #0
+4:  cmp w4, #20
+    b.hs 5f
+    eor w10, w7, w8
+    and w10, w10, w6
+    eor w10, w10, w8
+    mov w11, #0x7999
+    movk w11, #0x5a82, lsl #16
+    b 8f
+5:  cmp w4, #40
+    b.hs 6f
+    eor w10, w6, w7
+    eor w10, w10, w8
+    mov w11, #0xeba1
+    movk w11, #0x6ed9, lsl #16
+    b 8f
+6:  cmp w4, #60
+    b.hs 7f
+    orr w10, w6, w7
+    and w10, w10, w8
+    and w12, w6, w7
+    orr w10, w10, w12
+    mov w11, #0xbcdc
+    movk w11, #0x8f1b, lsl #16
+    b 8f
+7:  eor w10, w6, w7
+    eor w10, w10, w8
+    mov w11, #0xc1d6
+    movk w11, #0xca62, lsl #16
+8:  ldr w12, [x3], #4
+    ror w13, w5, #27
+    add w13, w13, w10
+    add w13, w13, w9
+    add w13, w13, w11
+    add w13, w13, w12
+    mov w9, w8
+    mov w8, w7
+    ror w7, w6, #2
+    mov w6, w5
+    mov w5, w13
+    add w4, w4, #1
+    cmp w4, #80
+    b.lo 4b
+    ldr w10, [x0]
+    add w10, w10, w5
+    str x10, [x0]
+    ldr w10, [x0, #8]
+    add w10, w10, w6
+    str x10, [x0, #8]
+    ldr w10, [x0, #16]
+    add w10, w10, w7
+    str x10, [x0, #16]
+    ldr w10, [x0, #24]
+    add w10, w10, w8
+    str x10, [x0, #24]
+    ldr w10, [x0, #32]
+    add w10, w10, w9
+    str x10, [x0, #32]
+    subs x2, x2, #1
+    b.ne 1b
+    add sp, sp, #320
+9:  mov x0, #0
+    finish
+
+.section .text.sha512_blocks,"ax"
+    // sha512_blocks(state, blocks, n).
+    cbz x2, 5f
+    sub sp, sp, #640
+    adr x17, 6f
+1:  mov x3, sp
+    mov x4, #16
+2:  ldr x5, [x1], #8
+    rev x5, x5
+    str x5, [x3], #8
+    subs x4, x4, #1
+    b.ne 2b
+    mov x4, #64
+3:  ldur x5, [x3, #-120]
+    ror x6, x5, #1
+    eor x6, x6, x5, ror #8
+    eor x6, x6, x5, lsr #7
+    ldur x5, [x3, #-16]
+    ror x7, x5, #19
+    eor x7, x7, x5, ror #61
+    eor x7, x7, x5, lsr #6
+    ldur x5, [x3, #-128]
+    add x5, x5, x6
+    ldur x6, [x3, #-56]
+    add x5, x5, x6
+    add x5, x5, x7
+    str x5, [x3], #8
+    subs x4, x4, #1
+    b.ne 3b
+    ldp x8, x9, [x0]
+    ldp x10, x11, [x0, #16]
+    ldp x12, x13, [x0, #32]
+    ldp x14, x15, [x0, #48]
+    mov x3, sp
+    mov x4, x17
+    mov x16, #80
+4:  ror x5, x12, #14
+    eor x5, x5, x12, ror #18
+    eor x5, x5, x12, ror #41
+    eor x6, x13, x14
+    and x6, x6, x12
+    eor x6, x6, x14
+    add x5, x5, x6
+    add x5, x5, x15
+    ldr x6, [x3], #8
+    ldr x7, [x4], #8
+    add x5, x5, x6
+    add x5, x5, x7
+    add x11, x11, x5
+    ror x6, x8, #28
+    eor x6, x6, x8, ror #34
+    eor x6, x6, x8, ror #39
+    and x7, x8, x9
+    orr x15, x8, x9
+    and x15, x15, x10
+    orr x7, x7, x15
+    add x6, x6, x7
+    add x5, x5, x6
+    mov x15, x14
+    mov x14, x13
+    mov x13, x12
+    mov x12, x11
+    mov x11, x10
+    mov x10, x9
+    mov x9, x8
+    mov x8, x5
+    subs x16, x16, #1
+    b.ne 4b
+    ldp x5, x6, [x0]
+    add x8, x8, x5
+    add x9, x9, x6
+    stp x8, x9, [x0]
+    ldp x5, x6, [x0, #16]
+    add x10, x10, x5
+    add x11, x11, x6
+    stp x10, x11, [x0, #16]
+    ldp x5, x6, [x0, #32]
+    add x12, x12, x5
+    add x13, x13, x6
+    stp x12, x13, [x0, #32]
+    ldp x5, x6, [x0, #48]
+    add x14, x14, x5
+    add x15, x15, x6
+    stp x14, x15, [x0, #48]
+    subs x2, x2, #1
+    b.ne 1b
+    add sp, sp, #640
+5:  mov x0, #0
+    finish
+6:
+    .quad 0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f
+    .quad 0xe9b5dba58189dbbc, 0x3956c25bf348b538, 0x59f111f1b605d019
+    .quad 0x923f82a4af194f9b, 0xab1c5ed5da6d8118, 0xd807aa98a3030242
+    .quad 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2
+    .quad 0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235
+    .quad 0xc19bf174cf692694, 0xe49b69c19ef14ad2, 0xefbe4786384f25e3
+    .quad 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65, 0x2de92c6f592b0275
+    .quad 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5
+    .quad 0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f
+    .quad 0xbf597fc7beef0ee4, 0xc6e00bf33da88fc2, 0xd5a79147930aa725
+    .quad 0x06ca6351e003826f, 0x142929670a0e6e70, 0x27b70a8546d22ffc
+    .quad 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df
+    .quad 0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6
+    .quad 0x92722c851482353b, 0xa2bfe8a14cf10364, 0xa81a664bbc423001
+    .quad 0xc24b8b70d0f89791, 0xc76c51a30654be30, 0xd192e819d6ef5218
+    .quad 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8
+    .quad 0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99
+    .quad 0x34b0bcb5e19b48a8, 0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb
+    .quad 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3, 0x748f82ee5defb2fc
+    .quad 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec
+    .quad 0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915
+    .quad 0xc67178f2e372532b, 0xca273eceea26619c, 0xd186b8c721c0c207
+    .quad 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178, 0x06f067aa72176fba
+    .quad 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b
+    .quad 0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc
+    .quad 0x431d67c49c100d4c, 0x4cc5d4becb3e42b6, 0x597f299cfc657e2a
+    .quad 0x5fcb6fab3ad6faec, 0x6c44198c4a475817
